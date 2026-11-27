@@ -373,6 +373,8 @@ class CorexBackend(BaseBackend):
         if has_tle_pass():
             if has_tle_pass("add_optimize_local_pointer_async_stores"):
                 tle.passes.add_optimize_local_pointer_async_stores(pm, opt.use_sme, opt.num_stages)
+            if has_tle_pass("add_downgrade_invalid_async_copy"):
+                tle.passes.add_downgrade_invalid_async_copy(pm, opt.num_stages)
             if has_tle_pass("add_early_assign_memory_space"):
                 tle.passes.add_early_assign_memory_space(pm)
             if has_tle_pass("add_optimize_exclusive_cumsum_layouts"):

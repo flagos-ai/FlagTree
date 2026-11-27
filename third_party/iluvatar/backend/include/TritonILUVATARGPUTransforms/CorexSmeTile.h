@@ -33,6 +33,15 @@ BlockedEncodingAttr getSmeTileEncoding(MLIRContext *ctx, Type eltTy,
                                        unsigned numWarps, unsigned numCTAs,
                                        unsigned loadType);
 
+// The same encoding, but null unless the warp tiles tile `shape` exactly. One
+// transfer moves 16 rows x 64 bytes, so a shape the grid covers only partly
+// would leave the rest of the tile unwritten rather than fail.
+BlockedEncodingAttr getSmeTransferEncoding(MLIRContext *ctx, Type eltTy,
+                                           ArrayRef<int64_t> shape,
+                                           ArrayRef<unsigned> order,
+                                           unsigned numWarps, unsigned numCTAs,
+                                           unsigned loadType);
+
 // The row stride an SME transfer from `ptr` should walk, or 0 when the pointer
 // is not eligible. Eligibility is read off the alignment lattice exactly as
 // AccelerateMatmul's getCorexAttr reads it: `tt.corex_stride` declares the

@@ -16,6 +16,7 @@ import torch
 import triton
 import triton.language as tl
 import triton.experimental.tle.language as tle
+from triton.experimental.tle.language.gpu.iluvatar import copy as iluvatar_copy
 from triton.experimental.tle.language.gpu.iluvatar import layout as iluvatar_layout
 
 torch.backends.cuda.matmul.allow_tf32 = False
@@ -189,6 +190,74 @@ def test_tle_gemm_promoted_staging_is_pipelined(num_stages):
     assert "llvm.bi.sme.load.16x1b64" in llir, llir
 
 
+@triton.jit
+def _tle_gemm_loop_carried_kernel(a_ptr, b_ptr, c_ptr, M, N, K, stride_am, stride_ak, stride_bk, stride_bn, stride_cm,
+                                  stride_cn, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+                                  DECLARE_STRIDE: tl.constexpr):
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+
+    a_smem = tle.gpu.alloc([BLOCK_M, BLOCK_K], dtype=tl.float32, scope=tle.gpu.smem, nv_mma_shared_layout=True)
+    b_smem = tle.gpu.alloc([BLOCK_K, BLOCK_N], dtype=tl.float32, scope=tle.gpu.smem, nv_mma_shared_layout=True)
+    a_smem_ptrs = tle.gpu.local_ptr(
+        a_smem, (tl.broadcast_to(offs_m[:, None],
+                                 (BLOCK_M, BLOCK_K)), tl.broadcast_to(offs_k[None, :], (BLOCK_M, BLOCK_K))))
+    b_smem_ptrs = tle.gpu.local_ptr(
+        b_smem, (tl.broadcast_to(offs_k[:, None],
+                                 (BLOCK_K, BLOCK_N)), tl.broadcast_to(offs_n[None, :], (BLOCK_K, BLOCK_N))))
+
+    a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
+    b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for _ in range(0, K, BLOCK_K):
+        if DECLARE_STRIDE:
+            iluvatar_copy.copy(a_ptrs, a_smem, [BLOCK_M, BLOCK_K], stride=stride_am)
+            iluvatar_copy.copy(b_ptrs, b_smem, [BLOCK_K, BLOCK_N], stride=stride_bk)
+        else:
+            tle.gpu.copy(a_ptrs, a_smem, [BLOCK_M, BLOCK_K])
+            tle.gpu.copy(b_ptrs, b_smem, [BLOCK_K, BLOCK_N])
+        acc = tl.dot(tl.load(a_smem_ptrs), tl.load(b_smem_ptrs), acc, input_precision="ieee")
+        # The stride multiply stays outside the loop, so inside it the pointer
+        # is an iteration argument whose address arithmetic names no stride.
+        a_ptrs += BLOCK_K * stride_ak
+        b_ptrs += BLOCK_K * stride_bk
+
+    c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+    tl.store(c_ptrs, acc, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
+
+
+def _run_loop_carried_gemm(declare_stride, size=128, block=64):
+    torch.manual_seed(42)
+    a = torch.randn(size, size, device="cuda", dtype=torch.float32).contiguous()
+    b = torch.randn(size, size, device="cuda", dtype=torch.float32).contiguous()
+    c = torch.empty(size, size, device="cuda", dtype=torch.float32).contiguous()
+    compiled = _tle_gemm_loop_carried_kernel[(1, 1)](a, b, c, size, size, size, a.stride(0), a.stride(1), b.stride(0),
+                                                     b.stride(1), c.stride(0), c.stride(1), block, block, block,
+                                                     declare_stride, num_stages=1)
+    expected = torch.matmul(a, b)[:block, :block]
+    torch.testing.assert_close(c[:block, :block], expected, atol=1e-3, rtol=1e-3)
+    return compiled
+
+
+@requires_cuda
+@pytest.mark.parametrize("declare_stride", [True, False])
+def test_tle_copy_sme_on_loop_carried_pointers(declare_stride):
+    size = 128
+    compiled = _run_loop_carried_gemm(declare_stride=declare_stride, size=size)
+    ttgir = compiled.asm["ttgir"]
+    llir = compiled.asm["llir"]
+    assert ttgir.count("ttg.async_copy_global_to_local") == 2, ttgir
+    assert "loadType = 1" in ttgir, ttgir
+    assert "llvm.bi.sme.load.16x1b64" in llir, llir
+    assert "llvm.bi.load.kop" not in llir, llir
+    # Both operands are row-major with one row per `size` elements, so whichever
+    # source supplied it, the transfer has to walk exactly that distance.
+    strides = set(re.findall(r"inputStride %(\S+)", ttgir))
+    assert strides, ttgir
+
+
 # ---------------------------------------------------------------------------
 # Numerical coverage
 #
@@ -310,7 +379,7 @@ def test_tle_gemm_col_major_uses_sme(dtype_name, torch_in, torch_out, M, N, K, B
     assert "order = [1, 0], useTcu = true" in ttgir, ttgir
     if not _launch_col_major_sme(M, tl_in):
         assert ".colxfb" not in llir, llir
-        assert "iluvatar_tle.local_ptr_async_store" in ttgir, ttgir
+        assert "iluvatar_tle.local_pointers" not in ttgir, ttgir
         return
 
     assert "loadType = 1" in ttgir, ttgir

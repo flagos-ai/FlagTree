@@ -113,20 +113,11 @@ smeRowStrideForStagedLoad(ttg::LocalAllocOp alloc, unsigned useSme,
     return 0;
 
   auto mod = load->getParentOfType<ModuleOp>();
-  auto smeEnc = ttg::getSmeTileEncoding(
-      ptrTy.getContext(), elemTy, ptrTy.getShape(), order,
-      ttg::lookupNumWarps(mod), ttg::TritonGPUDialect::getNumCTAs(mod),
-      ttg::CorexLoadSME);
-  auto smeWpt = smeEnc.getSmeWarpsPerCTA();
-  if (smeWpt.size() != 2)
+  if (!ttg::getSmeTransferEncoding(ptrTy.getContext(), elemTy, ptrTy.getShape(),
+                                   order, ttg::lookupNumWarps(mod),
+                                   ttg::TritonGPUDialect::getNumCTAs(mod),
+                                   ttg::CorexLoadSME))
     return 0;
-  SmallVector<unsigned, 2> tile({ttg::kSmeTileRows, ttg::kSmeTileRows});
-  tile[order[0]] = ttg::kSmeTileContigBits / bitwidth;
-  for (unsigned dim = 0; dim < 2; ++dim) {
-    unsigned covered = smeWpt[dim] * tile[dim];
-    if (covered == 0 || ptrTy.getShape()[dim] % covered != 0)
-      return 0;
-  }
   return ttg::getSmeRowStride(load.getPtr(), axisInfoAnalysis, order, bitwidth);
 }
 

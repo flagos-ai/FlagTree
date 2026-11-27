@@ -2,6 +2,7 @@
 //
 // Copyright (c) 2025 The FlagOS Contributors
 
+#include "IR/CopyFill.h"
 #include "IR/Dialect.h"
 #include "Transforms/Passes.h"
 
@@ -259,8 +260,6 @@ matchAsyncStoreCandidate(tt::StoreOp store, bool &invalidExplicitEncoding) {
     return std::nullopt;
   if (!store.getBoundaryCheck().empty())
     return std::nullopt;
-  // tle.copy never emits a mask; keep the fusion limited to that unmasked
-  // staging pattern.
   if (store.getMask())
     return std::nullopt;
 
@@ -274,7 +273,11 @@ matchAsyncStoreCandidate(tt::StoreOp store, bool &invalidExplicitEncoding) {
   }
   if (explicitEncoding)
     return std::nullopt;
-  if (load.getIsVolatile() || load.getMask() || load.getOther())
+  if (load.getIsVolatile())
+    return std::nullopt;
+  // The transfer zero-fills bytes, not floating values. Preserve signed zero
+  // and nonzero fills, while recognizing bytewise zero through layout changes.
+  if (load.getOther() && !hasZeroFillBits(load.getOther()))
     return std::nullopt;
   if (!isa<RankedTensorType>(load.getType()))
     return std::nullopt;
@@ -393,50 +396,14 @@ static void eraseDeadStoreValueWrappers(Value originalStoreValue,
   load.erase();
 }
 
-static Value matchRowStrideMul(Value offset, unsigned contigDim) {
-  Value current = stripIndexValueWrappers(offset);
-  while (auto bcast = current.getDefiningOp<tt::BroadcastOp>())
-    current = stripIndexValueWrappers(bcast.getSrc());
-  auto mul = current.getDefiningOp<arith::MulIOp>();
-  if (!mul)
-    return {};
-  auto match = [&](Value index, Value stride) -> Value {
-    auto expand =
-        stripIndexValueWrappers(index).getDefiningOp<tt::ExpandDimsOp>();
-    if (!expand || expand.getAxis() != contigDim)
-      return {};
-    auto splat = stripIndexValueWrappers(stride).getDefiningOp<tt::SplatOp>();
-    if (!splat || !splat.getSrc().getType().isInteger())
-      return {};
-    return splat.getSrc();
-  };
-  if (Value stride = match(mul.getLhs(), mul.getRhs()))
-    return stride;
-  return match(mul.getRhs(), mul.getLhs());
-}
-
-// A null result means the address expression was not recognized, in which case
-// the caller keeps the copy on the ordinary non-SME path.
-static Value findRowStride(Value ptr, unsigned contigDim) {
-  for (Value current = stripConvertLayouts(ptr); current;) {
-    if (auto addptr = current.getDefiningOp<tt::AddPtrOp>()) {
-      if (Value stride = matchRowStrideMul(addptr.getOffset(), contigDim))
-        return stride;
-      current = stripConvertLayouts(addptr.getPtr());
-      continue;
-    }
-    if (auto bcast = current.getDefiningOp<tt::BroadcastOp>()) {
-      current = stripConvertLayouts(bcast.getSrc());
-      continue;
-    }
-    return {};
-  }
-  return {};
-}
-
 struct SmeCopyPlan {
   ttg::BlockedEncodingAttr ptrEncoding;
+  // The stride operand the copy declared, if it declared one. Null leaves the
+  // transfer on `declaredRowStride`, which the rewrite has to materialize.
   Value rowStride;
+  // The row stride read off the pointer's alignment lattice, which is where
+  // `tt.corex_stride` records what the caller declared.
+  unsigned declaredRowStride;
 };
 
 static std::optional<SmeCopyPlan>
@@ -453,6 +420,8 @@ planSmeCopy(AsyncStoreCandidate &candidate, Value dst, unsigned useSme,
     return std::nullopt;
   // SME writes whole tiles; a subslice destination is not handled yet.
   if (dst != candidate.match.baseMemDesc)
+    return std::nullopt;
+  if (candidate.load.getMask())
     return std::nullopt;
 
   Type elemTy = dstTy.getElementType();
@@ -473,35 +442,28 @@ planSmeCopy(AsyncStoreCandidate &candidate, Value dst, unsigned useSme,
     return std::nullopt;
   // use_sme is only the launch-time switch; whether this pointer may be walked
   // by the engine is a property of its declared row stride.
-  if (!useSme || !ttg::getSmeRowStride(candidate.load.getPtr(),
-                                       axisInfoAnalysis, order, bitwidth))
+  if (!useSme)
     return std::nullopt;
 
   unsigned contigDim = order[0];
-  Value rowStride = findRowStride(candidate.load.getPtr(), contigDim);
-  if (!rowStride)
-    return std::nullopt;
-
-  auto mod = candidate.load->getParentOfType<ModuleOp>();
-  auto smeEnc = ttg::getSmeTileEncoding(
-      ptrTy.getContext(), elemTy, ptrTy.getShape(), order,
-      ttg::lookupNumWarps(mod), ttg::TritonGPUDialect::getNumCTAs(mod),
-      ttg::CorexLoadSME);
-
-  // One transfer covers 16 rows x 64 bytes, so a tile that is not an exact
-  // multiple of what smeWarpsPerCTA covers would be only partially copied.
-  auto smeWpt = smeEnc.getSmeWarpsPerCTA();
-  if (smeWpt.size() != 2)
-    return std::nullopt;
-  SmallVector<unsigned, 2> tile({16, 16});
-  tile[contigDim] = 512 / bitwidth;
-  for (unsigned dim = 0; dim < 2; ++dim) {
-    unsigned covered = smeWpt[dim] * tile[dim];
-    if (covered == 0 || ptrTy.getShape()[dim] % covered != 0)
+  Value rowStride = candidate.load.getInputStride();
+  unsigned declaredRowStride = 0;
+  if (!rowStride) {
+    declaredRowStride = ttg::getSmeRowStride(candidate.load.getPtr(),
+                                             axisInfoAnalysis, order, bitwidth);
+    if (!declaredRowStride)
       return std::nullopt;
   }
 
-  return SmeCopyPlan{smeEnc, rowStride};
+  auto mod = candidate.load->getParentOfType<ModuleOp>();
+  auto smeEnc = ttg::getSmeTransferEncoding(
+      ptrTy.getContext(), elemTy, ptrTy.getShape(), order,
+      ttg::lookupNumWarps(mod), ttg::TritonGPUDialect::getNumCTAs(mod),
+      ttg::CorexLoadSME);
+  if (!smeEnc)
+    return std::nullopt;
+
+  return SmeCopyPlan{smeEnc, rowStride, declaredRowStride};
 }
 
 static bool readsBackIntoDot(Value storePtr) {
@@ -534,7 +496,7 @@ static bool readsBackIntoDot(Value storePtr) {
 }
 
 static bool shouldDeferToPipeliner(AsyncStoreCandidate &candidate,
-                                   int64_t numStages, unsigned useSme,
+                                   int32_t numStages, unsigned useSme,
                                    ModuleAxisInfoAnalysis &axisInfoAnalysis) {
   auto forOp = dyn_cast<scf::ForOp>(candidate.store->getParentOp());
   if (!forOp)
@@ -597,7 +559,10 @@ static void rewriteAsyncStoreGroup(ArrayRef<AsyncStoreCandidate *> group,
       Value smePtr =
           ttg::ConvertLayoutOp::create(builder, ptr.getLoc(), smePtrTy, ptr);
       Value stride = sme->rowStride;
-      if (stride.getType().isInteger(64))
+      if (!stride)
+        stride = arith::ConstantIntOp::create(
+            builder, store->getLoc(), sme->declaredRowStride, /*width=*/32);
+      else if (stride.getType().isInteger(64))
         stride = arith::TruncIOp::create(builder, store->getLoc(),
                                          builder.getI32Type(), stride);
       asyncCopy = ttg::AsyncCopyGlobalToLocalOp::create(
@@ -605,22 +570,23 @@ static void rewriteAsyncStoreGroup(ArrayRef<AsyncStoreCandidate *> group,
           candidate->load.getOther(), stride, candidate->load.getCache(),
           candidate->load.getEvict(), candidate->load.getIsVolatile(),
           /*contiguity=*/1);
+      asyncCopy->setAttr(kAsyncStoreAttr, builder.getUnitAttr());
     } else {
       asyncCopy = ttg::AsyncCopyGlobalToLocalOp::create(
           builder, store->getLoc(), candidate->load.getPtr(), dst,
           candidate->load.getMask(), candidate->load.getOther(),
           candidate->load.getCache(), candidate->load.getEvict(),
           candidate->load.getIsVolatile());
+      asyncCopy->setAttr(kAsyncStoreAttr, builder.getUnitAttr());
     }
-    asyncCopy->setAttr(kAsyncStoreAttr, builder.getUnitAttr());
     tokens.push_back(asyncCopy.getToken());
   }
 
   Operation *lastStore = group.back()->store;
   OpBuilder builder(lastStore);
   builder.setInsertionPointAfter(lastStore);
-  auto commit = ttg::AsyncCommitGroupOp::create(builder, lastStore->getLoc(),
-                                                ValueRange(tokens));
+  auto commit =
+      ttg::AsyncCommitGroupOp::create(builder, lastStore->getLoc(), tokens);
   ttg::AsyncWaitOp::create(builder, lastStore->getLoc(), commit.getResult(), 0);
 
   for (AsyncStoreCandidate *candidate : group)

@@ -860,13 +860,16 @@ void init_triton_iluvatar_tle_passes(py::module m) {
   ADD_PASS_OPTION_WRAPPER_2(
       "add_optimize_local_pointer_async_stores",
       iluvatar_tle::createTritonIluvatarTleOptimizeLocalPointerAsyncStores,
-      unsigned, int64_t);
+      unsigned, int32_t);
+  ADD_PASS_OPTION_WRAPPER_1(
+      "add_downgrade_invalid_async_copy",
+      iluvatar_tle::createTritonIluvatarTleDowngradeInvalidAsyncCopy, int32_t);
   ADD_PASS_OPTION_WRAPPER_1(
       "add_mark_sme_dot_operands",
       iluvatar_tle::createTritonIluvatarTleMarkSmeDotOperands, unsigned);
   ADD_PASS_OPTION_WRAPPER_1(
       "add_promote_local_store_staging",
-      iluvatar_tle::createTritonIluvatarTlePromoteLocalStoreStaging, int64_t);
+      iluvatar_tle::createTritonIluvatarTlePromoteLocalStoreStaging, int32_t);
   ADD_PASS_WRAPPER_0(
       "add_insert_local_pointer_barriers",
       iluvatar_tle::createTritonIluvatarTleInsertLocalPointerBarriers);

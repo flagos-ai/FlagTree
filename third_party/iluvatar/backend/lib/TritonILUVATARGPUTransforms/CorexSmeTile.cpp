@@ -57,6 +57,27 @@ BlockedEncodingAttr getSmeTileEncoding(MLIRContext *ctx, Type eltTy,
       dist.threadsPerWarp, dist.warpsPerCTA, numCTAs, loadType);
 }
 
+BlockedEncodingAttr getSmeTransferEncoding(MLIRContext *ctx, Type eltTy,
+                                           ArrayRef<int64_t> shape,
+                                           ArrayRef<unsigned> order,
+                                           unsigned numWarps, unsigned numCTAs,
+                                           unsigned loadType) {
+  auto enc =
+      getSmeTileEncoding(ctx, eltTy, shape, order, numWarps, numCTAs, loadType);
+  ArrayRef<unsigned> smeWarpsPerCTA = enc.getSmeWarpsPerCTA();
+  if (smeWarpsPerCTA.size() != 2)
+    return {};
+
+  SmallVector<unsigned, 2> tile(2, kSmeTileRows);
+  tile[order[0]] = kSmeTileContigBits / eltTy.getIntOrFloatBitWidth();
+  for (unsigned dim = 0; dim < 2; ++dim) {
+    unsigned covered = smeWarpsPerCTA[dim] * tile[dim];
+    if (covered == 0 || shape[dim] % covered != 0)
+      return {};
+  }
+  return enc;
+}
+
 unsigned getSmeRowStride(Value ptr, ModuleAxisInfoAnalysis &axisInfoAnalysis,
                          ArrayRef<unsigned> order, unsigned elemBitWidth) {
   if (order.size() < 2 || elemBitWidth == 0)

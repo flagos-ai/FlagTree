@@ -47,10 +47,31 @@ def TritonIluvatarTleOptimizeLocalPointerAsyncStores
            "Global SME switch from get_corex_sme. Non-zero lets the pass "
            "consider SME; whether a pointer is eligible is decided from its "
            "declared row stride (tt.corex_stride).">,
-    Option<"numStages", "num-stages", "int64_t", /*default=*/"0",
-           "Kernel-wide pipeline depth. A whole-buffer staging that only feeds "
-           "a dot inside a loop of this depth is left unfused for "
-           "promote-local-store-staging and the software pipeliner.">
+    Option<"numStages", "num-stages", "int32_t", /*default=*/"0",
+           "Kernel-wide pipeline depth.">
+  ];
+}
+
+def TritonIluvatarTleDowngradeInvalidAsyncCopy
+    : Pass<"triton-iluvatar-tle-downgrade-invalid-async-copy", "mlir::ModuleOp"> {
+  let summary =
+      "downgrade TLE async copies the transfer engine cannot carry";
+
+  let description = [{
+    This pass is TLE-owned because it repairs async copies created by the TLE
+    staging fusion. Such a copy is replaced by a synchronous ``tt.load`` plus
+    ``ttg.local_store`` unless the SME engine carries it, or the loop around it
+    is pipelined and the transfer is wide enough for the pipeliner's own
+    thresholds.
+  }];
+
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::TritonDialect",
+                           "mlir::triton::iluvatar_tle::IluvatarTleDialect"];
+
+  let options = [
+    Option<"numStages", "num-stages", "int32_t", /*default=*/"0",
+           "Kernel-wide pipeline depth.">
   ];
 }
 
@@ -89,9 +110,8 @@ def TritonIluvatarTlePromoteLocalStoreStaging
                            "mlir::triton::iluvatar_tle::IluvatarTleDialect"];
 
   let options = [
-    Option<"numStages", "num-stages", "int64_t", /*default=*/"0",
-           "Kernel-wide pipeline depth, used when the loop carries no "
-           "tt.num_stages hint of its own.">
+    Option<"numStages", "num-stages", "int32_t", /*default=*/"0",
+           "Kernel-wide pipeline depth.">
   ];
 }
 
