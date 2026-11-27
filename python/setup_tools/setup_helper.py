@@ -41,7 +41,7 @@ from .utils import DIST_DEV_MODE
 downloader = utils.tools.DownloadManager()
 configs = configs
 flagtree_backend = configs.flagtree_backend
-FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar"}
+FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "enflame"}
 
 
 def get_console_colors() -> Tuple[str, str]:
@@ -246,11 +246,14 @@ def enable_flagtree_third_party(name):
     return os.environ.get(f"USE_{name.upper()}", 'ON') == 'ON'
 
 
-def download_flagtree_third_party(name, condition, required=False, hook=None):
+def download_flagtree_third_party(name, condition, required=False, hook=None, download=True):
     if condition:
         if enable_flagtree_third_party(name):
             submodule = utils.flagtree_submodules[name]
-            downloader.download(module=submodule, required=required)
+            # A hook-only backend (enflame) stages artifacts from a local
+            # source tree or an installed wheel instead of the submodule.
+            if download:
+                downloader.download(module=submodule, required=required)
             hook_call = get_hook_instance(hook)
             if hook_call:
                 hook_call(configs=configs, backend=submodule, cache=cache)
@@ -930,8 +933,25 @@ if relocate_flagcx:
     relocate_flagcx()
 
 flagcx_wheel = PathFinder.find_spec("flagcx", sys.path)
+<<<<<<< HEAD
 is_download_flagcx = DIST_DEV_MODE and (flagtree_backend or "nvidia") in FLAGCX_SUPPORT_BACKENDS
 download_flagtree_third_party("flagcx", condition=is_download_flagcx, hook="handle_flagcx", required=True)
+=======
+# Enflame stages the same payload as nvidia (wrapper + headers + libflagcx.so +
+# libflagcx_device.bc) from the installed flagcx wheel, or from a local FlagCX
+# checkout while the upstream git source is not wired yet; it never downloads
+# the FlagCX submodule. With a flagcx wheel installed this matches nvidia's use
+# of the installed package, so the hook runs regardless of the wheel.
+flagcx_backend = flagtree_backend or "nvidia"
+flagcx_supported = flagcx_backend in FLAGCX_SUPPORT_BACKENDS
+flagcx_needs_source = flagcx_supported and flagcx_backend != "enflame"
+download_flagtree_third_party("flagcx",
+                              condition=flagcx_supported
+                              and (flagcx_backend == "enflame" or not flagcx_wheel),
+                              hook="handle_flagcx",
+                              required=flagcx_needs_source,
+                              download=flagcx_needs_source)
+>>>>>>> 80ac05b1f ([Feature](TCC-2634) triton-tle: integrate flagcx(backend:eccl)+gcu runtime to tle distribute)
 
 download_flagtree_third_party("cuda-tile", condition=(flagtree_backend == "tileir"), required=True)
 
