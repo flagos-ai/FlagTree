@@ -41,7 +41,7 @@ from .utils import DIST_DEV_MODE
 downloader = utils.tools.DownloadManager()
 configs = configs
 flagtree_backend = configs.flagtree_backend
-FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar"}
+FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "enflame"}
 
 
 def get_console_colors() -> Tuple[str, str]:
@@ -246,11 +246,14 @@ def enable_flagtree_third_party(name):
     return os.environ.get(f"USE_{name.upper()}", 'ON') == 'ON'
 
 
-def download_flagtree_third_party(name, condition, required=False, hook=None):
+def download_flagtree_third_party(name, condition, required=False, hook=None, download=True):
     if condition:
         if enable_flagtree_third_party(name):
             submodule = utils.flagtree_submodules[name]
-            downloader.download(module=submodule, required=required)
+            # A hook-only backend (enflame) stages artifacts from a local
+            # source tree or an installed wheel instead of the submodule.
+            if download:
+                downloader.download(module=submodule, required=required)
             hook_call = get_hook_instance(hook)
             if hook_call:
                 hook_call(configs=configs, backend=submodule, cache=cache)
@@ -930,8 +933,14 @@ if relocate_flagcx:
     relocate_flagcx()
 
 flagcx_wheel = PathFinder.find_spec("flagcx", sys.path)
+# Enflame stages the payload from an installed flagcx wheel or a local FlagCX
+# checkout (never the submodule) and stays off until there is a release, so the
+# community expression and flow below are unchanged for every other backend.
+is_enflame_flagcx = (flagtree_backend or "nvidia") == "enflame"
 is_download_flagcx = DIST_DEV_MODE and (flagtree_backend or "nvidia") in FLAGCX_SUPPORT_BACKENDS
-download_flagtree_third_party("flagcx", condition=is_download_flagcx, hook="handle_flagcx", required=True)
+download_flagtree_third_party("flagcx", condition=is_download_flagcx, hook="handle_flagcx",
+                              required=not is_enflame_flagcx,
+                              download=not is_enflame_flagcx)
 
 download_flagtree_third_party("cuda-tile", condition=(flagtree_backend == "tileir"), required=True)
 

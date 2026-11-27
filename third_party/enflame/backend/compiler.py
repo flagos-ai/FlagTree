@@ -213,6 +213,13 @@ def make_ttir(mod, metadata, options):
 def make_ttgir(mod, metadata, options):
     pm = ir.pass_manager(mod.context)
     pm.enable_debug()
+    # flagtree tle distributed (node space): fuse the load/store pair around a
+    # space="node" remote pointer into the node-transfer op while the pointer
+    # provenance is visible. The GCU pipeline cannot legalize an unfused
+    # tle.remote_pointers with space="node" at LLVM conversion time.
+    fuse_node_remote = getattr(tle.passes, "add_fuse_node_remote_transfers", None)
+    if fuse_node_remote is not None:
+        fuse_node_remote(pm)
     # TritonToTritonGPU -- add GPU encoding (BlockedEncodingAttr).
     # GCU300/400 handle this later in make_gcuir; GCU500 does it here (like NV/AMD).
     if options.arch == "gcu500":
@@ -704,6 +711,7 @@ class GCUOptions:
             nvshmem_libdevice_path = os.getenv("NVSHMEM_LIBDEVICE_PATH", None)
             if nvshmem_libdevice_path and os.path.isfile(nvshmem_libdevice_path):
                 extern_libs['libnvshmem_device'] = nvshmem_libdevice_path
+
         object.__setattr__(self, 'extern_libs', tuple(extern_libs.items()))
 
         pass
