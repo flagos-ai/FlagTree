@@ -41,7 +41,7 @@ from .utils import DIST_DEV_MODE
 downloader = utils.tools.DownloadManager()
 configs = configs
 flagtree_backend = configs.flagtree_backend
-FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar"}
+FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "enflame"}
 
 
 def get_console_colors() -> Tuple[str, str]:
@@ -246,11 +246,14 @@ def enable_flagtree_third_party(name):
     return os.environ.get(f"USE_{name.upper()}", 'ON') == 'ON'
 
 
-def download_flagtree_third_party(name, condition, required=False, hook=None):
+def download_flagtree_third_party(name, condition, required=False, hook=None, download=True):
     if condition:
         if enable_flagtree_third_party(name):
             submodule = utils.flagtree_submodules[name]
-            downloader.download(module=submodule, required=required)
+            # A caller that already has the artifacts (e.g. a flagcx wheel) may
+            # skip fetching the source tree while still running the hook.
+            if download:
+                downloader.download(module=submodule, required=required)
             hook_call = get_hook_instance(hook)
             if hook_call:
                 hook_call(configs=configs, backend=submodule, cache=cache)
@@ -931,7 +934,14 @@ if relocate_flagcx:
 
 flagcx_wheel = PathFinder.find_spec("flagcx", sys.path)
 is_download_flagcx = DIST_DEV_MODE and (flagtree_backend or "nvidia") in FLAGCX_SUPPORT_BACKENDS
-download_flagtree_third_party("flagcx", condition=is_download_flagcx, hook="handle_flagcx", required=True)
+# Enflame: a build machine that already has the flagcx wheel needs no submodule;
+# the registrar stages the prebuilt payload from that wheel. Every other backend
+# keeps the community flow.
+is_enflame_flagcx = (flagtree_backend or "nvidia") == "enflame"
+fetch_flagcx_source = is_download_flagcx and not (is_enflame_flagcx and flagcx_wheel)
+download_flagtree_third_party("flagcx", condition=is_download_flagcx, hook="handle_flagcx",
+                              required=fetch_flagcx_source,
+                              download=fetch_flagcx_source)
 
 download_flagtree_third_party("cuda-tile", condition=(flagtree_backend == "tileir"), required=True)
 
