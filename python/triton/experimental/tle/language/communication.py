@@ -20,6 +20,7 @@
 
 import importlib
 import os
+from contextlib import contextmanager
 
 from triton._flagtree_backend import FLAGTREE_BACKEND
 
@@ -33,6 +34,27 @@ _runtime = None
 FLAGCX_LIB_PATH = ""
 FLAGCX_INCLUDE_PATH = ""
 
+
+# Optional per-backend adapter (MUSA). NVIDIA/Iluvatar on main only export
+# flagcx_rt_conf; fall back to CUDA/NCCL defaults for those backends.
+class _CudaFlagCXBackendAdapter:
+    device_type = "cuda"
+    distributed_backend_name = "nccl"
+
+    @property
+    def allocator_class(self):
+        from torch.cuda.memory import CUDAPluggableAllocator
+        return CUDAPluggableAllocator
+
+    @property
+    def device_module(self):
+        import torch
+        return torch.cuda
+
+    @contextmanager
+    def compile_allocator_guard(self):
+        yield
+
 try:
     _backend = importlib.import_module(f"triton.backends.{FLAGTREE_BACKEND or 'nvidia'}.distributed")
     flagcx_rt_conf = _backend.flagcx_rt_conf
@@ -40,17 +62,19 @@ try:
     if _runtime is not None:
         device_type = _runtime.name
     else:
-        backend_adapter = _backend.backend_adapter
+        backend_adapter = getattr(_backend, "backend_adapter", None) or _CudaFlagCXBackendAdapter()
         device_type = backend_adapter.device_type
     enabled = flagcx_rt_conf.is_available
 except Exception:
     enabled = False
+    backend_adapter = _CudaFlagCXBackendAdapter()
 
 if enabled:
     from .flagcx_wrapper import (
         FLAGCXLibrary,
         flagcxDevCommRequirements,
         flagcxUniqueId,  # noqa: F401
+        FLAGCX_WIN_ASYMMETRIC,
         FLAGCX_WIN_COLL_SYMMETRIC,
     )
     import tempfile
@@ -286,9 +310,15 @@ def create_dist_tensor(buf_tensor):
     buf_ptr = buf_tensor.data_ptr()
     buf_size = buf_tensor.numel() * buf_tensor.element_size()
 
-    # Register buffer with symmetric window for LSA
-    win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=FLAGCX_WIN_COLL_SYMMETRIC)
-    print(f"[Rank {rank}] Window registered (symmetric)")
+    # MUSA lacks VMM/flat-map support, so SYMMETRIC windows are rejected by
+    # FlagCX. Same-node dual-GPU can use ASYMMETRIC + legacy IPC peer pointers.
+    win_flags = (
+        FLAGCX_WIN_ASYMMETRIC
+        if getattr(backend_adapter, "device_type", "") in ("musa", "mtgpu")
+        else FLAGCX_WIN_COLL_SYMMETRIC
+    )
+    win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=win_flags)
+    print(f"[Rank {rank}] Window registered (flags=0x{win_flags:x})")
 
     if dev_comm is None:
         # All registered buffers share the communicator and its synchronization slots.
@@ -325,5 +355,19 @@ def create_dist_tensor(buf_tensor):
     dist.barrier()
 
     from triton.runtime import DistributedRtContext
+    # Positional (mem, comm): DistributedRtContext stores them as
+    # (_comm_ptr, _mem_ptr) but __getitem__ returns [_comm_ptr, _mem_ptr],
+    # so index 0 is mem and index 1 is comm for remote()/shard_id().
     ctx = DistributedRtContext(dev_mem_dptr.value, dev_comm_dptr.value)
     return ctx
+
+
+def runtime_device_dptr(ctx):
+    """Unpack ``(mem_ptr, comm_ptr)`` for MUSA kernel launches.
+
+    MUSA illegally faults on constexpr-folded absolute device addresses
+    (``inttoptr`` immediates in the kernel). Callers should pass the returned
+    ints as ``do_not_specialize`` kernel arguments and rebuild
+    ``device_dptr = (mem_ptr, comm_ptr)`` inside the ``@triton.jit`` body.
+    """
+    return int(ctx[0]), int(ctx[1])
