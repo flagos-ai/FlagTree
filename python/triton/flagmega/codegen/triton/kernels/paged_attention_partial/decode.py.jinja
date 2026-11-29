@@ -196,6 +196,14 @@ def {{ paged_attention_partial_symbol | default("_flagmega_paged_attention_parti
             # promote this mixed expression before tl.load sees it.
             key_base = key_base.to(tl.int64)
             value_base = key_base + block_size * num_kv_heads * head_dim
+{% if paged_attention_partial_value_with_key %}
+{{ paged_attention_partial_value_load() }}
+{% endif %}
+{% if paged_attention_partial_next_block_ids %}
+            next_physical_block = tl.load(
+                block_table + tl.minimum(tl.maximum(token_begin + (((steps - 2 - step) if online_bf16 and reverse_softmax else (step + 1)) * step_width) + token_lane, 0), token_last) // block_size
+            )
+{% endif %}
             if online_bf16:
                 score = _flagmega_paged_attention_qk_mma(
                     query_value, kv_cache, key_base, valid, head_dim, token_tile) * scale
@@ -213,14 +221,6 @@ def {{ paged_attention_partial_symbol | default("_flagmega_paged_attention_parti
                 )
 {% endif %}
                 score = tl.sum(key_value * query_value[None, :], axis=1) * scale
-{% if paged_attention_partial_value_with_key %}
-{{ paged_attention_partial_value_load() }}
-{% endif %}
-{% if paged_attention_partial_next_block_ids %}
-            next_physical_block = tl.load(
-                block_table + tl.minimum(tl.maximum(token_begin + (((steps - 2 - step) if online_bf16 and reverse_softmax else (step + 1)) * step_width) + token_lane, 0), token_last) // block_size
-            )
-{% endif %}
             score = tl.where(valid, score, -float("inf"))
 {% if paged_attention_partial_row_softmax %}
             updated_max = tl.maximum(row_max, score)

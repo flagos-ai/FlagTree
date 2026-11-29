@@ -27,11 +27,14 @@ def test_public_composite_loading_preserves_shared_pool(monkeypatch, tmp_path, s
         return self
 
     monkeypatch.setattr(GeneratedTirCallGraphModule, "load", allocate)
+    source = tmp_path / "generated_kernels.py"
+    source.write_text("def run():\n    pass\n", encoding="utf-8")
     manifest = {
         "status": "executable",
         "target": "nvidia-sm90",
-        "codegen_backend": "cpp",
-        "codegen": {"kind": "composite-adapter-test"},
+        "semantic_hash": "0" * 64,
+        "codegen_backend": "triton",
+        "codegen": {"kind": "tir_call_graph/v1", "source": source.name, "symbol": "run"},
     }
     monkeypatch.setattr(loader, "load_artifact", lambda *a, **k: (manifest, None))
     monkeypatch.setattr(loader.package_registry, "resolve", lambda *a: SimpleNamespace(factory=lambda *a: runtime))

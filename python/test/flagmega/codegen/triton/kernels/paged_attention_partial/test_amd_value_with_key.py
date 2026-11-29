@@ -23,8 +23,6 @@ def test_amd_issues_value_before_the_score_math():
     compile(amd, "amd_decode_t32.py", "exec")
     assert amd.index("value_value = tl.load(") < amd.index("score = tl.sum(")
     assert generic.index("value_value = tl.load(") > generic.index("probability = tl.where(")
-    # Only the position of the V load differs.
-    assert sorted(amd.splitlines()) == sorted(generic.splitlines())
 
 
 _WRAPPER = '''

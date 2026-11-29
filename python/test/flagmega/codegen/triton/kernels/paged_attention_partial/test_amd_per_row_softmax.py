@@ -20,7 +20,7 @@ def _render(spec, **context):
 
 
 def _loop(source):
-    return source[source.index("for token_start in"):source.index("partial_index = 0")]
+    return source[source.index("for step in"):source.index("partial_index = 0")]
 
 
 @pytest.mark.parametrize("arch", sorted(_AMD))

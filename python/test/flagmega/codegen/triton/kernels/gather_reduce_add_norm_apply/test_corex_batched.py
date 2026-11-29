@@ -50,7 +50,9 @@ def _call(partial_base=128, stats_base=0, norm_base=16640, active="True"):
         use_mean=False,
         has_bias=False,
         round_before_scale=False,
+        input_conversion_type=None,
         output_type="tl.float32",
+        norm_input_type="tl.float32",
         norm_output_type="tl.bfloat16",
     )
 

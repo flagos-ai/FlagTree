@@ -11,7 +11,7 @@ def test_mma_template_contains_only_the_local_shard_microkernel():
     registry = TritonTemplateRegistry()
     spec = KernelTemplateSpec("block_fp8", "mma", "nvidia", "sm90")
 
-    source = registry.render_kernel(spec, {"tn": 16}).source
+    source = registry.render_kernel(spec, {"tn": 16, "num_warps": 4}).source
 
     compile(source, "block_fp8_mma.py", "exec")
     assert "def _flagmega_block_linear_local_tile(" in source

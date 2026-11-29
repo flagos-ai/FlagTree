@@ -1,26 +1,20 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
-"""Rank-zero by-value parameters are not the scalar-element tensor ABI.
-
-The existing scalar entry arithmetic limitation must stay an explicit error;
-changing the tensor tile must not reinterpret scalar values as pointers.
-"""
+"""Rank-zero elementwise operations read the by-value entry ABI."""
 
 from dataclasses import replace
 
 import pytest
 
 from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton import render_triton_package
+from triton.flagmega.codegen.triton import describe_tir_package, render_tir_package
 from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import CodegenError
 from triton.flagmega.targets import NvidiaSm90Target
 from triton.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
 
 
-@pytest.mark.parametrize("tile", (1, 256))
-@pytest.mark.parametrize("variant", ("add", "mul", "silu", "cast"))
-def test_rank_zero_arithmetic_is_not_silently_lowered_as_tensor_pointer(tmp_path, tile, variant):
+@pytest.mark.parametrize("variant,tile", (("add", 256), ("mul", 1), ("silu", 1), ("cast", 256)))
+def test_rank_zero_arithmetic_reads_by_value_parameters(tile, variant):
 
     class Graph(fm.Module):
 
@@ -41,5 +35,14 @@ def test_rank_zero_arithmetic_is_not_silently_lowered_as_tensor_pointer(tmp_path
     compiler = Compiler()
     compiler.target = NvidiaSm90Target(triton_implementation_model=replace(model, implementations=implementations))
     final = compiler.compile(Graph(dialect="nn", stage="frozen_constants", entry="main").build()).module
-    with pytest.raises(CodegenError, match="scalar values are not buffer pointers"):
-        render_triton_package(final, tmp_path / "generated")
+    package = describe_tir_package(final)
+    call, = (value for value in package["render_calls"] if value["family"] == "elementwise")
+    assert call["lhs"] == "value"
+    assert call["lhs_scalar_type"] == "tl.bfloat16"
+    if variant in {"add", "mul"}:
+        assert call["rhs"] == "value"
+        assert call["rhs_scalar_type"] == "tl.bfloat16"
+    assert call["tile"] == tile and call["local_capacity"] == 1
+    source = render_tir_package(package, "rank_zero")
+    compile(source, "rank_zero.py", "exec")
+    assert "tl.cast(value, tl.bfloat16)" in source

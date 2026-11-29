@@ -86,6 +86,7 @@ def test_mma_attention_merges_unequal_nonempty_shard_maxima(tmp_path, length):
         buffers[names[0]] = output
     arguments = [buffers[str(argument["buffer"])] for argument in runtime.external_arguments]
     runtime.prepare(*arguments)
+    assert any("fence.proxy.async.global;" in program.compiled_kernel.asm["ptx"] for program in runtime._prepared)
     runtime.run_into(*arguments)
     scores = torch.einsum("qhd,khd->hqk",
                           query.reshape(1, 16, 128).float(),

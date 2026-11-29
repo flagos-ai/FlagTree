@@ -4,7 +4,7 @@
 
 Small random values plus an absolute tolerance can conceal permutations or
 wrong slice boundaries. An integer-valued RHS and one-hot LHS require exact
-answers even with BF16 split-K partials.
+answers. A dense dyadic LHS also checks the FP32 partial-write contract.
 """
 
 import pytest
@@ -53,24 +53,23 @@ def test_packed_qkv_exact_basis_coordinates(tmp_path, request, module_fixture):
                                        msg=lambda message: f"{name}, K={k}: {message}")
 
     # This fixture selects K64 block-cyclic partitioning on eight K owners.
-    # Dyadic operands make all FP32 dot/add operations exact. Only the typed
-    # BF16 partial write and the final BF16 boxing write may round; a full-K
-    # torch.matmul oracle would incorrectly erase the first boundary.
+    # Dyadic operands make all FP32 dot/add operations exact. The typed combine
+    # sums FP32 owner partials before the final BF16 cast.
     k = torch.arange(2048)
     dyadic = (((k * 7) % 17 - 8).double() / 128).reshape(1, -1)
     value.copy_(dyadic.to(torch.bfloat16))
     runtime.run_into(value, *outputs)
     torch.cuda.synchronize()
-    distinguishes_full_k = False
+    distinguishes_early_rounding = False
     for name, output in zip(names, outputs):
         partials = []
         for owner in range(8):
             indices = (k // 64) % 8 == owner
             partial = dyadic[:, indices] @ weights[name][indices].double()
             partials.append(partial.to(torch.bfloat16).double())
-        expected = torch.stack(partials).sum(0).to(torch.bfloat16)
-        full_k = (dyadic @ weights[name].double()).to(torch.bfloat16)
-        distinguishes_full_k |= not torch.equal(expected, full_k)
+        early_rounding = torch.stack(partials).sum(0).to(torch.bfloat16)
+        expected = (dyadic @ weights[name].double()).to(torch.bfloat16)
+        distinguishes_early_rounding |= not torch.equal(expected, early_rounding)
         torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
-    assert distinguishes_full_k, "The oracle must exercise BF16 partial rounding"
+    assert distinguishes_early_rounding, "The oracle must detect early BF16 rounding"
     assert runtime.resource_report["spill_bytes"] == 0

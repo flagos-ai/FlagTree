@@ -18,7 +18,7 @@ def _render(spec, **context):
 
 
 def _loop(source):
-    return source[source.index("for token_start in"):source.index("running_max = tl.max(row_max")]
+    return source[source.index("for step in"):source.index("running_max = tl.max(row_max")]
 
 
 def test_gfx1100_resolves_its_own_template():
@@ -32,14 +32,14 @@ def test_gfx1100_resolves_its_own_template():
 def test_gfx1100_tile_loads_are_unmasked_and_block_ids_load_one_tile_ahead():
     source = _render(_GFX1100)
     compile(source, "gfx1100_decode_t16.py", "exec")
-    prologue = source[:source.index("for token_start in")]
+    prologue = source[:source.index("for step in")]
     loop = _loop(source)
     assert "next_physical_block = tl.load(" in prologue
     assert "mask=" not in loop
     assert "physical_block = next_physical_block" in loop
-    # The next tile's block ids are requested after this tile's K/V, before any math on them.
+    # The next tile's block ids are requested while this tile's loads are in flight.
     assert loop.index("value_value = tl.load(") < loop.index("next_physical_block = tl.load(")
-    assert loop.index("next_physical_block = tl.load(") < loop.index("score = tl.sum(")
+    assert loop.index("next_physical_block = tl.load(") < loop.index("if online_bf16:")
 
 
 @pytest.mark.parametrize(

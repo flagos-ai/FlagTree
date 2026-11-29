@@ -4,7 +4,6 @@
 
 import subprocess
 import sys
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -59,8 +58,8 @@ def test_value_first_fma_preserves_the_unrounded_residual():
     post = torch.full((1, 4), 1 + 2**-23)
     comb = torch.zeros((1, 4, 4))
     comb[:, 0] = 1.
-    attrs = {"output_dtype": "float32", "accumulation_mode": "value_fma_first"}
-    actual = MhcPost.evaluate(SimpleNamespace(attrs=attrs), (value, residual, post, comb), SimpleNamespace(torch=torch))
+    actual, = TorchEvaluator(DictWeightResolver({})).run(PostCarry().build(),
+                                                         dict(value=value, residual=residual, post=post, comb=comb))
     expected = torch.full((1, 4, 8), 3 * 2**-24)
     torch.testing.assert_close(actual.float(), expected, rtol=0, atol=0)
     assert actual.dtype == torch.float32
@@ -73,8 +72,8 @@ def test_post_accumulates_all_residuals_in_source_order():
     residual = torch.ones((1, 4, 8), dtype=torch.bfloat16)
     post = torch.zeros((1, 4))
     comb = torch.tensor([2**24, 1., -(2**24), 2.]).view(1, 4, 1).expand(1, 4, 4)
-    attrs = {"output_dtype": "float32", "accumulation_mode": "value_fma_first"}
-    actual = MhcPost.evaluate(SimpleNamespace(attrs=attrs), (value, residual, post, comb), SimpleNamespace(torch=torch))
+    actual, = TorchEvaluator(DictWeightResolver({})).run(PostCarry().build(),
+                                                         dict(value=value, residual=residual, post=post, comb=comb))
     torch.testing.assert_close(actual, torch.full_like(actual, 2.), rtol=0, atol=0)
 
 

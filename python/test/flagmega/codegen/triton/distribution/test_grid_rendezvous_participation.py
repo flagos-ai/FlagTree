@@ -179,8 +179,10 @@ def test_exclusive_cache_update_rendezvous_then_latent_attention(tmp_path, sched
     require_nvidia_sm90()
     # Bound the child lifetime: the regression was a device barrier deadlock.
     result = subprocess.run(
-        [sys.executable, str(Path(__file__).resolve()),
-         str(tmp_path), schedule],
+        [
+            sys.executable, "-m", "python.test.flagmega.codegen.triton.distribution.test_grid_rendezvous_participation",
+            str(tmp_path), schedule
+        ],
         env=dict(os.environ, OMP_NUM_THREADS="4", MKL_NUM_THREADS="4"),
         capture_output=True,
         text=True,

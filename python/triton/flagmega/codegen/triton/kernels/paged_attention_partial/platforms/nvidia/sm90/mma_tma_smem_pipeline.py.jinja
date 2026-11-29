@@ -131,7 +131,10 @@ def {{ call.symbol }}__producer(
 {% set value_writer = call.pipeline_channels[1].writer_parameter %}
     # Caller readiness acquires published KV writes; bridge their generic
     # global proxy to this issuer's subsequent async-global TMA reads.
-    tle.gpu.fence_proxy_async_global()
+    tl.inline_asm_elementwise(
+        "fence.proxy.async.global; mov.b32 $0, 0;", "=r,~{memory}", (),
+        dtype=tl.int32, is_pure=False, pack=1,
+    )
     tle.gpu.tensor_map_fenceproxy_acquire({{ call.key_descriptor }})
     tle.gpu.tensor_map_fenceproxy_acquire({{ call.value_descriptor }})
     attention_state_offsets = 0

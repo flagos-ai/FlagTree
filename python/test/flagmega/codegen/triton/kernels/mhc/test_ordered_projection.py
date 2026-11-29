@@ -3,11 +3,11 @@
 """The ordered coefficient/RMS contract survives codegen and packing."""
 
 import importlib.util
-from pathlib import Path
 
 import pytest
 import torch
 from triton.flagmega import ir as fm
+from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
 from triton.flagmega.compiler import Compiler
 from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from triton.flagmega.runtime import load
@@ -20,14 +20,12 @@ from python.test.flagmega.ir.ops.nn.test_mhc_ordered_projection import module, s
 def test_device_projection_matches_independent_scalar_fmaf(tmp_path, hc, hidden, splits, warps):
     _skip_without_sm90(torch)
     import triton.experimental.tle.language as tle
-    import triton.flagmega.codegen.triton as codegen
-
-    template = Path(codegen.__file__).parent / "kernels/mhc_pre/_stream_projection.py.jinja"
+    projection = TritonTemplateRegistry().render("kernels/mhc_pre/_stream_projection.py.jinja", {})
     source = """import triton
 import triton.language as tl
 import triton.experimental.tle.language as tle
 import triton.language.extra.cuda.libdevice as libdevice
-""" + template.read_text() + """
+""" + projection + """
 @triton.jit
 def kernel(X, W, Y, S, HC: tl.constexpr, H: tl.constexpr, SPLITS: tl.constexpr,
            DL: tl.constexpr, SL: tl.constexpr, ML: tl.constexpr):
