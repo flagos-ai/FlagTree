@@ -68,19 +68,6 @@ def test_k_sharded_projection_and_bf16_partial_collective(tmp_path):
         dist.destroy_process_group()
 
 
-@pytest.fixture(scope='module')
-def fresh_tp4_device_group():
-    import torch
-    import torch.distributed as dist
-    device = f"cuda:{os.environ['LOCAL_RANK']}"
-    torch.cuda.set_device(device)
-    if torch.cuda.get_device_capability() != (9, 0):
-        pytest.skip('requires SM90')
-    dist.init_process_group('gloo')
-    yield device
-    dist.destroy_process_group()
-
-
 @pytest.mark.skipif(os.environ.get('WORLD_SIZE') != '4', reason='requires torchrun with four SM90 GPUs')
 @pytest.mark.parametrize('program_kind', ['ordinary', 'persistent'])
 def test_fresh_dynamic_k_partition_handoff_and_graph(tmp_path, program_kind, fresh_tp4_device_group):
