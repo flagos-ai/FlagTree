@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: MIT
 """Host-local proof reuse for unchanged, already verified source snapshots.
 
-The identity includes ctime as well as mtime: restoring a modified file's size
-and mtime cannot reuse its old proof. Copies and replaced inodes require a new
-byte audit. A publisher can also register the proof supplied by its stable,
+The identity includes ctime as well as mtime. A proof starts after the kernel
+clock has advanced past that ctime, so two updates in the same clock tick
+cannot share a proof. A publisher can register the proof supplied by its
 validated source and completed byte-preserving snapshot operation.
 """
 
@@ -14,12 +14,15 @@ import json
 import os
 import socket
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
 from triton.flagmega.errors import ArtifactError
 
-_SCHEMA = "flagmega.verified-source-file/v1"
+_SCHEMA = "flagmega.verified-source-file/v2"
+# Linux uses this clock for inode updates on kernels with coarse timestamps.
+_CLOCK_REALTIME_COARSE = 5
 
 
 def file_identity(path: Path) -> tuple[int, ...]:
@@ -67,6 +70,16 @@ def _require_unchanged(path, identity):
         raise ArtifactError(f"Rdata source changed while verifying its hash: {path}.")
 
 
+def _wait_past_ctime(ctime_ns: int) -> bool:
+    while time.clock_gettime_ns(_CLOCK_REALTIME_COARSE) <= ctime_ns:
+        # A future ctime can follow a wall-clock correction or come from a
+        # remote mount. The local clock cannot qualify the receipt then.
+        if ctime_ns > time.time_ns():
+            return False
+        time.sleep(0.001)
+    return True
+
+
 def remember_snapshot_digest(path: Path, digest: str, identity: tuple[int, ...]) -> None:
     """Register the publisher's copy proof, bound to its observed file version.
 
@@ -74,8 +87,10 @@ def remember_snapshot_digest(path: Path, digest: str, identity: tuple[int, ...])
     This function does not establish that premise by hashing the destination.
     """
     with _locked_receipt(identity, digest) as receipt:
+        reusable = _wait_past_ctime(identity[-1])
         _require_unchanged(path, identity)
-        _write_receipt(receipt, _proof(identity, digest))
+        if reusable:
+            _write_receipt(receipt, _proof(identity, digest))
 
 
 def verified_source_digest(path: Path, expected: str, hash_file) -> str:
@@ -83,15 +98,17 @@ def verified_source_digest(path: Path, expected: str, hash_file) -> str:
     identity = file_identity(path)
     proof = _proof(identity, expected)
     with _locked_receipt(identity, expected) as receipt:
+        reusable = _wait_past_ctime(identity[-1])
         _require_unchanged(path, identity)
-        try:
-            cached = json.loads(receipt.read_text())
-        except (FileNotFoundError, json.JSONDecodeError, UnicodeError):
-            cached = None
-        if cached == proof:
-            return expected
+        if reusable:
+            try:
+                cached = json.loads(receipt.read_text())
+            except (FileNotFoundError, json.JSONDecodeError, UnicodeError):
+                cached = None
+            if cached == proof:
+                return expected
         actual = hash_file(path)
         _require_unchanged(path, identity)
-        if actual == expected:
+        if reusable and actual == expected:
             _write_receipt(receipt, proof)
         return actual

@@ -40,6 +40,7 @@ def _worker(artifact, elements):
         runtime.close()
 
 
+@pytest.mark.multi_gpu
 @pytest.mark.parametrize("variant", ["rms", "persistent_rms"])
 @pytest.mark.parametrize("elements", [16, 2176])
 @pytest.mark.parametrize("hierarchy,levels", [((4, 2, 4), "cbb"), ((2, 4, 4), "bcb")])

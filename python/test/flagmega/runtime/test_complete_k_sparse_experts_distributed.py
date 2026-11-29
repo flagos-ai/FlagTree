@@ -35,6 +35,7 @@ def device_group():
     dist.destroy_process_group()
 
 
+@pytest.mark.multi_gpu
 @pytest.mark.skipif(os.environ.get("WORLD_SIZE") not in ("2", "4"), reason="requires torchrun on two/four SM90 GPUs")
 @pytest.mark.parametrize("task_n,packed,chip_rows,reduction", [(32, False, 512, 4096), (32, True, 512, 4096),
                                                                (64, True, 640, 1536)])

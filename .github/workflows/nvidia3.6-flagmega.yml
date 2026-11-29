@@ -73,6 +73,9 @@ jobs:
 
       - name: Build FlagTree with FlagMega
         if: ${{ steps.check_backend.outputs.should_skip != 'true' }}
+        env:
+          DIST_DEV: '1'
+          FLAGCX_RECOMPILE: 'ON'
         shell: bash
         run: |
           source ~/env-3.6.sh
@@ -94,8 +97,10 @@ jobs:
 
       - name: Run FlagMega tests
         if: ${{ steps.check_backend.outputs.should_skip != 'true' }}
+        env:
+          DIST_DEV: '1'
         shell: bash
         run: |
           source ~/env.sh
           source "$FLAGMEGA_VENV/bin/activate"
-          python3 -m pytest --durations=30 python/test/flagmega
+          python3 -m pytest --durations=30 -m 'not multi_gpu' python/test/flagmega

@@ -15,6 +15,7 @@ from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
 from python.test.flagmega.ir.ops.nn.test_partitioned_linear import graph
 
 
+@pytest.mark.multi_gpu
 @pytest.mark.skipif(os.environ.get("WORLD_SIZE") != "4", reason="requires torchrun with four SM90 GPUs")
 def test_k_sharded_projection_and_bf16_partial_collective(tmp_path):
     import torch
@@ -68,6 +69,7 @@ def test_k_sharded_projection_and_bf16_partial_collective(tmp_path):
         dist.destroy_process_group()
 
 
+@pytest.mark.multi_gpu
 @pytest.mark.skipif(os.environ.get('WORLD_SIZE') != '4', reason='requires torchrun with four SM90 GPUs')
 @pytest.mark.parametrize('program_kind', ['ordinary', 'persistent'])
 def test_fresh_dynamic_k_partition_handoff_and_graph(tmp_path, program_kind, fresh_tp4_device_group):

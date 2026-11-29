@@ -106,6 +106,7 @@ def _worker(artifact, lanes):
         runtime.close()
 
 
+@pytest.mark.multi_gpu
 @pytest.mark.parametrize("lanes", (1, 8))
 def test_exclusive_norm_gathers_peer_shards_before_reading_poisoned_workspace(tmp_path, lanes):
     torch = pytest.importorskip("torch")

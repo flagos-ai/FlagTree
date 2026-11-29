@@ -93,6 +93,7 @@ def device_group():
     dist.destroy_process_group()
 
 
+@pytest.mark.multi_gpu
 @pytest.mark.skipif(os.environ.get('WORLD_SIZE') != '4', reason='requires four SM90 GPUs under torchrun')
 @pytest.mark.parametrize('kind', ('ordinary', 'persistent'))
 @pytest.mark.parametrize('local_k', (512, 3072))

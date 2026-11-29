@@ -658,7 +658,8 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                 raise RuntimeContractError("Chip/node launch requires an initialized distributed device context.")
             context_arguments = (self._device_dptr, )
             if self._context_argument_names in (DEVICE_CONTEXT_HANDLES, DEVICE_CONTEXT_ARGUMENTS):
-                context_arguments = self._device_dptr.get_packed_data()
+                # Match the memory/communicator indices read by TLE device ops.
+                context_arguments = (int(self._device_dptr[0]), int(self._device_dptr[1]))
                 if self._context_argument_names == DEVICE_CONTEXT_ARGUMENTS:
                     # Injection changes the compiled entry and launcher ABI.
                     # Keep that decision in the specialization key even though

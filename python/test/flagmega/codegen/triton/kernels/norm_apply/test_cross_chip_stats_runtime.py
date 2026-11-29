@@ -83,6 +83,7 @@ def _worker(artifact, use_mean):
         runtime.close()
 
 
+@pytest.mark.multi_gpu
 @pytest.mark.parametrize("lanes,use_mean,split_axes", [
     (1, False, (0, 2)),
     (8, False, (0, 2)),

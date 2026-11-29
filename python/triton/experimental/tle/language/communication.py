@@ -162,6 +162,27 @@ def get_mem_pool():
     return _mem_pool
 
 
+def allocate_dist_tensor(shape, *, dtype, device):
+    """Allocate a tensor at the base of a CUDA allocation for FlagCX IPC."""
+    if not enabled:
+        raise RuntimeError("FlagCX/TLE is unavailable")
+    shape = (shape, ) if isinstance(shape, int) else tuple(shape)
+    if not shape or any(size <= 0 for size in shape):
+        raise ValueError(f"symmetric tensor shape must be positive, got {shape}")
+
+    import torch
+
+    init_communicator()
+    # CUDA IPC maps the allocation base. An exclusive pool keeps the tensor
+    # at offset zero, even when the default allocator has partially used blocks.
+    with torch.cuda.device(device):
+        pool = torch.cuda.MemPool()
+        with torch.cuda.use_mem_pool(pool):
+            tensor = torch.empty(shape, dtype=dtype, device=device)
+    tensor._tle_window_pool = pool
+    return tensor
+
+
 def _cleanup_flagcx_mem_pool():
     global _mem_pool
     _mem_pool = None

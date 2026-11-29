@@ -103,6 +103,7 @@ def test_resumed_global_statistics_tree_requires_sm90(tmp_path, monkeypatch):
         write_artifact(_selected_module(False), tmp_path / "invalid", target="nvidia-sm90", emit_executable=True)
 
 
+@pytest.mark.multi_gpu
 @pytest.mark.parametrize("use_mean", [False, True])
 def test_global_statistics_tree_matches_complete_reduction(tmp_path, use_mean):
     if torch.cuda.device_count() < 4 or any(torch.cuda.get_device_capability(rank) != (9, 0) for rank in range(4)):

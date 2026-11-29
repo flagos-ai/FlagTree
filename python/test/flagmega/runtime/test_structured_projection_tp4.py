@@ -20,6 +20,7 @@ CASES = [
 ]
 
 
+@pytest.mark.multi_gpu
 @pytest.mark.skipif(os.environ.get('WORLD_SIZE') != '4', reason='requires torchrun with four SM90 GPUs')
 @pytest.mark.parametrize('kind,trips,second', CASES)
 def test_device_structured_projection_tp4(tmp_path, fresh_tp4_device_group, kind, trips, second):

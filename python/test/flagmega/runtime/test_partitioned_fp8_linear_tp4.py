@@ -34,6 +34,7 @@ def device_group():
     dist.destroy_process_group()
 
 
+@pytest.mark.multi_gpu
 @pytest.mark.skipif(os.environ.get("WORLD_SIZE") != "4", reason="requires torchrun with four SM90 GPUs")
 @pytest.mark.parametrize("ownership", ("partition", "rows"))
 @pytest.mark.parametrize("lanes", ((), (2, 4)))

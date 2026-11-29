@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Persistent communication storage must survive scratch reuse in one window."""
 
+import ctypes
 from types import SimpleNamespace
 
 import torch
@@ -90,3 +91,22 @@ def test_load_reserves_and_initializes_persistent_window_tail(monkeypatch):
     assert (runtime._device_window[4096:] == 0).all()
     scratch.fill_(77)
     assert (runtime._device_window[4096:] == 0).all()
+
+
+@pytest.mark.skipif(torch.version.cuda is None or not torch.cuda.is_available(), reason="requires CUDA")
+def test_symmetric_window_starts_at_the_cuda_allocation_base(monkeypatch):
+    monkeypatch.setattr(tle.communication, "enabled", True)
+    initialized = []
+    monkeypatch.setattr(tle.communication, "init_communicator", lambda: initialized.append(True))
+    _live_allocations = [torch.empty(size, dtype=torch.uint8, device="cuda") for size in (257, 513)]
+    window = tle.allocate_dist_tensor((3, 64), dtype=torch.float32, device="cuda")
+
+    query = ctypes.CDLL("libcuda.so.1").cuMemGetAddressRange_v2
+    query.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_size_t), ctypes.c_uint64]
+    query.restype = ctypes.c_int
+    base, size = ctypes.c_uint64(), ctypes.c_size_t()
+    assert query(ctypes.byref(base), ctypes.byref(size), window.data_ptr()) == 0
+    assert window.data_ptr() == base.value
+    assert tuple(window.shape) == (3, 64)
+    assert window.dtype == torch.float32
+    assert initialized == [True]

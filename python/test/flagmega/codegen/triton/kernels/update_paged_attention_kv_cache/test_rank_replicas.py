@@ -55,6 +55,7 @@ def _worker(artifact):
         runtime.close()
 
 
+@pytest.mark.multi_gpu
 @pytest.mark.parametrize("hierarchy,levels", [((4, 2, 2), "cbb"), ((2, 4, 2), "bcb")])
 def test_paged_cache_updates_each_rank_replica(tmp_path, hierarchy, levels):
     torch = pytest.importorskip("torch")

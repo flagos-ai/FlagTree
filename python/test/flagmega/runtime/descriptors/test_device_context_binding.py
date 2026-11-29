@@ -13,6 +13,15 @@ from .helpers import single_spec
 from .test_call_graph_runtime_binding import _Prepared
 
 
+class _WindowContext:
+
+    def __init__(self, lite):
+        self.is_lite_mode = lite
+
+    def __getitem__(self, index):
+        return (11, 22)[index]
+
+
 def _runtime(monkeypatch, abi, *, lite=False, descriptor_name='weight_descriptor'):
     monkeypatch.setattr(runtime_module, 'verify_buffer_plan', lambda module: object())
     names = ('device_mem_ptr', 'device_comm_ptr') if abi else ('device_dptr', )
@@ -32,7 +41,7 @@ def _runtime(monkeypatch, abi, *, lite=False, descriptor_name='weight_descriptor
     if abi:
         codegen['device_context_abi'] = abi
     result = GeneratedTirCallGraphModule(None, {'codegen': codegen}, SimpleNamespace(metadata={}), object())
-    result._device_dptr = SimpleNamespace(get_packed_data=lambda: (11, 22), is_lite_mode=lite)
+    result._device_dptr = _WindowContext(lite)
     result._mark_loaded('cpu')
     prepared, captured = _Prepared(), {}
 

@@ -135,6 +135,7 @@ def owned_state_device_group():
     dist.destroy_process_group()
 
 
+@pytest.mark.multi_gpu
 @pytest.mark.skipif(os.environ.get("WORLD_SIZE") != "2", reason="requires torchrun on two idle SM90 GPUs")
 @pytest.mark.parametrize("view_results", [False, True])
 @pytest.mark.parametrize("captured", [False, True])

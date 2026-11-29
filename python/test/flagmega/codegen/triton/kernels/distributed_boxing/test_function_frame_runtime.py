@@ -84,6 +84,7 @@ def _worker(artifact, reduction, depth):
         runtime.close()
 
 
+@pytest.mark.multi_gpu
 @pytest.mark.parametrize("depth", [1, 2])
 @pytest.mark.parametrize("reduction", [False, True])
 def test_cross_chip_boxing_in_nonzero_function_frame(tmp_path, reduction, depth):

@@ -56,6 +56,7 @@ def _worker(artifact):
         runtime.close()
 
 
+@pytest.mark.multi_gpu
 @pytest.mark.parametrize('levels', ['cbb', 'bcb'])
 def test_pair_publication_preserves_each_chip_cache_replica(tmp_path, levels):
     torch = pytest.importorskip('torch')

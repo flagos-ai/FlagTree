@@ -148,6 +148,7 @@ def _worker(artifact, case):
         runtime.close()
 
 
+@pytest.mark.multi_gpu
 @pytest.mark.parametrize("case", sorted(_CASES))
 def test_cross_chip_boxing_four_ranks(tmp_path, case):
     torch = pytest.importorskip("torch")

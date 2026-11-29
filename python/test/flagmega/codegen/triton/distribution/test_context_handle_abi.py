@@ -12,12 +12,11 @@ from pathlib import Path
 import pytest
 
 
-def _compile_context(package_path, memory, communication, mode_token=None):
+def _compile_context(package_path, memory, communication, mode_token):
     import torch
     from triton.flagmega.runtime.module import _torch_dtype
     from triton.flagmega.runtime.nvidia_launch import compilation_options
     from triton.flagmega.runtime.prepared import ResourceContract
-    from triton.runtime import DistributedRtContext
 
     path = Path(package_path)
     package = json.loads((path / 'codegen.json').read_text())
@@ -31,12 +30,9 @@ def _compile_context(package_path, memory, communication, mode_token=None):
                                           device='cuda')
     for pool in package['runtime_binding']['pools']:
         values[pool['name']] = torch.empty(256, dtype=torch.uint8, device='cuda')
-    DistributedRtContext._reset()
-    values['device_dptr'] = DistributedRtContext(int(communication), int(memory))
     values['device_mem_ptr'] = int(memory)
     values['device_comm_ptr'] = int(communication)
-    values['device_context_mode'] = (DistributedRtContext().is_lite_mode
-                                     if mode_token is None else bool(int(mode_token)))
+    values['device_context_mode'] = bool(int(mode_token))
     arguments = tuple(values[name] for name in package['signature_arguments'])
     contract = ResourceContract(compute_num_warps=package['num_warps'], resident_blocks_per_sm=1)
     kernel = getattr(generated, package['symbol']).run(*arguments, grid=tuple(package['grid']), warmup=True,
@@ -46,7 +42,7 @@ def _compile_context(package_path, memory, communication, mode_token=None):
     print(
         json.dumps({
             'kernel_hash': kernel.hash, 'constants': [int(memory), int(communication)], 'address_literals':
-            address_literals, 'lite_mode': DistributedRtContext().is_lite_mode
+            address_literals
         }), flush=True)
 
 
@@ -91,7 +87,7 @@ def test_context_addresses_do_not_recompile_the_same_generated_kernel(tmp_path):
              str(Path(__file__).resolve()),
              str(tmp_path),
              str(base + 0x1000),
-             str(base + 0xE00)], capture_output=True, text=True, timeout=120, check=False,
+             str(base + 0xE00), '0'], capture_output=True, text=True, timeout=120, check=False,
             env=dict(os.environ, FLAGTREE_LITE_DIST='0'))
         assert result.returncode == 0, result.stdout + result.stderr
         report = json.loads(result.stdout.splitlines()[-1])

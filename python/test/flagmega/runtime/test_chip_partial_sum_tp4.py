@@ -27,6 +27,7 @@ def device_group():
     dist.destroy_process_group()
 
 
+@pytest.mark.multi_gpu
 @pytest.mark.skipif(os.environ.get("WORLD_SIZE") != "4", reason="requires torchrun on four SM90 GPUs")
 @pytest.mark.parametrize("dtype,lanes", [("float32", ()), ("bfloat16", (2, 4))])
 def test_partial_sum_publishes_each_device_before_collective(tmp_path, dtype, lanes, device_group):
@@ -87,6 +88,7 @@ def test_partial_sum_publishes_each_device_before_collective(tmp_path, dtype, la
         dist.barrier()
 
 
+@pytest.mark.multi_gpu
 @pytest.mark.skipif(os.environ.get('WORLD_SIZE') != '4', reason='requires torchrun on four SM90 GPUs')
 @pytest.mark.parametrize('dtype,lanes', [('float32', ()), ('bfloat16', (2, 4))])
 def test_cross_mesh_partial_component_is_complete_before_the_collective(tmp_path, dtype, lanes, device_group):

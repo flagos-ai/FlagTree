@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
-from triton.flagmega.artifacts import pack_rdata, source_layout
+from triton.flagmega.artifacts import pack_rdata, source_layout, source_verification
 from triton.flagmega.artifacts import verify_rdata as audit_rdata
 from triton.flagmega.errors import ArtifactError
 
@@ -83,6 +83,38 @@ def test_same_size_mutation_invalidates_proof_even_when_mtime_is_restored(tmp_pa
     os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
     with pytest.raises(ArtifactError, match="source.*hash"):
         verify_rdata(assets, module=module)
+
+
+@pytest.mark.parametrize("published", [False, True], ids=["audited", "published"])
+def test_receipt_excludes_later_writes_in_the_same_clock_tick(tmp_path, monkeypatch, published):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "host-cache"))
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"a")
+    identity = source_verification.file_identity(source)
+    ctime = clock = identity[-1]
+
+    def advance_tick(_seconds):
+        nonlocal clock
+        clock += 1
+
+    # Model a filesystem whose ctime comes from the coarse kernel clock.
+    monkeypatch.setattr(
+        source_verification, "time",
+        SimpleNamespace(clock_gettime_ns=lambda _clock: clock, time_ns=lambda: clock, sleep=advance_tick),
+        raising=False)
+    monkeypatch.setattr(source_verification, "file_identity", lambda _path: (*identity[:-1], ctime))
+
+    expected = source_layout.hash_file(source)
+    if published:
+        source_verification.remember_snapshot_digest(source, expected, (*identity[:-1], ctime))
+    else:
+        assert source_verification.verified_source_digest(source, expected, source_layout.hash_file) == expected
+
+    source.write_bytes(b"b")
+    ctime = clock
+    actual = source_verification.verified_source_digest(source, expected, source_layout.hash_file)
+    assert actual == source_layout.hash_file(source)
+    assert actual != expected
 
 
 def test_replaced_inode_invalidates_a_previous_snapshot_proof(tmp_path, monkeypatch):
