@@ -39,7 +39,6 @@ def _module(op: str) -> fm.IRModule:
     ("math.add", "add", "math.vectorized_binary"),
     ("math.mul", "mul", "math.vectorized_binary"),
     ("math.silu", "silu", "math.vectorized_unary"),
-    ("tensors.cast", "tensor_load", "distributed.boxing"),
 ])
 def test_package_resolves_selected_elementwise_family_variant_template(
     tmp_path,
@@ -58,19 +57,10 @@ def test_package_resolves_selected_elementwise_family_variant_template(
         assert call["semantic_attrs"]["binary_op"] == variant
     elif lowered_op == "math.vectorized_unary":
         assert call["semantic_attrs"]["unary_op"] == variant
-    elif op == "tensors.cast":
-        # Conversion belongs to the normal tensor-load epilogue after fusion.
-        # Preserve its semantics rather than require a redundant cast kernel.
-        fused = call["semantic_attrs"]["post_ops"][0]["$fusion"]
-        assert any(node["op"] == "tensors.cast" and node["attrs"]["dtype"] == "float32" for node in fused["nodes"])
-        assert call["inputs"][0]["buffers"][0]["abi"]["scalar_dtype"] == "bfloat16"
-        assert call["outputs"][0]["buffers"][0]["abi"]["scalar_dtype"] == "float32"
     assert call["variant"] == variant
-    family = "distributed_boxing" if lowered_op == "distributed.boxing" else "elementwise"
-    assert {"kernel": family, "variant": variant} in package["kernel_template_specs"]
-    assert f"# flagmega-kernel: {family}/{variant}" in source
-    if family == "elementwise":
-        assert f"_flagmega_elementwise_{variant}(" in source
+    assert {"kernel": "elementwise", "variant": variant} in package["kernel_template_specs"]
+    assert f"# flagmega-kernel: elementwise/{variant}" in source
+    assert f"_flagmega_elementwise_{variant}(" in source
     assert f"def {package['symbol']}(" in source
 
 

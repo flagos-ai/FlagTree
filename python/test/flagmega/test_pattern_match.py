@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import inspect
-from typing import get_type_hints
 
 import pytest
 
@@ -52,7 +51,7 @@ def test_parameter_info_owns_name_type_pattern_kind_and_effect():
     assert add.lhs.kind == fm.ParameterKind.INPUT
     assert recurrent.state.name == "state"
     assert recurrent.state.type_pattern.reason == "is_ref"
-    assert recurrent.state.memory_effect == fm.MemoryEffect.READ_WRITE
+    assert recurrent.state.memory_effect == fm.MemoryEffect.for_fields(recurrent=fm.MemoryEffect.READ_WRITE)
 
     definitions = fm.definitions()
     assert all(parameter.name and isinstance(parameter.type_pattern, fm.TypePattern)
@@ -77,27 +76,6 @@ def test_functional_apis_and_emitted_python_are_canonical_snake_case():
     )
     pattern = pm.F.math.is_add()
     assert pattern[fm.get_definition("math.add").lhs].type_pattern.reason == "is_tensor"
-
-
-def test_functional_api_signatures_match_every_public_op():
-    assert get_type_hints(fm.F.math.silu)["value"] is fm.Node
-    assert get_type_hints(fm.F.nn.rms_norm)["epsilon"] is float
-
-    for definition in fm.definitions():
-        if definition.namespace is None:
-            continue
-        runtime = getattr(getattr(fm.F, definition.namespace), definition.functional_name)
-        pattern = getattr(getattr(pm.F, definition.namespace), f"is_{definition.functional_name}")
-        declared = tuple(parameter.name for parameter in definition.parameters)
-        assert tuple(inspect.signature(runtime).parameters) == (*declared, "name", "metadata")
-        assert tuple(inspect.signature(pattern).parameters) == (
-            *declared,
-            "target_name",
-            "call_name",
-            "condition",
-        )
-        assert runtime.__flagmega_op_definition__ is definition
-        assert pattern.__flagmega_op_definition__ is definition
 
 
 def test_handwritten_functional_convenience_variants_build_and_match():

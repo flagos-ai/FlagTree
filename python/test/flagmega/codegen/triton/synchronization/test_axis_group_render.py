@@ -5,27 +5,15 @@ import pytest
 
 from triton.flagmega.codegen.triton.tir_package import (
     _attach_grid_barrier_axis_groups,
+    _mesh_context,
     render_tir_package,
 )
 from triton.flagmega.errors import CodegenError
 
 
 def _mesh():
-    return {
-        "grid_mesh": {
-            "hierarchy": [8, 16],
-            "name": "yx",
-            "hierarchy_levels": "bb",
-        },
-        "mesh_hierarchy": (8, 16),
-        "mesh_axis_names": ("block_y", "block_x"),
-        "mesh_axes": (
-            {"placement_axis": 0, "name": "block_y", "size": 8, "level": "b"},
-            {"placement_axis": 1, "name": "block_x", "size": 16, "level": "b"},
-        ),
-        "mesh_axes_repr":
-        "[('block_y', 8), ('block_x', 16)]",
-    }
+    mesh = {"hierarchy": [8, 16], "name": "yx", "hierarchy_levels": "bb"}
+    return {**_mesh_context(mesh), "grid_mesh": mesh}
 
 
 def test_axis_group_descriptor_and_barrier_are_rendered_from_tir_event():

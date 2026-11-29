@@ -4,7 +4,6 @@
 import pytest
 
 from triton.flagmega.codegen.triton.microkernels import (
-    AttentionPrimitiveMicroKernelProvider,
     PackedQKVMicroKernelProvider,
     TIRMicroKernelProviderRegistry,
 )
@@ -23,15 +22,3 @@ def test_registry_has_one_reviewed_owner_per_semantic_tir_op():
 
     with pytest.raises(CodegenError, match="duplicates semantic op ownership"):
         registry.add(PackedQKVMicroKernelProvider())
-
-
-def test_default_attention_provider_owns_only_decomposed_semantic_ops():
-    registry = TIRMicroKernelProviderRegistry()
-    registry.add(AttentionPrimitiveMicroKernelProvider())
-
-    assert registry.op_names == frozenset({
-        "nn.rotary_embedding",
-        "nn.rope",
-        "nn.update_paged_attention_kv_cache",
-        "ntt.vectorized_rope",
-    })

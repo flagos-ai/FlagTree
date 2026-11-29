@@ -67,6 +67,11 @@ def plan_function_memory(
         )
 
     promoted: list[str] = []
+    programs_by_call = {
+        call: program["symbol"]
+        for program in module.metadata.get("kernel_program_partition", ())
+        for call in program["calls"]
+    }
     _nodes = {node.id: node for node in module.nodes}
     for function in module.functions:
         local_nodes = function_nodes(module, function)
@@ -85,6 +90,7 @@ def plan_function_memory(
                     node,
                     users,
                     outputs,
+                    programs_by_call,
             ):
                 promoted.append(node.id)
 
@@ -97,7 +103,7 @@ def plan_function_memory(
     return _record_placement(replace(module, nodes=rewritten), options, tuple(promoted))
 
 
-def _can_place_block_local(module, node, users_by_value, function_outputs) -> bool:
+def _can_place_block_local(module, node, users_by_value, function_outputs, programs_by_call) -> bool:
     value_type = node.type
     if (node.op in {
             "builtin.get_item",
@@ -120,9 +126,13 @@ def _can_place_block_local(module, node, users_by_value, function_outputs) -> bo
     )
     if not users:
         return False
+    # Different native launches need a chip-visible allocation. Even two fixed
+    # programs may use different block coordinates for the same logical value.
+    producer_program = programs_by_call.get(node.id)
     for user, input_index in users:
         consumer = kernel_dispatch_for_call(module, user)
         if (consumer is None or input_index >= len(consumer.arguments)
+                or programs_by_call.get(user.id) != producer_program
                 or not _effects_are_owner_local(consumer, (consumer.arguments[input_index], ), require_write=False)
                 or not _consumer_preserves_exclusive_blocks(value_type, user.type)):
             return False

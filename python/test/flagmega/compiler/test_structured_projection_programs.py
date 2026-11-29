@@ -128,6 +128,24 @@ def test_dynamic_algorithm_internal_grid_wait_is_still_rejected():
         describe_structured_programs(module, {'programs': module.metadata['kernel_program_partition']}, descriptor)
 
 
+def test_peer_consumer_requires_a_device_barrier_after_the_producer():
+    from triton.flagmega.errors import IRVerificationError
+    from triton.flagmega.passes.tir.lower_transfer_pipeline_regions import (
+        program_host_functions,
+        verify_program_publication,
+    )
+
+    module = compile_structured_projection_loop(trips=1)
+    layer = module.execution_function_map['layer']
+    barrier, = (stmt for stmt in layer.body.fields if isinstance(stmt, fm.Barrier) and stmt.after == ('projection', ))
+    assert fm.synchronization_scope_name(barrier.scope) == 'device'
+    layer = replace(layer, body=fm.Sequential(tuple(stmt for stmt in layer.body.fields if stmt is not barrier)))
+    unsafe = replace(
+        module, execution_functions=tuple(layer if fn.name == layer.name else fn for fn in module.execution_functions))
+    with pytest.raises(IRVerificationError, match='cannot publish a peer-device dependency'):
+        verify_program_publication(unsafe, program_host_functions(unsafe))
+
+
 def test_chip_local_carry_entry_compiles_with_its_own_physical_signature(tmp_path, monkeypatch):
     import triton
     from triton.backends.compiler import GPUTarget

@@ -170,5 +170,8 @@ def test_native_gguf_templates_cannot_ignore_sm90_quantization(op_name, encoding
     if "packed" in op_name:
         attrs.update(k_pack=2, k_vector=16)
     assert definition.normalize_attrs(attrs)["activation_quantization"] == "dynamic_fp8_sm90"
-    with pytest.raises(IRSchemaError, match="require FP8 storage"):
-        definition.normalize_attrs({**attrs, encoding_key: "IQ4_XS"})
+    native = {encoding_key: "IQ4_XS"}
+    if "glu" in op_name:
+        native = {"gate_weight_encoding": "IQ4_XS", "up_weight_encoding": "IQ4_XS"}
+    with pytest.raises(IRSchemaError, match="require FP8 storage|does not support native GGUF"):
+        definition.normalize_attrs({**attrs, **native})

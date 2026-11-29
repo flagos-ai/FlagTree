@@ -67,11 +67,7 @@ def test_schedule_dump_does_not_require_executable_codegen(tmp_path):
     runtime_binding = json.loads(
         (tmp_path / "dumps" / "Schedule" / "main.runtime_binding.json").read_text(encoding="utf-8"))
     assert runtime_binding["signature"][:3] == ["lhs", "rhs", "output"]
-    assert runtime_binding["signature"][3:] == ["workspace", "block_local_data"]
-    assert [pool["storage"] for pool in runtime_binding["pools"]] == [
-        "workspace",
-        "block_local_data",
-    ]
+    assert runtime_binding["signature"][3:] == [pool["name"] for pool in runtime_binding["pools"]]
     assert not (tmp_path / "dumps" / "CodeGen").exists()
 
 

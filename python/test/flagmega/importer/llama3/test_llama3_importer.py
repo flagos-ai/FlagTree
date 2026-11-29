@@ -101,7 +101,7 @@ def test_model_import_has_no_qk_norm_and_pins_scaled_rotary():
 def test_inverse_frequencies_match_huggingface():
     _transformers = pytest.importorskip("transformers")
     from transformers import LlamaConfig
-    from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding
+    from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
     rope_scaling = dict(factor=32.0, high_freq_factor=4.0, low_freq_factor=1.0, original_max_position_embeddings=8192,
                         rope_type="llama3")
@@ -121,16 +121,12 @@ def test_inverse_frequencies_match_huggingface():
         rope_scaling=rope_scaling,
     )
     ours = torch.tensor(llama3_inverse_frequencies(config), dtype=torch.float32)
-    reference = LlamaRotaryEmbedding(
-        LlamaConfig(head_dim=config.head_dim, hidden_size=config.hidden_size,
-                    num_attention_heads=config.num_attention_heads,
-                    max_position_embeddings=config.max_position_embeddings, rope_theta=config.rope_theta,
-                    rope_scaling=rope_scaling),
-        device="cpu",
-    )
-    # transformers exposes the computed schedule as a non-persistent buffer.
-    expected = reference.inv_freq.detach().float()
-    assert torch.equal(ours, expected)
+    reference_config = LlamaConfig(head_dim=config.head_dim, hidden_size=config.hidden_size,
+                                   num_attention_heads=config.num_attention_heads,
+                                   max_position_embeddings=config.max_position_embeddings, rope_theta=config.rope_theta,
+                                   rope_scaling=rope_scaling)
+    expected, _ = ROPE_INIT_FUNCTIONS["llama3"](reference_config, device=torch.device("cpu"))
+    torch.testing.assert_close(ours, expected, rtol=0, atol=0)
 
 
 def test_layer_import_requires_single_layer_zero():

@@ -149,6 +149,8 @@ def _reshape_axis_policies(
 
     input_shape = tuple(dimension.fixed_value for dimension in source.tensor.shape)
     output_shape = tuple(dimension.fixed_value for dimension in output.shape)
+    if input_shape == output_shape:
+        return source.axis_policies
     matrix = _reshape_shape_map_matrix(input_shape, output_shape)
     if matrix is None:
         if all(isinstance(policy, SBPBroadCast) for policy in source.axis_policies):
@@ -156,6 +158,15 @@ def _reshape_axis_policies(
         raise _distributed_reshape_error(source, output)
 
     forward, backward = _complete_shape_map(matrix)
+    mapped_input_axes = set(forward)
+    for input_axes in backward.values():
+        mapped_input_axes.update(input_axes)
+    # A removed unit extent can still distinguish a nonempty owner from
+    # empty owners. Keeping the other axes does not make the view replicated.
+    if any(not isinstance(policy, SBPBroadCast)
+           for axis, policy in enumerate(source.axis_policies)
+           if axis not in mapped_input_axes):
+        raise _distributed_reshape_error(source, output)
     policies: list[SBP | None] = [None] * len(output_shape)
 
     # One input axis expanded into one or more output axes.
@@ -208,17 +219,7 @@ def _reshape_axis_policies(
         else:
             policies[output_axis] = SBP.broadcast()
 
-    if any(policy is None for policy in policies):
-        mapped_input_axes = set(forward)
-        for input_axes in backward.values():
-            mapped_input_axes.update(input_axes)
-        if any(not isinstance(policy, SBPBroadCast)
-               for axis, policy in enumerate(source.axis_policies)
-               if axis not in mapped_input_axes):
-            raise _distributed_reshape_error(source, output)
-        policies = [SBP.broadcast() if policy is None else policy for policy in policies]
-
-    typed_policies = tuple(policy for policy in policies if policy is not None)
+    typed_policies = tuple(SBP.broadcast() if policy is None else policy for policy in policies)
     if len(typed_policies) != len(output_shape) or not is_distributable(
             output,
             typed_policies,

@@ -137,6 +137,19 @@ def test_unmappable_reshape_rejects_a_non_broadcast_layout():
         _reshape(source, (3, 20))
 
 
+def test_reshape_cannot_drop_an_owner_split_from_a_unit_extent():
+    source = fm.DistributedType(
+        fm.tensor_type("float32", (4, 1, 2, 16)),
+        (fm.SBP.broadcast(), fm.SBP.split_block_cyclic((0, ), 1), fm.SBP.broadcast(), fm.SBP.split_contiguous(
+            (1, ), 2)),
+        PLACEMENT,
+    )
+
+    with pytest.raises(IRSchemaError, match="cannot preserve distributed layout"):
+        _reshape(source, (4, 2, 16))
+    assert _reshape(source, (4, 1, 2, 16)) == source
+
+
 def test_unmappable_reshape_still_accepts_a_fully_broadcast_value():
     placement = fm.Placement((2, ), "b", "b")
     source = fm.DistributedType(

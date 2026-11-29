@@ -84,7 +84,7 @@ def test_selection_materializes_shared_buffers_and_transfer_contract(tmp_path):
 def test_selection_rejects_out_of_range_and_non_read_only_transfer_sources():
     module = semantic_packed_qkv_module()
     target = _target(source_index=2)
-    with pytest.raises(IRVerificationError, match="invalid source operand 2"):
+    with pytest.raises(IRVerificationError, match="invalid transfer source operand 2"):
         _policy().apply(_policy().propose(module, target), target)
 
     function = module.prim_function_map["packed_qkv"]

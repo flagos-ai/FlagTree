@@ -7,6 +7,7 @@ IR rewrite. Address recipes come from the verified physical function ABI; source
 expressions are used only by ordinary device codegen, never parsed by runtime.
 """
 import json
+from itertools import takewhile
 from math import prod
 
 from triton.flagmega.codegen.triton.function_pool_abi import CALL_RECORD, OFFSET_TABLE, ROW_INDEX, pool_parameter
@@ -159,10 +160,16 @@ class _StructuredPrograms:
             if native is not None:
                 for request in local:
                     schedule = native[request['symbol']]
+                    events = schedule['consumer_events']
+                    if request['symbol'] in dynamic_entries.values():
+                        incoming = tuple(takewhile(lambda event: event['kind'] == 'barrier', events))
+                        self.program_controls[name, request['symbol']] = incoming
+                        events = events[len(incoming):]
+                        schedule = {**schedule, 'consumer_events': events}
                     projections.append(
                         _describe_program_partition(
                             self.module, [request], {
-                                **descriptor, 'entry_events': schedule['consumer_events'], 'pipeline_schedule':
+                                **descriptor, 'entry_events': events, 'pipeline_schedule':
                                 schedule if schedule['stages'] else None
                             }, function_name=name, complete_scope=True))
             else:

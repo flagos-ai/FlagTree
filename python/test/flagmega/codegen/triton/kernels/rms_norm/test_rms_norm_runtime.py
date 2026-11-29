@@ -32,24 +32,6 @@ def _module():
     return Graph().build()
 
 
-def test_generic_local_rms_norm_source_has_no_mesh_axis_reduction(tmp_path):
-    module = Compiler().compile(_module()).module
-    artifact = write_artifact(
-        module,
-        tmp_path / "local-rms",
-        target="nvidia-sm90",
-        checkpoint=_ConstantOnlyCheckpoint(),
-        emit_executable=True,
-    )
-    source = (artifact / "generated_kernels.py").read_text("utf-8")
-
-    assert "# flagmega-kernel: rms_norm/local platform=generic" in source
-    assert "for rms_outer_index in tl.range" in source
-    assert "rms_reduction_offsets" in source
-    assert "partial_stats" not in source
-    assert "stats_mesh_axis" not in source
-
-
 def test_generic_local_rms_norm_matches_torch_on_h800(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

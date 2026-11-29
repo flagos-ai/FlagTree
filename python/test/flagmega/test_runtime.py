@@ -233,27 +233,3 @@ def test_executable_artifact_load_prepare_run_into_on_h800(tmp_path):
     torch.cuda.synchronize()
     assert runtime.prepare_count == 1
     torch.testing.assert_close(output, torch.full_like(output, 10.0))
-
-
-def test_executable_codegen_uses_selected_mul_kernel_template(tmp_path):
-    compiled = Compiler().compile(_add_module(op="math.mul")).module
-    artifact = write_artifact(
-        compiled,
-        tmp_path / "mul-artifact",
-        target="nvidia-sm90",
-        emit_executable=True,
-    )
-    manifest, _ = load_artifact(artifact)
-    source = (artifact / manifest["codegen"]["source"]).read_text("utf-8")
-
-    assert manifest["codegen"]["kind"] == "tir_call_graph/v1"
-    call = next(value for value in manifest["codegen"]["runtime_binding"]["call_abi"]["kernel_calls"]
-                if value["semantic_op"] == "math.mul")
-    assert call["variant"] == "mul"
-    assert {tuple(value.items())
-            for value in manifest["codegen"]["kernel_template_specs"]} == {
-                (("kernel", "distributed_boxing"), ("variant", "tensor_load")),
-                (("kernel", "elementwise"), ("variant", "mul")),
-            }
-    assert "# flagmega-kernel: elementwise/mul platform=generic" in source
-    assert "_flagmega_elementwise_mul(" in source

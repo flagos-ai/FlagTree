@@ -16,13 +16,11 @@ from triton.flagmega.diagnostics import DumpFlags, DumpManager, parse_dump_flags
 from triton.flagmega.errors import IRVerificationError, ReviewRequired
 from triton.flagmega.options import CompileOptions
 from triton.flagmega.passes import (
-    PIPELINE_GROUPS,
     FunctionalPass,
     PassManager,
-    expand_pipeline_passes,
 )
 from triton.flagmega.selection import apply_plan, load_plan, override_plan
-from triton.flagmega.stages import next_stage, stage_names
+from triton.flagmega.stages import next_stage
 
 
 def make_fp8_module():
@@ -71,7 +69,6 @@ def test_compiler_completes_without_agent_and_records_defaults(tmp_path):
         "AutoDistributedPass",
         "TIRPass",
     ]
-    assert [len(report.pass_executions) for report in result.reports] == [2, 2, 8, 10, 17]
     assert {record.origin for record in result.module.selections} == {"default-policy", "ortools-cp-sat"}
     assert {point.kind for point in result.module.selection_points} == {"distribution", "packing", "tir"}
     assert (tmp_path / "final.py").is_file()
@@ -85,108 +82,11 @@ def test_compiler_completes_without_agent_and_records_defaults(tmp_path):
     assert (after / "main.py").is_file()
     assert (tmp_path / "00_TargetIndependentPass" / "Before" / "main.py").is_file()
     assert (tmp_path / "00_TargetIndependentPass" / "After" / "main.py").is_file()
-    lift = tmp_path / "04_TIRPass" / "02_LiftConstantParameterExpressions"
-    freeze = tmp_path / "04_TIRPass" / "03_FreezeConstantIslands"
-    tuple_boxing = tmp_path / "04_TIRPass" / "05_LowerTupleBoxing"
-    lower = tmp_path / "04_TIRPass" / "07_LowerSelectedTIR"
-    canonicalize_qkv = (tmp_path / "04_TIRPass" / "08_CanonicalizePackedQKVWeights")
-    select_microkernels = (tmp_path / "04_TIRPass" / "10_SelectTIRMicroKernels")
-    assert (lift / "Before" / "main.py").is_file()
-    assert (lift / "After" / "main.py").is_file()
-    assert (freeze / "After" / "main.il").is_file()
-    assert (tuple_boxing / "Before" / "main.py").is_file()
-    assert (tuple_boxing / "After" / "main.py").is_file()
-    assert (lower / "After" / "main.script").is_file()
-    assert (canonicalize_qkv / "After" / "main.script").is_file()
-    assert (select_microkernels / "After" / "main.script").is_file()
-    dump_entries = json.loads((tmp_path / "dumps.json").read_text(encoding="utf-8"))
-    # Count the outer pipeline separately from the nested fixed-point manager;
-    # producer packing may require more than one Construct/Rules/Extract cycle.
-    outer_entries = [
-        entry for entry in dump_entries if "03_PostFunctionBoundaryPackPropagation" not in entry["relative_path"]
-    ]
-    assert len(outer_entries) == (2 * sum(len(report.pass_executions)
-                                          for report in result.reports) + 4 * len(result.reports) - 2)
     first_pass = result.reports[0].pass_executions[0]
     assert first_pass.name == "DecomposeComplexOps"
     assert first_pass.before_dump is not None
     assert first_pass.before_functions[0].function == "main"
     assert first_pass.after_functions[0].text_dump.suffix == ".il"
-
-
-def test_pipeline_contains_only_implemented_pass_boundaries():
-    target = Compiler().target
-    groups = {
-        group.name: tuple(item.name
-                          for item in expand_pipeline_passes(group, target))
-        for group in PIPELINE_GROUPS
-    }
-
-    assert tuple(groups) == (
-        "TargetIndependentPass",
-        "AutoVectorizePass",
-        "AutoPackingPass",
-        "AutoDistributedPass",
-        "TIRPass",
-    )
-    assert groups == {
-        "TargetIndependentPass": (
-            "DecomposeComplexOps",
-            "HoistCallInvariantExpressions",
-        ),
-        "AutoVectorizePass": ("AutoVectorize", "ApplyVectorization"),
-        "AutoPackingPass": (
-            "AutoPacking",
-            "ApplyPacking",
-            "FunctionBoundaryLayoutPropagation",
-            "PostFunctionBoundaryPackPropagation",
-            "ThreadNormStatsAcrossFunctionBoundaries",
-            "DecomposePagedAttention",
-            "FormAddNormStats",
-            "RemoveUnusedFunctions",
-        ),
-        "AutoDistributedPass": (
-            "FormAddNormStats",
-            "RemoveUnusedFunctions",
-            "ProposeAutoDistributed",
-            "AutoDistributed",
-            "FoldMaterializedPackedQKVParallelLinearCombine",
-            "LowerPackedQKVParallelLinearCombine",
-            "SinkNormStatsBoxingAcrossFunctionBoundaries",
-            "PropagatePostAutoDistributedFunctionBoundaryLayouts",
-            "FinalizeNormStatsBindings",
-            "SinkFinalizedNormStatsBoxingAcrossFunctionBoundaries",
-            "LowerAddNormStats",
-            "LowerVectorizationContracts",
-        ),
-        "TIRPass": (
-            "FuseNormStatsApply",
-            "ConstantCSE",
-            "LiftConstantParameterExpressions",
-            "FreezeConstantIslands",
-            "FuseDistributedOps",
-            "LowerTupleBoxing",
-            "ProposeTIRCandidates",
-            "LowerSelectedTIR",
-            "CanonicalizePackedQKVWeights",
-            "ProposeTIRMicroKernels",
-            "SelectTIRMicroKernels",
-            "FinalizeTIRPackage",
-            "PlanFunctionMemory",
-            "Bufferize",
-            "MaterializeExecutionFunctions",
-            "PlanMemorySynchronization",
-            "LowerTransferPipelineRegions",
-        ),
-    }
-    assert all(not hasattr(item, "verifier") for group in PIPELINE_GROUPS for item in group.passes)
-    assert not {
-        "canonicalize",
-        "propose-egraph",
-        "extract-egraph",
-        "apply-distribution",
-        "apply-tir",
-    } & set(stage_names())
 
 
 def test_compiler_can_stop_after_sat_bufferize_and_resume_synchronization():

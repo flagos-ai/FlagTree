@@ -111,25 +111,32 @@ def program_host_functions(module):
 
 
 def verify_program_publication(module, host_functions):
-    """Check actual frame effects at ordered, chip-global launch boundaries."""
+    """Check frame effects and the scope of publication between native launches."""
     from triton.flagmega.ir.program_execution import verify_program_execution, ProgramInvocation
     from triton.flagmega.passes.tir.bufferize.call_accesses import CallAccessResolver
-    from triton.flagmega.passes.tir.bufferize.synchronization import _node_accesses
+    from triton.flagmega.passes.tir.bufferize.synchronization import _conflicts, _node_accesses, _requires_device
     plan = verify_buffer_plan(module)
     execution = verify_program_execution(module)
     requests = {p['symbol']: p for p in module.metadata['kernel_program_partition']}
     if any('depends_on' in p for p in requests.values()):
         raise IRVerificationError('Host pipeline publication requires the verified sequential program stream.')
-    launch = module.metadata.get('launch_contract', {}).get('grid_mesh', {})
-    if any(size != 1 and level in ('n', 'c')
-           for size, level in zip(launch.get('hierarchy', ()), launch.get('hierarchy_levels', ''), strict=True)):
-        raise IRVerificationError('Chip-local launch completion cannot publish a peer-device pipeline source.')
     resolver = CallAccessResolver(module, plan, _node_accesses)
     for function in execution.functions:
         if function.function not in host_functions:
             continue
         bindings = dict(plan.function_map[function.function].values)
         history = []
+        order = module.execution_function_map[function.function].body.fields
+        positions, last_device_barrier = {}, -1
+        for position, statement in enumerate(order):
+            if isinstance(statement, Barrier) and synchronization_scope_name(statement.scope) == "device":
+                last_device_barrier = position
+            call = getattr(statement, "call_id", None)
+            if call is not None:
+                positions[call] = position, last_device_barrier
+            if isinstance(statement, For):
+                positions[f'{function.function}.{statement.loop_var.name}'] = position, last_device_barrier
+        peer_history = []
         for ordinal, step in enumerate(function.steps):
             identities = requests[step.symbol]['calls'] if isinstance(step, ProgramInvocation) else (step.call, )
             accesses = []
@@ -141,7 +148,19 @@ def verify_program_publication(module, host_functions):
                                  if n.op == 'control.for' and identity == f'{function.function}.{n.id}_iv'), None)
                 if node is None:
                     raise IRVerificationError('Program publication has no physical executable item.')
-                accesses.extend(resolver.accesses(function.function, node, bindings))
+                entry_accesses = resolver.accesses(function.function, node, bindings)
+                position, device_barrier = positions[identity]
+                for access in entry_accesses:
+                    for before, previous_position, previous in peer_history:
+                        if (before != ordinal and previous_position > device_barrier
+                                and (_requires_device(previous) or _requires_device(access))
+                                and _conflicts(previous, access)):
+                            raise IRVerificationError(
+                                f'Chip-local launch completion cannot publish a peer-device dependency: '
+                                f'@{function.function} {previous.node}/{previous.buffer} -> '
+                                f'{access.node}/{access.buffer}.')
+                peer_history.extend((ordinal, position, access) for access in entry_accesses)
+                accesses.extend(entry_accesses)
             _verify_publication_accesses(accesses, history, function.function, ordinal, plan)
             history.extend((ordinal, access) for access in accesses)
 

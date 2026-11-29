@@ -102,7 +102,7 @@ def test_direct_candidate_rejects_incompatible_physical_abi(violation):
         shape[1 if violation == "weight_k" else 2] += 1
         changed = replace(original, shape=tuple(shape))
     elif violation == "output_dtype":
-        changed = replace(original, tensor=replace(original.tensor, dtype=fm.VectorType(fm.DType.FLOAT32, (8, ))))
+        changed = replace(original, tensor=replace(original.tensor, dtype=fm.VectorType(fm.DType.FLOAT16, (8, ))))
     else:
         changed = replace(original, partial=None if violation == "missing_partial" else fm.SBP.partial(
             (1, ), fm.ReduceOp.SUM))

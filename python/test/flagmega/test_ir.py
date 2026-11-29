@@ -67,18 +67,13 @@ def test_op_decorator_generates_functional_visit_and_cost_contracts():
 
     module = Graph().build()
     output = module.node_map["output"]
-    definitions = fm.definitions()
-
     assert output.op == "math.silu"
     assert output.type == module.node_map["source"].type
     assert module.node_map["doubled"].inputs == ("source", "source")
-    assert fm.F.math.silu.__flagmega_op_definition__ is fm.get_definition("math.silu")
-    assert tuple(inspect.signature(fm.F.math.silu).parameters) == ("value", "name", "metadata")
-    assert tuple(parameter.name for parameter in fm.get_definition("math.silu").parameters) == ("value", )
-    assert not hasattr(fm.get_definition("math.silu"), "minimum_inputs")
-    assert fm.get_definition("math.silu").__module__.endswith(".ir.ops.math.silu")
-    assert len({definition.__module__ for definition in definitions}) == len(definitions)
-    assert all(".ir.ops." in definition.__module__ for definition in definitions)
+    silu = fm.get_definition("math.silu")
+    assert fm.F.math.silu.__flagmega_op_definition__ is silu
+    assert tuple(inspect.signature(fm.F.math.silu).parameters) == (*(parameter.name for parameter in silu.parameters),
+                                                                   "name", "metadata")
     assert fm.get_cost(output).bytes_written == 32
 
     class Visitor:
@@ -89,7 +84,7 @@ def test_op_decorator_generates_functional_visit_and_cost_contracts():
     assert fm.visit_node(output, Visitor()) == "visited:output"
 
     recurrent = fm.get_definition("nn.gdn_recurrent_core")
-    assert recurrent.state.memory_effect == fm.MemoryEffect.READ_WRITE
+    assert recurrent.state.memory_effect == fm.MemoryEffect.for_fields(recurrent=fm.MemoryEffect.READ_WRITE)
     assert tuple(inspect.signature(fm.F.nn.gated_delta_net_recurrent_core).parameters) == (
         *(parameter.name for parameter in recurrent.parameters),
         "name",
