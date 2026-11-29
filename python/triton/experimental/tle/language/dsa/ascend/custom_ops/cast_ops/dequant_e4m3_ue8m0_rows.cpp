@@ -1,6 +1,7 @@
 // Copyright 2026- Xcoresigma Technology Co., Ltd
 
 // Compiled standalone (AIV/Vector) into its own bitcode.
+#include "../dma_common.h"
 #include "Utils.h"
 
 #define INTRINSIC(NAME, ...) NAME(__VA_ARGS__)
@@ -93,11 +94,11 @@ _mlir_ciface_custom_dequant_e4m3_ue8m0_rows_bf16(
         min(rows - i, (window ? min(win_count, count) : count) - row);
     const int64_t run = min(
         rest, max((int64_t)1, min(location / page_slots, page_slots - slot)));
-    INTRINSIC(copy_gm_to_ubuf_align_b8, raw + i * record_bytes, src, 0, 1,
-              run * record_bytes, 0, 0, 0, 0);
-    INTRINSIC(copy_gm_to_ubuf_align_b8, (__ubuf__ uint8_t *)(scales + i * 16),
-              pool + page * page_stride + scale_offset + slot * 8, 0, run, 8, 0,
-              0, 0, 0);
+    copy_gm_to_ub_burst(src, raw + i * record_bytes, 1,
+                        (uint32_t)(run * record_bytes), 0, 0);
+    copy_gm_to_ub_burst(pool + page * page_stride + scale_offset + slot * 8,
+                        (__ubuf__ uint8_t *)(scales + i * 16), (uint16_t)run, 8,
+                        0, 0);
     i += run - 1;
   }
   INTRINSIC(set_flag, PIPE_MTE2, PIPE_V, EVENT_ID7);

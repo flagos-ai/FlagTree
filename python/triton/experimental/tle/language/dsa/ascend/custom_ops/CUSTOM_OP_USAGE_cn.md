@@ -23,6 +23,7 @@ custom_ops/
 ├── registry.py                     # Python custom op 注册表
 ├── build_custom_ops.sh             # 手动重新编译统一 bitcode
 ├── custom_ops.bc                   # 所有注册算子共用的 bitcode，编译后生成
+├── dma_common.h                    # GM → UB burst 搬运的公共 inline helper（按元素宽度分发）
 ├── mem_ops/
 │   ├── duplicate.cpp               # 将一个变量或立即数复制多次并填充到向量中，暂只支持 tensor 高维切分计算中 mask 逐比特模式
 │   ├── gather_gm_to_l1.cpp         # GM → L1/CBUF 按索引行 gather

@@ -1,24 +1,10 @@
 // Copyright 2026- Xcoresigma Technology Co., Ltd
 
 // Compiled standalone (AIV/Vector) into its own bitcode.
+#include "../dma_common.h"
 #include "Utils.h"
 
 #define INTRINSIC(NAME, ...) NAME(__VA_ARGS__)
-
-template <typename T>
-__aiv__ __attribute__((always_inline)) void
-copy_gm_to_ub_burst(__gm__ T *gm_ptr, __ubuf__ T *ub_ptr, uint16_t burst_cnt,
-                    uint32_t burst_len, uint32_t src_gap, uint32_t dst_gap) {
-  // burst_len is a byte count either way; the intrinsic differs only in the
-  // alignment it assumes, so a 1-byte element type needs the b8 form.
-  if constexpr (sizeof(T) == 1) {
-    INTRINSIC(copy_gm_to_ubuf_align_b8, ub_ptr, gm_ptr, 0, burst_cnt, burst_len,
-              0, 0, src_gap, dst_gap);
-  } else {
-    INTRINSIC(copy_gm_to_ubuf_align_b16, ub_ptr, gm_ptr, 0, burst_cnt,
-              burst_len, 0, 0, src_gap, dst_gap);
-  }
-}
 
 // Generic row gather: out row i <- src row index[i]. Both src rows and the
 // index array live in GM and are assumed row-contiguous. Consecutive index
