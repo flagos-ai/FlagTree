@@ -84,9 +84,15 @@ _mlir_ciface_custom_dequant_e4m3_ue8m0_rows_bf16(
     const int64_t slot = location % page_slots;
     auto pool = (__gm__ uint8_t *)(window ? wp : cp);
     auto src = pool + page * page_stride + slot * record_bytes;
-    const int64_t run =
-        min(rows - i, min(location / page_slots,
-                          (window ? min(win_count, count) : count) - row));
+    // A run has to advance the loop and has to stay inside the page whose
+    // records it bursts through: a slot that carries no folded run length
+    // decodes as zero, which would make `i += run - 1` cancel the loop's own
+    // increment and hang the core, and a run past the page's record area
+    // would read the page's trailing scale block as record bytes.
+    const int64_t rest =
+        min(rows - i, (window ? min(win_count, count) : count) - row);
+    const int64_t run = min(
+        rest, max((int64_t)1, min(location / page_slots, page_slots - slot)));
     INTRINSIC(copy_gm_to_ubuf_align_b8, raw + i * record_bytes, src, 0, 1,
               run * record_bytes, 0, 0, 0, 0);
     INTRINSIC(copy_gm_to_ubuf_align_b8, (__ubuf__ uint8_t *)(scales + i * 16),

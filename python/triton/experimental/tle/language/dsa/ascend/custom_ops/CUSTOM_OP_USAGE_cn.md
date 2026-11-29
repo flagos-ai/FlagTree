@@ -463,7 +463,10 @@ tile = tle.dsa.ascend.raw(
 
 - `win_pool` / `cmp_pool`：GM 池。前 `win_count` 行索引前者，其余索引后者；两者可以相同；
 - `pages` / `slots`：GM 二维 int32 映射，形状 `(N, 1)`。**`slots` 的高位携带该物理连续
-  run 的长度**（`run = location / page_slots`），一个 run 合并成一次 DMA burst；
+  run 的长度**（`run = location / page_slots`），一个 run 合并成一次 DMA burst。run
+  只应覆盖同一个物理页内连续的 slot；算子会把它夹到至少一个 slot、且不超过本页剩余
+  的记录数——否则 `run = 0`（高位没有折进 run 长度的映射）会让行游标停住不前，而过长
+  的 run 会把页尾的 scale block 当成记录读进来；
 - `first_row`：本 tile 的首个逻辑行；
 - `count`：有效行数，`>= count` 的行被置零；
 - `window_extent`：映射里 window 区域跨的逻辑行数；
