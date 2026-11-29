@@ -43,7 +43,8 @@ concurrency:
 
 jobs:
   nv36x-flagmega-test:
-    runs-on: nvidia3.6
+    # The generated ABI tests link FlagCX, whose build requires the NCCL SDK.
+    runs-on: nvidia3.6-single-dist
     if: ${{ github.repository == 'flagos-ai/flagtree' &&
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     steps:
@@ -74,6 +75,7 @@ jobs:
       - name: Build FlagTree with FlagMega
         if: ${{ steps.check_backend.outputs.should_skip != 'true' }}
         env:
+          COMPILE_KERNEL: '1'
           DIST_DEV: '1'
           FLAGCX_RECOMPILE: 'ON'
         shell: bash
@@ -103,4 +105,10 @@ jobs:
         run: |
           source ~/env.sh
           source "$FLAGMEGA_VENV/bin/activate"
+          python3 - <<'PY'
+          from triton.backends.nvidia.distributed import Distributed
+
+          if not Distributed().is_available:
+              raise RuntimeError("FlagMega CI requires a complete FlagCX installation")
+          PY
           python3 -m pytest --durations=30 -m 'not multi_gpu' python/test/flagmega
