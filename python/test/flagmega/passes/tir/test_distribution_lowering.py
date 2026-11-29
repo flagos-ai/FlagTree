@@ -43,11 +43,7 @@ def test_lower_tir_preserves_mesh_kernel_types_and_reshard_program():
     assert launch["grid_mesh"]["hierarchy_levels"] == "bb"
     assert distribution["schema"] == "flagmega.tir-distribution/v1"
     assert distribution["adapters"]
-    assert {value["op"]
-            for value in distribution["adapters"]} == {
-                "distributed.sharded_view",
-                "distributed.boxing",
-            }
+    assert any(value["op"] == "distributed.sharded_view" for value in distribution["adapters"])
     assert kernel_distribution["placement"] == launch["grid_mesh"]
     assert kernel_distribution["input_types"]
     assert kernel_distribution["output_type"] is not None

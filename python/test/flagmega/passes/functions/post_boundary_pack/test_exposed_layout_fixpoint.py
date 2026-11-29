@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: MIT
 
 from triton.flagmega import ir as fm
+from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from triton.flagmega.passes.functions import post_function_boundary_pack_propagation
 from triton.flagmega.targets import NvidiaSm90Target
 import pytest
+import torch
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -31,6 +33,13 @@ def test_newly_exposed_callee_pack_reaches_caller_producer(generated, lanes, pro
     parameter, = result.function_map["layer"].parameters
     assert result.node_map[parameter].type.dtype == fm.vector_type("float32", lanes)
     embedding, = (n for n in result.nodes if n.op == "nn.embedding")
-    assert embedding.type.dtype == fm.vector_type("bfloat16", producer_lanes)
+    post = embedding.attrs.get("post_ops")
+    source_dtype = (post[0].input_type if post else embedding.type).dtype
+    assert source_dtype.elem_type == fm.DType.BFLOAT16
+    assert source_dtype.lane_count == fm.vector_type("bfloat16", producer_lanes).lane_count
     assert all(result.node_map[n.inputs[0]].op == "builtin.weight" for n in result.nodes if n.op == "tensors.pack")
     assert post_function_boundary_pack_propagation(result, NvidiaSm90Target()).semantic_hash == result.semantic_hash
+    weights = torch.linspace(-3, 3, 17 * 32).reshape(17, 32).bfloat16()
+    evaluator = TorchEvaluator(DictWeightResolver({"weight": weights}))
+    inputs = {"ids": torch.tensor([8], dtype=torch.int32)}
+    torch.testing.assert_close(evaluator.run(result, inputs), evaluator.run(original, inputs), rtol=0, atol=0)

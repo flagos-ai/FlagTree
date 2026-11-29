@@ -65,14 +65,9 @@ def test_selected_candidate_is_extracted_as_multi_node_egraph_alternative():
     target = NvidiaSm90Target()
     proposed = AutoVectorizePass.propose(_module(), target)
     result = AutoVectorizePass.run(proposed, target)
-    assert [node.op for node in result.nodes] == [
-        "builtin.var",
-        "builtin.var",
-        "tensors.pack",
-        "tensors.pack",
-        "math.vectorized_binary",
-        "tensors.unpack",
-    ]
+    compute, = (node for node in result.nodes if node.op == "math.vectorized_binary")
+    assert compute.attrs["binary_op"] == "add"
+    assert result.node_map["root"].type == proposed.node_map["root"].type
     assert result.function_map["main"].outputs == ("root", )
     assert result.selection_points[0].owner == "root"
 

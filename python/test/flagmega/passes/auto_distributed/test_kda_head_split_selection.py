@@ -1,28 +1,20 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
-"""A real GLM-5.3 KDA layer must actually get a head split on a 4-chip mesh.
-
-Offering the candidate is not enough — the whole point of the head split is that
-the solver picks it, so the per-chip footprint of the KDA weights and states
-drops by the shard count instead of staying replicated.  On the published model
-that is 130.69 MiB of KDA weight per layer across 34 KDA layers, i.e. 4.34 GiB
-replicated per chip, against a measured ~2.7 GiB shortfall on 4 H800s.
-
-The fixture uses the reduced GLM checkpoint with published-scale head
-dimensions, because at ``kda_head_dim=8`` one whole replica is ~300 bytes and
-replication is genuinely the cheaper plan — the cost model is right to keep it.
-"""
+"""A selected KDA chip-head split reaches the weights, states and consumers."""
 
 import pytest
 from triton.flagmega import ir as fm
 from triton.flagmega.compiler import Compiler, CompileOptions
 from triton.flagmega.importer.glm5_moe import Glm5MoeImporter
+from triton.flagmega.passes.auto_distributed import AutoDistributedPass, solve_search_graph
+from triton.flagmega.passes.auto_distributed.materializer import distribution_selection_state
+from triton.flagmega.selection import override_plan
 
 from python.test.flagmega.importer.glm5_moe.helpers import REDUCED, checkpoint
 
 HEADS, HEAD_DIM = 8, 128
 KDA_OPS = ("nn.kda_convolution", "nn.kda_gated_recurrent_core", "nn.kda_recurrent_core")
-PLACEMENT = fm.Placement((4, ), "x", "b")
+PLACEMENT = fm.Placement((4, 1), "cx", "cb")
 
 
 @pytest.fixture(scope="module")
@@ -30,7 +22,25 @@ def distributed():
     scale = dict(REDUCED, kda_num_heads=HEADS, kda_head_dim=HEAD_DIM)
     imported = Glm5MoeImporter(checkpoint(scale, kind="kda"), layer=4).import_module()
     options = CompileOptions(target="nvidia-sm90", placement=PLACEMENT, bufferize_opt_level="fast")
-    return Compiler(options).compile(imported, stop_after="auto-distributed").module
+    compiler = Compiler(options)
+    proposal = compiler.compile(imported, stop_after="propose-distribution").module
+    graph = AutoDistributedPass._build_graph(proposal, compiler.target)
+    # The reduced graph has no full-model device memory budget. Select the
+    # chip-local head layout and solve its coupled operand/consumer choices.
+    head_split = fm.SBP.split_contiguous((0, ), HEADS // PLACEMENT.hierarchy[0])
+    fixed = {
+        bucket.node_id:
+        next(candidate.id
+             for candidate in bucket.candidates
+             if all(_head_policy(field) == head_split
+                    for field in _fields(candidate.return_type)))
+        for bucket in graph.buckets
+        if proposal.node_map[bucket.node_id].op in KDA_OPS
+    }
+    result = solve_search_graph(graph, fixed_selections=fixed)
+    _, records = distribution_selection_state(result, policy=compiler.target.distribution_policy.identity)
+    plan = override_plan(proposal, tuple((record.point_id, record.candidate_id) for record in records))
+    return compiler.run_stage(proposal, "auto-distributed", plan=plan).module
 
 
 def _kda_nodes(module):

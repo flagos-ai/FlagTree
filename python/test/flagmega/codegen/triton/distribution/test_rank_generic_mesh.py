@@ -207,7 +207,7 @@ def test_rank_three_single_partial_axis_preserves_other_owner_coordinates():
     assert owner == 29
 
 
-def _owner_coordinates(expression, hierarchy):
+def _owner_coordinates(expression, hierarchy, **bindings):
     """Evaluate a rendered writer predicate over an entire mesh.
 
     Returns the coordinate tuples that satisfy it, i.e. the elected owners.
@@ -224,16 +224,16 @@ def _owner_coordinates(expression, hierarchy):
         if eval(  # noqa: S307 - rendered predicate over fixed local names
                 expression,
             {"__builtins__": {}},
-                dict(zip(names, coordinate)),
+            {**bindings, **dict(zip(names, coordinate))},
         ):
             owners.append(coordinate)
     return owners
 
 
-def _writers_per_shard(expression, hierarchy, split_axes):
+def _writers_per_shard(expression, hierarchy, split_axes, **bindings):
     from collections import Counter
 
-    owners = _owner_coordinates(expression, hierarchy)
+    owners = _owner_coordinates(expression, hierarchy, **bindings)
     return Counter(tuple(c[axis] for axis in split_axes) for c in owners)
 
 

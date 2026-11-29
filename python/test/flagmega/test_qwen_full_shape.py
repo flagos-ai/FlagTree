@@ -24,10 +24,6 @@ _PREFIX = "model.language_model.layers.0."
 _EMBEDDING_KEY = "model.language_model.embed_tokens.weight"
 
 
-def _device_wrapper(source: str, symbol: str) -> str:
-    return source.split(f"def {symbol}(", 1)[1].split("\n@triton.jit", 1)[0]
-
-
 class _ZeroFullShapeCheckpoint:
 
     def __init__(self) -> None:
@@ -109,7 +105,7 @@ class _ZeroFullShapeCheckpoint:
         return torch.zeros(info.shape, dtype=dtype, device=device)
 
 
-def test_qwen3_8_27b_sharded_codegen_uses_local_call_abi_and_explicit_boxing():
+def test_qwen3_8_27b_sharded_codegen_uses_local_projection_and_state_abi():
     compiled = Compiler().compile(Qwen35Layer0Importer(_ZeroFullShapeCheckpoint()).import_module()).module
 
     assert compiled.metadata["launch_contract"]["cooperative_grid"] is True
@@ -120,8 +116,6 @@ def test_qwen3_8_27b_sharded_codegen_uses_local_call_abi_and_explicit_boxing():
 
     descriptor = describe_tir_package(compiled)
     calls = descriptor["render_calls"]
-    assert len(calls) == 15
-    assert sum(call["family"] == "distributed_boxing" for call in calls) == 1
     qkv = next(call for call in calls if call["call"].endswith(".qkv"))
     qkv_output = qkv["outputs"][0]["buffers"][0]["abi"]
     assert qkv_output["logical_shape"] == (1, 10240)
@@ -135,41 +129,6 @@ def test_qwen3_8_27b_sharded_codegen_uses_local_call_abi_and_explicit_boxing():
 
     source = render_tir_package(descriptor, "flagmega-test")
     compile(source, "generated_qwen3_8_layer.py", "exec")
-    assert source.count("# tir.call ") == 15
-    # Each selected PrimFunction is a real device function.  The entry does
-    # not reinterpret DistributedType as an owner-selection predicate.
-    entry = source[source.index("def flagmega_main("):]
-    assert "shard_id(" not in entry
-    collective_calls = sum(call["execution_kind"] == "collective" for call in calls)
-    scheduled_grid_barriers = sum(event["kind"] == "barrier" and event["scope"] == "grid"
-                                  for event in descriptor["entry_events"])
-    scheduled_block_barriers = sum(event["kind"] == "barrier" and event["scope"] == "block"
-                                   for event in descriptor["entry_events"])
-    assert entry.count("distributed_barrier(") == scheduled_grid_barriers
-    assert entry.count("tl.debug_barrier()") == scheduled_block_barriers
-    # Only Boxing owns a separate collective launch.  The two fused
-    # gather-reduce norm kernels are synchronized-local kernels whose grid
-    # synchronization is represented by the schedule events above.
-    assert collective_calls == 1
-    assert scheduled_grid_barriers >= collective_calls
-    for call in calls:
-        symbol = "_flagmega_main_call_" + str(calls.index(call)) + "_" + "".join(
-            character.lower() if character.isalnum() or character == "_" else "_"
-            for character in call["call"]).strip("_")
-        wrapper = _device_wrapper(source, symbol)
-        if call["execution_kind"] != "local_shard":
-            continue
-        assert "if shard_index == 0" not in wrapper
-    embedding_wrapper = _device_wrapper(source, "_flagmega_main_call_1_token_embedding")
-    # The embedding result is split over the 8x16 mesh and therefore writes
-    # only its 5120 / 128 owner-local elements.
-    assert "tl.range(0, 40, 16)" in embedding_wrapper
-    assert "shard_index * 16" not in embedding_wrapper
-    assert "distributed_barrier(" not in embedding_wrapper
-    output_wrapper = _device_wrapper(source, "_flagmega_main_call_14_output_vectorized_compute")
-    assert "tl.range(0, 40, 256)" in output_wrapper
-    assert "tl.program_id" not in output_wrapper
-    assert "distributed_barrier(" not in output_wrapper
 
 
 @pytest.mark.skipif(

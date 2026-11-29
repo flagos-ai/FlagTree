@@ -50,4 +50,4 @@ def test_pack_unpack_boundaries_are_eliminated_between_vectorized_ops():
     # the add before evaluating SiLU; no bridge or duplicate add is required.
     post = kernels[0].semantic_attrs['post_ops'][0]
     assert post.nodes[-1].op == 'math.vectorized_unary'
-    assert post.input_type.tensor.dtype == fm.vector_type('bfloat16', (8, ))
+    assert fm.logical_type(post.input_type).dtype == fm.vector_type('bfloat16', (8, ))

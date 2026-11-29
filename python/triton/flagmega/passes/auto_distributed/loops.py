@@ -5,7 +5,7 @@
 from dataclasses import replace
 from itertools import product
 
-from triton.flagmega.ir import TensorType, TupleType, logical_type
+from triton.flagmega.ir import DistributedType, TensorType, TupleType
 from triton.flagmega.ir.distributed_inference import broadcast_ir_type
 from triton.flagmega.passes.auto_distributed.candidate_identity import distributed_candidate_id
 from triton.flagmega.passes.auto_distributed.candidates import DistributedCandidate, DistributedCandidateContext
@@ -17,13 +17,14 @@ def loop_candidates(module, node, placement, available, split_provider):
     context = DistributedCandidateContext(module, node, placement, (), split_provider)
     for position, node_id in enumerate(node.inputs):
         original = module.node_map[node_id].type
-        if position < 3:
+        if position < 3 or (position < 3 + count and isinstance(original, DistributedType)):
+            # The loop result and body argument share a declared carry ABI.
+            # Zero trips must preserve that ABI just as a taken backedge does.
             values = (original, )
         else:
             values = tuple(candidate.return_type for candidate in available[node_id])
-            if position < 3 + count and isinstance(logical_type(original), TensorType):
-                values = (*values, broadcast_ir_type(original,
-                                                     placement), *context.leaf_candidate_types(logical_type(original)))
+            if position < 3 + count and isinstance(original, TensorType):
+                values = (*values, broadcast_ir_type(original, placement), *context.leaf_candidate_types(original))
         choices.append(tuple(dict.fromkeys(values)))
     return tuple(
         DistributedCandidate(

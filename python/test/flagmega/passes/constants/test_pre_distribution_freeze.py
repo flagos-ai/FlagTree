@@ -246,9 +246,10 @@ def test_pre_distribution_freeze_executes_readonly_asset_on_gpu(tmp_path):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_canonical_inplace_consumer_masks_redundant_owners(tmp_path):
+def test_canonical_consumer_preserves_external_input_and_elects_output_writers(tmp_path):
     from triton.flagmega.codegen.triton import render_triton_package
     from triton.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
+    from python.test.flagmega.codegen.triton.distribution.test_rank_generic_mesh import _writers_per_shard
 
     compiler = Compiler()
     proposed = compiler.compile(_islands(depth=1), stop_after="propose-distribution").module
@@ -258,12 +259,12 @@ def test_canonical_inplace_consumer_masks_redundant_owners(tmp_path):
     selected = replace(
         proposed, selections=tuple(
             replace(record, candidate_id=candidate.id, origin="agent", policy="test-redundant-owners/v1",
-                    rationale="Exercise canonical in-place writes with redundant y owners.") if record.point_id ==
+                    rationale="Exercise canonical writes with redundant y owners.") if record.point_id ==
             point.id else record for record in proposed.selections))
     compiled = compiler.compile(selected).module
     package = render_triton_package(compiled, tmp_path / "package")
     calls = prepare_kernel_calls(package["runtime_binding"]["call_abi"]["kernel_calls"], function_name="main")
     call = next(call for call in calls if call["family"] == "elementwise")
-    assert call["lhs"] == call["result"]
-    # This selected B_y/S_x layout shares canonical in-place storage across y.
-    assert "(shard_y == 0)" in call["active"]
+    assert call["lhs"] != call["result"]
+    writers = _writers_per_shard(call["active"], (8, 16), (1, ), local_offsets=0)
+    assert len(writers) == 16 and set(writers.values()) == {1}

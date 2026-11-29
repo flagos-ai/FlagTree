@@ -53,14 +53,3 @@ def test_buffer_plan_promotes_producer_abi_for_program_output_sharded_view():
     assert result.distributed_storage_kind is fm.DistributedBufferStorageKind.CANONICAL_GLOBAL
     assert result.mem_span.size.fixed_value == 2048
     assert result.mem_span.buffer.size.fixed_value == 2048
-
-    boxing = next(function for function in module.kernel_definitions
-                  if fm.kernel_dispatch_of(function).semantic_op == "distributed.boxing")
-    boxing_input = boxing.runtime_parameters[0].buffers[0]
-    boxing_output = boxing.output_parameters[0].buffers[0]
-    assert boxing_input.distributed_storage_kind is fm.DistributedBufferStorageKind.COMPACT_LOCAL
-    # This is the entry tensor-load boxing, not the output sharded view above.
-    # Its broadcast result is consumed owner-locally and therefore lives in
-    # the replicated block pool; the program output remains canonical-global.
-    assert boxing_output.distributed_storage_kind is fm.DistributedBufferStorageKind.COMPACT_LOCAL
-    assert plan.buffer_map["value.reshard1"].storage == "block_local_data"

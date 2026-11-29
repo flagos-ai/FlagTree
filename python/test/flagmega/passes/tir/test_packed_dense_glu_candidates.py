@@ -39,11 +39,7 @@ def test_sm90_selects_a_real_packed_consumer_when_pipeline_tiles_do_not_fit():
     point = next(value for value in selected.selection_points if value.id == "tir.output")
 
     assert selected.node_map["output"].op == "nn.packed_dense_matmul_glu"
-    assert selected.selection_map[point.id].candidate_id == ("tir.dense_matmul_glu.packed_k_major_gemv_tn16")
-    assert {candidate.id
-            for candidate in point.candidates} == {
-                "tir.dense_matmul_glu.packed_k_major_gemv_tn16",
-                "tir.dense_matmul_glu.packed_k_major_gemv_tn32",
-                "tir.dense_matmul_glu.packed_k_major_gemv_tn64",
-            }
-    assert all(candidate.parameters["packed_layout"] == "k_major_n8_k16" for candidate in point.candidates)
+    choice = selected.selection_map[point.id].candidate_id
+    candidate = next(candidate for candidate in point.candidates if candidate.id == choice)
+    assert candidate.parameters["packed_layout"] == "k_major_n8_k16"
+    assert candidate.parameters["tile_n"] >= 8

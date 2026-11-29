@@ -231,9 +231,9 @@ def test_packed_dense_provider_exposes_disjoint_output_and_reduction_split():
     proposed = NvidiaSm90Target().propose_tir(module)
     point = next(value for value in proposed.selection_points if value.id == "tir.result")
 
-    assert point.default_candidate == ("tir.dense_matmul.split_k_n_packed_k_major_gemv")
-    assert tuple(value.id for value in point.candidates) == ("tir.dense_matmul.split_k_n_packed_k_major_gemv", )
-    schedule = point.candidates[0].parameters["distribution_schedule"]
+    candidate = next(value for value in point.candidates if value.id == point.default_candidate)
+    schedule = candidate.parameters["distribution_schedule"]
+    assert candidate.parameters["packed_layout"] == "k_major_n8_k16"
     assert schedule == {
         "kind": "output_reduction_split",
         "partial_axes": (0, ),
