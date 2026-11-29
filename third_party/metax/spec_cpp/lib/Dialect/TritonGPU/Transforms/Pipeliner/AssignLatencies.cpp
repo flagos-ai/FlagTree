@@ -59,8 +59,10 @@ void assignUserProvidedLatencies(scf::ForOp forOp,
 class AssignLoadLatencies {
 public:
   AssignLoadLatencies(scf::ForOp forOp, int numStages,
-                      DenseMap<Operation *, int> &opLatency)
-      : forOp(forOp), numStages(numStages), opLatency(opLatency) {};
+                      DenseMap<Operation *, int> &opLatency,
+                      bool prefetchIndexLoads)
+      : forOp(forOp), numStages(numStages), opLatency(opLatency),
+        prefetchIndexLoads(prefetchIndexLoads) {}
 
   void run() {
     bool pipelineWithoutDot = forOp->hasAttr(mlir::triton::kNumStagesAttrName);
@@ -72,6 +74,15 @@ public:
                                   numStages);
     if (loadOpToIndLevel.empty())
       return;
+
+    // Keep index reads with the address calculation of the data prefetch.
+    // This gives the data the full stage distance for indirect loads.
+    if (!prefetchIndexLoads) {
+      for (auto &[load, info] : loadOpToIndLevel)
+        if (info.first == 0)
+          opLatency[load] = numStages - 1;
+      return;
+    }
 
     // Calculate the stage distance between applicable loads.
     int maxIndirectionLevel = 0;
@@ -88,6 +99,7 @@ private:
   scf::ForOp forOp;
   int numStages;
   DenseMap<Operation *, int> &opLatency;
+  bool prefetchIndexLoads;
 
 public:
   static bool canHaveSharedEncoding(tt::LoadOp op) {
@@ -102,6 +114,8 @@ public:
                          tt::ModuleAxisInfoAnalysis &axisInfoAnalysis,
                          bool filterSmall) {
     if (auto loadOp = dyn_cast<tt::LoadOp>(op)) {
+      if (loadOp.getIsVolatile())
+        return false;
       if (filterSmall && !canBeConvertedToAsyncLoad(loadOp, axisInfoAnalysis)) {
         LDBG("Load " << *loadOp << " is too small for pipelining");
         return false;
@@ -237,7 +251,8 @@ private:
 // requested number of stages assign the latencies in a way that cover all the
 // stages with the sum of latencies in the chain from the first load to the
 // final dot op.
-void assignLatencies(ModuleOp moduleOp, int defaultNumStages) {
+void assignLatencies(ModuleOp moduleOp, int defaultNumStages,
+                     bool prefetchIndexLoads) {
   SmallVector<scf::ForOp> loops;
   moduleOp->walk([&](scf::ForOp forOp) {
     // Bail out for loops with num_stage <= 1.
@@ -255,7 +270,7 @@ void assignLatencies(ModuleOp moduleOp, int defaultNumStages) {
       continue;
     }
     int numStages = getNumStagesOrDefault(forOp, defaultNumStages);
-    AssignLoadLatencies(forOp, numStages, opLatency).run();
+    AssignLoadLatencies(forOp, numStages, opLatency, prefetchIndexLoads).run();
     AssignMMALatencies(forOp, opLatency).run();
   }
   serializeLatencies(moduleOp, opLatency);
@@ -362,7 +377,9 @@ struct AssignLatencies
     : public impl::TritonGPUAssignLatenciesBase<AssignLatencies> {
   using TritonGPUAssignLatenciesBase::TritonGPUAssignLatenciesBase;
 
-  void runOnOperation() override { assignLatencies(getOperation(), numStages); }
+  void runOnOperation() override {
+    assignLatencies(getOperation(), numStages, prefetchIndexLoads);
+  }
 };
 
 } // namespace mlir::triton::gpu

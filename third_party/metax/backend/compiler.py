@@ -142,8 +142,15 @@ class MACAOptions:
     scenario: str = ""
     pipeline_load_num: int = -1
     inner_stages: Tuple[int, int] = field(default_factory=lambda: (0, 0))
+    # Load scheduling options for the FlagTree software pipeline.
+    pipeline_index_prefetch: bool = True
+    pipeline_merge_loads: str = "off"
 
     def __post_init__(self):
+        if self.pipeline_merge_loads not in ("off", "all", "any"):
+            raise ValueError(f"Invalid pipeline_merge_loads: {self.pipeline_merge_loads!r}; expected off, all or any")
+        if self.pipeline != "flagtree" and (not self.pipeline_index_prefetch or self.pipeline_merge_loads != "off"):
+            raise ValueError("pipeline_index_prefetch and pipeline_merge_loads require pipeline='flagtree'")
         default_libdir = os.getenv("MACA_PATH") + '/lib'
         ext_default_libdir = Path(__file__).parent / 'lib'
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
@@ -255,8 +262,8 @@ class MACABackend(BaseBackend):
         inner_stages = opt.inner_stages
         if len(inner_stages) != 2:
             assert False, "len(inner_stages) must be equal to 2, please check config."
-        use_opt_maca_mma = True
-        use_opt_maca_mma = (opt.pipeline != "" and not os.getenv("TRITON_DISABLE_MACA_OPT_MMA"))
+        use_flagtree_pipeline = opt.pipeline == "flagtree"
+        use_opt_maca_mma = opt.pipeline not in ("", "flagtree") and not os.getenv("TRITON_DISABLE_MACA_OPT_MMA")
         # TTIR -> TTGIR
         pm = ir.pass_manager(mod.context)
         dump_enabled = pm.enable_debug()
@@ -298,7 +305,14 @@ class MACABackend(BaseBackend):
         passes.common.add_canonicalizer(pm)
         if capability // 10 >= 8:
             passes.ttgpuir.add_combine_tensor_select_and_if(pm)
-            if use_opt_maca_mma:
+            if use_flagtree_pipeline:
+                enhance = knobs.metax.pipeline_enhance
+                passes.ttgpuir.add_assign_latencies(pm, opt.num_stages, not enhance or opt.pipeline_index_prefetch)
+                if enhance and opt.pipeline_merge_loads != "off":
+                    passes.ttgpuir.add_merge_duplicate_loads(pm, opt.pipeline_merge_loads)
+                passes.ttgpuir.add_schedule_loops(pm)
+                passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled, register_prefetch=True)
+            elif use_opt_maca_mma:
                 if opt.pipeline == "basic":
                     metax.passes.ttgpuir.add_pipeline_maca(pm, opt.num_stages, opt.pipeline_load_num, fullstage, False)
                 else:
