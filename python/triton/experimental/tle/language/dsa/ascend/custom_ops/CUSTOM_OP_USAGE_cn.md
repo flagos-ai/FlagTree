@@ -415,10 +415,6 @@ out[1] = UB int32 dst_index
 `src_proposals` 的有效 view 应覆盖 `2 * topk` 个 float 槽位。示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_unpack_sort`）。
 
 
-以下三个算子的示例用 `tle.dsa.ascend.raw` 书写：它与 `tle_raw.call("ascend_<op>", ...)`
-生成的 IR 完全一致（见上文「调用约定」），而旧入口在 `call` 还未改成可变参数签名的
-工具链上同样可用。
-
 > **这三个算子只能从 cube/vector 混合 kernel 里调用，`test_custom_ops.py` 里没有它们
 > 的独立单测。** 实测（CANN 9.1.0 / bishengir 1.2.0）：把 `dequant_e4m3_ue8m0_rows`
 > 放进一个纯向量 kernel，两条内存规划路径都编不过——不带
@@ -447,8 +443,8 @@ disable_auto_inject_block_sync=True,
 ### `dequant_e4m3_ue8m0_rows`
 
 ```python
-tile = tle.dsa.ascend.raw(
-    "dequant_e4m3_ue8m0_rows",
+tile = tle_raw.call(
+    "ascend_dequant_e4m3_ue8m0_rows",
     win_pool, cmp_pool, pages, slots,
     first_row, win_count, count,
     page_stride, record_bytes, scale_offset, page_slots, window_extent,
@@ -496,8 +492,8 @@ elementwise 大约是**每行** 26 条指令（行循环交不给序列器），
 ### `mma_m64_tile`
 
 ```python
-out = tle.dsa.ascend.raw(
-    "mma_m64_tile",
+out = tle_raw.call(
+    "ascend_mma_m64_tile",
     a, b, n, kind, step, final_step, out,
 )
 ```
@@ -521,8 +517,8 @@ out = tle.dsa.ascend.raw(
 ### `mma_m64_resident`
 
 ```python
-out = tle.dsa.ascend.raw(
-    "mma_m64_resident",
+out = tle_raw.call(
+    "ascend_mma_m64_resident",
     a, b, next_b, bn, kind, tile, flags, persistent_cols, out,
 )
 ```
