@@ -126,6 +126,13 @@ macro(flagtree_configure_options)
     add_definitions(-D__HCU__)
   elseif(FLAGTREE_BACKEND STREQUAL "metax")
     add_definitions(-DUSE_MACA)
+    # MetaX runs the shared assign-latencies/schedule-loops/pipeline sequence,
+    # so the index prefetch and the duplicate-load merge apply here. Its
+    # spec_cpp pipeliner does not implement the wgmma-only fixes that
+    # __FLAGTREE_PIPELINE_ENHANCE__ also gates, so turn on only the load
+    # pipeline; the register prefetch replaces the async copies instead.
+    set(FLAGTREE_LOAD_PIPELINE ON)
+    list(APPEND LLVM_TABLEGEN_FLAGS -DUSE_MACA)
     option(BUILD_MCTLE "use maca triton language extensions" ON)
     if(BUILD_MCTLE)
       list(APPEND TRITON_PLUGIN_NAMES "mctle")
@@ -153,6 +160,20 @@ macro(flagtree_configure_options)
   if(FLAGTREE_PIPELINE_ENHANCE)
     add_definitions(-D__FLAGTREE_PIPELINE_ENHANCE__)
     list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_PIPELINE_ENHANCE__)
+  endif()
+
+  # The index prefetch of assign-latencies and the duplicate-load merge act on
+  # the shared TTGIR pipeliner, apart from the wgmma-only fixes behind
+  # __FLAGTREE_PIPELINE_ENHANCE__. Backends that run the first two but not the
+  # wgmma ones set FLAGTREE_LOAD_PIPELINE on their own; otherwise it follows
+  # FLAGTREE_PIPELINE_ENHANCE. Same contract as above: the variable drives the
+  # define and the pass source list of lib/Dialect/TritonGPU/Transforms.
+  if(NOT DEFINED FLAGTREE_LOAD_PIPELINE)
+    set(FLAGTREE_LOAD_PIPELINE ${FLAGTREE_PIPELINE_ENHANCE})
+  endif()
+  if(FLAGTREE_LOAD_PIPELINE)
+    add_definitions(-D__FLAGTREE_LOAD_PIPELINE__)
+    list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_LOAD_PIPELINE__)
   endif()
 
   set(FLAGTREE_PLUGIN "$ENV{FLAGTREE_PLUGIN}")

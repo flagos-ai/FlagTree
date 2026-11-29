@@ -22,10 +22,10 @@ if(NOT FLAGTREE_BACKEND)
 endif()
 
 # The pass definition is only emitted by tablegen when
-# __FLAGTREE_PIPELINE_ENHANCE__ is defined; both the define and this source
-# list follow FLAGTREE_PIPELINE_ENHANCE (see cmake/FlagTreeOptions.cmake).
+# __FLAGTREE_LOAD_PIPELINE__ is defined; both the define and this source list
+# follow FLAGTREE_LOAD_PIPELINE (see cmake/FlagTreeOptions.cmake).
 set(TritonGPUTransformsPipelineEnhanceSources)
-if(FLAGTREE_PIPELINE_ENHANCE)
+if(FLAGTREE_LOAD_PIPELINE)
   list(APPEND TritonGPUTransformsPipelineEnhanceSources
     Pipeliner/MergeDuplicateLoads.cpp
   )

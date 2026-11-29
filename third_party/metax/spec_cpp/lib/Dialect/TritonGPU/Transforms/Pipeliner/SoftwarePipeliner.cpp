@@ -174,9 +174,10 @@ struct PipelinePass : public impl::TritonGPUPipelineBase<PipelinePass> {
 
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
-    // Transform the loop by introducing async operations to prepare it for
-    // pipeline expansion.
-    lowerLoops(moduleOp);
+    // The MetaX LLVM lowering has no async group/wait implementation. Expand
+    // the FlagTree schedule directly to carry the prefetched values in SSA.
+    if (!registerPrefetch)
+      lowerLoops(moduleOp);
     if (dumpIntermediateSteps) {
       llvm::dbgs()
           << "// -----// SoftwarePipeliner internal IR Dump After: LowerLoops\n"
