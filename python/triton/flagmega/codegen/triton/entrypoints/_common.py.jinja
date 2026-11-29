@@ -99,7 +99,7 @@ def {{ call.symbol }}({{ call.signature }}):
 {% if distributed_entry and mesh_requires_device_dptr | default(false) %}
 {{ stage_barrier() }}
     if block_index == 0:
-        tle.distributed_barrier(device_dptr=device_dptr, space="device")
+        tle.distributed_barrier(FLAGMEGA_GRID_MESH, device_dptr=device_dptr, space="device")
 {{ stage_barrier() }}
 {% else %}{{ stage_barrier() }}
 {% endif %}{%- endmacro %}
