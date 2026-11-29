@@ -459,8 +459,14 @@ tile = tle.dsa.ascend.raw(
 记录格式是固定的：448 个 e4m3 值，然后 64 个已经是最终形式的 BF16 值（原样拷出），
 每行共 512 个输出列。一页放 `page_slots` 个 `record_bytes` 字节的记录，页内
 `scale_offset` 处再放每 token 八个字节：七个 ue8m0 组 scale 加一个 pad 字节，
-每 64 个 e4m3 值一个 scale。只有页几何是参数化的，所以同一个算子可以服务任何
-按这个记录打包的分页 cache。
+每 64 个 e4m3 值一个 scale。只有页几何（`page_stride` / `scale_offset` /
+`page_slots` / `window_extent`）是参数化的，所以同一个算子可以服务任何按这个记录
+打包的分页 cache。
+
+> **`record_bytes` 只支持 576。** 向量段按 576 字节记录的步长读取（`vconv_s82f16`
+> 的源 repeat stride 为 18 个 block、`copy_ubuf_to_ubuf` 的源 gap 为 14 个 block），
+> scratch 的原始记录区每行也只有 608 字节，所以其它取值会让 DMA 与向量计算按不同
+> 布局读同一块内存。registry 会断言这一点。
 
 - `win_pool` / `cmp_pool`：GM 池。前 `win_count` 行索引前者，其余索引后者；两者可以相同；
 - `pages` / `slots`：GM 二维 int32 映射，形状 `(N, 1)`。**`slots` 的高位携带该物理连续
@@ -506,6 +512,12 @@ out = tle.dsa.ascend.raw(
 形状契约：M 固定 64、K 固定 512——两者都编进了 L0 的容量算术
 （`half_l0 / rows / 16 * 16`）和调用方的 L1 偏移，所以不作为参数。`n` 须是 16 的倍数。
 
+> **片上资源是硬编码地址，算子独占 L1 与 L0C。** L1 里 0 起是两个 64 KiB 的 query
+> bank，其上是两个 `n` 列的 B bank，480 KiB 处是 `kind` 1 的 A tile；L0C 用 0 起的
+> 一个累加器。这些地址没有和编译器的内存规划协商过，所以在整个 kernel 生命周期内，
+> 同一个 kernel 里不能有其它占用 L1/L0C 的 cube 计算（包括 `tl.dot`）。由此
+> `n <= 176`，registry 会断言形状与容量。
+
 ### `mma_m64_resident`
 
 ```python
@@ -529,9 +541,24 @@ out = tle.dsa.ascend.raw(
 | 4 | 某个请求的最后一个 tile——把常驻列刷到 GM |
 | 8 | 把 `next_b` 预取进下一个 L1 bank；不置位时 `next_b` 不被读取 |
 
+**位 8 必须在整个程序队列内保持不变**，另外三位是逐 tile 的。预取路径按 `tile % 2`
+轮换两个 MTE2 ready event，每个 tile 消费上一个 tile 置的那一个：队列中途打开预取会
+等一个从未被 set 的 event，中途关闭则会留下一个没人消费的 event。bank 的状态流转是：
+某个 B bank 在它自己的加载（或上一个 tile 的预取）完成时变为 ready，在轮到它的那个
+tile 的 `kind` 1 MMA 发射之后重新变为 free，三个 bank 的环就是用来把这两件事隔开的；
+队列的第一个 tile 自己加载 bank，最后一个 tile 不预取。
+
 `tile` 是队列位置，用来选 L1 bank，在 `TLE_MMA_L1_B_BANKS` 个 bank 上轮转。
-形状契约同 `mma_m64_tile`；`bn` 和 `persistent_cols` 须是 16 的倍数，且
-`persistent_cols` 不能超过单个 L0C bank 装得下的宽度。
+形状契约同 `mma_m64_tile`；`bn` 和 `persistent_cols` 须是 16 的倍数。
+
+> **片上资源是硬编码地址，算子独占 L1、L0C 与 cube 侧的 event id。** L1 里 0 起是一个
+> 64 KiB 的 query bank，其上是三个 `bn` 列的 B bank 构成的环，480 KiB 处是 A tile；
+> L0C 里 0 起是常驻累加器、96 KiB 起是每 tile 的累加器。约束同 `mma_m64_tile`：同一个
+> kernel 里不能有其它占用 L1/L0C 的 cube 计算。由此 `bn <= 128`（L1 的环要留下 A tile，
+> 且 `kind` 0 的 `bn` 列要装进 L0C 上方的 32 KiB），而 `persistent_cols` 的上下界在
+> 384 处相遇——常驻列要装进 96 KiB 给出 `<= 384`，`512 - persistent_cols` 列要装进
+> 32 KiB 给出 `>= 384`，所以当前实现只接受 `persistent_cols = 384`。registry 会断言
+> 这些。
 
 ## 编译方法
 

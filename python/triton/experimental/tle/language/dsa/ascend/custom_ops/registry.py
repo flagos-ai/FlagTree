@@ -22,6 +22,14 @@ def _element_dtype(value):
     return dtype
 
 
+def _literal(value):
+    # Shape, alignment and on-chip capacity constraints can only be checked
+    # for an argument whose value is known while tracing. A constexpr carries
+    # it; a runtime value passes through unchecked.
+    value = getattr(value, "value", value)
+    return value if isinstance(value, int) else None
+
+
 def _gather_dtype_suffix(value, op_name, table=None):
     table = table if table is not None else _GATHER_SUFFIX_BY_DTYPE
     dtype = _element_dtype(value)
@@ -164,10 +172,11 @@ class gather_gm_to_ub:
                                                    f"got {_element_dtype(index)}")
         # A row that is not a whole number of 32-byte DMA blocks faults the
         # vector core instead of failing, so it is caught here.
-        width = getattr(out.shape[1], "value", out.shape[1])
-        row_bytes = width * _element_dtype(out).primitive_bitwidth // 8
-        assert row_bytes % 32 == 0, (f"gather_gm_to_ub copies whole 32-byte blocks, so a row of "
-                                     f"{width} elements ({row_bytes} bytes) is not supported")
+        width = _literal(out.shape[1])
+        if width is not None:
+            row_bytes = width * _element_dtype(out).primitive_bitwidth // 8
+            assert row_bytes % 32 == 0, (f"gather_gm_to_ub copies whole 32-byte blocks, so a row of "
+                                         f"{width} elements ({row_bytes} bytes) is not supported")
         self.symbol = ("custom_gather_gm_to_ub_" +
                        _gather_dtype_suffix(src, "gather_gm_to_ub", _GATHER_UB_SUFFIX_BY_DTYPE))
         self.bitcode = CUSTOM_OPS_BITCODE
@@ -731,12 +740,18 @@ class dequant_e4m3_ue8m0_rows:
      *   cmp_pool: GM pool the trailing rows index; may alias win_pool.
      *   pages: GM 2D int32 page numbers, shape (N, 1).
      *   slots: GM 2D int32 slot numbers with the run length in the high bits,
-     *     shape (N, 1).
+     *     shape (N, 1). A run is clamped to at least one slot and to the end
+     *     of its own page, so a map that folds no run length (run = 0) still
+     *     advances and a long run never bursts into the page's scale block;
+     *     a run is only ever meant to span slots that are contiguous inside
+     *     one physical page.
      *   first_row: first logical row of this tile.
      *   win_count: rows before the pool switch.
      *   count: valid rows; rows at or past it are zeroed.
      *   page_stride: bytes per page.
-     *   record_bytes: bytes per token record.
+     *   record_bytes: bytes per token record; 576 is the only supported
+     *     value, since the vector stage and the scratch capacity are sized
+     *     for that record.
      *   scale_offset: byte offset of the scale block inside a page.
      *   page_slots: records per page.
      *   window_extent: logical rows the window region spans in the map.
@@ -774,6 +789,25 @@ class dequant_e4m3_ue8m0_rows:
                                f"of eight, got {rows}")
         assert scratch.shape[1] == 832, (f"dequant_e4m3_ue8m0_rows requires a 832-column scratch, "
                                          f"got {scratch.shape[1]}")
+        # The record itself is fixed, not only its field layout: the vector
+        # stage reads it with an 18-block source repeat stride and the scratch
+        # holds 608 raw bytes per row, so only the page geometry around the
+        # record is a parameter.
+        record = _literal(record_bytes)
+        assert record is None or record == 576, (f"dequant_e4m3_ue8m0_rows only supports the fixed 576-byte record "
+                                                 f"(448 e4m3 values and 64 bf16 values), got {record}")
+        slots = _literal(page_slots)
+        assert slots is None or slots > 0, (f"dequant_e4m3_ue8m0_rows needs at least one record per page, "
+                                            f"got {slots}")
+        offset, stride = _literal(scale_offset), _literal(page_stride)
+        if None not in (slots, record, offset):
+            assert offset >= slots * record, (f"dequant_e4m3_ue8m0_rows reads the scale block at "
+                                              f"{offset}, which is inside the {slots} x {record} byte "
+                                              f"record area")
+        if None not in (slots, offset, stride):
+            assert stride >= offset + slots * 8, (f"dequant_e4m3_ue8m0_rows reads eight scale bytes per "
+                                                  f"token at {offset}, which does not fit in a "
+                                                  f"{stride}-byte page")
         self.symbol = "custom_dequant_e4m3_ue8m0_rows_bf16"
         self.bitcode = CUSTOM_OPS_BITCODE
 
@@ -803,6 +837,13 @@ class mma_m64_tile:
      *     GM rather than a returned tensor, so it is a trailing positional
      *     operand and not an `out=` entry.
      *
+     * On-chip resources:
+     *   The operator addresses L1 and L0C directly: two 64 KiB query banks
+     *   from 0, two n-column B banks above them, the kind 1 A tile at
+     *   480 KiB, and one L0C accumulator from 0. They are not reserved with
+     *   the compiler, so for the whole lifetime of the kernel it owns L1 and
+     *   L0C and cannot share them with any other cube computation (a tl.dot
+     *   included). n <= 176 follows from that map.
      */
     """
 
@@ -816,6 +857,16 @@ class mma_m64_tile:
         assert _element_dtype(a) == tl.bfloat16 and _element_dtype(b) == tl.bfloat16, (
             "mma_m64_tile requires bf16 operands")
         assert _element_dtype(out) == tl.float32, (f"mma_m64_tile accumulates in fp32, got {_element_dtype(out)}")
+        # The operator takes its L1 and L0C banks at fixed addresses, so the
+        # shape is what keeps them apart: two 64 KiB query banks, then two
+        # n-column B banks, below the kind-1 A tile at 480 KiB.
+        length = _literal(n)
+        if length is not None:
+            assert length > 0 and length % 16 == 0, (f"mma_m64_tile needs a tile length that is a positive "
+                                                     f"multiple of 16, got {length}")
+            assert 128 + 2 * length <= 480, (f"mma_m64_tile keeps two {length}-column B banks in L1 above "
+                                             f"two 64 KiB query banks, which leaves nothing for the A tile "
+                                             f"at 480 KiB; the limit is 176 columns")
         self.symbol = "custom_mma_m64_tile_bf16"
         self.bitcode = CUSTOM_OPS_BITCODE
 
@@ -846,7 +897,15 @@ class mma_m64_resident:
      *   flags: bit 0 final tile of the queue (drain the mailbox), bit 1 first
      *     tile of a request (reload A and initialize), bit 2 last tile of a
      *     request (flush the resident columns), bit 3 prefetch next_b into
-     *     the following L1 bank.
+     *     the following L1 bank. Bit 3 has to stay constant for the whole
+     *     program queue: a prefetching tile consumes the MTE2 ready event its
+     *     predecessor set, so switching it on mid-queue waits on an event
+     *     nothing set, and switching it off leaves one unconsumed. The other
+     *     three bits are per-tile. A B bank becomes ready when its own load
+     *     (or the previous tile's prefetch) completes and is free again once
+     *     the kind 1 MMA of the tile that rings onto it has issued, which is
+     *     what the three-bank ring spaces out; the first tile of the queue
+     *     loads its own bank and the last one does not prefetch.
      *   persistent_cols: resident width.
      *
      * Outputs:
@@ -854,6 +913,14 @@ class mma_m64_resident:
      *     GM rather than a returned tensor, so it is a trailing positional
      *     operand and not an `out=` entry.
      *
+     * On-chip resources:
+     *   The operator addresses L1 and L0C directly: a 64 KiB query bank from
+     *   0, a ring of three bn-column B banks above it, the A tile at 480 KiB,
+     *   the resident accumulator in L0C from 0 and the per-tile one from
+     *   96 KiB. They are not reserved with the compiler, so for the whole
+     *   lifetime of the kernel it owns L1, L0C and the cube's event ids, and
+     *   cannot share them with any other cube computation (a tl.dot
+     *   included). bn <= 128 and persistent_cols == 384 follow from that map.
      */
     """
 
@@ -868,5 +935,27 @@ class mma_m64_resident:
         assert _element_dtype(a) == tl.bfloat16 and _element_dtype(b) == tl.bfloat16, (
             "mma_m64_resident requires bf16 operands")
         assert _element_dtype(out) == tl.float32, (f"mma_m64_resident accumulates in fp32, got {_element_dtype(out)}")
+        # Fixed on-chip addresses again: in L1 a 64 KiB query bank, then a ring
+        # of three bn-column B banks, below the A tile at 480 KiB; in L0C the
+        # resident accumulator from 0 and the per-tile one from 96 KiB, which
+        # has 32 KiB for the 512 - persistent_cols columns it carries.
+        length = _literal(bn)
+        if length is not None:
+            assert length > 0 and length % 16 == 0, (f"mma_m64_resident needs a tile length that is a "
+                                                     f"positive multiple of 16, got {length}")
+            assert 64 + 3 * length <= 480, (f"mma_m64_resident rings three {length}-column B banks in L1 "
+                                            f"above a 64 KiB query bank, which leaves nothing for the A "
+                                            f"tile at 480 KiB")
+            assert 256 * length <= 32 * 1024, (f"mma_m64_resident writes a kind 0 tile of {length} columns "
+                                               f"into the 32 KiB of L0C above the resident accumulator; "
+                                               f"the limit is 128 columns")
+        resident = _literal(persistent_cols)
+        if resident is not None:
+            assert resident % 16 == 0, (f"mma_m64_resident needs a resident width that is a multiple of "
+                                        f"16, got {resident}")
+            assert 256 * resident <= 96 * 1024 and 256 * (512 - resident) <= 32 * 1024, (
+                f"mma_m64_resident splits L0C into 96 KiB of resident columns and 32 KiB for the "
+                f"remaining 512 - persistent_cols, which admits persistent_cols = 384 only, "
+                f"got {resident}")
         self.symbol = "custom_mma_m64_resident_bf16"
         self.bitcode = CUSTOM_OPS_BITCODE
