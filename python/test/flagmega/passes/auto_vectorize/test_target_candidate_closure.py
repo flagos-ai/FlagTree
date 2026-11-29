@@ -68,8 +68,9 @@ def test_every_published_matmul_layout_reaches_executable_tir(candidate_id):
     selected = override_plan(proposed, (("vectorization.output", candidate_id), ))
     applied = compiler.run_stage(proposed, "apply-vectorization", plan=selected).module
     lowered = compiler.compile(applied).module
-    dispatch = fm.kernel_dispatch_for_call(lowered, lowered.node_map["output"])
-    assert dispatch is not None
+    dispatch, = (dispatch for node in lowered.nodes
+                 if (dispatch := fm.kernel_dispatch_for_call(lowered, node)) is not None
+                 and dispatch.semantic_op in {"math.matmul", "math.vectorized_matmul"})
     assert dispatch.parameters["vector_schedule"]["contract"]["kind"] == ("scalar" if candidate_id
                                                                           == "vectorization.scalar" else "output_axis")
 

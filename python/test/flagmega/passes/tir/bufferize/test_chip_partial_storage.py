@@ -6,6 +6,7 @@ import pytest
 from triton.flagmega import ir as fm
 from triton.flagmega.compiler import Compiler
 from triton.flagmega.passes.tir.bufferize.planner import _distributed_storage_kind
+from python.test.flagmega.codegen.triton.distribution.test_rank_generic_mesh import _writers_per_shard
 
 from python.test.flagmega.ir.ops.nn.test_partitioned_linear import graph
 
@@ -60,10 +61,5 @@ def test_chip_compact_writer_populates_every_partial_device_component():
     kind = fm.DistributedType(fm.tensor_type("float32", (1, 4096)), (fm.SBP.broadcast(), fm.SBP.split_contiguous(
         (2, ))), placement, partial=fm.SBPPartial((0, )))
     abi = {"storage_kind": "compact_per_chip", "distributed_type": kind.to_data()}
-    predicate = _canonical_writer_active(abi)
-    for chip in range(4):
-        for replica in range(8):
-            for owner in range(16):
-                active = eval(predicate, {"__builtins__": {}},
-                              {"shard_coord0": chip, "shard_coord1": replica, "shard_coord2": owner})
-                assert active == (replica == 0), (chip, replica, owner, predicate)
+    writers = _writers_per_shard(_canonical_writer_active(abi), placement.hierarchy, (0, 2))
+    assert len(writers) == 4 * 16 and set(writers.values()) == {1}

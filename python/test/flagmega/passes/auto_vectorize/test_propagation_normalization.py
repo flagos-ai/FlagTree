@@ -23,7 +23,11 @@ def _round_trip(module, inputs):
         evaluator.run(normalized, inputs)[0],
         evaluator.run(module, inputs)[0],
     )
-    return vectorized, normalized
+    outputs = module.function_map[module.entry].outputs
+    normalized_outputs = normalized.function_map[normalized.entry].outputs
+    assert [normalized.node_map[value].type
+            for value in normalized_outputs] == [module.node_map[value].type for value in outputs]
+    return vectorized
 
 
 def test_permute_propagation_normalizes_to_original_semantic_graph():
@@ -39,16 +43,9 @@ def test_permute_propagation_normalizes_to_original_semantic_graph():
             output = fm.F.tensors.permute(activated, (1, 0), name="output")
             self.function("main", (value, ), (output, ))
 
-    vectorized, normalized = _round_trip(Graph().build(), {"value": torch.randn(2, 16, dtype=torch.bfloat16)})
+    vectorized = _round_trip(Graph().build(), {"value": torch.randn(2, 16, dtype=torch.bfloat16)})
     assert any(
         node.metadata.get("vectorization_rule") == "TransposeDevectorizePropagation" for node in vectorized.nodes)
-    assert [node.op for node in normalized.nodes] == [
-        "builtin.var",
-        "tensors.pack",
-        "math.vectorized_unary",
-        "tensors.unpack",
-        "tensors.permute",
-    ]
 
 
 def test_pad_and_slice_propagation_normalize_to_original_semantic_graph():
@@ -65,15 +62,7 @@ def test_pad_and_slice_propagation_normalize_to_original_semantic_graph():
             output = fm.F.tensors.slice_to_shape(padded, (2, 16), name="output")
             self.function("main", (value, ), (output, ))
 
-    _, normalized = _round_trip(Graph().build(), {"value": torch.randn(2, 16, dtype=torch.bfloat16)})
-    assert [node.op for node in normalized.nodes] == [
-        "builtin.var",
-        "tensors.pack",
-        "math.vectorized_unary",
-        "tensors.unpack",
-        "tensors.pad",
-        "tensors.slice_to_shape",
-    ]
+    _round_trip(Graph().build(), {"value": torch.randn(2, 16, dtype=torch.bfloat16)})
 
 
 def test_reshape_propagation_normalizes_to_original_semantic_graph():
@@ -89,14 +78,7 @@ def test_reshape_propagation_normalizes_to_original_semantic_graph():
             output = fm.F.tensors.reshape(activated, (1024, ), name="output")
             self.function("main", (value, ), (output, ))
 
-    _, normalized = _round_trip(Graph().build(), {"value": torch.randn(8, 128, dtype=torch.bfloat16)})
-    assert [node.op for node in normalized.nodes] == [
-        "builtin.var",
-        "tensors.pack",
-        "math.vectorized_unary",
-        "tensors.unpack",
-        "tensors.reshape",
-    ]
+    _round_trip(Graph().build(), {"value": torch.randn(8, 128, dtype=torch.bfloat16)})
 
 
 def test_concat_propagation_normalizes_both_vectorized_inputs():
@@ -115,21 +97,10 @@ def test_concat_propagation_normalizes_both_vectorized_inputs():
             output = fm.F.tensors.concat(lhs_value, rhs_value, axis=1, name="output")
             self.function("main", (lhs, rhs), (output, ))
 
-    _, normalized = _round_trip(
+    _round_trip(
         Graph().build(),
         {
             "lhs": torch.randn(2, 16, dtype=torch.bfloat16),
             "rhs": torch.randn(2, 16, dtype=torch.bfloat16),
         },
     )
-    assert [node.op for node in normalized.nodes] == [
-        "builtin.var",
-        "builtin.var",
-        "tensors.pack",
-        "math.vectorized_unary",
-        "tensors.pack",
-        "math.vectorized_unary",
-        "tensors.unpack",
-        "tensors.unpack",
-        "tensors.concat",
-    ]

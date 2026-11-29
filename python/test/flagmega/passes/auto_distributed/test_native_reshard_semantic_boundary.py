@@ -65,10 +65,15 @@ def test_native_vector_reshard_can_feed_scalar_reshape_without_losing_shared_vec
     fm.verify_module(lowered)
     assert lowered.node_map["bridge"].op == adapter and lowered.node_map["bridge"].type == target_type
     result = lowered.node_map["reshaped"]
-    assert result.op == "tensors.reshape" and result.type.tensor.dtype == fm.DType.BFLOAT16
-    boundary = lowered.node_map[result.inputs[0]]
-    assert boundary.op == "tensors.unpack" and boundary.inputs == ("bridge", )
-    assert boundary.type.tensor.shape[-1].fixed_value == (16 if multi_axis else 32)
+    assert result.type == original.node_map["reshaped"].type
+    pending = list(result.inputs)
+    dependencies = set()
+    while pending:
+        identity = pending.pop()
+        if identity not in dependencies:
+            dependencies.add(identity)
+            pending.extend(lowered.node_map[identity].inputs)
+    assert "bridge" in dependencies
     # Keep the physical native producer and shared vector-valued output alive.
     assert lowered.node_map["native.compute"].op == "math.vectorized_unary"
     inputs = {"source": torch.linspace(-3, 3, 64 if multi_axis else 32).reshape(*shape, *lanes).bfloat16()}

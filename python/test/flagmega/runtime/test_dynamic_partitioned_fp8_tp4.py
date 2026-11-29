@@ -64,9 +64,12 @@ def test_complete_fp8_handoff_has_independent_CTA_and_material_part(tmp_path, lo
     from triton.flagmega.codegen.triton.tir_package import describe_tir_package
     module = compile_projection_handoff(local_k, kind=kind)
     package = describe_tir_package(module)
-    assert [p['grid'] for p in package['kernels']] == [[256 if kind == 'ordinary' else 2, 1, 1], [128, 1, 1]]
-    assert package['kernels'][0]['num_warps'] == 4
-    assert len(package['kernels'][0]['calls']) == 1
+    producer, *consumers = package['kernels']
+    assert producer['grid'] == [256 if kind == 'ordinary' else 2, 1, 1]
+    assert producer['num_warps'] == 4
+    assert producer['calls'] == ['projection']
+    assert not producer['requires_grid_wide_sync']
+    assert any(program['requires_grid_wide_sync'] for program in consumers)
     partial = fm.verify_buffer_plan(module).buffer_map['projection']
     # Material P is a split tensor, unlike a reduced SBPPartial component.
     # Its canonical backing has all four slots; each rank publishes one slot.
@@ -123,7 +126,8 @@ def test_GPU_dynamic_FP8_part_to_fixed_collective_graph(tmp_path, local_k, kind,
         caller = torch.cuda.Stream()
         Runtime.prepare(runtime, *arguments[0])
         grids = [list(p.grid) for p in runtime._prepared]
-        assert grids == [[256 if kind == 'ordinary' else 2, 1, 1], [128, 1, 1]]
+        assert grids == [list(program['grid']) for program in runtime.codegen['kernels']]
+        assert grids[0] == [256 if kind == 'ordinary' else 2, 1, 1]
 
         def populate(mutation, bank):
             xi = torch.arange(k, dtype=torch.int64, device=device)

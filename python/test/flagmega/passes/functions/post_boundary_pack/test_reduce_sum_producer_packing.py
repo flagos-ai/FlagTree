@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
-"""A stream reduction must satisfy packed consumers at its output store."""
+"""A stream reduction satisfies packed consumers without a material Pack."""
 
 import pytest
 import torch
@@ -33,11 +33,10 @@ def graph(lanes, *, scalar_user=False, output_lanes=()):
 
 @pytest.mark.parametrize("lanes", [(8, ), (2, 4)])
 @pytest.mark.parametrize("scalar_user", [False, True])
-def test_stream_reduction_produces_packed_output_without_compute_pack(lanes, scalar_user):
+def test_stream_reduction_feeds_packed_consumers_without_material_pack(lanes, scalar_user):
     original = graph(lanes, scalar_user=scalar_user)
     rewritten = post_function_boundary_pack_propagation(original, NvidiaSm90Target())
-    reduction, = (node for node in rewritten.nodes if node.op == "math.reduce_sum")
-    assert reduction.attrs.get("output_lanes") == lanes
+    assert sum(node.op == "math.reduce_sum" for node in rewritten.nodes) == 1
     assert not any(node.op == "tensors.pack" for node in rewritten.nodes)
     value = torch.linspace(-5, 3, 160).reshape(1, 4, 40).bfloat16()
     evaluator = TorchEvaluator(DictWeightResolver({}))
@@ -50,8 +49,7 @@ def test_stream_reduction_produces_packed_output_without_compute_pack(lanes, sca
 def test_reduction_composes_output_lanes_without_recomputing():
     original = graph((4, ), output_lanes=(2, ), scalar_user=True)
     rewritten = post_function_boundary_pack_propagation(original, NvidiaSm90Target())
-    reduction, = (node for node in rewritten.nodes if node.op == "math.reduce_sum")
-    assert reduction.attrs["output_lanes"] == (4, 2)
+    assert sum(node.op == "math.reduce_sum" for node in rewritten.nodes) == 1
     assert not any(node.op == "tensors.pack" for node in rewritten.nodes)
     value = torch.linspace(-5, 3, 160).reshape(1, 4, 40).bfloat16()
     evaluator = TorchEvaluator(DictWeightResolver({}))

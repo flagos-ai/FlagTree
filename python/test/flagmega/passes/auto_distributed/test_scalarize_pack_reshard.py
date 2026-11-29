@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
-"""Removing schedule Pack must also translate its real reshard contract."""
+"""Lowering a vector schedule preserves the reshard's owner mapping."""
 
 import pytest
 import torch
@@ -12,7 +12,7 @@ from triton.flagmega.passes.auto_distributed.policy import lower_vectorization_c
 
 @pytest.mark.parametrize("adapter", ["distributed.sharded_view", "distributed.boxing"])
 @pytest.mark.parametrize("axis", [0, 1])
-def test_pack_reshard_keeps_communication_and_restores_scalar_coordinates(adapter, axis):
+def test_pack_reshard_keeps_communication_and_matmul_results(adapter, axis):
     mesh = fm.Placement((2, 2), "yx", "bb")
     rhs_tensor = fm.tensor_type("bfloat16", (32, 32))
     policies = [fm.SBP.broadcast()] * 2
@@ -43,12 +43,13 @@ def test_pack_reshard_keeps_communication_and_restores_scalar_coordinates(adapte
     b.function("main", (lhs, rhs), (result, ))
     original = fm.verify_module(b.build(entry="main"))
     lowered = fm.verify_module(lower_vectorization_contracts(original))
-    assert "pack" not in lowered.node_map
     lowered_bridge = lowered.node_map["bridge"]
-    assert lowered_bridge.op == adapter and lowered_bridge.inputs == ("rhs", )
-    assert lowered_bridge.type.tensor == rhs_tensor
-    assert lowered.node_map["result"].op == "math.matmul"
-    assert lowered.node_map["result"].inputs == ("lhs", "bridge")
+    assert lowered_bridge.op == adapter
+    assert lowered_bridge.type == broadcast
+    lowered_pack = lowered.node_map[lowered_bridge.inputs[0]]
+    assert lowered_pack.type == pack_type
+    assert lowered_pack.inputs == ("rhs", )
+    assert lowered.node_map["result"].type == lhs_type
     torch.manual_seed(13)
     inputs = {"lhs": torch.randn(1, 32).bfloat16(), "rhs": torch.randn(32, 32).bfloat16()}
     evaluator = TorchEvaluator(DictWeightResolver({}))

@@ -27,7 +27,8 @@ def reduce_sum_call(raw):
         raise CodegenError("ReduceSum result ABI disagrees with its local/partial reduction contract.")
     rank = len(source["abi"]["local_capacity_shape"])
     axes = tuple(normalize_axis(axis, rank) for axis in attrs["axes"])
-    domain = local_reduction_domain(source["abi"], axes, int(raw["parameters"]["elements_per_program"]), lane_wise=True)
+    maximum_tile = int(raw["parameters"]["elements_per_program"])
+    domain = local_reduction_domain(source["abi"], axes, maximum_tile, lane_wise=True)
     tiled = {}
     if raw["variant"] == "tiled_rows":
         row_tile = int(raw["parameters"]["row_tile"])
@@ -87,6 +88,8 @@ def reduce_sum_call(raw):
         **tiled,
         "identity":
         not axes,
+        "identity_tile":
+        min(maximum_tile, 1 << (max(domain["rows"], 1) - 1).bit_length()) if not axes else 1,
         "scalar_value":
         scalar_value,
         "source":

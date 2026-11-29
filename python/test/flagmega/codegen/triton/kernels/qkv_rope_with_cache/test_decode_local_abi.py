@@ -5,6 +5,10 @@ import pytest
 
 from triton.flagmega.codegen.triton.kernel_call_renderers import (
     prepare_kernel_calls, )
+from python.test.flagmega.codegen.triton.distribution.test_rank_generic_mesh import (
+    _owner_coordinates,
+    _writers_per_shard,
+)
 
 
 def _abi(
@@ -229,7 +233,8 @@ def test_head_sharding_changes_coordinates_without_changing_kernel_family():
 
     assert call["family"] == "qkv_rope_with_cache"
     assert "shard_x" in call["q"]["output_offset"]
-    assert call["q"]["writer_active"] == "(shard_y == 0)"
+    writers = _writers_per_shard(call["q"]["writer_active"], (8, 16), (1, ))
+    assert len(writers) == 16 and set(writers.values()) == {1}
 
 
 def test_k_and_v_use_distinct_redundant_writers_when_capacity_allows():
@@ -258,8 +263,11 @@ def test_k_and_v_use_distinct_redundant_writers_when_capacity_allows():
 
     call = _prepare(k_abi=k_abi, v_abi=v_abi)
 
-    assert call["k"]["writer_active"] == "(shard_x == 0)"
-    assert call["v"]["writer_active"] == "(shard_x == 1)"
+    keys = set(_owner_coordinates(call["k"]["writer_active"], (8, 16)))
+    values = set(_owner_coordinates(call["v"]["writer_active"], (8, 16)))
+    for owners in (keys, values):
+        assert len(owners) == 8 and {y for y, _ in owners} == set(range(8))
+    assert keys.isdisjoint(values)
 
 
 def test_pair_local_dimension_sharding_uses_global_coordinates_and_external_stats():

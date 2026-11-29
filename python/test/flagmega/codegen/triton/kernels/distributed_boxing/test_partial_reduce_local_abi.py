@@ -6,6 +6,7 @@ import pytest
 from triton.flagmega.codegen.triton.kernel_call_renderers import (
     prepare_kernel_calls, )
 from triton.flagmega.errors import CodegenError
+from python.test.flagmega.codegen.triton.distribution.test_rank_generic_mesh import _writers_per_shard
 
 
 def _abi(
@@ -144,7 +145,8 @@ def test_hybrid_split_and_partial_reduce_preserves_local_logical_shard():
     assert leaf["capacity"] == 256
     assert leaf["partial_owner_count"] == 16
     assert leaf["partial_owner"] == ("(shard_y * 16 + (boxing_partial_member))")
-    assert leaf["writer_active"] == "(shard_x == 0)"
+    writers = _writers_per_shard(leaf["writer_active"], (8, 16), (0, ))
+    assert len(writers) == 8 and set(writers.values()) == {1}
     assert "shard_y" in leaf["result_offset"]
 
 
@@ -184,7 +186,8 @@ def test_partial_y_reduction_keeps_every_distinct_x_output_writer():
 
     assert leaf["partial_owner_count"] == 8
     assert leaf["partial_owner"] == ("((boxing_partial_member) * 16 + shard_x)")
-    assert leaf["writer_active"] == "(shard_y == 0)"
+    writers = _writers_per_shard(leaf["writer_active"], (8, 16), (1, ))
+    assert len(writers) == 16 and set(writers.values()) == {1}
     assert "shard_x" in leaf["result_offset"]
 
 
@@ -399,7 +402,8 @@ def test_scatter_to_canonical_keeps_split_writers_on_each_rank():
     result = _abi((1, 16), hierarchy=(4, 8, 16), hierarchy_levels="cbb")
     leaf = _prepare((source, ), (result, ), ("tensor_store", ))["leaves"][0]
     assert leaf["mode"] == "scatter"
-    assert leaf["writer_active"] == "(shard_coord2 == 0)"
+    writers = _writers_per_shard(leaf["writer_active"], (4, 8, 16), (0, 1))
+    assert len(writers) == 4 * 8 and set(writers.values()) == {1}
     assert "shard_coord1" in leaf["result_offset"]
 
 

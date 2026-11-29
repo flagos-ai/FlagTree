@@ -8,6 +8,7 @@ from triton.flagmega import ir as fm
 from triton.flagmega.artifacts import write_artifact
 from triton.flagmega.compiler import Compiler
 from triton.flagmega.runtime import load
+from python.test.flagmega.codegen.triton.distribution.test_rank_generic_mesh import _writers_per_shard
 from .test_partial_reduce_local_abi import _abi, _prepare
 
 
@@ -28,7 +29,8 @@ def test_plain_result_addressing_uses_physical_sharing_not_distributed_storage_k
         assert "boxing_offsets" in leaf["source_offset"]
     else:
         leaf = _prepare((source, ), (result, ), ("gather_reduce_scatter", ))["leaves"][0]
-        assert leaf["writer_active"] == "(shard_y == 0)"
+        writers = _writers_per_shard(leaf["writer_active"], (8, 16), (1, ))
+        assert len(writers) == 16 and set(writers.values()) == {1}
         assert "shard_x" in leaf["result_offset"]
         assert leaf["capacity"] == 3
 
