@@ -440,10 +440,14 @@ disable_auto_cv_work_space_manage=True,
 disable_auto_inject_block_sync=True,
 ```
 
+以下三个算子的目的操作数是指向 GM 的 block pointer，按尾部位置参数传而不走 `out=`：
+`hivm.custom` 的输出操作数只接受 tensor 或 memref，block pointer 放进输出位置会被算子
+验证直接拒绝。这三个算子也因此没有 `out` 参数，传 `out=` 会报未知关键字参数。
+
 ### `dequant_e4m3_ue8m0_rows`
 
 ```python
-tile = tle_raw.call(
+tle_raw.call(
     "ascend_dequant_e4m3_ue8m0_rows",
     win_pool, cmp_pool, pages, slots,
     first_row, win_count, count,
@@ -492,9 +496,9 @@ elementwise 大约是**每行** 26 条指令（行循环交不给序列器），
 ### `mma_m64_tile`
 
 ```python
-out = tle_raw.call(
+tle_raw.call(
     "ascend_mma_m64_tile",
-    a, b, n, kind, step, final_step, out,
+    a, b, n, kind, step, final_step, dst,
 )
 ```
 
@@ -503,7 +507,7 @@ out = tle_raw.call(
   只过一次 GM；
 - `step`：选 L1 bank 对，调用方可以在本 tile 还在 cube 里时发下一个 tile 的加载；
 - `final_step`：非零时在最后一次调用上排空 mailbox；
-- `out`：GM 二维 fp32，原地写入（末尾位置参数，不走 `out=`）。
+- `dst`：GM 二维 fp32，原地写入（末尾位置参数，不走 `out=`）。
 
 形状契约：M 固定 64、K 固定 512——两者都编进了 L0 的容量算术
 （`half_l0 / rows / 16 * 16`）和调用方的 L1 偏移，所以不作为参数。`n` 须是 16 的倍数。
@@ -517,9 +521,9 @@ out = tle_raw.call(
 ### `mma_m64_resident`
 
 ```python
-out = tle_raw.call(
+tle_raw.call(
     "ascend_mma_m64_resident",
-    a, b, next_b, bn, kind, tile, flags, persistent_cols, out,
+    a, b, next_b, bn, kind, tile, flags, persistent_cols, dst,
 )
 ```
 

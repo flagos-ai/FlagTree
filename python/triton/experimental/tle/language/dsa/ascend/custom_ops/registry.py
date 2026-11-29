@@ -757,9 +757,10 @@ class dequant_e4m3_ue8m0_rows:
      *   window_extent: logical rows the window region spans in the map.
      *
      * Outputs:
-     *   dst: GM 2D bf16 tile, (rows, 512), written in place. It is a block
-     *     pointer into GM rather than a returned tensor, so it is a trailing
-     *     positional operand and not an `out=` entry.
+     *   dst: GM 2D bf16 tile, (rows, 512), written in place. It is a
+     *     trailing positional operand rather than an `out=` entry, because it
+     *     is a block pointer into GM and hivm.custom accepts only a tensor or
+     *     a memref as an output operand.
      *   scratch: UB 2D bf16 workspace, (rows, 832). It is the operator's
      *     working storage rather than a result, and its contents are not
      *     defined on return; the caller passes it because the caller owns the
@@ -833,9 +834,10 @@ class mma_m64_tile:
      *   final_step: non-zero drains the mailbox on the last call.
      *
      * Outputs:
-     *   out: GM 2D fp32 result, written in place. It is a block pointer into
-     *     GM rather than a returned tensor, so it is a trailing positional
-     *     operand and not an `out=` entry.
+     *   dst: GM 2D fp32 result, written in place. It is a trailing
+     *     positional operand rather than an `out=` entry, because it is a
+     *     block pointer into GM and hivm.custom accepts only a tensor or a
+     *     memref as an output operand.
      *
      * On-chip resources:
      *   The operator addresses L1 and L0C directly: two 64 KiB query banks
@@ -851,12 +853,12 @@ class mma_m64_tile:
     pipe = al.PIPE.PIPE_M
     mode = al.MODE.SIMD
 
-    def __init__(self, a, b, n: tl.int64, kind: tl.int64, step: tl.int64, final_step: tl.int64, out=None):
-        assert out is not None, "mma_m64_tile requires a destination buffer"
+    def __init__(self, a, b, n: tl.int64, kind: tl.int64, step: tl.int64, final_step: tl.int64, dst=None):
+        assert dst is not None, "mma_m64_tile requires a destination buffer"
         assert kind in (0, 1), f"mma_m64_tile kind must be 0 or 1, got {kind}"
         assert _element_dtype(a) == tl.bfloat16 and _element_dtype(b) == tl.bfloat16, (
             "mma_m64_tile requires bf16 operands")
-        assert _element_dtype(out) == tl.float32, (f"mma_m64_tile accumulates in fp32, got {_element_dtype(out)}")
+        assert _element_dtype(dst) == tl.float32, (f"mma_m64_tile accumulates in fp32, got {_element_dtype(dst)}")
         # The operator takes its L1 and L0C banks at fixed addresses, so the
         # shape is what keeps them apart: two 64 KiB query banks, then two
         # n-column B banks, below the kind-1 A tile at 480 KiB.
@@ -909,9 +911,10 @@ class mma_m64_resident:
      *   persistent_cols: resident width.
      *
      * Outputs:
-     *   out: GM 2D fp32 result, written in place. It is a block pointer into
-     *     GM rather than a returned tensor, so it is a trailing positional
-     *     operand and not an `out=` entry.
+     *   dst: GM 2D fp32 result, written in place. It is a trailing
+     *     positional operand rather than an `out=` entry, because it is a
+     *     block pointer into GM and hivm.custom accepts only a tensor or a
+     *     memref as an output operand.
      *
      * On-chip resources:
      *   The operator addresses L1 and L0C directly: a 64 KiB query bank from
@@ -929,12 +932,13 @@ class mma_m64_resident:
     mode = al.MODE.SIMD
 
     def __init__(self, a, b, next_b, bn: tl.int64, kind: tl.int64, tile: tl.int64, flags: tl.int64,
-                 persistent_cols: tl.int64, out=None):
-        assert out is not None, "mma_m64_resident requires a destination buffer"
+                 persistent_cols: tl.int64, dst=None):
+        assert dst is not None, "mma_m64_resident requires a destination buffer"
         assert kind in (0, 1), f"mma_m64_resident kind must be 0 or 1, got {kind}"
         assert _element_dtype(a) == tl.bfloat16 and _element_dtype(b) == tl.bfloat16, (
             "mma_m64_resident requires bf16 operands")
-        assert _element_dtype(out) == tl.float32, (f"mma_m64_resident accumulates in fp32, got {_element_dtype(out)}")
+        assert _element_dtype(dst) == tl.float32, (f"mma_m64_resident accumulates in fp32, "
+                                                   f"got {_element_dtype(dst)}")
         # Fixed on-chip addresses again: in L1 a 64 KiB query bank, then a ring
         # of three bn-column B banks, below the A tile at 480 KiB; in L0C the
         # resident accumulator from 0 and the per-tile one from 96 KiB, which
