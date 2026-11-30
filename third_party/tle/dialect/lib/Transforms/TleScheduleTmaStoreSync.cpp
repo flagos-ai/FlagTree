@@ -21,7 +21,10 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -49,6 +52,9 @@ namespace {
 
 struct PendingTMAStoreGroup {
   SmallVector<Value, 2> sourceRoots;
+  // Slot rotation period when every store in the group targets a circular
+  // buffer slot selected by `iv % period`; nullopt means unknown/non-rotating.
+  std::optional<int64_t> circularPeriod;
 };
 
 static Value canonicalizeWarpSpecializeCapture(Value value) {
@@ -70,10 +76,13 @@ static Value canonicalizeWarpSpecializeCapture(Value value) {
   return value;
 }
 
-static Value getMemDescRoot(Value value) {
+static Value getMemDescRootImpl(Value value,
+                                SmallVectorImpl<Value> *indices) {
   Value current = canonicalizeWarpSpecializeCapture(value);
   while (true) {
     if (auto index = current.getDefiningOp<ttg::MemDescIndexOp>()) {
+      if (indices)
+        indices->push_back(index.getIndex());
       current = canonicalizeWarpSpecializeCapture(index.getSrc());
       continue;
     }
@@ -104,6 +113,81 @@ static Value getMemDescRoot(Value value) {
     break;
   }
   return current;
+}
+
+static Value getMemDescRoot(Value value) {
+  return getMemDescRootImpl(value, /*indices=*/nullptr);
+}
+
+static std::optional<int64_t> getConstantIntegerValue(Value value) {
+  APInt constant;
+  if (matchPattern(value, m_ConstantInt(&constant)))
+    return constant.getSExtValue();
+  return std::nullopt;
+}
+
+// Returns the slot rotation period when `store` addresses its shared memory
+// source through indices that are either compile-time constants or of the
+// form `iv % C`, where `iv` is the induction variable of the scf.for
+// containing `store` and the loop step is 1. Under those conditions
+// consecutive iterations write disjoint slots that only repeat every C
+// iterations, so a trailing wait may leave up to C - 1 groups in flight.
+static std::optional<int64_t> detectCircularBufferPeriod(Operation *store,
+                                                         Value memDesc) {
+  SmallVector<Value, 4> indices;
+  getMemDescRootImpl(memDesc, &indices);
+
+  std::optional<int64_t> period;
+  for (Value index : indices) {
+    // A constant index selects the same slot every iteration; it neither
+    // rotates nor invalidates rotation established by other levels.
+    if (getConstantIntegerValue(index))
+      continue;
+
+    Operation *def = index.getDefiningOp();
+    if (!def || !isa<arith::RemSIOp, arith::RemUIOp>(def))
+      return std::nullopt;
+
+    std::optional<int64_t> divisor =
+        getConstantIntegerValue(def->getOperand(1));
+    if (!divisor || *divisor <= 1)
+      return std::nullopt;
+
+    auto forOp = store->getParentOfType<scf::ForOp>();
+    if (!forOp || def->getOperand(0) != forOp.getInductionVar())
+      return std::nullopt;
+    std::optional<int64_t> step = getConstantIntegerValue(forOp.getStep());
+    if (!step || *step != 1)
+      return std::nullopt;
+
+    period = period ? std::min(*period, *divisor) : divisor;
+  }
+  return period;
+}
+
+static std::optional<int64_t> mergePeriod(std::optional<int64_t> lhs,
+                                          std::optional<int64_t> rhs) {
+  if (!lhs || !rhs)
+    return std::nullopt;
+  return std::min(*lhs, *rhs);
+}
+
+// Number of commit groups that may safely remain in flight when draining all
+// pending groups. Non-zero only when every pending group rotates through
+// circular buffer slots, in which case period - 1 older groups can still be
+// outstanding without hazarding the slot written next.
+static unsigned relaxedDrainPendings(
+    ArrayRef<PendingTMAStoreGroup> pendingGroups) {
+  std::optional<int64_t> period;
+  for (const PendingTMAStoreGroup &group : pendingGroups) {
+    if (!group.circularPeriod)
+      return 0;
+    period = period ? std::min(*period, *group.circularPeriod)
+                    : group.circularPeriod;
+  }
+  if (!period)
+    return 0;
+  return static_cast<unsigned>(*period - 1);
 }
 
 static void appendUniqueRoot(SmallVectorImpl<Value> &roots, Value root) {
@@ -208,10 +292,11 @@ waitThroughGroupBefore(OpBuilder &builder, Operation *op,
 
 static bool
 waitAllBefore(OpBuilder &builder, Operation *op,
-              SmallVectorImpl<PendingTMAStoreGroup> &pendingGroups) {
+              SmallVectorImpl<PendingTMAStoreGroup> &pendingGroups,
+              unsigned pendings = 0) {
   if (pendingGroups.empty())
     return false;
-  insertWaitBefore(builder, op, 0);
+  insertWaitBefore(builder, op, pendings);
   pendingGroups.clear();
   return true;
 }
@@ -219,6 +304,7 @@ waitAllBefore(OpBuilder &builder, Operation *op,
 static bool
 commitCurrentGroupBefore(OpBuilder &builder, Operation *op,
                          SmallVectorImpl<Value> &currentRoots,
+                         std::optional<int64_t> &currentPeriod,
                          SmallVectorImpl<PendingTMAStoreGroup> &pendingGroups) {
   if (currentRoots.empty())
     return false;
@@ -228,14 +314,17 @@ commitCurrentGroupBefore(OpBuilder &builder, Operation *op,
   PendingTMAStoreGroup group;
   for (Value root : currentRoots)
     group.sourceRoots.push_back(root);
+  group.circularPeriod = currentPeriod;
   pendingGroups.push_back(std::move(group));
   currentRoots.clear();
+  currentPeriod = std::nullopt;
   return true;
 }
 
 static bool
 commitCurrentGroupAtEnd(OpBuilder &builder, Block &block,
                         SmallVectorImpl<Value> &currentRoots,
+                        std::optional<int64_t> &currentPeriod,
                         SmallVectorImpl<PendingTMAStoreGroup> &pendingGroups) {
   if (currentRoots.empty())
     return false;
@@ -247,27 +336,36 @@ commitCurrentGroupAtEnd(OpBuilder &builder, Block &block,
   PendingTMAStoreGroup group;
   for (Value root : currentRoots)
     group.sourceRoots.push_back(root);
+  group.circularPeriod = currentPeriod;
   pendingGroups.push_back(std::move(group));
   currentRoots.clear();
+  currentPeriod = std::nullopt;
   return true;
 }
 
 static bool waitAllAtEnd(OpBuilder &builder, Block &block,
-                         SmallVectorImpl<PendingTMAStoreGroup> &pendingGroups) {
+                         SmallVectorImpl<PendingTMAStoreGroup> &pendingGroups,
+                         unsigned pendings = 0) {
   if (pendingGroups.empty())
     return false;
 
   Location loc =
       block.empty() ? builder.getUnknownLoc() : block.back().getLoc();
   builder.setInsertionPointToEnd(&block);
-  ttng::TMAStoreWaitOp::create(builder, loc, 0);
+  ttng::TMAStoreWaitOp::create(builder, loc, pendings);
   pendingGroups.clear();
   return true;
 }
 
-static bool scheduleBlock(Block &block) {
+// `loopsToDrain` collects scf.for ops whose body was allowed to finish an
+// iteration with TMA store groups still in flight (relaxed circular-buffer
+// wait). Each such loop needs a pendings=0 wait right after it so no in-flight
+// store escapes the loop boundary.
+static bool scheduleBlock(Block &block,
+                          SmallVectorImpl<Operation *> &loopsToDrain) {
   OpBuilder builder(block.getParentOp());
   SmallVector<Value, 2> currentRoots;
+  std::optional<int64_t> currentPeriod;
   SmallVector<PendingTMAStoreGroup, 4> pendingGroups;
   bool changed = false;
 
@@ -276,12 +374,17 @@ static bool scheduleBlock(Block &block) {
 
     if (auto tmaStore = dyn_cast<ttng::AsyncTMACopyLocalToGlobalOp>(op)) {
       if (isTLEExplicitTMAStore(tmaStore)) {
+        bool firstInRun = currentRoots.empty();
         appendUniqueRoot(currentRoots, getMemDescRoot(tmaStore.getSrc()));
+        std::optional<int64_t> period =
+            detectCircularBufferPeriod(tmaStore, tmaStore.getSrc());
+        currentPeriod =
+            firstInRun ? period : mergePeriod(currentPeriod, period);
         continue;
       }
 
-      changed |=
-          commitCurrentGroupBefore(builder, op, currentRoots, pendingGroups);
+      changed |= commitCurrentGroupBefore(builder, op, currentRoots,
+                                          currentPeriod, pendingGroups);
       changed |= waitAllBefore(builder, op, pendingGroups);
       continue;
     }
@@ -306,21 +409,32 @@ static bool scheduleBlock(Block &block) {
       continue;
 
     if (isNonTLEStoreGroupBoundary(op)) {
-      changed |=
-          commitCurrentGroupBefore(builder, op, currentRoots, pendingGroups);
+      changed |= commitCurrentGroupBefore(builder, op, currentRoots,
+                                          currentPeriod, pendingGroups);
       changed |= waitAllBefore(builder, op, pendingGroups);
       continue;
     }
 
     if (op->hasTrait<OpTrait::IsTerminator>()) {
-      changed |=
-          commitCurrentGroupBefore(builder, op, currentRoots, pendingGroups);
-      changed |= waitAllBefore(builder, op, pendingGroups);
+      changed |= commitCurrentGroupBefore(builder, op, currentRoots,
+                                          currentPeriod, pendingGroups);
+      // Only relax the drain at an scf.for back edge: control returns to the
+      // loop head where the circular buffer rotation resumes, so period - 1
+      // older groups may stay in flight. The loop then gets a pendings=0
+      // wait after it (see loopsToDrain) so nothing leaks past the loop.
+      unsigned pendings = 0;
+      if (isa<scf::YieldOp>(op) && isa<scf::ForOp>(block.getParentOp()))
+        pendings = relaxedDrainPendings(pendingGroups);
+      bool inserted = waitAllBefore(builder, op, pendingGroups, pendings);
+      changed |= inserted;
+      if (inserted && pendings > 0 &&
+          !llvm::is_contained(loopsToDrain, block.getParentOp()))
+        loopsToDrain.push_back(block.getParentOp());
       continue;
     }
 
-    changed |=
-        commitCurrentGroupBefore(builder, op, currentRoots, pendingGroups);
+    changed |= commitCurrentGroupBefore(builder, op, currentRoots,
+                                        currentPeriod, pendingGroups);
 
     // At this point pipe reader releases may already be lowered to a plain
     // mbarrier arrive. Once field operands are gone, the cross-warp signal is
@@ -338,8 +452,8 @@ static bool scheduleBlock(Block &block) {
   }
 
   if (block.empty() || !block.back().hasTrait<OpTrait::IsTerminator>()) {
-    changed |=
-        commitCurrentGroupAtEnd(builder, block, currentRoots, pendingGroups);
+    changed |= commitCurrentGroupAtEnd(builder, block, currentRoots,
+                                       currentPeriod, pendingGroups);
     changed |= waitAllAtEnd(builder, block, pendingGroups);
   }
 
@@ -362,8 +476,19 @@ public:
       }
     });
 
+    SmallVector<Operation *, 4> loopsToDrain;
     for (Block *block : blocks)
-      scheduleBlock(*block);
+      scheduleBlock(*block, loopsToDrain);
+
+    // Loops that finished iterations with in-flight store groups must drain
+    // them before any op after the loop can observe or reuse the buffers.
+    // Inserted after all blocks are scheduled so these waits are not touched
+    // by scheduleBlock itself.
+    for (Operation *loop : loopsToDrain) {
+      OpBuilder builder(loop->getContext());
+      builder.setInsertionPointAfter(loop);
+      ttng::TMAStoreWaitOp::create(builder, loop->getLoc(), 0);
+    }
   }
 };
 
