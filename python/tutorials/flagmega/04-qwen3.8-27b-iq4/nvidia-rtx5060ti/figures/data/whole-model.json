@@ -1,0 +1,16 @@
+{
+ "schema": "flagmega.whole-model-timing/v1",
+ "source": {
+  "timing": "time-t1.json",
+  "timing_sha256": "b8733cb529e04c45acd1308a945806f2011d6bb8c6c5d38ad282acb9371b5a04",
+  "artifact_semantic_hash": "b8be8758f496c07430025ec0443ac73138c9782cb7337fc7abd7cee9a97bb2ab"
+ },
+ "protocol": "cuda-graph-replay",
+ "tokens": 1,
+ "iterations": 25,
+ "ms_median": 35.3687,
+ "ms_mean": 35.3906,
+ "ms_min": 35.3592,
+ "ms_max": 35.8989,
+ "tokens_per_second": 28.274
+}

@@ -119,6 +119,23 @@ work per step. At equal width `T = 5` / `k = 4` the chat reference is 13.878 ms/
 chat template gives 0.77, so the 32 % gap on that prompt is dominated by draft acceptance rather than
 by kernel throughput.
 
+## Figures
+
+Each figure is rendered from one captured invocation of the compiled artifact by the
+`flagmega-developer` figure contract; the inputs, the derived datasets and their
+SHA-256 pins live under `figures/`.
+
+| Figure | Contents |
+| --- | --- |
+| [graph.svg](figures/graph.svg) | Start/end of all 1,157 executed kernel invocations of one decode step, grouped by operator family |
+| [operators.svg](figures/operators.svg) | Device time per operator family, longest first, summed over the same invocation |
+| [backends.svg](figures/backends.svg) | Whole-model decode throughput against a matched llama.cpp build |
+
+The captured invocation covers 35.494 ms of kernel activity; `figures/data/whole-model.json`
+records 35.369 ms per step for the same build measured by CUDA-graph replay
+(28.27 tokens/s). The llama.cpp bar is marked pending because the pinned reference
+build for this tutorial is not part of the repository.
+
 ## Notes and limitations
 
 - Everything above is measured at default clocks, not frequency-normalised. The memory clock was

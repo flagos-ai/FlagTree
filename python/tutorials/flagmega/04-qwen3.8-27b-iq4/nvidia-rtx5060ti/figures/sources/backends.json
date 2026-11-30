@@ -1,0 +1,42 @@
+{
+ "schema_version": 1,
+ "synthetic": false,
+ "title": "Backend comparison",
+ "kind": "bar",
+ "metric": "Decode throughput",
+ "unit": "tokens/s",
+ "cohort": "Plain decode, one token per step, greedy; RTX 5060 Ti 16 GB at default clocks.",
+ "x_axis": "revision",
+ "uncertainty_method": "Single measured run per implementation; no interval is reported.",
+ "template_binding": {
+  "path": "/mnt/home-nas/work/repo/flagtree/skills/flagmega-developer/assets/workspace-figures/backends.json",
+  "template_id": "backends",
+  "sha256": "afba5069240910fc2e8862670f4dfca9fee019bc683c4898b8e6668778ae5216",
+  "renderer_sha256": "082896a970609fb37fd36c858c2bfc2cf875785c3e6ba4be620054ac2af38ffa"
+ },
+ "provenance": [
+  {
+   "path": "../data/kernel-spans.json",
+   "sha256": "c02ae15327356adbb205bd57c014ad59651551f9e4a79a090b937488ec39dbd9"
+  },
+  {
+   "path": "../data/whole-model.json",
+   "sha256": "412d1e3b16130c356c6406965447f532eb6653d17fd1dbe6afa0c5377a3e330a"
+  }
+ ],
+ "rows": [
+  {
+   "label": "FlagMega (T = 1)",
+   "value": 28.274,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "llama.cpp (pinned 5ce06fc7)",
+   "value": null,
+   "reason": "the pinned reference build is not present in this workspace; the local llama.cpp checkout is a different commit, so no matched measurement was taken"
+  }
+ ]
+}

@@ -1,0 +1,8311 @@
+{
+ "schema_version": 1,
+ "synthetic": false,
+ "title": "Full model execution timeline",
+ "kind": "timeline",
+ "metric": "Decode throughput",
+ "unit": "ns",
+ "cohort": "RTX 5060 Ti 16 GB, 180 W, default clocks; one CUDA-graph replay of the T = 1 decode step, artifact b8be8758",
+ "x_axis": "revision",
+ "uncertainty_method": "Single captured invocation; interval endpoints are the recorded CUPTI activity bounds.",
+ "chart_role": "full_model_timeline",
+ "invocation": "t1-decode-replay-0",
+ "scope": "whole_model",
+ "window_ns": [
+  28332618,
+  63827081
+ ],
+ "timebase": {
+  "source": "nsys CUPTI kernel activity start/end, nanoseconds",
+  "resolution_ns": 1,
+  "alignment": "validated_common"
+ },
+ "template_binding": {
+  "path": "/mnt/home-nas/work/repo/flagtree/skills/flagmega-developer/assets/workspace-figures/graph.json",
+  "template_id": "graph",
+  "sha256": "10a65261c5b54070105437ed9f6adf0c3f9ea98de35caffbdf862bea1b0c6ee8",
+  "renderer_sha256": "082896a970609fb37fd36c858c2bfc2cf875785c3e6ba4be620054ac2af38ffa"
+ },
+ "provenance": [
+  {
+   "path": "../data/kernel-spans.json",
+   "sha256": "c02ae15327356adbb205bd57c014ad59651551f9e4a79a090b937488ec39dbd9"
+  },
+  {
+   "path": "../data/whole-model.json",
+   "sha256": "412d1e3b16130c356c6406965447f532eb6653d17fd1dbe6afa0c5377a3e330a"
+  }
+ ],
+ "measurement_ids": [
+  "fm-rtx5060ti-t1-decode-graph-20261130"
+ ],
+ "rows": [
+  {
+   "label": "mlp gate/up (14753 us, 64 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "mlp gate/up#0",
+     "start_ns": 28571146,
+     "end_ns": 28803402,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#1",
+     "start_ns": 29103050,
+     "end_ns": 29334762,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#2",
+     "start_ns": 29634506,
+     "end_ns": 29867530,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#3",
+     "start_ns": 30163274,
+     "end_ns": 30388234,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#4",
+     "start_ns": 30687338,
+     "end_ns": 30919466,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#5",
+     "start_ns": 31218602,
+     "end_ns": 31450378,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#6",
+     "start_ns": 31749674,
+     "end_ns": 31982218,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#7",
+     "start_ns": 32277930,
+     "end_ns": 32503114,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#8",
+     "start_ns": 32801098,
+     "end_ns": 33033258,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#9",
+     "start_ns": 33332970,
+     "end_ns": 33565290,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#10",
+     "start_ns": 33864874,
+     "end_ns": 34097514,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#11",
+     "start_ns": 34393322,
+     "end_ns": 34618378,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#12",
+     "start_ns": 34918122,
+     "end_ns": 35150250,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#13",
+     "start_ns": 35448842,
+     "end_ns": 35681034,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#14",
+     "start_ns": 35980234,
+     "end_ns": 36212682,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#15",
+     "start_ns": 36508874,
+     "end_ns": 36733930,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#16",
+     "start_ns": 37032266,
+     "end_ns": 37264074,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#17",
+     "start_ns": 37563914,
+     "end_ns": 37795722,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#18",
+     "start_ns": 38094538,
+     "end_ns": 38326858,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#19",
+     "start_ns": 38622314,
+     "end_ns": 38847530,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#20",
+     "start_ns": 39145802,
+     "end_ns": 39378442,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#21",
+     "start_ns": 39677674,
+     "end_ns": 39909706,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#22",
+     "start_ns": 40208906,
+     "end_ns": 40440938,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#23",
+     "start_ns": 40735978,
+     "end_ns": 40960778,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#24",
+     "start_ns": 41260010,
+     "end_ns": 41492682,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#25",
+     "start_ns": 41793322,
+     "end_ns": 42025386,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#26",
+     "start_ns": 42324906,
+     "end_ns": 42556586,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#27",
+     "start_ns": 42851050,
+     "end_ns": 43075946,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#28",
+     "start_ns": 43374186,
+     "end_ns": 43606378,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#29",
+     "start_ns": 43905418,
+     "end_ns": 44137930,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#30",
+     "start_ns": 44436586,
+     "end_ns": 44668202,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#31",
+     "start_ns": 44963626,
+     "end_ns": 45188970,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#32",
+     "start_ns": 45487594,
+     "end_ns": 45719913,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#33",
+     "start_ns": 46018473,
+     "end_ns": 46250697,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#34",
+     "start_ns": 46549385,
+     "end_ns": 46781929,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#35",
+     "start_ns": 47079305,
+     "end_ns": 47304233,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#36",
+     "start_ns": 47603529,
+     "end_ns": 47836041,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#37",
+     "start_ns": 48135593,
+     "end_ns": 48367977,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#38",
+     "start_ns": 48667241,
+     "end_ns": 48899369,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#39",
+     "start_ns": 49195113,
+     "end_ns": 49420617,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#40",
+     "start_ns": 49719049,
+     "end_ns": 49951721,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#41",
+     "start_ns": 50251145,
+     "end_ns": 50483977,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#42",
+     "start_ns": 50783561,
+     "end_ns": 51015657,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#43",
+     "start_ns": 51311081,
+     "end_ns": 51535785,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#44",
+     "start_ns": 51834153,
+     "end_ns": 52066313,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#45",
+     "start_ns": 52366345,
+     "end_ns": 52599305,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#46",
+     "start_ns": 52898057,
+     "end_ns": 53130281,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#47",
+     "start_ns": 53425097,
+     "end_ns": 53650313,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#48",
+     "start_ns": 53949449,
+     "end_ns": 54182249,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#49",
+     "start_ns": 54482025,
+     "end_ns": 54715113,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#50",
+     "start_ns": 55014921,
+     "end_ns": 55247209,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#51",
+     "start_ns": 55542217,
+     "end_ns": 55766729,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#52",
+     "start_ns": 56065641,
+     "end_ns": 56297769,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#53",
+     "start_ns": 56597225,
+     "end_ns": 56830185,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#54",
+     "start_ns": 57129513,
+     "end_ns": 57361801,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#55",
+     "start_ns": 57656937,
+     "end_ns": 57882185,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#56",
+     "start_ns": 58181225,
+     "end_ns": 58413449,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#57",
+     "start_ns": 58712681,
+     "end_ns": 58945577,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#58",
+     "start_ns": 59244105,
+     "end_ns": 59476457,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#59",
+     "start_ns": 59771305,
+     "end_ns": 59996297,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#60",
+     "start_ns": 60294665,
+     "end_ns": 60526793,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#61",
+     "start_ns": 60826121,
+     "end_ns": 61058409,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#62",
+     "start_ns": 61357161,
+     "end_ns": 61590409,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp gate/up#63",
+     "start_ns": 61887305,
+     "end_ns": 62112489,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "mlp down (7244 us, 64 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "mlp down#0",
+     "start_ns": 28805098,
+     "end_ns": 28918986,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#1",
+     "start_ns": 29336586,
+     "end_ns": 29450058,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#2",
+     "start_ns": 29869258,
+     "end_ns": 29982250,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#3",
+     "start_ns": 30390026,
+     "end_ns": 30502634,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#4",
+     "start_ns": 30921226,
+     "end_ns": 31034218,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#5",
+     "start_ns": 31452106,
+     "end_ns": 31565898,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#6",
+     "start_ns": 31984074,
+     "end_ns": 32097290,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#7",
+     "start_ns": 32504970,
+     "end_ns": 32617802,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#8",
+     "start_ns": 33035082,
+     "end_ns": 33148874,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#9",
+     "start_ns": 33566986,
+     "end_ns": 33679978,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#10",
+     "start_ns": 34099306,
+     "end_ns": 34212426,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#11",
+     "start_ns": 34620298,
+     "end_ns": 34733162,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#12",
+     "start_ns": 35151978,
+     "end_ns": 35264682,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#13",
+     "start_ns": 35682826,
+     "end_ns": 35796394,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#14",
+     "start_ns": 36214506,
+     "end_ns": 36328010,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#15",
+     "start_ns": 36735690,
+     "end_ns": 36848426,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#16",
+     "start_ns": 37265898,
+     "end_ns": 37379082,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#17",
+     "start_ns": 37797482,
+     "end_ns": 37910666,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#18",
+     "start_ns": 38328682,
+     "end_ns": 38441994,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#19",
+     "start_ns": 38849290,
+     "end_ns": 38962058,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#20",
+     "start_ns": 39380362,
+     "end_ns": 39493610,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#21",
+     "start_ns": 39911562,
+     "end_ns": 40024842,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#22",
+     "start_ns": 40442762,
+     "end_ns": 40556010,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#23",
+     "start_ns": 40962570,
+     "end_ns": 41075082,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#24",
+     "start_ns": 41494378,
+     "end_ns": 41608234,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#25",
+     "start_ns": 42027146,
+     "end_ns": 42140170,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#26",
+     "start_ns": 42558282,
+     "end_ns": 42671402,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#27",
+     "start_ns": 43077738,
+     "end_ns": 43190506,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#28",
+     "start_ns": 43608170,
+     "end_ns": 43721194,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#29",
+     "start_ns": 44139722,
+     "end_ns": 44252874,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#30",
+     "start_ns": 44669962,
+     "end_ns": 44783370,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#31",
+     "start_ns": 45190666,
+     "end_ns": 45303370,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#32",
+     "start_ns": 45721801,
+     "end_ns": 45834985,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#33",
+     "start_ns": 46252489,
+     "end_ns": 46365577,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#34",
+     "start_ns": 46783497,
+     "end_ns": 46897097,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#35",
+     "start_ns": 47306057,
+     "end_ns": 47418793,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#36",
+     "start_ns": 47837801,
+     "end_ns": 47951209,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#37",
+     "start_ns": 48369673,
+     "end_ns": 48482761,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#38",
+     "start_ns": 48901065,
+     "end_ns": 49014665,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#39",
+     "start_ns": 49422345,
+     "end_ns": 49534985,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#40",
+     "start_ns": 49953513,
+     "end_ns": 50067209,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#41",
+     "start_ns": 50485705,
+     "end_ns": 50599369,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#42",
+     "start_ns": 51017417,
+     "end_ns": 51130921,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#43",
+     "start_ns": 51537577,
+     "end_ns": 51650057,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#44",
+     "start_ns": 52068201,
+     "end_ns": 52181577,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#45",
+     "start_ns": 52601033,
+     "end_ns": 52714313,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#46",
+     "start_ns": 53132009,
+     "end_ns": 53245289,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#47",
+     "start_ns": 53652041,
+     "end_ns": 53765065,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#48",
+     "start_ns": 54183849,
+     "end_ns": 54297289,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#49",
+     "start_ns": 54716809,
+     "end_ns": 54830505,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#50",
+     "start_ns": 55249033,
+     "end_ns": 55362153,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#51",
+     "start_ns": 55768489,
+     "end_ns": 55881385,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#52",
+     "start_ns": 56299529,
+     "end_ns": 56412681,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#53",
+     "start_ns": 56831881,
+     "end_ns": 56945417,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#54",
+     "start_ns": 57363593,
+     "end_ns": 57477257,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#55",
+     "start_ns": 57883977,
+     "end_ns": 57996681,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#56",
+     "start_ns": 58415241,
+     "end_ns": 58528521,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#57",
+     "start_ns": 58947337,
+     "end_ns": 59060457,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#58",
+     "start_ns": 59478185,
+     "end_ns": 59591241,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#59",
+     "start_ns": 59998089,
+     "end_ns": 60110889,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#60",
+     "start_ns": 60528553,
+     "end_ns": 60641705,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#61",
+     "start_ns": 61060169,
+     "end_ns": 61173161,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#62",
+     "start_ns": 61592137,
+     "end_ns": 61706025,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp down#63",
+     "start_ns": 62114249,
+     "end_ns": 62227145,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "in_proj_qkv (3215 us, 48 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "in_proj_qkv#0",
+     "start_ns": 28389002,
+     "end_ns": 28456394,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#1",
+     "start_ns": 28925834,
+     "end_ns": 28992682,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#2",
+     "start_ns": 29456778,
+     "end_ns": 29523658,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#3",
+     "start_ns": 30509578,
+     "end_ns": 30576554,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#4",
+     "start_ns": 31041002,
+     "end_ns": 31108106,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#5",
+     "start_ns": 31572842,
+     "end_ns": 31639626,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#6",
+     "start_ns": 32624650,
+     "end_ns": 32691434,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#7",
+     "start_ns": 33155722,
+     "end_ns": 33222602,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#8",
+     "start_ns": 33687146,
+     "end_ns": 33753866,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#9",
+     "start_ns": 34740170,
+     "end_ns": 34807114,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#10",
+     "start_ns": 35271434,
+     "end_ns": 35338346,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#11",
+     "start_ns": 35803210,
+     "end_ns": 35869866,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#12",
+     "start_ns": 36855274,
+     "end_ns": 36922346,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#13",
+     "start_ns": 37385834,
+     "end_ns": 37452906,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#14",
+     "start_ns": 37917578,
+     "end_ns": 37984522,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#15",
+     "start_ns": 38969066,
+     "end_ns": 39036074,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#16",
+     "start_ns": 39500458,
+     "end_ns": 39567338,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#17",
+     "start_ns": 40031626,
+     "end_ns": 40098730,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#18",
+     "start_ns": 41081834,
+     "end_ns": 41148874,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#19",
+     "start_ns": 41615018,
+     "end_ns": 41682122,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#20",
+     "start_ns": 42147050,
+     "end_ns": 42214058,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#21",
+     "start_ns": 43197418,
+     "end_ns": 43264266,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#22",
+     "start_ns": 43728010,
+     "end_ns": 43795114,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#23",
+     "start_ns": 44259626,
+     "end_ns": 44326666,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#24",
+     "start_ns": 45310154,
+     "end_ns": 45377162,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#25",
+     "start_ns": 45841865,
+     "end_ns": 45908809,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#26",
+     "start_ns": 46372393,
+     "end_ns": 46439273,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#27",
+     "start_ns": 47425897,
+     "end_ns": 47493033,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#28",
+     "start_ns": 47957993,
+     "end_ns": 48024873,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#29",
+     "start_ns": 48489801,
+     "end_ns": 48556873,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#30",
+     "start_ns": 49541865,
+     "end_ns": 49608841,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#31",
+     "start_ns": 50073897,
+     "end_ns": 50140617,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#32",
+     "start_ns": 50606185,
+     "end_ns": 50673417,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#33",
+     "start_ns": 51657065,
+     "end_ns": 51724105,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#34",
+     "start_ns": 52188425,
+     "end_ns": 52255593,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#35",
+     "start_ns": 52721225,
+     "end_ns": 52788201,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#36",
+     "start_ns": 53771817,
+     "end_ns": 53839049,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#37",
+     "start_ns": 54304105,
+     "end_ns": 54371273,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#38",
+     "start_ns": 54837289,
+     "end_ns": 54904393,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#39",
+     "start_ns": 55888201,
+     "end_ns": 55955209,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#40",
+     "start_ns": 56419625,
+     "end_ns": 56486569,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#41",
+     "start_ns": 56952265,
+     "end_ns": 57019337,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#42",
+     "start_ns": 58003561,
+     "end_ns": 58070697,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#43",
+     "start_ns": 58535369,
+     "end_ns": 58602345,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#44",
+     "start_ns": 59067145,
+     "end_ns": 59133993,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#45",
+     "start_ns": 60118057,
+     "end_ns": 60185033,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#46",
+     "start_ns": 60648521,
+     "end_ns": 60715529,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv#47",
+     "start_ns": 61179881,
+     "end_ns": 61246633,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "in_proj_z (1957 us, 48 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "in_proj_z#0",
+     "start_ns": 28461802,
+     "end_ns": 28503594,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#1",
+     "start_ns": 28997226,
+     "end_ns": 29037834,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#2",
+     "start_ns": 29528138,
+     "end_ns": 29568874,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#3",
+     "start_ns": 30581226,
+     "end_ns": 30622154,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#4",
+     "start_ns": 31112842,
+     "end_ns": 31153642,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#5",
+     "start_ns": 31643946,
+     "end_ns": 31684426,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#6",
+     "start_ns": 32695914,
+     "end_ns": 32736618,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#7",
+     "start_ns": 33227082,
+     "end_ns": 33267690,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#8",
+     "start_ns": 33758474,
+     "end_ns": 33799146,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#9",
+     "start_ns": 34811562,
+     "end_ns": 34852298,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#10",
+     "start_ns": 35342762,
+     "end_ns": 35383306,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#11",
+     "start_ns": 35874410,
+     "end_ns": 35915178,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#12",
+     "start_ns": 36926602,
+     "end_ns": 36967626,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#13",
+     "start_ns": 37457546,
+     "end_ns": 37498378,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#14",
+     "start_ns": 37989066,
+     "end_ns": 38029546,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#15",
+     "start_ns": 39040458,
+     "end_ns": 39081002,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#16",
+     "start_ns": 39571850,
+     "end_ns": 39612522,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#17",
+     "start_ns": 40103338,
+     "end_ns": 40143978,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#18",
+     "start_ns": 41153482,
+     "end_ns": 41194218,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#19",
+     "start_ns": 41686794,
+     "end_ns": 41727754,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#20",
+     "start_ns": 42218794,
+     "end_ns": 42259530,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#21",
+     "start_ns": 43268618,
+     "end_ns": 43309290,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#22",
+     "start_ns": 43799722,
+     "end_ns": 43840394,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#23",
+     "start_ns": 44331146,
+     "end_ns": 44372042,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#24",
+     "start_ns": 45381834,
+     "end_ns": 45422474,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#25",
+     "start_ns": 45913129,
+     "end_ns": 45953641,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#26",
+     "start_ns": 46443721,
+     "end_ns": 46484457,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#27",
+     "start_ns": 47497545,
+     "end_ns": 47538313,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#28",
+     "start_ns": 48029481,
+     "end_ns": 48070345,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#29",
+     "start_ns": 48561289,
+     "end_ns": 48602089,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#30",
+     "start_ns": 49613257,
+     "end_ns": 49653865,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#31",
+     "start_ns": 50145129,
+     "end_ns": 50185993,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#32",
+     "start_ns": 50677865,
+     "end_ns": 50718889,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#33",
+     "start_ns": 51728521,
+     "end_ns": 51769225,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#34",
+     "start_ns": 52260297,
+     "end_ns": 52300969,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#35",
+     "start_ns": 52792713,
+     "end_ns": 52833737,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#36",
+     "start_ns": 53843465,
+     "end_ns": 53884329,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#37",
+     "start_ns": 54375721,
+     "end_ns": 54416521,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#38",
+     "start_ns": 54908841,
+     "end_ns": 54949801,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#39",
+     "start_ns": 55959689,
+     "end_ns": 56000489,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#40",
+     "start_ns": 56491273,
+     "end_ns": 56531977,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#41",
+     "start_ns": 57023817,
+     "end_ns": 57064809,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#42",
+     "start_ns": 58075337,
+     "end_ns": 58116009,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#43",
+     "start_ns": 58606857,
+     "end_ns": 58647561,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#44",
+     "start_ns": 59138473,
+     "end_ns": 59178985,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#45",
+     "start_ns": 60189545,
+     "end_ns": 60230185,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#46",
+     "start_ns": 60720553,
+     "end_ns": 60761321,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z#47",
+     "start_ns": 61251241,
+     "end_ns": 61291945,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "out_proj (1956 us, 48 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "out_proj#0",
+     "start_ns": 28524426,
+     "end_ns": 28565994,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#1",
+     "start_ns": 29057066,
+     "end_ns": 29097834,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#2",
+     "start_ns": 29588394,
+     "end_ns": 29629386,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#3",
+     "start_ns": 30641546,
+     "end_ns": 30682250,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#4",
+     "start_ns": 31172874,
+     "end_ns": 31213482,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#5",
+     "start_ns": 31703562,
+     "end_ns": 31744490,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#6",
+     "start_ns": 32755434,
+     "end_ns": 32796042,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#7",
+     "start_ns": 33287402,
+     "end_ns": 33327914,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#8",
+     "start_ns": 33818762,
+     "end_ns": 33859626,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#9",
+     "start_ns": 34872138,
+     "end_ns": 34912714,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#10",
+     "start_ns": 35403146,
+     "end_ns": 35443690,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#11",
+     "start_ns": 35934314,
+     "end_ns": 35975178,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#12",
+     "start_ns": 36986506,
+     "end_ns": 37027114,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#13",
+     "start_ns": 37517834,
+     "end_ns": 37558698,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#14",
+     "start_ns": 38048874,
+     "end_ns": 38089450,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#15",
+     "start_ns": 39100074,
+     "end_ns": 39140682,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#16",
+     "start_ns": 39631658,
+     "end_ns": 39672618,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#17",
+     "start_ns": 40163114,
+     "end_ns": 40203722,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#18",
+     "start_ns": 41213770,
+     "end_ns": 41254826,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#19",
+     "start_ns": 41747242,
+     "end_ns": 41788138,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#20",
+     "start_ns": 42278954,
+     "end_ns": 42319754,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#21",
+     "start_ns": 43328490,
+     "end_ns": 43369098,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#22",
+     "start_ns": 43859786,
+     "end_ns": 43900330,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#23",
+     "start_ns": 44390922,
+     "end_ns": 44431530,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#24",
+     "start_ns": 45441770,
+     "end_ns": 45482538,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#25",
+     "start_ns": 45972777,
+     "end_ns": 46013449,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#26",
+     "start_ns": 46503529,
+     "end_ns": 46544201,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#27",
+     "start_ns": 47557801,
+     "end_ns": 47598377,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#28",
+     "start_ns": 48089481,
+     "end_ns": 48130473,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#29",
+     "start_ns": 48621353,
+     "end_ns": 48661961,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#30",
+     "start_ns": 49673417,
+     "end_ns": 49713993,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#31",
+     "start_ns": 50205097,
+     "end_ns": 50246057,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#32",
+     "start_ns": 50737897,
+     "end_ns": 50778473,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#33",
+     "start_ns": 51788393,
+     "end_ns": 51829129,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#34",
+     "start_ns": 52320329,
+     "end_ns": 52361225,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#35",
+     "start_ns": 52852457,
+     "end_ns": 52893001,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#36",
+     "start_ns": 53903721,
+     "end_ns": 53944329,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#37",
+     "start_ns": 54435977,
+     "end_ns": 54476905,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#38",
+     "start_ns": 54969097,
+     "end_ns": 55009801,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#39",
+     "start_ns": 56019881,
+     "end_ns": 56060489,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#40",
+     "start_ns": 56551113,
+     "end_ns": 56592137,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#41",
+     "start_ns": 57083593,
+     "end_ns": 57124265,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#42",
+     "start_ns": 58135337,
+     "end_ns": 58176041,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#43",
+     "start_ns": 58666729,
+     "end_ns": 58707625,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#44",
+     "start_ns": 59198473,
+     "end_ns": 59239049,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#45",
+     "start_ns": 60249065,
+     "end_ns": 60289641,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#46",
+     "start_ns": 60780425,
+     "end_ns": 60821033,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj#47",
+     "start_ns": 61311081,
+     "end_ns": 61352105,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "logits (1587 us, 1 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "logits#0",
+     "start_ns": 62232617,
+     "end_ns": 63819913,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "attention Q projection (1286 us, 16 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "attention Q projection#0",
+     "start_ns": 30014730,
+     "end_ns": 30094762,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention Q projection#1",
+     "start_ns": 32129130,
+     "end_ns": 32209738,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention Q projection#2",
+     "start_ns": 34244714,
+     "end_ns": 34325098,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention Q projection#3",
+     "start_ns": 36360202,
+     "end_ns": 36440618,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention Q projection#4",
+     "start_ns": 38473482,
+     "end_ns": 38554378,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention Q projection#5",
+     "start_ns": 40587370,
+     "end_ns": 40667594,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention Q projection#6",
+     "start_ns": 42702698,
+     "end_ns": 42783018,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention Q projection#7",
+     "start_ns": 44814954,
+     "end_ns": 44895402,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention Q projection#8",
+     "start_ns": 46929577,
+     "end_ns": 47009513,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention Q projection#9",
+     "start_ns": 49046537,
+     "end_ns": 49127145,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention Q projection#10",
+     "start_ns": 51162409,
+     "end_ns": 51242825,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention Q projection#11",
+     "start_ns": 53276937,
+     "end_ns": 53356969,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention Q projection#12",
+     "start_ns": 55393545,
+     "end_ns": 55473961,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention Q projection#13",
+     "start_ns": 57508745,
+     "end_ns": 57589001,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention Q projection#14",
+     "start_ns": 59622825,
+     "end_ns": 59703209,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention Q projection#15",
+     "start_ns": 61738473,
+     "end_ns": 61819113,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "recurrent (GDN) (764 us, 192 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "recurrent (GDN)#0",
+     "start_ns": 28504170,
+     "end_ns": 28509546,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#1",
+     "start_ns": 28509866,
+     "end_ns": 28511626,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#2",
+     "start_ns": 28511978,
+     "end_ns": 28521066,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#3",
+     "start_ns": 28521674,
+     "end_ns": 28522698,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#4",
+     "start_ns": 29038250,
+     "end_ns": 29042922,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#5",
+     "start_ns": 29043306,
+     "end_ns": 29044778,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#6",
+     "start_ns": 29045226,
+     "end_ns": 29053930,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#7",
+     "start_ns": 29054378,
+     "end_ns": 29055338,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#8",
+     "start_ns": 29569258,
+     "end_ns": 29573994,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#9",
+     "start_ns": 29574410,
+     "end_ns": 29575882,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#10",
+     "start_ns": 29576266,
+     "end_ns": 29585290,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#11",
+     "start_ns": 29585674,
+     "end_ns": 29586634,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#12",
+     "start_ns": 30622538,
+     "end_ns": 30627178,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#13",
+     "start_ns": 30627626,
+     "end_ns": 30629098,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#14",
+     "start_ns": 30629482,
+     "end_ns": 30638282,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#15",
+     "start_ns": 30638698,
+     "end_ns": 30639786,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#16",
+     "start_ns": 31154058,
+     "end_ns": 31158698,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#17",
+     "start_ns": 31159146,
+     "end_ns": 31160618,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#18",
+     "start_ns": 31161034,
+     "end_ns": 31169802,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#19",
+     "start_ns": 31170186,
+     "end_ns": 31171114,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#20",
+     "start_ns": 31684842,
+     "end_ns": 31689578,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#21",
+     "start_ns": 31690026,
+     "end_ns": 31691466,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#22",
+     "start_ns": 31691914,
+     "end_ns": 31700490,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#23",
+     "start_ns": 31700906,
+     "end_ns": 31701834,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#24",
+     "start_ns": 32737034,
+     "end_ns": 32741642,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#25",
+     "start_ns": 32742090,
+     "end_ns": 32743562,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#26",
+     "start_ns": 32744010,
+     "end_ns": 32752362,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#27",
+     "start_ns": 32752778,
+     "end_ns": 32753738,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#28",
+     "start_ns": 33268074,
+     "end_ns": 33272746,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#29",
+     "start_ns": 33273162,
+     "end_ns": 33274666,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#30",
+     "start_ns": 33275082,
+     "end_ns": 33284298,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#31",
+     "start_ns": 33284714,
+     "end_ns": 33285706,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#32",
+     "start_ns": 33799594,
+     "end_ns": 33804298,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#33",
+     "start_ns": 33804714,
+     "end_ns": 33806186,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#34",
+     "start_ns": 33806538,
+     "end_ns": 33815722,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#35",
+     "start_ns": 33816074,
+     "end_ns": 33817034,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#36",
+     "start_ns": 34852746,
+     "end_ns": 34857450,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#37",
+     "start_ns": 34857834,
+     "end_ns": 34859338,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#38",
+     "start_ns": 34859754,
+     "end_ns": 34869098,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#39",
+     "start_ns": 34869482,
+     "end_ns": 34870442,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#40",
+     "start_ns": 35383722,
+     "end_ns": 35388618,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#41",
+     "start_ns": 35389034,
+     "end_ns": 35390506,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#42",
+     "start_ns": 35390890,
+     "end_ns": 35399978,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#43",
+     "start_ns": 35400394,
+     "end_ns": 35401386,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#44",
+     "start_ns": 35915530,
+     "end_ns": 35920170,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#45",
+     "start_ns": 35920554,
+     "end_ns": 35921994,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#46",
+     "start_ns": 35922442,
+     "end_ns": 35931210,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#47",
+     "start_ns": 35931626,
+     "end_ns": 35932586,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#48",
+     "start_ns": 36968010,
+     "end_ns": 36972682,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#49",
+     "start_ns": 36973130,
+     "end_ns": 36974602,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#50",
+     "start_ns": 36975018,
+     "end_ns": 36983402,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#51",
+     "start_ns": 36983818,
+     "end_ns": 36984778,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#52",
+     "start_ns": 37498794,
+     "end_ns": 37503498,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#53",
+     "start_ns": 37503914,
+     "end_ns": 37505386,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#54",
+     "start_ns": 37505802,
+     "end_ns": 37514698,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#55",
+     "start_ns": 37515114,
+     "end_ns": 37516074,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#56",
+     "start_ns": 38029930,
+     "end_ns": 38034602,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#57",
+     "start_ns": 38035050,
+     "end_ns": 38036522,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#58",
+     "start_ns": 38036906,
+     "end_ns": 38045738,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#59",
+     "start_ns": 38046154,
+     "end_ns": 38047114,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#60",
+     "start_ns": 39081354,
+     "end_ns": 39086026,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#61",
+     "start_ns": 39086442,
+     "end_ns": 39087882,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#62",
+     "start_ns": 39088298,
+     "end_ns": 39096874,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#63",
+     "start_ns": 39097322,
+     "end_ns": 39098314,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#64",
+     "start_ns": 39612938,
+     "end_ns": 39617770,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#65",
+     "start_ns": 39618186,
+     "end_ns": 39619658,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#66",
+     "start_ns": 39620042,
+     "end_ns": 39628490,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#67",
+     "start_ns": 39628906,
+     "end_ns": 39629898,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#68",
+     "start_ns": 40144458,
+     "end_ns": 40149066,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#69",
+     "start_ns": 40149450,
+     "end_ns": 40150922,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#70",
+     "start_ns": 40151338,
+     "end_ns": 40160010,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#71",
+     "start_ns": 40160362,
+     "end_ns": 40161354,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#72",
+     "start_ns": 41194570,
+     "end_ns": 41199242,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#73",
+     "start_ns": 41199658,
+     "end_ns": 41201162,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#74",
+     "start_ns": 41201610,
+     "end_ns": 41210602,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#75",
+     "start_ns": 41211018,
+     "end_ns": 41211978,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#76",
+     "start_ns": 41728106,
+     "end_ns": 41732746,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#77",
+     "start_ns": 41733162,
+     "end_ns": 41734634,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#78",
+     "start_ns": 41735050,
+     "end_ns": 41744170,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#79",
+     "start_ns": 41744586,
+     "end_ns": 41745546,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#80",
+     "start_ns": 42260010,
+     "end_ns": 42264650,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#81",
+     "start_ns": 42265066,
+     "end_ns": 42266570,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#82",
+     "start_ns": 42266922,
+     "end_ns": 42275690,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#83",
+     "start_ns": 42276074,
+     "end_ns": 42277034,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#84",
+     "start_ns": 43309642,
+     "end_ns": 43314410,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#85",
+     "start_ns": 43314826,
+     "end_ns": 43316298,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#86",
+     "start_ns": 43316682,
+     "end_ns": 43325450,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#87",
+     "start_ns": 43325834,
+     "end_ns": 43326794,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#88",
+     "start_ns": 43840810,
+     "end_ns": 43845450,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#89",
+     "start_ns": 43845866,
+     "end_ns": 43847434,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#90",
+     "start_ns": 43847850,
+     "end_ns": 43856714,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#91",
+     "start_ns": 43857098,
+     "end_ns": 43858058,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#92",
+     "start_ns": 44372426,
+     "end_ns": 44377098,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#93",
+     "start_ns": 44377546,
+     "end_ns": 44379018,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#94",
+     "start_ns": 44379434,
+     "end_ns": 44387850,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#95",
+     "start_ns": 44388298,
+     "end_ns": 44389226,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#96",
+     "start_ns": 45422890,
+     "end_ns": 45427530,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#97",
+     "start_ns": 45427946,
+     "end_ns": 45429418,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#98",
+     "start_ns": 45429866,
+     "end_ns": 45438634,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#99",
+     "start_ns": 45439082,
+     "end_ns": 45440042,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#100",
+     "start_ns": 45954057,
+     "end_ns": 45958601,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#101",
+     "start_ns": 45959017,
+     "end_ns": 45960489,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#102",
+     "start_ns": 45960905,
+     "end_ns": 45969737,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#103",
+     "start_ns": 45970153,
+     "end_ns": 45971113,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#104",
+     "start_ns": 46484905,
+     "end_ns": 46489545,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#105",
+     "start_ns": 46489929,
+     "end_ns": 46491401,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#106",
+     "start_ns": 46491817,
+     "end_ns": 46500393,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#107",
+     "start_ns": 46500777,
+     "end_ns": 46501769,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#108",
+     "start_ns": 47538729,
+     "end_ns": 47543337,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#109",
+     "start_ns": 47543721,
+     "end_ns": 47545193,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#110",
+     "start_ns": 47545609,
+     "end_ns": 47554633,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#111",
+     "start_ns": 47554985,
+     "end_ns": 47555945,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#112",
+     "start_ns": 48070729,
+     "end_ns": 48075369,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#113",
+     "start_ns": 48075785,
+     "end_ns": 48077257,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#114",
+     "start_ns": 48077609,
+     "end_ns": 48086313,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#115",
+     "start_ns": 48086729,
+     "end_ns": 48087721,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#116",
+     "start_ns": 48602505,
+     "end_ns": 48607177,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#117",
+     "start_ns": 48607561,
+     "end_ns": 48609033,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#118",
+     "start_ns": 48609449,
+     "end_ns": 48618217,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#119",
+     "start_ns": 48618633,
+     "end_ns": 48619593,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#120",
+     "start_ns": 49654313,
+     "end_ns": 49659145,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#121",
+     "start_ns": 49659561,
+     "end_ns": 49661033,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#122",
+     "start_ns": 49661417,
+     "end_ns": 49670281,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#123",
+     "start_ns": 49670697,
+     "end_ns": 49671689,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#124",
+     "start_ns": 50186345,
+     "end_ns": 50191017,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#125",
+     "start_ns": 50191465,
+     "end_ns": 50192873,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#126",
+     "start_ns": 50193257,
+     "end_ns": 50201993,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#127",
+     "start_ns": 50202409,
+     "end_ns": 50203369,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#128",
+     "start_ns": 50719305,
+     "end_ns": 50723977,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#129",
+     "start_ns": 50724393,
+     "end_ns": 50725897,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#130",
+     "start_ns": 50726249,
+     "end_ns": 50734761,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#131",
+     "start_ns": 50735177,
+     "end_ns": 50736137,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#132",
+     "start_ns": 51769609,
+     "end_ns": 51774249,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#133",
+     "start_ns": 51774697,
+     "end_ns": 51776169,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#134",
+     "start_ns": 51776553,
+     "end_ns": 51785289,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#135",
+     "start_ns": 51785705,
+     "end_ns": 51786665,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#136",
+     "start_ns": 52301321,
+     "end_ns": 52306025,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#137",
+     "start_ns": 52306377,
+     "end_ns": 52307849,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#138",
+     "start_ns": 52308265,
+     "end_ns": 52317161,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#139",
+     "start_ns": 52317545,
+     "end_ns": 52318537,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#140",
+     "start_ns": 52834153,
+     "end_ns": 52838857,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#141",
+     "start_ns": 52839241,
+     "end_ns": 52840713,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#142",
+     "start_ns": 52841129,
+     "end_ns": 52849417,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#143",
+     "start_ns": 52849769,
+     "end_ns": 52850729,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#144",
+     "start_ns": 53884745,
+     "end_ns": 53889385,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#145",
+     "start_ns": 53889993,
+     "end_ns": 53891465,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#146",
+     "start_ns": 53891913,
+     "end_ns": 53900585,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#147",
+     "start_ns": 53901001,
+     "end_ns": 53901929,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#148",
+     "start_ns": 54416905,
+     "end_ns": 54421577,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#149",
+     "start_ns": 54422025,
+     "end_ns": 54423465,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#150",
+     "start_ns": 54423849,
+     "end_ns": 54432905,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#151",
+     "start_ns": 54433321,
+     "end_ns": 54434281,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#152",
+     "start_ns": 54950217,
+     "end_ns": 54954857,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#153",
+     "start_ns": 54955241,
+     "end_ns": 54956713,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#154",
+     "start_ns": 54957321,
+     "end_ns": 54965929,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#155",
+     "start_ns": 54966313,
+     "end_ns": 54967305,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#156",
+     "start_ns": 56000873,
+     "end_ns": 56005545,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#157",
+     "start_ns": 56005929,
+     "end_ns": 56007401,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#158",
+     "start_ns": 56007817,
+     "end_ns": 56016713,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#159",
+     "start_ns": 56017129,
+     "end_ns": 56018057,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#160",
+     "start_ns": 56532361,
+     "end_ns": 56537033,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#161",
+     "start_ns": 56537449,
+     "end_ns": 56538857,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#162",
+     "start_ns": 56539241,
+     "end_ns": 56547977,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#163",
+     "start_ns": 56548361,
+     "end_ns": 56549321,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#164",
+     "start_ns": 57065225,
+     "end_ns": 57069897,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#165",
+     "start_ns": 57070313,
+     "end_ns": 57071785,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#166",
+     "start_ns": 57072201,
+     "end_ns": 57080521,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#167",
+     "start_ns": 57080905,
+     "end_ns": 57081865,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#168",
+     "start_ns": 58116361,
+     "end_ns": 58121289,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#169",
+     "start_ns": 58121737,
+     "end_ns": 58123209,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#170",
+     "start_ns": 58123593,
+     "end_ns": 58132265,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#171",
+     "start_ns": 58132681,
+     "end_ns": 58133641,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#172",
+     "start_ns": 58648041,
+     "end_ns": 58652681,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#173",
+     "start_ns": 58653097,
+     "end_ns": 58654569,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#174",
+     "start_ns": 58654985,
+     "end_ns": 58663689,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#175",
+     "start_ns": 58664073,
+     "end_ns": 58665001,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#176",
+     "start_ns": 59179369,
+     "end_ns": 59184041,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#177",
+     "start_ns": 59184425,
+     "end_ns": 59185929,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#178",
+     "start_ns": 59186345,
+     "end_ns": 59195369,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#179",
+     "start_ns": 59195785,
+     "end_ns": 59196745,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#180",
+     "start_ns": 60230569,
+     "end_ns": 60235209,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#181",
+     "start_ns": 60235561,
+     "end_ns": 60237001,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#182",
+     "start_ns": 60237353,
+     "end_ns": 60245929,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#183",
+     "start_ns": 60246377,
+     "end_ns": 60247305,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#184",
+     "start_ns": 60761769,
+     "end_ns": 60766377,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#185",
+     "start_ns": 60766761,
+     "end_ns": 60768233,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#186",
+     "start_ns": 60768649,
+     "end_ns": 60777385,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#187",
+     "start_ns": 60777769,
+     "end_ns": 60778697,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#188",
+     "start_ns": 61292329,
+     "end_ns": 61297033,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#189",
+     "start_ns": 61297449,
+     "end_ns": 61298921,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#190",
+     "start_ns": 61299305,
+     "end_ns": 61307977,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "recurrent (GDN)#191",
+     "start_ns": 61308361,
+     "end_ns": 61309321,
+     "kind": "store",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "attention out_proj (649 us, 16 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "attention out_proj#0",
+     "start_ns": 30117418,
+     "end_ns": 30158154,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention out_proj#1",
+     "start_ns": 32232298,
+     "end_ns": 32272938,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention out_proj#2",
+     "start_ns": 34347594,
+     "end_ns": 34388234,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention out_proj#3",
+     "start_ns": 36463146,
+     "end_ns": 36503818,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention out_proj#4",
+     "start_ns": 38576778,
+     "end_ns": 38617226,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention out_proj#5",
+     "start_ns": 40690218,
+     "end_ns": 40730474,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention out_proj#6",
+     "start_ns": 42805706,
+     "end_ns": 42845994,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention out_proj#7",
+     "start_ns": 44918154,
+     "end_ns": 44958474,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention out_proj#8",
+     "start_ns": 47031945,
+     "end_ns": 47074249,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention out_proj#9",
+     "start_ns": 49149705,
+     "end_ns": 49190025,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention out_proj#10",
+     "start_ns": 51265449,
+     "end_ns": 51305865,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention out_proj#11",
+     "start_ns": 53379561,
+     "end_ns": 53420041,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention out_proj#12",
+     "start_ns": 55496553,
+     "end_ns": 55537001,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention out_proj#13",
+     "start_ns": 57611369,
+     "end_ns": 57651881,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention out_proj#14",
+     "start_ns": 59725769,
+     "end_ns": 59766217,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention out_proj#15",
+     "start_ns": 61841737,
+     "end_ns": 61882281,
+     "kind": "tensor",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "attention norm + gates (405 us, 48 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "attention norm + gates#0",
+     "start_ns": 30000394,
+     "end_ns": 30003530,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#1",
+     "start_ns": 30012490,
+     "end_ns": 30014282,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#2",
+     "start_ns": 30095178,
+     "end_ns": 30115690,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#3",
+     "start_ns": 32115466,
+     "end_ns": 32118282,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#4",
+     "start_ns": 32126922,
+     "end_ns": 32128746,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#5",
+     "start_ns": 32209930,
+     "end_ns": 32230506,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#6",
+     "start_ns": 34230922,
+     "end_ns": 34233770,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#7",
+     "start_ns": 34242506,
+     "end_ns": 34244330,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#8",
+     "start_ns": 34325290,
+     "end_ns": 34345866,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#9",
+     "start_ns": 36346378,
+     "end_ns": 36349226,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#10",
+     "start_ns": 36357994,
+     "end_ns": 36359818,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#11",
+     "start_ns": 36440810,
+     "end_ns": 36461386,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#12",
+     "start_ns": 38459850,
+     "end_ns": 38462666,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#13",
+     "start_ns": 38471306,
+     "end_ns": 38473130,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#14",
+     "start_ns": 38554570,
+     "end_ns": 38575050,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#15",
+     "start_ns": 40573546,
+     "end_ns": 40576362,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#16",
+     "start_ns": 40585098,
+     "end_ns": 40586922,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#17",
+     "start_ns": 40667786,
+     "end_ns": 40688458,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#18",
+     "start_ns": 42688970,
+     "end_ns": 42691818,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#19",
+     "start_ns": 42700458,
+     "end_ns": 42702282,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#20",
+     "start_ns": 42783434,
+     "end_ns": 42803914,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#21",
+     "start_ns": 44801450,
+     "end_ns": 44804266,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#22",
+     "start_ns": 44812714,
+     "end_ns": 44814570,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#23",
+     "start_ns": 44895594,
+     "end_ns": 44916394,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#24",
+     "start_ns": 46915561,
+     "end_ns": 46918537,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#25",
+     "start_ns": 46927305,
+     "end_ns": 46929161,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#26",
+     "start_ns": 47009897,
+     "end_ns": 47030185,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#27",
+     "start_ns": 49033001,
+     "end_ns": 49036009,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#28",
+     "start_ns": 49044361,
+     "end_ns": 49046185,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#29",
+     "start_ns": 49127369,
+     "end_ns": 49147945,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#30",
+     "start_ns": 51148937,
+     "end_ns": 51151785,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#31",
+     "start_ns": 51160201,
+     "end_ns": 51162057,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#32",
+     "start_ns": 51243017,
+     "end_ns": 51263689,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#33",
+     "start_ns": 53263433,
+     "end_ns": 53266281,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#34",
+     "start_ns": 53274665,
+     "end_ns": 53276489,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#35",
+     "start_ns": 53357353,
+     "end_ns": 53377833,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#36",
+     "start_ns": 55380169,
+     "end_ns": 55382985,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#37",
+     "start_ns": 55391305,
+     "end_ns": 55393129,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#38",
+     "start_ns": 55474153,
+     "end_ns": 55494793,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#39",
+     "start_ns": 57495177,
+     "end_ns": 57498025,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#40",
+     "start_ns": 57506537,
+     "end_ns": 57508361,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#41",
+     "start_ns": 57589193,
+     "end_ns": 57609641,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#42",
+     "start_ns": 59609097,
+     "end_ns": 59611945,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#43",
+     "start_ns": 59620553,
+     "end_ns": 59622409,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#44",
+     "start_ns": 59703401,
+     "end_ns": 59724041,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#45",
+     "start_ns": 61723625,
+     "end_ns": 61726473,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#46",
+     "start_ns": 61735305,
+     "end_ns": 61737833,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention norm + gates#47",
+     "start_ns": 61819337,
+     "end_ns": 61840009,
+     "kind": "store",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "K/V packing (254 us, 32 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "K/V packing#0",
+     "start_ns": 29991722,
+     "end_ns": 30000042,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#1",
+     "start_ns": 30003946,
+     "end_ns": 30011946,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#2",
+     "start_ns": 32106762,
+     "end_ns": 32115114,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#3",
+     "start_ns": 32118666,
+     "end_ns": 32126506,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#4",
+     "start_ns": 34222282,
+     "end_ns": 34230570,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#5",
+     "start_ns": 34234186,
+     "end_ns": 34242122,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#6",
+     "start_ns": 36337674,
+     "end_ns": 36345962,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#7",
+     "start_ns": 36349610,
+     "end_ns": 36357578,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#8",
+     "start_ns": 38451594,
+     "end_ns": 38459466,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#9",
+     "start_ns": 38463050,
+     "end_ns": 38470858,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#10",
+     "start_ns": 40565418,
+     "end_ns": 40573130,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#11",
+     "start_ns": 40576778,
+     "end_ns": 40584650,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#12",
+     "start_ns": 42680906,
+     "end_ns": 42688554,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#13",
+     "start_ns": 42692234,
+     "end_ns": 42700074,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#14",
+     "start_ns": 44792874,
+     "end_ns": 44801098,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#15",
+     "start_ns": 44804650,
+     "end_ns": 44812330,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#16",
+     "start_ns": 46906729,
+     "end_ns": 46915177,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#17",
+     "start_ns": 46918889,
+     "end_ns": 46926889,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#18",
+     "start_ns": 49024233,
+     "end_ns": 49032617,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#19",
+     "start_ns": 49036425,
+     "end_ns": 49043977,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#20",
+     "start_ns": 51140457,
+     "end_ns": 51148521,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#21",
+     "start_ns": 51152169,
+     "end_ns": 51159817,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#22",
+     "start_ns": 53254793,
+     "end_ns": 53263017,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#23",
+     "start_ns": 53266665,
+     "end_ns": 53274249,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#24",
+     "start_ns": 55371689,
+     "end_ns": 55379785,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#25",
+     "start_ns": 55383369,
+     "end_ns": 55390953,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#26",
+     "start_ns": 57486825,
+     "end_ns": 57494761,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#27",
+     "start_ns": 57498441,
+     "end_ns": 57506153,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#28",
+     "start_ns": 59600873,
+     "end_ns": 59608713,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#29",
+     "start_ns": 59612297,
+     "end_ns": 59620137,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#30",
+     "start_ns": 61715401,
+     "end_ns": 61723273,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "K/V packing#31",
+     "start_ns": 61726857,
+     "end_ns": 61734889,
+     "kind": "store",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "residual + post norm (189 us, 64 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "residual + post norm#0",
+     "start_ns": 28566346,
+     "end_ns": 28569354,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#1",
+     "start_ns": 29098314,
+     "end_ns": 29101290,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#2",
+     "start_ns": 29629802,
+     "end_ns": 29632746,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#3",
+     "start_ns": 30158570,
+     "end_ns": 30161514,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#4",
+     "start_ns": 30682634,
+     "end_ns": 30685578,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#5",
+     "start_ns": 31213898,
+     "end_ns": 31216874,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#6",
+     "start_ns": 31744842,
+     "end_ns": 31747850,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#7",
+     "start_ns": 32273322,
+     "end_ns": 32276170,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#8",
+     "start_ns": 32796458,
+     "end_ns": 32799402,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#9",
+     "start_ns": 33328298,
+     "end_ns": 33331242,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#10",
+     "start_ns": 33860170,
+     "end_ns": 33863114,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#11",
+     "start_ns": 34388650,
+     "end_ns": 34391562,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#12",
+     "start_ns": 34913098,
+     "end_ns": 34916394,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#13",
+     "start_ns": 35444074,
+     "end_ns": 35447114,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#14",
+     "start_ns": 35975562,
+     "end_ns": 35978506,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#15",
+     "start_ns": 36504234,
+     "end_ns": 36507146,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#16",
+     "start_ns": 37027498,
+     "end_ns": 37030474,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#17",
+     "start_ns": 37559146,
+     "end_ns": 37562154,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#18",
+     "start_ns": 38089898,
+     "end_ns": 38092842,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#19",
+     "start_ns": 38617674,
+     "end_ns": 38620554,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#20",
+     "start_ns": 39141066,
+     "end_ns": 39144042,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#21",
+     "start_ns": 39673066,
+     "end_ns": 39675946,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#22",
+     "start_ns": 40204106,
+     "end_ns": 40207146,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#23",
+     "start_ns": 40730922,
+     "end_ns": 40734186,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#24",
+     "start_ns": 41255274,
+     "end_ns": 41258282,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#25",
+     "start_ns": 41788554,
+     "end_ns": 41791530,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#26",
+     "start_ns": 42320170,
+     "end_ns": 42323178,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#27",
+     "start_ns": 42846378,
+     "end_ns": 42849322,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#28",
+     "start_ns": 43369514,
+     "end_ns": 43372458,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#29",
+     "start_ns": 43900778,
+     "end_ns": 43903690,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#30",
+     "start_ns": 44431914,
+     "end_ns": 44434826,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#31",
+     "start_ns": 44958922,
+     "end_ns": 44961930,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#32",
+     "start_ns": 45482922,
+     "end_ns": 45485930,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#33",
+     "start_ns": 46013865,
+     "end_ns": 46016745,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#34",
+     "start_ns": 46544617,
+     "end_ns": 46547689,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#35",
+     "start_ns": 47074633,
+     "end_ns": 47077513,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#36",
+     "start_ns": 47598825,
+     "end_ns": 47601801,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#37",
+     "start_ns": 48130889,
+     "end_ns": 48133865,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#38",
+     "start_ns": 48662313,
+     "end_ns": 48665225,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#39",
+     "start_ns": 49190473,
+     "end_ns": 49193385,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#40",
+     "start_ns": 49714377,
+     "end_ns": 49717289,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#41",
+     "start_ns": 50246473,
+     "end_ns": 50249353,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#42",
+     "start_ns": 50778953,
+     "end_ns": 50781801,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#43",
+     "start_ns": 51306313,
+     "end_ns": 51309321,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#44",
+     "start_ns": 51829513,
+     "end_ns": 51832457,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#45",
+     "start_ns": 52361673,
+     "end_ns": 52364585,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#46",
+     "start_ns": 52893385,
+     "end_ns": 52896297,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#47",
+     "start_ns": 53420457,
+     "end_ns": 53423369,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#48",
+     "start_ns": 53944777,
+     "end_ns": 53947721,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#49",
+     "start_ns": 54477289,
+     "end_ns": 54480233,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#50",
+     "start_ns": 55010249,
+     "end_ns": 55013225,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#51",
+     "start_ns": 55537417,
+     "end_ns": 55540425,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#52",
+     "start_ns": 56060937,
+     "end_ns": 56063977,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#53",
+     "start_ns": 56592553,
+     "end_ns": 56595497,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#54",
+     "start_ns": 57124649,
+     "end_ns": 57127625,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#55",
+     "start_ns": 57652329,
+     "end_ns": 57655241,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#56",
+     "start_ns": 58176425,
+     "end_ns": 58179465,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#57",
+     "start_ns": 58708073,
+     "end_ns": 58710953,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#58",
+     "start_ns": 59239465,
+     "end_ns": 59242345,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#59",
+     "start_ns": 59766633,
+     "end_ns": 59769513,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#60",
+     "start_ns": 60290057,
+     "end_ns": 60292937,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#61",
+     "start_ns": 60821449,
+     "end_ns": 60824393,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#62",
+     "start_ns": 61352521,
+     "end_ns": 61355401,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "residual + post norm#63",
+     "start_ns": 61882697,
+     "end_ns": 61885609,
+     "kind": "store",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "output + norm stats (145 us, 64 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "output + norm stats#0",
+     "start_ns": 28919210,
+     "end_ns": 28921578,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#1",
+     "start_ns": 29450250,
+     "end_ns": 29452490,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#2",
+     "start_ns": 29982442,
+     "end_ns": 29984682,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#3",
+     "start_ns": 30502826,
+     "end_ns": 30505034,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#4",
+     "start_ns": 31034410,
+     "end_ns": 31036650,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#5",
+     "start_ns": 31566090,
+     "end_ns": 31568458,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#6",
+     "start_ns": 32097482,
+     "end_ns": 32099722,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#7",
+     "start_ns": 32617994,
+     "end_ns": 32620266,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#8",
+     "start_ns": 33149066,
+     "end_ns": 33151370,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#9",
+     "start_ns": 33680170,
+     "end_ns": 33682410,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#10",
+     "start_ns": 34212650,
+     "end_ns": 34214922,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#11",
+     "start_ns": 34733386,
+     "end_ns": 34735786,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#12",
+     "start_ns": 35264874,
+     "end_ns": 35267114,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#13",
+     "start_ns": 35796586,
+     "end_ns": 35798826,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#14",
+     "start_ns": 36328202,
+     "end_ns": 36330474,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#15",
+     "start_ns": 36848618,
+     "end_ns": 36850858,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#16",
+     "start_ns": 37379274,
+     "end_ns": 37381514,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#17",
+     "start_ns": 37910858,
+     "end_ns": 37913194,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#18",
+     "start_ns": 38442186,
+     "end_ns": 38444458,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#19",
+     "start_ns": 38962250,
+     "end_ns": 38964458,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#20",
+     "start_ns": 39493834,
+     "end_ns": 39496138,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#21",
+     "start_ns": 40025034,
+     "end_ns": 40027306,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#22",
+     "start_ns": 40556202,
+     "end_ns": 40558442,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#23",
+     "start_ns": 41075274,
+     "end_ns": 41077514,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#24",
+     "start_ns": 41608426,
+     "end_ns": 41610698,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#25",
+     "start_ns": 42140394,
+     "end_ns": 42142666,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#26",
+     "start_ns": 42671594,
+     "end_ns": 42673834,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#27",
+     "start_ns": 43190698,
+     "end_ns": 43192938,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#28",
+     "start_ns": 43721386,
+     "end_ns": 43723594,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#29",
+     "start_ns": 44253066,
+     "end_ns": 44255274,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#30",
+     "start_ns": 44783594,
+     "end_ns": 44785802,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#31",
+     "start_ns": 45303594,
+     "end_ns": 45305866,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#32",
+     "start_ns": 45835209,
+     "end_ns": 45837449,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#33",
+     "start_ns": 46365769,
+     "end_ns": 46368009,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#34",
+     "start_ns": 46897289,
+     "end_ns": 46899497,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#35",
+     "start_ns": 47418985,
+     "end_ns": 47421417,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#36",
+     "start_ns": 47951401,
+     "end_ns": 47953641,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#37",
+     "start_ns": 48482953,
+     "end_ns": 48485289,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#38",
+     "start_ns": 49014857,
+     "end_ns": 49017097,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#39",
+     "start_ns": 49535177,
+     "end_ns": 49537513,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#40",
+     "start_ns": 50067401,
+     "end_ns": 50069641,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#41",
+     "start_ns": 50599561,
+     "end_ns": 50601801,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#42",
+     "start_ns": 51131113,
+     "end_ns": 51133545,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#43",
+     "start_ns": 51650249,
+     "end_ns": 51652681,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#44",
+     "start_ns": 52181769,
+     "end_ns": 52183977,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#45",
+     "start_ns": 52714537,
+     "end_ns": 52716745,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#46",
+     "start_ns": 53245481,
+     "end_ns": 53247721,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#47",
+     "start_ns": 53765257,
+     "end_ns": 53767465,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#48",
+     "start_ns": 54297513,
+     "end_ns": 54299721,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#49",
+     "start_ns": 54830665,
+     "end_ns": 54832937,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#50",
+     "start_ns": 55362345,
+     "end_ns": 55364681,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#51",
+     "start_ns": 55881577,
+     "end_ns": 55883817,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#52",
+     "start_ns": 56412905,
+     "end_ns": 56415145,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#53",
+     "start_ns": 56945609,
+     "end_ns": 56947849,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#54",
+     "start_ns": 57477449,
+     "end_ns": 57479689,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#55",
+     "start_ns": 57996873,
+     "end_ns": 57999177,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#56",
+     "start_ns": 58528745,
+     "end_ns": 58530985,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#57",
+     "start_ns": 59060649,
+     "end_ns": 59062857,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#58",
+     "start_ns": 59591433,
+     "end_ns": 59593641,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#59",
+     "start_ns": 60111081,
+     "end_ns": 60113321,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#60",
+     "start_ns": 60641897,
+     "end_ns": 60644169,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#61",
+     "start_ns": 61173353,
+     "end_ns": 61175561,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#62",
+     "start_ns": 61706185,
+     "end_ns": 61708393,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "output + norm stats#63",
+     "start_ns": 62227337,
+     "end_ns": 62229513,
+     "kind": "store",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "input restore + norm (145 us, 64 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "input restore + norm#0",
+     "start_ns": 28385034,
+     "end_ns": 28387338,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#1",
+     "start_ns": 28921994,
+     "end_ns": 28924170,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#2",
+     "start_ns": 29452906,
+     "end_ns": 29455050,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#3",
+     "start_ns": 29985066,
+     "end_ns": 29987338,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#4",
+     "start_ns": 30505674,
+     "end_ns": 30507882,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#5",
+     "start_ns": 31037034,
+     "end_ns": 31039242,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#6",
+     "start_ns": 31568842,
+     "end_ns": 31571050,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#7",
+     "start_ns": 32100074,
+     "end_ns": 32102346,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#8",
+     "start_ns": 32620682,
+     "end_ns": 32622922,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#9",
+     "start_ns": 33151786,
+     "end_ns": 33153962,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#10",
+     "start_ns": 33682794,
+     "end_ns": 33685450,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#11",
+     "start_ns": 34215338,
+     "end_ns": 34217834,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#12",
+     "start_ns": 34736202,
+     "end_ns": 34738442,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#13",
+     "start_ns": 35267498,
+     "end_ns": 35269706,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#14",
+     "start_ns": 35799242,
+     "end_ns": 35801482,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#15",
+     "start_ns": 36330890,
+     "end_ns": 36333322,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#16",
+     "start_ns": 36851242,
+     "end_ns": 36853514,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#17",
+     "start_ns": 37381930,
+     "end_ns": 37384074,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#18",
+     "start_ns": 37913674,
+     "end_ns": 37915850,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#19",
+     "start_ns": 38444874,
+     "end_ns": 38447210,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#20",
+     "start_ns": 38964906,
+     "end_ns": 38967146,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#21",
+     "start_ns": 39496586,
+     "end_ns": 39498730,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#22",
+     "start_ns": 40027722,
+     "end_ns": 40029898,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#23",
+     "start_ns": 40558826,
+     "end_ns": 40561098,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#24",
+     "start_ns": 41077930,
+     "end_ns": 41080170,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#25",
+     "start_ns": 41611082,
+     "end_ns": 41613290,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#26",
+     "start_ns": 42143082,
+     "end_ns": 42145354,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#27",
+     "start_ns": 42674250,
+     "end_ns": 42676522,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#28",
+     "start_ns": 43193354,
+     "end_ns": 43195626,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#29",
+     "start_ns": 43724010,
+     "end_ns": 43726250,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#30",
+     "start_ns": 44255658,
+     "end_ns": 44257898,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#31",
+     "start_ns": 44786218,
+     "end_ns": 44788554,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#32",
+     "start_ns": 45306218,
+     "end_ns": 45308458,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#33",
+     "start_ns": 45837865,
+     "end_ns": 45840105,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#34",
+     "start_ns": 46368425,
+     "end_ns": 46370697,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#35",
+     "start_ns": 46899945,
+     "end_ns": 46902249,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#36",
+     "start_ns": 47421833,
+     "end_ns": 47424137,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#37",
+     "start_ns": 47954057,
+     "end_ns": 47956265,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#38",
+     "start_ns": 48485801,
+     "end_ns": 48488073,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#39",
+     "start_ns": 49017545,
+     "end_ns": 49019817,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#40",
+     "start_ns": 49537961,
+     "end_ns": 49540201,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#41",
+     "start_ns": 50070025,
+     "end_ns": 50072169,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#42",
+     "start_ns": 50602217,
+     "end_ns": 50604393,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#43",
+     "start_ns": 51133961,
+     "end_ns": 51136169,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#44",
+     "start_ns": 51653097,
+     "end_ns": 51655369,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#45",
+     "start_ns": 52184425,
+     "end_ns": 52186697,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#46",
+     "start_ns": 52717161,
+     "end_ns": 52719529,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#47",
+     "start_ns": 53248073,
+     "end_ns": 53250345,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#48",
+     "start_ns": 53767817,
+     "end_ns": 53770089,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#49",
+     "start_ns": 54300073,
+     "end_ns": 54302345,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#50",
+     "start_ns": 54833353,
+     "end_ns": 54835529,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#51",
+     "start_ns": 55365033,
+     "end_ns": 55367273,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#52",
+     "start_ns": 55884233,
+     "end_ns": 55886537,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#53",
+     "start_ns": 56415561,
+     "end_ns": 56417865,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#54",
+     "start_ns": 56948233,
+     "end_ns": 56950505,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#55",
+     "start_ns": 57480105,
+     "end_ns": 57482409,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#56",
+     "start_ns": 57999593,
+     "end_ns": 58001801,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#57",
+     "start_ns": 58531401,
+     "end_ns": 58533609,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#58",
+     "start_ns": 59063241,
+     "end_ns": 59065449,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#59",
+     "start_ns": 59594057,
+     "end_ns": 59596489,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#60",
+     "start_ns": 60113993,
+     "end_ns": 60116265,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#61",
+     "start_ns": 60644553,
+     "end_ns": 60646825,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#62",
+     "start_ns": 61175977,
+     "end_ns": 61178153,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "input restore + norm#63",
+     "start_ns": 61708841,
+     "end_ns": 61711049,
+     "kind": "store",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "convolution (113 us, 48 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "convolution#0",
+     "start_ns": 28456906,
+     "end_ns": 28460042,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#1",
+     "start_ns": 28993098,
+     "end_ns": 28995434,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#2",
+     "start_ns": 29524074,
+     "end_ns": 29526410,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#3",
+     "start_ns": 30577002,
+     "end_ns": 30579274,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#4",
+     "start_ns": 31108522,
+     "end_ns": 31111114,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#5",
+     "start_ns": 31639978,
+     "end_ns": 31642218,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#6",
+     "start_ns": 32691818,
+     "end_ns": 32694154,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#7",
+     "start_ns": 33223018,
+     "end_ns": 33225290,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#8",
+     "start_ns": 33754474,
+     "end_ns": 33756778,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#9",
+     "start_ns": 34807498,
+     "end_ns": 34809706,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#10",
+     "start_ns": 35338762,
+     "end_ns": 35341066,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#11",
+     "start_ns": 35870314,
+     "end_ns": 35872682,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#12",
+     "start_ns": 36922730,
+     "end_ns": 36924906,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#13",
+     "start_ns": 37453322,
+     "end_ns": 37455786,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#14",
+     "start_ns": 37984938,
+     "end_ns": 37987306,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#15",
+     "start_ns": 39036490,
+     "end_ns": 39038762,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#16",
+     "start_ns": 39567722,
+     "end_ns": 39570090,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#17",
+     "start_ns": 40099114,
+     "end_ns": 40101578,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#18",
+     "start_ns": 41149418,
+     "end_ns": 41151690,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#19",
+     "start_ns": 41682506,
+     "end_ns": 41684970,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#20",
+     "start_ns": 42214474,
+     "end_ns": 42217034,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#21",
+     "start_ns": 43264650,
+     "end_ns": 43266922,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#22",
+     "start_ns": 43795690,
+     "end_ns": 43797994,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#23",
+     "start_ns": 44327082,
+     "end_ns": 44329418,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#24",
+     "start_ns": 45377610,
+     "end_ns": 45380042,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#25",
+     "start_ns": 45909193,
+     "end_ns": 45911401,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#26",
+     "start_ns": 46439689,
+     "end_ns": 46441993,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#27",
+     "start_ns": 47493481,
+     "end_ns": 47495785,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#28",
+     "start_ns": 48025289,
+     "end_ns": 48027689,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#29",
+     "start_ns": 48557289,
+     "end_ns": 48559561,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#30",
+     "start_ns": 49609257,
+     "end_ns": 49611433,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#31",
+     "start_ns": 50141033,
+     "end_ns": 50143337,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#32",
+     "start_ns": 50673833,
+     "end_ns": 50676105,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#33",
+     "start_ns": 51724489,
+     "end_ns": 51726729,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#34",
+     "start_ns": 52256201,
+     "end_ns": 52258569,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#35",
+     "start_ns": 52788681,
+     "end_ns": 52790953,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#36",
+     "start_ns": 53839465,
+     "end_ns": 53841705,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#37",
+     "start_ns": 54371721,
+     "end_ns": 54374025,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#38",
+     "start_ns": 54904809,
+     "end_ns": 54907113,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#39",
+     "start_ns": 55955593,
+     "end_ns": 55957897,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#40",
+     "start_ns": 56487209,
+     "end_ns": 56489513,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#41",
+     "start_ns": 57019721,
+     "end_ns": 57022057,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#42",
+     "start_ns": 58071081,
+     "end_ns": 58073353,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#43",
+     "start_ns": 58602793,
+     "end_ns": 58605161,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#44",
+     "start_ns": 59134377,
+     "end_ns": 59136681,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#45",
+     "start_ns": 60185417,
+     "end_ns": 60187561,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#46",
+     "start_ns": 60715913,
+     "end_ns": 60718761,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "convolution#47",
+     "start_ns": 61247305,
+     "end_ns": 61249513,
+     "kind": "store",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "mlp_down q8 prepare (75 us, 64 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "mlp_down q8 prepare#0",
+     "start_ns": 28803626,
+     "end_ns": 28804714,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#1",
+     "start_ns": 29334954,
+     "end_ns": 29336138,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#2",
+     "start_ns": 29867722,
+     "end_ns": 29868874,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#3",
+     "start_ns": 30388426,
+     "end_ns": 30389610,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#4",
+     "start_ns": 30919658,
+     "end_ns": 30920810,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#5",
+     "start_ns": 31450570,
+     "end_ns": 31451754,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#6",
+     "start_ns": 31982410,
+     "end_ns": 31983658,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#7",
+     "start_ns": 32503306,
+     "end_ns": 32504522,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#8",
+     "start_ns": 33033482,
+     "end_ns": 33034698,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#9",
+     "start_ns": 33565482,
+     "end_ns": 33566570,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#10",
+     "start_ns": 34097706,
+     "end_ns": 34098890,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#11",
+     "start_ns": 34618570,
+     "end_ns": 34619914,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#12",
+     "start_ns": 35150442,
+     "end_ns": 35151562,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#13",
+     "start_ns": 35681226,
+     "end_ns": 35682410,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#14",
+     "start_ns": 36212874,
+     "end_ns": 36214090,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#15",
+     "start_ns": 36734122,
+     "end_ns": 36735338,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#16",
+     "start_ns": 37264266,
+     "end_ns": 37265418,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#17",
+     "start_ns": 37795914,
+     "end_ns": 37797098,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#18",
+     "start_ns": 38327050,
+     "end_ns": 38328234,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#19",
+     "start_ns": 38847722,
+     "end_ns": 38848906,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#20",
+     "start_ns": 39378634,
+     "end_ns": 39379946,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#21",
+     "start_ns": 39909898,
+     "end_ns": 39911146,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#22",
+     "start_ns": 40441130,
+     "end_ns": 40442282,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#23",
+     "start_ns": 40960970,
+     "end_ns": 40962122,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#24",
+     "start_ns": 41492842,
+     "end_ns": 41493994,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#25",
+     "start_ns": 42025578,
+     "end_ns": 42026698,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#26",
+     "start_ns": 42556778,
+     "end_ns": 42557898,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#27",
+     "start_ns": 43076138,
+     "end_ns": 43077322,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#28",
+     "start_ns": 43606570,
+     "end_ns": 43607786,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#29",
+     "start_ns": 44138122,
+     "end_ns": 44139338,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#30",
+     "start_ns": 44668394,
+     "end_ns": 44669546,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#31",
+     "start_ns": 45189162,
+     "end_ns": 45190282,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#32",
+     "start_ns": 45720137,
+     "end_ns": 45721385,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#33",
+     "start_ns": 46250889,
+     "end_ns": 46252073,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#34",
+     "start_ns": 46782121,
+     "end_ns": 46783081,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#35",
+     "start_ns": 47304425,
+     "end_ns": 47305705,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#36",
+     "start_ns": 47836233,
+     "end_ns": 47837417,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#37",
+     "start_ns": 48368169,
+     "end_ns": 48369289,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#38",
+     "start_ns": 48899529,
+     "end_ns": 48900681,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#39",
+     "start_ns": 49420809,
+     "end_ns": 49421961,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#40",
+     "start_ns": 49951913,
+     "end_ns": 49953097,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#41",
+     "start_ns": 50484169,
+     "end_ns": 50485289,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#42",
+     "start_ns": 51015849,
+     "end_ns": 51017033,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#43",
+     "start_ns": 51535977,
+     "end_ns": 51537193,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#44",
+     "start_ns": 52066505,
+     "end_ns": 52067785,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#45",
+     "start_ns": 52599465,
+     "end_ns": 52600585,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#46",
+     "start_ns": 53130473,
+     "end_ns": 53131561,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#47",
+     "start_ns": 53650505,
+     "end_ns": 53651657,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#48",
+     "start_ns": 54182473,
+     "end_ns": 54183401,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#49",
+     "start_ns": 54715273,
+     "end_ns": 54716393,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#50",
+     "start_ns": 55247401,
+     "end_ns": 55248553,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#51",
+     "start_ns": 55766921,
+     "end_ns": 55768105,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#52",
+     "start_ns": 56297961,
+     "end_ns": 56299113,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#53",
+     "start_ns": 56830377,
+     "end_ns": 56831529,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#54",
+     "start_ns": 57361993,
+     "end_ns": 57363209,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#55",
+     "start_ns": 57882377,
+     "end_ns": 57883593,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#56",
+     "start_ns": 58413641,
+     "end_ns": 58414857,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#57",
+     "start_ns": 58945769,
+     "end_ns": 58946889,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#58",
+     "start_ns": 59476649,
+     "end_ns": 59477801,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#59",
+     "start_ns": 59996489,
+     "end_ns": 59997673,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#60",
+     "start_ns": 60526985,
+     "end_ns": 60528105,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#61",
+     "start_ns": 61058601,
+     "end_ns": 61059753,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#62",
+     "start_ns": 61590601,
+     "end_ns": 61591785,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_down q8 prepare#63",
+     "start_ns": 62112681,
+     "end_ns": 62113833,
+     "kind": "store",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "mlp_gate_up q8 prepare (60 us, 64 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "mlp_gate_up q8 prepare#0",
+     "start_ns": 28569770,
+     "end_ns": 28570730,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#1",
+     "start_ns": 29101674,
+     "end_ns": 29102634,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#2",
+     "start_ns": 29633194,
+     "end_ns": 29634122,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#3",
+     "start_ns": 30161930,
+     "end_ns": 30162858,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#4",
+     "start_ns": 30686026,
+     "end_ns": 30686954,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#5",
+     "start_ns": 31217290,
+     "end_ns": 31218218,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#6",
+     "start_ns": 31748330,
+     "end_ns": 31749290,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#7",
+     "start_ns": 32276554,
+     "end_ns": 32277514,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#8",
+     "start_ns": 32799786,
+     "end_ns": 32800714,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#9",
+     "start_ns": 33331626,
+     "end_ns": 33332554,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#10",
+     "start_ns": 33863498,
+     "end_ns": 33864458,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#11",
+     "start_ns": 34391978,
+     "end_ns": 34392906,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#12",
+     "start_ns": 34916778,
+     "end_ns": 34917706,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#13",
+     "start_ns": 35447530,
+     "end_ns": 35448458,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#14",
+     "start_ns": 35978858,
+     "end_ns": 35979818,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#15",
+     "start_ns": 36507530,
+     "end_ns": 36508458,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#16",
+     "start_ns": 37030890,
+     "end_ns": 37031850,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#17",
+     "start_ns": 37562538,
+     "end_ns": 37563466,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#18",
+     "start_ns": 38093258,
+     "end_ns": 38094186,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#19",
+     "start_ns": 38621002,
+     "end_ns": 38621930,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#20",
+     "start_ns": 39144458,
+     "end_ns": 39145386,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#21",
+     "start_ns": 39676362,
+     "end_ns": 39677322,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#22",
+     "start_ns": 40207562,
+     "end_ns": 40208490,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#23",
+     "start_ns": 40734602,
+     "end_ns": 40735562,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#24",
+     "start_ns": 41258666,
+     "end_ns": 41259626,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#25",
+     "start_ns": 41791946,
+     "end_ns": 41792874,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#26",
+     "start_ns": 42323594,
+     "end_ns": 42324522,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#27",
+     "start_ns": 42849674,
+     "end_ns": 42850634,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#28",
+     "start_ns": 43372842,
+     "end_ns": 43373802,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#29",
+     "start_ns": 43904138,
+     "end_ns": 43905066,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#30",
+     "start_ns": 44435210,
+     "end_ns": 44436138,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#31",
+     "start_ns": 44962314,
+     "end_ns": 44963242,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#32",
+     "start_ns": 45486314,
+     "end_ns": 45487242,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#33",
+     "start_ns": 46017129,
+     "end_ns": 46018057,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#34",
+     "start_ns": 46548073,
+     "end_ns": 46549033,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#35",
+     "start_ns": 47077929,
+     "end_ns": 47078857,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#36",
+     "start_ns": 47602185,
+     "end_ns": 47603113,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#37",
+     "start_ns": 48134313,
+     "end_ns": 48135241,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#38",
+     "start_ns": 48665641,
+     "end_ns": 48666569,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#39",
+     "start_ns": 49193769,
+     "end_ns": 49194729,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#40",
+     "start_ns": 49717673,
+     "end_ns": 49718633,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#41",
+     "start_ns": 50249769,
+     "end_ns": 50250729,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#42",
+     "start_ns": 50782249,
+     "end_ns": 50783177,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#43",
+     "start_ns": 51309801,
+     "end_ns": 51310697,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#44",
+     "start_ns": 51832873,
+     "end_ns": 51833801,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#45",
+     "start_ns": 52364969,
+     "end_ns": 52365929,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#46",
+     "start_ns": 52896713,
+     "end_ns": 52897641,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#47",
+     "start_ns": 53423785,
+     "end_ns": 53424713,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#48",
+     "start_ns": 53948137,
+     "end_ns": 53949065,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#49",
+     "start_ns": 54480681,
+     "end_ns": 54481609,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#50",
+     "start_ns": 55013609,
+     "end_ns": 55014569,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#51",
+     "start_ns": 55540841,
+     "end_ns": 55541801,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#52",
+     "start_ns": 56064329,
+     "end_ns": 56065289,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#53",
+     "start_ns": 56595913,
+     "end_ns": 56596841,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#54",
+     "start_ns": 57128009,
+     "end_ns": 57128937,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#55",
+     "start_ns": 57655593,
+     "end_ns": 57656553,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#56",
+     "start_ns": 58179881,
+     "end_ns": 58180809,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#57",
+     "start_ns": 58711369,
+     "end_ns": 58712297,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#58",
+     "start_ns": 59242761,
+     "end_ns": 59243689,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#59",
+     "start_ns": 59769929,
+     "end_ns": 59770857,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#60",
+     "start_ns": 60293385,
+     "end_ns": 60294313,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#61",
+     "start_ns": 60824777,
+     "end_ns": 60825673,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#62",
+     "start_ns": 61355849,
+     "end_ns": 61356777,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "mlp_gate_up q8 prepare#63",
+     "start_ns": 61885993,
+     "end_ns": 61886921,
+     "kind": "store",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "embedding (52 us, 1 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "embedding#0",
+     "start_ns": 28332618,
+     "end_ns": 28384522,
+     "kind": "simt",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "in_proj_z q8 prepare (45 us, 48 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "in_proj_z q8 prepare#0",
+     "start_ns": 28460394,
+     "end_ns": 28461418,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#1",
+     "start_ns": 28995850,
+     "end_ns": 28996810,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#2",
+     "start_ns": 29526826,
+     "end_ns": 29527786,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#3",
+     "start_ns": 30579658,
+     "end_ns": 30580586,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#4",
+     "start_ns": 31111466,
+     "end_ns": 31112426,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#5",
+     "start_ns": 31642602,
+     "end_ns": 31643530,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#6",
+     "start_ns": 32694570,
+     "end_ns": 32695530,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#7",
+     "start_ns": 33225706,
+     "end_ns": 33226666,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#8",
+     "start_ns": 33757162,
+     "end_ns": 33758090,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#9",
+     "start_ns": 34810250,
+     "end_ns": 34811178,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#10",
+     "start_ns": 35341450,
+     "end_ns": 35342378,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#11",
+     "start_ns": 35873098,
+     "end_ns": 35874058,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#12",
+     "start_ns": 36925290,
+     "end_ns": 36926250,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#13",
+     "start_ns": 37456202,
+     "end_ns": 37457162,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#14",
+     "start_ns": 37987722,
+     "end_ns": 37988682,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#15",
+     "start_ns": 39039146,
+     "end_ns": 39040074,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#16",
+     "start_ns": 39570474,
+     "end_ns": 39571402,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#17",
+     "start_ns": 40101962,
+     "end_ns": 40102922,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#18",
+     "start_ns": 41152106,
+     "end_ns": 41153034,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#19",
+     "start_ns": 41685418,
+     "end_ns": 41686346,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#20",
+     "start_ns": 42217418,
+     "end_ns": 42218378,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#21",
+     "start_ns": 43267306,
+     "end_ns": 43268234,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#22",
+     "start_ns": 43798378,
+     "end_ns": 43799306,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#23",
+     "start_ns": 44329866,
+     "end_ns": 44330794,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#24",
+     "start_ns": 45380522,
+     "end_ns": 45381482,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#25",
+     "start_ns": 45911785,
+     "end_ns": 45912713,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#26",
+     "start_ns": 46442409,
+     "end_ns": 46443337,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#27",
+     "start_ns": 47496201,
+     "end_ns": 47497129,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#28",
+     "start_ns": 48028105,
+     "end_ns": 48029065,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#29",
+     "start_ns": 48559945,
+     "end_ns": 48560873,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#30",
+     "start_ns": 49611881,
+     "end_ns": 49612809,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#31",
+     "start_ns": 50143785,
+     "end_ns": 50144745,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#32",
+     "start_ns": 50676521,
+     "end_ns": 50677449,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#33",
+     "start_ns": 51727209,
+     "end_ns": 51728137,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#34",
+     "start_ns": 52258921,
+     "end_ns": 52259881,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#35",
+     "start_ns": 52791305,
+     "end_ns": 52792265,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#36",
+     "start_ns": 53842153,
+     "end_ns": 53843081,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#37",
+     "start_ns": 54374377,
+     "end_ns": 54375337,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#38",
+     "start_ns": 54907497,
+     "end_ns": 54908457,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#39",
+     "start_ns": 55958313,
+     "end_ns": 55959241,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#40",
+     "start_ns": 56489897,
+     "end_ns": 56490825,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#41",
+     "start_ns": 57022441,
+     "end_ns": 57023401,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#42",
+     "start_ns": 58073961,
+     "end_ns": 58074921,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#43",
+     "start_ns": 58605545,
+     "end_ns": 58606473,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#44",
+     "start_ns": 59137097,
+     "end_ns": 59138057,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#45",
+     "start_ns": 60187945,
+     "end_ns": 60188905,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#46",
+     "start_ns": 60719177,
+     "end_ns": 60720137,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_z q8 prepare#47",
+     "start_ns": 61249897,
+     "end_ns": 61250857,
+     "kind": "store",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "in_proj_qkv q8 prepare (45 us, 48 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "in_proj_qkv q8 prepare#0",
+     "start_ns": 28387690,
+     "end_ns": 28388618,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#1",
+     "start_ns": 28924522,
+     "end_ns": 28925482,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#2",
+     "start_ns": 29455402,
+     "end_ns": 29456362,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#3",
+     "start_ns": 30508266,
+     "end_ns": 30509194,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#4",
+     "start_ns": 31039658,
+     "end_ns": 31040586,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#5",
+     "start_ns": 31571498,
+     "end_ns": 31572426,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#6",
+     "start_ns": 32623306,
+     "end_ns": 32624234,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#7",
+     "start_ns": 33154314,
+     "end_ns": 33155274,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#8",
+     "start_ns": 33685834,
+     "end_ns": 33686762,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#9",
+     "start_ns": 34738794,
+     "end_ns": 34739754,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#10",
+     "start_ns": 35270090,
+     "end_ns": 35271018,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#11",
+     "start_ns": 35801898,
+     "end_ns": 35802858,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#12",
+     "start_ns": 36853898,
+     "end_ns": 36854858,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#13",
+     "start_ns": 37384522,
+     "end_ns": 37385450,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#14",
+     "start_ns": 37916234,
+     "end_ns": 37917162,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#15",
+     "start_ns": 38967722,
+     "end_ns": 38968682,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#16",
+     "start_ns": 39499082,
+     "end_ns": 39500042,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#17",
+     "start_ns": 40030346,
+     "end_ns": 40031274,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#18",
+     "start_ns": 41080554,
+     "end_ns": 41081482,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#19",
+     "start_ns": 41613706,
+     "end_ns": 41614634,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#20",
+     "start_ns": 42145706,
+     "end_ns": 42146634,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#21",
+     "start_ns": 43196074,
+     "end_ns": 43196970,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#22",
+     "start_ns": 43726666,
+     "end_ns": 43727594,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#23",
+     "start_ns": 44258314,
+     "end_ns": 44259242,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#24",
+     "start_ns": 45308842,
+     "end_ns": 45309770,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#25",
+     "start_ns": 45840521,
+     "end_ns": 45841449,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#26",
+     "start_ns": 46371081,
+     "end_ns": 46371977,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#27",
+     "start_ns": 47424553,
+     "end_ns": 47425481,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#28",
+     "start_ns": 47956649,
+     "end_ns": 47957577,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#29",
+     "start_ns": 48488489,
+     "end_ns": 48489417,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#30",
+     "start_ns": 49540585,
+     "end_ns": 49541513,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#31",
+     "start_ns": 50072617,
+     "end_ns": 50073513,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#32",
+     "start_ns": 50604841,
+     "end_ns": 50605769,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#33",
+     "start_ns": 51655721,
+     "end_ns": 51656681,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#34",
+     "start_ns": 52187113,
+     "end_ns": 52188041,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#35",
+     "start_ns": 52719945,
+     "end_ns": 52720873,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#36",
+     "start_ns": 53770505,
+     "end_ns": 53771465,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#37",
+     "start_ns": 54302793,
+     "end_ns": 54303721,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#38",
+     "start_ns": 54835945,
+     "end_ns": 54836873,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#39",
+     "start_ns": 55886889,
+     "end_ns": 55887849,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#40",
+     "start_ns": 56418249,
+     "end_ns": 56419209,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#41",
+     "start_ns": 56950889,
+     "end_ns": 56951817,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#42",
+     "start_ns": 58002249,
+     "end_ns": 58003177,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#43",
+     "start_ns": 58534057,
+     "end_ns": 58534953,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#44",
+     "start_ns": 59065865,
+     "end_ns": 59066761,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#45",
+     "start_ns": 60116713,
+     "end_ns": 60117641,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#46",
+     "start_ns": 60647177,
+     "end_ns": 60648105,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "in_proj_qkv q8 prepare#47",
+     "start_ns": 61178601,
+     "end_ns": 61179497,
+     "kind": "store",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "out_proj q8 prepare (45 us, 48 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "out_proj q8 prepare#0",
+     "start_ns": 28523082,
+     "end_ns": 28524074,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#1",
+     "start_ns": 29055722,
+     "end_ns": 29056650,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#2",
+     "start_ns": 29587050,
+     "end_ns": 29587978,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#3",
+     "start_ns": 30640138,
+     "end_ns": 30641066,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#4",
+     "start_ns": 31171530,
+     "end_ns": 31172458,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#5",
+     "start_ns": 31702250,
+     "end_ns": 31703178,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#6",
+     "start_ns": 32754122,
+     "end_ns": 32755018,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#7",
+     "start_ns": 33286122,
+     "end_ns": 33287050,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#8",
+     "start_ns": 33817418,
+     "end_ns": 33818346,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#9",
+     "start_ns": 34870794,
+     "end_ns": 34871722,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#10",
+     "start_ns": 35401802,
+     "end_ns": 35402730,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#11",
+     "start_ns": 35933002,
+     "end_ns": 35933930,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#12",
+     "start_ns": 36985194,
+     "end_ns": 36986122,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#13",
+     "start_ns": 37516490,
+     "end_ns": 37517450,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#14",
+     "start_ns": 38047530,
+     "end_ns": 38048458,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#15",
+     "start_ns": 39098730,
+     "end_ns": 39099658,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#16",
+     "start_ns": 39630314,
+     "end_ns": 39631242,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#17",
+     "start_ns": 40161770,
+     "end_ns": 40162698,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#18",
+     "start_ns": 41212394,
+     "end_ns": 41213322,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#19",
+     "start_ns": 41745898,
+     "end_ns": 41746826,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#20",
+     "start_ns": 42277450,
+     "end_ns": 42278378,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#21",
+     "start_ns": 43327178,
+     "end_ns": 43328106,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#22",
+     "start_ns": 43858474,
+     "end_ns": 43859370,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#23",
+     "start_ns": 44389642,
+     "end_ns": 44390570,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#24",
+     "start_ns": 45440458,
+     "end_ns": 45441386,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#25",
+     "start_ns": 45971465,
+     "end_ns": 45972393,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#26",
+     "start_ns": 46502185,
+     "end_ns": 46503113,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#27",
+     "start_ns": 47556457,
+     "end_ns": 47557385,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#28",
+     "start_ns": 48088137,
+     "end_ns": 48089065,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#29",
+     "start_ns": 48620009,
+     "end_ns": 48620937,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#30",
+     "start_ns": 49672105,
+     "end_ns": 49673033,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#31",
+     "start_ns": 50203753,
+     "end_ns": 50204681,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#32",
+     "start_ns": 50736553,
+     "end_ns": 50737481,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#33",
+     "start_ns": 51787081,
+     "end_ns": 51788041,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#34",
+     "start_ns": 52318985,
+     "end_ns": 52319881,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#35",
+     "start_ns": 52851113,
+     "end_ns": 52852041,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#36",
+     "start_ns": 53902377,
+     "end_ns": 53903305,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#37",
+     "start_ns": 54434665,
+     "end_ns": 54435593,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#38",
+     "start_ns": 54967721,
+     "end_ns": 54968649,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#39",
+     "start_ns": 56018505,
+     "end_ns": 56019433,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#40",
+     "start_ns": 56549737,
+     "end_ns": 56550665,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#41",
+     "start_ns": 57082313,
+     "end_ns": 57083241,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#42",
+     "start_ns": 58134057,
+     "end_ns": 58134985,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#43",
+     "start_ns": 58665449,
+     "end_ns": 58666345,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#44",
+     "start_ns": 59197129,
+     "end_ns": 59198057,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#45",
+     "start_ns": 60247753,
+     "end_ns": 60248681,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#46",
+     "start_ns": 60779081,
+     "end_ns": 60780009,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "out_proj q8 prepare#47",
+     "start_ns": 61309769,
+     "end_ns": 61310697,
+     "kind": "store",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "attention_output q8 prepare (15 us, 16 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "attention_output q8 prepare#0",
+     "start_ns": 30116138,
+     "end_ns": 30117066,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention_output q8 prepare#1",
+     "start_ns": 32230922,
+     "end_ns": 32231850,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention_output q8 prepare#2",
+     "start_ns": 34346250,
+     "end_ns": 34347178,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention_output q8 prepare#3",
+     "start_ns": 36461834,
+     "end_ns": 36462762,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention_output q8 prepare#4",
+     "start_ns": 38575466,
+     "end_ns": 38576394,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention_output q8 prepare#5",
+     "start_ns": 40688842,
+     "end_ns": 40689770,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention_output q8 prepare#6",
+     "start_ns": 42804362,
+     "end_ns": 42805290,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention_output q8 prepare#7",
+     "start_ns": 44916842,
+     "end_ns": 44917770,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention_output q8 prepare#8",
+     "start_ns": 47030569,
+     "end_ns": 47031497,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention_output q8 prepare#9",
+     "start_ns": 49148393,
+     "end_ns": 49149321,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention_output q8 prepare#10",
+     "start_ns": 51264137,
+     "end_ns": 51265065,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention_output q8 prepare#11",
+     "start_ns": 53378185,
+     "end_ns": 53379113,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention_output q8 prepare#12",
+     "start_ns": 55495177,
+     "end_ns": 55496105,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention_output q8 prepare#13",
+     "start_ns": 57610025,
+     "end_ns": 57610985,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention_output q8 prepare#14",
+     "start_ns": 59724425,
+     "end_ns": 59725353,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "attention_output q8 prepare#15",
+     "start_ns": 61840425,
+     "end_ns": 61841353,
+     "kind": "store",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "q q8 prepare (15 us, 16 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "q q8 prepare#0",
+     "start_ns": 29987722,
+     "end_ns": 29988650,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "q q8 prepare#1",
+     "start_ns": 32102730,
+     "end_ns": 32103626,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "q q8 prepare#2",
+     "start_ns": 34218218,
+     "end_ns": 34219146,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "q q8 prepare#3",
+     "start_ns": 36333706,
+     "end_ns": 36334634,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "q q8 prepare#4",
+     "start_ns": 38447626,
+     "end_ns": 38448554,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "q q8 prepare#5",
+     "start_ns": 40561482,
+     "end_ns": 40562410,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "q q8 prepare#6",
+     "start_ns": 42676906,
+     "end_ns": 42677834,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "q q8 prepare#7",
+     "start_ns": 44788938,
+     "end_ns": 44789866,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "q q8 prepare#8",
+     "start_ns": 46902665,
+     "end_ns": 46903593,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "q q8 prepare#9",
+     "start_ns": 49020265,
+     "end_ns": 49021193,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "q q8 prepare#10",
+     "start_ns": 51136553,
+     "end_ns": 51137449,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "q q8 prepare#11",
+     "start_ns": 53250761,
+     "end_ns": 53251689,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "q q8 prepare#12",
+     "start_ns": 55367625,
+     "end_ns": 55368553,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "q q8 prepare#13",
+     "start_ns": 57482793,
+     "end_ns": 57483753,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "q q8 prepare#14",
+     "start_ns": 59596841,
+     "end_ns": 59597769,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "q q8 prepare#15",
+     "start_ns": 61711433,
+     "end_ns": 61712361,
+     "kind": "store",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "v q8 prepare (15 us, 16 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "v q8 prepare#0",
+     "start_ns": 29990410,
+     "end_ns": 29991338,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "v q8 prepare#1",
+     "start_ns": 32105450,
+     "end_ns": 32106378,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "v q8 prepare#2",
+     "start_ns": 34220938,
+     "end_ns": 34221866,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "v q8 prepare#3",
+     "start_ns": 36336330,
+     "end_ns": 36337258,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "v q8 prepare#4",
+     "start_ns": 38450282,
+     "end_ns": 38451210,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "v q8 prepare#5",
+     "start_ns": 40564106,
+     "end_ns": 40565034,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "v q8 prepare#6",
+     "start_ns": 42679562,
+     "end_ns": 42680490,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "v q8 prepare#7",
+     "start_ns": 44791594,
+     "end_ns": 44792522,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "v q8 prepare#8",
+     "start_ns": 46905353,
+     "end_ns": 46906249,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "v q8 prepare#9",
+     "start_ns": 49022889,
+     "end_ns": 49023817,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "v q8 prepare#10",
+     "start_ns": 51139145,
+     "end_ns": 51140073,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "v q8 prepare#11",
+     "start_ns": 53253417,
+     "end_ns": 53254345,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "v q8 prepare#12",
+     "start_ns": 55370345,
+     "end_ns": 55371241,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "v q8 prepare#13",
+     "start_ns": 57485481,
+     "end_ns": 57486409,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "v q8 prepare#14",
+     "start_ns": 59599529,
+     "end_ns": 59600425,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "v q8 prepare#15",
+     "start_ns": 61714121,
+     "end_ns": 61715049,
+     "kind": "store",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "k q8 prepare (15 us, 16 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "k q8 prepare#0",
+     "start_ns": 29989066,
+     "end_ns": 29989994,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "k q8 prepare#1",
+     "start_ns": 32104074,
+     "end_ns": 32105002,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "k q8 prepare#2",
+     "start_ns": 34219498,
+     "end_ns": 34220426,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "k q8 prepare#3",
+     "start_ns": 36334986,
+     "end_ns": 36335914,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "k q8 prepare#4",
+     "start_ns": 38448970,
+     "end_ns": 38449898,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "k q8 prepare#5",
+     "start_ns": 40562826,
+     "end_ns": 40563754,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "k q8 prepare#6",
+     "start_ns": 42678186,
+     "end_ns": 42679114,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "k q8 prepare#7",
+     "start_ns": 44790218,
+     "end_ns": 44791146,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "k q8 prepare#8",
+     "start_ns": 46904041,
+     "end_ns": 46904937,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "k q8 prepare#9",
+     "start_ns": 49021545,
+     "end_ns": 49022473,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "k q8 prepare#10",
+     "start_ns": 51137897,
+     "end_ns": 51138793,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "k q8 prepare#11",
+     "start_ns": 53252105,
+     "end_ns": 53253033,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "k q8 prepare#12",
+     "start_ns": 55369001,
+     "end_ns": 55369897,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "k q8 prepare#13",
+     "start_ns": 57484105,
+     "end_ns": 57485033,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "k q8 prepare#14",
+     "start_ns": 59598185,
+     "end_ns": 59599081,
+     "kind": "store",
+     "evidence": "observed_activity"
+    },
+    {
+     "id": "k q8 prepare#15",
+     "start_ns": 61712777,
+     "end_ns": 61713705,
+     "kind": "store",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "greedy sample (7 us, 1 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "greedy sample#0",
+     "start_ns": 63820105,
+     "end_ns": 63827081,
+     "kind": "simt",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "final norm (1 us, 1 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "final norm#0",
+     "start_ns": 62229961,
+     "end_ns": 62230953,
+     "kind": "simt",
+     "evidence": "observed_activity"
+    }
+   ]
+  },
+  {
+   "label": "logits q8 prepare (1 us, 1 calls)",
+   "status": "captured",
+   "intervals": [
+    {
+     "id": "logits q8 prepare#0",
+     "start_ns": 62231369,
+     "end_ns": 62232201,
+     "kind": "store",
+     "evidence": "observed_activity"
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,259 @@
+{
+ "schema_version": 1,
+ "synthetic": false,
+ "title": "Graph operator time, longest first",
+ "kind": "bar",
+ "metric": "Total operator device time",
+ "unit": "us",
+ "cohort": "RTX 5060 Ti 16 GB, 180 W, default clocks; one CUDA-graph replay of the T = 1 decode step, artifact b8be8758",
+ "x_axis": "revision",
+ "uncertainty_method": "Single captured invocation; no interval is reported.",
+ "chart_role": "graph_operator_latency",
+ "sort_by": "value_desc",
+ "aggregation": "Sum of recorded operator durations over the full model invocation; overlaps are not model elapsed time.",
+ "template_binding": {
+  "path": "/mnt/home-nas/work/repo/flagtree/skills/flagmega-developer/assets/workspace-figures/operators.json",
+  "template_id": "operators",
+  "sha256": "8be233df2fc0ef5fb7a805fbdbc2a340d36a3496fbe1f6ee06357f66a3b6bf4f",
+  "renderer_sha256": "082896a970609fb37fd36c858c2bfc2cf875785c3e6ba4be620054ac2af38ffa"
+ },
+ "provenance": [
+  {
+   "path": "../data/kernel-spans.json",
+   "sha256": "c02ae15327356adbb205bd57c014ad59651551f9e4a79a090b937488ec39dbd9"
+  },
+  {
+   "path": "../data/whole-model.json",
+   "sha256": "412d1e3b16130c356c6406965447f532eb6653d17fd1dbe6afa0c5377a3e330a"
+  }
+ ],
+ "measurement_ids": [
+  "fm-rtx5060ti-t1-decode-graph-20261130"
+ ],
+ "rows": [
+  {
+   "label": "mlp gate/up",
+   "value": 14753.2,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "mlp down",
+   "value": 7243.9,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "in_proj_qkv",
+   "value": 3215.4,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "in_proj_z",
+   "value": 1956.6,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "out_proj",
+   "value": 1955.8,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "logits",
+   "value": 1587.3,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "attention Q projection",
+   "value": 1286.0,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "recurrent (GDN)",
+   "value": 763.6,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "attention out_proj",
+   "value": 649.5,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "attention norm + gates",
+   "value": 405.1,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "K/V packing",
+   "value": 254.5,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "residual + post norm",
+   "value": 189.2,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "output + norm stats",
+   "value": 144.7,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "input restore + norm",
+   "value": 144.5,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "convolution",
+   "value": 112.5,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "mlp_down q8 prepare",
+   "value": 74.8,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "mlp_gate_up q8 prepare",
+   "value": 60.0,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "embedding",
+   "value": 51.9,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "in_proj_z q8 prepare",
+   "value": 45.4,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "in_proj_qkv q8 prepare",
+   "value": 44.7,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "out_proj q8 prepare",
+   "value": 44.5,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "attention_output q8 prepare",
+   "value": 14.9,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "q q8 prepare",
+   "value": 14.8,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "v q8 prepare",
+   "value": 14.8,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "k q8 prepare",
+   "value": 14.7,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "greedy sample",
+   "value": 7.0,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "final norm",
+   "value": 1.0,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  },
+  {
+   "label": "logits q8 prepare",
+   "value": 0.8,
+   "status": "measured",
+   "measurement_ids": [
+    "fm-rtx5060ti-t1-decode-graph-20261130"
+   ]
+  }
+ ]
+}

@@ -21,7 +21,7 @@ from triton.flagmega.rules.ntt.r004_native_model import prepare_native_model
 from triton.flagmega.rules.ntt.r031_model_policy import prepare_model_column_distribution
 
 HERE = Path(__file__).resolve().parent
-TUTORIAL = HERE.parents[5]
+TUTORIAL = next(candidate for candidate in HERE.parents if (candidate / 'agent_optimizations').is_dir())
 if str(TUTORIAL) not in sys.path:
     sys.path.insert(1, str(TUTORIAL))
 import agent_optimizations.iq4_streaming.graph as G

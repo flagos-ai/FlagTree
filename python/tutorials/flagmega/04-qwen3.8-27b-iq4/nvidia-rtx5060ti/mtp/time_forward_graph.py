@@ -20,8 +20,6 @@ from triton.flagmega.runtime import load
 
 def build(artifact, device='cuda:0'):
     runtime = load(Path(artifact).resolve(), device=device)
-    from r054_runtime import wrap
-    runtime = wrap(runtime)
     values = {}
     for argument in runtime.external_arguments:
         b = runtime.buffer_plan.buffer_map[argument['buffer']]

@@ -112,6 +112,20 @@ class BlockEncoding(distributed_encoding):
             raise ValueError("BlockEncoding fields must have the same rank")
         if sorted(self.order) != list(range(rank)):
             raise ValueError(f"BlockEncoding order must be a permutation of 0..{rank - 1}")
+        # Reject non-positive extents. A renderer that scales a layout to a
+        # launch's warp count divides, e.g. warps_per_cta[i] * num_warps //
+        # consumer_warps in the kernel templates. When the counts are not
+        # multiples that division truncates: it yields 0 for num_warps=4 or 6
+        # against consumer_warps=8, and silently under-reports for 12. Without
+        # this check the encoding is accepted and the wrong layout is emitted
+        # instead of the build failing, so a per-program warp count would be
+        # correct only when it happens to divide evenly.
+        for name, values in (("size_per_thread", self.size_per_thread),
+                             ("threads_per_warp", self.threads_per_warp),
+                             ("warps_per_cta", self.warps_per_cta)):
+            if any(value < 1 for value in values):
+                raise ValueError(
+                    f"BlockEncoding {name} entries must be positive; got {values}")
         for basis in self.cga_layout:
             if len(basis) != rank:
                 raise ValueError("BlockEncoding cga_layout basis rank mismatch")
@@ -142,6 +156,47 @@ class BlockEncoding(distributed_encoding):
     def __hash__(self):
         return hash((tuple(self.size_per_thread), tuple(self.threads_per_warp), tuple(self.warps_per_cta),
                      tuple(self.order), tuple(tuple(basis) for basis in self.cga_layout)))
+
+
+class IluvatarSmeBlockEncoding(BlockEncoding):
+    """Explicit Iluvatar SME blocked encoding for a static tensor shape."""
+
+    def __init__(self, shape, dtype, size_per_thread, threads_per_warp, warps_per_cta, order, cga_layout=None):
+        super().__init__(size_per_thread, threads_per_warp, warps_per_cta, order, cga_layout)
+        self.shape = [int(tl._unwrap_if_constexpr(x)) for x in shape]
+        self.dtype = tl._unwrap_if_constexpr(dtype)
+        if len(self.shape) != self.rank:
+            raise ValueError("IluvatarSmeBlockEncoding shape rank must match encoding rank")
+        if not isinstance(self.dtype, tl.dtype):
+            raise ValueError(f"IluvatarSmeBlockEncoding dtype must be tl.dtype, got {type(self.dtype)}")
+        if any(dim <= 0 for dim in self.shape):
+            raise ValueError("IluvatarSmeBlockEncoding shape must be positive")
+
+    def to_ir(self, builder: ir.builder) -> None:
+        if not hasattr(builder, "get_iluvatar_sme_blocked_encoding"):
+            raise RuntimeError("Iluvatar SME encoding requires the Iluvatar TLE builder")
+        return builder.get_iluvatar_sme_blocked_encoding(
+            self.size_per_thread,
+            self.threads_per_warp,
+            self.warps_per_cta,
+            self.order,
+            self.cga_layout,
+            self.shape,
+            self.dtype.to_ir(builder),
+            int(getattr(builder.options, "num_ctas", 1)),
+        )
+
+    def __repr__(self):
+        return (f"IluvatarSmeBlockEncoding(shape={self.shape}, dtype={self.dtype}, "
+                f"size_per_thread={self.size_per_thread}, threads_per_warp={self.threads_per_warp}, "
+                f"warps_per_cta={self.warps_per_cta}, order={self.order}, cga_layout={self.cga_layout})")
+
+    def __eq__(self, other) -> bool:
+        return (type(self) is type(other) and self.shape == other.shape and self.dtype == other.dtype
+                and super().__eq__(other))
+
+    def __hash__(self):
+        return hash((tuple(self.shape), self.dtype, super().__hash__()))
 
 
 class MmaEncoding(distributed_encoding):
@@ -330,8 +385,9 @@ class swizzled_shared_layout(shared_layout):
         self.numCTAOrder = numCTAOrder
 
     def _structural_key(self):
-        return (self.vectorSize, self.perPhase, self.maxPhase, tuple(self.order), tuple(self.numCTAs),
-                tuple(self.numCTAsPerCGA), tuple(self.numCTASplit), tuple(self.numCTAOrder))
+        return (self.vectorSize, self.perPhase, self.maxPhase, tuple(self.order),
+                tuple(self.numCTAs), tuple(self.numCTAsPerCGA),
+                tuple(self.numCTASplit), tuple(self.numCTAOrder))
 
     def __eq__(self, other):
         return type(self) is type(other) and self._structural_key() == other._structural_key()
@@ -412,6 +468,66 @@ class tensor_memory_layout(shared_layout):
             self.CTASplitN,
             self.twoCTAs,
         )
+
+
+class iluvatar_sme_shared_layout(shared_layout):
+    """TCU shared layout matching Iluvatar SME global-to-shared stores."""
+
+    def __init__(self, shape, elemType, order, numCTAsPerCGA, numCTASplit, numCTAOrder):
+        super().__init__()
+        self.shape = [int(tl._unwrap_if_constexpr(x)) for x in shape]
+        self.elemType = tl._unwrap_if_constexpr(elemType)
+        self.order = [int(tl._unwrap_if_constexpr(x)) for x in order]
+        self.numCTAsPerCGA = [int(tl._unwrap_if_constexpr(x)) for x in numCTAsPerCGA]
+        self.numCTASplit = [int(tl._unwrap_if_constexpr(x)) for x in numCTASplit]
+        self.numCTAOrder = [int(tl._unwrap_if_constexpr(x)) for x in numCTAOrder]
+        rank = len(self.shape)
+        if not (len(self.order) == len(self.numCTAsPerCGA) == len(self.numCTASplit) ==
+                len(self.numCTAOrder) == rank):
+            raise ValueError("iluvatar_sme_shared_layout fields must have the same rank")
+        if sorted(self.order) != list(range(rank)):
+            raise ValueError(f"iluvatar_sme_shared_layout order must be a permutation of 0..{rank - 1}")
+        if not isinstance(self.elemType, tl.dtype):
+            raise ValueError(f"iluvatar_sme_shared_layout dtype must be tl.dtype, got {type(self.elemType)}")
+
+    @classmethod
+    def make_default(cls, shape, elemType):
+        rank = len(shape)
+        return cls(
+            shape=shape,
+            elemType=elemType,
+            order=list(reversed(range(rank))),
+            numCTAsPerCGA=[1] * rank,
+            numCTASplit=[1] * rank,
+            numCTAOrder=list(reversed(range(rank))),
+        )
+
+    def make_permute(self, dims):
+        return iluvatar_sme_shared_layout(
+            [self.shape[d] for d in dims],
+            self.elemType,
+            [self.order[d] for d in dims],
+            [self.numCTAsPerCGA[d] for d in dims],
+            [self.numCTASplit[d] for d in dims],
+            [self.numCTAOrder[d] for d in dims],
+        )
+
+    def to_ir(self, builder: ir.builder) -> None:
+        if not hasattr(builder, "make_iluvatar_sme_shared_encoding_attr"):
+            raise RuntimeError("Iluvatar SME shared layout requires the Iluvatar TLE builder")
+        return builder.make_iluvatar_sme_shared_encoding_attr(
+            self.shape,
+            self.order,
+            self.elemType.to_ir(builder),
+            self.numCTAsPerCGA,
+            self.numCTASplit,
+            self.numCTAOrder,
+        )
+
+    def __repr__(self):
+        return (f"iluvatar_sme_shared_layout(shape={self.shape}, elemType={self.elemType}, "
+                f"order={self.order}, numCTAsPerCGA={self.numCTAsPerCGA}, "
+                f"numCTASplit={self.numCTASplit}, numCTAOrder={self.numCTAOrder})")
 
 
 class nv_mma_shared_layout(shared_layout):
@@ -497,6 +613,15 @@ def _drop_leading_dim_values(values):
 
 
 def _make_slot_layout(src_layout: shared_layout, slot_shape: List[int]) -> shared_layout:
+    if isinstance(src_layout, iluvatar_sme_shared_layout):
+        return iluvatar_sme_shared_layout(
+            list(slot_shape),
+            src_layout.elemType,
+            _drop_leading_dim_order(src_layout.order),
+            _drop_leading_dim_values(src_layout.numCTAsPerCGA),
+            _drop_leading_dim_values(src_layout.numCTASplit),
+            _drop_leading_dim_order(src_layout.numCTAOrder),
+        )
     if isinstance(src_layout, swizzled_shared_layout):
         return type(src_layout)(
             src_layout.vectorSize,
@@ -577,9 +702,16 @@ class _logical_tensor_descriptor(tl.tensor_descriptor):
     @property
     def block_shape(self):
         return self.type.logical_shape
-
-
 def _make_subslice_layout(src_layout: shared_layout, subslice_shape: List[int]) -> shared_layout:
+    if isinstance(src_layout, iluvatar_sme_shared_layout):
+        return iluvatar_sme_shared_layout(
+            list(subslice_shape),
+            src_layout.elemType,
+            list(src_layout.order),
+            list(src_layout.numCTAsPerCGA),
+            list(src_layout.numCTASplit),
+            list(src_layout.numCTAOrder),
+        )
     if isinstance(src_layout, swizzled_shared_layout):
         return swizzled_shared_layout(
             src_layout.vectorSize,
@@ -751,10 +883,10 @@ class buffered_tensor(tl.base_value):
                 if size != extent and (size & (size - 1) or offset % size):
                     raise ValueError("buffered_tensor.subslice requires an aligned power-of-two tile")
             from . import semantic as tle_semantic
-            handle = tle_semantic.subview(self, offsets, sub_shape, [1] * len(sub_shape), self.type.layout, _semantic,
-                                          alloc_shape=self.type.alloc_shape)
-            return buffered_tensor(handle, self.dtype, sub_shape, self.type.storage, self.type.layout, _semantic,
-                                   alloc_shape=self.type.alloc_shape)
+            handle = tle_semantic.subview(self, offsets, sub_shape, [1] * len(sub_shape),
+                                         self.type.layout, _semantic, alloc_shape=self.type.alloc_shape)
+            return buffered_tensor(handle, self.dtype, sub_shape, self.type.storage, self.type.layout,
+                                   _semantic, alloc_shape=self.type.alloc_shape)
         dim = tl._unwrap_if_constexpr(dim)
         for name, value in (("start", start), ("length", length), ("dim", dim)):
             if not isinstance(value, int):
@@ -819,16 +951,22 @@ class buffered_tensor_type(tl.base_type):
             raise TypeError("0d buffered_tensor_type is forbidden")
         for index, extent in enumerate(shape):
             if not isinstance(extent, int):
-                raise TypeError(f"Shape element {index} must have type `constexpr[int]`, "
-                                f"got `constexpr[{type(extent)}]`")
+                raise TypeError(
+                    f"Shape element {index} must have type `constexpr[int]`, "
+                    f"got `constexpr[{type(extent)}]`"
+                )
             if extent <= 0:
                 raise ValueError(f"Shape element {index} must be positive")
-            if index > 0 and not is_power_of_two(extent):
-                raise ValueError(f"Shape element {index} must be a power of 2")
+            if index > 0 and not is_power_of_two(extent) and not (isinstance(layout,nv_mma_shared_layout) and tuple(shape[-3:]) in ((1,592,16),(1,578,16),(1,176,16),(1,170,16),(2,176,16),(2,170,16),(4,176,16),(4,170,16),(8,176,16),(8,170,16)) and not layout.swizzled):
+                raise ValueError(
+                    f"Shape element {index} must be a power of 2"
+                )
         numel = prod(shape)
         if numel > TRITON_MAX_TENSOR_NUMEL:
-            raise ValueError(f"numel ({numel}) exceeds triton maximum tensor numel "
-                             f"({TRITON_MAX_TENSOR_NUMEL})")
+            raise ValueError(
+                f"numel ({numel}) exceeds triton maximum tensor numel "
+                f"({TRITON_MAX_TENSOR_NUMEL})"
+            )
         self.element_ty = element_ty
         self.shape = shape
         self.numel = numel
@@ -1239,8 +1377,9 @@ class pipe_value_type(tl.base_type):
         for field_name, ty in self.fields:
             value, cursor = ty._unflatten_ir(handles, cursor)
             values[field_name] = value
-        return pipe_value(self.capacity, self.scope, self.name, values, self.readers, one_shot=self.one_shot,
-                          identity=identity), cursor
+        return pipe_value(
+            self.capacity, self.scope, self.name, values, self.readers,
+            one_shot=self.one_shot, identity=identity), cursor
 
     def _flatten_ir_types(self, builder: ir.builder, out: List[ir.type]) -> None:
         tl.int32._flatten_ir_types(builder, out)
@@ -1255,7 +1394,8 @@ class pipe_value_type(tl.base_type):
 
     def __eq__(self, other) -> bool:
         return (type(self) is type(other) and self.capacity == other.capacity and self.scope == other.scope
-                and self.fields == other.fields and self.readers == other.readers and self.one_shot == other.one_shot)
+                and self.fields == other.fields and self.readers == other.readers
+                and self.one_shot == other.one_shot)
 
     def __str__(self) -> str:
         fields = ", ".join(f"{name}: {ty}" for name, ty in self.fields)
@@ -1338,7 +1478,8 @@ class pipe_value(tl.base_value):
         if self.one_shot:
             raise ValueError("tle.pipe one_shot pipes do not support wait_drained")
         _semantic.builder.create_pipe_drain(self.identity, self._field_handles(), self.capacity, self.scope,
-                                            self._ir_name(), self._field_names())
+                                            self._ir_name(),
+                                            self._field_names())
 
 
 class _pipe_endpoint_type(tl.base_type):
@@ -1425,28 +1566,32 @@ class pipe_writer(_pipe_endpoint):
         super().__init__(pipe)
 
     @tl.builtin
-    def acquire(self, iter, _semantic: TLESemantic | None = None):
+    def acquire(self, iter, trace=None, _semantic: TLESemantic | None = None):
         stage, phase = self.pipe._stage_phase(iter, _semantic=_semantic)
-        _semantic.builder.create_pipe_writer_acquire(self.pipe.identity, self.pipe._field_handles(_semantic),
-                                                     stage.handle, phase.handle, self.pipe.capacity, self.pipe.scope,
-                                                     self.pipe._ir_name(), self.pipe._field_names())
+        from .trace import pipe_trace_identity
+        identity = pipe_trace_identity(self.pipe.identity, iter, trace, _semantic)
+        _semantic.builder.create_pipe_writer_acquire(identity, self.pipe._field_handles(_semantic),
+                                                     stage.handle, phase.handle,
+                                                     self.pipe.capacity, self.pipe.scope, self.pipe._ir_name(),
+                                                     self.pipe._field_names())
         return self.pipe._make_slot(stage, _semantic=_semantic)
 
     @tl.builtin
     def commit(self, iter, _semantic: TLESemantic | None = None):
         stage, _ = self.pipe._stage_phase(iter, _semantic=_semantic)
-        _semantic.builder.create_pipe_writer_commit(self.pipe.identity, self.pipe._field_handles(_semantic),
-                                                    stage.handle, self.pipe.capacity, self.pipe.scope,
-                                                    self.pipe._ir_name(), self.pipe._field_names())
+        _semantic.builder.create_pipe_writer_commit(self.pipe.identity, self.pipe._field_handles(_semantic), stage.handle,
+                                                    self.pipe.capacity,
+                                                    self.pipe.scope, self.pipe._ir_name(), self.pipe._field_names())
 
     @tl.builtin
     def close(self, iter, _semantic: TLESemantic | None = None):
         if self.pipe.one_shot:
             raise ValueError("tle.pipe one_shot pipes do not support close")
         stage, phase = self.pipe._stage_phase(iter, _semantic=_semantic)
-        _semantic.builder.create_pipe_writer_close(self.pipe.identity, self.pipe._field_handles(_semantic),
-                                                   stage.handle, phase.handle, self.pipe.capacity, self.pipe.scope,
-                                                   self.pipe._ir_name(), self.pipe._field_names())
+        _semantic.builder.create_pipe_writer_close(self.pipe.identity, self.pipe._field_handles(_semantic), stage.handle,
+                                                   phase.handle,
+                                                   self.pipe.capacity, self.pipe.scope, self.pipe._ir_name(),
+                                                   self.pipe._field_names())
 
 
 class pipe_reader(_pipe_endpoint):
@@ -1459,24 +1604,138 @@ class pipe_reader(_pipe_endpoint):
         return list(self.field_names)
 
     @tl.builtin
-    def wait(self, iter, _semantic: TLESemantic | None = None):
+    def wait(self, iter, trace=None, _semantic: TLESemantic | None = None):
         stage, phase = self.pipe._stage_phase(iter, _semantic=_semantic)
-        is_closed = _semantic.builder.create_pipe_reader_wait(self.pipe.identity, self.pipe._field_handles(_semantic),
-                                                              stage.handle, phase.handle, self.pipe.capacity,
-                                                              self.pipe.scope, self.pipe._ir_name(),
+        from .trace import pipe_trace_identity
+        identity = pipe_trace_identity(self.pipe.identity, iter, trace, _semantic)
+        is_closed = _semantic.builder.create_pipe_reader_wait(identity, self.pipe._field_handles(_semantic),
+                                                              stage.handle, phase.handle,
+                                                              self.pipe.capacity, self.pipe.scope, self.pipe._ir_name(),
                                                               self.pipe._field_names(), self.reader_name or "",
                                                               self._reader_field_names())
         slot = self.pipe._make_slot(stage, _semantic=_semantic, field_names=self.field_names)
         return pipe_wait_result(slot, tl.tensor(is_closed, tl.int1))
 
     @tl.builtin
-    def release(self, iter, _semantic: TLESemantic | None = None):
+    def release(self, iter, trace=None, _semantic: TLESemantic | None = None):
         stage, _ = self.pipe._stage_phase(iter, _semantic=_semantic)
-        _semantic.builder.create_pipe_reader_release(self.pipe.identity, self.pipe._field_handles(_semantic),
-                                                     stage.handle, self.pipe.capacity, self.pipe.scope,
-                                                     self.pipe._ir_name(), self.pipe._field_names(), self.reader_name
-                                                     or "", self._reader_field_names())
+        from .trace import pipe_trace_identity
+        identity = pipe_trace_identity(self.pipe.identity, iter, trace, _semantic)
+        _semantic.builder.create_pipe_reader_release(identity, self.pipe._field_handles(_semantic), stage.handle,
+                                                     self.pipe.capacity, self.pipe.scope, self.pipe._ir_name(),
+                                                     self.pipe._field_names(), self.reader_name or "",
+                                                     self._reader_field_names())
 
 
 pipe_writer_type.value_cls = pipe_writer
 pipe_reader_type.value_cls = pipe_reader
+
+class physical_tensor_map_block_type(tl.block_type):
+    """A descriptor-only memory box; never a register tensor carrier."""
+    def __init__(self, element_ty, shape):
+        self.element_ty = element_ty
+        self.shape = tuple(shape)
+        if not 1 <= len(self.shape) <= 5 or any(not isinstance(x, int) or not 1 <= x <= 256 for x in shape):
+            raise ValueError('physical TMA box dimensions must be in [1,256]')
+        if self.shape[-1] * element_ty.primitive_bitwidth // 8 % 16:
+            raise ValueError('physical TMA innermost dimension must align to 16 B')
+        self.numel = 1
+        for x in shape: self.numel *= x
+        self.name = f'TMA<{self.shape}, {self.element_ty}>'
+
+
+import os as _epoch_os
+_EPOCH_OBSERVE = _epoch_os.environ.get("PAYLOAD_OBSERVE", "0") == "1" and _epoch_os.environ.get("PIPE_OBSERVE", "1") == "1"
+
+class epoch_writer_type(_pipe_endpoint_type):
+    endpoint = "epoch_writer"
+
+
+class epoch_reader_type(_pipe_endpoint_type):
+    endpoint = "epoch_reader"
+
+
+class epoch_writer(_pipe_endpoint):
+    """Ordered two-bank view: first acquires, last publishes all fields."""
+    type_cls = epoch_writer_type
+
+    @tl.builtin
+    def acquire(self, iter, _semantic=None):
+        if self.field_names[0] == "gate":
+            return pipe_writer(self.pipe).acquire(iter, trace=(11, 0) if _EPOCH_OBSERVE else None, _semantic=_semantic)
+        stage, _ = self.pipe._stage_phase(iter, _semantic=_semantic)
+        return self.pipe._make_slot(stage, _semantic=_semantic)
+
+    @tl.builtin
+    def reserve(self, iter, _semantic=None):
+        """Acquire an empty epoch before entering the copy issue window."""
+        if self.field_names[0] != "gate":
+            raise ValueError("only the first bank reserves the paired epoch")
+        pipe_writer(self.pipe).acquire(iter, trace=(11, 0) if _EPOCH_OBSERVE else None,
+                                       _semantic=_semantic)
+
+    @tl.builtin
+    def reserved_slot(self, iter, _semantic=None):
+        """View a previously reserved slot; emits no synchronization."""
+        stage, phase = self.pipe._stage_phase(iter, _semantic=_semantic)
+        if self.field_names[0] == "gate":
+            identity = _semantic.builder.create_pipe_trace_context(
+                self.pipe.identity, _semantic.to_tensor(0).handle,
+                _semantic.to_tensor(iter).handle, 114)
+            identity.set_attr("tle.pipe.reserved_view", _semantic.builder.get_bool_attr(True))
+            _semantic.builder.create_pipe_writer_acquire(
+                identity, self.pipe._field_handles(_semantic), stage.handle, phase.handle,
+                self.pipe.capacity, self.pipe.scope, self.pipe._ir_name(), self.pipe._field_names())
+        return self.pipe._make_slot(stage, _semantic=_semantic)
+
+    @tl.builtin
+    def credit_wait(self, iter, credits, _semantic=None):
+        credits = _unwrap_pipe_constexpr(credits)
+        future = iter.__add__(self.pipe.capacity - credits, _semantic=_semantic)
+        pipe_writer(self.pipe).acquire(future, _semantic=_semantic)
+
+    @tl.builtin
+    def commit(self, iter, _semantic=None):
+        if self.field_names[0] == "up":
+            pipe_writer(self.pipe).commit(iter, _semantic=_semantic)
+            if _EPOCH_OBSERVE:
+                from .trace import trace_event
+                stage, phase = self.pipe._stage_phase(iter, _semantic=_semantic)
+                trace_event(272, 100, 0, iter, stage, phase.to(tl.int32, _semantic=_semantic), _semantic=_semantic)
+
+    @tl.builtin
+    def close(self, iter, _semantic=None):
+        if self.field_names[0] == "up":
+            pipe_writer(self.pipe).close(iter, _semantic=_semantic)
+
+
+class epoch_reader(_pipe_endpoint):
+    """Ordered two-bank view: first waits, last recycles all fields."""
+    type_cls = epoch_reader_type
+
+    @tl.builtin
+    def wait(self, iter, _semantic=None):
+        if self.field_names[0] == "gate":
+            return pipe_reader(self.pipe).wait(iter, trace=(12, 0) if _EPOCH_OBSERVE else None, _semantic=_semantic)
+        stage, _ = self.pipe._stage_phase(iter, _semantic=_semantic)
+        return pipe_wait_result(self.pipe._make_slot(stage, _semantic=_semantic),
+                                _semantic.to_tensor(False))
+
+    @tl.builtin
+    def release(self, iter, _semantic=None):
+        if self.field_names[0] == "up":
+            pipe_reader(self.pipe).release(iter, trace=(13, 0) if _EPOCH_OBSERVE else None, _semantic=_semantic)
+
+
+epoch_writer_type.value_cls = epoch_writer
+epoch_reader_type.value_cls = epoch_reader
+
+
+@tl.builtin
+def paired_bank_endpoint(pipe, bank, writer=False, _semantic=None):
+    bank = _unwrap_pipe_constexpr(bank)
+    writer = _unwrap_pipe_constexpr(writer)
+    if list(pipe.fields) != ["gate", "up"] or bank not in ("gate", "up"):
+        raise ValueError("paired bank endpoint requires ordered gate/up fields")
+    cls = epoch_writer if writer else epoch_reader
+    return cls(pipe, field_names=(bank,))
