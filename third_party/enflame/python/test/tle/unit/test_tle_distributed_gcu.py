@@ -630,7 +630,7 @@ def _remote_dot_masked_kernel(
     a_cols_full = tl.broadcast_to(tl.arange(0, BK)[None, :], (BM, BK))
     a_rows = tl.broadcast_to(tl.arange(0, BM)[:, None], (BM, DOT_K))
     a_buf = tle.gpu.alloc([A_SLOTS, BM, BK], dtype=tl.float16, layout=None, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False, sharding=tle.sharding(mesh))
+                          nv_mma_shared_layout=False)
 
     acc = tl.zeros((BM, BN), dtype=tl.float32)
     shard_id = tl.load(shard_id_ptr + pid)
@@ -728,7 +728,7 @@ def _remote_dot_prefetch_kernel(
     a_cols_full = tl.broadcast_to(tl.arange(0, BK)[None, :], (BM, BK))
     a_rows = tl.broadcast_to(tl.arange(0, BM)[:, None], (BM, DOT_K))
     a_buf = tle.gpu.alloc([A_SLOTS, BM, BK], dtype=tl.float16, layout=None, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False, sharding=tle.sharding(mesh))
+                          nv_mma_shared_layout=False)
 
     acc = tl.zeros((BM, BN), dtype=tl.float32)
     shard_id = tl.load(shard_id_ptr + pid)
@@ -814,9 +814,9 @@ def _remote_dot_gcu_share_dsm_kernel_prefetch(
     b_cols_full = tl.broadcast_to(tl.arange(0, BLOCK_SIZE_N)[None, :], (BLOCK_SIZE_K, BLOCK_SIZE_N))
 
     a_buf = tle.gpu.alloc([A_SLOTS, BLOCK_SIZE_M, BLOCK_SIZE_K], dtype=tl.float16, layout=None, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False, sharding=tle.sharding(mesh, split=(("cluster_y", ), [])))
+                          nv_mma_shared_layout=False)
     b_buf = tle.gpu.alloc([B_SLOTS, BLOCK_SIZE_K, BLOCK_SIZE_N], dtype=tl.float16, layout=None, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False, sharding=tle.sharding(mesh, split=(("cluster_x", ), [])))
+                          nv_mma_shared_layout=False)
 
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
@@ -933,9 +933,9 @@ def _remote_dot_gcu_share_dsm_kernel(
     b_cols = tl.broadcast_to(tl.arange(0, BLOCK_SIZE_N)[None, :], (BLOCK_SIZE_K, BLOCK_SIZE_N))
 
     a_buf = tle.gpu.alloc([BLOCK_SIZE_M, BLOCK_SIZE_K], dtype=tl.float16, layout=None, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False, sharding=tle.sharding(mesh, split=(("cluster_y", ), [])))
+                          nv_mma_shared_layout=False)
     b_buf = tle.gpu.alloc([BLOCK_SIZE_K, BLOCK_SIZE_N], dtype=tl.float16, layout=None, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False, sharding=tle.sharding(mesh, split=(("cluster_x", ), [])))
+                          nv_mma_shared_layout=False)
 
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
@@ -947,8 +947,8 @@ def _remote_dot_gcu_share_dsm_kernel(
         #   CLUSTER_M <= hw_linear < CLUSTER_M + CLUSTER_N → load B col[hw_linear - CLUSTER_M]
         #   otherwise → idle
         #
-        # A slot = hw_linear / CLUSTER_N (hw-y coordinate, sharding split cluster_y)
-        # B slot = hw_linear % CLUSTER_N (hw-x coordinate, sharding split cluster_x)
+        # A slot = hw_linear / CLUSTER_N (hw-y coordinate, cluster y axis)
+        # B slot = hw_linear % CLUSTER_N (hw-x coordinate, cluster x axis)
         if hw_linear < CLUSTER_M:
             # Load A row[a_row]. Build global M offset for the target row.
             a_row = hw_linear  # target hw-y = a_row
