@@ -6,10 +6,18 @@ import triton
 import triton.experimental.tle.language as tle
 import triton.language as tl
 from triton._C.libtriton import ir
+from triton.backends import backends
 from triton.backends.compiler import GPUTarget
 from triton.compiler.compiler import ASTSource, make_backend
 from triton.compiler.errors import CompilationError
 from triton.runtime import DistributedRtContext
+
+pytestmark = pytest.mark.skipif("nvidia" not in backends, reason="requires the NVIDIA compiler")
+
+
+@pytest.fixture(params=(80, 90, 100), ids=lambda arch: f"sm{arch}")
+def target(request):
+    return GPUTarget("cuda", request.param, 32)
 
 
 @triton.jit
@@ -41,8 +49,7 @@ def _remote_access(buffer, ctx: tl.constexpr, SPACE: tl.constexpr, MODE: tl.cons
     tl.store(buffer, value + 1)
 
 
-def _compile(kernel, signature, *, emit_llir=False, **constants):
-    target = GPUTarget("cuda", 90, 32)
+def _compile(kernel, signature, *, target, emit_llir=False, **constants):
     backend = make_backend(target)
     options = backend.parse_options({})
     context = ir.context()
@@ -71,15 +78,15 @@ def _compile(kernel, signature, *, emit_llir=False, **constants):
     ("node", "transfer", 1, "acq_rel", 3),
 ])
 @pytest.mark.parametrize("is_put", [True, False], ids=["put", "get"])
-def test_transfer_fusion(space, mode, context_id, order, order_value, is_put, monkeypatch):
+def test_transfer_fusion(target, space, mode, context_id, order, order_value, is_put, monkeypatch):
     from triton.backends.nvidia.distributed import flagcx_rt_conf
 
     # Inspect the call before the FlagCX bitcode can be linked and inlined.
     monkeypatch.setattr(flagcx_rt_conf, "is_available", False)
     asm, metadata = _compile(
         _transfer, {"buffer": "*fp32", "peer": "i32", "src_offset": "i64", "dst_offset": "i64", "valid_n": "i32"},
-        emit_llir=True, SPACE=space, MODE=mode, IS_PUT=is_put, CONTEXT_ID=context_id, BLOCK_SIZE=16, STRIDE=1,
-        ORDER=order)
+        target=target, emit_llir=True, SPACE=space, MODE=mode, IS_PUT=is_put, CONTEXT_ID=context_id, BLOCK_SIZE=16,
+        STRIDE=1, ORDER=order)
 
     ttgir = asm["ttgir"]
     direction = "put" if is_put else "get"
@@ -94,8 +101,8 @@ def test_transfer_fusion(space, mode, context_id, order, order_value, is_put, mo
     assert re.search(rf"\bcall void @flagcxDev{direction.title()}\([^\n]*, i32 {order_value}\)", asm["llir"])
 
 
-def test_default_device_mode_keeps_pointer_access():
-    asm, metadata = _compile(_remote_access, {"buffer": "*fp32"}, SPACE="device", MODE=None, OFFSET=2)
+def test_default_device_mode_keeps_pointer_access(target):
+    asm, metadata = _compile(_remote_access, {"buffer": "*fp32"}, target=target, SPACE="device", MODE=None, OFFSET=2)
     ttgir = asm["ttgir"]
     assert 'space = "device"' in ttgir
     assert "tt.load" in ttgir
@@ -110,22 +117,22 @@ def test_default_device_mode_keeps_pointer_access():
     ("device", None, 2, "release", r"does not accept transfer-only argument\(s\): order"),
     ("node", None, None, "invalid", "order must be"),
 ])
-def test_invalid_remote_mode_arguments(space, mode, offset, order, error):
+def test_invalid_remote_mode_arguments(target, space, mode, offset, order, error):
     with pytest.raises(CompilationError, match=error):
-        _compile(_remote_access, {"buffer": "*fp32"}, SPACE=space, MODE=mode, OFFSET=offset, ORDER=order)
+        _compile(_remote_access, {"buffer": "*fp32"}, target=target, SPACE=space, MODE=mode, OFFSET=offset, ORDER=order)
 
 
-def test_device_transfer_requires_a_paired_copy(capfd):
+def test_device_transfer_requires_a_paired_copy(target, capfd):
     with pytest.raises(RuntimeError, match="PassManager::run failed"):
-        _compile(_remote_access, {"buffer": "*fp32"}, SPACE="device", MODE="transfer", OFFSET=None)
+        _compile(_remote_access, {"buffer": "*fp32"}, target=target, SPACE="device", MODE="transfer", OFFSET=None)
     assert "could not fuse device remote pointer" in capfd.readouterr().err
 
 
-def test_device_transfer_rejects_strided_copy(capfd):
+def test_device_transfer_rejects_strided_copy(target, capfd):
     with pytest.raises(RuntimeError, match="PassManager::run failed"):
         _compile(_transfer,
                  {"buffer": "*fp32", "peer": "i32", "src_offset": "i64", "dst_offset": "i64", "valid_n": "i32"},
-                 SPACE="device", MODE="transfer", IS_PUT=True, CONTEXT_ID=None, BLOCK_SIZE=16, STRIDE=2)
+                 target=target, SPACE="device", MODE="transfer", IS_PUT=True, CONTEXT_ID=None, BLOCK_SIZE=16, STRIDE=2)
     assert "must use a scalar offset plus a contiguous" in capfd.readouterr().err
 
 
