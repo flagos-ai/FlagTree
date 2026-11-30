@@ -1,4 +1,5 @@
 #include "mlir/Transforms/Passes.h"
+#include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
 #include "mlir/Conversion/Passes.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
@@ -9,9 +10,6 @@
 #include "triton/Conversion/TritonToTritonGPU/Passes.h"
 #include "triton/Dialect/Gluon/Transforms/Passes.h"
 #include "triton/Dialect/Triton/Transforms/Passes.h"
-#ifdef __FLAGTREE_COMMON_IR__
-#include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
-#endif
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonInstrument/Transforms/Passes.h"
 #include "triton/Target/LLVMIR/Passes.h"
@@ -59,10 +57,8 @@ void init_triton_passes_ttir(py::module &&m) {
 }
 
 void init_triton_passes_tile(py::module &&m) {
-#ifdef __FLAGTREE_COMMON_IR__
   using namespace mlir::triton::tile;
   ADD_PASS_WRAPPER_0("add_lower_structs", createTileLowerStructs);
-#endif
 }
 
 void init_triton_passes_ttgpuir(py::module &&m) {

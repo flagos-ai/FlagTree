@@ -27,10 +27,20 @@ macro(flagtree_configure_options)
     set(FLAGTREE_DEFAULT_OPTION OFF)
   endif()
 
-  # CommonIR supplies the `tile` dialect, which owns the custom struct/array
-  # types and their address operations, so every backend builds it.
-  set(FLAGTREE_COMMON_IR_ENABLED ON)
-  add_compile_definitions(__FLAGTREE_COMMON_IR__)
+  # CommonIR is an explicit opt-in for the default NVIDIA backend. Keep the
+  # build contract as a C/C++ macro without introducing a CMake cache option.
+  set(FLAGTREE_COMMON_IR_ENABLED "$ENV{FLAGTREE_COMMON_IR}")
+  if(FLAGTREE_COMMON_IR_ENABLED)
+    if(FLAGTREE_BACKEND)
+      message(FATAL_ERROR "FLAGTREE_COMMON_IR requires the default NVIDIA backend")
+    endif()
+    add_compile_definitions(__FLAGTREE_COMMON_IR__)
+  endif()
+
+  # Ascend always requires CommonIR, without a C/C++ feature gate.
+  if(FLAGTREE_BACKEND STREQUAL "ascend")
+    set(FLAGTREE_COMMON_IR_ENABLED ON)
+  endif()
 
   set(FLAGCX_ENABLED OFF)
   set(FLAGCX_SUPPORT_BACKENDS nvidia iluvatar hcu)

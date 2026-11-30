@@ -28,10 +28,8 @@
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "mlir/Transforms/LocationSnapshot.h"
 
-#include "triton/Conversion/TritonGPUToLLVM/Utility.h"
-#ifdef __FLAGTREE_COMMON_IR__
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
-#endif
+#include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Gluon/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
@@ -67,9 +65,7 @@ using namespace triton;
 namespace tt = triton;
 namespace ttg = triton::gpu;
 namespace ttng = triton::nvidia_gpu;
-#ifdef __FLAGTREE_COMMON_IR__
 namespace tile = ::mlir::triton::tile;
-#endif
 
 llvm::raw_fd_ostream &mlir_dumps() {
   std::error_code EC;
@@ -391,10 +387,7 @@ PLUGIN_EXPORT void init_triton_ir(py::module &&m) {
                     math::MathDialect, arith::ArithDialect, scf::SCFDialect,
                     ::mlir::gpu::GPUDialect, cf::ControlFlowDialect,
                     LLVM::LLVMDialect, mlir::ub::UBDialect,
-#ifdef __FLAGTREE_COMMON_IR__
-                    tile::CommonIRDialect,
-#endif
-                    mlir::triton::gluon::GluonDialect>();
+                    tile::CommonIRDialect, mlir::triton::gluon::GluonDialect>();
     mlir::LLVM::registerInlinerInterface(registry);
     registerBuiltinDialectTranslation(registry);
     registerLLVMDialectTranslation(registry);
@@ -1047,7 +1040,6 @@ PLUGIN_EXPORT void init_triton_ir(py::module &&m) {
              return PointerType::get(type, addrSpace);
            })
       // keep-in-sync: python/src/ir.cc
-#ifdef __FLAGTREE_COMMON_IR__
       .def("get_array_ty",
            [](TritonOpBuilder &self, Type &elementType, int64_t count) -> Type {
              return tile::ArrayType::get(self.getContext(), elementType, count);
@@ -1064,7 +1056,6 @@ PLUGIN_EXPORT void init_triton_ir(py::module &&m) {
              return tile::StructType::get(ctx, names, fieldTypes, fieldOffsets,
                                           size, align);
            })
-#endif
       .def("get_block_ty",
            [](TritonOpBuilder &self, Type &elementType,
               std::vector<int64_t> &shape) -> Type {
@@ -1388,7 +1379,6 @@ PLUGIN_EXPORT void init_triton_ir(py::module &&m) {
              return self.create<AddPtrOp>(ptr.getType(), ptr, offset);
            })
       // keep-in-sync: python/src/ir.cc
-#ifdef __FLAGTREE_COMMON_IR__
       .def("create_struct_gep",
            [](TritonOpBuilder &self, Value &ptr,
               const std::string &field) -> Value {
@@ -1409,7 +1399,6 @@ PLUGIN_EXPORT void init_triton_ir(py::module &&m) {
                                            ptrTy.getAddressSpace());
              return self.create<tile::ArrayGepOp>(resTy, ptr, index);
            })
-#endif
       // Comparison (int)
       .def("create_icmpSLE",
            [](TritonOpBuilder &self, Value &lhs, Value &rhs) -> Value {

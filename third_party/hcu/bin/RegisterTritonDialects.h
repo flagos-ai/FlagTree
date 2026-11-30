@@ -21,10 +21,8 @@
 #include "tle/dialect/include/IR/Dialect.h" // flagtree tle raw
 #include "tle/dialect/include/Transforms/Passes.h"
 #endif
-#ifdef __FLAGTREE_COMMON_IR__
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
-#endif
 #include "triton/Dialect/Gluon/Transforms/Passes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -91,9 +89,7 @@ void registerTestScopeIdAllocationPass();
 inline void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::registerAllPasses();
   mlir::triton::registerTritonPasses();
-#ifdef __FLAGTREE_COMMON_IR__
   mlir::triton::tile::registerCommonIRTransformsPasses();
-#endif
   mlir::triton::gpu::registerTritonGPUPasses();
 #ifdef __NVIDIA__
   mlir::triton::nvidia_gpu::registerTritonNvidiaGPUPasses();
@@ -208,8 +204,5 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
 #ifdef __TLE__
       mlir::triton::tle::TleDialect, // flagtree tle raw
 #endif
-#ifdef __FLAGTREE_COMMON_IR__
-      mlir::triton::tile::CommonIRDialect,
-#endif
-      mlir::triton::gluon::GluonDialect>();
+      mlir::triton::tile::CommonIRDialect, mlir::triton::gluon::GluonDialect>();
 }
