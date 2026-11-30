@@ -4,8 +4,8 @@
 
 import pytest
 
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.runtime import load
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.runtime import load
 from .conftest import partial_sum_module
 
 

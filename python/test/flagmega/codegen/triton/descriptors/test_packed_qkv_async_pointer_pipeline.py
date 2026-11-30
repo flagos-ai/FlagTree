@@ -11,11 +11,11 @@ from triton.backends import backends
 from triton.backends.compiler import GPUTarget
 import triton.language as tl
 import triton.experimental.tle.language as tle
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.codegen.triton import describe_tir_package, render_tir_package
-from triton.flagmega.selection import override_plan
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.codegen.triton import describe_tir_package, render_tir_package
+from flagtree.flagmega.selection import override_plan
 
 
 def _qkv_pipeline_stages():

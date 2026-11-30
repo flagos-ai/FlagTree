@@ -12,10 +12,10 @@ where the recipe table is an order of magnitude larger than the main graph.
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.ir import verify as verify_impl
-from triton.flagmega.passes.constants import FreezeConstantIslandsPass
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.ir import verify as verify_impl
+from flagtree.flagmega.passes.constants import FreezeConstantIslandsPass
 
 
 def _frozen_module() -> fm.IRModule:
@@ -126,7 +126,7 @@ def test_recipe_caching_does_not_hide_a_broken_asset_binding():
 
 
 def test_context_independent_recipe_is_verified_once_across_stage_changes(monkeypatch):
-    from triton.flagmega.ir.ops.builtin.splat_const import SplatConst
+    from flagtree.flagmega.ir.ops.builtin.splat_const import SplatConst
 
     module = _frozen_module()
     counter = {"calls": 0}
@@ -153,7 +153,7 @@ def test_context_independent_recipe_is_verified_once_across_stage_changes(monkey
 
 
 def test_custom_recipe_verifier_retains_stage_context(monkeypatch):
-    from triton.flagmega.ir.ops.builtin.splat_const import SplatConst
+    from flagtree.flagmega.ir.ops.builtin.splat_const import SplatConst
 
     module = _frozen_module()
     original = SplatConst.verify
@@ -171,7 +171,7 @@ def test_custom_recipe_verifier_retains_stage_context(monkeypatch):
 
 
 def test_verifier_override_cannot_reuse_a_context_independent_recipe_proof(monkeypatch):
-    from triton.flagmega.ir.ops.builtin.splat_const import SplatConst
+    from flagtree.flagmega.ir.ops.builtin.splat_const import SplatConst
 
     module = _frozen_module()
 

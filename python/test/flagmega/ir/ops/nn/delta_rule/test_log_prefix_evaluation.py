@@ -5,7 +5,7 @@ import pytest
 import json
 from pathlib import Path
 
-from triton.flagmega.ir.ops.nn.delta_rule_log_prefix import DeltaRuleLogPrefix
+from flagtree.flagmega.ir.ops.nn.delta_rule_log_prefix import DeltaRuleLogPrefix
 from python.test.flagmega.ir.ops.primitive_helpers import evaluate
 
 

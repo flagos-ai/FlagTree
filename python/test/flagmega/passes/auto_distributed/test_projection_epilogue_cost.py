@@ -5,13 +5,13 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed import (
     DistributedCandidateProviderRegistry,
     build_search_graph,
     solve_search_graph,
 )
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 class ProjectionNorm(fm.Module):
@@ -84,7 +84,7 @@ def test_default_search_prices_the_realized_projection_epilogue():
 
 
 def test_joint_region_replaces_both_costs_in_solver_objective(monkeypatch, tmp_path):
-    from triton.flagmega.diagnostics import DumpFlags, DumpManager, DumpScope
+    from flagtree.flagmega.diagnostics import DumpFlags, DumpManager, DumpScope
 
     graph = projection_search()
     result = solve_search_graph(graph)

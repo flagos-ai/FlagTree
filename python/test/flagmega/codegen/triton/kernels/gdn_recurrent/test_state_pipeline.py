@@ -5,8 +5,8 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
 from python.test.flagmega.codegen.triton.kernels.gdn_recurrent.helpers import execute_recurrent
 from python.test.flagmega.gdn.recurrent_helpers import recurrent_case, recurrent_reference
 

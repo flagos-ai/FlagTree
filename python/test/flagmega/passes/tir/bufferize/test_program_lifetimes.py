@@ -7,9 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def repeated_private_frame_graph():
@@ -76,7 +76,7 @@ def test_unordered_programs_cannot_share_private_frames():
 
 
 def projection(parents):
-    from triton.flagmega.passes.tir.bufferize.program_lifetimes import program_use_ends
+    from flagtree.flagmega.passes.tir.bufferize.program_lifetimes import program_use_ends
 
     programs = tuple(
         dict(symbol=f"p{i}", calls=(f"call{i}", ), depends_on=tuple(f"p{p}"
@@ -134,8 +134,8 @@ def test_forty_five_layer_fork_join_scratch_stops_before_the_next_layer():
 
 @pytest.mark.parametrize("case", ["missing", "duplicate", "foreign", "reordered"])
 def test_incomplete_or_invalid_legalized_entry_partitions_are_rejected_before_allocation(case):
-    from triton.flagmega.errors import IRVerificationError
-    from triton.flagmega.passes.tir.bufferize.program_lifetimes import program_use_ends
+    from flagtree.flagmega.errors import IRVerificationError
+    from flagtree.flagmega.passes.tir.bufferize.program_lifetimes import program_use_ends
 
     programs = [dict(symbol="p0", calls=("a", ), depends_on=()), dict(symbol="p1", calls=("b", ), depends_on=("p0", ))]
     if case == "missing":
@@ -158,9 +158,9 @@ def test_device_private_frame_reuse_preserves_distinct_outputs_and_graph(tmp_pat
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
 
     module = compile_private_frames(ordered=ordered)
     runtime = load(write_artifact(module, tmp_path / "artifact", target="nvidia-sm90", emit_executable=True),

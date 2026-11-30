@@ -4,11 +4,11 @@
 import torch
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega import pattern_match as pm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.distributed.materialize_local_shards import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega import pattern_match as pm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.distributed.materialize_local_shards import (
     MaterializeLocalShards, )
 
 
@@ -154,7 +154,7 @@ def test_torch_and_numpy_materialization_agree_with_the_element_map(policies):
 
     from itertools import product
 
-    from triton.flagmega.ir.local_shard import local_shard_descriptor
+    from flagtree.flagmega.ir.local_shard import local_shard_descriptor
 
     placement = fm.Placement((2, 2), "yx", "bb")
     value_type = fm.DistributedType(fm.tensor_type("float32", (4, 8)), policies, placement)

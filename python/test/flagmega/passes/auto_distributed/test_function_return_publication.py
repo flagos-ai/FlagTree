@@ -3,13 +3,13 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed import (
     DistributedCandidateProviderRegistry,
     build_search_graph,
     solve_search_graph,
 )
-from triton.flagmega.passes.auto_distributed.realization import (
+from flagtree.flagmega.passes.auto_distributed.realization import (
     DistributedReshardRealization as Realization,
     DistributedReshardRealizationContext as Context,
     DistributedReshardSourceKind as Source,
@@ -17,7 +17,7 @@ from triton.flagmega.passes.auto_distributed.realization import (
     FttDistributedReshardRealizationPolicy,
     PyFttDistributedReshardRealizationPolicy,
 )
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def _types():

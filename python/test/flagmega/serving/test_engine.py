@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 import pytest
 
-from triton.flagmega.serving import TextGenerationEngine
+from flagtree.flagmega.serving import TextGenerationEngine
 
 
 def test_real_prefix_is_consumed_and_final_output_is_not_yet_cached(backend):

@@ -463,6 +463,12 @@ class CMakeClean(clean):
 class CMakeBuildPy(build_py):
 
     def run(self) -> None:
+        # A reused build directory can still contain the former package.
+        old_flagmega = Path(self.build_lib) / "triton" / "flagmega"
+        if old_flagmega.is_symlink():
+            old_flagmega.unlink()
+        elif old_flagmega.is_dir():
+            shutil.rmtree(old_flagmega)
         # FlagPrism: prepare the external component tree before compiling.
         FLAGPRISM_SETUP.prepare_build_tree(self.build_lib)
         self.run_command('build_ext')
@@ -905,7 +911,7 @@ def get_entry_points():
             "proton-viewer = triton.profiler.viewer:main",
             "proton = triton.profiler.proton:main",
         ]
-    entry_points.setdefault("console_scripts", []).append("flagmega = triton.flagmega.cli:main")
+    entry_points.setdefault("console_scripts", []).append("flagmega = flagtree.flagmega.cli:main")
     entry_points["triton.backends"] = [f"{b.name} = triton.backends.{b.name}" for b in backends]
     return entry_points
 
@@ -968,7 +974,7 @@ setup(
     ],
     packages=list(get_packages()),
     package_dir=dict(get_package_dirs()),
-    package_data={**helper.get_package_data(backends), "triton.flagmega": ["codegen/triton/**/*.jinja"]},  # flagtree
+    package_data={**helper.get_package_data(backends), "flagtree.flagmega": ["codegen/triton/**/*.jinja"]},  # flagtree
     exclude_package_data=helper.get_excluded_package_data(),  # flagtree
     entry_points=get_entry_points(),
     include_package_data=True,

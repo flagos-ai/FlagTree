@@ -1,9 +1,9 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.selection import TritonTirSelectionPolicy
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.selection import TritonTirSelectionPolicy
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def _block_fp8_module() -> fm.IRModule:

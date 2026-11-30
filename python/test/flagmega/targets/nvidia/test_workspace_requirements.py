@@ -1,9 +1,9 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 import pytest
-from triton.flagmega.targets.nvidia import attach_workspace_requirements
+from flagtree.flagmega.targets.nvidia import attach_workspace_requirements
 
 
 def _candidate(family: str, variant: str) -> fm.Candidate:

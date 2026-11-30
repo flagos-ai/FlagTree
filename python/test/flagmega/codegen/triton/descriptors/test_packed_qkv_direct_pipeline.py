@@ -7,10 +7,10 @@ from functools import lru_cache
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.microkernels.packed_qkv import _applicable
-from triton.flagmega.codegen.triton.tir_package import describe_tir_package
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.microkernels.packed_qkv import _applicable
+from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 from .conftest import _packed_qkv_mma_pipeline_module
 from .test_packed_qkv_mma_candidate import _context

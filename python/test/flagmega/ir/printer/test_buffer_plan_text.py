@@ -1,8 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
-from triton.flagmega.compiler import Compiler
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.printer import script_source
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.printer import script_source
 
 
 def _make_fp8_module():

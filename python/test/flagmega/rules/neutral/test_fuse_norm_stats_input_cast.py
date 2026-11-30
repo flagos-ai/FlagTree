@@ -3,10 +3,10 @@
 """Statistics consume rounded BF16 data and own exact FP32 widening."""
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import TorchEvaluator, DictWeightResolver
-from triton.flagmega.passes.rewriter import DataflowPass
-from triton.flagmega.rules.neutral.fuse_norm_stats_input_cast import fuse_norm_stats_input_cast_rule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import TorchEvaluator, DictWeightResolver
+from flagtree.flagmega.passes.rewriter import DataflowPass
+from flagtree.flagmega.rules.neutral.fuse_norm_stats_input_cast import fuse_norm_stats_input_cast_rule
 
 
 def module(*, packed=False, packet=False, order='unspecified', shared=False, source='bfloat16', nonfinal=False):

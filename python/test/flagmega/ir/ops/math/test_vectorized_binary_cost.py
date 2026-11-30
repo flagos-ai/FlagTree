@@ -3,7 +3,7 @@
 """Cost scalar counts are independent of packet width and logical ownership."""
 
 import pytest
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 
 
 def make(lanes, distributed=False, dynamic=False):

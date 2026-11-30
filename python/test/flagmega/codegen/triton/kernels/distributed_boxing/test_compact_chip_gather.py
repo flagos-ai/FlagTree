@@ -7,11 +7,11 @@ from math import prod
 from types import SimpleNamespace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import CodegenError
-from triton.flagmega.options import CompileOptions
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import CodegenError
+from flagtree.flagmega.options import CompileOptions
 
 from .test_local_narrowing import local_abi
 from .test_partial_reduce_local_abi import _prepare
@@ -124,11 +124,11 @@ def test_chip_gather_rejects_unproved_shared_component_table(cause):
 
 
 def test_compact_owner_reshard_compiles_with_chip_read_effect_and_publication(tmp_path):
-    from triton.flagmega.ir import verify_buffer_plan
+    from flagtree.flagmega.ir import verify_buffer_plan
 
     module = compile_graph()
     plan = verify_buffer_plan(module)
-    from triton.flagmega.passes.tir.bufferize.synchronization import (
+    from flagtree.flagmega.passes.tir.bufferize.synchronization import (
         _node_accesses,
         _resolved_scope,
         plan_memory_synchronization,
@@ -145,8 +145,8 @@ def test_device_compact_owner_reshard_preserves_all_lanes(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Run
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Run
 
     rt = load(
         write_artifact(compile_graph(), tmp_path / "artifact", target="nvidia-sm90", emit_executable=True),

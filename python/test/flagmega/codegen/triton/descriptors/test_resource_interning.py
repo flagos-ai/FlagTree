@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Descriptor resources are storage views, not call-site identities."""
 
-from triton.flagmega.codegen.triton.tir_package import _instantiate_descriptor_requests
+from flagtree.flagmega.codegen.triton.tir_package import _instantiate_descriptor_requests
 
 
 def _request(source="cache", offset=0):

@@ -5,8 +5,8 @@ from itertools import product
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.local_shard import local_shard_descriptor
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.local_shard import local_shard_descriptor
 
 
 @pytest.mark.parametrize("extent,block,expected", [(256, 1, 128), (257, 1, 128), (256, 2, 1), (512, 2, None),

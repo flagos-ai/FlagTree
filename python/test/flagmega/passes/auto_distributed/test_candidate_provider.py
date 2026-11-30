@@ -1,14 +1,14 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed import DistributedCandidateContext
-from triton.flagmega.passes.auto_distributed.providers import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed import DistributedCandidateContext
+from flagtree.flagmega.passes.auto_distributed.providers import (
     GdnConvolutionCandidateProvider,
     GdnRecurrentCandidateProvider,
     MatMulCandidateProvider,
 )
-from triton.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
+from flagtree.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
 
 from .helpers import packed_matmul_module
 

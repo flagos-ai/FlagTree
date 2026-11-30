@@ -10,12 +10,12 @@ from pathlib import Path
 import pytest
 import torch
 
-import triton.flagmega.artifacts.rdata as rdata_module
-import triton.flagmega.artifacts.manifest as manifest_module
-from triton.flagmega.artifacts import load_artifact, pack_rdata, verify_rdata, write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import ArtifactError
-from triton.flagmega.importer import Qwen3LayerImporter, TensorByteRange
+import flagtree.flagmega.artifacts.rdata as rdata_module
+import flagtree.flagmega.artifacts.manifest as manifest_module
+from flagtree.flagmega.artifacts import load_artifact, pack_rdata, verify_rdata, write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import ArtifactError
+from flagtree.flagmega.importer import Qwen3LayerImporter, TensorByteRange
 
 from ..qwen3.helpers import checkpoint
 

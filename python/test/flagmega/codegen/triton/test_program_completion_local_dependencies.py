@@ -4,8 +4,8 @@
 from types import SimpleNamespace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.program_dependencies import elide_completed_device_barriers
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.program_dependencies import elide_completed_device_barriers
 
 
 def access(offset, mode, *, peer=False):

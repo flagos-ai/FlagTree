@@ -4,9 +4,9 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.ops.tensors.top_k import TopK
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.ops.tensors.top_k import TopK
 from python.test.flagmega.ir.ops.primitive_helpers import evaluate, primitive_module
 
 

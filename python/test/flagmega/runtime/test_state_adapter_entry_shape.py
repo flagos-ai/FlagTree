@@ -3,11 +3,11 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.nn._dsa_indexer_state import DsaIndexerStateConfig
-from triton.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
-from triton.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
-from triton.flagmega.runtime import module as runtime_module
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.nn._dsa_indexer_state import DsaIndexerStateConfig
+from flagtree.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
+from flagtree.flagmega.runtime import module as runtime_module
 
 
 @pytest.mark.parametrize("input_type,extra_tensor", (

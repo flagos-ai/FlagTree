@@ -4,9 +4,9 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.errors import IRSchemaError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.errors import IRSchemaError
 
 
 def test_post_ops_bind_independent_tuple_fields(tmp_path):

@@ -1,11 +1,11 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 from dataclasses import replace
 
 import pytest
-from triton.flagmega.passes.tir import fuse_gather_reduce_norm_apply
+from flagtree.flagmega.passes.tir import fuse_gather_reduce_norm_apply
 
 
 def _graph(*, extra_stats_user=False, reduce_op=fm.ReduceOp.SUM, zero_bias=False):

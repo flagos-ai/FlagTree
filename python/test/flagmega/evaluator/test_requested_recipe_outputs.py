@@ -7,13 +7,13 @@ import numpy as np
 import pytest
 import torch
 from safetensors.numpy import save_file
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import pack_rdata, verify_rdata
-from triton.flagmega.evaluator.numpy_backend import iter_numpy_materialized_constant_assets
-from triton.flagmega.evaluator.torch_backend import CheckpointWeightResolver, iter_materialized_constant_assets
-from triton.flagmega.importer import DirectoryCheckpoint, MemoryCheckpoint, TensorInfo
-from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import pack_rdata, verify_rdata
+from flagtree.flagmega.evaluator.numpy_backend import iter_numpy_materialized_constant_assets
+from flagtree.flagmega.evaluator.torch_backend import CheckpointWeightResolver, iter_materialized_constant_assets
+from flagtree.flagmega.importer import DirectoryCheckpoint, MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.passes.tir.bufferize.planner import BufferizationOptions
+from flagtree.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 
 def mixed_recipe_module():
@@ -67,7 +67,7 @@ def test_streaming_requested_numeric_output_never_loads_unrequested_weight(backe
 
 
 def test_unrequested_numeric_branch_does_not_force_numpy_to_torch(monkeypatch):
-    import triton.flagmega.evaluator.torch_backend as semantic
+    import flagtree.flagmega.evaluator.torch_backend as semantic
     module = mixed_recipe_module()
     values = {"small": torch.tensor([-2., -1., 0., 1.]), "large": torch.arange(32.).reshape(4, 8)}
     checkpoint = MemoryCheckpoint(

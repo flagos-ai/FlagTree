@@ -5,9 +5,9 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.options import CompileOptions
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.options import CompileOptions
 
 
 def slice_graph(*, shape=(3, 16), starts=(1, ), ends=(2, ), axes=(0, ), vector=False, distributed=False, producer=False,
@@ -76,7 +76,7 @@ def test_prefix_crop_is_not_a_copy():
 def test_subspan_representation_is_fixed_before_microkernel_proposal():
     result = Compiler().compile(slice_graph(), stop_after="propose-microkernels").module
     assert result.node_map["view"].op == "tir.buffer_subspan"
-    from triton.flagmega.passes.pipeline import PIPELINE_GROUPS
+    from flagtree.flagmega.passes.pipeline import PIPELINE_GROUPS
     group = next(group for group in PIPELINE_GROUPS if group.name == "TIRPass")
     stages = [item.stage for item in group.passes]
     assert stages.index("lower-tensor-subspans") < stages.index("propose-microkernels")
@@ -99,8 +99,8 @@ def test_subspan_device_execution(producer, split, chip, tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA required")
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.runtime import load
 
     module = slice_graph(producer=producer, distributed=True, vector=True, split=split, chip=chip)
     result = Compiler().compile(module).module
@@ -127,7 +127,7 @@ def test_owner_stride_cannot_be_changed_in_an_edited_alias():
         plan, buffers=tuple(
             replace(buffer, owner_stride_bytes=view.nbytes) if buffer.id == view.id else buffer
             for buffer in plan.buffers))
-    from triton.flagmega.errors import IRVerificationError
+    from flagtree.flagmega.errors import IRVerificationError
     with pytest.raises(IRVerificationError, match="owner stride"):
         fm.verify_buffer_plan(replace(result, metadata={**result.metadata, "buffer_plan": corrupted.to_data()}))
 
@@ -149,7 +149,7 @@ def test_subspan_argument_keeps_the_caller_base_offset(tmp_path):
     plan = fm.verify_buffer_plan(result)
     assert result.node_map["view"].op == "tir.buffer_subspan"
     assert plan.buffer_map["view"].byte_offset == 64
-    from triton.flagmega.codegen.triton import render_triton_package
+    from flagtree.flagmega.codegen.triton import render_triton_package
     render_triton_package(result, tmp_path)
     assert "+ 16" in (tmp_path / "generated_kernels.py").read_text()
 
@@ -172,7 +172,7 @@ def test_shard_backing_promotion_rebases_subspan_coordinates():
 
 @pytest.mark.parametrize("alignment,expected", [(16, "tir.buffer_subspan"), (128, "tir.call")])
 def test_subspan_selection_obeys_the_declared_consumer_abi(alignment, expected):
-    from triton.flagmega.passes.tir.lower_tensor_subspans import lower_tensor_subspans
+    from flagtree.flagmega.passes.tir.lower_tensor_subspans import lower_tensor_subspans
     planned = Compiler().compile(slice_graph(), stop_after="plan-tir-alignments").module
     callee = planned.node_map["output"].attrs["callee"]
     planned = replace(
@@ -188,7 +188,7 @@ def test_subspan_selection_obeys_the_declared_consumer_abi(alignment, expected):
 
 def test_real_transfer_alignment_propagates_through_a_subspan():
     from python.test.flagmega.passes.tir.bufferize.test_shared_workspace import _selected_module
-    from triton.flagmega.passes.tir.bufferize.alignment import transfer_source_alignment_requirements
+    from flagtree.flagmega.passes.tir.bufferize.alignment import transfer_source_alignment_requirements
     source = _selected_module(source_alignment=128)
     weight = source.node_map["fused_weight"]
     parent = replace(weight, id="parent", type=fm.tensor_type("bfloat16", (2049, 4096)))
@@ -225,8 +225,8 @@ def test_declared_alignment_applies_to_every_owner_component(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA required for padded-owner execution")
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.runtime import load
     runtime = load(write_artifact(result, tmp_path / "artifact", target="nvidia-sm90", emit_executable=True),
                    device="cuda:0")
     x = torch.arange(48, dtype=torch.float32, device="cuda").reshape(3, 16)

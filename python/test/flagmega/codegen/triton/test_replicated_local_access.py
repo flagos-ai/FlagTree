@@ -3,9 +3,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.kernel_call_renderers import _access_in_result_domain
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import _access_in_result_domain
+from flagtree.flagmega.errors import CodegenError
 from python.test.flagmega.codegen.triton.kernels.distributed_boxing.test_partial_reduce_local_abi import _abi
 
 

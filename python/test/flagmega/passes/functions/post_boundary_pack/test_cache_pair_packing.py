@@ -3,16 +3,16 @@
 """A paired cache consumer keeps one projection's packed output through lowering."""
 
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import (
     DictWeightResolver,
     PagedAttentionStateConfig,
     TorchEvaluator,
     create_paged_attention_state,
 )
-from triton.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
-from triton.flagmega.passes.functions import post_function_boundary_pack_propagation
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+from flagtree.flagmega.passes.functions import post_function_boundary_pack_propagation
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def test_pair_consumes_native_packed_projection_without_slice_or_pack_restoration():

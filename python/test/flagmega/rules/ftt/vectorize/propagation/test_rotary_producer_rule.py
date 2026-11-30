@@ -3,11 +3,11 @@
 
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import (DictWeightResolver, TorchEvaluator, PagedAttentionStateConfig,
-                                       create_paged_attention_state)
-from triton.flagmega.rules import DataflowRewriter
-from triton.flagmega.rules.ftt.vectorize.propagation.rotary_embedding import rotary_embedding_producer_rule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import (DictWeightResolver, TorchEvaluator, PagedAttentionStateConfig,
+                                         create_paged_attention_state)
+from flagtree.flagmega.rules import DataflowRewriter
+from flagtree.flagmega.rules.ftt.vectorize.propagation.rotary_embedding import rotary_embedding_producer_rule
 
 
 class StatefulTables(fm.Module):

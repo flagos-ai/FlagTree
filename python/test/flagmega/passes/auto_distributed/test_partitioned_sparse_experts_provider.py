@@ -5,10 +5,10 @@
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.nn.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
-from triton.flagmega.passes.auto_distributed import DistributedCandidateContext
-from triton.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.nn.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
+from flagtree.flagmega.passes.auto_distributed import DistributedCandidateContext
+from flagtree.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
 
 from python.test.flagmega.ir.ops.nn.test_partitioned_sparse_experts_down import PartitionedProjection
 from python.test.flagmega.passes.auto_distributed.test_sparse_experts_providers import candidates_for

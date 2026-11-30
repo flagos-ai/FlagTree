@@ -6,16 +6,16 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import (
     DictWeightResolver,
     TorchEvaluator,
     create_paged_attention_state,
 )
-from triton.flagmega.ir.ops.nn._paged_attention_state import (
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import (
     PagedAttentionStateConfig, )
-from triton.flagmega.rules import DataflowRewriter, RewriteRule
-from triton.flagmega.rules.ftt.vectorize import VectorizeQKVRoPEWithCache
+from flagtree.flagmega.rules import DataflowRewriter, RewriteRule
+from flagtree.flagmega.rules.ftt.vectorize import VectorizeQKVRoPEWithCache
 
 
 class _FusedModule(fm.Module):

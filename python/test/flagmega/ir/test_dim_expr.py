@@ -4,9 +4,9 @@
 import pytest
 from importlib import import_module
 
-from triton.flagmega.errors import IRSchemaError
+from flagtree.flagmega.errors import IRSchemaError
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 
 
 def test_dynamic_calculation_simplification_and_python_round_trip(tmp_path):
@@ -36,7 +36,7 @@ def test_dynamic_calculation_simplification_and_python_round_trip(tmp_path):
 
 
 def test_repeated_structural_expression_reuses_bounded_sympy_simplification(monkeypatch, ):
-    dim_expr_module = import_module("triton.flagmega.ir.dim_expr")
+    dim_expr_module = import_module("flagtree.flagmega.ir.dim_expr")
     original_to_sympy = dim_expr_module._to_sympy
     conversions = []
 
@@ -77,7 +77,7 @@ def test_dim_expr_caches_validation_and_structural_simplification():
     and `_simplify_local` on every call.
     """
 
-    dim_expr_module = import_module("triton.flagmega.ir.dim_expr")
+    dim_expr_module = import_module("flagtree.flagmega.ir.dim_expr")
     dim_expr_module._dim_expr_cached.cache_clear()
     try:
         first = fm.dim_expr("add", fm.dim("a", 0, 7), fm.dim(3))
@@ -100,7 +100,7 @@ def test_dim_expr_cache_still_rejects_invalid_expressions():
     served from a cache entry.
     """
 
-    dim_expr_module = import_module("triton.flagmega.ir.dim_expr")
+    dim_expr_module = import_module("flagtree.flagmega.ir.dim_expr")
     dim_expr_module._dim_expr_cached.cache_clear()
     try:
         # `add` legitimately accepts a single operand, so use an arity error
@@ -124,8 +124,8 @@ def test_subview_rejects_a_larger_target_capacity_without_the_interval_proof():
     calls, all negative, and never rejects a containment the proof accepts.
     """
 
-    from triton.flagmega.ir.distributed_type import is_local_shard_subview
-    from triton.flagmega.ir.local_shard import local_shard_descriptor
+    from flagtree.flagmega.ir.distributed_type import is_local_shard_subview
+    from flagtree.flagmega.ir.local_shard import local_shard_descriptor
 
     placement = fm.Placement((4, 8), "cy", "cb")
     tensor = fm.tensor_type("bfloat16", (512, 256))
@@ -157,7 +157,7 @@ def test_frozen_mapping_get_does_not_use_the_mapping_abc_fallback():
 
     from collections.abc import Mapping
 
-    from triton.flagmega.ir.model import _FrozenMapping
+    from flagtree.flagmega.ir.model import _FrozenMapping
 
     values = {"a": 1, "b": None, "c": False}
     frozen = _FrozenMapping(values)

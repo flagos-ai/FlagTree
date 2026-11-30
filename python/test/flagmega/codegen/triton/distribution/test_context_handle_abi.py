@@ -14,9 +14,9 @@ import pytest
 
 def _compile_context(package_path, memory, communication, mode_token):
     import torch
-    from triton.flagmega.runtime.module import _torch_dtype
-    from triton.flagmega.runtime.nvidia_launch import compilation_options
-    from triton.flagmega.runtime.prepared import ResourceContract
+    from flagtree.flagmega.runtime.module import _torch_dtype
+    from flagtree.flagmega.runtime.nvidia_launch import compilation_options
+    from flagtree.flagmega.runtime.prepared import ResourceContract
 
     path = Path(package_path)
     package = json.loads((path / 'codegen.json').read_text())
@@ -47,8 +47,8 @@ def _compile_context(package_path, memory, communication, mode_token):
 
 
 def _package(tmp_path):
-    from triton.flagmega.codegen.triton import render_triton_package
-    from triton.flagmega.ir import verify_buffer_plan
+    from flagtree.flagmega.codegen.triton import render_triton_package
+    from flagtree.flagmega.ir import verify_buffer_plan
 
     from python.test.flagmega.codegen.triton.kernels.norm_apply.test_cross_chip_stats_runtime import (
         cross_chip_norm_module, )
@@ -124,9 +124,9 @@ def test_injected_context_mode_has_a_distinct_compilation_identity(tmp_path):
 
 @pytest.mark.parametrize('names', [('device_mem_ptr', 'device_comm_ptr'), ('device_context_mode', 'device_dptr')])
 def test_user_tensor_names_cannot_shadow_runtime_handles(tmp_path, names):
-    from triton.flagmega import ir as fm
-    from triton.flagmega.codegen.triton import render_triton_package
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.codegen.triton import render_triton_package
+    from flagtree.flagmega.compiler import Compiler
 
     tensor = fm.tensor_type('bfloat16', (1, 512))
     mesh = fm.Placement((4, 1), 'cx', 'cb')
@@ -155,9 +155,9 @@ def test_user_tensor_names_cannot_shadow_runtime_handles(tmp_path, names):
 def test_host_descriptor_cannot_shadow_a_runtime_handle(tmp_path):
     from dataclasses import replace
 
-    from triton.flagmega.codegen.triton import render_triton_package
-    from triton.flagmega.codegen.triton.package_plan import plain_package_value
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.codegen.triton import render_triton_package
+    from flagtree.flagmega.codegen.triton.package_plan import plain_package_value
+    from flagtree.flagmega.errors import CodegenError
 
     from python.test.flagmega.codegen.triton.kernels.norm_apply.test_cross_chip_stats_runtime import (
         cross_chip_norm_module, )

@@ -4,10 +4,10 @@
 import torch
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.ops.tensors.bitcast import Bitcast
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.ops.tensors.bitcast import Bitcast
 
 
 class _BitcastModule(fm.Module):

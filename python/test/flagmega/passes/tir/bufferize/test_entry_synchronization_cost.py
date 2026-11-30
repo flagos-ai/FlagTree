@@ -5,11 +5,11 @@
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.bufferization import MemorySynchronizationPlan, SynchronizationEvent
-from triton.flagmega.ir.ops.core import construction_scope
-from triton.flagmega.passes.tir.bufferize import synchronization
-from triton.flagmega.passes.tir.bufferize.reuse_preferences import dominates_memory_schedule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.bufferization import MemorySynchronizationPlan, SynchronizationEvent
+from flagtree.flagmega.ir.ops.core import construction_scope
+from flagtree.flagmega.passes.tir.bufferize import synchronization
+from flagtree.flagmega.passes.tir.bufferize.reuse_preferences import dominates_memory_schedule
 
 
 def _call_module(edges, *, entry="main"):

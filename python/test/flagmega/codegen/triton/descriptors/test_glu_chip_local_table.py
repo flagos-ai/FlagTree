@@ -16,10 +16,10 @@ compiling instead of getting smaller.
 import tempfile
 from pathlib import Path
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton import render_triton_package
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton import render_triton_package
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 # A chip axis plus two block axes.
 PLACEMENT = fm.Placement((4, 2, 2), "cyx", "cbb")

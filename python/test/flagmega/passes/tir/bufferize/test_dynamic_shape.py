@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.ir import DType, IRBuilder, dim, make_buffer_plan, tensor_type
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.ir import DType, IRBuilder, dim, make_buffer_plan, tensor_type
 
 
 def test_bufferization_uses_a_symbolic_dimension_upper_bound():

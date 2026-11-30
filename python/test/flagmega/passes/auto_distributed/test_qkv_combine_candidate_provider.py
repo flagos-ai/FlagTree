@@ -1,12 +1,12 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 from dataclasses import replace
 from collections import Counter
-from triton.flagmega.passes.auto_distributed import DistributedCandidateContext
-from triton.flagmega.passes.auto_distributed.operation_cost import DistributedOperationCostModel
-from triton.flagmega.passes.auto_distributed.providers import (
+from flagtree.flagmega.passes.auto_distributed import DistributedCandidateContext
+from flagtree.flagmega.passes.auto_distributed.operation_cost import DistributedOperationCostModel
+from flagtree.flagmega.passes.auto_distributed.providers import (
     PackedQKVParallelLinearCombineCandidateProvider, )
 
 
@@ -27,7 +27,7 @@ class QKVCombineModule(fm.Module):
 
 
 def test_demanded_combine_relation_is_costed_once_per_context(monkeypatch):
-    from triton.flagmega.passes.auto_distributed import providers
+    from flagtree.flagmega.passes.auto_distributed import providers
 
     module = QKVCombineModule().build()
     node = module.node_map["combine"]
@@ -190,7 +190,7 @@ def test_combine_cost_accounts_for_one_grid_synchronization():
 
 
 def test_combine_cost_is_scaled_by_target_memory_bandwidth():
-    from triton.flagmega.passes.auto_distributed.operation_cost import DistributedOperationCostModel
+    from flagtree.flagmega.passes.auto_distributed.operation_cost import DistributedOperationCostModel
 
     module = QKVCombineModule().build()
     node = module.node_map["combine"]

@@ -1,13 +1,13 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.implementation import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.implementation import (
     TritonImplementation,
     TritonImplementationModel,
 )
-from triton.flagmega.targets.selection import CapabilitySelectionPolicy
-from triton.flagmega.codegen.triton.microkernels import (
+from flagtree.flagmega.targets.selection import CapabilitySelectionPolicy
+from flagtree.flagmega.codegen.triton.microkernels import (
     TritonMicroKernelSelectionPolicy,
     default_triton_microkernel_registry,
 )
@@ -129,7 +129,7 @@ class StubTarget:
         return self.microkernel_selection_policy.propose(module, self)
 
     def plan_storage_alignments(self, module):
-        from triton.flagmega.passes.tir.plan_storage_alignments import plan_storage_alignments
+        from flagtree.flagmega.passes.tir.plan_storage_alignments import plan_storage_alignments
         return plan_storage_alignments(module, self.microkernel_selection_policy.registry,
                                        self.triton_implementation_model, capability=self.capability)
 

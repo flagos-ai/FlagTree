@@ -6,14 +6,14 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.runtime import load
-from triton.flagmega.importer import MemoryCheckpoint
-from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
-from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.importer import MemoryCheckpoint
+from flagtree.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagtree.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import stage_module
 
 

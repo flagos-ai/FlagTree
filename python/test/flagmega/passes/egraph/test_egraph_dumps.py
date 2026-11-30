@@ -5,10 +5,10 @@ from dataclasses import replace
 import hashlib
 import json
 
-from triton.flagmega import ir as fm
-from triton.flagmega.diagnostics import DumpFlags, DumpManager
-from triton.flagmega.passes import EGraphRulesPass, PassManager
-from triton.flagmega.rules import RewriteRule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.diagnostics import DumpFlags, DumpManager
+from flagtree.flagmega.passes import EGraphRulesPass, PassManager
+from flagtree.flagmega.rules import RewriteRule
 
 
 def _module():

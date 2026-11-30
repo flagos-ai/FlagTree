@@ -1,7 +1,7 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm, pattern_match as pm
+from flagtree.flagmega import ir as fm, pattern_match as pm
 
 
 def test_rounding_attributes_survive_python_edit_resume(tmp_path):

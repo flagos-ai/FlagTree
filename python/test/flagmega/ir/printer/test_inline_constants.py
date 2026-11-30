@@ -3,9 +3,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.printer import il_source, script_source
-from triton.flagmega.passes import freeze_constant_islands
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.printer import il_source, script_source
+from flagtree.flagmega.passes import freeze_constant_islands
 from .helpers import arithmetic_module
 
 

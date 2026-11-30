@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: MIT
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.egraph import EGraphSession
-from triton.flagmega.rules import RewriteResult, RewriteRule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.egraph import EGraphSession
+from flagtree.flagmega.rules import RewriteResult, RewriteRule
 
 
 def test_rule_snapshot_retains_hash_consed_helper_ids():

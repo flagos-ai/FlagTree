@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
-from triton.flagmega.ir.bufferization import MemSpan, PhysicalBuffer
-from triton.flagmega.ir.dim_expr import dim
+from flagtree.flagmega.ir.bufferization import MemSpan, PhysicalBuffer
+from flagtree.flagmega.ir.dim_expr import dim
 
 
 def test_mem_span_defines_overlap_and_exact_alias_on_one_physical_buffer():

@@ -1,10 +1,10 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.passes.functions import propagate_function_boundary_layouts
-from triton.flagmega.selection import override_plan
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.passes.functions import propagate_function_boundary_layouts
+from flagtree.flagmega.selection import override_plan
 
 
 def _vectorized_reusable_matmul() -> fm.IRModule:

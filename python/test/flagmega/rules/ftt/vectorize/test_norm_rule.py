@@ -6,9 +6,9 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.rules.ftt.vectorize import VectorizeRMSNorm
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.rules.ftt.vectorize import VectorizeRMSNorm
 
 
 def _norm_module(make_op_module, shape, *, dtype="bfloat16", epsilon=1e-6, weight_bias=1.0):

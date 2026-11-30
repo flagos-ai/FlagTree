@@ -6,13 +6,13 @@ from dataclasses import replace
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import ArtifactError, RuntimeContractError
-from triton.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.module import GeneratedTirCompositeModelModule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import ArtifactError, RuntimeContractError
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.module import GeneratedTirCompositeModelModule
 from python.test.flagmega.devices import requires_nvidia_sm90
 
 

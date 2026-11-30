@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Compatibility exports for the GLM-5.3-Flash synthetic checkpoint fixture."""
 
-from triton.flagmega.importer.glm5_moe._synthetic import (
+from flagtree.flagmega.importer.glm5_moe._synthetic import (
     PUBLISHED,
     REDUCED,
     checkpoint,

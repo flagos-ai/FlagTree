@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes import ConstantCSEPass, ConstnessAnalysis
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes import ConstantCSEPass, ConstnessAnalysis
 
 
 def _duplicate_weight_module():
@@ -44,7 +44,7 @@ def test_constant_cse_preserves_unchanged_node_identities():
 
 
 def test_constant_cse_encodes_shared_type_once(monkeypatch):
-    from triton.flagmega.ir import model
+    from flagtree.flagmega.ir import model
 
     module = _duplicate_weight_module()
     value_type = module.node_map["first"].type

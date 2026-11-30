@@ -3,7 +3,7 @@
 
 import pytest
 
-from triton.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state, qwen3_paged_attention
+from flagtree.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state, qwen3_paged_attention
 
 torch = pytest.importorskip("torch")
 

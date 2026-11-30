@@ -8,19 +8,19 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import load_artifact
-from triton.flagmega.cli import main
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.diagnostics import DumpFlags, DumpManager, parse_dump_flags
-from triton.flagmega.errors import IRVerificationError, ReviewRequired
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.passes import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import load_artifact
+from flagtree.flagmega.cli import main
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.diagnostics import DumpFlags, DumpManager, parse_dump_flags
+from flagtree.flagmega.errors import IRVerificationError, ReviewRequired
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.passes import (
     FunctionalPass,
     PassManager,
 )
-from triton.flagmega.selection import apply_plan, load_plan, override_plan
-from triton.flagmega.stages import next_stage
+from flagtree.flagmega.selection import apply_plan, load_plan, override_plan
+from flagtree.flagmega.stages import next_stage
 
 
 def make_fp8_module():

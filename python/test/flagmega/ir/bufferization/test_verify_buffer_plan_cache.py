@@ -8,8 +8,8 @@ from importlib import import_module
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
 
 
 def _bufferized_module():
@@ -29,8 +29,8 @@ def _bufferized_module():
 
 
 def test_buffer_plan_parsing_is_shared_but_validation_is_module_specific(monkeypatch):
-    verifier = import_module("triton.flagmega.ir.bufferization.verify")
-    plan_module = import_module("triton.flagmega.ir.bufferization.plan")
+    verifier = import_module("flagtree.flagmega.ir.bufferization.verify")
+    plan_module = import_module("flagtree.flagmega.ir.bufferization.plan")
     original = plan_module.BufferPlan.from_data
     calls = 0
 

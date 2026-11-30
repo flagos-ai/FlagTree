@@ -4,9 +4,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import ImporterError
-from triton.flagmega.importer import Qwen35MoeImporter, import_model
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import ImporterError
+from flagtree.flagmega.importer import Qwen35MoeImporter, import_model
 from python.test.flagmega.importer.qwen3_5_moe.helpers import checkpoint
 
 

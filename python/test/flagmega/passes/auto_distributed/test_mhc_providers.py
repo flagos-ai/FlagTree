@@ -17,13 +17,13 @@ have to come with a kernel that reduces across owners.
 """
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed import (
     DistributedCandidateProviderRegistry,
     build_search_graph,
 )
-from triton.flagmega.passes.auto_distributed.providers import BroadcastCandidateProvider
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.passes.auto_distributed.providers import BroadcastCandidateProvider
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 TOKENS, HC, HIDDEN = 3, 4, 16
 COEFFICIENTS = (2 + HC) * HC

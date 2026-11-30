@@ -5,9 +5,9 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.ops.ftt.split_k_dense_glu import SplitKDenseGluProjection as Projection, SplitKDenseGluEpilogue as Epilogue
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.ops.ftt.split_k_dense_glu import SplitKDenseGluProjection as Projection, SplitKDenseGluEpilogue as Epilogue
 
 
 def value(name, dtype, shape):

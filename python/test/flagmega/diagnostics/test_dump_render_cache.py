@@ -1,9 +1,9 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-import triton.flagmega.diagnostics.dump as dump_module
-from triton.flagmega import ir as fm
-from triton.flagmega.diagnostics import DumpFlags, DumpManager
+import flagtree.flagmega.diagnostics.dump as dump_module
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.diagnostics import DumpFlags, DumpManager
 
 
 def _two_function_module():

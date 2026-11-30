@@ -5,11 +5,11 @@ from pathlib import Path
 from math import prod
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.runtime import load
-from triton.flagmega.ir.ops.nn.mhc_pre import MhcPre
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Run
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.ir.ops.nn.mhc_pre import MhcPre
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Run
 from python.test.flagmega.codegen.triton.kernels.mhc.test_cooperative_stream_fma import distributed_module
 from python.test.flagmega.ir.ops.nn.test_mhc_ordered_projection import module
 from python.test.flagmega.codegen.triton.kernels.mhc._independent_pre_fixture import compile_graph

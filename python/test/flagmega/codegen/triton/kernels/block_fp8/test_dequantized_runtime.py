@@ -8,11 +8,11 @@ from math import prod
 
 import pytest
 import torch
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
-from triton.flagmega.selection import apply_plan, override_plan
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagtree.flagmega.selection import apply_plan, override_plan
 
 from python.test.flagmega.ir.ops.math.test_dequantized_block_scaled_matmul import (
     DequantizedProjection,
@@ -23,7 +23,7 @@ from python.test.flagmega.ir.ops.math.test_dequantized_block_scaled_matmul impor
 def _artifact(tmp_path, module, variant, *, options=None, checkpoint=None, dequant_mma_splits=None):
     compiler = Compiler(options) if options is not None else Compiler()
     if dequant_mma_splits is not None:
-        from triton.flagmega.targets import NvidiaSm90Target
+        from flagtree.flagmega.targets import NvidiaSm90Target
         base = NvidiaSm90Target().triton_implementation_model
         catalog = replace(
             base, implementations=tuple(
@@ -180,8 +180,8 @@ def test_mma_selects_one_repeated_row_without_overflowing_an_extra_sum(tmp_path)
 @pytest.mark.parametrize("axis", ["n", "k"])
 @pytest.mark.gpu
 def test_dequantization_uses_global_scale_coordinates_for_distributed_owners(tmp_path, variant, axis):
-    from triton.flagmega import ir as fm
-    from triton.flagmega.options import CompileOptions, parse_placement
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.options import CompileOptions, parse_placement
 
     _require_sm90()
     placement = parse_placement("x=2/b")
@@ -253,10 +253,10 @@ def test_simt_preserves_independent_activation_and_weight_precision(tmp_path, qu
 
 @pytest.mark.gpu
 def test_readonly_weight_artifact_keeps_fp8_bytes_and_rounds_only_in_the_consumer(tmp_path):
-    from triton.flagmega import ir as fm
-    from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-    from triton.flagmega.ir.distributed_inference import tensor_of
-    from triton.flagmega.ir.ops.core import tensor_nbytes
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+    from flagtree.flagmega.ir.distributed_inference import tensor_of
+    from flagtree.flagmega.ir.ops.core import tensor_nbytes
 
     _require_sm90()
     values, expected = boundary_operands(boundary="weight")

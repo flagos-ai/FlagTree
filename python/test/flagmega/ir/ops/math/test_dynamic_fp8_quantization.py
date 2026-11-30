@@ -3,7 +3,7 @@
 """Device choice must preserve the FP8 scale and round-to-even boundary."""
 
 import pytest
-from triton.flagmega.ir.ops.math._block_scaled import dynamic_block_quant_dequant
+from flagtree.flagmega.ir.ops.math._block_scaled import dynamic_block_quant_dequant
 
 
 @pytest.mark.parametrize("dtype_name", ("bfloat16", "float32"))

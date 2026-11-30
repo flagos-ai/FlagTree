@@ -6,11 +6,11 @@ import importlib.util
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.runtime import load
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.runtime import load
 
 from python.test.flagmega.codegen.triton.kernels.mhc.test_mhc_runtime import _artifact, _run, _skip_without_sm90
 from python.test.flagmega.ir.ops.nn.test_mhc_ordered_projection import module, scalar_reference

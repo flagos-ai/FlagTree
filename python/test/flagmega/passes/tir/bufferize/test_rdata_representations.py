@@ -6,12 +6,12 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.evaluator import DictWeightResolver, materialize_constant_assets
-from triton.flagmega.passes.constants import freeze_constant_islands
-from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.evaluator import DictWeightResolver, materialize_constant_assets
+from flagtree.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega.passes.tir.bufferize.planner import BufferizationOptions
+from flagtree.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 
 def _sliced_weights(*, indices=(0, 1), prefix="", starts=(0, 2)):

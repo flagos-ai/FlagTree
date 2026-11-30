@@ -4,7 +4,7 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 
 
 @pytest.mark.parametrize("source,target", [("float32", "bfloat16"), ("bfloat16", "float32"), ("float32", "float32")])

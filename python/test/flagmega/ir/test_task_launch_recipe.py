@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: MIT
 import pytest
 
-from triton.flagmega.ir.execution_mesh import KernelProgramKind
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.launch_recipe import TaskLaunchRecipe
+from flagtree.flagmega.ir.execution_mesh import KernelProgramKind
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.launch_recipe import TaskLaunchRecipe
 
 
 def test_ordinary_grid_can_exceed_resident_capacity():

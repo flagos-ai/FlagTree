@@ -1,11 +1,11 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.call_abi import describe_local_buffer_abi
-from triton.flagmega.codegen.triton import render_triton_package
-from triton.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
-from triton.flagmega.compiler import Compiler
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.call_abi import describe_local_buffer_abi
+from flagtree.flagmega.codegen.triton import render_triton_package
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
+from flagtree.flagmega.compiler import Compiler
 
 
 def _descriptor(name, dtype, shape):

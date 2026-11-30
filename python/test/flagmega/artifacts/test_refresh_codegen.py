@@ -8,12 +8,12 @@ from dataclasses import replace
 import pytest
 import torch
 from jinja2 import ChoiceLoader, DictLoader
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import load_artifact, write_artifact
-from triton.flagmega.artifacts import module as artifact_module
-from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import ArtifactError, CodegenError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import load_artifact, write_artifact
+from flagtree.flagmega.artifacts import module as artifact_module
+from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import ArtifactError, CodegenError
 
 
 def artifact(tmp_path):

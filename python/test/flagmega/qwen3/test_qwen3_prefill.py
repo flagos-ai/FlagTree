@@ -12,11 +12,11 @@ leading row, so a short multi-token prompt compiles through code generation."""
 
 import pytest
 
-from triton.flagmega.codegen.triton.tir_package import describe_tir_package
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import ImporterError
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.importer import import_qwen3_model
+from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import ImporterError
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.importer import import_qwen3_model
 
 from .helpers import full_checkpoint, full_checkpoint_wmma
 
@@ -52,7 +52,7 @@ def test_m_gt_1_matmul_auto_selects_wmma(target_name):
     # tir.dense_matmul.mma on a WMMA-capable target, while M==1 stays the packed
     # gemv. Prefill's lm_head is M=1 (last-token), so this WMMA path is what the
     # per-token layer GEMMs take, not the lm_head.
-    from triton.flagmega import ir as fm
+    from flagtree.flagmega import ir as fm
 
     def tir_default(rows):
         builder = fm.IRBuilder(dialect="high_level", stage="imported")

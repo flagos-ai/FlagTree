@@ -6,7 +6,7 @@ import importlib.util
 
 import pytest
 
-from triton.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
 
 
 def _call(partial_base=128, stats_base=0, norm_base=16640, active="True"):

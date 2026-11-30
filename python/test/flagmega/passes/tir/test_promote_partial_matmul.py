@@ -4,8 +4,8 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir.promote_partial_matmul import promote_partial_matmul
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir.promote_partial_matmul import promote_partial_matmul
 from python.test.flagmega.codegen.triton.kernels.dense_matmul.test_partial_accumulator_precision import matmul_module
 
 

@@ -2,15 +2,14 @@
 # SPDX-License-Identifier: MIT
 """KDA type contracts, including the distributed broadcast boundary."""
 
-from pathlib import Path
-
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.nn.kda import KdaConvolution, KdaRecurrentCore
-from triton.flagmega.ir.ops.nn.staged_routing import StagedRouting
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.nn.kda import KdaConvolution, KdaRecurrentCore
+from flagtree.flagmega.ir.ops.nn.staged_routing import StagedRouting
 
 
 def _node(name, value_type):
@@ -182,7 +181,7 @@ def test_staged_routing_rejects_distributed_bias_for_plain_logits():
 
 def test_kda_broadcast_codegen_does_not_write_partial_head_or_channel_slices():
     """Broadcast outputs require one canonical writer for every element."""
-    root = Path(__file__).parents[5] / "triton" / "flagmega" / "codegen" / "triton" / "kernels"
+    root = TritonTemplateRegistry().root / "kernels"
     convolution = (root / "kda_convolution" / "local.py.jinja").read_text()
     recurrent = (root / "kda_recurrent_core" / "local.py.jinja").read_text()
 

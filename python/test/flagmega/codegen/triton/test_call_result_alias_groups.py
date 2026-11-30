@@ -6,10 +6,10 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.runtime import load
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.targets import NvidiaSm90Target
 from python.test.flagmega.passes.tir.bufferize.test_call_result_alias_groups import result_alias_graph
 
 

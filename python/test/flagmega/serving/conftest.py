@@ -48,7 +48,7 @@ class TorchModel:
 
     def __init__(self, *, builtin, artifact):
         import torch
-        from triton.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
+        from flagtree.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
         self.device = "cpu"
         self.result_kind = "logits_token_state" if builtin else "tensor_state"
         self.state_config = PagedAttentionStateConfig(1, 1, 8, block_size=4, num_blocks=2)
@@ -61,7 +61,7 @@ class TorchModel:
         self.torch = torch
 
     def create_state(self):
-        from triton.flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
+        from flagtree.flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
         return create_paged_attention_state(self.state_config)
 
     def create_outputs(self):

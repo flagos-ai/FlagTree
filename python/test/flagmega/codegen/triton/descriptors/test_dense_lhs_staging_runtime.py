@@ -7,10 +7,10 @@ import re
 import pytest
 
 from .test_dense_lhs_staging import BASE, REGISTERED, make_module
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.ir import DType
-from triton.flagmega.runtime import load
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.ir import DType
+from flagtree.flagmega.runtime import load
 
 
 @pytest.mark.gpu

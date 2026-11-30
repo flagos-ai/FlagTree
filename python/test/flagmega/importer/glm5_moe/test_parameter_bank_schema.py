@@ -3,8 +3,8 @@
 """Importer bank schemas are metadata-only and reject row drift."""
 
 import pytest
-from triton.flagmega.errors import ImporterError
-from triton.flagmega.importer.glm5_moe import Glm5MoeModelImporter
+from flagtree.flagmega.errors import ImporterError
+from flagtree.flagmega.importer.glm5_moe import Glm5MoeModelImporter
 
 from python.test.flagmega.importer.glm5_moe.helpers import REDUCED, checkpoint
 

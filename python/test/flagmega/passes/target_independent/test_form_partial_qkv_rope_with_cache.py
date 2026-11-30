@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.form_qkv_rope_with_cache import form_qkv_rope_with_cache
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.form_qkv_rope_with_cache import form_qkv_rope_with_cache
 from test_form_qkv_rope_with_cache import QKVRoPERegion
 
 

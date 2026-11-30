@@ -7,8 +7,8 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton import describe_tir_package, render_tir_package
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton import describe_tir_package, render_tir_package
 
 
 def _align_entry_allocations(module, alignment):

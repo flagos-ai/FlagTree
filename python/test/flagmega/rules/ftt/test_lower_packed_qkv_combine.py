@@ -1,9 +1,9 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.rewriter import DataflowPass
-from triton.flagmega.rules.ftt import lower_packed_qkv_parallel_linear_combine_rule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.rewriter import DataflowPass
+from flagtree.flagmega.rules.ftt import lower_packed_qkv_parallel_linear_combine_rule
 
 
 def _partial_module():

@@ -4,10 +4,10 @@
 from math import prod
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig, create_paged_attention_state
-from triton.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig, create_paged_attention_state
+from flagtree.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
 
 
 def graph(mode, lanes, sharded, large=False, *, external_plain=False, scalar_reference=False, levels='bc'):

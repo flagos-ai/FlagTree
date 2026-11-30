@@ -4,11 +4,11 @@
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.runtime import load
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.runtime import load
 
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import execute_and_reference
 from python.test.flagmega.ir.ops.nn.test_partitioned_sparse_experts_down import PartitionedProjection, operands
@@ -85,7 +85,7 @@ def test_partitioned_ragged_axes_and_multiple_quantization_groups(tmp_path, pack
 @pytest.mark.parametrize("packed", (False, True))
 @pytest.mark.gpu
 def test_partitioned_readonly_fp8_weights_keep_their_representation(tmp_path, packed):
-    from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
+    from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")

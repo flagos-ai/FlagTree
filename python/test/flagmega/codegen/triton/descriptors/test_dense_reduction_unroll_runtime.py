@@ -6,14 +6,14 @@ from dataclasses import replace
 import pytest
 
 from .conftest import _packed_descriptor_pipeline_module
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.codegen.triton import describe_tir_package
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.ir import DType, emit_module, load_module
-from triton.flagmega.runtime import load
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.codegen.triton import describe_tir_package
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.ir import DType, emit_module, load_module
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
 
 
 @pytest.mark.parametrize("suffix,k,n", (

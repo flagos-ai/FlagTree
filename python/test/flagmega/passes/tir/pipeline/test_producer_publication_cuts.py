@@ -5,15 +5,15 @@ import importlib
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.tir import iter_tir_children
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.tir import iter_tir_children
 
 from . import helpers
 from . import test_interprocedural_pipeline_regions as interproc
 
 
 def pass_module():
-    return importlib.import_module('triton.flagmega.passes.tir.lower_transfer_pipeline_regions')
+    return importlib.import_module('flagtree.flagmega.passes.tir.lower_transfer_pipeline_regions')
 
 
 def mixed_module(*, publication_range_unrelated=False, nested=False):

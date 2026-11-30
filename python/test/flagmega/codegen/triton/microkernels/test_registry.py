@@ -3,11 +3,11 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton.microkernels import (
+from flagtree.flagmega.codegen.triton.microkernels import (
     PackedQKVMicroKernelProvider,
     TIRMicroKernelProviderRegistry,
 )
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.errors import CodegenError
 
 
 def test_registry_has_one_reviewed_owner_per_semantic_tir_op():

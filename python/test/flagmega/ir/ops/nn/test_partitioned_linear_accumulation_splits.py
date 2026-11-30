@@ -6,10 +6,10 @@ from math import prod
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.nn.partitioned_linear import PartitionedLinear
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.nn.partitioned_linear import PartitionedLinear
 
 
 def graph(*, k=8, n=8, parts=1, splits=2, lanes=(), input_lanes=(), placement=None, **attrs):
@@ -83,7 +83,7 @@ def test_default_one_is_old_checkpoint_compatible():
 
 
 def test_pattern_helper_reads_the_explicit_split_contract():
-    from triton.flagmega import pattern_match as pm
+    from flagtree.flagmega import pattern_match as pm
 
     module = graph()
     assert (pm.try_match_root(module.node_map["projection"], pm.F.nn.is_partitioned_linear(accumulation_splits=2),
@@ -108,8 +108,8 @@ def test_split_cost_counts_additions_without_new_global_materialization():
 def test_candidate_checks_each_fp32_subdot_geometry(tmp_path, k, parts, expected_variant):
     import ast
 
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
 
     module = Compiler().compile(graph(k=k, n=80, parts=parts)).module
     (definition, ) = (d for d in module.kernel_definitions if d.dispatch.semantic_op == "nn.partitioned_linear")
@@ -129,11 +129,11 @@ def test_candidate_checks_each_fp32_subdot_geometry(tmp_path, k, parts, expected
 def test_device_subdots_round_once_and_keep_guards(tmp_path, k, n, parts, lanes):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.options import CompileOptions
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.options import CompileOptions
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule
 
     module = (Compiler(CompileOptions(placement=fm.Placement((8, 16), "yx", "bb"))).compile(
         graph(k=k, n=n, parts=parts, lanes=lanes, input_lanes=lanes)).module)

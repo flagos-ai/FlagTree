@@ -8,12 +8,12 @@ import struct
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.codegen.triton import render_triton_package
-from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
-from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from triton.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.codegen.triton import render_triton_package
+from flagtree.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagtree.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
+from flagtree.flagmega.passes.constants import freeze_constant_islands
 from python.test.flagmega.codegen.triton.kernels.sparse_experts import helpers
 
 

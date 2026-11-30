@@ -6,8 +6,8 @@ import weakref
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import TorchEvaluator
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import TorchEvaluator
 
 
 @pytest.mark.parametrize("trace", [False, True])

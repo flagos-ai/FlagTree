@@ -3,13 +3,13 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.microkernels import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.microkernels import (
     TritonMicroKernelSelectionPolicy,
     default_triton_microkernel_registry,
 )
-from triton.flagmega.ir import kernel_dispatch_of
-from triton.flagmega.stages import get_stage, next_stage
+from flagtree.flagmega.ir import kernel_dispatch_of
+from flagtree.flagmega.stages import get_stage, next_stage
 
 from .helpers import StubTarget, semantic_packed_qkv_module
 

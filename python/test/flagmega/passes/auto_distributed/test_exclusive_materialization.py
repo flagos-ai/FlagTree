@@ -5,16 +5,16 @@
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed import (
     DistributedReshardRealization as Realization, )
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega.passes.auto_distributed import (
     DistributedReshardRealizationContext as Context, )
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega.passes.auto_distributed import (
     DistributedReshardSourceKind as Source, )
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega.passes.auto_distributed import (
     DistributedReshardUsageKind as Usage, )
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega.passes.auto_distributed import (
     FttDistributedReshardRealizationPolicy,
     PyFttDistributedReshardRealizationPolicy,
 )

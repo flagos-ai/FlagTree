@@ -4,10 +4,10 @@
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.nn.kda_input_projection import KdaInputProjection
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.nn.kda_input_projection import KdaInputProjection
 
 
 def graph(*, lanes=((), ) * 6, input_lanes=(), k=512, heads=8, width=16, rank_f=64, rank_g=128, placement=None,
@@ -102,7 +102,7 @@ def test_unsupported_head_ownership_is_rejected(head):
 
 
 def test_normal_compilation_supports_six_typed_results():
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega.compiler import Compiler
     compiled = Compiler().compile(graph()).module
     dispatch, = (function.dispatch
                  for function in compiled.kernel_definitions

@@ -3,8 +3,8 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.functions import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.functions import (
     function_nodes,
     sink_norm_stats_boxing_across_function_boundaries,
 )

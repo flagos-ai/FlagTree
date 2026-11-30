@@ -3,17 +3,17 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import (
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import (
     _canonical_writer_active,
     _distributed_unique_writer_active,
     _partial_group_owner_expression,
     _partial_group_owner_expression_for_axes,
 )
-from triton.flagmega.codegen.triton.physical_access import (
+from flagtree.flagmega.codegen.triton.physical_access import (
     emit_local_scalar_offset, )
-from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
-from triton.flagmega.codegen.triton.tir_package import _local_mesh, _mesh_context
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.tir_package import _local_mesh, _mesh_context
+from flagtree.flagmega.errors import CodegenError
 
 
 def _distributed_abi(

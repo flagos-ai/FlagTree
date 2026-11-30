@@ -6,9 +6,9 @@ from dataclasses import replace
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.target_independent import decompose_complex_ops
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.target_independent import decompose_complex_ops
 
 
 def graph(source_dtype, converted_dtype, *, use_mean=False, round_before_scale=False, output_dtype=None,
@@ -97,7 +97,7 @@ def test_private_matmul_widening_wins_before_consumer_input_fusion(shared_conver
 
 
 def test_shared_rounding_keeps_the_packed_projection_epilogue(tmp_path):
-    from triton.flagmega.passes.tir.fuse_packed_accumulator_cast import fuse_packed_accumulator_casts
+    from flagtree.flagmega.passes.tir.fuse_packed_accumulator_cast import fuse_packed_accumulator_casts
 
     class Graph(fm.Module):
 

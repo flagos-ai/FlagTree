@@ -5,14 +5,14 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed import (
     DistributedCandidateProviderRegistry,
     build_search_graph,
     solve_search_graph,
 )
-from triton.flagmega.passes.auto_distributed.realization import FttDistributedReshardRealizationPolicy
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.passes.auto_distributed.realization import FttDistributedReshardRealizationPolicy
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def _fanout_graph(*, separate=False, reshape=False, boxing=False, invocations=1, constant=False):
@@ -71,7 +71,7 @@ def test_independent_producers_do_not_share_publication():
 
 
 def test_assembling_independent_producers_in_a_tuple_does_not_merge_origins():
-    from triton.flagmega.passes.auto_distributed.publication_cost import publication_origin
+    from flagtree.flagmega.passes.auto_distributed.publication_cost import publication_origin
 
     graph, _ = _fanout_graph(separate=True)
     first, second = (graph.module.node_map[f"producer{i}"] for i in range(2))
@@ -140,8 +140,8 @@ def test_tuple_value_publication_and_stats_reduce_share_source_completion():
 
 
 def test_constant_island_does_not_subtract_runtime_publication_from_offline_cost():
-    from triton.flagmega.passes.auto_distributed.reshard_cost import DistributedReshardCostModel
-    from triton.flagmega.passes.auto_distributed.realization import DistributedReshardSourceKind
+    from flagtree.flagmega.passes.auto_distributed.reshard_cost import DistributedReshardCostModel
+    from flagtree.flagmega.passes.auto_distributed.realization import DistributedReshardSourceKind
 
     class OfflineConstantCost(DistributedReshardCostModel):
 
@@ -171,7 +171,7 @@ def test_publication_sharing_affects_solver_choice_not_only_reported_cost():
 
 
 def test_cost_dump_separates_shared_publication_from_per_edge_cost(tmp_path):
-    from triton.flagmega.diagnostics import DumpFlags, DumpManager, DumpScope
+    from flagtree.flagmega.diagnostics import DumpFlags, DumpManager, DumpScope
 
     graph, fixed = _fanout_graph()
     with DumpScope(DumpManager(tmp_path, DumpFlags.EGRAPH_COST).root):
@@ -183,7 +183,7 @@ def test_cost_dump_separates_shared_publication_from_per_edge_cost(tmp_path):
 
 
 def test_boxing_between_a_producer_and_reshape_starts_new_publication_provenance():
-    from triton.flagmega.passes.auto_distributed.publication_cost import publication_origin
+    from flagtree.flagmega.passes.auto_distributed.publication_cost import publication_origin
 
     graph, _ = _fanout_graph(reshape=True, boxing=True)
     assert publication_origin(graph, "view0") == "view0"

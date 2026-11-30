@@ -3,7 +3,7 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton.tir_package import describe_tir_package
+from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
 
 
 @pytest.mark.parametrize("wrapper_depth", [1, 2])

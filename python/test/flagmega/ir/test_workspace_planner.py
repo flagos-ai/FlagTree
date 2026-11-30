@@ -3,7 +3,7 @@
 
 from dataclasses import replace
 
-from triton.flagmega.ir import (
+from flagtree.flagmega.ir import (
     DType,
     IRBuilder,
     TupleType,

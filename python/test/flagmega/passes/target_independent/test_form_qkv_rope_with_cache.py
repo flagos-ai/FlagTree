@@ -5,10 +5,10 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.form_qkv_rope_with_cache import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.form_qkv_rope_with_cache import (
     form_qkv_rope_with_cache, )
-from triton.flagmega.ir.ops.nn._paged_attention_state import (
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import (
     PagedAttentionStateConfig, )
 
 
@@ -244,7 +244,7 @@ def test_qkv_pass_preserves_function_output_boundaries(boundary, wide):
 @pytest.mark.parametrize("relaxed", [False, True])
 def test_qkv_preserves_query_and_all_cache_bytes(round_before_scale, rotary_dim, wide, relaxed):
     import torch
-    from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator, create_paged_attention_state
+    from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator, create_paged_attention_state
 
     source = QKVRoPERegion(wide=wide, rotary_dim=rotary_dim).build()
     source = replace(
@@ -252,8 +252,8 @@ def test_qkv_preserves_query_and_all_cache_bytes(round_before_scale, rotary_dim,
             replace(node, attrs={**node.attrs, "round_before_scale": round_before_scale}) if node.op ==
             "nn.norm_apply" else node for node in source.nodes))
     if relaxed:
-        from triton.flagmega.rules import DataflowRewriter
-        from triton.flagmega.rules.neutral.fold_cast import fold_cast_rule
+        from flagtree.flagmega.rules import DataflowRewriter
+        from flagtree.flagmega.rules.neutral.fold_cast import fold_cast_rule
         source = DataflowRewriter((fold_cast_rule(), )).rewrite(source)
     result = form_qkv_rope_with_cache(source)
     fused = next(node for node in result.nodes if node.op == "nn.qkv_rope_with_cache")
@@ -281,7 +281,7 @@ def test_qkv_preserves_query_and_all_cache_bytes(round_before_scale, rotary_dim,
 
 
 def test_qkv_table_equivalence_never_equates_distinct_variables():
-    from triton.flagmega.rules.neutral._qkv_head import same_table
+    from flagtree.flagmega.rules.neutral._qkv_head import same_table
 
     table = fm.Node("table", "builtin.var", (), fm.tensor_type("bfloat16", (1, 1, 64)), attrs={"name": "table"})
     assert same_table(table, table)

@@ -6,12 +6,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from triton.flagmega.runtime import loader
-from triton.flagmega.runtime.module import (
+from flagtree.flagmega.runtime import loader
+from flagtree.flagmega.runtime.module import (
     GeneratedTirCallGraphModule,
     GeneratedTirCompositeModelModule,
 )
-from triton.flagmega.runtime.shared_readonly import SharedReadonlyPool
+from flagtree.flagmega.runtime.shared_readonly import SharedReadonlyPool
 
 
 @pytest.mark.parametrize("share", [False, True])

@@ -5,12 +5,12 @@
 import pytest
 from math import prod
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.tensor_descriptor_planner import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.tensor_descriptor_planner import (
     packed_distributed_tensor_map_table_request,
     packed_owner_prefix_tensor_map_table_request,
 )
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.errors import CodegenError
 
 
 def _down_weight_abi():

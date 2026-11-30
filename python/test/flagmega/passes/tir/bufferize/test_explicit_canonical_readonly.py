@@ -3,9 +3,9 @@
 """Explicit readonly coordinates constrain both allocation and descriptors."""
 from dataclasses import replace
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.distributed_abi import distributed_buffer_abi
-from triton.flagmega.passes.tir.bufferize import BufferizationOptions
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.distributed_abi import distributed_buffer_abi
+from flagtree.flagmega.passes.tir.bufferize import BufferizationOptions
 
 
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "bfloat16", "float32"])

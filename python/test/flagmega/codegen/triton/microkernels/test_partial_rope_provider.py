@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton.microkernels.attention_primitives import _validate_semantic_contract
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.microkernels.attention_primitives import _validate_semantic_contract
+from flagtree.flagmega.errors import CodegenError
 
 
 @pytest.mark.parametrize("op", ["nn.rope", "ftt.vectorized_rope"])

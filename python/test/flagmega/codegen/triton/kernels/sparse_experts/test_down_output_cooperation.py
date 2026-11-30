@@ -8,16 +8,16 @@ from math import prod
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import CodegenError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Run
-from triton.flagmega.selection import apply_plan, override_plan
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import CodegenError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Run
+from flagtree.flagmega.selection import apply_plan, override_plan
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 IDENTITY = "tir.partitioned_sparse_experts_down.wgmma"
 

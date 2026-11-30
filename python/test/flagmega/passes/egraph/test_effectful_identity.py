@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.egraph import EGraphRewriter
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.egraph import EGraphRewriter
 
 
 def _two_effectful_results():

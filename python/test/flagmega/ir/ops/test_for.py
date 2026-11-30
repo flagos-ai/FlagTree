@@ -5,9 +5,9 @@
 from dataclasses import replace
 
 import pytest
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.ir import F, IRBuilder, TensorType, verify_module
-from triton.flagmega.ir.ops.core import construction_scope
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.ir import F, IRBuilder, TensorType, verify_module
+from flagtree.flagmega.ir.ops.core import construction_scope
 
 
 def loop_module(stop=3, step=1):
@@ -35,7 +35,7 @@ def loop_module(stop=3, step=1):
 @pytest.mark.parametrize("stop,step,trips", [(0, 1, 0), (-1, 1, 0), (1, 1, 1), (5, 2, 3)])
 def test_for_evaluates_recurrence(stop, step, trips):
     torch = pytest.importorskip("torch")
-    from triton.flagmega.evaluator import TorchEvaluator
+    from flagtree.flagmega.evaluator import TorchEvaluator
 
     module = verify_module(loop_module(stop, step))
     value = torch.arange(4, dtype=torch.float32)
@@ -61,8 +61,8 @@ def test_for_rejects_nonpositive_step():
 
 
 def test_for_compiler_preserves_loop_to_execution_ir(tmp_path):
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.ir.tir.visitor import TIRVisitor
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.ir.tir.visitor import TIRVisitor
 
     result = Compiler().compile(loop_module()).module
     loops = []
@@ -77,6 +77,6 @@ def test_for_compiler_preserves_loop_to_execution_ir(tmp_path):
         Visitor().visit(function)
     assert len(loops) == 1
     assert loops[0].iter_args
-    from triton.flagmega.ir import emit_module, load_module
+    from flagtree.flagmega.ir import emit_module, load_module
     restored = load_module(emit_module(result, tmp_path / "for.py"))
     assert restored.semantic_hash == result.semantic_hash

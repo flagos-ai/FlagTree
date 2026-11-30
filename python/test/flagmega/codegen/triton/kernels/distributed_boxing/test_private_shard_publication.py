@@ -7,7 +7,7 @@ from itertools import product
 from types import SimpleNamespace
 
 import pytest
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 
 from .test_local_narrowing import local_abi
 from .test_partial_reduce_local_abi import _abi, _prepare
@@ -69,10 +69,10 @@ def test_private_reduction_then_narrow_consumer_publishes_only_current_values(tm
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
 
     mesh = fm.Placement((8, 16), "yx", "bb")
     tensor = fm.tensor_type("float32", (128, 1, 4096))

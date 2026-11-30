@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import triton.flagmega.runtime.module as runtime_module
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
+import flagtree.flagmega.runtime.module as runtime_module
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule
 
 from .helpers import single_spec
 

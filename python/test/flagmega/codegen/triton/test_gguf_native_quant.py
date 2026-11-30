@@ -44,7 +44,7 @@ def _packed_fixture(encoding, rows=5, k=512):
 
 @pytest.fixture
 def kernels(tmp_path):
-    root = Path(__file__).resolve().parents[4] / "triton/flagmega/codegen/triton"
+    root = Path(__file__).resolve().parents[4] / "flagtree/flagmega/codegen/triton"
     env = Environment(loader=FileSystemLoader(root))
     source = "import triton\nimport triton.language as tl\n"
     for template in ("block_fp8/simt", "matmul_glu/simt", "embedding/decode", "gdn_recurrent/_helpers"):

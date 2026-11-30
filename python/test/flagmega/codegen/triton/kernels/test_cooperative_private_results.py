@@ -3,9 +3,9 @@
 """Raw blocks are shared; each owner may merge into its own private result."""
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.codegen.triton import render_triton_package
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.codegen.triton import render_triton_package
 
 from python.test.flagmega.codegen.triton.kernels.block_fp8.test_block_fp8_cooperative_wgmma import (
     TensorCheckpoint,
@@ -68,8 +68,8 @@ def test_private_merge_matches_shared_stage_and_preserves_guards(tmp_path, famil
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule
 
     graph, private_module = private_stage(family)
     _, shared_module = private_stage(family, private=False)

@@ -6,8 +6,8 @@ from urllib.parse import unquote
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.diagnostics import DumpFlags, DumpManager
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.diagnostics import DumpFlags, DumpManager
 
 
 @pytest.mark.parametrize("names", [

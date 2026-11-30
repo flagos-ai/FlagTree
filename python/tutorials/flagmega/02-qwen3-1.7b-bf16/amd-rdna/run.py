@@ -28,16 +28,16 @@ from pathlib import Path
 
 import torch
 
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.importer import (
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.importer import (
     DirectoryCheckpoint,
     apply_numerical_profile,
     import_qwen3_model,
     VLLM_INDUCTOR_LEVEL3,
 )
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.runtime import load as load_runtime
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.runtime import load as load_runtime
 
 _KV_BLOCK_SIZE = 256
 _DEFAULT_KV_BLOCKS = 16

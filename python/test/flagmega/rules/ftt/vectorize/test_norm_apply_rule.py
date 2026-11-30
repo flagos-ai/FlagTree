@@ -4,10 +4,10 @@
 import torch
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.rules import DataflowRewriter, RewriteRule
-from triton.flagmega.rules.ftt.vectorize import VectorizeNormApply
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.rules import DataflowRewriter, RewriteRule
+from flagtree.flagmega.rules.ftt.vectorize import VectorizeNormApply
 
 
 class _ApplyModule(fm.Module):

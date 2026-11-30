@@ -1,9 +1,9 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 import pytest
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega.passes.auto_distributed import (
     DistributedCandidateContext,
     DistributedOperationCostModel,
     AddNormStatsCandidateProvider,

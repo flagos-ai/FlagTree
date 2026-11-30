@@ -5,10 +5,10 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.diagnostics import DumpFlags, DumpManager
-from triton.flagmega.errors import CheckpointError, IRVerificationError
-from triton.flagmega.ir.program_execution import verify_program_execution
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.diagnostics import DumpFlags, DumpManager
+from flagtree.flagmega.errors import CheckpointError, IRVerificationError
+from flagtree.flagmega.ir.program_execution import verify_program_execution
 from python.test.flagmega.ir.tir.test_prim_function import make_prim_module
 
 
@@ -22,7 +22,7 @@ def structured_module(kind='call'):
     second = b.call('tir.call', (first, ), tensor, id='second', attrs={'callee': 'copy_4'})
     value = b.var('value', tensor, id='value')
     if kind == 'loop':
-        from triton.flagmega.ir.ops.core import construction_scope
+        from flagtree.flagmega.ir.ops.core import construction_scope
         index_type = fm.tensor_type('int64', ())
         iv = b.var('iv', index_type, id='iv')
         body = b.region('worker', (iv, worker_arg), (second, ), iter_count=1)

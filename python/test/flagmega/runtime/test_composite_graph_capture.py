@@ -6,12 +6,12 @@ from dataclasses import replace
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import EvaluationError, RuntimeContractError
-from triton.flagmega.ir.ops.nn._dsa_indexer_state import DsaIndexerStateConfig, create_dsa_indexer_state
-from triton.flagmega.runtime import load
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import EvaluationError, RuntimeContractError
+from flagtree.flagmega.ir.ops.nn._dsa_indexer_state import DsaIndexerStateConfig, create_dsa_indexer_state
+from flagtree.flagmega.runtime import load
 
 from .test_composite_request_phase import graph
 

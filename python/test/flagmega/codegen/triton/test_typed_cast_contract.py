@@ -4,10 +4,10 @@
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.vectorization import vectorization_contract
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.rules.neutral._utility import make_node
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.vectorization import vectorization_contract
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.rules.neutral._utility import make_node
 
 
 class TypedCastGraph(fm.Module):
@@ -44,9 +44,9 @@ def test_numeric_cast_cannot_silently_repack_vector_elements(source_lanes, targe
 @pytest.mark.parametrize("source,target", (("float32", "bfloat16"), ("bfloat16", "float32")))
 @pytest.mark.gpu
 def test_plain_vector_cast_executes_every_element_lane(tmp_path, shape, source, target):
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.runtime import load
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")

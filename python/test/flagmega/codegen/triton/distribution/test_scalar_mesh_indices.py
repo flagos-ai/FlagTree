@@ -6,8 +6,8 @@ import ast
 
 import pytest
 
-from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
-from triton.flagmega.codegen.triton.tir_package import _mesh_context
+from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.tir_package import _mesh_context
 
 
 @pytest.mark.parametrize("hierarchy,levels", [

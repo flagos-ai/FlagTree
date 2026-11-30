@@ -4,12 +4,12 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega import pattern_match as pm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.nn.rope import RoPE
-from triton.flagmega.ir.ops.ftt.vectorized_rope import VectorizedRoPE
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega import pattern_match as pm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.nn.rope import RoPE
+from flagtree.flagmega.ir.ops.ftt.vectorized_rope import VectorizedRoPE
 from python.test.flagmega.ir.ops.primitive_helpers import evaluate, primitive_module
 
 

@@ -4,12 +4,12 @@
 
 import pytest
 from dataclasses import replace
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton import describe_tir_package
-from triton.flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.errors import IRVerificationError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton import describe_tir_package
+from flagtree.flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.errors import IRVerificationError
 
 
 def empty_chain(*, nested, distributed=False):

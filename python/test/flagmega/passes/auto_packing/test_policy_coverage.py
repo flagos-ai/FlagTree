@@ -1,7 +1,7 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega.rules.ftt.packing import FttPackingPolicy
+from flagtree.flagmega.rules.ftt.packing import FttPackingPolicy
 
 
 def test_pyftt_packing_policy_catalog_covers_every_represented_rule_family():

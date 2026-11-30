@@ -3,8 +3,8 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.norm_stats import finalize_norm_stats_bindings
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.norm_stats import finalize_norm_stats_bindings
 
 
 def _module():

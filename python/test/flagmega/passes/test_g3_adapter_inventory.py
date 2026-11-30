@@ -3,14 +3,14 @@
 """Optional early audits reject runtime adapters, including loop bodies."""
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.ir.ops.core import construction_scope
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.passes.g3_adapter_inventory import check_g3_adapters, g3_adapter_inventory
-from triton.flagmega.stages import get_stage
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.ir.ops.core import construction_scope
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.passes.g3_adapter_inventory import check_g3_adapters, g3_adapter_inventory
+from flagtree.flagmega.stages import get_stage
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def adapter_graph(family, *, constant=False):

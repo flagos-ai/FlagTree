@@ -5,8 +5,8 @@ from itertools import product
 
 import pytest
 from ortools.sat.python import cp_model
-from triton.flagmega.ir.bufferization import AllocationStrategy, MemorySpace
-from triton.flagmega.passes.tir.bufferize import BufferLifetime, SATBufferAllocator
+from flagtree.flagmega.ir.bufferization import AllocationStrategy, MemorySpace
+from flagtree.flagmega.passes.tir.bufferize import BufferLifetime, SATBufferAllocator
 
 
 @pytest.mark.parametrize("budget", [0, 8])
@@ -52,7 +52,7 @@ def test_large_alignment_holes_still_require_search(monkeypatch):
 
 
 def test_claimed_clique_certificates_match_exhaustive_mixed_alignment_placements():
-    from triton.flagmega.passes.tir.bufferize.sat_allocator import _aligned_live_peak_lower_bound, _clique_bound_witness
+    from flagtree.flagmega.passes.tir.bufferize.sat_allocator import _aligned_live_peak_lower_bound, _clique_bound_witness
 
     space = MemorySpace("workspace", "device", 4, 32, AllocationStrategy.REUSE)
     checked = 0

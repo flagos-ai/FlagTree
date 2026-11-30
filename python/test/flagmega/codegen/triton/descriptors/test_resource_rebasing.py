@@ -5,10 +5,10 @@ from copy import deepcopy
 
 import pytest
 
-from triton.flagmega.codegen.triton.descriptor_resources import DescriptorResources
-from triton.flagmega.codegen.triton.pipeline_function_abi import descriptor_requests
-from triton.flagmega.codegen.triton.tir_package import _instantiate_descriptor_requests
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.descriptor_resources import DescriptorResources
+from flagtree.flagmega.codegen.triton.pipeline_function_abi import descriptor_requests
+from flagtree.flagmega.codegen.triton.tir_package import _instantiate_descriptor_requests
+from flagtree.flagmega.errors import CodegenError
 
 
 def _table(offset=0, **changes):

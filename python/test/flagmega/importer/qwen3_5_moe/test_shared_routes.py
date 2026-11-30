@@ -3,9 +3,9 @@
 
 import pytest
 
-from triton.flagmega.importer import import_model
-from triton.flagmega.ir.ops.nn.sparse_experts import SparseExperts
-from triton.flagmega.passes.target_independent import decompose_complex_ops
+from flagtree.flagmega.importer import import_model
+from flagtree.flagmega.ir.ops.nn.sparse_experts import SparseExperts
+from flagtree.flagmega.passes.target_independent import decompose_complex_ops
 from python.test.flagmega.importer.qwen3_5_moe.helpers import checkpoint, configuration
 
 
@@ -39,10 +39,10 @@ def test_shared_expert_is_an_independent_always_active_group(phase, tokens, kind
 @pytest.mark.parametrize("profile", ["default", "vllm-ae10e855a-inductor-level3"])
 def test_shared_group_preserves_the_dense_branch_numerical_contract(profile):
     import torch
-    from triton.flagmega.evaluator import TorchEvaluator, CheckpointWeightResolver
-    from triton.flagmega.importer import Qwen35MoeImporter, apply_numerical_profile
-    from triton.flagmega.ir.ops.nn._gdn_state import create_gdn_state
-    from triton.flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
+    from flagtree.flagmega.evaluator import TorchEvaluator, CheckpointWeightResolver
+    from flagtree.flagmega.importer import Qwen35MoeImporter, apply_numerical_profile
+    from flagtree.flagmega.ir.ops.nn._gdn_state import create_gdn_state
+    from flagtree.flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
 
     source = checkpoint(with_values=True)
     importer = Qwen35MoeImporter(source)

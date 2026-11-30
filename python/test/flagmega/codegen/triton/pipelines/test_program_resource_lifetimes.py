@@ -6,7 +6,7 @@ import ast
 
 import pytest
 
-from triton.flagmega.codegen.triton.tir_package import describe_tir_package, render_tir_package
+from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package, render_tir_package
 
 
 @pytest.mark.parametrize("wrapper_depth", [0, 1])
@@ -54,10 +54,10 @@ def test_root_pipeline_program_runs_with_strict_resources(tmp_path, compile_pipe
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-    from triton.flagmega.ir import DType
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+    from flagtree.flagmega.ir import DType
+    from flagtree.flagmega.runtime import load
     module = compile_pipeline_module(reusable=reusable, wrapper_depth=wrapper_depth, program_dag=True)
     weight = ((torch.arange(128)[:, None] + torch.arange(128)[None, :]) % 7 - 3).bfloat16()
     weights = {"first_weight": weight, "second_weight": weight.roll(1, 0)} if reusable else {"weight": weight}

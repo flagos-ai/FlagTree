@@ -4,7 +4,7 @@
 from dataclasses import replace
 from pathlib import Path
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 
 
 def make_prim_module() -> fm.IRModule:

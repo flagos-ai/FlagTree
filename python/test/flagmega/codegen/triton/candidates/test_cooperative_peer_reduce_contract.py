@@ -5,8 +5,8 @@
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 from python.test.flagmega.codegen.triton.candidates.test_distributed_boxing_provider import _boxing_module
 

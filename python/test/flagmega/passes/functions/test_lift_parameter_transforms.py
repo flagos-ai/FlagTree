@@ -5,11 +5,11 @@ from dataclasses import replace
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.constants import freeze_constant_islands
-from triton.flagmega.passes.functions import lift_parameter_constant_transforms
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega.passes.functions import lift_parameter_constant_transforms
 
 
 def _module() -> fm.IRModule:

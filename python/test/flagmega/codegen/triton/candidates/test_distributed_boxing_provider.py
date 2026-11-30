@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def _boxing_module(source_type, target_type):

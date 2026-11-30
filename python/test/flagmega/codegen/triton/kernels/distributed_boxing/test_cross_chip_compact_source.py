@@ -9,8 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton import render_triton_package
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton import render_triton_package
 from .test_cross_chip_runtime import cross_chip_module
 from .test_local_narrowing import local_abi
 from .test_partial_reduce_local_abi import _prepare

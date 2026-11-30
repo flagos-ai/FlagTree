@@ -10,14 +10,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from triton.flagmega.codegen.readonly_layout_policy import ReadonlyLayoutPolicy
-from triton.flagmega.codegen.triton import describe_tir_package
-from triton.flagmega.codegen.triton.renderer import render_triton_package
-from triton.flagmega.codegen.triton.nvidia_readonly_layout import (
+from flagtree.flagmega.codegen.readonly_layout_policy import ReadonlyLayoutPolicy
+from flagtree.flagmega.codegen.triton import describe_tir_package
+from flagtree.flagmega.codegen.triton.renderer import render_triton_package
+from flagtree.flagmega.codegen.triton.nvidia_readonly_layout import (
     plan_readonly_layout,
     validate_layout_data,
 )
-from triton.flagmega.errors import ArtifactError, CodegenError
+from flagtree.flagmega.errors import ArtifactError, CodegenError
 
 from .conftest import _packed_glu_descriptor_pipeline_module
 
@@ -99,7 +99,7 @@ def test_manifest_descriptor_and_layout_digest_agree(readonly_glu_module, tmp_pa
 
 
 def test_incompatible_shared_readonly_pool_fails_before_mapping():
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule
     instance = SimpleNamespace(codegen={"triton_readonly_device_layout": {"schema": "test"}}, manifest={"rdata": {}})
     with pytest.raises(ArtifactError, match="Shared readonly.*device layout"):
         GeneratedTirCallGraphModule._load_rdata(instance, None, "cpu", 0, shared_rdata=object())
@@ -120,9 +120,9 @@ def test_unproved_physical_geometry_is_rejected_without_mutation(readonly_glu_mo
 
 def test_artifact_roundtrip_and_runtime_fresh_pool_preserve_canonical_bits(readonly_glu_module, tmp_path):
     import torch
-    from triton.flagmega.artifacts import load_artifact, write_artifact
-    from triton.flagmega.artifacts.module import refresh_artifact_codegen
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
+    from flagtree.flagmega.artifacts import load_artifact, write_artifact
+    from flagtree.flagmega.artifacts.module import refresh_artifact_codegen
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule
 
     class Checkpoint:
 

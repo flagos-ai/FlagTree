@@ -5,12 +5,12 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega.codegen.triton.microkernels import (
+from flagtree.flagmega.codegen.triton.microkernels import (
     PackedQKVMicroKernelProvider,
     TIRMicroKernelContext,
 )
-from triton.flagmega.errors import CodegenError
-from triton.flagmega.ir import kernel_dispatch_of
+from flagtree.flagmega.errors import CodegenError
+from flagtree.flagmega.ir import kernel_dispatch_of
 
 from .helpers import implementation_model, semantic_packed_qkv_module
 

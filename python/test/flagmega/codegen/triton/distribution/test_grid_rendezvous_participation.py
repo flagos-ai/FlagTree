@@ -8,8 +8,8 @@ import sys
 from pathlib import Path
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.kernel_call_renderers import _exclusive_participation_active
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import _exclusive_participation_active
 from python.test.flagmega.devices import require_nvidia_sm90
 
 
@@ -49,11 +49,11 @@ def _run_cache_pipeline(directory, schedule):
     from dataclasses import replace
 
     import torch
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule
 
     torch.set_num_threads(4)
     mesh = fm.Placement((8, 16), "yx", "bb")
@@ -118,7 +118,7 @@ def _run_cache_pipeline(directory, schedule):
     ).build()
     compiler = Compiler()
     if schedule == "bf16_mma":
-        from triton.flagmega.targets import NvidiaSm90Target
+        from flagtree.flagmega.targets import NvidiaSm90Target
 
         base = compiler.target.triton_implementation_model
         catalog = replace(

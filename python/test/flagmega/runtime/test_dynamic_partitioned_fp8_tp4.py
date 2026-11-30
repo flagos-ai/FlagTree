@@ -9,13 +9,13 @@ from pathlib import Path
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def compile_projection_handoff(local_k, *, kind='ordinary'):
-    from triton.flagmega.passes.auto_distributed.auto_distributed import AutoDistributedPass
+    from flagtree.flagmega.passes.auto_distributed.auto_distributed import AutoDistributedPass
 
     class Graph(fm.Module):
 
@@ -61,7 +61,7 @@ def compile_projection_handoff(local_k, *, kind='ordinary'):
 @pytest.mark.parametrize('kind', ('ordinary', 'persistent'))
 @pytest.mark.parametrize('local_k', (512, 3072))
 def test_complete_fp8_handoff_has_independent_CTA_and_material_part(tmp_path, local_k, kind):
-    from triton.flagmega.codegen.triton.tir_package import describe_tir_package
+    from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
     module = compile_projection_handoff(local_k, kind=kind)
     package = describe_tir_package(module)
     producer, *consumers = package['kernels']
@@ -100,9 +100,9 @@ def device_group():
 def test_GPU_dynamic_FP8_part_to_fixed_collective_graph(tmp_path, local_k, kind, device_group):
     import torch
     import torch.distributed as dist
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
 
     device, k, n = device_group, local_k * 4, 4096
     module = compile_projection_handoff(local_k, kind=kind)

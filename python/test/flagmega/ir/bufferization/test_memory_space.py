@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.bufferization import (
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.bufferization import (
     AllocationPolicy,
     AllocationStrategy,
     MemoryAllocationScope,

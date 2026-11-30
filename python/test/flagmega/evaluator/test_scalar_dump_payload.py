@@ -7,9 +7,9 @@ import json
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.diagnostics import DumpFlags, DumpManager, DumpScope
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.diagnostics import DumpFlags, DumpManager, DumpScope
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 
 
 @pytest.mark.parametrize("dtype", [dtype.value for dtype in fm.DType])

@@ -6,12 +6,12 @@ import pytest
 import torch
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.runtime import load
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.runtime import load
 
 
 def module(rows=1):

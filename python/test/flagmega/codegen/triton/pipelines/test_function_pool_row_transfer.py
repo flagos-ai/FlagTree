@@ -3,10 +3,10 @@
 """A formal row can inherit only a complete closed-call owned-pool proof."""
 from copy import deepcopy
 import pytest
-from triton.flagmega.codegen.triton.function_pool_abi import function_pool_origins
-from triton.flagmega.codegen.triton.function_pool_abi import plan_function_pool_abis
-from triton.flagmega.codegen.triton.row_transfer import validate_async_row_copy
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.function_pool_abi import function_pool_origins
+from flagtree.flagmega.codegen.triton.function_pool_abi import plan_function_pool_abis
+from flagtree.flagmega.codegen.triton.row_transfer import validate_async_row_copy
+from flagtree.flagmega.errors import CodegenError
 from python.test.flagmega.codegen.triton.pipelines.test_function_pool_alignment import bindings
 
 

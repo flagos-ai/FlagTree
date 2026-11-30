@@ -5,14 +5,14 @@
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.microkernels import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.microkernels import (
     TritonMicroKernelSelectionPolicy,
     default_triton_microkernel_registry,
 )
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.ir.memory_effect import implementation_memory_effect
-from triton.flagmega.passes.tir import materialize_kernel_prim_functions
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.ir.memory_effect import implementation_memory_effect
+from flagtree.flagmega.passes.tir import materialize_kernel_prim_functions
 
 from python.test.flagmega.codegen.triton.microkernels.helpers import StubTarget, semantic_packed_qkv_module
 from python.test.flagmega.passes.tir.test_materialize_kernel_functions import _two_add_kernels

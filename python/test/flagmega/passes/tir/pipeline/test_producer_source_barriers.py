@@ -6,9 +6,9 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir import lower_transfer_pipeline_regions
-from triton.flagmega.passes.tir.lower_transfer_pipeline_regions import _producer_needs_source_barriers
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir import lower_transfer_pipeline_regions
+from flagtree.flagmega.passes.tir.lower_transfer_pipeline_regions import _producer_needs_source_barriers
 
 from .helpers import module, pipeline_dispatch, prim_function
 from .test_interprocedural_pipeline_regions import _call, _shared_for_call

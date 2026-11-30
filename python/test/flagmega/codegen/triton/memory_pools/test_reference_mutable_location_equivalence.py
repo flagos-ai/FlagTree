@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: MIT
 """Address-equivalence rules for reference mutable memory locations."""
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.call_abi import describe_local_buffer_abi
-from triton.flagmega.codegen.triton.physical_access import emit_buffer_pointer
-from triton.flagmega.ir.bufferization import FunctionBufferPlan
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.call_abi import describe_local_buffer_abi
+from flagtree.flagmega.codegen.triton.physical_access import emit_buffer_pointer
+from flagtree.flagmega.ir.bufferization import FunctionBufferPlan
 
 
 def _distributed_type():

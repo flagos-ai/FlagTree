@@ -5,9 +5,9 @@ from itertools import product
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.ops.nn.delta_rule_block_update import DeltaRuleBlockUpdate
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.ops.nn.delta_rule_block_update import DeltaRuleBlockUpdate
 from python.test.flagmega.ir.ops.nn.delta_rule.test_block_update_types import block_types
 
 

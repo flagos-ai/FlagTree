@@ -9,26 +9,26 @@ from pathlib import Path
 
 import pytest
 
-from triton.flagmega.errors import ArtifactError, CodegenError, ImporterError
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.artifacts import load_artifact, verify_rdata, write_artifact
-from triton.flagmega.evaluator import (
+from flagtree.flagmega.errors import ArtifactError, CodegenError, ImporterError
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.artifacts import load_artifact, verify_rdata, write_artifact
+from flagtree.flagmega.evaluator import (
     CheckpointWeightResolver,
     TorchEvaluator,
     block_scaled_linear,
     create_gdn_state,
     rms_norm,
 )
-from triton.flagmega.importer import DirectoryCheckpoint, MemoryCheckpoint, Qwen35Layer0Importer, TensorInfo
-from triton.flagmega.ir import DType, verify_buffer_plan
-from triton.flagmega.passes import decompose_gated_delta_net
-from triton.flagmega.runtime import (
+from flagtree.flagmega.importer import DirectoryCheckpoint, MemoryCheckpoint, Qwen35Layer0Importer, TensorInfo
+from flagtree.flagmega.ir import DType, verify_buffer_plan
+from flagtree.flagmega.passes import decompose_gated_delta_net
+from flagtree.flagmega.runtime import (
     GeneratedTirGatedDeltaNetModule,
     create_tir_runtime,
     load as load_runtime,
 )
-from triton.flagmega.codegen.triton import describe_tir_package
-from triton.flagmega.codegen.triton.distribution import requires_distributed_grid
+from flagtree.flagmega.codegen.triton import describe_tir_package
+from flagtree.flagmega.codegen.triton.distribution import requires_distributed_grid
 
 torch = pytest.importorskip("torch")
 

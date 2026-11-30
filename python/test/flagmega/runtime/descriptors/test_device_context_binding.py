@@ -5,9 +5,9 @@
 from types import SimpleNamespace
 
 import pytest
-import triton.flagmega.runtime.module as runtime_module
-from triton.flagmega.errors import ArtifactError
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
+import flagtree.flagmega.runtime.module as runtime_module
+from flagtree.flagmega.errors import ArtifactError
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule
 
 from .helpers import single_spec
 from .test_call_graph_runtime_binding import _Prepared

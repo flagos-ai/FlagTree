@@ -8,11 +8,11 @@ from copy import deepcopy
 import pytest
 
 from python.test.flagmega.codegen.triton.test_program_source_cache import compile_pair
-from triton.flagmega.codegen.triton import render_triton_package
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.errors import ArtifactError
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.kernel_programs import verified_kernel_programs
+from flagtree.flagmega.codegen.triton import render_triton_package
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.errors import ArtifactError
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.kernel_programs import verified_kernel_programs
 
 
 def _program_metadata(path):
@@ -57,8 +57,8 @@ def test_scoped_source_metadata_remains_exactly_verified(tmp_path, corruption):
 
 
 def test_v1_full_metadata_keeps_jit_identity_and_runtime_verification(tmp_path, monkeypatch):
-    from triton.flagmega.codegen.triton import renderer
-    from triton.flagmega.codegen.triton.program_sources import LEGACY_PROGRAM_SOURCE_LAYOUT
+    from flagtree.flagmega.codegen.triton import renderer
+    from flagtree.flagmega.codegen.triton.program_sources import LEGACY_PROGRAM_SOURCE_LAYOUT
 
     module = compile_pair("tir.dense_matmul.packed_k_major_mma")
     scoped = load(write_artifact(module, tmp_path / "scoped", target="nvidia-sm90", emit_executable=True))

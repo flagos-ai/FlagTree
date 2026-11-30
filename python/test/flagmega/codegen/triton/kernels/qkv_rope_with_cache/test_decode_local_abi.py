@@ -3,7 +3,7 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import (
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import (
     prepare_kernel_calls, )
 from python.test.flagmega.codegen.triton.distribution.test_rank_generic_mesh import (
     _owner_coordinates,
@@ -308,7 +308,7 @@ def test_sequence_advance_waits_for_all_cache_position_readers(tmp_path):
     import importlib.util
     import torch
     import triton
-    from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
+    from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
     if not torch.cuda.is_available():
         pytest.skip('requires a GPU')
     split = {

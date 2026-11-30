@@ -3,9 +3,9 @@
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.passes.tir.fuse_partial_rms_packed_dense_matmul_glu import fuse_partial_rms_packed_dense_matmul_glu
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.passes.tir.fuse_partial_rms_packed_dense_matmul_glu import fuse_partial_rms_packed_dense_matmul_glu
 
 
 def graph(*, extra=None, norm_attrs=None, vector=True):
@@ -82,7 +82,7 @@ def test_late_placement_rejected():
 
 
 def explicit_target():
-    from triton.flagmega.targets import NvidiaSm90Target
+    from flagtree.flagmega.targets import NvidiaSm90Target
     model = NvidiaSm90Target().triton_implementation_model
     base = model.implementation('tir.dense_matmul_glu.packed_tensor_descriptor_table_paired_smem_pipeline_inline_gemv')
     donor = model.implementation('tir.dense_matmul_glu.packed_tensor_descriptor_paired_smem_pipeline_full_lhs_gemv')
@@ -101,14 +101,14 @@ def explicit_target():
 
 @pytest.fixture(scope='module')
 def compiled_partial():
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega.compiler import Compiler
     compiler = Compiler()
     compiler.target = explicit_target()
     return compiler.compile(fuse_partial_rms_packed_dense_matmul_glu(graph(extra='raw'), partial_group_size=32)).module
 
 
 def test_normal_planner_has_real_raw_and_partial_chip_backing(compiled_partial):
-    from triton.flagmega.codegen.triton import describe_tir_package
+    from flagtree.flagmega.codegen.triton import describe_tir_package
     plan = fm.verify_buffer_plan(compiled_partial)
     raw, stats = (plan.buffer_map[name] for name in ('raw', 'stats'))
     for buffer in (raw, stats):
@@ -133,9 +133,9 @@ def test_normal_planner_has_real_raw_and_partial_chip_backing(compiled_partial):
                                          ('scalar_dtype', 'bfloat16'), ('pool_scope_local', True)])
 def test_encoder_rejects_invalid_partial_backing(compiled_partial, field, value):
     from copy import deepcopy
-    from triton.flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
-    from triton.flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_glu_call
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
+    from flagtree.flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_glu_call
+    from flagtree.flagmega.errors import CodegenError
     binding = describe_function_runtime_binding(compiled_partial)
     raw = deepcopy(next(c for c in binding['call_abi']['kernel_calls'] if c['family'] == 'dense_matmul_glu'))
     raw['inputs'][5]['buffers'][0]['abi'][field] = value
@@ -144,7 +144,7 @@ def test_encoder_rejects_invalid_partial_backing(compiled_partial, field, value)
 
 
 def test_partial_variant_not_offered_to_three_input_glu():
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega.compiler import Compiler
     compiler = Compiler()
     compiler.target = explicit_target()
     proposed = compiler.compile(graph(), stop_after='propose-tir').module

@@ -1,9 +1,9 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed import DistributedCandidateContext
-from triton.flagmega.passes.auto_distributed.providers import BinaryCandidateProvider
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed import DistributedCandidateContext
+from flagtree.flagmega.passes.auto_distributed.providers import BinaryCandidateProvider
 
 
 def _context(last_extent: int) -> DistributedCandidateContext:

@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: MIT
 """Compile and invoke a single convolution through the normal stateful ABI."""
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule
 
 
 def execute_convolution(tmp_path, torch, inputs, weight, history, *, tokens_per_call=1, **attrs):

@@ -4,9 +4,9 @@
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import rdata
-from triton.flagmega.passes.tir.bufferize import BufferizationOptions
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import rdata
+from flagtree.flagmega.passes.tir.bufferize import BufferizationOptions
 
 
 class MetadataCheckpoint:

@@ -5,10 +5,10 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import IRSchemaError, IRVerificationError
-from triton.flagmega.targets import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import IRSchemaError, IRVerificationError
+from flagtree.flagmega.targets import (
     FttTargetOptions,
     NvidiaSm90Target,
     PyFttTargetOptions,

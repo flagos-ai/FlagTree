@@ -5,11 +5,11 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega.compiler import Compiler
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
-from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagtree.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 from python.test.flagmega.codegen.triton.kernels.sparse_experts import helpers
 from python.test.flagmega.sparse_experts.helpers import operand_types
@@ -132,9 +132,9 @@ def test_pipeline_large_shared_tile_uses_multiple_tma_boxes(definition, dtype, m
 def test_pipeline_reads_router_ids_written_in_the_same_invocation(definition, view_kind, tmp_path):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+    from flagtree.flagmega.runtime import load
 
     mesh = fm.Placement((2, 4), "yx", "bb")
     b = fm.SBP.broadcast()
@@ -175,7 +175,7 @@ def test_pipeline_reads_router_ids_written_in_the_same_invocation(definition, vi
     compiler = Compiler()
     compiler.target = pipeline_target()
     compiled = compiler.compile(graph).module
-    from triton.flagmega.ir.tir.visitor import TIRVisitor
+    from flagtree.flagmega.ir.tir.visitor import TIRVisitor
 
     class CheckProducerReads(TIRVisitor):
 

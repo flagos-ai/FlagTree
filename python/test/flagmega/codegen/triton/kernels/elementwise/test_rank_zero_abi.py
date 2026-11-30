@@ -6,11 +6,11 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton import describe_tir_package, render_tir_package
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton import describe_tir_package, render_tir_package
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
 
 
 @pytest.mark.parametrize("variant,tile", (("add", 256), ("mul", 1), ("silu", 1), ("cast", 256)))

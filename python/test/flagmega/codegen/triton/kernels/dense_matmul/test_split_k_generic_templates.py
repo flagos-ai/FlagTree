@@ -10,7 +10,7 @@ rendering with "No Triton template implements dense_matmul/split_k_...".
 
 import pytest
 
-from triton.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
 
 _VARIANTS = ("split_k_gemv", "split_k_packed_k_major_gemv")
 _PORTABLE_TARGETS = [

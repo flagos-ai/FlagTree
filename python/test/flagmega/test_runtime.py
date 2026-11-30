@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import pytest
 
-import triton.flagmega.runtime.prepared as prepared_runtime
-from triton.flagmega.artifacts import load_artifact, write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import RuntimeContractError
-from triton.flagmega import ir as fm
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.runtime import PreparedKernel, ResourceContract, load, prepare_jit_kernel
+import flagtree.flagmega.runtime.prepared as prepared_runtime
+from flagtree.flagmega.artifacts import load_artifact, write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import RuntimeContractError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.runtime import PreparedKernel, ResourceContract, load, prepare_jit_kernel
 
 
 class _Metadata:

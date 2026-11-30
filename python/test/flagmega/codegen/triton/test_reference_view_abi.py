@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega.codegen.triton.tir_package import describe_tir_package, render_tir_package
-from triton.flagmega.compiler import Compiler
+from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package, render_tir_package
+from flagtree.flagmega.compiler import Compiler
 from python.test.flagmega.passes.tir.bufferize.test_ref_slice import state_slice_graph
 
 

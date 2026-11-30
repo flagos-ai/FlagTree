@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: MIT
 """Publication changes a private replica and all its views to caller storage."""
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.bufferization import AllocationStrategy, MemoryAllocationScope, MemorySharingScope, MemorySpace
-from triton.flagmega.passes.tir.bufferize import BufferizationOptions
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.bufferization import AllocationStrategy, MemoryAllocationScope, MemorySharingScope, MemorySpace
+from flagtree.flagmega.passes.tir.bufferize import BufferizationOptions
 
 
 def test_escaping_shard_view_recomputes_backing_after_result_promotion():

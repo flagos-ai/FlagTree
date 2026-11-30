@@ -4,7 +4,7 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
 
 
 @pytest.mark.parametrize("execution_kind", [

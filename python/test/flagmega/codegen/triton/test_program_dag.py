@@ -8,19 +8,19 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.codegen.triton import render_triton_package
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import ArtifactError, CodegenError, IRVerificationError, RuntimeContractError
-from triton.flagmega.ir import verify_buffer_plan
-from triton.flagmega.ir.program_order import program_ancestors, program_stream_indices
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.kernel_programs import verified_kernel_programs
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
-from triton.flagmega.runtime.prepared import ResourceContract
-from triton.flagmega.runtime.program_dag import verify_joint_resources
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.codegen.triton import render_triton_package
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import ArtifactError, CodegenError, IRVerificationError, RuntimeContractError
+from flagtree.flagmega.ir import verify_buffer_plan
+from flagtree.flagmega.ir.program_order import program_ancestors, program_stream_indices
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.kernel_programs import verified_kernel_programs
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+from flagtree.flagmega.runtime.prepared import ResourceContract
+from flagtree.flagmega.runtime.program_dag import verify_joint_resources
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 from python.test.flagmega.codegen.triton.test_kernel_programs import compile_programs, import_source
 
@@ -157,7 +157,7 @@ def test_dag_entry_allocation_ends_after_its_last_ordered_reader(tmp_path):
     module = compile_programs(export_mid=False, dependencies=((), ("program_first", )))
     plan = verify_buffer_plan(module)
     first = plan.buffer_map[dict(plan.function_map[module.entry].values)["first"][0]]
-    from triton.flagmega.passes.functions.graph import function_nodes
+    from flagtree.flagmega.passes.functions.graph import function_nodes
 
     indexes = {n.id: i for i, n in enumerate(function_nodes(module, module.function_map[module.entry]))}
     assert first.mem_span.buffer.live_start == indexes["first"]

@@ -5,11 +5,11 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
-from triton.flagmega.rules import DataflowRewriter
-from triton.flagmega.rules.ftt.decompose_paged_attention import decompose_paged_attention_rule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
+from flagtree.flagmega.rules import DataflowRewriter
+from flagtree.flagmega.rules.ftt.decompose_paged_attention import decompose_paged_attention_rule
 from python.test.flagmega.rules.ftt.test_decompose_paged_attention import _Graph
 
 

@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.nn.delta_rule_gates import DeltaRuleGates
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.nn.delta_rule_gates import DeltaRuleGates
 from python.test.flagmega.ir.ops.nn.delta_rule.test_gates_types import gate_types
 from python.test.flagmega.passes.auto_distributed.test_router_primitive_providers import candidates_for
 

@@ -4,16 +4,16 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.microkernels.materialization import materialize_shared_workspace_buffers
-from triton.flagmega.ir.tir.kernel_definition import replace_kernel_callables, replace_kernel_dispatch
-from triton.flagmega.passes.tir import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.microkernels.materialization import materialize_shared_workspace_buffers
+from flagtree.flagmega.ir.tir.kernel_definition import replace_kernel_callables, replace_kernel_dispatch
+from flagtree.flagmega.passes.tir import (
     bind_prim_function_buffers,
     materialize_execution_functions,
     materialize_kernel_prim_functions,
 )
-from triton.flagmega.passes.tir.bufferize import plan_memory_synchronization
-from triton.flagmega.targets.nvidia import NvidiaSm90Machine
+from flagtree.flagmega.passes.tir.bufferize import plan_memory_synchronization
+from flagtree.flagmega.targets.nvidia import NvidiaSm90Machine
 
 from python.test.flagmega.gdn.recurrent_helpers import recurrent_case
 

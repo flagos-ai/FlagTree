@@ -3,15 +3,15 @@
 
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import (
     DictWeightResolver,
     PagedAttentionStateConfig,
     TorchEvaluator,
     create_paged_attention_state,
 )
-from triton.flagmega.rules import DataflowRewriter
-from triton.flagmega.rules.ftt.decompose_paged_attention import (
+from flagtree.flagmega.rules import DataflowRewriter
+from flagtree.flagmega.rules.ftt.decompose_paged_attention import (
     decompose_paged_attention_rule, )
 
 

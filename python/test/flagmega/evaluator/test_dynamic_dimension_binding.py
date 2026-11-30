@@ -4,9 +4,9 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import EvaluationError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import EvaluationError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 
 
 def _dynamic_add_module():

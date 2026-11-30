@@ -5,7 +5,7 @@ import importlib.util
 
 import pytest
 
-from triton.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
 
 _GENERIC = KernelTemplateSpec("qkv_parallel_linear", "packed_fused_gemv")
 _AMD = KernelTemplateSpec("qkv_parallel_linear", "packed_fused_gemv", "amd", "gfx1100")

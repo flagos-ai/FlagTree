@@ -1,10 +1,10 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.functions import post_function_boundary_pack_propagation
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.functions import post_function_boundary_pack_propagation
+from flagtree.flagmega.targets import NvidiaSm90Target
 import pytest
 import torch
 

@@ -1,9 +1,9 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.bufferization import AliasKind
-from triton.flagmega.ir.ops.ftt.add_norm_stats import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.bufferization import AliasKind
+from flagtree.flagmega.ir.ops.ftt.add_norm_stats import (
     AddNormStats, )
 
 

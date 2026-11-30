@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError, IRVerificationError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError, IRVerificationError
 
 
 def _buffer(name: str, *, role: str = "workspace") -> fm.Buffer:

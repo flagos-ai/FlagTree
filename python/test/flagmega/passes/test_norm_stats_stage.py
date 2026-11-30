@@ -1,9 +1,9 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.stages import get_stage, next_stage
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.stages import get_stage, next_stage
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 class _Module(fm.Module):

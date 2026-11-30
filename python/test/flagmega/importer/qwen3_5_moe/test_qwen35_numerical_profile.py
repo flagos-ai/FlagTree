@@ -6,18 +6,18 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import ImporterError
-from triton.flagmega.importer import apply_numerical_profile, import_model
-from triton.flagmega.importer.numerics import VLLM_AE10_INDUCTOR_LEVEL3
-from triton.flagmega.ir.ops.nn.gdn_recurrent_core import GatedDeltaNetRecurrentCore
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import ImporterError
+from flagtree.flagmega.importer import apply_numerical_profile, import_model
+from flagtree.flagmega.importer.numerics import VLLM_AE10_INDUCTOR_LEVEL3
+from flagtree.flagmega.ir.ops.nn.gdn_recurrent_core import GatedDeltaNetRecurrentCore
 from python.test.flagmega.importer.qwen3_5_moe.helpers import checkpoint
 
 
 def test_prefill_norm_parameter_rounding_survives_decomposition():
     import torch
-    from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-    from triton.flagmega.passes.target_independent import decompose_complex_ops
+    from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+    from flagtree.flagmega.passes.target_independent import decompose_complex_ops
 
     module = import_model(checkpoint(), numerical_profile=VLLM_AE10_INDUCTOR_LEVEL3, mode="prefill", num_tokens=32)
     rounded = next(n for n in module.nodes if n.id.endswith("recurrent.norm_weight_bf16"))
@@ -198,7 +198,7 @@ def test_native_prefill_uses_explicit_block_stages_instead_of_decode_recurrence(
 @pytest.mark.parametrize("tokens", [513, 1024, 2048])
 def test_cp_prefill_contract_exposes_cross_chunk_transfer(tokens):
     from dataclasses import replace
-    from triton.flagmega.importer import MemoryCheckpoint
+    from flagtree.flagmega.importer import MemoryCheckpoint
     from python.test.flagmega.importer.qwen3_5_moe.helpers import configuration
     config = configuration()
     config["text_config"].update(linear_key_head_dim=128, linear_value_head_dim=128)
@@ -233,10 +233,10 @@ def test_cp_prefill_contract_exposes_cross_chunk_transfer(tokens):
 
 def test_wide_residual_and_moe_additions_follow_independent_arithmetic():
     torch = pytest.importorskip("torch")
-    from triton.flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator
-    from triton.flagmega.importer import Qwen35MoeImporter
-    from triton.flagmega.ir.ops.nn._gdn_state import create_gdn_state
-    from triton.flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
+    from flagtree.flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator
+    from flagtree.flagmega.importer import Qwen35MoeImporter
+    from flagtree.flagmega.ir.ops.nn._gdn_state import create_gdn_state
+    from flagtree.flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
     source = checkpoint(with_values=True)
     importer = Qwen35MoeImporter(source)
     module = apply_numerical_profile(importer.import_module(), VLLM_AE10_INDUCTOR_LEVEL3)

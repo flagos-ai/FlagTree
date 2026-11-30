@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton.descriptor_abi import device_descriptor_request
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.descriptor_abi import device_descriptor_request
+from flagtree.flagmega.errors import CodegenError
 
 
 @pytest.mark.parametrize("shape,capacity,matrix,swizzle,box", [

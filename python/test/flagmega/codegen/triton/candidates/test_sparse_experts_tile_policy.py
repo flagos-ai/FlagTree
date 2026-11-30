@@ -5,11 +5,11 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega.codegen.triton.candidates.core import TritonCandidateContext
-from triton.flagmega.codegen.triton.candidates.sparse_experts import SparseExpertsCandidateProvider
-from triton.flagmega.errors import CodegenError
-from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.codegen.triton.candidates.core import TritonCandidateContext
+from flagtree.flagmega.codegen.triton.candidates.sparse_experts import SparseExpertsCandidateProvider
+from flagtree.flagmega.errors import CodegenError
+from flagtree.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagtree.flagmega.targets import NvidiaSm90Target
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import stage_module
 
 
@@ -31,7 +31,7 @@ def test_static_tile_catalog_uses_scalar_owner_local_extents(n, k, distributed, 
     for candidate in proposal.candidates:
         assert all(candidate.parameters[name] == value
                    for name, value in model.implementation(candidate.id).parameters.items())
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega.compiler import Compiler
     compiler = Compiler()
     compiler.target = NvidiaSm90Target(triton_implementation_model=model)
     assert compiler.compile(module).module.stage == "bufferized_tir"
@@ -56,7 +56,7 @@ def test_invalid_local_n_constraint_is_rejected(minimum):
 
 
 def test_bounded_dynamic_local_capacity_is_supported():
-    from triton.flagmega import ir as fm
+    from flagtree.flagmega import ir as fm
     module = stage_module(SparseExpertsGateUp, hidden=2048, intermediate=128, tokens=1)
     node = module.node_map["expert_stage"]
     node = replace(node, type=fm.tensor_type("bfloat16", (1, 3, fm.dim("n", minimum=1, maximum=128))))

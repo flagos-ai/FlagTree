@@ -4,11 +4,11 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.runtime import load
-from triton.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
 
 
 def test_catalog_does_not_serialize_wide_norm_domains_into_half_cta_tiles():

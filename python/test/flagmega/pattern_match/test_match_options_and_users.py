@@ -7,8 +7,8 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega import pattern_match as pm
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega import pattern_match as pm
 
 
 def _module_with_dead_node() -> fm.IRModule:

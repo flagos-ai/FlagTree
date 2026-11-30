@@ -3,18 +3,18 @@
 
 
 def test_public_namespaces_import():
-    import triton.flagmega
-    import triton.flagmega.diagnostics
-    import triton.flagmega.egraph
-    import triton.flagmega.evaluator
-    import triton.flagmega.importer
-    import triton.flagmega.ir
-    import triton.flagmega.passes
-    import triton.flagmega.pattern_match
-    import triton.flagmega.rules
-    import triton.flagmega.runtime
-    import triton.flagmega.targets
+    import flagtree.flagmega
+    import flagtree.flagmega.diagnostics
+    import flagtree.flagmega.egraph
+    import flagtree.flagmega.evaluator
+    import flagtree.flagmega.importer
+    import flagtree.flagmega.ir
+    import flagtree.flagmega.passes
+    import flagtree.flagmega.pattern_match
+    import flagtree.flagmega.rules
+    import flagtree.flagmega.runtime
+    import flagtree.flagmega.targets
 
-    assert triton.flagmega.__version__.startswith("0.1")
-    assert triton.flagmega.load is triton.flagmega.runtime.load
-    assert triton.flagmega.DumpFlags.PassIR is triton.flagmega.DumpFlags.PASS_IR
+    assert flagtree.flagmega.__version__.startswith("0.1")
+    assert flagtree.flagmega.load is flagtree.flagmega.runtime.load
+    assert flagtree.flagmega.DumpFlags.PassIR is flagtree.flagmega.DumpFlags.PASS_IR

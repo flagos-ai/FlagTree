@@ -4,13 +4,13 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
-from triton.flagmega.ir.ops.nn.gdn_convolution import gated_delta_net_convolution
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
+from flagtree.flagmega.ir.ops.nn.gdn_convolution import gated_delta_net_convolution
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule
 from python.test.flagmega.devices import require_nvidia_sm90
 
 

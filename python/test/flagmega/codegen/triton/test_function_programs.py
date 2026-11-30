@@ -5,15 +5,15 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.codegen.triton import render_triton_package
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import CodegenError, IRVerificationError
-from triton.flagmega.passes.functions import outline_function_stages
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.codegen.triton import render_triton_package
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import CodegenError, IRVerificationError
+from flagtree.flagmega.passes.functions import outline_function_stages
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 from python.test.flagmega.passes.functions.test_outline_stages import STAGES, reusable_graph
 
@@ -62,7 +62,7 @@ def test_outlined_calls_use_normal_typed_allocation_codegen_and_resume(tmp_path,
     package = render_triton_package(reloaded, tmp_path / "source")
     assert len(package["kernels"]) == 12
     assert len(package["device_functions"]) == 6
-    from triton.flagmega.passes.functions import function_nodes
+    from flagtree.flagmega.passes.functions import function_nodes
     assert sum(n.op == "tir.call" and n.attrs["callee"] in module.kernel_callable_map for f in module.functions
                if f.name != module.entry for n in function_nodes(module, f)) == 6
     streams = {p["symbol"]: p["stream_index"] for p in package["kernels"]}

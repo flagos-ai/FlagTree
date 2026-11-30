@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.ir import DType, IRBuilder, make_buffer_plan, tensor_type
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.ir import DType, IRBuilder, make_buffer_plan, tensor_type
 
 
 def _grouped_module(indices=(0, 1, 2), *, count=3):

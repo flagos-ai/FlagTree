@@ -3,9 +3,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.selection import override_plan
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.selection import override_plan
 
 
 def _elementwise_module(op: str) -> fm.IRModule:
@@ -76,7 +76,7 @@ def test_every_published_matmul_layout_reaches_executable_tir(candidate_id):
 
 
 def test_semantic_rules_remain_target_independent_and_can_enumerate_other_axes():
-    from triton.flagmega.rules.ftt.vectorize import VectorizeBinary, VectorizeMatMul
+    from flagtree.flagmega.rules.ftt.vectorize import VectorizeBinary, VectorizeMatMul
 
     binary = _elementwise_module("math.add")
     matmul = _matmul_module()

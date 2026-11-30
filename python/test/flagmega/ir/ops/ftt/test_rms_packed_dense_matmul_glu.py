@@ -5,10 +5,10 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.core import get_definition
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.core import get_definition
 
 
 def _arguments(k=128, n=64):
@@ -33,7 +33,7 @@ def test_explicit_raw_rms_glu_has_a_registered_five_input_contract():
 
 
 def test_ordinary_glu_correctly_rejects_unnormalized_fp32():
-    from triton.flagmega.ir.ops.nn.packed_dense_matmul_glu import PackedDenseMatMulGlu
+    from flagtree.flagmega.ir.ops.nn.packed_dense_matmul_glu import PackedDenseMatMulGlu
     raw, _, _, gate, up = _arguments()
     with pytest.raises(IRSchemaError, match='dtype/K'):
         PackedDenseMatMulGlu.prepare((raw, gate, up), {})
@@ -57,7 +57,7 @@ def _module():
 
 
 def test_evaluator_preserves_bf16_normalized_and_projection_boundaries():
-    from triton.flagmega.ir.ops.tensors._k_major import unpack_k_major_weight
+    from flagtree.flagmega.ir.ops.tensors._k_major import unpack_k_major_weight
     torch.manual_seed(42)
     module = _module()
     values = {
@@ -85,7 +85,7 @@ def test_evaluator_preserves_bf16_normalized_and_projection_boundaries():
 def test_three_level_reduction_matches_independent_separate_rn_hierarchy_witness():
     from pathlib import Path
     import numpy as np
-    from triton.flagmega.ir.ops.ftt.rms_packed_dense_matmul_glu import hierarchical_square_sum
+    from flagtree.flagmega.ir.ops.ftt.rms_packed_dense_matmul_glu import hierarchical_square_sum
     fixture = np.load(Path(__file__).parents[3] / 'data/native_post_rms_three_level.npz')
     actual = hierarchical_square_sum(torch.from_numpy(fixture['raw']),
                                      {'norm_tree_group_size': 16, 'norm_partial_group_size': 32}, torch)

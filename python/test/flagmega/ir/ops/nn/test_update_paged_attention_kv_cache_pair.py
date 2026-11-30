@@ -8,14 +8,14 @@ from math import prod
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega import pattern_match as pm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig, create_paged_attention_state
-from triton.flagmega.ir.ops.tensors.pack import pack_physical
-from triton.flagmega.passes.rewriter import DataflowPass
-from triton.flagmega.rules.neutral.form_paged_attention_kv_cache_pair import form_paged_attention_kv_cache_pair_rule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega import pattern_match as pm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig, create_paged_attention_state
+from flagtree.flagmega.ir.ops.tensors.pack import pack_physical
+from flagtree.flagmega.passes.rewriter import DataflowPass
+from flagtree.flagmega.rules.neutral.form_paged_attention_kv_cache_pair import form_paged_attention_kv_cache_pair_rule
 
 LAYOUTS = tuple(permutations(('seq', 'head', 'dim')))
 
@@ -200,8 +200,8 @@ def test_pair_rejects_incomplete_or_mismatched_slots(mode):
 
 
 def test_distribution_offers_block_shards_and_materialized_chip_publication():
-    from triton.flagmega.passes.auto_distributed import DistributedCandidateContext
-    from triton.flagmega.passes.auto_distributed.inference_providers import TypeInferenceCandidateProvider
+    from flagtree.flagmega.passes.auto_distributed import DistributedCandidateContext
+    from flagtree.flagmega.passes.auto_distributed.inference_providers import TypeInferenceCandidateProvider
     config = PagedAttentionStateConfig(3, 4, 32)
     module = PairModule(config, lanes=(8, )).build()
     node = module.node_map['update']

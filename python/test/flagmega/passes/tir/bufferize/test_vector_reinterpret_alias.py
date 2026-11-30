@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.bufferization import AliasKind
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.bufferization import AliasKind
 
 
 def test_vector_reinterpret_view_preserves_the_exact_memspan():

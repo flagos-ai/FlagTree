@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: MIT
 """QKV and normalization collectives must remain outside RoPE."""
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.nn._paged_attention_state import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import (
     PagedAttentionStateConfig, )
-from triton.flagmega.passes.tir.fuse_distributed_ops import fuse_distributed_ops
+from flagtree.flagmega.passes.tir.fuse_distributed_ops import fuse_distributed_ops
 
 
 def _distributed(value_type, policies, placement, partial=None):

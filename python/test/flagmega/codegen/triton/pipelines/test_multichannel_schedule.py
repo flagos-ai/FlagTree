@@ -4,18 +4,18 @@
 from copy import deepcopy
 from dataclasses import replace
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import (
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import (
     _bind_transfer_pipeline_parameters, )
-from triton.flagmega.codegen.triton.pipeline_source import (
+from flagtree.flagmega.codegen.triton.pipeline_source import (
     _Context,
     _PipelineSourceBuilder,
 )
-from triton.flagmega.codegen.triton.tir_package import (
+from flagtree.flagmega.codegen.triton.tir_package import (
     describe_tir_package,
     render_tir_package,
 )
-from triton.flagmega.ir import KernelInvoke
-from triton.flagmega.ir.tir import iter_tir_children
+from flagtree.flagmega.ir import KernelInvoke
+from flagtree.flagmega.ir.tir import iter_tir_children
 
 
 def _pipeline_call(module):

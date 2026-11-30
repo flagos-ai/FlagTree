@@ -8,12 +8,12 @@ from math import ceil, prod
 from types import SimpleNamespace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.targets.nvidia.block_fp8 import block_fp8_cooperative_implementations
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.targets.nvidia.block_fp8 import block_fp8_cooperative_implementations
 
 IDENTITY = "tir.block_fp8.cooperative_wgmma"
 
@@ -187,8 +187,8 @@ def test_projection_complete_stage_bitwise(tmp_path, n, k, lanes, warps, distrib
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule
 
     placement = fm.Placement((8, 16), "yx", "bb") if distributed else None
     graph = projection_graph(n=n, k=k, lanes=lanes, placement=placement, readonly=True)
@@ -257,7 +257,7 @@ def test_projection_candidate_keeps_its_numerical_contract(quantization, block_k
 
 @pytest.fixture(scope="module", params=("cbb", "bcb"))
 def projection_raw(request):
-    from triton.flagmega.codegen.triton.call_abi import describe_kernel_call_abis
+    from flagtree.flagmega.codegen.triton.call_abi import describe_kernel_call_abis
 
     placement = (fm.Placement((4, 8, 16), "cyx", "cbb") if request.param == "cbb" else fm.Placement(
         (8, 4, 16), "ycx", "bcb"))
@@ -274,7 +274,7 @@ def projection_raw(request):
 @pytest.mark.parametrize("chip", [0, 3])
 def test_projection_chip_addresses_follow_the_actual_compact_abi(projection_raw, chip):
     import torch
-    from triton.flagmega.codegen.triton.kernel_call_renderers import _block_fp8_call
+    from flagtree.flagmega.codegen.triton.kernel_call_renderers import _block_fp8_call
 
     raw, levels = projection_raw
     call = _block_fp8_call(deepcopy(raw))
@@ -335,8 +335,8 @@ def test_projection_chip_addresses_follow_the_actual_compact_abi(projection_raw,
     ],
 )
 def test_projection_rejects_unproved_physical_access(projection_raw, group, formal, changes):
-    from triton.flagmega.codegen.triton.kernel_call_renderers import _block_fp8_call
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.codegen.triton.kernel_call_renderers import _block_fp8_call
+    from flagtree.flagmega.errors import CodegenError
 
     raw = deepcopy(projection_raw[0])
     argument = next(value for value in raw[group] if value["formal"] == formal)

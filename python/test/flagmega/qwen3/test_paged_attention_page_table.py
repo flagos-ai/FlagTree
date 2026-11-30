@@ -4,8 +4,8 @@
 
 import pytest
 
-from triton.flagmega.errors import EvaluationError
-from triton.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
+from flagtree.flagmega.errors import EvaluationError
+from flagtree.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
 
 torch = pytest.importorskip("torch")
 

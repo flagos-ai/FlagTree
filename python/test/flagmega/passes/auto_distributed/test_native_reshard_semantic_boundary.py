@@ -4,9 +4,9 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
 
 
 @pytest.mark.parametrize("adapter", ["distributed.boxing", "distributed.sharded_view"])

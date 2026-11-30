@@ -62,7 +62,7 @@ def test_non_tensor_allocator_without_marker_is_refused():
 
 
 def test_prepared_scratch_view_declares_pre_zeroed():
-    from triton.flagmega.runtime.prepared import _ScratchBufferView
+    from flagtree.flagmega.runtime.prepared import _ScratchBufferView
 
     assert getattr(_ScratchBufferView, "pre_zeroed", False) is True
     # The prepared view hides zero_/fill_ on purpose; pre_zeroed lets the

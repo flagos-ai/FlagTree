@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega.errors import ImporterError
-from triton.flagmega.importer import ModelImporterRegistry, ModelImporterSpec, importer_registry
+from flagtree.flagmega.errors import ImporterError
+from flagtree.flagmega.importer import ModelImporterRegistry, ModelImporterSpec, importer_registry
 
 
 def _layer(_source, _layer, _revision):

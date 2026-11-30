@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.math.packed_block_scaled_matmul import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.math.packed_block_scaled_matmul import (
     PackedBlockScaledMatMul, )
 
 

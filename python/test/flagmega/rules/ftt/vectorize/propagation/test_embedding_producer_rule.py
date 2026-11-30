@@ -4,10 +4,10 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.rules import DataflowRewriter
-from triton.flagmega.rules.ftt.vectorize.propagation.embedding import embedding_producer_rule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.rules import DataflowRewriter
+from flagtree.flagmega.rules.ftt.vectorize.propagation.embedding import embedding_producer_rule
 
 
 def graph(indices_shape, old_lanes, axes, distributed=False):

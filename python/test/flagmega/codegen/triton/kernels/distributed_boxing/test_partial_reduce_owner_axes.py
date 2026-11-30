@@ -11,8 +11,8 @@ axis turns one partial into 256 partials and creates a 256x256 register tile.
 import numpy as np
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
 
 from .test_partial_reduce_local_abi import _abi, _raw
 

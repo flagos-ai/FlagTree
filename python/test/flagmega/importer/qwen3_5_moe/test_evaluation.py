@@ -3,12 +3,12 @@
 
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import CheckpointWeightResolver, DictWeightResolver, TorchEvaluator
-from triton.flagmega.importer import Qwen35MoeImporter
-from triton.flagmega.importer.qwen3_5_moe.decoder import rms_norm
-from triton.flagmega.ir.ops.nn._gdn_state import create_gdn_state
-from triton.flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import CheckpointWeightResolver, DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.importer import Qwen35MoeImporter
+from flagtree.flagmega.importer.qwen3_5_moe.decoder import rms_norm
+from flagtree.flagmega.ir.ops.nn._gdn_state import create_gdn_state
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
 from python.test.flagmega.importer.qwen3_5_moe.helpers import checkpoint
 
 

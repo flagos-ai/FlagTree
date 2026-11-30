@@ -6,9 +6,9 @@ import json
 
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.diagnostics import DumpFlags, DumpManager, DumpScope
-from triton.flagmega.evaluator.dump import EvaluatorDumpWriter
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.diagnostics import DumpFlags, DumpManager, DumpScope
+from flagtree.flagmega.evaluator.dump import EvaluatorDumpWriter
 
 
 def test_mapping_and_nested_field_paths_do_not_overwrite_payloads(tmp_path):

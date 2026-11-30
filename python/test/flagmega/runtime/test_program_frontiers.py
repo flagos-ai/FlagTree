@@ -8,10 +8,10 @@ import random
 
 import pytest
 
-from triton.flagmega.errors import RuntimeContractError
-from triton.flagmega.ir.program_order import program_ancestors, program_stream_indices
-from triton.flagmega.runtime.prepared import ResourceContract
-from triton.flagmega.runtime.program_dag import verify_joint_resources
+from flagtree.flagmega.errors import RuntimeContractError
+from flagtree.flagmega.ir.program_order import program_ancestors, program_stream_indices
+from flagtree.flagmega.runtime.prepared import ResourceContract
+from flagtree.flagmega.runtime.program_dag import verify_joint_resources
 
 
 def prefix_fork():
@@ -137,7 +137,7 @@ def test_repeated_prefix_fork_join_reuses_two_streams_without_unrolling_a_body()
 
 
 def test_weighted_frontier_matches_exhaustive_subset_oracle():
-    from triton.flagmega.runtime.program_resources import maximum_antichain_weight
+    from flagtree.flagmega.runtime.program_resources import maximum_antichain_weight
 
     generator = random.Random(81614)
     for count in range(9):

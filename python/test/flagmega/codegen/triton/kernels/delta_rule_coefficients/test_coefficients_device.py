@@ -3,7 +3,7 @@
 
 import pytest
 
-from triton.flagmega.ir.ops.nn.delta_rule_coefficients import delta_rule_coefficients
+from flagtree.flagmega.ir.ops.nn.delta_rule_coefficients import delta_rule_coefficients
 from python.test.flagmega.codegen.triton.kernels.delta_rule_coefficients.helpers import execute_coefficients
 
 

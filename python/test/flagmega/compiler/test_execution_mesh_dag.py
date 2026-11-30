@@ -6,17 +6,17 @@ from dataclasses import replace
 import importlib.util
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.codegen.triton import render_triton_package
-from triton.flagmega.codegen.triton.execution_programs import plan_execution_programs
-from triton.flagmega.codegen.triton.kernel_dispatch import selected_kernel_nodes
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import ArtifactError
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.kernel_programs import verified_kernel_programs
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.codegen.triton import render_triton_package
+from flagtree.flagmega.codegen.triton.execution_programs import plan_execution_programs
+from flagtree.flagmega.codegen.triton.kernel_dispatch import selected_kernel_nodes
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import ArtifactError
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.kernel_programs import verified_kernel_programs
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def compile_mesh_fork():

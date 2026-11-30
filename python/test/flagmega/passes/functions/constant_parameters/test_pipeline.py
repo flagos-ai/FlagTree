@@ -3,10 +3,10 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.stages import next_stage
-from triton.flagmega.passes.functions import function_nodes
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.stages import next_stage
+from flagtree.flagmega.passes.functions import function_nodes
 from .helpers import module
 
 

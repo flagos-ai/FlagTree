@@ -4,13 +4,13 @@
 
 import pytest
 import torch
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.ir import DType
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
-from triton.flagmega.selection import apply_plan, override_plan
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.ir import DType
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagtree.flagmega.selection import apply_plan, override_plan
 
 from python.test.flagmega.ir.ops.nn.test_requantize_block_scaled_fp8 import Requantized, _simple_weights
 

@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed.policy import _peel_vector_operand
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed.policy import _peel_vector_operand
 
 
 def boundary(dtype):

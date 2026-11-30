@@ -9,12 +9,12 @@ import numpy as np
 import pytest
 import torch
 from safetensors.numpy import save_file
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import pack_rdata, verify_rdata
-from triton.flagmega.importer import DirectoryCheckpoint
-from triton.flagmega.passes.constants import freeze_constant_islands
-from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import pack_rdata, verify_rdata
+from flagtree.flagmega.importer import DirectoryCheckpoint
+from flagtree.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega.passes.tir.bufferize.planner import BufferizationOptions
+from flagtree.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 
 def fixture(tmp_path, rows=4, cols=6):
@@ -50,7 +50,7 @@ def fixture(tmp_path, rows=4, cols=6):
 @pytest.mark.parametrize("rows,cols", [(4, 6), (32, 66)])
 @pytest.mark.gpu
 def test_loader_respects_page_budget_and_cleans_up(tmp_path, monkeypatch, rows, cols):
-    import triton.flagmega.runtime.source_rdata as loader
+    import flagtree.flagmega.runtime.source_rdata as loader
     module, checkpoint = fixture(tmp_path, rows, cols)
     assets = tmp_path / "assets"
     index = pack_rdata(module, checkpoint, assets)
@@ -101,8 +101,8 @@ def geometries():
 @pytest.mark.parametrize("geometry", list(geometries()))
 @pytest.mark.parametrize("budget", [4, 8, 32, 1024])
 def test_plans_cover_exact_output_and_every_independent_source_read(geometry, budget):
-    from triton.flagmega.runtime.source_rdata import byte_addresses
-    from triton.flagmega.runtime.source_rdata_windows import source_transfers
+    from flagtree.flagmega.runtime.source_rdata import byte_addresses
+    from flagtree.flagmega.runtime.source_rdata_windows import source_transfers
     shape, global_shape, concat, axis, extents, transforms, maps = geometry
     operands = [{
         "source": i % 2, "offset": 17 + i * 333, "extent": extent, "nbytes": prod(concat) // concat[axis] * extent
@@ -132,14 +132,14 @@ def test_plans_cover_exact_output_and_every_independent_source_read(geometry, bu
 
 
 def test_pin_budget_cannot_be_smaller_than_one_host_page():
-    from triton.flagmega.errors import ArtifactError
-    from triton.flagmega.runtime.source_rdata_windows import source_transfers
+    from flagtree.flagmega.errors import ArtifactError
+    from flagtree.flagmega.runtime.source_rdata_windows import source_transfers
     with pytest.raises(ArtifactError, match="one host page"):
         list(source_transfers({}, [], [], budget=4095, page=4096))
 
 
 def test_strided_owners_share_registered_pages_instead_of_repinning_the_matrix():
-    from triton.flagmega.runtime.source_rdata_windows import source_transfers
+    from flagtree.flagmega.runtime.source_rdata_windows import source_transfers
     shape, global_shape = (64, 128), (64, 4096)
     size = prod(global_shape)
     program = {
@@ -155,8 +155,8 @@ def test_strided_owners_share_registered_pages_instead_of_repinning_the_matrix()
 @pytest.mark.parametrize("failure", ["registration", "after_launch"])
 @pytest.mark.gpu
 def test_exception_unwinds_only_after_queued_reads_finish(tmp_path, monkeypatch, failure):
-    import triton.flagmega.runtime.source_rdata as loader
-    import triton.flagmega.runtime.source_rdata_kernel as kernel
+    import flagtree.flagmega.runtime.source_rdata as loader
+    import flagtree.flagmega.runtime.source_rdata_kernel as kernel
     module, checkpoint = fixture(tmp_path, rows=max(32, mmap.PAGESIZE // 256), cols=66)
     assets = tmp_path / "assets"
     index = pack_rdata(module, checkpoint, assets)

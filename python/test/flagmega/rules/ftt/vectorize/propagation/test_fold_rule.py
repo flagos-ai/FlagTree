@@ -1,9 +1,9 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.rules import RewriteRedirect
-from triton.flagmega.rules.ftt.vectorize.propagation import fold_boundary_rules
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.rules import RewriteRedirect
+from flagtree.flagmega.rules.ftt.vectorize.propagation import fold_boundary_rules
 
 
 def _rule(name):

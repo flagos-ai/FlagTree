@@ -7,14 +7,14 @@ from threading import Barrier
 
 import pytest
 
-from triton.flagmega.artifacts import pack_rdata, verify_rdata
-from triton.flagmega.artifacts import rdata
-from triton.flagmega.errors import ArtifactError
-from triton.flagmega import ir as fm
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.passes.constants import freeze_constant_islands
-from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
+from flagtree.flagmega.artifacts import pack_rdata, verify_rdata
+from flagtree.flagmega.artifacts import rdata
+from flagtree.flagmega.errors import ArtifactError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega.passes.tir.bufferize.planner import BufferizationOptions
+from flagtree.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 from .test_segment_content_digests import _cached_fixture
 from .helpers import make_add_module
@@ -89,7 +89,7 @@ def test_independent_recipes_materialize_concurrently(tmp_path, monkeypatch):
 
 
 def test_manifest_metadata_does_not_serialize_the_entire_graph(tmp_path, monkeypatch):
-    from triton.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.artifacts import write_artifact
     module = make_add_module()
 
     def forbidden(*args, **kwargs):

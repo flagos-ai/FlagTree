@@ -5,8 +5,8 @@ from itertools import product
 from math import prod
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.local_shard import max_chip_active_elements
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.local_shard import max_chip_active_elements
 
 
 @pytest.mark.parametrize("levels", ("bbb", "cbb", "dbb", "bcb", "cdb"))

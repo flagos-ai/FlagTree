@@ -1,10 +1,10 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.runtime import load
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.runtime import load
 
 
 def execute_coefficients(tmp_path, key, beta, *, block_size=64, split_axes=(), local_inputs=False, num_warps=None):
@@ -36,7 +36,7 @@ def execute_coefficients(tmp_path, key, beta, *, block_size=64, split_axes=(), l
     source = namespace["MODULE"]
     if num_warps is not None:
         from dataclasses import replace
-        from triton.flagmega.passes.functions import function_nodes
+        from flagtree.flagmega.passes.functions import function_nodes
         source = compiler.compile(source, stop_after="select-microkernels").module
         calls = tuple(n.id
                       for n in function_nodes(source, source.function_map[source.entry])

@@ -5,7 +5,7 @@
 import pytest
 
 from .conftest import _packed_norm_stats_pipeline_module
-from triton.flagmega.codegen.triton import describe_tir_package, render_tir_package
+from flagtree.flagmega.codegen.triton import describe_tir_package, render_tir_package
 
 
 @pytest.mark.parametrize("k", (1024, 2048, 4096, 6144, 8192))

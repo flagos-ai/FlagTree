@@ -3,9 +3,9 @@
 
 import pytest
 
-import triton.flagmega.runtime.prepared as prepared_runtime
-from triton.flagmega.errors import RuntimeContractError
-from triton.flagmega.runtime import PreparedKernel, ResourceContract
+import flagtree.flagmega.runtime.prepared as prepared_runtime
+from flagtree.flagmega.errors import RuntimeContractError
+from flagtree.flagmega.runtime import PreparedKernel, ResourceContract
 
 
 class _Metadata:

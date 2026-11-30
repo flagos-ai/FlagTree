@@ -4,9 +4,9 @@
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 
 
 def graph(direction="absorb_query", lanes=(), *, input_lanes=(), fp8=False, tokens=2, placement=None,
@@ -104,8 +104,8 @@ def test_invalid_projection_geometry_is_rejected(kwargs):
 
 
 def test_named_projection_pattern_preserves_direction_and_operand_identity():
-    from triton.flagmega import pattern_match as pm
-    from triton.flagmega.ir.ops.nn.mla_projection import MlaProjection
+    from flagtree.flagmega import pattern_match as pm
+    from flagtree.flagmega.ir.ops.nn.mla_projection import MlaProjection
 
     source = graph(lanes=(2, 4))
     node = next(n for n in source.nodes if n.op == "nn.mla_projection")
@@ -119,11 +119,11 @@ def test_named_projection_pattern_preserves_direction_and_operand_identity():
 
 @pytest.mark.parametrize("tokens, backend, message", [(2, "nvidia", "single-token"), (1, "iluvatar", "SM90")])
 def test_candidate_rejects_unimplemented_device_contracts(tokens, backend, message):
-    from triton.flagmega.codegen.triton.candidates.core import TritonCandidateContext
-    from triton.flagmega.errors import CodegenError
-    from triton.flagmega.targets import NvidiaSm90Target
-    from triton.flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Target
-    from triton.flagmega.targets.nvidia.mla import NvidiaMlaProjectionSemanticTIRCandidateProvider
+    from flagtree.flagmega.codegen.triton.candidates.core import TritonCandidateContext
+    from flagtree.flagmega.errors import CodegenError
+    from flagtree.flagmega.targets import NvidiaSm90Target
+    from flagtree.flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Target
+    from flagtree.flagmega.targets.nvidia.mla import NvidiaMlaProjectionSemanticTIRCandidateProvider
 
     source = graph(tokens=tokens)
     target = NvidiaSm90Target() if backend == "nvidia" else IluvatarBiV150Target()

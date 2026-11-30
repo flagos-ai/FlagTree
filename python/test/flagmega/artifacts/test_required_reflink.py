@@ -9,7 +9,7 @@ import threading
 
 import pytest
 
-from triton.flagmega.artifacts import pack_rdata, write_artifact, verify_rdata, rdata
+from flagtree.flagmega.artifacts import pack_rdata, write_artifact, verify_rdata, rdata
 from python.test.flagmega.artifacts.test_source_backed_rdata import _fixture as source_fixture
 from python.test.flagmega.artifacts.test_segment_content_digests import _cached_fixture as chip_fixture
 

@@ -3,9 +3,9 @@
 
 import pytest
 
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.runtime import load
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.runtime import load
 from python.test.flagmega.codegen.triton.candidates.test_packed_partial_tail import projection
 from python.test.flagmega.devices import require_nvidia_sm90
 

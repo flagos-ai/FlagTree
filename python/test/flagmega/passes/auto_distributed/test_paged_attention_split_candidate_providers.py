@@ -1,10 +1,10 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed import DistributedCandidateContext
-from triton.flagmega.rules.neutral._utility import make_node
-from triton.flagmega.passes.auto_distributed.paged_attention_providers import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed import DistributedCandidateContext
+from flagtree.flagmega.rules.neutral._utility import make_node
+from flagtree.flagmega.passes.auto_distributed.paged_attention_providers import (
     PagedAttentionCombineCandidateProvider,
     PagedAttentionPartialCandidateProvider,
 )
@@ -149,7 +149,7 @@ def test_combine_provider_rebuilds_output_type_and_exposes_released_axis_choices
 
 def test_gated_combine_candidates_bind_gate_and_output_owners_together():
     from python.test.flagmega.passes.tir.test_attention_gate_fusion import graph
-    from triton.flagmega.passes.tir.fuse_attention_gate import fuse_attention_gate
+    from flagtree.flagmega.passes.tir.fuse_attention_gate import fuse_attention_gate
     logical = fuse_attention_gate(graph())
     distributed = fuse_attention_gate(graph(distributed=True))
     root = logical.node_map["result"]

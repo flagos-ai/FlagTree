@@ -3,7 +3,7 @@
 """Canonical coordinates do not imply that physical allocations are shared."""
 import pytest
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import _canonical_writer_active
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import _canonical_writer_active
 from python.test.flagmega.codegen.triton.distribution.test_rank_generic_mesh import _distributed_abi
 
 
@@ -45,13 +45,13 @@ def test_canonical_private_copies_are_read_by_each_physical_owner(tmp_path):
     """A compact replica may consume a private canonical intermediate later."""
     from dataclasses import replace
     import torch
-    from triton.flagmega import ir as fm
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.options import CompileOptions
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Run
-    from triton.flagmega.targets import NvidiaSm90Target
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.options import CompileOptions
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Run
+    from flagtree.flagmega.targets import NvidiaSm90Target
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")

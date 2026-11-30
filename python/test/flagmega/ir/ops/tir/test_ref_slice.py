@@ -6,11 +6,11 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega import pattern_match as pm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.errors import EvaluationError, IRSchemaError, IRVerificationError
-from triton.flagmega.ir.ops.tir.ref_slice import RefSlice
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega import pattern_match as pm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.errors import EvaluationError, IRSchemaError, IRVerificationError
+from flagtree.flagmega.ir.ops.tir.ref_slice import RefSlice
 from python.test.flagmega.ir.ops.primitive_helpers import primitive_module
 
 

@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: MIT
 """Execute the real recurrent kernel with distributed operands and shared state."""
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.ir.ops.nn._gdn_state import create_gdn_state
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.ir.ops.nn._gdn_state import create_gdn_state
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule
 
 
 def execute_recurrent(tmp_path, torch, config, attrs, types, values, *, local_z=True, local_result=True, placement=None,

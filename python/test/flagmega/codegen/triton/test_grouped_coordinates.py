@@ -5,8 +5,8 @@
 import pytest
 from itertools import product
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.grouped_coordinates import tiles_stay_within_groups
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.grouped_coordinates import tiles_stay_within_groups
 
 
 def distributed(size, policy, mesh=(2, 4)):

@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
 
 
 @pytest.mark.parametrize("target", ["float32", "bfloat16"])

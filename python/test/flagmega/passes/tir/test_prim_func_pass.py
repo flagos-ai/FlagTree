@@ -3,9 +3,9 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes import PassManager, PrimFuncPass
-from triton.flagmega.passes.context import current_pass_context
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes import PassManager, PrimFuncPass
+from flagtree.flagmega.passes.context import current_pass_context
 
 from .helpers import make_prim_module
 

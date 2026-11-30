@@ -4,7 +4,7 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import _exclusive_participation_active
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import _exclusive_participation_active
 
 
 def _binding(*, canonical=True, levels="bb", axes=(0, 1), owners=None):

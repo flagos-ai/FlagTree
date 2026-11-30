@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.local_shard import aggregate_active_elements
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.local_shard import aggregate_active_elements
 
 
 @pytest.mark.parametrize("mesh", [(3, ), (3, 2), (3, 2, 4)])

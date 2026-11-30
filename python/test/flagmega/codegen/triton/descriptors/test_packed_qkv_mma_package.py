@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Package/source ABI coverage for the packed BF16 QKV MMA pipeline."""
 
-from triton.flagmega.codegen.triton.tir_package import (
+from flagtree.flagmega.codegen.triton.tir_package import (
     describe_tir_package,
     render_tir_package,
 )

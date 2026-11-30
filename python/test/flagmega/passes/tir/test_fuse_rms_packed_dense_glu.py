@@ -3,9 +3,9 @@
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.passes.tir.fuse_rms_packed_dense_glu import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.passes.tir.fuse_rms_packed_dense_glu import (
     find_complete_rms_glu_matches,
     fuse_rms_packed_dense_glu,
 )
@@ -94,7 +94,7 @@ def test_converted_numerator_and_late_placement_are_not_silently_rewritten():
 
 
 def explicit_target():
-    from triton.flagmega.targets import NvidiaSm90Target
+    from flagtree.flagmega.targets import NvidiaSm90Target
     model = NvidiaSm90Target().triton_implementation_model
     base = model.implementation('tir.dense_matmul_glu.packed_tensor_descriptor_table_paired_smem_pipeline_inline_gemv')
     donor = model.implementation('tir.dense_matmul_glu.packed_tensor_descriptor_paired_smem_pipeline_full_lhs_gemv')
@@ -112,14 +112,14 @@ def explicit_target():
 
 @pytest.fixture(scope='module')
 def compiled_fused():
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega.compiler import Compiler
     compiler = Compiler()
     compiler.target = explicit_target()
     return compiler.compile(fuse_rms_packed_dense_glu(graph(extra='raw'), partial_group_size=32)).module
 
 
 def test_real_planner_publishes_complete_raw_and_retains_live_residual(compiled_fused):
-    from triton.flagmega.codegen.triton import describe_tir_package
+    from flagtree.flagmega.codegen.triton import describe_tir_package
     plan = fm.verify_buffer_plan(compiled_fused)
     raw = plan.buffer_map['raw']
     assert raw.mem_span.nbytes == 8192
@@ -140,9 +140,9 @@ def test_real_planner_publishes_complete_raw_and_retains_live_residual(compiled_
                                       'raw_chip_scope', 'scale_stride', 'workspace_dtype', 'transfer_sources'))
 def test_encoder_rejects_invalid_explicit_rms_abi(compiled_fused, mutation):
     from copy import deepcopy
-    from triton.flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_glu_call
-    from triton.flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_glu_call
+    from flagtree.flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
+    from flagtree.flagmega.errors import CodegenError
     binding = describe_function_runtime_binding(compiled_fused)
     raw = deepcopy(next(c for c in binding['call_abi']['kernel_calls'] if c['family'] == 'dense_matmul_glu'))
     if mutation == 'group': raw['semantic_attrs']['norm_tree_group_size'] = 8
@@ -160,7 +160,7 @@ def test_encoder_rejects_invalid_explicit_rms_abi(compiled_fused, mutation):
 
 
 def test_explicit_variant_is_never_offered_to_the_ordinary_three_input_glu():
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega.compiler import Compiler
     compiler = Compiler()
     compiler.target = explicit_target()
     proposed = compiler.compile(graph(), stop_after='propose-tir').module

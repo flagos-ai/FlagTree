@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Package-level coverage for the generic packed dense TMA pipeline."""
 
-from triton.flagmega.codegen.triton import (
+from flagtree.flagmega.codegen.triton import (
     describe_tir_package,
     render_tir_package,
 )

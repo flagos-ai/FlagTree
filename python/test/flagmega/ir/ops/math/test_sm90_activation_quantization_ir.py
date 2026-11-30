@@ -9,11 +9,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import CodegenError, IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.options import CompileOptions
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import CodegenError, IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.options import CompileOptions
 
 
 def inputs():
@@ -128,7 +128,7 @@ def test_original_canonical_attributes_do_not_gain_a_default_quantization_mode(f
 
 @pytest.mark.parametrize("family", ("linear", "glu"))
 def test_resumed_raw_tir_cannot_change_the_approximation_target(family):
-    from triton.flagmega.codegen.triton.tir_package import describe_tir_package
+    from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
 
     module = Compiler().compile(Sm90Projection(family=family).build()).module
     changed = replace(
@@ -149,7 +149,7 @@ def test_all_four_constructors_round_trip_in_a_fresh_process(tmp_path):
     subprocess.run([
         sys.executable, "-c", '''
 import sys
-from triton.flagmega.ir import load_module
+from flagtree.flagmega.ir import load_module
 for path, expected in zip(sys.argv[1::2], sys.argv[2::2]):
     module = load_module(path)
     assert module.semantic_hash == expected

@@ -5,8 +5,8 @@
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir.bufferize import BufferizationOptions
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir.bufferize import BufferizationOptions
 
 
 @pytest.mark.parametrize("lanes", [(), (8, ), (2, 4)])

@@ -1,11 +1,11 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega import pattern_match as pm
-from triton.flagmega.ir.ops.nn.qkv_parallel_linear import QKVParallelLinear
-from triton.flagmega.rules.ftt.packing import FttPackingPolicy
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega import pattern_match as pm
+from flagtree.flagmega.ir.ops.nn.qkv_parallel_linear import QKVParallelLinear
+from flagtree.flagmega.rules.ftt.packing import FttPackingPolicy
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 class QKVPatternModule(fm.Module):

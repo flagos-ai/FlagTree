@@ -6,12 +6,12 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
-from triton.flagmega.ir.ops.nn._rotary_distribution import has_remote_rotary_pairs
-from triton.flagmega.runtime import load
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
+from flagtree.flagmega.ir.ops.nn._rotary_distribution import has_remote_rotary_pairs
+from flagtree.flagmega.runtime import load
 
 
 def _graph(lanes, use_mean, rotary, swap, external_stats, independent_v, *, tokens=1):

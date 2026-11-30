@@ -4,10 +4,10 @@
 
 import pytest
 
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.ir import DType
-from triton.flagmega.runtime import load
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.ir import DType
+from flagtree.flagmega.runtime import load
 from .conftest import _packed_norm_stats_pipeline_module
 
 

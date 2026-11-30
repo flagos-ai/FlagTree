@@ -3,10 +3,10 @@
 """Non-pointwise owners preserve numeric conversion boundaries in registers."""
 from dataclasses import replace
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.fusion import fusion_rules
-from triton.flagmega.passes.rewriter import DataflowPass
-from triton.flagmega.rules.neutral._utility import make_node
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.fusion import fusion_rules
+from flagtree.flagmega.passes.rewriter import DataflowPass
+from flagtree.flagmega.rules.neutral._utility import make_node
 
 
 def graph(mode, *, shared=False):
@@ -47,7 +47,7 @@ def test_conversion_is_in_owning_kernel_contract(mode, tmp_path):
     assert not any(n.op in {'tensors.cast', 'ftt.vectorized_cast'} for n in result.nodes)
     restored = fm.load_module(fm.emit_module(result, tmp_path / 'module.py'))
     assert restored.semantic_hash == result.semantic_hash
-    from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+    from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
     import torch
     shape = tuple(d.fixed_value for d in fm.logical_type(source.node_map['x'].type).shape) + tuple(
         getattr(fm.logical_type(source.node_map['x'].type).dtype, 'lanes', ()))
@@ -109,12 +109,12 @@ def test_partial_reduction_does_not_absorb_numeric_boundaries():
 def test_device_numeric_boundaries_preserve_all_output_bits(mode, tiled, tmp_path):
     import torch
     from math import prod
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.options import CompileOptions
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Run
-    from triton.flagmega.targets import NvidiaSm90Target
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.options import CompileOptions
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Run
+    from flagtree.flagmega.targets import NvidiaSm90Target
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip('SM90 required')
     source = graph(mode)

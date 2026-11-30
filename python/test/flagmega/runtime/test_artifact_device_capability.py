@@ -9,8 +9,8 @@ describe other 8.x parts such as A100 (sm_80), so the device check must match
 
 import pytest
 
-from triton.flagmega.errors import RuntimeContractError
-from triton.flagmega.runtime.module import _validate_artifact_device
+from flagtree.flagmega.errors import RuntimeContractError
+from flagtree.flagmega.runtime.module import _validate_artifact_device
 
 
 class _FakeCuda:

@@ -4,15 +4,15 @@
 
 import pytest
 
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.evaluator import (
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.evaluator import (
     CheckpointWeightResolver,
     TorchEvaluator,
     create_paged_attention_state,
 )
-from triton.flagmega.importer import import_qwen3_model
-from triton.flagmega.runtime import load as load_runtime
+from flagtree.flagmega.importer import import_qwen3_model
+from flagtree.flagmega.runtime import load as load_runtime
 
 from .helpers import full_checkpoint
 

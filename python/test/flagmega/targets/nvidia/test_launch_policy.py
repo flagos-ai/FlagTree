@@ -3,9 +3,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.targets.nvidia import sm90_launch_parameters
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.targets.nvidia import sm90_launch_parameters
 
 
 def _kernel(semantic_op="math.add", *, requires=(), parameters=None):

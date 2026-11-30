@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from triton.flagmega import cli
+from flagtree.flagmega import cli
 
 
 class _Checkpoint:

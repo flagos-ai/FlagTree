@@ -3,11 +3,11 @@
 """A callee's immutable result aliases its loaded readonly allocation."""
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.ir.bufferization import BufferPlan
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.ir.bufferization import BufferPlan
 
 
 def graph(*, nested=False):
@@ -59,8 +59,8 @@ def test_readonly_result_executes_with_real_constant_bytes(tmp_path, level, nest
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA required")
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
     compiled = Compiler(CompileOptions(bufferize_opt_level=level)).compile(graph(nested=nested)).module
 
     class Checkpoint:

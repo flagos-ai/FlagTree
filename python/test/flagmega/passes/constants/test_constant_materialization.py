@@ -4,15 +4,15 @@
 import torch
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import (
     DictWeightResolver,
     TorchEvaluator,
     iter_numpy_materialized_constant_assets,
     materialize_constant_assets,
 )
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.passes import freeze_constant_islands
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.passes import freeze_constant_islands
 
 
 def _packed_constant_output():
@@ -88,7 +88,7 @@ def test_numpy_materializer_falls_back_one_numeric_recipe_to_torch():
 
 
 def test_constant_recipe_verification_does_not_refreeze_module_metadata(monkeypatch):
-    import triton.flagmega.ir.model as model_module
+    import flagtree.flagmega.ir.model as model_module
 
     module = replace(
         (source := _packed_constant_output()),

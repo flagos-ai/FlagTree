@@ -9,13 +9,13 @@ import pytest
 import torch
 from safetensors.numpy import save_file
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import pack_rdata, verify_rdata, write_artifact, load_artifact
-from triton.flagmega.errors import ArtifactError
-from triton.flagmega.importer import DirectoryCheckpoint
-from triton.flagmega.passes.constants import freeze_constant_islands
-from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import pack_rdata, verify_rdata, write_artifact, load_artifact
+from flagtree.flagmega.errors import ArtifactError
+from flagtree.flagmega.importer import DirectoryCheckpoint
+from flagtree.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega.passes.tir.bufferize.planner import BufferizationOptions
+from flagtree.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 
 def _fixture(tmp_path, *, axis=0, cyclic=False, reshape=False):
@@ -63,8 +63,8 @@ def _fixture(tmp_path, *, axis=0, cyclic=False, reshape=False):
 def test_source_snapshots_load_exact_dense_chip_layout(tmp_path, axis, cyclic, reshape, device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA source transfer requires a GPU")
-    from triton.flagmega.runtime.source_rdata import load_source_rdata
-    from triton.flagmega.artifacts.rdata import _extract_local_shard
+    from flagtree.flagmega.runtime.source_rdata import load_source_rdata
+    from flagtree.flagmega.artifacts.rdata import _extract_local_shard
     module, checkpoint, source = _fixture(tmp_path, axis=axis, cyclic=cyclic, reshape=reshape)
     assets = tmp_path / "assets"
     index = pack_rdata(module, checkpoint, assets)
@@ -85,7 +85,7 @@ def test_source_snapshots_load_exact_dense_chip_layout(tmp_path, axis, cyclic, r
 
 
 def test_source_recipe_never_materializes_a_global_concat(tmp_path, monkeypatch):
-    import triton.flagmega.artifacts.rdata as rdata
+    import flagtree.flagmega.artifacts.rdata as rdata
     module, checkpoint, _ = _fixture(tmp_path)
 
     def forbidden(*args, **kwargs):
@@ -119,7 +119,7 @@ def test_source_layout_manifest_roundtrip(tmp_path):
 
 @pytest.mark.parametrize("tamper", ["shape", "destination", "source_bounds", "numeric"])
 def test_source_geometry_is_verified_against_recipe_and_plan(tmp_path, tamper):
-    from triton.flagmega.artifacts.source_layout import content_digest
+    from flagtree.flagmega.artifacts.source_layout import content_digest
     module, checkpoint, _ = _fixture(tmp_path)
     assets = tmp_path / "assets"
     index = pack_rdata(module, checkpoint, assets)
@@ -143,7 +143,7 @@ def test_source_geometry_is_verified_against_recipe_and_plan(tmp_path, tamper):
 
 
 def test_snapshot_clone_resolves_only_identical_exposed_overlay_inode(tmp_path):
-    from triton.flagmega.artifacts.rdata import _overlay_clone_source
+    from flagtree.flagmega.artifacts.rdata import _overlay_clone_source
     root = tmp_path / "overlay"
     upper = tmp_path / "upper"
     root.mkdir()
@@ -160,7 +160,7 @@ def test_snapshot_clone_resolves_only_identical_exposed_overlay_inode(tmp_path):
 
 
 def test_snapshot_clone_uses_verified_bind_mount_alias(tmp_path):
-    from triton.flagmega.artifacts.rdata import _bind_clone_destination
+    from flagtree.flagmega.artifacts.rdata import _bind_clone_destination
     filesystem = tmp_path / "filesystem"
     bind = tmp_path / "bind"
     (filesystem / "sub").mkdir(parents=True)
@@ -180,7 +180,7 @@ def test_snapshot_clone_uses_verified_bind_mount_alias(tmp_path):
 
 
 def test_mount_lookup_resolves_each_path_once_regardless_of_mount_count(tmp_path, monkeypatch):
-    from triton.flagmega.artifacts.rdata import _bind_clone_destination
+    from flagtree.flagmega.artifacts.rdata import _bind_clone_destination
 
     source, destination = tmp_path / "source", tmp_path / "destination"
     source.write_bytes(b"source")
@@ -212,8 +212,8 @@ def test_source_snapshots_are_preserved_by_private_artifact_cache(tmp_path):
 def test_permuted_vector_packing_transfers_without_cpu_reordering(tmp_path, device, lanes, axes):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA source transfer requires a GPU")
-    from triton.flagmega.runtime.source_rdata import load_source_rdata
-    from triton.flagmega.ir.ops.tensors.pack import pack_physical
+    from flagtree.flagmega.runtime.source_rdata import load_source_rdata
+    from flagtree.flagmega.ir.ops.tensors.pack import pack_physical
     root = tmp_path / "checkpoint"
     root.mkdir()
     (root / "config.json").write_text("{}")
@@ -275,7 +275,7 @@ _DRIVERS = {
 
 
 def _registered_file(tmp_path, monkeypatch, build, **statuses):
-    from triton.flagmega.runtime import source_rdata
+    from flagtree.flagmega.runtime import source_rdata
     hip_version, library, names, _ = _DRIVERS[build]
     driver = _FakeDriver(names, **statuses)
     opened = []

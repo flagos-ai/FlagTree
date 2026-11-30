@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: MIT
 """A loop Yield restores its shared iter-argument ABI before the backedge."""
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.ir.ops.core import construction_scope
-from triton.flagmega.ir.region import is_region
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.ir.ops.core import construction_scope
+from flagtree.flagmega.ir.region import is_region
 
 
 def mixed_loop(stop=3, kind='ordinary', second_stop=None):
@@ -69,9 +69,9 @@ def test_reused_body_has_one_yield_adapter_and_preserves_both_loops():
 
 
 def test_loop_yield_path_remains_subject_to_target_boundary_policy():
-    from triton.flagmega.errors import IRVerificationError
-    from triton.flagmega.targets import NvidiaSm90Target
-    from triton.flagmega.passes.auto_distributed.realization import (
+    from flagtree.flagmega.errors import IRVerificationError
+    from flagtree.flagmega.targets import NvidiaSm90Target
+    from flagtree.flagmega.passes.auto_distributed.realization import (
         DistributedReshardRealization,
         DistributedReshardUsageKind,
     )

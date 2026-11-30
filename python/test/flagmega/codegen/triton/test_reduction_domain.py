@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 
 import pytest
-from triton.flagmega.codegen.triton.reduction_domain import local_reduction_domain
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.reduction_domain import local_reduction_domain
+from flagtree.flagmega.errors import CodegenError
 
 
 def abi(shape, *, lanes=1):

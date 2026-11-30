@@ -5,9 +5,9 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import IRVerificationError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import IRVerificationError
 
 
 def _add_module() -> fm.IRModule:

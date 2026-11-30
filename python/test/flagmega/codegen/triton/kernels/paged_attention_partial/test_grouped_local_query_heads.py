@@ -27,17 +27,17 @@ import re
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.kernel_call_renderers import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import (
     _paged_attention_partial_call, )
-from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
-from triton.flagmega.codegen.triton.tir_package import _mesh_context
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import CodegenError
-from triton.flagmega.evaluator import PagedAttentionStateConfig
-from triton.flagmega.ir.python_ir import emit_module
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.stages import get_stage
+from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.tir_package import _mesh_context
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import CodegenError
+from flagtree.flagmega.evaluator import PagedAttentionStateConfig
+from flagtree.flagmega.ir.python_ir import emit_module
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.stages import get_stage
 
 HEAD_DIM = 128
 LANES = 8

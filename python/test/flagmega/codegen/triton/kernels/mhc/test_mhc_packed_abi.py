@@ -6,8 +6,8 @@ from math import prod
 
 import pytest
 
-from triton.flagmega.codegen.triton.mhc_renderer import mhc_pre_call
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.mhc_renderer import mhc_pre_call
+from flagtree.flagmega.errors import CodegenError
 
 
 def _raw(lanes=(2, 4)):

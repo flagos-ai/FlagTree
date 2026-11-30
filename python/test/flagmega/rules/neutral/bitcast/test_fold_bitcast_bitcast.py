@@ -1,9 +1,9 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.rules import DataflowRewriter
-from triton.flagmega.rules.neutral.fold_bitcast_bitcast import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.rules import DataflowRewriter
+from flagtree.flagmega.rules.neutral.fold_bitcast_bitcast import (
     fold_bitcast_bitcast_rule, )
 
 

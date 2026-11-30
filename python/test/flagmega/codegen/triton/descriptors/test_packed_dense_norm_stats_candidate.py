@@ -4,8 +4,8 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 _IMPLEMENTATION = ("tir.dense_matmul."
                    "packed_tensor_descriptor_smem_pipeline_gemv_norm_stats")

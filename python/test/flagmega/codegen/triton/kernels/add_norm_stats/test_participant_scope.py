@@ -3,11 +3,11 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.call_abi import describe_local_buffer_abi
-from triton.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
-from triton.flagmega.errors import CodegenError
-from triton.flagmega.targets.portable_triton_implementations import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.call_abi import describe_local_buffer_abi
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
+from flagtree.flagmega.errors import CodegenError
+from flagtree.flagmega.targets.portable_triton_implementations import (
     portable_triton_implementation_model, )
 
 

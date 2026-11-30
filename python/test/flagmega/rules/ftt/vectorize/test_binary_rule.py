@@ -4,9 +4,9 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.rules.ftt.vectorize import VectorizeBinary
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.rules.ftt.vectorize import VectorizeBinary
 
 
 @pytest.mark.parametrize("op", ["math.add", "math.mul"])

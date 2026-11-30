@@ -4,8 +4,8 @@
 import re
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.printer import il_source, script_source
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.printer import il_source, script_source
 from .helpers import arithmetic_module
 
 
@@ -77,7 +77,7 @@ def test_unused_nodes_remain_visible_only_in_entry_and_effects_are_not_hidden():
     source = il_source(builder.build(entry="main"))
     assert "name='unused'" in source and "Math.Silu(%input)" in source
     # A diagnostic printer must not hide even a malformed effectful literal.
-    from triton.flagmega.ir.print_symbols import is_inline_leaf
+    from flagtree.flagmega.ir.print_symbols import is_inline_leaf
     literal = fm.Node("effectful", "builtin.scalar_const", (), fm.tensor_type("int32", ()),
                       fm.Effect(fm.EffectKind.READ, "state"), {"value": 1})
     assert not is_inline_leaf(literal)

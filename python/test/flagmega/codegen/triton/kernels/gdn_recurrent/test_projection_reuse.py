@@ -4,7 +4,7 @@
 
 import ast
 
-from triton.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
 
 
 def test_recurrent_state_tile_consumes_cached_head_gates():

@@ -3,9 +3,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.candidates.dense_matmul import _supports_local_rows
-from triton.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.candidates.dense_matmul import _supports_local_rows
+from flagtree.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
 
 
 @pytest.mark.parametrize("rows", [0, 1, 3])

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Native final-axis packets still execute every scalar output row."""
 import pytest
-from triton.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
-from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
+from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
 from python.test.flagmega.codegen.triton.kernels.block_fp8.test_output_dtype_abi import raw_projection
 
 

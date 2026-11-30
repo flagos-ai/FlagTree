@@ -5,11 +5,11 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.passes.auto_distributed import (
     PyFttDistributedReshardRealizationPolicy, )
-from triton.flagmega.passes.functions import (
+from flagtree.flagmega.passes.functions import (
     propagate_post_auto_distributed_function_boundary_layouts, )
 
 

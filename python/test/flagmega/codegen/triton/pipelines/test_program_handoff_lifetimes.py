@@ -6,9 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.pipeline_programs import project_pipeline_schedule
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.pipeline_programs import project_pipeline_schedule
+from flagtree.flagmega.errors import CodegenError
 
 
 def schedule():

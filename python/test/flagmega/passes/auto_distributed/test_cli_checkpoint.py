@@ -4,11 +4,11 @@
 import json
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.cli import main
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.passes.auto_distributed import AutoDistributedPass
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.cli import main
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.passes.auto_distributed import AutoDistributedPass
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 from .helpers import packed_matmul_module
 

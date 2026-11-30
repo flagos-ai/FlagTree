@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir import find_norm_consumer_matches
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir import find_norm_consumer_matches
 
 
 def _norm_glu_boundary(*, extra_user: bool = False):

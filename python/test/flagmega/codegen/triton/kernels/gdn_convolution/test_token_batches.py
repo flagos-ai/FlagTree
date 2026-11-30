@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
-from triton.flagmega.ir.ops.nn.gdn_convolution import gated_delta_net_convolution
+from flagtree.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
+from flagtree.flagmega.ir.ops.nn.gdn_convolution import gated_delta_net_convolution
 from python.test.flagmega.codegen.triton.kernels.gdn_convolution.helpers import execute_convolution
 
 

@@ -3,13 +3,13 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed import AutoDistributedPass
-from triton.flagmega.passes.auto_distributed.materializer import DistributedMaterializer
-from triton.flagmega.passes.auto_distributed.search import solve_search_graph
-from triton.flagmega.rules.ftt.packing import FttPackingPolicy
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.ir.ops.ftt.packed_qkv_parallel_linear_combine import can_materialize_packed_qkv
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed import AutoDistributedPass
+from flagtree.flagmega.passes.auto_distributed.materializer import DistributedMaterializer
+from flagtree.flagmega.passes.auto_distributed.search import solve_search_graph
+from flagtree.flagmega.rules.ftt.packing import FttPackingPolicy
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.ir.ops.ftt.packed_qkv_parallel_linear_combine import can_materialize_packed_qkv
 
 
 class RaggedQKVModule(fm.Module):

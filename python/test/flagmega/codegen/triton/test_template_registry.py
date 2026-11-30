@@ -5,11 +5,11 @@ from pathlib import Path
 
 import pytest
 
-from triton.flagmega.codegen.triton.templates import (
+from flagtree.flagmega.codegen.triton.templates import (
     KernelTemplateSpec,
     TritonTemplateRegistry,
 )
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.errors import CodegenError
 
 
 def _write(path: Path, source: str) -> None:

@@ -9,14 +9,14 @@ from threading import Barrier, Lock, get_ident
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import load_artifact, pack_rdata, verify_rdata, write_artifact
-from triton.flagmega.artifacts import rdata
-from triton.flagmega.artifacts.manifest import record_section, verify_sections
-from triton.flagmega.errors import ArtifactError
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import load_artifact, pack_rdata, verify_rdata, write_artifact
+from flagtree.flagmega.artifacts import rdata
+from flagtree.flagmega.artifacts.manifest import record_section, verify_sections
+from flagtree.flagmega.errors import ArtifactError
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.passes.tir.bufferize.planner import BufferizationOptions
+from flagtree.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 from .test_rdata_segment_verification import _pack
 

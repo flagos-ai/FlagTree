@@ -5,7 +5,7 @@
 import errno
 from pathlib import Path
 
-from triton.flagmega.artifacts import rdata
+from flagtree.flagmega.artifacts import rdata
 
 
 def test_copy_assembly_needs_only_one_extra_extent(tmp_path, monkeypatch):

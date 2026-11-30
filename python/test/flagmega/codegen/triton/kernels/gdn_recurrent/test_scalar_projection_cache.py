@@ -6,7 +6,7 @@ import ast
 
 import pytest
 
-from triton.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
 
 
 def render_cache(uniform):

@@ -6,7 +6,7 @@ import importlib.util
 
 import pytest
 
-from triton.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
 
 _WRAPPER = '''
 @triton.jit

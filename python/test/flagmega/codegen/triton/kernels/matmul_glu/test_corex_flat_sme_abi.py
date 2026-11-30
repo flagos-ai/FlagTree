@@ -7,11 +7,11 @@ from math import prod
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.call_abi import describe_local_buffer_abi
-from triton.flagmega.codegen.triton.corex_sme_abi import attach_flat_sme_calls
-from triton.flagmega.codegen.triton.physical_access import emit_buffer_pointer, emit_local_scalar_offset
-from triton.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.call_abi import describe_local_buffer_abi
+from flagtree.flagmega.codegen.triton.corex_sme_abi import attach_flat_sme_calls
+from flagtree.flagmega.codegen.triton.physical_access import emit_buffer_pointer, emit_local_scalar_offset
+from flagtree.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
 
 
 def _call(*, typed=False, compact=False, n=128, k=160, owners=(2, 2), tail=0):

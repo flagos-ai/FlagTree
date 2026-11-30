@@ -6,12 +6,12 @@ from copy import deepcopy
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import CodegenError
-from triton.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
-from triton.flagmega.codegen.triton.call_abi import plain_package_value
-from triton.flagmega.codegen.triton.vectorized_add_norm_stats_renderer import vectorized_add_norm_stats_call
-from triton.flagmega.passes.tir.materialize_kernel_definitions import _kernel_definition
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
+from flagtree.flagmega.codegen.triton.call_abi import plain_package_value
+from flagtree.flagmega.codegen.triton.vectorized_add_norm_stats_renderer import vectorized_add_norm_stats_call
+from flagtree.flagmega.passes.tir.materialize_kernel_definitions import _kernel_definition
 
 from python.test.flagmega.codegen.triton.kernels.vectorized_add_norm_stats.test_local16_contract import abi, parameter, ORDER
 

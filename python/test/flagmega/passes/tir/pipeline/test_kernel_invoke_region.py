@@ -4,8 +4,8 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir import lower_transfer_pipeline_regions
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir import lower_transfer_pipeline_regions
 from .helpers import pipeline_dispatch, prim_function
 from .test_interprocedural_pipeline_regions import _shared_for_call
 

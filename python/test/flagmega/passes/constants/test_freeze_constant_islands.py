@@ -6,13 +6,13 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.diagnostics import DumpFlags, DumpManager
-from triton.flagmega.evaluator import DictWeightResolver, materialize_constant_assets
-from triton.flagmega.errors import StageError
-from triton.flagmega.passes import DataflowPass, EGraphRulesPass, freeze_constant_islands
-from triton.flagmega.rules import RewriteRule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.diagnostics import DumpFlags, DumpManager
+from flagtree.flagmega.evaluator import DictWeightResolver, materialize_constant_assets
+from flagtree.flagmega.errors import StageError
+from flagtree.flagmega.passes import DataflowPass, EGraphRulesPass, freeze_constant_islands
+from flagtree.flagmega.rules import RewriteRule
 
 
 def _shared_island_module():
@@ -179,7 +179,7 @@ def test_frozen_python_ir_is_editable_and_recomputes_recipe_fingerprint(tmp_path
 
 
 def test_thaw_retains_metadata_edits_that_python_equality_considers_equal():
-    from triton.flagmega.passes.constants import thaw_constant_islands
+    from flagtree.flagmega.passes.constants import thaw_constant_islands
 
     original = _shared_island_module()
     original = replace(

@@ -6,8 +6,8 @@ from math import prod
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 
 CASES = [
     ((8, ), "bfloat16", "float32", "float32", "value_fma_first", 1, 4, 4096),
@@ -77,8 +77,8 @@ def test_mhc_post_packet_evaluation_and_roundtrip(tmp_path, case):
 
 @pytest.mark.parametrize("case", CASES)
 def test_packed_value_reaches_generated_kernel_without_an_adapter(tmp_path, case):
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
 
     compiled = Compiler().compile(graph(*case)).module
     assert not any(node.op in {"tensors.pack", "tensors.unpack", "tensors.cast", "ftt.vectorized_cast"}
@@ -90,10 +90,10 @@ def test_packed_value_reaches_generated_kernel_without_an_adapter(tmp_path, case
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.gpu
 def test_device_mhc_post_reads_packed_value_without_materializing_it(tmp_path, case):
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 required")

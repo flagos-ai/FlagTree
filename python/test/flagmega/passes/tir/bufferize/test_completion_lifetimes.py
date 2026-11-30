@@ -4,10 +4,10 @@
 
 from dataclasses import replace
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.functions.graph import function_nodes
-from triton.flagmega.passes.tir import bind_prim_function_buffers
-from triton.flagmega.passes.tir.bufferize import plan_memory_synchronization
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.functions.graph import function_nodes
+from flagtree.flagmega.passes.tir import bind_prim_function_buffers
+from flagtree.flagmega.passes.tir.bufferize import plan_memory_synchronization
 from .synchronization.test_axis_group_inference import _chip_workspace_options
 from .test_call_exit_synchronization import _kernel
 

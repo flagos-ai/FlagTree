@@ -9,15 +9,15 @@ import json
 from jinja2 import ChoiceLoader, DictLoader
 import pytest
 from python.test.flagmega.codegen.triton.test_kernel_programs import graph
-from triton.flagmega.artifacts import load_artifact, write_artifact
-from triton.flagmega.artifacts import module as artifact_module
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
-from triton.flagmega.selection import apply_plan, override_plan
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.errors import ArtifactError
+from flagtree.flagmega.artifacts import load_artifact, write_artifact
+from flagtree.flagmega.artifacts import module as artifact_module
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+from flagtree.flagmega.selection import apply_plan, override_plan
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.errors import ArtifactError
 
 
 def compile_pair(first_variant):
@@ -80,9 +80,9 @@ def test_only_edited_program_recompiles(tmp_path, monkeypatch):
 
 
 def test_program_templates_render_once(tmp_path, monkeypatch):
-    from triton.flagmega.codegen.triton import render_triton_package
-    from triton.flagmega.codegen.triton.tir_package import describe_tir_package, render_tir_package
-    from triton.flagmega.codegen.triton.renderer import RENDERER_VERSION
+    from flagtree.flagmega.codegen.triton import render_triton_package
+    from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package, render_tir_package
+    from flagtree.flagmega.codegen.triton.renderer import RENDERER_VERSION
 
     module = compile_pair("tir.dense_matmul.packed_k_major_mma")
     original_init = TritonTemplateRegistry.__init__
@@ -109,7 +109,7 @@ def test_program_templates_render_once(tmp_path, monkeypatch):
 
 
 def test_program_schedule_transforms_run_only_in_the_kernel_namespace(tmp_path, monkeypatch):
-    from triton.flagmega.codegen.triton import render_triton_package
+    from flagtree.flagmega.codegen.triton import render_triton_package
 
     original_render = TritonTemplateRegistry.render
     transformed = []
@@ -135,8 +135,8 @@ def test_program_schedule_transforms_run_only_in_the_kernel_namespace(tmp_path, 
 
 
 def test_descriptor_override_keeps_program_preparation(tmp_path, monkeypatch):
-    from triton.flagmega.codegen.triton.registry import PackageRendererSpec
-    from triton.flagmega.codegen.triton.renderer import renderer_registry
+    from flagtree.flagmega.codegen.triton.registry import PackageRendererSpec
+    from flagtree.flagmega.codegen.triton.renderer import renderer_registry
 
     module = compile_pair("tir.dense_matmul.packed_k_major_mma")
     original_init = TritonTemplateRegistry.__init__
@@ -169,8 +169,8 @@ def test_descriptor_override_keeps_program_preparation(tmp_path, monkeypatch):
 
 
 def test_mixed_mesh_namespaces_keep_program_template_flags(tmp_path):
-    from triton.flagmega.codegen.triton.tir_package import describe_tir_package, render_tir_package
-    from triton.flagmega.codegen.triton.renderer import RENDERER_VERSION
+    from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package, render_tir_package
+    from flagtree.flagmega.codegen.triton.renderer import RENDERER_VERSION
 
     descriptor = describe_tir_package(compile_pair("tir.dense_matmul.packed_k_major_mma"))
     first, second = descriptor["programs"]
@@ -318,7 +318,7 @@ def test_shared_entry_type_annotations_have_a_capture_scope(tmp_path, split):
     import triton.language as tl
     from python.test.flagmega.codegen.triton.pipelines.conftest import _compile_pipeline_module
     from python.test.flagmega.codegen.triton.test_kernel_programs import import_source
-    from triton.flagmega.codegen.triton import render_triton_package
+    from flagtree.flagmega.codegen.triton import render_triton_package
 
     module = _compile_pipeline_module(reusable=True, worker_depth=4, program_dag=True,
                                       implementation="tir.dense_matmul.tensor_descriptor_gemv")

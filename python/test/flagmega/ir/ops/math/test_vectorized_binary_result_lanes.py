@@ -8,12 +8,12 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.math.vectorized_binary import VectorizedBinary
-from triton.flagmega.ir.ops.tensors.pack import axis_lane_products
-from triton.flagmega.ir.ops.tensors.pack import pack_physical
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.math.vectorized_binary import VectorizedBinary
+from flagtree.flagmega.ir.ops.tensors.pack import axis_lane_products
+from flagtree.flagmega.ir.ops.tensors.pack import pack_physical
 from python.test.flagmega.ir.ops.primitive_helpers import primitive_module
 
 
@@ -88,7 +88,7 @@ def test_result_contract_rejects_incompatible_lanes_and_nonminimal_trimming(resu
 
 
 def test_shared_vector_output_survives_the_result_lane_rewrite():
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega.compiler import Compiler
 
     class Graph(fm.Module):
 
@@ -121,9 +121,9 @@ def test_shared_vector_output_survives_the_result_lane_rewrite():
 def test_device_result_mapping_writes_exact_addresses(tmp_path, shape, lanes, axes, old_lanes, packed_rhs):
     if not torch.cuda.is_available():
         pytest.skip('CUDA required')
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.runtime import load
     module = result_module(shape, lanes, axes, old_lanes, metadata=True, packed_rhs=packed_rhs)
     compiled = Compiler().compile(module).module
     path = write_artifact(compiled, tmp_path / 'artifact', target='nvidia-sm90', emit_executable=True)
@@ -144,7 +144,7 @@ def test_device_result_mapping_writes_exact_addresses(tmp_path, shape, lanes, ax
         actual = runtime.run(lhs, rhs)
         torch.cuda.synchronize()
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        from triton.flagmega.ir.launch_recipe import TaskLaunchRecipe
+        from flagtree.flagmega.ir.launch_recipe import TaskLaunchRecipe
         recipe = TaskLaunchRecipe.from_data(runtime.codegen['kernels'][0]['launch_recipe'])
         assert recipe.work_size >= prod(physical_shape)
         reports = runtime.resource_report

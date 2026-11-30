@@ -7,10 +7,10 @@ import sys
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.nn.mhc_pre import MhcPre
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.nn.mhc_pre import MhcPre
 
 from python.test.flagmega.ir.ops.nn.test_mhc import _pre_attrs, _pre_types
 
@@ -94,7 +94,7 @@ def test_wide_packed_distributed_field_and_cost():
 def test_wide_collapse_python_ir_loads_in_a_fresh_process(tmp_path):
     module = WideCollapse("float32", (2, 4)).build()
     path = fm.emit_module(module, tmp_path / "wide.py")
-    code = """from triton.flagmega import ir as fm
+    code = """from flagtree.flagmega import ir as fm
 import sys
 m = fm.load_module(sys.argv[1])
 assert m.node_map['pre'].attrs['collapsed_dtype'] == 'float32'

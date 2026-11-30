@@ -6,7 +6,7 @@ import importlib.util
 
 import pytest
 
-from triton.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
 
 _GFX1100 = KernelTemplateSpec("paged_attention_partial", "decode_t16", "amd", "gfx1100")
 _AMD = KernelTemplateSpec("paged_attention_partial", "decode_t16", "amd")

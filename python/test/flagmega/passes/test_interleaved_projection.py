@@ -4,12 +4,12 @@
 from dataclasses import replace
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import TorchEvaluator, DictWeightResolver
-from triton.flagmega.passes.interleaved_projection import form_interleaved_projection
-from triton.flagmega.passes.functions.post_boundary_pack import post_function_boundary_pack_propagation
-from triton.flagmega.targets import NvidiaSm120Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import TorchEvaluator, DictWeightResolver
+from flagtree.flagmega.passes.interleaved_projection import form_interleaved_projection
+from flagtree.flagmega.passes.functions.post_boundary_pack import post_function_boundary_pack_propagation
+from flagtree.flagmega.targets import NvidiaSm120Target
 
 
 def graph(*, heads=24, width=256, lanes=(), shared=False, bad=False, large=False):

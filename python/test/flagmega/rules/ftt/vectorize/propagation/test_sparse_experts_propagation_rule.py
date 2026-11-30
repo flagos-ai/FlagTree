@@ -4,12 +4,12 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine
-from triton.flagmega.passes.rewriter import DataflowPass
-from triton.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
-from triton.flagmega.rules.ftt.vectorize.propagation import propagation_rules, sparse_experts_propagation_rules
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine
+from flagtree.flagmega.passes.rewriter import DataflowPass
+from flagtree.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+from flagtree.flagmega.rules.ftt.vectorize.propagation import propagation_rules, sparse_experts_propagation_rules
 from python.test.flagmega.sparse_experts.helpers import operand_types, values_for
 
 

@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton.kernels.distributed_boxing.reduction import partial_reduction_context
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.kernels.distributed_boxing.reduction import partial_reduction_context
+from flagtree.flagmega.errors import CodegenError
 
 
 @pytest.mark.parametrize("dtype,accumulator,lower,upper", [

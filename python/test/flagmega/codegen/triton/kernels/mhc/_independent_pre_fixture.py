@@ -1,10 +1,10 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
 from dataclasses import replace
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.targets.nvidia.mhc import (
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.targets.nvidia.mhc import (
     mhc_cooperative_stream_fma_implementations,
     mhc_cooperative_contiguous_tf32_implementations,
 )
@@ -12,7 +12,7 @@ from triton.flagmega.targets.nvidia.mhc import (
 
 def compile_graph(graph, independent=None, *, declared=None):
     mesh = graph.metadata["auto_distribution"]["placement"]
-    from triton.flagmega import ir as fm
+    from flagtree.flagmega import ir as fm
 
     placement = fm.Placement(tuple(mesh["hierarchy"]), mesh["name"], mesh["hierarchy_levels"])
     target = NvidiaSm90Target()

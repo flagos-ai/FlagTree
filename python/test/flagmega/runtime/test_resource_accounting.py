@@ -6,8 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from triton.flagmega.errors import RuntimeContractError
-from triton.flagmega.runtime.prepared import PreparedKernel, ResourceContract, _validate_resources
+from flagtree.flagmega.errors import RuntimeContractError
+from flagtree.flagmega.runtime.prepared import PreparedKernel, ResourceContract, _validate_resources
 
 
 def _compiled(*, local_words=10, stack=40, stores=0, loads=0):

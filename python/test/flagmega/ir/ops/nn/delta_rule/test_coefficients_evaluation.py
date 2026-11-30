@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from triton.flagmega.ir.ops.nn.delta_rule_coefficients import DeltaRuleCoefficients
+from flagtree.flagmega.ir.ops.nn.delta_rule_coefficients import DeltaRuleCoefficients
 from python.test.flagmega.ir.ops.primitive_helpers import evaluate
 
 

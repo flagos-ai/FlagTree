@@ -1,12 +1,12 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.codegen.triton import describe_tir_package
-from triton.flagmega.importer import import_qwen3_model
-from triton.flagmega import ir as fm
-from triton.flagmega.runtime import (
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.codegen.triton import describe_tir_package
+from flagtree.flagmega.importer import import_qwen3_model
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.runtime import (
     GeneratedTirPagedAttentionModelModule,
     load,
 )

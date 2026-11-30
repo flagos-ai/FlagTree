@@ -12,10 +12,10 @@ of a narrow weight only fails to compile once the pointee is FP8.
 import re
 
 import pytest
-from triton.flagmega.codegen.triton import render_triton_package
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagtree.flagmega.codegen.triton import render_triton_package
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
+from flagtree.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
 
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import (
     execute_and_reference,
@@ -103,7 +103,7 @@ def test_activation_quantization_preserves_round_to_even_ties(tmp_path, definiti
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA required")
-    from triton.flagmega import ir as fm
+    from flagtree.flagmega import ir as fm
 
     module = stage_module(definition, dtype="bfloat16", weight_dtype="float8_e4m3fn", block_scaled=True,
                           weight_block=128, hidden=128, intermediate=128, tokens=1)

@@ -5,9 +5,9 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.execution_mesh import placement_for_execution_mesh
-from triton.flagmega.ir.distributed_type import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.execution_mesh import placement_for_execution_mesh
+from flagtree.flagmega.ir.distributed_type import (
     chip_data_type,
     chip_shared_backing_type,
     chip_view_error,

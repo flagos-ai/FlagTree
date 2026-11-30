@@ -8,14 +8,14 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.codegen.triton import describe_tir_package, render_tir_package
-from triton.flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_call
-from triton.flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
-from triton.flagmega.errors import CodegenError
-from triton.flagmega.selection import override_plan
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.codegen.triton import describe_tir_package, render_tir_package
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_call
+from flagtree.flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
+from flagtree.flagmega.errors import CodegenError
+from flagtree.flagmega.selection import override_plan
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 BASE = "tir.dense_matmul.packed_tensor_descriptor_smem_pipeline_gemv"
 STAGED = BASE + "_lhs8192_async"
@@ -62,9 +62,9 @@ def make_module(implementation=STAGED, *, k=6144):
     compiler.target = NvidiaSm90Target()
     # Exercise the same complete local row and output ownership as the down
     # kernel. Automatic distribution may otherwise choose a split-K fixture.
-    from triton.flagmega.passes.auto_distributed.auto_distributed import AutoDistributedPass
-    from triton.flagmega.passes.auto_distributed import solve_search_graph
-    from triton.flagmega.passes.auto_distributed.materializer import distribution_selection_state
+    from flagtree.flagmega.passes.auto_distributed.auto_distributed import AutoDistributedPass
+    from flagtree.flagmega.passes.auto_distributed import solve_search_graph
+    from flagtree.flagmega.passes.auto_distributed.materializer import distribution_selection_state
 
     distribution = compiler.compile(ProducedRow().build(), stop_after="propose-distribution").module
     graph = AutoDistributedPass._build_graph(distribution, compiler.target)
@@ -187,8 +187,8 @@ def test_plain_async_preserves_original_six_stage_arithmetic(staged_module, ordi
 
 
 def test_plain_async_requires_capability(staged_module):
-    from triton.flagmega.targets.nvidia.capability import Sm90Capability
-    from triton.flagmega.targets.selection import CapabilitySelectionPolicy
+    from flagtree.flagmega.targets.nvidia.capability import Sm90Capability
+    from flagtree.flagmega.targets.selection import CapabilitySelectionPolicy
 
     point = next(point for point in staged_module.selection_points if point.id == "tir.projection.vectorized.compute")
     filtered = CapabilitySelectionPolicy().add_defaults(replace(staged_module, selection_points=(),

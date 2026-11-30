@@ -3,7 +3,7 @@
 """K32 transport retains both ordered K64 streams and the distant-half fold."""
 import importlib.util
 import pytest
-from triton.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
 
 
 @pytest.mark.parametrize('n,k,output,pattern', [(520, 128, 'tl.float32', 'random'), (768, 192, 'tl.bfloat16', 'random'),

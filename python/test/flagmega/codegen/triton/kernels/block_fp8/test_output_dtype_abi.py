@@ -6,9 +6,9 @@ from math import prod
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
+from flagtree.flagmega.errors import CodegenError
 from python.test.flagmega.codegen.triton.kernels.block_fp8.test_semantic_scale_geometry import _descriptor, _parameter
 
 

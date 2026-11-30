@@ -6,11 +6,11 @@ import numpy as np
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import pack_rdata, verify_rdata
-from triton.flagmega.artifacts.readonly_layout import relocate_readonly
-from triton.flagmega.errors import ArtifactError
-from triton.flagmega.runtime.shared_readonly import SharedReadonlyPool
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import pack_rdata, verify_rdata
+from flagtree.flagmega.artifacts.readonly_layout import relocate_readonly
+from flagtree.flagmega.errors import ArtifactError
+from flagtree.flagmega.runtime.shared_readonly import SharedReadonlyPool
 from python.test.flagmega.artifacts.test_source_backed_rdata import _fixture
 
 
@@ -83,7 +83,7 @@ def test_relocated_new_phase_preserves_prior_bytes_and_views(tmp_path):
     prefix = value[:initial_size].clone()
     pool._bind_verified(root2, index2, second, chip=0, device="cpu", expected_nbytes=size)
     torch.testing.assert_close(value[:initial_size], prefix, rtol=0, atol=0)
-    from triton.flagmega.runtime.source_rdata import load_source_rdata
+    from flagtree.flagmega.runtime.source_rdata import load_source_rdata
     expected = load_source_rdata(root2, index2, second, chip=0, device="cpu")
     torch.testing.assert_close(value[initial_size:], expected[initial_size:], rtol=0, atol=0)
     assert np.count_nonzero(value[initial_size:].numpy())

@@ -4,9 +4,9 @@
 
 from collections import defaultdict
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.tir import Barrier
-from triton.flagmega.passes.tir.lower_transfer_pipeline_regions import _build_producer
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.tir import Barrier
+from flagtree.flagmega.passes.tir.lower_transfer_pipeline_regions import _build_producer
 
 
 def _barriers(body):

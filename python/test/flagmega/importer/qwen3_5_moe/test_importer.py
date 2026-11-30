@@ -6,9 +6,9 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import ImporterError
-from triton.flagmega.importer import Qwen35MoeImporter, import_model, import_model_layer
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import ImporterError
+from flagtree.flagmega.importer import Qwen35MoeImporter, import_model, import_model_layer
 from python.test.flagmega.importer.qwen3_5_moe.helpers import checkpoint, configuration
 
 

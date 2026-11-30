@@ -7,15 +7,15 @@ from __future__ import annotations
 import pytest
 import torch
 
-from triton.flagmega.importer import importer_registry
-from triton.flagmega.importer.checkpoint import MemoryCheckpoint, TensorInfo
-from triton.flagmega.importer.llama3 import (
+from flagtree.flagmega.importer import importer_registry
+from flagtree.flagmega.importer.checkpoint import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.importer.llama3 import (
     Llama3LayerConfig,
     Llama3LayerImporter,
     Llama3ModelImporter,
     llama3_inverse_frequencies,
 )
-from triton.flagmega.ir import DType
+from flagtree.flagmega.ir import DType
 
 
 def _config(**overrides):

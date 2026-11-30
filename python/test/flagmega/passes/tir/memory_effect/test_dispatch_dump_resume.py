@@ -1,11 +1,11 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 import pytest
 
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.passes.tir import materialize_kernel_prim_functions
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.passes.tir import materialize_kernel_prim_functions
 
 
 @pytest.mark.parametrize("result_effect", [fm.MemoryEffect.WRITE, fm.MemoryEffect.CHIP_WRITE])

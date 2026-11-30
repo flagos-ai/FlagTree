@@ -4,11 +4,11 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.nn.norm_apply import NormApply
-from triton.flagmega.ir.ops.nn.norm_stats import NormStats
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.nn.norm_apply import NormApply
+from flagtree.flagmega.ir.ops.nn.norm_stats import NormStats
 
 
 def _node(name, value_type):

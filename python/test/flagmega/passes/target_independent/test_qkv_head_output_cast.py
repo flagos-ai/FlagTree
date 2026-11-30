@@ -4,9 +4,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.rules.neutral._qkv_head import qkv_head_pattern, qkv_head_from_match
-from triton.flagmega.pattern_match import try_match_root
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.rules.neutral._qkv_head import qkv_head_pattern, qkv_head_from_match
+from flagtree.flagmega.pattern_match import try_match_root
 
 
 @pytest.mark.parametrize("source,target", [("bfloat16", "float32"), ("float32", "bfloat16")])

@@ -7,10 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from triton.flagmega.codegen.triton.candidates.dense_matmul import _supports_reduction_order
-from triton.flagmega.codegen.triton.microkernels import PackedQKVMicroKernelProvider
-from triton.flagmega.errors import CodegenError
-from triton.flagmega.ir import kernel_dispatch_of
+from flagtree.flagmega.codegen.triton.candidates.dense_matmul import _supports_reduction_order
+from flagtree.flagmega.codegen.triton.microkernels import PackedQKVMicroKernelProvider
+from flagtree.flagmega.errors import CodegenError
+from flagtree.flagmega.ir import kernel_dispatch_of
 from python.test.flagmega.codegen.triton.microkernels.test_packed_qkv_provider import _context
 from python.test.flagmega.codegen.triton.microkernels.helpers import semantic_packed_qkv_module
 

@@ -3,17 +3,17 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton.candidates.core import TritonCandidateContext
-from triton.flagmega.codegen.triton.candidates.sparse_experts import SparseExpertsCandidateProvider
-from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
-from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.codegen.triton.candidates.core import TritonCandidateContext
+from flagtree.flagmega.codegen.triton.candidates.sparse_experts import SparseExpertsCandidateProvider
+from flagtree.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagtree.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
+from flagtree.flagmega.targets import NvidiaSm90Target
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import stage_module
 
 
 def test_pipeline_catalog_declares_shared_alignment_before_injection():
-    from triton.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
-    from triton.flagmega.targets.nvidia.shared_layout import verify_shared_workspaces
+    from flagtree.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+    from flagtree.flagmega.targets.nvidia.shared_layout import verify_shared_workspaces
     model = portable_triton_implementation_model()
     verify_shared_workspaces(model)
     NvidiaSm90Target(triton_implementation_model=model)

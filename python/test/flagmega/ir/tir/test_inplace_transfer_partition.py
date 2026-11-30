@@ -6,12 +6,12 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.microkernels.materialization import validate_transfer_pipeline
-from triton.flagmega.errors import IRSchemaError, IRVerificationError
-from triton.flagmega.passes.tir.plan_storage_alignments import implementation_alignments
-from triton.flagmega.codegen.triton.call_abi import _transfer_pipeline_abi
-from triton.flagmega.codegen.triton.microkernels.materialization import materialize_shared_workspace_buffers
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.microkernels.materialization import validate_transfer_pipeline
+from flagtree.flagmega.errors import IRSchemaError, IRVerificationError
+from flagtree.flagmega.passes.tir.plan_storage_alignments import implementation_alignments
+from flagtree.flagmega.codegen.triton.call_abi import _transfer_pipeline_abi
+from flagtree.flagmega.codegen.triton.microkernels.materialization import materialize_shared_workspace_buffers
 
 
 def partitioned_update():

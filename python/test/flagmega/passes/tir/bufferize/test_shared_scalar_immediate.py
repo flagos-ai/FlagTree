@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir.bufferize import plan_buffers
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir.bufferize import plan_buffers
 
 
 def test_scalar_immediate_shared_by_callee_and_caller_has_one_binding():

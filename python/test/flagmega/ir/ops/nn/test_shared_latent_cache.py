@@ -4,10 +4,10 @@ from dataclasses import replace
 from itertools import permutations
 import pytest
 import torch
-from triton.flagmega import ir as fm, pattern_match as pm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig, create_paged_attention_state
+from flagtree.flagmega import ir as fm, pattern_match as pm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig, create_paged_attention_state
 from python.test.flagmega.ir.ops.nn._shared_latent_cache_fixtures import SharedModule, physical
 
 

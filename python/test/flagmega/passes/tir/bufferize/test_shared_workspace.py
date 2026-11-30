@@ -5,17 +5,17 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.microkernels.materialization import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.microkernels.materialization import (
     materialize_shared_workspace_buffers, )
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.ir.bufferization import (
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.ir.bufferization import (
     AllocationPolicy,
     AllocationStrategy,
     MemorySpace,
 )
-from triton.flagmega.ir import kernel_dispatch_of
-from triton.flagmega.passes.tir.bufferize import (
+from flagtree.flagmega.ir import kernel_dispatch_of
+from flagtree.flagmega.passes.tir.bufferize import (
     BufferizationOptions,
     FttBufferizationPolicy,
 )

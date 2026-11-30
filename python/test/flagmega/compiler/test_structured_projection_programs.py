@@ -5,10 +5,10 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.tir_package import describe_tir_package
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.ir.ops.core import construction_scope
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.ir.ops.core import construction_scope
 
 
 def structured_projection_loop(*, trips=3, kind='ordinary', second_trips=None, size=4096):
@@ -47,11 +47,11 @@ def structured_projection_loop(*, trips=3, kind='ordinary', second_trips=None, s
 
 
 def compile_structured_projection_loop(**options):
-    from triton.flagmega.targets import NvidiaSm90Target
-    from triton.flagmega.passes.auto_distributed import solve_search_graph
-    from triton.flagmega.passes.auto_distributed.auto_distributed import AutoDistributedPass
-    from triton.flagmega.passes.auto_distributed.materializer import distribution_selection_state
-    from triton.flagmega.selection import override_plan
+    from flagtree.flagmega.targets import NvidiaSm90Target
+    from flagtree.flagmega.passes.auto_distributed import solve_search_graph
+    from flagtree.flagmega.passes.auto_distributed.auto_distributed import AutoDistributedPass
+    from flagtree.flagmega.passes.auto_distributed.materializer import distribution_selection_state
+    from flagtree.flagmega.selection import override_plan
     compiler = Compiler()
     compiler.target = NvidiaSm90Target().with_placement(fm.Placement((4, 8, 16), 'cyx', 'cbb'))
     proposal = compiler.compile(structured_projection_loop(**options), stop_after='propose-distribution').module
@@ -118,8 +118,8 @@ def test_two_projection_loops_share_device_definitions_and_have_distinct_frames(
 
 def test_dynamic_algorithm_internal_grid_wait_is_still_rejected():
     from copy import deepcopy
-    from triton.flagmega.codegen.triton.structured_programs import describe_structured_programs
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.codegen.triton.structured_programs import describe_structured_programs
+    from flagtree.flagmega.errors import CodegenError
     module = compile_structured_projection_loop(trips=1)
     descriptor = deepcopy(describe_tir_package(module))
     call, = (c for c in descriptor['render_calls'] if c['call'] == 'projection')
@@ -129,8 +129,8 @@ def test_dynamic_algorithm_internal_grid_wait_is_still_rejected():
 
 
 def test_peer_consumer_requires_a_device_barrier_after_the_producer():
-    from triton.flagmega.errors import IRVerificationError
-    from triton.flagmega.passes.tir.lower_transfer_pipeline_regions import (
+    from flagtree.flagmega.errors import IRVerificationError
+    from flagtree.flagmega.passes.tir.lower_transfer_pipeline_regions import (
         program_host_functions,
         verify_program_publication,
     )
@@ -151,7 +151,7 @@ def test_chip_local_carry_entry_compiles_with_its_own_physical_signature(tmp_pat
     import triton
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource
-    from triton.flagmega.codegen.triton import render_triton_package
+    from flagtree.flagmega.codegen.triton import render_triton_package
     from python.test.flagmega.codegen.triton.test_kernel_programs import import_source
     import triton._flagtree_backend as flagtree_backend
     # The explicit offline CUDA target has no active GPU to autodetect.

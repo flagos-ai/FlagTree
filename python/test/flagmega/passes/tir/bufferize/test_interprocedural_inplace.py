@@ -4,7 +4,7 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 
 
 def _graph(*, retained=False, input_source=False, view=False, nested=False, second_call=False):

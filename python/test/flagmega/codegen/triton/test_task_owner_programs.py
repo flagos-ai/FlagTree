@@ -7,12 +7,12 @@ import importlib.util
 from pathlib import Path
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.codegen.triton import render_triton_package
-from triton.flagmega.codegen.triton.tir_package import describe_tir_package
-from triton.flagmega.errors import ArtifactError, CodegenError
-from triton.flagmega.runtime import load
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.codegen.triton import render_triton_package
+from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
+from flagtree.flagmega.errors import ArtifactError, CodegenError
+from flagtree.flagmega.runtime import load
 
 _spec = importlib.util.spec_from_file_location(
     "_task_owner_down_graph",
@@ -109,7 +109,7 @@ def test_rejects_callee_tasks_without_a_program(compiled):
 def test_device_tasks_preserve_packed_output_and_guards(tmp_path, compiled):
     import torch
     from math import prod
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Run
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Run
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")

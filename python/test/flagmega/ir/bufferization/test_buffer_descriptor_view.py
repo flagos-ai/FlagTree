@@ -1,12 +1,12 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
-from triton.flagmega.ir.bufferization import (
+from flagtree.flagmega.ir.bufferization import (
     AliasKind,
     BufferDescriptor,
     MemSpan,
     PhysicalBuffer,
 )
-from triton.flagmega.ir.types import data_type
+from flagtree.flagmega.ir.types import data_type
 
 
 def test_buffer_subview_shares_storage_and_records_typed_provenance():

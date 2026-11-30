@@ -4,9 +4,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.candidates.distributed_boxing import _leaf_transitions
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.candidates.distributed_boxing import _leaf_transitions
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def _types():

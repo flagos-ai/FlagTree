@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: MIT
 """A repeated body cannot drain a pipe, so its arena reuse needs handoffs."""
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir.lower_transfer_pipeline_regions import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir.lower_transfer_pipeline_regions import (
     _shared_synchronization, )
 
 
 def _owners():
     """Two stages whose shared-arena ranges overlap, in program order."""
-    from triton.flagmega.passes.tir.lower_transfer_pipeline_regions import (
+    from flagtree.flagmega.passes.tir.lower_transfer_pipeline_regions import (
         _ByteRange,
         _Owner,
     )

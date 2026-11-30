@@ -3,12 +3,12 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.candidates import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.candidates import (
     TritonCandidateProposal,
     TritonCandidateProviderRegistry,
 )
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.errors import CodegenError
 
 
 class _UnitProvider:

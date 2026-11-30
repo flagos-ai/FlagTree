@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 from dataclasses import replace
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 
 
 def module(*, export_source=False, dynamic=False, distributed=False, nested=False):

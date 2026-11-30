@@ -3,9 +3,9 @@
 """A predicate over dimensions is an expression, not stored data."""
 
 import pytest
-from triton.flagmega.codegen.triton.dimension_expression import emit_logical
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir import (
+from flagtree.flagmega.codegen.triton.dimension_expression import emit_logical
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir import (
     BoolConst,
     DimCompare,
     IRBuilder,
@@ -20,7 +20,7 @@ from triton.flagmega.ir import (
     tensor_type,
     verify_module,
 )
-from triton.flagmega.ir.dim_expr import DimVar, dim
+from flagtree.flagmega.ir.dim_expr import DimVar, dim
 
 
 def iv(count=28):
@@ -103,8 +103,8 @@ def test_rejects_malformed_expressions():
 
 
 def test_a_predicate_is_a_rank_zero_bool_value(tmp_path):
-    from triton.flagmega.ir import F, emit_module, load_module
-    from triton.flagmega.ir.ops.core import construction_scope
+    from flagtree.flagmega.ir import F, emit_module, load_module
+    from flagtree.flagmega.ir.ops.core import construction_scope
 
     builder = IRBuilder(dialect="high_level", stage="imported")
     index = builder.var("layer", tensor_type("int64", ()), id="layer")
@@ -122,8 +122,8 @@ def test_a_predicate_is_a_rank_zero_bool_value(tmp_path):
 
 
 def test_a_logical_value_must_be_typed_bool():
-    from triton.flagmega.ir import F
-    from triton.flagmega.ir.ops.core import construction_scope
+    from flagtree.flagmega.ir import F
+    from flagtree.flagmega.ir.ops.core import construction_scope
 
     builder = IRBuilder(dialect="high_level", stage="imported")
     with construction_scope(builder), pytest.raises(IRSchemaError, match="typed bool"):

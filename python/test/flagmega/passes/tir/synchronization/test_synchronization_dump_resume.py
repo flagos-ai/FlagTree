@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir import materialize_memory_synchronization
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir import materialize_memory_synchronization
 
 from .test_materialize_memory_synchronization import _plan
 from ..execution.helpers import scheduled_nested_module

@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed.candidate_identity import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed.candidate_identity import (
     distributed_candidate_id, )
 
 

@@ -5,8 +5,8 @@
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir.bufferize import plan_memory_synchronization
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir.bufferize import plan_memory_synchronization
 
 from python.test.flagmega.passes.tir.bufferize.synchronization.test_axis_group_inference import _chip_workspace_options
 from python.test.flagmega.passes.tir.bufferize.test_call_exit_synchronization import _kernel

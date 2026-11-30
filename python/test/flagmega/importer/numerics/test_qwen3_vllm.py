@@ -5,13 +5,13 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega.importer.numerics.qwen3 import apply_qwen3_vllm_profile
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.control.for_loop import static_trip_count
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.importer import (MemoryCheckpoint, TensorInfo, import_model, apply_numerical_profile,
-                                      VLLM_INDUCTOR_LEVEL3)
-from triton.flagmega.errors import IRSchemaError, ImporterError
+from flagtree.flagmega.importer.numerics.qwen3 import apply_qwen3_vllm_profile
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.control.for_loop import static_trip_count
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.importer import (MemoryCheckpoint, TensorInfo, import_model, apply_numerical_profile,
+                                        VLLM_INDUCTOR_LEVEL3)
+from flagtree.flagmega.errors import IRSchemaError, ImporterError
 
 
 @pytest.fixture
@@ -152,7 +152,7 @@ def test_residual_rounds_at_attention_boundary_not_at_layer_return(model):
 
 
 def test_profile_residual_rounding_survives_normal_decomposition(model):
-    from triton.flagmega.passes.target_independent import decompose_complex_ops
+    from flagtree.flagmega.passes.target_independent import decompose_complex_ops
 
     selected = apply_qwen3_vllm_profile(model)
     lowered = decompose_complex_ops(selected)
@@ -178,7 +178,7 @@ def test_profile_residual_rounding_survives_normal_decomposition(model):
     ("decode_layer_mlp_down", "decode_layer_output.projection_wide"),
 ))
 def test_profile_projection_rounding_survives_normal_decomposition(model, projection, wide):
-    from triton.flagmega.passes.target_independent import decompose_complex_ops
+    from flagtree.flagmega.passes.target_independent import decompose_complex_ops
 
     selected = apply_qwen3_vllm_profile(model)
     matmul = selected.node_map[projection]
@@ -201,7 +201,7 @@ def test_profile_projection_rounding_survives_normal_decomposition(model, projec
 
 
 def test_import_profile_and_normal_pass_preserve_wide_activation(model, tmp_path):
-    from triton.flagmega.passes.target_independent import decompose_complex_ops
+    from flagtree.flagmega.passes.target_independent import decompose_complex_ops
 
     specialized = apply_numerical_profile(model, VLLM_INDUCTOR_LEVEL3)
     fused = decompose_complex_ops(specialized)
@@ -234,9 +234,9 @@ def test_profile_ir_loads_and_runs_normal_passes_without_tutorial_imports(model,
     path = fm.emit_module(selected, tmp_path / "imported.py")
     subprocess.run([
         sys.executable, "-c",
-        ("import sys; from triton.flagmega.ir import load_module; "
-         "from triton.flagmega.passes.target_independent import decompose_complex_ops; "
-         "from triton.flagmega.passes.form_qkv_rope_with_cache import form_qkv_rope_with_cache; "
+        ("import sys; from flagtree.flagmega.ir import load_module; "
+         "from flagtree.flagmega.passes.target_independent import decompose_complex_ops; "
+         "from flagtree.flagmega.passes.form_qkv_rope_with_cache import form_qkv_rope_with_cache; "
          f"m=load_module({str(path)!r}); assert m.semantic_hash == {selected.semantic_hash!r}; "
          "m=form_qkv_rope_with_cache(decompose_complex_ops(m)); "
          "assert sum(n.op == 'nn.qkv_rope_with_cache' for n in m.nodes) == 1; "

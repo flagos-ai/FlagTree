@@ -5,9 +5,9 @@ from __future__ import annotations
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.ops.nn.embedding import Embedding, embedding
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.ops.nn.embedding import Embedding, embedding
 
 torch = pytest.importorskip("torch")
 

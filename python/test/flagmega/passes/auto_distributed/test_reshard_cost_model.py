@@ -1,10 +1,10 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 from dataclasses import replace
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.passes.auto_distributed import (
     DistributedReshardCostModel,
     DistributedReshardRealization,
     DistributedReshardRealizationContext,

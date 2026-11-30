@@ -6,8 +6,8 @@ from copy import deepcopy
 
 import pytest
 
-from triton.flagmega.codegen.triton.vectorized_add_norm_stats_renderer import vectorized_add_norm_stats_call
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.vectorized_add_norm_stats_renderer import vectorized_add_norm_stats_call
+from flagtree.flagmega.errors import CodegenError
 
 ORDER = 'square_rn_xor8_fma_xor4_2_1_lane0'
 

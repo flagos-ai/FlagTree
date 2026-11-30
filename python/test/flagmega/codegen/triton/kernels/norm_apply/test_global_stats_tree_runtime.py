@@ -13,9 +13,9 @@ import torch
 import triton
 import triton.experimental.tle.language as tle
 import triton.language as tl
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.errors import CodegenError, IRVerificationError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.errors import CodegenError, IRVerificationError
 
 from python.test.flagmega.codegen.triton.kernels.norm_apply.test_cross_chip_stats_runtime import cross_chip_norm_module
 
@@ -48,7 +48,7 @@ def _selected_module(use_mean):
 
 
 def _worker(artifact, use_mean):
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.runtime import load
 
     device = f"cuda:{os.environ['LOCAL_RANK']}"
     torch.cuda.set_device(device)
@@ -96,7 +96,7 @@ def test_invalid_global_statistics_mode_is_rejected(tmp_path, mode):
 
 
 def test_resumed_global_statistics_tree_requires_sm90(tmp_path, monkeypatch):
-    import triton.flagmega.codegen.triton.tir_package as package
+    import flagtree.flagmega.codegen.triton.tir_package as package
 
     monkeypatch.setattr(package, "module_template_target", lambda module: ("iluvatar", "bi-v150"))
     with pytest.raises(CodegenError, match="requires the NVIDIA SM90 target"):

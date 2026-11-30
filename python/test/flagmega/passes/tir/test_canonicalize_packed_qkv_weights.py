@@ -6,15 +6,15 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.evaluator import DictWeightResolver, materialize_constant_assets
-from triton.flagmega.passes.constants import freeze_constant_islands
-from triton.flagmega.passes.tir.canonicalize_packed_qkv_weights import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.evaluator import DictWeightResolver, materialize_constant_assets
+from flagtree.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega.passes.tir.canonicalize_packed_qkv_weights import (
     CanonicalizePackedQKVWeightsPass,
     canonicalize_packed_qkv_weights,
 )
-from triton.flagmega.passes.tir.bind_prim_function_buffers import (
+from flagtree.flagmega.passes.tir.bind_prim_function_buffers import (
     bind_prim_function_buffers, )
 
 

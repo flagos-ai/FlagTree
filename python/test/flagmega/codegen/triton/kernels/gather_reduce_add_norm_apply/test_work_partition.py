@@ -6,8 +6,8 @@ from copy import deepcopy
 
 import pytest
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import _gather_reduce_add_norm_apply_call
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import _gather_reduce_add_norm_apply_call
+from flagtree.flagmega.errors import CodegenError
 from test_sum import _abi, _raw
 
 

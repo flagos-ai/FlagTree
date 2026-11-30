@@ -5,8 +5,8 @@
 from copy import deepcopy
 
 import pytest
-from triton.flagmega.codegen.triton.mhc_renderer import mhc_post_call, mhc_pre_call
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.mhc_renderer import mhc_post_call, mhc_pre_call
+from flagtree.flagmega.errors import CodegenError
 
 from python.test.flagmega.codegen.triton.kernels.mhc.test_mhc_packed_abi import _raw
 

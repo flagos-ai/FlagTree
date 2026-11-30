@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 from math import prod
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.tensors.pack import pack_physical
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.tensors.pack import pack_physical
 
 
 class SharedModule(fm.Module):

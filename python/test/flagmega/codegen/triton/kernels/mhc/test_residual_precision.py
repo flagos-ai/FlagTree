@@ -6,7 +6,7 @@ from math import prod
 
 import pytest
 import torch
-from triton.flagmega.runtime import load
+from flagtree.flagmega.runtime import load
 
 from python.test.flagmega.codegen.triton.kernels.mhc.test_mhc_runtime import _artifact, _run, _skip_without_sm90
 from python.test.flagmega.ir.ops.nn.test_mhc_residual_precision import CollapseCarry, PostCarry

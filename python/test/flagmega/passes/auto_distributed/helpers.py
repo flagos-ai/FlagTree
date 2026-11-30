@@ -3,9 +3,9 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.importer import MemoryCheckpoint, Qwen3LayerImporter, TensorInfo
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.importer import MemoryCheckpoint, Qwen3LayerImporter, TensorInfo
 
 
 def packed_matmul_module(*, size: int = 1024) -> fm.IRModule:

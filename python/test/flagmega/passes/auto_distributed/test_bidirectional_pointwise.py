@@ -4,10 +4,10 @@
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed.candidates import DistributedCandidateContext
-from triton.flagmega.passes.auto_distributed.inference_providers import TypeInferenceCandidateProvider
-from triton.flagmega.passes.auto_distributed.providers import BinaryCandidateProvider
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed.candidates import DistributedCandidateContext
+from flagtree.flagmega.passes.auto_distributed.inference_providers import TypeInferenceCandidateProvider
+from flagtree.flagmega.passes.auto_distributed.providers import BinaryCandidateProvider
 
 
 def context(op, *, vector=False):
@@ -77,13 +77,13 @@ def test_matching_pointwise_types_are_joined_without_a_cartesian_product():
 
 
 def test_consumer_output_demand_propagates_through_multiple_pointwise_producers():
-    from triton.flagmega.passes.auto_distributed.candidates import (
+    from flagtree.flagmega.passes.auto_distributed.candidates import (
         DistributedCandidate,
         DistributedCandidateProviderBase,
         DistributedCandidateProviderRegistry,
     )
-    from triton.flagmega.passes.auto_distributed.realization import FttDistributedReshardRealizationPolicy
-    from triton.flagmega.passes.auto_distributed.search import build_search_graph
+    from flagtree.flagmega.passes.auto_distributed.realization import FttDistributedReshardRealizationPolicy
+    from flagtree.flagmega.passes.auto_distributed.search import build_search_graph
 
     ctx, head, _ = context("math.sigmoid")
 

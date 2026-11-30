@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 
 
 @pytest.mark.parametrize("materialize", [False, True])
@@ -135,7 +135,7 @@ def test_all_call_sites_agree_before_either_function_is_allocated(view_first):
 
 
 def test_loop_backedge_retains_the_canonical_carried_coordinate_contract():
-    from triton.flagmega.ir.ops.core import construction_scope
+    from flagtree.flagmega.ir.ops.core import construction_scope
 
     placement = fm.Placement((4, 2, 2), "cyx", "cbb")
     tensor = fm.tensor_type("float32", (16, 8))

@@ -12,11 +12,11 @@ import pytest
 import importlib.util
 from pathlib import Path
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.constants import freeze_constant_islands
-from triton.flagmega.artifacts import pack_rdata, verify_rdata, write_artifact
-from triton.flagmega.artifacts.materialized_source import RecipeGraph, physical, prove_output_reuse, verify_materialized_source
-from triton.flagmega.errors import ArtifactError, IRVerificationError, IRSchemaError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega.artifacts import pack_rdata, verify_rdata, write_artifact
+from flagtree.flagmega.artifacts.materialized_source import RecipeGraph, physical, prove_output_reuse, verify_materialized_source
+from flagtree.flagmega.errors import ArtifactError, IRVerificationError, IRSchemaError
 
 _spec = importlib.util.spec_from_file_location('materialized_fixture',
                                                Path(__file__).with_name('test_materialized_source_rdata.py'))
@@ -102,14 +102,14 @@ def test_fresh_process_artifact_after_old_source_deleted(example, tmp_path):
     write_artifact(current, artifact, target='nvidia-sm120', checkpoint=cp, readonly_source=source)
     shutil.rmtree(tmp_path / 'old')
     shutil.rmtree(tmp_path / 'cache')
-    code = 'from triton.flagmega.artifacts import load_artifact; import sys; m,ir=load_artifact(sys.argv[1]); print(ir.stage)'
+    code = 'from flagtree.flagmega.artifacts import load_artifact; import sys; m,ir=load_artifact(sys.argv[1]); print(ir.stage)'
     p = subprocess.run([sys.executable, '-c', code, str(artifact)], capture_output=True, text=True, check=True)
     assert p.stdout.strip() == 'bufferized_tir'
 
 
 @pytest.mark.parametrize('ownership', ['partial', 'exclusive'])
 def test_partial_exclusive_view_rejected(example, ownership):
-    from triton.flagmega.artifacts.materialized_source import _dense_type
+    from flagtree.flagmega.artifacts.materialized_source import _dense_type
     dt = example[3].owners[0].distributed_type
     changed = replace(dt, **{ownership: fm.SBPPartial((0, )) if ownership == 'partial' else fm.SBPExclusive((0, ))})
     with pytest.raises(ArtifactError, match='partial or exclusive'):
@@ -117,7 +117,7 @@ def test_partial_exclusive_view_rejected(example, ownership):
 
 
 def test_multiple_chips_rejected(example):
-    from triton.flagmega.artifacts.materialized_source import module_owners
+    from flagtree.flagmega.artifacts.materialized_source import module_owners
     current = example[2]
     changed = replace(
         current,
@@ -154,7 +154,7 @@ def test_factory_source_and_memoized_proof_are_immutable(example):
 @pytest.mark.parametrize('field', [('anchor_sha256', ), ('original_cache', 'image_sha256'),
                                    ('manifest', 'semantic_hash'), ('receipt', 'cache_key')])
 def test_review_lineage_single_field_mutations_reject_without_module(example, tmp_path, field):
-    from triton.flagmega.artifacts.materialized_source import validate_materialized_source_table
+    from flagtree.flagmega.artifacts.materialized_source import validate_materialized_source_table
     cp, old, current, source, _, _ = example
     assets = tmp_path / 'review'
     index = pack_rdata(current, cp, assets, readonly_source=source)
@@ -163,7 +163,7 @@ def test_review_lineage_single_field_mutations_reject_without_module(example, tm
     for key in field[:-1]:
         target = target[key]
     target[field[-1]] = 'f' * 64
-    from triton.flagmega.artifacts.source_layout import content_digest
+    from flagtree.flagmega.artifacts.source_layout import content_digest
     changed['sha256'] = content_digest(changed)
     with pytest.raises(ArtifactError):
         validate_materialized_source_table(changed, None)

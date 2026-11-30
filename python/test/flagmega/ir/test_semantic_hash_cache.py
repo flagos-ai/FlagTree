@@ -8,7 +8,7 @@ import json
 from dataclasses import replace
 from importlib import import_module
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 
 
 def _legacy_semantic_hash(module: fm.IRModule) -> str:
@@ -43,7 +43,7 @@ def test_fragment_encoder_preserves_legacy_semantic_hash_bytes():
 
 
 def test_shared_tensor_types_are_encoded_once_in_a_large_node_sequence(monkeypatch):
-    model = import_module("triton.flagmega.ir.model")
+    model = import_module("flagtree.flagmega.ir.model")
     value_type = fm.tensor_type("float32", (16, ))
     nodes = tuple(fm.Node(f"x{i}", "builtin.var", (), value_type, attrs={"name": f"x{i}"}) for i in range(50))
     module = fm.IRModule("high_level", "imported", nodes, (fm.Function("main", (), (nodes[-1].id, )), ), "main")
@@ -62,7 +62,7 @@ def test_shared_tensor_types_are_encoded_once_in_a_large_node_sequence(monkeypat
 
 
 def test_stage_only_changes_reuse_unchanged_sequence_encoding(monkeypatch):
-    model = import_module("triton.flagmega.ir.model")
+    model = import_module("flagtree.flagmega.ir.model")
     module, _ = _module_with_selection()
     snapshots = [replace(module, stage=stage) for stage in ("imported", "packed", "distributed")]
     calls = []
@@ -91,7 +91,7 @@ def test_equal_python_literals_with_different_json_bytes_keep_distinct_hashes():
 
 
 def test_shared_immutable_selection_is_encoded_once_across_modules(monkeypatch):
-    model = import_module("triton.flagmega.ir.model")
+    model = import_module("flagtree.flagmega.ir.model")
     module, point = _module_with_selection()
     second = replace(module, stage="canonical")
     original = fm.SelectionPoint.to_data
@@ -131,7 +131,7 @@ def test_module_replacement_reuses_recursively_frozen_metadata():
 
 
 def test_shared_frozen_metadata_keeps_exact_hash_and_encoded_fragment():
-    model = import_module("triton.flagmega.ir.model")
+    model = import_module("flagtree.flagmega.ir.model")
     builder = fm.IRBuilder(
         dialect="high_level",
         stage="imported",

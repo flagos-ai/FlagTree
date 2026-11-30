@@ -19,9 +19,9 @@ import math
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import PagedAttentionStateConfig
-from triton.flagmega.stages import get_stage
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import PagedAttentionStateConfig
+from flagtree.flagmega.stages import get_stage
 
 # Qwen3-1.7B decode on one H800: 16 query heads over 8 KV heads (GQA group 2),
 # 28 layers, 32 pages of 256 tokens, 128-element heads.  These are the b0018
@@ -129,14 +129,14 @@ def test_plan_is_independent_of_the_runtime_context_length(context_length):
 
 
 def test_split_plan_refuses_to_plan_without_the_attention_work():
-    from triton.flagmega.targets.pyftt import paged_attention_split_plan
+    from flagtree.flagmega.targets.pyftt import paged_attention_split_plan
 
     with pytest.raises(TypeError, match="PagedAttentionWork"):
         paged_attention_split_plan(QWEN3_MESH, None)
 
 
 def test_module_work_carries_the_gqa_group_and_cache_geometry():
-    from triton.flagmega.targets.pyftt import (
+    from flagtree.flagmega.targets.pyftt import (
         PagedAttentionWork,
         paged_attention_work,
     )
@@ -154,7 +154,7 @@ def test_module_work_carries_the_gqa_group_and_cache_geometry():
 
 
 def test_split_plan_still_rejects_an_unusable_mesh():
-    from triton.flagmega.targets.pyftt import (
+    from flagtree.flagmega.targets.pyftt import (
         paged_attention_split_plan,
         paged_attention_work,
     )

@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from triton.flagmega.errors import ImporterError
-from triton.flagmega.importer import DirectoryCheckpoint, TensorByteRange, TensorInfo
-from triton.flagmega.ir import DType
+from flagtree.flagmega.errors import ImporterError
+from flagtree.flagmega.importer import DirectoryCheckpoint, TensorByteRange, TensorInfo
+from flagtree.flagmega.ir import DType
 
 
 def _config(directory):

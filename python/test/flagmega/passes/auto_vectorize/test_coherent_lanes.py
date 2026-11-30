@@ -5,10 +5,10 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.selection import override_plan
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.selection import override_plan
 
 
 def _module():

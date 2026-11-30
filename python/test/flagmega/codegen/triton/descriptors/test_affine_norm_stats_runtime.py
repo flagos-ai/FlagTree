@@ -5,11 +5,11 @@
 import pytest
 
 from .conftest import _packed_norm_stats_pipeline_module
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.codegen.triton import describe_tir_package
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.runtime import load
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.codegen.triton import describe_tir_package
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.runtime import load
 
 
 @pytest.mark.parametrize("k,n", [(1024, 2048), (4096, 4096), (6144, 2048), (4096, 6144), (8192, 8192)])

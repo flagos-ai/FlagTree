@@ -3,10 +3,10 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import (
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import (
     _gather_reduce_add_norm_stats_call, )
-from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
+from flagtree.flagmega.errors import CodegenError
 
 
 def _abi(

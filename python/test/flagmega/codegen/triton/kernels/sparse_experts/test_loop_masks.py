@@ -5,13 +5,13 @@ import ast
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton import render_triton_package
-from triton.flagmega.codegen.triton.sparse_experts.common import _axis_capacity_is_active
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
-from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from triton.flagmega.ir.ops.ftt.sparse_experts import SparseExpertsDownCombine
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton import render_triton_package
+from flagtree.flagmega.codegen.triton.sparse_experts.common import _axis_capacity_is_active
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagtree.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
+from flagtree.flagmega.ir.ops.ftt.sparse_experts import SparseExpertsDownCombine
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import stage_module
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.test_routes import route_module
 

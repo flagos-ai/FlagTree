@@ -5,8 +5,8 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir.bufferize import BufferizationOptions, plan_memory_synchronization
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir.bufferize import BufferizationOptions, plan_memory_synchronization
 
 
 @pytest.mark.parametrize("intermediate_axes", [(0, 1), (0, )])

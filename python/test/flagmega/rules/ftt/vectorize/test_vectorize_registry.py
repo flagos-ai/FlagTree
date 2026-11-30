@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega.rules.ftt.vectorize import VectorizeBinary, VectorizeRuleRegistry
-from triton.flagmega.rules.ftt.vectorize.propagation import propagation_rules
+from flagtree.flagmega.rules.ftt.vectorize import VectorizeBinary, VectorizeRuleRegistry
+from flagtree.flagmega.rules.ftt.vectorize.propagation import propagation_rules
 
 
 def test_registry_preserves_target_registration_order_and_exposes_immutable_views():

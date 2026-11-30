@@ -5,9 +5,9 @@ from types import MethodType, SimpleNamespace
 
 import pytest
 
-import triton.flagmega.runtime.module as runtime_module
-from triton.flagmega.runtime.module import GeneratedTirPagedAttentionLayerModule
-from triton.flagmega.runtime.lifecycle import RuntimeModule
+import flagtree.flagmega.runtime.module as runtime_module
+from flagtree.flagmega.runtime.module import GeneratedTirPagedAttentionLayerModule
+from flagtree.flagmega.runtime.lifecycle import RuntimeModule
 
 
 def _runtime(validation_calls):

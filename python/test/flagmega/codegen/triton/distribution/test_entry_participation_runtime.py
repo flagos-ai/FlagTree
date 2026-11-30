@@ -5,7 +5,7 @@ import importlib.util
 
 import pytest
 
-from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
 
 
 @pytest.mark.parametrize("distributed", [False, True])

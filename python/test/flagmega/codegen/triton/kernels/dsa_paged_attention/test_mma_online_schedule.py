@@ -8,14 +8,14 @@ import pytest
 import torch
 import triton
 import triton.language as tl
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import CodegenError
-from triton.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.prepared import ResourceContract, _spill_resource_report
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import CodegenError
+from flagtree.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.prepared import ResourceContract, _spill_resource_report
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def _graph(config, width, *, probability="online_bf16", heads=None, index_traversal="slots", placement=None):
@@ -364,7 +364,7 @@ def test_unsupported_selected_schedule_rejected(tmp_path, schedule, probability,
 
 
 def test_resumed_mma_schedule_requires_sm90(tmp_path, monkeypatch):
-    import triton.flagmega.codegen.triton.tir_package as package
+    import flagtree.flagmega.codegen.triton.tir_package as package
 
     monkeypatch.setattr(package, "module_template_target", lambda module: ("iluvatar", "bi-v150"))
     config = PagedAttentionStateConfig(1, 1, 32, num_blocks=2)

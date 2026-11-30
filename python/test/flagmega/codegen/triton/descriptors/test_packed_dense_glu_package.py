@@ -4,7 +4,7 @@
 
 from copy import deepcopy
 
-from triton.flagmega.codegen.triton import describe_tir_package, render_tir_package
+from flagtree.flagmega.codegen.triton import describe_tir_package, render_tir_package
 
 
 def test_packed_glu_pipeline_materializes_dual_descriptors_and_one_channel(packed_glu_descriptor_pipeline_module, ):

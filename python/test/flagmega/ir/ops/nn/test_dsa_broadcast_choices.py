@@ -6,8 +6,8 @@ from itertools import product
 
 import pytest
 
-from triton.flagmega.ir import DistributedType, Placement, SBP, SBPBroadCast, tensor_type
-from triton.flagmega.ir.ops.nn.dsa_indexer import _dsa_broadcast_choices
+from flagtree.flagmega.ir import DistributedType, Placement, SBP, SBPBroadCast, tensor_type
+from flagtree.flagmega.ir.ops.nn.dsa_indexer import _dsa_broadcast_choices
 
 
 class CountedChoices:

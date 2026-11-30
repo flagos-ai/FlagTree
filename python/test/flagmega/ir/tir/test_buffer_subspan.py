@@ -3,9 +3,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.ops.tir.buffer_subspan import BufferSubspan
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.ops.tir.buffer_subspan import BufferSubspan
 
 
 @pytest.mark.parametrize("shape,offsets,result", [((3, 8), (1, 0), (2, 8)), ((1, 8), (0, 2), (1, 3)),

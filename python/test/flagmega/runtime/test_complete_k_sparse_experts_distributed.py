@@ -7,10 +7,10 @@ import os
 from math import prod
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
 
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.test_complete_k_wgmma import compile_complete
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.test_cooperative_wgmma import (

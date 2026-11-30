@@ -3,19 +3,19 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.distributed_abi import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.distributed_abi import (
     KernelExecutionKind,
     distributed_buffer_abi,
     kernel_execution_kind,
 )
-from triton.flagmega.codegen.triton.call_abi import describe_local_buffer_abi
-from triton.flagmega.codegen.triton.physical_access import (
+from flagtree.flagmega.codegen.triton.call_abi import describe_local_buffer_abi
+from flagtree.flagmega.codegen.triton.physical_access import (
     emit_active_extent,
     emit_local_scalar_offset,
     emit_owner_base,
 )
-from triton.flagmega.codegen.triton.kernel_call_renderers import (
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import (
     _same_suffix_local_mapping, )
 
 

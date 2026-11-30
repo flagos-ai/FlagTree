@@ -4,8 +4,8 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.runtime import module as runtime_module
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.runtime import module as runtime_module
 
 
 @pytest.mark.parametrize("nested_input,nested_output", [(False, True), (True, False), (True, True)])

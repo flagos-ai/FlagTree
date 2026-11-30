@@ -3,11 +3,11 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.packed_qkv_combine import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.packed_qkv_combine import (
     fold_materialized_packed_qkv_parallel_linear_combine, )
-from triton.flagmega.passes.rewriter import DataflowPass
-from triton.flagmega.rules.ftt import (
+from flagtree.flagmega.passes.rewriter import DataflowPass
+from flagtree.flagmega.rules.ftt import (
     fold_materialized_packed_qkv_parallel_linear_combine_rule, )
 
 

@@ -6,10 +6,10 @@ from math import prod
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.call_abi import describe_local_buffer_abi
-from triton.flagmega.codegen.triton.row_transfer import validate_async_row_copy
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.call_abi import describe_local_buffer_abi
+from flagtree.flagmega.codegen.triton.row_transfer import validate_async_row_copy
+from flagtree.flagmega.errors import CodegenError
 
 
 def _descriptor(policy, storage, *, origin=0, alignment=256):

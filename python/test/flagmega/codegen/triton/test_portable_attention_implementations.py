@@ -4,15 +4,15 @@
 import ast
 from types import SimpleNamespace
 
-from triton.flagmega.codegen.triton.portable_implementations import (
+from flagtree.flagmega.codegen.triton.portable_implementations import (
     portable_attention_implementations,
     portable_attention_preferences,
 )
-from triton.flagmega.codegen.triton.templates import (
+from flagtree.flagmega.codegen.triton.templates import (
     KernelTemplateSpec,
     TritonTemplateRegistry,
 )
-from triton.flagmega.targets.portable_triton_implementations import (
+from flagtree.flagmega.targets.portable_triton_implementations import (
     portable_triton_implementation_model, )
 
 

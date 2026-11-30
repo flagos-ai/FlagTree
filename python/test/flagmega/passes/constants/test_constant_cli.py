@@ -4,9 +4,9 @@
 import json
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.cli import main
-from triton.flagmega.passes import freeze_constant_islands
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.cli import main
+from flagtree.flagmega.passes import freeze_constant_islands
 
 
 def _frozen_module(op: str):

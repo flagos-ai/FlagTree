@@ -5,8 +5,8 @@ import ctypes
 
 import pytest
 
-from triton.flagmega.errors import RuntimeContractError
-from triton.flagmega.runtime.nvidia_tensor_map import (
+from flagtree.flagmega.errors import RuntimeContractError
+from flagtree.flagmega.runtime.nvidia_tensor_map import (
     encode_tma_descriptor,
     encode_tma_descriptor_for_driver,
 )
@@ -39,7 +39,7 @@ def test_legacy_object_driver_uses_official_cuda_encoder(monkeypatch):
         return b"x" * 128
 
     monkeypatch.setattr(
-        "triton.flagmega.runtime.nvidia_tensor_map.encode_tma_descriptor",
+        "flagtree.flagmega.runtime.nvidia_tensor_map.encode_tma_descriptor",
         fake_encoder,
     )
     arguments = (0x1000, 3, 1, 0, (8, 128), (16, 256), (256, 1), 0)
@@ -87,7 +87,7 @@ def test_cuda_encoder_matches_triton_dimension_and_stride_abi(monkeypatch):
         return 0
 
     monkeypatch.setattr(
-        "triton.flagmega.runtime.nvidia_tensor_map._cuda_encode_tiled",
+        "flagtree.flagmega.runtime.nvidia_tensor_map._cuda_encode_tiled",
         lambda: fake_encode,
     )
     payload = encode_tma_descriptor(
@@ -119,11 +119,11 @@ def test_cuda_encoder_matches_triton_dimension_and_stride_abi(monkeypatch):
 
 def test_cuda_encoder_reports_driver_failure(monkeypatch):
     monkeypatch.setattr(
-        "triton.flagmega.runtime.nvidia_tensor_map._cuda_encode_tiled",
+        "flagtree.flagmega.runtime.nvidia_tensor_map._cuda_encode_tiled",
         lambda: lambda *_args: 1,
     )
     monkeypatch.setattr(
-        "triton.flagmega.runtime.nvidia_tensor_map._cuda_error_text",
+        "flagtree.flagmega.runtime.nvidia_tensor_map._cuda_error_text",
         lambda code: f"CUDA error {code}",
     )
 

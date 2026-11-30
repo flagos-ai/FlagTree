@@ -5,10 +5,10 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.passes.tir import find_projection_logits_argmax_matches
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.passes.tir import find_projection_logits_argmax_matches
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def _selected_output_vectorization(module):

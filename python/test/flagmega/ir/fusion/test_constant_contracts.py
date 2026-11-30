@@ -4,12 +4,12 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts.rdata import _checkpoint_storage_key
-from triton.flagmega.errors import CodegenError, NumpyMaterializationUnsupported
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.constants import FreezeConstantIslandsPass
-from triton.flagmega.compiler import Compiler
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts.rdata import _checkpoint_storage_key
+from flagtree.flagmega.errors import CodegenError, NumpyMaterializationUnsupported
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.constants import FreezeConstantIslandsPass
+from flagtree.flagmega.compiler import Compiler
 
 
 def graph(weight=False):

@@ -10,12 +10,12 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator, create_gdn_state
-from triton.flagmega.importer import DirectoryCheckpoint, Qwen35Layer0Importer
-from triton.flagmega.runtime import load as load_runtime
-from triton.flagmega.passes import decompose_gated_delta_net
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator, create_gdn_state
+from flagtree.flagmega.importer import DirectoryCheckpoint, Qwen35Layer0Importer
+from flagtree.flagmega.runtime import load as load_runtime
+from flagtree.flagmega.passes import decompose_gated_delta_net
 
 torch = pytest.importorskip("torch")
 

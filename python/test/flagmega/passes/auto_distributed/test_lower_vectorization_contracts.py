@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
 
 
 def test_cloned_result_boundary_retains_its_exact_packed_compute_operands():

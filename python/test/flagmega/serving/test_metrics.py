@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
-from triton.flagmega.serving.metrics import GenerationMetrics, summarize
+from flagtree.flagmega.serving.metrics import GenerationMetrics, summarize
 
 
 def test_denominators_exclude_first_token_from_decode_and_cached_tokens_from_prefill():

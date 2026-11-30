@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
-from triton.flagmega.codegen.triton.kernels.distributed_boxing.reduction import partial_reduction_context
+from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.kernels.distributed_boxing.reduction import partial_reduction_context
 
 
 def test_call_graph_emits_each_boxing_leaf_and_partial_owner_reduction():

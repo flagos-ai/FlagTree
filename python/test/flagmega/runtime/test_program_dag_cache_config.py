@@ -8,9 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from triton.flagmega.errors import RuntimeContractError
-from triton.flagmega.runtime.prepared import ResourceContract
-from triton.flagmega.runtime.program_dag import ProgramDAG
+from flagtree.flagmega.errors import RuntimeContractError
+from flagtree.flagmega.runtime.prepared import ResourceContract
+from flagtree.flagmega.runtime.program_dag import ProgramDAG
 
 
 class CarveoutSetter:

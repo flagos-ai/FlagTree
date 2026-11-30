@@ -3,10 +3,10 @@
 
 from collections import Counter
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.tensors.reshape import Reshape
-from triton.flagmega.passes.auto_distributed import AutoDistributedPass
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.tensors.reshape import Reshape
+from flagtree.flagmega.passes.auto_distributed import AutoDistributedPass
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def test_distinct_weight_transforms_share_type_analysis_not_graph_identity(monkeypatch):

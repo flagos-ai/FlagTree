@@ -7,9 +7,9 @@ from itertools import product
 from math import prod
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
-from triton.flagmega.passes.tir import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
+from flagtree.flagmega.passes.tir import (
     MEMORY_SPACE_METADATA,
     bind_prim_function_buffers,
     materialize_kernel_prim_functions,
@@ -115,8 +115,8 @@ def test_block_pool_index_is_bounded_with_every_chip_coordinate(mesh):
 
 def private_view_stage(world, layout, full_replica):
     """A real private producer with a proper contained narrowing consumer."""
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.options import CompileOptions
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.options import CompileOptions
 
     mesh = (fm.Placement((world, 8, 16), "cyx", "cbb") if layout == "cbb" else fm.Placement(
         (8, world, 16), "ycx", "bcb"))

@@ -15,13 +15,13 @@ module -- infeasible candidate relations are reported as ``INFEASIBLE`` by
 import pytest
 from ortools.sat.python import cp_model
 
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.passes.auto_distributed import (
     AutoDistributedPass,
     solve_search_graph,
 )
-from triton.flagmega.passes.auto_distributed import search as search_module
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.passes.auto_distributed import search as search_module
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 from .helpers import packed_matmul_module
 

@@ -5,10 +5,10 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.math.vectorized_binary import VectorizedBinary
-from triton.flagmega.ir.ops.tensors.pack import pack_physical
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.math.vectorized_binary import VectorizedBinary
+from flagtree.flagmega.ir.ops.tensors.pack import pack_physical
 from python.test.flagmega.ir.ops.primitive_helpers import primitive_module
 
 
@@ -65,7 +65,7 @@ def test_tail_padding_is_loaded_by_arithmetic_and_fills_real_output_lanes(tmp_pa
 
 
 def test_operand_pack_distribution_scales_units_and_rejects_cut_lanes():
-    from triton.flagmega.errors import IRSchemaError
+    from flagtree.flagmega.errors import IRSchemaError
     source = fm.tensor_type('float32', (64, ))
     place = fm.Placement((2, ), 'x', 'b')
     packing = {'lanes': (4, ), 'axes': (0, )}
@@ -83,7 +83,7 @@ def test_operand_pack_distribution_scales_units_and_rejects_cut_lanes():
 
 
 def test_nested_pack_access_is_composed_without_standalone_adapters():
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega.compiler import Compiler
 
     class Graph(fm.Module):
 
@@ -109,7 +109,7 @@ def test_default_vector_contract_keeps_legacy_attributes():
 
 
 def test_non_power_of_two_lane_payload_has_a_legal_scalar_tile():
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega.compiler import Compiler
     vector = fm.tensor_type(fm.vector_type('bfloat16', (2, 4, 3)), (512, ))
     module = Compiler().compile(primitive_module(VectorizedBinary, (vector, vector), binary_op='add')).module
     kernel = next(
@@ -128,7 +128,7 @@ def test_non_power_of_two_lane_payload_has_a_legal_scalar_tile():
     {'lanes': (5, ), 'axes': (1, )},
 ])
 def test_invalid_operand_pack_is_rejected(packing):
-    from triton.flagmega.errors import IRSchemaError
+    from flagtree.flagmega.errors import IRSchemaError
     scalar = fm.tensor_type('float32', (4, 12))
     with pytest.raises(IRSchemaError):
         primitive_module(VectorizedBinary, (scalar, scalar), binary_op='add', lhs_pack=packing, rhs_pack=packing)
@@ -144,9 +144,9 @@ def test_device_operand_pack_reads_exact_scalar_addresses(tmp_path, shape, lanes
     if not torch.cuda.is_available():
         pytest.skip('CUDA required')
     from math import prod
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.runtime import load
     dtype = fm.vector_type('bfloat16', old_lanes) if old_lanes else 'bfloat16'
     source = fm.tensor_type(dtype, shape)
     packing = {'lanes': lanes, 'axes': axes}
@@ -174,9 +174,9 @@ def test_device_operand_pack_reads_exact_scalar_addresses(tmp_path, shape, lanes
 def test_device_fused_binary_keeps_bf16_intermediate_rounding(tmp_path):
     if not torch.cuda.is_available():
         pytest.skip('CUDA required')
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.runtime import load
 
     class Graph(fm.Module):
 
@@ -211,9 +211,9 @@ def test_device_fused_binary_keeps_bf16_intermediate_rounding(tmp_path):
 def test_device_nonzero_tail_fill_writes_all_packed_output_lanes(tmp_path):
     if not torch.cuda.is_available():
         pytest.skip('CUDA required')
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.runtime import load
     source = fm.tensor_type('bfloat16', (3, 10))
     packing = {'lanes': (2, 4), 'axes': (0, 1), 'padding': {'pad_end': (1, 2), 'pad_value': 0.5}}
     module = primitive_module(VectorizedBinary, (source, source), binary_op='add', lhs_pack=packing, rhs_pack=packing)

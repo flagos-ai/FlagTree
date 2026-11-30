@@ -4,8 +4,8 @@
 
 import pytest
 import torch
-from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagtree.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
+from flagtree.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
 
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import execute_and_reference
 from python.test.flagmega.ir.ops.nn.test_sparse_experts_fp8_rounding import projection_case

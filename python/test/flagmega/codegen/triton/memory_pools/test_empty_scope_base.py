@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: MIT
 
 import pytest
-from triton.flagmega.codegen.triton.pool_abi import emit_pool_scope_base
-from triton.flagmega.errors import CodegenError
-from triton.flagmega.ir.bufferization.memory_pool import FunctionMemoryPool
+from flagtree.flagmega.codegen.triton.pool_abi import emit_pool_scope_base
+from flagtree.flagmega.errors import CodegenError
+from flagtree.flagmega.ir.bufferization.memory_pool import FunctionMemoryPool
 
 
 def test_used_empty_pool_is_distinct_from_absent_pool():

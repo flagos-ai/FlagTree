@@ -7,22 +7,22 @@ import ast
 import importlib.util
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.codegen.triton import render_triton_package
-from triton.flagmega.codegen.triton.tir_package import describe_tir_package
-from triton.flagmega.codegen.triton.package_plan import plain_package_value
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import ArtifactError, CodegenError
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
-from triton.flagmega.selection import apply_plan, override_plan
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.codegen.triton import render_triton_package
+from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
+from flagtree.flagmega.codegen.triton.package_plan import plain_package_value
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import ArtifactError, CodegenError
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+from flagtree.flagmega.selection import apply_plan, override_plan
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 @pytest.mark.parametrize('cause', ['flattened', 'wrong_mesh', 'private_pool', 'missing_mapping'])
 def test_split_glu_grid_requires_the_matching_global_owner_abi(cause):
-    from triton.flagmega.codegen.triton.kernel_programs import _task_owner_partition
+    from flagtree.flagmega.codegen.triton.kernel_programs import _task_owner_partition
     mesh = fm.ExecutionMesh.fixed((48, 2)).to_data()
     request = {
         'grid': [48, 2, 1], 'execution_mesh': mesh, 'data_placement': fm.Placement((48, 2), 'xy', 'bb').to_data()
@@ -181,7 +181,7 @@ def test_rejects_invalid_program_partition(compiled, cause):
 
 
 def test_runtime_prepares_each_entry_with_its_declared_resource_contract(tmp_path, compiled, monkeypatch):
-    import triton.flagmega.runtime.module as runtime_module
+    import flagtree.flagmega.runtime.module as runtime_module
 
     artifact = write_artifact(compiled, tmp_path / "artifact", target="nvidia-sm90", emit_executable=True)
     runtime = load(artifact)
@@ -274,7 +274,7 @@ def test_device_serial_cut_preserves_intermediates_rebinding_and_graph(tmp_path,
 
 def compile_loop_program(stop):
     from python.test.flagmega.ir.ops.test_for import loop_module
-    from triton.flagmega.passes.functions import function_nodes
+    from flagtree.flagmega.passes.functions import function_nodes
 
     class Target(NvidiaSm90Target):
 

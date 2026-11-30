@@ -16,10 +16,10 @@ state, gate and projections must live on one owner.
 """
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.ops.nn.kda import KdaConvolution, KdaRecurrentCore
-from triton.flagmega.ir.ops.nn.kda_gated_recurrent_core import KdaGatedRecurrentCore
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.ops.nn.kda import KdaConvolution, KdaRecurrentCore
+from flagtree.flagmega.ir.ops.nn.kda_gated_recurrent_core import KdaGatedRecurrentCore
 
 HEADS, DIM, KERNEL = 8, 4, 4
 CONV_ATTRS = {"kernel_size": KERNEL, "activation": "silu"}

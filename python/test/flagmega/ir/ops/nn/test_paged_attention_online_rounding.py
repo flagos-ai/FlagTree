@@ -8,9 +8,9 @@ from pathlib import Path
 import torch
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.nn.paged_attention import PagedAttention
-from triton.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state, TorchEvaluator, DictWeightResolver
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.nn.paged_attention import PagedAttention
+from flagtree.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state, TorchEvaluator, DictWeightResolver
 from python.test.flagmega.ir.ops.primitive_helpers import primitive_module
 
 

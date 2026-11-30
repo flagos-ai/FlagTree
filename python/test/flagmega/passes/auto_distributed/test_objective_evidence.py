@@ -3,14 +3,14 @@
 
 import pytest
 
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega.passes.auto_distributed import (
     DistributedCandidate,
     DistributedCandidateProviderRegistry,
     DistributedMaterializer,
     build_search_graph,
     solve_search_graph,
 )
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 from .helpers import packed_matmul_module
 

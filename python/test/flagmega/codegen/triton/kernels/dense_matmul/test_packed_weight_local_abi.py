@@ -3,7 +3,7 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import (
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import (
     _dense_matmul_call,
     _dense_matmul_glu_call,
 )

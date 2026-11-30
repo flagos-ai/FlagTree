@@ -3,11 +3,11 @@
 
 import torch
 
-from triton.flagmega.evaluator import TorchEvaluator, create_paged_attention_state
-from triton.flagmega.evaluator import CheckpointWeightResolver
-from triton.flagmega.importer import Qwen3ModelImporter, import_model
-from triton.flagmega.diagnostics import DumpFlags, DumpManager
-from triton.flagmega.ir import emit_module, load_module
+from flagtree.flagmega.evaluator import TorchEvaluator, create_paged_attention_state
+from flagtree.flagmega.evaluator import CheckpointWeightResolver
+from flagtree.flagmega.importer import Qwen3ModelImporter, import_model
+from flagtree.flagmega.diagnostics import DumpFlags, DumpManager
+from flagtree.flagmega.ir import emit_module, load_module
 
 from .helpers import full_checkpoint
 

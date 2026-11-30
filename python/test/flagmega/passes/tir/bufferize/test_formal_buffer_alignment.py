@@ -15,9 +15,9 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.passes.tir import bind_prim_function_buffers
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.passes.tir import bind_prim_function_buffers
 
 
 def _unary_prim_function(value_type, *, alignment_bytes):

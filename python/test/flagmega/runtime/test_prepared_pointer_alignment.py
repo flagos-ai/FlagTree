@@ -6,8 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from triton.flagmega.errors import RuntimeContractError
-from triton.flagmega.runtime import PreparedKernel, ResourceContract
+from flagtree.flagmega.errors import RuntimeContractError
+from flagtree.flagmega.runtime import PreparedKernel, ResourceContract
 from python.test.flagmega.runtime.test_prepared_stream_contract import _Compiled
 
 

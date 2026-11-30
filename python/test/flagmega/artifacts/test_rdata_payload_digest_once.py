@@ -16,12 +16,12 @@ import json
 import pytest
 import torch
 
-import triton.flagmega.artifacts.rdata as rdata_module
-from triton.flagmega.artifacts import load_artifact, write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import ArtifactError
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.runtime import load as load_runtime
+import flagtree.flagmega.artifacts.rdata as rdata_module
+from flagtree.flagmega.artifacts import load_artifact, write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import ArtifactError
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.runtime import load as load_runtime
 
 from ..passes.functions.constant_parameters.helpers import module as weight_module
 

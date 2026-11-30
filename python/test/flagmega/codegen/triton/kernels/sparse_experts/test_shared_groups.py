@@ -3,10 +3,10 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.importer.qwen3_5_moe.config import Qwen35MoeConfig
-from triton.flagmega.importer.qwen3_5_moe.decoder import build_moe
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.importer.qwen3_5_moe.config import Qwen35MoeConfig
+from flagtree.flagmega.importer.qwen3_5_moe.decoder import build_moe
 from python.test.flagmega.importer.qwen3_5_moe.helpers import configuration
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import execute_and_reference
 

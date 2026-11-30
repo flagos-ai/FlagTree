@@ -3,9 +3,9 @@
 """A cooperative chip partial has one complete component, not CTA fragments."""
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.passes.tir.bufferize.planner import _distributed_storage_kind
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.passes.tir.bufferize.planner import _distributed_storage_kind
 from python.test.flagmega.codegen.triton.distribution.test_rank_generic_mesh import _writers_per_shard
 
 from python.test.flagmega.ir.ops.nn.test_partitioned_linear import graph
@@ -43,7 +43,7 @@ def test_scope_and_partial_owners_select_distinct_physical_representations(scope
 
 @pytest.mark.parametrize("block_axes,expected", [((), 0), ((1, ), 2), ((2, ), 5), ((1, 2), 37)])
 def test_remote_component_projection_ignores_chip_and_broadcast_block_replicas(block_axes, expected):
-    from triton.flagmega.codegen.triton.kernel_call_renderers import _physical_component_owner
+    from flagtree.flagmega.codegen.triton.kernel_call_renderers import _physical_component_owner
 
     placement = fm.Placement((4, 8, 16), "cyx", "cbb")
     policy = fm.SBP.split_contiguous(block_axes) if block_axes else fm.SBP.broadcast()
@@ -55,7 +55,7 @@ def test_remote_component_projection_ignores_chip_and_broadcast_block_replicas(b
 
 
 def test_chip_compact_writer_populates_every_partial_device_component():
-    from triton.flagmega.codegen.triton.kernel_call_renderers import _canonical_writer_active
+    from flagtree.flagmega.codegen.triton.kernel_call_renderers import _canonical_writer_active
 
     placement = fm.Placement((4, 8, 16), "cyx", "cbb")
     kind = fm.DistributedType(fm.tensor_type("float32", (1, 4096)), (fm.SBP.broadcast(), fm.SBP.split_contiguous(

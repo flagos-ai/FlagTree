@@ -5,11 +5,11 @@
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.ir.ops.core import construction_scope
-from triton.flagmega.passes.auto_distributed import AutoDistributedPass
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.ir.ops.core import construction_scope
+from flagtree.flagmega.passes.auto_distributed import AutoDistributedPass
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def owned_call_graph(*, explicit=True, tuple_output=False):

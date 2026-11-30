@@ -9,11 +9,11 @@ from pathlib import Path
 
 import pytest
 import torch
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import CodegenError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.runtime import load
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import CodegenError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.runtime import load
 
 ROWS = 8
 EXPERTS = 288
@@ -22,7 +22,7 @@ TOP_K = 8
 
 def _routing_module(*, scoring: str, with_bias: bool, normalize: bool, scaling: float, experts: int = EXPERTS,
                     k: int = TOP_K, rows: int = ROWS):
-    from triton.flagmega.ir import F, Module, tensor_type
+    from flagtree.flagmega.ir import F, Module, tensor_type
 
     class Graph(Module):
 

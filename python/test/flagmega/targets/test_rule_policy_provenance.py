@@ -2,16 +2,16 @@
 # SPDX-License-Identifier: MIT
 """Rule choices and machine choices have distinct editable provenance."""
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.implementation import TritonImplementationModel
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.passes.tir.bufferize import BufferizationOptions
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.implementation import TritonImplementationModel
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.passes.tir.bufferize import BufferizationOptions
+from flagtree.flagmega.passes.auto_distributed import (
     DistributedOperationCostModel,
     DistributedReshardCostModel,
 )
-from triton.flagmega.targets import NvidiaSm90Target, FttTargetOptions, PyFttTarget
-from triton.flagmega.targets.selection import CapabilitySelectionPolicy
+from flagtree.flagmega.targets import NvidiaSm90Target, FttTargetOptions, PyFttTarget
+from flagtree.flagmega.targets.selection import CapabilitySelectionPolicy
 
 
 class _AllCapabilities:

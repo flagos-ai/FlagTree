@@ -3,9 +3,9 @@
 import ast
 from pathlib import Path
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.errors import CodegenError
 from python.test.flagmega.codegen.triton.kernels.mhc._independent_pre_fixture import compile_graph
 
 root = Path(__file__).resolve().parent
@@ -91,8 +91,8 @@ def test_nondefault_schedule_round_trips_before_rendering(tmp_path):
 
 
 def test_independent_schedule_rejects_a_noncooperative_renderer():
-    from triton.flagmega.codegen.triton.call_abi import describe_kernel_call_abis
-    from triton.flagmega.codegen.triton.mhc_renderer import mhc_pre_call
+    from flagtree.flagmega.codegen.triton.call_abi import describe_kernel_call_abis
+    from flagtree.flagmega.codegen.triton.mhc_renderer import mhc_pre_call
 
     graph = stream_graph()
     compiled = compile_graph(graph, True)

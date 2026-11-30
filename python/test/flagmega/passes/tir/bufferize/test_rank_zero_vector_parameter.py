@@ -3,8 +3,8 @@
 """Rank-zero vector tensors retain their element storage at function entry."""
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir.bufferize import plan_buffers
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir.bufferize import plan_buffers
 
 
 @pytest.mark.parametrize("lanes", ((), (4, ), (2, 2)))

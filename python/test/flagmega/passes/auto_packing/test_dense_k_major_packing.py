@@ -1,18 +1,18 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 import torch
 
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.evaluator import (
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.evaluator import (
     DictWeightResolver,
     TorchEvaluator,
     materialize_constant_assets,
 )
-from triton.flagmega.ir.ops.tensors._k_major import (
+from flagtree.flagmega.ir.ops.tensors._k_major import (
     unpack_k_major_n8_k16_weight, )
-from triton.flagmega.passes.constants import FreezeConstantIslandsPass
+from flagtree.flagmega.passes.constants import FreezeConstantIslandsPass
 
 
 def _dense_projection_module(*, n: int, k: int = 2048, with_logits: bool = False):

@@ -3,12 +3,12 @@
 
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.selection import apply_plan, override_plan
-from triton.flagmega.rules.ftt.vectorize.policy import FttVectorizationPolicy
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.selection import apply_plan, override_plan
+from flagtree.flagmega.rules.ftt.vectorize.policy import FttVectorizationPolicy
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def _add_module(shape):

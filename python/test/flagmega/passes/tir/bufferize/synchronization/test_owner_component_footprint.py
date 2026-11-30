@@ -7,16 +7,16 @@ from math import prod
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.bufferization import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.bufferization import (
     AllocationStrategy,
     MemSpan,
     MemoryAllocationScope,
     MemorySharingScope,
     MemorySpace,
 )
-from triton.flagmega.passes.tir.bufferize import BufferizationOptions, plan_memory_synchronization
-from triton.flagmega.passes.tir.bufferize.synchronization import _node_accesses
+from flagtree.flagmega.passes.tir.bufferize import BufferizationOptions, plan_memory_synchronization
+from flagtree.flagmega.passes.tir.bufferize.synchronization import _node_accesses
 
 
 def _options(scope):

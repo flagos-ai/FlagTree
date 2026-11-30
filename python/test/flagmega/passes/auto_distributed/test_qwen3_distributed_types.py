@@ -5,12 +5,12 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.passes.auto_distributed import AutoDistributedPass
-from triton.flagmega.stages import get_stage
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.passes.auto_distributed import AutoDistributedPass
+from flagtree.flagmega.stages import get_stage
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 from .helpers import qwen3_packed_module
 

@@ -1,14 +1,14 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.ir.bufferization import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.ir.bufferization import (
     MemoryRange,
     MemorySynchronizationPlan,
     SynchronizationEvent,
 )
-from triton.flagmega.passes.tir import (
+from flagtree.flagmega.passes.tir import (
     materialize_memory_synchronization,
     memory_synchronization_from_execution_functions,
 )

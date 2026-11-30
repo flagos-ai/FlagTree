@@ -3,13 +3,13 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import (
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import (
     _paged_attention_partial_call, )
-from triton.flagmega.codegen.triton.templates import (
+from flagtree.flagmega.codegen.triton.templates import (
     KernelTemplateSpec,
     TritonTemplateRegistry,
 )
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.errors import CodegenError
 
 
 def _abi(

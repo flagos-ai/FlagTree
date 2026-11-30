@@ -5,10 +5,10 @@
 import pytest
 from dataclasses import replace
 
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.ir import DType
-from triton.flagmega.runtime import load
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.ir import DType
+from flagtree.flagmega.runtime import load
 
 
 @pytest.mark.gpu
@@ -68,7 +68,7 @@ def test_packed_qkv_mma_pipeline_matches_torch_on_sm90(
 @pytest.mark.parametrize("warps", (8, 16))
 @pytest.mark.gpu
 def test_packed_qkv_mma_uses_the_execution_warp_count(tmp_path, warps):
-    from triton.flagmega.targets import NvidiaSm90Target
+    from flagtree.flagmega.targets import NvidiaSm90Target
     from .conftest import _packed_qkv_mma_pipeline_module
     target = NvidiaSm90Target()
     model = target.triton_implementation_model
@@ -78,6 +78,6 @@ def test_packed_qkv_mma_uses_the_execution_warp_count(tmp_path, warps):
             replace(value, parameters={**value.parameters, "compute_num_warps": warps}) if value.id ==
             identity else value for value in model.implementations))
     module = _packed_qkv_mma_pipeline_module(target=NvidiaSm90Target(triton_implementation_model=model))
-    from triton.flagmega.codegen.triton.tir_package import describe_tir_package
+    from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
     assert describe_tir_package(module)["num_warps"] == warps
     test_packed_qkv_mma_pipeline_matches_torch_on_sm90(tmp_path, module)

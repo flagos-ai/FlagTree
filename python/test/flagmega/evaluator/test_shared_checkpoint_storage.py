@@ -3,10 +3,10 @@
 
 import numpy as np
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator.numpy_backend import iter_numpy_materialized_constant_assets, NumpyStorageReader
-from triton.flagmega.importer import MemoryCheckpoint, TensorByteRange, TensorInfo
-from triton.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator.numpy_backend import iter_numpy_materialized_constant_assets, NumpyStorageReader
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorByteRange, TensorInfo
+from flagtree.flagmega.passes.constants import freeze_constant_islands
 
 
 def test_closed_recipes_share_one_readonly_mapping_per_checkpoint_file(tmp_path, monkeypatch):

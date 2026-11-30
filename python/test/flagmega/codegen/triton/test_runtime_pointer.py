@@ -3,12 +3,12 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton.physical_access import (
+from flagtree.flagmega.codegen.triton.physical_access import (
     emit_buffer_pointer,
     emit_scalar_immediate,
     emit_storage_pointer,
 )
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.errors import CodegenError
 
 
 def _abi(**overrides) -> dict[str, object]:

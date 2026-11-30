@@ -6,8 +6,8 @@ import importlib.util
 
 import pytest
 
-from triton.flagmega.codegen.triton.corex_sme_abi import attach_flat_sme_calls
-from triton.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.corex_sme_abi import attach_flat_sme_calls
+from flagtree.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
 
 
 def _call(k=192, owners=4, n_lane=4, active_k=None):

@@ -15,12 +15,12 @@ import numpy as np
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import pack_rdata, verify_rdata
-from triton.flagmega.artifacts import rdata as rdata_module
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import pack_rdata, verify_rdata
+from flagtree.flagmega.artifacts import rdata as rdata_module
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.passes.tir.bufferize.planner import BufferizationOptions
+from flagtree.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 
 def _sharded_module(placement, tensor, policies):

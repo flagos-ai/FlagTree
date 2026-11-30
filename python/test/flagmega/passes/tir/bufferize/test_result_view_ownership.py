@@ -3,7 +3,7 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 
 
 def _view_result_module():
@@ -36,7 +36,7 @@ def test_entry_result_view_promotes_the_complete_alias_group_to_external_storage
 
 
 def test_runtime_binding_exposes_a_view_result_as_an_output_argument():
-    from triton.flagmega.codegen.triton.runtime_binding import (
+    from flagtree.flagmega.codegen.triton.runtime_binding import (
         describe_function_runtime_binding, )
     module = _view_result_module()
     plan = fm.make_buffer_plan(module)

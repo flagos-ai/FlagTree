@@ -4,7 +4,7 @@
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import execute_and_reference
 
@@ -19,7 +19,7 @@ def test_block_scaled_down_rounds_weight_operand_before_product(tmp_path, monkey
     partitioned = kind == "partitioned"
     weight_dtype = "bfloat16" if kind == "tma" else "float8_e4m3fn"
     if kind == "tma":
-        from triton.flagmega.compiler import Compiler
+        from flagtree.flagmega.compiler import Compiler
 
         from python.test.flagmega.codegen.triton.kernels.sparse_experts import helpers
         from python.test.flagmega.codegen.triton.kernels.sparse_experts.test_pipeline import pipeline_target
@@ -80,8 +80,8 @@ def test_block_scaled_down_rounds_weight_operand_before_product(tmp_path, monkey
 def test_block_scaled_gate_up_rounds_weight_before_swiglu(tmp_path, monkeypatch, packed, pipeline):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
 
     from python.test.flagmega.codegen.triton.kernels.sparse_experts import helpers
     from python.test.flagmega.codegen.triton.kernels.sparse_experts.test_pipeline import pipeline_target

@@ -4,8 +4,8 @@
 import sys
 from types import SimpleNamespace
 
-from triton.flagmega.runtime.nvidia_launch import compilation_options
-from triton.flagmega.runtime.prepared import ResourceContract
+from flagtree.flagmega.runtime.nvidia_launch import compilation_options
+from flagtree.flagmega.runtime.prepared import ResourceContract
 from triton.runtime.jit import compute_cache_key
 
 

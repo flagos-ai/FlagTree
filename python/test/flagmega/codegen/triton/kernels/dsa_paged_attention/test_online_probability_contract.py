@@ -4,9 +4,9 @@
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import (
     DictWeightResolver,
     PagedAttentionStateConfig,
     TorchEvaluator,
@@ -62,7 +62,7 @@ def test_default_index_traversal_keeps_its_canonical_hash():
 
 @pytest.mark.parametrize("value", ["unknown", 1, True, None, []])
 def test_invalid_index_traversal_is_rejected(value):
-    from triton.flagmega.ir.ops.nn.dsa_paged_attention import DsaPagedAttention
+    from flagtree.flagmega.ir.ops.nn.dsa_paged_attention import DsaPagedAttention
 
     config, _, _, _ = inputs()
     attrs = next(node.attrs for node in attention_module(config, 3).nodes if node.op == "nn.dsa_paged_attention")

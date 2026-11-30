@@ -4,9 +4,9 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 
 
 def _module(input_type, output_dtype):
@@ -65,7 +65,7 @@ def test_vectorized_cast_rejects_a_split_that_cuts_output_lane_groups():
 
 
 def test_repeated_axis_scales_by_complete_lane_product_not_intermediate_factors():
-    from triton.flagmega.ir.ops.ftt.vectorized_cast import VectorizedCast
+    from flagtree.flagmega.ir.ops.ftt.vectorized_cast import VectorizedCast
 
     source = fm.Node(
         "value", "builtin.var", (),

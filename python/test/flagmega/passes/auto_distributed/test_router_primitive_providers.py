@@ -3,11 +3,11 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
-from triton.flagmega.passes.auto_distributed import DistributedCandidateContext, DistributedCandidateProviderRegistry
-from triton.flagmega.passes.auto_distributed.policy import FttDistributionPolicy
-from triton.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
+from flagtree.flagmega.passes.auto_distributed import DistributedCandidateContext, DistributedCandidateProviderRegistry
+from flagtree.flagmega.passes.auto_distributed.policy import FttDistributionPolicy
+from flagtree.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
 from python.test.flagmega.ir.ops.primitive_helpers import primitive_module
 
 
@@ -55,7 +55,7 @@ def test_sum_provider_preserves_explicit_partial_result():
 @pytest.mark.parametrize("lanes", [(8, ), (2, 4), (1, )])
 def test_sum_packed_output_provider_preserves_split_units_and_partial(lanes):
     from math import prod
-    from triton.flagmega.ir import scale_split_units
+    from flagtree.flagmega.ir import scale_split_units
 
     candidates, _ = candidates_for("math.reduce_sum", (fm.tensor_type("float32", (4, 8, 64)), ),
                                    {"axes": (1, ), "keep_dims": False, "output_lanes": lanes})

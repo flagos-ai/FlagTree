@@ -8,11 +8,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError, IRVerificationError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator, materialize_constant_assets
-from triton.flagmega.ir.ops.nn.requantize_block_scaled_fp8 import RequantizeBlockScaledFP8
-from triton.flagmega.passes import freeze_constant_islands
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError, IRVerificationError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator, materialize_constant_assets
+from flagtree.flagmega.ir.ops.nn.requantize_block_scaled_fp8 import RequantizeBlockScaledFP8
+from flagtree.flagmega.passes import freeze_constant_islands
 
 
 class Requantized(fm.Module):
@@ -173,7 +173,7 @@ def test_rejects_runtime_quantization_before_lowering():
 def test_rejects_distributed_requantization_even_when_resumed_from_raw_ir():
     from dataclasses import replace
 
-    from triton.flagmega.options import parse_placement
+    from flagtree.flagmega.options import parse_placement
 
     module = Requantized().build()
     placement = parse_placement("x=2/b")
@@ -198,7 +198,7 @@ def test_freeze_materialization_and_fresh_process_round_trip(tmp_path, mode):
     assert fm.load_module(path).semantic_hash == module.semantic_hash
     subprocess.run([
         sys.executable, "-c",
-        ("from triton.flagmega.ir import load_module; import sys; "
+        ("from flagtree.flagmega.ir import load_module; import sys; "
          "assert load_module(sys.argv[1]).semantic_hash == sys.argv[2]"),
         str(path), module.semantic_hash
     ], check=True)

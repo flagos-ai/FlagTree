@@ -32,8 +32,8 @@ _CASES = {
 
 
 def cross_chip_module(case: str):
-    from triton.flagmega import ir as fm
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.compiler import Compiler
 
     axes, elements = _CASES[case]
     placement = fm.Placement((4, 2, 4), "cyx", "cbb")
@@ -123,7 +123,7 @@ def _expected(torch, case, source):
 
 def _worker(artifact, case):
     import torch
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.runtime import load
 
     device = f"cuda:{os.environ['LOCAL_RANK']}"
     torch.cuda.set_device(device)
@@ -154,7 +154,7 @@ def test_cross_chip_boxing_four_ranks(tmp_path, case):
     torch = pytest.importorskip("torch")
     if torch.cuda.device_count() < 4 or any(torch.cuda.get_device_capability(rank) != (9, 0) for rank in range(4)):
         pytest.skip("Four SM90 CUDA devices are required")
-    from triton.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.artifacts import write_artifact
 
     artifact = write_artifact(
         cross_chip_module(case),

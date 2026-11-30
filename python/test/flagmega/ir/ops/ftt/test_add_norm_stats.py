@@ -5,10 +5,10 @@ import pytest
 import torch
 from math import prod
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.ftt.add_norm_stats import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.ftt.add_norm_stats import (
     AddNormStats,
     can_materialize_sum_partial,
 )

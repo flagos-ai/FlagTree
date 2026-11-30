@@ -4,9 +4,9 @@
 import torch
 
 from ..auto_distributed.helpers import qwen3_packed_module
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.nn.packed_qwen3_paged_attention import unpack_split_k_qkv_weight
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.nn.packed_qwen3_paged_attention import unpack_split_k_qkv_weight
 
 
 def test_imported_qkv_uses_portable_pyftt_pack_without_target_asset_abi():

@@ -12,10 +12,10 @@ import pytest
 
 def _worker(artifact):
     import torch
-    from triton.flagmega import ir as fm
-    from triton.flagmega.artifacts import load_artifact
-    from triton.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.artifacts import load_artifact
+    from flagtree.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
+    from flagtree.flagmega.runtime import load
 
     device = f"cuda:{os.environ['LOCAL_RANK']}"
     torch.cuda.set_device(device)
@@ -61,10 +61,10 @@ def test_paged_cache_updates_each_rank_replica(tmp_path, hierarchy, levels):
     torch = pytest.importorskip("torch")
     if torch.cuda.device_count() < 4 or any(torch.cuda.get_device_capability(i) != (9, 0) for i in range(4)):
         pytest.skip("Four SM90 CUDA devices are required")
-    from triton.flagmega import ir as fm
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.evaluator import PagedAttentionStateConfig
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.evaluator import PagedAttentionStateConfig
     from python.test.flagmega.codegen.triton.kernels.update_paged_attention_kv_cache.test_packed_slots_runtime import (
         cache_update_module, )
     source = cache_update_module(

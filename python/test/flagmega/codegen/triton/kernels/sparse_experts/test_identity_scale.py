@@ -7,11 +7,11 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega.codegen.triton import render_triton_package
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.passes.constants import freeze_constant_islands
-from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
-from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
+from flagtree.flagmega.codegen.triton import render_triton_package
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagtree.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
 from python.test.flagmega.codegen.triton.kernels.sparse_experts import helpers
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.test_constant_scales import constant_scales_module
 

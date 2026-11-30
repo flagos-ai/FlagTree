@@ -3,11 +3,11 @@
 
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
-from triton.flagmega.passes.auto_vectorize import AutoVectorizePass
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+from flagtree.flagmega.passes.auto_vectorize import AutoVectorizePass
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def _round_trip(module, inputs):

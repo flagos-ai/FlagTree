@@ -8,7 +8,8 @@ from pathlib import Path
 import pytest
 from jinja2 import Template
 
-import triton.flagmega
+import flagtree.flagmega
+import triton
 
 
 @pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
@@ -18,7 +19,7 @@ def test_standalone_rope_rotates_only_its_prefix(tmp_path, dtype, head, rotary):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    template = Path(triton.flagmega.__file__).parent / "codegen/triton/kernels/rope/decode.py.jinja"
+    template = Path(flagtree.flagmega.__file__).parent / "codegen/triton/kernels/rope/decode.py.jinja"
     source = ("import triton\nimport triton.language as tl\nfrom triton.language.extra.cuda import libdevice\n" +
               Template(template.read_text()).render())
     path = tmp_path / "standalone.py"

@@ -5,11 +5,11 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.passes import DataflowPass
-from triton.flagmega.rules import RewriteRedirect, RewriteResult, RewriteRule
-from triton.flagmega.rules import DataflowRewriter
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.passes import DataflowPass
+from flagtree.flagmega.rules import RewriteRedirect, RewriteResult, RewriteRule
+from flagtree.flagmega.rules import DataflowRewriter
 
 
 def _module():

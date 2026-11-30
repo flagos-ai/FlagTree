@@ -5,9 +5,9 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.diagnostics import DumpFlags, DumpManager
-from triton.flagmega.errors import IRVerificationError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.diagnostics import DumpFlags, DumpManager
+from flagtree.flagmega.errors import IRVerificationError
 
 from .helpers import scheduled_nested_module
 

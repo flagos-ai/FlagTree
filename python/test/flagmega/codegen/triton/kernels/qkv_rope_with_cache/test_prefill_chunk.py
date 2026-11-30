@@ -3,11 +3,11 @@
 """Fused prefill writes every logical token, including a page crossing."""
 
 import pytest
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.evaluator import create_paged_attention_state
-from triton.flagmega.runtime import load
-from triton.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.evaluator import create_paged_attention_state
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega import ir as fm
 from python.test.flagmega.codegen.triton.kernels.qkv_rope_with_cache.test_qkv_owner_local_runtime import _graph
 
 

@@ -1,11 +1,11 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.nn._paged_attention_state import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import (
     PagedAttentionStateConfig, )
-from triton.flagmega.passes.auto_vectorize import AutoVectorizePass
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.passes.auto_vectorize import AutoVectorizePass
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 class _CacheUpdatingQKVRoPE(fm.Module):

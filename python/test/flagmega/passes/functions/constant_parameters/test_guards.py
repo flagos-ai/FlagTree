@@ -4,12 +4,12 @@
 from dataclasses import replace
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError, StageError
-from triton.flagmega.ir.ops.tensors.cast import Cast
-from triton.flagmega.passes.constants import freeze_constant_islands
-from triton.flagmega.passes.functions import lift_constant_parameter_expressions as lift
-from triton.flagmega.passes.functions.lift_constant_expressions import _storage_value
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError, StageError
+from flagtree.flagmega.ir.ops.tensors.cast import Cast
+from flagtree.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega.passes.functions import lift_constant_parameter_expressions as lift
+from flagtree.flagmega.passes.functions.lift_constant_expressions import _storage_value
 from .helpers import module
 
 

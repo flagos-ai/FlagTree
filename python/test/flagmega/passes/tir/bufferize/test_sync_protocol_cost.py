@@ -3,9 +3,9 @@
 """Memory-plan comparisons honor the target's declared barrier expansion."""
 from dataclasses import replace
 import pytest
-from triton.flagmega.ir.bufferization import MemorySynchronizationPlan, SynchronizationEvent
-from triton.flagmega.passes.tir.bufferize import BufferPlanner, synchronization
-from triton.flagmega.passes.tir.bufferize.reuse_preferences import dominates_memory_schedule
+from flagtree.flagmega.ir.bufferization import MemorySynchronizationPlan, SynchronizationEvent
+from flagtree.flagmega.passes.tir.bufferize import BufferPlanner, synchronization
+from flagtree.flagmega.passes.tir.bufferize.reuse_preferences import dominates_memory_schedule
 from .test_barrier_aware_placement import _case
 
 
@@ -51,9 +51,9 @@ def test_unknown_target_retains_the_conservative_opaque_event_comparison(monkeyp
 
 @pytest.mark.parametrize("cooperative,cta_barriers", ((False, 1), (True, 2)))
 def test_nvidia_declares_the_protocol_of_its_selected_entry(cooperative, cta_barriers):
-    from triton.flagmega.targets.nvidia.machine import NvidiaSm90Machine
-    from triton.flagmega.ir.bufferization.synchronization_protocol import MemorySynchronizationProtocol
-    from triton.flagmega import ir as fm
+    from flagtree.flagmega.targets.nvidia.machine import NvidiaSm90Machine
+    from flagtree.flagmega.ir.bufferization.synchronization_protocol import MemorySynchronizationProtocol
+    from flagtree.flagmega import ir as fm
     from .test_call_exit_synchronization import completed_read_graph
     module = completed_read_graph()
     module = replace(module, metadata={"codegen_package_plan": {"launch": {"cooperative_grid": cooperative}}})
@@ -65,14 +65,14 @@ def test_nvidia_declares_the_protocol_of_its_selected_entry(cooperative, cta_bar
 
 
 def test_a_derived_foreign_backend_does_not_inherit_nvidia_counts():
-    from triton.flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Machine
+    from flagtree.flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Machine
     module, _ = _case()
     module = replace(module, metadata={"codegen_package_plan": {"launch": {"cooperative_grid": True}}})
     assert IluvatarBiV150Machine().memory_synchronization_protocol(module) is None
 
 
 def test_device_protocol_matches_the_emitted_entry_fences():
-    from triton.flagmega.targets.nvidia.machine import NvidiaSm90Machine
+    from flagtree.flagmega.targets.nvidia.machine import NvidiaSm90Machine
     from .test_barrier_aware_placement import _emitted_barriers
     module, _ = _case()
     module = replace(module, metadata={"codegen_package_plan": {"launch": {"cooperative_grid": True}}})
@@ -85,8 +85,8 @@ def test_device_protocol_matches_the_emitted_entry_fences():
 @pytest.mark.parametrize("field,value", (("grid_cta_barriers", True), ("grid_cta_barriers", -1),
                                          ("device_grid_barriers", 1.5), ("schema", "wrong")))
 def test_ir_verification_rejects_malformed_protocol(field, value):
-    from triton.flagmega import ir as fm
-    from triton.flagmega.errors import IRVerificationError
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.errors import IRVerificationError
     module, _ = _case()
     data = declared_protocol()
     data[field] = value
@@ -96,8 +96,8 @@ def test_ir_verification_rejects_malformed_protocol(field, value):
 
 
 def test_policy_preserves_provider_through_option_copies_and_replaces_stale_target_data():
-    from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
-    from triton.flagmega.ir.bufferization.synchronization_protocol import MemorySynchronizationProtocol
+    from flagtree.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
+    from flagtree.flagmega.ir.bufferization.synchronization_protocol import MemorySynchronizationProtocol
     module, options = _case()
     protocol = MemorySynchronizationProtocol.from_data(declared_protocol())
     policy = FttBufferizationPolicy(options, synchronization_protocol_provider=lambda _: protocol)

@@ -3,11 +3,11 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.lowering import TritonTirLoweringPolicy
-from triton.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.lowering import TritonTirLoweringPolicy
+from flagtree.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def _unary_module(op: str) -> fm.IRModule:

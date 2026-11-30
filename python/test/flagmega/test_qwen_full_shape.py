@@ -8,15 +8,15 @@ import os
 
 import pytest
 
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.codegen.triton import (
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.codegen.triton import (
     describe_tir_package,
     render_tir_package,
 )
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.importer import Qwen35Layer0Importer, TensorInfo
-from triton.flagmega.ir import DType
-from triton.flagmega.runtime import load as load_runtime
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.importer import Qwen35Layer0Importer, TensorInfo
+from flagtree.flagmega.ir import DType
+from flagtree.flagmega.runtime import load as load_runtime
 
 torch = pytest.importorskip("torch")
 

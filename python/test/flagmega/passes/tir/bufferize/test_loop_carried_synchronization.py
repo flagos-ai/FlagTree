@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: MIT
 """A loop body re-runs, so its own last write races its own first read."""
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir import DType, IRBuilder, make_buffer_plan, tensor_type
-from triton.flagmega.passes.tir.bufferize import plan_memory_synchronization
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir import DType, IRBuilder, make_buffer_plan, tensor_type
+from flagtree.flagmega.passes.tir.bufferize import plan_memory_synchronization
 
 
 def carried_loop_module(trips=4):

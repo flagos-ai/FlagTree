@@ -4,8 +4,8 @@
 import torch
 import pytest
 
-import triton.flagmega.runtime.prepared as prepared_runtime
-from triton.flagmega.errors import RuntimeContractError
+import flagtree.flagmega.runtime.prepared as prepared_runtime
+from flagtree.flagmega.errors import RuntimeContractError
 
 
 class _Device:
@@ -103,7 +103,7 @@ def test_prepared_scratch_allocation_skips_launcher_clear(monkeypatch):
 
     import pytest
 
-    from triton.flagmega.errors import RuntimeContractError
+    from flagtree.flagmega.errors import RuntimeContractError
 
     with pytest.raises(RuntimeContractError):
         scratch(scratch.nbytes + 1, 16, None)

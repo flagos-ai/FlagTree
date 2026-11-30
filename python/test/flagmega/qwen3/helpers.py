@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import torch
 
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.ir import DType
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.ir import DType
 
 PREFIX = "model.layers.0."
 

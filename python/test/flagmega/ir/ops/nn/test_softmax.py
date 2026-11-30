@@ -4,9 +4,9 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.ops.nn.softmax import Softmax
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.ops.nn.softmax import Softmax
 from python.test.flagmega.ir.ops.primitive_helpers import evaluate, primitive_module
 
 

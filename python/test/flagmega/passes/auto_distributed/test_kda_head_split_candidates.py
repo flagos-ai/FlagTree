@@ -11,7 +11,7 @@ one.  Without it every KDA weight stays replicated on every chip, which is the
 """
 
 import pytest
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 from python.test.flagmega.passes.auto_distributed.test_router_primitive_providers import candidates_for
 
 HEADS, DIM, KERNEL = 8, 4, 4

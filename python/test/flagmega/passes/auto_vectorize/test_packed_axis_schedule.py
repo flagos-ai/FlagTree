@@ -3,11 +3,11 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.runtime import load
-from triton.flagmega.selection import override_plan
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.selection import override_plan
 
 
 def _module() -> fm.IRModule:

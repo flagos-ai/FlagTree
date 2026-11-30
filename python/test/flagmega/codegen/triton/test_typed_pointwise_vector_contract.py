@@ -5,12 +5,12 @@
 from math import prod
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.codegen.triton import render_triton_package
-from triton.flagmega.codegen.triton.vectorization import vectorization_contract
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import IRSchemaError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.codegen.triton import render_triton_package
+from flagtree.flagmega.codegen.triton.vectorization import vectorization_contract
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import IRSchemaError
 
 from python.test.flagmega.ir.ops.primitive_helpers import primitive_module
 
@@ -51,7 +51,7 @@ def test_typed_pointwise_gpu_matches_independent_lane_reference(tmp_path, op, sh
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.runtime import load
 
     source = typed_module(op, shape)
     path = write_artifact(Compiler().compile(source).module, tmp_path / "artifact", target="nvidia-sm90",

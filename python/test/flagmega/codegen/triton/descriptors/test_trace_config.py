@@ -6,10 +6,10 @@ import ast
 
 import pytest
 
-from triton.flagmega.codegen.triton import describe_tir_package
-from triton.flagmega.codegen.triton.renderer import render_triton_package
-from triton.flagmega.codegen.triton.trace_config import TracePlan, digest, validate_option
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton import describe_tir_package
+from flagtree.flagmega.codegen.triton.renderer import render_triton_package
+from flagtree.flagmega.codegen.triton.trace_config import TracePlan, digest, validate_option
+from flagtree.flagmega.errors import CodegenError
 
 
 def config(module, call, *, layer=17):
@@ -174,7 +174,7 @@ def test_unproven_schedule_forms_are_rejected(change, message):
 
 
 def test_site_hash_collision_is_an_error(monkeypatch):
-    from triton.flagmega.codegen.triton import trace_config
+    from flagtree.flagmega.codegen.triton import trace_config
     plan = nested_plan()
     values = iter(['00000001' + 'a' * 56, '00000001' + 'b' * 56])
     monkeypatch.setattr(trace_config, 'digest', lambda value: next(values))
@@ -185,8 +185,8 @@ def test_site_hash_collision_is_an_error(monkeypatch):
 
 def test_refresh_cannot_silently_drop_diagnostic_configuration(monkeypatch, tmp_path):
     import importlib
-    artifact = importlib.import_module('triton.flagmega.artifacts.module')
-    from triton.flagmega.errors import ArtifactError
+    artifact = importlib.import_module('flagtree.flagmega.artifacts.module')
+    from flagtree.flagmega.errors import ArtifactError
     manifest = {
         'status': 'executable', 'codegen_backend': 'triton', 'flagmega_artifact_version': artifact.ARTIFACT_VERSION,
         'codegen': {'triton_trace': {'schema': 'test'}}

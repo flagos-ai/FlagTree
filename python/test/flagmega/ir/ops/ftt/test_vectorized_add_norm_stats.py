@@ -5,8 +5,8 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import EvaluationError, IRSchemaError, IRVerificationError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import EvaluationError, IRSchemaError, IRVerificationError
 
 ORDER = "square_rn_xor8_fma_xor4_2_1_lane0"
 
@@ -160,7 +160,7 @@ def residual_module():
 
 
 def test_formation_keeps_shared_raw_and_exported_partial_identities(tmp_path):
-    from triton.flagmega.passes.functions.form_vectorized_add_norm_stats import form_vectorized_add_norm_stats
+    from flagtree.flagmega.passes.functions.form_vectorized_add_norm_stats import form_vectorized_add_norm_stats
     old = residual_module()
     fused = form_vectorized_add_norm_stats(old, pairs=(("raw", "stats"), ))
     assert fused.functions == old.functions
@@ -175,7 +175,7 @@ def test_formation_keeps_shared_raw_and_exported_partial_identities(tmp_path):
 
 @pytest.mark.parametrize("change", ["ordered", "mean", "wrong_input", "overlap"])
 def test_formation_rejects_other_reduction_contracts(change):
-    from triton.flagmega.passes.functions.form_vectorized_add_norm_stats import form_vectorized_add_norm_stats
+    from flagtree.flagmega.passes.functions.form_vectorized_add_norm_stats import form_vectorized_add_norm_stats
     old = residual_module()
     stats = old.node_map["stats"]
     if change == "ordered":
@@ -199,7 +199,7 @@ def test_formation_rejects_other_reduction_contracts(change):
 ])
 def test_candidate_selects_only_direct_local16_without_new_shared(variant, tile, shared, cooperative):
     from types import SimpleNamespace
-    from triton.flagmega.codegen.triton.candidates.vectorized_add_norm_stats import VectorizedAddNormStatsCandidateProvider
+    from flagtree.flagmega.codegen.triton.candidates.vectorized_add_norm_stats import VectorizedAddNormStatsCandidateProvider
     args, attrs = operands(True, True)
     p = fm.get_definition("ftt.vectorized_add_norm_stats").prepare(args, attrs)
     node = fm.Node("paired", "ftt.vectorized_add_norm_stats", tuple(n.id for n in args), p.result_type, p.effect,

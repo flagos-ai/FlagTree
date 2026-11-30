@@ -6,12 +6,12 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.bufferization import MemorySharingScope
-from triton.flagmega.passes.tir import materialize_kernel_prim_functions
-from triton.flagmega.passes.tir.bufferize import plan_memory_synchronization
-from triton.flagmega.passes.tir.bufferize.call_accesses import CallAccessResolver
-from triton.flagmega.passes.tir.bufferize.synchronization import _node_accesses
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.bufferization import MemorySharingScope
+from flagtree.flagmega.passes.tir import materialize_kernel_prim_functions
+from flagtree.flagmega.passes.tir.bufferize import plan_memory_synchronization
+from flagtree.flagmega.passes.tir.bufferize.call_accesses import CallAccessResolver
+from flagtree.flagmega.passes.tir.bufferize.synchronization import _node_accesses
 from .test_kernel_workspace_abi import _selected_workspace_kernels
 from .test_memory_synchronization import _workspace_options
 

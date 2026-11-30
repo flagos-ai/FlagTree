@@ -4,9 +4,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.ir import verify as verify_impl
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.ir import verify as verify_impl
 
 
 def _module(*, stage: str = "imported") -> fm.IRModule:

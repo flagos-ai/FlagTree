@@ -3,8 +3,8 @@
 
 import ast
 
-from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
-from triton.flagmega.codegen.triton.tir_package import _mesh_context
+from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.tir_package import _mesh_context
 
 
 def test_mma_tile_helpers_inline_inside_attention_op_roles():

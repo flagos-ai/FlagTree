@@ -4,8 +4,8 @@
 
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.nn.sparse_experts import SparseExperts
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.nn.sparse_experts import SparseExperts
 
 
 def operand_types(*, dtype="bfloat16", tokens=2, hidden=16, intermediate=12, experts=4, routes=2):

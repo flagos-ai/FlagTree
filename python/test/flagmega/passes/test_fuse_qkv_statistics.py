@@ -6,9 +6,9 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
-from triton.flagmega.passes.tir.fuse_distributed_ops import fuse_distributed_ops
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
+from flagtree.flagmega.passes.tir.fuse_distributed_ops import fuse_distributed_ops
 
 
 def qkv_statistics_graph(*, shared_stats=False, narrowing=False, use_mean=False, head_dim=64, rotary_dim=None,
@@ -137,7 +137,7 @@ def test_observed_statistics_and_lossy_casts_prevent_fusion(kwargs):
 @pytest.mark.parametrize("partial_dtype", ["bfloat16", "float32"])
 def test_fused_statistics_preserve_query_and_all_cache_bytes(use_mean, round_before_scale, partial_dtype):
     torch = pytest.importorskip("torch")
-    from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator, create_paged_attention_state
+    from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator, create_paged_attention_state
     source, config = qkv_statistics_graph(use_mean=use_mean, partial_dtype=partial_dtype)
     source = replace(
         source, nodes=tuple(

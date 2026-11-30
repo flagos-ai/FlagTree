@@ -3,18 +3,18 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed.candidates import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed.candidates import (
     DistributedCandidate,
     DistributedCandidateProviderBase,
     DistributedCandidateProviderRegistry,
 )
-from triton.flagmega.passes.auto_distributed.inference_providers import TypeInferenceCandidateProvider
-from triton.flagmega.passes.auto_distributed.providers import PackedQKVParallelLinearCombineCandidateProvider
-from triton.flagmega.passes.auto_distributed.realization import FttDistributedReshardRealizationPolicy
-from triton.flagmega.passes.auto_distributed.search import build_search_graph, solve_search_graph
-from triton.flagmega.passes.auto_distributed.materializer import DistributedMaterializer
-from triton.flagmega.targets.nvidia.machine import NvidiaSm90Machine
+from flagtree.flagmega.passes.auto_distributed.inference_providers import TypeInferenceCandidateProvider
+from flagtree.flagmega.passes.auto_distributed.providers import PackedQKVParallelLinearCombineCandidateProvider
+from flagtree.flagmega.passes.auto_distributed.realization import FttDistributedReshardRealizationPolicy
+from flagtree.flagmega.passes.auto_distributed.search import build_search_graph, solve_search_graph
+from flagtree.flagmega.passes.auto_distributed.materializer import DistributedMaterializer
+from flagtree.flagmega.targets.nvidia.machine import NvidiaSm90Machine
 
 
 def test_structural_projection_does_not_query_whole_tuple_reshards(monkeypatch):

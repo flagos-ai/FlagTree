@@ -7,13 +7,13 @@ from dataclasses import replace
 import numpy as np
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.codegen.triton.kernel_call_renderers import _scaled_accumulation_mode
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import CodegenError
-from triton.flagmega.selection import apply_plan, override_plan
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import _scaled_accumulation_mode
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import CodegenError
+from flagtree.flagmega.selection import apply_plan, override_plan
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 from python.test.flagmega.codegen.triton.kernels.block_fp8.test_dequantized_runtime import _run
 

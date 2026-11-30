@@ -8,14 +8,14 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from triton.flagmega.artifacts.rdata import _write_rdata_range
-from triton.flagmega.errors import ArtifactError, ImporterError
-from triton.flagmega.importer import GGUFCheckpoint, TensorByteRange, checkpoint_from_path
-from triton.flagmega.importer.qwen3_5 import Qwen35Layer0Importer
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.artifacts import pack_rdata
-from triton.flagmega.targets import Sm120Capability
+from flagtree.flagmega.artifacts.rdata import _write_rdata_range
+from flagtree.flagmega.errors import ArtifactError, ImporterError
+from flagtree.flagmega.importer import GGUFCheckpoint, TensorByteRange, checkpoint_from_path
+from flagtree.flagmega.importer.qwen3_5 import Qwen35Layer0Importer
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.artifacts import pack_rdata
+from flagtree.flagmega.targets import Sm120Capability
 
 gguf = pytest.importorskip("gguf")
 torch = pytest.importorskip("torch")
@@ -63,7 +63,7 @@ def test_gguf_preserves_packed_storage_and_scalar_semantics(checkpoint):
     assert isinstance(checkpoint_from_path(checkpoint.path), GGUFCheckpoint)
     key = prefix + "in_proj_qkv.weight"
     assert checkpoint.tensor_info(key).shape == (768, 256)
-    from triton.flagmega.ir import DType
+    from flagtree.flagmega.ir import DType
     assert checkpoint.tensor_info(key).dtype == DType.UINT8
     assert checkpoint.quantization_of(key) == "IQ4_XS"
     span = checkpoint.tensor_byte_range(key)
@@ -112,8 +112,8 @@ def test_plain_checkpoint_byte_range_still_requires_exact_allocation(tmp_path):
 
 def test_dense_gguf_imports_all_layers_with_exact_packed_storage(checkpoint, tmp_path):
     from math import prod
-    from triton.flagmega.importer.model import import_model
-    from triton.flagmega.ir import DType
+    from flagtree.flagmega.importer.model import import_model
+    from flagtree.flagmega.ir import DType
 
     path = tmp_path / 'hybrid-iq4.gguf'
     writer = gguf.GGUFWriter(path, arch='qwen35')

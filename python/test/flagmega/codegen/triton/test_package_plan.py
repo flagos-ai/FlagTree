@@ -4,8 +4,8 @@
 import json
 from types import MappingProxyType
 
-from triton.flagmega.codegen.triton.package_plan import plain_package_value
-from triton.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.package_plan import plain_package_value
+from flagtree.flagmega import ir as fm
 
 
 def test_frozen_nested_package_plan_becomes_json_safe_descriptor_data():

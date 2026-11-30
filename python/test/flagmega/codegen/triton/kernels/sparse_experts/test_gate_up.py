@@ -3,7 +3,7 @@
 
 import pytest
 
-from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagtree.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import stage_module, execute_and_reference
 
 

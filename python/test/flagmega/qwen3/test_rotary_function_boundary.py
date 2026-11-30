@@ -5,10 +5,10 @@
 import pytest
 import torch
 
-from triton.flagmega.evaluator import TorchEvaluator, CheckpointWeightResolver, create_paged_attention_state
-from triton.flagmega.importer import Qwen3ModelImporter
-from triton.flagmega.ir.ops.nn.rotary_embedding import RotaryEmbedding
-from triton.flagmega.passes.functions.graph import function_nodes
+from flagtree.flagmega.evaluator import TorchEvaluator, CheckpointWeightResolver, create_paged_attention_state
+from flagtree.flagmega.importer import Qwen3ModelImporter
+from flagtree.flagmega.ir.ops.nn.rotary_embedding import RotaryEmbedding
+from flagtree.flagmega.passes.functions.graph import function_nodes
 from .helpers import full_checkpoint
 
 

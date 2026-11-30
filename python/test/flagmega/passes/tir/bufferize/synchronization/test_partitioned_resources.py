@@ -1,9 +1,9 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir import materialize_kernel_prim_functions
-from triton.flagmega.passes.tir.bufferize import plan_memory_synchronization
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir import materialize_kernel_prim_functions
+from flagtree.flagmega.passes.tir.bufferize import plan_memory_synchronization
 
 
 def _two_cache_updates(*, second_layer: int) -> fm.IRModule:

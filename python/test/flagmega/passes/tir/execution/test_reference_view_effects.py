@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
 import pytest
 from python.test.flagmega.passes.tir.bufferize.test_ref_slice import state_slice_graph
 

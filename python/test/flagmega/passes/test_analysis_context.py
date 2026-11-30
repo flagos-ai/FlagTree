@@ -4,8 +4,8 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes import (
     FunctionalPass,
     PassManager,
     current_pass_context,

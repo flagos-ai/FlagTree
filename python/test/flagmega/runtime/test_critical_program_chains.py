@@ -4,8 +4,8 @@
 
 import pytest
 
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.ir.program_order import program_ancestors, program_stream_indices
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.ir.program_order import program_ancestors, program_stream_indices
 
 
 def asymmetric_forks(count=2):

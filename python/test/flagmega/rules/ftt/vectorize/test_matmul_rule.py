@@ -6,9 +6,9 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.rules.ftt.vectorize import VectorizeMatMul
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.rules.ftt.vectorize import VectorizeMatMul
 
 
 def _matmul_module(make_op_module, lhs_shape=(8, 8), rhs_shape=(8, 8), *, dtype="bfloat16", **attrs):

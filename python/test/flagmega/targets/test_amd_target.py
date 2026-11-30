@@ -9,10 +9,10 @@ keeps the portable bf16 candidates and drops the fp8/tma/mma_v3 ones."""
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.targets import get_target, target_names
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.targets import get_target, target_names
 
 AMD_TARGETS = ("amd-gfx1100", "amd-gfx1201")
 
@@ -69,8 +69,8 @@ def test_cooperative_warp_cap_applies_to_a_supplied_implementation_model():
     the cooperative warp cap must still apply, otherwise compute_num_warps=16
     kernels blow the RDNA register budget (~127K regs vs 65536) and deadlock the
     grid barrier."""
-    from triton.flagmega.targets.amd.machine import AmdGfx1100Machine
-    from triton.flagmega.targets.portable_triton_implementations import (
+    from flagtree.flagmega.targets.amd.machine import AmdGfx1100Machine
+    from flagtree.flagmega.targets.portable_triton_implementations import (
         portable_triton_implementation_model, )
 
     cap = AmdGfx1100Machine._COOPERATIVE_MAX_WARPS
@@ -92,10 +92,10 @@ def test_amd_target_resolves_a_capped_model_from_a_supplied_one(target_cls_name)
     exercises the PyFttTarget -> machine resolution, so it fails if either the
     target routing or the machine cap regresses (the machine-only test above
     would not catch a PyFttTarget that uses the supplied model directly)."""
-    from triton.flagmega.targets.amd.machine import AmdGfx1100Machine
-    from triton.flagmega.targets.amd_gfx1100 import AmdGfx1100Target
-    from triton.flagmega.targets.amd_gfx1201 import AmdGfx1201Target
-    from triton.flagmega.targets.portable_triton_implementations import (
+    from flagtree.flagmega.targets.amd.machine import AmdGfx1100Machine
+    from flagtree.flagmega.targets.amd_gfx1100 import AmdGfx1100Target
+    from flagtree.flagmega.targets.amd_gfx1201 import AmdGfx1201Target
+    from flagtree.flagmega.targets.portable_triton_implementations import (
         portable_triton_implementation_model, )
 
     cap = AmdGfx1100Machine._COOPERATIVE_MAX_WARPS
@@ -116,7 +116,7 @@ def _model_with_injected_impl():
     can tell whether a directly-supplied model is preserved and/or capped."""
     from dataclasses import replace
 
-    from triton.flagmega.targets.portable_triton_implementations import (
+    from flagtree.flagmega.targets.portable_triton_implementations import (
         portable_triton_implementation_model, )
 
     model = portable_triton_implementation_model()
@@ -142,8 +142,8 @@ def test_pyftt_target_preserves_a_directly_supplied_model():
     machine) must be used, not silently replaced by the machine default. On a
     machine with no extra invariants (NVIDIA) it passes through untouched --
     both the injected tile_n and the compute_num_warps survive verbatim."""
-    from triton.flagmega.targets.nvidia.machine import NvidiaSm90Machine
-    from triton.flagmega.targets.pyftt import PyFttTarget
+    from flagtree.flagmega.targets.nvidia.machine import NvidiaSm90Machine
+    from flagtree.flagmega.targets.pyftt import PyFttTarget
 
     model, cid = _model_with_injected_impl()
     target = PyFttTarget(NvidiaSm90Machine(), triton_implementation_model=model)
@@ -157,8 +157,8 @@ def test_pyftt_target_caps_but_preserves_a_directly_supplied_model():
     """On AMD the cooperative warp cap must apply to a directly-supplied model
     (correctness invariant), while every other explicitly injected knob -- here
     tile_n=32 -- is preserved rather than discarded."""
-    from triton.flagmega.targets.amd.machine import AmdGfx1100Machine
-    from triton.flagmega.targets.pyftt import PyFttTarget
+    from flagtree.flagmega.targets.amd.machine import AmdGfx1100Machine
+    from flagtree.flagmega.targets.pyftt import PyFttTarget
 
     cap = AmdGfx1100Machine._COOPERATIVE_MAX_WARPS
     model, cid = _model_with_injected_impl()

@@ -18,10 +18,10 @@ difference with a gate value chosen so BF16 rounding is observable.
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.nn.gated_norm_apply import GatedNormApply
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.nn.gated_norm_apply import GatedNormApply
 
 B = fm.SBP.broadcast()
 MESH = fm.Placement((2, 2), "yx", "bb")

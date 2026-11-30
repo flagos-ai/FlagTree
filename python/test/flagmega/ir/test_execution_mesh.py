@@ -6,9 +6,9 @@ from dataclasses import replace
 import json
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.execution_mesh import effective_execution_mesh
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.execution_mesh import effective_execution_mesh
 
 
 def test_dynamic_metadata_is_canonical_execution_contract():

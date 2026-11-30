@@ -5,15 +5,15 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.passes.tir import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.passes.tir import (
     FUNCTION_MEMORY_PLACEMENT_SCHEMA,
     MEMORY_SPACE_METADATA,
     materialize_kernel_prim_functions,
     plan_function_memory,
 )
-from triton.flagmega.passes.tir.bufferize import BufferizationOptions
+from flagtree.flagmega.passes.tir.bufferize import BufferizationOptions
 
 
 def _options() -> BufferizationOptions:

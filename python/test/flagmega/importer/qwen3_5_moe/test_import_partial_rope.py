@@ -3,16 +3,16 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.importer.numerics import VLLM_AE10_INDUCTOR_LEVEL3
-from triton.flagmega.ir.print_weights import WeightPrintAnalysis
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.importer.numerics import VLLM_AE10_INDUCTOR_LEVEL3
+from flagtree.flagmega.ir.print_weights import WeightPrintAnalysis
 from python.test.flagmega.importer.qwen3_5_moe.helpers import checkpoint
 
 
 @pytest.mark.parametrize("profile", ["default", VLLM_AE10_INDUCTOR_LEVEL3])
 def test_import_uses_native_partial_rope_and_keeps_full_head_norm(profile, tmp_path):
-    from triton.flagmega.importer import Qwen35MoeImporter
-    from triton.flagmega.importer.model import apply_numerical_profile, importer_registry
+    from flagtree.flagmega.importer import Qwen35MoeImporter
+    from flagtree.flagmega.importer.model import apply_numerical_profile, importer_registry
 
     source = checkpoint()
     _spec = importer_registry.resolve(source.config, full_model=False)

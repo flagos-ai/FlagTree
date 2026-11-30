@@ -15,9 +15,9 @@ on a 4-chip launch every chip stores a full copy. For GLM-5.3 that table is
 1.18 GiB against a 2.68 GiB per-chip overflow.
 """
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.ir import DistributedBufferStorageKind as StorageKind
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.ir import DistributedBufferStorageKind as StorageKind
 
 # A chip axis plus two block axes, matching the GLM-5.3 launch placement.
 PLACEMENT = fm.Placement((4, 2, 2), "cyx", "cbb")
@@ -84,7 +84,7 @@ def test_chip_split_feature_axis_keeps_the_table_chip_local():
     table on all four chips.
     """
 
-    from triton.flagmega.ir import verify_buffer_plan
+    from flagtree.flagmega.ir import verify_buffer_plan
 
     compiled = Compiler().compile(_embedding_module(feature_axes=(0, 1, 2))).module
     weight = _weight_buffer(verify_buffer_plan(compiled))
@@ -100,7 +100,7 @@ def test_block_only_feature_split_still_uses_the_canonical_table():
     and keeps the test above from passing for the wrong reason.
     """
 
-    from triton.flagmega.ir import verify_buffer_plan
+    from flagtree.flagmega.ir import verify_buffer_plan
 
     compiled = Compiler().compile(_embedding_module(feature_axes=(1, 2))).module
     weight = _weight_buffer(verify_buffer_plan(compiled))
@@ -123,7 +123,7 @@ def test_chip_local_table_is_addressed_without_the_chip_coordinate():
     import tempfile
     from pathlib import Path
 
-    from triton.flagmega.codegen.triton import render_triton_package
+    from flagtree.flagmega.codegen.triton import render_triton_package
 
     compiled = Compiler().compile(_embedding_module(feature_axes=(0, 1, 2))).module
     with tempfile.TemporaryDirectory() as directory:

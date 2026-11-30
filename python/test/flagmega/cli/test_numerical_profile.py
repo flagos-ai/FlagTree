@@ -3,9 +3,9 @@
 
 import pytest
 
-from triton.flagmega import cli
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.importer import VLLM_INDUCTOR_LEVEL3
+from flagtree.flagmega import cli
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.importer import VLLM_INDUCTOR_LEVEL3
 
 
 def test_import_cli_dispatches_the_explicit_profile(monkeypatch, tmp_path):

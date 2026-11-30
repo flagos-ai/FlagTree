@@ -3,9 +3,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton import PackageRendererRegistry, PackageRendererSpec
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton import PackageRendererRegistry, PackageRendererSpec
+from flagtree.flagmega.errors import CodegenError
 
 
 def _module():

@@ -1,9 +1,9 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.ftt.matmul_norm_stats import MatMulNormStats
-from triton.flagmega.passes.tir import materialize_kernel_prim_functions
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.ftt.matmul_norm_stats import MatMulNormStats
+from flagtree.flagmega.passes.tir import materialize_kernel_prim_functions
 
 
 def _module() -> fm.IRModule:

@@ -6,9 +6,9 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.ir.tir.execution import verify_execution_functions
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.ir.tir.execution import verify_execution_functions
 
 
 def _buffer(name, function, start):
@@ -137,7 +137,7 @@ def test_selected_shared_formal_must_preserve_descriptor_layout(edit):
 
 
 def test_caller_cannot_exceed_shared_memory_space_capacity():
-    from triton.flagmega.ir.tir.shared_call_abi import verify_shared_call_abi
+    from flagtree.flagmega.ir.tir.shared_call_abi import verify_shared_call_abi
 
     module = _module()
     call = module.execution_function_map["main"].body.fields[0]

@@ -3,9 +3,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.passes.tir.bufferize import AliasAnalysis, AliasKind
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.passes.tir.bufferize import AliasAnalysis, AliasKind
 
 
 def test_bounded_runtime_view_may_alias_each_static_layer_but_does_not_must_alias():

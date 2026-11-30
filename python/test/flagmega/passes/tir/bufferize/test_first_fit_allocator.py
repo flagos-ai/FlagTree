@@ -6,10 +6,10 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.ir.bufferization import AllocationPolicy, AllocationStrategy, MemorySpace
-from triton.flagmega.passes.tir.bufferize import BufferLifetime, FirstFitBufferAllocator, SATBufferAllocator
-from triton.flagmega.passes.tir.bufferize.allocation import AllocationResult, verify_allocation
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.ir.bufferization import AllocationPolicy, AllocationStrategy, MemorySpace
+from flagtree.flagmega.passes.tir.bufferize import BufferLifetime, FirstFitBufferAllocator, SATBufferAllocator
+from flagtree.flagmega.passes.tir.bufferize.allocation import AllocationResult, verify_allocation
 
 
 def space(capacity=4096, policy=AllocationPolicy.GRANULARITY_ALIGNED):

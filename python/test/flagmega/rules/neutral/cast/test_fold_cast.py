@@ -3,10 +3,10 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.target_independent import decompose_complex_ops
-from triton.flagmega.rules import DataflowRewriter
-from triton.flagmega.rules.neutral.fold_cast import fold_cast_rule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.target_independent import decompose_complex_ops
+from flagtree.flagmega.rules import DataflowRewriter
+from flagtree.flagmega.rules.neutral.fold_cast import fold_cast_rule
 
 
 def graph(source="float32", intermediate="bfloat16", *, shared=False, output=None):

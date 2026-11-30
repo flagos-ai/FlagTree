@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: MIT
 import ast
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.artifacts import write_artifact
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.artifacts import write_artifact
 from python.test.flagmega.ir.ops.nn._mla_head_fixtures import graph, policies
 
 

@@ -3,7 +3,7 @@
 import subprocess
 import sys
 
-from triton.flagmega.serving.chat_cli import create_parser
+from flagtree.flagmega.serving.chat_cli import create_parser
 
 
 def test_cli_options_and_help_do_not_import_vllm():
@@ -18,7 +18,7 @@ class Reject:
         if name == 'vllm' or name.startswith('vllm.'):
             raise AssertionError('standalone CLI imported vLLM')
 sys.meta_path.insert(0, Reject())
-from triton.flagmega.serving.chat_cli import main
+from flagtree.flagmega.serving.chat_cli import main
 main(['--help'])
 """
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
@@ -28,8 +28,8 @@ main(['--help'])
 
 def test_interactive_multiline_stats_reset_and_metrics_file(backend, monkeypatch, tmp_path, capsys):
     from io import StringIO
-    from triton.flagmega.serving import chat_cli
-    from triton.flagmega.serving.backend import ArtifactBackend
+    from flagtree.flagmega.serving import chat_cli
+    from flagtree.flagmega.serving.backend import ArtifactBackend
 
     class Tokenizer:
         chat_template = "test"

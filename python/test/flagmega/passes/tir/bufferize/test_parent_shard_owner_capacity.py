@@ -3,10 +3,10 @@
 """A refined view shares the owner's parent component; it adds no replicas."""
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.bufferization.descriptor import BufferDescriptor
-from triton.flagmega.ir.tir.buffer import Buffer
-from triton.flagmega.errors import IRSchemaError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.bufferization.descriptor import BufferDescriptor
+from flagtree.flagmega.ir.tir.buffer import Buffer
+from flagtree.flagmega.errors import IRSchemaError
 
 
 @pytest.mark.parametrize("parent_split", [False, True])

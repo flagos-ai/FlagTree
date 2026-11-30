@@ -1,9 +1,9 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir import distributed_type as distributed_type_module
-from triton.flagmega.ir import local_shard as local_shard_module
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir import distributed_type as distributed_type_module
+from flagtree.flagmega.ir import local_shard as local_shard_module
 
 
 def _types():

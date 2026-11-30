@@ -4,8 +4,8 @@
 
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
 
 
 def recurrent_case(*, tokens=3, dimension=8, value_dimension=None, **attributes):

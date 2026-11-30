@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Q/K reductions must be visible to distribution, not hidden in RoPE/cache."""
 
-from triton.flagmega.compiler import Compiler
+from flagtree.flagmega.compiler import Compiler
 from python.test.flagmega.passes.target_independent.test_form_qkv_rope_with_cache import QKVRoPERegion
 
 

@@ -17,7 +17,7 @@ placement property (disjointness across values, and a stable owner count).
 
 import pytest
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import (
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import (
     _distributed_unique_writer_active, )
 
 HIERARCHY = (8, 16)
@@ -133,7 +133,7 @@ def test_fully_replicated_value_elects_exactly_one_block():
 
 
 def test_rejects_negative_writer_ordinal():
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.errors import CodegenError
 
     with pytest.raises(CodegenError):
         _distributed_unique_writer_active(_abi(0), writer_ordinal=-1)

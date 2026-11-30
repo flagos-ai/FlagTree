@@ -6,9 +6,9 @@ from copy import deepcopy
 
 import pytest
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_glu_call
-from triton.flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_glu_call
+from flagtree.flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
+from flagtree.flagmega.errors import CodegenError
 
 
 def _raw(module, capacity):

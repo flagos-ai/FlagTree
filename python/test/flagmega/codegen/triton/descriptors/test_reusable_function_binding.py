@@ -1,11 +1,11 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega.codegen.triton.tir_package import (
+from flagtree.flagmega.codegen.triton.tir_package import (
     describe_tir_package,
     render_tir_package,
 )
-from triton.flagmega.runtime import TensorDescriptorCache
+from flagtree.flagmega.runtime import TensorDescriptorCache
 
 
 def test_each_reusable_call_binds_its_own_root_storage_descriptor(two_call_descriptor_module, ):

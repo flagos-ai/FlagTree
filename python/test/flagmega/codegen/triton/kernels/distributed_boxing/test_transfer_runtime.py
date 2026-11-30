@@ -4,10 +4,10 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.runtime import load
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.runtime import load
 
 
 @pytest.mark.parametrize("extent,lanes,cyclic", [(3, 1, False), (257, 1, True), (6144, 1, False), (259, 8, True)])

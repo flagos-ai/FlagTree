@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Which boxing transitions have to read a peer chip's memory instance."""
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 
 PLACEMENT = fm.Placement((4, 2, 4), "cyx", "cbb")
 TENSOR = fm.tensor_type("float32", (8, 64))

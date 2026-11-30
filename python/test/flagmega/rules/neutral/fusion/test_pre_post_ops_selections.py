@@ -7,10 +7,10 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.fusion import fusion_rules
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.rewriter import DataflowPass
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.fusion import fusion_rules
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.rewriter import DataflowPass
 
 
 def _graph(mode, exported=False):

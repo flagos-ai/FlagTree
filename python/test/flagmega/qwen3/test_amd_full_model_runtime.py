@@ -12,16 +12,16 @@ recipe path (e.g. a supplied model bypassing the cooperative warp cap)."""
 
 import pytest
 
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.evaluator import (
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.evaluator import (
     CheckpointWeightResolver,
     TorchEvaluator,
     create_paged_attention_state,
 )
-from triton.flagmega.importer import import_qwen3_model
-from triton.flagmega.runtime import load as load_runtime
+from flagtree.flagmega.importer import import_qwen3_model
+from flagtree.flagmega.runtime import load as load_runtime
 
 from .helpers import full_checkpoint
 
@@ -45,9 +45,9 @@ def _compiler_for(target_name, *, supplied_model):
     uses -- instead of letting the machine build its own."""
     compiler = Compiler(CompileOptions(target=target_name))
     if supplied_model:
-        from triton.flagmega.targets.amd_gfx1100 import AmdGfx1100Target
-        from triton.flagmega.targets.amd_gfx1201 import AmdGfx1201Target
-        from triton.flagmega.targets.portable_triton_implementations import (
+        from flagtree.flagmega.targets.amd_gfx1100 import AmdGfx1100Target
+        from flagtree.flagmega.targets.amd_gfx1201 import AmdGfx1201Target
+        from flagtree.flagmega.targets.portable_triton_implementations import (
             portable_triton_implementation_model, )
 
         target_cls = {"amd-gfx1100": AmdGfx1100Target, "amd-gfx1201": AmdGfx1201Target}[target_name]

@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton.descriptors import coalesce_dense_weight_groups
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.descriptors import coalesce_dense_weight_groups
+from flagtree.flagmega.errors import CodegenError
 
 
 def _group(offset, rows, *, count=2, k=32, dtype="bfloat16"):

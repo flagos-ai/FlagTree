@@ -5,7 +5,7 @@
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 
 
 @pytest.mark.parametrize("lanes", [(), (8, ), (2, 4)])
@@ -14,10 +14,10 @@ def test_private_concat_reshape_repartition_publishes_exact_bytes(tmp_path, lane
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
 
     mesh = fm.Placement((8, 16), "yx", "bb")
     dtype = fm.vector_type("bfloat16", lanes) if lanes else "bfloat16"

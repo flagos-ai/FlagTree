@@ -9,12 +9,12 @@ from math import prod
 from types import SimpleNamespace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.targets.nvidia.sparse_experts import sparse_experts_complete_k_implementations
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.targets.nvidia.sparse_experts import sparse_experts_complete_k_implementations
 
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.test_cooperative_wgmma import (
     TensorCheckpoint,
@@ -45,7 +45,7 @@ def compile_complete(graph, mesh, task_n, stages=1, warps=8):
 
 @pytest.fixture(scope="module")
 def complete_raw():
-    from triton.flagmega.codegen.triton.call_abi import describe_kernel_call_abis
+    from flagtree.flagmega.codegen.triton.call_abi import describe_kernel_call_abis
 
     mesh = fm.Placement((4, 8, 16), "cyx", "cbb")
     module = compile_complete(stage_graph(placement=mesh, packed=True, readonly=True, rows=2048, reduction=512), mesh,
@@ -62,7 +62,7 @@ def complete_raw():
 @pytest.mark.parametrize("storage", ["compact_per_chip", "canonical_global"])
 def test_complete_k_peer_output_retains_chip_route_row_and_lanes(complete_raw, chip, storage):
     import torch
-    from triton.flagmega.codegen.triton.sparse_experts.gate_up import sparse_experts_gate_up_call
+    from flagtree.flagmega.codegen.triton.sparse_experts.gate_up import sparse_experts_gate_up_call
 
     raw = deepcopy(complete_raw)
     abi = raw["outputs"][0]["buffers"][0]["abi"]
@@ -96,8 +96,8 @@ def test_complete_k_peer_output_retains_chip_route_row_and_lanes(complete_raw, c
 @pytest.mark.parametrize("chip", [0, 3])
 def test_complete_k_internal_output_substitutes_full_owner_coordinates(chip):
     import torch
-    from triton.flagmega.codegen.triton.call_abi import describe_kernel_call_abis
-    from triton.flagmega.codegen.triton.sparse_experts.gate_up import sparse_experts_gate_up_call
+    from flagtree.flagmega.codegen.triton.call_abi import describe_kernel_call_abis
+    from flagtree.flagmega.codegen.triton.sparse_experts.gate_up import sparse_experts_gate_up_call
 
     mesh = fm.Placement((4, 8, 16), "cyx", "cbb")
     module = compile_complete(
@@ -132,15 +132,15 @@ def test_complete_k_internal_output_substitutes_full_owner_coordinates(chip):
         expected = int(abi["pool_byte_offset"]) // 2 + chip * 8 * 512 + 6 * 512 + n
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     raw["outputs"][0]["buffers"][0]["abi"]["owner_count"] = 128
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.errors import CodegenError
     with pytest.raises(CodegenError, match="compact owner map"):
         sparse_experts_gate_up_call(raw)
 
 
 @pytest.mark.parametrize("cause", ["result_scope", "input_scope", "scratch", "task", "barrier", "owner_map"])
 def test_complete_k_rejects_unproved_peer_contract(complete_raw, cause):
-    from triton.flagmega.codegen.triton.sparse_experts.gate_up import sparse_experts_gate_up_call
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.codegen.triton.sparse_experts.gate_up import sparse_experts_gate_up_call
+    from flagtree.flagmega.errors import CodegenError
 
     raw = deepcopy(complete_raw)
     if cause in {"result_scope", "input_scope"}:
@@ -182,8 +182,8 @@ def test_complete_k_retains_mma_accumulator_through_k_loop(tmp_path, task_n, war
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
 
     mesh = fm.Placement((8, 16), "yx", "bb")
     graph = stage_graph(placement=mesh, readonly=True, rows=512, reduction=4096)
@@ -247,8 +247,8 @@ def test_complete_k_matches_ordered_cooperative_bytes(tmp_path, task_n, stages, 
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
 
     # Both implementations execute on an explicit physical mesh. The small
     # tail case retains one CTA and all 72 rows.

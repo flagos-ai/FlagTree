@@ -5,9 +5,9 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.rules import DataflowRewriter, RewriteResult, RewriteRule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.rules import DataflowRewriter, RewriteResult, RewriteRule
 
 
 def graph():
@@ -44,8 +44,8 @@ def test_region_rejects_dangling_or_invalid_removals(removed, extra):
 
 
 def test_region_edits_are_not_silently_ignored_by_egraph():
-    from triton.flagmega import pattern_match as pm
-    from triton.flagmega.egraph import EGraphRewriter
+    from flagtree.flagmega import pattern_match as pm
+    from flagtree.flagmega.egraph import EGraphRewriter
 
     rule = RewriteRule("region", pm.F.math.is_add(),
                        lambda result, module: RewriteResult(result.root, removed_ids=("a", )))

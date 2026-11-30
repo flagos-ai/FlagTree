@@ -7,10 +7,10 @@ from dataclasses import replace
 import pytest
 
 from .conftest import _packed_norm_stats_pipeline_module
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.ir import DType
-from triton.flagmega.runtime import load
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.ir import DType
+from flagtree.flagmega.runtime import load
 
 BASE = "tir.dense_matmul.packed_tensor_descriptor_table_smem_pipeline_gemv_norm_stats"
 
@@ -42,8 +42,8 @@ def test_shared_lhs_matches_direct_lhs_exactly_with_capacity_padding(tmp_path, r
     residual[:, :16] = -1
     outputs = []
     for suffix in ("", "_lhs8192"):
-        from triton.flagmega.compiler import Compiler
-        from triton.flagmega.targets import NvidiaSm90Target
+        from flagtree.flagmega.compiler import Compiler
+        from flagtree.flagmega.targets import NvidiaSm90Target
         base = NvidiaSm90Target().triton_implementation_model
         model = replace(
             base, implementations=tuple(

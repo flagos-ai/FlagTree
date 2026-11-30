@@ -15,8 +15,8 @@ value with wide fan-out and for function parameters and outputs.
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.rules.rewriter import _redirect
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.rules.rewriter import _redirect
 
 
 def _module():

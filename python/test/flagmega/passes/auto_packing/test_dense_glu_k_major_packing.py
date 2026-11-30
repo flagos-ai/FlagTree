@@ -3,16 +3,16 @@
 
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.evaluator import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.evaluator import (
     DictWeightResolver,
     TorchEvaluator,
     materialize_constant_assets,
 )
-from triton.flagmega.ir.ops.nn.packed_dense_matmul_glu import (
+from flagtree.flagmega.ir.ops.nn.packed_dense_matmul_glu import (
     unpack_k_major_n8_k16_weight, )
-from triton.flagmega.passes.constants import FreezeConstantIslandsPass
+from flagtree.flagmega.passes.constants import FreezeConstantIslandsPass
 
 
 def _dense_glu_module():

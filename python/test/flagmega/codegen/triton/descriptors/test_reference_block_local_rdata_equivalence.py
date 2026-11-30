@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Packed-QKV readonly owner table matches reference BlockLocalRdata."""
 
-from triton.flagmega.codegen.triton.tir_package import describe_tir_package
+from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
 
 
 def test_owner_major_rdata_uses_one_fixed_capacity_slice_per_mesh_owner(packed_qkv_mma_pipeline_module, ):

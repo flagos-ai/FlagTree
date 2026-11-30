@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir.bufferize.barrier_coverage import BarrierCoverage
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir.bufferize.barrier_coverage import BarrierCoverage
 
 
 def test_block_coverage_does_not_cover_chip_or_axis_group_hazards():

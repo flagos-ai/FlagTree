@@ -11,8 +11,8 @@ import pytest
 
 
 def function_frame_module(reduction: bool, depth: int):
-    from triton.flagmega import ir as fm
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.compiler import Compiler
 
     placement = fm.Placement((4, 2, 4), "cyx", "cbb")
     tensor = fm.tensor_type("float32", (3, 4) if reduction else (1, 64))
@@ -57,7 +57,7 @@ def function_frame_module(reduction: bool, depth: int):
 
 def _worker(artifact, reduction, depth):
     import torch
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.runtime import load
 
     device = f"cuda:{os.environ['LOCAL_RANK']}"
     torch.cuda.set_device(device)
@@ -91,8 +91,8 @@ def test_cross_chip_boxing_in_nonzero_function_frame(tmp_path, reduction, depth)
     torch = pytest.importorskip("torch")
     if torch.cuda.device_count() < 4 or any(torch.cuda.get_device_capability(rank) != (9, 0) for rank in range(4)):
         pytest.skip("Four SM90 CUDA devices are required")
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.ir import verify_buffer_plan
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.ir import verify_buffer_plan
 
     module = function_frame_module(reduction, depth)
     plan = verify_buffer_plan(module)

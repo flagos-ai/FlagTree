@@ -4,7 +4,7 @@
 
 import importlib.util
 
-from triton.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
 
 
 def build_projection_kernel(directory, value_tile):

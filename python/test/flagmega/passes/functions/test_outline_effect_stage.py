@@ -6,9 +6,9 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.passes.functions import outline_function_stages
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.passes.functions import outline_function_stages
 from python.test.flagmega.passes.functions.test_outline_stages import STAGES, reusable_graph
 
 

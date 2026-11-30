@@ -4,9 +4,9 @@
 from collections import Counter
 from dataclasses import replace
 
-from triton.flagmega.passes.auto_distributed import AutoDistributedPass
-from triton.flagmega.passes.auto_distributed import search
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.passes.auto_distributed import AutoDistributedPass
+from flagtree.flagmega.passes.auto_distributed import search
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 from .helpers import packed_matmul_module
 
@@ -26,7 +26,7 @@ def test_one_search_computes_each_exact_reshard_problem_once(monkeypatch):
 
 
 def test_realization_proofs_are_shared_by_planning_costing_and_extraction():
-    from triton.flagmega.passes.auto_distributed import DistributedCandidateProviderRegistry
+    from flagtree.flagmega.passes.auto_distributed import DistributedCandidateProviderRegistry
 
     target = NvidiaSm90Target()
     policy = target.distributed_reshard_realization_policy()
@@ -61,7 +61,7 @@ def test_pick_graph_contains_only_selected_candidates_and_plans():
 
 
 def test_cost_queries_are_shared_by_solve_and_dump_but_not_replaced_graph(monkeypatch):
-    from triton.flagmega.passes.auto_distributed.reshard_cost import DistributedReshardCostModel
+    from flagtree.flagmega.passes.auto_distributed.reshard_cost import DistributedReshardCostModel
     calls = []
     original = DistributedReshardCostModel.realization_cost
 

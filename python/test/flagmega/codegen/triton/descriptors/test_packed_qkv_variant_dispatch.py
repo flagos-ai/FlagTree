@@ -4,12 +4,12 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton import describe_tir_package
-from triton.flagmega.codegen.triton.kernel_call_renderers import (
+from flagtree.flagmega.codegen.triton import describe_tir_package
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import (
     _FAMILY_ENCODERS,
     _qkv_parallel_linear_call,
 )
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.errors import CodegenError
 
 
 @pytest.fixture

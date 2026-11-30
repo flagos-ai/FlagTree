@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: MIT
 from dataclasses import replace
 from math import prod
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
 
 CONFIG = PagedAttentionStateConfig(1, 1, 32, num_blocks=8)
 

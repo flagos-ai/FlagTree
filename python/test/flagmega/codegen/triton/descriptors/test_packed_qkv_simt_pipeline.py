@@ -4,11 +4,11 @@
 
 import pytest
 
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.codegen.triton import describe_tir_package, render_tir_package
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.ir import DType
-from triton.flagmega.runtime import load
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.codegen.triton import describe_tir_package, render_tir_package
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.ir import DType
+from flagtree.flagmega.runtime import load
 
 IMPLEMENTATION = "tir.qkv_parallel_linear.packed_gemv_smem_pipeline"
 
@@ -25,8 +25,8 @@ def test_simt_qkv_keeps_typed_pipe_and_inline_helpers(packed_qkv_simt_pipeline_m
 
 
 def test_masked_tile_keeps_real_rhs_shape_in_the_tensor_map(packed_qkv_simt_pipeline_module, monkeypatch):
-    from triton.flagmega.codegen.triton.kernel_call_renderers import _qkv_parallel_linear_call, _FAMILY_ENCODERS
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.codegen.triton.kernel_call_renderers import _qkv_parallel_linear_call, _FAMILY_ENCODERS
+    from flagtree.flagmega.errors import CodegenError
     captured = []
 
     def capture(raw):

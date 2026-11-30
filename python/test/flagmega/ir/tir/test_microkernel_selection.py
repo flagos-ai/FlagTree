@@ -5,10 +5,10 @@ from pathlib import Path
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.kernel_dispatch import selected_kernel_node
-from triton.flagmega.errors import CodegenError, IRSchemaError
-from triton.flagmega.ir.tir.serialization import tir_from_data, tir_to_data
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.kernel_dispatch import selected_kernel_node
+from flagtree.flagmega.errors import CodegenError, IRSchemaError
+from flagtree.flagmega.ir.tir.serialization import tir_from_data, tir_to_data
 
 
 def _dispatch(*, microkernel: fm.TIRMicroKernelSelection | None = None) -> fm.KernelDispatch:

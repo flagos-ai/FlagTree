@@ -13,9 +13,9 @@ contracts in one node each, at any iteration count.
 import pytest
 import torch
 
-from triton.flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator
-from triton.flagmega.importer.glm5_moe import Glm5MoeModelImporter
-from triton.flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
+from flagtree.flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator
+from flagtree.flagmega.importer.glm5_moe import Glm5MoeModelImporter
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
 
 from python.test.flagmega.importer.glm5_moe.helpers import REDUCED, checkpoint, configuration
 

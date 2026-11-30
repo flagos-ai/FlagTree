@@ -8,8 +8,8 @@ from itertools import product
 
 import pytest
 
-from triton.flagmega.codegen.triton.tir_package import describe_tir_package
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 from .conftest import _packed_qkv_mma_pipeline_module
 
@@ -59,7 +59,7 @@ def test_n_tiles_describe_real_weight_rows_and_projection_slices(kind, descripto
 
 @pytest.mark.parametrize("violation", ("rows", "reduction", "output_dtype", "partial_axes", "missing_partial"))
 def test_n_tiling_does_not_weaken_input_or_partial_contract(violation):
-    from triton.flagmega import ir as fm
+    from flagtree.flagmega import ir as fm
     from .test_packed_qkv_mma_candidate import _candidate_ids, _context
 
     module = tiled_module("mma", "table", (4096, 512, 512), 2)
@@ -80,7 +80,7 @@ def test_n_tiling_does_not_weaken_input_or_partial_contract(violation):
 
 
 def test_n_tiling_accepts_uniform_fp32_accumulators_and_rejects_mixed_fields():
-    from triton.flagmega import ir as fm
+    from flagtree.flagmega import ir as fm
     from .test_packed_qkv_mma_candidate import _candidate_ids, _context
     module = tiled_module("mma", "table", (4096, 512, 512), 2)
     context = _context(module)
@@ -106,11 +106,11 @@ def check_exact_coordinates_and_partials(module, identity, widths, input_extent,
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-    from triton.flagmega.ir import DType
-    from triton.flagmega.ir.local_shard import local_shard_descriptor
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+    from flagtree.flagmega.ir import DType
+    from flagtree.flagmega.ir.local_shard import local_shard_descriptor
+    from flagtree.flagmega.runtime import load
 
     names = ("q_weight", "k_weight", "v_weight")
     weights = {

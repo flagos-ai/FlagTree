@@ -1,12 +1,12 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.candidates import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.candidates import (
     PackedQKVSemanticTIRCandidateProvider, )
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.passes.constants import freeze_constant_islands
 
 
 def _packed_qkv_graph() -> fm.IRModule:

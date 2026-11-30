@@ -7,9 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.kernel_call_renderers import _compact_source_coordinates
-from triton.flagmega.ir.local_shard import local_shard_descriptor
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import _compact_source_coordinates
+from flagtree.flagmega.ir.local_shard import local_shard_descriptor
 
 
 @pytest.mark.parametrize("policy", [

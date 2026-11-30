@@ -4,12 +4,12 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.importer.numerics.partitioned_projection import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.importer.numerics.partitioned_projection import (
     ordered_projection_parts,
     qwen35_native_projection_parts,
 )
-from triton.flagmega.rules.neutral._utility import make_node
+from flagtree.flagmega.rules.neutral._utility import make_node
 
 
 def projection_graph(rows=32, columns=2048, reduction=4096, *, readonly=False):
@@ -53,10 +53,10 @@ def test_partitioned_gdn_projection_matches_native_cuda(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 required")
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.runtime import load
-    from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
     torch.manual_seed(1)
     x = torch.randn((32, 4096), device="cuda", dtype=torch.bfloat16) * .125
     weight = torch.randn((2048, 4096), device="cuda", dtype=torch.bfloat16) * .03125
@@ -85,10 +85,10 @@ def test_partitioned_projection_after_vectorized_normalization_cuda(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 required")
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.runtime import load
-    from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
 
     class Graph(fm.Module):
 

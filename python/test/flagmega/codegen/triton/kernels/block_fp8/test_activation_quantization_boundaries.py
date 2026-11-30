@@ -3,11 +3,11 @@
 """Approximate division must not change the FP8 quantization tie decision."""
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.runtime import load
-from triton.flagmega.selection import apply_plan, override_plan
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.selection import apply_plan, override_plan
 
 
 @pytest.mark.parametrize("family", ("linear", "glu"))

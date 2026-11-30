@@ -3,9 +3,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import StageError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import StageError
 
 
 def test_unknown_stop_boundary_is_rejected_before_any_pass_runs(monkeypatch):
@@ -21,7 +21,7 @@ def test_unknown_stop_boundary_is_rejected_before_any_pass_runs(monkeypatch):
     def unexpected_pass(*args, **kwargs):
         pytest.fail("Unknown stop boundary must not enter a compiler pass")
 
-    monkeypatch.setattr("triton.flagmega.compiler.PassManager.run", unexpected_pass)
+    monkeypatch.setattr("flagtree.flagmega.compiler.PassManager.run", unexpected_pass)
     with pytest.raises(StageError, match="Unknown.*stop"):
         Compiler().compile(module, stop_after="TargetIndependet")
 

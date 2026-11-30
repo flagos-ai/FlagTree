@@ -9,9 +9,9 @@ from math import prod
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 
 
 class PartitionedProjection(fm.Module):
@@ -187,8 +187,8 @@ def test_distribution_cannot_hide_a_reduction_or_change_partition_owners(invalid
 @pytest.mark.parametrize("large", (False, True))
 @pytest.mark.parametrize("scalar_consumer", (False, True))
 def test_both_layout_paths_rebuild_one_shared_packed_producer(large, scalar_consumer):
-    from triton.flagmega.passes.functions import post_function_boundary_pack_propagation
-    from triton.flagmega.targets import NvidiaSm90Target
+    from flagtree.flagmega.passes.functions import post_function_boundary_pack_propagation
+    from flagtree.flagmega.targets import NvidiaSm90Target
 
     graph = PartitionedProjection(consumer_lanes=(2, 2), scalar_consumer=scalar_consumer, large=large)
     original = graph.build()
@@ -218,7 +218,7 @@ def test_scalar_and_packed_constructors_resume_in_a_fresh_process(tmp_path):
     subprocess.run([
         sys.executable, "-c", '''
 import sys
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 for path, expected in zip(sys.argv[1::2], sys.argv[2::2]):
     module = fm.load_module(path)
     assert module.semantic_hash == expected

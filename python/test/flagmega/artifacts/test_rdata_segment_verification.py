@@ -13,13 +13,13 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import pack_rdata, verify_rdata
-from triton.flagmega.artifacts import rdata as rdata_module
-from triton.flagmega.errors import ArtifactError
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import pack_rdata, verify_rdata
+from flagtree.flagmega.artifacts import rdata as rdata_module
+from flagtree.flagmega.errors import ArtifactError
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.passes.tir.bufferize.planner import BufferizationOptions
+from flagtree.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 CHIP_COUNT = 4
 
@@ -142,7 +142,7 @@ def test_every_segment_digest_is_published_and_matches_its_bytes(tmp_path):
     for chip, digest in enumerate(digests):
         window = payload[chip * segment_nbytes:(chip + 1) * segment_nbytes]
         if index.get("digest_kind") == "sha256-chunks/v1":
-            from triton.flagmega.artifacts.rdata import _chunk_segment_digest
+            from flagtree.flagmega.artifacts.rdata import _chunk_segment_digest
             chunks = index["segment_chunks"][chip]
             assert _chunk_segment_digest(chunks, segment_nbytes) == digest
             for chunk in chunks:

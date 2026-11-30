@@ -3,11 +3,11 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.distribution import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.distribution import (
     dense_matmul_distribution_contract, )
-from triton.flagmega.errors import CodegenError
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.errors import CodegenError
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 _PLACEMENT = fm.Placement((8, 16), "yx", "bb")
 _BROADCAST = fm.SBP.broadcast()

@@ -6,12 +6,12 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.fusion import fusion_rules
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator, PagedAttentionStateConfig, create_paged_attention_state
-from triton.flagmega.passes.rewriter import DataflowPass
-from triton.flagmega.passes.functions.post_boundary_pack import post_function_boundary_pack_propagation
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.fusion import fusion_rules
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator, PagedAttentionStateConfig, create_paged_attention_state
+from flagtree.flagmega.passes.rewriter import DataflowPass
+from flagtree.flagmega.passes.functions.post_boundary_pack import post_function_boundary_pack_propagation
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def embedding_graph(*, shared=None):
@@ -186,8 +186,8 @@ def test_rotary_nontrailing_lane_cast_is_not_absorbed():
 
 @pytest.mark.parametrize('kind', ['embedding', 'dense', 'rotary'])
 def test_ordinary_codegen_absorbs_cast_with_declared_store_dtype(kind, tmp_path):
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
     source = embedding_graph()[0] if kind == 'embedding' else dense_graph() if kind == 'dense' else rotary_graph()[0]
     compiled = Compiler().compile(source).module
     assert not any(k.dispatch.semantic_op in {'tensors.cast', 'ftt.vectorized_cast'}
@@ -205,9 +205,9 @@ def test_ordinary_codegen_absorbs_cast_with_declared_store_dtype(kind, tmp_path)
 
 
 def test_ordinary_tma_codegen_preserves_projection_rounding(tmp_path):
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.codegen.triton import describe_tir_package
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.codegen.triton import describe_tir_package
+    from flagtree.flagmega.compiler import Compiler
     compiled = Compiler().compile(dense_graph(k=2048, n=512)).module
     call, = (call for call in describe_tir_package(compiled)['render_calls']
              if call['semantic_op'] == 'ftt.packed_matmul')
@@ -222,7 +222,7 @@ def test_ordinary_tma_codegen_preserves_projection_rounding(tmp_path):
 
 @pytest.mark.parametrize('n', [256, 512])
 def test_corex_dense_override_preserves_projection_rounding(n):
-    from triton.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
+    from flagtree.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
     call = dict(family='dense_matmul', variant='packed_k_major_gemv', symbol='run', signature='X,W,Y',
                 local_m_capacity=1, local_n_capacity=n, local_k_capacity=128, tile_n=128, block_k=64, source='X',
                 weight='W', result='Y', source_active='True', result_active='True', output_type='tl.float32',
@@ -243,8 +243,8 @@ def test_corex_dense_override_preserves_projection_rounding(n):
 
 @pytest.mark.parametrize('variant', ['mma', 'packed_k_major_mma', 'packed_k_major_threaded_fma'])
 def test_unsupported_dense_variants_reject_widening_before_abi_access(variant):
-    from triton.flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_call
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_call
+    from flagtree.flagmega.errors import CodegenError
     with pytest.raises(CodegenError, match='has no BF16 projection widening epilogue'):
         _dense_matmul_call({
             'semantic_op': 'ftt.packed_matmul', 'variant': variant, 'semantic_attrs':

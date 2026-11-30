@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Equal capacity/strides do not erase a parent's shard-coordinate contract."""
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir.bufferize import BufferizationOptions, FttBufferizationPolicy
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir.bufferize import BufferizationOptions, FttBufferizationPolicy
 
 
 def test_binding_specializes_distinct_parent_backings_before_formal_buffers():

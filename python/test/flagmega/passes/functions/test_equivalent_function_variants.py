@@ -6,10 +6,10 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed import PyFttDistributedReshardRealizationPolicy
-from triton.flagmega.passes.functions import propagate_post_auto_distributed_function_boundary_layouts
-from triton.flagmega.passes.norm_stats import finalize_norm_stats_bindings
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed import PyFttDistributedReshardRealizationPolicy
+from flagtree.flagmega.passes.functions import propagate_post_auto_distributed_function_boundary_layouts
+from flagtree.flagmega.passes.norm_stats import finalize_norm_stats_bindings
 
 
 def _module(*, partial_variant=False, variant_op="silu", special=True):

@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega.codegen.triton.microkernels import (
+from flagtree.flagmega.codegen.triton.microkernels import (
     PagedAttentionSplitMicroKernelProvider,
     default_triton_microkernel_registry,
 )
@@ -34,9 +34,9 @@ def test_split_attention_microkernel_provider_is_target_neutral_and_registered()
 @pytest.mark.parametrize("capacity,tile", [(16, 32), (32, 32), (64, 64), (128, 128), (256, 128)])
 def test_gated_tile_follows_fixed_scalar_capacity_without_changing_sbp(capacity, tile, lanes):
     from python.test.flagmega.passes.tir.test_attention_gate_fusion import graph
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.passes.tir.fuse_attention_gate import fuse_attention_gate
-    from triton.flagmega.codegen.triton.microkernels.core import TIRMicroKernelContext
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.passes.tir.fuse_attention_gate import fuse_attention_gate
+    from flagtree.flagmega.codegen.triton.microkernels.core import TIRMicroKernelContext
     compiler = Compiler()
     original = fuse_attention_gate(graph(distributed=True, lanes=lanes, dimension=capacity))
     module = compiler.compile(original, stop_after="plan-tir-alignments").module

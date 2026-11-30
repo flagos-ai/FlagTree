@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 @pytest.mark.parametrize("n,k", [(2048, 2048), (80, 320), (2056, 528)])

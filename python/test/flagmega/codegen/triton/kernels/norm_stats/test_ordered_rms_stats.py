@@ -6,12 +6,12 @@ from dataclasses import replace
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import CodegenError, IRVerificationError
-from triton.flagmega.runtime import load
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import CodegenError, IRVerificationError
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def _reference(value):
@@ -93,7 +93,7 @@ def test_ordered_rms_rejects_single_warp(tmp_path):
 
 
 def test_resumed_ordered_rms_requires_sm90(tmp_path, monkeypatch):
-    import triton.flagmega.codegen.triton.tir_package as package
+    import flagtree.flagmega.codegen.triton.tir_package as package
 
     monkeypatch.setattr(package, "module_template_target", lambda module: ("iluvatar", "bi-v150"))
     with pytest.raises(CodegenError, match="requires the NVIDIA SM90 target"):

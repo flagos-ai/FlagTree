@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 import pytest
 
-from triton.flagmega.serving.chat import ChatSession, TextStream
-from triton.flagmega.serving.engine import TextGenerationEngine
+from flagtree.flagmega.serving.chat import ChatSession, TextStream
+from flagtree.flagmega.serving.engine import TextGenerationEngine
 
 
 class Tokenizer:

@@ -5,7 +5,7 @@ from math import prod
 
 import pytest
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 
 
 @pytest.mark.parametrize("hierarchy", [(2, 2), (2, 4, 2)])

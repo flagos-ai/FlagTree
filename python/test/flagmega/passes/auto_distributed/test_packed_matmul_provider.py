@@ -6,10 +6,10 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed import DistributedCandidateContext, DistributedCandidateProviderRegistry
-from triton.flagmega.passes.auto_distributed.policy import FttDistributionPolicy
-from triton.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed import DistributedCandidateContext, DistributedCandidateProviderRegistry
+from flagtree.flagmega.passes.auto_distributed.policy import FttDistributionPolicy
+from flagtree.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
 
 
 def _context(*, fused_reduce=False, addend=False):
@@ -95,7 +95,7 @@ def test_exclusive_lhs_never_publishes_split_or_broadcast_results_without_boxing
 
 
 def test_rhs_alignment_does_not_erase_exclusive_ownership():
-    from triton.flagmega.passes.auto_distributed.packed_matmul_provider import align_rhs_reduction_policy
+    from flagtree.flagmega.passes.auto_distributed.packed_matmul_provider import align_rhs_reduction_policy
     context = _context()
     lhs = fm.DistributedType(context.module.node_map["lhs"].type, (fm.SBP.broadcast(), fm.SBP.broadcast()),
                              context.placement)

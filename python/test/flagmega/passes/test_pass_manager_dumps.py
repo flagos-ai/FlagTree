@@ -3,9 +3,9 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.diagnostics import DumpFlags, DumpManager
-from triton.flagmega.passes import FunctionalPass, PassManager
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.diagnostics import DumpFlags, DumpManager
+from flagtree.flagmega.passes import FunctionalPass, PassManager
 
 
 def _two_function_module():

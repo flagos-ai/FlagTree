@@ -3,7 +3,7 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 
 
 def test_add_norm_stats_has_a_producer_independent_public_identity(tmp_path):

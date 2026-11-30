@@ -5,19 +5,19 @@
 from math import prod
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.ir.ops.core import construction_scope
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.ir.ops.core import construction_scope
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule
 
 from python.test.flagmega.ir.ops.nn.test_kda_input_projection import graph
 
 
 def test_injected_catalog_preserves_nvmma_alignment():
-    from triton.flagmega.targets import NvidiaSm90Target
-    from triton.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+    from flagtree.flagmega.targets import NvidiaSm90Target
+    from flagtree.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
 
     NvidiaSm90Target(triton_implementation_model=portable_triton_implementation_model())
 

@@ -5,11 +5,11 @@
 import pytest
 from dataclasses import replace
 
-from triton.flagmega.ir import tensor_type
-from triton.flagmega.ir.tir import TIRSharedWorkspaceDescriptor
-from triton.flagmega.targets.portable_triton_implementations import _implementation, portable_triton_implementation_model
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.errors import IRVerificationError
+from flagtree.flagmega.ir import tensor_type
+from flagtree.flagmega.ir.tir import TIRSharedWorkspaceDescriptor
+from flagtree.flagmega.targets.portable_triton_implementations import _implementation, portable_triton_implementation_model
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.errors import IRVerificationError
 
 
 def test_all_matrix_shared_catalog_workspaces_use_reference_alignment():

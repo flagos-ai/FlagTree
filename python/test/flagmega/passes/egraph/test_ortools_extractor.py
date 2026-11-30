@@ -3,9 +3,9 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.egraph import EGraphRewriter
-from triton.flagmega.rules import RewriteResult, RewriteRule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.egraph import EGraphRewriter
+from flagtree.flagmega.rules import RewriteResult, RewriteRule
 
 
 def _shared_candidate_module():

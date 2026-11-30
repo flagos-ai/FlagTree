@@ -5,9 +5,9 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.target_independent import decompose_complex_ops
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.target_independent import decompose_complex_ops
 
 
 @pytest.mark.parametrize("kind", ["round_trip", "matmul"])

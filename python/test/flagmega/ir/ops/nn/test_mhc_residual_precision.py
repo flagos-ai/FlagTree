@@ -7,11 +7,11 @@ import sys
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.nn.mhc_post import MhcPost
-from triton.flagmega.ir.ops.nn.mhc_pre import MhcPre
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.nn.mhc_post import MhcPost
+from flagtree.flagmega.ir.ops.nn.mhc_pre import MhcPre
 
 from python.test.flagmega.ir.ops.nn.test_mhc import _pre_attrs
 
@@ -129,7 +129,7 @@ def test_ordered_precision_contracts_round_trip(tmp_path, kind):
     assert fm.load_module(path).semantic_hash == module.semantic_hash
     check = """
 import sys
-from triton.flagmega.ir import load_module
+from flagtree.flagmega.ir import load_module
 module = load_module(sys.argv[1])
 assert module.semantic_hash == sys.argv[2]
 """

@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega.errors import RuntimeContractError
-from triton.flagmega.runtime import RuntimeModule, RuntimeState
+from flagtree.flagmega.errors import RuntimeContractError
+from flagtree.flagmega.runtime import RuntimeModule, RuntimeState
 
 
 class _Module(RuntimeModule):

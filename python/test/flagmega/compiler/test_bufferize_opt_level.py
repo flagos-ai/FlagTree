@@ -3,12 +3,12 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import IRVerificationError, StageError
-from triton.flagmega.ir.printer import script_source
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.targets import get_target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import IRVerificationError, StageError
+from flagtree.flagmega.ir.printer import script_source
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.targets import get_target
 
 
 def graph():
@@ -36,7 +36,7 @@ def test_compiler_level_does_not_mutate_registered_target():
 
 
 def test_fast_compilation_never_invokes_sat_allocator(monkeypatch):
-    from triton.flagmega.passes.tir.bufferize import FirstFitBufferAllocator, SATBufferAllocator
+    from flagtree.flagmega.passes.tir.bufferize import FirstFitBufferAllocator, SATBufferAllocator
 
     def unexpected_sat(*args, **kwargs):
         pytest.fail("Fast bufferization must not invoke the SAT allocator.")

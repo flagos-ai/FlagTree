@@ -3,11 +3,11 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.ops.nn._paged_attention_state import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import (
     PagedAttentionStateConfig, )
-from triton.flagmega.ir.ops.tensors.pack import Pack
+from flagtree.flagmega.ir.ops.tensors.pack import Pack
 
 
 def test_scalar_inputs_infer_cache_native_vector_query_type():

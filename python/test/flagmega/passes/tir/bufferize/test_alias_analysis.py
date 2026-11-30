@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.passes.tir.bufferize import AliasAnalysis, AliasKind
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.passes.tir.bufferize import AliasAnalysis, AliasKind
 
 
 def test_alias_analysis_distinguishes_must_alias_from_overlapping_views():

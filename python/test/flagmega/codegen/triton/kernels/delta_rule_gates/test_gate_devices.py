@@ -5,7 +5,7 @@ import pytest
 import json
 from pathlib import Path
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 from python.test.flagmega.codegen.triton.kernels.delta_rule_gates.helpers import execute_gates
 
 

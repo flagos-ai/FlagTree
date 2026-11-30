@@ -1,8 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
 from math import prod
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.distributed_type import scale_split_units
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.distributed_type import scale_split_units
 
 
 def policies(mesh, heads=8, cyclic=False, staged=False):

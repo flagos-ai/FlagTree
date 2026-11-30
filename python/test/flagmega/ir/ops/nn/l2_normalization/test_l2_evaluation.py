@@ -6,7 +6,7 @@ import torch
 import json
 from pathlib import Path
 
-from triton.flagmega.ir.ops.nn.l2_normalization import L2Normalization
+from flagtree.flagmega.ir.ops.nn.l2_normalization import L2Normalization
 from python.test.flagmega.ir.ops.primitive_helpers import evaluate
 
 

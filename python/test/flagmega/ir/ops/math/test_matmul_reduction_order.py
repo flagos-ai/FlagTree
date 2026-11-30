@@ -4,11 +4,11 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.ops.math.matmul import MatMul
-from triton.flagmega.ir.ops.ftt.packed_matmul import PackedMatMul
-from triton.flagmega.rules.ftt.vectorize.matmul import VectorizeMatMul
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.ops.math.matmul import MatMul
+from flagtree.flagmega.ir.ops.ftt.packed_matmul import PackedMatMul
+from flagtree.flagmega.rules.ftt.vectorize.matmul import VectorizeMatMul
 
 
 def operands():

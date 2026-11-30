@@ -6,8 +6,8 @@ import importlib.util
 
 import pytest
 import torch
-from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
-from triton.flagmega.ir.ops.math._sm90_quantization import sm90_bf16_quantize
+from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
+from flagtree.flagmega.ir.ops.math._sm90_quantization import sm90_bf16_quantize
 
 from python.test.flagmega.codegen.triton.kernels.block_fp8.test_dequantized_runtime import (
     _artifact,
@@ -131,8 +131,8 @@ def test_quantized_projection_preserves_tails_and_multidimensional_output_lanes(
 
 @pytest.mark.gpu
 def test_quantization_mode_survives_readonly_weight_publication(tmp_path):
-    from triton.flagmega import ir as fm
-    from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
 
     _require_sm90()
     values = operands()
@@ -153,8 +153,8 @@ def test_quantization_mode_survives_readonly_weight_publication(tmp_path):
 @pytest.mark.parametrize("axis", ("n", "k"))
 @pytest.mark.gpu
 def test_sm90_quantization_preserves_distributed_group_coordinates(tmp_path, variant, axis):
-    from triton.flagmega import ir as fm
-    from triton.flagmega.options import CompileOptions, parse_placement
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.options import CompileOptions, parse_placement
 
     _require_sm90()
     placement = parse_placement("x=2/b")

@@ -1,12 +1,12 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import _FAMILY_ENCODERS
-from triton.flagmega.codegen.triton.templates import (
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import _FAMILY_ENCODERS
+from flagtree.flagmega.codegen.triton.templates import (
     KernelTemplateSpec,
     TritonTemplateRegistry,
 )
-from triton.flagmega.targets.portable_triton_implementations import (
+from flagtree.flagmega.targets.portable_triton_implementations import (
     portable_triton_implementation_model, )
 
 

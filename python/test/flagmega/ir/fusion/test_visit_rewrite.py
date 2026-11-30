@@ -1,11 +1,11 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.visitor import IRVisitor
-from triton.flagmega.egraph import EGraphRewriter
-from triton.flagmega.pattern_match import F, wildcard
-from triton.flagmega.rules import DataflowRewriter, RewriteRule, RewriteRedirect
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.visitor import IRVisitor
+from flagtree.flagmega.egraph import EGraphRewriter
+from flagtree.flagmega.pattern_match import F, wildcard
+from flagtree.flagmega.rules import DataflowRewriter, RewriteRule, RewriteRedirect
 from python.test.flagmega.ir.fusion.test_pre_post_ops import make_graph
 
 
@@ -58,8 +58,8 @@ def test_candidate_cost_accounts_for_real_boundary_storage():
 
 
 def test_evaluator_coverage_enters_fusion_bodies(monkeypatch):
-    from triton.flagmega.evaluator import inspect_evaluation_support
-    from triton.flagmega.ir.ops.core import OpDefinition
+    from flagtree.flagmega.evaluator import inspect_evaluation_support
+    from flagtree.flagmega.ir.ops.core import OpDefinition
     source = make_graph()
     monkeypatch.setattr(fm.get_definition("tensors.cast"), "evaluate", OpDefinition.evaluate)
     support = inspect_evaluation_support(source)

@@ -4,10 +4,10 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.diagnostics import DumpFlags
-from triton.flagmega.options import CompileOptions
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.diagnostics import DumpFlags
+from flagtree.flagmega.options import CompileOptions
 
 
 def reusable_graph():
@@ -29,8 +29,8 @@ def reusable_graph():
 
 @pytest.mark.parametrize("initial,final", [("fast", "optimized"), ("optimized", "fast")])
 def test_change_level_resumes_complete_before_directory(tmp_path, monkeypatch, initial, final):
-    from triton.flagmega.passes.auto_distributed import AutoDistributedPass
-    from triton.flagmega.passes.tir.bufferize import FirstFitBufferAllocator, SATBufferAllocator
+    from flagtree.flagmega.passes.auto_distributed import AutoDistributedPass
+    from flagtree.flagmega.passes.tir.bufferize import FirstFitBufferAllocator, SATBufferAllocator
 
     dumps = tmp_path / "dumps"
     original = Compiler(CompileOptions(bufferize_opt_level=initial, work_dir=dumps,

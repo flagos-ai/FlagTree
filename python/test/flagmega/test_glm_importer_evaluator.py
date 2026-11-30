@@ -8,18 +8,18 @@ import copy
 
 import pytest
 import torch
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import ImporterError
-from triton.flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.importer import import_model
-from triton.flagmega.importer.glm5_moe import Glm5MoeImporter, Glm5MoeModelImporter
-from triton.flagmega.importer.glm5_moe.config import Glm5MoeConfig
-from triton.flagmega.ir import DType
-from triton.flagmega.ir.ops.nn._dsa_indexer_state import create_dsa_indexer_state
-from triton.flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
-from triton.flagmega.runtime import load
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import ImporterError
+from flagtree.flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.importer import import_model
+from flagtree.flagmega.importer.glm5_moe import Glm5MoeImporter, Glm5MoeModelImporter
+from flagtree.flagmega.importer.glm5_moe.config import Glm5MoeConfig
+from flagtree.flagmega.ir import DType
+from flagtree.flagmega.ir.ops.nn._dsa_indexer_state import create_dsa_indexer_state
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
+from flagtree.flagmega.runtime import load
 
 from python.test.flagmega.importer.glm5_moe import helpers as glm_helpers
 from python.test.flagmega.importer.glm5_moe.helpers import PUBLISHED, REDUCED
@@ -98,7 +98,7 @@ def test_importer_imports_kda_layer_with_new_operators():
 
 
 def test_registry_resolves_glm_checkpoint():
-    from triton.flagmega.importer import import_model_layer
+    from flagtree.flagmega.importer import import_model_layer
 
     checkpoint = glm_helpers.checkpoint(REDUCED, with_values=False)
     module = import_model_layer(checkpoint, layer=glm_helpers.checkpoint_layer(REDUCED))

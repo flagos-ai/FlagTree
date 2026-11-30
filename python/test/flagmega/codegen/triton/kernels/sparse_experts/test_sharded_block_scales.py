@@ -3,9 +3,9 @@
 """Broadcast FP8 scales are indexed by the weight's global block coordinates."""
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
+from flagtree.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
 
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import execute_and_reference, stage_module
 

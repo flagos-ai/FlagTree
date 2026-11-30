@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
-from triton.flagmega import ir as fm
-from triton.flagmega.passes import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes import (
     FunctionTraversalOrder,
     FunctionalFunctionPass,
     PassManager,

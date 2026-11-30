@@ -4,11 +4,11 @@
 
 import pytest
 from .conftest import _packed_glu_descriptor_pipeline_module
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.codegen.triton import describe_tir_package, render_tir_package
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.ir import DType, emit_module, load_module
-from triton.flagmega.runtime import load
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.codegen.triton import describe_tir_package, render_tir_package
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.ir import DType, emit_module, load_module
+from flagtree.flagmega.runtime import load
 
 
 @pytest.mark.parametrize("n", (1024, 3072))

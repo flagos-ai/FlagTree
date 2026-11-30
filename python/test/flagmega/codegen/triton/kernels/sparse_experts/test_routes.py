@@ -5,11 +5,11 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.nn.sparse_experts import SparseExperts
-from triton.flagmega.ir.ops.nn.sparse_experts_dispatch import SparseExpertsDispatch
-from triton.flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine
-from triton.flagmega.passes.target_independent import decompose_complex_ops
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.nn.sparse_experts import SparseExperts
+from flagtree.flagmega.ir.ops.nn.sparse_experts_dispatch import SparseExpertsDispatch
+from flagtree.flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine
+from flagtree.flagmega.passes.target_independent import decompose_complex_ops
 from python.test.flagmega.sparse_experts.helpers import operand_types
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import execute_and_reference
 

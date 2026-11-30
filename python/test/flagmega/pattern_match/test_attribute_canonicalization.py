@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega import pattern_match as pm
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega import pattern_match as pm
 
 
 @pytest.mark.parametrize("lanes", [(2, ), (2, 4)])

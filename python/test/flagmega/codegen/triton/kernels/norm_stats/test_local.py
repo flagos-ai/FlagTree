@@ -1,7 +1,7 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import _norm_stats_call
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import _norm_stats_call
 
 
 def _abi(

@@ -4,9 +4,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import RuntimeContractError
-from triton.flagmega.runtime.module import _allocate_tensor, _validate_ir_tensor
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import RuntimeContractError
+from flagtree.flagmega.runtime.module import _allocate_tensor, _validate_ir_tensor
 
 
 @pytest.mark.parametrize("lanes", [(), (8, ), (2, 4)])

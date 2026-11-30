@@ -9,13 +9,13 @@ from dataclasses import replace
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.math._block_scaled import dynamic_block_quant_dequant
-from triton.flagmega.ir.ops.nn.sparse_experts import SparseExperts
-from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.math._block_scaled import dynamic_block_quant_dequant
+from flagtree.flagmega.ir.ops.nn.sparse_experts import SparseExperts
+from flagtree.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
+from flagtree.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
 
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import stage_module
 from python.test.flagmega.ir.ops.nn.test_sparse_experts_fp8_rounding import projection_case
@@ -46,7 +46,7 @@ def bf16_domain():
 
 
 def test_complete_bf16_domain_matches_independently_recorded_native_codes_and_scales():
-    from triton.flagmega.ir.ops.math._ue8m0_quantization import ue8m0_quantize
+    from flagtree.flagmega.ir.ops.math._ue8m0_quantization import ue8m0_quantize
 
     values = bf16_domain()
     codes, scale = ue8m0_quantize(values)
@@ -107,8 +107,8 @@ def test_original_attributes_do_not_gain_a_default_quantization_mode(definition)
 
 @pytest.mark.parametrize("egraph", (False, True))
 def test_composite_decomposition_preserves_the_quantizer(tmp_path, egraph):
-    from triton.flagmega.passes.rewriter import DataflowPass, EGraphRulesPass
-    from triton.flagmega.rules.neutral import decompose_sparse_experts_rule
+    from flagtree.flagmega.passes.rewriter import DataflowPass, EGraphRulesPass
+    from flagtree.flagmega.rules.neutral import decompose_sparse_experts_rule
 
     module = stage_module(SparseExperts, dtype="bfloat16", weight_dtype="float8_e4m3fn", block_scaled=True,
                           weight_block=128, hidden=128, intermediate=128, tokens=1, activation_quantization=MODE)
@@ -163,7 +163,7 @@ def test_all_three_constructors_round_trip_in_a_fresh_process(tmp_path):
     subprocess.run([
         sys.executable, "-c", '''
 import sys
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 for path, expected in zip(sys.argv[1::2], sys.argv[2::2]):
     module = fm.load_module(path)
     assert module.semantic_hash == expected

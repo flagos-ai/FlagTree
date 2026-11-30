@@ -7,16 +7,16 @@ from dataclasses import replace
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.importer import DirectoryCheckpoint
-from triton.flagmega.passes.auto_distributed import AutoDistributedPass, solve_search_graph
-from triton.flagmega.passes.auto_distributed.materializer import distribution_selection_state
-from triton.flagmega.passes.auto_distributed.proposal_analysis import remember_proposal
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.importer import DirectoryCheckpoint
+from flagtree.flagmega.passes.auto_distributed import AutoDistributedPass, solve_search_graph
+from flagtree.flagmega.passes.auto_distributed.materializer import distribution_selection_state
+from flagtree.flagmega.passes.auto_distributed.proposal_analysis import remember_proposal
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 class CanonicalTarget(NvidiaSm90Target):

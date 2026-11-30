@@ -3,10 +3,10 @@
 """The BF16 MMA variant has an explicit dtype and target contract."""
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Target
-from triton.flagmega.targets.nvidia_sm120 import NvidiaSm120Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Target
+from flagtree.flagmega.targets.nvidia_sm120 import NvidiaSm120Target
 
 
 @pytest.mark.parametrize("source,output", [("bfloat16", "bfloat16"), ("bfloat16", "float32"), ("float32", "bfloat16")])

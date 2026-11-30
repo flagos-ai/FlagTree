@@ -6,10 +6,10 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.bufferization import AllocationStrategy, MemoryAllocationScope, MemorySharingScope, MemorySpace
-from triton.flagmega.passes.tir.bufferize import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.synchronization import _hazard_requirement, _node_accesses
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.bufferization import AllocationStrategy, MemoryAllocationScope, MemorySharingScope, MemorySpace
+from flagtree.flagmega.passes.tir.bufferize import BufferizationOptions
+from flagtree.flagmega.passes.tir.bufferize.synchronization import _hazard_requirement, _node_accesses
 
 
 def _access(*, cyclic=False):

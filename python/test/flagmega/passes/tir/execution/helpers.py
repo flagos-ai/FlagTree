@@ -3,8 +3,8 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir import (
     bind_prim_function_buffers,
     materialize_execution_functions,
     materialize_kernel_prim_functions,

@@ -5,13 +5,13 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
-from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from triton.flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine
-from triton.flagmega.passes.auto_distributed import DistributedCandidateContext, DistributedCandidateProviderRegistry
-from triton.flagmega.passes.auto_distributed.policy import FttDistributionPolicy
-from triton.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagtree.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
+from flagtree.flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine
+from flagtree.flagmega.passes.auto_distributed import DistributedCandidateContext, DistributedCandidateProviderRegistry
+from flagtree.flagmega.passes.auto_distributed.policy import FttDistributionPolicy
+from flagtree.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
 from python.test.flagmega.sparse_experts.helpers import build_module, operand_types
 
 

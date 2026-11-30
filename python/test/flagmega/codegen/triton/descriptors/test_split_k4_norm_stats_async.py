@@ -3,11 +3,11 @@
 """Normal typed split-K4 projection epilogue with a published owned LHS."""
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton import describe_tir_package, render_tir_package
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.selection import override_plan
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton import describe_tir_package, render_tir_package
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.selection import override_plan
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 from .test_packed_dense_norm_stats_candidate import _module
 

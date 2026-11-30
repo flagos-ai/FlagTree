@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 import torch
 
-from triton.flagmega.ir import DType, tensor_type
-from triton.flagmega.ir.ops.nn._kda_state import KdaStateConfig, create_kda_state
+from flagtree.flagmega.ir import DType, tensor_type
+from flagtree.flagmega.ir.ops.nn._kda_state import KdaStateConfig, create_kda_state
 
 
 def test_kda_state_has_layer_object_contract():

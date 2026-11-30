@@ -1,7 +1,7 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega.ir import DType, IRBuilder, make_buffer_plan, tensor_type
+from flagtree.flagmega.ir import DType, IRBuilder, make_buffer_plan, tensor_type
 
 
 def _two_call_module():

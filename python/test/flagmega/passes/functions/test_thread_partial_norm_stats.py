@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: MIT
 from dataclasses import replace
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.ops.core import get_definition
-from triton.flagmega.passes.functions.thread_partial_norm_stats import thread_partial_norm_stats_across_function_boundaries as transform
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.ops.core import get_definition
+from flagtree.flagmega.passes.functions.thread_partial_norm_stats import thread_partial_norm_stats_across_function_boundaries as transform
 
 
 def fixture(layers=2):
@@ -77,7 +77,7 @@ def test_complete_formal_actual_tuple_seed_final_channel_and_original_raw():
 
 
 def test_emit_reload_and_default_threading_unaffected(tmp_path):
-    from triton.flagmega.passes.functions.thread_norm_stats import thread_norm_stats_across_function_boundaries
+    from flagtree.flagmega.passes.functions.thread_norm_stats import thread_norm_stats_across_function_boundaries
     before = fixture()
     assert thread_norm_stats_across_function_boundaries(before) == before
     after = run(before)
@@ -149,7 +149,7 @@ def test_unselected_tuple_fields_unchanged_with_28_calls():
 
 @pytest.mark.parametrize('name', ['raw_return', 'stats_out', 'p1', 'norm'])
 def test_fused_numeric_views_and_stats_channel_are_not_storage_aliases(name):
-    from triton.flagmega.ir.fusion import Fusion
+    from flagtree.flagmega.ir.fusion import Fusion
     m = fixture()
     n = m.node_map[name]
     arg = fm.Node('value', 'builtin.var', (), n.type, attrs={'name': 'value'})
@@ -162,7 +162,7 @@ def test_fused_numeric_views_and_stats_channel_are_not_storage_aliases(name):
 
 
 def test_preops_on_broadcast_view_is_real_arithmetic():
-    from triton.flagmega.ir.fusion import Fusion
+    from flagtree.flagmega.ir.fusion import Fusion
     m = fixture()
     view = m.node_map['raw_return']
     source = m.node_map[view.inputs[0]]
@@ -176,7 +176,7 @@ def test_preops_on_broadcast_view_is_real_arithmetic():
 
 @pytest.mark.parametrize('numeric', [False, True])
 def test_identity_statistics_view_requires_no_numeric_fusion(numeric):
-    from triton.flagmega.ir.fusion import Fusion
+    from flagtree.flagmega.ir.fusion import Fusion
     m = fixture()
     source = m.node_map['p1']
     arg = fm.Node('value', 'builtin.var', (), source.type, attrs={'name': 'value'})

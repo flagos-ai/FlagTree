@@ -4,10 +4,10 @@
 
 from dataclasses import replace
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.fusion import fusion_rules
-from triton.flagmega.passes.rewriter import DataflowPass
-from triton.flagmega.rules.neutral._utility import make_node
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.fusion import fusion_rules
+from flagtree.flagmega.passes.rewriter import DataflowPass
+from flagtree.flagmega.rules.neutral._utility import make_node
 
 
 def graph(
@@ -95,7 +95,7 @@ def test_numeric_copy_epilogue_eliminates_standalone_conversion(mode, tmp_path):
     assert restored.semantic_hash == result.semantic_hash
     assert DataflowPass("Fuse", fusion_rules()).run(restored).semantic_hash == result.semantic_hash
     import torch
-    from triton.flagmega.evaluator import TorchEvaluator, DictWeightResolver
+    from flagtree.flagmega.evaluator import TorchEvaluator, DictWeightResolver
 
     g = torch.Generator().manual_seed(3755)
     for _ in range(3):
@@ -139,12 +139,12 @@ def test_shared_lane_view_preserves_the_unconverted_public_value():
 def test_device_copy_conversion_preserves_inputs_guards_and_rounding(mode, tmp_path):
     import torch
     from math import prod
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.options import CompileOptions
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Run
-    from triton.flagmega.targets import NvidiaSm90Target
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.options import CompileOptions
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Run
+    from flagtree.flagmega.targets import NvidiaSm90Target
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 required")

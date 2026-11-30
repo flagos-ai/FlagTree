@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.nn.delta_rule_block_update import DeltaRuleBlockUpdate
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.nn.delta_rule_block_update import DeltaRuleBlockUpdate
 from python.test.flagmega.passes.auto_distributed.test_router_primitive_providers import candidates_for
 
 

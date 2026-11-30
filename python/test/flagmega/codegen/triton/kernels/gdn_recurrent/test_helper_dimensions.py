@@ -8,8 +8,8 @@ import ast
 
 import pytest
 
-from triton.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
-from triton.flagmega.codegen.triton.tir_package import _shared_template_context
+from flagtree.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.tir_package import _shared_template_context
 
 
 @pytest.mark.parametrize("first", ["persistent", "state_smem_pipeline"])

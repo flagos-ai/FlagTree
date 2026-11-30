@@ -6,15 +6,15 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.passes.auto_vectorize import AutoVectorizePass
-from triton.flagmega.passes.auto_vectorize import _default_candidate
-from triton.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.rules.ftt.vectorize import VectorizeCandidate
-from triton.flagmega.selection import apply_plan, override_plan
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.passes.auto_vectorize import AutoVectorizePass
+from flagtree.flagmega.passes.auto_vectorize import _default_candidate
+from flagtree.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.rules.ftt.vectorize import VectorizeCandidate
+from flagtree.flagmega.selection import apply_plan, override_plan
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def _module():

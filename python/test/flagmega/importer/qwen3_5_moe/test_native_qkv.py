@@ -4,12 +4,12 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator
-from triton.flagmega.importer import Qwen35MoeImporter
-from triton.flagmega.ir.ops.nn._gdn_state import create_gdn_state
-from triton.flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
-from triton.flagmega.ir.print_weights import WeightPrintAnalysis
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator
+from flagtree.flagmega.importer import Qwen35MoeImporter
+from flagtree.flagmega.ir.ops.nn._gdn_state import create_gdn_state
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
+from flagtree.flagmega.ir.print_weights import WeightPrintAnalysis
 from python.test.flagmega.importer.qwen3_5_moe.helpers import checkpoint
 
 
@@ -52,7 +52,7 @@ def test_query_gate_weight_deinterleave_preserves_values_and_state():
 
 @pytest.mark.parametrize("profile", ["default", "vllm-ae10e855a-inductor-level3"])
 def test_native_projection_matches_four_way_reference_across_state_updates(profile):
-    from triton.flagmega.importer.model import apply_numerical_profile
+    from flagtree.flagmega.importer.model import apply_numerical_profile
 
     source = checkpoint(with_values=True)
     importers = [
@@ -83,10 +83,10 @@ def test_native_projection_matches_four_way_reference_across_state_updates(profi
 def test_selected_native_qkv_and_gate_execute_exact_binary_fraction_inputs(tmp_path):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA required")
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+    from flagtree.flagmega.runtime import load
 
     class Graph(fm.Module):
 

@@ -5,10 +5,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega import pattern_match as pm
-from triton.flagmega.egraph import EGraphRewriter
-from triton.flagmega.rules import RewriteRule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega import pattern_match as pm
+from flagtree.flagmega.egraph import EGraphRewriter
+from flagtree.flagmega.rules import RewriteRule
 
 
 def _nested_module() -> fm.IRModule:

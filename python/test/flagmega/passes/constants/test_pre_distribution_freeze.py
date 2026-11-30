@@ -5,18 +5,18 @@ from dataclasses import replace
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.evaluator import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.evaluator import (
     DictWeightResolver,
     iter_numpy_materialized_constant_assets,
     materialize_constant_assets,
 )
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.passes.auto_distributed import AutoDistributedPass
-from triton.flagmega.passes.constants import ConstnessAnalysis, freeze_constant_islands, thaw_constant_islands
-from triton.flagmega.stages import next_stage
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.passes.auto_distributed import AutoDistributedPass
+from flagtree.flagmega.passes.constants import ConstnessAnalysis, freeze_constant_islands, thaw_constant_islands
+from flagtree.flagmega.stages import next_stage
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def _islands(*, depth=4, weight=True):
@@ -146,7 +146,7 @@ def test_thaw_shared_outputs_preserves_internal_types_and_sharing():
 
 
 def test_post_distribution_constants_still_receive_cse_and_parameter_lifting():
-    from triton.flagmega.passes.functions import function_nodes
+    from flagtree.flagmega.passes.functions import function_nodes
 
     from python.test.flagmega.passes.functions.constant_parameters.helpers import module
 
@@ -173,7 +173,7 @@ def test_pre_distribution_freeze_keeps_dynamic_expressions_in_search():
 
 
 def test_vector_contract_lowering_preserves_offline_physical_expressions():
-    from triton.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+    from flagtree.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
 
     class Graph(fm.Module):
 
@@ -210,7 +210,7 @@ def test_vector_contract_lowering_preserves_offline_physical_expressions():
 
 
 def test_qwen35_mixed_decoder_pre_freeze_preserves_all_live_edges():
-    from triton.flagmega.importer import Qwen35MoeImporter
+    from flagtree.flagmega.importer import Qwen35MoeImporter
 
     from python.test.flagmega.importer.qwen3_5_moe.helpers import checkpoint
 
@@ -229,8 +229,8 @@ def test_qwen35_mixed_decoder_pre_freeze_preserves_all_live_edges():
 
 @pytest.mark.gpu
 def test_pre_distribution_freeze_executes_readonly_asset_on_gpu(tmp_path):
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.runtime import load
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA required")
@@ -248,8 +248,8 @@ def test_pre_distribution_freeze_executes_readonly_asset_on_gpu(tmp_path):
 
 
 def test_canonical_consumer_preserves_external_input_and_elects_output_writers(tmp_path):
-    from triton.flagmega.codegen.triton import render_triton_package
-    from triton.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
+    from flagtree.flagmega.codegen.triton import render_triton_package
+    from flagtree.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
     from python.test.flagmega.codegen.triton.distribution.test_rank_generic_mesh import _writers_per_shard
 
     compiler = Compiler()

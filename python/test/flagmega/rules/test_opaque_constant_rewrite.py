@@ -5,11 +5,11 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm, pattern_match as pm
-from triton.flagmega.errors import IRVerificationError, StageError
-from triton.flagmega.passes.constants import FreezeConstantIslandsPass
-from triton.flagmega.passes.rewriter import DataflowPass
-from triton.flagmega.rules import RewriteResult, RewriteRule
+from flagtree.flagmega import ir as fm, pattern_match as pm
+from flagtree.flagmega.errors import IRVerificationError, StageError
+from flagtree.flagmega.passes.constants import FreezeConstantIslandsPass
+from flagtree.flagmega.passes.rewriter import DataflowPass
+from flagtree.flagmega.rules import RewriteResult, RewriteRule
 
 
 def frozen_module():

@@ -4,8 +4,8 @@
 
 import torch
 
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.ir import DType
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.ir import DType
 
 
 def configuration(layer_types=("linear_attention", "full_attention", "linear_attention", "full_attention")):

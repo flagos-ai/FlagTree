@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
 
 
 @pytest.mark.parametrize("adapter", ["boxing", "sharded_view"])

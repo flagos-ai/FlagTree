@@ -3,9 +3,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm, pattern_match as pm
-from triton.flagmega.egraph import EGraph
-from triton.flagmega.egraph.matcher import find_egraph_matches
+from flagtree.flagmega import ir as fm, pattern_match as pm
+from flagtree.flagmega.egraph import EGraph
+from flagtree.flagmega.egraph.matcher import find_egraph_matches
 
 
 def graph(length, shared=False):

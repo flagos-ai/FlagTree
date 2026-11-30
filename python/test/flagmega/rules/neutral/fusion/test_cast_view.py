@@ -4,10 +4,10 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.fusion import fusion_rules
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.rewriter import DataflowPass
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.fusion import fusion_rules
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.rewriter import DataflowPass
 
 
 def graph(kind, *, exported=False):
@@ -61,7 +61,7 @@ def test_exported_cast_is_not_removed_through_its_view():
 
 
 def test_numeric_bit_reinterpretation_is_not_commuted():
-    from triton.flagmega.rules.neutral.commute_cast_view import commute_cast_view_rules
+    from flagtree.flagmega.rules.neutral.commute_cast_view import commute_cast_view_rules
 
     class Graph(fm.Module):
 
@@ -77,7 +77,7 @@ def test_numeric_bit_reinterpretation_is_not_commuted():
 
 @pytest.mark.parametrize("kind", ["shared", "nontrailing"])
 def test_cast_with_shared_uses_or_nontrailing_lane_axes_is_not_commuted(kind):
-    from triton.flagmega.rules.neutral.commute_cast_view import commute_cast_view_rules
+    from flagtree.flagmega.rules.neutral.commute_cast_view import commute_cast_view_rules
 
     class Graph(fm.Module):
 
@@ -98,7 +98,7 @@ def test_cast_with_shared_uses_or_nontrailing_lane_axes_is_not_commuted(kind):
 
 @pytest.mark.parametrize("source_dtype,target_dtype", [("float32", "bfloat16"), ("bfloat16", "float32")])
 def test_scalar_numeric_cast_commutes_with_lane_grouping_exactly(source_dtype, target_dtype):
-    from triton.flagmega.rules.neutral.commute_cast_view import commute_cast_view_rules
+    from flagtree.flagmega.rules.neutral.commute_cast_view import commute_cast_view_rules
 
     class Graph(fm.Module):
 
@@ -121,9 +121,9 @@ def test_scalar_numeric_cast_commutes_with_lane_grouping_exactly(source_dtype, t
 def test_cast_view_fusion_executes_exact_gpu_values(kind, tmp_path):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA required")
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.runtime import load
 
     source = graph(kind)
     compiled = Compiler().compile(source).module

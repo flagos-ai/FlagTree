@@ -188,7 +188,7 @@ lineage or a scoped not_applicable reason, never an implicit pass.
 1. [Graph optimizer](graph-optimizer.md), [orchestrator/plan signatures](orchestrator.md).
 2. [Kernel expert](kernel-expert.md), [kernel optimizer](kernel-optimizer.md): native interfaces/resources.
 3. [Graph profiler](graph-profiler.md), [reviewer](reviewer.md): measured benefit and independent acceptance.
-4. [Workspace/revisions](../workspace-layout.md), [compiler guide](../../../../python/triton/flagmega/README.md).
+4. [Workspace/revisions](../workspace-layout.md), [compiler guide](../../../../python/flagtree/flagmega/README.md).
 
 Delivery paths/owners/templates: [workspace map](../workspace-layout.md#delivery-map),
 [helper](../../scripts/workspace.py). Use assigned writes and return actual receipts.

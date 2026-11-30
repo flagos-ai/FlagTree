@@ -6,10 +6,10 @@ from math import prod
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.tir_package import describe_tir_package
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.ir.launch_recipe import TaskLaunchRecipe
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.ir.launch_recipe import TaskLaunchRecipe
 from python.test.flagmega.ir.ops.nn.test_partitioned_block_scaled_linear import Graph
 
 
@@ -55,8 +55,8 @@ def test_dynamic_fp8_recipe_covers_whole_part_token_row_tiles(tmp_path, kind, to
 @pytest.mark.parametrize('wrong_mapping', [{'work_size': 6}, {'tile_size': 64}])
 def test_dynamic_fp8_rejects_scalar_flattening_across_partition_tails(wrong_mapping):
     from copy import deepcopy
-    from triton.flagmega.codegen.triton.partitioned_block_scaled_linear_renderer import partitioned_block_scaled_linear_call
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.codegen.triton.partitioned_block_scaled_linear_renderer import partitioned_block_scaled_linear_call
+    from flagtree.flagmega.errors import CodegenError
     module = Compiler().compile(dynamic_fp8_projection_graph(tokens=1, n=83, k=4096, parts=4)).module
     raw, = deepcopy(describe_tir_package(module)['render_calls'])
     raw['parameters']['task_mapping'].update(wrong_mapping)
@@ -66,8 +66,8 @@ def test_dynamic_fp8_rejects_scalar_flattening_across_partition_tails(wrong_mapp
 
 @pytest.mark.parametrize('dynamic', (False, True))
 def test_rejects_mma_columns_that_promote_native_fp8_to_fp16(dynamic):
-    from triton.flagmega.errors import CodegenError
-    from triton.flagmega.targets import NvidiaSm90Target
+    from flagtree.flagmega.errors import CodegenError
+    from flagtree.flagmega.targets import NvidiaSm90Target
     compiler = Compiler()
     target = NvidiaSm90Target()
     model = target.triton_implementation_model
@@ -86,8 +86,8 @@ def test_rejects_mma_columns_that_promote_native_fp8_to_fp16(dynamic):
 @pytest.mark.parametrize('dynamic', (False, True))
 @pytest.mark.parametrize('execution_warps', (4, 8))
 def test_activation_layout_selection_survives_normal_fp8_codegen(dynamic, execution_warps):
-    from triton.flagmega.codegen.triton.tir_package import render_tir_package
-    from triton.flagmega.targets import NvidiaSm90Target
+    from flagtree.flagmega.codegen.triton.tir_package import render_tir_package
+    from flagtree.flagmega.targets import NvidiaSm90Target
     compiler = Compiler()
     target = NvidiaSm90Target()
     model = target.triton_implementation_model
@@ -118,8 +118,8 @@ def test_activation_layout_selection_survives_normal_fp8_codegen(dynamic, execut
     ({'compute_num_warps': 2}, 'native FP8 MMA.*warps'),
 ])
 def test_rejects_invalid_activation_or_native_fp8_warp_layout(dynamic, parameters, message):
-    from triton.flagmega.errors import CodegenError
-    from triton.flagmega.targets import NvidiaSm90Target
+    from flagtree.flagmega.errors import CodegenError
+    from flagtree.flagmega.targets import NvidiaSm90Target
     compiler = Compiler()
     target = NvidiaSm90Target()
     model = target.triton_implementation_model
@@ -160,10 +160,10 @@ def test_gpu_dynamic_fp8_preserves_original_mma_parts_tails_and_graph(tmp_path, 
     import os
     from pathlib import Path
     import torch
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
-    from triton.flagmega.targets import NvidiaSm90Target
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagtree.flagmega.targets import NvidiaSm90Target
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip('requires SM90')
     tokens, n, parts, lanes = 2, 80, 4, (2, 4)

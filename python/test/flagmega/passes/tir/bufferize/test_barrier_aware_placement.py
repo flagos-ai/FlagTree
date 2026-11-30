@@ -2,20 +2,20 @@
 # SPDX-License-Identifier: MIT
 """Memory placement may remove reuse-only barriers without raising any pool peak."""
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 import ast
 from collections import Counter
 from dataclasses import replace
 
 import pytest
-from triton.flagmega.ir.bufferization import (
+from flagtree.flagmega.ir.bufferization import (
     AllocationStrategy,
     BufferPlan,
     MemoryAllocationScope,
     MemorySharingScope,
     MemorySpace,
 )
-from triton.flagmega.passes.tir.bufferize import (
+from flagtree.flagmega.passes.tir.bufferize import (
     BufferizationOptions,
     BufferPlanner,
     plan_buffers,
@@ -82,7 +82,7 @@ def test_intrinsic_collective_dependency_must_remain_synchronized():
 
 
 def test_a_required_collective_cut_does_not_add_an_unhelpful_reuse_preference():
-    from triton.flagmega.passes.tir.bufferize.reuse_preferences import collect_reuse_preferences
+    from flagtree.flagmega.passes.tir.bufferize.reuse_preferences import collect_reuse_preferences
 
     module, options = _case(intrinsic=True)
     baseline = BufferPlanner(module, options).run()
@@ -97,7 +97,7 @@ def test_a_required_collective_cut_does_not_add_an_unhelpful_reuse_preference():
 
 def _emitted_barriers(scopes):
     """Independently count the executor's actual device/chip/CTA operations."""
-    from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
+    from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
 
     body = ['{% import "entrypoints/_common.py.jinja" as entry with context %}']
     for scope in scopes:
@@ -130,9 +130,9 @@ def _emitted_barriers(scopes):
     (("block", ), ("grid", ), False),
 ])
 def test_memory_dominance_uses_emitted_rendezvous(monkeypatch, before_scopes, after_scopes, accepted):
-    from triton.flagmega.ir.bufferization import MemorySynchronizationPlan, SynchronizationEvent
-    from triton.flagmega.passes.tir.bufferize import synchronization
-    from triton.flagmega.passes.tir.bufferize.reuse_preferences import dominates_memory_schedule
+    from flagtree.flagmega.ir.bufferization import MemorySynchronizationPlan, SynchronizationEvent
+    from flagtree.flagmega.passes.tir.bufferize import synchronization
+    from flagtree.flagmega.passes.tir.bufferize.reuse_preferences import dominates_memory_schedule
 
     module, options = _case()
     baseline = BufferPlanner(module, options).run()

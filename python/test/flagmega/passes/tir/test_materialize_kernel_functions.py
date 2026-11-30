@@ -1,9 +1,9 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.functions import callee_first_functions
-from triton.flagmega.passes.tir import materialize_kernel_prim_functions
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.functions import callee_first_functions
+from flagtree.flagmega.passes.tir import materialize_kernel_prim_functions
 
 
 def _two_add_kernels(*, second_candidate: str = "tir.add.vector") -> fm.IRModule:

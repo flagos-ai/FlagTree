@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import inspect_cost_coverage
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import inspect_cost_coverage
 
 
 def _add_module():

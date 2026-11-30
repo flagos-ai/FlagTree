@@ -5,12 +5,12 @@ import pytest
 import torch
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator, PagedAttentionStateConfig, create_paged_attention_state
-from triton.flagmega.passes.functions.post_boundary_pack import post_function_boundary_pack_propagation
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.ir.ops.core import get_definition
-from triton.flagmega.ir.memory_effect import MemoryEffect
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator, PagedAttentionStateConfig, create_paged_attention_state
+from flagtree.flagmega.passes.functions.post_boundary_pack import post_function_boundary_pack_propagation
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.ir.ops.core import get_definition
+from flagtree.flagmega.ir.memory_effect import MemoryEffect
 
 
 def residual_graph(axes=(1, )):
@@ -115,8 +115,8 @@ def test_large_model_path_uses_the_same_supported_absorption():
 
 
 def test_early_fused_casts_keep_normal_distribution_relations():
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.options import CompileOptions
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.options import CompileOptions
     fused = post_function_boundary_pack_propagation(residual_graph(), NvidiaSm90Target())
     source = replace(fused, stage="unused_functions_removed")
     compiler = Compiler(CompileOptions(codegen_backend="triton"))
@@ -169,7 +169,7 @@ def test_no_fusion_relations_delegate_to_original_protocols():
 
 
 def test_postops_output_and_inverse_use_preconversion_result_type():
-    from triton.flagmega.ir.op_fusion import _inverse_post_types
+    from flagtree.flagmega.ir.op_fusion import _inverse_post_types
     raw = fm.tensor_type("bfloat16", (4, ))
 
     @fm.fusion(raw)

@@ -1,11 +1,11 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed import DistributedCandidateContext
-from triton.flagmega.passes.auto_distributed.inference_providers import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed import DistributedCandidateContext
+from flagtree.flagmega.passes.auto_distributed.inference_providers import (
     TypeInferenceCandidateProvider, )
-from triton.flagmega.passes.auto_distributed.providers import BinaryCandidateProvider
+from flagtree.flagmega.passes.auto_distributed.providers import BinaryCandidateProvider
 
 PLACEMENT = fm.Placement((2, 2), "yx", "bb")
 

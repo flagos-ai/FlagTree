@@ -7,12 +7,12 @@ from math import prod
 from types import SimpleNamespace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
-from triton.flagmega.codegen.triton.tir_package import _kernel_source_event, _mesh_context
-from triton.flagmega.codegen.triton.trace_config import TracePlan, digest
-from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
+from flagtree.flagmega.codegen.triton.tir_package import _kernel_source_event, _mesh_context
+from flagtree.flagmega.codegen.triton.trace_config import TracePlan, digest
+from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
+from flagtree.flagmega.errors import CodegenError
 from python.test.flagmega.codegen.triton.distribution.test_norm_stats_execution_owners import _raw, _binding
 
 
@@ -101,7 +101,7 @@ def test_caller_markers_and_callee_share_guard_outer_barriers_unchanged():
         and ast.unparse(node.value.func) == 'tle.distributed_barrier'
     ]
     from pathlib import Path
-    from triton.flagmega.codegen.triton import templates
+    from flagtree.flagmega.codegen.triton import templates
     before = TritonTemplateRegistry(root=Path(templates.__file__).parent).render('entrypoints/call_graph.py.jinja',
                                                                                  context)
     old_entry, = [node for node in ast.parse(before).body if isinstance(node, ast.FunctionDef)]
@@ -149,7 +149,7 @@ def test_unproven_or_forged_owner_continues_reject(mode, mutation):
 
 def test_uniform_and_tracing_absent_template_bytes_are_unchanged():
     from pathlib import Path
-    from triton.flagmega.codegen.triton import templates
+    from flagtree.flagmega.codegen.triton import templates
     _, _, call, _, event, descriptor, _ = fixture()
     context = {
         **descriptor, 'pipeline_schedule': None, 'entry_events': [deepcopy(event)], 'symbol': 'run', 'signature':
@@ -186,7 +186,7 @@ def test_domain_precedes_unchanged_recorder_selection_and_replay_is_deterministi
 
 
 def nested_fixture(monkeypatch, mode):
-    from triton.flagmega.codegen.triton import function_programs
+    from flagtree.flagmega.codegen.triton import function_programs
     # Constant lookup is a separately tested owning dependency. Real full-model
     # typed constants are also exercised by the task's nonpatched CPU probe.
     monkeypatch.setattr(function_programs, '_constant', lambda module, key: {'zero': 0}[key])
@@ -233,7 +233,7 @@ def test_reusable_owner_binds_actual_root_formal_and_static_projection(monkeypat
     'missing_formal'
 ])
 def test_reusable_unbound_dynamic_or_changed_context_rejects(monkeypatch, mode, mutation):
-    from triton.flagmega.codegen.triton import function_programs
+    from flagtree.flagmega.codegen.triton import function_programs
     module, bindings, calls, descriptor, config = nested_fixture(monkeypatch, mode)
     events = descriptor['pipeline_schedule']['consumer_events']
     if mutation == 'changed_projection': events[0]['argument_expressions'] = ('tl.full((), 1, tl.int32)', )
@@ -249,7 +249,7 @@ def test_reusable_unbound_dynamic_or_changed_context_rejects(monkeypatch, mode, 
 @pytest.mark.parametrize('mode', ['ring', 'census'])
 @pytest.mark.parametrize('value', [True, False, 1, 0.0])
 def test_static_bool_state_actual_is_typed_and_not_an_integer_alias(monkeypatch, mode, value):
-    from triton.flagmega.codegen.triton import function_programs
+    from flagtree.flagmega.codegen.triton import function_programs
     module, bindings, calls, descriptor, config = nested_fixture(monkeypatch, mode)
     bindings['decoder']['arguments'].append(
         {'buffer': 'advance', 'name': 'advance', 'runtime_value_kind': 'scalar', 'scalar_dtype': 'bool'})

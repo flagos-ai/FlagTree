@@ -4,9 +4,9 @@
 import json
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.cli import main
-from triton.flagmega.passes.tir import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.cli import main
+from flagtree.flagmega.passes.tir import (
     bind_prim_function_buffers,
     materialize_kernel_prim_functions,
 )

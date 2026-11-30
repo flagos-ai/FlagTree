@@ -3,12 +3,12 @@
 """A mutable matrix follows a readonly matrix in one reusable pipeline call."""
 from dataclasses import replace
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.selection import override_plan
-from triton.flagmega.codegen.triton import describe_tir_package, render_tir_package
-from triton.flagmega.passes.tir.route_pipeline_readiness import route_pipeline_source_readiness
-from triton.flagmega.errors import IRVerificationError, IRSchemaError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.selection import override_plan
+from flagtree.flagmega.codegen.triton import describe_tir_package, render_tir_package
+from flagtree.flagmega.passes.tir.route_pipeline_readiness import route_pipeline_source_readiness
+from flagtree.flagmega.errors import IRVerificationError, IRSchemaError
 
 
 def compile_readiness_module(*, readonly_weight=True, nested=False):

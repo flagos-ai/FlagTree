@@ -13,21 +13,21 @@ import numpy as np
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact, load_artifact, pack_rdata, verify_rdata
-from triton.flagmega.artifacts import rdata
-from triton.flagmega.artifacts.materialized_source import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact, load_artifact, pack_rdata, verify_rdata
+from flagtree.flagmega.artifacts import rdata
+from flagtree.flagmega.artifacts.materialized_source import (
     verify_materialized_source,
     prove_output_reuse,
     digest,
     RecipeGraph,
 )
-from triton.flagmega.artifacts.source_layout import content_digest
-from triton.flagmega.artifacts.source_verification import file_identity
-from triton.flagmega.errors import ArtifactError
-from triton.flagmega.passes.constants import freeze_constant_islands
-from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
+from flagtree.flagmega.artifacts.source_layout import content_digest
+from flagtree.flagmega.artifacts.source_verification import file_identity
+from flagtree.flagmega.errors import ArtifactError
+from flagtree.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega.passes.tir.bufferize.planner import BufferizationOptions
+from flagtree.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 
 def pin(p):
@@ -89,7 +89,7 @@ def module(*, current=False, weight='w', literal=1.0, zero=0.0):
     outputs = [w, affine, z1]
     if current:
         outputs.append(b.call('tensors.pack', (z, ), v8, attrs={'axes': (0, ), 'lanes': (8, )}, id=prefix + 'z2'))
-    from triton.flagmega.ir.distributed_inference import tensor_of
+    from flagtree.flagmega.ir.distributed_inference import tensor_of
     owned = []
     for out in outputs:
         dt = fm.DistributedType(tensor_of(out.type), (fm.SBP.broadcast(), ), fm.Placement((2, ), 'x', 'b'))
@@ -137,7 +137,7 @@ def example(tmp_path):
 
 
 def test_writer_loader_cache_and_move(example, tmp_path):
-    from triton.flagmega.runtime.source_rdata import load_source_rdata
+    from flagtree.flagmega.runtime.source_rdata import load_source_rdata
     cp, old, current, source, _, _ = example
     proof = prove_output_reuse(current, source)
     assert len(proof['bindings']) == 4

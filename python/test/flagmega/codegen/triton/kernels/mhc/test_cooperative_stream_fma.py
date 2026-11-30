@@ -6,13 +6,13 @@ from copy import deepcopy
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import CodegenError
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.targets.nvidia.mhc import mhc_cooperative_stream_fma_implementations
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import CodegenError
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.targets.nvidia.mhc import mhc_cooperative_stream_fma_implementations
 
 from python.test.flagmega.ir.ops.nn.test_mhc_ordered_projection import module
 
@@ -120,7 +120,7 @@ def test_cooperative_results_declare_cross_block_publication(cooperative):
 def test_cooperative_complete_stage_matches_the_original_bitwise(tmp_path, tokens, hc, hidden, splits, lanes, warps,
                                                                  cooperative_grid, collapse_reduction):
     import torch
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.runtime import load
 
     from python.test.flagmega.codegen.triton.kernels.mhc.test_mhc_runtime import _run, _skip_without_sm90
 
@@ -195,7 +195,7 @@ def test_cooperative_complete_stage_matches_the_original_bitwise(tmp_path, token
 
 @pytest.fixture(scope="module", params=("stream_fma_128", "contiguous_tf32"))
 def cooperative_raw(request):
-    from triton.flagmega.codegen.triton.call_abi import describe_kernel_call_abis
+    from flagtree.flagmega.codegen.triton.call_abi import describe_kernel_call_abis
     if request.param == "stream_fma_128":
         compiled = compile_cooperative(module(hc=4, hidden=4096, splits=8, output_lanes=(8, )))
     else:
@@ -221,7 +221,7 @@ def cooperative_raw(request):
     ("inputs", {"distributed_type": {"exclusive": {"axes": [0]}, "axis_policies": []}}),
 ])
 def test_cooperative_rejects_unshared_outputs_and_unproved_read_aliases(cooperative_raw, group, changes):
-    from triton.flagmega.codegen.triton.mhc_renderer import mhc_pre_call
+    from flagtree.flagmega.codegen.triton.mhc_renderer import mhc_pre_call
     raw = deepcopy(cooperative_raw)
     abi = raw[group][0]["buffers"][0]["abi"]
     if "distributed_type" in changes:
@@ -232,7 +232,7 @@ def test_cooperative_rejects_unshared_outputs_and_unproved_read_aliases(cooperat
 
 
 def test_cooperative_renderer_requires_explicit_barrier_facts(cooperative_raw):
-    from triton.flagmega.codegen.triton.mhc_renderer import mhc_pre_call
+    from flagtree.flagmega.codegen.triton.mhc_renderer import mhc_pre_call
     raw = deepcopy(cooperative_raw)
     raw["facts"]["internal_grid_barriers"] = 0
     with pytest.raises(CodegenError, match="two declared internal grid barriers"):
@@ -240,7 +240,7 @@ def test_cooperative_renderer_requires_explicit_barrier_facts(cooperative_raw):
 
 
 def test_cooperative_renderer_rejects_a_different_projection_arithmetic(cooperative_raw):
-    from triton.flagmega.codegen.triton.mhc_renderer import mhc_pre_call
+    from flagtree.flagmega.codegen.triton.mhc_renderer import mhc_pre_call
     raw = deepcopy(cooperative_raw)
     raw["variant"] = ("cooperative_contiguous_tf32"
                       if raw["variant"] == "cooperative_stream_fma" else "cooperative_stream_fma")

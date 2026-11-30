@@ -3,9 +3,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError, IRVerificationError
-from triton.flagmega.ir.types import data_type_from_data, data_type_to_data
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError, IRVerificationError
+from flagtree.flagmega.ir.types import data_type_from_data, data_type_to_data
 
 
 def test_pointer_type_is_a_64_bit_scalar_abi_handle():

@@ -9,8 +9,8 @@ load time instead of failing later at JIT / launch.
 
 import pytest
 
-from triton.flagmega.errors import RuntimeContractError
-from triton.flagmega.runtime.module import _validate_artifact_device
+from flagtree.flagmega.errors import RuntimeContractError
+from flagtree.flagmega.runtime.module import _validate_artifact_device
 
 
 class _Props:

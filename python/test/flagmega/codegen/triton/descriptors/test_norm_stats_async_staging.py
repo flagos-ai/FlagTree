@@ -8,11 +8,11 @@ from copy import deepcopy
 import pytest
 
 from .conftest import _packed_norm_stats_pipeline_module
-from triton.flagmega.codegen.triton import describe_tir_package, render_tir_package
-from triton.flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_norm_stats_call
-from triton.flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
-from triton.flagmega.errors import CodegenError
-from triton.flagmega.ir import emit_module, load_module
+from flagtree.flagmega.codegen.triton import describe_tir_package, render_tir_package
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_norm_stats_call
+from flagtree.flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
+from flagtree.flagmega.errors import CodegenError
+from flagtree.flagmega.ir import emit_module, load_module
 
 BASE = "tir.dense_matmul.packed_tensor_descriptor_table_smem_pipeline_gemv_norm_stats_lhs8192"
 ASYNC = BASE + "_async"

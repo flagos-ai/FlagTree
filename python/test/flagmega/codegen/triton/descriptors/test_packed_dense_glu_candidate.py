@@ -4,9 +4,9 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
 
 _IMPLEMENTATION = ("tir.dense_matmul_glu.packed_tensor_descriptor_smem_pipeline_full_lhs_gemv")
 _DEFAULT_IMPLEMENTATION = ("tir.dense_matmul_glu.packed_tensor_descriptor_smem_pipeline_gemv")

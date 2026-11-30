@@ -3,7 +3,7 @@
 """The FP32 branch product must round before the mHC residual addition."""
 
 import pytest
-from triton.flagmega.runtime import load
+from flagtree.flagmega.runtime import load
 
 from python.test.flagmega.codegen.triton.kernels.mhc.test_mhc_runtime import (
     HC,

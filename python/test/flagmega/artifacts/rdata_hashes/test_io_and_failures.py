@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega.artifacts import rdata
-from triton.flagmega.errors import ArtifactError
+from flagtree.flagmega.artifacts import rdata
+from flagtree.flagmega.errors import ArtifactError
 from python.test.flagmega.artifacts.rdata_hashes.helpers import HashProbe, MemoryImage, REAL_SHA256, expected_ranges
 
 

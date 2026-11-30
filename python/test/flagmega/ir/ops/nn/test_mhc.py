@@ -12,11 +12,11 @@ in either implementation shows up as a test failure instead of a judgement call.
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.nn.mhc_post import MhcPost
-from triton.flagmega.ir.ops.nn.mhc_pre import MhcPre
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.nn.mhc_post import MhcPost
+from flagtree.flagmega.ir.ops.nn.mhc_pre import MhcPre
 
 B = fm.SBP.broadcast()
 MESH = fm.Placement((2, 2), "yx", "bb")
@@ -168,7 +168,7 @@ def test_pre_does_not_claim_packed_input_support(index):
 
 @pytest.mark.parametrize("lanes", [(), (8, ), (2, 4)])
 def test_pre_output_layout_round_trips_and_keeps_the_old_default_attrs(tmp_path, lanes):
-    from triton.flagmega.ir.python_ir import emit_module, load_module
+    from flagtree.flagmega.ir.python_ir import emit_module, load_module
 
     module = _PreModule(lanes).build()
     path = emit_module(module, tmp_path / "pre.py")

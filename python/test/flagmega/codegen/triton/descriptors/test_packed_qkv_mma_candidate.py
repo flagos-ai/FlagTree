@@ -5,13 +5,13 @@
 from dataclasses import replace
 from types import SimpleNamespace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.microkernels import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.microkernels import (
     PackedQKVMicroKernelProvider,
     TIRMicroKernelContext,
 )
-from triton.flagmega.ir import kernel_dispatch_of
-from triton.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+from flagtree.flagmega.ir import kernel_dispatch_of
+from flagtree.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
 
 _CANDIDATE = "tir.qkv_parallel_linear.packed_partial_mma_smem_pipeline"
 _TABLE_CANDIDATE = ("tir.qkv_parallel_linear."

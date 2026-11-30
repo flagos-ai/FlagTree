@@ -6,8 +6,8 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
 
 
 def _module(*, return_stats=False, bind_stats=False):

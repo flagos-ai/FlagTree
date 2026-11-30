@@ -3,10 +3,10 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
-from triton.flagmega.options import CompileOptions
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
+from flagtree.flagmega.options import CompileOptions
 
 
 def state_slice_graph(index=None, *, reusable=False):

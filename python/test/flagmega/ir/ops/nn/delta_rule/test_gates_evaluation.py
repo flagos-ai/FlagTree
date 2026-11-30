@@ -6,7 +6,7 @@ import torch
 import json
 from pathlib import Path
 
-from triton.flagmega.ir.ops.nn.delta_rule_gates import DeltaRuleGates
+from flagtree.flagmega.ir.ops.nn.delta_rule_gates import DeltaRuleGates
 from python.test.flagmega.ir.ops.primitive_helpers import evaluate
 
 

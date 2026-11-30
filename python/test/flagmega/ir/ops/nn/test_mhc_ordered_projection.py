@@ -6,9 +6,9 @@ import ctypes
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.ops.nn._mhc_ordered_projection import _fma32, ordered_stream_projection
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.ops.nn._mhc_ordered_projection import _fma32, ordered_stream_projection
 
 
 def module(*, tokens=1, hidden=512, hc=3, splits=2, reduction="stream_fma_128", **attrs):

@@ -5,9 +5,9 @@ import torch
 import pytest
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.functions import form_add_norm_stats
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.functions import form_add_norm_stats
 
 
 @pytest.mark.parametrize("attrs", [{"reduction_order": "tree"}, {"reduction_group_size": 2}])

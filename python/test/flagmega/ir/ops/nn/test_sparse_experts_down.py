@@ -4,11 +4,11 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import EvaluationError, IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from triton.flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import EvaluationError, IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
+from flagtree.flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine
 from python.test.flagmega.sparse_experts.helpers import build_module, operands, operand_types, values_for
 
 

@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton import describe_tir_package, render_tir_package
-from triton.flagmega.codegen.triton.descriptor_abi import device_descriptor_request
+from flagtree.flagmega.codegen.triton import describe_tir_package, render_tir_package
+from flagtree.flagmega.codegen.triton.descriptor_abi import device_descriptor_request
 
 
 @pytest.mark.parametrize("dtype,k,expected_k", (("bfloat16", 128, 64), ("float32", 128, 32)))

@@ -3,14 +3,14 @@
 """Structured typed calls lower to shared device code and physical invocations."""
 import pytest
 
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.codegen.triton.tir_package import describe_tir_package
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
 from python.test.flagmega.passes.auto_distributed.test_loop_yield_reshard import mixed_loop
 from python.test.flagmega.compiler.test_structured_execution_programs import mixed_calls_module
 
 
 def mixed_pipeline_calls_module():
-    from triton.flagmega import ir as fm
+    from flagtree.flagmega import ir as fm
 
     class Graph(fm.Module):
 
@@ -35,7 +35,7 @@ def mixed_pipeline_calls_module():
 
 
 def compile_mixed_pipeline_calls():
-    from triton.flagmega.selection import override_plan
+    from flagtree.flagmega.selection import override_plan
     compiler = Compiler()
     proposal = compiler.compile(mixed_pipeline_calls_module(), stop_after='propose-tir').module
     point = next(p for p in proposal.selection_points if p.id == 'tir.projection.vectorized.compute')
@@ -46,8 +46,8 @@ def compile_mixed_pipeline_calls():
 
 
 def test_host_calls_publish_global_sources_to_independent_native_pipelines(tmp_path):
-    from triton.flagmega import ir as fm
-    from triton.flagmega.codegen.triton.renderer import render_triton_package
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.codegen.triton.renderer import render_triton_package
     module = compile_mixed_pipeline_calls()
     descriptor = describe_tir_package(module)
     assert descriptor['kernel_program_schema'] == 'flagmega.kernel-programs/v6-structured'
@@ -67,7 +67,7 @@ def _record_device_receipt(tmp_path, runtime, module, case):
     import json
     import os
     from pathlib import Path
-    from triton.flagmega.passes.functions.graph import function_nodes
+    from flagtree.flagmega.passes.functions.graph import function_nodes
 
     def counts(nodes):
         result = dict(Pack=0, Slice=0, Cast=0, Concat=0, Unpack=0, Pad=0)
@@ -132,7 +132,7 @@ def test_two_mixed_loops_keep_distinct_frames_and_one_body_code():
 
 def embedded_calls_module():
     from dataclasses import replace
-    from triton.flagmega import ir as fm
+    from flagtree.flagmega import ir as fm
     module = mixed_calls_module()
     first = module.node_map['first']
     outside = fm.Node('outside', 'math.add', ('first', 'inc'), first.type, metadata={'execution_mesh': '*'})
@@ -159,8 +159,8 @@ def test_scoped_root_program_between_shared_calls_preserves_exact_execution_orde
 def test_structured_runtime_rejects_joint_manifest_and_source_forgery(corrupt):
     from copy import deepcopy
     from types import SimpleNamespace
-    from triton.flagmega.errors import ArtifactError
-    from triton.flagmega.runtime.kernel_programs import verified_kernel_programs
+    from flagtree.flagmega.errors import ArtifactError
+    from flagtree.flagmega.runtime.kernel_programs import verified_kernel_programs
     module = Compiler().compile(mixed_loop(1)).module
     descriptor = describe_tir_package(module)
     forged = deepcopy({k: descriptor[k] for k in ('kernel_program_schema', 'kernels', 'program_execution')})
@@ -193,9 +193,9 @@ def test_device_structured_calls_carry_mutation_rebinding_and_graph(tmp_path, ki
     torch = pytest.importorskip('torch')
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip('requires SM90')
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
     source = embedded_calls_module() if kind == 'embedded' else mixed_calls_module() if kind == 'calls' else mixed_loop(
         stop, kind, second_stop=2 if shared else None)
     module = Compiler().compile(source).module
@@ -257,8 +257,8 @@ def test_device_structured_calls_carry_mutation_rebinding_and_graph(tmp_path, ki
 
 
 def coupled_carry_module():
-    from triton.flagmega import ir as fm
-    from triton.flagmega.ir.ops.core import construction_scope
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.ir.ops.core import construction_scope
     b = fm.IRBuilder(dialect='high_level', stage='imported')
     tensor, index = fm.tensor_type('float32', (4096, )), fm.tensor_type('int64', ())
     iv, a, c, inc = (b.var('iv', index, id='iv'), b.var('a', tensor,
@@ -281,8 +281,8 @@ def coupled_carry_module():
 
 
 def induction_module():
-    from triton.flagmega import ir as fm
-    from triton.flagmega.ir.ops.core import construction_scope
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.ir.ops.core import construction_scope
     b = fm.IRBuilder(dialect='high_level', stage='imported')
     tensor, index = fm.tensor_type('int64', (4096, )), fm.tensor_type('int64', ())
     iv, carried, capture = (b.var('iv', index, id='iv'), b.var('carried', tensor,
@@ -324,9 +324,9 @@ def test_device_structured_simultaneous_carries_and_induction(tmp_path, case):
     torch = pytest.importorskip('torch')
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip('requires SM90')
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
     module = Compiler().compile(coupled_carry_module() if case == 'coupled' else induction_module()).module
     dtype = torch.float32 if case == 'coupled' else torch.int64
     feeds = {

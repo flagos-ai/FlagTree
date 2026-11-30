@@ -3,9 +3,9 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes import DataflowPass, EGraphRulesPass, PassManager
-from triton.flagmega.rules import RewriteRule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes import DataflowPass, EGraphRulesPass, PassManager
+from flagtree.flagmega.rules import RewriteRule
 
 
 def _add_module():

@@ -3,10 +3,10 @@
 
 import json
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.diagnostics import DumpFlags, DumpManager
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.diagnostics import DumpFlags, DumpManager
 
 
 def _module():

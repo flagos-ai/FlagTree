@@ -3,9 +3,9 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.constants import freeze_constant_islands
-from triton.flagmega.passes.tir.bufferize.readonly_groups import ReadonlyGroupResolver
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega.passes.tir.bufferize.readonly_groups import ReadonlyGroupResolver
 
 
 def _recipe(*, op="math.add", reverse_inputs=False, literal=1.0, other_key=None):

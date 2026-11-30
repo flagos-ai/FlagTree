@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega.errors import ImporterError
-from triton.flagmega.importer.qwen3_5_moe import Qwen35MoeConfig
+from flagtree.flagmega.errors import ImporterError
+from flagtree.flagmega.importer.qwen3_5_moe import Qwen35MoeConfig
 from python.test.flagmega.importer.qwen3_5_moe.helpers import configuration
 
 

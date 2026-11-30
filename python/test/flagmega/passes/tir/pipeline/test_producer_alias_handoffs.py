@@ -6,9 +6,9 @@ from collections import defaultdict
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.passes.tir.lower_transfer_pipeline_regions import _add_execution_source_handoffs
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.passes.tir.lower_transfer_pipeline_regions import _add_execution_source_handoffs
 
 
 @pytest.mark.parametrize("offset", (0, 8, 16, 32))

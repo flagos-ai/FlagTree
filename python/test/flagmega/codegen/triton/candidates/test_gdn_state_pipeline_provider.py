@@ -5,11 +5,11 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.candidates.core import TritonCandidateContext
-from triton.flagmega.codegen.triton.candidates.simple import GdnCandidateProvider
-from triton.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.candidates.core import TritonCandidateContext
+from flagtree.flagmega.codegen.triton.candidates.simple import GdnCandidateProvider
+from flagtree.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def _graph(*, key_dim=128, dtype_input=None, tokens=1, replicated=False):

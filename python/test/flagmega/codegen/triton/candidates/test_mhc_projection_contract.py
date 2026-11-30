@@ -3,11 +3,11 @@
 """Selection must preserve the requested projection arithmetic and platform."""
 
 import pytest
-from triton.flagmega.codegen.triton.candidates.core import TritonCandidateContext
-from triton.flagmega.codegen.triton.candidates.routing import MhcCandidateProvider
-from triton.flagmega.errors import CodegenError
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Target
+from flagtree.flagmega.codegen.triton.candidates.core import TritonCandidateContext
+from flagtree.flagmega.codegen.triton.candidates.routing import MhcCandidateProvider
+from flagtree.flagmega.errors import CodegenError
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Target
 
 from python.test.flagmega.ir.ops.nn.test_mhc_ordered_projection import module
 

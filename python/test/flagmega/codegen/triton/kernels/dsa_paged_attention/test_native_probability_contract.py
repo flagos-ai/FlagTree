@@ -8,8 +8,8 @@ import pytest
 import torch
 import triton
 import triton.language as tl
-from triton.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
-from triton.flagmega.runtime import load
+from flagtree.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
+from flagtree.flagmega.runtime import load
 
 from .test_mma_online_schedule import _arguments, _compile, _graph
 

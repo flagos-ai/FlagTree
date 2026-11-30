@@ -4,9 +4,9 @@
 import pytest
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.selection import override_plan
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.selection import override_plan
 
 _PIPELINE = "tir.dense_matmul.tensor_descriptor_smem_pipeline_gemv"
 _AUX_PIPELINE = ("tir.dense_matmul.tensor_descriptor_smem_pipeline_aux_gemv")
@@ -154,8 +154,8 @@ def _compile_pipeline_module(
         ),
     ).module
     if program_dag or whole_program:
-        from triton.flagmega.passes import FunctionalPass, PassManager
-        from triton.flagmega.passes.functions import function_nodes
+        from flagtree.flagmega.passes import FunctionalPass, PassManager
+        from flagtree.flagmega.passes.functions import function_nodes
 
         selected_tir = Compiler().compile(selected_tir, stop_after="select-microkernels").module
         calls = [

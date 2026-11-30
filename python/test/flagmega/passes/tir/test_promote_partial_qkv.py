@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir.promote_partial_matmul import promote_partial_matmul
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir.promote_partial_matmul import promote_partial_matmul
 
 
 def qkv_module(*, escaped=False, shared=False):
@@ -60,8 +60,8 @@ def test_exported_partial_tuple_keeps_its_declared_function_abi():
 
 def test_combine_rounds_logical_fp32_result_before_any_consumer():
     torch = pytest.importorskip("torch")
-    from triton.flagmega.ir.ops.ftt.packed_qkv_parallel_linear_combine import PackedQKVParallelLinearCombine
-    from triton.flagmega.rules.neutral._utility import make_node
+    from flagtree.flagmega.ir.ops.ftt.packed_qkv_parallel_linear_combine import PackedQKVParallelLinearCombine
+    from flagtree.flagmega.rules.neutral._utility import make_node
     module = qkv_module()
     qkv = module.node_map["qkv"]
     wide = make_node(qkv.op, qkv.id, tuple(module.node_map[i] for i in qkv.inputs),
@@ -77,7 +77,7 @@ def test_combine_rounds_logical_fp32_result_before_any_consumer():
 
 
 def test_unfused_shared_materializations_lower_with_rounding_after_sum():
-    from triton.flagmega.passes.tir.fuse_distributed_ops import fuse_distributed_ops
+    from flagtree.flagmega.passes.tir.fuse_distributed_ops import fuse_distributed_ops
     module = qkv_module(shared=True)
     result = fuse_distributed_ops(module)
     assert result.function_map['main'] == module.function_map['main']

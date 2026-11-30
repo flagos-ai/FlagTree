@@ -8,11 +8,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.math.block_scaled_matmul import BlockScaledMatMul
-from triton.flagmega.ir.ops.math.packed_block_scaled_matmul import PackedBlockScaledMatMul
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.math.block_scaled_matmul import BlockScaledMatMul
+from flagtree.flagmega.ir.ops.math.packed_block_scaled_matmul import PackedBlockScaledMatMul
 
 
 class DequantizedProjection(fm.Module):
@@ -136,7 +136,7 @@ def test_default_attributes_and_python_round_trip(tmp_path, packed):
     module = DequantizedProjection(packed_weights=packed, lanes=(2, 4)).build()
     path = fm.emit_module(module, tmp_path / "dequantized.py")
     assert fm.load_module(path).semantic_hash == module.semantic_hash
-    check = "from triton.flagmega.ir import load_module; import sys; assert load_module(sys.argv[1]).semantic_hash == sys.argv[2]"
+    check = "from flagtree.flagmega.ir import load_module; import sys; assert load_module(sys.argv[1]).semantic_hash == sys.argv[2]"
     subprocess.run([sys.executable, "-c", check, str(path), module.semantic_hash], check=True)
 
 
@@ -155,7 +155,7 @@ def test_precision_override_rejects_non_floating_activation(dtype):
     ("bfloat16", "dynamic_fp8", None, True),
 ])
 def test_candidates_require_matching_tensor_core_operand_precision(dtype, quantization, weight_dtype, mma):
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega.compiler import Compiler
 
     module = DequantizedProjection(dtype=dtype, quantization=quantization, weight_dtype=weight_dtype).build()
     proposed = Compiler().compile(module, stop_after="propose-tir").module

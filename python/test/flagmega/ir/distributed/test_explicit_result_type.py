@@ -4,12 +4,12 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.builtin.call import Call as FunctionCall
-from triton.flagmega.ir.ops.distributed.boxing import Boxing
-from triton.flagmega.ir.ops.distributed.force_boxing import ForceBoxing
-from triton.flagmega.ir.ops.tir.call import Call as TirCall
-from triton.flagmega.ir.ops.tir.kernel import Kernel
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.builtin.call import Call as FunctionCall
+from flagtree.flagmega.ir.ops.distributed.boxing import Boxing
+from flagtree.flagmega.ir.ops.distributed.force_boxing import ForceBoxing
+from flagtree.flagmega.ir.ops.tir.call import Call as TirCall
+from flagtree.flagmega.ir.ops.tir.kernel import Kernel
 
 
 @pytest.mark.parametrize("definition", [Boxing, ForceBoxing, FunctionCall, TirCall, Kernel])
@@ -25,7 +25,7 @@ def test_explicit_plain_tensor_result_is_not_broadcast_lifted(definition, tuple_
 
 
 def test_ordinary_elementwise_broadcast_lifting_is_preserved():
-    from triton.flagmega.ir.ops.math.silu import Silu
+    from flagtree.flagmega.ir.ops.math.silu import Silu
 
     plain = fm.tensor_type("float32", (17, ))
     distributed = fm.DistributedType(plain, (fm.SBP.broadcast(), ), fm.Placement((2, 4), "yx", "bb"))

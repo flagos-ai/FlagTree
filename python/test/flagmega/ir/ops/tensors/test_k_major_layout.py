@@ -3,7 +3,7 @@
 
 import torch
 
-from triton.flagmega.ir.ops.tensors._k_major import (
+from flagtree.flagmega.ir.ops.tensors._k_major import (
     k_major_layout_name,
     parse_k_major_layout,
     unpack_k_major_weight,

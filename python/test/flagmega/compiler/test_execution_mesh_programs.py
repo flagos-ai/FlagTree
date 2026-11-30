@@ -6,10 +6,10 @@ import importlib.util
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.codegen.triton.tir_package import describe_tir_package
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def split_glu_graph():
@@ -35,8 +35,8 @@ def split_glu_graph():
 
 
 def test_normal_split_glu_exports_real_two_dimensional_grid_and_independent_options(tmp_path):
-    from triton.flagmega.passes.tir.split_k_dense_glu import split_k_dense_glu_policy
-    from triton.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.passes.tir.split_k_dense_glu import split_k_dense_glu_policy
+    from flagtree.flagmega.artifacts import write_artifact
     compiler = Compiler()
     compiler.target = NvidiaSm90Target()
     compiler.target.distribution_policy = split_k_dense_glu_policy(compiler.target)
@@ -48,7 +48,7 @@ def test_normal_split_glu_exports_real_two_dimensional_grid_and_independent_opti
     assert [p['grid'] for p in package['kernels']] == [[48, 2, 1], [24, 1, 1]]
     assert package['kernels'][0]['maxnreg'] == 64
     assert 'maxnreg' not in package['kernels'][1]
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.runtime import load
     runtime = load(artifact)
     assert [spec['grid'] for spec in runtime._kernel_launch_specs()] == [(48, 2, 1), (24, 1, 1)]
     reloaded = fm.load_module(fm.emit_module(module, tmp_path / 'split_glu.py'))
@@ -56,8 +56,8 @@ def test_normal_split_glu_exports_real_two_dimensional_grid_and_independent_opti
 
 
 def test_independent_mesh_program_does_not_inherit_unused_parent_barrier_groups():
-    from triton.flagmega.passes.tir.split_k_dense_glu import split_k_dense_glu_policy
-    from triton.flagmega.codegen.triton.kernel_programs import describe_kernel_programs
+    from flagtree.flagmega.passes.tir.split_k_dense_glu import split_k_dense_glu_policy
+    from flagtree.flagmega.codegen.triton.kernel_programs import describe_kernel_programs
     compiler = Compiler()
     compiler.target = NvidiaSm90Target()
     compiler.target.distribution_policy = split_k_dense_glu_policy(compiler.target)
@@ -139,7 +139,7 @@ def test_ragged_mesh_chain_owns_its_load_and_store_tail_contracts(boundary):
 
 
 def test_agent_edits_a_uniform_search_ir_then_reproposes_and_resumes(tmp_path):
-    from triton.flagmega.passes.auto_distributed.auto_distributed import AutoDistributedPass
+    from flagtree.flagmega.passes.auto_distributed.auto_distributed import AutoDistributedPass
     compiler = Compiler()
     proposal = compiler.compile(graph(annotate=False), stop_after='propose-distribution').module
     assert not any(fm.node_execution_mesh(n) for n in proposal.nodes)
@@ -180,8 +180,8 @@ def test_adjacent_dynamic_calls_never_fuse(kind):
 
 
 def test_render_and_reload_use_each_programs_actual_mesh(tmp_path):
-    from triton.flagmega.codegen.triton.renderer import render_triton_package
-    from triton.flagmega.runtime.kernel_programs import verified_kernel_programs
+    from flagtree.flagmega.codegen.triton.renderer import render_triton_package
+    from flagtree.flagmega.runtime.kernel_programs import verified_kernel_programs
     module = compile_graph(dynamic_warps=2)
     package = render_triton_package(module, tmp_path)
     spec = importlib.util.spec_from_file_location('_mesh_program_test', tmp_path / 'generated_kernels.py')
@@ -216,8 +216,8 @@ def test_dynamic_boundary_storage_is_chip_shared():
 
 
 def test_dynamic_request_cannot_merge_another_call():
-    from triton.flagmega.codegen.triton.kernel_programs import target_kernel_programs
-    from triton.flagmega.errors import IRVerificationError
+    from flagtree.flagmega.codegen.triton.kernel_programs import target_kernel_programs
+    from flagtree.flagmega.errors import IRVerificationError
     module = compile_graph(second_dynamic=True)
     programs = [dict(p) for p in module.metadata['kernel_program_partition']]
     programs[1]['calls'] = (*programs[1]['calls'], *programs[2]['calls'])
@@ -243,8 +243,8 @@ def test_same_block_product_different_mapping_stays_separate():
 
 
 def test_cannot_forge_a_different_task_count_with_the_same_public_pointers():
-    from triton.flagmega.codegen.triton.package_plan import plain_package_value
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.codegen.triton.package_plan import plain_package_value
+    from flagtree.flagmega.errors import CodegenError
     module = compile_graph()
     plan = plain_package_value(module.metadata['codegen_package_plan'])
     requests = plan['programs']
@@ -258,8 +258,8 @@ def test_cannot_forge_a_different_task_count_with_the_same_public_pointers():
 
 def test_program_register_control_requires_backend_capability():
     from types import SimpleNamespace
-    from triton.flagmega.codegen.triton.kernel_programs import target_kernel_programs
-    from triton.flagmega.errors import IRVerificationError
+    from flagtree.flagmega.codegen.triton.kernel_programs import target_kernel_programs
+    from flagtree.flagmega.errors import IRVerificationError
     module = compile_graph(dynamic_maxnreg=64)
     unsupported = SimpleNamespace(warp_size=32, max_threads_per_block=1024, supported_program_compile_options=())
     with pytest.raises(IRVerificationError, match='register cap is unsupported'):
@@ -283,9 +283,9 @@ def test_device_uniform_fixed_loop_preserves_recurrence(tmp_path, stop):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip('requires SM90')
     from python.test.flagmega.ir.ops.test_for import loop_module
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
     module = Compiler().compile(fm.with_execution_mesh(loop_module(stop=stop), (8, 16))).module
     runtime = load(write_artifact(module, tmp_path / 'artifact', target='nvidia-sm90', emit_executable=True),
                    device='cuda:0')
@@ -310,9 +310,9 @@ def test_device_mesh_cuts_preserve_values_rebinding_and_graph(tmp_path, kind, wo
     torch = pytest.importorskip('torch')
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip('requires SM90')
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
     module = compile_graph(dynamic_kind=kind, dynamic_warps=2, dynamic_max_ctas=cap, dynamic_maxnreg=64,
                            work_size=work_size)
     runtime = load(write_artifact(module, tmp_path / 'artifact', target='nvidia-sm90', emit_executable=True),
@@ -328,7 +328,7 @@ def test_device_mesh_cuts_preserve_values_rebinding_and_graph(tmp_path, kind, wo
 
     try:
         Runtime.prepare(runtime, *arguments())
-        from triton.flagmega.ir.launch_recipe import TaskLaunchRecipe
+        from flagtree.flagmega.ir.launch_recipe import TaskLaunchRecipe
         recipe = TaskLaunchRecipe.from_data(runtime.codegen['kernels'][1]['launch_recipe'])
         expected_grid = recipe.resolve(sm_count=int(torch.cuda.get_device_properties(0).multi_processor_count))
         assert tuple(runtime._prepared[1].grid) == expected_grid

@@ -6,9 +6,9 @@ from math import prod
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.functions.reduction_rounding import fuse_materialized_reduction_rounding
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.functions.reduction_rounding import fuse_materialized_reduction_rounding
 
 
 def graph(
@@ -152,7 +152,7 @@ def test_two_owner_local_values_are_a_real_rounding_counterexample():
 
 def test_vector_contract_lowering_retains_the_new_physical_reduction_owner():
     from dataclasses import replace
-    from triton.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
+    from flagtree.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
 
     original = graph(lanes=(8, ), mode="partial")
     reduction = original.node_map["sum"]

@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega.errors import RuntimeContractError
-from triton.flagmega.runtime import TensorDescriptorCache
+from flagtree.flagmega.errors import RuntimeContractError
+from flagtree.flagmega.runtime import TensorDescriptorCache
 from .helpers import single_spec
 
 

@@ -3,9 +3,9 @@
 from math import prod
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Run
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Run
 from python.test.flagmega.ir.ops.nn._mla_head_fixtures import policies
 from python.test.flagmega.codegen.triton.kernels.test_mla_head_codegen import compile_projection
 

@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.bufferization import AliasKind
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.bufferization import AliasKind
 
 
 def test_reshape_view_preserves_memspan_with_new_dense_shape():

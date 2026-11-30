@@ -6,9 +6,9 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed import PyFttDistributedReshardRealizationPolicy
-from triton.flagmega.passes.functions import propagate_post_auto_distributed_function_boundary_layouts
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed import PyFttDistributedReshardRealizationPolicy
+from flagtree.flagmega.passes.functions import propagate_post_auto_distributed_function_boundary_layouts
 
 
 def _module(*, extra_raw_use=False, extra_cast_use=False, output_cast=False, output_view=False, output_parameter=False,
@@ -99,7 +99,7 @@ def test_numeric_bit_reinterpretation_is_not_owner_demand_propagation():
 
 
 def test_snapshot_survives_when_policy_would_choose_an_alias():
-    from triton.flagmega.passes.auto_distributed.realization import (
+    from flagtree.flagmega.passes.auto_distributed.realization import (
         DistributedReshardRealization,
         DistributedReshardRealizationContext,
         DistributedReshardSourceKind,
@@ -124,7 +124,7 @@ def test_snapshot_survives_when_policy_would_choose_an_alias():
 
 def test_vector_lane_order_and_values_are_exactly_preserved():
     import torch
-    from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+    from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 
     original, _, _ = _module()
     rewritten = _run(original)

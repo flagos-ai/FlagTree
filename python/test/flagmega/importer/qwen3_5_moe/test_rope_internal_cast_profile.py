@@ -4,14 +4,14 @@
 
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator, create_paged_attention_state
-from triton.flagmega.importer import Qwen35MoeImporter, apply_numerical_profile
-from triton.flagmega.importer.numerics import VLLM_AE10_INDUCTOR_LEVEL3
-from triton.flagmega.ir.ops.nn._gdn_state import create_gdn_state
-from triton.flagmega.passes import DataflowPass
-from triton.flagmega.rules import RewriteResult, RewriteRule
-from triton.flagmega.rules.neutral._utility import make_node
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator, create_paged_attention_state
+from flagtree.flagmega.importer import Qwen35MoeImporter, apply_numerical_profile
+from flagtree.flagmega.importer.numerics import VLLM_AE10_INDUCTOR_LEVEL3
+from flagtree.flagmega.ir.ops.nn._gdn_state import create_gdn_state
+from flagtree.flagmega.passes import DataflowPass
+from flagtree.flagmega.rules import RewriteResult, RewriteRule
+from flagtree.flagmega.rules.neutral._utility import make_node
 from python.test.flagmega.importer.qwen3_5_moe.helpers import checkpoint
 
 

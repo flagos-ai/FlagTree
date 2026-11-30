@@ -4,9 +4,9 @@
 from dataclasses import replace
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.functions import lift_constant_parameter_expressions as lift
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.functions import lift_constant_parameter_expressions as lift
 from .helpers import module
 
 

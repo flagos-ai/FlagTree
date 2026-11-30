@@ -15,8 +15,8 @@ storage cost reappears through whichever op that provider owns. On the 45-layer
 GLM-5.3 artifact the gap cost 2.1 GiB per chip through `ftt.matmul_norm_stats`.
 """
 
-from triton.flagmega import ir as fm
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 # Four chips over the `c` level, matching the GLM-5.3 launch placement that
 # exposed this.

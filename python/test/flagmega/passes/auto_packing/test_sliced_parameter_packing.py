@@ -3,11 +3,11 @@
 """Static slices of one weight can supply several packed callee arguments."""
 
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator, materialize_constant_assets
-from triton.flagmega.passes.constants import freeze_constant_islands
-from triton.flagmega.passes.functions import function_nodes
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator, materialize_constant_assets
+from flagtree.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega.passes.functions import function_nodes
 
 
 class PartitionedProjection(fm.Module):

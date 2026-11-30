@@ -3,10 +3,10 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed import (
     PyFttDistributedReshardRealizationPolicy, )
-from triton.flagmega.passes.functions import (
+from flagtree.flagmega.passes.functions import (
     propagate_post_auto_distributed_function_boundary_layouts, )
 
 

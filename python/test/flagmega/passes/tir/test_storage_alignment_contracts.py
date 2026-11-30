@@ -5,10 +5,10 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.implementation import TritonImplementationModel
-from triton.flagmega.errors import IRSchemaError, IRVerificationError
-from triton.flagmega.passes.tir.bufferize.alignment import storage_alignment_requirements, transfer_source_alignment_requirements
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.implementation import TritonImplementationModel
+from flagtree.flagmega.errors import IRSchemaError, IRVerificationError
+from flagtree.flagmega.passes.tir.bufferize.alignment import storage_alignment_requirements, transfer_source_alignment_requirements
 from python.test.flagmega.codegen.triton.microkernels.helpers import StubTarget, semantic_packed_qkv_module
 
 

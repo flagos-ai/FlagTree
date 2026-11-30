@@ -3,16 +3,16 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed import (
     DistributedReshardRealization,
     DistributedReshardRealizationContext,
     DistributedReshardSourceKind,
     DistributedReshardUsageKind,
     PyFttDistributedReshardRealizationPolicy,
 )
-from triton.flagmega.passes.auto_distributed.reshard import reshard_step_cost
-from triton.flagmega.passes.auto_distributed.reshard_cost import DistributedReshardCostModel
+from flagtree.flagmega.passes.auto_distributed.reshard import reshard_step_cost
+from flagtree.flagmega.passes.auto_distributed.reshard_cost import DistributedReshardCostModel
 
 
 def _types(axes):

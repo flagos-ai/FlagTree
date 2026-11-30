@@ -3,7 +3,7 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 
 
 def test_explicit_empty_tir_alias_contract_never_queries_semantic_registry():

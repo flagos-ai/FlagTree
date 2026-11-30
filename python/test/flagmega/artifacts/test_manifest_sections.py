@@ -8,10 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from triton.flagmega.artifacts import ARTIFACT_SCHEMA, ARTIFACT_VERSION, load_artifact, write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import ArtifactError
-from triton.flagmega.artifacts.manifest import record_section, verify_sections
+from flagtree.flagmega.artifacts import ARTIFACT_SCHEMA, ARTIFACT_VERSION, load_artifact, write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import ArtifactError
+from flagtree.flagmega.artifacts.manifest import record_section, verify_sections
 
 from .helpers import make_add_module
 
@@ -124,7 +124,7 @@ def test_record_section_accepts_a_producer_digest_without_rehashing(tmp_path, mo
     payload = root / "payload.bin"
     payload.write_bytes(b"producer-owned digest")
 
-    import triton.flagmega.artifacts.manifest as manifest_module
+    import flagtree.flagmega.artifacts.manifest as manifest_module
 
     monkeypatch.setattr(
         manifest_module,

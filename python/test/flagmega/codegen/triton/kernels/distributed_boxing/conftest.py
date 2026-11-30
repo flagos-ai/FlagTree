@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Small real-IR producers for distributed Boxing kernel tests."""
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
 
 
 def partial_sum_module(values=1, partial_axes=(0, 1), *, use_mean=False):

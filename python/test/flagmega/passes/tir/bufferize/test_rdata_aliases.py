@@ -1,7 +1,7 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega.ir import DType, IRBuilder, make_buffer_plan, tensor_type
+from flagtree.flagmega.ir import DType, IRBuilder, make_buffer_plan, tensor_type
 
 
 def test_equivalent_weight_refs_share_one_readonly_physical_allocation():

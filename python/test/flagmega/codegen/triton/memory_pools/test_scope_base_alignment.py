@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
 
 _COPY_KERNEL = '''
 @triton.jit(noinline=True)

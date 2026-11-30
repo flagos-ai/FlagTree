@@ -6,10 +6,10 @@ import subprocess
 from math import prod
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import IRVerificationError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import IRVerificationError
 
 
 def norm_graph(*, explicit, lanes=(), use_mean=False, round_before_scale=False, output_dtype="bfloat16", family="local",
@@ -99,8 +99,8 @@ def _compare_input_conversion(tmp_path, lanes, use_mean, round_before_scale, fam
     active = [line for line in processes.splitlines() if line.split(",")[0].strip() == uuid]
     assert len(active) == 1, f"Cooperative kernels require an exclusive GPU: {active}"
     del context
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
 
     output_dtype = "float32" if round_before_scale or virtual_dtype == "float32" else "bfloat16"
     runtimes, outputs, arguments, guards = [], [], [], []

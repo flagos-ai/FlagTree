@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.core import tensor_elements, tensor_nbytes
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.core import tensor_elements, tensor_nbytes
 
 
 def test_vector_tensor_elements_and_bytes_count_lane_payload_exactly_once():

@@ -3,12 +3,12 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed.candidates import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed.candidates import (
     DistributedCandidateContext,
     DistributedCandidateProviderRegistry,
 )
-from triton.flagmega.passes.auto_distributed.policy import FttDistributionPolicy
+from flagtree.flagmega.passes.auto_distributed.policy import FttDistributionPolicy
 
 
 def make_context(placement):

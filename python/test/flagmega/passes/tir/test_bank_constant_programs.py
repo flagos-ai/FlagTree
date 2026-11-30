@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: MIT
 """Bank-row constants stay offline, including multi-source arithmetic."""
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.core import construction_scope
-from triton.flagmega.passes.functions.absorb_bank_transforms import absorb_bank_parameter_transforms
-from triton.flagmega.passes.tir.fuse_bank_qkv_weights import fuse_bank_qkv_weights
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.core import construction_scope
+from flagtree.flagmega.passes.functions.absorb_bank_transforms import absorb_bank_parameter_transforms
+from flagtree.flagmega.passes.tir.fuse_bank_qkv_weights import fuse_bank_qkv_weights
 
 
 def _module(*, dynamic_scale=False, shared=False, different_row=False):
@@ -61,7 +61,7 @@ def _module(*, dynamic_scale=False, shared=False, different_row=False):
 
 def test_multisource_weight_decode_is_offline_and_roundtrips(tmp_path):
     import torch
-    from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+    from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 
     original = _module()
     transformed = fm.verify_module(fuse_bank_qkv_weights(original))
@@ -100,7 +100,7 @@ def test_shared_intermediates_remain_live_without_duplicate_programs():
 def test_later_layout_program_composes_with_multisource_decode():
     from dataclasses import replace
 
-    from triton.flagmega.rules.neutral._utility import make_node
+    from flagtree.flagmega.rules.neutral._utility import make_node
 
     module = fuse_bank_qkv_weights(_module())
     field_value = module.node_map["restored.bank_field"]

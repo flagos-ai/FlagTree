@@ -7,10 +7,10 @@ import weakref
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.ir import verify as verifier
-from triton.flagmega.ir.ops.math.silu import Silu
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.ir import verify as verifier
+from flagtree.flagmega.ir.ops.math.silu import Silu
 
 
 def _module():

@@ -3,17 +3,17 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.call_abi import describe_function_call_abi
-from triton.flagmega.codegen.triton.function_call import emit_function_call_arguments
-from triton.flagmega.codegen.triton.runtime_binding import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.call_abi import describe_function_call_abi
+from flagtree.flagmega.codegen.triton.function_call import emit_function_call_arguments
+from flagtree.flagmega.codegen.triton.runtime_binding import (
     describe_function_runtime_binding, )
-from triton.flagmega.passes.tir import (
+from flagtree.flagmega.passes.tir import (
     bind_prim_function_buffers,
     materialize_execution_functions,
     materialize_kernel_prim_functions,
 )
-from triton.flagmega.passes.tir.bufferize import BufferizationOptions
+from flagtree.flagmega.passes.tir.bufferize import BufferizationOptions
 
 
 def _options() -> BufferizationOptions:

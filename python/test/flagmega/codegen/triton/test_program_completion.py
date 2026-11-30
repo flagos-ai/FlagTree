@@ -6,14 +6,14 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton import render_triton_package
-from triton.flagmega.codegen.triton.tir_package import describe_tir_package
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import ArtifactError
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.runtime.kernel_programs import verified_kernel_programs
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton import render_triton_package
+from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import ArtifactError
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.runtime.kernel_programs import verified_kernel_programs
+from flagtree.flagmega.targets import NvidiaSm90Target
 from python.test.flagmega.codegen.triton.test_kernel_programs import import_source
 
 
@@ -85,7 +85,7 @@ def test_peer_completion_cannot_claim_noncooperative_residency(tmp_path):
 @pytest.mark.parametrize("case,removed", [("completed", True), ("new_writer", False), ("unknown_range", False),
                                           ("explicit", False)])
 def test_completion_elision_requires_global_coverage_of_every_range(case, removed):
-    from triton.flagmega.codegen.triton.program_dependencies import elide_completed_device_barriers
+    from flagtree.flagmega.codegen.triton.program_dependencies import elide_completed_device_barriers
 
     programs = (dict(symbol="producer", depends_on=()), dict(symbol="peer", depends_on=("producer", )),
                 dict(symbol="new", depends_on=("peer", )), dict(symbol="reader", depends_on=("new", )))

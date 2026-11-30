@@ -5,7 +5,7 @@
 import ast
 
 import pytest
-from triton.flagmega.codegen.triton.tir_package import describe_tir_package, render_tir_package
+from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package, render_tir_package
 
 
 def test_reusable_function_passes_one_pool_origin_and_a_call_record(compile_pipeline_module):
@@ -58,8 +58,8 @@ def test_function_pool_record_executes_distinct_weights_and_frames_on_sm90(
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.runtime import load
 
     from python.test.flagmega.codegen.triton.pipelines.test_pipeline_runtime import (
         _assert_reused_device_roles,
@@ -98,8 +98,8 @@ def test_function_pool_record_executes_distinct_weights_and_frames_on_sm90(
 
 
 def test_function_offset_payload_must_match_generated_source():
-    from triton.flagmega.errors import ArtifactError
-    from triton.flagmega.runtime.function_offsets import (
+    from flagtree.flagmega.errors import ArtifactError
+    from flagtree.flagmega.runtime.function_offsets import (
         validate_function_offset_tables,
         verify_function_offset_source,
     )
@@ -119,8 +119,8 @@ def test_function_offset_payload_must_match_generated_source():
 
 @pytest.mark.parametrize("value", [True, 1.0, 2**63, -(2**63) - 1])
 def test_function_offsets_reject_non_i64_values(value):
-    from triton.flagmega.errors import ArtifactError
-    from triton.flagmega.runtime.function_offsets import validate_function_offset_tables
+    from flagtree.flagmega.errors import ArtifactError
+    from flagtree.flagmega.runtime.function_offsets import validate_function_offset_tables
 
     with pytest.raises(ArtifactError, match="signed-i64 payload"):
         validate_function_offset_tables(
@@ -137,7 +137,7 @@ def _row_strided_plan(row_stride_bytes):
 
 
 def test_non_loop_call_passes_the_bank_row_as_a_tl_value():
-    from triton.flagmega.codegen.triton.function_pool_abi import function_pool_actuals
+    from flagtree.flagmega.codegen.triton.function_pool_abi import function_pool_actuals
     caller = {"function": "caller", "pools": []}
     (row, ) = function_pool_actuals(caller, None, _row_strided_plan(128), {}, has_tables=False)
     # The callee folds this into ``(row).to(tl.int64) * stride``; a bare Python
@@ -149,7 +149,7 @@ def test_non_loop_call_passes_the_bank_row_as_a_tl_value():
 
 
 def test_loop_call_and_unstrided_plan_keep_their_row_actuals():
-    from triton.flagmega.codegen.triton.function_pool_abi import function_pool_actuals
+    from flagtree.flagmega.codegen.triton.function_pool_abi import function_pool_actuals
     caller = {"function": "caller", "pools": []}
     assert function_pool_actuals(caller, None, _row_strided_plan(128), {}, has_tables=False,
                                  row_index="layer") == ["layer"]

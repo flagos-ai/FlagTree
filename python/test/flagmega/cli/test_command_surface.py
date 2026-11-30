@@ -3,7 +3,7 @@
 
 import pytest
 
-import triton.flagmega.cli as cli
+import flagtree.flagmega.cli as cli
 
 
 def test_cli_does_not_advertise_unimplemented_measure_command():

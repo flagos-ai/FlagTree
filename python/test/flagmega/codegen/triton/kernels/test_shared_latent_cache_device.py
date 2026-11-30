@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: MIT
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Run
-from triton.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig, create_paged_attention_state
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Run
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig, create_paged_attention_state
 from python.test.flagmega.ir.ops.nn.test_update_paged_attention_kv_cache_pair import state_arguments
 from python.test.flagmega.ir.ops.nn._shared_latent_cache_fixtures import SharedModule, physical
 

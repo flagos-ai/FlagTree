@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.printer import il_source
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.printer import il_source
 
 
 def _sharded_view_module(tensor_type: fm.TensorType, distributed_type: fm.DistributedType):

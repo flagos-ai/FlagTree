@@ -4,10 +4,10 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.ops.nn.softmax import Softmax
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.ops.nn.softmax import Softmax
 
 
 def make_graph():
@@ -72,7 +72,7 @@ def test_fusion_rejects_free_values():
 
 
 def test_pre_ops_rejects_parameter_from_another_op():
-    from triton.flagmega.ir.ops.math.silu import Silu
+    from flagtree.flagmega.ir.ops.math.silu import Silu
 
     @fm.fusion(fm.tensor_type("float32", (2, 16)))
     def identity(x):

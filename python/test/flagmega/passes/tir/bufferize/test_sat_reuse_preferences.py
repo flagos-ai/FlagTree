@@ -5,9 +5,9 @@
 import pytest
 from itertools import product
 
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.ir.bufferization import AllocationStrategy, MemorySpace
-from triton.flagmega.passes.tir.bufferize import BufferLifetime, SATBufferAllocator
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.ir.bufferization import AllocationStrategy, MemorySpace
+from flagtree.flagmega.passes.tir.bufferize import BufferLifetime, SATBufferAllocator
 
 
 def _space():

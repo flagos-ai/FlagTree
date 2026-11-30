@@ -10,9 +10,9 @@ not leave newly-created semantic compute after TIR selection.
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.constants import freeze_constant_islands
-from triton.flagmega.passes.tir.canonicalize_packed_qkv_weights import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega.passes.tir.canonicalize_packed_qkv_weights import (
     canonicalize_packed_qkv_weights, )
 
 from .test_canonicalize_packed_qkv_weights import (

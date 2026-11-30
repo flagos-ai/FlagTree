@@ -6,10 +6,10 @@ from copy import deepcopy
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.ir.bufferization import LEGACY_BUFFER_PLAN_SCHEMA
-from triton.flagmega.passes.tir import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.ir.bufferization import LEGACY_BUFFER_PLAN_SCHEMA
+from flagtree.flagmega.passes.tir import (
     bind_prim_function_buffers,
     materialize_execution_functions,
     materialize_kernel_prim_functions,
@@ -86,7 +86,7 @@ def test_verifier_rejects_execution_call_to_missing_target():
 
 
 def test_codegen_call_abi_does_not_recover_order_from_graph(monkeypatch):
-    import triton.flagmega.codegen.triton.call_abi as call_abi
+    import flagtree.flagmega.codegen.triton.call_abi as call_abi
 
     result = scheduled_nested_module()
     monkeypatch.setattr(

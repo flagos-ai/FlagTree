@@ -6,7 +6,7 @@ import copy
 
 import pytest
 
-from triton.flagmega.codegen.triton.amd_prefetch import (
+from flagtree.flagmega.codegen.triton.amd_prefetch import (
     add_next_invocation_qkv_prefetch,
     add_split_k_weight_tile_prefetch,
 )
@@ -91,7 +91,7 @@ def test_rendered_prefetch_compiles_and_runs_on_gfx12(tmp_path):
         pytest.skip("s_prefetch_data requires a gfx12 GPU")
     import importlib.util
 
-    from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
+    from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
 
     definition, calls = _layer()
     assert add_next_invocation_qkv_prefetch([definition], calls, platform="amd", architecture="gfx1201")
@@ -215,7 +215,7 @@ def test_rendered_split_k_prefetch_runs_the_full_mesh_on_gfx12(tmp_path):
     if not torch.cuda.is_available() or not str(getattr(torch.cuda.get_device_properties(0), "gcnArchName",
                                                         "")).startswith("gfx12"):
         pytest.skip("s_prefetch_data requires a gfx12 GPU")
-    from triton.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
+    from flagtree.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonTemplateRegistry
 
     registry = TritonTemplateRegistry()
     spec = KernelTemplateSpec("dense_matmul", "split_k_n_packed_k_major_gemv", "amd", "gfx1201")

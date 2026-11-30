@@ -7,11 +7,11 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsWeightedSum
-from triton.flagmega.passes.tir.lower_sparse_experts import lower_sparse_experts
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsWeightedSum
+from flagtree.flagmega.passes.tir.lower_sparse_experts import lower_sparse_experts
 
 
 def graph(lanes, distributed, *, partial=False, round_weighted=False):
@@ -94,7 +94,7 @@ def test_legacy_weighted_sum_keeps_fp32_default():
 
 
 def test_complete_combine_cost_has_no_separate_cast_materialization():
-    from triton.flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine
+    from flagtree.flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine
 
     module = graph((8, ), False)
     node = module.node_map["combined"]
@@ -105,7 +105,7 @@ def test_complete_combine_cost_has_no_separate_cast_materialization():
 
 
 def test_pattern_distinguishes_output_rounding_contract():
-    from triton.flagmega import pattern_match as pm
+    from flagtree.flagmega import pattern_match as pm
 
     module = lower_sparse_experts(graph((2, 4), False))
     node = module.node_map["combined"]
@@ -118,11 +118,11 @@ def test_pattern_distinguishes_output_rounding_contract():
 @pytest.mark.parametrize("round_weighted", [False, True])
 @pytest.mark.gpu
 def test_device_complete_route_sum_rounds_once_and_preserves_guards(tmp_path, lanes, round_weighted):
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
-    from triton.flagmega.rules.neutral._utility import make_node
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtime
+    from flagtree.flagmega.rules.neutral._utility import make_node
 
     module = graph(lanes, True, round_weighted=round_weighted)
     result = module.node_map["combined"]

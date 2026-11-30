@@ -4,16 +4,16 @@
 
 import pytest
 
-from triton.flagmega.errors import CodegenError, IRSchemaError
-from triton.flagmega.ir import emit_module, load_module
-from triton.flagmega.ir.ops.nn._dsa_indexer_state import DsaIndexerStateConfig
-from triton.flagmega.ir.ops.nn.dsa_indexer import DsaIndexer
+from flagtree.flagmega.errors import CodegenError, IRSchemaError
+from flagtree.flagmega.ir import emit_module, load_module
+from flagtree.flagmega.ir.ops.nn._dsa_indexer_state import DsaIndexerStateConfig
+from flagtree.flagmega.ir.ops.nn.dsa_indexer import DsaIndexer
 from python.test.flagmega.codegen.triton.kernels.dsa_indexer.test_decode_runtime import indexer_module
 
 
 def test_dsa_layer_map_survives_dump_reload_distribution_and_lowering(tmp_path):
-    from triton.flagmega.codegen.triton.tir_package import describe_tir_package
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
+    from flagtree.flagmega.compiler import Compiler
 
     config = DsaIndexerStateConfig((3, 7), 8, 4, 5)
     module = indexer_module(config, 7)
@@ -41,11 +41,11 @@ def test_layer_map_must_cover_every_physical_slot():
 
 
 def test_legacy_ir_can_load_but_cannot_silently_guess_the_cache_map(tmp_path):
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega.compiler import Compiler
 
     module = indexer_module(DsaIndexerStateConfig((3, 7), 8, 4, 5), 3, state_layer_ids=())
     restored = load_module(emit_module(module, tmp_path / "legacy.py"))
     compiled = Compiler().compile(restored).module
-    from triton.flagmega.codegen.triton.tir_package import describe_tir_package
+    from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
     with pytest.raises(CodegenError, match="explicit state_layer_ids"):
         describe_tir_package(compiled)

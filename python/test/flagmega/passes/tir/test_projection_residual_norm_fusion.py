@@ -3,11 +3,11 @@
 
 from functools import lru_cache
 
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo, import_qwen3_model
-from triton.flagmega.ir import DType
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir import find_projection_residual_norm_matches
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo, import_qwen3_model
+from flagtree.flagmega.ir import DType
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir import find_projection_residual_norm_matches
 
 
 def _checkpoint(num_layers: int) -> MemoryCheckpoint:

@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.rules.ftt.vectorize.utility import generate_axis_candidates, padding_for
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.rules.ftt.vectorize.utility import generate_axis_candidates, padding_for
 
 
 def test_padding_uses_lane_product_for_repeated_axes():

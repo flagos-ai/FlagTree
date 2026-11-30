@@ -11,17 +11,17 @@ import pytest
 
 
 def exclusive_norm_module(lanes):
-    from triton.flagmega import ir as fm
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.passes.auto_distributed import (
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.passes.auto_distributed import (
         DistributedReshardRealization as Realization, )
-    from triton.flagmega.passes.auto_distributed import (
+    from flagtree.flagmega.passes.auto_distributed import (
         DistributedReshardRealizationContext as Context, )
-    from triton.flagmega.passes.auto_distributed import (
+    from flagtree.flagmega.passes.auto_distributed import (
         DistributedReshardSourceKind as Source, )
-    from triton.flagmega.passes.auto_distributed import (
+    from flagtree.flagmega.passes.auto_distributed import (
         DistributedReshardUsageKind as Usage, )
-    from triton.flagmega.passes.auto_distributed import (
+    from flagtree.flagmega.passes.auto_distributed import (
         PyFttDistributedReshardRealizationPolicy, )
 
     mesh = fm.Placement((2, 2, 2), "cyx", "cbb")
@@ -77,7 +77,7 @@ def exclusive_norm_module(lanes):
 
 def _worker(artifact, lanes):
     import torch
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.runtime import load
 
     device = f"cuda:{os.environ['LOCAL_RANK']}"
     torch.cuda.set_device(device)
@@ -112,7 +112,7 @@ def test_exclusive_norm_gathers_peer_shards_before_reading_poisoned_workspace(tm
     torch = pytest.importorskip("torch")
     if torch.cuda.device_count() < 2 or any(torch.cuda.get_device_capability(rank) != (9, 0) for rank in range(2)):
         pytest.skip("Two SM90 CUDA devices are required")
-    from triton.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.artifacts import write_artifact
 
     artifact = write_artifact(exclusive_norm_module(lanes), tmp_path / "norm", target="nvidia-sm90",
                               emit_executable=True)

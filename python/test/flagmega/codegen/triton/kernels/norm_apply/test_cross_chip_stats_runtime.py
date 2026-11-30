@@ -12,8 +12,8 @@ import pytest
 
 
 def cross_chip_norm_module(*, lanes=1, use_mean=False, split_axes=(0, 2), gather_output=True, dtype="bfloat16"):
-    from triton.flagmega import ir as fm
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.compiler import Compiler
 
     mesh = fm.Placement((4, 8, 16), "cyx", "cbb")
     value = fm.tensor_type(dtype, (1, 512))
@@ -58,7 +58,7 @@ def cross_chip_norm_module(*, lanes=1, use_mean=False, split_axes=(0, 2), gather
 
 def _worker(artifact, use_mean):
     import torch
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.runtime import load
 
     device = f"cuda:{os.environ['LOCAL_RANK']}"
     torch.cuda.set_device(device)
@@ -94,7 +94,7 @@ def test_cross_chip_statistics_are_reduced_before_rms_apply(tmp_path, lanes, use
     torch = pytest.importorskip("torch")
     if torch.cuda.device_count() < 4 or any(torch.cuda.get_device_capability(rank) != (9, 0) for rank in range(4)):
         pytest.skip("Four SM90 CUDA devices are required")
-    from triton.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.artifacts import write_artifact
 
     artifact = write_artifact(cross_chip_norm_module(lanes=lanes, use_mean=use_mean, split_axes=split_axes),
                               tmp_path / "norm", target="nvidia-sm90", emit_executable=True)
@@ -115,7 +115,7 @@ def test_cross_chip_statistics_are_reduced_before_rms_apply(tmp_path, lanes, use
 
 
 def test_fused_remote_statistics_register_window_without_a_boxing_leaf(tmp_path):
-    from triton.flagmega.codegen.triton import render_triton_package
+    from flagtree.flagmega.codegen.triton import render_triton_package
 
     package = render_triton_package(cross_chip_norm_module(gather_output=False), tmp_path)
     assert package["device_window_storage"] == "workspace"

@@ -3,8 +3,8 @@
 
 from pathlib import Path
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_call
-from triton.flagmega.codegen.triton.templates import (
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_call
+from flagtree.flagmega.codegen.triton.templates import (
     KernelTemplateSpec,
     TritonTemplateRegistry,
 )
@@ -178,7 +178,7 @@ def test_chip_local_table_descriptor_addresses_owner_components():
 def test_canonical_storage_is_still_required_for_a_single_descriptor():
     import pytest
 
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.errors import CodegenError
 
     raw = _chip_local_raw_call()
     raw["parameters"] = {**raw["parameters"], "descriptor_kind": "single"}

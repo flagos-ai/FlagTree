@@ -1,12 +1,12 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega.importer import (
+from flagtree.flagmega.importer import (
     Qwen3LayerImporter,
     import_model_layer,
     source_location_of,
 )
-from triton.flagmega.ir import emit_module, load_module
+from flagtree.flagmega.ir import emit_module, load_module
 
 from .helpers import checkpoint
 

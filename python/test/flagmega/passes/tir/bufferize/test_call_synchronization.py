@@ -4,11 +4,11 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.bufferization import MemorySharingScope
-from triton.flagmega.passes.tir.bufferize import plan_memory_synchronization
-from triton.flagmega.passes.tir.bufferize.call_accesses import CallAccessResolver
-from triton.flagmega.passes.tir.bufferize.synchronization import _node_accesses
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.bufferization import MemorySharingScope
+from flagtree.flagmega.passes.tir.bufferize import plan_memory_synchronization
+from flagtree.flagmega.passes.tir.bufferize.call_accesses import CallAccessResolver
+from flagtree.flagmega.passes.tir.bufferize.synchronization import _node_accesses
 from .test_memory_synchronization import _workspace_options
 
 
@@ -57,8 +57,8 @@ def test_call_boundary_uses_per_operand_callee_accesses(nested, collective, unre
 @pytest.mark.parametrize("index", [0, 1, 2, None])
 @pytest.mark.parametrize("level", ["fast", "optimized"])
 def test_callee_reference_slice_keeps_its_nonzero_or_bounded_byte_span(index, level):
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.options import CompileOptions
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.options import CompileOptions
     from .test_ref_slice import state_slice_graph
 
     module = Compiler(CompileOptions(bufferize_opt_level=level)).compile(state_slice_graph(index, reusable=True)).module

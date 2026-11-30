@@ -3,7 +3,7 @@
 
 import pytest
 
-from triton.flagmega.cli import _parser
+from flagtree.flagmega.cli import _parser
 
 
 @pytest.mark.parametrize("command", ["import", "compile"])

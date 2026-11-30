@@ -4,9 +4,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.options import CompileOptions
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.options import CompileOptions
 
 
 @pytest.mark.parametrize("stop", ["decompose-gdn", "propose-distribution"])
@@ -42,7 +42,7 @@ def test_resume_before_vector_contract_lowering_does_not_skip_into_tir(monkeypat
     def unexpected_tir(*args, **kwargs):
         pytest.fail("Resume skipped LowerVectorizationContracts and entered TIR selection")
 
-    monkeypatch.setattr("triton.flagmega.codegen.triton.selection.TritonTirSelectionPolicy.propose", unexpected_tir)
+    monkeypatch.setattr("flagtree.flagmega.codegen.triton.selection.TritonTirSelectionPolicy.propose", unexpected_tir)
     result = Compiler().compile(original, stop_after="lower-vectorization-contracts")
     assert result.module.stage == "vector_contracts_lowered"
     assert len(result.reports) == 1

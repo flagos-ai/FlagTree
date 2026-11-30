@@ -6,16 +6,16 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.passes.auto_distributed import (
     DistributedCandidateProviderRegistry,
     build_search_graph,
     solve_search_graph,
 )
-from triton.flagmega.passes.auto_distributed.materializer import (
+from flagtree.flagmega.passes.auto_distributed.materializer import (
     distribution_selection_state, )
-from triton.flagmega.selection import override_plan
+from flagtree.flagmega.selection import override_plan
 
 
 def _two_call_descriptor_module(*, transpose_b: bool = False, program_dag: bool = False) -> fm.IRModule:
@@ -77,8 +77,8 @@ def _two_call_descriptor_module(*, transpose_b: bool = False, program_dag: bool 
         ),
     ).module
     if program_dag:
-        from triton.flagmega.passes import FunctionalPass, PassManager
-        from triton.flagmega.passes.functions import function_nodes
+        from flagtree.flagmega.passes import FunctionalPass, PassManager
+        from flagtree.flagmega.passes.functions import function_nodes
 
         selected_tir = compiler.compile(selected_tir, stop_after="select-microkernels").module
         calls = [
@@ -141,7 +141,7 @@ def _packed_descriptor_pipeline_module(
     compiler = compiler or Compiler()
     source = DenseProjection().build()
     if output_policy is not None:
-        from triton.flagmega.passes.auto_distributed.auto_distributed import AutoDistributedPass
+        from flagtree.flagmega.passes.auto_distributed.auto_distributed import AutoDistributedPass
 
         distribution = compiler.compile(source, stop_after="propose-distribution").module
         graph = AutoDistributedPass._build_graph(distribution, compiler.target)
@@ -315,7 +315,7 @@ def _packed_norm_stats_pipeline_module(
         # output vector groups over the default 8 x 16 block mesh.
         output_policy = fm.SBP.split_contiguous((0, 1), granularity=2)
     if output_policy is not None:
-        from triton.flagmega.passes.auto_distributed.auto_distributed import AutoDistributedPass
+        from flagtree.flagmega.passes.auto_distributed.auto_distributed import AutoDistributedPass
 
         distribution = compiler.compile(source, stop_after="propose-distribution").module
         graph = AutoDistributedPass._build_graph(distribution, compiler.target)
@@ -490,8 +490,8 @@ def _packed_qkv_mma_pipeline_module(
 @pytest.fixture(scope="module")
 def packed_qkv_mma_aligned_pipeline_module():
     from dataclasses import replace
-    from triton.flagmega.targets import NvidiaSm90Target
-    from triton.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+    from flagtree.flagmega.targets import NvidiaSm90Target
+    from flagtree.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
 
     model = portable_triton_implementation_model()
     model = replace(

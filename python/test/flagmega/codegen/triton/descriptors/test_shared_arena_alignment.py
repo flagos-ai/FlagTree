@@ -4,7 +4,7 @@
 
 import ast
 import pytest
-from triton.flagmega.codegen.triton import describe_tir_package, render_tir_package
+from flagtree.flagmega.codegen.triton import describe_tir_package, render_tir_package
 
 
 @pytest.mark.parametrize("fixture", ("packed_qkv_mma_pipeline_module", "packed_qkv_mma_aligned_pipeline_module"))

@@ -7,8 +7,8 @@ import copy
 
 import pytest
 
-from triton.flagmega.codegen.triton.function_pool_abi import function_pool_aliases, plan_function_pool_abis
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.function_pool_abi import function_pool_aliases, plan_function_pool_abis
+from flagtree.flagmega.errors import CodegenError
 from python.test.flagmega.codegen.triton.pipelines.test_function_pool_alignment import bindings
 
 

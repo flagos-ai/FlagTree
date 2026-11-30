@@ -8,12 +8,12 @@ import pytest
 import torch
 import triton
 import triton.language as tl
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import CodegenError, IRVerificationError
-from triton.flagmega.runtime import load
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import CodegenError, IRVerificationError
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 @triton.jit

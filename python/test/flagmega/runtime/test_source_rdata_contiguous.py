@@ -12,9 +12,9 @@ import numpy as np
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import ArtifactError
-from triton.flagmega.runtime import source_rdata as loader
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import ArtifactError
+from flagtree.flagmega.runtime import source_rdata as loader
 
 
 def geometry(shape=(2, 3, 4), *, axis=0, source=0, src=13, dst=7):
@@ -210,7 +210,7 @@ def simulated_cuda_loader(tmp_path, monkeypatch):
                        tensor=lambda data, **kwargs: torch.tensor(data, dtype=kwargs['dtype']),
                        cuda=SimpleNamespace(device=lambda _: nullcontext(), synchronize=lambda _: None))
     monkeypatch.setitem(sys.modules, 'torch', fake)
-    monkeypatch.setitem(sys.modules, 'triton.flagmega.runtime.source_rdata_kernel',
+    monkeypatch.setitem(sys.modules, 'flagtree.flagmega.runtime.source_rdata_kernel',
                         SimpleNamespace(gather_source_bytes=object()))
 
     def unavailable(*args, **kwargs):

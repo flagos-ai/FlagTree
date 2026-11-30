@@ -3,12 +3,12 @@
 """A numerical contract must have a target implementation before selection."""
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.candidates.core import TritonCandidateContext
-from triton.flagmega.codegen.triton.candidates.routing import KdaCandidateProvider
-from triton.flagmega.errors import CodegenError
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.candidates.core import TritonCandidateContext
+from flagtree.flagmega.codegen.triton.candidates.routing import KdaCandidateProvider
+from flagtree.flagmega.errors import CodegenError
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Target
 
 
 def graph(arithmetic):

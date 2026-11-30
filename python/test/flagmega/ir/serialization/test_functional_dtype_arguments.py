@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.python_ir import _python_value_expr
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.python_ir import _python_value_expr
 
 
 @pytest.mark.parametrize("dtype", [

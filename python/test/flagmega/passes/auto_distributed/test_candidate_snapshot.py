@@ -4,13 +4,13 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed.candidates import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed.candidates import (
     DistributedCandidate,
     DistributedCandidateContext,
     DistributedCandidateProviderBase,
 )
-from triton.flagmega.passes.auto_distributed.search import _provider_candidates
+from flagtree.flagmega.passes.auto_distributed.search import _provider_candidates
 
 
 class CountingProvider(DistributedCandidateProviderBase):

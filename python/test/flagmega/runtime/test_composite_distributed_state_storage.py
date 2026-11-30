@@ -8,16 +8,16 @@ from dataclasses import replace
 from math import prod
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import RuntimeContractError
-from triton.flagmega.ir.distributed_storage import DistributedBufferStorageKind
-from triton.flagmega.ir.ops.nn._kda_state import create_kda_state
-from triton.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.runtime import load
-from triton.flagmega.runtime.module import GeneratedTirCallGraphModule, GeneratedTirCompositeModelModule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import RuntimeContractError
+from flagtree.flagmega.ir.distributed_storage import DistributedBufferStorageKind
+from flagtree.flagmega.ir.ops.nn._kda_state import create_kda_state
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule, GeneratedTirCompositeModelModule
 
 
 def distributed_state_graph(*, view_results=False):

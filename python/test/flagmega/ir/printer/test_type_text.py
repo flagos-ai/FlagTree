@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.printer import il_source
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.printer import il_source
 
 
 def _identity_module(value_type: fm.IRType):

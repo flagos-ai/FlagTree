@@ -3,14 +3,14 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.bufferization import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.bufferization import (
     AllocationStrategy,
     MemoryAllocationScope,
     MemorySharingScope,
     MemorySpace,
 )
-from triton.flagmega.passes.tir.bufferize import (
+from flagtree.flagmega.passes.tir.bufferize import (
     BufferizationOptions,
     plan_memory_synchronization,
 )

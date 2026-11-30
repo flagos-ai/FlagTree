@@ -5,7 +5,7 @@ import ast
 from types import SimpleNamespace
 
 import pytest
-from triton.flagmega.codegen.triton.function_pool_abi import (
+from flagtree.flagmega.codegen.triton.function_pool_abi import (
     bank_row_strides,
     function_pool_aliases,
     function_pool_actuals,
@@ -147,7 +147,7 @@ def test_dynamic_bank_row_displacement_is_added_to_a_call_record():
 def test_static_checkpoint_groups_are_not_dynamic_parameter_bank_rows():
     from types import SimpleNamespace
 
-    from triton.flagmega import ir as fm
+    from flagtree.flagmega import ir as fm
 
     schema = fm.ParameterBankSchema("rows", (fm.BankField("weight", fm.tensor_type("bfloat16",
                                                                                    (32, )), "checkpoint"), ))
@@ -175,7 +175,7 @@ def test_weaker_caller_view_and_unknown_alignment_are_not_strengthened():
 
 @pytest.mark.parametrize("alignment", [0, 3, True])
 def test_invalid_alignment_contract_is_rejected(alignment):
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.errors import CodegenError
     with pytest.raises(CodegenError, match="alignment"):
         plan_function_pool_abis(bindings(alignment))
 
@@ -196,8 +196,8 @@ def test_function_frames_keep_the_weakest_proven_call_alignment():
 def test_call_event_serializes_the_physical_frame_alignment(scope_count, expected):
     from types import SimpleNamespace
 
-    from triton.flagmega.codegen.triton.call_abi import _nested_event
-    from triton.flagmega.ir.bufferization.memory_pool import CallMemoryPoolBinding
+    from flagtree.flagmega.codegen.triton.call_abi import _nested_event
+    from flagtree.flagmega.ir.bufferization.memory_pool import CallMemoryPoolBinding
 
     plan = SimpleNamespace(physical_buffer_map={"frame": SimpleNamespace(alignment=64)})
     event = _nested_event(plan, "call", "worker", (), (), (CallMemoryPoolBinding("workspace", "frame", 192, 128), ),

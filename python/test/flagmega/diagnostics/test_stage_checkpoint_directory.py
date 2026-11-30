@@ -5,8 +5,8 @@ import json
 import time
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.diagnostics import DiagnosticSession, DumpFlags
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.diagnostics import DiagnosticSession, DumpFlags
 
 
 def _two_function_module():

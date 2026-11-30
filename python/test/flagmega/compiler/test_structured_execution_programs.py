@@ -5,13 +5,13 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
 from python.test.flagmega.passes.auto_distributed.test_loop_yield_reshard import mixed_loop
 
 
 def _walk(statement):
-    from triton.flagmega.ir.tir.visitor import iter_tir_children
+    from flagtree.flagmega.ir.tir.visitor import iter_tir_children
     yield statement
     for child in iter_tir_children(statement):
         yield from _walk(child)
@@ -100,7 +100,7 @@ def mixed_calls_module():
     b = fm.IRBuilder(dialect='high_level', stage='imported')
     tensor = fm.tensor_type('float32', (4096, ))
     x, y = b.var('x', tensor, id='x'), b.var('y', tensor, id='y')
-    from triton.flagmega.ir.ops.core import construction_scope
+    from flagtree.flagmega.ir.ops.core import construction_scope
     with construction_scope(b):
         a = fm.F.math.add(x, y, name='a', metadata={'execution_mesh': (8, 16)})
         c = fm.F.math.add(a, y, name='c', metadata={'execution_mesh': '*'})
@@ -125,7 +125,7 @@ def test_plain_mixed_calls_share_definitions_and_preserve_call_bindings():
 
 
 def test_structured_program_types_are_public_and_reject_unknown_fields():
-    from triton.flagmega.errors import IRSchemaError
+    from flagtree.flagmega.errors import IRSchemaError
     plan = fm.ProgramExecution(
         'main', (fm.FunctionProgramExecution('main',
                                              (fm.ProgramInvocation('one'), fm.LoopInvocation('loop', 'body', 0, 3, 1))),
@@ -141,7 +141,7 @@ def test_dynamic_module_default_remains_dynamic_and_never_fuses():
     b = fm.IRBuilder(dialect='high_level', stage='imported')
     tensor = fm.tensor_type('float32', (4096, ))
     x, y = b.var('x', tensor, id='x'), b.var('y', tensor, id='y')
-    from triton.flagmega.ir.ops.core import construction_scope
+    from flagtree.flagmega.ir.ops.core import construction_scope
     with construction_scope(b):
         first = fm.F.math.add(x, y, name='first')
         second = fm.F.math.add(first, y, name='second')
@@ -168,9 +168,9 @@ def test_scoped_dynamic_program_keeps_its_own_warp_and_register_request():
 
 @pytest.mark.parametrize('corrupt', ['bounds', 'order', 'scope', 'omission'])
 def test_scoped_execution_plan_rejects_an_edit_that_disagrees_with_typed_ir(corrupt):
-    from triton.flagmega.errors import IRVerificationError
+    from flagtree.flagmega.errors import IRVerificationError
     module = Compiler().compile(mixed_loop(1, second_stop=2), stop_after='finalize-tir-package').module
-    from triton.flagmega.codegen.triton.package_plan import plain_package_value
+    from flagtree.flagmega.codegen.triton.package_plan import plain_package_value
     execution = plain_package_value(module.metadata['kernel_program_execution'])
     programs = plain_package_value(module.metadata['kernel_program_partition'])
     if corrupt == 'bounds':

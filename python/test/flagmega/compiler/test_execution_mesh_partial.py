@@ -6,13 +6,13 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.codegen.triton.tir_package import describe_tir_package
-from triton.flagmega.errors import IRSchemaError, IRVerificationError
-from triton.flagmega.ir.tir.buffer import Buffer
-from triton.flagmega.passes.functions.graph import function_nodes
-from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
+from flagtree.flagmega.errors import IRSchemaError, IRVerificationError
+from flagtree.flagmega.ir.tir.buffer import Buffer
+from flagtree.flagmega.passes.functions.graph import function_nodes
+from flagtree.flagmega.passes.tir.bufferize.planner import BufferizationOptions
 
 
 def partial_mesh_graph(dtype='float32', lanes=()):
@@ -73,7 +73,7 @@ def test_normal_partial_mesh_handoff_preserves_one_chip_backing(tmp_path, dtype,
 
 
 def test_each_consumer_owner_reads_its_coordinate_in_the_same_chip_component():
-    from triton.flagmega.codegen.triton.distributed_abi import distributed_buffer_abi
+    from flagtree.flagmega.codegen.triton.distributed_abi import distributed_buffer_abi
     module = Compiler().compile(partial_mesh_graph()).module
     view = fm.verify_buffer_plan(module).buffer_map['repartitioned']
     for chip in range(4):

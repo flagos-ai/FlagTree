@@ -6,12 +6,12 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.ir.ops.ftt.paged_attention_gated_combine import PagedAttentionGatedCombine
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.ir.ops.ftt.paged_attention_gated_combine import PagedAttentionGatedCombine
 from python.test.flagmega.passes.tir.test_attention_gate_fusion import graph
-from triton.flagmega.passes.tir.fuse_attention_gate import fuse_attention_gate
+from flagtree.flagmega.passes.tir.fuse_attention_gate import fuse_attention_gate
 
 
 @pytest.mark.parametrize("dtype", ["bfloat16", "float16", "float32"])

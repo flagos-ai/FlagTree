@@ -4,11 +4,11 @@ from pathlib import Path
 import ast
 import json
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
 from python.test.flagmega.ir.ops.nn._shared_latent_cache_fixtures import SharedModule
 
 root = Path(__file__).resolve().parent

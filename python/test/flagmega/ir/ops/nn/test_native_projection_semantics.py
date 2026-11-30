@@ -4,10 +4,10 @@
 import numpy as np
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import TorchEvaluator, DictWeightResolver
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.ops.nn.embedding import embedding
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import TorchEvaluator, DictWeightResolver
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.ops.nn.embedding import embedding
 from python.test.flagmega.data.iq4 import packed_rows
 
 
@@ -98,8 +98,8 @@ def test_native_glu_rounding_witness():
 
 @pytest.mark.parametrize('encoding', ['IQ4_XS', 'Q4_K'])
 def test_native_recurrent_projections_round_before_gates_with_nonzero_state(encoding):
-    from triton.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
-    from triton.flagmega.ir.ops.nn.gdn_recurrent_core import gated_delta_net_recurrent_core
+    from flagtree.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
+    from flagtree.flagmega.ir.ops.nn.gdn_recurrent_core import gated_delta_net_recurrent_core
     config = GatedDeltaNetStateConfig(1, 2, 4, 8, 8, 4, 256)
     left, right = create_gdn_state(config), create_gdn_state(config)
     rng = torch.Generator().manual_seed(825)
@@ -139,8 +139,8 @@ def test_native_recurrent_projections_round_before_gates_with_nonzero_state(enco
 
 def test_fp8_glu_keeps_dynamic_quantization_and_bf16_intermediate_rounding():
     from types import SimpleNamespace
-    from triton.flagmega.ir.ops.nn.matmul_glu import MatMulGlu
-    from triton.flagmega.ir.ops.math._block_scaled import dynamic_block_quant_dequant
+    from flagtree.flagmega.ir.ops.nn.matmul_glu import MatMulGlu
+    from flagtree.flagmega.ir.ops.math._block_scaled import dynamic_block_quant_dequant
     rng = torch.Generator().manual_seed(513)
     x = (torch.randn((1, 128), generator=rng) * 0.2).bfloat16()
     w = torch.randn((4, 128), generator=rng).to(torch.float8_e4m3fn)
@@ -161,13 +161,13 @@ def test_fp8_glu_keeps_dynamic_quantization_and_bf16_intermediate_rounding():
                          [{'gate_weight_encoding': 'IQ4_XS', 'up_weight_encoding': 'Q4_K'},
                           {'gate_weight_encoding': 'IQ4_XS', 'up_weight_encoding': 'IQ4_XS', 'gate_clamp_max': 1.}])
 def test_native_glu_unsupported_mixed_storage_or_clamp_rejected(attrs):
-    from triton.flagmega.ir.ops.nn.matmul_glu import MatMulGlu
+    from flagtree.flagmega.ir.ops.nn.matmul_glu import MatMulGlu
     with pytest.raises(IRSchemaError):
         MatMulGlu.normalize_attrs(dict(activation='silu', weight_block_n=128, weight_block_k=128, **attrs))
 
 
 def test_packed_fp8_storage_cannot_claim_native_byte_encoding():
-    from triton.flagmega.ir.ops.math.packed_block_scaled_matmul import PackedBlockScaledMatMul
+    from flagtree.flagmega.ir.ops.math.packed_block_scaled_matmul import PackedBlockScaledMatMul
     with pytest.raises(IRSchemaError, match='vector-FP8.*native GGUF'):
         PackedBlockScaledMatMul.normalize_attrs(
             dict(weight_block_n=128, weight_block_k=128, k_pack=2, k_vector=16, weight_encoding='IQ4_XS'))
@@ -175,10 +175,10 @@ def test_packed_fp8_storage_cannot_claim_native_byte_encoding():
 
 @pytest.mark.parametrize('encoding', ['IQ4_XS', 'Q4_K'])
 def test_coarse_native_gdn_projects_qkv_z_and_output_from_native_bytes(encoding):
-    from triton.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
-    from triton.flagmega.ir.ops.nn.gated_delta_net import gated_delta_net
-    from triton.flagmega.ir.ops.nn.gdn_convolution import gated_delta_net_convolution
-    from triton.flagmega.ir.ops.nn.gdn_recurrent_core import gated_delta_net_recurrent_core
+    from flagtree.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
+    from flagtree.flagmega.ir.ops.nn.gated_delta_net import gated_delta_net
+    from flagtree.flagmega.ir.ops.nn.gdn_convolution import gated_delta_net_convolution
+    from flagtree.flagmega.ir.ops.nn.gdn_recurrent_core import gated_delta_net_recurrent_core
     config = GatedDeltaNetStateConfig(1, 2, 4, 8, 64, 4, 256)
     left, right = create_gdn_state(config), create_gdn_state(config)
     rng = torch.Generator().manual_seed(418)

@@ -3,7 +3,7 @@
 
 import threading
 
-from triton.flagmega.artifacts import rdata
+from flagtree.flagmega.artifacts import rdata
 from python.test.flagmega.artifacts.rdata_hashes.helpers import HashProbe, MemoryImage, REAL_SHA256, expected_ranges
 
 

@@ -5,11 +5,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.fusion import Fusion
-from triton.flagmega.ir.ops.core import get_definition
-from triton.flagmega.passes.vector_cast_distribution import commute_vectorized_widening_before_broadcast as commute
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.fusion import Fusion
+from flagtree.flagmega.ir.ops.core import get_definition
+from flagtree.flagmega.passes.vector_cast_distribution import commute_vectorized_widening_before_broadcast as commute
 
 
 def fixture(*, input_dtype='bfloat16', output_dtype='float32', output_lanes=(4, )):

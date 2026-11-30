@@ -3,7 +3,7 @@
 
 import pytest
 
-from triton.flagmega import cli
+from flagtree.flagmega import cli
 
 
 @pytest.mark.parametrize("command", ["compile", "resume", "replay", "stage"])

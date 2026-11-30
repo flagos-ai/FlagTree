@@ -7,9 +7,9 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.functions import function_nodes
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.functions import function_nodes
 
 
 def module(*, same=True, calls=2, export_source=False):
@@ -37,7 +37,7 @@ def module(*, same=True, calls=2, export_source=False):
 def transform(value):
     # Access through the public namespace so fail-before is a missing pass,
     # without preventing collection of the neighboring regression cases.
-    from triton.flagmega import passes
+    from flagtree.flagmega import passes
     return passes.functions.hoist_call_invariant_expressions(value)
 
 
@@ -77,7 +77,7 @@ def test_effectful_expression_is_not_moved():
 
 
 def test_invariance_never_treats_pointer_or_reference_payload_as_immutable_data():
-    from triton.flagmega.passes.functions.hoist_call_invariants import _immutable
+    from flagtree.flagmega.passes.functions.hoist_call_invariants import _immutable
     reference = fm.RefType("state")
     pointer = fm.tensor_type(fm.PointerType(fm.DType.FLOAT32), (8, ))
     assert not _immutable(reference)

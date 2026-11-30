@@ -4,10 +4,10 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.rules import DataflowRewriter
-from triton.flagmega.rules.ftt.vectorize.propagation import propagation_rules
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.rules import DataflowRewriter
+from flagtree.flagmega.rules.ftt.vectorize.propagation import propagation_rules
 
 
 def graph(start, end, step=1, lanes=(2, 4), old_lanes=(), unpack=False, split=False):

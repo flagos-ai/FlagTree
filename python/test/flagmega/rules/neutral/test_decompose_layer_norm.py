@@ -3,10 +3,10 @@
 
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.rewriter import DataflowPass
-from triton.flagmega.rules.neutral import decompose_layer_norm_rule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.rewriter import DataflowPass
+from flagtree.flagmega.rules.neutral import decompose_layer_norm_rule
 
 
 class _Module(fm.Module):

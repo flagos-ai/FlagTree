@@ -5,9 +5,9 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.bufferization import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.bufferization import (
     BUFFER_PLAN_SCHEMA,
     LEGACY_BUFFER_PLAN_SCHEMA,
     BufferPlan,
@@ -16,7 +16,7 @@ from triton.flagmega.ir.bufferization import (
     FunctionBufferPlan,
     FunctionMemoryPool,
 )
-from triton.flagmega.passes.tir.bufferize import BufferizationOptions
+from flagtree.flagmega.passes.tir.bufferize import BufferizationOptions
 
 
 def test_function_and_call_memory_pools_round_trip_without_workspace_projection():

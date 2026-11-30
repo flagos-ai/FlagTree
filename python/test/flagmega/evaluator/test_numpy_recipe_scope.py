@@ -5,15 +5,15 @@ import numpy as np
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator.numpy_backend import iter_numpy_materialized_constant_assets
-from triton.flagmega.evaluator.torch_backend import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator.numpy_backend import iter_numpy_materialized_constant_assets
+from flagtree.flagmega.evaluator.torch_backend import (
     CheckpointWeightResolver,
     iter_materialized_constant_assets,
     materialize_constant_assets,
 )
-from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
-from triton.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
+from flagtree.flagmega.passes.constants import freeze_constant_islands
 
 
 class CountedNodes(tuple):

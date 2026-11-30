@@ -5,16 +5,16 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.implementation import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.implementation import (
     TritonImplementation,
     TritonImplementationModel,
 )
-from triton.flagmega.codegen.triton.microkernels import (
+from flagtree.flagmega.codegen.triton.microkernels import (
     AttentionPrimitiveMicroKernelProvider,
     TIRMicroKernelContext,
 )
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.errors import CodegenError
 
 from .helpers import semantic_packed_qkv_module
 

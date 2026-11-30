@@ -4,10 +4,10 @@
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.functions.function_boundary_layout import propagate_function_boundary_layouts
-from triton.flagmega.passes.functions.graph import function_nodes
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.functions.function_boundary_layout import propagate_function_boundary_layouts
+from flagtree.flagmega.passes.functions.graph import function_nodes
 from python.test.flagmega.devices import requires_nvidia_sm90
 
 
@@ -65,7 +65,7 @@ def test_different_nonfinal_axis_packets_are_not_byte_views():
 
 
 def test_repeated_logical_views_use_one_physical_result_binding():
-    from triton.flagmega.compiler import Compiler
+    from flagtree.flagmega.compiler import Compiler
 
     class Repeated(fm.Module):
 
@@ -85,8 +85,8 @@ def test_repeated_logical_views_use_one_physical_result_binding():
 def test_conflicting_physical_result_bindings_are_rejected():
     from types import SimpleNamespace
 
-    from triton.flagmega.errors import IRVerificationError
-    from triton.flagmega.passes.tir.materialize_execution_functions import _nested_call
+    from flagtree.flagmega.errors import IRVerificationError
+    from flagtree.flagmega.passes.tir.materialize_execution_functions import _nested_call
 
     record = SimpleNamespace(arguments=(), results=(("result", "first"), ("result", "second")))
     with pytest.raises(IRVerificationError, match="binds physical result.*different caller buffers"):
@@ -96,9 +96,9 @@ def test_conflicting_physical_result_bindings_are_rejected():
 @requires_nvidia_sm90
 @pytest.mark.gpu
 def test_compatible_input_views_execute_through_reusable_device_calls(tmp_path):
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.runtime import load
 
     source = module(raw_output=True, compute=True)
     inputs = {f"x{i}": torch.arange(256, dtype=torch.float32).reshape(16, 16) * 0.25 + i * 257 for i in range(2)}

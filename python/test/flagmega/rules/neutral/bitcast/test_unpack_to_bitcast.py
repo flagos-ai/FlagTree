@@ -3,10 +3,10 @@
 
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.rules import DataflowRewriter
-from triton.flagmega.rules.neutral.unpack_to_bitcast import unpack_to_bitcast_rule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.rules import DataflowRewriter
+from flagtree.flagmega.rules.neutral.unpack_to_bitcast import unpack_to_bitcast_rule
 
 
 class _UnpackLastAxis(fm.Module):

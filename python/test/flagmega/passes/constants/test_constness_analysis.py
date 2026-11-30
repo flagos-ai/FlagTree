@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes import ConstnessAnalysis
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes import ConstnessAnalysis
 
 
 def _mixed_module():

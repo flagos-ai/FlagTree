@@ -11,11 +11,11 @@ from types import SimpleNamespace
 
 import pytest
 import triton.language as tl
-from triton.flagmega.errors import ArtifactError, RuntimeContractError
+from flagtree.flagmega.errors import ArtifactError, RuntimeContractError
 
 
 def test_public_loader_has_explicit_frozen_native_keyword():
-    from triton.flagmega.runtime.loader import load
+    from flagtree.flagmega.runtime.loader import load
     assert 'frozen_native' in inspect.signature(load).parameters
 
 
@@ -41,7 +41,7 @@ class Pointer:
 
 @pytest.fixture
 def fixture(tmp_path, monkeypatch):
-    from triton.flagmega.runtime import frozen_native as frozen
+    from flagtree.flagmega.runtime import frozen_native as frozen
     from triton.compiler.compiler import ASTSource
     root = tmp_path
     source = root / 'entry.py'
@@ -98,7 +98,7 @@ def fixture(tmp_path, monkeypatch):
 
 
 def _bundle(data):
-    from triton.flagmega.runtime.frozen_native import FrozenNativeSpecializations
+    from flagtree.flagmega.runtime.frozen_native import FrozenNativeSpecializations
     return FrozenNativeSpecializations.from_data(data)
 
 
@@ -194,7 +194,7 @@ def test_raw_metadata_target_numeric_aliases_reject(fixture, value):
 
 
 def test_loaded_runtime_path_or_mapping_mismatch_rejects(fixture, monkeypatch):
-    from triton.flagmega.runtime import frozen_native as frozen
+    from flagtree.flagmega.runtime import frozen_native as frozen
     monkeypatch.setattr(frozen, '_runtime_library_path', lambda: Path('/different/runtime.so'))
     with pytest.raises(ArtifactError, match='loaded extension'):
         _bound(fixture)
@@ -206,7 +206,7 @@ def test_loaded_runtime_path_or_mapping_mismatch_rejects(fixture, monkeypatch):
 
 
 def test_prepare_uses_existing_resource_and_static_alignment_checks(fixture):
-    from triton.flagmega.runtime.prepared import ResourceContract, PreparedKernel
+    from flagtree.flagmega.runtime.prepared import ResourceContract, PreparedKernel
     bound = _bound(fixture)
     compiled = _resource_carrier(bound)
     result = bound.prepare(fixture[3], (Pointer(), Pointer()), (0, ), grid=(1, 1, 1), contract=ResourceContract(4, 1),
@@ -221,7 +221,7 @@ def test_prepare_uses_existing_resource_and_static_alignment_checks(fixture):
 
 @pytest.mark.parametrize('argument', [Pointer(260), SimpleNamespace(dtype=tl.float32, data_ptr=lambda: 256)])
 def test_projected_live_specialization_mismatch_rejects_before_resource_loading(fixture, argument):
-    from triton.flagmega.runtime.prepared import ResourceContract
+    from flagtree.flagmega.runtime.prepared import ResourceContract
     bound = _bound(fixture)
     with pytest.raises(ArtifactError, match='projected live'):
         bound.prepare(fixture[3], (argument, Pointer()), (0, ), grid=(1, 1, 1), contract=ResourceContract(4, 1))
@@ -229,8 +229,8 @@ def test_projected_live_specialization_mismatch_rejects_before_resource_loading(
 
 
 def _public_fixture(fixture, monkeypatch):
-    from triton.flagmega.runtime import loader, module as runtime
-    from triton.flagmega.runtime.prepared import ResourceContract
+    from flagtree.flagmega.runtime import loader, module as runtime
+    from flagtree.flagmega.runtime.prepared import ResourceContract
     root, manifest, data, kernel = fixture
     model = runtime.GeneratedTirCallGraphModule.__new__(runtime.GeneratedTirCallGraphModule)
     model.artifact, model.manifest, model.codegen = root, manifest, manifest['codegen']
@@ -257,7 +257,7 @@ def _public_fixture(fixture, monkeypatch):
 
 
 def test_public_runtime_load_and_program_projection_use_frozen_route(fixture, monkeypatch):
-    from triton.flagmega.runtime import module as runtime
+    from flagtree.flagmega.runtime import module as runtime
     root, manifest, data, kernel = fixture
     loader, model = _public_fixture(fixture, monkeypatch)
     monkeypatch.setattr(runtime, 'prepare_jit_kernel', lambda *args, **kwargs: pytest.fail('selected path called JIT'))
@@ -283,7 +283,7 @@ def test_default_public_route_retains_normal_jit_preparation(fixture, monkeypatc
 
 @pytest.mark.parametrize('change', ['cpp', 'sequence', 'schema'])
 def test_unsupported_package_or_program_sequence_rejects_before_factory(fixture, monkeypatch, change):
-    from triton.flagmega.runtime import loader
+    from flagtree.flagmega.runtime import loader
     root, manifest, data, kernel = fixture
     if change == 'cpp': manifest['codegen']['kind'] = 'tir_call_graph_cpp/v1'
     if change == 'sequence': manifest['codegen']['kernels'] = [dict(symbol='entry')]
@@ -319,7 +319,7 @@ def test_changed_runtime_identity_rejected_after_binding(fixture):
 
 
 def test_frozen_options_do_not_silently_change_the_selected_binary(fixture):
-    from triton.flagmega.runtime.prepared import ResourceContract
+    from flagtree.flagmega.runtime.prepared import ResourceContract
     bound = _bound(fixture)
     with pytest.raises(ArtifactError, match='external library'):
         bound.prepare(fixture[3], (Pointer(), Pointer()), (0, ), grid=(1, 1, 1), contract=ResourceContract(4, 1),
@@ -353,8 +353,8 @@ def test_native_entry_scratch_parameter_abi_is_verified(fixture):
 
 
 def test_serving_consumes_selector_before_backend_constructor(monkeypatch):
-    import triton.flagmega.runtime as runtime
-    from triton.flagmega.serving.backend import ArtifactBackend
+    import flagtree.flagmega.runtime as runtime
+    from flagtree.flagmega.serving.backend import ArtifactBackend
     events = []
     model = SimpleNamespace(close=lambda: events.append('close'))
 
@@ -377,7 +377,7 @@ def test_serving_consumes_selector_before_backend_constructor(monkeypatch):
 
 
 def test_public_loader_rejects_untyped_selector_before_artifact_or_device(monkeypatch):
-    from triton.flagmega.runtime import loader
+    from flagtree.flagmega.runtime import loader
     monkeypatch.setattr(loader, 'load_artifact', lambda *args, **kwargs: pytest.fail('artifact decoded'))
     with pytest.raises(ArtifactError, match='typed FrozenNative'):
         loader.load('/missing/artifact', device='cuda:0', frozen_native={})

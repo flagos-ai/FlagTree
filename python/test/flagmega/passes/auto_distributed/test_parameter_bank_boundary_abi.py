@@ -4,8 +4,8 @@
 
 import pytest
 
-from triton.flagmega.ir import Placement, RefType, TupleType, tensor_type
-from triton.flagmega.ir.distributed_inference import broadcast_ir_type
+from flagtree.flagmega.ir import Placement, RefType, TupleType, tensor_type
+from flagtree.flagmega.ir.distributed_inference import broadcast_ir_type
 
 
 def _bank_ref():

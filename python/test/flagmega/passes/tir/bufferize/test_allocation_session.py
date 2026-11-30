@@ -5,9 +5,9 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega.ir.bufferization import AllocationStrategy, MemorySpace
-from triton.flagmega.passes.tir.bufferize import BufferLifetime, BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.allocation_session import AllocationSession
+from flagtree.flagmega.ir.bufferization import AllocationStrategy, MemorySpace
+from flagtree.flagmega.passes.tir.bufferize import BufferLifetime, BufferizationOptions
+from flagtree.flagmega.passes.tir.bufferize.allocation_session import AllocationSession
 
 
 @pytest.mark.parametrize("level", ["fast", "optimized"])

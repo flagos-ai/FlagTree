@@ -8,9 +8,9 @@ import time
 
 import pytest
 
-from triton.flagmega.artifacts import pack_rdata
-from triton.flagmega.artifacts import rdata
-from triton.flagmega.errors import ArtifactError
+from flagtree.flagmega.artifacts import pack_rdata
+from flagtree.flagmega.artifacts import rdata
+from flagtree.flagmega.errors import ArtifactError
 from .test_source_backed_rdata import _fixture
 
 
@@ -44,7 +44,7 @@ def _cache(tmp_path, monkeypatch):
 
 
 def test_verified_remount_reuses_cache_without_materializing_payload(tmp_path, monkeypatch):
-    from triton.flagmega.artifacts import rebind_rdata_cache_entry
+    from flagtree.flagmega.artifacts import rebind_rdata_cache_entry
     module, checkpoint, cache, old_key, historical = _cache(tmp_path, monkeypatch)
     old = cache / old_key
     identity = old.joinpath('rdata.bin').stat()
@@ -73,7 +73,7 @@ def test_verified_remount_reuses_cache_without_materializing_payload(tmp_path, m
     'unknown_snapshot_version'
 ])
 def test_cache_rebind_rejects_missing_or_changed_proof(tmp_path, monkeypatch, trigger):
-    from triton.flagmega.artifacts import rebind_rdata_cache_entry
+    from flagtree.flagmega.artifacts import rebind_rdata_cache_entry
     module, checkpoint, cache, old_key, historical = _cache(tmp_path, monkeypatch)
     if trigger == 'unverified':
         checkpoint._source_digests.clear()

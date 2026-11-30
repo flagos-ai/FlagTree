@@ -15,10 +15,10 @@ promotion, otherwise the module type-checks and only fails in codegen when
 ``emit_remote_storage_pointer`` looks for the peer base.
 """
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.auto_distributed import (
     PyFttDistributedReshardRealizationPolicy, )
-from triton.flagmega.passes.functions import (
+from flagtree.flagmega.passes.functions import (
     propagate_post_auto_distributed_function_boundary_layouts, )
 
 # ``cbb``: axis 0 spans chips, axes 1 and 2 are block axes inside one chip.

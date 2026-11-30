@@ -3,8 +3,8 @@
 
 import pytest
 
-from triton.flagmega.errors import RuntimeContractError
-from triton.flagmega.runtime.scalar import validate_scalar_argument
+from flagtree.flagmega.errors import RuntimeContractError
+from flagtree.flagmega.runtime.scalar import validate_scalar_argument
 
 
 @pytest.mark.parametrize("dtype,value", [

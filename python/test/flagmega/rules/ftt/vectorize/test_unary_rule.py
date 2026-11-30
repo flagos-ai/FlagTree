@@ -4,9 +4,9 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.rules.ftt.vectorize import VectorizeUnary
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.rules.ftt.vectorize import VectorizeUnary
 
 
 @pytest.mark.parametrize("dtype,lane", [("bfloat16", 8), ("float32", 4)])

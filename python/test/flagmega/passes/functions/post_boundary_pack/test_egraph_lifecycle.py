@@ -3,13 +3,13 @@
 
 import json
 
-from triton.flagmega import ir as fm
-from triton.flagmega.diagnostics import DumpFlags, DumpManager, DumpScope
-from triton.flagmega.passes.functions import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.diagnostics import DumpFlags, DumpManager, DumpScope
+from flagtree.flagmega.passes.functions import (
     post_function_boundary_pack_propagation,
     propagate_function_boundary_layouts,
 )
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 class _DumpModule(fm.Module):

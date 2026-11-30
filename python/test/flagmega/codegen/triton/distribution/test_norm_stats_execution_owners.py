@@ -9,15 +9,15 @@ from math import prod
 
 import pytest
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import (
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import (
     _canonical_writer_active,
     _exclusive_participation_active,
     _norm_stats_call,
     prepare_kernel_calls,
 )
-from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
-from triton.flagmega.codegen.triton.tir_package import _kernel_source_event, _mesh_context
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
+from flagtree.flagmega.codegen.triton.tir_package import _kernel_source_event, _mesh_context
+from flagtree.flagmega.errors import CodegenError
 
 
 def _abi(shape, hierarchy, levels, lanes=1):

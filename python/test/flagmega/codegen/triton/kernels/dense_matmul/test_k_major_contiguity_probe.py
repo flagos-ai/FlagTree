@@ -4,7 +4,7 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import _k_major_n8_k16_k_contiguity
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import _k_major_n8_k16_k_contiguity
 
 _TYPED = {"scalar_lane_shape": (8, 2, 8), "coordinate_space": "canonical_global"}
 _SCALAR = {

@@ -12,8 +12,8 @@ from itertools import product
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.local_shard import local_shard_descriptor
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.local_shard import local_shard_descriptor
 
 
 def _elements(axis):

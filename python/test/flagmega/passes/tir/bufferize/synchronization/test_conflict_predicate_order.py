@@ -14,10 +14,10 @@ from itertools import product
 
 import pytest
 
-from triton.flagmega.ir.bufferization import MemorySharingScope
-from triton.flagmega.ir.distributed_storage import DistributedBufferStorageKind
-from triton.flagmega.ir.memory_effect import MemoryAccessMode, MemoryEffect
-from triton.flagmega.passes.tir.bufferize.synchronization import (
+from flagtree.flagmega.ir.bufferization import MemorySharingScope
+from flagtree.flagmega.ir.distributed_storage import DistributedBufferStorageKind
+from flagtree.flagmega.ir.memory_effect import MemoryAccessMode, MemoryEffect
+from flagtree.flagmega.passes.tir.bufferize.synchronization import (
     _Access,
     _conflicts,
     _partitions_may_alias,

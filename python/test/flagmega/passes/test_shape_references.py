@@ -4,14 +4,14 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator, PagedAttentionStateConfig, create_paged_attention_state
-from triton.flagmega.ir.fusion import Fusion
-from triton.flagmega.ir.ops.core import get_definition
-from triton.flagmega.codegen.triton.fusion import fusion_rules
-from triton.flagmega.passes.rewriter import DataflowPass
-from triton.flagmega.passes.shape_references import rebind_shape_only_view_users as rebind
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator, PagedAttentionStateConfig, create_paged_attention_state
+from flagtree.flagmega.ir.fusion import Fusion
+from flagtree.flagmega.ir.ops.core import get_definition
+from flagtree.flagmega.codegen.triton.fusion import fusion_rules
+from flagtree.flagmega.passes.rewriter import DataflowPass
+from flagtree.flagmega.passes.shape_references import rebind_shape_only_view_users as rebind
 
 
 def fixture(*, shared_value=False, exported=False):

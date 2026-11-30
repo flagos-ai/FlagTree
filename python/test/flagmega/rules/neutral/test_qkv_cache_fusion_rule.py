@@ -5,9 +5,9 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.rules import DataflowRewriter
-from triton.flagmega.rules.neutral.form_qkv_rope_with_cache import form_qkv_rope_with_cache_rule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.rules import DataflowRewriter
+from flagtree.flagmega.rules.neutral.form_qkv_rope_with_cache import form_qkv_rope_with_cache_rule
 from python.test.flagmega.passes.target_independent.test_form_qkv_rope_with_cache import QKVRoPERegion
 
 

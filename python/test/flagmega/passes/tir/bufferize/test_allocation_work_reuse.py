@@ -4,8 +4,8 @@
 
 from ortools.sat.python import cp_model
 
-from triton.flagmega.ir.bufferization import AllocationStrategy, MemorySpace
-from triton.flagmega.passes.tir.bufferize import BufferLifetime, SATBufferAllocator
+from flagtree.flagmega.ir.bufferization import AllocationStrategy, MemorySpace
+from flagtree.flagmega.passes.tir.bufferize import BufferLifetime, SATBufferAllocator
 
 
 def test_sat_without_preferences_solves_only_memory_high_water(monkeypatch):

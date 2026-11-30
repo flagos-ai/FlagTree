@@ -3,9 +3,9 @@
 """Bank indexing must select storage rather than silently read row zero."""
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import CodegenError, IRVerificationError
-from triton.flagmega.passes.tir.bufferize import plan_buffers
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import CodegenError, IRVerificationError
+from flagtree.flagmega.passes.tir.bufferize import plan_buffers
 
 
 def bank_read(index):

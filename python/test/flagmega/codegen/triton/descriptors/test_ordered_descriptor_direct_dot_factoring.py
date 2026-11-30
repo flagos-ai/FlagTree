@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
 """Factor only the nonnegative BF16 packed-owner coordinates."""
-from triton.flagmega.codegen.triton import describe_tir_package, render_tir_package
+from flagtree.flagmega.codegen.triton import describe_tir_package, render_tir_package
 
 
 def test_factored_coordinates_preserve_every_slot_element():

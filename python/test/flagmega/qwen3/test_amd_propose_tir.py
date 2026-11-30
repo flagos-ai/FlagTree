@@ -8,9 +8,9 @@ supported candidate -- the bf16 catalog has no gfx1100 coverage hole."""
 
 import pytest
 
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.importer import import_qwen3_model
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.importer import import_qwen3_model
 
 from .helpers import full_checkpoint
 

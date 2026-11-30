@@ -3,11 +3,11 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.nn.delta_rule_coefficients import delta_rule_coefficients
-from triton.flagmega.ir.ops.nn.delta_rule_block_update import delta_rule_block_update
-from triton.flagmega.ir.ops.tensors.pack import pack_physical
-from triton.flagmega.ir.ops.tensors.unpack import unpack_physical
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.nn.delta_rule_coefficients import delta_rule_coefficients
+from flagtree.flagmega.ir.ops.nn.delta_rule_block_update import delta_rule_block_update
+from flagtree.flagmega.ir.ops.tensors.pack import pack_physical
+from flagtree.flagmega.ir.ops.tensors.unpack import unpack_physical
 from python.test.flagmega.codegen.triton.kernels.delta_rule_block_update.helpers import execute_block_update
 
 

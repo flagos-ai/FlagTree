@@ -5,18 +5,18 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.ops.nn._paged_attention_state import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import (
     PagedAttentionStateConfig, )
-from triton.flagmega.passes.auto_distributed import (
+from flagtree.flagmega.passes.auto_distributed import (
     DistributedCandidateContext,
     DistributedCandidateProviderRegistry,
     build_search_graph,
 )
-from triton.flagmega.passes.auto_distributed.qkv_rope_with_cache_provider import (
+from flagtree.flagmega.passes.auto_distributed.qkv_rope_with_cache_provider import (
     QKVRoPEWithCacheCandidateProvider, )
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 PLACEMENT = fm.Placement((8, 16), "yx", "bb")
 

@@ -1,13 +1,13 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega.ir.bufferization import (
+from flagtree.flagmega.ir.bufferization import (
     AllocationPolicy,
     AllocationStrategy,
     MemorySharingScope,
 )
-from triton.flagmega.targets import Sm90Capability
-from triton.flagmega.targets.nvidia import sm90_bufferization_options
+from flagtree.flagmega.targets import Sm90Capability
+from flagtree.flagmega.targets.nvidia import sm90_bufferization_options
 
 
 def test_sm90_memory_spaces_derive_shared_capacity_from_machine():

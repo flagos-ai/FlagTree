@@ -12,10 +12,10 @@ import pytest
 
 def _worker(artifact):
     import torch
-    from triton.flagmega import ir as fm
-    from triton.flagmega.artifacts import load_artifact
-    from triton.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.artifacts import load_artifact
+    from flagtree.flagmega.evaluator import PagedAttentionStateConfig, create_paged_attention_state
+    from flagtree.flagmega.runtime import load
 
     from python.test.flagmega.ir.ops.nn.test_update_paged_attention_kv_cache_pair import physical_input, state_arguments
 
@@ -62,10 +62,10 @@ def test_pair_publication_preserves_each_chip_cache_replica(tmp_path, levels):
     torch = pytest.importorskip('torch')
     if torch.cuda.device_count() < 2 or any(torch.cuda.get_device_capability(i) != (9, 0) for i in range(2)):
         pytest.skip('Two SM90 CUDA devices required')
-    from triton.flagmega import ir as fm
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.evaluator import PagedAttentionStateConfig
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.evaluator import PagedAttentionStateConfig
 
     from python.test.flagmega.ir.ops.nn.test_update_paged_attention_kv_cache_pair import PairModule
 

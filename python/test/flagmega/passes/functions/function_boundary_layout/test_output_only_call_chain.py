@@ -5,9 +5,9 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.functions.function_boundary_layout import propagate_function_boundary_layouts
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.functions.function_boundary_layout import propagate_function_boundary_layouts
 
 
 @pytest.mark.parametrize("tuple_result", [False, True])

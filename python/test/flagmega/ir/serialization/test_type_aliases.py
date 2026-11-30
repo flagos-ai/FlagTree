@@ -8,8 +8,8 @@ from weakref import ref
 
 import pytest
 
-import triton.flagmega.ir.python_ir as python_ir
-from triton.flagmega import ir as fm
+import flagtree.flagmega.ir.python_ir as python_ir
+from flagtree.flagmega import ir as fm
 
 
 def _module_with_repeated_distributed_type():

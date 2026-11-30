@@ -3,10 +3,10 @@
 
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator, materialize_constant_assets
-from triton.flagmega.passes.constants import freeze_constant_islands
-from triton.flagmega.passes.functions import lift_constant_parameter_expressions as lift
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator, materialize_constant_assets
+from flagtree.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega.passes.functions import lift_constant_parameter_expressions as lift
 
 
 def test_tuple_of_two_different_weights_is_one_typed_parameter_and_materializes(tmp_path):

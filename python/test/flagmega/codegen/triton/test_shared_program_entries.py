@@ -6,9 +6,9 @@ import pytest
 from copy import deepcopy
 import math
 
-from triton.flagmega.codegen.triton import render_triton_package
-from triton.flagmega.errors import ArtifactError
-from triton.flagmega.runtime.kernel_programs import verified_kernel_programs
+from flagtree.flagmega.codegen.triton import render_triton_package
+from flagtree.flagmega.errors import ArtifactError
+from flagtree.flagmega.runtime.kernel_programs import verified_kernel_programs
 from python.test.flagmega.codegen.triton.test_function_programs import compile_repeated_stages
 from python.test.flagmega.codegen.triton.test_kernel_programs import import_source
 
@@ -41,7 +41,7 @@ def test_shared_entry_rejects_forged_manifest_and_source_binding(tmp_path, chang
     forged = deepcopy(package)
     spec = forged["kernels"][-1] if change == "record" else forged["kernels"][6]
     if change == "record":
-        from triton.flagmega.codegen.triton.function_pool_abi import CALL_RECORD
+        from flagtree.flagmega.codegen.triton.function_pool_abi import CALL_RECORD
 
         binding = spec["argument_bindings"][kernels[-1].arg_names.index(CALL_RECORD)]
         assert binding["kind"] == "immediate" and binding["dtype"] == "int64"
@@ -63,7 +63,7 @@ def test_shared_entry_rejects_forged_manifest_and_source_binding(tmp_path, chang
 
 def test_pointer_projection_is_a_byte_addressed_no_copy_view():
     torch = pytest.importorskip("torch")
-    from triton.flagmega.runtime.program_arguments import project_arguments
+    from flagtree.flagmega.runtime.program_arguments import project_arguments
 
     root = torch.arange(32, dtype=torch.int32)
     binding = dict(kind="pointer", source=0, dtype="int32", byte_offset=12, scope_stride_bytes=64)
@@ -76,7 +76,7 @@ def test_pointer_projection_is_a_byte_addressed_no_copy_view():
 
 @pytest.mark.parametrize("value,dtype", [(True, "bool"), (-0., "float64")])
 def test_identity_scalar_projection_preserves_boolean_and_signed_zero(value, dtype):
-    from triton.flagmega.runtime.program_arguments import project_arguments
+    from flagtree.flagmega.runtime.program_arguments import project_arguments
 
     (actual, ) = project_arguments((dict(kind="scalar_argument", source=0, dtype=dtype, add=0), ), (value, ))
     assert type(actual) is type(value)
@@ -105,8 +105,8 @@ def test_shared_descriptor_entry_preserves_each_call_resource(tmp_path):
 
 
 def test_entry_identity_preserves_the_position_of_device_fences():
-    from triton.flagmega.codegen.triton.function_programs import project_function_programs
-    from triton.flagmega.codegen.triton.tir_package import describe_tir_package
+    from flagtree.flagmega.codegen.triton.function_programs import project_function_programs
+    from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package
 
     module = compile_repeated_stages(packed=True)
     descriptor = describe_tir_package(module)
@@ -127,8 +127,8 @@ def test_device_shared_pool_records_select_distinct_weights_and_rebind_inputs(tm
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.runtime import load
     from python.test.flagmega.codegen.triton.pipelines.conftest import _compile_pipeline_module
     from python.test.flagmega.codegen.triton.pipelines.test_pipeline_runtime import _checkpoint
 

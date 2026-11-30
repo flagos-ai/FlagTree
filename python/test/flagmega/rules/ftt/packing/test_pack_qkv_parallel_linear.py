@@ -3,10 +3,10 @@
 
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.rules.ftt.packing import FttPackingPolicy
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.rules.ftt.packing import FttPackingPolicy
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 class QKVModule(fm.Module):

@@ -3,14 +3,14 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.ir.ops.nn.delta_rule_block_update import delta_rule_block_update
-from triton.flagmega.ir.ops.tensors.pack import pack_physical
-from triton.flagmega.ir.ops.tensors.unpack import unpack_physical
-from triton.flagmega.runtime import load
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.errors import IRVerificationError
+from flagtree.flagmega.ir.ops.nn.delta_rule_block_update import delta_rule_block_update
+from flagtree.flagmega.ir.ops.tensors.pack import pack_physical
+from flagtree.flagmega.ir.ops.tensors.unpack import unpack_physical
+from flagtree.flagmega.runtime import load
 
 
 def _reusable_state_graph(head_axes, private_result=False):

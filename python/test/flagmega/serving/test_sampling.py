@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 import pytest
 
-from triton.flagmega.serving.sampling import SamplingConfig, sample_logits
+from flagtree.flagmega.serving.sampling import SamplingConfig, sample_logits
 
 
 @pytest.mark.parametrize(

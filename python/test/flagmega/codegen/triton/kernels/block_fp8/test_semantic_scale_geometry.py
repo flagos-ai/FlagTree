@@ -1,9 +1,9 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.call_abi import describe_local_buffer_abi
-from triton.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.call_abi import describe_local_buffer_abi
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import prepare_kernel_calls
 
 
 def _descriptor(name, dtype, shape):
@@ -69,7 +69,7 @@ def test_block_fp8_scale_geometry_comes_from_semantic_weight_format():
 
 
 def test_block_fp8_catalog_does_not_own_weight_format_geometry():
-    from triton.flagmega.targets.portable_triton_implementations import (
+    from flagtree.flagmega.targets.portable_triton_implementations import (
         portable_triton_implementation_model, )
 
     model = portable_triton_implementation_model()

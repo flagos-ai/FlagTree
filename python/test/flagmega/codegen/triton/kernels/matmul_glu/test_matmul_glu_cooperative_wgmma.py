@@ -7,12 +7,12 @@ from dataclasses import replace
 from math import ceil, prod
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.targets.nvidia.matmul_glu import matmul_glu_cooperative_implementations
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.targets.nvidia.matmul_glu import matmul_glu_cooperative_implementations
 
 IDENTITY = "tir.matmul_glu.cooperative_wgmma"
 
@@ -191,8 +191,8 @@ def test_glu_complete_stage_bitwise(tmp_path, n, k, warps, distributed, limits):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule
 
     placement = fm.Placement((8, 16), "yx", "bb") if distributed else None
     graph = glu_graph(n=n, k=k, placement=placement, readonly=True, limits=limits)
@@ -248,7 +248,7 @@ def test_glu_complete_stage_bitwise(tmp_path, n, k, warps, distributed, limits):
 
 @pytest.fixture(scope="module", params=(("cbb", True), ("bcb", True), ("cbb", False)))
 def glu_raw(request):
-    from triton.flagmega.codegen.triton.call_abi import describe_kernel_call_abis
+    from flagtree.flagmega.codegen.triton.call_abi import describe_kernel_call_abis
 
     levels, readonly = request.param
     placement = fm.Placement((4, 8, 16), "cyx", "cbb") if levels == "cbb" else fm.Placement((8, 4, 16), "ycx", "bcb")
@@ -266,7 +266,7 @@ def test_glu_actual_gate_up_peer_addresses_and_scale_rows(glu_raw, chip):
     from types import SimpleNamespace
 
     import torch
-    from triton.flagmega.codegen.triton.kernel_call_renderers import _matmul_glu_call
+    from flagtree.flagmega.codegen.triton.kernel_call_renderers import _matmul_glu_call
 
     raw, levels = glu_raw
     call = _matmul_glu_call(deepcopy(raw))
@@ -335,8 +335,8 @@ def test_glu_actual_gate_up_peer_addresses_and_scale_rows(glu_raw, chip):
     ],
 )
 def test_glu_rejects_unproved_physical_access(glu_raw, group, formal, changes):
-    from triton.flagmega.codegen.triton.kernel_call_renderers import _matmul_glu_call
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.codegen.triton.kernel_call_renderers import _matmul_glu_call
+    from flagtree.flagmega.errors import CodegenError
 
     raw = deepcopy(glu_raw[0])
     argument = next(a for a in raw[group] if a["formal"] == formal)

@@ -3,12 +3,12 @@
 """A selected KDA chip-head split reaches the weights, states and consumers."""
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler, CompileOptions
-from triton.flagmega.importer.glm5_moe import Glm5MoeImporter
-from triton.flagmega.passes.auto_distributed import AutoDistributedPass, solve_search_graph
-from triton.flagmega.passes.auto_distributed.materializer import distribution_selection_state
-from triton.flagmega.selection import override_plan
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler, CompileOptions
+from flagtree.flagmega.importer.glm5_moe import Glm5MoeImporter
+from flagtree.flagmega.passes.auto_distributed import AutoDistributedPass, solve_search_graph
+from flagtree.flagmega.passes.auto_distributed.materializer import distribution_selection_state
+from flagtree.flagmega.selection import override_plan
 
 from python.test.flagmega.importer.glm5_moe.helpers import REDUCED, checkpoint
 

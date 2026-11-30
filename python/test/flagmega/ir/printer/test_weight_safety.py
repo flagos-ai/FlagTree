@@ -5,10 +5,10 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.core import get_definition
-from triton.flagmega.ir.printer import il_source, script_source
-from triton.flagmega.passes import freeze_constant_islands
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.core import get_definition
+from flagtree.flagmega.ir.printer import il_source, script_source
+from flagtree.flagmega.passes import freeze_constant_islands
 from .test_weights_section import weight_chain_module
 
 

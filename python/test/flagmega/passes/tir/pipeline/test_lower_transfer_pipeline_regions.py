@@ -3,8 +3,8 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir import lower_transfer_pipeline_regions
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir import lower_transfer_pipeline_regions
 
 from .helpers import module, pipeline_dispatch, prim_function
 
@@ -12,11 +12,11 @@ from .helpers import module, pipeline_dispatch, prim_function
 def test_retired_private_frames_require_complete_writes_before_the_first_read():
     import pytest
     from types import SimpleNamespace
-    from triton.flagmega.errors import IRVerificationError
-    from triton.flagmega.ir.bufferization import MemorySharingScope
-    from triton.flagmega.ir.memory_effect import MemoryAccessMode, MemoryAccessScope, MemoryEffect
-    from triton.flagmega.passes.tir.bufferize.synchronization import _Access
-    from triton.flagmega.passes.tir.lower_transfer_pipeline_regions import _verify_publication_accesses
+    from flagtree.flagmega.errors import IRVerificationError
+    from flagtree.flagmega.ir.bufferization import MemorySharingScope
+    from flagtree.flagmega.ir.memory_effect import MemoryAccessMode, MemoryAccessScope, MemoryEffect
+    from flagtree.flagmega.passes.tir.bufferize.synchronization import _Access
+    from flagtree.flagmega.passes.tir.lower_transfer_pipeline_regions import _verify_publication_accesses
 
     def access(mode, start=0, size=512, *, physical='private-frame', scope=MemorySharingScope.BLOCK):
         return _Access('read' if mode == MemoryAccessMode.READ else 'write', 'value', 'block_local_data', physical,

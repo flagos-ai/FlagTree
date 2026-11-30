@@ -1,8 +1,8 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir.fuse_distributed_ops import fuse_distributed_ops
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.tir.fuse_distributed_ops import fuse_distributed_ops
 from python.test.flagmega.passes.tir.test_explicit_qkv_materialization import _graph
 
 

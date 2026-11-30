@@ -4,11 +4,11 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.fusion import fusion_rules
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.rewriter import DataflowPass
-from triton.flagmega.ir.op_fusion import has_ops
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.fusion import fusion_rules
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.rewriter import DataflowPass
+from flagtree.flagmega.ir.op_fusion import has_ops
 
 
 def graph(*, shared=False, vector=False, split=False):
@@ -55,7 +55,7 @@ def test_shared_producer_is_not_duplicated():
 
 
 def test_unsupported_base_and_partial_values_stay_explicit():
-    from triton.flagmega.codegen.triton.fusion import can_fuse
+    from flagtree.flagmega.codegen.triton.fusion import can_fuse
     from dataclasses import replace
     source = graph()
 
@@ -68,7 +68,7 @@ def test_unsupported_base_and_partial_values_stay_explicit():
 
 
 def test_fusion_body_can_be_rewritten_with_normal_rules():
-    from triton.flagmega.rules.neutral.fold_cast import fold_cast_rule
+    from flagtree.flagmega.rules.neutral.fold_cast import fold_cast_rule
 
     @fm.fusion(fm.tensor_type("float32", (2, 32)))
     def round_trip(x):

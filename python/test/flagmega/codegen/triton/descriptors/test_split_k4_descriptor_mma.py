@@ -5,9 +5,9 @@ from copy import deepcopy
 
 import pytest
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_call
-from triton.flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import _dense_matmul_call
+from flagtree.flagmega.codegen.triton.runtime_binding import describe_function_runtime_binding
+from flagtree.flagmega.errors import CodegenError
 
 ORDER = "split_k4_k32_mma_k16_pairtree"
 
@@ -61,7 +61,7 @@ def test_split_k4_rejects_mismatched_contract(split_raw, mutation):
 @pytest.mark.parametrize("norm_stats", (False, True))
 def test_split_helper_two_includes_preserve_one_terminal_tree(norm_stats):
     from .test_dense_lhs_staging import make_module, direct_norm_stats_staged_module
-    from triton.flagmega.codegen.triton import describe_tir_package, render_tir_package
+    from flagtree.flagmega.codegen.triton import describe_tir_package, render_tir_package
     module = direct_norm_stats_staged_module() if norm_stats else make_module()
     package = describe_tir_package(module)
     call = next(c for c in package["render_calls"] if c["family"] == "dense_matmul")

@@ -4,8 +4,8 @@
 from copy import deepcopy
 from types import SimpleNamespace
 import pytest
-from triton.flagmega.codegen.triton.trace_config import TracePlan, validate_option
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.trace_config import TracePlan, validate_option
+from flagtree.flagmega.errors import CodegenError
 
 
 def config():
@@ -31,8 +31,8 @@ def test_census_rejects_untyped_configuration(change, message):
 
 
 def nested_plan(monkeypatch, *, values=(0, 1), dtype='int32', services=False):
-    from triton.flagmega import ir as fm
-    from triton.flagmega.codegen.triton import function_programs
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.codegen.triton import function_programs
     # Constant lookup is already owned/tested by function_programs; these typed
     # edges exercise census call-domain proof and schedule projection separately.
     monkeypatch.setattr(function_programs, '_constant', lambda module, key: {'zero': 0, 'one': 1}[key])
@@ -168,7 +168,7 @@ def test_unproved_occurrence_or_service_contract_is_rejected(monkeypatch, mutati
 
 
 def test_empty_actual_pipeline_census_is_rejected(packed_glu_paired_full_lhs_descriptor_pipeline_module, tmp_path):
-    from triton.flagmega.codegen.triton import describe_tir_package, render_triton_package
+    from flagtree.flagmega.codegen.triton import describe_tir_package, render_triton_package
     module = packed_glu_paired_full_lhs_descriptor_pipeline_module
     base = describe_tir_package(module)
     assert not any(e['kind'] == 'barrier' and e.get('scope') == 'grid'

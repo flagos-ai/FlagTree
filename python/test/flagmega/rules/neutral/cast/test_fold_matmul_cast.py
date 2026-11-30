@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: MIT
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.passes.target_independent import decompose_complex_ops
-from triton.flagmega.rules import DataflowRewriter
-from triton.flagmega.rules.neutral.fold_matmul_cast import fold_matmul_cast_rule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.passes.target_independent import decompose_complex_ops
+from flagtree.flagmega.rules import DataflowRewriter
+from flagtree.flagmega.rules.neutral.fold_matmul_cast import fold_matmul_cast_rule
 
 
 def graph(shared=False, exported=False, dtype="bfloat16", output_dtype=None):
@@ -53,7 +53,7 @@ def test_other_consumers_keep_the_original_matmul_precision(shared, exported, dt
 @pytest.mark.parametrize('dtype', ['float16', 'bfloat16'])
 def test_explicit_projection_rounding_survives_private_widening(pipeline, dtype):
     import torch
-    from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+    from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 
     source = graph(dtype=dtype, output_dtype=dtype)
     result = decompose_complex_ops(source) if pipeline else DataflowRewriter(

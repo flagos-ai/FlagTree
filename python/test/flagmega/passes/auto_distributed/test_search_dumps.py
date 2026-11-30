@@ -1,9 +1,9 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega.diagnostics import DumpFlags, DumpManager, DumpScope
-from triton.flagmega.passes.auto_distributed import AutoDistributedPass
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.diagnostics import DumpFlags, DumpManager, DumpScope
+from flagtree.flagmega.passes.auto_distributed import AutoDistributedPass
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 from .helpers import packed_matmul_module
 

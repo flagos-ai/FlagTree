@@ -7,11 +7,11 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.fusion import fusion_rules
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.tir.fuse_distributed_ops import fuse_distributed_ops
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.fusion import fusion_rules
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.tir.fuse_distributed_ops import fuse_distributed_ops
 
 
 def graph(*, lanes=1, shared=False, swapped=False, distributed=False, dimension=16):
@@ -121,7 +121,7 @@ def test_shared_gate_input_survives():
 
 
 def test_formation_invalidates_only_replaced_and_removed_selections():
-    from triton.flagmega.passes.tir.fuse_attention_gate import fuse_attention_gate
+    from flagtree.flagmega.passes.tir.fuse_attention_gate import fuse_attention_gate
     original = graph(distributed=True)
     points = tuple(
         fm.SelectionPoint(f"distribution.{node.id}", "distribution", (

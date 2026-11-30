@@ -3,11 +3,11 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.physical_access import emit_storage_pointer
-from triton.flagmega.codegen.triton.runtime_binding import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.physical_access import emit_storage_pointer
+from flagtree.flagmega.codegen.triton.runtime_binding import (
     describe_function_runtime_binding, )
-from triton.flagmega.passes.tir import (
+from flagtree.flagmega.passes.tir import (
     bind_prim_function_buffers,
     materialize_kernel_prim_functions,
 )

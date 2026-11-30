@@ -3,11 +3,11 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.distributed_type import BlockCyclicSplit, ContiguousSplit
-from triton.flagmega.passes.auto_distributed.split_candidates import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.distributed_type import BlockCyclicSplit, ContiguousSplit
+from flagtree.flagmega.passes.auto_distributed.split_candidates import (
     DistributedSplitCandidateContext, )
-from triton.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
+from flagtree.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
 
 
 def test_pyftt_split_stages_follow_physical_levels():

@@ -8,13 +8,13 @@ from math import prod
 from types import SimpleNamespace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
-from triton.flagmega.options import CompileOptions
-from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.targets.nvidia.sparse_experts import sparse_experts_cooperative_implementations
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagtree.flagmega.options import CompileOptions
+from flagtree.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.targets.nvidia.sparse_experts import sparse_experts_cooperative_implementations
 
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.test_wgmma_runtime import expert_module
 
@@ -226,8 +226,8 @@ def test_cooperative_complete_stage_bitwise(tmp_path, tokens, routes, rows, redu
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA required")
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule
 
     placement = fm.Placement((8, 16), "yx", "bb") if distributed else None
     graph = stage_graph(
@@ -287,7 +287,7 @@ def test_cooperative_complete_stage_bitwise(tmp_path, tokens, routes, rows, redu
 
 @pytest.fixture(scope="module")
 def cooperative_raw():
-    from triton.flagmega.codegen.triton.call_abi import describe_kernel_call_abis
+    from flagtree.flagmega.codegen.triton.call_abi import describe_kernel_call_abis
 
     placement = fm.Placement((4, 8, 16), "cyx", "cbb")
     graph = stage_graph(placement=placement, rows=2048, readonly=True)
@@ -303,7 +303,7 @@ def cooperative_raw():
 @pytest.mark.parametrize("chip", [0, 3])
 def test_chip_peer_addresses_match_compact_component_abi(cooperative_raw, chip):
     import torch
-    from triton.flagmega.codegen.triton.sparse_experts.gate_up import sparse_experts_gate_up_call
+    from flagtree.flagmega.codegen.triton.sparse_experts.gate_up import sparse_experts_gate_up_call
 
     raw = deepcopy(cooperative_raw)
     call = sparse_experts_gate_up_call(raw)
@@ -361,8 +361,8 @@ def test_chip_peer_addresses_match_compact_component_abi(cooperative_raw, chip):
     ],
 )
 def test_cooperative_rejects_unproved_physical_access(cooperative_raw, group, formal, changes):
-    from triton.flagmega.codegen.triton.sparse_experts.gate_up import sparse_experts_gate_up_call
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.codegen.triton.sparse_experts.gate_up import sparse_experts_gate_up_call
+    from flagtree.flagmega.errors import CodegenError
 
     raw = deepcopy(cooperative_raw)
     arg = next(value for value in raw[group] if value["formal"] == formal)
@@ -374,7 +374,7 @@ def test_cooperative_rejects_unproved_physical_access(cooperative_raw, group, fo
 def test_optional_implementation_does_not_change_generic_target():
     assert NvidiaSm90Target().triton_implementation_model.implementation(IDENTITY) is None
     (implementation, ) = sparse_experts_cooperative_implementations()
-    from triton.flagmega.targets.nvidia_sm120 import NvidiaSm120Target
+    from flagtree.flagmega.targets.nvidia_sm120 import NvidiaSm120Target
 
     assert "mma_v3" in NvidiaSm120Target().capability.missing(implementation.requires)
 

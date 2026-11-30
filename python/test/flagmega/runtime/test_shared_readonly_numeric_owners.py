@@ -10,17 +10,17 @@ import pytest
 import torch
 from safetensors.numpy import save_file
 
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import pack_rdata, verify_rdata
-from triton.flagmega.artifacts.readonly_layout import relocate_readonly
-from triton.flagmega.artifacts.source_layout import component_layouts
-from triton.flagmega.errors import ArtifactError
-from triton.flagmega.importer import DirectoryCheckpoint
-from triton.flagmega.passes.constants import freeze_constant_islands
-from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
-from triton.flagmega.runtime.shared_readonly import SharedReadonlyPool, readonly_fingerprints
-from triton.flagmega.runtime.source_rdata import load_source_rdata
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import pack_rdata, verify_rdata
+from flagtree.flagmega.artifacts.readonly_layout import relocate_readonly
+from flagtree.flagmega.artifacts.source_layout import component_layouts
+from flagtree.flagmega.errors import ArtifactError
+from flagtree.flagmega.importer import DirectoryCheckpoint
+from flagtree.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega.passes.tir.bufferize.planner import BufferizationOptions
+from flagtree.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
+from flagtree.flagmega.runtime.shared_readonly import SharedReadonlyPool, readonly_fingerprints
+from flagtree.flagmega.runtime.source_rdata import load_source_rdata
 
 
 def fixture(tmp_path, *, later_owner_delta=0, zero=False):
@@ -73,7 +73,7 @@ def assets(tmp_path, module, checkpoint):
 @pytest.mark.parametrize("chip", [0, 1])
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.gpu)])
 def test_shared_numeric_load_keeps_all_block_owners(tmp_path, chip, device):
-    from triton.flagmega.artifacts.rdata import _extract_local_shard
+    from flagtree.flagmega.artifacts.rdata import _extract_local_shard
     if device.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA required")
     module, checkpoint, source = fixture(tmp_path)

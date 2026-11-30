@@ -6,8 +6,8 @@ from math import prod
 
 import pytest
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import _add_norm_stats_call
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import _add_norm_stats_call
+from flagtree.flagmega.errors import CodegenError
 
 
 def _abi(shape, *, dtype="bfloat16", lanes=()):

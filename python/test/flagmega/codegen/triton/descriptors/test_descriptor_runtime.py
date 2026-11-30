@@ -4,8 +4,8 @@
 
 import pytest
 
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.runtime import load
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.runtime import load
 
 
 @pytest.mark.parametrize("transpose_b", [False, True])

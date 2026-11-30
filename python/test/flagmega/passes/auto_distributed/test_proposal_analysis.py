@@ -3,11 +3,11 @@
 
 from dataclasses import replace
 
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.passes import FunctionalPass, PassManager
-from triton.flagmega.passes.auto_distributed import AutoDistributedPass
-from triton.flagmega.passes.auto_distributed.proposal_analysis import PROPOSAL_ANALYSIS
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.passes import FunctionalPass, PassManager
+from flagtree.flagmega.passes.auto_distributed import AutoDistributedPass
+from flagtree.flagmega.passes.auto_distributed.proposal_analysis import PROPOSAL_ANALYSIS
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 from .helpers import packed_matmul_module
 

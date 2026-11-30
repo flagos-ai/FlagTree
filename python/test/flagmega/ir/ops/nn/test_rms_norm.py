@@ -3,9 +3,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.ops.nn.rms_norm import RMSNorm
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.ops.nn.rms_norm import RMSNorm
 
 
 def test_rms_norm_infers_broadcast_distributed_result():
@@ -69,6 +69,6 @@ def test_partial_broadcast_policies_are_not_treated_as_replicated():
         partial=fm.SBP.partial((0, )),
     )
 
-    from triton.flagmega.ir.distributed_inference import all_broadcast
+    from flagtree.flagmega.ir.distributed_inference import all_broadcast
 
     assert not all_broadcast(partial)

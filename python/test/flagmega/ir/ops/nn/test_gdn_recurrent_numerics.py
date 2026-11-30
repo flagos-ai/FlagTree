@@ -5,13 +5,13 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega import pattern_match as pm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega import pattern_match as pm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 
-from triton.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
-from triton.flagmega.ir.ops.nn.gdn_recurrent_core import gated_delta_net_recurrent_core
+from flagtree.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig, create_gdn_state
+from flagtree.flagmega.ir.ops.nn.gdn_recurrent_core import gated_delta_net_recurrent_core
 from python.test.flagmega.gdn.recurrent_helpers import recurrent_case, recurrent_module, recurrent_reference
 
 

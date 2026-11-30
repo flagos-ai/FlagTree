@@ -7,8 +7,8 @@ import shutil
 import time
 
 import pytest
-from triton.flagmega.artifacts import pack_rdata, rdata, source_layout, verify_rdata
-from triton.flagmega.errors import ArtifactError
+from flagtree.flagmega.artifacts import pack_rdata, rdata, source_layout, verify_rdata
+from flagtree.flagmega.errors import ArtifactError
 
 from python.test.flagmega.artifacts.test_source_backed_rdata import _fixture
 

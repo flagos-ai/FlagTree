@@ -5,11 +5,11 @@
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.egraph.rewriter import EGraphSession
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.functions.post_boundary_pack import _representation_cost
-from triton.flagmega.rules.neutral.fold_pack_reshape import fold_pack_reshape_rule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.egraph.rewriter import EGraphSession
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.functions.post_boundary_pack import _representation_cost
+from flagtree.flagmega.rules.neutral.fold_pack_reshape import fold_pack_reshape_rule
 
 
 @pytest.mark.parametrize('operation', [

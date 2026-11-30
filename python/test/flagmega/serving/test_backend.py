@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 import pytest
 
-from triton.flagmega.serving.backend import ArtifactBackend
+from flagtree.flagmega.serving.backend import ArtifactBackend
 
 
 def test_eager_abi_warmup_reset_append_sample_rewind_and_close(torch_model):

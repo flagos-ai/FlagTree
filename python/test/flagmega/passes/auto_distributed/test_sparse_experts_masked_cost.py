@@ -6,10 +6,10 @@ from itertools import product
 from math import prod
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
-from triton.flagmega.passes.auto_distributed.operation_cost import DistributedOperationCostModel
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
+from flagtree.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagtree.flagmega.passes.auto_distributed.operation_cost import DistributedOperationCostModel
 
 from python.test.flagmega.sparse_experts.helpers import operand_types, operands
 
@@ -70,7 +70,7 @@ def test_chip_aggregate_factors_are_not_multiplied_by_owner_count():
 
 
 def test_down_split_k_fusion_preserves_aggregate_traffic_and_owner_reduction():
-    from triton.flagmega.ir.ops.ftt.sparse_experts import SparseExpertsDownCombine
+    from flagtree.flagmega.ir.ops.ftt.sparse_experts import SparseExpertsDownCombine
     b = fm.SBP.broadcast()
     t, r, n, k = (fm.SBP.split_block_cyclic((axis, ), 2) for axis in range(4))
     mesh = fm.Placement((2, 2, 2, 2), "abcd", "bbbb")

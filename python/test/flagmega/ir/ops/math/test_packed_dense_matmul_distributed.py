@@ -3,9 +3,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.ir.ops.math.packed_dense_matmul import PackedDenseMatMul
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.ir.ops.math.packed_dense_matmul import PackedDenseMatMul
 
 
 def _node(name, value_type):

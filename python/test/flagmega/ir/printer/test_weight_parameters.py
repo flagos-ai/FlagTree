@@ -3,9 +3,9 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.diagnostics import DumpFlags, DumpManager
-from triton.flagmega.ir.printer import il_source, script_source
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.diagnostics import DumpFlags, DumpManager
+from flagtree.flagmega.ir.printer import il_source, script_source
 
 
 def parameter_module(*, dynamic=False, nested=False):
@@ -65,7 +65,7 @@ def test_dump_manager_keeps_parent_proof_without_changing_python_or_adding_files
 
 
 def test_parent_analysis_is_shared_and_invalidated_when_calls_change(tmp_path, monkeypatch):
-    from triton.flagmega.ir.print_weights import WeightPrintAnalysis
+    from flagtree.flagmega.ir.print_weights import WeightPrintAnalysis
     analyze = WeightPrintAnalysis.analyze
     owners = []
 

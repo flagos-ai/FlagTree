@@ -3,7 +3,7 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
+from flagtree.flagmega import ir as fm
 from python.test.flagmega.codegen.triton.kernels.delta_rule_log_prefix.helpers import execute_log_prefix
 from python.test.flagmega.codegen.triton.kernels.delta_rule_log_prefix.oracles import scan_oracle
 

@@ -3,10 +3,10 @@
 
 from dataclasses import replace
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.function_schedule import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.function_schedule import (
     describe_function_schedule, )
-from triton.flagmega.passes.tir import (
+from flagtree.flagmega.passes.tir import (
     bind_prim_function_buffers,
     materialize_kernel_prim_functions,
 )

@@ -4,9 +4,9 @@
 from dataclasses import replace
 from functools import cached_property
 
-from triton.flagmega import ir as fm
-from triton.flagmega import pattern_match as pm
-from triton.flagmega.rules import DataflowRewriter, RewriteRule
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega import pattern_match as pm
+from flagtree.flagmega.rules import DataflowRewriter, RewriteRule
 
 
 def test_iteration_limit_counts_fixed_point_sweeps_not_matching_nodes():

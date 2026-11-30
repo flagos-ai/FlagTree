@@ -19,8 +19,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from triton.flagmega.artifacts.rdata import _source_tensor
-from triton.flagmega.errors import ArtifactError
+from flagtree.flagmega.artifacts.rdata import _source_tensor
+from flagtree.flagmega.errors import ArtifactError
 
 
 class _Checkpoint:

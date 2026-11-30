@@ -7,12 +7,12 @@ from dataclasses import replace
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.ir.ops.math._ue8m0_quantization import ue8m0_quantize
-from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.templates import TritonTemplateRegistry
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.ir.ops.math._ue8m0_quantization import ue8m0_quantize
+from flagtree.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
+from flagtree.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
 
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import execute_and_reference, stage_module
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.test_sharded_block_scales import _module
@@ -63,7 +63,7 @@ def test_packed_and_ragged_grouped_experts_preserve_ue8m0(tmp_path, definition, 
 @pytest.mark.parametrize("definition", (SparseExpertsGateUp, SparseExpertsDown))
 @pytest.mark.gpu
 def test_readonly_weights_keep_the_quantization_contract(tmp_path, definition):
-    from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
+    from flagtree.flagmega.importer import MemoryCheckpoint, TensorInfo
 
     require_sm90()
     base, values = ue8m0_projection_case(definition, input_scale=1.1)

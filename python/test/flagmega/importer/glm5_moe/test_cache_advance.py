@@ -5,12 +5,12 @@
 import pytest
 import torch
 
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator
-from triton.flagmega.importer.glm5_moe import Glm5MoeImporter
-from triton.flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
-from triton.flagmega.runtime import load
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.evaluator import CheckpointWeightResolver, TorchEvaluator
+from flagtree.flagmega.importer.glm5_moe import Glm5MoeImporter
+from flagtree.flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
+from flagtree.flagmega.runtime import load
 
 from python.test.flagmega.importer.glm5_moe.helpers import REDUCED, checkpoint
 

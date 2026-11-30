@@ -4,11 +4,11 @@
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
-from triton.flagmega.passes.functions import FunctionStage, outline_function_stages
-from triton.flagmega.passes.functions import function_nodes
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
+from flagtree.flagmega.passes.functions import FunctionStage, outline_function_stages
+from flagtree.flagmega.passes.functions import function_nodes
 
 
 def reference_view_graph(*, single_effect=False):
@@ -80,10 +80,10 @@ def test_device_state_views_preserve_ordered_updates(tmp_path, single_effect):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.ir.ops.nn._gdn_state import create_gdn_state
-    from triton.flagmega.runtime import load
-    from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.ir.ops.nn._gdn_state import create_gdn_state
+    from flagtree.flagmega.runtime import load
+    from flagtree.flagmega.runtime.module import GeneratedTirCallGraphModule
     module = outlined_reference_view_module(single_effect=single_effect)
     artifact = write_artifact(module, tmp_path / "artifact", target="nvidia-sm90", emit_executable=True)
     runtime = load(artifact, device="cuda:0")
@@ -126,9 +126,9 @@ def test_device_state_views_preserve_ordered_updates(tmp_path, single_effect):
 
 @pytest.mark.parametrize("invalid", ["data_access", "duplicate", "foreign"])
 def test_reference_view_contract_cannot_hide_data_access_or_foreign_operands(invalid):
-    from triton.flagmega.ir.ops.core import OpDefinition, input_parameter, op_definition
-    from triton.flagmega.ir.ops.nn.gdn_state_slice import GatedDeltaNetStateSlice
-    from triton.flagmega.ir.type_pattern import is_ref
+    from flagtree.flagmega.ir.ops.core import OpDefinition, input_parameter, op_definition
+    from flagtree.flagmega.ir.ops.nn.gdn_state_slice import GatedDeltaNetStateSlice
+    from flagtree.flagmega.ir.type_pattern import is_ref
 
     class Bad(OpDefinition):
         source = input_parameter(is_ref(), memory_effect="read" if invalid == "data_access" else "none")

@@ -4,16 +4,16 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import RuntimeContractError
-from triton.flagmega.ir.bufferization import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import RuntimeContractError
+from flagtree.flagmega.ir.bufferization import (
     BufferPlan,
     CallBufferBinding,
     CallMemoryPoolBinding,
     FunctionBufferPlan,
     FunctionMemoryPool,
 )
-from triton.flagmega.runtime import (
+from flagtree.flagmega.runtime import (
     materialize_memory_pool_views,
     materialize_workspace_views,
     memory_pool_view_specs,

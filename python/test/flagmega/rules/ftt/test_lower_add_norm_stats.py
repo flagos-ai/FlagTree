@@ -6,10 +6,10 @@ from dataclasses import replace
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.passes.functions import form_add_norm_stats
-from triton.flagmega.passes.norm_stats import lower_add_norm_stats
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+from flagtree.flagmega.passes.functions import form_add_norm_stats
+from flagtree.flagmega.passes.norm_stats import lower_add_norm_stats
 
 
 class _Graph(fm.Module):

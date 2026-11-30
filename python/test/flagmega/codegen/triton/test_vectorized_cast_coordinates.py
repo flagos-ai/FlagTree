@@ -5,8 +5,8 @@ from itertools import product
 import pytest
 import torch
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import _repack_vector_coordinates
-from triton.flagmega.ir.ops.tensors.pack import pack_physical, axis_lane_products
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import _repack_vector_coordinates
+from flagtree.flagmega.ir.ops.tensors.pack import pack_physical, axis_lane_products
 
 
 @pytest.mark.parametrize("axes,input_lanes,output_lanes", [
@@ -35,10 +35,10 @@ def test_repack_coordinates_agree_with_physical_pack(axes, input_lanes, output_l
 @pytest.mark.parametrize("widen", [False, True])
 @pytest.mark.gpu
 def test_repeated_axis_cast_runs_through_selected_tir(tmp_path, widen):
-    from triton.flagmega import ir as fm
-    from triton.flagmega.artifacts import write_artifact
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.runtime import load
+    from flagtree.flagmega import ir as fm
+    from flagtree.flagmega.artifacts import write_artifact
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.runtime import load
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")

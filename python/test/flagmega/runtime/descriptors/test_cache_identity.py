@@ -3,7 +3,7 @@
 
 import pytest
 
-from triton.flagmega.runtime import TensorDescriptorCache
+from flagtree.flagmega.runtime import TensorDescriptorCache
 
 from .helpers import single_spec
 

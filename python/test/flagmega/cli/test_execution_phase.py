@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from triton.flagmega import cli
-from triton.flagmega.errors import IRSchemaError
+from flagtree.flagmega import cli
+from flagtree.flagmega.errors import IRSchemaError
 
 
 def test_import_cli_passes_prefill_mode_and_static_token_extent(monkeypatch):

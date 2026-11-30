@@ -1,11 +1,11 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
 """Explicit Psum input is an operation contract, never a hidden workspace."""
-from triton.flagmega.ir.ops.core import get_definition
+from flagtree.flagmega.ir.ops.core import get_definition
 from dataclasses import replace
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
 
 
 def test_partial_rms_glu_is_registered_with_six_explicit_operands():
@@ -24,7 +24,7 @@ def arguments():
         fm.Node(name, 'builtin.var', (), fm.DistributedType(ty, (b, ) * ty.rank, p), attrs={'name': name})
         for name, ty in specs
     ]
-    from triton.flagmega.ir.distributed_type import SBPPartial, ReduceOp
+    from flagtree.flagmega.ir.distributed_type import SBPPartial, ReduceOp
     ty = fm.DistributedType(fm.tensor_type('float32', (1, 1, 1)), (b, b, b), p, partial=SBPPartial((0, 1),
                                                                                                    ReduceOp.SUM))
     nodes.append(fm.Node('partial_stats', 'builtin.var', (), ty, attrs={'name': 'partial_stats'}))
@@ -57,9 +57,9 @@ def test_partial_is_not_a_broadcast_or_unrelated_statistics_argument(kind):
 @pytest.mark.parametrize('compute_blocks', (8, 16))
 def test_evaluator_consumes_explicit_additive_stats_instead_of_recomputing_raw(tmp_path, compute_blocks):
     import torch
-    from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-    from triton.flagmega.ir.distributed_type import SBPPartial, ReduceOp
-    from triton.flagmega.ir.ops.tensors._k_major import unpack_k_major_weight
+    from flagtree.flagmega.evaluator import DictWeightResolver, TorchEvaluator
+    from flagtree.flagmega.ir.distributed_type import SBPPartial, ReduceOp
+    from flagtree.flagmega.ir.ops.tensors._k_major import unpack_k_major_weight
     placement, b = fm.Placement((8, ), 'x', 'b'), fm.SBP.broadcast()
     shapes = ((1, 128), (128, ), (128, ), (8, 8, 2, 64), (8, 8, 2, 64), (1, 1, 1))
     dtypes = ('float32', 'bfloat16', 'bfloat16', 'bfloat16', 'bfloat16', 'float32')
@@ -120,7 +120,7 @@ def test_partial_owner_domain_is_independent_of_compute_block_mesh(tmp_path):
     definition = get_definition('ftt.partial_rms_packed_dense_matmul_glu')
     attrs = {'epsilon': 1e-6, 'norm_tree_group_size': 16, 'norm_partial_group_size': 32, 'round_activation': False}
     prepared = definition.prepare(values, attrs)
-    from triton.flagmega.ir.distributed_type import local_tensor_type
+    from flagtree.flagmega.ir.distributed_type import local_tensor_type
     assert local_tensor_type(prepared.result_type).shape == (fm.DimConst(1), fm.DimConst(24))
     assert values[5].type.placement.hierarchy == (8, 16)
     assert values[5].type.partial.axes == (0, 1)

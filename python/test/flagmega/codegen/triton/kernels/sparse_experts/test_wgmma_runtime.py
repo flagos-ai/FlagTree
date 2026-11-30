@@ -6,14 +6,14 @@ from dataclasses import replace
 
 import pytest
 import torch
-from triton.flagmega import ir as fm
-from triton.flagmega.artifacts import write_artifact
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.ir.ops.math._ue8m0_quantization import ue8m0_quantize
-from triton.flagmega.ir.ops.nn.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
-from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
-from triton.flagmega.runtime import load
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.artifacts import write_artifact
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.ir.ops.math._ue8m0_quantization import ue8m0_quantize
+from flagtree.flagmega.ir.ops.nn.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
+from flagtree.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
+from flagtree.flagmega.runtime import load
+from flagtree.flagmega.targets import NvidiaSm90Target
 
 
 def expert_module(family, packed=False, *, quantization="dynamic_fp8_ue8m0", block=128, reduction=256, rounded=False):
@@ -65,8 +65,8 @@ def test_wgmma_candidate_requires_its_block_quantization_contract(family, mode, 
 
 
 def test_expert_wgmma_requires_hopper_mma_capability():
-    from triton.flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Target
-    from triton.flagmega.targets.nvidia_sm120 import NvidiaSm120Target
+    from flagtree.flagmega.targets.iluvatar_bi_v150 import IluvatarBiV150Target
+    from flagtree.flagmega.targets.nvidia_sm120 import NvidiaSm120Target
 
     for family in ("sparse_experts_gate_up", "partitioned_sparse_experts_down"):
         identity = f"tir.{family}.wgmma"

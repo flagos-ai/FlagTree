@@ -3,9 +3,9 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton.kernel_call_renderers import (
+from flagtree.flagmega.codegen.triton.kernel_call_renderers import (
     prepare_kernel_calls, )
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.errors import CodegenError
 from python.test.flagmega.codegen.triton.distribution.test_rank_generic_mesh import _writers_per_shard
 
 

@@ -4,8 +4,8 @@
 
 import pytest
 
-from triton.flagmega.serving.backend import ArtifactBackend
-from triton.flagmega.serving.engine import TextGenerationEngine
+from flagtree.flagmega.serving.backend import ArtifactBackend
+from flagtree.flagmega.serving.engine import TextGenerationEngine
 
 
 @pytest.mark.parametrize("cuda_graph", [False, True], ids=["eager", "graph"])
@@ -14,7 +14,7 @@ def test_device_graph_advances_state_and_reuses_prefix(torch_model, cuda_graph):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("CUDA device required")
-    from triton.flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
+    from flagtree.flagmega.ir.ops.nn._paged_attention_state import create_paged_attention_state
     device = "cuda:0"
     torch_model.device = device
     torch_model.create_state = lambda: create_paged_attention_state(torch_model.state_config, device=device)

@@ -4,10 +4,10 @@
 import pytest
 import torch
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import EvaluationError
-from triton.flagmega.evaluator import DictWeightResolver, EvaluationContext
-from triton.flagmega.ir.ops.math.add import Add
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import EvaluationError
+from flagtree.flagmega.evaluator import DictWeightResolver, EvaluationContext
+from flagtree.flagmega.ir.ops.math.add import Add
 
 
 def _add_module():

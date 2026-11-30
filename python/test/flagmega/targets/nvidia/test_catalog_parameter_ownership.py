@@ -1,7 +1,7 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega.targets.portable_triton_implementations import (
+from flagtree.flagmega.targets.portable_triton_implementations import (
     portable_triton_implementation_model, )
 
 

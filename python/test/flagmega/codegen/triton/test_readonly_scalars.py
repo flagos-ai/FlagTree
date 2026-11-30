@@ -7,9 +7,9 @@ import struct
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.codegen.triton.readonly_scalars import ReadonlyScalarAnalysis
-from triton.flagmega.passes.constants import freeze_constant_islands
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.codegen.triton.readonly_scalars import ReadonlyScalarAnalysis
+from flagtree.flagmega.passes.constants import freeze_constant_islands
 
 
 def case(transform=lambda value: value, *, value=1.0, dtype="float32", weight=False):

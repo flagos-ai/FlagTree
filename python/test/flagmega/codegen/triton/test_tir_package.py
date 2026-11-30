@@ -3,11 +3,11 @@
 
 import pytest
 
-from triton.flagmega.codegen.triton.tir_package import (
+from flagtree.flagmega.codegen.triton.tir_package import (
     _kernel_source_event,
     _verify_package_call_closure,
 )
-from triton.flagmega.errors import CodegenError
+from flagtree.flagmega.errors import CodegenError
 
 
 def _binding(call: str, family: str, variant: str) -> dict[str, object]:

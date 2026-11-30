@@ -3,9 +3,9 @@
 """Normal GU rewrite retains genuine readonly roots and reusable stage order."""
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import IRSchemaError
-from triton.flagmega.passes.tir.split_k_dense_glu import rewrite_split_k_dense_glu, split_k_dense_glu_policy
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import IRSchemaError
+from flagtree.flagmega.passes.tir.split_k_dense_glu import rewrite_split_k_dense_glu, split_k_dense_glu_policy
 
 
 def packed_graph(calls=2, *, mutable_weight=False):

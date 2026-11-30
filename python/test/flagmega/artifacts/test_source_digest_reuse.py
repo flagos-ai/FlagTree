@@ -11,9 +11,9 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
-from triton.flagmega.artifacts import pack_rdata, source_layout, source_verification
-from triton.flagmega.artifacts import verify_rdata as audit_rdata
-from triton.flagmega.errors import ArtifactError
+from flagtree.flagmega.artifacts import pack_rdata, source_layout, source_verification
+from flagtree.flagmega.artifacts import verify_rdata as audit_rdata
+from flagtree.flagmega.errors import ArtifactError
 
 from python.test.flagmega.artifacts.test_source_backed_rdata import _fixture
 
@@ -58,7 +58,7 @@ def test_publication_proof_survives_a_new_process_with_its_own_jit_cache(tmp_pat
     worker = '''
 import sys
 from pathlib import Path
-from triton.flagmega.artifacts import source_layout, verify_rdata
+from flagtree.flagmega.artifacts import source_layout, verify_rdata
 def repeated_hash(path):
     raise AssertionError("A fresh JIT cache cannot revoke publication's unchanged-file proof: " + str(path))
 source_layout.hash_file = repeated_hash
@@ -220,7 +220,7 @@ def test_four_processes_share_one_unknown_snapshot_audit(tmp_path, monkeypatch):
     worker = '''
 import os, sys, time
 from pathlib import Path
-from triton.flagmega.artifacts import source_layout, verify_rdata
+from flagtree.flagmega.artifacts import source_layout, verify_rdata
 root, log = map(Path, sys.argv[1:3])
 original = source_layout.hash_file
 def audit(path):
@@ -255,8 +255,8 @@ verify_rdata(root, reuse_source_proofs=True)
 
 def test_runtime_maps_a_proven_source_and_still_audits_its_physical_chunks(tmp_path, monkeypatch):
     import torch
-    import triton.flagmega.runtime.module as runtime
-    from triton.flagmega.artifacts import rdata
+    import flagtree.flagmega.runtime.module as runtime
+    from flagtree.flagmega.artifacts import rdata
 
     module, assets, index = snapshot(tmp_path, monkeypatch)
     chunks = []

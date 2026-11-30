@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.evaluator import (
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.evaluator import (
     GatedDeltaNetStateConfig,
     GatedDeltaNetStateKind,
     create_gdn_state,

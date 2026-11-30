@@ -6,13 +6,13 @@ from dataclasses import replace
 
 import pytest
 
-from triton.flagmega import ir as fm
-from triton.flagmega.errors import EvaluationError, IRSchemaError
-from triton.flagmega.ir.ops.math.matmul import MatMul, matmul_value
-from triton.flagmega.ir.ops.ftt.packed_matmul import PackedMatMul
-from triton.flagmega.ir.ops.ftt.matmul_norm_stats import MatMulNormStats
-from triton.flagmega.ir.tir.serialization import tir_from_data, tir_to_data
-from triton.flagmega.rules.ftt.vectorize.matmul import VectorizeMatMul
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.errors import EvaluationError, IRSchemaError
+from flagtree.flagmega.ir.ops.math.matmul import MatMul, matmul_value
+from flagtree.flagmega.ir.ops.ftt.packed_matmul import PackedMatMul
+from flagtree.flagmega.ir.ops.ftt.matmul_norm_stats import MatMulNormStats
+from flagtree.flagmega.ir.tir.serialization import tir_from_data, tir_to_data
+from flagtree.flagmega.rules.ftt.vectorize.matmul import VectorizeMatMul
 
 ORDER = "split_k4_k32_mma_k16_pairtree"
 
@@ -163,7 +163,7 @@ def test_unimplemented_semantic_families_do_not_inherit_new_order(op, attrs):
 
 
 def test_expert_normalizer_does_not_silently_accept_split_order():
-    from triton.flagmega.ir.ops.nn._sparse_experts import normalize_projection_order
+    from flagtree.flagmega.ir.ops.nn._sparse_experts import normalize_projection_order
     with pytest.raises(IRSchemaError, match="reduction_order"):
         normalize_projection_order({"reduction_order": ORDER})
 
@@ -188,9 +188,9 @@ def _logical_weight_module():
 
 @pytest.mark.parametrize("vectorized", [False, True])
 def test_normal_packing_preserves_order_on_both_scalar_and_vectorized_routes(tmp_path, vectorized):
-    from triton.flagmega.compiler import Compiler
-    from triton.flagmega.rules.ftt.packing import FttPackingPolicy
-    from triton.flagmega.targets import NvidiaSm90Target
+    from flagtree.flagmega.compiler import Compiler
+    from flagtree.flagmega.rules.ftt.packing import FttPackingPolicy
+    from flagtree.flagmega.targets import NvidiaSm90Target
     module = _logical_weight_module()
     if vectorized:
         # CPU IR passes only; no executable/native compiler is invoked.
@@ -208,10 +208,10 @@ def test_normal_packing_preserves_order_on_both_scalar_and_vectorized_routes(tmp
 
 @pytest.mark.parametrize("packed", [False, True])
 def test_actual_distribution_provider_keeps_complete_k(packed):
-    from triton.flagmega.passes.auto_distributed import DistributedCandidateContext
-    from triton.flagmega.passes.auto_distributed.providers import MatMulCandidateProvider
-    from triton.flagmega.passes.auto_distributed.packed_matmul_provider import PackedMatMulCandidateProvider
-    from triton.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
+    from flagtree.flagmega.passes.auto_distributed import DistributedCandidateContext
+    from flagtree.flagmega.passes.auto_distributed.providers import MatMulCandidateProvider
+    from flagtree.flagmega.passes.auto_distributed.packed_matmul_provider import PackedMatMulCandidateProvider
+    from flagtree.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
     args = operands(packed=packed)
     definition = PackedMatMul if packed else MatMul
     prepared = definition.prepare(args, {"reduction_order": ORDER, **({} if packed else {"transpose_b": True})})
@@ -231,7 +231,7 @@ def test_actual_distribution_provider_keeps_complete_k(packed):
 
 @pytest.mark.parametrize("export_projection", [False, True])
 def test_existing_norm_stats_fusion_preserves_order_and_shared_result_boundary(export_projection):
-    from triton.flagmega.passes.norm_stats import lower_add_norm_stats
+    from flagtree.flagmega.passes.norm_stats import lower_add_norm_stats
 
     class Module(fm.Module):
 

@@ -4,11 +4,11 @@
 from dataclasses import replace
 
 import pytest
-from triton.flagmega import ir as fm
-from triton.flagmega.compiler import Compiler
-from triton.flagmega.codegen.triton.tir_package import describe_tir_package, render_tir_package
-from triton.flagmega.ir.launch_recipe import TaskLaunchRecipe
-from triton.flagmega.targets import NvidiaSm90Target
+from flagtree.flagmega import ir as fm
+from flagtree.flagmega.compiler import Compiler
+from flagtree.flagmega.codegen.triton.tir_package import describe_tir_package, render_tir_package
+from flagtree.flagmega.ir.launch_recipe import TaskLaunchRecipe
+from flagtree.flagmega.targets import NvidiaSm90Target
 from python.test.flagmega.compiler.test_dynamic_partitioned_fp8_linear import (
     dynamic_fp8_projection_graph,
     test_gpu_dynamic_fp8_preserves_original_mma_parts_tails_and_graph as _gpu_contract,
@@ -32,7 +32,7 @@ def grouped_compiler(groups, tile=16, accumulator='vector', row_order='group_maj
 
 
 def test_existing_selection_without_K_groups_keeps_default_contract(tmp_path):
-    from triton.flagmega.targets.nvidia.partitioned_block_scaled_linear import (
+    from flagtree.flagmega.targets.nvidia.partitioned_block_scaled_linear import (
         partitioned_block_scaled_linear_implementations, )
     implementation, = partitioned_block_scaled_linear_implementations()
     assert 'k_blocks_per_mma' not in implementation.parameters
@@ -74,14 +74,14 @@ def test_grouped_dot_keeps_K128_and_complete_P_T_N_task_domain(tmp_path, dynamic
 
 @pytest.mark.parametrize('groups', (0, 3, 32))
 def test_rejects_invalid_K_group_geometry(groups):
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.errors import CodegenError
     with pytest.raises(CodegenError, match='K groups'):
         describe_tir_package(
             grouped_compiler(groups).compile(dynamic_fp8_projection_graph(tokens=1, n=80, k=3072, parts=1)).module)
 
 
 def test_grouped_dot_rejects_replicated_MMA_accumulator_contract():
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.errors import CodegenError
     with pytest.raises(CodegenError, match='ordered vector accumulator'):
         describe_tir_package(
             grouped_compiler(4,
@@ -90,7 +90,7 @@ def test_grouped_dot_rejects_replicated_MMA_accumulator_contract():
 
 
 def test_rejects_unknown_K_group_row_mapping():
-    from triton.flagmega.errors import CodegenError
+    from flagtree.flagmega.errors import CodegenError
     with pytest.raises(CodegenError, match='K group row order'):
         describe_tir_package(
             grouped_compiler(4,
