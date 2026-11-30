@@ -20,6 +20,7 @@ from python.test.flagmega.codegen.triton.kernels.update_paged_attention_kv_cache
     (True, ("seq", "head", "dim"), True, True),
     (True, ("head", "dim", "seq"), True, False),
 ))
+@pytest.mark.gpu
 def test_cache_chunk_writes_every_row(tmp_path, tokens, packed, layout, split_heads, advance):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

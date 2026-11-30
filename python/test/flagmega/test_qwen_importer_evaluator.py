@@ -313,6 +313,7 @@ def test_tir_renderer_rejects_an_unmaterialized_agent_override():
         describe_tir_package(overridden)
 
 
+@pytest.mark.gpu
 def test_synthetic_qwen_executable_matches_reference_on_h800(tmp_path):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required for the Qwen executable integration test")

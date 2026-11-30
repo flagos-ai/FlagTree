@@ -21,6 +21,7 @@ from .conftest import _packed_descriptor_pipeline_module
     ("tir.dense_matmul.packed_tensor_descriptor_smem_pipeline_gemv", 512),
     ("tir.dense_matmul.packed_tensor_descriptor_table_smem_pipeline_gemv_tn64_bk512", 256),
 ])
+@pytest.mark.gpu
 def test_ordered_pipeline_preserves_mma_bits_across_slots(tmp_path, identity, block_k):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

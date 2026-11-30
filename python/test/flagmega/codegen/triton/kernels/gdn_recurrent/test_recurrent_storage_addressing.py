@@ -10,6 +10,7 @@ from python.test.flagmega.gdn.recurrent_helpers import recurrent_case, recurrent
 
 @pytest.mark.parametrize("local_z", [False, True])
 @pytest.mark.parametrize("local_result", [False, True])
+@pytest.mark.gpu
 def test_gate_and_result_have_independent_storage_contracts(tmp_path, local_z, local_result):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

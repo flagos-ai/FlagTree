@@ -10,6 +10,7 @@ from triton.flagmega.runtime import load
 
 @pytest.mark.parametrize("transpose_b", [False, True])
 @pytest.mark.parametrize("dag", [False, True])
+@pytest.mark.gpu
 def test_reused_descriptor_gemv_matches_torch_on_sm90(
     tmp_path,
     transpose_b,

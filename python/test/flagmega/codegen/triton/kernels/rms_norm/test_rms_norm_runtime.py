@@ -32,6 +32,7 @@ def _module():
     return Graph().build()
 
 
+@pytest.mark.gpu
 def test_generic_local_rms_norm_matches_torch_on_h800(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

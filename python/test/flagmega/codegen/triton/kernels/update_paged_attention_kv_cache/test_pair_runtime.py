@@ -25,6 +25,7 @@ from python.test.flagmega.ir.ops.nn.test_update_paged_attention_kv_cache_pair im
     ((8, ), ('head', 'seq', 'dim'), 'seq', True, 4, True, False),
     ((8, ), ('seq', 'head', 'dim'), 'head', False, 4, True, True),
 ])
+@pytest.mark.gpu
 def test_pair_writes_all_scalar_lanes_without_touching_neighbors(tmp_path, lanes, layout, split_axis, block_cyclic,
                                                                  heads, advance, reusable):
     torch = pytest.importorskip('torch')
@@ -74,6 +75,7 @@ def test_pair_writes_all_scalar_lanes_without_touching_neighbors(tmp_path, lanes
 
 
 @pytest.mark.parametrize('variant', ['tir.block_fp8.simt', 'tir.block_fp8.mma'])
+@pytest.mark.gpu
 def test_projection_reshape_pair_pipeline_keeps_packed_output_on_device(tmp_path, variant):
     torch = pytest.importorskip('torch')
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

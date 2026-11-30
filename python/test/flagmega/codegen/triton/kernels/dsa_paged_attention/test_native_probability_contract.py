@@ -43,6 +43,7 @@ def _native_two_token_reference(Query, Key0, Key1, Value0, Value1, Out):
 
 @pytest.mark.parametrize("traversal", ["slots", "compact"])
 @pytest.mark.parametrize("floating_point_contract", [None, "strict"])
+@pytest.mark.gpu
 def test_native_two_token_probabilities_preserve_rounding(tmp_path, traversal, floating_point_contract):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")

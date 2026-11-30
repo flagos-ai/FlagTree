@@ -106,6 +106,7 @@ def original(q, kv, slot, table, stats, acc):
 
 @pytest.mark.parametrize("context", [1, 17, 127, 255, 256, 257, 319, 320, 321, 511, 702, 1024, 2048])
 @pytest.mark.parametrize("unaligned", [False, True])
+@pytest.mark.gpu
 def test_parallel_attention_exact_paged_states(attention_kernels, context, unaligned):
     torch = pytest.importorskip("torch")
     torch.manual_seed(41)

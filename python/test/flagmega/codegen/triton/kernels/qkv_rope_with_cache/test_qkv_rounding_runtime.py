@@ -66,6 +66,7 @@ def _module(round_before_scale, rotary_dim, head_dim):
     "rotary_dim,round_before_scale",
     [(None, False), (None, True), (16, True), (48, False)],
 )
+@pytest.mark.gpu
 def test_fused_qkv_preserves_bf16_norm_and_rotary_results(tmp_path, rotary_dim, round_before_scale):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

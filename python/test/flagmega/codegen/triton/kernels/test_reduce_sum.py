@@ -25,6 +25,7 @@ from python.test.flagmega.devices import require_nvidia_sm90
     ((2, 7), (), False),
 ])
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+@pytest.mark.gpu
 def test_reduce_sum_local_kernel_axes_empty_domains_and_fp32_accumulation(tmp_path, shape, axes, keep_dims, dtype):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()
@@ -45,6 +46,7 @@ def test_reduce_sum_local_kernel_axes_empty_domains_and_fp32_accumulation(tmp_pa
 
 @pytest.mark.parametrize("reduce_split", [False, True])
 @pytest.mark.parametrize("keep_dims", [False, True])
+@pytest.mark.gpu
 def test_reduce_sum_preserves_rows_and_materializes_partial_only_through_boxing(tmp_path, reduce_split, keep_dims):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()
@@ -75,6 +77,7 @@ def test_reduce_sum_preserves_rows_and_materializes_partial_only_through_boxing(
 
 @pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("lanes", [(8, ), (2, 4), (1, )])
+@pytest.mark.gpu
 def test_reduce_sum_packed_store_matches_scalar_kernel(tmp_path, dtype, lanes):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()
@@ -99,6 +102,7 @@ def test_reduce_sum_packed_store_matches_scalar_kernel(tmp_path, dtype, lanes):
 
 
 @pytest.mark.parametrize("axes,keep_dims", [((), False), ((1, ), True)])
+@pytest.mark.gpu
 def test_reduce_sum_packed_identity_and_retained_dimensions(tmp_path, axes, keep_dims):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()
@@ -116,6 +120,7 @@ def test_reduce_sum_packed_identity_and_retained_dimensions(tmp_path, axes, keep
 
 
 @pytest.mark.parametrize("reduce_split", [False, True])
+@pytest.mark.gpu
 def test_reduce_sum_packed_output_preserves_owner_coordinates_and_partial(tmp_path, reduce_split):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()

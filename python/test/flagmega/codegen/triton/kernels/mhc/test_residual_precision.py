@@ -14,6 +14,7 @@ from python.test.flagmega.ir.ops.nn.test_mhc_residual_precision import CollapseC
 
 @pytest.mark.parametrize("hc,hidden", [(4, 8), (3, 17)])
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16", "float16"])
+@pytest.mark.gpu
 def test_post_preserves_value_first_fma_and_store_dtype(tmp_path, hc, hidden, dtype):
     _skip_without_sm90(torch)
     host = {
@@ -37,6 +38,7 @@ def test_post_preserves_value_first_fma_and_store_dtype(tmp_path, hc, hidden, dt
         runtime.close()
 
 
+@pytest.mark.gpu
 def test_post_keeps_ascending_source_order_on_device(tmp_path):
     _skip_without_sm90(torch)
     host = {
@@ -56,6 +58,7 @@ def test_post_keeps_ascending_source_order_on_device(tmp_path):
 
 
 @pytest.mark.parametrize("lanes", [(), (8, ), (2, 4)])
+@pytest.mark.gpu
 def test_pre_rounds_only_the_collapse_input_and_keeps_sequential_fma(tmp_path, lanes):
     _skip_without_sm90(torch)
     streams = torch.zeros((1, 4, 8))

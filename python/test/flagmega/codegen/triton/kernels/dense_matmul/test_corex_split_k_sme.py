@@ -139,6 +139,7 @@ def _render(call, warps, owners):
     (520, 192, (4, 4), False, False, True),
     (768, 256, (2, 2), False, True, False),
 ])
+@pytest.mark.gpu
 def test_split_projection_matches_every_original_owner_partial(
     tmp_path,
     n,

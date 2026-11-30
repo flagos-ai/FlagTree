@@ -14,6 +14,7 @@ from triton.flagmega.runtime import load
 
 @pytest.mark.parametrize("collective", [False, True])
 @pytest.mark.parametrize("source_dtype,output_dtype", [("float32", "bfloat16"), ("bfloat16", "float32")])
+@pytest.mark.gpu
 def test_output_cast_preserves_input_rounding_and_uses_distinct_storage(tmp_path, collective, source_dtype,
                                                                         output_dtype):
     torch = pytest.importorskip("torch")

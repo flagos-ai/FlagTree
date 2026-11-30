@@ -26,6 +26,7 @@ from python.test.flagmega.devices import require_nvidia_sm90
     ((1, 1), (2, 3), True, False),
     ((), (), False, False),
 ])
+@pytest.mark.gpu
 def test_broadcast_to_local_kernel_preserves_shape_lanes_and_owners(tmp_path, shape, output_shape, vector, split):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()

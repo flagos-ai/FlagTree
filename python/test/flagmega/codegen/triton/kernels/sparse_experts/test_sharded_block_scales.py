@@ -45,6 +45,7 @@ def _module(definition, block, split_k, cyclic=False):
                                                 (SparseExpertsDown, True)])
 @pytest.mark.parametrize("block", (16, 128))
 @pytest.mark.parametrize("cyclic", (False, True))
+@pytest.mark.gpu
 def test_sharded_fp8_weights_use_global_scale_blocks(tmp_path, definition, split_k, block, cyclic):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

@@ -42,6 +42,7 @@ def test_numeric_cast_cannot_silently_repack_vector_elements(source_lanes, targe
 
 @pytest.mark.parametrize("shape", ((), (1, 4), (2, 1, 3)))
 @pytest.mark.parametrize("source,target", (("float32", "bfloat16"), ("bfloat16", "float32")))
+@pytest.mark.gpu
 def test_plain_vector_cast_executes_every_element_lane(tmp_path, shape, source, target):
     from triton.flagmega.artifacts import write_artifact
     from triton.flagmega.compiler import Compiler

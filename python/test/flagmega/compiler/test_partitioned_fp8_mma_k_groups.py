@@ -102,6 +102,7 @@ def test_rejects_unknown_K_group_row_mapping():
 @pytest.mark.parametrize('quantization', ('dynamic_fp8_sm90', 'dynamic_fp8'))
 @pytest.mark.parametrize('groups,tile', ((2, 32), (4, 32), (8, 16), (16, 16)))
 @pytest.mark.parametrize('row_order', ('group_major', 'n_major'))
+@pytest.mark.gpu
 def test_GPU_grouped_dot_preserves_K128_rounding_parts_tails_and_Graph(tmp_path, kind, quantization, groups, tile,
                                                                        row_order):
     _gpu_contract(tmp_path, kind, quantization, 'vector', 4, 16, 12288, 'warp', 4, tile, k_blocks_per_mma=groups,
@@ -110,6 +111,7 @@ def test_GPU_grouped_dot_preserves_K128_rounding_parts_tails_and_Graph(tmp_path,
 
 @pytest.mark.parametrize('kind', ('ordinary', 'persistent'))
 @pytest.mark.parametrize('quantization', ('dynamic_fp8_sm90', 'dynamic_fp8'))
+@pytest.mark.gpu
 def test_GPU_N_major_uses_enclosing_eight_warps_with_selected_four(tmp_path, kind, quantization):
     _gpu_contract(tmp_path, kind, quantization, 'vector', 4, 16, 12288, 'warp', 8, 32, k_blocks_per_mma=4,
                   k_group_row_order='n_major')

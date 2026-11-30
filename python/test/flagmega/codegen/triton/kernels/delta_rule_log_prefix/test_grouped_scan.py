@@ -19,6 +19,7 @@ def require_device():
 @pytest.mark.parametrize("mode", ["fast", "accurate"])
 @pytest.mark.parametrize("head,local", [(fm.SBP.broadcast(), False), (fm.SBP.split_contiguous((0, 1)), False),
                                         (fm.SBP.split_block_cyclic((0, ), 2), True)])
+@pytest.mark.gpu
 def test_scan_group_boundaries_padding_and_physical_storage(tmp_path, block, group, tokens, mode, head, local):
     torch = require_device()
     generator = torch.Generator().manual_seed(339)
@@ -29,6 +30,7 @@ def test_scan_group_boundaries_padding_and_physical_storage(tmp_path, block, gro
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.gpu
 def test_padding_does_not_add_epsilon_decay(tmp_path):
     torch = require_device()
     alpha = torch.zeros((1, 4))

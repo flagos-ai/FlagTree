@@ -17,6 +17,7 @@ from python.test.flagmega.gdn.recurrent_helpers import recurrent_case, recurrent
                           (8, 8, (2, 4), ()),  # Fully replicated state has only one elected writer.
                           (128, 128, (2, 4), (0, 1)),  # Many cache hits, followed by new calls.
                           ])
+@pytest.mark.gpu
 def test_projection_cache_respects_head_keys_and_call_lifetime(tmp_path, dimension, value_dimension, mesh, split_axes):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

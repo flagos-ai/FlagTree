@@ -35,6 +35,7 @@ def _module():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("backend", ["eager", "compiled"])
+@pytest.mark.gpu
 def test_native_input_rms_hierarchical_tree(tmp_path, backend):
     fixture = json.loads(
         (Path(__file__).resolve().parents[4] / "data" / "native_input_norm_hierarchical_tree.json").read_text())

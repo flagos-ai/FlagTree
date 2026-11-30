@@ -182,6 +182,7 @@ def projection_values(torch, graph):
         (5120, 1536, (2, 4), 16, True),
     ],
 )
+@pytest.mark.gpu
 def test_projection_complete_stage_bitwise(tmp_path, n, k, lanes, warps, distributed):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -344,6 +345,7 @@ def test_projection_rejects_unproved_physical_access(projection_raw, group, form
         _block_fp8_call(raw)
 
 
+@pytest.mark.gpu
 def test_projection_keeps_combined_scale_fma_cancellation(tmp_path):
     import numpy as np
 

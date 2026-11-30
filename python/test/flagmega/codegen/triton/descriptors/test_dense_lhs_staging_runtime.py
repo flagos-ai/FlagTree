@@ -13,6 +13,7 @@ from triton.flagmega.ir import DType
 from triton.flagmega.runtime import load
 
 
+@pytest.mark.gpu
 def test_registered_plain_async_row_matches_original_exactly_on_reuse(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

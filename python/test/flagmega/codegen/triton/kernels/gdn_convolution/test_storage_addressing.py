@@ -18,6 +18,7 @@ from python.test.flagmega.devices import require_nvidia_sm90
 @pytest.mark.parametrize("local_weight", [False, True])
 @pytest.mark.parametrize("local_result", [False, True])
 @pytest.mark.parametrize("tokens", [1, 3])
+@pytest.mark.gpu
 def test_channel_shards_respect_each_operand_storage(tmp_path, local_input, local_weight, local_result, tokens):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()

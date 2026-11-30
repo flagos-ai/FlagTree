@@ -49,6 +49,7 @@ def test_generic_norm_apply_source_consumes_mean_bias_and_outer_rows(tmp_path):
     assert "tl.maximum(norm_apply_variance, 0.0)" in source
 
 
+@pytest.mark.gpu
 def test_generic_norm_apply_matches_torch_on_h800(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -72,6 +73,7 @@ def test_generic_norm_apply_matches_torch_on_h800(tmp_path):
 
 
 @pytest.mark.parametrize("round_before_scale", [False, True])
+@pytest.mark.gpu
 def test_norm_apply_rounding_policy_is_executed_exactly(tmp_path, round_before_scale):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

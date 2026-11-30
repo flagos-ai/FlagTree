@@ -135,6 +135,7 @@ def test_qwen3_8_27b_sharded_codegen_uses_local_projection_and_state_abi():
     os.environ.get("FLAGMEGA_RUN_FULL_SHAPE") != "1",
     reason="set FLAGMEGA_RUN_FULL_SHAPE=1 to run the >3GB exact-shape H800 regression",
 )
+@pytest.mark.gpu
 def test_qwen3_8_27b_fp8_exact_shape_single_entry_runs_twice(tmp_path):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")

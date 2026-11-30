@@ -49,6 +49,7 @@ def test_qkv_ordered_contract_rejects_independent_k_shards():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("rows", (1, 32))
+@pytest.mark.gpu
 def test_ordered_qkv_matches_independent_bf16_projection(tmp_path, rows):
     generator = torch.Generator(device="cuda").manual_seed(509)
     x = torch.randn((rows, 2048), device="cuda", generator=generator).bfloat16()

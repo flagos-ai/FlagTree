@@ -56,6 +56,7 @@ def _compiler_for(target_name, *, supplied_model):
 
 
 @pytest.mark.parametrize("supplied_model", [False, True], ids=["default-distribution", "recipe-supplied-model"])
+@pytest.mark.gpu
 def test_two_layer_qwen3_runs_on_amd_rdna(tmp_path, supplied_model):
     target = _amd_rdna_target()
     if target is None:

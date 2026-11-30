@@ -60,6 +60,7 @@ def test_each_input_scale_requires_its_own_identity_proof(tmp_path, scale_name, 
     assert {node.args[1].id for node in divisions} == expected_scales
 
 
+@pytest.mark.gpu
 def test_float32_division_by_one_preserves_bits_at_numeric_boundaries():
     """Check the rewrite's number contract separately from expert GEMV tests."""
     torch = pytest.importorskip("torch")

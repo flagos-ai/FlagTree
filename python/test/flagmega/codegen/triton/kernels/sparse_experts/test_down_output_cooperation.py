@@ -159,6 +159,7 @@ def test_wide_tail_scale_addresses_stay_inside_the_scale_buffer(tmp_path):
         (384, 256, 1, False, (2, 4), False),
     ],
 )
+@pytest.mark.gpu
 def test_resident_down_cooperation_and_scale_block_tails(tmp_path, n, k, parts, rounded, lanes, shard_n):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")

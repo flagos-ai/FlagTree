@@ -24,6 +24,7 @@ torch = pytest.importorskip("torch")
     not os.environ.get("FLAGMEGA_QWEN3_8_FP8"),
     reason="set FLAGMEGA_QWEN3_8_FP8 to the official layer-0 checkpoint directory",
 )
+@pytest.mark.gpu
 def test_real_qwen3_8_27b_fp8_layer0_two_step_compile_run_and_reference(tmp_path):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")

@@ -62,6 +62,7 @@ def _render(call, corex, warps):
     ("dense_matmul_glu", "packed_k_major_gemv"),
 ])
 @pytest.mark.parametrize("seed,masked_tail", [(7, False), (32, False), (41, False), (71, True)])
+@pytest.mark.gpu
 def test_aligned_packed_gemv_preserves_all_results(tmp_path, family, variant, seed, masked_tail, qkv_n_lane=8,
                                                    source_active=True, output_width=None):
     torch = pytest.importorskip("torch")
@@ -125,6 +126,7 @@ def test_aligned_packed_gemv_preserves_all_results(tmp_path, family, variant, se
 
 
 @pytest.mark.parametrize("seed,masked_tail", [(7, False), (32, False), (41, False), (71, True)])
+@pytest.mark.gpu
 def test_batched_qkv_n4_groups_preserve_original_results(tmp_path, seed, masked_tail):
     test_aligned_packed_gemv_preserves_all_results(
         tmp_path,
@@ -137,6 +139,7 @@ def test_batched_qkv_n4_groups_preserve_original_results(tmp_path, seed, masked_
 
 
 @pytest.mark.parametrize("qkv_n_lane", [4, 8])
+@pytest.mark.gpu
 def test_batched_qkv_inactive_source_masks_nonfinite_weights(tmp_path, qkv_n_lane):
     test_aligned_packed_gemv_preserves_all_results(
         tmp_path,
@@ -163,6 +166,7 @@ def test_batched_qkv_selection_preserves_other_template_contracts(variant):
 
 
 @pytest.mark.parametrize("seed,masked_tail,width", [(7, False, 256), (32, True, 280), (41, False, 512)])
+@pytest.mark.gpu
 def test_projection_n256_rows_preserve_original_k64_tree(tmp_path, seed, masked_tail, width):
     test_aligned_packed_gemv_preserves_all_results(
         tmp_path,

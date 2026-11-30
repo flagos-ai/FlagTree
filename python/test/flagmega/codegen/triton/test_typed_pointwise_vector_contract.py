@@ -46,6 +46,7 @@ def test_scalar_only_pointwise_schemas_remain_explicit(op, shape):
 
 @pytest.mark.parametrize("op", ["math.add", "math.vectorized_binary", "math.vectorized_unary"])
 @pytest.mark.parametrize("shape", [(), (2, 7)])
+@pytest.mark.gpu
 def test_typed_pointwise_gpu_matches_independent_lane_reference(tmp_path, op, shape):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

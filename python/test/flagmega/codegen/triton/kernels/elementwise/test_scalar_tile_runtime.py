@@ -14,6 +14,7 @@ from triton.flagmega.runtime import load
 @pytest.mark.parametrize("shape", ((0, ), (1, ), (3, 17), (257, ), (4096, )))
 @pytest.mark.parametrize("variant", ("add", "mul", "silu", "cast"))
 @pytest.mark.parametrize("dtype", ("bfloat16", "float32"))
+@pytest.mark.gpu
 def test_unpacked_tensor_tiles_execute_exact_stores(tmp_path, shape, variant, dtype):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

@@ -92,6 +92,7 @@ def test_fresh_tp4_distribution_preserves_device_partial_before_fixed_collective
     ('persistent', 320, 80, 4, (2, 4), 4),
     ('ordinary', 4, 1, 2, (), 1),
 ])
+@pytest.mark.gpu
 def test_gpu_dynamic_projection_preserves_parts_lanes_tails_and_graph(tmp_path, kind, k, n, parts, lanes, splits):
     import torch
     from triton.flagmega.artifacts import write_artifact
@@ -157,6 +158,7 @@ def test_gpu_dynamic_projection_preserves_parts_lanes_tails_and_graph(tmp_path, 
 
 
 @pytest.mark.parametrize('k,parts,splits', [(2048, 1, 1), (8192, 4, 2)])
+@pytest.mark.gpu
 def test_gpu_nonperiodic_bf16_matches_stable_rounding_and_fp32_error_bound(tmp_path, k, parts, splits):
     """Use FP64 product sums and the actual FP32 reduction depth as an oracle.
 

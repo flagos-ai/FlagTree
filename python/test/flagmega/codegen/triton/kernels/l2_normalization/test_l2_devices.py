@@ -15,6 +15,7 @@ from python.test.flagmega.codegen.triton.kernels.l2_normalization.helpers import
 ))
 @pytest.mark.parametrize("local_input,local_result", ((False, False), (True, False), (False, True), (True, True)))
 @pytest.mark.parametrize("epsilon_mode,division", (("add", "reciprocal_multiply"), ("clamp", "divide")))
+@pytest.mark.gpu
 def test_l2_device_axes_tiles_and_physical_storage(tmp_path, shape, axes, split, local_input, local_result,
                                                    epsilon_mode, division):
     torch = pytest.importorskip("torch")

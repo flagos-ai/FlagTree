@@ -12,6 +12,7 @@ from triton.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonT
                                                 (520, 128, 'tl.float32', 'register_cancel'),
                                                 (768, 256, 'tl.float32', 'half_cancel'),
                                                 (792, 256, 'tl.float32', 'step_cancel')])
+@pytest.mark.gpu
 def test_wide_gemv_retains_canonical_stream_and_half_order(tmp_path, n, k, output, pattern):
     torch = pytest.importorskip('torch')
     if not torch.cuda.is_available() or not getattr(torch, 'corex', False):

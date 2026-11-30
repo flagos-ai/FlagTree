@@ -63,6 +63,7 @@ def _reusable_state_graph(head_axes, private_result=False):
 
 
 @pytest.mark.parametrize("head_axes", ((), (0, )))
+@pytest.mark.gpu
 def test_reusable_block_updates_only_selected_packed_layer_and_preserves_output_ownership(tmp_path, head_axes):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

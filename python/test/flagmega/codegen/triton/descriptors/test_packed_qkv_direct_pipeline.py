@@ -76,6 +76,7 @@ def test_direct_pipeline_describes_k_tail_without_padding_storage(kind, descript
 @pytest.mark.parametrize("kind", ("gemv", "mma"))
 @pytest.mark.parametrize("descriptor", ("single", "table"))
 @pytest.mark.parametrize("input_extent", (384, 1536, 4096))
+@pytest.mark.gpu
 def test_direct_pipeline_exact_k_tiles_and_empty_owners(kind, descriptor, input_extent, tmp_path):
     module = direct_module(kind, descriptor, input_extent)
     check_exact_coordinates_and_partials(module, direct_id(kind, descriptor), (2048, 384, 384), input_extent, tmp_path)

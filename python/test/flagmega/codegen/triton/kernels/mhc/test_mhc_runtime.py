@@ -131,6 +131,7 @@ def test_the_post_kernel_hoists_the_mixing_matrix_out_of_the_hidden_loop(tmp_pat
     assert tile_loop.count("tl.store(") == 1
 
 
+@pytest.mark.gpu
 def test_the_pre_kernel_matches_the_serving_runtime_reference(tmp_path):
     torch = pytest.importorskip("torch")
     _skip_without_sm90(torch)
@@ -154,6 +155,7 @@ def test_the_pre_kernel_matches_the_serving_runtime_reference(tmp_path):
     torch.testing.assert_close(outputs["pre_2"].cpu(), collapsed, rtol=1e-6, atol=1e-6)
 
 
+@pytest.mark.gpu
 def test_the_post_kernel_matches_the_serving_runtime_reference(tmp_path):
     torch = pytest.importorskip("torch")
     _skip_without_sm90(torch)
@@ -169,6 +171,7 @@ def test_the_post_kernel_matches_the_serving_runtime_reference(tmp_path):
     torch.testing.assert_close(outputs["mixed"].cpu(), expected, rtol=0, atol=8e-3)
 
 
+@pytest.mark.gpu
 def test_the_pre_kernel_sweeps_sinkhorn_in_the_reference_order(tmp_path):
     """Compare before the sweeps converge, where order and direction still show.
 
@@ -209,6 +212,7 @@ def test_the_reference_comb_is_doubly_stochastic(tmp_path):
 
 @pytest.mark.parametrize("lanes", [(8, ), (2, 4), (1, )])
 @pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+@pytest.mark.gpu
 def test_packed_pre_kernel_writes_the_same_scalars_without_a_pack_kernel(tmp_path, lanes, dtype):
     from math import prod
 

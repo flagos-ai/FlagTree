@@ -68,6 +68,7 @@ def _compile(tmp_path, dtype, algorithm="sqrt_div"):
 
 
 @pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+@pytest.mark.gpu
 def test_selected_sqrt_div_matches_independent_reference(tmp_path, dtype):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")

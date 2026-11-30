@@ -33,6 +33,7 @@ def ordered_reference(value, weight):
 
 @pytest.mark.parametrize("m,k,n", [(1, 4096, 24), (2, 1024, 8)])
 @pytest.mark.parametrize("warps", [4, 8])
+@pytest.mark.gpu
 def test_packed_threaded_fma_preserves_fp32_dot_order(tmp_path, m, k, n, warps):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")

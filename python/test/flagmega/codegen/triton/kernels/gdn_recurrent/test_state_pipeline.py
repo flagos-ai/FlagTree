@@ -21,6 +21,7 @@ from python.test.flagmega.gdn.recurrent_helpers import recurrent_case, recurrent
     (8, 8, (4, 4), 4, fm.SBP.split_contiguous((0, 1), granularity=4)),
     (8, 6, (1, 2), 4, fm.SBP.split_block_cyclic((0, 1), 4)),
 ])
+@pytest.mark.gpu
 def test_state_pipeline_matches_repeated_recurrence(tmp_path, dimension, value_dimension, mesh, tile, policy):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

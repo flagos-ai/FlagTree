@@ -213,6 +213,7 @@ def test_runtime_rejects_manifest_source_warp_mismatch(tmp_path, compiled):
 
 
 @pytest.mark.parametrize("export_mid", [True, False])
+@pytest.mark.gpu
 def test_device_serial_cut_preserves_intermediates_rebinding_and_graph(tmp_path, compiled, export_mid):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -315,6 +316,7 @@ def test_program_keeps_a_whole_structured_loop_and_reusable_body(tmp_path, stop)
 
 
 @pytest.mark.parametrize("stop", [0, 1, 3])
+@pytest.mark.gpu
 def test_device_program_loop_preserves_zero_and_multiple_trips(tmp_path, stop):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -342,6 +344,7 @@ def test_device_program_loop_preserves_zero_and_multiple_trips(tmp_path, stop):
         runtime.close()
 
 
+@pytest.mark.gpu
 def test_device_programs_keep_packed_mma_layouts_private(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

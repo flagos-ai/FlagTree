@@ -117,6 +117,7 @@ def test_shared_vector_output_survives_the_result_lane_rewrite():
     ((4103, ), (2, 4), (0, 0), (3, ), False),
     ((4103, ), (4, ), (0, ), (), True),
 ])
+@pytest.mark.gpu
 def test_device_result_mapping_writes_exact_addresses(tmp_path, shape, lanes, axes, old_lanes, packed_rhs):
     if not torch.cuda.is_available():
         pytest.skip('CUDA required')

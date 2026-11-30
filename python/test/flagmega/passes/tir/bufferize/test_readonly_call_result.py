@@ -54,6 +54,7 @@ def test_readonly_result_is_bound_to_rdata(level, nested):
 
 @pytest.mark.parametrize("level", ["fast", "optimized"])
 @pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.gpu
 def test_readonly_result_executes_with_real_constant_bytes(tmp_path, level, nested):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

@@ -18,6 +18,7 @@ from triton.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonT
     (128, 6144, "tl.float32", "tl.bfloat16"),
     (128, 512, "tl.float32", "cancellation"),
 ))
+@pytest.mark.gpu
 def test_sme_down_matches_original_results_and_statistics(tmp_path, n, k, projection, output):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or not getattr(torch, "corex", False):
@@ -78,6 +79,7 @@ def test_sme_down_matches_original_results_and_statistics(tmp_path, n, k, projec
 
 
 @pytest.mark.parametrize("n,k", ((32, 256), (128, 6144)))
+@pytest.mark.gpu
 def test_sme_down_all_ctas_preserve_outputs_statistics_and_guards(tmp_path, n, k):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or not getattr(torch, "corex", False):

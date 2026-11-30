@@ -82,6 +82,7 @@ def prepare(module, directory, inputs, state, output, *, target=None):
 
 
 @requires_nvidia_sm90
+@pytest.mark.gpu
 def test_noncontiguous_logical_layers_and_first_token_tail(tmp_path):
     config = DsaIndexerStateConfig((3, 7), 8, 4, 5)
     # Valid tensor views retain larger backing storage as a write canary. The
@@ -117,6 +118,7 @@ def test_noncontiguous_logical_layers_and_first_token_tail(tmp_path):
 @pytest.mark.parametrize("layer", [3, 7])
 @pytest.mark.parametrize("cooperative", [False, True])
 @pytest.mark.parametrize("reusable", [False, True])
+@pytest.mark.gpu
 def test_eight_updates_select_distinct_pools_and_keep_tail(tmp_path, layer, cooperative, reusable):
     config = DsaIndexerStateConfig((3, 7), 8, 4, 5)
     state = DsaIndexerState(torch.zeros((2, 8, 9), dtype=torch.bfloat16, device="cuda"),
@@ -152,6 +154,7 @@ def test_eight_updates_select_distinct_pools_and_keep_tail(tmp_path, layer, coop
 
 
 @requires_nvidia_sm90
+@pytest.mark.gpu
 def test_full_capacity_visibility_and_tail_in_reusable_worker(tmp_path):
     config = DsaIndexerStateConfig((3, 7), 4096, 128, 2051)
     packed = torch.zeros((2, 4096, 257), dtype=torch.bfloat16, device="cuda")

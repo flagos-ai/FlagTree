@@ -84,6 +84,7 @@ def test_mesh_dag_render_reload_and_typed_launch_verification(tmp_path):
         verified_kernel_programs(forged, kernels, module)
 
 
+@pytest.mark.gpu
 def test_mesh_dag_device_independent_numerics_and_cuda_graph(tmp_path):
     torch = pytest.importorskip('torch')
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

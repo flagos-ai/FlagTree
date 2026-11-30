@@ -48,6 +48,7 @@ def imported_moe(torch, tokens, shared_width):
 
 @pytest.mark.parametrize("tokens", [1, 3])
 @pytest.mark.parametrize("shared_width", [8, 12])
+@pytest.mark.gpu
 def test_imported_moe_keeps_shared_group_independent_on_device(tmp_path, tokens, shared_width):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

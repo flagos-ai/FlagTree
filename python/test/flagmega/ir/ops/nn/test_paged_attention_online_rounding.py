@@ -15,6 +15,7 @@ from python.test.flagmega.ir.ops.primitive_helpers import primitive_module
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.gpu
 def test_native_flash_attention_probability_rounding():
     fixture = json.loads(
         (Path(__file__).resolve().parents[3] / "data" / "native_flash_attention_online_bf16.json").read_text())
@@ -39,6 +40,7 @@ def test_native_flash_attention_probability_rounding():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
     "fixture_name", ["native_flash_attention_short_causal_tile.json", "native_flash_attention_fma_reciprocal.json"])
+@pytest.mark.gpu
 def test_native_short_causal_query_retains_mma_tile(fixture_name):
     fixture = json.loads((Path(__file__).resolve().parents[3] / "data" / fixture_name).read_text())
     q, k, v, expected = (torch.tensor(fixture[n], dtype=torch.bfloat16, device="cuda")

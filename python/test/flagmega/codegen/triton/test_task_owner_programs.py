@@ -105,6 +105,7 @@ def test_rejects_callee_tasks_without_a_program(compiled):
         describe_tir_package(replace(module, metadata=metadata))
 
 
+@pytest.mark.gpu
 def test_device_tasks_preserve_packed_output_and_guards(tmp_path, compiled):
     import torch
     from math import prod

@@ -34,6 +34,7 @@ def bind(runtime, inputs, packed):
 
 @requires_nvidia_sm90
 @pytest.mark.parametrize("packing", ["none", "explicit", "consumer"])
+@pytest.mark.gpu
 def test_one_prepared_kernel_switches_phase_without_reinterpreting_state(tmp_path, packing):
     packed = packing != "none"
     attrs = {
@@ -106,6 +107,7 @@ def nested_phase_module():
 
 
 @requires_nvidia_sm90
+@pytest.mark.gpu
 def test_materialized_phase_keeps_scalar_value_across_pooled_function_boundary(tmp_path):
     values = _values(torch, device="cuda", heads=2, dim=128)
     runtime = make_runtime(nested_phase_module(), tmp_path / "nested")

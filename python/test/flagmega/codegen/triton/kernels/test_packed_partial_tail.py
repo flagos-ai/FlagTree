@@ -11,6 +11,7 @@ from python.test.flagmega.devices import require_nvidia_sm90
 
 
 @pytest.mark.parametrize("k,n,output_split", [(64, 8, False), (96, 24, False), (96, 48, True)])
+@pytest.mark.gpu
 def test_packed_partial_projection_masks_local_output_and_reduction_tails(tmp_path, k, n, output_split):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()

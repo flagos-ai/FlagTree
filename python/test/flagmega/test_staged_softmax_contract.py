@@ -53,6 +53,7 @@ def test_grouped_softmax_short_rows_keep_selection_order(experts):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.gpu
 def test_grouped_softmax_routing_matches_native_cuda(tmp_path):
     logits, expected, expected_ids = gold("cuda")
     artifact = write_artifact(Compiler().compile(module()).module, tmp_path / "artifact", target="nvidia-sm90",
@@ -73,6 +74,7 @@ def test_grouped_softmax_routing_matches_native_cuda(tmp_path):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.gpu
 def test_grouped_softmax_eager_matches_native_cuda():
     logits, expected, ids = gold("cuda")
     actual = TorchEvaluator(DictWeightResolver({})).run(module(), {"logits": logits})

@@ -43,6 +43,7 @@ def _module(*, canonical_up=False, gate_limit=None, up_limit=None):
 @pytest.mark.parametrize("variant", ("tir.matmul_glu.simt", "tir.matmul_glu.mma"))
 @pytest.mark.parametrize("canonical_up", (False, True))
 @pytest.mark.parametrize("limits", ((None, None), (.75, .5)))
+@pytest.mark.gpu
 def test_output_shards_use_compact_fp8_weight_rows(tmp_path, variant, canonical_up, limits):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

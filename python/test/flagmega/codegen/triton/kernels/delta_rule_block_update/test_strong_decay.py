@@ -32,6 +32,7 @@ def test_eager_strong_decay_keeps_zero_key_update_finite():
     assert torch.count_nonzero(state) == 0
 
 
+@pytest.mark.gpu
 def test_device_strong_decay_keeps_zero_key_update_finite(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -49,6 +50,7 @@ def test_device_strong_decay_keeps_zero_key_update_finite(tmp_path):
     assert resources["spill_bytes"] == 0
 
 
+@pytest.mark.gpu
 def test_two_full_blocks_in_reusable_function_keep_strict_resources(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -70,6 +72,7 @@ def test_two_full_blocks_in_reusable_function_keep_strict_resources(tmp_path):
     assert resources["spill_bytes"] == 0
 
 
+@pytest.mark.gpu
 def test_broadcast_packed_state_in_reusable_function_keeps_strict_resources(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

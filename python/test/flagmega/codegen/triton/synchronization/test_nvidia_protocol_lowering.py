@@ -20,6 +20,7 @@ def _grid_protocol_witness(buf, out, MESH: tl.constexpr):
 
 
 @pytest.mark.parametrize("axis_group", (False, True))
+@pytest.mark.gpu
 def test_cooperative_grid_protocol_matches_lowered_cta_barriers(monkeypatch, tmp_path, axis_group):
     from triton import _flagtree_backend
     from triton._C.libtriton import ir

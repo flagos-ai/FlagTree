@@ -21,6 +21,7 @@ from python.test.flagmega.codegen.triton.kernels.test_mla_head_codegen import co
         ("expand_value", True, True, False, True, False, (2, 4), (4, )),
     ],
 )
+@pytest.mark.gpu
 def test_device_head_ownership_preserves_all_outputs(tmp_path, direction, fp8, cyclic, staged, scale_sharded, reusable,
                                                      lanes, output_lanes):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

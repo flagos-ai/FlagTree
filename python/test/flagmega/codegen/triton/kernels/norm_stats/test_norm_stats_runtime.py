@@ -61,6 +61,7 @@ def test_generic_norm_stats_compiles_without_a_collective_private_workspace(
         ((2, 3, 16), -1, False),
     ),
 )
+@pytest.mark.gpu
 def test_generic_norm_stats_matches_torch_on_h800(
     tmp_path,
     shape,

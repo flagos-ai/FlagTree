@@ -105,6 +105,7 @@ def test_partial_reduction_does_not_absorb_numeric_boundaries():
 @pytest.mark.parametrize('mode,tiled', [('broadcast', False), ('broadcast_vector', False), ('reduce', False),
                                         ('reduce_post', False), ('reduce', True), ('reduce_post', True),
                                         ('reduce_identity', False), ('reduce_identity_post', True)])
+@pytest.mark.gpu
 def test_device_numeric_boundaries_preserve_all_output_bits(mode, tiled, tmp_path):
     import torch
     from math import prod

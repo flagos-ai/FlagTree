@@ -20,6 +20,7 @@ from python.test.flagmega.devices import requires_nvidia_sm90
 @pytest.mark.parametrize("lanes", [(), (2, 4)])
 @pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize("placement", [None, fm.Placement((8, 16), "yx", "bb")])
+@pytest.mark.gpu
 def test_device_projection_preserves_interleaved_rows_and_lanes(tmp_path, direction, lanes, fp8, placement):
     source = graph(direction, lanes, input_lanes=(2, 4), fp8=fp8, tokens=1, placement=placement)
     compiled = Compiler(CompileOptions(placement=placement)).compile(source).module

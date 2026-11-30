@@ -181,6 +181,7 @@ def test_mixed_mesh_namespaces_keep_program_template_flags(tmp_path):
     assert any(isinstance(node, ast.FunctionDef) and node.name == "_flagmega_silu" for node in builder.body)
 
 
+@pytest.mark.gpu
 def test_device_reuses_unchanged_program_compilation(tmp_path, monkeypatch):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

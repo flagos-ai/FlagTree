@@ -277,6 +277,7 @@ def test_uniform_fixed_loop_stays_a_whole_execution_region(stop):
 
 
 @pytest.mark.parametrize('stop', [0, 1, 3])
+@pytest.mark.gpu
 def test_device_uniform_fixed_loop_preserves_recurrence(tmp_path, stop):
     torch = pytest.importorskip('torch')
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -304,6 +305,7 @@ def test_device_uniform_fixed_loop_preserves_recurrence(tmp_path, stop):
 
 @pytest.mark.parametrize('kind,work_size,cap', [('ordinary', 4096, None), ('persistent', 4096, 7),
                                                 ('ordinary', 131072, None), ('persistent', 4103, 2)])
+@pytest.mark.gpu
 def test_device_mesh_cuts_preserve_values_rebinding_and_graph(tmp_path, kind, work_size, cap):
     torch = pytest.importorskip('torch')
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

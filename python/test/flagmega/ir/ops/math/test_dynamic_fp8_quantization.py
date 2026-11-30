@@ -8,6 +8,7 @@ from triton.flagmega.ir.ops.math._block_scaled import dynamic_block_quant_dequan
 
 @pytest.mark.parametrize("dtype_name", ("bfloat16", "float32"))
 @pytest.mark.parametrize("sign", (-1, 1))
+@pytest.mark.gpu
 def test_dynamic_quantization_keeps_exact_scale_ties_on_cpu_and_cuda(dtype_name, sign):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

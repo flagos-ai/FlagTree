@@ -14,6 +14,7 @@ from python.test.flagmega.devices import require_nvidia_sm90
 
 @pytest.mark.parametrize("index", [None, 0, 1, 2])
 @pytest.mark.parametrize("reusable", [False, True])
+@pytest.mark.gpu
 def test_reference_subspan_updates_only_selected_layer_across_invocations(tmp_path, index, reusable):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()

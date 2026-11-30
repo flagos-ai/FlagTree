@@ -75,6 +75,7 @@ def test_generated_handle_arguments_have_a_runtime_abi(tmp_path):
     assert 'device_dptr: tl.constexpr' not in (tmp_path / package['source']).read_text()
 
 
+@pytest.mark.gpu
 def test_context_addresses_do_not_recompile_the_same_generated_kernel(tmp_path):
     torch = pytest.importorskip('torch')
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -96,6 +97,7 @@ def test_context_addresses_do_not_recompile_the_same_generated_kernel(tmp_path):
     assert hashes[0] == hashes[1], 'The same kernel was specialized on process-local communication addresses'
 
 
+@pytest.mark.gpu
 def test_injected_context_mode_has_a_distinct_compilation_identity(tmp_path):
     torch = pytest.importorskip('torch')
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

@@ -10,6 +10,7 @@ from python.test.flagmega.gdn.recurrent_helpers import recurrent_case, recurrent
 @pytest.mark.parametrize("mode", ["clamp", "add"])
 @pytest.mark.parametrize("round_qk,round_beta,round_core", [(False, True, False), (False, True, True),
                                                             (True, False, True), (True, False, False)])
+@pytest.mark.gpu
 def test_recurrent_storage_boundaries_on_device(tmp_path, mode, round_qk, round_beta, round_core):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

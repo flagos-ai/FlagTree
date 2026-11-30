@@ -15,6 +15,7 @@ from .conftest import partial_sum_module
     (25, (0, ), False),
     (17, (1, ), True),
 ])
+@pytest.mark.gpu
 def test_partial_reduce_preserves_group_owners_and_ragged_output(tmp_path, values, axes, use_mean):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

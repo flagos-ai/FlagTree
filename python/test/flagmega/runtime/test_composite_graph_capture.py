@@ -55,6 +55,7 @@ def test_dsa_default_validation_still_rejects_invalid_capacity():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("with_dsa", (False, True))
+@pytest.mark.gpu
 def test_prepared_composite_captures_and_replays_both_phases(tmp_path, with_dsa):
     module = graph()
     if with_dsa:

@@ -11,6 +11,7 @@ from triton.flagmega.ir import DType
 from triton.flagmega.runtime import load
 
 
+@pytest.mark.gpu
 def test_packed_qkv_mma_pipeline_matches_torch_on_sm90(
     tmp_path,
     packed_qkv_mma_pipeline_module,
@@ -65,6 +66,7 @@ def test_packed_qkv_mma_pipeline_matches_torch_on_sm90(
 
 
 @pytest.mark.parametrize("warps", (8, 16))
+@pytest.mark.gpu
 def test_packed_qkv_mma_uses_the_execution_warp_count(tmp_path, warps):
     from triton.flagmega.targets import NvidiaSm90Target
     from .conftest import _packed_qkv_mma_pipeline_module

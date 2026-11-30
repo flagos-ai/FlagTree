@@ -22,6 +22,7 @@ from triton.flagmega.targets.portable_triton_implementations import portable_tri
     "packed_tensor_descriptor_table_paired_smem_pipeline_inline_gemv",
 ))
 @pytest.mark.parametrize("unroll", (1, 4))
+@pytest.mark.gpu
 def test_glu_partial_unroll_matches_torch_after_resume(tmp_path, suffix, unroll):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

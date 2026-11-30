@@ -84,6 +84,7 @@ def test_qkv_formal_uses_closed_call_alignment_proof():
 
 @pytest.mark.parametrize("k,n_lane,active_k,cancel", [(128, 4, 128, False), (192, 8, 173, False),
                                                       (2048, 4, 2048, False), (192, 4, 177, True), (192, 8, 0, False)])
+@pytest.mark.gpu
 def test_qkv_sme_matches_original_folds_and_owner_outputs(tmp_path, k, n_lane, active_k, cancel):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or not getattr(torch, "corex", False):

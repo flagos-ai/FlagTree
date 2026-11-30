@@ -94,6 +94,7 @@ def test_load_reserves_and_initializes_persistent_window_tail(monkeypatch):
 
 
 @pytest.mark.skipif(torch.version.cuda is None or not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.gpu
 def test_symmetric_window_starts_at_the_cuda_allocation_base(monkeypatch):
     monkeypatch.setattr(tle.communication, "enabled", True)
     initialized = []

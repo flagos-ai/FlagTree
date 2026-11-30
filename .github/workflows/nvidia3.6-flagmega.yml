@@ -87,7 +87,7 @@ jobs:
           # Reuse the runner's CUDA PyTorch. Install the newer protobuf required
           # by FlagMega's OR-Tools in this job's environment.
           PIP_CONSTRAINT=/dev/null MAX_JOBS=32 python3 -m pip install \
-            '.[flagmega]' pytest safetensors --no-build-isolation -v
+            '.[flagmega]' pytest 'pytest-xdist>=3.2' safetensors --no-build-isolation -v
           echo "FLAGMEGA_VENV=$FLAGMEGA_VENV" >> "$GITHUB_ENV"
 
       - name: Clear cache if ClearCache label present
@@ -101,6 +101,9 @@ jobs:
         if: ${{ steps.check_backend.outputs.should_skip != 'true' }}
         env:
           DIST_DEV: '1'
+          OMP_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
         shell: bash
         run: |
           source ~/env.sh
@@ -111,4 +114,38 @@ jobs:
           if not Distributed().is_available:
               raise RuntimeError("FlagMega CI requires a complete FlagCX installation")
           PY
-          python3 -m pytest --durations=30 -m 'not multi_gpu' python/test/flagmega
+
+          if [[ -v CUDA_VISIBLE_DEVICES ]]; then
+            IFS=, read -ra gpu_devices <<< "$CUDA_VISIBLE_DEVICES"
+          else
+            mapfile -t gpu_devices < <(nvidia-smi --query-gpu=uuid --format=csv,noheader)
+          fi
+          if (( ${#gpu_devices[@]} == 0 )); then
+            echo "::error::No CUDA devices are available for the FlagMega GPU tests"
+            exit 1
+          fi
+          exclusive_workers=()
+          shared_workers=()
+          for device in "${gpu_devices[@]}"; do
+            worker=(--tx "popen//env:CUDA_VISIBLE_DEVICES=$device")
+            exclusive_workers+=("${worker[@]}")
+            # Overlap host-side compilation for tests that can share a GPU.
+            shared_workers+=("${worker[@]}" "${worker[@]}" "${worker[@]}" "${worker[@]}")
+          done
+
+          tests=(--durations=20 python/test/flagmega)
+          CUDA_VISIBLE_DEVICES= python3 -m pytest "${tests[@]}" \
+            -n 12 --dist worksteal -m 'not gpu and not multi_gpu' &
+          cpu_pid=$!
+
+          exclusive_status=0
+          python3 -m pytest "${tests[@]}" "${exclusive_workers[@]}" \
+            --dist worksteal -m 'gpu and gpu_exclusive and not multi_gpu' || exclusive_status=$?
+          gpu_status=0
+          python3 -m pytest "${tests[@]}" \
+            "${shared_workers[@]}" --dist worksteal -m 'gpu and not gpu_exclusive and not multi_gpu' || gpu_status=$?
+          cpu_status=0
+          wait "$cpu_pid" || cpu_status=$?
+
+          echo "FlagMega test exit codes (CPU $cpu_status, shared GPU $gpu_status, exclusive GPU $exclusive_status)"
+          (( cpu_status == 0 && gpu_status == 0 && exclusive_status == 0 ))

@@ -11,6 +11,7 @@ from triton.flagmega.runtime import load
 
 
 @pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.gpu
 def test_accurate_silu_matches_independent_native_formula(tmp_path, fused):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

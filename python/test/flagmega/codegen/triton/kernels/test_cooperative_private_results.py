@@ -61,6 +61,7 @@ def test_normal_codegen_keeps_owner_local_cooperative_results_private(tmp_path, 
 
 
 @pytest.mark.parametrize("family", ("block_fp8", "matmul_glu", "sparse_experts_gate_up"))
+@pytest.mark.gpu
 def test_private_merge_matches_shared_stage_and_preserves_guards(tmp_path, family):
     from math import prod
 

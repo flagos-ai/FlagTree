@@ -12,6 +12,7 @@ from python.test.flagmega.devices import require_nvidia_sm90
 
 @pytest.mark.parametrize("n,k", [(2048, 2048), (80, 320), (2056, 528)])
 @pytest.mark.parametrize("tile_n,block_k", [(16, 128), (32, 128), (64, 256)])
+@pytest.mark.gpu
 def test_packed_compute_tile_matches_reference_with_local_and_reduction_tails(
     tmp_path,
     compile_packed_projection,

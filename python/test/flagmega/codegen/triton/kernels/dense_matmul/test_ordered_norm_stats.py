@@ -12,6 +12,7 @@ from triton.flagmega.runtime import load
 
 @pytest.mark.parametrize("rows,split_rows,residual_dtype", [(1, False, "bfloat16"), (32, False, "bfloat16"),
                                                             (32, True, "bfloat16"), (32, True, "float32")])
+@pytest.mark.gpu
 def test_ordered_norm_stats_preserves_each_row(tmp_path, rows, split_rows, residual_dtype):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

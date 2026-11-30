@@ -186,6 +186,7 @@ def test_glu_candidate_preserves_quantization_domain(k, block_k, quantization, s
     [(72, 256, 8, False, (None, None)), (512, 4096, 8, True, (10.0, 10.0)), (3072, 4096, 8, True, (10.0, 10.0)),
      (768, 1536, 16, True, (0.75, 0.5))],
 )
+@pytest.mark.gpu
 def test_glu_complete_stage_bitwise(tmp_path, n, k, warps, distributed, limits):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -344,6 +345,7 @@ def test_glu_rejects_unproved_physical_access(glu_raw, group, formal, changes):
         _matmul_glu_call(raw)
 
 
+@pytest.mark.gpu
 def test_glu_combined_scale_cancellation_and_bf16_postops(tmp_path):
     import numpy as np
 

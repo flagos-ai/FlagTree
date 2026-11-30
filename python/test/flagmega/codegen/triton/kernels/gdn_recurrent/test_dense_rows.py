@@ -9,6 +9,7 @@ from python.test.flagmega.codegen.triton.kernels.gdn_recurrent.projection_helper
 
 @pytest.mark.parametrize("value_tile,k,tile_k", [(4, 32, 128), (8, 2056, 1024), (16, 2048, 512)])
 @pytest.mark.parametrize("case", ["uniform", "inactive_first", "empty", "mixed"])
+@pytest.mark.gpu
 def test_dense_projection_has_exact_dyadic_results(tmp_path, value_tile, k, tile_k, case):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

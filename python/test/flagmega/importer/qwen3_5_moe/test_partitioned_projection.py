@@ -48,6 +48,7 @@ def test_partitioned_projection_declares_one_final_rounding_boundary():
     assert output.op == "tensors.cast" and output.attrs["rounding_contract"] == "preserve"
 
 
+@pytest.mark.gpu
 def test_partitioned_gdn_projection_matches_native_cuda(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -79,6 +80,7 @@ def test_partitioned_gdn_projection_matches_native_cuda(tmp_path):
         runtime.close()
 
 
+@pytest.mark.gpu
 def test_partitioned_projection_after_vectorized_normalization_cuda(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

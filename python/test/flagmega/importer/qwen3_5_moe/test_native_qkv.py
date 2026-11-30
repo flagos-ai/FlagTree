@@ -79,6 +79,7 @@ def test_native_projection_matches_four_way_reference_across_state_updates(profi
                                        atol=0)
 
 
+@pytest.mark.gpu
 def test_selected_native_qkv_and_gate_execute_exact_binary_fraction_inputs(tmp_path):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA required")

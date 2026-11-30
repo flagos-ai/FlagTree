@@ -49,6 +49,7 @@ def test_complete_root_pipeline_projects_its_resources(compile_pipeline_module):
 
 
 @pytest.mark.parametrize("reusable,wrapper_depth", [(False, 0), (True, 0), (True, 1)])
+@pytest.mark.gpu
 def test_root_pipeline_program_runs_with_strict_resources(tmp_path, compile_pipeline_module, reusable, wrapper_depth):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

@@ -10,6 +10,7 @@ from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import s
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 @pytest.mark.parametrize("round_projections,round_activation", [(False, False), (True, False), (False, True),
                                                                 (True, True)])
+@pytest.mark.gpu
 def test_gate_up_device_explicit_rounding_boundaries(tmp_path, dtype, round_projections, round_activation):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
@@ -22,6 +23,7 @@ def test_gate_up_device_explicit_rounding_boundaries(tmp_path, dtype, round_proj
 
 
 @pytest.mark.parametrize("packed,distribution", [(False, "token_output"), (True, "token_output"), (True, None)])
+@pytest.mark.gpu
 def test_gate_up_device_preserves_vector_and_distributed_feature_coordinates(tmp_path, packed, distribution):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
@@ -33,6 +35,7 @@ def test_gate_up_device_preserves_vector_and_distributed_feature_coordinates(tmp
 
 
 @pytest.mark.parametrize("tokens,hidden,intermediate", [(2, 513, 35), (0, 72, 40)])
+@pytest.mark.gpu
 def test_gate_up_device_masks_non_multiple_tiles_and_empty_tokens(tmp_path, tokens, hidden, intermediate):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

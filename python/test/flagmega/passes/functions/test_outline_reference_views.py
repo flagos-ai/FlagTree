@@ -75,6 +75,7 @@ def test_one_effect_stage_returning_a_tuple_keeps_reference_view_identity():
 
 
 @pytest.mark.parametrize("single_effect", [False, True])
+@pytest.mark.gpu
 def test_device_state_views_preserve_ordered_updates(tmp_path, single_effect):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

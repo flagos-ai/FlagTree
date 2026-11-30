@@ -16,6 +16,7 @@ BASE = "tir.dense_matmul.packed_tensor_descriptor_table_smem_pipeline_gemv_norm_
 
 
 @pytest.mark.parametrize("k", (1024, 2048, 6144, 8192))
+@pytest.mark.gpu
 def test_async_lhs_is_bitwise_equal_to_sync_across_changed_inputs(tmp_path, k):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

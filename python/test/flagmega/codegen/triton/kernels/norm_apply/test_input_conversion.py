@@ -72,12 +72,16 @@ def norm_graph(*, explicit, lanes=(), use_mean=False, round_before_scale=False, 
 @pytest.mark.parametrize("lanes", [(), (8, )])
 @pytest.mark.parametrize("use_mean,round_before_scale", [(False, False), (False, True), (True, False), (True, True)])
 @pytest.mark.parametrize("family", ["local", "stats", "add"])
+@pytest.mark.gpu
+@pytest.mark.gpu_exclusive
 def test_input_rounding_matches_explicit_gpu_conversion(tmp_path, lanes, use_mean, round_before_scale, family):
     _compare_input_conversion(tmp_path, lanes, use_mean, round_before_scale, family)
 
 
 @pytest.mark.parametrize("lanes", [(), (8, )])
 @pytest.mark.parametrize("use_mean,round_before_scale", [(False, False), (False, True), (True, False), (True, True)])
+@pytest.mark.gpu
+@pytest.mark.gpu_exclusive
 def test_input_widening_matches_explicit_gpu_conversion(tmp_path, lanes, use_mean, round_before_scale):
     _compare_input_conversion(tmp_path, lanes, use_mean, round_before_scale, "local", source_dtype="bfloat16",
                               virtual_dtype="float32")

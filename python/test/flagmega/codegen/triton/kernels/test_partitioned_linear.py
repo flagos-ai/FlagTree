@@ -35,6 +35,7 @@ def test_normal_compiler_and_emitted_checkpoint(tmp_path, k, variant):
     (4096, 80, 4, True),
     (2048, 4096, 1, True),
 ])
+@pytest.mark.gpu
 def test_artifact_gpu_preserves_rounded_parts_and_guards(tmp_path, k, n, parts, packed):
     import torch
 

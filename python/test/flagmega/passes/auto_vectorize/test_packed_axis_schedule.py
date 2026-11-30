@@ -41,6 +41,7 @@ def test_noncontiguous_axis_selection_survives_in_executable_tir():
     assert fm.logical_type(module.node_map[output].type) == fm.tensor_type("bfloat16", (3, 17))
 
 
+@pytest.mark.gpu
 def test_noncontiguous_axis_selection_executes_on_h800(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

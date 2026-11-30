@@ -98,6 +98,7 @@ def cuda_projection(value, weight, scale):
                                             ("partitioned_sparse_experts_down", False),
                                             ("partitioned_sparse_experts_down", True)])
 @pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.gpu
 def test_wgmma_expert_projection_matches_cuda(tmp_path, family, rounded, packed):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")

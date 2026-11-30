@@ -51,6 +51,7 @@ def route_module(*, mesh=(2, 2, 2), cyclic=True, exported=False):
 
 @pytest.mark.parametrize("cyclic", [False, True])
 @pytest.mark.parametrize("mesh", [(2, 2, 2), (4, 2, 2)])
+@pytest.mark.gpu
 def test_route_and_k_parallel_fused_pipeline_masks_inactive_slots(tmp_path, mesh, cyclic):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
@@ -62,6 +63,7 @@ def test_route_and_k_parallel_fused_pipeline_masks_inactive_slots(tmp_path, mesh
 
 @pytest.mark.parametrize("definition", [SparseExpertsDispatch, SparseExpertsCombine])
 @pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.gpu
 def test_standalone_route_stages_with_cyclic_owners(tmp_path, definition, packed):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

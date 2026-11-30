@@ -19,6 +19,7 @@ from python.test.flagmega.codegen.triton.kernels.kda_gated_recurrent_core.test_k
 @pytest.mark.parametrize('packing', ['scalar', 'direct', 'demand', 'head_split'])
 @pytest.mark.parametrize('initial_state', ['zero', 'nonzero', 'subnormal_update'])
 @pytest.mark.parametrize('l2norm', [False, True])
+@pytest.mark.gpu
 def test_chunk_device_numerics_and_abi(tmp_path, packing, initial_state, l2norm):
     torch = pytest.importorskip('torch')
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

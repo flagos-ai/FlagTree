@@ -97,6 +97,7 @@ def test_compact_traversal_cpu_semantics_and_typed_reload(tmp_path):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("slots", [(0, 1, 2), (64, 65, 66), (0, 65, 129)])
+@pytest.mark.gpu
 def test_device_online_contract_handles_empty_and_multiple_tiles(tmp_path, slots):
     config, state, query, topk = inputs("cuda", slots)
     output = torch.empty_like(query)

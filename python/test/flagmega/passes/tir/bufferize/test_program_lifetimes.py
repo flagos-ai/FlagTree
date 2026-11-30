@@ -153,6 +153,7 @@ def test_incomplete_or_invalid_legalized_entry_partitions_are_rejected_before_al
 
 
 @pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.gpu
 def test_device_private_frame_reuse_preserves_distinct_outputs_and_graph(tmp_path, ordered):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

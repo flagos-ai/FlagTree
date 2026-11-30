@@ -14,6 +14,7 @@ from python.test.flagmega.devices import require_nvidia_sm90
 @pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("lanes", [(8, ), (2, 4)])
 @pytest.mark.parametrize("split", [False, True])
+@pytest.mark.gpu
 def test_vector_sigmoid_is_bitwise_identical_to_scalar_kernel(tmp_path, dtype, lanes, split):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()

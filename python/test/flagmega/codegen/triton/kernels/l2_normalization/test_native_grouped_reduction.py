@@ -12,6 +12,7 @@ from python.test.flagmega.codegen.triton.kernels.l2_normalization.helpers import
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.gpu
 def test_native_contiguous_group_accumulation(tmp_path):
     fixture = json.loads(
         (Path(__file__).resolve().parents[4] / "data" / "native_l2_contiguous_groups.json").read_text())

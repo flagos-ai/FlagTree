@@ -137,6 +137,7 @@ def test_rejected_projection_predicate_preserves_the_chain():
 
 
 @pytest.mark.parametrize('case', ['refine', 'block_coarsen'])
+@pytest.mark.gpu
 def test_device_rounding_across_view_matches_unfused_kernel(case, tmp_path):
     import torch
     from math import prod

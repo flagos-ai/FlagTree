@@ -59,6 +59,7 @@ def _fixture(tmp_path, *, axis=0, cyclic=False, reshape=False):
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("axis,cyclic,reshape", [(0, False, False), (1, False, False), (0, True, False),
                                                  (0, False, True)])
+@pytest.mark.gpu
 def test_source_snapshots_load_exact_dense_chip_layout(tmp_path, axis, cyclic, reshape, device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA source transfer requires a GPU")
@@ -207,6 +208,7 @@ def test_source_snapshots_are_preserved_by_private_artifact_cache(tmp_path):
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("lanes,axes", [((2, 2), (0, 1)), ((2, 2), (1, 1))])
+@pytest.mark.gpu
 def test_permuted_vector_packing_transfers_without_cpu_reordering(tmp_path, device, lanes, axes):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA source transfer requires a GPU")

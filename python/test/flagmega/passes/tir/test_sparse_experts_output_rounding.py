@@ -116,6 +116,7 @@ def test_pattern_distinguishes_output_rounding_contract():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("lanes", [(), (2, 4)])
 @pytest.mark.parametrize("round_weighted", [False, True])
+@pytest.mark.gpu
 def test_device_complete_route_sum_rounds_once_and_preserves_guards(tmp_path, lanes, round_weighted):
     from triton.flagmega.artifacts import write_artifact
     from triton.flagmega.compiler import Compiler

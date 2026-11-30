@@ -50,6 +50,7 @@ def pipeline_target(*, block_k=None, stages=None):
 @pytest.mark.parametrize("definition", (SparseExpertsGateUp, SparseExpertsDown))
 @pytest.mark.parametrize("dtype", ("bfloat16", "float32"))
 @pytest.mark.parametrize("packed", (False, True))
+@pytest.mark.gpu
 def test_pipeline_ragged_tiles_and_numerical_boundaries(definition, dtype, packed, monkeypatch, tmp_path):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()
@@ -98,6 +99,7 @@ def distributed_stage(definition, dtype, partition):
                          ((SparseExpertsGateUp, "route"), (SparseExpertsGateUp, "output"), (SparseExpertsDown, "route"),
                           (SparseExpertsDown, "output"), (SparseExpertsDown, "split_k")))
 @pytest.mark.parametrize("dtype", ("bfloat16", "float32"))
+@pytest.mark.gpu
 def test_pipeline_ragged_owners_and_explicit_partial(definition, partition, dtype, monkeypatch, tmp_path):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()
@@ -113,6 +115,7 @@ def test_pipeline_ragged_owners_and_explicit_partial(definition, partition, dtyp
 
 @pytest.mark.parametrize("definition", (SparseExpertsGateUp, SparseExpertsDown))
 @pytest.mark.parametrize("dtype", ("bfloat16", "float32"))
+@pytest.mark.gpu
 def test_pipeline_large_shared_tile_uses_multiple_tma_boxes(definition, dtype, monkeypatch, tmp_path):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()
@@ -125,6 +128,7 @@ def test_pipeline_large_shared_tile_uses_multiple_tma_boxes(definition, dtype, m
 
 @pytest.mark.parametrize("definition", (SparseExpertsGateUp, SparseExpertsDown))
 @pytest.mark.parametrize("view_kind", ("materialized", "alias"))
+@pytest.mark.gpu
 def test_pipeline_reads_router_ids_written_in_the_same_invocation(definition, view_kind, tmp_path):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()
@@ -216,6 +220,7 @@ def test_pipeline_reads_router_ids_written_in_the_same_invocation(definition, vi
 
 @pytest.mark.parametrize("tokens", (1, 3))
 @pytest.mark.parametrize("shared_width", (16, 24))
+@pytest.mark.gpu
 def test_pipeline_imported_moe_with_independent_shared_width(tokens, shared_width, monkeypatch, tmp_path):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()

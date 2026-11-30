@@ -14,6 +14,7 @@ from .test_empty_call_frame import empty_chain
 @pytest.mark.parametrize("level", ["fast", "optimized"])
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("distributed", [False, True])
+@pytest.mark.gpu
 def test_empty_call_frames_execute_without_access(tmp_path, level, nested, distributed):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

@@ -38,6 +38,7 @@ def test_zero_epsilon_log_domain_propagates_instead_of_silent_clamping():
     assert torch.isnan(actual[0, 1]).all()
 
 
+@pytest.mark.gpu
 def test_cuda_fast_log2_matches_declared_approximate_prefix():
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

@@ -125,6 +125,7 @@ def test_candidate_checks_each_fp32_subdot_geometry(tmp_path, k, parts, expected
     "k,n,parts,lanes",
     [(320, 83, 4, ()), (4096, 83, 4, ()), (4096, 80, 4, (2, 4)), (12288, 80, 4, (2, 4)), (2048, 4096, 1, (2, 4))],
 )
+@pytest.mark.gpu
 def test_device_subdots_round_once_and_keep_guards(tmp_path, k, n, parts, lanes):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")

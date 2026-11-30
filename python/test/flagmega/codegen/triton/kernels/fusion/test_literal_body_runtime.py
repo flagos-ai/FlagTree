@@ -12,6 +12,7 @@ from python.test.flagmega.devices import require_nvidia_sm90
 
 
 @pytest.mark.parametrize("distributed", [False, True])
+@pytest.mark.gpu
 def test_manual_binary_literal_body_stays_in_registers(tmp_path, distributed):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()

@@ -41,8 +41,8 @@ def test_mla_evaluator_writes_both_cache_fields_at_the_original_position(past):
         assert (state.kv_caches[next_block, 0, :, next_offset] == .25).all()
 
 
-@pytest.mark.cuda
 @pytest.mark.parametrize("graph_mode", [False, True])
+@pytest.mark.gpu
 def test_mla_device_advances_once_across_page_boundary(tmp_path, graph_mode):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")

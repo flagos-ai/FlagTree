@@ -15,6 +15,7 @@ from python.test.flagmega.codegen.triton.kernels.kda_gated_recurrent_core.test_k
 @pytest.mark.parametrize("gated", (False, True))
 @pytest.mark.parametrize("l2norm", (False, True))
 @pytest.mark.parametrize("packing", ("scalar", "direct", "demand"))
+@pytest.mark.gpu
 def test_scaled_readout_keeps_the_same_state_after_optional_normalization(tmp_path, gated, l2norm, packing):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

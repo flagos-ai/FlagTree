@@ -48,6 +48,7 @@ def fixture(tmp_path, rows=4, cols=6):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA readonly mappings")
 @pytest.mark.parametrize("rows,cols", [(4, 6), (32, 66)])
+@pytest.mark.gpu
 def test_loader_respects_page_budget_and_cleans_up(tmp_path, monkeypatch, rows, cols):
     import triton.flagmega.runtime.source_rdata as loader
     module, checkpoint = fixture(tmp_path, rows, cols)
@@ -152,6 +153,7 @@ def test_strided_owners_share_registered_pages_instead_of_repinning_the_matrix()
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA readonly mappings")
 @pytest.mark.parametrize("failure", ["registration", "after_launch"])
+@pytest.mark.gpu
 def test_exception_unwinds_only_after_queued_reads_finish(tmp_path, monkeypatch, failure):
     import triton.flagmega.runtime.source_rdata as loader
     import triton.flagmega.runtime.source_rdata_kernel as kernel

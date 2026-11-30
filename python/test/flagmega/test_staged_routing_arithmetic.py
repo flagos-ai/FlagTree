@@ -105,7 +105,7 @@ def test_candidate_platform_contract(arithmetic, target_type):
         assert StagedRoutingCandidateProvider().propose(node, context).candidates
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_explicit_cuda_routing_matches_pinned_gold(tmp_path: Path):
     compiled = Compiler().compile(module(MODE)).module
     artifact = write_artifact(compiled, tmp_path / "artifact", target="nvidia-sm90", emit_executable=True)

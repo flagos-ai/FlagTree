@@ -11,6 +11,7 @@ from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import e
 
 @pytest.mark.parametrize("packed", (False, True))
 @pytest.mark.parametrize("kind", ("simt", "partitioned", "tma"))
+@pytest.mark.gpu
 def test_block_scaled_down_rounds_weight_operand_before_product(tmp_path, monkeypatch, packed, kind):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")
@@ -75,6 +76,7 @@ def test_block_scaled_down_rounds_weight_operand_before_product(tmp_path, monkey
 
 @pytest.mark.parametrize("packed", (False, True))
 @pytest.mark.parametrize("pipeline", (False, True))
+@pytest.mark.gpu
 def test_block_scaled_gate_up_rounds_weight_before_swiglu(tmp_path, monkeypatch, packed, pipeline):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")

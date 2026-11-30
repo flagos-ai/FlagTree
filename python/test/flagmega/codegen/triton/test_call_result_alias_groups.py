@@ -41,6 +41,7 @@ def compile_alias_results(*, program_dag, view_first):
 
 @pytest.mark.parametrize("program_dag", [False, True])
 @pytest.mark.parametrize("view_first", [False, True])
+@pytest.mark.gpu
 def test_device_returned_view_reads_the_produced_tuple_leaf(tmp_path, program_dag, view_first):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

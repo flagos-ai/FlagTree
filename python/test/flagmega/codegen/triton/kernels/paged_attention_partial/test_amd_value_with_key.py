@@ -47,6 +47,7 @@ def _module(tmp_path, spec, name):
     return module
 
 
+@pytest.mark.gpu
 def test_amd_partial_matches_generic_bitwise(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

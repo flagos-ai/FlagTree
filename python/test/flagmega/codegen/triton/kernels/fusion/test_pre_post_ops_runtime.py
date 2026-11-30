@@ -13,6 +13,7 @@ from python.test.flagmega.devices import require_nvidia_sm90
 
 @pytest.mark.parametrize("kind", ["pointwise", "softmax", "softmax_tiled"])
 @pytest.mark.parametrize("distributed", [False, True])
+@pytest.mark.gpu
 def test_compiled_fusion_has_one_kernel_and_correct_values(tmp_path, kind, distributed):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()

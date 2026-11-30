@@ -85,6 +85,7 @@ def prepare(module, directory, query, gate, state, outputs):
 
 @pytest.mark.parametrize("lanes", [1, 8])
 @pytest.mark.parametrize("block_cyclic", [False, True])
+@pytest.mark.gpu
 def test_fused_and_unfused_device_paths_match_with_resharded_output(tmp_path, lanes, block_cyclic):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA required")

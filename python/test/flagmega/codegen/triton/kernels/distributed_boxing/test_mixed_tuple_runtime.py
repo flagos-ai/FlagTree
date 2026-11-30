@@ -46,6 +46,7 @@ def test_mixed_tuple_has_independent_transfer_contracts(mixed_boxing_module):
     assert sorted(call["leaves"][0]["transition"] for call in calls) == ["tensor_load"] * 2 + ["tensor_store"] * 2
 
 
+@pytest.mark.gpu
 def test_mixed_nested_tuple_matches_inputs_exactly(tmp_path, mixed_boxing_module):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

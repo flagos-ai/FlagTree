@@ -88,6 +88,7 @@ def test_packed_value_reaches_generated_kernel_without_an_adapter(tmp_path, case
 
 
 @pytest.mark.parametrize("case", CASES)
+@pytest.mark.gpu
 def test_device_mhc_post_reads_packed_value_without_materializing_it(tmp_path, case):
     from triton.flagmega.artifacts import write_artifact
     from triton.flagmega.compiler import Compiler

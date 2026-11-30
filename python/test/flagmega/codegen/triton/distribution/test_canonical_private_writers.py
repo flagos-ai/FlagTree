@@ -40,6 +40,7 @@ def test_boxing_writer_uses_destination_allocation_and_iteration_domain():
     assert _canonical_writer_active(destination, iteration_abi=iteration) == "True"
 
 
+@pytest.mark.gpu
 def test_canonical_private_copies_are_read_by_each_physical_owner(tmp_path):
     """A compact replica may consume a private canonical intermediate later."""
     from dataclasses import replace

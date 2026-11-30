@@ -71,6 +71,7 @@ def test_outlined_calls_use_normal_typed_allocation_codegen_and_resume(tmp_path,
 
 
 @pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.gpu
 def test_device_repeated_stages_preserve_distinct_actuals_rebinding_and_graph(tmp_path, packed):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

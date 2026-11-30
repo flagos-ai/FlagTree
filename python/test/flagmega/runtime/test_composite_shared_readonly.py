@@ -15,6 +15,7 @@ from triton.flagmega.runtime.shared_readonly import SharedReadonlyPool
 
 
 @pytest.mark.parametrize("share", [False, True])
+@pytest.mark.gpu
 def test_public_composite_loading_preserves_shared_pool(monkeypatch, tmp_path, share):
     # Isolate public adapter dispatch from device allocation. The subclass's
     # real load override must still run its ownership initialization.

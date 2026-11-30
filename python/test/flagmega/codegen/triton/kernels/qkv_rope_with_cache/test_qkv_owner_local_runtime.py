@@ -95,6 +95,7 @@ def _graph(lanes, use_mean, rotary, swap, external_stats, independent_v, *, toke
                                                         (8, True, 64, True), (1, True, None, True)])
 @pytest.mark.parametrize("external_stats", [False, True])
 @pytest.mark.parametrize("independent_v", [False, True])
+@pytest.mark.gpu
 def test_pair_local_qkv_uses_explicit_stats_and_handles_tail_heads(
     tmp_path,
     lanes,

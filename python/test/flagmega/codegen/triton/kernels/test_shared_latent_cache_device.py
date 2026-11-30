@@ -25,6 +25,7 @@ from python.test.flagmega.ir.ops.nn._shared_latent_cache_fixtures import SharedM
         ((8, ), ("seq", "head", "dim"), "head", False, 4, True, True),
     ],
 )
+@pytest.mark.gpu
 def test_shared_field_writes_preserve_all_cache_bytes_and_epoch(tmp_path, lanes, layout, split_axis, cyclic, heads,
                                                                 advance, reusable):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

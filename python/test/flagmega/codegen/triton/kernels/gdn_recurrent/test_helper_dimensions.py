@@ -67,6 +67,7 @@ def core_kernel(qkv, state, scratch, K: tl.constexpr):
 
 
 @pytest.mark.parametrize("value_dim", (8, 16, 256))
+@pytest.mark.gpu
 def test_norm_helper_uses_its_own_value_dimension(tmp_path, value_dim):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
@@ -82,6 +83,7 @@ def test_norm_helper_uses_its_own_value_dimension(tmp_path, value_dim):
 
 
 @pytest.mark.parametrize("key_dim", (4, 16, 64))
+@pytest.mark.gpu
 def test_core_helper_uses_its_own_query_scale(tmp_path, key_dim):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

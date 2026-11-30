@@ -221,6 +221,7 @@ def stage_values(torch, graph):
         (2, 16, 640, 1536, True, 16, True),
     ],
 )
+@pytest.mark.gpu
 def test_cooperative_complete_stage_bitwise(tmp_path, tokens, routes, rows, reduction, packed, warps, distributed):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

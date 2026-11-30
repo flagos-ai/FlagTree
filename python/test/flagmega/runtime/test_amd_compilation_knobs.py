@@ -62,6 +62,7 @@ def _hip_gpu():
     return torch
 
 
+@pytest.mark.gpu
 def test_scope_reaches_amd_compile_and_cache_key(clean_env):
     torch = _hip_gpu()
     import triton

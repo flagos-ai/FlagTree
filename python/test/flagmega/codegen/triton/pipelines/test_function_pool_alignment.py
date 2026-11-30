@@ -30,6 +30,7 @@ def test_call_record_crosses_the_function_boundary_as_a_scalar(row_index):
     assert "tl.cast(_flagmega_call_offsets, tl.int64)" in alias
 
 
+@pytest.mark.gpu
 def test_scalar_call_records_read_distinct_pooled_views_on_sm90(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

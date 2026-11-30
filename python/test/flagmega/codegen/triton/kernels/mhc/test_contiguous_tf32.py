@@ -83,8 +83,8 @@ def test_selection_requires_sm90(target_type):
         assert MhcCandidateProvider().propose(node, context).default_candidate == 'tir.mhc_pre.contiguous_tf32'
 
 
-@pytest.mark.cuda
 @pytest.mark.parametrize('warps,lanes', [(4, ()), (8, (8, ))])
+@pytest.mark.gpu
 def test_device_projection_matches_independent_native_gold(tmp_path, warps, lanes):
     compiler = Compiler()
     target = NvidiaSm90Target()

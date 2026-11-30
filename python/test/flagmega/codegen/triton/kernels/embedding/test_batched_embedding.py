@@ -12,6 +12,7 @@ from triton.flagmega.runtime import load
 @pytest.mark.parametrize("rows", [3, 32])
 @pytest.mark.parametrize("lanes", [(), (2, 4)])
 @pytest.mark.parametrize("split", [False, True])
+@pytest.mark.gpu
 def test_batched_embedding_preserves_token_and_lane_coordinates(tmp_path, rows, lanes, split):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

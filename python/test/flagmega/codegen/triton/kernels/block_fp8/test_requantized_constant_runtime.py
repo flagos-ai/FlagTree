@@ -17,6 +17,7 @@ from python.test.flagmega.ir.ops.nn.test_requantize_block_scaled_fp8 import Requ
 
 @pytest.mark.parametrize("variant", ["tir.block_fp8.simt", "tir.block_fp8.mma"])
 @pytest.mark.parametrize("mode", ["rn", "reciprocal_multiply"])
+@pytest.mark.gpu
 def test_offline_requantized_weights_reach_real_gpu_consumer(tmp_path, variant, mode):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")

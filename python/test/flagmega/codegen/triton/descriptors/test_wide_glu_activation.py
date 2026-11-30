@@ -16,6 +16,7 @@ from .conftest import _packed_glu_descriptor_pipeline_module
     "tir.dense_matmul_glu.packed_tensor_descriptor_smem_pipeline_full_lhs_gemv",
     "tir.dense_matmul_glu.packed_tensor_descriptor_table_paired_smem_pipeline_inline_gemv",
 ])
+@pytest.mark.gpu
 def test_wide_activation_preserves_both_bf16_projection_boundaries(tmp_path, implementation):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

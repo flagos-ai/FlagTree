@@ -52,6 +52,7 @@ def chunk_attention(config, tokens, layout, token_split, local_input, *, query_h
     (("head", "dim", "seq"), False, True),
     (("seq", "head", "dim"), True, True),
 ))
+@pytest.mark.gpu
 def test_attention_chunk_uses_per_row_causal_length(tmp_path, tokens, past, dimension, query_heads, block_size, layout,
                                                     token_split, local_input):
     torch = pytest.importorskip("torch")

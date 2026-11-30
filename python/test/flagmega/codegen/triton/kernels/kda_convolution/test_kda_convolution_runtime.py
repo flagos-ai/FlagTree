@@ -84,6 +84,7 @@ def test_generated_source_keeps_the_parts_on_separate_buffers(tmp_path):
     assert len(results) == 4, f"expected three result buffers plus the state, got {results}"
 
 
+@pytest.mark.gpu
 def test_generated_kernel_matches_the_flat_channel_arithmetic(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

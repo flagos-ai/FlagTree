@@ -67,6 +67,7 @@ def _module(tmp_path, source, name):
 
 
 @pytest.mark.parametrize("context", [1, 3, 17, 255, 257, 700, 2000])
+@pytest.mark.gpu
 def test_per_row_partial_matches_dense_reference(tmp_path, context):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

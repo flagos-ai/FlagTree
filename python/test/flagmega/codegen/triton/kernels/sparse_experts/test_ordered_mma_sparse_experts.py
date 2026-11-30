@@ -19,6 +19,7 @@ from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import s
 
 @pytest.mark.parametrize('definition,packed', ((SparseExpertsGateUp, False), (SparseExpertsGateUp, True),
                                                (SparseExpertsDown, False), (SparseExpertsDown, True)))
+@pytest.mark.gpu
 def test_ordered_mma_matches_independent_eager(tmp_path, definition, packed):
     torch = pytest.importorskip('torch')
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

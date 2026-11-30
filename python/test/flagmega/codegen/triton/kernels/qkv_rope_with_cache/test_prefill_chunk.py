@@ -12,6 +12,7 @@ from python.test.flagmega.codegen.triton.kernels.qkv_rope_with_cache.test_qkv_ow
 
 
 @pytest.mark.parametrize("independent_v", [False, True])
+@pytest.mark.gpu
 def test_fused_prefill_preserves_all_chunk_slots(tmp_path, independent_v):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

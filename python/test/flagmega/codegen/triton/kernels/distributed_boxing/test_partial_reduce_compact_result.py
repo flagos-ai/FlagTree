@@ -51,6 +51,7 @@ def test_matching_compact_result_writes_all_owners_without_canonical_writer_filt
 @pytest.mark.parametrize("partial_axes", [(0, 1), (0, ), (1, )])
 @pytest.mark.parametrize("destination", ["preserved", "broadcast", "resharded"])
 @pytest.mark.parametrize("split_kind", ["cyclic", "contiguous"])
+@pytest.mark.gpu
 def test_partial_reduce_into_block_local_result_then_local_consumer(tmp_path, partial_axes, destination, split_kind):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -107,6 +108,7 @@ def test_partial_reduce_into_block_local_result_then_local_consumer(tmp_path, pa
         torch.testing.assert_close(runtime.run(value).cpu(), expected, rtol=2e-6, atol=2e-6)
 
 
+@pytest.mark.gpu
 def test_packed_split_k_projection_reduces_vector_packets_into_private_broadcast(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -159,6 +161,7 @@ def test_packed_split_k_projection_reduces_vector_packets_into_private_broadcast
 
 
 @pytest.mark.parametrize("lanes", [1, 8])
+@pytest.mark.gpu
 def test_qkv_collective_routes_flat_partials_to_head_aligned_results(tmp_path, lanes):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

@@ -28,6 +28,7 @@ def _rank_one_sliced_all_dimensions_sum(source, partial_stats):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.skipif(not _HAS_TLE_EXPLICIT_LAYOUT, reason="requires __TLE__ build")
+@pytest.mark.gpu
 def test_rank_one_sliced_norm_stats_reduce_through_parent_layout():
     """A rank-one sliced value must not create a rank-zero SliceEncoding."""
 

@@ -17,6 +17,7 @@ from python.test.flagmega.ir.ops.nn.test_mhc_collapsed_dtype import WideCollapse
 
 @pytest.mark.parametrize("lanes", [(), (8, ), (2, 4)])
 @pytest.mark.parametrize("dtype", ["float16", "float32"])
+@pytest.mark.gpu
 def test_bf16_streams_keep_the_declared_collapsed_precision_on_device(tmp_path, lanes, dtype):
     _skip_without_sm90(torch)
     host = rounding_inputs()
@@ -63,6 +64,7 @@ class SplitNormPrecision(WideCollapse):
         self.function("main", tuple(values.values()), (collapsed, stats, numerator, normalized))
 
 
+@pytest.mark.gpu
 def test_norm_uses_unrounded_statistics_and_a_rounded_numerator(tmp_path):
     _skip_without_sm90(torch)
     module = SplitNormPrecision().build()

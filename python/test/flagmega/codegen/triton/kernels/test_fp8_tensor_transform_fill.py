@@ -19,6 +19,7 @@ from python.test.flagmega.ir.ops.primitive_helpers import primitive_module
     ("pad", {"pad_end": (0, 3), "pad_value": -2}),
 ])
 @pytest.mark.parametrize("lanes", ((), (2, 4)))
+@pytest.mark.gpu
 def test_fp8_slice_and_integral_pad_execute_without_integer_fp8_cast(tmp_path, operation, attrs, lanes):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")

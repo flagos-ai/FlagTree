@@ -24,6 +24,7 @@ from python.test.flagmega.devices import require_nvidia_sm90
 ])
 @pytest.mark.parametrize("largest", [True, False])
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16", "int32", "int64"])
+@pytest.mark.gpu
 def test_top_k_local_kernel_stable_ties_and_exact_integer_values(tmp_path, shape, axis, k, split, largest, dtype):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()

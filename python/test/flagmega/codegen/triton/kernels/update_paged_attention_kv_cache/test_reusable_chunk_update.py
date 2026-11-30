@@ -14,6 +14,7 @@ from triton.flagmega.targets import NvidiaSm90Target
 
 
 @pytest.mark.parametrize("dag", [False, True])
+@pytest.mark.gpu
 def test_reusable_chunk_worker_advances_after_all_owner_reads(tmp_path, dag):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

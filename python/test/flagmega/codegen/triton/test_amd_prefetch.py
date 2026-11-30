@@ -83,6 +83,7 @@ def test_unproven_shapes_are_left_alone(kwargs):
     assert definition == before
 
 
+@pytest.mark.gpu
 def test_rendered_prefetch_compiles_and_runs_on_gfx12(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or not str(getattr(torch.cuda.get_device_properties(0), "gcnArchName",
@@ -208,6 +209,7 @@ def _load_source(tmp_path, name, source):
     return module
 
 
+@pytest.mark.gpu
 def test_rendered_split_k_prefetch_runs_the_full_mesh_on_gfx12(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or not str(getattr(torch.cuda.get_device_properties(0), "gcnArchName",

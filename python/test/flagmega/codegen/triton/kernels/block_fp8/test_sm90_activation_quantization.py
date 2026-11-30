@@ -20,6 +20,7 @@ from python.test.flagmega.ir.ops.math.test_sm90_activation_quantization_ir impor
 
 @pytest.mark.parametrize("family", ("linear", "glu"))
 @pytest.mark.parametrize("packed", (False, True))
+@pytest.mark.gpu
 def test_sm90_dot_preserves_fp8_wgmma_accumulation(tmp_path, family, packed):
     _require_sm90()
     generator = torch.Generator().manual_seed(721)
@@ -54,6 +55,7 @@ def test_sm90_dot_preserves_fp8_wgmma_accumulation(tmp_path, family, packed):
 @pytest.mark.parametrize("family", ("linear", "glu"))
 @pytest.mark.parametrize("packed", (False, True))
 @pytest.mark.parametrize("variant", ("simt", "mma"))
+@pytest.mark.gpu
 def test_actual_projection_uses_sm90_quantization(tmp_path, family, packed, variant):
     _require_sm90()
     candidate = f"tir.{'block_fp8' if family == 'linear' else 'matmul_glu'}.{variant}"
@@ -65,6 +67,7 @@ def test_actual_projection_uses_sm90_quantization(tmp_path, family, packed, vari
     torch.testing.assert_close(output, expected, atol=0, rtol=0)
 
 
+@pytest.mark.gpu
 def test_complete_finite_bf16_amax_domain_matches_sm90_instructions(tmp_path):
     _require_sm90()
     source = "import triton\nimport triton.language as tl\n" + TritonTemplateRegistry().render(
@@ -106,6 +109,7 @@ def domain(X, Q, S):
 
 @pytest.mark.parametrize("variant", ("simt", "mma"))
 @pytest.mark.parametrize("packed,n,k,lanes", ((False, 17, 129, ()), (True, 40, 160, (2, 4))))
+@pytest.mark.gpu
 def test_quantized_projection_preserves_tails_and_multidimensional_output_lanes(tmp_path, variant, packed, n, k, lanes):
     from math import prod
 
@@ -125,6 +129,7 @@ def test_quantized_projection_preserves_tails_and_multidimensional_output_lanes(
     torch.testing.assert_close(output, torch.full_like(output, .052978515625), atol=0, rtol=0)
 
 
+@pytest.mark.gpu
 def test_quantization_mode_survives_readonly_weight_publication(tmp_path):
     from triton.flagmega import ir as fm
     from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
@@ -146,6 +151,7 @@ def test_quantization_mode_survives_readonly_weight_publication(tmp_path):
 
 @pytest.mark.parametrize("variant", ("simt", "mma"))
 @pytest.mark.parametrize("axis", ("n", "k"))
+@pytest.mark.gpu
 def test_sm90_quantization_preserves_distributed_group_coordinates(tmp_path, variant, axis):
     from triton.flagmega import ir as fm
     from triton.flagmega.options import CompileOptions, parse_placement

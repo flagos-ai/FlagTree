@@ -18,6 +18,7 @@ from python.test.flagmega.devices import require_nvidia_sm90
 @pytest.mark.parametrize("op", ["pack", "unpack"])
 @pytest.mark.parametrize("axes,lanes", [((0, ), (4, )), ((1, 0), (2, 4)), ((0, 0), (2, 2))])
 @pytest.mark.parametrize("old_lanes,split", [((), False), ((2, 2), False), ((2, 2), True)])
+@pytest.mark.gpu
 def test_local_vector_relayout_preserves_lane_order_and_owner_coordinates(tmp_path, op, axes, lanes, old_lanes, split):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()

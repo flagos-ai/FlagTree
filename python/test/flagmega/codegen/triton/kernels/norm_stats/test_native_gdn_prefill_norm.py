@@ -38,6 +38,7 @@ def _module(*, legacy=False):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("backend", ["eager", "compiled"])
+@pytest.mark.gpu
 def test_native_gdn_prefill_norm(tmp_path, backend):
     fixture = json.loads((Path(__file__).resolve().parents[4] / "data" / "native_gdn_prefill_norm.json").read_text())
     x = torch.tensor([fixture["input"]], dtype=torch.bfloat16, device="cuda")

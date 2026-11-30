@@ -195,6 +195,7 @@ def test_joint_residency_rejects_unproved_subpartition_packing():
         verify_joint_resources(specs, (kernel, ), 132)
 
 
+@pytest.mark.gpu
 def test_device_program_dag_matches_independent_fp64_and_captures(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -258,6 +259,7 @@ def test_device_program_dag_matches_independent_fp64_and_captures(tmp_path):
         runtime.close()
 
 
+@pytest.mark.gpu
 def test_device_program_dag_fork_join_orders_repeated_captured_requests(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

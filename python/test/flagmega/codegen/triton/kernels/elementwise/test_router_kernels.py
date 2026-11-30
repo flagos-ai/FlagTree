@@ -31,6 +31,7 @@ def test_router_elementwise_uses_generic_selected_template(tmp_path, op):
 
 @pytest.mark.parametrize("op", ["div", "sigmoid"])
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+@pytest.mark.gpu
 def test_selected_router_elementwise_executes_local_shards_on_h800(tmp_path, op, dtype):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

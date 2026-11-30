@@ -94,6 +94,7 @@ def test_conflicting_physical_result_bindings_are_rejected():
 
 
 @requires_nvidia_sm90
+@pytest.mark.gpu
 def test_compatible_input_views_execute_through_reusable_device_calls(tmp_path):
     from triton.flagmega.artifacts import write_artifact
     from triton.flagmega.compiler import Compiler

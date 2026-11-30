@@ -47,6 +47,7 @@ def _module():
                  metadata={"auto_distribution": {"placement": placement.to_data()}}).build()
 
 
+@pytest.mark.gpu
 def test_the_head_split_gate_is_applied_per_shard(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

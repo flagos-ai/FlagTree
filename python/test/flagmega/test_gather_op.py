@@ -68,7 +68,7 @@ def test_gather_rejects_mixed_distribution_contract():
         Gather.infer_type((value, indices), {"axis": -1})
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_gather_executable_artifact_matches_torch():
     module = _gather_module()
     compiled = Compiler().compile(module).module

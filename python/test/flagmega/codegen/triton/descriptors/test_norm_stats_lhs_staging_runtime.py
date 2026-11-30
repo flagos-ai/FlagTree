@@ -17,6 +17,7 @@ BASE = "tir.dense_matmul.packed_tensor_descriptor_table_smem_pipeline_gemv_norm_
 
 @pytest.mark.parametrize("accumulation_mode", ["simt", "ordered_mma"])
 @pytest.mark.parametrize("reduction_extent", [1024, 4096, 6144, 8192])
+@pytest.mark.gpu
 def test_shared_lhs_matches_direct_lhs_exactly_with_capacity_padding(tmp_path, reduction_extent, accumulation_mode):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

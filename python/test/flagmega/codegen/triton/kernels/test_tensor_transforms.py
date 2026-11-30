@@ -44,6 +44,7 @@ def test_tensor_transform_selects_real_generic_template(tmp_path, op, attrs):
 
 @pytest.mark.parametrize("op,attrs", CASES)
 @pytest.mark.parametrize("vector,split", [(False, False), (True, False), (True, True)])
+@pytest.mark.gpu
 def test_tensor_transform_executes_exact_values_with_tail_owners_and_lanes(tmp_path, op, attrs, vector, split):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()

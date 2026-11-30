@@ -96,6 +96,7 @@ def test_collective_partition_lowers_on_amd(
 
 @pytest.mark.parametrize("values,partial_axes,use_mean", _PARTITIONS)
 @pytest.mark.parametrize("output_dtype", ["float32", "bfloat16"])
+@pytest.mark.gpu
 def test_collective_partition_preserves_values_stats_and_empty_owners(
     tmp_path,
     values,

@@ -119,6 +119,7 @@ def test_default_evaluator_matches_current_first_device_accumulation():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("fixture_name", ["native_convolution_fast_exp2.json", "native_convolution_full_division.json"])
+@pytest.mark.gpu
 def test_cuda_eager_convolution_preserves_native_fast_silu_rounding(fixture_name):
     fixture = Path(__file__).resolve().parents[3] / "data" / fixture_name
     cases = json.loads(fixture.read_text())["cases"]

@@ -64,6 +64,7 @@ def test_publication_visits_each_source_owner_only(coordinate_space, lanes, spli
 
 
 @pytest.mark.parametrize("lanes", (1, 4))
+@pytest.mark.gpu
 def test_private_reduction_then_narrow_consumer_publishes_only_current_values(tmp_path, lanes):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

@@ -71,7 +71,7 @@ def assets(tmp_path, module, checkpoint):
 
 
 @pytest.mark.parametrize("chip", [0, 1])
-@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.gpu)])
 def test_shared_numeric_load_keeps_all_block_owners(tmp_path, chip, device):
     from triton.flagmega.artifacts.rdata import _extract_local_shard
     if device.startswith("cuda") and not torch.cuda.is_available():
@@ -91,7 +91,7 @@ def test_shared_numeric_load_keeps_all_block_owners(tmp_path, chip, device):
 
 
 @pytest.mark.parametrize("zero", [False, True])
-@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.gpu)])
 def test_selected_numeric_load_preserves_unselected_bytes(tmp_path, zero, device):
     if device.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA required")

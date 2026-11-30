@@ -51,6 +51,7 @@ def graph():
 
 
 @requires_nvidia_sm90
+@pytest.mark.gpu
 def test_prepared_composite_adapter_switches_phase_and_restarts(tmp_path):
     compiled = Compiler().compile(graph()).module
     artifact = write_artifact(compiled, tmp_path / "artifact", target="nvidia-sm90", emit_executable=True)

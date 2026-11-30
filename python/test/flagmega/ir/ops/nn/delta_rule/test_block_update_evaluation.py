@@ -15,6 +15,7 @@ from triton.flagmega.ir.ops.tensors.unpack import unpack_physical
 from python.test.flagmega.ir.ops.primitive_helpers import primitive_module
 
 
+@pytest.mark.gpu
 def test_cuda_block_update_retains_rounded_mma_operand_dtype():
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

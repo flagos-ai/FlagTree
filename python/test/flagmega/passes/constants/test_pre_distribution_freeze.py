@@ -227,6 +227,7 @@ def test_qwen35_mixed_decoder_pre_freeze_preserves_all_live_edges():
                                          for n in packed.nodes}
 
 
+@pytest.mark.gpu
 def test_pre_distribution_freeze_executes_readonly_asset_on_gpu(tmp_path):
     from triton.flagmega.artifacts import write_artifact
     from triton.flagmega.runtime import load

@@ -62,6 +62,7 @@ def gates_kernel(tmp_path):
 @pytest.mark.parametrize("scalar", [True, False])
 @pytest.mark.parametrize("round_beta", [True, False])
 @pytest.mark.parametrize("warps", [4, 8])
+@pytest.mark.gpu
 def test_cached_head_gates_match_original_formula_bitwise(gates_kernel, scalar, round_beta, warps, fast):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

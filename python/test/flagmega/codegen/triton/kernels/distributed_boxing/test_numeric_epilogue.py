@@ -135,6 +135,7 @@ def test_shared_lane_view_preserves_the_unconverted_public_value():
 
 
 @pytest.mark.parametrize("mode", ["direct", "scalar_view", "owner_view", "roundtrip"])
+@pytest.mark.gpu
 def test_device_copy_conversion_preserves_inputs_guards_and_rounding(mode, tmp_path):
     import torch
     from math import prod

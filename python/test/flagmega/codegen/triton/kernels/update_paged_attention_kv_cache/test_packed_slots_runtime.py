@@ -50,6 +50,7 @@ def cache_update_module(config, packed, layout, split_heads, advance, tokens=1, 
     (True, ("seq", "head", "dim"), True, True),
     (True, ("head", "dim", "seq"), True, False),
 ])
+@pytest.mark.gpu
 def test_cache_update_preserves_complete_paged_storage(tmp_path, packed, layout, split_heads, advance):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

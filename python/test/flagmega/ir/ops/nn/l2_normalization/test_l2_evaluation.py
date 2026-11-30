@@ -32,6 +32,7 @@ def test_l2_epsilon_keeps_zero_and_tiny_inputs_finite():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA instruction reference required")
+@pytest.mark.gpu
 def test_l2_native_contiguous_group_eager_reference():
     fixture = json.loads(
         (Path(__file__).resolve().parents[4] / "data" / "native_l2_contiguous_groups.json").read_text())

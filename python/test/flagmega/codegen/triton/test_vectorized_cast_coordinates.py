@@ -33,6 +33,7 @@ def test_repack_coordinates_agree_with_physical_pack(axes, input_lanes, output_l
 
 
 @pytest.mark.parametrize("widen", [False, True])
+@pytest.mark.gpu
 def test_repeated_axis_cast_runs_through_selected_tir(tmp_path, widen):
     from triton.flagmega import ir as fm
     from triton.flagmega.artifacts import write_artifact

@@ -10,6 +10,7 @@ from triton.flagmega.runtime import load
 
 
 @pytest.mark.parametrize("rows,packed", [(1, False), (32, False), (32, True)])
+@pytest.mark.gpu
 def test_ordered_mma_glu_preserves_rows(tmp_path, rows, packed):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

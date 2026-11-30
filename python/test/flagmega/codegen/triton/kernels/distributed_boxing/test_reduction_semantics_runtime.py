@@ -13,6 +13,7 @@ from .test_partial_reduce_local_abi import _abi, _raw
 
 @pytest.mark.parametrize("reduce_op", ["sum", "min", "max", "prod"])
 @pytest.mark.parametrize("dtype", ["float32", "int32", "int64"])
+@pytest.mark.gpu
 def test_partial_reduction_obeys_operator_dtype_and_owner_tail(tmp_path, reduce_op, dtype):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

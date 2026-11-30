@@ -44,6 +44,7 @@ def matmul_module(wide):
 
 @requires_nvidia_sm90
 @pytest.mark.parametrize("wide", [False, True])
+@pytest.mark.gpu
 def test_partition_rounding_does_not_erase_cancellation_residue(tmp_path, wide):
     proposed = Compiler().compile(matmul_module(wide), stop_after="propose-tir").module
     selected = Compiler().run_stage(

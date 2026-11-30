@@ -16,6 +16,7 @@ from triton.flagmega.runtime import load
     "packed_glu_descriptor_pipeline_module",
     "packed_glu_paired_table_inline_descriptor_pipeline_module",
 ])
+@pytest.mark.gpu
 def test_packed_glu_keeps_all_three_rounding_boundaries(tmp_path, request, fixture_name):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

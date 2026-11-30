@@ -303,6 +303,7 @@ def test_pair_local_dimension_sharding_uses_global_coordinates_and_external_stat
     assert "reduce_input_offset" not in call["q"]
 
 
+@pytest.mark.gpu
 def test_sequence_advance_waits_for_all_cache_position_readers(tmp_path):
     import importlib.util
     import torch

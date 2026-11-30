@@ -91,6 +91,7 @@ def _run(tmp_path, source, name, query, kv_cache, slot_mapping, block_table):
 
 
 @pytest.mark.parametrize("context", [1, 3, 17, 255, 256, 257, 512, 700, 2000, 2048])
+@pytest.mark.gpu
 def test_gfx1100_partial_is_bitwise_equal_to_amd_per_row(tmp_path, context):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

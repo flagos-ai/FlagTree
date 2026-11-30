@@ -27,6 +27,7 @@ from python.test.flagmega.ir.ops.nn.test_partitioned_block_scaled_linear import 
     pytest.param(1, 1024, 2048, (), (), "dynamic_fp8_sm90", 32, id="native-task32"),
     pytest.param(1, 1024, 2048, (), (), "dynamic_fp8_sm90", 16, id="native-task16"),
 ])
+@pytest.mark.gpu
 def test_device_matches_explicit_parts_with_mutations_and_guards(tmp_path, tokens, n, k, input_lanes, output_lanes,
                                                                  quantization, task_tile_n):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

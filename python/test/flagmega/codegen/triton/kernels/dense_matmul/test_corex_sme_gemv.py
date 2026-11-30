@@ -18,6 +18,7 @@ from triton.flagmega.codegen.triton.templates import KernelTemplateSpec, TritonT
     (256, 128, "cancellation"),
     (264, 192, "cancellation"),
 ))
+@pytest.mark.gpu
 def test_sme_gemv_preserves_complete_and_partial_transport_tiles(tmp_path, n, k, output):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or not getattr(torch, "corex", False):

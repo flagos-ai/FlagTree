@@ -28,6 +28,7 @@ def test_device_descriptor_rejects_inconsistent_storage_encoding(update):
         TensorDescriptorCache.validate_specs((spec, ))
 
 
+@pytest.mark.gpu
 def test_device_handle_cache_identity_tracks_source_shape_and_storage():
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

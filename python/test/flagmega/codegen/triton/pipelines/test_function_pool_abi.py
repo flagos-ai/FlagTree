@@ -50,6 +50,7 @@ def test_reusable_function_passes_one_pool_origin_and_a_call_record(compile_pipe
     assert ast.dump(calls[0].args[-1]) != ast.dump(calls[1].args[-1])
 
 
+@pytest.mark.gpu
 def test_function_pool_record_executes_distinct_weights_and_frames_on_sm90(
     tmp_path,
     compile_pipeline_module,

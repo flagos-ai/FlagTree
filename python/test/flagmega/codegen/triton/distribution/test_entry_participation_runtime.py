@@ -9,6 +9,7 @@ from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
 
 
 @pytest.mark.parametrize("distributed", [False, True])
+@pytest.mark.gpu
 def test_entry_participation_predicate_has_local_coordinates(tmp_path, distributed):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

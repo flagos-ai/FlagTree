@@ -11,6 +11,7 @@ from triton.flagmega.runtime import load
 
 
 @pytest.mark.parametrize("extent,lanes,cyclic", [(3, 1, False), (257, 1, True), (6144, 1, False), (259, 8, True)])
+@pytest.mark.gpu
 def test_tensor_boundary_transfer_preserves_scalar_and_vector_tails(tmp_path, extent, lanes, cyclic):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

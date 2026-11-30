@@ -65,6 +65,7 @@ def test_package_resolves_selected_elementwise_family_variant_template(
 
 
 @pytest.mark.parametrize("op", ["math.add", "math.mul", "math.silu", "tensors.cast"])
+@pytest.mark.gpu
 def test_selected_elementwise_template_executes_through_artifact_runtime_on_h800(
     tmp_path,
     op,

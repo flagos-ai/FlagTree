@@ -16,6 +16,7 @@ from python.test.flagmega.ir.ops.nn.test_partitioned_sparse_experts_down import 
 
 @pytest.mark.parametrize("packed,lanes", ((False, ()), (True, (2, 2))))
 @pytest.mark.parametrize("rounded", (False, True))
+@pytest.mark.gpu
 def test_actual_partitioned_projection_keeps_each_result(tmp_path, packed, lanes, rounded):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")
@@ -31,6 +32,7 @@ def test_actual_partitioned_projection_keeps_each_result(tmp_path, packed, lanes
 
 
 @pytest.mark.parametrize("lanes", ((), (2, 2)))
+@pytest.mark.gpu
 def test_local_rounding_then_global_partition_sum(tmp_path, lanes):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")
@@ -62,6 +64,7 @@ def test_local_rounding_then_global_partition_sum(tmp_path, lanes):
 
 @pytest.mark.parametrize("packed", (False, True))
 @pytest.mark.parametrize("mode", ("dynamic_fp8", "dynamic_fp8_ue8m0"))
+@pytest.mark.gpu
 def test_partitioned_ragged_axes_and_multiple_quantization_groups(tmp_path, packed, mode):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")
@@ -80,6 +83,7 @@ def test_partitioned_ragged_axes_and_multiple_quantization_groups(tmp_path, pack
 
 
 @pytest.mark.parametrize("packed", (False, True))
+@pytest.mark.gpu
 def test_partitioned_readonly_fp8_weights_keep_their_representation(tmp_path, packed):
     from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
 
@@ -110,6 +114,7 @@ def test_partitioned_readonly_fp8_weights_keep_their_representation(tmp_path, pa
 
 @pytest.mark.parametrize("packed", (False, True))
 @pytest.mark.parametrize("cyclic", (False, True))
+@pytest.mark.gpu
 def test_partition_and_hidden_owners_index_global_scale_tables(tmp_path, packed, cyclic):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")

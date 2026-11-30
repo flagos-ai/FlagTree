@@ -94,6 +94,7 @@ def test_exported_slice_materializes_the_result_abi():
 
 
 @pytest.mark.parametrize("producer,split,chip", [(False, False, False), (True, False, False), (True, True, True)])
+@pytest.mark.gpu
 def test_subspan_device_execution(producer, split, chip, tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -201,6 +202,7 @@ def test_real_transfer_alignment_propagates_through_a_subspan():
     assert requirements[view.id] == requirements[parent.id] == 128
 
 
+@pytest.mark.gpu
 def test_declared_alignment_applies_to_every_owner_component(tmp_path):
     source = slice_graph(producer=True, distributed=True, split=True, chip=True, starts=(0, ), ends=(1, ))
     compiler = Compiler()

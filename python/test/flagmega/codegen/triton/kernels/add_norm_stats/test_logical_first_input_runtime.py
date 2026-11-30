@@ -11,6 +11,7 @@ from triton.flagmega.runtime import load
 from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
 
 
+@pytest.mark.gpu
 def test_float32_residual_with_bf16_projection_cast(tmp_path):
     torch = pytest.importorskip('torch')
     if not torch.cuda.is_available():

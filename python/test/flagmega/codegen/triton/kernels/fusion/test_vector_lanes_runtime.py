@@ -20,6 +20,7 @@ from python.test.flagmega.devices import require_nvidia_sm90
                                                   ((1, 1), (2, 4), (1, 4)), ((-1, ), (8, ), (4, )),
                                                   ((1, ), (8, ), (2, 4))])
 @pytest.mark.parametrize("distributed", [False, True])
+@pytest.mark.gpu
 def test_fused_cast_activation_reuses_real_vector_coordinate_mapping(tmp_path, axes, lanes, new_lanes, distributed):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()

@@ -19,6 +19,7 @@ from .helpers import full_checkpoint
 torch = pytest.importorskip("torch")
 
 
+@pytest.mark.gpu
 def test_two_layer_call_graph_runtime_matches_evaluator_on_h800(tmp_path):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")

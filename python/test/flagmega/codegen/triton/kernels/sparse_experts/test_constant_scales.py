@@ -63,6 +63,7 @@ def test_runtime_scales_are_not_assumed_to_be_one(tmp_path, definition):
 
 @pytest.mark.parametrize("definition", [SparseExpertsGateUp, SparseExpertsDown])
 @pytest.mark.parametrize("constant", [1.0, 0.5])
+@pytest.mark.gpu
 def test_constant_scales_device_matches_evaluator(tmp_path, definition, constant):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

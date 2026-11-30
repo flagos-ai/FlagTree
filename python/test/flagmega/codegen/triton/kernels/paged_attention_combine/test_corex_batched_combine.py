@@ -46,6 +46,7 @@ def test_other_combine_templates_keep_original_tile(corex, warps):
 
 
 @pytest.mark.parametrize("capacity,active", [(256, 251), (384, 381), (512, 509), (768, 765)])
+@pytest.mark.gpu
 def test_batched_combine_preserves_partial_order_and_output_masks(tmp_path, capacity, active):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or not getattr(torch, "corex", False):

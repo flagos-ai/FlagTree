@@ -23,6 +23,7 @@ from python.test.flagmega.devices import require_nvidia_sm90
     ((0, 7), 1, False),
 ])
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+@pytest.mark.gpu
 def test_softmax_local_kernel_arbitrary_axis_and_owners(tmp_path, shape, axis, split, dtype):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()

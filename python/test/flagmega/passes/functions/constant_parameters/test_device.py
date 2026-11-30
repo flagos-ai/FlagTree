@@ -14,6 +14,7 @@ from .helpers import module
 @pytest.mark.parametrize("level", ["fast", "optimized"])
 @pytest.mark.parametrize("distributed", [False, True])
 @pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.gpu
 def test_offline_weights_and_reused_function_execute_exactly(tmp_path, level, distributed, nested):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

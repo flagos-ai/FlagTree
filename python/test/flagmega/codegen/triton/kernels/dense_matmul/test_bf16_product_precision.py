@@ -9,6 +9,7 @@ from triton.flagmega.codegen.triton.templates import TritonTemplateRegistry
 
 
 @pytest.mark.parametrize("family", ["dense_matmul", "dense_matmul_glu"])
+@pytest.mark.gpu
 def test_bf16_gemv_retains_product_bits_before_reduction(tmp_path, family):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

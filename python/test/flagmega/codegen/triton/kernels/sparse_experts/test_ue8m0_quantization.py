@@ -31,6 +31,7 @@ def require_sm90():
 @pytest.mark.parametrize("definition", (SparseExpertsGateUp, SparseExpertsDown))
 @pytest.mark.parametrize("rounded", (False, True))
 @pytest.mark.parametrize("input_scale", (1., 1.1))
+@pytest.mark.gpu
 def test_actual_expert_preserves_ue8m0_and_projection_rounding(tmp_path, definition, rounded, input_scale):
     require_sm90()
     module, values = ue8m0_projection_case(definition, rounded=rounded, input_scale=input_scale)
@@ -45,6 +46,7 @@ def test_actual_expert_preserves_ue8m0_and_projection_rounding(tmp_path, definit
 @pytest.mark.parametrize("definition", (SparseExpertsGateUp, SparseExpertsDown))
 @pytest.mark.parametrize("block", (16, 128))
 @pytest.mark.parametrize("packed", (False, True))
+@pytest.mark.gpu
 def test_packed_and_ragged_grouped_experts_preserve_ue8m0(tmp_path, definition, block, packed):
     require_sm90()
     module = stage_module(definition, dtype="bfloat16", weight_dtype="float8_e4m3fn", block_scaled=True,
@@ -59,6 +61,7 @@ def test_packed_and_ragged_grouped_experts_preserve_ue8m0(tmp_path, definition, 
 
 
 @pytest.mark.parametrize("definition", (SparseExpertsGateUp, SparseExpertsDown))
+@pytest.mark.gpu
 def test_readonly_weights_keep_the_quantization_contract(tmp_path, definition):
     from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
 
@@ -106,6 +109,7 @@ def test_readonly_weights_keep_the_quantization_contract(tmp_path, definition):
 @pytest.mark.parametrize("definition,split_k",
                          ((SparseExpertsGateUp, False), (SparseExpertsDown, False), (SparseExpertsDown, True)))
 @pytest.mark.parametrize("block,cyclic", ((16, False), (128, True)))
+@pytest.mark.gpu
 def test_ue8m0_preserves_sharded_weight_scale_coordinates(tmp_path, definition, split_k, block, cyclic):
     require_sm90()
     module = _module(definition, block, split_k, cyclic)
@@ -129,6 +133,7 @@ def test_ue8m0_preserves_sharded_weight_scale_coordinates(tmp_path, definition, 
 
 @pytest.mark.parametrize("definition", (SparseExpertsGateUp, SparseExpertsDown))
 @pytest.mark.parametrize("mode,implementation", (("dynamic_fp8", "simt"), (MODE, "simt"), ("dynamic_fp8", "pipeline")))
+@pytest.mark.gpu
 def test_quantization_group_can_span_multiple_compute_tiles(tmp_path, monkeypatch, definition, mode, implementation):
     require_sm90()
     if implementation == "pipeline":
@@ -167,6 +172,7 @@ def test_quantization_group_can_span_multiple_compute_tiles(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("groups", (1, 8))
+@pytest.mark.gpu
 def test_complete_bf16_amax_domain_matches_actual_gpu_instructions(tmp_path, groups):
     require_sm90()
     source = "import triton\nimport triton.language as tl\n" + TritonTemplateRegistry().render(

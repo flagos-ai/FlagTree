@@ -17,6 +17,7 @@ from python.test.flagmega.codegen.triton.kernels.mhc.test_mhc_runtime import (
 )
 
 
+@pytest.mark.gpu
 def test_post_product_rounding_survives_cancellation_before_bf16_output(tmp_path):
     torch = pytest.importorskip("torch")
     _skip_without_sm90(torch)

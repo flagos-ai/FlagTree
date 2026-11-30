@@ -52,6 +52,7 @@ def test_bank_alias_compiles_constant_and_runtime_rows(tmp_path, constant, row_t
 
 
 @pytest.mark.parametrize("constant,row,stride", [(0, 3, 1 << 32), (3, (1 << 31) + 1, 1 << 20)])
+@pytest.mark.gpu
 def test_bank_alias_preserves_64bit_displacements_on_gpu(tmp_path, constant, row, stride):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or not getattr(torch, "corex", False):

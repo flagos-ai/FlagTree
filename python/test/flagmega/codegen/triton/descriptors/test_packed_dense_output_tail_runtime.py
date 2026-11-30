@@ -13,6 +13,7 @@ from .conftest import _packed_descriptor_pipeline_module
 
 
 @pytest.mark.parametrize("n,cyclic", [(17408, False), (17408, True), (17416, True), (32768, False)])
+@pytest.mark.gpu
 def test_output_tail_pipeline_matches_torch(tmp_path, n, cyclic):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

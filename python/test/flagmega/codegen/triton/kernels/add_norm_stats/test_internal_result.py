@@ -14,6 +14,7 @@ from triton.flagmega.runtime import load
 @pytest.mark.parametrize("private_residual", [False, True])
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 @pytest.mark.parametrize("variant", ["persistent_rms", "rms"])
+@pytest.mark.gpu
 def test_stats_publishes_internal_results(tmp_path, private_residual, dtype, variant):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

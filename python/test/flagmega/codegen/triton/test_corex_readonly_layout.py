@@ -229,7 +229,7 @@ def test_noncanonical_owner_maps_and_open_weight_roots_are_not_selected(geometry
     assert call["corex_flat_sme_down"]["weight"] == "canonical"
 
 
-@pytest.mark.parametrize("device", ("cpu", "cuda"))
+@pytest.mark.parametrize("device", ("cpu", pytest.param("cuda", marks=pytest.mark.gpu)))
 def test_byte_permutation_validates_all_records_before_mutating(device):
     torch = pytest.importorskip("torch")
     if device == "cuda" and not torch.cuda.is_available():

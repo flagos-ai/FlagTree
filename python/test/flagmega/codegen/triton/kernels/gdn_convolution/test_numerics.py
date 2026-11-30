@@ -12,6 +12,7 @@ from python.test.flagmega.codegen.triton.kernels.gdn_convolution.helpers import 
 @pytest.mark.parametrize("kernel", [2, 4, 6])
 @pytest.mark.parametrize("round_products,round_activation", [(True, True), (True, False), (False, True),
                                                              (False, False)])
+@pytest.mark.gpu
 def test_numerical_attributes_survive_python_resume_and_real_lowering(tmp_path, kernel, round_products,
                                                                       round_activation):
     torch = pytest.importorskip("torch")
@@ -41,6 +42,7 @@ def test_numerical_attributes_survive_python_resume_and_real_lowering(tmp_path, 
 
 
 @pytest.mark.parametrize("order,accumulator", [("current_first", 1.), ("chronological", 2.)])
+@pytest.mark.gpu
 def test_explicit_order_is_observable_under_cancellation(tmp_path, order, accumulator):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -54,6 +56,7 @@ def test_explicit_order_is_observable_under_cancellation(tmp_path, order, accumu
 
 
 @pytest.mark.parametrize("fixture_name", ["native_convolution_fast_exp2.json", "native_convolution_full_division.json"])
+@pytest.mark.gpu
 def test_native_fast_silu_midpoints_survive_batched_convolution(tmp_path, fixture_name):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

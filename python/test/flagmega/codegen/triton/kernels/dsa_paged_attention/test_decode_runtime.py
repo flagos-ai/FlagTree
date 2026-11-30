@@ -55,6 +55,7 @@ def prepare(module, directory, inputs, state, output):
 
 @requires_nvidia_sm90
 @pytest.mark.parametrize("slot", [0, 64, 129])
+@pytest.mark.gpu
 def test_visible_key_survives_leading_and_trailing_empty_tiles(tmp_path, slot):
     config = PagedAttentionStateConfig(1, 1, 16, num_blocks=2)
     state = create_paged_attention_state(config, device="cuda")
@@ -81,6 +82,7 @@ def test_visible_key_survives_leading_and_trailing_empty_tiles(tmp_path, slot):
 
 
 @requires_nvidia_sm90
+@pytest.mark.gpu
 def test_indices_after_current_query_are_not_visible(tmp_path):
     config = PagedAttentionStateConfig(1, 1, 16, num_blocks=2)
     state = create_paged_attention_state(config, device="cuda")
@@ -101,6 +103,7 @@ def test_indices_after_current_query_are_not_visible(tmp_path):
 
 
 @requires_nvidia_sm90
+@pytest.mark.gpu
 def test_probabilities_round_before_value_product(tmp_path):
     config = PagedAttentionStateConfig(1, 1, 16, num_blocks=2)
     state = create_paged_attention_state(config, device="cuda")

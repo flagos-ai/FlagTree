@@ -15,6 +15,7 @@ from python.test.flagmega.devices import require_nvidia_sm90
 
 @pytest.mark.parametrize("shapes,axis", [(((8, 3), (8, 5)), -1), (((8, 0), (8, 3), (8, 7)), 1), (((3, 5), (4, 5)), 0)])
 @pytest.mark.parametrize("vector", [False, True])
+@pytest.mark.gpu
 def test_concat_generic_kernel_copies_variadic_inputs_and_vector_lanes_exactly(tmp_path, shapes, axis, vector):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()
@@ -33,6 +34,7 @@ def test_concat_generic_kernel_copies_variadic_inputs_and_vector_lanes_exactly(t
 
 
 @pytest.mark.parametrize("vector", [False, True])
+@pytest.mark.gpu
 def test_concat_kernel_preserves_non_concat_axis_owner_coordinates(tmp_path, vector):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()

@@ -87,6 +87,7 @@ def test_other_collective_contracts_keep_their_template(neighbor):
     (37, 19, 23, False, False, True),
     (128, 0, 16640, True, True, False),
 ])
+@pytest.mark.gpu
 def test_batched_gather_matches_original_values_statistics_and_normalization(
     tmp_path,
     partial_base,

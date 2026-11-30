@@ -11,6 +11,7 @@ from python.test.flagmega.codegen.triton.kernels.gdn_convolution.helpers import 
 @pytest.mark.parametrize("tokens_per_call", (2, 3, 9))
 @pytest.mark.parametrize("round_products,round_activation,order",
                          ((True, False, "chronological"), (False, True, "current_first")))
+@pytest.mark.gpu
 def test_convolution_consumes_every_prompt_token_and_continues_from_updated_history(tmp_path, tokens_per_call,
                                                                                     round_products, round_activation,
                                                                                     order):

@@ -116,6 +116,7 @@ def test_cooperative_results_declare_cross_block_publication(cooperative):
                                                                  (1, 4, 4096, 8, (8, ), 16), (2, 1, 128, 1, (8, ), 8)])
 @pytest.mark.parametrize("cooperative_grid", [False, True])
 @pytest.mark.parametrize("collapse_reduction", ["sequential_fma", "sum"])
+@pytest.mark.gpu
 def test_cooperative_complete_stage_matches_the_original_bitwise(tmp_path, tokens, hc, hidden, splits, lanes, warps,
                                                                  cooperative_grid, collapse_reduction):
     import torch

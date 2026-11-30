@@ -289,6 +289,7 @@ def test_combine_resharded_heads_addresses_source_owner_and_local_head(cyclic, g
 
 @pytest.mark.parametrize("cyclic", [False, True])
 @pytest.mark.parametrize("gated", [False, True])
+@pytest.mark.gpu
 def test_combine_resharded_heads_reads_source_owner_and_local_head(tmp_path, cyclic, gated):
     import importlib.util
     torch = pytest.importorskip("torch")
@@ -386,6 +387,7 @@ def test_combine_dim_sharded_states_read_each_state_from_its_own_owner(gated):
 
 
 @pytest.mark.parametrize("gated", [False, True])
+@pytest.mark.gpu
 def test_combine_dim_sharded_states_merge_on_gpu(tmp_path, gated):
     import importlib.util
     torch = pytest.importorskip("torch")

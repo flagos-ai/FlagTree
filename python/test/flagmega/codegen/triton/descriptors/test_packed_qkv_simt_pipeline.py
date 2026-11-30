@@ -57,6 +57,7 @@ def test_masked_tile_keeps_real_rhs_shape_in_the_tensor_map(packed_qkv_simt_pipe
         _qkv_parallel_linear_call({**raw, "parameters": {**raw["parameters"], "masked_n_tail": 1}})
 
 
+@pytest.mark.gpu
 def test_simt_qkv_matches_three_independent_matmuls(tmp_path, packed_qkv_simt_pipeline_module):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

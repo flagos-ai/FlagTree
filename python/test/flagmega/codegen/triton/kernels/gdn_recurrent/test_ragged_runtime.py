@@ -13,6 +13,7 @@ from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 
 
 @pytest.mark.parametrize('family', ['convolution', 'recurrent'])
+@pytest.mark.gpu
 def test_ragged_cyclic_state_and_output_match_logical_reference(tmp_path, family):
     torch = pytest.importorskip('torch')
     if not torch.cuda.is_available(): pytest.skip('CUDA required')

@@ -18,6 +18,7 @@ from triton.flagmega.runtime import load
 
 
 @pytest.mark.parametrize("tokens", [32, 128, 1024, 2048])
+@pytest.mark.gpu
 def test_chunk_transfers_and_output_match_native(tmp_path, tokens):
     torch = pytest.importorskip("torch")
     native_python = os.environ.get("FLAGMEGA_NATIVE_CP_PYTHON")

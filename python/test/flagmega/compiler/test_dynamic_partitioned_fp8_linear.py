@@ -151,6 +151,7 @@ def test_rejects_invalid_activation_or_native_fp8_warp_layout(dynamic, parameter
     ('mma', 4, 16, 4096, 'warp', 8, 64),
     ('mma', 4, 16, 4096, 'warp', 4, 32),
 ])
+@pytest.mark.gpu
 def test_gpu_dynamic_fp8_preserves_original_mma_parts_tails_and_graph(tmp_path, kind, quantization, accumulator_layout,
                                                                       num_warps, mma_columns, k, activation_layout,
                                                                       execution_warps, task_tile_n, k_blocks_per_mma=1,

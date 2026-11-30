@@ -198,6 +198,7 @@ def test_down_transport_requires_packed_row_and_scalar_source(compact, change):
     (512, 64, True, (0.75, 0.5), False),
     (32, 64, True, (None, None), True),
 ))
+@pytest.mark.gpu
 def test_warp_owned_sme_preserves_original_glu_arithmetic(
     tmp_path,
     n,
@@ -330,6 +331,7 @@ def test_warp_owned_sme_preserves_original_glu_arithmetic(
     (True, True, True),
 ))
 @pytest.mark.parametrize("family", ("dense_matmul_glu", "dense_matmul"))
+@pytest.mark.gpu
 def test_selected_transport_addresses_every_owner(tmp_path, typed, compact_gate, compact_up, family):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or not getattr(torch, "corex", False):

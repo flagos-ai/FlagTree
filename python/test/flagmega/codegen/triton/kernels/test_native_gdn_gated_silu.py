@@ -34,6 +34,7 @@ def _module():
 
 
 @pytest.mark.parametrize("backend", ["eager", "compiled"])
+@pytest.mark.gpu
 def test_native_gdn_gate_keeps_division_rounding(tmp_path, backend):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

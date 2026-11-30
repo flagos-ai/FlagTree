@@ -78,6 +78,7 @@ def test_generated_source_keeps_one_rounding_boundary(tmp_path):
 
 
 @pytest.mark.parametrize("activation", ["sigmoid", "silu"])
+@pytest.mark.gpu
 def test_generated_kernel_is_bit_exact_against_the_reference(tmp_path, activation):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

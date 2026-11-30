@@ -15,6 +15,7 @@ from triton.flagmega.runtime import load
     "packed_norm_stats_descriptor_pipeline_module",
     "packed_norm_stats_descriptor_table_pipeline_module",
 ])
+@pytest.mark.gpu
 def test_fused_packed_projection_keeps_bf16_rounding_before_cancellation(tmp_path, request, fixture_name):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

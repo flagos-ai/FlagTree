@@ -18,6 +18,7 @@ def test_catalog_does_not_serialize_wide_norm_domains_into_half_cta_tiles():
 
 
 @pytest.mark.parametrize("extent,use_mean", [(257, False), (2048, True), (4097, False)])
+@pytest.mark.gpu
 def test_wide_norm_apply_retains_row_stats_tail_and_bf16_rounding(tmp_path, extent, use_mean):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

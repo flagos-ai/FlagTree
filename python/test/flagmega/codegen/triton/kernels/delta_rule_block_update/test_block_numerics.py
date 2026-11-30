@@ -13,6 +13,7 @@ from python.test.flagmega.codegen.triton.kernels.delta_rule_block_update.helpers
 
 @pytest.mark.parametrize("tokens,key_dim,value_dim", [(1, 16, 9), (33, 16, 16), (65, 128, 128)])
 @pytest.mark.parametrize("axes,packed,local", [((), False, False), ((0, 1), True, False), ((0, ), True, True)])
+@pytest.mark.gpu
 def test_block_rounding_state_packing_and_local_operands(tmp_path, tokens, key_dim, value_dim, axes, packed, local):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

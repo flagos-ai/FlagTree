@@ -21,7 +21,7 @@ def assets(tmp_path, module, checkpoint):
     return root, index
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.gpu)])
 def test_two_identical_phases_bind_one_exact_readonly_allocation(tmp_path, device):
     if device.startswith("cuda") and not torch.cuda.is_available():
         pytest.skip("CUDA required")

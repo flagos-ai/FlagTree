@@ -22,6 +22,7 @@ _GFX1201 = KernelTemplateSpec("qkv_parallel_linear", "packed_fused_gemv", "amd",
     (256, 256, (128, 64, 64), 128, 64),
 ])
 @pytest.mark.parametrize("rows", [1, 3])
+@pytest.mark.gpu
 def test_packed_qkv_physical_order_and_active_tails(tmp_path, template_spec, k, active_k, capacities, tile_n, block_k,
                                                     shard_index, rows):
     torch = pytest.importorskip("torch")

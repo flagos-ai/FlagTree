@@ -15,6 +15,7 @@ from triton.flagmega.runtime import load
 @pytest.mark.parametrize("vector", [False, True])
 @pytest.mark.parametrize("split", [False, True])
 @pytest.mark.parametrize("head,rotary", [(24, 16), (256, 64)])
+@pytest.mark.gpu
 def test_native_partial_rope_matches_prefix_math_and_copies_tail_bits(tmp_path, dtype, table_dtype, vector, split, head,
                                                                       rotary):
     torch = pytest.importorskip("torch")

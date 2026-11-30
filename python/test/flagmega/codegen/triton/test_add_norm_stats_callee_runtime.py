@@ -11,6 +11,7 @@ from triton.flagmega.runtime import load
 from ...passes.auto_distributed.test_function_return_publication import residual_callee
 
 
+@pytest.mark.gpu
 def test_distributed_residual_callee_returns_value_and_materialized_stats(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

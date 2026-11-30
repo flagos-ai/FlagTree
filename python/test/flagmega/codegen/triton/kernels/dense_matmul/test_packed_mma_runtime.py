@@ -51,6 +51,7 @@ class CanonicalTarget(NvidiaSm90Target):
 
 @pytest.mark.parametrize("m,k,n,large", [(1, 48, 24, False), (2, 256, 72, False), (1, 4096, 1024, False),
                                          (1, 4096, 16, True)])
+@pytest.mark.gpu
 def test_packed_bf16_mma_matches_cuda_projection(tmp_path, m, k, n, large):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")

@@ -63,6 +63,7 @@ def run(path, values, shape, torch):
 @pytest.mark.parametrize("variant", ["tir.block_fp8.simt", "tir.block_fp8.mma"])
 @pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("lanes", [(8, ), (2, 4), (1, )])
+@pytest.mark.gpu
 def test_fp8_packed_store_matches_scalar_kernel_and_evaluator(tmp_path, variant, dtype, lanes):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -92,6 +93,7 @@ def test_fp8_packed_store_matches_scalar_kernel_and_evaluator(tmp_path, variant,
 
 
 @pytest.mark.parametrize("variant", ["tir.block_fp8.simt", "tir.block_fp8.mma"])
+@pytest.mark.gpu
 def test_fp8_packed_output_covers_distributed_n_owners(tmp_path, variant):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -111,6 +113,7 @@ def test_fp8_packed_output_covers_distributed_n_owners(tmp_path, variant):
 
 
 @pytest.mark.parametrize("variant", ["tir.block_fp8.simt", "tir.block_fp8.mma"])
+@pytest.mark.gpu
 def test_fp8_packed_output_preserves_k_partial_and_scale_owner(tmp_path, variant):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

@@ -11,6 +11,7 @@ from triton.flagmega.runtime.module import GeneratedTirCallGraphModule as Runtim
 from python.test.flagmega.codegen.triton.test_program_dag import compile_fork_join
 
 
+@pytest.mark.gpu
 def test_device_prefix_fork_join_matches_fp64_and_orders_repeated_requests(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

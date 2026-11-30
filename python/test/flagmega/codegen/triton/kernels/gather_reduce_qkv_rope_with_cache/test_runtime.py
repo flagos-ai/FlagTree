@@ -61,6 +61,7 @@ def test_fp32_partial_storage_rounds_materialized_bf16_before_all_consumers(tmp_
     (256, 64, False, (4, 2, 2)),
     (64, 48, True, (5, 3, 3)),
 ])
+@pytest.mark.gpu
 def test_compact_partial_qkv_query_cache_and_publication(tmp_path, head_dim, rotary_dim, use_mean, heads_tuple,
                                                          partial_dtype="bfloat16"):
     torch = pytest.importorskip("torch")
@@ -153,5 +154,6 @@ def test_compact_partial_qkv_query_cache_and_publication(tmp_path, head_dim, rot
     assert report["spill_bytes"] == 0
 
 
+@pytest.mark.gpu
 def test_fp32_partial_sum_rounding_on_device(tmp_path):
     test_compact_partial_qkv_query_cache_and_publication(tmp_path, 64, None, False, (4, 2, 2), partial_dtype="float32")

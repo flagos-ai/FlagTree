@@ -17,6 +17,7 @@ from python.test.flagmega.ir.ops.nn.test_mhc_ordered_projection import module, s
 
 
 @pytest.mark.parametrize("hc,hidden,splits,warps", [(1, 128, 1, 4), (2, 768, 2, 4), (3, 512, 2, 4), (4, 4096, 8, 8)])
+@pytest.mark.gpu
 def test_device_projection_matches_independent_scalar_fmaf(tmp_path, hc, hidden, splits, warps):
     _skip_without_sm90(torch)
     import triton.experimental.tle.language as tle
@@ -60,6 +61,7 @@ def kernel(X, W, Y, S, HC: tl.constexpr, H: tl.constexpr, SPLITS: tl.constexpr,
 
 
 @pytest.mark.parametrize("lanes", [(), (8, ), (2, 4)])
+@pytest.mark.gpu
 def test_ordered_contract_reaches_normal_kernel_and_packed_results(tmp_path, lanes):
     _skip_without_sm90(torch)
     graph = module(tokens=2, output_lanes=lanes, collapse_reduction="sequential_fma")

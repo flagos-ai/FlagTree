@@ -9,6 +9,7 @@ from triton.flagmega import ir as fm
 
 
 @pytest.mark.parametrize("lanes", [(), (8, ), (2, 4)])
+@pytest.mark.gpu
 def test_private_concat_reshape_repartition_publishes_exact_bytes(tmp_path, lanes):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

@@ -16,6 +16,7 @@ from .conftest import _packed_norm_stats_pipeline_module
     "tir.dense_matmul.packed_tensor_descriptor_smem_pipeline_gemv_norm_stats",
     "tir.dense_matmul.packed_tensor_descriptor_table_smem_pipeline_gemv_norm_stats",
 ])
+@pytest.mark.gpu
 def test_f32_accumulator_survives_projection_and_residual_cancellation(tmp_path, implementation):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

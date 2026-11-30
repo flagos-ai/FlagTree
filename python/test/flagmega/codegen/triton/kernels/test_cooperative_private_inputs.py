@@ -86,6 +86,7 @@ def test_private_activation_rejects_unproved_or_different_owner_components(cause
 
 
 @pytest.mark.parametrize("family", ["block_fp8", "matmul_glu"])
+@pytest.mark.gpu
 def test_private_activation_matches_shared_bits_guards_and_successor(tmp_path, family):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

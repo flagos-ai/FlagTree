@@ -52,6 +52,7 @@ def test_normal_codegen_declares_storage_and_descriptor_abi(tmp_path, k, variant
     (4096, 16, 128, 128, 128, True, True),
     (512, 32, 128, 64, 128, True, True),
 ])
+@pytest.mark.gpu
 def test_real_artifact_six_results_and_guards(tmp_path, k, heads, width, rank_f, rank_g, packed, resident):
     import torch
 
@@ -104,6 +105,7 @@ def test_real_artifact_six_results_and_guards(tmp_path, k, heads, width, rank_f,
         runtime.close()
 
 
+@pytest.mark.gpu
 def test_reusable_projection_rebinds_six_weights_and_intermediate_activation(tmp_path):
     import torch
 

@@ -35,6 +35,7 @@ def _module(order="tile_fma", math_mode="accurate"):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.gpu
 def test_native_residual_rms_complete_tree(tmp_path):
     fixture = json.loads((Path(__file__).resolve().parents[4] / "data" / "native_hidden_norm_tree.json").read_text())
     left, right = (torch.tensor([fixture[k]], device="cuda", dtype=torch.bfloat16) for k in ("left", "right"))

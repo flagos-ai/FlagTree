@@ -43,6 +43,7 @@ def test_nested_tuple_codegen_retains_all_tensor_leaves(nested_boxing_module):
     assert all(len(call["leaves"]) == 1 for call in boxing_calls)
 
 
+@pytest.mark.gpu
 def test_nested_tuple_transfers_every_leaf_on_gpu(tmp_path, nested_boxing_module):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

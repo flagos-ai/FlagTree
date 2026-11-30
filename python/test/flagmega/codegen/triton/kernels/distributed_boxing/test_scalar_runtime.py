@@ -14,6 +14,7 @@ from python.test.flagmega.devices import requires_nvidia_sm90
 
 @requires_nvidia_sm90
 @pytest.mark.parametrize("dtype,values", [("bool", (True, False)), ("int32", (17, -3)), ("float32", (1.25, -2.5))])
+@pytest.mark.gpu
 def test_rank_zero_tensor_load_uses_scalar_pointer_and_mask(tmp_path, dtype, values):
     placement = fm.Placement((2, 4), "yx", "bb")
     scalar = fm.tensor_type(dtype, ())

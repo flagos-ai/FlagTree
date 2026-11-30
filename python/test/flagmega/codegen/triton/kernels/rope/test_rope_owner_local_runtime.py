@@ -12,6 +12,7 @@ from triton.flagmega.runtime import load
 
 @pytest.mark.parametrize("lanes", [1, 8])
 @pytest.mark.parametrize("rotary", [64, 128])
+@pytest.mark.gpu
 def test_rope_preserves_head_dim_shards_without_cross_owner_reads(tmp_path, lanes, rotary):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

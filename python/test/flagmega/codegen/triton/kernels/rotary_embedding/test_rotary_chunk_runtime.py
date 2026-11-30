@@ -60,6 +60,7 @@ def _run_rotary(tmp_path, tokens, past, lanes, output_dtype="float32"):
 
 @pytest.mark.parametrize("tokens,past", ((1, 3), (3, 0), (9, 13)))
 @pytest.mark.parametrize("lanes", [(), (8, ), (2, 4)])
+@pytest.mark.gpu
 def test_rotary_chunk_positions(tmp_path, tokens, past, lanes):
     outputs = _run_rotary(tmp_path, tokens, past, lanes)
     torch = pytest.importorskip("torch")
@@ -71,6 +72,7 @@ def test_rotary_chunk_positions(tmp_path, tokens, past, lanes):
 
 @pytest.mark.parametrize("lanes", [(8, ), (2, 4), (4, 2)])
 @pytest.mark.parametrize("tokens,past", [(1, 3), (9, 13)])
+@pytest.mark.gpu
 def test_vector_output_is_bitwise_equal_to_scalar_kernel(tmp_path, lanes, tokens, past):
     torch = pytest.importorskip("torch")
     scalar = _run_rotary(tmp_path / "scalar", tokens, past, ())
@@ -81,6 +83,7 @@ def test_vector_output_is_bitwise_equal_to_scalar_kernel(tmp_path, lanes, tokens
 
 @pytest.mark.parametrize("lanes", [(), (8, ), (2, 8)])
 @pytest.mark.parametrize("tokens,past", [(1, 17), (3, 81)])
+@pytest.mark.gpu
 def test_rotary_bf16_store_equals_explicit_fp32_table_cast(tmp_path, lanes, tokens, past):
     torch = pytest.importorskip("torch")
     wide = _run_rotary(tmp_path / "wide", tokens, past, lanes)

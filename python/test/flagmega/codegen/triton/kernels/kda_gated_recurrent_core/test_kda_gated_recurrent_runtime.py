@@ -129,6 +129,7 @@ def test_generated_source_computes_the_gate_in_registers(tmp_path):
     assert "kda_recurrent_core/local" not in source
 
 
+@pytest.mark.gpu
 def test_generated_kernel_matches_the_published_forget_gate(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -166,6 +167,7 @@ def test_rounding_the_gate_would_be_observable(tmp_path):
 
 @pytest.mark.parametrize("lanes", [(8, ), (2, 4), (1, )])
 @pytest.mark.parametrize("gated", [True, False], ids=["gated", "regular"])
+@pytest.mark.gpu
 def test_packed_kda_writes_all_heads_and_preserves_state(tmp_path, lanes, gated):
     from math import prod
 
@@ -213,6 +215,7 @@ def test_packed_kda_writes_all_heads_and_preserves_state(tmp_path, lanes, gated)
 @pytest.mark.parametrize("heads,head_policy", [(4, fm.SBP.split_contiguous((0, ))),
                                                (4, fm.SBP.split_block_cyclic((0, ), 1)),
                                                (5, fm.SBP.split_block_cyclic((0, ), 1))])
+@pytest.mark.gpu
 def test_packed_kda_preserves_distributed_head_addresses(tmp_path, gated, head_policy, heads):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

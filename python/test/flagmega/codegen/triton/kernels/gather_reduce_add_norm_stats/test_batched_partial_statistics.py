@@ -10,6 +10,7 @@ from triton.flagmega.runtime import load
 
 
 @pytest.mark.parametrize("rows", [3, 32])
+@pytest.mark.gpu
 def test_prefill_partial_combine_retains_each_row_statistics(tmp_path, rows):
     private_result = False
     dtype = "float32"

@@ -77,6 +77,7 @@ def test_multi_group_k_tile_indexes_the_scale_per_lane(tmp_path, definition):
 
 @pytest.mark.parametrize("weight_block", WEIGHT_BLOCKS)
 @pytest.mark.parametrize("definition", DEFINITIONS)
+@pytest.mark.gpu
 def test_block_scaled_fp8_device_matches_evaluator(tmp_path, definition, weight_block):
     """A weight K block narrower than the codegen K tile still has to be honoured.
 
@@ -97,6 +98,7 @@ def test_block_scaled_fp8_device_matches_evaluator(tmp_path, definition, weight_
 
 @pytest.mark.parametrize("definition", DEFINITIONS)
 @pytest.mark.parametrize("sign", (-1, 1))
+@pytest.mark.gpu
 def test_activation_quantization_preserves_round_to_even_ties(tmp_path, definition, sign):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

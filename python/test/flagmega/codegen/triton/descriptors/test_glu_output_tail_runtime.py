@@ -17,6 +17,7 @@ from triton.flagmega.runtime import load
     "packed_tensor_descriptor_paired_smem_pipeline_inline_gemv",
     "packed_tensor_descriptor_table_paired_smem_pipeline_inline_gemv",
 ))
+@pytest.mark.gpu
 def test_glu_tail_roundtrip_exact_output_and_full_pipe_close(tmp_path, n, suffix):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

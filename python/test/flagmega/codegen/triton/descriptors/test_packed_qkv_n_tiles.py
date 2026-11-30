@@ -96,6 +96,7 @@ def test_n_tiling_accepts_uniform_fp32_accumulators_and_rejects_mixed_fields():
 @pytest.mark.parametrize("kind", ("gemv", "mma"))
 @pytest.mark.parametrize("descriptor", ("single", "table"))
 @pytest.mark.parametrize("widths,kv_heads", (((4096, 512, 512), 2), ((2048, 256, 256), 2), ((2048, 384, 384), 3)))
+@pytest.mark.gpu
 def test_n_tiles_exact_coordinates_and_partial_boundary(kind, descriptor, widths, kv_heads, tmp_path):
     module = tiled_module(kind, descriptor, widths, kv_heads)
     check_exact_coordinates_and_partials(module, implementation_id(kind, descriptor), widths, 2048, tmp_path)

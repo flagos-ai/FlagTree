@@ -48,6 +48,7 @@ def test_f32_result_retains_split_k_partial_ownership():
     assert result.partial == fm.SBP.partial((0, ))
 
 
+@pytest.mark.gpu
 def test_cuda_bf16_f32_result_preserves_tensor_core_operands():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required for mixed-output GEMM")

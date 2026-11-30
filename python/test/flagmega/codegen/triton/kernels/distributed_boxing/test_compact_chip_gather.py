@@ -140,6 +140,7 @@ def test_compact_owner_reshard_compiles_with_chip_read_effect_and_publication(tm
     write_artifact(module, tmp_path / "artifact", target="nvidia-sm90", emit_executable=True)
 
 
+@pytest.mark.gpu
 def test_device_compact_owner_reshard_preserves_all_lanes(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

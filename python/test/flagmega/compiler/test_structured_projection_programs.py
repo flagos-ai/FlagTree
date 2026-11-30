@@ -146,6 +146,7 @@ def test_peer_consumer_requires_a_device_barrier_after_the_producer():
         verify_program_publication(unsafe, program_host_functions(unsafe))
 
 
+@pytest.mark.gpu
 def test_chip_local_carry_entry_compiles_with_its_own_physical_signature(tmp_path, monkeypatch):
     import triton
     from triton.backends.compiler import GPUTarget

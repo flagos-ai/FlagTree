@@ -44,6 +44,7 @@ def attention_module(config):
 
 
 @pytest.mark.parametrize("length", [33, 129, 250, 300])
+@pytest.mark.gpu
 def test_mma_attention_merges_unequal_nonempty_shard_maxima(tmp_path, length):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

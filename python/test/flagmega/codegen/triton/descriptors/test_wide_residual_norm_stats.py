@@ -17,6 +17,7 @@ from .conftest import _packed_norm_stats_pipeline_module
     "tir.dense_matmul.packed_tensor_descriptor_table_smem_pipeline_gemv_norm_stats",
 ])
 @pytest.mark.parametrize("round_addend", [False, True])
+@pytest.mark.gpu
 def test_wide_residual_preserves_projection_rounding_and_fp32_sum(tmp_path, implementation, round_addend):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

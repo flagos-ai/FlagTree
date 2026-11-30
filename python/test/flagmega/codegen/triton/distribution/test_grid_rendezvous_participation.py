@@ -174,6 +174,7 @@ def _run_cache_pipeline(directory, schedule):
 
 
 @pytest.mark.parametrize("schedule", ["simt", "bf16_mma"])
+@pytest.mark.gpu
 def test_exclusive_cache_update_rendezvous_then_latent_attention(tmp_path, schedule):
     pytest.importorskip("torch")
     require_nvidia_sm90()

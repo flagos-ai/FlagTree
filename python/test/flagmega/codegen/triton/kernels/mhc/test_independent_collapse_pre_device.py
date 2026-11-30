@@ -28,6 +28,7 @@ root = Path(__file__).resolve().parent
         (1, 1, 4, 4096, 64, "contiguous_tf32", "sum"),
     ],
 )
+@pytest.mark.gpu
 def test_independent_pre_preserves_complete_outputs(tmp_path, ctas, tokens, hc, hidden, splits, reduction, collapse):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90")

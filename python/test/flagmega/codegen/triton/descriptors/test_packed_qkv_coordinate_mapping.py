@@ -20,6 +20,7 @@ from triton.flagmega.runtime import load
     "packed_qkv_mma_descriptor_table_pipeline_module",
     "packed_qkv_mma_aligned_pipeline_module",
 ))
+@pytest.mark.gpu
 def test_packed_qkv_exact_basis_coordinates(tmp_path, request, module_fixture):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

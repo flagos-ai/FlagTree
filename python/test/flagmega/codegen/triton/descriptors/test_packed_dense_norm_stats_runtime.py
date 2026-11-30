@@ -10,6 +10,7 @@ from triton.flagmega.ir import DType
 from triton.flagmega.runtime import load
 
 
+@pytest.mark.gpu
 def test_packed_norm_stats_pipeline_matches_torch_on_sm90(
     tmp_path,
     packed_norm_stats_descriptor_pipeline_module,

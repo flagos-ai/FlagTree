@@ -36,6 +36,7 @@ def _checkpoint(weights):
     )
 
 
+@pytest.mark.gpu
 def test_reusable_pipeline_matches_torch_on_sm90(
     tmp_path,
     compile_pipeline_module,
@@ -73,6 +74,7 @@ def test_reusable_pipeline_matches_torch_on_sm90(
 
 
 @pytest.mark.parametrize("wrapper_depth", [0, 1])
+@pytest.mark.gpu
 def test_reusable_multi_pipeline_drains_each_endpoint_once_on_sm90(
     tmp_path,
     compile_pipeline_module,

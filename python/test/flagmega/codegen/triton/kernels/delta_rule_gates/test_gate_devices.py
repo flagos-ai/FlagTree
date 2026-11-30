@@ -20,6 +20,7 @@ from python.test.flagmega.codegen.triton.kernels.delta_rule_gates.helpers import
     (("b", "a_log"), (False, True)),
 ))
 @pytest.mark.parametrize("mode", ("fast", "accurate"))
+@pytest.mark.gpu
 def test_gate_device_numerics_and_independent_storage(tmp_path, token, head, local_inputs, local_results, mode):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -40,6 +41,7 @@ def test_gate_device_numerics_and_independent_storage(tmp_path, token, head, loc
     torch.testing.assert_close(beta, values["b"].float().sigmoid(), rtol=2e-7, atol=1e-7)
 
 
+@pytest.mark.gpu
 def test_native_prefill_sigmoid_rounding(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

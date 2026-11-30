@@ -38,6 +38,7 @@ def _arguments(runtime, module, state, query, topk, output):
         ("simt", "slots", False, 2, ()),
     ],
 )
+@pytest.mark.gpu
 def test_attention_head_shards_keep_order_cache_mapping_and_guards(tmp_path, schedule, traversal, cyclic, kv_heads,
                                                                    lanes):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

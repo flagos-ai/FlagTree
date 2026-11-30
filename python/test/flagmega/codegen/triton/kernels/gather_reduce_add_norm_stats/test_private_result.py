@@ -11,6 +11,7 @@ from triton.flagmega.runtime import load
 
 @pytest.mark.parametrize("private_result", [True, False])
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+@pytest.mark.gpu
 def test_hybrid_partial_combine_reads_private_broadcast_residual_and_publishes_complete_results(
         tmp_path, private_result, dtype):
     torch = pytest.importorskip("torch")

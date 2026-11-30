@@ -123,6 +123,7 @@ def test_tf32_and_stream_fma_cooperative_variants_share_the_template_without_cha
     (1, 4, 64, 1, (), 4, 3),
     (1, 4, 4096, 64, (4, ), 8, 20),
 ])
+@pytest.mark.gpu
 def test_device_stage_matches_serial_native_contract_bitwise(tmp_path, grid, collapse, tokens, hc, hidden, splits,
                                                              lanes, warps, iterations):
     import torch

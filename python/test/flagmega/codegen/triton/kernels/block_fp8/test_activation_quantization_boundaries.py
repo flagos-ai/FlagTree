@@ -13,6 +13,7 @@ from triton.flagmega.selection import apply_plan, override_plan
 @pytest.mark.parametrize("family", ("linear", "glu"))
 @pytest.mark.parametrize("variant", ("simt", "mma"))
 @pytest.mark.parametrize("sign", (-1, 1))
+@pytest.mark.gpu
 def test_bf16_activation_at_fp8_round_to_even_boundary(tmp_path, family, variant, sign):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

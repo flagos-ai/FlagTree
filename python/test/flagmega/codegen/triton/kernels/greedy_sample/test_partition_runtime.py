@@ -21,6 +21,7 @@ from triton.flagmega.runtime import load
     ((2, 2, 2), fm.SBP.split_block_cyclic((0, 2), 3), 37, 3, fm.SBP.split_block_cyclic((1, ), 2)),
 ])
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+@pytest.mark.gpu
 def test_argmax_partition_tail_ties_infinities_and_nan(tmp_path, hierarchy, policy, vocab, batch, batch_policy, dtype):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

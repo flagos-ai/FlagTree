@@ -21,6 +21,7 @@ def _checkpoint(weights):
 
 
 @pytest.mark.parametrize("reusable", (False, True), ids=("direct", "reusable"))
+@pytest.mark.gpu
 def test_auxiliary_pipeline_matches_torch_on_sm90(
     tmp_path,
     compile_pipeline_module,

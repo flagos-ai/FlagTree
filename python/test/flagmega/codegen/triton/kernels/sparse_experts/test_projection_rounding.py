@@ -14,6 +14,7 @@ from python.test.flagmega.ir.ops.nn.test_sparse_experts_fp8_rounding import proj
 @pytest.mark.parametrize("definition", (SparseExpertsGateUp, SparseExpertsDown))
 @pytest.mark.parametrize("rounded", (False, True))
 @pytest.mark.parametrize("input_scale", (1., 1.1))
+@pytest.mark.gpu
 def test_existing_fp8_kernel_agrees_with_the_stage_rounding_contract(tmp_path, definition, rounded, input_scale):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required")

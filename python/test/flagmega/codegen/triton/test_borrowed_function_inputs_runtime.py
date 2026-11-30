@@ -11,6 +11,7 @@ from triton.flagmega.runtime import load
 
 
 @pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.gpu
 def test_reusable_calls_preserve_borrowed_input_and_earlier_outputs(tmp_path, nested):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

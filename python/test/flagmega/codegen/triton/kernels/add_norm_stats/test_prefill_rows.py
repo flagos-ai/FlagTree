@@ -12,6 +12,7 @@ from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
 
 
 @pytest.mark.parametrize("rows", [3, 32])
+@pytest.mark.gpu
 def test_prefill_residual_statistics(tmp_path, rows):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

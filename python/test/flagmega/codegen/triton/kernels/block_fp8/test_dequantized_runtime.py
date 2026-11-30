@@ -73,6 +73,7 @@ def _require_sm90():
 
 
 @pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.gpu
 def test_dequantized_mma_keeps_the_accumulator_across_scale_blocks(tmp_path, packed):
     _require_sm90()
     n, k = 32, 384
@@ -104,6 +105,7 @@ def test_dequantized_mma_keeps_the_accumulator_across_scale_blocks(tmp_path, pac
 
 
 @pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.gpu
 def test_dequantized_mma_preserves_the_selected_split_partitions(tmp_path, packed):
     _require_sm90()
     n, k = 32, 512
@@ -133,6 +135,7 @@ def test_dequantized_mma_preserves_the_selected_split_partitions(tmp_path, packe
 @pytest.mark.parametrize("variant", ["tir.block_fp8.simt", "tir.block_fp8.mma"])
 @pytest.mark.parametrize("boundary", ["activation", "weight"])
 @pytest.mark.parametrize("packed,lanes,n,k", [(False, (), 17, 129), (True, (8, ), 40, 160), (True, (2, 4), 40, 160)])
+@pytest.mark.gpu
 def test_dequantized_precision_survives_gpu_packing_and_tail_geometry(tmp_path, variant, boundary, packed, lanes, n, k):
     _require_sm90()
     values, expected = boundary_operands(n, k, boundary=boundary, packed=packed)
@@ -143,6 +146,7 @@ def test_dequantized_precision_survives_gpu_packing_and_tail_geometry(tmp_path, 
 
 
 @pytest.mark.parametrize("variant", ["tir.block_fp8.simt", "tir.block_fp8.mma"])
+@pytest.mark.gpu
 def test_matching_float16_inputs_use_the_declared_weight_rounding(tmp_path, variant):
     _require_sm90()
     values, expected = boundary_operands(dtype="float16")
@@ -151,6 +155,7 @@ def test_matching_float16_inputs_use_the_declared_weight_rounding(tmp_path, vari
     torch.testing.assert_close(output, torch.full_like(output, expected), rtol=0, atol=0)
 
 
+@pytest.mark.gpu
 def test_float32_activation_keeps_bits_that_bfloat16_would_discard(tmp_path):
     _require_sm90()
     values, _ = boundary_operands(dtype="float32")
@@ -160,6 +165,7 @@ def test_float32_activation_keeps_bits_that_bfloat16_would_discard(tmp_path):
     torch.testing.assert_close(output, torch.full_like(output, .81640625 + 2**-20), rtol=0, atol=0)
 
 
+@pytest.mark.gpu
 def test_mma_selects_one_repeated_row_without_overflowing_an_extra_sum(tmp_path):
     _require_sm90()
     values, _ = boundary_operands()
@@ -172,6 +178,7 @@ def test_mma_selects_one_repeated_row_without_overflowing_an_extra_sum(tmp_path)
 
 @pytest.mark.parametrize("variant", ["tir.block_fp8.simt", "tir.block_fp8.mma"])
 @pytest.mark.parametrize("axis", ["n", "k"])
+@pytest.mark.gpu
 def test_dequantization_uses_global_scale_coordinates_for_distributed_owners(tmp_path, variant, axis):
     from triton.flagmega import ir as fm
     from triton.flagmega.options import CompileOptions, parse_placement
@@ -234,6 +241,7 @@ def test_dequantization_uses_global_scale_coordinates_for_distributed_owners(tmp
 
 @pytest.mark.parametrize("quantization,weight_dtype,expected", [("dynamic_fp8", "bfloat16", .859375),
                                                                 ("none", None, .8203125)])
+@pytest.mark.gpu
 def test_simt_preserves_independent_activation_and_weight_precision(tmp_path, quantization, weight_dtype, expected):
     _require_sm90()
     values, _ = boundary_operands()
@@ -243,6 +251,7 @@ def test_simt_preserves_independent_activation_and_weight_precision(tmp_path, qu
     torch.testing.assert_close(output, torch.full_like(output, expected), rtol=0, atol=0)
 
 
+@pytest.mark.gpu
 def test_readonly_weight_artifact_keeps_fp8_bytes_and_rounds_only_in_the_consumer(tmp_path):
     from triton.flagmega import ir as fm
     from triton.flagmega.importer import MemoryCheckpoint, TensorInfo

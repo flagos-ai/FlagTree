@@ -66,6 +66,7 @@ def _compile(tmp_path, glu, mode):
 
 @pytest.mark.parametrize("glu", [False, True])
 @pytest.mark.parametrize("mode", ["compensated", "fma"])
+@pytest.mark.gpu
 def test_selected_scaled_accumulation_preserves_rounding_boundary(tmp_path, glu, mode):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")

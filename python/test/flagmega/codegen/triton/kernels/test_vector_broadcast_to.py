@@ -23,6 +23,7 @@ from python.test.flagmega.devices import require_nvidia_sm90
     ((4, 1), (2, 1, 4), (4, 3), (2, 8, 4)),
 ])
 @pytest.mark.parametrize("split", [False, True])
+@pytest.mark.gpu
 def test_vector_element_broadcast_uses_source_lane_coordinates(tmp_path, shape, lanes, target, output_lanes, split):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()

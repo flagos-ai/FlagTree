@@ -9,6 +9,7 @@ from triton.flagmega.serving.engine import TextGenerationEngine
 
 
 @pytest.mark.parametrize("cuda_graph", [False, True], ids=["eager", "graph"])
+@pytest.mark.gpu
 def test_device_graph_advances_state_and_reuses_prefix(torch_model, cuda_graph):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

@@ -245,7 +245,7 @@ def test_glm_config_rejects_conflicting_gate_bound_locations():
         Glm5MoeConfig.parse(config)
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_synthetic_glm_executable_matches_reference(tmp_path):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("SM90 CUDA is required for the GLM executable integration test")
@@ -277,7 +277,7 @@ def test_synthetic_glm_executable_matches_reference(tmp_path):
     torch.testing.assert_close(runtime_state.kv_caches.cpu().float(), state.kv_caches.float(), **ARTIFACT_TOLERANCE)
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_synthetic_glm_kda_layer_matches_reference(tmp_path):
     """The KDA (linear-attention) layer through the new kda operators."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

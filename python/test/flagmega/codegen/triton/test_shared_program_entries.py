@@ -122,6 +122,7 @@ def test_entry_identity_preserves_the_position_of_device_fences():
     assert launches[0]["entry_symbol"] != launches[1]["entry_symbol"]
 
 
+@pytest.mark.gpu
 def test_device_shared_pool_records_select_distinct_weights_and_rebind_inputs(tmp_path):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):

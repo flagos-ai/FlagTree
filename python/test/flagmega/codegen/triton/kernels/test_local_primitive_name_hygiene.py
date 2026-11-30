@@ -17,6 +17,7 @@ from python.test.flagmega.devices import require_nvidia_sm90
     ("concat", "value"),
     ("broadcast_to", "value"),
 ])
+@pytest.mark.gpu
 def test_local_primitive_temporaries_do_not_shadow_editable_ir_arguments(tmp_path, op, input_name):
     torch = pytest.importorskip("torch")
     require_nvidia_sm90()

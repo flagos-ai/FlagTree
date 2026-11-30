@@ -73,6 +73,7 @@ def test_invalid_contiguous_reduction_layout_is_rejected(tmp_path, layout):
 
 
 @pytest.mark.parametrize("width,packed", [(1536, True), (512, True), (1031, False)])
+@pytest.mark.gpu
 def test_contiguous_eight_reduction_preserves_order_for_misaligned_inputs(tmp_path, width, packed):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires SM90")

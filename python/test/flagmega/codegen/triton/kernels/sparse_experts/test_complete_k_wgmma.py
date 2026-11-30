@@ -177,6 +177,7 @@ def test_complete_k_contract_has_no_raw_projection_scratch(tmp_path, task_n):
 
 
 @pytest.mark.parametrize("task_n,warps", [(32, 4), (32, 8), (64, 8)])
+@pytest.mark.gpu
 def test_complete_k_retains_mma_accumulator_through_k_loop(tmp_path, task_n, warps):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
@@ -240,6 +241,7 @@ def test_complete_k_retains_mma_accumulator_through_k_loop(tmp_path, task_n, war
     (1, 8, 512, 4096, False, True),
     (2, 16, 640, 1536, True, True),
 ])
+@pytest.mark.gpu
 def test_complete_k_matches_ordered_cooperative_bytes(tmp_path, task_n, stages, tokens, routes, rows, reduction, packed,
                                                       distributed):
     torch = pytest.importorskip("torch")
