@@ -836,12 +836,12 @@ def test_file_cache_corrupt_group_returns_none_and_recovers(tmp_path: pathlib.Pa
     grp_path = pathlib.Path(mgr.cache_dir) / "__grp__demo.json"
 
     for payload in (
-        b"",
-        b'{"child_paths": {"a": ',
-        b"\xff\xfe\x00\x81",
-        b"[]",
-        b"null",
-        b'{"child_paths": [1, 2]}',
+            b"",
+            b'{"child_paths": {"a": ',
+            b"\xff\xfe\x00\x81",
+            b"[]",
+            b"null",
+            b'{"child_paths": [1, 2]}',
     ):
         grp_path.write_bytes(payload)
         assert mgr.get_group("demo.json") is None
@@ -894,11 +894,11 @@ def test_remote_cache_corrupt_group_returns_none_and_recovers(tmp_path: pathlib.
 
     mgr = RemoteCacheManager("remote_corrupt_group_key")
     for payload in (
-        b"",
-        b'{"child_paths": {"a": ',
-        b"\xff\xfe\x00\x81",
-        b"[]",
-        b"null",
+            b"",
+            b'{"child_paths": {"a": ',
+            b"\xff\xfe\x00\x81",
+            b"[]",
+            b"null",
     ):
         backend_store[("remote_corrupt_group_key", "__grp__demo.json")] = payload
         assert mgr.get_group("demo.json") is None
