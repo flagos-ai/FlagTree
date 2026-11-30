@@ -109,10 +109,17 @@ def test_model_identity_uses_platform_key():
     assert identity.artifact_key == "nvidia-h20/flaggems/mm/gemv/bf16-bf16-bf16"
 
 
-@pytest.mark.parametrize("suffix", ["", "B", "B1", "B4-1", "C", "_9392", "-future-revision"])
-@pytest.mark.parametrize("prefix", ["Ascend910", "Huawei Ascend910", "HUAWEI ASCEND910"])
-def test_ascend910_suffixes_share_one_model_platform(prefix, suffix):
-    assert make_platform_key("Huawei", prefix + suffix) == "huawei-ascend910"
+@pytest.mark.parametrize(("device", "platform"), [
+    ("Ascend910B4", "huawei-ascend910b4"),
+    ("Huawei Ascend910B4-1", "huawei-ascend910b4"),
+    ("Ascend910B4-2", "huawei-ascend910b4-2"),
+    ("Ascend910B1", "huawei-ascend910b1"),
+    ("Ascend910_9382", "huawei-ascend910-9382"),
+    ("Ascend910_9392", "huawei-ascend910-9392"),
+    ("Ascend910", "huawei-ascend910"),
+])
+def test_ascend910_platform_key_preserves_hardware_model(device, platform):
+    assert make_platform_key("Huawei", device) == platform
 
 
 def test_ascend910_alias_is_scoped_to_huawei_and_the_910_family():
@@ -121,10 +128,10 @@ def test_ascend910_alias_is_scoped_to_huawei_and_the_910_family():
     assert make_platform_key("Other", "Ascend910B4-1") == "other-ascend910b4-1"
 
 
-def test_ascend910_model_config_accepts_family_platform_key():
+def test_ascend910_model_config_uses_device_platform_key():
     metadata = gpu_metadata(backend="npu", vendor="Huawei", device_name="Ascend910B4-1", architecture="ascend910b4-1")
-    config = _model_config(platform_key="huawei-ascend910", gpu=metadata)
-    assert metadata["platform_key"] == "huawei-ascend910"
+    config = _model_config(platform_key="huawei-ascend910b4", gpu=metadata)
+    assert metadata["platform_key"] == "huawei-ascend910b4"
     assert metadata["device_name"] == "Ascend910B4-1"
     assert metadata["architecture"] == "ascend910b4-1"
     assert parse_model_config(config).op_id == "flaggems/mm"

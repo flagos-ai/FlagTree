@@ -61,7 +61,7 @@ def test_ascend_vector_add_cost_model(dtype, top_k, tmp_path, monkeypatch):
     import importlib
     import math
     from triton.flagtune.contract.archive import platform_package_name, write_platform_package
-    from triton.flagtune.contract.identity import ModelIdentity, discover_gpu_metadata, make_dtype_key
+    from triton.flagtune.contract.identity import ModelIdentity, discover_gpu_metadata, make_dtype_key, make_platform_key
     from triton.flagtune.contract.operator_schema import parse_operator_config
     from triton.flagtune.runtime import proposer
     from triton.flagtune.training.ranker import XGBoostTrainingOptions, export_ranker_model, train_xgboost_ranker
@@ -86,7 +86,7 @@ def test_ascend_vector_add_cost_model(dtype, top_k, tmp_path, monkeypatch):
         },
     }).get_variant("vector")
     gpu = dict(discover_gpu_metadata())
-    assert gpu["platform_key"] == "huawei-ascend910"
+    assert gpu["platform_key"] == make_platform_key(gpu["vendor"], gpu["device_name"])
     dtypes = [str(dtype).removeprefix("torch.")] * 3
     identity = ModelIdentity(gpu["platform_key"], op_id, "vector", make_dtype_key(dtypes))
     records = []

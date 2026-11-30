@@ -167,11 +167,7 @@ def _normalize_vendor(value: str) -> str:
 
 _PLATFORM_DEVICE_ALIASES = {
     ("nvidia", "h20-3e"): "h20",
-}
-
-# Ascend910 suffixes identify products within one model platform family.
-_PLATFORM_DEVICE_PREFIX_ALIASES = {
-    ("huawei", "ascend910"): "ascend910",
+    ("huawei", "ascend910b4-1"): "ascend910b4",
 }
 
 
@@ -180,10 +176,6 @@ def make_platform_key(vendor: str, device_name: str) -> str:
     vendor_key = _normalize_vendor(vendor)
     device_key = normalize_device_name(device_name)
     device_key = _PLATFORM_DEVICE_ALIASES.get((vendor_key, device_key), device_key)
-    for (alias_vendor, prefix), canonical in _PLATFORM_DEVICE_PREFIX_ALIASES.items():
-        if vendor_key == alias_vendor and device_key.startswith(prefix):
-            device_key = canonical
-            break
     return validate_platform_key(f"{vendor_key}-{device_key}", "platform_key")
 
 
