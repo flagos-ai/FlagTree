@@ -12,11 +12,11 @@
 > the Ascend hardware tests and the tutorial. Differences that matter here:
 >
 > * The pass is invoked from **every** backend's `make_ttir`, not just Ascend's.
-> * `flag/main` routes the `tt` dialect through per-backend spec overrides and
->   `Types.cpp` is shared, so the type/op definitions are **mirrored** into every
->   backend that overrides `TritonTypes.td` (x3), `TritonOps.td` (x6),
->   `IR/Ops.cpp` (x7) and `python/src/ir.cc` (x6). Each mirror carries a
->   `keep-in-sync` marker.
+> * The type/op definitions live in FLIR's CommonIR (`tile`) dialect:
+>   `!tile.struct`/`!tile.array` and `tile.struct_gep`/`tile.array_gep`, lowered
+>   by FLIR's `tile-lower-structs` pass. CommonIR is built for every backend, so
+>   the custom-type definitions are no longer mirrored into the per-backend
+>   `TritonTypes.td` / `TritonOps.td` / `IR/Ops.cpp` / `python/src/ir.cc` trees.
 > * Triton 3.6 moved argument specialization from Python to C++
 >   (`native_specialize_impl`), so the `StructView` case is handled in
 >   `python/src/specialize.cc` (mirrored for iluvatar; xpu is dropped) rather
@@ -38,14 +38,14 @@ its fields, with both sides seeing the same bytes in memory.
 
 This RFC proposes:
 
-- **Two new IR types**, `!tt.struct<...>` and `!tt.array<T, N>`, whose byte
+- **Two new IR types**, `!tile.struct<...>` and `!tile.array<T, N>`, whose byte
   layout (field offsets, size, alignment) is recorded **explicitly** from
   `ctypes`. They are used only as pointer pointees or as fields nested in another
   struct — **never as SSA values**.
 - **A Python API** built on `ctypes`: `@tl.struct_type` on a
   `ctypes.Structure`, with field access (`x_view.base`) and array indexing
   (`x_view.shape[0]`).
-- **Two new IR operations**, `tt.struct_gep` and `tt.array_gep`, which compute
+- **Two new IR operations**, `tile.struct_gep` and `tile.array_gep`, which compute
   the address of a field or element. Reads and writes then use Triton's existing
   `tt.load` and `tt.store`.
 - **A small shared lowering pass** that rewrites those two operations into
@@ -188,9 +188,9 @@ Two consequences:
   `third_party/ascend/backend/spec/...` over `lib/Dialect/Triton/IR/...` for the
   ops (`TritonOps.td` and `Ops.cpp`, via `flagtree_spec.h` and the include
   path), and uses `third_party/ascend/python/src/ir.cc` for the pybind module.
-  The shared `Types.h`/`Types.cpp` are *not* copied. New ops, op verifiers, and
-  builder bindings must be **mirrored** into the Ascend copies, or the feature
-  will silently be absent on Ascend.
+  New ops that live in the `tt` dialect still need those mirrors. The custom
+  aggregate types and their address ops live in FLIR's CommonIR (`tile`)
+  dialect instead, which is built for every backend, so they require no mirror.
 - **Ascend does not use the common GPU-to-LLVM path.** It runs the usual early
   Triton passes and then its own passes into HIVM, which is fed to the
   proprietary `bishengir` toolchain. There is no shared `TritonGPUToLLVM` type
@@ -201,9 +201,10 @@ Two consequences:
 1. A host wrapper must carry the struct type across the boundary.
 2. New frontend code lives in a shared module imported by both frontends.
 3. The new types must be removed before backend-specific passes.
-4. New ops, op verifiers, and pybind builder bindings must be mirrored into the
-   Ascend C++ spec copies (`third_party/ascend/backend/spec/...`,
-   `third_party/ascend/python/src/ir.cc`); `Types.h`/`Types.cpp` are shared.
+4. New `tt` ops, op verifiers, and pybind builder bindings must be mirrored into
+   the Ascend C++ spec copies (`third_party/ascend/backend/spec/...`,
+   `third_party/ascend/python/src/ir.cc`). The custom types and their address
+   ops are not `tt` ops: they live in FLIR's CommonIR dialect.
 
 ---
 
@@ -218,7 +219,7 @@ Two consequences:
 | Field types | **Basic C types only**, plus nesting and arrays | Keeps the feature well-scoped; every field maps to a Triton scalar/pointer/composite. |
 | Composition | Nested structs (inline) and fixed-size arrays | The motivating `TensorView` needs array fields. |
 | Type position | Only as **pointer pointees** or nested fields; never SSA values | Removes all value-manipulation machinery. |
-| Operations | **`tt.struct_gep` and `tt.array_gep`**; reads/writes via existing `tt.load`/`tt.store` | Minimal, verifiable, and lowers to plain address arithmetic. |
+| Operations | **`tile.struct_gep` and `tile.array_gep`**; reads/writes via existing `tt.load`/`tt.store` | Minimal, verifiable, and lowers to plain address arithmetic. |
 | Lowering | A **small shared pass** rewrites the two ops and removes the types | Backend-agnostic; Ascend's HIVM/`bishengir` pipeline stays untouched. |
 | Code placement | A **shared frontend module** for both `core.py` copies | Prevents divergence between the main and Ascend frontends. |
 | Kernel boundary | Structs pass **by reference** | Matches the use case; avoids a by-value C-struct launch ABI. |
@@ -233,26 +234,26 @@ Two consequences:
 ### 5.1 Struct and array types
 
 ```
-!tt.array<i64, 4>                       ; element type, number of elements
-!tt.struct<{shape: !tt.array<i64,4> @0,
+!tile.array<i64, 4>                       ; element type, number of elements
+!tile.struct<{shape: !tile.array<i64,4> @0,
             ndim:  i32              @32},
            #tt.struct_layout<size=40, align=8}>
 ```
 
-- `!tt.array<T, N>` is contiguous with `size = N * sizeof(T)` and
+- `!tile.array<T, N>` is contiguous with `size = N * sizeof(T)` and
   `align = alignof(T)`, with no padding between elements.
-- `!tt.struct` is an ordered list of fields `(name, type, offset)` plus a total
+- `!tile.struct` is an ordered list of fields `(name, type, offset)` plus a total
   `size` and `align`.
 - The layout attribute records offsets/size/align explicitly. Attaching offsets
   directly to fields instead of a separate attribute is an acceptable encoding,
   as long as it is explicit and verifiable.
 
 These types appear in only two positions: as the pointee of a pointer (e.g.
-`!tt.ptr<!tt.struct<...>>`), or as a field of another struct. They are never SSA
+`!tt.ptr<!tile.struct<...>>`), or as a field of another struct. They are never SSA
 values, and there is no "load a whole struct" operation.
 
-Both types are defined in `TritonTypes.td`, following the existing pointer and
-tensor-descriptor type patterns.
+Both types are defined in FLIR's CommonIR dialect (`CommonIRTypes.td`), which is
+built for every backend.
 
 ### 5.2 Allowed field types
 
@@ -299,7 +300,7 @@ list. Fields are separated by `;` and an array is written `array<elem[N]>`.
 ### 5.4 Existing `_aggregate`
 
 `_aggregate` is left unchanged. Its fields may be arbitrary Triton values
-(including tensors), whereas `!tt.struct` is restricted to C-representable
+(including tensors), whereas `!tile.struct` is restricted to C-representable
 fields; the two features serve different purposes.
 
 ---
@@ -315,9 +316,10 @@ layout computation, the type classes, the `@struct_type` decorator, signature
 serialization, and the host wrapper. The two `core.py` copies only re-export the
 public symbols.
 
-Note that the **C++ side is not shared**: the Ascend build compiles its own
-copies of `TritonOps.td`, `Ops.cpp`, and `python/src/ir.cc`, so any new op, op
-verifier, or builder binding must be mirrored there (see §3.3).
+Note that the **`tt` C++ side is not shared**: the Ascend build compiles its own
+copies of `TritonOps.td`, `Ops.cpp`, and `python/src/ir.cc`, so any new `tt` op,
+op verifier, or builder binding must be mirrored there (see §3.3). The custom
+types and their address ops live in FLIR's CommonIR dialect instead.
 
 ### 6.2 Using a struct
 
@@ -355,26 +357,26 @@ existing load/store.
 
 | Operation | Meaning | Lowered form |
 |---|---|---|
-| `tt.struct_gep` | address of a named field through a struct pointer | `tt.addptr` by the field offset |
-| `tt.array_gep` | address of element `i` through an array pointer | byte `addptr` by `i * sizeof(T)` |
+| `tile.struct_gep` | address of a named field through a struct pointer | `tt.addptr` by the field offset |
+| `tile.array_gep` | address of element `i` through an array pointer | byte `addptr` by `i * sizeof(T)` |
 
 Reading `x_view.shape[i]`:
 
 ```
-%p0 = tt.struct_gep %x_view["shape"] : !tt.ptr<!tt.struct<...>> -> !tt.ptr<!tt.array<i64,4>>
-%p1 = tt.array_gep  %p0[%i]          : !tt.ptr<!tt.array<i64,4>> -> !tt.ptr<i64>
+%p0 = tile.struct_gep %x_view["shape"] : !tt.ptr<!tile.struct<...>> -> !tt.ptr<!tile.array<i64,4>>
+%p1 = tile.array_gep  %p0[%i]          : !tt.ptr<!tile.array<i64,4>> -> !tt.ptr<i64>
 %v  = tt.load %p1 : !tt.ptr<i64>
 ```
 
 A write uses the same address computation followed by `tt.store`. Dynamic
-indices are naturally supported because `tt.array_gep` uses byte arithmetic.
+indices are naturally supported because `tile.array_gep` uses byte arithmetic.
 
 **Not permitted with struct/array types:** arithmetic, comparisons,
 reductions/scans, `select`/`where`, bitcasts, masked load/store, pointer casts
 between unrelated struct types, and use as a tensor element type or as a
 by-value function argument/result.
 
-**Verification rules for `!tt.struct`:** unique field names; offsets
+**Verification rules for `!tile.struct`:** unique field names; offsets
 non-decreasing, non-overlapping, and within `[0, size)`; each offset a multiple
 of the field's alignment; struct alignment the maximum field alignment; size a
 multiple of alignment; array count ≥ 1; no by-value self-recursion (only through
@@ -384,12 +386,13 @@ a pointer).
 
 ## 8. Lowering
 
-### 8.1 The `tt-lower-structs` pass
+### 8.1 The `tile-lower-structs` pass
 
-A small shared pass (`lib/Dialect/Triton/Transforms/LowerStructs.cpp`,
-registered as `triton-lower-structs`) does:
+A FLIR CommonIR pass
+(`third_party/flir/lib/Dialect/CommonIR/Transforms/LowerStructs.cpp`,
+registered as `tile-lower-structs`) does:
 
-1. Rewrites each `tt.struct_gep`/`tt.array_gep` into **byte-offset address
+1. Rewrites each `tile.struct_gep`/`tile.array_gep` into **byte-offset address
    arithmetic**: `ptr_to_int(base) + offset` (a constant for a field,
    `index * sizeof(element)` for an array element), then `int_to_ptr` to the
    field/element pointer type. `tt.addptr` is not used because it advances in
@@ -457,8 +460,8 @@ All of the design is implemented and committed on the `custom-types` branch.
 |---|---|---|
 | 0 | Shared frontend module (`_custom_types.py`): ctypes mapping, layout, types, `@struct_type`, signature (de)serialization, `StructView`/bound `to_device` | done |
 | 1 | Python plumbing: `pointer_type` accepts aggregate pointees; `str_to_ty`; `specialize_impl` handles `StructView` | done |
-| 2 | C++ `!tt.struct`/`!tt.array` types, `tt.struct_gep`/`tt.array_gep`, verifiers, pybind bindings | done (mirrored into the Ascend spec copies, §3.3) |
-| 3 | `tt-lower-structs` pass, registration, Ascend `make_ttir` wiring | done |
+| 2 | C++ `!tile.struct`/`!tile.array` types, `tile.struct_gep`/`tile.array_gep`, verifiers, pybind bindings | done (in FLIR's CommonIR dialect, built for every backend) |
+| 3 | `tile-lower-structs` pass and registration in FLIR; backend `make_ttir` wiring | done |
 | 4 | Ascend host/runtime; interpreter | done (CPU interpreter; NPU launch needs CANN) |
 | 5 | Tests and documentation | done (§10) |
 
@@ -477,7 +480,7 @@ Deferred (per §2.2/§12): value semantics and by-value kernel arguments.
 
 ### Backend support
 
-The frontend, the IR types/ops and `tt-lower-structs` are shared, so every
+The frontend, the IR types/ops and `tile-lower-structs` are shared, so every
 backend has them; what differs is whether a backend can lower the *result*. A
 field access becomes a byte offset, and since no backend's pointer element type
 can hold a pointer, the pass has to round-trip through an integer
@@ -514,17 +517,15 @@ enflame and xpu are **dropped**, not half-supported:
   module is never consulted for the DSL and `tl.struct_type` would simply not
   exist; its `language/__init__.py` therefore carries a small `struct_type` stub
   that calls `check_backend_supported()` and raises the same message.
-* `make_ttir` does not call `tt-lower-structs` there, so the pass never runs.
+* `make_ttir` does not call `tile-lower-structs` there, so the pass never runs.
 * xpu's Python frontend copy (`third_party/xpu/python/triton/...`) and its
   `specialize.cc` `StructView` hook are gone again; enflame never had any.
 
-The IR *definitions* stay in those backends' trees on purpose: the shared
-`lib/Dialect/Triton/IR/{Types,Ops}.cpp` and the pass in
-`lib/Dialect/Triton/Transforms/` are built for every backend and reference
-`StructType`, `ArrayType`, `struct_gep` and `array_gep`, so the backends that
-override `TritonOps.td` / `TritonTypes.td` / `Ops.cpp` must keep declaring them
-or their build breaks. Declared-but-never-produced is harmless; letting the user
-create the types is not.
+The IR *definitions* stay in every backend's build because they are carried by
+FLIR's CommonIR (`tile`) dialect, which is built for every backend. Being able
+to parse `!tile.struct` is harmless there; the frontend check above is what
+stops a user from creating one on a backend that cannot lower the emitted
+pointer arithmetic.
 
 Why they cannot lower it, for whoever picks this up:
 
@@ -545,9 +546,9 @@ interchangeable.
 
 ### Test locations
 
-- `test/Triton/lower-structs.mlir` — lit test for `--triton-lower-structs`:
+- `test/Triton/lower-structs.mlir` — lit test for `--tile-lower-structs`:
   scalar field at offset 0 and non-zero, nested struct, array element, and array
-  of struct; asserts that no `!tt.struct`/`!tt.array` remains.
+  of struct; asserts that no `!tile.struct`/`!tile.array` remains.
 - `test/Triton/lower-structs-invalid.mlir` — lit diagnostic test: a
   `struct_gep`/`array_gep` whose base is not in the global address space is
   rejected with “supported in global memory only” (see §8.2).
@@ -556,7 +557,7 @@ interchangeable.
   index / write, array-of-struct, host `to_device()`/`StructView`/`mangle_type`,
   (CPU) interpreter execution of scalar, array, nested, array-of-struct, and
   pointer-field kernels, plus two backend checks: that the built libtriton
-  exposes `passes.ttir.add_lower_structs`, and that the *backend's own* TTIR
+  exposes `passes.tile.add_lower_structs`, and that the *backend's own* TTIR
   stage (`add_stages(...)["ttir"]`) removes the custom types. The latter stops
   before backend lowering on purpose — see “Backend support” above.
 - `third_party/ascend/tutorials/10-struct-types.py` — runnable Ascend tutorial
@@ -603,7 +604,7 @@ Or run the pass directly, without lit:
 
 ```bash
 nix develop --command bash -c 'source .venv/bin/activate && \
-  python/triton/_C/triton-opt --triton-lower-structs --split-input-file \
+  python/triton/_C/triton-opt --tile-lower-structs --split-input-file \
     test/Triton/lower-structs.mlir | \
   $LLVM_SYSPATH/bin/FileCheck test/Triton/lower-structs.mlir'
 ```
@@ -612,8 +613,8 @@ nix develop --command bash -c 'source .venv/bin/activate && \
 
 1. **Inspect the generated IR** (no hardware). Compile a kernel that takes a
    struct and read the cached stage files under `~/.triton/cache/<hash>/`:
-   `*.source` is the pre-pass TTIR (shows `tt.struct_gep`), `*.ttir` is the
-   post-pass IR (byte arithmetic, no `!tt.struct`).
+   `*.source` is the pre-pass TTIR (shows `tile.struct_gep`), `*.ttir` is the
+   post-pass IR (byte arithmetic, no `!tile.struct`).
 2. **Run it on the CPU** with the interpreter: pass a `tl.StructView` over a
    host buffer to an `InterpretedFunction` and check the buffer (this is what
    the interpreter tests do).
@@ -633,8 +634,8 @@ nix develop --command bash -c 'source .venv/bin/activate && \
    and exercised on hardware by
    `third_party/ascend/tutorials/10-struct-types.py`.
 2. **Ascend C++ spec copies** — `TritonOps.td`, `Ops.cpp`, and `python/src/ir.cc`
-   are spec-copied (§3.3); new ops/bindings must be mirrored. Done for this
-   feature.
+   are spec-copied (§3.3), so new `tt` ops/bindings must be mirrored. The custom
+   types and their address ops are in FLIR's CommonIR dialect and need no mirror.
 3. **NPU launch** — not yet exercised; requires CANN and hardware.
 4. **Coexistence with `_aggregate`** — independent by design; no shared names.
 

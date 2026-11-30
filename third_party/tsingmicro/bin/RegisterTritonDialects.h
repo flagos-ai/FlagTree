@@ -16,6 +16,10 @@
 #include "tle/dialect/include/IR/Dialect.h"
 #include "tle/dialect/include/Transforms/Passes.h"
 #endif
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
+#include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
+#endif
 #include "triton/Dialect/Gluon/Transforms/Passes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -128,6 +132,9 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
   // --- Core Triton passes ---
   mlir::registerAllPasses();
   mlir::triton::registerTritonPasses();
+#ifdef __FLAGTREE_COMMON_IR__
+  mlir::triton::tile::registerCommonIRTransformsPasses();
+#endif
   mlir::triton::gpu::registerTritonGPUPasses();
   mlir::triton::nvidia_gpu::registerTritonNvidiaGPUPasses();
   mlir::triton::instrument::registerTritonInstrumentPasses();
@@ -280,6 +287,9 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
       mlir::triton::proton::gpu::ProtonGPUDialect, mlir::ROCDL::ROCDLDialect,
 #ifdef __TLE__
       mlir::triton::tle::TleDialect,
+#endif
+#ifdef __FLAGTREE_COMMON_IR__
+      mlir::triton::tile::CommonIRDialect,
 #endif
       mlir::triton::gluon::GluonDialect, mlir::ttx::TritonTilingExtDialect,
       mlir::tts::TritonStructuredDialect, mlir::linalg::LinalgDialect,

@@ -14,6 +14,10 @@
 
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/Transforms/Passes.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
+#include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
+#endif
 
 #include "proton/Dialect/include/Dialect/Proton/IR/Dialect.h"
 #include "tle/dialect/include/IR/Dialect.h"
@@ -40,6 +44,9 @@ inline void registerSpineTritonDialects(mlir::DialectRegistry &registry) {
   mlir::registerAllPasses();
   mlir::registerLinalgPasses();
   mlir::triton::registerTritonPasses();
+#ifdef __FLAGTREE_COMMON_IR__
+  mlir::triton::tile::registerCommonIRTransformsPasses();
+#endif
   mlir::triton::registerTritonToLinalgPass();
   mlir::triton::registerTritonToLinalgExperimentalPasses();
   mlir::triton::registerTritonToStructuredPass();
@@ -70,5 +77,8 @@ inline void registerSpineTritonDialects(mlir::DialectRegistry &registry) {
       mlir::memref::MemRefDialect, mlir::bufferization::BufferizationDialect,
       mlir::DLTIDialect, mlir::vector::VectorDialect, mlir::xsmt::XSMTDialect,
       mlir::xsmt_async::XSMTAsyncDialect, mlir::triton::tle::TleDialect,
+#ifdef __FLAGTREE_COMMON_IR__
+      mlir::triton::tile::CommonIRDialect,
+#endif
       mlir::triton::proton::ProtonDialect>();
 }

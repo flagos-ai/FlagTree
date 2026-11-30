@@ -19,7 +19,6 @@ add_triton_library(TritonTransforms
   ReorderBroadcast.cpp
   RewriteTensorPointer.cpp
   RewriteTensorDescriptorToPointer.cpp
-  LowerStructs.cpp
   ArithTypeConversion.cpp
   FunctionTypeConversion.cpp
   ${TritonTransformsTleSources}

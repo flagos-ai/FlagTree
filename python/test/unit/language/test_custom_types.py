@@ -1,7 +1,7 @@
 """Frontend tests for C-interoperable custom types (structs).
 
 These run the AST -> TTIR path (via ``run_parser``), the interpreter, and the
-backend's own TTIR stage, which must run ``tt-lower-structs`` so that no custom
+backend's own TTIR stage, which must run ``tile-lower-structs`` so that no custom
 aggregate type reaches the backend.  The pass itself is also covered by
 ``test/Triton/lower-structs.mlir``.
 
@@ -64,7 +64,7 @@ def _run_parser(kernel_fn, args):
 def _backend_ttir(kernel_fn, args):
     """Run ``kernel_fn`` through the backend's *own* TTIR stage, return its IR.
 
-    Only the TTIR stage: that is where ``tt-lower-structs`` has to run, before
+    Only the TTIR stage: that is where ``tile-lower-structs`` has to run, before
     anything backend-specific happens, and stopping there keeps the test
     independent of each vendor's later pipeline (enflame's, for one, cannot
     lower the pointer <-> integer arithmetic the pass emits).
@@ -148,10 +148,10 @@ def test_read_scalar_field():
 
     module = _run_parser(kernel, args=(_view(TensorView), ))
     text = module.str_nodebug()
-    assert "tt.struct_gep" in text
+    assert "tile.struct_gep" in text
     assert '"ndim"' in text
     # The struct pointer argument type is preserved through codegen.
-    assert "!tt.struct<{shape:" in text
+    assert "!tile.struct<{shape:" in text
 
 
 def test_write_scalar_field():
@@ -164,7 +164,7 @@ def test_write_scalar_field():
 
     text = _run_parser(kernel, args=(_view(TensorView), )).str_nodebug()
     # One gep for the read and one for the write.
-    assert text.count("tt.struct_gep") == 2
+    assert text.count("tile.struct_gep") == 2
     assert "tt.store" in text
 
 
@@ -176,7 +176,7 @@ def test_nested_field():
 
     text = _run_parser(kernel, args=(_view(Outer), )).str_nodebug()
     # A gep for the nested struct, then a gep into it.
-    assert text.count("tt.struct_gep") == 2
+    assert text.count("tile.struct_gep") == 2
 
 
 def test_pointer_field():
@@ -186,7 +186,7 @@ def test_pointer_field():
         return x_view.base
 
     text = _run_parser(kernel, args=(_view(TensorView), )).str_nodebug()
-    assert "tt.struct_gep" in text
+    assert "tile.struct_gep" in text
     assert '"base"' in text
 
 
@@ -208,8 +208,8 @@ def test_array_element_read():
 
     text = _run_parser(kernel, args=(_view(TensorView), )).str_nodebug()
     # struct_gep for the "shape" field, then array_gep for the element.
-    assert "tt.struct_gep" in text
-    assert "tt.array_gep" in text
+    assert "tile.struct_gep" in text
+    assert "tile.array_gep" in text
 
 
 def test_array_element_dynamic_index():
@@ -219,7 +219,7 @@ def test_array_element_dynamic_index():
         return x_view.shape[i]
 
     text = _run_parser(kernel, args=(_view(TensorView), 0)).str_nodebug()
-    assert "tt.array_gep" in text
+    assert "tile.array_gep" in text
 
 
 def test_array_element_write():
@@ -229,7 +229,7 @@ def test_array_element_write():
         x_view.shape[0] = 7
 
     text = _run_parser(kernel, args=(_view(TensorView), )).str_nodebug()
-    assert "tt.array_gep" in text
+    assert "tile.array_gep" in text
     assert "tt.store" in text
 
 
@@ -241,8 +241,8 @@ def test_array_of_struct_element():
 
     text = _run_parser(kernel, args=(_view(WithArray), 0)).str_nodebug()
     # struct_gep for "arr", array_gep for the element, struct_gep for "b".
-    assert text.count("tt.struct_gep") == 2
-    assert "tt.array_gep" in text
+    assert text.count("tile.struct_gep") == 2
+    assert "tile.array_gep" in text
 
 
 def test_array_of_struct_type_model():
@@ -287,18 +287,18 @@ def test_structview_signature():
 
 
 def test_backend_exposes_lower_structs_pass():
-    """Every backend's TTIR stage must expose the ``add_lower_structs`` binding.
+    """Every backend must expose the ``passes.tile.add_lower_structs`` binding.
 
     Backends that override ``python/src/passes.cc`` replace the whole pass
     binding list, so a missing binding makes ``make_ttir`` raise for *every*
     kernel, not just ones using custom types.  This runs without a device.
     """
     from triton._C.libtriton import passes
-    assert hasattr(passes.ttir, "add_lower_structs")
+    assert hasattr(passes.tile, "add_lower_structs")
 
 
 def test_backend_ttir_lowers_custom_types():
-    """The backend's TTIR stage must run ``tt-lower-structs``.
+    """The backend's TTIR stage must run ``tile-lower-structs``.
 
     Runs a kernel that reads and writes a struct field through that backend's
     own TTIR stage and checks the IR it produced no longer mentions the custom
@@ -313,9 +313,9 @@ def test_backend_ttir_lowers_custom_types():
     # The write is a side effect, so its address arithmetic survives DCE - the
     # assertions below are checking something real rather than an empty module.
     assert "tt.store" in ttir
-    assert "tt.struct_gep" not in ttir
-    assert "!tt.struct" not in ttir
-    assert "!tt.array" not in ttir
+    assert "tile.struct_gep" not in ttir
+    assert "!tile.struct" not in ttir
+    assert "!tile.array" not in ttir
 
 
 # --- interpreter -----------------------------------------------------------------

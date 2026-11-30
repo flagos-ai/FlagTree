@@ -30,9 +30,9 @@ _default_semantic = None
 # Backends that have no lowering for these types.  The frontend is shared, so it
 # cannot be split per backend; instead of shipping half-support (types that can
 # be declared but never compiled) the entry points below refuse with an explicit
-# error naming the backend.  The IR definitions stay in those backends' trees
-# because the shared Types.cpp/Ops.cpp and the tt-lower-structs pass are built
-# for every backend and reference them.  See RFC.md, "Backend support".
+# error naming the backend.  The IR definitions live in FLIR's `tile` dialect
+# (built for every backend) and are lowered by its `tile-lower-structs` pass.
+# See RFC.md, "Backend support".
 UNSUPPORTED_BACKENDS = ("enflame", "xpu")
 
 

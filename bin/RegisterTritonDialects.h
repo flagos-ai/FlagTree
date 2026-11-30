@@ -47,8 +47,11 @@
 #endif
 #ifdef __FLAGTREE_COMMON_IR__
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
-#include "nvidia/include/CommonIRToTTGIR/Passes.h"
+#include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
 #endif // __FLAGTREE_COMMON_IR__
+#if defined(__FLAGTREE_COMMON_IR__) && defined(__NVIDIA__)
+#include "nvidia/include/CommonIRToTTGIR/Passes.h"
+#endif // __FLAGTREE_COMMON_IR__ && __NVIDIA__
 #include "triton/Dialect/Gluon/Transforms/Passes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -114,8 +117,11 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::triton::tle::registerPasses(); // flagtree tle
 #endif
 #ifdef __FLAGTREE_COMMON_IR__
-  mlir::triton::registerCommonIRToTTGIRPasses();
+  mlir::triton::tile::registerCommonIRTransformsPasses();
 #endif // __FLAGTREE_COMMON_IR__
+#if defined(__FLAGTREE_COMMON_IR__) && defined(__NVIDIA__)
+  mlir::triton::registerCommonIRToTTGIRPasses();
+#endif // __FLAGTREE_COMMON_IR__ && __NVIDIA__
   mlir::test::registerTestAliasPass();
   mlir::test::registerTestAlignmentPass();
   mlir::test::registerAMDTestAlignmentPass();

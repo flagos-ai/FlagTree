@@ -27,25 +27,10 @@ macro(flagtree_configure_options)
     set(FLAGTREE_DEFAULT_OPTION OFF)
   endif()
 
-  # Python packaging provides the build setting and provisions FLIR.
-  # Keep the default for direct CMake builds aligned with setup_helper.py.
-  if(DEFINED ENV{FLAGTREE_COMMON_IR})
-    set(FLAGTREE_COMMON_IR_ENABLED "$ENV{FLAGTREE_COMMON_IR}")
-  elseif(NOT DEFINED FLAGTREE_COMMON_IR_ENABLED)
-    if(FLAGTREE_BACKEND MATCHES "^(ascend|enflame|hcu|iluvatar|metax|mthreads|tsingmicro)$")
-      set(FLAGTREE_COMMON_IR_ENABLED ON)
-    else()
-      set(FLAGTREE_COMMON_IR_ENABLED OFF)
-    endif()
-  endif()
-  if(FLAGTREE_COMMON_IR_ENABLED)
-    add_compile_definitions(__FLAGTREE_COMMON_IR__)
-  endif()
-
-  # Ascend always requires CommonIR, without a C/C++ feature gate.
-  if(FLAGTREE_BACKEND STREQUAL "ascend")
-    set(FLAGTREE_COMMON_IR_ENABLED ON)
-  endif()
+  # CommonIR supplies the `tile` dialect, which owns the custom struct/array
+  # types and their address operations, so every backend builds it.
+  set(FLAGTREE_COMMON_IR_ENABLED ON)
+  add_compile_definitions(__FLAGTREE_COMMON_IR__)
 
   set(FLAGCX_ENABLED OFF)
   set(FLAGCX_SUPPORT_BACKENDS nvidia iluvatar hcu)
@@ -367,12 +352,14 @@ endmacro()
 
 
 macro(flagtree_configure_flir_dependency)
-  if(FLAGTREE_COMMON_IR_ENABLED)
-    if(NOT EXISTS "${PROJECT_SOURCE_DIR}/third_party/flir/CMakeLists.txt")
-      message(FATAL_ERROR "CommonIR support requires third_party/flir")
-    endif()
-    include_directories(${PROJECT_SOURCE_DIR}/third_party/flir/include)
-    include_directories(${PROJECT_BINARY_DIR}/third_party/flir/include)
+  # The `tile` dialect lives in FLIR and is part of every backend because the
+  # custom struct/array types and their address ops are defined there.
+  if(NOT EXISTS "${PROJECT_SOURCE_DIR}/third_party/flir/CMakeLists.txt")
+    message(FATAL_ERROR "the tile dialect requires third_party/flir")
+  endif()
+  include_directories(${PROJECT_SOURCE_DIR}/third_party/flir/include)
+  include_directories(${PROJECT_BINARY_DIR}/third_party/flir/include)
+  if(NOT TARGET CommonIRIR)
     add_subdirectory(third_party/flir/include/mlir-ext/Dialect/CommonIR)
     add_subdirectory(third_party/flir/lib/Dialect/CommonIR)
   endif()

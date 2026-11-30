@@ -28,6 +28,9 @@
 #include "mlir/Transforms/LocationSnapshot.h"
 
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
+#endif
 #include "triton/Dialect/Gluon/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
@@ -58,6 +61,9 @@ using namespace triton;
 namespace tt = triton;
 namespace ttg = triton::gpu;
 namespace ttng = triton::nvidia_gpu;
+#ifdef __FLAGTREE_COMMON_IR__
+namespace tile = ::mlir::triton::tile;
+#endif
 
 llvm::raw_fd_ostream &mlir_dumps() {
   std::error_code EC;
@@ -401,6 +407,9 @@ void init_triton_ir(py::module &&m) {
                     math::MathDialect, arith::ArithDialect, scf::SCFDialect,
                     ::mlir::gpu::GPUDialect, cf::ControlFlowDialect,
                     LLVM::LLVMDialect, mlir::ub::UBDialect,
+#ifdef __FLAGTREE_COMMON_IR__
+                    tile::CommonIRDialect,
+#endif
                     mlir::triton::gluon::GluonDialect>();
     mlir::LLVM::registerInlinerInterface(registry);
     registerBuiltinDialectTranslation(registry);
@@ -1059,9 +1068,10 @@ void init_triton_ir(py::module &&m) {
              return PointerType::get(type, addrSpace);
            })
       // keep-in-sync: python/src/ir.cc
+#ifdef __FLAGTREE_COMMON_IR__
       .def("get_array_ty",
            [](TritonOpBuilder &self, Type &elementType, int64_t count) -> Type {
-             return ArrayType::get(self.getContext(), elementType, count);
+             return tile::ArrayType::get(self.getContext(), elementType, count);
            })
       .def("get_struct_ty",
            [](TritonOpBuilder &self, std::vector<std::string> &fieldNames,
@@ -1072,9 +1082,10 @@ void init_triton_ir(py::module &&m) {
              names.reserve(fieldNames.size());
              for (auto &name : fieldNames)
                names.push_back(StringAttr::get(ctx, name));
-             return StructType::get(ctx, names, fieldTypes, fieldOffsets, size,
-                                    align);
+             return tile::StructType::get(ctx, names, fieldTypes, fieldOffsets,
+                                          size, align);
            })
+#endif
       .def("get_block_ty",
            [](TritonOpBuilder &self, Type &elementType,
               std::vector<int64_t> &shape) -> Type {
@@ -1398,26 +1409,28 @@ void init_triton_ir(py::module &&m) {
              return self.create<AddPtrOp>(ptr.getType(), ptr, offset);
            })
       // keep-in-sync: python/src/ir.cc
+#ifdef __FLAGTREE_COMMON_IR__
       .def("create_struct_gep",
            [](TritonOpBuilder &self, Value &ptr,
               const std::string &field) -> Value {
              auto ptrTy = cast<PointerType>(ptr.getType());
-             auto structTy = cast<StructType>(ptrTy.getPointeeType());
+             auto structTy = cast<tile::StructType>(ptrTy.getPointeeType());
              int64_t index = structTy.getFieldIndex(field);
              assert(index >= 0 && "unknown struct field");
              auto resTy = PointerType::get(structTy.getFieldTypes()[index],
                                            ptrTy.getAddressSpace());
              auto fieldAttr = StringAttr::get(self.getContext(), field);
-             return self.create<StructGepOp>(resTy, ptr, fieldAttr);
+             return self.create<tile::StructGepOp>(resTy, ptr, fieldAttr);
            })
       .def("create_array_gep",
            [](TritonOpBuilder &self, Value &ptr, Value &index) -> Value {
              auto ptrTy = cast<PointerType>(ptr.getType());
-             auto arrTy = cast<ArrayType>(ptrTy.getPointeeType());
+             auto arrTy = cast<tile::ArrayType>(ptrTy.getPointeeType());
              auto resTy = PointerType::get(arrTy.getElementType(),
                                            ptrTy.getAddressSpace());
-             return self.create<ArrayGepOp>(resTy, ptr, index);
+             return self.create<tile::ArrayGepOp>(resTy, ptr, index);
            })
+#endif
       // Comparison (int)
       .def("create_icmpSLE",
            [](TritonOpBuilder &self, Value &lhs, Value &rhs) -> Value {
