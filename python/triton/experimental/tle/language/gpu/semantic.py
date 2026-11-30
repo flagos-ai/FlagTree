@@ -281,7 +281,7 @@ def local_ptr(result_ir, buffer, indices, _semantic):
     handles = [index.handle for index in indices]
     if not COMMON_IR_ENABLED:
         return _semantic.builder.create_local_pointers(result_ir, buffer.handle, *handles)
-    memdesc = get_memdesc(buffer, _semantic)
+    memdesc = get_memdesc(buffer, _semantic, storage_view=True)
     return _semantic.builder.create_local_pointers(result_ir, memdesc, *handles)
 
 
