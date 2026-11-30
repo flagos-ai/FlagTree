@@ -9,7 +9,7 @@ Key features:
 - Define candidate parameters as a list of dictionaries, with support for `key_fn` and `prune_fn`.
 - Tune locally or jointly within a specified process group.
 - Intersect distributed candidate lists, check that effective tuning parameters agree across ranks, and coordinate cache-hit decisions.
-- Automatically cache tuning results in `local/` or `distributed/` subdirectories of the cache directory. The default is `${FLAGTREE_CACHE_DIR}/autotune`, or `~/.flagtree/autotune` when `FLAGTREE_CACHE_DIR` is unset. Override it with `cache_dir` or `FLAGTREE_AUTOTUNE_CACHE_DIR`.
+- Automatically cache tuning results in `local/` or `distributed/` subdirectories under `~/.triton/cache/autotune/` by default. Use a parameter or environment variable to change the location.
 
 The autotuner does not automatically detect whether a function performs distributed communication. If the function requires multiple ranks to cooperate, explicitly pass the process group through `autotune_pg` to enable distributed tuning.
 
@@ -32,8 +32,20 @@ def autotune(
 | `config_space` | Required. A list of dictionaries containing tunable parameters. Dictionary keys correspond to keyword arguments of the decorated function. |
 | `key_fn` | Required. A function that receives the arguments passed by the caller and returns a hashable cache key. |
 | `prune_fn` | Optional. A function that filters candidates: a truthy return value keeps a candidate, and a falsy value discards it. |
-| `cache_dir` | Optional. The disk-cache directory, selected in this order: explicit argument → `FLAGTREE_AUTOTUNE_CACHE_DIR` → `${FLAGTREE_CACHE_DIR}/autotune` → `~/.flagtree/autotune`. The explicit argument and dedicated environment variable specify the directory directly, without appending `autotune/`. Pass `False` to disable disk caching while keeping the memory cache. |
+| `cache_dir` | Optional. The disk-cache directory, selected in this order: explicit argument → `FLAGTREE_AUTOTUNE_CACHE_DIR` → the `autotune/` subdirectory of Triton's cache directory. The explicit argument and dedicated environment variable specify the full directory, without appending `autotune/`. Pass `False` to disable disk caching while keeping the memory cache. |
 | `cache_version` | Optional. A string or `None`. Distinguishes implementation versions that require retuning. Changing this string forces a new disk-cache entry. |
+
+When neither `cache_dir` nor `FLAGTREE_AUTOTUNE_CACHE_DIR` is provided, the autotune cache follows Triton's cache directory. For example:
+
+| Triton environment settings | Autotune cache directory |
+| --- | --- |
+| Neither variable is set | `~/.triton/cache/autotune/` (`~` is the user's home directory) |
+| `TRITON_CACHE_DIR=/data/cache` | `/data/cache/autotune/` |
+| Only `TRITON_HOME=/data/home` is set | `/data/home/.triton/cache/autotune/` |
+
+When using the default directory, an empty Triton cache root raises `ValueError`. 
+
+Deleting the Triton cache root also removes the default autotune disk cache. Directories overridden outside that root must be cleared separately; clearing disk files does not reset an existing tuner's memory cache.
 
 ## 2. Basic Usage
 

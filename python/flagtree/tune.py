@@ -184,8 +184,12 @@ class AutoTuner:
         if cache_dir is None:
             cache_dir = os.environ.get("FLAGTREE_AUTOTUNE_CACHE_DIR")
             if cache_dir is None:
-                cache_root = os.environ.get("FLAGTREE_CACHE_DIR")
-                cache_dir = (Path(cache_root) if cache_root is not None else Path.home() / ".flagtree") / "autotune"
+                from triton import knobs
+
+                cache_root = knobs.cache.dir
+                if not cache_root:
+                    raise ValueError("Triton cache directory must not be empty")
+                cache_dir = Path(cache_root) / "autotune"
         self.cache_dir = None if cache_dir is False else Path(cache_dir).expanduser()
         update_wrapper(self, func, updated=())
 
