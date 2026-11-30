@@ -122,7 +122,7 @@ class ResolvedBenchmarker:
     benchmark: Callable[[Callable[..., Any], Sequence[float]], Sequence[float]]
 
 
-def _validate_request(
+def validate_benchmark_request(
     mode: BenchmarkMode | str,
     warmup_ms: int,
     measurement_ms: int,
@@ -206,7 +206,7 @@ def resolve_benchmarker(
     allow_fallback: bool = True,
 ) -> ResolvedBenchmarker:
     """Resolve when event fallback is safe, before importing Graph compatibility."""
-    selected = _validate_request(mode, warmup_ms, measurement_ms, n_retries)
+    selected = validate_benchmark_request(mode, warmup_ms, measurement_ms, n_retries)
     active = driver.active
     backend = active.get_current_target().backend
     if backend != "npu":

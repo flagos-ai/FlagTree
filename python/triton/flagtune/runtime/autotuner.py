@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import logging
 import warnings
+from functools import cached_property, partial
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from triton.runtime.autotuner import Autotuner
@@ -50,7 +51,10 @@ from triton.flagtune.runtime.benchmark_protocol import (
     BenchmarkMode,
     resolve_benchmarker,
     resolve_requested_mode,
+    validate_benchmark_request,
 )
+
+from triton.flagtune.runtime.device import UnsupportedFlagTuneDeviceError
 
 logger = logging.getLogger(__name__)
 
@@ -190,7 +194,9 @@ class Flagtuner(Autotuner):
             selected_mode = resolve_requested_mode("replay" if use_cuda_graph else "event")
         else:
             selected_mode = resolve_requested_mode(benchmark_mode, default=BenchmarkMode.EVENT)
-        resolved_benchmark = resolve_benchmarker(
+        validate_benchmark_request(selected_mode, warmup, rep, benchmark_retries)
+        self._resolve_benchmark = partial(
+            resolve_benchmarker,
             selected_mode,
             warmup_ms=warmup,
             measurement_ms=rep,
@@ -206,9 +212,7 @@ class Flagtuner(Autotuner):
             pre_hook=pre_hook,
             post_hook=post_hook,
             prune_configs_by=prune_configs_by,
-            do_bench=resolved_benchmark.benchmark,
         )
-        self.benchmark_protocol = resolved_benchmark.protocol
 
         if (op_id is None) != (variant is None):
             raise ValueError("FlagTune op_id and variant must be supplied together")
@@ -216,6 +220,25 @@ class Flagtuner(Autotuner):
         self._flagtune_variant = variant
         self._flagtune_dtype_resolver = flagtune_dtype_resolver
         self._flagtune_models: Dict[Any, Any] = {}
+
+    @cached_property
+    def _resolved_benchmark(self):
+        try:
+            return self._resolve_benchmark()
+        except UnsupportedFlagTuneDeviceError:
+            # Model eligibility is checked separately when pruning is requested.
+            return None
+
+    @cached_property
+    def do_bench(self):
+        resolved = self._resolved_benchmark
+        return super().do_bench if resolved is None else resolved.benchmark
+
+    @property
+    def benchmark_protocol(self):
+        """Return the Ascend timing protocol, or None for Triton-native timing."""
+        resolved = self._resolved_benchmark
+        return None if resolved is None else resolved.protocol
 
     def _runtime_identity(self, kwargs: Dict[str, Any]):
         """Build the trusted GPU/dtype identity for the current kernel call."""
@@ -225,6 +248,7 @@ class Flagtuner(Autotuner):
             make_dtype_key,
         )
 
+        gpu = discover_gpu_metadata()
         arguments = {**(self.nargs or {}), **kwargs}
         if self._flagtune_dtype_resolver is None:
             dtypes = _infer_tensor_dtypes(arguments[name] for name in self.arg_names if name in arguments)
@@ -232,7 +256,6 @@ class Flagtuner(Autotuner):
             dtypes = tuple(self._flagtune_dtype_resolver(arguments))
         if not dtypes:
             raise ValueError("FlagTune dtype resolver returned no tensor dtypes")
-        gpu = discover_gpu_metadata()
         return ModelIdentity(
             str(gpu["platform_key"]),
             self._flagtune_op_id,

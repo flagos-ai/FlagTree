@@ -120,26 +120,15 @@ def test_ascend_uses_driver_event_benchmarker(monkeypatch, mode):
 
     monkeypatch.setattr(triton_testing, "do_bench_cudagraph", no_cuda_graph)
 
-    def create_tuner():
-        return Flagtuner(
-            fn=lambda: None,
-            arg_names=[],
-            configs=[],
-            key=[],
-            reset_to_zero=None,
-            restore_value=None,
-            benchmark_mode=mode,
-            warmup=5,
-            rep=20,
-        )
-
+    tuner = Flagtuner(fn=lambda: None, arg_names=[], configs=[], key=[], reset_to_zero=None, restore_value=None,
+                      benchmark_mode=mode, warmup=5, rep=20)
     if mode == "replay":
         with pytest.warns(RuntimeWarning, match="falling back to event"):
-            tuner = create_tuner()
+            benchmark = tuner.do_bench
     else:
-        tuner = create_tuner()
+        benchmark = tuner.do_bench
     calls = []
-    assert tuner.do_bench(lambda: calls.append(True), (0.5, 0.2, 0.8)) == [2.0, 1.8, 2.2]
+    assert benchmark(lambda: calls.append(True), (0.5, 0.2, 0.8)) == [2.0, 1.8, 2.2]
     assert calls == [True]
     assert active.observed == {"warmup": 5, "rep": 20, "quantiles": (0.5, 0.2, 0.8)}
     assert tuner.benchmark_protocol.requested_mode.value == mode
@@ -274,3 +263,40 @@ def test_non_npu_benchmarkers_are_rejected(monkeypatch, backend, mode):
     monkeypatch.setattr(benchmark_module, "driver", SimpleNamespace(active=_FakeDriver(backend)))
     with pytest.raises(UnsupportedFlagTuneDeviceError, match="only Ascend"):
         benchmark_module.resolve_benchmarker(mode, warmup_ms=5, measurement_ms=20)
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["disabled", "enabled"])
+def test_named_flagtune_on_non_npu(monkeypatch, enabled):
+    import triton
+    import triton.flagtune as ft
+    from triton.flagtune.runtime.device import UnsupportedFlagTuneDeviceError
+    from triton.runtime.driver import driver
+
+    monkeypatch.setenv("FLAGTUNE_ENABLE", "1" if enabled else "0")
+    monkeypatch.setattr(ft, "_ENABLED", None)
+    configs = [triton.Config({"BLOCK": size}) for size in (16, 32)]
+    hooks = []
+    with monkeypatch.context() as decorate:
+        decorate.setattr(type(driver), "active", property(lambda _: pytest.fail("driver probed during decoration")))
+
+        @ft.flagtune(configs=configs, key=["N"], op_id="test/add", variant="general",
+                     prune_configs_by={"early_config_prune": lambda candidates, args, **kw: candidates[1:]},
+                     pre_hook=lambda args, reset_only=False: hooks.append(reset_only))
+        @triton.jit
+        def kernel(N, BLOCK):
+            pass
+
+    active = _FakeDriver("cuda")
+    monkeypatch.setattr(type(driver), "active", property(lambda _: active))
+    monkeypatch.setattr(kernel.fn, "run", lambda *args, **kw: kw["BLOCK"])
+    kernel.cache_results = False
+    if enabled:
+        with pytest.raises(UnsupportedFlagTuneDeviceError, match="cuda.*npu"):
+            kernel.run(64)
+        assert not hooks
+    else:
+        assert kernel.run(64) == 32
+        assert kernel.best_config is configs[1]
+        assert hooks == [False, True]
+        assert active.observed == {"quantiles": (0.5, 0.2, 0.8)}
+        assert kernel.benchmark_protocol is None
