@@ -1889,8 +1889,13 @@ def local_ptr(
         options = getattr(_semantic.builder, "options", None)
         # Cluster shared memory is available on CUDA targets starting at SM90.
         arch = getattr(options, "arch", None)
-        if (getattr(options, "backend_name", None) != "cuda" or not isinstance(arch, str)
-                or not arch.startswith("sm") or not arch[2:].isdigit() or int(arch[2:]) < 90):
+        backend = getattr(options, "backend_name", None)
+        # CUDA exposes cluster shared memory from SM90 on. The Enflame GCU
+        # backend has its own remote-pointer lowering (tle.remote_pointers ->
+        # GCU distributed shared memory), so it may use this path as well.
+        cuda_ok = (backend == "cuda" and isinstance(arch, str) and arch.startswith("sm") and arch[2:].isdigit()
+                   and int(arch[2:]) >= 90)
+        if not (cuda_ok or backend == "gcu"):
             raise ValueError("GPU CommonIR local_ptr does not yet support remote buffers")
     local_ptr_op = tle_semantic.local_ptr(result_ir, buffer, idx_tensors, _semantic)
 
