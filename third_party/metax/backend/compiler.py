@@ -142,15 +142,8 @@ class MACAOptions:
     scenario: str = ""
     pipeline_load_num: int = -1
     inner_stages: Tuple[int, int] = field(default_factory=lambda: (0, 0))
-    # Load scheduling options for the FlagTree software pipeline.
-    pipeline_index_prefetch: bool = True
-    pipeline_merge_loads: str = "off"
 
     def __post_init__(self):
-        if self.pipeline_merge_loads not in ("off", "all", "any"):
-            raise ValueError(f"Invalid pipeline_merge_loads: {self.pipeline_merge_loads!r}; expected off, all or any")
-        if self.pipeline != "flagtree" and (not self.pipeline_index_prefetch or self.pipeline_merge_loads != "off"):
-            raise ValueError("pipeline_index_prefetch and pipeline_merge_loads require pipeline='flagtree'")
         default_libdir = os.getenv("MACA_PATH") + '/lib'
         ext_default_libdir = Path(__file__).parent / 'lib'
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
@@ -179,6 +172,17 @@ class MACAOptions:
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
+@dataclass(frozen=True)
+class MACAFlagTreeOptions(MACAOptions):
+    pipeline_index_prefetch: bool = True
+    pipeline_merge_loads: str = "off"
+
+    def __post_init__(self):
+        if self.pipeline_merge_loads not in ("off", "all", "any"):
+            raise ValueError(f"Invalid pipeline_merge_loads: {self.pipeline_merge_loads!r}; expected off, all or any")
+        super().__post_init__()
+
+
 class MACABackend(BaseBackend):
 
     @staticmethod
@@ -203,10 +207,17 @@ class MACABackend(BaseBackend):
         self.binary_ext = "mcfatbin"
 
     def parse_options(self, opts) -> Any:
+        # Callers inspect the default options to discover supported launch hints.
+        # Expose the FlagTree hints only on its opt-in path.
+        option_type = MACAOptions
+        if opts.get("pipeline") == "flagtree":
+            option_type = MACAFlagTreeOptions
+        elif "pipeline_index_prefetch" in opts or "pipeline_merge_loads" in opts:
+            raise ValueError("pipeline_index_prefetch and pipeline_merge_loads require pipeline='flagtree'")
         args = {'arch': knobs.runtime.override_arch or f"sm{self.target.arch}"}
-        args.update({k: opts[k] for k in MACAOptions.__dataclass_fields__.keys() if k in opts})
+        args.update({k: opts[k] for k in option_type.__dataclass_fields__ if k in opts})
         args["max_num_imprecise_acc_default"] = 2**30 if self.capability == 90 else 0
-        return MACAOptions(**args)
+        return option_type(**args)
 
     def pack_metadata(self, metadata):
         return (
