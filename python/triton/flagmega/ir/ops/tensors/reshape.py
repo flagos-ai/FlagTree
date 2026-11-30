@@ -144,7 +144,7 @@ def _reshape_axis_policies(
     A reshape is a zero-copy layout transform only when every split boundary
     can be expressed on the new logical axes.  Explicit split units are
     rescaled rather than silently discarded, including ordered block-cyclic
-    stages produced by PyNTT's hierarchy-aware split provider.
+    stages produced by PyFTT's hierarchy-aware split provider.
     """
 
     input_shape = tuple(dimension.fixed_value for dimension in source.tensor.shape)

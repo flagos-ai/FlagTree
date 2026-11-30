@@ -61,7 +61,7 @@ def _raw_call():
         scalar_lane_shape=(8, ),
     )
     return {
-        "semantic_op": "ntt.packed_matmul",
+        "semantic_op": "ftt.packed_matmul",
         "variant": "packed_tensor_descriptor_smem_pipeline_gemv",
         "semantic_attrs": {"transpose_b": True},
         "parameters": {

@@ -105,7 +105,7 @@ def test_shared_rounding_keeps_the_packed_projection_epilogue(tmp_path):
             x = self.input("x", fm.tensor_type("bfloat16", (2, 32)), id="x")
             weight = self.input("weight", fm.tensor_type(fm.vector_type("bfloat16", (8, 2, 8)), (2, 4)), id="weight")
             none = fm.F.builtin.none()
-            projection = fm.F.ntt.packed_matmul(x, weight, none, none, output_data_type="float32", name="projection")
+            projection = fm.F.ftt.packed_matmul(x, weight, none, none, output_data_type="float32", name="projection")
             rounded_type = fm.vector_type("bfloat16", projection.type.dtype.lanes)
             converted = fm.F.tensors.cast(projection, rounded_type, name="converted")
             scale = self.input("scale", fm.tensor_type(rounded_type, projection.type.shape[1:]), id="scale")
@@ -123,11 +123,11 @@ def test_shared_rounding_keeps_the_packed_projection_epilogue(tmp_path):
     assert decomposed.node_map["norm"].inputs[0] == "converted"
     assert decomposed.node_map["stats"].inputs == ("converted", )
     fused = fm.verify_module(fuse_packed_accumulator_casts(decomposed))
-    assert fused.node_map["converted"].op == "ntt.packed_matmul"
+    assert fused.node_map["converted"].op == "ftt.packed_matmul"
     assert fused.node_map["converted"].attrs["output_data_type"] == "float32"
     assert fused.node_map["converted"].attrs["post_ops"]
     assert not any(node.op == "tensors.cast" for node in fused.nodes)
-    assert sum(node.op == "ntt.packed_matmul" for node in fused.nodes) == 1
+    assert sum(node.op == "ftt.packed_matmul" for node in fused.nodes) == 1
     assert fm.load_module(fm.emit_module(fused, tmp_path / "shared.py")).semantic_hash == fused.semantic_hash
     rng = torch.Generator().manual_seed(4951)
     values = {

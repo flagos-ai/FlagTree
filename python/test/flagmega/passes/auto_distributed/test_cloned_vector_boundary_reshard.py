@@ -52,7 +52,7 @@ def test_cloned_norm_result_keeps_exact_compute_through_reshard(adapter, bridge_
             result = fm.F.tensors.bitcast(bridge, "float32", name="norm.variant", metadata=provenance)
             self.function("main", (value, stats, scale, bias), (result, ))
 
-    original = Graph(dialect="ntt", stage="norm_bindings_finalized", entry="main").build()
+    original = Graph(dialect="ftt", stage="norm_bindings_finalized", entry="main").build()
     lowered = lower_vectorization_contracts(original)
     fm.verify_module(lowered)
     assert lowered.node_map["compute.variant"].inputs == original.node_map["compute.variant"].inputs

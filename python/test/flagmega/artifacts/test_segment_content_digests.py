@@ -16,7 +16,7 @@ from triton.flagmega.artifacts.manifest import record_section, verify_sections
 from triton.flagmega.errors import ArtifactError
 from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
 from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import NttBufferizationPolicy
+from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 from .test_rdata_segment_verification import _pack
 
@@ -35,7 +35,7 @@ def _cached_fixture(*, cyclic=False):
     builder = fm.IRBuilder(dialect="tir", stage="selected_tir")
     weight = builder.weight("weight", value_type, source="memory", key="weight", id="weight")
     builder.function("main", (), (weight, ))
-    module = NttBufferizationPolicy(replace(
+    module = FttBufferizationPolicy(replace(
         BufferizationOptions.generic(alignment=4), rdata_chip_sharding=True)).bufferize(
             replace(builder.build(entry="main"), metadata={"launch_contract": {"grid_mesh": placement.to_data()}}))
     source = StableCheckpoint({}, {"weight": TensorInfo("weight", fm.DType.FLOAT32, (16, 4), "memory")},
@@ -99,7 +99,7 @@ def test_packing_hashes_each_payload_byte_once(tmp_path, monkeypatch):
     builder = fm.IRBuilder(dialect="tir", stage="selected_tir")
     weight = builder.weight("weight", value_type, source="memory", key="weight", id="weight")
     builder.function("main", (), (weight, ))
-    module = NttBufferizationPolicy(replace(
+    module = FttBufferizationPolicy(replace(
         BufferizationOptions.generic(alignment=4), rdata_chip_sharding=True)).bufferize(
             replace(builder.build(entry="main"), metadata={"launch_contract": {"grid_mesh": placement.to_data()}}))
     source = MemoryCheckpoint({}, {"weight": TensorInfo("weight", fm.DType.FLOAT32, (128, 128), "memory")},

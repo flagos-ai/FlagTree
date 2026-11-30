@@ -12,7 +12,7 @@ from triton.flagmega.passes.auto_vectorize import AutoVectorizePass
 from triton.flagmega.passes.auto_vectorize import _default_candidate
 from triton.flagmega.passes.auto_distributed.policy import lower_vectorization_contracts
 from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.rules.ntt.vectorize import VectorizeCandidate
+from triton.flagmega.rules.ftt.vectorize import VectorizeCandidate
 from triton.flagmega.selection import apply_plan, override_plan
 from triton.flagmega.targets import NvidiaSm90Target
 
@@ -139,13 +139,13 @@ def test_normalization_recovers_semantics_after_cast_boundary_propagation():
     original = Graph().build()
     target = NvidiaSm90Target()
     vectorized = AutoVectorizePass.run(AutoVectorizePass.propose(original, target), target)
-    assert any(node.op == "ntt.vectorized_cast" for node in vectorized.nodes)
+    assert any(node.op == "ftt.vectorized_cast" for node in vectorized.nodes)
 
     normalized = fm.verify_module(lower_vectorization_contracts(vectorized))
     assert [node.op for node in normalized.nodes] == [
         "builtin.var",
         "tensors.pack",
-        "ntt.vectorized_cast",
+        "ftt.vectorized_cast",
         "math.vectorized_unary",
         "tensors.unpack",
     ]

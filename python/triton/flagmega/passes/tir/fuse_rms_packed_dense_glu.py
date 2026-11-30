@@ -11,7 +11,7 @@ from triton.flagmega.ir.distributed_inference import tensor_of
 from triton.flagmega.ir.distributed_type import ReduceOp, SBPSplit, local_tensor_type
 from triton.flagmega.ir.op_fusion import has_ops
 from triton.flagmega.ir.ops.core import get_definition
-from triton.flagmega.ir.ops.ntt.rms_packed_dense_matmul_glu import RmsPackedDenseMatMulGlu
+from triton.flagmega.ir.ops.ftt.rms_packed_dense_matmul_glu import RmsPackedDenseMatMulGlu
 from triton.flagmega.ir.ops.tensors.bitcast import Bitcast
 
 

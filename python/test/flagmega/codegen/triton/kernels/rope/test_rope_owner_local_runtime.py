@@ -41,7 +41,7 @@ def test_rope_preserves_head_dim_shards_without_cross_owner_reads(tmp_path, lane
             tables = tuple(
                 fm.F.distributed.boxing(table, fm.DistributedType(table_type, (broad, ) * 3, mesh))
                 for table in (cos, sin))
-            op = fm.F.nn.rope if lanes == 1 else fm.F.ntt.vectorized_rope
+            op = fm.F.nn.rope if lanes == 1 else fm.F.ftt.vectorized_rope
             output = op(shard, *tables, rotary_dim=rotary, name="rope")
             assert output.type == distributed
             self.function("main", (value, cos, sin), (fm.F.distributed.boxing(output, value_type), ))

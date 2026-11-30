@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from triton.flagmega.ir import IRModule
 from triton.flagmega.passes.rewriter import DataflowPass
-from triton.flagmega.rules.ntt.fuse_gather_reduce_add_norm_apply import fuse_gather_reduce_add_norm_apply_rule
+from triton.flagmega.rules.ftt.fuse_gather_reduce_add_norm_apply import fuse_gather_reduce_add_norm_apply_rule
 
 
 def fuse_gather_reduce_add_norm_apply(module: IRModule) -> IRModule:

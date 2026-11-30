@@ -10,7 +10,7 @@ from triton.flagmega.passes.auto_distributed import (
     DistributedOperationCostModel,
     DistributedReshardCostModel,
 )
-from triton.flagmega.targets import NvidiaSm90Target, NttTargetOptions, PyNttTarget
+from triton.flagmega.targets import NvidiaSm90Target, FttTargetOptions, PyFttTarget
 from triton.flagmega.targets.selection import CapabilitySelectionPolicy
 
 
@@ -21,7 +21,7 @@ class _AllCapabilities:
 
 
 class _PortableTestMachine:
-    """Non-NVIDIA machine proving that PyNTT graph rules are replaceable."""
+    """Non-NVIDIA machine proving that PyFTT graph rules are replaceable."""
 
     name = "portable-test-machine"
     policy_version = "portable-test-machine/v1"
@@ -29,8 +29,8 @@ class _PortableTestMachine:
     codegen_architecture = "scalar"
     capability = _AllCapabilities()
 
-    def default_ntt_options(self) -> NttTargetOptions:
-        return NttTargetOptions(
+    def default_ftt_options(self) -> FttTargetOptions:
+        return FttTargetOptions(
             placements=(fm.Placement((2, 4), "xy", "bb"), ),
             vector_lane_bytes=8,
             vector_max_axes=2,
@@ -105,36 +105,36 @@ def _dense_module(stage: str) -> fm.IRModule:
     return Graph().build()
 
 
-def test_vectorization_selection_records_ntt_rule_set_not_machine_generation():
+def test_vectorization_selection_records_ftt_rule_set_not_machine_generation():
     target = NvidiaSm90Target()
     proposed = target.propose_vectorization(_binary_module("decomposed"))
     record = proposed.selection_map["vectorization.output"]
 
     assert record.policy == target.vectorization_policy.identity
-    assert record.policy.startswith("ntt-auto-vectorize/")
+    assert record.policy.startswith("ftt-auto-vectorize/")
     assert "sm90" not in record.policy.lower()
     assert "nvidia" not in record.policy.lower()
 
 
-def test_distribution_materialization_records_pyntt_split_policy_provenance():
+def test_distribution_materialization_records_pyftt_split_policy_provenance():
     target = NvidiaSm90Target()
     distributed = target.auto_distribute(_binary_module("stats_threaded"))
     records = tuple(record for record in distributed.selections if record.point_id.startswith("distribution."))
 
     assert records
     assert {record.policy for record in records} == {target.distribution_policy.identity}
-    assert all("pyntt" in record.policy for record in records)
+    assert all("pyftt" in record.policy for record in records)
     assert all("nvidia" not in record.policy.lower() for record in records)
     assert all("sm90" not in record.policy.lower() for record in records)
 
 
-def test_packing_selection_records_pyntt_rule_set_not_machine_generation():
+def test_packing_selection_records_pyftt_rule_set_not_machine_generation():
     target = NvidiaSm90Target()
     proposed = target.propose_packing(_dense_module("vectorized"))
     record = proposed.selection_map["packing.output"]
 
     assert record.policy == target.packing_policy.identity
-    assert record.policy.startswith("pyntt-auto-packing/")
+    assert record.policy.startswith("pyftt-auto-packing/")
     assert "nvidia" not in record.policy.lower()
     assert "sm90" not in record.policy.lower()
 
@@ -142,7 +142,7 @@ def test_packing_selection_records_pyntt_rule_set_not_machine_generation():
 def test_backend_and_machine_identities_are_separate_objects():
     target = NvidiaSm90Target()
 
-    assert target.backend_name == "pyntt"
+    assert target.backend_name == "pyftt"
     assert target.machine_name == "nvidia-sm90"
     assert target.machine_policy_version.startswith("nvidia-sm90-machine/")
     assert target.vectorization_policy.identity != target.machine_policy_version
@@ -152,18 +152,18 @@ def test_backend_and_machine_identities_are_separate_objects():
 def test_selected_tir_serializes_backend_and_machine_as_separate_fields():
     compiled = Compiler().compile(_binary_module("imported"), stop_after="lower-tir").module
 
-    assert compiled.metadata["target_backend"] == "pyntt"
+    assert compiled.metadata["target_backend"] == "pyftt"
     assert compiled.metadata["target_machine"] == "nvidia-sm90"
     assert compiled.metadata["target_machine_policy"].startswith("nvidia-sm90-machine/")
 
 
-def test_pyntt_rules_run_with_a_non_nvidia_machine_and_its_options():
-    target = PyNttTarget(_PortableTestMachine())
+def test_pyftt_rules_run_with_a_non_nvidia_machine_and_its_options():
+    target = PyFttTarget(_PortableTestMachine())
 
     vectorized = target.propose_vectorization(_binary_module("decomposed"))
     distributed = target.auto_distribute(_binary_module("stats_threaded"))
 
-    assert target.name == "pyntt:portable-test-machine"
+    assert target.name == "pyftt:portable-test-machine"
     assert target.options.vector_lane_bytes == 8
     assert target.options.placements == (fm.Placement((2, 4), "xy", "bb"), )
     assert "nvidia" not in target.distribution_policy.identity.lower()
@@ -174,14 +174,14 @@ def test_pyntt_rules_run_with_a_non_nvidia_machine_and_its_options():
                if record.point_id.startswith(("vectorization.", "distribution.")))
 
 
-def test_portable_pyntt_packing_default_is_not_reinterpreted_as_sm90_policy():
-    target = PyNttTarget(_PortableTestMachine())
+def test_portable_pyftt_packing_default_is_not_reinterpreted_as_sm90_policy():
+    target = PyFttTarget(_PortableTestMachine())
     proposed = target.propose_packing(_dense_module("vectorized"))
     point = next(point for point in proposed.selection_points if point.id == "packing.output")
     record = proposed.selection_map[point.id]
 
     assert point.default_candidate == "packing.k_major_n4_k16"
     assert record.candidate_id == point.default_candidate
-    assert record.policy.startswith("pyntt-auto-packing/")
+    assert record.policy.startswith("pyftt-auto-packing/")
     assert "nvidia" not in record.policy.lower()
     assert "sm90" not in record.policy.lower()

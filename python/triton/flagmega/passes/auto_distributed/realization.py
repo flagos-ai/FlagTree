@@ -56,8 +56,8 @@ class DistributedReshardRealizationPolicy(Protocol):
         ...
 
 
-class NttDistributedReshardRealizationPolicy:
-    """Reshard realization shared by NTT targets with unified constant storage."""
+class FttDistributedReshardRealizationPolicy:
+    """Reshard realization shared by FTT targets with unified constant storage."""
 
     def __init__(self, *, unified_shared_storage: bool = False) -> None:
         self._unified_shared_storage = bool(unified_shared_storage)
@@ -72,7 +72,7 @@ class NttDistributedReshardRealizationPolicy:
         """Decide the realization, then reject one it cannot address.
 
         Subclasses override ``_classify_realization``, so the peer-addressing
-        constraint below holds for every NTT policy.  It is applied to the
+        constraint below holds for every FTT policy.  It is applied to the
         answer rather than to the request because a proven chip-local view
         needs no peer addressing. A view cannot replace a required gather:
         its consumer would read bytes absent from the local chip instance.
@@ -111,8 +111,8 @@ class NttDistributedReshardRealizationPolicy:
                 and is_local_shard_subview(context.source_type, context.target_type))
 
 
-class PyNttDistributedReshardRealizationPolicy(NttDistributedReshardRealizationPolicy):
-    """PyNTT alias policy for its persistent unified-memory execution model."""
+class PyFttDistributedReshardRealizationPolicy(FttDistributedReshardRealizationPolicy):
+    """PyFTT alias policy for its persistent unified-memory execution model."""
 
     def __init__(self) -> None:
         super().__init__(unified_shared_storage=True)
@@ -207,8 +207,8 @@ def _can_materialize_canonical_chip_view(
     return not boxing_crossing_chip_axes(source_type, target_type)
 
 
-class CanonicalStorageReshardRealizationPolicy(PyNttDistributedReshardRealizationPolicy):
-    """Compatibility spelling for the former PyNTT-only policy name."""
+class CanonicalStorageReshardRealizationPolicy(PyFttDistributedReshardRealizationPolicy):
+    """Compatibility spelling for the former PyFTT-only policy name."""
 
 
 __all__ = [
@@ -218,6 +218,6 @@ __all__ = [
     "DistributedReshardRealizationPolicy",
     "DistributedReshardSourceKind",
     "DistributedReshardUsageKind",
-    "NttDistributedReshardRealizationPolicy",
-    "PyNttDistributedReshardRealizationPolicy",
+    "FttDistributedReshardRealizationPolicy",
+    "PyFttDistributedReshardRealizationPolicy",
 ]

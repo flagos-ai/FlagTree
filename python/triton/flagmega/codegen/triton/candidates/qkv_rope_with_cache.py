@@ -12,7 +12,7 @@ from .core import TritonCandidateContext, TritonCandidateProposal
 class QKVRoPEWithCacheSemanticTIRCandidateProvider:
     """Preserve the fused operator until target microkernel selection."""
 
-    op_names = frozenset({"nn.qkv_rope_with_cache", "ntt.gather_reduce_qkv_rope_with_cache"})
+    op_names = frozenset({"nn.qkv_rope_with_cache", "ftt.gather_reduce_qkv_rope_with_cache"})
 
     def propose(
         self,

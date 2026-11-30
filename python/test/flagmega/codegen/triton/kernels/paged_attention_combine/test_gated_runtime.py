@@ -30,9 +30,9 @@ def graph(config, lanes, exported, block_cyclic=False):
             state = self.input("state", config.ref_type, id="state")
             q = fm.F.distributed.boxing(query, query_type)
             layer = fm.F.builtin.scalar_const(fm.tensor_type("int32", ()), 0)
-            partial = fm.F.ntt.paged_attention_partial(q, state, layer, scale=32**-.5, layout=("seq", "head", "dim"),
+            partial = fm.F.ftt.paged_attention_partial(q, state, layer, scale=32**-.5, layout=("seq", "head", "dim"),
                                                        hidden_size=128, split_hierarchy_axis=0, split_count=2)
-            combined = fm.F.ntt.paged_attention_combine(*(fm.F.tensors.get_item(partial, index)
+            combined = fm.F.ftt.paged_attention_combine(*(fm.F.tensors.get_item(partial, index)
                                                           for index in range(3)), layout=("seq", "head", "dim"),
                                                         hidden_size=128, output_data_type=dtype, output_type=query_type,
                                                         split_hierarchy_axis=0, split_count=2, name="combined")
@@ -60,7 +60,7 @@ def prepare(module, directory, query, gate, state, outputs):
     gated_kernels = [
         function.dispatch.microkernel
         for function in compiled.kernel_definitions
-        if function.dispatch.semantic_op == "ntt.paged_attention_gated_combine"
+        if function.dispatch.semantic_op == "ftt.paged_attention_gated_combine"
     ]
     assert all(kernel.parameters["elements_per_program"] == 32 for kernel in gated_kernels)
     artifact = write_artifact(compiled, directory, target="nvidia-sm90", emit_executable=True)

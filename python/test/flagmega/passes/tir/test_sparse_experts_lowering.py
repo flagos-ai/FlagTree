@@ -22,8 +22,8 @@ def test_private_stage_fusion_preserves_all_numerical_boundaries(roundings, tmp_
         zip(("round_projections", "round_activation", "round_down_projection", "round_weighted_output"), roundings))
     module = build_module(attrs=attrs)
     lowered = lower_sparse_experts(decompose_complex_ops(module))
-    assert lowered.node_map["experts.gate_up"].op == "ntt.dispatched_experts_gate_up"
-    assert lowered.node_map["experts"].op == "ntt.sparse_experts_down_combine"
+    assert lowered.node_map["experts.gate_up"].op == "ftt.dispatched_experts_gate_up"
+    assert lowered.node_map["experts"].op == "ftt.sparse_experts_down_combine"
     assert not any(n.op in {"nn.sparse_experts_dispatch", "nn.sparse_experts_down", "tensors.cast"}
                    for n in lowered.nodes)
     evaluator = TorchEvaluator(DictWeightResolver({}))
@@ -59,7 +59,7 @@ def test_route_and_k_reductions_are_explicit_and_precede_final_cast(packed):
     assert boxing.op == "distributed.boxing" and boxing.inputs == (local.id, )
     assert boxing.type.partial is None
     assert lowered.node_map["experts"].inputs == (boxing.id, )
-    assert lowered.node_map["experts"].op == ("ntt.vectorized_cast" if packed else "tensors.cast")
+    assert lowered.node_map["experts"].op == ("ftt.vectorized_cast" if packed else "tensors.cast")
     inputs = operands(SparseExpertsCombine, combine_types())
     call = SparseExpertsCombine.prepare(inputs, {"output_dtype": dtype})
     assert SparseExpertsCombine.cost_factors(inputs, call.attrs, call.result_type).grid_synchronizations == 1

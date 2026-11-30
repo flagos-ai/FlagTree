@@ -26,7 +26,7 @@ def test_fold_pack_reshape_maps_split_to_source_axis():
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="packed", entry="main")
+            super().__init__(dialect="ftt", stage="packed", entry="main")
 
         def forward(self):
             value = self.input("value", fm.tensor_type("bfloat16", (1024, )), id="value")
@@ -52,7 +52,7 @@ def test_fold_pack_reshape_maps_across_trailing_unit_axis_like_reference():
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="packed", entry="main")
+            super().__init__(dialect="ftt", stage="packed", entry="main")
 
         def forward(self):
             value = self.input("value", fm.tensor_type("bfloat16", (1, 16, 128)), id="value")
@@ -77,7 +77,7 @@ def test_fold_pack_reshape_rejects_vector_lane_in_middle_of_mapped_shape():
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="packed", entry="main")
+            super().__init__(dialect="ftt", stage="packed", entry="main")
 
         def forward(self):
             value = self.input("value", fm.tensor_type("bfloat16", (4, 8)), id="value")
@@ -100,7 +100,7 @@ def test_fold_pack_reshape_composes_repeated_axis_lanes(source_shape, target_sha
             packed = fm.F.tensors.pack(reshaped, (2, 4), axes=(1, 1), name='result')
             self.function('main', (value, ), (packed, ))
 
-    original = Graph(dialect='ntt', stage='packed', entry='main').build()
+    original = Graph(dialect='ftt', stage='packed', entry='main').build()
     rewritten = _run(original)
     assert rewritten.node_map['result'].op == 'tensors.reshape'
     assert rewritten.node_map['result'].attrs['shape'] == (2, 8)

@@ -22,7 +22,7 @@ ASYNC = BASE + "_async"
 def sync_raw():
     module = _packed_norm_stats_pipeline_module(BASE, reduction_extent=6144, owned_lhs=True)
     return next(value for value in describe_function_runtime_binding(module)["call_abi"]["kernel_calls"]
-                if value["semantic_op"] == "ntt.matmul_norm_stats")
+                if value["semantic_op"] == "ftt.matmul_norm_stats")
 
 
 @pytest.mark.parametrize("k", (1024, 2048, 6144, 8192))
@@ -31,7 +31,7 @@ def test_async_staging_is_explicit_and_completes_before_first_read(tmp_path, k):
     path = tmp_path / "async.py"
     emit_module(module, path)
     package = describe_tir_package(load_module(path))
-    call = next(value for value in package["render_calls"] if value["semantic_op"] == "ntt.matmul_norm_stats")
+    call = next(value for value in package["render_calls"] if value["semantic_op"] == "ftt.matmul_norm_stats")
     assert call["lhs_copy_kind"] == "async"
     source = render_tir_package(package, "unit")
     function = next(value for value in ast.parse(source).body

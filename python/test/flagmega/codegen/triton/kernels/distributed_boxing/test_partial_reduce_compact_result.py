@@ -130,7 +130,7 @@ def test_packed_split_k_projection_reduces_vector_packets_into_private_broadcast
                 fm.DistributedType(weight_type, (fm.SBP.split_contiguous((0, ), 16), fm.SBP.split_contiguous((1, ), 4)),
                                    mesh))
             none = fm.F.builtin.none()
-            partial = fm.F.ntt.packed_matmul(
+            partial = fm.F.ftt.packed_matmul(
                 lhs, rhs, none, none, output_data_type="float32", metadata={
                     "selected_vectorization": "vectorization.matmul.n",
                     "selected_vector_axes": (1, 1),
@@ -187,7 +187,7 @@ def test_qkv_collective_routes_flat_partials_to_head_aligned_results(tmp_path, l
                     fm.DistributedType(partial.type.tensor,
                                        (broad, fm.SBP.split_block_cyclic(
                                            (1 if index == 0 else 0, ), 128 // lanes)), mesh))
-            combined = fm.F.ntt.packed_qkv_parallel_linear_combine(fm.F.builtin.tuple(*partials),
+            combined = fm.F.ftt.packed_qkv_parallel_linear_combine(fm.F.builtin.tuple(*partials),
                                                                    fm.TupleType(tuple(destinations)), name="collective")
             outputs = []
             for index, count in enumerate(heads):

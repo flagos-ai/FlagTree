@@ -85,7 +85,7 @@ def _selected_module(*, independent_q_use=False, repeat_decode_call=False):
     )
     output_names = ("result_0", "result_1", "result_2")
     dispatch = fm.KernelDispatch(
-        semantic_op="ntt.packed_qkv_parallel_linear",
+        semantic_op="ftt.packed_qkv_parallel_linear",
         candidate="tir.packed_qkv.reference",
         arguments=argument_names,
         outputs=output_names,
@@ -255,7 +255,7 @@ def test_canonicalization_rewrites_reusable_graph_and_leaf_kernel_abis():
     assert len(kernel.runtime_parameters) == 11
     dispatch = fm.kernel_dispatch_of(kernel)
     assert dispatch is not None
-    assert dispatch.semantic_op == "ntt.packed_qkv_parallel_linear_fused_rhs"
+    assert dispatch.semantic_op == "ftt.packed_qkv_parallel_linear_fused_rhs"
     assert dispatch.arguments[:2] == ("input", "q_weight_qkv_fused")
     assert dispatch.semantic_attrs["projection_n_capacities"] == (64, 32, 32)
     fm.verify_module(result)

@@ -19,7 +19,7 @@ def graph(kind, *, exported=False):
 
         def forward(self):
             x = self.input("x", narrow, id="x")
-            wide = fm.F.ntt.vectorized_cast(x, fm.vector_type("float32", (2, 4)), (1, ), name="wide")
+            wide = fm.F.ftt.vectorized_cast(x, fm.vector_type("float32", (2, 4)), (1, ), name="wide")
             if kind == "sharded":
                 result_type = fm.DistributedType(wide.type.tensor, (fm.SBP.split_contiguous((0, )), fm.SBP.broadcast()),
                                                  mesh)
@@ -35,7 +35,7 @@ def graph(kind, *, exported=False):
                 })
             self.function("main", (x, other), (output, wide) if exported else (output, ))
 
-    return Graph(dialect="ntt", stage="frozen_constants", entry="main",
+    return Graph(dialect="ftt", stage="frozen_constants", entry="main",
                  metadata={"auto_distribution": {"placement": mesh.to_data()}}).build()
 
 
@@ -43,7 +43,7 @@ def graph(kind, *, exported=False):
 def test_private_cast_through_view_fuses_without_changing_values(kind, tmp_path):
     source = graph(kind)
     fused = DataflowPass("Fuse", fusion_rules(), rewrite_constants=False).run(source)
-    assert not any(node.op in {"tensors.cast", "ntt.vectorized_cast"} for node in fused.nodes)
+    assert not any(node.op in {"tensors.cast", "ftt.vectorized_cast"} for node in fused.nodes)
     assert "pre_ops" in fused.node_map["output"].attrs
     assert fm.load_module(fm.emit_module(fused, tmp_path / "fused.py")) == fused
     x = torch.arange(64).reshape(2, 4, 8).bfloat16() / 16
@@ -83,7 +83,7 @@ def test_cast_with_shared_uses_or_nontrailing_lane_axes_is_not_commuted(kind):
 
         def forward(self):
             x = self.input("x", fm.tensor_type(fm.vector_type("bfloat16", (8, )), (4, 4)), id="x")
-            wide = fm.F.ntt.vectorized_cast(x, fm.vector_type("float32", (4, )), (0, ) if kind == "nontrailing" else
+            wide = fm.F.ftt.vectorized_cast(x, fm.vector_type("float32", (4, )), (0, ) if kind == "nontrailing" else
                                             (1, ), name="wide")
             view = fm.F.tensors.bitcast(wide, fm.vector_type("float32", (8, )), name="view")
             if kind == "shared":
@@ -92,7 +92,7 @@ def test_cast_with_shared_uses_or_nontrailing_lane_axes_is_not_commuted(kind):
             else:
                 self.function("main", (x, ), (view, ))
 
-    source = Graph(dialect="ntt", stage="frozen_constants", entry="main").build()
+    source = Graph(dialect="ftt", stage="frozen_constants", entry="main").build()
     assert DataflowPass("Commute", commute_cast_view_rules(), rewrite_constants=False).run(source) == source
 
 
@@ -108,9 +108,9 @@ def test_scalar_numeric_cast_commutes_with_lane_grouping_exactly(source_dtype, t
             view = fm.F.tensors.bitcast(cast, fm.vector_type(target_dtype, (4, )), name="view")
             self.function("main", (x, ), (view, ))
 
-    source = Graph(dialect="ntt", stage="frozen_constants", entry="main").build()
+    source = Graph(dialect="ftt", stage="frozen_constants", entry="main").build()
     result = DataflowPass("Commute", commute_cast_view_rules(), rewrite_constants=False).run(source)
-    assert result.node_map["view"].op == "ntt.vectorized_cast"
+    assert result.node_map["view"].op == "ftt.vectorized_cast"
     values = {"x": torch.linspace(-7, 7, 16).to(getattr(torch, source_dtype))}
     evaluator = TorchEvaluator(DictWeightResolver({}))
     torch.testing.assert_close(evaluator.run(result, values), evaluator.run(source, values), rtol=0, atol=0)
@@ -127,7 +127,7 @@ def test_cast_view_fusion_executes_exact_gpu_values(kind, tmp_path):
     source = graph(kind)
     compiled = Compiler().compile(source).module
     dispatches = [fm.kernel_dispatch_for_call(compiled, node) for node in compiled.nodes]
-    assert not any(dispatch is not None and dispatch.semantic_op in {"tensors.cast", "ntt.vectorized_cast"}
+    assert not any(dispatch is not None and dispatch.semantic_op in {"tensors.cast", "ftt.vectorized_cast"}
                    for dispatch in dispatches)
     runtime = load(write_artifact(compiled, tmp_path / "artifact", target="nvidia-sm90", emit_executable=True),
                    device="cuda:0")

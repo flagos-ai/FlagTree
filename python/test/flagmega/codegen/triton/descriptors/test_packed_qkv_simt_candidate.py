@@ -20,7 +20,7 @@ IMPLEMENTATION = "tir.qkv_parallel_linear.packed_gemv_smem_pipeline"
 def _context(module, changes=None):
     function = next(function for function in module.kernel_definitions
                     if (dispatch := fm.kernel_dispatch_of(function)) is not None
-                    and dispatch.semantic_op == "ntt.packed_qkv_parallel_linear_fused_rhs")
+                    and dispatch.semantic_op == "ftt.packed_qkv_parallel_linear_fused_rhs")
     parameters = {
         name: replace(parameter, type=(changes or {}).get(name, parameter.type))
         for name, parameter in function.parameter_map.items()

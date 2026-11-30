@@ -69,7 +69,7 @@ def make_module(implementation=STAGED, *, k=6144):
     distribution = compiler.compile(ProducedRow().build(), stop_after="propose-distribution").module
     graph = AutoDistributedPass._build_graph(distribution, compiler.target)
     projection = next(bucket for bucket in graph.buckets
-                      if distribution.node_map[bucket.node_id].op == "ntt.packed_matmul")
+                      if distribution.node_map[bucket.node_id].op == "ftt.packed_matmul")
     full_row = next(candidate for candidate in projection.candidates
                     if candidate.return_type.partial is None and candidate.return_type.axis_policies == (
                         fm.SBP.broadcast(), fm.SBP.split_contiguous((0, 1), 2)))
@@ -232,7 +232,7 @@ def test_direct_norm_stats_staging_preserves_explicit_epilogue(tmp_path):
     fm.emit_module(module, path)
     package = describe_tir_package(fm.load_module(path))
     call, = package["render_calls"]
-    assert call["semantic_op"] == "ntt.matmul_norm_stats"
+    assert call["semantic_op"] == "ftt.matmul_norm_stats"
     assert call["implementation"] == DONOR
     assert call["lhs_stage_extent"] == 8192
     assert call["lhs_copy_kind"] == "sync"

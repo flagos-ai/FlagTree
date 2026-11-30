@@ -1,6 +1,6 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
-"""NTT AutoDistribution policy parameterized by target topology."""
+"""FTT AutoDistribution policy parameterized by target topology."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ from triton.flagmega.passes.auto_distributed.qkv_rope_with_cache_provider import
     QKVRoPEWithCacheCandidateProvider, )
 from triton.flagmega.passes.auto_distributed.realization import (
     DistributedReshardRealizationPolicy,
-    NttDistributedReshardRealizationPolicy,
+    FttDistributedReshardRealizationPolicy,
 )
 from triton.flagmega.passes.auto_distributed.rope_provider import RoPECandidateProvider
 from triton.flagmega.passes.auto_distributed.sparse_experts_providers import (
@@ -65,8 +65,8 @@ _DISTRIBUTION_ADAPTER_OPS = frozenset({
 })
 
 
-class NttDistributionPolicy:
-    """NTT providers and realization over target-supplied physical meshes."""
+class FttDistributionPolicy:
+    """FTT providers and realization over target-supplied physical meshes."""
 
     def __init__(
         self,
@@ -75,16 +75,16 @@ class NttDistributionPolicy:
         reshard_realization_policy: DistributedReshardRealizationPolicy | None = None,
     ) -> None:
         if not placements:
-            raise ValueError("NTT AutoDistribution requires at least one placement.")
+            raise ValueError("FTT AutoDistribution requires at least one placement.")
         self._placements = tuple(placements)
         self._split_candidate_provider = (split_candidate_provider or ContiguousDistributedSplitCandidateProvider())
-        self._reshard_realization_policy = (reshard_realization_policy or NttDistributedReshardRealizationPolicy())
+        self._reshard_realization_policy = (reshard_realization_policy or FttDistributedReshardRealizationPolicy())
 
     @property
     def identity(self) -> str:
         placements = ";".join(f"{value.name}={'x'.join(str(axis) for axis in value.hierarchy)}"
                               f"/{value.hierarchy_levels}" for value in self._placements)
-        return ("ntt-auto-distributed/v11("
+        return ("ftt-auto-distributed/v11("
                 f"placements={placements},"
                 f"split={self._split_candidate_provider.identity})")
 
@@ -155,7 +155,7 @@ class NttDistributionPolicy:
                     "nn.rms_norm",
                     "nn.update_paged_attention_kv_cache",
                     "nn.update_paged_attention_kv_cache_pair",
-                    "ntt.vectorized_cast",
+                    "ftt.vectorized_cast",
                     "tensors.bitcast",
                     "tensors.broadcast_to",
                     "tensors.concat",
@@ -543,8 +543,8 @@ def lower_vectorization_contracts(module: IRModule) -> IRModule:
             metadata = dict(node.metadata)
             parent = module.node_map[node.inputs[0]]
             candidate = (metadata.get("vectorization_candidate") if parent.op in {
-                "ntt.add_norm_stats",
-                "ntt.matmul_norm_stats",
+                "ftt.add_norm_stats",
+                "ftt.matmul_norm_stats",
             } and int(node.attrs.get("index", -1)) == 0 else None)
             if candidate is not None:
                 metadata.update({
@@ -843,4 +843,4 @@ def _peel_vector_operand(
     )
 
 
-__all__ = ["NttDistributionPolicy", "lower_vectorization_contracts"]
+__all__ = ["FttDistributionPolicy", "lower_vectorization_contracts"]

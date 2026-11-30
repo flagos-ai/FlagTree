@@ -20,7 +20,7 @@ _FAMILY_BY_OP = {
     "nn.dsa_indexer": "dsa_indexer",
     "nn.dsa_paged_attention": "dsa_paged_attention",
     "nn.mla_projection": "mla_projection",
-    "ntt.vectorized_rope": "rope",
+    "ftt.vectorized_rope": "rope",
 }
 
 _ARITY_BY_OP = {
@@ -31,7 +31,7 @@ _ARITY_BY_OP = {
     "nn.dsa_indexer": (10, 1),
     "nn.dsa_paged_attention": (4, 1),
     "nn.mla_projection": (3, 1),
-    "ntt.vectorized_rope": (3, 1),
+    "ftt.vectorized_rope": (3, 1),
 }
 
 
@@ -85,7 +85,7 @@ def _validate_semantic_contract(operation: str, attrs: Mapping[str, object]) -> 
         _positive_real(attrs, "theta", operation)
         _positive_real(attrs, "attention_scaling", operation)
         return
-    if operation in {"nn.rope", "ntt.vectorized_rope"}:
+    if operation in {"nn.rope", "ftt.vectorized_rope"}:
         try:
             get_definition(operation).normalize_attrs(attrs)
         except IRSchemaError as error:

@@ -8,7 +8,7 @@ from triton.flagmega.targets import NvidiaSm90Target
 class _PartialCombine(fm.Module):
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="frozen_constants", entry="main")
+        super().__init__(dialect="ftt", stage="frozen_constants", entry="main")
 
     def forward(self):
         placement = fm.Placement((3, 5), "ab", "bb")
@@ -26,7 +26,7 @@ class _PartialCombine(fm.Module):
         )
         partial = self.input("partial", partial_type, id="partial")
         residual = self.input("residual", materialized_type, id="residual")
-        result = fm.F.ntt.add_norm_stats(
+        result = fm.F.ftt.add_norm_stats(
             partial,
             residual,
             axis=-1,
@@ -39,7 +39,7 @@ class _PartialCombine(fm.Module):
 class _MaterializedCombine(fm.Module):
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="frozen_constants", entry="main")
+        super().__init__(dialect="ftt", stage="frozen_constants", entry="main")
 
     def forward(self):
         placement = fm.Placement((3, 5), "ab", "bb")
@@ -50,7 +50,7 @@ class _MaterializedCombine(fm.Module):
         )
         projection = self.input("projection", value_type, id="projection")
         residual = self.input("residual", value_type, id="residual")
-        result = fm.F.ntt.add_norm_stats(
+        result = fm.F.ftt.add_norm_stats(
             projection,
             residual,
             axis=-1,
@@ -63,7 +63,7 @@ class _MaterializedCombine(fm.Module):
 class _HybridPartialCombine(fm.Module):
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="frozen_constants", entry="main")
+        super().__init__(dialect="ftt", stage="frozen_constants", entry="main")
 
     def forward(self):
         placement = fm.Placement((8, 16), "yx", "bb")
@@ -81,7 +81,7 @@ class _HybridPartialCombine(fm.Module):
         )
         partial = self.input("partial", partial_type, id="partial")
         residual = self.input("residual", materialized_type, id="residual")
-        result = fm.F.ntt.add_norm_stats(
+        result = fm.F.ftt.add_norm_stats(
             partial,
             residual,
             axis=-1,
@@ -94,7 +94,7 @@ class _HybridPartialCombine(fm.Module):
 class _TwoAxisShardedMaterializedCombine(fm.Module):
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="frozen_constants", entry="main")
+        super().__init__(dialect="ftt", stage="frozen_constants", entry="main")
 
     def forward(self):
         placement = fm.Placement((8, 16), "yx", "bb")
@@ -108,7 +108,7 @@ class _TwoAxisShardedMaterializedCombine(fm.Module):
         )
         projection = self.input("projection", value_type, id="projection")
         residual = self.input("residual", value_type, id="residual")
-        result = fm.F.ntt.add_norm_stats(
+        result = fm.F.ftt.add_norm_stats(
             projection,
             residual,
             axis=-1,
@@ -122,7 +122,7 @@ class _ShardedPartialCombine(fm.Module):
     """The reference down-projection gather/reduce distribution contract."""
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="frozen_constants", entry="main")
+        super().__init__(dialect="ftt", stage="frozen_constants", entry="main")
 
     def forward(self):
         placement = fm.Placement((8, 16), "yx", "bb")
@@ -146,7 +146,7 @@ class _ShardedPartialCombine(fm.Module):
         )
         partial = self.input("partial", partial_type, id="partial")
         residual = self.input("residual", materialized_type, id="residual")
-        result = fm.F.ntt.add_norm_stats(
+        result = fm.F.ftt.add_norm_stats(
             partial,
             residual,
             axis=-1,

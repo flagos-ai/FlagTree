@@ -31,7 +31,7 @@ def test_ordered_norm_stats_preserves_each_row(tmp_path, rows, split_rows, resid
             local_x = fm.F.distributed.force_boxing(x, fm.DistributedType(x_type, (m, b), placement))
             local_w = fm.F.distributed.force_boxing(w, fm.DistributedType(w_type, (b, ns), placement))
             local_r = fm.F.distributed.force_boxing(r, fm.DistributedType(r_type, (m, ns), placement))
-            result = fm.F.ntt.matmul_norm_stats(
+            result = fm.F.ftt.matmul_norm_stats(
                 local_x, local_w, local_r, rhs_layout="k_major", axis=1, use_mean=False, output_data_type="bfloat16",
                 reduction_order="mma_k16", name="projection", metadata={
                     "selected_vectorization": "vectorization.matmul.n", "selected_vector_axes": (1, ),

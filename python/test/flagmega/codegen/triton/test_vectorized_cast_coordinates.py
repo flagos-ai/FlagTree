@@ -52,7 +52,7 @@ def test_repeated_axis_cast_runs_through_selected_tir(tmp_path, widen):
 
         def forward(self):
             value = self.input("value", fm.tensor_type(fm.vector_type(source_dtype, source_lanes), (source_extent, )))
-            result = fm.F.ntt.vectorized_cast(value, fm.vector_type(target_dtype, target_lanes), (0, 0))
+            result = fm.F.ftt.vectorized_cast(value, fm.vector_type(target_dtype, target_lanes), (0, 0))
             self.function("main", (value, ), (result, ))
 
     module = Compiler().compile(CastGraph().build()).module

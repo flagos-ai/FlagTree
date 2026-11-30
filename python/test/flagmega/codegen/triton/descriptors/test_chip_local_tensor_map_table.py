@@ -18,7 +18,7 @@ from triton.flagmega.codegen.triton.tensor_descriptor_planner import (
     packed_distributed_tensor_map_table_request, )
 from triton.flagmega.errors import CodegenError
 from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import NttBufferizationPolicy
+from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 # A chip axis that splits K, and a block axis that splits N: the shape of the
 # GLM attention projections that drive the 4-card capacity budget.
@@ -47,7 +47,7 @@ def _chip_local_weight_abi():
         module,
         metadata={"launch_contract": {"grid_mesh": _PLACEMENT.to_data()}},
     )
-    module = NttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=128),
+    module = FttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=128),
                                             rdata_chip_sharding=True)).bufferize(module)
     buffer = fm.verify_buffer_plan(module).buffer_map["weight"]
     return describe_local_buffer_abi(buffer)

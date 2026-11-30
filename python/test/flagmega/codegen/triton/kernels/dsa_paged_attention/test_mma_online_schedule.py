@@ -220,7 +220,7 @@ def test_mma_private_scalar_query_preserves_token_gather_layout(tmp_path, traver
             result = fm.F.distributed.force_boxing(result, fm.logical_type(result.type))
             self.function("main", (query, topk, state), (result, ))
 
-    source = Graph(dialect="ntt", stage="distributed", entry="main",
+    source = Graph(dialect="ftt", stage="distributed", entry="main",
                    metadata={"auto_distribution": {"placement": mesh.to_data()}}).build()
     module, artifact = _compile(source, tmp_path, "bf16_mma", placement=mesh)
     state = create_paged_attention_state(config, device="cuda")

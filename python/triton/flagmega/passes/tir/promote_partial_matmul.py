@@ -37,7 +37,7 @@ def promote_partial_matmul(module):
         return result
 
     for node in module.nodes:
-        if (node.op == "ntt.packed_qkv_parallel_linear" and isinstance(node.type, TupleType) and node.id not in escaped
+        if (node.op == "ftt.packed_qkv_parallel_linear" and isinstance(node.type, TupleType) and node.id not in escaped
                 and not has_ops(node.attrs) and all(
                     isinstance(field, DistributedType) and field.partial is not None
                     and isinstance(field.tensor.dtype, VectorType) and field.tensor.dtype.elem_type == DType.BFLOAT16
@@ -45,7 +45,7 @@ def promote_partial_matmul(module):
                 and all(isinstance(source[value].type, NoneType) for value in node.inputs[4:])):
             consumers = users[node.id]
             if consumers and all(consumer.op in {
-                    "distributed.boxing", "distributed.force_boxing", "ntt.packed_qkv_parallel_linear_combine"
+                    "distributed.boxing", "distributed.force_boxing", "ftt.packed_qkv_parallel_linear_combine"
             } and isinstance(consumer.type, TupleType) and all(
                     isinstance(field, DistributedType) and field.partial is None
                     for field in consumer.type.fields) and not has_ops(consumer.attrs)
@@ -54,17 +54,17 @@ def promote_partial_matmul(module):
                                  {**node.attrs, "output_data_type": "float32"}, node.metadata)
                 promoted[node.id] = wide
                 for consumer in consumers:
-                    reductions[consumer.id] = (make_node("ntt.packed_qkv_parallel_linear_combine", consumer.id,
+                    reductions[consumer.id] = (make_node("ftt.packed_qkv_parallel_linear_combine", consumer.id,
                                                          (wide, ), {"output_type": consumer.type}, consumer.metadata), )
             continue
-        if (node.op not in {"math.matmul", "ntt.packed_matmul"} or not isinstance(node.type, DistributedType)
+        if (node.op not in {"math.matmul", "ftt.packed_matmul"} or not isinstance(node.type, DistributedType)
                 or node.type.partial is None or node.id in escaped or has_ops(node.attrs)):
             continue
         dtype = node.type.tensor.dtype
         scalar = dtype.elem_type if isinstance(dtype, VectorType) else dtype
         if scalar != DType.BFLOAT16:
             continue
-        if node.op == "ntt.packed_matmul" and any(not isinstance(source[value].type, NoneType)
+        if node.op == "ftt.packed_matmul" and any(not isinstance(source[value].type, NoneType)
                                                   for value in node.inputs[2:]):
             # Scale/addend rounding is a separate numerical boundary.
             continue
@@ -84,7 +84,7 @@ def promote_partial_matmul(module):
                                 {**consumer.attrs, "new_type": wide_target}, consumer.metadata)
             output_dtype = logical_type(target).dtype
             if isinstance(output_dtype, VectorType):
-                narrowed = make_node("ntt.vectorized_cast", consumer.id, (reduced, ),
+                narrowed = make_node("ftt.vectorized_cast", consumer.id, (reduced, ),
                                      {"new_type": output_dtype, "vectorize_axes": (-1, )}, consumer.metadata)
             else:
                 narrowed = make_node("tensors.cast", consumer.id, (reduced, ), {"dtype": output_dtype},

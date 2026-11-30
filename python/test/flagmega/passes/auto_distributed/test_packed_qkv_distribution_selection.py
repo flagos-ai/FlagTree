@@ -34,7 +34,7 @@ def test_solver_prefers_balanced_hybrid_when_it_pays_for_partial_combine():
     projection_node = fm.Node("qkv", "builtin.none", (), logical)
     combine_node = fm.Node("combine", "builtin.identity", ("qkv", ), logical)
     module = fm.IRModule(
-        "ntt",
+        "ftt",
         "unused_functions_removed",
         (projection_node, combine_node),
         (),

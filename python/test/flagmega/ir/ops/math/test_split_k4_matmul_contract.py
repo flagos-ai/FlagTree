@@ -9,10 +9,10 @@ import pytest
 from triton.flagmega import ir as fm
 from triton.flagmega.errors import EvaluationError, IRSchemaError
 from triton.flagmega.ir.ops.math.matmul import MatMul, matmul_value
-from triton.flagmega.ir.ops.ntt.packed_matmul import PackedMatMul
-from triton.flagmega.ir.ops.ntt.matmul_norm_stats import MatMulNormStats
+from triton.flagmega.ir.ops.ftt.packed_matmul import PackedMatMul
+from triton.flagmega.ir.ops.ftt.matmul_norm_stats import MatMulNormStats
 from triton.flagmega.ir.tir.serialization import tir_from_data, tir_to_data
-from triton.flagmega.rules.ntt.vectorize.matmul import VectorizeMatMul
+from triton.flagmega.rules.ftt.vectorize.matmul import VectorizeMatMul
 
 ORDER = "split_k4_k32_mma_k16_pairtree"
 
@@ -112,20 +112,20 @@ def test_semantic_module_and_selected_dispatch_roundtrip_keep_distinct_order(tmp
             lhs = self.input("lhs", fm.tensor_type("bfloat16", (1, 128)))
             rhs = self.input("rhs", fm.tensor_type(fm.vector_type("bfloat16", (8, 2, 8)), (8, 2)))
             none = fm.F.builtin.none()
-            out = fm.F.ntt.packed_matmul(lhs, rhs, none, none, reduction_order=ORDER, output_data_type="bfloat16")
+            out = fm.F.ftt.packed_matmul(lhs, rhs, none, none, reduction_order=ORDER, output_data_type="bfloat16")
             self.function("main", (lhs, rhs), (out, ))
 
-    module = Module(dialect="ntt", stage="packed", entry="main").build()
+    module = Module(dialect="ftt", stage="packed", entry="main").build()
     restored = fm.load_module(fm.emit_module(module, tmp_path / "split.py"))
     assert restored.semantic_hash == module.semantic_hash
-    semantic = next(n for n in restored.nodes if n.op == "ntt.packed_matmul")
+    semantic = next(n for n in restored.nodes if n.op == "ftt.packed_matmul")
     assert semantic.attrs["reduction_order"] == ORDER
     old = replace(
         module, nodes=tuple(
             replace(n, attrs={**n.attrs, "reduction_order": "mma_k16"}) if n.id == semantic.id else n
             for n in module.nodes))
     assert old.semantic_hash != module.semantic_hash
-    dispatch = fm.KernelDispatch("ntt.packed_matmul", semantic_candidate="test.split", arguments=("lhs", "rhs"),
+    dispatch = fm.KernelDispatch("ftt.packed_matmul", semantic_candidate="test.split", arguments=("lhs", "rhs"),
                                  outputs=("result", ), semantic_attrs=semantic.attrs)
     assert tir_from_data(tir_to_data(dispatch)).semantic_attrs["reduction_order"] == ORDER
 
@@ -153,7 +153,7 @@ def test_old_ir_defaults_are_unchanged(order):
 
 @pytest.mark.parametrize("op,attrs", [
     ("nn.qkv_parallel_linear", {"num_heads": 8, "num_kv_heads": 8, "output_data_type": "bfloat16"}),
-    ("ntt.packed_qkv_parallel_linear", {"num_heads": 8, "num_kv_heads": 8, "output_data_type": "bfloat16"}),
+    ("ftt.packed_qkv_parallel_linear", {"num_heads": 8, "num_kv_heads": 8, "output_data_type": "bfloat16"}),
     ("nn.dense_matmul_glu", {}),
     ("nn.packed_dense_matmul_glu", {}),
 ])
@@ -189,16 +189,16 @@ def _logical_weight_module():
 @pytest.mark.parametrize("vectorized", [False, True])
 def test_normal_packing_preserves_order_on_both_scalar_and_vectorized_routes(tmp_path, vectorized):
     from triton.flagmega.compiler import Compiler
-    from triton.flagmega.rules.ntt.packing import NttPackingPolicy
+    from triton.flagmega.rules.ftt.packing import FttPackingPolicy
     from triton.flagmega.targets import NvidiaSm90Target
     module = _logical_weight_module()
     if vectorized:
         # CPU IR passes only; no executable/native compiler is invoked.
         packed = Compiler().compile(module, stop_after="apply-packing").module
-        expected = "ntt.packed_matmul"
+        expected = "ftt.packed_matmul"
     else:
         target = NvidiaSm90Target()
-        policy = NttPackingPolicy(vector_bytes=16, k_pack=2)
+        policy = FttPackingPolicy(vector_bytes=16, k_pack=2)
         packed = policy.apply(policy.propose(module, target), target)
         expected = "math.packed_dense_matmul"
     compute = next(n for n in packed.nodes if n.op == expected)
@@ -211,18 +211,18 @@ def test_actual_distribution_provider_keeps_complete_k(packed):
     from triton.flagmega.passes.auto_distributed import DistributedCandidateContext
     from triton.flagmega.passes.auto_distributed.providers import MatMulCandidateProvider
     from triton.flagmega.passes.auto_distributed.packed_matmul_provider import PackedMatMulCandidateProvider
-    from triton.flagmega.targets.pyntt_split import PyNttDistributedSplitCandidateProvider
+    from triton.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
     args = operands(packed=packed)
     definition = PackedMatMul if packed else MatMul
     prepared = definition.prepare(args, {"reduction_order": ORDER, **({} if packed else {"transpose_b": True})})
     compute = fm.Node("result", definition.op_name, tuple(n.id for n in args), prepared.result_type, prepared.effect,
                       prepared.attrs)
     nodes = tuple({n.id: n for n in (*args, compute)}.values())
-    module = fm.IRModule(dialect="ntt", stage="packed", nodes=nodes,
+    module = fm.IRModule(dialect="ftt", stage="packed", nodes=nodes,
                          functions=(fm.Function("main", ("lhs", "rhs"), ("result", )), ), entry="main")
     context = DistributedCandidateContext(module, compute, fm.Placement((2, 2), "yx", "bb"),
                                           tuple((arg.type, ) for arg in args),
-                                          PyNttDistributedSplitCandidateProvider(4))
+                                          PyFttDistributedSplitCandidateProvider(4))
     candidates = (PackedMatMulCandidateProvider() if packed else MatMulCandidateProvider()).get_candidates(context)
     assert candidates
     assert all(c.input_types[0].axis_policies[1] == fm.SBP.broadcast() and c.return_type.partial is None
@@ -240,17 +240,17 @@ def test_existing_norm_stats_fusion_preserves_order_and_shared_result_boundary(e
             rhs = self.input("rhs", fm.tensor_type(fm.vector_type("bfloat16", (8, 2, 8)), (8, 2)))
             residual = self.input("residual", fm.tensor_type(fm.vector_type("bfloat16", (8, )), (1, 2)))
             none = fm.F.builtin.none()
-            projection = fm.F.ntt.packed_matmul(lhs, rhs, none, none, output_data_type="bfloat16",
+            projection = fm.F.ftt.packed_matmul(lhs, rhs, none, none, output_data_type="bfloat16",
                                                 reduction_order=ORDER, name="projection")
-            combined = fm.F.ntt.add_norm_stats(projection, residual, axis=1, use_mean=False, name="combined")
+            combined = fm.F.ftt.add_norm_stats(projection, residual, axis=1, use_mean=False, name="combined")
             outputs = list(fm.F.tensors.get_items(combined, 0, 1))
             if export_projection:
                 outputs.append(projection)
             self.function("main", (lhs, rhs, residual), outputs)
 
-    before = Module(dialect="ntt", stage="norm_bindings_finalized", entry="main").build()
+    before = Module(dialect="ftt", stage="norm_bindings_finalized", entry="main").build()
     after = lower_add_norm_stats(before)
-    fused = [n for n in after.nodes if n.op == "ntt.matmul_norm_stats"]
+    fused = [n for n in after.nodes if n.op == "ftt.matmul_norm_stats"]
     if export_projection:
         assert not fused
         assert after.node_map["projection"].attrs["reduction_order"] == ORDER

@@ -16,7 +16,7 @@ from triton.flagmega.targets import NvidiaSm90Target
 class _BitcastOutputLayer(fm.Module):
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="packed", entry="main")
+        super().__init__(dialect="ftt", stage="packed", entry="main")
 
     def forward(self):
         vector = fm.VectorType(fm.DType.FLOAT32, (4, ))
@@ -33,7 +33,7 @@ class _BitcastOutputLayer(fm.Module):
 class _BitcastOutputWithCallerPack(fm.Module):
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="packed", entry="main")
+        super().__init__(dialect="ftt", stage="packed", entry="main")
 
     def forward(self):
         vector = fm.VectorType(fm.DType.FLOAT32, (4, ))

@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
 """Scoped SM90 candidates for explicit two-program GU semantics."""
-from triton.flagmega.ir.ops.ntt.split_k_dense_glu import SplitKDenseGluProjection, SplitKDenseGluEpilogue
+from triton.flagmega.ir.ops.ftt.split_k_dense_glu import SplitKDenseGluProjection, SplitKDenseGluEpilogue
 from .core import TritonCandidateProposal
 
 

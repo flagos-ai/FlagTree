@@ -89,9 +89,9 @@ def test_cooperative_warp_cap_applies_to_a_supplied_implementation_model():
 def test_amd_target_resolves_a_capped_model_from_a_supplied_one(target_cls_name):
     """The recipe path supplies an implementation model THROUGH the target, not
     the machine. Verify the resolved model is still capped end-to-end -- this
-    exercises the PyNttTarget -> machine resolution, so it fails if either the
+    exercises the PyFttTarget -> machine resolution, so it fails if either the
     target routing or the machine cap regresses (the machine-only test above
-    would not catch a PyNttTarget that uses the supplied model directly)."""
+    would not catch a PyFttTarget that uses the supplied model directly)."""
     from triton.flagmega.targets.amd.machine import AmdGfx1100Machine
     from triton.flagmega.targets.amd_gfx1100 import AmdGfx1100Target
     from triton.flagmega.targets.amd_gfx1201 import AmdGfx1201Target
@@ -137,32 +137,32 @@ def _resolved_impl(target, candidate_id):
     return dict(impl.parameters)
 
 
-def test_pyntt_target_preserves_a_directly_supplied_model():
-    """A model handed straight to the PyNttTarget constructor (not through the
+def test_pyftt_target_preserves_a_directly_supplied_model():
+    """A model handed straight to the PyFttTarget constructor (not through the
     machine) must be used, not silently replaced by the machine default. On a
     machine with no extra invariants (NVIDIA) it passes through untouched --
     both the injected tile_n and the compute_num_warps survive verbatim."""
     from triton.flagmega.targets.nvidia.machine import NvidiaSm90Machine
-    from triton.flagmega.targets.pyntt import PyNttTarget
+    from triton.flagmega.targets.pyftt import PyFttTarget
 
     model, cid = _model_with_injected_impl()
-    target = PyNttTarget(NvidiaSm90Machine(), triton_implementation_model=model)
+    target = PyFttTarget(NvidiaSm90Machine(), triton_implementation_model=model)
 
     params = _resolved_impl(target, cid)
     assert params.get("tile_n") == 32  # explicit injection preserved
     assert params.get("compute_num_warps") == 16  # no cap on this machine
 
 
-def test_pyntt_target_caps_but_preserves_a_directly_supplied_model():
+def test_pyftt_target_caps_but_preserves_a_directly_supplied_model():
     """On AMD the cooperative warp cap must apply to a directly-supplied model
     (correctness invariant), while every other explicitly injected knob -- here
     tile_n=32 -- is preserved rather than discarded."""
     from triton.flagmega.targets.amd.machine import AmdGfx1100Machine
-    from triton.flagmega.targets.pyntt import PyNttTarget
+    from triton.flagmega.targets.pyftt import PyFttTarget
 
     cap = AmdGfx1100Machine._COOPERATIVE_MAX_WARPS
     model, cid = _model_with_injected_impl()
-    target = PyNttTarget(AmdGfx1100Machine(), triton_implementation_model=model)
+    target = PyFttTarget(AmdGfx1100Machine(), triton_implementation_model=model)
 
     params = _resolved_impl(target, cid)
     assert params.get("tile_n") == 32  # explicit injection preserved

@@ -21,7 +21,7 @@ from triton.flagmega.ir import (
 
 
 class DistributedBoxingCandidateProvider:
-    """Map boxing leaves to the reference three explicit NTT transfer forms.
+    """Map boxing leaves to explicit FTT transfer forms.
 
     Applicability is purely semantic: the logical tensor is unchanged.  The
     target implementation model decides which physical transfer forms exist

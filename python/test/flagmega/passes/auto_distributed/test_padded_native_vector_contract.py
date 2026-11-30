@@ -27,7 +27,7 @@ def test_padded_projection_preserves_physical_packed_function_parameter(columns)
             lhs = self.input("lhs", fm.tensor_type("bfloat16", (2, 32)), id="lhs")
             rhs = self.input("rhs", fm.tensor_type(fm.vector_type("bfloat16", (8, 2, 8)), (2, groups)), id="rhs")
             none = fm.F.builtin.none()
-            compute = fm.F.ntt.packed_matmul(
+            compute = fm.F.ftt.packed_matmul(
                 lhs, rhs, none, none, output_data_type="bfloat16", name="compute", metadata={
                     **metadata,
                     "vectorization_internal": True,
@@ -42,11 +42,11 @@ def test_padded_projection_preserves_physical_packed_function_parameter(columns)
             result = fm.F.tensors.slice_to_shape(unpacked, (2, columns), name="projection", metadata=metadata)
             self.function("main", (lhs, rhs), (result, ))
 
-    before = Graph(dialect="ntt", stage="add_norm_stats_lowered", entry="main").build()
+    before = Graph(dialect="ftt", stage="add_norm_stats_lowered", entry="main").build()
     fm.verify_module(before)
     after = lower_vectorization_contracts(before)
     fm.verify_module(after)
-    assert after.node_map["compute"].op == "ntt.packed_matmul"
+    assert after.node_map["compute"].op == "ftt.packed_matmul"
     assert after.node_map["compute"].inputs[:2] == ("lhs", "rhs")
     assert after.node_map["projection"].op == "tensors.slice_to_shape"
     generator = torch.Generator().manual_seed(317)

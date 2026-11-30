@@ -15,7 +15,7 @@ def test_norm_stats_stages_only_the_logical_local_reduction(k):
         reduction_extent=k,
     )
     package = describe_tir_package(module)
-    call = next(value for value in package["render_calls"] if value["semantic_op"] == "ntt.matmul_norm_stats")
+    call = next(value for value in package["render_calls"] if value["semantic_op"] == "ftt.matmul_norm_stats")
     assert call["local_k_capacity"] == k
     assert call["shared_workspaces"][1]["shape"] == (1, 8192)
     source = render_tir_package(package, "unit")

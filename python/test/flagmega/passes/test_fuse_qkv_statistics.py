@@ -35,7 +35,7 @@ def qkv_statistics_graph(*, shared_stats=False, narrowing=False, use_mean=False,
 
         def forward(self):
             source = self.input("partials", partial, id="partials")
-            combined = fm.F.ntt.packed_qkv_parallel_linear_combine(source, materialized, name="combined")
+            combined = fm.F.ftt.packed_qkv_parallel_linear_combine(source, materialized, name="combined")
             values = tuple(
                 fm.F.tensors.reshape(
                     fm.F.tensors.get_item(combined, i, name=f"field_{i}"),
@@ -44,12 +44,12 @@ def qkv_statistics_graph(*, shared_stats=False, narrowing=False, use_mean=False,
                 ) for i, heads in enumerate(heads_tuple))
             stats = []
             for role, value in zip(("q", "k"), values):
-                wide = fm.F.ntt.vectorized_cast(value, new_type=fm.vector_type("float32", (8, )), vectorize_axes=(2, ),
+                wide = fm.F.ftt.vectorized_cast(value, new_type=fm.vector_type("float32", (8, )), vectorize_axes=(2, ),
                                                 name=f"{role}_wide")
                 if narrowing:
-                    wide = fm.F.ntt.vectorized_cast(wide, new_type=fm.vector_type("float16", (8, )),
+                    wide = fm.F.ftt.vectorized_cast(wide, new_type=fm.vector_type("float16", (8, )),
                                                     vectorize_axes=(2, ), name=f"{role}_narrow")
-                    wide = fm.F.ntt.vectorized_cast(wide, new_type=fm.vector_type("float32", (8, )),
+                    wide = fm.F.ftt.vectorized_cast(wide, new_type=fm.vector_type("float32", (8, )),
                                                     vectorize_axes=(2, ), name=f"{role}_rewiden")
                 stat = fm.F.nn.norm_stats(wide, axis=-1, use_mean=use_mean, name=f"{role}_stats")
                 if stat.type.partial is not None:
@@ -101,7 +101,7 @@ def qkv_statistics_graph(*, shared_stats=False, narrowing=False, use_mean=False,
 def test_private_qkv_statistics_and_materialization_fuse(use_mean, tmp_path):
     source, _ = qkv_statistics_graph(use_mean=use_mean)
     result = fuse_distributed_ops(source)
-    fused = [node for node in result.nodes if node.op == "ntt.gather_reduce_qkv_rope_with_cache"]
+    fused = [node for node in result.nodes if node.op == "ftt.gather_reduce_qkv_rope_with_cache"]
     assert len(fused) == 1
     assert fused[0].type == source.node_map["apply"].type
     assert fused[0].inputs[0] == "partials"
@@ -109,8 +109,8 @@ def test_private_qkv_statistics_and_materialization_fuse(use_mean, tmp_path):
         node for node in result.nodes if node.op in {
             "nn.norm_stats",
             "tensors.cast",
-            "ntt.vectorized_cast",
-            "ntt.packed_qkv_parallel_linear_combine",
+            "ftt.vectorized_cast",
+            "ftt.packed_qkv_parallel_linear_combine",
         }
     ]
     fm.verify_module(result)
@@ -128,7 +128,7 @@ def test_private_qkv_statistics_and_materialization_fuse(use_mean, tmp_path):
 def test_observed_statistics_and_lossy_casts_prevent_fusion(kwargs):
     source, _ = qkv_statistics_graph(**kwargs)
     result = fuse_distributed_ops(source)
-    assert not [node for node in result.nodes if node.op == "ntt.gather_reduce_qkv_rope_with_cache"]
+    assert not [node for node in result.nodes if node.op == "ftt.gather_reduce_qkv_rope_with_cache"]
     assert len([node for node in result.nodes if node.op == "nn.norm_stats"]) == 2
 
 

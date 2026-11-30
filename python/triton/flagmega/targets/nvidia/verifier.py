@@ -23,7 +23,7 @@ from triton.flagmega.ir.bufferization import (
 from triton.flagmega.passes.tir import (
     memory_synchronization_from_execution_functions, )
 from triton.flagmega.passes.tir.bufferize import plan_memory_synchronization
-from triton.flagmega.targets.ntt_options import NttTargetOptions
+from triton.flagmega.targets.ftt_options import FttTargetOptions
 from triton.flagmega.targets.nvidia.capability import Sm90Capability
 from triton.flagmega.targets.nvidia.package import sm90_codegen_package_plan
 
@@ -38,7 +38,7 @@ def verify_sm90_module(
     *,
     target_name: str,
     policy_version: str,
-    target_options: NttTargetOptions,
+    target_options: FttTargetOptions,
     implementation_model: TritonImplementationModel,
 ) -> None:
     points = {point.id: point for point in module.selection_points}
@@ -91,16 +91,16 @@ def verify_sm90_module(
             )
         options_snapshot = module.metadata.get("target_options")
         try:
-            snapshot_options = (NttTargetOptions.from_data(options_snapshot)
+            snapshot_options = (FttTargetOptions.from_data(options_snapshot)
                                 if isinstance(options_snapshot, Mapping) else None)
         except (IRSchemaError, KeyError, TypeError, ValueError) as error:
             raise IRVerificationError(
-                "SM90 TIR has an invalid NTT target-options snapshot.",
+                "SM90 TIR has an invalid FTT target-options snapshot.",
                 stage=module.stage,
             ) from error
         if snapshot_options != target_options:
             raise IRVerificationError(
-                "SM90 TIR NTT target-options snapshot differs from the active target.",
+                "SM90 TIR FTT target-options snapshot differs from the active target.",
                 stage=module.stage,
             )
         implementation_snapshot = module.metadata.get("target_implementation_model")
@@ -113,7 +113,7 @@ def verify_sm90_module(
         try:
             # Class-agnostic: parse the snapshot with the active capability's own
             # schema (Sm90Capability for NV, AmdCapability for RDNA) so this
-            # verifier can serve any NttTargetMachine, not just SM90.
+            # verifier can serve any FttTargetMachine, not just SM90.
             snapshot_capability = (type(capability).from_data(snapshot) if isinstance(snapshot, Mapping) else None)
         except (IRSchemaError, KeyError, TypeError, ValueError) as error:
             raise IRVerificationError(

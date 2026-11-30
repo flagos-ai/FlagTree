@@ -10,7 +10,7 @@ import pytest
 from triton.flagmega import ir as fm
 from triton.flagmega.passes.constants import freeze_constant_islands
 from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import NttBufferizationPolicy
+from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 
 def _module(shape=(4, 6, 16), owners=2, *, typed=False, split_axes=None, placement=None, cyclic=False, external=False):
@@ -29,7 +29,7 @@ def _module(shape=(4, 6, 16), owners=2, *, typed=False, split_axes=None, placeme
                           id="output")
     builder.function("main", (weight, ) if external else (), (output, ))
     module = freeze_constant_islands(builder.build(entry="main"))
-    module = NttBufferizationPolicy(BufferizationOptions.generic(alignment=256)).bufferize(module)
+    module = FttBufferizationPolicy(BufferizationOptions.generic(alignment=256)).bufferize(module)
     return replace(module, stage="bufferized_tir")
 
 
@@ -79,7 +79,7 @@ def _glu_selection_case(*, typed=False, owners=16, external_up=False):
         for w, name in ((gate, "gate_view"), (up, "up_view")))
     builder.function("main", (up, ) if external_up else (), views)
     module = freeze_constant_islands(builder.build(entry="main"))
-    module = NttBufferizationPolicy(BufferizationOptions.generic(alignment=256)).bufferize(module)
+    module = FttBufferizationPolicy(BufferizationOptions.generic(alignment=256)).bufferize(module)
     module = replace(module, stage="bufferized_tir")
     buffers = [b for b in fm.verify_buffer_plan(module).buffers if b.storage == "rdata"]
     if external_up:

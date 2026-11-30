@@ -13,8 +13,8 @@ from triton.flagmega.ir.tir.serialization import tir_from_data, tir_to_data
 
 def _dispatch(*, microkernel: fm.TIRMicroKernelSelection | None = None) -> fm.KernelDispatch:
     return fm.T.kernel_dispatch(
-        semantic_op="ntt.packed_qkv_parallel_linear_fused_rhs",
-        semantic_candidate="ntt.packed_qkv_parallel_linear",
+        semantic_op="ftt.packed_qkv_parallel_linear_fused_rhs",
+        semantic_candidate="ftt.packed_qkv_parallel_linear",
         arguments=("input", "weight"),
         outputs=("output", ),
         semantic_parameters={"rhs_layout": "k_major"},
@@ -51,13 +51,13 @@ def _module(dispatch: fm.KernelDispatch) -> fm.IRModule:
         selection_points=(fm.SelectionPoint(
             "tir.result",
             "tir",
-            (fm.Candidate("ntt.packed_qkv_parallel_linear"), ),
-            "ntt.packed_qkv_parallel_linear",
+            (fm.Candidate("ftt.packed_qkv_parallel_linear"), ),
+            "ftt.packed_qkv_parallel_linear",
             "result",
         ), ),
         selections=(fm.SelectionRecord(
             "tir.result",
-            "ntt.packed_qkv_parallel_linear",
+            "ftt.packed_qkv_parallel_linear",
             "default-policy",
             "test",
         ), ),
@@ -78,7 +78,7 @@ def _microkernel(implementation: str = "triton.packed_qkv.blocked") -> fm.TIRMic
 def test_semantic_dispatch_is_valid_before_microkernel_selection():
     dispatch = _dispatch()
 
-    assert dispatch.semantic_candidate == "ntt.packed_qkv_parallel_linear"
+    assert dispatch.semantic_candidate == "ftt.packed_qkv_parallel_linear"
     assert dispatch.microkernel is None
     assert dispatch.candidate == dispatch.semantic_candidate
 
@@ -88,7 +88,7 @@ def test_semantic_dispatch_is_valid_before_microkernel_selection():
 
 def test_legacy_dispatch_constructor_upgrades_target_data():
     dispatch = fm.T.kernel_dispatch(
-        semantic_op="ntt.matmul",
+        semantic_op="ftt.matmul",
         candidate="triton.matmul.blocked",
         arguments=("lhs", "rhs"),
         outputs=("output", ),
@@ -112,7 +112,7 @@ def test_split_tir_data_round_trip_and_legacy_data_upgrade():
 
     legacy = tir_from_data({
         "kind": "kernel_dispatch",
-        "semantic_op": "ntt.matmul",
+        "semantic_op": "ftt.matmul",
         "candidate": "triton.matmul.blocked",
         "arguments": {"$tuple": ["lhs", "rhs"]},
         "outputs": {"$tuple": ["output"]},
@@ -131,7 +131,7 @@ def test_editable_python_round_trip_exposes_both_selection_layers(tmp_path: Path
 
     assert loaded.semantic_hash == module.semantic_hash
     assert "T.microkernel_selection(" in source
-    assert "semantic_candidate='ntt.packed_qkv_parallel_linear'" in source
+    assert "semantic_candidate='ftt.packed_qkv_parallel_linear'" in source
 
 
 def test_semantic_and_microkernel_parameters_must_not_conflict():

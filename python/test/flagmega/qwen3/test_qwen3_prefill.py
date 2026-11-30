@@ -6,8 +6,8 @@ greedy-sample argmax fusion, so the lm_head stays an un-fused M>1 GEMM that the
 tir.dense_matmul.mma (WMMA) path claims automatically on a WMMA-capable target.
 
 The multi-layer prefill decoder also lowers end to end: the after-attention
-fused residual/RMS-norm (ntt.gather_reduce_add_norm_apply) and the materialized
-norm statistics (ntt.add_norm_stats) iterate one independent per-token RMS per
+fused residual/RMS-norm (ftt.gather_reduce_add_norm_apply) and the materialized
+norm statistics (ftt.add_norm_stats) iterate one independent per-token RMS per
 leading row, so a short multi-token prompt compiles through code generation."""
 
 import pytest
@@ -88,7 +88,7 @@ def test_prefill_full_lowering_completes(target_name, num_tokens):
     # A multi-token prefill lowers through code generation end to end, including
     # the after-attention fused residual/RMS-norm. Before the batched
     # norm-statistics epilogue existed this raised an IRVerificationError
-    # ("No reviewed Triton TIR candidate ... ntt.gather_reduce_add_norm_apply"):
+    # ("No reviewed Triton TIR candidate ... ftt.gather_reduce_add_norm_apply"):
     # the fused combine's provider only offered a single decode row.
     module = import_qwen3_model(
         full_checkpoint_wmma(num_hidden_layers=2),

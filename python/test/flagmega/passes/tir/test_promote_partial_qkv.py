@@ -25,7 +25,7 @@ def qkv_module(*, escaped=False, shared=False):
             x = self.input("x", source)
             w = tuple(self.input(name, typ) for name, typ in zip(("q", "k", "v"), weights))
             none = fm.F.builtin.none()
-            qkv = fm.F.ntt.packed_qkv_parallel_linear(x, *w, *([none] * 9), num_heads=2, num_kv_heads=1,
+            qkv = fm.F.ftt.packed_qkv_parallel_linear(x, *w, *([none] * 9), num_heads=2, num_kv_heads=1,
                                                       output_data_type="bfloat16", name="qkv")
             materialized = fm.TupleType(tuple(replace(t, partial=None) for t in qkv.type.fields))
             combined = fm.F.distributed.boxing(qkv, materialized, name="combine")
@@ -46,7 +46,7 @@ def test_private_qkv_tuple_promotes_all_partial_fields_and_preserves_result_abi(
     assert result.function_map["main"] == module.function_map["main"]
     for name in ("combine", "second"):
         assert result.node_map[name].type == module.node_map[name].type
-        assert result.node_map[name].op == "ntt.packed_qkv_parallel_linear_combine"
+        assert result.node_map[name].op == "ftt.packed_qkv_parallel_linear_combine"
     assert [t.partial
             for t in result.node_map["qkv"].type.fields] == [t.partial for t in module.node_map["qkv"].type.fields]
     assert promote_partial_matmul(result) is result
@@ -60,13 +60,13 @@ def test_exported_partial_tuple_keeps_its_declared_function_abi():
 
 def test_combine_rounds_logical_fp32_result_before_any_consumer():
     torch = pytest.importorskip("torch")
-    from triton.flagmega.ir.ops.ntt.packed_qkv_parallel_linear_combine import PackedQKVParallelLinearCombine
+    from triton.flagmega.ir.ops.ftt.packed_qkv_parallel_linear_combine import PackedQKVParallelLinearCombine
     from triton.flagmega.rules.neutral._utility import make_node
     module = qkv_module()
     qkv = module.node_map["qkv"]
     wide = make_node(qkv.op, qkv.id, tuple(module.node_map[i] for i in qkv.inputs),
                      {**qkv.attrs, "output_data_type": "float32"}, {})
-    combined = make_node("ntt.packed_qkv_parallel_linear_combine", "combined", (wide, ),
+    combined = make_node("ftt.packed_qkv_parallel_linear_combine", "combined", (wide, ),
                          {"output_type": module.node_map["combine"].type}, {})
     # Evaluator partials represent the complete logical sum. A value halfway
     # below the next BF16 step must round here, not remain widened FP32.
@@ -81,13 +81,13 @@ def test_unfused_shared_materializations_lower_with_rounding_after_sum():
     module = qkv_module(shared=True)
     result = fuse_distributed_ops(module)
     assert result.function_map['main'] == module.function_map['main']
-    assert not any(n.op == 'ntt.packed_qkv_parallel_linear_combine' for n in result.nodes)
+    assert not any(n.op == 'ftt.packed_qkv_parallel_linear_combine' for n in result.nodes)
     for name in ('combine', 'second'):
         output = result.node_map[name]
         assert output.type == module.node_map[name].type
         for value in output.inputs:
             cast = result.node_map[value]
-            assert cast.op == 'ntt.vectorized_cast'
+            assert cast.op == 'ftt.vectorized_cast'
             assert cast.attrs['rounding_contract'] == 'preserve'
             field = result.node_map[cast.inputs[0]]
             boxing = result.node_map[field.inputs[0]]

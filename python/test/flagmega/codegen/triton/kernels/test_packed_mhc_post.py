@@ -81,7 +81,7 @@ def test_packed_value_reaches_generated_kernel_without_an_adapter(tmp_path, case
     from triton.flagmega.compiler import Compiler
 
     compiled = Compiler().compile(graph(*case)).module
-    assert not any(node.op in {"tensors.pack", "tensors.unpack", "tensors.cast", "ntt.vectorized_cast"}
+    assert not any(node.op in {"tensors.pack", "tensors.unpack", "tensors.cast", "ftt.vectorized_cast"}
                    for node in compiled.nodes)
     fm.verify_buffer_plan(compiled)
     write_artifact(compiled, tmp_path / "artifact", target="nvidia-sm90", emit_executable=True)

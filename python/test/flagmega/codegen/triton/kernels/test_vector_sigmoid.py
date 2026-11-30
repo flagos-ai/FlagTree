@@ -36,7 +36,7 @@ def test_vector_sigmoid_is_bitwise_identical_to_scalar_kernel(tmp_path, dtype, l
                 })
             self.function("main", (value, ), (scalar, vector))
 
-    module = Graph(dialect="ntt", stage="frozen_constants", entry="main", metadata=metadata).build()
+    module = Graph(dialect="ftt", stage="frozen_constants", entry="main", metadata=metadata).build()
     compiled = Compiler().compile(module).module
     runtime = load(write_artifact(compiled, tmp_path / "artifact", target="nvidia-sm90", emit_executable=True),
                    device="cuda:0")

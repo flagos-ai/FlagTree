@@ -28,7 +28,7 @@ def _frozen_module() -> fm.IRModule:
             output = fm.F.math.add(x, constant, name="output")
             self.function("main", (x, ), (output, ))
 
-    return FreezeConstantIslandsPass().run(Graph(dialect="ntt", stage="canonical_constants", entry="main").build())
+    return FreezeConstantIslandsPass().run(Graph(dialect="ftt", stage="canonical_constants", entry="main").build())
 
 
 def test_recipe_index_is_reused_and_rebuilt_after_an_edit():

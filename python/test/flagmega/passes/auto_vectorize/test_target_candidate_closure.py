@@ -40,7 +40,7 @@ def _matmul_module() -> fm.IRModule:
 
 
 @pytest.mark.parametrize("op", ["math.add", "math.mul", "math.silu"])
-def test_ntt_target_publishes_rank_parameterized_elementwise_layouts(op):
+def test_ftt_target_publishes_rank_parameterized_elementwise_layouts(op):
     proposed = Compiler().compile(_elementwise_module(op), stop_after="propose-vectorization").module
     point = next(value for value in proposed.selection_points if value.id == "vectorization.output")
     assert {candidate.id
@@ -76,7 +76,7 @@ def test_every_published_matmul_layout_reaches_executable_tir(candidate_id):
 
 
 def test_semantic_rules_remain_target_independent_and_can_enumerate_other_axes():
-    from triton.flagmega.rules.ntt.vectorize import VectorizeBinary, VectorizeMatMul
+    from triton.flagmega.rules.ftt.vectorize import VectorizeBinary, VectorizeMatMul
 
     binary = _elementwise_module("math.add")
     matmul = _matmul_module()

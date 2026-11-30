@@ -3,12 +3,12 @@
 
 from triton.flagmega import ir as fm
 from triton.flagmega.passes.auto_distributed import DistributedCandidateContext
-from triton.flagmega.targets.pyntt_split import PyNttDistributedSplitCandidateProvider
+from triton.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
 
 from .helpers import packed_matmul_module
 
 
-def _context(*, use_pyntt: bool) -> DistributedCandidateContext:
+def _context(*, use_pyftt: bool) -> DistributedCandidateContext:
     module = packed_matmul_module(size=128)
     node = module.node_map["output"]
     arguments = (
@@ -17,16 +17,16 @@ def _context(*, use_pyntt: bool) -> DistributedCandidateContext:
         fm.Placement((8, 16), "yx", "bb"),
         tuple((module.node_map[input_id].type, ) for input_id in node.inputs),
     )
-    if use_pyntt:
+    if use_pyftt:
         return DistributedCandidateContext(
             *arguments,
-            PyNttDistributedSplitCandidateProvider(block_bytes=128),
+            PyFttDistributedSplitCandidateProvider(block_bytes=128),
         )
     return DistributedCandidateContext(*arguments)
 
 
-def test_pyntt_split_provider_retains_ragged_block_cyclic_full_mesh_policy():
-    context = _context(use_pyntt=True)
+def test_pyftt_split_provider_retains_ragged_block_cyclic_full_mesh_policy():
+    context = _context(use_pyftt=True)
     tensor = fm.tensor_type("bfloat16", (1, 160))
 
     candidates = context.split_candidates(
@@ -40,7 +40,7 @@ def test_pyntt_split_provider_retains_ragged_block_cyclic_full_mesh_policy():
 
 
 def test_portable_split_provider_rejects_non_divisible_contiguous_policy():
-    context = _context(use_pyntt=False)
+    context = _context(use_pyftt=False)
     tensor = fm.tensor_type("bfloat16", (1, 160))
 
     assert context.split_candidates(tensor, 1, (0, 1)) == ()

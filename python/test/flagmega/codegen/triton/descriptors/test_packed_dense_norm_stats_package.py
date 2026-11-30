@@ -17,7 +17,7 @@ from triton.flagmega.codegen.triton.runtime_binding import (
 def test_packed_norm_stats_pipeline_has_explicit_results_and_no_private_partials(
     packed_norm_stats_descriptor_pipeline_module, ):
     package = describe_tir_package(packed_norm_stats_descriptor_pipeline_module)
-    call = next(value for value in package["render_calls"] if value["semantic_op"] == "ntt.matmul_norm_stats")
+    call = next(value for value in package["render_calls"] if value["semantic_op"] == "ftt.matmul_norm_stats")
 
     assert call["family"] == "dense_matmul"
     assert call["variant"] == ("packed_tensor_descriptor_smem_pipeline_gemv_norm_stats")
@@ -37,7 +37,7 @@ def test_packed_norm_stats_pipeline_has_explicit_results_and_no_private_partials
     assert tuple(value["name"] for value in call["shared_workspaces"]) == ("weight_stage", )
     assert not any(value["family"] in {"add_norm_stats", "gather_reduce_add_norm_stats"}
                    for value in package["render_calls"])
-    fused = next(value for value in package["render_calls"] if value["semantic_op"] == "ntt.gather_reduce_norm_apply")
+    fused = next(value for value in package["render_calls"] if value["semantic_op"] == "ftt.gather_reduce_norm_apply")
     assert fused["family"] == "gather_reduce_norm_apply"
     assert fused["variant"] == "sum"
     assert fused["partial_owner_count"] == 128
@@ -53,7 +53,7 @@ def test_packed_norm_stats_template_publishes_one_owner_local_bf16_partial(
         "unit",
     )
     package = describe_tir_package(packed_norm_stats_descriptor_pipeline_module)
-    call = next(value for value in package["render_calls"] if value["semantic_op"] == "ntt.matmul_norm_stats")
+    call = next(value for value in package["render_calls"] if value["semantic_op"] == "ftt.matmul_norm_stats")
     consumer_start = source.index(f"def {call['symbol']}__consumer(")
     consumer_end = source.find("\n\n# flagmega-kernel:", consumer_start)
     consumer_source = source[consumer_start:None if consumer_end < 0 else consumer_end]
@@ -73,7 +73,7 @@ def test_packed_norm_stats_template_publishes_one_owner_local_bf16_partial(
 def test_packed_norm_stats_table_uses_owner_entry_and_local_tma_offsets(
     packed_norm_stats_descriptor_table_pipeline_module, ):
     package = describe_tir_package(packed_norm_stats_descriptor_table_pipeline_module)
-    call = next(value for value in package["render_calls"] if value["semantic_op"] == "ntt.matmul_norm_stats")
+    call = next(value for value in package["render_calls"] if value["semantic_op"] == "ftt.matmul_norm_stats")
     source = render_tir_package(package, "unit")
 
     assert call["descriptor_kind"] == "table"
@@ -92,7 +92,7 @@ def test_descriptor_norm_stats_accepts_block_local_logical_coordinate_result(
     packed_norm_stats_descriptor_pipeline_module, ):
     binding = describe_function_runtime_binding(packed_norm_stats_descriptor_pipeline_module)
     raw = deepcopy(
-        next(value for value in binding["call_abi"]["kernel_calls"] if value["semantic_op"] == "ntt.matmul_norm_stats"))
+        next(value for value in binding["call_abi"]["kernel_calls"] if value["semantic_op"] == "ftt.matmul_norm_stats"))
     value_abi = raw["outputs"][0]["buffers"][0]["abi"]
     assert value_abi["coordinate_space"] == "canonical_global"
     value_abi["storage_kind"] = "replicated_local"
@@ -105,7 +105,7 @@ def test_descriptor_norm_stats_accepts_block_local_logical_coordinate_result(
 def test_descriptor_norm_stats_accepts_a_parent_shard_local_result(packed_norm_stats_descriptor_pipeline_module, ):
     binding = describe_function_runtime_binding(packed_norm_stats_descriptor_pipeline_module)
     raw = deepcopy(
-        next(value for value in binding["call_abi"]["kernel_calls"] if value["semantic_op"] == "ntt.matmul_norm_stats"))
+        next(value for value in binding["call_abi"]["kernel_calls"] if value["semantic_op"] == "ftt.matmul_norm_stats"))
     value_abi = raw["outputs"][0]["buffers"][0]["abi"]
     value_abi["storage_kind"] = "compact_local"
     value_abi["coordinate_space"] = "parent_shard_local"

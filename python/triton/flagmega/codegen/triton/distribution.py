@@ -30,7 +30,7 @@ def dense_matmul_distribution_contract(
     if node.op not in {
             "math.matmul",
             "math.packed_dense_matmul",
-            "ntt.packed_matmul",
+            "ftt.packed_matmul",
     } or len(node.inputs) < 2:
         raise CodegenError(f"Partial dense MatMul contract is unsupported for {node.op!r} on {node.id!r}.")
 
@@ -62,7 +62,7 @@ def dense_matmul_distribution_contract(
         lhs_k_axis = lhs.tensor.rank - 1
         rhs_k_axis = 0
         rhs_n_axis = 2 if mesh_interleaved else 1
-    elif node.op == "ntt.packed_matmul":
+    elif node.op == "ftt.packed_matmul":
         lhs_m_axis = 0
         lhs_k_axis = lhs.tensor.rank - 1
         rhs_k_axis = 0

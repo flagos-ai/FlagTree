@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Pad/Slice address transforms over local tensor shards, including vector lanes.
 
-As in the reference NTT Pad/Slice, these kernels transform local coordinates only.
+These kernels transform local coordinates only.
 Axes whose index range changes must be broadcast; any inter-owner data
 movement is represented by an explicit Boxing in the input graph.
 """

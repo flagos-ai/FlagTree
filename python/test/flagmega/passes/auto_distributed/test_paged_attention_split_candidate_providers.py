@@ -23,7 +23,7 @@ def _partial_module():
     state = _var("state", fm.RefType("paged_attention_kv_cache"))
     layer = _var("layer", fm.tensor_type("int32", ()))
     partial = make_node(
-        "ntt.paged_attention_partial",
+        "ftt.paged_attention_partial",
         "partial",
         (query, state, layer),
         {
@@ -36,7 +36,7 @@ def _partial_module():
         {},
     )
     module = fm.IRModule(
-        "ntt",
+        "ftt",
         "attention_decomposed",
         (query, state, layer, partial),
         (fm.Function("main", ("query", "state", "layer"), ("partial", )), ),
@@ -105,7 +105,7 @@ def test_combine_provider_rebuilds_output_type_and_exposes_released_axis_choices
     )
     output_type = fm.tensor_type("bfloat16", (1, 16, 8))
     combine = make_node(
-        "ntt.paged_attention_combine",
+        "ftt.paged_attention_combine",
         "combine",
         (max_node, sum_node, acc_node),
         {
@@ -119,7 +119,7 @@ def test_combine_provider_rebuilds_output_type_and_exposes_released_axis_choices
         {},
     )
     combine_module = fm.IRModule(
-        "ntt",
+        "ftt",
         "attention_decomposed",
         (max_node, sum_node, acc_node, combine),
         (fm.Function("main", tuple(node.id for node in (max_node, sum_node, acc_node)), (combine.id, )), ),

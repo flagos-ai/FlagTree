@@ -3,7 +3,7 @@
 """Keep owner-local RMS statistics and fuse their consumer with packed GLU."""
 from dataclasses import replace
 from triton.flagmega.ir import verify_module
-from triton.flagmega.ir.ops.ntt.partial_rms_packed_dense_matmul_glu import PartialRmsPackedDenseMatMulGlu
+from triton.flagmega.ir.ops.ftt.partial_rms_packed_dense_matmul_glu import PartialRmsPackedDenseMatMulGlu
 from .fuse_rms_packed_dense_glu import find_complete_rms_glu_matches, fuse_rms_packed_dense_glu
 
 
@@ -17,7 +17,7 @@ def fuse_partial_rms_packed_dense_matmul_glu(module, *, partial_group_size):
     restored, rewritten = set(), []
     for node in fused.nodes:
         match = matches.get(node.id)
-        if match is not None and node.op == 'ntt.rms_packed_dense_matmul_glu':
+        if match is not None and node.op == 'ftt.rms_packed_dense_matmul_glu':
             stats = module.node_map[match.stats]
             operands = (*tuple(fused.node_map[key] for key in node.inputs), stats)
             prepared = PartialRmsPackedDenseMatMulGlu.prepare(operands, node.attrs)

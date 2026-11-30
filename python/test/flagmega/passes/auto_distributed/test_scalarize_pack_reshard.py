@@ -19,7 +19,7 @@ def test_pack_reshard_keeps_communication_and_matmul_results(adapter, axis):
     policies[axis] = fm.SBP.split_contiguous((0, 1), 8)
     rhs_type = fm.DistributedType(rhs_tensor, tuple(policies), mesh)
     lhs_type = fm.DistributedType(fm.tensor_type("bfloat16", (1, 32)), (fm.SBP.broadcast(), ) * 2, mesh)
-    b = fm.IRBuilder(dialect="ntt", stage="norm_bindings_finalized")
+    b = fm.IRBuilder(dialect="ftt", stage="norm_bindings_finalized")
     lhs = b.var("lhs", lhs_type, id="lhs")
     rhs = b.var("rhs", rhs_type, id="rhs")
     metadata = {"vectorization_root": "result", "vectorization_internal": True, "vectorization_role": "pack"}

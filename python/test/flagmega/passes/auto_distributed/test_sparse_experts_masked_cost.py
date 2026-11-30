@@ -70,7 +70,7 @@ def test_chip_aggregate_factors_are_not_multiplied_by_owner_count():
 
 
 def test_down_split_k_fusion_preserves_aggregate_traffic_and_owner_reduction():
-    from triton.flagmega.ir.ops.ntt.sparse_experts import SparseExpertsDownCombine
+    from triton.flagmega.ir.ops.ftt.sparse_experts import SparseExpertsDownCombine
     b = fm.SBP.broadcast()
     t, r, n, k = (fm.SBP.split_block_cyclic((axis, ), 2) for axis in range(4))
     mesh = fm.Placement((2, 2, 2, 2), "abcd", "bbbb")

@@ -26,7 +26,7 @@ def test_reshard_after_scalarized_reshape_follows_its_scalar_source(adapter):
     )
     view_type = fm.DistributedType(reshaped_vector, (fm.SBP.broadcast(), ) * 3, placement)
 
-    b = fm.IRBuilder(dialect="ntt", stage="add_norm_stats_lowered")
+    b = fm.IRBuilder(dialect="ftt", stage="add_norm_stats_lowered")
     source = b.var("source", native_type, id="source")
     native = b.call(
         "math.vectorized_unary",

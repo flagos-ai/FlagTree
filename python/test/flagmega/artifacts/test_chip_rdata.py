@@ -15,7 +15,7 @@ from triton.flagmega.codegen.triton.distributed_abi import distributed_buffer_ab
 from triton.flagmega.codegen.triton.physical_access import emit_owner_base
 from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
 from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import NttBufferizationPolicy
+from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 
 def test_chip_image_preserves_each_chip_and_block_partition(tmp_path):
@@ -28,7 +28,7 @@ def test_chip_image_preserves_each_chip_and_block_partition(tmp_path):
     builder.function("main", (), (weight, ))
     module = builder.build(entry="main")
     module = replace(module, metadata={"launch_contract": {"grid_mesh": placement.to_data()}})
-    module = NttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=4),
+    module = FttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=4),
                                             rdata_chip_sharding=True)).bufferize(module)
     source = torch.arange(32, dtype=torch.float32).reshape(8, 4)
     checkpoint = MemoryCheckpoint({}, {"weight": TensorInfo("weight", fm.DType.FLOAT32, (8, 4), "memory")},
@@ -58,7 +58,7 @@ def test_chip_local_broadcast_blocks_use_one_component(tmp_path):
     builder.function("main", (), (weight, ))
     module = builder.build(entry="main")
     module = replace(module, metadata={"launch_contract": {"grid_mesh": placement.to_data()}})
-    module = NttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=4),
+    module = FttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=4),
                                             rdata_chip_sharding=True)).bufferize(module)
     plan = module.metadata["buffer_plan"]
     planned = next(item for item in plan["buffers"] if item["id"] == "weight")
@@ -98,7 +98,7 @@ def test_chip_image_read_addresses_match_block_partition(tmp_path, split_blocks,
     weight = builder.weight("weight", distributed, source="memory", key="weight", id="weight")
     builder.function("main", (), (weight, ))
     module = replace(builder.build(entry="main"), metadata={"launch_contract": {"grid_mesh": placement.to_data()}})
-    module = NttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=4),
+    module = FttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=4),
                                             rdata_chip_sharding=True)).bufferize(module)
     source = torch.arange(256, dtype=torch.float32).reshape(8, 8, 4)
     checkpoint = MemoryCheckpoint(

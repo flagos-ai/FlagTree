@@ -8,7 +8,7 @@ import pytest
 from triton.flagmega import ir as fm
 from triton.flagmega.ir.ops.nn.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
 from triton.flagmega.passes.auto_distributed import DistributedCandidateContext
-from triton.flagmega.targets.pyntt_split import PyNttDistributedSplitCandidateProvider
+from triton.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
 
 from python.test.flagmega.ir.ops.nn.test_partitioned_sparse_experts_down import PartitionedProjection
 from python.test.flagmega.passes.auto_distributed.test_sparse_experts_providers import candidates_for
@@ -22,7 +22,7 @@ def context_for(lanes, experts=3):
         node,
         fm.Placement((4, 8), "cy", "cb"),
         tuple((module.node_map[name].type, ) for name in node.inputs),
-        PyNttDistributedSplitCandidateProvider(128),
+        PyFttDistributedSplitCandidateProvider(128),
     )
 
 

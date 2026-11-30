@@ -44,7 +44,7 @@ from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
 from triton.flagmega.ir.ops.nn.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
 from triton.flagmega.ir.ops.nn.sparse_experts_dispatch import SparseExpertsDispatch
 from triton.flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine, SparseExpertsWeightedSum
-from triton.flagmega.ir.ops.ntt.sparse_experts import DispatchedExpertsGateUp, SparseExpertsDownCombine
+from triton.flagmega.ir.ops.ftt.sparse_experts import DispatchedExpertsGateUp, SparseExpertsDownCombine
 from triton.flagmega.ir.ops.nn.dense_matmul_glu import DenseMatMulGlu
 from triton.flagmega.ir.ops.nn.gated_delta_net import GatedDeltaNet
 from triton.flagmega.ir.ops.nn.gdn_convolution import GatedDeltaNetConvolution
@@ -78,21 +78,21 @@ from triton.flagmega.ir.ops.nn.rotary_embedding import RotaryEmbedding
 from triton.flagmega.ir.ops.nn.update_paged_attention_kv_cache import (
     UpdatePagedAttentionKVCache, )
 from triton.flagmega.ir.ops.nn.update_paged_attention_kv_cache_pair import UpdatePagedAttentionKVCachePair
-from triton.flagmega.ir.ops.ntt.vectorized_cast import VectorizedCast
-from triton.flagmega.ir.ops.ntt.vectorized_rope import VectorizedRoPE
-from triton.flagmega.ir.ops.ntt.add_norm_stats import AddNormStats
-from triton.flagmega.ir.ops.ntt.gather_reduce_add_norm_apply import (
+from triton.flagmega.ir.ops.ftt.vectorized_cast import VectorizedCast
+from triton.flagmega.ir.ops.ftt.vectorized_rope import VectorizedRoPE
+from triton.flagmega.ir.ops.ftt.add_norm_stats import AddNormStats
+from triton.flagmega.ir.ops.ftt.gather_reduce_add_norm_apply import (
     GatherReduceAddNormApply, )
-from triton.flagmega.ir.ops.ntt.gather_reduce_norm_apply import (
+from triton.flagmega.ir.ops.ftt.gather_reduce_norm_apply import (
     GatherReduceNormApply, )
-from triton.flagmega.ir.ops.ntt.matmul_norm_stats import MatMulNormStats
-from triton.flagmega.ir.ops.ntt.packed_matmul import PackedMatMul
-from triton.flagmega.ir.ops.ntt.packed_qkv_parallel_linear import PackedQKVParallelLinear
-from triton.flagmega.ir.ops.ntt.packed_qkv_parallel_linear_combine import (
+from triton.flagmega.ir.ops.ftt.matmul_norm_stats import MatMulNormStats
+from triton.flagmega.ir.ops.ftt.packed_matmul import PackedMatMul
+from triton.flagmega.ir.ops.ftt.packed_qkv_parallel_linear import PackedQKVParallelLinear
+from triton.flagmega.ir.ops.ftt.packed_qkv_parallel_linear_combine import (
     PackedQKVParallelLinearCombine, )
-from triton.flagmega.ir.ops.ntt.paged_attention_combine import PagedAttentionCombine
-from triton.flagmega.ir.ops.ntt.paged_attention_gated_combine import PagedAttentionGatedCombine
-from triton.flagmega.ir.ops.ntt.paged_attention_partial import PagedAttentionPartial
+from triton.flagmega.ir.ops.ftt.paged_attention_combine import PagedAttentionCombine
+from triton.flagmega.ir.ops.ftt.paged_attention_gated_combine import PagedAttentionGatedCombine
+from triton.flagmega.ir.ops.ftt.paged_attention_partial import PagedAttentionPartial
 from triton.flagmega.ir.ops.tensors.bitcast import Bitcast
 from triton.flagmega.ir.ops.tensors.cast import Cast
 from triton.flagmega.ir.ops.tensors.concat import Concat
@@ -1683,7 +1683,7 @@ class _nn:
         )
 
 
-class _ntt:
+class _ftt:
 
     @staticmethod
     @_op_pattern_function(DispatchedExpertsGateUp)
@@ -2504,7 +2504,7 @@ class F:
     distributed = _distributed
     math = _math
     nn = _nn
-    ntt = _ntt
+    ftt = _ftt
     tensors = _tensors
     tir = _tir
 

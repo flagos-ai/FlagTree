@@ -33,7 +33,7 @@ class _PackedGlu(fm.Module):
 
     def __init__(self, feature_axes):
         super().__init__(
-            dialect="ntt",
+            dialect="ftt",
             stage="frozen_constants",
             entry="main",
             # `auto_distribution` is needed for SM90 package planning.  No

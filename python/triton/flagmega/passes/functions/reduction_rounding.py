@@ -9,7 +9,7 @@ from triton.flagmega.ir import DType, DistributedType, Node, SBP, TensorType, Ve
 from triton.flagmega.ir.axis import normalize_axis
 from triton.flagmega.ir.distributed_inference import tensor_of
 from triton.flagmega.ir.distributed_type import local_tensor_type
-from triton.flagmega.ir.ops.ntt.vectorized_cast import cast_vector_axes
+from triton.flagmega.ir.ops.ftt.vectorized_cast import cast_vector_axes
 from triton.flagmega.ir.ops.tensors.bitcast import Bitcast
 from triton.flagmega.passes.functions.remove_unused import remove_unused_functions
 from triton.flagmega.rules.neutral._utility import make_node
@@ -45,7 +45,7 @@ def _widening_path(node, nodes):
     if node.op != "tensors.bitcast" or _scalar_kind(node.type) != DType.FLOAT32:
         return None
     cast = nodes[node.inputs[0]]
-    if cast.op != "ntt.vectorized_cast":
+    if cast.op != "ftt.vectorized_cast":
         return None
     source = nodes[cast.inputs[0]]
     original, widened = tensor_of(source.type), tensor_of(cast.type)

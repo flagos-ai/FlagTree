@@ -23,8 +23,8 @@ from triton.flagmega.passes.auto_distributed import (
     DistributedReshardRealizationContext,
     DistributedReshardSourceKind,
     DistributedReshardUsageKind,
-    NttDistributedReshardRealizationPolicy,
-    PyNttDistributedReshardRealizationPolicy,
+    FttDistributedReshardRealizationPolicy,
+    PyFttDistributedReshardRealizationPolicy,
 )
 
 # ``cbb``: axis 0 is a chip axis, axes 1 and 2 are block axes of one chip.
@@ -49,8 +49,8 @@ def _types():
 
 def _policies():
     return (
-        PyNttDistributedReshardRealizationPolicy(),
-        NttDistributedReshardRealizationPolicy(),
+        PyFttDistributedReshardRealizationPolicy(),
+        FttDistributedReshardRealizationPolicy(),
     )
 
 
@@ -118,7 +118,7 @@ def test_exclusive_selection_cannot_alias_missing_parameter_peer_shards():
     that chip's opaque parameter instance. This needs an unaddressable gather.
     """
 
-    policy = PyNttDistributedReshardRealizationPolicy()
+    policy = PyFttDistributedReshardRealizationPolicy()
     exclusive = fm.DistributedType(
         _TENSOR,
         (fm.SBP.broadcast(), fm.SBP.broadcast()),

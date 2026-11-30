@@ -8,7 +8,7 @@ from dataclasses import replace
 
 from triton.flagmega.ir import IRModule
 from triton.flagmega.passes.rewriter import DataflowPass
-from triton.flagmega.rules.ntt import (
+from triton.flagmega.rules.ftt import (
     fold_materialized_packed_qkv_parallel_linear_combine_rule,
     lower_packed_qkv_parallel_linear_combine_rule,
 )
@@ -20,7 +20,7 @@ def fold_materialized_packed_qkv_parallel_linear_combine(module: IRModule, ) -> 
     removed_points = {
         point.id
         for point in module.selection_points
-        if point.owner is not None and module.node_map[point.owner].op == "ntt.packed_qkv_parallel_linear_combine"
+        if point.owner is not None and module.node_map[point.owner].op == "ftt.packed_qkv_parallel_linear_combine"
     }
     # A redirect normally transfers selection-point ownership to its target.
     # Here the source point describes the combine relation while the target

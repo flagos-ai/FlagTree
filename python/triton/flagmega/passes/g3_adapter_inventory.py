@@ -9,7 +9,7 @@ from triton.flagmega.passes.constants import ConstantPhase, constant_phase, free
 from triton.flagmega.passes.functions.graph import function_nodes
 
 ADAPTERS = {
-    "Pack": ("tensors.pack", ), "Slice": ("tensors.slice", ), "Cast": ("tensors.cast", "ntt.vectorized_cast"), "Concat":
+    "Pack": ("tensors.pack", ), "Slice": ("tensors.slice", ), "Cast": ("tensors.cast", "ftt.vectorized_cast"), "Concat":
     ("tensors.concat", ), "Unpack": ("tensors.unpack", )
 }
 
@@ -75,7 +75,7 @@ def g3_adapter_inventory(module, *, checkpoint):
                    for row in rows)
          for name in ADAPTERS}, "scalar_casts": sum(row["op"] == "tensors.cast" and row["offline_recipe"] is None
                                                     for row in rows), "numeric_vector_casts":
-        sum(row["op"] == "ntt.vectorized_cast" and row["offline_recipe"] is None
+        sum(row["op"] == "ftt.vectorized_cast" and row["offline_recipe"] is None
             for row in rows), "adapters": rows, "supported_fusions": fused
     }
 

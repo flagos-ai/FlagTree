@@ -7,9 +7,9 @@ from triton.flagmega import ir as fm
 from triton.flagmega.passes.auto_distributed import AutoDistributedPass
 from triton.flagmega.passes.auto_distributed.materializer import DistributedMaterializer
 from triton.flagmega.passes.auto_distributed.search import solve_search_graph
-from triton.flagmega.rules.ntt.packing import NttPackingPolicy
+from triton.flagmega.rules.ftt.packing import FttPackingPolicy
 from triton.flagmega.targets import NvidiaSm90Target
-from triton.flagmega.ir.ops.ntt.packed_qkv_parallel_linear_combine import can_materialize_packed_qkv
+from triton.flagmega.ir.ops.ftt.packed_qkv_parallel_linear_combine import can_materialize_packed_qkv
 
 
 class RaggedQKVModule(fm.Module):
@@ -49,7 +49,7 @@ class RaggedQKVModule(fm.Module):
 @pytest.mark.parametrize("force_partial", [False, True])
 def test_cp_sat_preserves_coupled_direct_qkv_before_three_unpacks(tmp_path, force_partial):
     target = NvidiaSm90Target()
-    policy = NttPackingPolicy(vector_bytes=16, k_pack=2)
+    policy = FttPackingPolicy(vector_bytes=16, k_pack=2)
     packed = policy.apply(policy.propose(RaggedQKVModule().build(), target), target)
 
     if force_partial:

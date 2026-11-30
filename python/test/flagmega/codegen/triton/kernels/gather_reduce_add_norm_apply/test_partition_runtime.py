@@ -48,7 +48,7 @@ def _build_collective(values, partial_axes, use_mean, output_dtype):
             bias = self.input("bias", parameter_type)
             local = fm.F.distributed.force_boxing(source, source_distributed)
             partial = fm.F.nn.norm_stats(local, axis=1, use_mean=False)
-            output = fm.F.ntt.gather_reduce_add_norm_apply(
+            output = fm.F.ftt.gather_reduce_add_norm_apply(
                 partial,
                 fm.F.distributed.force_boxing(residual, value_distributed),
                 fm.F.distributed.force_boxing(scale, parameter_distributed),

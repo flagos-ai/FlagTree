@@ -14,7 +14,7 @@ from triton.flagmega.artifacts import pack_rdata, verify_rdata
 from triton.flagmega.importer import DirectoryCheckpoint
 from triton.flagmega.passes.constants import freeze_constant_islands
 from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import NttBufferizationPolicy
+from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 
 def fixture(tmp_path, rows=4, cols=6):
@@ -41,7 +41,7 @@ def fixture(tmp_path, rows=4, cols=6):
     output = b.call("distributed.sharded_view", (joined, ), ty, attrs={"new_type": ty}, id="output")
     b.function("main", (), (output, ))
     module = freeze_constant_islands(b.build(entry="main"))
-    module = NttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=4),
+    module = FttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=4),
                                             rdata_chip_sharding=True)).bufferize(module)
     return replace(module, stage="bufferized_tir"), checkpoint
 

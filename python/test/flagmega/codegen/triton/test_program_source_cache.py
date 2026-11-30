@@ -28,7 +28,7 @@ def compile_pair(first_variant):
             module = super().propose_tir(module)
             points = [
                 point for point in module.selection_points if point.kind == "tir" and point.owner in module.node_map
-                and module.node_map[point.owner].op == "ntt.packed_matmul"
+                and module.node_map[point.owner].op == "ftt.packed_matmul"
             ]
             assert len(points) == 2
             choices = [(points[0].id, first_variant), (points[1].id, "tir.dense_matmul.packed_k_major_mma")]

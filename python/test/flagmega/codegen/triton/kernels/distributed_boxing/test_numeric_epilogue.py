@@ -85,7 +85,7 @@ def graph(
 def test_numeric_copy_epilogue_eliminates_standalone_conversion(mode, tmp_path):
     source = graph(mode)
     result = fm.verify_module(DataflowPass("Fuse", fusion_rules()).run(source))
-    assert not any(n.op in {"tensors.cast", "ntt.vectorized_cast"} for n in result.nodes)
+    assert not any(n.op in {"tensors.cast", "ftt.vectorized_cast"} for n in result.nodes)
     assert result.node_map["result"].type == source.node_map["result"].type
     copies = [n for n in result.nodes if n.op == "distributed.force_boxing"]
     assert len(copies) == 1
@@ -175,7 +175,7 @@ def test_device_copy_conversion_preserves_inputs_guards_and_rounding(mode, tmp_p
             c.target = Target().with_placement(mesh)
             c.target.fused = fused
             m = c.compile(source).module
-            assert (not any(k.dispatch.semantic_op in {"tensors.cast", "ntt.vectorized_cast"}
+            assert (not any(k.dispatch.semantic_op in {"tensors.cast", "ftt.vectorized_cast"}
                             for k in m.kernel_definitions)) == fused
             r = load(write_artifact(m, tmp_path / str(fused), target="nvidia-sm90", emit_executable=True),
                      device="cuda:0")

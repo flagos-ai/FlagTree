@@ -20,9 +20,9 @@ def residual_graph(axes=(1, )):
         def forward(self):
             x = self.input("x", fm.tensor_type(fm.vector_type("float32", (2, 2)), (1, 4)), id="x")
             y = self.input("y", fm.tensor_type(fm.vector_type("float32", (4, )), (1, 4)), id="y")
-            narrow = fm.F.ntt.vectorized_cast(x, fm.vector_type("bfloat16", (4, )), axes, rounding_contract="preserve",
+            narrow = fm.F.ftt.vectorized_cast(x, fm.vector_type("bfloat16", (4, )), axes, rounding_contract="preserve",
                                               name="rounded")
-            wide = fm.F.ntt.vectorized_cast(narrow, fm.vector_type("float32", (4, )), axes,
+            wide = fm.F.ftt.vectorized_cast(narrow, fm.vector_type("float32", (4, )), axes,
                                             rounding_contract="preserve", name="widened")
             result = fm.F.math.vectorized_binary(wide, y, binary_op="add", name="sum")
             self.function("main", (x, y), (result, x))
@@ -42,7 +42,7 @@ def direct_embedding_graph(shared=None):
             embedded = fm.F.nn.embedding(ids, weight, padding_idx=0, name="embedded")
             positions = fm.F.nn.rotary_embedding(embedded, state, head_dim=16, theta=10000., name="positions")
             cosine = fm.F.tensors.get_item(positions, index=0)
-            wide = fm.F.ntt.vectorized_cast(embedded, fm.vector_type("float32", (4, )), (1, ), name="wide")
+            wide = fm.F.ftt.vectorized_cast(embedded, fm.vector_type("float32", (4, )), (1, ), name="wide")
             outputs = [wide, cosine]
             if shared == "public":
                 outputs.append(embedded)
@@ -56,9 +56,9 @@ def direct_embedding_graph(shared=None):
 def test_residual_rounding_absorbed_at_original_packing_fixed_point(tmp_path):
     source = residual_graph()
     result = post_function_boundary_pack_propagation(source, NvidiaSm90Target())
-    assert not any(n.op in {"tensors.cast", "ntt.vectorized_cast"} for n in result.nodes)
+    assert not any(n.op in {"tensors.cast", "ftt.vectorized_cast"} for n in result.nodes)
     fused = next(n for n in result.nodes if n.id == "sum")
-    casts = [n for n in fused.attrs["pre_ops"]["lhs"].nodes if n.op == "ntt.vectorized_cast"]
+    casts = [n for n in fused.attrs["pre_ops"]["lhs"].nodes if n.op == "ftt.vectorized_cast"]
     assert [n.attrs["new_type"]["elem_type"] for n in casts] == ["bfloat16", "float32"]
     assert all(n.attrs["rounding_contract"] == "preserve" for n in casts)
     evaluator = TorchEvaluator(DictWeightResolver({}))
@@ -75,7 +75,7 @@ def test_residual_rounding_absorbed_at_original_packing_fixed_point(tmp_path):
 def test_direct_embedding_shape_reference_absorbs_only_boundary(tmp_path):
     source, config = direct_embedding_graph()
     result = post_function_boundary_pack_propagation(source, NvidiaSm90Target())
-    assert not any(n.op in {"tensors.cast", "ntt.vectorized_cast"} for n in result.nodes)
+    assert not any(n.op in {"tensors.cast", "ftt.vectorized_cast"} for n in result.nodes)
     assert len([n for n in result.nodes if n.op == "nn.embedding"]) == 1
     old_positions = source.node_map["positions"]
     new_positions = result.node_map["positions"]
@@ -98,7 +98,7 @@ def test_direct_embedding_shape_reference_absorbs_only_boundary(tmp_path):
 def test_direct_producer_shared_data_and_public_value_rejected(shared):
     source, _ = direct_embedding_graph(shared)
     result = post_function_boundary_pack_propagation(source, NvidiaSm90Target())
-    assert any(n.op in {"tensors.cast", "ntt.vectorized_cast"} for n in result.nodes)
+    assert any(n.op in {"tensors.cast", "ftt.vectorized_cast"} for n in result.nodes)
     assert result.node_map["embedded"].type == source.node_map["embedded"].type
 
 
@@ -109,7 +109,7 @@ def test_large_model_path_uses_the_same_supported_absorption():
         for i in range(20_001))
     large = replace(source, nodes=(*source.nodes, *padding))
     result = post_function_boundary_pack_propagation(large, NvidiaSm90Target())
-    assert not any(n.op in {"tensors.cast", "ntt.vectorized_cast"} for n in result.nodes)
+    assert not any(n.op in {"tensors.cast", "ftt.vectorized_cast"} for n in result.nodes)
     body = result.node_map["sum"].attrs["pre_ops"]["lhs"]
     assert [n.attrs["new_type"]["elem_type"] for n in body.nodes[1:]] == ["bfloat16", "float32"]
 

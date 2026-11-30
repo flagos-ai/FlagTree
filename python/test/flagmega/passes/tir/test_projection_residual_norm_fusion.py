@@ -67,7 +67,7 @@ def test_packed_dense_projection_is_a_direct_residual_norm_producer():
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="distributed", entry="main")
+            super().__init__(dialect="ftt", stage="distributed", entry="main")
 
         def forward(self):
             lhs = self.input("lhs", fm.tensor_type("bfloat16", (1, 512)), id="lhs")
@@ -96,9 +96,9 @@ def test_decomposed_attention_keeps_projection_epilogue_and_statistics_explicit(
     points = {point.id: point for point in module.selection_points}
 
     paged_attention_id = "tir.decode_layer_paged_attention"
-    assert module.selection_map[paged_attention_id].candidate_id == ("semantic.ntt.paged_attention_combine")
+    assert module.selection_map[paged_attention_id].candidate_id == ("semantic.ftt.paged_attention_combine")
     paged_attention = points[paged_attention_id]
-    assert tuple(value.id for value in paged_attention.candidates) == ("semantic.ntt.paged_attention_combine", )
+    assert tuple(value.id for value in paged_attention.candidates) == ("semantic.ftt.paged_attention_combine", )
     assert not paged_attention.candidates[0].parameters
     assert not paged_attention.candidates[0].facts
 
@@ -106,7 +106,7 @@ def test_decomposed_attention_keeps_projection_epilogue_and_statistics_explicit(
     # neither attention nor the statistics collective is hidden in that op.
     projections = [
         point for point in points.values()
-        if point.id.startswith("tir.") and module.node_map[point.owner].op == "ntt.matmul_norm_stats"
+        if point.id.startswith("tir.") and module.node_map[point.owner].op == "ftt.matmul_norm_stats"
     ]
     expected = {
         "decode_layer_attention_output.vectorized.compute": "decode_layer_post_attention_norm.vectorized.compute",
@@ -132,7 +132,7 @@ def test_decomposed_attention_keeps_projection_epilogue_and_statistics_explicit(
             for policy in value.axis_policies if isinstance(policy, fm.SBPSplit) for axis in policy.hierarchy_axes
         }
         assert set(stats.partial.axes) == output_axes
-    assert any(node.op == "ntt.gather_reduce_norm_apply" for node in module.nodes)
+    assert any(node.op == "ftt.gather_reduce_norm_apply" for node in module.nodes)
     assert "tir.next_token" in points
 
 

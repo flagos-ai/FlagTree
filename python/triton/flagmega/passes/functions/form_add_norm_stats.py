@@ -9,8 +9,8 @@ from dataclasses import dataclass, replace
 from triton.flagmega.ir import IRModule, Node, PURE, verify_module
 from triton.flagmega.ir.distributed_inference import tensor_of
 from triton.flagmega.ir.ops.nn._norm import normalize_axis
-from triton.flagmega.ir.ops.ntt.add_norm_stats import AddNormStats
-from triton.flagmega.ir.ops.ntt._matmul_promotion import is_projection_promotion
+from triton.flagmega.ir.ops.ftt.add_norm_stats import AddNormStats
+from triton.flagmega.ir.ops.ftt._matmul_promotion import is_projection_promotion
 from triton.flagmega.ir.ops.tensors.pack import Pack
 from triton.flagmega.passes.tir.projection_residual_norm import (
     find_projection_residual_norm_matches, )
@@ -20,7 +20,7 @@ _PARTIAL_CAPABLE_PRODUCERS = frozenset({
     "math.packed_dense_matmul",
     "math.block_scaled_matmul",
     "math.packed_block_scaled_matmul",
-    "ntt.packed_matmul",
+    "ftt.packed_matmul",
 })
 
 
@@ -146,7 +146,7 @@ def form_add_norm_stats(module: IRModule) -> IRModule:
             nodes.append(
                 Node(
                     plan.combine_id,
-                    "ntt.add_norm_stats",
+                    "ftt.add_norm_stats",
                     (plan.producer.id, plan.addend.id),
                     combine_type,
                     PURE,

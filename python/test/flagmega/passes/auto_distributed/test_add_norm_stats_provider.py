@@ -13,13 +13,13 @@ from triton.flagmega.passes.auto_distributed import (
 class _Module(fm.Module):
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="stats_threaded", entry="main")
+        super().__init__(dialect="ftt", stage="stats_threaded", entry="main")
 
     def forward(self):
         value_type = fm.tensor_type("bfloat16", (15, 15))
         partial = self.input("partial", value_type, id="partial")
         residual = self.input("residual", value_type, id="residual")
-        combine = fm.F.ntt.add_norm_stats(
+        combine = fm.F.ftt.add_norm_stats(
             partial,
             residual,
             axis=-1,
@@ -38,11 +38,11 @@ def test_prefill_owner_changes_require_an_explicit_materialized_input():
             value_type = fm.tensor_type(fm.vector_type("bfloat16", (8, )), (32, 256))
             projection = self.input("projection", value_type)
             residual = self.input("residual", value_type)
-            result = fm.F.ntt.add_norm_stats(projection, residual, axis=-1, use_mean=False)
+            result = fm.F.ftt.add_norm_stats(projection, residual, axis=-1, use_mean=False)
             self.function("main", (projection, residual), (result, ))
 
-    module = Prefill(dialect="ntt", stage="stats_threaded", entry="main").build()
-    node = next(n for n in module.nodes if n.op == "ntt.add_norm_stats")
+    module = Prefill(dialect="ftt", stage="stats_threaded", entry="main").build()
+    node = next(n for n in module.nodes if n.op == "ftt.add_norm_stats")
     tensor = module.node_map[node.inputs[0]].type
     placement = fm.Placement((8, 16), "yx", "bb")
     partial = fm.DistributedType(tensor, (fm.SBP.broadcast(), fm.SBP.split_block_cyclic((1, ), 1)), placement,
@@ -63,11 +63,11 @@ def test_materialized_function_parameter_in_first_operand_has_legal_views(dtype)
         def forward(self):
             a = self.input('a', fm.tensor_type(dtype, (15, 15)))
             b = self.input('b', a.type)
-            c = fm.F.ntt.add_norm_stats(a, b, axis=-1, use_mean=False)
+            c = fm.F.ftt.add_norm_stats(a, b, axis=-1, use_mean=False)
             self.function('main', (a, b), (c, ))
 
-    module = Graph(dialect='ntt', stage='stats_threaded', entry='main').build()
-    node = next(n for n in module.nodes if n.op == 'ntt.add_norm_stats')
+    module = Graph(dialect='ftt', stage='stats_threaded', entry='main').build()
+    node = next(n for n in module.nodes if n.op == 'ftt.add_norm_stats')
     value = module.node_map[node.inputs[0]].type
     placement = fm.Placement((3, 5), 'ab', 'bb')
     broadcast = fm.DistributedType(value, (fm.SBP.broadcast(), fm.SBP.broadcast()), placement)
@@ -219,13 +219,13 @@ def test_provider_uses_hierarchical_target_cost_for_materialized_value_layouts()
     class _VectorModule(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="stats_threaded", entry="main")
+            super().__init__(dialect="ftt", stage="stats_threaded", entry="main")
 
         def forward(self):
             value_type = fm.tensor_type(fm.vector_type("bfloat16", (8, )), (1, 256))
             partial = self.input("partial", value_type, id="partial")
             residual = self.input("residual", value_type, id="residual")
-            combine = fm.F.ntt.add_norm_stats(
+            combine = fm.F.ftt.add_norm_stats(
                 partial,
                 residual,
                 axis=-1,

@@ -8,7 +8,7 @@ from triton.flagmega.passes.auto_distributed.providers import (
     GdnRecurrentCandidateProvider,
     MatMulCandidateProvider,
 )
-from triton.flagmega.targets.pyntt_split import PyNttDistributedSplitCandidateProvider
+from triton.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
 
 from .helpers import packed_matmul_module
 
@@ -203,7 +203,7 @@ def test_packed_dense_block_cyclic_unit_comes_from_injected_target_policy():
         output,
         placement,
         tuple((module.node_map[input_id].type, ) for input_id in output.inputs),
-        PyNttDistributedSplitCandidateProvider(block_bytes=128),
+        PyFttDistributedSplitCandidateProvider(block_bytes=128),
     )
 
     candidate = next(candidate for candidate in MatMulCandidateProvider().get_candidates(context)

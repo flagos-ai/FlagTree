@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.ntt.matmul_norm_stats import MatMulNormStats
+from triton.flagmega.ir.ops.ftt.matmul_norm_stats import MatMulNormStats
 from triton.flagmega.passes.tir import materialize_kernel_prim_functions
 
 

@@ -59,7 +59,7 @@ def test_native_vector_reshard_can_feed_scalar_reshape_without_losing_shared_vec
                 })
             self.function("main", (source, ), (logical, bridge))
 
-    original = Graph(dialect="ntt", stage="add_norm_stats_lowered", entry="main").build()
+    original = Graph(dialect="ftt", stage="add_norm_stats_lowered", entry="main").build()
     fm.verify_module(original)
     lowered = lower_vectorization_contracts(original)
     fm.verify_module(lowered)
@@ -112,7 +112,7 @@ def test_scalar_bitcast_retains_native_reshape_through_distributed_view():
                                                     if k != 'vectorization_internal'})
             self.function('main', (source, ), (scalar, ))
 
-    module = Graph(dialect='ntt', stage='add_norm_stats_lowered', entry='main').build()
+    module = Graph(dialect='ftt', stage='add_norm_stats_lowered', entry='main').build()
     lowered = lower_vectorization_contracts(module)
     fm.verify_module(lowered)
     assert lowered.node_map['physical.reshape'].op == 'tensors.reshape'

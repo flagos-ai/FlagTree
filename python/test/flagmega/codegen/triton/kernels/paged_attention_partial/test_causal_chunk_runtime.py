@@ -28,10 +28,10 @@ def chunk_attention(config, tokens, layout, token_split, local_input, *, query_h
             query = fm.F.distributed.force_boxing(value, distributed) if local_input else value
             state = self.input("state", config.ref_type)
             layer = fm.F.builtin.scalar_const(fm.tensor_type("int32", ()), 1)
-            partial = fm.F.ntt.paged_attention_partial(query, state, layer, scale=config.head_dim**-.5, layout=layout,
+            partial = fm.F.ftt.paged_attention_partial(query, state, layer, scale=config.head_dim**-.5, layout=layout,
                                                        hidden_size=query_heads * config.head_dim,
                                                        split_hierarchy_axis=0, split_count=2)
-            output = fm.F.ntt.paged_attention_combine(*(fm.F.tensors.get_item(partial, index) for index in range(3)),
+            output = fm.F.ftt.paged_attention_combine(*(fm.F.tensors.get_item(partial, index) for index in range(3)),
                                                       layout=layout, hidden_size=query_heads * config.head_dim,
                                                       output_data_type=tensor.dtype, output_type=query.type,
                                                       split_hierarchy_axis=0, split_count=2)

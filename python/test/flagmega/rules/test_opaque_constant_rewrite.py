@@ -22,7 +22,7 @@ def frozen_module():
             output = fm.F.math.add(x, constant, name="output")
             self.function("main", (x, ), (output, ))
 
-    return FreezeConstantIslandsPass().run(Graph(dialect="ntt", stage="canonical_constants", entry="main").build())
+    return FreezeConstantIslandsPass().run(Graph(dialect="ftt", stage="canonical_constants", entry="main").build())
 
 
 def test_post_freeze_rules_treat_recipes_as_opaque_leaves():

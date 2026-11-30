@@ -40,7 +40,7 @@ def slice_graph(*, shape=(3, 16), starts=(1, ), ends=(2, ), axes=(0, ), vector=F
             output = view if exported else add(view, "output")
             self.function("main", (x, ), (output, ))
 
-    module = Graph(dialect="ntt", stage="frozen_constants", entry="main",
+    module = Graph(dialect="ftt", stage="frozen_constants", entry="main",
                    metadata={"auto_distribution": {"placement": mesh.to_data()}} if distributed else {}).build()
     if chip:
         module = replace(
@@ -144,7 +144,7 @@ def test_subspan_argument_keeps_the_caller_base_offset(tmp_path):
             call = fm.F.builtin.call(view, callee="worker", result_type=output.type, name="call")
             self.function("main", (x, ), (call, ))
 
-    result = Compiler().compile(Graph(dialect="ntt", stage="frozen_constants", entry="main").build()).module
+    result = Compiler().compile(Graph(dialect="ftt", stage="frozen_constants", entry="main").build()).module
     plan = fm.verify_buffer_plan(result)
     assert result.node_map["view"].op == "tir.buffer_subspan"
     assert plan.buffer_map["view"].byte_offset == 64

@@ -10,8 +10,8 @@ from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
 from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
 from triton.flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsCombine
 from triton.flagmega.passes.auto_distributed import DistributedCandidateContext, DistributedCandidateProviderRegistry
-from triton.flagmega.passes.auto_distributed.policy import NttDistributionPolicy
-from triton.flagmega.targets.pyntt_split import PyNttDistributedSplitCandidateProvider
+from triton.flagmega.passes.auto_distributed.policy import FttDistributionPolicy
+from triton.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
 from python.test.flagmega.sparse_experts.helpers import build_module, operand_types
 
 
@@ -25,12 +25,12 @@ def context_for(definition, *, rounded=False, vector=False, mesh=(2, 2)):
     node = module.node_map["experts"]
     return DistributedCandidateContext(module, node, fm.Placement(mesh, "xyz"[:len(mesh)], "b" * len(mesh)),
                                        tuple((module.node_map[name].type, ) for name in node.inputs),
-                                       PyNttDistributedSplitCandidateProvider(128))
+                                       PyFttDistributedSplitCandidateProvider(128))
 
 
 def candidates_for(context):
     registry = DistributedCandidateProviderRegistry()
-    NttDistributionPolicy((context.placement, ),
+    FttDistributionPolicy((context.placement, ),
                           context.split_candidate_provider).register_candidate_providers(registry)
     return registry.try_get(context.source_call.op).get_candidates(context)
 
@@ -103,5 +103,5 @@ def test_combine_retains_nondefault_policy_of_partial_projection():
                                        (fm.SBP.broadcast(), fm.SBP.broadcast(), fm.SBP.split_block_cyclic(
                                            (0, ), 3)), mesh, fm.SBP.partial((1, ))), )
     context = DistributedCandidateContext(module, node, mesh, tuple(available),
-                                          PyNttDistributedSplitCandidateProvider(128))
+                                          PyFttDistributedSplitCandidateProvider(128))
     assert any(candidate.input_types[0] == available[0][0] for candidate in candidates_for(context))

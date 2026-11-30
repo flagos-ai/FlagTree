@@ -15,7 +15,7 @@ from dataclasses import replace
 import pytest
 
 from triton.flagmega import ir as fm
-from triton.flagmega.ir.ops.ntt.matmul_norm_stats import MatMulNormStats
+from triton.flagmega.ir.ops.ftt.matmul_norm_stats import MatMulNormStats
 from triton.flagmega.passes.tir import materialize_kernel_prim_functions
 from triton.flagmega.passes.tir.bufferize.alignment import (
     transfer_source_alignment_requirements, )

@@ -8,13 +8,13 @@ from triton.flagmega.passes.auto_distributed import (
     DistributedReshardRealizationContext,
     DistributedReshardSourceKind,
     DistributedReshardUsageKind,
-    NttDistributedReshardRealizationPolicy,
-    PyNttDistributedReshardRealizationPolicy,
+    FttDistributedReshardRealizationPolicy,
+    PyFttDistributedReshardRealizationPolicy,
 )
 
 
-def test_pyntt_policy_distinguishes_alias_copy_and_unsupported():
-    policy = PyNttDistributedReshardRealizationPolicy()
+def test_pyftt_policy_distinguishes_alias_copy_and_unsupported():
+    policy = PyFttDistributedReshardRealizationPolicy()
     tensor = fm.tensor_type("bfloat16", [1, 128])
     other = fm.tensor_type("bfloat16", [1, 64])
     placement = fm.Placement((8, ), "b", "b")
@@ -74,7 +74,7 @@ def test_pyntt_policy_distinguishes_alias_copy_and_unsupported():
         )) == DistributedReshardRealization.UNSUPPORTED
 
 
-def test_ntt_base_policy_only_aliases_constants_with_unified_storage():
+def test_ftt_base_policy_only_aliases_constants_with_unified_storage():
     tensor = fm.tensor_type("bfloat16", [4, 128])
     placement = fm.Placement((8, ), "b", "b")
     split = fm.DistributedType(
@@ -89,23 +89,23 @@ def test_ntt_base_policy_only_aliases_constants_with_unified_storage():
         DistributedReshardUsageKind.INTERNAL,
     )
 
-    assert (NttDistributedReshardRealizationPolicy().classify(context) == DistributedReshardRealization.BOXING)
-    assert (NttDistributedReshardRealizationPolicy(
+    assert (FttDistributedReshardRealizationPolicy().classify(context) == DistributedReshardRealization.BOXING)
+    assert (FttDistributedReshardRealizationPolicy(
         unified_shared_storage=True).classify(context) == DistributedReshardRealization.SHARDED_VIEW)
 
 
-def test_pyntt_complete_canonical_parameter_is_a_proven_local_read_view():
+def test_pyftt_complete_canonical_parameter_is_a_proven_local_read_view():
     tensor = fm.tensor_type('float32', (4096, ))
     for placement in (fm.Placement((1, 1), 'yx', 'bb'), fm.Placement((4, 16), 'yx', 'bb')):
         target = fm.DistributedType(tensor, (fm.SBP.split_contiguous((0, 1), 1), ), placement)
         context = DistributedReshardRealizationContext(tensor, target, DistributedReshardSourceKind.FUNCTION_PARAMETER,
                                                        DistributedReshardUsageKind.INTERNAL)
-        assert PyNttDistributedReshardRealizationPolicy().classify(
+        assert PyFttDistributedReshardRealizationPolicy().classify(
             context) == DistributedReshardRealization.SHARDED_VIEW
-        assert NttDistributedReshardRealizationPolicy().classify(context) == DistributedReshardRealization.BOXING
+        assert FttDistributedReshardRealizationPolicy().classify(context) == DistributedReshardRealization.BOXING
 
 
-def test_pyntt_canonical_chip_view_can_reassign_physical_block_axes():
+def test_pyftt_canonical_chip_view_can_reassign_physical_block_axes():
     tensor = fm.tensor_type("bfloat16", [128, 128])
     placement = fm.Placement((8, 16), "yx", "bb")
     source = fm.DistributedType(
@@ -122,7 +122,7 @@ def test_pyntt_canonical_chip_view_can_reassign_physical_block_axes():
         placement,
     )
 
-    result = PyNttDistributedReshardRealizationPolicy().classify(
+    result = PyFttDistributedReshardRealizationPolicy().classify(
         DistributedReshardRealizationContext(
             source,
             target,
@@ -133,7 +133,7 @@ def test_pyntt_canonical_chip_view_can_reassign_physical_block_axes():
     assert result == DistributedReshardRealization.SHARDED_VIEW
 
 
-def test_pyntt_canonical_chip_view_preserves_non_block_axis_owner():
+def test_pyftt_canonical_chip_view_preserves_non_block_axis_owner():
     tensor = fm.tensor_type("bfloat16", [128, 128])
     placement = fm.Placement((8, 16), "dc", "bd")
     source = fm.DistributedType(
@@ -150,7 +150,7 @@ def test_pyntt_canonical_chip_view_preserves_non_block_axis_owner():
         placement,
     )
 
-    result = PyNttDistributedReshardRealizationPolicy().classify(
+    result = PyFttDistributedReshardRealizationPolicy().classify(
         DistributedReshardRealizationContext(
             source,
             target,
@@ -161,7 +161,7 @@ def test_pyntt_canonical_chip_view_preserves_non_block_axis_owner():
     assert result == DistributedReshardRealization.BOXING
 
 
-def test_pyntt_does_not_promote_function_parameter_to_canonical_chip_storage():
+def test_pyftt_does_not_promote_function_parameter_to_canonical_chip_storage():
     tensor = fm.tensor_type("bfloat16", [128, 128])
     placement = fm.Placement((8, 16), "yx", "bb")
     source = fm.DistributedType(
@@ -178,7 +178,7 @@ def test_pyntt_does_not_promote_function_parameter_to_canonical_chip_storage():
         placement,
     )
 
-    result = PyNttDistributedReshardRealizationPolicy().classify(
+    result = PyFttDistributedReshardRealizationPolicy().classify(
         DistributedReshardRealizationContext(
             source,
             target,
@@ -189,8 +189,8 @@ def test_pyntt_does_not_promote_function_parameter_to_canonical_chip_storage():
     assert result == DistributedReshardRealization.BOXING
 
 
-def test_legacy_policy_name_remains_a_pyntt_compatibility_alias():
+def test_legacy_policy_name_remains_a_pyftt_compatibility_alias():
     assert isinstance(
         CanonicalStorageReshardRealizationPolicy(),
-        PyNttDistributedReshardRealizationPolicy,
+        PyFttDistributedReshardRealizationPolicy,
     )

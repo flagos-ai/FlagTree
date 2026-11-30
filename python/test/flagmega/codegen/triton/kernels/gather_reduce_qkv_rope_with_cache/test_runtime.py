@@ -70,7 +70,7 @@ def test_compact_partial_qkv_query_cache_and_publication(tmp_path, head_dim, rot
                                           heads_tuple=heads_tuple, partial_dtype=partial_dtype)
     compiled = Compiler().compile(source).module
     assert len([
-        k for k in compiled.kernel_definitions if k.dispatch.semantic_op == "ntt.gather_reduce_qkv_rope_with_cache"
+        k for k in compiled.kernel_definitions if k.dispatch.semantic_op == "ftt.gather_reduce_qkv_rope_with_cache"
     ]) == 1
     assert not [
         k for k in compiled.kernel_definitions if k.dispatch.semantic_op in {"nn.norm_stats", "distributed.boxing"}

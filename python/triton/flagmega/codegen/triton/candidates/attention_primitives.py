@@ -25,7 +25,7 @@ class AttentionPrimitiveSemanticTIRCandidateProvider:
         "nn.update_paged_attention_kv_cache_pair",
         "nn.dsa_indexer",
         "nn.dsa_paged_attention",
-        "ntt.vectorized_rope",
+        "ftt.vectorized_rope",
     })
 
     def propose(

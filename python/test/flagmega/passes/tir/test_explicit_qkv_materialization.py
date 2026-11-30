@@ -49,7 +49,7 @@ def _graph(*, extra_q_user=False, reduce_op=fm.ReduceOp.SUM, rotary_dim=None):
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="frozen_constants", entry="main")
+            super().__init__(dialect="ftt", stage="frozen_constants", entry="main")
 
         def forward(self):
             source = self.input("partial_qkv", partial_qkv, id="partial_qkv")

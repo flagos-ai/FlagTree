@@ -17,7 +17,7 @@ from triton.flagmega.passes.tir.bufferize.alias_analysis import (
     PhysicalView,
 )
 from triton.flagmega.passes.tir.bufferize.synchronization import plan_memory_synchronization
-from triton.flagmega.passes.tir.bufferize.policy import NttBufferizationPolicy
+from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 from triton.flagmega.passes.tir.bufferize.first_fit_allocator import FirstFitBufferAllocator
 from triton.flagmega.passes.tir.bufferize.allocation import AllocationResult, BufferAllocator, BufferLifetime
 
@@ -31,7 +31,7 @@ __all__ = [
     "AliasAnalysis",
     "AliasKind",
     "PhysicalView",
-    "NttBufferizationPolicy",
+    "FttBufferizationPolicy",
     "SATAllocationResult",
     "SATBufferAllocator",
     "plan_buffers",

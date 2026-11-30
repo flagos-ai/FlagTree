@@ -17,7 +17,7 @@ promotion, otherwise the module type-checks and only fails in codegen when
 
 from triton.flagmega import ir as fm
 from triton.flagmega.passes.auto_distributed import (
-    PyNttDistributedReshardRealizationPolicy, )
+    PyFttDistributedReshardRealizationPolicy, )
 from triton.flagmega.passes.functions import (
     propagate_post_auto_distributed_function_boundary_layouts, )
 
@@ -40,7 +40,7 @@ def _module(demanded):
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="distributed", entry="main")
+            super().__init__(dialect="ftt", stage="distributed", entry="main")
 
         def forward(self):
             hidden = self.input("hidden", _BROADCAST, id="hidden")
@@ -68,7 +68,7 @@ def _restores(module):
 
 def test_a_chip_crossing_restore_blocks_the_promotion():
     rewritten = propagate_post_auto_distributed_function_boundary_layouts(_module(_CHIP_SPLIT),
-                                                                          PyNttDistributedReshardRealizationPolicy())
+                                                                          PyFttDistributedReshardRealizationPolicy())
     parameter = rewritten.node_map[rewritten.function_map["layer"].parameters[0]]
     assert parameter.type == _BROADCAST
     # No restore exists, because nothing was promoted away from the logical type.
@@ -83,7 +83,7 @@ def test_a_block_only_restore_still_promotes():
     """
 
     rewritten = propagate_post_auto_distributed_function_boundary_layouts(_module(_BLOCK_SPLIT),
-                                                                          PyNttDistributedReshardRealizationPolicy())
+                                                                          PyFttDistributedReshardRealizationPolicy())
     parameter = rewritten.node_map[rewritten.function_map["layer"].parameters[0]]
     assert parameter.type == _BLOCK_SPLIT
     restore, = _restores(rewritten)
@@ -103,7 +103,7 @@ def test_no_surviving_restore_reads_a_peer_chip_instance():
 
     for demanded in (_CHIP_SPLIT, _BLOCK_SPLIT):
         rewritten = propagate_post_auto_distributed_function_boundary_layouts(
-            _module(demanded), PyNttDistributedReshardRealizationPolicy())
+            _module(demanded), PyFttDistributedReshardRealizationPolicy())
         for restore in _restores(rewritten):
             if restore.op != "distributed.boxing":
                 continue

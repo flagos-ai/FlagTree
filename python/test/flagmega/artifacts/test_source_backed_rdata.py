@@ -15,7 +15,7 @@ from triton.flagmega.errors import ArtifactError
 from triton.flagmega.importer import DirectoryCheckpoint
 from triton.flagmega.passes.constants import freeze_constant_islands
 from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import NttBufferizationPolicy
+from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 
 def _fixture(tmp_path, *, axis=0, cyclic=False, reshape=False):
@@ -50,7 +50,7 @@ def _fixture(tmp_path, *, axis=0, cyclic=False, reshape=False):
                           id="output")
     builder.function("main", (), (output, ))
     module = freeze_constant_islands(builder.build(entry="main"))
-    module = NttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=4),
+    module = FttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=4),
                                             rdata_chip_sharding=True)).bufferize(module)
     return replace(module, stage="bufferized_tir"), checkpoint, np.concatenate(tuple(values.values()),
                                                                                axis=axis).reshape(shape)
@@ -229,7 +229,7 @@ def test_permuted_vector_packing_transfers_without_cpu_reordering(tmp_path, devi
             self.function("main", (), (output, ))
 
     module = freeze_constant_islands(Graph(dialect="tir", stage="selected_tir", entry="main").build())
-    module = NttBufferizationPolicy(BufferizationOptions.generic(alignment=4)).bufferize(module)
+    module = FttBufferizationPolicy(BufferizationOptions.generic(alignment=4)).bufferize(module)
     module = replace(module, stage="bufferized_tir", dialect="tir")
     expected = pack_physical(torch.from_numpy(value), 2, lanes, axes).permute(1, 0, 2, 3).contiguous()
     expected = pack_physical(expected, 2, (2, ), (0, ), lanes)

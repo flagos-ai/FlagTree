@@ -5,14 +5,14 @@ from dataclasses import replace
 from math import copysign
 
 from triton.flagmega.ir.distributed_inference import tensor_of
-from triton.flagmega.ir.ops.ntt.rms_packed_dense_matmul_glu import composition_nodes
+from triton.flagmega.ir.ops.ftt.rms_packed_dense_matmul_glu import composition_nodes
 from triton.flagmega.passes.tir.norm_consumer import _constant_splat_value
 from .core import TritonCandidateProposal
 from .dense_matmul_glu import dense_glu_implementation_applicable
 
 
 class PartialRmsPackedDenseMatmulGluCandidateProvider:
-    op_names = frozenset({'ntt.partial_rms_packed_dense_matmul_glu'})
+    op_names = frozenset({'ftt.partial_rms_packed_dense_matmul_glu'})
 
     def propose(self, node, context):
         inputs = tuple(context.module.node_map[key] for key in node.inputs)

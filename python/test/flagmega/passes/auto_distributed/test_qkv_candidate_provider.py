@@ -7,7 +7,7 @@ from triton.flagmega import ir as fm
 from triton.flagmega.passes.auto_distributed import DistributedCandidateContext
 from triton.flagmega.passes.auto_distributed.providers import (
     PackedQKVParallelLinearCandidateProvider, )
-from triton.flagmega.targets.pyntt_split import PyNttDistributedSplitCandidateProvider
+from triton.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
 
 
 def _compute_cost_model():
@@ -42,7 +42,7 @@ class PackedQKVModule(fm.Module):
             fm.tensor_type(fm.VectorType(fm.DType.BFLOAT16, (8, 2, 8)), (128, 128)),
         )
         none = fm.F.builtin.none(name="none")
-        qkv = fm.F.ntt.packed_qkv_parallel_linear(
+        qkv = fm.F.ftt.packed_qkv_parallel_linear(
             value,
             q_weight,
             k_weight,
@@ -73,7 +73,7 @@ def test_packed_qkv_provider_couples_output_and_reduction_mesh_axes():
         node,
         placement,
         tuple((module.node_map[input_id].type, ) for input_id in node.inputs),
-        PyNttDistributedSplitCandidateProvider(block_bytes=128),
+        PyFttDistributedSplitCandidateProvider(block_bytes=128),
     )
     candidates = PackedQKVParallelLinearCandidateProvider().get_candidates(context)
 
@@ -100,7 +100,7 @@ def test_ordered_qkv_retains_output_sharding_without_reassociating_k():
     node = module.node_map["qkv"]
     context = DistributedCandidateContext(module, node, fm.Placement((8, 16), "yx", "bb"),
                                           tuple((module.node_map[n].type, ) for n in node.inputs),
-                                          PyNttDistributedSplitCandidateProvider(block_bytes=128))
+                                          PyFttDistributedSplitCandidateProvider(block_bytes=128))
     candidates = PackedQKVParallelLinearCandidateProvider().get_candidates(context)
     assert any(c.reason == "packed-qkv-output-sbp" for c in candidates)
     assert all(c.input_types[0].axis_policies[1] == fm.SBP.broadcast() for c in candidates)
@@ -116,7 +116,7 @@ def test_packed_qkv_provider_couples_heterogeneous_block_cyclic_outputs():
         node,
         placement,
         tuple((module.node_map[input_id].type, ) for input_id in node.inputs),
-        PyNttDistributedSplitCandidateProvider(block_bytes=128),
+        PyFttDistributedSplitCandidateProvider(block_bytes=128),
         operation_cost_model=_compute_cost_model(),
     )
 
@@ -152,7 +152,7 @@ def test_packed_qkv_work_counts_vector_lanes_as_scalar_outputs():
         node,
         placement,
         tuple((module.node_map[input_id].type, ) for input_id in node.inputs),
-        PyNttDistributedSplitCandidateProvider(block_bytes=128),
+        PyFttDistributedSplitCandidateProvider(block_bytes=128),
         operation_cost_model=_compute_cost_model(),
     )
 
@@ -173,7 +173,7 @@ def test_packed_qkv_cost_factors_account_for_hybrid_compute_geometry():
         node,
         placement,
         tuple((module.node_map[input_id].type, ) for input_id in node.inputs),
-        PyNttDistributedSplitCandidateProvider(block_bytes=128),
+        PyFttDistributedSplitCandidateProvider(block_bytes=128),
         operation_cost_model=_compute_cost_model(),
     )
     candidates = PackedQKVParallelLinearCandidateProvider().get_candidates(context)
@@ -214,7 +214,7 @@ def test_packed_qkv_cost_uses_target_throughput_instead_of_raw_macs():
         node,
         placement,
         tuple((module.node_map[i].type, ) for i in node.inputs),
-        PyNttDistributedSplitCandidateProvider(block_bytes=128),
+        PyFttDistributedSplitCandidateProvider(block_bytes=128),
         operation_cost_model=model,
     )
     provider = PackedQKVParallelLinearCandidateProvider()

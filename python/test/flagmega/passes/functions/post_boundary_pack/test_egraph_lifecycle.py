@@ -15,7 +15,7 @@ from triton.flagmega.targets import NvidiaSm90Target
 class _DumpModule(fm.Module):
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="packed", entry="main")
+        super().__init__(dialect="ftt", stage="packed", entry="main")
 
     def forward(self):
         value_type = fm.tensor_type("float32", (2, 8))

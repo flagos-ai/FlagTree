@@ -32,7 +32,7 @@ def test_all_four_stages_have_independent_candidates_and_route_owners():
     combines = graph.bucket_map["experts"].candidates
     assert any(
         isinstance(c.input_types[0], fm.DistributedType) and c.input_types[0].partial is not None for c in combines)
-    assert {f.operation for f in graph.fusions} == {"ntt.dispatched_experts_gate_up", "ntt.sparse_experts_down_combine"}
+    assert {f.operation for f in graph.fusions} == {"ftt.dispatched_experts_gate_up", "ftt.sparse_experts_down_combine"}
     assert any(f.operation_cost < f.standalone_cost for f in graph.fusions)
 
 

@@ -1,17 +1,17 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
-from triton.flagmega.rules.ntt.packing import NttPackingPolicy
+from triton.flagmega.rules.ftt.packing import FttPackingPolicy
 
 
-def test_pyntt_packing_policy_catalog_covers_every_represented_rule_family():
-    """Drift gate for reference PyNTT rules representable in current FlagMega IR.
+def test_pyftt_packing_policy_catalog_covers_every_represented_rule_family():
+    """Track PyFTT packing rules supported by FlagMega IR.
 
     ScaledMatMul and NVFP4 families are intentionally absent until their IR
     operations exist; silently naming them here would create fake passes.
     """
 
-    assert NttPackingPolicy.op_names == {
+    assert FttPackingPolicy.op_names == {
         "math.block_scaled_matmul",
         "math.matmul",
         "math.vectorized_matmul",
@@ -22,8 +22,8 @@ def test_pyntt_packing_policy_catalog_covers_every_represented_rule_family():
 
 
 def test_packing_policy_identity_is_machine_independent():
-    identity = NttPackingPolicy(vector_bytes=16, k_pack=2).identity.lower()
+    identity = FttPackingPolicy(vector_bytes=16, k_pack=2).identity.lower()
 
-    assert identity.startswith("pyntt-auto-packing/")
+    assert identity.startswith("pyftt-auto-packing/")
     assert "sm90" not in identity
     assert "qwen" not in identity

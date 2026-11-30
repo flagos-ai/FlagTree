@@ -8,7 +8,7 @@ from triton.flagmega.passes.auto_distributed.candidates import (
     DistributedCandidateContext,
     DistributedCandidateProviderRegistry,
 )
-from triton.flagmega.passes.auto_distributed.policy import NttDistributionPolicy
+from triton.flagmega.passes.auto_distributed.policy import FttDistributionPolicy
 
 
 def make_context(placement):
@@ -25,7 +25,7 @@ def test_policy_exposes_nonredundant_sampling_and_local_work_objective(hierarchy
     placement = fm.Placement(hierarchy, "abc"[:len(hierarchy)], "b" * len(hierarchy))
     context = make_context(placement)
     registry = DistributedCandidateProviderRegistry()
-    NttDistributionPolicy((placement, )).register_candidate_providers(registry)
+    FttDistributionPolicy((placement, )).register_candidate_providers(registry)
     provider = registry.try_get("nn.greedy_sample")
     candidates = provider.get_candidates(context)
     broadcast = next(c for c in candidates if isinstance(c.input_types[0].axis_policies[-1], fm.SBPBroadCast))
@@ -51,7 +51,7 @@ def test_provider_preserves_producer_cyclic_split_and_target_split_policy():
 
     context = replace(context, available_input_types=((cyclic, ), ), split_candidate_provider=CyclicSplits())
     registry = DistributedCandidateProviderRegistry()
-    NttDistributionPolicy((placement, )).register_candidate_providers(registry)
+    FttDistributionPolicy((placement, )).register_candidate_providers(registry)
     candidates = registry.try_get("nn.greedy_sample").get_candidates(context)
     assert any(c.input_types == (cyclic, ) for c in candidates)
     assert any(

@@ -31,7 +31,7 @@ from triton.flagmega.ir.tir import (
     PrimFunction,
     PrimParameter,
 )
-from triton.flagmega.ir.ops.ntt.packed_qkv_parallel_linear import (
+from triton.flagmega.ir.ops.ftt.packed_qkv_parallel_linear import (
     PackedQKVParallelLinear, )
 from triton.flagmega.ir.types import VectorType
 from triton.flagmega.passes.constants import (
@@ -42,8 +42,8 @@ from triton.flagmega.passes.constants import (
 )
 from triton.flagmega.passes.functions import callee_first_functions, function_nodes
 
-_PACKED_QKV = "ntt.packed_qkv_parallel_linear"
-_PACKED_QKV_FUSED_RHS = "ntt.packed_qkv_parallel_linear_fused_rhs"
+_PACKED_QKV = "ftt.packed_qkv_parallel_linear"
+_PACKED_QKV_FUSED_RHS = "ftt.packed_qkv_parallel_linear_fused_rhs"
 
 
 def _input_index(parameter) -> int:

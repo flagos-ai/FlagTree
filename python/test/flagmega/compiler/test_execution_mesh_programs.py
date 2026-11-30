@@ -19,12 +19,12 @@ def split_glu_graph():
         def forward(self):
             a = self.input('A', fm.tensor_type('bfloat16', (1, 2048)))
             w = self.input('W', fm.tensor_type('bfloat16', (2048, 12288)))
-            partial = fm.F.ntt.split_k_dense_glu_projection(
+            partial = fm.F.ftt.split_k_dense_glu_projection(
                 a, w, name='projection', metadata={
                     'execution_mesh': fm.ExecutionMesh.fixed((48, 2)), 'kernel_program_kind': 'ordinary',
                     'kernel_num_warps': 8, 'kernel_maxnreg': 64
                 })
-            output = fm.F.ntt.split_k_dense_glu_epilogue(
+            output = fm.F.ftt.split_k_dense_glu_epilogue(
                 partial, name='epilogue', metadata={
                     'execution_mesh': fm.ExecutionMesh.fixed((24, )), 'kernel_program_kind': 'ordinary',
                     'kernel_num_warps': 8
@@ -114,7 +114,7 @@ def compile_graph(**options):
 def test_mesh_chain_consumes_operand_pack_inside_vector_arithmetic(boundary):
     module = Compiler().compile(graph(), stop_after=boundary).module
     forbidden = {
-        'tensors.pack', 'tensors.slice', 'tensors.slice_to_shape', 'tensors.cast', 'ntt.vectorized_cast',
+        'tensors.pack', 'tensors.slice', 'tensors.slice_to_shape', 'tensors.cast', 'ftt.vectorized_cast',
         'tensors.concat', 'tensors.unpack'
     }
     assert not any(node.op in forbidden for node in module.nodes)
@@ -129,7 +129,7 @@ def test_mesh_chain_consumes_operand_pack_inside_vector_arithmetic(boundary):
 def test_ragged_mesh_chain_owns_its_load_and_store_tail_contracts(boundary):
     module = Compiler().compile(graph(work_size=4103), stop_after=boundary).module
     forbidden = {
-        'tensors.pack', 'tensors.pad', 'tensors.slice', 'tensors.slice_to_shape', 'tensors.cast', 'ntt.vectorized_cast',
+        'tensors.pack', 'tensors.pad', 'tensors.slice', 'tensors.slice_to_shape', 'tensors.cast', 'ftt.vectorized_cast',
         'tensors.concat', 'tensors.unpack'
     }
     assert not any(n.op in forbidden for n in module.nodes)

@@ -8,8 +8,8 @@ import pytest
 
 from triton.flagmega import ir as fm
 from triton.flagmega.passes.auto_distributed import DistributedCandidateContext, DistributedCandidateProviderRegistry
-from triton.flagmega.passes.auto_distributed.policy import NttDistributionPolicy
-from triton.flagmega.targets.pyntt_split import PyNttDistributedSplitCandidateProvider
+from triton.flagmega.passes.auto_distributed.policy import FttDistributionPolicy
+from triton.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
 
 
 def _context(*, fused_reduce=False, addend=False):
@@ -22,23 +22,23 @@ def _context(*, fused_reduce=False, addend=False):
             none = fm.F.builtin.none(name="none")
             residual = self.input("residual", fm.tensor_type(fm.vector_type("bfloat16", (8, )), (16, 256)),
                                   id="residual")
-            result = fm.F.ntt.packed_matmul(lhs, rhs, none, residual if addend else none,
+            result = fm.F.ftt.packed_matmul(lhs, rhs, none, residual if addend else none,
                                             output_data_type=fm.DType.BFLOAT16, fused_reduce=fused_reduce,
                                             name="result")
             self.function("main", (lhs, rhs, residual), (result, ))
 
-    module = Module(dialect="ntt", stage="packed", entry="main").build()
+    module = Module(dialect="ftt", stage="packed", entry="main").build()
     node = module.node_map["result"]
     return DistributedCandidateContext(module, node, fm.Placement((8, 16), "yx", "bb"),
                                        tuple((module.node_map[i].type, ) for i in node.inputs),
-                                       PyNttDistributedSplitCandidateProvider(128))
+                                       PyFttDistributedSplitCandidateProvider(128))
 
 
 def _candidates(context):
     registry = DistributedCandidateProviderRegistry()
-    NttDistributionPolicy((context.placement, ),
+    FttDistributionPolicy((context.placement, ),
                           context.split_candidate_provider).register_candidate_providers(registry)
-    return registry.try_get("ntt.packed_matmul").get_candidates(context)
+    return registry.try_get("ftt.packed_matmul").get_candidates(context)
 
 
 def test_packed_rhs_n_policy_uses_rhs_vector_bytes_not_result_vector_bytes():
@@ -68,7 +68,7 @@ def test_every_relation_agrees_with_op_inference_including_fused_reduce_and_adde
     assert candidates
     for candidate in candidates:
         inputs = tuple(fm.Node(f"arg{i}", "builtin.var", (), t) for i, t in enumerate(candidate.input_types))
-        assert fm.get_definition("ntt.packed_matmul").infer_type(inputs,
+        assert fm.get_definition("ftt.packed_matmul").infer_type(inputs,
                                                                  context.source_call.attrs) == candidate.return_type
         if fused_reduce or addend:
             assert candidate.return_type.partial is None

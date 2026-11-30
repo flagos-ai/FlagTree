@@ -200,7 +200,7 @@ def _requirements(node, candidate, module, mesh_hierarchy):
         partials_shape = (mesh_size, ) if outer_rows == 1 else (outer_rows, mesh_size)
         workspace("norm_stats_partials", DType.FLOAT32, partials_shape, 128)
 
-    if (node.op == "ntt.matmul_norm_stats" and family == "dense_matmul"
+    if (node.op == "ftt.matmul_norm_stats" and family == "dense_matmul"
             and candidate.parameters.get("distribution_schedule", {}).get("kind") == "reduction_split"):
         if not isinstance(node.type, TupleType) or len(node.type.fields) != 2:
             return ()

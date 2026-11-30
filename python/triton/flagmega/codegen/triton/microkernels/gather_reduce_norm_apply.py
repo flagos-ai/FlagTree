@@ -11,7 +11,7 @@ from .core import TIRMicroKernelContext, TIRMicroKernelProposal
 
 
 class GatherReduceNormApplyMicroKernelProvider:
-    op_names = frozenset({"ntt.gather_reduce_norm_apply"})
+    op_names = frozenset({"ftt.gather_reduce_norm_apply"})
     family = "gather_reduce_norm_apply"
 
     def propose(self, context: TIRMicroKernelContext) -> TIRMicroKernelProposal | None:

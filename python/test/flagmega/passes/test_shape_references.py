@@ -34,7 +34,7 @@ def fixture(*, shared_value=False, exported=False):
     rotary = op('nn.rotary_embedding', (narrow, state), {'head_dim': 8, 'theta': 10000., 'output_dtype': 'bfloat16'},
                 'rotary')
     cosine = op('builtin.get_item', (rotary, ), {'index': 0}, 'cosine')
-    wide = op('ntt.vectorized_cast', (embedding, ),
+    wide = op('ftt.vectorized_cast', (embedding, ),
               {'new_type': fm.vector_type('float32', (4, )), 'vectorize_axes': (1, )}, 'wide')
     broadcast = op('distributed.sharded_view', (wide, ), {'new_type': replace(wide.type, axis_policies=(b, b))},
                    'broadcast')
@@ -57,7 +57,7 @@ def fuse(module):
 
 def test_rebind_exposes_existing_producer_fusion_and_keeps_rotary_values(tmp_path):
     before, config = fixture()
-    assert any(n.op == 'ntt.vectorized_cast' for n in fuse(before).nodes)
+    assert any(n.op == 'ftt.vectorized_cast' for n in fuse(before).nodes)
     after = apply(before)
     assert after.node_map['wide'] == before.node_map['wide']
     assert 'narrow' not in after.node_map
@@ -67,7 +67,7 @@ def test_rebind_exposes_existing_producer_fusion_and_keeps_rotary_values(tmp_pat
     order = {n.id: i for i, n in enumerate(after.nodes)}
     assert order['embedding'] < order['wide'] < order['broadcast'] < order['rotary']
     result = fuse(after)
-    assert not any(n.op in ('ntt.vectorized_cast', 'tensors.cast') for n in result.nodes)
+    assert not any(n.op in ('ftt.vectorized_cast', 'tensors.cast') for n in result.nodes)
     assert any(n.op == 'nn.embedding' and n.attrs.get('post_ops') for n in result.nodes)
     weights = torch.linspace(-3, 3, 512).bfloat16().reshape(16, 8, 4)
     state = create_paged_attention_state(config)

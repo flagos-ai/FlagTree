@@ -58,7 +58,7 @@ def test_local_stats_retained_with_explicit_partial_and_raw_late_reader(vector, 
     assert after.node_map['raw'] == before.node_map['raw']
     assert after.function_map['main'].outputs[-1] == 'raw'
     fused = after.node_map['glu']
-    assert fused.op == 'ntt.partial_rms_packed_dense_matmul_glu'
+    assert fused.op == 'ftt.partial_rms_packed_dense_matmul_glu'
     assert len(fused.inputs) == 6 and fused.inputs[-1] == 'stats'
     assert {'materialized', 'norm', 'broad', 'scalar'}.isdisjoint(after.node_map)
     assert after.node_map['stats'].type.partial.axes == (0, 1)

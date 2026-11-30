@@ -9,7 +9,7 @@ from triton.flagmega.passes.auto_distributed.candidates import (
     DistributedCandidateContext,
     DistributedCandidateProviderRegistry,
 )
-from triton.flagmega.passes.auto_distributed.policy import NttDistributionPolicy
+from triton.flagmega.passes.auto_distributed.policy import FttDistributionPolicy
 
 
 @pytest.mark.parametrize("op,kind", [
@@ -57,7 +57,7 @@ def test_registered_chunk_provider_preserves_grouped_head_layout(op, kind):
     module = fm.IRModule("high_level", "packed", (*inputs, output), (fm.Function("main", tuple(n.id for n in inputs),
                                                                                  (output.id, )), ), "main")
     registry = DistributedCandidateProviderRegistry()
-    NttDistributionPolicy((mesh, )).register_candidate_providers(registry)
+    FttDistributionPolicy((mesh, )).register_candidate_providers(registry)
     provider = registry.try_get(op)
     assert provider is not None, f"No reviewed distribution provider for {op}"
     candidates = provider.get_candidates(

@@ -10,7 +10,7 @@ from triton.flagmega.passes.constants import freeze_constant_islands
 
 
 def _packed_qkv_graph() -> fm.IRModule:
-    builder = fm.IRBuilder(dialect="ntt", stage="frozen_constants")
+    builder = fm.IRBuilder(dialect="ftt", stage="frozen_constants")
     value_type = fm.tensor_type("bfloat16", (2, 32))
     packed_dtype = fm.VectorType(fm.DType.BFLOAT16, (8, 2, 8))
     q_weight_type = fm.tensor_type(packed_dtype, (2, 8))
@@ -36,7 +36,7 @@ def _packed_qkv_graph() -> fm.IRModule:
         ))
     none = builder.call("builtin.none", (), fm.NoneType(), id="none")
     qkv = builder.call(
-        "ntt.packed_qkv_parallel_linear",
+        "ftt.packed_qkv_parallel_linear",
         (value, *weights, *(none for _ in range(9))),
         result_type,
         id="qkv",
@@ -55,7 +55,7 @@ def test_packed_qkv_proposal_is_semantic_and_has_no_target_variant():
     output = fm.tensor_type(fm.VectorType(fm.DType.BFLOAT16, (8, )), (1, 16))
     node = fm.Node(
         "qkv",
-        "ntt.packed_qkv_parallel_linear",
+        "ftt.packed_qkv_parallel_linear",
         (),
         fm.TupleType((output, output, output)),
         attrs={"rhs_layout": "k_major"},
@@ -65,7 +65,7 @@ def test_packed_qkv_proposal_is_semantic_and_has_no_target_variant():
 
     assert proposal is not None
     assert proposal.selection_kind == "semantic_tir"
-    assert tuple(value.id for value in proposal.candidates) == ("semantic.ntt.packed_qkv_parallel_linear", )
+    assert tuple(value.id for value in proposal.candidates) == ("semantic.ftt.packed_qkv_parallel_linear", )
     assert proposal.candidates[0].parameters == {}
 
 
@@ -78,8 +78,8 @@ def test_tir_proposal_and_lowering_preserve_an_unselected_semantic_dispatch():
     dispatch = fm.kernel_dispatch_for_call(lowered, lowered.node_map["qkv"])
 
     assert point.kind == "semantic_tir"
-    assert point.default_candidate == "semantic.ntt.packed_qkv_parallel_linear"
-    assert dispatch.semantic_op == "ntt.packed_qkv_parallel_linear"
+    assert point.default_candidate == "semantic.ftt.packed_qkv_parallel_linear"
+    assert dispatch.semantic_op == "ftt.packed_qkv_parallel_linear"
     assert dispatch.semantic_candidate == point.default_candidate
     assert dispatch.microkernel is None
     assert "codegen_package_plan" not in lowered.metadata
@@ -91,8 +91,8 @@ def test_default_selects_truthful_packed_qkv_after_fused_rhs_canonicalization():
     dispatch = fm.kernel_dispatch_of(function)
 
     assert compiled.stage == "bufferized_tir"
-    assert dispatch.semantic_op == "ntt.packed_qkv_parallel_linear_fused_rhs"
-    assert dispatch.semantic_candidate == "semantic.ntt.packed_qkv_parallel_linear"
+    assert dispatch.semantic_op == "ftt.packed_qkv_parallel_linear_fused_rhs"
+    assert dispatch.semantic_candidate == "semantic.ftt.packed_qkv_parallel_linear"
     assert dispatch.microkernel.implementation == "tir.qkv_parallel_linear.packed_fused_gemv_tn256"
     assert dispatch.microkernel.facts["portable_triton"] is True
     assert not dispatch.microkernel.requires

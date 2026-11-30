@@ -53,7 +53,7 @@ from triton.flagmega.passes.tir import (
 )
 from triton.flagmega.rules import DataflowRewriter
 from triton.flagmega.rules.neutral import auto_packing_neutral_rules
-from triton.flagmega.rules.ntt.decompose_paged_attention import (
+from triton.flagmega.rules.ftt.decompose_paged_attention import (
     decompose_paged_attention_rule,
     paged_attention_split_plan,
     paged_attention_work,

@@ -84,7 +84,7 @@ class DistributedCandidateContext:
                 dimension.fixed_value if dimension.is_fixed else None,
                 purpose,
             ))
-        # A target owns the split distribution.  In particular, PyNTT's
+        # A target owns the split distribution.  In particular, PyFTT's
         # block-cyclic policy permits ragged logical extents whereas a
         # contiguous split still requires exact divisibility.  Validate each
         # returned policy instead of rejecting the tensor before the target

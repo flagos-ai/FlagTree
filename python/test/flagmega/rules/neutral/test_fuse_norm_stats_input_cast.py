@@ -19,7 +19,7 @@ def module(*, packed=False, packet=False, order='unspecified', shared=False, sou
             add = self.input('add', x.type, id='add')
             rounded = fm.F.math.add(x, add, name='rounded')
             if packet:
-                cast = fm.F.ntt.vectorized_cast(rounded, fm.vector_type('float32', (2, 4)),
+                cast = fm.F.ftt.vectorized_cast(rounded, fm.vector_type('float32', (2, 4)),
                                                 vectorize_axes=(0 if nonfinal else -1, ), name='cast')
                 observed = fm.F.tensors.bitcast(cast, fm.vector_type('float32', (4, )), name='packet')
             else:
@@ -44,7 +44,7 @@ def module(*, packed=False, packet=False, order='unspecified', shared=False, sou
 def test_widening_owner_preserves_exact_statistics_reduction_flags_and_bf16_residual(tmp_path, packed, packet, order):
     old = module(packed=packed, packet=packet, order=order)
     new = DataflowPass('Test', (fuse_norm_stats_input_cast_rule(), )).run(old)
-    assert not any(n.op in {'tensors.cast', 'ntt.vectorized_cast'} for n in new.nodes)
+    assert not any(n.op in {'tensors.cast', 'ftt.vectorized_cast'} for n in new.nodes)
     assert new.node_map['stats'].attrs == old.node_map['stats'].attrs
     assert new.node_map['stats'].type == old.node_map['stats'].type
     shape = (2, 3, 4, 8) if packed else (2, 3, 32)

@@ -35,7 +35,7 @@ def test_provider_consumes_only_canonical_semantics_and_injected_catalog():
 
 
 def test_provider_is_absent_before_fused_rhs_canonicalization():
-    module = semantic_packed_qkv_module(op="ntt.packed_qkv_parallel_linear")
+    module = semantic_packed_qkv_module(op="ftt.packed_qkv_parallel_linear")
     assert PackedQKVMicroKernelProvider().op_names.isdisjoint(
         {kernel_dispatch_of(module.prim_functions[0]).semantic_op})
 

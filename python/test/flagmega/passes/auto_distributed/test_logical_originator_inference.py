@@ -8,20 +8,20 @@ from triton.flagmega import ir as fm
 from triton.flagmega.passes.auto_distributed import (
     DistributedCandidateContext,
     DistributedCandidateProviderRegistry,
-    NttDistributedReshardRealizationPolicy,
+    FttDistributedReshardRealizationPolicy,
     build_search_graph,
 )
 from triton.flagmega.passes.auto_distributed.inference_providers import TypeInferenceCandidateProvider
 
 
 def cast_chain():
-    b = fm.IRBuilder(dialect="ntt", stage="packed")
+    b = fm.IRBuilder(dialect="ftt", stage="packed")
     wide = fm.tensor_type(fm.vector_type("float32", 4), (1, 512))
     narrow = fm.tensor_type(fm.vector_type("bfloat16", 8), (1, 256))
     value = b.var("value", wide, id="value")
-    rounded = b.call("ntt.vectorized_cast", (value, ), narrow, id="rounded",
+    rounded = b.call("ftt.vectorized_cast", (value, ), narrow, id="rounded",
                      attrs={"new_type": fm.vector_type("bfloat16", 8).to_data(), "vectorize_axes": (1, )})
-    output = b.call("ntt.vectorized_cast", (rounded, ), wide, id="output",
+    output = b.call("ftt.vectorized_cast", (rounded, ), wide, id="output",
                     attrs={"new_type": fm.vector_type("float32", 4).to_data(), "vectorize_axes": (1, )})
     b.function("main", (value, ), (output, ))
     return fm.verify_module(b.build(entry="main"))
@@ -32,8 +32,8 @@ def test_logical_originator_exposes_shards_and_chain_propagates_them(hierarchy):
     module = cast_chain()
     placement = fm.Placement(hierarchy, "yx"[:len(hierarchy)], "b" * len(hierarchy))
     registry = DistributedCandidateProviderRegistry()
-    registry.add(TypeInferenceCandidateProvider(frozenset({"ntt.vectorized_cast"})))
-    graph = build_search_graph(module, placement, registry, NttDistributedReshardRealizationPolicy())
+    registry.add(TypeInferenceCandidateProvider(frozenset({"ftt.vectorized_cast"})))
+    graph = build_search_graph(module, placement, registry, FttDistributedReshardRealizationPolicy())
     for node_id in ("rounded", "output"):
         value = module.node_map[node_id]
         tensor = value.type
@@ -52,7 +52,7 @@ def test_already_distributed_producer_does_not_invent_new_layouts():
     placement = fm.Placement((2, 4), "yx", "bb")
     value = module.node_map["value"]
     broadcast = fm.DistributedType(value.type, (fm.SBP.broadcast(), ) * 2, placement)
-    provider = TypeInferenceCandidateProvider(frozenset({"ntt.vectorized_cast"}))
+    provider = TypeInferenceCandidateProvider(frozenset({"ftt.vectorized_cast"}))
     candidates = provider.get_candidates(
         DistributedCandidateContext(module, module.node_map["rounded"], placement, ((broadcast, ), )))
     assert candidates and all(c.input_types == (broadcast, ) for c in candidates)

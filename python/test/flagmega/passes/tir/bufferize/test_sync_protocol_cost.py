@@ -96,12 +96,12 @@ def test_ir_verification_rejects_malformed_protocol(field, value):
 
 
 def test_policy_preserves_provider_through_option_copies_and_replaces_stale_target_data():
-    from triton.flagmega.passes.tir.bufferize.policy import NttBufferizationPolicy
+    from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
     from triton.flagmega.ir.bufferization.synchronization_protocol import MemorySynchronizationProtocol
     module, options = _case()
     protocol = MemorySynchronizationProtocol.from_data(declared_protocol())
-    policy = NttBufferizationPolicy(options, synchronization_protocol_provider=lambda _: protocol)
+    policy = FttBufferizationPolicy(options, synchronization_protocol_provider=lambda _: protocol)
     copied = policy.with_optimization_level("fast").with_options(options)
     assert copied._with_protocol(module).metadata["memory_synchronization_protocol"] == protocol.to_data()
-    foreign = NttBufferizationPolicy(options, synchronization_protocol_provider=lambda _: None)
+    foreign = FttBufferizationPolicy(options, synchronization_protocol_provider=lambda _: None)
     assert "memory_synchronization_protocol" not in foreign._with_protocol(copied._with_protocol(module)).metadata

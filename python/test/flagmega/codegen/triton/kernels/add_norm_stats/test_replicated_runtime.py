@@ -64,7 +64,7 @@ def test_replicated_add_norm_stats_four_ranks(tmp_path, variant, elements, hiera
             residual = self.input("residual", tensor)
             value = fm.F.distributed.sharded_view(source, broadcast)
             addend = fm.F.distributed.sharded_view(residual, broadcast)
-            combined = fm.F.ntt.add_norm_stats(value, addend, axis=-1, use_mean=False, name="combine")
+            combined = fm.F.ftt.add_norm_stats(value, addend, axis=-1, use_mean=False, name="combine")
             value = fm.F.tensors.get_item(combined, 0)
             stats = fm.F.tensors.get_item(combined, 1)
             split = fm.DistributedType(tensor, (

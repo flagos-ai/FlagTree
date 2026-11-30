@@ -55,7 +55,7 @@ def _mma_raw(local_m):
     )
     return {
         "variant": "mma",
-        "semantic_op": "ntt.dense_matmul",
+        "semantic_op": "ftt.dense_matmul",
         "semantic_attrs": {"transpose_b": True},
         "parameters": {"block_k": 32, "tile_n": 16},
         "inputs": [_parameter("lhs", source_abi), _parameter("rhs", weight_abi)],

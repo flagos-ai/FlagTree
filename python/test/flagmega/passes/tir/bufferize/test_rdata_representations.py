@@ -11,7 +11,7 @@ from triton.flagmega.errors import IRVerificationError
 from triton.flagmega.evaluator import DictWeightResolver, materialize_constant_assets
 from triton.flagmega.passes.constants import freeze_constant_islands
 from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import NttBufferizationPolicy
+from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 
 def _sliced_weights(*, indices=(0, 1), prefix="", starts=(0, 2)):
@@ -86,7 +86,7 @@ def test_representation_identity_is_preserved_by_python_resume_and_bufferization
     restored = fm.load_module(fm.emit_module(frozen, tmp_path / "frozen.py"))
     names = set(_groups(fm.make_buffer_plan(frozen)))
     assert set(_groups(fm.make_buffer_plan(restored))) == names
-    buffered = NttBufferizationPolicy(BufferizationOptions.generic()).bufferize(restored)
+    buffered = FttBufferizationPolicy(BufferizationOptions.generic()).bufferize(restored)
     assert set(_groups(fm.make_buffer_plan(buffered))) == names
 
 

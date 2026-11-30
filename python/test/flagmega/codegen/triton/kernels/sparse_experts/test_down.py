@@ -4,7 +4,7 @@
 import pytest
 
 from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from triton.flagmega.ir.ops.ntt.sparse_experts import SparseExpertsDownCombine
+from triton.flagmega.ir.ops.ftt.sparse_experts import SparseExpertsDownCombine
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import stage_module, execute_and_reference
 
 

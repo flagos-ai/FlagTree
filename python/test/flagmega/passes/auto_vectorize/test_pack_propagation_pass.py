@@ -6,7 +6,7 @@ import torch
 from triton.flagmega import ir as fm
 from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from triton.flagmega.passes import DataflowPass
-from triton.flagmega.rules.ntt.vectorize.propagation import propagation_rules
+from triton.flagmega.rules.ftt.vectorize.propagation import propagation_rules
 
 
 def test_pack_propagation_reaches_fixpoint_across_two_devectorized_operands():

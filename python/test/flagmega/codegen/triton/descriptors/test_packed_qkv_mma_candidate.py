@@ -20,7 +20,7 @@ _TABLE_CANDIDATE = ("tir.qkv_parallel_linear."
 
 def _context(module, *, parameter_types=None):
     function = next(value for value in module.kernel_definitions if (dispatch := kernel_dispatch_of(value)) is not None
-                    and dispatch.semantic_op == "ntt.packed_qkv_parallel_linear_fused_rhs")
+                    and dispatch.semantic_op == "ftt.packed_qkv_parallel_linear_fused_rhs")
     dispatch = kernel_dispatch_of(function)
     assert dispatch is not None
     parameters = function.parameter_map

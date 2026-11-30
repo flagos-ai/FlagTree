@@ -82,7 +82,7 @@ def test_consumer_output_demand_propagates_through_multiple_pointwise_producers(
         DistributedCandidateProviderBase,
         DistributedCandidateProviderRegistry,
     )
-    from triton.flagmega.passes.auto_distributed.realization import NttDistributedReshardRealizationPolicy
+    from triton.flagmega.passes.auto_distributed.realization import FttDistributedReshardRealizationPolicy
     from triton.flagmega.passes.auto_distributed.search import build_search_graph
 
     ctx, head, _ = context("math.sigmoid")
@@ -108,6 +108,6 @@ def test_consumer_output_demand_propagates_through_multiple_pointwise_producers(
     registry = DistributedCandidateProviderRegistry()
     registry.add(TypeInferenceCandidateProvider(frozenset({"math.sigmoid", "math.silu"})))
     registry.add(Consumer())
-    graph = build_search_graph(module, ctx.placement, registry, NttDistributedReshardRealizationPolicy())
+    graph = build_search_graph(module, ctx.placement, registry, FttDistributedReshardRealizationPolicy())
     for name in ("first", "second"):
         assert any(c.return_type == head and c.input_types == (head, ) for c in graph.bucket_map[name].candidates)

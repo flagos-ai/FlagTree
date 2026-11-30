@@ -34,7 +34,7 @@ def test_sliced_weight_packs_offline_and_lifts_both_representations():
     source = PartitionedProjection(dialect='high_level', stage='imported', entry='main').build()
     packed = Compiler().compile(source, stop_after='apply-packing').module
     worker = packed.function_map['worker']
-    assert sum(n.op == 'ntt.packed_matmul' for n in function_nodes(packed, worker)) == 2
+    assert sum(n.op == 'ftt.packed_matmul' for n in function_nodes(packed, worker)) == 2
     assert not any(n.op == 'tensors.pack' for n in function_nodes(packed, worker))
     assert len(worker.parameters) == 3
     # Constant freezing must materialize the actual slices, not assume that

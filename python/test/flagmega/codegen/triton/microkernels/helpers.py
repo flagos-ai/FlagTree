@@ -13,7 +13,7 @@ from triton.flagmega.codegen.triton.microkernels import (
 )
 
 
-def semantic_packed_qkv_module(*, op: str = "ntt.packed_qkv_parallel_linear_fused_rhs") -> fm.IRModule:
+def semantic_packed_qkv_module(*, op: str = "ftt.packed_qkv_parallel_linear_fused_rhs") -> fm.IRModule:
     input_type = fm.tensor_type("bfloat16", (1, 2048))
     weight_type = fm.tensor_type(fm.VectorType(fm.DType.BFLOAT16, (8, 2, 8)), (128, 32))
     output_types = (
@@ -24,7 +24,7 @@ def semantic_packed_qkv_module(*, op: str = "ntt.packed_qkv_parallel_linear_fuse
     outputs = ("q_output", "k_output", "v_output")
     dispatch = fm.T.kernel_dispatch(
         semantic_op=op,
-        semantic_candidate="ntt.packed_qkv_parallel_linear",
+        semantic_candidate="ftt.packed_qkv_parallel_linear",
         arguments=("input", "fused_weight"),
         outputs=outputs,
         semantic_attrs={

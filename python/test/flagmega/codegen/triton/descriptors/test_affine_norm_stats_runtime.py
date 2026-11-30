@@ -36,7 +36,7 @@ def test_affine_owner_table_matches_contiguous_owner_table(tmp_path, k, n):
             "tir.dense_matmul.packed_tensor_descriptor_table_smem_pipeline_gemv_norm_stats", reduction_extent=k,
             output_extent=n, output_policy=policy)
         package = describe_tir_package(module)
-        call = next(c for c in package["render_calls"] if c["semantic_op"] == "ntt.matmul_norm_stats")
+        call = next(c for c in package["render_calls"] if c["semantic_op"] == "ftt.matmul_norm_stats")
         assert call["local_k_capacity"] == k
         artifact = write_artifact(module, tmp_path / name, target="nvidia-sm90", checkpoint=checkpoint,
                                   emit_executable=True)

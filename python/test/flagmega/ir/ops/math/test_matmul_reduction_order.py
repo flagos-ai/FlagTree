@@ -7,8 +7,8 @@ import pytest
 from triton.flagmega import ir as fm
 from triton.flagmega.errors import IRSchemaError
 from triton.flagmega.ir.ops.math.matmul import MatMul
-from triton.flagmega.ir.ops.ntt.packed_matmul import PackedMatMul
-from triton.flagmega.rules.ntt.vectorize.matmul import VectorizeMatMul
+from triton.flagmega.ir.ops.ftt.packed_matmul import PackedMatMul
+from triton.flagmega.rules.ftt.vectorize.matmul import VectorizeMatMul
 
 
 def operands():

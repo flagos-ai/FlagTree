@@ -35,7 +35,7 @@ def _islands(*, depth=4, weight=True):
             output = fm.F.math.add(x, c, name="output")
             self.function("main", (x, ), (output, ))
 
-    return Graph(dialect="ntt", stage="unused_functions_removed", entry="main").build()
+    return Graph(dialect="ftt", stage="unused_functions_removed", entry="main").build()
 
 
 @pytest.mark.parametrize("weight", [False, True])
@@ -127,7 +127,7 @@ def test_thaw_does_not_collide_with_main_graph_ids():
 
 
 def test_thaw_shared_outputs_preserves_internal_types_and_sharing():
-    builder = fm.IRBuilder(dialect="ntt", stage="unused_functions_removed")
+    builder = fm.IRBuilder(dialect="ftt", stage="unused_functions_removed")
     tensor = fm.tensor_type("float32", (8, ))
     weight = builder.weight("w", tensor, source="memory", key="w", id="w")
     square = builder.call("math.mul", (weight, weight), tensor, id="square")
@@ -200,7 +200,7 @@ def test_vector_contract_lowering_preserves_offline_physical_expressions():
             output = fm.F.tensors.unpack(concat, axes=(1, ), name="logical")
             self.function("main", (), (output, ))
 
-    source = Graph(dialect="ntt", stage="add_norm_stats_lowered", entry="main").build()
+    source = Graph(dialect="ftt", stage="add_norm_stats_lowered", entry="main").build()
     restored = thaw_constant_islands(freeze_constant_islands(source))
     lowered = fm.verify_module(lower_vectorization_contracts(restored))
     assert lowered.nodes == source.nodes

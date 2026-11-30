@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 
 from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed import PyNttDistributedReshardRealizationPolicy
+from triton.flagmega.passes.auto_distributed import PyFttDistributedReshardRealizationPolicy
 from triton.flagmega.passes.functions import propagate_post_auto_distributed_function_boundary_layouts
 from triton.flagmega.passes.norm_stats import finalize_norm_stats_bindings
 
@@ -24,7 +24,7 @@ def _module(*, partial_variant=False, variant_op="silu", special=True):
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="distributed", entry="main")
+            super().__init__(dialect="ftt", stage="distributed", entry="main")
 
         def forward(self):
             parameter = self.input("value", value_type, id="parameter")
@@ -54,7 +54,7 @@ def test_finalization_merges_variants_when_post_distribution_layouts_converge():
     # ABI mismatch must prevent premature merging.
     assert len(finalize_norm_stats_bindings(original).functions) == 3
     propagated = propagate_post_auto_distributed_function_boundary_layouts(original,
-                                                                           PyNttDistributedReshardRealizationPolicy())
+                                                                           PyFttDistributedReshardRealizationPolicy())
     assert propagated.node_map["parameter"].type == propagated.node_map["other_parameter"].type
     result = finalize_norm_stats_bindings(propagated)
 

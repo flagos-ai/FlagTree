@@ -42,7 +42,7 @@ def test_output_cast_preserves_input_rounding_and_uses_distinct_storage(tmp_path
             if collective:
                 stats = fm.F.nn.norm_stats(px, axis=1, use_mean=False)
                 materialized_type = replace(stats.type, partial=None)
-                output = fm.F.ntt.gather_reduce_norm_apply(stats, px, *parameters,
+                output = fm.F.ftt.gather_reduce_norm_apply(stats, px, *parameters,
                                                            materialized_stats_type=materialized_type, axis=1,
                                                            epsilon=1e-8, use_mean=False, output_dtype=output_dtype,
                                                            name="apply")

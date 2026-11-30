@@ -32,7 +32,7 @@ class CanonicalTarget(NvidiaSm90Target):
 
         fixed = {}
         for name, bucket in graph.bucket_map.items():
-            if module.node_map[name].op != "ntt.packed_matmul":
+            if module.node_map[name].op != "ftt.packed_matmul":
                 continue
             matches = [
                 c for c in bucket.candidates if broadcast(c.return_type) and all(broadcast(t) for t in c.input_types)

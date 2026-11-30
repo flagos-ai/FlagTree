@@ -39,11 +39,11 @@ def test_native_partial_rope_matches_prefix_math_and_copies_tail_bits(tmp_path, 
             value = self.input("value", value_type)
             cosine = self.input("cosine", table_type)
             sine = self.input("sine", table_type)
-            op = fm.F.ntt.vectorized_rope if vector else fm.F.nn.rope
+            op = fm.F.ftt.vectorized_rope if vector else fm.F.nn.rope
             output = op(value, cosine, sine, rotary_dim=rotary, name="output")
             self.function("main", (value, cosine, sine), (output, ))
 
-    module = Graph(dialect="ntt", stage="frozen_constants", entry="main", metadata=metadata).build()
+    module = Graph(dialect="ftt", stage="frozen_constants", entry="main", metadata=metadata).build()
     compiled = Compiler().compile(module).module
     runtime = load(write_artifact(compiled, tmp_path / "artifact", target="nvidia-sm90", emit_executable=True),
                    device="cuda:0")

@@ -14,7 +14,7 @@ from triton.flagmega.targets import NvidiaSm90Target
 class Producers(fm.Module):
 
     def __init__(self, lanes=(2, 4), scalar_users=False, negative_axes=False):
-        super().__init__(dialect="ntt", stage="packed", entry="main")
+        super().__init__(dialect="ftt", stage="packed", entry="main")
         self.lanes, self.scalar_users = lanes, scalar_users
         self.negative_axes = negative_axes
 

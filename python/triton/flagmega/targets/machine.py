@@ -1,12 +1,10 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
-"""Physical-machine boundary for NTT backends.
+"""Physical-machine boundary for FTT backends.
 
-An NTT backend owns graph rules and compilation stages.  A target machine owns
+An FTT backend owns graph rules and compilation stages.  A target machine owns
 only physical capabilities, implementation variants, memory spaces, launch
-geometry, package composition, and final legality checks.  Keeping this
-boundary explicit mirrors the reference ``NTTTarget`` + target-machine split and
-prevents a machine generation from becoming the namespace of semantic rules.
+geometry, package composition, and final legality checks.
 """
 
 from __future__ import annotations
@@ -14,10 +12,10 @@ from __future__ import annotations
 from typing import Protocol
 
 from triton.flagmega.ir import IRModule
-from triton.flagmega.targets.ntt_options import NttTargetOptions
+from triton.flagmega.targets.ftt_options import FttTargetOptions
 
 
-class NttTargetMachine(Protocol):
+class FttTargetMachine(Protocol):
     """Services supplied by one physical target-machine profile."""
 
     name: str
@@ -26,7 +24,7 @@ class NttTargetMachine(Protocol):
     codegen_architecture: str
     capability: object
 
-    def default_ntt_options(self) -> NttTargetOptions:
+    def default_ftt_options(self) -> FttTargetOptions:
         ...
 
     def triton_implementation_model(self, supplied=None):
@@ -41,7 +39,7 @@ class NttTargetMachine(Protocol):
     def distributed_operation_cost_model(self):
         ...
 
-    def selection_policy(self, options: NttTargetOptions):
+    def selection_policy(self, options: FttTargetOptions):
         ...
 
     def annotate_workspaces(self, node, candidates, module, *, mesh_hierarchy):
@@ -54,7 +52,7 @@ class NttTargetMachine(Protocol):
         self,
         module,
         kernel_nodes,
-        options: NttTargetOptions,
+        options: FttTargetOptions,
     ) -> dict[str, object]:
         ...
 
@@ -65,10 +63,10 @@ class NttTargetMachine(Protocol):
         target_name: str,
         target_backend: str,
         policy_version: str,
-        target_options: NttTargetOptions,
+        target_options: FttTargetOptions,
         implementation_model,
     ) -> None:
         ...
 
 
-__all__ = ["NttTargetMachine"]
+__all__ = ["FttTargetMachine"]

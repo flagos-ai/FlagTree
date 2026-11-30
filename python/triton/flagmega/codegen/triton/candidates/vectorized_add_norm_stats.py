@@ -8,7 +8,7 @@ from triton.flagmega.ir import DistributedType, DType, TupleType, VectorType
 from triton.flagmega.ir.distributed_type import local_tensor_type
 from triton.flagmega.ir.distributed_inference import tensor_of
 from triton.flagmega.ir.op_fusion import has_partial_type
-from triton.flagmega.ir.ops.ntt.vectorized_add_norm_stats import LOCAL16_ORDER, VectorizedAddNormStats, binary_attrs
+from triton.flagmega.ir.ops.ftt.vectorized_add_norm_stats import LOCAL16_ORDER, VectorizedAddNormStats, binary_attrs
 from triton.flagmega.codegen.triton.fusion import require_fusion
 from triton.flagmega.codegen.triton.vectorization import configured_vector_schedule, vectorization_contract
 from .core import TritonCandidateProposal

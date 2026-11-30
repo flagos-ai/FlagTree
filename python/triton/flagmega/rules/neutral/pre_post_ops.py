@@ -16,7 +16,7 @@ from triton.flagmega.rules.neutral.post_ops_view import shape_only_replacements
 from triton.flagmega.rules.neutral._utility import make_node
 from triton.flagmega.ir.distributed_inference import tensor_of
 
-BOUNDARY_OPS = ("tensors.cast", "ntt.vectorized_cast", "math.sigmoid", "math.silu", "math.vectorized_unary")
+BOUNDARY_OPS = ("tensors.cast", "ftt.vectorized_cast", "math.sigmoid", "math.silu", "math.vectorized_unary")
 
 
 def pre_post_ops_rules(op_names, can_fuse):

@@ -10,7 +10,7 @@ from triton.flagmega.passes.auto_distributed.rotary_layouts import rotary_layout
 class RoPECandidateProvider(TypeInferenceCandidateProvider):
 
     def __init__(self):
-        super().__init__(frozenset({"nn.rope", "ntt.vectorized_rope"}))
+        super().__init__(frozenset({"nn.rope", "ftt.vectorized_rope"}))
 
     def _enumerate_candidates(self, context):
         results = {candidate.id: candidate for candidate in super()._enumerate_candidates(context)}

@@ -70,7 +70,7 @@ def test_complete_formal_actual_tuple_seed_final_channel_and_original_raw():
     assert after.node_map['seed_stats'].inputs == ('seed', )
     for name in ('norm', 'final'):
         n = after.node_map[name]
-        assert n.op == 'ntt.gather_reduce_norm_apply'
+        assert n.op == 'ftt.gather_reduce_norm_apply'
         assert n.attrs['has_bias'] is True
         assert n.attrs['materialized_stats_type'] == before.node_map['p'].type
     assert run(after) == after

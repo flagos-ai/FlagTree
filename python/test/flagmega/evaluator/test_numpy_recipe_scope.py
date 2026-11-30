@@ -26,7 +26,7 @@ class CountedNodes(tuple):
 
 
 def test_materialization_type_index_visits_each_recipe_once():
-    builder = fm.IRBuilder(dialect="ntt", stage="canonical_constants")
+    builder = fm.IRBuilder(dialect="ftt", stage="canonical_constants")
     value_type = fm.tensor_type("float32", (8, ))
     weights = tuple(builder.weight(f"w{i}", value_type, source="memory", key=f"w{i}", id=f"w{i}") for i in range(128))
     builder.function("main", (), weights)
@@ -49,7 +49,7 @@ def test_closed_recipe_type_names_do_not_shadow_other_recipes(backend):
     recipes = []
     assets = []
     for index, shape in enumerate(((2, 4), (8, ))):
-        builder = fm.IRBuilder(dialect="ntt", stage="canonical_constants")
+        builder = fm.IRBuilder(dialect="ftt", stage="canonical_constants")
         weight = builder.weight("weight", fm.tensor_type("float32", shape), source="memory", key=f"w{index}",
                                 id="weight")
         output_type = fm.tensor_type(fm.vector_type("float32", (2, )), (2, 2) if index == 0 else (4, ))
@@ -62,7 +62,7 @@ def test_closed_recipe_type_names_do_not_shadow_other_recipes(backend):
             fm.Node(output.id, "builtin.const_asset", (), output.type, attrs={"recipe": recipe.id, "output":
                                                                               output.id}))
     module = fm.verify_module(
-        fm.IRModule("ntt", "constants_frozen", tuple(assets), (fm.Function("main",
+        fm.IRModule("ftt", "constants_frozen", tuple(assets), (fm.Function("main",
                                                                            (), tuple(value.id for value in assets)), ),
                     "main", metadata={"constant_phase": "frozen"}, constant_recipes=tuple(recipes)))
     source = MemoryCheckpoint(

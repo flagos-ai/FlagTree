@@ -37,7 +37,7 @@ def owned_call_graph(*, explicit=True, tuple_output=False):
                 self.function("step", (state, ), (next_state, ))
                 self.function("main", (first, ), (call, ))
 
-    module = Graph(dialect="ntt", stage="packed", entry="main").build()
+    module = Graph(dialect="ftt", stage="packed", entry="main").build()
     target = NvidiaSm90Target(options=replace(NvidiaSm90Target().options, placements=(mesh, )))
     return module, target, state_type
 
@@ -75,7 +75,7 @@ def test_owned_state_call_remains_sharded_through_for_iter_args(tmp_path, trips)
     mesh = fm.Placement((4, 2, 2), "cyx", "cbb")
     state_type = fm.DistributedType(fm.tensor_type("float32", (16, )), (fm.SBP.split_contiguous((0, )), ), mesh)
     index_type = fm.tensor_type("int64", ())
-    builder = fm.IRBuilder(dialect="ntt", stage="packed")
+    builder = fm.IRBuilder(dialect="ftt", stage="packed")
     state = builder.var("state", state_type, id="state")
     with construction_scope(builder):
         updated = fm.F.math.add(state, state, name="updated")
@@ -125,7 +125,7 @@ def test_parameter_bank_element_keeps_mixed_owned_and_logical_fields(tmp_path):
             self.function("main", (bank, ), (call, ))
 
     target = NvidiaSm90Target(options=replace(NvidiaSm90Target().options, placements=(mesh, )))
-    module = AutoDistributedPass.run(Graph(dialect="ntt", stage="packed", entry="main").build(), target)
+    module = AutoDistributedPass.run(Graph(dialect="ftt", stage="packed", entry="main").build(), target)
     row_type = module.node_map["row"].type
     assert row_type.fields[0] == owned
     assert all(policy == fm.SBP.broadcast() for policy in row_type.fields[1].axis_policies)

@@ -68,7 +68,7 @@ def _raw_call(weight_abi, *, packed_layout="k_major_n8_k16"):
         component_stride=8,
     )
     return {
-        "semantic_op": "ntt.packed_matmul",
+        "semantic_op": "ftt.packed_matmul",
         "variant": "packed_k_major_gemv" if packed_layout else "gemv",
         "semantic_attrs": {"transpose_b": True},
         "parameters": {

@@ -39,7 +39,7 @@ def test_native_online_bf16_attention_with_empty_context_owners(tmp_path, fixtur
                     n, attrs={
                         **n.attrs, "probability_rounding": "online_bf16", "softmax_block_size": 80, "softmax_traversal":
                         "reverse"
-                    }) if n.op == "ntt.paged_attention_partial" else n for n in source.nodes)))
+                    }) if n.op == "ftt.paged_attention_partial" else n for n in source.nodes)))
     compiled = Compiler().compile(source).module
     runtime = load(write_artifact(compiled, tmp_path / "artifact", target="nvidia-sm90", emit_executable=True),
                    device="cuda:0")

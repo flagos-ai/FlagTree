@@ -77,7 +77,7 @@ def test_cloned_result_boundary_retains_its_exact_packed_compute_operands():
         },
     )
     module = fm.IRModule(
-        "ntt",
+        "ftt",
         "norm_bindings_finalized",
         (lhs, rhs, lhs_pack, rhs_pack, original, cloned, boundary),
         (),
@@ -140,7 +140,7 @@ def test_native_vector_dependency_survives_a_distributed_view_bridge():
     )
     native = fm.Node(
         "native",
-        "ntt.vectorized_rope",
+        "ftt.vectorized_rope",
         (structural.id, ),
         vector,
         metadata={
@@ -152,7 +152,7 @@ def test_native_vector_dependency_survives_a_distributed_view_bridge():
         },
     )
     module = fm.IRModule(
-        "ntt",
+        "ftt",
         "norm_bindings_finalized",
         (value, packed_reshape, view, structural, native),
         (),

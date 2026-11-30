@@ -7,7 +7,7 @@ from triton.flagmega import ir as fm
 from triton.flagmega.compiler import Compiler
 from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from triton.flagmega.selection import apply_plan, override_plan
-from triton.flagmega.rules.ntt.vectorize.policy import NttVectorizationPolicy
+from triton.flagmega.rules.ftt.vectorize.policy import FttVectorizationPolicy
 from triton.flagmega.targets import NvidiaSm90Target
 
 
@@ -21,9 +21,9 @@ def _add_module(shape):
     return builder.build(entry="main")
 
 
-def test_generic_ntt_policy_can_select_multi_axis_egraph_candidate():
+def test_generic_ftt_policy_can_select_multi_axis_egraph_candidate():
     module = _add_module((16, 16))
-    target = NvidiaSm90Target(vectorization_policy=NttVectorizationPolicy(lane_bytes=16, max_axes=2))
+    target = NvidiaSm90Target(vectorization_policy=FttVectorizationPolicy(lane_bytes=16, max_axes=2))
     candidates = target.propose_vectorization(module)
     point = next(point for point in candidates.selection_points if point.id == "vectorization.output")
     assert {candidate.id

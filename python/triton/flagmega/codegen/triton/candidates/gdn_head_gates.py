@@ -74,7 +74,7 @@ def _ref_derived(value, module):
     if isinstance(node.type, RefType) or node.op.startswith("refs."):
         return True
     # Follow zero-copy views, but stop at a producer that owns a fresh tensor.
-    if node.op in {"tensors.reshape", "tensors.view", "tensors.reinterpret", "ntt.view"}:
+    if node.op in {"tensors.reshape", "tensors.view", "tensors.reinterpret", "ftt.view"}:
         return any(_ref_derived(i, module) for i in node.inputs)
     return False
 

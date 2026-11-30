@@ -43,7 +43,7 @@ def graph(*, lanes=1, shared=False, swapped=False, distributed=False, dimension=
             total = self.input("total", sum_type)
             accumulator = self.input("accumulator", acc_type)
             gate = self.input("gate", output_type)
-            combined = fm.F.ntt.paged_attention_combine(maximum, total, accumulator, layout=("seq", "head", "dim"),
+            combined = fm.F.ftt.paged_attention_combine(maximum, total, accumulator, layout=("seq", "head", "dim"),
                                                         hidden_size=3 * dimension, output_data_type=dtype,
                                                         output_type=result_type, split_hierarchy_axis=0, split_count=2,
                                                         name="combined")
@@ -63,9 +63,9 @@ def graph(*, lanes=1, shared=False, swapped=False, distributed=False, dimension=
 def test_fuses_combine_sigmoid_mul_with_exact_output_contract(lanes, swapped, distributed, tmp_path):
     original = graph(lanes=lanes, swapped=swapped, distributed=distributed)
     result = fuse_distributed_ops(original, fusion_rules=fusion_rules())
-    assert result.node_map["result"].op == "ntt.paged_attention_gated_combine"
+    assert result.node_map["result"].op == "ftt.paged_attention_gated_combine"
     assert result.node_map["result"].type == original.node_map["result"].type
-    assert not any(node.op == "ntt.paged_attention_combine" for node in result.nodes)
+    assert not any(node.op == "ftt.paged_attention_combine" for node in result.nodes)
     assert result.node_map["result"].inputs == original.functions[0].parameters
     assert fuse_distributed_ops(result, fusion_rules=fusion_rules()) == result
     path = tmp_path / "fused.py"
@@ -87,15 +87,15 @@ def test_fuses_combine_sigmoid_mul_with_exact_output_contract(lanes, swapped, di
 def test_exported_attention_result_is_not_removed_or_recomputed():
     original = graph(shared=True)
     result = fuse_distributed_ops(original, fusion_rules=fusion_rules())
-    assert result.node_map["combined"].op == "ntt.paged_attention_combine"
-    assert not any(node.op == "ntt.paged_attention_gated_combine" for node in result.nodes)
+    assert result.node_map["combined"].op == "ftt.paged_attention_combine"
+    assert not any(node.op == "ftt.paged_attention_gated_combine" for node in result.nodes)
 
 
 def test_non_sigmoid_preops_are_not_reinterpreted_as_sigmoid():
     original = graph()
     nodes = tuple(replace(node, op="math.silu") if node.op == "math.sigmoid" else node for node in original.nodes)
     result = fuse_distributed_ops(fm.verify_module(replace(original, nodes=nodes)), fusion_rules=fusion_rules())
-    assert not any(node.op == "ntt.paged_attention_gated_combine" for node in result.nodes)
+    assert not any(node.op == "ftt.paged_attention_gated_combine" for node in result.nodes)
 
 
 def test_shared_attention_consumer_is_preserved():
@@ -105,7 +105,7 @@ def test_shared_attention_consumer_is_preserved():
     function = replace(original.functions[0], outputs=(*original.functions[0].outputs, shared.id))
     original = fm.verify_module(replace(original, nodes=(*original.nodes, shared), functions=(function, )))
     result = fuse_distributed_ops(original, fusion_rules=fusion_rules())
-    assert not any(node.op == "ntt.paged_attention_gated_combine" for node in result.nodes)
+    assert not any(node.op == "ftt.paged_attention_gated_combine" for node in result.nodes)
     assert result.node_map[source.id] == source
 
 
@@ -116,7 +116,7 @@ def test_shared_gate_input_survives():
     function = replace(original.functions[0], outputs=(*original.functions[0].outputs, shared.id))
     original = fm.verify_module(replace(original, nodes=(*original.nodes, shared), functions=(function, )))
     result = fuse_distributed_ops(original, fusion_rules=fusion_rules())
-    assert result.node_map["result"].op == "ntt.paged_attention_gated_combine"
+    assert result.node_map["result"].op == "ftt.paged_attention_gated_combine"
     assert result.node_map[shared.id] == shared
 
 
@@ -133,7 +133,7 @@ def test_formation_invalidates_only_replaced_and_removed_selections():
     assert {point.owner for point in result.selection_points} == set(original.functions[0].parameters)
     assert result.selections == tuple(record for point, record in zip(points, records)
                                       if point.owner in original.functions[0].parameters)
-    assert result.node_map["result"].op == "ntt.paged_attention_gated_combine"
+    assert result.node_map["result"].op == "ftt.paged_attention_gated_combine"
 
 
 @pytest.mark.parametrize("lanes", [1, 8])
@@ -142,9 +142,9 @@ def test_formation_invalidates_only_replaced_and_removed_selections():
 def test_standard_post_distribution_pipeline_fuses_before_local_passes(lanes, swapped, stop):
     original = replace(graph(lanes=lanes, swapped=swapped, distributed=True), stage="distributed")
     result = Compiler().compile(original, stop_after=stop).module
-    assert result.node_map["result"].op == "ntt.paged_attention_gated_combine"
+    assert result.node_map["result"].op == "ftt.paged_attention_gated_combine"
     assert result.node_map["result"].type == original.node_map["result"].type
-    assert not any(node.op == "ntt.paged_attention_combine" for node in result.nodes)
+    assert not any(node.op == "ftt.paged_attention_combine" for node in result.nodes)
 
 
 @pytest.mark.parametrize("stage", ["vector_contracts_lowered", "frozen_constants"])
@@ -152,7 +152,7 @@ def test_standard_post_distribution_pipeline_fuses_before_local_passes(lanes, sw
 def test_old_checkpoints_resume_attention_gate_fusion(stage, shared):
     original = replace(graph(lanes=8, distributed=True, shared=shared), stage=stage)
     result = Compiler().compile(original, stop_after="fuse-distributed-ops").module
-    assert any(node.op == "ntt.paged_attention_gated_combine" for node in result.nodes) != shared
+    assert any(node.op == "ftt.paged_attention_gated_combine" for node in result.nodes) != shared
     if shared:
         assert result.node_map["combined"].type == original.node_map["combined"].type
 
@@ -162,7 +162,7 @@ def test_post_distribution_fusion_checkpoint_is_resumable(tmp_path, use_output_s
     original = replace(graph(lanes=8, distributed=True), stage="distributed")
     compiler = Compiler()
     checkpoint = compiler.compile(original, stop_after="AutoDistributedPass").module
-    assert checkpoint.node_map["result"].op == "ntt.paged_attention_gated_combine"
+    assert checkpoint.node_map["result"].op == "ftt.paged_attention_gated_combine"
     source = fm.load_module(fm.emit_module(checkpoint, tmp_path / "input.py"))
     result = compiler.compile(source, stop_after=source.stage if use_output_stage else "AutoDistributedPass")
     assert result.module == source

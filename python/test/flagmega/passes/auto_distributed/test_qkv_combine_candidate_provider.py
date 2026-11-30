@@ -13,7 +13,7 @@ from triton.flagmega.passes.auto_distributed.providers import (
 class QKVCombineModule(fm.Module):
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="packed", entry="main")
+        super().__init__(dialect="ftt", stage="packed", entry="main")
 
     def forward(self):
         packed = fm.TupleType((
@@ -22,7 +22,7 @@ class QKVCombineModule(fm.Module):
             fm.tensor_type(fm.vector_type("bfloat16", (8, )), (1, 128)),
         ))
         qkv = self.input("qkv", packed)
-        combine = fm.F.ntt.packed_qkv_parallel_linear_combine(qkv, packed, name="combine")
+        combine = fm.F.ftt.packed_qkv_parallel_linear_combine(qkv, packed, name="combine")
         self.function("main", (qkv, ), (combine, ))
 
 
@@ -94,7 +94,7 @@ def test_combine_provider_consumes_partial_and_rebuilds_target_output_type():
     assert len(candidates) == 1
     assert candidates[0].input_types == (partial, )
     assert candidates[0].return_type == materialized
-    assert candidates[0].target_op == "ntt.packed_qkv_parallel_linear_combine"
+    assert candidates[0].target_op == "ftt.packed_qkv_parallel_linear_combine"
     assert candidates[0].target_attrs == {"output_type": materialized}
     assert PackedQKVParallelLinearCombineCandidateProvider.allows_partial_inputs
 

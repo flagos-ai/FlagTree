@@ -46,8 +46,8 @@ from triton.flagmega.passes.auto_distributed.realization import (
     DistributedReshardRealizationPolicy,
     DistributedReshardSourceKind,
     DistributedReshardUsageKind,
-    NttDistributedReshardRealizationPolicy,
-    PyNttDistributedReshardRealizationPolicy,
+    FttDistributedReshardRealizationPolicy,
+    PyFttDistributedReshardRealizationPolicy,
 )
 from triton.flagmega.passes.auto_distributed.qkv_rope_with_cache_provider import (
     QKVRoPEWithCacheCandidateProvider, )
@@ -62,7 +62,7 @@ from triton.flagmega.passes.auto_distributed.search import (
     solve_search_graph,
 )
 from triton.flagmega.passes.auto_distributed.policy import (
-    NttDistributionPolicy,
+    FttDistributionPolicy,
     lower_vectorization_contracts,
 )
 
@@ -83,7 +83,7 @@ __all__ = [
     "DistributedMaterializer",
     "DistributedOperationCostModel",
     "TypeInferenceCandidateProvider",
-    "NttDistributionPolicy",
+    "FttDistributionPolicy",
     "GatedNormApplyCandidateProvider",
     "NormApplyCandidateProvider",
     "NormStatsCandidateProvider",
@@ -97,8 +97,8 @@ __all__ = [
     "DistributedReshardRealizationPolicy",
     "DistributedReshardSourceKind",
     "DistributedReshardUsageKind",
-    "NttDistributedReshardRealizationPolicy",
-    "PyNttDistributedReshardRealizationPolicy",
+    "FttDistributedReshardRealizationPolicy",
+    "PyFttDistributedReshardRealizationPolicy",
     "QKVRoPEWithCacheCandidateProvider",
     "SearchGraph",
     "SearchResult",

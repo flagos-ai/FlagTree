@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 
 from triton.flagmega import ir as fm
-from triton.flagmega.passes.auto_distributed import PyNttDistributedReshardRealizationPolicy
+from triton.flagmega.passes.auto_distributed import PyFttDistributedReshardRealizationPolicy
 from triton.flagmega.passes.functions import propagate_post_auto_distributed_function_boundary_layouts
 
 
@@ -28,7 +28,7 @@ def _module(*, extra_raw_use=False, extra_cast_use=False, output_cast=False, out
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="distributed", entry="main")
+            super().__init__(dialect="ftt", stage="distributed", entry="main")
 
         def forward(self):
             parameter = self.input("parameter", full, id="parameter")
@@ -58,7 +58,7 @@ def _module(*, extra_raw_use=False, extra_cast_use=False, output_cast=False, out
 
 
 def _run(module):
-    return propagate_post_auto_distributed_function_boundary_layouts(module, PyNttDistributedReshardRealizationPolicy())
+    return propagate_post_auto_distributed_function_boundary_layouts(module, PyFttDistributedReshardRealizationPolicy())
 
 
 def test_raw_restore_materializes_only_owner_demand_before_bitcast():
@@ -106,7 +106,7 @@ def test_snapshot_survives_when_policy_would_choose_an_alias():
         DistributedReshardUsageKind,
     )
     original, owner, _ = _module()
-    policy = PyNttDistributedReshardRealizationPolicy()
+    policy = PyFttDistributedReshardRealizationPolicy()
     assert policy.classify(
         DistributedReshardRealizationContext(
             original.node_map["local"].type,

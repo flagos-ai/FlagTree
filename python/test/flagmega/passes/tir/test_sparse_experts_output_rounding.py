@@ -47,7 +47,7 @@ def graph(lanes, distributed, *, partial=False, round_weighted=False):
 def test_complete_combine_stores_requested_dtype_without_adapter(lanes, distributed, round_weighted, tmp_path):
     module = graph(lanes, distributed, round_weighted=round_weighted)
     lowered = lower_sparse_experts(module)
-    assert not any(n.op in {"tensors.cast", "ntt.vectorized_cast"} for n in lowered.nodes)
+    assert not any(n.op in {"tensors.cast", "ftt.vectorized_cast"} for n in lowered.nodes)
     owner = lowered.node_map["combined"]
     assert owner.op == "nn.sparse_experts_weighted_sum" and owner.attrs["cast_output"] is True
     assert owner.type == module.node_map["combined"].type
@@ -137,7 +137,7 @@ def test_device_complete_route_sum_rounds_once_and_preserves_guards(tmp_path, la
     )
     compiled = Compiler().compile(module).module
     definitions = {d.name: d.dispatch for d in compiled.kernel_definitions}
-    assert not any(d.semantic_op in {"tensors.cast", "ntt.vectorized_cast"} for d in definitions.values())
+    assert not any(d.semantic_op in {"tensors.cast", "ftt.vectorized_cast"} for d in definitions.values())
     sums = [d for d in definitions.values() if d.semantic_op == "nn.sparse_experts_weighted_sum"]
     assert len(sums) == 1 and sums[0].semantic_attrs["cast_output"] is True
     artifact = write_artifact(compiled, tmp_path / "artifact", target="nvidia-sm90", emit_executable=True)

@@ -26,7 +26,7 @@ def test_compute_tiles_are_independent_of_packing_atoms_and_support_tail_masks(n
             placement,
         ))
     result = fm.Node(
-        "result", "ntt.packed_matmul", ("lhs", "rhs"),
+        "result", "ftt.packed_matmul", ("lhs", "rhs"),
         fm.DistributedType(
             fm.tensor_type(fm.vector_type("bfloat16", (8, )), (1, n // 8)),
             (broadcast, split),

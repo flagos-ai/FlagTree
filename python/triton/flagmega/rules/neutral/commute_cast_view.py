@@ -24,7 +24,7 @@ def commute_cast_view_rules():
     return tuple(
         _rule(view, cast)
         for view in ("distributed.sharded_view", "tensors.bitcast")
-        for cast in ("tensors.cast", "ntt.vectorized_cast"))
+        for cast in ("tensors.cast", "ftt.vectorized_cast"))
 
 
 def _rule(view_op, cast_op):
@@ -50,7 +50,7 @@ def _rule(view_op, cast_op):
         try:
             if view_op == "distributed.sharded_view":
                 inverse_attrs = ({"new_type": source_type.dtype, "vectorize_axes": cast.attrs["vectorize_axes"]}
-                                 if cast_op == "ntt.vectorized_cast" else {"dtype": source_type.dtype})
+                                 if cast_op == "ftt.vectorized_cast" else {"dtype": source_type.dtype})
                 input_type = get_definition(cast_op).prepare((view, ), inverse_attrs).result_type
                 source_view = (value if value.type == input_type else make_node(
                     view_op, identity, (value, ), {"new_type": input_type}, {"formed_by": "CommuteCastView"}))
@@ -61,7 +61,7 @@ def _rule(view_op, cast_op):
                 # commutes with a numeric conversion here.
                 if _element(cast_type.dtype) != _element(result_type.dtype):
                     return view
-                if cast_op == "ntt.vectorized_cast" and set(normalize_axes(cast.attrs["vectorize_axes"],
+                if cast_op == "ftt.vectorized_cast" and set(normalize_axes(cast.attrs["vectorize_axes"],
                                                                            cast_type.rank)) != {cast_type.rank - 1}:
                     return view
                 narrow_dtype = _with_element(result_type.dtype, _element(source_type.dtype))
@@ -76,7 +76,7 @@ def _rule(view_op, cast_op):
                 }
                 if isinstance(result_type.dtype, VectorType):
                     replacement = make_node(
-                        "ntt.vectorized_cast", view.id, (source_view, ), {
+                        "ftt.vectorized_cast", view.id, (source_view, ), {
                             "new_type": result_type.dtype,
                             "vectorize_axes": (result_type.rank - 1, ),
                             **rounding_attrs(cast.attrs),

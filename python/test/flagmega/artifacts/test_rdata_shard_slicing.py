@@ -20,7 +20,7 @@ from triton.flagmega.artifacts import pack_rdata, verify_rdata
 from triton.flagmega.artifacts import rdata as rdata_module
 from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
 from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import NttBufferizationPolicy
+from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 
 def _sharded_module(placement, tensor, policies):
@@ -29,7 +29,7 @@ def _sharded_module(placement, tensor, policies):
     weight = builder.weight("weight", distributed, source="memory", key="weight", id="weight")
     builder.function("main", (), (weight, ))
     module = replace(builder.build(entry="main"), metadata={"launch_contract": {"grid_mesh": placement.to_data()}})
-    return NttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=4),
+    return FttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=4),
                                           rdata_chip_sharding=True)).bufferize(module)
 
 

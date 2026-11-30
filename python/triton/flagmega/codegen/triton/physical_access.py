@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Emit structured local-shard accesses for Triton package renderers.
 
-This is the renderer-side equivalent of reference/PyNTT's canonical access
-rewriter. Kernel algorithms are written over dense local coordinates. The
+Kernel algorithms are written over dense local coordinates. The
 buffer ABI decides whether those coordinates address a compact owner slice or
 must first be mapped into canonical-global storage.
 """

@@ -33,7 +33,7 @@ def _graph(*, extra_stats_user=False, reduce_op=fm.ReduceOp.SUM, zero_bias=False
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="frozen_constants", entry="main")
+            super().__init__(dialect="ftt", stage="frozen_constants", entry="main")
 
         def forward(self):
             partial = self.input("partial", partial_type, id="partial")
@@ -72,7 +72,7 @@ def test_fuses_single_use_partial_boxing_and_preserves_editable_contract():
     module = fuse_gather_reduce_norm_apply(_graph())
 
     output = module.node_map["output"]
-    assert output.op == "ntt.gather_reduce_norm_apply"
+    assert output.op == "ftt.gather_reduce_norm_apply"
     assert output.inputs == ("partial", "value", "scale", "bias")
     assert output.attrs["materialized_stats_type"].partial is None
     assert output.attrs["has_bias"] is True

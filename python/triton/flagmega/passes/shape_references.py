@@ -63,7 +63,7 @@ def rebind_shape_only_view_users(module, *, view_id, replacement_id):
     order = {n.id: i for i, n in enumerate(module.nodes)}
     anchor = min(users, key=lambda n: order[n.id]).id
     moving, active = set(), set()
-    allowed = {'ntt.vectorized_cast', 'tensors.cast', 'distributed.sharded_view', 'tensors.bitcast'}
+    allowed = {'ftt.vectorized_cast', 'tensors.cast', 'distributed.sharded_view', 'tensors.bitcast'}
 
     def dependencies(key):
         if key == view.id:

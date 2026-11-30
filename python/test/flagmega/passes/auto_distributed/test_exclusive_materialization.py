@@ -15,12 +15,12 @@ from triton.flagmega.passes.auto_distributed import (
 from triton.flagmega.passes.auto_distributed import (
     DistributedReshardUsageKind as Usage, )
 from triton.flagmega.passes.auto_distributed import (
-    NttDistributedReshardRealizationPolicy,
-    PyNttDistributedReshardRealizationPolicy,
+    FttDistributedReshardRealizationPolicy,
+    PyFttDistributedReshardRealizationPolicy,
 )
 
 MESH = fm.Placement((4, 8, 16), "cyx", "cbb")
-POLICIES = (NttDistributedReshardRealizationPolicy, PyNttDistributedReshardRealizationPolicy)
+POLICIES = (FttDistributedReshardRealizationPolicy, PyFttDistributedReshardRealizationPolicy)
 
 
 def qa_types(lanes=8):
@@ -64,7 +64,7 @@ def test_block_exclusive_transition_of_a_complete_chip_value_remains_view(policy
 def test_block_shard_coarsening_with_exclusive_owner_remains_chip_local_view():
     _, target = qa_types()
     source = replace(target, exclusive=None, axis_policies=(fm.SBP.broadcast(), fm.SBP.split_block_cyclic((1, 2), 1)))
-    assert PyNttDistributedReshardRealizationPolicy().classify(Context(source, target, Source.INTERNAL,
+    assert PyFttDistributedReshardRealizationPolicy().classify(Context(source, target, Source.INTERNAL,
                                                                        Usage.INTERNAL)) is Realization.SHARDED_VIEW
 
 
@@ -75,5 +75,5 @@ def test_changing_chip_granularity_is_not_proven_local_by_axis_owner_alone(kind)
     target = replace(source, axis_policies=(fm.SBP.broadcast(), fm.SBP.split_contiguous((0, ), 8)))
     assert fm.boxing_crossing_chip_axes(source, target) == (0, )
     expected = Realization.UNSUPPORTED if kind is Source.FUNCTION_PARAMETER else Realization.BOXING
-    assert PyNttDistributedReshardRealizationPolicy().classify(Context(source, target, kind,
+    assert PyFttDistributedReshardRealizationPolicy().classify(Context(source, target, kind,
                                                                        Usage.INTERNAL)) is expected

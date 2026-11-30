@@ -13,9 +13,9 @@ class PagedAttentionSplitSemanticTIRCandidateProvider:
     """Preserve partial/combine semantics until target implementation choice."""
 
     op_names = frozenset({
-        "ntt.paged_attention_partial",
-        "ntt.paged_attention_combine",
-        "ntt.paged_attention_gated_combine",
+        "ftt.paged_attention_partial",
+        "ftt.paged_attention_combine",
+        "ftt.paged_attention_gated_combine",
     })
 
     def propose(

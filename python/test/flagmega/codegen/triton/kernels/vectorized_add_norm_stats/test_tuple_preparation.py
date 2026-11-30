@@ -41,14 +41,14 @@ def materialized_call(round_lhs):
                                      fm.vector_type('float32', (4, )))
 
         attrs['pre_ops']['lhs'] = rounded
-    prepared = fm.get_definition('ntt.vectorized_add_norm_stats').prepare(inputs, attrs)
+    prepared = fm.get_definition('ftt.vectorized_add_norm_stats').prepare(inputs, attrs)
     parameters = {
         'family': 'vectorized_add_norm_stats', 'variant': 'local16_xor_fma', 'tile': 16, 'vector_schedule':
         {'contract': {'kind': 'typed_elements', 'lanes': (4, )}, 'physical': {'elements_per_program': 16}}
     }
     call = fm.Node(
         'paired', 'tir.call', ('lhs', 'rhs'), prepared.result_type, prepared.effect, {
-            'semantic_op': 'ntt.vectorized_add_norm_stats', 'semantic_attrs': prepared.attrs, 'candidate':
+            'semantic_op': 'ftt.vectorized_add_norm_stats', 'semantic_attrs': prepared.attrs, 'candidate':
             'tir.vectorized_add_norm_stats.local16_xor_fma', 'parameters': parameters, 'facts': {}
         })
     module = fm.IRModule('tir', 'selected', (*inputs, call), (fm.Function('main', ('lhs', 'rhs'), ('paired', )), ),

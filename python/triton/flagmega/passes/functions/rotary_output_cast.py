@@ -39,10 +39,10 @@ def absorb_rotary_output_casts(module):
             continue
         valid = True
         for cast in casts:
-            if cast.op not in {'tensors.cast', 'ntt.vectorized_cast'} or not cast.effect.is_pure:
+            if cast.op not in {'tensors.cast', 'ftt.vectorized_cast'} or not cast.effect.is_pure:
                 valid = False
                 break
-            if cast.op == 'ntt.vectorized_cast':
+            if cast.op == 'ftt.vectorized_cast':
                 rank = module.node_map[cast.inputs[0]].type.rank
                 if any(axis % rank != rank - 1 for axis in cast.attrs['vectorize_axes']):
                     valid = False

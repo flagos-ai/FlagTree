@@ -4,7 +4,7 @@
 from triton.flagmega import ir as fm
 from triton.flagmega import pattern_match as pm
 from triton.flagmega.ir.ops.nn.qkv_parallel_linear import QKVParallelLinear
-from triton.flagmega.rules.ntt.packing import NttPackingPolicy
+from triton.flagmega.rules.ftt.packing import FttPackingPolicy
 from triton.flagmega.targets import NvidiaSm90Target
 
 
@@ -59,16 +59,16 @@ def test_qkv_pattern_uses_named_parameter_info_before_and_after_packing():
     assert logical_pattern[QKVParallelLinear.q_weight] is q_weight
 
     target = NvidiaSm90Target()
-    policy = NttPackingPolicy(vector_bytes=16, k_pack=2)
+    policy = FttPackingPolicy(vector_bytes=16, k_pack=2)
     packed = policy.apply(policy.propose(logical, target), target)
     combine = packed.node_map["qkv.packed_combine"]
-    projection_pattern = pm.F.ntt.is_packed_qkv_parallel_linear(
+    projection_pattern = pm.F.ftt.is_packed_qkv_parallel_linear(
         num_heads=8,
         num_kv_heads=4,
         rhs_layout="k_major",
         call_name="projection",
     )
-    combine_pattern = pm.F.ntt.is_packed_qkv_parallel_linear_combine(
+    combine_pattern = pm.F.ftt.is_packed_qkv_parallel_linear_combine(
         projection_pattern,
         output_type=combine.type,
         call_name="combine",

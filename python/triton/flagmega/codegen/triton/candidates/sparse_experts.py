@@ -17,13 +17,13 @@ from .dense_matmul import _supports_reduction_order
 class SparseExpertsCandidateProvider:
     op_names = frozenset({
         "nn.sparse_experts_gate_up", "nn.sparse_experts_down", "nn.partitioned_sparse_experts_down",
-        "ntt.dispatched_experts_gate_up", "ntt.sparse_experts_down_combine", "nn.sparse_experts_dispatch",
+        "ftt.dispatched_experts_gate_up", "ftt.sparse_experts_down_combine", "nn.sparse_experts_dispatch",
         "nn.sparse_experts_weighted_sum"
     })
 
     def propose(self, node, context):
         family = {
-            "ntt.dispatched_experts_gate_up": "sparse_experts_gate_up", "ntt.sparse_experts_down_combine":
+            "ftt.dispatched_experts_gate_up": "sparse_experts_gate_up", "ftt.sparse_experts_down_combine":
             "sparse_experts_down"
         }.get(node.op, node.op.removeprefix("nn."))
         candidates = tuple(

@@ -18,7 +18,7 @@ def test_old_fusion_checkpoints_resume_into_one_group(old_stage):
             x = self.input("x", fm.tensor_type("float32", (8, )))
             self.function("main", (x, ), (x, ))
 
-    module = Graph(dialect="ntt", stage=old_stage, entry="main").build()
+    module = Graph(dialect="ftt", stage=old_stage, entry="main").build()
     result = Compiler().compile(module, stop_after="fuse-distributed-ops")
     assert result.module.stage == "distributed_ops_fused"
     assert [p.name for p in result.reports[0].pass_executions] == ["FuseDistributedOps"]

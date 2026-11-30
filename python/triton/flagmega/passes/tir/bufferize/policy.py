@@ -1,6 +1,6 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
-"""NTT physical bufferization and memory-hazard realization."""
+"""FTT physical bufferization and memory-hazard realization."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from triton.flagmega.passes.tir.bufferize.allocation_session import AllocationSe
 from triton.flagmega.passes.tir.plan_function_memory import plan_function_memory
 
 
-class NttBufferizationPolicy:
+class FttBufferizationPolicy:
 
     def __init__(self, options: BufferizationOptions, *, synchronization_protocol_provider=None) -> None:
         self.options = options
@@ -33,7 +33,7 @@ class NttBufferizationPolicy:
     def with_options(self, options):
         return type(self)(options, synchronization_protocol_provider=self.synchronization_protocol_provider)
 
-    def with_optimization_level(self, level: str) -> NttBufferizationPolicy:
+    def with_optimization_level(self, level: str) -> FttBufferizationPolicy:
         return self.with_options(replace(self.options, optimization_level=level))
 
     def _with_protocol(self, module):
@@ -160,4 +160,4 @@ class NttBufferizationPolicy:
         return asset.id
 
 
-__all__ = ["NttBufferizationPolicy"]
+__all__ = ["FttBufferizationPolicy"]

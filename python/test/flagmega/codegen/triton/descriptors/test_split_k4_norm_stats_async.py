@@ -36,7 +36,7 @@ def test_normal_split_k4_async_norm_stats_preserves_projection_boundary(tmp_path
     lhs = fm.Node("lhs", "math.add", ("value", "value"), prepared.result_type, prepared.effect, prepared.attrs)
     rhs = replace(nodes["rhs"], attrs={"name": "rhs"})
     addend = replace(nodes["addend"], attrs={"name": "addend"})
-    prepared = fm.get_definition("ntt.matmul_norm_stats").prepare(
+    prepared = fm.get_definition("ftt.matmul_norm_stats").prepare(
         (lhs, rhs, addend), {**nodes["result"].attrs, "reduction_order": order, "output_data_type": "bfloat16"})
     result = replace(nodes["result"], attrs=prepared.attrs, type=prepared.result_type, effect=prepared.effect)
     module = fm.verify_module(
@@ -55,7 +55,7 @@ def test_normal_split_k4_async_norm_stats_preserves_projection_boundary(tmp_path
     fm.emit_module(final, path)
     package = describe_tir_package(fm.load_module(path))
     call = next(c for c in package["render_calls"] if c.get("implementation") == name)
-    assert call["semantic_op"] == "ntt.matmul_norm_stats"
+    assert call["semantic_op"] == "ftt.matmul_norm_stats"
     assert call["accumulation_mode"] == "split_k4_mma"
     assert call["lhs_copy_kind"] == "async"
     assert call["lhs_stage_extent"] == 8192 and call["local_k_capacity"] == 6144

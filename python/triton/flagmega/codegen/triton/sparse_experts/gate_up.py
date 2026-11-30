@@ -6,7 +6,7 @@ from triton.flagmega.codegen.triton.physical_access import emit_local_scalar_off
 from triton.flagmega.codegen.triton.sparse_experts.common import last_axis_offset, stage_context
 from triton.flagmega.codegen.triton.sparse_experts.pipeline import pipeline_context
 from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
-from triton.flagmega.ir.ops.ntt.sparse_experts import DispatchedExpertsGateUp
+from triton.flagmega.ir.ops.ftt.sparse_experts import DispatchedExpertsGateUp
 
 
 def sparse_experts_gate_up_call(raw):

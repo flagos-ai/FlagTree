@@ -120,7 +120,7 @@ def test_explicit_vectorized_rope_compiles_through_tir_and_package_rendering(tmp
             table_type = fm.tensor_type(fm.vector_type("float32", (2, 8)), (1, 1, 1))
             cos = self.input("cos", table_type, id="cos")
             sin = self.input("sin", table_type, id="sin")
-            output = fm.F.ntt.vectorized_rope(value, cos, sin, name="output")
+            output = fm.F.ftt.vectorized_rope(value, cos, sin, name="output")
             self.function("main", (value, cos, sin), (output, ))
 
     compiled = Compiler().compile(Graph().build()).module
@@ -136,12 +136,12 @@ def test_explicit_vectorized_rope_compiles_through_tir_and_package_rendering(tmp
         seen.add(node_id)
         node = compiled.node_map[node_id]
         dispatch = fm.kernel_dispatch_for_call(compiled, node)
-        if dispatch is not None and dispatch.semantic_op == "ntt.vectorized_rope":
+        if dispatch is not None and dispatch.semantic_op == "ftt.vectorized_rope":
             dispatches.append(dispatch)
         pending.extend(node.inputs)
     assert len(dispatches) == 1
     dispatch = dispatches[0]
-    assert dispatch.semantic_op == "ntt.vectorized_rope"
+    assert dispatch.semantic_op == "ftt.vectorized_rope"
     assert dispatch.microkernel is not None
     assert dispatch.microkernel.family == "rope"
 

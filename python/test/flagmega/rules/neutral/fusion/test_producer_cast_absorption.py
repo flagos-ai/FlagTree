@@ -33,7 +33,7 @@ def embedding_graph(*, shared=None):
             view = fm.F.distributed.sharded_view(embedded, target, name='view')
             positions = fm.F.nn.rotary_embedding(view, state, head_dim=32, theta=10000., name='positions')
             cosine = fm.F.tensors.get_item(positions, index=0)
-            wide = fm.F.ntt.vectorized_cast(view, fm.vector_type('float32', (4, )), (1, ), name='wide')
+            wide = fm.F.ftt.vectorized_cast(view, fm.vector_type('float32', (4, )), (1, ), name='wide')
             outputs = [wide, cosine]
             if shared == 'exported':
                 outputs.append(view)
@@ -41,7 +41,7 @@ def embedding_graph(*, shared=None):
                 outputs.append(fm.F.math.add(view, view))
             self.function('main', (ids, weight, state), tuple(outputs))
 
-    return Graph(dialect='ntt', stage='frozen_constants', entry='main',
+    return Graph(dialect='ftt', stage='frozen_constants', entry='main',
                  metadata={'auto_distribution': {'placement': mesh.to_data()}}).build(), state_config
 
 
@@ -60,7 +60,7 @@ def dense_graph(*, shared=False, partial=False, k=32, n=32):
             x = self.input('x', x_type)
             weight = self.input('weight', weight_type)
             none = fm.F.builtin.none()
-            projection = fm.F.ntt.packed_matmul(
+            projection = fm.F.ftt.packed_matmul(
                 x, weight, none, none, output_data_type='bfloat16', name='projection', metadata={
                     'selected_vectorization': 'vectorization.matmul.n', 'selected_vector_axes': (1, ),
                     'selected_vector_lanes': (8, )
@@ -69,7 +69,7 @@ def dense_graph(*, shared=False, partial=False, k=32, n=32):
             wide = fm.F.tensors.cast(view, fm.vector_type('float32', (8, )) if partial else 'float32', name='wide')
             self.function('main', (x, weight), (wide, view) if shared else (wide, ))
 
-    return Graph(dialect='ntt', stage='frozen_constants', entry='main').build()
+    return Graph(dialect='ftt', stage='frozen_constants', entry='main').build()
 
 
 def rotary_graph(*, mixed=False, exported=False, cached=False, axes=(2, ), mixed_layout=False):
@@ -86,7 +86,7 @@ def rotary_graph(*, mixed=False, exported=False, cached=False, axes=(2, ), mixed
                                             name='rotary')
             fields = [fm.F.tensors.get_item(pair, index=i, name=f'field{i}') for i in range(2)]
             narrow = [
-                fm.F.ntt.vectorized_cast(field, fm.vector_type('bfloat16', (4, 4) if mixed_layout and i else (2, 8)),
+                fm.F.ftt.vectorized_cast(field, fm.vector_type('bfloat16', (4, 4) if mixed_layout and i else (2, 8)),
                                          axes, rounding_contract='preserve', name=f'narrow{i}')
                 for i, field in enumerate(fields)
             ]
@@ -99,7 +99,7 @@ def rotary_graph(*, mixed=False, exported=False, cached=False, axes=(2, ), mixed
 def test_embedding_shape_only_shared_view_absorbs_widening(tmp_path):
     source, config = embedding_graph()
     result = DataflowPass('Fuse', fusion_rules(), rewrite_constants=False).run(source)
-    assert not any(n.op in {'tensors.cast', 'ntt.vectorized_cast'} for n in result.nodes)
+    assert not any(n.op in {'tensors.cast', 'ftt.vectorized_cast'} for n in result.nodes)
     assert len([n for n in result.nodes if n.op == 'nn.embedding']) == 1
     assert result.node_map['positions'].effect == source.node_map['positions'].effect
     assert fm.load_module(fm.emit_module(result, tmp_path / 'embedding.py')).semantic_hash == result.semantic_hash
@@ -114,8 +114,8 @@ def test_embedding_shape_only_shared_view_absorbs_widening(tmp_path):
 def test_dense_bf16_materialization_survives_widening_epilogue(tmp_path):
     source = dense_graph()
     result = DataflowPass('Fuse', fusion_rules(), rewrite_constants=False).run(source)
-    assert not any(n.op in {'tensors.cast', 'ntt.vectorized_cast'} for n in result.nodes)
-    producer, = (n for n in result.nodes if n.op == 'ntt.packed_matmul')
+    assert not any(n.op in {'tensors.cast', 'ftt.vectorized_cast'} for n in result.nodes)
+    producer, = (n for n in result.nodes if n.op == 'ftt.packed_matmul')
     assert producer.attrs['output_data_type'] == 'bfloat16'
     assert producer.attrs['post_ops'][0].nodes[-1].op == 'tensors.cast'
     assert fm.load_module(fm.emit_module(result, tmp_path / 'dense.py')).semantic_hash == result.semantic_hash
@@ -132,7 +132,7 @@ def test_dense_bf16_materialization_survives_widening_epilogue(tmp_path):
 def test_rotary_absorbs_both_fields_at_single_original_state_read(tmp_path):
     source, config = rotary_graph()
     result = post_function_boundary_pack_propagation(source, NvidiaSm90Target())
-    assert not any(n.op in {'tensors.cast', 'ntt.vectorized_cast'} for n in result.nodes)
+    assert not any(n.op in {'tensors.cast', 'ftt.vectorized_cast'} for n in result.nodes)
     old, = (n for n in source.nodes if n.op == 'nn.rotary_embedding')
     new, = (n for n in result.nodes if n.op == 'nn.rotary_embedding')
     assert new.id == old.id and new.effect == old.effect and new.inputs == old.inputs
@@ -151,7 +151,7 @@ def test_rotary_absorbs_both_fields_at_single_original_state_read(tmp_path):
 def test_embedding_numeric_or_exported_old_values_are_preserved(kind):
     source, _ = embedding_graph(shared=kind)
     result = DataflowPass('Fuse', fusion_rules(), rewrite_constants=False).run(source)
-    assert result.node_map['wide'].op == 'ntt.vectorized_cast'
+    assert result.node_map['wide'].op == 'ftt.vectorized_cast'
 
 
 def test_dense_exported_bf16_view_is_preserved():
@@ -174,7 +174,7 @@ def test_rotary_observable_fp32_values_are_preserved(kind):
     result = post_function_boundary_pack_propagation(source, NvidiaSm90Target())
     producer, = (n for n in result.nodes if n.op == 'nn.rotary_embedding')
     assert producer.attrs.get('output_dtype', 'float32') == 'float32'
-    assert any(n.op in {'tensors.cast', 'ntt.vectorized_cast'} for n in result.nodes)
+    assert any(n.op in {'tensors.cast', 'ftt.vectorized_cast'} for n in result.nodes)
 
 
 def test_rotary_nontrailing_lane_cast_is_not_absorbed():
@@ -190,7 +190,7 @@ def test_ordinary_codegen_absorbs_cast_with_declared_store_dtype(kind, tmp_path)
     from triton.flagmega.compiler import Compiler
     source = embedding_graph()[0] if kind == 'embedding' else dense_graph() if kind == 'dense' else rotary_graph()[0]
     compiled = Compiler().compile(source).module
-    assert not any(k.dispatch.semantic_op in {'tensors.cast', 'ntt.vectorized_cast'}
+    assert not any(k.dispatch.semantic_op in {'tensors.cast', 'ftt.vectorized_cast'}
                    for k in compiled.kernel_definitions)
     artifact = write_artifact(compiled, tmp_path / kind, target='nvidia-sm90', emit_executable=True)
     text = (artifact / 'generated_kernels.py').read_text()
@@ -210,9 +210,9 @@ def test_ordinary_tma_codegen_preserves_projection_rounding(tmp_path):
     from triton.flagmega.compiler import Compiler
     compiled = Compiler().compile(dense_graph(k=2048, n=512)).module
     call, = (call for call in describe_tir_package(compiled)['render_calls']
-             if call['semantic_op'] == 'ntt.packed_matmul')
+             if call['semantic_op'] == 'ftt.packed_matmul')
     assert call['variant'] == 'packed_tensor_descriptor_smem_pipeline_gemv'
-    assert not any(k.dispatch.semantic_op in {'tensors.cast', 'ntt.vectorized_cast'}
+    assert not any(k.dispatch.semantic_op in {'tensors.cast', 'ftt.vectorized_cast'}
                    for k in compiled.kernel_definitions)
     artifact = write_artifact(compiled, tmp_path / 'tma', target='nvidia-sm90', emit_executable=True)
     source = (artifact / 'generated_kernels.py').read_text()
@@ -247,6 +247,6 @@ def test_unsupported_dense_variants_reject_widening_before_abi_access(variant):
     from triton.flagmega.errors import CodegenError
     with pytest.raises(CodegenError, match='has no BF16 projection widening epilogue'):
         _dense_matmul_call({
-            'semantic_op': 'ntt.packed_matmul', 'variant': variant, 'semantic_attrs':
+            'semantic_op': 'ftt.packed_matmul', 'variant': variant, 'semantic_attrs':
             {'output_data_type': 'bfloat16', 'post_ops': ('declared', )}
         })

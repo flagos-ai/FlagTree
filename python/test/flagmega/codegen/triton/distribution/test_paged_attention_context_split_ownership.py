@@ -74,7 +74,7 @@ def _split_plan_of(module, placements=QWEN3_MESH):
     """Run the real stage and read back the plan it recorded on the partial."""
 
     decomposed = get_stage("decompose-paged-attention").run(module, _MeshTarget(placements))
-    partial = next(node for node in decomposed.nodes if node.op == "ntt.paged_attention_partial")
+    partial = next(node for node in decomposed.nodes if node.op == "ftt.paged_attention_partial")
     return (
         int(partial.attrs["split_hierarchy_axis"]),
         int(partial.attrs["split_count"]),
@@ -129,14 +129,14 @@ def test_plan_is_independent_of_the_runtime_context_length(context_length):
 
 
 def test_split_plan_refuses_to_plan_without_the_attention_work():
-    from triton.flagmega.targets.pyntt import paged_attention_split_plan
+    from triton.flagmega.targets.pyftt import paged_attention_split_plan
 
     with pytest.raises(TypeError, match="PagedAttentionWork"):
         paged_attention_split_plan(QWEN3_MESH, None)
 
 
 def test_module_work_carries_the_gqa_group_and_cache_geometry():
-    from triton.flagmega.targets.pyntt import (
+    from triton.flagmega.targets.pyftt import (
         PagedAttentionWork,
         paged_attention_work,
     )
@@ -154,7 +154,7 @@ def test_module_work_carries_the_gqa_group_and_cache_geometry():
 
 
 def test_split_plan_still_rejects_an_unusable_mesh():
-    from triton.flagmega.targets.pyntt import (
+    from triton.flagmega.targets.pyftt import (
         paged_attention_split_plan,
         paged_attention_work,
     )
@@ -188,4 +188,4 @@ def test_stage_is_a_no_op_without_any_paged_attention():
 
     decomposed = get_stage("decompose-paged-attention").run(module, _MeshTarget(QWEN3_MESH))
 
-    assert not any(node.op.startswith("ntt.paged_attention") for node in decomposed.nodes)
+    assert not any(node.op.startswith("ftt.paged_attention") for node in decomposed.nodes)

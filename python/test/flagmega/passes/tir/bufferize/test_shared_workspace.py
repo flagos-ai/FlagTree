@@ -17,7 +17,7 @@ from triton.flagmega.ir.bufferization import (
 from triton.flagmega.ir import kernel_dispatch_of
 from triton.flagmega.passes.tir.bufferize import (
     BufferizationOptions,
-    NttBufferizationPolicy,
+    FttBufferizationPolicy,
 )
 
 
@@ -47,8 +47,8 @@ def _selected_module(*, source_alignment=16):
         ),
     )
     dispatch = fm.T.kernel_dispatch(
-        semantic_op="ntt.packed_qkv_parallel_linear_fused_rhs",
-        semantic_candidate="ntt.packed_qkv_parallel_linear",
+        semantic_op="ftt.packed_qkv_parallel_linear_fused_rhs",
+        semantic_candidate="ftt.packed_qkv_parallel_linear",
         arguments=("input", "fused_weight"),
         outputs=("output", ),
         semantic_attrs={
@@ -144,7 +144,7 @@ def _options(shared_bytes=8192, *, include_shared=True):
 
 
 def test_bufferize_sat_allocates_and_rebinds_microkernel_shared_buffers():
-    module = NttBufferizationPolicy(_options()).bufferize(_selected_module())
+    module = FttBufferizationPolicy(_options()).bufferize(_selected_module())
     plan = fm.verify_buffer_plan(module)
     function = module.prim_function_map["packed_qkv"]
     dispatch = kernel_dispatch_of(function)
@@ -161,16 +161,16 @@ def test_bufferize_sat_allocates_and_rebinds_microkernel_shared_buffers():
 
 def test_shared_workspace_requires_a_target_space_and_respects_capacity():
     with pytest.raises(IRVerificationError, match="no 'shared' memory space"):
-        NttBufferizationPolicy(_options(include_shared=False)).bufferize(_selected_module())
+        FttBufferizationPolicy(_options(include_shared=False)).bufferize(_selected_module())
     with pytest.raises(
             IRVerificationError,
             match="exceeds memory space 'shared'|SAT allocation",
     ):
-        NttBufferizationPolicy(_options(shared_bytes=1024)).bufferize(_selected_module())
+        FttBufferizationPolicy(_options(shared_bytes=1024)).bufferize(_selected_module())
 
 
 def test_transfer_source_alignment_is_propagated_to_actual_and_formal_buffers():
-    module = NttBufferizationPolicy(_options()).bufferize(_selected_module(source_alignment=512))
+    module = FttBufferizationPolicy(_options()).bufferize(_selected_module(source_alignment=512))
     plan = fm.verify_buffer_plan(module)
     actual = plan.buffer_map["fused_weight"]
     function = module.prim_function_map["packed_qkv"]

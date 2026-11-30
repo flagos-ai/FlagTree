@@ -14,8 +14,8 @@ from triton.flagmega.passes.auto_distributed.realization import (
     DistributedReshardRealizationContext as Context,
     DistributedReshardSourceKind as Source,
     DistributedReshardUsageKind as Usage,
-    NttDistributedReshardRealizationPolicy,
-    PyNttDistributedReshardRealizationPolicy,
+    FttDistributedReshardRealizationPolicy,
+    PyFttDistributedReshardRealizationPolicy,
 )
 from triton.flagmega.targets import NvidiaSm90Target
 
@@ -31,13 +31,13 @@ def _types():
 def test_canonical_internal_value_can_publish_at_a_function_return():
     broad, split = _types()
     context = Context(split, broad, Source.INTERNAL, Usage.FUNCTION_BOUNDARY)
-    assert PyNttDistributedReshardRealizationPolicy().classify(context) is Realization.SHARDED_VIEW
-    assert NttDistributedReshardRealizationPolicy().classify(context) is Realization.BOXING
+    assert PyFttDistributedReshardRealizationPolicy().classify(context) is Realization.SHARDED_VIEW
+    assert FttDistributedReshardRealizationPolicy().classify(context) is Realization.BOXING
 
 
 def test_function_return_does_not_turn_partial_or_unknown_parameter_storage_into_a_view():
     broad, split = _types()
-    policy = PyNttDistributedReshardRealizationPolicy()
+    policy = PyFttDistributedReshardRealizationPolicy()
     assert policy.classify(
         Context(replace(broad, partial=fm.SBP.partial((0, 1))), broad, Source.INTERNAL,
                 Usage.FUNCTION_BOUNDARY)) is Realization.BOXING
@@ -59,7 +59,7 @@ def residual_callee():
                     "selected_vector_axes": (1, ),
                     "selected_vector_lanes": (8, ),
                 })
-            combined = fm.F.ntt.add_norm_stats(computed, residual, axis=1, use_mean=False, name="combined")
+            combined = fm.F.ftt.add_norm_stats(computed, residual, axis=1, use_mean=False, name="combined")
             value = fm.F.tensors.get_item(combined, 0, name="value")
             stats = fm.F.tensors.get_item(combined, 1, name="stats")
             first = self.input("first", broad, id="first")
@@ -68,7 +68,7 @@ def residual_callee():
             self.function("layer", (x, residual), (value, stats), attrs={"reusable": True, "noinline": True})
             self.function("main", (first, second), (call, ))
 
-    return Graph(dialect="ntt", stage="stats_combined", entry="main").build()
+    return Graph(dialect="ftt", stage="stats_combined", entry="main").build()
 
 
 def test_default_search_does_not_force_add_stats_broadcast_at_a_callee_return():

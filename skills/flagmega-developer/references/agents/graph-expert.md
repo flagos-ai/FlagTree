@@ -50,7 +50,7 @@ repeat NUM/state/resource/profile qualification or new technical source review.
    candidates/TIR/planners/runtime and neighboring/unsupported cases; op+renderer is incomplete.
 2. Check complete entry/regions/loops/reachable callees after packing/layout fixed
    point, then distribution/target rewrites before TIR. Count typed identities,
-   including ntt.vectorized_cast; offline pure recipes may contain adapters,
+   including ftt.vectorized_cast; offline pure recipes may contain adapters,
    runtime-derived values may not become constants by printer/weight relabeling.
 3. Required conversion/selection/ordered-parts/lane semantics move into supported
    producer/consumer contracts before acceptance. Numerical pass, zero-copy lowering,

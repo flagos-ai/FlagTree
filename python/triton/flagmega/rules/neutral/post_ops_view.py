@@ -52,7 +52,7 @@ def post_ops_through_view_rules(op_names, supported, *, views=("distributed.shar
         _rule(op, view, cast, supported)
         for op in sorted(op_names)
         for view in views
-        for cast in ("tensors.cast", "ntt.vectorized_cast"))
+        for cast in ("tensors.cast", "ftt.vectorized_cast"))
 
 
 def _rule(op, view_op, cast_op, supported):

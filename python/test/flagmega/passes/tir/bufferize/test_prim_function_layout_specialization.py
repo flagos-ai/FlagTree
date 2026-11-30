@@ -4,7 +4,7 @@
 from triton.flagmega import ir as fm
 from triton.flagmega.passes.tir.bufferize import (
     BufferizationOptions,
-    NttBufferizationPolicy,
+    FttBufferizationPolicy,
 )
 
 
@@ -71,7 +71,7 @@ def _shared_unary_module():
 
 
 def test_bufferize_specializes_only_distinct_physical_layouts_and_preserves_reuse():
-    module = NttBufferizationPolicy(BufferizationOptions.generic()).bufferize(_shared_unary_module())
+    module = FttBufferizationPolicy(BufferizationOptions.generic()).bufferize(_shared_unary_module())
     plan = fm.verify_buffer_plan(module)
 
     callees = {node.id: str(node.attrs["callee"]) for node in module.nodes if node.op == "tir.call"}

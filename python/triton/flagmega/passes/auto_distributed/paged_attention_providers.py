@@ -35,13 +35,13 @@ class PagedAttentionPartialCandidateProvider(TypeInferenceCandidateProvider):
     """Infer partial-state candidates from available query layouts."""
 
     def __init__(self) -> None:
-        super().__init__(frozenset({"ntt.paged_attention_partial"}))
+        super().__init__(frozenset({"ftt.paged_attention_partial"}))
 
 
 class PagedAttentionCombineCandidateProvider(DistributedCandidateProviderBase):
     """Enumerate legal materialization/reduce-scatter output contracts."""
 
-    op_names = frozenset({"ntt.paged_attention_combine", "ntt.paged_attention_gated_combine"})
+    op_names = frozenset({"ftt.paged_attention_combine", "ftt.paged_attention_gated_combine"})
     allows_partial_inputs = True
     is_exhaustive = True
 
@@ -50,7 +50,7 @@ class PagedAttentionCombineCandidateProvider(DistributedCandidateProviderBase):
         context: DistributedCandidateContext,
     ) -> tuple[DistributedCandidate, ...]:
         node = context.source_call
-        gated = node.op == "ntt.paged_attention_gated_combine"
+        gated = node.op == "ftt.paged_attention_gated_combine"
         if len(context.available_input_types) != (4 if gated else 3):
             return ()
         expected = node.attrs.get("output_type")

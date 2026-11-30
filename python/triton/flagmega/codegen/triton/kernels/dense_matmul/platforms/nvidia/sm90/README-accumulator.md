@@ -2,7 +2,7 @@
 
 `packed_k_major_mma_accumulator` accepts scalar BF16 activations and a
 K-major `(8, 2, 8)` BF16 weight packet. Its semantic accumulator is FP32,
-including vector packets inferred from `ntt.packed_matmul`. The result stays
+including vector packets inferred from `ftt.packed_matmul`. The result stays
 FP32 unless a typed PostOps body contains the explicit final BF16 cast. In
 that case, the kernel rounds once at the store after the complete reduction.
 Shared/exported FP32 results and casts across Boxing remain separate. The

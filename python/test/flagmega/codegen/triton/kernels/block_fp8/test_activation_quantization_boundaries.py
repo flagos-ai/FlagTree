@@ -33,7 +33,7 @@ def test_bf16_activation_at_fp8_round_to_even_boundary(tmp_path, family, variant
 
     compiler = Compiler()
     proposed = compiler.compile(
-        Graph(dialect="ntt", stage="frozen_constants", entry="main").build(), stop_after="propose-tir").module
+        Graph(dialect="ftt", stage="frozen_constants", entry="main").build(), stop_after="propose-tir").module
     candidate = f"tir.{'block_fp8' if family == 'linear' else 'matmul_glu'}.{variant}"
     choices = [(point.id, candidate) for point in proposed.selection_points if any(value.id == candidate
                                                                                    for value in point.candidates)]

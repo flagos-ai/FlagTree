@@ -29,7 +29,7 @@ def projection(k, n, *, output_split=False):
                 fm.DistributedType(fm.tensor_type(fm.vector_type("bfloat16", (8, 2, 8)), (k // 16, n // 8)),
                                    (k_policy, n_policy), placement))
             none = fm.F.builtin.none()
-            partial = fm.F.ntt.packed_matmul(
+            partial = fm.F.ftt.packed_matmul(
                 lhs, rhs, none, none, output_data_type="bfloat16", name="projection", metadata={
                     "selected_vectorization": "vectorization.matmul.n",
                     "selected_vector_axes": (1, ),
@@ -38,7 +38,7 @@ def projection(k, n, *, output_split=False):
             result = fm.F.tensors.unpack(fm.F.distributed.boxing(partial, partial.type.tensor), axes=(1, ))
             self.function("main", (lhs, rhs), (result, ))
 
-    return Graph(dialect="ntt", stage="frozen_constants", entry="main",
+    return Graph(dialect="ftt", stage="frozen_constants", entry="main",
                  metadata={"auto_distribution": {"placement": placement.to_data()}}).build()
 
 

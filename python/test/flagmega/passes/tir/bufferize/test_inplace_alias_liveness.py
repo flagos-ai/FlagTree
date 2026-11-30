@@ -3,7 +3,7 @@
 
 from triton.flagmega import ir as fm
 from triton.flagmega.ir.bufferization import AliasKind
-from triton.flagmega.ir.ops.ntt.add_norm_stats import (
+from triton.flagmega.ir.ops.ftt.add_norm_stats import (
     AddNormStats, )
 
 

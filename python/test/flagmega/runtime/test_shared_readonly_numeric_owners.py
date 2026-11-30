@@ -18,7 +18,7 @@ from triton.flagmega.errors import ArtifactError
 from triton.flagmega.importer import DirectoryCheckpoint
 from triton.flagmega.passes.constants import freeze_constant_islands
 from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import NttBufferizationPolicy
+from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 from triton.flagmega.runtime.shared_readonly import SharedReadonlyPool, readonly_fingerprints
 from triton.flagmega.runtime.source_rdata import load_source_rdata
 
@@ -54,7 +54,7 @@ def fixture(tmp_path, *, later_owner_delta=0, zero=False):
     ]
     builder.function("main", (), outputs)
     module = freeze_constant_islands(builder.build(entry="main"))
-    module = NttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=4),
+    module = FttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=4),
                                             rdata_chip_sharding=True)).bufferize(module)
     return replace(module, stage="bufferized_tir"), checkpoint, np.concatenate(tuple(values.values())) * 2
 

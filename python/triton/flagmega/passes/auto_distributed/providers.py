@@ -1,6 +1,6 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
-"""Per-family NTT distributed candidate providers."""
+"""Per-family FTT distributed candidate providers."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ from triton.flagmega.ir.distributed_inference import (
 from triton.flagmega.ir.ops.math._quantized import matrix_width
 from triton.flagmega.ir.ops.math.matmul import SPLIT_K4_REDUCTION_ORDER
 from triton.flagmega.ir.ops.tensors._k_major import parse_k_major_layout
-from triton.flagmega.ir.ops.ntt.packed_qkv_parallel_linear_combine import (
+from triton.flagmega.ir.ops.ftt.packed_qkv_parallel_linear_combine import (
     can_materialize_packed_qkv, )
 from triton.flagmega.passes.auto_distributed.candidates import (
     DistributedCandidate,
@@ -575,7 +575,7 @@ def _is_scale_group_aligned_reduction(
 class PackedQKVParallelLinearCandidateProvider(DistributedCandidateProviderBase):
     """Couple Q/K/V K/N policies like the reference packed-QKV provider."""
 
-    op_names = frozenset({"ntt.packed_qkv_parallel_linear"})
+    op_names = frozenset({"ftt.packed_qkv_parallel_linear"})
     allows_partial_inputs = False
     is_exhaustive = True
 
@@ -821,7 +821,7 @@ def _target_qkv_cost(context, candidate):
 class PackedQKVParallelLinearCombineCandidateProvider(DistributedCandidateProviderBase):
     """Materialize all three Q/K/V partials through one collective boundary."""
 
-    op_names = frozenset({"ntt.packed_qkv_parallel_linear_combine"})
+    op_names = frozenset({"ftt.packed_qkv_parallel_linear_combine"})
     allows_partial_inputs = True
     is_exhaustive = True
 
@@ -1053,7 +1053,7 @@ class BinaryCandidateProvider(TypeInferenceCandidateProvider):
         "math.add",
         "math.mul",
         "math.vectorized_binary",
-        "ntt.vectorized_add_norm_stats",
+        "ftt.vectorized_add_norm_stats",
     })
 
     def __init__(self):

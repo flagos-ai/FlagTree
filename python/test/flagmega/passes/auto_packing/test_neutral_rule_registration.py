@@ -10,7 +10,7 @@ from triton.flagmega.targets import NvidiaSm90Target
 class _TupleProjection(fm.Module):
 
     def __init__(self, stage):
-        super().__init__(dialect="ntt", stage=stage, entry="main")
+        super().__init__(dialect="ftt", stage=stage, entry="main")
 
     def forward(self):
         first = self.input("first", fm.tensor_type("float32", (2, )), id="first")

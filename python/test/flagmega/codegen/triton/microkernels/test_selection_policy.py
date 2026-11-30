@@ -44,8 +44,8 @@ def test_agent_selection_materializes_microkernel_without_changing_semantic_tir(
     selected = fm.verify_module(_policy().apply(edited, target))
     dispatch = kernel_dispatch_of(selected.prim_function_map["packed_qkv"])
 
-    assert dispatch.semantic_op == "ntt.packed_qkv_parallel_linear_fused_rhs"
-    assert dispatch.semantic_candidate == "ntt.packed_qkv_parallel_linear"
+    assert dispatch.semantic_op == "ftt.packed_qkv_parallel_linear_fused_rhs"
+    assert dispatch.semantic_candidate == "ftt.packed_qkv_parallel_linear"
     assert dispatch.microkernel.implementation == "test.qkv.scalar"
     assert dispatch.microkernel.parameters == {"block_k": 64, "block_n": 8}
 

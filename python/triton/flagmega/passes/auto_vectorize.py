@@ -13,7 +13,7 @@ from triton.flagmega.passes.manager import PassManager
 from triton.flagmega.passes.rewriter import DataflowPass, EGraphRulesPass
 from triton.flagmega.passes.vector_layout import coordinate_layouts, region_candidates
 from triton.flagmega.rules import RewriteRule
-from triton.flagmega.rules.ntt.vectorize import VectorizeCandidate, VectorizeRuleRegistry
+from triton.flagmega.rules.ftt.vectorize import VectorizeCandidate, VectorizeRuleRegistry
 
 
 class AutoVectorizePass:

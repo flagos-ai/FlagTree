@@ -27,7 +27,7 @@ def test_packed_projection_only_accepts_its_declared_contract(source, output, pa
                 fm.DistributedType(fm.tensor_type(fm.vector_type(source, (8, 2, 8)), (reduction // 16, 4)), (kw, b),
                                    placement))
             none = fm.F.builtin.none()
-            y = fm.F.ntt.packed_matmul(
+            y = fm.F.ftt.packed_matmul(
                 x, w, none, none, output_data_type=output, fused_reduce=partitioned, name="projection", metadata={
                     "selected_vectorization": "vectorization.matmul.n",
                     "selected_vector_axes": (1, ),
@@ -35,7 +35,7 @@ def test_packed_projection_only_accepts_its_declared_contract(source, output, pa
                 })
             self.function("main", (x, w), (y, ))
 
-    module = Graph(dialect="ntt", stage="frozen_constants", entry="main",
+    module = Graph(dialect="ftt", stage="frozen_constants", entry="main",
                    metadata={"auto_distribution": {"placement": placement.to_data()}}).build()
     proposed = NvidiaSm90Target().propose_tir(module)
     point = next(p for p in proposed.selection_points if p.owner == "projection")

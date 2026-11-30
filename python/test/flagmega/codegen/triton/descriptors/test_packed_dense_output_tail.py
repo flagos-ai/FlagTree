@@ -23,7 +23,7 @@ def _projection(n, *, k=2048, cyclic=False):
         fm.DistributedType(fm.tensor_type(fm.vector_type("bfloat16", (8, 2, 8)), (k // 16, n // 8)), (broadcast, split),
                            placement))
     result = fm.Node(
-        "result", "ntt.packed_matmul", (lhs.id, rhs.id),
+        "result", "ftt.packed_matmul", (lhs.id, rhs.id),
         fm.DistributedType(fm.tensor_type(fm.vector_type("bfloat16", (8, )), (1, n // 8)), (broadcast, split),
                            placement), metadata={
                                "selected_vectorization": "vectorization.matmul.n",

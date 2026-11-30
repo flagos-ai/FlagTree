@@ -75,7 +75,7 @@ def graph(mode, lanes, sharded, large=False, *, external_plain=False, scalar_ref
                 outputs.append(unused)
             self.function('main', parameters, outputs)
 
-    return Graph(dialect='ntt', stage='distributed', entry='main',
+    return Graph(dialect='ftt', stage='distributed', entry='main',
                  metadata={'auto_distribution': {'placement': mesh.to_data()}}).build(), config
 
 

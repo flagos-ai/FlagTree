@@ -13,7 +13,7 @@ from triton.flagmega.evaluator.numpy_backend import iter_numpy_materialized_cons
 from triton.flagmega.evaluator.torch_backend import CheckpointWeightResolver, iter_materialized_constant_assets
 from triton.flagmega.importer import DirectoryCheckpoint, MemoryCheckpoint, TensorInfo
 from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import NttBufferizationPolicy
+from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 
 def mixed_recipe_module():
@@ -100,7 +100,7 @@ def test_source_publisher_materializes_only_numeric_outputs_of_a_mixed_recipe(tm
             return super().load_tensor(key, device=device)
 
     module = mixed_recipe_module()
-    module = NttBufferizationPolicy(BufferizationOptions.generic(alignment=4)).bufferize(module)
+    module = FttBufferizationPolicy(BufferizationOptions.generic(alignment=4)).bufferize(module)
     module = replace(module, stage="bufferized_tir")
     assets = tmp_path / "assets"
     index = pack_rdata(module, Checkpoint(root), assets)

@@ -8,7 +8,7 @@ from triton.flagmega.targets import NvidiaSm90Target
 class _Graph(fm.Module):
 
     def __init__(self, *, use_mean=False):
-        super().__init__(dialect="ntt", stage="frozen_constants", entry="main")
+        super().__init__(dialect="ftt", stage="frozen_constants", entry="main")
         self.use_mean = use_mean
 
     def forward(self):
@@ -33,7 +33,7 @@ class _Graph(fm.Module):
         residual = self.input("residual", value_type, id="residual")
         scale = self.input("scale", parameter_type, id="scale")
         bias = self.input("bias", parameter_type, id="bias")
-        result = fm.F.ntt.gather_reduce_add_norm_apply(
+        result = fm.F.ftt.gather_reduce_add_norm_apply(
             partial,
             residual,
             scale,

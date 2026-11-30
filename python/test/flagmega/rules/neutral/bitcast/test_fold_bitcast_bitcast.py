@@ -10,7 +10,7 @@ from triton.flagmega.rules.neutral.fold_bitcast_bitcast import (
 class _NestedBitcast(fm.Module):
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="boundary_layout_propagated", entry="main")
+        super().__init__(dialect="ftt", stage="boundary_layout_propagated", entry="main")
 
     def forward(self):
         source_dtype = fm.VectorType(fm.DType.FLOAT32, (2, 2))

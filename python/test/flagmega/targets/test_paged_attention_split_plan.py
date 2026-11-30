@@ -4,7 +4,7 @@
 import pytest
 
 from triton.flagmega import ir as fm
-from triton.flagmega.targets.pyntt import (
+from triton.flagmega.targets.pyftt import (
     PagedAttentionWork,
     paged_attention_split_plan,
 )

@@ -28,7 +28,7 @@ def _projection_graph(mesh, axes):
                                    (broadcast, fm.SBP.split_contiguous(axes, groups) if axes else broadcast), mesh),
                 id='w')
             no = fm.F.builtin.none()
-            projection = fm.F.ntt.packed_matmul(
+            projection = fm.F.ftt.packed_matmul(
                 x, w, no, no, output_data_type='float32', name='projection', metadata={
                     'selected_vectorization': 'vectorization.matmul.n', 'selected_vector_axes': (1, ),
                     'selected_vector_lanes': (8, )
@@ -67,7 +67,7 @@ def graph(case, *, shared=None, exported=None, boxing=False):
     target = replace(producer.type, axis_policies=(fm.SBP.broadcast(), target_policy))
     view = make_node('distributed.boxing' if boxing else 'distributed.sharded_view', 'view', (producer, ),
                      {'new_type': target}, {})
-    cast = make_node('ntt.vectorized_cast', 'rounded', (view, ),
+    cast = make_node('ftt.vectorized_cast', 'rounded', (view, ),
                      {'new_type': fm.vector_type('bfloat16', (8, )), 'vectorize_axes': (1, 1)}, {})
     nodes = [producer if n.id == producer.id else n for n in source.nodes] + [view, cast]
     outputs = [cast.id, source.functions[0].outputs[1]]
@@ -87,14 +87,14 @@ def test_rounding_fuses_at_producer_before_ownership_view(case, tmp_path):
     source = graph(case)
     result = fm.verify_module(
         fuse_packed_accumulator_casts(source, predicate=lambda n: 'offline_projection_weight_decode' in n.metadata))
-    assert not any(n.op in {'tensors.cast', 'ntt.vectorized_cast'} for n in result.nodes)
+    assert not any(n.op in {'tensors.cast', 'ftt.vectorized_cast'} for n in result.nodes)
     output = result.node_map['rounded']
     assert output.op == 'distributed.sharded_view'
     assert output.type == source.node_map['rounded'].type
     producer = result.node_map[output.inputs[0]]
-    assert producer.op == 'ntt.packed_matmul'
+    assert producer.op == 'ftt.packed_matmul'
     assert producer.attrs['output_data_type'] == 'float32'
-    assert producer.attrs['post_ops'][0].nodes[-1].op == 'ntt.vectorized_cast'
+    assert producer.attrs['post_ops'][0].nodes[-1].op == 'ftt.vectorized_cast'
     assert producer.type.axis_policies == source.node_map['projection'].type.axis_policies
     assert fm.logical_type(producer.type).dtype == fm.vector_type('bfloat16', (8, ))
     assert fuse_packed_accumulator_casts(result).semantic_hash == result.semantic_hash
@@ -117,7 +117,7 @@ def test_rounding_fuses_at_producer_before_ownership_view(case, tmp_path):
 def test_observable_wide_values_keep_the_original_contract(shared, exported):
     source = graph('coarsen', shared=shared, exported=exported)
     result = fm.verify_module(fuse_packed_accumulator_casts(source))
-    assert result.node_map['rounded'].op == 'ntt.vectorized_cast'
+    assert result.node_map['rounded'].op == 'ftt.vectorized_cast'
     assert result.node_map['projection'].type == source.node_map['projection'].type
     assert result.node_map['view'].type == source.node_map['view'].type
 
@@ -125,14 +125,14 @@ def test_observable_wide_values_keep_the_original_contract(shared, exported):
 def test_collective_boxing_is_not_a_coordinate_view():
     source = graph('coarsen', boxing=True)
     result = fm.verify_module(fuse_packed_accumulator_casts(source))
-    assert result.node_map['rounded'].op == 'ntt.vectorized_cast'
+    assert result.node_map['rounded'].op == 'ftt.vectorized_cast'
     assert not result.node_map['projection'].attrs.get('post_ops')
 
 
 def test_rejected_projection_predicate_preserves_the_chain():
     source = graph('coarsen')
     result = fm.verify_module(fuse_packed_accumulator_casts(source, predicate=lambda n: False))
-    assert result.node_map['rounded'].op == 'ntt.vectorized_cast'
+    assert result.node_map['rounded'].op == 'ftt.vectorized_cast'
     assert not result.node_map['projection'].attrs.get('post_ops')
 
 
@@ -187,7 +187,7 @@ def test_device_rounding_across_view_matches_unfused_kernel(case, tmp_path):
             dense = [d for d in module.kernel_definitions if d.dispatch.microkernel.family == 'dense_matmul']
             assert len(dense) == 1
             assert bool(dense[0].dispatch.semantic_attrs.get('post_ops')) == fused
-            assert (not any(d.dispatch.semantic_op == 'ntt.vectorized_cast'
+            assert (not any(d.dispatch.semantic_op == 'ftt.vectorized_cast'
                             for d in module.kernel_definitions)) == fused
             runtime = load(write_artifact(module, tmp_path / str(fused), target='nvidia-sm90', emit_executable=True),
                            device='cuda:0')

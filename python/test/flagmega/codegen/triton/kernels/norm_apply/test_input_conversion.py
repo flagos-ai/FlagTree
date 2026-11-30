@@ -46,7 +46,7 @@ def norm_graph(*, explicit, lanes=(), use_mean=False, round_before_scale=False, 
                 partial = fm.F.math.reduce_sum(parts, axes=(0, ), keep_dims=False)
                 if lanes:
                     partial = fm.F.tensors.pack(partial, axes=(-1, ), lanes=lanes)
-                combined = fm.F.ntt.add_norm_stats(partial, x, axis=-1, use_mean=use_mean)
+                combined = fm.F.ftt.add_norm_stats(partial, x, axis=-1, use_mean=use_mean)
                 x, stats = fm.F.tensors.get_items(combined, 0, 1)
                 material = x
             elif family == "stats":
@@ -121,7 +121,7 @@ def _compare_input_conversion(tmp_path, lanes, use_mean, round_before_scale, fam
                                virtual_dtype=virtual_dtype)).module
             except IRVerificationError as error:
                 if (explicit and family == "add" and use_mean
-                        and "No reviewed Triton TIR candidate was proposed for op 'ntt.add_norm_stats'" in str(error)):
+                        and "No reviewed Triton TIR candidate was proposed for op 'ftt.add_norm_stats'" in str(error)):
                     pytest.xfail(
                         "Existing SM90 add-norm-stats reference supports RMS only; LayerNorm device comparison is unavailable"
                     )
@@ -142,7 +142,7 @@ def _compare_input_conversion(tmp_path, lanes, use_mean, round_before_scale, fam
             Runtime.prepare(runtime, *arguments[-1])
             assert runtime.resource_report["spill_bytes"] == 0
             if not explicit:
-                assert not any(d.dispatch.semantic_op in {"tensors.cast", "ntt.vectorized_cast"}
+                assert not any(d.dispatch.semantic_op in {"tensors.cast", "ftt.vectorized_cast"}
                                for d in module.kernel_definitions)
                 expected_family = {
                     "local": "norm_apply", "stats": "gather_reduce_norm_apply", "add": "gather_reduce_add_norm_apply"

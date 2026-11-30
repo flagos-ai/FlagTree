@@ -13,7 +13,7 @@ def test_packed_descriptor_pipeline_survives_bufferization_and_package_render(pa
     package = describe_tir_package(module)
     call = next(value for value in package["render_calls"] if value["call"] == "projection.vectorized.compute")
 
-    assert call["semantic_op"] == "ntt.packed_matmul"
+    assert call["semantic_op"] == "ftt.packed_matmul"
     assert call["family"] == "dense_matmul"
     assert call["variant"] == ("packed_tensor_descriptor_smem_pipeline_gemv")
     assert call["host_tensor_descriptor_requests"] == ({

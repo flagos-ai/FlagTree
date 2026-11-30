@@ -60,7 +60,7 @@ def test_closed_rms_chain_has_explicit_full_row_operands_and_retains_raw(vector,
     assert match.tree_group_size == 16
     after = fuse_rms_packed_dense_glu(before, partial_group_size=32)
     fused = after.node_map['glu']
-    assert fused.op == 'ntt.rms_packed_dense_matmul_glu'
+    assert fused.op == 'ftt.rms_packed_dense_matmul_glu'
     assert len(fused.inputs) == 5
     assert fused.attrs['norm_partial_group_size'] == 32
     assert after.node_map['raw'] == before.node_map['raw']

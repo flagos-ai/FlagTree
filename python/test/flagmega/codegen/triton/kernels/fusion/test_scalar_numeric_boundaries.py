@@ -44,7 +44,7 @@ def graph(mode, *, shared=False):
 def test_conversion_is_in_owning_kernel_contract(mode, tmp_path):
     source = graph(mode)
     result = fm.verify_module(DataflowPass('Fuse', fusion_rules()).run(source))
-    assert not any(n.op in {'tensors.cast', 'ntt.vectorized_cast'} for n in result.nodes)
+    assert not any(n.op in {'tensors.cast', 'ftt.vectorized_cast'} for n in result.nodes)
     restored = fm.load_module(fm.emit_module(result, tmp_path / 'module.py'))
     assert restored.semantic_hash == result.semantic_hash
     from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
@@ -79,11 +79,11 @@ def test_lane_regrouping_is_not_admitted_as_coordinate_preserving():
         source.node_map['x'], type=replace(source.node_map['x'].type,
                                            tensor=fm.tensor_type(fm.vector_type('bfloat16', (2, 4)), (1, 1, 8))))
     broadcast = make_node('tensors.broadcast_to', 'broadcast', (x, ), {'shape': (1, 4, 8)}, {})
-    wide = make_node('ntt.vectorized_cast', 'wide', (broadcast, ),
+    wide = make_node('ftt.vectorized_cast', 'wide', (broadcast, ),
                      {'new_type': fm.vector_type('float32', (8, )), 'vectorize_axes': (2, 2)}, {})
     source = fm.verify_module(replace(source, nodes=(x, broadcast, wide)))
     result = fm.verify_module(DataflowPass('Fuse', fusion_rules()).run(source))
-    assert result.node_map['wide'].op == 'ntt.vectorized_cast'
+    assert result.node_map['wide'].op == 'ftt.vectorized_cast'
 
 
 def test_partial_reduction_does_not_absorb_numeric_boundaries():

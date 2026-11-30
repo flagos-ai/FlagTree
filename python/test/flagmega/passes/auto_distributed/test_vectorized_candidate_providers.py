@@ -30,7 +30,7 @@ def _module(
     )
     return (
         fm.IRModule(
-            "ntt",
+            "ftt",
             "packed",
             (*inputs, output),
             (fm.Function("main", tuple(value.id for value in inputs), (output.id, )), ),
@@ -100,7 +100,7 @@ def test_vectorized_cast_scales_the_selected_split_in_physical_lane_units():
     result = fm.tensor_type(fm.vector_type("float32", (4, )), (1, 16))
     value = _var("value", source)
     module, output = _module(
-        "ntt.vectorized_cast",
+        "ftt.vectorized_cast",
         (value, ),
         result,
         attrs={

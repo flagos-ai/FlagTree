@@ -6,7 +6,7 @@ import torch
 from triton.flagmega import ir as fm
 from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from triton.flagmega.passes import DataflowPass
-from triton.flagmega.rules.ntt.vectorize.propagation.concat import concat_propagation_rules
+from triton.flagmega.rules.ftt.vectorize.propagation.concat import concat_propagation_rules
 
 
 def _run(module):

@@ -18,7 +18,7 @@ from dataclasses import replace
 
 from triton.flagmega.ir import IRModule, Placement
 from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.targets.ntt_options import NttTargetOptions
+from triton.flagmega.targets.ftt_options import FttTargetOptions
 from triton.flagmega.targets.amd.capability import (
     AmdCapability,
     Gfx1100Capability,
@@ -45,7 +45,7 @@ from triton.flagmega.targets.nvidia.shared_layout import verify_shared_workspace
 
 
 class _AmdRdnaMachine:
-    """Physical services for an RDNA device, independent of NTT graph rules."""
+    """Physical services for an RDNA device, independent of FTT graph rules."""
 
     codegen_platform = "amd"
 
@@ -58,12 +58,12 @@ class _AmdRdnaMachine:
             verify_shared_workspaces(implementation_model)
         self._implementation_model = implementation_model
 
-    def default_ntt_options(self) -> NttTargetOptions:
+    def default_ftt_options(self) -> FttTargetOptions:
         # The placement is the on-chip physical block hierarchy ("bb") that tiles
         # a megakernel across the block grid of a single GPU -- not a device mesh.
         # It must stay non-degenerate (at least one block axis extent > 1) or the
         # paged-attention decomposition has no block axis to split across.
-        return NttTargetOptions(
+        return FttTargetOptions(
             placements=(Placement((8, 16), "yx", "bb"), ),
             vector_lane_bytes=16,
             vector_max_axes=1,
@@ -132,7 +132,7 @@ class _AmdRdnaMachine:
             identity=f"amd.{self.codegen_architecture}-target-op-cost/v0",
         )
 
-    def selection_policy(self, options: NttTargetOptions):
+    def selection_policy(self, options: FttTargetOptions):
         del options
         return CapabilitySelectionPolicy()
 
@@ -142,7 +142,7 @@ class _AmdRdnaMachine:
     def plan_launch(self, module, kernel_nodes) -> dict[str, object]:
         return _placeholder_launch_parameters(module, kernel_nodes)
 
-    def plan_codegen_package(self, module, kernel_nodes, options: NttTargetOptions) -> dict[str, object]:
+    def plan_codegen_package(self, module, kernel_nodes, options: FttTargetOptions) -> dict[str, object]:
         return _placeholder_codegen_package_plan(module, kernel_nodes, self.capability, options)
 
     def verify(
@@ -152,7 +152,7 @@ class _AmdRdnaMachine:
         target_name: str,
         target_backend: str,
         policy_version: str,
-        target_options: NttTargetOptions,
+        target_options: FttTargetOptions,
         implementation_model,
     ) -> None:
         if module.stage in {

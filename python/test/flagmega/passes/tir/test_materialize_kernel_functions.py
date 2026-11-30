@@ -173,8 +173,8 @@ def test_tuple_result_alias_contract_uses_named_kernel_abi():
         result_type,
         id="result",
         attrs={
-            "semantic_op": "ntt.matmul_norm_stats",
-            "semantic_candidate": "semantic.ntt.matmul_norm_stats",
+            "semantic_op": "ftt.matmul_norm_stats",
+            "semantic_candidate": "semantic.ftt.matmul_norm_stats",
             "semantic_parameters": {},
             "semantic_facts": {},
             "semantic_attrs": {

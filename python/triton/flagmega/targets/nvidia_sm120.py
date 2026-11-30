@@ -8,8 +8,8 @@ from typing import ClassVar
 from triton.flagmega.ir import Placement
 from triton.flagmega.targets.nvidia.capability import Sm90Capability
 from triton.flagmega.targets.nvidia.machine import NvidiaSm90Machine
-from triton.flagmega.targets.ntt_options import NttTargetOptions
-from triton.flagmega.targets.pyntt import PyNttTarget
+from triton.flagmega.targets.ftt_options import FttTargetOptions
+from triton.flagmega.targets.pyftt import PyFttTarget
 
 
 @dataclass(frozen=True)
@@ -34,9 +34,9 @@ class NvidiaSm120Machine(NvidiaSm90Machine):
     def __init__(self, capability=None, *, implementation_model=None):
         super().__init__(capability or Sm120Capability(), implementation_model=implementation_model)
 
-    def default_ntt_options(self):
+    def default_ftt_options(self):
         # Keep the persistent grid within the 36-SM RTX 5060 Ti's capacity.
-        return NttTargetOptions(
+        return FttTargetOptions(
             placements=(Placement((4, 8), "yx", "bb"), ),
             vector_lane_bytes=16,
             vector_max_axes=1,
@@ -45,9 +45,9 @@ class NvidiaSm120Machine(NvidiaSm90Machine):
         )
 
 
-class NvidiaSm120Target(PyNttTarget):
+class NvidiaSm120Target(PyFttTarget):
     name = "nvidia-sm120"
-    policy_version = "pyntt-nvidia-sm120/v1"
+    policy_version = "pyftt-nvidia-sm120/v1"
     codegen_platform = "nvidia"
     codegen_architecture = "sm120"
 

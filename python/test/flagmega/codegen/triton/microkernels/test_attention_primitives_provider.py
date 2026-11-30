@@ -93,7 +93,7 @@ def _context(op, attrs, *, arguments, outputs):
             "rope",
         ),
         (
-            "ntt.vectorized_rope",
+            "ftt.vectorized_rope",
             {},
             ("input", "cos", "sin"),
             ("result", ),

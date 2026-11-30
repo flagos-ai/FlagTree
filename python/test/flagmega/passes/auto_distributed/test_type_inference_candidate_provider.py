@@ -147,7 +147,7 @@ def test_vectorized_rope_provider_preserves_head_split_and_physical_lanes():
     query = fm.tensor_type(fm.vector_type("bfloat16", (8, )), (1, 16, 16))
     rotary = fm.tensor_type(fm.vector_type("float32", (2, 8)), (1, 1, 8))
     inputs = (_var("query", query), _var("cos", rotary), _var("sin", rotary))
-    module, rope = _single_call_module("ntt.vectorized_rope", inputs, query)
+    module, rope = _single_call_module("ftt.vectorized_rope", inputs, query)
     query_split = fm.DistributedType(
         query,
         (fm.SBP.broadcast(), fm.SBP.split_contiguous((1, ), 1), fm.SBP.broadcast()),
@@ -158,7 +158,7 @@ def test_vectorized_rope_provider_preserves_head_split_and_physical_lanes():
         (fm.SBP.broadcast(), fm.SBP.broadcast(), fm.SBP.broadcast()),
         PLACEMENT,
     )
-    provider = TypeInferenceCandidateProvider(frozenset({"ntt.vectorized_rope"}))
+    provider = TypeInferenceCandidateProvider(frozenset({"ftt.vectorized_rope"}))
 
     candidates = provider.get_candidates(
         DistributedCandidateContext(

@@ -58,12 +58,12 @@ def test_large_output_dense_projection_gets_shape_driven_k_major_candidate_after
             }
 
 
-def test_small_output_dense_projection_keeps_pyntt_k_major_default():
+def test_small_output_dense_projection_keeps_pyftt_k_major_default():
     proposed = Compiler().compile(_dense_projection_module(n=2048), stop_after="propose-packing").module
     point = next(point for point in proposed.selection_points if point.id == "packing.projection")
 
     assert point.default_candidate == "packing.k_major_n8_k16"
-    assert proposed.selection_map[point.id].policy.startswith("pyntt-auto-packing/")
+    assert proposed.selection_map[point.id].policy.startswith("pyftt-auto-packing/")
 
 
 def test_dense_projection_pack_is_an_editable_constant_graph_and_round_trips():
@@ -72,7 +72,7 @@ def test_dense_projection_pack_is_an_editable_constant_graph_and_round_trips():
     point = next(point for point in packed.selection_points if point.id == "packing.projection")
     projection = packed.node_map[point.owner]
 
-    assert projection.op == "ntt.packed_matmul"
+    assert projection.op == "ftt.packed_matmul"
     physical = packed.node_map[projection.inputs[1]]
     assert tuple(dimension.fixed_value for dimension in physical.type.shape) == (8, 1024)
     assert physical.type.dtype == fm.vector_type("bfloat16", (8, 2, 8))
@@ -121,7 +121,7 @@ def test_dense_projection_and_sampling_keep_vocab_output_sharded():
         stop_after="auto-distributed",
     ).module
     projection = next(node for node in distributed.nodes
-                      if node.op == "ntt.packed_matmul" and node.metadata.get("vectorization_root") == "projection")
+                      if node.op == "ftt.packed_matmul" and node.metadata.get("vectorization_root") == "projection")
 
     assert isinstance(projection.type, fm.DistributedType)
     # The following greedy sampler consumes vocab shards directly.  Keeping N

@@ -9,7 +9,7 @@ from triton.flagmega.passes.auto_distributed import (
     DistributedReshardRealizationContext,
     DistributedReshardSourceKind,
     DistributedReshardUsageKind,
-    PyNttDistributedReshardRealizationPolicy,
+    PyFttDistributedReshardRealizationPolicy,
 )
 from triton.flagmega.passes.auto_distributed.reshard import reshard_step_cost
 from triton.flagmega.passes.auto_distributed.reshard_cost import DistributedReshardCostModel
@@ -47,7 +47,7 @@ def test_exclusive_transition_is_a_sharded_view_with_sync_cost():
         DistributedReshardUsageKind.INTERNAL,
     )
 
-    assert PyNttDistributedReshardRealizationPolicy().classify(context) \
+    assert PyFttDistributedReshardRealizationPolicy().classify(context) \
         is DistributedReshardRealization.SHARDED_VIEW
     assert DistributedReshardCostModel(grid_synchronization_cost=2200).realization_cost(
         context, DistributedReshardRealization.SHARDED_VIEW) == 2200

@@ -27,7 +27,7 @@ def test_pointwise_crop_does_not_require_repacking_discarded_tail(op, extent, sh
             result = fm.F.tensors.slice_to_shape(fm.F.tensors.bitcast(unary, "bfloat16"), (1, extent))
             self.function("main", (value, ), (result, packed) if shared else (result, ))
 
-    original = Graph(dialect="ntt", stage="packed", entry="main").build()
+    original = Graph(dialect="ftt", stage="packed", entry="main").build()
     result = post_function_boundary_pack_propagation(original, NvidiaSm90Target())
     if not shared:
         assert not any(n.op in {"tensors.pack", "tensors.pad"} for n in result.nodes)

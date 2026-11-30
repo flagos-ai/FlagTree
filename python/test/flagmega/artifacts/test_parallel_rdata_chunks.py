@@ -14,7 +14,7 @@ from triton.flagmega import ir as fm
 from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
 from triton.flagmega.passes.constants import freeze_constant_islands
 from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import NttBufferizationPolicy
+from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 from .test_segment_content_digests import _cached_fixture
 from .helpers import make_add_module
@@ -59,7 +59,7 @@ def test_independent_recipes_materialize_concurrently(tmp_path, monkeypatch):
     weights = tuple(builder.weight(key, value_type, source="memory", key=key, id=key) for key in ("w0", "w1"))
     builder.function("main", (), weights)
     frozen = freeze_constant_islands(builder.build(entry="main"))
-    module = NttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=4),
+    module = FttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=4),
                                             rdata_chip_sharding=True)).bufferize(frozen)
     assert len(module.constant_recipes) == 2
     rendezvous = Barrier(2)

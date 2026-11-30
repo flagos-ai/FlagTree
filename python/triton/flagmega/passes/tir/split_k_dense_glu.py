@@ -6,7 +6,7 @@ from dataclasses import replace
 from triton.flagmega.errors import IRSchemaError
 from triton.flagmega.ir import DistributedType, Node, TupleType, get_definition, tensor_type, verify_module, ExecutionMesh
 from triton.flagmega.ir.distributed_inference import broadcast_ir_type
-from triton.flagmega.ir.ops.ntt.split_k_dense_glu import SplitKDenseGluProjection, SplitKDenseGluEpilogue
+from triton.flagmega.ir.ops.ftt.split_k_dense_glu import SplitKDenseGluProjection, SplitKDenseGluEpilogue
 from triton.flagmega.passes.auto_distributed.candidates import DistributedCandidate, DistributedCandidateProviderBase
 
 

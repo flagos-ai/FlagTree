@@ -7,9 +7,9 @@ from triton.flagmega.passes.functions.reduction_rounding import fuse_materialize
 from triton.flagmega.passes.tir.fuse_attention_gate import fuse_attention_gate
 from triton.flagmega.passes.tir.lower_sparse_experts import lower_sparse_experts
 from triton.flagmega.passes.tir.promote_partial_matmul import promote_partial_matmul
-from triton.flagmega.rules.ntt.fuse_gather_reduce_add_norm_apply import fuse_gather_reduce_add_norm_apply_rule
-from triton.flagmega.rules.ntt.fuse_gather_reduce_norm_apply import fuse_gather_reduce_norm_apply_rule
-from triton.flagmega.rules.ntt.fuse_gather_reduce_qkv_rope_with_cache import fuse_gather_reduce_qkv_rope_with_cache_rule
+from triton.flagmega.rules.ftt.fuse_gather_reduce_add_norm_apply import fuse_gather_reduce_add_norm_apply_rule
+from triton.flagmega.rules.ftt.fuse_gather_reduce_norm_apply import fuse_gather_reduce_norm_apply_rule
+from triton.flagmega.rules.ftt.fuse_gather_reduce_qkv_rope_with_cache import fuse_gather_reduce_qkv_rope_with_cache_rule
 
 
 def fuse_distributed_ops(module, *, fusion_rules=()):
@@ -27,7 +27,7 @@ def fuse_distributed_ops(module, *, fusion_rules=()):
     # Promotion may introduce a typed narrowing combine. Private statistics
     # consume it above; other materialized users retain ordinary boxing and
     # per-field rounding before target pre/post-op fusion.
-    from triton.flagmega.rules.ntt.packed_qkv_parallel_linear_combine import lower_packed_qkv_parallel_linear_combine_rule
+    from triton.flagmega.rules.ftt.packed_qkv_parallel_linear_combine import lower_packed_qkv_parallel_linear_combine_rule
     lowered = DataflowPass("LowerQKVMaterializationRounding",
                            (lower_packed_qkv_parallel_linear_combine_rule(materialize_rounding=True), ),
                            rewrite_constants=False).run(rewritten)

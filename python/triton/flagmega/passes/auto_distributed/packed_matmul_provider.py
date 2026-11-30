@@ -20,7 +20,7 @@ from triton.flagmega.ir import (
 )
 from triton.flagmega.ir.distributed_inference import broadcast_ir_type, tensor_of
 from triton.flagmega.ir.ops.core import tensor_nbytes
-from triton.flagmega.ir.ops.ntt.packed_matmul import PackedMatMul
+from triton.flagmega.ir.ops.ftt.packed_matmul import PackedMatMul
 from triton.flagmega.passes.auto_distributed.candidates import (
     DistributedCandidate,
     DistributedCandidateContext,

@@ -12,7 +12,7 @@ from triton.flagmega.rules.neutral import fold_pack_transpose_rule
 class _PackTranspose(fm.Module):
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="packed", entry="main")
+        super().__init__(dialect="ftt", stage="packed", entry="main")
 
     def forward(self):
         value = self.input("value", fm.tensor_type("bfloat16", (2, 4, 16)), id="value")
@@ -43,7 +43,7 @@ def test_fold_pack_transpose_remaps_non_identity_axis():
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="packed", entry="main")
+            super().__init__(dialect="ftt", stage="packed", entry="main")
 
         def forward(self):
             value = self.input("value", fm.tensor_type("float32", (2, 16)), id="value")

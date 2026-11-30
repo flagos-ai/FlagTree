@@ -56,7 +56,7 @@ def raw_call():
     return {
         'family': 'vectorized_add_norm_stats',
         'variant': 'local16_xor_fma',
-        'semantic_op': 'ntt.vectorized_add_norm_stats',
+        'semantic_op': 'ftt.vectorized_add_norm_stats',
         'semantic_attrs': {
             'binary_op': 'add', 'axis': -1, 'use_mean': False, 'rhs_pack': {'axes': (1, ), 'lanes': (4, )},
             'local_reduction_order': ORDER
@@ -84,7 +84,7 @@ def test_raw_vector_and_scalar_rhs_use_original_pack_mapping():
     assert '(shard_index) * 1' in result['stats']
     assert eval(result['stats_offset']) == 0
     assert result['fusion_lines'] == ()
-    assert raw['semantic_op'] == 'ntt.vectorized_add_norm_stats'
+    assert raw['semantic_op'] == 'ftt.vectorized_add_norm_stats'
     assert raw['outputs'][0]['formal'] == 'result_0'
 
 

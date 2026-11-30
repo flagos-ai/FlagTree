@@ -13,7 +13,7 @@ def test_closed_recipes_share_one_readonly_mapping_per_checkpoint_file(tmp_path,
     values = np.arange(64 * 8, dtype=np.float32).reshape(64, 8)
     backing = tmp_path / "storage.bin"
     backing.write_bytes(b"prefix!" + values.tobytes())
-    builder = fm.IRBuilder(dialect="ntt", stage="canonical_constants")
+    builder = fm.IRBuilder(dialect="ftt", stage="canonical_constants")
     weights = tuple(
         builder.weight(f"w{i}", fm.tensor_type("float32", (8, )), source="storage", key=f"w{i}", id=f"w{i}")
         for i in range(64))

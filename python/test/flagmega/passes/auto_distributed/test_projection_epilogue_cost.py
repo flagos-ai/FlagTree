@@ -17,7 +17,7 @@ from triton.flagmega.targets import NvidiaSm90Target
 class ProjectionNorm(fm.Module):
 
     def __init__(self, *, shared=False, width=2048, reduction=4096):
-        super().__init__(dialect="ntt", stage="stats_combined", entry="main")
+        super().__init__(dialect="ftt", stage="stats_combined", entry="main")
         self.shared, self.width, self.reduction = shared, width, reduction
 
     def forward(self):
@@ -28,8 +28,8 @@ class ProjectionNorm(fm.Module):
         scale = self.input("scale", fm.tensor_type(fm.vector_type("float32", (8, )), (self.width // 8, )))
         bias = self.input("bias", scale.type)
         none = fm.F.builtin.none()
-        projection = fm.F.ntt.packed_matmul(lhs, rhs, none, none, output_data_type="bfloat16", name="projection")
-        combined = fm.F.ntt.add_norm_stats(projection, residual, axis=1, use_mean=False, name="combined")
+        projection = fm.F.ftt.packed_matmul(lhs, rhs, none, none, output_data_type="bfloat16", name="projection")
+        combined = fm.F.ftt.add_norm_stats(projection, residual, axis=1, use_mean=False, name="combined")
         value = fm.F.tensors.get_item(combined, index=0, name="value")
         stats = fm.F.tensors.get_item(combined, index=1, name="stats")
         norm = fm.F.nn.norm_apply(value, stats, scale, bias, axis=1, epsilon=1e-6, use_mean=False, name="norm")
@@ -59,12 +59,12 @@ def test_projection_epilogue_has_operation_owned_joint_cost():
         replace(nodes[value], type=value_type)
         for value, value_type in zip(nodes["projection"].inputs, projection.input_types))
     addend = replace(nodes[nodes["combined"].inputs[1]], type=combined.input_types[1])
-    definition = fm.get_definition("ntt.matmul_norm_stats")
+    definition = fm.get_definition("ftt.matmul_norm_stats")
     attrs = definition.normalize_attrs(
         {"rhs_layout": "k_major", "axis": 1, "use_mean": False, "output_data_type": "bfloat16"})
     factors = definition.cost_factors((*inputs[:2], addend), attrs, combined.return_type)
     assert factors is not None
-    projection_factors = fm.get_definition("ntt.packed_matmul").cost_factors(inputs, nodes["projection"].attrs,
+    projection_factors = fm.get_definition("ftt.packed_matmul").cost_factors(inputs, nodes["projection"].attrs,
                                                                              projection.return_type)
     assert factors.simt_fma_operations == projection_factors.simt_fma_operations > 0
     assert factors.block_local_memory_load_bytes > projection_factors.block_local_memory_load_bytes
@@ -100,7 +100,7 @@ def test_joint_region_replaces_both_costs_in_solver_objective(monkeypatch, tmp_p
         solve_search_graph(graph, fixed_selections=fixed)
     report = (tmp_path / "Costs/Pick.txt").read_text()
     assert "Realized fusions (replace member operation costs):" in report
-    assert "projection,combined -> ntt.matmul_norm_stats:" in report
+    assert "projection,combined -> ftt.matmul_norm_stats:" in report
 
 
 def test_shared_projection_cannot_claim_epilogue_savings():

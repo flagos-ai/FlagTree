@@ -12,7 +12,7 @@ weight from chip-local storage instead.
 `_supports_descriptor_weight_storage`. Any other provider that can select the
 same `host_tensor_descriptor` implementations has to apply the same rule, or the
 storage cost reappears through whichever op that provider owns. On the 45-layer
-GLM-5.3 artifact the gap cost 2.1 GiB per chip through `ntt.matmul_norm_stats`.
+GLM-5.3 artifact the gap cost 2.1 GiB per chip through `ftt.matmul_norm_stats`.
 """
 
 from triton.flagmega import ir as fm
@@ -29,7 +29,7 @@ N = 32768
 
 
 class _ChipSplitProjectionNormStats(fm.Module):
-    """`ntt.matmul_norm_stats` whose packed weight is split across chips.
+    """`ftt.matmul_norm_stats` whose packed weight is split across chips.
 
     The output axis carries the chip split, so a single canonical map over this
     weight would oblige all four chips to hold the complete tensor. The
@@ -42,7 +42,7 @@ class _ChipSplitProjectionNormStats(fm.Module):
         # only in `_finalize_tir_package`, long after candidates are proposed.
         # A fixture that declares it would let the rule read a chip count the
         # pipeline cannot see, and pass while production stays broken.
-        super().__init__(dialect="ntt", stage="frozen_constants", entry="main")
+        super().__init__(dialect="ftt", stage="frozen_constants", entry="main")
 
     def forward(self):
         broadcast = fm.SBP.broadcast()
@@ -80,7 +80,7 @@ class _ChipSplitProjectionNormStats(fm.Module):
             ),
             id="addend",
         )
-        result = fm.F.ntt.matmul_norm_stats(
+        result = fm.F.ftt.matmul_norm_stats(
             lhs,
             rhs,
             addend,

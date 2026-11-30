@@ -7,7 +7,7 @@ from __future__ import annotations
 from math import prod
 
 from triton.flagmega.ir import DistributedType, Node, ReduceOp, SBPBroadCast, TupleType
-from triton.flagmega.ir.ops.ntt.add_norm_stats import (
+from triton.flagmega.ir.ops.ftt.add_norm_stats import (
     can_materialize_sum_partial, )
 from triton.flagmega.codegen.triton.vectorization import (
     configured_vector_schedule,
@@ -25,7 +25,7 @@ class AddNormStatsCandidateProvider:
     the concrete tile, launch requirements, and implementation template.
     """
 
-    op_names = frozenset({"ntt.add_norm_stats"})
+    op_names = frozenset({"ftt.add_norm_stats"})
 
     def propose(
         self,

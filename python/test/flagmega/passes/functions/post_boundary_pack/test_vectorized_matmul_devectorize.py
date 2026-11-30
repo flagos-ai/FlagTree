@@ -13,7 +13,7 @@ from triton.flagmega.targets import NvidiaSm90Target
 class _KDevectorizedMatMul(fm.Module):
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="boundary_layout_propagated", entry="main")
+        super().__init__(dialect="ftt", stage="boundary_layout_propagated", entry="main")
 
     def forward(self):
         vector = fm.vector_type("float32", (8, ))

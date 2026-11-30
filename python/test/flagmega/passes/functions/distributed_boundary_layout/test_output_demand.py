@@ -6,7 +6,7 @@ import torch
 from triton.flagmega import ir as fm
 from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from triton.flagmega.passes.auto_distributed import (
-    PyNttDistributedReshardRealizationPolicy, )
+    PyFttDistributedReshardRealizationPolicy, )
 from triton.flagmega.passes.functions import (
     function_nodes,
     propagate_post_auto_distributed_function_boundary_layouts,
@@ -35,7 +35,7 @@ def test_caller_output_demand_moves_reshard_into_callee_and_restores_raw_use():
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="distributed", entry="main")
+            super().__init__(dialect="ftt", stage="distributed", entry="main")
 
         def forward(self):
             layer_input = self.input("layer_input", source, id="layer_input")
@@ -56,7 +56,7 @@ def test_caller_output_demand_moves_reshard_into_callee_and_restores_raw_use():
     original = Graph().build()
     rewritten = propagate_post_auto_distributed_function_boundary_layouts(
         original,
-        PyNttDistributedReshardRealizationPolicy(),
+        PyFttDistributedReshardRealizationPolicy(),
     )
 
     layer = rewritten.function_map["layer"]
@@ -91,7 +91,7 @@ def test_tuple_caller_output_demand_retypes_only_selected_port():
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="distributed", entry="main")
+            super().__init__(dialect="ftt", stage="distributed", entry="main")
 
         def forward(self):
             layer_input = self.input("layer_input", source, id="layer_input")
@@ -117,7 +117,7 @@ def test_tuple_caller_output_demand_retypes_only_selected_port():
 
     rewritten = propagate_post_auto_distributed_function_boundary_layouts(
         Graph().build(),
-        PyNttDistributedReshardRealizationPolicy(),
+        PyFttDistributedReshardRealizationPolicy(),
     )
 
     layer = rewritten.function_map["layer"]

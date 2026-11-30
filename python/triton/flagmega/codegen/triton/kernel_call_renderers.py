@@ -3790,7 +3790,7 @@ def _repack_vector_coordinates(
     output_components: tuple[str, ...],
 ) -> tuple[tuple[str, ...], list[str]]:
     coordinates = list(base_coordinates)
-    from triton.flagmega.ir.ops.ntt.vectorized_cast import cast_vector_axes
+    from triton.flagmega.ir.ops.ftt.vectorized_cast import cast_vector_axes
     input_axes, output_axes = cast_vector_axes(input_lanes, output_lanes, axes, len(base_coordinates))
     components: list[str] = [""] * len(input_lanes)
     # Pack permits multiple lane groups on the same logical axis. Recover
@@ -4079,7 +4079,7 @@ def _dense_matmul_mma_call(raw) -> dict[str, object]:
 
 def _dense_matmul_call(raw) -> dict[str, object]:
     from triton.flagmega.codegen.triton.fusion import producer_post_program
-    if str(raw.get("semantic_op", "")) == "ntt.matmul_norm_stats":
+    if str(raw.get("semantic_op", "")) == "ftt.matmul_norm_stats":
         return _dense_matmul_norm_stats_call(raw)
     # A split carry is a different mathematical order, never an implementation
     # choice for relaxed or complete-K MMA semantics (including direct TIR).
@@ -4089,7 +4089,7 @@ def _dense_matmul_call(raw) -> dict[str, object]:
             or raw.get("facts", {}).get("split_k4_ordered_mma_accumulation") is True):
         if (not split_mode or raw.get("semantic_attrs", {}).get("reduction_order") != split_order
                 or raw.get("variant") != "packed_tensor_descriptor_smem_pipeline_gemv"
-                or raw.get("semantic_op") != "ntt.packed_matmul"
+                or raw.get("semantic_op") != "ftt.packed_matmul"
                 or raw.get("facts", {}).get("split_k4_ordered_mma_accumulation") is not True
                 or raw.get("facts", {}).get("ordered_mma_accumulation", False)):
             raise CodegenError("Split-K4 descriptor MMA requires its exact semantic order, variant, and unique fact.")
@@ -4588,7 +4588,7 @@ def _dense_matmul_norm_stats_call(raw) -> dict[str, object]:
     result_parameter = _parameter(raw, "outputs", "result_0")
     base_raw = {
         **dict(raw),
-        "semantic_op": "ntt.packed_matmul",
+        "semantic_op": "ftt.packed_matmul",
         "variant": base_variant,
         "outputs": ({**dict(result_parameter), "formal": "result"}, ),
         "parameters": {
@@ -4696,7 +4696,7 @@ def _dense_matmul_norm_stats_call(raw) -> dict[str, object]:
 def _dense_matmul_glu_call(raw) -> dict[str, object]:
     variant = str(raw["variant"])
     explicit_rms = raw.get("semantic_op") in {
-        "ntt.rms_packed_dense_matmul_glu", "ntt.partial_rms_packed_dense_matmul_glu"
+        "ftt.rms_packed_dense_matmul_glu", "ftt.partial_rms_packed_dense_matmul_glu"
     }
     source = _buffer(raw, "inputs", "raw" if explicit_rms else "value")
     gate_weight = _buffer(raw, "inputs", "gate_weight")
@@ -5044,7 +5044,7 @@ def _dense_matmul_glu_call(raw) -> dict[str, object]:
 
 def _explicit_rms_glu_stage(raw, source, call):
     """Serialize explicit normalization from actual planned buffer views."""
-    partial_input = raw.get("semantic_op") == "ntt.partial_rms_packed_dense_matmul_glu"
+    partial_input = raw.get("semantic_op") == "ftt.partial_rms_packed_dense_matmul_glu"
     formals = ("raw", "scale", "bias", "gate_weight", "up_weight")
     if partial_input:
         formals += ("partial_stats", )
@@ -6189,7 +6189,7 @@ def _rope_call(raw) -> dict[str, object]:
     result_abi = result["abi"]
     # VectorizedRoPE stores one or more VectorType lanes after the physical
     # tensor rank.  Iterate scalar payload coordinates so the same local-shard
-    # renderer handles both nn.rope and ntt.vectorized_rope.
+    # renderer handles both nn.rope and ftt.vectorized_rope.
     domain = _scalar_local_domain(result_abi, "rope_offsets")
     shape = _static_shape(result_abi, "logical_shape")
     if len(shape) < 3:

@@ -5,7 +5,7 @@ import torch
 
 from triton.flagmega import ir as fm
 from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
-from triton.flagmega.rules.ntt.packing import NttPackingPolicy
+from triton.flagmega.rules.ftt.packing import FttPackingPolicy
 from triton.flagmega.targets import NvidiaSm90Target
 
 
@@ -46,7 +46,7 @@ def _module(*, k: int = 128) -> fm.IRModule:
 
 
 def _pack(module: fm.IRModule) -> fm.IRModule:
-    policy = NttPackingPolicy(vector_bytes=16, k_pack=2)
+    policy = FttPackingPolicy(vector_bytes=16, k_pack=2)
     target = NvidiaSm90Target()
     return fm.verify_module(policy.apply(policy.propose(module, target), target))
 
@@ -83,6 +83,6 @@ def test_block_scaled_glu_packs_both_k_axes_and_preserves_evaluation():
 
 def test_block_scaled_glu_rejects_nonintegral_k_pack_without_partial_rewrite():
     module = _module(k=120)
-    policy = NttPackingPolicy(vector_bytes=16, k_pack=2)
+    policy = FttPackingPolicy(vector_bytes=16, k_pack=2)
 
     assert policy.candidate_points(module) == ()

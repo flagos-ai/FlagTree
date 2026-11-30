@@ -29,10 +29,10 @@ def attention_module(config):
                                    fm.Placement((8, 16), "yx", "bb")))
             state = self.input("state", config.ref_type)
             layer = fm.F.builtin.scalar_const(fm.tensor_type("int32", ()), 0)
-            partial = fm.F.ntt.paged_attention_partial(query, state, layer, scale=128**-.5,
+            partial = fm.F.ftt.paged_attention_partial(query, state, layer, scale=128**-.5,
                                                        layout=("seq", "head", "dim"), hidden_size=2048,
                                                        split_hierarchy_axis=0, split_count=8)
-            value = fm.F.ntt.paged_attention_combine(fm.F.tensors.get_item(partial,
+            value = fm.F.ftt.paged_attention_combine(fm.F.tensors.get_item(partial,
                                                                            0), fm.F.tensors.get_item(partial, 1),
                                                      fm.F.tensors.get_item(partial, 2), layout=("seq", "head", "dim"),
                                                      hidden_size=2048, output_data_type=query_type.dtype,

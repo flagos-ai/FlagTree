@@ -101,8 +101,8 @@ def test_all_current_semantic_families_are_explicitly_classified():
             "nn.rms_norm",
             "nn.rope",
             "nn.update_paged_attention_kv_cache",
-            "ntt.vectorized_cast",
-            "ntt.vectorized_rope",
+            "ftt.vectorized_cast",
+            "ftt.vectorized_rope",
             "tensors.pack",
             "tensors.bitcast",
             "tensors.reshape",
@@ -111,10 +111,10 @@ def test_all_current_semantic_families_are_explicitly_classified():
         assert isinstance(registry.try_get(op_name), TypeInferenceCandidateProvider)
     assert registry.try_get("nn.paged_attention") is None
     assert isinstance(
-        registry.try_get("ntt.paged_attention_partial"),
+        registry.try_get("ftt.paged_attention_partial"),
         PagedAttentionPartialCandidateProvider,
     )
     assert isinstance(
-        registry.try_get("ntt.paged_attention_combine"),
+        registry.try_get("ftt.paged_attention_combine"),
         PagedAttentionCombineCandidateProvider,
     )

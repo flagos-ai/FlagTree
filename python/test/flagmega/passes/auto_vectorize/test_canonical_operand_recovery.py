@@ -19,7 +19,7 @@ def boundary(dtype):
                 })
             self.function("main", (value, ), (result, ))
 
-    return Graph(dialect="ntt", stage="vectorized", entry="main").build()
+    return Graph(dialect="ftt", stage="vectorized", entry="main").build()
 
 
 def test_recover_operand_through_canonical_lane_view():

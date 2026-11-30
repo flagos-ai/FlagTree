@@ -9,7 +9,7 @@ from math import prod
 
 from triton.flagmega.ir import DistributedType, ReduceOp, TupleType
 from triton.flagmega.ir.distributed_inference import tensor_of
-from triton.flagmega.ir.ops.ntt.add_norm_stats import (
+from triton.flagmega.ir.ops.ftt.add_norm_stats import (
     can_materialize_sum_partial, )
 
 from .core import TritonCandidateContext, TritonCandidateProposal
@@ -18,7 +18,7 @@ from .core import TritonCandidateContext, TritonCandidateProposal
 class GatherReduceAddNormApplyCandidateProvider:
     """Bind a target-neutral fused collective to reviewed implementations."""
 
-    op_names = frozenset({"ntt.gather_reduce_add_norm_apply"})
+    op_names = frozenset({"ftt.gather_reduce_add_norm_apply"})
 
     def propose(
         self,

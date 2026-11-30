@@ -5,28 +5,28 @@ from triton.flagmega.codegen.triton.lowering import TritonTirLoweringPolicy
 from triton.flagmega.codegen.triton.selection import TritonTirSelectionPolicy
 from triton.flagmega.codegen.triton.microkernels import (
     TritonMicroKernelSelectionPolicy, )
-from triton.flagmega.passes.auto_distributed.policy import NttDistributionPolicy
-from triton.flagmega.passes.tir.bufferize import NttBufferizationPolicy
-from triton.flagmega.rules.ntt.packing import NttPackingPolicy
-from triton.flagmega.rules.ntt.vectorize.policy import NttVectorizationPolicy
+from triton.flagmega.passes.auto_distributed.policy import FttDistributionPolicy
+from triton.flagmega.passes.tir.bufferize import FttBufferizationPolicy
+from triton.flagmega.rules.ftt.packing import FttPackingPolicy
+from triton.flagmega.rules.ftt.vectorize.policy import FttVectorizationPolicy
 from triton.flagmega.targets import (
-    NttTarget,
+    FttTarget,
     NvidiaSm90Machine,
     NvidiaSm90Target,
-    PyNttTarget,
+    PyFttTarget,
 )
 from triton.flagmega.targets.selection import CapabilitySelectionPolicy
 
 
-def test_pyntt_backend_is_a_policy_facade_over_a_machine():
+def test_pyftt_backend_is_a_policy_facade_over_a_machine():
     target = NvidiaSm90Target()
 
-    assert isinstance(target, NttTarget)
-    assert isinstance(target, PyNttTarget)
+    assert isinstance(target, FttTarget)
+    assert isinstance(target, PyFttTarget)
     assert isinstance(target.machine, NvidiaSm90Machine)
-    assert isinstance(target.vectorization_policy, NttVectorizationPolicy)
-    assert isinstance(target.distribution_policy, NttDistributionPolicy)
-    assert type(target.packing_policy) is NttPackingPolicy
+    assert isinstance(target.vectorization_policy, FttVectorizationPolicy)
+    assert isinstance(target.distribution_policy, FttDistributionPolicy)
+    assert type(target.packing_policy) is FttPackingPolicy
     assert isinstance(target.selection_policy, CapabilitySelectionPolicy)
     assert isinstance(target.tir_selection_policy, TritonTirSelectionPolicy)
     assert isinstance(target.tir_lowering_policy, TritonTirLoweringPolicy)
@@ -34,10 +34,10 @@ def test_pyntt_backend_is_a_policy_facade_over_a_machine():
         target.microkernel_selection_policy,
         TritonMicroKernelSelectionPolicy,
     )
-    assert isinstance(target.bufferization_policy, NttBufferizationPolicy)
+    assert isinstance(target.bufferization_policy, FttBufferizationPolicy)
 
 
-def test_sm90_target_delegates_rule_registration_to_injected_ntt_policy():
+def test_sm90_target_delegates_rule_registration_to_injected_ftt_policy():
 
     class VectorPolicy:
 
@@ -54,7 +54,7 @@ def test_sm90_target_delegates_rule_registration_to_injected_ntt_policy():
     assert registry == ["rules", "propagation"]
 
 
-def test_generic_ntt_options_do_not_serialize_sm90_qkv_asset_geometry():
+def test_generic_ftt_options_do_not_serialize_sm90_qkv_asset_geometry():
     snapshot = NvidiaSm90Target().options.to_data()
 
     assert "packing_qkv_block_k" not in snapshot

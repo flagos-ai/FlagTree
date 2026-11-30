@@ -110,7 +110,7 @@ def test_qwen3_8_27b_sharded_codegen_uses_local_projection_and_state_abi():
 
     assert compiled.metadata["launch_contract"]["cooperative_grid"] is True
     assert compiled.selection_map["tir.input_norm.vectorized.compute"].candidate_id == (
-        "semantic.ntt.gather_reduce_norm_apply")
+        "semantic.ftt.gather_reduce_norm_apply")
     package = compiled.metadata["codegen_package_plan"]
     assert package["kind"] == "tir_call_graph"
 

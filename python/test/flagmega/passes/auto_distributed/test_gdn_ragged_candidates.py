@@ -7,7 +7,7 @@ import pytest
 from triton.flagmega import ir as fm
 from triton.flagmega.passes.auto_distributed import DistributedCandidateContext
 from triton.flagmega.passes.auto_distributed.providers import GdnConvolutionCandidateProvider, GdnRecurrentCandidateProvider
-from triton.flagmega.targets.pyntt_split import PyNttDistributedSplitCandidateProvider
+from triton.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
 from .test_candidate_provider import _provider_module
 
 
@@ -33,7 +33,7 @@ def context(family, mesh, physical):
         provider = GdnRecurrentCandidateProvider()
         reason = 'gdn-recurrent-head-sbp'
     module, call = _provider_module(op, inputs, output)
-    kwargs = {'split_candidate_provider': PyNttDistributedSplitCandidateProvider()} if physical else {}
+    kwargs = {'split_candidate_provider': PyFttDistributedSplitCandidateProvider()} if physical else {}
     ctx = DistributedCandidateContext(module, call, placement, tuple((value, ) for value in inputs), **kwargs)
     return ctx, provider, reason, attrs, state
 

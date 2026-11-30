@@ -25,12 +25,12 @@ def _graph(mode, exported=False):
             )
             x = self.input("x", value_type, id="x")
             if mode in {"pre", "pre_repeated"}:
-                producer = fm.F.ntt.vectorized_cast(x, fm.vector_type("float32", (2, 4)), (1, ), name="producer")
+                producer = fm.F.ftt.vectorized_cast(x, fm.vector_type("float32", (2, 4)), (1, ), name="producer")
                 root = (fm.F.math.vectorized_binary(producer, producer, binary_op="mul", name="root") if mode
                         == "pre_repeated" else fm.F.math.vectorized_unary(producer, unary_op="silu", name="root"))
             else:
                 producer = fm.F.math.vectorized_binary(x, x, binary_op="mul", name="producer")
-                root = fm.F.ntt.vectorized_cast(producer, fm.vector_type("float32", (2, 4)), (1, ), name="root")
+                root = fm.F.ftt.vectorized_cast(producer, fm.vector_type("float32", (2, 4)), (1, ), name="root")
             self.function("main", (x, ), (root, producer) if exported else (root, ))
 
     module = Graph(dialect="high_level", stage="frozen_constants", entry="main").build()

@@ -21,7 +21,7 @@ def _assert_same(module, rewritten, feeds):
 class _InputUnpackLayer(fm.Module):
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="packed", entry="main")
+        super().__init__(dialect="ftt", stage="packed", entry="main")
 
     def forward(self):
         packed_type = fm.tensor_type(fm.VectorType(fm.DType.FLOAT32, (4, )), (4, 4))
@@ -38,7 +38,7 @@ class _InputUnpackLayer(fm.Module):
 class _InputAndOutputUnpackLayer(fm.Module):
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="packed", entry="main")
+        super().__init__(dialect="ftt", stage="packed", entry="main")
 
     def forward(self):
         packed_type = fm.tensor_type(fm.VectorType(fm.DType.FLOAT32, (4, )), (4, 4))
@@ -87,7 +87,7 @@ def test_same_unpack_at_input_and_output_restores_original_value_inside_callee()
 class _InputPermuteWithRawUse(fm.Module):
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="packed", entry="main")
+        super().__init__(dialect="ftt", stage="packed", entry="main")
 
     def forward(self):
         source_type = fm.tensor_type("float32", (2, 3))
@@ -129,7 +129,7 @@ def test_input_permute_is_hoisted_and_raw_use_gets_inverse_permute():
 class _CallerPermuteDemand(fm.Module):
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="packed", entry="main")
+        super().__init__(dialect="ftt", stage="packed", entry="main")
 
     def forward(self):
         source_type = fm.tensor_type("float32", (2, 3))

@@ -35,7 +35,7 @@ def test_stats_publishes_internal_results(tmp_path, private_residual, dtype, var
             addend = fm.F.distributed.sharded_view(residual, broadcast)
             if private_residual:
                 addend = fm.F.math.silu(addend, name="private_residual")
-            combined = fm.F.ntt.add_norm_stats(
+            combined = fm.F.ftt.add_norm_stats(
                 value,
                 addend,
                 axis=-1,

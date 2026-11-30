@@ -3,7 +3,7 @@
 """Typed AutoVectorize decisions lowered to executable Triton schedules.
 
 Most semantic vector expressions are lowered to schedule contracts after
-AutoDistribution. Operations such as ``ntt.packed_matmul`` consume their typed
+AutoDistribution. Operations such as ``ftt.packed_matmul`` consume their typed
 Pack/Unpack boundaries directly and retain both the physical ``VectorType`` and
 this schedule contract. Unlike the old metadata hint, this object is part of
 the selected TIR ABI and must determine physical indexing/tile parameters in
@@ -29,10 +29,10 @@ ELEMENTWISE_OP_NAMES = frozenset({
     "math.silu",
     "math.vectorized_binary",
     "math.vectorized_unary",
-    "ntt.vectorized_cast",
+    "ftt.vectorized_cast",
     "tensors.cast",
 })
-_TYPED_LANE_OP_NAMES = ELEMENTWISE_OP_NAMES - {"ntt.vectorized_cast", "math.div", "math.exp", "math.sigmoid"}
+_TYPED_LANE_OP_NAMES = ELEMENTWISE_OP_NAMES - {"ftt.vectorized_cast", "math.div", "math.exp", "math.sigmoid"}
 
 
 def vectorization_contract(node: Node) -> dict[str, object]:
@@ -68,7 +68,7 @@ def vectorization_contract(node: Node) -> dict[str, object]:
             lanes = tuple(value_type.dtype.lanes)
             if len(set(axes)) == 1:
                 axes = (axes[0], ) * len(lanes)
-            kind = ("output_axis" if node.op == "ntt.packed_matmul" and all(axis == value_type.rank - 1
+            kind = ("output_axis" if node.op == "ftt.packed_matmul" and all(axis == value_type.rank - 1
                                                                             for axis in axes) else "axes")
             return {
                 "kind": kind, "axes": axes, "lanes": lanes, "lane_count": prod(lanes), "source_candidate":
@@ -90,7 +90,7 @@ def vectorization_contract(node: Node) -> dict[str, object]:
     # Explicit/propagated VectorizedCast is physical typed IR, not a scalar
     # equality witness. It can be authored without an AutoVectorize choice.
     # Its operation attributes and result type own the lane mapping.
-    if node.op == "ntt.vectorized_cast":
+    if node.op == "ftt.vectorized_cast":
         value_type = logical_type(node.type)
         if not isinstance(value_type, TensorType) or not isinstance(value_type.dtype, VectorType):
             raise IRVerificationError("VectorizedCast needs a vector result type.", node_id=node.id)
@@ -157,7 +157,7 @@ def vectorization_contract(node: Node) -> dict[str, object]:
             f"Node {node.id!r} vectorization axes {axes} exceed rank {value_type.rank}.",
             node_id=node.id,
         )
-    if node.op in {"math.matmul", "math.packed_dense_matmul", "ntt.packed_matmul"}:
+    if node.op in {"math.matmul", "math.packed_dense_matmul", "ftt.packed_matmul"}:
         kind = "output_axis"
         if any(axis != value_type.rank - 1 for axis in normalized_axes):
             raise IRVerificationError(
@@ -168,7 +168,7 @@ def vectorization_contract(node: Node) -> dict[str, object]:
     elif node.op in {
             "nn.norm_apply",
             "nn.rms_norm",
-            "ntt.gather_reduce_norm_apply",
+            "ftt.gather_reduce_norm_apply",
     }:
         kind = "reduction_axis"
         if any(axis != value_type.rank - 1 for axis in normalized_axes):

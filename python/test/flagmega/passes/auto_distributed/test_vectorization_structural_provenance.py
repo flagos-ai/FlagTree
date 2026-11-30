@@ -23,7 +23,7 @@ def test_layout_publication_is_not_reexecuted_as_its_semantic_provenance(adapter
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="norm_bindings_finalized", entry="main")
+            super().__init__(dialect="ftt", stage="norm_bindings_finalized", entry="main")
 
         def forward(self):
             stats = self.input("stats", source_type, id="stats")

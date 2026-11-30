@@ -12,18 +12,18 @@ from triton.flagmega.passes.functions.rotary_output_cast import absorb_rotary_ou
 from triton.flagmega.passes.rewriter import DataflowPass, EGraphRulesPass
 from triton.flagmega.rules.neutral import post_boundary_auto_packing_neutral_rules
 from triton.flagmega.rules.neutral.fuse_norm_stats_input_cast import fuse_norm_stats_input_cast_rule
-from triton.flagmega.rules.ntt.vectorize import VectorizeRuleRegistry
-from triton.flagmega.rules.ntt.vectorize.propagation.embedding import embedding_producer_rule
-from triton.flagmega.rules.ntt.vectorize.propagation.interleaved_projection import interleaved_projection_producer_rule
-from triton.flagmega.rules.ntt.vectorize.propagation.block_scaled_matmul import block_scaled_matmul_producer_rule
-from triton.flagmega.rules.ntt.vectorize.propagation.mhc_pre import mhc_pre_producer_rule
-from triton.flagmega.rules.ntt.vectorize.propagation.kda import kda_recurrent_producer_rule
-from triton.flagmega.rules.ntt.vectorize.propagation.kda_input_projection import (
+from triton.flagmega.rules.ftt.vectorize import VectorizeRuleRegistry
+from triton.flagmega.rules.ftt.vectorize.propagation.embedding import embedding_producer_rule
+from triton.flagmega.rules.ftt.vectorize.propagation.interleaved_projection import interleaved_projection_producer_rule
+from triton.flagmega.rules.ftt.vectorize.propagation.block_scaled_matmul import block_scaled_matmul_producer_rule
+from triton.flagmega.rules.ftt.vectorize.propagation.mhc_pre import mhc_pre_producer_rule
+from triton.flagmega.rules.ftt.vectorize.propagation.kda import kda_recurrent_producer_rule
+from triton.flagmega.rules.ftt.vectorize.propagation.kda_input_projection import (
     kda_input_projection_input_rule,
     kda_input_projection_producer_rule,
 )
-from triton.flagmega.rules.ntt.vectorize.propagation.reduce_sum import reduce_sum_producer_rule
-from triton.flagmega.rules.ntt.vectorize.propagation.rotary_embedding import rotary_embedding_producer_rule
+from triton.flagmega.rules.ftt.vectorize.propagation.reduce_sum import reduce_sum_producer_rule
+from triton.flagmega.rules.ftt.vectorize.propagation.rotary_embedding import rotary_embedding_producer_rule
 
 
 def post_function_boundary_pack_propagation(module: IRModule, target) -> IRModule:

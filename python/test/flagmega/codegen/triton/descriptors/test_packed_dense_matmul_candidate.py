@@ -15,7 +15,7 @@ def _packed_projection() -> fm.IRModule:
     )
     result = fm.Node(
         "result",
-        "ntt.packed_matmul",
+        "ftt.packed_matmul",
         (lhs.id, rhs.id),
         fm.tensor_type(fm.vector_type("bfloat16", (8, )), (1, 256)),
         metadata={
@@ -60,7 +60,7 @@ def _hybrid_split_packed_projection() -> fm.IRModule:
     )
     result = fm.Node(
         "result",
-        "ntt.packed_matmul",
+        "ftt.packed_matmul",
         (lhs.id, rhs.id),
         fm.DistributedType(
             fm.tensor_type(fm.vector_type("bfloat16", (8, )), (1, 256)),
@@ -274,7 +274,7 @@ def _chip_split_packed_projection() -> fm.IRModule:
     )
     result = fm.Node(
         "result",
-        "ntt.packed_matmul",
+        "ftt.packed_matmul",
         (lhs.id, rhs.id),
         fm.DistributedType(
             fm.tensor_type(fm.vector_type("bfloat16", (8, )), (1, 256)),

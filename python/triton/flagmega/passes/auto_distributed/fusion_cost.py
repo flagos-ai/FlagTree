@@ -5,7 +5,7 @@
 from dataclasses import dataclass, replace
 
 from triton.flagmega.ir import Node, get_definition
-from triton.flagmega.rules.ntt.lower_add_norm_stats import lower_add_norm_stats_rule
+from triton.flagmega.rules.ftt.lower_add_norm_stats import lower_add_norm_stats_rule
 
 
 @dataclass(frozen=True)
@@ -33,10 +33,10 @@ def candidate_fusions(graph):
     rule = lower_add_norm_stats_rule()
     result = []
     for consumer in graph.module.nodes:
-        if consumer.op != "ntt.add_norm_stats":
+        if consumer.op != "ftt.add_norm_stats":
             continue
         producer = nodes[consumer.inputs[0]]
-        if (producer.op != "ntt.packed_matmul" or producer.id in exported or producer.id in graph.constant_ids
+        if (producer.op != "ftt.packed_matmul" or producer.id in exported or producer.id in graph.constant_ids
                 or consumer.id in graph.constant_ids or users.get(producer.id) != [consumer.id]):
             continue
         invocations = graph.invocation_counts.get(consumer.id, 1)
@@ -61,7 +61,7 @@ def candidate_fusions(graph):
                                          attrs=cc.target_attrs or consumer.attrs)
                 region = replace(graph.module, nodes=(*operands, typed_producer, typed_consumer))
                 fused = rule.apply(typed_consumer, region)
-                if not isinstance(fused, Node) or fused.op != "ntt.matmul_norm_stats":
+                if not isinstance(fused, Node) or fused.op != "ftt.matmul_norm_stats":
                     continue
                 definition = get_definition(fused.op)
                 factors = definition.cost_factors(tuple(region.node_map[n] for n in fused.inputs), fused.attrs,
@@ -94,7 +94,7 @@ def _expert_candidate_fusions(graph, users, exported):
     from triton.flagmega.errors import IRSchemaError
     from triton.flagmega.ir import DistributedType
     from triton.flagmega.ir.op_fusion import has_ops
-    from triton.flagmega.ir.ops.ntt.sparse_experts import DispatchedExpertsGateUp, SparseExpertsDownCombine
+    from triton.flagmega.ir.ops.ftt.sparse_experts import DispatchedExpertsGateUp, SparseExpertsDownCombine
     from triton.flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsWeightedSum
 
     nodes = graph.module.node_map

@@ -8,7 +8,7 @@ from dataclasses import replace
 from triton.flagmega.errors import IRSchemaError
 from triton.flagmega.ir import verify_module, logical_type
 from triton.flagmega.ir.op_fusion import has_ops
-from triton.flagmega.ir.ops.ntt.paged_attention_gated_combine import PagedAttentionGatedCombine
+from triton.flagmega.ir.ops.ftt.paged_attention_gated_combine import PagedAttentionGatedCombine
 
 
 def _sigmoid(node):
@@ -48,7 +48,7 @@ def fuse_attention_gate(module):
             while value.op == "distributed.sharded_view" and uses[value.id] == 1 and not has_ops(value.attrs):
                 private.append(value.id)
                 value = nodes[value.inputs[0]]
-            if (value.op != "ntt.paged_attention_combine" or uses[value.id] != 1 or has_ops(value.attrs)
+            if (value.op != "ftt.paged_attention_combine" or uses[value.id] != 1 or has_ops(value.attrs)
                     or logical_type(value.type) != logical_type(root.type)):
                 continue
             arguments = (*(nodes[key] for key in value.inputs), gate)

@@ -17,7 +17,7 @@ def test_vector_cast_pattern_compares_canonical_nested_dtype_attributes(lanes):
             result = fm.F.tensors.cast(value, fm.vector_type("bfloat16", lanes), name="cast")
             self.function("main", (value, ), (result, ))
 
-    module = Module(dialect="ntt", stage="packed", entry="main").build()
+    module = Module(dialect="ftt", stage="packed", entry="main").build()
     pattern = pm.F.tensors.is_cast(dtype=fm.vector_type("bfloat16", lanes))
     assert pm.try_match_root(module.node_map["cast"], pattern, module) is not None
     wrong = pm.F.tensors.is_cast(dtype=fm.vector_type("float32", lanes))

@@ -19,7 +19,7 @@ def commute_vectorized_widening_before_broadcast(module, *, cast_id):
     """
     verify_module(module)
     cast = module.node_map.get(cast_id)
-    if (cast is None or cast.op != 'ntt.vectorized_cast' or len(cast.inputs) != 1 or not cast.effect.is_pure
+    if (cast is None or cast.op != 'ftt.vectorized_cast' or len(cast.inputs) != 1 or not cast.effect.is_pure
             or has_ops(cast.attrs)):
         raise IRSchemaError('Widening commute requires an unfused pure vectorized cast.')
     view = module.node_map[cast.inputs[0]]

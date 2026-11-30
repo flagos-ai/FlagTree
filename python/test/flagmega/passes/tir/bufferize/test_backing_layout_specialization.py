@@ -3,7 +3,7 @@
 """Equal capacity/strides do not erase a parent's shard-coordinate contract."""
 
 from triton.flagmega import ir as fm
-from triton.flagmega.passes.tir.bufferize import BufferizationOptions, NttBufferizationPolicy
+from triton.flagmega.passes.tir.bufferize import BufferizationOptions, FttBufferizationPolicy
 
 
 def test_binding_specializes_distinct_parent_backings_before_formal_buffers():
@@ -28,7 +28,7 @@ def test_binding_specializes_distinct_parent_backings_before_formal_buffers():
     first = b.call("tir.call", (plain, ), own, id="first", attrs={"callee": "shared"})
     second = b.call("tir.call", (view, ), own, id="second", attrs={"callee": "shared"})
     b.function("main", (x, y), (first, second))
-    result = NttBufferizationPolicy(BufferizationOptions.generic()).bufferize(b.build(entry="main"))
+    result = FttBufferizationPolicy(BufferizationOptions.generic()).bufferize(b.build(entry="main"))
     assert result.node_map["first"].attrs["callee"] != result.node_map["second"].attrs["callee"]
     assert len(result.prim_functions) == 2
     buffers = [f.runtime_parameters[0].buffers[0] for f in result.prim_functions]

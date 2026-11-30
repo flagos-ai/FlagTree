@@ -11,7 +11,7 @@ from triton.flagmega.passes.auto_distributed import (
     build_search_graph,
     solve_search_graph,
 )
-from triton.flagmega.passes.auto_distributed.realization import NttDistributedReshardRealizationPolicy
+from triton.flagmega.passes.auto_distributed.realization import FttDistributedReshardRealizationPolicy
 from triton.flagmega.targets import NvidiaSm90Target
 
 
@@ -37,7 +37,7 @@ def _fanout_graph(*, separate=False, reshape=False, boxing=False, invocations=1,
     target = NvidiaSm90Target()
     registry = DistributedCandidateProviderRegistry()
     target.register_auto_distributed_candidate_providers(registry)
-    policy = NttDistributedReshardRealizationPolicy() if boxing else target.distributed_reshard_realization_policy()
+    policy = FttDistributedReshardRealizationPolicy() if boxing else target.distributed_reshard_realization_policy()
     graph = build_search_graph(module, placement, registry, policy, target.distributed_reshard_cost_model())
     graph = replace(
         graph, buckets=tuple(
@@ -106,13 +106,13 @@ def test_tuple_value_publication_and_stats_reduce_share_source_completion():
             scale = self.input("scale", param, id="scale")
             bias = self.input("bias", param, id="bias")
             producer = fm.F.math.silu(x, name="producer")
-            combined = fm.F.ntt.add_norm_stats(producer, residual, axis=1, use_mean=False, name="combined")
+            combined = fm.F.ftt.add_norm_stats(producer, residual, axis=1, use_mean=False, name="combined")
             value = fm.F.tensors.get_item(combined, 0, name="value")
             stats = fm.F.tensors.get_item(combined, 1, name="stats")
             norm = fm.F.nn.norm_apply(value, stats, scale, bias, axis=1, epsilon=1e-6, use_mean=False, name="norm")
             self.function("main", (x, residual, scale, bias), (norm, ))
 
-    module = StatsFanout(dialect="ntt", stage="stats_combined", entry="main").build()
+    module = StatsFanout(dialect="ftt", stage="stats_combined", entry="main").build()
     target = NvidiaSm90Target()
     registry = DistributedCandidateProviderRegistry()
     target.register_auto_distributed_candidate_providers(registry)
@@ -205,7 +205,7 @@ def test_three_qkv_fields_publish_once_through_getitem_and_reshape():
             weights = tuple(
                 self.input(f"weight{i}", fm.tensor_type(weight_type, (2, n))) for i, n in enumerate((8, 4, 4)))
             none = fm.F.builtin.none()
-            qkv = fm.F.ntt.packed_qkv_parallel_linear(value, *weights, *((none, ) * 9), num_heads=4, num_kv_heads=2,
+            qkv = fm.F.ftt.packed_qkv_parallel_linear(value, *weights, *((none, ) * 9), num_heads=4, num_kv_heads=2,
                                                       output_data_type="bfloat16", name="qkv")
             outputs = []
             for index in range(3):

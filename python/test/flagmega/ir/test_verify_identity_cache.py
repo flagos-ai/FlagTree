@@ -68,4 +68,4 @@ def test_cached_module_still_checks_requested_stage_and_dialect():
     with pytest.raises(IRVerificationError, match="Expected stage"):
         verify_impl.verify_module(module, expected_stage="distributed")
     with pytest.raises(IRVerificationError, match="Expected dialect"):
-        verify_impl.verify_module(module, expected_dialect="ntt")
+        verify_impl.verify_module(module, expected_dialect="ftt")

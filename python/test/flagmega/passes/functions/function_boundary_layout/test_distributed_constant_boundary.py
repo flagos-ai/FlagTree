@@ -6,7 +6,7 @@ import torch
 from triton.flagmega import ir as fm
 from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from triton.flagmega.passes.auto_distributed import (
-    PyNttDistributedReshardRealizationPolicy, )
+    PyFttDistributedReshardRealizationPolicy, )
 from triton.flagmega.passes.functions import (
     propagate_post_auto_distributed_function_boundary_layouts, )
 
@@ -36,7 +36,7 @@ def _constant_weight_module():
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="distributed", entry="main")
+            super().__init__(dialect="ftt", stage="distributed", entry="main")
 
         def forward(self):
             parameter = self.input("weight", broadcast, id="layer_weight")
@@ -78,7 +78,7 @@ def test_constant_boundary_boxing_becomes_caller_sharded_view():
     original = _constant_weight_module()
     rewritten = propagate_post_auto_distributed_function_boundary_layouts(
         original,
-        PyNttDistributedReshardRealizationPolicy(),
+        PyFttDistributedReshardRealizationPolicy(),
     )
 
     assert "layer_weight.local" not in rewritten.node_map
@@ -103,7 +103,7 @@ def test_mixed_parameter_uses_get_an_explicit_logical_restore():
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="distributed", entry="main")
+            super().__init__(dialect="ftt", stage="distributed", entry="main")
 
         def forward(self):
             parameter = self.input("value", broadcast, id="layer_value")
@@ -122,7 +122,7 @@ def test_mixed_parameter_uses_get_an_explicit_logical_restore():
     module = Graph().build()
     rewritten = propagate_post_auto_distributed_function_boundary_layouts(
         module,
-        PyNttDistributedReshardRealizationPolicy(),
+        PyFttDistributedReshardRealizationPolicy(),
     )
 
     assert rewritten != module

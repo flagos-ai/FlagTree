@@ -10,7 +10,7 @@ from triton.flagmega.ir import DistributedType, VectorType, verify_module
 from triton.flagmega.ir.distributed_inference import tensor_of
 from triton.flagmega.ir.op_fusion import has_ops
 from triton.flagmega.ir.ops.nn.sparse_experts_combine import SparseExpertsWeightedSum
-from triton.flagmega.ir.ops.ntt.sparse_experts import DispatchedExpertsGateUp, SparseExpertsDownCombine
+from triton.flagmega.ir.ops.ftt.sparse_experts import DispatchedExpertsGateUp, SparseExpertsDownCombine
 from triton.flagmega.rules.neutral._utility import make_node
 
 
@@ -34,7 +34,7 @@ def lower_sparse_experts(module):
         if local.type != node.type:
             dtype = tensor_of(node.type).dtype
             if isinstance(dtype, VectorType):
-                local = make_node("ntt.vectorized_cast", node.id, (local, ),
+                local = make_node("ftt.vectorized_cast", node.id, (local, ),
                                   {"new_type": dtype, "vectorize_axes": (-1, )}, node.metadata)
             else:
                 local = make_node("tensors.cast", node.id, (local, ), {"dtype": dtype}, node.metadata)
@@ -66,7 +66,7 @@ def lower_sparse_experts(module):
             definition = SparseExpertsDownCombine
             arguments = (*(sources[key] for key in producer.inputs), inputs[1])
             attrs = {**producer.attrs, **node.attrs}
-        elif node.op in {"tensors.cast", "ntt.vectorized_cast"} and producer.op == SparseExpertsDownCombine.op_name:
+        elif node.op in {"tensors.cast", "ftt.vectorized_cast"} and producer.op == SparseExpertsDownCombine.op_name:
             definition = SparseExpertsDownCombine
             arguments = tuple(sources[key] for key in producer.inputs)
             attrs = {**producer.attrs, "output_dtype": tensor_of(node.type).dtype, "cast_output": True}

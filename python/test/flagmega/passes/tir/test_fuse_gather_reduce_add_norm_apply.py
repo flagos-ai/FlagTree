@@ -27,14 +27,14 @@ def _graph(*, export_stats=False, second_stats_projection=False):
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="frozen_constants", entry="main")
+            super().__init__(dialect="ftt", stage="frozen_constants", entry="main")
 
         def forward(self):
             partial = self.input("partial", partial_type, id="partial")
             residual = self.input("residual", value_type, id="residual")
             scale = self.input("scale", parameter_type, id="scale")
             bias = self.input("bias", parameter_type, id="bias")
-            combine = fm.F.ntt.add_norm_stats(
+            combine = fm.F.ftt.add_norm_stats(
                 partial,
                 residual,
                 axis=-1,
@@ -96,7 +96,7 @@ def _sharded_value_graph(*, export_adapted_value=False, reversible_addend_view=F
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="frozen_constants", entry="main")
+            super().__init__(dialect="ftt", stage="frozen_constants", entry="main")
 
         def forward(self):
             partial = self.input("partial", partial_type, id="partial")
@@ -109,7 +109,7 @@ def _sharded_value_graph(*, export_adapted_value=False, reversible_addend_view=F
             bias = self.input("bias", parameter_type, id="bias")
             combine_addend = (fm.F.distributed.sharded_view(residual, coarse_value_type, name="coarse_residual")
                               if reversible_addend_view else residual)
-            combine = fm.F.ntt.add_norm_stats(
+            combine = fm.F.ftt.add_norm_stats(
                 partial,
                 combine_addend,
                 axis=-1,
@@ -142,7 +142,7 @@ def test_fuses_exact_value_and_stats_projections_into_two_result_op():
     module = fuse_gather_reduce_add_norm_apply(_graph())
 
     fused = module.node_map["combine"]
-    assert fused.op == "ntt.gather_reduce_add_norm_apply"
+    assert fused.op == "ftt.gather_reduce_add_norm_apply"
     assert fused.inputs == ("partial", "residual", "scale", "bias")
     assert fused.type.fields == (
         module.node_map["value"].type,
@@ -161,14 +161,14 @@ def test_fuses_exact_value_and_stats_projections_into_two_result_op():
 def test_keeps_graph_when_statistics_are_exported():
     module = fuse_gather_reduce_add_norm_apply(_graph(export_stats=True))
 
-    assert module.node_map["combine"].op == "ntt.add_norm_stats"
+    assert module.node_map["combine"].op == "ftt.add_norm_stats"
     assert module.node_map["normalized"].op == "nn.norm_apply"
 
 
 def test_keeps_graph_when_combine_has_another_statistics_projection():
     module = fuse_gather_reduce_add_norm_apply(_graph(second_stats_projection=True))
 
-    assert module.node_map["combine"].op == "ntt.add_norm_stats"
+    assert module.node_map["combine"].op == "ftt.add_norm_stats"
     assert module.node_map["extra_stats"].attrs == {"index": 1}
 
 
@@ -176,7 +176,7 @@ def test_fuses_through_single_use_sharded_value_view():
     module = fuse_gather_reduce_add_norm_apply(_sharded_value_graph())
 
     fused = module.node_map["combine"]
-    assert fused.op == "ntt.gather_reduce_add_norm_apply"
+    assert fused.op == "ftt.gather_reduce_add_norm_apply"
     assert fused.inputs == ("partial", "adapted_value", "scale", "bias")
     assert fused.type.fields == (
         module.node_map["normalized"].type,
@@ -192,7 +192,7 @@ def test_fuses_through_single_use_sharded_value_view():
 def test_keeps_sharded_value_view_when_it_has_an_additional_user():
     module = fuse_gather_reduce_add_norm_apply(_sharded_value_graph(export_adapted_value=True))
 
-    assert module.node_map["combine"].op == "ntt.add_norm_stats"
+    assert module.node_map["combine"].op == "ftt.add_norm_stats"
     assert module.node_map["adapted_value"].op == "distributed.sharded_view"
 
 
@@ -200,7 +200,7 @@ def test_rewinds_inverse_addend_view_instead_of_materializing_an_alias_cycle():
     module = fuse_gather_reduce_add_norm_apply(_sharded_value_graph(reversible_addend_view=True))
 
     fused = module.node_map["combine"]
-    assert fused.op == "ntt.gather_reduce_add_norm_apply"
+    assert fused.op == "ftt.gather_reduce_add_norm_apply"
     assert fused.inputs == ("partial", "residual", "scale", "bias")
     assert fused.type.fields == (
         module.node_map["normalized"].type,

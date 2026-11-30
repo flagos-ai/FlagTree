@@ -3,7 +3,7 @@
 
 from triton.flagmega import ir as fm
 from triton.flagmega.passes.auto_distributed import DistributedCandidateContext, TypeInferenceCandidateProvider
-from triton.flagmega.targets.pyntt_split import PyNttDistributedSplitCandidateProvider
+from triton.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
 from python.test.flagmega.ir.ops.tensors.test_concat_local_contract import concat_module
 
 
@@ -13,7 +13,7 @@ def test_inference_provider_expands_every_variadic_operand_and_keeps_row_shardin
     placement = fm.Placement((2, 2), "xy", "bb")
     inputs = tuple(module.node_map[value].type for value in node.inputs)
     context = DistributedCandidateContext(module, node, placement, tuple((value, ) for value in inputs),
-                                          PyNttDistributedSplitCandidateProvider(128))
+                                          PyFttDistributedSplitCandidateProvider(128))
     candidates = TypeInferenceCandidateProvider(frozenset({"tensors.concat"})).get_candidates(context)
     assert candidates
     for candidate in candidates:

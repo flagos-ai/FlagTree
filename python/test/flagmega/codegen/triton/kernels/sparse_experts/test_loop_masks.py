@@ -11,7 +11,7 @@ from triton.flagmega.codegen.triton.sparse_experts.common import _axis_capacity_
 from triton.flagmega.compiler import Compiler
 from triton.flagmega.ir.ops.nn.sparse_experts_gate_up import SparseExpertsGateUp
 from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from triton.flagmega.ir.ops.ntt.sparse_experts import SparseExpertsDownCombine
+from triton.flagmega.ir.ops.ftt.sparse_experts import SparseExpertsDownCombine
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.helpers import stage_module
 from python.test.flagmega.codegen.triton.kernels.sparse_experts.test_routes import route_module
 

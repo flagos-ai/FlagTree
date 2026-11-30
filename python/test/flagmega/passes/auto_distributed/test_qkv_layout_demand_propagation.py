@@ -11,7 +11,7 @@ from triton.flagmega.passes.auto_distributed.candidates import (
 )
 from triton.flagmega.passes.auto_distributed.inference_providers import TypeInferenceCandidateProvider
 from triton.flagmega.passes.auto_distributed.providers import PackedQKVParallelLinearCombineCandidateProvider
-from triton.flagmega.passes.auto_distributed.realization import NttDistributedReshardRealizationPolicy
+from triton.flagmega.passes.auto_distributed.realization import FttDistributedReshardRealizationPolicy
 from triton.flagmega.passes.auto_distributed.search import build_search_graph, solve_search_graph
 from triton.flagmega.passes.auto_distributed.materializer import DistributedMaterializer
 from triton.flagmega.targets.nvidia.machine import NvidiaSm90Machine
@@ -38,7 +38,7 @@ def test_structural_projection_does_not_query_whole_tuple_reshards(monkeypatch):
     monkeypatch.setitem(namespace, "_reshard_plans", plans)
     build_search_graph(
         Graph(dialect="high_level", stage="packed", entry="main").build(), fm.Placement((2, 4), "yx", "bb"),
-        DistributedCandidateProviderRegistry(), NttDistributedReshardRealizationPolicy())
+        DistributedCandidateProviderRegistry(), FttDistributedReshardRealizationPolicy())
     assert not queries
 
 
@@ -70,7 +70,7 @@ def test_tuple_field_consumers_request_the_collective_destination_before_reshape
 
         def forward(self):
             source = self.input("source", fm.TupleType(tensors))
-            combined = fm.F.ntt.packed_qkv_parallel_linear_combine(source, source.type, name="combine")
+            combined = fm.F.ftt.packed_qkv_parallel_linear_combine(source, source.type, name="combine")
             outputs = []
             for index, target in enumerate(wanted):
                 value = fm.F.tensors.get_item(combined, index, name=f"field{index}")
@@ -103,7 +103,7 @@ def test_tuple_field_consumers_request_the_collective_destination_before_reshape
     registry.add(PackedQKVParallelLinearCombineCandidateProvider())
     registry.add(TypeInferenceCandidateProvider(frozenset({"tensors.reshape"})))
     machine = NvidiaSm90Machine()
-    graph = build_search_graph(module, mesh, registry, NttDistributedReshardRealizationPolicy(),
+    graph = build_search_graph(module, mesh, registry, FttDistributedReshardRealizationPolicy(),
                                reshard_cost_model=machine.distributed_reshard_cost_model(),
                                operation_cost_model=machine.distributed_operation_cost_model())
     candidates = [c for c in graph.bucket_map["combine"].candidates if c.return_type == flat]
@@ -155,7 +155,7 @@ def test_unavailable_tuple_destination_reshards_only_the_projected_field():
     registry = DistributedCandidateProviderRegistry()
     registry.add(Source())
     registry.add(Consumer())
-    graph = build_search_graph(module, mesh, registry, NttDistributedReshardRealizationPolicy())
+    graph = build_search_graph(module, mesh, registry, FttDistributedReshardRealizationPolicy())
     assert not any(site.consumer_id == "field" for site in graph.reshard_sites)
     assert any(site.producer_id == "field" and site.consumer_id == "consume" for site in graph.reshard_sites)
     result = fm.verify_module(DistributedMaterializer(solve_search_graph(graph), policy="test").run())

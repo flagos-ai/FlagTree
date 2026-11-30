@@ -14,7 +14,7 @@ from triton.flagmega.passes.tir import (
     plan_function_memory,
 )
 from triton.flagmega.passes.tir.bufferize import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import NttBufferizationPolicy
+from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 
 def _case(*, widening, source_scope=fm.MemorySharingScope.BLOCK):
@@ -112,7 +112,7 @@ def test_equal_visibility_pool_can_supply_implicit_default_result():
 
 def test_resume_rejects_private_inplace_result_without_private_placement():
     module, options = _case(widening=False)
-    module = NttBufferizationPolicy(options).bufferize(module)
+    module = FttBufferizationPolicy(options).bufferize(module)
     fm.verify_buffer_plan(module)
     edited = replace(
         module,

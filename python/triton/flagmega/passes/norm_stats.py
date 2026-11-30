@@ -13,7 +13,7 @@ from triton.flagmega.rules.neutral import (
     fold_bind_norm_stats_rule,
     fuse_norm_stats_apply_rule,
 )
-from triton.flagmega.rules.ntt import lower_add_norm_stats_rule
+from triton.flagmega.rules.ftt import lower_add_norm_stats_rule
 
 
 def finalize_norm_stats_bindings(module: IRModule) -> IRModule:

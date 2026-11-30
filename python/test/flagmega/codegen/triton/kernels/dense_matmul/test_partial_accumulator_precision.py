@@ -28,7 +28,7 @@ def matmul_module(wide):
             a = fm.F.distributed.force_boxing(lhs, lhs_type, name="load_a")
             b = fm.F.distributed.force_boxing(rhs, rhs_type, name="load_b")
             none = fm.F.builtin.none()
-            partial = fm.F.ntt.packed_matmul(
+            partial = fm.F.ftt.packed_matmul(
                 a, b, none, none, output_data_type="float32" if wide else "bfloat16", name="dot", metadata={
                     "selected_vectorization": "vectorization.matmul.n", "selected_vector_axes": (1, ),
                     "selected_vector_lanes": (8, )

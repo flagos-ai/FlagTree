@@ -86,7 +86,7 @@ def _module(
     )
     result = fm.Node(
         "result",
-        "ntt.matmul_norm_stats",
+        "ftt.matmul_norm_stats",
         (lhs.id, rhs.id, addend.id),
         fm.TupleType((value_type, stats_type)),
         attrs={

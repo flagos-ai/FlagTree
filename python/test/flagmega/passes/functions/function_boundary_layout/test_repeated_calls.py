@@ -12,7 +12,7 @@ from triton.flagmega.passes.functions import (
 class _RepeatedPackedLayer(fm.Module):
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="packed", entry="main")
+        super().__init__(dialect="ftt", stage="packed", entry="main")
 
     def forward(self):
         logical_type = fm.tensor_type("float32", (4, 16))

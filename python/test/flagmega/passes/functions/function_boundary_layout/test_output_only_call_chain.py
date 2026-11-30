@@ -32,7 +32,7 @@ def test_changed_output_view_is_resolved_in_unchanged_call_input(tuple_result):
                 current = fm.F.tensors.bitcast(field, packed.dtype, name=f"packed{index}")
             self.function("main", (value, ), (current, ))
 
-    original = Graph(dialect="ntt", stage="packed", entry="main").build()
+    original = Graph(dialect="ftt", stage="packed", entry="main").build()
     result = propagate_function_boundary_layouts(original)
     result = propagate_function_boundary_layouts(result)
     fm.verify_module(result)

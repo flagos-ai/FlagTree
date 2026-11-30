@@ -50,7 +50,7 @@ def graph(
                 value = (fm.F.math.vectorized_binary(value, value, binary_op="add", name="added")
                          if lanes else fm.F.math.add(value, value, name="added"))
             if lanes:
-                wide = fm.F.ntt.vectorized_cast(value, new_type=fm.vector_type("float32", (2, 4)),
+                wide = fm.F.ftt.vectorized_cast(value, new_type=fm.vector_type("float32", (2, 4)),
                                                 vectorize_axes=(-1, ), name="wide")
                 scalar = fm.F.tensors.bitcast(wide, "float32", name="scalar")
             else:
@@ -101,10 +101,10 @@ def values(module):
 @pytest.mark.parametrize("producer", [False, True])
 def test_rounding_fuses_into_reduce_and_materialization_without_compute_adapters(tmp_path, lanes, mode, producer):
     original = graph(lanes=lanes, mode=mode, producer=producer)
-    assert sum(n.op in {"tensors.cast", "ntt.vectorized_cast"} for n in original.nodes) == 2
+    assert sum(n.op in {"tensors.cast", "ftt.vectorized_cast"} for n in original.nodes) == 2
     result = fuse_materialized_reduction_rounding(original)
     assert not any(
-        node.op in {"tensors.cast", "ntt.vectorized_cast", "tensors.pack", "tensors.unpack", "tensors.bitcast"}
+        node.op in {"tensors.cast", "ftt.vectorized_cast", "tensors.pack", "tensors.unpack", "tensors.bitcast"}
         for node in result.nodes)
     assert result.function_map["main"].outputs == original.function_map["main"].outputs
     assert result.node_map["output"].type == original.node_map["output"].type
@@ -179,5 +179,5 @@ def test_vector_contract_lowering_retains_the_new_physical_reduction_owner():
     physical = fused.node_map["narrow.rounded_sum"]
     assert lowered.node_map[physical.id].inputs == physical.inputs
     assert lowered.node_map[physical.id].type == physical.type
-    assert not any(node.op in {"tensors.cast", "ntt.vectorized_cast", "tensors.pack", "tensors.unpack"}
+    assert not any(node.op in {"tensors.cast", "ftt.vectorized_cast", "tensors.pack", "tensors.unpack"}
                    for node in lowered.nodes)

@@ -33,7 +33,7 @@ def compile_alias_results(*, program_dag, view_first):
     compiler = Compiler()
     compiler.target = Target()
     return compiler.compile(result_alias_graph(
-        dialect="ntt",
+        dialect="ftt",
         stage="frozen_constants",
         view_first=view_first,
     )).module

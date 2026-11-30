@@ -10,7 +10,7 @@ from triton.flagmega.artifacts import write_artifact
 from triton.flagmega.compiler import Compiler
 from triton.flagmega.ir.ops.tensors.pack import pack_physical
 from triton.flagmega.ir.ops.tensors.unpack import unpack_physical
-from triton.flagmega.ir.ops.ntt.vectorized_cast import cast_vector_axes
+from triton.flagmega.ir.ops.ftt.vectorized_cast import cast_vector_axes
 from triton.flagmega.runtime import load
 from triton.flagmega.runtime.module import GeneratedTirCallGraphModule
 from python.test.flagmega.devices import require_nvidia_sm90
@@ -35,7 +35,7 @@ def test_fused_cast_activation_reuses_real_vector_coordinate_mapping(tmp_path, a
 
         def forward(self):
             x = self.input("x", value_type)
-            wide = fm.F.ntt.vectorized_cast(x, fm.vector_type("float32", new_lanes), axes)
+            wide = fm.F.ftt.vectorized_cast(x, fm.vector_type("float32", new_lanes), axes)
             y = fm.F.math.vectorized_unary(wide, unary_op="sigmoid")
             self.function("main", (x, ), (y, ))
 

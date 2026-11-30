@@ -27,7 +27,7 @@ def test_staging_uses_typed_consumer_resource_and_round_trips(staged_module, tmp
     emit_module(staged_module, path)
     resumed = load_module(path)
     package = describe_tir_package(resumed)
-    call = next(value for value in package["render_calls"] if value["semantic_op"] == "ntt.matmul_norm_stats")
+    call = next(value for value in package["render_calls"] if value["semantic_op"] == "ftt.matmul_norm_stats")
     assert call["local_k_capacity"] == 6144
     assert call["lhs_stage_extent"] == 8192
     assert call["reduction_group"] == 128
@@ -50,7 +50,7 @@ def test_staging_uses_typed_consumer_resource_and_round_trips(staged_module, tmp
 def test_renderer_rejects_invalid_edited_reduction_unroll(staged_module, unroll):
     binding = describe_function_runtime_binding(staged_module)
     raw = deepcopy(
-        next(value for value in binding["call_abi"]["kernel_calls"] if value["semantic_op"] == "ntt.matmul_norm_stats"))
+        next(value for value in binding["call_abi"]["kernel_calls"] if value["semantic_op"] == "ftt.matmul_norm_stats"))
     raw["parameters"]["reduction_unroll"] = unroll
     with pytest.raises(CodegenError, match="reduction unroll"):
         _dense_matmul_norm_stats_call(raw)
@@ -60,7 +60,7 @@ def test_renderer_rejects_invalid_edited_reduction_unroll(staged_module, unroll)
 def test_renderer_rejects_invalid_edited_staging_resource(staged_module, mutation):
     binding = describe_function_runtime_binding(staged_module)
     raw = deepcopy(
-        next(value for value in binding["call_abi"]["kernel_calls"] if value["semantic_op"] == "ntt.matmul_norm_stats"))
+        next(value for value in binding["call_abi"]["kernel_calls"] if value["semantic_op"] == "ftt.matmul_norm_stats"))
     if mutation == "capacity":
         raw["parameters"]["lhs_stage_extent"] = 4096
     elif mutation == "tile":

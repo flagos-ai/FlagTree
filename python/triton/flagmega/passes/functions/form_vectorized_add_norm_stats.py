@@ -6,7 +6,7 @@ from dataclasses import replace
 from triton.flagmega.errors import IRSchemaError
 from triton.flagmega.ir import Node, PURE, verify_module
 from triton.flagmega.ir.op_fusion import has_ops
-from triton.flagmega.ir.ops.ntt.vectorized_add_norm_stats import VectorizedAddNormStats, LOCAL16_ORDER
+from triton.flagmega.ir.ops.ftt.vectorized_add_norm_stats import VectorizedAddNormStats, LOCAL16_ORDER
 
 
 def form_vectorized_add_norm_stats(module, *, pairs):

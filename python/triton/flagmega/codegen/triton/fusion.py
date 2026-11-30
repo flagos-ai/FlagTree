@@ -14,11 +14,11 @@ from triton.flagmega.ir.ops.core import get_definition
 
 POINTWISE_OPS = frozenset({
     "math.add", "math.mul", "math.div", "math.sigmoid", "math.silu", "math.vectorized_binary", "math.vectorized_unary",
-    "tensors.cast", "ntt.vectorized_cast"
+    "tensors.cast", "ftt.vectorized_cast"
 })
 FUSION_FAMILIES = {
     **{op: "elementwise"
-       for op in POINTWISE_OPS}, "nn.softmax": "softmax", "ntt.vectorized_add_norm_stats": "vectorized_add_norm_stats",
+       for op in POINTWISE_OPS}, "nn.softmax": "softmax", "ftt.vectorized_add_norm_stats": "vectorized_add_norm_stats",
     "tensors.broadcast_to": "broadcast_to", "math.reduce_sum": "reduce_sum", "distributed.boxing": "distributed_boxing",
     "distributed.force_boxing": "distributed_boxing"
 }
@@ -56,7 +56,7 @@ def vector_axes(attrs, rank=None):
         axes.add(normalized(attrs["vectorize_axes"]))
     for body in iter_fusions(attrs):
         for node in body.nodes[1:]:
-            if node.op == "ntt.vectorized_cast":
+            if node.op == "ftt.vectorized_cast":
                 axes.add(normalized(node.attrs["vectorize_axes"]))
     if len(axes) > 1:
         raise CodegenError("Fusion vectorized casts require one coherent logical axis mapping.")
@@ -120,21 +120,21 @@ def _coordinate_preserving_casts(body):
         tensor = replace(tensor, dtype=dtype)
         return replace(kind, tensor=tensor) if isinstance(kind, DistributedType) else tensor
 
-    return all(value.op in {"tensors.cast", "ntt.vectorized_cast"} and geometry(value.type) == geometry(body.input_type)
+    return all(value.op in {"tensors.cast", "ftt.vectorized_cast"} and geometry(value.type) == geometry(body.input_type)
                for value in body.nodes[1:])
 
 
 def _packed_accumulator_cast(node, inputs):
     post = node.attrs.get("post_ops", ())
-    if (node.op != "ntt.packed_matmul" or node.attrs.get("pre_ops") or len(post) != 1 or post[0] is None
+    if (node.op != "ftt.packed_matmul" or node.attrs.get("pre_ops") or len(post) != 1 or post[0] is None
             or node.attrs.get("fused_reduce", False) or DType(node.attrs.get("output_data_type")) is not DType.FLOAT32
             or len(inputs) != 4 or any(not isinstance(value.type, NoneType) for value in inputs[2:])):
         return False
     body = post[0]
-    if (len(body.nodes) != 2 or body.nodes[-1].op not in {"tensors.cast", "ntt.vectorized_cast"}
+    if (len(body.nodes) != 2 or body.nodes[-1].op not in {"tensors.cast", "ftt.vectorized_cast"}
             or body.nodes[-1].inputs != (body.parameter.id, )):
         return False
-    if body.nodes[-1].op == "ntt.vectorized_cast":
+    if body.nodes[-1].op == "ftt.vectorized_cast":
         rank = tensor_of(body.input_type).rank
         if any(axis % rank != rank - 1 for axis in body.nodes[-1].attrs["vectorize_axes"]):
             return False
@@ -149,11 +149,11 @@ def _packed_accumulator_cast(node, inputs):
 
 def _producer_widening_cast(node, inputs):
     post = node.attrs.get("post_ops", ())
-    if (node.op not in {"nn.embedding", "ntt.packed_matmul"} or node.attrs.get("pre_ops") or len(post) != 1
+    if (node.op not in {"nn.embedding", "ftt.packed_matmul"} or node.attrs.get("pre_ops") or len(post) != 1
             or post[0] is None):
         return False
     body = post[0]
-    if (len(body.nodes) != 2 or body.nodes[-1].op not in {"tensors.cast", "ntt.vectorized_cast"}
+    if (len(body.nodes) != 2 or body.nodes[-1].op not in {"tensors.cast", "ftt.vectorized_cast"}
             or scalar_type(body.input_type) is not DType.BFLOAT16 or scalar_type(body.output_type) is not DType.FLOAT32
             or not _coordinate_preserving_casts(body)):
         return False
@@ -182,7 +182,7 @@ def fusion_rules():
     from triton.flagmega.rules.neutral.pre_post_ops import pre_post_ops_rules
     from triton.flagmega.rules.neutral.commute_cast_view import commute_cast_view_rules
     from triton.flagmega.rules.neutral.post_ops_view import post_ops_through_view_rules
-    producers = ("nn.embedding", "ntt.packed_matmul")
+    producers = ("nn.embedding", "ftt.packed_matmul")
     return (*commute_cast_view_rules(), *pre_post_ops_rules(FUSION_FAMILIES, can_fuse), *post_ops_through_view_rules(
         ("distributed.boxing", "distributed.force_boxing"), can_fuse),
             *pre_post_ops_rules(producers, _can_fuse_producer_widening),
@@ -206,7 +206,7 @@ def expression(node, arguments):
     elif op == "math.vectorized_unary":
         op = f"math.{node.attrs['unary_op']}"
     dtype = triton_type(node.type)
-    if op in {"tensors.cast", "ntt.vectorized_cast"}:
+    if op in {"tensors.cast", "ftt.vectorized_cast"}:
         return f"({arguments[0]}).to({dtype})"
     if op in {"builtin.splat_const", "builtin.scalar_const"}:
         return f"tl.full((), {node.attrs['value']!r}, {dtype})"

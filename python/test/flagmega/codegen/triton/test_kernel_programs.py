@@ -60,9 +60,9 @@ def graph(*, export_mid=True, packed=False):
                     "selected_vector_axes": (1, ),
                     "selected_vector_lanes": (8, ),
                 }
-                mid = fm.F.ntt.packed_matmul(x, a, none, none, output_data_type="bfloat16", name="first",
+                mid = fm.F.ftt.packed_matmul(x, a, none, none, output_data_type="bfloat16", name="first",
                                              metadata=metadata)
-                out = fm.F.ntt.packed_matmul(x, b, none, none, output_data_type="bfloat16", name="second",
+                out = fm.F.ftt.packed_matmul(x, b, none, none, output_data_type="bfloat16", name="second",
                                              metadata=metadata)
             else:
                 a = self.input("a", fm.tensor_type("bfloat16", (64, 128)), id="a")
@@ -83,7 +83,7 @@ def compile_programs(*, export_mid=True, packed=False, dependencies=None):
             choices = [(point.id, "tir.dense_matmul.packed_k_major_mma")
                        for point in module.selection_points
                        if point.kind == "tir" and point.owner in module.node_map
-                       and module.node_map[point.owner].op == "ntt.packed_matmul"]
+                       and module.node_map[point.owner].op == "ftt.packed_matmul"]
             module = (apply_plan(
                 module,
                 override_plan(

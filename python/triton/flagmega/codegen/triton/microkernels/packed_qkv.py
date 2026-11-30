@@ -31,7 +31,7 @@ class PackedQKVMicroKernelProvider:
     belong to ``TritonImplementationModel`` entries supplied by the machine.
     """
 
-    op_names = frozenset({"ntt.packed_qkv_parallel_linear_fused_rhs"})
+    op_names = frozenset({"ftt.packed_qkv_parallel_linear_fused_rhs"})
     family = "qkv_parallel_linear"
 
     def propose(self, context: TIRMicroKernelContext) -> TIRMicroKernelProposal | None:

@@ -8,7 +8,7 @@ import torch
 from triton.flagmega import ir as fm
 from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from triton.flagmega.ir.ops.nn.rope import RoPE
-from triton.flagmega.ir.ops.ntt.vectorized_rope import VectorizedRoPE
+from triton.flagmega.ir.ops.ftt.vectorized_rope import VectorizedRoPE
 from python.test.flagmega.ir.ops.primitive_helpers import evaluate, primitive_module
 
 

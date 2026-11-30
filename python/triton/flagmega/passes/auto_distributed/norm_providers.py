@@ -21,7 +21,7 @@ from triton.flagmega.ir.distributed_inference import tensor_of
 from triton.flagmega.ir.ops.nn.gated_norm_apply import GatedNormApply
 from triton.flagmega.ir.ops.nn.norm_apply import NormApply
 from triton.flagmega.ir.ops.nn.norm_stats import NormStats
-from triton.flagmega.ir.ops.ntt.add_norm_stats import (
+from triton.flagmega.ir.ops.ftt.add_norm_stats import (
     AddNormStats,
     can_materialize_sum_partial,
 )
@@ -271,7 +271,7 @@ class BindNormStatsCandidateProvider(DistributedCandidateProviderBase):
 class AddNormStatsCandidateProvider(DistributedCandidateProviderBase):
     """Search partial materialization and both normalization outputs together."""
 
-    op_names = frozenset({"ntt.add_norm_stats"})
+    op_names = frozenset({"ftt.add_norm_stats"})
     allows_partial_inputs = True
     is_exhaustive = True
 
@@ -396,7 +396,7 @@ def _candidate_distributed_inputs(
 ) -> tuple[DistributedType, ...]:
     """Keep producer-specific split units before adding leaf layouts.
 
-    PyNTT contiguous candidates may deliberately reserve a larger local
+    PyFTT contiguous candidates may deliberately reserve a larger local
     capacity than ``extent / owners``.  Re-enumerating only canonical leaf
     policies silently changes that contract at NormStats/NormApply and forces
     an otherwise unnecessary boxing edge.

@@ -27,7 +27,7 @@ from triton.flagmega.artifacts.source_verification import file_identity
 from triton.flagmega.errors import ArtifactError
 from triton.flagmega.passes.constants import freeze_constant_islands
 from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import NttBufferizationPolicy
+from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 
 def pin(p):
@@ -96,7 +96,7 @@ def module(*, current=False, weight='w', literal=1.0, zero=0.0):
         owned.append(b.call('distributed.sharded_view', (out, ), dt, attrs={'new_type': dt}, id=out.id + '.owner'))
     b.function('main', (), owned)
     m = freeze_constant_islands(b.build(entry='main'))
-    m = NttBufferizationPolicy(BufferizationOptions.generic(alignment=16)).bufferize(m)
+    m = FttBufferizationPolicy(BufferizationOptions.generic(alignment=16)).bufferize(m)
     return replace(m, stage='bufferized_tir')
 
 

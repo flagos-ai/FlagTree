@@ -25,13 +25,13 @@ def ensure_registered() -> None:
     from triton.flagmega.ir.ops import math as _math
     from triton.flagmega.ir.ops import nn as _nn
     from triton.flagmega.ir.ops import shapes as _shapes
-    from triton.flagmega.ir.ops import ntt as _ntt
+    from triton.flagmega.ir.ops import ftt as _ftt
     from triton.flagmega.ir.ops import tensors as _tensors
     from triton.flagmega.ir.ops import tir as _tir
 
     # Keep explicit references so static analyzers see these as intentional
     # side-effect imports rather than removable discovery machinery.
-    assert (_builtin and _control and _distributed and _math and _nn and _shapes and _ntt and _tensors and _tir)
+    assert (_builtin and _control and _distributed and _math and _nn and _shapes and _ftt and _tensors and _tir)
 
 
 ensure_registered()

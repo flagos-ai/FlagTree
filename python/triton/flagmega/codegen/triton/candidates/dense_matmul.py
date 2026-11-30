@@ -34,8 +34,8 @@ from triton.flagmega.ir.distributed_type import (
 )
 from triton.flagmega.ir.local_shard import local_shard_descriptor
 from triton.flagmega.ir.ops.math.matmul import MatMul
-from triton.flagmega.ir.ops.ntt._matmul_promotion import promoted_projection_type
-from triton.flagmega.ir.ops.ntt.packed_matmul import PackedMatMul
+from triton.flagmega.ir.ops.ftt._matmul_promotion import promoted_projection_type
+from triton.flagmega.ir.ops.ftt.packed_matmul import PackedMatMul
 from triton.flagmega.ir.ops.tensors._k_major import k_major_layout_name
 
 from .core import TritonCandidateContext, TritonCandidateProposal
@@ -46,7 +46,7 @@ class DenseMatmulCandidateProvider:
         "math.matmul",
         "math.packed_dense_matmul",
         "math.vectorized_matmul",
-        "ntt.packed_matmul",
+        "ftt.packed_matmul",
     })
 
     def propose(
@@ -64,7 +64,7 @@ class DenseMatmulCandidateProvider:
             # Survivors of the offline N-major weight pack lower through the
             # reviewed logical GEMV path; their attrs own the output lanes.
             return self._propose_logical(node, context, vector_contract, distribution_contract)
-        if node.op in {"math.packed_dense_matmul", "ntt.packed_matmul"}:
+        if node.op in {"math.packed_dense_matmul", "ftt.packed_matmul"}:
             return self._propose_packed(node, context, vector_contract, distribution_contract)
         return self._propose_logical(node, context, vector_contract, distribution_contract)
 
@@ -85,7 +85,7 @@ class DenseMatmulCandidateProvider:
         output_extent = (output_dimension.fixed_value *
                          _last_axis_lane_count(output_type) if output_dimension.is_fixed else None)
         reduction_extent = (reduction_dimension.fixed_value if reduction_dimension.is_fixed else None)
-        if node.op == "ntt.packed_matmul":
+        if node.op == "ftt.packed_matmul":
             weight_type = logical_type(context.module.node_map[node.inputs[1]].type)
             if (not isinstance(weight_type, TensorType) or not isinstance(weight_type.dtype, VectorType)
                     or len(weight_type.dtype.lanes) != 3):
@@ -409,7 +409,7 @@ def _supports_packed_descriptor_tiles(
 ) -> bool:
     """Prove that each packed descriptor issue names one affine rectangle."""
 
-    if (node.op != "ntt.packed_matmul" or not isinstance(block_k, int) or isinstance(block_k, bool)
+    if (node.op != "ftt.packed_matmul" or not isinstance(block_k, int) or isinstance(block_k, bool)
             or not isinstance(tile_n, int) or isinstance(tile_n, bool) or block_k <= 0 or tile_n <= 0):
         return False
     lhs = module.node_map[node.inputs[0]].type
@@ -512,7 +512,7 @@ def _local_scalar_last_axis_extent(value) -> int | None:
 class MatMulNormStatsCandidateProvider:
     """Select a direct multi-result projection/residual/statistics kernel."""
 
-    op_names = frozenset({"ntt.matmul_norm_stats"})
+    op_names = frozenset({"ftt.matmul_norm_stats"})
 
     def propose(
         self,

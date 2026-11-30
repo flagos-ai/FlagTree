@@ -23,12 +23,12 @@ NATIVE_VECTOR_COMPUTE_OPS = frozenset({
     "nn.dsa_paged_attention",
     "nn.sparse_experts_gate_up",
     "nn.sparse_experts_combine",
-    "ntt.add_norm_stats",
-    "ntt.vectorized_add_norm_stats",
-    "ntt.matmul_norm_stats",
-    "ntt.packed_matmul",
-    "ntt.vectorized_cast",
-    "ntt.vectorized_rope",
+    "ftt.add_norm_stats",
+    "ftt.vectorized_add_norm_stats",
+    "ftt.matmul_norm_stats",
+    "ftt.packed_matmul",
+    "ftt.vectorized_cast",
+    "ftt.vectorized_rope",
 })
 
 

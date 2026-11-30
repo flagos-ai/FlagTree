@@ -13,7 +13,7 @@ from functools import lru_cache
 
 from triton.flagmega.ir import IRModule, Placement
 from triton.flagmega.errors import IRVerificationError
-from triton.flagmega.targets.ntt_options import NttTargetOptions
+from triton.flagmega.targets.ftt_options import FttTargetOptions
 from triton.flagmega.targets.nvidia.capability import Sm90Capability, Sm89Capability
 from triton.flagmega.targets.portable_triton_implementations import (
     portable_triton_implementation_model, )
@@ -31,7 +31,7 @@ from triton.flagmega.targets.nvidia.shared_layout import verify_shared_workspace
 
 
 class NvidiaSm90Machine:
-    """Physical services for an SM90 device, independent of NTT graph rules."""
+    """Physical services for an SM90 device, independent of FTT graph rules."""
 
     name = "nvidia-sm90"
     policy_version = "nvidia-sm90-machine/v4"
@@ -49,10 +49,10 @@ class NvidiaSm90Machine:
             verify_shared_workspaces(implementation_model)
         self._implementation_model = implementation_model
 
-    def default_ntt_options(self) -> NttTargetOptions:
+    def default_ftt_options(self) -> FttTargetOptions:
         # These are an editable backend configuration selected for this
         # machine profile, not constants embedded in any rule implementation.
-        return NttTargetOptions(
+        return FttTargetOptions(
             placements=(Placement((8, 16), "yx", "bb"), ),
             vector_lane_bytes=16,
             vector_max_axes=1,
@@ -107,7 +107,7 @@ class NvidiaSm90Machine:
             identity="nvidia.h800-target-op-cost/v2",
         )
 
-    def selection_policy(self, options: NttTargetOptions):
+    def selection_policy(self, options: FttTargetOptions):
         del options
         return CapabilitySelectionPolicy()
 
@@ -126,7 +126,7 @@ class NvidiaSm90Machine:
         self,
         module,
         kernel_nodes,
-        options: NttTargetOptions,
+        options: FttTargetOptions,
     ) -> dict[str, object]:
         return sm90_codegen_package_plan(
             module,
@@ -142,7 +142,7 @@ class NvidiaSm90Machine:
         target_name: str,
         target_backend: str,
         policy_version: str,
-        target_options: NttTargetOptions,
+        target_options: FttTargetOptions,
         implementation_model,
     ) -> None:
         if module.stage in {

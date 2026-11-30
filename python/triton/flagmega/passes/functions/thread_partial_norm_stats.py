@@ -157,10 +157,10 @@ def thread_partial_norm_stats_across_function_boundaries(
                     raise IRSchemaError("Fused NormApply arithmetic must remain with its original ABI.")
                 attrs = {**dict(user.attrs), "materialized_stats_type": old_type, "has_bias": True}
                 arguments = (changed[value], *(node_map[k] for k in (user.inputs[0], user.inputs[2], user.inputs[3])))
-                prepared = get_definition("ntt.gather_reduce_norm_apply").prepare(arguments, attrs)
+                prepared = get_definition("ftt.gather_reduce_norm_apply").prepare(arguments, attrs)
                 if prepared.result_type != user.type:
                     raise IRSchemaError("Partial-statistics apply changed the normalization result type.")
-                changed[user.id] = replace(user, op="ntt.gather_reduce_norm_apply",
+                changed[user.id] = replace(user, op="ftt.gather_reduce_norm_apply",
                                            inputs=tuple(n.id for n in arguments), attrs=prepared.attrs,
                                            effect=prepared.effect)
             elif user.id in call_ids and index == stats_parameter_index:

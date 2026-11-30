@@ -146,7 +146,7 @@ def _packed_descriptor_pipeline_module(
         distribution = compiler.compile(source, stop_after="propose-distribution").module
         graph = AutoDistributedPass._build_graph(distribution, compiler.target)
         projection = next(bucket for bucket in graph.buckets
-                          if distribution.node_map[bucket.node_id].op == "ntt.packed_matmul")
+                          if distribution.node_map[bucket.node_id].op == "ftt.packed_matmul")
         candidate = next(
             candidate for candidate in projection.candidates
             if candidate.return_type.partial is None and candidate.return_type.axis_policies == (fm.SBP.broadcast(),
@@ -320,13 +320,13 @@ def _packed_norm_stats_pipeline_module(
         distribution = compiler.compile(source, stop_after="propose-distribution").module
         graph = AutoDistributedPass._build_graph(distribution, compiler.target)
         projection = next(bucket for bucket in graph.buckets
-                          if distribution.node_map[bucket.node_id].op == "ntt.packed_matmul")
+                          if distribution.node_map[bucket.node_id].op == "ftt.packed_matmul")
         projection_candidate = next(
             candidate for candidate in projection.candidates
             if candidate.return_type.partial is None and candidate.return_type.axis_policies == (fm.SBP.broadcast(),
                                                                                                  output_policy))
         combine = next(bucket for bucket in graph.buckets
-                       if distribution.node_map[bucket.node_id].op == "ntt.add_norm_stats")
+                       if distribution.node_map[bucket.node_id].op == "ftt.add_norm_stats")
         combine_candidate = next(candidate for candidate in combine.candidates
                                  if candidate.input_types == (projection_candidate.return_type,
                                                               projection_candidate.return_type))
@@ -351,7 +351,7 @@ def _packed_norm_stats_pipeline_module(
                         normalize_attrs({
                             **node.attrs, "addend_cast_dtypes": addend_cast_dtypes, "output_data_type":
                             projection_output_data_type
-                        })) if node.op == "ntt.matmul_norm_stats" else node for node in proposed.nodes)))
+                        })) if node.op == "ftt.matmul_norm_stats" else node for node in proposed.nodes)))
     point = next(value for value in proposed.selection_points
                  if implementation in {candidate.id
                                        for candidate in value.candidates})

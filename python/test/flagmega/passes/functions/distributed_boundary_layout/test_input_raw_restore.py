@@ -6,7 +6,7 @@ import torch
 from triton.flagmega import ir as fm
 from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from triton.flagmega.passes.auto_distributed import (
-    PyNttDistributedReshardRealizationPolicy, )
+    PyFttDistributedReshardRealizationPolicy, )
 from triton.flagmega.passes.functions import (
     propagate_post_auto_distributed_function_boundary_layouts, )
 
@@ -38,7 +38,7 @@ def _mixed_raw_use_module():
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="distributed", entry="main")
+            super().__init__(dialect="ftt", stage="distributed", entry="main")
 
         def forward(self):
             parameter = self.input("layer_value", broadcast, id="layer_value")
@@ -68,7 +68,7 @@ def test_promotes_distributed_parameter_and_restores_only_raw_uses():
     original = _mixed_raw_use_module()
     rewritten = propagate_post_auto_distributed_function_boundary_layouts(
         original,
-        PyNttDistributedReshardRealizationPolicy(),
+        PyFttDistributedReshardRealizationPolicy(),
     )
 
     layer = rewritten.function_map["layer"]
@@ -104,7 +104,7 @@ def test_constant_alias_candidate_promotes_parameter_and_restores_raw_uses():
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="distributed", entry="main")
+            super().__init__(dialect="ftt", stage="distributed", entry="main")
 
         def forward(self):
             parameter = self.input("layer_weight", broadcast, id="layer_weight")
@@ -135,7 +135,7 @@ def test_constant_alias_candidate_promotes_parameter_and_restores_raw_uses():
     original = Graph().build()
     rewritten = propagate_post_auto_distributed_function_boundary_layouts(
         original,
-        PyNttDistributedReshardRealizationPolicy(),
+        PyFttDistributedReshardRealizationPolicy(),
     )
 
     layer = rewritten.function_map["layer"]
@@ -164,7 +164,7 @@ def test_multiple_boxing_targets_choose_most_frequent_and_restore_tuple_at_calle
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="distributed", entry="main")
+            super().__init__(dialect="ftt", stage="distributed", entry="main")
 
         def forward(self):
             parameter = self.input("layer_value", broadcast, id="layer_value")
@@ -196,7 +196,7 @@ def test_multiple_boxing_targets_choose_most_frequent_and_restore_tuple_at_calle
 
     rewritten = propagate_post_auto_distributed_function_boundary_layouts(
         Graph().build(),
-        PyNttDistributedReshardRealizationPolicy(),
+        PyFttDistributedReshardRealizationPolicy(),
     )
 
     layer = rewritten.function_map["layer"]

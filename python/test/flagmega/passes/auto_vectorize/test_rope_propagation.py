@@ -8,7 +8,7 @@ from triton.flagmega.evaluator import DictWeightResolver, TorchEvaluator
 from triton.flagmega.passes import DataflowPass
 from triton.flagmega.passes.auto_distributed.policy import (
     lower_vectorization_contracts, )
-from triton.flagmega.rules.ntt.vectorize.propagation.rope import (
+from triton.flagmega.rules.ftt.vectorize.propagation.rope import (
     rope_propagation_rules, )
 from triton.flagmega.targets import NvidiaSm90Target
 
@@ -40,7 +40,7 @@ def test_pack_rope_propagates_last_axis_and_double_packs_rotary_tables():
     result = _run(original)
 
     output = result.node_map["output"]
-    assert output.op == "ntt.vectorized_rope"
+    assert output.op == "ftt.vectorized_rope"
     packed_value = result.node_map[output.inputs[0]]
     packed_cos = result.node_map[output.inputs[1]]
     packed_sin = result.node_map[output.inputs[2]]
@@ -82,11 +82,11 @@ def test_auto_vectorize_registers_rope_rule_and_retains_native_vector_semantics(
     original = _module()
     target = NvidiaSm90Target()
     vectorized = target.apply_vectorization(original)
-    assert vectorized.node_map["output"].op == "ntt.vectorized_rope"
+    assert vectorized.node_map["output"].op == "ftt.vectorized_rope"
 
     normalized = fm.verify_module(lower_vectorization_contracts(vectorized))
     output = normalized.node_map[normalized.function_map["main"].outputs[0]]
-    assert output.op == "ntt.vectorized_rope"
+    assert output.op == "ftt.vectorized_rope"
 
     torch.manual_seed(37)
     values = {

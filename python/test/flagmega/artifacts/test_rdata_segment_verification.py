@@ -19,7 +19,7 @@ from triton.flagmega.artifacts import rdata as rdata_module
 from triton.flagmega.errors import ArtifactError
 from triton.flagmega.importer import MemoryCheckpoint, TensorInfo
 from triton.flagmega.passes.tir.bufferize.planner import BufferizationOptions
-from triton.flagmega.passes.tir.bufferize.policy import NttBufferizationPolicy
+from triton.flagmega.passes.tir.bufferize.policy import FttBufferizationPolicy
 
 CHIP_COUNT = 4
 
@@ -40,7 +40,7 @@ def _chip_sharded_module():
         builder.build(entry="main"),
         metadata={"launch_contract": {"grid_mesh": placement.to_data()}},
     )
-    return NttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=4),
+    return FttBufferizationPolicy(replace(BufferizationOptions.generic(alignment=4),
                                           rdata_chip_sharding=True)).bufferize(module)
 
 
@@ -157,7 +157,7 @@ def test_a_single_chip_image_publishes_its_whole_image_digest(tmp_path):
     value_type = fm.tensor_type("float32", (8, ))
     weight = builder.weight("weight", value_type, source="memory", key="weight", id="weight")
     builder.function("main", (), (weight, ))
-    module = NttBufferizationPolicy(BufferizationOptions.generic(alignment=4)).bufferize(builder.build(entry="main"))
+    module = FttBufferizationPolicy(BufferizationOptions.generic(alignment=4)).bufferize(builder.build(entry="main"))
     checkpoint = MemoryCheckpoint(
         {},
         {"weight": TensorInfo("weight", fm.DType.FLOAT32, (8, ), "memory")},

@@ -23,7 +23,7 @@ def test_unordered_add_stats_fusion_cannot_discard_reduction_contract(attrs):
 class _ProjectionResidualStats(fm.Module):
 
     def __init__(self, *, axis=-1, conflicting_stats=False, wide=False):
-        super().__init__(dialect="ntt", stage="stats_threaded", entry="main")
+        super().__init__(dialect="ftt", stage="stats_threaded", entry="main")
         self.axis = axis
         self.conflicting_stats = conflicting_stats
         self.wide = wide
@@ -48,7 +48,7 @@ def test_forms_one_explicit_combine_and_redirects_value_and_stats():
     original = _ProjectionResidualStats().build()
     rewritten = form_add_norm_stats(original)
 
-    combines = [node for node in rewritten.nodes if node.op == "ntt.add_norm_stats"]
+    combines = [node for node in rewritten.nodes if node.op == "ftt.add_norm_stats"]
     assert len(combines) == 1
     assert combines[0].inputs == ("projection", "residual")
     assert rewritten.node_map["value"].op == "builtin.get_item"
@@ -82,7 +82,7 @@ def test_skips_non_last_axis_and_conflicting_stats_contracts():
 def test_forms_combine_over_explicit_promotion_without_removing_projection_rounding():
     source = _ProjectionResidualStats(wide=True).build()
     result = form_add_norm_stats(source)
-    combine = [node for node in result.nodes if node.op == "ntt.add_norm_stats"]
+    combine = [node for node in result.nodes if node.op == "ftt.add_norm_stats"]
     assert len(combine) == 1
     assert combine[0].inputs == ("promotion", "residual")
     assert result.node_map["promotion"] == source.node_map["promotion"]
@@ -111,9 +111,9 @@ def test_forms_generic_add_stats_before_distribution_without_a_matmul(representa
             stats = fm.F.nn.norm_stats(value, axis=1, use_mean=False, name="stats")
             self.function("main", (first, second), (value, stats))
 
-    source = Graph(dialect="ntt", stage="stats_threaded", entry="main").build()
+    source = Graph(dialect="ftt", stage="stats_threaded", entry="main").build()
     result = form_add_norm_stats(source)
-    combines = [node for node in result.nodes if node.op == "ntt.add_norm_stats"]
+    combines = [node for node in result.nodes if node.op == "ftt.add_norm_stats"]
     assert len(combines) == 1
     assert combines[0].inputs == ("first", "value.operand_pack1" if fused_pack else "second")
     assert "matmul_producer" not in combines[0].metadata

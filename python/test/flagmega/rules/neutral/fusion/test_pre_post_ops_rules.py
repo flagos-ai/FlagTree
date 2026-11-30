@@ -22,7 +22,7 @@ def graph(*, shared=False, vector=False, split=False):
                 value_type = fm.DistributedType(value_type, (fm.SBP.split_contiguous((0, )), fm.SBP.broadcast()),
                                                 fm.Placement((2, 2), "xy", "bb"))
             x = self.input("x", value_type, id="x")
-            wide = (fm.F.ntt.vectorized_cast(x, fm.vector_type("float32", (4, )), vectorize_axes=(1, ), name="wide")
+            wide = (fm.F.ftt.vectorized_cast(x, fm.vector_type("float32", (4, )), vectorize_axes=(1, ), name="wide")
                     if vector else fm.F.tensors.cast(x, "float32", name="wide"))
             sigmoid = (fm.F.math.vectorized_unary(wide, unary_op="sigmoid", name="sigmoid")
                        if vector else fm.F.math.sigmoid(wide, name="sigmoid"))

@@ -6,8 +6,8 @@ import pytest
 from triton.flagmega import ir as fm
 from triton.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
 from triton.flagmega.passes.auto_distributed import DistributedCandidateContext, DistributedCandidateProviderRegistry
-from triton.flagmega.passes.auto_distributed.policy import NttDistributionPolicy
-from triton.flagmega.targets.pyntt_split import PyNttDistributedSplitCandidateProvider
+from triton.flagmega.passes.auto_distributed.policy import FttDistributionPolicy
+from triton.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
 from python.test.flagmega.ir.ops.primitive_helpers import primitive_module
 
 
@@ -17,9 +17,9 @@ def candidates_for(op, types, attrs=None, available=None, mesh=(2, 2)):
     node = module.node_map["output"]
     placement = fm.Placement(mesh, "xyz"[:len(mesh)], "b" * len(mesh))
     context = DistributedCandidateContext(module, node, placement, available or tuple((value, ) for value in types),
-                                          PyNttDistributedSplitCandidateProvider(128))
+                                          PyFttDistributedSplitCandidateProvider(128))
     registry = DistributedCandidateProviderRegistry()
-    NttDistributionPolicy((placement, ), context.split_candidate_provider).register_candidate_providers(registry)
+    FttDistributionPolicy((placement, ), context.split_candidate_provider).register_candidate_providers(registry)
     provider = registry.try_get(op)
     assert provider is not None
     candidates = provider.get_candidates(context)

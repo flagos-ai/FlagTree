@@ -1,23 +1,23 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: MIT
-"""Compatibility facade for PyNTT configured with an SM90 machine."""
+"""Compatibility facade for PyFTT configured with an SM90 machine."""
 
 from __future__ import annotations
 
 from dataclasses import replace
 
-from triton.flagmega.targets.pyntt import PyNttTarget
-from triton.flagmega.targets.ntt_options import NttTargetOptions
+from triton.flagmega.targets.pyftt import PyFttTarget
+from triton.flagmega.targets.ftt_options import FttTargetOptions
 from triton.flagmega.ir import Placement
 from triton.flagmega.targets.nvidia import Sm90Capability
 from triton.flagmega.targets.nvidia.machine import NvidiaSm90Machine
 
 
-class NvidiaSm90Target(PyNttTarget):
-    """Legacy target spelling; graph policies are owned by :class:`PyNttTarget`."""
+class NvidiaSm90Target(PyFttTarget):
+    """Legacy target spelling; graph policies are owned by :class:`PyFttTarget`."""
 
     name = "nvidia-sm90"
-    policy_version = "pyntt-nvidia-sm90/v31"
+    policy_version = "pyftt-nvidia-sm90/v31"
     codegen_platform = "nvidia"
     codegen_architecture = "sm90"
 
@@ -25,7 +25,7 @@ class NvidiaSm90Target(PyNttTarget):
         self,
         capability: Sm90Capability | None = None,
         *,
-        options: NttTargetOptions | None = None,
+        options: FttTargetOptions | None = None,
         vectorization_policy=None,
         distribution_policy=None,
         selection_policy=None,
@@ -40,7 +40,7 @@ class NvidiaSm90Target(PyNttTarget):
             capability,
             implementation_model=triton_implementation_model,
         )
-        active_options = options or machine.default_ntt_options()
+        active_options = options or machine.default_ftt_options()
         super().__init__(
             machine,
             target_name=self.name,

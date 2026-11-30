@@ -56,8 +56,8 @@ def test_normal_rewrite_prunes_obsolete_packing_and_publishes_all_stage_results(
                 *(f'decode_layer.{name}' for name in ('before_gu', 'gu_projection', 'gu_epilogue', 'after_gu'))
             }
     assert not any(n.id.endswith(('.packed', '.permute', '.reshape')) for n in rewritten.nodes)
-    assert sum(n.op == 'ntt.split_k_dense_glu_projection' for n in rewritten.nodes) == 1
-    assert sum(n.op == 'ntt.split_k_dense_glu_epilogue' for n in rewritten.nodes) == 1
+    assert sum(n.op == 'ftt.split_k_dense_glu_projection' for n in rewritten.nodes) == 1
+    assert sum(n.op == 'ftt.split_k_dense_glu_epilogue' for n in rewritten.nodes) == 1
     recipes = [n for r in rewritten.constant_recipes for n in r.nodes]
     assert sum(n.op == 'tensors.concat' for n in recipes) == calls
     assert sum(n.op == 'builtin.weight' for n in recipes) == 2 * calls

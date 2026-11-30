@@ -20,7 +20,7 @@ _DIRECT_PROJECTION_OPS = frozenset({
     "math.packed_dense_matmul",
     "math.block_scaled_matmul",
     "math.packed_block_scaled_matmul",
-    "ntt.packed_matmul",
+    "ftt.packed_matmul",
 })
 _TUPLE_PROJECTION_OPS = frozenset({})
 _PROJECTION_OPS = _DIRECT_PROJECTION_OPS | _TUPLE_PROJECTION_OPS

@@ -28,7 +28,7 @@ def test_newly_exposed_callee_pack_reaches_caller_producer(generated, lanes, pro
             call = fm.F.builtin.call(fm.F.tensors.cast(embedding, "float32"), callee="layer", result_type=result.type)
             self.function("main", (ids, ), (call, ))
 
-    original = Graph(dialect="ntt", stage="packed", entry="main").build()
+    original = Graph(dialect="ftt", stage="packed", entry="main").build()
     result = post_function_boundary_pack_propagation(original, NvidiaSm90Target())
     parameter, = result.function_map["layer"].parameters
     assert result.node_map[parameter].type.dtype == fm.vector_type("float32", lanes)

@@ -32,8 +32,8 @@ def test_each_shared_materialization_rounds_its_own_result():
         replace(module, nodes=(*module.nodes, second), functions=(replace(entry,
                                                                           outputs=(*entry.outputs, second.id)), )))
     result = promote_partial_matmul(module)
-    assert result.node_map[original.id].op == "ntt.vectorized_cast"
-    assert result.node_map[second.id].op == "ntt.vectorized_cast"
+    assert result.node_map[original.id].op == "ftt.vectorized_cast"
+    assert result.node_map[second.id].op == "ftt.vectorized_cast"
     assert result.node_map[original.id].inputs != result.node_map[second.id].inputs
     assert result.functions == module.functions
 

@@ -15,7 +15,7 @@ from triton.flagmega.rules.neutral.fold_pack_bitcast import fold_pack_bitcast_ru
 class _PackBitcast(fm.Module):
 
     def __init__(self):
-        super().__init__(dialect="ntt", stage="boundary_layout_propagated", entry="main")
+        super().__init__(dialect="ftt", stage="boundary_layout_propagated", entry="main")
 
     def forward(self):
         vector = fm.VectorType(fm.DType.FLOAT32, (4, ))
@@ -45,7 +45,7 @@ def test_repacking_contiguous_final_axis_is_a_view_not_a_copy(axes, lanes, folds
             output = fm.F.tensors.pack(scalar, lanes, axes=axes, name="output")
             self.function("main", (value, ), (output, ))
 
-    source = Graph(dialect="ntt", stage="boundary_layout_propagated", entry="main").build()
+    source = Graph(dialect="ftt", stage="boundary_layout_propagated", entry="main").build()
     result = DataflowRewriter((fold_pack_bitcast_rule(), )).rewrite(source)
     assert result.node_map["output"].op == ("tensors.bitcast" if folds else "tensors.pack")
     evaluator = TorchEvaluator(DictWeightResolver({}))
@@ -65,7 +65,7 @@ def test_pack_restores_a_partially_unpacked_vector_without_copy(view_lanes, axis
             packed = fm.F.tensors.pack(view, (4, ) if axis != 0 else (2, ), axes=(axis, ))
             self.function("main", (value, ), (packed, ))
 
-    original = Graph(dialect="ntt", stage="packed", entry="main").build()
+    original = Graph(dialect="ftt", stage="packed", entry="main").build()
     rewritten = DataflowRewriter((fold_pack_bitcast_rule(), )).rewrite(original)
     if axis != 0:
         assert rewritten.functions[0].outputs == rewritten.functions[0].parameters

@@ -5,7 +5,7 @@ from dataclasses import replace
 
 from triton.flagmega import ir as fm
 from triton.flagmega.passes.auto_distributed import (
-    PyNttDistributedReshardRealizationPolicy, )
+    PyFttDistributedReshardRealizationPolicy, )
 from triton.flagmega.passes.functions import (
     propagate_post_auto_distributed_function_boundary_layouts, )
 
@@ -23,7 +23,7 @@ def _module(*, mixed_consumer: bool):
     class Graph(fm.Module):
 
         def __init__(self):
-            super().__init__(dialect="ntt", stage="distributed", entry="main")
+            super().__init__(dialect="ftt", stage="distributed", entry="main")
 
         def forward(self):
             layer_input = self.input("layer_input", partial, id="layer_input")
@@ -46,7 +46,7 @@ def test_absorbs_irreversible_partial_materialization_when_all_consumers_match()
     module, partial, materialized = _module(mixed_consumer=False)
     rewritten = propagate_post_auto_distributed_function_boundary_layouts(
         module,
-        PyNttDistributedReshardRealizationPolicy(),
+        PyFttDistributedReshardRealizationPolicy(),
     )
 
     layer = rewritten.function_map["layer"]
@@ -64,7 +64,7 @@ def test_keeps_partial_abi_when_an_unmaterialized_consumer_exists():
     module, partial, materialized = _module(mixed_consumer=True)
     rewritten = propagate_post_auto_distributed_function_boundary_layouts(
         module,
-        PyNttDistributedReshardRealizationPolicy(),
+        PyFttDistributedReshardRealizationPolicy(),
     )
 
     assert rewritten.function_map["layer"].outputs == ("layer_input", )

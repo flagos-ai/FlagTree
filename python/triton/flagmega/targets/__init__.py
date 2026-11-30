@@ -5,10 +5,10 @@
 from triton.flagmega.targets.base import Target, get_target, register_target, target_names
 from triton.flagmega.targets.nvidia_sm90 import NvidiaSm90Target, Sm90Capability
 from triton.flagmega.targets.nvidia_sm120 import NvidiaSm120Target, NvidiaSm120Machine, Sm120Capability
-from triton.flagmega.targets.ntt import NttTarget
-from triton.flagmega.targets.ntt_options import NttTargetOptions, PyNttTargetOptions
-from triton.flagmega.targets.pyntt import PyNttTarget
-from triton.flagmega.targets.machine import NttTargetMachine
+from triton.flagmega.targets.ftt import FttTarget
+from triton.flagmega.targets.ftt_options import FttTargetOptions, PyFttTargetOptions
+from triton.flagmega.targets.pyftt import PyFttTarget
+from triton.flagmega.targets.machine import FttTargetMachine
 from triton.flagmega.targets.nvidia.machine import NvidiaSm90Machine
 from triton.flagmega.targets.iluvatar_bi_v150 import (
     IluvatarBiV150Capability,
@@ -30,11 +30,11 @@ __all__ = [
     "IluvatarBiV150Capability",
     "IluvatarBiV150Machine",
     "IluvatarBiV150Target",
-    "NttTargetOptions",
-    "PyNttTargetOptions",
-    "NttTargetMachine",
-    "NttTarget",
-    "PyNttTarget",
+    "FttTargetOptions",
+    "PyFttTargetOptions",
+    "FttTargetMachine",
+    "FttTarget",
+    "PyFttTarget",
     "NvidiaSm90Target",
     "NvidiaSm90Machine",
     "NvidiaSm120Target",

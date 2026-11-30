@@ -938,7 +938,7 @@ class BufferPlanner:
     ) -> tuple[DistributedBufferStorageKind, DistributedType | None]:
         """Select or materialize the coordinate backing for a shard view.
 
-        PyNTT's semantic ``ShardedView`` may reassign physical block axes
+        PyFTT's semantic ``ShardedView`` may reassign physical block axes
         because every owner writes its disjoint canonical coordinates (or an
         idempotent broadcast replica).  A compact-per-owner descriptor cannot
         represent that contract: its MemSpan exposes only one dense local

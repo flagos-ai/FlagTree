@@ -7,7 +7,7 @@ from __future__ import annotations
 from typing import Protocol
 
 from triton.flagmega.ir import IRModule, Placement, SelectionPoint
-from triton.flagmega.rules.ntt.vectorize import VectorizeRuleRegistry
+from triton.flagmega.rules.ftt.vectorize import VectorizeRuleRegistry
 from triton.flagmega.passes.auto_distributed import (
     DistributedCandidateProviderRegistry,
     DistributedReshardRealizationPolicy,

@@ -22,7 +22,7 @@ def exclusive_norm_module(lanes):
     from triton.flagmega.passes.auto_distributed import (
         DistributedReshardUsageKind as Usage, )
     from triton.flagmega.passes.auto_distributed import (
-        PyNttDistributedReshardRealizationPolicy, )
+        PyFttDistributedReshardRealizationPolicy, )
 
     mesh = fm.Placement((2, 2, 2), "cyx", "cbb")
     x_type = fm.tensor_type("bfloat16", (1, 128))
@@ -47,14 +47,14 @@ def exclusive_norm_module(lanes):
                 projected = fm.F.math.matmul(a, b, name="project")
             else:
                 none = fm.F.builtin.none()
-                projected = fm.F.ntt.packed_matmul(
+                projected = fm.F.ftt.packed_matmul(
                     a, b, none, none, output_data_type="bfloat16", name="project", metadata={
                         "selected_vectorization": "vectorization.matmul.n", "selected_vector_axes": (1, ),
                         "selected_vector_lanes": (8, )
                     })
             target = fm.DistributedType(fm.logical_type(projected.type), (fm.SBP.broadcast(), ) * 2, mesh,
                                         exclusive=fm.SBP.exclusive((1, 2)))
-            realization = PyNttDistributedReshardRealizationPolicy().classify(
+            realization = PyFttDistributedReshardRealizationPolicy().classify(
                 Context(projected.type, target, Source.INTERNAL, Usage.INTERNAL))
             adapter = (fm.F.distributed.sharded_view
                        if realization is Realization.SHARDED_VIEW else fm.F.distributed.force_boxing)

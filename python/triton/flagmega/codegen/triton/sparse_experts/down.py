@@ -8,7 +8,7 @@ from triton.flagmega.codegen.triton.sparse_experts.pipeline import pipeline_cont
 from triton.flagmega.errors import CodegenError
 from triton.flagmega.ir.ops.nn.partitioned_sparse_experts_down import PartitionedSparseExpertsDown
 from triton.flagmega.ir.ops.nn.sparse_experts_down import SparseExpertsDown
-from triton.flagmega.ir.ops.ntt.sparse_experts import SparseExpertsDownCombine
+from triton.flagmega.ir.ops.ftt.sparse_experts import SparseExpertsDownCombine
 from triton.flagmega.ir.types import VectorType, data_type
 
 

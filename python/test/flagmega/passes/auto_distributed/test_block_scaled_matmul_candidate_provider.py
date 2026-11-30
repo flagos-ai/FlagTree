@@ -5,7 +5,7 @@ from triton.flagmega import ir as fm
 from triton.flagmega.ir.distributed_type import scale_split_units
 from triton.flagmega.passes.auto_distributed import DistributedCandidateContext
 from triton.flagmega.passes.auto_distributed.providers import MatMulCandidateProvider
-from triton.flagmega.targets.pyntt_split import PyNttDistributedSplitCandidateProvider
+from triton.flagmega.targets.pyftt_split import PyFttDistributedSplitCandidateProvider
 
 from .helpers import packed_matmul_module
 
@@ -19,7 +19,7 @@ def _candidates(size: int):
         node,
         placement,
         tuple((module.node_map[value].type, ) for value in node.inputs),
-        PyNttDistributedSplitCandidateProvider(block_bytes=128),
+        PyFttDistributedSplitCandidateProvider(block_bytes=128),
     )
     return MatMulCandidateProvider().get_candidates(context)
 
@@ -54,7 +54,7 @@ def test_packed_fp8_output_candidates_scale_n_and_preserve_scalar_work():
         placement = fm.Placement((8, 16), "yx", "bb")
         context = DistributedCandidateContext(module, node, placement,
                                               tuple((module.node_map[name].type, ) for name in node.inputs),
-                                              PyNttDistributedSplitCandidateProvider(block_bytes=128))
+                                              PyFttDistributedSplitCandidateProvider(block_bytes=128))
         candidates = MatMulCandidateProvider().get_candidates(context)
         assert candidates
         costs.append(

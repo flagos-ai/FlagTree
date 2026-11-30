@@ -11,8 +11,8 @@ from typing import Iterable, Mapping
 from triton.flagmega.errors import IRSchemaError, CodegenError
 from triton.flagmega.ir import Placement
 from triton.flagmega.targets.nvidia.machine import NvidiaSm90Machine
-from triton.flagmega.targets.pyntt import PyNttTarget
-from triton.flagmega.targets.ntt_options import NttTargetOptions
+from triton.flagmega.targets.pyftt import PyFttTarget
+from triton.flagmega.targets.ftt_options import FttTargetOptions
 
 
 def corex_triton_implementation_model():
@@ -232,8 +232,8 @@ class IluvatarBiV150Machine(NvidiaSm90Machine):
         # the Corex default; no extra invariants here, so it is returned as-is.
         return (supplied or self._implementation_model or corex_triton_implementation_model())
 
-    def default_ntt_options(self) -> NttTargetOptions:
-        return NttTargetOptions(
+    def default_ftt_options(self) -> FttTargetOptions:
+        return FttTargetOptions(
             placements=(Placement((4, 4), "yx", "bb"), ),
             vector_lane_bytes=16,
             vector_max_axes=1,
@@ -258,17 +258,17 @@ class IluvatarBiV150Machine(NvidiaSm90Machine):
         )
 
 
-class IluvatarBiV150Target(PyNttTarget):
-    """FlagMega PyNTT target selecting COREX-compatible Triton kernels."""
+class IluvatarBiV150Target(PyFttTarget):
+    """FlagMega PyFTT target selecting COREX-compatible Triton kernels."""
 
     name = "iluvatar-bi-v150"
-    policy_version = "pyntt-iluvatar-bi-v150/v1"
+    policy_version = "pyftt-iluvatar-bi-v150/v1"
 
-    def __init__(self, capability: IluvatarBiV150Capability | None = None, *, options: NttTargetOptions | None = None,
+    def __init__(self, capability: IluvatarBiV150Capability | None = None, *, options: FttTargetOptions | None = None,
                  triton_implementation_model=None, **kwargs):
         machine = IluvatarBiV150Machine(capability, implementation_model=triton_implementation_model)
         super().__init__(machine, target_name=self.name, policy_version=self.policy_version, options=options
-                         or machine.default_ntt_options(), triton_implementation_model=triton_implementation_model,
+                         or machine.default_ftt_options(), triton_implementation_model=triton_implementation_model,
                          **kwargs)
 
 

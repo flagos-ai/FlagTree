@@ -21,9 +21,9 @@ from triton.flagmega.codegen.triton.candidates import (
         ),
         ("nn.rope", fm.tensor_type("bfloat16", (1, 16, 128)), "semantic.nn.rope"),
         (
-            "ntt.vectorized_rope",
+            "ftt.vectorized_rope",
             fm.tensor_type(fm.vector_type("bfloat16", (8, )), (1, 16, 16)),
-            "semantic.ntt.vectorized_rope",
+            "semantic.ftt.vectorized_rope",
         ),
         (
             "nn.update_paged_attention_kv_cache",

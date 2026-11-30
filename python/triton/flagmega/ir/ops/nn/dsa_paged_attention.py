@@ -119,7 +119,7 @@ class DsaPagedAttention(OpDefinition):
 
     @classmethod
     def evaluate(cls, node, arguments, context):
-        from triton.flagmega.ir.ops.ntt._paged_attention_split import pack_dim_from_scalar, unpack_dim_to_scalar
+        from triton.flagmega.ir.ops.ftt._paged_attention_split import pack_dim_from_scalar, unpack_dim_to_scalar
         input_type = tensor_of(context.types[cls.q.read(node.inputs)])
         query_type = input_type
         if not isinstance(input_type.dtype, VectorType):
