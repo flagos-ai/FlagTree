@@ -1973,6 +1973,8 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
     :param overflow_mode: For integer-to-integer conversions, `"saturate"` clips to the
         destination range before conversion. The default and `"trunc"` keep the low
         bits when narrowing. Conversion to bool tests for a nonzero value.
+        For FP16, BF16 or FP32 to INT8, saturation rounds toward zero, clips to
+        [-128, 127], and maps NaN to zero.
     """
     input = _semantic.to_tensor(input)
     dtype = _unwrap_if_constexpr(dtype)

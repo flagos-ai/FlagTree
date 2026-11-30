@@ -162,7 +162,13 @@ def _cast_integer_modes(src, saturated, truncated, BLOCK: tl.constexpr, USE_EXTE
 @pytest.mark.parametrize("use_extension", [False, True])
 @pytest.mark.parametrize("src_dtype, dst_dtype, values", [
     (torch.int32, torch.int8, [-2**31, -129, -128, -1, 0, 127, 128, 2**31 - 1]),
+    (torch.int8, torch.uint8, [-128, -127, -1, 0, 1, 64, 126, 127]),
+    (torch.int8, torch.uint64, [-128, -127, -1, 0, 1, 64, 126, 127]),
     (torch.uint8, torch.int8, [0, 1, 126, 127, 128, 129, 254, 255]),
+    (torch.uint16, torch.int8, [0, 127, 128, 255, 32767, 32768, 65534, 65535]),
+    (torch.uint32, torch.int8, [0, 127, 128, 256, 2**31 - 1, 2**31, 2**32 - 2, 2**32 - 1]),
+    (torch.uint64, torch.int8, [0, 127, 128, 256, 2**63 - 1, 2**63, 2**64 - 2, 2**64 - 1]),
+    (torch.int64, torch.int8, [-2**63, -129, -128, -1, 0, 127, 128, 2**63 - 1]),
     (torch.int32, torch.uint8, [-2**31, -1, 0, 1, 254, 255, 256, 2**31 - 1]),
     (torch.int64, torch.int32, [-2**31 - 1, -2**31, -16777217, 0, 16777217, 2**31 - 2, 2**31 - 1, 2**31]),
 ])
@@ -176,6 +182,49 @@ def test_integer_cast_overflow_modes(src_dtype, dst_dtype, values, use_extension
     expected = torch.tensor([min(max(x, limits.min), limits.max) for x in values], dtype=dst_dtype)
     assert torch.equal(saturated.cpu(), expected)
     assert torch.equal(truncated.cpu(), src.to(dst_dtype))
+
+
+@pytest.mark.parametrize("use_extension", [False, True])
+@pytest.mark.parametrize("src_dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_float_to_int8_overflow_modes(src_dtype, use_extension):
+    src = torch.tensor([
+        -float("inf"),
+        -256.,
+        -129.,
+        -128.,
+        -127.99,
+        -1.99,
+        -0.,
+        0.,
+        1.99,
+        126.99,
+        127.,
+        128.,
+        255.,
+        256.,
+        float("inf"),
+        float("nan"),
+    ], dtype=src_dtype)
+    saturated = torch.empty(src.shape, dtype=torch.int8, device="npu")
+    truncated = torch.empty_like(saturated)
+    _cast_integer_modes[(1, )](src.npu(), saturated, truncated, src.numel(), use_extension)
+    f32 = src.float()
+    expected = f32.nan_to_num(nan=0.).clamp(-128, 127).trunc().to(torch.int8)
+    assert torch.equal(saturated.cpu(), expected)
+    finite = torch.isfinite(f32)
+    assert torch.equal(truncated.cpu()[finite], f32[finite].trunc().to(torch.int32).to(torch.int8))
+
+
+@pytest.mark.parametrize("other_dtype", [tl.float8e4nv, tl.float64])
+@pytest.mark.parametrize("to_int8", [False, True])
+def test_910b_unsupported_numeric_int8_cast(other_dtype, to_int8):
+    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("910B cast diagnostic")
+    buf = torch.empty(8, dtype=torch.int8, device="npu")
+    other = triton.reinterpret(buf, other_dtype)
+    src, dst = (other, buf) if to_int8 else (buf, other)
+    with pytest.raises(triton.compiler.errors.CompilationError, match="Ascend 910B does not support numeric cast"):
+        _cast_integer_modes.warmup(src, dst, dst, 8, False, grid=(1, ))
 
 
 def cast_npu(para_type, data_type, to_para, to_dtype, XB, YB, ZB, overflow_mode):

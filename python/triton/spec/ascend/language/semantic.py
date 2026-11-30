@@ -847,6 +847,22 @@ class TritonSemantic(Generic[TensorTy]):
                              "data-type of size " + str(dst_bits))
         return self.tensor(self.builder.create_bitcast(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
 
+    def _saturate_to_byte_910b(self, x: TensorTy, dst: tl.dtype) -> TensorTy:
+        # BiSheng lowers saturating F16/F32 -> S8 to vector conversions. F32
+        # represents every INT8 exactly, including both saturation boundaries.
+        if x.dtype == tl.uint64:
+            signed = self.cast(self.bitcast(x, tl.int64), tl.float32)
+            x = self.where(self.less_than(signed, 0.), self.to_tensor(127.), signed)
+        if x.dtype in (tl.int32, tl.int64, tl.bfloat16):
+            x = self.cast(x, tl.float32)
+        elif x.dtype in (tl.int8, tl.int16):
+            x = self.cast(x, tl.float16)
+        ty = x.type.with_element_ty(dst)
+        convert = self.builder.create_fp_to_si if dst.is_int_signed() else self.builder.create_fp_to_ui
+        handle = convert(x.handle, ty.to_ir(self.builder))
+        self.builder.create_annotation_mark(handle, "overflow_mode", self.builder.get_string_attr("saturate"))
+        return self.tensor(handle, ty)
+
     def cast(self, input: TensorTy, dst_ty: tl.dtype, fp_downcast_rounding: Optional[str] = None,
              overflow_mode: Optional[str] = None) -> TensorTy:
         src_ty = input.type
@@ -871,6 +887,13 @@ class TritonSemantic(Generic[TensorTy]):
                                  "Source scalar type is " + str(src_sca_ty) + " and destination type is " +
                                  str(dst_sca_ty))
 
+        int8_on_910b = tl.int8 in (src_sca_ty, dst_sca_ty) and str(getattr(self.builder.options, "arch",
+                                                                           "")).startswith("Ascend910B")
+        if int8_on_910b:
+            other = dst_sca_ty if src_sca_ty.is_int8() else src_sca_ty
+            if other.is_fp8() or other.is_fp64():
+                raise ValueError(f"Ascend 910B does not support numeric cast from {src_sca_ty} to {dst_sca_ty}")
+
         if (src_sca_ty.is_fp8e4b15() or dst_sca_ty.is_fp8e4b15()):
             assert self.builder.codegen_fns.get(
                 "convert_custom_types") is not None, "target doesn't provide conversion for this type."
@@ -882,6 +905,22 @@ class TritonSemantic(Generic[TensorTy]):
            use_custom_rounding:
             return self.tensor(
                 self.builder.create_fp_to_fp(input.handle, dst_ty.to_ir(self.builder), fp_downcast_rounding), dst_ty)
+
+        if dst_sca_ty.is_int8():
+            if overflow_mode == "saturate":
+                if int8_on_910b and src_ty.is_block() and src_sca_ty in (tl.int16, tl.int32, tl.int64, tl.uint64,
+                                                                         tl.float16, tl.bfloat16, tl.float32):
+                    return self._saturate_to_byte_910b(input, dst_sca_ty)
+                if src_sca_ty in (tl.float16, tl.bfloat16, tl.float32):
+                    f = self.cast(input, tl.float32)
+                    f = self.where(self.equal(f, f), f, self.to_tensor(0.))
+                    f = self.clamp(f, self.to_tensor(-128.), self.to_tensor(127.), tl.PropagateNan.NONE)
+                    return self.cast(f, dst_sca_ty)
+            if int8_on_910b and src_sca_ty in (tl.float16, tl.float32):
+                # Distinguish wrapping from saturating conversion in SSA.
+                wide_ty = src_ty.with_element_ty(tl.int32) if src_ty.is_block() else tl.int32
+                wide = self.tensor(self.builder.create_fp_to_si(input.handle, wide_ty.to_ir(self.builder)), wide_ty)
+                return self.cast(wide, dst_sca_ty)
 
         # bf16 <=> (not fp32)
         if (src_sca_ty.is_fp16() and not dst_sca_ty.is_fp32()) or \
@@ -916,8 +955,23 @@ class TritonSemantic(Generic[TensorTy]):
                 _0 = self.tensor(self.builder.get_null_value(ty), input.dtype)
                 return self.not_equal(input, _0)
             if overflow_mode == "saturate":
-                # Clip in the source type so wide integers retain all significant bits.
                 lo, hi = dst_sca_ty.get_int_min_value(), dst_sca_ty.get_int_max_value()
+                if src_sca_ty.is_int8() and dst_sca_ty.is_int_unsigned():
+                    if int8_on_910b and src_ty.is_block() and dst_sca_ty.is_uint8():
+                        return self._saturate_to_byte_910b(input, dst_sca_ty)
+                    # Perform the max in I16; a byte max is legalized through floating-point arithmetic on 910B.
+                    wide = self.cast(input, tl.int16)
+                    clipped = self.maximum(wide, self.scalar_constant(0, tl.int16), tl.PropagateNan.NONE)
+                    return self.cast(clipped, dst_sca_ty)
+                if dst_sca_ty.is_int8() and src_sca_ty in (tl.uint16, tl.uint32, tl.uint64):
+                    # Bias the unsigned order into signed lanes for the hardware signed minimum.
+                    # The bias bit is above bit 7 and disappears in the final truncation.
+                    signed_ty = tl.get_int_dtype(src_sca_ty.int_bitwidth, signed=True)
+                    bias = signed_ty.get_int_min_value()
+                    signed = self.bitcast(input, signed_ty)
+                    biased = self.xor_(signed, self.scalar_constant(bias, signed_ty))
+                    bounded = self.minimum(biased, self.scalar_constant(hi + bias, signed_ty), tl.PropagateNan.NONE)
+                    return self.cast(bounded, dst_sca_ty)
                 if src_sca_ty.get_int_min_value() < lo:
                     input = self.maximum(input, self.scalar_constant(lo, src_sca_ty), tl.PropagateNan.NONE)
                 if src_sca_ty.get_int_max_value() > hi:
