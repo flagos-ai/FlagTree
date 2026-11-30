@@ -472,6 +472,8 @@ def alloc(
     storage = scope
     if tle_semantic.COMMON_IR_ENABLED:
         if storage is not tle.smem:
+            if storage is tle.tmem and mthreads_common.enabled():
+                raise ValueError("mthreads TLE alloc does not support tmem storage")
             raise ValueError("GPU CommonIR currently supports only shared-memory buffers")
         if alias is not None and not hasattr(_semantic.builder, "create_tile_buffer_from_memdesc"):
             raise ValueError("GPU CommonIR alloc does not yet support alias buffers")
@@ -596,13 +598,17 @@ def alloc(
             )
             if mthreads_auto_sqmma_shared_layout:
                 buffer.handle.set_attr("musa_tle.auto_shared_layout", _semantic.builder.get_unit_attr())
+            if init_value is not None and mthreads_common.enabled():
+                buffer.handle.set_attr("musa_tle.initialized_alloc", _semantic.builder.get_unit_attr())
             return buffer
 
         if storage == tle.smem:
             if alias is not None:
                 alias_ty = _semantic.builder.get_memdesc_type(storage_shape, elem_type, layout_handle, "smem")
-                source = tle_semantic.get_memdesc(alias, _semantic, storage_view=True)
-                tensor_handle = _semantic.builder.create_memdesc_alias(alias_ty, source, alias_offset_bytes)
+                # Under CommonIR the source buffer handle is a tile.buf, but
+                # tle.memdesc_alias consumes a MemDesc: unwrap it first.
+                alias_handle = tle_semantic.get_memdesc(alias, _semantic, storage_view=True)
+                tensor_handle = _semantic.builder.create_memdesc_alias(alias_ty, alias_handle, alias_offset_bytes)
             else:
                 if init_value is None:
                     tensor_handle = _semantic.builder.create_local_alloc(storage_shape, elem_type, layout_handle)
@@ -658,6 +664,9 @@ def alloc(
         else:
             buffer = tle.buffered_tensor(tensor_handle, dtype, storage_shape, storage, layout, _semantic)
         if tle_semantic.COMMON_IR_ENABLED:
+            # An alias is still created as a raw MemDesc alias (the tile dialect has no
+            # byte-offset buffer alias op); bridge it to a tile buffer so it round-trips
+            # through the shared CommonIRToTTGIR pass like any other CommonIR allocation.
             buffer.handle = _semantic.builder.create_tile_buffer_from_memdesc(buffer.type.to_ir(_semantic.builder),
                                                                               buffer.handle)
         return buffer
@@ -1580,6 +1589,12 @@ def copy(
             if descriptor is None or direction != CopyDirection.GM_TO_LOCAL:
                 raise ValueError("TMA copy barrier is only supported for global-to-shared TMA copy")
             barrier_slot = _tma_completion_barrier_slot(barrier, _semantic)
+        if mthreads_enabled:
+            if descriptor is None:
+                mthreads_copy.validate_normal_copy(src, dst, shape, direction)
+            else:
+                buffer = dst if src is descriptor else src
+                offsets = mthreads_copy.validate_descriptor_copy(descriptor, buffer, shape, offsets)
         if descriptor is not None:
             if offsets is None:
                 raise ValueError("TMA copy requires offsets")

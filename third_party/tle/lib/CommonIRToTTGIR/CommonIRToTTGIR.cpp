@@ -59,6 +59,42 @@ static FailureOr<ttg::MemDescType> getMemDescType(Operation *op,
                                /*mutableMemory=*/true);
 }
 
+static FailureOr<ttg::MemDescType>
+getSubviewMemDescType(tile::SubViewOp op, ttg::MemDescType sourceType) {
+  auto resultType =
+      getMemDescType(op, cast<tile::BufType>(op.getResult().getType()));
+  if (failed(resultType))
+    return failure();
+  // A subslice and a slot of a subslice use the backing allocation's
+  // strides. A slot of an unsliced buffer uses its compact shape.
+  if (sourceType.getRank() == resultType->getRank() ||
+      sourceType.getAllocShape() != sourceType.getShape()) {
+    return ttg::MemDescType::get(
+        resultType->getShape(), resultType->getElementType(),
+        resultType->getEncoding(), resultType->getMemorySpace(),
+        resultType->getMutableMemory(), sourceType.getAllocShape());
+  }
+  return *resultType;
+}
+
+static FailureOr<ttg::MemDescType>
+inferCallOperandMemDescType(Value operand,
+                            const llvm::DenseMap<Value, Value> &mapped) {
+  if (auto it = mapped.find(operand); it != mapped.end())
+    return dyn_cast<ttg::MemDescType>(it->second.getType());
+  if (auto type = dyn_cast<ttg::MemDescType>(operand.getType()))
+    return type;
+
+  // Calls can pass a view before the pass has lowered tile.subview.
+  auto subview = operand.getDefiningOp<tile::SubViewOp>();
+  if (!subview)
+    return ttg::MemDescType{};
+  auto sourceType = inferCallOperandMemDescType(subview.getSource(), mapped);
+  if (failed(sourceType) || !*sourceType)
+    return sourceType;
+  return getSubviewMemDescType(subview, *sourceType);
+}
+
 static FailureOr<Value>
 lookupBuffer(Operation *op, Value buffer,
              const llvm::DenseMap<Value, Value> &mapped) {
@@ -91,17 +127,20 @@ inferMemDescType(ModuleOp module, triton::FuncOp func, BlockArgument argument,
   }
   if (!inferred) {
     unsigned argumentNumber = argument.getArgNumber();
-    module.walk([&](triton::CallOp call) {
+    WalkResult result = module.walk([&](triton::CallOp call) {
       if (inferred ||
           module.lookupSymbol<triton::FuncOp>(call.getCallee()) != func ||
           argumentNumber >= call.getNumOperands())
-        return;
-      Value operand = call.getOperand(argumentNumber);
-      auto it = mapped.find(operand);
-      if (it != mapped.end())
-        operand = it->second;
-      inferred = dyn_cast<ttg::MemDescType>(operand.getType());
+        return WalkResult::advance();
+      auto type =
+          inferCallOperandMemDescType(call.getOperand(argumentNumber), mapped);
+      if (failed(type))
+        return WalkResult::interrupt();
+      inferred = *type;
+      return WalkResult::advance();
     });
+    if (result.wasInterrupted())
+      return failure();
   }
   if (!inferred) {
     emitError(argument.getLoc())
@@ -253,6 +292,7 @@ static LogicalResult checkCopy(tile::CopyOp op, Value pointers,
 
 static LogicalResult
 convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
+                   llvm::SmallPtrSetImpl<Operation *> &foldedInitializers,
                    SmallVectorImpl<Operation *> &eraseOps) {
   WalkResult result = module.walk([&](tile::AllocOp op) {
     auto memDescType =
@@ -260,7 +300,21 @@ convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
     if (failed(memDescType))
       return WalkResult::interrupt();
     OpBuilder builder(op);
-    auto alloc = builder.create<ttg::LocalAllocOp>(op.getLoc(), *memDescType);
+    Value initialValue;
+    if (auto store = dyn_cast_or_null<tile::StoreTensorOp>(op->getNextNode());
+        op->hasAttr("musa_tle.initialized_alloc") && store &&
+        store.getDst() == op.getResult()) {
+      initialValue = store.getSrc();
+      if (failed(checkTensorType(store, initialValue.getType(), *memDescType)))
+        return WalkResult::interrupt();
+      foldedInitializers.insert(store);
+    }
+    // Preserve the producer link that the MUSA SQMMA layout analysis uses.
+    auto alloc =
+        initialValue
+            ? builder.create<ttg::LocalAllocOp>(op.getLoc(), *memDescType,
+                                                initialValue)
+            : builder.create<ttg::LocalAllocOp>(op.getLoc(), *memDescType);
     constexpr char autoSharedLayoutAttr[] = "musa_tle.auto_shared_layout";
     if (Attribute layout = op->getAttr(autoSharedLayoutAttr))
       alloc->setAttr(autoSharedLayoutAttr, layout);
@@ -394,22 +448,14 @@ static LogicalResult convertBufferViewsAndRegions(
         if (!op)
           return WalkResult::advance();
         auto source = lookupBuffer(op, op.getSource(), mapped);
-        auto resultType =
-            getMemDescType(op, cast<tile::BufType>(op.getResult().getType()));
-        if (failed(source) || failed(resultType))
+        if (failed(source))
+          return WalkResult::interrupt();
+        auto sourceType = cast<ttg::MemDescType>((*source).getType());
+        auto resultType = getSubviewMemDescType(op, sourceType);
+        if (failed(resultType))
           return WalkResult::interrupt();
 
         OpBuilder builder(op);
-        auto sourceType = cast<ttg::MemDescType>((*source).getType());
-        // A subslice and a slot of a subslice use the backing allocation's
-        // strides. A slot of an unsliced buffer uses its compact shape.
-        if (sourceType.getRank() == resultType->getRank() ||
-            sourceType.getAllocShape() != sourceType.getShape()) {
-          *resultType = ttg::MemDescType::get(
-              resultType->getShape(), resultType->getElementType(),
-              resultType->getEncoding(), resultType->getMemorySpace(),
-              resultType->getMutableMemory(), sourceType.getAllocShape());
-        }
         if (op.getOffsets().size() != sourceType.getRank() ||
             op.getSizes().size() != resultType->getRank() ||
             op.getStrides().size() != resultType->getRank()) {
@@ -492,6 +538,7 @@ static LogicalResult convertBufferViewsAndRegions(
 
 static LogicalResult
 convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
+                 const llvm::SmallPtrSetImpl<Operation *> &foldedInitializers,
                  SmallVectorImpl<Operation *> &eraseOps, bool enableAsyncCopy,
                  SmallVectorImpl<ttg::AsyncCopyGlobalToLocalOp> &copies) {
   bool failedConversion = false;
@@ -522,6 +569,10 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
     }
 
     if (auto op = dyn_cast<tile::StoreTensorOp>(operation)) {
+      if (foldedInitializers.contains(op)) {
+        eraseOps.push_back(op);
+        return;
+      }
       auto destination = lookupBuffer(op, op.getDst(), mapped);
       if (failed(destination)) {
         failedConversion = true;
@@ -580,7 +631,11 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
           Value value = builder.create<triton::LoadOp>(
               op.getLoc(), src, triton::CacheModifier::NONE,
               triton::EvictionPolicy::NORMAL, false);
-          builder.create<ttg::LocalStoreOp>(op.getLoc(), value, dst);
+          [[maybe_unused]] auto store =
+              builder.create<ttg::LocalStoreOp>(op.getLoc(), value, dst);
+#ifdef FLAGTREE_COMMON_IR_MTHREADS
+          store->setAttr("musa_tle.commonir_copy", builder.getUnitAttr());
+#endif
         }
       } else if (isa<ttg::MemDescType>(src.getType()) &&
                  isPointerLike(dst.getType())) {
@@ -701,18 +756,20 @@ public:
     SmallVector<Operation *> eraseOps;
     SmallVector<ttg::AsyncCopyGlobalToLocalOp> copies;
     SmallVector<UnrealizedConversionCastOp> temporaryCasts;
+    llvm::SmallPtrSet<Operation *, 8> foldedInitializers;
 
     recordNativeBufferBridges(module, mapped, eraseOps);
 
-    if (failed(convertAllocations(module, mapped, eraseOps)) ||
+    if (failed(
+            convertAllocations(module, mapped, foldedInitializers, eraseOps)) ||
         failed(convertFunctionArguments(module, mapped, convertedValueTypes,
                                         temporaryCasts)) ||
         failed(convertBufferViewsAndRegions(module, mapped, convertedValueTypes,
                                             temporaryCasts, eraseOps)) ||
         failed(
             convertBufferBridges(module, mapped, temporaryCasts, eraseOps)) ||
-        failed(convertTileUsers(module, mapped, eraseOps, enableAsyncCopy,
-                                copies))) {
+        failed(convertTileUsers(module, mapped, foldedInitializers, eraseOps,
+                                enableAsyncCopy, copies))) {
       signalPassFailure();
       return;
     }
