@@ -764,7 +764,7 @@ tle.distributed_barrier(mesh, device_dptr=ctx, space="device"|"world",
 关键点：
 
 - PPU 的 FlagCX Device IR 使用**泛型 AS0 指针**。PPU lowering 调用 `populateFlagCx*OpToLLVMPatterns(..., ptrAddressSpace=0, collectiveFence=true)`；LLIR 中 barrier 参数由 `inttoptr (i64 ...)` 构造，**不出现** `addrspacecast`。
-- Space barrier 不经过 `DistributedBarrierOpToLLVM` 的 grid/cluster 分支；该共享 pattern 只在 `FLAGCX_ENABLED` 下注册，space barrier 实际由 `FlagCxBarrierOp` 消费。
+- Space barrier 不经过 `DistributedBarrierOpToLLVM` 的 grid/cluster 分支；space barrier 实际由 `FlagCxBarrierOp` 消费。Phase 5.1 时该共享 pattern 只在 `FLAGCX_ENABLED` 下注册；Phase 5.2 已将其移出该条件，使 grid barrier 不依赖 FlagCX。
 - `memory_scope` 与 `order` 被传递到 FlagCX Device API，但见 13.4 的有效语义说明。
 
 ### 13.3 代码修改
@@ -964,11 +964,131 @@ FlagCX API 参数的有效性：
 
 ### 13.10 限制汇总
 
-- Space barrier 是 **team barrier**，不是 grid barrier：一个 barrier index 在每个 Rank 上应只由一个 cooperative unit 使用；block group 要求每个 Rank 一个 CTA 参与，多 CTA 不会形成 grid-wide 同步（Phase 5.2 处理）。
+- Space barrier 是 **team barrier**，不是 grid barrier：一个 barrier index 在每个 Rank 上应只由一个 cooperative unit 使用；block group 要求每个 Rank 一个 CTA 参与，多 CTA 不会形成 grid-wide 同步（grid barrier 见第 14 章）。
 - `group_kind="thread"` 与 `group_kind="warp"`（`num_warps>1`）在 PPU 上编译拒绝；warp 只在单 warp CTA 下验证。
 - world 仅单节点、block group；inter/多节点 world 未验证并拒绝。
 - FlagCX barrier 忽略 `order`/`scope`，有效为 system-scope release/acquire；不能依参数获得 relaxed 语义。
 - barrier 后 normal/`.cg` load 在现有测试中可见，但 signal/remote 仍要求 `volatile=True`；跨 Rank 轮询建议继续使用 volatile。
 - 同进程 destroy -> re-init 未开放（FlagCX/ACCL teardown 竞争）。
-- 未验证：多 CTA per Rank、grid>1、cluster/submesh、多节点 inter/world、Lite-mode TLE barrier、与 CUDA Graph/多 stream 的组合。
+- 未验证：多 CTA per Rank（space barrier）、cluster/submesh、多节点 inter/world、Lite-mode TLE barrier、与 CUDA Graph 的组合（grid barrier 的双 stream 已验证，见第 14 章）。
 - P2P buffer 环境约束、`FLAGCX_P2P_BUFFER_SIZE/CHUNK_SIZE` 与设备占用限制沿用 Phase 4.5。
+
+## 14. Phase 5.2：PPU Grid / Grid Axis Barrier
+
+### 14.1 目标与结论
+
+Phase 5.2 在保持 5.1 space barrier 不变的前提下，开放 PPU 的：
+
+- `group_kind="grid"`：整个 launch grid 的 CTA barrier。
+- `group_kind="grid_axis"`：按 `mesh.axis_group(...)` 划分的 disjoint CTA group barrier。
+
+实现复用 TLE 共享 `DistributedBarrierOpToLLVM` 的 sense-reversing 4 字节计数器与 `ttg.global_scratch_memory_*` 管线，不新增第二套 grid barrier 算法。PPU 侧补齐了 cooperative launch、驻留校验、scratch 清零和 allocator 约束。
+
+结论：**Grid / grid_axis Go（单进程、单 PPU、cooperative launch 条件内）**。Cluster/submesh 仍为 **No-Go**。13.9 的 Conditional Go 前置条件已全部落实。
+
+### 14.2 代码修改
+
+| 文件 | 修改 |
+|---|---|
+| `third_party/ppu/backend/compiler.py` | gate 识别 `group_kind="grid"/"grid_axis"`；要求 `num_ctas=1` 且 `launch_cooperative_grid=True`；`make_ttir` 回填 metadata `launch_cooperative_grid`/`tle_zero_global_scratch`；`pack_metadata` 增加 zero flag 与 scratch size；`PPU_TLE_GATE_VERSION=2` |
+| `third_party/ppu/backend/driver.py` | launcher 解析 5 元 kernel metadata；在 cooperative launch 前做 occupancy/驻留检查；launch 前按需 `hgMemsetD8Async` 清零 global scratch；暴露 `hgOccupancyMaxActiveBlocksPerMultiprocessor` |
+| `third_party/ppu/backend/driver.c` | `get_device_properties` 增加 `cooperative_launch`；新增 `hgOccupancyMaxActiveBlocksPerMultiprocessor` Python 接口 |
+| `third_party/ppu/lib/TritonPPUGPUToLLVM/TritonGPUToLLVM.cpp` | 将 `populateDistributedBarrierOpToLLVMPatterns` 的 include/注册移出 `FLAGCX_ENABLED`；grid barrier 不再依赖 FlagCX，space barrier 的 FlagCx patterns 仍受条件保护 |
+| `test_tle_barrier_compile.py` | 新增 grid / grid_axis 编译与 metadata 断言；非法 group 用例改用真正的非法枚举 |
+| `test_tle_grid_barrier.py/.sh` | 新增 26 个运行测试：CTA 1/2/4/8/64、num_warps 1/2/4、4096 轮、1M payload、grid_axis group 2/4、normal load、dirty/sticky scratch、双 stream、occupancy 拒绝、allocator 缺失 |
+| `test_tle_smoke.py` | 更新“无 mesh barrier 仍拒绝”的注释 |
+
+Grid barrier 的 LLIR 仍使用共享 lowering 的 `atom.add.release.gpu.u32` / `ld.acquire.gpu.u32` inline asm；当前 PPU 工具链接受并正确执行，未引入 PPU 专用第二实现。若未来 SDK 不再接受该计数形式，再切换为 PPU 原子封装。
+
+### 14.3 启动、驻留与 scratch
+
+**cooperative launch**
+
+- TLE 前端 `_apply_mesh_grid_launch` 在构建 TTIR 时设置 `options.launch_cooperative_grid=True`，但 `triton.compile` 的 metadata 快照发生在此之前。
+- PPU `make_ttir` 现在显式回填 `metadata["launch_cooperative_grid"] = opt.launch_cooperative_grid`（与 NVIDIA backend 的既有做法一致）。编译测试实测 metadata 由修复前的 `False` 变为 `True`。
+
+**occupancy / 驻留**
+
+- driver 在 cooperative launch 前调用 `hgOccupancyMaxActiveBlocksPerMultiprocessor(function, 32*num_warps, shared)`，乘以 `multiprocessor_count` 得到驻留上限。
+- `num_ctas != 1` 直接拒绝；超大 grid 在启动前抛出 `RuntimeError`（含实际 CTA 数与上限），不会进入自旋死锁。
+- 本机 nw=1/shared=0 的实测上限为 **4096 CTAs**（硬件/配置相关）；64 CTA 通过，100000 CTA 被拒绝。
+
+**scratch**
+
+- PPU launcher 每次 launch 通过 allocator 分配 `grid_size * num_ctas * global_scratch_size`，但 allocator 不保证清零。
+- 当 kernel 含 grid/grid_axis barrier 时，`tle_zero_global_scratch=True`；launcher 在 kernel 前对 per-kernel scratch 区域执行 `hgMemsetD8Async(..., 0, global_scratch_size, stream)`，与 kernel 同 stream 有序。
+- 反向验证：把 scratch 填 `0x7f` 的探针在清零前会超时挂起；清零后通过。正式测试的 autouse allocator 始终返回 `0x7f` 脏内存，并额外用 sticky 脏 buffer 连续 launch 两次，均通过。
+- allocator 仍是必需前置条件：未 `triton.set_allocator(...)` 时启动失败并有明确错误；本阶段未提供全局默认 allocator。
+
+**并发**
+
+- 每次 launch 独立调用 allocator，因此同一编译 kernel 的双 stream 并发 launch 各自持有独立 scratch；双 stream 测试通过。
+- scratch 清零、memset 与 kernel 都在调用 stream 上顺序执行。
+- 未验证 CUDA Graph capture；grid barrier 依赖 launch 前的 memset 与 cooperative launch 属性，需单独验证 Graph 支持。
+
+### 14.4 能力矩阵（Phase 5.2 更新）
+
+| 组合 | 结论 |
+|---|---|
+| `group_kind="grid"` + `num_ctas=1` + cooperative | **SUPPORTED** |
+| `group_kind="grid_axis"` + `num_ctas=1` + cooperative | **SUPPORTED** |
+| grid/grid_axis + `num_ctas>1` | 拒绝 |
+| grid/grid_axis + `launch_cooperative_grid=False` | 拒绝 |
+| grid + 超过 residency | 启动前明确拒绝 |
+| 无 allocator | 启动前明确报错 |
+| cluster/submesh | **UNSUPPORTED（No-Go）** |
+| `space="device"/"world"` FlagCX barrier | 保持 Phase 5.1 行为不变 |
+| inter / 多节点 world | 保持拒绝 |
+| Lite-mode TLE | 保持 UNVERIFIED |
+
+### 14.5 测试结果
+
+| 项目 | 结果 |
+|---|---|
+| `test_tle_barrier_compile.py` | **12 passed** |
+| `test_tle_grid_barrier.py` | **26 passed**；clean build 后首次 11.6s，随后连续 3 次复跑均通过（约 3.8s，缓存热） |
+| PPU TLE 全量单测（clean build 后） | **202 passed, 5 skipped, 1 xfailed** |
+| 2 卡 signal/wait | PASS |
+| 2 卡 ping-pong | PASS |
+| 4 卡 ping-pong（1024 轮） | PASS |
+| 8 卡 ping-pong（512 轮） | PASS |
+| Space barrier 2 卡（4096 轮 + 1M） | PASS，61s（clean build 后） |
+| Space barrier 4 卡 | PASS，63s |
+| Space barrier 8 卡 | PASS，90s |
+| 2 卡 remote / shard_id | PASS |
+| 普通 Triton baseline | PASS |
+
+构建：`rm -rf build && FLAGTREE_BACKEND=ppu pip install -e . --no-build-isolation`，日志 `/data/wenxuekun/flagtree-phase1/build-phase52-clean.log`，**EXIT=0**（541 个编译/链接目标）。clean build 后复跑 grid 26、全量 202、2 卡 space 与 2 卡 ping-pong，均通过。
+
+Grid 测试覆盖：
+
+- CTA 数：1/2/4/8/64。
+- `num_warps`：1/2/4。
+- 轮次：16、256、4096（每轮两次 barrier）。
+- Payload：256、1M float。
+- grid_axis：4/group2、8/group4、16/group4。
+- normal load（非 volatile）在 grid barrier 后可见。
+- dirty allocator、sticky dirty scratch 连续 launch。
+- 双 stream 并发 launch。
+- 100000 CTA 的 cooperative grid 被 occupancy 检查拒绝。
+- 未设置 allocator 的错误路径。
+- `.sh` 有 `RUN_TIMEOUT`，防止意外丢失到达导致无限阻塞。
+
+### 14.6 限制
+
+- Grid/grid_axis 是 **单进程、单 PPU 的 CTA barrier**，不跨 Rank、不跨设备；多卡同步仍需 space barrier 或组合使用。
+- Grid barrier 需要 cooperative launch，grid 必须不超过驻留上限；超限会被拒绝而不是部分执行。
+- Grid barrier 需要显式 `triton.set_allocator(...)`；allocator 必须返回 device 可访问内存并满足 stream 语义。
+- `tle_zero_global_scratch` 清零的是 per-kernel global scratch 区域；清零开销与 scratch 大小相关（grid barrier 为 4 字节/计数器）。
+- `grid_axis` 的 launch grid 必须与 mesh 的 `launch_shape` 一致；当前没有在 launcher 中自动校验用户 grid 与 mesh 的一致性。
+- 未验证 CUDA Graph、cluster launch 与 grid barrier 的组合、多 device 并发、`num_ctas>1`。
+- Cluster/submesh barrier 仍 No-Go；不开放 `group_kind` cluster/submesh。
+- Space barrier 的既有约束（thread/warp group 限制、world 单节点、re-init 外部限制等）不变。
+
+### 14.7 Go/No-Go 与下一步
+
+- **Grid barrier：Go**。cooperative metadata、occupancy、scratch 清零、allocator 错误路径和运行测试均已落实。
+- **grid_axis：Go**。多 group 的 4/8/16 CTA 测试通过；仍需注意 launch grid 与 mesh 的一致性。
+- **cluster/submesh：No-Go**。保持拒绝，等待 PPU cluster 能力验证。
+- **Phase 6：No-Go**。多节点/BAREX 条件不变。
+- 若后续需要 CUDA Graph 或 auto-allocator，应在不改变 barrier 协议的前提下单独验证。

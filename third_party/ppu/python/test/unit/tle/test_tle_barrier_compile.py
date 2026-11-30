@@ -1,8 +1,9 @@
-"""Compile-level coverage for the PPU FlagCX space barrier (Phase 5.1).
+"""Compile-level coverage for the PPU TLE barriers (Phase 5.1/5.2).
 
 The verified scope is ``space=device`` and single-node ``space=world`` with
-thread/warp/block groups.  Inter-node, grid/grid_axis and cluster/submesh
-barriers must stay rejected by the compiler guard.
+thread/warp/block groups, plus the ``grid``/``grid_axis`` global-scratch
+barriers.  Inter-node space barriers and cluster/submesh barriers must stay rejected
+by the compiler guard.
 """
 
 import os
@@ -31,6 +32,7 @@ _DEVICE_MESH = tle.device_mesh(tle.MeshConfig(device=2))
 _WORLD_MESH = tle.device_mesh(tle.MeshConfig(node=1, device=2))
 _INTER_MESH = tle.device_mesh(tle.MeshConfig(node=2, device=2))
 _BLOCK_MESH = tle.device_mesh({"block": [("block_x", 2)]})
+_AXIS_MESH = _BLOCK_MESH.axis_group("block_x", group_shape=(1,))
 
 
 @triton.jit
@@ -77,7 +79,7 @@ def _barrier_inter(out, ctx: tl.constexpr, mesh: tl.constexpr):
 @triton.jit
 def _barrier_invalid_group(out, ctx: tl.constexpr, mesh: tl.constexpr):
     tle.distributed_barrier(mesh, device_dptr=ctx, space="device", barrier_kind="sync",
-                            group_kind="grid", index=0, context_id=0)
+                            group_kind="bogus", index=0, context_id=0)
     tl.store(out, 1)
 
 
@@ -214,6 +216,29 @@ def test_world_warp_group_is_rejected_as_unverified():
                  {"ctx": _ctx(), "mesh": _WORLD_MESH}, options={"num_warps": 1})
 
 
-def test_grid_barrier_is_rejected():
-    with pytest.raises(NotImplementedError, match=r"space=None"):
-        _compile(_barrier_grid, {"out": "*i32", "mesh": "constexpr"}, {"mesh": _BLOCK_MESH})
+def test_grid_barrier_compiles_with_cooperative_metadata():
+    if not _ppu_sdk_available():
+        pytest.skip("PPU SDK not available")
+    compiled = _compile(_barrier_grid, {"out": "*i32", "mesh": "constexpr"},
+                        {"mesh": _BLOCK_MESH})
+    assert "distributed_barrier" in compiled.asm["ttir"]
+    assert compiled.metadata.launch_cooperative_grid is True
+    assert compiled.metadata.global_scratch_size == 4
+    assert compiled.metadata.global_scratch_align == 4
+    llir = compiled.asm["llir"]
+    assert "atom.add.release.gpu.u32" in llir
+    assert "ld.acquire.gpu.u32" in llir
+    assert "hgbin" in compiled.asm
+
+
+def test_grid_axis_barrier_compiles_with_group_scratch():
+    if not _ppu_sdk_available():
+        pytest.skip("PPU SDK not available")
+    compiled = _compile(_barrier_grid, {"out": "*i32", "mesh": "constexpr"},
+                        {"mesh": _AXIS_MESH})
+    assert compiled.metadata.launch_cooperative_grid is True
+    # 2 CTAs grouped by 1 => 2 disjoint groups, 4 bytes each.
+    assert compiled.metadata.global_scratch_size == 8
+    assert compiled.metadata.global_scratch_align == 4
+    assert "atom.add.release.gpu.u32" in compiled.asm["llir"]
+    assert "hgbin" in compiled.asm

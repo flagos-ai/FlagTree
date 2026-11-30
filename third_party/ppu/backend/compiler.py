@@ -58,15 +58,17 @@ PPU_UNSUPPORTED_TLE_OPS = {
 PPU_SUPPORTED_REMOTE_SPACES = {"device"}
 
 # Phase 5.1 supports the FlagCX team barrier for device and single-node world
-# spaces.  Inter-node, grid/grid_axis and cluster/submesh barriers stay gated.
+# spaces.  Phase 5.2 adds the global-scratch grid/grid_axis barrier.  Cluster
+# and submesh barriers stay gated.
 PPU_SUPPORTED_BARRIER_SPACES = {"device", "world"}
+PPU_GRID_BARRIER_KINDS = {"grid", "grid_axis"}
 # Mirrors create_dist_tensor(): 8 intra/inter barriers and 4 network contexts.
 PPU_FLAGCX_BARRIER_COUNT = 8
 PPU_FLAGCX_CONTEXT_COUNT = 4
 # Bump when the TLE capability policy changes.  The gate runs after Triton's
 # compile-cache lookup, so this token must participate in HGGCOptions.hash()
 # or a kernel cached under an older policy would bypass the new gate.
-PPU_TLE_GATE_VERSION = 1
+PPU_TLE_GATE_VERSION = 2
 
 
 def _runtime_is_multi_node() -> bool:
@@ -85,14 +87,16 @@ def _runtime_is_multi_node() -> bool:
     return world != local
 
 
-def reject_unsupported_tle(mod, multi_node=None, num_warps=None):
+def reject_unsupported_tle(mod, multi_node=None, num_warps=None, num_ctas=1, cooperative_grid=False):
     if multi_node is None:
         multi_node = _runtime_is_multi_node()
     features = set()
+    uses_grid_barrier = False
 
     # mod.walk takes a void callback and cannot be interrupted from Python, so
     # collect during the walk and report every unsupported feature at once.
     def visit(op):
+        nonlocal uses_grid_barrier
         name = op.get_name()
         if name == "tle.remote_pointers":
             space = op.get_str_attr("space")
@@ -101,6 +105,24 @@ def reject_unsupported_tle(mod, multi_node=None, num_warps=None):
             return
         if name == "tle.distributed_barrier":
             space = op.get_str_attr("space")
+            group_kind = op.get_str_attr("group_kind")
+            if group_kind in PPU_GRID_BARRIER_KINDS:
+                # Grid barriers use the per-launch global scratch counter.  The
+                # mesh-driven frontend sets launch_cooperative_grid while
+                # building TTIR; reject a hand-written IR that skips it, since
+                # a non-resident grid can deadlock.
+                if space is not None:
+                    features.add(
+                        f"tle.distributed_barrier(space={space!r}, group_kind={group_kind!r})")
+                elif num_ctas != 1:
+                    features.add(
+                        f"tle.distributed_barrier(group_kind={group_kind!r}) requires num_ctas=1, got {num_ctas}")
+                elif not cooperative_grid:
+                    features.add(
+                        f"tle.distributed_barrier(group_kind={group_kind!r}) requires launch_cooperative_grid")
+                else:
+                    uses_grid_barrier = True
+                return
             if not Distributed().is_available:
                 features.add("tle.distributed_barrier (FlagCX disabled)")
             elif space not in PPU_SUPPORTED_BARRIER_SPACES:
@@ -108,7 +130,6 @@ def reject_unsupported_tle(mod, multi_node=None, num_warps=None):
             elif space == "world" and multi_node:
                 features.add("tle.distributed_barrier(space='world') on multi-node")
             else:
-                group_kind = op.get_str_attr("group_kind")
                 if group_kind is not None and group_kind not in ("thread", "warp", "block"):
                     features.add(f"tle.distributed_barrier(group_kind={group_kind!r})")
                 # FlagCX barrier indices share one epoch slot per rank, so a
@@ -159,6 +180,7 @@ def reject_unsupported_tle(mod, multi_node=None, num_warps=None):
     mod.walk(visit)
     if features:
         raise NotImplementedError("unsupported TLE feature on the 'ppu' backend: " + ", ".join(sorted(features)))
+    return uses_grid_barrier
 
 
 def min_dot_size(target: GPUTarget):
@@ -448,6 +470,8 @@ class PPUBackend(BaseBackend):
             metadata.num_warps,
             metadata.num_ctas,
             metadata.shared,
+            int(getattr(metadata, "tle_zero_global_scratch", False)),
+            int(getattr(metadata, "global_scratch_size", 0) or 0),
         )
 
     def get_codegen_implementation(self, options):
@@ -475,7 +499,15 @@ class PPUBackend(BaseBackend):
 
     @staticmethod
     def make_ttir(mod, metadata, opt, capability):
-        reject_unsupported_tle(mod, opt.dist_multi_node, opt.num_warps)
+        uses_grid_barrier = reject_unsupported_tle(
+            mod, opt.dist_multi_node, opt.num_warps, opt.num_ctas, opt.launch_cooperative_grid)
+        # The TLE frontend sets launch_cooperative_grid while building TTIR,
+        # after compile() snapshots options into metadata.  Re-publish it here
+        # so the launcher actually uses HG_LAUNCH_ATTRIBUTE_COOPERATIVE.
+        metadata["launch_cooperative_grid"] = opt.launch_cooperative_grid
+        # The grid barrier's sense-reversing counter requires a zeroed global
+        # scratch.  Flag it so the launcher can memset the per-launch buffer.
+        metadata["tle_zero_global_scratch"] = uses_grid_barrier
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         passes.common.add_inliner(pm)

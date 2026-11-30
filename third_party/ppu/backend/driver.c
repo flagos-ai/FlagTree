@@ -91,6 +91,7 @@ static PyObject *getDeviceProperties(PyObject *self, PyObject *args) {
   int max_shared_mem;
   int max_num_regs;
   int multiprocessor_count;
+  int cooperative_launch;
   int warp_size;
   int sm_clock_rate;
   int mem_clock_rate;
@@ -102,6 +103,8 @@ static PyObject *getDeviceProperties(PyObject *self, PyObject *args) {
       &max_num_regs, HG_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK, device));
   HGGC_CHECK_AND_RETURN_NULL(hgDeviceGetAttribute(
       &multiprocessor_count, HG_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device));
+  HGGC_CHECK_AND_RETURN_NULL(hgDeviceGetAttribute(
+      &cooperative_launch, HG_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, device));
   HGGC_CHECK_AND_RETURN_NULL(
       hgDeviceGetAttribute(&warp_size, HG_DEVICE_ATTRIBUTE_WARP_SIZE, device));
   HGGC_CHECK_AND_RETURN_NULL(hgDeviceGetAttribute(
@@ -111,12 +114,13 @@ static PyObject *getDeviceProperties(PyObject *self, PyObject *args) {
   HGGC_CHECK_AND_RETURN_NULL(hgDeviceGetAttribute(
       &mem_bus_width, HG_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, device));
 
-  return Py_BuildValue("{s:i, s:i, s:i, s:i, s:i, s:i, s:i}", "max_shared_mem",
-                       max_shared_mem, "max_num_regs", max_num_regs,
-                       "multiprocessor_count", multiprocessor_count, "warpSize",
-                       warp_size, "sm_clock_rate", sm_clock_rate,
-                       "mem_clock_rate", mem_clock_rate, "mem_bus_width",
-                       mem_bus_width);
+  return Py_BuildValue("{s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i}",
+                       "max_shared_mem", max_shared_mem, "max_num_regs",
+                       max_num_regs, "multiprocessor_count",
+                       multiprocessor_count, "cooperative_launch",
+                       cooperative_launch, "warpSize", warp_size,
+                       "sm_clock_rate", sm_clock_rate, "mem_clock_rate",
+                       mem_clock_rate, "mem_bus_width", mem_bus_width);
 
 cleanup:
   return NULL;
@@ -189,6 +193,9 @@ static PyObject *loadBinary(PyObject *self, PyObject *args) {
 typedef HGresult (*hgOccupancyMaxActiveClusters_t)(
     int *numClusters, HGfunction func, const HGlaunchConfig *config);
 
+typedef HGresult (*hgOccupancyMaxActiveBlocksPerMultiprocessor_t)(
+    int *numBlocks, HGfunction func, int blockSize, size_t dynamicSMemSize);
+
 typedef HGresult (*hgTensorMapEncodeTiled_t)(
     HGtensorMap *tensorMap, HGtensorMapDataType tensorDataType,
     hguint32_t tensorRank, void *globalAddress, const hguint64_t *globalDim,
@@ -221,6 +228,9 @@ typedef HGresult (*hgTensorMapEncodeTiled_t)(
 
 defineGetFunctionHandle(getHgOccupancyMaxActiveClustersHandle,
                         hgOccupancyMaxActiveClusters);
+
+defineGetFunctionHandle(getHgOccupancyMaxActiveBlocksHandle,
+                        hgOccupancyMaxActiveBlocksPerMultiprocessor);
 
 defineGetFunctionHandle(getHgTensorMapEncodeTiledHandle,
                         hgTensorMapEncodeTiled);
@@ -269,6 +279,34 @@ static PyObject *occupancyMaxActiveClusters(PyObject *self, PyObject *args) {
       hgOccupancyMaxActiveClusters(&maxActiveClusters, func, &config));
   Py_END_ALLOW_THREADS;
   return PyLong_FromLong(maxActiveClusters);
+
+cleanup:
+  return NULL;
+}
+
+static PyObject *occupancyMaxActiveBlocksPerMultiprocessor(PyObject *self,
+                                                          PyObject *args) {
+  unsigned long long func = 0;
+  int blockSize = 0;
+  unsigned long long shared = 0;
+  int maxActiveBlocks = -1;
+
+  if (!PyArg_ParseTuple(args, "KiK", &func, &blockSize, &shared)) {
+    return NULL;
+  }
+
+  static hgOccupancyMaxActiveBlocksPerMultiprocessor_t
+      hgOccupancyMaxActiveBlocksPerMultiprocessor = NULL;
+  INITIALIZE_FUNCTION_POINTER_IF_NULL(
+      hgOccupancyMaxActiveBlocksPerMultiprocessor,
+      getHgOccupancyMaxActiveBlocksHandle);
+
+  Py_BEGIN_ALLOW_THREADS;
+  HGGC_CHECK_AND_RETURN_NULL_ALLOW_THREADS(
+      hgOccupancyMaxActiveBlocksPerMultiprocessor(
+          &maxActiveBlocks, (HGfunction)func, blockSize, (size_t)shared));
+  Py_END_ALLOW_THREADS;
+  return PyLong_FromLong(maxActiveBlocks);
 
 cleanup:
   return NULL;
@@ -356,6 +394,9 @@ static PyMethodDef ModuleMethods[] = {
      "Get the properties for a given device"},
     {"hgOccupancyMaxActiveClusters", occupancyMaxActiveClusters, METH_VARARGS,
      "Python interface for hgOccupancyMaxActiveClusters function"},
+    {"hgOccupancyMaxActiveBlocksPerMultiprocessor",
+     occupancyMaxActiveBlocksPerMultiprocessor, METH_VARARGS,
+     "Python interface for hgOccupancyMaxActiveBlocksPerMultiprocessor"},
     {"set_printf_fifo_size", setPrintfFifoSize, METH_VARARGS,
      "Python interface for hgCtxSetLimit(HG_LIMIT_PRINTF_FIFO_SIZE, x), which "
      "controls how many bytes can be streamed from kernels before data starts "
