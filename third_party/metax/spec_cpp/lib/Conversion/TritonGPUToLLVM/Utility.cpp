@@ -34,6 +34,55 @@ static int __builtin_ctz(unsigned x) {
 
 #endif
 
+namespace {
+Value createBuiltinFunc(RewriterBase &rewriter, Location loc, Operation *op,
+                        StringRef funcName, Type resultType,
+                        const ValueRange &argValues) {
+  Type funcType = mlir::triton::gpu::getFunctionType(resultType, argValues);
+  auto funcOp = mlir::triton::gpu::appendOrGetExternFuncOp(rewriter, op,
+                                                           funcName, funcType);
+  return rewriter.create<LLVM::CallOp>(loc, funcOp, argValues).getResult();
+}
+} // namespace
+
+Value mlir::triton::TargetInfoBase::shuffleIdx(RewriterBase &rewriter,
+                                               Location loc, Value val, Value i,
+                                               Operation *op) const {
+  // Match LLVM::METAX::shuffleIdxIntrinsic in the backend plugin.
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  unsigned bits = val.getType().getIntOrFloatBitWidth();
+
+  if (bits == 64) {
+    Type vecTy = vec_ty(f32_ty, 2);
+    Value vec = b.bitcast(val, vecTy);
+    Value val0 = b.extract_element(f32_ty, vec, b.i32_val(0));
+    Value val1 = b.extract_element(f32_ty, vec, b.i32_val(1));
+    val0 = shuffleIdx(rewriter, loc, val0, i, op);
+    val1 = shuffleIdx(rewriter, loc, val1, i, op);
+    vec = b.undef(vecTy);
+    vec = b.insert_element(vecTy, vec, val0, b.i32_val(0));
+    vec = b.insert_element(vecTy, vec, val1, b.i32_val(1));
+    return b.bitcast(vec, val.getType());
+  }
+  Value shflValue = b.shl(i, b.i32_val(2)); // selectValue << 2
+  StringRef funcName("llvm.mxc.bsm.bpermute");
+  if (bits == 32) {
+    Value i32Val = b.bitcast(val, IntegerType::get(rewriter.getContext(), 32));
+    ValueRange valueRange({shflValue, i32Val});
+    auto ret = createBuiltinFunc(rewriter, loc, op, funcName, i32Val.getType(),
+                                 valueRange);
+    return b.bitcast(ret, val.getType());
+  } else {
+    Value iVal = b.bitcast(val, IntegerType::get(rewriter.getContext(), bits));
+    Value zextVal = b.zext(IntegerType::get(rewriter.getContext(), 32), iVal);
+    ValueRange valueRange({shflValue, zextVal});
+    auto ret = createBuiltinFunc(rewriter, loc, op, funcName, zextVal.getType(),
+                                 valueRange);
+    auto truncRet = b.trunc(IntegerType::get(rewriter.getContext(), bits), ret);
+    return b.bitcast(truncRet, val.getType());
+  }
+}
+
 namespace mlir {
 
 namespace triton::gpu {
