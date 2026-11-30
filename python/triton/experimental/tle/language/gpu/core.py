@@ -648,7 +648,7 @@ def alloc(
                 alias_ty = _semantic.builder.get_memdesc_type(storage_shape, elem_type, layout_handle, "smem")
                 # Under CommonIR the source buffer handle is a tile.buf, but
                 # tle.memdesc_alias consumes a MemDesc: unwrap it first.
-                alias_handle = tle_semantic.get_memdesc(alias, _semantic)
+                alias_handle = tle_semantic.get_memdesc(alias, _semantic, storage_view=True)
                 tensor_handle = _semantic.builder.create_memdesc_alias(alias_ty, alias_handle, alias_offset_bytes)
             else:
                 if init_value is None:
