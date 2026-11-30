@@ -229,8 +229,8 @@ def test_910b_unsupported_numeric_int8_cast(other_dtype, to_int8):
 
 
 @triton.jit
-def _rint_int8_kernel(src, quantized, rounded, wrapped, BLOCK: tl.constexpr):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+def _rint_int8_kernel(src, quantized, rounded, wrapped, BLOCK: tl.constexpr, SCALAR: tl.constexpr = False):
+    i = tl.program_id(0) if SCALAR else tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(src + i)
     r = libdevice.rint(x)
     tl.store(quantized + i, r.to(tl.int8, overflow_mode="saturate"))
@@ -238,11 +238,18 @@ def _rint_int8_kernel(src, quantized, rounded, wrapped, BLOCK: tl.constexpr):
     tl.store(wrapped + i, r.to(tl.int8))
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
-def test_910b_rint_int8(dtype):
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("scalar", [False, True])
+def test_910b_rint_int8(dtype, scalar):
     if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
-        pytest.skip("910B vector rounding")
-    if dtype == torch.float16:
+        pytest.skip("910B nearest-even rounding")
+    if scalar:
+        x = torch.tensor(
+            [-2.5, -1.5, -0.5, -0., 0., 0.5, 1.5, 2.5, 127.5, -129., 512., torch.inf, -torch.inf, torch.nan],
+            dtype=dtype)
+        tiny = torch.nextafter(torch.zeros(1, dtype=dtype), torch.ones(1, dtype=dtype))
+        x = torch.cat((x, tiny, -tiny))
+    elif dtype in (torch.float16, torch.bfloat16):
         x = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(dtype)
     else:
         ties = torch.arange(-130, 131, dtype=dtype) + 0.5
@@ -253,7 +260,8 @@ def test_910b_rint_int8(dtype):
     q = torch.empty(x.shape, dtype=torch.int8, device="npu")
     r = torch.empty(x.shape, dtype=dtype, device="npu")
     wrapped = torch.empty_like(q)
-    _rint_int8_kernel[(x.numel() // 256, )](x.npu(), q, r, wrapped, 256)
+    block = 1 if scalar else 256
+    _rint_int8_kernel[(x.numel() // block, )](x.npu(), q, r, wrapped, block, scalar)
     expected = torch.round(x)
     actual = r.cpu()
     torch.testing.assert_close(actual, expected, atol=0, rtol=0, equal_nan=True)

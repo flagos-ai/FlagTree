@@ -55,6 +55,20 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
     tt.return %y : tensor<64xi8>
   }
 
+  // CHECK-LABEL: tt.func @saturate_bf16
+  // CHECK: arith.extf {{.*}} : tensor<64xbf16> to tensor<64xf32>
+  // CHECK: arith.truncf {{.*}} : tensor<64xf32> to tensor<64xf16>
+  // CHECK: hfusion.cast {{.*}}round_mode<rint>{{.*}}tensor<64xf16>{{.*}}tensor<64xi8>
+  // CHECK-NOT: annotation.mark
+  // CHECK: tt.return
+  tt.func @saturate_bf16(%x: tensor<64xbf16>) -> tensor<64xi8> {
+    %r = math.roundeven %x : tensor<64xbf16>
+    %w = arith.extf %r : tensor<64xbf16> to tensor<64xf32>
+    %q = arith.fptosi %w : tensor<64xf32> to tensor<64xi8>
+    annotation.mark %q {overflow_mode = "saturate"} : tensor<64xi8>
+    tt.return %q : tensor<64xi8>
+  }
+
   // CHECK-LABEL: tt.func @true_fp32
   // CHECK: hfusion.cast {{.*}}round_mode<rint>{{.*}}tensor<64xf32>{{.*}}tensor<64xf32>
   // CHECK-NOT: arith.ori

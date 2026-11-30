@@ -1,4 +1,5 @@
 # Copyright 2026- Xcoresigma Technology Co., Ltd
+import pytest
 import torch
 import torch_npu  # noqa
 import triton
@@ -35,6 +36,29 @@ def run_test(
         tle.dsa.div(a_ub, b_ub, c_ub)
 
     tle.dsa.copy(c_ub, output_ptr + offsets, [BLOCK_SIZE])
+
+
+@triton.jit
+def _quantize(src, out, BLOCK: tl.constexpr, FROM_UB: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    if FROM_UB:
+        tile = tle.dsa.alloc([BLOCK], dtype=tl.bfloat16, mem_addr_space=tle.dsa.ascend.UB)
+        tle.dsa.copy(src + offsets, tile, [BLOCK])
+        x = tle.dsa.to_tensor(tile)
+    else:
+        x = tl.load(src + offsets)
+    tl.store(out + offsets, tle.dsa.ascend.rint(x).to(tl.int8, overflow_mode="saturate"))
+
+
+@pytest.mark.parametrize("from_ub", [False, True])
+def test_910b_rint_tensor(from_ub):
+    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("910B BF16 vector rounding")
+    src = torch.tensor([-2.5, -0.5, 0.5, 2.5, 127.5, -129., torch.inf, torch.nan], dtype=torch.bfloat16).repeat(4)
+    actual = torch.empty(src.shape, dtype=torch.int8, device="npu")
+    _quantize[(1, )](src.npu(), actual, src.numel(), from_ub)
+    expected = src.float().round().nan_to_num(nan=0.).clamp(-128, 127).to(torch.int8)
+    assert torch.equal(actual.cpu(), expected)
 
 
 OP_REGISTRY = {

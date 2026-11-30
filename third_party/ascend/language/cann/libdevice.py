@@ -971,10 +971,10 @@ def rint(arg0: core.tensor, _semantic=None):
     arg0 = _semantic.to_tensor(arg0)
     builder = _semantic.builder
     arch = getattr(builder.options, "arch", None) or get_ascend_arch_from_env()
-    if arg0.dtype in (core.float16, core.float32) and (isinstance(builder, InterpreterBuilder) or
-                                                       (str(arch).startswith("Ascend910B") and arg0.type.is_block()
-                                                        and not getattr(builder.options, "force_simt_only", False)
-                                                        and not builder.is_simt_mode())):
+    if arg0.dtype in (core.float16, core.bfloat16, core.float32) and (
+            isinstance(builder, InterpreterBuilder) or
+        (str(arch).startswith("Ascend910B") and not getattr(builder.options, "force_simt_only", False)
+         and not builder.is_simt_mode())):
         return core.tensor(builder.create_roundeven(arg0.handle), arg0.type)
     if arch == "Ascend910_9589":
         return core.extern_elementwise("", "", [arg0], {

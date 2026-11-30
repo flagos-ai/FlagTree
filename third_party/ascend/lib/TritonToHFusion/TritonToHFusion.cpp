@@ -244,8 +244,9 @@ static Value stripInt8Bound(Value v, bool &lower, bool &upper) {
   return {};
 }
 
-// Match only exact extensions of an FP16 source. Narrowing genuine FP32 input
-// before rounding can change which side of a half-integer it lies on.
+// FP16 represents BF16 values near every INT8 half-integer exactly. Underflow
+// far below 0.5 and overflow far beyond the INT8 limits cannot change a
+// saturated byte. This argument does not hold for an unrestricted FP32 input.
 static Value roundedInt8Source(Value value, bool saturate,
                                PatternRewriter &rewriter) {
   Value current = value;
@@ -269,7 +270,8 @@ static Value roundedInt8Source(Value value, bool saturate,
     if (!round)
       afterRound.push_back(op);
   }
-  if (!round || !getElementTypeOrSelf(current).isF16() ||
+  Type sourceType = getElementTypeOrSelf(current);
+  if (!round || !(sourceType.isF16() || sourceType.isBF16()) ||
       !(saturate || (lower && upper)))
     return {};
   IRMapping mapping;
@@ -279,6 +281,11 @@ static Value roundedInt8Source(Value value, bool saturate,
   Value src = mapping.lookupOrDefault(value);
   if (getElementTypeOrSelf(src).isF16())
     return src;
+  if (getElementTypeOrSelf(src).isBF16())
+    src = rewriter.create<arith::ExtFOp>(
+        round.getLoc(),
+        cast<RankedTensorType>(src.getType()).clone(rewriter.getF32Type()),
+        src);
   return rewriter.createOrFold<arith::TruncFOp>(
       round.getLoc(),
       cast<RankedTensorType>(src.getType()).clone(rewriter.getF16Type()), src);
@@ -357,14 +364,72 @@ struct FuseClampedRint : OpRewritePattern<arith::TruncIOp> {
   }
 };
 
+static Value restoreRintSign(Location loc, Value result, Value input,
+                             IRRewriter &rewriter) {
+  Type ty = input.getType();
+  unsigned width = getElementTypeOrSelf(ty).getIntOrFloatBitWidth();
+  IntegerType iTy = rewriter.getIntegerType(width);
+  APInt signMask = APInt::getSignMask(width);
+  Type bitsTy = iTy;
+  TypedAttr maskAttr = rewriter.getIntegerAttr(iTy, signMask);
+  if (auto tensor = dyn_cast<RankedTensorType>(ty)) {
+    auto tensorBits = tensor.clone(iTy);
+    bitsTy = tensorBits;
+    maskAttr = DenseElementsAttr::get(tensorBits, signMask);
+  }
+  Value mask = rewriter.create<arith::ConstantOp>(loc, maskAttr);
+  Value bits = rewriter.create<arith::BitcastOp>(loc, bitsTy, input);
+  Value sign = rewriter.create<arith::AndIOp>(loc, bits, mask);
+  Value roundedBits = rewriter.create<arith::BitcastOp>(loc, bitsTy, result);
+  Value signedBits = rewriter.create<arith::OrIOp>(loc, roundedBits, sign);
+  return rewriter.create<arith::BitcastOp>(loc, ty, signedBits);
+}
+
+// Scalar loads and canonicalized one-lane tensors do not use vector casts.
+// For |x| < 2^23 a same-sign FP32 bias of magnitude 2^23 rounds to unit
+// spacing with ties to even. Larger finite FP32 values are already integers.
+static void lowerScalarRint(math::RoundEvenOp op, IRRewriter &rewriter) {
+  Location loc = op.getLoc();
+  Type ty = op.getType();
+  Value x = op.getOperand();
+  if (!ty.isF32())
+    x = rewriter.create<arith::ExtFOp>(loc, rewriter.getF32Type(), x);
+  Value positiveBias = rewriter.create<arith::ConstantOp>(
+      loc, rewriter.getF32FloatAttr(0x1p23f));
+  Value negativeBias = rewriter.create<arith::ConstantOp>(
+      loc, rewriter.getF32FloatAttr(-0x1p23f));
+  Value zero =
+      rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(0.0));
+  Value negative =
+      rewriter.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OLT, x, zero);
+  Value bias = rewriter.create<arith::SelectOp>(loc, negative, negativeBias,
+                                                positiveBias);
+  Value sum = rewriter.create<arith::AddFOp>(loc, x, bias);
+  Value nearest = rewriter.create<arith::SubFOp>(loc, sum, bias);
+  Value below = rewriter.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OLT,
+                                               x, positiveBias);
+  Value above = rewriter.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OGT,
+                                               x, negativeBias);
+  Value small = rewriter.create<arith::AndIOp>(loc, below, above);
+  Value result = rewriter.create<arith::SelectOp>(loc, small, nearest, x);
+  if (!ty.isF32())
+    result = rewriter.create<arith::TruncFOp>(loc, ty, result);
+  rewriter.replaceOp(op,
+                     restoreRintSign(loc, result, op.getOperand(), rewriter));
+}
+
 // The 910B vector unit supports nearest-even F32 -> F32 directly. All
-// rounded FP16 inputs remain exactly representable when narrowed back.
+// rounded FP16 and BF16 inputs remain exactly representable in their original
+// type.
 static void lowerRemainingRint(math::RoundEvenOp op, IRRewriter &rewriter) {
+  rewriter.setInsertionPoint(op);
+  if (op.getType().isF16() || op.getType().isBF16() || op.getType().isF32())
+    return lowerScalarRint(op, rewriter);
   auto ty = dyn_cast<RankedTensorType>(op.getType());
   if (!ty || !ty.hasStaticShape() ||
-      !(ty.getElementType().isF16() || ty.getElementType().isF32()))
+      !(ty.getElementType().isF16() || ty.getElementType().isBF16() ||
+        ty.getElementType().isF32()))
     return;
-  rewriter.setInsertionPoint(op);
   auto f32 = ty.clone(rewriter.getF32Type());
   Value x = op.getOperand();
   if (ty != f32)
@@ -380,18 +445,8 @@ static void lowerRemainingRint(math::RoundEvenOp op, IRRewriter &rewriter) {
   }
   // F32_F32R can return +0 for a negative input in [-0.5, 0]. Keep
   // the input sign for a floating result (including negative subnormals).
-  unsigned width = ty.getElementTypeBitWidth();
-  auto bitsTy = ty.clone(rewriter.getIntegerType(width));
-  auto mask = rewriter.create<arith::ConstantOp>(
-      op.getLoc(), DenseElementsAttr::get(bitsTy, APInt::getSignMask(width)));
-  Value bits =
-      rewriter.create<arith::BitcastOp>(op.getLoc(), bitsTy, op.getOperand());
-  Value sign = rewriter.create<arith::AndIOp>(op.getLoc(), bits, mask);
-  Value roundedBits =
-      rewriter.create<arith::BitcastOp>(op.getLoc(), bitsTy, result);
-  Value signedBits =
-      rewriter.create<arith::OrIOp>(op.getLoc(), roundedBits, sign);
-  rewriter.replaceOpWithNewOp<arith::BitcastOp>(op, ty, signedBits);
+  rewriter.replaceOp(
+      op, restoreRintSign(op.getLoc(), result, op.getOperand(), rewriter));
 }
 } // namespace
 

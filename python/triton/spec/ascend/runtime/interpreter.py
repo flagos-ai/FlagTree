@@ -597,7 +597,13 @@ class InterpreterBuilder:
     create_exp = lambda self, arg: self.unary_op(arg, np.exp)
     create_exp2 = lambda self, arg: self.unary_op(arg, np.exp2)
     create_iabs = lambda self, arg: self.unary_op(arg, np.abs)
-    create_roundeven = lambda self, arg: self.unary_op(arg, np.rint)
+
+    def create_roundeven(self, arg):
+        if arg.dtype.scalar.is_bf16():
+            fp32 = self.cast_impl(arg, tl.float32)
+            return self.cast_impl(self.unary_op(fp32, np.rint), tl.bfloat16)
+        return self.unary_op(arg, np.rint)
+
     create_floor = lambda self, arg: self.unary_op(arg, np.floor)
     create_ceil = lambda self, arg: self.unary_op(arg, np.ceil)
     create_log = lambda self, arg: self.unary_op(arg, np.log)
