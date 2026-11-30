@@ -25,8 +25,8 @@ Run on every node (set NODE_RANK separately):
         --M 8192 --N 28672 --K 8192 --dtype bf16
 
 One context owns signal slots [0, world_size) and barrier channel 0 until
-finalize(). The current TLE runtime allocates eight signal slots, so this
-tutorial supports at most eight ranks with uniform local_world_size.
+finalize(). This tutorial supports at most eight ranks with uniform
+local_world_size.
 Calls must occur collectively in the same order on the same CUDA stream.
 The context cannot share these synchronization slots with another operator.
 """
@@ -197,7 +197,7 @@ def _validate_shape(M, N, K, world_size, local_world_size, config):
     if min(M, N, K, world_size, local_world_size) < 1:
         raise ValueError("dimensions and rank counts must be positive")
     if world_size > 8:
-        raise ValueError("the current TLE communicator provides only eight signal slots")
+        raise ValueError("this tutorial supports at most eight ranks")
     if world_size % local_world_size:
         raise ValueError("world_size must be divisible by local_world_size")
     if M % world_size or N % world_size:
