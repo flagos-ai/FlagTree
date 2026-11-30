@@ -42,6 +42,7 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
         }),
     )
 
+
 def get_package_data_tools():
     """Declare tool files to be packaged"""
     return [
@@ -255,6 +256,8 @@ def finalize_build_tree(build_lib):
         _remove_path(alias_path)
         shutil.copytree(gcu_dir, alias_path)
         print(f"[enflame] triton/language/extra/{name} <- gcu")
+
+
 # ---------------------------------------------------------------------------
 # FlagCX (TLE distributed) build and packaging
 # ---------------------------------------------------------------------------
@@ -321,22 +324,20 @@ class EnflameFlagCXRegistrar(FlagCXRegistrar):
 
     def _get_wrapper_src(self):
         """The FlagCX python API the TLE runtime imports (``flagcx/api.py``)."""
-        paths = list(self._candidates(("api.py",), ("src", "flagcx", "api.py")))
+        paths = list(self._candidates(("api.py", ), ("src", "flagcx", "api.py")))
         # Older checkouts keep the wrapper under plugin/interservice.
         paths += [root / "plugin" / "interservice" / "flagcx_wrapper.py" for root in self._source_roots()]
         return self._first_file(paths)
 
     def _get_include_src(self):
         """The FlagCX headers a consumer compiles against."""
-        return self._first_dir(self._candidates(("include",), ("flagcx", "include")))
+        return self._first_dir(self._candidates(("include", ), ("flagcx", "include")))
 
     def _get_shared_lib_src(self):
-        return self._first_file(
-            self._candidates(("lib", self.shared_lib_name), ("build", "lib", self.shared_lib_name)))
+        return self._first_file(self._candidates(("lib", self.shared_lib_name), ("build", "lib", self.shared_lib_name)))
 
     def _get_bitcode_src(self):
-        return self._first_file(
-            self._candidates(("lib", self.bitcode_name), ("build", "lib", self.bitcode_name)))
+        return self._first_file(self._candidates(("lib", self.bitcode_name), ("build", "lib", self.bitcode_name)))
 
     def is_available(self):
         # Staging is best-effort: missing artifacts only warn, so a wheel can
@@ -366,8 +367,7 @@ class EnflameFlagCXRegistrar(FlagCXRegistrar):
         nproc = str(os.cpu_count())
         arch = os.environ.get("FLAGCX_BITCODE_ARCH", "gcu400")
         return {
-            self.bitcode_name: ["make", "-j", nproc, "USE_ENFLAME=1",
-                                f"DEVICE_BITCODE_ARCH={arch}", "device_bitcode"],
+            self.bitcode_name: ["make", "-j", nproc, "USE_ENFLAME=1", f"DEVICE_BITCODE_ARCH={arch}", "device_bitcode"],
             self.shared_lib_name: ["make", "-j", nproc, "USE_ENFLAME=1"],
         }
 
@@ -382,8 +382,7 @@ class EnflameFlagCXRegistrar(FlagCXRegistrar):
         copy exactly as it does on nvidia.
         """
         src = next((root for root in self._source_roots()
-                    if (root / "Makefile").is_file() and (root / "bindings" / "ir" / "enflame").is_dir()),
-                   None)
+                    if (root / "Makefile").is_file() and (root / "bindings" / "ir" / "enflame").is_dir()), None)
         if src is None:
             return False
         dst = Path(self.flagtree_dir) / "build" / "flagcx-src"
@@ -430,10 +429,9 @@ class EnflameFlagCXRegistrar(FlagCXRegistrar):
         if self._get_flagcx_wheel_path() is not None:
             # Default flow: the installed flagcx wheel already carries the
             # prebuilt host library and device bitcode.
-            self._copy_file(self._get_shared_lib_src(),
-                            self.shared_lib_dst_rel / self.shared_lib_name, self.shared_lib_name)
-            self._copy_file(self._get_bitcode_src(), self.bitcode_dst_rel / self.bitcode_name,
-                            self.bitcode_name)
+            self._copy_file(self._get_shared_lib_src(), self.shared_lib_dst_rel / self.shared_lib_name,
+                            self.shared_lib_name)
+            self._copy_file(self._get_bitcode_src(), self.bitcode_dst_rel / self.bitcode_name, self.bitcode_name)
             return
 
         # NV-compatible flow: no wheel, so materialize the source tree (local
@@ -460,4 +458,3 @@ def handle_flagcx(*args, **kwargs):
         printinfo("FlagCX is not available, skipping compilation...")
         return
     registrar.run()
-

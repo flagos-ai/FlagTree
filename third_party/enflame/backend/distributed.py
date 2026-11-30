@@ -5,7 +5,6 @@ from importlib.machinery import PathFinder
 from pathlib import Path
 
 from .gcu_communication import GcuCommunicationRuntime
-
 '''
 FlagCX distributed runtime configuration module (Enflame GCU backend).
 
@@ -103,11 +102,10 @@ class FlagcxRuntimeConfig:
         if self.load_error is not None:
             raise RuntimeError("TLE distributed API is unavailable because the FlagCX "
                                f"runtime could not be loaded:\n{self.load_error}") from self.load_error
-        raise RuntimeError(
-            "TLE distributed API is disabled: FlagCX was not detected for the enflame "
-            "backend. Reinstall the flagtree wheel (it ships libflagcx.so, "
-            "libflagcx_device.bc and the headers), or set FLAGCX_INCLUDE_PATH / "
-            "FLAGCX_LIB_PATH / FLAGCX_BITCODE_PATH.")
+        raise RuntimeError("TLE distributed API is disabled: FlagCX was not detected for the enflame "
+                           "backend. Reinstall the flagtree wheel (it ships libflagcx.so, "
+                           "libflagcx_device.bc and the headers), or set FLAGCX_INCLUDE_PATH / "
+                           "FLAGCX_LIB_PATH / FLAGCX_BITCODE_PATH.")
 
     def _check_path_available(self, paths, name):
         available_paths = [Path(p) for p in paths if p and Path(p).exists()]
