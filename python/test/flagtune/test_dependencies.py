@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from triton.flagtune import _dependencies
+from triton.flagtune import _ascend_xgboost, _dependencies
 from triton.flagtune._dependencies import FlagTuneDependencyError
 from triton.flagtune.runtime import model_loader, model_sources
 
@@ -99,25 +99,26 @@ def isolated_loader(monkeypatch, tmp_path):
     library = package / "lib" / "libxgboost.so"
     library.parent.mkdir(parents=True)
     library.touch()
-    monkeypatch.setattr(_dependencies, "_XGBOOST_LIBRARY", None)
-    monkeypatch.setattr(_dependencies, "_XGBOOST_MODULE", None)
+    monkeypatch.setattr(_ascend_xgboost, "_XGBOOST_LIBRARY", None)
+    monkeypatch.setattr(_ascend_xgboost, "_XGBOOST_MODULE", None)
     monkeypatch.setattr(_dependencies, "_needs_xgboost_isolation", lambda: True)
     monkeypatch.delitem(_dependencies.sys.modules, "xgboost", raising=False)
-    monkeypatch.setattr(_dependencies, "find_spec", lambda _name: SimpleNamespace(origin=str(package / "__init__.py")))
-    monkeypatch.setattr(_dependencies.os, "RTLD_LOCAL", 0, raising=False)
-    monkeypatch.setattr(_dependencies.os, "RTLD_DEEPBIND", 8, raising=False)
+    monkeypatch.setattr(_ascend_xgboost, "find_spec",
+                        lambda _name: SimpleNamespace(origin=str(package / "__init__.py")))
+    monkeypatch.setattr(_ascend_xgboost.os, "RTLD_LOCAL", 0, raising=False)
+    monkeypatch.setattr(_ascend_xgboost.os, "RTLD_DEEPBIND", 8, raising=False)
     return library
 
 
 def test_xgboost_isolated_before_import_and_handle_reused(monkeypatch, isolated_loader):
     events = []
     handle = object()
-    monkeypatch.setattr(_dependencies.ctypes, "CDLL", lambda path, mode: events.append((path, mode)) or handle)
+    monkeypatch.setattr(_ascend_xgboost.ctypes, "CDLL", lambda path, mode: events.append((path, mode)) or handle)
     monkeypatch.setattr(_dependencies, "import_module", lambda name: events.append(name) or SimpleNamespace())
     _dependencies.require_xgboost("test")
     _dependencies.require_xgboost("test")
     assert events == [(str(isolated_loader), 8), "xgboost", "sklearn", "xgboost", "sklearn"]
-    assert _dependencies._XGBOOST_LIBRARY is handle
+    assert _ascend_xgboost._XGBOOST_LIBRARY is handle
 
 
 def test_xgboost_isolation_failure_does_not_import_unsafe_library(monkeypatch, isolated_loader):
@@ -125,12 +126,12 @@ def test_xgboost_isolation_failure_does_not_import_unsafe_library(monkeypatch, i
     def fail_load(*args, **kwargs):
         raise OSError("missing native dependency")
 
-    monkeypatch.setattr(_dependencies.ctypes, "CDLL", fail_load)
+    monkeypatch.setattr(_ascend_xgboost.ctypes, "CDLL", fail_load)
     monkeypatch.setattr(_dependencies, "import_module", lambda name: pytest.fail(f"unsafe import: {name}"))
     with pytest.raises(FlagTuneDependencyError, match="cannot load isolated XGBoost") as error:
         _dependencies.require_xgboost("test")
     assert isinstance(error.value.__cause__, OSError)
-    assert _dependencies._XGBOOST_LIBRARY is None
+    assert _ascend_xgboost._XGBOOST_LIBRARY is None
 
 
 def test_xgboost_already_imported_uses_private_runtime(monkeypatch, isolated_loader):
@@ -141,10 +142,10 @@ def test_xgboost_already_imported_uses_private_runtime(monkeypatch, isolated_loa
 
     def load_private(origin, feature):
         calls.append(origin)
-        monkeypatch.setattr(_dependencies, "_XGBOOST_LIBRARY", object())
-        monkeypatch.setattr(_dependencies, "_XGBOOST_MODULE", private)
+        monkeypatch.setattr(_ascend_xgboost, "_XGBOOST_LIBRARY", object())
+        monkeypatch.setattr(_ascend_xgboost, "_XGBOOST_MODULE", private)
 
-    monkeypatch.setattr(_dependencies, "_load_private_xgboost", load_private)
+    monkeypatch.setattr(_ascend_xgboost, "_load_private_xgboost", load_private)
     monkeypatch.setattr(_dependencies, "import_module", lambda name: SimpleNamespace())
     assert _dependencies.require_xgboost("test") is private
     assert _dependencies.require_xgboost("test") is private
@@ -159,13 +160,13 @@ def test_xgboost_missing_native_library_has_actionable_error(isolated_loader):
 
 
 def test_xgboost_missing_deepbind_has_actionable_error(monkeypatch, isolated_loader):
-    monkeypatch.delattr(_dependencies.os, "RTLD_DEEPBIND")
+    monkeypatch.delattr(_ascend_xgboost.os, "RTLD_DEEPBIND")
     with pytest.raises(FlagTuneDependencyError, match="requires Linux RTLD_DEEPBIND"):
         _dependencies.require_xgboost("test")
 
 
 def test_xgboost_missing_package_keeps_optional_dependency_error(monkeypatch, isolated_loader):
-    monkeypatch.setattr(_dependencies, "find_spec", lambda name: None)
+    monkeypatch.setattr(_ascend_xgboost, "find_spec", lambda name: None)
 
     def missing(name):
         raise _missing_module(name)
@@ -196,23 +197,44 @@ def test_xgboost_isolation_is_scoped_to_linux_ascend(monkeypatch, platform, back
 def test_xgboost_concurrent_requests_load_one_library(monkeypatch, isolated_loader):
     from concurrent.futures import ThreadPoolExecutor
     loads = []
-    monkeypatch.setattr(_dependencies.ctypes, "CDLL", lambda *a, **kw: loads.append(True) or object())
+    monkeypatch.setattr(_ascend_xgboost.ctypes, "CDLL", lambda *a, **kw: loads.append(True) or object())
     monkeypatch.setattr(_dependencies, "import_module", lambda name: SimpleNamespace())
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(_dependencies.require_xgboost, ["test"] * 12))
     assert loads == [True]
 
 
-def test_private_xgboost_copy_failure_preserves_foreign_module(monkeypatch, isolated_loader):
+def test_private_xgboost_copy_failure_preserves_foreign_module(monkeypatch, isolated_loader, tmp_path):
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(_ascend_xgboost.tempfile, "tempdir", None)
     foreign = SimpleNamespace()
     monkeypatch.setitem(_dependencies.sys.modules, "xgboost", foreign)
 
     def fail_copy(*args, **kwargs):
         raise OSError("temporary storage unavailable")
 
-    monkeypatch.setattr(_dependencies.shutil, "copytree", fail_copy)
+    monkeypatch.setattr(_ascend_xgboost.shutil, "copytree", fail_copy)
     with pytest.raises(FlagTuneDependencyError, match="private XGBoost.*temporary storage"):
         _dependencies.require_xgboost("test")
     assert _dependencies.sys.modules["xgboost"] is foreign
-    assert _dependencies._XGBOOST_MODULE is None
-    assert _dependencies._XGBOOST_LIBRARY is None
+    assert _ascend_xgboost._XGBOOST_MODULE is None
+    assert _ascend_xgboost._XGBOOST_LIBRARY is None
+    assert not list(tmp_path.glob("flagtune-xgboost-*"))
+
+
+def test_external_import_during_dlopen_uses_private_runtime(monkeypatch, isolated_loader):
+    foreign = SimpleNamespace()
+    private = SimpleNamespace()
+
+    def racing_dlopen(*args, **kwargs):
+        monkeypatch.setitem(_dependencies.sys.modules, "xgboost", foreign)
+        return object()
+
+    def load_private(origin, feature):
+        monkeypatch.setattr(_ascend_xgboost, "_XGBOOST_MODULE", private)
+        monkeypatch.setattr(_ascend_xgboost, "_XGBOOST_LIBRARY", object())
+
+    monkeypatch.setattr(_ascend_xgboost.ctypes, "CDLL", racing_dlopen)
+    monkeypatch.setattr(_ascend_xgboost, "_load_private_xgboost", load_private)
+    assert _ascend_xgboost.isolate_xgboost("test") is private
+    assert _dependencies.sys.modules["xgboost"] is foreign

@@ -8,7 +8,8 @@ import pytest
 from triton.flagtune._dependencies import _needs_xgboost_isolation
 
 
-@pytest.mark.parametrize("order", ["torch-first", "flagtune-first", "foreign-first", "foreign-used-first"])
+@pytest.mark.parametrize("order",
+                         ["torch-first", "flagtune-first", "foreign-first", "foreign-used-first", "concurrent"])
 def test_ascend_xgboost_native_load_order(order, tmp_path):
     if not _needs_xgboost_isolation():
         pytest.skip("requires Linux Ascend runtime")
@@ -37,7 +38,21 @@ from triton.flagtune.contract.operator_schema import parse_operator_config
 from triton.flagtune.runtime.proposer import load_model_bundle
 from triton.flagtune.training.ranker import XGBoostTrainingOptions, export_ranker_model, train_xgboost_ranker
 
-xgb = require_xgboost("subprocess regression")
+if sys.argv[1] == "concurrent":
+    from concurrent.futures import ThreadPoolExecutor
+    from importlib import import_module
+    from threading import Barrier
+    barrier = Barrier(2)
+    def load_public():
+        barrier.wait()
+        return import_module("xgboost")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        public = pool.submit(load_public)
+        barrier.wait()
+        xgb = require_xgboost("concurrent import")
+        assert public.result() is sys.modules["xgboost"]
+else:
+    xgb = require_xgboost("subprocess regression")
 import torch
 import numpy as np
 assert require_xgboost("repeated load") is xgb
@@ -129,8 +144,54 @@ import sys
 import triton.flagtune
 from triton.flagtune import _dependencies
 assert "xgboost" not in sys.modules
-assert _dependencies._XGBOOST_LIBRARY is None
+assert "triton.flagtune._ascend_xgboost" not in sys.modules
 print("lazy import passed")
 '''
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _spawn_ranker_worker():
+    import gc
+    import weakref
+
+    import numpy as np
+    import torch
+    torch.empty(1)
+    import xgboost
+
+    from triton.flagtune._dependencies import require_xgboost
+    private = require_xgboost("spawn worker")
+    assert private is not xgboost
+    assert private is require_xgboost("repeat")
+    features = np.array([[0, 1], [1, 0]], dtype=np.float32)
+    ranker = private.XGBRanker(n_estimators=2, n_jobs=1)
+    ranker.fit(features, np.array([0, 1]), group=[2])
+    assert np.isfinite(ranker.predict(features)).all()
+    booster = weakref.ref(ranker.get_booster())
+    del ranker
+    gc.collect()
+    assert booster() is None
+
+
+def test_spawned_workers_release_boosters_and_remove_private_packages(tmp_path, monkeypatch):
+    if not _needs_xgboost_isolation():
+        pytest.skip("requires Linux Ascend runtime")
+    import multiprocessing
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "1")
+    ctx = multiprocessing.get_context("spawn")
+    workers = [ctx.Process(target=_spawn_ranker_worker) for _ in range(2)]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(120)
+            assert worker.exitcode == 0
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.kill()
+                worker.join()
+    assert not list(tmp_path.glob("flagtune-xgboost-*"))
