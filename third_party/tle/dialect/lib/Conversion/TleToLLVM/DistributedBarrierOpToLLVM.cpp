@@ -317,7 +317,11 @@ struct DistributedBarrierOpConversion
     rewriter.setInsertionPointToEnd(curBlock);
     // Every workitem must publish its global writes before the workgroup's
     // representative announces arrival, including writes from other waves.
-    if (usesLlvmAtomics()) {
+    if (isMusa()) {
+      // MUSA llc cannot select LLVM AtomicFence; use the device membar.
+      LLVM::createLLVMIntrinsicCallOp(rewriter, loc, "llvm.musa.membar.gl",
+                                      TypeRange{}, {});
+    } else if (usesLlvmAtomics()) {
       // LLVM FenceOp requires an explicit syncscope attr in this MLIR revision.
       auto syncscope = rewriter.getStringAttr(isHCU() ? "agent" : "");
       rewriter.create<LLVM::FenceOp>(loc, TypeRange{},
@@ -338,9 +342,12 @@ struct DistributedBarrierOpConversion
           return rewriter.create<LLVM::AtomicRMWOp>(
               loc, LLVM::AtomicBinOp::add, ptr, addVal,
               LLVM::AtomicOrdering::release, StringRef("agent"));
+        // MUSA: avoid release ordering (expands to AtomicFence, unsupported).
+        // Visibility relies on llvm.musa.membar.gl around the CTA barrier.
+        auto ordering = isMusa() ? LLVM::AtomicOrdering::monotonic
+                                 : LLVM::AtomicOrdering::release;
         return rewriter.create<LLVM::AtomicRMWOp>(
-            loc, LLVM::AtomicBinOp::add, ptr, addVal,
-            LLVM::AtomicOrdering::release);
+            loc, LLVM::AtomicBinOp::add, ptr, addVal, ordering);
       }
 #ifdef TRITON_MTHREADS_BACKEND
       (void)ptr;
@@ -359,7 +366,9 @@ struct DistributedBarrierOpConversion
     auto emitLoadAcquireGpu = [&](Value ptr) -> Value {
       if (usesLlvmAtomics()) {
         auto load = rewriter.create<LLVM::LoadOp>(loc, i32Ty, ptr);
-        load.setOrdering(LLVM::AtomicOrdering::acquire);
+        // MUSA: same as atom add — no acquire (AtomicFence).
+        load.setOrdering(isMusa() ? LLVM::AtomicOrdering::monotonic
+                                  : LLVM::AtomicOrdering::acquire);
         if (isHCU())
           load.setSyncscope("agent");
         load.setAlignment(4);
@@ -399,7 +408,10 @@ struct DistributedBarrierOpConversion
 
     rewriter.setInsertionPointToStart(endBlock);
     rewriter.create<mlir::gpu::BarrierOp>(loc);
-    if (usesLlvmAtomics()) {
+    if (isMusa()) {
+      LLVM::createLLVMIntrinsicCallOp(rewriter, loc, "llvm.musa.membar.gl",
+                                      TypeRange{}, {});
+    } else if (usesLlvmAtomics()) {
       auto syncscope = rewriter.getStringAttr(isHCU() ? "agent" : "");
       rewriter.create<LLVM::FenceOp>(loc, TypeRange{},
                                      LLVM::AtomicOrdering::acquire, syncscope);

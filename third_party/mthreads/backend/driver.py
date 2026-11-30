@@ -968,7 +968,16 @@ class MusaLauncher(object):
         grid_size = gridX * gridY * gridZ
         alloc_size = grid_size * int(self.global_scratch_size)
         alloc_fn = _allocation._allocator.get()
-        return alloc_fn(alloc_size, int(self.global_scratch_align), stream)
+        buf = alloc_fn(alloc_size, int(self.global_scratch_align), stream)
+        # Grid barriers assume a zeroed arrival counter on first use.
+        zero_ = getattr(buf, "zero_", None)
+        if callable(zero_):
+            zero_()
+        else:
+            fill_ = getattr(buf, "fill_", None)
+            if callable(fill_):
+                fill_(0)
+        return buf
 
     def _set_and_keep_global_scratch(self, buf):
         if buf is None:
