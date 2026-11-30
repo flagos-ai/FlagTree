@@ -135,7 +135,7 @@ jobs:
 
           tests=(--durations=20 python/test/flagmega)
           CUDA_VISIBLE_DEVICES= python3 -m pytest "${tests[@]}" \
-            -n 12 --dist worksteal -m 'not gpu and not multi_gpu' &
+            -n 32 --dist worksteal -m 'not gpu and not multi_gpu' &
           cpu_pid=$!
 
           exclusive_status=0
