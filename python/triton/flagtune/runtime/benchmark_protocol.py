@@ -197,9 +197,10 @@ def resolve_benchmarker(
 
             def replay_benchmark(kernel_call, quantiles):
                 if is_hcu:
-                    from triton.flagtune.runtime.graph_benchmark import do_bench_hcu_graph
+                    from triton.flagtune.runtime.graph_benchmark import do_bench_calibrated_graph
 
-                    return do_bench_hcu_graph(
+                    # HCU uses the caller stream for warmup and replay.
+                    return do_bench_calibrated_graph(
                         kernel_call,
                         rep=per_replay_ms,
                         quantiles=quantiles,

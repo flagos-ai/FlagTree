@@ -112,7 +112,7 @@ def test_replay_splits_total_measurement_budget(monkeypatch, module_name, backen
     monkeypatch.setattr(benchmark_module, "driver", SimpleNamespace(active=active))
     monkeypatch.setattr(triton_testing, "do_bench_cudagraph", active.replay_benchmark)
     if module_name == "triton.backends.hcu.driver":
-        monkeypatch.setattr(graph_benchmark_module, "do_bench_hcu_graph", active.replay_benchmark)
+        monkeypatch.setattr(graph_benchmark_module, "do_bench_calibrated_graph", active.replay_benchmark)
     launches = []
 
     resolved = benchmark_module.resolve_benchmarker(
@@ -390,7 +390,7 @@ def test_replay_rejects_invalid_retry_count(monkeypatch, n_retries):
         )
 
 
-class _HcuModelStream:
+class _ModelStream:
 
     def __init__(self, api, name):
         self.api, self.name = api, name
@@ -401,13 +401,13 @@ class _HcuModelStream:
         self.api.waits.append((self, other))
 
 
-class _HcuTimingModel:
+class _GraphTimingModel:
 
     def __init__(self, gpu_ms, host_ms, *, use_default_stream=True):
         self.gpu_ms, self.host_ms = gpu_ms, host_ms
         self.time, self.capture, self.calls, self.lengths = 0., None, 0, []
-        self.default = _HcuModelStream(self, "default")
-        self.caller = self.default if use_default_stream else _HcuModelStream(self, "existing_caller")
+        self.default = _ModelStream(self, "default")
+        self.caller = self.default if use_default_stream else _ModelStream(self, "existing_caller")
         self.active = self.caller
         self.stream_constructions, self.waits, self.callback_streams = 0, [], []
         self.incoming_observations = 0
@@ -417,7 +417,7 @@ class _HcuTimingModel:
 
     def Stream(self):
         self.stream_constructions += 1
-        return _HcuModelStream(self, f"side_{self.stream_constructions}")
+        return _ModelStream(self, f"side_{self.stream_constructions}")
 
     @contextlib.contextmanager
     def stream(self, stream):
@@ -484,9 +484,9 @@ class _HcuTimingModel:
 
 
 @pytest.mark.parametrize("device_ms,host_ms", [(0.006, 0.3), (0.006, 0.03), (0.0072, 0.03), (2.0, 0.3)])
-def test_hcu_graph_calibration_excludes_python_submission_gaps(device_ms, host_ms):
-    api = _HcuTimingModel(device_ms, host_ms)
-    result = graph_benchmark_module.do_bench_hcu_graph(
+def test_graph_calibration_excludes_python_submission_gaps(device_ms, host_ms):
+    api = _GraphTimingModel(device_ms, host_ms)
+    result = graph_benchmark_module.do_bench_calibrated_graph(
         api.fn,
         rep=1.,
         quantiles=(0.5, 0.2, 0.8),
@@ -498,12 +498,12 @@ def test_hcu_graph_calibration_excludes_python_submission_gaps(device_ms, host_m
         assert api.lengths[-1] >= 80
 
 
-def test_hcu_graph_ranking_survives_tenfold_difference_in_host_overhead():
+def test_graph_ranking_survives_tenfold_difference_in_host_overhead():
     measured = []
     for device_ms, host_ms in [(0.006, 0.3), (0.0072, 0.03)]:
-        api = _HcuTimingModel(device_ms, host_ms)
+        api = _GraphTimingModel(device_ms, host_ms)
         measured.append(
-            graph_benchmark_module.do_bench_hcu_graph(
+            graph_benchmark_module.do_bench_calibrated_graph(
                 api.fn,
                 rep=1.,
                 quantiles=(0.5, 0.2, 0.8),
@@ -513,18 +513,18 @@ def test_hcu_graph_ranking_survives_tenfold_difference_in_host_overhead():
     assert measured[0] < measured[1]
 
 
-def test_hcu_graph_calibration_bounds_finite_near_zero_timings(monkeypatch):
-    api = _HcuTimingModel(0.006, 0.3)
-    monkeypatch.setattr(graph_benchmark_module, "_HCU_MAX_GRAPH_CALLS", 64)
-    original = graph_benchmark_module._capture_hcu_graph_duration
+def test_graph_calibration_bounds_finite_near_zero_timings(monkeypatch):
+    api = _GraphTimingModel(0.006, 0.3)
+    monkeypatch.setattr(graph_benchmark_module, "_MAX_GRAPH_CALLS", 64)
+    original = graph_benchmark_module._capture_graph_duration
 
     def near_zero_pilot(fn, count, interface):
         assert 0 < count <= 64
         graph, _ = original(fn, count, interface)
         return graph, 1e-300
 
-    monkeypatch.setattr(graph_benchmark_module, "_capture_hcu_graph_duration", near_zero_pilot)
-    result = graph_benchmark_module.do_bench_hcu_graph(
+    monkeypatch.setattr(graph_benchmark_module, "_capture_graph_duration", near_zero_pilot)
+    result = graph_benchmark_module.do_bench_calibrated_graph(
         api.fn,
         rep=1.,
         n_retries=2,
@@ -535,31 +535,39 @@ def test_hcu_graph_calibration_bounds_finite_near_zero_timings(monkeypatch):
 
 
 @pytest.mark.parametrize("use_default_stream", [False, True])
-def test_hcu_graph_preserves_incoming_work_on_current_caller(use_default_stream):
-    api = _HcuTimingModel(0.006, 0.03, use_default_stream=use_default_stream)
+def test_hcu_graph_preserves_incoming_work_on_current_caller(monkeypatch, use_default_stream):
+    api = _GraphTimingModel(0.006, 0.03, use_default_stream=use_default_stream)
     caller = api.current_stream()
-    result = graph_benchmark_module.do_bench_hcu_graph(
-        api.fn,
-        rep=1.,
-        n_retries=2,
-        device_interface=api,
-    )
-    assert result > 0
+    active = _driver_for("triton.backends.hcu.driver", "hip")
+    monkeypatch.setattr(active, "get_device_interface", lambda: api)
+    monkeypatch.setattr(benchmark_module, "driver", SimpleNamespace(active=active))
+    resolved = benchmark_module.resolve_benchmarker("replay", warmup_ms=0, measurement_ms=2, n_retries=2)
+    result = resolved.benchmark(api.fn, (0.5, 0.2, 0.8))
+    assert result[0] > 0
     assert api.incoming_observations == api.calls > 0
+    assert all(stream is caller for stream in api.callback_streams)
     assert api.current_stream() is caller
 
 
 @pytest.mark.parametrize("use_default_stream", [False, True])
 def test_hcu_timing_model_rejects_unordered_side_stream(use_default_stream):
-    api = _HcuTimingModel(0.006, 0.03, use_default_stream=use_default_stream)
+    api = _GraphTimingModel(0.006, 0.03, use_default_stream=use_default_stream)
     caller, side = api.current_stream(), api.Stream()
     with api.stream(side):
         with pytest.raises(AssertionError, match="incoming producer stream dependency"):
             api.fn()
         side.wait_stream(caller)
-        api.fn()
+        result = graph_benchmark_module.do_bench_calibrated_graph(
+            api.fn,
+            rep=1.,
+            n_retries=2,
+            device_interface=api,
+        )
+        assert result > 0
+        assert all(stream is side for stream in api.callback_streams)
+        assert api.current_stream() is side
     assert api.current_stream() is caller
-    assert api.calls == api.incoming_observations == 1
+    assert api.calls == api.incoming_observations > 0
 
 
 @pytest.mark.parametrize("use_default_stream", [False, True])
@@ -567,10 +575,10 @@ def test_hcu_graph_repeated_calls_reuse_current_stream(use_default_stream):
     # Actual runlist oversubscription motivated this resource regression. This
     # CPU model counts explicit helper Stream() requests, not HIP queue count;
     # the graph API's internal capture-stream behavior is deliberately unchanged.
-    api = _HcuTimingModel(0.006, 0.03, use_default_stream=use_default_stream)
+    api = _GraphTimingModel(0.006, 0.03, use_default_stream=use_default_stream)
     caller, initial = api.current_stream(), api.stream_constructions
     for _ in range(6):
-        graph_benchmark_module.do_bench_hcu_graph(
+        graph_benchmark_module.do_bench_calibrated_graph(
             api.fn,
             rep=1.,
             n_retries=2,
@@ -589,7 +597,7 @@ def test_hcu_currentstream_protocol_isolates_legacy_selection_and_timing_cache(m
 
     active = _driver_for("triton.backends.hcu.driver", "hip")
     monkeypatch.setattr(benchmark_module, "driver", SimpleNamespace(active=active))
-    monkeypatch.setattr(graph_benchmark_module, "do_bench_hcu_graph", active.replay_benchmark)
+    monkeypatch.setattr(graph_benchmark_module, "do_bench_calibrated_graph", active.replay_benchmark)
     resolved = benchmark_module.resolve_benchmarker(
         "replay",
         warmup_ms=5,

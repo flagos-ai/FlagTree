@@ -46,20 +46,20 @@ def _timed_warmup(fn: Callable[[], Any], warmup_ms: float, device_interface: Any
             batch = 50
 
 
-_HCU_MAX_GRAPH_CALLS = 32768
-_HCU_FALLBACK_GRAPH_CALLS = 1000
+_MAX_GRAPH_CALLS = 32768
+_FALLBACK_GRAPH_CALLS = 1000
 
 
-def _hcu_graph_calls(rep, duration, count=1):
+def _graph_call_count(rep, duration, count=1):
     if not math.isfinite(duration) or duration <= 0:
-        return _HCU_FALLBACK_GRAPH_CALLS
+        return _FALLBACK_GRAPH_CALLS
     per_call = duration / count
-    if per_call <= rep / _HCU_MAX_GRAPH_CALLS:
-        return _HCU_MAX_GRAPH_CALLS
+    if per_call <= rep / _MAX_GRAPH_CALLS:
+        return _MAX_GRAPH_CALLS
     return max(1, int(rep / per_call))
 
 
-def _capture_hcu_graph_duration(fn, count, api):
+def _capture_graph_duration(fn, count, api):
     """Return the graph and its median device replay duration in milliseconds."""
     graph = api.CUDAGraph()
     with api.graph(graph):
@@ -79,20 +79,23 @@ def _capture_hcu_graph_duration(fn, count, api):
     return graph, sorted(durations)[1]
 
 
-def do_bench_hcu_graph(
+def do_bench_calibrated_graph(
     fn: Callable[[], Any],
     *,
     rep: float = 20,
     quantiles: Sequence[float] | None = None,
     n_retries: int = 10,
     warmup_ms: float = 0,
-    device_interface: Any = None,
+    device_interface: Any,
 ) -> Any:
     """Size the measurement graph from device replays instead of host callbacks.
 
     LibEntry and post-hooks can make ordinary event timing mostly measure host
     submission gaps. Iteratively replay a pilot graph until its device duration
     reaches the requested budget, then measure that graph without Python calls.
+
+    The caller chooses the stream for warmup, event recording, and replay.
+    The device interface manages the capture stream through its graph context.
     """
     if not isinstance(n_retries, int) or isinstance(n_retries, bool) or n_retries <= 0:
         raise ValueError("n_retries must be a positive integer")
@@ -100,46 +103,42 @@ def do_bench_hcu_graph(
         raise ValueError("rep must be finite and positive")
     if not math.isfinite(warmup_ms) or warmup_ms < 0:
         raise ValueError("warmup_ms must be finite and non-negative")
-    if device_interface is None:
-        import torch
-        device_interface = torch.cuda
     api = device_interface
-    with api.stream(api.current_stream()):
+    fn()
+    _timed_warmup(fn, warmup_ms, api)
+    start = api.Event(enable_timing=True)
+    end = api.Event(enable_timing=True)
+    start.record()
+    for _ in range(5):
         fn()
-        _timed_warmup(fn, warmup_ms, api)
-        start = api.Event(enable_timing=True)
-        end = api.Event(enable_timing=True)
+    end.record()
+    api.synchronize()
+    ordinary_ms = start.elapsed_time(end) / 5
+    count = _graph_call_count(rep, ordinary_ms)
+    # Short pilots include a fixed graph-launch/event cost. Recalibrate the
+    # longer graph rather than extrapolating that cost per kernel forever.
+    for _ in range(3):
+        graph, duration_ms = _capture_graph_duration(fn, count, api)
+        next_count = _graph_call_count(rep, duration_ms, count)
+        if duration_ms >= 0.8 * rep or next_count == count:
+            break
+        del graph
+        count = next_count
+    else:
+        # Bound the calibration passes, then use the last extrapolation.
+        graph = api.CUDAGraph()
+        with api.graph(graph):
+            for _ in range(count):
+                fn()
+        api.synchronize()
+    graph.replay()
+    api.synchronize()
+    times = []
+    for _ in range(n_retries):
         start.record()
-        for _ in range(5):
-            fn()
+        graph.replay()
         end.record()
         api.synchronize()
-        ordinary_ms = start.elapsed_time(end) / 5
-        count = _hcu_graph_calls(rep, ordinary_ms)
-        # Short pilots include a fixed graph-launch/event cost. Recalibrate the
-        # longer graph rather than extrapolating that cost per kernel forever.
-        for _ in range(3):
-            graph, duration_ms = _capture_hcu_graph_duration(fn, count, api)
-            next_count = _hcu_graph_calls(rep, duration_ms, count)
-            if duration_ms >= 0.8 * rep or next_count == count:
-                break
-            del graph
-            count = next_count
-        else:
-            # Bound the calibration passes, then use the last extrapolation.
-            graph = api.CUDAGraph()
-            with api.graph(graph):
-                for _ in range(count):
-                    fn()
-            api.synchronize()
-        graph.replay()
-        api.synchronize()
-        times = []
-        for _ in range(n_retries):
-            start.record()
-            graph.replay()
-            end.record()
-            api.synchronize()
-            times.append(start.elapsed_time(end) / count)
+        times.append(start.elapsed_time(end) / count)
     from triton.testing import _summarize_statistics
     return _summarize_statistics(times, quantiles, "mean")
