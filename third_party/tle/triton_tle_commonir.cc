@@ -123,6 +123,10 @@ void init_triton_tle(py::module &&m) {
                                                      ValueRange{source})
                  .getResult(0);
            })
+      .def("create_tile_storage_view",
+           [](TritonOpBuilder &self, Type resultTy, Value src) -> Value {
+             return self.create<tile::ToTensorOp>(resultTy, src).getResult();
+           })
       .def("create_tile_subview",
            [](TritonOpBuilder &self, Value source, std::vector<Value> &offsets,
               const std::vector<int64_t> &sizes,
