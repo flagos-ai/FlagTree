@@ -1970,6 +1970,9 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
     :param bitcast: If true, the tensor is bitcasted to the given
         :code:`dtype`, instead of being numerically casted.
     :type bitcast: bool, optional
+    :param overflow_mode: For integer-to-integer conversions, `"saturate"` clips to the
+        destination range before conversion. The default and `"trunc"` keep the low
+        bits when narrowing. Conversion to bool tests for a nonzero value.
     """
     input = _semantic.to_tensor(input)
     dtype = _unwrap_if_constexpr(dtype)
@@ -1977,7 +1980,10 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
     bitcast = _unwrap_if_constexpr(bitcast)
     if bitcast:
         return _semantic.bitcast(input, dtype)
-    return _semantic.cast(input, dtype, fp_downcast_rounding)
+    overflow_mode = _unwrap_if_constexpr(overflow_mode)
+    if overflow_mode not in (None, "trunc", "saturate"):
+        raise ValueError(f"Unknown overflow_mode: {overflow_mode}")
+    return _semantic.cast(input, dtype, fp_downcast_rounding, overflow_mode)
 
 
 # -----------------------

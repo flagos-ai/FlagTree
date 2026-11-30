@@ -915,13 +915,15 @@ class TritonSemantic(Generic[TensorTy]):
                 ty = input.dtype.to_ir(self.builder)
                 _0 = self.tensor(self.builder.get_null_value(ty), input.dtype)
                 return self.not_equal(input, _0)
-            elif overflow_mode == "saturate" and \
-                (src_sca_ty.is_int_unsigned() or dst_sca_ty.is_int_unsigned()) and \
-                src_sca_ty.int_bitwidth >= dst_sca_ty.int_bitwidth:
-                return self.cast(self.cast(input, tl.float32), dst_sca_ty)
-            else:
-                return self.tensor(self.builder.create_int_cast(input.handle, dst_ty.to_ir(self.builder), sign_extend),
-                                   dst_ty)
+            if overflow_mode == "saturate":
+                # Clip in the source type so wide integers retain all significant bits.
+                lo, hi = dst_sca_ty.get_int_min_value(), dst_sca_ty.get_int_max_value()
+                if src_sca_ty.get_int_min_value() < lo:
+                    input = self.maximum(input, self.scalar_constant(lo, src_sca_ty), tl.PropagateNan.NONE)
+                if src_sca_ty.get_int_max_value() > hi:
+                    input = self.minimum(input, self.scalar_constant(hi, src_sca_ty), tl.PropagateNan.NONE)
+            return self.tensor(self.builder.create_int_cast(input.handle, dst_ty.to_ir(self.builder), sign_extend),
+                               dst_ty)
 
         # Casting standard floating types to integer types
         if src_sca_ty.is_standard_floating() and dst_sca_ty.is_int():

@@ -99,7 +99,7 @@ def test_load_store(param_list):
 
 
 @pytest.mark.parametrize("out_dtype", [torch.int8, torch.int16])
-def test_int8_storage(out_dtype):
+def test_load_store_int8_storage(out_dtype):
     # The last element starts a partial tile after all 256 byte encodings.
     raw = torch.arange(257, dtype=torch.int32).to(torch.uint8)
     src = raw.view(torch.int8).npu()

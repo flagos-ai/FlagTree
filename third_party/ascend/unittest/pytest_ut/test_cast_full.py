@@ -20,6 +20,7 @@
 
 import triton
 import triton.language as tl
+import triton.language.extra.cann.extension as al
 
 import torch
 import torch_npu
@@ -141,6 +142,40 @@ def cast_to_bf16(output_ptr, x_ptr, dims: Dimensions, overflow_mode: tl.constexp
 
 
 import numpy as np
+
+
+@triton.jit
+def _cast_integer_modes(src, saturated, truncated, BLOCK: tl.constexpr, USE_EXTENSION: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    x = tl.load(src + offsets)
+    dtype: tl.constexpr = saturated.dtype.element_ty
+    if USE_EXTENSION:
+        clipped = al.cast(x, dtype, overflow_mode="saturate")
+        wrapped = al.cast(x, dtype, overflow_mode="trunc")
+    else:
+        clipped = tl.cast(x, dtype, overflow_mode="saturate")
+        wrapped = x.to(dtype, overflow_mode="trunc")
+    tl.store(saturated + offsets, clipped)
+    tl.store(truncated + offsets, wrapped)
+
+
+@pytest.mark.parametrize("use_extension", [False, True])
+@pytest.mark.parametrize("src_dtype, dst_dtype, values", [
+    (torch.int32, torch.int8, [-2**31, -129, -128, -1, 0, 127, 128, 2**31 - 1]),
+    (torch.uint8, torch.int8, [0, 1, 126, 127, 128, 129, 254, 255]),
+    (torch.int32, torch.uint8, [-2**31, -1, 0, 1, 254, 255, 256, 2**31 - 1]),
+    (torch.int64, torch.int32, [-2**31 - 1, -2**31, -16777217, 0, 16777217, 2**31 - 2, 2**31 - 1, 2**31]),
+])
+def test_integer_cast_overflow_modes(src_dtype, dst_dtype, values, use_extension):
+    src = torch.tensor(values, dtype=src_dtype)
+    saturated = torch.empty(src.shape, dtype=dst_dtype, device="npu")
+    truncated = torch.empty_like(saturated)
+    _cast_integer_modes[(1, )](src.npu(), saturated, truncated, src.numel(), use_extension)
+
+    limits = torch.iinfo(dst_dtype)
+    expected = torch.tensor([min(max(x, limits.min), limits.max) for x in values], dtype=dst_dtype)
+    assert torch.equal(saturated.cpu(), expected)
+    assert torch.equal(truncated.cpu(), src.to(dst_dtype))
 
 
 def cast_npu(para_type, data_type, to_para, to_dtype, XB, YB, ZB, overflow_mode):
