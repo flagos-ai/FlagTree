@@ -1301,6 +1301,8 @@ void init_triton_tle_passes(py::module &&m) {
   ADD_PASS_WRAPPER_0("add_plan_logical_domains",
                      tle::createTritonTlePlanLogicalDomains);
 #endif // __TLE_TILED_SMEM__
+  ADD_PASS_WRAPPER_0("add_fuse_extract_tile_store",
+                     tle::createTritonTleFuseExtractTileStore);
   ADD_PASS_WRAPPER_0("add_lower_pipe_to_nvws",
                      tle::createTritonTleLowerPipeToNvws);
   ADD_PASS_WRAPPER_0("add_lower_pipe_to_rdna",

@@ -505,7 +505,8 @@ static int64_t getByteCount(Value result, int64_t minElementCount,
 // propagate the layout starting from anchor ops.
 bool isLayoutAnchor(Operation *op) {
 #ifdef __TLE__
-  if (isa<triton::tle::ExtractTileOp, triton::tle::InsertTileOp>(op))
+  if (isa<triton::tle::ExtractTileOp, triton::tle::ExtractTileStoreOp,
+          triton::tle::InsertTileOp>(op))
     return true;
   if (isTleExplicitConvertLayoutOp(op))
     return true;

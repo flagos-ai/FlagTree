@@ -16,6 +16,7 @@ add_triton_library(TritonTLETransforms
   TleLowerWGMMA.cpp
   TlePlanLogicalDomains.cpp
   TleLogicalDomains.cpp
+  TleFuseExtractTileStore.cpp
   TleLowerAsyncLoad.cpp
   TleLowerPipeToNvws.cpp
   TleLowerPipeToRDNA.cpp
@@ -46,6 +47,8 @@ add_triton_library(TritonTLETransforms
 
   LINK_LIBS PUBLIC
   MLIRControlFlowDialect
+  MLIRSCFUtils
+  MLIRTransforms
   TritonTLEAnalysis
   TritonGPUIR
   TritonAnalysis
