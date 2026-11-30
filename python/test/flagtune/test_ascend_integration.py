@@ -16,23 +16,13 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("torch_npu")
 
 
-def _check_lazy_graph_replay():
-    from triton.flagtune.runtime.benchmark_protocol import BenchmarkMode, resolve_benchmarker
+def _measure_increment(resolved):
+    from triton.flagtune.runtime.benchmark_protocol import BenchmarkMode
 
     @triton.jit
     def increment(X, BLOCK: tl.constexpr):
         offsets = tl.arange(0, BLOCK)
         tl.store(X + offsets, tl.load(X + offsets) + 1)
-
-    compat_module = "torch_npu.contrib.transfer_to_npu"
-    cuda_graph = torch.cuda.CUDAGraph
-    assert compat_module not in sys.modules
-    resolved = resolve_benchmarker("replay", warmup_ms=0, measurement_ms=2)
-    assert compat_module not in sys.modules
-    assert torch.cuda.CUDAGraph is cuda_graph
-    if resolved.protocol.resolved_mode is BenchmarkMode.EVENT:
-        print(resolved.protocol.fallback_reason)
-        raise SystemExit(77)
 
     counter = torch.zeros(256, device="npu", dtype=torch.int32)
     launch_count = 0
@@ -43,25 +33,66 @@ def _check_lazy_graph_replay():
         increment[(1, )](counter, 256)
 
     latency = resolved.benchmark(launch, (0.5, ))
-    assert compat_module in sys.modules
     assert math.isfinite(latency) and latency > 0
     torch.npu.synchronize()
     first = counter[0].item()
-    assert first > launch_count  # Replay launches captured work without calling launch() again.
+    assert launch_count > 0
+    if resolved.protocol.resolved_mode is BenchmarkMode.REPLAY:
+        assert first > launch_count  # Replay launches work without calling launch() again.
+    else:
+        assert first == launch_count
     torch.testing.assert_close(counter, torch.full_like(counter, first))
+    return latency
 
 
-def test_ascend_loads_graph_compat_on_first_replay():
+def _check_lazy_graph_replay():
+    from triton.flagtune.runtime.benchmark_protocol import BenchmarkMode, resolve_benchmarker
+
+    compat_module = "torch_npu.contrib.transfer_to_npu"
+    cuda_graph = torch.cuda.CUDAGraph
+    assert compat_module not in sys.modules
+    event = resolve_benchmarker("event", warmup_ms=0, measurement_ms=2)
+    assert event.protocol.resolved_mode is BenchmarkMode.EVENT
+    event_ms = _measure_increment(event)
+    resolved = resolve_benchmarker("replay", warmup_ms=0, measurement_ms=2)
+    assert compat_module not in sys.modules
+    assert torch.cuda.CUDAGraph is cuda_graph
+    if resolved.protocol.resolved_mode is BenchmarkMode.EVENT:
+        print(resolved.protocol.fallback_reason)
+        raise SystemExit(77)
+    assert resolved.protocol.resolved_mode is BenchmarkMode.REPLAY
+    replay_ms = _measure_increment(resolved)
+    assert compat_module in sys.modules
+    print(f"Event {event_ms:.6f} ms, Replay {replay_ms:.6f} ms")
+
+
+def _check_graph_fallback():
+    from unittest.mock import patch
+    from triton.flagtune.runtime import benchmark_protocol as protocol
+
+    with patch.object(protocol, "_npu_graph_compat_available", return_value=False):
+        with pytest.warns(RuntimeWarning, match="falling back to event"):
+            resolved = protocol.resolve_benchmarker("replay", warmup_ms=0, measurement_ms=2)
+        assert resolved.protocol.requested_mode is protocol.BenchmarkMode.REPLAY
+        assert resolved.protocol.resolved_mode is protocol.BenchmarkMode.EVENT
+        assert resolved.protocol.fallback_reason
+        latency = _measure_increment(resolved)
+        with pytest.raises(RuntimeError) as exc:
+            protocol.resolve_benchmarker("replay", warmup_ms=0, measurement_ms=2, allow_fallback=False)
+        assert str(exc.value) == resolved.protocol.fallback_reason
+    assert "torch_npu.contrib.transfer_to_npu" not in sys.modules
+    print(f"Fallback Event {latency:.6f} ms")
+
+
+@pytest.mark.parametrize("check", ["_check_lazy_graph_replay", "_check_graph_fallback"], ids=["replay", "fallback"])
+def test_ascend_graph_benchmark(check):
     if not torch.npu.is_available():
         pytest.skip("requires an Ascend NPU")
     if triton.runtime.driver.active.get_current_target().backend != "npu":
         pytest.skip("requires Triton's Ascend driver")
     # transfer_to_npu modifies PyTorch for the lifetime of the subprocess.
     result = subprocess.run(
-        [
-            sys.executable, "-c", "import runpy, sys; runpy.run_path(sys.argv[1])['_check_lazy_graph_replay']()",
-            __file__
-        ],
+        [sys.executable, "-c", "import runpy, sys; runpy.run_path(sys.argv[1])[sys.argv[2]]()", __file__, check],
         capture_output=True,
         text=True,
         timeout=120,
@@ -69,6 +100,7 @@ def test_ascend_loads_graph_compat_on_first_replay():
     if result.returncode == 77:
         pytest.skip(result.stdout.strip())
     assert result.returncode == 0, result.stdout + result.stderr
+    print(result.stdout.strip())
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
