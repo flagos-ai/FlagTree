@@ -43,7 +43,7 @@ When neither `cache_dir` nor `FLAGTREE_AUTOTUNE_CACHE_DIR` is provided, the auto
 | `TRITON_CACHE_DIR=/data/cache` | `/data/cache/autotune/` |
 | Only `TRITON_HOME=/data/home` is set | `/data/home/.triton/cache/autotune/` |
 
-When using the default directory, an empty Triton cache root raises `ValueError`. 
+When using the default directory, an empty Triton cache root raises `ValueError`.
 
 Deleting the Triton cache root also removes the default autotune disk cache. Directories overridden outside that root must be cleared separately; clearing disk files does not reset an existing tuner's memory cache.
 
