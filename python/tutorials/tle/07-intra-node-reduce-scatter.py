@@ -24,9 +24,16 @@ locally without launching. The distributed tuner intersects the surviving
 candidates before any rank executes communication kernels.
 
 The first decorated call tunes on a cache miss; a second call with changed
-data verifies cache reuse. Autotune owns result persistence, controlled by
-FLAGTREE_AUTOTUNE_CACHE_DIR. Local compile checks are memoized in the context;
-a new process still preflights candidates before consulting the tuning cache.
+data verifies cache reuse. The disk cache defaults to ~/.triton/cache/autotune.
+With TRITON_CACHE_DIR=/data/cache, it uses /data/cache/autotune.
+If TRITON_CACHE_DIR is unset but TRITON_HOME is set, it uses
+${TRITON_HOME}/.triton/cache/autotune.
+An explicit cache_dir or FLAGTREE_AUTOTUNE_CACHE_DIR overrides these defaults;
+cache_dir takes precedence, and both specify the full directory directly.
+Clearing the Triton cache root also clears the default tuning cache;
+overrides outside it need separate cleanup. Local compile checks are memoized
+in the context; a new process still preflights candidates before consulting
+the tuning cache.
 TLE_CLEAR_L2 controls only the final TLE/Torch benchmark printed to stdout.
 That benchmark measures scatter -> device barrier -> TMA reduction without
 the entry barrier: each sample first synchronizes the local GPU and then

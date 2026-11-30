@@ -30,9 +30,15 @@ The example calls the decorated function twice with different input values
 and checks exact equality with PyTorch's all-gather result after each call.
 On the first call, group rank 0 checks for a matching disk cache entry;
 all ranks tune together only on a cache miss.  The second call reuses the
-in-memory result.  Set FLAGTREE_AUTOTUNE_CACHE_DIR to choose the disk cache
-directory.  Bump cache_version below if the helper kernels or communication
-protocol change.
+in-memory result.  The disk cache defaults to ~/.triton/cache/autotune.
+With TRITON_CACHE_DIR=/data/cache, it uses /data/cache/autotune.
+If TRITON_CACHE_DIR is unset but TRITON_HOME is set, it uses
+${TRITON_HOME}/.triton/cache/autotune.
+An explicit cache_dir or FLAGTREE_AUTOTUNE_CACHE_DIR overrides these defaults;
+cache_dir takes precedence, and both specify the full directory directly.
+Clearing the Triton cache root also clears the default tuning cache;
+overrides outside it need separate cleanup.
+Bump cache_version below if the helper kernels or communication protocol change.
 """
 
 from __future__ import annotations

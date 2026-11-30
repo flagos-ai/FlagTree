@@ -19,7 +19,13 @@ rank's latency. Ordinary per-rank Triton benchmarking is unsafe here.
 
 Two decorated calls validate tuning and cache reuse against torch, followed
 by back-to-back executions of the winner with changed inputs. Disk caching
-uses FLAGTREE_AUTOTUNE_CACHE_DIR;
+defaults to ~/.triton/cache/autotune. With TRITON_CACHE_DIR=/data/cache,
+it uses /data/cache/autotune. If TRITON_CACHE_DIR is unset but TRITON_HOME
+is set, it uses ${TRITON_HOME}/.triton/cache/autotune.
+An explicit cache_dir or FLAGTREE_AUTOTUNE_CACHE_DIR overrides these defaults;
+cache_dir takes precedence, and both specify the full directory directly.
+Clearing the Triton cache root also clears the default tuning cache;
+overrides outside it need separate cleanup.
 
 If USE_FLAGCX=0, USE_DIST=0, or USE_TLE_DIST=0 disabled distributed support,
 reset those settings before running this tutorial.
