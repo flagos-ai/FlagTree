@@ -908,6 +908,7 @@ def test_migration_cli_rejects_non_h20_platform_before_reading_models(tmp_path):
 
 def test_xgboost_progress_uses_flushed_text_without_tqdm(monkeypatch, capsys):
     """Report boosting rounds through the console fallback when tqdm is absent."""
+    xgboost = _test_xgboost()
     real_import = builtins.__import__
 
     def import_without_tqdm(name, globals=None, locals=None, fromlist=(), level=0):
@@ -917,10 +918,11 @@ def test_xgboost_progress_uses_flushed_text_without_tqdm(monkeypatch, capsys):
         return real_import(name, globals, locals, fromlist, level)
 
     monkeypatch.setattr(builtins, "__import__", import_without_tqdm)
-    callbacks, progress = training._progress_callback(total=4, enabled=True)
+    callbacks, progress = training._progress_callback(xgboost, total=4, enabled=True)
 
     assert progress is None
     assert len(callbacks) == 1
+    assert isinstance(callbacks[0], xgboost.callback.TrainingCallback)
     for epoch in range(4):
         assert callbacks[0].after_iteration(None, epoch, {}) is False
     output = capsys.readouterr().out

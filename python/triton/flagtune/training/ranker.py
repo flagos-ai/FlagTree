@@ -39,7 +39,9 @@ import math
 import tempfile
 import time
 from dataclasses import asdict, dataclass
+from importlib import import_module
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from triton.flagtune._dependencies import require_optional_dependency, require_xgboost
@@ -477,10 +479,11 @@ def estimate_dense_matrix_bytes(row_count: int, feature_count: int) -> int:
     return int(row_count) * int(feature_count) * np.dtype(np.float32).itemsize
 
 
-def _progress_callback(total: int, enabled: bool) -> Tuple[List[Any], Any]:
+def _progress_callback(xgboost: ModuleType, total: int, enabled: bool) -> Tuple[List[Any], Any]:
     """Create XGBoost callbacks with tqdm or a flushed text fallback.
 
     Args:
+        xgboost: The XGBoost module used to create the ranker.
         total: Expected boosting rounds, normally ``n_estimators``.
         enabled: Return no callbacks and produce no output when false.
 
@@ -495,7 +498,7 @@ def _progress_callback(total: int, enabled: bool) -> Tuple[List[Any], Any]:
     """
     if not enabled:
         return [], None
-    from xgboost.callback import TrainingCallback
+    TrainingCallback = import_module(".callback", package=xgboost.__name__).TrainingCallback
 
     try:
         from tqdm.auto import tqdm
@@ -584,7 +587,7 @@ def train_xgboost_ranker(
     prepare_start = time.perf_counter()
     data = prepare_ranking_data(variant, benchmark_path, resolved)
     prepare_elapsed = time.perf_counter() - prepare_start
-    callbacks, progress = _progress_callback(resolved.n_estimators, resolved.show_progress)
+    callbacks, progress = _progress_callback(xgboost, resolved.n_estimators, resolved.show_progress)
     model = xgboost.XGBRanker(
         n_estimators=resolved.n_estimators,
         max_depth=resolved.max_depth,
