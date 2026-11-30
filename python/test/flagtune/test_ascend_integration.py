@@ -1,5 +1,9 @@
 """Run FlagTune's baseline tuning path on an installed Ascend backend."""
 
+import math
+import subprocess
+import sys
+
 import pytest
 
 import triton
@@ -10,6 +14,61 @@ from triton.flagtune.runtime.device import probe_flagtune_device
 # Keep collection possible on machines without the optional Ascend runtime.
 torch = pytest.importorskip("torch")
 pytest.importorskip("torch_npu")
+
+
+def _check_lazy_graph_replay():
+    from triton.flagtune.runtime.benchmark_protocol import BenchmarkMode, resolve_benchmarker
+
+    @triton.jit
+    def increment(X, BLOCK: tl.constexpr):
+        offsets = tl.arange(0, BLOCK)
+        tl.store(X + offsets, tl.load(X + offsets) + 1)
+
+    compat_module = "torch_npu.contrib.transfer_to_npu"
+    cuda_graph = torch.cuda.CUDAGraph
+    assert compat_module not in sys.modules
+    resolved = resolve_benchmarker("replay", warmup_ms=0, measurement_ms=2)
+    assert compat_module not in sys.modules
+    assert torch.cuda.CUDAGraph is cuda_graph
+    if resolved.protocol.resolved_mode is BenchmarkMode.EVENT:
+        print(resolved.protocol.fallback_reason)
+        raise SystemExit(77)
+
+    counter = torch.zeros(256, device="npu", dtype=torch.int32)
+    launch_count = 0
+
+    def launch():
+        nonlocal launch_count
+        launch_count += 1
+        increment[(1, )](counter, 256)
+
+    latency = resolved.benchmark(launch, (0.5, ))
+    assert compat_module in sys.modules
+    assert math.isfinite(latency) and latency > 0
+    torch.npu.synchronize()
+    first = counter[0].item()
+    assert first > launch_count  # Replay launches captured work without calling launch() again.
+    torch.testing.assert_close(counter, torch.full_like(counter, first))
+
+
+def test_ascend_loads_graph_compat_on_first_replay():
+    if not torch.npu.is_available():
+        pytest.skip("requires an Ascend NPU")
+    if triton.runtime.driver.active.get_current_target().backend != "npu":
+        pytest.skip("requires Triton's Ascend driver")
+    # transfer_to_npu modifies PyTorch for the lifetime of the subprocess.
+    result = subprocess.run(
+        [
+            sys.executable, "-c", "import runpy, sys; runpy.run_path(sys.argv[1])['_check_lazy_graph_replay']()",
+            __file__
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if result.returncode == 77:
+        pytest.skip(result.stdout.strip())
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -59,7 +118,6 @@ def test_ascend_vector_add_cost_model(dtype, top_k, tmp_path, monkeypatch):
         pytest.skip("requires Triton's Ascend driver")
     import json
     import importlib
-    import math
     from triton.flagtune.contract.archive import platform_package_name, write_platform_package
     from triton.flagtune.contract.identity import ModelIdentity, discover_gpu_metadata, make_dtype_key, make_platform_key
     from triton.flagtune.contract.operator_schema import parse_operator_config

@@ -22,15 +22,31 @@
 from __future__ import annotations
 
 import os
+import sys
 import warnings
 from dataclasses import dataclass
 from enum import Enum
 from importlib import import_module
+from importlib.machinery import PathFinder
 from inspect import unwrap
+from threading import Lock
 from typing import Any, Callable, Sequence
 
 from triton.flagtune.runtime.device import UnsupportedFlagTuneDeviceError
 from triton.runtime.driver import driver
+
+_NPU_GRAPH_COMPAT_MODULE = "torch_npu.contrib.transfer_to_npu"
+_NPU_GRAPH_ALIASES = (
+    ("CUDAGraph", "NPUGraph"),
+    ("graph", "graph"),
+    ("Event", "Event"),
+    ("Stream", "Stream"),
+    ("stream", "stream"),
+    ("synchronize", "synchronize"),
+)
+_NPU_GRAPH_COMPAT_LOCK = Lock()
+_NPU_GRAPH_COMPAT_READY = False
+_NPU_GRAPH_COMPAT_ERROR: str | None = None
 
 
 class BenchmarkMode(str, Enum):
@@ -125,26 +141,60 @@ def _validate_request(
     return selected
 
 
-def _enable_npu_graph_compat(device):
-    import torch
+def _npu_graph_compat_available() -> bool:
+    """Find the compatibility module without executing any parent packages."""
+    if _NPU_GRAPH_COMPAT_MODULE in sys.modules:
+        return sys.modules[_NPU_GRAPH_COMPAT_MODULE] is not None
+    search_path = None
+    for name in ("torch_npu", "torch_npu.contrib"):
+        if name in sys.modules:
+            search_path = getattr(sys.modules[name], "__path__", None)
+        else:
+            spec = PathFinder.find_spec(name, search_path)
+            search_path = spec.submodule_search_locations if spec else None
+        if search_path is None:
+            return False
+    return PathFinder.find_spec(_NPU_GRAPH_COMPAT_MODULE, search_path) is not None
 
-    try:
-        import_module("torch_npu.contrib.transfer_to_npu")
-    except ImportError as exc:
-        return f"TorchNPU CUDA compatibility layer is unavailable ({exc})"
 
-    for cuda_name, npu_name in (
-        ("CUDAGraph", "NPUGraph"),
-        ("graph", "graph"),
-        ("Event", "Event"),
-        ("Stream", "Stream"),
-        ("stream", "stream"),
-        ("synchronize", "synchronize"),
-    ):
-        native = getattr(device, npu_name, None)
-        if native is None or unwrap(getattr(torch.cuda, cuda_name, None)) is not unwrap(native):
-            return f"TorchNPU CUDA compatibility layer did not redirect torch.cuda.{cuda_name}"
+def _npu_graph_unavailable_reason(device) -> str | None:
+    with _NPU_GRAPH_COMPAT_LOCK:
+        if _NPU_GRAPH_COMPAT_ERROR is not None:
+            # Keep subsequent Replay requests on the failure path even if
+            # initialization partially changed the available interfaces.
+            return None
+        required = ("current_stream", *(npu_name for _, npu_name in _NPU_GRAPH_ALIASES))
+        if any(not callable(getattr(device, name, None)) for name in required):
+            return "active Triton backend does not provide a registered replay benchmarker"
+        if not _npu_graph_compat_available():
+            return f"TorchNPU CUDA compatibility module {_NPU_GRAPH_COMPAT_MODULE} is unavailable"
     return None
+
+
+def _enable_npu_graph_compat(device) -> None:
+    """Initialize and validate the process-wide CUDA aliases at first replay."""
+    global _NPU_GRAPH_COMPAT_READY, _NPU_GRAPH_COMPAT_ERROR
+    with _NPU_GRAPH_COMPAT_LOCK:
+        if _NPU_GRAPH_COMPAT_READY:
+            return
+        if _NPU_GRAPH_COMPAT_ERROR is not None:
+            raise RuntimeError(_NPU_GRAPH_COMPAT_ERROR)
+        try:
+            # Python reuses a loaded module and waits for a concurrent import.
+            import_module(_NPU_GRAPH_COMPAT_MODULE)
+            import torch
+
+            for cuda_name, npu_name in _NPU_GRAPH_ALIASES:
+                native = getattr(device, npu_name, None)
+                if native is None or unwrap(getattr(torch.cuda, cuda_name, None)) is not unwrap(native):
+                    raise RuntimeError(f"TorchNPU CUDA compatibility layer did not redirect torch.cuda.{cuda_name}")
+        except Exception as exc:
+            # transfer_to_npu can change more than the aliases checked here.
+            # Preserve the failure without retaining a benchmark's traceback.
+            _NPU_GRAPH_COMPAT_ERROR = (f"Cannot initialize TorchNPU Graph replay: {exc}. "
+                                       "PyTorch interfaces may have changed. Restart the process to restore them.")
+            raise RuntimeError(_NPU_GRAPH_COMPAT_ERROR) from exc
+        _NPU_GRAPH_COMPAT_READY = True
 
 
 def resolve_benchmarker(
@@ -155,7 +205,7 @@ def resolve_benchmarker(
     n_retries: int = 10,
     allow_fallback: bool = True,
 ) -> ResolvedBenchmarker:
-    """Resolve event timing or NPU Graph replay on the active Ascend device."""
+    """Resolve when event fallback is safe, before importing Graph compatibility."""
     selected = _validate_request(mode, warmup_ms, measurement_ms, n_retries)
     active = driver.active
     backend = active.get_current_target().backend
@@ -164,13 +214,9 @@ def resolve_benchmarker(
             f"FlagTune on Triton 3.5 supports only Ascend backend 'npu', got {backend!r}")
     if selected is BenchmarkMode.REPLAY:
         get_interface = getattr(active, "get_device_interface", None)
-        device = get_interface() if get_interface is not None else None
-        reason = "active Triton backend does not provide a registered replay benchmarker"
-        if callable(getattr(device, "NPUGraph", None)) and callable(getattr(device, "graph", None)):
-            reason = _enable_npu_graph_compat(device)
+        device = get_interface() if callable(get_interface) else None
+        reason = _npu_graph_unavailable_reason(device)
         if reason is None:
-            from triton.testing import do_bench_cudagraph
-
             replay_count = 10
             if n_retries != replay_count:
                 warnings.warn(
@@ -181,6 +227,9 @@ def resolve_benchmarker(
             per_replay_ms = measurement_ms / replay_count
 
             def replay_benchmark(kernel_call, quantiles):
+                _enable_npu_graph_compat(device)
+                from triton.testing import do_bench_cudagraph
+
                 device.current_stream().synchronize()
                 return do_bench_cudagraph(kernel_call, rep=per_replay_ms, quantiles=quantiles)
 
