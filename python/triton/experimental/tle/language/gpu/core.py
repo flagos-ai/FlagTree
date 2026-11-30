@@ -1885,17 +1885,19 @@ def local_ptr(
     else:
         result_ty = tl.block_type(ptr_dtype, list(view_shape))
         result_ir = result_ty.to_ir(_semantic.builder)
+    options = getattr(_semantic.builder, "options", None)
+    backend = getattr(options, "backend_name", None)
     if tle_semantic.COMMON_IR_ENABLED and remote_buffer_marker:
-        options = getattr(_semantic.builder, "options", None)
         # Cluster shared memory is available on CUDA targets starting at SM90.
         arch = getattr(options, "arch", None)
-        backend = getattr(options, "backend_name", None)
         # CUDA exposes cluster shared memory from SM90 on. The Enflame GCU
         # backend has its own remote-pointer lowering (tle.remote_pointers ->
         # GCU distributed shared memory), so it may use this path as well.
         cuda_ok = (backend == "cuda" and isinstance(arch, str) and arch.startswith("sm") and arch[2:].isdigit()
                    and int(arch[2:]) >= 90)
-        if not (cuda_ok or backend == "gcu"):
+        # Iluvatar (corex) has no CTA cluster; its intra-node remote goes through
+        # flagcx device space and reuses the _remote_pointer lowering below.
+        if not (cuda_ok or backend == "gcu" or backend == "corex"):
             raise ValueError("GPU CommonIR local_ptr does not yet support remote buffers")
     local_ptr_op = tle_semantic.local_ptr(result_ir, buffer, idx_tensors, _semantic)
 
@@ -1907,9 +1909,12 @@ def local_ptr(
         # to both block and scalar pointer views so remote/local_ptr semantics
         # stay aligned with local shared-memory local_ptr.
         from triton.experimental.tle.language import distributed as _tle_distributed
+        # Iluvatar's intra-node remote is flagcx device space, not CTA cluster.
+        remote_space = "device" if backend == "corex" else "cluster"
         result_tensor = _tle_distributed._remote_pointer(
             result_tensor,
             remote_shard_id,
+            space=remote_space,
             scope=remote_scope,
             _semantic=_semantic,
         )
