@@ -210,3 +210,4 @@ def handle_flagcx(*args, **kwargs):
             file=sys.stderr,
             flush=True,
         )
+        printinfo("IF you are using AMD backend, please set the FLAGTREE_BACKEND=amd")
