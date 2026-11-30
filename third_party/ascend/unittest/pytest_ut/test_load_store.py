@@ -98,6 +98,23 @@ def test_load_store(param_list):
     test_common.validate_cmp(dtype, y_cal, y_ref)
 
 
+@pytest.mark.parametrize("out_dtype", [torch.int8, torch.int16])
+def test_int8_storage(out_dtype):
+    # The last element starts a partial tile after all 256 byte encodings.
+    raw = torch.arange(257, dtype=torch.int32).to(torch.uint8)
+    src = raw.view(torch.int8).npu()
+    # Widening on store also checks the signed interpretation of each byte.
+    block = 64
+    blocks = triton.cdiv(raw.numel(), block)
+    guard = 32
+    expected = torch.full((guard + blocks * block, ), -91, dtype=out_dtype)
+    out = expected.npu()
+    expected[guard:guard + raw.numel()] = raw.view(torch.int8)
+
+    triton_load_store[(blocks, )](src, out[guard:], raw.numel(), block, block)
+    assert torch.equal(out.cpu(), expected)
+
+
 @pytest.mark.parametrize('param_list', [
     ['float32', (8, 4, 16, 16)],
     ['float16', (8, 4, 16, 16)],
