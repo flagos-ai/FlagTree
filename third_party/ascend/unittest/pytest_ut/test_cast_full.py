@@ -21,6 +21,7 @@
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
+from triton.language.extra.cann import libdevice
 
 import torch
 import torch_npu
@@ -225,6 +226,41 @@ def test_910b_unsupported_numeric_int8_cast(other_dtype, to_int8):
     src, dst = (other, buf) if to_int8 else (buf, other)
     with pytest.raises(triton.compiler.errors.CompilationError, match="Ascend 910B does not support numeric cast"):
         _cast_integer_modes.warmup(src, dst, dst, 8, False, grid=(1, ))
+
+
+@triton.jit
+def _rint_int8_kernel(src, quantized, rounded, wrapped, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(src + i)
+    r = libdevice.rint(x)
+    tl.store(quantized + i, r.to(tl.int8, overflow_mode="saturate"))
+    tl.store(rounded + i, r)
+    tl.store(wrapped + i, r.to(tl.int8))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_910b_rint_int8(dtype):
+    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("910B vector rounding")
+    if dtype == torch.float16:
+        x = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(dtype)
+    else:
+        ties = torch.arange(-130, 131, dtype=dtype) + 0.5
+        values = torch.cat((ties, torch.nextafter(ties, -torch.inf * torch.ones_like(ties)),
+                            torch.nextafter(ties, torch.inf * torch.ones_like(ties)),
+                            torch.tensor([-0., -0.25, 2.**31, -2.**31, torch.inf, -torch.inf, torch.nan])))
+        x = values.repeat(triton.cdiv(1024, values.numel()))[:1024]
+    q = torch.empty(x.shape, dtype=torch.int8, device="npu")
+    r = torch.empty(x.shape, dtype=dtype, device="npu")
+    wrapped = torch.empty_like(q)
+    _rint_int8_kernel[(x.numel() // 256, )](x.npu(), q, r, wrapped, 256)
+    expected = torch.round(x)
+    actual = r.cpu()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0, equal_nan=True)
+    assert torch.equal(torch.signbit(actual[expected == 0]), torch.signbit(expected[expected == 0]))
+    assert torch.equal(q.cpu(), expected.nan_to_num(nan=0.).clamp(-128, 127).to(torch.int8))
+    in_i32 = torch.isfinite(expected) & (expected.float() >= -2.**31) & (expected.float() < 2.**31)
+    assert torch.equal(wrapped.cpu()[in_i32], expected[in_i32].to(torch.int32).to(torch.int8))
 
 
 def cast_npu(para_type, data_type, to_para, to_dtype, XB, YB, ZB, overflow_mode):

@@ -6,11 +6,16 @@
 #include "TritonToHFusion/Passes.h"
 
 #include "Dialect/TritonAscend/IR/TritonAscendDialect.h"
+#include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "bishengir/Dialect/HACC/IR/HACC.h"
 #include "bishengir/Dialect/HFusion/IR/HFusion.h"
 #include "bishengir/Dialect/HFusion/IR/HFusionImpl.h"
 #include "bishengir/Dialect/Tensor/IR/TensorImpl.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Attributes.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -204,6 +209,190 @@ struct TritonConv1dToHFusionConversion
     return success();
   }
 };
+
+// Rounding commutes with clamping to integer limits. Keep explicit clamps:
+// maxnum/minnum can map a NaN to a limit, while saturating F16_S8R maps it to
+// 0.
+static bool isFloatBound(Value v, double limit) {
+  if (auto splat = v.getDefiningOp<triton::SplatOp>())
+    v = splat.getSrc();
+  APFloat value(0.0);
+  return matchPattern(v, m_ConstantFloat(&value)) &&
+         value.isExactlyValue(limit);
+}
+
+static Value stripInt8Bound(Value v, bool &lower, bool &upper) {
+  if (auto clamp = v.getDefiningOp<triton::ClampFOp>()) {
+    if (isFloatBound(clamp.getMin(), -128) &&
+        isFloatBound(clamp.getMax(), 127)) {
+      lower = upper = true;
+      return clamp.getX();
+    }
+  }
+  Operation *op = v.getDefiningOp();
+  if (!op)
+    return {};
+  bool isMin = isa<arith::MinNumFOp, arith::MinimumFOp>(op);
+  if (!isMin && !isa<arith::MaxNumFOp, arith::MaximumFOp>(op))
+    return {};
+  for (unsigned i : {0u, 1u}) {
+    if (isFloatBound(op->getOperand(i), isMin ? 127 : -128)) {
+      (isMin ? upper : lower) = true;
+      return op->getOperand(1 - i);
+    }
+  }
+  return {};
+}
+
+// Match only exact extensions of an FP16 source. Narrowing genuine FP32 input
+// before rounding can change which side of a half-integer it lies on.
+static Value roundedInt8Source(Value value, bool saturate,
+                               PatternRewriter &rewriter) {
+  Value current = value;
+  math::RoundEvenOp round;
+  bool lower = false, upper = false;
+  SmallVector<Operation *> afterRound;
+  while (Operation *op = current.getDefiningOp()) {
+    if (auto r = dyn_cast<math::RoundEvenOp>(op)) {
+      if (round)
+        break;
+      round = r;
+      current = r.getOperand();
+      continue;
+    }
+    if (Value inner = stripInt8Bound(current, lower, upper))
+      current = inner;
+    else if (auto ext = dyn_cast<arith::ExtFOp>(op))
+      current = ext.getIn();
+    else
+      break;
+    if (!round)
+      afterRound.push_back(op);
+  }
+  if (!round || !getElementTypeOrSelf(current).isF16() ||
+      !(saturate || (lower && upper)))
+    return {};
+  IRMapping mapping;
+  mapping.map(round.getResult(), round.getOperand());
+  for (Operation *op : llvm::reverse(afterRound))
+    rewriter.clone(*op, mapping);
+  Value src = mapping.lookupOrDefault(value);
+  if (getElementTypeOrSelf(src).isF16())
+    return src;
+  return rewriter.createOrFold<arith::TruncFOp>(
+      round.getLoc(),
+      cast<RankedTensorType>(src.getType()).clone(rewriter.getF16Type()), src);
+}
+
+static Value roundedCast(RewriterBase &rewriter, Location loc, Value src,
+                         RankedTensorType dst) {
+  auto empty = rewriter.create<tensor::EmptyOp>(loc, dst.getShape(),
+                                                dst.getElementType());
+  auto *ctx = rewriter.getContext();
+  return rewriter
+      .create<hfusion::CastOp>(
+          loc, TypeRange{dst}, ValueRange{src}, ValueRange{empty},
+          hfusion::RoundModeAttr::get(ctx, hfusion::RoundMode::RINT),
+          rewriter.getBoolAttr(false),
+          hfusion::TypeFnAttr::get(ctx, hfusion::TypeFn::cast_signed))
+      .getResult(0);
+}
+
+// tl.cast(..., overflow_mode="saturate") marks the FP-to-byte conversion.
+struct FuseSaturatingRint : OpRewritePattern<annotation::MarkOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(annotation::MarkOp mark,
+                                PatternRewriter &rewriter) const override {
+    auto mode = mark->getAttrOfType<StringAttr>("overflow_mode");
+    if (!mode || mode.getValue() != "saturate" || mark->getNumOperands() != 1)
+      return failure();
+    auto castOp = mark->getOperand(0).getDefiningOp<arith::FPToSIOp>();
+    if (!castOp)
+      return failure();
+    auto dst = dyn_cast<RankedTensorType>(castOp.getType());
+    if (!dst || !dst.hasStaticShape() || !dst.getElementType().isInteger(8))
+      return failure();
+    SmallVector<annotation::MarkOp> marks;
+    for (Operation *user : castOp->getUsers()) {
+      if (auto other = dyn_cast<annotation::MarkOp>(user)) {
+        if (auto otherMode = other->getAttr("overflow_mode")) {
+          if (otherMode != mode)
+            return failure();
+          marks.push_back(other);
+        }
+      }
+    }
+    rewriter.setInsertionPoint(castOp);
+    Value src = roundedInt8Source(castOp.getIn(), true, rewriter);
+    if (!src)
+      return failure();
+    Value result = roundedCast(rewriter, castOp.getLoc(), src, dst);
+    rewriter.replaceOp(castOp, result);
+    for (auto other : marks) {
+      rewriter.modifyOpInPlace(other,
+                               [&] { other->removeAttr("overflow_mode"); });
+      if (other->getAttrs().empty())
+        rewriter.eraseOp(other);
+    }
+    return success();
+  }
+};
+
+// An ordinary narrowing keeps the low byte. Saturating RINT is equivalent only
+// when explicit bounds keep the rounded float within the signed byte range.
+struct FuseClampedRint : OpRewritePattern<arith::TruncIOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(arith::TruncIOp op,
+                                PatternRewriter &rewriter) const override {
+    auto dst = dyn_cast<RankedTensorType>(op.getType());
+    auto castOp = op.getIn().getDefiningOp<arith::FPToSIOp>();
+    if (!dst || !dst.hasStaticShape() || !dst.getElementType().isInteger(8) ||
+        !castOp)
+      return failure();
+    Value src = roundedInt8Source(castOp.getIn(), false, rewriter);
+    if (!src)
+      return failure();
+    rewriter.replaceOp(op, roundedCast(rewriter, op.getLoc(), src, dst));
+    return success();
+  }
+};
+
+// The 910B vector unit supports nearest-even F32 -> F32 directly. All
+// rounded FP16 inputs remain exactly representable when narrowed back.
+static void lowerRemainingRint(math::RoundEvenOp op, IRRewriter &rewriter) {
+  auto ty = dyn_cast<RankedTensorType>(op.getType());
+  if (!ty || !ty.hasStaticShape() ||
+      !(ty.getElementType().isF16() || ty.getElementType().isF32()))
+    return;
+  rewriter.setInsertionPoint(op);
+  auto f32 = ty.clone(rewriter.getF32Type());
+  Value x = op.getOperand();
+  if (ty != f32)
+    x = rewriter.create<arith::ExtFOp>(op.getLoc(), f32, x);
+  Value result = roundedCast(rewriter, op.getLoc(), x, f32);
+  if (ty != f32)
+    result = rewriter.create<arith::TruncFOp>(op.getLoc(), ty, result);
+  if (llvm::all_of(op->getUsers(), [](Operation *user) {
+        return isa<arith::FPToSIOp, arith::FPToUIOp>(user);
+      })) {
+    rewriter.replaceOp(op, result);
+    return;
+  }
+  // F32_F32R can return +0 for a negative input in [-0.5, 0]. Keep
+  // the input sign for a floating result (including negative subnormals).
+  unsigned width = ty.getElementTypeBitWidth();
+  auto bitsTy = ty.clone(rewriter.getIntegerType(width));
+  auto mask = rewriter.create<arith::ConstantOp>(
+      op.getLoc(), DenseElementsAttr::get(bitsTy, APInt::getSignMask(width)));
+  Value bits =
+      rewriter.create<arith::BitcastOp>(op.getLoc(), bitsTy, op.getOperand());
+  Value sign = rewriter.create<arith::AndIOp>(op.getLoc(), bits, mask);
+  Value roundedBits =
+      rewriter.create<arith::BitcastOp>(op.getLoc(), bitsTy, result);
+  Value signedBits =
+      rewriter.create<arith::OrIOp>(op.getLoc(), roundedBits, sign);
+  rewriter.replaceOpWithNewOp<arith::BitcastOp>(op, ty, signedBits);
+}
 } // namespace
 
 namespace {
@@ -225,10 +414,23 @@ void TritonToHFusionPass::runOnOperation() {
   patterns.add<TritonModToHFusionConversion>(patterns.getContext());
   patterns.add<TritonConv1dToHFusionConversion>(patterns.getContext());
 
+  auto target = module->getAttrOfType<hacc::TargetAttr>(hacc::TargetAttr::name);
+  bool on910B =
+      target && target.getTarget().getValue().starts_with("Ascend910B");
+  if (on910B)
+    patterns.add<FuseSaturatingRint, FuseClampedRint>(&getContext());
+
   // Apply patterns with greedy rewriting
   // This allows patterns to return failure() without causing pass failure
   if (failed(applyPatternsGreedily(module, std::move(patterns)))) {
     signalPassFailure();
+    return;
+  }
+  // Lower floating results that survive integer-cast fusion.
+  if (on910B) {
+    IRRewriter rewriter(&getContext());
+    module.walk(
+        [&](math::RoundEvenOp op) { lowerRemainingRint(op, rewriter); });
   }
 }
 

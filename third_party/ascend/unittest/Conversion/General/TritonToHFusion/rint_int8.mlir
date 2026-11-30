@@ -1,0 +1,68 @@
+// RUN: triton-opt %s -triton-to-hfusion | FileCheck %s
+
+module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
+  // CHECK-LABEL: tt.func @saturate
+  // CHECK-NOT: math.roundeven
+  // CHECK: hfusion.cast {{.*}}enable_overflow = false{{.*}}round_mode<rint>{{.*}}tensor<64xf16>{{.*}}tensor<64xi8>
+  // CHECK-NOT: annotation.mark
+  // CHECK: tt.return
+  tt.func @saturate(%x: tensor<64xf16>) -> tensor<64xi8> {
+    %r = math.roundeven %x : tensor<64xf16>
+    %y = arith.fptosi %r : tensor<64xf16> to tensor<64xi8>
+    annotation.mark %y {overflow_mode = "saturate"} : tensor<64xi8>
+    annotation.mark %y {overflow_mode = "saturate"} : tensor<64xi8>
+    tt.return %y : tensor<64xi8>
+  }
+
+  // CHECK-LABEL: tt.func @explicit_bounds
+  // CHECK: arith.maxnumf
+  // CHECK: arith.minnumf
+  // CHECK: hfusion.cast {{.*}}round_mode<rint>{{.*}}tensor<64xf16>{{.*}}tensor<64xi8>
+  tt.func @explicit_bounds(%x: tensor<64xf16>) -> tensor<64xi8> {
+    %lo = arith.constant dense<-128.0> : tensor<64xf32>
+    %hi = arith.constant dense<127.0> : tensor<64xf32>
+    %w = arith.extf %x : tensor<64xf16> to tensor<64xf32>
+    %r = math.roundeven %w : tensor<64xf32>
+    %a = arith.maxnumf %lo, %r : tensor<64xf32>
+    %b = arith.minnumf %hi, %a : tensor<64xf32>
+    %s = arith.fptosi %b : tensor<64xf32> to tensor<64xi32>
+    %y = arith.trunci %s : tensor<64xi32> to tensor<64xi8>
+    tt.return %y : tensor<64xi8>
+  }
+
+  // CHECK-LABEL: tt.func @wrap
+  // CHECK: hfusion.cast {{.*}}round_mode<rint>{{.*}}tensor<64xf32>{{.*}}tensor<64xf32>
+  // CHECK-NOT: arith.ori
+  // CHECK: arith.fptosi
+  // CHECK: arith.trunci
+  tt.func @wrap(%x: tensor<64xf16>) -> tensor<64xi8> {
+    %r = math.roundeven %x : tensor<64xf16>
+    %s = arith.fptosi %r : tensor<64xf16> to tensor<64xi32>
+    %y = arith.trunci %s : tensor<64xi32> to tensor<64xi8>
+    tt.return %y : tensor<64xi8>
+  }
+
+  // CHECK-LABEL: tt.func @clamp_before_round
+  // CHECK: tt.clampf
+  // CHECK: hfusion.cast {{.*}}round_mode<rint>{{.*}}tensor<64xf16>{{.*}}tensor<64xi8>
+  tt.func @clamp_before_round(%x: tensor<64xf16>) -> tensor<64xi8> {
+    %lo = arith.constant dense<-128.0> : tensor<64xf16>
+    %hi = arith.constant dense<127.0> : tensor<64xf16>
+    %c = tt.clampf %x, %lo, %hi, propagateNan = none : tensor<64xf16>
+    %r = math.roundeven %c : tensor<64xf16>
+    %s = arith.fptosi %r : tensor<64xf16> to tensor<64xi32>
+    %y = arith.trunci %s : tensor<64xi32> to tensor<64xi8>
+    tt.return %y : tensor<64xi8>
+  }
+
+  // CHECK-LABEL: tt.func @true_fp32
+  // CHECK: hfusion.cast {{.*}}round_mode<rint>{{.*}}tensor<64xf32>{{.*}}tensor<64xf32>
+  // CHECK-NOT: arith.ori
+  // CHECK: arith.fptosi
+  tt.func @true_fp32(%x: tensor<64xf32>) -> tensor<64xi8> {
+    %r = math.roundeven %x : tensor<64xf32>
+    %y = arith.fptosi %r : tensor<64xf32> to tensor<64xi8>
+    annotation.mark %y {overflow_mode = "saturate"} : tensor<64xi8>
+    tt.return %y : tensor<64xi8>
+  }
+}
