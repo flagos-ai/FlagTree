@@ -1361,6 +1361,14 @@ class MUSABackend(BaseBackend):
         dump_enabled = pm.enable_debug()
         emu_tf32 = capability >= 31
 
+        # Keep the source pointer DAG visible in TTIR, just like the device
+        # remote path. Fuse node transfers only at the TTIR -> TTGIR boundary,
+        # while pointer provenance and original argument ordinals are intact.
+        # mthreads builds expose this under mthreads.tle (no standalone tle plugin).
+        tle_mod = getattr(mthreads, "tle", None)
+        if tle_mod is not None and hasattr(tle_mod, "passes"):
+            tle_mod.passes.add_fuse_node_remote_transfers(pm)
+
         passes.ttir.add_convert_to_ttgpuir(pm, f"musa:{arch}", opt.num_warps, opt.warp_size, opt.num_ctas)
         passes.ttgpuir.add_coalesce(pm)
         passes.ttgpuir.add_f32_dot_tc(pm, emu_tf32)
@@ -1440,6 +1448,8 @@ class MUSABackend(BaseBackend):
             mthreads.passes.ttgpuir.add_tle_finalize_explicit_layouts(pm)
         pm.run(mod, "make_ttgir")
         metadata["uses_sqmma"] = _module_uses_sqmma(mod)
+        metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr(
+            "tle.node_buffer_bindings") or ""
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 

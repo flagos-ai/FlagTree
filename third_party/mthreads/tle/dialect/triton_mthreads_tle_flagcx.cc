@@ -2,8 +2,11 @@
 #ifdef FLAGCX_ENABLED
 
 #include "ir.h"
+#include "mlir/Pass/PassManager.h"
+#include "passes.h"
 #include "tle/dialect/include/IR/Dialect.h"
 #include "tle/dialect/include/IR/VerifyUtils.h"
+#include "tle/dialect/include/Transforms/Passes.h"
 #include <optional>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -272,9 +275,18 @@ void init_triton_mthreads_tle_flagcx_ir(py::module /*m*/) {
            });
 }
 
+void init_triton_mthreads_tle_flagcx_passes(py::module m) {
+  // Shared TLE node-transfer fusion (same pass as nvidia/hcu libtriton.tle).
+  // Exposed under mthreads.tle because the standalone tle plugin is disabled
+  // for mthreads builds.
+  ADD_PASS_WRAPPER_0("add_fuse_node_remote_transfers",
+                     tle::createTritonTleFuseNodeRemoteTransfers);
+}
+
 void init_triton_mthreads_tle_flagcx(py::module m) {
   init_triton_mthreads_tle_flagcx_attr(m.def_submodule("attr"));
   init_triton_mthreads_tle_flagcx_utils(m.def_submodule("utils"));
+  init_triton_mthreads_tle_flagcx_passes(m.def_submodule("passes"));
   init_triton_mthreads_tle_flagcx_ir(m);
 }
 

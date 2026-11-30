@@ -25,8 +25,12 @@ if(FLAGTREE_MTHREADS_TLE)
     include_directories(${CMAKE_BINARY_DIR}/third_party/tle/dialect/include)
     include_directories(${CMAKE_SOURCE_DIR}/third_party/mthreads/proton/Dialect/include)
     add_subdirectory(
+      ${CMAKE_SOURCE_DIR}/third_party/tle/dialect/include/Transforms
+      ${CMAKE_BINARY_DIR}/third_party/tle/dialect/include/Transforms)
+    add_subdirectory(
       ${CMAKE_SOURCE_DIR}/third_party/tle/dialect/lib/Tools
       ${CMAKE_BINARY_DIR}/third_party/tle/dialect/lib/Tools)
+    add_subdirectory(tle/dialect/lib/NodeTransfer)
     add_subdirectory(tle/dialect/lib/Conversion/FlagCxToLLVM)
   endif()
   add_subdirectory(tle)
@@ -51,6 +55,10 @@ if(TRITON_BUILD_PYTHON_MODULE)
         MUSATLEFrontendTransformsIncGen
         MUSATLEFrontendTransforms
         TleTableGen)
+    if(FLAGCX_ENABLED)
+      list(APPEND _MTHREADS_TLE_PLUGIN_LIBS TritonTLENodeTransferTransforms)
+      list(APPEND _MTHREADS_TLE_PLUGIN_DEPS TritonTLETransformsIncGen)
+    endif()
   else()
     set(_MTHREADS_TLE_PLUGIN_SOURCES "")
     set(_MTHREADS_TLE_PLUGIN_LIBS "")
