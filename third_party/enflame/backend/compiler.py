@@ -784,8 +784,8 @@ class GCUOptions:
         version_key = _version_key()
         # The FlagCX device bitcode changes the generated kernel, so it has to
         # participate in the cache key (swapping bc must not reuse kernels).
-        key = (version_key + '_' + '_'.join([f'{name}-{val}' for name, val in self.__dict__.items()]) +
-               '_flagcx-' + _flagcx_bitcode_hash())
+        key = (version_key + '_' + '_'.join([f'{name}-{val}' for name, val in self.__dict__.items()]) + '_flagcx-' +
+               _flagcx_bitcode_hash())
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 

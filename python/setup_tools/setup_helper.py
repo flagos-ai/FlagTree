@@ -940,8 +940,7 @@ is_download_flagcx = DIST_DEV_MODE and (flagtree_backend or "nvidia") in FLAGCX_
 is_enflame_flagcx = (flagtree_backend or "nvidia") == "enflame"
 fetch_flagcx_source = is_download_flagcx and not (is_enflame_flagcx and flagcx_wheel)
 download_flagtree_third_party("flagcx", condition=is_download_flagcx, hook="handle_flagcx",
-                              required=fetch_flagcx_source,
-                              download=fetch_flagcx_source)
+                              required=fetch_flagcx_source, download=fetch_flagcx_source)
 
 download_flagtree_third_party("cuda-tile", condition=(flagtree_backend == "tileir"), required=True)
 

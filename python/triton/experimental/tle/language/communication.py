@@ -71,7 +71,6 @@ if enabled:
         torch.cuda.set_device(local_rank)
         return local_rank
 
-
     def _libflagcx_path():
         return Path(FLAGCX_LIB_PATH) / "libflagcx.so"
 
