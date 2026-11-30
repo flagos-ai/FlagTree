@@ -18,7 +18,6 @@ TLE_SUPPORTED_PRIMITIVES = [
     "distributed_barrier",
     "sharding",
     "shard_id",
-    "n_pes",
     "remote",
     "signal",
     "signal_wait",

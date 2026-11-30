@@ -11,7 +11,6 @@ TLE_SUPPORTED_PRIMITIVES = [
     "device_mesh",
     "sharding",
     "shard_id",
-    "n_pes",
     "distributed_barrier",
     "remote",
     "signal",
