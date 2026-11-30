@@ -10,14 +10,17 @@ import triton.experimental.tle.language as tle
 DEVICE = tle.device_type
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["mem_ptr", "comm_ptr"])
 def lsa_read_kernel(
     output_ptr,
-    device_dptr: tl.constexpr,
+    mem_ptr,
+    comm_ptr,
     N: tl.constexpr,
     MY_RANK: tl.constexpr,
     N_RANKS: tl.constexpr,
 ):
+    # MUSA: runtime i64 mem/comm — constexpr absolute addrs illegally fault.
+    device_dptr = (mem_ptr, comm_ptr)
     pid = tl.program_id(0)
     peer = (MY_RANK + 1) % N_RANKS
 
@@ -58,6 +61,7 @@ def main():
           f"sample={buf_tensor[:4].tolist()}")
 
     device_dptr = tle.create_dist_tensor(buf_tensor)
+    mem_ptr, comm_ptr = tle.runtime_device_dptr(device_dptr)
 
     output = torch.zeros(N, dtype=torch.float32, device=DEVICE)
 
@@ -66,7 +70,8 @@ def main():
     grid = (N, )
     lsa_read_kernel[grid](
         output,
-        device_dptr=device_dptr,
+        mem_ptr,
+        comm_ptr,
         N=N,
         MY_RANK=rank,
         N_RANKS=world_size,
