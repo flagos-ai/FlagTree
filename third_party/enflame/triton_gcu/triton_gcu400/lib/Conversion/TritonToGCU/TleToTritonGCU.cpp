@@ -138,11 +138,13 @@ static Value traceToLocalAlloc(Value v, unsigned depth = 0) {
   // there is only one path, so follow the then branch.
   if (auto ifOp = dyn_cast<scf::IfOp>(def)) {
     unsigned resIdx = cast<OpResult>(v).getResultNumber();
-    auto thenYield = cast<scf::YieldOp>(ifOp.getThenRegion().front().getTerminator());
+    auto thenYield =
+        cast<scf::YieldOp>(ifOp.getThenRegion().front().getTerminator());
     Value thenRoot = traceToLocalAlloc(thenYield.getOperand(resIdx), depth + 1);
     if (ifOp.getElseRegion().empty())
       return thenRoot;
-    auto elseYield = cast<scf::YieldOp>(ifOp.getElseRegion().front().getTerminator());
+    auto elseYield =
+        cast<scf::YieldOp>(ifOp.getElseRegion().front().getTerminator());
     Value elseRoot = traceToLocalAlloc(elseYield.getOperand(resIdx), depth + 1);
     return (thenRoot && thenRoot == elseRoot) ? thenRoot : Value();
   }
@@ -151,10 +153,10 @@ static Value traceToLocalAlloc(Value v, unsigned depth = 0) {
     return Value();
 
   // Ops that only forward the underlying storage.
-  if (isa<triton::LoadOp, triton::gpu::ConvertLayoutOp, triton::gpu::LocalLoadOp,
-          triton::gpu::MemDescIndexOp, triton::gpu::MemDescSubsliceOp,
-          triton::gpu::MemDescTransOp, triton::gpu::MemDescReshapeOp,
-          triton::gcu::MemDescToPtrOp>(def))
+  if (isa<triton::LoadOp, triton::gpu::ConvertLayoutOp,
+          triton::gpu::LocalLoadOp, triton::gpu::MemDescIndexOp,
+          triton::gpu::MemDescSubsliceOp, triton::gpu::MemDescTransOp,
+          triton::gpu::MemDescReshapeOp, triton::gcu::MemDescToPtrOp>(def))
     return traceToLocalAlloc(def->getOperand(0), depth + 1);
 
   // TLE ops that source a shared-memory buffer (pointer views, pipe slots).
@@ -168,7 +170,8 @@ static Value traceToLocalAlloc(Value v, unsigned depth = 0) {
 
 /// Mark the SMEM allocations feeding a dot as cluster-shared: left operand on
 /// the cluster y axis, right operand on the cluster x axis.
-static void markClusterSharedDotOperands(gpu::GPUModuleOp module, unsigned clusterDimX,
+static void markClusterSharedDotOperands(gpu::GPUModuleOp module,
+                                         unsigned clusterDimX,
                                          unsigned clusterDimY) {
   if (clusterDimX <= 1 && clusterDimY <= 1)
     return;
@@ -183,8 +186,9 @@ static void markClusterSharedDotOperands(gpu::GPUModuleOp module, unsigned clust
       Operation *alloc = root.getDefiningOp();
       if (!alloc || alloc->hasAttr("ttg.local_alloc.mesh_share"))
         return;
-      LLVM_DEBUG(llvm::dbgs() << "[tle-to-triton-gcu] cluster-shared dot operand " << axis
-                              << " on " << *alloc << "\n");
+      LLVM_DEBUG(llvm::dbgs()
+                 << "[tle-to-triton-gcu] cluster-shared dot operand " << axis
+                 << " on " << *alloc << "\n");
       alloc->setAttr("ttg.local_alloc.mesh_share", BoolAttr::get(ctx, true));
       alloc->setAttr("ttg.local_alloc.mesh_axis", StringAttr::get(ctx, axis));
     };
