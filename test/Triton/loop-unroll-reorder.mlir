@@ -1,3 +1,4 @@
+// REQUIRES: flagtree-reorder-loop-loads
 // RUN: triton-opt --split-input-file %s -triton-loop-unroll | FileCheck %s
 
 // reorder-loop-loads (tle.range(..., reorder=...)), applied by the LoopUnroll pass.

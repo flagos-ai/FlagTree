@@ -22,6 +22,9 @@ config.suffixes = ['.mlir', '.ll']
 if getattr(config, "flagtree_common_ir_enabled", False):
     config.available_features.add("flagtree-common-ir")
 
+if getattr(config, "flagtree_reorder_loop_loads_enabled", False):
+    config.available_features.add("flagtree-reorder-loop-loads")
+
 # test_source_root: The root path where tests are located.
 config.test_source_root = os.path.dirname(__file__)
 
