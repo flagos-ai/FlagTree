@@ -939,15 +939,20 @@ if flagcx_backend in FLAGCX_SUPPORT_BACKENDS:
     fetch_flagcx_source = not flagcx_wheel
     # Enflame also runs its registrar to stage prebuilt wheels in dev mode.
     download_flagtree_third_party(
-        "flagcx", condition=DIST_DEV_MODE and (fetch_flagcx_source or is_enflame_flagcx),
-        hook="handle_flagcx", required=fetch_flagcx_source, download=fetch_flagcx_source,
+        "flagcx",
+        condition=DIST_DEV_MODE and (fetch_flagcx_source or is_enflame_flagcx),
+        hook="handle_flagcx",
+        required=fetch_flagcx_source,
+        download=fetch_flagcx_source,
     )
 
     if flagcx_wheel and not is_enflame_flagcx and enable_flagtree_third_party("flagcx"):
         # Preinstalled packages supply the libraries directly, but clean checkouts
         # still need the generated Python wrappers and consumer headers installed.
         utils.default.FlagCXRegistrar({
-            "configs": configs, "backend": utils.flagtree_submodules["flagcx"], "cache": cache,
+            "configs": configs,
+            "backend": utils.flagtree_submodules["flagcx"],
+            "cache": cache,
         }).run()
 
 download_flagtree_third_party("cuda-tile", condition=(flagtree_backend == "tileir"), required=True)
