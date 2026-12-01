@@ -177,8 +177,8 @@ def validate_common_ir_pointer_copy(src, dst, shape):
         raise ValueError("GPU CommonIR copy requires pointers with the buffer element type")
 
 
-def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None, eviction_policy="",
-         cache_policy=None, mask=None, other=None):
+def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None, eviction_policy="", cache_policy=None,
+         mask=None, other=None):
     descriptor = src if isinstance(src,
                                    tl.tensor_descriptor) else dst if isinstance(dst, tl.tensor_descriptor) else None
 

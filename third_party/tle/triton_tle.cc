@@ -588,7 +588,8 @@ void init_triton_tle_ir(py::module &&m) {
                predication.push_back(other);
              self.create<tile::CopyOp>(
                  src, dst, predication, tile::EngineAttr(),
-                 tile::LayoutAttr::get(self.getBuilder().getContext(), tile::Layout::ND),
+                 tile::LayoutAttr::get(self.getBuilder().getContext(),
+                                       tile::Layout::ND),
                  tile::NZLayoutAttr(), UnitAttr(), StringAttr());
            })
       .def("create_tile_get_memdesc",

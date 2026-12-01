@@ -556,7 +556,8 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
       }
       if (auto view = dyn_cast<ttg::MemDescType>(op.getResult().getType())) {
         if (view != (*source).getType()) {
-          op.emitError("storage view must preserve the shared buffer descriptor");
+          op.emitError(
+              "storage view must preserve the shared buffer descriptor");
           failedConversion = true;
           return;
         }

@@ -291,9 +291,9 @@ convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
 
 // Native views already have storage. Record their descriptors before converting
 // any TileIR users (including subviews and function arguments).
-static LogicalResult recordNativeBufferBridges(
-    ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
-    SmallVectorImpl<Operation *> &eraseOps) {
+static LogicalResult
+recordNativeBufferBridges(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
+                          SmallVectorImpl<Operation *> &eraseOps) {
   WalkResult result = module.walk([&](UnrealizedConversionCastOp op) {
     if (op.getInputs().size() != 1 || op->getNumResults() != 1)
       return WalkResult::advance();
@@ -487,7 +487,8 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
       }
       if (auto view = dyn_cast<ttg::MemDescType>(op.getResult().getType())) {
         if (view != (*source).getType()) {
-          op.emitError("storage view must preserve the shared buffer descriptor");
+          op.emitError(
+              "storage view must preserve the shared buffer descriptor");
           failedConversion = true;
           return;
         }
@@ -561,13 +562,13 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
         if (mask && !other) {
           auto valueType = getPointeeValueType(src.getType());
           other = builder.create<arith::ConstantOp>(
-              op.getLoc(), valueType, cast<TypedAttr>(builder.getZeroAttr(valueType)));
+              op.getLoc(), valueType,
+              cast<TypedAttr>(builder.getZeroAttr(valueType)));
         }
         if (useAsync) {
           auto copy = builder.create<ttg::AsyncCopyGlobalToLocalOp>(
-              op.getLoc(), src, dst, mask, other,
-              triton::CacheModifier::NONE, triton::EvictionPolicy::NORMAL,
-              false);
+              op.getLoc(), src, dst, mask, other, triton::CacheModifier::NONE,
+              triton::EvictionPolicy::NORMAL, false);
           auto commit = builder.create<ttg::AsyncCommitGroupOp>(
               op.getLoc(), ValueRange{copy.getToken()});
           copies.push_back(copy);
