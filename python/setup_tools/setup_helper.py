@@ -41,7 +41,7 @@ from .utils import DIST_DEV_MODE
 downloader = utils.tools.DownloadManager()
 configs = configs
 flagtree_backend = configs.flagtree_backend
-FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "hcu"}
+FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "hcu", "enflame"}
 
 
 def get_console_colors() -> Tuple[str, str]:
@@ -246,11 +246,14 @@ def enable_flagtree_third_party(name):
     return os.environ.get(f"USE_{name.upper()}", 'ON') == 'ON'
 
 
-def download_flagtree_third_party(name, condition, required=False, hook=None):
+def download_flagtree_third_party(name, condition, required=False, hook=None, download=True):
     if condition:
         if enable_flagtree_third_party(name):
             submodule = utils.flagtree_submodules[name]
-            downloader.download(module=submodule, required=required)
+            # A caller that already has the artifacts (e.g. a flagcx wheel) may
+            # skip fetching the source tree while still running the hook.
+            if download:
+                downloader.download(module=submodule, required=required)
             hook_call = get_hook_instance(hook)
             if hook_call:
                 hook_call(configs=configs, backend=submodule, cache=cache)
@@ -930,15 +933,22 @@ if relocate_flagcx:
     relocate_flagcx()
 
 flagcx_wheel = PathFinder.find_spec("flagcx", sys.path)
-is_download_flagcx = (DIST_DEV_MODE and not flagcx_wheel and (flagtree_backend or "nvidia") in FLAGCX_SUPPORT_BACKENDS)
-download_flagtree_third_party("flagcx", condition=is_download_flagcx, hook="handle_flagcx", required=True)
+flagcx_backend = flagtree_backend or "nvidia"
+if flagcx_backend in FLAGCX_SUPPORT_BACKENDS:
+    is_enflame_flagcx = flagcx_backend == "enflame"
+    fetch_flagcx_source = not flagcx_wheel
+    # Enflame also runs its registrar to stage prebuilt wheels in dev mode.
+    download_flagtree_third_party(
+        "flagcx", condition=DIST_DEV_MODE and (fetch_flagcx_source or is_enflame_flagcx),
+        hook="handle_flagcx", required=fetch_flagcx_source, download=fetch_flagcx_source,
+    )
 
-if (flagcx_wheel and (flagtree_backend or "nvidia") in FLAGCX_SUPPORT_BACKENDS
-        and enable_flagtree_third_party("flagcx")):
-    # Preinstalled packages supply the libraries directly, but clean checkouts
-    # still need the generated Python wrappers and consumer headers installed.
-    utils.default.FlagCXRegistrar({"configs": configs, "backend": utils.flagtree_submodules["flagcx"], "cache":
-                                   cache}).run()
+    if flagcx_wheel and not is_enflame_flagcx and enable_flagtree_third_party("flagcx"):
+        # Preinstalled packages supply the libraries directly, but clean checkouts
+        # still need the generated Python wrappers and consumer headers installed.
+        utils.default.FlagCXRegistrar({
+            "configs": configs, "backend": utils.flagtree_submodules["flagcx"], "cache": cache,
+        }).run()
 
 download_flagtree_third_party("cuda-tile", condition=(flagtree_backend == "tileir"), required=True)
 

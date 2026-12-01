@@ -61,9 +61,16 @@ def _as_positive_int(value: Any, label: str) -> int:
 
 
 def _parse_src_arg(builder, src, index=0):
+    src = tl._unwrap_if_constexpr(src)
+    if isinstance(src, tl.tuple):
+        if len(src) != 2:
+            raise ValueError("a runtime device context requires a memory handle and a communicator handle")
+        handle = src[index]
+        if not isinstance(handle, tl.tensor) or handle.shape or handle.dtype not in (tl.int64, tl.uint64):
+            raise TypeError("a runtime device context requires scalar 64-bit integer handles")
+        return handle.handle
     try:
         from triton.runtime import DistributedRtContext
-        src = tl._unwrap_if_constexpr(src)
         if isinstance(src, DistributedRtContext):
             return builder.get_int64(src[index])
         elif src:

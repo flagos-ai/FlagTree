@@ -29,12 +29,19 @@ _allocator_wrapper = None
 _mem_pool = None
 _flagcx_allocator_failed_to_compile = False
 _init_communicator_ = False
+_runtime = None
+FLAGCX_LIB_PATH = ""
+FLAGCX_INCLUDE_PATH = ""
 
 try:
     _backend = importlib.import_module(f"triton.backends.{FLAGTREE_BACKEND or 'nvidia'}.distributed")
     flagcx_rt_conf = _backend.flagcx_rt_conf
-    backend_adapter = _backend.backend_adapter
-    device_type = backend_adapter.device_type
+    _runtime = getattr(flagcx_rt_conf, "communication_runtime", None)
+    if _runtime is not None:
+        device_type = _runtime.name
+    else:
+        backend_adapter = _backend.backend_adapter
+        device_type = backend_adapter.device_type
     enabled = flagcx_rt_conf.is_available
 except Exception:
     enabled = False
@@ -49,10 +56,21 @@ if enabled:
     import tempfile
     import torch
     import torch.distributed as dist
-    from torch.utils.cpp_extension import load_inline
 
     FLAGCX_LIB_PATH = str(flagcx_rt_conf.shared_lib_path.parent)
     FLAGCX_INCLUDE_PATH = str(flagcx_rt_conf.include_path)
+
+    def _default_torch_dist_backend():
+        """ProcessGroup backend for the bootstrap (unique-id broadcast only)."""
+        if _runtime is not None:
+            return _runtime.dist_backend()
+        return backend_adapter.distributed_backend_name
+
+    def _set_device(local_rank):
+        if _runtime is not None:
+            return _runtime.set_device(local_rank)
+        backend_adapter.device_module.set_device(local_rank)
+        return local_rank
 
     def _libflagcx_path():
         return flagcx_rt_conf.shared_lib_path
@@ -99,11 +117,13 @@ if enabled:
 
 
 def compile_flagcx_allocator():
+    # pylint: disable=possibly-used-before-assignment
     global _allocator, _allocator_wrapper, _flagcx_allocator_failed_to_compile
 
     try:
         out_dir = tempfile.gettempdir()
-        lib_name = "flagcx_allocator"
+        # The GCU shim calls a different FlagCX allocation API and links TOPS.
+        lib_name = f"flagcx_allocator_{_runtime.name}" if _runtime is not None else "flagcx_allocator"
         lib_path = os.path.join(out_dir, f"{lib_name}.so")
 
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -113,23 +133,28 @@ def compile_flagcx_allocator():
                 flush=True,
             )
 
-            with backend_adapter.compile_allocator_guard():
-                load_inline(
-                    name=lib_name,
-                    cpp_sources=flagcx_allocator_source,
-                    # This shim only calls the host FlagCX API. No device
-                    # sources or CUDA/HIP runtime headers are needed.
-                    with_cuda=False,
-                    extra_ldflags=[
-                        f"-L{FLAGCX_LIB_PATH}",
-                        "-lflagcx",
-                        f"-Wl,-rpath,{FLAGCX_LIB_PATH}",
-                    ],
-                    verbose=True,
-                    is_python_module=False,
-                    build_directory=out_dir,
-                    extra_include_paths=[FLAGCX_INCLUDE_PATH],
-                )
+            if _runtime is not None:
+                _runtime.compile_allocator(lib_path, FLAGCX_INCLUDE_PATH, FLAGCX_LIB_PATH)
+            else:
+                from torch.utils.cpp_extension import load_inline
+
+                with backend_adapter.compile_allocator_guard():
+                    load_inline(
+                        name=lib_name,
+                        cpp_sources=flagcx_allocator_source,
+                        # This shim only calls the host FlagCX API. No device
+                        # sources or CUDA/HIP runtime headers are needed.
+                        with_cuda=False,
+                        extra_ldflags=[
+                            f"-L{FLAGCX_LIB_PATH}",
+                            "-lflagcx",
+                            f"-Wl,-rpath,{FLAGCX_LIB_PATH}",
+                        ],
+                        verbose=True,
+                        is_python_module=False,
+                        build_directory=out_dir,
+                        extra_include_paths=[FLAGCX_INCLUDE_PATH],
+                    )
         else:
             print(
                 f"[INFO] Using cached FlagCX allocator: {lib_path}",
@@ -142,11 +167,8 @@ def compile_flagcx_allocator():
         if not os.path.isfile(lib_path):
             raise FileNotFoundError(f"FlagCX allocator library not found after compilation: {lib_path}")
 
-        _allocator_wrapper = backend_adapter.allocator_class(
-            lib_path,
-            "flagcx_alloc_plug",
-            "flagcx_free_plug",
-        )
+        pluggable_allocator = _runtime.pluggable_allocator if _runtime is not None else backend_adapter.allocator_class
+        _allocator_wrapper = pluggable_allocator(lib_path, "flagcx_alloc_plug", "flagcx_free_plug")
 
         _allocator = _allocator_wrapper.allocator()
 
@@ -165,8 +187,32 @@ def get_mem_pool():
     if enabled and _mem_pool is None and not _flagcx_allocator_failed_to_compile:
         compile_flagcx_allocator()
         if _allocator is not None:
-            _mem_pool = backend_adapter.device_module.MemPool(_allocator)
+            if _runtime is not None:
+                _mem_pool = _runtime.make_mem_pool(_allocator)
+            else:
+                _mem_pool = backend_adapter.device_module.MemPool(_allocator)
     return _mem_pool
+
+
+def allocate_dist_tensor(shape, *, dtype, device):
+    """Allocate a tensor at the base of a CUDA allocation for FlagCX IPC."""
+    if not enabled:
+        raise RuntimeError("FlagCX/TLE is unavailable")
+    shape = (shape, ) if isinstance(shape, int) else tuple(shape)
+    if not shape or any(size <= 0 for size in shape):
+        raise ValueError(f"symmetric tensor shape must be positive, got {shape}")
+
+    import torch
+
+    init_communicator()
+    # CUDA IPC maps the allocation base. An exclusive pool keeps the tensor
+    # at offset zero, even when the default allocator has partially used blocks.
+    with torch.cuda.device(device):
+        pool = torch.cuda.MemPool()
+        with torch.cuda.use_mem_pool(pool):
+            tensor = torch.empty(shape, dtype=dtype, device=device)
+    tensor._tle_window_pool = pool
+    return tensor
 
 
 def cleanup_communicator():
@@ -174,7 +220,8 @@ def cleanup_communicator():
     if not enabled or not _init_communicator_:
         return
 
-    backend_adapter.device_module.synchronize()
+    device_module = _runtime.device_module() if _runtime is not None else backend_adapter.device_module
+    device_module.synchronize()
     dist.barrier()
     for win, dev_mem, buf_tensor in _dist_resources:
         flagcx.flagcxDevMemFreeDevicePtr(dev_mem)
@@ -201,15 +248,16 @@ def init_communicator():
     global comm, rank, _init_communicator_
     if not enabled or _init_communicator_:
         return
-    dist.init_process_group(backend=backend_adapter.distributed_backend_name)
+    dist.init_process_group(backend=_default_torch_dist_backend())
     rank = dist.get_rank()
     world_size = dist.get_world_size()
     local_rank = int(os.environ.get("LOCAL_RANK", rank))
-    backend_adapter.device_module.set_device(local_rank)
+    device_index = _set_device(local_rank)
 
-    print(f"[Rank {rank}] Starting (world_size={world_size})")
+    print(f"[Rank {rank}] Starting (world_size={world_size}, device={device_index})")
 
-    # Create unique ID on rank 0 and broadcast
+    # Create unique ID on rank 0 and broadcast. GCU keeps this on the host:
+    # the composite cpu:gloo backend carries the 256-byte payload.
     if rank == 0:
         unique_id = flagcx.flagcxGetUniqueId()
         id_bytes = bytes(unique_id.internal)
@@ -217,7 +265,10 @@ def init_communicator():
         id_bytes = b"\x00" * 256
 
     # Broadcast unique_id bytes via torch distributed
-    id_tensor = torch.frombuffer(bytearray(id_bytes), dtype=torch.uint8).to(device=f"{device_type}:{local_rank}")
+    if _runtime is not None:
+        id_tensor = _runtime.prepare_uid_tensor(id_bytes)
+    else:
+        id_tensor = torch.frombuffer(bytearray(id_bytes), dtype=torch.uint8).to(device=f"{device_type}:{device_index}")
     dist.broadcast(id_tensor, src=0)
     id_bytes = id_tensor.cpu().numpy().tobytes()
 
