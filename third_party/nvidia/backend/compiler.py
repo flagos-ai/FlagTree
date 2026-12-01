@@ -135,6 +135,7 @@ class CUDAOptions:
     sanitize_overflow: bool = True
     arch: str = None
     instrumentation_mode: str = ""
+    flagcx_load: bool = False
     # flagtree pipeline enhance: per-kernel switches of the pipelining fixes
     # (all subject to FLAGTREE_PIPELINE_ENHANCE); they can be set from a
     # triton.Config like num_stages.
@@ -213,6 +214,10 @@ class CUDABackend(BaseBackend):
         super().__init__(target)
         self.binary_ext = "cubin"
 
+    def set_env_option_defaults(self, options: dict) -> None:
+        if options.get("flagcx_load") is None:
+            options["flagcx_load"] = knobs.nvidia.flagcx_load
+
     def parse_options(self, opts) -> Any:
         # Enable debug mode for ConSan, so device-side assertions are not optimized out
         if "instrumentation_mode" in opts and opts["instrumentation_mode"] == "consan":
@@ -220,6 +225,7 @@ class CUDABackend(BaseBackend):
 
         args = {'arch': knobs.runtime.override_arch or f"sm{self.target.arch}"}
         args.update({k: opts[k] for k in CUDAOptions.__dataclass_fields__.keys() if k in opts if opts[k] is not None})
+        self.set_env_option_defaults(args)
         capability = int(self._parse_arch(args["arch"]))
 
         # begin flagtree tle

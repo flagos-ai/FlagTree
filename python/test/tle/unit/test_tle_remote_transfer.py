@@ -1,5 +1,6 @@
 import os
 import re
+from types import SimpleNamespace
 
 import pytest
 import triton
@@ -10,13 +11,14 @@ from triton.backends import backends
 from triton.backends.compiler import GPUTarget
 from triton.compiler.compiler import ASTSource, make_backend
 from triton.compiler.errors import CompilationError
-from triton.runtime import DistributedRtContext
+from triton.runtime import DistributedRtContext, driver
 
 pytestmark = pytest.mark.skipif("nvidia" not in backends, reason="requires the NVIDIA compiler")
 
 
 @pytest.fixture(params=(80, 90, 100), ids=lambda arch: f"sm{arch}")
-def target(request):
+def target(request, monkeypatch):
+    monkeypatch.delenv("FLAGCX_LOAD", raising=False)
     return GPUTarget("cuda", request.param, 32)
 
 
@@ -71,16 +73,19 @@ def _compile(kernel, signature, *, target, emit_llir=False, **constants):
     return asm, metadata
 
 
-@pytest.mark.parametrize("space,mode,context_id,order,order_value", [
-    ("device", "transfer", None, None, 0),
-    ("device", "transfer", 2, tle.MemoryOrder.RELEASE, 2),
-    ("node", None, 3, "acquire", 1),
-    ("node", "transfer", 1, "acq_rel", 3),
+@pytest.mark.parametrize("space,mode,flagcx_load,context_id,order,order_value", [
+    ("device", "transfer", None, None, None, 0),
+    ("device", "transfer", "OFF", 2, tle.MemoryOrder.RELEASE, 2),
+    ("device", None, "ON", None, None, 0),
+    ("node", None, "ON", 3, "acquire", 1),
+    ("node", "transfer", None, 1, "acq_rel", 3),
 ])
 @pytest.mark.parametrize("is_put", [True, False], ids=["put", "get"])
-def test_transfer_fusion(target, space, mode, context_id, order, order_value, is_put, monkeypatch):
+def test_transfer_fusion(target, space, mode, flagcx_load, context_id, order, order_value, is_put, monkeypatch):
     from triton.backends.nvidia.distributed import flagcx_rt_conf
 
+    if flagcx_load is not None:
+        monkeypatch.setenv("FLAGCX_LOAD", flagcx_load)
     # Inspect the call before the FlagCX bitcode can be linked and inlined.
     monkeypatch.setattr(flagcx_rt_conf, "is_available", False)
     asm, metadata = _compile(
@@ -101,13 +106,40 @@ def test_transfer_fusion(target, space, mode, context_id, order, order_value, is
     assert re.search(rf"\bcall void @flagcxDev{direction.title()}\([^\n]*, i32 {order_value}\)", asm["llir"])
 
 
-def test_default_device_mode_keeps_pointer_access(target):
+@pytest.mark.parametrize("flagcx_load", [None, "OFF"])
+def test_default_device_mode_keeps_pointer_access(target, flagcx_load, monkeypatch):
+    if flagcx_load is not None:
+        monkeypatch.setenv("FLAGCX_LOAD", flagcx_load)
     asm, metadata = _compile(_remote_access, {"buffer": "*fp32"}, target=target, SPACE="device", MODE=None, OFFSET=2)
     ttgir = asm["ttgir"]
     assert 'space = "device"' in ttgir
     assert "tt.load" in ttgir
     assert "tt.store" in ttgir
     assert not metadata.get("tle_node_buffer_bindings")
+
+
+def test_flagcx_load_separates_jit_cache_entries(target, monkeypatch):
+    monkeypatch.setattr(
+        driver, "_active",
+        SimpleNamespace(get_current_device=lambda: 0, get_current_stream=lambda _: None,
+                        get_current_target=lambda: target))
+
+    def compile_stub(src, *, target, options):
+        return SimpleNamespace(metadata=SimpleNamespace(flagcx_load=options["flagcx_load"]))
+
+    monkeypatch.setattr(triton.compiler, "compile", compile_stub)
+
+    @triton.jit
+    def kernel():
+        pass
+
+    direct = kernel.warmup(grid=(1, ))
+    assert direct.metadata.flagcx_load is False
+    monkeypatch.setenv("FLAGCX_LOAD", "ON")
+    transfer = kernel.warmup(grid=(1, ))
+    assert transfer.metadata.flagcx_load is True
+    monkeypatch.setenv("FLAGCX_LOAD", "OFF")
+    assert kernel.warmup(grid=(1, )) is direct
 
 
 @pytest.mark.parametrize("space,mode,offset,order,error", [

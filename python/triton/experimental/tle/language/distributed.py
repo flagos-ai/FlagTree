@@ -1722,12 +1722,13 @@ def remote(
     dimensions are inferred from that mesh and this mode requires `num_ctas=1`
     (one program maps to one block).
 
-    Transfer mode is selected by `space="node"` or by `mode="transfer"` with
-    `space="device"`. In this mode, `tensor` must be the registered-memory
-    `DistributedRtContext` created by `create_dist_tensor`. A load from the
-    local buffer followed by a store through the returned pointer performs a
-    put; the reverse performs a get. The local buffer root must be the entry
-    pointer for that buffer.
+    Transfer mode is selected by `space="node"`. For `space="device"`, use
+    `mode="transfer"` or set `FLAGCX_LOAD=ON` on the NVIDIA backend.
+    In transfer mode, `tensor` must be the registered-memory
+    `DistributedRtContext` created by `create_dist_tensor`. A load from the local
+    buffer followed by a store through the returned pointer performs a put.
+    Loading through the returned pointer and storing to the local buffer performs
+    a get. The local buffer root must be the entry pointer for that buffer.
 
     Scalar copies transfer one element and default source/destination offsets
     to zero. Tensor copies require the same contiguous range
@@ -1752,9 +1753,9 @@ def remote(
     a put, and `"acquire"` and `"acq_rel"` fence after a get. The network path
     uses FlagCX's transport ordering.
 
-    Use pointer arithmetic for offsets in transfer mode. For `space="device"`
-    with the default mode, `offset` is the remote-memory element offset and may
-    be a Python `int` or scalar integer `tl.tensor`.
+    Use pointer arithmetic for offsets in transfer mode. For direct device
+    pointer access, `offset` is the required remote-memory element offset and
+    may be a Python `int` or scalar integer `tl.tensor`.
     """
     space = tl._unwrap_if_constexpr(space)
     if not isinstance(space, str):
@@ -1771,7 +1772,8 @@ def remote(
     scope = tl._unwrap_if_constexpr(scope)
     offset = tl._unwrap_if_constexpr(offset)
     order = tl._unwrap_if_constexpr(order)
-    if space == "node" or mode == "transfer":
+    if (space == "node" or mode == "transfer"
+            or (space == "device" and getattr(_semantic.builder.options, "flagcx_load", False))):
         if offset is not None:
             raise TypeError(f'tle.remote(..., space="{space}") in transfer mode does not accept offset; '
                             'add element offsets to the returned pointer')
