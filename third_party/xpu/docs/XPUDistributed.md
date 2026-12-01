@@ -63,13 +63,20 @@ For an XPU build without FlagCX, set `USE_FLAGCX=OFF`.
 
 ## Run on two local devices
 
+Run these commands from the FlagTree repository root.
+
 ```bash
-bash third_party/xpu/test/run_tle_distributed.sh
+bash third_party/xpu/test/test_tle_get_local_pe.sh
+bash third_party/xpu/test/test_tle_d2d_barrier.sh
+bash third_party/xpu/test/test_tle_d2d_put.sh
+bash third_party/xpu/test/test_tle_signal.sh
+bash third_party/xpu/test/test_tle_signal_wait.sh
 ```
 
-Use the same Python environment as the install. The runner configures the SDK
-library paths and launches the rank, barrier, remote store, signal, and
-signal-wait tests. `tle.get_mem_pool()` initializes communication first. Local
-rank 0 builds `flagcx_xpu/flagcx_allocator.so` in the temporary directory on a
-cache miss. After synchronization, each rank loads the library. Add `debug` to stream FlagCX
-diagnostics. Each test also writes a log in the directory printed by the runner.
+Use the same Python environment as the install. Each script defaults to
+`/usr/local/xpu` and `/usr/local/xccl`, configures the SDK library paths, and
+launches two local ranks. Set `FLAGCX_XPU_DEVICE_HOME` and `FLAGCX_XPU_CCL_HOME`
+to use other SDK directories. Pass `debug` to a script to stream FlagCX diagnostics.
+
+Signal and signal-wait check the generated IR. To include IR text in the XPU
+build, set `TRITON_APPEND_CMAKE_ARGS=-DTRITON_XPU_CONCEAL_IR=OFF` at install time.

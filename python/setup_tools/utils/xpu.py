@@ -594,7 +594,7 @@ def _sweep_stale_llvm19_staging(flagtree_dir):
     """Drop the staged LLVM 19 trees before re-staging them.
 
     Every LLVM 19 tool in this staging must come from the same package (see the
-    `xtdk-llvm19` entry in `register_cache`): `llc19` produces the kernel
+    versioned LLVM 19 entry in `register_cache`): `llc19` produces the kernel
     object, `clang` produces the CRT object, and the two are linked together by
     `ld.lld`.  LLVM 19 and LLVM 22 stamp different ELF section *types* on
     `.XPU.attributes` (0x70000003 vs 0x7000000b); mixing them makes the linker
@@ -1126,7 +1126,7 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
     #                                 third_party/xpu/backend/xpu3/bin).
     #   <root>/xpu/llvm-pub22         Public LLVM 22 frontend, referenced by
     #                                 LLVM_SYSPATH; not copied into the tree.
-    #   <root>/xpu/xtdk-llvm19        XTDK LLVM 19 device toolchain; its tools
+    #   <root>/xpu/xtdk-llvm19_<date> XTDK LLVM 19 device toolchain; its tools
     #                                 (llc/clang/ld.lld/...) are copied to
     #                                 third_party/xpu/backend/llvm19/bin, and
     #                                 the shared runtime libraries go to
@@ -1236,8 +1236,10 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
         # '-' for multipart uploads and is not the file's md5.
         md5_digest="5cd84a56", version="v0.3.6.9.0",
         post_hook=lambda path: install_python_impl(path, cache.flagtree_dir))
+    llvm19_release = "20261013"
+    llvm19_cache_name = f"xtdk-llvm19_{llvm19_release}"
     cache.store(
-        file="xtdk-llvm19",
+        file=llvm19_cache_name,
         condition=is_xpu,
         # The per-arch elfconv toolchain, and it must be LLVM 19 -- not the
         # LLVM 22 frontend `llvm_trust` stages.  `make_elf` lowers the kernel
@@ -1245,14 +1247,13 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
         # object carries LLVM 19's `.XPU.attributes` section type
         # (0x70000003); the CRT object is compiled by `$CLANG_PATH/clang` and
         # must agree, or the link dies with `section type mismatch`.  This pin
-        # is the *desensitized* build (version.txt `Date: 20260916` / commit
-        # cdc64fae); the internal tree stays on 20260827 until the change is
-        # carried back.  `trust/latest/` may be re-uploaded in place -- the
-        # digest pin turns that into a loud failure instead of a silent stage
-        # (a dated fixed path is requested from the provider).
-        url="https://klx-sdk-release-public.su.bcebos.com/xtdk_llvm19/trust/latest/xtdk-llvm19-ubuntu2004_x86_64.tar.gz",
-        md5_digest="d1eb1e77",
-        version="20260916",
+        # is the archive used by main (version.txt Date: 20261012, commit
+        # bdb544df). The dated URL and cache name keep it separate from old
+        # trust/latest downloads that may be missing device tools.
+        url=(f"https://klx-sdk-release-public.su.bcebos.com/xtdk_llvm19/trust/{llvm19_release}/"
+             "xtdk-llvm19-ubuntu2004_x86_64.tar.gz"),
+        md5_digest="87e03d05",
+        version=llvm19_release,
     )
     cache.store(
         file="xtdk-llvm19-printf",
@@ -1265,7 +1266,7 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
         url="https://klx-sdk-release-public.su.bcebos.com/v1/triton/XTDK/20260403/xtdk-llvm19-ubuntu2004_x86_64.tar.gz",
         version="20260403",
     )
-    _llvm19_pkg = f"{cache.dir_path}/{flagtree_backend}/xtdk-llvm19"
+    _llvm19_pkg = cache.dir_path / flagtree_backend / llvm19_cache_name
     _printf_pkg = f"{cache.dir_path}/{flagtree_backend}/xtdk-llvm19-printf"
     if is_xpu:
         _sweep_stale_llvm19_staging(cache.flagtree_dir)
@@ -1316,7 +1317,7 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
         # kernel (not just tle.raw/dsa ones). Ship the file so the fallback is never taken.
         files=("clang", "xpu-xxd", "xpu3-elfconv", "xpu-kernel.t", "ld.lld", "llvm-readelf", "llvm-objdump",
                "llvm-objcopy", "xpu3-crt.xpu"), condition=is_xpu,
-        copy_src_path=f"{cache.dir_path}/{flagtree_backend}/xtdk-llvm19/bin",
+        copy_src_path=f"{_llvm19_pkg}/bin",
         copy_dst_path="third_party/xpu/backend/xpu3/bin")
     if is_xpu:
         link_elfconv_triton(cache.flagtree_dir)
@@ -1338,7 +1339,7 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
         # installed (non-checkout) triton fails with
         # `fatal error: 'xpu/kernel/xtdk.h' file not found`.
         files=("include", ), condition=is_xpu,
-        copy_src_path=f"{cache.dir_path}/{flagtree_backend}/xtdk-llvm19/lib/clang/19",
+        copy_src_path=f"{_llvm19_pkg}/lib/clang/19",
         copy_dst_path="third_party/xpu/backend/xpu3/lib/clang/19")
     cache.store(files=("include", "so"), condition=is_xpu, copy_src_path=f"{cache.dir_path}/xpu/xre-Linux-x86_64",
                 copy_dst_path="third_party/xpu/backend/xpu3")
