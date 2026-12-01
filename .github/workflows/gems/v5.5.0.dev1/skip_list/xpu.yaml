@@ -1,3 +1,4 @@
+# Generated on runner: xpu3.6
 # Skip operators that cause GPU state corruption
 skip_operators:
   - alias_copy
