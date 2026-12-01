@@ -188,3 +188,92 @@ tt.func @reorder_barrier_orders_own_iteration(%a: !tt.ptr<f32>, %c: !tt.ptr<f32>
   } {tt.loop_unroll_factor = 2 : i32, tt.reorder = true}
   tt.return
 }
+
+// -----
+
+// A volatile load is never moved.
+// CHECK-LABEL: @reorder_keeps_volatile_load
+// CHECK: tt.load {{.*}} {isVolatile = true}
+// CHECK-NEXT: arith.addf
+// CHECK: tt.store
+// CHECK: tt.load {{.*}} {isVolatile = true}
+// CHECK-NEXT: arith.addf
+// CHECK: tt.store
+// CHECK: tt.load {{.*}} {isVolatile = true}
+// CHECK-NEXT: arith.addf
+// CHECK: tt.store
+tt.func @reorder_keeps_volatile_load(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c3 = arith.constant 3 : i32
+  %cst = arith.constant 1.000000e+00 : f32
+  scf.for %i = %c0 to %c3 step %c1 : i32 {
+    %p = tt.addptr %src, %i : !tt.ptr<f32>, i32
+    %v = tt.load %p {isVolatile = true} : !tt.ptr<f32>
+    %w = arith.addf %v, %cst : f32
+    %q = tt.addptr %dst, %i : !tt.ptr<f32>, i32
+    tt.store %q, %w : !tt.ptr<f32>
+  } {tt.loop_unroll_factor = 3 : i32, tt.reorder = true}
+  tt.return
+}
+
+// -----
+
+// A store nested in an scf.if is a write of its iteration: the load that follows
+// it stays after it.
+// CHECK-LABEL: @reorder_keeps_load_after_nested_store
+// CHECK: scf.if
+// CHECK: tt.store
+// CHECK: tt.load
+// CHECK: tt.store
+// CHECK: scf.if
+// CHECK: tt.store
+// CHECK: tt.load
+// CHECK: tt.store
+tt.func @reorder_keeps_load_after_nested_store(%buf: !tt.ptr<f32>, %out: !tt.ptr<f32>, %x: f32, %c: i1) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c2 = arith.constant 2 : i32
+  scf.for %i = %c0 to %c2 step %c1 : i32 {
+    %p = tt.addptr %buf, %i : !tt.ptr<f32>, i32
+    scf.if %c {
+      tt.store %p, %x : !tt.ptr<f32>
+    }
+    %v = tt.load %p : !tt.ptr<f32>
+    %o = tt.addptr %out, %i : !tt.ptr<f32>, i32
+    tt.store %o, %v : !tt.ptr<f32>
+  } {tt.loop_unroll_factor = 2 : i32, tt.reorder = true}
+  tt.return
+}
+
+// -----
+
+// The address of the second load comes from a load that follows a store of its
+// iteration. That producer cannot move, so the dependent load stays with it.
+// CHECK-LABEL: @reorder_keeps_load_whose_producer_stays
+// CHECK: tt.store
+// CHECK: [[J0:%.*]] = tt.load
+// CHECK: tt.addptr %arg1, [[J0]]
+// CHECK: tt.load
+// CHECK: tt.store
+// CHECK: tt.store
+// CHECK: [[J1:%.*]] = tt.load
+// CHECK: tt.addptr %arg1, [[J1]]
+// CHECK: tt.load
+// CHECK: tt.store
+tt.func @reorder_keeps_load_whose_producer_stays(%idx: !tt.ptr<i32>, %src: !tt.ptr<f32>, %flag: !tt.ptr<i32>, %dst: !tt.ptr<f32>, %k: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c2 = arith.constant 2 : i32
+  scf.for %i = %c0 to %c2 step %c1 : i32 {
+    %f = tt.addptr %flag, %i : !tt.ptr<i32>, i32
+    tt.store %f, %k : !tt.ptr<i32>
+    %pi = tt.addptr %idx, %i : !tt.ptr<i32>, i32
+    %j = tt.load %pi : !tt.ptr<i32>
+    %ps = tt.addptr %src, %j : !tt.ptr<f32>, i32
+    %v = tt.load %ps : !tt.ptr<f32>
+    %q = tt.addptr %dst, %i : !tt.ptr<f32>, i32
+    tt.store %q, %v : !tt.ptr<f32>
+  } {tt.loop_unroll_factor = 2 : i32, tt.reorder = true}
+  tt.return
+}
