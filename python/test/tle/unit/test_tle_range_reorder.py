@@ -11,11 +11,15 @@ import triton.experimental.tle.language as tle_lang
 import triton.language as tl
 from triton import knobs
 from triton._C.libtriton import ir
+from triton.backends import backends
 from triton.backends.compiler import GPUTarget
 from triton.compiler import code_generator
 from triton.compiler.compiler import ASTSource, make_backend
 
-_TARGET = GPUTarget("cuda", 90, 32)
+_TARGETS = [
+    target for target in (GPUTarget("cuda", 90, 32), GPUTarget("hip", "gfx1100", 32)) if any(
+        backend.compiler.supports_target(target) for backend in backends.values())
+]
 
 
 @pytest.mark.parametrize("reorder", [False, True, 1, 2, 8])
@@ -68,14 +72,19 @@ def test_capability_query_errors_are_not_hidden(monkeypatch):
         _reorder_module(monkeypatch, SimpleNamespace(tle=SimpleNamespace(is_reorder_loop_loads_enabled=query)))
 
 
-def _ttir(kernel, signature, constexprs=None):
-    backend = make_backend(_TARGET)
+@pytest.fixture(params=_TARGETS, ids=lambda target: target.backend)
+def target(request):
+    return request.param
+
+
+def _ttir(kernel, signature, constexprs, target):
+    backend = make_backend(target)
     options = backend.parse_options({"num_warps": 4})
     context = ir.context()
     ir.load_dialects(context)
     backend.load_dialects(context)
-    source = ASTSource(kernel, signature, constexprs=constexprs or {}, attrs={})
-    module = source.make_ir(_TARGET, options, backend.get_codegen_implementation(options), backend.get_module_map(),
+    source = ASTSource(kernel, signature, constexprs=constexprs, attrs={})
+    module = source.make_ir(target, options, backend.get_codegen_implementation(options), backend.get_module_map(),
                             context)
     return module.str_nodebug()
 
@@ -100,8 +109,8 @@ def _loop_line(ttir):
 _SIGNATURE = {"src": "*fp32", "dst": "*fp32", "REORDER": "constexpr", "UNROLL": "constexpr"}
 
 
-def _emit(reorder, unroll=4):
-    return _loop_line(_ttir(_copy_loop, _SIGNATURE, {"REORDER": reorder, "UNROLL": unroll}))
+def _emit(target, reorder, unroll=4):
+    return _loop_line(_ttir(_copy_loop, _SIGNATURE, {"REORDER": reorder, "UNROLL": unroll}, target))
 
 
 @pytest.fixture
@@ -113,30 +122,31 @@ def hint_enabled(monkeypatch):
 
 
 @pytest.mark.skipif(not hasattr(ir.builder, "ensure_ttg_layout_attrs"), reason="requires __TLE__ build")
+@pytest.mark.skip_if_tle_unsupported("range")
 class TestHintEmission:
 
-    def test_true_is_a_bool_attribute(self, hint_enabled):
-        assert "tt.reorder = true" in _emit(True)
+    def test_true_is_a_bool_attribute(self, hint_enabled, target):
+        assert "tt.reorder = true" in _emit(target, True)
 
     @pytest.mark.parametrize("distance", [1, 3])
-    def test_int_is_an_i32_attribute(self, hint_enabled, distance):
-        assert f"tt.reorder = {distance} : i32" in _emit(distance)
+    def test_int_is_an_i32_attribute(self, hint_enabled, target, distance):
+        assert f"tt.reorder = {distance} : i32" in _emit(target, distance)
 
-    def test_false_emits_nothing(self, hint_enabled):
-        assert "tt.reorder" not in _emit(False)
+    def test_false_emits_nothing(self, hint_enabled, target):
+        assert "tt.reorder" not in _emit(target, False)
 
-    def test_no_unroll_factor_emits_nothing(self, hint_enabled):
+    def test_no_unroll_factor_emits_nothing(self, hint_enabled, target):
         ttir = _ttir(_copy_loop_without_unroll, {"src": "*fp32", "dst": "*fp32", "REORDER": "constexpr"},
-                     {"REORDER": True})
+                     {"REORDER": True}, target)
         assert "tt.reorder" not in ttir
 
-    def test_build_without_the_step_emits_nothing(self, hint_enabled, monkeypatch):
+    def test_build_without_the_step_emits_nothing(self, hint_enabled, target, monkeypatch):
         monkeypatch.setattr(code_generator, "REORDER_LOOP_LOADS_ENABLED", False)
-        assert "tt.reorder" not in _emit(True)
+        assert "tt.reorder" not in _emit(target, True)
 
-    def test_runtime_knob_off_emits_nothing(self, hint_enabled):
+    def test_runtime_knob_off_emits_nothing(self, hint_enabled, target):
         knobs.language.reorder_loop_loads = False
-        assert "tt.reorder" not in _emit(True)
+        assert "tt.reorder" not in _emit(target, True)
 
 
 def test_is_range_reorder_supported_follows_build_and_knob(monkeypatch):

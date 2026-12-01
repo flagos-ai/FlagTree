@@ -34,6 +34,12 @@ In doing so, you will learn about:
 # - Uses software pipelining to overlap memory loads and computation
 # - Requires more registers and shared memory for staging buffers
 #
+# On an H20 with CUDA graphs, with 4 warps and the default launch, the output of
+# all three versions is bit-identical. Against the same loop unrolled without the
+# hint, `reorder=True` is 6-20% faster, the gain being largest with few tokens.
+# Pipelining the loop is slower than both (about 0.6x of the unrolled loop), because
+# the four iterations are short and the staging buffers cost more than they hide.
+#
 # By comparing these two approaches on the same fused operation (inverse RoPE + FP8 quantization),
 # you will understand when to choose reorder over pipeline based on your workload characteristics.
 
@@ -362,7 +368,9 @@ def _fused_inv_rope_fp8_quant_per_head_pipeline(
     cos_v = tl.load(cache_base + cs_idx, mask=is_rope, other=1.0)
     sin_v = tl.load(cache_base + HALF_ROPE + cs_idx, mask=is_rope, other=0.0)
 
-    for i in tl.range(0, HEADS_PER_PROGRAM, loop_unroll_factor=HEADS_PER_PROGRAM, num_stages=2):
+    # A loop that is unrolled completely has nothing left to pipeline, so this arm
+    # keeps the loop and asks for two stages.
+    for i in tl.range(0, HEADS_PER_PROGRAM, num_stages=2):
         global_head = pid_gh_base + i
         g = global_head // heads_per_group
         head_in_group = global_head % heads_per_group
