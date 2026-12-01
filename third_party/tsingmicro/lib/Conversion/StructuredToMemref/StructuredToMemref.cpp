@@ -1211,8 +1211,8 @@ private:
     SmallVector<OpFoldResult> offsets(rank, b.getIndexAttr(0));
     SmallVector<OpFoldResult> strides(rank, b.getIndexAttr(1));
 
-    auto dstType = tensor::ExtractSliceOp::inferResultType(sourceType, offsets, dims,
-                                                        strides);
+    auto dstType = tensor::ExtractSliceOp::inferResultType(sourceType, offsets,
+                                                           dims, strides);
 
     return tensor::ExtractSliceOp::create(b, loc, dstType, source, offsets,
                                           dims, strides);
@@ -1225,8 +1225,8 @@ private:
     auto sourceType = cast<RankedTensorType>(source.getType());
     SmallVector<OpFoldResult> strides(rank, b.getIndexAttr(1));
 
-    auto dstType = tensor::ExtractSliceOp::inferResultType(sourceType, offsets, dims,
-                                                        strides);
+    auto dstType = tensor::ExtractSliceOp::inferResultType(sourceType, offsets,
+                                                           dims, strides);
 
     return tensor::ExtractSliceOp::create(b, loc, dstType, source, offsets,
                                           dims, strides);
@@ -1476,8 +1476,8 @@ private:
     SmallVector<OpFoldResult> offsets(rank, b.getIndexAttr(0));
     SmallVector<OpFoldResult> strides(rank, b.getIndexAttr(1));
 
-    auto dstType = tensor::ExtractSliceOp::inferResultType(sourceType, offsets, dims,
-                                                        strides);
+    auto dstType = tensor::ExtractSliceOp::inferResultType(sourceType, offsets,
+                                                           dims, strides);
 
     return tensor::ExtractSliceOp::create(b, loc, dstType, source, offsets,
                                           dims, strides);
@@ -1490,8 +1490,8 @@ private:
     auto sourceType = cast<RankedTensorType>(source.getType());
     SmallVector<OpFoldResult> strides(rank, b.getIndexAttr(1));
 
-    auto dstType = tensor::ExtractSliceOp::inferResultType(sourceType, offsets, dims,
-                                                        strides);
+    auto dstType = tensor::ExtractSliceOp::inferResultType(sourceType, offsets,
+                                                           dims, strides);
 
     return tensor::ExtractSliceOp::create(b, loc, dstType, source, offsets,
                                           dims, strides);
