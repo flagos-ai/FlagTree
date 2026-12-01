@@ -37,6 +37,10 @@ if enabled:
         flagcxUniqueId,  # noqa: F401
         FLAGCX_WIN_COLL_SYMMETRIC,
     )
+
+    # Backends may need a different window mode (PPU uses the asymmetric IPC
+    # window because its symmetric/VMM path cannot export signal buffers).
+    FLAGCX_WINDOW_FLAGS = getattr(flagcx_rt_conf, "window_flags", FLAGCX_WIN_COLL_SYMMETRIC)
     import os
     import tempfile
     import torch
@@ -112,7 +116,10 @@ def compile_flagcx_allocator():
             load_inline(
                 name=lib_name,
                 cpp_sources=flagcx_allocator_source,
-                with_cuda=True,
+                # Backends that can build the host-only shim without a CUDA
+                # toolchain set allocator_with_cuda=False (PPU does); the
+                # default preserves the previous behavior elsewhere.
+                with_cuda=getattr(flagcx_rt_conf, "allocator_with_cuda", True),
                 extra_ldflags=[
                     f"-L{FLAGCX_LIB_PATH}",
                     "-lflagcx",
@@ -194,7 +201,9 @@ def _cleanup_flagcx_allocator_wrapper():
 
 
 def cleanup_communicator():
-    global comm, rank, dev_mem, dev_comm, win
+    global comm, rank, dev_mem, dev_comm, win, _init_communicator_
+    if not _init_communicator_:
+        return
     dist.barrier()
     flagcx.flagcxDevMemFreeDevicePtr(dev_mem)
     flagcx.flagcxDevCommFreeDevicePtr(dev_comm)
@@ -205,13 +214,24 @@ def cleanup_communicator():
     flagcx.flagcxCommDestroy(comm)
 
     dist.destroy_process_group()
-    print(f"[Rank {rank}] Done")
+    done_rank = rank
+    comm = None
+    dev_mem = None
+    dev_comm = None
+    win = None
+    _init_communicator_ = False
+    print(f"[Rank {done_rank}] Done")
 
 
 def init_communicator():
     global comm, rank, _init_communicator_
     if enabled and _init_communicator_:
         return
+    # Backends may defer environment setup until the communicator is created
+    # (PPU does), keeping compile-only imports free of runtime side effects.
+    apply_env = getattr(flagcx_rt_conf, "apply_runtime_env", None)
+    if apply_env is not None:
+        apply_env()
     dist.init_process_group(backend="nccl")
     rank = dist.get_rank()
     world_size = dist.get_world_size()
@@ -246,9 +266,10 @@ def create_dist_tensor(buf_tensor):
     buf_ptr = buf_tensor.data_ptr()
     buf_size = buf_tensor.numel() * buf_tensor.element_size()
 
-    # Register buffer with symmetric window for LSA
-    win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=FLAGCX_WIN_COLL_SYMMETRIC)
-    print(f"[Rank {rank}] Window registered (symmetric)")
+    # Register buffer with the backend-selected window mode (symmetric by
+    # default; PPU uses the asymmetric IPC window).
+    win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=FLAGCX_WINDOW_FLAGS)
+    print(f"[Rank {rank}] Window registered (flags={FLAGCX_WINDOW_FLAGS})")
 
     # Create device communication resources.
     reqs = flagcxDevCommRequirements()
