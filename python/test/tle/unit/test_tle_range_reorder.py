@@ -5,6 +5,7 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
+import torch
 import triton
 import triton.experimental.tle as tle
 import triton.experimental.tle.language as tle_lang
@@ -158,3 +159,37 @@ def test_is_range_reorder_supported_follows_build_and_knob(monkeypatch):
                 monkeypatch.setattr(capability, "ENABLED", build)
                 knobs.language.reorder_loop_loads = knob
                 assert tle.is_range_reorder_supported() is (build and knob)
+
+
+# `reorder` is usually a constexpr argument of a kernel. Triton keys constexprs by value, and
+# True == 1 with the same hash, so without the bool-aware key a launch with reorder=1 and one
+# with reorder=True would share the first compiled binary although they are different schedules.
+@triton.jit
+def _copy_loop_binary(src, dst, REORDER: tl.constexpr):
+    for i in tle_lang.range(0, 16, 1, loop_unroll_factor=4, reorder=REORDER):
+        tl.store(dst + i, tl.load(src + i))
+
+
+def _binary_schedule(reorder):
+    x = torch.arange(16, dtype=torch.float32, device="cuda")
+    y = torch.empty_like(x)
+    kernel = _copy_loop_binary[(1, )](x, y, REORDER=reorder)
+    assert torch.equal(y, x)
+    return "".join("L" if "ld.global" in line else "S"
+                   for line in kernel.asm["ptx"].splitlines()
+                   if "ld.global" in line or "st.global" in line)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
+@pytest.mark.skipif(not hasattr(ir.builder, "ensure_ttg_layout_attrs"), reason="requires __TLE__ build")
+@pytest.mark.skip_if_tle_unsupported("range")
+@pytest.mark.parametrize("order", [(True, 1), (1, True)])
+def test_true_and_one_are_compiled_separately(order):
+    if not (code_generator.REORDER_LOOP_LOADS_ENABLED and knobs.language.reorder_loop_loads):
+        pytest.skip("the build or the environment turns the reorder-loop-loads hint off")
+    # A list, not a dict: True and 1 are the same dict key.
+    schedules = [(value, _binary_schedule(value)) for value in order]
+    for value, schedule in schedules:
+        # True issues all four loads first, k = 1 interleaves one iteration ahead.
+        expected = "LLLLSSSS" if value is True else "LLSLSLSS"
+        assert schedule.startswith(expected), (order, schedules)

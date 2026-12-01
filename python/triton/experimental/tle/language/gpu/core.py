@@ -125,10 +125,14 @@ class range(_tl_range):
     :param reorder: Only takes effect together with ``loop_unroll_factor``; instructs the
         FlagTree ``reorder-loop-loads`` optimization to issue the loads of later unrolled
         iterations ahead of the compute of earlier ones, so that more loads are in flight.
-        ``True`` moves the loads of every unrolled iteration to the front; an ``int`` k >= 1
-        keeps the loads at most k iterations ahead of the compute that consumes them, which
-        bounds the registers that hold the prefetched values (``reorder=1`` is usually the
-        right choice when the unrolled body is large or ``num_warps`` is small).
+        ``True`` moves the loads of every unrolled iteration to the front, which is the same
+        as ``k = loop_unroll_factor - 1``; an ``int`` k >= 1 keeps the loads at most k
+        iterations ahead of the compute that consumes them, which bounds the registers that
+        hold the prefetched values (``reorder=1`` is usually the right choice when the
+        unrolled body is large or ``num_warps`` is small).
+        When ``reorder`` is a ``tl.constexpr`` argument, ``True`` and ``1`` are compiled
+        separately although ``True == 1`` in Python: Triton's launch key keeps a bool apart
+        from an int.
         The hint asserts that the loads of one unrolled iteration do not alias the stores of
         another one. Loads that follow a write of their own iteration, volatile loads, and
         loads that depend on a side effect are never moved, and no load is moved across an

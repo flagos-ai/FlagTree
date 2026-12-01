@@ -2,16 +2,16 @@
 Fused Inverse RoPE + FP8 Quantization + Reorder
 ================================================
 
-In this tutorial, you will learn how to use **reorder** operations in Triton kernels
-and compare the reorder approach with the pipeline approach.
+In this tutorial, you will learn how to use the **reorder** hint of ``tle.range`` in Triton
+kernels, in both of its forms, and compare it with software pipelining.
 
 In doing so, you will learn about:
 
-* When to use reorder vs. pipeline for different workload patterns.
+* What ``reorder=True`` and ``reorder=k`` ask the compiler to do, and when to pick which.
 
-* Trade-offs between memory access patterns and computational efficiency.
+* How the prefetch distance trades latency hiding against registers.
 
-* Performance comparison between reorder and pipeline versions.
+* Performance comparison between the plain loop, both reorder forms and a pipelined loop.
 
 """
 
@@ -19,29 +19,45 @@ In doing so, you will learn about:
 # Motivations
 # -----------
 #
-# This tutorial focuses on **reordering the loads** of a loop as an alternative
-# to software pipelining.
+# A loop that is unrolled by its trip count issues load, compute, store for each
+# iteration in turn, so every load waits for the compute before it. ``tle.range``
+# takes a ``reorder`` hint that lets the compiler issue the loads of later iterations
+# ahead of the compute of earlier ones, so several loads are in flight at once without
+# a shared-memory staging buffer. It needs ``loop_unroll_factor``, because only the
+# unrolled copies can be reordered.
 #
-# **Reorder approach:**
-# - `tle.range(..., reorder=True)` asks the compiler to issue the loads of the
-#   unrolled iterations ahead of the compute, so several loads are in flight at
-#   once without a shared-memory staging buffer
-# - `reorder=k` bounds how far ahead the loads run, trading latency hiding for
-#   the registers that hold the prefetched values
-# - Simpler control flow than pipelining: the loop body stays as written
+# **The two forms** (``L`` is the loads of an iteration, ``C`` its compute and store,
+# for a loop unrolled by 4):
 #
-# **Pipeline approach:**
+# | form | issue order | iterations of loads alive |
+# |---|---|---|
+# | no hint | L0 C0 L1 C1 L2 C2 L3 C3 | 1 |
+# | ``reorder=1`` | L0 L1 C0 L2 C1 L3 C2 C3 | 2 |
+# | ``reorder=2`` | L0 L1 L2 C0 L3 C1 C2 C3 | 3 |
+# | ``reorder=True`` | L0 L1 L2 L3 C0 C1 C2 C3 | 4 |
+#
+# - ``reorder=True`` issues the loads of every unrolled iteration first. It is the same
+#   as ``reorder=k`` with ``k = loop_unroll_factor - 1``. It hides the most latency and
+#   holds the most prefetched values in registers.
+# - ``reorder=k`` (an ``int`` >= 1) keeps the loads at most ``k`` iterations ahead of the
+#   compute that consumes them. A small ``k`` bounds the registers; it is the form to use
+#   when ``True`` makes the kernel spill or drop its occupancy.
+# - Neither moves a load across a store, atomic or barrier of its own iteration, or a
+#   volatile load. The hint asserts that the loads of one iteration do not alias the
+#   stores of another.
+# - When ``reorder`` is a ``tl.constexpr`` argument, ``True`` and ``1`` are compiled
+#   separately, so a kernel can be launched with both.
+#
+# **Pipeline approach**, for comparison:
 # - Uses software pipelining to overlap memory loads and computation
 # - Requires more registers and shared memory for staging buffers
 #
-# On an H20 with CUDA graphs, with 4 warps and the default launch, the output of
-# all three versions is bit-identical. Against the same loop unrolled without the
-# hint, `reorder=True` is 6-20% faster, the gain being largest with few tokens.
-# Pipelining the loop is slower than both (about 0.6x of the unrolled loop), because
-# the four iterations are short and the staging buffers cost more than they hide.
-#
-# By comparing these two approaches on the same fused operation (inverse RoPE + FP8 quantization),
-# you will understand when to choose reorder over pipeline based on your workload characteristics.
+# The kernel below takes ``reorder`` as a constexpr, so one source runs the plain loop,
+# ``reorder=True`` and ``reorder=k``, and the unit test checks that the three give
+# bit-identical output. Which one is fastest depends on the launch: with 4 warps there
+# are registers to spare and ``True`` is a little ahead; with 1 warp it raises the
+# registers per thread from 64 to 100 and ``reorder=1`` (72) is the safer choice. The
+# benchmark at the end shows both next to the plain loop and the pipelined loop.
 
 import logging
 import sys
@@ -123,6 +139,7 @@ def _fused_inv_rope_fp8_quant_per_head_reorder(
     HALF_ROPE: tl.constexpr,
     TMA_ALIGNED_SCALES: tl.constexpr,
     HEADS_PER_PROGRAM: tl.constexpr,
+    REORDER: tl.constexpr,
 ):
     pid_token = tl.program_id(0).to(tl.int64)
     pid_gh_base = tl.program_id(1).to(tl.int64) * HEADS_PER_PROGRAM
@@ -159,13 +176,9 @@ def _fused_inv_rope_fp8_quant_per_head_reorder(
     cos_v = tl.load(cache_base + cs_idx, mask=is_rope, other=1.0)
     sin_v = tl.load(cache_base + HALF_ROPE + cs_idx, mask=is_rope, other=0.0)
 
-    # `tle.range(..., reorder=True)` asks LoopUnroll to issue the loads of every
-    # unrolled iteration before the first iteration's compute, instead of
-    # interleaving load/compute per head. `reorder=k` (an int) keeps the loads at
-    # most k iterations ahead instead, which bounds the registers that hold the
-    # prefetched values; with heads_per_program <= 4 here, True already is at most
-    # 3 iterations of prefetch.
-    for i in tle.range(0, HEADS_PER_PROGRAM, loop_unroll_factor=HEADS_PER_PROGRAM, reorder=True):
+    # `REORDER` is False (the plain unrolled loop), True (every unrolled iteration's
+    # loads first) or an int k (loads at most k iterations ahead). See the motivation above.
+    for i in tle.range(0, HEADS_PER_PROGRAM, loop_unroll_factor=HEADS_PER_PROGRAM, reorder=REORDER):
         global_head = pid_gh_base + i
         g = global_head // heads_per_group
         head_in_group = global_head % heads_per_group
@@ -224,7 +237,9 @@ def fused_inv_rope_fp8_quant_reorder(
     eps: float = 1e-10,
     dtype: Optional[torch.dtype] = None,
     tma_aligned_scales: bool = False,
+    reorder=True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """`reorder` is False, True, or an int k >= 1 (see the motivation above)."""
     logger.debug("GEMS FUSED INV ROPE FP8 QUANT REORDER")
     fp8_dtype = SUPPORTED_FP8_DTYPE if dtype is None else dtype
     assert fp8_dtype == torch.float8_e4m3fn, "only torch.float8_e4m3fn is supported"
@@ -303,6 +318,7 @@ def fused_inv_rope_fp8_quant_reorder(
         HALF_ROPE=rope_dim // 2,
         TMA_ALIGNED_SCALES=tma_aligned_scales,
         HEADS_PER_PROGRAM=heads_per_program,
+        REORDER=reorder,
     )
 
     return fp8_q.transpose(0, 1), scale.transpose(0, 1)
@@ -545,9 +561,19 @@ def test_fused_inv_rope_fp8_quant(
     positions = torch.randint(0, max_pos, (num_tokens, ), device=DEVICE, dtype=torch.int64)
     cos_sin_cache = torch.randn(max_pos, rope_dim, device=DEVICE, dtype=torch.float32)
 
-    # Run fused kernel
-    fp8_fused, scale_fused = fused_inv_rope_fp8_quant_reorder(o, positions, cos_sin_cache, n_groups, heads_per_group,
-                                                              nope_dim, rope_dim, quant_group_size)
+    # Run fused kernel with every form of the hint: off, True (all loads first) and k = 1.
+    # The hint changes the schedule, never the result, so the three must agree bit for bit.
+    forms = {"plain": False, "reorder=True": True, "reorder=1": 1}
+    outputs = {
+        name:
+        fused_inv_rope_fp8_quant_reorder(o, positions, cos_sin_cache, n_groups, heads_per_group, nope_dim, rope_dim,
+                                         quant_group_size, reorder=form)
+        for name, form in forms.items()
+    }
+    for name, (fp8_x, scale_x) in outputs.items():
+        assert torch.equal(fp8_x.view(torch.uint8), outputs["plain"][0].view(torch.uint8)), f"{name}: fp8 differs"
+        assert torch.equal(scale_x, outputs["plain"][1]), f"{name}: scales differ"
+    fp8_fused, scale_fused = outputs["reorder=True"]
 
     # Run reference
     fp8_ref, scale_ref = reference_inv_rope_fp8_quant(o, positions, cos_sin_cache, n_groups, heads_per_group, nope_dim,
@@ -611,9 +637,9 @@ if '--only_unit_test' in sys.argv:
         x_names=['num_tokens'],
         x_vals=[2**i for i in range(8, 13)],
         line_arg='provider',
-        line_vals=['triton-reorder', 'triton-pipeline'],
-        line_names=["TritonReorder", "TritonPipeline"],
-        styles=[('blue', '-'), ('green', '-')],
+        line_vals=['triton-plain', 'triton-reorder-true', 'triton-reorder-1', 'triton-pipeline'],
+        line_names=["Plain unrolled", "reorder=True", "reorder=1", "Pipeline"],
+        styles=[('gray', '-'), ('blue', '-'), ('red', '-'), ('green', '-')],
         ylabel="GB/s",
         plot_name="fused-inv-rope-fp8-quant-performance",
         args={
@@ -637,9 +663,10 @@ def benchmark(num_tokens, n_groups, heads_per_group, head_dim, nope_dim, rope_di
     cos_sin_cache = torch.randn(max_pos, rope_dim, device=DEVICE, dtype=torch.float32)
 
     quantiles = [0.5, 0.2, 0.8]
-    if provider == 'triton-reorder':
+    reorder_forms = {'triton-plain': False, 'triton-reorder-true': True, 'triton-reorder-1': 1}
+    if provider in reorder_forms:
         fn = lambda: fused_inv_rope_fp8_quant_reorder(o, positions, cos_sin_cache, n_groups, heads_per_group, nope_dim,
-                                                      rope_dim, quant_group_size)
+                                                      rope_dim, quant_group_size, reorder=reorder_forms[provider])
     else:
         fn = lambda: reference_inv_rope_fp8_quant(o, positions, cos_sin_cache, n_groups, heads_per_group, nope_dim,
                                                   rope_dim, quant_group_size)
