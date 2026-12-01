@@ -599,7 +599,8 @@ struct DistributedBarrierOpConversion
 
     if (isHCU()) {
       auto kind = op.getGroupKindAttr();
-      if (!kind || (kind.getValue() != "grid" && kind.getValue() != "grid_axis"))
+      if (!kind ||
+          (kind.getValue() != "grid" && kind.getValue() != "grid_axis"))
         return op.emitOpError(
             "cluster and cluster submesh barriers are not supported on HCU");
       auto mod = op->getParentOfType<ModuleOp>();
