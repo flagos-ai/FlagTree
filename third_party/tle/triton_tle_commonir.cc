@@ -103,7 +103,7 @@ void init_triton_tle(py::module &&m) {
            })
       .def("create_tile_copy",
            [](TritonOpBuilder &self, Value &src, Value &dst,
-              bool interNoAlias) -> void {
+              bool interNoAlias, bool isAsync) -> void {
              auto op = self.create<tile::CopyOp>(
                  src, dst, /*engine=*/tile::EngineAttr(),
                  /*src_layout=*/
@@ -115,6 +115,8 @@ void init_triton_tle(py::module &&m) {
              if (interNoAlias)
                op->setAttr("inter_no_alias",
                            self.getBuilder().getBoolAttr(true));
+             if (isAsync)
+               op->setAttr("tle.async", self.getBuilder().getUnitAttr());
            })
       .def("create_tile_get_memdesc",
            [](TritonOpBuilder &self, Type resultTy, Value source) -> Value {

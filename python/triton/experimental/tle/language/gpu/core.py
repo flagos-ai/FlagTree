@@ -1618,7 +1618,11 @@ def copy(
 
     if tle_semantic.COMMON_IR_ENABLED:
         if is_async:
-            raise ValueError("GPU CommonIR copy does not support explicit async transport")
+            # Only backends with an async global-to-shared lowering support
+            # is_async through CommonIR tile.copy (CUDA cp.async, Iluvatar SME G2S).
+            backend = getattr(getattr(_semantic.builder, "options", None), "backend_name", None)
+            if backend not in ("cuda", "corex"):
+                raise ValueError("GPU CommonIR copy does not support explicit async transport")
         options = getattr(_semantic.builder, "options", None)
         cuda_masked = mask is not None and getattr(options, "backend_name", None) == "cuda"
         if other is not None and not cuda_masked:
@@ -1663,6 +1667,7 @@ def copy(
             _semantic,
             mask=mask,
             other=other,
+            is_async=is_async,
             completion_barrier=barrier_slot,
             eviction_policy=eviction_policy,
             cache_policy=cache_policy,

@@ -178,7 +178,7 @@ def validate_common_ir_pointer_copy(src, dst, shape):
 
 
 def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None, eviction_policy="", cache_policy=None,
-         mask=None, other=None):
+         mask=None, other=None, is_async=False):
     descriptor = src if isinstance(src,
                                    tl.tensor_descriptor) else dst if isinstance(dst, tl.tensor_descriptor) else None
 
@@ -186,7 +186,7 @@ def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None
         if descriptor is None:
             validate_common_ir_pointer_copy(src, dst, shape)
             if mask is None:
-                _semantic.builder.create_tile_copy(src.handle, dst.handle, False)
+                _semantic.builder.create_tile_copy(src.handle, dst.handle, False, is_async)
                 return
             buffer = dst if isinstance(dst, tle.buffered_tensor) else src
             mask = _semantic.to_tensor(mask)
