@@ -30,8 +30,15 @@ add_subdirectory(lib/Dialect/IR)
 add_subdirectory(lib/Conversion/DsaToCore)
 add_subdirectory(python)
 
-# Suppress C++20 lambda-capture extension warning when building against newer LLVM.
-add_compile_options(-Wno-c++20-extensions)
+# Suppress C++20 lambda-capture extension warning when building against newer
+# LLVM.  GCC only gained this spelling in 11 and older releases do not know the
+# name at all.  An unknown -Wno-* option is diagnosed only when the same
+# translation unit emits another diagnostic, and under -Werror that turns into
+# a hard error on top of the real one, so only hand it to compilers that know
+# the name.
+if(NOT (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 11))
+  add_compile_options(-Wno-c++20-extensions)
+endif()
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/flagcx/adaptor/include)
   include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/flagcx/adaptor/include)
 endif()
