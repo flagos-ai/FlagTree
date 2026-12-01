@@ -69,3 +69,45 @@ def test_remote_local_ptr_lowers_to_remote_pointers():
     assert "tle.remote_pointers" in ttgir
     # The CommonIR bridge must be fully consumed by the lowering.
     assert "tile." not in ttgir
+
+
+class _FakeModule:
+    """Minimal stand-in for an MLIR module: the heuristic only inspects str()."""
+
+    def __init__(self, text):
+        self._text = text
+
+    def __str__(self):
+        return self._text
+
+
+def _requires_flagcx(text):
+    from triton.backends.enflame.compiler import _uses_tle_distributed as detect
+    return detect(_FakeModule(text))
+
+
+@pytest.mark.skipif(not _is_gcu(), reason="Enflame backend heuristic")
+def test_cluster_remote_pointer_does_not_require_flagcx():
+    ttir = ('"tle.remote_pointers"(%p, %id) <{operandSegmentSizes = array<i32: 1, 0, 1, 0>, '
+            'space = "cluster"}>')
+    assert _requires_flagcx(ttir) is False
+
+
+@pytest.mark.skipif(not _is_gcu(), reason="Enflame backend heuristic")
+def test_node_remote_pointer_requires_flagcx():
+    ttir = ('"tle.remote_pointers"(%p, %id) <{operandSegmentSizes = array<i32: 1, 0, 1, 0>, '
+            'space = "node"}>')
+    assert _requires_flagcx(ttir) is True
+
+
+@pytest.mark.skipif(not _is_gcu(), reason="Enflame backend heuristic")
+def test_remote_pointer_without_space_requires_flagcx():
+    # Fail safe: an unknown form keeps pulling in libflagcx_device.bc.
+    ttir = '"tle.remote_pointers"(%p, %id) : (!ttg.memdesc<64xf32>, i32) -> tensor<64x!tt.ptr<f32, 3>>'
+    assert _requires_flagcx(ttir) is True
+
+
+@pytest.mark.skipif(not _is_gcu(), reason="Enflame backend heuristic")
+def test_flagcx_ops_still_require_bitcode():
+    assert _requires_flagcx('"tle.node_put"(%a, %b) : (tensor<64x!tt.ptr<f32>>, i32) -> ()') is True
+    assert _requires_flagcx('"tle.distributed_barrier"() : () -> ()') is True
