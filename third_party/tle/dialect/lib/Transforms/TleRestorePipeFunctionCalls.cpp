@@ -450,8 +450,13 @@ public:
         signalPassFailure();
         return;
       }
-      ValueRange returnedValues =
-          scope.returned ? scope.returned.getValues() : ValueRange{};
+      // Assign in a statement rather than a conditional expression: the two
+      // arms are Operation::operand_range and ValueRange, and each is
+      // convertible to the other, so the ?: has no unambiguous common type on
+      // GCC.
+      ValueRange returnedValues;
+      if (scope.returned)
+        returnedValues = scope.returned.getValues();
       SmallVector<Value> captures =
           collectCaptures(operations, rootOps, scope.begin.getArguments(),
                           scope.begin.getAliases(), returnedValues);
