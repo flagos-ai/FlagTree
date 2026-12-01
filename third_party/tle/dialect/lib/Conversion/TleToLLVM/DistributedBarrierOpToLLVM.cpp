@@ -354,10 +354,14 @@ struct DistributedBarrierOpConversion
 
     rewriter.setInsertionPointToStart(endBlock);
     rewriter.create<mlir::gpu::BarrierOp>(loc);
-    if (isHCU())
+    if (isHCU()) {
       rewriter.create<LLVM::FenceOp>(loc, TypeRange{},
                                      LLVM::AtomicOrdering::acquire,
                                      rewriter.getStringAttr("agent"));
+      rewriter.modifyOpInPlace(mod, [&] {
+        mod->setAttr("tle.has_grid_barrier", rewriter.getBoolAttr(true));
+      });
+    }
     rewriter.eraseOp(op);
     return success();
   }
@@ -595,7 +599,7 @@ struct DistributedBarrierOpConversion
 
     if (isHCU()) {
       auto kind = op.getGroupKindAttr();
-      if (!kind || kind.getValue() != "grid")
+      if (!kind || (kind.getValue() != "grid" && kind.getValue() != "grid_axis"))
         return op.emitOpError(
             "cluster and cluster submesh barriers are not supported on HCU");
       auto mod = op->getParentOfType<ModuleOp>();

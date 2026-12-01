@@ -767,7 +767,9 @@ class HIPBackend(BaseBackend):
 
         # Get some metadata
         metadata["shared"] = src.get_int_attr("ttg.shared")
-        has_grid_barrier = src.get_int_attr("tle.grid_barrier_scratch_offset") is not None
+        # Imported IR can reach lowering without the frontend launch options.
+        has_grid_barrier = (src.get_operation().get_bool_attr("tle.has_grid_barrier")
+                            or src.get_int_attr("tle.grid_barrier_scratch_offset") is not None)
         metadata["launch_cooperative_grid"] = options.launch_cooperative_grid or has_grid_barrier
         metadata["global_scratch_size"] = src.get_int_attr("ttg.global_scratch_memory_size") or 0
         metadata["global_scratch_align"] = src.get_int_attr("ttg.global_scratch_memory_alignment") or 1
