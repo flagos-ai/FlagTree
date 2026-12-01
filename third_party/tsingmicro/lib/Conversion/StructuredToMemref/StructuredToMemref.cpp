@@ -126,6 +126,21 @@ static memref::SubViewOp getSubview(int rank, ArrayRef<OpFoldResult> dims,
   return getSubview(offsets, strides, dims, source, loc, b);
 }
 
+static memref::SubViewOp getSubview(int rank, ArrayRef<OpFoldResult> offsets,
+                                    ArrayRef<OpFoldResult> dims, Value source,
+                                    Location loc, OpBuilder &b) {
+  SmallVector<OpFoldResult> strides(rank, b.getIndexAttr(1));
+  return getSubview(offsets, strides, dims, source, loc, b);
+}
+
+// Mask offsets may be absent (prefix interval): pad to rank with 0 so the
+// subview/extract_slice offsets always match the tensor rank.
+static SmallVector<OpFoldResult>
+padMaskOffsets(int rank, SmallVector<OpFoldResult> offsets, OpBuilder &b) {
+  offsets.resize(rank, b.getIndexAttr(0));
+  return offsets;
+}
+
 static OpFoldResult accumulateTargetOffset(Location loc,
                                            ArrayRef<OpFoldResult> offsets,
                                            OpBuilder &b) {
@@ -246,33 +261,51 @@ static void fillWithValue(Location loc, Value alloc, Value other,
                           ArrayRef<int64_t> shape,
                           SmallVector<OpFoldResult> &mixedDims,
                           ArrayRef<int64_t> staticMaskDims,
+                          SmallVector<OpFoldResult> &mixedOffsets,
+                          ArrayRef<int64_t> staticMaskOffsets,
                           ConversionPatternRewriter &rewriter) {
   // Fill load destination with other value
-  // For each dimension check if dims[i] < shape[i], or-accumulate
-  // the result
+  // For each dimension check if the valid interval covers the whole dim:
+  // offsets[i] > 0 or dims[i] < shape[i], or-accumulate the result
   auto accBase =
-      rewriter.create<arith::ConstantOp>(loc, rewriter.getBoolAttr(false))
+      arith::ConstantOp::create(rewriter, loc, rewriter.getBoolAttr(false))
           .getResult();
   for (size_t i = 0; i < shape.size(); i++) {
-    auto shapei = rewriter.create<arith::ConstantOp>(
-        loc, rewriter.getIndexAttr(shape[i]));
+    auto shapei = arith::ConstantOp::create(rewriter, loc,
+                                            rewriter.getIndexAttr(shape[i]));
 
     Value dimi = dyn_cast<Value>(mixedDims[i]);
     if (!dimi) {
-      dimi = rewriter.create<arith::ConstantOp>(
-          loc, rewriter.getIndexAttr(staticMaskDims[i]));
+      dimi = arith::ConstantOp::create(
+          rewriter, loc, rewriter.getIndexAttr(staticMaskDims[i]));
     }
 
-    Value cmp = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
-                                               dimi, shapei);
-    accBase = rewriter.create<arith::OrIOp>(loc, accBase, cmp);
+    Value cmp = arith::CmpIOp::create(rewriter, loc, arith::CmpIPredicate::slt,
+                                      dimi, shapei);
+    accBase = arith::OrIOp::create(rewriter, loc, accBase, cmp);
+
+    Value offi =
+        i < mixedOffsets.size() ? dyn_cast<Value>(mixedOffsets[i]) : nullptr;
+    if (!offi) {
+      int64_t staticOff =
+          i < staticMaskOffsets.size() ? staticMaskOffsets[i] : 0;
+      if (staticOff == 0)
+        continue;
+      offi = arith::ConstantOp::create(rewriter, loc,
+                                       rewriter.getIndexAttr(staticOff));
+    }
+    auto zero =
+        arith::ConstantOp::create(rewriter, loc, rewriter.getIndexAttr(0));
+    Value offCmp = arith::CmpIOp::create(rewriter, loc,
+                                         arith::CmpIPredicate::sgt, offi, zero);
+    accBase = arith::OrIOp::create(rewriter, loc, accBase, offCmp);
   }
 
   // condition the memset on the or-accumulation
   // initialize with padding prior to CopyOp
-  rewriter.create<scf::IfOp>(loc, accBase, [&](OpBuilder &b, Location loc) {
-    b.create<linalg::FillOp>(loc, ValueRange{other}, ValueRange{alloc});
-    b.create<scf::YieldOp>(loc);
+  scf::IfOp::create(rewriter, loc, accBase, [&](OpBuilder &b, Location loc) {
+    linalg::FillOp::create(b, loc, ValueRange{other}, ValueRange{alloc});
+    scf::YieldOp::create(b, loc);
   });
 }
 
@@ -285,9 +318,9 @@ static scf::ForOp createGatherScatterLoop(bool hasStructuredMask,
       cast<ShapedType>(gatherOffsets.getType()).getShape()[0];
 
   // Create loop to iterate every offset in gatherOffset.
-  auto lowerBound = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+  auto lowerBound = arith::ConstantIndexOp::create(rewriter, loc, 0);
   Value upperBound =
-      rewriter.create<arith::ConstantIndexOp>(loc, gatherDimSize).getResult();
+      arith::ConstantIndexOp::create(rewriter, loc, gatherDimSize).getResult();
 
   // Structured mask
   if (hasStructuredMask) {
@@ -942,10 +975,12 @@ private:
     auto tensorType = cast<RankedTensorType>(op.getType());
     auto elemType = tensorType.getElementType();
 
-    auto alloc = rewriter.create<memref::AllocOp>(
-        loc, MemRefType::get(tensorType.getShape(), elemType));
+    auto alloc = memref::AllocOp::create(
+        rewriter, loc, MemRefType::get(tensorType.getShape(), elemType));
 
     SmallVector<OpFoldResult> mixedDims = op.getMixedMaskDims();
+    SmallVector<OpFoldResult> mixedOffsets = padMaskOffsets(
+        tensorType.getRank(), op.getMixedMaskOffsets(), rewriter);
 
     // Fill load destination with other value
     auto other = op.getOther();
@@ -954,28 +989,30 @@ private:
       LLVM_DEBUG(op->emitRemark(
           "Masked load without other value, using zero padding instead\n"));
       // FIXME: Different reduction op need different reduce base value
-      other = rewriter.create<arith::ConstantOp>(
-          loc, elemType, rewriter.getZeroAttr(elemType));
+      other = arith::ConstantOp::create(rewriter, loc, elemType,
+                                        rewriter.getZeroAttr(elemType));
     }
 
     // For each dimension check if dims[i] < shape[i], or-accumulate
     // the result
     ::fillWithValue(loc, alloc, other, tensorType.getShape(), mixedDims,
-                    op.getStaticMaskDims(), rewriter);
+                    op.getStaticMaskDims(), mixedOffsets,
+                    op.getStaticMaskOffsets(), rewriter);
 
     if (auto makeTensorPtrOp = isSplitMemoryAccess(op)) {
       rewriteMakeTensorPtrAndMemAccess(makeTensorPtrOp, rewriter, alloc,
                                        mixedDims, true);
     } else {
-      memref::SubViewOp srcSubview =
-          getSubview(tensorType.getRank(), mixedDims, ptr, loc, rewriter);
-      memref::SubViewOp dstSubview =
-          getSubview(tensorType.getRank(), mixedDims, alloc, loc, rewriter);
-      rewriter.create<memref::CopyOp>(loc, srcSubview, dstSubview);
+      memref::SubViewOp srcSubview = getSubview(
+          tensorType.getRank(), mixedOffsets, mixedDims, ptr, loc, rewriter);
+      memref::SubViewOp dstSubview = getSubview(
+          tensorType.getRank(), mixedOffsets, mixedDims, alloc, loc, rewriter);
+      memref::CopyOp::create(rewriter, loc, srcSubview, dstSubview);
     }
 
-    Value tensor = rewriter.create<bufferization::ToTensorOp>(
-        loc, tensorType, alloc, true /* restrict */, true /* writable */);
+    Value tensor = bufferization::ToTensorOp::create(rewriter, loc, tensorType,
+                                                     alloc, true /* restrict */,
+                                                     true /* writable */);
     rewriter.replaceOp(op, tensor);
 
     return success();
@@ -1011,16 +1048,18 @@ private:
           "Masked load without other value, using zero padding instead\n"));
       auto elemType = resultType.getElementType();
       // FIXME: Different reduction op need different reduce base value
-      other = rewriter.create<arith::ConstantOp>(
-          loc, elemType, rewriter.getZeroAttr(elemType));
+      other = arith::ConstantOp::create(rewriter, loc, elemType,
+                                        rewriter.getZeroAttr(elemType));
     }
 
     // For each dimension check if dims[i] < shape[i], or-accumulate
     // the result
     auto mixedDims = op.getMixedMaskDims();
+    auto mixedOffsets = op.getMixedMaskOffsets();
     if (op.hasMask()) {
       ::fillWithValue(loc, alloc, other, resultType.getShape(), mixedDims,
-                      op.getStaticMaskDims(), rewriter);
+                      op.getStaticMaskDims(), mixedOffsets,
+                      op.getStaticMaskOffsets(), rewriter);
     }
 
     scf::ForOp loop = createGatherScatterLoop(
@@ -1068,24 +1107,29 @@ private:
     // subview from srcPtr for mask.
     // Use mixed mask dims as sizes with mixedDims[gatherDim] set to 1 when
     // hasMask.
-    // Set offsets[] to 0 since it gatherOffsetElt already in reinterpret_cast.
+    // Set offsets[gatherDim] to 0 since it gatherOffsetElt already in
+    // reinterpret_cast; the contiguous dim keeps its mask interval offset.
     auto subViewSize = sizes;
+    SmallVector<OpFoldResult> maskOffsets(rank, rewriter.getIndexAttr(0));
     if (op.hasMask()) {
       SmallVector<OpFoldResult> mixedDims = op.getMixedMaskDims();
       mixedDims[gatherDim] = rewriter.getIndexAttr(1);
       subViewSize = mixedDims;
 
-      // offsets[gatherDim] set to 0 since the offset already in
-      // reinterpret_cast
-      SmallVector<OpFoldResult> maskOffsets(rank, rewriter.getIndexAttr(0));
+      auto mixedOffsets = op.getMixedMaskOffsets();
+      for (size_t i = 0; i < maskOffsets.size() && i < mixedOffsets.size(); ++i)
+        if (static_cast<int>(i) != gatherDim && mixedOffsets[i])
+          maskOffsets[i] = mixedOffsets[i];
+
       // Use oneStrides for subview.
       // subview from srcPtr for mask.
       srcPtr = getSubview(maskOffsets, oneStrides, subViewSize, srcPtr, loc,
                           rewriter);
     }
 
-    // alloc[inductionVar]
-    SmallVector<OpFoldResult> allocOffsets(rank, rewriter.getIndexAttr(0));
+    // alloc[inductionVar] (plus the mask interval offset on the contiguous
+    // dim, so the loaded data lands in the same lanes as the source view)
+    SmallVector<OpFoldResult> allocOffsets = maskOffsets;
     allocOffsets[gatherDim] = inductionVar;
     auto dstSubview =
         getSubview(allocOffsets, oneStrides, subViewSize, alloc, loc, rewriter);
@@ -1167,11 +1211,25 @@ private:
     SmallVector<OpFoldResult> offsets(rank, b.getIndexAttr(0));
     SmallVector<OpFoldResult> strides(rank, b.getIndexAttr(1));
 
-    auto dstType = tensor::ExtractSliceOp::inferResultType(sourceType, offsets,
-                                                           dims, strides);
+    auto dstType = tensor::ExtractSliceOp::inferResultType(sourceType, offsets, dims,
+                                                        strides);
 
-    return b.create<tensor::ExtractSliceOp>(loc, dstType, source, offsets, dims,
-                                            strides);
+    return tensor::ExtractSliceOp::create(b, loc, dstType, source, offsets,
+                                          dims, strides);
+  }
+
+  static tensor::ExtractSliceOp
+  getExtractSlice(int rank, ArrayRef<OpFoldResult> offsets,
+                  ArrayRef<OpFoldResult> dims, Value source, const Location loc,
+                  OpBuilder &b) {
+    auto sourceType = cast<RankedTensorType>(source.getType());
+    SmallVector<OpFoldResult> strides(rank, b.getIndexAttr(1));
+
+    auto dstType = tensor::ExtractSliceOp::inferResultType(sourceType, offsets, dims,
+                                                        strides);
+
+    return tensor::ExtractSliceOp::create(b, loc, dstType, source, offsets,
+                                          dims, strides);
   }
 
   LogicalResult rewriteMaskedStore(tts::StoreOp op, OpAdaptor adaptor,
@@ -1186,22 +1244,26 @@ private:
     auto rank = cast<RankedTensorType>(storeValue.getType()).getRank();
 
     auto mixedDims = op.getMixedMaskDims();
+    auto mixedOffsets =
+        padMaskOffsets(rank, op.getMixedMaskOffsets(), rewriter);
     if (auto makeTensorPtrOp = isSplitMemoryAccess(op)) {
       auto srcSlice =
           getExtractSlice(rank, mixedDims, storeValue, loc, rewriter);
       auto srcType = cast<RankedTensorType>(srcSlice.getType());
-      auto srcSliceMemRef = rewriter.create<bufferization::ToBufferOp>(
-          loc, MemRefType::get(srcType.getShape(), srcType.getElementType()),
+      auto srcSliceMemRef = bufferization::ToBufferOp::create(
+          rewriter, loc,
+          MemRefType::get(srcType.getShape(), srcType.getElementType()),
           srcSlice);
       rewriteMakeTensorPtrAndMemAccess(makeTensorPtrOp, rewriter,
                                        srcSliceMemRef, mixedDims, false);
     } else {
-      auto srcSlice =
-          getExtractSlice(rank, mixedDims, storeValue, loc, rewriter);
-      auto dstSubview = getSubview(rank, mixedDims, ptr, loc, rewriter);
+      auto srcSlice = getExtractSlice(rank, mixedOffsets, mixedDims, storeValue,
+                                      loc, rewriter);
+      auto dstSubview =
+          getSubview(rank, mixedOffsets, mixedDims, ptr, loc, rewriter);
 
-      auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
-          loc, srcSlice, dstSubview);
+      auto storeOp = bufferization::MaterializeInDestinationOp::create(
+          rewriter, loc, srcSlice, dstSubview);
       storeOp.setWritable(true);
     }
     rewriter.eraseOp(op);
@@ -1292,17 +1354,24 @@ private:
     SmallVector<OpFoldResult> zeroOffs(rank, rewriter.getIndexAttr(0));
 
     auto subviewSize = sizes;
+    SmallVector<OpFoldResult> maskOffsets(rank, rewriter.getIndexAttr(0));
     if (op.hasMask()) {
       SmallVector<OpFoldResult> mixedDims = op.getMixedMaskDims();
       mixedDims[gatherDim] = rewriter.getIndexAttr(1);
       subviewSize = mixedDims;
+
+      auto mixedOffsets = op.getMixedMaskOffsets();
+      for (size_t i = 0; i < rank && i < mixedOffsets.size(); ++i)
+        if (static_cast<int>(i) != gatherDim && mixedOffsets[i])
+          maskOffsets[i] = mixedOffsets[i];
     }
 
-    // Create extract_slice stVal[inductionVar].
-    SmallVector<OpFoldResult> stValOffsets(rank, rewriter.getIndexAttr(0));
+    // Create extract_slice stVal[inductionVar] (plus the mask interval
+    // offset on the contiguous dim).
+    SmallVector<OpFoldResult> stValOffsets = maskOffsets;
     stValOffsets[gatherDim] = inductionVar;
-    auto fullSlice = rewriter.create<tensor::ExtractSliceOp>(
-        loc, stVal, stValOffsets, subviewSize, oneStrides);
+    auto fullSlice = tensor::ExtractSliceOp::create(
+        rewriter, loc, stVal, stValOffsets, subviewSize, oneStrides);
 
     // Calculate wrap-around split using shared helper
     auto split = computeWrapAroundSplit(loc, rewriter, ptrShapes, contiguousDim,
@@ -1317,7 +1386,6 @@ private:
           staticSizes, ptr, memRefPtr, gatherOffsetElt.getResult(), gatherDim,
           rewriter);
       if (op.hasMask()) {
-        SmallVector<OpFoldResult> maskOffsets(rank, rewriter.getIndexAttr(0));
         dstPtrBase = getSubview(maskOffsets, oneStrides, subviewSize,
                                 dstPtrBase, loc, rewriter);
       }
@@ -1327,23 +1395,21 @@ private:
       d1Sizes[contiguousDim] = d1;
       auto dstD1 =
           getSubview(zeroOffs, oneStrides, d1Sizes, dstPtrBase, loc, rewriter);
-      auto srcD1 = rewriter.create<tensor::ExtractSliceOp>(
-          loc, fullSlice, zeroOffs, d1Sizes, oneStrides);
-      auto storeOp1 =
-          rewriter.create<bufferization::MaterializeInDestinationOp>(loc, srcD1,
-                                                                     dstD1);
+      auto srcD1 = tensor::ExtractSliceOp::create(
+          rewriter, loc, fullSlice, zeroOffs, d1Sizes, oneStrides);
+      auto storeOp1 = bufferization::MaterializeInDestinationOp::create(
+          rewriter, loc, srcD1, dstD1);
       storeOp1.setWritable(true);
 
       // Second block: store d2 elements at start of current row (wrap-around)
       auto firstCast = dstPtrBase.getDefiningOp<memref::ReinterpretCastOp>();
       // Wrap to start of same row (same gather offset, contiguous offset 0)
-      auto wrapCast = rewriter.create<memref::ReinterpretCastOp>(
-          loc, firstCast.getResult().getType(), memRefPtr,
+      auto wrapCast = memref::ReinterpretCastOp::create(
+          rewriter, loc, firstCast.getResult().getType(), memRefPtr,
           gatherOffsetElt.getResult(), firstCast.getMixedSizes(),
           firstCast.getMixedStrides());
       Value dstPtrWrap = wrapCast.getResult();
       if (op.hasMask()) {
-        SmallVector<OpFoldResult> maskOffsets(rank, rewriter.getIndexAttr(0));
         dstPtrWrap = getSubview(maskOffsets, oneStrides, subviewSize,
                                 dstPtrWrap, loc, rewriter);
       }
@@ -1367,12 +1433,11 @@ private:
 
       // subview from dstPtr for mask.
       if (op.hasMask()) {
-        SmallVector<OpFoldResult> maskOffsets(rank, rewriter.getIndexAttr(0));
         dstPtr = getSubview(maskOffsets, oneStrides, subviewSize, dstPtr, loc,
                             rewriter);
       }
-      auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
-          loc, fullSlice, dstPtr);
+      auto storeOp = bufferization::MaterializeInDestinationOp::create(
+          rewriter, loc, fullSlice, dstPtr);
       storeOp.setWritable(true);
     }
 
@@ -1411,11 +1476,25 @@ private:
     SmallVector<OpFoldResult> offsets(rank, b.getIndexAttr(0));
     SmallVector<OpFoldResult> strides(rank, b.getIndexAttr(1));
 
-    auto dstType = tensor::ExtractSliceOp::inferResultType(sourceType, offsets,
-                                                           dims, strides);
+    auto dstType = tensor::ExtractSliceOp::inferResultType(sourceType, offsets, dims,
+                                                        strides);
 
-    return b.create<tensor::ExtractSliceOp>(loc, dstType, source, offsets, dims,
-                                            strides);
+    return tensor::ExtractSliceOp::create(b, loc, dstType, source, offsets,
+                                          dims, strides);
+  }
+
+  static tensor::ExtractSliceOp
+  getExtractSlice(int rank, ArrayRef<OpFoldResult> offsets,
+                  ArrayRef<OpFoldResult> dims, Value source, const Location loc,
+                  OpBuilder &b) {
+    auto sourceType = cast<RankedTensorType>(source.getType());
+    SmallVector<OpFoldResult> strides(rank, b.getIndexAttr(1));
+
+    auto dstType = tensor::ExtractSliceOp::inferResultType(sourceType, offsets, dims,
+                                                        strides);
+
+    return tensor::ExtractSliceOp::create(b, loc, dstType, source, offsets,
+                                          dims, strides);
   }
 
 public:
@@ -1429,23 +1508,27 @@ public:
     auto type = cast<RankedTensorType>(value.getType());
     auto rank = type.getRank();
 
-    Value init = rewriter.create<tensor::EmptyOp>(loc, type.getShape(),
-                                                  type.getElementType());
+    Value init = tensor::EmptyOp::create(rewriter, loc, type.getShape(),
+                                         type.getElementType());
 
     if (op.hasMask()) {
       auto mixedDims = op.getMixedMaskDims();
+      auto mixedOffsets =
+          padMaskOffsets(rank, op.getMixedMaskOffsets(), rewriter);
 
-      auto valueSlice = getExtractSlice(rank, mixedDims, value, loc, rewriter);
-      auto ptrSubview = getSubview(rank, mixedDims, ptr, loc, rewriter);
+      auto valueSlice =
+          getExtractSlice(rank, mixedOffsets, mixedDims, value, loc, rewriter);
+      auto ptrSubview =
+          getSubview(rank, mixedOffsets, mixedDims, ptr, loc, rewriter);
 
-      auto atomicRMWOp = rewriter.create<mk::AtomicRMWOp>(
-          loc, op.getType(), ptrSubview, valueSlice, init,
+      auto atomicRMWOp = mk::AtomicRMWOp::create(
+          rewriter, loc, op.getType(), ptrSubview, valueSlice, init,
           op.getAtomicRmwOpAttr(), op.getSemAttr(), op.getScopeAttr());
       rewriter.replaceOp(op, atomicRMWOp);
     } else {
-      auto atomicRMWOp = rewriter.create<mk::AtomicRMWOp>(
-          loc, op.getType(), ptr, value, init, op.getAtomicRmwOpAttr(),
-          op.getSemAttr(), op.getScopeAttr());
+      auto atomicRMWOp = mk::AtomicRMWOp::create(
+          rewriter, loc, op.getType(), ptr, value, init,
+          op.getAtomicRmwOpAttr(), op.getSemAttr(), op.getScopeAttr());
       rewriter.replaceOp(op, atomicRMWOp);
     }
     return success();
