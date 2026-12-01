@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-name: Tsingmicro3.7-Build-And-Test
+name: Tsingmicro3.7
 
 on:
   schedule:
