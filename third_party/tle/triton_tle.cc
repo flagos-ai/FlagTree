@@ -566,8 +566,8 @@ void init_triton_tle_ir(py::module &&m) {
              return op.getResult();
            })
       .def("create_tile_copy",
-           [](TritonOpBuilder &self, Value &src, Value &dst,
-              bool interNoAlias, bool isAsync) -> void {
+           [](TritonOpBuilder &self, Value &src, Value &dst, bool interNoAlias,
+              bool isAsync) -> void {
              auto op = self.create<tile::CopyOp>(
                  src, dst, /*engine=*/tile::EngineAttr(),
                  /*src_layout=*/
