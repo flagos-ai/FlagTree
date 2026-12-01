@@ -22,7 +22,7 @@ name: Amd3.6-Gems-Test
 
 on:
   pull_request:
-    branches: ["main", "triton_v3.6.x"]
+    branches: ["main"]
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
