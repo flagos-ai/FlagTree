@@ -514,7 +514,10 @@ def _check_cxx11_abi():
     return get_backend_func("cxx_abi")
 
 
-def convert_sigtype_to_int(sigty: str):
+def convert_sigtype_to_int(sigty: str, arch: Optional[str] = None):
+    # GE has no profiler dtype for these software FP8 formats on 910B.
+    if str(arch).startswith("Ascend910B") and sigty in ("fp8e4b8", "fp8e5b16", "fp8e4b15"):
+        sigty = "u8"
     MAP_SIGTYPE_TO_INT = {
         # Boolean
         "i1": 12,  # BOOL

@@ -505,7 +505,10 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
         bitcast = bitcast.value
     if bitcast:
         return _semantic.bitcast(input, dtype)
-    if _unwrap_if_constexpr(dtype).scalar.is_int8() and input.dtype in (tl.float16, tl.bfloat16, tl.float32):
+    dst = _unwrap_if_constexpr(dtype).scalar
+    if (dst.is_int8() and (input.dtype in (tl.float16, tl.bfloat16, tl.float32)
+                           or _semantic._software_storage_type(input.dtype) is not None)
+            or input.dtype.is_int8() and _semantic._software_storage_type(dst) is not None):
         return core.cast(input, dtype, fp_downcast_rounding, overflow_mode=overflow_mode, _semantic=_semantic)
     ret = ascend_cast_impl(input, dtype, _semantic, fp_downcast_rounding, overflow_mode)
     if overflow_mode is not None:

@@ -1974,7 +1974,12 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
         destination range before conversion. The default and `"trunc"` keep the low
         bits when narrowing. Conversion to bool tests for a nonzero value.
         For FP16, BF16 or FP32 to INT8, saturation rounds toward zero, clips to
-        [-128, 127], and maps NaN to zero.
+        [-128, 127], and maps NaN to zero. Ascend 910B also supports direct
+        signed INT8 conversions with FP64 and the five FP8 formats. Converting
+        INT8 to FP8 rounds to nearest, ties to even (E4M3B15 clips to 1.75).
+        FP8/FP64 to INT8 truncates finite values toward zero. The default keeps
+        the low byte and maps nonfinite values to zero; saturation clips to
+        [-128, 127], maps infinities to the limits, and maps NaN to zero.
     """
     input = _semantic.to_tensor(input)
     dtype = _unwrap_if_constexpr(dtype)
@@ -2140,7 +2145,7 @@ def load(pointer, mask=None, other=None, boundary_check=(), padding_option="", c
     if mask is not None:
         mask = _semantic.to_tensor(mask)
     if other is not None:
-        other = _semantic.to_tensor(other)
+        other = _semantic.memory_value_to_tensor(other, pointer)
     padding_option = _unwrap_if_constexpr(padding_option)
     cache_modifier = _unwrap_if_constexpr(cache_modifier)
     eviction_policy = _unwrap_if_constexpr(eviction_policy)
@@ -2206,7 +2211,7 @@ def store(pointer, value, mask=None, boundary_check=(), cache_modifier="", evict
     :type eviction_policy: str, optional, should be one of {"", "evict_first", "evict_last"}
     """
     # `value` can be constexpr
-    value = _semantic.to_tensor(value)
+    value = _semantic.memory_value_to_tensor(value, pointer)
     mask = _unwrap_if_constexpr(mask)
     if mask is not None:
         mask = _semantic.to_tensor(mask)

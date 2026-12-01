@@ -1,4 +1,5 @@
 from __future__ import annotations  # remove after python 3.11
+import math
 import warnings
 
 from typing import List, Optional, Sequence, Tuple, TypeVar, Generic, Type
@@ -847,6 +848,97 @@ class TritonSemantic(Generic[TensorTy]):
                              "data-type of size " + str(dst_bits))
         return self.tensor(self.builder.create_bitcast(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
 
+    def _int8_to_fp8(self, x, dst):
+        # All nonzero INT8 inputs are normal in these formats. FP16 represents
+        # them exactly; round its significand once, ties to even, then rebias.
+        bits = self.cast(self.bitcast(self.cast(x, tl.float16), tl.int16), tl.int32)
+        magnitude = self.and_(bits, 0x7fff)
+        shift = 10 - dst.fp_mantissa_width
+        retained = self.lshr(magnitude, shift)
+        bias = self.add((1 << (shift - 1)) - 1, self.and_(retained, 1), False)
+        code = self.lshr(self.add(magnitude, bias, False), shift)
+        code = self.add(code, (dst.exponent_bias - 15) << dst.fp_mantissa_width, False)
+        if dst.is_fp8e4b15():
+            # B15 uses 0x7e for the largest finite magnitude (1.75).
+            code = self.minimum(code, 0x7e, tl.PropagateNan.NONE)
+        sign = self.and_(self.lshr(bits, 8), 0x80)
+        code = self.where(self.equal(magnitude, 0), 0, self.or_(sign, code))
+        return self.bitcast(self.cast(code, tl.uint8), dst)
+
+    def _fp8_to_int8(self, x, saturate):
+        fmt = x.dtype
+        bits = self.cast(self.bitcast(x, tl.uint8), tl.int32)
+        magnitude = self.and_(bits, 127)
+        # Re-bias the normal significand into FP16 bits. Values below one
+        # truncate to zero, including subnormals that FP16 cannot represent.
+        half_bits = self.add(self.shl(magnitude, 10 - fmt.fp_mantissa_width), (15 - fmt.exponent_bias) << 10, False)
+        if fmt.exponent_bias > 15:
+            half_bits = self.maximum(half_bits, 0, tl.PropagateNan.NONE)
+        if fmt.is_fp8e4nv():
+            half_bits = self.where(self.equal(magnitude, 127), 0, half_bits)
+        elif fmt.is_fp8e5() and not saturate:
+            half_bits = self.where(self.greater_equal(magnitude, 124), 0, half_bits)
+        half_bits = self.or_(half_bits, self.shl(self.and_(bits, 128), 8))
+        half = self.bitcast(self.cast(half_bits, tl.uint16), tl.float16)
+        return self.cast(half, tl.int8, overflow_mode="saturate" if saturate else None)
+
+    def _int8_to_fp64(self, x):
+        # For INT8 all significant bits of the exact FP64 result fit in its
+        # high word. The low word is zero.
+        bits = self.bitcast(self.cast(x, tl.float32), tl.uint32)
+        magnitude = self.and_(bits, 0x7fffffff)
+        high = self.add(self.lshr(magnitude, 3), (1023 - 127) << 20, False)
+        high = self.where(self.equal(magnitude, 0), 0, self.or_(high, self.and_(bits, 0x80000000)))
+        bits = self.shl(self.cast(high, tl.uint64), 32)
+        if x.type.is_block() and getattr(self.builder.options, "backend_name", None) != "interpreter":
+            # This high word has at least 13 trailing zeros. The vector pass can
+            # pack it through FP32 exactly; scalarized code keeps its integer shift.
+            bits.handle.set_attr("ascend.exact_fp32_high_word", self.builder.get_unit_attr())
+        return self.bitcast(bits, tl.float64)
+
+    def _fp64_to_int8(self, x, saturate):
+        bits = self.bitcast(x, tl.uint64)
+        # 910B scalarizes 64-bit shifts. Extract the upper word as two exact
+        # 16-bit fields using vector AND, S64 -> FP32 and power-of-two scaling.
+        if x.type.is_block():
+            upper = self.bitcast(self.and_(bits, 0xffff000000000000), tl.int64)
+            middle = self.bitcast(self.and_(bits, 0x0000ffff00000000), tl.int64)
+            hi = self.cast(self.mul(self.cast(upper, tl.float32), 2.**-32, False), tl.int32)
+            mid = self.cast(self.mul(self.cast(middle, tl.float32), 2.**-32, False), tl.int32)
+            high = self.or_(hi, mid)
+        else:
+            high = self.cast(self.lshr(bits, 32), tl.int32)
+        low = self.cast(bits, tl.uint32)
+        negative = self.less_than(high, 0)
+        fraction = self.and_(high, 0xfffff)
+        exponent = self.sub(self.and_(self.lshr(high, 20), 0x7ff), 1023, False)
+        window = self.or_(fraction, 1 << 20)
+        origin = 20
+        if not saturate:
+            # Only the eight bits immediately above the binary point contribute
+            # to a wrapping result. Pick a significand window with eight bits
+            # of overlap. Every window is at most 24 bits and exact in FP32.
+            low_high16 = self.and_(self.ashr(self.bitcast(low, tl.int32), 16), 0xffff)
+            middle = self.or_(self.shl(self.and_(window, 255), 16), low_high16)
+            bottom = self.cast(self.and_(low, 0xffffff), tl.int32)
+            use_high = self.less_equal(exponent, 20)
+            use_middle = self.less_equal(exponent, 36)
+            window = self.where(use_high, window, self.where(use_middle, middle, bottom))
+            origin = self.where(use_high, 20, self.where(use_middle, 36, 52))
+        bounded_exp = self.minimum(self.maximum(exponent, 0, tl.PropagateNan.NONE), 7 if saturate else 59,
+                                   tl.PropagateNan.NONE)
+        scale_exp = self.add(self.sub(bounded_exp, origin, False), 127, False)
+        scale = self.bitcast(self.shl(scale_exp, 23), tl.float32)
+        integer = self.cast(self.mul(self.cast(window, tl.float32), scale, False), tl.int32)
+        signed = self.where(negative, self.minus(integer), integer)
+        if saturate:
+            signed = self.where(self.greater_equal(exponent, 7), self.where(negative, -128, 127), signed)
+            nan = self.and_(self.equal(exponent, 1024), self.not_equal(self.or_(fraction, low), 0))
+            signed = self.where(nan, 0, signed)
+        else:
+            signed = self.where(self.greater_equal(exponent, 60), 0, signed)
+        return self.cast(self.where(self.less_than(exponent, 0), 0, signed), tl.int8)
+
     def _saturate_to_byte_910b(self, x: TensorTy, dst: tl.dtype) -> TensorTy:
         # BiSheng lowers saturating F16/F32 -> S8 to vector conversions. F32
         # represents every INT8 exactly, including both saturation boundaries.
@@ -889,10 +981,17 @@ class TritonSemantic(Generic[TensorTy]):
 
         int8_on_910b = tl.int8 in (src_sca_ty, dst_sca_ty) and str(getattr(self.builder.options, "arch",
                                                                            "")).startswith("Ascend910B")
-        if int8_on_910b:
+        if tl.int8 in (src_sca_ty, dst_sca_ty):
             other = dst_sca_ty if src_sca_ty.is_int8() else src_sca_ty
-            if other.is_fp8() or other.is_fp64():
-                raise ValueError(f"Ascend 910B does not support numeric cast from {src_sca_ty} to {dst_sca_ty}")
+            storage_ty = self._software_storage_type(other)
+            if storage_ty == tl.uint8:
+                if src_sca_ty.is_int8():
+                    return self._int8_to_fp8(input, dst_sca_ty)
+                return self._fp8_to_int8(input, overflow_mode == "saturate")
+            if storage_ty == tl.uint64:
+                if src_sca_ty.is_int8():
+                    return self._int8_to_fp64(input)
+                return self._fp64_to_int8(input, overflow_mode == "saturate")
 
         if (src_sca_ty.is_fp8e4b15() or dst_sca_ty.is_fp8e4b15()):
             assert self.builder.codegen_fns.get(
@@ -1109,6 +1208,29 @@ class TritonSemantic(Generic[TensorTy]):
             return sorted(boundary_check)
         return ()
 
+    def _software_storage_type(self, dtype):
+        if dtype.is_fp8() or dtype.is_fp64():
+            if (str(getattr(self.builder.options, "arch", "")).startswith("Ascend910B")
+                    or getattr(self.builder.options, "backend_name", None) == "interpreter"):
+                return tl.uint8 if dtype.is_fp8() else tl.uint64
+        return None
+
+    def memory_value_to_tensor(self, value, ptr):
+        value = tl._unwrap_if_constexpr(value)
+        if isinstance(value, (int, float)) and ptr.dtype.is_ptr():
+            elem = ptr.dtype.element_ty.scalar
+            storage = self._software_storage_type(elem)
+            if storage is not None:
+                if value == 0:
+                    signed_zero = not (elem.is_fp8e4b8() or elem.is_fp8e5b16())
+                    sign = int(signed_zero and math.copysign(1., value) < 0)
+                    return self.bitcast(self.scalar_constant(sign << (storage.int_bitwidth - 1), storage), elem)
+                if elem.is_fp64():
+                    return self.scalar_constant(float(value), elem)
+                if -128 <= value <= 127 and int(value) == value:
+                    return self.cast(self.scalar_constant(int(value), tl.int8), elem)
+        return self.to_tensor(value)
+
     def _load_block_pointer(self, ptr, mask, other, boundary_check, padding, cache, eviction, is_volatile):
         # Load by a block pointer: `pointer_type<block_type<>>`
         # Block pointer can not have `mask` and `other` arguments
@@ -1117,8 +1239,11 @@ class TritonSemantic(Generic[TensorTy]):
 
         elt_ty = ptr.type.element_ty.element_ty
         assert elt_ty != tl.int1, "`tl.int1` should be rewritten in `tl.make_block_ptr`"
-        if elt_ty.is_int() and padding == ir.PADDING_OPTION.PAD_NAN:
-            raise ValueError("Padding option `nan` is not supported for integer block pointers")
+        if padding == ir.PADDING_OPTION.PAD_NAN:
+            if elt_ty.is_int():
+                raise ValueError("Padding option `nan` is not supported for integer block pointers")
+            if elt_ty.is_fp8e4b15():
+                raise ValueError("fp8e4b15 has no NaN encoding for block-pointer padding")
 
         # `dst_ty` is de-referenced type of the pointer type
         dst_ty = ptr.type.element_ty
@@ -1152,7 +1277,7 @@ class TritonSemantic(Generic[TensorTy]):
             elt_ty = ptr.type.scalar.element_ty
             # Use 0.0 for floating point types, 0 for integer types
             default_value = 0.0 if elt_ty.is_floating() else 0
-            other = self.to_tensor(default_value)
+            other = self.memory_value_to_tensor(default_value, ptr)
         # For a pointer of scalar, check the type of `mask` and `other`
         if not ptr.type.is_block():
             if mask and mask.type.is_block():

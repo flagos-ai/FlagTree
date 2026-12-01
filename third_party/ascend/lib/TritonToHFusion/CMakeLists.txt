@@ -1,5 +1,6 @@
 add_triton_library(TritonToHFusion
   TritonToHFusion.cpp
+  LegalizeCastStorage.cpp
 
   DEPENDS
     TritonToHFusionConversionPassIncGen
@@ -10,9 +11,11 @@ add_triton_library(TritonToHFusion
     BiShengIRHFusionDialect
     MLIRArithDialect
     MLIRMathDialect
+    MLIRSCFDialect
     MLIRIR
     MLIRPass
     MLIRTransforms
     MLIRSupport
     TritonIR
+    TritonTransforms
 )

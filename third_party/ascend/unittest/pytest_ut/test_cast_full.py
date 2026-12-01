@@ -216,18 +216,6 @@ def test_float_to_int8_overflow_modes(src_dtype, use_extension):
     assert torch.equal(truncated.cpu()[finite], f32[finite].trunc().to(torch.int32).to(torch.int8))
 
 
-@pytest.mark.parametrize("other_dtype", [tl.float8e4nv, tl.float64])
-@pytest.mark.parametrize("to_int8", [False, True])
-def test_910b_unsupported_numeric_int8_cast(other_dtype, to_int8):
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
-        pytest.skip("910B cast diagnostic")
-    buf = torch.empty(8, dtype=torch.int8, device="npu")
-    other = triton.reinterpret(buf, other_dtype)
-    src, dst = (other, buf) if to_int8 else (buf, other)
-    with pytest.raises(triton.compiler.errors.CompilationError, match="Ascend 910B does not support numeric cast"):
-        _cast_integer_modes.warmup(src, dst, dst, 8, False, grid=(1, ))
-
-
 @triton.jit
 def _rint_int8_kernel(src, quantized, rounded, wrapped, BLOCK: tl.constexpr, SCALAR: tl.constexpr = False):
     i = tl.program_id(0) if SCALAR else tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)

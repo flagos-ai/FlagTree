@@ -5,6 +5,8 @@
 
 #include "TritonToHFusion/Passes.h"
 
+#include <optional>
+
 #include "Dialect/TritonAscend/IR/TritonAscendDialect.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HACC/IR/HACC.h"
@@ -244,21 +246,40 @@ static Value stripInt8Bound(Value v, bool &lower, bool &upper) {
   return {};
 }
 
+static std::optional<hfusion::RoundMode> byteRoundingMode(Operation *op) {
+  if (isa<math::RoundEvenOp>(op))
+    return hfusion::RoundMode::RINT;
+  if (isa<math::FloorOp>(op))
+    return hfusion::RoundMode::FLOOR;
+  if (isa<math::CeilOp>(op))
+    return hfusion::RoundMode::CEIL;
+  if (auto ext = dyn_cast<triton::ExternElementwiseOp>(op)) {
+    if (ext.getPure() && ext.getSymbol() == "__hmf_roundf" &&
+        ext.getLibname().empty() && ext.getLibpath().empty() &&
+        ext->getNumOperands() == 1 &&
+        getElementTypeOrSelf(ext.getType()).isF32())
+      return hfusion::RoundMode::ROUND;
+  }
+  return std::nullopt;
+}
+
 // FP16 represents BF16 values near every INT8 half-integer exactly. Underflow
 // far below 0.5 and overflow far beyond the INT8 limits cannot change a
 // saturated byte. This argument does not hold for an unrestricted FP32 input.
 static Value roundedInt8Source(Value value, bool saturate,
+                               hfusion::RoundMode &mode,
                                PatternRewriter &rewriter) {
   Value current = value;
-  math::RoundEvenOp round;
+  Operation *round = nullptr;
   bool lower = false, upper = false;
   SmallVector<Operation *> afterRound;
   while (Operation *op = current.getDefiningOp()) {
-    if (auto r = dyn_cast<math::RoundEvenOp>(op)) {
+    if (auto rounding = byteRoundingMode(op)) {
       if (round)
         break;
-      round = r;
-      current = r.getOperand();
+      round = op;
+      mode = *rounding;
+      current = op->getOperand(0);
       continue;
     }
     if (Value inner = stripInt8Bound(current, lower, upper))
@@ -271,11 +292,13 @@ static Value roundedInt8Source(Value value, bool saturate,
       afterRound.push_back(op);
   }
   Type sourceType = getElementTypeOrSelf(current);
-  if (!round || !(sourceType.isF16() || sourceType.isBF16()) ||
+  if (!round ||
+      !(sourceType.isF16() ||
+        (sourceType.isBF16() && mode == hfusion::RoundMode::RINT)) ||
       !(saturate || (lower && upper)))
     return {};
   IRMapping mapping;
-  mapping.map(round.getResult(), round.getOperand());
+  mapping.map(round->getResult(0), round->getOperand(0));
   for (Operation *op : llvm::reverse(afterRound))
     rewriter.clone(*op, mapping);
   Value src = mapping.lookupOrDefault(value);
@@ -283,30 +306,56 @@ static Value roundedInt8Source(Value value, bool saturate,
     return src;
   if (getElementTypeOrSelf(src).isBF16())
     src = rewriter.create<arith::ExtFOp>(
-        round.getLoc(),
+        round->getLoc(),
         cast<RankedTensorType>(src.getType()).clone(rewriter.getF32Type()),
         src);
   return rewriter.createOrFold<arith::TruncFOp>(
-      round.getLoc(),
+      round->getLoc(),
       cast<RankedTensorType>(src.getType()).clone(rewriter.getF16Type()), src);
 }
 
 static Value roundedCast(RewriterBase &rewriter, Location loc, Value src,
-                         RankedTensorType dst) {
+                         RankedTensorType dst,
+                         hfusion::RoundMode mode = hfusion::RoundMode::RINT) {
   auto empty = rewriter.create<tensor::EmptyOp>(loc, dst.getShape(),
                                                 dst.getElementType());
   auto *ctx = rewriter.getContext();
   return rewriter
       .create<hfusion::CastOp>(
           loc, TypeRange{dst}, ValueRange{src}, ValueRange{empty},
-          hfusion::RoundModeAttr::get(ctx, hfusion::RoundMode::RINT),
-          rewriter.getBoolAttr(false),
+          hfusion::RoundModeAttr::get(ctx, mode), rewriter.getBoolAttr(false),
           hfusion::TypeFnAttr::get(ctx, hfusion::TypeFn::cast_signed))
       .getResult(0);
 }
 
+// Pack the high word of a software FP64 result with vector instructions.
+// The frontend guarantees exact FP32 representation of this signed i32 word.
+struct PackExactHighWord : OpRewritePattern<arith::ShLIOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(arith::ShLIOp op,
+                                PatternRewriter &rewriter) const override {
+    if (!op->hasAttr("ascend.exact_fp32_high_word"))
+      return failure();
+    auto ty = dyn_cast<RankedTensorType>(op.getType());
+    auto ext = op.getLhs().getDefiningOp<arith::ExtUIOp>();
+    APInt shift;
+    if (!ty || !ty.hasStaticShape() || !ty.getElementType().isInteger(64) ||
+        !ext || !getElementTypeOrSelf(ext.getIn()).isInteger(32) ||
+        !matchPattern(op.getRhs(), m_ConstantInt(&shift)) || shift != 32)
+      return failure();
+    Location loc = op.getLoc();
+    auto f32 = ty.clone(rewriter.getF32Type());
+    Value high = roundedCast(rewriter, loc, ext.getIn(), f32);
+    Value scale = rewriter.create<arith::ConstantOp>(
+        loc, DenseElementsAttr::get(f32, rewriter.getF32FloatAttr(0x1p32f)));
+    Value scaled = rewriter.create<arith::MulFOp>(loc, high, scale);
+    rewriter.replaceOp(op, roundedCast(rewriter, loc, scaled, ty));
+    return success();
+  }
+};
+
 // tl.cast(..., overflow_mode="saturate") marks the FP-to-byte conversion.
-struct FuseSaturatingRint : OpRewritePattern<annotation::MarkOp> {
+struct FuseSaturatingByteRound : OpRewritePattern<annotation::MarkOp> {
   using OpRewritePattern::OpRewritePattern;
   LogicalResult matchAndRewrite(annotation::MarkOp mark,
                                 PatternRewriter &rewriter) const override {
@@ -330,10 +379,11 @@ struct FuseSaturatingRint : OpRewritePattern<annotation::MarkOp> {
       }
     }
     rewriter.setInsertionPoint(castOp);
-    Value src = roundedInt8Source(castOp.getIn(), true, rewriter);
+    hfusion::RoundMode rounding;
+    Value src = roundedInt8Source(castOp.getIn(), true, rounding, rewriter);
     if (!src)
       return failure();
-    Value result = roundedCast(rewriter, castOp.getLoc(), src, dst);
+    Value result = roundedCast(rewriter, castOp.getLoc(), src, dst, rounding);
     rewriter.replaceOp(castOp, result);
     for (auto other : marks) {
       rewriter.modifyOpInPlace(other,
@@ -345,9 +395,10 @@ struct FuseSaturatingRint : OpRewritePattern<annotation::MarkOp> {
   }
 };
 
-// An ordinary narrowing keeps the low byte. Saturating RINT is equivalent only
-// when explicit bounds keep the rounded float within the signed byte range.
-struct FuseClampedRint : OpRewritePattern<arith::TruncIOp> {
+// An ordinary narrowing keeps the low byte. A saturating cast is equivalent
+// only when explicit bounds keep the rounded float within the signed byte
+// range.
+struct FuseClampedByteRound : OpRewritePattern<arith::TruncIOp> {
   using OpRewritePattern::OpRewritePattern;
   LogicalResult matchAndRewrite(arith::TruncIOp op,
                                 PatternRewriter &rewriter) const override {
@@ -356,10 +407,12 @@ struct FuseClampedRint : OpRewritePattern<arith::TruncIOp> {
     if (!dst || !dst.hasStaticShape() || !dst.getElementType().isInteger(8) ||
         !castOp)
       return failure();
-    Value src = roundedInt8Source(castOp.getIn(), false, rewriter);
+    hfusion::RoundMode rounding;
+    Value src = roundedInt8Source(castOp.getIn(), false, rounding, rewriter);
     if (!src)
       return failure();
-    rewriter.replaceOp(op, roundedCast(rewriter, op.getLoc(), src, dst));
+    rewriter.replaceOp(op,
+                       roundedCast(rewriter, op.getLoc(), src, dst, rounding));
     return success();
   }
 };
@@ -473,7 +526,9 @@ void TritonToHFusionPass::runOnOperation() {
   bool on910B =
       target && target.getTarget().getValue().starts_with("Ascend910B");
   if (on910B)
-    patterns.add<FuseSaturatingRint, FuseClampedRint>(&getContext());
+    patterns
+        .add<PackExactHighWord, FuseSaturatingByteRound, FuseClampedByteRound>(
+            &getContext());
 
   // Apply patterns with greedy rewriting
   // This allows patterns to return failure() without causing pass failure

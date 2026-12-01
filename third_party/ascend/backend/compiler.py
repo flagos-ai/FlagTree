@@ -86,6 +86,8 @@ def make_ttir(mod, metadata, opt):
     pm = ir.pass_manager(mod.context)
     pm.enable_debug()
     passes.common.add_inliner(pm)
+    if str(getattr(opt, "arch", "")).startswith("Ascend910B"):
+        ascend.passes.ttir.add_legalize_cast_storage(pm)
     passes.ttir.add_combine(pm)
     passes.common.add_canonicalizer(pm)
     passes.ttir.add_reorder_broadcast(pm)

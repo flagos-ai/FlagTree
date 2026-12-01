@@ -669,7 +669,17 @@ class InterpreterBuilder:
         elif padding_option == _ir.PADDING_OPTION.PAD_ZERO:
             other = TensorHandle(np.zeros_like(ptrs.data, dtype=dtype_np), dtype_tt)
         elif padding_option == _ir.PADDING_OPTION.PAD_NAN:
-            other = TensorHandle(np.full_like(ptrs.data, float('nan'), dtype=dtype_np), dtype_tt)
+            if dtype_tt.is_fp8():
+                # The interpreter stores FP8 payloads in a NumPy uint8 array.
+                nan = {
+                    tl.float8e4nv: 0x7f,
+                    tl.float8e5: 0x7e,
+                    tl.float8e4b8: 0x80,
+                    tl.float8e5b16: 0x80,
+                }[dtype_tt]
+            else:
+                nan = float("nan")
+            other = TensorHandle(np.full_like(ptrs.data, nan, dtype=dtype_np), dtype_tt)
         else:
             raise ValueError(f"unsupported padding option {padding_option}")
         return self.create_masked_load(ptrs, masks, other, cache_modifier, eviction_policy, is_volatile)
@@ -721,6 +731,13 @@ class InterpreterBuilder:
         return TensorHandle(_interpreter.atomic_rmw(rmwOp, ptr.data, val.data, mask.data, sem), val.dtype.scalar)
 
     def create_extern_elementwise(self, libName, libPath, symbol, argList, retType, isPure):
+        if symbol == "__hmf_roundf" and isPure and not libName and not libPath and len(argList) == 1:
+            x = argList[0].data
+            magnitude = np.abs(x)
+            with np.errstate(invalid="ignore"):
+                whole = np.floor(magnitude)
+                rounded = whole + (magnitude - whole >= 0.5)
+            return TensorHandle(np.copysign(rounded, x), retType.scalar)
         raise NotImplementedError("extern_elementwise not supported in interpreter mode")
 
     def create_inline_asm(self, inlineAsm, constraints, values, type, isPure, pack):
@@ -783,7 +800,17 @@ class InterpreterBuilder:
         if padding == _ir.PADDING_OPTION.PAD_ZERO:
             other = TensorHandle(np.zeros_like(ptrs.data, dtype=dtype_np), dtype_tt)
         elif padding == _ir.PADDING_OPTION.PAD_NAN:
-            other = TensorHandle(np.full_like(ptrs.data, float('nan'), dtype=dtype_np), dtype_tt)
+            if dtype_tt.is_fp8():
+                # The interpreter stores FP8 payloads in a NumPy uint8 array.
+                nan = {
+                    tl.float8e4nv: 0x7f,
+                    tl.float8e5: 0x7e,
+                    tl.float8e4b8: 0x80,
+                    tl.float8e5b16: 0x80,
+                }[dtype_tt]
+            else:
+                nan = float("nan")
+            other = TensorHandle(np.full_like(ptrs.data, nan, dtype=dtype_np), dtype_tt)
         else:
             raise ValueError(f"unsupported padding {padding}")
         return self.create_masked_load(ptrs, mask, other, cache_modifier=cache_modifier,
@@ -1095,6 +1122,10 @@ def _patch_lang_core(lang):
             return builder.get_fp8e5_ty()
         elif self.name == 'fp8e4nv':
             return builder.get_fp8e4nv_ty()
+        elif self.name == 'fp8e4b8':
+            return builder.get_fp8e4b8_ty()
+        elif self.name == 'fp8e5b16':
+            return builder.get_fp8e5b16_ty()
         elif self.name == 'fp8e4b15':
             return builder.get_fp8e4b15_ty()
         elif self.name == 'fp16':

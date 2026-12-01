@@ -69,6 +69,24 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
     tt.return %q : tensor<64xi8>
   }
 
+  // CHECK-LABEL: tt.func @fp16_rounding_modes
+  // CHECK-DAG: hfusion.cast {{.*}}round_mode<floor>{{.*}}tensor<64xf16>{{.*}}tensor<64xi8>
+  // CHECK-DAG: hfusion.cast {{.*}}round_mode<ceil>{{.*}}tensor<64xf16>{{.*}}tensor<64xi8>
+  // CHECK-DAG: hfusion.cast {{.*}}round_mode<round>{{.*}}tensor<64xf16>{{.*}}tensor<64xi8>
+  tt.func @fp16_rounding_modes(%x: tensor<64xf16>) -> (tensor<64xi8>, tensor<64xi8>, tensor<64xi8>) {
+    %f = math.floor %x : tensor<64xf16>
+    %c = math.ceil %x : tensor<64xf16>
+    %w = arith.extf %x : tensor<64xf16> to tensor<64xf32>
+    %a = tt.extern_elementwise %w {libname = "", libpath = "", pure = true, symbol = "__hmf_roundf"} : (tensor<64xf32>) -> tensor<64xf32>
+    %qf = arith.fptosi %f : tensor<64xf16> to tensor<64xi8>
+    %qc = arith.fptosi %c : tensor<64xf16> to tensor<64xi8>
+    %qa = arith.fptosi %a : tensor<64xf32> to tensor<64xi8>
+    annotation.mark %qf {overflow_mode = "saturate"} : tensor<64xi8>
+    annotation.mark %qc {overflow_mode = "saturate"} : tensor<64xi8>
+    annotation.mark %qa {overflow_mode = "saturate"} : tensor<64xi8>
+    tt.return %qf, %qc, %qa : tensor<64xi8>, tensor<64xi8>, tensor<64xi8>
+  }
+
   // CHECK-LABEL: tt.func @true_fp32
   // CHECK: hfusion.cast {{.*}}round_mode<rint>{{.*}}tensor<64xf32>{{.*}}tensor<64xf32>
   // CHECK-NOT: arith.ori
