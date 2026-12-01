@@ -179,24 +179,6 @@ def is_tle_supported(primitives: _PrimitiveArg | Iterable[_PrimitiveArg]) -> boo
     return not _unsupported_primitives(primitives)[1]
 
 
-def is_range_reorder_supported() -> bool:
-    """Whether ``tle.range(..., reorder=True | k)`` will be honored by the compiler.
-
-    Both ``reorder=True`` and ``reorder=k`` need the reorder-loop-loads step of
-    LoopUnroll, which only some builds contain, and ``FLAGTREE_REORDER_LOOP_LOADS=0``
-    drops the hint at run time. A kernel that tunes itself around the hint (a launch
-    configuration that only pays off together with it) should ask this instead of
-    probing the signature of ``tle.range``: the signature says the keyword exists,
-    not that the build acts on it. The function is absent from FlagTree builds that
-    predate ``reorder=k``; use ``getattr(tle, "is_range_reorder_supported", None)``
-    where those must be handled.
-    """
-    from triton import knobs
-    from triton._reorder_loop_loads import ENABLED
-
-    return ENABLED and knobs.language.reorder_loop_loads
-
-
 # For assertion in gems implementation
 def require_tle(primitives: _PrimitiveArg | Iterable[_PrimitiveArg]) -> None:
     backend_name, unsupported = _unsupported_primitives(primitives)
@@ -226,7 +208,6 @@ __all__ = [
     "TLE_PRIMITIVES",
     "TLEUnsupportedPrimitiveError",
     "get_supported_primitives",
-    "is_range_reorder_supported",
     "is_tle_supported",
     "primitive_name",
     "require_tle",

@@ -39,7 +39,6 @@ from ..language import constexpr, str_to_ty, tensor, tuple as tl_tuple
 from ..language.core import _unwrap_if_constexpr, base_value, base_type
 # ideally we wouldn't need any runtime component
 from ..runtime.jit import get_jit_fn_file_line, get_full_name, JITCallable, BoundConstexprFunction, ConstexprFunction, JITFunction
-from .._reorder_loop_loads import ENABLED as REORDER_LOOP_LOADS_ENABLED
 from .._utils import find_paths_if, get_iterable_path, set_iterable_path, is_namedtuple
 from .hint_manager import hint_trigger
 
@@ -1371,16 +1370,12 @@ class CodeGenerator(ast.NodeVisitor):
                 for_op.set_attr("tt.warp_specialize", self.builder.get_unit_attr())
             if disable_licm:
                 for_op.set_attr("llvm.loop_annotation", self.builder.get_disable_loop_licm_attr())
-            # flagtree reorder-loop-loads: True clusters every unrolled iteration's loads, an int k >= 1
-            # keeps them at most k iterations ahead. The hint is only emitted when this build contains
-            # the step that consumes it (python/triton/_reorder_loop_loads.py); a build without it would
-            # carry the attribute down to TTGIR and ignore it.
-            if (reorder and REORDER_LOOP_LOADS_ENABLED and knobs.language.reorder_loop_loads
-                    and _unwrap_if_constexpr(loop_unroll_factor) is not None):
-                if reorder is True:
-                    for_op.set_attr("tt.reorder", self.builder.get_bool_attr(True))
-                else:
-                    for_op.set_attr("tt.reorder", self.builder.get_int32_attr(int(reorder)))
+            # flagtree reorder-loop-loads: True moves every unrolled iteration's loads first, an int k >= 1 keeps
+            # them at most k iterations ahead
+            if reorder and knobs.language.reorder_loop_loads and _unwrap_if_constexpr(loop_unroll_factor) is not None:
+                for_op.set_attr(
+                    "tt.reorder",
+                    self.builder.get_bool_attr(True) if reorder is True else self.builder.get_int32_attr(int(reorder)))
 
             self.scf_stack.append(node)
             for_op_body = for_op.get_body(0)

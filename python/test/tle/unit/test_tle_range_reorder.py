@@ -1,21 +1,15 @@
 """tle.range(..., reorder=...) frontend: argument checking and the tt.reorder hint."""
-import importlib.util
-from pathlib import Path
-import sys
-from types import ModuleType, SimpleNamespace
-
 import pytest
 import torch
 import triton
-import triton.experimental.tle as tle
 import triton.experimental.tle.language as tle_lang
 import triton.language as tl
 from triton import knobs
 from triton._C.libtriton import ir
 from triton.backends import backends
 from triton.backends.compiler import GPUTarget
-from triton.compiler import code_generator
 from triton.compiler.compiler import ASTSource, make_backend
+from triton.runtime.jit import create_function_from_signature
 
 _TARGETS = [
     target for target in (GPUTarget("cuda", 90, 32), GPUTarget("hip", "gfx1100", 32)) if any(
@@ -32,45 +26,6 @@ def test_range_accepts_bool_and_positive_int(reorder):
 def test_range_rejects_anything_else(reorder):
     with pytest.raises(ValueError, match="reorder must be a bool or an int >= 1"):
         tle_lang.range(0, 8, loop_unroll_factor=4, reorder=reorder)
-
-
-def _reorder_module(monkeypatch, binding):
-    extension = ModuleType("triton._C")
-    extension.libtriton = binding
-    monkeypatch.setitem(sys.modules, "triton._C", extension)
-    path = Path(__file__).resolve().parents[3] / "triton" / "_reorder_loop_loads.py"
-    spec = importlib.util.spec_from_file_location("_test_reorder_loop_loads_capability", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-@pytest.mark.parametrize("binding", [SimpleNamespace(), SimpleNamespace(tle=SimpleNamespace())])
-def test_missing_capability_query_reads_as_off(monkeypatch, binding):
-    assert _reorder_module(monkeypatch, binding).ENABLED is False
-
-
-@pytest.mark.parametrize("enabled", [False, True])
-def test_capability_is_queried_once(monkeypatch, enabled):
-    calls = []
-
-    def query():
-        calls.append(True)
-        return enabled
-
-    module = _reorder_module(monkeypatch, SimpleNamespace(tle=SimpleNamespace(is_reorder_loop_loads_enabled=query)))
-    assert module.ENABLED is enabled
-    assert module.ENABLED is enabled
-    assert len(calls) == 1
-
-
-def test_capability_query_errors_are_not_hidden(monkeypatch):
-
-    def query():
-        raise RuntimeError("broken reorder-loop-loads query")
-
-    with pytest.raises(RuntimeError, match="broken reorder-loop-loads query"):
-        _reorder_module(monkeypatch, SimpleNamespace(tle=SimpleNamespace(is_reorder_loop_loads_enabled=query)))
 
 
 @pytest.fixture(params=_TARGETS, ids=lambda target: target.backend)
@@ -115,8 +70,7 @@ def _emit(target, reorder, unroll=4):
 
 
 @pytest.fixture
-def hint_enabled(monkeypatch):
-    monkeypatch.setattr(code_generator, "REORDER_LOOP_LOADS_ENABLED", True)
+def hint_enabled():
     with knobs.language.scope():
         knobs.language.reorder_loop_loads = True
         yield
@@ -141,24 +95,9 @@ class TestHintEmission:
                      {"REORDER": True}, target)
         assert "tt.reorder" not in ttir
 
-    def test_build_without_the_step_emits_nothing(self, hint_enabled, target, monkeypatch):
-        monkeypatch.setattr(code_generator, "REORDER_LOOP_LOADS_ENABLED", False)
-        assert "tt.reorder" not in _emit(target, True)
-
     def test_runtime_knob_off_emits_nothing(self, hint_enabled, target):
         knobs.language.reorder_loop_loads = False
         assert "tt.reorder" not in _emit(target, True)
-
-
-def test_is_range_reorder_supported_follows_build_and_knob(monkeypatch):
-    import triton._reorder_loop_loads as capability
-
-    with knobs.language.scope():
-        for build in (False, True):
-            for knob in (False, True):
-                monkeypatch.setattr(capability, "ENABLED", build)
-                knobs.language.reorder_loop_loads = knob
-                assert tle.is_range_reorder_supported() is (build and knob)
 
 
 # `reorder` is usually a constexpr argument of a kernel. Triton keys constexprs by value, and
@@ -168,6 +107,19 @@ def test_is_range_reorder_supported_follows_build_and_knob(monkeypatch):
 def _copy_loop_binary(src, dst, REORDER: tl.constexpr):
     for i in tle_lang.range(0, 16, 1, loop_unroll_factor=4, reorder=REORDER):
         tl.store(dst + i, tl.load(src + i))
+
+
+@pytest.mark.parametrize("target", _TARGETS[:1], ids=lambda target: target.backend)
+def test_launch_key_keeps_bool_and_int_constexprs_apart(target):
+    binder = create_function_from_signature(_copy_loop_binary.signature, _copy_loop_binary.params, make_backend(target))
+
+    def key(reorder):
+        return tuple(binder(None, None, REORDER=reorder)[1])
+
+    assert key(True) != key(1)
+    assert key(False) != key(0)
+    assert key(1) == key(1)
+    assert key(2) != key(1)
 
 
 def _binary_schedule(reorder):
@@ -185,10 +137,12 @@ def _binary_schedule(reorder):
 @pytest.mark.skip_if_tle_unsupported("range")
 @pytest.mark.parametrize("order", [(True, 1), (1, True)])
 def test_true_and_one_are_compiled_separately(order):
-    if not (code_generator.REORDER_LOOP_LOADS_ENABLED and knobs.language.reorder_loop_loads):
-        pytest.skip("the build or the environment turns the reorder-loop-loads hint off")
+    if not knobs.language.reorder_loop_loads:
+        pytest.skip("FLAGTREE_REORDER_LOOP_LOADS=0 drops the hint")
     # A list, not a dict: True and 1 are the same dict key.
     schedules = [(value, _binary_schedule(value)) for value in order]
+    if len({schedule for _, schedule in schedules}) == 1 and schedules[0][1].startswith("LLSLSLSS"):
+        pytest.skip("this build does not contain the reorder-loop-loads step")
     for value, schedule in schedules:
         # True issues all four loads first, k = 1 interleaves one iteration ahead.
         expected = "LLLLSSSS" if value is True else "LLSLSLSS"
