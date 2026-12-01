@@ -43,7 +43,7 @@ def _fp4_decode_2d(X, Y, AXIS: gl.constexpr, SIZE: gl.constexpr, DTYPE: gl.const
                                              (gl.float16, torch.float32), (gl.bfloat16, torch.float32),
                                              (gl.float16, torch.float64), (gl.bfloat16, torch.float64)])
 @pytest.mark.parametrize("signed", [False, True])
-def test_metax_fp4_to_fp_1d(dtype, out_dtype, signed, metax_device):
+def test_fp4_to_fp_1d(dtype, out_dtype, signed, metax_device):
     raw = torch.arange(259, dtype=torch.int64).remainder(256).to(torch.uint8)
     x = raw.to(metax_device)
     if signed:
@@ -64,7 +64,7 @@ def test_metax_fp4_to_fp_1d(dtype, out_dtype, signed, metax_device):
 @pytest.mark.parametrize("axis", [0, 1])
 @pytest.mark.parametrize("size", [1, 4])
 @pytest.mark.parametrize("signed", [False, True])
-def test_metax_fp4_to_fp_2d(dtype, axis, size, signed, metax_device):
+def test_fp4_to_fp_2d(dtype, axis, size, signed, metax_device):
     raw = torch.arange(256, dtype=torch.uint8).reshape(16, 16)
     x = raw.to(metax_device)
     if signed:
@@ -79,7 +79,7 @@ def test_metax_fp4_to_fp_2d(dtype, axis, size, signed, metax_device):
     assert torch.equal(output.cpu().view(torch.uint8), expected.view(torch.uint8))
 
 
-def test_metax_fp4_to_fp_diagnostic(fresh_triton_cache, monkeypatch, capfd):
+def test_fp4_to_fp_diagnostic(fresh_triton_cache, monkeypatch, capfd):
     monkeypatch.setenv("MLIR_ENABLE_DIAGNOSTICS", "warnings")
     source = GluonASTSource(_fp4_decode_1d, {"X": "*u8", "Y": "*fp16"}, {"N": 259, "DTYPE": gl.float16})
     kernel = triton.compile(source, target=GPUTarget("maca", 80, 64), options={"num_warps": 4})
@@ -88,7 +88,7 @@ def test_metax_fp4_to_fp_diagnostic(fresh_triton_cache, monkeypatch, capfd):
 
 
 @pytest.mark.parametrize("dtype", [gl.float32, gl.float64])
-def test_metax_fp4_to_fp_invalid_output(dtype, capfd):
+def test_fp4_to_fp_invalid_output(dtype, capfd):
     source = GluonASTSource(_fp4_decode_1d, {"X": "*u8", "Y": "*fp32"}, {"N": 259, "DTYPE": dtype})
     with pytest.raises(RuntimeError, match="error encountered during parsing"):
         triton.compile(source, target=GPUTarget("maca", 80, 64), options={"num_warps": 4})

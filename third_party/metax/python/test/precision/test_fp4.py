@@ -8,6 +8,8 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 from triton.compiler.errors import CompilationError
 
+from unit.language.precision_kernels import gather_test_kernel_1d
+
 
 @triton.jit
 def _copy_packed(X, Y, N: tl.constexpr, XI: tl.constexpr, XS: tl.constexpr, YI: tl.constexpr, YS: tl.constexpr):
@@ -36,7 +38,7 @@ def _unpack_storage(X, Y, WORD: tl.constexpr):
 
 
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.int32, torch.float4_e2m1fn_x2])
-def test_metax_fp4_host_device_storage(dtype, metax_device):
+def test_fp4_host_device_storage(dtype, metax_device):
     raw = torch.arange(4096, dtype=torch.int64).remainder(256).to(torch.uint8)
     source = raw.view(dtype)
     device = source.to(metax_device)
@@ -54,7 +56,7 @@ def test_metax_fp4_host_device_storage(dtype, metax_device):
     (513, 544, -1, 32, 1),
     (259, 32, 1, 35, 1),
 ])
-def test_metax_fp4_packed_copy(mode, n, xi, xs, yi, ys, metax_device):
+def test_fp4_packed_copy(mode, n, xi, xs, yi, ys, metax_device):
     # Offsets, strides and masks count containers, not logical FP4 values.
     dtype = torch.int32 if mode == "int32" else torch.uint8
     elem_bytes = dtype.itemsize
@@ -76,7 +78,7 @@ def test_metax_fp4_packed_copy(mode, n, xi, xs, yi, ys, metax_device):
 
 
 @pytest.mark.parametrize("n", [0, 1, 3, 4, 130, 259, 1024])
-def test_metax_fp4_packed_word_tail(n, metax_device):
+def test_fp4_packed_word_tail(n, metax_device):
     source = torch.arange(1088, dtype=torch.int64).remainder(256).to(torch.uint8)
     x = source.to(metax_device)
     raw = torch.full_like(x, 165)
@@ -92,7 +94,7 @@ def test_metax_fp4_packed_word_tail(n, metax_device):
 
 
 @pytest.mark.parametrize("word", [False, True])
-def test_metax_fp4_storage_nibble_order(word, metax_device):
+def test_fp4_storage_nibble_order(word, metax_device):
     raw = torch.arange(256, dtype=torch.int64).to(torch.uint8)
     x = raw.view(torch.int32) if word else raw
     output = torch.full((576, ), 165, dtype=torch.uint8, device=metax_device)
@@ -103,9 +105,7 @@ def test_metax_fp4_storage_nibble_order(word, metax_device):
 
 
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.int32])
-def test_metax_fp4_shared_gather(dtype, metax_device):
-    from test_core import gather_test_kernel_1d
-
+def test_fp4_shared_gather(dtype, metax_device):
     i = torch.arange(1024 * dtype.itemsize, dtype=torch.int64)
     raw = (i * 73 + (i // 256) * 19).remainder(256).to(torch.uint8)
     source = raw.view(dtype)
@@ -157,7 +157,7 @@ def _reference_codes(values, rounding):
 @pytest.mark.interpreter
 @pytest.mark.parametrize("dtype", ["fp16", "bf16", "fp32", "fp64"])
 @pytest.mark.parametrize("rounding", ["default", "rtne", "rtz"])
-def test_metax_fp4_encode(dtype, rounding, device):
+def test_fp4_encode(dtype, rounding, device):
     torch_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32, "fp64": torch.float64}[dtype]
     if dtype in ("fp16", "bf16"):
         values = torch.arange(65536, dtype=torch.int32).to(torch.uint16).view(torch_dtype)
@@ -191,7 +191,7 @@ def test_metax_fp4_encode(dtype, rounding, device):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("axis", [0, 1])
 @pytest.mark.parametrize("rounding", ["rtne", "rtz"])
-def test_metax_fp4_encode_axis(dtype, axis, rounding, metax_device):
+def test_fp4_encode_axis(dtype, axis, rounding, metax_device):
     table = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6., -0., -.5, -1., -1.5, -2., -3., -4., -6.], dtype=dtype)
     codes = torch.arange(512).remainder(16).reshape(16, 32)
     values = table[codes]
@@ -237,7 +237,7 @@ def _scaled(X, S, Y, M: tl.constexpr, N: tl.constexpr, AXIS: tl.constexpr, GROUP
 @pytest.mark.parametrize("axis", [0, 1])
 @pytest.mark.parametrize("grouped", [False, True])
 @pytest.mark.parametrize("signed", [False, True])
-def test_metax_fp4_scaled(dtype, axis, grouped, signed, metax_device):
+def test_fp4_scaled(dtype, axis, grouped, signed, metax_device):
     raw = torch.arange(259, dtype=torch.int64).remainder(256).to(torch.uint8).repeat(256, 1)
     width = 17 if grouped else 259
     scales = (torch.arange(256)[:, None] + 7 * torch.arange(width)[None, :]).remainder(256).to(torch.uint8)
@@ -269,7 +269,7 @@ def test_metax_fp4_scaled(dtype, axis, grouped, signed, metax_device):
     assert "llvm.mxc.cvt.pk4.f4" not in kernel.asm["llir"]
 
 
-def test_metax_fp4_public_exports():
+def test_fp4_public_exports():
     assert tl.fp_to_fp4 is tl.core.fp_to_fp4
     assert tl.fp4_to_fp_scaled is tl.core.fp4_to_fp_scaled
 
@@ -291,7 +291,7 @@ def _scaled_documented(X, S, Y, DTYPE: tl.constexpr, RAW: tl.constexpr, WIDTH: t
 @pytest.mark.parametrize("dtype", [tl.float16, tl.bfloat16])
 @pytest.mark.parametrize("raw_api", [False, True])
 @pytest.mark.parametrize("scale_mode", ["none", "grouped", "minimum"])
-def test_metax_fp4_scaled_documented(dtype, raw_api, scale_mode, metax_device):
+def test_fp4_scaled_documented(dtype, raw_api, scale_mode, metax_device):
     x = torch.arange(512, dtype=torch.int64).remainder(256).to(torch.uint8).reshape(32, 16)
     s = torch.arange(96, 128, dtype=torch.uint8)
     if scale_mode == "minimum":
@@ -321,7 +321,7 @@ def test_metax_fp4_scaled_documented(dtype, raw_api, scale_mode, metax_device):
     ("u8", "u8", tl.bfloat16, 2, 1, "scale packing dimension must be"),
     ("u8", "u8", tl.bfloat16, 1, 2, "axis 2 must be"),
 ])
-def test_metax_fp4_scaled_invalid(src, scale, dtype, width, axis, error):
+def test_fp4_scaled_invalid(src, scale, dtype, width, axis, error):
     source = ASTSource(_scaled_documented, {"X": "*" + src, "S": "*" + scale, "Y": "*bf16"},
                        {"DTYPE": dtype, "RAW": False, "WIDTH": width, "AXIS": axis})
     with pytest.raises(CompilationError, match=error):
@@ -334,7 +334,7 @@ def test_metax_fp4_scaled_invalid(src, scale, dtype, width, axis, error):
     ("fp32", "rtne", 1, 512, "axis 1 must be"),
     ("fp32", "rtne", 0, 1, "packing dimension must be even"),
 ])
-def test_metax_fp4_encode_invalid(dtype, rounding, axis, block, error):
+def test_fp4_encode_invalid(dtype, rounding, axis, block, error):
     source = ASTSource(_encode, {"X": "*" + dtype, "Y": "*u8"},
                        {"N": 512, "ROUND": rounding, "AXIS": axis, "BLOCK": block})
     with pytest.raises(CompilationError, match=error):
@@ -342,7 +342,7 @@ def test_metax_fp4_encode_invalid(dtype, rounding, axis, block, error):
 
 
 @pytest.mark.parametrize("arch", [80, 86])
-def test_metax_fp4_scaled_diagnostic(arch, fresh_triton_cache, monkeypatch, capfd):
+def test_fp4_scaled_diagnostic(arch, fresh_triton_cache, monkeypatch, capfd):
     monkeypatch.setenv("MLIR_ENABLE_DIAGNOSTICS", "warnings")
     source = ASTSource(_scaled, {"X": "*u8", "S": "*u8", "Y": "*bf16"},
                        {"M": 32, "N": 16, "AXIS": 1, "GROUPED": True, "DTYPE": tl.bfloat16})
@@ -351,7 +351,7 @@ def test_metax_fp4_scaled_diagnostic(arch, fresh_triton_cache, monkeypatch, capf
     assert "llvm.mxc.cvt.pk4.f4" not in kernel.asm["llir"]
 
 
-def test_metax_fp4_encode_diagnostic(fresh_triton_cache):
+def test_fp4_encode_diagnostic(fresh_triton_cache):
     source = ASTSource(_encode, {"X": "*fp32", "Y": "*u8"}, {"N": 512, "ROUND": "rtne", "AXIS": -1, "BLOCK": 512})
     with pytest.warns(UserWarning, match="non-native GPU software encoding"):
         kernel = triton.compile(source, target=GPUTarget("maca", 80, 64))
@@ -359,7 +359,7 @@ def test_metax_fp4_encode_diagnostic(fresh_triton_cache):
 
 
 @pytest.mark.parametrize("rounding", ["rtne", "rtz"])
-def test_metax_fp4_encode_odd_tail(rounding, metax_device):
+def test_fp4_encode_odd_tail(rounding, metax_device):
     values = torch.arange(259, dtype=torch.float32).remainder(17) - 8
     values[-1] = -0.
     codes = _reference_codes(values, rounding)
@@ -423,7 +423,7 @@ def _dot_operand(fmt, rows, k, offset, seed=None):
                                                         for a, b in (("e2m1", t), (t, "e2m1"))])
 @pytest.mark.parametrize("scale_a,scale_b,k,step", [(True, True, 128, 64), (False, True, 64, 64), (True, False, 64, 64),
                                                     (False, False, 64, 64), (False, False, 16, 16)])
-def test_metax_fp4_dot_scaled(fa, fb, scale_a, scale_b, k, step, metax_device):
+def test_fp4_dot_scaled(fa, fb, scale_a, scale_b, k, step, metax_device):
     m, n = (16, 16) if k == 16 else (32, 16)
     a, av = _dot_operand(fa, m, k, 1)
     b, bv = _dot_operand(fb, n, k, 3)
@@ -464,7 +464,7 @@ def test_metax_fp4_dot_scaled(fa, fb, scale_a, scale_b, k, step, metax_device):
 @pytest.mark.parametrize("k", [32, 96, 160])
 @pytest.mark.parametrize("scenario", ["", "fullstage"])
 @pytest.mark.parametrize("fa,fb", [("e2m1", "e2m1"), ("e2m1", "fp16"), ("e2m1", "e5m2")])
-def test_metax_fp4_dot_scaled_pipeline(block, k, scenario, fa, fb, metax_device):
+def test_fp4_dot_scaled_pipeline(block, k, scenario, fa, fb, metax_device):
     m, n, step, warps, stages = block
     a, av = _dot_operand(fa, m, k, 1, seed=3101)
     b, bv = _dot_operand(fb, n, k, 3, seed=3102)
@@ -519,7 +519,7 @@ def _dot_scaled_alias_store(A, B, Y):
     tl.store(Y + r[:, None] * 16 + c[None, :], acc)
 
 
-def test_metax_fp4_dot_scaled_alias_store(metax_device):
+def test_fp4_dot_scaled_alias_store(metax_device):
     a = torch.full((16, 32), 0x22, dtype=torch.uint8, device=metax_device)
     b = torch.full((32, 16), 0x22, dtype=torch.uint8, device=metax_device)
     out = torch.empty((16, 16), dtype=torch.float32, device=metax_device)
@@ -542,7 +542,7 @@ def _dot_scaled_dependent_load(A, B, S, Y):
     tl.store(Y + r[:, None] * 16 + c[None, :], acc)
 
 
-def test_metax_fp4_dot_scaled_dependent_load(metax_device):
+def test_fp4_dot_scaled_dependent_load(metax_device):
     a = torch.stack((torch.full((16, 16), 0x22, dtype=torch.uint8), torch.full((16, 16), 0x44,
                                                                                dtype=torch.uint8))).to(metax_device)
     b = torch.full((16, 16), 0x22, dtype=torch.uint8, device=metax_device)
@@ -567,7 +567,7 @@ def _dot_scaled_scale_codes(Y):
     tl.store(Y + p * 256 + i[:, None] * 16 + j[None, :], result)
 
 
-def test_metax_fp4_dot_scaled_scale_codes(metax_device):
+def test_fp4_dot_scaled_scale_codes(metax_device):
     # Every E2M1 value and E8M0 code, with compensating RHS scales so large
     # finite LHS values remain observable rather than overflowing the sum.
     codes = torch.arange(4096) // 256
@@ -603,7 +603,7 @@ def test_metax_fp4_dot_scaled_scale_codes(metax_device):
     "scale_zero", "bf16_subnormal", "large_scale", "scale_nan", "overflow", "fp16_small_scale", "fp8_inf", "fp8_nan",
     "fp8_scale_zero"
 ])
-def test_metax_fp4_dot_scaled_special(case, metax_device):
+def test_fp4_dot_scaled_special(case, metax_device):
     m, n, k = 16, 16, 64
     a = torch.full((m, k // 2), 0x22, dtype=torch.uint8)
     b = torch.full((k // 2, n), 0x22, dtype=torch.uint8)
@@ -694,14 +694,14 @@ def _dot_scaled_source(**kwargs):
         }, f"requires M >= 16, N >= 16 and K >= 16; got M=16, N=16, K={k}") for k in (2, 4, 8)],
 ])
 @pytest.mark.parametrize("arch", [80, 86])
-def test_metax_fp4_dot_scaled_invalid(options, error, arch):
+def test_fp4_dot_scaled_invalid(options, error, arch):
     with pytest.raises(CompilationError, match=error):
         triton.compile(_dot_scaled_source(**options), target=GPUTarget("maca", arch, 64))
 
 
 @pytest.mark.parametrize("arch", [80, 86])
 @pytest.mark.parametrize("diagnostics", ["", "warnings"])
-def test_metax_fp4_dot_scaled_diagnostic(arch, diagnostics, fresh_triton_cache, monkeypatch, capfd):
+def test_fp4_dot_scaled_diagnostic(arch, diagnostics, fresh_triton_cache, monkeypatch, capfd):
     if diagnostics:
         monkeypatch.setenv("MLIR_ENABLE_DIAGNOSTICS", diagnostics)
     else:

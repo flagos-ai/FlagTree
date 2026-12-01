@@ -34,7 +34,7 @@ def _int4_pack(X, Y, N: tl.constexpr, BLOCK: tl.constexpr = 128):
 @pytest.mark.parametrize("signed", [False, True])
 @pytest.mark.parametrize("n", [0, 1, 3, 511, 512, 513])
 @pytest.mark.parametrize("num_warps", [1, 4])
-def test_metax_int4_roundtrip(signed, n, num_warps, metax_device):
+def test_int4_roundtrip(signed, n, num_warps, metax_device):
     nbytes = triton.cdiv(n, 2)
     payload = torch.arange(nbytes, dtype=torch.int64).remainder(256).to(torch.uint8)
     if nbytes:
@@ -69,7 +69,7 @@ def test_metax_int4_roundtrip(signed, n, num_warps, metax_device):
     torch.float32,
     torch.float64,
 ])
-def test_metax_int4_unpack_cast(signed, dtype, metax_device):
+def test_int4_unpack_cast(signed, dtype, metax_device):
     payload = torch.arange(256, dtype=torch.int64).to(torch.uint8)
     output = torch.full((576, ), 73, dtype=dtype, device=metax_device)
     _int4_unpack[(2, )](payload.to(metax_device), output[32:], 512, signed)
@@ -94,7 +94,7 @@ def test_metax_int4_unpack_cast(signed, dtype, metax_device):
     "float32",
     "float64",
 ])
-def test_metax_int4_pack_cast(dtype, metax_device):
+def test_int4_pack_cast(dtype, metax_device):
     if dtype.startswith(("int", "uint")):
         info = np.iinfo(dtype)
         values = list(range(max(info.min, -256), min(info.max, 256) + 1))
