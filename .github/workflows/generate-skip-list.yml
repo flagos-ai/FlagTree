@@ -296,6 +296,15 @@ jobs:
 
   run:
     needs: backend-map
+    # A called workflow can only downgrade the caller's GITHUB_TOKEN
+    # permissions, never elevate them, so the template's open-pr job needs
+    # these granted here. Without them the run fails at startup with
+    # "The nested job 'open-pr' is requesting 'actions: read, contents:
+    # write, pull-requests: write', only 'contents: read' is allowed".
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
     uses: flagos-ai/FlagTree/.github/workflows/template-generate-skip-list.yml@main
     with:
       backend-map: ${{ needs.backend-map.outputs.map }}
