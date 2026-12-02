@@ -149,10 +149,33 @@ def _direct_ag_store(y, offsets, mask, rank, peer_ptr, ag_pe, se, WORLD: tl.cons
         REMOTE_STORE(dst + offsets, y, mask=mask)
 
 
+# fp8 AG: a row travels as H // 4 int32 words (four e4m3 codes each) plus one int32 (fp32 scale).
+@triton.jit
+def _quant_row(y, mask, FP8_MAX: tl.constexpr):
+    # per-token scale = max(amax, 1e-10) / FP8_MAX
+    s = tl.maximum(tl.max(tl.where(mask, tl.abs(y), 0.0)), 1e-10) / FP8_MAX
+    return tl.clamp(y / s, -FP8_MAX, FP8_MAX), s
+
+
+@triton.jit
+def _pack_fp8(q, BLOCK_H: tl.constexpr):
+    # four codes per int32; the shifted bytes do not overlap, so the sum is an OR
+    c4 = tl.reshape(q.to(tl.uint8, bitcast=True).to(tl.int32), (BLOCK_H // 4, 4))
+    return tl.sum(c4 << (tl.arange(0, 4) * 8)[None, :], axis=1)
+
+
+@triton.jit
+def _store_quant_row(q32_ptr, s32_ptr, row, v, wc, H4: tl.constexpr):
+    # v: the H4 + 1 words of a received row
+    tl.store(q32_ptr + row * H4 + wc, v, mask=wc < H4)
+    tl.store(s32_ptr + row + wc * 0, v, mask=wc == H4)
+
+
 @triton.jit
 def _direct_ag_finish(out_ptr, mine, flag_ptr, peer_ptr, flag_off, rank, ready, num_tokens, chunk, se, cols, mask,
                       err_ptr, max_spin, WORLD: tl.constexpr, WIDTH: tl.constexpr, dist_ctx: tl.constexpr,
-                      PEER_PTR: tl.constexpr, RECV_LOAD: tl.constexpr, SIGNAL: tl.constexpr, WAIT: tl.constexpr):
+                      PEER_PTR: tl.constexpr, RECV_LOAD: tl.constexpr, SIGNAL: tl.constexpr, WAIT: tl.constexpr,
+                      q_ptr=None, s_ptr=None, QUANT: tl.constexpr = False, BLOCK_W: tl.constexpr = 1):
     pid = tl.program_id(0)
     flags = pid * (WORLD - 1)
     for d in range(1, WORLD):
@@ -164,14 +187,23 @@ def _direct_ag_finish(out_ptr, mine, flag_ptr, peer_ptr, flag_off, rank, ready, 
         begin = tl.minimum(owner * chunk, num_tokens)
         rows = tl.minimum((owner + 1) * chunk, num_tokens) - begin
         for lr in range(pid, rows, tl.num_programs(0)):
-            v = RECV_LOAD(mine + (d - 1) * se + lr.to(tl.int64) * WIDTH + cols, mask=mask)
-            tl.store(out_ptr + (begin + lr).to(tl.int64) * WIDTH + cols, v, mask=mask)
+            if QUANT:
+                H4: tl.constexpr = WIDTH // 4
+                wc = tl.arange(0, BLOCK_W)
+                r32 = lr.to(tl.int64) * (H4 + 1)
+                v = RECV_LOAD(mine.to(tl.pointer_type(tl.int32)) + (d - 1) * (se // 2) + r32 + wc, mask=wc <= H4)
+                _store_quant_row(q_ptr.to(tl.pointer_type(tl.int32)), s_ptr.to(tl.pointer_type(tl.int32)),
+                                 (begin + lr).to(tl.int64), v, wc, H4)
+            else:
+                v = RECV_LOAD(mine + (d - 1) * se + lr.to(tl.int64) * WIDTH + cols, mask=mask)
+                tl.store(out_ptr + (begin + lr).to(tl.int64) * WIDTH + cols, v, mask=mask)
 
 
 @triton.jit
 def _ring_ag_finish(out_ptr, mine, nxt, my_flag, succ_flag, ring, p, base, num_tokens, chunk, se, cols, mask,
                     err_ptr, max_spin, WORLD: tl.constexpr, WIDTH: tl.constexpr, RECV_LOAD: tl.constexpr,
-                    REMOTE_STORE: tl.constexpr, SIGNAL: tl.constexpr, WAIT: tl.constexpr):
+                    REMOTE_STORE: tl.constexpr, SIGNAL: tl.constexpr, WAIT: tl.constexpr, q_ptr=None, s_ptr=None,
+                    QUANT: tl.constexpr = False, BLOCK_W: tl.constexpr = 1):
     pid = tl.program_id(0)
     G = tl.num_programs(0)
     SIGNAL(succ_flag, base + 1)
@@ -182,11 +214,21 @@ def _ring_ag_finish(out_ptr, mine, nxt, my_flag, succ_flag, ring, p, base, num_t
         b = tl.minimum(k * chunk, num_tokens)
         n = tl.minimum((k + 1) * chunk, num_tokens) - b
         for lr in range(pid, n, G):
-            row = lr.to(tl.int64) * WIDTH
-            v = RECV_LOAD(mine + (t - 1) * se + row + cols, mask=mask)
-            tl.store(out_ptr + (b + lr).to(tl.int64) * WIDTH + cols, v, mask=mask)
-            if t < WORLD - 1:
-                REMOTE_STORE(nxt + t * se + row + cols, v, mask=mask)
+            if QUANT:
+                H4: tl.constexpr = WIDTH // 4
+                wc = tl.arange(0, BLOCK_W)
+                r32 = lr.to(tl.int64) * (H4 + 1)
+                v = RECV_LOAD(mine.to(tl.pointer_type(tl.int32)) + (t - 1) * (se // 2) + r32 + wc, mask=wc <= H4)
+                _store_quant_row(q_ptr.to(tl.pointer_type(tl.int32)), s_ptr.to(tl.pointer_type(tl.int32)),
+                                 (b + lr).to(tl.int64), v, wc, H4)
+                if t < WORLD - 1:
+                    REMOTE_STORE(nxt.to(tl.pointer_type(tl.int32)) + t * (se // 2) + r32 + wc, v, mask=wc <= H4)
+            else:
+                row = lr.to(tl.int64) * WIDTH
+                v = RECV_LOAD(mine + (t - 1) * se + row + cols, mask=mask)
+                tl.store(out_ptr + (b + lr).to(tl.int64) * WIDTH + cols, v, mask=mask)
+                if t < WORLD - 1:
+                    REMOTE_STORE(nxt + t * se + row + cols, v, mask=mask)
         if t < WORLD - 1:
             SIGNAL(succ_flag, base + t + 1)
 
@@ -199,7 +241,9 @@ def rs_norm_ag_kernel(
     x_ptr,  # [T, H] partial sums
     res_ptr,  # [rows of this rank, H], updated in place
     w_ptr,  # [H]
-    out_ptr,  # [T, H], may alias x
+    out_ptr,  # [T, H], may alias x; QUANT: [rows of this rank, H]
+    q_ptr,  # QUANT: [T, H] fp8 of the normed rows
+    s_ptr,  # QUANT: [T] fp32 scale of every row of q
     buf_ptr,  # local data slots (start of the shared buffer), x dtype
     flag_ptr,  # local flags: [pid] for ring, [pid, source slot] for twoshot
     peer_ptr,  # int64 [W], every rank's buffer (IPC path)
@@ -224,6 +268,9 @@ def rs_norm_ag_kernel(
     BLOCK_H: tl.constexpr,
     TWO_SHOT: tl.constexpr,
     DO_AG: tl.constexpr,  # False: stop after the norm, out holds only my rows
+    QUANT: tl.constexpr,  # AG per-token fp8 codes + scale of the normed rows instead of the rows
+    FP8_MAX: tl.constexpr,
+    BLOCK_W: tl.constexpr,  # QUANT: >= H / 4 + 1, the int32 words of a row on the wire
     PEER_PTR: tl.constexpr,
     RECV_LOAD: tl.constexpr,
     REMOTE_STORE: tl.constexpr,
@@ -236,6 +283,7 @@ def rs_norm_ag_kernel(
     cols = tl.arange(0, BLOCK_H)
     m = cols < H
     dt = x_ptr.dtype.element_ty
+    H4: tl.constexpr = H // 4
 
     seq, parity, base = _epoch_begin(call_state_ptr, host_parity, host_base, DEVICE_EPOCH)
     pe = parity.to(tl.int64) * parity_elems
@@ -313,7 +361,26 @@ def rs_norm_ag_kernel(
         rrms = 1 / tl.sqrt(tl.sum(x * x) / H + eps)
         tl.store(res_ptr + row + cols, x.to(dt), mask=m)
         y = (x * rrms * w).to(dt)
-        if DO_AG:
+        if QUANT:
+            tl.store(out_ptr + row + cols, y, mask=m)
+            q, sc = _quant_row(y.to(tl.float32), m, FP8_MAX)
+            words = _pack_fp8(q.to(q_ptr.dtype.element_ty), BLOCK_H)
+            wi = tl.arange(0, BLOCK_H // 4)
+            wm = wi < H4
+            r32 = lr.to(tl.int64) * (H4 + 1)
+            tl.store(q_ptr.to(tl.pointer_type(tl.int32)) + (mb + lr).to(tl.int64) * H4 + wi, words, mask=wm)
+            tl.store(s_ptr + mb + lr, sc)
+            scale_word = sc.to(tl.int32, bitcast=True)
+            if TWO_SHOT:
+                _direct_ag_store(words, r32 + wi, wm, rank, peer_ptr, (pe + ag_offset) // 2, se // 2, WORLD, dist_ctx,
+                                 PEER_PTR, REMOTE_STORE)
+                _direct_ag_store(scale_word, r32 + H4, True, rank, peer_ptr, (pe + ag_offset) // 2, se // 2, WORLD,
+                                 dist_ctx, PEER_PTR, REMOTE_STORE)
+            else:
+                nxt32 = nxt.to(tl.pointer_type(tl.int32)) + ag_offset // 2
+                REMOTE_STORE(nxt32 + r32 + wi, words, mask=wm)
+                REMOTE_STORE(nxt32 + r32 + H4, scale_word, mask=True)
+        elif DO_AG:
             tl.store(out_ptr + g + cols, y, mask=m)
             if TWO_SHOT:
                 _direct_ag_store(y, row + cols, m, rank, peer_ptr, pe + ag_offset, se, WORLD, dist_ctx, PEER_PTR,
@@ -326,11 +393,12 @@ def rs_norm_ag_kernel(
     if DO_AG:
         if TWO_SHOT:
             _direct_ag_finish(out_ptr, mine + ag_offset, flag_ptr, peer_ptr, flag_off, rank, base + 2, num_tokens,
-                              chunk, se, cols, m, err_ptr, max_spin, WORLD, H, dist_ctx, PEER_PTR, RECV_LOAD, SIGNAL, WAIT)
+                              chunk, se, cols, m, err_ptr, max_spin, WORLD, H, dist_ctx, PEER_PTR, RECV_LOAD, SIGNAL,
+                              WAIT, q_ptr, s_ptr, QUANT, BLOCK_W)
         else:
             _ring_ag_finish(out_ptr, mine + ag_offset, nxt + ag_offset, my_flag, succ_flag, ring, p, base + steps,
                             num_tokens, chunk, se, cols, m, err_ptr, max_spin, WORLD, H, RECV_LOAD, REMOTE_STORE,
-                            SIGNAL, WAIT)
+                            SIGNAL, WAIT, q_ptr, s_ptr, QUANT, BLOCK_W)
         _epoch_end(call_state_ptr, seq, base, 2 * steps, DEVICE_EPOCH)
     else:
         _epoch_end(call_state_ptr, seq, base, steps, DEVICE_EPOCH)
@@ -811,6 +879,9 @@ class fused_rs_add_rms_norm_ag:
 
     gather=True (default): RS + add + RMSNorm + AG, replaces all_reduce + add norm.
     gather=False: RS + add + RMSNorm only, every rank keeps its normed rows.
+    quant=True (gather=True only): the AG carries per-token float8_e4m3fn codes of the normed rows and
+    their fp32 scale, max(amax, 1e-10) / 448, instead of the rows: half the bytes. Returns
+    (out, q, scale); out holds only the normed rows of this rank, q is [T, H], scale [T, 1].
     """
 
     @staticmethod
@@ -836,11 +907,15 @@ class fused_rs_add_rms_norm_ag:
         eps: float,
         out: Optional[torch.Tensor] = None,
         gather: bool = True,
-    ) -> torch.Tensor:
+        quant: bool = False,
+        q: Optional[torch.Tensor] = None,
+        scale: Optional[torch.Tensor] = None,
+    ):
         """x: [T, H] partial sums, residual: this rank's rows (updated in place).
         gather=True: returns the normed full [T, H], written into x unless `out` is given.
         gather=False: returns the normed rows of this rank [e - b, H], written into
-        x[b:e] unless `out` is given."""
+        x[b:e] unless `out` is given.
+        quant=True: returns (out [e - b, H], q [T, H] float8_e4m3fn, scale [T, 1] float32)."""
         comm = self.comm
         T, H = x.shape
         W = comm.world_size
@@ -853,12 +928,21 @@ class fused_rs_add_rms_norm_ag:
             raise ValueError(f"residual must hold rows [{b}, {e}), got {tuple(residual.shape)}")
         if not (x.is_contiguous() and residual.is_contiguous() and weight.is_contiguous()):
             raise ValueError("tensors must be contiguous")
+        if quant and not (gather and x.element_size() == 2 and H % 4 == 0):
+            # a row is H / 4 int32 words + a scale, and has to fit the H 16-bit elements of a slot row
+            raise ValueError("quant needs gather=True, a 16-bit x and H % 4 == 0")
+        full = gather and not quant
         if out is None:
-            out = x if gather else x[b:e]
-        elif tuple(out.shape) != ((T, H) if gather else (e - b, H)) or not out.is_contiguous():
+            out = x if full else x[b:e]
+        elif tuple(out.shape) != ((T, H) if full else (e - b, H)) or not out.is_contiguous():
             raise ValueError(f"bad out shape {tuple(out.shape)}")
+        if quant:
+            q = torch.empty((T, H), dtype=torch.float8_e4m3fn, device=x.device) if q is None else q
+            scale = torch.empty((T, 1), dtype=torch.float32, device=x.device) if scale is None else scale
+            if q.dtype != torch.float8_e4m3fn:
+                raise ValueError(f"q must be float8_e4m3fn, got {q.dtype}")
         if T == 0:
-            return out
+            return (out, q, scale) if quant else out
 
         nchan, grid = comm.launch_shape(T)
         steps = 1 if comm.mode == "twoshot" else W - 1
@@ -869,6 +953,8 @@ class fused_rs_add_rms_norm_ag:
             residual if residual.numel() else x,
             weight,
             out if out.numel() else x,
+            q if quant else x,
+            scale if quant else x,
             self.data,
             comm.flags,
             comm.peers,
@@ -888,11 +974,14 @@ class fused_rs_add_rms_norm_ag:
             H=H,
             BLOCK_H=BLOCK_H,
             DO_AG=gather,
+            QUANT=quant,
+            FP8_MAX=torch.finfo(torch.float8_e4m3fn).max,
+            BLOCK_W=triton.next_power_of_2(H // 4 + 1),
             num_warps=comm.platform.num_warps(BLOCK_H),
             **epoch,
             **comm.launch_args(),
         )
-        return out
+        return (out, q, scale) if quant else out
 
 
 class fused_qkv_norm_ag:
@@ -1035,6 +1124,48 @@ def _check_rs(op, T, weight, eps, gather, seed):
     _assert_close(residual, ref_res)
 
 
+def _check_quant(op, T, weight, eps, seed):
+    comm = op.comm
+    W, H, dt = comm.world_size, op.hidden_size, op.dtype
+    b, e = comm.row_range(T)
+    xs = [_rank_input(r, T, H, dt, seed) for r in range(W)]
+    residual_full = _shared_input(T, H, dt, seed)
+    x, residual = xs[comm.rank].clone(), residual_full[b:e].clone()
+    out, q, scale = op(x, residual, weight, eps, quant=True)
+    torch.cuda.synchronize()
+    # the normed rows of this rank are what the plain call returns, up to rounding
+    z = torch.stack(xs).float().sum(0) + residual_full.float()
+    ref_out = _rms(z, weight, eps).to(dt)
+    _assert_close(out, ref_out[b:e])
+    # every rank must hold exactly what the owner of a row quantized
+    q_all = [torch.empty_like(q.view(torch.uint8)) for _ in range(W)]
+    s_all = [torch.empty_like(scale) for _ in range(W)]
+    dist.all_gather(q_all, q.view(torch.uint8).contiguous())
+    dist.all_gather(s_all, scale.contiguous())
+    if not all(torch.equal(a, q_all[0]) for a in q_all) or not all(torch.equal(a, s_all[0]) for a in s_all):
+        raise AssertionError(f"T={T} fp8 AG: ranks hold different q / scale")
+    # reference: quantize the normed rows this rank returned, they are what the kernel quantized. A code may differ
+    # only where the exact quotient sits on the midpoint of two adjacent codes: the fp32 division of the two
+    # implementations then differs by an ulp and the tie goes the other way. +0 and -0 are the same value.
+    if out.numel() == 0:  # trailing ranks own no rows
+        return
+    fmax = torch.finfo(torch.float8_e4m3fn).max
+    ref_s = out.float().abs().amax(-1, keepdim=True).clamp_min(1e-10) / fmax
+    quotient = (out.float() / ref_s).clamp(-fmax, fmax)
+    ref_q, mine_q = quotient.to(torch.float8_e4m3fn), q[b:e]
+    if (ref_s - scale[b:e]).abs().div(ref_s).max().item() > 1e-5:
+        raise AssertionError(f"T={T} fp8 AG: scale differs from the reference")
+    differ = ref_q.float() != mine_q.float()
+    rb, gb = ref_q.view(torch.uint8).short(), mine_q.view(torch.uint8).short()
+    adjacent = (((rb & 0x7F) - (gb & 0x7F)).abs() == 1) & ((rb ^ gb) & 0x80 == 0)
+    midpoint = (ref_q.float() + mine_q.float()) / 2
+    on_tie = (quotient - midpoint).abs() <= 1e-6 * midpoint.abs()
+    bad = differ & ~(adjacent & on_tie)
+    if bad.any():
+        raise AssertionError(f"T={T} fp8 AG: {bad.sum().item()} / {mine_q.numel()} codes differ from the reference "
+                             f"away from a rounding tie")
+
+
 def _check_qkv(op, T, qw, kvw, eps, seed):
     comm = op.comm
     b, e = comm.row_range(T)
@@ -1138,11 +1269,12 @@ def main():
         _check_rs(rs, T, weight, eps, gather=True, seed=1)
         _check_qkv(qkv, T, qw, kvw, eps, seed=2)
         _check_rs(rs, T, weight, eps, gather=False, seed=3)
+        _check_quant(rs, T, weight, eps, seed=4)
     errs = torch.tensor(comm.errors(), device="cuda")
     dist.all_reduce(errs)
     if errs.item():
         raise RuntimeError(f"{errs.item()} wait timeouts")
-    log(f"correctness: rs+norm+ag / qkv norm+ag / rs+norm, T={sizes} up and down: pass")
+    log(f"correctness: rs+norm+ag / qkv norm+ag / rs+norm / rs+norm+fp8 ag, T={sizes} up and down: pass")
 
     fg = None
     fg_path = os.environ.get("COMPARE_FLAGGEMS")
@@ -1187,6 +1319,7 @@ def main():
         r = {"T": T}
         r["tle_rs_norm_ag_us"] = _bench(lambda: rs(x, residual, weight, eps, out=out), iters)
         r["tle_rs_norm_us"] = _bench(lambda: rs(x, residual, weight, eps, out=out_s, gather=False), iters)
+        r["tle_rs_norm_fp8_ag_us"] = _bench(lambda: rs(x, residual, weight, eps, out=out_s, quant=True), iters)
         r["tle_qkv_norm_ag_us"] = _bench(lambda: qkv(xq, T, qw, eps, kvw, eps, out=qkv_out), iters)
         r["nccl_ar_us"] = _bench(lambda: dist.all_reduce(xt), iters)
         r["nccl_ar_norm_us"] = _bench(nccl_ar_norm, iters)
@@ -1202,6 +1335,7 @@ def main():
         log(f"T={T:5d} | rs+norm+ag: flagtree {r['tle_rs_norm_ag_us']:7.1f}{fgs} AR+norm {r['nccl_ar_norm_us']:7.1f}"
             f" (AR {r['nccl_ar_us']:7.1f}) | rs+norm: flagtree {r['tle_rs_norm_us']:7.1f}"
             + (f" FlagGems {r['fg_rs_norm_us']:7.1f}" if fg else "") +
+            f" | rs+norm+fp8 ag {r['tle_rs_norm_fp8_ag_us']:7.1f}"
             f" | qkv norm+ag: flagtree {r['tle_qkv_norm_ag_us']:7.1f}{fgq} AG+norm {r['nccl_ag_norm_us']:7.1f}  (us)")
     errs = torch.tensor(comm.errors() + (sum(o.errors() for o in fg) if fg else 0), device="cuda")
     dist.all_reduce(errs)
