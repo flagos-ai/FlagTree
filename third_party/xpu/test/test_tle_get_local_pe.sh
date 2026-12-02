@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-export FLAGCX_XPU_DEVICE_HOME="${FLAGCX_XPU_DEVICE_HOME:-${XPU_HOME:-${XPU_SDK_HOME:-${DEVICE_HOME:-/usr/local/xpu}}}}"
+export FLAGCX_XPU_DEVICE_HOME="${FLAGCX_XPU_DEVICE_HOME:-${XPU_HOME:-${XPU_SDK_HOME:-${DEVICE_HOME:-/usr/local/xre}}}}"
 export FLAGCX_XPU_CCL_HOME="${FLAGCX_XPU_CCL_HOME:-${XCCL_HOME:-${BKCL_HOME:-${CCL_HOME:-/usr/local/xccl}}}}"
 xpu_home="${FLAGCX_XPU_DEVICE_HOME}"
 xccl_home="${FLAGCX_XPU_CCL_HOME}"

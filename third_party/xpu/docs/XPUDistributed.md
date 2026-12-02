@@ -31,7 +31,7 @@ The two-device tests were validated with XRE 5.37.1.0 and XCCL 4a9d27ec.
 | `~/.flagtree/xpu/sdk/xccl` | `include/bkcl.h`, `include/xshmem/`, `so/libbkcl.so`, and `lib/libxshmem_device.a` |
 
 The SDK paths can be directories or symlinks to installed SDKs. When the
-corresponding cache path is absent, setup can also use `/usr/local/xpu` or
+corresponding cache path is absent, setup can also use `/usr/local/xre` or
 `/usr/local/xccl`.
 `FLAGTREE_CACHE_DIR` can replace `~/.flagtree`. For SDKs in other locations,
 set `FLAGCX_XPU_DEVICE_HOME` or `FLAGCX_XPU_CCL_HOME`.
@@ -74,7 +74,7 @@ bash third_party/xpu/test/test_tle_signal_wait.sh
 ```
 
 Use the same Python environment as the install. Each script defaults to
-`/usr/local/xpu` and `/usr/local/xccl`, configures the SDK library paths, and
+`/usr/local/xre` and `/usr/local/xccl`, configures the SDK library paths, and
 launches two local ranks. Set `FLAGCX_XPU_DEVICE_HOME` and `FLAGCX_XPU_CCL_HOME`
 to use other SDK directories. Pass `debug` to a script to stream FlagCX diagnostics.
 

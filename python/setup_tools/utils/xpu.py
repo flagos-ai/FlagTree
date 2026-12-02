@@ -98,7 +98,7 @@ def _resolve_flagcx_toolchain(cache_dir):
                          if os.environ.get(key)), None)
     xccl_override = next((os.environ[key] for key in ("FLAGCX_XPU_CCL_HOME", "XCCL_HOME", "BKCL_HOME", "CCL_HOME")
                           if os.environ.get(key)), None)
-    sdk_path = Path(xre_override or (default_xre if default_xre.is_dir() else "/usr/local/xpu")).expanduser()
+    sdk_path = Path(xre_override or (default_xre if default_xre.is_dir() else "/usr/local/xre")).expanduser()
     ccl_path = Path(xccl_override or (default_xccl if default_xccl.is_dir() else "/usr/local/xccl")).expanduser()
     if not _has_xpu_sdk(sdk_path):
         raise FileNotFoundError(f"XPU FlagCX needs include/xpu/runtime.h and so/libxpurt.so under {sdk_path}. "
