@@ -9,6 +9,9 @@
 #include "bishengir/Dialect/HFusion/IR/HFusion.h"
 #include "bishengir/Dialect/HFusion/IR/HFusionImpl.h"
 #include "bishengir/Dialect/Tensor/IR/TensorImpl.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/Pass/Pass.h"
@@ -28,6 +31,111 @@ using namespace mlir;
 using namespace hfusion;
 
 namespace {
+FailureOr<Value> decomposeMaskedHistogram(OpBuilder &b,
+                                          hfusion::HistogramOp op) {
+  Value input = op.getInput();
+  Value mask = op.getMask();
+  if (!mask)
+    return failure();
+
+  auto inTy = dyn_cast<RankedTensorType>(input.getType());
+  auto outTy = dyn_cast<RankedTensorType>(op.getOutput().getType());
+  auto maskTy = dyn_cast<RankedTensorType>(mask.getType());
+  if (!inTy || !outTy || !maskTy || inTy.getRank() != 1 ||
+      outTy.getRank() != 1 || !isa<IntegerType>(inTy.getElementType()) ||
+      !isa<IntegerType>(outTy.getElementType()))
+    return failure();
+
+  OpBuilder::InsertionGuard guard(b);
+  b.setInsertionPoint(op);
+
+  Location loc = op.getLoc();
+  auto inputBins = static_cast<int64_t>(op.getNumBins());
+  Type outEltTy = outTy.getElementType();
+  Type idxTy = b.getIndexType();
+
+  auto cstIdx = [&](int64_t v) -> Value {
+    return b.create<arith::ConstantIndexOp>(loc, v);
+  };
+  auto cstOut = [&](int64_t v) -> Value {
+    return b.create<arith::ConstantOp>(loc, b.getIntegerAttr(outEltTy, v));
+  };
+  auto cstInZero = [&](Value src) -> Value {
+    auto ty = cast<IntegerType>(src.getType());
+    return b.create<arith::ConstantOp>(loc, b.getIntegerAttr(ty, 0));
+  };
+
+  Value c0 = cstIdx(0);
+  Value c1 = cstIdx(1);
+  Value bins = cstIdx(inputBins);
+  Value oneOut = cstOut(1);
+  Value zeroOut = cstOut(0);
+
+  Value histEmpty = b.create<tensor::EmptyOp>(loc, outTy.getShape(), outEltTy);
+  Value histInit =
+      b.create<linalg::FillOp>(loc, zeroOut, histEmpty).getResult(0);
+
+  // Vector predicates can have a packed representation on Ascend. Materialize
+  // one integer per input element before extracting predicates in the loop.
+  SmallVector<Value> dynamicSizes;
+  for (int64_t dim = 0; dim < maskTy.getRank(); ++dim) {
+    if (maskTy.isDynamicDim(dim))
+      dynamicSizes.push_back(b.create<tensor::DimOp>(loc, mask, dim));
+  }
+  Value maskEmpty = b.create<tensor::EmptyOp>(loc, maskTy.getShape(),
+                                              b.getI32Type(), dynamicSizes);
+  Value zeroMask = b.create<arith::ConstantOp>(loc, b.getI32IntegerAttr(0));
+  Value oneMask = b.create<arith::ConstantOp>(loc, b.getI32IntegerAttr(1));
+  Value zeros = b.create<linalg::FillOp>(loc, zeroMask, maskEmpty).getResult(0);
+  Value ones = b.create<linalg::FillOp>(loc, oneMask, maskEmpty).getResult(0);
+  Value maskAsInt = b.create<arith::SelectOp>(loc, mask, ones, zeros);
+
+  Value ub = inTy.hasStaticShape() ? cstIdx(inTy.getDimSize(0))
+                                   : b.create<tensor::DimOp>(loc, input, 0);
+
+  auto forOp = b.create<scf::ForOp>(loc, c0, ub, c1, ValueRange{histInit});
+  {
+    OpBuilder::InsertionGuard bodyGuard(b);
+    b.setInsertionPointToStart(forOp.getBody());
+
+    Value i = forOp.getInductionVar();
+    Value hist = forOp.getRegionIterArg(0);
+
+    Value elem = b.create<tensor::ExtractOp>(loc, input, ValueRange{i});
+    Value isNeg = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, elem,
+                                          cstInZero(elem));
+    Value elemIdx = b.create<arith::IndexCastUIOp>(loc, idxTy, elem);
+    Value posIdx = b.create<arith::SelectOp>(loc, isNeg, c0, elemIdx);
+    Value outRange =
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::uge, posIdx, bins);
+    Value safeIdx = b.create<arith::SelectOp>(loc, outRange, c0, posIdx);
+
+    Value maskElement =
+        b.create<tensor::ExtractOp>(loc, maskAsInt, ValueRange{i});
+    Value maskCond = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne,
+                                             maskElement, zeroMask);
+
+    Value skipCond = b.create<arith::OrIOp>(loc, isNeg, outRange);
+    Value trueVal = b.create<arith::ConstantOp>(loc, b.getBoolAttr(true));
+    Value writeMask = b.create<arith::AndIOp>(
+        loc, maskCond, b.create<arith::XOrIOp>(loc, skipCond, trueVal));
+
+    Value oldVal = b.create<tensor::ExtractOp>(loc, hist, ValueRange{safeIdx});
+    Value newVal = b.create<arith::AddIOp>(loc, oldVal, oneOut);
+
+    // Select the bin value before insertion so there is only one loop-carried
+    // histogram buffer and a masked element performs an unchanged write.
+    Value selectedVal =
+        b.create<arith::SelectOp>(loc, writeMask, newVal, oldVal);
+    Value resultHist =
+        b.create<tensor::InsertOp>(loc, selectedVal, hist, ValueRange{safeIdx});
+
+    b.create<scf::YieldOp>(loc, resultHist);
+  }
+
+  return forOp.getResult(0);
+}
+
 struct TritonModToHFusionConversion : OpRewritePattern<triton::ascend::ModOp> {
   using OpRewritePattern<triton::ascend::ModOp>::OpRewritePattern;
 
@@ -70,8 +178,8 @@ struct TritonHistogramToHFusionConversion
 
     auto numBinsAttr = rewriter.getI64IntegerAttr(numBins);
 
-    auto newOp = rewriter.create<hfusion::HistogramOp>(loc, resultType, input,
-                                                       numBinsAttr, Value());
+    auto newOp = rewriter.create<hfusion::HistogramOp>(
+        loc, resultType, input, numBinsAttr, op.getMask());
 
     rewriter.replaceOp(op, newOp.getResult());
     return success();
@@ -229,7 +337,26 @@ void TritonToHFusionPass::runOnOperation() {
   // This allows patterns to return failure() without causing pass failure
   if (failed(applyPatternsGreedily(module, std::move(patterns)))) {
     signalPassFailure();
+    return;
   }
+
+  // Decompose masked histograms directly in TritonToHFusion before handing
+  // them to external CANN compilers that may still contain the older
+  // decomposition.
+  IRRewriter rewriter(&getContext());
+  auto result = module.walk([&](hfusion::HistogramOp op) {
+    if (!op.getMask())
+      return WalkResult::advance();
+    auto decomposed = decomposeMaskedHistogram(rewriter, op);
+    if (failed(decomposed)) {
+      op.emitError("failed to decompose masked histogram");
+      return WalkResult::interrupt();
+    }
+    rewriter.replaceOp(op, *decomposed);
+    return WalkResult::advance();
+  });
+  if (result.wasInterrupted())
+    signalPassFailure();
 }
 
 std::unique_ptr<OperationPass<ModuleOp>>
