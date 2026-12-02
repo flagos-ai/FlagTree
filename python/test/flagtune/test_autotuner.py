@@ -66,33 +66,53 @@ def test_enabled_flagtune_propagates_identity_failure(monkeypatch):
         tuner.prune_configs({})
 
 
-def test_ranked_configs_keep_original_launch_options_and_hooks(monkeypatch):
+@pytest.mark.parametrize(("top_k", "expected"), [
+    (1, [2]),
+    (2, [2, 4]),
+    (3, [2, 4, 1]),
+    (4, [2, 4, 1, 3]),
+    (10, [2, 4, 1, 3, 5]),
+])
+def test_top_k_limits_original_configs_and_preserves_hooks(monkeypatch, top_k, expected):
     from triton.flagtune.contract.operator_schema import parse_operator_config
     from triton.flagtune.runtime import proposer
 
     identity = ModelIdentity("huawei-ascend910b4", "test/add", "general", "bf16")
     variant = parse_operator_config({
         "op_id": identity.op_id,
-        "variants":
-        {"general": {
-            "inputs": {"N": {}},
-            "params": {"BLOCK": {"values": [32, 64]}},
-            "features": ["BLOCK"],
-        }},
+        "variants": {
+            "general": {
+                "inputs": {"N": {}},
+                "params": {"BLOCK": {"values": [32, 64]}, "num_stages": {"values": [2, 3]}},
+                "features": ["BLOCK"],
+            }
+        },
     }).get_variant("general")
     model = SimpleNamespace(predict=lambda matrix: matrix[:, 0])
     monkeypatch.setattr(proposer, "load_model_bundle",
                         lambda *a, **kw: SimpleNamespace(variant=variant, predictor=model))
-    monkeypatch.setattr(proposer, "_TOP_K_CACHE", 1)
+    monkeypatch.setattr(proposer, "_TOP_K_CACHE", None)
+    monkeypatch.setenv("FLAGTUNE_TOP_K", str(top_k))
     monkeypatch.delenv("FLAGTUNE_DISABLE_OPS", raising=False)
     monkeypatch.setattr("triton.flagtune.is_enabled", lambda: True)
 
     hooks = []
     launches = []
-    slower = triton.Config({"BLOCK": 64, "EXTRA": 1}, num_stages=2, pre_hook=lambda args: hooks.append("slower"))
-    faster = triton.Config({"BLOCK": 64, "EXTRA": 2}, num_stages=4, maxnreg=32, ir_override="test.ttir",
-                           pre_hook=lambda args: hooks.append("faster"))
-    configs = [triton.Config({"BLOCK": 64, "EXTRA": 0}), triton.Config({"BLOCK": 32}), slower, faster]
+
+    def config(block, stages, extra):
+        return triton.Config({"BLOCK": block, "EXTRA": extra}, num_stages=stages, maxnreg=32, ir_override="test.ttir",
+                             pre_hook=lambda args: hooks.append(extra))
+
+    # EXTRA is outside the schema. Each of the two higher-scoring groups
+    # (BLOCK=64, num_stages=2 or 3) contains two candidates after pruning.
+    configs = [
+        config(64, 2, 0),  # removed by early_config_prune
+        config(32, 2, 1),
+        config(64, 2, 2),
+        config(64, 2, 3),
+        config(64, 3, 4),
+        config(64, 3, 5),
+    ]
 
     @flagtune(configs=configs, key=["N"], op_id=identity.op_id, variant=identity.variant,
               prune_configs_by={"early_config_prune": lambda candidates, args, **kw: candidates[1:]})
@@ -102,7 +122,7 @@ def test_ranked_configs_keep_original_launch_options_and_hooks(monkeypatch):
 
     def measure(launch, quantiles):
         launch()
-        return [1.0 if launches[-1]["EXTRA"] == 2 else 2.0]
+        return [10.0 - launches[-1]["EXTRA"]]
 
     monkeypatch.setattr(kernel, "_runtime_identity", lambda kwargs: identity)
     kernel.do_bench = measure
@@ -111,6 +131,8 @@ def test_ranked_configs_keep_original_launch_options_and_hooks(monkeypatch):
     kernel.run(128)
     kernel.run(128)
 
-    assert kernel.best_config is faster
-    assert hooks == ["slower", "faster", "faster", "faster"]
-    assert launches == [slower.all_kwargs(), faster.all_kwargs(), faster.all_kwargs(), faster.all_kwargs()]
+    winner = max(expected)
+    assert kernel.best_config is configs[winner]
+    # Initial candidate benchmarks, the winning launch, and a cache hit.
+    assert hooks == expected + [winner, winner]
+    assert launches == [configs[i].all_kwargs() for i in hooks]
