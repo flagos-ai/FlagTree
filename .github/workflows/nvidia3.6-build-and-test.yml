@@ -99,6 +99,156 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           backend: nvidia
 
+      - name: CommonIR A1 paired evidence
+        if: ${{ github.event.pull_request.number == 1845 && steps.check_backend.outputs.should_skip != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          source ~/env.sh
+          ulimit -c 0
+          export CLANG=/usr/local/lib/python3.12/dist-packages/mlir/llvm_artifact/bin/clang-22
+          python3 .github/scripts/commonir_evidence.py A1
+
+      - name: CommonIR D1 paired evidence
+        if: ${{ github.event.pull_request.number == 1845 && steps.check_backend.outputs.should_skip != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          source ~/env.sh
+          ulimit -c 0
+          export CLANG=/usr/local/lib/python3.12/dist-packages/mlir/llvm_artifact/bin/clang-22
+          python3 .github/scripts/commonir_evidence.py D1
+
+      - name: CommonIR D2 paired evidence
+        if: ${{ github.event.pull_request.number == 1845 && steps.check_backend.outputs.should_skip != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          source ~/env.sh
+          ulimit -c 0
+          export CLANG=/usr/local/lib/python3.12/dist-packages/mlir/llvm_artifact/bin/clang-22
+          python3 .github/scripts/commonir_evidence.py D2
+
+      - name: CommonIR B1 paired evidence
+        if: ${{ github.event.pull_request.number == 1845 && steps.check_backend.outputs.should_skip != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          source ~/env.sh
+          ulimit -c 0
+          export CLANG=/usr/local/lib/python3.12/dist-packages/mlir/llvm_artifact/bin/clang-22
+          python3 .github/scripts/commonir_evidence.py B1
+
+      - name: CommonIR B4 paired evidence
+        if: ${{ github.event.pull_request.number == 1845 && steps.check_backend.outputs.should_skip != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          source ~/env.sh
+          ulimit -c 0
+          export CLANG=/usr/local/lib/python3.12/dist-packages/mlir/llvm_artifact/bin/clang-22
+          python3 .github/scripts/commonir_evidence.py B4
+
+      - name: CommonIR B2 paired evidence
+        if: ${{ github.event.pull_request.number == 1845 && steps.check_backend.outputs.should_skip != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          source ~/env.sh
+          ulimit -c 0
+          export CLANG=/usr/local/lib/python3.12/dist-packages/mlir/llvm_artifact/bin/clang-22
+          python3 .github/scripts/commonir_evidence.py B2
+
+      - name: CommonIR C2 paired evidence
+        if: ${{ github.event.pull_request.number == 1845 && steps.check_backend.outputs.should_skip != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          source ~/env.sh
+          ulimit -c 0
+          export CLANG=/usr/local/lib/python3.12/dist-packages/mlir/llvm_artifact/bin/clang-22
+          python3 .github/scripts/commonir_evidence.py C2
+
+      - name: CommonIR C3 paired evidence
+        if: ${{ github.event.pull_request.number == 1845 && steps.check_backend.outputs.should_skip != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          source ~/env.sh
+          ulimit -c 0
+          export CLANG=/usr/local/lib/python3.12/dist-packages/mlir/llvm_artifact/bin/clang-22
+          python3 .github/scripts/commonir_evidence.py C3
+
+      - name: CommonIR B3 paired evidence
+        if: ${{ github.event.pull_request.number == 1845 && steps.check_backend.outputs.should_skip != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          source ~/env.sh
+          ulimit -c 0
+          export CLANG=/usr/local/lib/python3.12/dist-packages/mlir/llvm_artifact/bin/clang-22
+          python3 .github/scripts/commonir_evidence.py B3
+
+      - name: CommonIR C4 paired evidence
+        if: ${{ github.event.pull_request.number == 1845 && steps.check_backend.outputs.should_skip != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          source ~/env.sh
+          ulimit -c 0
+          export CLANG=/usr/local/lib/python3.12/dist-packages/mlir/llvm_artifact/bin/clang-22
+          python3 .github/scripts/commonir_evidence.py C4
+
+      - name: CommonIR C1 paired evidence
+        if: ${{ github.event.pull_request.number == 1845 && steps.check_backend.outputs.should_skip != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          source ~/env.sh
+          ulimit -c 0
+          export CLANG=/usr/local/lib/python3.12/dist-packages/mlir/llvm_artifact/bin/clang-22
+          python3 .github/scripts/commonir_evidence.py C1
+
+      - name: CommonIR C5 paired evidence
+        if: ${{ github.event.pull_request.number == 1845 && steps.check_backend.outputs.should_skip != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          source ~/env.sh
+          ulimit -c 0
+          export CLANG=/usr/local/lib/python3.12/dist-packages/mlir/llvm_artifact/bin/clang-22
+          python3 .github/scripts/commonir_evidence.py C5
+
+      - name: CommonIR C6 paired evidence
+        if: ${{ github.event.pull_request.number == 1845 && steps.check_backend.outputs.should_skip != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          source ~/env.sh
+          ulimit -c 0
+          export CLANG=/usr/local/lib/python3.12/dist-packages/mlir/llvm_artifact/bin/clang-22
+          python3 .github/scripts/commonir_evidence.py C6
+
+      - name: CommonIR E1 paired evidence
+        if: ${{ github.event.pull_request.number == 1845 && steps.check_backend.outputs.should_skip != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          source ~/env.sh
+          ulimit -c 0
+          export CLANG=/usr/local/lib/python3.12/dist-packages/mlir/llvm_artifact/bin/clang-22
+          python3 .github/scripts/commonir_evidence.py E1
+
+      - name: CommonIR E2 paired evidence
+        if: ${{ github.event.pull_request.number == 1845 && steps.check_backend.outputs.should_skip != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          source ~/env.sh
+          ulimit -c 0
+          export CLANG=/usr/local/lib/python3.12/dist-packages/mlir/llvm_artifact/bin/clang-22
+          python3 .github/scripts/commonir_evidence.py E2
+
       - name: Unit Test
         if: ${{ steps.check_backend.outputs.should_skip != 'true' }}
         shell: bash

@@ -1,0 +1,134 @@
+{
+  "B1": [
+    "python/test/tle/unit/test_tle_gpu_reshape.py::test_buffered_tensor_reshape_preserves_nv_mma_when_exactly_representable",
+    "python/test/tle/unit/test_tle_gpu_reshape.py::test_buffered_tensor_reshape_shared_linear_fallback_executes_without_copying"
+  ],
+  "C3": [
+    "python/test/tle/integration/test_tle_tma_eviction.py::test_tma_policy_reaches_ptx_and_executes[-80]",
+    "python/test/tle/integration/test_tle_tma_eviction.py::test_tma_policy_reaches_ptx_and_executes[-96]",
+    "python/test/tle/integration/test_tle_tma_eviction.py::test_tma_policy_reaches_ptx_and_executes[evict_first-80]",
+    "python/test/tle/integration/test_tle_tma_eviction.py::test_tma_policy_reaches_ptx_and_executes[evict_first-96]",
+    "python/test/tle/integration/test_tle_tma_eviction.py::test_tma_policy_reaches_ptx_and_executes[evict_last-80]",
+    "python/test/tle/integration/test_tle_tma_eviction.py::test_tma_policy_reaches_ptx_and_executes[evict_last-96]"
+  ],
+  "C1": [
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_fill_bits[True-0-dtype0]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_fill_bits[True-0-dtype1]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_fill_bits[True-0-dtype2]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_fill_bits[True-0-dtype3]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_fill_bits[True-1-dtype0]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_fill_bits[True-1-dtype1]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_fill_bits[True-1-dtype2]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_fill_bits[True-1-dtype3]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_fill_bits[True-2-dtype0]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_fill_bits[True-2-dtype1]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_fill_bits[True-2-dtype2]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_fill_bits[True-2-dtype3]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_fill_bits[True-3-dtype0]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_fill_bits[True-3-dtype1]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_fill_bits[True-3-dtype2]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_fill_bits[True-3-dtype3]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_runtime_integer_fill[empty-dtype0]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_runtime_integer_fill[empty-dtype1]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_runtime_integer_fill[empty-dtype2]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_runtime_integer_fill[empty-dtype3]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_runtime_integer_fill[full-dtype0]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_runtime_integer_fill[full-dtype1]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_runtime_integer_fill[full-dtype2]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_runtime_integer_fill[full-dtype3]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_runtime_integer_fill[full_after_lowering-dtype0]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_runtime_integer_fill[full_after_lowering-dtype1]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_runtime_integer_fill[full_after_lowering-dtype2]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_runtime_integer_fill[full_after_lowering-dtype3]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_runtime_integer_fill[mixed-dtype0]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_runtime_integer_fill[mixed-dtype1]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_runtime_integer_fill[mixed-dtype2]",
+    "python/test/tle/unit/test_async_copy_fill_bits.py::test_async_staging_preserves_runtime_integer_fill[mixed-dtype3]",
+    "python/test/tle/unit/test_async_copy_layout_compatibility.py::test_column_bf16_rejects_unrepresentable_shared_layout",
+    "python/test/tle/unit/test_async_copy_layout_compatibility.py::test_representable_source_shared_layouts_execute[4-dtype0-False-False]",
+    "python/test/tle/unit/test_async_copy_layout_compatibility.py::test_representable_source_shared_layouts_execute[4-dtype1-True-True]",
+    "python/test/tle/unit/test_async_copy_layout_compatibility.py::test_representable_source_shared_layouts_execute[4-dtype2-True-False]",
+    "python/test/tle/unit/test_async_copy_layout_compatibility.py::test_representable_source_shared_layouts_execute[8-dtype0-False-False]",
+    "python/test/tle/unit/test_async_copy_layout_compatibility.py::test_representable_source_shared_layouts_execute[8-dtype1-True-True]",
+    "python/test/tle/unit/test_async_copy_layout_compatibility.py::test_representable_source_shared_layouts_execute[8-dtype2-True-False]",
+    "python/test/tle/unit/test_tle_async_accumulator_carry.py::test_pending_product_loop_preserves_async_register_values[4]",
+    "python/test/tle/unit/test_tle_async_accumulator_carry.py::test_pending_product_loop_preserves_async_register_values[8]",
+    "python/test/tle/unit/test_tle_async_manual_ring_wgmma.py::test_manual_copy_ring_retains_order_in_pipelined_wgmma[False-4]",
+    "python/test/tle/unit/test_tle_async_manual_ring_wgmma.py::test_manual_copy_ring_retains_order_in_pipelined_wgmma[False-8]",
+    "python/test/tle/unit/test_tle_async_manual_ring_wgmma.py::test_manual_copy_ring_retains_order_in_pipelined_wgmma[True-4]",
+    "python/test/tle/unit/test_tle_async_manual_ring_wgmma.py::test_manual_copy_ring_retains_order_in_pipelined_wgmma[True-8]",
+    "python/test/tle/unit/test_tle_gpu_async_copy.py::test_copy_mask_broadcasts_boolean_scalar_and_row[row]",
+    "python/test/tle/unit/test_tle_gpu_async_copy.py::test_copy_mask_broadcasts_boolean_scalar_and_row[scalar]",
+    "python/test/tle/unit/test_tle_gpu_async_copy.py::test_masked_async_copy_zero_fills_invalid_rows_and_columns[0-12]",
+    "python/test/tle/unit/test_tle_gpu_async_copy.py::test_masked_async_copy_zero_fills_invalid_rows_and_columns[7-12]",
+    "python/test/tle/unit/test_tle_gpu_async_copy.py::test_masked_async_copy_zero_fills_invalid_rows_and_columns[8-128]",
+    "python/test/tle/unit/test_tle_gpu_async_copy.py::test_qkv_bf16_1x256_copy_legalizes_and_executes",
+    "python/test/tle/unit/test_tle_gpu_async_copy.py::test_two_group_async_copy_preserves_explicit_waits_and_executes"
+  ],
+  "C2": [
+    "python/test/tle/integration/test_tle_logical_tma.py::test_logical_alloc_initializer[0-False]",
+    "python/test/tle/integration/test_tle_logical_tma.py::test_logical_alloc_initializer[2-False]",
+    "python/test/tle/integration/test_tle_logical_tma.py::test_logical_alloc_initializer[2-True]",
+    "python/test/tle/integration/test_tle_logical_tma.py::test_logical_alloc_initializer[3-False]",
+    "python/test/tle/integration/test_tle_logical_tma.py::test_logical_alloc_initializer[3-True]",
+    "python/test/tle/integration/test_tle_logical_tma.py::test_logical_tma_80x256[False-0]",
+    "python/test/tle/integration/test_tle_logical_tma.py::test_logical_tma_80x256[False-1]",
+    "python/test/tle/integration/test_tle_logical_tma.py::test_logical_tma_80x256[False-2]",
+    "python/test/tle/integration/test_tle_logical_tma.py::test_logical_tma_80x256[False-3]",
+    "python/test/tle/integration/test_tle_logical_tma.py::test_logical_tma_80x256[True-0]",
+    "python/test/tle/integration/test_tle_logical_tma.py::test_logical_tma_80x256[True-1]",
+    "python/test/tle/integration/test_tle_logical_tma.py::test_logical_tma_80x256[True-2]",
+    "python/test/tle/integration/test_tle_logical_tma.py::test_logical_tma_80x256[True-3]",
+    "python/test/tle/unit/test_async_copy_logical_zero_fill.py::test_logical_zero_fill_preserves_pipe_transport[80]"
+  ],
+  "B2": [
+    "python/test/tle/integration/test_tle_shared_arena_alignment.py::test_shared_arena_allocation_has_explicit_alignment[1024]",
+    "python/test/tle/integration/test_tle_shared_arena_alignment.py::test_shared_arena_allocation_has_explicit_alignment[2048]",
+    "python/test/tle/integration/test_tle_shared_arena_alignment.py::test_shared_arena_allocation_has_explicit_alignment[4096]"
+  ],
+  "A1": [
+    "python/test/tle/integration/test_tle_pipe_drain.py::test_pipe_drains_after_close_and_last_release[0-1]",
+    "python/test/tle/integration/test_tle_pipe_drain.py::test_pipe_drains_after_close_and_last_release[0-3]",
+    "python/test/tle/integration/test_tle_pipe_drain.py::test_pipe_drains_after_close_and_last_release[17-1]",
+    "python/test/tle/integration/test_tle_pipe_drain.py::test_pipe_drains_after_close_and_last_release[17-3]"
+  ],
+  "B3": [
+    "python/test/tle/unit/test_tle.py::TestTmaCopyBarrierFrontend::test_tma_builder_preserves_positional_logical_shape",
+    "python/test/tle/unit/test_tle_tma_copy_binding.py::test_tma_copy_binding_preserves_call_forms[-False]",
+    "python/test/tle/unit/test_tle_tma_copy_binding.py::test_tma_copy_binding_preserves_call_forms[-True]",
+    "python/test/tle/unit/test_tle_tma_copy_binding.py::test_tma_copy_binding_preserves_call_forms[evict_first-False]",
+    "python/test/tle/unit/test_tle_tma_copy_binding.py::test_tma_copy_binding_preserves_call_forms[evict_first-True]",
+    "python/test/tle/unit/test_tle_tma_copy_binding.py::test_tma_copy_binding_preserves_call_forms[evict_last-False]",
+    "python/test/tle/unit/test_tle_tma_copy_binding.py::test_tma_copy_binding_preserves_call_forms[evict_last-True]"
+  ],
+  "C4": [
+    "python/test/tle/unit/test_tle_tma_ring_wgmma.py::test_tma_ring_wait_retires_every_shared_reader[one_group-callee_arena]",
+    "python/test/tle/unit/test_tle_tma_ring_wgmma.py::test_tma_ring_wait_retires_every_shared_reader[one_group-caller_arena]",
+    "python/test/tle/unit/test_tle_tma_ring_wgmma.py::test_tma_ring_wait_retires_every_shared_reader[one_group-global_caller_arena]",
+    "python/test/tle/unit/test_tle_tma_ring_wgmma.py::test_tma_ring_wait_retires_every_shared_reader[two_groups-callee_arena]",
+    "python/test/tle/unit/test_tle_tma_ring_wgmma.py::test_tma_ring_wait_retires_every_shared_reader[two_groups-caller_arena]",
+    "python/test/tle/unit/test_tle_tma_ring_wgmma.py::test_tma_ring_wait_retires_every_shared_reader[two_groups-global_caller_arena]",
+    "python/test/tle/unit/test_tle_tma_ring_wgmma.py::test_tma_ring_wait_retires_every_shared_reader[two_groups_skew-callee_arena]",
+    "python/test/tle/unit/test_tle_tma_ring_wgmma.py::test_tma_ring_wait_retires_every_shared_reader[two_groups_skew-caller_arena]",
+    "python/test/tle/unit/test_tle_tma_ring_wgmma.py::test_tma_ring_wait_retires_every_shared_reader[two_groups_skew-global_caller_arena]"
+  ],
+  "B4": [
+    "python/test/tle/unit/test_tle_gpu_slot.py::test_buffered_tensor_slot_after_jit_argument_roundtrip[1]",
+    "python/test/tle/unit/test_tle_gpu_slot.py::test_buffered_tensor_slot_after_jit_argument_roundtrip[2]"
+  ],
+  "D1": [
+    "python/test/tle/integration/test_tle_ws_tma_gemm.py::TestTLEWarpSpecializeTmaGemm::test_pipe_multi_tma_writers_are_auto_detected[4]"
+  ],
+  "C5": [
+    "python3 python/tutorials/tle/raw/cuda/03-matrix-multiplication-smem.py"
+  ],
+  "C6": [
+    "python3 python/tutorials/tle/raw/mlir/05-topk.py --kernel tle"
+  ],
+  "D2": [
+    "python3 python/tutorials/tle/deepseek_v32/02-sparse-mla.py --only_unit_test"
+  ],
+  "E2": [
+    "python/test/tle/unit/test_tle_whitelist.py::test_buffer_access_uses_methods"
+  ]
+}
