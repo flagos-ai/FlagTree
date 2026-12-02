@@ -1,18 +1,23 @@
 """
-Intra-node fused ring collectives with norms.
+Intra-node fused collectives with norms.
 
-Port of FlagGems ``fused/fused_rs_norm_ag.py``, two kernels on one shared buffer:
+Port of FlagGems ``fused/fused_rs_norm_ag.py``, two operations on one shared buffer:
 
-* ``rs_norm_ag_ring_kernel``: reduce-scatter + residual add + RMSNorm + all-gather for pure
+* ``rs_norm_ag_kernel``: reduce-scatter + residual add + RMSNorm + all-gather for pure
   TP, replaces ``all_reduce(x); x, residual = fused_add_rms_norm(x, residual)``.
   gather=False stops after the norm (RS + add + RMSNorm, every rank keeps its rows).
-* ``qkv_norm_ag_ring_kernel``: the other end of gather=False for MLA. RMSNorm q / kv of the
+* ``qkv_norm_ag_kernel``: the other end of gather=False for MLA. RMSNorm q / kv of the
   scattered qkv_a output and all-gather it, replaces ``all_gather; q_a_layernorm;
   kv_a_layernorm``.
 
-Rank r owns rows [r * chunk, min(T, (r + 1) * chunk)), chunk = ceil(T / W). Data moves on C
-channels at once; channel c is a ring order[c] over the ranks. Program pid belongs to channel
-pid % C and handles local rows pid, pid + G, ... of every chunk. Ring position p:
+Rank r owns rows [r * chunk, min(T, (r + 1) * chunk)), chunk = ceil(T / W). Program pid
+handles local rows pid, pid + G, ... of every chunk. Two-shot RS sends each partial directly to
+its row owner, which sums in fp32, adds the residual and applies RMSNorm. With gather=True
+the owner sends its results to every peer. Each sender has a separate data slot per phase
+and a single progress flag per pid on the receiver.
+
+On the ring path, channel c is a ring order[c] over the ranks. Program pid belongs to
+channel pid % C. Ring position p:
   RS step s = 0 .. W-2   send x + received partial of chunk order[p-s-1] -> succ slot s
   owner                  slot W-2 + my x + residual, RMSNorm, keep the residual
   AG step t = 0 .. W-2   forward my normed chunk (t = 0) or the one received -> succ slot W-1+t
@@ -20,13 +25,15 @@ Every send is followed by one flag write on the successor, so the receiver waits
 flag >= base + step. Flags only grow and are written with absolute values, so calls may
 launch different grids. The parity of the data slots flips every call: a predecessor that
 runs ahead into call n + 1 never touches what call n still reads. Every rank must make the
-same calls in the same order on one stream.
+same calls in the same order on one stream, with the same collective mode.
 
 RingComm(cuda_graph=True) keeps (parity, base) on the device so calls can be captured: the
 last program of a call advances it for the next one. False (default) passes them as host
 scalars and refuses capture.
 
-At setup RingComm selects the host platform, ring orders and peer transport. The
+Pass mode="ring" or mode="twoshot" to RingComm to select the collective for both kernels.
+If mode is omitted, RS_NORM_AG_MODE overrides the platform default (ring on PPU, twoshot elsewhere).
+RingComm also selects the host platform, ring orders and peer transport. The
 launchers pass the peer address, receive load, remote store and flag operations as
 constexpr JIT functions. IPC uses a peer address table. TLE uses a FlagCX window.
 The default remote store is an ordinary masked store on all platforms.
@@ -133,17 +140,68 @@ def _remote_store(ptr, value, mask):
     tl.store(ptr, value, mask=mask)
 
 
+@triton.jit
+def _direct_ag_store(y, offsets, mask, rank, peer_ptr, ag_pe, se, WORLD: tl.constexpr, dist_ctx: tl.constexpr,
+                     PEER_PTR: tl.constexpr, REMOTE_STORE: tl.constexpr):
+    for d in range(1, WORLD):
+        peer = (rank + d) % WORLD
+        dst = PEER_PTR(dist_ctx, peer_ptr, peer, y.dtype, ag_pe + (d - 1) * se)
+        REMOTE_STORE(dst + offsets, y, mask=mask)
+
+
+@triton.jit
+def _direct_ag_finish(out_ptr, mine, flag_ptr, peer_ptr, flag_off, rank, ready, num_tokens, chunk, se, cols, mask,
+                      err_ptr, max_spin, WORLD: tl.constexpr, WIDTH: tl.constexpr, dist_ctx: tl.constexpr,
+                      PEER_PTR: tl.constexpr, RECV_LOAD: tl.constexpr, SIGNAL: tl.constexpr, WAIT: tl.constexpr):
+    pid = tl.program_id(0)
+    flags = pid * (WORLD - 1)
+    for d in range(1, WORLD):
+        peer = (rank + d) % WORLD
+        SIGNAL(PEER_PTR(dist_ctx, peer_ptr, peer, tl.int32, flag_off + flags + d - 1), ready)
+    for d in range(1, WORLD):
+        WAIT(flag_ptr + flags + (d - 1), ready, err_ptr, max_spin)
+        owner = (rank + WORLD - d) % WORLD
+        begin = tl.minimum(owner * chunk, num_tokens)
+        rows = tl.minimum((owner + 1) * chunk, num_tokens) - begin
+        for lr in range(pid, rows, tl.num_programs(0)):
+            v = RECV_LOAD(mine + (d - 1) * se + lr.to(tl.int64) * WIDTH + cols, mask=mask)
+            tl.store(out_ptr + (begin + lr).to(tl.int64) * WIDTH + cols, v, mask=mask)
+
+
+@triton.jit
+def _ring_ag_finish(out_ptr, mine, nxt, my_flag, succ_flag, ring, p, base, num_tokens, chunk, se, cols, mask,
+                    err_ptr, max_spin, WORLD: tl.constexpr, WIDTH: tl.constexpr, RECV_LOAD: tl.constexpr,
+                    REMOTE_STORE: tl.constexpr, SIGNAL: tl.constexpr, WAIT: tl.constexpr):
+    pid = tl.program_id(0)
+    G = tl.num_programs(0)
+    SIGNAL(succ_flag, base + 1)
+
+    for t in range(1, WORLD):
+        WAIT(my_flag, base + t, err_ptr, max_spin)
+        k = tl.load(ring + (p + WORLD - t) % WORLD)
+        b = tl.minimum(k * chunk, num_tokens)
+        n = tl.minimum((k + 1) * chunk, num_tokens) - b
+        for lr in range(pid, n, G):
+            row = lr.to(tl.int64) * WIDTH
+            v = RECV_LOAD(mine + (t - 1) * se + row + cols, mask=mask)
+            tl.store(out_ptr + (b + lr).to(tl.int64) * WIDTH + cols, v, mask=mask)
+            if t < WORLD - 1:
+                REMOTE_STORE(nxt + t * se + row + cols, v, mask=mask)
+        if t < WORLD - 1:
+            SIGNAL(succ_flag, base + t + 1)
+
+
 @triton.jit(do_not_specialize=[
     "num_tokens", "chunk", "slot_elems", "parity_elems", "flag_off", "host_parity", "host_base", "rank", "nchan",
     "eps", "max_spin"
 ])
-def rs_norm_ag_ring_kernel(
+def rs_norm_ag_kernel(
     x_ptr,  # [T, H] partial sums
     res_ptr,  # [rows of this rank, H], updated in place
     w_ptr,  # [H]
     out_ptr,  # [T, H], may alias x
     buf_ptr,  # local data slots (start of the shared buffer), x dtype
-    flag_ptr,  # local flags, one int32 per program
+    flag_ptr,  # local flags: [pid] for ring, [pid, source slot] for twoshot
     peer_ptr,  # int64 [W], every rank's buffer (IPC path)
     order_ptr,  # int32 [C, W], ring of every channel
     pos_ptr,  # int32 [C], my position in every ring
@@ -164,6 +222,7 @@ def rs_norm_ag_ring_kernel(
     WORLD: tl.constexpr,
     H: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    TWO_SHOT: tl.constexpr,
     DO_AG: tl.constexpr,  # False: stop after the norm, out holds only my rows
     PEER_PTR: tl.constexpr,
     RECV_LOAD: tl.constexpr,
@@ -178,94 +237,116 @@ def rs_norm_ag_ring_kernel(
     m = cols < H
     dt = x_ptr.dtype.element_ty
 
-    c = pid % nchan
-    p = tl.load(pos_ptr + c)
-    ring = order_ptr + c * WORLD
-    nxt_rank = tl.load(ring + (p + 1) % WORLD)
-
     seq, parity, base = _epoch_begin(call_state_ptr, host_parity, host_base, DEVICE_EPOCH)
     pe = parity.to(tl.int64) * parity_elems
     se = slot_elems.to(tl.int64)
-    my_flag = flag_ptr + pid
     mine = buf_ptr + pe
-    succ_flag = PEER_PTR(dist_ctx, peer_ptr, nxt_rank, tl.int32, flag_off + pid)
-    nxt = PEER_PTR(dist_ctx, peer_ptr, nxt_rank, dt, pe)
+    ag_offset = (WORLD - 1) * se
+    steps: tl.constexpr = 1 if TWO_SHOT else WORLD - 1
 
-    # RS step 0: my partial sums of chunk order[p - 1] -> succ slot 0
-    k = tl.load(ring + (p + WORLD - 1) % WORLD)
-    b = tl.minimum(k * chunk, num_tokens)
-    n = tl.minimum((k + 1) * chunk, num_tokens) - b
-    for lr in range(pid, n, G):
-        v = tl.load(x_ptr + (b + lr).to(tl.int64) * H + cols, mask=m)
-        REMOTE_STORE(nxt + lr.to(tl.int64) * H + cols, v, mask=m)
-    SIGNAL(succ_flag, base + 1)
+    if TWO_SHOT:
+        flags = flag_ptr + pid * (WORLD - 1)
+        remote_flag_off = flag_off + pid * (WORLD - 1)
 
-    # RS steps 1 .. W-2: add my partial sums to the received chunk, pass it on
-    for s in range(1, WORLD - 1):
-        WAIT(my_flag, base + s, err_ptr, max_spin)
-        k = tl.load(ring + (p + 2 * WORLD - s - 1) % WORLD)
+        # Slot d - 1 on a receiver belongs to the source d ranks behind it.
+        for d in range(1, WORLD):
+            owner = (rank + d) % WORLD
+            begin = tl.minimum(owner * chunk, num_tokens)
+            rows = tl.minimum((owner + 1) * chunk, num_tokens) - begin
+            dst = PEER_PTR(dist_ctx, peer_ptr, owner, dt, pe + (d - 1) * se)
+            for lr in range(pid, rows, G):
+                row = lr.to(tl.int64) * H
+                v = tl.load(x_ptr + begin.to(tl.int64) * H + row + cols, mask=m)
+                REMOTE_STORE(dst + row + cols, v, mask=m)
+            SIGNAL(PEER_PTR(dist_ctx, peer_ptr, owner, tl.int32, remote_flag_off + d - 1), base + 1)
+
+        for slot in range(WORLD - 1):
+            WAIT(flags + slot, base + 1, err_ptr, max_spin)
+    else:
+        c = pid % nchan
+        p = tl.load(pos_ptr + c)
+        ring = order_ptr + c * WORLD
+        nxt_rank = tl.load(ring + (p + 1) % WORLD)
+        my_flag = flag_ptr + pid
+        succ_flag = PEER_PTR(dist_ctx, peer_ptr, nxt_rank, tl.int32, flag_off + pid)
+        nxt = PEER_PTR(dist_ctx, peer_ptr, nxt_rank, dt, pe)
+
+        # RS step 0: my partial sums of chunk order[p - 1] -> succ slot 0
+        k = tl.load(ring + (p + WORLD - 1) % WORLD)
         b = tl.minimum(k * chunk, num_tokens)
         n = tl.minimum((k + 1) * chunk, num_tokens) - b
         for lr in range(pid, n, G):
-            row = lr.to(tl.int64) * H
-            # written by a peer: bypass L1
-            acc = RECV_LOAD(mine + (s - 1) * se + row + cols, mask=m).to(tl.float32)
-            acc += tl.load(x_ptr + (b + lr).to(tl.int64) * H + cols, mask=m).to(tl.float32)
-            REMOTE_STORE(nxt + s * se + row + cols, acc.to(dt), mask=m)
-        SIGNAL(succ_flag, base + s + 1)
+            v = tl.load(x_ptr + (b + lr).to(tl.int64) * H + cols, mask=m)
+            REMOTE_STORE(nxt + lr.to(tl.int64) * H + cols, v, mask=m)
+        SIGNAL(succ_flag, base + 1)
 
-    # owner: the last hop brings the sum of the other W - 1 ranks of my rows
-    WAIT(my_flag, base + WORLD - 1, err_ptr, max_spin)
+        # RS steps 1 .. W-2: add my partial sums to the received chunk, pass it on
+        for s in range(1, WORLD - 1):
+            WAIT(my_flag, base + s, err_ptr, max_spin)
+            k = tl.load(ring + (p + 2 * WORLD - s - 1) % WORLD)
+            b = tl.minimum(k * chunk, num_tokens)
+            n = tl.minimum((k + 1) * chunk, num_tokens) - b
+            for lr in range(pid, n, G):
+                row = lr.to(tl.int64) * H
+                # written by a peer: bypass L1
+                acc = RECV_LOAD(mine + (s - 1) * se + row + cols, mask=m).to(tl.float32)
+                acc += tl.load(x_ptr + (b + lr).to(tl.int64) * H + cols, mask=m).to(tl.float32)
+                REMOTE_STORE(nxt + s * se + row + cols, acc.to(dt), mask=m)
+            SIGNAL(succ_flag, base + s + 1)
+
+        # owner: the last hop brings the sum of the other W - 1 ranks of my rows
+        WAIT(my_flag, base + WORLD - 1, err_ptr, max_spin)
+
     mb = tl.minimum(rank * chunk, num_tokens)
     mn = tl.minimum((rank + 1) * chunk, num_tokens) - mb
     w = tl.load(w_ptr + cols, mask=m, other=0.0).to(tl.float32)
     for lr in range(pid, mn, G):
         row = lr.to(tl.int64) * H
         g = (mb + lr).to(tl.int64) * H
-        x = RECV_LOAD(mine + (WORLD - 2) * se + row + cols, mask=m).to(tl.float32)
-        x += tl.load(x_ptr + g + cols, mask=m, other=0.0).to(tl.float32)
+        x = tl.load(x_ptr + g + cols, mask=m, other=0.0).to(tl.float32)
+        if TWO_SHOT:
+            for slot in range(WORLD - 1):
+                x += RECV_LOAD(mine + slot * se + row + cols, mask=m).to(tl.float32)
+        else:
+            x += RECV_LOAD(mine + (WORLD - 2) * se + row + cols, mask=m).to(tl.float32)
         x += tl.load(res_ptr + row + cols, mask=m, other=0.0).to(tl.float32)
         rrms = 1 / tl.sqrt(tl.sum(x * x) / H + eps)
         tl.store(res_ptr + row + cols, x.to(dt), mask=m)
         y = (x * rrms * w).to(dt)
         if DO_AG:
             tl.store(out_ptr + g + cols, y, mask=m)
-            REMOTE_STORE(nxt + (WORLD - 1) * se + row + cols, y, mask=m)
+            if TWO_SHOT:
+                _direct_ag_store(y, row + cols, m, rank, peer_ptr, pe + ag_offset, se, WORLD, dist_ctx, PEER_PTR,
+                                 REMOTE_STORE)
+            else:
+                REMOTE_STORE(nxt + ag_offset + row + cols, y, mask=m)
         else:
             tl.store(out_ptr + row + cols, y, mask=m)
 
     if DO_AG:
-        SIGNAL(succ_flag, base + WORLD)
-        # AG steps: chunk order[p - t] arrives in slot W - 2 + t; keep it, pass it on
-        for t in range(1, WORLD):
-            WAIT(my_flag, base + WORLD - 1 + t, err_ptr, max_spin)
-            k = tl.load(ring + (p + WORLD - t) % WORLD)
-            b = tl.minimum(k * chunk, num_tokens)
-            n = tl.minimum((k + 1) * chunk, num_tokens) - b
-            for lr in range(pid, n, G):
-                row = lr.to(tl.int64) * H
-                v = RECV_LOAD(mine + (WORLD - 2 + t) * se + row + cols, mask=m)
-                tl.store(out_ptr + (b + lr).to(tl.int64) * H + cols, v, mask=m)
-                if t < WORLD - 1:
-                    REMOTE_STORE(nxt + (WORLD - 1 + t) * se + row + cols, v, mask=m)
-            if t < WORLD - 1:
-                SIGNAL(succ_flag, base + WORLD + t)
-        _epoch_end(call_state_ptr, seq, base, 2 * WORLD - 2, DEVICE_EPOCH)
+        if TWO_SHOT:
+            _direct_ag_finish(out_ptr, mine + ag_offset, flag_ptr, peer_ptr, flag_off, rank, base + 2, num_tokens,
+                              chunk, se, cols, m, err_ptr, max_spin, WORLD, H, dist_ctx, PEER_PTR, RECV_LOAD, SIGNAL, WAIT)
+        else:
+            _ring_ag_finish(out_ptr, mine + ag_offset, nxt + ag_offset, my_flag, succ_flag, ring, p, base + steps,
+                            num_tokens, chunk, se, cols, m, err_ptr, max_spin, WORLD, H, RECV_LOAD, REMOTE_STORE,
+                            SIGNAL, WAIT)
+        _epoch_end(call_state_ptr, seq, base, 2 * steps, DEVICE_EPOCH)
     else:
-        _epoch_end(call_state_ptr, seq, base, WORLD - 1, DEVICE_EPOCH)
+        _epoch_end(call_state_ptr, seq, base, steps, DEVICE_EPOCH)
 
 
 @triton.jit(do_not_specialize=[
     "num_tokens", "chunk", "slot_elems", "parity_elems", "flag_off", "host_parity", "host_base", "rank", "nchan",
     "q_eps", "kv_eps", "max_spin"
 ])
-def qkv_norm_ag_ring_kernel(
+def qkv_norm_ag_kernel(
     x_ptr,  # [rows of this rank, D] qkv_a output: [q | kv | rest]
     qw_ptr,  # [Q]
     kvw_ptr,  # [KV]
     out_ptr,  # [T, D]
     buf_ptr,  # local data slots (start of the shared buffer), out dtype
-    flag_ptr,  # local flags, one int32 per program
+    flag_ptr,  # local flags: [pid] for ring, [pid, source slot] for twoshot
     peer_ptr,  # int64 [W], every rank's buffer (IPC path)
     order_ptr,  # int32 [C, W], ring of every channel
     pos_ptr,  # int32 [C], my position in every ring
@@ -285,6 +366,7 @@ def qkv_norm_ag_ring_kernel(
     kv_eps,
     max_spin,
     WORLD: tl.constexpr,
+    TWO_SHOT: tl.constexpr,
     D: tl.constexpr,
     Q: tl.constexpr,
     KV: tl.constexpr,
@@ -296,8 +378,6 @@ def qkv_norm_ag_ring_kernel(
     WAIT: tl.constexpr,
     DEVICE_EPOCH: tl.constexpr,  # graph mode
 ):
-    # owner: norm q and kv of my rows, keep them, send them to succ slot 0;
-    # AG step t = 1 .. W-1: chunk order[p - t] arrives in slot t - 1, keep it, pass it on
     pid = tl.program_id(0)
     G = tl.num_programs(0)
     cols = tl.arange(0, BLOCK)
@@ -306,18 +386,18 @@ def qkv_norm_ag_ring_kernel(
     is_kv = (cols >= Q) & (cols < Q + KV)
     dt = out_ptr.dtype.element_ty
 
-    c = pid % nchan
-    p = tl.load(pos_ptr + c)
-    ring = order_ptr + c * WORLD
-    nxt_rank = tl.load(ring + (p + 1) % WORLD)
-
     seq, parity, base = _epoch_begin(call_state_ptr, host_parity, host_base, DEVICE_EPOCH)
     pe = parity.to(tl.int64) * parity_elems
     se = slot_elems.to(tl.int64)
-    my_flag = flag_ptr + pid
     mine = buf_ptr + pe
-    succ_flag = PEER_PTR(dist_ctx, peer_ptr, nxt_rank, tl.int32, flag_off + pid)
-    nxt = PEER_PTR(dist_ctx, peer_ptr, nxt_rank, dt, pe)
+    if not TWO_SHOT:
+        c = pid % nchan
+        p = tl.load(pos_ptr + c)
+        ring = order_ptr + c * WORLD
+        nxt_rank = tl.load(ring + (p + 1) % WORLD)
+        my_flag = flag_ptr + pid
+        succ_flag = PEER_PTR(dist_ctx, peer_ptr, nxt_rank, tl.int32, flag_off + pid)
+        nxt = PEER_PTR(dist_ctx, peer_ptr, nxt_rank, dt, pe)
 
     wq = tl.load(qw_ptr + cols, mask=is_q, other=0.0).to(tl.float32)
     wkv = tl.load(kvw_ptr + (cols - Q), mask=is_kv, other=0.0).to(tl.float32)
@@ -332,23 +412,19 @@ def qkv_norm_ag_ring_kernel(
         rkv = 1 / tl.sqrt(tl.sum(tl.where(is_kv, xx, 0.0)) / KV + kv_eps)
         y = tl.where(is_q, x * rq * w, tl.where(is_kv, x * rkv * w, x)).to(dt)
         tl.store(out_ptr + (mb + lr).to(tl.int64) * D + cols, y, mask=in_row)
-        REMOTE_STORE(nxt + lr.to(tl.int64) * D + cols, y, mask=in_row)
-    SIGNAL(succ_flag, base + 1)
-
-    for t in range(1, WORLD):
-        WAIT(my_flag, base + t, err_ptr, max_spin)
-        k = tl.load(ring + (p + WORLD - t) % WORLD)
-        b = tl.minimum(k * chunk, num_tokens)
-        n = tl.minimum((k + 1) * chunk, num_tokens) - b
-        for lr in range(pid, n, G):
-            row = lr.to(tl.int64) * D
-            v = RECV_LOAD(mine + (t - 1) * se + row + cols, mask=in_row)
-            tl.store(out_ptr + (b + lr).to(tl.int64) * D + cols, v, mask=in_row)
-            if t < WORLD - 1:
-                REMOTE_STORE(nxt + t * se + row + cols, v, mask=in_row)
-        if t < WORLD - 1:
-            SIGNAL(succ_flag, base + t + 1)
-    _epoch_end(call_state_ptr, seq, base, WORLD - 1, DEVICE_EPOCH)
+        if TWO_SHOT:
+            _direct_ag_store(y, lr.to(tl.int64) * D + cols, in_row, rank, peer_ptr, pe, se, WORLD, dist_ctx,
+                             PEER_PTR, REMOTE_STORE)
+        else:
+            REMOTE_STORE(nxt + lr.to(tl.int64) * D + cols, y, mask=in_row)
+    if TWO_SHOT:
+        _direct_ag_finish(out_ptr, mine, flag_ptr, peer_ptr, flag_off, rank, base + 1, num_tokens, chunk, se, cols,
+                          in_row, err_ptr, max_spin, WORLD, D, dist_ctx, PEER_PTR, RECV_LOAD, SIGNAL, WAIT)
+        _epoch_end(call_state_ptr, seq, base, 1, DEVICE_EPOCH)
+    else:
+        _ring_ag_finish(out_ptr, mine, nxt, my_flag, succ_flag, ring, p, base, num_tokens, chunk, se, cols,
+                        in_row, err_ptr, max_spin, WORLD, D, RECV_LOAD, REMOTE_STORE, SIGNAL, WAIT)
+        _epoch_end(call_state_ptr, seq, base, WORLD - 1, DEVICE_EPOCH)
 
 
 def ppu810e_rings(phys_ids: Sequence[int]) -> List[List[int]]:
@@ -390,6 +466,7 @@ class _Platform:
     """Host runtime policy and device callbacks. The CUDA defaults keep the original NVIDIA path."""
 
     name = "cuda"
+    default_mode = "twoshot"
     soname = "libcudart.so"
     prefix = "cuda"
     device_type = "cuda"
@@ -468,6 +545,7 @@ class _Platform:
 
 class PpuPlatform(_Platform):
     name = "ppu"
+    default_mode = "ring"
     tle_supported = False
 
     def default_rings(self, world):
@@ -478,6 +556,7 @@ class PpuPlatform(_Platform):
 
 class HcuPlatform(_Platform):
     name, soname, prefix = "hcu", "libamdhip64.so", "hip"
+    default_mode = "twoshot"
     tle_supported = False
 
     def num_warps(self, block):
@@ -491,17 +570,20 @@ class HcuPlatform(_Platform):
 
 class MetaxPlatform(_Platform):
     name = "metax"
+    default_mode = "twoshot"
     tle_supported = ipc_supported = False  # Native host IPC ABI has not been validated.
 
 
 class KunlunPlatform(_Platform):
     name = "xpu"
+    default_mode = "twoshot"
     # XPU3's default CreateGM2LM pass rejects our release/sys atomic_xchg.
     tle_supported = ipc_supported = False
 
 
 class MthreadsPlatform(_Platform):
     name, device_type = "mthreads", "musa"
+    default_mode = "twoshot"
     tle_supported = ipc_supported = False  # Native host IPC ABI has not been validated.
 
 
@@ -599,8 +681,8 @@ class _TlePeer:
 class RingComm:
     """Shared buffer and ring channels of every op below.
 
-    One buffer per process: 2 parities of `parity_bytes` data slots, then one int32 flag per
-    program. Size it with the ops' ``parity_bytes``. Ops share the parity and the flag
+    One buffer per process: 2 parities of `parity_bytes` data slots, then one flag per pid
+    (ring) or per pid and remote source (twoshot). Ops share the parity and the flag
     counter: any mix of calls is safe as long as every rank makes the same calls in the same
     order.
 
@@ -621,8 +703,12 @@ class RingComm:
         max_spin: int = 1 << 22,
         platform="auto",
         cuda_graph: bool = False,
+        mode: Optional[str] = None,
     ):
         self.platform = platform if isinstance(platform, _Platform) else _platform(platform)
+        self.mode = os.environ.get("RS_NORM_AG_MODE", self.platform.default_mode) if mode is None else mode
+        if self.mode not in ("ring", "twoshot"):
+            raise ValueError(f"mode must be ring or twoshot, got {self.mode!r}")
         can_tle = self.platform.tle_supported and tle is not None and tle.communication.enabled
         if peer == "auto":
             peer = "tle" if can_tle else "ipc"
@@ -664,7 +750,8 @@ class RingComm:
 
         self.parity_bytes = triton.cdiv(parity_bytes, 512) * 512
         data_bytes = 2 * self.parity_bytes
-        nbytes = data_bytes + self.max_programs * 4
+        flags_per_pid = W - 1 if self.mode == "twoshot" else 1
+        nbytes = data_bytes + self.max_programs * flags_per_pid * 4
         self.buf, self.peers = self.peer.buffers(nbytes, self.device, W, rank)
         self.flags = self.buf[data_bytes:].view(torch.int32)
         self.flag_off = data_bytes // 4
@@ -715,11 +802,12 @@ class RingComm:
         self.buf = self.flags = None
 
     def launch_args(self):
-        return dict(dist_ctx=self.peer.ctx, PEER_PTR=self.peer.ptr, **self.platform.kernel_args())
+        return dict(TWO_SHOT=self.mode == "twoshot", dist_ctx=self.peer.ctx, PEER_PTR=self.peer.ptr,
+                    **self.platform.kernel_args())
 
 
 class fused_rs_add_rms_norm_ag:
-    """Launcher of ``rs_norm_ag_ring_kernel`` on a ``RingComm``.
+    """Fused RS and norm with optional AG using the communicator's collective mode.
 
     gather=True (default): RS + add + RMSNorm + AG, replaces all_reduce + add norm.
     gather=False: RS + add + RMSNorm only, every rank keeps its normed rows.
@@ -772,11 +860,11 @@ class fused_rs_add_rms_norm_ag:
         if T == 0:
             return out
 
-        # RS + AG: 2W - 2 signals; RS only: the W - 1 RS hops
-        epoch = comm.call_args(2 * W - 2 if gather else W - 1)
         nchan, grid = comm.launch_shape(T)
+        steps = 1 if comm.mode == "twoshot" else W - 1
+        epoch = comm.call_args(2 * steps if gather else steps)
         BLOCK_H = triton.next_power_of_2(H)
-        rs_norm_ag_ring_kernel[(grid, )](
+        rs_norm_ag_kernel[(grid, )](
             x,
             residual if residual.numel() else x,
             weight,
@@ -808,7 +896,7 @@ class fused_rs_add_rms_norm_ag:
 
 
 class fused_qkv_norm_ag:
-    """Launcher of ``qkv_norm_ag_ring_kernel`` on a ``RingComm``.
+    """Launcher of ``qkv_norm_ag_kernel`` on a ``RingComm``.
 
     The qkv_a output of MLA attention when its input is scattered: every rank holds the rows
     row_range(T, W, rank) of [T, D] = [q | kv | rest], q has q_dim columns, kv kv_dim.
@@ -864,10 +952,10 @@ class fused_qkv_norm_ag:
         if T == 0:
             return out
 
-        epoch = comm.call_args(W - 1)
+        epoch = comm.call_args(1 if comm.mode == "twoshot" else W - 1)
         nchan, grid = comm.launch_shape(T)
         BLOCK = triton.next_power_of_2(D)
-        qkv_norm_ag_ring_kernel[(grid, )](
+        qkv_norm_ag_kernel[(grid, )](
             x if x.numel() else out,
             q_weight,
             kv_weight,
@@ -1035,7 +1123,7 @@ def main():
     rs = fused_rs_add_rms_norm_ag(comm, T_max, H, dtype)
     qkv = fused_qkv_norm_ag(comm, T_max, Q, KV, D, dtype)
     log(f"{platform.name} {platform.api.get_device_name()} W={W} {dtype} H={H} Q/KV/D={Q}/{KV}/{D} max_tokens={T_max} "
-        f"peer={'tle' if comm.use_tle else 'ipc'} rings={ring_kind}({len(comm.rings)}) "
+        f"peer={'tle' if comm.use_tle else 'ipc'} mode={comm.mode} rings={ring_kind}({len(comm.rings)}) "
         f"nchannels={comm.nchannels} SMs={comm.max_programs} buffer={comm.buf.numel() / 2**20:.0f} MiB")
 
     gw = torch.Generator("cuda").manual_seed(1)
@@ -1123,7 +1211,7 @@ def main():
     if rank == 0 and out_json:
         meta = {"W": W, "dtype": str(dtype), "H": H, "Q": Q, "KV": KV, "D": D, "iters": iters,
                 "gpu": platform.api.get_device_name(), "platform": platform.name, "peer": "tle" if comm.use_tle else "ipc",
-                "rings": ring_kind, "nchannels": comm.nchannels}
+                "mode": comm.mode, "rings": ring_kind, "nchannels": comm.nchannels}
         with open(out_json, "w") as f:
             json.dump({"meta": meta, "results": results}, f, indent=1)
 
