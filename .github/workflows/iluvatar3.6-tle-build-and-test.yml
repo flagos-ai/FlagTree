@@ -75,6 +75,7 @@ jobs:
           export USE_FLAGCX=ON
           export FLAGCX_RECOMPILE=ON
           export FLAGCX_CACHE=clean
+          export DIST_DEV=1
           export FLAGCX_ILUVATAR_CLANG="${FLAGCX_ILUVATAR_CLANG:-$(command -v clang)}"
           export FLAGCX_ILUVATAR_SDK="${FLAGCX_ILUVATAR_SDK:-$(dirname "$(dirname "$(realpath "$FLAGCX_ILUVATAR_CLANG")")")}"
           MAX_JOBS=32 python3 -m pip install . --no-build-isolation -v
@@ -93,6 +94,7 @@ jobs:
         run: |
           set -x
           source ~/env.sh
+          export DIST_DEV=1
           export LD_LIBRARY_PATH=/usr/local/corex-4.5.0/lib64/:${LD_LIBRARY_PATH}
 
           if [[ "$(uname -m)" == "aarch64" ]]; then
@@ -101,6 +103,8 @@ jobs:
               export LD_PRELOAD="$libgomp_path${LD_PRELOAD:+:$LD_PRELOAD}"
             fi
           fi
+
+          _FLAGTREE_TEST_DEVICE_AUTOTUNE=1 pytest -s python/test/unit/test_function_autotune.py
 
           # triton language unit test
           UMD_CUDAMODULELOADING=0 pytest third_party/iluvatar/python/test/unit/language/test_core.py
@@ -144,8 +148,8 @@ jobs:
           pytest third_party/iluvatar/python/test/unit/tle/test_tle_async_load.py
           pytest third_party/iluvatar/python/test/unit/tle/test_tle_memory_space.py
           pytest third_party/iluvatar/python/test/unit/tle/test_tle_cumsum.py
-          pytest third_party/iluvatar/python/test/unit/tle/test_tle_pipeline.py
-          pytest third_party/iluvatar/python/test/unit/tle/test_tle_pipeline_e2e.py
+          pytest third_party/iluvatar/python/test/unit/tle/test_tle_set_layout.py
+          pytest third_party/iluvatar/python/test/unit/tle/test_tle_set_layout_passes.py
           pytest third_party/iluvatar/python/test/unit/tle/test_tle_warp_specialize.py
           pytest third_party/iluvatar/python/test/unit/tle/test_tle_pipe.py
           pytest third_party/iluvatar/python/test/unit/tle/test_tle_get_device_id.py

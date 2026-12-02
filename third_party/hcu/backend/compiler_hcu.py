@@ -1,7 +1,9 @@
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
 from triton._C.libtriton import ir, passes, llvm, hcu, distributed, tle
+from triton._common_ir import ENABLED as COMMON_IR_ENABLED
 from triton import knobs
 from triton.runtime.errors import HSACOError
+from triton.runtime._distributed import DistributedRtContext
 from dataclasses import dataclass
 from typing import Any, Dict, Tuple
 from types import ModuleType
@@ -13,6 +15,7 @@ import functools
 import warnings
 import os
 from pathlib import Path
+from .distributed import Distributed, extern_libs_hash, link_flagcx
 
 
 def get_min_dot_size(target: GPUTarget):
@@ -28,6 +31,17 @@ def is_pingpong_schedule_enabled(arch, use_async_copy):
 
 def is_in_thread_transpose_enabled(arch):
     return (arch == "gfx942") if knobs.hcu.use_in_thread_transpose is None else knobs.hcu.use_in_thread_transpose
+
+
+_AMDGCN_TARGET_RE = re.compile(r'\.amdgcn_target\s+"amdgcn-amd-amdhsa-[^-"]*-(gfx[0-9a-z]+(?::[a-z0-9]+[+-])*)"')
+
+
+def _retarget_clang_args(clang_args, asm_text):
+    m = _AMDGCN_TARGET_RE.search(asm_text)
+    args = [a for a in clang_args if a != ""]
+    if not m:
+        return args
+    return [f"-mcpu={m.group(1)}" if str(a).startswith("-mcpu=") else a for a in args]
 
 
 @dataclass(frozen=True)
@@ -126,11 +140,16 @@ class HIPOptions:
             extern_libs[lib] = str(default_libdir / f'{lib}.bc')
         # rocshmem_device_lib = str(default_libdir / 'librocshmem_device.bc')
 
+        if "flagcx" not in extern_libs:
+            extern_libs.update(Distributed().get_extern_libs())
+
         object.__setattr__(self, 'extern_libs', tuple(extern_libs.items()))
         # object.__setattr__(self, 'rocshmem_device_lib', rocshmem_device_lib)
 
     def hash(self):
-        key = '_'.join([f'{name}-{val}' for name, val in self.__dict__.items()])
+        values = dict(self.__dict__)
+        values["extern_libs"] = extern_libs_hash(self.extern_libs)
+        key = '_'.join([f'{name}-{val}' for name, val in values.items()])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
@@ -230,6 +249,9 @@ class HIPBackend(BaseBackend):
     def load_dialects(self, ctx):
         distributed.ir.load_dialects(ctx)
         hcu.load_dialects(ctx)
+        tle.load_dialects(ctx)
+        if COMMON_IR_ENABLED:
+            tle.load_tile_dialects(ctx)
         if HIPBackend.instrumentation:
             HIPBackend.instrumentation.load_dialects(ctx)
 
@@ -385,9 +407,15 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def make_ttir(mod, metadata, options):
+        # flagtree tle raw: dushmemx_cumodule_init runs after the hsaco is loaded.
+        kernel_init_hooks = mod.get_operation().get_str_attr("tle.raw.kernel_init_hooks")
+        metadata["kernel_init_hooks"] = kernel_init_hooks.split(",") if kernel_init_hooks else []
+
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         passes.common.add_inliner(pm)
+        if COMMON_IR_ENABLED:
+            tle.passes.commonir.add_to_ttgir(pm, False)
         passes.ttir.add_rewrite_tensor_pointer(pm)
         passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
         passes.common.add_canonicalizer(pm)
@@ -404,8 +432,15 @@ class HIPBackend(BaseBackend):
     def make_ttgir(mod, metadata, options):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
+        # Fuse node transfers before inserting the implicit runtime arguments,
+        # while pointer bindings still refer to the original argument indices.
+        tle.passes.add_fuse_node_remote_transfers(pm)
+        if DistributedRtContext().is_lite_mode:
+            tle.passes.add_params_for_distribution(pm)
         passes.ttir.add_convert_to_ttgpuir(pm, f"hip:{options.arch}", options.num_warps, options.warp_size,
                                            options.num_ctas)
+        tle.raw_passes.add_tle_convert_arg_to_memdesc(pm)
+        tle.raw_passes.add_tle_remove_redundant_copy(pm)
         # flagtree tle: lower tle.extract_tile
         tle.passes.add_lower_extract_tile(pm)
         # flagtree tle: lower tle.insert_tile
@@ -512,6 +547,7 @@ class HIPBackend(BaseBackend):
         if 1:  #use_async_copy:
             hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
         pm.run(mod, 'make_ttgir')
+        metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 
@@ -551,6 +587,13 @@ class HIPBackend(BaseBackend):
         passes.convert.add_index_to_llvmir(pm)
 
         hcu.passes.ttgpuir.add_allocate_shared_memory(pm)
+        passes.ttgpuir.add_allocate_global_scratch_memory(pm)
+        from .deferred_raw import (deferred_raw_materialize, finish_deferred_raw_materialize)
+        deferred_raw_materialize(mod, pm)
+        # Before inline: remember tle.raw so make_amdgcn can opt into dcc.
+        metadata["hcu_tle_raw"] = "tle.dsl_region" in str(mod)
+        tle.raw_passes.add_tle_dsl_region_inline(pm)
+        kernel_name = mod.get_entry_func_name()
         # instrumentation point here so we can override IRs above (e.g., ttir and ttgir)
         if HIPBackend.instrumentation:
             HIPBackend.instrumentation.patch("ttgpuir_to_llvmir", pm, mod.context)
@@ -601,6 +644,8 @@ class HIPBackend(BaseBackend):
         distributed.passes.ttgpuir.hcu.add_lib_device_to_llvmir(pm, __HIP_FTZ)
         pm.run(mod, 'make_llir')
 
+        finish_deferred_raw_materialize()
+
         if knobs.compilation.dump_ir_extract_di_local_variables:
             # comments below on why separate it
             if not knobs.compilation.disable_line_info:
@@ -643,7 +688,8 @@ class HIPBackend(BaseBackend):
         total_num_warps = total_num_warps if total_num_warps is not None else options.num_warps
 
         # Set kernel attributes first given this may affect later optimizations.
-        fns = [fn for fn in llvm_mod.get_functions() if not fn.is_declaration()]
+        fns = [fn for fn in llvm_mod.get_functions() if not fn.is_declaration() and fn.name == kernel_name]
+
         # If wdra is enabled, this attribute is required by the LLVM backend.
         if options.wdra_enabled:
             fns[0].add_fn_attr("hcu-wdra-waves-per-tg", str(total_num_warps))
@@ -681,6 +727,14 @@ class HIPBackend(BaseBackend):
                 metadata['use_nvshmem'] = True
                 break
 
+        metadata['use_dushmem'] = False
+        for k in llvm_mod.get_functions():
+            if "dushmem" in k.name and k.is_declaration():
+                metadata['use_dushmem'] = True
+                break
+
+        link_flagcx(llvm_mod, options.extern_libs, llvm, hcu, options.arch)
+
         if knobs.compilation.enable_asan:
             default_libdir = Path(__file__).parent / 'lib'
             paths = [
@@ -690,7 +744,10 @@ class HIPBackend(BaseBackend):
             ]
             llvm.link_extern_libs(llvm_mod, paths)
         elif options.extern_libs:
-            paths = [path for (name, path) in options.extern_libs if hcu.need_extern_lib(llvm_mod, name)]
+            paths = [
+                path for (name, path) in options.extern_libs
+                if name != "flagcx" and hcu.need_extern_lib(llvm_mod, name)
+            ]
             if len(paths) > 0:
                 llvm.link_extern_libs(llvm_mod, paths)
 
@@ -715,6 +772,12 @@ class HIPBackend(BaseBackend):
 
         # Get some metadata
         metadata["shared"] = src.get_int_attr("ttg.shared")
+        # Imported IR can reach lowering without the frontend launch options.
+        has_grid_barrier = (src.get_operation().get_bool_attr("tle.has_grid_barrier")
+                            or src.get_int_attr("tle.grid_barrier_scratch_offset") is not None)
+        metadata["launch_cooperative_grid"] = options.launch_cooperative_grid or has_grid_barrier
+        metadata["global_scratch_size"] = src.get_int_attr("ttg.global_scratch_memory_size") or 0
+        metadata["global_scratch_align"] = src.get_int_attr("ttg.global_scratch_memory_alignment") or 1
         metadata["profile_scratch_size"] = src.get_int_attr("ttg.profile_scratch_memory_size") or 0
         metadata["profile_scratch_align"] = src.get_int_attr("ttg.profile_scratch_memory_alignment") or 1
 
@@ -744,22 +807,53 @@ class HIPBackend(BaseBackend):
         # features = '-real-true16' if 'gfx11' in options.arch else ''
         # amdgcn = llvm.translate_to_asm(src, hcu.TARGET_TRIPLE, options.arch, features, flags, options.enable_fp_fusion,
         #                                False)
+        kernel_ir = str(src)
+        # Prefer dcc for tle.raw when IR has no buffer.rsrc (dcc rejects that intrinsic).
+        # Path follows FlagTree/DTK layout: {ROCM_PATH|/opt/dtk}/dcc/bin/dcc
+        dcc = Path(HIPBackend.path_to_rocm()) / "dcc" / "bin" / "dcc"
+        use_dcc = (bool(metadata.get("hcu_tle_raw")) and dcc.is_file()
+                   and "llvm.amdgcn.make.buffer.rsrc" not in kernel_ir)
+        metadata["hcu_raw_dcc"] = use_dcc
         try:
             with tempfile.NamedTemporaryFile(mode='w', suffix=".ll", delete=False) as f:
                 llir_file = f.name
-                f.write(str(src))
+                f.write(kernel_ir)
 
             asm_file = tempfile.mktemp(suffix=".amdgcn")
+            # dcc or aillvm clang: both drive llir -> .s
+            asm_compiler = str(dcc) if use_dcc else HIPBackend.path_to_rocm_clang()
+            asm_args = (["-target", hcu.TARGET_TRIPLE, f"-mcpu={options.arch}", "-O3"]
+                        if use_dcc else HIPBackend._get_clang_args(metadata, options) + flags)
 
-            clang_path = HIPBackend.path_to_rocm_clang()
-            clang_args = HIPBackend._get_clang_args(metadata, options) + flags
+            # Fixme: link it before run llvm.optimize_module()
+            if metadata['use_dushmem']:
+                from triton.experimental.tle.raw.hcu.dushmem import resolve_dushmem_device_bitcode
+                linked_file = tempfile.mktemp(suffix="_linked.bc")
+                bitcode = resolve_dushmem_device_bitcode(arch=options.arch)
+                llvm_link = str(HIPBackend.path_to_rocm_llvm() / "bin" / "llvm-link")
+                link_command = [
+                    llvm_link,
+                    llir_file,
+                    bitcode,
+                    "-o",
+                    linked_file,
+                ]
+                subprocess.run(link_command, check=True, capture_output=True, text=True)
+                llir_file = linked_file
 
-            # Compile to ASM
-            asm_command = [clang_path] + clang_args + [llir_file, "-S", "-o", asm_file]
-            result = subprocess.run(asm_command, check=True, capture_output=True, text=True)
+            # Compile to ASM; if dcc fails, retry with aillvm.
+            asm_command = [asm_compiler] + asm_args + [llir_file, "-S", "-o", asm_file]
+            result = subprocess.run(asm_command, capture_output=True, text=True)
+            if result.returncode != 0 and use_dcc:
+                print(f"[hcu_raw_dcc] dcc failed; falling back to aillvm\n{result.stderr}", flush=True)
+                metadata["hcu_raw_dcc"] = False
+                asm_command = ([HIPBackend.path_to_rocm_clang()] + HIPBackend._get_clang_args(metadata, options) +
+                               flags + [llir_file, "-S", "-o", asm_file])
+                result = subprocess.run(asm_command, check=True, capture_output=True, text=True)
+            elif result.returncode != 0:
+                raise subprocess.CalledProcessError(result.returncode, asm_command, result.stdout, result.stderr)
             if options.wdra_enabled:
-                log = result.stdout + result.stderr
-                print(log, flush=True)
+                print(result.stdout + result.stderr, flush=True)
 
             with open(asm_file, "r") as fd_out:
                 amdgcn = fd_out.read()
@@ -795,9 +889,24 @@ class HIPBackend(BaseBackend):
 
             clang_path = HIPBackend.path_to_rocm_clang()
             clang_args = HIPBackend._get_clang_args(metadata, options)
+            clang_args = _retarget_clang_args(clang_args, str(src))
+
+            # Linked device libraries can make the emitted assembly require
+            # explicit target-ID features (for example sramecc+). Assemble with
+            # that exact ID, rather than dropping features from the directive.
+            target = re.search(r'^\s*\.amdgcn_target\s+"([^"]+)"', src, re.MULTILINE)
+            if target is not None:
+                prefix = hcu.TARGET_TRIPLE + "--"
+                target_id = target.group(1)
+                if not target_id.startswith(prefix):
+                    raise HSACOError(f"Unexpected assembly target: {target_id}")
+                target_id = target_id[len(prefix):]
+                if target_id.split(":", 1)[0] != options.arch.split(":", 1)[0]:
+                    raise HSACOError(f"Assembly targets {target_id}, but the kernel targets {options.arch}")
+                clang_args = [f"-mcpu={target_id}" if arg.startswith("-mcpu=") else arg for arg in clang_args]
 
             # Compile to HSACO
-            hsaco_command = [clang_path] + clang_args + [asm_file, "-x", "assembler", "-o", hsaco_file]
+            hsaco_command = [clang_path] + clang_args + ["-x", "assembler", asm_file, "-o", hsaco_file]
             subprocess.run(hsaco_command, check=True, capture_output=True, text=True)
 
             with open(hsaco_file, "rb") as fd_out:

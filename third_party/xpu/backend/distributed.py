@@ -9,6 +9,15 @@ import tempfile
 from importlib.machinery import PathFinder
 from pathlib import Path
 
+from triton.experimental._flagcx_config import CudaFlagCXBackendAdapter
+
+
+class XpuFlagCXBackendAdapter(CudaFlagCXBackendAdapter):
+    distributed_backend_name = "kccl"
+
+
+backend_adapter = XpuFlagCXBackendAdapter()
+
 
 def _xpu_cache_dir():
     cache_dir = os.environ.get("FLAGTREE_CACHE_DIR")

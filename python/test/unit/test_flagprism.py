@@ -198,6 +198,7 @@ def test_build_helper_prefers_resolved_source_root(build_helper, monkeypatch, tm
         ("iluvatar", True),
         # FlagPrism: Enflame now enables the integrated tools by default.
         ("enflame", True),
+        ("hcu", True),
         ("tsingmicro", False),
         ("cambricon", False),
         ("aipu", False),
@@ -244,7 +245,7 @@ def test_nvidia_can_explicitly_enable_flagprism_without_flagtree_backend(flagpri
 
 
 # FlagPrism: explicit opt-out preserves Proton settings on every supported backend.
-@pytest.mark.parametrize("backend", ("ascend", "iluvatar", "mthreads", "enflame"))
+@pytest.mark.parametrize("backend", ("ascend", "iluvatar", "mthreads", "enflame", "hcu"))
 def test_supported_backend_can_disable_flagprism_without_changing_proton(flagprism_setup_factory, monkeypatch, backend):
     create, downloads = flagprism_setup_factory
     monkeypatch.setenv("TRITON_BUILD_FLAGPRISM", "OFF")
@@ -258,7 +259,7 @@ def test_supported_backend_can_disable_flagprism_without_changing_proton(flagpri
 
 
 # FlagPrism: resolve relative source overrides from the project, not the cwd.
-@pytest.mark.parametrize("backend", ("mthreads", "enflame"))
+@pytest.mark.parametrize("backend", ("mthreads", "enflame", "hcu"))
 def test_setup_resolves_relative_source_override_from_project_root(flagprism_setup_factory, monkeypatch, tmp_path,
                                                                    backend):
     create, downloads = flagprism_setup_factory
@@ -287,7 +288,7 @@ def test_setup_resolves_relative_source_override_from_project_root(flagprism_set
 
 
 # FlagPrism: reject invalid overrides without downloading another checkout.
-@pytest.mark.parametrize("backend", ("mthreads", "enflame"))
+@pytest.mark.parametrize("backend", ("mthreads", "enflame", "hcu"))
 @pytest.mark.parametrize("source_kind", ("missing", "incomplete"))
 def test_setup_rejects_invalid_source_override(flagprism_setup_factory, monkeypatch, tmp_path, source_kind, backend):
     create, downloads = flagprism_setup_factory
@@ -318,7 +319,7 @@ def test_unsupported_backend_rejected_before_side_effects(flagprism_setup_factor
 
 
 # FlagPrism: enforce Proton mutual exclusion for all supported integrations.
-@pytest.mark.parametrize("backend", ("ascend", "iluvatar", "mthreads", "enflame"))
+@pytest.mark.parametrize("backend", ("ascend", "iluvatar", "mthreads", "enflame", "hcu"))
 def test_supported_backend_rejects_flagprism_and_proton_together(flagprism_setup_factory, monkeypatch, backend):
     create, downloads = flagprism_setup_factory
     monkeypatch.delenv("TRITON_BUILD_FLAGPRISM", raising=False)
@@ -592,3 +593,46 @@ def test_build_tree_places_native_modules_for_editable_install(build_helper, mon
         assert destination.is_file() is should_copy
         if should_copy:
             assert destination.read_bytes() == payload
+
+
+# FlagPrism：exercise the actual MetaX launcher without initializing a device runtime.
+@pytest.mark.parametrize(("debug_enabled", "hidden_arg"), ((False, False), (True, False), (True, True), (False, True)))
+def test_metax_debug_launch_metadata_contract(monkeypatch, debug_enabled, hidden_arg):
+    driver_path = PROJECT_ROOT / "third_party" / "metax" / "backend" / "driver.py"
+    tree = ast.parse(driver_path.read_text(), filename=str(driver_path))
+    launcher_node = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MacaLauncher")
+    signatures, launches, contexts = [], [], []
+
+    def make_launcher(constants, signature, ids):
+        signatures.append(dict(signature))
+        return "mock launcher source"
+
+    def launch_context(backend, metadata, grid, stream, launch_metadata, user_args):
+        contexts.append((backend, metadata, grid, stream, launch_metadata, user_args))
+        return nullcontext((0x12345678, ) if hidden_arg else ())
+
+    monkeypatch.setattr(_flagprism, "debugger_launch_context", launch_context)
+    namespace = {
+        "make_launcher": make_launcher,
+        "compile_module_from_src": lambda **kwargs: SimpleNamespace(launch=lambda *args: launches.append(args)),
+        "library_dirs": lambda: [],
+        "hdrmaca_dirs": lambda: [],
+        "libraries": [],
+        "_allocation": SimpleNamespace(_allocator=None, _profile_allocator=None),
+        "_flagprism": _flagprism,
+    }
+    exec(compile(ast.Module(body=[launcher_node], type_ignores=[]), str(driver_path), "exec"), namespace)
+    metadata = SimpleNamespace(debug_enabled=debug_enabled, debug_launch_hidden_arg=hidden_arg, global_scratch_size=0,
+                               global_scratch_align=1, profile_scratch_size=0, profile_scratch_align=1)
+    source = SimpleNamespace(signature={0: "*fp32"}, constants={})
+    launcher = namespace["MacaLauncher"](source, metadata)
+    tensor = object()
+    launch_metadata = {"name": "test"}
+    args = (4, launch_metadata, None, None, tensor)
+    launcher(1, 2, 3, 77, 99, *args)
+    assert signatures == [{0: "*fp32", 1: "*i8"} if hidden_arg else {0: "*fp32"}]
+    assert launches == [(1, 2, 3, 77, 99, None, None, *args, *((0x12345678, ) if hidden_arg else ()))]
+    assert contexts == ([("maca", metadata, (1, 2, 3), 77, launch_metadata, (tensor, ))] if hidden_arg else [])
+
+
+# FlagPrism end
