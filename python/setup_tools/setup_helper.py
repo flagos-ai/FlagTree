@@ -41,7 +41,7 @@ from .utils import DIST_DEV_MODE
 downloader = utils.tools.DownloadManager()
 configs = configs
 flagtree_backend = configs.flagtree_backend
-FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "enflame"}
+FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "hcu", "enflame"}
 
 
 def get_console_colors() -> Tuple[str, str]:
@@ -193,6 +193,8 @@ def get_backend_cmake_args(*args, **kargs):
         cmake_args += ["-DEDITABLE_MODE=ON"]
     if flagtree_backend not in configs.default_backends:
         cmake_args += ["-DFLAGTREE_BACKEND={}".format(flagtree_backend)]
+    # NVIDIA and AMD share a CMake entry point but have different CommonIR defaults.
+    cmake_args.append("-DFLAGTREE_COMMON_IR_ENABLED:BOOL=" + ("ON" if common_ir_enabled else "OFF"))
     return cmake_args
 
 
@@ -915,9 +917,16 @@ else:
 
 cache = FlagTreeCache()
 
-# FLIR supplies the CommonIR dialect, which the ascend backend requires for its
-# CommonIRToHIVM lowering and FLIR's triton-lane-vectorize pass.
-download_flagtree_third_party("flir", condition=(flagtree_backend in ("tsingmicro", "ascend")), required=True)
+# Match FlagTreeOptions.cmake and CMake's false constants.
+common_ir = os.environ.get("FLAGTREE_COMMON_IR")
+if common_ir is None:
+    common_ir_enabled = flagtree_backend in ("ascend", "enflame", "hcu", "iluvatar", "metax", "mthreads", "tsingmicro")
+else:
+    common_ir = common_ir.upper()
+    common_ir_enabled = common_ir not in ("", "0", "OFF", "NO", "FALSE", "N", "IGNORE",
+                                          "NOTFOUND") and not common_ir.endswith("-NOTFOUND")
+download_flagtree_third_party("flir", condition=common_ir_enabled or flagtree_backend in ("tsingmicro", "ascend"),
+                              required=True)
 
 # The ascend backend links the BiShengIR dialects built from AscendNPU-IR.
 if flagtree_backend == "ascend":
@@ -933,14 +942,27 @@ if relocate_flagcx:
     relocate_flagcx()
 
 flagcx_wheel = PathFinder.find_spec("flagcx", sys.path)
-is_download_flagcx = DIST_DEV_MODE and (flagtree_backend or "nvidia") in FLAGCX_SUPPORT_BACKENDS
-# Enflame: a build machine that already has the flagcx wheel needs no submodule;
-# the registrar stages the prebuilt payload from that wheel. Every other backend
-# keeps the community flow.
-is_enflame_flagcx = (flagtree_backend or "nvidia") == "enflame"
-fetch_flagcx_source = is_download_flagcx and not (is_enflame_flagcx and flagcx_wheel)
-download_flagtree_third_party("flagcx", condition=is_download_flagcx, hook="handle_flagcx",
-                              required=fetch_flagcx_source, download=fetch_flagcx_source)
+flagcx_backend = flagtree_backend or "nvidia"
+if flagcx_backend in FLAGCX_SUPPORT_BACKENDS:
+    is_enflame_flagcx = flagcx_backend == "enflame"
+    fetch_flagcx_source = not flagcx_wheel
+    # Enflame also runs its registrar to stage prebuilt wheels in dev mode.
+    download_flagtree_third_party(
+        "flagcx",
+        condition=DIST_DEV_MODE and (fetch_flagcx_source or is_enflame_flagcx),
+        hook="handle_flagcx",
+        required=fetch_flagcx_source,
+        download=fetch_flagcx_source,
+    )
+
+    if flagcx_wheel and not is_enflame_flagcx and enable_flagtree_third_party("flagcx"):
+        # Preinstalled packages supply the libraries directly, but clean checkouts
+        # still need the generated Python wrappers and consumer headers installed.
+        utils.default.FlagCXRegistrar({
+            "configs": configs,
+            "backend": utils.flagtree_submodules["flagcx"],
+            "cache": cache,
+        }).run()
 
 download_flagtree_third_party("cuda-tile", condition=(flagtree_backend == "tileir"), required=True)
 
