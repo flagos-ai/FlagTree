@@ -193,8 +193,8 @@ def get_backend_cmake_args(*args, **kargs):
         cmake_args += ["-DEDITABLE_MODE=ON"]
     if flagtree_backend not in configs.default_backends:
         cmake_args += ["-DFLAGTREE_BACKEND={}".format(flagtree_backend)]
-    # NVIDIA and AMD share a CMake entry point but have different CommonIR defaults.
-    cmake_args.append("-DFLAGTREE_COMMON_IR_ENABLED:BOOL=" + ("ON" if common_ir_enabled else "OFF"))
+    # we now enables CommonIR for every backends
+    cmake_args.append("-DFLAGTREE_COMMON_IR_ENABLED:BOOL=ON")
     return cmake_args
 
 
