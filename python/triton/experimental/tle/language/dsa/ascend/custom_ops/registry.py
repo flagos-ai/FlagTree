@@ -139,14 +139,7 @@ class duplicate_bitwise_mask:
 
 
 @al.register_custom_op
-@supports_arches(
-    "c220",
-    reasons={
-        "c310":
-        "custom-op-written L1 tiles are not marked tightly coupled, so "
-        "the AIC/AIV split leaves tl.dot reading uninitialized L1",
-    },
-)
+@supports_arches("c220", "c310")
 class gather_gm_to_l1:
     """
     /*
@@ -167,10 +160,8 @@ class gather_gm_to_l1:
      *   D: number of fp16/bf16 elements in each source row.
      *
      * Outputs:
-     *   out: required 4D L1/CBUF fp16/bf16 destination tensor (same dtype as
-     *     src), corresponding to dst in the C++ ABI; the gathered result is
-     *     written into this tensor directly and it is returned on the Python
-     *     side.
+     *   out: required logical 2D fp16/bf16 tensor (same dtype as src). The
+     *     compiler supplies the 4D L1/CBUF tile consumed by the dot.
      */
     """
 
