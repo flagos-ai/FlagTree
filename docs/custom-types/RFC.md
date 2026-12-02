@@ -493,13 +493,13 @@ insist on a pointer tracing back to a kernel argument reject that shape.
 | Backend | Status | Notes |
 | --- | --- | --- |
 | nvidia, amd | tested | run `python/test/unit/language` (this module included) plus the lit step |
-| hcu, iluvatar, metax, mthreads, ppu, rpu, sunrise, spacemit | tested | this module is wired into their `*-build-and-test` workflow |
-| enflame, xpu | **dropped** | frontend refuses, no lowering, no tests |
+| hcu, iluvatar, metax, mthreads, ppu, rpu, sunrise | tested | this module is wired into their `*-build-and-test` workflow |
+| enflame, xpu, spacemit, thrive | **dropped** | frontend refuses, no lowering, no tests |
 
-enflame and xpu are **dropped**, not half-supported:
+enflame, xpu, spacemit and thrive are **dropped**, not half-supported:
 
 * The frontend refuses. `python/triton/language/_custom_types.py` holds
-  `UNSUPPORTED_BACKENDS = ("enflame", "xpu")`; `struct_type()`,
+  `UNSUPPORTED_BACKENDS = ("enflame", "xpu", "spacemit", "thrive")`; `struct_type()`,
   `parse_signature()` and the public `check_backend_supported()` raise
 
   ```
@@ -512,14 +512,15 @@ enflame and xpu are **dropped**, not half-supported:
   is the single source of truth: the test module imports it and skips itself at
   import on those backends.
 
-  The two reach that check differently, because they differ in how much frontend
-  they own: **enflame has no frontend overrides at all**, so it gets the shared
-  `language/__init__.py` (which exports `struct_type` and the `struct…`/`array…`
-  signature branch) and the check fires directly. **xpu ships its own frontend**
-  (~110 files overlaid from `third_party/xpu/python/triton/`), so the shared
-  module is never consulted for the DSL and `tl.struct_type` would simply not
-  exist; its `language/__init__.py` therefore carries a small `struct_type` stub
-  that calls `check_backend_supported()` and raises the same message.
+  The dropped backends reach that check differently, because they differ in how
+  much frontend they own: **enflame, spacemit and thrive use the shared
+  frontend**, so the shared `language/__init__.py` (which exports `struct_type`
+  and the `struct…`/`array…` signature branch) fires the check directly.
+  **xpu ships its own frontend** (~110 files overlaid from
+  `third_party/xpu/python/triton/`), so the shared module is never consulted for
+  the DSL and `tl.struct_type` would simply not exist; its
+  `language/__init__.py` therefore carries a small `struct_type` stub that calls
+  `check_backend_supported()` and raises the same message.
 * `make_ttir` does not call `tile-lower-structs` there, so the pass never runs.
 * xpu's Python frontend copy (`third_party/xpu/python/triton/...`) and its
   `specialize.cc` `StructView` hook are gone again; enflame never had any.
@@ -539,6 +540,12 @@ Why they cannot lower it, for whoever picks this up:
   the MLIR diagnostic.
 * **xpu** — `make_llir` fails in `ConvertTritonXPUToLLVM` on the same IR shape,
   and its frontend hook returns an empty module for these kernels.
+* **spacemit** — `spine-triton-opt` rejects the `tt.int_to_ptr` emitted by
+  `tile-lower-structs`: `TritonToPtrPass` builds an LLVM `inttoptr` but gives it
+  a `ptr.ptr` result type instead of an LLVM pointer.
+* **thrive** — the runtime faults on the generated struct field writes
+  (`HW exception on GPU node`, then a `DFCA` copy error), so the emitted
+  byte-offset access is not safe there yet.
 
 Supporting them needs either those analyses to see through
 `int_to_ptr(add(ptr_to_int(base), offset))`, or the pass to emit
@@ -575,10 +582,9 @@ interchangeable.
   pytest: scalar + array fields, nested struct, array of struct, and pointer
   field.
 
-The runtime tutorial is not run on Spacemit or Thrive yet: Spacemit cannot
-lower the `tt.int_to_ptr` emitted by `tile-lower-structs` through
-`spine-triton-opt`, and Thrive faults on struct field writes at runtime. Their
-TTIR/unit coverage stays in place.
+The runtime tutorial runs only on the supported backends; Spacemit and Thrive
+are dropped along with enflame and xpu, so they no longer run the custom-types
+tests or tutorial.
 
 ### Build
 
