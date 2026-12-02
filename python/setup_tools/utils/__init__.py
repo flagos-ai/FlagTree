@@ -23,6 +23,7 @@ import importlib.util
 import os
 from . import tools, default
 from .tools import flagtree_configs, OfflineBuildManager, is_skip_cuda_toolkits
+from .default import DIST_DEV_MODE
 
 
 class SubmoduleRegistrar:
@@ -66,7 +67,7 @@ submodule_registrar = SubmoduleRegistrar(submodules=(
     },
     {
         "name": "flagcx", "url": "https://github.com/flagos-ai/FlagCX.git", "relative_path": "tle/third_party/flagcx",
-        "commit_id": "c93438decaba8d935e7aa6ae8377e56fd3910b32"
+        "commit_id": "36bf2c56a1de599d4fd09ad134f0593babd0ae16"
     },
     {
         "name": "cuda-tile", "url": "https://github.com/NVIDIA/cuda-tile.git", "relative_path":
@@ -92,4 +93,6 @@ def activate(backend, suffix=".py"):
     return module
 
 
-__all__ = ["default", "activate", "flagtree_submodules", "OfflineBuildManager", "tools", "submodule_registrar"]
+__all__ = [
+    "default", "activate", "flagtree_submodules", "OfflineBuildManager", "tools", "submodule_registrar", "DIST_DEV_MODE"
+]

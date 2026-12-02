@@ -8,35 +8,7 @@ import triton
 import triton.language as tl
 
 from triton._internal_testing import is_cuda, is_hip, is_hip_cdna2, is_hip_cdna3, is_hip_cdna4, is_hip_gfx12
-
-
-def matching_int(dtype):
-    if dtype.primitive_bitwidth == 8:
-        return torch.int8
-    elif dtype.primitive_bitwidth == 16:
-        return torch.int16
-    elif dtype.primitive_bitwidth == 32:
-        return torch.int32
-    elif dtype.primitive_bitwidth == 64:
-        return torch.int64
-    else:
-        raise ValueError('unsupported number of bits')
-
-@triton.jit
-def type_convert_triton(src, dst, rounding : tl.constexpr, BLOCK_SIZE : tl.constexpr):
-
-    idxs = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-
-    x = tl.load(src + idxs)
-    y = x.to(dst.dtype.element_ty, fp_downcast_rounding=rounding)
-    tl.store(dst + idxs, y)
-
-
-def launch_type_convert_triton(src, src_dtype, dst_dtype, device, rounding=None, BLOCK_SIZE=4096):
-
-    dst = torch.empty(src.shape, dtype=matching_int(dst_dtype), device=device)
-    type_convert_triton[(src.shape[0] // BLOCK_SIZE,)](triton.reinterpret(src, src_dtype), triton.reinterpret(dst, dst_dtype), rounding, BLOCK_SIZE)
-    return dst
+from precision_kernels import launch_type_convert_triton, matching_int, type_convert_triton
 
 
 @triton.jit
