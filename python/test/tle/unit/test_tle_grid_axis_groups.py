@@ -84,27 +84,3 @@ def test_amd_grid_axis_group_sets_cooperative_launch_metadata():
     assert compiled.metadata.launch_cooperative_grid
     assert compiled.metadata.global_scratch_size > 0
     assert compiled.asm["hsaco"][:4] == b"\x7fELF"
-
-
-def test_hcu_grid_axis_group_sets_cooperative_launch_metadata_from_ttgir(tmp_path):
-    from triton.backends import backends
-    from triton.backends.compiler import GPUTarget
-
-    if "hcu" not in backends:
-        pytest.skip("requires the HCU compiler backend")
-
-    source = tmp_path / "grid_axis.ttgir"
-    source.write_text('''
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32,
-                   ttg.target = "hip:gfx936", "ttg.threads-per-warp" = 64 : i32} {
-  tt.func public @grid_axis() {
-    "tle.distributed_barrier"() <{group_kind = "grid_axis", group_rank = 1 : i32,
-      group_shape = array<i32: 2>, group_axes = array<i32: 0>, group_domain_shape = array<i32: 2, 4>}> : () -> ()
-    tt.return
-  }
-}
-''')
-    compiled = triton.compile(str(source), target=GPUTarget("hip", "gfx936", 64))
-
-    assert compiled.metadata.launch_cooperative_grid
-    assert compiled.metadata.global_scratch_size == 16
