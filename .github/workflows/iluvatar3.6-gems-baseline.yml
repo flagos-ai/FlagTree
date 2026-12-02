@@ -22,7 +22,7 @@ name: Iluvatar3.6-Gems-Baseline
 
 on:
   push:
-    branches: ["main", "triton_v3.6.x", "gems_vllm_xpu_iluvatar_v0.2.1.dev2"]
+    branches: ["main", "triton_v3.6.x"]
 
 permissions:
   contents: read
