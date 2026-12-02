@@ -541,20 +541,44 @@ jobs:
         env:
           REPO_KIND: ${{ inputs.REPO_KIND }}
           FLAGGEMS_REF: ${{ inputs.FLAGGEMS_REF }}
+          FLAGGEMS_VLLM_REF: ${{ inputs.FLAGGEMS_VLLM_REF }}
+          FLAGGEMS_URL: ${{ inputs.FLAGGEMS_URL }}
+          FLAGGEMS_VLLM_URL: ${{ inputs.FLAGGEMS_VLLM_URL }}
           ARTIFACTS_DIR: ${{ runner.temp }}/skip-list-artifacts
         run: |
           set -euo pipefail
 
           # Skip lists live beside the gems assets for the tag under test:
-          #   gems/<tag>/skip_list/<backend>.yaml
-          #   gems-vllm/<tag>/skip_list/<backend>.yaml
+          #   gems/<flaggems-tag>/skip_list/<backend>.yaml
+          #   gems-vllm/<flaggems-vllm-tag>/skip_list/<backend>.yaml
+          # The tag must name the library actually under test. In vllm mode
+          # FLAGGEMS_REF is only the flag_gems dependency that flaggems_vllm
+          # imports, so using it here would file the list under the wrong tag
+          # and gems-test -- which passes flaggems-vllm-tag to
+          # run-flaggems-test -- would never find it.
           KIND=$(printf '%s' "$REPO_KIND" | tr '[:upper:]' '[:lower:]')
           case "$KIND" in
-            flaggems)      KIND_DIR=gems ;;
-            flaggems-vllm) KIND_DIR=gems-vllm ;;
+            flaggems)
+              KIND_DIR=gems
+              LIB_NAME=FlagGems
+              TAG="$FLAGGEMS_REF"
+              LIB_URL="$FLAGGEMS_URL"
+              ;;
+            flaggems-vllm)
+              KIND_DIR=gems-vllm
+              LIB_NAME=FlagGems-vllm
+              TAG="$FLAGGEMS_VLLM_REF"
+              # The library under test is cloned from the vllm URL; the plain
+              # FlagGems one is only its flag_gems dependency.
+              LIB_URL="$FLAGGEMS_VLLM_URL"
+              if [ -z "$TAG" ]; then
+                echo "::error::REPO_KIND is flaggems-vllm but FLAGGEMS_VLLM_REF is empty; cannot place the skip list."
+                exit 1
+              fi
+              ;;
             *) echo "::error::Unknown repo-kind '$REPO_KIND'"; exit 1 ;;
           esac
-          DEST_DIR=".github/workflows/${KIND_DIR}/${FLAGGEMS_REF}/skip_list"
+          DEST_DIR=".github/workflows/${KIND_DIR}/${TAG}/skip_list"
 
           # Create the directory for a new tag rather than failing: a tag under
           # test usually has no skip list yet. The template is deliberately
@@ -609,7 +633,7 @@ jobs:
               echo "### No PR opened: nothing to commit"
               echo
               echo "Generated skip lists are identical to what is already committed"
-              echo "in \`.github/workflows/${KIND_DIR}/${FLAGGEMS_REF}/skip_list/\`:"
+              echo "in \`${DEST_DIR}/\`:"
               echo
               echo "\`${UNCHANGED% }\`"
               echo
@@ -621,14 +645,26 @@ jobs:
             printf 'backends=%s\n' "$(IFS=,; echo "${CHANGED[*]}")" >> $GITHUB_OUTPUT
           fi
 
+          # Publish the resolved location so the commit and PR steps below do
+          # not each re-derive it. They used to repeat the kind/tag case block,
+          # and every copy had to be fixed when vllm turned out to need its own
+          # tag -- one missed copy means `git add` silently stages nothing.
+          printf 'dest_dir=%s\n' "$DEST_DIR" >> $GITHUB_OUTPUT
+          printf 'tag=%s\n' "$TAG" >> $GITHUB_OUTPUT
+          printf 'lib_name=%s\n' "$LIB_NAME" >> $GITHUB_OUTPUT
+          printf 'lib_url=%s\n' "$LIB_URL" >> $GITHUB_OUTPUT
+
       - name: Create branch and commit
         id: commit
         if: steps.check.outputs.found == 'true' && steps.stage.outputs.changed == 'true'
         shell: bash
         env:
           BACKENDS: ${{ steps.stage.outputs.backends }}
-          REPO_KIND: ${{ inputs.REPO_KIND }}
-          FLAGGEMS_REF: ${{ inputs.FLAGGEMS_REF }}
+          # Resolved once by the stage step; in vllm mode the tag is the
+          # FlagGems-vllm one, not FLAGGEMS_REF.
+          DEST_DIR: ${{ steps.stage.outputs.dest_dir }}
+          TAG: ${{ steps.stage.outputs.tag }}
+          LIB_NAME: ${{ steps.stage.outputs.lib_name }}
           GH_TOKEN: ${{ secrets.BOT_PAT_TOKEN || github.token }}
           HAS_PAT: ${{ secrets.BOT_PAT_TOKEN != '' }}
         run: |
@@ -649,17 +685,12 @@ jobs:
           git config user.email "flagtree_ai@163.com"
           git checkout -b "$BRANCH"
 
-          KIND=$(printf '%s' "$REPO_KIND" | tr '[:upper:]' '[:lower:]')
-          case "$KIND" in
-            flaggems)      KIND_DIR=gems;      LIB_NAME=FlagGems ;;
-            flaggems-vllm) KIND_DIR=gems-vllm; LIB_NAME=FlagGems-vllm ;;
-          esac
-          git add ".github/workflows/${KIND_DIR}/${FLAGGEMS_REF}/skip_list/"
+          git add "${DEST_DIR}/"
 
           # Single-line commit subject: tag first for scanning, backends in
           # brackets because a comma list gets long as more are added.
           git commit \
-            -m "[CI] Update ${LIB_NAME} ${FLAGGEMS_REF} skip list (${BACKENDS})"
+            -m "[CI] Update ${LIB_NAME} ${TAG} skip list (${BACKENDS})"
 
           # Authenticated by the PAT that the Checkout step persisted. Adding
           # another Authorization header here makes git send two, which GitHub
@@ -672,36 +703,31 @@ jobs:
         env:
           BRANCH: ${{ steps.commit.outputs.branch }}
           BACKENDS: ${{ steps.stage.outputs.backends }}
-          REPO_KIND: ${{ inputs.REPO_KIND }}
-          FLAGGEMS_REF: ${{ inputs.FLAGGEMS_REF }}
-          FLAGGEMS_URL: ${{ inputs.FLAGGEMS_URL }}
+          DEST_DIR: ${{ steps.stage.outputs.dest_dir }}
+          TAG: ${{ steps.stage.outputs.tag }}
+          LIB_NAME: ${{ steps.stage.outputs.lib_name }}
+          LIB_URL: ${{ steps.stage.outputs.lib_url }}
           FLAGTREE_REF: ${{ inputs.FLAGTREE_REF }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           GH_TOKEN: ${{ secrets.BOT_PAT_TOKEN || github.token }}
         run: |
           set -euo pipefail
 
-          KIND=$(printf '%s' "$REPO_KIND" | tr '[:upper:]' '[:lower:]')
-          case "$KIND" in
-            flaggems)      KIND_DIR=gems;      LIB_NAME=FlagGems ;;
-            flaggems-vllm) KIND_DIR=gems-vllm; LIB_NAME=FlagGems-vllm ;;
-          esac
-
           {
             echo "Automatically generated by [\`generate-skip-list.yml\`]($RUN_URL)."
             echo
             echo "| | |"
             echo "|---|---|"
-            echo "| Operator library | \`$LIB_NAME\` (\`$FLAGGEMS_URL\`) |"
-            echo "| Tag under test | \`$FLAGGEMS_REF\` |"
+            echo "| Operator library | \`$LIB_NAME\` (\`$LIB_URL\`) |"
+            echo "| Tag under test | \`$TAG\` |"
             echo "| FlagTree ref | \`$FLAGTREE_REF\` |"
             echo "| Backends regenerated | \`$BACKENDS\` |"
             echo
-            echo "Updated files are under \`.github/workflows/${KIND_DIR}/${FLAGGEMS_REF}/skip_list/\`."
+            echo "Updated files are under \`${DEST_DIR}/\`."
           } > /tmp/pr-body.md
 
           gh pr create \
             --base "${{ github.ref_name }}" \
             --head "$BRANCH" \
-            --title "[CI] Update ${LIB_NAME} ${FLAGGEMS_REF} skip list (${BACKENDS})" \
+            --title "[CI] Update ${LIB_NAME} ${TAG} skip list (${BACKENDS})" \
             --body-file /tmp/pr-body.md
