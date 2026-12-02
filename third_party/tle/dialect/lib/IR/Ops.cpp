@@ -639,8 +639,8 @@ static LogicalResult verifyPipeAttrs(Operation *op, OperandRange fields) {
   auto scopeAttr = op->getAttrOfType<StringAttr>("scope");
   if (!scopeAttr)
     return op->emitOpError("requires scope attribute");
-  if (scopeAttr.getValue() != "cta")
-    return op->emitOpError("MVP supports only scope = \"cta\"");
+  if (scopeAttr.getValue() != "cta" && scopeAttr.getValue() != "cluster")
+    return op->emitOpError("MVP supports only scope 'cta' or 'cluster'");
 
   auto fieldNamesAttr = op->getAttrOfType<ArrayAttr>("field_names");
   if (!fieldNamesAttr)

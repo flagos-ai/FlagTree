@@ -984,11 +984,27 @@ class TestPipeFrontend:
         assert pipe.type.one_shot is False
         assert semantic.builder.pipe_create_args == (["base", "base"], 4, "cta", "ab", ["a", "b"], [], False)
 
-    def test_pipe_rejects_non_cta_scope(self):
+    def test_pipe_rejects_invalid_scope(self):
         a, semantic = self._make_buffer([4, 16])
 
-        with pytest.raises(ValueError, match="scope='cta'"):
+        with pytest.raises(ValueError, match="scope must be cluster or cta"):
             tle.pipe(capacity=4, scope="device", a=a, _semantic=semantic)
+
+    def test_pipe_dsm_scope_check_is_deferred_to_backend(self):
+        a, semantic = self._make_buffer([4, 16])
+
+        # The frontend accepts a CTA-private field here: cluster sharing is not
+        # declared by the caller. The backend promotes every local allocation to
+        # the DSM-shared form once the module has a tle.remote_pointers op, and
+        # the pipe-lowering pass (TleLowerPipeToGcuws::verifyClusterPipeFields)
+        # validates the resulting IR.
+        pipe = tle.pipe(capacity=4, scope="cluster", name="ab", a=a, _semantic=semantic)
+
+        assert isinstance(pipe, tle.pipe_value)
+        assert pipe.scope == "cluster"
+        assert pipe.type.scope == "cluster"
+        assert pipe.fields == {"a": a}
+        assert semantic.builder.pipe_create_args == (["base"], 4, "cluster", "ab", ["a"], [], False)
 
     def test_pipe_rejects_dynamic_or_invalid_capacity(self):
         a, semantic = self._make_buffer([4, 16])

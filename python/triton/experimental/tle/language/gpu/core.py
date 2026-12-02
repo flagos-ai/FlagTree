@@ -177,33 +177,63 @@ class WarpSpecializeCallerContext:
         fn.set_attr("ttg.num-warps", builder.get_int32_attr(self.num_warps))
 
 
+def _ws_unwrap_if_constexpr(o):
+    """``tl._unwrap_if_constexpr`` variant that preserves ``language.tuple`` types.
+
+    The stock helper rebuilds ``language.tuple`` via ``tuple(values)``, which
+    recomputes the type through ``_type_for_tuple_values`` and therefore requires
+    every element to expose ``.type``. Unwrapping turns a ``constexpr(device_mesh)``
+    into a bare ``tle.device_mesh`` (which has no ``.type``) before the rebuild, so
+    the recompute fails with ``'device_mesh' object has no attribute 'type'``.
+    Passing the original ``o.type`` skips the recompute -- unwrapping does not
+    change a tuple's IR type.
+    """
+    if isinstance(o, list):
+        return [_ws_unwrap_if_constexpr(x) for x in o]
+    if isinstance(o, builtins.tuple):
+        return builtins.tuple(_ws_unwrap_if_constexpr(x) for x in o)
+    if isinstance(o, tl.tuple):
+        return tl.tuple([_ws_unwrap_if_constexpr(x) for x in o], o.type)
+    return o.value if isinstance(o, constexpr) else o
+
+
 def _as_call_args(args):
-    args = tl._unwrap_if_constexpr(args)
+    # Unwrap one constexpr layer per element, recursing through ``language.tuple``
+    # with the type-preserving unwrap so rebuilding the tuple does not retype its
+    # now-bare compile-time elements (e.g. ``tle.device_mesh``, which has no
+    # ``.type``). ``normalize`` then re-wraps such compile-time objects back as
+    # constexpr so call_JitFunction routes them through the constexpr arg channel
+    # (args_cst) instead of flatten_values_to_ir (which requires .type/_flatten_ir).
+    args = _ws_unwrap_if_constexpr(args)
     if isinstance(args, tl.tuple):
-        args = tuple(args.values)
-    elif isinstance(args, tuple):
-        args = args
-    else:
+        args = builtins.tuple(args.values)
+    elif not isinstance(args, builtins.tuple):
         raise ValueError(f"warp_specialize function arguments must be a tuple, got {type(args).__name__}")
 
     def normalize(arg):
-        if isinstance(arg, (tl.dtype, float, int, bool, str, tuple)) or isinstance(getattr(arg, "type", None),
-                                                                                   tl.constexpr_type):
+        if isinstance(arg, (tl.dtype, float, int, bool, str, builtins.tuple)) or isinstance(
+                getattr(arg, "type", None), tl.constexpr_type):
+            return tl.constexpr(arg)
+        # Compile-time objects that are not triton IR values (e.g. tle.device_mesh)
+        # must be carried as constexpr so call_JitFunction routes them through the
+        # constexpr arg channel (args_cst) instead of flatten_values_to_ir, which
+        # would otherwise treat them as IR values and require .type/_flatten_ir.
+        if not isinstance(arg, tl.base_value) and not isinstance(arg, constexpr):
             return tl.constexpr(arg)
         return arg
 
-    return tuple(normalize(arg) for arg in args)
+    return builtins.tuple(normalize(arg) for arg in args)
 
 
 def _as_warp_specialize_entry(entry, index: int):
-    entry = tl._unwrap_if_constexpr(entry)
+    entry = _ws_unwrap_if_constexpr(entry)
     if isinstance(entry, tl.tuple):
-        entry = tuple(entry.values)
-    if not isinstance(entry, tuple):
+        entry = builtins.tuple(entry.values)
+    if not isinstance(entry, builtins.tuple):
         raise ValueError(f"warp_specialize entry {index} must be a tuple, got {type(entry).__name__}")
     if len(entry) != 2:
         raise ValueError(f"warp_specialize entry {index} must be (fn, args); pass cid as a normal constexpr arg")
-    if not isinstance(tl._unwrap_if_constexpr(entry[1]), (tuple, tl.tuple)):
+    if not isinstance(entry[1], (builtins.tuple, tl.tuple, list)):
         raise ValueError(f"warp_specialize entry {index} args must be a tuple")
     return entry
 
@@ -262,7 +292,11 @@ def warp_specialize(
     """
     if _generator is None:
         raise ValueError("warp_specialize requires a Triton code generator")
-    functions_and_args = tl._unwrap_if_constexpr(functions_and_args)
+    # Unwrap WITHOUT retyping: use the type-preserving variant (mirrors mthreads),
+    # otherwise rebuilding the ``language.tuple`` list literal retypes compile-time
+    # objects such as ``tle.device_mesh`` and fails with
+    # ``'device_mesh' object has no attribute 'type'``.
+    functions_and_args = _ws_unwrap_if_constexpr(functions_and_args)
     mthreads_enabled = mthreads_common.enabled()
     if mthreads_enabled:
         worker_num_warps, worker_num_regs = mthreads_warp_specialize.normalize_config(worker_num_warps, worker_num_regs)
