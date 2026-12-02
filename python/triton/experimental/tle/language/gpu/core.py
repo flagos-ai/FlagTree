@@ -232,15 +232,19 @@ def _unwrap_warp_specialize_values(value):
 def _as_call_args(args):
     args = _unwrap_warp_specialize_values(args)
     if isinstance(args, tl.tuple):
-        args = tuple(args.values)
-    elif isinstance(args, tuple):
-        args = args
-    else:
+        args = builtins.tuple(args.values)
+    elif not isinstance(args, builtins.tuple):
         raise ValueError(f"warp_specialize function arguments must be a tuple, got {type(args).__name__}")
 
     def normalize(arg):
-        if isinstance(arg, (tl.dtype, float, int, bool, str, tuple)) or isinstance(getattr(arg, "type", None),
-                                                                                   tl.constexpr_type):
+        if isinstance(arg, (tl.dtype, float, int, bool, str, builtins.tuple)) or isinstance(
+                getattr(arg, "type", None), tl.constexpr_type):
+            return tl.constexpr(arg)
+        # Compile-time objects that are not triton IR values (e.g. tle.device_mesh)
+        # must be carried as constexpr so call_JitFunction routes them through the
+        # constexpr arg channel (args_cst) instead of flatten_values_to_ir, which
+        # would otherwise treat them as IR values and require .type/_flatten_ir.
+        if not isinstance(arg, tl.base_value) and not isinstance(arg, constexpr):
             return tl.constexpr(arg)
         # Distributed runtime contexts are host-side constexpr handles.  They
         # must not be captured as warp-specialize IR operands (they have no
@@ -250,14 +254,14 @@ def _as_call_args(args):
             return tl.constexpr(arg)
         return arg
 
-    return tuple(normalize(arg) for arg in args)
+    return builtins.tuple(normalize(arg) for arg in args)
 
 
 def _as_warp_specialize_entry(entry, index: int):
     entry = _unwrap_warp_specialize_values(entry)
     if isinstance(entry, tl.tuple):
-        entry = tuple(entry.values)
-    if not isinstance(entry, tuple):
+        entry = builtins.tuple(entry.values)
+    if not isinstance(entry, builtins.tuple):
         raise ValueError(f"warp_specialize entry {index} must be a tuple, got {type(entry).__name__}")
     if len(entry) != 2:
         raise ValueError(f"warp_specialize entry {index} must be (fn, args); pass cid as a normal constexpr arg")
