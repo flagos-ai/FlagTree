@@ -94,9 +94,11 @@ def _resolve_flagcx_toolchain(cache_dir):
     sdk_dir = Path(cache_dir).expanduser() / "xpu" / "sdk"
     default_xre = sdk_dir / "xre"
     default_xccl = sdk_dir / "xccl"
-    xre_override = next((os.environ[key] for key in ("FLAGCX_XPU_DEVICE_HOME", "XPU_HOME", "XPU_SDK_HOME", "DEVICE_HOME")
+    xre_override = next((os.environ[key]
+                         for key in ("FLAGCX_XPU_DEVICE_HOME", "XPU_HOME", "XPU_SDK_HOME", "DEVICE_HOME")
                          if os.environ.get(key)), None)
-    xccl_override = next((os.environ[key] for key in ("FLAGCX_XPU_CCL_HOME", "XCCL_HOME", "BKCL_HOME", "CCL_HOME")
+    xccl_override = next((os.environ[key]
+                          for key in ("FLAGCX_XPU_CCL_HOME", "XCCL_HOME", "BKCL_HOME", "CCL_HOME")
                           if os.environ.get(key)), None)
     sdk_path = Path(xre_override or (default_xre if default_xre.is_dir() else "/usr/local/xre")).expanduser()
     ccl_path = Path(xccl_override or (default_xccl if default_xccl.is_dir() else "/usr/local/xccl")).expanduser()
@@ -152,7 +154,8 @@ class XPUFlagCXRegistrar(FlagCXRegistrar):
             default_bin / "clang",
             str(Path(os.environ["XTDK_HOME"]) / "bin" / "clang") if os.environ.get("XTDK_HOME") else None,
         )
-        clang_path = next((Path(path).expanduser().absolute() for path in clang_candidates
+        clang_path = next((Path(path).expanduser().absolute()
+                           for path in clang_candidates
                            if path and Path(path).expanduser().is_file()), default_bin / "clang")
         llvm_bin = clang_path.parent
         # Keep the build-only tools out of the runtime bin directory. A staged
@@ -171,13 +174,15 @@ class XPUFlagCXRegistrar(FlagCXRegistrar):
         build_args = [f"BUILDDIR={build_dir}", f"DEVICE_HOME={sdk_path}", f"CCL_HOME={ccl_path}"]
         xtdk_home = llvm_bin.parent
         device_cmd = [
-            "make", "-C", str(device_dir), "EMIT_LLVM_IR=1", f"XPU_CLANG={clang_path}", f"XTDK_HOME={xtdk_home}",
-            f"OPT={opt}", f"LLVM_AS={llvm_as}", *build_args, "llvm_ir"
+            "make", "-C",
+            str(device_dir), "EMIT_LLVM_IR=1", f"XPU_CLANG={clang_path}", f"XTDK_HOME={xtdk_home}", f"OPT={opt}",
+            f"LLVM_AS={llvm_as}", *build_args, "llvm_ir"
         ]
         sdk_rpath = f"LINKER_FLAGS=-Wl,-rpath,{sdk_path / 'so'}"
         host_cmd = [
             "make", "USE_KUNLUNXIN=1", "USE_SHMEM=1", "COMPILE_KERNEL=0", f"XTDK_HOME={xtdk_home}", sdk_rpath,
-            *build_args, "-j", os.environ.get("MAX_JOBS") or str(os.cpu_count() or 1)
+            *build_args, "-j",
+            os.environ.get("MAX_JOBS") or str(os.cpu_count() or 1)
         ]
         return {self.bitcode_name: device_cmd, self.shared_lib_name: host_cmd}
 
@@ -191,9 +196,8 @@ class XPUFlagCXRegistrar(FlagCXRegistrar):
         with tempfile.TemporaryDirectory(prefix="flagcx-", dir=self.cache_lib_dir) as directory:
             build_dir = Path(directory) / "build"
             commands = self.get_compile_cmds(build_dir, sdk_path, ccl_path)
-            subprocess.run(
-                ["git", "submodule", "update", "--init", "--depth", "1", "--", "third-party/json"],
-                cwd=self.flagcx_src_dir, check=True)
+            subprocess.run(["git", "submodule", "update", "--init", "--depth", "1", "--", "third-party/json"],
+                           cwd=self.flagcx_src_dir, check=True)
             for command in commands.values():
                 subprocess.run(command, cwd=self.flagcx_src_dir, check=True, env=env)
 
@@ -403,7 +407,9 @@ def _patch_xpu_cmdclass(existing_cmdclass):
             if flagcx_enabled():
                 return files
             if package == "triton.backends.xpu":
-                return [path for path in files if Path(path).relative_to(src_dir).as_posix() not in _FLAGCX_PACKAGE_LIBS]
+                return [
+                    path for path in files if Path(path).relative_to(src_dir).as_posix() not in _FLAGCX_PACKAGE_LIBS
+                ]
             if package == f"{TLE_PACKAGE}.language":
                 return [path for path in files if Path(src_dir) / "include" not in Path(path).parents]
             return files
@@ -1316,8 +1322,7 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
         # outside the SDK packaging step, so the build dies with `base64: invalid input` on every
         # kernel (not just tle.raw/dsa ones). Ship the file so the fallback is never taken.
         files=("clang", "xpu-xxd", "xpu3-elfconv", "xpu-kernel.t", "ld.lld", "llvm-readelf", "llvm-objdump",
-               "llvm-objcopy", "xpu3-crt.xpu"), condition=is_xpu,
-        copy_src_path=f"{_llvm19_pkg}/bin",
+               "llvm-objcopy", "xpu3-crt.xpu"), condition=is_xpu, copy_src_path=f"{_llvm19_pkg}/bin",
         copy_dst_path="third_party/xpu/backend/xpu3/bin")
     if is_xpu:
         link_elfconv_triton(cache.flagtree_dir)
@@ -1338,8 +1343,7 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
         # `#include`s "xpu/kernel/xtdk.h", which only lives here.  Without it an
         # installed (non-checkout) triton fails with
         # `fatal error: 'xpu/kernel/xtdk.h' file not found`.
-        files=("include", ), condition=is_xpu,
-        copy_src_path=f"{_llvm19_pkg}/lib/clang/19",
+        files=("include", ), condition=is_xpu, copy_src_path=f"{_llvm19_pkg}/lib/clang/19",
         copy_dst_path="third_party/xpu/backend/xpu3/lib/clang/19")
     cache.store(files=("include", "so"), condition=is_xpu, copy_src_path=f"{cache.dir_path}/xpu/xre-Linux-x86_64",
                 copy_dst_path="third_party/xpu/backend/xpu3")
