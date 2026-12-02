@@ -502,10 +502,32 @@ static int64_t getByteCount(Value result, int64_t minElementCount,
 #endif // __FLAGTREE_RLC_ENHANCE__
 
 #ifdef __TLE__
-static bool hasTleExplicitResultEncoding(Operation *op) {
-  return llvm::any_of(op->getResults(), [&](OpResult result) {
-    return getTleExplicitResultEncoding(op, result.getResultNumber());
-  });
+// CUDA's TTIR lowering also marks inferred layouts, including conversions of
+// pointers and masks for a memory access. RLC can rematerialize these producers
+// in the requested layout. PPU relies on the marked boundaries surviving RLC.
+static bool usesCudaLayoutHints(Operation *op) {
+  auto module = op->getParentOfType<ModuleOp>();
+  auto target =
+      module ? module->getAttrOfType<StringAttr>(AttrTargetName) : nullptr;
+  return target && target.strref().starts_with("cuda:");
+}
+
+static Attribute getPinnedTleEncoding(Value value) {
+  Attribute encoding = getTleExplicitValueEncoding(value);
+  if (encoding && usesCudaLayoutHints(value.getDefiningOp()))
+    return {};
+  return encoding;
+}
+
+// Explicit conversions still seed layout propagation on every target.
+static Attribute getTleAnchorEncoding(OpResult result) {
+  if (isa<ConvertLayoutOp>(result.getOwner()))
+    return getTleExplicitValueEncoding(result);
+  return getPinnedTleEncoding(result);
+}
+
+static bool hasPinnedTleResultEncoding(Operation *op) {
+  return llvm::any_of(op->getResults(), getPinnedTleEncoding);
 }
 #endif
 
@@ -515,7 +537,7 @@ bool isLayoutAnchor(Operation *op) {
 #ifdef __TLE__
   if (isa<triton::tle::ExtractTileOp, triton::tle::InsertTileOp>(op))
     return true;
-  if (hasTleExplicitResultEncoding(op))
+  if (llvm::any_of(op->getResults(), getTleAnchorEncoding))
     return true;
   // TLE WGMMA is lowered to the native WarpGroupDot anchor later in the
   // NVIDIA pipeline. Treat it identically before that lowering so layout
@@ -594,8 +616,7 @@ void LayoutPropagation::initAnchorLayout() {
     if (isLayoutAnchor(op)) {
       for (auto result : op->getResults()) {
 #ifdef __TLE__
-        Attribute explicitEncoding =
-            getTleExplicitResultEncoding(op, result.getResultNumber());
+        Attribute explicitEncoding = getTleAnchorEncoding(result);
         addAnchor(result, explicitEncoding, bool(explicitEncoding));
 #else  // __TLE__
         addAnchor(result);
@@ -3158,7 +3179,7 @@ void LayoutPropagation::resolveConflicts() {
 #ifdef __TLE__
     // A directly requested layout is stronger than layouts propagated from
     // other values, including another explicit layout across a conversion.
-    if (Attribute explicitEncoding = getTleExplicitValueEncoding(it.first)) {
+    if (Attribute explicitEncoding = getPinnedTleEncoding(it.first)) {
       info.encodings.clear();
       info.encodings.insert(explicitEncoding);
       info.hardEncodings.clear();
@@ -3795,7 +3816,7 @@ bool canBeRemat(Operation *op) {
   if (hasEffect<MemoryEffects::Write>(op))
     return false;
 #ifdef __TLE__
-  if (hasTleExplicitResultEncoding(op))
+  if (hasPinnedTleResultEncoding(op))
     return false;
 #endif
   if (isa<LoadOp, StoreOp>(op))
@@ -3826,7 +3847,8 @@ static bool isDuplicableLoadInEncoding(Operation *op, Attribute encoding,
   if (loadOp.getIsVolatile())
     return false;
 #ifdef __TLE__
-  if (hasTleExplicitResultEncoding(op) || getTleExplicitMemoryEncoding(op))
+  if (hasPinnedTleResultEncoding(op) ||
+      (getTleExplicitMemoryEncoding(op) && !usesCudaLayoutHints(op)))
     return false;
   // A load from a TLE cluster remote pointer lowers to a vectorized
   // shared::cluster load; duplicating or retagging it corrupts that access, so
@@ -4292,7 +4314,7 @@ static int64_t getByteCount(Value result, int64_t minElementCount = 0,
 void LayoutRematerialization::backwardRematerialization(
     ConvertLayoutOp convertOp) {
 #ifdef __TLE__
-  if (isTleExplicitConvertLayoutOp(convertOp))
+  if (getPinnedTleEncoding(convertOp.getResult()))
     return;
 #endif
   // DotOperand is hoisted by hoistDotOperand
@@ -4675,7 +4697,7 @@ void LayoutRematerialization::hoistConvertDotOperand() {
 void LayoutRematerialization::hoistConvertDotOperand(
     ConvertLayoutOp convertOp) {
 #ifdef __TLE__
-  if (isTleExplicitConvertLayoutOp(convertOp))
+  if (getPinnedTleEncoding(convertOp.getResult()))
     return;
 #endif
   auto targetType = convertOp.getType();
@@ -4727,7 +4749,7 @@ void LayoutRematerialization::hoistConvertDotOperand(
   // threads We do views and elementwise pure ops for now
   auto noDataMovement = [](Operation *op) {
 #ifdef __TLE__
-    if (hasTleExplicitResultEncoding(op))
+    if (hasPinnedTleResultEncoding(op))
       return false;
 #endif
 #ifdef __FLAGTREE_CONCAT_DOT_OPERAND__
@@ -4810,7 +4832,7 @@ void LayoutRematerialization::hoistConvertDotOperand(
 void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
     ConvertLayoutOp convertOp) {
 #ifdef __TLE__
-  if (isTleExplicitConvertLayoutOp(convertOp))
+  if (getPinnedTleEncoding(convertOp.getResult()))
     return;
 #endif
   // DotOperand is hoisted by hoistDotOperand
@@ -4912,7 +4934,7 @@ void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
 void LayoutRematerialization::hoistConvertIntoConditionals(
     ConvertLayoutOp convertOp) {
 #ifdef __TLE__
-  if (isTleExplicitConvertLayoutOp(convertOp))
+  if (getPinnedTleEncoding(convertOp.getResult()))
     return;
 #endif
   // Take the backward slice of tensor dependencies rooted at the conversion,

@@ -18,9 +18,9 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 // IN THE SOFTWARE.
 
-// RUN: triton-opt %s -split-input-file -tritongpu-remove-layout-conversions | FileCheck %s
+// RUN: triton-opt %s -split-input-file -tritongpu-remove-layout-conversions -tritongpu-reduce-data-duplication | FileCheck %s
 
-// set_layout can lower to a marker on an existing producer without emitting
+// PPU set_layout can lower to a marker on an existing producer without emitting
 // a convert. That producer must be an anchor, and must not be rematerialized
 // in its users' preferred layout with an obsolete explicit attribute.
 // CHECK-DAG: #[[$POINTWISE_LAYOUT:blocked[0-9]*]] = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
@@ -29,7 +29,7 @@
 // CHECK: tt.store
 #a = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #b = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:80", "ttg.threads-per-warp" = 32 : i32} {
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "ppu:80", "ttg.threads-per-warp" = 32 : i32} {
   tt.func @explicit_pointwise(%x: tensor<256xf32, #a>, %y: tensor<256xf32, #a>, %ptr: tensor<256x!tt.ptr<f32>, #a>) {
     %xb = ttg.convert_layout %x : tensor<256xf32, #a> -> tensor<256xf32, #b>
     %yb = ttg.convert_layout %y : tensor<256xf32, #a> -> tensor<256xf32, #b>
@@ -51,7 +51,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #a = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #parent = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
 #slice = #ttg.slice<{dim = 0, parent = #parent}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:80", "ttg.threads-per-warp" = 32 : i32} {
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "ppu:80", "ttg.threads-per-warp" = 32 : i32} {
   tt.func @explicit_slice(%x: tensor<256xf32, #a>, %y: tensor<256xf32, #a>, %ptr: tensor<256x!tt.ptr<f32>, #a>) {
     %xs = ttg.convert_layout %x : tensor<256xf32, #a> -> tensor<256xf32, #slice>
     %ys = ttg.convert_layout %y : tensor<256xf32, #a> -> tensor<256xf32, #slice>
@@ -72,7 +72,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 // CHECK-NEXT: tt.return
 #a = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #b = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:80", "ttg.threads-per-warp" = 32 : i32} {
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "ppu:80", "ttg.threads-per-warp" = 32 : i32} {
   tt.func @ordinary_pointwise(%x: tensor<256xf32, #a>, %y: tensor<256xf32, #a>, %ptr: tensor<256x!tt.ptr<f32>, #a>) {
     %xb = ttg.convert_layout %x : tensor<256xf32, #a> -> tensor<256xf32, #b>
     %yb = ttg.convert_layout %y : tensor<256xf32, #a> -> tensor<256xf32, #b>
@@ -96,12 +96,36 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 // CHECK: tt.store {{.*}}, %[[SECOND_VALUE]] : tensor<256x!tt.ptr<f32>, #[[$SECOND]]>
 #a = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #b = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:80", "ttg.threads-per-warp" = 32 : i32} {
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "ppu:80", "ttg.threads-per-warp" = 32 : i32} {
   tt.func @successive_explicit_layouts(%x: tensor<256xf32, #a>, %y: tensor<256xf32, #a>, %pa: tensor<256x!tt.ptr<f32>, #a>, %pb: tensor<256x!tt.ptr<f32>, #b>) {
     %sum = arith.addf %x, %y {tle.explicit_encoding.0 = #a} : tensor<256xf32, #a>
     %out = ttg.convert_layout %sum {tle.explicit_encoding.0 = #b} : tensor<256xf32, #a> -> tensor<256xf32, #b>
     tt.store %pa, %sum : tensor<256x!tt.ptr<f32>, #a>
     tt.store %pb, %out : tensor<256x!tt.ptr<f32>, #b>
     tt.return
+  }
+}
+
+// -----
+
+// CUDA can compute addresses in the explicit load layout. Leaving a pointer
+// conversion here would make reduce-data-duplication stage pointers as MMA data.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 8], order = [1, 0]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 2, versionMinor = 0, warpsPerCTA = [1, 8], instrShape = [16, 8]}>
+#dot = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>
+#slice = #ttg.slice<{dim = 0, parent = #blocked}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tt.func @explicit_dot_operand_load
+  // CHECK: %[[PTR:.*]] = tt.addptr
+  // CHECK: tt.load %[[PTR]] {{.*}} : tensor<64x64x!tt.ptr<bf16>, #ttg.dot_op<
+  tt.func @explicit_dot_operand_load(%base: !tt.ptr<bf16>) -> tensor<64x64xbf16, #dot> {
+    %columns = tt.make_range {start = 0 : i32, end = 64 : i32} : tensor<64xi32, #slice>
+    %row = tt.expand_dims %columns {axis = 0 : i32} : tensor<64xi32, #slice> -> tensor<1x64xi32, #blocked>
+    %offsets = tt.broadcast %row : tensor<1x64xi32, #blocked> -> tensor<64x64xi32, #blocked>
+    %bases = tt.splat %base : !tt.ptr<bf16> -> tensor<64x64x!tt.ptr<bf16>, #blocked>
+    %addresses = tt.addptr %bases, %offsets : tensor<64x64x!tt.ptr<bf16>, #blocked>, tensor<64x64xi32, #blocked>
+    %ptrs = ttg.convert_layout %addresses {tle.explicit_encoding.0 = #dot} : tensor<64x64x!tt.ptr<bf16>, #blocked> -> tensor<64x64x!tt.ptr<bf16>, #dot>
+    %rhs = tt.load %ptrs {tle.explicit_encoding.0 = #dot, tle.explicit_memory_encoding = #dot} : tensor<64x64x!tt.ptr<bf16>, #dot>
+    tt.return %rhs : tensor<64x64xbf16, #dot>
   }
 }
