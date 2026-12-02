@@ -563,10 +563,14 @@ interchangeable.
   exposes `passes.tile.add_lower_structs`, and that the *backend's own* TTIR
   stage (`add_stages(...)["ttir"]`) removes the custom types. The latter stops
   before backend lowering on purpose — see “Backend support” above.
-- `third_party/ascend/tutorials/11-struct-types.py` — runnable Ascend tutorial
-  (also executed by the 910B and 910C CI workflows): describes an input tensor
-  with a `ctypes` struct, passes it by reference, loads a block through the
-  struct's pointer field, and reads the updated fields back on the host.
+- `python/tutorials/13-struct-types.py` — backend-neutral end-to-end tutorial,
+  run by the supported backends' `*-build-and-test` workflows: describes an
+  input range with a `ctypes` struct, passes it by reference, loads a block
+  through the struct's pointer field, writes a dynamically indexed per-program
+  stats slot, and reads the updated fields back on the host.
+- `third_party/ascend/tutorials/11-struct-types.py` — the same end-to-end
+  tutorial for the Ascend tutorial collection (also executed by the 910B and
+  910C CI workflows).
 - `third_party/ascend/unittest/pytest_ut/test_custom_struct.py` — on-hardware
   pytest: scalar + array fields, nested struct, array of struct, and pointer
   field.

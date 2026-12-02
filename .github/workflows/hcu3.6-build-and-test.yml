@@ -104,6 +104,7 @@ jobs:
           python3 -m pytest -s python/test/tle/unit/test_insert_tile_dynamic_index.py
           python3 -m pytest -s python/test/tle/unit/test_insert_tile_static_index.py
           python3 -m pytest -s python/test/unit/language/test_custom_types.py
+          python3 python/tutorials/13-struct-types.py
 
           python3 python/tutorials/tle/01-fft.py
           python3 python/tutorials/tle/03-topk.py

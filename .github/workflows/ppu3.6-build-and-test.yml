@@ -90,3 +90,4 @@ jobs:
           python3 -m pytest third_party/ppu/python/test/unit/ \
             --ignore=third_party/ppu/python/test/unit/language/test_core.py
           python3 -m pytest -s python/test/unit/language/test_custom_types.py
+          python3 python/tutorials/13-struct-types.py

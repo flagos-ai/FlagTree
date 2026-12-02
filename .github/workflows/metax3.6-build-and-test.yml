@@ -139,6 +139,7 @@ jobs:
 
           cd "$GITHUB_WORKSPACE"
           python3 -m pytest -s python/test/unit/language/test_custom_types.py
+          python3 python/tutorials/13-struct-types.py
 
       - name: FlagTree TLE Tile Unit Test on Metax
         if: steps.check_backend.outputs.should_skip != 'true'

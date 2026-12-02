@@ -42,11 +42,12 @@ In doing so, you will learn about:
 
 * Giving it an ordinary ``__init__`` so the host can build one from a tensor.
 
-* Reading scalar fields and fixed-size array fields.
+* Reading scalar fields, nested struct fields, and fixed-size array fields.
 
 * Dereferencing a pointer field to load a whole block of data.
 
-* Writing fields back, and reading the updated struct from the host.
+* Writing a dynamically indexed array element back, and reading the updated
+  struct from the host.
 """
 
 # %%
@@ -68,6 +69,17 @@ import triton.language as tl
 
 DEVICE = "npu"
 
+MAX_BLOCKS = 8
+
+
+class Bounds(ctypes.Structure):
+    """Half-open element range inside the data tensor."""
+
+    _fields_ = [
+        ("start", ctypes.c_int32),
+        ("stop", ctypes.c_int32),
+    ]
+
 
 @tl.struct_type
 class TensorMeta(ctypes.Structure):
@@ -75,34 +87,36 @@ class TensorMeta(ctypes.Structure):
 
     _fields_ = [
         ("data", ctypes.POINTER(ctypes.c_float)),  # pointer to the elements
-        ("size", ctypes.c_int32),  # number of elements
-        # [elements processed, number of launches] -- updated by the kernel.
-        ("stats", ctypes.c_int32 * 2),
+        ("bounds", Bounds),  # [start, stop) range processed by the kernel
+        # Elements handled by each program, written by the kernel.
+        ("stats", ctypes.c_int32 * MAX_BLOCKS),
     ]
 
-    def __init__(self, tensor=None, size=None):
+    def __init__(self, tensor=None, start=0, stop=None):
         """Describe ``tensor``: anything with ``data_ptr()`` and ``numel()``.
 
         Called with no arguments the fields are left zeroed for manual filling;
-        ``size`` overrides the element count taken from ``tensor``.
+        ``stop`` overrides the element count taken from ``tensor``.
         """
         super().__init__()
         if tensor is not None:
             self.data = ctypes.cast(tensor.data_ptr(), ctypes.POINTER(ctypes.c_float))
-            self.size = tensor.numel() if size is None else size
-        elif size is not None:
-            self.size = size
-        self.stats[0] = 0
-        self.stats[1] = 0
+            self.bounds.start = start
+            self.bounds.stop = tensor.numel() if stop is None else stop
+        elif stop is not None:
+            self.bounds.start = start
+            self.bounds.stop = stop
+        for i in range(MAX_BLOCKS):
+            self.stats[i] = 0
 
 
 # %%
 # The kernel
 # ----------
 #
-# Fields are read like attributes (``meta.size``) and array fields are indexed
-# like arrays (``meta.stats[0]``).  ``meta.data`` is a pointer field: adding the
-# offsets to it and loading yields the input block.
+# Fields are read like attributes (``meta.bounds.start``) and array fields are
+# indexed like arrays (``meta.stats[pid]``).  ``meta.data`` is a pointer field:
+# adding the offsets to it and loading yields the input block.
 #
 # Note the parameter is deliberately left unannotated: ``meta: TensorMeta`` does
 # not work.  Triton evaluates an annotation as an expression, and a bare class
@@ -114,53 +128,65 @@ class TensorMeta(ctypes.Structure):
 
 @triton.jit
 def scale_kernel(meta, out_ptr, alpha, BLOCK: tl.constexpr):
-    n = meta.size  # scalar field read
-    offsets = tl.arange(0, BLOCK)
+    pid = tl.program_id(0)
+    start = meta.bounds.start
+    stop = meta.bounds.stop
+    n = stop - start
+
+    offsets = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < n
-    values = tl.load(meta.data + offsets, mask=mask, other=0.0)  # deref a pointer field
+    values = tl.load(meta.data + start + offsets, mask=mask, other=0.0)
     tl.store(out_ptr + offsets, values * alpha, mask=mask)
-    meta.stats[0] = n  # array element write
-    meta.stats[1] = meta.stats[1] + 1  # array element read + write
+
+    # Each program records how many elements it handled.  The index is
+    # dynamic, so this exercises a runtime array_gep.
+    remaining = n - pid * BLOCK
+    meta.stats[pid] = tl.maximum(0, tl.minimum(BLOCK, remaining))
 
 
 # %%
 # Running it
 # ----------
 #
-# ``n`` is chosen to match ``BLOCK`` so the example stays minimal; a real kernel
-# would launch a grid and derive ``offsets`` from ``tl.program_id`` as usual.
-# Note that the struct lives in device memory, so the fields the kernel writes
-# are visible to the host once it copies the struct back.
+# The struct lives in device memory, so the fields the kernel writes are
+# visible to the host once it copies the struct back.  The grid has several
+# programs; each writes its own ``stats`` slot.
 
 
 def main():
-    n = 8
+    total = 40
+    start, stop = 3, 37
+    n = stop - start
     alpha = 2.0
+    BLOCK = 16
 
-    input_tensor = torch.arange(1, n + 1, dtype=torch.float32, device=DEVICE)
-    output_tensor = torch.empty_like(input_tensor)
+    input_tensor = torch.arange(1, total + 1, dtype=torch.float32, device=DEVICE)
+    output_tensor = torch.empty(n, dtype=torch.float32, device=DEVICE)
 
-    # 1. Describe the input tensor (the constructor fills in the fields).
-    meta = TensorMeta(input_tensor)
+    # 1. Describe the input range (the constructor fills in the fields).
+    meta = TensorMeta(input_tensor, start=start, stop=stop)
 
     # 2. Upload the struct and pass it to the kernel by reference.
     meta_dev = meta.to_device(DEVICE)
-    scale_kernel[(1, )](meta_dev, output_tensor, alpha, BLOCK=n)
+    num_blocks = triton.cdiv(n, BLOCK)
+    scale_kernel[(num_blocks, )](meta_dev, output_tensor, alpha, BLOCK=BLOCK)
     torch.npu.synchronize()
 
     # 3. Copy the struct back and decode it with the same ctypes type.
     meta_back = TensorMeta.from_buffer(bytearray(meta_dev.buffer.cpu().numpy().tobytes()))
+    expected = input_tensor[start:stop] * alpha
+    expected_counts = [min(BLOCK, max(0, n - pid * BLOCK)) for pid in range(num_blocks)]
 
-    expected = input_tensor * alpha
-    torch.testing.assert_close(output_tensor, expected)
-    assert meta_back.size == n
-    assert meta_back.stats[0] == n, "kernel recorded the elements it processed"
-    assert meta_back.stats[1] == 1, "kernel bumped the launch counter"
+    torch.testing.assert_close(output_tensor.cpu(), expected.cpu())
+    assert meta_back.bounds.start == start
+    assert meta_back.bounds.stop == stop
+    assert list(meta_back.stats[:num_blocks]) == expected_counts
+    assert all(meta_back.stats[i] == 0 for i in range(num_blocks, MAX_BLOCKS))
 
-    print(f"input           : {input_tensor.cpu().tolist()}")
+    print(f"input range     : [{start}, {stop})")
     print(f"output (x{alpha})   : {output_tensor.cpu().tolist()}")
-    print(f"meta.size       : {meta_back.size}")
-    print(f"meta.stats      : {[meta_back.stats[0], meta_back.stats[1]]}")
+    print(f"meta.bounds     : [{meta_back.bounds.start}, {meta_back.bounds.stop})")
+    print(f"meta.stats      : {list(meta_back.stats)}")
     print("OK")
 
 
