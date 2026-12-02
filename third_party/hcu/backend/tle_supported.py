@@ -14,4 +14,13 @@ TLE_SUPPORTED_PRIMITIVES = [
     "gpu.store_tensor",
     "gpu.local_ptr",
     "gpu.set_layout",
+
+    ## TLE distributed
+    "device_mesh",
+    "distributed_barrier",
+    "sharding",
+    "shard_id",
+    "remote",
+    "signal",
+    "signal_wait",
 ]
