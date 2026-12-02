@@ -262,12 +262,11 @@ static void cacheValue(Value source, Attribute targetEncoding,
 static void eraseOpsCreatedAfter(Operation *previous, Operation *insertBefore) {
   if (!insertBefore || !insertBefore->getBlock())
     return;
-  Operation *cur =
-      previous ? previous->getNextNode() : &insertBefore->getBlock()->front();
-  while (cur && cur != insertBefore) {
-    Operation *next = cur->getNextNode();
+  Operation *cur = insertBefore->getPrevNode();
+  while (cur && cur != previous) {
+    Operation *prev = cur->getPrevNode();
     cur->erase();
-    cur = next;
+    cur = prev;
   }
 }
 
