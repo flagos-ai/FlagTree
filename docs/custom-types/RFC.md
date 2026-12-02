@@ -7,11 +7,12 @@
 | **Owners** | FlagTree |
 
 > **Port note (this branch).** This is the backend-agnostic part of the feature
-> on `flag/main`. Everything Ascend-specific lives on the Ascend line instead:
-> the launcher's struct-aware signature metadata, `python/triton/spec/ascend/`,
-> the Ascend hardware tests and the tutorial. Differences that matter here:
+> on `flag/main`, together with the Ascend integration: the launcher's
+> struct-aware signature metadata, the `python/triton/spec/ascend/` frontend
+> hooks, the C++ IR bindings in `third_party/ascend/python/src/ir.cc`, the
+> Ascend hardware tests and the tutorial. Differences that matter here:
 >
-> * The pass is invoked from **every** backend's `make_ttir`, not just Ascend's.
+> * The pass is invoked from **every** backend's `make_ttir`, including Ascend's.
 > * The type/op definitions live in FLIR's CommonIR (`tile`) dialect:
 >   `!tile.struct`/`!tile.array` and `tile.struct_gep`/`tile.array_gep`, lowered
 >   by FLIR's `tile-lower-structs` pass. CommonIR is built for every backend, so
@@ -25,7 +26,6 @@
 >   `third_party/xpu/python/triton/` that is overlaid at build time. Since xpu is
 >   dropped, that tree has no custom-types code at all — the shared
 >   `_custom_types.py` refuses to run there (see “Backend support”).
-> * No Ascend hardware verification on this branch; there is no NPU in its CI.
 
 ---
 
@@ -190,7 +190,9 @@ Two consequences:
   path), and uses `third_party/ascend/python/src/ir.cc` for the pybind module.
   New ops that live in the `tt` dialect still need those mirrors. The custom
   aggregate types and their address ops live in FLIR's CommonIR (`tile`)
-  dialect instead, which is built for every backend, so they require no mirror.
+  dialect instead, which is built for every backend, so their definitions need
+  no mirror. Their pybind builder bindings are still mirrored in
+  `third_party/ascend/python/src/ir.cc`, like the other builder methods.
 - **Ascend does not use the common GPU-to-LLVM path.** It runs the usual early
   Triton passes and then its own passes into HIVM, which is fed to the
   proprietary `bishengir` toolchain. There is no shared `TritonGPUToLLVM` type
@@ -204,7 +206,8 @@ Two consequences:
 4. New `tt` ops, op verifiers, and pybind builder bindings must be mirrored into
    the Ascend C++ spec copies (`third_party/ascend/backend/spec/...`,
    `third_party/ascend/python/src/ir.cc`). The custom types and their address
-   ops are not `tt` ops: they live in FLIR's CommonIR dialect.
+   ops are not `tt` ops: they live in FLIR's CommonIR dialect, so only their
+   builder bindings need the Ascend mirror.
 
 ---
 
@@ -560,7 +563,7 @@ interchangeable.
   exposes `passes.tile.add_lower_structs`, and that the *backend's own* TTIR
   stage (`add_stages(...)["ttir"]`) removes the custom types. The latter stops
   before backend lowering on purpose — see “Backend support” above.
-- `third_party/ascend/tutorials/10-struct-types.py` — runnable Ascend tutorial
+- `third_party/ascend/tutorials/11-struct-types.py` — runnable Ascend tutorial
   (also executed by the 910B and 910C CI workflows): describes an input tensor
   with a `ctypes` struct, passes it by reference, loads a block through the
   struct's pointer field, and reads the updated fields back on the host.
