@@ -30,15 +30,3 @@ def _read_flagtree_backend() -> str:
 
 
 FLAGTREE_BACKEND: str = _read_flagtree_backend()
-
-
-def get_active_backend_name() -> str:
-    """The configured backend, or the active driver's backend when unset."""
-    if FLAGTREE_BACKEND:
-        return FLAGTREE_BACKEND
-    try:
-        from .runtime.driver import driver
-        return driver.active.get_current_target().backend
-    except Exception:
-        # Development/partial builds may not have a working driver yet.
-        return ""

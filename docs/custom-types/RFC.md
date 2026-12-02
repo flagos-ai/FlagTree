@@ -510,8 +510,7 @@ enflame, xpu, spacemit and thrive are **dropped**, not half-supported:
 
   so a user learns it at decoration time instead of in a backend pass. The list
   is the single source of truth: the test module imports it and skips itself at
-  import on those backends. The name is resolved by
-  `_flagtree_backend.get_active_backend_name()` from the build marker, falling
+  import on those backends. The name is resolved from the build marker, falling
   back to the active driver's target on default builds.
 
   The dropped backends reach that check differently, because they differ in how

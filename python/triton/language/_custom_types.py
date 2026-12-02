@@ -36,15 +36,23 @@ _default_semantic = None
 UNSUPPORTED_BACKENDS = ("enflame", "xpu", "spacemit", "thrive")
 
 
-def unsupported_backend_name():
-    """The configured backend's name if it cannot support these types, else None."""
+def _configured_backend_name() -> str:
+    """The build's configured backend, or the active driver's backend."""
     try:
-        from .._flagtree_backend import get_active_backend_name
-        backend = get_active_backend_name()
+        from .._flagtree_backend import FLAGTREE_BACKEND
+        if FLAGTREE_BACKEND:
+            return FLAGTREE_BACKEND
+        from ..runtime.driver import driver
+        return driver.active.get_current_target().backend
     except Exception:
         # No configured/active backend to judge by (e.g. a development build):
         # do not block here, let the compiler report what it cannot handle.
-        return None
+        return ""
+
+
+def unsupported_backend_name():
+    """The configured backend's name if it cannot support these types, else None."""
+    backend = _configured_backend_name()
     return backend if backend in UNSUPPORTED_BACKENDS else None
 
 
