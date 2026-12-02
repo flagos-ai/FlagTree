@@ -111,6 +111,13 @@ def pipe(
     A fieldless pipe is a pure control edge. Cyclic fieldless pipes support the
     ordinary acquire/commit/wait/release protocol; one_shot=True models a
     single ready/full edge without acquire/release/close.
+
+    scope="cta" (default) creates a pipe private to a single CTA. scope="cluster"
+    creates a distributed shared memory pipe: the payload buffers become visible
+    to the whole CTA cluster so partitions on peer CTAs can read/write slots
+    through ``tle.remote`` pointers. Cluster sharing is not declared by the
+    caller: the backend promotes every local allocation to the DSM-shared form
+    once the module contains a ``tle.remote_pointers`` and a scope="cluster" pipe.
     """
     # Ascend keeps the 3.5 workspace-backed pipe implementation. Dispatch before
     # the GPU field validation below, which only accepts gpu.buffered_tensor.
@@ -130,8 +137,8 @@ def pipe(
         raise ValueError(f"tle.pipe capacity must be a compile-time int, got {type(capacity).__name__}")
     if capacity <= 0:
         raise ValueError(f"tle.pipe capacity must be positive, got {capacity}")
-    if scope != "cta":
-        raise ValueError(f"tle.pipe MVP supports only scope='cta', got {scope!r}")
+    if scope not in ("cta", "cluster") :
+        raise ValueError(f"tle.pipe scope must be 'cluster' or 'cta', got {scope!r}")
     if name is not None and not isinstance(name, str):
         raise ValueError(f"tle.pipe name must be a string or None, got {type(name).__name__}")
     if not isinstance(one_shot, bool):
