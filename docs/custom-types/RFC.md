@@ -575,6 +575,11 @@ interchangeable.
   pytest: scalar + array fields, nested struct, array of struct, and pointer
   field.
 
+The runtime tutorial is not run on Spacemit or Thrive yet: Spacemit cannot
+lower the `tt.int_to_ptr` emitted by `tile-lower-structs` through
+`spine-triton-opt`, and Thrive faults on struct field writes at runtime. Their
+TTIR/unit coverage stays in place.
+
 ### Build
 
 The repo ships a Nix flake that provides the toolchain. Enter the dev shell (it
