@@ -33,6 +33,7 @@ try:
     from triton._C.libtriton import tle
 except ImportError:  # builds without the TLE dialect
     tle = None
+from triton._common_ir import ENABLED as COMMON_IR_ENABLED
 from triton.backends.enflame import passes as gcu_passes
 from typing import Dict
 from types import ModuleType
@@ -185,16 +186,26 @@ def _distributed_lite_mode():
 def _uses_tle_distributed(mod):
     """Whether this TTIR uses FlagCX-backed TLE distributed operations."""
     text = str(mod)
-    return any(op in text for op in (
-        "tle.distributed_barrier",
-        "tle.remote_pointers",
-        "tle.get_device_id",
-        "tle.get_num_pes",
-        "tle.get_world_rank",
-        "tle.signal",
-        "tle.node_put",
-        "tle.node_get",
-    ))
+    if any(op in text for op in (
+            "tle.distributed_barrier",
+            "tle.get_device_id",
+            "tle.get_num_pes",
+            "tle.get_world_rank",
+            "tle.signal",
+            "tle.node_put",
+            "tle.node_get",
+    )):
+        return True
+    # Remote pointers only need FlagCX when they target the network. The cluster
+    # form lowers to triton_gcu.remote_memdesc (hardware DSM) and never calls
+    # flagcxDev*, so it must not pull in libflagcx_device.bc. Match the printed
+    # `space` attribute and stay conservative: anything that is not explicitly
+    # "cluster" keeps requiring the bitcode.
+    for match in re.finditer(r'"tle\.remote_pointers"(.*)', text):
+        space = re.search(r'space = "(\w+)"', match.group(1))
+        if space is None or space.group(1) != "cluster":
+            return True
+    return False
 
 
 def _flagcx_bitcode_hash():
@@ -234,6 +245,8 @@ def make_ttir(mod, metadata, options):
     pm.enable_debug()
 
     passes.common.add_inliner(pm)
+    if COMMON_IR_ENABLED:
+        tle.passes.commonir.add_to_ttgir(pm, False)
     # flagtree tle distributed: prepend the two device-pointer parameters to
     # every kernel, following the nvidia/iluvatar route. The GCU launcher
     # (GcuLauncher) adds the matching "*i64" slots; jit.run supplies the two
@@ -823,6 +836,8 @@ class _GCUBackend(BaseBackend):
 
     def load_dialects(self, ctx):
         self._backend.load_dialects(ctx)
+        if COMMON_IR_ENABLED:
+            tle.load_tile_dialects(ctx)
 
     @functools.lru_cache()
     def hash(self):
