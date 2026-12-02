@@ -166,32 +166,53 @@ def alloc(shape, dtype, storage, layout, layout_handle, init_value, _semantic):
     return result
 
 
-def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None):
+def validate_common_ir_pointer_copy(src, dst, shape):
+    buffer = dst if isinstance(dst, tle.buffered_tensor) else src
+    pointers = src if buffer is dst else dst
+    requested_shape = tuple(int(tl._unwrap_if_constexpr(dim)) for dim in shape)
+    buffer_shape = tuple(buffer.type.shape)
+    if requested_shape != buffer_shape or tuple(pointers.shape) != buffer_shape:
+        raise ValueError("GPU CommonIR copy requires shape and pointer tensor shape to match the full buffer")
+    if not pointers.dtype.is_ptr() or pointers.dtype.element_ty != buffer.dtype:
+        raise ValueError("GPU CommonIR copy requires pointers with the buffer element type")
+
+
+def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None, eviction_policy="", cache_policy=None,
+         mask=None, other=None, is_async=False):
     descriptor = src if isinstance(src,
                                    tl.tensor_descriptor) else dst if isinstance(dst, tl.tensor_descriptor) else None
 
     if COMMON_IR_ENABLED:
         if descriptor is None:
+            validate_common_ir_pointer_copy(src, dst, shape)
+            if mask is None:
+                _semantic.builder.create_tile_copy(src.handle, dst.handle, False, is_async)
+                return
             buffer = dst if isinstance(dst, tle.buffered_tensor) else src
-            pointers = src if buffer is dst else dst
-            requested_shape = tuple(int(tl._unwrap_if_constexpr(dim)) for dim in shape)
-            buffer_shape = tuple(buffer.type.shape)
-            if requested_shape != buffer_shape or tuple(pointers.shape) != buffer_shape:
-                raise ValueError("GPU CommonIR copy requires shape and pointer tensor shape to match the full buffer")
-            if not pointers.dtype.is_ptr() or pointers.dtype.element_ty != buffer.dtype:
-                raise ValueError("GPU CommonIR copy requires pointers with the buffer element type")
-            _semantic.builder.create_tile_copy(src.handle, dst.handle, False)
+            mask = _semantic.to_tensor(mask)
+            if mask.dtype != tl.int1:
+                raise ValueError("copy mask must have boolean elements")
+            mask = _semantic.broadcast_impl_shape(mask, list(buffer.type.shape))
+            fill = ir.value()
+            if other is not None:
+                value = _semantic.broadcast_impl_shape(_semantic.to_tensor(other), list(buffer.type.shape))
+                fill = value.to(buffer.dtype, _semantic=_semantic).handle
+            _semantic.builder.create_masked_tile_copy(src.handle, dst.handle, mask.handle, fill)
             return
         indices = _semantic._convert_to_ir_values(offsets, require_i64=False)
         buffer = dst if isinstance(dst, tle.buffered_tensor) else src
         memdesc = get_memdesc(buffer, _semantic)
         src_handle = src.handle if src is descriptor else memdesc
         dst_handle = dst.handle if dst is descriptor else memdesc
+        eviction = _semantic._str_to_eviction_policy(eviction_policy) if eviction_policy else None
+        copy_kwargs = {} if eviction is None else {"eviction_policy": eviction}
+        if cache_policy is not None:
+            copy_kwargs["cachePolicy"] = cache_policy
         if completion_barrier is None:
-            _semantic.builder.create_tma_copy(src_handle, dst_handle, indices)
+            _semantic.builder.create_tma_copy(src_handle, dst_handle, indices, **copy_kwargs)
         else:
             _semantic.builder.create_tma_copy(src_handle, dst_handle, indices, completion_barrier.handle,
-                                              completion_barrier.expect_bytes)
+                                              completion_barrier.expect_bytes, **copy_kwargs)
         return
 
     if descriptor is not None:
@@ -276,15 +297,18 @@ def local_ptr(result_ir, buffer, indices, _semantic):
     handles = [index.handle for index in indices]
     if not COMMON_IR_ENABLED:
         return _semantic.builder.create_local_pointers(result_ir, buffer.handle, *handles)
-    memdesc = get_memdesc(buffer, _semantic)
+    memdesc = get_memdesc(buffer, _semantic, storage_view_backends=("cuda", ))
     return _semantic.builder.create_local_pointers(result_ir, memdesc, *handles)
 
 
-def get_memdesc(buffer, _semantic):
-    """Bridge a CommonIR buffer to the descriptor type consumed by TLE pipe ops."""
+def get_memdesc(buffer, _semantic, *, storage_view_backends=()):
+    """Bridge a CommonIR buffer to the descriptor type consumed by TLE ops."""
     if not COMMON_IR_ENABLED:
         return buffer.handle
     result_type = buffer.type.to_memdesc_ir(_semantic.builder)
+    options = getattr(_semantic.builder, "options", None)
+    if getattr(options, "backend_name", None) in storage_view_backends:
+        return _semantic.builder.create_tile_storage_view(result_type, buffer.handle)
     return _semantic.builder.create_tile_get_memdesc(result_type, buffer.handle)
 
 

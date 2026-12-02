@@ -102,8 +102,8 @@ void init_triton_tle(py::module &&m) {
              return op.getResult();
            })
       .def("create_tile_copy",
-           [](TritonOpBuilder &self, Value &src, Value &dst,
-              bool interNoAlias) -> void {
+           [](TritonOpBuilder &self, Value &src, Value &dst, bool interNoAlias,
+              bool isAsync) -> void {
              auto op = self.create<tile::CopyOp>(
                  src, dst, /*engine=*/tile::EngineAttr(),
                  /*src_layout=*/
@@ -115,6 +115,8 @@ void init_triton_tle(py::module &&m) {
              if (interNoAlias)
                op->setAttr("inter_no_alias",
                            self.getBuilder().getBoolAttr(true));
+             if (isAsync)
+               op->setAttr("tle.async", self.getBuilder().getUnitAttr());
            })
       .def("create_tile_get_memdesc",
            [](TritonOpBuilder &self, Type resultTy, Value source) -> Value {
@@ -122,6 +124,10 @@ void init_triton_tle(py::module &&m) {
                  .create<UnrealizedConversionCastOp>(TypeRange{resultTy},
                                                      ValueRange{source})
                  .getResult(0);
+           })
+      .def("create_tile_storage_view",
+           [](TritonOpBuilder &self, Type resultTy, Value src) -> Value {
+             return self.create<tile::ToTensorOp>(resultTy, src).getResult();
            })
       .def("create_tile_subview",
            [](TritonOpBuilder &self, Value source, std::vector<Value> &offsets,

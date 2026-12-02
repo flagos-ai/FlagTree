@@ -1,6 +1,6 @@
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)
-# On MetaX, NVIDIA lowering uses headers without the generic TLE dialect.
+# [MetaX CommonIR] Build NVIDIA lowering against the MetaX fork's headers without __TLE__.
 if(FLAGTREE_BACKEND STREQUAL "metax")
   remove_definitions(-D__TLE__)
   list(REMOVE_ITEM LLVM_TABLEGEN_FLAGS -D__TLE__)

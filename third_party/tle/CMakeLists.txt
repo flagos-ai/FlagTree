@@ -1,16 +1,18 @@
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}")
 
-# Build only the CommonIR Python bindings on MetaX and MThreads when enabled.
-# The full TLE dialect stack would collide with MThreads' own build targets.
-if((FLAGTREE_BACKEND STREQUAL "metax" OR FLAGTREE_BACKEND STREQUAL "mthreads")
-   AND FLAGTREE_COMMON_IR_ENABLED AND TRITON_BUILD_PYTHON_MODULE)
+# Slim path: compile only triton_tle_commonir.cc and link flir CommonIRIR.
+# Skip the full TLE dialect stack, which mthreads already adds under the same
+# binary directories. CommonIR defaults to ON, so an unset FLAGTREE_COMMON_IR
+# must take this path. Key off FLAGTREE_COMMON_IR_ENABLED, not a non-empty
+# environment variable; only an explicit 0/OFF opts out.
+if((("$ENV{FLAGTREE_BACKEND}" STREQUAL "metax") OR ("$ENV{FLAGTREE_BACKEND}" STREQUAL "mthreads")) AND FLAGTREE_COMMON_IR_ENABLED AND TRITON_BUILD_PYTHON_MODULE)
   message(STATUS "[tle] ${FLAGTREE_BACKEND} CommonIR: building CommonIR-only tle binding")
   set(_slim_common_ir_libs "")
   if(TARGET CommonIRIR)
     list(APPEND _slim_common_ir_libs CommonIRIR)
   endif()
-  # Build and link the shared CommonIR lowering without Hopper dependencies.
+  # Build the shared CommonIRToTTGIR pass with Arith, CommonIRIR, TritonIR, and TritonGPUIR.
   include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
   include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)
   if(TARGET CommonIRIR)
@@ -30,8 +32,8 @@ if((FLAGTREE_BACKEND STREQUAL "metax" OR FLAGTREE_BACKEND STREQUAL "mthreads")
   if(TARGET TleCommonIRToTTGIRPassIncGen)
     add_dependencies(TritonTLE TleCommonIRToTTGIRPassIncGen)
   endif()
-  # The CLI still links these TLE targets through TRITON_LIBS. Provide empty
-  # libraries because the CLI builds without the generic TLE dialect.
+  # CLI tools still reference these three legacy TLE libraries through TRITON_LIBS.
+  # Provide empty stubs for linking because the CLI tools are built without __TLE__.
   set(_tle_stub "${CMAKE_CURRENT_BINARY_DIR}/tle_stub.cpp")
   file(WRITE "${_tle_stub}" "")
   foreach(_stub TritonTLEAnalysis TleToLLVM TritonTLETransforms)
@@ -71,8 +73,15 @@ add_subdirectory(lib/Dialect/IR)
 add_subdirectory(lib/Conversion/DsaToCore)
 add_subdirectory(python)
 
-# Suppress C++20 lambda-capture extension warning when building against newer LLVM.
-add_compile_options(-Wno-c++20-extensions)
+# Suppress C++20 lambda-capture extension warning when building against newer
+# LLVM.  GCC only gained this spelling in 11 and older releases do not know the
+# name at all.  An unknown -Wno-* option is diagnosed only when the same
+# translation unit emits another diagnostic, and under -Werror that turns into
+# a hard error on top of the real one, so only hand it to compilers that know
+# the name.
+if(NOT (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 11))
+  add_compile_options(-Wno-c++20-extensions)
+endif()
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/flagcx/adaptor/include)
   include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/flagcx/adaptor/include)
 endif()

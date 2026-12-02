@@ -5,8 +5,10 @@
 #include "tle/include/CommonIRToTTGIR/Passes.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Transforms/InliningUtils.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
@@ -25,6 +27,14 @@ namespace {
 
 namespace tile = mlir::triton::tile;
 namespace ttg = mlir::triton::gpu;
+
+struct TileAllocInlinerInterface final : public DialectInlinerInterface {
+  using DialectInlinerInterface::DialectInlinerInterface;
+
+  bool isLegalToInline(Operation *op, Region *, bool, IRMapping &) const final {
+    return isa<tile::AllocOp>(op);
+  }
+};
 
 static FailureOr<ttg::MemDescType> getMemDescType(Operation *op,
                                                   tile::BufType bufferType) {
@@ -47,6 +57,42 @@ static FailureOr<ttg::MemDescType> getMemDescType(Operation *op,
   return ttg::MemDescType::get(bufferType.getShape(),
                                bufferType.getElementType(), layout, memorySpace,
                                /*mutableMemory=*/true);
+}
+
+static FailureOr<ttg::MemDescType>
+getSubviewMemDescType(tile::SubViewOp op, ttg::MemDescType sourceType) {
+  auto resultType =
+      getMemDescType(op, cast<tile::BufType>(op.getResult().getType()));
+  if (failed(resultType))
+    return failure();
+  // A subslice and a slot of a subslice use the backing allocation's
+  // strides. A slot of an unsliced buffer uses its compact shape.
+  if (sourceType.getRank() == resultType->getRank() ||
+      sourceType.getAllocShape() != sourceType.getShape()) {
+    return ttg::MemDescType::get(
+        resultType->getShape(), resultType->getElementType(),
+        resultType->getEncoding(), resultType->getMemorySpace(),
+        resultType->getMutableMemory(), sourceType.getAllocShape());
+  }
+  return *resultType;
+}
+
+static FailureOr<ttg::MemDescType>
+inferCallOperandMemDescType(Value operand,
+                            const llvm::DenseMap<Value, Value> &mapped) {
+  if (auto it = mapped.find(operand); it != mapped.end())
+    return dyn_cast<ttg::MemDescType>(it->second.getType());
+  if (auto type = dyn_cast<ttg::MemDescType>(operand.getType()))
+    return type;
+
+  // Calls can pass a view before the pass has lowered tile.subview.
+  auto subview = operand.getDefiningOp<tile::SubViewOp>();
+  if (!subview)
+    return ttg::MemDescType{};
+  auto sourceType = inferCallOperandMemDescType(subview.getSource(), mapped);
+  if (failed(sourceType) || !*sourceType)
+    return sourceType;
+  return getSubviewMemDescType(subview, *sourceType);
 }
 
 static FailureOr<Value>
@@ -81,17 +127,20 @@ inferMemDescType(ModuleOp module, triton::FuncOp func, BlockArgument argument,
   }
   if (!inferred) {
     unsigned argumentNumber = argument.getArgNumber();
-    module.walk([&](triton::CallOp call) {
+    WalkResult result = module.walk([&](triton::CallOp call) {
       if (inferred ||
           module.lookupSymbol<triton::FuncOp>(call.getCallee()) != func ||
           argumentNumber >= call.getNumOperands())
-        return;
-      Value operand = call.getOperand(argumentNumber);
-      auto it = mapped.find(operand);
-      if (it != mapped.end())
-        operand = it->second;
-      inferred = dyn_cast<ttg::MemDescType>(operand.getType());
+        return WalkResult::advance();
+      auto type =
+          inferCallOperandMemDescType(call.getOperand(argumentNumber), mapped);
+      if (failed(type))
+        return WalkResult::interrupt();
+      inferred = *type;
+      return WalkResult::advance();
     });
+    if (result.wasInterrupted())
+      return failure();
   }
   if (!inferred) {
     emitError(argument.getLoc())
@@ -144,37 +193,30 @@ auto getWarpSpecializeExplicitCaptures(Op op, long)
 }
 } // namespace
 
-static LogicalResult convertWarpSpecializeCaptures(
-    ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
-    llvm::DenseMap<Value, Type> &convertedArgumentTypes,
-    SmallVectorImpl<UnrealizedConversionCastOp> &argumentCasts) {
-  bool failedConversion = false;
-  module.walk([&](ttg::WarpSpecializeOp op) {
-    if (failedConversion)
-      return;
-    auto captures = getWarpSpecializeExplicitCaptures(op, 0);
-    for (Region *region : op.getPartitionRegions()) {
-      for (auto [index, capture] : llvm::enumerate(captures)) {
-        BlockArgument argument = region->getArgument(index);
-        if (!isa<tile::BufType>(argument.getType()))
-          continue;
-        auto converted = lookupBuffer(op, capture, mapped);
-        if (failed(converted)) {
-          failedConversion = true;
-          return;
-        }
-        OpBuilder builder(op.getContext());
-        builder.setInsertionPointToStart(&region->front());
-        auto cast = builder.create<UnrealizedConversionCastOp>(
-            argument.getLoc(), TypeRange{(*converted).getType()},
-            ValueRange{argument});
-        mapped[argument] = cast.getResult(0);
-        convertedArgumentTypes[argument] = (*converted).getType();
-        argumentCasts.push_back(cast);
-      }
+static WalkResult convertWarpSpecializeCaptures(
+    ttg::WarpSpecializeOp op, llvm::DenseMap<Value, Value> &mapped,
+    llvm::DenseMap<Value, Type> &convertedValueTypes,
+    SmallVectorImpl<UnrealizedConversionCastOp> &temporaryCasts) {
+  auto captures = getWarpSpecializeExplicitCaptures(op, 0);
+  for (Region *region : op.getPartitionRegions()) {
+    for (auto [index, capture] : llvm::enumerate(captures)) {
+      BlockArgument argument = region->getArgument(index);
+      if (!isa<tile::BufType>(argument.getType()))
+        continue;
+      auto converted = lookupBuffer(op, capture, mapped);
+      if (failed(converted))
+        return WalkResult::interrupt();
+      OpBuilder builder(op.getContext());
+      builder.setInsertionPointToStart(&region->front());
+      Type type = (*converted).getType();
+      auto cast = builder.create<UnrealizedConversionCastOp>(
+          argument.getLoc(), TypeRange{type}, ValueRange{argument});
+      mapped[argument] = cast.getResult(0);
+      convertedValueTypes[argument] = type;
+      temporaryCasts.push_back(cast);
     }
-  });
-  return failure(failedConversion);
+  }
+  return WalkResult::advance();
 }
 
 static bool isPointerLike(Type type) {
@@ -250,6 +292,7 @@ static LogicalResult checkCopy(tile::CopyOp op, Value pointers,
 
 static LogicalResult
 convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
+                   llvm::SmallPtrSetImpl<Operation *> &foldedInitializers,
                    SmallVectorImpl<Operation *> &eraseOps) {
   WalkResult result = module.walk([&](tile::AllocOp op) {
     auto memDescType =
@@ -257,18 +300,47 @@ convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
     if (failed(memDescType))
       return WalkResult::interrupt();
     OpBuilder builder(op);
-    auto allocation =
-        builder.create<ttg::LocalAllocOp>(op.getLoc(), *memDescType);
+    Value initialValue;
+    if (auto store = dyn_cast_or_null<tile::StoreTensorOp>(op->getNextNode());
+        op->hasAttr("musa_tle.initialized_alloc") && store &&
+        store.getDst() == op.getResult()) {
+      initialValue = store.getSrc();
+      if (failed(checkTensorType(store, initialValue.getType(), *memDescType)))
+        return WalkResult::interrupt();
+      foldedInitializers.insert(store);
+    }
+    // Preserve the producer link that the MUSA SQMMA layout analysis uses.
+    auto alloc =
+        initialValue
+            ? builder.create<ttg::LocalAllocOp>(op.getLoc(), *memDescType,
+                                                initialValue)
+            : builder.create<ttg::LocalAllocOp>(op.getLoc(), *memDescType);
+    constexpr char autoSharedLayoutAttr[] = "musa_tle.auto_shared_layout";
+    if (Attribute layout = op->getAttr(autoSharedLayoutAttr))
+      alloc->setAttr(autoSharedLayoutAttr, layout);
 #ifdef USE_MACA
     // Keep explicit layouts fixed during shared layout optimization.
     if (!op->hasAttr("metax.auto_shared_layout"))
-      allocation->setAttr("tle.gpu_layout", memDescType->getEncoding());
+      alloc->setAttr("tle.gpu_layout", memDescType->getEncoding());
 #endif
-    mapped[op.getResult()] = allocation.getResult();
+    mapped[op.getResult()] = alloc;
     eraseOps.push_back(op);
     return WalkResult::advance();
   });
   return failure(result.wasInterrupted());
+}
+
+static void recordNativeBufferBridges(ModuleOp module,
+                                      llvm::DenseMap<Value, Value> &mapped,
+                                      SmallVectorImpl<Operation *> &eraseOps) {
+  module.walk([&](UnrealizedConversionCastOp op) {
+    if (op.getInputs().size() == 1 && op->getNumResults() == 1 &&
+        isa<ttg::MemDescType>(op.getInputs().front().getType()) &&
+        isa<tile::BufType>(op.getResult(0).getType())) {
+      mapped[op.getResult(0)] = op.getInputs().front();
+      eraseOps.push_back(op);
+    }
+  });
 }
 
 static void
@@ -312,13 +384,14 @@ convertBufferBridges(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
   return failure(result.wasInterrupted());
 }
 
-static void finalizeConvertedArguments(
-    ModuleOp module, const llvm::DenseMap<Value, Type> &convertedArgumentTypes,
-    ArrayRef<UnrealizedConversionCastOp> argumentCasts) {
-  for (auto [value, type] : convertedArgumentTypes)
-    cast<BlockArgument>(value).setType(type);
+static void
+finalizeConvertedValues(ModuleOp module,
+                        const llvm::DenseMap<Value, Type> &convertedValueTypes,
+                        ArrayRef<UnrealizedConversionCastOp> temporaryCasts) {
+  for (auto [value, type] : convertedValueTypes)
+    value.setType(type);
 
-  for (UnrealizedConversionCastOp cast : argumentCasts) {
+  for (UnrealizedConversionCastOp cast : temporaryCasts) {
     cast.getResult(0).replaceAllUsesWith(cast.getInputs().front());
     cast.erase();
   }
@@ -333,104 +406,144 @@ static void finalizeConvertedArguments(
   }
 }
 
-static LogicalResult convertSubviews(ModuleOp module,
-                                     llvm::DenseMap<Value, Value> &mapped,
-                                     SmallVectorImpl<Operation *> &eraseOps) {
-  WalkResult result = module.walk([&](tile::SubViewOp op) {
-    auto source = lookupBuffer(op, op.getSource(), mapped);
-    auto resultType =
-        getMemDescType(op, cast<tile::BufType>(op.getResult().getType()));
-    if (failed(source) || failed(resultType))
+static WalkResult convertLoopBuffers(
+    scf::ForOp loop, llvm::DenseMap<Value, Value> &mapped,
+    llvm::DenseMap<Value, Type> &convertedValueTypes,
+    SmallVectorImpl<UnrealizedConversionCastOp> &temporaryCasts) {
+  OpBuilder builder(loop);
+  // Keep the original SCF types until all TileIR users have been rewritten.
+  auto bridgeValue = [&](Value value, Type type) {
+    auto cast = builder.create<UnrealizedConversionCastOp>(
+        value.getLoc(), TypeRange{type}, ValueRange{value});
+    mapped[value] = cast.getResult(0);
+    convertedValueTypes[value] = type;
+    temporaryCasts.push_back(cast);
+  };
+  for (auto [init, argument, result] : llvm::zip(
+           loop.getInitArgs(), loop.getRegionIterArgs(), loop.getResults())) {
+    if (!isa<tile::BufType>(init.getType()))
+      continue;
+    auto converted = lookupBuffer(loop, init, mapped);
+    if (failed(converted))
       return WalkResult::interrupt();
+    Type type = (*converted).getType();
+    builder.setInsertionPointToStart(loop.getBody());
+    bridgeValue(argument, type);
+    builder.setInsertionPointAfter(loop);
+    bridgeValue(result, type);
+  }
+  return WalkResult::advance();
+}
 
-    OpBuilder builder(op);
-    auto sourceType = cast<ttg::MemDescType>((*source).getType());
-    if (op.getOffsets().size() != sourceType.getRank() ||
-        op.getSizes().size() != resultType->getRank() ||
-        op.getStrides().size() != resultType->getRank()) {
-      op.emitError("GPU tile.subview requires source-rank offsets and "
-                   "result-rank sizes and strides");
-      return WalkResult::interrupt();
-    }
-    for (auto [size, dim] : llvm::zip(op.getSizes(), resultType->getShape())) {
-      if (cast<IntegerAttr>(size).getInt() != dim) {
-        op.emitError("tile.subview sizes must match its result shape");
-        return WalkResult::interrupt();
-      }
-    }
-    if (llvm::any_of(op.getStrides(), [](Attribute stride) {
-          return cast<IntegerAttr>(stride).getInt() != 1;
-        })) {
-      op.emitError("GPU tile.subview requires unit strides");
-      return WalkResult::interrupt();
-    }
-    Value converted;
-    if (sourceType.getRank() == resultType->getRank() + 1) {
-      if (sourceType.getShape().drop_front() != resultType->getShape()) {
-        op.emitError("rank-reducing tile.subview must preserve trailing shape");
-        return WalkResult::interrupt();
-      }
-      for (Value offset : op.getOffsets().drop_front()) {
-        auto constant = getConstantOffset(offset);
-        if (failed(constant) || *constant != 0) {
-          op.emitError(
-              "rank-reducing tile.subview requires zero trailing offsets");
+static LogicalResult convertBufferViewsAndRegions(
+    ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
+    llvm::DenseMap<Value, Type> &convertedValueTypes,
+    SmallVectorImpl<UnrealizedConversionCastOp> &temporaryCasts,
+    SmallVectorImpl<Operation *> &eraseOps) {
+  // Map outer buffer views before converting loop and warp region arguments.
+  WalkResult result =
+      module.walk<WalkOrder::PreOrder>([&](Operation *operation) {
+        if (auto loop = dyn_cast<scf::ForOp>(operation))
+          return convertLoopBuffers(loop, mapped, convertedValueTypes,
+                                    temporaryCasts);
+        if (auto warp = dyn_cast<ttg::WarpSpecializeOp>(operation))
+          return convertWarpSpecializeCaptures(
+              warp, mapped, convertedValueTypes, temporaryCasts);
+        auto op = dyn_cast<tile::SubViewOp>(operation);
+        if (!op)
+          return WalkResult::advance();
+        auto source = lookupBuffer(op, op.getSource(), mapped);
+        if (failed(source))
           return WalkResult::interrupt();
-        }
-      }
-      auto leading = getConstantOffset(op.getOffsets().front());
-      if (succeeded(leading) &&
-          (*leading < 0 || *leading >= sourceType.getShape().front())) {
-        op.emitError("tile.subview offset is outside the source buffer");
-        return WalkResult::interrupt();
-      }
-      auto index = castToI32(builder, op.getLoc(), op.getOffsets().front());
-      if (failed(index))
-        return WalkResult::interrupt();
-      converted = builder.create<ttg::MemDescIndexOp>(op.getLoc(), *resultType,
-                                                      *source, *index);
-    } else if (sourceType.getRank() == resultType->getRank()) {
-      SmallVector<int32_t> offsets;
-      offsets.reserve(op.getOffsets().size());
-      for (auto [axis, offset] : llvm::enumerate(op.getOffsets())) {
-        auto constant = getConstantOffset(offset);
-        if (failed(constant)) {
-          op.emitError(
-              "same-rank tile.subview currently requires static offsets");
+        auto sourceType = cast<ttg::MemDescType>((*source).getType());
+        auto resultType = getSubviewMemDescType(op, sourceType);
+        if (failed(resultType))
           return WalkResult::interrupt();
-        }
-        if (*constant < 0 || *constant > std::numeric_limits<int32_t>::max() ||
-            *constant >
-                sourceType.getShape()[axis] - resultType->getShape()[axis]) {
-          op.emitError("tile.subview offset is outside the source buffer");
-          return WalkResult::interrupt();
-        }
-        offsets.push_back(static_cast<int32_t>(*constant));
-      }
-#ifdef USE_MACA
-      // Nested slices address the original physical allocation.
-      *resultType = ttg::MemDescType::get(
-          resultType->getShape(), resultType->getElementType(),
-          resultType->getEncoding(), resultType->getMemorySpace(),
-          resultType->getMutableMemory(), sourceType.getAllocShape());
-#endif
-      converted = builder.create<ttg::MemDescSubsliceOp>(
-          op.getLoc(), *resultType, *source,
-          builder.getDenseI32ArrayAttr(offsets));
-    } else {
-      op.emitError("unsupported tile.subview rank change");
-      return WalkResult::interrupt();
-    }
 
-    mapped[op.getResult()] = converted;
-    eraseOps.push_back(op);
-    return WalkResult::advance();
-  });
+        OpBuilder builder(op);
+        if (op.getOffsets().size() != sourceType.getRank() ||
+            op.getSizes().size() != resultType->getRank() ||
+            op.getStrides().size() != resultType->getRank()) {
+          op.emitError("GPU tile.subview requires source-rank offsets and "
+                       "result-rank sizes and strides");
+          return WalkResult::interrupt();
+        }
+        for (auto [size, dim] :
+             llvm::zip(op.getSizes(), resultType->getShape())) {
+          if (cast<IntegerAttr>(size).getInt() != dim) {
+            op.emitError("tile.subview sizes must match its result shape");
+            return WalkResult::interrupt();
+          }
+        }
+        if (llvm::any_of(op.getStrides(), [](Attribute stride) {
+              return cast<IntegerAttr>(stride).getInt() != 1;
+            })) {
+          op.emitError("GPU tile.subview requires unit strides");
+          return WalkResult::interrupt();
+        }
+        Value converted;
+        if (sourceType.getRank() == resultType->getRank() + 1) {
+          if (sourceType.getShape().drop_front() != resultType->getShape()) {
+            op.emitError(
+                "rank-reducing tile.subview must preserve trailing shape");
+            return WalkResult::interrupt();
+          }
+          for (Value offset : op.getOffsets().drop_front()) {
+            auto constant = getConstantOffset(offset);
+            if (failed(constant) || *constant != 0) {
+              op.emitError(
+                  "rank-reducing tile.subview requires zero trailing offsets");
+              return WalkResult::interrupt();
+            }
+          }
+          auto leading = getConstantOffset(op.getOffsets().front());
+          if (succeeded(leading) &&
+              (*leading < 0 || *leading >= sourceType.getShape().front())) {
+            op.emitError("tile.subview offset is outside the source buffer");
+            return WalkResult::interrupt();
+          }
+          auto index = castToI32(builder, op.getLoc(), op.getOffsets().front());
+          if (failed(index))
+            return WalkResult::interrupt();
+          converted = builder.create<ttg::MemDescIndexOp>(
+              op.getLoc(), *resultType, *source, *index);
+        } else if (sourceType.getRank() == resultType->getRank()) {
+          SmallVector<int32_t> offsets;
+          offsets.reserve(op.getOffsets().size());
+          for (auto [axis, offset] : llvm::enumerate(op.getOffsets())) {
+            auto constant = getConstantOffset(offset);
+            if (failed(constant)) {
+              op.emitError(
+                  "same-rank tile.subview currently requires static offsets");
+              return WalkResult::interrupt();
+            }
+            if (*constant < 0 ||
+                *constant > std::numeric_limits<int32_t>::max() ||
+                *constant > sourceType.getShape()[axis] -
+                                resultType->getShape()[axis]) {
+              op.emitError("tile.subview offset is outside the source buffer");
+              return WalkResult::interrupt();
+            }
+            offsets.push_back(static_cast<int32_t>(*constant));
+          }
+          converted = builder.create<ttg::MemDescSubsliceOp>(
+              op.getLoc(), *resultType, *source,
+              builder.getDenseI32ArrayAttr(offsets));
+        } else {
+          op.emitError("unsupported tile.subview rank change");
+          return WalkResult::interrupt();
+        }
+
+        mapped[op.getResult()] = converted;
+        eraseOps.push_back(op);
+        return WalkResult::advance();
+      });
   return failure(result.wasInterrupted());
 }
 
 static LogicalResult
 convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
+                 const llvm::SmallPtrSetImpl<Operation *> &foldedInitializers,
                  SmallVectorImpl<Operation *> &eraseOps, bool enableAsyncCopy,
                  SmallVectorImpl<ttg::AsyncCopyGlobalToLocalOp> &copies) {
   bool failedConversion = false;
@@ -444,6 +557,17 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
       auto source = lookupBuffer(op, op.getSrc(), mapped);
       if (failed(source)) {
         failedConversion = true;
+        return;
+      }
+      if (auto view = dyn_cast<ttg::MemDescType>(op.getResult().getType())) {
+        if (view != (*source).getType()) {
+          op.emitError(
+              "storage view must preserve the shared buffer descriptor");
+          failedConversion = true;
+          return;
+        }
+        op.getResult().replaceAllUsesWith(*source);
+        eraseOps.push_back(op);
         return;
       }
       if (failed(
@@ -461,6 +585,10 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
     }
 
     if (auto op = dyn_cast<tile::StoreTensorOp>(operation)) {
+      if (foldedInitializers.contains(op)) {
+        eraseOps.push_back(op);
+        return;
+      }
       auto destination = lookupBuffer(op, op.getDst(), mapped);
       if (failed(destination)) {
         failedConversion = true;
@@ -479,6 +607,11 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
     }
 
     if (auto op = dyn_cast<tile::CopyOp>(operation)) {
+      if (op->getNumOperands() != 2) {
+        op.emitError("masked tile.copy is not supported by this lowering");
+        failedConversion = true;
+        return;
+      }
       Value src = op.getSrc();
       Value dst = op.getDst();
       if (isa<tile::BufType>(src.getType())) {
@@ -504,7 +637,7 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
           failedConversion = true;
           return;
         }
-        if (enableAsyncCopy) {
+        if (enableAsyncCopy || op->hasAttr("tle.async")) {
           auto copy = builder.create<ttg::AsyncCopyGlobalToLocalOp>(
               op.getLoc(), src, dst, Value(), Value(),
               triton::CacheModifier::NONE, triton::EvictionPolicy::NORMAL,
@@ -519,7 +652,11 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
           Value value = builder.create<triton::LoadOp>(
               op.getLoc(), src, triton::CacheModifier::NONE,
               triton::EvictionPolicy::NORMAL, false);
-          builder.create<ttg::LocalStoreOp>(op.getLoc(), value, dst);
+          [[maybe_unused]] auto store =
+              builder.create<ttg::LocalStoreOp>(op.getLoc(), value, dst);
+#ifdef FLAGTREE_COMMON_IR_MTHREADS
+          store->setAttr("musa_tle.commonir_copy", builder.getUnitAttr());
+#endif
         }
       } else if (isa<ttg::MemDescType>(src.getType()) &&
                  isPointerLike(dst.getType())) {
@@ -624,23 +761,36 @@ class CommonIRToTTGIRPass
 public:
   using TleCommonIRToTTGIRBase::TleCommonIRToTTGIRBase;
 
+  void getDependentDialects(DialectRegistry &registry) const override {
+    TleCommonIRToTTGIRBase::getDependentDialects(registry);
+    // Let the preceding inliner expose allocations returned by Triton helpers.
+    registry.addExtension(+[](MLIRContext *, tile::CommonIRDialect *dialect) {
+      if (!dialect->getRegisteredInterface<DialectInlinerInterface>())
+        dialect->addInterfaces<TileAllocInlinerInterface>();
+    });
+  }
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     llvm::DenseMap<Value, Value> mapped;
-    llvm::DenseMap<Value, Type> convertedArgumentTypes;
+    llvm::DenseMap<Value, Type> convertedValueTypes;
     SmallVector<Operation *> eraseOps;
     SmallVector<ttg::AsyncCopyGlobalToLocalOp> copies;
-    SmallVector<UnrealizedConversionCastOp> argumentCasts;
+    SmallVector<UnrealizedConversionCastOp> temporaryCasts;
+    llvm::SmallPtrSet<Operation *, 8> foldedInitializers;
 
-    if (failed(convertAllocations(module, mapped, eraseOps)) ||
-        failed(convertWarpSpecializeCaptures(
-            module, mapped, convertedArgumentTypes, argumentCasts)) ||
-        failed(convertFunctionArguments(module, mapped, convertedArgumentTypes,
-                                        argumentCasts)) ||
-        failed(convertSubviews(module, mapped, eraseOps)) ||
-        failed(convertBufferBridges(module, mapped, argumentCasts, eraseOps)) ||
-        failed(convertTileUsers(module, mapped, eraseOps, enableAsyncCopy,
-                                copies))) {
+    recordNativeBufferBridges(module, mapped, eraseOps);
+
+    if (failed(
+            convertAllocations(module, mapped, foldedInitializers, eraseOps)) ||
+        failed(convertFunctionArguments(module, mapped, convertedValueTypes,
+                                        temporaryCasts)) ||
+        failed(convertBufferViewsAndRegions(module, mapped, convertedValueTypes,
+                                            temporaryCasts, eraseOps)) ||
+        failed(
+            convertBufferBridges(module, mapped, temporaryCasts, eraseOps)) ||
+        failed(convertTileUsers(module, mapped, foldedInitializers, eraseOps,
+                                enableAsyncCopy, copies))) {
       signalPassFailure();
       return;
     }
@@ -657,7 +807,7 @@ public:
       op->erase();
     }
 
-    finalizeConvertedArguments(module, convertedArgumentTypes, argumentCasts);
+    finalizeConvertedValues(module, convertedValueTypes, temporaryCasts);
     combineCopyWaits(copies);
 
     bool hasRemainingGpuTileOps = false;

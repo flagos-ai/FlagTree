@@ -141,6 +141,10 @@ runs:
         RUN_SCRIPT: ${{ inputs.run-script }}
         REPO_KIND: ${{ inputs.repo-kind }}
       run: |
+        unset https_proxy http_proxy all_proxy
+        if [ -f ~/env-domestic.sh ]; then
+          source ~/env-domestic.sh
+        fi
         set -x
 
         # Run user-provided pre-command if any (e.g. source env, set LD_LIBRARY_PATH)
@@ -184,14 +188,8 @@ runs:
         # plausible but is incomplete.
         # When the asset is absent the clone's own conftest.py is used instead
         # (the FlagGems tag ships a compatible one natively).
-        # FlagGems-vllm has no such fallback: its own conftest.py does not
-        # implement --first-parameter-only, so a missing asset is an error.
         if [[ -f "${VERSION_DIR}/conftest.py" ]]; then
           cp "${VERSION_DIR}/conftest.py" tests/conftest.py
-        elif [[ "${REPO_KIND}" == "flaggems-vllm" ]]; then
-          echo "::error::No CI conftest.py for FlagGems-vllm tag '${FLAGGEMS_TAG}'."
-          echo "Expected ${VERSION_DIR}/conftest.py to exist."
-          exit 1
         else
           echo "No conftest.py override for tag '${FLAGGEMS_TAG}', using the clone's own."
         fi

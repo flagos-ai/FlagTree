@@ -36,11 +36,12 @@ from importlib.machinery import PathFinder
 from setuptools import find_packages
 from urllib.parse import unquote, urlparse
 from .utils.tools import flagtree_configs as configs
+from .utils import DIST_DEV_MODE
 
 downloader = utils.tools.DownloadManager()
 configs = configs
 flagtree_backend = configs.flagtree_backend
-FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar"}
+FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "enflame"}
 
 
 def get_console_colors() -> Tuple[str, str]:
@@ -192,6 +193,8 @@ def get_backend_cmake_args(*args, **kargs):
         cmake_args += ["-DEDITABLE_MODE=ON"]
     if flagtree_backend not in configs.default_backends:
         cmake_args += ["-DFLAGTREE_BACKEND={}".format(flagtree_backend)]
+    # NVIDIA and AMD share a CMake entry point but have different CommonIR defaults.
+    cmake_args.append("-DFLAGTREE_COMMON_IR_ENABLED:BOOL=" + ("ON" if common_ir_enabled else "OFF"))
     return cmake_args
 
 
@@ -245,11 +248,14 @@ def enable_flagtree_third_party(name):
     return os.environ.get(f"USE_{name.upper()}", 'ON') == 'ON'
 
 
-def download_flagtree_third_party(name, condition, required=False, hook=None):
+def download_flagtree_third_party(name, condition, required=False, hook=None, download=True):
     if condition:
         if enable_flagtree_third_party(name):
             submodule = utils.flagtree_submodules[name]
-            downloader.download(module=submodule, required=required)
+            # A caller that already has the artifacts (e.g. a flagcx wheel) may
+            # skip fetching the source tree while still running the hook.
+            if download:
+                downloader.download(module=submodule, required=required)
             hook_call = get_hook_instance(hook)
             if hook_call:
                 hook_call(configs=configs, backend=submodule, cache=cache)
@@ -278,7 +284,7 @@ class FlagPrismSetup:
         self.project_root = Path(project_root).resolve()
         backend = configs.flagtree_backend or ""
         # FlagPrism: register all supported integration backends together.
-        supported_backends = {"ascend", "iluvatar", "mthreads", "enflame", "metax"}
+        supported_backends = {"ascend", "iluvatar", "mthreads", "enflame", "metax", "hcu"}
         default = "ON" if backend in supported_backends else "OFF"
         self.enabled = self._check_env_flag("TRITON_BUILD_FLAGPRISM", default)
         self.build_config = None
@@ -287,7 +293,7 @@ class FlagPrismSetup:
         # FlagPrism: allow the default NVIDIA build and supported named backends.
         if self.enabled and backend and backend not in supported_backends:
             raise RuntimeError("TRITON_BUILD_FLAGPRISM is only supported when "
-                               "FLAGTREE_BACKEND=ascend, iluvatar, mthreads, enflame, or metax.")
+                               "FLAGTREE_BACKEND=ascend, iluvatar, mthreads, enflame, metax, or hcu.")
         if not self.enabled:
             return
         if self._check_env_flag("TRITON_BUILD_PROTON"):
@@ -911,10 +917,10 @@ else:
 
 cache = FlagTreeCache()
 
-# Match the build-time CommonIR default and CMake's false constants.
+# Match FlagTreeOptions.cmake and CMake's false constants.
 common_ir = os.environ.get("FLAGTREE_COMMON_IR")
 if common_ir is None:
-    common_ir_enabled = flagtree_backend in ("", "nvidia", "amd", "enflame", "hcu", "iluvatar", "metax", "mthreads")
+    common_ir_enabled = flagtree_backend in ("ascend", "enflame", "hcu", "iluvatar", "metax", "mthreads", "tsingmicro")
 else:
     common_ir = common_ir.upper()
     common_ir_enabled = common_ir not in ("", "0", "OFF", "NO", "FALSE", "N", "IGNORE",
@@ -936,9 +942,14 @@ if relocate_flagcx:
     relocate_flagcx()
 
 flagcx_wheel = PathFinder.find_spec("flagcx", sys.path)
-download_flagtree_third_party("flagcx", condition=not flagcx_wheel
-                              and (flagtree_backend or "nvidia") in FLAGCX_SUPPORT_BACKENDS, hook="handle_flagcx",
-                              required=True)
+is_download_flagcx = DIST_DEV_MODE and (flagtree_backend or "nvidia") in FLAGCX_SUPPORT_BACKENDS
+# Enflame: a build machine that already has the flagcx wheel needs no submodule;
+# the registrar stages the prebuilt payload from that wheel. Every other backend
+# keeps the community flow.
+is_enflame_flagcx = (flagtree_backend or "nvidia") == "enflame"
+fetch_flagcx_source = is_download_flagcx and not (is_enflame_flagcx and flagcx_wheel)
+download_flagtree_third_party("flagcx", condition=is_download_flagcx, hook="handle_flagcx",
+                              required=fetch_flagcx_source, download=fetch_flagcx_source)
 
 download_flagtree_third_party("cuda-tile", condition=(flagtree_backend == "tileir"), required=True)
 

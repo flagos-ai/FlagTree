@@ -1,7 +1,8 @@
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)
-# The secondary AMD codegen uses MetaX headers without the generic TLE dialect.
+# [MetaX CommonIR] Build the auxiliary AMD codegen without __TLE__.
 if(FLAGTREE_BACKEND STREQUAL "metax")
+  set(FLAGTREE_TLE OFF)
   remove_definitions(-D__TLE__)
   list(REMOVE_ITEM LLVM_TABLEGEN_FLAGS -D__TLE__)
 endif()

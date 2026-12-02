@@ -16,8 +16,8 @@ TLE_SUPPORTED_PRIMITIVES = [
     "gpu.metax.iglp",
     "gpu.buffered_tensor.slot",
     "gpu.local_ptr",
-    "gpu.buffered_tensor.load",
-    "gpu.buffered_tensor.store",
+    "gpu.to_tensor",
+    "gpu.store_tensor",
 ]
 
 if COMMON_IR_ENABLED:

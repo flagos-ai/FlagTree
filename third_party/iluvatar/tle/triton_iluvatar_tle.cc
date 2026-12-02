@@ -279,7 +279,7 @@ void init_triton_iluvatar_tle_ir(py::module m) {
            })
       .def("create_tile_copy",
            [](TritonOpBuilder &self, mlir::Value &src, mlir::Value &dst,
-              bool interNoAlias) -> void {
+              bool interNoAlias, bool isAsync) -> void {
              auto op = self.create<tile::CopyOp>(
                  src, dst, /*engine=*/tile::EngineAttr(),
                  /*src_layout=*/
@@ -291,8 +291,18 @@ void init_triton_iluvatar_tle_ir(py::module m) {
              if (interNoAlias)
                op->setAttr("inter_no_alias",
                            self.getBuilder().getBoolAttr(true));
+             if (isAsync)
+               op->setAttr("tle.async", self.getBuilder().getUnitAttr());
            })
       .def("create_tile_get_memdesc",
+           [](TritonOpBuilder &self, mlir::Type resultTy,
+              mlir::Value source) -> mlir::Value {
+             return self
+                 .create<mlir::UnrealizedConversionCastOp>(
+                     mlir::TypeRange{resultTy}, mlir::ValueRange{source})
+                 .getResult(0);
+           })
+      .def("create_tile_buffer_from_memdesc",
            [](TritonOpBuilder &self, mlir::Type resultTy,
               mlir::Value source) -> mlir::Value {
              return self

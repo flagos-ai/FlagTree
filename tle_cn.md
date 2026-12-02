@@ -105,17 +105,22 @@ tle.gpu.* -> tile.* / !tile.buf -> CommonIRToTTGIR -> 原生 TTGIR
 `CommonIRToTTGIR` pass 必须在进入后续 TTGIR 管线前，消除全部 `tile.*`、
 `!tile.buf` 以及临时的 buffer-to-memdesc 桥接。
 
-默认 NVIDIA 构建会自动下载 [FLIR](https://github.com/flagos-ai/flir) 到
-`third_party/flir`，并编译 CommonIR 支持。在启动 Python 前开启 CommonIR 路径：
+默认情况下，`enflame` / `hcu` / `iluvatar` / `metax` / `mthreads` 构建会自动下载
+[FLIR](https://github.com/flagos-ai/flir) 到 `third_party/flir`，并编译 CommonIR 支持。
+`ascend` 和 `tsingmicro` 构建也依赖 FLIR。NVIDIA 与 AMD 构建默认不编译 CommonIR；如需在 NVIDIA 上启用，
+请在安装时设置 `FLAGTREE_COMMON_IR=1`：
 
 ```bash
-python -m pip install -e . --no-build-isolation
-FLAGTREE_COMMON_IR=1 python test/CommonIR/native_matmul_gpu.py
+FLAGTREE_COMMON_IR=1 python -m pip install -e . --no-build-isolation
+python test/CommonIR/native_matmul_gpu.py
 ```
 
-安装时设置 `FLAGTREE_COMMON_IR=0` 可以跳过 CommonIR 的编译。已包含 CommonIR 支持的
-构建在运行时默认走原生路径。启动进程前设置 `FLAGTREE_COMMON_IR=1`，即可在该进程中
-启用 CommonIR。
+- **构建期**：`FLAGTREE_COMMON_IR=0` 可跳过 CommonIR 的编译（NVIDIA / AMD 默认即为关闭）。
+- **运行期**：构建中已包含 CommonIR 支持时，**默认走 CommonIR 路径**；如需退回原生
+  TTGIR 路径，请在启动进程前设置 `FLAGTREE_COMMON_IR=0`。若构建未包含 CommonIR，
+  运行期始终走原生路径，该变量不起作用。
+
+> 注：NVIDIA 的 CommonIR 适配仍在进行中，当前暂未默认开启，后续 PR 会恢复。
 
 支持的 GPU buffer 形式如下：
 
@@ -143,7 +148,7 @@ CommonIR 构建目前会对下列形式给出明确的前端错误，而不是�
 
 - 带 alias 的 `tle.gpu.alloc` buffer；
 - 带 mask 的 `tle.gpu.copy`，或在 GM 到 shared 的 TMA 拷贝之外使用完成屏障；
-- remote-buffer `tle.gpu.local_ptr`；
+- CUDA SM90 及以上线程块集群以外的远端缓冲区 `tle.gpu.local_ptr`；
 - 普通指针拷贝携带 offsets（应改为对指针操作数本身添加偏移）。
 
 构建完成后，可运行以下针对性检查：
