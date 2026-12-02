@@ -338,12 +338,7 @@ _TL_DTYPE = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16}
 
 
 def _legacy_mix_cv_kwargs():
-    """Use the legacy mix-CV pass for the gather hand-off.
-
-    Both targets currently rely on the legacy pass to insert the L1/UB
-    loads around the gather custom op; the refactored pass misplaces the
-    TLE raw op's output (see ``_GatherPipe`` in the registry).
-    """
+    """Use legacy MixCV for gather-to-UB and the c220 gather-to-L1 path."""
     return {"enable_legacy_insert_load_store_for_mix_cv": True}
 
 
@@ -366,45 +361,42 @@ def _print_failed_mlir(exc):
 
 
 def test_gather_gm_to_l1(torch_dtype, tol):
-    if custom_ops_arch_family() == "c310":
-        # BishengIR only marks L1 buffers that are hivm.copy destinations as
-        # tightly coupled. A custom-op-written L1 tile is therefore unpaired
-        # across the AIC/AIV split: the refactored mix-CV pass rejects it with
-        # "memref.alloc: read before first write", and the legacy pass leaves
-        # tl.dot reading uninitialized L1. Row-gather correctness is covered by
-        # gather_gm_to_ub on this target.
-        print("[SKIP] gather_gm_to_l1 dot hand-off on c310 "
-              "(BishengIR tightly-coupled-buffer limitation; see CUSTOM_OP_USAGE_cn.md)")
-        return
     torch.manual_seed(0)
-    src = torch.randn((NUM_ROWS, D), dtype=torch_dtype, device=DEVICE)
-    query = torch.randn((TILE_SIZE, D), dtype=torch_dtype, device=DEVICE)
-    output = torch.empty((TILE_SIZE, TILE_SIZE), dtype=torch.float32, device=DEVICE)
-    src_index = torch.tensor(L1_INDEX, dtype=torch.int32, device=DEVICE)
+    is_c310 = custom_ops_arch_family() == "c310"
+    options = {} if is_c310 else _legacy_mix_cv_kwargs()
+    cases = [(TILE_SIZE, D, L1_INDEX)]
+    if is_c310:
+        for rows, cols in ((16, 32), (32, 64)):
+            cases.extend((
+                (rows, cols, [(i * 7) % (2 * rows) for i in range(rows)]),
+                (rows, cols, list(range(rows, 2 * rows))),
+            ))
+    for rows, cols, indices in cases:
+        src = torch.randn((2 * rows, cols), dtype=torch_dtype)
+        query = torch.randn((rows, cols), dtype=torch_dtype)
+        output = torch.empty((rows, rows), dtype=torch.float32, device=DEVICE)
+        src_index = torch.tensor(indices, dtype=torch.int32, device=DEVICE)
 
-    try:
-        gather_gm_to_l1_dot_kernel[(1, )](
-            src,
-            src_index,
-            query,
-            output,
-            NUM_ROWS=NUM_ROWS,
-            TILE_SIZE=TILE_SIZE,
-            D=D,
-            DTYPE=_TL_DTYPE[torch_dtype],
-            **_legacy_mix_cv_kwargs(),
-        )
-    except RuntimeError as exc:
-        _print_failed_mlir(exc)
-        raise
-    torch_npu.npu.synchronize()
+        try:
+            gather_gm_to_l1_dot_kernel[(1, )](
+                src.to(DEVICE),
+                src_index,
+                query.to(DEVICE),
+                output,
+                NUM_ROWS=2 * rows,
+                TILE_SIZE=rows,
+                D=cols,
+                DTYPE=_TL_DTYPE[torch_dtype],
+                **options,
+            )
+        except RuntimeError as exc:
+            _print_failed_mlir(exc)
+            raise
+        torch_npu.npu.synchronize()
 
-    gathered_src = src[src_index.long(), :]
-    expected = torch.matmul(query.float(), gathered_src.float().transpose(0, 1))
-    print(f"[gather_gm_to_l1] output max={output.abs().max().item():.4f} "
-          f"expected max={expected.abs().max().item():.4f}")
-    torch.testing.assert_close(output.cpu(), expected.cpu(), rtol=tol, atol=tol)
-    print(f"[PASS] gather_gm_to_l1 dot correctness ({torch_dtype})")
+        expected = query.float() @ src[indices].float().T
+        torch.testing.assert_close(output.cpu(), expected, rtol=tol, atol=tol)
+        print(f"[PASS] gather_gm_to_l1 dot correctness ({torch_dtype}, {rows}x{cols})")
 
 
 def _run_gather_ub_case(torch_dtype, index, d, label):
@@ -877,19 +869,10 @@ def test_arch_gating():
 
     original = R.custom_ops_arch_family
     try:
-        R.custom_ops_arch_family = lambda: "c310"
-        try:
-            R._check_arch_supported(R.gather_gm_to_l1)
-        except NotImplementedError as exc:
-            assert "gather_gm_to_l1" in str(exc) and "c310" in str(exc)
-        else:
-            raise AssertionError("gather_gm_to_l1 should be gated on c310")
-        for name in op_names:
-            if name != "gather_gm_to_l1":
+        for arch in ("c220", "c310"):
+            R.custom_ops_arch_family = lambda arch=arch: arch
+            for name in op_names:
                 R._check_arch_supported(getattr(R, name))
-
-        R.custom_ops_arch_family = lambda: "c220"
-        R._check_arch_supported(R.gather_gm_to_l1)
     finally:
         R.custom_ops_arch_family = original
     print("[PASS] arch gating")

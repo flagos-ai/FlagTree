@@ -84,7 +84,7 @@ custom op 入口，与旧写法 `tle.dsa.ascend.raw("<op_name>", ...)` 生成的
 | 算子 | Core / Pipe | 功能 | `out=` 含义 | C++ 实现 |
 | --- | --- | --- | --- | --- |
 | `duplicate_bitwise_mask` | VECTOR / V | 将一个变量或立即数复制多次并填充到向量中 | 需要填充数据的向量，对应 Ascend C `const LocalTensor<T>& dst` | `mem_ops/ duplicate.cpp` |
-| `gather_gm_to_l1` | CUBE / MTE2 | 按索引将 GM 连续张量中的 half/bf16 数据行收集到 L1/CBUF，并完成 ND2NZ 搬运 | L1/CBUF half/bf16 目标张量，对应 C++ `dst` | `mem_ops/gather_gm_to_l1.cpp` |
+| `gather_gm_to_l1` | CUBE / MTE2 | 按索引将 GM 连续张量中的 half/bf16 数据行收集到 L1/CBUF，并完成 ND2NZ 搬运 | 逻辑二维 half/bf16 张量，编译后写入 L1/CBUF | `mem_ops/gather_gm_to_l1.cpp` |
 | `gather_gm_to_ub` | VECTOR / MTE2 | 按索引将 GM 连续张量中的 half/bf16 数据行收集到 UB | UB half/bf16 目标张量，对应 C++ `dst` | `mem_ops/gather_gm_to_ub.cpp` |
 | `gather_mask_builtin_pattern` | VECTOR / V | 以内置固定模式对应的二进制对应的二进制为 gather mask, 从源操作数中选取元素写入目的操作数中 | 目的操作数，`out[0]` 对应 Ascend C `const LocalTensor<T>& dst`, `out[1]` 对应 Ascend C `uint64_t& rsvdCnt` | `mem_ops/gather_mask.cpp` |
 | `gather_mask_custom_pattern` | VECTOR / V | 以用户自定义输入的 Tensor 数值对应的二进制为 gather mask, 从源操作数中选取元素写入目的操作数中 | 目的操作数，`out[0]`对应 Ascend C `const LocalTensor<T>& dst`, `out[1]`对应 Ascend C `uint64_t& rsvdCnt` | `mem_ops/gather_mask.cpp` |
@@ -137,13 +137,13 @@ tile_k = tle_raw.call(
 - `src_index`：GM 二维 int32 索引张量（形状 `(N, 1)`、stride `(1, 1)`），输出第 i 行的数据取自源张量第 `index[i]` 行（0-based 行号）；索引起始偏移通过 block ptr 的 `offsets` 表达；
 - `tile_size`：本次收集的行数；
 - `D`：每行元素数；
-- `out`：四维 L1/CBUF half/bf16 输出。
+- `out`：形状为 `(tile_size, D)` 的二维 half/bf16 张量，与 `src` 类型相同；编译器将其映射到四维 L1/CBUF 缓冲区。
 
 相邻索引（`index[i + 1] == index[i] + 1`）会合并为一次两行搬运。
 
 > **注意**：c220 上调用本算子的 kernel 必须传编译选项 `enable_legacy_insert_load_store_for_mix_cv=True`（kernel launch kwarg，后端转发为 bishengir-compile 的 `--enable-legacy-insert-load-store-for-mix-cv`，把 `InsertLoadStoreForMixCV` 整个 pass 回退到重构前的老版本）。CANN 9.1/9.2 重构了 `InsertLoadStoreForMixCV`，重构版把 PIPE_MTE2 custom op 的 out 规划到 GM workspace，回退到老版本 pass 即可绕开。
 >
-> c310（950）**不支持本算子**：BishengIR 只为 `hivm.copy` 的目的 buffer 打 tightly-coupled 标记，custom op 写入的 L1 buffer 在 AIC/AIV 拆分后无法与 `tl.dot` 的 L1 读取配对（重构版报 `read before first write`，legacy 版让 dot 读到未初始化的 L1，结果为 NaN）。c310 上 registry 会直接抛出 `NotImplementedError`，本算子的 c310 实现也不再编译/链接；行 gather 请改用 `gather_gm_to_ub`。`test_custom_ops.py` 在 c310 跳过本算子。
+> c310（950）使用默认 MixCV 流程，需要包含 [AscendNPU-IR #5770](https://gitcode.com/Ascend/AscendNPU-IR/pull/5770) 的编译器。输出需在同一基本块内仅用于单个 `tl.dot` 的转置右操作数（`tl.trans(tile_k)`）；`tile_size` 和 `D` 为 16 的静态整数倍，且不需要补齐。索引必须落在源张量范围内。
 
 完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_gather_gm_to_l1`）。
 
@@ -433,18 +433,6 @@ c310 / Ascend950 是 reg-based 架构，旧的 mem-based intrinsic（`vector_dup
 实现，参考 `${ASCEND_HOME_PATH}/asc`（或 asc-devkit）中的
 `impl/basic_api/dav_3510/`。
 
-c310 教程已验证除 `gather_gm_to_l1` 外的全部已注册算子：
-`duplicate_bitwise_mask`、`gather_gm_to_ub`、`gather_mask_builtin_pattern`、
-`gather_mask_custom_pattern`、`pair_reduce_sum_continuous_mask`、`sort32`、
-`sort_1d_pack`、`merge_exhaust_sort4`、`mrgsort`、`unpack_sort`、
-`compare_scalar`、`cast_int4_to_fp16`。这些算子用
-`@supports_arches("c220", "c310")` 声明可用架构。`gather_gm_to_l1` 是例外：
-它写入的 L1 tile 在 c310 上无法与 `tl.dot` 配对，因此声明
-`@supports_arches("c220", reasons={"c310": ...})`，c310 上在实例化时直接抛
-`NotImplementedError`，且不再编译/链接其 c310 实现（见上文）。c310 上需要
-gather→`tl.dot` 时，用 `gather_gm_to_ub` 把数据落到 UB，编译器会自动插入
-UB→L1 的紧耦合 copy。
-
 c310 使用注意：
 
 - sort / gather-mask / pair-reduce / duplicate 用
@@ -461,9 +449,7 @@ c310 使用注意：
 - c310 上 `duplicate_bitwise_mask` 的调用需要在 custom op 之前加
   `tl.debug_barrier()`，确保 mask / scalar / out 的 UB 写入完成；否则首次或
   部分调用会偶发丢失 duplicate 的写入。
-- c310 上不要用 custom op 直接写 L1 再交给 `tl.dot`；先把 gather 结果放进 UB
-  （`gather_gm_to_ub`），让 `InsertCVTightCoupledBuffer` 插入 UB→L1 的紧耦合
-  copy。
+
 
 
 ## compare_scalar
