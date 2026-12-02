@@ -1,9 +1,9 @@
-"""Frontend tests for C-interoperable custom types (structs).
+"""Frontend and end-to-end tests for C-interoperable custom types (structs).
 
-These run the AST -> TTIR path (via ``run_parser``), the interpreter, and the
-backend's own TTIR stage, which must run ``tile-lower-structs`` so that no custom
-aggregate type reaches the backend.  The pass itself is also covered by
-``test/Triton/lower-structs.mlir``.
+These run the AST -> TTIR path (via ``run_parser``), the interpreter, the
+backend's own TTIR stage (which must run ``tile-lower-structs``), a full backend
+compile, and real kernel launches on the active device.  The pass itself is also
+covered by ``test/Triton/lower-structs.mlir``.
 
 See ``docs/custom-types/RFC.md`` ("Backend support") for which backends are
 tested here and why the others are skipped.
@@ -30,6 +30,9 @@ from triton.language._custom_types import unsupported_backend_name
 #             (tt.ptr_to_int -> arith.addi -> tt.int_to_ptr) are opaque to it.
 #   xpu     - make_llir fails in ConvertTritonXPUToLLVM on the same IR shape,
 #             and its frontend hook returns an empty module for these kernels.
+#   spacemit- spine-triton-opt rebuilds int_to_ptr as an LLVM inttoptr with a
+#             ptr.ptr result type, which the LLVM verifier rejects.
+#   thrive  - the runtime faults on struct field writes (hardware exception).
 _unsupported_backend = unsupported_backend_name()
 if _unsupported_backend is not None:
     pytest.skip(f"custom struct/array types are not supported on the {_unsupported_backend} backend",
@@ -115,6 +118,11 @@ class WithArray(ctypes.Structure):
     _fields_ = [("arr", Inner * 2), ("n", ctypes.c_uint32)]
 
 
+@tl.struct_type
+class PointerField(ctypes.Structure):
+    _fields_ = [("data", ctypes.POINTER(ctypes.c_float)), ("n", ctypes.c_int32)]
+
+
 class _FakeBuffer:
     """Minimal stand-in for a device buffer: just needs data_ptr()."""
 
@@ -127,6 +135,31 @@ class _FakeBuffer:
 
 def _view(cls, ptr=0x1000):
     return tl.StructView(cls._triton_struct_type, _FakeBuffer(ptr))
+
+
+def _runtime_device():
+    """Return ``(torch, device)`` or skip when no device backend is available."""
+    torch = pytest.importorskip("torch")
+    try:
+        from triton.runtime import driver
+        device = driver.active.get_active_torch_device()
+        torch.empty(1, device=device)
+    except Exception as exc:
+        pytest.skip(f"no runtime device for custom-types test: {exc}")
+    return torch, device
+
+
+def _runtime_target():
+    """Return the active backend target, or skip if there is no usable driver."""
+    try:
+        from triton.runtime import driver
+        return driver.active.get_current_target()
+    except Exception as exc:
+        pytest.skip(f"no active backend for full compile test: {exc}")
+
+
+def _to_host(view):
+    return bytearray(view.buffer.cpu().numpy().tobytes())
 
 
 def test_struct_layout_and_signature():
@@ -318,6 +351,27 @@ def test_backend_ttir_lowers_custom_types():
     assert "!tile.array" not in ttir
 
 
+def test_backend_full_compile_lowers_custom_types():
+    """Compile through the backend's complete pipeline, not just TTIR.
+
+    This catches problems in later backend passes (for example a conversion
+    that rejects the ``tt.int_to_ptr`` emitted by ``tile-lower-structs``) that
+    the TTIR-only test cannot see.
+    """
+    from triton.runtime.jit import mangle_type
+
+    @triton.jit
+    def kernel(x_view):
+        x_view.ndim = x_view.ndim + 1
+
+    view = _view(TensorView)
+    src = triton.compiler.ASTSource(fn=kernel, signature={"x_view": mangle_type(view)}, constexprs={})
+    compiled = triton.compile(src=src, target=_runtime_target())
+    ttir = compiled.asm.get("ttir", "")
+    assert "!tile.struct" not in ttir
+    assert "!tile.array" not in ttir
+
+
 # --- interpreter -----------------------------------------------------------------
 
 
@@ -377,3 +431,100 @@ def test_interpreter_array_of_struct():
 
 def test_interpreter_pointer_field():
     _run_interpreter_case("pointer_field")
+
+
+# --- runtime ----------------------------------------------------------------------
+
+
+def test_runtime_scalar_and_array_field():
+    _torch, device = _runtime_device()
+
+    tv = TensorView()
+    tv.ndim = 7
+    tv.shape[0] = 3
+    view = tv.to_device(device)
+
+    @triton.jit
+    def kernel(x_view):
+        x_view.ndim = x_view.ndim + 1
+        x_view.shape[0] = x_view.shape[0] + 10
+
+    kernel[(1, )](view)
+
+    result = TensorView.from_buffer(_to_host(view))
+    assert result.ndim == 8
+    assert result.shape[0] == 13
+
+
+def test_runtime_nested_struct_write():
+    _torch, device = _runtime_device()
+
+    outer = Outer()
+    outer.inner.a = 10
+    view = outer.to_device(device)
+
+    @triton.jit
+    def kernel(o):
+        o.inner.a = o.inner.a + 3
+
+    kernel[(1, )](view)
+
+    assert Outer.from_buffer(_to_host(view)).inner.a == 13
+
+
+def test_runtime_array_of_struct():
+    _torch, device = _runtime_device()
+
+    arr = WithArray()
+    arr.arr[1].b = 3.5
+    view = arr.to_device(device)
+
+    @triton.jit
+    def kernel(o, i):
+        o.arr[i].b = o.arr[i].b + 1.5
+
+    kernel[(1, )](view, 1)
+
+    result = WithArray.from_buffer(_to_host(view))
+    assert abs(result.arr[1].b - 5.0) < 1e-9
+
+
+def test_runtime_pointer_field_block_load():
+    torch, device = _runtime_device()
+
+    n = 8
+    src = torch.arange(1, n + 1, dtype=torch.float32).to(device)
+    dst = torch.empty(n, dtype=torch.float32).to(device)
+
+    meta = PointerField()
+    meta.data = ctypes.cast(src.data_ptr(), ctypes.POINTER(ctypes.c_float))
+    meta.n = n
+    view = meta.to_device(device)
+
+    @triton.jit
+    def kernel(p, out_ptr, BLOCK: tl.constexpr):
+        offs = tl.arange(0, BLOCK)
+        tl.store(out_ptr + offs, tl.load(p.data + offs))
+
+    kernel[(1, )](view, dst, BLOCK=n)
+
+    torch.testing.assert_close(dst.cpu(), src.cpu())
+
+
+def test_runtime_multiple_struct_args():
+    _torch, device = _runtime_device()
+
+    left = Inner()
+    left.a = 1
+    right = Inner()
+    right.a = 5
+    left_view = left.to_device(device)
+    right_view = right.to_device(device)
+
+    @triton.jit
+    def kernel(dst, src):
+        dst.a = src.a + 2
+
+    kernel[(1, )](left_view, right_view)
+
+    assert Inner.from_buffer(_to_host(left_view)).a == 7

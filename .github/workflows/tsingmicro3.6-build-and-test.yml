@@ -126,4 +126,5 @@ jobs:
           python3 test_tle_dsa_randgen.py
           popd
 
+          python3 -m pytest -s python/test/unit/language/test_custom_types.py
           python3 python/tutorials/13-struct-types.py
