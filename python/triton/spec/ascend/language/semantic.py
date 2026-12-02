@@ -1811,18 +1811,58 @@ class TritonSemantic(Generic[TensorTy]):
             assert val.dtype == unsigned_ty, f"Unexpected dtype for {float_format}. Got {val.dtype}"
             return self.bitcast(val, triton_ty)
 
-    def dot_scaled(self, lhs: TensorTy, lhs_scale: TensorTy, lhs_format: str, rhs: TensorTy,
+    def _scale_dot_operand_910b(self, value: TensorTy, scale: Optional[TensorTy], rhs: bool,
+                                fast_math: bool) -> TensorTy:
+        if scale is None:
+            return self.cast(value, tl.float32)
+        shape = list(value.type.get_block_shapes())
+        k_axis = len(shape) - (2 if rhs else 1)
+        k = shape[k_axis]
+        scale_shape = list(scale.type.shape) if scale.type.is_block() else []
+        rows = shape[-1] if rhs else shape[-2]
+        if not scale_shape or scale_shape[:-1] != shape[:-2] + [rows] or k % scale_shape[-1]:
+            raise ValueError(f"Invalid dot_scaled scale shape {scale_shape} for operand {shape}")
+        groups = scale_shape[-1]
+        if scale.dtype == tl.uint8:
+            if k != 32 * groups:
+                raise ValueError("E8M0 dot_scaled requires one scale per 32 K elements")
+            # E8M0 and binary32 have the same exponent bias. Code zero is
+            # 2**-127 (a binary32 subnormal) and 0xff is the NaN encoding.
+            code = self.cast(scale, tl.int32)
+            bits = self.shl(code, 23)
+            bits = self.where(self.equal(code, 0), 0x00400000, bits)
+            bits = self.where(self.equal(code, 255), 0x7fc00000, bits)
+            factors = self.bitcast(bits, tl.float32)
+            value = self.cast(value, tl.float32)
+        else:
+            # Preserve signed-exponent semantics when only the other side uses E8M0.
+            exp = self.add(self.cast(scale, tl.int16), 127, False)
+            factors = self.cast(self.bitcast(self.cast(self.shl(exp, 7), tl.int16), tl.bfloat16), value.dtype)
+            if not fast_math:
+                factors = self.where(self.equal(scale, -1), self.scalar_constant(float("nan"), value.dtype), factors)
+        if rhs:
+            order = list(range(len(shape)))
+            order[-2], order[-1] = order[-1], order[-2]
+            factors = self.permute(factors, tuple(order))
+        factors = self.expand_dims(factors, k_axis + 1)
+        grouped = self.reshape(value, shape[:k_axis] + [groups, k // groups] + shape[k_axis + 1:], False)
+        scaled = self.mul(grouped, factors, False)
+        return self.cast(self.reshape(scaled, shape, False), tl.float32)
+
+    def dot_scaled(self, lhs: TensorTy, lhs_scale: Optional[TensorTy], lhs_format: str, rhs: TensorTy,
                    rhs_scale: Optional[TensorTy], rhs_format: str, acc: TensorTy | None, fast_math: bool,
                    lhs_k_pack: bool, rhs_k_pack: bool, out_dtype: tl.dtype) -> TensorTy:
         assert lhs.type.is_block() and rhs.type.is_block()
-        if is_compile_on_910_95:
+        on_910b = str(getattr(self.builder.options, "arch", "")).startswith("Ascend910B")
+        allow_fp8_fp4 = is_compile_on_910_95 and not on_910b
+        if allow_fp8_fp4:
             assert lhs.dtype in [tl.float16, tl.bfloat16, tl.uint8, tl.float8e5,
                                  tl.float8e4nv], "lhs matrix dtype must be in [bf16, fp16, uint8, e5m2, e4m3]"
             assert rhs.dtype in [tl.float16, tl.bfloat16, tl.uint8, tl.float8e5,
                                  tl.float8e4nv], "rhs matrix dtype must be in [bf16, fp16, uint8, e5m2, e4m3]"
         else:
-            assert lhs.dtype == tl.bfloat16 or lhs.dtype == tl.float16, "lhs matrix dtype must be bf16 or fp16"
-            assert rhs.dtype == tl.bfloat16 or lhs.dtype == tl.float16, "rhs matrix dtype must be bf16 or fp16"
+            assert lhs.dtype in (tl.bfloat16, tl.float16), "lhs matrix dtype must be bf16 or fp16"
+            assert rhs.dtype in (tl.bfloat16, tl.float16), "rhs matrix dtype must be bf16 or fp16"
         assert lhs.dtype == rhs.dtype, "lhs rhs matrix must get same dtype"
         #TODO: validate types.
         lhs_rank = len(lhs.shape)
@@ -1832,17 +1872,18 @@ class TritonSemantic(Generic[TensorTy]):
         rhs_format: str = rhs_format.value
         lhs_format_enum = self._str_to_fp_type(lhs_format)
         rhs_format_enum = self._str_to_fp_type(rhs_format)
-        if is_compile_on_910_95:
+        if allow_fp8_fp4:
             allowed_formats = {"bf16", "fp16", "e4m3", "e5m2", "e2m1"}
         else:
             allowed_formats = {"bf16", "fp16"}  # unsupported fp8/4 dtype: "e2m1", "e4m3", "e5m2"
         assert lhs_format in allowed_formats, f"NYI: lhs_format {lhs_format}"
         assert rhs_format in allowed_formats, f"NYI: rhs_format {rhs_format}"
-        rhs_scale_is_none = rhs_scale is None or (isinstance(rhs_scale, tl.constexpr) and rhs_scale.value is None)
-        lhs_scale_is_none = lhs_scale is None or (isinstance(lhs_scale, tl.constexpr) and lhs_scale.value is None)
-        assert isinstance(lhs_scale, tl.tensor) and (lhs_scale.dtype == tl.int8 or lhs_scale.dtype
-                                                     == tl.uint8), "lhs_scale must be int8 or uint8 tensor"
-        if not rhs_scale_is_none:
+        lhs_scale = tl._unwrap_if_constexpr(lhs_scale)
+        rhs_scale = tl._unwrap_if_constexpr(rhs_scale)
+        if lhs_scale is not None or not on_910b:
+            assert isinstance(lhs_scale, tl.tensor) and lhs_scale.dtype in (tl.int8, tl.uint8), \
+                "lhs_scale must be int8 or uint8 tensor"
+        if rhs_scale is not None:
             assert isinstance(rhs_scale, tl.tensor) and (rhs_scale.dtype == tl.int8 or rhs_scale.dtype
                                                          == tl.uint8), "rhs_scale must be int8 or uint8 tensor"
         lhs = self._bitcast_to_fp_type(lhs, lhs_format)
@@ -1882,6 +1923,18 @@ class TritonSemantic(Generic[TensorTy]):
             M = M * PACKED_A
         if not rhs_k_pack:
             N = N * PACKED_B
+        if on_910b:
+            if lhs_scale is None and rhs_scale is None:
+                return self.dot(lhs, rhs, acc, None, None, out_dtype)
+            # TTIR represents both uint8 and int8 as signless i8. Decode E8M0
+            # before creating the dot so a raw scale never reaches the signed path.
+            if any(scale is not None and scale.dtype == tl.uint8 for scale in (lhs_scale, rhs_scale)):
+                a = self._scale_dot_operand_910b(lhs, lhs_scale, False, fast_math)
+                b = self._scale_dot_operand_910b(rhs, rhs_scale, True, fast_math)
+                return self.dot(a, b, acc, "ieee", None, out_dtype)
+            if lhs_scale is None:
+                # The legacy signed-exponent lowering requires a left scale.
+                lhs_scale = self.full([*lhs.type.shape[:-1], 1], 0, tl.int8)
         ret_ty = tl.block_type(out_dtype, [B, M, N] if B else [M, N])
         _0 = self.builder.get_fp32(0)
         if acc is None:
@@ -1889,8 +1942,8 @@ class TritonSemantic(Generic[TensorTy]):
         else:
             acc_handle = acc.handle
             assert acc.type.shape == ret_ty.shape and acc.type.element_ty == out_dtype
-        rhs_scale_handle = None if rhs_scale_is_none else rhs_scale.handle
-        lhs_scale_handle = None if lhs_scale_is_none else lhs_scale.handle
+        rhs_scale_handle = None if rhs_scale is None else rhs_scale.handle
+        lhs_scale_handle = None if lhs_scale is None else lhs_scale.handle
         return self.tensor(
             self.builder.create_dot_scaled(lhs.handle, lhs_scale_handle, lhs_format_enum, rhs.handle, rhs_scale_handle,
                                            rhs_format_enum, fast_math, lhs_k_pack, rhs_k_pack, acc_handle), ret_ty)

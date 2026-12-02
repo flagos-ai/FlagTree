@@ -2052,12 +2052,12 @@ def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None,
     lhs and rhs use microscaling formats described here:
     https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf
 
-    Software emulation enables targeting hardware architectures without native microscaling
-    operation support. Right now for such case, microscaled lhs/rhs are upcasted to
-    :code:`bf16` element type beforehand for dot computation, with one exception:
-    for AMD CDNA3 specifically, if one of the inputs is of :code:`fp16` element type,
-    the other input is also upcasted to :code:`fp16` element type instead.
-    This behavior is experimental and may be subject to change in the future.
+    On Ascend 910B, each uint8 E8M0 scale applies to 32 consecutive K
+    elements of an FP16 or BF16 operand. The operand is scaled in FP32.
+    Code 127 means one, code 0 means 2**-127, and code 255 is NaN.
+    Either scale may be None for unit scaling. An int8 scale retains the
+    Ascend signed-exponent convention (zero means one, and -1 is the NaN
+    sentinel when fast_math is disabled).
 
     :param lhs: The first tensor to be multiplied.
     :type lhs: 2D tensor representing fp4, fp8 or bf16 elements. Fp4 elements are packed into uint8 inputs with the first element in lower bits. Fp8 are stored as uint8 or the corresponding fp8 type.

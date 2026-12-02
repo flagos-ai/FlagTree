@@ -57,6 +57,7 @@ from triton.backends.ascend.utils import (
     force_disable_ffts,
     triton_enable_libdevice_simt,
     get_cann_version_file_hash,
+    get_file_hash256,
 )
 from triton.backends.ascend.driver import (NPUUtils)
 from triton.backends.compiler import (
@@ -1140,9 +1141,10 @@ class AscendBackend(BaseBackend):
 
     @functools.lru_cache()
     def hash(self):
-        # TODO fetch compiler version
-        version_key = self.target
-        return str(version_key)
+        # The common cache key scans triton/language, outside the Ascend
+        # semantic overlay actually used to build TTIR.
+        from triton.language import semantic
+        return f"{self.target}-{get_file_hash256(semantic.__file__)}"
 
     def get_module_map(self) -> Dict[str, ModuleType]:
         return {}

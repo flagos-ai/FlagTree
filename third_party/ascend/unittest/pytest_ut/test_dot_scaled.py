@@ -222,3 +222,93 @@ def test_scaled_dot_fast_math(normal_type):
 
     torch.testing.assert_close(out_fast_math, ref_fast_math, atol=1e-3, rtol=1e-2)
     torch.testing.assert_close(out_precise, ref_precise, atol=1e-3, rtol=1e-2, equal_nan=True)
+
+
+@triton.jit
+def _dot_scaled_910b(a_ptr, b_ptr, s_ptr, t_ptr, init_ptr, out_ptr, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+                     FMT: tl.constexpr, LEFT: tl.constexpr, RIGHT: tl.constexpr, ADD_ACC: tl.constexpr,
+                     FAST: tl.constexpr):
+    i, j, k = tl.arange(0, M), tl.arange(0, N), tl.arange(0, K)
+    groups = tl.arange(0, K // 32)
+    a = tl.load(a_ptr + i[:, None] * K + k[None, :])
+    b = tl.load(b_ptr + k[:, None] * N + j[None, :])
+    s = tl.load(s_ptr + i[:, None] * (K // 32) + groups[None, :]) if LEFT else None
+    t = tl.load(t_ptr + j[:, None] * (K // 32) + groups[None, :]) if RIGHT else None
+    idx = i[:, None] * N + j[None, :]
+    acc = tl.load(init_ptr + idx) if ADD_ACC else None
+    tl.store(out_ptr + idx, tl.dot_scaled(a, s, FMT, b, t, FMT, acc=acc, fast_math=FAST))
+
+
+def _check_910b_scaled(a, b, left, right, init=None, fast=False):
+    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("Ascend 910B scale decoding")
+    m, k = a.shape
+    n = b.shape[1]
+
+    def decode(scale):
+        if scale.dtype == torch.uint8:
+            decoded = torch.exp2(scale.double() - 127)
+            return decoded.masked_fill(scale == 255, float("nan"))
+        decoded = torch.exp2(scale.double())
+        return decoded if fast else decoded.masked_fill(scale == -1, float("nan"))
+
+    x = a.double() if left is None else a.double() * decode(left).repeat_interleave(32, dim=1)
+    y = b.double() if right is None else b.double() * decode(right).T.repeat_interleave(32, dim=0)
+    expected = x @ y
+    if init is not None:
+        expected += init.double()
+    out = torch.empty((m, n), dtype=torch.float32, device="npu")
+    _dot_scaled_910b[(1, )](a.npu(), b.npu(),
+                            left.npu() if left is not None else None, right.npu() if right is not None else None,
+                            init.npu() if init is not None else None, out, m, n, k,
+                            "fp16" if a.dtype == torch.float16 else "bf16", left is not None, right is not None, init
+                            is not None, fast, num_warps=1)
+    torch.testing.assert_close(out.cpu(), expected.float(), rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("on_right", [False, True])
+def test_dot_scaled_e8m0_codes(dtype, on_right):
+    # Keep even the smallest/largest finite scale observable in the FP32 result.
+    for start in range(0, 256, 32):
+        codes = torch.arange(start, start + 32, dtype=torch.int32).to(torch.uint8).reshape(32, 1)
+        x = torch.ones((32, 32), dtype=dtype)
+        # Leave one term at high exponents to avoid overflow in the reference.
+        x[codes.flatten() >= 250, 1:] = 0
+        ones = torch.ones_like(x)
+        if on_right:
+            _check_910b_scaled(ones, x.T.contiguous(), None, codes)
+        else:
+            _check_910b_scaled(x, ones, codes, None)
+
+
+@pytest.mark.parametrize("left_kind,right_kind", [("raw", "raw"), ("signed", "raw"), ("raw", "signed"),
+                                                  (None, "signed"), (None, None)])
+@pytest.mark.parametrize("fast", [False, True])
+def test_dot_scaled_scale_pairs(left_kind, right_kind, fast):
+    m, n, k = 16, 32, 64
+    gen = torch.Generator().manual_seed(1805)
+    a = torch.randint(-8, 9, (m, k), generator=gen).to(torch.bfloat16)
+    b = torch.randint(-8, 9, (k, n), generator=gen).to(torch.bfloat16)
+    init = torch.arange(m * n, dtype=torch.float32).reshape(m, n) / 4
+
+    def make_scale(kind, rows):
+        if kind is None:
+            return None
+        exp = torch.randint(-3, 4, (rows, k // 32), generator=gen)
+        if kind == "signed":
+            exp[0, 0] = -1
+            return exp.to(torch.int8)
+        return (exp + 127).to(torch.uint8)
+
+    _check_910b_scaled(a, b, make_scale(left_kind, m), make_scale(right_kind, n), init, fast)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_dot_scaled_opposite_e8m0_exponents(dtype):
+    # Both scale tensors are outside the FP16 normal range. The products are finite.
+    a = torch.full((16, 64), 0.75, dtype=dtype)
+    b = torch.full((64, 32), 0.5, dtype=dtype)
+    left = torch.tensor([0, 254], dtype=torch.uint8).repeat(16, 1)
+    right = torch.tensor([254, 0], dtype=torch.uint8).repeat(32, 1)
+    _check_910b_scaled(a, b, left, right)
