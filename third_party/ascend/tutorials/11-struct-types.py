@@ -160,8 +160,10 @@ def main():
     alpha = 2.0
     BLOCK = 16
 
-    input_tensor = torch.arange(1, total + 1, dtype=torch.float32, device=DEVICE)
-    output_tensor = torch.empty(n, dtype=torch.float32, device=DEVICE)
+    # Build on the host: some backends do not implement every device arange
+    # dtype, and the copy is negligible for a tutorial-sized tensor.
+    input_tensor = torch.arange(1, total + 1, dtype=torch.float32).to(DEVICE)
+    output_tensor = torch.empty(n, dtype=torch.float32).to(DEVICE)
 
     # 1. Describe the input range (the constructor fills in the fields).
     meta = TensorMeta(input_tensor, start=start, stop=stop)

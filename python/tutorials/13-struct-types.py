@@ -43,19 +43,23 @@ import torch
 
 import triton
 import triton.language as tl
+from triton._flagtree_backend import FLAGTREE_BACKEND
 
 _TORCH_PLUGINS = {
-    "npu": "torch_npu",
-    "musa": "torch_musa",
-    "ptpu": "torch_ptpu",
+    "ascend": "torch_npu",
+    "mthreads": "torch_musa",
+    "sunrise": "torch_ptpu",
     "thrive": "torch_thrive",
-    "txda": "torch_txda",
+    "tsingmicro": "torch_txda",
 }
 
 
-def _load_backend_torch_plugin():
-    backend = triton.runtime.driver.active.get_current_target().backend
-    module = _TORCH_PLUGINS.get(backend)
+def _prepare_backend():
+    if FLAGTREE_BACKEND == "spacemit":
+        # The Spacemit CPU driver is intentionally not auto-activated.
+        from triton.backends.spacemit.driver import CPUDriver
+        triton.runtime.driver.set_active(CPUDriver())
+    module = _TORCH_PLUGINS.get(FLAGTREE_BACKEND)
     if module is None:
         return
     try:
@@ -66,7 +70,7 @@ def _load_backend_torch_plugin():
         pass
 
 
-_load_backend_torch_plugin()
+_prepare_backend()
 DEVICE = triton.runtime.driver.active.get_active_torch_device()
 
 # %%
@@ -169,8 +173,10 @@ def main():
     alpha = 2.0
     BLOCK = 16
 
-    input_tensor = torch.arange(1, total + 1, dtype=torch.float32, device=DEVICE)
-    output_tensor = torch.empty(n, dtype=torch.float32, device=DEVICE)
+    # Build on the host: some backends do not implement every device arange
+    # dtype, and the copy is negligible for a tutorial-sized tensor.
+    input_tensor = torch.arange(1, total + 1, dtype=torch.float32).to(DEVICE)
+    output_tensor = torch.empty(n, dtype=torch.float32).to(DEVICE)
 
     # 1. Describe the input range (the constructor fills in the fields).
     meta = TensorMeta(input_tensor, start=start, stop=stop)
