@@ -349,6 +349,9 @@ void init_triton_ascend_ir(py::module &&m) {
 }
 
 void init_triton_ascend_passes_ttir(py::module &&m) {
+  m.def("add_legalize_strided_dot_stores", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::triton::createLegalizeStridedDotStoresPass());
+  });
   m.def("add_legalize_cast_storage", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::createLegalizeCastStoragePass());
   });

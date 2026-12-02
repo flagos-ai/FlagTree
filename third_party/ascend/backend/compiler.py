@@ -167,6 +167,9 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=False):
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
 
+        if str(opt.arch).startswith("Ascend910B"):
+            ascend.passes.ttir.add_legalize_strided_dot_stores(pm)
+
         if metadata["enable_dynamic_cv_pipeline"]:
             ascend.passes.ttir.add_dynamic_cv_pipeline(pm, compile_on_910_95)
 
