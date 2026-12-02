@@ -27,13 +27,18 @@ macro(flagtree_configure_options)
     set(FLAGTREE_DEFAULT_OPTION OFF)
   endif()
 
-  # CommonIR is an explicit opt-in for the default NVIDIA backend. Keep the
-  # build contract as a C/C++ macro without introducing a CMake cache option.
-  set(FLAGTREE_COMMON_IR_ENABLED "$ENV{FLAGTREE_COMMON_IR}")
-  if(FLAGTREE_COMMON_IR_ENABLED)
-    if(FLAGTREE_BACKEND)
-      message(FATAL_ERROR "FLAGTREE_COMMON_IR requires the default NVIDIA backend")
+  # Python packaging provides the build setting and provisions FLIR.
+  # Keep the default for direct CMake builds aligned with setup_helper.py.
+  if(DEFINED ENV{FLAGTREE_COMMON_IR})
+    set(FLAGTREE_COMMON_IR_ENABLED "$ENV{FLAGTREE_COMMON_IR}")
+  elseif(NOT DEFINED FLAGTREE_COMMON_IR_ENABLED)
+    if(FLAGTREE_BACKEND MATCHES "^(ascend|enflame|hcu|iluvatar|metax|mthreads|tsingmicro)$")
+      set(FLAGTREE_COMMON_IR_ENABLED ON)
+    else()
+      set(FLAGTREE_COMMON_IR_ENABLED OFF)
     endif()
+  endif()
+  if(FLAGTREE_COMMON_IR_ENABLED)
     add_compile_definitions(__FLAGTREE_COMMON_IR__)
   endif()
 
