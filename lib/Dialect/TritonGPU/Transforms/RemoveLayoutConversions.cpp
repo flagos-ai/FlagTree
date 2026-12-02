@@ -507,6 +507,18 @@ static bool hasTleExplicitResultEncoding(Operation *op) {
     return getTleExplicitResultEncoding(op, result.getResultNumber());
   });
 }
+
+// tle.gpu.set_layout is authoritative only on the backends that opt in (PPU).
+// Elsewhere an explicit layout stays a hint that layout propagation may still
+// rematerialize away. Honoring it unconditionally pins layouts on values whose
+// element type cannot carry them -- most notably a dot-operand encoding on a
+// tensor of !tt.ptr -- and the shared-memory staging and the LLVM lowering
+// both reject such a convert.
+#if defined(__PPU__)
+static constexpr bool kTleExplicitLayoutsAreHard = true;
+#else
+static constexpr bool kTleExplicitLayoutsAreHard = false;
+#endif
 #endif
 
 // Return true if the op is an op with a layout we don't want to change. We will
@@ -515,7 +527,8 @@ bool isLayoutAnchor(Operation *op) {
 #ifdef __TLE__
   if (isa<triton::tle::ExtractTileOp, triton::tle::InsertTileOp>(op))
     return true;
-  if (hasTleExplicitResultEncoding(op))
+  if (kTleExplicitLayoutsAreHard ? hasTleExplicitResultEncoding(op)
+                                 : isTleExplicitConvertLayoutOp(op))
     return true;
   // TLE WGMMA is lowered to the native WarpGroupDot anchor later in the
   // NVIDIA pipeline. Treat it identically before that lowering so layout
@@ -594,9 +607,13 @@ void LayoutPropagation::initAnchorLayout() {
     if (isLayoutAnchor(op)) {
       for (auto result : op->getResults()) {
 #ifdef __TLE__
+        bool hard = kTleExplicitLayoutsAreHard
+                        ? hasTleExplicitResultEncoding(op)
+                        : isTleExplicitConvertLayoutOp(op);
         Attribute explicitEncoding =
-            getTleExplicitResultEncoding(op, result.getResultNumber());
-        addAnchor(result, explicitEncoding, bool(explicitEncoding));
+            hard ? getTleExplicitResultEncoding(op, result.getResultNumber())
+                 : nullptr;
+        addAnchor(result, explicitEncoding, hard);
 #else  // __TLE__
         addAnchor(result);
 #endif // __TLE__
@@ -3158,12 +3175,14 @@ void LayoutPropagation::resolveConflicts() {
 #ifdef __TLE__
     // A directly requested layout is stronger than layouts propagated from
     // other values, including another explicit layout across a conversion.
-    if (Attribute explicitEncoding = getTleExplicitValueEncoding(it.first)) {
-      info.encodings.clear();
-      info.encodings.insert(explicitEncoding);
-      info.hardEncodings.clear();
-      info.hardEncodings.insert(explicitEncoding);
-      continue;
+    if (kTleExplicitLayoutsAreHard) {
+      if (Attribute explicitEncoding = getTleExplicitValueEncoding(it.first)) {
+        info.encodings.clear();
+        info.encodings.insert(explicitEncoding);
+        info.hardEncodings.clear();
+        info.hardEncodings.insert(explicitEncoding);
+        continue;
+      }
     }
 #endif
     if (info.encodings.size() <= 1)
@@ -3795,7 +3814,7 @@ bool canBeRemat(Operation *op) {
   if (hasEffect<MemoryEffects::Write>(op))
     return false;
 #ifdef __TLE__
-  if (hasTleExplicitResultEncoding(op))
+  if (kTleExplicitLayoutsAreHard && hasTleExplicitResultEncoding(op))
     return false;
 #endif
   if (isa<LoadOp, StoreOp>(op))
@@ -3826,7 +3845,8 @@ static bool isDuplicableLoadInEncoding(Operation *op, Attribute encoding,
   if (loadOp.getIsVolatile())
     return false;
 #ifdef __TLE__
-  if (hasTleExplicitResultEncoding(op) || getTleExplicitMemoryEncoding(op))
+  if (kTleExplicitLayoutsAreHard &&
+      (hasTleExplicitResultEncoding(op) || getTleExplicitMemoryEncoding(op)))
     return false;
   // A load from a TLE cluster remote pointer lowers to a vectorized
   // shared::cluster load; duplicating or retagging it corrupts that access, so
@@ -4292,7 +4312,7 @@ static int64_t getByteCount(Value result, int64_t minElementCount = 0,
 void LayoutRematerialization::backwardRematerialization(
     ConvertLayoutOp convertOp) {
 #ifdef __TLE__
-  if (isTleExplicitConvertLayoutOp(convertOp))
+  if (kTleExplicitLayoutsAreHard && isTleExplicitConvertLayoutOp(convertOp))
     return;
 #endif
   // DotOperand is hoisted by hoistDotOperand
@@ -4675,7 +4695,7 @@ void LayoutRematerialization::hoistConvertDotOperand() {
 void LayoutRematerialization::hoistConvertDotOperand(
     ConvertLayoutOp convertOp) {
 #ifdef __TLE__
-  if (isTleExplicitConvertLayoutOp(convertOp))
+  if (kTleExplicitLayoutsAreHard && isTleExplicitConvertLayoutOp(convertOp))
     return;
 #endif
   auto targetType = convertOp.getType();
@@ -4727,7 +4747,7 @@ void LayoutRematerialization::hoistConvertDotOperand(
   // threads We do views and elementwise pure ops for now
   auto noDataMovement = [](Operation *op) {
 #ifdef __TLE__
-    if (hasTleExplicitResultEncoding(op))
+    if (kTleExplicitLayoutsAreHard && hasTleExplicitResultEncoding(op))
       return false;
 #endif
 #ifdef __FLAGTREE_CONCAT_DOT_OPERAND__
@@ -4810,7 +4830,7 @@ void LayoutRematerialization::hoistConvertDotOperand(
 void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
     ConvertLayoutOp convertOp) {
 #ifdef __TLE__
-  if (isTleExplicitConvertLayoutOp(convertOp))
+  if (kTleExplicitLayoutsAreHard && isTleExplicitConvertLayoutOp(convertOp))
     return;
 #endif
   // DotOperand is hoisted by hoistDotOperand
@@ -4912,7 +4932,7 @@ void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
 void LayoutRematerialization::hoistConvertIntoConditionals(
     ConvertLayoutOp convertOp) {
 #ifdef __TLE__
-  if (isTleExplicitConvertLayoutOp(convertOp))
+  if (kTleExplicitLayoutsAreHard && isTleExplicitConvertLayoutOp(convertOp))
     return;
 #endif
   // Take the backward slice of tensor dependencies rooted at the conversion,
