@@ -510,7 +510,9 @@ enflame, xpu, spacemit and thrive are **dropped**, not half-supported:
 
   so a user learns it at decoration time instead of in a backend pass. The list
   is the single source of truth: the test module imports it and skips itself at
-  import on those backends.
+  import on those backends. The name is resolved by
+  `_flagtree_backend.get_active_backend_name()` from the build marker, falling
+  back to the active driver's target on default builds.
 
   The dropped backends reach that check differently, because they differ in how
   much frontend they own: **enflame, spacemit and thrive use the shared
@@ -533,11 +535,13 @@ pointer arithmetic.
 
 Why they cannot lower it, for whoever picks this up:
 
-* **enflame** — `PtrAnalysis`
+* **enflame** — current main runs `CommonIRToTTGIR` in `make_ttir` for vendor
+  backends, so re-enabling the feature would first hit the same aggregate-type
+  rejection as MetaX. Even with `tile-lower-structs` moved ahead of it,
+  `PtrAnalysis`
   (`third_party/enflame/triton_gcu/triton_gcu300/lib/Analysis/PtrAnalysis.cpp`)
-  accepts only pointers tracing back to a base pointer, so the field address is
-  opaque to it; the pipeline aborts with “PassManager execution failed”, without
-  the MLIR diagnostic.
+  only accepts pointers tracing back to a base pointer, so the field address
+  would still be opaque to it.
 * **xpu** — `make_llir` fails in `ConvertTritonXPUToLLVM` on the same IR shape,
   and its frontend hook returns an empty module for these kernels.
 * **spacemit** — `spine-triton-opt` rejects the `tt.int_to_ptr` emitted by
