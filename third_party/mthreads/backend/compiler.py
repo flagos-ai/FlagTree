@@ -1193,6 +1193,9 @@ class MUSABackend(BaseBackend):
         pre_pm = ir.pass_manager(mod.context)
         pre_pm.enable_debug()
         passes.common.add_inliner(pre_pm)
+        # custom-types: lower !tile.struct/!tile.array before CommonIR conversion,
+        # which does not understand the aggregate types.
+        passes.tile.add_lower_structs(pre_pm)
         if COMMON_IR_ENABLED and tle is not None:
             tle.passes.commonir.add_to_ttgir(pre_pm, False)  # CommonIR(tile.*) -> ttg.local_*
         passes.ttir.add_rewrite_tensor_pointer(pre_pm)
@@ -1209,8 +1212,6 @@ class MUSABackend(BaseBackend):
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
         passes.ttir.add_loop_unroll(pm)
-        # custom-types: lower !tile.struct/!tile.array to byte offsets before leaving TTIR.
-        passes.tile.add_lower_structs(pm)
         pm.run(mod, "make_ttir")
         return mod
 

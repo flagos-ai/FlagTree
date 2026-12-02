@@ -317,6 +317,9 @@ class MACABackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         passes.common.add_inliner(pm)
+        # custom-types: lower !tile.struct/!tile.array before CommonIR conversion,
+        # which does not understand the aggregate types.
+        passes.tile.add_lower_structs(pm)
         if COMMON_IR_ENABLED and tle is not None:
             tle.passes.commonir.add_to_ttgir(pm, False)  # CommonIR(tile.*) -> ttg.local_*
         passes.ttir.add_rewrite_tensor_pointer(pm)
@@ -329,8 +332,6 @@ class MACABackend(BaseBackend):
         passes.common.add_licm(pm)
         passes.common.add_symbol_dce(pm)
         passes.ttir.add_loop_unroll(pm)
-        # custom-types: lower !tile.struct/!tile.array to byte offsets before leaving TTIR.
-        passes.tile.add_lower_structs(pm)
         pm.run(mod, 'make_ttir')
         return mod
 

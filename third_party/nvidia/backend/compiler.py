@@ -303,6 +303,9 @@ class CUDABackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         passes.common.add_inliner(pm)
+        # custom-types: lower !tile.struct/!tile.array before CommonIR conversion,
+        # which does not understand the aggregate types.
+        passes.tile.add_lower_structs(pm)
         if COMMON_IR_ENABLED:
             nvidia.passes.commonir.add_to_ttgir(pm, capability >= 80)
         passes.ttir.add_rewrite_tensor_pointer(pm)
@@ -319,8 +322,6 @@ class CUDABackend(BaseBackend):
             # Logical copy planning needs the CTA warp count before TTGPU conversion.
             mod.set_attr("ttg.num-warps", ir.builder(mod.context).get_int32_attr(opt.num_warps))
             tle.passes.add_plan_logical_domains(pm)
-        # custom-types: lower !tile.struct/!tile.array to byte offsets before leaving TTIR.
-        passes.tile.add_lower_structs(pm)
         pm.run(mod, 'make_ttir')
         return mod
 
