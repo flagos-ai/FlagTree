@@ -1177,3 +1177,58 @@ def test_local_ptr_ph1_layout_runtime(cols, write):
         _local_ptr_ph1_layout_kernel[(1, )](x, out, cols, write, num_warps=8)
         torch.musa.synchronize()
         torch.testing.assert_close(out.cpu(), expected, atol=0, rtol=0)
+
+
+@triton.jit
+def _local_ptr_masked_copy_other_kernel(x_ptr, out_ptr, valid_rows, ROWS: tl.constexpr, COLS: tl.constexpr,
+                                        OTHER: tl.constexpr):
+    smem = tle.gpu.alloc((ROWS, COLS), dtype=tl.float32, nv_mma_shared_layout=False)
+    rows = tl.arange(0, ROWS)[:, None]
+    cols = tl.arange(0, COLS)[None, :]
+    offsets = rows * COLS + cols
+    loaded = tl.load(x_ptr + offsets, mask=rows < valid_rows, other=OTHER)
+    tl.store(tle.gpu.local_ptr(smem), loaded)
+
+    vals = tl.load(tle.gpu.local_ptr(smem))
+    tl.store(out_ptr + offsets, vals)
+
+
+def test_tle_local_ptr_masked_nonzero_other_skips_async_copy():
+    sig = {
+        "x_ptr": "*fp32",
+        "out_ptr": "*fp32",
+        "valid_rows": "i32",
+        "ROWS": "constexpr",
+        "COLS": "constexpr",
+        "OTHER": "constexpr",
+    }
+    zero_compiled = compile_musa(
+        _local_ptr_masked_copy_other_kernel,
+        signature=sig,
+        constexprs={"ROWS": 16, "COLS": 32, "OTHER": 0.0},
+    )
+    nonzero_compiled = compile_musa(
+        _local_ptr_masked_copy_other_kernel,
+        signature=sig,
+        constexprs={"ROWS": 16, "COLS": 32, "OTHER": -9.0},
+    )
+
+    assert "ttg.async_copy_global_to_local" in zero_compiled.asm["ttgir"], zero_compiled.asm["ttgir"]
+    assert "ttg.async_copy_global_to_local" not in nonzero_compiled.asm["ttgir"], nonzero_compiled.asm["ttgir"]
+    assert "ttg.local_store" in nonzero_compiled.asm["ttgir"], nonzero_compiled.asm["ttgir"]
+
+
+@pytest.mark.skipif(not torch.musa.is_available(), reason="MUSA device required")
+@pytest.mark.parametrize("other", [0.0, -9.0])
+def test_tle_local_ptr_masked_other_runtime(other):
+    rows, cols, valid_rows = 16, 32, 11
+    x_cpu = torch.arange(rows * cols, dtype=torch.float32).reshape(rows, cols) + 1.5
+    x = x_cpu.to("musa")
+    out = torch.full_like(x, float("nan"))
+
+    _local_ptr_masked_copy_other_kernel[(1, )](x, out, valid_rows, ROWS=rows, COLS=cols, OTHER=other)
+    torch.musa.synchronize()
+
+    expected = x_cpu.clone()
+    expected[valid_rows:] = other
+    torch.testing.assert_close(out.cpu(), expected, atol=0, rtol=0)
