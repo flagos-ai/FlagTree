@@ -45,6 +45,7 @@
 #endif // __FLAGTREE_RLC_ENHANCE__
 #include "triton/Analysis/Utility.h"
 #ifdef __TLE__
+#include "tle/dialect/include/Analysis/CompatibleProposalMerge.h"
 #include "tle/dialect/include/IR/Dialect.h"
 #include "tle/dialect/include/Transforms/TransformAttrs.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -58,6 +59,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include <deque>
+
 #ifdef __FLAGTREE_RLC_ENHANCE__
 #include "llvm/ADT/EquivalenceClasses.h"
 #include <optional>
@@ -499,13 +501,21 @@ static int64_t getByteCount(Value result, int64_t minElementCount,
                             int64_t minBitWidth);
 #endif // __FLAGTREE_RLC_ENHANCE__
 
+#ifdef __TLE__
+static bool hasTleExplicitResultEncoding(Operation *op) {
+  return llvm::any_of(op->getResults(), [&](OpResult result) {
+    return getTleExplicitResultEncoding(op, result.getResultNumber());
+  });
+}
+#endif
+
 // Return true if the op is an op with a layout we don't want to change. We will
 // propagate the layout starting from anchor ops.
 bool isLayoutAnchor(Operation *op) {
 #ifdef __TLE__
   if (isa<triton::tle::ExtractTileOp, triton::tle::InsertTileOp>(op))
     return true;
-  if (isTleExplicitConvertLayoutOp(op))
+  if (hasTleExplicitResultEncoding(op))
     return true;
   // TLE WGMMA is lowered to the native WarpGroupDot anchor later in the
   // NVIDIA pipeline. Treat it identically before that lowering so layout
@@ -584,11 +594,9 @@ void LayoutPropagation::initAnchorLayout() {
     if (isLayoutAnchor(op)) {
       for (auto result : op->getResults()) {
 #ifdef __TLE__
-        bool hard = isTleExplicitConvertLayoutOp(op);
         Attribute explicitEncoding =
-            hard ? getTleExplicitResultEncoding(op, result.getResultNumber())
-                 : nullptr;
-        addAnchor(result, explicitEncoding, hard);
+            getTleExplicitResultEncoding(op, result.getResultNumber());
+        addAnchor(result, explicitEncoding, bool(explicitEncoding));
 #else  // __TLE__
         addAnchor(result);
 #endif // __TLE__
@@ -689,6 +697,16 @@ SmallVector<Value> LayoutPropagation::propagateToUsers(Value value,
     }
     if (auto yieldOp = dyn_cast<scf::YieldOp>(user)) {
       auto parent = yieldOp->getParentOp();
+#ifdef __TLE__
+      // A while yield feeds the before arguments, whose signature is
+      // independent of the condition-forwarded values that define the while
+      // results.
+      if (auto whileOp = dyn_cast<scf::WhileOp>(parent)) {
+        setEncoding({whileOp.getBeforeArguments()[use.getOperandNumber()]},
+                    info, changed, user);
+        continue;
+      }
+#endif // __TLE__
       SmallVector<Value> valuesToPropagate;
       if (isa<scf::ForOp, scf::IfOp, scf::WhileOp>(parent))
         valuesToPropagate.push_back(parent->getResult(use.getOperandNumber()));
@@ -2536,6 +2554,10 @@ bool LayoutPropagation::solveSmallComponents() {
                                    bool rejectReachableReductionOrScan = true,
                                    bool restrictWeakStoreProposals = false) {
     bool localChanged = false;
+#ifdef __TLE__
+    proposals = triton::tle::mergeCompatibleProposals(
+        std::move(proposals), proposalsOverlapAndCompatible, mergeProposalInto);
+#else
     bool merged = true;
     while (merged) {
       merged = false;
@@ -2550,6 +2572,7 @@ bool LayoutPropagation::solveSmallComponents() {
         }
       }
     }
+#endif
     for (Proposal &proposal : proposals)
       localChanged |= commitIfProfitable(proposal, /*requireBenefit=*/true,
                                          rejectReachableReductionOrScan,
@@ -2653,6 +2676,14 @@ collectUseTargets(OpOperand &use, Attribute enc,
   }
   if (auto yieldOp = dyn_cast<scf::YieldOp>(user)) {
     auto parent = yieldOp->getParentOp();
+#ifdef __TLE__
+    // Keep the cost model on the same region edge as forward propagation.
+    if (auto whileOp = dyn_cast<scf::WhileOp>(parent)) {
+      targets.push_back(
+          {whileOp.getBeforeArguments()[use.getOperandNumber()], enc});
+      return;
+    }
+#endif // __TLE__
     if (isa<scf::ForOp, scf::IfOp, scf::WhileOp>(parent))
       targets.push_back({parent->getResult(use.getOperandNumber()), enc});
     if (auto forOp = dyn_cast<scf::ForOp>(parent))
@@ -3124,6 +3155,17 @@ void LayoutPropagation::resolveConflicts() {
 #endif // __FLAGTREE_RLC_ENHANCE__
   for (auto &it : layouts) {
     LayoutInfo &info = it.second;
+#ifdef __TLE__
+    // A directly requested layout is stronger than layouts propagated from
+    // other values, including another explicit layout across a conversion.
+    if (Attribute explicitEncoding = getTleExplicitValueEncoding(it.first)) {
+      info.encodings.clear();
+      info.encodings.insert(explicitEncoding);
+      info.hardEncodings.clear();
+      info.hardEncodings.insert(explicitEncoding);
+      continue;
+    }
+#endif
     if (info.encodings.size() <= 1)
       continue;
 #ifdef __TLE__
@@ -3752,6 +3794,10 @@ bool canBeRemat(Operation *op) {
   // flagtree: backport from Triton main: triton/pull/11001, triton/pull/12268
   if (hasEffect<MemoryEffects::Write>(op))
     return false;
+#ifdef __TLE__
+  if (hasTleExplicitResultEncoding(op))
+    return false;
+#endif
   if (isa<LoadOp, StoreOp>(op))
     return !isExpensiveLoadOrStore(op);
   if (isa<AtomicRMWOp, AtomicCASOp, DotOp>(op))
@@ -3780,6 +3826,8 @@ static bool isDuplicableLoadInEncoding(Operation *op, Attribute encoding,
   if (loadOp.getIsVolatile())
     return false;
 #ifdef __TLE__
+  if (hasTleExplicitResultEncoding(op) || getTleExplicitMemoryEncoding(op))
+    return false;
   // A load from a TLE cluster remote pointer lowers to a vectorized
   // shared::cluster load; duplicating or retagging it corrupts that access, so
   // it is never duplicable (see valueOnTleRemotePointerPath).
@@ -4243,9 +4291,20 @@ static int64_t getByteCount(Value result, int64_t minElementCount = 0,
 
 void LayoutRematerialization::backwardRematerialization(
     ConvertLayoutOp convertOp) {
+#ifdef __TLE__
+  if (isTleExplicitConvertLayoutOp(convertOp))
+    return;
+#endif
   // DotOperand is hoisted by hoistDotOperand
   RankedTensorType targetType = convertOp.getType();
+#ifdef __TLE__
+  // Address/mask DAGs use generic rematerialization, not matrix-data hoisting.
+  if (isa<DotOperandEncodingAttr>(targetType.getEncoding()) &&
+      !isa<triton::PointerType>(targetType.getElementType()) &&
+      !targetType.getElementType().isInteger(1))
+#else
   if (isa<DotOperandEncodingAttr>(targetType.getEncoding()))
+#endif
     return;
   Value oldV = convertOp.getSrc();
   LDBG("check backward remat with source " << oldV << " encoding "
@@ -4615,6 +4674,10 @@ void LayoutRematerialization::hoistConvertDotOperand() {
 
 void LayoutRematerialization::hoistConvertDotOperand(
     ConvertLayoutOp convertOp) {
+#ifdef __TLE__
+  if (isTleExplicitConvertLayoutOp(convertOp))
+    return;
+#endif
   auto targetType = convertOp.getType();
   // The pass is targeted to MMA dot operands
 
@@ -4663,6 +4726,10 @@ void LayoutRematerialization::hoistConvertDotOperand(
   // We hoist over any operation that can be done without data movement between
   // threads We do views and elementwise pure ops for now
   auto noDataMovement = [](Operation *op) {
+#ifdef __TLE__
+    if (hasTleExplicitResultEncoding(op))
+      return false;
+#endif
 #ifdef __FLAGTREE_CONCAT_DOT_OPERAND__
     // ConcatDotOperandOp is defined on logical indices, i.e. which fragment
     // element each result element is, so it commutes with a layout convert.
@@ -4742,6 +4809,10 @@ void LayoutRematerialization::hoistConvertDotOperand(
 // of the convert.
 void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
     ConvertLayoutOp convertOp) {
+#ifdef __TLE__
+  if (isTleExplicitConvertLayoutOp(convertOp))
+    return;
+#endif
   // DotOperand is hoisted by hoistDotOperand
   RankedTensorType targetType = convertOp.getType();
   if (isa<DotOperandEncodingAttr>(targetType.getEncoding()))
@@ -4840,6 +4911,10 @@ void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
 
 void LayoutRematerialization::hoistConvertIntoConditionals(
     ConvertLayoutOp convertOp) {
+#ifdef __TLE__
+  if (isTleExplicitConvertLayoutOp(convertOp))
+    return;
+#endif
   // Take the backward slice of tensor dependencies rooted at the conversion,
   // stopping at conditionals. This subslice is used to initialize the analysis.
   SetVector<Value> slice;
@@ -5238,7 +5313,7 @@ public:
       // slices may additionally duplicate small access-preserving vector
       // loads (a per-row vector consumed in two layouts).
       changed = backwardRematerialization(m, storeLayoutRemat);
-#else
+#else  // __FLAGTREE_RLC_ENHANCE__
       // producer operation to avoid having to convert.
       changed = backwardRematerialization(m);
 #endif // __FLAGTREE_RLC_ENHANCE__

@@ -1,6 +1,49 @@
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}")
 
+# Slim path: compile only triton_tle_commonir.cc and link flir CommonIRIR.
+# Skip the full TLE dialect stack, which mthreads already adds under the same
+# binary directories. CommonIR defaults to ON, so an unset FLAGTREE_COMMON_IR
+# must take this path. Key off FLAGTREE_COMMON_IR_ENABLED, not a non-empty
+# environment variable; only an explicit 0/OFF opts out.
+if((("$ENV{FLAGTREE_BACKEND}" STREQUAL "metax") OR ("$ENV{FLAGTREE_BACKEND}" STREQUAL "mthreads")) AND FLAGTREE_COMMON_IR_ENABLED AND TRITON_BUILD_PYTHON_MODULE)
+  message(STATUS "[tle] ${FLAGTREE_BACKEND} CommonIR: building CommonIR-only tle binding")
+  set(_slim_common_ir_libs "")
+  if(TARGET CommonIRIR)
+    list(APPEND _slim_common_ir_libs CommonIRIR)
+  endif()
+  # Build the shared CommonIRToTTGIR pass with Arith, CommonIRIR, TritonIR, and TritonGPUIR.
+  include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
+  include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)
+  if(TARGET CommonIRIR)
+    add_subdirectory(include/CommonIRToTTGIR)
+    add_subdirectory(lib/CommonIRToTTGIR)
+  endif()
+  if(TARGET TleCommonIRToTTGIR)
+    list(APPEND _slim_common_ir_libs TleCommonIRToTTGIR)
+  endif()
+  add_triton_plugin(TritonTLE
+    ${CMAKE_CURRENT_SOURCE_DIR}/triton_tle_commonir.cc
+    LINK_LIBS TritonIR ${_slim_common_ir_libs})
+  target_link_libraries(TritonTLE PRIVATE Python3::Module pybind11::headers)
+  if(TARGET CommonIRTableGen)
+    add_dependencies(TritonTLE CommonIRTableGen CommonIRAttrDefsIncGen CommonIRTypesIncGen)
+  endif()
+  if(TARGET TleCommonIRToTTGIRPassIncGen)
+    add_dependencies(TritonTLE TleCommonIRToTTGIRPassIncGen)
+  endif()
+  # CLI tools still reference these three legacy TLE libraries through TRITON_LIBS.
+  # Provide empty stubs for linking because the CLI tools are built without __TLE__.
+  set(_tle_stub "${CMAKE_CURRENT_BINARY_DIR}/tle_stub.cpp")
+  file(WRITE "${_tle_stub}" "")
+  foreach(_stub TritonTLEAnalysis TleToLLVM TritonTLETransforms)
+    if(NOT TARGET ${_stub})
+      add_library(${_stub} STATIC "${_tle_stub}")
+    endif()
+  endforeach()
+  return()
+endif()
+
 
 # flagtree tle
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/dialect/include)
@@ -30,8 +73,15 @@ add_subdirectory(lib/Dialect/IR)
 add_subdirectory(lib/Conversion/DsaToCore)
 add_subdirectory(python)
 
-# Suppress C++20 lambda-capture extension warning when building against newer LLVM.
-add_compile_options(-Wno-c++20-extensions)
+# Suppress C++20 lambda-capture extension warning when building against newer
+# LLVM.  GCC only gained this spelling in 11 and older releases do not know the
+# name at all.  An unknown -Wno-* option is diagnosed only when the same
+# translation unit emits another diagnostic, and under -Werror that turns into
+# a hard error on top of the real one, so only hand it to compilers that know
+# the name.
+if(NOT (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 11))
+  add_compile_options(-Wno-c++20-extensions)
+endif()
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/flagcx/adaptor/include)
   include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/flagcx/adaptor/include)
 endif()
@@ -48,6 +98,11 @@ if(TRITON_BUILD_PYTHON_MODULE)
     endif()
   endif()
 
+  if(FLAGTREE_COMMON_IR_ENABLED AND TARGET CommonIRIR)
+    add_subdirectory(include/CommonIRToTTGIR)
+    add_subdirectory(lib/CommonIRToTTGIR)
+  endif()
+
   add_triton_plugin(TritonTLE
     ${CMAKE_CURRENT_SOURCE_DIR}/triton_tle.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/triton_tle_raw.cc
@@ -60,6 +115,9 @@ if(TRITON_BUILD_PYTHON_MODULE)
     )
 
   target_link_libraries(TritonTLE PRIVATE Python3::Module pybind11::headers MLIRTargetLLVMIRImport)
+  if(FLAGTREE_COMMON_IR_ENABLED AND TARGET TleCommonIRToTTGIR)
+    target_link_libraries(TritonTLE PRIVATE TleCommonIRToTTGIR)
+  endif()
   add_dependencies(TritonTLE
     TleTableGen
     TritonTLETransformsIncGen
@@ -78,6 +136,8 @@ if(TRITON_BUILD_PYTHON_MODULE)
   endif()
 endif()
 
+add_subdirectory(test)
+
 if(TRITON_BUILD_UT)
-  add_subdirectory(test)
+  add_subdirectory(unittest)
 endif()
