@@ -118,6 +118,10 @@ def pipe(
     through ``tle.remote`` pointers. Cluster sharing is not declared by the
     caller: the backend promotes every local allocation to the DSM-shared form
     once the module contains a ``tle.remote_pointers`` and a scope="cluster" pipe.
+
+    scope="cluster" is currently supported only by the Enflame (GCU400/410)
+    backend. Every other backend rejects it here instead of lowering a pipe that
+    has no cross-CTA commit/wait/release handoff.
     """
     # Ascend keeps the 3.5 workspace-backed pipe implementation. Dispatch before
     # the GPU field validation below, which only accepts gpu.buffered_tensor.
@@ -139,6 +143,16 @@ def pipe(
         raise ValueError(f"tle.pipe capacity must be positive, got {capacity}")
     if scope not in ("cta", "cluster") :
         raise ValueError(f"tle.pipe scope must be 'cluster' or 'cta', got {scope!r}")
+    if scope == "cluster":
+        # Only the Enflame backend implements the cross-CTA commit/wait/release
+        # handoff a cluster pipe needs. Other backends would lower it to a
+        # CTA-local channel a peer CTA can never observe, so reject up front.
+        from triton import _flagtree_backend
+        backend = getattr(_flagtree_backend, "FLAGTREE_BACKEND", "")
+        if backend != "enflame":
+            raise ValueError(
+                "tle.pipe scope='cluster' is only supported on the Enflame (GCU400/410) backend; "
+                f"current FLAGTREE_BACKEND is {backend!r}")
     if name is not None and not isinstance(name, str):
         raise ValueError(f"tle.pipe name must be a string or None, got {type(name).__name__}")
     if not isinstance(one_shot, bool):
