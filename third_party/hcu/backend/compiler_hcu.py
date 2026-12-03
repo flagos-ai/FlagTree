@@ -82,6 +82,11 @@ class HIPOptions:
     backend_name: str = 'hip'
     instrumentation_mode: str = ""
     optimize_epilogue: bool = True
+    # See the option's description in Passes.td.
+    fold_load_to_dot_operand: bool = False
+    # Use the gfx938 scheduling model. Helps a peeled single-block attention
+    # body, but loses 27-36% on other launch shapes, so it stays per-kernel.
+    gfx938_sched_model_v2: bool = False
     # 0: mfma
     # 1: mmac legacy
     # 2: mmac interleave
@@ -408,6 +413,8 @@ class HIPBackend(BaseBackend):
             # Note: when register spill after ds_read_matrix, result is wrong for compiler backend. disable current.
             "-mllvm=-hcu-pre-emit-load-store-opt=false",
             "-mllvm=-vgpr-greedy-alloc-mode=local-wave" if options.wdra_enabled else "",
+            "-mllvm=-hcu-use-gfx938-sched-model-v2" if
+            (options.gfx938_sched_model_v2 and options.arch == "gfx938") else "",
             *options_args,
             "-O3",
         ]
@@ -470,7 +477,7 @@ class HIPBackend(BaseBackend):
         passes.ttgpuir.add_remove_layout_conversions(pm)
         if options.optimize_epilogue:
             hcu.passes.ttgpuir.add_optimize_epilogue(pm)
-        hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
+        hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch, options.fold_load_to_dot_operand)
 
         hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)

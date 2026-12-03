@@ -229,7 +229,7 @@ class HIPBackend(BaseBackend):
         hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack)
         passes.ttgpuir.add_remove_layout_conversions(pm)
         hcu.passes.ttgpuir.add_optimize_epilogue(pm)
-        hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
+        hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch, False)
         hcu.passes.ttgpuir.add_hoist_layout_conversions(pm)
 
         passes.ttgpuir.add_fuse_nested_loops(pm)
