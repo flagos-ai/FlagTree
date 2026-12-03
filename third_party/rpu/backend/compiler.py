@@ -39,7 +39,9 @@ class RPUOptions:
     cluster_dims: tuple = (1, 1, 1)
     debug: bool = False
     llvm_root: str = "/opt/rpu/llvm"
-    rpu_asm_path: str = "/opt/rpu/llvm/bin/rpuasm"
+    compiler_path: str = ""
+    compiler_identity: str = ""
+    rpu_board: bool = False
     allow_fp8e4nv: bool = False
     allow_fp8e4b15: bool = False
     default_dot_input_precision: str = "ieee"
@@ -47,6 +49,10 @@ class RPUOptions:
     max_num_imprecise_acc_default: int = 0
     sanitize_overflow: bool = True
     arch: str = "rpu-v1"
+    pl_contract: tuple = ()
+    block_split: int = 1
+    launch_grid: tuple = ()
+    launch_cores: int = 0
 
     def hash(self):
         key = "_".join(f"{name}-{value}" for name, value in sorted(self.__dict__.items()))
@@ -90,6 +96,12 @@ LEGACY_DIRECT_FALLBACK_REASONS = (
     "unsupported_executable_shape",
 )
 
+# FlashAttention has a checked plan/emitter path but is not yet represented by
+# the executable dialect.  Permit only this explicitly supported pattern to
+# use the existing direct-plan stage; all other unsupported executable kinds
+# remain hard failures.
+DIRECT_PLAN_FALLBACK_PATTERNS = ("flashattention", )
+
 
 class RPUBackend(BaseBackend):
     _module_contexts = {}
@@ -101,33 +113,52 @@ class RPUBackend(BaseBackend):
 
     def __init__(self, target: GPUTarget) -> None:
         super().__init__(target)
-        self.binary_ext = "rpubin"
+        self.binary_ext = "rpuelf"
 
     def hash(self) -> str:
-        key = f"rpu-{self.target.arch}-{self.target.warp_size}"
+        # Invocation-policy changes must not reuse binaries from old flags.
+        policy = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+        key = f"rpu-{self.target.arch}-{self.target.warp_size}-{policy}"
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
     def parse_options(self, options: dict) -> RPUOptions:
         accepted = {name: options[name] for name in RPUOptions.__dataclass_fields__ if name in options}
-        accepted.setdefault("llvm_root", os.getenv("RPU_LLVM_ROOT", RPUOptions.llvm_root))
-        if "rpu_asm_path" not in accepted:
-            # The assembler ships inside the LLVM toolchain as
-            # <llvm_root>/bin/rpuasm; RPU_ASM_PATH overrides it only when the
-            # assembler lives outside the toolchain.
-            accepted["rpu_asm_path"] = os.getenv("RPU_ASM_PATH") or str(Path(accepted["llvm_root"]) / "bin" / "rpuasm")
+        if "pl_contract" in accepted:
+            fields = accepted["pl_contract"]
+            if (not isinstance(fields, tuple) or len(fields) != 8
+                    or any(type(v) is not int or not -(2**31) <= v < 2**31 for v in fields)):
+                raise ValueError("pl_contract requires eight i32 fields")
+        split = accepted.get("block_split", 1)
+        if type(split) is not int or not 1 <= split <= 32768:
+            raise ValueError("block_split must be an integer in 1..32768")
+        grid = accepted.get("launch_grid", ())
+        if type(grid) is not tuple or (grid and
+                                       (len(grid) != 3 or any(type(v) is not int or not 1 <= v <= 65535
+                                                              for v in grid))):
+            raise ValueError("launch_grid requires three integers in 1..65535")
+        if split > 1 and grid and grid != (split, 1, 1):
+            raise ValueError("launch_grid must match block_split")
+        cores = accepted.get("launch_cores", 0)
+        if type(cores) is not int or not 0 <= cores <= 8:
+            raise ValueError("launch_cores must be an integer in 0..8")
+        if os.getenv("RPU_EMIT_BLOCK_SPLIT") is not None:
+            raise ValueError("RPU_EMIT_BLOCK_SPLIT was replaced by the cached block_split compile option")
+        accepted.setdefault("llvm_root", os.getenv("HXCC_ROOT") or os.getenv("RPU_LLVM_ROOT") or RPUOptions.llvm_root)
+        compiler = Path(os.getenv("RPU_HXCC") or str(Path(accepted["llvm_root"]) / "bin" / "hxcc")).resolve()
+        if not compiler.is_file():
+            raise RuntimeError(f"RPU compiler not found: {compiler}; set HXCC_ROOT to the Hxcc installation")
+        accepted["compiler_path"] = str(compiler)
+        accepted["compiler_identity"] = self._compiler_identity(compiler)
         return RPUOptions(**accepted)
 
     def add_stages(self, stages: dict, options: RPUOptions, language) -> None:
         if language != Language.TRITON:
             raise NotImplementedError(f"RPU backend does not yet support language={language}")
-        stages["ttir"] = lambda src, metadata: self.make_ttir(src, metadata)
+        stages["ttir"] = lambda src, metadata: self.make_ttir(src, metadata, options)
         stages["rpuplan"] = lambda src, metadata: self.make_post_ttir(src, metadata)
         stages["rpuexec"] = lambda src, metadata: self.make_rpuexec(src, metadata)
         stages["rpurc"] = lambda src, metadata: self.make_rpurc(src, metadata)
-        stages["rpuinstr"] = lambda src, metadata: self.make_rpuinstr(src, metadata, options)
-        if os.getenv("RPU_OUTPUT_ELF") == "1":
-            stages["rpuelf"] = lambda src, metadata: self.make_rpuelf(src, metadata)
-        stages["rpubin"] = lambda src, metadata: self.make_rpubin(src, metadata)
+        stages["rpuelf"] = lambda src, metadata: self.make_rpuelf(src, metadata, options)
 
     def load_dialects(self, context):
         if rpu is not None and hasattr(rpu, "load_dialects"):
@@ -261,14 +292,18 @@ class RPUBackend(BaseBackend):
         RPUBackend._write_debug_manifest(metadata)
 
     @staticmethod
-    def _repro_clang_invocation(cmd):
-        argv = list(cmd)
-        if len(argv) >= 2 and argv[-2] == "-c":
-            argv[-1] = "rpurc.rc"
-        return {"cwd": ".", "argv": argv}
-
-    @staticmethod
-    def make_ttir(src, metadata):
+    def make_ttir(src, metadata, options=None):
+        split = options.block_split if options else 1
+        metadata["rpu_launch_grid"] = (options.launch_grid if options and options.launch_grid else (split, 1, 1))
+        metadata["rpu_launch_cores"] = options.launch_cores if options else 0
+        metadata["_rpu_requested_launch_grid"] = options.launch_grid if options else ()
+        metadata["rpu_block_split"] = split
+        if split > 1:
+            src.set_attr("rpu.block_split", ir.builder(src.context).get_int32_attr(split))
+        if options and options.pl_contract:
+            builder = ir.builder(src.context)
+            for name, value in zip(("m", "n", "k", "cores", "tm", "tn", "row", "bias"), options.pl_contract):
+                src.set_attr("rpu.pl_" + name, builder.get_int32_attr(value))
         RPUBackend._record_pipeline_event(metadata, "ttir_cleanup", "start")
         metadata["shared"] = 0
         try:
@@ -377,6 +412,16 @@ class RPUBackend(BaseBackend):
             raise RuntimeError("RPU MLIR plan recognizer requires triton._C.libtriton.ir") from _ir_import_error
         if rpu is None:
             raise RuntimeError("RPU MLIR plan recognizer requires triton._C.libtriton.rpu") from _rpu_import_error
+        if metadata.get("rpu_block_split", 1) > 1:
+            # The recognizer proves this is add. Do not treat an arbitrary
+            # generic elementwise executable as an admissible split kernel.
+            return RPUBackend._make_rpuplan_stage_from_mlir_module_via_recognizer(mod, metadata)
+        # FA has a typed Plan emitter. The tag selects its pipeline; the C++
+        # recognizer still proves the graph. Avoid an unrelated executable
+        # probe printing an error and reproducer for successful FA compiles.
+        if ((hasattr(rpu, "_has_flash_attention_contract") and rpu._has_flash_attention_contract(mod))
+                or (hasattr(rpu, "_has_parallel_linear_contract") and rpu._has_parallel_linear_contract(mod))):
+            return RPUBackend._make_rpuplan_stage_from_mlir_module_via_recognizer(mod, metadata)
         stage = RPUBackend._try_make_direct_executable_stage_from_ttir(mod, metadata)
         if stage is not None:
             return stage
@@ -453,6 +498,7 @@ class RPUBackend(BaseBackend):
             raise RuntimeError(
                 "RPU direct executable stage summary failed while creating executable-first stage value") from error
 
+        RPUBackend._bind_launch_contract(exec_summary, metadata)
         metadata["name"] = exec_summary["kernel_name"]
         metadata["shared"] = 0
         metadata["rpu_pattern"] = exec_summary["pattern"]
@@ -521,6 +567,7 @@ class RPUBackend(BaseBackend):
             )
             RPUBackend._write_debug_failure_manifest(metadata)
             raise
+        RPUBackend._bind_launch_contract(summary, metadata)
         metadata["name"] = summary["kernel_name"]
         metadata["shared"] = 0
         metadata["rpu_pattern"] = summary["pattern"]
@@ -555,15 +602,33 @@ class RPUBackend(BaseBackend):
             return None
 
     @staticmethod
+    def _bind_launch_contract(summary, metadata):
+        # The verified IR, rather than JSON text or caller flags, owns launch
+        # geometry. Independent SPM kernels have no required physical core
+        # count; profile kernels do.
+        expected = tuple(summary.get("launch_grid", (metadata.get("rpu_block_split", 1), 1, 1)))
+        requested = metadata.pop("_rpu_requested_launch_grid", ())
+        if requested and tuple(requested) != expected:
+            raise ValueError(f"launch_grid {requested} disagrees with verified lowering {expected}")
+        cores = summary.get("launch_cores", 0)
+        requested_cores = metadata.get("rpu_launch_cores", 0)
+        if cores and requested_cores and requested_cores != cores:
+            raise ValueError(f"launch_cores {requested_cores} disagrees with verified lowering {cores}")
+        metadata["rpu_launch_grid"] = expected
+        metadata["rpu_launch_cores"] = cores or requested_cores
+        metadata["rpu_launch_abi"] = summary.get("launch_abi", "spm")
+
+    @staticmethod
     def _get_rpuplan_kernel_summary(mod):
         try:
             summary = rpu._get_rpuplan_kernel_summary(mod)
         except Exception as error:
             raise RuntimeError("RPU MLIR plan recognizer failed to produce a valid rpu_plan.kernel") from error
-        return {
-            "kernel_name": summary["kernel_name"],
-            "pattern": summary["pattern"],
-        }
+        result = {"kernel_name": summary["kernel_name"], "pattern": summary["pattern"]}
+        for key in ("launch_grid", "launch_cores", "launch_abi"):
+            if key in summary:
+                result[key] = summary[key]
+        return result
 
     @staticmethod
     def _get_rpuexec_kernel_summary(mod):
@@ -706,7 +771,9 @@ class RPUBackend(BaseBackend):
             RPUBackend._record_rpuexec_mlir_artifact(exec_module, metadata)
             return exec_bundle
 
-        if reason not in LEGACY_DIRECT_FALLBACK_REASONS:
+        allow_checked_direct_pattern = (reason == "unsupported_executable_pattern"
+                                        and summary["pattern"] in DIRECT_PLAN_FALLBACK_PATTERNS)
+        if reason not in LEGACY_DIRECT_FALLBACK_REASONS and not allow_checked_direct_pattern:
             error = ("RPU executable stage does not allow direct fallback for reason "
                      f"{reason} and pattern {summary['pattern']}")
             RPUBackend._record_pipeline_event(
@@ -877,230 +944,86 @@ class RPUBackend(BaseBackend):
         return source
 
     @staticmethod
-    def _resolve_clang(options: RPUOptions) -> Path:
-        explicit = os.getenv("RPU_CLANG")
-        if explicit:
-            path = Path(explicit)
-            if not path.exists():
-                raise RuntimeError(f"RPU clang from RPU_CLANG not found: {path}")
-            return path
-        root = Path(options.llvm_root)
-        # Hxcc release package layout: ${root}/bin/clang
-        # Legacy x86 source-tree layout: ${root}/build/bin/clang
-        for candidate in (root / "bin" / "clang", root / "build" / "bin" / "clang"):
-            if candidate.exists():
-                return candidate
-        raise RuntimeError(f"RPU clang not found under {root}; tried bin/clang and build/bin/clang")
+    def _compiler_identity(compiler):
+        # Hxcc resolves bundled headers/tools from its installation. Cache keys
+        # bind those contents as well as the executable, not only a version label.
+        root = compiler.parent.parent
+        if not any((root / "lib").rglob("rpu_tile.h")):
+            raise RuntimeError(f"Hxcc bundled rpu_tile.h not found under {root / 'lib'}")
+        files = [compiler] + sorted(path for path in (root / "lib").rglob("*") if path.is_file())
+        identity = hashlib.sha256()
+        for path in files:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            identity.update(str(path.relative_to(root)).encode() + b"\0" + digest.encode())
+        return identity.hexdigest()
 
     @staticmethod
-    def _clang_command(options: RPUOptions, emit_elf: bool = False):
-        clang = RPUBackend._resolve_clang(options)
+    def _compiler_command(options):
+        if type(options.rpu_board) is not bool:
+            raise ValueError("rpu_board must be a boolean")
         return [
-            str(clang),
-            "-O2",
-            "-std=c++17",
-            "-fno-exceptions",
-            "--rpu-elf=1" if emit_elf else "--rpu-elf=0",
-            "--target=rpu-rhino-rpuhsa",
-            "--rpu-device-only",
-            f"--rpuas-path={options.rpu_asm_path}",
-            "-mllvm",
-            "-disable-lsr",
-            "-mllvm",
-            "-enable-int2short=true",
-            "-mllvm",
-            "-dse-memoryssa-scanlimit=5000",
-            "-mllvm",
-            "-structurizecfg-reorder-region",
-            "-mllvm",
-            "-machine-sink-split=0",
-            "-mllvm",
-            "-hoist-cheap-insts=true",
-            "-mllvm",
-            "-rpu-convert-loopstep-to-repeat",
-            "-mllvm",
-            "-simplifycfg-max-small-block-size=0",
+            options.compiler_path, *(["-DRPU_BOARD=1"] if options.rpu_board else []), "-O2", "-std=c++17",
+            "-fno-exceptions"
         ]
 
     @staticmethod
-    def _rpuinstr_text_from_rpubin(bin_bytes: bytes) -> str:
-        """Derive the rpuinstr listing from the .rpubin payload.
-
-        The rpuinstr text artifact is just the .rpubin payload re-printed as a
-        hex listing, one instruction word per line. Deriving it here keeps
-        make_rpuinstr independent
-        of whether the assembler also wrote a separate ``{kernel}.o`` text file:
-        the standalone ``rpuasm.bin`` emits only the ``-*.bin`` payload, whereas
-        the legacy ``rpuasm`` additionally wrote a ``.o`` whose contents are
-        byte-for-byte this derivation.
-        """
-        if len(bin_bytes) % 8 != 0:
-            raise RuntimeError(f"rpubin length {len(bin_bytes)} is not a multiple of 8; "
-                               "cannot derive rpuinstr listing")
-        return "".join(bin_bytes[offset:offset + 8][::-1].hex() + "\n" for offset in range(0, len(bin_bytes), 8))
-
-    @staticmethod
-    def make_rpuinstr(src, metadata, options: RPUOptions):
+    def make_rpuelf(src, metadata, options: RPUOptions):
+        """Compile generated RPU-C using the official REF-only Hxcc interface."""
         kernel_name = metadata.get("name", "rpu_kernel")
         RPUBackend._record_debug_text_artifact(metadata, "rpurc", "rpurc.rc", str(src))
-        RPUBackend._record_pipeline_event(
-            metadata,
-            "rpuinstr_compile",
-            "start",
-            {"kernel_name": kernel_name},
-        )
+        RPUBackend._record_pipeline_event(metadata, "rpuelf_compile", "start", {"kernel_name": kernel_name})
+        metadata["rpu_compiler_identity"] = options.compiler_identity
         with tempfile.TemporaryDirectory(prefix="triton_rpu_") as temp_dir:
-            temp_path = Path(temp_dir)
-            src_path = temp_path / f"{kernel_name}.rc"
-            src_path.write_text(str(src))
-            env = os.environ.copy()
-            env["TMPDIR"] = temp_dir
+            directory = Path(temp_dir)
+            source = directory / f"{kernel_name}.rc"
+            output = directory / "rpuelf.ref"
+            source.write_text(str(src))
+            RPUBackend._record_debug_text_artifact(metadata, "compiler_source", source.name, str(src))
+            command = RPUBackend._compiler_command(options) + ["-c", str(source), "-o", str(output)]
+            metadata["rpu_compiler_command"] = command
+            repro = RPUBackend._compiler_command(options) + ["-c", source.name, "-o", "rpuelf.ref"]
+            RPUBackend._record_debug_text_artifact(metadata, "compiler_command", "compiler_command.json",
+                                                   json.dumps({"cwd": ".", "argv": repro}, indent=2) + "\n")
+            env = dict(os.environ, TMPDIR=temp_dir)
             try:
-                cmd = RPUBackend._clang_command(options) + ["-c", str(src_path)]
-            except Exception as error:
-                RPUBackend._record_pipeline_event(
-                    metadata,
-                    "rpuinstr_compile",
-                    "fail",
-                    {"kernel_name": kernel_name, "error": str(error)},
-                )
+                result = subprocess.run(command, cwd=temp_dir, env=env, text=True, capture_output=True)
+            except OSError as error:
+                RPUBackend._record_pipeline_event(metadata, "rpuelf_compile", "fail", {"error": str(error)})
                 RPUBackend._write_debug_failure_manifest(metadata)
-                raise
-            metadata["rpu_clang_command"] = cmd
-            RPUBackend._record_debug_text_artifact(
-                metadata,
-                "clang_command",
-                "clang_command.json",
-                json.dumps(RPUBackend._repro_clang_invocation(cmd), indent=2, sort_keys=True) + "\n",
-            )
-            result = subprocess.run(cmd, cwd=temp_dir, env=env, text=True, capture_output=True)
-            metadata["rpu_clang_output"] = {
-                "stdout": result.stdout.rstrip(),
-                "stderr": result.stderr.rstrip(),
-            }
-            RPUBackend._record_debug_text_artifact(
-                metadata,
-                "clang_stdout",
-                "clang_stdout.txt",
-                result.stdout,
-            )
-            RPUBackend._record_debug_text_artifact(
-                metadata,
-                "clang_stderr",
-                "clang_stderr.txt",
-                result.stderr,
-            )
-            if result.returncode != 0:
+                raise RuntimeError(f"Cannot execute RPU Hxcc: {command[0]}") from error
+            metadata["rpu_compiler_output"] = {"stdout": result.stdout, "stderr": result.stderr}
+            for name, value in (("compiler_stdout", result.stdout), ("compiler_stderr", result.stderr)):
+                RPUBackend._record_debug_text_artifact(metadata, name, name + ".txt", value)
+            fatal_lines = [
+                line for text in (result.stdout, result.stderr) for line in text.splitlines()
+                if line.lstrip().startswith(("Error Str!!!!:", "Error Ins!!!!:"))
+            ]
+            if fatal_lines:
+                metadata["rpu_assembler_errors"] = fatal_lines
+            if result.returncode or fatal_lines or not output.is_file():
                 RPUBackend._record_pipeline_event(
-                    metadata,
-                    "rpuinstr_compile",
-                    "fail",
-                    {
-                        "kernel_name": kernel_name,
-                        "returncode": result.returncode,
-                        "stdout": result.stdout.rstrip(),
-                        "stderr": result.stderr.rstrip(),
-                    },
-                )
-                RPUBackend._write_debug_manifest(metadata)
-                raise RuntimeError("RPU clang failed\n"
-                                   f"command: {' '.join(cmd)}\n"
-                                   f"stdout:\n{result.stdout.rstrip()}\n"
-                                   f"stderr:\n{result.stderr.rstrip()}")
-
-            bin_paths = sorted(temp_path.glob(f"{kernel_name}-*.bin"), key=lambda path: path.stat().st_mtime)
-            if not bin_paths:
-                RPUBackend._record_pipeline_event(
-                    metadata,
-                    "rpuinstr_compile",
-                    "fail",
-                    {"kernel_name": kernel_name, "error": "missing compiler outputs"},
-                )
-                RPUBackend._write_debug_manifest(metadata)
-                raise RuntimeError(f"RPU clang did not emit expected outputs for {kernel_name}")
-            bin_bytes = bin_paths[-1].read_bytes()
-            # Derive the rpuinstr listing from the .rpubin instead of reading a
-            # separate {kernel}.o: the standalone rpuasm.bin emits only the
-            # -*.bin payload (no .o). The derivation is byte-identical to the
-            # legacy .o (verified for add/mul).
-            instr_bytes = RPUBackend._rpuinstr_text_from_rpubin(bin_bytes).encode()
-            metadata["rpu_artifacts"] = {
-                "rpubin": {
-                    "bytes": len(bin_bytes),
-                    "sha256": hashlib.sha256(bin_bytes).hexdigest(),
-                },
-                "rpuinstr": {
-                    "bytes": len(instr_bytes),
-                    "sha256": hashlib.sha256(instr_bytes).hexdigest(),
-                },
-            }
-            metadata["_rpubin_hex"] = bin_bytes.hex()
-            RPUBackend._record_debug_text_artifact(
-                metadata,
-                "rpuinstr",
-                "rpuinstr.txt",
-                instr_bytes.decode(),
-            )
-            RPUBackend._record_debug_bytes_artifact(
-                metadata,
-                "rpubin",
-                "rpubin.bin",
-                bin_bytes,
-            )
-            if os.getenv("RPU_OUTPUT_ELF") == "1":
-                RPUBackend._emit_rpuelf(kernel_name, src_path, temp_path, temp_dir, env, metadata, options)
-            RPUBackend._record_pipeline_event(
-                metadata,
-                "rpuinstr_compile",
-                "end",
-                {"kernel_name": kernel_name, "artifacts": metadata["rpu_artifacts"]},
-            )
+                    metadata, "rpuelf_compile", "fail",
+                    {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr})
+                RPUBackend._write_debug_failure_manifest(metadata)
+                raise RuntimeError("RPU Hxcc failed or did not emit REF\n"
+                                   f"command: {' '.join(command)}\n"
+                                   f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}")
+            binary = output.read_bytes()
+            if len(binary) < 64 or binary[:4] != b"\x7fELF":
+                RPUBackend._record_pipeline_event(metadata, "rpuelf_compile", "fail",
+                                                  {"error": "invalid REF ELF image"})
+                RPUBackend._write_debug_failure_manifest(metadata)
+                raise RuntimeError("RPU Hxcc returned an invalid REF ELF image")
+            metadata["rpu_artifacts"] = {"rpuelf": {"bytes": len(binary), "sha256": hashlib.sha256(binary).hexdigest()}}
+            checksum = 14695981039346656037
+            for byte in binary:
+                checksum = ((checksum ^ byte) * 1099511628211) & ((1 << 64) - 1)
+            metadata["rpu_launch_elf_fnv1a64"] = f"{checksum:016x}"
+            RPUBackend._record_debug_bytes_artifact(metadata, "rpuelf", "rpuelf.ref", binary)
+            RPUBackend._record_pipeline_event(metadata, "rpuelf_compile", "end",
+                                              {"artifacts": metadata["rpu_artifacts"]})
             RPUBackend._write_debug_manifest(metadata)
-            return instr_bytes.decode()
-
-    @staticmethod
-    def _emit_rpuelf(kernel_name, src_path, temp_path, temp_dir, env, metadata, options: RPUOptions):
-        """Second clang invocation with --rpu-elf=1 to emit the device ELF.
-
-        Runs only when RPU_OUTPUT_ELF=1. The first invocation emits the legacy
-        .o text / -*.bin payload that make_rpubin still consumes; the ELF here
-        is the launch_kernel-ready artifact and is recorded alongside, not in
-        place of, the existing rpubin.
-        """
-        cmd = RPUBackend._clang_command(options, emit_elf=True) + ["-c", str(src_path)]
-        result = subprocess.run(cmd, cwd=temp_dir, env=env, text=True, capture_output=True)
-        if result.returncode != 0:
-            raise RuntimeError("RPU clang ELF emission failed\n"
-                               f"command: {' '.join(cmd)}\n"
-                               f"stdout:\n{result.stdout.rstrip()}\n"
-                               f"stderr:\n{result.stderr.rstrip()}")
-        elf_path = temp_path / f"{kernel_name}.ref"
-        if not elf_path.exists():
-            raise RuntimeError(f"RPU clang did not emit expected ELF for {kernel_name}")
-        elf_bytes = elf_path.read_bytes()
-        metadata["rpu_artifacts"]["rpuelf"] = {
-            "bytes": len(elf_bytes),
-            "sha256": hashlib.sha256(elf_bytes).hexdigest(),
-        }
-        metadata["_rpuelf_hex"] = elf_bytes.hex()
-        RPUBackend._record_debug_bytes_artifact(metadata, "rpuelf", "rpuelf.ref", elf_bytes)
-
-    @staticmethod
-    def make_rpuelf(src, metadata):
-        elf_hex = metadata.pop("_rpuelf_hex", None)
-        if elf_hex is None:
-            raise RuntimeError("RPU ELF payload missing from previous compile stage")
-        # Surface the device ELF as hex text so the stock compile loop serializes
-        # and reads kernel.asm["rpuelf"] as text (no special binary handling).
-        # Consumers recover the bytes via bytes.fromhex(kernel.asm["rpuelf"]).
-        return elf_hex
-
-    @staticmethod
-    def make_rpubin(src, metadata):
-        bin_hex = metadata.pop("_rpubin_hex", None)
-        if bin_hex is None:
-            raise RuntimeError("RPU binary payload missing from previous compile stage")
-        return bytes.fromhex(bin_hex)
+            return binary
 
     def pack_metadata(self, metadata):
         return (
