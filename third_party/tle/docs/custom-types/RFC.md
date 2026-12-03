@@ -559,10 +559,10 @@ interchangeable.
 
 ### Test locations
 
-- `test/Triton/lower-structs.mlir` — lit test for `--tile-lower-structs`:
+- `third_party/tle/test/CommonIR/lower-structs.mlir` — lit test for `--tile-lower-structs`:
   scalar field at offset 0 and non-zero, nested struct, array element, and array
   of struct; asserts that no `!tile.struct`/`!tile.array` remains.
-- `test/Triton/lower-structs-invalid.mlir` — lit diagnostic test: a
+- `third_party/tle/test/CommonIR/lower-structs-invalid.mlir` — lit diagnostic test: a
   `struct_gep`/`array_gep` whose base is not in the global address space is
   rejected with “supported in global memory only” (see §8.2).
 - `third_party/tle/test/python/test_custom_types.py` — pytest: layout and
@@ -626,8 +626,8 @@ Or run the pass directly, without lit:
 ```bash
 nix develop --command bash -c 'source .venv/bin/activate && \
   python/triton/_C/triton-opt --tile-lower-structs --split-input-file \
-    test/Triton/lower-structs.mlir | \
-  $LLVM_SYSPATH/bin/FileCheck test/Triton/lower-structs.mlir'
+    third_party/tle/test/CommonIR/lower-structs.mlir | \
+  $LLVM_SYSPATH/bin/FileCheck third_party/tle/test/CommonIR/lower-structs.mlir'
 ```
 
 ### Exercise it end to end

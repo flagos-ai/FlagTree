@@ -3,7 +3,7 @@
 These run the AST -> TTIR path (via ``run_parser``), the interpreter, the
 backend's own TTIR stage (which must run ``tile-lower-structs``), a full backend
 compile, and real kernel launches on the active device.  The pass itself is also
-covered by ``test/Triton/lower-structs.mlir``.
+covered by ``third_party/tle/test/CommonIR/lower-structs.mlir``.
 
 See ``third_party/tle/docs/custom-types/RFC.md`` ("Backend support") for which backends are
 tested here and why the others are skipped.

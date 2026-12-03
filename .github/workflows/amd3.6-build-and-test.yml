@@ -159,6 +159,6 @@ jobs:
           BUILD_DIR=$(ls -d build/cmake.linux-x86_64-cpython-3.* | head -1)
           OPT="$BUILD_DIR/bin/triton-opt"
           FC=$(python3 -c 'import os, triton; print(os.path.join(os.path.dirname(triton.__file__), "FileCheck"))')
-          "$OPT" test/Triton/lower-structs.mlir --tile-lower-structs --split-input-file \
-            | "$FC" test/Triton/lower-structs.mlir --implicit-check-not "!tile.struct" --implicit-check-not "!tile.array"
-          "$OPT" test/Triton/lower-structs-invalid.mlir --tile-lower-structs --split-input-file -verify-diagnostics
+          "$OPT" third_party/tle/test/CommonIR/lower-structs.mlir --tile-lower-structs --split-input-file \
+            | "$FC" third_party/tle/test/CommonIR/lower-structs.mlir --implicit-check-not "!tile.struct" --implicit-check-not "!tile.array"
+          "$OPT" third_party/tle/test/CommonIR/lower-structs-invalid.mlir --tile-lower-structs --split-input-file -verify-diagnostics
