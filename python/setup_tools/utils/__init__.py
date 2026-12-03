@@ -11,11 +11,10 @@ flagtree_submodules = {
                  dst_path=os.path.join(flagtree_configs.flagtree_submodule_dir, "triton_shared")),
     "flir":
     tools.Module(name="flir", url="https://github.com/flagos-ai/flir.git",
-                 commit_id="4ad96efad2f890c2b1d6135674775787d6c7f363",
+                 commit_id="e64025a314eb1ef5549f1de21190d15e972cb504",
                  dst_path=os.path.join(flagtree_configs.flagtree_submodule_dir, "flir")),
     "flagprism":
     tools.Module(name="FlagPrism", url="https://github.com/flagos-ai/FlagPrism.git",
-                 commit_id="8541d6761805bd9d3c54d1bc53da4a1939ffd6c2",
                  dst_path=os.path.join(flagtree_configs.flagtree_submodule_dir, "FlagPrism")),
 }
 

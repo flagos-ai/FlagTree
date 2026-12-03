@@ -420,8 +420,31 @@ void init_tle_dsa_ir(py::module &&m) {
               bool isPure) -> OpState {
              return self.create<triton::tle::ExternCallOp>(
                  retTypes, argList, libName, libPath, symbol, isPure);
+           })
+      .def("create_signal_wait",
+           [](TritonOpBuilder &self, Value &barrierPtrs, Value &numBarriers,
+              Value &waitValue, MemSyncScope scope, MemSemantic semantic,
+              Type &type) -> Value {
+             return self.create<triton::tle::WaitOp>(
+                 type, barrierPtrs, numBarriers, waitValue, scope, semantic);
+           })
+      .def("create_consume_token",
+           [](TritonOpBuilder &self, Value &input, Value &token) -> Value {
+             return self.create<triton::tle::ConsumeTokenOp>(input, token);
+           })
+      .def("create_notify",
+           [](TritonOpBuilder &self, Value ptr, Value signal, Value rank,
+              uint32_t sigOp, uint32_t commScope) -> void {
+             // The python layer passes raw enum values (IntEnum); cast them
+             // to the tablegen-generated scoped enums.
+             self.create<triton::tle::NotifyOp>(
+                 ptr, signal, rank, static_cast<distributed::SignalOp>(sigOp),
+                 static_cast<distributed::CommScope>(commScope));
+           })
+      .def("create_get_num_ranks",
+           [](TritonOpBuilder &self, Value axis) -> Value {
+             return self.create<triton::tle::GetNumRanksOp>(axis);
            });
-
   // ============================================================================
   // CommonIR builder methods — create tile.* dialect ops
   // ============================================================================
@@ -708,19 +731,19 @@ void init_tle_dsa_ir(py::module &&m) {
            })
       .def("create_gather_scatter_view",
            [](TritonOpBuilder &self, Value view, std::vector<int64_t> tile,
-              std::vector<int64_t> sparseDims,
-              std::string paddingValue) -> Value {
+              std::vector<int64_t> sparseDims, std::string paddingValue,
+              bool boundsCheck) -> Value {
              return mlir::triton::tv::createGatherScatterView(
                  self.getBuilder(), self.getLastLoc(), view, tile, sparseDims,
-                 parseTensorViewPaddingValue(paddingValue));
+                 parseTensorViewPaddingValue(paddingValue), boundsCheck);
            })
       // Build the TensorView type used across IR boundaries.
       .def("get_tensor_view_ty",
            [](TritonOpBuilder &self, Type elementType, int64_t rank,
               std::string viewKind, std::vector<int64_t> tile,
               std::vector<int64_t> traversalStrides,
-              std::vector<int64_t> sparseDims,
-              std::string paddingValue) -> Type {
+              std::vector<int64_t> sparseDims, std::string paddingValue,
+              bool boundsCheck) -> Type {
              llvm::SmallVector<int64_t> dynShape(rank, ShapedType::kDynamic);
              llvm::SmallVector<int64_t> dynStrides(rank, ShapedType::kDynamic);
              Attribute encoding;
@@ -735,7 +758,8 @@ void init_tle_dsa_ir(py::module &&m) {
                    padding);
              } else if (viewKind == "gather_scatter") {
                encoding = mlir::triton::tv::GatherScatterViewAttr::get(
-                   self.getBuilder().getContext(), tile, sparseDims, padding);
+                   self.getBuilder().getContext(), tile, sparseDims, padding,
+                   boundsCheck);
              } else if (!viewKind.empty()) {
                throw py::value_error("unknown TensorView encoding: " +
                                      viewKind);
