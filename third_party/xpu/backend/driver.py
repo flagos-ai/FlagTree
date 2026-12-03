@@ -991,11 +991,9 @@ class XPULauncher(object):
         # Flat kernels with no descriptors or implicit handles can use the
         # arguments directly. Nested tuples need the same leaf order as the ABI.
         self._num_operands = len(arg_types)
-        self._can_launch_flat = (
-            not self._implicit_dist
-            and self._runtime_arg_paths == [(i,) for i in range(self._num_operands)]
-            and not any(ty.startswith("tensordesc") for ty in signature.values())
-        )
+        self._can_launch_flat = (not self._implicit_dist
+                                 and self._runtime_arg_paths == [(i, ) for i in range(self._num_operands)]
+                                 and not any(ty.startswith("tensordesc") for ty in signature.values()))
 
     def __call__(self, *args):
         if _PRINT_TRITON_FUNC:

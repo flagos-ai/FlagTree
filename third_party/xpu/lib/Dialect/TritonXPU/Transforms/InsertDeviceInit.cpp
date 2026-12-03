@@ -41,21 +41,21 @@ LogicalResult insertDeviceInit(triton::FuncOp func, bool hasImplicitParams) {
   llvm::SetVector<Value> inferredComms;
   bool usesImplicitComm = false;
   func.walk([&](Operation *op) {
-    Value comm = llvm::TypeSwitch<Operation *, Value>(op)
-                     .Case<DeviceInitOp>([&](DeviceInitOp init) {
-                       initializers.push_back(init);
-                       explicitComms.insert(init.getComm());
-                       return Value();
-                     })
-                     .Case<GetDeviceIdOp, RemotePointerOp>([&](auto use) {
-                       Value comm = use.getComm();
-                       usesImplicitComm |= !comm;
-                       return comm;
-                     })
-                     .Case<GetLocalRankOp, GetNumPesOp, DistributedBarrierOp,
-                           SignalOp, SignalWaitOp>(
-                         [](auto use) { return use.getComm(); })
-                     .Default([](Operation *) { return Value(); });
+    Value comm =
+        llvm::TypeSwitch<Operation *, Value>(op)
+            .Case<DeviceInitOp>([&](DeviceInitOp init) {
+              initializers.push_back(init);
+              explicitComms.insert(init.getComm());
+              return Value();
+            })
+            .Case<GetDeviceIdOp, RemotePointerOp>([&](auto use) {
+              Value comm = use.getComm();
+              usesImplicitComm |= !comm;
+              return comm;
+            })
+            .Case<GetLocalRankOp, GetNumPesOp, DistributedBarrierOp, SignalOp,
+                  SignalWaitOp>([](auto use) { return use.getComm(); })
+            .Default([](Operation *) { return Value(); });
     if (comm)
       inferredComms.insert(comm);
   });
@@ -89,8 +89,7 @@ struct TritonXPUInsertDeviceInit
     : impl::TritonXPUInsertDeviceInitBase<TritonXPUInsertDeviceInit> {
   void runOnOperation() override {
     ModuleOp module = getOperation();
-    bool hasImplicitParams =
-        module->hasAttr("xpu.implicit_distributed_params");
+    bool hasImplicitParams = module->hasAttr("xpu.implicit_distributed_params");
     for (auto func : module.getOps<triton::FuncOp>()) {
       if (func.isPublic() && !func.isExternal() &&
           failed(insertDeviceInit(func, hasImplicitParams))) {

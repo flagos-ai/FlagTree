@@ -58,7 +58,7 @@ createFlagcxDeviceCall(Operation *op, ConversionPatternRewriter &rewriter,
 Value getI32Constant(Operation *op, ConversionPatternRewriter &rewriter,
                      int32_t value) {
   return rewriter.create<LLVM::ConstantOp>(op->getLoc(), rewriter.getI32Type(),
-                                            rewriter.getI32IntegerAttr(value));
+                                           rewriter.getI32IntegerAttr(value));
 }
 
 } // namespace
@@ -73,16 +73,16 @@ getDeviceInitFuncCall(Operation *op, ConversionPatternRewriter &rewriter,
                                 {scratch});
 }
 
-FailureOr<LLVM::CallOp>
-getLocalPeFuncCall(Operation *op, ConversionPatternRewriter &rewriter,
-                   Value comm) {
+FailureOr<LLVM::CallOp> getLocalPeFuncCall(Operation *op,
+                                           ConversionPatternRewriter &rewriter,
+                                           Value comm) {
   return createFlagcxDeviceCall(op, rewriter, runtimeNames.lookup("getLocalPe"),
                                 rewriter.getI32Type(), {}, comm, {});
 }
 
-FailureOr<LLVM::CallOp>
-getNumPesFuncCall(Operation *op, ConversionPatternRewriter &rewriter,
-                  Value comm) {
+FailureOr<LLVM::CallOp> getNumPesFuncCall(Operation *op,
+                                          ConversionPatternRewriter &rewriter,
+                                          Value comm) {
   return createFlagcxDeviceCall(op, rewriter, runtimeNames.lookup("getNumPes"),
                                 rewriter.getI32Type(), {}, comm, {});
 }
@@ -120,10 +120,12 @@ getIntraBarrierFuncCall(Operation *op, ConversionPatternRewriter &rewriter,
       {i32, i32, i1, i32}, comm, {coop, index, multimem, memoryOrder});
 }
 
-FailureOr<LLVM::CallOp>
-getSignalFuncCall(Operation *op, ConversionPatternRewriter &rewriter, Value comm,
-                  int32_t teamKind, Value peer, Value slot, Value addend,
-                  int32_t contextId, int32_t coopKind, int32_t scope) {
+FailureOr<LLVM::CallOp> getSignalFuncCall(Operation *op,
+                                          ConversionPatternRewriter &rewriter,
+                                          Value comm, int32_t teamKind,
+                                          Value peer, Value slot, Value addend,
+                                          int32_t contextId, int32_t coopKind,
+                                          int32_t scope) {
   auto i32 = rewriter.getI32Type();
   SmallVector<Type> params{i32, i32, i32};
   SmallVector<Value> args{getI32Constant(op, rewriter, teamKind), peer, slot};

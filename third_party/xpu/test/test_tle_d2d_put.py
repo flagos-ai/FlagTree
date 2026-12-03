@@ -52,7 +52,8 @@ def main():
         actual = buf_tensor.cpu()
         expected = values + peer_rank * 1000
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        print(f"[Rank {rank}] PASSED: received {N} floats from rank {peer_rank}, sample={actual[:4].tolist()}", flush=True)
+        print(f"[Rank {rank}] PASSED: received {N} floats from rank {peer_rank}, sample={actual[:4].tolist()}",
+              flush=True)
     finally:
         tle.cleanup_communicator()
 

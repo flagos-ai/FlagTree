@@ -1,7 +1,7 @@
 #include "triton/Conversion/TritonXPUToLLVM/FlagCxOpToLLVM/GetLocalRankOpToLLVM.h"
 
-#include "triton/Conversion/TritonXPUToLLVM/FlagCxOpToLLVM/FlagcxUtils.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
+#include "triton/Conversion/TritonXPUToLLVM/FlagCxOpToLLVM/FlagcxUtils.h"
 #include "triton/Dialect/TritonXPU/IR/Dialect.h"
 
 using namespace mlir;

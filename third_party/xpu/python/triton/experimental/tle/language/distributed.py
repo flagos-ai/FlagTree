@@ -273,10 +273,10 @@ def distributed_barrier(mesh=None, device_dptr=None, *, space=None, barrier_kind
     if space != "device" or not isinstance(mesh, device_mesh) or "device" not in mesh.dim_names:
         raise NotImplementedError("XPU TLE supports only an explicit device-space barrier on a device mesh")
     builder = gluon_builder(_semantic, _generator, "create_distributed_barrier")
-    builder.create_distributed_barrier(
-        _parse_src_arg(builder, device_dptr, 1, "comm"), _unwrap_if_constexpr(barrier_kind),
-        _enum_value(_COOP_KINDS, group_kind, "group_kind"), _unwrap_if_constexpr(barrier_index),
-        _enum_value(_MEMORY_ORDERS, order, "order"))
+    builder.create_distributed_barrier(_parse_src_arg(builder, device_dptr, 1, "comm"),
+                                       _unwrap_if_constexpr(barrier_kind),
+                                       _enum_value(_COOP_KINDS, group_kind, "group_kind"),
+                                       _unwrap_if_constexpr(barrier_index), _enum_value(_MEMORY_ORDERS, order, "order"))
 
 
 def _scalar_int_handle(value, name, dtype, _semantic):
@@ -317,14 +317,12 @@ def signal(device_dptr, peer, slot_id, value=None, op="inc", space="intra_node",
     if op == "inc" and value is not None:
         raise ValueError("op='inc' takes no value")
     builder = gluon_builder(_semantic, _generator, "create_signal")
-    builder.create_signal(
-        _parse_src_arg(builder, device_dptr, 1, "comm"),
-        _scalar_int_handle(peer, "peer", tl.int32, _semantic),
-        _scalar_int_handle(slot_id, "slot_id", tl.int32, _semantic),
-        None if value is None else _scalar_int_handle(value, "value", tl.int64, _semantic),
-        op, _enum_value(_TEAM_KINDS, space, "space"),
-        _enum_value(_COOP_KINDS, group_kind, "group_kind"), _signal_context_id(context_id),
-        _enum_value(_MEMORY_SCOPES, scope, "scope"))
+    builder.create_signal(_parse_src_arg(builder, device_dptr, 1, "comm"),
+                          _scalar_int_handle(peer, "peer", tl.int32, _semantic),
+                          _scalar_int_handle(slot_id, "slot_id", tl.int32, _semantic),
+                          None if value is None else _scalar_int_handle(value, "value", tl.int64, _semantic), op,
+                          _enum_value(_TEAM_KINDS, space, "space"), _enum_value(_COOP_KINDS, group_kind, "group_kind"),
+                          _signal_context_id(context_id), _enum_value(_MEMORY_SCOPES, scope, "scope"))
 
 
 @builtin
@@ -342,12 +340,11 @@ def signal_wait(device_dptr, slot_id, wait_kind, target=None, group_kind="block"
     if wait_kind in ("signal", "counter") and target is None:
         raise ValueError(f"wait_kind={wait_kind!r} requires target")
     builder = gluon_builder(_semantic, _generator, "create_signal_wait")
-    builder.create_signal_wait(
-        _parse_src_arg(builder, device_dptr, 1, "comm"),
-        _scalar_int_handle(slot_id, "slot_id", tl.int32, _semantic),
-        None if target is None else _scalar_int_handle(target, "target", tl.int64, _semantic),
-        wait_kind, _enum_value(_COOP_KINDS, group_kind, "group_kind"),
-        _signal_context_id(context_id), _enum_value(_MEMORY_ORDERS, order, "order"))
+    builder.create_signal_wait(_parse_src_arg(builder, device_dptr, 1, "comm"),
+                               _scalar_int_handle(slot_id, "slot_id", tl.int32, _semantic),
+                               None if target is None else _scalar_int_handle(target, "target", tl.int64, _semantic),
+                               wait_kind, _enum_value(_COOP_KINDS, group_kind, "group_kind"),
+                               _signal_context_id(context_id), _enum_value(_MEMORY_ORDERS, order, "order"))
 
 
 @builtin
@@ -376,10 +373,9 @@ def remote(tensor, shard_id=None, scope=None, space="cluster", dtype=None, offse
     comm = None
     if isinstance(memory, tl.tuple) or (isinstance(memory, DistributedRtContext) and memory[1] is not None):
         comm = _parse_src_arg(builder, memory, 1, "comm")
-    result = builder.create_remote_pointers(
-        ptr_type.to_ir(builder), _parse_src_arg(builder, memory, 0, "memory"),
-        _scalar_int_handle(shard_id, "shard_id", tl.int32, _semantic),
-        _scalar_int_handle(offset, "offset", tl.int64, _semantic), bits // 8, comm)
+    result = builder.create_remote_pointers(ptr_type.to_ir(builder), _parse_src_arg(builder, memory, 0, "memory"),
+                                            _scalar_int_handle(shard_id, "shard_id", tl.int32, _semantic),
+                                            _scalar_int_handle(offset, "offset", tl.int64, _semantic), bits // 8, comm)
     return tl.tensor(result, ptr_type)
 
 

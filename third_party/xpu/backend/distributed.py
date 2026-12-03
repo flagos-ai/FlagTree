@@ -93,7 +93,8 @@ class FlagcxRuntimeConfig:
             return paths[path_order] if path_order < len(paths) else None
 
         self.bitcode_path = find_artifact("FLAGCX_BITCODE_PATH", self.bt_name, backend_dir / "lib" / self.bt_name)
-        self.shared_lib_path = find_artifact("FLAGCX_LIB_PATH", self.shared_name, backend_dir / "lib" / self.shared_name)
+        self.shared_lib_path = find_artifact("FLAGCX_LIB_PATH", self.shared_name,
+                                             backend_dir / "lib" / self.shared_name)
         self.include_path = find_artifact("FLAGCX_INCLUDE_PATH", self.include_name, language_dir / self.include_name,
                                           directory=True)
         # Importing the TLE package here would recurse into this runtime config.

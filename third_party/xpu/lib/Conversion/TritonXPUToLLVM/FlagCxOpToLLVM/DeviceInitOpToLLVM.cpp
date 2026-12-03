@@ -1,8 +1,8 @@
 #include "triton/Conversion/TritonXPUToLLVM/FlagCxOpToLLVM/DeviceInitOpToLLVM.h"
 
-#include "triton/Conversion/TritonXPUToLLVM/FlagCxOpToLLVM/FlagcxUtils.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "triton/Conversion/TritonXPUToLLVM/FlagCxOpToLLVM/FlagcxUtils.h"
 #include "triton/Dialect/TritonXPU/IR/Dialect.h"
 
 using namespace mlir;
@@ -30,7 +30,7 @@ struct DeviceInitOpConversion
     Value buf = rewriter.create<LLVM::AllocaOp>(
         loc, bufTy, rewriter.getI8Type(), size, kXshmemLocalBufAlign);
     if (failed(triton::xpu::getDeviceInitFuncCall(op, rewriter,
-                                                 adaptor.getComm(), buf)))
+                                                  adaptor.getComm(), buf)))
       return failure();
     rewriter.eraseOp(op);
     return success();
