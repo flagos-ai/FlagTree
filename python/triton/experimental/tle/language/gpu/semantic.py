@@ -34,7 +34,6 @@ from triton.language.semantic import TritonSemantic
 import triton.language.core as tl
 from triton._common_ir import ENABLED as COMMON_IR_ENABLED
 from . import types as tle
-from .mthreads import copy as mthreads_copy
 from math import prod, copysign
 
 
@@ -183,10 +182,18 @@ def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None
                                    tl.tensor_descriptor) else dst if isinstance(dst, tl.tensor_descriptor) else None
 
     if COMMON_IR_ENABLED:
+        native_policy = getattr(tl, "_HAS_NATIVE_CACHE_POLICY", False)
         if descriptor is None:
             validate_common_ir_pointer_copy(src, dst, shape)
+            policy_args = ()
+            if native_policy and cache_policy is not None:
+                cache_mod, norm_evict = cache_policy.to_ir(direction.name == "GM_TO_LOCAL")
+                cache_ir = (_semantic._str_to_load_cache_modifier(cache_mod)
+                            if direction.name == "GM_TO_LOCAL" else _semantic._str_to_store_cache_modifier(cache_mod))
+                evict_ir = _semantic._str_to_eviction_policy(norm_evict)
+                policy_args = (cache_ir, evict_ir)
             if mask is None:
-                _semantic.builder.create_tile_copy(src.handle, dst.handle, False, is_async)
+                _semantic.builder.create_tile_copy(src.handle, dst.handle, False, is_async, *policy_args)
                 return
             buffer = dst if isinstance(dst, tle.buffered_tensor) else src
             mask = _semantic.to_tensor(mask)
@@ -197,17 +204,39 @@ def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None
             if other is not None:
                 value = _semantic.broadcast_impl_shape(_semantic.to_tensor(other), list(buffer.type.shape))
                 fill = value.to(buffer.dtype, _semantic=_semantic).handle
-            _semantic.builder.create_masked_tile_copy(src.handle, dst.handle, mask.handle, fill)
+            if native_policy and (is_async or policy_args):
+                _semantic.builder.create_masked_tile_copy(src.handle, dst.handle, mask.handle, fill, is_async,
+                                                          *policy_args)
+            else:
+                _semantic.builder.create_masked_tile_copy(src.handle, dst.handle, mask.handle, fill)
             return
         indices = _semantic._convert_to_ir_values(offsets, require_i64=False)
         buffer = dst if isinstance(dst, tle.buffered_tensor) else src
         memdesc = get_memdesc(buffer, _semantic)
         src_handle = src.handle if src is descriptor else memdesc
         dst_handle = dst.handle if dst is descriptor else memdesc
-        eviction = _semantic._str_to_eviction_policy(eviction_policy) if eviction_policy else None
+        if native_policy:
+            from .mthreads import common as mthreads_common
+            from .mthreads import copy as mthreads_copy
+            if mthreads_common.enabled():
+                tme_scope, tme_prefetch_size = mthreads_copy.native_tme_controls(cache_policy)
+                if completion_barrier is None:
+                    _semantic.builder.create_tma_copy(src_handle, dst_handle, indices, cachePolicy=tme_scope,
+                                                      prefetchSize=tme_prefetch_size)
+                else:
+                    _semantic.builder.create_tma_copy(src_handle, dst_handle, indices, completion_barrier.handle,
+                                                      int(completion_barrier.expect_bytes), tme_scope,
+                                                      tme_prefetch_size)
+                return
+        eviction = None
+        if native_policy and cache_policy is not None:
+            eviction = cache_policy.to_ir(direction.name == "GM_TO_LOCAL")[1]
+        elif eviction_policy:
+            eviction = _semantic._str_to_eviction_policy(eviction_policy)
         copy_kwargs = {} if eviction is None else {"eviction_policy": eviction}
-        if cache_policy is not None:
-            copy_kwargs["cachePolicy"] = cache_policy
+        if not native_policy and cache_policy is not None:
+            from .mthreads import copy as mthreads_copy
+            copy_kwargs["cachePolicy"] = mthreads_copy.normalize_cache_policy(cache_policy)
         if completion_barrier is None:
             _semantic.builder.create_tma_copy(src_handle, dst_handle, indices, **copy_kwargs)
         else:
@@ -217,7 +246,7 @@ def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None
 
     if descriptor is not None:
         if mthreads_copy.enabled():
-            mthreads_copy.tmacopy(src, dst, direction, shape, offsets, _semantic)
+            mthreads_copy.tmacopy(src, dst, direction, shape, offsets, _semantic=_semantic)
             return
         indices = _semantic._convert_to_ir_values(offsets, require_i64=False)
         _semantic.builder.create_tma_copy(src.handle, dst.handle, indices)

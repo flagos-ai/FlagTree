@@ -602,11 +602,13 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
     }
 
     if (auto op = dyn_cast<tile::CopyOp>(operation)) {
+#ifndef __FLAGTREE_NATIVE_CACHE_POLICY__
       if (op->getNumOperands() != 2) {
         op.emitError("masked tile.copy is not supported by this lowering");
         failedConversion = true;
         return;
       }
+#endif
       Value src = op.getSrc();
       Value dst = op.getDst();
       if (isa<tile::BufType>(src.getType())) {
@@ -627,11 +629,53 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
       }
 
       builder.setInsertionPoint(op);
+#ifdef __FLAGTREE_NATIVE_CACHE_POLICY__
+      auto cacheAttr = op->getAttrOfType<triton::CacheModifierAttr>("cache");
+      auto cache =
+          cacheAttr ? cacheAttr.getValue() : triton::CacheModifier::NONE;
+      auto evictAttr = op->getAttrOfType<triton::EvictionPolicyAttr>("evict");
+      auto evict =
+          evictAttr ? evictAttr.getValue() : triton::EvictionPolicy::NORMAL;
+#endif
       if (isa<ttg::MemDescType>(dst.getType())) {
         if (failed(checkCopy(op, src, cast<ttg::MemDescType>(dst.getType())))) {
           failedConversion = true;
           return;
         }
+#ifdef __FLAGTREE_NATIVE_CACHE_POLICY__
+        Value mask = op.getMask();
+        Value other = op.getOther();
+        bool useAsync = (enableAsyncCopy || op->hasAttr("tle.async")) && !other;
+        if (mask && !other) {
+          auto valueType = getPointeeValueType(src.getType());
+          other = builder.create<arith::ConstantOp>(
+              op.getLoc(), valueType,
+              cast<TypedAttr>(builder.getZeroAttr(valueType)));
+        }
+        if (useAsync) {
+          auto copy = builder.create<ttg::AsyncCopyGlobalToLocalOp>(
+              op.getLoc(), src, dst, mask, other, cache, evict, false);
+          auto commit = builder.create<ttg::AsyncCommitGroupOp>(
+              op.getLoc(), ValueRange{copy.getToken()});
+          copies.push_back(copy);
+          builder.create<ttg::AsyncWaitOp>(op.getLoc(), commit.getResult(), 0);
+        } else {
+          Value value =
+              mask ? builder
+                         .create<triton::LoadOp>(op.getLoc(), src, mask, other,
+                                                 cache, evict, false)
+                         .getResult()
+                   : builder
+                         .create<triton::LoadOp>(op.getLoc(), src, cache, evict,
+                                                 false)
+                         .getResult();
+          [[maybe_unused]] auto store =
+              builder.create<ttg::LocalStoreOp>(op.getLoc(), value, dst);
+#ifdef FLAGTREE_COMMON_IR_MTHREADS
+          store->setAttr("musa_tle.commonir_copy", builder.getUnitAttr());
+#endif
+        }
+#else
         if (enableAsyncCopy || op->hasAttr("tle.async")) {
           auto copy = builder.create<ttg::AsyncCopyGlobalToLocalOp>(
               op.getLoc(), src, dst, Value(), Value(),
@@ -653,6 +697,7 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
           store->setAttr("musa_tle.commonir_copy", builder.getUnitAttr());
 #endif
         }
+#endif
       } else if (isa<ttg::MemDescType>(src.getType()) &&
                  isPointerLike(dst.getType())) {
         if (failed(checkCopy(op, dst, cast<ttg::MemDescType>(src.getType())))) {
@@ -667,9 +712,19 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
         }
         Value value =
             builder.create<ttg::LocalLoadOp>(op.getLoc(), valueType, src);
+#ifdef __FLAGTREE_NATIVE_CACHE_POLICY__
+        if (Value mask = op.getMask()) {
+          builder.create<triton::StoreOp>(op.getLoc(), dst, value, mask, cache,
+                                          evict);
+        } else {
+          builder.create<triton::StoreOp>(op.getLoc(), dst, value, cache,
+                                          evict);
+        }
+#else
         builder.create<triton::StoreOp>(op.getLoc(), dst, value,
                                         triton::CacheModifier::NONE,
                                         triton::EvictionPolicy::NORMAL);
+#endif
       } else {
         op.emitError("unsupported operands for GPU tile.copy conversion");
         failedConversion = true;

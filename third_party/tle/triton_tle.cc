@@ -565,6 +565,57 @@ void init_triton_tle_ir(py::module &&m) {
              op->setAttr("tle.gpu_layout", targetLayout);
              return op.getResult();
            })
+#ifdef __FLAGTREE_NATIVE_CACHE_POLICY__
+      .def(
+          "create_tile_copy",
+          [](TritonOpBuilder &self, Value &src, Value &dst, bool interNoAlias,
+             bool isAsync, triton::CacheModifier cache,
+             triton::EvictionPolicy evict) -> void {
+            auto *ctx = self.getBuilder().getContext();
+            auto op = self.create<tile::CopyOp>(
+                src, dst, /*engine=*/tile::EngineAttr(),
+                /*src_layout=*/tile::LayoutAttr::get(ctx, tile::Layout::ND),
+                /*dst_nz_layout=*/tile::NZLayoutAttr(),
+                /*transpose=*/mlir::UnitAttr(),
+                /*comment=*/mlir::StringAttr());
+            if (interNoAlias)
+              op->setAttr("inter_no_alias",
+                          self.getBuilder().getBoolAttr(true));
+            if (isAsync)
+              op->setAttr("tle.async", self.getBuilder().getUnitAttr());
+            if (cache != triton::CacheModifier::NONE)
+              op->setAttr("cache", triton::CacheModifierAttr::get(ctx, cache));
+            if (evict != triton::EvictionPolicy::NORMAL)
+              op->setAttr("evict", triton::EvictionPolicyAttr::get(ctx, evict));
+          },
+          py::arg("src"), py::arg("dst"), py::arg("inter_no_alias"),
+          py::arg("is_async"), py::arg("cache") = triton::CacheModifier::NONE,
+          py::arg("evict") = triton::EvictionPolicy::NORMAL)
+      .def(
+          "create_masked_tile_copy",
+          [](TritonOpBuilder &self, Value src, Value dst, Value mask,
+             Value other, bool isAsync, triton::CacheModifier cache,
+             triton::EvictionPolicy evict) {
+            auto *ctx = self.getBuilder().getContext();
+            SmallVector<Value, 2> predication{mask};
+            if (other)
+              predication.push_back(other);
+            auto op = self.create<tile::CopyOp>(
+                src, dst, predication, tile::EngineAttr(),
+                tile::LayoutAttr::get(ctx, tile::Layout::ND),
+                tile::NZLayoutAttr(), UnitAttr(), StringAttr());
+            if (isAsync)
+              op->setAttr("tle.async", self.getBuilder().getUnitAttr());
+            if (cache != triton::CacheModifier::NONE)
+              op->setAttr("cache", triton::CacheModifierAttr::get(ctx, cache));
+            if (evict != triton::EvictionPolicy::NORMAL)
+              op->setAttr("evict", triton::EvictionPolicyAttr::get(ctx, evict));
+          },
+          py::arg("src"), py::arg("dst"), py::arg("mask"), py::arg("other"),
+          py::arg("is_async") = false,
+          py::arg("cache") = triton::CacheModifier::NONE,
+          py::arg("evict") = triton::EvictionPolicy::NORMAL)
+#else
       .def("create_tile_copy",
            [](TritonOpBuilder &self, Value &src, Value &dst, bool interNoAlias,
               bool isAsync) -> void {
@@ -594,6 +645,7 @@ void init_triton_tle_ir(py::module &&m) {
                                        tile::Layout::ND),
                  tile::NZLayoutAttr(), UnitAttr(), StringAttr());
            })
+#endif
       .def("create_tile_get_memdesc",
            [](TritonOpBuilder &self, Type resultTy, Value source) -> Value {
              return self
