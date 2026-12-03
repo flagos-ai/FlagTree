@@ -62,10 +62,11 @@ _FLAGCX_REPOSITORY = "https://github.com/SabYic/FlagCX.git"
 _FLAGCX_REVISION = "06463a5b769e474c9d0468d69c5d6a3d24aeb4bc"
 _FLAGCX_RELATIVE_PATH = os.path.join("xpu", "tle", "third_party", f"flagcx-{_FLAGCX_REVISION[:12]}")
 _FLAGCX_PACKAGE_LIBS = ("lib/libflagcx.so", "lib/libflagcx_device.bc")
+_flagcx_build_skipped = False
 
 
 def flagcx_enabled():
-    return os.environ.get("USE_FLAGCX", "ON").strip().upper() in ("ON", "1", "TRUE")
+    return not _flagcx_build_skipped and os.environ.get("USE_FLAGCX", "ON").strip().upper() in ("ON", "1", "TRUE")
 
 
 def relocate_flagcx(*args, **kwargs):
@@ -90,6 +91,10 @@ def _has_xccl(path):
                for name in ("include/bkcl.h", "include/xshmem/xshmem.h", "include/xshmem/xshmemx.h", "so/libbkcl.so"))
 
 
+class _FlagCXDependencyError(FileNotFoundError):
+    pass
+
+
 def _resolve_flagcx_toolchain(cache_dir):
     sdk_dir = Path(cache_dir).expanduser() / "xpu" / "sdk"
     default_xre = sdk_dir / "xre"
@@ -103,17 +108,17 @@ def _resolve_flagcx_toolchain(cache_dir):
     sdk_path = Path(xre_override or (default_xre if default_xre.is_dir() else "/usr/local/xre")).expanduser()
     ccl_path = Path(xccl_override or (default_xccl if default_xccl.is_dir() else "/usr/local/xccl")).expanduser()
     if not _has_xpu_sdk(sdk_path):
-        raise FileNotFoundError(f"XPU FlagCX needs include/xpu/runtime.h and so/libxpurt.so under {sdk_path}. "
-                                f"The default SDK path is {default_xre}. "
-                                "Set FLAGCX_XPU_DEVICE_HOME to use another XRE SDK.")
+        raise _FlagCXDependencyError(f"XPU FlagCX needs include/xpu/runtime.h and so/libxpurt.so under {sdk_path}. "
+                                     f"The default SDK path is {default_xre}. "
+                                     "Set FLAGCX_XPU_DEVICE_HOME to use another XRE SDK.")
     if not _has_xccl(ccl_path):
-        raise FileNotFoundError(f"XPU FlagCX needs BKCL and XSHMEM headers and so/libbkcl.so under {ccl_path}. "
-                                f"The default SDK path is {default_xccl}. "
-                                "Set FLAGCX_XPU_CCL_HOME to use another XCCL SDK.")
+        raise _FlagCXDependencyError(f"XPU FlagCX needs BKCL and XSHMEM headers and so/libbkcl.so under {ccl_path}. "
+                                     f"The default SDK path is {default_xccl}. "
+                                     "Set FLAGCX_XPU_CCL_HOME to use another XCCL SDK.")
     explicit_archive = os.environ.get("FLAGCX_XSHMEM_DEVICE_LIB")
     archive = Path(explicit_archive).expanduser() if explicit_archive else ccl_path / "lib/libxshmem_device.a"
     if not archive.is_file():
-        raise FileNotFoundError(f"XPU FlagCX needs the XSHMEM device archive at {archive}.")
+        raise _FlagCXDependencyError(f"XPU FlagCX needs the XSHMEM device archive at {archive}.")
     return sdk_path.resolve(), ccl_path.resolve()
 
 
@@ -166,7 +171,9 @@ class XPUFlagCXRegistrar(FlagCXRegistrar):
         llvm_link = Path(os.environ.get("FLAGCX_XPU_LLVM_LINK") or llvm_bin / "llvm-link").expanduser()
         for tool in (clang_path, opt, llvm_as, llvm_link):
             if not tool.is_file() or not os.access(tool, os.X_OK):
-                raise FileNotFoundError(f"XPU FlagCX needs the executable LLVM 19 tool {tool}.")
+                raise _FlagCXDependencyError(f"XPU FlagCX needs the executable LLVM 19 tool {tool}.")
+        if shutil.which("make") is None:
+            raise _FlagCXDependencyError("XPU FlagCX needs make on PATH.")
         clang_version = subprocess.run([str(clang_path), "--version"], capture_output=True, text=True, check=True,
                                        env=self._build_env(sdk_path, ccl_path)).stdout
         if not re.search(r"\bversion 19(?:\.|\b)", clang_version):
@@ -244,7 +251,12 @@ class XPUFlagCXRegistrar(FlagCXRegistrar):
 
 
 def handle_flagcx(*args, **kwargs):
-    XPUFlagCXRegistrar(kwargs).run()
+    global _flagcx_build_skipped
+    try:
+        XPUFlagCXRegistrar(kwargs).run()
+    except _FlagCXDependencyError as exc:
+        _flagcx_build_skipped = True
+        print(f"[XPU] Warning: {exc} Continuing the FlagTree build without FlagCX.", file=sys.stderr)
 
 
 def _use_xtdk_frontend():
@@ -396,6 +408,12 @@ def _patch_xpu_cmdclass(existing_cmdclass):
 
     class XpuBuildPy(original_build_py):
 
+        def find_package_modules(self, package, package_dir):
+            modules = super().find_package_modules(package, package_dir)
+            if package == f"{TLE_PACKAGE}.language" and not flagcx_enabled():
+                return [module for module in modules if module[1] != "flagcx_wrapper"]
+            return modules
+
         def find_data_files(self, package, src_dir):
             # setuptools >= 79 can include symlink directories themselves in the
             # manifest file list (SOURCES.txt), which then causes build_py to
@@ -406,9 +424,11 @@ def _patch_xpu_cmdclass(existing_cmdclass):
             files = [path for path in super().find_data_files(package, src_dir) if Path(path).is_file()]
             if flagcx_enabled():
                 return files
-            if package == "triton.backends.xpu":
+            if package in ("triton.backends.xpu", "triton.backends.xpu.lib"):
+                # Setuptools can discover the existing lib directory as a separate package.
+                backend_dir = Path(src_dir).parent if package.endswith(".lib") else Path(src_dir)
                 return [
-                    path for path in files if Path(path).relative_to(src_dir).as_posix() not in _FLAGCX_PACKAGE_LIBS
+                    path for path in files if Path(path).relative_to(backend_dir).as_posix() not in _FLAGCX_PACKAGE_LIBS
                 ]
             if package == f"{TLE_PACKAGE}.language":
                 return [path for path in files if Path(src_dir) / "include" not in Path(path).parents]

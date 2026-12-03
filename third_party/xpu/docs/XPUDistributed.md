@@ -59,7 +59,9 @@ The runtime resolves each artifact independently. It checks its explicit path
 override, `FLAGCX_MODULE_PATH`, the XPU package, and the flat XPU cache in that
 order. It can also fall back to a standalone FlagCX wheel or the legacy cache.
 
-For an XPU build without FlagCX, set `USE_FLAGCX=OFF`.
+If a required SDK file or build tool is missing, setup reports the missing
+dependency and continues building XPU without FlagCX. Use `pip install -v` to
+see the warning in the build log. To skip FlagCX explicitly, set `USE_FLAGCX=OFF`.
 
 ## Run on two local devices
 
