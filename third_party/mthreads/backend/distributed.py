@@ -161,6 +161,13 @@ class MusaFlagCXBackendAdapter:
     distributed_backend_name = "mccl"
 
     @property
+    def window_registration_flags(self):
+        # Same-node MUSA peer pointers use asymmetric IPC windows.
+        from .flagcx_wrapper import FLAGCX_WIN_ASYMMETRIC
+
+        return FLAGCX_WIN_ASYMMETRIC
+
+    @property
     def allocator_class(self):
         try:
             from torch_musa.core.memory import MUSAPluggableAllocator

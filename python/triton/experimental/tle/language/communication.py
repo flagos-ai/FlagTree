@@ -74,7 +74,6 @@ if enabled:
         FLAGCXLibrary,
         flagcxDevCommRequirements,
         flagcxUniqueId,  # noqa: F401
-        FLAGCX_WIN_ASYMMETRIC,
         FLAGCX_WIN_COLL_SYMMETRIC,
     )
     import tempfile
@@ -310,13 +309,8 @@ def create_dist_tensor(buf_tensor):
     buf_ptr = buf_tensor.data_ptr()
     buf_size = buf_tensor.numel() * buf_tensor.element_size()
 
-    # MUSA lacks VMM/flat-map support, so SYMMETRIC windows are rejected by
-    # FlagCX. Same-node dual-GPU can use ASYMMETRIC + legacy IPC peer pointers.
-    win_flags = (
-        FLAGCX_WIN_ASYMMETRIC
-        if getattr(backend_adapter, "device_type", "") in ("musa", "mtgpu")
-        else FLAGCX_WIN_COLL_SYMMETRIC
-    )
+    backend = _runtime if _runtime is not None else backend_adapter
+    win_flags = getattr(backend, "window_registration_flags", FLAGCX_WIN_COLL_SYMMETRIC)
     win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=win_flags)
     print(f"[Rank {rank}] Window registered (flags=0x{win_flags:x})")
 
