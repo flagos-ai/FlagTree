@@ -977,6 +977,10 @@ class MusaLauncher(object):
             fill_ = getattr(buf, "fill_", None)
             if callable(fill_):
                 fill_(0)
+            else:
+                raise TypeError(
+                    "global scratch allocator must return a buffer with zero_() or fill_() "
+                    "so grid barriers start from a cleared counter")
         return buf
 
     def _set_and_keep_global_scratch(self, buf):

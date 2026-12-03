@@ -6,14 +6,34 @@ import triton.language as tl
 import torch.distributed as dist
 
 DEVICE = tle.device_type
+# MUSA rejects constexpr-folded absolute device addresses inside kernels.
+_USE_RUNTIME_DEVICE_DPTR = DEVICE in ("musa", "mtgpu")
 
 DEVICE_MESH = tle.device_mesh(tle.MeshConfig(device=2))
 N = 8
 
 
+@triton.jit()
+def _barrier_d2d_kernel(out_ptr, device_dptr: tl.constexpr, mesh: tl.constexpr):
+    pid = tl.program_id(0)
+    local_rank = tle.shard_id(mesh, 'device', device_dptr=device_dptr)
+    n_rank = mesh.shape[0]
+    peer = (local_rank + 1) % n_rank  # noqa: F841
+
+    remote_mem = tle.remote(
+        device_dptr,
+        space="device",
+        dtype=tl.float32,
+        shard_id=peer,
+        offset=pid,
+    )
+    val = tl.load(remote_mem)
+    tl.store(out_ptr + pid, val)
+    tle.distributed_barrier(mesh, device_dptr=device_dptr, space="device")
+
+
 @triton.jit(do_not_specialize=["mem_ptr", "comm_ptr"])
-def _barrier_d2d_kernel(out_ptr, mem_ptr, comm_ptr, mesh: tl.constexpr):
-    # MUSA: runtime i64 mem/comm — constexpr absolute addrs illegally fault.
+def _barrier_d2d_kernel_runtime(out_ptr, mem_ptr, comm_ptr, mesh: tl.constexpr):
     device_dptr = (mem_ptr, comm_ptr)
     pid = tl.program_id(0)
     local_rank = tle.shard_id(mesh, 'device', device_dptr=device_dptr)
@@ -32,29 +52,45 @@ def _barrier_d2d_kernel(out_ptr, mem_ptr, comm_ptr, mesh: tl.constexpr):
     tle.distributed_barrier(mesh, device_dptr=device_dptr, space="device")
 
 
-def _ir_verify(output, mem_ptr, comm_ptr, grid):
-    compiled = _barrier_d2d_kernel.warmup(
-        mem_ptr=mem_ptr,
-        comm_ptr=comm_ptr,
-        out_ptr=output,
-        mesh=DEVICE_MESH,
-        grid=(grid, ),
-        num_ctas=1,
-        num_warps=4,
-    )
+def _ir_verify(output, device_dptr, grid, mem_ptr=None, comm_ptr=None):
+    if _USE_RUNTIME_DEVICE_DPTR:
+        compiled = _barrier_d2d_kernel_runtime.warmup(
+            mem_ptr=mem_ptr,
+            comm_ptr=comm_ptr,
+            out_ptr=output,
+            mesh=DEVICE_MESH,
+            grid=(grid, ),
+            num_ctas=1,
+            num_warps=4,
+        )
+    else:
+        compiled = _barrier_d2d_kernel.warmup(
+            device_dptr=device_dptr,
+            out_ptr=output,
+            mesh=DEVICE_MESH,
+            grid=(grid, ),
+            num_ctas=1,
+            num_warps=4,
+        )
     assert "distributed_barrier" in compiled.asm["ttgir"]
     assert "remote_pointer" in compiled.asm["ttgir"]
     llir = compiled.asm.get("ptx", compiled.asm["llir"])
     assert "flagcxDevBarrierSync" in llir
     assert "flagcxGetIntraPointerC" in llir
-    # MUSA always-inlines FlagCX helpers, so GetIntraRank may only survive as
-    # folded arithmetic; accept either the call symbol or barrier inline body.
-    assert ("flagcxDevCommGetIntraRank" in llir) or ("flagcxTeamTagIntra" in llir)
+    if _USE_RUNTIME_DEVICE_DPTR:
+        # MUSA always-inlines FlagCX helpers, so GetIntraRank may only survive as
+        # folded arithmetic; accept either the call symbol or barrier inline body.
+        assert ("flagcxDevCommGetIntraRank" in llir) or ("flagcxTeamTagIntra" in llir)
+    else:
+        assert "flagcxDevCommGetIntraRank" in llir
 
 
-def _runtime_verify(output, mem_ptr, comm_ptr, grid, rank, world_size):
+def _runtime_verify(output, device_dptr, grid, rank, world_size, mem_ptr=None, comm_ptr=None):
     dist.barrier()
-    _barrier_d2d_kernel[grid](mem_ptr=mem_ptr, comm_ptr=comm_ptr, out_ptr=output, mesh=DEVICE_MESH)
+    if _USE_RUNTIME_DEVICE_DPTR:
+        _barrier_d2d_kernel_runtime[grid](mem_ptr=mem_ptr, comm_ptr=comm_ptr, out_ptr=output, mesh=DEVICE_MESH)
+    else:
+        _barrier_d2d_kernel[grid](device_dptr=device_dptr, out_ptr=output, mesh=DEVICE_MESH)
 
     torch.get_device_module(DEVICE).synchronize()
 
@@ -86,12 +122,14 @@ class TestD2DBarrier:
             x = (torch.arange(N, dtype=torch.float32, device=DEVICE) + rank * 1000).clone()
 
         device_dptr = tle.create_dist_tensor(x)
-        mem_ptr, comm_ptr = tle.runtime_device_dptr(device_dptr)
+        mem_ptr = comm_ptr = None
+        if _USE_RUNTIME_DEVICE_DPTR:
+            mem_ptr, comm_ptr = tle.runtime_device_dptr(device_dptr)
         output = torch.zeros(N, dtype=torch.float32, device=DEVICE)
 
-        _ir_verify(output, mem_ptr, comm_ptr, grid)
+        _ir_verify(output, device_dptr, grid, mem_ptr=mem_ptr, comm_ptr=comm_ptr)
 
-        _runtime_verify(output, mem_ptr, comm_ptr, grid, rank, world_size)
+        _runtime_verify(output, device_dptr, grid, rank, world_size, mem_ptr=mem_ptr, comm_ptr=comm_ptr)
 
 
 if __name__ == "__main__":
