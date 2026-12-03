@@ -1,0 +1,213 @@
+# Copyright 2025-     FlagOS Contributors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+name: Generate-Skip-List
+
+# Dispatch entry point for this branch's skip list generation.
+#
+# All the machinery lives in template-generate-skip-list.yml on main, which
+# every branch calls: the rounds, baseline publishing, artifact handling and
+# PR creation are identical everywhere. The only branch-specific part is the
+# backend map below, so that is all this file carries.
+#
+# This branch (triton_v3.7.x) builds tsingmicro. Its runner, build recipe and
+# runtime environment are copied from tsingmicro3.7-gems-test.yml so the two
+# stay consistent -- note the LLVM package is tsingmicro-llvm23 here, not the
+# llvm22 that the Triton 3.6 branch uses.
+#
+# The scripts come from the generate-skip-list action pinned @main, so this
+# branch needs no copy of generate_skip_list.py or ci_run_tests.py.
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      BACKENDS:
+        description: >-
+          Comma-separated backends, or "all". This branch supports: tsingmicro.
+        required: true
+        default: 'tsingmicro'
+      RUNNER_OVERRIDES:
+        description: >-
+          Pick which runner a backend is generated on, as
+          "<backend>=<runner-label>" pairs, comma-separated. Leave empty to
+          use the default runner (tsingmicro has only one on this branch).
+        required: false
+        default: ''
+      FLAGGEMS_REF:
+        description: >-
+          FlagGems tag/branch. With REPO_KIND=flaggems this is the library
+          under test; with flaggems-vllm it is the flag_gems dependency that
+          flaggems_vllm imports. Matches tsingmicro3.7-gems-test.yml.
+        required: true
+        default: 'v5.5.0.dev1'
+      FLAGGEMS_URL:
+        description: 'FlagGems git URL'
+        required: false
+        default: 'https://github.com/flagos-ai/FlagGems.git'
+      REPO_KIND:
+        description: 'Operator library kind: flaggems or flaggems-vllm (case-insensitive)'
+        required: false
+        default: 'flaggems'
+      FLAGGEMS_VLLM_REF:
+        description: >-
+          FlagGems-vllm tag/branch to test. Required when REPO_KIND is
+          flaggems-vllm; ignored otherwise.
+        required: false
+        default: ''
+      FLAGGEMS_VLLM_URL:
+        description: 'FlagGems-vllm git URL'
+        required: false
+        default: 'https://github.com/flagos-ai/FlagGems-vllm.git'
+      FLAGTREE_REF:
+        description: 'FlagTree branch/tag to check out and build'
+        required: false
+        default: 'triton_v3.7.x'
+      WINDOW_SIZE:
+        description: 'Cascade look-ahead window W'
+        required: false
+        default: '10'
+      WINDOW_THRESHOLD:
+        description: 'Fail rate in the window that triggers a skip'
+        required: false
+        default: '0.8'
+      FLAKY_ROUNDS:
+        description: 'Consecutive clean rounds required to finish'
+        required: false
+        default: '20'
+      MAX_DETECTION_ROUNDS:
+        description: 'Total round budget across both phases'
+        required: false
+        default: '60'
+      SOURCE_RUN_ID:
+        description: >-
+          Reuse the artifacts of a previous run instead of regenerating. Set
+          this with OPEN_PR to commit a list you have already reviewed,
+          skipping the hour-long generation.
+        required: false
+        default: ''
+      OPEN_PR:
+        description: >-
+          Open a PR with the skip lists. Leave off to only upload them as
+          artifacts and review the result first.
+        type: boolean
+        required: false
+        default: false
+      PUBLISH_BASELINE:
+        description: >-
+          Also publish the final round as the FlagGems baseline on the runner,
+          replacing ~/flaggems_ci/Baseline/best_<library>_<tag>. Only applies to
+          backends whose generation succeeded, and is ignored when SOURCE_RUN_ID
+          is set (no rounds are run in that mode).
+        type: boolean
+        required: false
+        default: false
+
+jobs:
+  # ---------------------------------------------------------------------
+  # Emit this branch's backend map, then hand everything else to the
+  # shared template. Built in Python rather than written as literal JSON
+  # so the build recipe stays readable and the runtime snippet is defined
+  # once.
+  # ---------------------------------------------------------------------
+  backend-map:
+    runs-on: ubuntu-latest
+    if: ${{ github.repository == 'flagos-ai/flagtree' }}
+    outputs:
+      map: ${{ steps.emit.outputs.map }}
+    steps:
+      - name: Emit backend map
+        id: emit
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          # tsingmicro's triton driver reads these at import time, so the same
+          # env must be present on every test round, not only during the
+          # build. Shared between build_cmd and test_env to avoid drift, and
+          # kept identical to tsingmicro3.7-gems-test.yml's
+          # flagtree-build-command / flaggems-pre-command.
+          TSM_RUNTIME = (
+              "export TX8_DEPS_ROOT=~/.flagtree/tsingmicro/tx8_deps\n"
+              "export LLVM_SYSPATH=~/.flagtree/tsingmicro/tsingmicro-llvm23\n"
+              "export LLVM_BINARY_DIR=${LLVM_SYSPATH}/bin\n"
+              "export PYTHONPATH=${LLVM_SYSPATH}/python_packages/mlir_core:$PYTHONPATH\n"
+              "export LD_LIBRARY_PATH=$TX8_DEPS_ROOT/lib:$LD_LIBRARY_PATH\n"
+              "export PATH=${LLVM_BINARY_DIR}:${PATH}"
+          )
+
+          # runner      : self-hosted label
+          # gpu_env     : env var naming the visible devices
+          # build_cmd   : FlagTree build+install
+          # test_env    : runtime-only env, applied to every test round via
+          #               --pre-command
+          BACKENDS = {
+              "tsingmicro": {
+                  "runner": "tsingmicro3.7",
+                  "gpu_env": "TXDA_VISIBLE_DEVICES",
+                  "build_cmd": (
+                      "export FLAGTREE_BACKEND=tsingmicro\n"
+                      'export TRITON_APPEND_CMAKE_ARGS="-DCMAKE_BUILD_TYPE=Release"\n'
+                      f"{TSM_RUNTIME}\n"
+                      "python3 -m pip install . --no-build-isolation -v"
+                  ),
+                  "test_env": TSM_RUNTIME,
+              },
+          }
+
+          out = json.dumps(BACKENDS)
+          print(f"Backend map: {out}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"map={out}\n")
+          PY
+
+  run:
+    needs: backend-map
+    # A called workflow can only downgrade the caller's GITHUB_TOKEN
+    # permissions, never elevate them, so the template's open-pr job needs
+    # these granted here.
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    uses: flagos-ai/FlagTree/.github/workflows/template-generate-skip-list.yml@main
+    with:
+      backend-map: ${{ needs.backend-map.outputs.map }}
+      BACKENDS: ${{ inputs.BACKENDS }}
+      RUNNER_OVERRIDES: ${{ inputs.RUNNER_OVERRIDES }}
+      FLAGGEMS_REF: ${{ inputs.FLAGGEMS_REF }}
+      FLAGGEMS_URL: ${{ inputs.FLAGGEMS_URL }}
+      REPO_KIND: ${{ inputs.REPO_KIND }}
+      FLAGGEMS_VLLM_REF: ${{ inputs.FLAGGEMS_VLLM_REF }}
+      FLAGGEMS_VLLM_URL: ${{ inputs.FLAGGEMS_VLLM_URL }}
+      FLAGTREE_REF: ${{ inputs.FLAGTREE_REF }}
+      WINDOW_SIZE: ${{ inputs.WINDOW_SIZE }}
+      WINDOW_THRESHOLD: ${{ inputs.WINDOW_THRESHOLD }}
+      FLAKY_ROUNDS: ${{ inputs.FLAKY_ROUNDS }}
+      MAX_DETECTION_ROUNDS: ${{ inputs.MAX_DETECTION_ROUNDS }}
+      SOURCE_RUN_ID: ${{ inputs.SOURCE_RUN_ID }}
+      OPEN_PR: ${{ inputs.OPEN_PR }}
+      PUBLISH_BASELINE: ${{ inputs.PUBLISH_BASELINE }}
+    # BOT_PAT_TOKEN is required to push under .github/workflows/; inherit also
+    # carries the Feishu credentials other steps may use.
+    secrets: inherit
