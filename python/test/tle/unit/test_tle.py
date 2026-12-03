@@ -452,6 +452,41 @@ class TestWarpSpecializeFrontend:
         assert isinstance(args[0], tl.tuple)
         assert flatten_values_to_ir(args) == [handle]
 
+    def test_constexpr_leaf_inside_tuple_survives(self):
+        """A compile-time leaf nested in a tuple argument must stay wrapped.
+
+        Regression for a ``warp_specialize`` partition argument shaped like
+        ``(out, (tl.constexpr(mesh), 1))``.  ``_unwrap_warp_specialize_values``
+        strips constexpr leaves recursively, and ``normalize`` used to restore
+        them only for top-level arguments.  A bare ``device_mesh`` leaf then
+        failed on ``.type`` while building the default partition call and on
+        ``._flatten_ir`` while flattening the worker partition.
+        """
+        from triton.experimental.tle.language.gpu.core import _as_call_args
+        from triton.compiler.code_generator import _is_constexpr, flatten_values_to_ir
+        from triton._utils import find_paths_if, get_iterable_path
+
+        handle = object()
+        value = tl.tensor(handle, tl.int32)
+        mesh = tle.device_mesh({"block_cluster": [("cluster_x", 2)]})
+        nested = tl.tuple([tl.constexpr(mesh), tl.constexpr(1)])
+        args = _as_call_args((tl.tuple([value, nested]), ))
+
+        assert isinstance(args[0], tl.tuple)
+        leaf = args[0].values[1].values[0]
+        assert isinstance(leaf, tl.constexpr)
+        assert leaf.value is mesh
+
+        # Worker partition: only the tensor is a runtime capture; compile-time
+        # leaves must never reach _flatten_ir.
+        assert flatten_values_to_ir(args) == [handle]
+
+        # Default partition: call_JitFunction derives IR types only from the
+        # non-constexpr paths, so it must not touch device_mesh.type.
+        args_path = find_paths_if(args, lambda _, x: not _is_constexpr(x))
+        args_val = [get_iterable_path(args, path) for path in args_path]
+        assert [arg.type for arg in args_val] == [value.type]
+
     def test_worker_captures_are_deduplicated_across_endpoints(self):
         shared_k = object()
         shared_tail = object()

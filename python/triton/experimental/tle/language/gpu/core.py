@@ -237,6 +237,15 @@ def _as_call_args(args):
         raise ValueError(f"warp_specialize function arguments must be a tuple, got {type(args).__name__}")
 
     def normalize(arg):
+        # A tl.tuple is an IR container, not a static value: recurse so compile-
+        # time leaves that _unwrap_warp_specialize_values stripped (e.g. a
+        # ``constexpr(mesh)`` nested in the argument tuple) are re-wrapped as
+        # constexpr, while tensor leaves stay IR values that get captured.  Reuse
+        # the original tuple type; it already marks each compile-time slot as
+        # constexpr_type, so rebuilding does not need to re-derive it (which
+        # would ask a bare device_mesh for ``.type``).
+        if isinstance(arg, tl.tuple):
+            return tl.tuple([normalize(item) for item in arg.values], arg.type)
         if isinstance(arg, (tl.dtype, float, int, bool, str, builtins.tuple)) or isinstance(
                 getattr(arg, "type", None), tl.constexpr_type):
             return tl.constexpr(arg)
