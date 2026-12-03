@@ -165,6 +165,35 @@ def _pack_fp8(q, BLOCK_H: tl.constexpr):
 
 
 @triton.jit
+def _pack_bf16(y, BLOCK_N: tl.constexpr):
+    # two 16-bit elements per int32 (little-endian)
+    u2 = tl.reshape(y.to(tl.uint16, bitcast=True).to(tl.int32), (BLOCK_N // 2, 2))
+    return tl.sum(u2 << (tl.arange(0, 2) * 16)[None, :], axis=1)
+
+
+@triton.jit
+def _quant_row_min_scale(y, mask, FP8_MAX: tl.constexpr, SCALE_MIN: tl.constexpr):
+    s = tl.maximum(tl.max(tl.where(mask, tl.abs(y), 0.0)) / FP8_MAX, SCALE_MIN)
+    return tl.clamp(y * (1.0 / s), -FP8_MAX, FP8_MAX), s
+
+
+@triton.jit
+def _scatter_qkv_fp8_row(
+    q_fp8_32, q_scale_32, kv_32, kpe_32, kw_32, row, v, wc,
+    Q4: tl.constexpr, KV2: tl.constexpr, R2: tl.constexpr, KW2: tl.constexpr,
+    OFF_KV: tl.constexpr, OFF_KPE: tl.constexpr, OFF_KW: tl.constexpr, OFF_S: tl.constexpr,
+    HAS_KW: tl.constexpr,
+):
+    tl.store(q_fp8_32 + row * Q4 + wc, v, mask=wc < Q4)
+    tl.store(kv_32 + row * KV2 + (wc - OFF_KV), v, mask=(wc >= OFF_KV) & (wc < OFF_KPE))
+    if R2 > 0:
+        tl.store(kpe_32 + row * R2 + (wc - OFF_KPE), v, mask=(wc >= OFF_KPE) & (wc < OFF_KW))
+    if HAS_KW:
+        tl.store(kw_32 + row * KW2 + (wc - OFF_KW), v, mask=(wc >= OFF_KW) & (wc < OFF_S))
+    tl.store(q_scale_32 + row + wc * 0, v, mask=wc == OFF_S)
+
+
+@triton.jit
 def _store_quant_row(q32_ptr, s32_ptr, row, v, wc, H4: tl.constexpr):
     # v: the H4 + 1 words of a received row
     tl.store(q32_ptr + row * H4 + wc, v, mask=wc < H4)
@@ -495,6 +524,205 @@ def qkv_norm_ag_kernel(
         _epoch_end(call_state_ptr, seq, base, WORLD - 1, DEVICE_EPOCH)
 
 
+@triton.jit(do_not_specialize=[
+    "num_tokens", "chunk", "slot_words", "parity_words", "flag_off", "host_parity", "host_base", "rank", "nchan",
+    "q_eps", "kv_eps", "max_spin"
+])
+def qkv_norm_fp8_ag_kernel(
+    qkv_ptr,  # [rows of this rank, Q + KV + R_PE] bf16/fp16
+    kw_ptr,  # [rows of this rank, KW] bf16/fp16 (unused if not HAS_KW)
+    qw_ptr,  # [Q]
+    kvw_ptr,  # [KV]
+    q_fp8_ptr,  # [T, Q] float8_e4m3fn
+    q_scale_ptr,  # [T, 1] float32
+    kv_ptr,  # [T, KV] dt
+    kpe_ptr,  # [T, R_PE] dt
+    kw_out_ptr,  # [T, KW] dt (unused if not HAS_KW)
+    buf32_ptr,  # local data slots viewed as int32
+    flag_ptr,  # local flags: [pid] for ring, [pid, source slot] for twoshot
+    peer_ptr,  # int64 [W], every rank's buffer (IPC path)
+    order_ptr,  # int32 [C, W], ring of every channel
+    pos_ptr,  # int32 [C], my position in every ring
+    err_ptr,  # int32 [1], wait timeouts
+    dist_ctx: tl.constexpr,  # FlagCX window (TLE path)
+    num_tokens,
+    chunk,
+    slot_words,  # int32 words per peer slot
+    flag_off,
+    parity_words,  # int32 words of one parity of data slots
+    call_state_ptr,  # int32 [4] seq, base, arrivals (graph mode)
+    host_parity,  # eager mode: parity and flag base of this call (int32, wraps)
+    host_base,
+    rank,
+    nchan,
+    q_eps,
+    kv_eps,
+    max_spin,
+    WORLD: tl.constexpr,
+    TWO_SHOT: tl.constexpr,
+    Q: tl.constexpr,
+    KV: tl.constexpr,
+    R_PE: tl.constexpr,
+    KW: tl.constexpr,
+    HAS_KW: tl.constexpr,
+    ROW_W: tl.constexpr,  # 16B-aligned int32 words per wire row
+    BLOCK_Q: tl.constexpr,
+    BLOCK_KV: tl.constexpr,
+    BLOCK_R2: tl.constexpr,
+    BLOCK_KW2: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    SCALE_MIN: tl.constexpr,
+    PEER_PTR: tl.constexpr,
+    RECV_LOAD: tl.constexpr,
+    REMOTE_STORE: tl.constexpr,
+    SIGNAL: tl.constexpr,
+    WAIT: tl.constexpr,
+    DEVICE_EPOCH: tl.constexpr,  # graph mode
+):
+    pid = tl.program_id(0)
+    G = tl.num_programs(0)
+    dt = kv_ptr.dtype.element_ty
+    qt = q_fp8_ptr.dtype.element_ty
+
+    QKV_STRIDE: tl.constexpr = Q + KV + R_PE
+    Q4: tl.constexpr = Q // 4
+    KV2: tl.constexpr = KV // 2
+    R2: tl.constexpr = R_PE // 2
+    KW2: tl.constexpr = KW // 2
+    OFF_Q: tl.constexpr = 0
+    OFF_KV: tl.constexpr = Q4
+    OFF_KPE: tl.constexpr = Q4 + KV2
+    OFF_KW: tl.constexpr = Q4 + KV2 + R2
+    OFF_S: tl.constexpr = Q4 + KV2 + R2 + KW2
+
+    seq, parity, base = _epoch_begin(call_state_ptr, host_parity, host_base, DEVICE_EPOCH)
+    pe_w = parity.to(tl.int64) * parity_words
+    se_w = slot_words.to(tl.int64)
+    mine_w = buf32_ptr + pe_w
+    if not TWO_SHOT:
+        c = pid % nchan
+        p = tl.load(pos_ptr + c)
+        ring = order_ptr + c * WORLD
+        nxt_rank = tl.load(ring + (p + 1) % WORLD)
+        my_flag = flag_ptr + pid
+        succ_flag = PEER_PTR(dist_ctx, peer_ptr, nxt_rank, tl.int32, flag_off + pid)
+        nxt_w = PEER_PTR(dist_ctx, peer_ptr, nxt_rank, tl.int32, pe_w)
+
+    q_fp8_32 = q_fp8_ptr.to(tl.pointer_type(tl.int32))
+    q_scale_32 = q_scale_ptr.to(tl.pointer_type(tl.int32))
+    kv_32 = kv_ptr.to(tl.pointer_type(tl.int32))
+    kpe_32 = kpe_ptr.to(tl.pointer_type(tl.int32))
+    kw_out_32 = kw_out_ptr.to(tl.pointer_type(tl.int32))
+    qkv_32 = qkv_ptr.to(tl.pointer_type(tl.int32))
+    kw_in_32 = kw_ptr.to(tl.pointer_type(tl.int32))
+
+    qc = tl.arange(0, BLOCK_Q)
+    qm = qc < Q
+    qi = tl.arange(0, BLOCK_Q // 4)
+    qm4 = qi < Q4
+    wq = tl.load(qw_ptr + qc, mask=qm, other=0.0).to(tl.float32)
+
+    kvc = tl.arange(0, BLOCK_KV)
+    kvm = kvc < KV
+    kvi = tl.arange(0, BLOCK_KV // 2)
+    kvm2 = kvi < KV2
+    wkv = tl.load(kvw_ptr + kvc, mask=kvm, other=0.0).to(tl.float32)
+
+    ri = tl.arange(0, BLOCK_R2)
+    rm = ri < R2
+    kwi = tl.arange(0, BLOCK_KW2)
+    kwm = kwi < KW2
+
+    mb = tl.minimum(rank * chunk, num_tokens)
+    mn = tl.minimum((rank + 1) * chunk, num_tokens) - mb
+    for lr in range(pid, mn, G):
+        lr64 = lr.to(tl.int64)
+        g_row = (mb + lr).to(tl.int64)
+        r_w = lr64 * ROW_W
+
+        # q_c: FP32 RMSNorm -> per-token FP8 quant
+        x_q = tl.load(qkv_ptr + lr64 * QKV_STRIDE + qc, mask=qm, other=0.0).to(tl.float32)
+        rq = tl.rsqrt(tl.sum(x_q * x_q) / Q + q_eps)
+        q_val, q_sc = _quant_row_min_scale(x_q * rq * wq, qm, FP8_MAX, SCALE_MIN)
+        q_words = _pack_fp8(q_val.to(qt), BLOCK_Q)
+        sc_word = q_sc.to(tl.int32, bitcast=True)
+        tl.store(q_fp8_32 + g_row * Q4 + qi, q_words, mask=qm4)
+        tl.store(q_scale_ptr + g_row, q_sc)
+
+        # kv_c: FP32 RMSNorm -> BF16/FP16
+        x_kv = tl.load(qkv_ptr + lr64 * QKV_STRIDE + Q + kvc, mask=kvm, other=0.0).to(tl.float32)
+        rkv = tl.rsqrt(tl.sum(x_kv * x_kv) / KV + kv_eps)
+        kv_words = _pack_bf16((x_kv * rkv * wkv).to(dt), BLOCK_KV)
+        tl.store(kv_32 + g_row * KV2 + kvi, kv_words, mask=kvm2)
+
+        # k_pe: passthrough BF16/FP16 as int32 words
+        if R2 > 0:
+            kpe_words = tl.load(qkv_32 + lr64 * (QKV_STRIDE // 2) + (Q + KV) // 2 + ri, mask=rm)
+            tl.store(kpe_32 + g_row * R2 + ri, kpe_words, mask=rm)
+
+        # kw (optional indexer wk_weights_proj): passthrough BF16/FP16 as int32 words
+        if HAS_KW:
+            kw_words = tl.load(kw_in_32 + lr64 * KW2 + kwi, mask=kwm)
+            tl.store(kw_out_32 + g_row * KW2 + kwi, kw_words, mask=kwm)
+
+        if TWO_SHOT:
+            for d in range(1, WORLD):
+                peer = (rank + d) % WORLD
+                dst = PEER_PTR(dist_ctx, peer_ptr, peer, tl.int32, pe_w + (d - 1) * se_w) + r_w
+                REMOTE_STORE(dst + OFF_Q + qi, q_words, mask=qm4)
+                REMOTE_STORE(dst + OFF_KV + kvi, kv_words, mask=kvm2)
+                if R2 > 0:
+                    REMOTE_STORE(dst + OFF_KPE + ri, kpe_words, mask=rm)
+                if HAS_KW:
+                    REMOTE_STORE(dst + OFF_KW + kwi, kw_words, mask=kwm)
+                REMOTE_STORE(dst + OFF_S, sc_word, mask=True)
+        else:
+            dst = nxt_w + r_w
+            REMOTE_STORE(dst + OFF_Q + qi, q_words, mask=qm4)
+            REMOTE_STORE(dst + OFF_KV + kvi, kv_words, mask=kvm2)
+            if R2 > 0:
+                REMOTE_STORE(dst + OFF_KPE + ri, kpe_words, mask=rm)
+            if HAS_KW:
+                REMOTE_STORE(dst + OFF_KW + kwi, kw_words, mask=kwm)
+            REMOTE_STORE(dst + OFF_S, sc_word, mask=True)
+
+    wc = tl.arange(0, BLOCK_W)
+    if TWO_SHOT:
+        flags = pid * (WORLD - 1)
+        for d in range(1, WORLD):
+            peer = (rank + d) % WORLD
+            SIGNAL(PEER_PTR(dist_ctx, peer_ptr, peer, tl.int32, flag_off + flags + d - 1), base + 1)
+        for d in range(1, WORLD):
+            WAIT(flag_ptr + flags + (d - 1), base + 1, err_ptr, max_spin)
+            owner = (rank + WORLD - d) % WORLD
+            begin = tl.minimum(owner * chunk, num_tokens)
+            rows = tl.minimum((owner + 1) * chunk, num_tokens) - begin
+            for lr in range(pid, rows, G):
+                r_w = lr.to(tl.int64) * ROW_W
+                v = RECV_LOAD(mine_w + (d - 1) * se_w + r_w + wc, mask=wc <= OFF_S)
+                _scatter_qkv_fp8_row(q_fp8_32, q_scale_32, kv_32, kpe_32, kw_out_32, (begin + lr).to(tl.int64), v, wc,
+                                     Q4, KV2, R2, KW2, OFF_KV, OFF_KPE, OFF_KW, OFF_S, HAS_KW)
+        _epoch_end(call_state_ptr, seq, base, 1, DEVICE_EPOCH)
+    else:
+        SIGNAL(succ_flag, base + 1)
+        for t in range(1, WORLD):
+            WAIT(my_flag, base + t, err_ptr, max_spin)
+            k = tl.load(ring + (p + WORLD - t) % WORLD)
+            b = tl.minimum(k * chunk, num_tokens)
+            n = tl.minimum((k + 1) * chunk, num_tokens) - b
+            for lr in range(pid, n, G):
+                r_w = lr.to(tl.int64) * ROW_W
+                v = RECV_LOAD(mine_w + (t - 1) * se_w + r_w + wc, mask=wc <= OFF_S)
+                _scatter_qkv_fp8_row(q_fp8_32, q_scale_32, kv_32, kpe_32, kw_out_32, (b + lr).to(tl.int64), v, wc,
+                                     Q4, KV2, R2, KW2, OFF_KV, OFF_KPE, OFF_KW, OFF_S, HAS_KW)
+                if t < WORLD - 1:
+                    REMOTE_STORE(nxt_w + t * se_w + r_w + wc, v, mask=wc <= OFF_S)
+            if t < WORLD - 1:
+                SIGNAL(succ_flag, base + t + 1)
+        _epoch_end(call_state_ptr, seq, base, WORLD - 1, DEVICE_EPOCH)
+
+
 def ppu810e_rings(phys_ids: Sequence[int]) -> List[List[int]]:
     """pccl's 810E rings restricted to the PPUs of the group (rank i = phys_ids[i]).
     Keeps the rings whose every hop is still an ICN link; returns rank-space rings."""
@@ -540,6 +768,7 @@ class _Platform:
     device_type = "cuda"
     ipc_supported = True
     tle_supported = True
+    fp8_supported = False
     recv_load = staticmethod(_recv_load)
     remote_store = staticmethod(_remote_store)
     signal = staticmethod(_signal)
@@ -650,8 +879,9 @@ class PpuPlatform(_Platform):
 
 class HcuPlatform(_Platform):
     name, soname, prefix = "hcu", "libamdhip64.so", "hip"
-    default_mode = "twoshot"
+    default_mode = "ring"
     tle_supported = False
+    fp8_supported = True
 
     def num_warps(self, block):
         # BW1101 uses 64 lanes per wave: four waves give 256 threads per program.
@@ -958,6 +1188,8 @@ class fused_rs_add_rms_norm_ag:
             raise ValueError(f"residual must hold rows [{b}, {e}), got {tuple(residual.shape)}")
         if not (x.is_contiguous() and residual.is_contiguous() and weight.is_contiguous()):
             raise ValueError("tensors must be contiguous")
+        if quant and not comm.platform.fp8_supported:
+            raise NotImplementedError(f"{comm.platform.name}: fp8 quant AG is only enabled on fp8_supported platforms")
         if quant and not (gather and x.element_size() == 2 and H % 4 == 0):
             # a row is H / 4 int32 words + a scale, and has to fit the H 16-bit elements of a slot row
             raise ValueError("quant needs gather=True, a 16-bit x and H % 4 == 0")
@@ -1005,7 +1237,7 @@ class fused_rs_add_rms_norm_ag:
             BLOCK_H=BLOCK_H,
             DO_AG=gather,
             QUANT=quant,
-            FP8_MAX=torch.finfo(torch.float8_e4m3fn).max,
+            FP8_MAX=torch.finfo(torch.float8_e4m3fn).max if quant else 1.0,
             BLOCK_W=triton.next_power_of_2(H // 4 + 1),
             num_warps=comm.platform.num_warps(BLOCK_H),
             **epoch,
@@ -1105,6 +1337,148 @@ class fused_qkv_norm_ag:
             **comm.launch_args(),
         )
         return out
+
+
+class fused_qkv_norm_fp8_ag:
+    """HCU FP8 launcher of ``qkv_norm_fp8_ag_kernel`` on a ``RingComm``.
+
+    Each rank holds its local rows [b, e) of qkv_a ([e - b, Q + KV + R_pe], 16-bit) and optional
+    indexer kw ([e - b, KW], 16-bit). RMSNorm + per-token FP8 quantizes q_c, RMSNorms kv_c (bf16),
+    passes k_pe and kw through (bf16), all-gathers them in one 16B-aligned int32 wire row, and
+    scatters directly into contiguous per-field outputs (q_fp8, q_scale, kv_out, kpe_out, kw_out).
+    """
+
+    @staticmethod
+    def row_words(q_dim: int, kv_dim: int, kpe_dim: int, kw_dim: int = 0) -> int:
+        raw = q_dim // 4 + kv_dim // 2 + kpe_dim // 2 + kw_dim // 2 + 1
+        return triton.cdiv(raw, 4) * 4
+
+    @staticmethod
+    def parity_bytes(world_size: int, max_tokens: int, q_dim: int, kv_dim: int, kpe_dim: int,
+                     kw_dim: int = 0) -> int:
+        rw = fused_qkv_norm_fp8_ag.row_words(q_dim, kv_dim, kpe_dim, kw_dim)
+        return (world_size - 1) * triton.cdiv(max_tokens, world_size) * rw * 4
+
+    def __init__(self, comm: RingComm, max_tokens: int, q_dim: int, kv_dim: int, kpe_dim: int,
+                 kw_dim: int = 0, dtype: torch.dtype = torch.bfloat16):
+        if not comm.platform.fp8_supported:
+            raise NotImplementedError(f"{comm.platform.name}: fused_qkv_norm_fp8_ag is only enabled on fp8_supported platforms")
+        W = comm.world_size
+        if torch.empty((), dtype=dtype).element_size() != 2:
+            raise ValueError(f"fused_qkv_norm_fp8_ag needs a 16-bit dtype, got {dtype}")
+        if q_dim <= 0 or kv_dim <= 0 or kpe_dim < 0 or kw_dim < 0:
+            raise ValueError(f"bad dims q={q_dim} kv={kv_dim} kpe={kpe_dim} kw={kw_dim}")
+        if q_dim % 4 or kv_dim % 2 or kpe_dim % 2 or kw_dim % 2:
+            raise ValueError(f"alignment: q%4==0 and kv,kpe,kw%2==0 required, got {q_dim},{kv_dim},{kpe_dim},{kw_dim}")
+        if self.parity_bytes(W, max_tokens, q_dim, kv_dim, kpe_dim, kw_dim) > comm.parity_bytes:
+            raise ValueError("comm buffer too small for this op")
+        self.comm, self.dtype, self.max_tokens = comm, dtype, max_tokens
+        self.q_dim, self.kv_dim, self.kpe_dim, self.kw_dim = q_dim, kv_dim, kpe_dim, kw_dim
+        self.qkv_dim = q_dim + kv_dim + kpe_dim
+        self._row_words = self.row_words(q_dim, kv_dim, kpe_dim, kw_dim)
+        self.slot_words = triton.cdiv(max_tokens, W) * self._row_words
+        self.parity_words = comm.parity_bytes // 4
+        self.data32 = comm.data(torch.int32)
+
+    def __call__(
+        self,
+        qkv: torch.Tensor,
+        num_tokens: int,
+        q_weight: torch.Tensor,
+        q_eps: float,
+        kv_weight: torch.Tensor,
+        kv_eps: float,
+        kw: Optional[torch.Tensor] = None,
+        q_fp8: Optional[torch.Tensor] = None,
+        q_scale: Optional[torch.Tensor] = None,
+        kv_out: Optional[torch.Tensor] = None,
+        kpe_out: Optional[torch.Tensor] = None,
+        kw_out: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        comm = self.comm
+        T, W = num_tokens, comm.world_size
+        b, e = comm.row_range(T)
+        has_kw = self.kw_dim > 0
+        if tuple(qkv.shape) != (e - b, self.qkv_dim) or qkv.dtype != self.dtype:
+            raise ValueError(f"qkv must be [{e - b}, {self.qkv_dim}] {self.dtype}, got {tuple(qkv.shape)} {qkv.dtype}")
+        if has_kw:
+            if kw is None or tuple(kw.shape) != (e - b, self.kw_dim) or kw.dtype != self.dtype:
+                raise ValueError(f"kw must be [{e - b}, {self.kw_dim}] {self.dtype}")
+            if not kw.is_contiguous():
+                raise ValueError("kw must be contiguous")
+        elif kw is not None:
+            raise ValueError("kw provided for op with kw_dim == 0")
+        if T > self.max_tokens:
+            raise ValueError(f"{T} tokens > max_tokens {self.max_tokens}")
+        if q_weight.numel() != self.q_dim or kv_weight.numel() != self.kv_dim:
+            raise ValueError("weights do not match q_dim / kv_dim")
+        if not (qkv.is_contiguous() and q_weight.is_contiguous() and kv_weight.is_contiguous()):
+            raise ValueError("tensors must be contiguous")
+
+        dev = qkv.device
+        q_fp8 = torch.empty((T, self.q_dim), dtype=torch.float8_e4m3fn, device=dev) if q_fp8 is None else q_fp8
+        q_scale = torch.empty((T, 1), dtype=torch.float32, device=dev) if q_scale is None else q_scale
+        kv_out = torch.empty((T, self.kv_dim), dtype=self.dtype, device=dev) if kv_out is None else kv_out
+        kpe_out = torch.empty((T, self.kpe_dim), dtype=self.dtype, device=dev) if kpe_out is None else kpe_out
+        kw_out = (torch.empty((T, self.kw_dim), dtype=self.dtype, device=dev) if kw_out is None else kw_out) if has_kw else None
+        if T == 0:
+            return q_fp8, q_scale, kv_out, kpe_out, kw_out
+
+        epoch = comm.call_args(1 if comm.mode == "twoshot" else W - 1)
+        nchan, grid = comm.launch_shape(T)
+        BLOCK_Q = triton.next_power_of_2(self.q_dim)
+        BLOCK_KV = triton.next_power_of_2(self.kv_dim)
+        BLOCK_R2 = triton.next_power_of_2(max(1, self.kpe_dim // 2))
+        BLOCK_KW2 = triton.next_power_of_2(max(1, self.kw_dim // 2))
+        BLOCK_W = triton.next_power_of_2(self._row_words)
+        fp8_max = torch.finfo(torch.float8_e4m3fn).max
+        scale_min = 1.0 / (fp8_max * 512.0)
+
+        comm.platform.kernel(qkv_norm_fp8_ag_kernel)[(grid, )](
+            qkv if qkv.numel() else kv_out,
+            kw if (has_kw and kw.numel()) else kv_out,
+            q_weight,
+            kv_weight,
+            q_fp8,
+            q_scale,
+            kv_out,
+            kpe_out if kpe_out.numel() else kv_out,
+            kw_out if has_kw else kv_out,
+            self.data32,
+            comm.flags,
+            comm.peers,
+            comm.order,
+            comm.pos,
+            comm.err,
+            num_tokens=T,
+            chunk=triton.cdiv(T, W),
+            slot_words=self.slot_words,
+            parity_words=self.parity_words,
+            flag_off=comm.flag_off,
+            rank=comm.rank,
+            nchan=nchan,
+            q_eps=q_eps,
+            kv_eps=kv_eps,
+            max_spin=comm.max_spin,
+            WORLD=W,
+            Q=self.q_dim,
+            KV=self.kv_dim,
+            R_PE=self.kpe_dim,
+            KW=self.kw_dim,
+            HAS_KW=has_kw,
+            ROW_W=self._row_words,
+            BLOCK_Q=BLOCK_Q,
+            BLOCK_KV=BLOCK_KV,
+            BLOCK_R2=BLOCK_R2,
+            BLOCK_KW2=BLOCK_KW2,
+            BLOCK_W=BLOCK_W,
+            FP8_MAX=fp8_max,
+            SCALE_MIN=scale_min,
+            num_warps=comm.platform.num_warps(max(BLOCK_Q, BLOCK_W)),
+            **epoch,
+            **comm.launch_args(),
+        )
+        return q_fp8, q_scale, kv_out, kpe_out, kw_out
 
 
 # ---- references and benchmark ----
@@ -1210,6 +1584,54 @@ def _check_qkv(op, T, qw, kvw, eps, seed):
     torch.testing.assert_close(out, ref.to(dt), atol=5e-2, rtol=5e-2)
 
 
+def _check_qkv_fp8(op, T, qw, kvw, eps, seed):
+    comm = op.comm
+    W = comm.world_size
+    b, e = comm.row_range(T)
+    Q, KV, R_PE, KW, dt = op.q_dim, op.kv_dim, op.kpe_dim, op.kw_dim, op.dtype
+    full_qkv = _shared_input(T, Q + KV + R_PE, dt, seed)
+    full_kw = _shared_input(T, KW, dt, seed + 101) if KW else None
+    q_fp8, q_scale, kv_out, kpe_out, kw_out = op(
+        full_qkv[b:e].contiguous(), T, qw, eps, kvw, eps,
+        kw=full_kw[b:e].contiguous() if KW else None,
+    )
+    torch.cuda.synchronize()
+    tag = f"T={T} KW={KW} qkv norm+fp8+ag"
+    checks = [("q_fp8", q_fp8), ("q_scale", q_scale), ("kv_out", kv_out), ("kpe_out", kpe_out)]
+    if KW:
+        checks.append(("kw_out", kw_out))
+    for name, t in checks:
+        raw = t.view(torch.uint8).contiguous() if t.dtype == torch.float8_e4m3fn else t.contiguous()
+        gathered = [torch.empty_like(raw) for _ in range(W)]
+        dist.all_gather(gathered, raw)
+        if not all(torch.equal(a, gathered[0]) for a in gathered):
+            raise AssertionError(f"{tag}: ranks hold different {name}")
+    if T == 0:
+        return
+    ref_q = _rms(full_qkv[:, :Q].float(), qw, eps)
+    ref_kv = _rms(full_qkv[:, Q:Q + KV].float(), kvw, eps).to(dt)
+    torch.testing.assert_close(kv_out, ref_kv, atol=5e-2, rtol=5e-2)
+    if R_PE and not torch.equal(kpe_out, full_qkv[:, Q + KV:Q + KV + R_PE]):
+        raise AssertionError(f"{tag}: kpe mismatch")
+    if KW and not torch.equal(kw_out, full_kw):
+        raise AssertionError(f"{tag}: kw mismatch")
+    fmax = torch.finfo(torch.float8_e4m3fn).max
+    smin = 1.0 / (fmax * 512.0)
+    ref_s = (ref_q.abs().amax(-1, keepdim=True) / fmax).clamp_min(smin)
+    quotient = (ref_q * (1.0 / ref_s)).clamp(-fmax, fmax)
+    ref_q8 = quotient.to(torch.float8_e4m3fn)
+    if (ref_s - q_scale).abs().div(ref_s).max().item() > 1e-4:
+        raise AssertionError(f"{tag}: q_scale differs from reference")
+    differ = ref_q8.float() != q_fp8.float()
+    rb, gb = ref_q8.view(torch.uint8).short(), q_fp8.view(torch.uint8).short()
+    adjacent = (((rb & 0x7F) - (gb & 0x7F)).abs() == 1) & ((rb ^ gb) & 0x80 == 0)
+    midpoint = (ref_q8.float() + q_fp8.float()) / 2
+    on_tie = (quotient - midpoint).abs() <= 1e-4 * midpoint.abs()
+    bad = differ & ~(adjacent & on_tie)
+    if bad.any():
+        raise AssertionError(f"{tag}: {bad.sum().item()} / {q_fp8.numel()} q_fp8 codes differ away from a rounding tie")
+
+
 def _bench(fn, iters, reps=7, warmup=5):
     """us per call: median over reps of `iters` back-to-back calls, max over ranks."""
     for _ in range(warmup):
@@ -1263,6 +1685,8 @@ def main():
         raise ValueError("This tutorial is designed for a single node")
     H = int(os.environ.get("H", "7168"))
     Q, KV, D = (int(os.environ.get(k, v)) for k, v in (("Q", "1536"), ("KV", "512"), ("D", "2112")))
+    R_PE = D - Q - KV
+    KW = int(os.environ.get("KW", "160"))
     dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}[os.environ.get("DTYPE", "bf16").lower()]
     tokens = [int(t) for t in os.environ.get("TOKENS", "1,8,32,128,512,2048,8192").split(",")]
     iters = int(os.environ.get("ITERS", "20"))
@@ -1271,9 +1695,12 @@ def main():
     eps = 1e-6
     rings, ring_kind = _default_rings(platform, W0)
 
+    pb = max(fused_rs_add_rms_norm_ag.parity_bytes(W0, T_max, H, dtype),
+             fused_qkv_norm_ag.parity_bytes(W0, T_max, D, dtype))
+    if platform.fp8_supported:
+        pb = max(pb, fused_qkv_norm_fp8_ag.parity_bytes(W0, T_max, Q, KV, R_PE, KW))
     comm = RingComm(
-        max(fused_rs_add_rms_norm_ag.parity_bytes(W0, T_max, H, dtype),
-            fused_qkv_norm_ag.parity_bytes(W0, T_max, D, dtype)),
+        pb,
         platform=platform,
         peer=os.environ.get("PEER", "auto"),
         rings=rings,
@@ -1283,6 +1710,8 @@ def main():
     log = print if rank == 0 else (lambda *a, **k: None)
     rs = fused_rs_add_rms_norm_ag(comm, T_max, H, dtype)
     qkv = fused_qkv_norm_ag(comm, T_max, Q, KV, D, dtype)
+    qkv_fp8 = fused_qkv_norm_fp8_ag(comm, T_max, Q, KV, R_PE, 0, dtype) if platform.fp8_supported else None
+    qkv_fp8_kw = fused_qkv_norm_fp8_ag(comm, T_max, Q, KV, R_PE, KW, dtype) if (platform.fp8_supported and KW) else None
     log(f"{platform.name} {platform.api.get_device_name()} W={W} {dtype} H={H} Q/KV/D={Q}/{KV}/{D} max_tokens={T_max} "
         f"peer={'tle' if comm.use_tle else 'ipc'} mode={comm.mode} rings={ring_kind}({len(comm.rings)}) "
         f"nchannels={comm.nchannels} SMs={comm.max_programs} buffer={comm.buf.numel() / 2**20:.0f} MiB")
@@ -1293,18 +1722,23 @@ def main():
     kvw = torch.randn(KV, dtype=dtype, device="cuda", generator=gw)
 
     # odd sizes cover empty trailing ranks; growing then shrinking T changes the grid between
-    # calls; the three ops interleave on the shared buffer, parity and flags
+    # calls; the ops interleave on the shared buffer, parity and flags
     sizes = sorted({1, W - 1, W + 1, 37, 513, T_max} - {0})
     for T in sizes + sizes[::-1]:
         _check_rs(rs, T, weight, eps, gather=True, seed=1)
         _check_qkv(qkv, T, qw, kvw, eps, seed=2)
         _check_rs(rs, T, weight, eps, gather=False, seed=3)
-        _check_quant(rs, T, weight, eps, seed=4)
+        if platform.fp8_supported:
+            _check_quant(rs, T, weight, eps, seed=4)
+            _check_qkv_fp8(qkv_fp8, T, qw, kvw, eps, seed=5)
+            if qkv_fp8_kw is not None:
+                _check_qkv_fp8(qkv_fp8_kw, T, qw, kvw, eps, seed=6)
     errs = torch.tensor(comm.errors(), device="cuda")
     dist.all_reduce(errs)
     if errs.item():
         raise RuntimeError(f"{errs.item()} wait timeouts")
-    log(f"correctness: rs+norm+ag / qkv norm+ag / rs+norm / rs+norm+fp8 ag, T={sizes} up and down: pass")
+    fp8_msg = " / rs+norm+fp8 ag / qkv norm+fp8+ag" if platform.fp8_supported else ""
+    log(f"correctness: rs+norm+ag / qkv norm+ag / rs+norm{fp8_msg}, T={sizes} up and down: pass")
 
     fg = None
     fg_path = os.environ.get("COMPARE_FLAGGEMS")
@@ -1349,8 +1783,22 @@ def main():
         r = {"T": T}
         r["tle_rs_norm_ag_us"] = _bench(lambda: rs(x, residual, weight, eps, out=out), iters)
         r["tle_rs_norm_us"] = _bench(lambda: rs(x, residual, weight, eps, out=out_s, gather=False), iters)
-        r["tle_rs_norm_fp8_ag_us"] = _bench(lambda: rs(x, residual, weight, eps, out=out_s, quant=True), iters)
         r["tle_qkv_norm_ag_us"] = _bench(lambda: qkv(xq, T, qw, eps, kvw, eps, out=qkv_out), iters)
+        if platform.fp8_supported:
+            xkw = _shared_input(T, KW, dtype, 11)[b:e].contiguous() if KW else None
+            q_fp8_out = torch.empty(T, Q, dtype=torch.float8_e4m3fn, device="cuda")
+            q_sc_out = torch.empty(T, 1, dtype=torch.float32, device="cuda")
+            kv_out = torch.empty(T, KV, dtype=dtype, device="cuda")
+            kpe_out = torch.empty(T, R_PE, dtype=dtype, device="cuda")
+            kw_out = torch.empty(T, KW, dtype=dtype, device="cuda") if KW else None
+            r["tle_rs_norm_fp8_ag_us"] = _bench(lambda: rs(x, residual, weight, eps, out=out_s, quant=True), iters)
+            r["tle_qkv_norm_fp8_ag_us"] = _bench(
+                lambda: qkv_fp8(xq, T, qw, eps, kvw, eps, q_fp8=q_fp8_out, q_scale=q_sc_out,
+                                kv_out=kv_out, kpe_out=kpe_out), iters)
+            if qkv_fp8_kw is not None:
+                r["tle_qkv_kw_norm_fp8_ag_us"] = _bench(
+                    lambda: qkv_fp8_kw(xq, T, qw, eps, kvw, eps, kw=xkw, q_fp8=q_fp8_out, q_scale=q_sc_out,
+                                       kv_out=kv_out, kpe_out=kpe_out, kw_out=kw_out), iters)
         r["nccl_ar_us"] = _bench(lambda: dist.all_reduce(xt), iters)
         r["nccl_ar_norm_us"] = _bench(nccl_ar_norm, iters)
         r["nccl_ag_norm_us"] = _bench(nccl_ag_norm, iters)
@@ -1362,11 +1810,14 @@ def main():
         results.append(r)
         fgs = (f" FlagGems {r['fg_rs_norm_ag_us']:7.1f}" if fg else "")
         fgq = (f" FlagGems {r['fg_qkv_norm_ag_us']:7.1f}" if fg else "")
+        fp8_rs = (f" | rs+norm+fp8 ag {r['tle_rs_norm_fp8_ag_us']:7.1f}" if platform.fp8_supported else "")
+        fp8_qkv = (f" fp8 {r['tle_qkv_norm_fp8_ag_us']:7.1f}"
+                   + (f" +kw {r['tle_qkv_kw_norm_fp8_ag_us']:7.1f}" if qkv_fp8_kw is not None else "")
+                   if platform.fp8_supported else "")
         log(f"T={T:5d} | rs+norm+ag: flagtree {r['tle_rs_norm_ag_us']:7.1f}{fgs} AR+norm {r['nccl_ar_norm_us']:7.1f}"
             f" (AR {r['nccl_ar_us']:7.1f}) | rs+norm: flagtree {r['tle_rs_norm_us']:7.1f}"
-            + (f" FlagGems {r['fg_rs_norm_us']:7.1f}" if fg else "") +
-            f" | rs+norm+fp8 ag {r['tle_rs_norm_fp8_ag_us']:7.1f}"
-            f" | qkv norm+ag: flagtree {r['tle_qkv_norm_ag_us']:7.1f}{fgq} AG+norm {r['nccl_ag_norm_us']:7.1f}  (us)")
+            + (f" FlagGems {r['fg_rs_norm_us']:7.1f}" if fg else "") + fp8_rs +
+            f" | qkv norm+ag: flagtree {r['tle_qkv_norm_ag_us']:7.1f}{fp8_qkv}{fgq} AG+norm {r['nccl_ag_norm_us']:7.1f}  (us)")
     errs = torch.tensor(comm.errors() + (sum(o.errors() for o in fg) if fg else 0), device="cuda")
     dist.all_reduce(errs)
     if errs.item():
