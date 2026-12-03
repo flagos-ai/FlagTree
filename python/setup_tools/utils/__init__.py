@@ -67,7 +67,7 @@ submodule_registrar = SubmoduleRegistrar(submodules=(
     },
     {
         "name": "flagcx", "url": "https://github.com/flagos-ai/FlagCX.git", "relative_path": "tle/third_party/flagcx",
-        "commit_id": "36bf2c56a1de599d4fd09ad134f0593babd0ae16"
+        "commit_id": "a53e18eaf22446216e1b3528526a9fce6f853a8a"
     },
     {
         "name": "cuda-tile", "url": "https://github.com/NVIDIA/cuda-tile.git", "relative_path":

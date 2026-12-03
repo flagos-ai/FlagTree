@@ -36,18 +36,6 @@ def get_package_dir():
     return {}
 
 
-def relocate_flagcx():
-    from python.setup_tools.utils import flagtree_submodules
-    from python.setup_tools.utils.tools import flagtree_configs
-
-    dependency = flagtree_submodules.get("flagcx")
-    if dependency is None:
-        return
-    source_dir = os.environ.get("FLAGCX_SOURCE_DIR")
-    dependency.dst_path = str(Path(source_dir).expanduser().resolve()) if source_dir else str(
-        Path(flagtree_configs.flagtree_submodule_dir) / "mthreads/third_party/flagcx")
-
-
 def _device_arch(sdk):
     requested = os.environ.get("DEVICE_BITCODE_ARCH", "").strip()
     if requested and requested != "native":
@@ -122,9 +110,9 @@ class MThreadsFlagCXRegistrar(FlagCXRegistrar):
         source = Path(self.flagcx_src_dir)
         if os.environ.get("COMPILE_KERNEL", "1") != "1":
             raise RuntimeError("MUSA FlagCX device bitcode requires COMPILE_KERNEL=1.")
-        if not (source / "bindings/ir/musa/Makefile").is_file():
-            raise RuntimeError(f"{source} lacks the MUSA bitcode build. Use the shared pinned FlagCX revision, "
-                               "or set FLAGCX_SOURCE_DIR to a compatible checkout.")
+        makefile = source / "bindings/ir/musa/Makefile"
+        if not makefile.is_file():
+            raise RuntimeError(f"MUSA FlagCX device bitcode requires {makefile}.")
         sdk = _toolchain()
         self.arch = _device_arch(sdk)
         build_dir = source / "build/mthreads" / self.arch

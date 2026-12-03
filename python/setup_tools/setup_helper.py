@@ -940,10 +940,6 @@ if flagtree_backend == "ascend":
    refer to https://github.com/flagos-ai/FlagCX
 '''
 
-relocate_flagcx = get_hook_instance("relocate_flagcx")
-if relocate_flagcx:
-    relocate_flagcx()
-
 flagcx_wheel = PathFinder.find_spec("flagcx", sys.path)
 flagcx_backend = flagtree_backend or "nvidia"
 if flagcx_backend in FLAGCX_SUPPORT_BACKENDS:
