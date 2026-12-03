@@ -922,10 +922,10 @@ class TestPipeFrontend:
         assert pipe.type.one_shot is False
         assert semantic.builder.pipe_create_args == (["base", "base"], 4, "cta", "ab", ["a", "b"], [], False)
 
-    def test_pipe_rejects_non_cta_scope(self):
+    def test_pipe_rejects_invalid_scope(self):
         a, semantic = self._make_buffer([4, 16])
 
-        with pytest.raises(ValueError, match="scope='cta'"):
+        with pytest.raises(ValueError, match="scope must be 'cluster' or 'cta'"):
             tle.pipe(capacity=4, scope="device", a=a, _semantic=semantic)
 
     def test_pipe_rejects_dynamic_or_invalid_capacity(self):

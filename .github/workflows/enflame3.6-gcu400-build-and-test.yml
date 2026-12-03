@@ -115,6 +115,10 @@ jobs:
               --ignore=python/test/tle/unit/test_tle_gather_axis_codegen.py \
               --ignore=python/test/tle/integration/test_tle_shared_arena_alignment.py
 
+          ## enflame tle unit test (kept in a separate pytest run: shares test
+          ## module basenames with python/test/tle/unit, e.g. test_tle.py)
+          python3 -m pytest third_party/enflame/python/test/tle/unit
+
           ## tle raw test
           # python3 -m pytest third_party/enflame/python/test/tle/raw \
           #     --ignore=third_party/enflame/python/test/tle/raw/mlir/02-fused-softmax.py
