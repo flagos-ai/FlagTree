@@ -29,11 +29,11 @@
 #include "ascend/include/DynamicCVPipeline/Common/Utils.h"
 #include "ascend/include/DynamicCVPipeline/Passes.h"
 
-#include "ascend/include/CommonIRToHIVM/Passes.h"
-#include "ascend/include/CommonIRToHIVM/ReduceSumStrengthPass.h"
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
 #include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
+#include "triton-shared/Conversion/CommonIRToHIVM/Passes.h"
+#include "triton-shared/Conversion/CommonIRToHIVM/ReduceSumStrengthPass.h"
 
 #include "ir.h" // TritonOpBuilder
 #include "triton/Dialect/Triton/IR/Dialect.h"

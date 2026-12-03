@@ -28,6 +28,16 @@ add_subdirectory(
 unset(TRITON_TO_LINALG_GENERIC_SKIP_OPS)
 add_subdirectory(include)
 add_subdirectory(lib)
+
+# CommonIRToHIVM lowers FLIR's CommonIR dialect to HIVM, so it is Ascend-only,
+# but the sources live in FLIR to keep the backend free of the conversion
+# itself. It is added after lib/ so TritonAscendIR is already defined.
+add_subdirectory(
+  ${PROJECT_SOURCE_DIR}/third_party/flir/include/triton-shared/Conversion/CommonIRToHIVM
+  ${PROJECT_BINARY_DIR}/third_party/flir/include/triton-shared/Conversion/CommonIRToHIVM)
+add_subdirectory(
+  ${PROJECT_SOURCE_DIR}/third_party/flir/lib/Conversion/CommonIRToHIVM
+  ${PROJECT_BINARY_DIR}/third_party/flir/lib/Conversion/CommonIRToHIVM)
 add_subdirectory(bin)
 
 if(TRITON_BUILD_TD)
