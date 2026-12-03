@@ -141,7 +141,7 @@ def pipe(
         raise ValueError(f"tle.pipe capacity must be a compile-time int, got {type(capacity).__name__}")
     if capacity <= 0:
         raise ValueError(f"tle.pipe capacity must be positive, got {capacity}")
-    if scope not in ("cta", "cluster") :
+    if scope not in ("cta", "cluster"):
         raise ValueError(f"tle.pipe scope must be 'cluster' or 'cta', got {scope!r}")
     if scope == "cluster":
         # Only the Enflame backend implements the cross-CTA commit/wait/release
@@ -150,9 +150,8 @@ def pipe(
         from triton import _flagtree_backend
         backend = getattr(_flagtree_backend, "FLAGTREE_BACKEND", "")
         if backend != "enflame":
-            raise ValueError(
-                "tle.pipe scope='cluster' is only supported on the Enflame (GCU400/410) backend; "
-                f"current FLAGTREE_BACKEND is {backend!r}")
+            raise ValueError("tle.pipe scope='cluster' is only supported on the Enflame (GCU400/410) backend; "
+                             f"current FLAGTREE_BACKEND is {backend!r}")
     if name is not None and not isinstance(name, str):
         raise ValueError(f"tle.pipe name must be a string or None, got {type(name).__name__}")
     if not isinstance(one_shot, bool):
