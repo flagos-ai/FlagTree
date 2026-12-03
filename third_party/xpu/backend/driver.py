@@ -1034,7 +1034,8 @@ class XPULauncher(object):
         if self._implicit_dist:
             from triton.backends.xpu.distributed import get_implicit_context
             ctx = get_implicit_context()
-            expanded[:0] = [int(ctx.comm_ptr), int(ctx.mem_ptr)]
+            # Context indices are DevMem then DevComm. The kernel expects DevComm first.
+            expanded[:0] = [int(ctx[1]), int(ctx[0])]
         self.launch(*fixed, *expanded)
 
 

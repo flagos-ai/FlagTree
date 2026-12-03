@@ -268,16 +268,6 @@ class XPUOptions:
     def hash(self):
         hash_dict = dict(self.__dict__)
         hash_dict["extern_libs"] = tuple((k, file_hash(v)) for k, v in sorted(hash_dict["extern_libs"]))
-        if any(name == "libflagcx" for name, _ in self.extern_libs):
-            from .distributed import find_xshmem_device_lib
-
-            try:
-                archive = find_xshmem_device_lib()
-            except FileNotFoundError:
-                # Only kernels that use FlagCX require the archive.
-                pass
-            else:
-                hash_dict["xshmem_device"] = hashlib.sha256(archive.read_bytes()).hexdigest()
         key = "_".join([f"{name}-{val}" for name, val in sorted(hash_dict.items())])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
