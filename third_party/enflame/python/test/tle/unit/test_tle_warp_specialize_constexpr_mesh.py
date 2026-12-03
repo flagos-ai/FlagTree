@@ -77,8 +77,8 @@ def _ws_constexpr_mesh_kernel(x_ptr, out_ptr, mesh: tl.constexpr, BLOCK: tl.cons
         (_mesh_consumer, (out_ptr, reader, tl.constexpr(mesh), tl.constexpr(BLOCK))),
         (_mesh_producer, (x_ptr, writer, mesh, tl.constexpr(BLOCK))),
     ], [1],  # worker_num_warps
-       [8],  # worker_num_regs
-    )
+                            [8],  # worker_num_regs
+                            )
 
 
 class TestTLEWarpSpecializeConstexprMesh:
@@ -151,8 +151,7 @@ def _mesh_consumer_tuple(out_ptr, reader, ctx, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _ws_constexpr_mesh_tuple_kernel(x_ptr, out_ptr, mesh: tl.constexpr, BLOCK: tl.constexpr,
-                                    NUM_STAGES: tl.constexpr):
+def _ws_constexpr_mesh_tuple_kernel(x_ptr, out_ptr, mesh: tl.constexpr, BLOCK: tl.constexpr, NUM_STAGES: tl.constexpr):
     smem = tle.gpu.alloc(
         (NUM_STAGES, BLOCK),
         dtype=tl.float32,
@@ -167,9 +166,8 @@ def _ws_constexpr_mesh_tuple_kernel(x_ptr, out_ptr, mesh: tl.constexpr, BLOCK: t
     # Both partitions get the mesh as a *leaf* of a nested argument tuple, the
     # form that used to lose its constexpr wrapper during argument unwrapping.
     tle.gpu.warp_specialize([
-        (_mesh_consumer_tuple,
-         (out_ptr, reader, (tl.constexpr(mesh), tl.constexpr(1.0)), tl.constexpr(BLOCK))),
+        (_mesh_consumer_tuple, (out_ptr, reader, (tl.constexpr(mesh), tl.constexpr(1.0)), tl.constexpr(BLOCK))),
         (_mesh_producer_tuple, (x_ptr, writer, (tl.constexpr(mesh), tl.constexpr(0)), tl.constexpr(BLOCK))),
     ], [1],  # worker_num_warps
-       [8],  # worker_num_regs
-    )
+                            [8],  # worker_num_regs
+                            )
