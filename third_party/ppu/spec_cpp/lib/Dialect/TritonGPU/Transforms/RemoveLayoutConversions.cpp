@@ -386,9 +386,11 @@ public:
 #ifdef __FLAGTREE_RLC_ENHANCE__
   LayoutRematerialization(FuncOp F, bool duplicableLoadRemat = false,
                           ModuleAxisInfoAnalysis *axisInfo = nullptr,
-                          bool storeLayoutRemat = false)
+                          bool storeLayoutRemat = false,
+                          bool replicationCost = false)
       : funcOp(F), enableDuplicableLoadRemat(duplicableLoadRemat),
-        enableStoreLayoutRemat(storeLayoutRemat), axisInfoAnalysis(axisInfo) {}
+        enableStoreLayoutRemat(storeLayoutRemat),
+        enableReplicationCost(replicationCost), axisInfoAnalysis(axisInfo) {}
 #else  // __FLAGTREE_RLC_ENHANCE__
   LayoutRematerialization(FuncOp F) : funcOp(F) {}
 #endif // __FLAGTREE_RLC_ENHANCE__
@@ -460,6 +462,9 @@ private:
   // rewrites can leave a still-used op in opToDelete. Enables the cleanup()
   // live-use guard; false on the baseline (and duplicable-load-only) paths.
   bool enableStoreLayoutRemat;
+  // Independent of duplicable loads: the master enhancement switch controls
+  // scalar replication accounting in ordinary backward rematerialization too.
+  bool enableReplicationCost;
   // Address-pattern analysis for the duplicable-load gate (null when the
   // phase is disabled).
   ModuleAxisInfoAnalysis *axisInfoAnalysis;
@@ -3593,6 +3598,12 @@ void LayoutPropagation::resolveConflicts() {
       LayoutInfo &info = it.second;
       if (info.encodings.size() <= 1)
         continue;
+#ifdef __TLE__
+      // Performance pruning must not discard an explicit layout before the
+      // hard-encoding resolution below gets a chance to select it.
+      if (!info.hardEncodings.empty())
+        continue;
+#endif // __TLE__
       SmallVector<unsigned, 2> reduceAxes;
       for (OpOperand &use : it.first.getUses()) {
         Operation *user = use.getOwner();
@@ -3601,6 +3612,13 @@ void LayoutPropagation::resolveConflicts() {
         else if (auto scanOp = dyn_cast<ScanOp>(user))
           reduceAxes.push_back(unsigned(scanOp.getAxis()));
       }
+      // Independent reductions along different axes have competing warp
+      // preferences. Do not make their use-list order a pruning priority.
+      llvm::sort(reduceAxes);
+      reduceAxes.erase(std::unique(reduceAxes.begin(), reduceAxes.end()),
+                       reduceAxes.end());
+      if (reduceAxes.size() > 1)
+        continue;
       for (unsigned axis : reduceAxes) {
         unsigned fewestWarps = ~0u;
         unsigned mostWarps = 0;
@@ -3669,8 +3687,6 @@ void LayoutPropagation::resolveConflicts() {
 #endif // __FLAGTREE_RLC_ENHANCE__
   for (auto &it : layouts) {
     LayoutInfo &info = it.second;
-    if (info.encodings.size() <= 1)
-      continue;
 #ifdef __TLE__
     // An explicit (tle.gpu.set_layout) encoding wins over every rule below.
     if (!info.hardEncodings.empty()) {
@@ -3682,6 +3698,8 @@ void LayoutPropagation::resolveConflicts() {
       continue;
     }
 #endif // __TLE__
+    if (info.encodings.size() <= 1)
+      continue;
 #ifdef __FLAGTREE_RLC_ENHANCE__
     Value value = it.first;
     Operation *defOp = value.getDefiningOp();
@@ -4974,31 +4992,27 @@ void LayoutRematerialization::backwardRematerialization(
     DBGS() << "  rematerialisation cost: " << rematerialisationCost << "\n";
   });
 
-#ifdef __PPU__
+#if defined(__PPU__) && defined(__FLAGTREE_RLC_ENHANCE__)
   // Charge the retag's per-thread replication of integer div/rem and
   // expensive math in the same model.  The convert-only model treats these as
   // free when the slice is single-use, which is how a retag that multiplies
   // them per thread was accepted on pad_circular.
-  for (Value v : slice) {
-    Operation *def = v.getDefiningOp();
-    if (!def)
-      continue;
-    bool sensitive =
-        isExpensiveMathOp(def) ||
-        isa<arith::DivSIOp, arith::DivUIOp, arith::RemSIOp,
-            arith::RemUIOp>(def);
-    if (!sensitive)
-      continue;
-    auto type = dyn_cast<RankedTensorType>(v.getType());
-    Attribute target = layout.lookup(v);
-    if (!type || !type.getEncoding() || !target)
-      continue;
-    int64_t before = getTotalElemsPerThread(type);
-    int64_t after = getTotalElemsPerThread(type.cloneWithEncoding(target));
-    if (after > before)
-      rematerialisationCost += 8 * (after - before) * getByteCount(v);
+  if (enableReplicationCost) {
+    for (Value v : slice) {
+      Operation *def = v.getDefiningOp();
+      if (!def || !isReplicationSensitiveOp(def))
+        continue;
+      auto type = dyn_cast<RankedTensorType>(v.getType());
+      Attribute target = layout.lookup(v);
+      if (!type || !type.getEncoding() || !target)
+        continue;
+      int64_t before = getTotalElemsPerThread(type);
+      int64_t after = getTotalElemsPerThread(type.cloneWithEncoding(target));
+      if (after > before)
+        rematerialisationCost += 8 * (after - before) * getByteCount(v);
+    }
   }
-#endif // __PPU__
+#endif // __PPU__ && __FLAGTREE_RLC_ENHANCE__
 
   if (rematerialisationCost > convertLayoutCost) {
     LDBG("  skipped rematerialization due to higher cost");
@@ -5561,7 +5575,8 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
 }
 
 #ifdef __FLAGTREE_RLC_ENHANCE__
-bool backwardRematerialization(ModuleOp module, bool duplicableLoadRemat) {
+bool backwardRematerialization(ModuleOp module, bool duplicableLoadRemat,
+                               bool replicationCost) {
 #else  // __FLAGTREE_RLC_ENHANCE__
 bool backwardRematerialization(ModuleOp module) {
 #endif // __FLAGTREE_RLC_ENHANCE__
@@ -5578,7 +5593,9 @@ bool backwardRematerialization(ModuleOp module) {
 #endif // __FLAGTREE_RLC_ENHANCE__
   module.walk([&](FuncOp funcOp) {
 #ifdef __FLAGTREE_RLC_ENHANCE__
-    LayoutRematerialization layoutRemat(funcOp, duplicableLoadRemat, axisInfo);
+    LayoutRematerialization layoutRemat(funcOp, duplicableLoadRemat, axisInfo,
+                                       /*storeLayoutRemat=*/false,
+                                       replicationCost);
 #else  // __FLAGTREE_RLC_ENHANCE__
     LayoutRematerialization layoutRemat(funcOp);
 #endif // __FLAGTREE_RLC_ENHANCE__
@@ -5844,7 +5861,7 @@ public:
       // producer operation to avoid having to convert. Under Phase 3 the
       // slices may additionally duplicate small access-preserving vector
       // loads (a per-row vector consumed in two layouts).
-      changed = backwardRematerialization(m, storeLayoutRemat);
+      changed = backwardRematerialization(m, storeLayoutRemat, enableRlcEnhance);
 #else
       // producer operation to avoid having to convert.
       changed = backwardRematerialization(m);
