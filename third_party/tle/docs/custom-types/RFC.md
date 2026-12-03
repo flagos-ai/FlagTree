@@ -565,7 +565,7 @@ interchangeable.
 - `third_party/tle/test/CommonIR/lower-structs-invalid.mlir` — lit diagnostic test: a
   `struct_gep`/`array_gep` whose base is not in the global address space is
   rejected with “supported in global memory only” (see §8.2).
-- `third_party/tle/test/python/test_custom_types.py` — pytest: layout and
+- `python/test/tle/unit/test_custom_types.py` — pytest: layout and
   signature, field read/write/nested/pointer, array element read / dynamic
   index / write, array-of-struct, host `to_device()`/`StructView`/`mangle_type`,
   (CPU) interpreter execution of scalar, array, nested, array-of-struct, and
@@ -573,7 +573,7 @@ interchangeable.
   exposes `passes.tile.add_lower_structs`, and that the *backend's own* TTIR
   stage (`add_stages(...)["ttir"]`) removes the custom types. The latter stops
   before backend lowering on purpose — see “Backend support” above.
-- `third_party/tle/tutorials/13-struct-types.py` — backend-neutral end-to-end tutorial,
+- `python/tutorials/tle/11-struct-types.py` — backend-neutral end-to-end tutorial,
   run by the supported backends' `*-build-and-test` workflows: describes an
   input range with a `ctypes` struct, passes it by reference, loads a block
   through the struct's pointer field, writes a dynamically indexed per-program
@@ -608,7 +608,7 @@ Python (frontend + interpreter + host path):
 
 ```bash
 nix develop --command bash -c 'source .venv/bin/activate && \
-  python -m pytest third_party/tle/test/python/test_custom_types.py -v'
+  python -m pytest python/test/tle/unit/test_custom_types.py -v'
 ```
 
 Lit (lowering pass). The build currently does not place `triton-opt` in
@@ -653,7 +653,7 @@ nix develop --command bash -c 'source .venv/bin/activate && \
    (`tl.load(view.base + offs)`) work after the `TritonToLinalgIncubated` layout
    fix described in §8.1; verified up to the external `bishengir-opt` stage,
    and exercised on hardware by
-   `third_party/ascend/tutorials/10-struct-types.py`.
+   `third_party/ascend/tutorials/11-struct-types.py`.
 2. **Ascend C++ spec copies** — `TritonOps.td`, `Ops.cpp`, and `python/src/ir.cc`
    are spec-copied (§3.3), so new `tt` ops/bindings must be mirrored. The custom
    types and their address ops are in FLIR's CommonIR dialect and need no mirror.
