@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Iluvatar CoreX. All rights reserved.
 import torch
 import itertools
 import math
@@ -12,6 +13,7 @@ from triton._internal_testing import (
     is_ampere_or_newer,
     is_blackwell,
     is_corex,
+    is_ivcore11,
     is_hip_gfx11,
     is_hip_gfx12,
     is_hip_cdna3,
@@ -23,7 +25,6 @@ from triton.runtime.errors import OutOfResources
 from triton.tools.mxfp import MXFP4Tensor, MXScaleTensor
 from triton.experimental import gluon
 from triton.experimental.gluon import language as ttgl
-from triton.experimental.gluon import iluvatar as gil
 from triton.experimental.gluon.language.nvidia.ampere import async_copy, mma_v2
 from triton.experimental.gluon.language.nvidia.hopper import tma, mbarrier, fence_async_shared
 from triton.experimental.gluon.language.nvidia import hopper
@@ -133,7 +134,7 @@ def async_copy_mbarrier_kernel(out, inp, xnumel, XBLOCK: ttgl.constexpr, YBLOCK:
     ttgl.store(out + xindex * YBLOCK + yindex, val)
 
 
-@pytest.mark.skipif(not is_ampere_or_newer(), reason="Requires Ampere")
+@pytest.mark.skipif(not is_ampere_or_newer() or is_corex(), reason="Requires NVIDIA Ampere")
 def test_async_copy_mbarrier():
     tensor_opts = dict(dtype=torch.float, device="cuda")
     out = torch.empty((32, 32), **tensor_opts)
@@ -1422,7 +1423,7 @@ def test_buffer_atomic_rmw_add_bf16():
     assert llir.count("tail call <2 x bfloat> @llvm.amdgcn.raw.ptr.buffer.atomic.fadd.v2bf16") == SIZE_PER_THREAD // 2
 
 
-@pytest.mark.skipif(not is_ampere_or_newer(), reason="Requires Ampere or newer")
+@pytest.mark.skipif(not is_ampere_or_newer() or is_corex(), reason="Requires NVIDIA Ampere or newer")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_mma_v2(dtype):
     torch.manual_seed(42)
@@ -1469,11 +1470,9 @@ def test_iluvatar_mma(dtype):
     @gluon.jit
     def kernel(a_ptr, b_ptr, c_ptr, out_ptr):
         layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [threads_per_warp, 1], [ttgl.num_warps(), 1], [1, 0])
-        acc_layout: ttgl.constexpr = ttgl.iluvatar.IluvatarMMALayout(
-            version=[1, 0],
-            warps_per_cta=[ttgl.num_warps(), 1],
-            instr_shape=[16, 16, instr_k],
-        )
+        acc_layout: ttgl.constexpr = ttgl.iluvatar.IluvatarMMALayout(version=[1,
+                                                                              0], warps_per_cta=[ttgl.num_warps(), 1],
+                                                                     instr_shape=[16, 16, instr_k])
         k_width: ttgl.constexpr = 32 // a_ptr.dtype.element_ty.primitive_bitwidth
         lhs_layout: ttgl.constexpr = ttgl.DotOperandLayout(parent=acc_layout, operand_index=0, k_width=k_width)
         rhs_layout: ttgl.constexpr = ttgl.DotOperandLayout(parent=acc_layout, operand_index=1, k_width=k_width)
@@ -1523,14 +1522,11 @@ def test_iluvatar_sme_async_copy_lhs_mma():
         # One warp must cover exactly one 16 rows x 64 bytes hardware tile, i.e.
         # 16x32 fp16 elements, so that its registers hold the tile addresses the
         # engine is handed.
-        a_sme_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [16, 4], [2, 2], [1, 0], is_sme=True,
+        a_sme_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [16, 4], [2, 2], [1, 0], load_type=1,
                                                           sme_warps_per_cta=[2, 2])
-
-        acc_layout: ttgl.constexpr = ttgl.iluvatar.IluvatarMMALayout(
-            version=[1, 0],
-            warps_per_cta=[ttgl.num_warps(), 1],
-            instr_shape=[16, 16, 16],
-        )
+        acc_layout: ttgl.constexpr = ttgl.iluvatar.IluvatarMMALayout(version=[1,
+                                                                              0], warps_per_cta=[ttgl.num_warps(), 1],
+                                                                     instr_shape=[16, 16, 16])
         lhs_layout: ttgl.constexpr = ttgl.DotOperandLayout(parent=acc_layout, operand_index=0, k_width=2, use_sme=1)
         rhs_layout: ttgl.constexpr = ttgl.DotOperandLayout(parent=acc_layout, operand_index=1, k_width=2)
         a_shared_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(vec=32, per_phase=1, max_phase=1, order=[1, 0],
@@ -1557,7 +1553,7 @@ def test_iluvatar_sme_async_copy_lhs_mma():
     out = torch.empty((B, B), dtype=torch.float32, device="cuda")
     compiled = kernel.warmup(a, b, out, grid=(1, ), num_warps=4)
     assert "llvm.bi.sme.load.16x1b64.rowxfb16" in compiled.asm["llir"]
-    assert "call void @llvm.bi.sl.waitcnt(i64 8)" in compiled.asm["llir"]
+    assert "call void @llvm.bi.sl.waitcnt(i64 12)" in compiled.asm["llir"]
     assert "llvm.bi.sl.barrier.alu" in compiled.asm["llir"]
 
     kernel[(1, )](a, b, out, num_warps=4)
@@ -1573,16 +1569,14 @@ def test_iluvatar_sme_async_copy_rhs_mma():
     @gluon.jit
     def kernel(a_ptr, b_ptr, out_ptr):
         layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [threads_per_warp, 1], [ttgl.num_warps(), 1], [1, 0])
-        acc_layout: ttgl.constexpr = ttgl.iluvatar.IluvatarMMALayout(
-            version=[1, 0],
-            warps_per_cta=[ttgl.num_warps(), 1],
-            instr_shape=[16, 16, 16],
-        )
+        acc_layout: ttgl.constexpr = ttgl.iluvatar.IluvatarMMALayout(version=[1,
+                                                                              0], warps_per_cta=[ttgl.num_warps(), 1],
+                                                                     instr_shape=[16, 16, 16])
         lhs_layout: ttgl.constexpr = ttgl.DotOperandLayout(parent=acc_layout, operand_index=0, k_width=2)
         rhs_layout: ttgl.constexpr = ttgl.DotOperandLayout(parent=acc_layout, operand_index=1, k_width=2, use_sme=2)
         # Column-major, so dim0 is the contiguous one: one warp covers 32x16 fp16
         # elements, which is one 16 rows x 64 bytes hardware tile transposed.
-        b_sme_layout: ttgl.constexpr = ttgl.BlockedLayout([8, 1], [4, 16], [2, 2], [0, 1], is_sme=True,
+        b_sme_layout: ttgl.constexpr = ttgl.BlockedLayout([8, 1], [4, 16], [2, 2], [0, 1], load_type=1,
                                                           sme_warps_per_cta=[2, 2])
         b_shared_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(vec=32, per_phase=1, max_phase=1, order=[0, 1],
                                                                     use_tcu=True)
@@ -1647,13 +1641,13 @@ def test_iluvatar_sme_async_copy_g2s(dtype, col_major, intrinsic):
         strided_warps: ttgl.constexpr = ttgl.num_warps() // contig_warps
         if COL_MAJOR:
             src_layout: ttgl.constexpr = ttgl.BlockedLayout([vec // 4, 1], [4, strided_lanes],
-                                                            [contig_warps, strided_warps], [0, 1], is_sme=True,
+                                                            [contig_warps, strided_warps], [0, 1], load_type=1,
                                                             sme_warps_per_cta=[contig_warps, strided_warps])
             shared_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(vec=vec, per_phase=1, max_phase=1, order=[0, 1],
                                                                       use_tcu=True)
         else:
             src_layout: ttgl.constexpr = ttgl.BlockedLayout([1, vec // 4], [strided_lanes, 4],
-                                                            [strided_warps, contig_warps], [1, 0], is_sme=True,
+                                                            [strided_warps, contig_warps], [1, 0], load_type=1,
                                                             sme_warps_per_cta=[strided_warps, contig_warps])
             shared_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(vec=vec, per_phase=1, max_phase=1, order=[1, 0],
                                                                       use_tcu=True)
@@ -1690,6 +1684,123 @@ def test_iluvatar_sme_async_copy_g2s(dtype, col_major, intrinsic):
 
 
 @pytest.mark.skipif(not is_corex(), reason="Requires Iluvatar corex")
+def test_iluvatar_smex_plain_store_roundtrip():
+    """A plain local_store into a use_tcu shared buffer must write the SMEX
+    swizzle, so the blocked readback returns the input unchanged."""
+    B = ttgl.constexpr(64)
+
+    @gluon.jit
+    def kernel(in_ptr, out_ptr):
+        blocked: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 16], [4, 1], [1, 0])
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(32, 1, 1, order=[1, 0], use_tcu=True)
+        row = ttgl.arange(0, B, layout=ttgl.SliceLayout(1, blocked))[:, None]
+        col = ttgl.arange(0, B, layout=ttgl.SliceLayout(0, blocked))[None, :]
+        offsets = row * B + col
+        x = ttgl.load(in_ptr + offsets)
+        smem = ttgl.allocate_shared_memory(ttgl.float16, [B, B], shared)
+        smem.store(x)
+        y = smem.load(blocked)
+        ttgl.store(out_ptr + offsets, y)
+
+    x = torch.arange(-2048, 2048, device="cuda", dtype=torch.float32).half().reshape(64, 64)
+    out = torch.empty_like(x)
+    kernel[(1, )](x, out, num_warps=4)
+    torch.testing.assert_close(out, x, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_corex(), reason="Requires Iluvatar corex")
+def test_iluvatar_smex_transposed_blocked_load():
+    """A memdesc_trans view of a use_tcu SMEX buffer read into a blocked layout
+    must return the transpose of the written tensor."""
+    B = ttgl.constexpr(64)
+
+    @gluon.jit
+    def kernel(in_ptr, out_ptr):
+        blocked: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 16], [4, 1], [1, 0])
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(32, 1, 1, order=[1, 0], use_tcu=True)
+        row = ttgl.arange(0, B, layout=ttgl.SliceLayout(1, blocked))[:, None]
+        col = ttgl.arange(0, B, layout=ttgl.SliceLayout(0, blocked))[None, :]
+        offsets = row * B + col
+        x = ttgl.load(in_ptr + offsets)
+        smem = ttgl.allocate_shared_memory(ttgl.float16, [B, B], shared, x)
+        y = smem.permute([1, 0]).load(blocked)
+        ttgl.store(out_ptr + offsets, y)
+
+    x = torch.arange(-2048, 2048, device="cuda", dtype=torch.float32).half().reshape(64, 64)
+    out = torch.empty_like(x)
+    kernel[(1, )](x, out, num_warps=4)
+    torch.testing.assert_close(out, x.T, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_corex(), reason="Requires Iluvatar corex")
+def test_iluvatar_smex_transposed_store():
+    B = ttgl.constexpr(64)
+
+    @gluon.jit
+    def kernel(in_ptr, out_ptr):
+        blocked: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 16], [4, 1], [1, 0])
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(32, 1, 1, order=[1, 0], use_tcu=True)
+        row = ttgl.arange(0, B, layout=ttgl.SliceLayout(1, blocked))[:, None]
+        col = ttgl.arange(0, B, layout=ttgl.SliceLayout(0, blocked))[None, :]
+        offsets = row * B + col
+        x = ttgl.load(in_ptr + offsets)
+        smem = ttgl.allocate_shared_memory(ttgl.float16, [B, B], shared)
+        smem.permute([1, 0]).store(x)
+        y = smem.load(blocked)
+        ttgl.store(out_ptr + offsets, y)
+
+    x = torch.arange(-2048, 2048, device="cuda", dtype=torch.float32).half().reshape(64, 64)
+    out = torch.empty_like(x)
+    kernel[(1, )](x, out, num_warps=4)
+    torch.testing.assert_close(out, x.T, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_corex(), reason="Requires Iluvatar corex")
+@pytest.mark.parametrize("mixed", [False, True], ids=["store-then-dot", "init-mixed-readers"])
+def test_iluvatar_smex_dot_readers(mixed):
+    """A use_tcu buffer feeding a default (use_sme=0) dot operand must be read
+    back in the layout it was written, both when it was filled by a plain store
+    and when an initialized allocation also has a blocked reader."""
+    B = ttgl.constexpr(64)
+
+    @gluon.jit
+    def kernel(x_ptr, i_ptr, out_ptr, raw_ptr, MIXED: ttgl.constexpr):
+        blocked: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 16], [4, 1], [1, 0])
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(vec=32, per_phase=1, max_phase=1, order=[1, 0], use_tcu=True)
+        acc_layout: ttgl.constexpr = ttgl.iluvatar.IluvatarMMALayout(version=[1,
+                                                                              0], warps_per_cta=[ttgl.num_warps(), 1],
+                                                                     instr_shape=[16, 16, 16])
+        lhs_layout: ttgl.constexpr = ttgl.DotOperandLayout(parent=acc_layout, operand_index=0, k_width=2)
+        rhs_layout: ttgl.constexpr = ttgl.DotOperandLayout(parent=acc_layout, operand_index=1, k_width=2)
+
+        row = ttgl.arange(0, B, layout=ttgl.SliceLayout(1, blocked))[:, None]
+        col = ttgl.arange(0, B, layout=ttgl.SliceLayout(0, blocked))[None, :]
+        offsets = row * B + col
+        x = ttgl.load(x_ptr + offsets)
+        if MIXED:
+            smem = ttgl.allocate_shared_memory(ttgl.float16, [B, B], shared, x)
+            ttgl.store(raw_ptr + offsets, smem.load(blocked))
+        else:
+            smem = ttgl.allocate_shared_memory(ttgl.float16, [B, B], shared)
+            smem.store(x)
+        a = smem.load(lhs_layout)
+        b = ttgl.convert_layout(ttgl.load(i_ptr + offsets), rhs_layout)
+        acc = ttgl.full([B, B], 0.0, ttgl.float32, acc_layout)
+        result = ttgl.iluvatar.ivcore11.mma(a, b, acc)
+        ttgl.store(out_ptr + offsets, ttgl.convert_layout(result, blocked))
+
+    x = torch.arange(-2048, 2048, device="cuda", dtype=torch.float32).half().reshape(64, 64)
+    identity = torch.eye(64, device="cuda", dtype=torch.float16)
+    out = torch.empty((64, 64), device="cuda", dtype=torch.float32)
+    raw = torch.empty_like(x)
+    kernel[(1, )](x, identity, out, raw, mixed, num_warps=4)
+    # X @ I == X, and every value here is exact in fp16.
+    torch.testing.assert_close(out, x.float(), atol=0, rtol=0)
+    if mixed:
+        torch.testing.assert_close(raw, x, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_ivcore11(), reason="Requires Iluvatar MR (cc=71)")
 @pytest.mark.parametrize(
     "valid_cols,use_other,other",
     [
@@ -1708,9 +1819,9 @@ def test_iluvatar_sme_async_copy_masked(valid_cols, use_other, other):
         # The mask keeps the pointer distribution so the shared-memory fixup can
         # reuse it; only sme_mask differs, which is what stops its make_range from
         # collapsing to a tile address.
-        src_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [16, 4], [2, 2], [1, 0], is_sme=True,
+        src_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [16, 4], [2, 2], [1, 0], load_type=1,
                                                         sme_warps_per_cta=[2, 2])
-        mask_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [16, 4], [2, 2], [1, 0], is_sme=True, sme_mask=True,
+        mask_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [16, 4], [2, 2], [1, 0], load_type=1, sme_mask=True,
                                                          sme_warps_per_cta=[2, 2])
         dst_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [threads_per_warp, 1], [ttgl.num_warps(), 1], [1, 0])
         shared_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(vec=32, per_phase=1, max_phase=1, order=[1, 0],
@@ -1763,15 +1874,11 @@ def test_iluvatar_sme_async_copy_pipelined_mma():
     @gluon.jit
     def kernel(a_ptr, b_ptr, out_ptr):
         layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [threads_per_warp, 1], [ttgl.num_warps(), 1], [1, 0])
-
-        a_sme_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [16, 4], [2, 2], [1, 0], is_sme=True,
+        a_sme_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [16, 4], [2, 2], [1, 0], load_type=1,
                                                           sme_warps_per_cta=[2, 2])
-
-        acc_layout: ttgl.constexpr = ttgl.iluvatar.IluvatarMMALayout(
-            version=[1, 0],
-            warps_per_cta=[ttgl.num_warps(), 1],
-            instr_shape=[16, 16, 16],
-        )
+        acc_layout: ttgl.constexpr = ttgl.iluvatar.IluvatarMMALayout(version=[1,
+                                                                              0], warps_per_cta=[ttgl.num_warps(), 1],
+                                                                     instr_shape=[16, 16, 16])
         lhs_layout: ttgl.constexpr = ttgl.DotOperandLayout(parent=acc_layout, operand_index=0, k_width=2, use_sme=1)
         rhs_layout: ttgl.constexpr = ttgl.DotOperandLayout(parent=acc_layout, operand_index=1, k_width=2)
         a_shared_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(vec=32, per_phase=1, max_phase=1, order=[1, 0],
@@ -1812,7 +1919,7 @@ def test_iluvatar_sme_async_copy_pipelined_mma():
     llir = compiled.asm["llir"]
     assert llir.count("call void @llvm.bi.sme.load.16x1b64.rowxfb16") >= 2
     assert llir.count("call void @llvm.bi.sl.waitcnt") >= 2
-    assert "call void @llvm.bi.sl.waitcnt(i64 8)" in llir
+    assert "call void @llvm.bi.sl.waitcnt(i64 12)" in llir
     assert "llvm.bi.matrix.mad.f32x4.f16x4" in llir
 
     kernel[(1, )](a, b, out, num_warps=4)

@@ -145,7 +145,7 @@ def test_tle_gemm_uses_sme_g2s():
     compiled = _run_fp32_gemm()
     ttgir = compiled.asm["ttgir"]
     llir = compiled.asm["llir"]
-    assert "isSme = true" in ttgir, ttgir
+    assert "loadType = 1" in ttgir, ttgir
     assert "inputStride" in ttgir, ttgir
     assert ttgir.count("ttg.async_copy_global_to_local") >= 2, ttgir
     assert "llvm.bi.sme.load.16x1b64" in llir, llir
@@ -161,7 +161,7 @@ def test_tle_gemm_int8_row_major_uses_sme_g2s():
     compiled = _run_int8_gemm()
     ttgir = compiled.asm["ttgir"]
     llir = compiled.asm["llir"]
-    assert "isSme = true" in ttgir, ttgir
+    assert "loadType = 1" in ttgir, ttgir
     assert "inputStride" in ttgir, ttgir
     assert "llvm.bi.sme.load.16x1b64.rowxfb8" in llir, llir
     for operand in re.findall(r"#ttg\.dot_op<\{[^}]*\}>", ttgir):
@@ -184,7 +184,7 @@ def test_tle_gemm_promoted_staging_is_pipelined(num_stages):
     # SME has to survive: mark-sme-dot-operands restores the flag that
     # AccelerateMatmul cannot derive across the staged buffer, which is what
     # lets matmul-smeload issue the transfer.
-    assert "isSme = true" in ttgir, ttgir
+    assert "loadType = 1" in ttgir, ttgir
     assert "inputStride" in ttgir, ttgir
     assert "llvm.bi.sme.load.16x1b64" in llir, llir
 
@@ -313,5 +313,5 @@ def test_tle_gemm_col_major_uses_sme(dtype_name, torch_in, torch_out, M, N, K, B
         assert "iluvatar_tle.local_ptr_async_store" in ttgir, ttgir
         return
 
-    assert "isSme = true" in ttgir, ttgir
+    assert "loadType = 1" in ttgir, ttgir
     assert _colxfb_intrinsic(tl_in) in llir, llir

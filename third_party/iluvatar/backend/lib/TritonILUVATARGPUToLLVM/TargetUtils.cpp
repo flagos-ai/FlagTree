@@ -2,12 +2,14 @@
 
 namespace mlir::triton::ILUVATAR {
 
-ISAFamily deduceISAFamily(llvm::StringRef arch) {
+gpu::CorexGeneration deduceCorexGeneration(llvm::StringRef arch) {
   if (arch.starts_with("ivcore11"))
-    return ISAFamily::IVCORE11;
+    return gpu::CorexGeneration::MR;
+  if (arch.starts_with("ivcore20"))
+    return gpu::CorexGeneration::QS;
   if (arch.starts_with("ivcore30"))
-    return ISAFamily::IVCORE30;
-  return ISAFamily::Unknown;
+    return gpu::CorexGeneration::CQ;
+  return gpu::CorexGeneration::Unknown;
 }
 
 } // namespace mlir::triton::ILUVATAR

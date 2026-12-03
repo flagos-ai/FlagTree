@@ -1,6 +1,9 @@
 #include "IR/Dialect.h"
 #include "Transforms/Passes.h"
 
+#include "Dialect/TritonILUVATARGPU/IR/CorexCapabilities.h"
+#include "Dialect/TritonILUVATARGPU/IR/CorexConstants.h"
+#include "TritonILUVATARGPUTransforms/CorexSmeTile.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -25,32 +28,6 @@ static Value stripConvertLayouts(Value value) {
   while (auto cvt = current.getDefiningOp<ttg::ConvertLayoutOp>())
     current = cvt.getSrc();
   return current;
-}
-
-// The bit position in the launch-time SME mask is the kernel argument number of
-// the base pointer, matching AccelerateMatmul's getUseSmeFlagFromPtr, so a dot
-// operand marked here carries the same flag an auto-SME operand would.
-static unsigned smeArgMask(Value ptr) {
-  for (Value current = ptr; current;) {
-    if (auto blockArg = dyn_cast<BlockArgument>(current)) {
-      if (isa<tt::PointerType>(blockArg.getType()))
-        return 1u << blockArg.getArgNumber();
-      auto forOp = dyn_cast<scf::ForOp>(blockArg.getOwner()->getParentOp());
-      if (!forOp)
-        return 0;
-      auto init = forOp.getTiedLoopInit(blockArg);
-      if (!init)
-        return 0;
-      current = init->get();
-      continue;
-    }
-    Operation *def = current.getDefiningOp();
-    if (!def || def->getNumOperands() == 0)
-      return 0;
-    // splat/broadcast/addptr/convert_layout all carry the base in operand 0.
-    current = def->getOperand(0);
-  }
-  return 0;
 }
 
 // Views keep the encoding of the allocation they slice, so comparing roots is
@@ -91,7 +68,9 @@ static bool needsRowXfb8Marking(ttg::LocalLoadOp load) {
   return shared && shared.getUseTcu() && shared.getOrder()[0] != 0;
 }
 
-static unsigned smeMaskForStagedLoad(ttg::LocalAllocOp alloc, unsigned useSme) {
+static unsigned
+smeRowStrideForStagedLoad(ttg::LocalAllocOp alloc, unsigned useSme,
+                          ModuleAxisInfoAnalysis &axisInfoAnalysis) {
   // Only the staging promote-local-store-staging created: elsewhere a zero
   // useSme can be AccelerateMatmul deliberately rejecting the load, and
   // overriding that would issue an SME transfer it already ruled out.
@@ -127,31 +106,57 @@ static unsigned smeMaskForStagedLoad(ttg::LocalAllocOp alloc, unsigned useSme) {
   auto blocked = dyn_cast<ttg::BlockedEncodingAttr>(ptrTy.getEncoding());
   if (!blocked || blocked.getIsSme())
     return 0;
-  if (shared.getOrder()[0] != blocked.getOrder()[0])
+  auto order = blocked.getOrder();
+  if (order.size() != 2 || shared.getOrder()[0] != order[0])
     return 0;
-
-  unsigned mask = smeArgMask(load.getPtr()) & useSme;
-  if (!mask)
+  if (!useSme)
     return 0;
 
   auto mod = load->getParentOfType<ModuleOp>();
-  unsigned contigDim = blocked.getOrder()[0];
-  auto smeEnc = ttg::BlockedEncodingAttr::get(
-      ptrTy.getContext(), /*isSme=*/true, /*smeMask=*/false,
-      ttg::lookupNumWarps(mod), elemTy, ptrTy.getShape(), blocked.getOrder(),
-      blocked.getSizePerThread(), blocked.getThreadsPerWarp(),
-      blocked.getWarpsPerCTA(), ttg::TritonGPUDialect::getNumCTAs(mod));
+  auto smeEnc = ttg::getSmeTileEncoding(
+      ptrTy.getContext(), elemTy, ptrTy.getShape(), order,
+      ttg::lookupNumWarps(mod), ttg::TritonGPUDialect::getNumCTAs(mod),
+      ttg::CorexLoadSME);
   auto smeWpt = smeEnc.getSmeWarpsPerCTA();
   if (smeWpt.size() != 2)
     return 0;
-  SmallVector<unsigned, 2> tile({16, 16});
-  tile[contigDim] = 512 / bitwidth;
+  SmallVector<unsigned, 2> tile({ttg::kSmeTileRows, ttg::kSmeTileRows});
+  tile[order[0]] = ttg::kSmeTileContigBits / bitwidth;
   for (unsigned dim = 0; dim < 2; ++dim) {
     unsigned covered = smeWpt[dim] * tile[dim];
     if (covered == 0 || ptrTy.getShape()[dim] % covered != 0)
       return 0;
   }
-  return mask;
+  return ttg::getSmeRowStride(load.getPtr(), axisInfoAnalysis, order, bitwidth);
+}
+
+// The stride an already-issued SME copy walks, which is what its readers have
+// to carry too. The copy carries it as an operand, but a dot operand only has
+// room for the number, and that operand is often a kernel argument rather than
+// a constant, so take the declared stride instead.
+//
+// Returning 0 here would leave an int8 reader without the rowxfb8 correction,
+// which reads the wrong bytes rather than failing. That cannot happen for any
+// producer of an SME blocked encoding that exists: SmeLoad only builds one once
+// getCorexAttr returned a declared stride, the async-store fusion only builds
+// one once getSmeRowStride did, and an explicit Gluon SME layout arrives with a
+// non-zero useSme already on the operand, which the walk below skips. A new
+// producer has to keep that property.
+static unsigned smeRowStrideForCopy(ttg::AsyncCopyGlobalToLocalOp copy,
+                                    ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+  auto srcTy = dyn_cast<RankedTensorType>(copy.getSrc().getType());
+  if (!srcTy)
+    return 0;
+  auto blocked = dyn_cast<ttg::BlockedEncodingAttr>(srcTy.getEncoding());
+  if (!blocked || blocked.getOrder().size() != 2)
+    return 0;
+  auto dstTy = cast<ttg::MemDescType>(copy.getResult().getType());
+  Type elemTy = dstTy.getElementType();
+  if (!elemTy.isIntOrFloat())
+    return 0;
+  return ttg::getSmeRowStride(copy.getSrc(), axisInfoAnalysis,
+                              blocked.getOrder(),
+                              elemTy.getIntOrFloatBitWidth());
 }
 
 struct MarkSmeDotOperandsPass
@@ -162,23 +167,24 @@ struct MarkSmeDotOperandsPass
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
+    ModuleAxisInfoAnalysis axisInfoAnalysis(module);
 
-    llvm::DenseMap<Value, unsigned> smeMaskByRoot;
+    llvm::DenseMap<Value, unsigned> copyStrideByRoot;
     module.walk([&](ttg::AsyncCopyGlobalToLocalOp copy) {
       if (!copy.isIluvatarSmeAsyncCopy())
         return;
-      unsigned mask = smeArgMask(copy.getSrc());
-      if (!mask)
+      unsigned stride = smeRowStrideForCopy(copy, axisInfoAnalysis);
+      if (!stride)
         return;
-      Value root = getRootMemDesc(copy.getResult());
-      smeMaskByRoot[root] |= mask;
+      copyStrideByRoot[getRootMemDesc(copy.getResult())] = stride;
     });
-    llvm::DenseMap<Value, unsigned> stagedMaskByRoot;
+    llvm::DenseMap<Value, unsigned> stagedStrideByRoot;
     module.walk([&](ttg::LocalAllocOp alloc) {
-      if (unsigned mask = smeMaskForStagedLoad(alloc, useSme))
-        stagedMaskByRoot[getRootMemDesc(alloc.getResult())] |= mask;
+      if (unsigned stride =
+              smeRowStrideForStagedLoad(alloc, useSme, axisInfoAnalysis))
+        stagedStrideByRoot[getRootMemDesc(alloc.getResult())] = stride;
     });
-    if (smeMaskByRoot.empty() && stagedMaskByRoot.empty())
+    if (copyStrideByRoot.empty() && stagedStrideByRoot.empty())
       return;
 
     module.walk([&](ttg::LocalLoadOp load) {
@@ -190,22 +196,23 @@ struct MarkSmeDotOperandsPass
         return;
       Value root = getRootMemDesc(load.getSrc());
 
-      unsigned mask = 0;
-      if (auto it = stagedMaskByRoot.find(root); it != stagedMaskByRoot.end()) {
-        // The staged shape needs the flag for every element width, because
+      unsigned stride = 0;
+      if (auto it = stagedStrideByRoot.find(root);
+          it != stagedStrideByRoot.end()) {
+        // The staged shape needs the stride for every element width, because
         // SmeLoad refuses to issue the SME transfer without it.
-        mask = it->second;
+        stride = it->second;
       } else if (needsRowXfb8Marking(load)) {
-        auto it = smeMaskByRoot.find(root);
-        if (it != smeMaskByRoot.end())
-          mask = it->second;
+        auto it = copyStrideByRoot.find(root);
+        if (it != copyStrideByRoot.end())
+          stride = it->second;
       }
-      if (!mask)
+      if (!stride)
         return;
 
       auto marked = ttg::DotOperandEncodingAttr::get(
-          &getContext(), dot.getOpIdx(), dot.getParent(), dot.getKWidth(), mask,
-          dot.getKRotate());
+          &getContext(), dot.getOpIdx(), dot.getParent(), dot.getKWidth(),
+          stride, dot.getKRotate());
       load.getResult().setType(RankedTensorType::get(
           resultTy.getShape(), resultTy.getElementType(), marked));
     });

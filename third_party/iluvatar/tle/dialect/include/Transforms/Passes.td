@@ -32,10 +32,11 @@ def TritonIluvatarTleOptimizeLocalPointerAsyncStores
     load->store pattern is still visible; patterns that do not match keep their
     ordinary synchronous semantics.
 
-    A copy whose destination is a TCU shared tile and whose source is an
-    SME-eligible kernel argument is emitted as an SME global->shared transfer
-    instead, by recovering the row stride from the pointer arithmetic and
-    tagging the pointer with an `isSme` blocked encoding.
+    A copy whose destination is a TCU shared tile and whose source pointer has
+    an SME-eligible declared row stride is emitted as an SME global->shared
+    transfer instead, by recovering the row stride from the pointer arithmetic
+    and tagging the pointer with a blocked encoding whose `loadType` is
+    `CorexLoadSME`.
   }];
   let dependentDialects = ["mlir::arith::ArithDialect",
                            "mlir::triton::gpu::TritonGPUDialect",
@@ -43,9 +44,9 @@ def TritonIluvatarTleOptimizeLocalPointerAsyncStores
                            "mlir::triton::iluvatar_tle::IluvatarTleDialect"];
   let options = [
     Option<"useSme", "use-sme", "unsigned", /*default=*/"0",
-           "Per-kernel-argument SME eligibility bitmask; bit N marks argument N "
-           "as an SME-capable tensor. Computed at launch time by get_corex_sme, "
-           "so it also carries the 64-byte row-alignment guarantee.">,
+           "Global SME switch from get_corex_sme. Non-zero lets the pass "
+           "consider SME; whether a pointer is eligible is decided from its "
+           "declared row stride (tt.corex_stride).">,
     Option<"numStages", "num-stages", "int64_t", /*default=*/"0",
            "Kernel-wide pipeline depth. A whole-buffer staging that only feeds "
            "a dot inside a loop of this depth is left unfused for "
@@ -119,9 +120,9 @@ def TritonIluvatarTleMarkSmeDotOperands
                            "mlir::triton::iluvatar_tle::IluvatarTleDialect"];
   let options = [
     Option<"useSme", "use-sme", "unsigned", /*default=*/"0",
-           "Per-kernel-argument SME eligibility bitmask, as passed to the "
-           "async-store fusion. Only consulted for the staged local_alloc "
-           "shape, where no earlier pass established SME eligibility.">
+           "Global SME switch, as passed to the async-store fusion. Only "
+           "consulted for the staged local_alloc shape, where no earlier pass "
+           "established the row stride.">
   ];
 }
 

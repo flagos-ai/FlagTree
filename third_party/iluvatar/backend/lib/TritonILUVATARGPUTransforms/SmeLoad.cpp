@@ -15,90 +15,31 @@
  *    under the License.
  */
 
+#include "Dialect/TritonILUVATARGPU/IR/CorexCapabilities.h"
+#include "Dialect/TritonILUVATARGPU/IR/CorexConstants.h"
+#include "Dialect/TritonILUVATARGPU/Utility/CommonUtils.h"
+#include "TritonILUVATARGPUTransforms/CorexSmeTile.h"
 #include "TritonILUVATARGPUTransforms/Passes.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "triton/Analysis/AxisInfo.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#include "triton/Tools/LayoutUtils.h"
+#include "llvm/Support/MathExtras.h"
+#include <algorithm>
 #include <memory>
+#include <vector>
 
 namespace mlir {
 namespace triton {
 namespace gpu {
 
 namespace {
-
-int computeCapabilityToSMEVersion(int computeCapability) {
-  if (computeCapability <= 70) {
-    return 0;
-  } else if (computeCapability <= 80) {
-    return 1;
-  }
-  assert(false && "computeCapability >80 not supported");
-  return 2;
-}
-
-Value getSmeStride(LoadOp &loadOp, mlir::PatternRewriter &rewriter) {
-  Value res = NULL;
-  Value initArg = NULL;
-  if (auto forOp =
-          llvm::dyn_cast<scf::ForOp>(loadOp->getBlock()->getParentOp())) {
-    if (auto blockArg = llvm::dyn_cast<BlockArgument>(loadOp.getPtr())) {
-      initArg = forOp.getTiedLoopInit(blockArg)->get();
-    } else {
-      initArg = loadOp.getPtr();
-    }
-  } else if (auto funOp =
-                 llvm::dyn_cast<FuncOp>(loadOp->getBlock()->getParentOp())) {
-    initArg = loadOp.getPtr();
-  }
-  if (!initArg)
-    return res;
-
-  SetVector<Operation *> bwdSlices;
-  (void)mlir::getBackwardSlice(initArg, &bwdSlices);
-  for (auto op : bwdSlices) {
-    if (auto muliOp = dyn_cast<arith::MulIOp>(op)) {
-      Type valueTy = muliOp.getResult().getType();
-      auto muli_res = mlir::dyn_cast<RankedTensorType>(valueTy);
-      if (muli_res) {
-        Value in = NULL;
-        if (mlir::isa_and_nonnull<ExpandDimsOp>(
-                muliOp.getOperand(0).getDefiningOp()))
-          in = muliOp.getOperand(1);
-        else if (mlir::isa_and_nonnull<ExpandDimsOp>(
-                     muliOp.getOperand(1).getDefiningOp()))
-          in = muliOp.getOperand(0);
-        else
-          break;
-        auto inPreOp = in.getDefiningOp();
-        auto muliEncoding =
-            mlir::dyn_cast<BlockedEncodingAttr>(muli_res.getEncoding());
-        if (inPreOp && muliEncoding && muli_res.getShape().size() == 2) {
-          if (auto constantOp = dyn_cast<arith::ConstantOp>(inPreOp)) {
-            if (auto int_attr = dyn_cast<mlir::DenseIntElementsAttr>(
-                    constantOp.getValue())) {
-              int stride = (*(*(int_attr.begin())).getRawData());
-              res = mlir::Value(mlir::arith::ConstantIntOp::create(
-                  rewriter, rewriter.getUnknownLoc(), stride, 32));
-              break;
-            }
-          } else if (auto splatOp = dyn_cast<SplatOp>(inPreOp)) {
-            Type dataType = splatOp->getOperand(0).getType();
-            if (dataType.isInteger()) {
-              res = splatOp.getSrc();
-              break;
-            }
-          }
-        }
-      }
-    }
-  }
-  return res;
-}
 
 Value cloneMaskComputation(Value root, PatternRewriter &rewriter) {
   auto withSmeMaskEncoding = [](Type type) -> Type {
@@ -112,7 +53,7 @@ Value cloneMaskComputation(Value root, PatternRewriter &rewriter) {
         auto newParent = BlockedEncodingAttr::get(
             ctx, parent.getSizePerThread(), parent.getThreadsPerWarp(),
             parent.getWarpsPerCTA(), parent.getOrder(), parent.getCTALayout(),
-            parent.getIsSme(), true, parent.getSmeWarpsPerCTA());
+            /*smeMask=*/true, parent.getSmeWarpsPerCTA(), parent.getLoadType());
         return RankedTensorType::get(
             tensorTy.getShape(), tensorTy.getElementType(),
             SliceEncodingAttr::get(ctx, slice.getDim(), newParent));
@@ -122,7 +63,7 @@ Value cloneMaskComputation(Value root, PatternRewriter &rewriter) {
       auto newEncoding = BlockedEncodingAttr::get(
           ctx, blocked.getSizePerThread(), blocked.getThreadsPerWarp(),
           blocked.getWarpsPerCTA(), blocked.getOrder(), blocked.getCTALayout(),
-          blocked.getIsSme(), true, blocked.getSmeWarpsPerCTA());
+          /*smeMask=*/true, blocked.getSmeWarpsPerCTA(), blocked.getLoadType());
       return RankedTensorType::get(tensorTy.getShape(),
                                    tensorTy.getElementType(), newEncoding);
     }
@@ -157,27 +98,35 @@ Value cloneMaskComputation(Value root, PatternRewriter &rewriter) {
   return cloneValue(root);
 }
 
+// One warp tile is one hardware tile, so an ordinary reader loads the SME
+// allocation directly.
+LocalLoadOp createOrdinarySharedLoad(PatternRewriter &rewriter, Location loc,
+                                     LocalAllocOp alloc,
+                                     RankedTensorType resultTy) {
+  return LocalLoadOp::create(rewriter, loc, resultTy, alloc.getResult());
+}
+
 class BlockedToSME : public mlir::RewritePattern {
-  int computeCapability;
+  gpu::CorexGeneration gen;
 
 public:
-  BlockedToSME(MLIRContext *context, int computeCapability)
-      : RewritePattern(LoadOp::getOperationName(), 1, context),
-        computeCapability(computeCapability) {}
+  BlockedToSME(MLIRContext *context, gpu::CorexGeneration gen)
+      : RewritePattern(LoadOp::getOperationName(), 1, context), gen(gen) {}
   mlir::LogicalResult
   matchAndRewrite(Operation *op,
                   mlir::PatternRewriter &rewriter) const override {
-    if (computeCapability <= 70)
+    if (gpu::isUnknown(gen))
       return failure();
+    // Every SME layout this pass builds names the tile addressing of the
+    // generation it is compiled for, so a device without one has no SME path.
+    CorexGeneration generation = gen;
     auto loadOp = dyn_cast<LoadOp>(op);
+#ifdef __ILUVATAR_TLE__
     Attribute explicitEncoding;
     if (failed(inferTleExplicitMemoryEncoding(op, explicitEncoding)) ||
         explicitEncoding)
       return failure();
-    // Idempotency guard: a load whose result is already SME-encoded was
-    // produced by this pattern, so do not re-process it. Explicit
-    // tl.load(stride=...) starts as a normal blocked load with inputStride, and
-    // should still be converted below.
+#endif
     if (auto retTy =
             mlir::dyn_cast<RankedTensorType>(loadOp.getResult().getType()))
       if (auto enc = mlir::dyn_cast<BlockedEncodingAttr>(retTy.getEncoding()))
@@ -187,76 +136,54 @@ public:
     if (loadOp.getResult().use_empty())
       return failure();
 
-    Operation *use = *loadOp.getResult().getUsers().begin();
-    LocalAllocOp localAlloc = nullptr;
-    LocalLoadOp localLoad = nullptr;
-    ConvertLayoutOp convertLayout = nullptr;
+    LocalAllocOp localAlloc;
+    ConvertLayoutOp convertLayout;
+    TransOp transOp;
     RankedTensorType tensorType;
     DotOperandEncodingAttr dotOpEnc;
-
-    // Current v3.6 dot lowering may already have routed the load through shared
-    // memory before this pass:
-    //   load -> local_alloc -> local_load(dot_operand<useSme>) -> dot
-    // In that shape, make local_alloc consume the newly-created SME load below.
-    localAlloc = llvm::dyn_cast<LocalAllocOp>(use);
-    if (localAlloc) {
-      if (!localAlloc.getResult().hasOneUse())
-        return failure();
-      localLoad = llvm::dyn_cast<LocalLoadOp>(
-          *localAlloc.getResult().getUsers().begin());
-      if (!localLoad)
-        return failure();
-      tensorType =
-          mlir::dyn_cast<RankedTensorType>(localLoad.getResult().getType());
-      if (!tensorType)
-        return failure();
-      dotOpEnc =
-          mlir::dyn_cast<DotOperandEncodingAttr>(tensorType.getEncoding());
-    } else {
-      while (use) {
-        if (use->getNumResults() != 1 || use->getResult(0).use_empty())
-          break;
-        auto useTensorType =
-            mlir::dyn_cast<RankedTensorType>(use->getResult(0).getType());
-        if (!useTensorType ||
-            !mlir::isa<SwizzledSharedEncodingAttr>(useTensorType.getEncoding()))
-          break;
-        use = *use->getResult(0).getUsers().begin();
-      }
-
-      convertLayout = llvm::dyn_cast<ConvertLayoutOp>(use);
-      if (!convertLayout)
-        return failure();
-      tensorType =
-          mlir::dyn_cast<RankedTensorType>(convertLayout.getResult().getType());
-      if (!tensorType)
-        return failure();
-      dotOpEnc =
-          mlir::dyn_cast<DotOperandEncodingAttr>(tensorType.getEncoding());
+    auto capture = [&](Type type) {
+      auto tensor = dyn_cast<RankedTensorType>(type);
+      auto dot = tensor ? dyn_cast<DotOperandEncodingAttr>(tensor.getEncoding())
+                        : DotOperandEncodingAttr();
+      if (!dot || !dot.getUseSme())
+        return false;
+      tensorType = tensor;
+      dotOpEnc = dot;
+      return true;
+    };
+    // Select a real SME reader, independent of the load's use-list order.
+    // A pre-existing allocation takes precedence over register conversions.
+    for (Operation *user : loadOp.getResult().getUsers()) {
+      auto alloc = dyn_cast<LocalAllocOp>(user);
+      if (!alloc)
+        continue;
+      for (Operation *reader : alloc.getResult().getUsers())
+        if (auto load = dyn_cast<LocalLoadOp>(reader))
+          if (capture(load.getType())) {
+            localAlloc = alloc;
+            break;
+          }
+      if (localAlloc)
+        break;
     }
-
-    // Transposed dot operand. After AccelerateMatmul + RemoveLayoutConversions
-    // a transposed SME operand shows up as a *register* transpose:
-    //   load -> convert(load -> #linear) -> trans(#linear -> dot_op<useSme>)
-    // which never reaches SME hardware. Detect it here so the load is routed
-    // through SME shared memory and the transpose is applied on the shared
-    // memdesc (lowered via LinearLayout), matching the non-transposed SME path.
-    TransOp transOp = nullptr;
-    if (!localAlloc && !dotOpEnc && loadOp.getResult().hasOneUse() &&
-        convertLayout.getResult().hasOneUse()) {
-      if (auto t =
-              llvm::dyn_cast<TransOp>(*convertLayout->getUsers().begin())) {
-        if (t.getOrder() == ArrayRef<int32_t>({1, 0})) {
-          if (auto tTy =
-                  mlir::dyn_cast<RankedTensorType>(t.getResult().getType())) {
-            if (auto de =
-                    mlir::dyn_cast<DotOperandEncodingAttr>(tTy.getEncoding())) {
-              dotOpEnc = de;
-              tensorType = tTy;
-              transOp = t;
-            }
+    if (!localAlloc) {
+      for (Operation *user : loadOp.getResult().getUsers()) {
+        auto cvt = dyn_cast<ConvertLayoutOp>(user);
+        if (!cvt)
+          continue;
+        // Prefer the transpose so all direct/transpose readers can use one
+        // allocation, including dot(x, x.T).
+        if (cvt.getResult().hasOneUse()) {
+          auto trans = dyn_cast<TransOp>(*cvt->getUsers().begin());
+          if (trans && trans.getOrder() == ArrayRef<int32_t>({1, 0}) &&
+              capture(trans.getType())) {
+            convertLayout = cvt;
+            transOp = trans;
+            break;
           }
         }
+        if (!convertLayout && capture(cvt.getType()))
+          convertLayout = cvt;
       }
     }
 
@@ -273,37 +200,80 @@ public:
         mlir::dyn_cast<BlockedEncodingAttr>(oldRetType.getEncoding());
     if (!oldRetEncod)
       return failure();
-    bool isI8RowXfb8 = oldRetType.getElementType().isInteger(8) &&
+    if (oldRetType.getRank() != 2)
+      return failure();
+    bool isMR = gpu::isMR(gen);
+    bool isI8RowXfb8 = isMR && oldRetType.getElementType().isInteger(8) &&
                        oldRetEncod.getOrder()[0] != 0;
     if (isI8RowXfb8 && transOp &&
-        (loadOp.getMask() || loadOp.getOther() ||
-         !loadOp.getBoundaryCheck().empty())) {
-      // Transpose sinking below is elementwise, but SME itself does not support
-      // non-uniform predication. Keep unsupported boundary cases on the normal
-      // load path.
+        (loadOp.getMask() || !loadOp.getBoundaryCheck().empty())) {
       return failure();
     }
 
-    // Prefer explicit tl.load(stride=...). Auto SME falls back to recovering
-    // the row stride from address arithmetic.
+    auto isDirectSmeConvert = [](Operation *user) {
+      auto cvt = dyn_cast<ConvertLayoutOp>(user);
+      if (!cvt)
+        return false;
+      auto resultTy = dyn_cast<RankedTensorType>(cvt.getType());
+      if (!resultTy)
+        return false;
+      auto dot = dyn_cast<DotOperandEncodingAttr>(resultTy.getEncoding());
+      return dot && dot.getUseSme() != 0;
+    };
+    bool needsOrdinaryReader =
+        llvm::any_of(loadOp.getResult().getUsers(), [&](Operation *user) {
+          if (localAlloc)
+            return user != localAlloc.getOperation();
+          if (isDirectSmeConvert(user))
+            return false;
+          auto cvt = dyn_cast<ConvertLayoutOp>(user);
+          if (!cvt || !cvt.getResult().hasOneUse())
+            return true;
+          auto trans = dyn_cast<TransOp>(*cvt->getUsers().begin());
+          if (!trans || trans.getOrder() != ArrayRef<int32_t>({1, 0}))
+            return true;
+          auto dot =
+              dyn_cast<DotOperandEncodingAttr>(trans.getType().getEncoding());
+          return !dot || !dot.getUseSme();
+        });
+
+    // Only these 16-bit physical formats have an ordinary-reader path.
+    // Reject unsupported sharing before creating or mutating any IR.
+    bool canShareSme = ILUVATAR::supportsOrdinarySmeReaders(
+        generation, oldRetType.getElementType());
+    if (needsOrdinaryReader && !canShareSme)
+      return failure();
+
+    if (localAlloc) {
+      // Existing ordinary local readers have their own shared-format contract.
+      // Only adopt allocations whose existing readers are SME dot operands.
+      for (Operation *user : localAlloc.getResult().getUsers()) {
+        auto reader = dyn_cast<LocalLoadOp>(user);
+        auto dot = reader ? dyn_cast<DotOperandEncodingAttr>(
+                                reader.getType().getEncoding())
+                          : DotOperandEncodingAttr();
+        if (!dot || !dot.getUseSme())
+          return failure();
+      }
+    }
+    // Everything built below carries this generation's tile addressing, which
+    // is what makes the layout say "SME" at all.
+    unsigned loadType = corexDefaultTileLoad(gen);
+
     Value in_stride = loadOp.getInputStride();
     if (!in_stride)
-      in_stride = getSmeStride(loadOp, rewriter);
-    if (!in_stride)
-      return failure();
+      in_stride = mlir::arith::ConstantIntOp::create(rewriter, loadOp.getLoc(),
+                                                     dotOpEnc.getUseSme(), 32);
     if (in_stride.getType().isInteger(64))
       in_stride = arith::TruncIOp::create(rewriter, loadOp.getLoc(),
                                           rewriter.getI32Type(), in_stride);
 
-    // Use the load shape (untransposed) for the SME blocked load. For the
-    // transposed-operand path tensorType is the transposed dot operand, so use
-    // oldRetType instead.
     auto retShape = oldRetType.getShape();
     auto mod = op->getParentOfType<ModuleOp>();
     int numWarps = lookupNumWarps(mod);
     int numCTAs = TritonGPUDialect::getNumCTAs(mod);
 
-    if (isI8RowXfb8 && transOp) {
+    if (isI8RowXfb8 && transOp && loadOp.getResult().hasOneUse()) {
       // Sink the value transpose through the load:
       //
       //   trans(load(ptr[N,K] row-major))
@@ -323,11 +293,14 @@ public:
 
       // Rebuild the SME encoding from the transposed shape/order so the SME
       // warp distribution is computed for the col tile (64x16 for int8).
+      auto transDist = getSmeTileDistribution(
+          ctx, oldRetType.getElementType(), transPtrTy.getShape(),
+          transPtrEnc.getOrder(), numWarps, numCTAs, loadType);
       auto transSmeEnc = BlockedEncodingAttr::get(
-          ctx, true, numWarps, oldRetType.getElementType(),
+          ctx, /*smeMask=*/false, numWarps, oldRetType.getElementType(),
           transPtrTy.getShape(), transPtrEnc.getOrder(),
-          transPtrEnc.getSizePerThread(), transPtrEnc.getThreadsPerWarp(),
-          transPtrEnc.getWarpsPerCTA(), numCTAs);
+          transDist.sizePerThread, transDist.threadsPerWarp,
+          transDist.warpsPerCTA, numCTAs, loadType);
       auto smePtrTy = RankedTensorType::get(
           transPtrTy.getShape(), transPtrTy.getElementType(), transSmeEnc);
       Value smePtr = ConvertLayoutOp::create(rewriter, loc, smePtrTy, transPtr);
@@ -359,12 +332,15 @@ public:
       return success();
     }
 
+    auto smeDist = getSmeTileDistribution(
+        oldRetType.getContext(), oldRetType.getElementType(), retShape,
+        oldRetEncod.getOrder(), numWarps, numCTAs, loadType);
     BlockedEncodingAttr smeEnc;
     smeEnc = BlockedEncodingAttr::get(
-        oldRetType.getContext(), true, false, numWarps,
+        oldRetType.getContext(), /*smeMask=*/false, numWarps,
         oldRetType.getElementType(), retShape, oldRetEncod.getOrder(),
-        oldRetEncod.getSizePerThread(), oldRetEncod.getThreadsPerWarp(),
-        oldRetEncod.getWarpsPerCTA(), numCTAs);
+        smeDist.sizePerThread, smeDist.threadsPerWarp, smeDist.warpsPerCTA,
+        numCTAs, loadType);
 
     auto newRetType =
         RankedTensorType::get(retShape, oldRetType.getElementType(), smeEnc);
@@ -373,16 +349,16 @@ public:
     Value ptr = loadOp.getPtr();
     auto oldPtrType = mlir::dyn_cast<RankedTensorType>(ptr.getType());
     auto newPtrEncoding = BlockedEncodingAttr::get(
-        oldPtrType.getContext(), true, false, numWarps,
+        oldPtrType.getContext(), /*smeMask=*/false, numWarps,
         oldRetType.getElementType(), oldPtrType.getShape(),
-        oldRetEncod.getOrder(), oldRetEncod.getSizePerThread(),
-        oldRetEncod.getThreadsPerWarp(), oldRetEncod.getWarpsPerCTA(), numCTAs);
+        oldRetEncod.getOrder(), smeDist.sizePerThread, smeDist.threadsPerWarp,
+        smeDist.warpsPerCTA, numCTAs, loadType);
     auto newPtrType = RankedTensorType::get(
         oldPtrType.getShape(), oldPtrType.getElementType(), newPtrEncoding);
     ptr = ConvertLayoutOp::create(rewriter, ptr.getLoc(), newPtrType, ptr);
     // LoadOp requires ptr/mask/other/result encodings to match. The cloned mask
     // DAG carries smeMask=true up to this final conversion; ptr-side ranges
-    // carry isSme=true, smeMask=false.
+    // carry the same loadType with smeMask=false.
     Value mask = loadOp.getMask();
     if (mask) {
       // A typical K-tail mask and its pointer share the same make_range. Clone
@@ -391,11 +367,10 @@ public:
       mask = cloneMaskComputation(mask, rewriter);
       auto oldMaskType = mlir::dyn_cast<RankedTensorType>(mask.getType());
       auto newMaskEncoding = BlockedEncodingAttr::get(
-          oldMaskType.getContext(), true, false, numWarps,
+          oldMaskType.getContext(), /*smeMask=*/false, numWarps,
           oldRetType.getElementType(), oldMaskType.getShape(),
-          oldRetEncod.getOrder(), oldRetEncod.getSizePerThread(),
-          oldRetEncod.getThreadsPerWarp(), oldRetEncod.getWarpsPerCTA(),
-          numCTAs);
+          oldRetEncod.getOrder(), smeDist.sizePerThread, smeDist.threadsPerWarp,
+          smeDist.warpsPerCTA, numCTAs, loadType);
       auto newMaskType =
           RankedTensorType::get(oldMaskType.getShape(),
                                 oldMaskType.getElementType(), newMaskEncoding);
@@ -406,11 +381,10 @@ public:
     if (other) {
       auto oldOtherType = mlir::dyn_cast<RankedTensorType>(other.getType());
       auto newOtherEncoding = BlockedEncodingAttr::get(
-          oldOtherType.getContext(), true, false, numWarps,
+          oldOtherType.getContext(), /*smeMask=*/false, numWarps,
           oldRetType.getElementType(), oldOtherType.getShape(),
-          oldRetEncod.getOrder(), oldRetEncod.getSizePerThread(),
-          oldRetEncod.getThreadsPerWarp(), oldRetEncod.getWarpsPerCTA(),
-          numCTAs);
+          oldRetEncod.getOrder(), smeDist.sizePerThread, smeDist.threadsPerWarp,
+          smeDist.warpsPerCTA, numCTAs, loadType);
       auto newOtherType = RankedTensorType::get(oldOtherType.getShape(),
                                                 oldOtherType.getElementType(),
                                                 newOtherEncoding);
@@ -424,41 +398,70 @@ public:
                        loadOp.getCache(), loadOp.getEvict(),
                        loadOp.getIsVolatile(), in_stride);
 
-    if (localAlloc) {
-      localAlloc.getSrcMutable().assign(newload.getResult());
-      rewriter.eraseOp(op);
-      return success();
-    }
-
-    if (transOp) {
-      // Route the SME load through shared memory and transpose on the shared
-      // memdesc:
-      //   local_alloc(sme_load) #shared(useTcu)
-      //     -> memdesc_trans -> local_load -> dot_op<useSme>
-      // The SME global->shared store fires because local_alloc directly
-      // consumes the isSme LoadOp; the transpose is realized by MemDescTransOp,
-      // whose useTcu inferTransOpEncoding produces the exact-transpose
-      // LinearLayout so local_load reads the transposed data correctly.
+    if (localAlloc || transOp || (canShareSme && needsOrdinaryReader)) {
       auto loc = loadOp.getLoc();
-      auto *ctx = oldRetType.getContext();
-      auto sharedMemorySpace = SharedMemorySpaceAttr::get(ctx);
-      auto sharedOrder = getOrderForMemory(oldRetType);
-      auto ctaLayout = getCTALayout(oldRetType.getEncoding());
-      auto sharedEnc = SwizzledSharedEncodingAttr::get(
-          ctx, dotOpEnc, oldRetType.getShape(), sharedOrder, ctaLayout,
-          oldRetType.getElementType(), /*needTrans=*/true);
-      auto allocTy =
-          MemDescType::get(oldRetType.getShape(), oldRetType.getElementType(),
-                           sharedEnc, sharedMemorySpace);
-      auto alloc =
-          LocalAllocOp::create(rewriter, loc, allocTy, newload.getResult());
-      auto memTrans = MemDescTransOp::create(rewriter, loc, alloc,
-                                             ArrayRef<int32_t>({1, 0}));
-      auto localLoad =
-          LocalLoadOp::create(rewriter, loc, tensorType, memTrans.getResult());
-      rewriter.replaceOp(transOp, localLoad.getResult());
-      rewriter.eraseOp(convertLayout);
-      rewriter.eraseOp(op);
+      if (localAlloc) {
+        // Keep the producer at the old global load so it dominates all readers.
+        localAlloc->moveAfter(newload);
+        localAlloc.getSrcMutable().assign(newload.getResult());
+      } else {
+        auto sharedEnc = SwizzledSharedEncodingAttr::get(
+            getContext(), dotOpEnc, oldRetType.getShape(),
+            getOrderForMemory(oldRetType), getCTALayout(oldRetEncod),
+            oldRetType.getElementType(), /*needTrans=*/bool(transOp));
+        auto allocTy = MemDescType::get(
+            oldRetType.getShape(), oldRetType.getElementType(), sharedEnc,
+            SharedMemorySpaceAttr::get(getContext()));
+        localAlloc =
+            LocalAllocOp::create(rewriter, loc, allocTy, newload.getResult());
+
+        for (Operation *user : llvm::to_vector(loadOp.getResult().getUsers())) {
+          auto cvt = dyn_cast<ConvertLayoutOp>(user);
+          if (!cvt)
+            continue;
+          auto trans = cvt.getResult().hasOneUse()
+                           ? dyn_cast<TransOp>(*cvt->getUsers().begin())
+                           : TransOp();
+          auto resultTy = trans ? trans.getType() : cvt.getType();
+          auto dot = dyn_cast<DotOperandEncodingAttr>(resultTy.getEncoding());
+          if (!dot || !dot.getUseSme() ||
+              (trans && trans.getOrder() != ArrayRef<int32_t>({1, 0})))
+            continue;
+
+          // Keep S2R at the original consumer to avoid extending fragment
+          // live ranges. Direct and transposed readers share one allocation.
+          rewriter.setInsertionPoint(cvt);
+          Value view = localAlloc.getResult();
+          if (trans)
+            view = MemDescTransOp::create(rewriter, loc, view,
+                                          ArrayRef<int32_t>({1, 0}));
+          auto reader = LocalLoadOp::create(rewriter, loc, resultTy, view);
+          if (trans) {
+            rewriter.replaceOp(trans, reader.getResult());
+            rewriter.eraseOp(cvt);
+          } else {
+            rewriter.replaceOp(cvt, reader.getResult());
+          }
+        }
+      }
+
+      if (op->use_empty()) {
+        rewriter.eraseOp(op);
+      } else if (canShareSme) {
+        rewriter.setInsertionPointAfter(localAlloc);
+        auto ordinary =
+            createOrdinarySharedLoad(rewriter, loc, localAlloc, oldRetType);
+        rewriter.replaceOp(op, ordinary.getResult());
+      } else {
+        // Preserve the legacy non-sharing path for other physical formats.
+        rewriter.setInsertionPoint(loadOp);
+        auto ordinary = LoadOp::create(
+            rewriter, loc, oldRetType, loadOp.getPtr(), loadOp.getMask(),
+            loadOp.getOther(), loadOp.getBoundaryCheckAttr(),
+            loadOp.getPaddingAttr(), loadOp.getCache(), loadOp.getEvict(),
+            loadOp.getIsVolatile(), loadOp.getInputStride());
+        rewriter.replaceOp(op, ordinary.getResult());
+      }
       return success();
     }
 
@@ -486,8 +489,9 @@ struct TritonILUVATARGPUSmeLoadPass
     MLIRContext *context = &getContext();
     ModuleOp m = getOperation();
 
+    auto gen = gpu::corexGenerationFromCapability(this->computeCapability);
     mlir::RewritePatternSet patterns(context);
-    patterns.add<BlockedToSME>(context, this->computeCapability);
+    patterns.add<BlockedToSME>(context, gen);
     if (mlir::applyPatternsGreedily(m, std::move(patterns)).failed())
       signalPassFailure();
   }

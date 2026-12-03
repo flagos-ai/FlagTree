@@ -136,8 +136,9 @@ void init_triton_iluvatar_tle_ir(py::module m) {
                  llvm::ArrayRef<unsigned>(sizePerThread),
                  llvm::ArrayRef<unsigned>(threadsPerWarp),
                  llvm::ArrayRef<unsigned>(warpsPerCta),
-                 llvm::ArrayRef<unsigned>(order), ctaLayout, false, false,
-                 llvm::ArrayRef<unsigned>{});
+                 llvm::ArrayRef<unsigned>(order), ctaLayout,
+                 /*smeMask=*/false, llvm::ArrayRef<unsigned>{},
+                 /*loadType=*/0u);
              if (!encoding)
                throw py::value_error("invalid Iluvatar BlockEncoding");
              return encoding;

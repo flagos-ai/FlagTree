@@ -112,4 +112,5 @@ add_triton_library(IluvatarTleTransforms
   TritonGPUIR
   TritonGPUTransforms
   TritonAnalysis
+  TritonILUVATARGPUTransforms
 )

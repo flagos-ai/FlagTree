@@ -5,6 +5,8 @@
 #include "IR/Dialect.h"
 #include "Transforms/Passes.h"
 
+#include "Dialect/TritonILUVATARGPU/IR/CorexCapabilities.h"
+#include "TritonILUVATARGPUTransforms/CorexSmeTile.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -432,40 +434,14 @@ static Value findRowStride(Value ptr, unsigned contigDim) {
   return {};
 }
 
-// Mirrors AccelerateMatmul's getUseSmeFlagFromPtr: the bit position in the
-// launch-time mask is the kernel argument number of the base pointer, so the
-// dtype/contiguity/64-byte-alignment checks already ran against the real
-// tensor.
-static bool isSmeEligibleBase(Value ptr, unsigned useSme) {
-  for (Value current = ptr; current;) {
-    if (auto blockArg = dyn_cast<BlockArgument>(current)) {
-      if (isa<tt::PointerType>(blockArg.getType()))
-        return (1u << blockArg.getArgNumber()) & useSme;
-      auto forOp = dyn_cast<scf::ForOp>(blockArg.getOwner()->getParentOp());
-      if (!forOp)
-        return false;
-      auto init = forOp.getTiedLoopInit(blockArg);
-      if (!init)
-        return false;
-      current = init->get();
-      continue;
-    }
-    Operation *def = current.getDefiningOp();
-    if (!def || def->getNumOperands() == 0)
-      return false;
-    // splat/broadcast/addptr/convert_layout all carry the base in operand 0.
-    current = def->getOperand(0);
-  }
-  return false;
-}
-
 struct SmeCopyPlan {
   ttg::BlockedEncodingAttr ptrEncoding;
   Value rowStride;
 };
 
-static std::optional<SmeCopyPlan> planSmeCopy(AsyncStoreCandidate &candidate,
-                                              Value dst, unsigned useSme) {
+static std::optional<SmeCopyPlan>
+planSmeCopy(AsyncStoreCandidate &candidate, Value dst, unsigned useSme,
+            ModuleAxisInfoAnalysis &axisInfoAnalysis) {
   auto dstTy = cast<ttg::MemDescType>(dst.getType());
   if (dstTy.getRank() != 2)
     return std::nullopt;
@@ -492,22 +468,25 @@ static std::optional<SmeCopyPlan> planSmeCopy(AsyncStoreCandidate &candidate,
   auto blocked = dyn_cast<ttg::BlockedEncodingAttr>(ptrTy.getEncoding());
   if (!blocked || blocked.getIsSme())
     return std::nullopt;
-  if (shared.getOrder()[0] != blocked.getOrder()[0])
+  auto order = blocked.getOrder();
+  if (order.size() != 2 || shared.getOrder()[0] != order[0])
     return std::nullopt;
-  if (!isSmeEligibleBase(candidate.load.getPtr(), useSme))
+  // use_sme is only the launch-time switch; whether this pointer may be walked
+  // by the engine is a property of its declared row stride.
+  if (!useSme || !ttg::getSmeRowStride(candidate.load.getPtr(),
+                                       axisInfoAnalysis, order, bitwidth))
     return std::nullopt;
 
-  unsigned contigDim = blocked.getOrder()[0];
+  unsigned contigDim = order[0];
   Value rowStride = findRowStride(candidate.load.getPtr(), contigDim);
   if (!rowStride)
     return std::nullopt;
 
   auto mod = candidate.load->getParentOfType<ModuleOp>();
-  auto smeEnc = ttg::BlockedEncodingAttr::get(
-      ptrTy.getContext(), /*isSme=*/true, /*smeMask=*/false,
-      ttg::lookupNumWarps(mod), elemTy, ptrTy.getShape(), blocked.getOrder(),
-      blocked.getSizePerThread(), blocked.getThreadsPerWarp(),
-      blocked.getWarpsPerCTA(), ttg::TritonGPUDialect::getNumCTAs(mod));
+  auto smeEnc = ttg::getSmeTileEncoding(
+      ptrTy.getContext(), elemTy, ptrTy.getShape(), order,
+      ttg::lookupNumWarps(mod), ttg::TritonGPUDialect::getNumCTAs(mod),
+      ttg::CorexLoadSME);
 
   // One transfer covers 16 rows x 64 bytes, so a tile that is not an exact
   // multiple of what smeWarpsPerCTA covers would be only partially copied.
@@ -555,7 +534,8 @@ static bool readsBackIntoDot(Value storePtr) {
 }
 
 static bool shouldDeferToPipeliner(AsyncStoreCandidate &candidate,
-                                   int64_t numStages, unsigned useSme) {
+                                   int64_t numStages, unsigned useSme,
+                                   ModuleAxisInfoAnalysis &axisInfoAnalysis) {
   auto forOp = dyn_cast<scf::ForOp>(candidate.store->getParentOp());
   if (!forOp)
     return false;
@@ -584,14 +564,16 @@ static bool shouldDeferToPipeliner(AsyncStoreCandidate &candidate,
   if (!shared || !blocked || shared.getOrder()[0] != blocked.getOrder()[0])
     return false;
   if (shared.getOrder()[0] == 0 &&
-      !planSmeCopy(candidate, candidate.match.baseMemDesc, useSme))
+      !planSmeCopy(candidate, candidate.match.baseMemDesc, useSme,
+                   axisInfoAnalysis))
     return false;
 
   return readsBackIntoDot(candidate.storeTarget);
 }
 
 static void rewriteAsyncStoreGroup(ArrayRef<AsyncStoreCandidate *> group,
-                                   unsigned useSme) {
+                                   unsigned useSme,
+                                   ModuleAxisInfoAnalysis &axisInfoAnalysis) {
   if (group.empty())
     return;
 
@@ -603,7 +585,8 @@ static void rewriteAsyncStoreGroup(ArrayRef<AsyncStoreCandidate *> group,
     Value dst =
         createSubviewForStore(builder, store->getLoc(), candidate->match);
 
-    std::optional<SmeCopyPlan> sme = planSmeCopy(*candidate, dst, useSme);
+    std::optional<SmeCopyPlan> sme =
+        planSmeCopy(*candidate, dst, useSme, axisInfoAnalysis);
 
     ttg::AsyncCopyGlobalToLocalOp asyncCopy;
     if (sme) {
@@ -655,6 +638,7 @@ struct OptimizeLocalPointerAsyncStoresPass
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
+    ModuleAxisInfoAnalysis axisInfoAnalysis(module);
 
     SmallVector<Operation *> orderedStores;
     llvm::DenseMap<Operation *, AsyncStoreCandidate> candidates;
@@ -664,7 +648,8 @@ struct OptimizeLocalPointerAsyncStoresPass
       auto candidate = matchAsyncStoreCandidate(store, invalidExplicitEncoding);
       if (invalidExplicitEncoding)
         return WalkResult::interrupt();
-      if (candidate && !shouldDeferToPipeliner(*candidate, numStages, useSme))
+      if (candidate && !shouldDeferToPipeliner(*candidate, numStages, useSme,
+                                               axisInfoAnalysis))
         candidates.try_emplace(store.getOperation(), std::move(*candidate));
       return WalkResult::advance();
     });
@@ -678,7 +663,8 @@ struct OptimizeLocalPointerAsyncStoresPass
     module.walk([&](ttg::LocalStoreOp store) {
       orderedStores.push_back(store.getOperation());
       auto candidate = matchCommonIRAsyncStore(store);
-      if (candidate && !shouldDeferToPipeliner(*candidate, numStages, useSme))
+      if (candidate && !shouldDeferToPipeliner(*candidate, numStages, useSme,
+                                               axisInfoAnalysis))
         candidates.try_emplace(store.getOperation(), std::move(*candidate));
     });
 
@@ -711,7 +697,7 @@ struct OptimizeLocalPointerAsyncStoresPass
 
       for (AsyncStoreCandidate *candidate : group)
         processed.insert(candidate->store);
-      rewriteAsyncStoreGroup(group, useSme);
+      rewriteAsyncStoreGroup(group, useSme, axisInfoAnalysis);
     }
   }
 };
