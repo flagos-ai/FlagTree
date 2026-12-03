@@ -101,6 +101,7 @@ jobs:
           set -x
 
           ## triton unit test
+          _FLAGTREE_TEST_DEVICE_AUTOTUNE=1 pytest -s python/test/unit/test_function_autotune.py
           python3 -m pytest third_party/enflame/python/test/unit \
               --ignore=third_party/enflame/python/test/unit/language/test_core.py
 
@@ -117,6 +118,7 @@ jobs:
           ## tle raw test
           # python3 -m pytest third_party/enflame/python/test/tle/raw \
           #     --ignore=third_party/enflame/python/test/tle/raw/mlir/02-fused-softmax.py
+          python3 third_party/enflame/python/test/tle/raw/tops/01-vector-add.py
 
           ## tle tutorials test
           # python3 python/tutorials/tle/01-fft.py
