@@ -2605,8 +2605,14 @@ bool LayoutPropagation::solveSmallComponents() {
         if (!currentType || !currentType.getEncoding() || !it.second)
           continue;
         auto targetType = currentType.cloneWithEncoding(it.second);
-        if (getContigAlongMemoryOrder(targetType) >=
-            getContigAlongMemoryOrder(currentType))
+        bool narrower = getContigAlongMemoryOrder(targetType) <
+                        getContigAlongMemoryOrder(currentType);
+        // dstack: the load is moved from order [0,1] to the store's [1,0]
+        // layout.  Both have sizePerThread=1, so the width check above misses
+        // it; the warp/thread distribution along memory order is what changes.
+        bool reorders = getOrderForMemory(targetType) !=
+                        getOrderForMemory(currentType);
+        if (!narrower && !reorders)
           continue;
         return false;
       }
