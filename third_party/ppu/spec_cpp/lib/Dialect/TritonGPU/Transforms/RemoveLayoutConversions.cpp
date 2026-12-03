@@ -57,8 +57,9 @@
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#include "triton/Tools/Sys/GetEnv.hpp"
+#include "llvm/Support/MathExtras.h"
 #include <deque>
-#include <cstdlib>
 #ifdef __FLAGTREE_RLC_ENHANCE__
 #include "llvm/ADT/EquivalenceClasses.h"
 #include <optional>
@@ -2280,28 +2281,22 @@ static bool isOrderIndifferentAccess(ModuleAxisInfoAnalysis *axisInfo,
 // stride 65536, -19.4% (fp32) at 1048576, while the same rewrite is +10.5% on
 // the small [4096,4096] transpose where the convert dominates instead.
 //
-// The analysis keeps one entry per value it understands, and the phase that
-// hosts this check rewrites the IR before it runs, so a freshly built address
-// chain can be missing even when its operands are not. Walk a few operands down
-// to a value that has one: an `addptr` is base + offset, so its operands carry
-// the contiguity the result would have.
+// Only a layout conversion preserves logical addresses and their axis mapping.
+// Missing analysis on arbitrary arithmetic is unknown, not the information of
+// whichever operand happens to have an analysis entry first.
 static AxisInfo *findAddressAxisInfo(ModuleAxisInfoAnalysis *axisInfo,
                                      Value value, unsigned depth = 3) {
   if (!axisInfo)
     return nullptr;
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  if (!type)
+    return nullptr;
   if (AxisInfo *info = axisInfo->getAxisInfo(value))
-    return info;
+    return info->getRank() == type.getRank() ? info : nullptr;
   if (depth == 0)
     return nullptr;
-  Operation *def = value.getDefiningOp();
-  if (!def)
-    return nullptr;
-  for (Value operand : def->getOperands()) {
-    if (!isa<RankedTensorType>(operand.getType()))
-      continue;
-    if (AxisInfo *info = findAddressAxisInfo(axisInfo, operand, depth - 1))
-      return info;
-  }
+  if (auto cvt = value.getDefiningOp<ConvertLayoutOp>())
+    return findAddressAxisInfo(axisInfo, cvt.getSrc(), depth - 1);
   return nullptr;
 }
 
@@ -2313,42 +2308,85 @@ static AxisInfo *findAddressAxisInfo(ModuleAxisInfoAnalysis *axisInfo,
 // gained (+4.9%..+10.5%), 64 KiB and above regressed (-1.2%..-19.4%).
 // Override with FLAGTREE_RLC_ENHANCE_MAX_THREAD_REACH=<bytes> (default 48 KiB).
 static int64_t rlcMaxThreadReachBytes() {
-  static const int64_t limit = [] {
-    const char *env = std::getenv("FLAGTREE_RLC_ENHANCE_MAX_THREAD_REACH");
-    int64_t raw = env ? std::strtoll(env, nullptr, 10) : 0;
-    return raw > 0 ? raw : int64_t(48) * 1024;
-  }();
-  return limit;
+  // Read each time so recompilation after an environment change agrees with
+  // the cache key. Reject partial parses and out-of-range values.
+  std::string env = tools::getStrEnv("FLAGTREE_RLC_ENHANCE_MAX_THREAD_REACH");
+  int64_t limit = 0;
+  if (!StringRef(env).getAsInteger(10, limit) && limit > 0)
+    return limit;
+  return int64_t(48) * 1024;
 }
 
-// A strided address is built as `index * pitch`, so the constant operand of
-// that multiply is the row pitch. It is the only static signal about how far a
-// wider per-thread run would reach -- the extent itself is a runtime argument.
-static std::optional<int64_t> findAddressPitch(Value value,
-                                               unsigned depth = 6) {
-  if (!value || depth == 0)
+static std::optional<int64_t> getUniformInteger(Value value,
+                                              unsigned depth = 6) {
+  if (depth == 0)
     return std::nullopt;
+  if (auto cst = value.getDefiningOp<arith::ConstantOp>()) {
+    APInt integer(1, 0);
+    if (auto scalar = dyn_cast<IntegerAttr>(cst.getValue()))
+      integer = scalar.getValue();
+    else if (auto dense = dyn_cast<DenseIntElementsAttr>(cst.getValue());
+             dense && dense.isSplat())
+      integer = dense.getSplatValue<APInt>();
+    else
+      return std::nullopt;
+    if (integer.isSignedIntN(64))
+      return integer.getSExtValue();
+    return std::nullopt;
+  }
+  Operation *def = value.getDefiningOp();
+  if (def && isa<SplatOp, BroadcastOp, ExpandDimsOp, ConvertLayoutOp>(def))
+    return getUniformInteger(def->getOperand(0), depth - 1);
+  return std::nullopt;
+}
+
+// Prove a constant address stride along the requested logical axis. Unknown
+// index transforms (including div/rem, gathers and dynamic coefficients) must
+// not borrow an unrelated multiply's constant as their pitch.
+static std::optional<int64_t> findAddressPitch(Value value, unsigned axis,
+                                            unsigned depth = 12) {
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  if (!type || axis >= unsigned(type.getRank()) || depth == 0)
+    return std::nullopt;
+  if (type.getDimSize(axis) == 1)
+    return 0;
   Operation *def = value.getDefiningOp();
   if (!def)
     return std::nullopt;
-  if (isa<arith::MulIOp>(def)) {
-    for (Value operand : def->getOperands()) {
-      auto cst = operand.getDefiningOp<arith::ConstantOp>();
-      if (!cst)
-        continue;
-      auto dense = dyn_cast<DenseIntElementsAttr>(cst.getValue());
-      if (!dense)
-        continue;
-      for (APInt v : dense.getValues<APInt>())
-        if (!v.isZero())
-          return v.getSExtValue();
-    }
+  if (isa<SplatOp>(def) || getUniformInteger(value))
+    return 0;
+  if (isa<MakeRangeOp>(def))
+    return axis == 0 ? std::optional<int64_t>(1) : std::nullopt;
+  if (auto expand = dyn_cast<ExpandDimsOp>(def)) {
+    unsigned inserted = expand.getAxis();
+    if (axis == inserted)
+      return 0;
+    return findAddressPitch(def->getOperand(0),
+                            axis - unsigned(axis > inserted), depth - 1);
   }
-  for (Value operand : def->getOperands()) {
-    if (!isa<RankedTensorType>(operand.getType()))
-      continue;
-    if (auto pitch = findAddressPitch(operand, depth - 1))
-      return pitch;
+  if (isa<BroadcastOp, ConvertLayoutOp>(def))
+    return findAddressPitch(def->getOperand(0), axis, depth - 1);
+  if (isa<arith::AddIOp, arith::SubIOp, AddPtrOp>(def)) {
+    auto lhs = findAddressPitch(def->getOperand(0), axis, depth - 1);
+    auto rhs = findAddressPitch(def->getOperand(1), axis, depth - 1);
+    if (!lhs || !rhs)
+      return std::nullopt;
+    int64_t stride;
+    bool overflow = isa<arith::SubIOp>(def)
+                        ? llvm::SubOverflow(*lhs, *rhs, stride)
+                        : llvm::AddOverflow(*lhs, *rhs, stride);
+    return overflow ? std::nullopt : std::optional<int64_t>(stride);
+  }
+  if (isa<arith::MulIOp>(def)) {
+    for (unsigned i = 0; i != 2; ++i) {
+      auto coefficient = getUniformInteger(def->getOperand(i));
+      auto stride = findAddressPitch(def->getOperand(1 - i), axis, depth - 1);
+      if (!coefficient || !stride)
+        continue;
+      int64_t product;
+      if (!llvm::MulOverflow(*coefficient, *stride, product))
+        return product;
+    }
   }
   return std::nullopt;
 }
@@ -2389,6 +2427,8 @@ static bool widensPastRealContiguity(ModuleAxisInfoAnalysis *axisInfo,
     return true;
   }
   unsigned dim = targetOrder.front();
+  if (dim >= unsigned(info->getRank()) || dim >= unsigned(ptrType.getRank()))
+    return true;
   int64_t realContig =
       std::min<int64_t>(info->getContiguity(dim), ptrType.getDimSize(dim));
   if (int64_t(target) <= realContig) {
@@ -2399,15 +2439,18 @@ static bool widensPastRealContiguity(ModuleAxisInfoAnalysis *axisInfo,
   // removes depends on how far the run reaches: a short hop stays inside the
   // convert's budget, a long one spans the pitch's pages. Without a pitch there
   // is nothing to price, so keep the convert.
-  std::optional<int64_t> pitch = findAddressPitch(ptr);
+  std::optional<int64_t> pitch = findAddressPitch(ptr, dim);
   if (!pitch) {
     return true;
   }
-  int64_t reach =
-      int64_t(target) * *pitch * elementType.getIntOrFloatBitWidth() / 8;
-  int64_t limit = rlcMaxThreadReachBytes();
-  bool reject = reach > limit;
-  return reject;
+  // Compute the magnitude without negating INT64_MIN and compare by division
+  // to avoid overflow. Sub-byte elements still occupy addressable bytes.
+  uint64_t magnitude =
+      *pitch < 0 ? uint64_t(-(*pitch + 1)) + 1 : uint64_t(*pitch);
+  uint64_t elementBytes =
+      llvm::divideCeil(elementType.getIntOrFloatBitWidth(), 8u);
+  uint64_t limit = rlcMaxThreadReachBytes();
+  return magnitude > limit / elementBytes / target;
 }
 
 // Ops whose per-thread copy count must not grow when a producer chain is
