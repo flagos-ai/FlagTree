@@ -55,6 +55,7 @@ class _CudaFlagCXBackendAdapter:
     def compile_allocator_guard(self):
         yield
 
+
 try:
     _backend = importlib.import_module(f"triton.backends.{FLAGTREE_BACKEND or 'nvidia'}.distributed")
     flagcx_rt_conf = _backend.flagcx_rt_conf

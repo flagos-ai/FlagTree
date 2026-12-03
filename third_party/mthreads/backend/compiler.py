@@ -860,10 +860,8 @@ def _rewrite_flagcx_peer_loads_to_generic(ir_text: str) -> str:
     cast_id = 0
     # No trailing \b: inttoptr (...) ends with ')' which is non-word, so \b
     # would fail before the following comma and skip Window metadata loads.
-    load_re = re.compile(
-        r"\b(load(?! atomic)\b[^,\n]*),\s*ptr (?!addrspace)(%[\w.]+|inttoptr \([^)]+\))")
-    store_re = re.compile(
-        r"\b(store(?! atomic)\b[^,\n]*,)\s*ptr (?!addrspace)(%[\w.]+|inttoptr \([^)]+\))")
+    load_re = re.compile(r"\b(load(?! atomic)\b[^,\n]*),\s*ptr (?!addrspace)(%[\w.]+|inttoptr \([^)]+\))")
+    store_re = re.compile(r"\b(store(?! atomic)\b[^,\n]*,)\s*ptr (?!addrspace)(%[\w.]+|inttoptr \([^)]+\))")
     for line in ir_text.splitlines(keepends=True):
         if "atomic" in line:
             out.append(line)
@@ -880,12 +878,10 @@ def _rewrite_flagcx_peer_loads_to_generic(ir_text: str) -> str:
                 tmp = f"%flagcx.gptr.{cast_id}"
                 insn = re.sub(r"^inttoptr\s*\((.*)\)$", r"inttoptr \1", ptr.strip())
                 out.append(f"{indent}{tmp} = {insn}\n")
-                out.append(
-                    f"{indent}{cname} = addrspacecast ptr {tmp} to ptr addrspace(1)\n")
+                out.append(f"{indent}{cname} = addrspacecast ptr {tmp} to ptr addrspace(1)\n")
                 line = line.replace(f"ptr {ptr}", f"ptr addrspace(1) {cname}", 1)
             else:
-                out.append(
-                    f"{indent}{cname} = addrspacecast ptr {ptr} to ptr addrspace(1)\n")
+                out.append(f"{indent}{cname} = addrspacecast ptr {ptr} to ptr addrspace(1)\n")
                 line = line.replace(f"ptr {ptr}", f"ptr addrspace(1) {cname}", 1)
         out.append(line)
     return "".join(out)
@@ -929,8 +925,7 @@ def _internalize_flagcx_functions(ir_text: str) -> str:
         stripped = line.lstrip()
         if stripped.startswith("define ") and "@flagcx" in line and "define internal " not in line:
             replaced = False
-            for linkage in ("protected ", "hidden ", "external ", "weak_odr ",
-                            "weak ", "linkonce_odr ", "linkonce "):
+            for linkage in ("protected ", "hidden ", "external ", "weak_odr ", "weak ", "linkonce_odr ", "linkonce "):
                 token = f"define {linkage}"
                 if token in line:
                     line = line.replace(token, "define internal ", 1)
@@ -1448,8 +1443,7 @@ class MUSABackend(BaseBackend):
             mthreads.passes.ttgpuir.add_tle_finalize_explicit_layouts(pm)
         pm.run(mod, "make_ttgir")
         metadata["uses_sqmma"] = _module_uses_sqmma(mod)
-        metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr(
-            "tle.node_buffer_bindings") or ""
+        metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 
@@ -1522,9 +1516,7 @@ class MUSABackend(BaseBackend):
             if dict(options.extern_libs or ()).get("flagcx"):
                 metadata["uses_flagcx"] = True
         if options.extern_libs:
-            inline_paths = [
-                path for (name, path) in options.extern_libs if name not in ("printf", "flagcx")
-            ]
+            inline_paths = [path for (name, path) in options.extern_libs if name not in ("printf", "flagcx")]
             printf_paths = [path for (name, path) in options.extern_libs if name == "printf"]
             if inline_paths:
                 llvm.link_extern_libs(llvm_mod, inline_paths)
@@ -1682,8 +1674,7 @@ class MUSABackend(BaseBackend):
                 dump_log=knobs.musa.dump_toolchain_log,
             )
 
-            lld_cmd = [lld_path, "-flavor", "gnu", "-shared", "-Bsymbolic",
-                       str(obj_file), "-o", str(mubin_file)]
+            lld_cmd = [lld_path, "-flavor", "gnu", "-shared", "-Bsymbolic", str(obj_file), "-o", str(mubin_file)]
             _run_tool_command(
                 "ld.lld",
                 lld_cmd,

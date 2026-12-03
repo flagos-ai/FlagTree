@@ -346,8 +346,8 @@ struct DistributedBarrierOpConversion
         // Visibility relies on llvm.musa.membar.gl around the CTA barrier.
         auto ordering = isMusa() ? LLVM::AtomicOrdering::monotonic
                                  : LLVM::AtomicOrdering::release;
-        return rewriter.create<LLVM::AtomicRMWOp>(
-            loc, LLVM::AtomicBinOp::add, ptr, addVal, ordering);
+        return rewriter.create<LLVM::AtomicRMWOp>(loc, LLVM::AtomicBinOp::add,
+                                                  ptr, addVal, ordering);
       }
 #ifdef TRITON_MTHREADS_BACKEND
       (void)ptr;

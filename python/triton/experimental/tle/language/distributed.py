@@ -91,11 +91,10 @@ def _parse_src_arg(builder, src, index=0):
             # inttoptr immediates. Require the runtime (mem, comm) pair path.
             from triton._flagtree_backend import FLAGTREE_BACKEND
             if FLAGTREE_BACKEND in ("mthreads", "musa", "mtgpu"):
-                raise TypeError(
-                    "On MUSA/mthreads, do not pass DistributedRtContext as "
-                    "tl.constexpr device_dptr. Use tle.runtime_device_dptr(ctx) "
-                    "and pass (mem_ptr, comm_ptr) as do_not_specialize i64 args, "
-                    "then rebuild device_dptr=(mem_ptr, comm_ptr) in the kernel.")
+                raise TypeError("On MUSA/mthreads, do not pass DistributedRtContext as "
+                                "tl.constexpr device_dptr. Use tle.runtime_device_dptr(ctx) "
+                                "and pass (mem_ptr, comm_ptr) as do_not_specialize i64 args, "
+                                "then rebuild device_dptr=(mem_ptr, comm_ptr) in the kernel.")
             return builder.get_int64(src[index])
         elif src:
             return src.handle

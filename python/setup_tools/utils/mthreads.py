@@ -109,8 +109,7 @@ class MThreadsFlagCXRegistrar(FlagCXRegistrar):
         if override:
             raise RuntimeError(f"nlohmann/json.hpp is missing under JSON_INCLUDE_DIR={override}")
         try:
-            subprocess.run(["git", "submodule", "update", "--init", "--", "third-party/json"],
-                           cwd=source, check=True)
+            subprocess.run(["git", "submodule", "update", "--init", "--", "third-party/json"], cwd=source, check=True)
         except (subprocess.CalledProcessError, FileNotFoundError):
             pass
         candidate = source / "third-party/json/single_include"

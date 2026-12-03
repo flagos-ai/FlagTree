@@ -30,4 +30,3 @@ target_include_directories(TritonTLENodeTransferTransforms PUBLIC
 # mthreads LoadOp lacks flagtree_hints; skip that check in the shared fuse pass.
 target_compile_definitions(TritonTLENodeTransferTransforms PRIVATE
   TRITON_MTHREADS_BACKEND=1)
-

@@ -477,8 +477,8 @@ LogicalResult lowerDeviceSpace(Location loc, Value mem_ptr,
   // illegally fault even though host memcpy of the same VA succeeds.
   constexpr unsigned kGlobalAddrSpace = 1;
   auto globalPtrTy = LLVM::LLVMPointerType::get(ctx, kGlobalAddrSpace);
-  Value peerPtr = LLVM::AddrSpaceCastOp::create(
-      rewriter, loc, globalPtrTy, getPeerPtrCall.getResult());
+  Value peerPtr = LLVM::AddrSpaceCastOp::create(rewriter, loc, globalPtrTy,
+                                                getPeerPtrCall.getResult());
   resultPtrs.push_back(peerPtr);
 
   return success();

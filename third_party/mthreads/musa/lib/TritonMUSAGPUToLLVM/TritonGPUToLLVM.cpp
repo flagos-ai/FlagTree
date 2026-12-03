@@ -501,24 +501,24 @@ struct ConvertTritonMUSAGPUToLLVM
 #ifdef FLAGCX_ENABLED
     mlir::triton::tle::populateDistributedBarrierOpToLLVMPatterns(
         typeConverter, patterns, benefit, &targetInfo);
-    mlir::triton::tle::populateFlagCxBarrierOpToLLVMPatterns(
-        typeConverter, patterns, benefit);
-    mlir::triton::tle::populateGetDeviceIdOpToFlagCxPatterns(
-        typeConverter, patterns, benefit);
-    mlir::triton::tle::populateGetLocalRankOpToLLVMPatterns(
-        typeConverter, patterns, benefit);
-    mlir::triton::tle::populateGetWorldRankOpToLLVMPatterns(
-        typeConverter, patterns, benefit);
-    mlir::triton::tle::populateGetNumPesOpToLLVMPatterns(
-        typeConverter, patterns, benefit);
-    mlir::triton::tle::populateSignalOpToLLVMPatterns(
-        typeConverter, patterns, benefit);
-    mlir::triton::tle::populateFlagCxSignalOpToLLVMPatterns(
-        typeConverter, patterns, benefit);
+    mlir::triton::tle::populateFlagCxBarrierOpToLLVMPatterns(typeConverter,
+                                                             patterns, benefit);
+    mlir::triton::tle::populateGetDeviceIdOpToFlagCxPatterns(typeConverter,
+                                                             patterns, benefit);
+    mlir::triton::tle::populateGetLocalRankOpToLLVMPatterns(typeConverter,
+                                                            patterns, benefit);
+    mlir::triton::tle::populateGetWorldRankOpToLLVMPatterns(typeConverter,
+                                                            patterns, benefit);
+    mlir::triton::tle::populateGetNumPesOpToLLVMPatterns(typeConverter,
+                                                         patterns, benefit);
+    mlir::triton::tle::populateSignalOpToLLVMPatterns(typeConverter, patterns,
+                                                      benefit);
+    mlir::triton::tle::populateFlagCxSignalOpToLLVMPatterns(typeConverter,
+                                                            patterns, benefit);
     mlir::triton::tle::populateRemotePointersOpToLLVMPatterns(
         typeConverter, targetInfo, patterns, benefit);
-    mlir::triton::tle::populateNodeTransferOpToLLVMPatterns(
-        typeConverter, patterns, benefit);
+    mlir::triton::tle::populateNodeTransferOpToLLVMPatterns(typeConverter,
+                                                            patterns, benefit);
 #endif
 #endif
     mlir::triton::MUSA::populateConvertLayoutOpToLLVMPatterns(

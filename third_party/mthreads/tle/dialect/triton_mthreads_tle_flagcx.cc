@@ -18,13 +18,13 @@
 namespace py = pybind11;
 namespace tle = mlir::triton::tle;
 
+using ::TritonOpBuilder;
 using mlir::DenseI32ArrayAttr;
 using mlir::IntegerAttr;
 using mlir::OpState;
 using mlir::StringAttr;
 using mlir::Type;
 using mlir::Value;
-using ::TritonOpBuilder;
 
 void init_triton_mthreads_tle_flagcx_attr(py::module m) {
   py::enum_<tle::SignalOpKind>(m, "SignalOpKind")
@@ -143,9 +143,9 @@ void init_triton_mthreads_tle_flagcx_ir(py::module /*m*/) {
                 getOptStrAttr(group_kind),
                 builder.getI32IntegerAttr(static_cast<int32_t>(barrier_index)),
                 builder.getI32IntegerAttr(static_cast<int32_t>(context_id)),
-                builder.getAttr<tle::SyncScopeAttr>(memory_scope), IntegerAttr(),
-                DenseI32ArrayAttr(), DenseI32ArrayAttr(), DenseI32ArrayAttr(),
-                DenseI32ArrayAttr());
+                builder.getAttr<tle::SyncScopeAttr>(memory_scope),
+                IntegerAttr(), DenseI32ArrayAttr(), DenseI32ArrayAttr(),
+                DenseI32ArrayAttr(), DenseI32ArrayAttr());
           },
           py::arg("src") = py::none(), py::arg("barrier_index"),
           py::arg("space"), py::arg("group_kind"), py::arg("order"),

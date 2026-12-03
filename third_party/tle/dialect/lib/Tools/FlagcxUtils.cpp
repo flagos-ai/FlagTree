@@ -87,8 +87,8 @@ static inline Value getFlagcxMemOrCommPtr(mlir::Location loc,
                                           ConversionPatternRewriter &rewriter,
                                           Value memPtrInt) {
   auto ctx = rewriter.getContext();
-  Value ptr = rewriter.create<LLVM::IntToPtrOp>(loc, tritonFlagcxPtrTy(ctx),
-                                                memPtrInt);
+  Value ptr =
+      rewriter.create<LLVM::IntToPtrOp>(loc, tritonFlagcxPtrTy(ctx), memPtrInt);
   if constexpr (kFlagcxAbiPtrAddrSpace != kTritonFlagcxPtrAddrSpace)
     ptr = rewriter.create<LLVM::AddrSpaceCastOp>(loc, flagcxAbiPtrTy(ctx), ptr);
   return ptr;

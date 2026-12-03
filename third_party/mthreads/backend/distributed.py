@@ -17,10 +17,7 @@ import sys
 
 def flagcx_packages_detector() -> bool:
     from .flagcx_wrapper import (  # noqa: F401
-        FLAGCXLibrary,
-        flagcxDevCommRequirements,
-        flagcxUniqueId,
-        FLAGCX_WIN_COLL_SYMMETRIC,
+        FLAGCXLibrary, flagcxDevCommRequirements, flagcxUniqueId, FLAGCX_WIN_COLL_SYMMETRIC,
     )
     return True
 
@@ -40,8 +37,7 @@ class FlagcxRuntimeConfig:
         return Path(spec.origin).parent if spec is not None else None
 
     def _is_available(self):
-        for key in ("USE_FLAGCX", "USE_DIST", "USE_DISTRIBUTED", "USE_TLE_DIST",
-                    "USE_TLE_DISTRIBUTED"):
+        for key in ("USE_FLAGCX", "USE_DIST", "USE_DISTRIBUTED", "USE_TLE_DIST", "USE_TLE_DISTRIBUTED"):
             if os.environ.get(key) in ("OFF", "0", "false"):
                 return False
         # Do not import flagcx_wrapper/torch at module import time: the mthreads
@@ -58,8 +54,8 @@ class FlagcxRuntimeConfig:
 
     def _probe_bitcode(self):
         for path in (
-            os.environ.get("FLAGCX_BITCODE_PATH"),
-            Path(__file__).parent / "lib" / self.bt_name,
+                os.environ.get("FLAGCX_BITCODE_PATH"),
+                Path(__file__).parent / "lib" / self.bt_name,
         ):
             if path and Path(path).is_file():
                 return True
@@ -91,15 +87,13 @@ class FlagcxRuntimeConfig:
             self.include_path = None
         # Available for host runtime if so+include exist; bitcode alone is OK
         # for compile-only linking.
-        self.is_available = bool(self.bitcode_path) or bool(
-            self.shared_lib_path and self.include_path)
+        self.is_available = bool(self.bitcode_path) or bool(self.shared_lib_path and self.include_path)
 
     def _check_path_available(self, paths, name):
         available_paths = [Path(p) for p in paths if p and Path(p).exists()]
         if not available_paths:
-            raise RuntimeError(
-                f"\nCannot find available '{name}' file or lib\n"
-                f"Searched paths: {paths}\n")
+            raise RuntimeError(f"\nCannot find available '{name}' file or lib\n"
+                               f"Searched paths: {paths}\n")
         return available_paths
 
     def _find_flagcx_module_path(self):
@@ -226,9 +220,8 @@ def link_flagcx(llvm_mod, extern_libs, llvm, arch):
             raise RuntimeError(f"FlagCX bundle is not built for mthreads: {manifest}")
         expected = metadata.get("arch")
         if expected and _normalize_musa_arch(arch) != _normalize_musa_arch(expected):
-            raise RuntimeError(
-                f"FlagCX bitcode targets {expected}, but this kernel targets {arch}. "
-                "Rebuild FlagTree with DEVICE_BITCODE_ARCH set to the kernel GPU architecture.")
+            raise RuntimeError(f"FlagCX bitcode targets {expected}, but this kernel targets {arch}. "
+                               "Rebuild FlagTree with DEVICE_BITCODE_ARCH set to the kernel GPU architecture.")
     llvm.link_extern_libs(llvm_mod, [path], True)
     for fn in llvm_mod.get_functions():
         name = fn.name
