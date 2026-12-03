@@ -3341,6 +3341,32 @@ void LayoutPropagation::resolveConflictsByComponent(
 }
 #endif // __FLAGTREE_RLC_ENHANCE__
 
+// True when the scf.for around `value` carries a tensor with a size-1
+// dimension.  Such a loop is the case where the normal "fewest warps on the
+// reduce axis" rule can replicate the small operand (mv's 1x512 X).
+static bool loopCarriesSizeOneValue(Value value) {
+  scf::ForOp forOp = value.getDefiningOp<scf::ForOp>();
+  if (!forOp) {
+    Operation *scope = value.getParentRegion()
+                           ? value.getParentRegion()->getParentOp()
+                           : nullptr;
+    while (scope && !isa<scf::ForOp>(scope))
+      scope = scope->getParentOp();
+    forOp = dyn_cast_or_null<scf::ForOp>(scope);
+  }
+  if (!forOp)
+    return false;
+  for (Value arg : forOp.getRegionIterArgs()) {
+    auto type = dyn_cast<RankedTensorType>(arg.getType());
+    if (!type)
+      continue;
+    for (int64_t d : type.getShape())
+      if (d == 1)
+        return true;
+  }
+  return false;
+}
+
 void LayoutPropagation::resolveConflicts() {
 #ifdef __FLAGTREE_RLC_ENHANCE__
   // A value reached only through synthesized parents keeps its own encoding
@@ -3356,6 +3382,81 @@ void LayoutPropagation::resolveConflicts() {
     if (Attribute original = getTensorEncoding(it.first))
       info.encodings.insert(original);
   }
+#ifdef __PPU__
+  // A value feeding tt.reduce/tt.scan must not carry warps on the reduced axis:
+  // the reduction would then need a shared-memory round trip plus a barrier on
+  // every iteration instead of staying inside one thread.
+  //
+  // Enforced here, at selection time, rather than where the offending encoding
+  // is built. insertOne is deterministic and encodings are uniqued, so a
+  // sibling expansion that legitimately builds the encoding makes it a
+  // candidate for the reduction as well, no matter how the builder is guarded:
+  // index_select_backward (PPU) synthesizes the parent from the 2D gather
+  // layout wpc=[8,1] for expansions that never reach the reduction, and that
+  // encoding still lands on the reduce input -- shared 2048 -> 16384 bytes,
+  // 6-8x slower. Rejecting only the syntheses that the reduction is reachable
+  // from leaves the other half in place and changes nothing.
+  //
+  // Keeping the candidates with the fewest warps on the axis leaves everything
+  // else to the cost model (convert count, load coalescing). Non-blocked
+  // candidates are untouched: they do not describe a warp layout on this rank
+  // and are weighed by their own rules.
+  if (enableCostBasedResolution) {
+    for (auto &it : layouts) {
+      LayoutInfo &info = it.second;
+      if (info.encodings.size() <= 1)
+        continue;
+      SmallVector<unsigned, 2> reduceAxes;
+      for (OpOperand &use : it.first.getUses()) {
+        Operation *user = use.getOwner();
+        if (auto reduceOp = dyn_cast<ReduceOp>(user))
+          reduceAxes.push_back(unsigned(reduceOp.getAxis()));
+        else if (auto scanOp = dyn_cast<ScanOp>(user))
+          reduceAxes.push_back(unsigned(scanOp.getAxis()));
+      }
+      for (unsigned axis : reduceAxes) {
+        unsigned fewestWarps = ~0u;
+        unsigned mostWarps = 0;
+        for (Attribute enc : info.encodings) {
+          auto blocked = dyn_cast<BlockedEncodingAttr>(enc);
+          if (!blocked)
+            continue;
+          ArrayRef<unsigned> warps = blocked.getWarpsPerCTA();
+          if (axis < warps.size()) {
+            fewestWarps = std::min(fewestWarps, warps[axis]);
+            mostWarps = std::max(mostWarps, warps[axis]);
+          }
+        }
+        if (fewestWarps == ~0u)
+          continue;
+        // The normal rule minimizes warps along the reduce axis.  But when the
+        // same loop carries a size-1 operand (mv's 1x512 X), spreading the
+        // reduction over more warps is what avoids replicating that operand;
+        // the fast layout is the one with the most reduce-axis warps.
+        bool avoidReplication = loopCarriesSizeOneValue(it.first);
+        unsigned wanted = avoidReplication ? mostWarps : fewestWarps;
+        SmallVector<Attribute, 8> keep;
+        for (Attribute enc : info.encodings) {
+          auto blocked = dyn_cast<BlockedEncodingAttr>(enc);
+          if (!blocked) {
+            keep.push_back(enc);
+            continue;
+          }
+          ArrayRef<unsigned> warps = blocked.getWarpsPerCTA();
+          if (axis >= warps.size() ||
+              (avoidReplication ? warps[axis] >= wanted
+                                : warps[axis] <= wanted))
+            keep.push_back(enc);
+        }
+        if (keep.empty() || keep.size() == info.encodings.size())
+          continue;
+        info.encodings.clear();
+        for (Attribute enc : keep)
+          info.encodings.insert(enc);
+      }
+    }
+  }
+#endif // __PPU__
   // Candidate sets for component-level resolution, captured before the
   // per-value rules below collapse them.
   llvm::MapVector<Value, SmallVector<Attribute>> componentCandidates;
