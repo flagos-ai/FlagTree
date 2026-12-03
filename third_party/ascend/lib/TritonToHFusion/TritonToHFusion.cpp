@@ -223,6 +223,48 @@ static bool isFloatBound(Value v, double limit) {
          value.isExactlyValue(limit);
 }
 
+static bool isI32Constant(Value v, uint32_t expected) {
+  if (auto splat = v.getDefiningOp<triton::SplatOp>())
+    v = splat.getSrc();
+  APInt bits;
+  return getElementTypeOrSelf(v).isInteger(32) &&
+         matchPattern(v, m_ConstantInt(&bits)) && bits == expected;
+}
+
+static Value bitsBeforeSignMask(arith::AndIOp mask) {
+  if (isI32Constant(mask.getRhs(), 0x7fffffff))
+    return mask.getLhs();
+  if (isI32Constant(mask.getLhs(), 0x7fffffff))
+    return mask.getRhs();
+  return {};
+}
+
+// The frontend substitutes zero outside the signed i32 range before wrapping.
+static Value stripInt32WrapGuard(Value v) {
+  auto select = v.getDefiningOp<arith::SelectOp>();
+  if (!select || !getElementTypeOrSelf(v).isF32() ||
+      !isFloatBound(select.getFalseValue(), 0.0))
+    return v;
+  auto cmp = select.getCondition().getDefiningOp<arith::CmpIOp>();
+  if (!cmp)
+    return v;
+  Value magnitude = cmp.getLhs(), limit = cmp.getRhs();
+  if (cmp.getPredicate() == arith::CmpIPredicate::sgt)
+    std::swap(magnitude, limit);
+  else if (cmp.getPredicate() != arith::CmpIPredicate::slt)
+    return v;
+  auto mask = magnitude.getDefiningOp<arith::AndIOp>();
+  if (!mask || !isI32Constant(limit, 0x4f000000))
+    return v;
+  Value bits = bitsBeforeSignMask(mask);
+  Operation *bitcast = bits ? bits.getDefiningOp() : nullptr;
+  Value x = select.getTrueValue();
+  if (isa_and_nonnull<triton::BitcastOp, arith::BitcastOp>(bitcast) &&
+      bitcast->getOperand(0) == x)
+    return x;
+  return v;
+}
+
 static Value stripInt8Bound(Value v, bool &lower, bool &upper) {
   if (auto clamp = v.getDefiningOp<triton::ClampFOp>()) {
     if (isFloatBound(clamp.getMin(), -128) &&
@@ -284,7 +326,8 @@ static Value roundedInt8Source(Value value, bool saturate,
     }
     if (Value inner = stripInt8Bound(current, lower, upper))
       current = inner;
-    else if (auto ext = dyn_cast<arith::ExtFOp>(op))
+    else if (auto ext = dyn_cast<arith::ExtFOp>(op);
+             ext && getElementTypeOrSelf(ext.getType()).isF32())
       current = ext.getIn();
     else
       break;
@@ -299,7 +342,12 @@ static Value roundedInt8Source(Value value, bool saturate,
     return {};
   IRMapping mapping;
   mapping.map(round->getResult(0), round->getOperand(0));
-  for (Operation *op : llvm::reverse(afterRound))
+  ArrayRef<Operation *> replay = afterRound;
+  while (!replay.empty() && isa<arith::ExtFOp>(replay.front())) {
+    value = replay.front()->getOperand(0);
+    replay = replay.drop_front();
+  }
+  for (Operation *op : llvm::reverse(replay))
     rewriter.clone(*op, mapping);
   Value src = mapping.lookupOrDefault(value);
   if (getElementTypeOrSelf(src).isF16())
@@ -408,7 +456,10 @@ struct FuseClampedByteRound : OpRewritePattern<arith::TruncIOp> {
         !castOp)
       return failure();
     hfusion::RoundMode rounding;
-    Value src = roundedInt8Source(castOp.getIn(), false, rounding, rewriter);
+    // With both byte bounds, only NaN can take the zero arm; the byte cast maps
+    // NaN to zero.
+    Value src = roundedInt8Source(stripInt32WrapGuard(castOp.getIn()), false,
+                                  rounding, rewriter);
     if (!src)
       return failure();
     rewriter.replaceOp(op,
@@ -436,6 +487,33 @@ static Value restoreRintSign(Location loc, Value result, Value input,
   Value roundedBits = rewriter.create<arith::BitcastOp>(loc, bitsTy, result);
   Value signedBits = rewriter.create<arith::OrIOp>(loc, roundedBits, sign);
   return rewriter.create<arith::BitcastOp>(loc, ty, signedBits);
+}
+
+static bool usesIgnoreZeroSign(Value value) {
+  for (Operation *user : value.getUsers()) {
+    if (isa<arith::FPToSIOp, arith::FPToUIOp>(user))
+      continue;
+    if (auto ext = dyn_cast<arith::ExtFOp>(user)) {
+      if (usesIgnoreZeroSign(ext.getResult()))
+        continue;
+    } else if (isa<triton::BitcastOp, arith::BitcastOp>(user) &&
+               getElementTypeOrSelf(value).isF32()) {
+      Value bits = user->getResult(0);
+      if (llvm::all_of(bits.getUsers(), [&](Operation *use) {
+            auto mask = dyn_cast<arith::AndIOp>(use);
+            return mask && bitsBeforeSignMask(mask) == bits;
+          }))
+        continue;
+    } else if (auto select = dyn_cast<arith::SelectOp>(user)) {
+      if (stripInt32WrapGuard(select) == value &&
+          llvm::all_of(select->getUsers(), [](Operation *use) {
+            return isa<arith::FPToSIOp, arith::FPToUIOp>(use);
+          }))
+        continue;
+    }
+    return false;
+  }
+  return true;
 }
 
 // Scalar loads and canonicalized one-lane tensors do not use vector casts.
@@ -467,8 +545,9 @@ static void lowerScalarRint(math::RoundEvenOp op, IRRewriter &rewriter) {
   Value result = rewriter.create<arith::SelectOp>(loc, small, nearest, x);
   if (!ty.isF32())
     result = rewriter.create<arith::TruncFOp>(loc, ty, result);
-  rewriter.replaceOp(op,
-                     restoreRintSign(loc, result, op.getOperand(), rewriter));
+  if (!usesIgnoreZeroSign(op))
+    result = restoreRintSign(loc, result, op.getOperand(), rewriter);
+  rewriter.replaceOp(op, result);
 }
 
 // The 910B vector unit supports nearest-even F32 -> F32 directly. All
@@ -490,9 +569,7 @@ static void lowerRemainingRint(math::RoundEvenOp op, IRRewriter &rewriter) {
   Value result = roundedCast(rewriter, op.getLoc(), x, f32);
   if (ty != f32)
     result = rewriter.create<arith::TruncFOp>(op.getLoc(), ty, result);
-  if (llvm::all_of(op->getUsers(), [](Operation *user) {
-        return isa<arith::FPToSIOp, arith::FPToUIOp>(user);
-      })) {
+  if (usesIgnoreZeroSign(op)) {
     rewriter.replaceOp(op, result);
     return;
   }
@@ -536,6 +613,8 @@ void TritonToHFusionPass::runOnOperation() {
     signalPassFailure();
     return;
   }
+  module.walk(
+      [](arith::ShLIOp op) { op->removeAttr("ascend.exact_fp32_high_word"); });
   // Lower floating results that survive integer-cast fusion.
   if (on910B) {
     IRRewriter rewriter(&getContext());

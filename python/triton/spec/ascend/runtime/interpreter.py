@@ -147,6 +147,12 @@ class InterpreterOptions:
     backend_name: str = "interpreter"
 
 
+def _fp8_nan_payload(dtype):
+    if dtype == tl.float8e4b15:
+        raise ValueError("fp8e4b15 has no NaN encoding for padding")
+    return {tl.float8e4nv: 0x7f, tl.float8e5: 0x7e, tl.float8e4b8: 0x80, tl.float8e5b16: 0x80}[dtype]
+
+
 def _get_signed_np_dtype(dtype):
     if dtype == np.uint8:
         return np.int8
@@ -669,16 +675,7 @@ class InterpreterBuilder:
         elif padding_option == _ir.PADDING_OPTION.PAD_ZERO:
             other = TensorHandle(np.zeros_like(ptrs.data, dtype=dtype_np), dtype_tt)
         elif padding_option == _ir.PADDING_OPTION.PAD_NAN:
-            if dtype_tt.is_fp8():
-                # The interpreter stores FP8 payloads in a NumPy uint8 array.
-                nan = {
-                    tl.float8e4nv: 0x7f,
-                    tl.float8e5: 0x7e,
-                    tl.float8e4b8: 0x80,
-                    tl.float8e5b16: 0x80,
-                }[dtype_tt]
-            else:
-                nan = float("nan")
+            nan = _fp8_nan_payload(dtype_tt) if dtype_tt.is_fp8() else float("nan")
             other = TensorHandle(np.full_like(ptrs.data, nan, dtype=dtype_np), dtype_tt)
         else:
             raise ValueError(f"unsupported padding option {padding_option}")
@@ -800,16 +797,7 @@ class InterpreterBuilder:
         if padding == _ir.PADDING_OPTION.PAD_ZERO:
             other = TensorHandle(np.zeros_like(ptrs.data, dtype=dtype_np), dtype_tt)
         elif padding == _ir.PADDING_OPTION.PAD_NAN:
-            if dtype_tt.is_fp8():
-                # The interpreter stores FP8 payloads in a NumPy uint8 array.
-                nan = {
-                    tl.float8e4nv: 0x7f,
-                    tl.float8e5: 0x7e,
-                    tl.float8e4b8: 0x80,
-                    tl.float8e5b16: 0x80,
-                }[dtype_tt]
-            else:
-                nan = float("nan")
+            nan = _fp8_nan_payload(dtype_tt) if dtype_tt.is_fp8() else float("nan")
             other = TensorHandle(np.full_like(ptrs.data, nan, dtype=dtype_np), dtype_tt)
         else:
             raise ValueError(f"unsupported padding {padding}")

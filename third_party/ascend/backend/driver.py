@@ -780,7 +780,7 @@ extern "C" {
       int dataTypes[MSPROF_GE_TENSOR_DATA_NUM];
       if (tensorShapes.size() > 0) {{
         {LINE_CHANGE_CHAR.join(
-          f'dataTypes[{i}] = {convert_sigtype_to_int(ty[1:], getattr(metadata, "arch", None))};'
+          f'dataTypes[{i}] = {convert_sigtype_to_int(ty[1:], metadata.arch)};'
           for i, ty in signature.items()
           if ty.startswith("*") and i < 5
         )}

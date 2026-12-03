@@ -11,6 +11,7 @@ add_triton_library(TritonToHFusion
     BiShengIRHFusionDialect
     MLIRArithDialect
     MLIRMathDialect
+    MLIRSCFTransforms
     MLIRSCFDialect
     MLIRIR
     MLIRPass

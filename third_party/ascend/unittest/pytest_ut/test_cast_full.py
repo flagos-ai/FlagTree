@@ -18,6 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
+import re
+
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
@@ -169,6 +171,18 @@ def _cast_integer_modes(src, saturated, truncated, BLOCK: tl.constexpr, USE_EXTE
     (torch.uint16, torch.int8, [0, 127, 128, 255, 32767, 32768, 65534, 65535]),
     (torch.uint32, torch.int8, [0, 127, 128, 256, 2**31 - 1, 2**31, 2**32 - 2, 2**32 - 1]),
     (torch.uint64, torch.int8, [0, 127, 128, 256, 2**63 - 1, 2**63, 2**64 - 2, 2**64 - 1]),
+    (torch.uint16, torch.uint8, [0, 1, 2**8 - 1, 2**8, 2**15 - 1, 2**15, 2**16 - 2, 2**16 - 1]),
+    (torch.uint16, torch.int16, [0, 1, 2**15 - 2, 2**15 - 1, 2**15, 2**15 + 1, 2**16 - 2, 2**16 - 1]),
+    (torch.uint32, torch.uint8, [0, 1, 2**8 - 1, 2**8, 2**31 - 1, 2**31, 2**32 - 2, 2**32 - 1]),
+    (torch.uint32, torch.int16, [0, 1, 2**15 - 1, 2**15, 2**31 - 1, 2**31, 2**32 - 2, 2**32 - 1]),
+    (torch.uint32, torch.uint16, [0, 1, 2**16 - 1, 2**16, 2**31 - 1, 2**31, 2**32 - 2, 2**32 - 1]),
+    (torch.uint32, torch.int32, [0, 1, 2**31 - 2, 2**31 - 1, 2**31, 2**31 + 1, 2**32 - 2, 2**32 - 1]),
+    (torch.uint64, torch.uint8, [0, 1, 2**8 - 1, 2**8, 2**63 - 1, 2**63, 2**64 - 2, 2**64 - 1]),
+    (torch.uint64, torch.int16, [0, 1, 2**15 - 1, 2**15, 2**63 - 1, 2**63, 2**64 - 2, 2**64 - 1]),
+    (torch.uint64, torch.uint16, [0, 1, 2**16 - 1, 2**16, 2**63 - 1, 2**63, 2**64 - 2, 2**64 - 1]),
+    (torch.uint64, torch.int32, [0, 1, 2**31 - 1, 2**31, 2**63 - 1, 2**63, 2**64 - 2, 2**64 - 1]),
+    (torch.uint64, torch.uint32, [0, 1, 2**32 - 1, 2**32, 2**63 - 1, 2**63, 2**64 - 2, 2**64 - 1]),
+    (torch.uint64, torch.int64, [0, 1, 2**63 - 2, 2**63 - 1, 2**63, 2**63 + 1, 2**64 - 2, 2**64 - 1]),
     (torch.int64, torch.int8, [-2**63, -129, -128, -1, 0, 127, 128, 2**63 - 1]),
     (torch.int32, torch.uint8, [-2**31, -1, 0, 1, 254, 255, 256, 2**31 - 1]),
     (torch.int64, torch.int32, [-2**31 - 1, -2**31, -16777217, 0, 16777217, 2**31 - 2, 2**31 - 1, 2**31]),
@@ -206,24 +220,38 @@ def test_float_to_int8_overflow_modes(src_dtype, use_extension):
         float("inf"),
         float("nan"),
     ], dtype=src_dtype)
+    if src_dtype != torch.float16:
+        limit = torch.tensor(2.**31, dtype=src_dtype)
+        below = torch.nextafter(limit, torch.zeros_like(limit))
+        above = torch.nextafter(limit, torch.full_like(limit, torch.inf))
+        src = torch.cat((src, torch.stack(
+            (below, limit, above, -below, -limit, -above, limit * 2, -limit * 2)).repeat(2)))
     saturated = torch.empty(src.shape, dtype=torch.int8, device="npu")
     truncated = torch.empty_like(saturated)
     _cast_integer_modes[(1, )](src.npu(), saturated, truncated, src.numel(), use_extension)
     f32 = src.float()
     expected = f32.nan_to_num(nan=0.).clamp(-128, 127).trunc().to(torch.int8)
     assert torch.equal(saturated.cpu(), expected)
-    finite = torch.isfinite(f32)
-    assert torch.equal(truncated.cpu()[finite], f32[finite].trunc().to(torch.int32).to(torch.int8))
+    wrapped = [((int(x) + 128) % 256 - 128) if np.isfinite(x) else 0 for x in f32.tolist()]
+    assert torch.equal(truncated.cpu(), torch.tensor(wrapped, dtype=torch.int8))
+
+
+def test_float_to_int32_saturation_diagnostic():
+    src = torch.empty(8, dtype=torch.float32, device="npu")
+    dst = torch.empty_like(src, dtype=torch.int32)
+    with pytest.raises(triton.CompilationError) as exc:
+        _cast_integer_modes.warmup(src, dst, dst, 8, False, grid=(1, ))
+    assert "Saturating fp32 to int32 is unsupported" in str(exc.value.__cause__)
 
 
 @triton.jit
 def _rint_int8_kernel(src, quantized, rounded, wrapped, BLOCK: tl.constexpr, SCALAR: tl.constexpr = False):
     i = tl.program_id(0) if SCALAR else tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(src + i)
-    r = libdevice.rint(x)
-    tl.store(quantized + i, r.to(tl.int8, overflow_mode="saturate"))
-    tl.store(rounded + i, r)
-    tl.store(wrapped + i, r.to(tl.int8))
+    rounded_value = libdevice.rint(x)
+    tl.store(quantized + i, rounded_value.to(tl.int8, overflow_mode="saturate"))
+    tl.store(rounded + i, rounded_value)
+    tl.store(wrapped + i, rounded_value.to(tl.int8))
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -245,18 +273,47 @@ def test_910b_rint_int8(dtype, scalar):
                             torch.nextafter(ties, torch.inf * torch.ones_like(ties)),
                             torch.tensor([-0., -0.25, 2.**31, -2.**31, torch.inf, -torch.inf, torch.nan])))
         x = values.repeat(triton.cdiv(1024, values.numel()))[:1024]
-    q = torch.empty(x.shape, dtype=torch.int8, device="npu")
-    r = torch.empty(x.shape, dtype=dtype, device="npu")
-    wrapped = torch.empty_like(q)
+    quantized = torch.empty(x.shape, dtype=torch.int8, device="npu")
+    rounded = torch.empty(x.shape, dtype=dtype, device="npu")
+    wrapped = torch.empty_like(quantized)
     block = 1 if scalar else 256
-    _rint_int8_kernel[(x.numel() // block, )](x.npu(), q, r, wrapped, block, scalar)
+    _rint_int8_kernel[(x.numel() // block, )](x.npu(), quantized, rounded, wrapped, block, scalar)
     expected = torch.round(x)
-    actual = r.cpu()
+    actual = rounded.cpu()
     torch.testing.assert_close(actual, expected, atol=0, rtol=0, equal_nan=True)
     assert torch.equal(torch.signbit(actual[expected == 0]), torch.signbit(expected[expected == 0]))
-    assert torch.equal(q.cpu(), expected.nan_to_num(nan=0.).clamp(-128, 127).to(torch.int8))
+    assert torch.equal(quantized.cpu(), expected.nan_to_num(nan=0.).clamp(-128, 127).to(torch.int8))
     in_i32 = torch.isfinite(expected) & (expected.float() >= -2.**31) & (expected.float() < 2.**31)
     assert torch.equal(wrapped.cpu()[in_i32], expected[in_i32].to(torch.int32).to(torch.int8))
+
+
+@triton.jit
+def _clamped_rint_int8(src, dst, BLOCK: tl.constexpr, CLAMP_FIRST: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(src + offsets)
+    if CLAMP_FIRST:
+        rounded = libdevice.rint(tl.clamp(x, -128.0, 127.0))
+    else:
+        rounded = tl.minimum(tl.maximum(libdevice.rint(x.to(tl.float32)), -128.0), 127.0)
+    tl.store(dst + offsets, rounded.to(tl.int8))
+
+
+@pytest.mark.parametrize("dtype,clamp_first", [(torch.float16, True), (torch.bfloat16, True), (torch.float16, False)])
+def test_910b_clamped_rint_int8_fusion(dtype, clamp_first):
+    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("910B clamped rounding fusion")
+    values = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(dtype)
+    src = values.npu()
+    out = torch.empty_like(src, dtype=torch.int8)
+    kernel = _clamped_rint_int8[(values.numel() // 64, )](src, out, 64, clamp_first)
+    ir = kernel.asm["ttadapter"]
+    assert re.search(r"hfusion\.cast .*round_mode<rint>.*tensor<64xf16>.* -> tensor<64xi8>", ir), ir
+    for op in ("math.roundeven", "arith.fptosi", "arith.select"):
+        assert op not in ir, ir
+    # Ascend clamp applies minnum first; the explicit maxnum applies the lower bound first.
+    nan_bound = 127. if clamp_first else -128.
+    expected = values.float().nan_to_num(nan=nan_bound).clamp(-128, 127).round().to(torch.int8)
+    assert torch.equal(out.cpu(), expected)
 
 
 def cast_npu(para_type, data_type, to_para, to_dtype, XB, YB, ZB, overflow_mode):

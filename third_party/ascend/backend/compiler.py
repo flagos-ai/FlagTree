@@ -35,6 +35,8 @@ from typing import Any, Dict, Optional, Tuple, Union
 from flagtree import _flagprism  # FlagPrism
 from triton._C.libtriton import ir, passes, ascend
 from triton.backends.ascend.utils import (
+    get_ascend_arch_from_env,
+    is_ascend_910b_arch,
     _check_bishengir_api_change,
     _check_bishengir_able_save_ir,
     _check_bishengir_is_regbased,
@@ -87,7 +89,7 @@ def make_ttir(mod, metadata, opt):
     pm = ir.pass_manager(mod.context)
     pm.enable_debug()
     passes.common.add_inliner(pm)
-    if str(getattr(opt, "arch", "")).startswith("Ascend910B"):
+    if is_ascend_910b_arch(opt.arch):
         ascend.passes.ttir.add_legalize_cast_storage(pm)
     passes.ttir.add_combine(pm)
     passes.common.add_canonicalizer(pm)
@@ -168,7 +170,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=False):
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
 
-        if str(opt.arch).startswith("Ascend910B"):
+        if is_ascend_910b_arch(opt.arch):
             ascend.passes.ttir.add_legalize_strided_dot_stores(pm)
 
         if metadata["enable_dynamic_cv_pipeline"]:
@@ -993,6 +995,8 @@ class NPUOptions:
     disable_fma: bool = False
 
     def __post_init__(self):
+        if not self.arch:
+            object.__setattr__(self, "arch", get_ascend_arch_from_env())
         # Parse compile_mode and set related fields
         if self.compile_mode == "simd":
             object.__setattr__(self, "parallel_mode", "simd")
@@ -1143,8 +1147,11 @@ class AscendBackend(BaseBackend):
     def hash(self):
         # The common cache key scans triton/language, outside the Ascend
         # semantic overlay actually used to build TTIR.
-        from triton.language import semantic
-        return f"{self.target}-{get_file_hash256(semantic.__file__)}"
+        from triton.language import core, semantic
+        from triton.language.extra.cann import libdevice
+        from triton.language.extra.cann.extension import vec_ops
+        hashes = (get_file_hash256(module.__file__) for module in (core, semantic, libdevice, vec_ops))
+        return "-".join((str(self.target), *hashes))
 
     def get_module_map(self) -> Dict[str, ModuleType]:
         return {}

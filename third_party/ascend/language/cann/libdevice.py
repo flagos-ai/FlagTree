@@ -22,7 +22,7 @@ from math import pi as math_pi
 from triton.language import core, math, semantic
 from triton._C.libtriton import ir
 from triton.runtime.jit import jit
-from triton.backends.ascend.utils import get_ascend_arch_from_env, triton_enable_libdevice_simt
+from triton.backends.ascend.utils import is_ascend_910b_arch, triton_enable_libdevice_simt
 from triton.tools.get_ascend_devices import is_compile_on_910_95
 import triton
 
@@ -970,11 +970,10 @@ def rint(arg0: core.tensor, _semantic=None):
 
     arg0 = _semantic.to_tensor(arg0)
     builder = _semantic.builder
-    arch = getattr(builder.options, "arch", None) or get_ascend_arch_from_env()
+    arch = builder.options.arch
     if arg0.dtype in (core.float16, core.bfloat16, core.float32) and (
             isinstance(builder, InterpreterBuilder) or
-        (str(arch).startswith("Ascend910B") and not getattr(builder.options, "force_simt_only", False)
-         and not builder.is_simt_mode())):
+        (is_ascend_910b_arch(arch) and not builder.options.force_simt_only and not builder.is_simt_mode())):
         return core.tensor(builder.create_roundeven(arg0.handle), arg0.type)
     if arch == "Ascend910_9589":
         return core.extern_elementwise("", "", [arg0], {

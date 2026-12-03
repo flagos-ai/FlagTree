@@ -109,3 +109,6 @@ def test_binary_op(size: int = 1024, dtype=torch.float32):
 
 if __name__ == "__main__":
     test_binary_op(size=1024, dtype=torch.float32)
+    if triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        test_910b_rint_tensor(False)
+        test_910b_rint_tensor(True)

@@ -1,5 +1,5 @@
 # Copyright 2026 FlagOS Contributors
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 import math
 
 import pytest
@@ -200,3 +200,48 @@ def test_uniform_int8_to_fp64():
     result = torch.empty((256, 32), dtype=torch.float64, device="npu")
     _uniform_fp64[(256, )](x.npu(), result, 32)
     assert torch.equal(result.cpu(), x.double()[:, None].expand_as(result))
+
+
+@triton.jit
+def _mixed_fp8_fp16(src, native, dst, BLOCK: tl.constexpr):
+    fp8_ptr = tl.make_block_ptr(src, (BLOCK, ), (1, ), (0, ), (BLOCK, ), (0, ))
+    fp16_ptr = tl.make_block_ptr(native, (BLOCK, ), (1, ), (0, ), (BLOCK, ), (0, ))
+    decoded = tl.load(fp8_ptr).to(tl.int8).to(tl.float16)
+    tl.store(dst + tl.arange(0, BLOCK), decoded + tl.load(fp16_ptr))
+
+
+def test_mixed_fp8_fp16_block_pointers():
+    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("910B software FP8 storage")
+    raw = torch.arange(256, dtype=torch.uint8)
+    native = torch.arange(256, dtype=torch.float16)
+    out = torch.empty_like(native, device="npu")
+    _mixed_fp8_fp16[(1, )](triton.reinterpret(raw.npu(), tl.float8e5), native.npu(), out, 256)
+    decoded = [_integer(_fp8_value(code, tl.float8e5), False) for code in raw.tolist()]
+    assert torch.equal(out.cpu(), torch.tensor(decoded) + native)
+
+
+@triton.jit
+def _fp8_literal(src, dst, OTHER: tl.constexpr):
+    lanes = tl.arange(0, 32)
+    value = tl.load(src + lanes, lanes == 0, other=OTHER)
+    tl.store(dst + lanes, value.to(tl.uint8, bitcast=True))
+
+
+@pytest.mark.parametrize("fmt, codes", [(tl.float8e4nv, (48, 127, 255, 127)), (tl.float8e5, (56, 124, 252, 126)),
+                                        (tl.float8e4b8, (56, 128, 128, 128)), (tl.float8e5b16, (60, 128, 128, 128)),
+                                        (tl.float8e4b15, (112, 126, 254, None))], ids=lambda x: str(x))
+def test_fp8_memory_literals(fmt, codes):
+    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("910B software FP8 storage")
+    raw = torch.ones(32, dtype=torch.uint8, device="npu")
+    out = torch.empty_like(raw)
+    for value, code in zip((0.5, math.inf, -math.inf, math.nan), codes):
+        src = triton.reinterpret(raw, fmt)
+        if code is None:
+            with pytest.raises(triton.CompilationError) as exc:
+                _fp8_literal[(1, )](src, out, value)
+            assert "fp8e4b15 has no NaN encoding" in str(exc.value.__cause__)
+        else:
+            _fp8_literal[(1, )](src, out, value)
+            assert out.cpu().tolist() == [1] + [code] * 31

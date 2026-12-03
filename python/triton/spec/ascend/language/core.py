@@ -1974,7 +1974,8 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
         destination range before conversion. The default and `"trunc"` keep the low
         bits when narrowing. Conversion to bool tests for a nonzero value.
         For FP16, BF16 or FP32 to INT8, saturation rounds toward zero, clips to
-        [-128, 127], and maps NaN to zero. Ascend 910B also supports direct
+        [-128, 127], and maps NaN to zero. Other floating-to-integer destinations
+        except bool reject explicit saturation. Ascend 910B also supports direct
         signed INT8 conversions with FP64 and the five FP8 formats. Converting
         INT8 to FP8 rounds to nearest, ties to even (E4M3B15 clips to 1.75).
         FP8/FP64 to INT8 truncates finite values toward zero. The default keeps
@@ -2079,6 +2080,10 @@ def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None,
     """
     out_dtype = _unwrap_if_constexpr(out_dtype)
     assert out_dtype == float32, "Only float32 is supported for out_dtype at the moment"
+    acc = _unwrap_if_constexpr(acc)
+    fast_math = _unwrap_if_constexpr(fast_math)
+    lhs_k_pack = _unwrap_if_constexpr(lhs_k_pack)
+    rhs_k_pack = _unwrap_if_constexpr(rhs_k_pack)
     return _semantic.dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc, fast_math, lhs_k_pack,
                                 rhs_k_pack, out_dtype)
 

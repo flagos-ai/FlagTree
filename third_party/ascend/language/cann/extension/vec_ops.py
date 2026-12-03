@@ -10,6 +10,7 @@ from triton.language import semantic, core, standard
 from triton.language.core import (_unwrap_if_constexpr, _tensor_member_fn, _unwrap_iterable, builtin, constexpr, dtype,
                                   tensor, check_bit_width, _unwrap_if_constexpr, range)
 
+from triton.backends.ascend.utils import is_ascend_910b_arch
 from . import is_compile_on_910_95
 from .aux_ops import compile_hint_impl
 
@@ -362,6 +363,12 @@ def sort(ptr, dim=-1, descending=False, _semantic=None):
     return ret
 
 
+def _use_910_95_hw_saturate(_semantic) -> bool:
+    from triton.runtime.interpreter import InterpreterBuilder
+    return (is_compile_on_910_95 and not isinstance(_semantic.builder, InterpreterBuilder)
+            and not is_ascend_910b_arch(_semantic.builder.options.arch))
+
+
 def ascend_cast_impl(input: tensor, dst_ty: dtype, _semantic=None, fp_downcast_rounding: Optional[str] = None,
                      overflow_mode: Optional[str] = None) -> tensor:
     src_ty = input.type
@@ -435,7 +442,17 @@ def ascend_cast_impl(input: tensor, dst_ty: dtype, _semantic=None, fp_downcast_r
 
     # Casting between integer types
     if src_sca_ty.is_int() and dst_sca_ty.is_int():
-        return _semantic.cast(input, dst_ty, overflow_mode=_unwrap_if_constexpr(overflow_mode))
+        if (_use_910_95_hw_saturate(_semantic) and overflow_mode == "saturate" and not dst_sca_ty.is_bool()
+                and (src_sca_ty.is_int_unsigned() or dst_sca_ty.is_int_unsigned())
+                and src_sca_ty.int_bitwidth >= dst_sca_ty.int_bitwidth):
+            result = tensor(
+                _semantic.builder.create_int_cast(input.handle, dst_ty.to_ir(_semantic.builder),
+                                                  src_sca_ty.is_int_signed()), dst_ty)
+            compile_hint_impl(result, "saturate_src_unsigned", src_sca_ty.is_int_unsigned(), _semantic.builder)
+            compile_hint_impl(result, "saturate_dst_unsigned", dst_sca_ty.is_int_unsigned(), _semantic.builder)
+            compile_hint_impl(result, "overflow_mode", constexpr("saturate"), _semantic.builder)
+            return result
+        return _semantic.cast(input, dst_ty, overflow_mode=overflow_mode)
 
     # Casting standard floating types to integer types
     if src_sca_ty.is_standard_floating() and dst_sca_ty.is_int():
@@ -505,9 +522,12 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
         bitcast = bitcast.value
     if bitcast:
         return _semantic.bitcast(input, dtype)
+    overflow_mode = _unwrap_if_constexpr(overflow_mode)
     dst = _unwrap_if_constexpr(dtype).scalar
-    if (dst.is_int8() and (input.dtype in (tl.float16, tl.bfloat16, tl.float32)
-                           or _semantic._software_storage_type(input.dtype) is not None)
+    if (input.dtype.is_floating() and dst.is_int() and overflow_mode == "saturate"
+            and not _use_910_95_hw_saturate(_semantic)
+            or dst.is_int8() and (input.dtype in (tl.float16, tl.bfloat16, tl.float32)
+                                  or _semantic._software_storage_type(input.dtype) is not None)
             or input.dtype.is_int8() and _semantic._software_storage_type(dst) is not None):
         return core.cast(input, dtype, fp_downcast_rounding, overflow_mode=overflow_mode, _semantic=_semantic)
     ret = ascend_cast_impl(input, dtype, _semantic, fp_downcast_rounding, overflow_mode)
@@ -515,10 +535,7 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
         if overflow_mode in overflow_modes:
             if input.dtype.is_int() and ret.dtype.is_int():
                 return ret
-            from triton.runtime.interpreter import InterpreterBuilder
-            if isinstance(_semantic.builder, InterpreterBuilder):
-                overflow_mode = constexpr(overflow_mode)
-            compile_hint_impl(ret, "overflow_mode", overflow_mode, _semantic.builder)
+            compile_hint_impl(ret, "overflow_mode", constexpr(overflow_mode), _semantic.builder)
         else:
             raise ValueError(f"Unknown overflow_mode:{overflow_mode} is found.")
     return ret

@@ -225,18 +225,18 @@ def test_scaled_dot_fast_math(normal_type):
 
 
 @triton.jit
-def _dot_scaled_910b(a_ptr, b_ptr, s_ptr, t_ptr, init_ptr, out_ptr, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
-                     FMT: tl.constexpr, LEFT: tl.constexpr, RIGHT: tl.constexpr, ADD_ACC: tl.constexpr,
+def _dot_scaled_910b(a_ptr, b_ptr, lhs_scale_ptr, rhs_scale_ptr, init_ptr, out_ptr, M: tl.constexpr, N: tl.constexpr,
+                     K: tl.constexpr, FMT: tl.constexpr, LEFT: tl.constexpr, RIGHT: tl.constexpr, ADD_ACC: tl.constexpr,
                      FAST: tl.constexpr):
     i, j, k = tl.arange(0, M), tl.arange(0, N), tl.arange(0, K)
     groups = tl.arange(0, K // 32)
     a = tl.load(a_ptr + i[:, None] * K + k[None, :])
     b = tl.load(b_ptr + k[:, None] * N + j[None, :])
-    s = tl.load(s_ptr + i[:, None] * (K // 32) + groups[None, :]) if LEFT else None
-    t = tl.load(t_ptr + j[:, None] * (K // 32) + groups[None, :]) if RIGHT else None
+    lhs_scale = tl.load(lhs_scale_ptr + i[:, None] * (K // 32) + groups[None, :]) if LEFT else None
+    rhs_scale = tl.load(rhs_scale_ptr + j[:, None] * (K // 32) + groups[None, :]) if RIGHT else None
     idx = i[:, None] * N + j[None, :]
     acc = tl.load(init_ptr + idx) if ADD_ACC else None
-    tl.store(out_ptr + idx, tl.dot_scaled(a, s, FMT, b, t, FMT, acc=acc, fast_math=FAST))
+    tl.store(out_ptr + idx, tl.dot_scaled(a, lhs_scale, FMT, b, rhs_scale, FMT, acc=acc, fast_math=FAST))
 
 
 def _check_910b_scaled(a, b, left, right, init=None, fast=False):
@@ -285,11 +285,12 @@ def test_dot_scaled_e8m0_codes(dtype, on_right):
 @pytest.mark.parametrize("left_kind,right_kind", [("raw", "raw"), ("signed", "raw"), ("raw", "signed"),
                                                   (None, "signed"), (None, None)])
 @pytest.mark.parametrize("fast", [False, True])
-def test_dot_scaled_scale_pairs(left_kind, right_kind, fast):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_dot_scaled_scale_pairs(left_kind, right_kind, fast, dtype):
     m, n, k = 16, 32, 64
     gen = torch.Generator().manual_seed(1805)
-    a = torch.randint(-8, 9, (m, k), generator=gen).to(torch.bfloat16)
-    b = torch.randint(-8, 9, (k, n), generator=gen).to(torch.bfloat16)
+    a = torch.randint(-8, 9, (m, k), generator=gen).to(dtype)
+    b = torch.randint(-8, 9, (k, n), generator=gen).to(dtype)
     init = torch.arange(m * n, dtype=torch.float32).reshape(m, n) / 4
 
     def make_scale(kind, rows):

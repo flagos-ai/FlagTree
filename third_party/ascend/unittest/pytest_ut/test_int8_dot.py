@@ -7,14 +7,16 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["runtime_stride"])
 def _int8_dot(A, B, Init, Y, runtime_stride, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, ROW: tl.constexpr,
               COL: tl.constexpr, BLOCK_PTR: tl.constexpr, LOAD_ACC: tl.constexpr, ACC_N: tl.constexpr,
               TILE_N: tl.constexpr = 32):
     m, n = tl.program_id(0) * 16, tl.program_id(1) * TILE_N
     ap = tl.make_block_ptr(A, (M, K), (K, 1), (m, 0), (16, 64), (1, 0))
     bp = tl.make_block_ptr(B, (K, N), (N, 1), (0, n), (64, TILE_N), (1, 0))
-    if LOAD_ACC:
+    if LOAD_ACC and ACC_N == 0:
+        acc = tl.load(Init)
+    elif LOAD_ACC:
         indices = tl.arange(0, 16)[:, None] * ACC_N + tl.arange(0, ACC_N)[None, :]
         acc = tl.load(Init + indices)
     else:
@@ -42,6 +44,8 @@ def _int8_dot(A, B, Init, Y, runtime_stride, M: tl.constexpr, N: tl.constexpr, K
     (2, True, True, False),
     (2, True, False, False),
     (3, False, True, False),
+    (1, False, True, False),
+    (1, False, False, False),
 ])
 def test_int8_dot_store(step, static, block_ptr, load_acc):
     if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
@@ -69,11 +73,12 @@ def test_int8_dot_store(step, static, block_ptr, load_acc):
 @pytest.mark.parametrize("acc_dtype,acc_n,diagnostic", [
     (torch.float32, 32, "expected accumulator dtype int32, got fp32"),
     (torch.int32, 16, "expected accumulator shape"),
+    (torch.int32, 0, "expected accumulator shape"),
 ])
 def test_int8_dot_invalid_accumulator(acc_dtype, acc_n, diagnostic):
     a = torch.empty((16, 64), dtype=torch.int8, device="npu")
     b = torch.empty((64, 32), dtype=torch.int8, device="npu")
-    init = torch.empty((16, acc_n), dtype=acc_dtype, device="npu")
+    init = torch.empty((16, max(acc_n, 1)), dtype=acc_dtype, device="npu")
     y = torch.empty((16, 32), dtype=torch.int32, device="npu")
     with pytest.raises(triton.CompilationError) as exc:
         _int8_dot.warmup(a, b, init, y, 1, 16, 32, 64, 32, 1, True, True, acc_n, grid=(1, 1), num_warps=1)
