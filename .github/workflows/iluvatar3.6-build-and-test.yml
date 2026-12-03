@@ -139,8 +139,8 @@ jobs:
           pytest third_party/iluvatar/python/test/unit/test_filecheck.py
           pytest third_party/iluvatar/python/test/unit/test_knobs.py
           UMD_CUDAMODULELOADING=0 pytest third_party/iluvatar/python/test/unit/test_link.py
-          pytest python/test/unit/language/test_custom_types.py
-          python3 python/tutorials/13-struct-types.py
+          pytest third_party/tle/test/python/test_custom_types.py
+          python3 third_party/tle/tutorials/13-struct-types.py
           pytest third_party/iluvatar/python/test/unit/test_perf_warning.py
 
           # triton regression test

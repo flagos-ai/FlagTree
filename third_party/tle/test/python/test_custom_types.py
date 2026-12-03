@@ -5,7 +5,7 @@ backend's own TTIR stage (which must run ``tile-lower-structs``), a full backend
 compile, and real kernel launches on the active device.  The pass itself is also
 covered by ``test/Triton/lower-structs.mlir``.
 
-See ``docs/custom-types/RFC.md`` ("Backend support") for which backends are
+See ``third_party/tle/docs/custom-types/RFC.md`` ("Backend support") for which backends are
 tested here and why the others are skipped.
 """
 
@@ -22,7 +22,7 @@ from triton.language._custom_types import unsupported_backend_name
 
 # Backends that cannot lower the code these tests produce are dropped outright:
 # the frontend refuses to create the types there (see _custom_types and
-# docs/custom-types/RFC.md).  The check has to run at import, because the
+# third_party/tle/docs/custom-types/RFC.md).  The check has to run at import, because the
 # @tl.struct_type classes below are created when this module is imported.
 #
 #   enflame - PtrAnalysis in triton_gcu/lib/Analysis only accepts pointers that

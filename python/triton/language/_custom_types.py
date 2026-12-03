@@ -1,7 +1,7 @@
 """Shared support for C-interoperable custom types (structs and arrays).
 
 This module implements the frontend half of the "custom types" feature
-described in ``docs/custom-types/RFC.md``.  It is imported by both the main
+described in ``third_party/tle/docs/custom-types/RFC.md``.  It is imported by both the main
 frontend (``triton/language/core.py``) and the Ascend frontend copy
 (``triton/spec/ascend/language/core.py``) so that the two cannot drift.
 
@@ -62,7 +62,7 @@ def check_backend_supported() -> None:
     if backend is not None:
         raise RuntimeError(f"custom struct/array types are not supported on the {backend} backend: its pipeline "
                            "cannot lower the pointer arithmetic that field/element access compiles to. "
-                           "See docs/custom-types/RFC.md (\"Backend support\").")
+                           "See third_party/tle/docs/custom-types/RFC.md (\"Backend support\").")
 
 
 def set_default_semantic(semantic) -> None:

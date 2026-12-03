@@ -505,7 +505,7 @@ enflame, xpu, spacemit and thrive are **dropped**, not half-supported:
   ```
   RuntimeError: custom struct/array types are not supported on the <backend>
   backend: its pipeline cannot lower the pointer arithmetic that field/element
-  access compiles to.  See docs/custom-types/RFC.md ("Backend support").
+  access compiles to.  See third_party/tle/docs/custom-types/RFC.md ("Backend support").
   ```
 
   so a user learns it at decoration time instead of in a backend pass. The list
@@ -565,7 +565,7 @@ interchangeable.
 - `test/Triton/lower-structs-invalid.mlir` — lit diagnostic test: a
   `struct_gep`/`array_gep` whose base is not in the global address space is
   rejected with “supported in global memory only” (see §8.2).
-- `python/test/unit/language/test_custom_types.py` — pytest: layout and
+- `third_party/tle/test/python/test_custom_types.py` — pytest: layout and
   signature, field read/write/nested/pointer, array element read / dynamic
   index / write, array-of-struct, host `to_device()`/`StructView`/`mangle_type`,
   (CPU) interpreter execution of scalar, array, nested, array-of-struct, and
@@ -573,7 +573,7 @@ interchangeable.
   exposes `passes.tile.add_lower_structs`, and that the *backend's own* TTIR
   stage (`add_stages(...)["ttir"]`) removes the custom types. The latter stops
   before backend lowering on purpose — see “Backend support” above.
-- `python/tutorials/13-struct-types.py` — backend-neutral end-to-end tutorial,
+- `third_party/tle/tutorials/13-struct-types.py` — backend-neutral end-to-end tutorial,
   run by the supported backends' `*-build-and-test` workflows: describes an
   input range with a `ctypes` struct, passes it by reference, loads a block
   through the struct's pointer field, writes a dynamically indexed per-program
@@ -608,7 +608,7 @@ Python (frontend + interpreter + host path):
 
 ```bash
 nix develop --command bash -c 'source .venv/bin/activate && \
-  python -m pytest python/test/unit/language/test_custom_types.py -v'
+  python -m pytest third_party/tle/test/python/test_custom_types.py -v'
 ```
 
 Lit (lowering pass). The build currently does not place `triton-opt` in

@@ -3511,7 +3511,7 @@ def builtin_min(*args, propagate_nan=_NOTHING, _semantic=None):
 # ---------------------------------------------------------------------------
 # Custom C-interoperable struct/array types (reference-only).
 # The implementation lives in a shared module imported here at the end of the
-# file so the circular import resolves cleanly; see docs/custom-types/RFC.md.
+# file so the circular import resolves cleanly; see third_party/tle/docs/custom-types/RFC.md.
 # ---------------------------------------------------------------------------
 from . import _custom_types  # noqa: E402
 

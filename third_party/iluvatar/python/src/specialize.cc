@@ -549,7 +549,7 @@ std::pair<py::object, py::object> specialize_arg(PyObject *backend,
     return handle_jit_callable(backend, arg, is_const, specialize_value, align);
   }
 
-  // custom C-interoperable struct by reference (see docs/custom-types)
+  // custom C-interoperable struct by reference (see third_party/tle/docs/custom-types)
   if (PyObject_HasAttr(arg, struct_type_attr)) {
     return handle_struct_view(arg);
   }

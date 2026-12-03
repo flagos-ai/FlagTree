@@ -168,8 +168,8 @@ jobs:
             # RPU benchmarking is unsupported; run only the device-independent tests.
             _FLAGTREE_TEST_DEVICE_AUTOTUNE=0 pytest -s python/test/unit/test_function_autotune.py
             pytest -q third_party/rpu/python/test/unit
-            pytest -q python/test/unit/language/test_custom_types.py
-            python3 python/tutorials/13-struct-types.py
+            pytest -q third_party/tle/test/python/test_custom_types.py
+            python3 third_party/tle/tutorials/13-struct-types.py
             python3 third_party/rpu/python/test/board/lk_board_smoke.py --require-board -v' || rc=$?
             if [ "$rc" -ne 255 ]; then exit "$rc"; fi
             n=$((n+1))

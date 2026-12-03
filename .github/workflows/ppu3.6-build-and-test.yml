@@ -89,5 +89,5 @@ jobs:
           _FLAGTREE_TEST_DEVICE_AUTOTUNE=1 pytest -s python/test/unit/test_function_autotune.py
           python3 -m pytest third_party/ppu/python/test/unit/ \
             --ignore=third_party/ppu/python/test/unit/language/test_core.py
-          python3 -m pytest -s python/test/unit/language/test_custom_types.py
-          python3 python/tutorials/13-struct-types.py
+          python3 -m pytest -s third_party/tle/test/python/test_custom_types.py
+          python3 third_party/tle/tutorials/13-struct-types.py

@@ -24,7 +24,7 @@ memory with its ``to_device`` method and passed to the kernel by reference; the 
 reads and writes its fields.  The struct is copied back and decoded with ctypes
 to confirm the bytes match the host/C layout.
 
-See ``docs/custom-types/RFC.md``.
+See ``third_party/tle/docs/custom-types/RFC.md``.
 """
 
 import ctypes
