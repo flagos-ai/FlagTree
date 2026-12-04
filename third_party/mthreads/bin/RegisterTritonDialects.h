@@ -27,8 +27,6 @@
 #include "proton/Dialect/include/Dialect/ProtonGPU/IR/Dialect.h"
 #include "proton/Dialect/include/Dialect/ProtonGPU/Transforms/Passes.h"
 #endif
-#include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
-#include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
 #include "triton/Dialect/Gluon/Transforms/Passes.h"
 #include "triton/Dialect/NVGPU/IR/Dialect.h"
 #include "triton/Dialect/NVWS/IR/Dialect.h"
@@ -77,7 +75,6 @@ void registerTestScopeIdAllocationPass();
 inline void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::registerAllPasses();
   mlir::triton::registerTritonPasses();
-  mlir::triton::tile::registerCommonIRTransformsPasses();
   mlir::triton::gpu::registerTritonGPUPasses();
   mlir::triton::nvidia_gpu::registerTritonNvidiaGPUPasses();
   mlir::triton::instrument::registerTritonInstrumentPasses();
@@ -148,5 +145,5 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
       mlir::math::MathDialect, mlir::arith::ArithDialect, mlir::scf::SCFDialect,
       mlir::gpu::GPUDialect, mlir::LLVM::LLVMDialect, mlir::NVVM::NVVMDialect,
       mlir::triton::nvgpu::NVGPUDialect, mlir::triton::nvws::NVWSDialect,
-      mlir::triton::tile::CommonIRDialect, mlir::triton::gluon::GluonDialect>();
+      mlir::triton::gluon::GluonDialect>();
 }

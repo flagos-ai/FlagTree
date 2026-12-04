@@ -193,8 +193,7 @@ def get_backend_cmake_args(*args, **kargs):
         cmake_args += ["-DEDITABLE_MODE=ON"]
     if flagtree_backend not in configs.default_backends:
         cmake_args += ["-DFLAGTREE_BACKEND={}".format(flagtree_backend)]
-    # Match FlagTreeOptions.cmake: vendors default to CommonIR, while the
-    # default NVIDIA/AMD path keeps the existing opt-in through FLAGTREE_COMMON_IR.
+    # NVIDIA and AMD share a CMake entry point but have different CommonIR defaults.
     cmake_args.append("-DFLAGTREE_COMMON_IR_ENABLED:BOOL=" + ("ON" if common_ir_enabled else "OFF"))
     return cmake_args
 
@@ -926,12 +925,9 @@ else:
     common_ir = common_ir.upper()
     common_ir_enabled = common_ir not in ("", "0", "OFF", "NO", "FALSE", "N", "IGNORE",
                                           "NOTFOUND") and not common_ir.endswith("-NOTFOUND")
-
-# FLIR supplies the CommonIR (`tile`) dialect, which is the home of the custom
-# struct/array types and their address operations, so every backend except EVAS
-# needs it.  EVAS keeps its own FLIR revision and preserves its offline build
-# behavior, but still downloads that pin when building online.
-download_flagtree_third_party("flir", condition=(flagtree_backend != "evas" or not offline_build), required=True)
+download_flagtree_third_party(
+    "flir", condition=(common_ir_enabled or flagtree_backend in ("tsingmicro", "ascend")
+                       or (flagtree_backend == "evas" and not offline_build)), required=True)
 
 # The ascend backend links the BiShengIR dialects built from AscendNPU-IR.
 if flagtree_backend == "ascend":

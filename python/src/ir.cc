@@ -58,7 +58,6 @@
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/LinearLayout.h"
 #endif
-#include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Gluon/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -90,7 +89,6 @@ using namespace triton;
 namespace tt = triton;
 namespace ttg = triton::gpu;
 namespace ttng = triton::nvidia_gpu;
-namespace tile = ::mlir::triton::tile;
 
 llvm::raw_fd_ostream &mlir_dumps() {
   std::error_code EC;
@@ -428,7 +426,7 @@ void init_triton_ir(py::module &&m) {
                     DLTIDialect,                   // flagtree tle raw
                     mlir::triton::tle::TleDialect, // flagtree tle raw
 #endif
-                    tile::CommonIRDialect, mlir::triton::gluon::GluonDialect>();
+                    mlir::triton::gluon::GluonDialect>();
     mlir::LLVM::registerInlinerInterface(registry);
     registerBuiltinDialectTranslation(registry);
     registerLLVMDialectTranslation(registry);
@@ -1180,24 +1178,6 @@ void init_triton_ir(py::module &&m) {
            [](TritonOpBuilder &self, Type &type, int addrSpace) -> Type {
              return PointerType::get(type, addrSpace);
            })
-#ifdef __FLAGTREE_TILE_CUSTOM_TYPES__
-      .def("get_array_ty",
-           [](TritonOpBuilder &self, Type &elementType, int64_t count) -> Type {
-             return tile::ArrayType::get(self.getContext(), elementType, count);
-           })
-      .def("get_struct_ty",
-           [](TritonOpBuilder &self, std::vector<std::string> &fieldNames,
-              std::vector<Type> &fieldTypes, std::vector<int64_t> &fieldOffsets,
-              int64_t size, int64_t align) -> Type {
-             auto *ctx = self.getContext();
-             SmallVector<StringAttr> names;
-             names.reserve(fieldNames.size());
-             for (auto &name : fieldNames)
-               names.push_back(StringAttr::get(ctx, name));
-             return tile::StructType::get(ctx, names, fieldTypes, fieldOffsets,
-                                          size, align);
-           })
-#endif
       .def("get_block_ty",
            [](TritonOpBuilder &self, Type &elementType,
               std::vector<int64_t> &shape) -> Type {
@@ -1520,28 +1500,6 @@ void init_triton_ir(py::module &&m) {
            [](TritonOpBuilder &self, Value &ptr, Value &offset) -> Value {
              return self.create<AddPtrOp>(ptr.getType(), ptr, offset);
            })
-#ifdef __FLAGTREE_TILE_CUSTOM_TYPES__
-      .def("create_struct_gep",
-           [](TritonOpBuilder &self, Value &ptr,
-              const std::string &field) -> Value {
-             auto ptrTy = cast<PointerType>(ptr.getType());
-             auto structTy = cast<tile::StructType>(ptrTy.getPointeeType());
-             int64_t index = structTy.getFieldIndex(field);
-             assert(index >= 0 && "unknown struct field");
-             auto resTy = PointerType::get(structTy.getFieldTypes()[index],
-                                           ptrTy.getAddressSpace());
-             auto fieldAttr = StringAttr::get(self.getContext(), field);
-             return self.create<tile::StructGepOp>(resTy, ptr, fieldAttr);
-           })
-      .def("create_array_gep",
-           [](TritonOpBuilder &self, Value &ptr, Value &index) -> Value {
-             auto ptrTy = cast<PointerType>(ptr.getType());
-             auto arrTy = cast<tile::ArrayType>(ptrTy.getPointeeType());
-             auto resTy = PointerType::get(arrTy.getElementType(),
-                                           ptrTy.getAddressSpace());
-             return self.create<tile::ArrayGepOp>(resTy, ptr, index);
-           })
-#endif
       // Comparison (int)
       .def("create_icmpSLE",
            [](TritonOpBuilder &self, Value &lhs, Value &rhs) -> Value {

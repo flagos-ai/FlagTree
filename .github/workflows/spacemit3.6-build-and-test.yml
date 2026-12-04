@@ -126,8 +126,6 @@ jobs:
             third_party/spacemit/python/examples/raw/test_raw_mv_svector.py \
             third_party/spacemit/python/examples/raw/test_raw_mv_three_stage.py
 
-          # Custom struct/array types are not supported on Spacemit.
-
       - name: Stop QEMU RPC server
         if: always() && steps.check_backend.outputs.should_skip != 'true'
         shell: bash

@@ -5,8 +5,6 @@
 #include "mlir/Support/LLVM.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/TypeSwitch.h" // required by `Types.cpp.inc`
-#include <optional>
-#include <utility>
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -64,13 +62,6 @@ unsigned getPointeeBitWidth(Type type) {
     return tensorTy.getElementType().getIntOrFloatBitWidth();
   return pointeeType.getIntOrFloatBitWidth();
 }
-
-} // namespace triton
-} // namespace mlir
-
-namespace mlir {
-
-namespace triton {
 
 Type getI1SameShape(Type type) {
   auto i1Type = IntegerType::get(type.getContext(), 1);

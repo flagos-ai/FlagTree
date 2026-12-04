@@ -45,9 +45,8 @@
 #include "tle/dialect/include/IR/Dialect.h" // flagtree tle raw
 #include "tle/dialect/include/Transforms/Passes.h"
 #endif
-#include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
-#include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
 #ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "nvidia/include/CommonIRToTTGIR/Passes.h"
 #endif // __FLAGTREE_COMMON_IR__
 #include "triton/Dialect/Gluon/Transforms/Passes.h"
@@ -114,7 +113,6 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
 #ifdef __TLE__
   mlir::triton::tle::registerPasses(); // flagtree tle
 #endif
-  mlir::triton::tile::registerCommonIRTransformsPasses();
 #ifdef __FLAGTREE_COMMON_IR__
   mlir::triton::registerCommonIRToTTGIRPasses();
 #endif // __FLAGTREE_COMMON_IR__
@@ -216,7 +214,9 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
 #ifdef __TLE__
       mlir::triton::tle::TleDialect, // flagtree tle raw
 #endif
+#ifdef __FLAGTREE_COMMON_IR__
       mlir::triton::tile::CommonIRDialect,
+#endif // __FLAGTREE_COMMON_IR__
 #ifdef __MCTLE__
       mlir::triton::mctle::McTleDialect,
 #endif

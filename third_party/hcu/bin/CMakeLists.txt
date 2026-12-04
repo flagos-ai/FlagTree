@@ -18,8 +18,6 @@ set(TRITON_LIBRARIES
   TritonHCUGPUTransforms
   TleIR
   TritonTLETransforms
-  CommonIRIR
-  CommonIRTransforms
 )
 
 if(TRITON_BUILD_FLAGPRISM)

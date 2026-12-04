@@ -513,11 +513,7 @@ class SunriseLauncher(object):
 
         profile_scratch = allocate_scratch(self.profile_scratch_size, self.profile_scratch_align,
                                            _allocation._profile_allocator)
-        # StructView carries the custom aggregate type for specialization, but
-        # the generated launcher only needs the underlying device buffer.
-        from triton.language._custom_types import StructView
-        launch_args = tuple(arg.buffer if isinstance(arg, StructView) else arg for arg in args)
-        self.launch(gridX, gridY, gridZ, stream, function, profile_scratch, *launch_args)
+        self.launch(gridX, gridY, gridZ, stream, function, profile_scratch, *args)
 
 
 class SunriseDriver(GPUDriver):

@@ -44,7 +44,6 @@
 #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h"
 #include "ascend/include/Dialect/TritonStructured/IR/TritonStructuredDialect.h"
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
-#include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
 
 #include "ascend/include/AutoBlockify/Passes.h"
 #include "ascend/include/CommonIRToHIVM/Passes.h"
@@ -86,7 +85,6 @@ static void registerAscendPasses() {
   mlir::triton::registerTritonToHFusionPasses();
   mlir::triton::registerTritonToLLVMPasses();
   mlir::triton::registerCommonIRToHIVMPasses();
-  mlir::triton::tile::registerCommonIRTransformsPasses();
   mlir::triton::registerTritonToLinalgPasses();
   mlir::triton::registerAutoBlockifyPasses();
   mlir::triton::cfg::registerTritonToGraphPasses();

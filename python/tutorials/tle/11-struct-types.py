@@ -4,8 +4,8 @@ User-Defined Struct Types
 
 In this tutorial, you will pass a C struct to a Triton kernel by reference.
 
-A ``ctypes.Structure`` decorated with ``tl.struct_type`` is uploaded to device
-memory with its ``to_device`` method and handed to the kernel as a pointer.  The
+A ``ctypes.Structure`` decorated with ``tle.struct_type`` is uploaded to device
+memory with ``tle.to_device`` and handed to the kernel as a byte pointer.  The
 host and the kernel share the *same* C definition, so the bytes line up exactly:
 no manual packing, no offset arithmetic on the host side.
 
@@ -17,7 +17,7 @@ after the launch.
 
 In doing so, you will learn about:
 
-* Defining a ``@tl.struct_type`` from a ``ctypes.Structure``.
+* Defining a ``@tle.struct_type`` from a ``ctypes.Structure``.
 
 * Giving it an ordinary ``__init__`` so the host can build one from a tensor.
 
@@ -43,6 +43,7 @@ import torch
 
 import triton
 import triton.language as tl
+import triton.experimental.tle.language as tle
 from triton._flagtree_backend import FLAGTREE_BACKEND
 
 _TORCH_PLUGINS = {
@@ -78,7 +79,7 @@ DEVICE = triton.runtime.driver.active.get_active_torch_device()
 # ----------
 #
 # The kernel receives a device pointer to this struct.  ``ctypes`` describes the
-# layout once; ``@tl.struct_type`` teaches Triton the same layout.  The
+# layout once; ``@tle.struct_type`` teaches TLE the same layout.  The
 # ``__init__`` is ordinary Python that fills the fields in, so the host can
 # build one straight from a tensor instead of poking at raw C fields.
 
@@ -94,7 +95,7 @@ class Bounds(ctypes.Structure):
     ]
 
 
-@tl.struct_type
+@tle.struct_type
 class TensorMeta(ctypes.Structure):
     """A minimal device-side description of an input tensor."""
 
@@ -127,20 +128,16 @@ class TensorMeta(ctypes.Structure):
 # The kernel
 # ----------
 #
-# Fields are read like attributes (``meta.bounds.start``) and array fields are
-# indexed like arrays (``meta.stats[pid]``).  ``meta.data`` is a pointer field:
-# adding the offsets to it and loading yields the input block.
-#
-# Note the parameter is deliberately left unannotated: ``meta: TensorMeta`` does
-# not work.  Triton evaluates an annotation as an expression, and a bare class
-# name is a global variable, which kernels are not allowed to read.  Quoting it
-# (``meta: "TensorMeta"``) is accepted but inert -- the parameter type comes
-# from the value passed in (the ``StructView``), never from the annotation, so
-# it would be documentation only.
+# The kernel receives the uploaded byte buffer plus the struct signature as a
+# ``tl.constexpr``.  ``tle.struct_ptr`` opens the typed view; fields are then read
+# like attributes (``meta.bounds.start``) and array fields are indexed like arrays
+# (``meta.stats[pid]``).  ``meta.data`` is a pointer field: adding the offsets to
+# it and loading yields the input block.
 
 
 @triton.jit
-def scale_kernel(meta, out_ptr, alpha, BLOCK: tl.constexpr):
+def scale_kernel(buf, S: tl.constexpr, out_ptr, alpha, BLOCK: tl.constexpr):
+    meta = tle.struct_ptr(buf, S)
     pid = tl.program_id(0)
     start = meta.bounds.start
     stop = meta.bounds.stop
@@ -181,13 +178,13 @@ def main():
     # 1. Describe the input range (the constructor fills in the fields).
     meta = TensorMeta(input_tensor, start=start, stop=stop)
 
-    # 2. Upload the struct and pass it to the kernel by reference.
-    meta_dev = meta.to_device(DEVICE)
+    # 2. Upload the struct and pass its buffer + signature to the kernel.
+    meta_dev = tle.to_device(meta, DEVICE)
     num_blocks = triton.cdiv(n, BLOCK)
-    scale_kernel[(num_blocks, )](meta_dev, output_tensor, alpha, BLOCK=BLOCK)
+    scale_kernel[(num_blocks, )](meta_dev.buffer, meta_dev.signature, output_tensor, alpha, BLOCK=BLOCK)
 
     # 3. Copy the struct back and decode it with the same ctypes type.
-    meta_back = TensorMeta.from_buffer(bytearray(meta_dev.buffer.cpu().numpy().tobytes()))
+    meta_back = tle.from_device(meta_dev)
     expected = input_tensor[start:stop] * alpha
     expected_counts = [min(BLOCK, max(0, n - pid * BLOCK)) for pid in range(num_blocks)]
 

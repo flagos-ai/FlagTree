@@ -1,5 +1,4 @@
 #include "mlir/Transforms/Passes.h"
-#include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
 #include "mlir/Conversion/Passes.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
@@ -57,11 +56,6 @@ void init_triton_passes_ttir(py::module &&m) {
   ADD_PASS_OPTION_WRAPPER_4("add_convert_to_ttgpuir",
                             createConvertTritonToTritonGPU, const std::string &,
                             int, int, int);
-}
-
-void init_triton_passes_tile(py::module &&m) {
-  using namespace mlir::triton::tile;
-  ADD_PASS_WRAPPER_0("add_lower_structs", createTileLowerStructs);
 }
 
 void init_triton_passes_ttgpuir(py::module &&m) {
@@ -139,7 +133,6 @@ PLUGIN_EXPORT void init_triton_passes(py::module &&m) {
   init_triton_passes_common(m.def_submodule("common"));
   init_triton_passes_convert(m.def_submodule("convert"));
   init_triton_passes_ttir(m.def_submodule("ttir"));
-  init_triton_passes_tile(m.def_submodule("tile"));
   init_triton_passes_ttgpuir(m.def_submodule("ttgpuir"));
   init_triton_passes_llvmir(m.def_submodule("llvmir"));
   init_gluon_passes(m.def_submodule("gluon"));

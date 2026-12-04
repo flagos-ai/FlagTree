@@ -321,8 +321,6 @@ class TileIRBackend(BaseBackend):
         passes.common.add_licm(pm)
         passes.common.add_symbol_dce(pm)
         # passes.ttir.add_loop_unroll(pm)
-        # custom-types: lower !tile.struct/!tile.array to byte offsets before leaving TTIR.
-        passes.tile.add_lower_structs(pm)
         pm.run(mod, "make_ttir")
         return mod
 

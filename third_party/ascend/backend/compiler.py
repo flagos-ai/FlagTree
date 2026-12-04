@@ -423,11 +423,6 @@ def make_ttir(mod, metadata, opt):
     passes.common.add_licm(pm)
     passes.common.add_symbol_dce(pm)
     passes.ttir.add_loop_unroll(pm)
-    # Lower custom C-interoperable struct/array types to byte-offset pointer
-    # arithmetic before the Ascend passes run (see third_party/tle/docs/custom-types/RFC.md).
-    passes.tile.add_lower_structs(pm)
-    passes.common.add_canonicalizer(pm)
-    passes.common.add_cse(pm)
     if opt.enable_graph_optimize:
         ascend.passes.ttir.add_graph_optimize(pm, **_graph_optimize_kwargs(opt))
     pm.run(mod, 'make_ttir')

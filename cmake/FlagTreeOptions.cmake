@@ -371,19 +371,12 @@ endmacro()
 
 
 macro(flagtree_configure_flir_dependency)
-  # The `tile` dialect lives in FLIR and is part of every backend because the
-  # custom struct/array types and their address ops are defined there.
-  if(NOT EXISTS "${PROJECT_SOURCE_DIR}/third_party/flir/CMakeLists.txt")
-    message(FATAL_ERROR "the tile dialect requires third_party/flir")
-  endif()
-  include_directories(${PROJECT_SOURCE_DIR}/third_party/flir/include)
-  include_directories(${PROJECT_BINARY_DIR}/third_party/flir/include)
-  # The custom struct/array types and their lowering pass only exist in FLIR
-  # revisions that ship LowerStructs.cpp.  EVAS keeps its own older FLIR pin.
-  if(EXISTS "${PROJECT_SOURCE_DIR}/third_party/flir/lib/Dialect/CommonIR/Transforms/LowerStructs.cpp")
-    add_compile_definitions(__FLAGTREE_TILE_CUSTOM_TYPES__)
-  endif()
-  if(NOT TARGET CommonIRIR)
+  if(FLAGTREE_COMMON_IR_ENABLED)
+    if(NOT EXISTS "${PROJECT_SOURCE_DIR}/third_party/flir/CMakeLists.txt")
+      message(FATAL_ERROR "CommonIR support requires third_party/flir")
+    endif()
+    include_directories(${PROJECT_SOURCE_DIR}/third_party/flir/include)
+    include_directories(${PROJECT_BINARY_DIR}/third_party/flir/include)
     add_subdirectory(third_party/flir/include/mlir-ext/Dialect/CommonIR)
     add_subdirectory(third_party/flir/lib/Dialect/CommonIR)
   endif()

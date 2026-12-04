@@ -3,7 +3,7 @@
 #include "triton/Tools/Sys/GetEnv.hpp"
 #include <memory>
 
-#if defined(__MCTLE__) || defined(__FLAGTREE_COMMON_IR__)
+#ifdef __MCTLE__
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <pybind11/stl_bind.h>
@@ -106,7 +106,7 @@ private:
   }
 };
 
-#if defined(__MCTLE__) || defined(__FLAGTREE_COMMON_IR__)
+#ifdef __MCTLE__
 namespace ir {
 extern py::class_<TritonOpBuilder> *getBuilderClass();
 } // namespace ir

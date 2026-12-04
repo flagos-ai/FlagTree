@@ -89,5 +89,4 @@ jobs:
           export PYTHONUNBUFFERED=1
           cd /usr/local/lib/python3.11/dist-packages/triton/backends/thrive/test
           python3.11 -m pytest unit/language/test_standard.py unit/language/test_cumsum_tle.py unit/language/test_tile_ops_tle.py chiplet/ --device thrive -v -s < /dev/null
-          # Custom struct/array types are not supported on Thrive.
           REMOTE

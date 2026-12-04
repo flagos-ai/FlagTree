@@ -23,6 +23,5 @@ add_triton_library(TritonTransforms
   MLIRTransformUtils
   MLIRTransforms
   MLIRSCFToControlFlow
-  MLIRArithDialect
   TritonIR
 )
