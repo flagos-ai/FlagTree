@@ -898,20 +898,20 @@ class HcuPlatform(_Platform):
 
 class MetaxPlatform(_Platform):
     name = "metax"
-    default_mode = "twoshot"
+    default_mode = "ring"
     tle_supported = ipc_supported = False  # Native host IPC ABI has not been validated.
 
 
 class KunlunPlatform(_Platform):
     name = "xpu"
-    default_mode = "twoshot"
+    default_mode = "ring"
     # XPU3's default CreateGM2LM pass rejects our release/sys atomic_xchg.
     tle_supported = ipc_supported = False
 
 
 class MthreadsPlatform(_Platform):
     name, device_type = "mthreads", "musa"
-    default_mode = "twoshot"
+    default_mode = "ring"
     tle_supported = ipc_supported = False  # Native host IPC ABI has not been validated.
 
 
