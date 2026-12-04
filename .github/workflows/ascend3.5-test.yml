@@ -169,7 +169,7 @@ jobs:
           python3 -m pytest test_scalar_calc.py -k test_scalar_ceil_calc
           python3 -m pytest test_sort.py -k test_sort_2d
           python3 -m pytest test_sum_vector.py -k test_sum
-          python3 -m pytest test_tensor_descriptor.py -k test_tensor_descriptor_functional_interface
+          python3 -m pytest test_tensor_descriptor.py -k "test_tensor_descriptor_functional_interface or test_tensor_descriptor_int8_partial_rows"
           export LD_PRELOAD=/usr/local/python3.11.15/lib/python3.11/site-packages/torch/lib/libtorch_cpu.so  # device_print
           python3 -m pytest test_device_print.py
           python3 -m pytest test_device_print_comprehensive.py
