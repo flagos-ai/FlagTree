@@ -104,7 +104,8 @@ StreamCopyChainOps createStreamCopy(tt::LoadOp loadOp, Value alloc,
 // Returns the given |inputValue|'s dot user result encoding and updates |opIdx|
 // and |vecSize| with which dot operand |inputValue| is fed into if possible.
 ttg::AMDMfmaEncodingAttr getDotEncoding(Value inputValue, unsigned *opIdx,
-                                        unsigned *vecSize) {
+                                        unsigned *vecSize,
+                                        bool *needTrans = nullptr) {
   if (!inputValue.hasOneUse())
     return nullptr;
 
@@ -114,6 +115,10 @@ ttg::AMDMfmaEncodingAttr getDotEncoding(Value inputValue, unsigned *opIdx,
     return nullptr;
 
   LDBG("getDotEncoding user: " << *user);
+  if (auto transOp = dyn_cast<tt::TransOp>(user)) {
+    if (transOp.getOrder() == ArrayRef<int32_t>{1, 0} && needTrans)
+      *needTrans = !*needTrans;
+  }
   if (auto dotOp = dyn_cast<tt::DotOpInterface>(user)) {
     OpOperand &use = *inputValue.getUses().begin();
     *opIdx = use.getOperandNumber();
@@ -123,7 +128,7 @@ ttg::AMDMfmaEncodingAttr getDotEncoding(Value inputValue, unsigned *opIdx,
     return dyn_cast<ttg::AMDMfmaEncodingAttr>(dotType.getEncoding());
   }
 
-  return getDotEncoding(user->getResult(0), opIdx, vecSize);
+  return getDotEncoding(user->getResult(0), opIdx, vecSize, needTrans);
 }
 
 // Adapted from
@@ -211,11 +216,14 @@ std::optional<ttg::SharedEncodingTrait> getSharedEncIfAllUsersAreDotEnc(
         // op for the mfma layout to deduce operand index and other information.
         unsigned opIdx;
         unsigned vecSize;
-        if (auto mfmaEnc = getDotEncoding(userResult, &opIdx, &vecSize)) {
-          LDBG("deduced opIdx: " << opIdx << "; deduced vecSize: " << vecSize);
+        bool needTrans = false;
+        if (auto mfmaEnc =
+                getDotEncoding(userResult, &opIdx, &vecSize, &needTrans)) {
+          LDBG("deduced opIdx: " << opIdx << "; deduced vecSize: " << vecSize
+                                 << "; needTrans: " << needTrans);
           tempAttr = mfmaEnc.composeSharedLayoutForOperand(
               ctaLayout, opIdx, srcTy.getShape(), order, vecSize, bitWidth,
-              /*needTrans=*/false);
+              needTrans);
           LDBG("Deduced shared encoding candidate from mfma layout: "
                << tempAttr);
           sharedEncs.push_back(tempAttr);

@@ -235,8 +235,9 @@ StreamCopyChainOps createStreamCopy(tt::LoadOp loadOp, Value alloc,
 }
 
 // Returns the given |inputValue|'s dot user result encoding and updates |opIdx|
-// with which dot operand |inputValue| is fed into if possible.
-ttg::AMDMfmaEncodingAttr getDotEncoding(Value inputValue, unsigned *opIdx) {
+// (and |needTrans| when a 2D transpose is crossed) if possible.
+ttg::AMDMfmaEncodingAttr getDotEncoding(Value inputValue, unsigned *opIdx,
+                                        bool *needTrans = nullptr) {
   if (!inputValue.hasOneUse())
     return nullptr;
 
@@ -245,13 +246,18 @@ ttg::AMDMfmaEncodingAttr getDotEncoding(Value inputValue, unsigned *opIdx) {
       user->getBlock() != inputValue.getParentBlock())
     return nullptr;
 
+  if (auto transOp = dyn_cast<tt::TransOp>(user)) {
+    if (transOp.getOrder() == ArrayRef<int32_t>{1, 0} && needTrans)
+      *needTrans = !*needTrans;
+  }
+
   if (auto dotOp = dyn_cast<tt::DotOpInterface>(user)) {
     OpOperand &use = *inputValue.getUses().begin();
     *opIdx = use.getOperandNumber();
     auto dotType = cast<RankedTensorType>(dotOp->getResult(0).getType());
     return dyn_cast<ttg::AMDMfmaEncodingAttr>(dotType.getEncoding());
   }
-  return getDotEncoding(user->getResult(0), opIdx);
+  return getDotEncoding(user->getResult(0), opIdx, needTrans);
 }
 
 // Adapted from
@@ -313,12 +319,14 @@ getSharedEncIfAllUsersAreDotEnc(Value loadedValue) {
         // cases, we need to look further down the def-use chain to find the dot
         // op for the mfma layout to deduce operand index and other information.
         unsigned opIdx;
-        if (auto dotEnc = getDotEncoding(userResult, &opIdx)) {
+        bool needTrans = false;
+        if (auto dotEnc = getDotEncoding(userResult, &opIdx, &needTrans)) {
           unsigned vecSize = llEnc.getLinearLayout().getNumConsecutiveInOut();
-          LDBG("deduced opIdx: " << opIdx << "; deduced vecSize: " << vecSize);
+          LDBG("deduced opIdx: " << opIdx << "; deduced vecSize: " << vecSize
+                                 << "; needTrans: " << needTrans);
           tempAttr = dotEnc.composeSharedLayoutForOperand(
               ctaLayout, opIdx, srcTy.getShape(), order, vecSize, bitWidth,
-              /*needTrans=*/false);
+              needTrans);
         }
       }
     }
