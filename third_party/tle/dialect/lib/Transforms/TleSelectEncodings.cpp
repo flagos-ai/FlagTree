@@ -33,6 +33,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/ExplicitLayout.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -557,8 +558,11 @@ static bool tryFoldPointerConvertLayout(triton::gpu::ConvertLayoutOp convert,
       return false;
     // Moving the conversion across an access changes its execution layout.
     // Do not replace an explicit memory contract with the pointer's layout.
-    if (Attribute required = getTleExplicitMemoryEncoding(owner);
-        required && required != srcEncoding)
+    Attribute required = getTleExplicitMemoryEncoding(owner);
+    if (auto load = dyn_cast<triton::LoadOp>(owner);
+        !required && load && usesCudaLayoutHints(load))
+      required = getTleLayoutHint(load.getResult());
+    if (required && required != srcEncoding)
       return false;
     uses.push_back(&use);
   }
