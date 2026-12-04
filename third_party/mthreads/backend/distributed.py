@@ -209,10 +209,17 @@ def _normalize_musa_arch(arch):
 
 
 def link_flagcx(llvm_mod, extern_libs, llvm, arch):
-    """Link FlagCX device bitcode when the kernel references FlagCX symbols."""
+    """Resolve the module's FlagCX device calls and report whether we linked it."""
+    references = {
+        fn.name for fn in llvm_mod.get_functions()
+        if fn.is_declaration() and fn.name.startswith("flagcx") and fn.has_uses()
+    }
+    if not references:
+        return False
+
     path = dict(extern_libs or ()).get("flagcx")
     if not path:
-        return
+        raise RuntimeError("MUSA kernel requires FlagCX device bitcode. Set FLAGCX_BITCODE_PATH to the MUSA library.")
     manifest = Path(path).resolve().parent / "metadata.json"
     if manifest.is_file():
         metadata = json.loads(manifest.read_text())
@@ -222,19 +229,11 @@ def link_flagcx(llvm_mod, extern_libs, llvm, arch):
         if expected and _normalize_musa_arch(arch) != _normalize_musa_arch(expected):
             raise RuntimeError(f"FlagCX bitcode targets {expected}, but this kernel targets {arch}. "
                                "Rebuild FlagTree with DEVICE_BITCODE_ARCH set to the kernel GPU architecture.")
-    llvm.link_extern_libs(llvm_mod, [path], True)
-    for fn in llvm_mod.get_functions():
-        name = fn.name
-        if name.startswith("flagcx") or "flagcx" in name:
-            try:
-                fn.remove_fn_attr("noinline")
-            except Exception:
-                pass
-            try:
-                fn.remove_fn_attr("optnone")
-            except Exception:
-                pass
-            fn.add_fn_attr("alwaysinline", "")
+    llvm.link_extern_libs(llvm_mod, [path])
+    unresolved = sorted(fn.name for fn in llvm_mod.get_functions() if fn.is_declaration() and fn.name in references)
+    if unresolved:
+        raise RuntimeError(f"FlagCX bitcode {path} is missing device definitions for {', '.join(unresolved)}")
+    return True
 
 
 @functools.lru_cache(maxsize=128)
