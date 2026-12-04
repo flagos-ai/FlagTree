@@ -1,7 +1,7 @@
 #include "triton/Conversion/CommonIRToTTGIR/CommonIRSetLayout.h"
 
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
-#include "mlir-ext/Dialect/CommonIR/Transforms/LayoutHints.h"
+#include "mlir-ext/Dialect/CommonIR/Transforms/LayoutHintPropagation.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
