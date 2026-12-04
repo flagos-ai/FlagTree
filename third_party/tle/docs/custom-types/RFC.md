@@ -80,28 +80,28 @@ lowers access directly to ordinary Triton operations:
 
 | Access | Lowering |
 | --- | --- |
-| `view.field` (scalar) | `tt.addptr` to `offsetof(field)`, `tt.cast` to `*field_ty`, `tt.load` |
-| `view.field = v` | same address, `tt.cast`, `tt.store` |
-| `view.arr[i]` | `base + i * sizeof(element)`, `tt.cast`, `tt.load` |
-| pointer field | load/store the pointer-sized integer, `tt.cast` between `i64` and pointer |
+| `view.field` (scalar) | `tt.addptr` to `offsetof(field)`, cast/bitcast to `*field_ty`, `tt.load` |
+| `view.field = v` | same address, cast/bitcast, `tt.store` |
+| `view.arr[i]` | `base + i * sizeof(element)`, cast/bitcast, `tt.load` |
+| pointer field | load/store the pointer-sized integer, int<->ptr cast |
 
-Because everything is ordinary pointer arithmetic, the feature works on any
-backend that can compile `tt.addptr`/`tt.cast`/`tt.load`/`tt.store`. There is no
-`!tile.struct` type, no `tile-lower-structs` pass, and no FLIR dependency.
+Because everything is ordinary pointer arithmetic and pointer casts, the feature
+works on any backend that can compile `tt.addptr`, `tt.load`, `tt.store`, and
+the pointer bitcast/int<->ptr conversions. There is no `!tile.struct` type, no
+`tile-lower-structs` pass, and no FLIR dependency.
 
 The only frontend integration is a small patch installed when the TLE language
 package is imported: Triton's AST code generator rejects `x.attr = v` and
 `x[i] = v` before consulting the object, so TLE wraps those two methods to
-handle its pointer views and delegates everything else to the original code.
-Loads need no patch: `visit_Attribute`/`visit_Subscript_Load` already dispatch to
-the object's `__getattr__`/`__getitem__`.
+handle its pointer views and preserves the original behavior for non-TLE
+stores. Loads need no patch: `visit_Attribute`/`visit_Subscript_Load` already
+dispatch to the object's `__getattr__`/`__getitem__`.
 
 ## 5. Layout and signatures
 
 The host layout is authoritative. `_struct_layout` reads `_fields_` and
 `ctypes.sizeof`/`ctypes.alignment`; field offsets come from the ctypes
-descriptors. The signature format is self-contained and comma-free (some
-launchers split argument signatures on commas):
+descriptors. The signature format is self-contained and comma-free:
 
 ```text
 struct<Params>{n:i32@0;data:*fp32@8;stats:array<i32[4]>@16};size=32;align=8
@@ -112,8 +112,6 @@ the stable string to pass as a `tl.constexpr`.
 
 Safety checks:
 
-- host and target pointer sizes must match (64-bit);
-- both must be little-endian;
 - bitfields are rejected;
 - only fixed-width ctypes scalars, pointers, arrays, and nested structs are
   accepted.
@@ -121,11 +119,12 @@ Safety checks:
 ## 6. Files
 
 - `python/triton/experimental/tle/language/custom_types.py` — implementation
-- `python/test/tle/unit/test_custom_types.py` — frontend, compile, and runtime tests
+- `python/test/tle/unit/test_custom_types.py` — frontend and runtime tests
 - `python/tutorials/tle/11-struct-types.py` — end-to-end tutorial
 - this document
 
-The workflows for the supported backends run the pytest module and the tutorial.
+The wired workflows (AMD, HCU, Iluvatar, MetaX, MThreads, NVIDIA, PPU, RPU,
+Sunrise, TileIR, and Tsingmicro) run the pytest module and the tutorial.
 
 ## 7. Limitations and future work
 
