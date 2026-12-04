@@ -788,6 +788,7 @@ def wrap_handle_tensordesc(launcher, signature, tensordesc_meta):
 
 
 class CudaLauncher(object):
+    profile_admission_version = 2  # FlagPrism can validate a launch before scratch allocation.
 
     def __init__(self, src, metadata):
         constants = src.constants if hasattr(src, "constants") else dict()
@@ -834,6 +835,10 @@ class CudaLauncher(object):
         # ``launch`` so each debugger prepare/launch cycle allocates exactly
         # once and appends hidden arguments after user arguments.
         def launch(hidden_args=()):
+            _flagprism.validate_profile_launch(
+                _allocation._profile_allocator, function=function, grid=(gridX, gridY, gridZ),
+                scratch_size=self.profile_scratch_size, alignment=self.profile_scratch_align,
+                num_ctas=self.num_ctas, stream=stream)
             global_scratch = allocate_scratch(self.global_scratch_size, self.global_scratch_align,
                                               _allocation._allocator)
             # begin flagtree tle

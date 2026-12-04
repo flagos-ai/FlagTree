@@ -17,6 +17,7 @@ try:
 except ImportError:
     enable_mctle = False
 from triton import knobs
+from flagtree import _flagprism
 
 from dataclasses import dataclass, field
 import functools
@@ -253,6 +254,8 @@ class MACAOptions:
 
 
 class MACABackend(BaseBackend):
+    optimized_llvm_transform_version = 1  # FlagPrism can instrument optimized LLVM on this backend.
+    instrumentation = None
 
     @staticmethod
     def supports_target(target: GPUTarget):
@@ -468,6 +471,8 @@ class MACABackend(BaseBackend):
     @staticmethod
     def make_llir(src, metadata, options, capability):
         mlir_opt_path = knobs.metax.mlir_opt_path
+        if getattr(MACABackend.instrumentation, "transform_optimized_llvm", None) is not None:
+            mlir_opt_path += " --mlir-print-debuginfo"
         opted_mlir = metax.mlir_opt(src, mlir_opt_path)
         mlir_translate_path = knobs.metax.mlir_translate_path
         llir = metax.translate_mlir_to_llir(opted_mlir, mlir_translate_path)
@@ -477,7 +482,7 @@ class MACABackend(BaseBackend):
             assert maca_path, "Not found MACA_PATH"
             llir = metax.link_extern_libs(llir, paths, maca_path)
         metadata["name"] = maca_get_kernel_name(llir)
-        return llir
+        return _flagprism.transform_optimized_llvm(MACABackend.instrumentation, llir, metadata)
 
     @staticmethod
     def make_mcfatbin(src, metadata, opt, capability):

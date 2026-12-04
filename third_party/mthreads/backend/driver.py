@@ -580,12 +580,15 @@ static muLaunchKernelEx_t getLaunchKernelExHandle() {{
 }}
 
 static MUdeviceptr _global_scratch_ptr = 0;
+// FlagPrism supplies a per-launch record buffer on the calling thread.
+static __thread MUdeviceptr _profile_scratch_ptr = 0;
 static void set_global_scratch(MUdeviceptr ptr) {{ _global_scratch_ptr = ptr; }}
 
 static void _launch(int gridX, int gridY, int gridZ, int num_warps, int num_ctas, int shared_memory, MUstream stream, MUfunction function{', ' + arg_decls if len(arg_decls) > 0 else ''}) {{
   MUdeviceptr global_scratch_ptr = _global_scratch_ptr;
   _global_scratch_ptr = 0;
-  MUdeviceptr profile_scratch_ptr = 0;
+  MUdeviceptr profile_scratch_ptr = _profile_scratch_ptr;
+  _profile_scratch_ptr = 0;
   void *params[] = {{ {', '.join([*(f"&arg{i}" for i in params), "&global_scratch_ptr", "&profile_scratch_ptr"]) } }};
   if (gridX*gridY*gridZ > 0) {{
     if (num_ctas == 1) {{
@@ -780,7 +783,15 @@ static PyObject* _set_global_scratch_py(PyObject* self, PyObject* args) {{
   Py_RETURN_NONE;
 }}
 
+static PyObject* _set_profile_scratch_py(PyObject* self, PyObject* args) {{
+  unsigned long long ptr = 0;
+  if (!PyArg_ParseTuple(args, "K", &ptr)) return NULL;
+  _profile_scratch_ptr = (MUdeviceptr)ptr;
+  Py_RETURN_NONE;
+}}
+
 static PyMethodDef ModuleMethods[] = {{
+  {{"set_profile_scratch", (PyCFunction)_set_profile_scratch_py, METH_VARARGS, "Set one-launch profile scratch pointer"}},
   {{"launch", launch, METH_VARARGS, "Entry point for all kernels with this signature"}},
   {{"set_global_scratch", (PyCFunction)_set_global_scratch_py, METH_VARARGS, "Set global scratch pointer"}},
   {{NULL, NULL, 0, NULL}}
@@ -807,6 +818,7 @@ PyMODINIT_FUNC PyInit___triton_launcher(void) {{
 
 
 class MusaLauncher(object):
+    flagprism_profile_scratch_abi = 1
 
     def __init__(self, src, metadata):
         ids = {"ids_of_const_exprs": src.fn.constexprs if hasattr(src, "fn") else tuple()}
@@ -872,6 +884,7 @@ class MusaLauncher(object):
         )
         self.launch = mod.launch
         self._set_global_scratch = mod.set_global_scratch
+        self._set_profile_scratch = mod.set_profile_scratch
         self.global_scratch_size = getattr(metadata, "global_scratch_size", 0)
         self.global_scratch_align = getattr(metadata, "global_scratch_align", 1)
 

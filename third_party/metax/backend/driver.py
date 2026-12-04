@@ -516,6 +516,10 @@ class MacaLauncher(object):
         #                                    _allocation._profile_allocator)
         # self.launch(gridX, gridY, gridZ, stream, function, global_scratch, profile_scratch, *args)
         def launch(hidden_args=()):
+            _flagprism.validate_profile_launch(
+                _allocation._profile_allocator, function=function, grid=(gridX, gridY, gridZ),
+                scratch_size=self.profile_scratch_size, alignment=self.profile_scratch_align,
+                num_ctas=self.num_ctas, stream=stream)
             global_scratch = allocate_scratch(self.global_scratch_size, self.global_scratch_align,
                                               _allocation._allocator)
             profile_scratch = allocate_scratch(self.profile_scratch_size, self.profile_scratch_align,

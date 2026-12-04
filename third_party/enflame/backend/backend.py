@@ -23,6 +23,7 @@ from pathlib import Path
 import hashlib
 import subprocess
 
+from flagtree import _flagprism
 from triton.backends.enflame import toolkit
 from triton.backends.enflame.toolkit import *
 from triton.backends.enflame.filecache import get_cache_manager
@@ -747,6 +748,11 @@ class GcuLauncher(object):
         cst_key = lambda i: src.fn.arg_names.index(i) if isinstance(i, str) else i
         constants = {cst_key(key): value for key, value in constants.items()}
         signature = {cst_key(key): value for key, value in src.signature.items()}
+        self.metadata = metadata
+        # FlagPrism appends a record-buffer pointer after the user arguments.
+        self.user_arg_count = len(src.fn.arg_names)
+        if getattr(metadata, "debug_launch_hidden_arg", False):
+            signature[self.user_arg_count] = "*i32"
         redundant_sip = getattr(metadata, 'redundant_sip', False)
         if isinstance(metadata, dict):
             ptr_int_args = set(metadata.get('ptr_int_args', ()))
@@ -784,7 +790,14 @@ class GcuLauncher(object):
             raise OutOfResources(grid_1, 255, "grid.y")
         if grid_2 > 255:
             raise OutOfResources(grid_2, 255, "grid.z")
-        self.launch(*args, **kwargs)
+        if getattr(self.metadata, "debug_enabled", False):
+            # Distributed launches prepend two runtime pointers to the user arguments.
+            user_args = args[-self.user_arg_count:] if self.user_arg_count else ()
+            with _flagprism.debugger_launch_context(
+                    "gcu", self.metadata, (grid_0, grid_1, grid_2), args[3], args[6], user_args) as hidden:
+                self.launch(*args, *hidden, **kwargs)
+        else:
+            self.launch(*args, **kwargs)
 
 
 class GCUDriver(object):

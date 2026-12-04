@@ -215,6 +215,17 @@ def gcu_compiler_opt(content, *args):
     return _run_command("gcu-compiler-opt", content, *passes)
 
 
+@functools.lru_cache(maxsize=1)
+def supports_scf_loop_unroll():
+    # FlagPrism needs ordinary and instrumented kernels to compile on older GCU300 SDKs.
+    cmd = [os.path.join(TOOLKIT_PATH, "gcu-compiler-opt"), "-scf-loop-unroll"]
+    try:
+        result = subprocess.run(cmd, input="module {}\n", capture_output=True, text=True, errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return "Unknown command line argument '-scf-loop-unroll'" not in result.stderr
+
+
 def compile(content, *args):
     return _run_command("gcu-compiler-compile", content, *args)
 

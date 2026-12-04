@@ -2,6 +2,7 @@ from triton.backends.compiler import BaseBackend, GPUTarget, Language, ReplaceLo
 from triton._C.libtriton import ir, passes, llvm, nvidia
 from triton._C.libtriton import tle
 from triton import knobs
+from flagtree import _flagprism
 from triton.runtime.errors import PTXASError
 from triton.runtime._distributed import DistributedRtContext
 
@@ -192,6 +193,7 @@ class CUDAOptions:
 
 
 class CUDABackend(BaseBackend):
+    optimized_llvm_transform_version = 1  # FlagPrism can instrument optimized LLVM on this backend.
     instrumentation = None
 
     @staticmethod
@@ -474,6 +476,9 @@ class CUDABackend(BaseBackend):
         if knobs.nvidia.concat_dot_operand and hasattr(passes.ttgpuir, "add_expand_concat_dot_operand"):
             passes.ttgpuir.add_expand_concat_dot_operand(pm)
 
+        if CUDABackend.instrumentation:
+            # FlagPrism places automatic scopes after TTGPU IR transformations.
+            CUDABackend.instrumentation.patch("ttgpuir_complete", pm, mod.context)
         pm.run(mod, 'make_ttgir')
         # flagtree pipeline enhance: whether a loop keeps its wgmma accumulator
         # in flight across the iterations (see _make_cubin_with_carry_guard).
@@ -540,6 +545,9 @@ class CUDABackend(BaseBackend):
         passes.gluon.add_canonicalizer(pm)
         passes.ttgpuir.add_combine_tensor_select_and_if(pm)
 
+        if CUDABackend.instrumentation:
+            # FlagPrism places automatic scopes after TTGPU IR transformations.
+            CUDABackend.instrumentation.patch("ttgpuir_complete", pm, mod.context)
         pm.run(mod, 'gluon_to_ttgir')
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
@@ -649,7 +657,7 @@ class CUDABackend(BaseBackend):
         metadata["global_scratch_align"] = src.get_int_attr("ttg.global_scratch_memory_alignment")
         metadata["profile_scratch_size"] = src.get_int_attr("ttg.profile_scratch_memory_size") or 0
         metadata["profile_scratch_align"] = src.get_int_attr("ttg.profile_scratch_memory_alignment") or 1
-        ret = str(llvm_mod)
+        ret = _flagprism.transform_optimized_llvm(CUDABackend.instrumentation, str(llvm_mod), metadata)
         del llvm_mod
         del context
         return ret
