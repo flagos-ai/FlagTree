@@ -46,7 +46,7 @@ def _encoding(layout):
     return (f"#ttg.blocked<{{sizePerThread = {layout.size_per_thread}, "
             f"threadsPerWarp = {layout.threads_per_warp}, "
             f"warpsPerCTA = {layout.warps_per_cta}, order = {layout.order}, "
-            "isSme = false, smeMask = false, smeWarpsPerCTA = []}>")
+            "smeMask = false, smeWarpsPerCTA = [], loadType = 0}>")
 
 
 @pytest.fixture(scope="module")

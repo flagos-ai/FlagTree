@@ -5,7 +5,7 @@ include "mlir/Pass/PassBase.td"
 
 def ConvertTritonILUVATARGPUToLLVM : Pass<"convert-triton-iluvatargpu-to-llvm", "mlir::ModuleOp"> {
     let summary = "Convert TritonGPU to LLVM";
-    let constructor = "mlir::triton::createConvertTritonILUVATARGPUToLLVMPass(\"\", /*ftz=*/true)";
+    let constructor = "mlir::triton::createConvertTritonILUVATARGPUToLLVMPass(\"\", /*ftz=*/true, /*enableFPFusion=*/true)";
 
     let dependentDialects = ["mlir::arith::ArithDialect",
                              "mlir::math::MathDialect",
@@ -20,6 +20,8 @@ def ConvertTritonILUVATARGPUToLLVM : Pass<"convert-triton-iluvatargpu-to-llvm", 
                "target device architecture, e.g., ivcore11">,
         Option<"ftz", "ftz", "bool", /*default*/"true",
                "flush denorms for math functions">,
+        Option<"enableFPFusion", "enable-fp-fusion", "bool", /*default*/"true",
+               "allow floating-point operation fusion">,
     ];
 }
 

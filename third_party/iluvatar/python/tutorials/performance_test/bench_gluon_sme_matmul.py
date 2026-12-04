@@ -55,9 +55,9 @@ def gluon_sme_matmul_kernel(
     BLOCK_K: gl.constexpr,
 ):
     # Layouts mirror cache111 TTGIR encodings.
-    a_sme: gl.constexpr = gil.IluvatarBlockedLayout([1, 8], [16, 4], [16, 1], [1, 0], is_sme=True,
+    a_sme: gl.constexpr = gil.IluvatarBlockedLayout([1, 8], [16, 4], [16, 1], [1, 0], load_type=1,
                                                     sme_warps_per_cta=[16, 1])
-    b_sme: gl.constexpr = gil.IluvatarBlockedLayout([1, 8], [16, 4], [2, 8], [1, 0], is_sme=True,
+    b_sme: gl.constexpr = gil.IluvatarBlockedLayout([1, 8], [16, 4], [2, 8], [1, 0], load_type=1,
                                                     sme_warps_per_cta=[2, 8])
     shared: gl.constexpr = gil.IluvatarSwizzledSharedLayout(vec=32, per_phase=1, max_phase=1, order=[1, 0],
                                                             use_tcu=True)

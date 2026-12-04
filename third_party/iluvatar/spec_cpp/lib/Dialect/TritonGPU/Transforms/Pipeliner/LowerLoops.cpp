@@ -19,6 +19,11 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 
+#ifdef __ILUVATAR__
+#include "Dialect/TritonILUVATARGPU/Utility/PipelinerUtility.h"
+using mlir::triton::gpu::iluvatar::isCorexSmeLoad;
+#endif
+
 #define DEBUG_TYPE "triton-loop-pipeline"
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
 #define LDBG(X) LLVM_DEBUG(DBGS() << X << "\n")
@@ -187,7 +192,8 @@ void createAsyncCopy(scf::ForOp forOp, tt::LoadOp loadOp, Value alloc,
       ttg::AsyncCommitGroupOp::create(builder, copy->getResult(0));
 
   // Create wait and local load
-  builder.setStageCluster(schedule[firstUse]);
+  auto [useStage, useCluster] = schedule[firstUse];
+  builder.setStageCluster({useStage, useCluster});
   auto wait = ttg::AsyncWaitOp::create(builder, commit->getResult(0), 0);
   auto viewLoad = createSingleBufferView(builder, alloc, extractIdx);
 
@@ -449,19 +455,6 @@ bool loadRequiresAdditionalBuffer(Operation *loadOp) {
   return false;
 }
 
-#ifdef __ILUVATAR__
-bool isIluvatarSmeLoad(Operation *op) {
-  auto loadOp = dyn_cast<tt::LoadOp>(op);
-  if (!loadOp)
-    return false;
-  auto type = dyn_cast<RankedTensorType>(loadOp.getType());
-  if (!type)
-    return false;
-  auto encoding = dyn_cast<ttg::BlockedEncodingAttr>(type.getEncoding());
-  return encoding && encoding.getIsSme();
-}
-#endif
-
 scf::ForOp lowerLoads(scf::ForOp forOp, CoarseSchedule &schedule,
                       triton::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
   llvm::MapVector<Operation *, AsyncLoad> asyncLoads;
@@ -509,14 +502,14 @@ scf::ForOp lowerLoads(scf::ForOp forOp, CoarseSchedule &schedule,
           contiguity = vec;
         }
 #ifdef __ILUVATAR__
-        if (isIluvatarSmeLoad(&op))
+        if (isCorexSmeLoad(&op))
           canUseAsyncCp = cast<tt::LoadOp>(op).getInputStride() != nullptr;
 #endif
       }
       if (canUseAsyncCp || isTMALoad(&op)) {
         if (loadRequiresAdditionalBuffer(&op)
 #ifdef __ILUVATAR__
-            || isIluvatarSmeLoad(&op)
+            || isCorexSmeLoad(&op)
 #endif
         ) {
           // Allocate additional buffer required by the wgmma pipelining.

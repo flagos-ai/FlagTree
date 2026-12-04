@@ -54,14 +54,6 @@ LinearLayout toLinearLayout(TensorOrMemDesc type);
 // with the allocShape as the shape, otherwise the layout will be incorrect!
 LinearLayout toLinearLayout(ArrayRef<int64_t> shape, Attribute layout);
 
-#ifdef __ILUVATAR__
-// Returns the GF(2)-linear part of the int8 rowxfb8 physical shared layout.
-// This is intentionally separate from toLinearLayout(): rowxfb8 also needs a
-// small non-linear offset correction at the physical local-load boundary.
-LinearLayout iluvatarRowXfb8ToLinearLayout(ArrayRef<int64_t> shape,
-                                           SwizzledSharedEncodingAttr shared);
-#endif
-
 // Convert the shared encoding of a tensor with `nvmma_shared` layout to a
 // LinearLayout that maps from a linear shared memory offset to tensor index.
 //
@@ -142,12 +134,21 @@ LinearLayout nvidiaMmaTile(MLIRContext *ctx, ArrayRef<unsigned> tileShape,
                            ArrayRef<unsigned> repOrder);
 
 #ifdef __ILUVATAR__
+// Whether this tensor and store direction support the col-major store layout.
+bool canUseIluvatarColMajorStoreLayout(RankedTensorType valType,
+                                       unsigned contigDim);
+
 // Create a LinearLayout from an Iluvatar MMA layout where each thread holds 2
-// consecutive columns (N), enabling 32-bit (2xfp16/bf16) global stores in the
-// epilogue. The conversion from the mma layout differs by a single
-// register<->lane bit swap, so it is lowered as a pure intra-warp shuffle (no
-// shared memory), mirroring the CUDA lib's mma->mma1 store path.
-std::optional<LinearLayout> chooseIluvatarStoreLayout(RankedTensorType valType);
+// consecutive elements along `contigDim`, enabling 32-bit (2xfp16/bf16) global
+// stores in the epilogue. The row-major 2-TCU tile uses a warp shuffle;
+// col-major epilogues use the generic shared-memory conversion.
+//
+// `contigDim` is the tensor dim that is contiguous in memory, which is what the
+// pair has to sit on for the store to vectorize. It is dim 1 for an ordinary
+// row-major epilogue and dim 0 for a transposed one (accumulator held as
+// [head_dim, m], written to a row-major [m, head_dim] tensor).
+std::optional<LinearLayout> chooseIluvatarStoreLayout(RankedTensorType valType,
+                                                      unsigned contigDim);
 #endif
 
 // Create the core layout (atom in the PTX manual) a given nvmma shared encoding
