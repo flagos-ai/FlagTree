@@ -1500,6 +1500,11 @@ class MUSABackend(BaseBackend):
 
         pm.run(mod, "make_llir")
 
+        has_grid_barrier = bool(mod.get_operation().get_bool_attr("tle.has_grid_barrier"))
+        metadata["has_grid_barrier"] = has_grid_barrier
+        metadata["launch_cooperative_grid"] = options.launch_cooperative_grid or has_grid_barrier
+        metadata["grid_axis_size"] = mod.get_int_attr("tle.grid_axis_size") or 0
+
         # Temporary MUSA FlagCX escape: leftover AS0→AS1 unrealized casts from
         # remote peer pointers must become llvm.addrspacecast before translation.
         mod = _rewrite_unrealized_ptr_addrspacecasts(mod)
