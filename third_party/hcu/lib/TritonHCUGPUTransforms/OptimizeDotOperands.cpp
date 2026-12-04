@@ -31,6 +31,103 @@ namespace mlir::triton::hcugpu {
 
 namespace {
 
+// Keep a prefetched operand in its consumers' register distribution across
+// loop iterations. Converting it inside a warp partition otherwise introduces
+// implicit cross-wave LDS staging. This changes SSA types and conversions,
+// never the position or number of memory operations or rendezvous.
+class RetargetLoopCarriedDotOperand
+    : public OpRewritePattern<ttg::ConvertLayoutOp> {
+public:
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ttg::ConvertLayoutOp convert,
+                                PatternRewriter &rewriter) const override {
+    auto layout =
+        dyn_cast<ttg::DotOperandEncodingAttr>(convert.getType().getEncoding());
+    auto arg = dyn_cast<BlockArgument>(convert.getSrc());
+    auto loop = arg ? dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp())
+                    : scf::ForOp();
+    if (!layout || !isa<ttg::AMDMfmaEncodingAttr>(layout.getParent()) ||
+        !loop || arg.getArgNumber() == 0 ||
+        !loop->getParentOfType<ttg::WarpSpecializeOp>())
+      return failure();
+    unsigned index = arg.getArgNumber() - 1;
+    auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
+    SmallVector<ttg::ConvertLayoutOp> users;
+    for (OpOperand &use : arg.getUses()) {
+      if (use.getOwner() == yield && use.getOperandNumber() == index)
+        continue;
+      auto other = dyn_cast<ttg::ConvertLayoutOp>(use.getOwner());
+      if (!other || other.getType() != convert.getType())
+        return failure();
+      users.push_back(other);
+    }
+    auto oldType = arg.getType();
+    auto newType = convert.getType();
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(loop);
+    Value initial = rewriter.create<ttg::ConvertLayoutOp>(
+        loop.getLoc(), newType, loop.getInitArgs()[index]);
+    Value next = yield.getOperand(index);
+    if (next != arg) {
+      rewriter.setInsertionPoint(yield);
+      next =
+          rewriter.create<ttg::ConvertLayoutOp>(yield.getLoc(), newType, next);
+    }
+    rewriter.modifyOpInPlace(loop, [&] {
+      loop.getInitArgsMutable()[index].assign(initial);
+      arg.setType(newType);
+      loop.getResult(index).setType(newType);
+      yield.setOperand(index, next);
+    });
+    Value result = loop.getResult(index);
+    if (!result.use_empty()) {
+      rewriter.setInsertionPointAfter(loop);
+      auto restore =
+          rewriter.create<ttg::ConvertLayoutOp>(loop.getLoc(), oldType, result);
+      result.replaceAllUsesExcept(restore.getResult(), restore);
+    }
+    for (ttg::ConvertLayoutOp user : users)
+      rewriter.replaceOp(user, arg);
+    return success();
+  }
+};
+
+// Re-encode an effectful identity once, at its original position. Unlike
+// rematerialization this never duplicates the fence or moves its scheduling
+// effects past another operation. All users must request the same layout.
+class RetargetAccumulatorFence : public OpRewritePattern<ttg::ConvertLayoutOp> {
+public:
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ttg::ConvertLayoutOp convert,
+                                PatternRewriter &rewriter) const override {
+    auto fence = convert.getSrc().getDefiningOp<AccumulatorFenceOp>();
+    if (!fence)
+      return failure();
+    SmallVector<ttg::ConvertLayoutOp> users;
+    for (Operation *user : fence.getResult().getUsers()) {
+      auto other = dyn_cast<ttg::ConvertLayoutOp>(user);
+      if (!other || other.getType() != convert.getType())
+        return failure();
+      users.push_back(other);
+    }
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(fence);
+    Value input = fence.getAcc();
+    if (input.getType() != convert.getType())
+      input = rewriter.create<ttg::ConvertLayoutOp>(fence.getLoc(),
+                                                    convert.getType(), input);
+    OperationState state(fence.getLoc(), fence->getName(), {input},
+                         {convert.getType()}, fence->getAttrs());
+    Operation *retargeted = rewriter.create(state);
+    for (ttg::ConvertLayoutOp user : users)
+      rewriter.replaceOp(user, retargeted->getResult(0));
+    rewriter.eraseOp(fence);
+    return success();
+  }
+};
+
 // gfx936 cannot rendezvous a multi-wave worker independently of the CTA.
 // Prefer global loads in the actual MMAC operand layout over implicit
 // cross-wave LDS staging. Keep the load at its original memory position and
@@ -322,13 +419,30 @@ public:
     MLIRContext *context = &getContext();
     ModuleOp m = getOperation();
 
+    // gfx936 has no independently usable multi-wave worker rendezvous in
+    // this toolchain. A register epilogue is consequently also a legalization
+    // for ordinary TL workers, not just the optional whole-kernel tuning.
+    // Reuse the existing transformation rather than introducing a second
+    // store/layout implementation here.
+    if (archGenerationName.getValue() == "gfx936") {
+      bool hasPartitions = false;
+      m.walk([&](ttg::WarpSpecializeOp) { hasPartitions = true; });
+      if (hasPartitions) {
+        OpPassManager epilogue;
+        epilogue.addPass(mlir::createTritonHCUGPUOptimizeEpilogue());
+        if (failed(runPipeline(epilogue, m)))
+          return signalPassFailure();
+      }
+    }
     mlir::RewritePatternSet patterns(context);
     m.walk([&](ttg::LocalAllocOp alloc) {
       if (alloc->hasAttr("hcu.auto_shared_layout"))
         AutoSharedLayout(alloc).run();
     });
+    patterns.add<RetargetAccumulatorFence>(context);
     if (archGenerationName.getValue() == "gfx936")
-      patterns.add<LoadDotOperandRegisters, RegisterLoadViews>(context);
+      patterns.add<LoadDotOperandRegisters, RegisterLoadViews,
+                   RetargetLoopCarriedDotOperand>(context);
     auto isaFamily = triton::HCU::deduceISAFamily(archGenerationName);
     patterns
         .add<AllocSharedMemForUpcastedScales<tt::hcugpu::ScaledUpcastFp8Op>,

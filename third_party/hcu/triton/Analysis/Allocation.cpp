@@ -1,3 +1,4 @@
+#include "TritonHCUGPUTransforms/ExplicitWarpSpecialize.h"
 /*
  * Copyright 2018-2020 Philippe Tillet
  * Copyright 2020-2022 OpenAI
@@ -199,6 +200,15 @@ private:
       allocation->addBuffer<T>(op, bytes);
   }
 
+  static bool hasNoGenericWSScratch(gpu::WarpSpecializeOp ws) {
+    auto mod = ws->getParentOfType<ModuleOp>();
+    auto target = mod->getAttrOfType<StringAttr>("ttg.target");
+    if (!target || target.getValue() != "hip:gfx936")
+      return false;
+    auto domain = HCU::terminalWarpDomain(ws, 16);
+    return domain && HCU::hasUniformTritonWarpCaptures(ws, domain->function);
+  }
+
   /// Initializes temporary shared memory for a given operation.
   void getScratchValueSize(Operation *op) {
     constexpr size_t scratchAlignment = 128;
@@ -212,6 +222,10 @@ private:
       return;
     }
     if (auto ws = dyn_cast<gpu::WarpSpecializeOp>(op)) {
+      // This verified lowering rematerializes all captures and never exchanges
+      // them through LDS. Its existing late guard rejects incomplete elision.
+      if (hasNoGenericWSScratch(ws))
+        return;
       // `ttg.warp_specialize` needs memory to pass its explicit captures. Pack
       // the captures like a struct.
       auto [captureSize, captureAlign] = ws.getCaptureSizeAlign();
@@ -224,7 +238,10 @@ private:
       // Warp specialization communicates states over shared memory to each
       // warp. Add space for an i8 for each warpgroup warp.
       func.walk([&](gpu::WarpSpecializeOp op) {
-        numWarpIndices = std::max(numWarpIndices, op.getTotalPartitionWarps());
+        // The direct CTA branch/JOIN protocol has no generic worker-state loop.
+        if (!hasNoGenericWSScratch(op))
+          numWarpIndices =
+              std::max(numWarpIndices, op.getTotalPartitionWarps());
       });
       maybeAddScratchBuffer<BufferT::BufferKind::Scratch>(op, numWarpIndices);
       return;

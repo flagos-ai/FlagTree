@@ -18,6 +18,7 @@ TLE_SUPPORTED_PRIMITIVES = [
     "gpu.to_tensor",
     "gpu.store_tensor",
     "gpu.local_ptr",
+    "gpu.warp_specialize",
     "gpu.set_layout",
 
     ## TLE distributed

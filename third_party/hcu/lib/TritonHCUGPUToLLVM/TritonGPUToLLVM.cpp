@@ -78,6 +78,7 @@ public:
     addLegalOp<triton::gpu::WarpYieldOp>();
     addLegalOp<triton::gpu::WarpSpecializePartitionsOp>();
     addLegalOp<triton::gpu::WarpReturnOp>();
+    addLegalOp<triton::gpu::LocalBarrierOp>();
   }
 };
 
@@ -107,6 +108,10 @@ public:
     addLegalOp<triton::gpu::WarpYieldOp>();
     addLegalOp<triton::gpu::WarpSpecializePartitionsOp>();
     addLegalOp<triton::gpu::WarpReturnOp>();
+    addDynamicallyLegalOp<triton::gpu::LocalBarrierOp>(
+        [](triton::gpu::LocalBarrierOp op) {
+          return bool(op->getAttrOfType<UnitAttr>("hcu.cta_scope"));
+        });
   }
 };
 

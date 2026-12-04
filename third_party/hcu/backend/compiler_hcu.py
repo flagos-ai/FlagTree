@@ -732,6 +732,10 @@ class HIPBackend(BaseBackend):
         # Gluon skips make_ttgir; apply this existing opt-in for both frontends.
         if options.wave_private_sync:
             mod.set_attr("ttg.hcu.wave_private_sync", ir.builder(mod.context).get_int32_attr(1))
+        manual_ws = (options.arch == "gfx936" and not options.wasp_enabled and not options.wdra_enabled
+                     and (hcu.has_warp_specialize(mod) or hcu.has_cta_barrier(mod)))
+        explicit_ws = manual_ws
+        base_warps = mod.get_int_attr("ttg.num-warps") if explicit_ws else 0
         if options.loop_unroll_stage == "post-pipeline":
             late_pm = ir.pass_manager(mod.context)
             late_pm.enable_debug()
@@ -752,6 +756,9 @@ class HIPBackend(BaseBackend):
         # LDS size is determined by provided arch name.
         custom_lds_size = 0
         hcu.passes.ttgpuir.add_optimize_lds_usage(pm, options.arch, custom_lds_size)
+        if explicit_ws:
+            # Fresh SCF trace and producer start IDs precede type/thread lowering.
+            hcu.passes.ttgpuir.add_warp_specialize_to_llvm(pm, options.arch, 4, base_warps, False, 0, 0, 0)
         passes.convert.add_scf_to_cf(pm)
         if options.arch == "gfx936" and (options.loop_unroll_stage == "post-pipeline" or options.wave_private_sync):
             # Normalize constant ring-buffer paths before allocation and the
@@ -795,6 +802,12 @@ class HIPBackend(BaseBackend):
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
 
+        if explicit_ws:
+            # Consume the same-process pre-CF proof and flatten verified regions.
+            hcu.passes.ttgpuir.add_warp_specialize_to_llvm(pm, options.arch, 4, base_warps, False, 0, 0, 0)
+            passes.convert.add_arith_to_llvmir(pm)
+            passes.common.add_canonicalizer(pm)
+            passes.common.add_cse(pm)
         if options.wasp_enabled:
             hcu.passes.ttgpuir.add_warp_specialize_to_llvm(pm, options.arch, options.wasp_num_load_warps,
                                                            options.wasp_num_mma_warps, options.wdra_enabled,
@@ -863,6 +876,11 @@ class HIPBackend(BaseBackend):
         # WarpSpecialize Passes would set this attribute
         total_num_warps = src.get_int_attr("ttg.total-num-warps")
         total_num_warps = total_num_warps if total_num_warps is not None else options.num_warps
+        if manual_ws:
+            if not base_warps <= total_num_warps <= 16:
+                raise RuntimeError("explicit warp-specialize launch exceeds the actual CTA domain")
+            metadata["num_warps"] = total_num_warps
+            metadata["hcu_manual_warp_specialize"] = True
 
         # Set kernel attributes first given this may affect later optimizations.
         fns = [fn for fn in llvm_mod.get_functions() if not fn.is_declaration() and fn.name == kernel_name]
@@ -872,8 +890,9 @@ class HIPBackend(BaseBackend):
             fns[0].add_fn_attr("hcu-wdra-waves-per-tg", str(total_num_warps))
         # The public kernel should be kernel 0.
         fns[0].set_calling_conv(hcu.CALLING_CONV_AMDGPU_KERNEL)
-        fns[0].add_fn_attr("amdgpu-flat-work-group-size", f"1,{options.num_warps*options.warp_size}")
-        if "memory-bound-attention" in options.schedule_hint.split(','):
+        launch_warps = total_num_warps if explicit_ws else options.num_warps
+        fns[0].add_fn_attr("amdgpu-flat-work-group-size", f"1,{launch_warps*options.warp_size}")
+        if "memory-bound-attention" in _schedule_hints(options.schedule_hint):
             fns[0].add_fn_attr("amdgpu-sched-strategy", "iterative-ilp")
         fns[0].add_fn_attr("uniform-work-group-size", "true")
         # LLVM HCUGPU backend supports the attribute "hcugpu-waves-per-eu"="<min>[, <max>]".
@@ -983,9 +1002,9 @@ class HIPBackend(BaseBackend):
                 hcu.preserve_lds_barrier_order(llvm_mod, options.arch)
         if options.loop_unroll_stage == "post-pipeline":
             hcu.annotate_lds_object_scopes(llvm_mod, options.arch, options.warp_size)
+        hcu.lower_tagged_local_barriers(llvm_mod, options.arch)
         if options.lds_dma_alias_workaround:
             hcu.preserve_lds_dma_alias_scopes(llvm_mod, options.arch)
-        hcu.lower_tagged_local_barriers(llvm_mod, options.arch)
         return str(llvm_mod)
 
     ## TODO: [HCU] integrate with rocshmem
