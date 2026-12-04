@@ -1,3 +1,5 @@
+# Hook revisions are pinned so the cached pre-commit environments stay
+# reproducible; bump a revision deliberately when its hook changes.
 default_stages: [pre-commit, pre-push, manual]
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks

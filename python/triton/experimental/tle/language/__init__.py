@@ -198,4 +198,29 @@ from .gpu import range
 if TYPE_CHECKING:
     from triton.experimental.tle.language.gpu.semantic import TLESemantic as TLESemantic
 
+# Custom C-interoperable struct/array types.
+from .custom_types import (
+    StructView,
+    array_pointer,
+    from_device,
+    parse_signature,
+    struct_pointer,
+    struct_ptr,
+    struct_signature,
+    struct_type,
+    to_device,
+)
+
+__all__.extend([
+    "StructView",
+    "array_pointer",
+    "from_device",
+    "parse_signature",
+    "struct_pointer",
+    "struct_ptr",
+    "struct_signature",
+    "struct_type",
+    "to_device",
+])
+
 __all__.append("range")
