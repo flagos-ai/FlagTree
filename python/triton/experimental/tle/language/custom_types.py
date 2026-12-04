@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import ast
 import ctypes
+import inspect
 from typing import Any, List, Optional, Tuple
 
 import triton.language as tl
@@ -396,8 +397,26 @@ def _index_tensor(semantic, index):
 
 
 def _load(semantic, ptr):
-    return semantic.load(ptr, None, None, (), padding_option="", cache_modifier="", eviction_policy="",
-                         is_volatile=False, flagtree_hints="")
+    # Backends carry slightly different TritonSemantic.load signatures: core
+    # has flagtree_hints, Iluvatar has stride, MetaX has smem_hints, and some
+    # spec copies are the plain upstream signature.  Pass only what this
+    # semantic accepts.
+    try:
+        params = inspect.signature(semantic.load).parameters
+    except (TypeError, ValueError):
+        params = {}
+    kwargs = {
+        "boundary_check": (),
+        "padding_option": "",
+        "cache_modifier": "",
+        "eviction_policy": "",
+        "is_volatile": False,
+    }
+    if "stride" in params:
+        kwargs["stride"] = None
+    if "flagtree_hints" in params:
+        kwargs["flagtree_hints"] = ""
+    return semantic.load(ptr, None, None, **kwargs)
 
 
 def _store(semantic, ptr, value):
