@@ -40,6 +40,7 @@
 #ifdef __FLAGTREE_COMMON_IR__
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "triton/Dialect/TritonGPU/IR/AsyncGroup.h"
 #include "triton/Tools/LayoutUtils.h"
 #include <algorithm>
 #endif
@@ -1905,18 +1906,6 @@ PLUGIN_EXPORT void init_triton_ir(py::module &&m) {
               Value index) -> Value {
              return self.create<ttg::MemDescIndexOp>(resultType, source, index);
            })
-      .def("create_metax_async_copy_global_to_local",
-           [](TritonOpBuilder &self, Value src, Value dst, Value mask,
-              Value other) {
-             self.create<ttg::AsyncCopyGlobalToLocalOp>(
-                 src, dst, mask, other, tt::CacheModifier::NONE,
-                 tt::EvictionPolicy::NORMAL, /*isVolatile=*/false,
-                 /*intrinsic=*/true);
-           })
-      .def("create_gvm_arrive",
-           [](TritonOpBuilder &self, int num) {
-             self.create<ttg::GVMArriveOp>(num);
-           })
       .def("create_maca_barrier",
            [](TritonOpBuilder &self) { self.create<ttg::BarrierOp>(); })
       .def("create_maca_barrier_shared",
@@ -1957,7 +1946,18 @@ PLUGIN_EXPORT void init_triton_ir(py::module &&m) {
                                                   paddingOption);
            })
 #ifdef __FLAGTREE_COMMON_IR__
-      // Layout and tensor-tile builders used by the MetaX CommonIR pipeline.
+      .def("create_async_commit_group",
+           [](TritonOpBuilder &self) {
+             auto op = self.create<ttg::AsyncCommitGroupOp>(ValueRange{});
+             op->setAttr(triton::metax::kExplicitAsyncGroup,
+                         self.getBuilder().getUnitAttr());
+           })
+      .def("create_async_wait_group",
+           [](TritonOpBuilder &self, int maxPending) {
+             auto op = self.create<ttg::AsyncWaitOp>(ValueRange{}, maxPending);
+             op->setAttr(triton::metax::kExplicitAsyncGroup,
+                         self.getBuilder().getUnitAttr());
+           })
       .def("get_blocked_encoding",
            [](TritonOpBuilder &self, const std::vector<unsigned> &sizePerThread,
               const std::vector<unsigned> &threadsPerWarp,

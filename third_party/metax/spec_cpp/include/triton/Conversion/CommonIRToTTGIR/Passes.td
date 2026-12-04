@@ -50,4 +50,13 @@ def CommonIROptimizeTensorTileLayouts
                            "mlir::triton::gpu::TritonGPUDialect"];
 }
 
+def CommonIRLowerAsyncGroups
+    : Pass<"commonir-lower-async-groups", "mlir::ModuleOp"> {
+  let summary = "lower explicit TLE copy groups to MetaX GVM waits";
+  let description = [{
+    Count guaranteed requests in the newest committed groups using the final
+    copy layouts. Wait for all requests when no overlap can be proven.
+  }];
+}
+
 #endif

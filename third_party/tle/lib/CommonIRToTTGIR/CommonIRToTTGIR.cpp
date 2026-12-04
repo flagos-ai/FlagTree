@@ -11,6 +11,9 @@
 #include "mlir/Transforms/InliningUtils.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#ifdef USE_MACA
+#include "triton/Dialect/TritonGPU/IR/AsyncGroup.h"
+#endif
 
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "llvm/ADT/DenseMap.h"
@@ -607,6 +610,42 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
     }
 
     if (auto op = dyn_cast<tile::CopyOp>(operation)) {
+#ifdef USE_MACA
+      if (op->hasAttr("tle.async") &&
+          isa<tile::BufType>(op.getDst().getType())) {
+        if (op.getOther()) {
+          op.emitError("MetaX async copy supports implicit zero fill only");
+          failedConversion = true;
+          return;
+        }
+        auto dst = lookupBuffer(op, op.getDst(), mapped);
+        if (failed(dst) ||
+            failed(checkCopy(op, op.getSrc(),
+                             cast<ttg::MemDescType>((*dst).getType())))) {
+          failedConversion = true;
+          return;
+        }
+        builder.setInsertionPoint(op);
+        auto loc = op.getLoc();
+        auto type =
+            cast<RankedTensorType>(getPointeeValueType(op.getSrc().getType()));
+        auto mask = op.getMask();
+        if (!mask) {
+          auto maskType = type.clone(builder.getI1Type());
+          mask = builder.create<arith::ConstantOp>(
+              loc, DenseElementsAttr::get(maskType, builder.getBoolAttr(true)));
+        }
+        auto zero =
+            builder.create<arith::ConstantOp>(loc, builder.getZeroAttr(type));
+        auto copy = builder.create<ttg::AsyncCopyGlobalToLocalOp>(
+            loc, op.getSrc(), *dst, mask, zero, triton::CacheModifier::NONE,
+            triton::EvictionPolicy::NORMAL, /*isVolatile=*/false,
+            /*intrinsic=*/true);
+        copy->setAttr(metax::kExplicitAsyncGroup, builder.getUnitAttr());
+        eraseOps.push_back(op);
+        return;
+      }
+#endif
       if (op->getNumOperands() != 2) {
         op.emitError("masked tile.copy is not supported by this lowering");
         failedConversion = true;

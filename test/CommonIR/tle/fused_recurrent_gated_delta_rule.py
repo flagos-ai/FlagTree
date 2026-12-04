@@ -90,9 +90,8 @@ def _recurrent_gdn_kernel(
             [BV, BK], dtype=State.dtype.element_ty, layout=None,
             scope=tle.gpu.smem, nv_mma_shared_layout=False,
         )
-        tle.gpu.metax.async_copy_global_to_local(
-            State + slot * SS[0] + state_offsets, state_tile,
-        )
+        tle.gpu.copy(State + slot * SS[0] + state_offsets, state_tile, (BV, BK), is_async=True)
+        tle.gpu.async_commit_group()
     elif INITIAL:
         acc = tl.load(
             State + slot * SS[0] + state_offsets, mask=mask & valid, other=0
@@ -113,7 +112,7 @@ def _recurrent_gdn_kernel(
         q *= scale
         if INITIAL and K == BK and V % BV == 0 and not INDEXED:
             if t == start:
-                tle.gpu.metax.gvm_arrive(0)
+                tle.gpu.async_wait_group(0)
                 acc = tl.load(tle.gpu.local_ptr(state_tile)).to(tl.float32)
         if HAS_G:
             g = tl.load(G + batch * GS[0] + t * GS[1] + hv * GS[2]).to(tl.float32)

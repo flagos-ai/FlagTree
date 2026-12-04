@@ -8,12 +8,12 @@ TLE_SUPPORTED_PRIMITIVES = [
     ## TLE-Struct GPU
     "gpu.alloc",
     "gpu.copy",
-    "gpu.metax.async_copy_global_to_local",
-    "gpu.metax.gvm_arrive",
     "gpu.metax.barrier",
     "gpu.metax.barrier_shared",
     "gpu.metax.sched_bound",
     "gpu.metax.iglp",
+    "gpu.buffered_tensor.load",
+    "gpu.buffered_tensor.store",
     "gpu.buffered_tensor.slot",
     "gpu.local_ptr",
     "gpu.to_tensor",
@@ -21,4 +21,5 @@ TLE_SUPPORTED_PRIMITIVES = [
 ]
 
 if COMMON_IR_ENABLED:
-    TLE_SUPPORTED_PRIMITIVES.extend(["gpu.set_layout", "gpu.buffered_tensor.subslice"])
+    TLE_SUPPORTED_PRIMITIVES.extend(
+        ["gpu.set_layout", "gpu.buffered_tensor.subslice", "gpu.async_commit_group", "gpu.async_wait_group"])

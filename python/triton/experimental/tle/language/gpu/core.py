@@ -1580,9 +1580,12 @@ def copy(
     if cache_policy is not None and (is_normcopy or direction != CopyDirection.GM_TO_LOCAL):
         raise ValueError("copy cache_policy is only supported for descriptor-to-shared copies")
     if is_async:
+        backend = getattr(getattr(_semantic.builder, "options", None), "backend_name", None)
+        if backend == "maca" and not tle_semantic.COMMON_IR_ENABLED:
+            raise ValueError("MetaX copy(is_async=True) requires CommonIR")
         if mthreads_enabled:
-            raise ValueError("copy(is_async=True) is currently supported only by the NVIDIA "
-                             "and Iluvatar TLE backends")
+            raise ValueError("copy(is_async=True) is currently supported only by the NVIDIA, Iluvatar, "
+                             "and MetaX (with CommonIR enabled) TLE backends")
         if not is_normcopy or direction != CopyDirection.GM_TO_LOCAL:
             raise ValueError(
                 "copy(is_async=True) supports only a tl.tensor of global pointers copied to a shared-memory "
@@ -1643,9 +1646,12 @@ def copy(
 
     if tle_semantic.COMMON_IR_ENABLED:
         if is_async:
-            # Only backends with an async global-to-shared lowering support
-            # is_async through CommonIR tile.copy (CUDA cp.async, Iluvatar SME G2S).
-            backend = getattr(getattr(_semantic.builder, "options", None), "backend_name", None)
+            if backend == "maca":
+                if other is not None or eviction_policy:
+                    raise ValueError("MetaX async copy supports zero fill and the default eviction policy only")
+                _semantic.builder.create_tile_copy(src.handle, dst.handle, False, is_async,
+                                                   mask=mask.handle if mask is not None else None)
+                return
             if backend not in ("cuda", "corex"):
                 raise ValueError("GPU CommonIR copy does not support explicit async transport")
         options = getattr(_semantic.builder, "options", None)

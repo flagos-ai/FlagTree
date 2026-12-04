@@ -17,27 +17,22 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""Explicit MetaX synchronization primitives."""
+"""Explicit MetaX synchronization primitives.
+
+After async_wait_group, use barrier() before another warp reads the copied data.
+Before reusing a buffer, use barrier_shared() if another warp may still be reading it.
+"""
 
 import triton.language.core as tl
 
 
 @tl.builtin
-def gvm_arrive(num, _semantic=None):
-    """Emit a GVM wait with a compile-time outstanding-request threshold."""
-    num = tl._unwrap_if_constexpr(num)
-    if isinstance(num, bool) or not isinstance(num, int) or num < 0:
-        raise ValueError("gvm_arrive num must be a compile-time non-negative integer")
-    _semantic.builder.create_gvm_arrive(num)
-
-
-@tl.builtin
 def barrier(_semantic=None):
-    """Emit the MetaX instruction barrier."""
+    """Synchronize all warps in the CTA."""
     _semantic.builder.create_maca_barrier()
 
 
 @tl.builtin
 def barrier_shared(_semantic=None):
-    """Emit the MetaX shared-memory barrier."""
+    """Wait for prior shared-memory accesses to finish and synchronize all warps in the CTA."""
     _semantic.builder.create_maca_barrier_shared()

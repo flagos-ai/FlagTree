@@ -1,32 +1,9 @@
-"""sigmoid gating + delta rule 递推算子（MetaX TLE / CommonIR 实现）。
+"""Gated delta-rule recurrence for MetaX. GDN uses a scalar decay per value head;
+KDA uses a separate decay for each K column. Both paths precompute the gates
+before updating the recurrent state. Use force_path="smem" to prefetch Q/K/V
+through double-buffered shared memory.
 
-算子语义（每 (batch, value-head) 一条独立递推）：
-    h_t = h_{t-1} * decay_t + k_t^T * beta_t * (v_t - h_{t-1} * k_t)
-    o_t = (h_t^T * q_t) * scale
-其中 decay_t 由 a / dt_bias / A_log 经 softplus 或 sigmoid(lower_bound) 得到；
-KDA 模式下 decay 是 [K] 向量（逐 k 列），普通模式下是标量。
-
-实现分三块：
-  1) 预计算 kernel：把 gate（exp(g)）与 beta=sigmoid(b) 并行算进全局表，递推核内只
-     做一次查表——这是 KDA 模式性能的关键（超越函数不进递推主循环）。
-  2) 递推 kernel A（bare，默认路径）：逐 token 从 global load k/q/v，h tile 常驻寄存器。
-  3) 递推 kernel B（SMEM 双缓冲）：k/q/v 用 async_copy_global_to_local + gvm_arrive
-     双缓冲预取，`force_path="smem"` 时使用。
-
-实现要点：
-  * bare 路径必须把 h tile 钉成 BlockEncoding([1,1],[4,16],[warps,1],[1,0])：否则
-    autolayout 会由 sum(axis=1) 反推，把整行 BK 列摊到所有 lane 上，跨 lane 归约代价
-    极高（实测同一形状 263ms → 22.6ms）。
-  * 默认 num_warps 按 BK 分档（≤64 → 2，≥128 → 4）。K=128 用 2 warps 时归约爆炸
-    （18.1ms → 2.82ms）。
-  * TLE 的 buffer.load() 没有 slice/offset 参数，且 extract_tile 作用在 buffer.load() 结果
-    上会在 CommonIRLowerTensorTiles 阶段编译失败，故 SMEM 路径逐行提取用
-    tl.max(tl.where(...)) 实现。
-  * SMEM 路径无尾块掩码，TT 必须整除 T 且 ≥2，否则自动退回 bare。
-
-用法：
-    python 11-kda_sigmoid_gate_update.py
-    python 11-kda_sigmoid_gate_update.py --benchmark  # 与 mcoplib Triton 对比
+Run the script for correctness checks or pass --benchmark to compare with mcoplib.
 """
 
 from __future__ import annotations
@@ -52,7 +29,7 @@ def _resolve_bv(V):
     return min(triton.next_power_of_2(V), 64)
 
 
-# ============================= 预计算 kernels =============================
+# Gate precomputation
 
 
 @triton.layout_tune()
@@ -122,7 +99,7 @@ def _kda_gate_precompute_kernel(
     SOFTPLUS_BETA: tl.constexpr,
     SOFTPLUS_THRESHOLD: tl.constexpr,
 ):
-    # KDA 逐 token 逐 k 列衰减：写 exp(g) 到 g_pre[(b*T+t)*HV+hv, :]
+    # KDA decays per token and K column: write exp(g) to g_pre[(b*T+t)*HV+hv, :].
     i = tl.program_id(axis=0)
     i_hv = i % HV
     o_k = tl.arange(0, BK)
@@ -164,7 +141,7 @@ def _qk_l2norm_precompute_kernel(
     tl.store(k_inv_ptr + i, k_inv)
 
 
-# ==================== 递推 kernel A：逐行 load（无 SMEM） ====================
+# Direct global-load recurrence
 
 
 @triton.layout_tune()
@@ -214,7 +191,7 @@ def _sigmoid_gating_delta_rule_bare_kernel(
     o_vc = tl.arange(0, BV)[:, None]
     o_v_row = tl.arange(0, BV)[None, :]
 
-    # h tile [BV, BK]；state pool 里存的是 [K, V]
+    # The register tile is [BV, BK], but the state pool stores [K, V].
     if USE_STATE_POOL:
         idx = tl.load(h0_indices_ptr + i_n).to(tl.int32)
         base_h0 = (idx * HV + i_hv) * K * V + i_v * BV
@@ -225,8 +202,7 @@ def _sigmoid_gating_delta_rule_bare_kernel(
     else:
         h = tl.zeros([BV, BK], dtype=tl.float32)
 
-    # h tile 必须钉布局：否则 autolayout 会由 sum(axis=1) 反推，把整行 BK 列摊到所有
-    # lane 上，跨 lane 归约代价极高（B85T256 KDA：263ms → 22.6ms）。
+    # Keep each K-row reduction within a 16-lane group.
     h = tle.gpu.set_layout(h, H_ENC)
 
     base_qk = (i_n * T * H + i_h) * K
@@ -265,13 +241,12 @@ def _sigmoid_gating_delta_rule_bare_kernel(
         base_hf = (i_n * HV + i_hv) * K * V + i_v * BV
         tl.store(h_final_ptr + base_hf + o_k_row * V + o_vc, h.to(h_final_ptr.dtype.element_ty))
 
-    # 回写 state pool：decode 语义是每步原地推进 cache
     if UPDATE_POOL:
         if idx >= 0:
             tl.store(h0_source_ptr + base_h0 + o_k_row * V + o_vc, h.to(h0_source_ptr.dtype.element_ty))
 
 
-# ==================== 递推 kernel B：SMEM 双缓冲（metax 原语） ====================
+# Double-buffered recurrence
 
 
 @triton.layout_tune()
@@ -343,20 +318,21 @@ def _sigmoid_gating_delta_rule_pc_kernel(
     q_ptrs = q_ptr + base_qk + o_tt_col * (H * K) + o_k_row
     v_ptrs = v_ptr + base_v + o_tt_col * (HV * V) + o_v_row
 
-    # 预取块 0（async_copy 的参数顺序是 (源指针, 目标 buffer)）
-    tle.gpu.metax.async_copy_global_to_local(k_ptrs, k_smem.slot(0))
-    tle.gpu.metax.async_copy_global_to_local(q_ptrs, q_smem.slot(0))
-    tle.gpu.metax.async_copy_global_to_local(v_ptrs, v_smem.slot(0))
-    tle.gpu.metax.gvm_arrive(3)
-    tle.gpu.metax.barrier()
+    # K, Q and V for one time block share a slot and a copy group.
+    tle.gpu.copy(k_ptrs, k_smem.slot(0), (TT, BK), is_async=True)
+    tle.gpu.copy(q_ptrs, q_smem.slot(0), (TT, BK), is_async=True)
+    tle.gpu.copy(v_ptrs, v_smem.slot(0), (TT, BV), is_async=True)
+    tle.gpu.async_commit_group()
 
     num_blocks = T // TT
 
     for blk in range(num_blocks):
         cur = blk % 2
         nxt = (blk + 1) % 2
+        # Publish the current tile and finish reading the slot about to be refilled.
+        tle.gpu.async_wait_group(0)
+        tle.gpu.metax.barrier_shared()
 
-        # 预取下一块
         next_blk = blk + 1
         if next_blk < num_blocks:
             t0 = next_blk * TT
@@ -365,18 +341,16 @@ def _sigmoid_gating_delta_rule_pc_kernel(
             k_ptrs = k_ptr + base_qk + o_tt_col * (H * K) + o_k_row
             q_ptrs = q_ptr + base_qk + o_tt_col * (H * K) + o_k_row
             v_ptrs = v_ptr + base_v + o_tt_col * (HV * V) + o_v_row
-            tle.gpu.metax.async_copy_global_to_local(k_ptrs, k_smem.slot(nxt))
-            tle.gpu.metax.async_copy_global_to_local(q_ptrs, q_smem.slot(nxt))
-            tle.gpu.metax.async_copy_global_to_local(v_ptrs, v_smem.slot(nxt))
-            tle.gpu.metax.gvm_arrive(3)
-        tle.gpu.metax.barrier_shared()
+            tle.gpu.copy(k_ptrs, k_smem.slot(nxt), (TT, BK), is_async=True)
+            tle.gpu.copy(q_ptrs, q_smem.slot(nxt), (TT, BK), is_async=True)
+            tle.gpu.copy(v_ptrs, v_smem.slot(nxt), (TT, BV), is_async=True)
+            tle.gpu.async_commit_group()
 
-        # buffer.load() 只能整块装载（TLE 没有 slice-load）
+        # Load each tile once and select its rows in registers.
         k_tile = k_smem.slot(cur).load().to(tl.float32)
         q_tile = q_smem.slot(cur).load().to(tl.float32)
         v_tile = v_smem.slot(cur).load().to(tl.float32)
 
-        # 消费当前块：逐行提取（extract_tile 在该 layout 上编译不过，故用 where/max）
         for i in tl.static_range(TT):
             t = blk * TT + i
 
@@ -411,7 +385,7 @@ def _sigmoid_gating_delta_rule_pc_kernel(
 
             tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=2)
 
-    tle.gpu.metax.gvm_arrive(0)
+    tle.gpu.async_wait_group(0)
     tle.gpu.metax.barrier_shared()
 
     if STORE_FINAL:
@@ -419,17 +393,13 @@ def _sigmoid_gating_delta_rule_pc_kernel(
         o_hf = tl.arange(0, BK)[None, :] * V + tl.arange(0, BV)[:, None]
         tl.store(h_final_ptr + base_hf + o_hf, h.to(h_final_ptr.dtype.element_ty))
 
-    # 回写 state pool（decode 语义：每步原地推进 cache）
     if UPDATE_POOL:
         if idx >= 0:
             tl.store(h0_source_ptr + base_h0 + o_h, h.to(h0_source_ptr.dtype.element_ty))
 
 
-# ============================= 入口 =============================
-
-
 def _choose_tt(T, requested):
-    """能整除 T 的最大 2 的幂，且不超过 requested（SMEM 路径无尾块掩码）。"""
+    """Return the largest power of two that divides T and does not exceed requested."""
     if T <= 0:
         return 1
     tt = min(requested, 1 << (T.bit_length() - 1))
@@ -442,27 +412,17 @@ def sigmoid_gating_delta_rule_pc(A_log, a, dt_bias, softplus_beta, softplus_thre
                                  num_warps=None, tt=None, force_path=None, qk_l2norm=False, initial_state_source=None,
                                  initial_state_indices=None, output_final_state=False, disable_state_update=False,
                                  is_kda=False, lower_bound=None):
-    """sigmoid gating + delta rule（decode / chunked recurrent）。
+    """Run the gated delta recurrence over Q/K [B,T,H,K] and V [B,T,HV,V].
 
-    参数：
-        A_log                : [HV]            softplus/sigmoid 的通道缩放
-        a                    : [B, T, HV] 或 [B, T, HV, K]（KDA）
-        dt_bias              : [HV] 或 [HV, K]（KDA）
-        q                    : [B, T, H, K]
-        k                    : [B, T, H, K]
-        v                    : [B, T, HV, V]
-        b                    : [B, T, HV]
-        scale                : 默认 K ** -0.5
-        qk_l2norm            : 是否在核内对 q/k 做 L2 归一化
-        initial_state_source : [num_slots, HV, K, V]，配合 initial_state_indices 使用
-        initial_state_indices: [B] int32，负值表示该 batch 不读不写 state
-        output_final_state   : True 时额外返回 h_final [B, HV, K, V]
-        disable_state_update : True 时不回写 state pool
-        is_kda               : 逐 k 列衰减（a/dt_bias 带 K 维）
-        lower_bound          : 非 None 时 KDA 走 sigmoid(lower_bound) 分支
+    A_log has shape [HV]. In GDN, a and dt_bias have shapes [B,T,HV] and
+    [HV]. KDA adds a trailing K dimension to each for per-column decay.
+    b supplies one beta per token and value head. scale defaults to K**-0.5.
+    qk_l2norm normalizes Q/K in the kernel; lower_bound selects the KDA
+    sigmoid gate when supplied.
 
-    返回：
-        o [B, T, HV, V]（fp32），output_final_state 时再返回 h_final。
+    initial_state_indices selects a [HV,K,V] slot for each batch item.
+    Negative indices skip state access. disable_state_update skips writeback.
+    Return the FP32 output [B,T,HV,V] and, if requested, final states [B,HV,K,V].
     """
     assert ENABLED, "Requires a MetaX FLAGTREE_COMMON_IR build"
     B, T, H, K = q.shape
@@ -476,8 +436,8 @@ def sigmoid_gating_delta_rule_pc(A_log, a, dt_bias, softplus_beta, softplus_thre
     TT = _choose_tt(T, tt if tt is not None else _DEFAULT_TT)
 
     if num_warps is None:
-        # K=128 用 2 warps 时 h tile 的归约会爆（B32T512 K128V64：18.1ms vs 2.82ms），
-        # 故按 BK 分档而不是按 V。
+        # Pick warps by BK, not by V: with K=128 and 2 warps the state reduction blows
+        # up (B32T512 K128V64: 18.1ms vs 2.82ms with 4).
         num_warps = 2 if BK <= 64 else 4
 
     total = B * T * HV
@@ -559,7 +519,7 @@ def sigmoid_gating_delta_rule_pc(A_log, a, dt_bias, softplus_beta, softplus_thre
         h_final = beta_pre
 
     use_bare = (force_path != "smem") if force_path else True
-    # SMEM 路径无尾块掩码：TT 必须整除 T 且至少为 2
+    # The shared-memory path has no tail mask, so TT must divide T and be at least 2.
     if TT < 2 or T % TT != 0:
         use_bare = True
 
@@ -642,7 +602,7 @@ def sigmoid_gating_delta_rule_pc(A_log, a, dt_bias, softplus_beta, softplus_thre
     return o
 
 
-# ============================= fp32 参考 & 自测 =============================
+# FP32 reference and correctness checks
 
 
 def _softplus(x, beta, threshold):
@@ -652,7 +612,7 @@ def _softplus(x, beta, threshold):
 
 def reference_sigmoid_delta(A_log, a, dt_bias, softplus_beta, softplus_threshold, q, k, v, b, scale, qk_l2norm=False,
                             h0_source=None, h0_indices=None, output_final_state=False, is_kda=False, lower_bound=None):
-    """纯 torch 的 fp32 逐 token 参考实现。"""
+    """Compute the token-by-token reference in FP32 with PyTorch."""
     B, T, H, K = q.shape
     HV = v.shape[2]
     V = v.shape[-1]
@@ -726,7 +686,7 @@ ACC_CASES = [
     dict(B=2, T=32, H=2, HV=2, K=128, V=128),
     dict(B=2, T=16, H=2, HV=2, K=64, V=64, kda=True),
     dict(B=2, T=32, H=2, HV=2, K=128, V=128, kda=True),
-    # T 不被 16 整除（SMEM 尾块保护）、GQA 分组、T < TT
+    # Cover a partial time tile, grouped heads and T smaller than TT.
     dict(B=2, T=24, H=2, HV=4, K=64, V=64),
     dict(B=2, T=8, H=2, HV=2, K=64, V=128),
     dict(B=2, T=17, H=2, HV=2, K=64, V=64),
@@ -734,7 +694,7 @@ ACC_CASES = [
 
 
 def run_accuracy(atol=2e-2, rtol=2e-2):
-    """与文件内 fp32 参考实现逐个 case 对比（bare / smem / state pool 全覆盖）。"""
+    """Compare the direct, shared-memory and state-pool paths with the FP32 reference."""
     softplus_beta, softplus_threshold = 1.0, 20.0
     B_POOL = 2
     print("| case | variant | max_abs | ok |")
@@ -767,7 +727,6 @@ def run_accuracy(atol=2e-2, rtol=2e-2):
                 except Exception:
                     traceback.print_exc()
                     print(f"| {name} | {variant} | ERR | - |")
-        # state pool + final state
         try:
             pool = torch.randn(B_POOL, c["HV"], c["K"], c["V"], device="cuda", dtype=torch.float32) * 0.1
             idx = torch.arange(c["B"], device="cuda", dtype=torch.int32) % B_POOL
@@ -789,8 +748,8 @@ def run_accuracy(atol=2e-2, rtol=2e-2):
             print(f"| {name} | pool | ERR | - |")
 
 
-# #135 的普通 GDN 表未列头数，这里沿用已有复测的 H=HV=8；KDA 表为 H=HV=48。
-# (is_kda, B, T, H, K, V)
+# The GDN table in #135 does not list head counts; keep the H=HV=8 used by earlier
+# reruns. The KDA table uses H=HV=48.  (is_kda, B, T, H, K, V)
 BENCH_CASES = [
     (False, 32, 512, 8, 64, 64),
     (False, 32, 512, 8, 128, 64),
@@ -827,7 +786,7 @@ def benchmark_case(mcop_update, is_kda, B, T, H, K, V):
         return mcop_update(*args, state, indices, use_qk_l2norm_in_kernel=True, **options)
 
     def tle_update():
-        # mcoplib 的状态布局是 [B,H,V,K]，将适配和写回计入端到端耗时。
+        # mcoplib uses [B,H,V,K]. Include state conversion and writeback in its timing.
         pool = state.transpose(-1, -2).contiguous()
         out = sigmoid_gating_delta_rule_pc(*args, initial_state_source=pool, initial_state_indices=indices,
                                            qk_l2norm=True, **options)

@@ -1,49 +1,13 @@
-"""KDA recurrent decode（MetaX TLE / CommonIR 实现）。
+"""Single-token KDA decode for MetaX. mixed_qkv packs Q, K and V in that order.
+The kernel computes the gates, updates the selected state slot and returns the output.
 
-    算子名称   : kda_recurrent_decode
-    Kernel 名称: fused_recurrent_gated_delta_rule_fwd_kernel
-    算子接口名 : fused_recurrent_gated_delta_rule_fwd（KDA decode adapter）
+The state pool is [num_slots, HV, V, K] with contiguous K and optional padding
+between slots. A negative slot produces zero output and skips the update; slot 0
+is valid. Beta is rounded to the dtype of b before conversion to FP32.
 
-语义（每个 (batch, value-head) 一条独立递推，单 token decode）：
-    g_t     = -exp(A_log) * softplus(a_t + dt_bias)
-    beta_t  = sigmoid(b_t)
-    h_t     = h_{t-1} * exp(g_t)
-    v_new   = (v_t - h_t k_t^T) * beta_t
-    h_t    += v_new^T k_t
-    o_t     = h_t q_t^T * scale
-
-q|k|v 打包在 `mixed_qkv`（`[B, 2*H*K + HV*V]`），gate/beta 在核内由 a/b/A_log/dt_bias 现算。
-
-契约：
-  * state 布局 `[num_slots, HV, V, K]`（K 连续），slot 步长可以是任意值
-    （padded slot stride），按传入 stride 读，不假设 HV*V*K。
-  * `ssm_state_indices`：`idx < 0` 表示无效 slot —— 输出写 0，state 不读写；
-    `idx == 0` 是合法 slot。
-  * beta 先按 b 的 dtype 舍入再转 fp32。
-  * K 不要求是 2 的幂（BK 向上取整 + mask），V 不要求是 BV 的整数倍。
-
-实现要点：
-  * TLE 原语（本文件用到的）：
-    - `tle.gpu.set_layout` + `tle.gpu.BlockEncoding`：把 h tile `[BV, BK]` 钉成
-      「D 维连续、每 lane 连续 16 列」的布局（默认开）。不钉时 layout_tune 由
-      `sum(axis=1)` 反推，B128/HV32 慢 1.0%，HV24 慢 3.0%。
-    - `tle.gpu.metax.iglp`：收尾的取指/发射调度提示（默认开），K=128 两档 +1~3%。
-    - `tle.gpu.alloc` + `tle.gpu.metax.async_copy_global_to_local` +
-      `gvm_arrive` + `barrier` + `buffer.load()`：h tile 走 SMEM 的异步搬运路径
-      （`use_smem=True`，**默认关**）。设计上是在搬 4KB h tile 的同时算门控，
-      但实测大形状只打平（1.01~1.02）、B32/K=V=64 反而 0.93~0.97——tile 太小，
-      SMEM 往返 + 一次 barrier 盖过了重叠收益。
-  * q/k/v/out/v_new 全部用 1-D 行/列向量，h 之外不构造 2-D 中间量：写成
-    `[1,BV]` + `tl.permute` 后端要插 layout 转换，实测慢 2.5~3 倍。
-  * 先发 q/k/v 三个小 load，再 load h tile（实测比先 load h 快 ~15%）。
-  * BV 与 num_warps 配套：每 warp 管 16 行（w1→16, w2→32, w4→64, w8→128）。
-  * stride 参数不要加 `do_not_specialize`：关掉 specialization 后编译器不知道
-    stride 是 16 的倍数，地址运算多占几十个寄存器，BV>=32 直接溢出（256 regs /
-    124 spills，慢 7 倍）；K=V=64 时也慢 1.5 倍。默认 bv=16 + 1 warp。
-
-用法（两条路径都自包含，不依赖任何外部算子库）：
-    python 13-kda_recurrent_decode.py              # 精度自测：每个形状覆盖 3 条 TLE 路径
-    python 13-kda_recurrent_decode.py --benchmark  # 延迟对比（mcoplib 基线已内联在第 4 节）
+The default path pins the state tile layout and uses iglp. Set use_smem=True
+to overlap the state load with gate computation. Run with --benchmark to
+compare against the embedded mcoplib implementation.
 """
 
 from __future__ import annotations
@@ -59,9 +23,7 @@ from triton._common_ir import ENABLED
 
 SOFTPLUS_THRESHOLD = 20.0
 
-# =============================================================================
-# 1. Packed decode kernel（单 token，q|k|v 打包进 mixed_qkv）
-# =============================================================================
+# Packed single-token decode
 
 
 @triton.layout_tune()
@@ -93,6 +55,7 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     ALIGNED: tl.constexpr,
     H_ENC: tl.constexpr,
     USE_SMEM: tl.constexpr,
+    MULTI_WARP: tl.constexpr,
     USE_IGLP: tl.constexpr,
 ):
     i_v = tl.program_id(axis=0)
@@ -101,20 +64,20 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     i_hv = i_nh % HV
     i_h = i_hv // (HV // H)
 
-    # 全部用 1-D 行/列向量：[BV] 的 v、out，[BK] 的 q、k。
+    # Keep Q/K and V/output as 1-D row/column vectors: building [1, BV] and using
+    # tl.permute makes the backend insert layout conversions, measured 2.5-3x slower.
     o_k = tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
     mask_k = o_k < K
     mask_v = o_v < V
     mask_h = mask_v[:, None] & mask_k[None, :]
 
-    # TLE：h tile 走 SMEM。最大的一块（4KB/CTA）先异步搬，搬运期间算门控。
     if USE_SMEM:
         h_smem = tle.gpu.alloc((BV, BK), h0_ptr.dtype.element_ty)
 
     state_idx = tl.load(indices_ptr + i_n * stride_idx).to(tl.int64)
     p_o = o_ptr + (i_n * HV + i_hv) * V + o_v
-    if state_idx < 0:  # idx<0: 输出 0，state 不动
+    if state_idx < 0:  # A negative slot produces zero output and leaves the state untouched.
         zero = tl.zeros([BV], dtype=o_ptr.dtype.element_ty)
         if ALIGNED:
             tl.store(p_o, zero)
@@ -122,18 +85,17 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
             tl.store(p_o, zero, mask=mask_v)
         return
 
-    o_h = o_v[:, None] * K + o_k[None, :]  # state tile [BV, BK] 的偏移
+    o_h = o_v[:, None] * K + o_k[None, :]
     p_h = h0_ptr + state_idx * stride_h + i_hv * V * K
 
-    # 1) 先把 h tile 的异步搬运发出去（global -> SMEM）
+    # Start the state copy early to overlap it with gate computation.
     if USE_SMEM:
         if ALIGNED:
-            tle.gpu.metax.async_copy_global_to_local(p_h + o_h, h_smem)
+            tle.gpu.copy(p_h + o_h, h_smem, (BV, BK), is_async=True)
         else:
-            tle.gpu.metax.async_copy_global_to_local(p_h + o_h, h_smem, mask=mask_h)
-        tle.gpu.metax.gvm_arrive(1)
+            tle.gpu.copy(p_h + o_h, h_smem, (BV, BK), mask=mask_h, is_async=True)
+        tle.gpu.async_commit_group()
 
-    # 2) 搬运在飞：q/k/v 小 load + 标量门控计算
     p_mixed = mixed_qkv_ptr + i_n * stride_mixed
     if ALIGNED:
         q_row = tl.load(p_mixed + i_h * K + o_k).to(tl.float32)
@@ -159,9 +121,11 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     g_val = -tl.exp(A_log_val) * softplus_x
     beta_val = (1.0 / (1.0 + tl.exp(-b_val))).to(b_ptr.dtype.element_ty).to(tl.float32)
 
-    # 3) 等 h 落地，再进寄存器
+    # Wait for the state tile before reading shared memory.
     if USE_SMEM:
-        tle.gpu.metax.barrier()
+        tle.gpu.async_wait_group(0)
+        if MULTI_WARP:
+            tle.gpu.metax.barrier()
         h = h_smem.load().to(tl.float32)
     else:
         if ALIGNED:
@@ -203,7 +167,7 @@ def fused_recurrent_gated_delta_rule_fwd(
     pin_layout=True,
     use_iglp=True,
 ):
-    """KDA decode adapter：单 token decode。state 原地更新，返回 (out, initial_state)。"""
+    """Decode one token, update the state in place and return (out, initial_state)."""
     assert ENABLED, "Requires a MetaX FLAGTREE_COMMON_IR build"
     if mixed_qkv.dim() != 2 or mixed_qkv.stride(-1) != 1:
         raise ValueError("mixed_qkv 必须是 [B, 2*H*K + HV*V] 且最后一维连续")
@@ -232,12 +196,13 @@ def fused_recurrent_gated_delta_rule_fwd(
 
     BK = triton.next_power_of_2(K)
     if use_qk_l2norm_in_kernel:
-        # Q/K 归一化使用完整的 MACA warp，不足 64 列时由 mask_k 补零。
+        # Normalize Q/K across a full MACA warp, padding short rows with zeros.
         BK = max(BK, 64)
     if triton.cdiv(K, BK) != 1:
         raise ValueError(f"仅支持 NK=1（K={K}, BK={BK}）")
-    # BV 跟随 warp 数：每 warp 管 16 行（w1→BV16, w2→32, w4→64）。显式给 num_warps
-    # 时按它反推 BV，否则用 bv（默认 16，必须和 1 warp 配套，错配会慢一个量级）。
+    # BV follows the warp count: each warp handles 16 rows (1 warp->16, 2->32,
+    # 4->64). An explicit num_warps derives BV from it; otherwise bv is used (default
+    # 16, which must pair with 1 warp -- a mismatch is an order of magnitude slower).
     vmax = triton.next_power_of_2(V)
     if num_warps is None:
         BV = min(vmax, int(bv))
@@ -274,18 +239,16 @@ def fused_recurrent_gated_delta_rule_fwd(
         ALIGNED=(K == BK and V % BV == 0),
         H_ENC=(tle.gpu.BlockEncoding([1, 1], [4, 16], [nw, 1], [1, 0]) if pin_layout else None),
         USE_SMEM=bool(use_smem),
+        MULTI_WARP=nw > 1,
         USE_IGLP=bool(use_iglp),
         num_warps=nw,
     )
     return out, initial_state
 
 
-# 算子名称（注册用别名）
 kda_recurrent_decode = fused_recurrent_gated_delta_rule_fwd
 
-# =============================================================================
-# 2. 参考实现
-# =============================================================================
+# Reference implementation
 
 
 def reference(q, k, v, g, beta, state, normalize=False):
@@ -318,9 +281,7 @@ def _packed_gate(a, b, A_log, dt_bias):
     return g, beta
 
 
-# =============================================================================
-# 3. 精度自测
-# =============================================================================
+# Correctness checks
 
 
 def _check(name, got, exp, atol, rtol):
@@ -341,7 +302,7 @@ def _packed_inputs(B, H, HV, K, V, idx=None, padded_slot=False, state_dtype=torc
 
     n_slot = B + 2
     if padded_slot:
-        # 每个 slot 尾部留 64 个 fp32 的 padding，验证不依赖 HV*V*K 步长
+        # Pad each slot by 64 FP32 elements to exercise the supplied slot stride.
         backing = torch.randn(n_slot, HV * V * K + 64, device=dev, dtype=state_dtype) * 0.01
         state = backing[:, :HV * V * K].view(n_slot, HV, V, K)
     else:
@@ -376,7 +337,7 @@ def _packed_case(name, B, H, HV, K, V, l2norm=True, idx=None, padded_slot=False,
                          **(kern_kw or {}))
 
     ok_o = _check(name, out, exp_o, 3e-3, 3e-2)
-    # 有效 slot 必须被更新；无效 slot 必须原样不动
+    # Check that only valid slots were updated.
     ok_s = True
     for i in range(B):
         si = int(idx[i])
@@ -389,25 +350,21 @@ def _packed_case(name, B, H, HV, K, V, l2norm=True, idx=None, padded_slot=False,
 
 
 PACKED_CASES = [
-    # 主形状：Qwen3.5 4B/9B 与 27B TP=2
+    # Qwen3.5 4B/9B and 27B TP=2 shapes
     ("B128 H16 HV32 K128 V128", dict(B=128, H=16, HV=32, K=128, V=128)),
     ("B8 H8 HV24 K128 V128 (27B)", dict(B=8, H=8, HV=24, K=128, V=128)),
     ("B128 H8 HV24 K128 V128 (27B)", dict(B=128, H=8, HV=24, K=128, V=128)),
-    # l2norm 关
     ("B32 H16 HV32 K128 V128 l2off", dict(B=32, H=16, HV=32, K=128, V=128, l2norm=False)),
-    # 边界：V 不是 BV 的倍数 / K 不是 2 的幂 / bf16 state
+    # Cover a partial V tile, non-power-of-two K and BF16 state.
     ("B16 H4 HV8 K64 V48", dict(B=16, H=4, HV=8, K=64, V=48)),
     ("B16 H4 HV8 K96 V64", dict(B=16, H=4, HV=8, K=96, V=64)),
     ("B3 H2 HV4 K17 V23", dict(B=3, H=2, HV=4, K=17, V=23)),
     ("B16 H4 HV8 K64 V64 bf16state", dict(B=16, H=4, HV=8, K=64, V=64, state_dtype=torch.bfloat16)),
-    # idx 语义：有效/无效混合 + padded slot stride
+    # Mix valid and invalid indices with padded slot strides.
     ("idx=[2,-1,0] padded", dict(B=3, H=2, HV=4, K=128, V=128, idx=[2, -1, 0], padded_slot=True)),
 ]
 
-# TLE 开关的正确性覆盖：每个形状都要在三条 kernel 路径上过一遍
-#   默认      = 钉布局（set_layout）+ iglp
-#   smem      = h tile 走 SMEM 异步搬运（async_copy + gvm_arrive + barrier）
-#   nopin     = 两个原语全关（裸 Triton 路径，作对照）
+# Exercise the default layout and iglp, the shared-memory path and the unpinned baseline.
 VARIANTS = [
     ("", {}),
     (" smem", dict(use_smem=True)),
@@ -434,14 +391,9 @@ def run_accuracy():
     print(f"\n结果：{ok}/{total} 行通过")
 
 
-# =============================================================================
-# 4. mcoplib 基线（内联，仅供 --benchmark 对比）
-#
-# 摘自 FlagTree-metax-gluon-auto-layout/test/CommonIR/all-test/mcoplib_recurrent.py
-# 的 packed decode 部分（该文件改编自 flash-linear-attention，MIT，
-# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang）。这里只保留 benchmark 用到的
-# 两个 kernel 和同款形状→配置选择，入参校验从略，kernel 代码未改动。
-# =============================================================================
+# Benchmark baseline adapted from the packed decode kernels in
+# FlagTree-metax-gluon-auto-layout/test/CommonIR/all-test/mcoplib_recurrent.py.
+# Derived from flash-linear-attention (MIT), Copyright (c) 2023-2025, Songlin Yang, Yu Zhang.
 
 
 @triton.jit
@@ -570,13 +522,7 @@ def _mc_packed_decode_grouped_hv_kernel(
     REUSE_Q: tl.constexpr,
     GROUPED_SCHEDULE: tl.constexpr,
 ):
-    """Process all value heads sharing one Q/K head in one program.
-
-    The stable kernel launches one program per value head and therefore repeats
-    the K load and K reduction HV/H times.  Qwen3.5-27B has HV/H=3.  This
-    try schedule keeps normalized K live, processes those three value
-    heads sequentially, and optionally keeps normalized Q live as well.
-    """
+    """Process value heads sharing a Q/K head together to reuse normalized K and optionally Q."""
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
     o_k = tl.arange(0, BK)
@@ -658,7 +604,7 @@ def _mc_packed_decode_grouped_hv_kernel(
 
 def _mcoplib_packed_decode(mixed_qkv, a, b, A_log, dt_bias, scale, initial_state, out, ssm_state_indices,
                            use_qk_l2norm_in_kernel=False):
-    """mcoplib packed decode：BV/LOAD_ORDER/grouped-hv 的选法与上游一致。"""
+    """Use the upstream mcoplib tile size, load order and value-head grouping."""
     B = mixed_qkv.shape[0]
     HV, V, K = initial_state.shape[-3:]
     H = ((mixed_qkv.shape[1] - HV * V) // 2) // K
@@ -719,14 +665,11 @@ def _mcoplib_packed_decode(mixed_qkv, a, b, A_log, dt_bias, scale, initial_state
     return out, initial_state
 
 
-# =============================================================================
-# 5. 延迟对比（--benchmark）
-# =============================================================================
+# Latency benchmark
 
 
 def _bench(fn, warmup=50, rep=200, rounds=3):
-    """取 rounds 次 do_bench 的最小值（ms）：共享卡上别的租户一抢占，
-    均值就会被抬高，最小值对抢占不敏感。"""
+    """Return the minimum latency in milliseconds to reduce the effect of device contention."""
     return min(triton.testing.do_bench(fn, warmup=warmup, rep=rep) for _ in range(rounds))
 
 
@@ -758,7 +701,7 @@ def run_benchmark():
         _bench_packed(B, 16, 32, 128, 128)
     for B in (8, 32, 128):
         _bench_packed(B, 8, 24, 128, 128)
-    # 补充尺寸：更大 batch / K=V=64 / 无 GQA（HV==H）
+    # Cover larger batches, K=V=64 and equal query and value head counts.
     _bench_packed(256, 16, 32, 128, 128)
     _bench_packed(16, 8, 24, 128, 128)
     _bench_packed(32, 16, 32, 64, 64)

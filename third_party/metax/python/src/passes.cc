@@ -146,6 +146,8 @@ void init_triton_passes_commonir(py::module &&m) {
   ADD_PASS_WRAPPER_0(
       "add_optimize_tensor_tile_layouts",
       mlir::triton::metax::createCommonIROptimizeTensorTileLayouts);
+  ADD_PASS_WRAPPER_0("add_lower_async_groups",
+                     mlir::triton::metax::createCommonIRLowerAsyncGroups);
   ADD_PASS_WRAPPER_0("add_coalesce_async_copy",
                      mlir::triton::metax::createCommonIRCoalesceAsyncCopy);
   ADD_PASS_WRAPPER_0("add_optimize_shared_layouts",

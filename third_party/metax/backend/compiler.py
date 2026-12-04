@@ -350,6 +350,7 @@ class MACABackend(BaseBackend):
         passes.common.add_symbol_dce(pm)
         passes.common.add_canonicalizer(pm)
         if COMMON_IR_ENABLED:
+            passes.commonir.add_lower_async_groups(pm)
             passes.commonir.add_clear_layout_hints(pm)
         pm.run(mod, 'make_ttgir')
         return mod

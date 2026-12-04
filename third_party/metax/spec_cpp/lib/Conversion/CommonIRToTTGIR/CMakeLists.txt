@@ -30,6 +30,7 @@ endif()
 # library consumed by TritonToTritonGPU, which those transforms depend on.
 add_triton_library(MetaxCommonIRLayouts
   CommonIRCoalesceAsyncCopy.cpp
+  CommonIRLowerAsyncGroups.cpp
   CommonIROptimizeSharedLayouts.cpp
   CommonIROptimizeTensorTileLayouts.cpp
   DotLayoutPlanner.cpp
