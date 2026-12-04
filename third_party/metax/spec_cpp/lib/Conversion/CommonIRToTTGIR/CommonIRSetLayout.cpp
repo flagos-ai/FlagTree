@@ -1,5 +1,4 @@
 #include "triton/Conversion/CommonIRToTTGIR/CommonIRSetLayout.h"
-#include "triton/Conversion/CommonIRToTTGIR/CommonIRLowerTensorTiles.h"
 
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir-ext/Dialect/CommonIR/Transforms/LayoutHints.h"
@@ -111,7 +110,7 @@ bool canPropagateTo(Value value, Attribute encoding) {
     return false;
   if (!producer)
     return true;
-  // Global memory keeps its coalesced layout; local_load can produce dot A/B.
+  // Keep specialized dot layouts at the conversion after a global load.
   if (isa<triton::LoadOp>(producer))
     return false;
   if (isa<triton::DotOp>(producer))
@@ -236,20 +235,18 @@ Attribute getMemoryOperandEncoding(Operation *op) {
       ttg::lookupNumCTAs(op));
 }
 
-Attribute getRequiredOperandEncoding(Operation *op, unsigned operandIndex) {
+Attribute getRequiredOperandEncoding(OpOperand &operand) {
+  Operation *op = operand.getOwner();
   // These operations intentionally allow different input and output layouts.
   if (isa<tile::SetLayoutOp, ttg::ConvertLayoutOp>(op))
     return {};
 
-  // A/B layouts are supplied explicitly. Only C must match the dot result.
   if (auto dot = dyn_cast<triton::DotOp>(op))
-    return operandIndex == 2 ? dot.getType().getEncoding() : Attribute{};
+    return &operand == &dot.getCMutable() ? dot.getType().getEncoding()
+                                          : Attribute{};
 
-  if (isMctleInsertTile(op) && operandIndex == 0)
-    return cast<RankedTensorType>(op->getResult(0).getType()).getEncoding();
-
-  // Gather ties only its indices to its result; the source is independent.
-  if (isa<triton::GatherOp>(op) && operandIndex != 1)
+  if (auto gather = dyn_cast<triton::GatherOp>(op);
+      gather && &operand != &gather.getIndicesMutable())
     return {};
 
   if (op->getNumResults() != 1)
@@ -290,9 +287,7 @@ void insertRequiredLayoutConversions(ModuleOp module) {
       if (!type)
         continue;
       Attribute requiredEncoding =
-          commonEncoding
-              ? commonEncoding
-              : getRequiredOperandEncoding(op, operand.getOperandNumber());
+          commonEncoding ? commonEncoding : getRequiredOperandEncoding(operand);
       if (!requiredEncoding || type.getEncoding() == requiredEncoding)
         continue;
       auto targetType = type.cloneWithEncoding(requiredEncoding);
@@ -316,29 +311,9 @@ LogicalResult applyCommonIRLayoutHints(ModuleOp module) {
                           RankedTensorType type) -> Value {
     return builder.create<ttg::ConvertLayoutOp>(loc, type, source).getResult();
   };
-  // The insert base and result always have the same type. Its update (or
-  // an extract source) can share that encoding only for a native slice.
-  auto tileOperandEncoding = [](OpOperand &operand,
-                                Attribute encoding) -> Attribute {
-    auto *op = operand.getOwner();
-    if (isMctleInsertTile(op) && operand.getOperandNumber() == 0)
-      return encoding;
-    return canLowerTensorTileInEncoding(op, encoding) ? encoding : Attribute{};
-  };
-  auto inferOperand = [&](OpOperand &operand, Attribute encoding) {
-    auto *op = operand.getOwner();
-    if (isMctleExtractTile(op) || isMctleInsertTile(op))
-      return tileOperandEncoding(operand, encoding);
-    return inferSrcEncoding(op, encoding);
-  };
-  auto inferResult = [&](OpOperand &operand, Attribute encoding) {
-    auto *op = operand.getOwner();
-    if (isMctleExtractTile(op) || isMctleInsertTile(op))
-      return tileOperandEncoding(operand, encoding);
-    return inferDstEncoding(op, encoding);
-  };
-  const tile::LayoutHintCallbacks callbacks{
-      inferOperand, inferResult, getTiedArgs, canPropagateTo, convertLayout};
+  const tile::LayoutHintCallbacks callbacks{inferSrcEncoding, inferDstEncoding,
+                                            getTiedArgs, canPropagateTo,
+                                            convertLayout};
   if (failed(tile::propagateLayoutHints(module, callbacks)))
     return failure();
   if (module.walk(validateHintedMmaDot).wasInterrupted())

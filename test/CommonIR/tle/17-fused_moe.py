@@ -12,54 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""17 fused_moe (MoE fused expert GEMM) — TLE port v1.0 (MetaX C550).
+"""Fused, unquantized FP16/BF16 MoE for MetaX C550. The first expert GEMM
+computes gate and up together and applies SiLU. The second projects back to
+the output dimension. A final reduction applies the router weights.
 
-  - plain-half (fp16/bf16), no quantization, silu activation
-  - PAIR_GATE_UP_DOT fused GEMM1 (port of _metax_pair_fused_moe_kernel)
-  - plain GEMM2 (port of fused_moe_kernel non-quant branch)
-  - real moe_align_block_size: 4 triton stages (stage1 atomic counts,
-    stage2_vec cumsum, stage3 aligned cumsum, stage4 scatter)
-  - fused moe_sum kernel applies the router weights in-kernel
-
-Invariant: gemm1 and gemm2 MUST use the same BLOCK_SIZE_M — both stages
-read the same token sort, so a mismatch goes out of bounds on
-sorted_token_ids. Enforced by an assertion in fused_experts_impl.
-
-PAIR tile note: the PAIR GEMM1 kernel doubles BLOCK_SIZE_N internally, so
-the widest pair tile that fits shared memory is about half the width of the
-equivalent plain tile.  That is why gemm1 keeps BN=64 while gemm2 may use
-BN=128 or 256.
-
-Retuning method: every tier decision below came from interleaved
-measurement (all candidates rotated once per round, median across 5-7
-rounds), not from single-shot do_bench.  Single-shot numbers on this part
-move by up to 15% between runs, which is larger than any difference being
-tuned for, and two early conclusions in this file were artifacts of it.
-
-Accuracy: 20/20 shapes vs fp32 reference at bf16 (worst max_abs 0.00098).
-test_correctness sweeps every tier boundary in _qwen_tp2_config and its +1
-(M = 1, 8, 9, 64, 384, 385, 896, 897, 1152, 1153, 1664, 1665, 2048, 2049,
-3072, 3073, 4096, 4097, 8192, 8193), because the tier table is the thing
-being tuned and an unlisted shape is untested.  The reference is an
-expert-grouped fp32 chain, checked against the slow token-loop oracle by
-test_reference_equivalence (agrees to fp32 rounding).
-
-Two baselines, both driven through their own kernels (bench_ab prints two
-speedup columns, gems/TLE and mcoplib/TLE):
-  flaggems  FlagGems-vllm/src/flaggems_vllm/runtime/backend/_metax/ops/
-            fused_moe.py — its own 5-kernel pipeline and MC550 tier tables.
-  mcoplib   /home/flagos-ly/mcoplib/mcoplib/triton_fused_moe.py — the SGL
-            GEMM kernel plus moe_sum_reduce.  mcoplib ships no orchestration
-            layer, so the pipeline around it is assembled the way SGLang
-            drives those kernels; see the _McoplibMoE docstring for exactly
-            what was supplied and why it cannot flatter the TLE numbers.
-
-Run:
-  python3 17-fused_moe.py --accuracy        # reference cross-check + tier sweep
-  python3 17-fused_moe.py --perf            # TLE latency only
-  python3 17-fused_moe.py --ab              # flaggems and mcoplib speedups
-  python3 17-fused_moe.py --native          # official vLLM-MetaX BF16 MoE (mctlassEx)
-  python3 17-fused_moe.py                   # accuracy, perf and --ab
+Use --accuracy for the FP32 reference and tier boundaries, --perf for TLE
+latency, --ab for FlagGems/mcoplib timings, or --native for vLLM-MetaX BF16.
 """
 import sys
 import os
@@ -69,12 +27,7 @@ import torch
 import triton
 import triton.language as tl
 
-# =============================================================================
-# Scope: plain-half (fp16/bf16), no quantization, silu, PAIR GEMM1 path.
-# Semantics are a faithful port of _metax_pair_fused_moe_kernel +
-# fused_moe_kernel (flaggems-vllm _metax backend). Correctness reference:
-# fp32 torch GEMM chain (token-loop, one slot at a time).
-# =============================================================================
+# Expert GEMMs adapted from the FlagGems-vLLM MetaX fused_moe implementation.
 
 
 @triton.jit
@@ -282,62 +235,37 @@ def _tle_fused_moe_kernel(
 # =============================================================================
 
 def _qwen_tp2_config(M: int, gemm_stage: str) -> dict[str, Any]:
-    """MC550 plain-half tier table (E256topk8 Qwen3.6 TP2 class).
-
-    Two constraints shape this table and both are enforced elsewhere:
-      * gemm1 and gemm2 must share BLOCK_SIZE_M -- they read one token sort
-        (asserted in fused_experts_impl);
-      * the PAIR GEMM1 tile doubles BLOCK_SIZE_N internally, so a pair tile
-        that fits is roughly half as wide as the equivalent plain tile.
-
-    Tiers were measured interleaved (median of 5-7 rounds), not from a single
-    do_bench.  Single-shot numbers on this part swing up to 15% run to run,
-    which is larger than every difference the tuning is chasing.
-
-    Two boundaries sit where the measurement put them rather than on round
-    numbers: the 128x32 gemm2 tile fades between M=3072 and 3328, and the
-    BM32 -> BM64 step for small M is monotone over 385..896.
+    """Choose C550 tile sizes by token count for the Qwen TP2 shapes.
+    Both GEMMs read the same sorted token list and must agree on BLOCK_SIZE_M.
+    PAIR holds both gate and up tiles, limiting its N tile width in shared memory.
     """
     is_gemm1 = gemm_stage == "gemm1"
     if M <= 8:
         block_m, block_n, block_k = (16, 64, 64) if is_gemm1 else (16, 64, 64)
         group_m, num_warps, num_stages = (1, 4, 4) if is_gemm1 else (1, 4, 3)
     elif M <= 384:
-        # gemm2 128x32 wins across 8/32/64/96/128/384: at M=64 it is
-        # 0.307 ms vs 0.331 ms for the 64x64 tile.  This tier is the widest
-        # one below 385, so the change carries most of the small-M range.
         block_m, block_n, block_k = (16, 64, 64) if is_gemm1 else (16, 128, 32)
         group_m, num_warps, num_stages = (1, 4, 4) if is_gemm1 else (1, 4, 3)
     elif M <= 896:
-        # BM32 -> BM64 with gemm2 128x32.  Monotone win across 385/512/640/
-        # 768/896; at M=896 it is 0.446 ms vs 0.524 ms for the BM32 tier.
-        # The upstream stages=4 is dropped to 3 for the PAIR tile.
         block_m, block_n, block_k = (64, 64, 64) if is_gemm1 else (64, 128, 32)
         group_m, num_warps, num_stages = (1, 8, 3) if is_gemm1 else (8, 4, 3)
     elif M <= 1152:
         block_m, block_n, block_k = (64, 64, 64) if is_gemm1 else (64, 128, 32)
         group_m, num_warps, num_stages = (1, 8, 3) if is_gemm1 else (8, 4, 3)
     elif M <= 1664:
-        # PAIR deviation: BN 128 -> 64 keeps BK=64 within the smem limit.
-        # BLOCK_SIZE_M pinned to 64 (gemm2's value) for the shared sort.
+        # Keep the PAIR tile narrow enough to fit BK=64 in shared memory.
         block_m, block_n, block_k = (64, 64, 64) if is_gemm1 else (64, 128, 32)
         group_m, num_warps, num_stages = (1, 8, 3) if is_gemm1 else (1, 8, 3)
     elif M <= 2048:
-        # gemm2 128x32 at stages=3 beats stages=1 here (0.619 vs 0.650).
         block_m, block_n, block_k = (128, 64, 64) if is_gemm1 else (128, 128, 32)
         group_m, num_warps, num_stages = (1, 8, 3) if is_gemm1 else (2, 4, 3)
     elif M <= 3072:
         block_m, block_n, block_k = (128, 64, 64) if is_gemm1 else (128, 128, 32)
         group_m, num_warps, num_stages = (1, 8, 3) if is_gemm1 else (8, 4, 3)
     elif M <= 4096:
-        # gemm2 widens to BN=256 with stages=3: 1.042 ms at M=4096 vs
-        # 1.196 ms for the 128x32/stages=1 tile.  BM stays 128 so the shared
-        # token sort is unchanged.
         block_m, block_n, block_k = (128, 64, 64) if is_gemm1 else (128, 256, 32)
         group_m, num_warps, num_stages = (1, 8, 3) if is_gemm1 else (1, 8, 3)
     elif M <= 8192:
-        # Same PAIR smem deviation as above: BN 128 -> 64 keeps BK=64.
-        # Measured 1.600 ms (stages=3) vs 1.720 ms (128,128,32).
         block_m, block_n, block_k = (128, 64, 64) if is_gemm1 else (128, 128, 64)
         group_m, num_warps, num_stages = (1, 8, 3) if is_gemm1 else (8, 4, 1)
     else:
@@ -741,8 +669,7 @@ def reference_fused_experts_fast(hidden_states, w1, w2, topk_weights, topk_ids):
 
 
 def test_reference_equivalence():
-    """The fast reference must agree with the token-loop oracle bit for bit
-    (within fp32 rounding) before it is trusted at large M."""
+    """Check the fast reference against the token-loop oracle on small inputs."""
     torch.manual_seed(1)
     device = "cuda"
     dtype = torch.bfloat16
@@ -762,9 +689,7 @@ def test_reference_equivalence():
 
 
 def test_correctness():
-    """Every tier boundary in _qwen_tp2_config, plus the M=1 and large-M
-    ends.  The tier table is what this file tunes, so a shape that is not
-    listed here is untested."""
+    """Cover both sides of each tile-configuration boundary."""
     torch.manual_seed(0)
     device = "cuda"
     dtype = torch.bfloat16
@@ -841,25 +766,8 @@ def bench(only_m=None):
         print(f"M={M:5d} fused_moe bf16: {ms:.4f} ms")
 
 
-# =============================================================================
-# Two baselines, both driven through their own kernels
-#
-#   flaggems: FlagGems-vllm _metax backend fused_experts_impl, called as-is:
-#             its own 5-kernel pipeline plus the MC550-tuned per-M tiers.
-#   mcoplib : /home/flagos-ly/mcoplib/mcoplib/triton_fused_moe.py — the SGL
-#             GEMM kernel (sgl_fused_moe_kernel) and moe_sum_reduce_triton.
-#             mcoplib ships no orchestration layer (no moe_align_block_size,
-#             no silu_and_mul, no fused_experts_impl), so the pipeline below
-#             assembles it the way SGLang drives those kernels:
-#                 align -> GEMM1 -> silu*mul -> GEMM2 -> moe_sum_reduce
-#             Two choices keep this baseline charitable, i.e. they can only
-#             shrink the TLE speedup:
-#               * alignment reuses the TLE 4-stage align kernel rather than a
-#                 slower stand-in, and
-#               * each stage's tile config is swept over MCOPLIB_CANDIDATES.
-#             BLOCK_SIZE_M is shared by both stages (same token sort), so the
-#             sweep is per-BM with the stages optimised jointly.
-# =============================================================================
+# FlagGems uses its complete MetaX pipeline. The mcoplib baseline supplies
+# GEMM and reduction kernels; _McoplibMoE assembles the surrounding stages.
 
 FLAGGEMS_SRC = os.environ.get("FLAGGEMS_VLLM_SRC", "/home/flagos-ly/FlagGems-vllm/src")
 MCOPLIB_ROOT = os.environ.get("MCOPLIB_ROOT", "/home/flagos-ly/mcoplib")
@@ -967,30 +875,9 @@ def _mcoplib_sum_reduce(input_3d, output, kernel):
 
 
 class _McoplibMoE:
-    """mcoplib GEMM kernels driven the way SGLang drives them.
-
-    What mcoplib actually ships is the GEMM kernel (sgl_fused_moe_kernel) and
-    the reduce kernel.  It has no moe_align_block_size, no silu_and_mul and no
-    fused_experts_impl, and vllm is not installed here, so a benchmark of "the
-    mcoplib baseline" has to supply the rest.  What this class supplies, and
-    why none of it can flatter the TLE numbers:
-
-      align    reuses the TLE 4-stage alignment kernel.  Using the TLE's own
-               align can only make the baseline faster.
-      silu     flaggems silu_and_mul_out, the fused kernel SGLang feeds
-               between the two GEMMs.  Measured faster than a torch chain at
-               every M tested (1.6x at M=1 through 2.3x at M=8192), so the
-               fallback is strictly slower.
-      reduce   mcoplib's own _moe_sum_reduce_kernel.  Its wrapper hardcodes
-               num_warps=16, which is 1024 threads at this backend's 64-wide
-               waves and cannot launch on C550 (CTA cap 512).  Only the warp
-               count is clamped, to 8; BLOCK_DIM/ NUM_STAGE / BLOCK_M and the
-               launch maths are mcoplib's.
-
-    Config search: candidates are tried for real and pruned on failure.  An
-    earlier version pre-filtered on an estimated (BM*BK + BK*BN)*2*stages
-    shared-memory figure; that rejected BM=128 tiles the compiler actually
-    fits, which silently weakened the baseline.  Do not reinstate it.
+    """Run the mcoplib GEMMs and reduction with TLE token alignment and a fused
+    FlagGems SiLU when available. Tune both GEMMs jointly for each shared M tile
+    size. Compile candidates to test feasibility against the shared-memory limit.
     """
 
     def __init__(self, kernels, silu_out):
@@ -1129,9 +1016,7 @@ class _McoplibMoE:
 
 
 def _bench_interleaved(fns, rounds=3, warmup=10, rep=50):
-    """Interleaved measurement: rotate through every closure once per round
-    and take the per-closure median across rounds.  Beats sequential
-    do_bench pairs, which pick up the clock ladder and ordering bias."""
+    """Rotate implementations each round and report per-implementation medians."""
     import triton.testing as testing
     acc = [[] for _ in fns]
     for _ in range(rounds):

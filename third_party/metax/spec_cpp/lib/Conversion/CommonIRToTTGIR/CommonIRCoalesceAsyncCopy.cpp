@@ -1,12 +1,8 @@
 #include "triton/Conversion/CommonIRToTTGIR/CommonIRCoalesceAsyncCopy.h"
-#include "LayoutConversionUtils.h"
-#include "mlir-ext/Dialect/CommonIR/IR/LayoutHintAttrs.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/Matchers.h"
-#include "triton/Conversion/CommonIRToTTGIR/CommonIRLowerTensorTiles.h"
 #include "triton/Conversion/CommonIRToTTGIR/Passes.h"
-#include "triton/Conversion/CommonIRToTTGIR/TensorTileAxisInfo.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
-#include "triton/Dialect/TritonGPU/Transforms/CoalesceUtils.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
@@ -25,7 +21,7 @@ bool isAsyncCopyDestinationSupported(gpu::MemDescType destination) {
 }
 
 gpu::MemDescType getAsyncCopyLinearDestination(gpu::MemDescType destination) {
-  // Match noSwizzleDstTy in LoadStoreOpToLLVM.cpp.
+  // Check lane offsets against the same unswizzled layout used by lowering.
   auto shared =
       cast<gpu::SwizzledSharedEncodingAttr>(destination.getEncoding());
   auto linear = gpu::SwizzledSharedEncodingAttr::get(
@@ -75,7 +71,8 @@ getAsyncCopyMaxVectorSize(gpu::AsyncCopyGlobalToLocalOp copy,
     auto *info = axisInfo.getAxisInfo(mask);
     if (!info || info->getRank() != destination.getRank())
       return reject("cannot prove async-copy mask uniformity");
-    // Lowering permutes the addresses and leaves the masks in their original order.
+    // Lowering permutes the addresses and leaves the masks in their original
+    // order.
     if (shared.getMaxPhase() > 1 &&
         info->getConstancy(dim) < destination.getShape()[dim])
       return reject(
@@ -165,29 +162,6 @@ gpu::BlockedEncodingAttr chooseAsyncCopyLayout(RankedTensorType source,
   return {};
 }
 
-} // namespace
-
-ttg::BlockedEncodingAttr
-getAsyncCopySourcePreference(ttg::AsyncCopyGlobalToLocalOp copy,
-                             ModuleAxisInfoAnalysis &axisInfo) {
-  Value source = copy.getSrc();
-  while (auto convert = source.getDefiningOp<ttg::ConvertLayoutOp>())
-    source = convert.getSrc();
-  if (!isStaticMctleTile(source.getDefiningOp()) ||
-      tile::getExplicitMemoryEncoding(copy) ||
-      llvm::any_of(copy->getOperands(), [](Value v) {
-        return bool(tile::getExplicitValueEncoding(v));
-      }))
-    return {};
-  auto module = copy->getParentOfType<ModuleOp>();
-  auto type = copy.getSrc().getType();
-  return ttg::buildCoalescedEncoding(
-      module.getContext(), axisInfo, copy, ttg::lookupNumWarps(copy),
-      ttg::TritonGPUDialect::getThreadsPerWarp(module),
-      ttg::getCTALayout(type.getEncoding()), ttg::getShapePerCTA(type));
-}
-
-namespace {
 Attribute selectAsyncCopySourceLayout(ttg::AsyncCopyGlobalToLocalOp copy,
                                       ttg::MemDescType destination,
                                       ModuleAxisInfoAnalysis &axisInfo,
@@ -198,8 +172,6 @@ Attribute selectAsyncCopySourceLayout(ttg::AsyncCopyGlobalToLocalOp copy,
     return {};
   };
   auto source = copy.getSrc().getType();
-  if (Attribute preferred = getAsyncCopySourcePreference(copy, axisInfo))
-    source = source.cloneWithEncoding(preferred);
   if (!isa<ttg::BlockedEncodingAttr>(source.getEncoding()) ||
       !isa<ttg::SwizzledSharedEncodingAttr>(destination.getEncoding()))
     return reject("requires blocked source and swizzled shared destination");
@@ -227,8 +199,6 @@ bool canWriteMmaSharedLayout(gpu::AsyncCopyGlobalToLocalOp copy,
       selectAsyncCopySourceLayout(copy, destination, axisInfo, false);
   if (!source)
     return false;
-  // Only change the buffer for MMA if the actual copy can write at least a
-  // word.
   auto type = copy.getSrc().getType().cloneWithEncoding(source);
   unsigned vec = getAsyncCopyVectorSize(type, destination,
                                         axisInfo.getAxisInfo(copy.getSrc()));
@@ -245,7 +215,7 @@ struct CommonIRCoalesceAsyncCopy
         [&](ttg::AsyncCopyGlobalToLocalOp copy) { copies.push_back(copy); });
     if (copies.empty())
       return;
-    ModuleAxisInfoAnalysis axisInfo(module, addTensorTileAxisInfoVisitors);
+    ModuleAxisInfoAnalysis axisInfo(module);
     SmallVector<Attribute> encodings;
     for (auto copy : copies) {
       auto destination = copy.getResult().getType();
@@ -255,14 +225,16 @@ struct CommonIRCoalesceAsyncCopy
         return signalPassFailure();
       encodings.push_back(encoding);
     }
-    // Coalescing examines other uses of the pointer. Finish the analysis before
-    // inserting conversions so all queries see the same IR.
+    // Validate all copies before changing their operands.
     for (auto [copy, encoding] : llvm::zip(copies, encodings)) {
+      OpBuilder builder(copy);
       for (OpOperand &operand : copy->getOpOperands()) {
-        auto type = dyn_cast<RankedTensorType>(operand.get().getType());
-        if (type)
-          operand.set(convertLayout(operand.get(),
-                                    type.cloneWithEncoding(encoding), copy));
+        Value value = operand.get();
+        auto type = dyn_cast<RankedTensorType>(value.getType());
+        if (type && type.getEncoding() != encoding)
+          operand.set(ttg::ConvertLayoutOp::create(
+              builder, value.getLoc(), type.cloneWithEncoding(encoding),
+              value));
       }
     }
   }

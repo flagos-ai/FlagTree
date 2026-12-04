@@ -736,13 +736,7 @@ def fused_recurrent_gated_delta_rule_packed_decode_grouped_hv_kernel(
     REUSE_Q: tl.constexpr,
     GROUPED_SCHEDULE: tl.constexpr,
 ):
-    """Process all value heads sharing one Q/K head in one program.
-
-    The stable kernel launches one program per value head and therefore repeats
-    the K load and K reduction HV/H times.  Qwen3.5-27B has HV/H=3.  This
-    try schedule keeps normalized K live, processes those three value
-    heads sequentially, and optionally keeps normalized Q live as well.
-    """
+    """Process value heads sharing a Q/K head together to reuse normalized K and optionally Q."""
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
     o_k = tl.arange(0, BK)
@@ -1206,20 +1200,9 @@ def fused_recurrent_gated_delta_rule(
     return o, final_state
 
 
-# HAS_EAGLE_TREE_CUSTOM_ATTN_MASK is added to support eagle tree attention mask
-# retrieve_parent_token_ptr: [N, NP2_T], retrieve_next_sibling_ptr: [N, NP2_T]
-# e.g. for a sequence of length 4, the eagle tree attention structure is:
-# retrieve_next_token=[1, 3, -1, -1] -> retrieve_next_token[i]: the 1st child token of token i
-# retrieve_next_sibling=[-1, 2, -1, -1] -> retrieve_next_sibling[i]: the 1st tree sibling token of token i
-# retrieve_parent_token=[n/a, 0, 0, 1] -> retrieve_parent_token[i]: the parent token of token i
-# Tree:
-#    0
-#   / \
-#  1   2
-# /
-# 3
-# When calculating token 3's attention, it should attend to token 1 (parent) and token 0 (grand-parent)
-# When calculating token 2's attention, it should attend to token 0 (parent)
+# For tree decoding, load the parent token's state. If 0 has children 1 and 2
+# and 1 has child 3, token 3 attends to 1 and 0, while token 2 attends only to 0.
+# The lookup tables encode the first child, next sibling and parent of each token.
 @triton.jit(do_not_specialize=["T"])
 def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     q,
@@ -1439,7 +1422,7 @@ def fused_recurrent_gated_delta_rule_update_fwd(
 
     if disable_output_calculation:
         # When output calculation is disabled, allocate minimal tensor
-        o = q.new_empty(NK, 1, 1, 1, 1)  # minimal allocation
+        o = q.new_empty(NK, 1, 1, 1, 1)
     else:
         o = q.new_empty(NK, *v.shape)
 

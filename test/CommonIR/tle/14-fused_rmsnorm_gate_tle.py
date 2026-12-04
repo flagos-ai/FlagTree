@@ -1,114 +1,10 @@
-"""fused RMSNorm + sigmoid gate kernel：TLE / CommonIR 版。
+"""Fused RMSNorm and output gate for GLM-5-Next linear attention on MetaX.
+Each row computes rmsnorm(x) * weight * act(gate), with sigmoid or SiLU.
 
-    算子名称   : fused_rmsnorm_gate
-    Kernel 名称: fused RMSNorm + sigmoid gate kernel
-    算子接口名 : FusedRMSNormGated
-    模型调用点 : GLM-5-Next `Glm5NextLinearAttention.o_norm`（线性注意力输出逐 head 归一化）
-    参考实现   : glm-5-next-sgl.patch: kernels/ops/attention/fla/fused_norm_gate.py
-
-算子语义（GLM-5-Next 线性注意力的 o_norm，逐 head 归一化 + gate）：
-    out = (x * rsqrt(mean(x^2) + eps)) * weight * sigmoid(gate)   # activation="sigmoid"
-    out = (x * rsqrt(mean(x^2) + eps)) * weight * silu(gate)      # activation="swish" / "silu"
-x/gate 形状 [M, D]（M = tokens * value heads，D = head dim，典型 128），bf16/fp16。
-x/gate 必须 contiguous；activation 只接受 sigmoid / swish / silu，未知取值报错。
-
-对照实现与基线口径：
-* gems : flaggems_vllm 库 2-launch 融合组合基线——add_rms_norm（KernelGen 生成，
-         rmsnorm(x1+x2)·w，N≤4096 整行单遍 / 超出走两遍 streaming + 逆序写）
-         + gate_sigmoid_mul（Kimi-K3 output gate 专用单算子，FP32 sigmoid 中间
-         精度，广播 stride），共 2 kernel。这是库内能做到的最强形态：add 与
-         sigmoid·mul 均已各自融合，只差最后一步（add_rms_norm 的输出写回显存
-         再被 gate 读一次 + 两次 launch）。
-         语义对齐说明：本算子无 residual，add_rms_norm 的 x2 喂缓存的 zeros
-         占位（x+0 ≡ x，数学等价，不进 bench 计时），基线因此多读一份全零
-         张量，带宽略吃亏于它——口径已在此注明。
-         swish 档无对应实现（gate_sigmoid_mul 仅支持 sigmoid），本 bench 全档
-         为 sigmoid 不受影响。kernel 代码完整嵌入本文件（仅 import flaggems_vllm
-         的 runtime/utils 基础件），加载失败打印堆栈，gems 列显示 n/a。
-         官方背书链：库内 baseline/gate_sigmoid_mul.py pin 的 native 是
-         vllm.models.kimi_k3.nvidia.mla._gate_sigmoid_mul（带 commit/sha256
-         溯源）——vLLM 官方 Kimi-K3 gate 实现 → flaggems_vllm 移植版 →
-         本文件嵌入版；gate 后乘同族结构，语义与本算子对口。
-         注意：本环境库内无 gate_sigmoid_mul 的 tuned config（调参 yaml
-         缺失，get_tuned_config 返回空），BLOCK_SIZE/warps 取保守定值
-         1024/4——基线未调优，spd_gems 数字相对保守。
-* mcop : mcoplib 库 ops 组合基线——pybind 导出的 vLLM 血统裸 rms_norm
-         （7 参签名 rms_norm(result, input, weight, eps, residual, inv_rms,
-         fuse_params)，后三参可 None/False）+ ATen sigmoid + ATen mul，共 3 kernel。
-         库内 sigmoid 无独立 C++ 单算子（只内联在 recurrent kernel /
-         gate 预计算 kernel 里），走 ATen 通用实现。
-
-与朴素单行 Triton 写法的差异（TLE 改写点）：
-1. 窄 D / 大 M 时一个 program 处理 BM 行，x/gate 整块 load，rstd 沿行内归约，
-   输出整块 store——prefill 档 1.6~3.4x 的来源。
-2. x tile 显式钉布局（BlockEncoding，D 维连续）——与 sigmoid_gating TLE 版的
-   h tile 同一教训：不钉则 layout_tune 由 sum(axis=1) 反推，整行摊到所有 lane，
-   跨 lane 归约代价极高。只在多行块路径上钉。
-3. weight 每行相同，只读一次 [BD] 向量，广播乘。
-4. 按 D/M 分三路（由 MC550 64KB smem 硬限倒推，详见下方路径表）。
-
-用法：
-    python 14-fused_rmsnorm_gate_tle.py               # 精度
-    python 14-fused_rmsnorm_gate_tle.py --benchmark   # 延迟（flaggems_vllm 2-launch + mcoplib 组合基线）
-
-============================ 路径分发（wrapper） ============================
-
-| 条件                    | 路径         | 形态                                    |
-| ----------------------- | ------------ | --------------------------------------- |
-| D > 4096                | loop kernel  | BD=1024 分趟循环，num_stages=1          |
-| D ≥ 512 或 M ≤ 1024     | 单行 kernel  | 每 program 一行，grid=M，1-D tile       |
-| 其余（窄 D、大 M）      | 多行块 kernel| BM 行/program（8/16 自适应），钉布局    |
-
-为什么单行路径不能用多行块：D ≥ 512 时 [BM, BD] 的二维 tile 在 C500 上被
-layout_tune 摊成跨 lane 归约，且寄存器随 BM 线性涨；退化成 1-D [BD] 后
-（每行独立归约，行内连续访存）实测在 D512/D4096/M 小时全面领先，
-D4096 档 116→97us，D512 档 34→28.6us。窄 D（128/256）大 M 时反过来：
-二维块摊薄了 CTA 数，D128 档 21.9→18.6us。
-
-============================ 版本流水 ============================
-
-| 版本 | 改动 | 结果 |
-| ---- | ---- | ---- |
-| v1→v2 | 修三处 bug（weight 占位顺序 / D96 列掩码 / loop 超 smem） | 精度 18/18 |
-| v2.1~v2.3 | wide-D4096 三连修（loop→BM=1→放掉钉布局） | 5978→111.9us |
-| v2.4 | warps 4→8 | 反慢（137.6us），回退 |
-| v2.5 | 定稿 4 warps | wide 111.9us（0.89x） |
-| v2.6 | BM=2 | 打平不赢，保留（无害） |
-| v2.7 | evict_first 缓存提示 | 负优化，撤销 |
-| v3 | block_ptr 重写访存 | 全线小输，回退 |
-| v3.1 | = v2.8 代码 | 上一版定稿 |
-| v4 | 新增 1-D 单行 kernel（D≥512 / M≤1024 走它）；wrapper 去掉热路径上的
-       BlockEncoding 构造、next_power_of_2 与 weight 占位 view | wide 116→97us、
-       D512 34→28.6us、decode 15.5→14.2us |
-| v4.1 | gems 基线列转正：sigmoid 改走 flag_gems metax 后端实现（直接 import，
-       不做全局 enable——enable 会劫持 ATen 污染 aten 列，实测 6-op 从 ~60us
-       炸到 ~900us），基线=库内 3-op 组合 |
-| v4.2 | 基线列调整：删 ATen 列，新增 mcop 列（mcoplib 裸 rms_norm + sigmoid +
-       mul 3-op 组合）；基准=sglang / FlagGems / mcoplib 三条
-| v4.4 | gems 基线列升级：3-op 组合（rms_norm+sigmoid+mul）→ flaggems_vllm
-       2-launch 融合组合（add_rms_norm + gate_sigmoid_mul，kernel 嵌入本文件）。
-       基线变强后 spd_gems 预期整体回落——新口径下赢的才是真赢。x2 喂缓存
-       zeros 占位对齐无 residual 语义（见文件头口径说明）。
-| v4.5 | 修 v4.4 两个启动错误：①删多余的 `import triton.autotune`（该子模块
-       不存在，首跑即 ModuleNotFoundError）；②gate_sigmoid_mul 的 BLOCK_SIZE
-       改为 launch 显式传 1024——本环境 libtuner 不把 tuned config 的
-       BLOCK_SIZE 注入 kwargs，缺省报 "missing BLOCK_SIZE"。add_rms_norm
-       单遍 kernel 本就显式传 BLOCK_SIZE，loop kernel 走标准 triton.autotune
-       注入正常（bench D≤4096 全走单遍，不触）。 |
-| v4.6 | Claude Code 交叉审查后两处加固：①gate_sigmoid_mul 加同秩 assert
-       （嵌入版未移植库的跨 rank 广播 pad，低秩 gate 会被 zip 静默截断——
-       bench 输入恒 [M,D] 同秩，钉死语义）；②BLOCK_SIZE 改条件传（仅当
-       tuned config 为空时显式传 1024，防未来补 yaml 后与 libtuner 注入
-       撞 multiple values）；③文件头口径注释改为"库内无 tuned config，
-       基线未调优"（原"Kimi-K3 workload 域外泛化"说法失实）。测量口径
-       零改动，v4.5 数字不作废。 |
-
-最终战绩（v4.6）：vs FlagGems 2-launch 融合组合 1.22~3.76x、vs mcoplib 3-op
-组合 1.51~11.12x，全档 >1x；精度 18/18。
-
-小 shape 档（decode）的绝对时间被启动开销按住：本机空 kernel 一次 launch 的
-CPU 提交就要 ~12.6us（`torch.empty(1)` 都要 9us），因此 decode 档 15.5→14.2us
-里真正的 kernel 只占 ~1.6us，剩下全是 launch 地板，天花板就是基线那条线。
+Run the script for correctness checks. With --benchmark, the sigmoid path is
+compared with two FlagGems-vLLM launches and three mcoplib/ATen launches.
+The FlagGems residual input is a cached zero tensor: allocation is outside
+the timed call, but the baseline still reads that tensor.
 """
 
 from __future__ import annotations
@@ -124,9 +20,6 @@ import triton
 import triton.language as tl
 import triton.experimental.tle.language as tle
 from triton._common_ir import ENABLED
-
-
-# ============================= TLE kernel =============================
 
 
 @triton.layout_tune()
@@ -145,16 +38,12 @@ def _rmsnorm_gate_kernel(
     rows = pid * BM + tl.arange(0, BM)
     row_mask = rows < M
     d = tl.arange(0, BD)
-    # 列掩码：D 非 2 的幂（如 96）时 BD > D，越界列必须挡住，
-    # 否则 load 垃圾 x 污染 rstd
+    # Mask padded columns so they do not contribute to the sum of squares.
     m = row_mask[:, None] & (d < D)[None, :]
 
-    # x tile 钉布局（D 维连续，行归约不跨 lane）；X_ENC=None 时自扫
-    # （单行/双行路径，钉多行布局反而灾难级变慢）
     x_ptrs = x_ptr + rows[:, None] * D + d[None, :]
     x = tl.load(x_ptrs, mask=m, other=0.0).to(tl.float32)
-    if X_ENC is not None:
-        x = tle.gpu.set_layout(x, X_ENC)
+    x = tle.gpu.set_layout(x, X_ENC)
 
     ss = tl.sum(x * x, axis=1, keep_dims=True) / D
     rstd = 1.0 / tl.sqrt(ss + eps)
@@ -177,9 +66,9 @@ def _rmsnorm_gate_kernel(
     tl.store(o_ptrs, y.to(o_ptr.dtype.element_ty), mask=m)
 
 
-# ==================== D ≥ 512 / 小 M：单行版本 ====================
-# 每 program 一行，tile 是 1-D [BD]：行内归约沿 lane 展开，寄存器只随 BD 线性
-# 增长（不随 BM 翻倍）。D ≥ 512 与 M 小时全面快于二维块版本。
+# One program per row, tile 1-D [BD]: the reduction spreads along the lanes and
+# registers grow with BD only, not BM. Beats the 2-D block for D>=512 and small M
+# (measured 116->97us at D4096, 34->28.6us at D512); narrow D with large M is the reverse.
 
 
 @triton.layout_tune()
@@ -208,7 +97,7 @@ def _rmsnorm_gate_row_kernel(
     tl.store(o_ptr + row * D + d, (y * gate).to(o_ptr.dtype.element_ty), mask=mask)
 
 
-# ==================== D > 4096：循环归约版本 ====================
+# Streaming reduction for D > 4096
 
 
 @triton.layout_tune()
@@ -227,8 +116,6 @@ def _rmsnorm_gate_loop_kernel(
     row_mask = rows < M
     d = tl.arange(0, BD)
 
-    # 第一趟：累加平方和（布局交给 layout_tune 自动扫——大 D 非主战场，
-    # 循环体内 set_layout 反而触发 llir codegen 错误，v1 实测踩坑后移除）
     ss = tl.zeros([BM, 1], dtype=tl.float32)
     for off in range(0, D, BD):
         cols = off + d
@@ -238,7 +125,6 @@ def _rmsnorm_gate_loop_kernel(
         ss += tl.sum(x * x, axis=1, keep_dims=True)
     rstd = 1.0 / tl.sqrt(ss / D + eps)
 
-    # 第二趟：归一化 + gate + 写回
     for off in range(0, D, BD):
         cols = off + d
         m = row_mask[:, None] & (cols[None, :] < D)
@@ -259,17 +145,14 @@ def _rmsnorm_gate_loop_kernel(
                  y.to(o_ptr.dtype.element_ty), mask=m)
 
 
-# ============================= 入口 =============================
-
-
 def _resolve_bm(M):
     if M <= 8192:
         return 8
     return 16
 
 
-# weight=None 时的占位指针。缓存一份，避免每次调用 o.view(-1)[:1] 的
-# 两个 ATen 视图（实测 ~2.8us/次，小 shape 档全在启动开销上，省下来直接可见）。
+# Placeholder pointer for weight=None. Cache it: o.view(-1)[:1] costs two ATen views
+# (~2.8us per call), which is visible on the small (decode) shapes.
 _PLACEHOLDER = {}
 
 
@@ -282,11 +165,7 @@ def _placeholder_weight(device):
 
 
 def _act_swish(activation):
-    """归一化 activation：'sigmoid' → False；'swish'/'silu'（同义）→ True。
-
-    未知取值直接报错——v4.2 及以前只判 == "swish"，传 "silu" 会静默按 sigmoid
-    算，结果错但无任何提示。
-    """
+    """Return True for SiLU (also called swish) and False for sigmoid."""
     a = str(activation).lower()
     if a == "sigmoid":
         return False
@@ -297,14 +176,10 @@ def _act_swish(activation):
 
 def fused_rmsnorm_gated(x, gate, weight=None, eps=1e-6, activation="sigmoid",
                         bm=None, num_warps=None):
-    """FusedRMSNormGated：out = rmsnorm(x) * weight * act(gate)。
-
-    x/gate: [M, D]，D > 4096 走 loop 版（BD=1024 分趟），其余走单块版本。
-    **x/gate/weight 必须是 contiguous**（kernel 全按 row*D+d / +d 平铺取数，
-    切片或 permute 出来的张量会读到错位数据；三条检测开销实测 0.18us）。
-    bm / num_warps 给定时强制走多行块 kernel 并按其调参（仅该路径生效；
-    D > 4096 仍走 loop 路径，二者忽略）。None 时按路径表自动分发。
-    返回 [M, D]，dtype 同 x。
+    """Apply gated RMSNorm to contiguous x and gate [M, D] and an optional contiguous weight.
+    The result has the same shape and dtype as x. For D <= 4096, setting bm
+    selects the multi-row path. num_warps only applies to that path. Wider rows
+    always use the streaming kernel.
     """
     assert ENABLED, "Requires a MetaX FLAGTREE_COMMON_IR build"
     M, D = x.shape
@@ -313,11 +188,11 @@ def fused_rmsnorm_gated(x, gate, weight=None, eps=1e-6, activation="sigmoid",
         raise ValueError(f"仅支持 fp16/bf16，got {x.dtype}")
 
     o = torch.empty_like(x)
-    has_w = weight is not None          # 必须在占位前判：占位后恒非 None，
-    if has_w and weight.numel() != D:   # v1 曾因此把输出内存当 weight 乘
+    has_w = weight is not None          # Judge before the placeholder, which is never None.
+    if has_w and weight.numel() != D:   # v1 skipped this and multiplied the output memory as weight.
         raise ValueError(f"weight 期望 [{D}]，got {tuple(weight.shape)}")
-    # 静默错值防线：kernel 全部按平铺取数，非紧排张量读到的数据错位且不会报错
-    # （实测非连续 x/gate max_abs 4.8、非连续 weight max_abs 14.3，全部 False）
+    # Every kernel indexes flat (row*D+d), so a non-contiguous tensor reads the wrong
+    # data with no error (measured max_abs 4.8 for x/gate, 14.3 for weight).
     if not (x.is_contiguous() and gate.is_contiguous()
             and (not has_w or weight.is_contiguous())):
         raise ValueError(
@@ -325,13 +200,12 @@ def fused_rmsnorm_gated(x, gate, weight=None, eps=1e-6, activation="sigmoid",
             f"gate.stride={tuple(gate.stride())}"
             + (f", weight.stride={tuple(weight.stride())}" if has_w else "")
             + "）；请先 .contiguous()")
-    # = triton.next_power_of_2(D)，内联省掉一次 python 调用（~1us/次）
+    # Inlined next_power_of_2(D) saves a Python call (~1us per invocation).
     BD = min(1 << max(D - 1, 0).bit_length(), 4096)
     if not has_w:
-        weight = _placeholder_weight(x.device)   # kernel 内 HAS_WEIGHT=False 不读
+        weight = _placeholder_weight(x.device)  # HAS_WEIGHT=False: never read in the kernel.
     act_swish = _act_swish(activation)
 
-    # 三路分发见文件头路径表
     if D > 4096:
         BM = bm if bm is not None else _resolve_bm(M)
         BD_LOOP = min(BD, 1024)
@@ -344,7 +218,8 @@ def fused_rmsnorm_gated(x, gate, weight=None, eps=1e-6, activation="sigmoid",
             num_warps=4, num_stages=1,
         )
     elif bm is None and (D >= 512 or M <= 1024):
-        # 单行版：宽 D 或小 M。BD ≤ 1024 时 1 warp 够，再宽加到 2 warp
+        # Single-row path: wide D or small M. One warp suffices for BD <= 1024, wider
+        # tiles take two.
         _rmsnorm_gate_row_kernel[(M,)](
             x, gate, weight, o, M, float(eps),
             D=D, BD=BD,
@@ -355,8 +230,7 @@ def fused_rmsnorm_gated(x, gate, weight=None, eps=1e-6, activation="sigmoid",
     else:
         BM = bm if bm is not None else _resolve_bm(M)
         nw = num_warps if num_warps is not None else (4 if BD >= 1024 else 2)
-        # 钉布局：[BM, BD]，D 维（axis=1）连续，每 lane 拿连续 16 列，行归约沿
-        # lane 内进行——与 sigmoid_gating TLE 版 h tile 的钉法同源。
+        # Within each warp, 16 lanes share each row.
         x_enc = tle.gpu.BlockEncoding([1, 1], [4, 16], [int(nw), 1], [1, 0])
         grid = (triton.cdiv(M, BM),)
         _rmsnorm_gate_kernel[grid](
@@ -369,22 +243,13 @@ def fused_rmsnorm_gated(x, gate, weight=None, eps=1e-6, activation="sigmoid",
     return o
 
 
-# 算子接口名（注册用别名）
 FusedRMSNormGated = fused_rmsnorm_gated
 
 
-# =============================================================================
-# mcoplib 库 ops 组合基线
-#
-# 口径：pybind 导出的 vLLM 血统裸 rms_norm（正式 Python API 全是缝合形态
-# ——residual/fp8 量化/RoPE，裸版只有 pybind 层直接暴露）：
-#   rms_norm(result, input, weight, eps, residual=None, inv_rms=None,
-#            fuse_params=False) -> None
-# weight 必须传 Tensor；组合 ATen sigmoid + ATen mul，共 3 kernel。
-# 库内 sigmoid 无独立 C++ 单算子（triton_fused_sigmoid_gating_delta_rule_update.py
-# 里只内联在 recurrent/gate 预计算 kernel 中），走 ATen 通用实现。
-# 精度已验证（2026-11-10）：max_rel 0.4%，纯 bf16 舍入。
-# =============================================================================
+# mcoplib baseline: the standalone (vLLM-derived) rms_norm is only exposed through
+# pybind -- rms_norm(result, input, weight, eps, residual, inv_rms, fuse_params), with
+# weight required as a Tensor -- combined with ATen sigmoid and mul, 3 kernels.
+# Accuracy verified 2026-11-10: max_rel 0.4%, pure bf16 rounding.
 
 _MCOP = None
 _MCOP_LOADED = False
@@ -404,7 +269,7 @@ def _load_mcoplib():
 
 
 def _rmsnorm_gate_mcop(x, gate, weight=None, eps=1e-6):
-    """mcoplib 组合：mcop.rms_norm + ATen sigmoid + ATen mul。"""
+    """Run mcoplib RMSNorm followed by ATen sigmoid and multiplication."""
     mcop = _load_mcoplib()
     if mcop is None:
         raise RuntimeError("mcoplib 不可用")
@@ -415,28 +280,16 @@ def _rmsnorm_gate_mcop(x, gate, weight=None, eps=1e-6):
     return r * torch.sigmoid(gate)
 
 
-# =============================================================================
-# flaggems_vllm 库 2-launch 融合组合基线
-#
-# 口径：add_rms_norm（KernelGen 生成，rmsnorm(x1+x2)·w）+ gate_sigmoid_mul
-# （Kimi-K3 output gate 专用单算子），共 2 kernel——库内能做到的最强形态。
-# 本算子无 residual：add_rms_norm 的 x2 喂缓存的 zeros 占位（x+0 ≡ x，
-# 数学等价；zeros 在 wrapper 外缓存，分配不进计时），基线因此多读一份
-# 全零张量，带宽略吃亏于它。
-# 两个 kernel 均带 autotune/libtuner（warmup=5/rep=20 与 tuned config），
-# bench 的 warmup 轮数（默认 25）足以覆盖其调参轮。
-# swish 档无对应实现（gate_sigmoid_mul 仅支持 sigmoid）；bench 全档 sigmoid。
-# kernel 代码完整嵌入（来源：flaggems_vllm 仓库，FlagOS Apache-2.0），仅
-# import 其 runtime/utils 基础件——不依赖库内 ops 的导出路径，加载失败
-# 打印堆栈，gems 列显示 n/a，不影响其他列。
-# =============================================================================
+# FlagGems-vLLM 2-launch fused baseline: add_rms_norm (KernelGen) + gate_sigmoid_mul,
+# the strongest form the library can express. Both kernels are embedded here; if the
+# load fails the gems column prints n/a and the other columns are unaffected.
 
 _GEMS2 = None
 _GEMS2_LOADED = False
 
 
 def _load_flaggems_vllm():
-    """加载 flaggems_vllm 基础件并定义 2-launch 组合 kernel；失败返回 None。"""
+    """Load the optional FlagGems-vLLM runtime for the two-kernel baseline."""
     global _GEMS2, _GEMS2_LOADED
     if _GEMS2_LOADED:
         return _GEMS2
@@ -636,8 +489,7 @@ def _build_flaggems_vllm():
         tl.store(O + index, a * sigmoid, mask=mask)
 
     def gate_sigmoid_mul(attn_out, gate):
-        # 嵌入版不实现库的跨 rank 广播 pad（低秩 gate 会被 zip 静默截断）——
-        # 本 bench 输入恒为同秩 [M, D]，用 assert 钉死语义，不触发即零开销。
+        # The embedded gate kernel supports same-rank inputs only.
         assert attn_out.ndim == gate.ndim, (
             "嵌入版 gate_sigmoid_mul 仅支持同秩输入（广播 pad 未移植）"
         )
@@ -668,10 +520,9 @@ def _build_flaggems_vllm():
         )
         width = shape[-1] if shape else 1
         layout_key = f"{shape}:{a_strides}:{g_strides}:{flat}"
-        # BLOCK_SIZE 条件传（1024）：本环境 libtuner 的 tuned config 为空
-        # （yaml 缺失），不会把 BLOCK_SIZE 注入 kwargs，缺省报 "missing
-        # BLOCK_SIZE"。仅当库内无 config 时显式传，防未来补了 yaml 后
-        # 与 libtuner 注入值撞车（multiple values TypeError）。
+        # Pass BLOCK_SIZE only when the tuner has no configuration to inject: libtuner
+        # does not supply one here (yaml missing) and the kernel reports "missing
+        # BLOCK_SIZE". Conditional passing avoids a duplicate-kwarg clash if it appears.
         tuned = runtime.get_tuned_config("gate_sigmoid_mul")
         block = 1024 if not tuned else None
         with torch_device_fn.device(attn_out.device):
@@ -692,13 +543,12 @@ def _build_flaggems_vllm():
     })()
 
 
-# zeros 占位缓存：add_rms_norm 的 x2（无 residual 语义对齐，x+0 ≡ x）。
-# 按 (shape, dtype, device) 缓存，分配不进 bench 计时。
+# Cache the zero residual by shape, dtype and device outside the timed call.
 _GEMS2_ZEROS = {}
 
 
 def _rmsnorm_gate_gems(x, gate, weight=None, eps=1e-6, activation="sigmoid"):
-    """flaggems_vllm 2-launch 组合：add_rms_norm(x, 0, w) + gate_sigmoid_mul。"""
+    """Apply add_rms_norm(x, 0, w) followed by gate_sigmoid_mul."""
     gems2 = _load_flaggems_vllm()
     if gems2 is None:
         raise RuntimeError("flaggems_vllm 不可用")
@@ -715,7 +565,7 @@ def _rmsnorm_gate_gems(x, gate, weight=None, eps=1e-6, activation="sigmoid"):
     return gems2.gate_sigmoid_mul(y, gate)
 
 
-# ============================= fp32 参考 & 自测 =============================
+# FP32 reference and correctness checks
 
 
 def reference(x, gate, weight=None, eps=1e-6, activation="sigmoid"):
@@ -728,14 +578,14 @@ def reference(x, gate, weight=None, eps=1e-6, activation="sigmoid"):
 
 
 ACC_CASES = [
-    (16, 128),          # decode 单 token 16 v-heads
+    (16, 128),          # Single-token decode with 16 value heads
     (4096, 128),        # prefill 4k tokens
     (8192, 128),        # prefill 8k tokens
     (32768, 128),
     (65536, 128),
-    (4096, 96),         # 非 2 幂 head dim
-    (4096, 8192),       # 触发 loop 路径
-    (1000, 128),        # M / BM 双尾块
+    (4096, 96),         # Non-power-of-two head dimension
+    (4096, 8192),       # Streaming reduction
+    (1000, 128),        # Partial row and column tiles
 ]
 
 
@@ -754,7 +604,7 @@ def run_accuracy(atol=1e-2, rtol=1e-2):
                     w = (torch.randn(D, device="cuda", dtype=dtype) * 0.1
                          if use_w else None)
                     ref = reference(x, g, w, activation=act)
-                    # None = 自动分发（含单行 kernel），其余强制多行块 kernel
+                    # None selects the default kernel; explicit block sizes exercise the multi-row kernel.
                     for bm in (None, 4, 8, 16):
                         try:
                             got = fused_rmsnorm_gated(x, g, w, activation=act, bm=bm)
@@ -770,8 +620,7 @@ def run_accuracy(atol=1e-2, rtol=1e-2):
 
 
 BENCH_CASES = [
-    # (name, M, D)：GLM-5-Next Glm5NextLinearAttention.o_norm 的调用量级
-    # D = head_dim = 128，M = tokens × value heads
+    # (name, M, D) for Glm5NextLinearAttention.o_norm, where M = tokens * value heads.
     ("decode-1tok", 16, 128),
     ("decode-4tok", 64, 128),
     ("prefill-4k", 4096, 128),
@@ -798,7 +647,6 @@ def run_benchmark(warmup=25, rep=100):
         g = torch.randn(M, D, device="cuda", dtype=torch.bfloat16)
         w = torch.randn(D, device="cuda", dtype=torch.bfloat16) * 0.1
 
-        # 先验精度
         ref = reference(x, g, w)
         got = fused_rmsnorm_gated(x, g, w)
         assert torch.allclose(got.float(), ref.float(), atol=1e-2, rtol=1e-2), name

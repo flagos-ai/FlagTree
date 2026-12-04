@@ -23,7 +23,9 @@ _SAMPLES = 32
 
 
 def _specialization_key(bundle):
-    """Key the tuning result by JIT specialization and physical device.
+    """Key the tuning result by JIT specialization and device properties.
+
+    Devices without a UUID share results by name and multiprocessor count.
 
     Ordinary JIT specialization already captures compilation assumptions.
     Runtime shapes, strides, scalar values and launch grids do not select
@@ -260,8 +262,6 @@ class LayoutTuner(KernelInterface):
                 identity: executor.submit(self._compile_variant, bundle, variant)
                 for identity, variant in variants.items()
             }
-            # Completion order must not change benchmark order or tie-breaking.
-            # Device loading stays on the caller's thread/current device.
             for identity, future in futures.items():
                 try:
                     candidate = future.result()
@@ -332,8 +332,6 @@ class LayoutTuner(KernelInterface):
                     self.autolayout_results[key] = dict(record, source="disk")
                     return self._remember_winner(kernel_cache, jit_key, winner)
 
-            # Materialize all binaries before benchmarking, keeping compiler
-            # and launcher setup out of the timed regions.
             compiled, failures = self._compile_candidates(bundle)
             if not compiled:
                 self._raise_all_failed(bundle, failures)
@@ -365,8 +363,8 @@ class LayoutTuner(KernelInterface):
                     "benchmark": benchmark,
                 }
                 self._raise_all_failed(bundle, failures)
-            # Manifest order breaks ties among the successful candidates.
-            selected = min(timings, key=timings.get)
+            timed_ids = (v["id"] for v in manifest["variants"] if v["id"] in timings)
+            selected = min(timed_ids, key=timings.__getitem__)
             record = {
                 "version": 1, "selected": selected, "timings_ms": timings, "failures": failures, "benchmark": benchmark
             }

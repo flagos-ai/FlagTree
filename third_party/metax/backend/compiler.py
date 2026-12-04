@@ -184,14 +184,6 @@ class MACAOptions:
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
-def _add_commonir_layout_passes(pm, mod):
-    passes.commonir.add_optimize_shared_layouts(pm)
-    passes.commonir.add_coalesce_async_copy(pm)
-    if mod.get_operation().get_bool_attr("metax.layout_tuned"):
-        passes.commonir.add_optimize_tensor_tile_layouts(pm)
-        passes.commonir.add_lower_tensor_tiles(pm)
-
-
 class MACABackend(BaseBackend):
 
     @staticmethod
@@ -294,7 +286,8 @@ class MACABackend(BaseBackend):
         # optimize TTGIR
         passes.ttgpuir.add_coalesce(pm)
         if COMMON_IR_ENABLED:
-            _add_commonir_layout_passes(pm, mod)
+            passes.commonir.add_optimize_shared_layouts(pm)
+            passes.commonir.add_coalesce_async_copy(pm)
         passes.ttgpuir.add_f32_dot_tc(pm, emuTF32)
         passes.ttgpuir.add_remove_layout_conversions(pm)
         passes.ttgpuir.add_optimize_thread_locality(pm)
@@ -436,8 +429,6 @@ class MACABackend(BaseBackend):
             raise RuntimeError('mxcc_arch is None (not specified)')
         compile_options = ""
         if "commonir-fa-fwd" in scenarios:
-            # Match Gluon's gluon-flashattn-fwd preset. Keep K16 shared-read
-            # base + constant offsets intact across LICM and register allocation.
             compile_options = (" -mllvm -metaxgpu-mma-sched=true -mllvm -map-use-pk-fma=1"
                                " -mllvm -metaxgpu-split-regalloc=true -mllvm -metaxgpu-aggressive-fold=true"
                                " -mllvm -metaxgpu-disable-licm=true ")

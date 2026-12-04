@@ -1,10 +1,10 @@
 // MIT License
 // Copyright (c) 2026 The FlagOS Contributors
-#include "LayoutConversionUtils.h"
+#include "mlir-ext/Dialect/CommonIR/IR/LayoutHintAttrs.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Conversion/CommonIRToTTGIR/CommonIRCoalesceAsyncCopy.h"
 #include "triton/Conversion/CommonIRToTTGIR/Passes.h"
-#include "triton/Conversion/CommonIRToTTGIR/TensorTileAxisInfo.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
@@ -102,7 +102,6 @@ Value getSharedAllocation(Value value) {
   return value;
 }
 
-// Does not mutate IR. Discard the updates if collection or validation fails.
 LogicalResult collectSharedLayoutUpdates(Value allocation, Attribute encoding,
                                          SharedLayoutUpdates &updates) {
   if (!allocation.getDefiningOp<ttg::LocalAllocOp>())
@@ -141,28 +140,18 @@ LogicalResult collectSharedLayoutUpdates(Value allocation, Attribute encoding,
 
 // Express writer orders in allocation coordinates. Use neutral swizzle
 // parameters only to reuse the existing slot/transpose projection rules.
-llvm::DenseMap<Value, Attribute>
-collectWriterOrders(ModuleOp module, ModuleAxisInfoAnalysis &axisInfo) {
+llvm::DenseMap<Value, Attribute> collectWriterOrders(ModuleOp module) {
   llvm::DenseMap<Value, Attribute> orders;
-  auto collect = [&](OpOperand &source, Value destination) {
+  auto collect = [&](Value source, Value destination) {
     Value root = getSharedAllocation(destination);
     if (!root || root.getDefiningOp()->hasAttr("tle.gpu_layout"))
       return;
-    auto type = cast<RankedTensorType>(source.get().getType());
-    Operation *writer = source.getOwner();
-    Attribute preferred;
-    if (auto store = dyn_cast<ttg::LocalStoreOp>(writer))
-      preferred = getTileStoreSourcePreference(store);
-    else if (auto copy = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(writer))
-      preferred = getAsyncCopySourcePreference(copy, axisInfo);
-    if (preferred)
-      type = type.cloneWithEncoding(preferred);
+    auto type = cast<RankedTensorType>(source.getType());
     Attribute order;
     if (auto blocked = dyn_cast<ttg::BlockedEncodingAttr>(type.getEncoding())) {
       auto contiguity = ttg::getContigPerThread(type);
       auto writerOrder = blocked.getOrder();
       unsigned width = contiguity[writerOrder.front()];
-      // A scalar or equally contiguous writer supplies no clear preference.
       if (width > 1 && llvm::all_of(writerOrder.drop_front(), [&](unsigned d) {
             return width > contiguity[d];
           })) {
@@ -173,18 +162,19 @@ collectWriterOrders(ModuleOp module, ModuleAxisInfoAnalysis &axisInfo) {
           order = getSharedSourceEncoding(view, order);
       }
     }
+    // Use a writer order only when all writers have the same clear preference.
     auto [it, inserted] = orders.try_emplace(root, order);
     if (!inserted && it->second != order)
       it->second = Attribute{};
   };
   module.walk([&](Operation *op) {
     if (auto store = dyn_cast<ttg::LocalStoreOp>(op))
-      collect(store->getOpOperand(0), store.getDst());
+      collect(store.getSrc(), store.getDst());
     else if (auto copy = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(op))
-      collect(copy->getOpOperand(0), copy.getResult());
+      collect(copy.getSrc(), copy.getResult());
     else if (auto alloc = dyn_cast<ttg::LocalAllocOp>(op)) {
       if (alloc.getSrc())
-        collect(alloc->getOpOperand(0), alloc.getResult());
+        collect(alloc.getSrc(), alloc.getResult());
     }
   });
   return orders;
@@ -243,6 +233,26 @@ LogicalResult checkSharedAccesses(const SharedLayoutUpdates &updates,
   return success();
 }
 
+void appendTensorSources(Value value, llvm::SmallSetVector<Value, 4> &sources) {
+  if (auto convert = value.getDefiningOp<ttg::ConvertLayoutOp>()) {
+    // A fixed producer may serve different dot ports through conversions.
+    auto fixed = tile::getExplicitValueEncoding(convert.getSrc());
+    if (!fixed || fixed == convert.getType().getEncoding())
+      sources.insert(convert.getSrc());
+    return;
+  }
+  if (auto loop = value.getDefiningOp<scf::ForOp>())
+    value = loop.getTiedLoopRegionIterArg(cast<OpResult>(value));
+  auto arg = dyn_cast<BlockArgument>(value);
+  auto loop =
+      arg ? dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp()) : scf::ForOp{};
+  if (!loop || arg.getArgNumber() == 0)
+    return;
+  unsigned index = arg.getArgNumber() - 1;
+  sources.insert(loop.getInitArgs()[index]);
+  sources.insert(loop.getYieldedValues()[index]);
+}
+
 SmallVector<ttg::LocalLoadOp> collectMmaOperandSharedLoads(Value operand) {
   SmallVector<ttg::LocalLoadOp> loads;
   llvm::SmallSetVector<Value, 4> sources;
@@ -259,7 +269,7 @@ SmallVector<ttg::LocalLoadOp> collectMmaOperandSharedLoads(Value operand) {
 
 void optimizeSharedLayouts(ModuleOp module, ArrayRef<triton::DotOp> dots,
                            ModuleAxisInfoAnalysis &axisInfo) {
-  auto writerOrders = collectWriterOrders(module, axisInfo);
+  auto writerOrders = collectWriterOrders(module);
   // A null encoding marks an allocation whose consumers cannot agree on a
   // supported layout. Keep that allocation unchanged, including all its views.
   llvm::MapVector<Value, Attribute> encodings;
@@ -328,7 +338,7 @@ struct CommonIROptimizeSharedLayoutsPass
     });
     if (dots.empty())
       return;
-    ModuleAxisInfoAnalysis axisInfo(module, addTensorTileAxisInfoVisitors);
+    ModuleAxisInfoAnalysis axisInfo(module);
     optimizeSharedLayouts(module, dots, axisInfo);
   }
 };

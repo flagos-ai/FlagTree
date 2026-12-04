@@ -884,9 +884,7 @@ public:
     if (!srcEnc) {
       return op.emitError("source tensor must have encoding attribute");
     }
-    auto retType = op.getType();
-    if (!retType.getEncoding())
-      retType = retType.cloneWithEncoding(srcEnc);
+    Type retType = op.getType().cloneWithEncoding(srcEnc);
 
     auto newOp = rewriter.replaceOpWithNewOp<tle::ExtractTileOp>(
         op, retType, adaptor.getSrc(), adaptor.getIndex());

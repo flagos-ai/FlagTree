@@ -62,7 +62,7 @@ void init_triton_metax_autolayout(py::module &&m) {
       "Raise ValueError for unsupported dots; return [] if there are no dots.");
   m.def(
       "insert_dot_layout_hints",
-      [](mlir::ModuleOp module, int /*capability*/, int /*numWarps*/,
+      [](mlir::ModuleOp module,
          const std::map<std::string, std::array<mlir::Attribute, 3>> &layouts) {
         llvm::StringMap<mlir::triton::metax::DotLayoutPlan> plans;
         for (const auto &[id, encodings] : layouts)
@@ -79,6 +79,5 @@ void init_triton_metax_autolayout(py::module &&m) {
           throw py::value_error("failed to insert dot layout hints: " +
                                 diagnostics);
       },
-      py::arg("module"), py::arg("capability"), py::arg("num_warps"),
-      py::arg("layouts"));
+      py::arg("module"), py::arg("layouts"));
 }

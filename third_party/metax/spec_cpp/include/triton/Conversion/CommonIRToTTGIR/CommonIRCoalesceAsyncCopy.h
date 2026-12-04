@@ -6,10 +6,6 @@
 
 namespace mlir::triton::metax {
 
-gpu::BlockedEncodingAttr
-getAsyncCopySourcePreference(gpu::AsyncCopyGlobalToLocalOp copy,
-                             ModuleAxisInfoAnalysis &axisInfo);
-
 bool canWriteMmaSharedLayout(gpu::AsyncCopyGlobalToLocalOp copy,
                              gpu::MemDescType destination,
                              ModuleAxisInfoAnalysis &axisInfo);

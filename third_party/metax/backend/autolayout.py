@@ -42,10 +42,10 @@ def compose_kernel_candidates(domains):
     return candidates or [fallback]
 
 
-def insert_dot_layout_candidate(module, candidate, capability, num_warps):
+def insert_dot_layout_candidate(module, candidate):
     """Insert candidate A/B/result anchors in unencoded TTIR."""
     layouts = {dot_id: [plan[key] for key in ("mma", "operand_a", "operand_b")] for dot_id, plan in candidate.items()}
-    metax.autolayout.insert_dot_layout_hints(module, capability, num_warps, layouts)
+    metax.autolayout.insert_dot_layout_hints(module, layouts)
     return module
 
 
@@ -100,7 +100,6 @@ def _make_candidates(module, options, capability, cache):
     domains = metax.autolayout.enumerate_dot_layout_plans(module, capability, options.num_warps)
 
     assignments = compose_kernel_candidates(domains)
-    layout_tuned = ir.builder(module.context).get_bool_attr(True)
     variants, failures = [], []
     for index, assignment in enumerate(assignments):
         selection = {
@@ -110,9 +109,8 @@ def _make_candidates(module, options, capability, cache):
         }
         try:
             variant = module.clone()
-            variant.set_attr("metax.layout_tuned", layout_tuned)
             if assignment:
-                insert_dot_layout_candidate(variant, assignment, capability, options.num_warps)
+                insert_dot_layout_candidate(variant, assignment)
         except Exception as error:
             failures.append({"plans": selection, "error": str(error)})
             logging.getLogger(__name__).warning("CommonIR layout candidate %d failed: %s", index, error)

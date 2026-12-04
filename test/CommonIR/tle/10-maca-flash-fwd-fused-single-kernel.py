@@ -1,19 +1,16 @@
-"""TLE/CommonIR fused FlashAttention forward.
+"""Fused FlashAttention forward for MetaX. Iterate over KV tiles in descending order,
+prefetch K in registers and update the softmax online. Return the output and LSE.
+Supports FP16/BF16, head dimensions 64/128 and bottom-right causal masking
+with unequal sequence lengths and partial tiles.
 
-Uses a descending KV loop, register K prefetch, two N32 score fragments,
-online softmax and output/LSE.
-Register and shared-memory layouts are inferred; no source layout is fixed.
-Q/K/V/O use separate buffers; physical memory reuse
-is left to the compiler. Supports FP16/BF16, D64/D128 and bottom-right causal
-masking, including unequal or non-tile-aligned query/key lengths.
+Use --benchmark to compare with MetaX flash-attn and save a CSV. Both kernels
+share BSHD storage. GPU graph timing excludes compilation, tuning and input
+conversion and measures steady-state latency without flushing L2.
 
-    MACA_VISIBLE_DEVICES=7 python test/CommonIR/tle/10-maca-flash-fwd-fused-single-kernel.py
-
-Add --benchmark to compare this kernel with MetaX flash-attn and save a CSV.
-Benchmark defaults: FP16, B=1, H=32, D=128, dense, Sq=Sk=128..32768.
-Use --causal, --head-dim 64, --seq-len or --kv-len to select other cases.
-Both implementations share BSHD storage; GPU graph timing excludes compilation,
-layout tuning and input conversion. No L2 flush; this measures steady-state latency.
+On C550, setting TRITON_DISABLE_BSM_OFFSET_0=1 before compilation lets the
+backend combine shared loads of V into LDS_B64X2 instructions. For a benchmark
+comparison, unset the variable for the default run (even 0 counts as set) and
+use a separate TRITON_CACHE_DIR for each run.
 """
 
 import argparse
@@ -37,6 +34,28 @@ NUM_WARPS = 4
 LOG2E = 1.4426950408889634
 
 
+def _qo_shared_layout():
+    """Gluon kernel6 Q/O storage: SwizzledSharedLayout(8, 1, 8, [1, 0])."""
+    return tle.gpu.swizzled_shared_layout(8, 1, 8, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0])
+
+
+def _v_layouts(head_dim):
+    # Tensor coordinates are [N32 slot, row in slot, head column].
+    # Each lane owns four adjacent rows across four or eight columns.
+    regs = [[0, 0, 1], [0, 0, 2]]
+    if head_dim == 128:
+        regs.append([0, 0, 4])
+    regs += [[0, 1, 0], [0, 2, 0]]
+    lanes = [[0, 0, (head_dim // 16) << i] for i in range(4)] + [[0, 4, 0], [1, 0, 0]]
+    copy = tle.gpu.distributed_linear_layout(regs, lanes, [[0, 8, 0], [0, 16, 0]], [], [2, 32, head_dim])
+    # Keep each slot contiguous. XOR column bits 1 and 5 in its shared mapping.
+    offsets = [[0, 1, 0], [0, 2, 0], [0, 0, 4], [0, 0, 8], [0, 0, 16], [0, 0, 32],
+               [0, 0, 1], [0, 0, 34], [0, 4, 0], [0, 8, 0], [0, 16, 0]]
+    if head_dim == 128:
+        offsets.append([0, 0, 64])
+    return copy, tle.gpu.shared_linear_layout(offsets + [[1, 0, 0]])
+
+
 @triton.jit
 def _flash_fwd_tile(
     n_block,
@@ -58,11 +77,14 @@ def _flash_fwd_tile(
     first_d,
     k_fragments,
     v_fragments,
+    V_COPY: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
     MASKED: tl.constexpr,
     CAUSAL: tl.constexpr,
+    EVEN_MN: tl.constexpr,
+    NEGATIVE_SCALE: tl.constexpr = False,
 ):
     current_n = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
     n0 = n_block * BLOCK_N + tl.arange(0, 32)
@@ -70,17 +92,15 @@ def _flash_fwd_tile(
 
     k0_smem = k_fragments.slot(0)
     k1_smem = k_fragments.slot(1)
-    k0_smem.store(tle.extract_tile(k_register, (0, 0), [32, BLOCK_D]).permute(1, 0))
-    k1_smem.store(tle.extract_tile(k_register, (1, 0), [32, BLOCK_D]).permute(1, 0))
-    current_v_ptrs = (v_head + current_n[:, None] * v_stride_n + first_d[None, :] * v_stride_d)
+    k_fragments.store(k_register.reshape(2, 32, BLOCK_D).permute(0, 2, 1))
+    rows = n_block * BLOCK_N + tl.arange(0, 2)[:, None] * 32 + tl.arange(0, 32)[None, :]
+    cols = tl.arange(0, BLOCK_D)
+    ptrs = v_head + rows[:, :, None] * v_stride_n + cols[None, None, :] * v_stride_d
+    ptrs = tle.gpu.set_layout(ptrs, V_COPY)
     if MASKED:
-        v_register = tl.load(
-            current_v_ptrs,
-            mask=current_n[:, None] < SK,
-            other=0.0,
-        )
+        v_register = tl.load(ptrs, mask=rows[:, :, None] < SK, other=0.0)
     else:
-        v_register = tl.load(current_v_ptrs)
+        v_register = tl.load(ptrs)
 
     tle.gpu.metax.barrier_shared()
     kt0_for_score = k0_smem.load()
@@ -99,74 +119,67 @@ def _flash_fwd_tile(
     )
 
     if MASKED:
-        point_mask0 = (q_m[:, None] < SQ) & (n0[None, :] < SK)
-        point_mask1 = (q_m[:, None] < SQ) & (n1[None, :] < SK)
         if CAUSAL:
             causal_limit = q_m[:, None] + SK - SQ
-            point_mask0 = point_mask0 & (n0[None, :] <= causal_limit)
-            point_mask1 = point_mask1 & (n1[None, :] <= causal_limit)
+            if EVEN_MN:
+                point_mask0 = n0[None, :] <= causal_limit
+                point_mask1 = n1[None, :] <= causal_limit
+            else:
+                point_mask0 = (q_m[:, None] < SQ) & (n0[None, :] < SK) & (n0[None, :] <= causal_limit)
+                point_mask1 = (q_m[:, None] < SQ) & (n1[None, :] < SK) & (n1[None, :] <= causal_limit)
+        else:
+            point_mask0 = (q_m[:, None] < SQ) & (n0[None, :] < SK)
+            point_mask1 = (q_m[:, None] < SQ) & (n1[None, :] < SK)
         score0 = tl.where(point_mask0, score0 * scale_log2, -float("inf"))
         score1 = tl.where(point_mask1, score1 * scale_log2, -float("inf"))
-    else:
-        score0 = score0 * scale_log2
-        score1 = score1 * scale_log2
 
-    # Store the two N32 V fragments before prefetching the next K tile.
-    v_fragments.slot(0).store(tle.extract_tile(v_register, (0, 0), [32, BLOCK_D]))
-    v_fragments.slot(1).store(tle.extract_tile(v_register, (1, 0), [32, BLOCK_D]))
+    v_fragments.store(tle.gpu.set_layout(v_register, V_COPY))
 
-    has_next = n_block > 0
     next_n_block = max(n_block - 1, 0)
     next_n = next_n_block * BLOCK_N + tl.arange(0, BLOCK_N)
-    next_valid = has_next & (next_n[:, None] < SK)
     next_k_ptrs = (k_head + next_n[:, None] * k_stride_n + first_d[None, :] * k_stride_d)
-    next_k_register = tl.load(next_k_ptrs, mask=next_valid, other=0.0)
+    if EVEN_MN:
+        # Every key tile is in range and the prefetch always sits on a whole
+        # tile, so the 64x128 predicate build and predicated load can go.
+        next_k_register = tl.load(next_k_ptrs)
+    else:
+        has_next = n_block > 0
+        next_valid = has_next & (next_n[:, None] < SK)
+        next_k_register = tl.load(next_k_ptrs, mask=next_valid, other=0.0)
 
-    tile_max = tl.max(tl.maximum(score0, score1), axis=1)
+    # A negative scale reverses the order of unscaled scores.
+    if not MASKED and NEGATIVE_SCALE:
+        tile_max = tl.min(tl.minimum(score0, score1), axis=1)
+    else:
+        tile_max = tl.max(tl.maximum(score0, score1), axis=1)
+    if not MASKED:
+        tile_max *= scale_log2
     tle.gpu.metax.barrier_shared()
     m_ij = tl.maximum(m_i, tile_max)
     if MASKED:
-        row_has_key = (q_m < SQ) & (m_ij != -float("inf"))
-        stable_m = tl.where(row_has_key, m_ij, 0.0)
-        p0_qk = tl.where(
-            point_mask0,
-            tl.exp2(score0 - stable_m[:, None]),
-            0.0,
-        )
-        p1_qk = tl.where(
-            point_mask1,
-            tl.exp2(score1 - stable_m[:, None]),
-            0.0,
-        )
-        alpha = tl.where(row_has_key, tl.exp2(m_i - stable_m), 0.0)
-    else:
+        # score already holds -inf outside the tile, so exp2 drops those
+        # elements without a second mask.  stable_m=0 keeps a fully masked
+        # row at -inf - 0 instead of the NaN of -inf - (-inf).
         row_has_key = m_ij != -float("inf")
+        stable_m = tl.where(row_has_key, m_ij, 0.0)
+    else:
         stable_m = m_ij
-        p0_qk = tl.exp2(score0 - stable_m[:, None])
-        p1_qk = tl.exp2(score1 - stable_m[:, None])
-        alpha = tl.exp2(m_i - stable_m)
 
-    l_i = l_i * alpha + tl.sum(p0_qk + p1_qk, axis=1)
+    alpha = tl.exp2(m_i - stable_m)
     acc_o = acc_o * alpha[:, None]
-    m_i = tl.where(row_has_key, m_ij, m_i)
+    if MASKED:
+        p0_qk = tl.exp2(score0 - stable_m[:, None])
+    else:
+        p0_qk = tl.exp2(tl.fma(score0, scale_log2, -stable_m[:, None]))
+    acc_o = tl.dot(p0_qk.to(v_head.dtype.element_ty), v_fragments.slot(0).load(), acc_o, input_precision="tf32")
+    if MASKED:
+        p1_qk = tl.exp2(score1 - stable_m[:, None])
+    else:
+        p1_qk = tl.exp2(tl.fma(score1, scale_log2, -stable_m[:, None]))
+    acc_o = tl.dot(p1_qk.to(v_head.dtype.element_ty), v_fragments.slot(1).load(), acc_o, input_precision="tf32")
+    l_i = l_i * alpha + tl.sum(p0_qk + p1_qk, axis=1)
+    m_i = m_ij
 
-    p0 = p0_qk.to(v_head.dtype.element_ty)
-    p1 = p1_qk.to(v_head.dtype.element_ty)
-    v00 = v_fragments.slot(0).load()
-    acc_o = tl.dot(p0, v00, acc_o, input_precision="tf32")
-
-    v10 = v_fragments.slot(1).load()
-    acc_o = tl.dot(p1, v10, acc_o, input_precision="tf32")
-
-    # Scheduling hints
-    # config_3/4 retain compiler defaults for shared stores / other instructions.
-    tle.gpu.metax.iglp(config_0=2,  # mxcc instruction-group scheduling mode (0 selects automatically).
-                       config_1=16,  # Prefetched shared-load instructions.
-                       config_2=4,  # MMA instructions between shared-load groups.
-                       config_5=1,  # Shared-load instructions per group.
-                       config_6=1,  # MMA instructions between global loads.
-                       config_7=8,  # MMA instructions between the last shared load and ARRIVE.
-                       )
     return next_k_register, acc_o, m_i, l_i
 
 
@@ -206,9 +219,33 @@ def flash_fwd_hdim128_generic_kernel(
     BLOCK_D: tl.constexpr,
     CAUSAL: tl.constexpr,
     EVEN_MN: tl.constexpr,
+    O_SHARED: tl.constexpr,
+    V_SHARED: tl.constexpr,
+    V_COPY: tl.constexpr,
+    NEGATIVE_SCALE: tl.constexpr = False,
 ):
-    pid_m = tl.program_id(0)
-    pid_bh = tl.program_id(1)
+    if CAUSAL:
+        # Causal CTAs run 1..num_n_blocks key tiles. In the native (m, head) order each
+        # head's longest CTA lands last, so the grid drains with a tail of full-length
+        # CTAs: measured 38% over an equal-work grid at M128/S4096 and 73% at M64/S1024.
+        # Walk head-fastest and diagonal-first so the heavy CTAs start in the first wave;
+        # this permutes the block index only, every CTA still owns its (m, head) tile.
+        grid_m = tl.num_programs(0)
+        grid_bh = tl.num_programs(1)
+        linear = tl.program_id(0) + grid_m * tl.program_id(1)
+        m_rank = linear // grid_bh
+        pid_m = grid_m - 1 - m_rank
+        pid_bh = linear - m_rank * grid_bh
+    else:
+        # Schedule up to four neighboring Q tiles per head before advancing to the next head.
+        grid_m = tl.num_programs(0)
+        grid_bh = tl.num_programs(1)
+        linear = tl.program_id(0) + grid_m * tl.program_id(1)
+        group = linear // (4 * grid_bh)
+        height = min(4, grid_m - 4 * group)
+        within = linear % (4 * grid_bh)
+        pid_m = group * 4 + within % height
+        pid_bh = within // height
     pid_b = pid_bh // H
     pid_h = pid_bh % H
 
@@ -218,7 +255,7 @@ def flash_fwd_hdim128_generic_kernel(
     o_head = o_ptr + pid_b * o_stride_b + pid_h * o_stride_h
     lse_head = lse_ptr + pid_b * lse_stride_b + pid_h * lse_stride_h
 
-    # Leave shared layouts and memory reuse to the compiler.
+    # Q and K use inferred layouts. V has a fixed layout for its wide shared stores.
     q_smem = tle.gpu.alloc((BLOCK_M, BLOCK_D), q_ptr.dtype.element_ty)
 
     q_load_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -248,7 +285,7 @@ def flash_fwd_hdim128_generic_kernel(
         first_valid = (first_n_block >= 0) & (first_n[:, None] < SK)
         k_register = tl.load(first_k_ptrs, mask=first_valid, other=0.0)
 
-    # Load Q through shared memory into MMA registers for reuse in the KV loop.
+    # C prologue: gQ -> rQ -> sQ, then publish and retain the MMA Q fragment.
     q_smem.store(q_register)
     tle.gpu.metax.barrier_shared()
     q_for_score = q_smem.load()
@@ -258,7 +295,7 @@ def flash_fwd_hdim128_generic_kernel(
 
     # Start K/V buffer lifetimes after Q shared-memory reads have finished.
     k_fragments = tle.gpu.alloc((2, BLOCK_D, 32), k_ptr.dtype.element_ty)
-    v_fragments = tle.gpu.alloc((2, 32, BLOCK_D), v_ptr.dtype.element_ty)
+    v_fragments = tle.gpu.alloc((2, 32, BLOCK_D), v_ptr.dtype.element_ty, layout=V_SHARED)
 
     acc_o = tl.zeros((BLOCK_M, BLOCK_D), tl.float32)
     m_i = tl.full((BLOCK_M, ), -float("inf"), tl.float32)
@@ -274,9 +311,15 @@ def flash_fwd_hdim128_generic_kernel(
     else:
         masking_steps: tl.constexpr = 1
 
+    if CAUSAL:
+        tle.gpu.metax.iglp(2, 16, 2, -1, -1, 1, 1, 8)
+    else:
+        tle.gpu.metax.iglp(2, 16, 1, -1, -1, 1, 1, 8)
+    # Keep this dynamic so buffer descriptor inference sees the masked call site.
     masked_blocks = min(active_n_blocks, masking_steps)
-    # Full causal M64 tiles need at most one masked iteration. Execute it
-    # directly; clamp the index for CTAs with no active keys, whose mask is false.
+    # The even causal M64 specialization runs the first masked tile as a straight-line
+    # stage. Clamp the block index only for CTAs with no active keys, whose causal point
+    # mask is then all false. Uneven M64 keeps a dynamic guard; M128 keeps its range.
     if BLOCK_M == 64 and CAUSAL and EVEN_MN:
         n_block = max(first_n_block, 0)
         k_register, acc_o, m_i, l_i = _flash_fwd_tile(
@@ -299,11 +342,13 @@ def flash_fwd_hdim128_generic_kernel(
             first_d,
             k_fragments,
             v_fragments,
+            V_COPY,
             BLOCK_M,
             BLOCK_N,
             BLOCK_D,
             True,
             CAUSAL,
+            EVEN_MN,
         )
     elif BLOCK_M == 64 and masked_blocks > 0:
         n_block = first_n_block
@@ -327,11 +372,13 @@ def flash_fwd_hdim128_generic_kernel(
             first_d,
             k_fragments,
             v_fragments,
+            V_COPY,
             BLOCK_M,
             BLOCK_N,
             BLOCK_D,
             True,
             CAUSAL,
+            EVEN_MN,
         )
 
     if BLOCK_M == 64:
@@ -360,11 +407,13 @@ def flash_fwd_hdim128_generic_kernel(
             first_d,
             k_fragments,
             v_fragments,
+            V_COPY,
             BLOCK_M,
             BLOCK_N,
             BLOCK_D,
             True,
             CAUSAL,
+            EVEN_MN,
         )
 
     for n_iteration in range(masked_blocks, active_n_blocks):
@@ -389,35 +438,42 @@ def flash_fwd_hdim128_generic_kernel(
             first_d,
             k_fragments,
             v_fragments,
+            V_COPY,
             BLOCK_M,
             BLOCK_N,
             BLOCK_D,
             False,
             CAUSAL,
+            EVEN_MN,
+            NEGATIVE_SCALE,
         )
 
     row_has_key = (q_m < SQ) & (l_i > 0.0)
     safe_l = tl.where(row_has_key, l_i, 1.0)
-    out = tl.where(
-        row_has_key[:, None],
-        acc_o / safe_l[:, None],
-        0.0,
-    )
+    # One divide per row plus a [BM, D] multiply, instead of a [BM, D] FP32 divide and a
+    # [BM, D] select: safe_l is exactly 1.0 on masked rows, so the zero fill moves into
+    # the [BM] vector. Round 17.
+    tle.gpu.metax.iglp(0, -1, -1, -1, -1, -1, -1, -1)
+    inv_l = tl.where(row_has_key, 1.0 / safe_l, 0.0)
+    out = acc_o * inv_l[:, None]
     lse = tl.where(
         row_has_key,
         (m_i + tl.log2(safe_l)) * 0.6931471805599453,
         float("inf"),
     )
 
-    # Stage the accumulator in shared memory before the coalesced output store.
-    o_smem = tle.gpu.alloc((BLOCK_M, BLOCK_D), o_ptr.dtype.element_ty)
+    o_smem = tle.gpu.alloc((BLOCK_M, BLOCK_D), o_ptr.dtype.element_ty, layout=O_SHARED)
     tle.gpu.metax.barrier_shared()
     o_smem.store(out.to(o_ptr.dtype.element_ty))
     tle.gpu.metax.barrier_shared()
-    # Let the compiler choose a register layout for the D-contiguous output store.
+    # Leave the register owner open: candidate construction must satisfy both the
+    # shared-memory reader map and the D-contiguous global store, which the user
+    # previously had to encode as a hand-written BlockedLayout.
     out_coalesced = o_smem.load()
 
-    # Build fresh output indices so the store does not inherit the QK row layout.
+    # The shared round trip changes ownership from the PV accumulator to a D-contiguous
+    # global writer. Rebuild offsets and mask in that domain instead of propagating the
+    # QK row layout into the final store.
     o_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     o_d = tl.arange(0, BLOCK_D)
     o_ptrs = (o_head + o_m[:, None] * o_stride_m + o_d[None, :] * o_stride_d)
@@ -456,7 +512,8 @@ def _validate_inputs(q, k, v):
     return batch, heads, seqlen_q, k.shape[2]
 
 
-def launch_flash_fwd(q, k, v, out=None, lse=None, scale=None, causal=False):
+def launch_flash_fwd(q, k, v, out=None, lse=None, scale=None, causal=False, block_m=None, num_stages=2,
+                     pipeline="basic", num_warps=NUM_WARPS):
     batch, heads, seqlen_q, seqlen_k = _validate_inputs(q, k, v)
     head_dim = q.shape[-1]
     if out is None:
@@ -478,8 +535,16 @@ def launch_flash_fwd(q, k, v, out=None, lse=None, scale=None, causal=False):
     if scale is None:
         scale = 1.0 / math.sqrt(head_dim)
 
-    block_m = BM64 if causal and q.dtype == torch.float16 else BM128
+    if block_m is None:
+        short_limit = 1024 if head_dim == 64 else 512
+        # At the crossover, non-causal self-attention benefits from M128
+        # when enough independent heads keep the C550 busy.
+        use_m128_at_limit = not causal and seqlen_q == seqlen_k == short_limit and batch * heads >= 32
+        block_m = BM128 if seqlen_q > short_limit or use_m128_at_limit else BM64
+    if block_m not in (BM64, BM128):
+        raise ValueError("block_m must be 64 or 128")
     grid = (triton.cdiv(seqlen_q, block_m), batch * heads)
+    v_copy, v_shared = _v_layouts(head_dim)
     flash_fwd_hdim128_generic_kernel[grid](
         q,
         k,
@@ -513,12 +578,18 @@ def launch_flash_fwd(q, k, v, out=None, lse=None, scale=None, causal=False):
         BLOCK_N=BN,
         BLOCK_D=head_dim,
         CAUSAL=causal,
-        # Omit boundary masks only when both sequence lengths fill whole tiles.
+        # Mirrors C's Is_even_MN specialization.  Only proven full tiles can
+        # select the dense noncausal load/score path without point masks.
         EVEN_MN=(seqlen_q % block_m == 0 and seqlen_k % BN == 0),
-        num_warps=NUM_WARPS,
-        num_stages=2,
+        NEGATIVE_SCALE=scale < 0,
+        O_SHARED=_qo_shared_layout(),
+        V_COPY=v_copy,
+        V_SHARED=v_shared,
+        num_warps=num_warps,
+        num_stages=num_stages,
         num_ctas=1,
-        pipeline="cpasync",
+        pipeline=pipeline,
+        scenario="commonir-fa-fwd" if pipeline == "basic" and num_stages == 2 else "",
     )
     return out, lse
 
@@ -580,6 +651,11 @@ def _is_maca():
 def test_flash_fwd(dtype, dimension, causal, seq_q, seq_k):
     # Includes tail tiles, unequal lengths, and completely masked causal rows.
     _check(*_make_inputs(1, 2, seq_q, seq_k, dimension, dtype), causal)
+
+
+@pytest.mark.skipif(not _is_maca(), reason="Requires MetaX/MACA with CommonIR")
+def test_flash_fwd_negative_scale():
+    _check(*_make_inputs(1, 2, 128, 128, 64, torch.float16), causal=False, scale=-1.0)
 
 
 @pytest.mark.skipif(not _is_maca(), reason="Requires MetaX/MACA with CommonIR")
