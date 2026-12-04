@@ -49,6 +49,175 @@ unsigned preserveLdsBarrierOrder(llvm::Module *module,
       }
   return count;
 }
+
+// LocalBarrierOp synchronizes shared/register operations, not unrelated VMEM.
+// DTK LLVM 18 conservatively drains VMEM at the generic barrier intrinsic.
+// Preserve its provenance through optimization, then select the same hardware
+// barrier with explicit convergence and memory effects. Global/other barriers
+// keep their intrinsic. Explicit async waits and LDS waits are untouched.
+// Keep synchronous functions on the established native barrier path. This
+// optimization targets outstanding global-to-LDS copies, not GPR loads.
+llvm::Expected<unsigned>
+stripSynchronousBarrierMarkers(llvm::Module *module, const std::string &arch) {
+  if (arch != "gfx936")
+    return 0;
+  auto *marker = module->getFunction("__triton_hcu_local_barrier_marker");
+  if (!marker)
+    return 0;
+  llvm::DenseMap<llvm::Function *, bool> hasAsyncCopy;
+  for (auto &fn : *module)
+    for (auto &block : fn)
+      for (auto &inst : block)
+        if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
+          if (auto *callee = call->getCalledFunction())
+            if (callee->getName().starts_with(
+                    "llvm.amdgcn.raw.ptr.buffer.load.lds") ||
+                callee->getName().starts_with(
+                    "llvm.amdgcn.struct.ptr.buffer.load.lds") ||
+                callee->getName().starts_with("llvm.hcu.raw.buffer.load.lds"))
+              hasAsyncCopy[&fn] = true;
+  llvm::SmallVector<llvm::CallInst *, 8> remove;
+  for (auto *user : marker->users()) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(user);
+    if (!call || call->getCalledFunction() != marker || call->arg_size() != 0)
+      return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                     "invalid HCU local barrier marker use");
+    if (!hasAsyncCopy.lookup(call->getFunction()))
+      remove.push_back(call);
+  }
+  for (auto *call : remove)
+    call->eraseFromParent();
+  if (marker->use_empty())
+    marker->eraseFromParent();
+  return remove.size();
+}
+
+llvm::Expected<unsigned> lowerTaggedLocalBarriers(llvm::Module *module,
+                                                  const std::string &arch) {
+  if (arch != "gfx936")
+    return 0;
+  auto *marker = module->getFunction("__triton_hcu_local_barrier_marker");
+  if (!marker)
+    return 0;
+  llvm::SmallVector<llvm::CallInst *, 8> tags;
+  for (auto *user : marker->users()) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(user);
+    if (!call || call->getCalledFunction() != marker || call->arg_size() != 0)
+      return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                     "invalid HCU local barrier marker use");
+    tags.push_back(call);
+  }
+  unsigned changed = 0;
+  for (auto *tag : tags) {
+    llvm::CallInst *barrier = nullptr;
+    for (auto *inst = tag->getPrevNode(); inst; inst = inst->getPrevNode()) {
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(inst)) {
+        auto *callee = call->getCalledFunction();
+        if (callee && callee->getName() == "llvm.amdgcn.s.barrier") {
+          barrier = call;
+          break;
+        }
+        if (callee && callee->getName() == "llvm.amdgcn.sched.barrier")
+          continue;
+      }
+      if (inst->mayReadOrWriteMemory() || inst->mayHaveSideEffects())
+        break;
+    }
+    if (barrier && barrier->getNumOperandBundles() == 0) {
+      auto isRange = [](llvm::Instruction *inst) {
+        auto *call = llvm::dyn_cast_or_null<llvm::CallInst>(inst);
+        auto *callee = call ? call->getCalledFunction() : nullptr;
+        return callee && callee->getName() == "llvm.amdgcn.sched.barrier" &&
+               call->arg_size() == 1 &&
+               llvm::isa<llvm::ConstantInt>(call->getArgOperand(0));
+      };
+      bool iglp = false;
+      for (auto &inst : *barrier->getParent())
+        if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
+          if (auto *callee = call->getCalledFunction()) {
+            auto name = callee->getName();
+            iglp |= name == "llvm.amdgcn.iglp.opt";
+          }
+      bool paired =
+          isRange(barrier->getPrevNode()) && isRange(barrier->getNextNode());
+      // IGroupLP rebuilds native instruction range edges. Opaque barriers
+      // require the existing AMD full-range contract; permissive MFMA masks
+      // can detach their memory dependencies. Unsupported contracts keep the
+      // conservative intrinsic, as do convergence/deoptimization bundles.
+      if (iglp) {
+        tag->eraseFromParent();
+        continue;
+      }
+      if (!paired) {
+        // Establish AMD's full-range contract even without prior scheduler
+        // hints. Otherwise native scheduling can move publication waits
+        // across preceding MMACs. Keep fences and IGroupLP fallback unchanged.
+        auto *boundary = llvm::Intrinsic::getOrInsertDeclaration(
+            module, llvm::Intrinsic::amdgcn_sched_barrier);
+        llvm::IRBuilder<> before(barrier), after(barrier->getNextNode());
+        before.SetCurrentDebugLocation(barrier->getDebugLoc());
+        after.SetCurrentDebugLocation(barrier->getDebugLoc());
+        before.CreateCall(boundary, {before.getInt32(0)});
+        after.CreateCall(boundary, {after.getInt32(0)});
+        paired = true;
+      }
+      if (paired) {
+        auto *zero = llvm::ConstantInt::get(
+            llvm::Type::getInt32Ty(module->getContext()), 0);
+        llvm::cast<llvm::CallInst>(barrier->getPrevNode())
+            ->setArgOperand(0, zero);
+        llvm::cast<llvm::CallInst>(barrier->getNextNode())
+            ->setArgOperand(0, zero);
+        // Match AMD BlockPingpong's boundary before async_wait. The emitted
+        // LocalBarrier DS0 wait belongs to this publication, not to preceding
+        // MMACs; keep it inside the native scheduling range as well.
+        auto *begin = llvm::cast<llvm::CallInst>(barrier->getPrevNode());
+        auto getWait = [](llvm::Instruction *inst) -> llvm::CallInst * {
+          auto *call = llvm::dyn_cast_or_null<llvm::CallInst>(inst);
+          auto *callee = call ? call->getCalledFunction() : nullptr;
+          if (!callee || callee->getName() != "llvm.amdgcn.s.waitcnt" ||
+              call->arg_size() != 1 || call->getNumOperandBundles() ||
+              !call->getArgOperand(0)->getType()->isIntegerTy(32) ||
+              !llvm::isa<llvm::ConstantInt>(call->getArgOperand(0)))
+            return nullptr;
+          return call;
+        };
+        auto *previous = begin->getPrevNode();
+        if (auto *fence = llvm::dyn_cast_or_null<llvm::CallInst>(previous))
+          if (auto *code =
+                  llvm::dyn_cast<llvm::InlineAsm>(fence->getCalledOperand()))
+            if (code->getAsmString().empty() &&
+                code->getConstraintString() == "~{memory}" &&
+                code->hasSideEffects() && fence->arg_empty() &&
+                !fence->getNumOperandBundles())
+              previous = previous->getPrevNode();
+        auto *wait = getWait(previous);
+        // Canonical gfx936 LocalBarrier wait: vmcnt(63), lgkmcnt(0).
+        if (wait && llvm::cast<llvm::ConstantInt>(wait->getArgOperand(0))
+                            ->getZExtValue() == 0xc07f) {
+          if (auto *asyncWait = getWait(wait->getPrevNode()))
+            wait = asyncWait;
+          begin->moveBefore(wait->getIterator());
+        }
+      }
+      llvm::IRBuilder<> builder(barrier);
+      builder.SetCurrentDebugLocation(barrier->getDebugLoc());
+      auto *code = llvm::InlineAsm::get(barrier->getFunctionType(), "s_barrier",
+                                        "~{memory}", true);
+      auto *call = builder.CreateCall(code);
+      call->setConvergent();
+      call->setDoesNotThrow();
+      barrier->eraseFromParent();
+      ++changed;
+    }
+    // An unrecognized ordering keeps the conservative intrinsic lowering.
+    tag->eraseFromParent();
+  }
+  if (marker->use_empty())
+    marker->eraseFromParent();
+  return changed;
+}
+
 // Preserve independently proved scalar descriptor indices after LLVM O3.
 // Do not scalarize pointer bits or infer uniformity from a tensor/launch shape.
 // The AS1 GEP and resource fields keep their exact per-lane bit values; only
@@ -199,6 +368,188 @@ unsigned preserveBufferLoadByteOffsets(llvm::Module *module,
         0, builder.CreateFreeze(shift->getOperand(0), "buffer.element.offset"));
   }
   return shifts.size();
+}
+
+// Keep ready LDS reads ahead of future direct-to-LDS copies. Older gfx936
+// codegen otherwise schedules the copies first and drains them before the
+// reads, even when the existing pipeline alias scopes prove that their slots
+// differ. This runs after LLVM optimization, under the opt-in local-prefetch
+// hint.
+unsigned preferReadySharedLoads(llvm::Module *module, const std::string &arch) {
+  if (arch != "gfx936")
+    return 0;
+
+  auto isCopy = [](llvm::Instruction &inst) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    auto *fn = call ? call->getCalledFunction() : nullptr;
+    if (!fn || !call->getType()->isVoidTy())
+      return false;
+    return (fn->getName() == "llvm.amdgcn.raw.ptr.buffer.load.lds" &&
+            call->arg_size() == 7) ||
+           (fn->getName() == "llvm.amdgcn.struct.ptr.buffer.load.lds" &&
+            call->arg_size() == 8);
+  };
+  auto isNativeRead = [](llvm::Instruction &inst) {
+    auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    auto *fn = call ? call->getCalledFunction() : nullptr;
+    return fn && fn->getName().starts_with("llvm.hcu.ds.read.m32x16.b16.");
+  };
+  auto isRead = [&](llvm::Instruction &inst) {
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst))
+      return load->getPointerAddressSpace() == 3 && !load->isVolatile() &&
+             !load->isAtomic();
+    return isNativeRead(inst);
+  };
+  auto disjoint = [](llvm::Instruction *copy, llvm::Instruction *read) {
+    auto *scopes = copy->getMetadata(llvm::LLVMContext::MD_alias_scope);
+    auto *noalias = read->getMetadata(llvm::LLVMContext::MD_noalias);
+    if (!scopes || !scopes->getNumOperands() || !noalias)
+      return false;
+    // Require every existing copy scope to be excluded by every ready read.
+    // Never manufacture alias information from pointer arithmetic or tile
+    // sizes.
+    for (const auto &scope : scopes->operands()) {
+      bool found = false;
+      for (const auto &excluded : noalias->operands())
+        found |= scope.get() == excluded.get();
+      if (!found)
+        return false;
+    }
+    return true;
+  };
+
+  unsigned changed = 0;
+  for (auto &fn : *module) {
+    if (fn.getCallingConv() != llvm::CallingConv::AMDGPU_KERNEL)
+      continue;
+    for (auto &block : fn) {
+      auto *branch = llvm::dyn_cast<llvm::BranchInst>(block.getTerminator());
+      if (!branch || !branch->isConditional() ||
+          (branch->getSuccessor(0) != &block &&
+           branch->getSuccessor(1) != &block))
+        continue;
+      // An unrolled loop has several publication/reuse epochs. Alias scopes
+      // are valid for each epoch, not for arbitrary pairs across its barriers.
+      // Partition at every other memory effect, synchronization or terminator;
+      // never move a copy across such a boundary or alter a completion wait.
+      struct Region {
+        llvm::SmallVector<llvm::Instruction *> copies, reads;
+        unsigned matrixOps = 0;
+      };
+      llvm::SmallVector<Region> regions;
+      Region region;
+      auto finish = [&] {
+        if (!region.copies.empty() && !region.reads.empty())
+          regions.push_back(std::move(region));
+        region = Region{};
+      };
+      for (auto &inst : block) {
+        if (isCopy(inst))
+          region.copies.push_back(&inst);
+        else if (isRead(inst))
+          region.reads.push_back(&inst);
+        // A true assumption carries storage facts but executes no memory
+        // operation. Moving a result-free copy later keeps its SSA operands
+        // defined and does not move the assumption or any operation it uses.
+        else if (auto *assume = llvm::dyn_cast<llvm::AssumeInst>(&inst);
+                 assume &&
+                 llvm::isa<llvm::ConstantInt>(assume->getArgOperand(0)) &&
+                 llvm::cast<llvm::ConstantInt>(assume->getArgOperand(0))
+                     ->isOne())
+          continue;
+        else if (inst.isTerminator() || inst.mayReadOrWriteMemory() ||
+                 inst.mayHaveSideEffects())
+          finish();
+        else if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+          if (auto *callee = call->getCalledFunction();
+              callee && callee->getName().starts_with("llvm.hcu.mmac."))
+            ++region.matrixOps;
+        }
+      }
+      finish();
+      for (auto &region : regions) {
+        auto &copies = region.copies;
+        auto &reads = region.reads;
+        if (!copies.back()->comesBefore(reads.back()))
+          continue;
+        bool legal = true;
+        for (auto *copy : copies)
+          for (auto *read : reads)
+            legal &= disjoint(copy, read);
+        if (!legal)
+          continue;
+        // The all-pairs disjoint proof above authorizes movement. The issue
+        // policy below only decides how much of each producer group to keep
+        // in flight; it must never substitute for that proof.
+        auto copyScope = [](llvm::Instruction *copy) {
+          return copy->getMetadata(llvm::LLVMContext::MD_alias_scope);
+        };
+        auto isWideCopy = [](llvm::Instruction *copy) {
+          auto *size = llvm::dyn_cast<llvm::ConstantInt>(
+              llvm::cast<llvm::CallInst>(copy)->getArgOperand(2));
+          return size && size->equalsInt(16);
+        };
+        // Identify a singleton producer followed by a larger producer group,
+        // regardless of how many instructions vectorization used for the
+        // latter.
+        auto companions = llvm::ArrayRef(copies).drop_front();
+        bool keepFirstCopy =
+            companions.size() >= 2 &&
+            copies.front()->comesBefore(reads.front()) &&
+            copyScope(copies.front()) != copyScope(companions.front()) &&
+            llvm::all_of(companions,
+                         [&](auto *copy) {
+                           return copyScope(copy) ==
+                                  copyScope(companions.front());
+                         }) &&
+            llvm::all_of(copies, isWideCopy);
+        auto *schedulingBarrier = llvm::Intrinsic::getOrInsertDeclaration(
+            module, llvm::Intrinsic::amdgcn_sched_barrier);
+        if (keepFirstCopy) {
+          auto isStructured = [](llvm::Instruction *copy) {
+            return llvm::cast<llvm::CallInst>(copy)
+                       ->getCalledFunction()
+                       ->getName() == "llvm.amdgcn.struct.ptr.buffer.load.lds";
+          };
+          // Start the LDS read group before an indexed copy when the
+          // companion copies use raw addressing. Keep the existing producer
+          // order, wait counts and alias proofs. Both sides of the copy
+          // need scheduling fences to preserve the ready-read split.
+          if (reads.size() > 1 && isStructured(copies.front()) &&
+              llvm::none_of(companions, isStructured)) {
+            // This is a target cost heuristic, not a dependence requirement.
+            // Preserve the validated short/long compute split; changing this
+            // threshold needs performance evidence, not an alias proof.
+            constexpr unsigned maxShortMatrixGroup = 16;
+            bool shortGroup =
+                region.matrixOps > 0 && region.matrixOps <= maxShortMatrixGroup;
+            auto *read = shortGroup ? reads.back() : reads[reads.size() / 2];
+            llvm::IRBuilder<> split(read);
+            auto *beforeCopy =
+                split.CreateCall(schedulingBarrier, {split.getInt32(0)});
+            copies.front()->moveAfter(beforeCopy);
+            split.CreateCall(schedulingBarrier, {split.getInt32(0)});
+          } else {
+            llvm::IRBuilder<> beforeRead(reads.front());
+            beforeRead.CreateCall(schedulingBarrier, {beforeRead.getInt32(0)});
+          }
+        }
+        // These copies have no SSA result. Moving them later retains all
+        // operand definitions and their original relative order.
+        auto *lastRead = reads.back();
+        llvm::IRBuilder<> builder(lastRead->getNextNode());
+        auto *fence =
+            builder.CreateCall(schedulingBarrier, {builder.getInt32(0)});
+        llvm::Instruction *after = fence;
+        for (auto *copy : llvm::ArrayRef(copies).drop_front(keepFirstCopy)) {
+          copy->moveAfter(after);
+          after = copy;
+        }
+        ++changed;
+      }
+    }
+  }
+  return changed;
 }
 
 namespace {

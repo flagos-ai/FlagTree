@@ -202,6 +202,127 @@ def test_mmac_wave_partition_options(arch, warps, m):
         HIPOptions(arch=arch, num_warps=warps, mmac_warps_m=m)
 
 
+@triton.jit
+def _async_load_policy_pingpong_matmul(A, B, C, STAGES: tl.constexpr):
+    m = tl.program_id(0) * 128 + tl.arange(0, 128)
+    n = tl.program_id(1) * 128 + tl.arange(0, 128)
+    k = tl.arange(0, 32)
+    acc = tl.zeros((128, 128), tl.float32)
+    for i in tl.range(0, 32, num_stages=STAGES):
+        rk = i * 32 + k
+        a = tle.load(A + m[:, None] * 1024 + rk[None, :], (m[:, None] < 1024) & (rk[None, :] < 1024), 0, is_async=True)
+        b = tle.load(B + rk[:, None] * 1024 + n[None, :], (rk[:, None] < 1024) & (n[None, :] < 1024), 0, is_async=True)
+        acc = tl.dot(a, b, acc)
+    tl.store(C + m[:, None] * 1024 + n[None, :], acc, (m[:, None] < 1024) & (n[None, :] < 1024))
+
+
+@pytest.mark.parametrize("stages", [3, 4])
+@pytest.mark.parametrize("global_async", [False, True])
+def test_async_pingpong_requires_tail_wait(monkeypatch, stages, global_async):
+    captured = []
+
+    def capture(mod, metadata, options):
+        captured.append(str(mod))
+        raise _LoweringFinished
+
+    monkeypatch.setattr(knobs.hcu, "use_block_pingpong", True)
+    monkeypatch.setattr(knobs.hcu, "use_async_copy", global_async)
+    monkeypatch.setattr(HIPBackend, "make_llir", staticmethod(capture))
+    source = ASTSource(
+        _async_load_policy_pingpong_matmul,
+        signature={"A": "*bf16", "B": "*bf16", "C": "*bf16"},
+        constexprs={"STAGES": stages},
+        attrs={(i, ): [("tt.divisibility", 16), ("tt.pointer_range", 32)]
+               for i in range(3)},
+    )
+    # TTGIR verification must succeed without initializing a GPU. In the
+    # four-stage case the old transform moved local_load above its wait token.
+    with pytest.raises(_LoweringFinished):
+        triton.compile(source, target=GPUTarget("hip", "gfx936", 64),
+                       options={"num_warps": 8, "num_stages": stages, "optimize_epilogue": False})
+    ir = captured[0]
+    assert "buffer_load_to_local" in ir or "async_copy_global_to_local" in ir
+    # Preserve the supported three-stage optimization; four stages retain
+    # their ordinary valid software pipeline without asymmetric pingpong.
+    assert ("hcug.cond_barrier" in ir) == (stages == 3)
+
+
+def _async_load_policy_dot_inputs_are_loop_carried(ir):
+    header = next(line for line in ir.splitlines() if "scf.for " in line)
+    args = header.split("iter_args(", 1)[1].split(") ->", 1)[0]
+    carried = set(re.findall(r"(%[\w.$]+)\s*=", args))
+    dot = next(line for line in ir.splitlines() if "tt.dot " in line)
+    operands = re.search(r"tt.dot\s+(%[\w.$]+),\s*(%[\w.$]+),", dot)
+    return all(value in carried for value in operands.groups())
+
+
+@pytest.mark.parametrize("global_async", [False, True])
+@pytest.mark.parametrize("block_ptr", [False, True])
+def test_local_prefetch_carries_dot_operands(monkeypatch, global_async, block_ptr):
+    monkeypatch.setattr(knobs.hcu, "use_async_copy", global_async)
+    monkeypatch.setattr(knobs.hcu, "use_block_pingpong", False)
+    # Explicit synchronous policies must override even a global async default.
+    baseline = _async_load_policy_ttgir(monkeypatch, False, False, block_ptr)
+    prefetched = _async_load_policy_ttgir(monkeypatch, False, False, block_ptr, schedule_hint="local-prefetch")
+    assert not _async_load_policy_dot_inputs_are_loop_carried(baseline)
+    assert _async_load_policy_dot_inputs_are_loop_carried(prefetched)
+    # Both paths use one LDS tile per operand. The opt-in adds VGPR prefetch,
+    # rather than increasing the shared allocation to two buffers.
+    allocs = [line for line in prefetched.splitlines() if "ttg.local_alloc " in line]
+    assert len(allocs) == 2
+    assert all(re.search(r"!ttg.memdesc<(?:1x)?64x64xbf16,", line) for line in allocs)
+
+
+@pytest.mark.parametrize("arch,stages,policies", [
+    ("gfx936", 2, (True, True)),
+    ("gfx936", 2, (True, False)),
+    ("gfx936", 2, (False, True)),
+    ("gfx936", 4, (False, False)),
+    ("gfx938", 2, (False, False)),
+])
+def test_local_prefetch_preserves_unsupported_paths(monkeypatch, arch, stages, policies):
+    monkeypatch.setattr(knobs.hcu, "use_async_copy", False)
+    monkeypatch.setattr(knobs.hcu, "use_block_pingpong", False)
+    baseline = _async_load_policy_ttgir(monkeypatch, *policies, False, arch=arch, num_stages=stages)
+    prefetched = _async_load_policy_ttgir(monkeypatch, *policies, False, arch=arch, num_stages=stages,
+                                          schedule_hint="local-prefetch")
+    # Compare generated operations, not merely the presence of the opt-in attr.
+    prefetched = re.sub(r'"?ttg\.hcu\.local_prefetch"?\s*=\s*1\s*:\s*i32,?\s*', "", prefetched)
+    assert prefetched == baseline
+
+
+@pytest.mark.parametrize("num_warps,stages", [(4, 2), (4, 3), (4, 4), (8, 2)])
+@pytest.mark.parametrize("global_async", [False, True])
+def test_async_pingpong_copy_supply_outside_transform_domain(monkeypatch, num_warps, stages, global_async):
+    captured = []
+
+    def capture(mod, metadata, options):
+        captured.append(str(mod))
+        raise _LoweringFinished
+
+    monkeypatch.setattr(knobs.hcu, "use_buffer_ops", True)
+    monkeypatch.setattr(knobs.hcu, "use_block_pingpong", True)
+    monkeypatch.setattr(knobs.hcu, "use_async_copy", global_async)
+    monkeypatch.setattr(HIPBackend, "make_llir", staticmethod(capture))
+    source = ASTSource(
+        _async_load_policy_pingpong_matmul,
+        signature={"A": "*bf16", "B": "*bf16", "C": "*bf16"},
+        constexprs={"STAGES": stages},
+        attrs={(i, ): [("tt.divisibility", 16), ("tt.pointer_range", 32)]
+               for i in range(3)},
+    )
+    with pytest.raises(_LoweringFinished):
+        triton.compile(
+            source,
+            target=GPUTarget("hip", "gfx936", 64),
+            options={"num_warps": num_warps, "num_stages": stages, "optimize_epilogue": False},
+        )
+    assert len(captured) == 1
+    assert "buffer_load_to_local" in captured[0]
+    assert "hcug.cond_barrier" not in captured[0]
+
+
+# async movement
 import torch
 
 
@@ -300,3 +421,92 @@ def test_wave_barrier_only_unchanged(tmp_path):
     before = str(module)
     assert hcu.preserve_lds_barrier_order(module, 'gfx936') == 0
     assert str(module) == before
+
+
+# sync prefetch
+
+
+@triton.jit
+def _sync_prefetch_mm(A, B, C, STAGES: tl.constexpr, AA: tl.constexpr, AB: tl.constexpr, VOLATILE: tl.constexpr):
+    m = tl.program_id(0) * 64 + tl.arange(0, 64)
+    n = tl.program_id(1) * 64 + tl.arange(0, 64)
+    k = tl.arange(0, 64)
+    acc = tl.zeros((64, 64), tl.float32)
+    for i in tl.range(0, 5, num_stages=STAGES):
+        ap = A + m[:, None] * 320 + (i * 64 + k)[None, :]
+        bp = B + (i * 64 + k)[:, None] * 128 + n[None, :]
+        if VOLATILE:
+            a = tl.load(ap, volatile=True)
+        elif AA is None:
+            a = tl.load(ap)
+        else:
+            a = tle.load(ap, is_async=AA)
+        if AB is None:
+            b = tl.load(bp)
+        else:
+            b = tle.load(bp, is_async=AB)
+        acc = tl.dot(a, b, acc)
+    tl.store(C + m[:, None] * 128 + n[None, :], acc)
+
+
+class _Captured(Exception):
+    pass
+
+
+@pytest.mark.parametrize('dtype', ['fp16', 'bf16'])
+@pytest.mark.parametrize('stages,hint,aa,ab,volatile,local,global_,kpack', [
+    (2, 'local-prefetch', False, False, False, 2, 0, 1),
+    (3, 'local-prefetch', False, False, False, 2, 2, 1),
+    (3, 'local-prefetch', None, None, False, 2, 2, 1),
+    (3, 'local-prefetch', None, None, False, 2, 2, 2),
+    (3, 'none', False, False, False, 0, 0, 1),
+    (3, 'local-prefetch', True, True, False, 0, 0, 1),
+    (3, 'local-prefetch', True, False, False, 0, 0, 1),
+    (3, 'local-prefetch', False, True, False, 0, 0, 1),
+    (3, 'local-prefetch', False, False, True, 0, 0, 1),
+])
+def test_public_sync_prefetch(dtype, stages, hint, aa, ab, volatile, local, global_, kpack, monkeypatch, tmp_path):
+    pytest.importorskip('triton.backends.hcu.compiler_hcu')
+    from triton.compiler.compiler import make_backend
+    instance = make_backend(GPUTarget('hip', 'gfx936', 64))
+    captured = []
+
+    def capture(module, metadata, options):
+        captured.append(module.str())
+        raise _Captured
+
+    monkeypatch.setattr(knobs.cache, 'dir', str(tmp_path / 'cache'))
+    monkeypatch.setattr(knobs.hcu, 'use_buffer_ops', True)
+    monkeypatch.setattr(knobs.hcu, 'use_async_copy', False)
+    monkeypatch.setattr(knobs.hcu, 'use_block_pingpong', False)
+    monkeypatch.setattr(knobs.hcu, 'use_in_thread_transpose', False)
+    monkeypatch.setattr(type(instance), 'make_llir', staticmethod(capture))
+    source = ASTSource(
+        _sync_prefetch_mm,
+        signature={p: '*' + dtype
+                   for p in ['A', 'B', 'C']},
+        constexprs={'STAGES': stages, 'AA': aa, 'AB': ab, 'VOLATILE': volatile},
+        attrs={(i, ): [('tt.divisibility', 16), ('tt.pointer_range', 32)]
+               for i in range(3)},
+    )
+    with pytest.raises(_Captured):
+        triton.compile(
+            source, target=GPUTarget('hip', 'gfx936', 64), options={
+                'num_warps': 4, 'num_stages': stages, 'mmac_transposed': True, 'schedule_hint': hint, 'kpack': kpack
+            })
+    assert len(captured) == 1
+    text = captured[0]
+    aliases = dict(re.findall(r'^(#\w+)\s*=\s*([^\n]+)', text, re.M))
+    loops = [line for line in text.splitlines() if 'scf.for ' in line]
+    assert len(loops) == 1
+    header = loops[0]
+    actual_local = header.count('#ttg.dot_op<')
+    for alias, encoding in aliases.items():
+        if encoding.startswith('#ttg.dot_op<'):
+            actual_local += len(re.findall(re.escape(alias) + r'(?=[,> ])', header))
+    assert actual_local == local
+    definitions = dict(re.findall(r'^\s*(%[\w.$]+)\s*=\s*([\w.]+)', text, re.M))
+    initial = re.search(r'iter_args\((.*?)\)\s*->', header)[1]
+    values = re.findall(r'%[\w.$]+\s*=\s*(%[\w.$]+)', initial)
+    actual_global = sum(definitions.get(v) == 'hcug.buffer_load' for v in values)
+    assert actual_global == global_

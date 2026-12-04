@@ -883,7 +883,7 @@ def test_async_descriptor_accepts_aligned_loop_induction_in_both_orders():
     assert kernel.asm["ttgir"].count("hcug.matrix_load_to_local") >= 2
 
 
-@pytest.mark.parametrize("stages,slots", [(4, 4), (5, 8), (6, 8)])
+@pytest.mark.parametrize("stages,slots", [(4, 2), (5, 4), (6, 8)])
 def test_async_descriptor_ring_covers_the_scheduled_matrix_writes(stages, slots):
     source = ASTSource(
         _matrix_descriptor_preservation_aligned_loop_descriptor_dot,
