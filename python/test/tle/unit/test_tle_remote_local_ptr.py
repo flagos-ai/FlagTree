@@ -108,6 +108,6 @@ def test_remote_pointer_without_space_requires_flagcx():
 
 
 @pytest.mark.skipif(not _is_gcu(), reason="Enflame backend heuristic")
-def test_flagcx_ops_still_require_bitcode():
-    assert _requires_flagcx('"tle.node_put"(%a, %b) : (tensor<64x!tt.ptr<f32>>, i32) -> ()') is True
-    assert _requires_flagcx('"tle.distributed_barrier"() : () -> ()') is True
+@pytest.mark.parametrize("op", ["remote_put", "remote_get", "distributed_barrier"])
+def test_flagcx_ops_still_require_bitcode(op):
+    assert _requires_flagcx(f'"tle.{op}"() : () -> ()') is True

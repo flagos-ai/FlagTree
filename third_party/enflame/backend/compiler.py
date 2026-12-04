@@ -192,8 +192,8 @@ def _uses_tle_distributed(mod):
             "tle.get_num_pes",
             "tle.get_world_rank",
             "tle.signal",
-            "tle.node_put",
-            "tle.node_get",
+            "tle.remote_put",
+            "tle.remote_get",
     )):
         return True
     # Remote pointers only need FlagCX when they target the network. The cluster

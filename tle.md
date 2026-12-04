@@ -493,12 +493,11 @@ def remote(
                                # defaults to "cluster"
     dtype=None,                # tl.dtype; optional on cluster path, inferred when omitted;
                                # required on device/node paths
-    offset=None,               # Python int or scalar integer tensor; required on device path;
-                               # unsupported on cluster/node paths (omit)
-    coopkind=None,             # optional on node path: "thread" | "warp" | "block" or GroupKind;
-                               # default GroupKind.BLOCK; unsupported on cluster/device paths (omit)
-    context_id=0,              # optional on node path: compile-time int in [0, INT32_MAX], default 0;
-                               # unsupported on cluster/device paths (omit)
+    offset=None,               # Python int or scalar integer tensor, required for direct device access
+    coopkind=None,             # optional for FlagCX put/get, one of "thread" | "warp" | "block" or GroupKind
+                               # defaults to GroupKind.BLOCK
+    context_id=0,              # optional for FlagCX put/get, compile-time int in [0, INT32_MAX], default 0
+    mode=None,                 # "transfer" explicitly selects FlagCX put/get for device space
 ):
     """
     For cluster, a pointer input returns a cluster remote pointer and a buffered_tensor
@@ -515,7 +514,7 @@ The cluster path targets shared-memory access across blocks within one thread bl
 - A shared-memory pointer (scalar or tensor): returns a remote pointer in the cluster address space directly, usable in `tl.load` / `tl.store`; a block-tensor input keeps its shape.
 - A tle buffered_tensor: returns a remote-marked buffer; materialize remote pointer views with `tle.gpu.local_ptr(...)`.
 
-`shard_id` is the id of the target block inside the cluster; with `scope`, coordinates are linearized through the mesh, and launch cluster dimensions are inferred from that mesh (requiring `num_ctas=1`, one program per block). For pointers already in cluster-shared space, `shard_id=0` returns the local access as-is. The cluster / device paths do not support the node-only arguments `coopkind` / `context_id`.
+`shard_id` is the id of the target block inside the cluster; with `scope`, coordinates are linearized through the mesh, and launch cluster dimensions are inferred from that mesh (requiring `num_ctas=1`, one program per block). For pointers already in cluster-shared space, `shard_id=0` returns the local access as-is.
 
 Example (read a SMEM tile from a neighbor block):
 
@@ -528,9 +527,9 @@ vals = tl.load(remote_ptr)
 
 ###### Device Path (intra-node cross-GPU communication, NVLink P2P)
 
-The device path targets direct memory access between GPUs within one node through a FlagCX registered window (symmetric memory, NVLink P2P). Like the node path, `tensor` is the `DistributedRtContext` returned by `create_dist_tensor`, but the returned remote pointer lives in the ordinary global address space, and the `offset` argument is **required** — it fixes the element offset inside the remote window (Python int or scalar integer tensor, normalized to i64 internally).
+By default, the device path accesses memory directly between GPUs within one node through a FlagCX registered window (symmetric memory, NVLink P2P). Pass the `DistributedRtContext` returned by `create_dist_tensor` as `tensor`. The returned remote pointer lives in the ordinary global address space. This path requires `offset`, the element offset inside the remote window (Python int or scalar integer tensor, normalized to i64 internally).
 
-Key difference from the node path: the device-path remote pointer is an ordinary global pointer, so subsequent `tl.load` / `tl.store` support arbitrary tiled / multi-dimensional access with **no "contiguous transfer only" restriction**; the offset base is fixed once by `offset`, and further pointer arithmetic behaves like normal global-pointer math.
+Direct pointer access supports tiled and multidimensional `tl.load` and `tl.store`. The `offset` sets the base for subsequent global pointer arithmetic.
 
 Example (scatter a local input shard to a peer GPU in the same node):
 
@@ -543,6 +542,8 @@ scatter_ptrs = (remote_base +
                 (scatter_row + row_offs[:, None]) * N + input_col + col_offs[None, :])
 tl.store(scatter_ptrs, values, mask=scatter_row_mask & col_mask)
 ```
+
+On the NVIDIA backend, set `FLAGCX_LOAD=ON` or pass `mode="transfer"` to compile a paired `tl.load` and `tl.store` in `space="device"` into an intra-node FlagCX put/get. Use a node-local rank for `shard_id` and add element offsets to the returned pointer. The copy follows the same contiguous-range and load/store pairing constraints as the node path below.
 
 ###### Node Path (inter-node communication, FlagCX/RDMA)
 

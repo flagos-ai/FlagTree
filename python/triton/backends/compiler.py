@@ -107,6 +107,9 @@ class BaseBackend(metaclass=ABCMeta):
         """Create the initial IR module for this backend."""
         return src.make_ir(self.target, options, codegen_fns, module_map, context)
 
+    def set_env_option_defaults(self, options: dict) -> None:
+        """Resolve environment-dependent options before checking the JIT cache."""
+
     # flagtree tileir: allow backend-specific TensorDescriptor cache specialization.
     @staticmethod
     def get_tensor_descriptor_specialization(arg):
