@@ -90,6 +90,12 @@ class HIPOptions:
     # 3: mmac transpose
     # 4: mmac interleave and transpose
     mmac_layout_force: int = -1
+    # 0 keeps the heuristic; otherwise split CTA waves as [M, num_warps/M].
+    mmac_warps_m: int = 0
+    # Permit native accumulator-tile transpose on eligible gfx936 dots.
+    mmac_transposed: bool = False
+    # Allow paired columns in eligible transposed legacy MMAC layouts.
+    mmac_pair_columns: bool = False
 
     async_copy_use_single_buffer: bool = True
 
@@ -136,6 +142,7 @@ class HIPOptions:
     def __post_init__(self):
         object.__setattr__(self, "schedule_hint", ",".join(_schedule_hints(self.schedule_hint)) or "none")
         boolean_options = (
+            "mmac_pair_columns",
         )
         for name in boolean_options:
             if type(getattr(self, name)) is not bool:
@@ -146,11 +153,20 @@ class HIPOptions:
             for name in gfx936_options:
                 if getattr(self, name):
                     raise ValueError(f"{name} requires gfx936")
+        if self.mmac_pair_columns and (self.arch != "gfx936" or not self.mmac_transposed):
+            raise ValueError("mmac_pair_columns requires transposed legacy MMAC on gfx936")
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
         object.__setattr__(self, 'warp_size', warp_size)
         assert self.num_warps > 0 and (self.num_warps & (self.num_warps - 1)) == 0, \
             "num_warps must be a power of 2"
+        if self.mmac_transposed and self.arch != "gfx936":
+            raise ValueError("mmac_transposed is supported only on gfx936")
+
+        if self.mmac_warps_m:
+            m = self.mmac_warps_m
+            if (self.arch != "gfx936" or m < 1 or m & (m - 1) or m > self.num_warps or self.num_warps % m):
+                raise ValueError("mmac_warps_m requires gfx936 and a power-of-two divisor of num_warps")
 
         if (self.arch == 'gfx950') and (self.kpack != 1):
             warnings.warn(
@@ -463,6 +479,12 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def make_ttgir(mod, metadata, options):
+        if options.mmac_transposed:
+            mod.set_attr("ttg.hcu.mmac_transposed", ir.builder(mod.context).get_int32_attr(1))
+        if options.mmac_warps_m:
+            mod.set_attr("ttg.hcu.mmac_warps_m", ir.builder(mod.context).get_int32_attr(options.mmac_warps_m))
+        if options.mmac_pair_columns:
+            mod.set_attr("ttg.hcu.mmac_pair_columns", ir.builder(mod.context).get_bool_attr(True))
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         # Fuse node transfers before inserting the implicit runtime arguments,
