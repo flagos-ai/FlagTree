@@ -95,11 +95,92 @@ def _async_load_policy_ttgir(monkeypatch, async_a, async_b, block_ptr, **options
     return captured[0]
 
 
+@pytest.mark.parametrize("global_async", [False, True])
+@pytest.mark.parametrize("per_op", [None, False, True])
+@pytest.mark.parametrize("block_ptr", [False, True])
+def test_async_load_override(monkeypatch, global_async, per_op, block_ptr):
+    monkeypatch.setattr(knobs.hcu, "use_async_copy", global_async)
+    ir = _async_load_policy_ttgir(monkeypatch, per_op, per_op, block_ptr)
+    has_async = "async_copy_global_to_local" in ir or "buffer_load_to_local" in ir
+    assert has_async == (global_async if per_op is None else per_op)
+
+
+@pytest.mark.parametrize("global_async", [False, True])
+@pytest.mark.parametrize("other_policy", [None, False])
+def test_mixed_load_policies(monkeypatch, global_async, other_policy):
+    monkeypatch.setattr(knobs.hcu, "use_async_copy", global_async)
+    ir = _async_load_policy_ttgir(monkeypatch, True, other_policy, True)
+    assert "async_copy_global_to_local" in ir or "buffer_load_to_local" in ir
+    has_sync = "tt.load " in ir or "buffer_load " in ir
+    assert has_sync == (other_policy is False or not global_async)
+
+
+@pytest.mark.parametrize("block_ptr", [False, True])
+@pytest.mark.parametrize("global_async", [False, True])
+def test_pipelined_loads_are_not_copied_twice(monkeypatch, block_ptr, global_async):
+    monkeypatch.setattr(knobs.hcu, "use_async_copy", global_async)
+    ir = _async_load_policy_ttgir(monkeypatch, True, True, block_ptr)
+    # Two input tiles in the prologue and two in the loop. A leftover dead
+    # tt.load must not become another side-effecting copy in TLE lowering.
+    copies = ir.count("async_copy_global_to_local") + ir.count("buffer_load_to_local")
+    assert copies == 4
+
+
+@pytest.mark.parametrize("copy,policy", [(False, -1), (False, 0), (False, 1), (True, -1)])
+def test_global_to_local_store_policy(monkeypatch, copy, policy):
+    captured = []
+
+    def capture(mod, metadata, opts):
+        captured.append(str(mod))
+        raise _LoweringFinished
+
+    monkeypatch.setattr(HIPBackend, "make_llir", staticmethod(capture))
+    source = ASTSource(
+        _async_load_policy_local_copy,
+        signature={"A": "*bf16", "C": "*bf16"},
+        constexprs={"POLICY": policy, "COPY": copy},
+        attrs={(i, ): [("tt.divisibility", 16), ("tt.pointer_range", 32)]
+               for i in range(2)},
+    )
+    with pytest.raises(_LoweringFinished):
+        triton.compile(source, target=GPUTarget("hip", "gfx936", 64), options={"num_stages": 1})
+    ir = captured[0]
+    copies = ir.count("async_copy_global_to_local") + ir.count("buffer_load_to_local")
+    assert copies == (0 if policy == 0 else 1)
+    assert ir.count("ttg.local_alloc") == 1
+
+
 @pytest.mark.parametrize("layout", [2, 3, 4])
 def test_unsupported_mmac_layout(monkeypatch, layout, capfd):
     with pytest.raises(RuntimeError):
         _async_load_policy_ttgir(monkeypatch, False, False, False, mmac_layout_force=layout)
     assert "require lit/lts support" in capfd.readouterr().err
+
+
+@pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
+@pytest.mark.parametrize("policy", [False, True])
+def test_legacy_matrix_read_selection(monkeypatch, arch, policy):
+    captured = []
+
+    def capture(src, metadata, options):
+        captured.append(src)
+        raise _LoweringFinished
+
+    monkeypatch.setattr(HIPBackend, "make_amdgcn", staticmethod(capture))
+    source = ASTSource(
+        _async_load_policy_matmul,
+        signature={"A": "*bf16", "B": "*bf16", "C": "*bf16"},
+        constexprs={"ASYNC_A": policy, "ASYNC_B": policy, "BLOCK_PTR": False, "STAGES": 2},
+        attrs={(i, ): [("tt.divisibility", 16), ("tt.pointer_range", 32)]
+               for i in range(3)},
+    )
+    with pytest.raises(_LoweringFinished):
+        triton.compile(source, target=GPUTarget("hip", arch, 64),
+                       options={"num_warps": 4, "num_stages": 2, "optimize_epilogue": False})
+    assert ("llvm.hcu.ds.read.m32x16.b16" in captured[0]) == (arch == "gfx936")
+    if arch == "gfx936" and policy:
+        calls = [line for line in captured[0].splitlines() if "call " in line and "llvm.hcu.ds.read.m32x16.b16" in line]
+        assert any("!noalias" in line for line in calls)
 
 
 @pytest.mark.parametrize("warp_m", [1, 2, 4])
@@ -119,6 +200,55 @@ def test_mmac_wave_partition_options(arch, warps, m):
     from triton.backends.hcu.compiler_hcu import HIPOptions
     with pytest.raises(ValueError, match="mmac_warps_m"):
         HIPOptions(arch=arch, num_warps=warps, mmac_warps_m=m)
+
+
+import torch
+
+
+@triton.jit
+def _async_movement_move(A, C, MODE: tl.constexpr, VIEW: tl.constexpr, TAIL: tl.constexpr):
+    r = tl.broadcast_to(tl.arange(0, 16)[:, None], (16, 64))
+    c = tl.broadcast_to(tl.arange(0, 64)[None, :], (16, 64))
+    if VIEW == 1:
+        storage = tle.gpu.alloc((2, 16, 64), dtype=A.dtype.element_ty, nv_mma_shared_layout=False)
+    elif VIEW == 2:
+        storage = tle.gpu.alloc((16, 128), dtype=A.dtype.element_ty, nv_mma_shared_layout=False)
+    else:
+        storage = tle.gpu.alloc((16, 64), dtype=A.dtype.element_ty, nv_mma_shared_layout=False)
+    for i in range(3):
+        if VIEW == 1:
+            buf = storage.slot(i % 2)
+        elif VIEW == 2:
+            buf = storage.subslice(64, 64, dim=1)
+        else:
+            buf = storage
+        if MODE < 2:
+            value = tle.load(A + r * 64 + c, c < TAIL, 0, is_async=MODE == 1)
+            buf.store(value)
+        else:
+            tle.gpu.copy(A + r * 64 + c, buf, (16, 64), mask=c < TAIL)
+        if MODE == 3:
+            tle.gpu.copy(buf, C + r * 64 + c, (16, 64), mask=c < TAIL)
+        else:
+            tl.store(C + r * 64 + c, buf.load() + i, c < TAIL)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("mode", [0, 1, 2, 3])
+@pytest.mark.parametrize("view", [0, 1, 2])
+@pytest.mark.parametrize("tail", [63, 64])
+def test_shared_movement(dtype, mode, view, tail):
+    if not torch.cuda.is_available():
+        pytest.skip("requires an HCU")
+    target = triton.runtime.driver.active.get_current_target()
+    if target.backend != "hip" or target.arch != "gfx936":
+        pytest.skip("gfx936 direct-to-LDS regression")
+    a = torch.randn((16, 64), dtype=dtype, device="cuda")
+    c = torch.full_like(a, -99)
+    _async_movement_move[(1, )](a, c, mode, view, tail, num_warps=4, num_stages=1)
+    expected = torch.full_like(a, -99)
+    expected[:, :tail] = a[:, :tail] + (0 if mode == 3 else 2)
+    torch.testing.assert_close(c, expected)
 
 
 # lds barrier order

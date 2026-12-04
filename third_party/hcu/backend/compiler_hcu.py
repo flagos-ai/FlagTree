@@ -76,6 +76,8 @@ class HIPOptions:
     default_dot_input_precision: str = "ieee"
     allowed_dot_input_precisions: Tuple[str] = ("ieee", )
     enable_fp_fusion: bool = True
+    # Preserve proved LDS-DMA alias metadata through native lowering.
+    lds_dma_alias_workaround: bool = False
     launch_cooperative_grid: bool = False
     matrix_instr_nonkdim: int = 0
     kpack: int = 1
@@ -98,6 +100,11 @@ class HIPOptions:
     mmac_pair_columns: bool = False
 
     async_copy_use_single_buffer: bool = True
+
+    prefer_wide_async_copy: bool = False
+    # Factor eligible buffer records without changing addresses or bounds.
+    # Keep the physical representation available for cache-policy tuning.
+    normalize_buffer_record_pitch: bool = True
 
     # The following option provides hints to the HCUGPU backend regarding instruction scheduling
     # for all `tt.dot` operations in a kernel. The "none" variant preserves the default
@@ -143,11 +150,15 @@ class HIPOptions:
         object.__setattr__(self, "schedule_hint", ",".join(_schedule_hints(self.schedule_hint)) or "none")
         boolean_options = (
             "mmac_pair_columns",
+            "normalize_buffer_record_pitch",
+            "prefer_wide_async_copy",
+            "lds_dma_alias_workaround",
         )
         for name in boolean_options:
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be boolean")
         gfx936_options = (
+            "lds_dma_alias_workaround",
         )
         if self.arch != "gfx936":
             for name in gfx936_options:
@@ -456,6 +467,9 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def make_ttir(mod, metadata, options):
+        if options.arch == "gfx936" and options.prefer_wide_async_copy:
+            # Preserve block-pointer descriptors before scalar pointer expansion.
+            mod.set_attr("ttg.hcu.prefer_wide_async_copy", ir.builder(mod.context).get_int32_attr(1))
         # flagtree tle raw: dushmemx_cumodule_init runs after the hsaco is loaded.
         kernel_init_hooks = mod.get_operation().get_str_attr("tle.raw.kernel_init_hooks")
         metadata["kernel_init_hooks"] = kernel_init_hooks.split(",") if kernel_init_hooks else []
@@ -479,6 +493,8 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def make_ttgir(mod, metadata, options):
+        if options.prefer_wide_async_copy:
+            mod.set_attr("ttg.hcu.prefer_wide_async_copy", ir.builder(mod.context).get_int32_attr(1))
         if options.mmac_transposed:
             mod.set_attr("ttg.hcu.mmac_transposed", ir.builder(mod.context).get_int32_attr(1))
         if options.mmac_warps_m:
@@ -559,16 +575,42 @@ class HIPBackend(BaseBackend):
                                                        use_async_copy, use_block_pingpong)
             else:
                 hcu.passes.ttgpuir.add_pipeline(pm, use_async_copy, use_block_pingpong)
-        if use_async_copy:
-            hcu.passes.ttgpuir.add_coalesce_async_copy(pm, options.arch)
+        # Keep the legacy knob as the default policy, but allow
+        # tle.load(is_async=...) to override it per operation.  The HCU
+        # stream pipeline consumes eligible loads first; this pass handles
+        # explicit async loads that remain outside a pipelined loop.
+        # Pipelining leaves dead source tt.loads until canonicalization. Drop
+        # them before TLE lowering can turn them into side-effecting copies.
         passes.common.add_canonicalizer(pm)
-        if options.schedule_hint.lower() != "none":
-            for hint in options.schedule_hint.split(","):
-                hcu.passes.ttgpuir.insert_instruction_sched_hints(pm, hint)
+        # Pipelining only consumes loop loads. Lower remaining descriptors
+        # (e.g. fully unrolled/peeled dots) before pointer canonicalization
+        # changes the scalar pointer ABI that matrix lowering still needs.
+        hcu.passes.ttgpuir.add_mls_lowering_pass(pm)
+        tle.passes.add_lower_async_load(pm)
+        # Form actual BUFFER copies before GLOBAL-only width contraction.
+        # Failed conversions remain GLOBAL and retain their original limits.
+        early_buffer = (options.arch == "gfx936" and knobs.hcu.use_buffer_ops and not options.wasp_enabled
+                        and not is_in_thread_transpose_enabled(options.arch))
+        # Ping-pong must still see synchronous tt.loads, including explicit
+        # per-operation False overrides of the global async policy.
+        if early_buffer:
+            hcu.passes.ttgpuir.add_canonicalize_pointers(pm)
+            passes.common.add_canonicalizer(pm)
+            hcu.passes.ttgpuir.add_convert_to_buffer_ops(pm, options.arch, knobs.hcu.use_buffer_atomics,
+                                                         knobs.hcu.buffer_ops_analyze_small_tensor_range,
+                                                         async_only=use_block_pingpong)
+        hcu.passes.ttgpuir.add_coalesce_async_copy(pm, options.arch)
+        tle.passes.add_downgrade_invalid_async_copy(pm)
+        passes.common.add_canonicalizer(pm)
+        for hint in _schedule_hints(options.schedule_hint):
+            hcu.passes.ttgpuir.insert_instruction_sched_hints(pm, hint)
         passes.ttgpuir.add_remove_layout_conversions(pm)
 
-        hcu.passes.ttgpuir.add_mls_lowering_pass(pm)
-
+        # Descriptor-preserving MLS selection can expose the final consumer
+        # layout only after the earlier operand pass. Retarget the original
+        # register read before data-duplication lowering allocates LDS staging.
+        if options.arch == "gfx936" and options.prefer_wide_async_copy:
+            hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
         passes.ttgpuir.add_reduce_data_duplication(pm)
         if is_in_thread_transpose_enabled(options.arch):
             hcu.passes.ttgpuir.add_in_thread_transpose(pm)
@@ -589,7 +631,11 @@ class HIPBackend(BaseBackend):
             hcu.passes.ttgpuir.add_hoist_layout_conversions(pm)
 
         if knobs.hcu.use_buffer_ops:
-            hcu.passes.ttgpuir.add_canonicalize_pointers(pm)
+            # Existing BUFFER operations already have canonical scalar bases.
+            # Rebuilding fat pointers would visit unsupported BUFFER users.
+            # Keep the late conversion for any register-fallback tt.loads.
+            if not early_buffer:
+                hcu.passes.ttgpuir.add_canonicalize_pointers(pm)
             passes.common.add_canonicalizer(pm)
             hcu.passes.ttgpuir.add_convert_to_buffer_ops(
                 pm,
@@ -602,6 +648,10 @@ class HIPBackend(BaseBackend):
         passes.common.add_canonicalizer(pm)
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
+        # Layout propagation can expose a view conversion on a pipeline's
+        # peeled result. Retarget its original completed shared reads only
+        # after the final SSA cleanup has exposed unused carried arguments.
+        hcu.passes.ttgpuir.add_mls_lowering_pass(pm)
         if 1:  #use_async_copy:
             hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
         pm.run(mod, 'make_ttgir')
@@ -629,6 +679,9 @@ class HIPBackend(BaseBackend):
     @staticmethod
     def make_llir(src, metadata, options):
         mod = src
+        # Apply to TL and Gluon, including TTGIR FileSource recompilation.
+        mod.set_attr("ttg.hcu.normalize_buffer_record_pitch",
+                     ir.builder(mod.context).get_bool_attr(options.normalize_buffer_record_pitch))
         # TritonGPU -> LLVM-IR (MLIR)
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
@@ -814,6 +867,12 @@ class HIPBackend(BaseBackend):
             default_libdir = Path(__file__).parent / 'lib'
             llvm.link_extern_libs(llvm_mod, [str(default_libdir / "libnvshmem_device.bc")])
 
+        # Consume dense descriptor destination extents before LLVM folds
+        # dereferenceable(base + offset, size) into weaker base-only facts.
+        # The existing wide-copy policy enables this path; no new tuning axis.
+        # Object scopes still require independently proven physical bounds.
+        if options.prefer_wide_async_copy:
+            hcu.annotate_lds_object_scopes(llvm_mod, options.arch, options.warp_size)
         llvm.optimize_module(llvm_mod, llvm.OPTIMIZE_O3, options.arch, '', [], options.enable_fp_fusion)
 
         # Architectures with architected SGPRs store the workgroup id in ttmp9 (X) and ttmp7 (Y[15:0], Z[31:16]).
@@ -849,6 +908,8 @@ class HIPBackend(BaseBackend):
             native_version = _hcu_clang_version()
             if re.search(r"\bversion\s+18\.", native_version):
                 hcu.preserve_lds_barrier_order(llvm_mod, options.arch)
+        if options.lds_dma_alias_workaround:
+            hcu.preserve_lds_dma_alias_scopes(llvm_mod, options.arch)
         return str(llvm_mod)
 
     ## TODO: [HCU] integrate with rocshmem

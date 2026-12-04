@@ -61,8 +61,10 @@
 
 namespace py = pybind11;
 
+using mlir::triton::HCU::annotateLdsObjectScopes;
 using mlir::triton::HCU::preserveBufferLoadByteOffsets;
 using mlir::triton::HCU::preserveLdsBarrierOrder;
+using mlir::triton::HCU::preserveLdsDmaAliasScopes;
 using mlir::triton::HCU::preserveUniformResourceIndices;
 
 namespace {
@@ -108,9 +110,15 @@ void init_triton_hcu_passes_ttgpuir(py::module &&m) {
     pm.addNestedPass<mlir::triton::FuncOp>(
         mlir::createTritonHCUGPUCanonicalizePointers());
   });
-  ADD_PASS_OPTION_WRAPPER_3("add_convert_to_buffer_ops",
-                            mlir::createTritonHCUGPUConvertToBufferOps,
-                            const std::string &, bool, bool);
+  m.def(
+      "add_convert_to_buffer_ops",
+      [](mlir::PassManager &pm, const std::string &arch, bool allowAtomics,
+         bool analyzeSmallTensorOfst, bool asyncOnly) {
+        pm.addPass(mlir::createTritonHCUGPUConvertToBufferOps(
+            {arch, allowAtomics, analyzeSmallTensorOfst, asyncOnly}));
+      },
+      py::arg("pm"), py::arg("arch"), py::arg("allow_buffer_atomics"),
+      py::arg("analyze_small_tensor_ofst"), py::arg("async_only") = false);
   ADD_PASS_WRAPPER_0("add_reorder_instructions",
                      mlir::createTritonHCUGPUReorderInstructions);
   ADD_PASS_WRAPPER_0("add_fold_true_cmpi", mlir::createTritonHCUFoldTrueCmpI);
@@ -395,9 +403,42 @@ static std::optional<std::string> lldInvoke(const char *inPath,
 // successor block. Reuse the empty memory-clobber fence from Triton's AMD
 // workaround (PRs 9624 and 11096; LLVM issue 181708). This emits no ISA.
 void init_triton_hcu(py::module &&m) {
+  m.def("create_local_memory_wait",
+        [](mlir::OpBuilder &builder, mlir::Location loc) {
+          // Reuse the target counter operation so native wait insertion
+          // recognizes the completed LDS responses; an opaque asm leaves
+          // redundant waits.
+          builder.create<mlir::triton::hcugpu::MemoryCounterWaitOp>(
+              loc, /*load=*/nullptr, /*store=*/nullptr,
+              /*ds=*/builder.getI32IntegerAttr(0));
+        });
+  m.def(
+      "create_sched_barrier",
+      [](mlir::OpBuilder &builder, mlir::Location loc, int32_t mask) {
+        if (mask < 0)
+          throw std::invalid_argument(
+              "scheduler barrier mask must be nonnegative");
+        mlir::ROCDL::SchedBarrier::create(builder, loc, mask);
+      },
+      py::arg("builder"), py::arg("loc"), py::arg("mask") = 0);
+  using namespace mlir;
+  namespace tt = mlir::triton;
+  namespace tg = mlir::triton::gpu;
+  auto scalarTypes = [](ValueRange values, unsigned width, unsigned count) {
+    if (values.size() != count)
+      throw std::invalid_argument(
+          "structured register coordinate/extent/stride count mismatch");
+    for (Value value : values)
+      if (!value || !value.getType().isInteger(width))
+        throw std::invalid_argument(
+            "structured register coordinate/extent/stride has wrong scalar "
+            "type");
+  };
   m.def("preserve_buffer_load_byte_offsets", &preserveBufferLoadByteOffsets);
   m.def("preserve_uniform_resource_indices", &preserveUniformResourceIndices);
   m.def("preserve_lds_barrier_order", &preserveLdsBarrierOrder);
+  m.def("annotate_lds_object_scopes", &annotateLdsObjectScopes);
+  m.def("preserve_lds_dma_alias_scopes", &preserveLdsDmaAliasScopes);
   m.doc() = "Python bindings to the HCU Triton backend";
 
   auto passes = m.def_submodule("passes");

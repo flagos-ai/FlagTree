@@ -10,6 +10,10 @@ TLE_SUPPORTED_PRIMITIVES = [
 
     ## TLE-Struct GPU
     "gpu.alloc",
+    "gpu.buffered_tensor.load",
+    "gpu.buffered_tensor.store",
+    "gpu.buffered_tensor.slot",
+    "gpu.buffered_tensor.subslice",
     "gpu.copy",
     "gpu.to_tensor",
     "gpu.store_tensor",
