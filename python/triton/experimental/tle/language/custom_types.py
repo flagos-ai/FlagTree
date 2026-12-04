@@ -385,7 +385,7 @@ def _offset_ptr(semantic, p8, offset: int):
     if offset == 0:
         return p8
     off = semantic.full([], offset, _core.int64)
-    return p8 + off
+    return semantic.add(p8, off, sanitize_overflow=False)
 
 
 def _index_tensor(semantic, index):
@@ -443,7 +443,8 @@ def _store_field(ptr: "_StructPtr", name: str, value) -> None:
 def _load_element(ptr: "_ArrayPtr", index, semantic=None):
     semantic = semantic or ptr._semantic
     elem_ty = ptr.at.element_ty
-    p = ptr.base + _index_tensor(semantic, index) * type_sizeof(elem_ty)
+    off = semantic.mul(_index_tensor(semantic, index), type_sizeof(elem_ty), sanitize_overflow=False)
+    p = semantic.add(ptr.base, off, sanitize_overflow=False)
     if isinstance(elem_ty, _struct_type):
         return _StructPtr(p, elem_ty, semantic)
     if isinstance(elem_ty, _array_type):
@@ -463,7 +464,8 @@ def _store_element(ptr: "_ArrayPtr", index, value) -> None:
     elem_ty = ptr.at.element_ty
     if isinstance(elem_ty, (_struct_type, _array_type)):
         raise ValueError("cannot assign to an aggregate array element")
-    p = ptr.base + _index_tensor(semantic, index) * type_sizeof(elem_ty)
+    off = semantic.mul(_index_tensor(semantic, index), type_sizeof(elem_ty), sanitize_overflow=False)
+    p = semantic.add(ptr.base, off, sanitize_overflow=False)
     if isinstance(elem_ty, _core.pointer_type):
         if isinstance(value, (_StructPtr, _ArrayPtr)):
             value = value.base
