@@ -575,6 +575,11 @@ static bool checkCooperativeLaunchCall(MUresult status) {{
 typedef MUresult (*muLaunchKernelEx_t)(const MUlaunchConfig *config, MUfunction f, void **kernelParams, void **extra);
 
 static muLaunchKernelEx_t getLaunchKernelExHandle() {{
+  // Called with the GIL held.
+  static muLaunchKernelEx_t launch_kernel_ex = NULL;
+  if (launch_kernel_ex)
+    return launch_kernel_ex;
+
   void* handle = dlopen(\"libmusa.so\", RTLD_LAZY);
   if (!handle) {{
     handle = dlopen(\"libmusa.so.1\", RTLD_LAZY);
@@ -583,20 +588,32 @@ static muLaunchKernelEx_t getLaunchKernelExHandle() {{
     PyErr_SetString(PyExc_RuntimeError, \"Failed to open libmusa.so or libmusa.so.1\");
     return NULL;
   }}
-  dlerror();
-  muLaunchKernelEx_t muLaunchKernelExHandle = (muLaunchKernelEx_t)dlsym(handle, \"muLaunchKernelEx\");
-  const char *dlsym_error = dlerror();
-  if (dlsym_error) {{
+  launch_kernel_ex = (muLaunchKernelEx_t)dlsym(handle, \"muLaunchKernelEx\");
+  if (!launch_kernel_ex) {{
+    dlclose(handle);
     PyErr_SetString(PyExc_RuntimeError, \"Failed to retrieve muLaunchKernelEx from libmusa\");
     return NULL;
   }}
-  return muLaunchKernelExHandle;
+  return launch_kernel_ex;
 }}
 
-static void _launch(int gridX, int gridY, int gridZ, int num_warps, int num_ctas, int shared_memory, MUstream stream, MUfunction function, MUdeviceptr global_scratch_ptr{', ' + arg_decls if len(arg_decls) > 0 else ''}) {{
+static void _launch(int gridX, int gridY, int gridZ, int num_warps, int num_ctas, int shared_memory, MUstream stream, MUfunction function, muLaunchKernelEx_t launch_kernel_ex, MUdeviceptr global_scratch_ptr{', ' + arg_decls if len(arg_decls) > 0 else ''}) {{
   MUdeviceptr profile_scratch_ptr = 0;
   void *params[] = {{ {', '.join([*(f"&arg{i}" for i in params), "&global_scratch_ptr", "&profile_scratch_ptr"]) } }};
   if (gridX > 0 && gridY > 0 && gridZ > 0) {{
+    int block_threads = {warp_size} * num_warps;
+    MUlaunchAttribute launch_attrs[2] = {{0}};
+    MUlaunchConfig config = {{
+      .gridDimX = gridX,
+      .gridDimY = gridY,
+      .gridDimZ = gridZ,
+      .blockDimX = block_threads,
+      .blockDimY = 1,
+      .blockDimZ = 1,
+      .sharedMemBytes = shared_memory,
+      .hStream = stream,
+      .attrs = launch_attrs,
+    }};
 #if {int(launch_cooperative_grid)}
     if (num_ctas != 1) {{
       cooperativeLaunchError("MUSA cooperative grid launch requires num_ctas=1");
@@ -620,7 +637,6 @@ static void _launch(int gridX, int gridY, int gridZ, int num_warps, int num_ctas
       return;
     }}
 
-    int block_threads = {warp_size} * num_warps;
     int blocks_per_sm, sm_count;
     if (!checkCooperativeLaunchCall(muOccupancyMaxActiveBlocksPerMultiprocessor(
             &blocks_per_sm, function, block_threads, shared_memory)) ||
@@ -642,37 +658,25 @@ static void _launch(int gridX, int gridY, int gridZ, int num_warps, int num_ctas
             global_scratch_ptr, 0, grid_blocks * {grid_barrier_scratch_size}, stream)))
       return;
 #endif
-    MUSA_CHECK(muLaunchCooperativeKernel(function, gridX, gridY, gridZ, block_threads, 1, 1,
-                                         shared_memory, stream, params));
+    launch_attrs[0].id = MU_LAUNCH_ATTRIBUTE_COOPERATIVE;
+    launch_attrs[0].value.cooperative = 1;
+    config.numAttrs = 1;
 #else
     if (num_ctas == 1) {{
-      MUSA_CHECK(muLaunchKernel(function, gridX, gridY, gridZ, {warp_size}*num_warps, 1, 1, shared_memory, stream, params, 0));
-    }} else {{
-      MUlaunchAttribute launchAttr[2];
-      launchAttr[0].id = MU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
-      launchAttr[0].value.clusterDim.x = num_ctas;
-      launchAttr[0].value.clusterDim.y = 1;
-      launchAttr[0].value.clusterDim.z = 1;
-      launchAttr[1].id = MU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE;
-      launchAttr[1].value.clusterSchedulingPolicyPreference = MU_CLUSTER_SCHEDULING_POLICY_SPREAD;
-      MUlaunchConfig config;
-      config.gridDimX = gridX * num_ctas;
-      config.gridDimY = gridY;
-      config.gridDimZ = gridZ;
-      config.blockDimX = {warp_size} * num_warps;
-      config.blockDimY = 1;
-      config.blockDimZ = 1;
-      config.sharedMemBytes = shared_memory;
-      config.hStream = stream;
-      config.attrs = launchAttr;
-      config.numAttrs = 2;
-      static muLaunchKernelEx_t muLaunchKernelExHandle = NULL;
-      if (muLaunchKernelExHandle == NULL) {{
-        muLaunchKernelExHandle = getLaunchKernelExHandle();
-      }}
-      MUSA_CHECK(muLaunchKernelExHandle(&config, function, params, 0));
+      MUSA_CHECK(muLaunchKernel(function, gridX, gridY, gridZ, block_threads, 1, 1,
+                                shared_memory, stream, params, NULL));
+      return;
     }}
+    launch_attrs[0].id = MU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
+    launch_attrs[0].value.clusterDim.x = num_ctas;
+    launch_attrs[0].value.clusterDim.y = 1;
+    launch_attrs[0].value.clusterDim.z = 1;
+    launch_attrs[1].id = MU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE;
+    launch_attrs[1].value.clusterSchedulingPolicyPreference = MU_CLUSTER_SCHEDULING_POLICY_SPREAD;
+    config.gridDimX = gridX * num_ctas;
+    config.numAttrs = 2;
 #endif
+    MUSA_CHECK(launch_kernel_ex(&config, function, params, NULL));
   }}
 }}
 
@@ -801,6 +805,13 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
     return NULL;
   }}
 
+  muLaunchKernelEx_t launch_kernel_ex = NULL;
+  if (gridX > 0 && gridY > 0 && gridZ > 0 && ({int(launch_cooperative_grid)} || num_ctas != 1)) {{
+    launch_kernel_ex = getLaunchKernelExHandle();
+    if (!launch_kernel_ex)
+      return NULL;
+  }}
+
   if (launch_enter_hook != Py_None){{
     PyObject* args = Py_BuildValue(\"(O)\", launch_metadata);
     PyObject* ret = PyObject_CallObject(launch_enter_hook, args);
@@ -814,7 +825,8 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
 {packed_decls_src}
 {packed_inits_src}
   Py_BEGIN_ALLOW_THREADS;
-  _launch(gridX, gridY, gridZ, num_warps, num_ctas, shared_memory, (MUstream)_stream, (MUfunction)_function, (MUdeviceptr)global_scratch_ptr{', ' + ', '.join(launch_args) if len(launch_args) > 0 else ''});
+  _launch(gridX, gridY, gridZ, num_warps, num_ctas, shared_memory, (MUstream)_stream, (MUfunction)_function,
+          launch_kernel_ex, (MUdeviceptr)global_scratch_ptr{', ' + ', '.join(launch_args) if len(launch_args) > 0 else ''});
   Py_END_ALLOW_THREADS;
   if (PyErr_Occurred()) {{
     return NULL;
