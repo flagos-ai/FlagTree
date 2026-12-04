@@ -17,13 +17,11 @@ bool filterAsyncLocalLoadsDependencies(Operation *op1, Operation *op2) {
     return localLoad && isSyncedViaAsyncWait(localLoad);
   };
 
-  // Early return if neither or both operands are an AsyncLoad
-  if (isAsyncLoad(op1) == isAsyncLoad(op2)) {
-    return false;
-  }
-
-  return isLocalLoadWithAsyncWaitToken(op1) ||
-         isLocalLoadWithAsyncWaitToken(op2);
+  // op1 precedes op2 in the membar analysis. Waiting for a copy before its
+  // local read does not protect that read from the next iteration's copy.
+  // Filtering the reverse (WAR) dependency lets a fast wave overwrite a
+  // single-buffer tile while another wave is still reading it.
+  return isAsyncLoad(op1) && isLocalLoadWithAsyncWaitToken(op2);
 };
 
 bool filterLDSMemoryBarriersDependencies(Operation *op1, Operation *op2) {
