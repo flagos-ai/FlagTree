@@ -24,6 +24,7 @@
 // RUN: triton-opt %s -split-input-file -tritongpu-coalesce -tritongpu-remove-layout-conversions='enable-rlc-enhance=true' -tritongpu-reduce-data-duplication | FileCheck %s --check-prefix=LEGACY
 // RUN: triton-opt %s -split-input-file -tritongpu-remove-layout-conversions -tritongpu-coalesce -o /dev/null
 // RUN: triton-opt %s -split-input-file -tritongpu-remove-layout-conversions='enable-rlc-enhance=true' -tritongpu-coalesce -o /dev/null
+// RUN: triton-opt %s -split-input-file -canonicalize='top-down=false' | FileCheck %s --check-prefix=FOLD
 
 // set_layout can lower to a marker on an existing producer without emitting
 // a convert. That producer must be an anchor, and must not be rematerialized
@@ -35,6 +36,7 @@
 // CHECK: tt.store
 #a = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #b = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#matrix = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:80", "ttg.threads-per-warp" = 32 : i32} {
   tt.func @explicit_pointwise(%x: tensor<256xf32, #a>, %y: tensor<256xf32, #a>, %ptr: tensor<256x!tt.ptr<f32>, #a>) {
     %xb = ttg.convert_layout %x : tensor<256xf32, #a> -> tensor<256xf32, #b>
@@ -57,6 +59,52 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %out = ttg.convert_layout %sum : tensor<256xf32, #b> -> tensor<256xf32, #a>
     tt.store %ptr, %out : tensor<256x!tt.ptr<f32>, #a>
     tt.return
+  }
+
+  // The source already pins the same encoding, so the view can use it directly.
+  // FOLD-LABEL: @redundant_explicit_layout
+  // FOLD: %[[SUM:.*]] = arith.addf {{.*}} {tle.explicit_encoding.0 = #[[PAIR:blocked[0-9]*]]} : tensor<256xf32, #[[PAIR]]>
+  // FOLD-NEXT: tt.reshape %[[SUM]]
+  tt.func @redundant_explicit_layout(%x: tensor<256xf32, #b>, %y: tensor<256xf32, #b>) -> tensor<128x2xf32, #matrix> {
+    %sum = arith.addf %x, %y {tle.explicit_encoding.0 = #b} : tensor<256xf32, #b>
+    %again = ttg.convert_layout %sum {tle.explicit_encoding.0 = #b} : tensor<256xf32, #b> -> tensor<256xf32, #b>
+    %view = tt.reshape %again : tensor<256xf32, #b> -> tensor<128x2xf32, #matrix>
+    tt.return %view : tensor<128x2xf32, #matrix>
+  }
+
+  // Bottom-up folding first moves the output request onto the histogram.
+  // Folding the unmarked input conversion must preserve that result layout.
+  // FOLD-LABEL: @histogram_result_layout
+  // FOLD-SAME: (%[[ARG:[a-zA-Z0-9_]+]]:
+  // FOLD: %[[HIST:.*]] = tt.histogram %[[ARG]] {tle.explicit_encoding.0 = #[[PAIR:blocked[0-9]*]]} : {{.*}} -> tensor<256xi32, #[[PAIR]]>
+  // FOLD-NEXT: tt.return %[[HIST]]
+  tt.func @histogram_result_layout(%x: tensor<256xi32, #a>) -> tensor<256xi32, #b> {
+    %input = ttg.convert_layout %x : tensor<256xi32, #a> -> tensor<256xi32, #b>
+    %hist = tt.histogram %input : tensor<256xi32, #b> -> tensor<256xi32, #a>
+    %pinned = ttg.convert_layout %hist {tle.explicit_encoding.0 = #b} : tensor<256xi32, #a> -> tensor<256xi32, #b>
+    tt.return %pinned : tensor<256xi32, #b>
+  }
+
+  // FOLD-LABEL: @all_true_load
+  // FOLD-SAME: (%[[PTR:[a-zA-Z0-9_]+]]:
+  // FOLD: %[[LOAD:.*]] = tt.load %[[PTR]] {tle.explicit_encoding.0 = #[[PAIR:blocked[0-9]*]], tle.explicit_memory_encoding = #[[PAIR]]} : tensor<256x!tt.ptr<i32>, #[[PAIR]]>
+  // FOLD-NEXT: tt.return %[[LOAD]]
+  tt.func @all_true_load(%ptr: tensor<256x!tt.ptr<i32>, #b>, %other: tensor<256xi32, #b>) -> tensor<256xi32, #b> {
+    %mask = arith.constant dense<true> : tensor<256xi1, #b>
+    %v = tt.load %ptr, %mask, %other {tle.explicit_encoding.0 = #b, tle.explicit_memory_encoding = #b} : tensor<256x!tt.ptr<i32>, #b>
+    tt.return %v : tensor<256xi32, #b>
+  }
+
+  // Only the folded load's users requested the pair layout.
+  // FOLD-LABEL: @all_false_load_shared_other
+  // FOLD-NEXT: %[[OTHER:.*]] = arith.addi %arg1, %arg2 : tensor<256xi32, #[[PAIR:blocked[0-9]*]]>
+  // FOLD-NEXT: %[[PINNED:.*]] = ttg.convert_layout %[[OTHER]] {tle.explicit_encoding.0 = #[[PAIR]]} : tensor<256xi32, #[[PAIR]]> -> tensor<256xi32, #[[PAIR]]>
+  // FOLD-NEXT: tt.return %[[PINNED]], %[[OTHER]]
+  tt.func @all_false_load_shared_other(%ptr: tensor<256x!tt.ptr<i32>, #b>, %x: tensor<256xi32, #b>, %y: tensor<256xi32, #b>) -> (tensor<256xi32, #b>, tensor<256xi32, #b>) {
+    %mask = arith.constant dense<false> : tensor<256xi1, #b>
+    %other = arith.addi %x, %y : tensor<256xi32, #b>
+    %v = tt.load %ptr, %mask, %other {tle.explicit_encoding.0 = #b, tle.explicit_memory_encoding = #b} : tensor<256x!tt.ptr<i32>, #b>
+    tt.return %v, %other : tensor<256xi32, #b>, tensor<256xi32, #b>
   }
 }
 

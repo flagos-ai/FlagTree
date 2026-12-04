@@ -1,6 +1,27 @@
 // RUN: triton-opt %s -convert-triton-to-tritongpu='target=cuda:90 num-warps=4 enable-source-remat=false' | FileCheck %s
 // RUN: triton-opt %s -convert-triton-to-tritongpu='target=cuda:90 num-warps=4' -canonicalize -tritongpu-remove-layout-conversions='enable-rlc-enhance=false' -canonicalize | FileCheck %s --check-prefix=PACKED
 // RUN: triton-opt %s -convert-triton-to-tritongpu='target=cuda:90 num-warps=4' -canonicalize -tritongpu-remove-layout-conversions='enable-rlc-enhance=true' -canonicalize | FileCheck %s --check-prefix=PACKED
+// RUN: triton-opt %S/Inputs/packed-transpose.ttir -convert-triton-to-tritongpu='target=cuda:90 num-warps=4' -canonicalize | FileCheck %s --check-prefixes=VIEW,TRANSPOSE
+// RUN: triton-opt %S/Inputs/packed-reshape.ttir -convert-triton-to-tritongpu='target=cuda:90 num-warps=4' -canonicalize | FileCheck %s --check-prefixes=VIEW,RESHAPE
+// RUN: triton-opt %S/Inputs/packed-reshape-two-requests.ttir -convert-triton-to-tritongpu='target=cuda:90 num-warps=4' -canonicalize -tritongpu-remove-layout-conversions='enable-rlc-enhance=false' -canonicalize | FileCheck %s --check-prefix=TWO
+// RUN: triton-opt %S/Inputs/packed-reshape-two-requests.ttir -convert-triton-to-tritongpu='target=cuda:90 num-warps=4' -canonicalize -tritongpu-remove-layout-conversions='enable-rlc-enhance=true' -canonicalize | FileCheck %s --check-prefix=TWO
+
+// Keep the explicit pair layout on the SSA path from set_layout through the
+// view to the packed asm. The store has a competing layout in both kernels.
+// VIEW: [[PAIR2D:#[a-zA-Z0-9_]+]] = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
+// VIEW: %[[INPUT:[a-zA-Z0-9_]+]] = {{.*}}tle.explicit_encoding.0 = [[PAIR2D]]
+// TRANSPOSE: %[[RESULT:[a-zA-Z0-9_]+]] = tt.trans %[[INPUT]]
+// RESHAPE: %[[RESULT:[a-zA-Z0-9_]+]] = tt.reshape %[[INPUT]]
+// VIEW: tt.elementwise_inline_asm {{.*}}packed_element = 2 {{.*}} %[[RESULT]] :
+
+// One reshape feeds both the scalar store and the packed asm. The packed
+// request must survive canonicalization even when the store's request is first.
+// TWO-DAG: [[$SINGLE:#[a-zA-Z0-9_]+]] = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+// TWO-DAG: [[$PAIR:#[a-zA-Z0-9_]+]] = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+// TWO-LABEL: tt.func public @two_requests
+// TWO-DAG: %[[INPUT:[a-zA-Z0-9_]+]] = {{.*}}tle.explicit_encoding.0 = [[$PAIR]]
+// TWO-DAG: tt.store {{.*}} {tle.explicit_memory_encoding = [[$SINGLE]]} : tensor<256x!tt.ptr<i32>, [[$SINGLE]]>
+// TWO: tt.elementwise_inline_asm {{.*}}packed_element = 2 {{.*}} %[[INPUT]], {{.*}} : tensor<256xi32, [[$PAIR]]>, tensor<256xi32, [[$PAIR]]> -> tensor<256xi32, [[$PAIR]]>
 
 // The transpose and pointer consumers constrain independent edges of one
 // computed index. Encoded tensor types alone do not make addptr legal.

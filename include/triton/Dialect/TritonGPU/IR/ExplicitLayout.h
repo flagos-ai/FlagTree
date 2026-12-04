@@ -24,12 +24,17 @@
 #ifndef TRITON_DIALECT_TRITONGPU_IR_EXPLICIT_LAYOUT_H_
 #define TRITON_DIALECT_TRITONGPU_IR_EXPLICIT_LAYOUT_H_
 
-#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Operation.h"
-#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/Twine.h"
 
+#if defined(__TLE__) || defined(__ILUVATAR_TLE__)
+#include "mlir/IR/BuiltinTypes.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#endif
+
 namespace mlir {
+
+#if defined(__TLE__) || defined(__ILUVATAR_TLE__)
 
 // Keep the origin on the access as layout passes may fold pointer conversions.
 inline constexpr llvm::StringLiteral kTleInferredDotPointerAttr =
@@ -73,6 +78,8 @@ inline void setTleInferredResultEncoding(OpResult result) {
               UnitAttr::get(op->getContext()));
 }
 
+#endif
+
 // Explicit layout constraints are carried by operation attributes regardless
 // of which backend or TLE frontend produced the IR. Layout-changing rewrites
 // must preserve these constraints even when no TLE dialect is registered.
@@ -80,7 +87,8 @@ inline bool hasTleExplicitEncoding(Operation *op) {
   if (op->hasAttr("tle.explicit_memory_encoding"))
     return true;
   for (unsigned index = 0; index < op->getNumResults(); ++index) {
-    if (op->hasAttr(getTleExplicitResultAttrName(index)))
+    if (op->hasAttr(
+            (llvm::Twine("tle.explicit_encoding.") + llvm::Twine(index)).str()))
       return true;
   }
   return false;

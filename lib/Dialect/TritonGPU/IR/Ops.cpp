@@ -25,6 +25,7 @@
 
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Support/DebugStringHelper.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
@@ -40,6 +41,7 @@
 #include "triton/Tools/LayoutUtils.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/LogicalResult.h"
+#include <utility>
 
 // Provide custom directive handlers for declarative assemblyFormat.
 // They must be visible before including the generated op classes.
@@ -84,6 +86,42 @@ bool hasDotOperandEncoding(Value value) {
   return hasEncoding<triton::gpu::DotOperandEncodingAttr>(value);
 }
 
+#ifdef __TLE__
+// Matching tensor types alone do not pin the register layout for later users.
+bool preservesExplicitLayout(Value value, Value replacement) {
+  Attribute requested = getTleExplicitValueEncoding(value);
+  return !requested || getTleExplicitValueEncoding(replacement) == requested;
+}
+#endif
+
+ConvertLayoutOp getBypassableConvert(Value value) {
+  auto convert = value.getDefiningOp<ConvertLayoutOp>();
+#ifdef __TLE__
+  if (convert && !preservesExplicitLayout(value, convert.getSrc()))
+    return {};
+#endif
+  return convert;
+}
+
+// Both folding a conversion into its producer and rebuilding its consumer
+// must carry each explicit request to the corresponding replacement result.
+template <typename OpTy, typename... Args>
+LogicalResult replaceOpPreservingLayouts(PatternRewriter &rewriter,
+                                         Operation *op, Args &&...args) {
+#ifdef __TLE__
+  auto replacement =
+      rewriter.create<OpTy>(op->getLoc(), std::forward<Args>(args)...);
+  for (OpResult result : op->getResults())
+    if (Attribute requested = getTleExplicitValueEncoding(result))
+      setTleExplicitResultEncoding(replacement, result.getResultNumber(),
+                                   requested);
+  rewriter.replaceOp(op, replacement->getResults());
+#else
+  rewriter.replaceOpWithNewOp<OpTy>(op, std::forward<Args>(args)...);
+#endif
+  return success();
+}
+
 bool isConvertTrivial(ConvertLayoutOp op) {
   auto srcType = op.getSrc().getType();
   auto dstType = op.getType();
@@ -100,6 +138,25 @@ bool isConvertTrivial(ConvertLayoutOp op) {
 // Canonicalizer
 //===----------------------------------------------------------------------===//
 
+#ifdef __TLE__
+// load(ptr, false, other) -> convert_layout(other) for an explicit result.
+// Pinning the producer of "other" would also constrain its independent uses.
+struct CanonicalizeExplicitMaskedLoad : public OpRewritePattern<LoadOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(LoadOp op,
+                                PatternRewriter &rewriter) const override {
+    auto type = dyn_cast<RankedTensorType>(op.getType());
+    if (!type || !type.getEncoding() || !op.getOther() || !op.getMask() ||
+        !getTleExplicitValueEncoding(op.getResult()) ||
+        !matchPattern(op.getMask(), m_Zero()))
+      return failure();
+    return replaceOpPreservingLayouts<ConvertLayoutOp>(rewriter, op, type,
+                                                       op.getOther());
+  }
+};
+#endif
+
 // tmem_store(cvt) -> tmem_store
 struct CanonicalizeConvertFromTMEMStore
     : public mlir::OpRewritePattern<nvidia_gpu::TMEMStoreOp> {
@@ -108,7 +165,7 @@ struct CanonicalizeConvertFromTMEMStore
   mlir::LogicalResult
   matchAndRewrite(nvidia_gpu::TMEMStoreOp op,
                   PatternRewriter &rewriter) const override {
-    auto convert = op.getSrc().getDefiningOp<ConvertLayoutOp>();
+    auto convert = getBypassableConvert(op.getSrc());
     if (!convert)
       return failure();
 
@@ -133,15 +190,14 @@ struct CanonicalizeConvertFromReshape
   mlir::LogicalResult
   matchAndRewrite(triton::ReshapeOp op,
                   PatternRewriter &rewriter) const override {
-    auto convert = op.getSrc().getDefiningOp<ConvertLayoutOp>();
+    auto convert = getBypassableConvert(op.getSrc());
     if (!convert)
       return failure();
     // If the layouts are structurally the same, the convert is trivial
     if (isConvertTrivial(convert)) {
-      rewriter.replaceOpWithNewOp<triton::ReshapeOp>(
-          op, op.getType(), convert.getSrc(), op.getAllowReorder(),
+      return replaceOpPreservingLayouts<triton::ReshapeOp>(
+          rewriter, op, op.getType(), convert.getSrc(), op.getAllowReorder(),
           op.getEfficientLayout());
-      return success();
     }
 
     if (isExpensiveView(convert.getSrc().getType(), op.getType()))
@@ -149,10 +205,9 @@ struct CanonicalizeConvertFromReshape
     if (!op.getAllowReorder())
       return failure();
 
-    rewriter.replaceOpWithNewOp<triton::ReshapeOp>(
-        op, op.getType(), convert.getSrc(), op.getAllowReorder(),
+    return replaceOpPreservingLayouts<triton::ReshapeOp>(
+        rewriter, op, op.getType(), convert.getSrc(), op.getAllowReorder(),
         op.getEfficientLayout());
-    return mlir::success();
   }
 };
 
@@ -171,19 +226,17 @@ struct CanonicalizeConvertFromTranspose
     // transpose(x, order=[0, 1, ...]) -> x
     // We turn it into a (trivial) convert_layout that may be folded away
     if (isIota(op.getOrder())) {
-      rewriter.replaceOpWithNewOp<ConvertLayoutOp>(op, op.getType(),
-                                                   op.getSrc());
-      return success();
+      return replaceOpPreservingLayouts<ConvertLayoutOp>(
+          rewriter, op, op.getType(), op.getSrc());
     }
 
     // If the layouts are structurally the same, the convert is trivial
-    auto convert = op.getSrc().getDefiningOp<ConvertLayoutOp>();
+    auto convert = getBypassableConvert(op.getSrc());
     if (!convert || !isConvertTrivial(convert))
       return failure();
 
-    rewriter.replaceOpWithNewOp<triton::TransOp>(
-        op, op.getType(), convert.getSrc(), op.getOrder());
-    return success();
+    return replaceOpPreservingLayouts<triton::TransOp>(
+        rewriter, op, op.getType(), convert.getSrc(), op.getOrder());
   }
 };
 
@@ -196,7 +249,7 @@ struct CanonicalizeConvertFromHistogram
   matchAndRewrite(triton::HistogramOp op,
                   PatternRewriter &rewriter) const override {
     auto src = op.getSrc();
-    auto convert = src.getDefiningOp<ConvertLayoutOp>();
+    auto convert = getBypassableConvert(src);
     if (!convert) {
       return failure();
     }
@@ -210,9 +263,8 @@ struct CanonicalizeConvertFromHistogram
       mask = ConvertLayoutOp::create(rewriter, op.getLoc(), sharedType, mask);
     }
 
-    rewriter.replaceOpWithNewOp<triton::HistogramOp>(
-        op, op->getResult(0).getType(), src, mask);
-    return success();
+    return replaceOpPreservingLayouts<triton::HistogramOp>(
+        rewriter, op, op->getResult(0).getType(), src, mask);
   }
 };
 
@@ -231,13 +283,12 @@ struct CanonicalizeConvertFromGatherSource : public OpRewritePattern<GatherOp> {
     if (op.getEfficientLayout())
       return failure();
 
-    auto convert = op.getSrc().getDefiningOp<ConvertLayoutOp>();
+    auto convert = getBypassableConvert(op.getSrc());
     if (!convert)
       return failure();
 
-    rewriter.replaceOpWithNewOp<GatherOp>(op, convert.getSrc(), op.getIndices(),
-                                          op.getAxis());
-    return success();
+    return replaceOpPreservingLayouts<GatherOp>(rewriter, op, convert.getSrc(),
+                                                op.getIndices(), op.getAxis());
   }
 };
 
@@ -251,12 +302,11 @@ struct CanonicalizeConvertFromAlloc
                   PatternRewriter &rewriter) const override {
     if (!op.getSrc())
       return failure();
-    auto convert = op.getSrc().getDefiningOp<ConvertLayoutOp>();
+    auto convert = getBypassableConvert(op.getSrc());
     if (!convert)
       return failure();
-    rewriter.replaceOpWithNewOp<triton::gpu::LocalAllocOp>(
-        op, op->getResult(0).getType(), convert.getSrc());
-    return mlir::success();
+    return replaceOpPreservingLayouts<triton::gpu::LocalAllocOp>(
+        rewriter, op, op->getResult(0).getType(), convert.getSrc());
   }
 };
 
@@ -268,7 +318,7 @@ struct CanonicalizeConvertFromLocalStore
   mlir::LogicalResult
   matchAndRewrite(triton::gpu::LocalStoreOp op,
                   PatternRewriter &rewriter) const override {
-    auto convert = op.getSrc().getDefiningOp<ConvertLayoutOp>();
+    auto convert = getBypassableConvert(op.getSrc());
     if (!convert)
       return failure();
     rewriter.replaceOpWithNewOp<triton::gpu::LocalStoreOp>(op, convert.getSrc(),
@@ -284,7 +334,7 @@ struct CanonicalizeConvertFromSplit
   mlir::LogicalResult
   matchAndRewrite(triton::SplitOp op,
                   PatternRewriter &rewriter) const override {
-    auto convert = op.getSrc().getDefiningOp<ConvertLayoutOp>();
+    auto convert = getBypassableConvert(op.getSrc());
     if (!convert)
       return failure();
     auto srcEncoding = convert.getSrc().getType().getEncoding();
@@ -294,8 +344,8 @@ struct CanonicalizeConvertFromSplit
     auto dstEncoding = inferDstEncoding(op, srcEncoding);
     if (dstEncoding != op.getOutLHS().getType().getEncoding())
       return failure();
-    rewriter.replaceOpWithNewOp<triton::SplitOp>(op, convert.getSrc());
-    return mlir::success();
+    return replaceOpPreservingLayouts<triton::SplitOp>(rewriter, op,
+                                                       convert.getSrc());
   }
 };
 
@@ -308,11 +358,8 @@ struct CanonicalizeConvertFromConvert
                   PatternRewriter &rewriter) const override {
     if (op->getResultTypes() == op->getOperandTypes()) {
 #ifdef __TLE__
-      // A set_layout on this use constrains later layout propagation even
-      // when its producer currently has the requested layout.
-      if (Attribute requested = getTleExplicitResultEncoding(op, 0))
-        if (getTleExplicitValueEncoding(op.getSrc()) != requested)
-          return failure();
+      if (!preservesExplicitLayout(op.getResult(), op.getSrc()))
+        return failure();
 #endif
       rewriter.replaceOp(op, op->getOperands());
       return success();
@@ -329,20 +376,21 @@ struct CanonicalizeConvertFromConvert
     Operation *arg = op.getSrc().getDefiningOp();
     if (!arg)
       return failure();
-
-    // Folding the conversion into another operation keeps the requested
-    // layout on the replacement result, even when propagation revisits it.
-    auto replace = [&](Operation *replacement) {
 #ifdef __TLE__
-      if (Attribute requested = getTleExplicitResultEncoding(op, 0))
-        setTleExplicitResultEncoding(replacement->getOpResult(0), requested);
+    // Recreating an explicitly pinned producer in a different result layout
+    // would erase its request. Nested converts are checked at the bypass below.
+    if (!isa<ConvertLayoutOp>(arg) && getTleExplicitValueEncoding(op.getSrc()))
+      return failure();
 #endif
-      rewriter.replaceOp(op, replacement->getResults());
-      return success();
-    };
 
     // cvt(reshape) -> reshape
     if (auto reshape = dyn_cast<ReshapeOp>(arg)) {
+#ifdef __TLE__
+      // Keep this use's request on the convert. Folding the nested reshapes
+      // would discard it while other users may require the original layout.
+      if (getTleExplicitValueEncoding(op.getResult()))
+        return failure();
+#endif
       if (!reshape.getAllowReorder() || reshape.getEfficientLayout() ||
           isExpensiveView(reshape.getSrc().getType(), op.getType()))
         return failure();
@@ -357,18 +405,18 @@ struct CanonicalizeConvertFromConvert
           hasDotOperandEncoding(op->getResult(0)))
         return failure();
 
-      return replace(rewriter.create<ReshapeOp>(
-          op.getLoc(), op->getResult(0).getType(), reshape.getResult(),
-          reshape.getAllowReorder()));
+      return replaceOpPreservingLayouts<ReshapeOp>(
+          rewriter, op, op->getResult(0).getType(), reshape.getResult(),
+          reshape.getAllowReorder());
     }
 
     // cvt(histogram) -> histogram
     if (auto histogram = dyn_cast<HistogramOp>(arg)) {
       // For histogram ops the input and output layouts are independent, so we
       // can always fold convert into the histogram op.
-      return replace(rewriter.create<HistogramOp>(
-          op.getLoc(), op->getResult(0).getType(), histogram.getSrc(),
-          histogram.getMask()));
+      return replaceOpPreservingLayouts<HistogramOp>(
+          rewriter, op, op->getResult(0).getType(), histogram.getSrc(),
+          histogram.getMask());
     }
 
     // cvt(local_load) -> local_load.
@@ -378,9 +426,9 @@ struct CanonicalizeConvertFromConvert
       // We insert at the point of the original op as there could be ops with
       // memory side-effects between the LocalLoad op and the ConvertLayout op
       rewriter.setInsertionPoint(arg);
-      return replace(rewriter.create<LocalLoadOp>(
-          op.getLoc(), op->getResult(0).getType(), sharedLoad.getSrc(),
-          sharedLoad.getToken()));
+      return replaceOpPreservingLayouts<LocalLoadOp>(
+          rewriter, op, op->getResult(0).getType(), sharedLoad.getSrc(),
+          sharedLoad.getToken());
     }
 
     // cvt(cat) -> cat
@@ -388,26 +436,26 @@ struct CanonicalizeConvertFromConvert
       if (isExpensiveCat(cat, op.getType().getEncoding()))
         return failure();
 
-      return replace(rewriter.create<CatOp>(
-          op.getLoc(), op->getResult(0).getType(), cat.getOperands()));
+      return replaceOpPreservingLayouts<CatOp>(
+          rewriter, op, op->getResult(0).getType(), cat.getOperands());
     }
 
     // cvt(cvt(x, type1), type2) -> cvt(x, type2)
-    if (auto cvt = dyn_cast<ConvertLayoutOp>(arg)) {
-      return replace(rewriter.create<triton::gpu::ConvertLayoutOp>(
-          op.getLoc(), op->getResultTypes().front(), cvt.getSrc()));
+    if (auto cvt = getBypassableConvert(op.getSrc())) {
+      return replaceOpPreservingLayouts<triton::gpu::ConvertLayoutOp>(
+          rewriter, op, op->getResultTypes().front(), cvt.getSrc());
     }
 
     // cvt(type1, splat(type2, x)) -> splat(type1, x)
     if (auto splat = dyn_cast<triton::SplatOp>(arg)) {
-      return replace(rewriter.create<triton::SplatOp>(
-          op.getLoc(), op->getResultTypes(), splat.getSrc()));
+      return replaceOpPreservingLayouts<triton::SplatOp>(
+          rewriter, op, op->getResultTypes(), splat.getSrc());
     }
 
     // cvt(type1, make_range(type2, x)) -> make_range(type1, x)
     if (auto range = dyn_cast<MakeRangeOp>(arg)) {
-      return replace(rewriter.create<MakeRangeOp>(
-          op.getLoc(), op->getResultTypes(), range.getStart(), range.getEnd()));
+      return replaceOpPreservingLayouts<MakeRangeOp>(
+          rewriter, op, op->getResultTypes(), range.getStart(), range.getEnd());
     }
 
     // cvt(type, constant) -> constant
@@ -416,7 +464,8 @@ struct CanonicalizeConvertFromConvert
         auto ty = cast<ShapedType>(op->getResultTypes().front());
         auto newRet =
             SplatElementsAttr::get(ty, ret.getSplatValue<Attribute>());
-        return replace(rewriter.create<arith::ConstantOp>(op.getLoc(), newRet));
+        return replaceOpPreservingLayouts<arith::ConstantOp>(rewriter, op,
+                                                             newRet);
       }
     return failure();
   }
@@ -424,6 +473,9 @@ struct CanonicalizeConvertFromConvert
 
 void ConvertLayoutOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
                                                   MLIRContext *context) {
+#ifdef __TLE__
+  patterns.add<CanonicalizeExplicitMaskedLoad>(context);
+#endif
   patterns.add<CanonicalizeConvertFromConvert>(context);
   patterns.add<CanonicalizeConvertFromReshape>(context);
   patterns.add<CanonicalizeConvertFromTranspose>(context);
@@ -667,7 +719,7 @@ LogicalResult ConcatDotOperandOp::canonicalize(ConcatDotOperandOp op,
   // behind, and CSE only runs later in the pipeline, so compare what a convert
   // reads rather than the convert itself. Anything else compares by identity.
   auto sourceOf = [](Value v) -> Value {
-    if (auto cvt = v.getDefiningOp<ConvertLayoutOp>())
+    if (auto cvt = getBypassableConvert(v))
       return cvt.getSrc();
     return v;
   };
@@ -685,6 +737,10 @@ LogicalResult ConcatDotOperandOp::canonicalize(ConcatDotOperandOp op,
     auto extract = fragment.getDefiningOp<ExtractDotOperandOp>();
     if (!extract || extract.getDimAttr().getValue().getSExtValue() != dim)
       return failure();
+#ifdef __TLE__
+    if (getTleExplicitValueEncoding(fragment))
+      return failure();
+#endif
     int64_t extent = cast<RankedTensorType>(extract.getType()).getShape()[dim];
     if (extract.getIndexAttr().getValue().getSExtValue() * extent != offset)
       return failure();
@@ -700,6 +756,10 @@ LogicalResult ConcatDotOperandOp::canonicalize(ConcatDotOperandOp op,
   // a prefix of a wider value.
   if (!src || src.getType() != op.getType())
     return failure();
+#ifdef __TLE__
+  if (!preservesExplicitLayout(op.getResult(), src))
+    return failure();
+#endif
   rewriter.replaceOp(op, src);
   return success();
 }
