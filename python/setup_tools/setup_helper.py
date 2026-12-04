@@ -920,7 +920,9 @@ cache = FlagTreeCache()
 # Match FlagTreeOptions.cmake and CMake's false constants.
 common_ir = os.environ.get("FLAGTREE_COMMON_IR")
 if common_ir is None:
-    common_ir_enabled = flagtree_backend in ("ascend", "enflame", "hcu", "iluvatar", "metax", "mthreads", "tsingmicro")
+    nvidia_build = "nvidia" in configs.default_backends and flagtree_backend in ("", "nvidia")
+    common_ir_enabled = nvidia_build or flagtree_backend in ("ascend", "enflame", "hcu", "iluvatar", "metax",
+                                                            "mthreads", "tsingmicro")
 else:
     common_ir = common_ir.upper()
     common_ir_enabled = common_ir not in ("", "0", "OFF", "NO", "FALSE", "N", "IGNORE",
