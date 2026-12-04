@@ -371,3 +371,104 @@ def test_comparison_signedness_controls_real_lds_footprint(predicate, truth, val
     output, loops, reason = memory_rules.prepare_schedule(source, "gfx936", 256, 65536)
     assert loops == int(valid_read), reason
     if not valid_read: assert output == source
+
+
+# pack bf16 rounds
+
+from triton._C.libtriton import llvm
+from triton.experimental.gluon.language.amd.cdna3 import buffer_store
+
+
+def _pack_bf16_rounds_rounding(prefix):
+    return f"""
+      %{prefix}.bits = bitcast float %{prefix} to i32
+      %{prefix}.nan = fcmp uno float %{prefix}, 0.0
+      %{prefix}.hi = lshr i32 %{prefix}.bits, 16
+      %{prefix}.parity = and i32 %{prefix}.hi, 1
+      %{prefix}.bias = add i32 %{prefix}.bits, 32767
+      %{prefix}.rounded = add i32 %{prefix}.bias, %{prefix}.parity
+      %{prefix}.shift = lshr i32 %{prefix}.rounded, 16
+      %{prefix}.short = trunc i32 %{prefix}.shift to i16
+      %{prefix}.bf = bitcast i16 %{prefix}.short to bfloat
+      %{prefix}.res = select i1 %{prefix}.nan, bfloat 0xR7FFF, bfloat %{prefix}.bf
+    """
+
+
+def _pack_bf16_rounds_packed_ir(extra=""):
+    return f"""
+    target datalayout = "e"
+    target triple = "amdgcn-amd-amdhsa"
+    define i32 @test(float %x, float %y, ptr %out) {{
+      {_pack_bf16_rounds_rounding("x")}
+      {_pack_bf16_rounds_rounding("y")}
+      {extra}
+      %lo = insertelement <2 x bfloat> poison, bfloat %x.res, i64 0
+      %hi = insertelement <2 x bfloat> %lo, bfloat %y.res, i64 1
+      %packed = bitcast <2 x bfloat> %hi to i32
+      ret i32 %packed
+    }}
+    """
+
+
+def test_packs_two_rounded_high_halfwords():
+    result, sites = memory_rules.pack_rounds(_pack_bf16_rounds_packed_ir())
+    assert sites == 1
+    assert "call i32 @llvm.amdgcn.perm" in result
+    assert "i32 117834498)" in result  # Select high halfword from each input.
+    assert result.count("i32 2147418112") == 2
+    assert "%x.shift =" not in result and "%y.shift =" not in result
+    assert result.index("select i1 %x.nan") < result.index("%y.bits =")
+    assert memory_rules.pack_rounds(result) == (result, 0)
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement"),
+    [
+        ("bfloat 0xR7FFF", "bfloat 0xR7FC0"),
+        ("i32 %x.bits, 32767", "i32 %x.bits, 32768"),
+        ("fcmp uno float %x, 0.0", "fcmp uno float %y, 0.0"),
+        ("lshr i32 %x.rounded", "lshr exact i32 %x.rounded"),
+        ("bfloat %y.res, i64 1", "bfloat %y.res, i64 0"),
+        ('datalayout = "e"', 'datalayout = "E"'),
+    ],
+)
+def test_incompatible_pack_is_unchanged(original, replacement):
+    source = _pack_bf16_rounds_packed_ir().replace(original, replacement, 1)
+    assert memory_rules.pack_rounds(source) == (source, 0)
+
+
+def test_keeps_conversion_with_another_user():
+    source = _pack_bf16_rounds_packed_ir("store bfloat %x.res, ptr %out")
+    assert memory_rules.pack_rounds(source) == (source, 0)
+
+
+@g.jit
+def _pack_bf16_rounds_cast_store(src, dst):
+    layout: gl.constexpr = gl.DistributedLinearLayout([[1]], [[2], [4], [8], [16], [32], [64]], [], [], [128])
+    index = gl.arange(0, 128, layout=layout)
+    x = gl.load(src + index)
+    buffer_store(x.to(gl.bfloat16), dst, index)
+
+
+def test_packs_elementwise_conversion_without_matrix_layout():
+    source = GluonASTSource(
+        _pack_bf16_rounds_cast_store,
+        {"src": "*fp32", "dst": "*bf16"},
+        {},
+        attrs={(0, ): [("tt.divisibility", 16)], (1, ): [("tt.divisibility", 16)]},
+    )
+    target = GPUTarget("hip", "gfx936", 64)
+    after = triton.compile(source, target=target, options={"num_warps": 1})
+    assert after.metadata.hcu_packed_bf16_round_sites == 1
+    shifts = r"^\s*v_lshrrev_b32(?:_e32|_e64)?\s"
+    assert not re.findall(shifts, after.asm["amdgcn"], re.M)
+
+
+def test_combined_memory_rules_preserve_sequential_rounding_result():
+    source = _pack_bf16_rounds_packed_ir()
+    sequential, _ = memory_rules.factor_offsets(source, "gfx936")
+    sequential, count = memory_rules.pack_rounds(sequential)
+    sequential, _, _ = memory_rules.combine_shifts(sequential, "gfx936")
+    combined, stats = llvm.optimize_hcu_memory_ir(source, "gfx936", True, True, True)
+    assert combined == sequential
+    assert stats["packed_bf16_rounds"] == count == 1
