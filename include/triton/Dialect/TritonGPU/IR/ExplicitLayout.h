@@ -24,10 +24,54 @@
 #ifndef TRITON_DIALECT_TRITONGPU_IR_EXPLICIT_LAYOUT_H_
 #define TRITON_DIALECT_TRITONGPU_IR_EXPLICIT_LAYOUT_H_
 
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Operation.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/Twine.h"
 
 namespace mlir {
+
+// Keep the origin on the access as layout passes may fold pointer conversions.
+inline constexpr llvm::StringLiteral kTleInferredDotPointerAttr =
+    "tle.inferred_dot_pointer";
+
+inline bool usesCudaLayoutHints(Operation *op) {
+  auto module = op->getParentOfType<ModuleOp>();
+  auto target =
+      module ? module->getAttrOfType<StringAttr>(triton::gpu::AttrTargetName)
+             : nullptr;
+  return target && target.strref().starts_with("cuda:");
+}
+
+inline std::string getTleExplicitResultAttrName(unsigned index) {
+  return (llvm::Twine("tle.explicit_encoding.") + llvm::Twine(index)).str();
+}
+
+inline std::string getTleInferredEncodingAttrName(unsigned index) {
+  return (llvm::Twine("tle.inferred_encoding.") + llvm::Twine(index)).str();
+}
+
+// Inferred layouts follow the tensor type when a pass rewrites the result.
+// A user request records the target encoding independently of the type.
+inline Attribute getTleLayoutHint(Value value) {
+  auto result = dyn_cast<OpResult>(value);
+  if (!result)
+    return {};
+  auto *op = result.getOwner();
+  unsigned index = result.getResultNumber();
+  if (Attribute encoding = op->getAttr(getTleExplicitResultAttrName(index)))
+    return encoding;
+  if (op->hasAttr(getTleInferredEncodingAttrName(index)))
+    if (auto type = dyn_cast<RankedTensorType>(result.getType()))
+      return type.getEncoding();
+  return {};
+}
+
+inline void setTleInferredResultEncoding(OpResult result) {
+  auto *op = result.getOwner();
+  op->setAttr(getTleInferredEncodingAttrName(result.getResultNumber()),
+              UnitAttr::get(op->getContext()));
+}
 
 // Explicit layout constraints are carried by operation attributes regardless
 // of which backend or TLE frontend produced the IR. Layout-changing rewrites
@@ -36,8 +80,7 @@ inline bool hasTleExplicitEncoding(Operation *op) {
   if (op->hasAttr("tle.explicit_memory_encoding"))
     return true;
   for (unsigned index = 0; index < op->getNumResults(); ++index) {
-    if (op->hasAttr(
-            (llvm::Twine("tle.explicit_encoding.") + llvm::Twine(index)).str()))
+    if (op->hasAttr(getTleExplicitResultAttrName(index)))
       return true;
   }
   return false;

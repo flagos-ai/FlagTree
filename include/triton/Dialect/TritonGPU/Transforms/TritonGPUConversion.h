@@ -39,6 +39,13 @@
 
 namespace mlir {
 
+#ifdef __TLE__
+// The load legalization pattern consumes this target. Once its access tuple
+// is encoded, the inferred result hint follows the type through cloning.
+inline constexpr llvm::StringLiteral kTleSelectedLoadEncoding =
+    "tle.selected_load_encoding";
+#endif
+
 class TritonGPUTypeConverter : public TypeConverter {
 public:
   TritonGPUTypeConverter(MLIRContext *context, int numWarps, int threadsPerWarp,

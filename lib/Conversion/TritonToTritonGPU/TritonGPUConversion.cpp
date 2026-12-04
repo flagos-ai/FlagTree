@@ -37,6 +37,7 @@
 #ifdef __TLE__
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "tle/dialect/include/IR/Dialect.h" // flagtree tle raw
+#include "triton/Dialect/TritonGPU/IR/ExplicitLayout.h"
 #endif
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -237,7 +238,8 @@ TritonGPUConversionTarget::TritonGPUConversionTarget(
   // Encoded types alone do not make an access legal. Its selected layout
   // must agree with the entire pointer, mask, and data tuple.
   addDynamicallyLegalOp<triton::LoadOp, triton::StoreOp>([&](Operation *op) {
-    if (!isDynamicallyLegal(op, typeConverter))
+    if (op->hasAttr(kTleSelectedLoadEncoding) ||
+        !isDynamicallyLegal(op, typeConverter))
       return false;
     if (Attribute encoding = getTleExplicitMemoryEncoding(op))
       for (Type type :
@@ -261,7 +263,7 @@ TritonGPUConversionTarget::TritonGPUConversionTarget(
   addDynamicallyLegalOp<triton::ReshapeOp>([&](triton::ReshapeOp op) {
     if (!isDynamicallyLegal(op, typeConverter))
       return false;
-    if (op.getAllowReorder() || !op->hasAttr(getTleExplicitEncodingAttrName(0)))
+    if (op.getAllowReorder() || !getTleLayoutHint(op.getResult()))
       return true;
     return inferDstEncoding(op, op.getSrc().getType().getEncoding()) ==
            op.getType().getEncoding();

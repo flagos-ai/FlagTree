@@ -306,8 +306,14 @@ struct CanonicalizeConvertFromConvert
   mlir::LogicalResult
   matchAndRewrite(ConvertLayoutOp op,
                   PatternRewriter &rewriter) const override {
-    // Convert to the same layout is redundant.
     if (op->getResultTypes() == op->getOperandTypes()) {
+#ifdef __TLE__
+      // A set_layout on this use constrains later layout propagation even
+      // when its producer currently has the requested layout.
+      if (Attribute requested = getTleExplicitResultEncoding(op, 0))
+        if (getTleExplicitValueEncoding(op.getSrc()) != requested)
+          return failure();
+#endif
       rewriter.replaceOp(op, op->getOperands());
       return success();
     }
@@ -323,6 +329,17 @@ struct CanonicalizeConvertFromConvert
     Operation *arg = op.getSrc().getDefiningOp();
     if (!arg)
       return failure();
+
+    // Folding the conversion into another operation keeps the requested
+    // layout on the replacement result, even when propagation revisits it.
+    auto replace = [&](Operation *replacement) {
+#ifdef __TLE__
+      if (Attribute requested = getTleExplicitResultEncoding(op, 0))
+        setTleExplicitResultEncoding(replacement->getOpResult(0), requested);
+#endif
+      rewriter.replaceOp(op, replacement->getResults());
+      return success();
+    };
 
     // cvt(reshape) -> reshape
     if (auto reshape = dyn_cast<ReshapeOp>(arg)) {
@@ -340,20 +357,18 @@ struct CanonicalizeConvertFromConvert
           hasDotOperandEncoding(op->getResult(0)))
         return failure();
 
-      rewriter.replaceOpWithNewOp<ReshapeOp>(op, op->getResult(0).getType(),
-                                             reshape.getResult(),
-                                             reshape.getAllowReorder());
-      return success();
+      return replace(rewriter.create<ReshapeOp>(
+          op.getLoc(), op->getResult(0).getType(), reshape.getResult(),
+          reshape.getAllowReorder()));
     }
 
     // cvt(histogram) -> histogram
     if (auto histogram = dyn_cast<HistogramOp>(arg)) {
       // For histogram ops the input and output layouts are independent, so we
       // can always fold convert into the histogram op.
-      rewriter.replaceOpWithNewOp<HistogramOp>(op, op->getResult(0).getType(),
-                                               histogram.getSrc(),
-                                               histogram.getMask());
-      return success();
+      return replace(rewriter.create<HistogramOp>(
+          op.getLoc(), op->getResult(0).getType(), histogram.getSrc(),
+          histogram.getMask()));
     }
 
     // cvt(local_load) -> local_load.
@@ -363,11 +378,9 @@ struct CanonicalizeConvertFromConvert
       // We insert at the point of the original op as there could be ops with
       // memory side-effects between the LocalLoad op and the ConvertLayout op
       rewriter.setInsertionPoint(arg);
-      rewriter.replaceOpWithNewOp<LocalLoadOp>(op, op->getResult(0).getType(),
-                                               sharedLoad.getSrc(),
-                                               sharedLoad.getToken());
-
-      return success();
+      return replace(rewriter.create<LocalLoadOp>(
+          op.getLoc(), op->getResult(0).getType(), sharedLoad.getSrc(),
+          sharedLoad.getToken()));
     }
 
     // cvt(cat) -> cat
@@ -375,30 +388,26 @@ struct CanonicalizeConvertFromConvert
       if (isExpensiveCat(cat, op.getType().getEncoding()))
         return failure();
 
-      rewriter.replaceOpWithNewOp<CatOp>(op, op->getResult(0).getType(),
-                                         cat.getOperands());
-      return success();
+      return replace(rewriter.create<CatOp>(
+          op.getLoc(), op->getResult(0).getType(), cat.getOperands()));
     }
 
     // cvt(cvt(x, type1), type2) -> cvt(x, type2)
     if (auto cvt = dyn_cast<ConvertLayoutOp>(arg)) {
-      rewriter.replaceOpWithNewOp<triton::gpu::ConvertLayoutOp>(
-          op, op->getResultTypes().front(), cvt.getSrc());
-      return success();
+      return replace(rewriter.create<triton::gpu::ConvertLayoutOp>(
+          op.getLoc(), op->getResultTypes().front(), cvt.getSrc()));
     }
 
     // cvt(type1, splat(type2, x)) -> splat(type1, x)
     if (auto splat = dyn_cast<triton::SplatOp>(arg)) {
-      rewriter.replaceOpWithNewOp<triton::SplatOp>(op, op->getResultTypes(),
-                                                   splat.getSrc());
-      return success();
+      return replace(rewriter.create<triton::SplatOp>(
+          op.getLoc(), op->getResultTypes(), splat.getSrc()));
     }
 
     // cvt(type1, make_range(type2, x)) -> make_range(type1, x)
     if (auto range = dyn_cast<MakeRangeOp>(arg)) {
-      rewriter.replaceOpWithNewOp<MakeRangeOp>(
-          op, op->getResultTypes(), range.getStart(), range.getEnd());
-      return success();
+      return replace(rewriter.create<MakeRangeOp>(
+          op.getLoc(), op->getResultTypes(), range.getStart(), range.getEnd()));
     }
 
     // cvt(type, constant) -> constant
@@ -407,8 +416,7 @@ struct CanonicalizeConvertFromConvert
         auto ty = cast<ShapedType>(op->getResultTypes().front());
         auto newRet =
             SplatElementsAttr::get(ty, ret.getSplatValue<Attribute>());
-        rewriter.replaceOpWithNewOp<arith::ConstantOp>(op, newRet);
-        return success();
+        return replace(rewriter.create<arith::ConstantOp>(op.getLoc(), newRet));
       }
     return failure();
   }
