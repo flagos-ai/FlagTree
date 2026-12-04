@@ -929,6 +929,8 @@ else:
 
 # FLIR supplies the CommonIR (`tile`) dialect, which is the home of the custom
 # struct/array types and their address operations, so every backend needs it.
+# This also covers the backends that need FLIR for other reasons (tsingmicro,
+# ascend, and evas).
 download_flagtree_third_party("flir", condition=True, required=True)
 
 # The ascend backend links the BiShengIR dialects built from AscendNPU-IR.

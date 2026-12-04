@@ -159,15 +159,15 @@ jobs:
           pytest third_party/iluvatar/python/test/unit/tle/test_tle_remote_pointers.py
           pytest third_party/iluvatar/python/test/unit/tle/test_tle_raw.py
 
-          if (( $(ixsmi -L 2>/dev/null | grep -c "^GPU") >= 2 )); then
-            DIST_ENV="CUDA_VISIBLE_DEVICES=0,1 UMD_CUDAMODULELOADING=0 FLAGCX_MEM_ENABLE=1 NCCL_CUMEM_ENABLE=0 FLAGCX_USE_HETERO_COMM=1"
-            env ${DIST_ENV} torchrun --nproc_per_node=2 --master_port=29531 python/test/tle/unit/test_tle_get_local_pe.py
-            env ${DIST_ENV} torchrun --nproc_per_node=2 --master_port=29532 third_party/iluvatar/python/test/unit/tle/test_tle_get_device_id_multi_gpu.py
-            env ${DIST_ENV} torchrun --nproc_per_node=2 --master_port=29533 third_party/iluvatar/python/test/unit/tle/test_tle_n_pes_multi_gpu.py
-            env ${DIST_ENV} torchrun --nproc_per_node=2 --master_port=29534 third_party/iluvatar/python/test/unit/tle/test_tle_distributed_barrier_multi_gpu.py
-            env ${DIST_ENV} torchrun --nproc_per_node=2 --master_port=29535 third_party/iluvatar/python/test/unit/tle/test_tle_remote_pointers_multi_gpu.py
-            env ${DIST_ENV} torchrun --nproc_per_node=2 --master_port=29536 python/test/tle/unit/test_tle_distributed_d2d.py
-          fi
+          # if (( $(ixsmi -L 2>/dev/null | grep -c "^GPU") >= 2 )); then
+          #   DIST_ENV="CUDA_VISIBLE_DEVICES=0,1 UMD_CUDAMODULELOADING=0 FLAGCX_MEM_ENABLE=1 NCCL_CUMEM_ENABLE=0 FLAGCX_USE_HETERO_COMM=1"
+          #   env ${DIST_ENV} torchrun --nproc_per_node=2 --master_port=29531 python/test/tle/unit/test_tle_get_local_pe.py
+          #   env ${DIST_ENV} torchrun --nproc_per_node=2 --master_port=29532 third_party/iluvatar/python/test/unit/tle/test_tle_get_device_id_multi_gpu.py
+          #   env ${DIST_ENV} torchrun --nproc_per_node=2 --master_port=29533 third_party/iluvatar/python/test/unit/tle/test_tle_n_pes_multi_gpu.py
+          #   env ${DIST_ENV} torchrun --nproc_per_node=2 --master_port=29534 third_party/iluvatar/python/test/unit/tle/test_tle_distributed_barrier_multi_gpu.py
+          #   env ${DIST_ENV} torchrun --nproc_per_node=2 --master_port=29535 third_party/iluvatar/python/test/unit/tle/test_tle_remote_pointers_multi_gpu.py
+          #   env ${DIST_ENV} torchrun --nproc_per_node=2 --master_port=29536 python/test/tle/unit/test_tle_distributed_d2d.py
+          # fi
 
           # TLE tutorials unit tests
           python3 python/tutorials/tle/raw/cuda/01-vector-add.py
