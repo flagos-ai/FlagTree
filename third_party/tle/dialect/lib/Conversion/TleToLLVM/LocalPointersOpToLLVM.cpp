@@ -487,10 +487,15 @@ LogicalResult lowerDeviceSpace(Location loc, Value mem_ptr,
 Value getDistDevicePtr(tle::RemotePointersOp op, SmallVector<Value> &srcElems) {
   if (!srcElems.empty())
     return srcElems[0];
-  else {
-    auto func = op->getParentOfType<LLVM::LLVMFuncOp>();
-    return func.getArgument(1);
-  }
+  auto func = op->getParentOfType<LLVM::LLVMFuncOp>();
+  // Lite injection order is [ctx.comm_ptr, ctx.mem_ptr]. create_dist_tensor
+  // stores (mem, comm) in those fields, so arg0 is mem and arg1 is comm.
+  // Remote needs the mem handle; GetDeviceId/barrier fallbacks keep arg1.
+#ifdef TRITON_MTHREADS_BACKEND
+  return func.getArgument(0);
+#else
+  return func.getArgument(1);
+#endif
 }
 
 struct RemotePointersOpConversion

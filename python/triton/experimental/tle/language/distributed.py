@@ -88,13 +88,19 @@ def _parse_src_arg(builder, src, index=0):
                 return builder.get_int64(el)
         if isinstance(src, DistributedRtContext):
             # MUSA rejects constexpr absolute device addresses baked as
-            # inttoptr immediates. Require the runtime (mem, comm) pair path.
+            # inttoptr immediates. In lite mode the compiler/driver/jit inject
+            # leading device_comm/mem kernel args; omit the operand here so
+            # FlagCX lowering reads those args (func.getArgument) instead of a
+            # baked VA. Other backends keep the bake path unchanged.
             from triton._flagtree_backend import FLAGTREE_BACKEND
             if FLAGTREE_BACKEND in ("mthreads", "musa", "mtgpu"):
+                if DistributedRtContext().is_lite_mode:
+                    return None
                 raise TypeError("On MUSA/mthreads, do not pass DistributedRtContext as "
                                 "tl.constexpr device_dptr. Use tle.runtime_device_dptr(ctx) "
                                 "and pass (mem_ptr, comm_ptr) as do_not_specialize i64 args, "
-                                "then rebuild device_dptr=(mem_ptr, comm_ptr) in the kernel.")
+                                "then rebuild device_dptr=(mem_ptr, comm_ptr) in the kernel. "
+                                "Or enable FLAGTREE_LITE_DIST=1.")
             return builder.get_int64(src[index])
         elif src:
             return src.handle

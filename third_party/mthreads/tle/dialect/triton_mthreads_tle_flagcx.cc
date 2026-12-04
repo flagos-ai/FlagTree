@@ -276,11 +276,12 @@ void init_triton_mthreads_tle_flagcx_ir(py::module /*m*/) {
 }
 
 void init_triton_mthreads_tle_flagcx_passes(py::module m) {
-  // Shared TLE node-transfer fusion (same pass as nvidia/hcu libtriton.tle).
-  // Exposed under mthreads.tle because the standalone tle plugin is disabled
-  // for mthreads builds.
+  // Shared TLE passes (same as nvidia/hcu libtriton.tle). Exposed under
+  // mthreads.tle because the standalone tle plugin is disabled for mthreads.
   ADD_PASS_WRAPPER_0("add_fuse_node_remote_transfers",
                      tle::createTritonTleFuseNodeRemoteTransfers);
+  ADD_PASS_WRAPPER_0("add_params_for_distribution",
+                     tle::createTritonTleAddDistributedParams);
 }
 
 void init_triton_mthreads_tle_flagcx(py::module m) {

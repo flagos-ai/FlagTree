@@ -9,7 +9,9 @@ import triton.experimental.tle.language as tle
 
 DEVICE = tle.device_type
 # MUSA rejects constexpr-folded absolute device addresses inside kernels.
-_USE_RUNTIME_DEVICE_DPTR = DEVICE in ("musa", "mtgpu")
+# Lite mode injects device_comm/mem via runtime args instead of constexpr VA.
+_LITE_DIST = os.getenv("FLAGTREE_LITE_DIST", "").strip().upper() in {"1", "ON", "TRUE"}
+_USE_RUNTIME_DEVICE_DPTR = DEVICE in ("musa", "mtgpu") and not _LITE_DIST
 
 
 @triton.jit
@@ -122,7 +124,11 @@ def main():
         print(f"[Rank {rank}] output[:4] = {output[:4].tolist()}")
         sys.exit(1)
 
-    tle.cleanup_communicator()
+    try:
+        tle.cleanup_communicator()
+    except RuntimeError as err:
+        # FlagCX MUSA currently returns Not supported for CommDestroy.
+        print(f"[Rank {rank}] cleanup ignored: {err}")
     print(f"[Rank {rank}] Done")
 
 

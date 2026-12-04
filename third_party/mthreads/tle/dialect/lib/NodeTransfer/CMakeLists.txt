@@ -6,6 +6,7 @@ set(_TLE_TRANSFORMS_DIR
 
 add_triton_library(TritonTLENodeTransferTransforms
   ${_TLE_TRANSFORMS_DIR}/TleFuseNodeRemoteTransfers.cpp
+  ${_TLE_TRANSFORMS_DIR}/TleAddDistributedParams.cpp
 
   DEPENDS
   TritonTLETransformsIncGen
