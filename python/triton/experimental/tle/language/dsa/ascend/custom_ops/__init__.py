@@ -22,6 +22,9 @@ from .registry import (
     compare_scalar,
     cast_int4_to_fp16,
     flip,
+    dequant_e4m3_ue8m0_rows,
+    mma_m64_tile,
+    mma_m64_resident,
 )
 
 __all__ = [
@@ -42,4 +45,7 @@ __all__ = [
     "compare_scalar",
     "cast_int4_to_fp16",
     "flip",
+    "dequant_e4m3_ue8m0_rows",
+    "mma_m64_tile",
+    "mma_m64_resident",
 ]
