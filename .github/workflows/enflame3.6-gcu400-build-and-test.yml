@@ -115,6 +115,9 @@ jobs:
               --ignore=python/test/tle/unit/test_tle_gather_axis_codegen.py \
               --ignore=python/test/tle/integration/test_tle_shared_arena_alignment.py
 
+          ## enflame tle unit test
+          python3 -m pytest third_party/enflame/python/test/tle/unit/test_tle.py::TestPipeFrontend::test_pipe_rejects_invalid_scope
+
           ## tle raw test
           # python3 -m pytest third_party/enflame/python/test/tle/raw \
           #     --ignore=third_party/enflame/python/test/tle/raw/mlir/02-fused-softmax.py
