@@ -211,7 +211,8 @@ def _normalize_musa_arch(arch):
 def link_flagcx(llvm_mod, extern_libs, llvm, arch):
     """Resolve the module's FlagCX device calls and report whether we linked it."""
     references = {
-        fn.name for fn in llvm_mod.get_functions()
+        fn.name
+        for fn in llvm_mod.get_functions()
         if fn.is_declaration() and fn.name.startswith("flagcx") and fn.has_uses()
     }
     if not references:
