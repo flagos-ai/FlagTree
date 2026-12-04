@@ -515,6 +515,10 @@ class _ArrayPtr(_core.base_value):
         _store_element(self, index, value)
 
 
+# Compatibility aliases for callers that want to name the view types.
+struct_pointer = _StructPtr
+array_pointer = _ArrayPtr
+
 # ---------------------------------------------------------------------------
 # Public builtins
 # ---------------------------------------------------------------------------
