@@ -1,0 +1,232 @@
+# Copyright 2025-     FlagOS Contributors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+# Build FlagTree on one backend's runner, install the FlagMega submodule
+# (third_party/flagmega) on top of it, and run FlagMega's suite there: the CPU
+# phase alongside the single-device GPU phases. FlagMega's own CI covers only
+# the CPU suite; the GPU suites live here because they need a FlagTree build of
+# the revision under test.
+
+name: Template-FlagMega-Test
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: 'Runner label'
+        required: true
+        type: string
+      backend:
+        description: 'Backend whose change detection gates the job (nvidia, amd)'
+        required: true
+        type: string
+      gpu-env-var:
+        description: 'Device visibility variable (CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES)'
+        required: true
+        type: string
+      flagtree-build-command:
+        description: 'Command that builds and installs FlagTree into the active Python environment'
+        required: true
+        type: string
+      gpu-workers-per-device:
+        description: >-
+          pytest-xdist workers per device for the shared GPU phase. The
+          exclusive phase always runs one worker per device.
+        required: false
+        type: number
+        default: 4
+      require-flagcx:
+        description: 'Fail when the FlagCX distributed runtime is not available'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  flagmega-test:
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Setup environment
+        shell: bash
+        run: |
+          source ~/env.sh
+          env | grep -E '^(http_proxy|https_proxy|all_proxy|no_proxy)=' >> "$GITHUB_ENV" || true
+
+      - name: Smart Checkout
+        uses: flagos-ai/FlagTree/.github/actions/smart-checkout@main
+        with:
+          checkout_version: 'v6'
+
+      - name: Check if backend-relevant files changed
+        id: check_backend
+        if: ${{ github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
+        uses: flagos-ai/FlagTree/.github/actions/check-backend-changed@main
+        with:
+          backend: ${{ inputs.backend }}
+
+      # check-backend-changed knows neither the submodule nor this template,
+      # so a FlagMega bump or a change here would otherwise skip the job.
+      - name: Decide whether to run
+        id: gate
+        shell: bash
+        run: |
+          if [[ "${{ steps.check_backend.outputs.should_skip }}" != "true" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            head="${{ github.event.pull_request.head.sha }}"
+            base=$(git merge-base "origin/${{ github.event.pull_request.base.ref }}" "$head" 2>/dev/null \
+              || git merge-base "${{ github.event.pull_request.base.sha }}" "$head")
+            files=$(git diff --name-only "$base...$head")
+          else
+            files=$(git diff --name-only "${{ github.event.before }}" "${{ github.sha }}" 2>/dev/null \
+              || git diff --name-only HEAD~1 HEAD)
+          fi
+          if grep -qxE 'third_party/flagmega|\.github/workflows/(flagmega-test|template-flagmega-test)\.yml' <<< "$files"; then
+            echo "FlagMega submodule or its workflow changed; running"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the FlagMega submodule
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        shell: bash
+        run: |
+          # smart-checkout does not fetch submodules. Retry like it does: the
+          # link drops transfers part way, and a retry usually comes back fast.
+          for attempt in 1 2 3 4 5 6; do
+            if git submodule update --init --depth 1 third_party/flagmega; then
+              git -C third_party/flagmega log -1 --format='FlagMega %H %s'
+              exit 0
+            fi
+            echo "submodule fetch attempt $attempt failed; retrying"
+            sleep 10
+          done
+          echo "::error::could not check out third_party/flagmega"
+          exit 1
+
+      - name: Cleanup FlagTree Environment
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        uses: flagos-ai/FlagTree/.github/actions/cleanup-flagtree-env@main
+
+      - name: Build FlagTree and install FlagMega
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        shell: bash
+        env:
+          FLAGTREE_BUILD_COMMAND: ${{ inputs.flagtree-build-command }}
+        run: |
+          set -euo pipefail
+          # FlagMega's OR-Tools needs protobuf >= 5.26.1, which the runners'
+          # pinned protobuf 4.24.4 forbids, so build and test in a job-local
+          # venv that still sees the runner's PyTorch.
+          FLAGMEGA_VENV="$(mktemp -d "$RUNNER_TEMP/flagmega-venv.XXXXXX")"
+          python3 -m venv --without-pip --system-site-packages "$FLAGMEGA_VENV"
+          source "$FLAGMEGA_VENV/bin/activate"
+          bash -euxo pipefail -c "$FLAGTREE_BUILD_COMMAND"
+          PIP_CONSTRAINT=/dev/null python3 -m pip install './third_party/flagmega[test]'
+          python3 -c "import triton, flagmega; print('triton', triton.__version__, triton.__file__); print('flagmega', flagmega.__file__)"
+          echo "FLAGMEGA_VENV=$FLAGMEGA_VENV" >> "$GITHUB_ENV"
+
+      - name: Clear cache if ClearCache label present
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        uses: flagos-ai/FlagTree/.github/actions/clear-cache-if-labeled@main
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          backend: ${{ inputs.backend }}
+
+      - name: Run FlagMega tests
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        env:
+          GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
+          GPU_WORKERS_PER_DEVICE: ${{ inputs.gpu-workers-per-device }}
+          REQUIRE_FLAGCX: ${{ inputs.require-flagcx }}
+          DIST_DEV: '1'
+          OMP_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
+        shell: bash
+        run: |
+          source ~/env.sh
+          source "$FLAGMEGA_VENV/bin/activate"
+          if [[ "$REQUIRE_FLAGCX" == "true" ]]; then
+            python3 - <<'PY'
+          from triton.backends.nvidia.distributed import Distributed
+
+          if not Distributed().is_available:
+              raise RuntimeError("FlagMega CI requires a complete FlagCX installation")
+          PY
+          fi
+
+          # Devices this job may use: the runner's isolation variable when set,
+          # otherwise every device PyTorch sees (CUDA and ROCm builds alike).
+          gpu_devices=()
+          if [[ -n "${!GPU_ENV_VAR:-}" ]]; then
+            IFS=, read -ra gpu_devices <<< "${!GPU_ENV_VAR}"
+          else
+            mapfile -t gpu_devices < <(python3 -c 'import torch; print("\n".join(map(str, range(torch.cuda.device_count()))))')
+          fi
+          if (( ${#gpu_devices[@]} == 0 )); then
+            echo "::error::No devices are visible through $GPU_ENV_VAR for the FlagMega GPU tests"
+            exit 1
+          fi
+          echo "devices visible through $GPU_ENV_VAR: ${gpu_devices[*]}"
+
+          exclusive_workers=()
+          shared_workers=()
+          for device in "${gpu_devices[@]}"; do
+            worker=(--tx "popen//env:${GPU_ENV_VAR}=$device")
+            exclusive_workers+=("${worker[@]}")
+            # Overlap host-side compilation for tests that can share a GPU.
+            for ((i = 0; i < GPU_WORKERS_PER_DEVICE; i++)); do
+              shared_workers+=("${worker[@]}")
+            done
+          done
+
+          # pytest exits 5 when a marker expression selects no test.
+          run_pytest() {
+            local status=0
+            python3 -m pytest "$@" || status=$?
+            (( status == 5 )) && status=0
+            return "$status"
+          }
+
+          cd third_party/flagmega
+          tests=(--durations=20 tests)
+          env "$GPU_ENV_VAR=" python3 -m pytest "${tests[@]}" \
+            -n 32 --dist worksteal -m 'not gpu and not multi_gpu' &
+          cpu_pid=$!
+
+          exclusive_status=0
+          run_pytest "${tests[@]}" "${exclusive_workers[@]}" \
+            --dist worksteal -m 'gpu and gpu_exclusive and not multi_gpu' || exclusive_status=$?
+          gpu_status=0
+          run_pytest "${tests[@]}" "${shared_workers[@]}" \
+            --dist worksteal -m 'gpu and not gpu_exclusive and not multi_gpu' || gpu_status=$?
+          cpu_status=0
+          wait "$cpu_pid" || cpu_status=$?
+          (( cpu_status == 5 )) && cpu_status=0
+
+          echo "FlagMega test exit codes (CPU $cpu_status, shared GPU $gpu_status, exclusive GPU $exclusive_status)"
+          (( cpu_status == 0 && gpu_status == 0 && exclusive_status == 0 ))

@@ -38,3 +38,6 @@ third_party/tle @sunnycase @Galaxy1458 @i3wanna2 @Vincent-Xiao @kateyijian
 third_party/nvidia @zhzhcookie @sunnycase
 third_party/amd @zhzhcookie @sunnycase
 third_party/proton @zhzhcookie @sunnycase
+third_party/flagmega @sunnycase
+.github/workflows/flagmega-test.yml @sunnycase
+.github/workflows/template-flagmega-test.yml @sunnycase
