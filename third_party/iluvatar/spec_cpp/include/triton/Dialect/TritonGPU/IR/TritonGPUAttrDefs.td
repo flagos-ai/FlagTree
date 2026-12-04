@@ -710,11 +710,15 @@ for
     // CTALayout is optional in the textual IR.  If omitted, we infer it to be a
     // single CTA (i.e. the trivial map onto dim0..dimn-1)
     "CTAEncodingAttr":$CTALayout,
-    "bool":$isSme,
     // smeMask marks the cloned mask-computation layout whose per-lane values
     // must survive SME pointer-range canonicalization.
     "bool":$smeMask,
-    ArrayRefParameter<"unsigned">:$smeWarpsPerCTA
+    ArrayRefParameter<"unsigned">:$smeWarpsPerCTA,
+    // A CorexLoadType. CorexLoadNone (0) means the tensor is not distributed in
+    // hardware tiles; every other value means it is and says how the tiles are
+    // addressed, which is why getIsSme() below is just a test against
+    // CorexLoadNone. See CorexCapabilities.h.
+    "unsigned":$loadType
   );
   let genVerifyDecl = 1;
 
@@ -754,7 +758,7 @@ for
       threadsPerWarp[order[rank - 1]] = numThreadsPerWarp / prevLanes;
       warpsPerCTA[order[rank - 1]] = numWarps / prevWarps;
 
-      return $_get(context, sizePerThread, threadsPerWarp, warpsPerCTA, order, CTALayout, false, false, smeWpt);
+      return $_get(context, sizePerThread, threadsPerWarp, warpsPerCTA, order, CTALayout, /*smeMask=*/false, smeWpt, /*loadType=*/0);
     }]>,
 
     AttrBuilder<(ins "ArrayRef<int64_t>":$shape,
@@ -784,19 +788,19 @@ for
       return get(context, shape, sizePerThread, order, numWarps, numThreadsPerWarp, CTALayout);
     }]>,
 
-    // Backward-compatible 5-param builder without isSme/smeWarpsPerCTA
+    // Backward-compatible 5-param builder without the SME parameters
     AttrBuilder<(ins "ArrayRef<unsigned>":$sizePerThread,
                      "ArrayRef<unsigned>":$threadsPerWarp,
                      "ArrayRef<unsigned>":$warpsPerCTA,
                      "ArrayRef<unsigned>":$order,
                      "CTAEncodingAttr":$CTALayout), [{
       return $_get(context, sizePerThread, threadsPerWarp, warpsPerCTA, order,
-                   CTALayout, /*isSme=*/false, /*smeMask=*/false,
-                   /*smeWarpsPerCTA=*/ArrayRef<unsigned>());
+                   CTALayout, /*smeMask=*/false,
+                   /*smeWarpsPerCTA=*/ArrayRef<unsigned>(),
+                   /*loadType=*/0);
     }]>,
 
-    AttrBuilder<(ins "bool":$isSme,
-                     "bool":$smeMask,
+    AttrBuilder<(ins "bool":$smeMask,
                      "unsigned":$numWarps,
                      "Type":$eltTy,
                      "ArrayRef<int64_t>":$shape,
@@ -804,10 +808,11 @@ for
                      "ArrayRef<unsigned>":$sizePerThread,
                      "ArrayRef<unsigned>":$threadsPerWarp,
                      "ArrayRef<unsigned>":$warpsPerCTA,
-                     "unsigned":$numCTAs), [{
-      assert(isSme && "only sme inc can use this interface");
+                     "unsigned":$numCTAs,
+                     "unsigned":$loadType), [{
+      assert(loadType != 0 /*CorexLoadNone*/ &&
+             "only sme inc can use this interface");
       SmallVector<unsigned> wpt({1, 1});
-      SmallVector<unsigned> wpt_nm1;
 
       // The SME hardware tile is 16 rows x 64 contiguous bytes. The number of
       // elements along the contiguous dimension is therefore 64B / elemBytes =
@@ -824,13 +829,8 @@ for
         spw[1] = 16;
       }
 
-      do {
-        wpt_nm1 = wpt;
-        if (wpt[0] * wpt[1] < numWarps && shape[0] >= spw[0])
-          wpt[0] = std::clamp<int>(wpt[0] * 2, 1, shape[0] / spw[0]);
-        if (wpt[0] * wpt[1] < numWarps && shape[1] >= spw[1])
-          wpt[1] = std::clamp<int>(wpt[1] * 2, 1, shape[1] / spw[1]);
-      } while (wpt_nm1 != wpt);
+      wpt[order[0]] = std::clamp<int>(shape[order[0]] / spw[order[0]], 1, numWarps);
+      wpt[order[1]] = std::clamp<int>(shape[order[1]] / spw[order[1]], 1, numWarps / wpt[order[0]]);
 
       unsigned rank = sizePerThread.size();
       SmallVector<unsigned, 4> CTAsPerCGA(rank);
@@ -851,25 +851,15 @@ for
 
       CTAEncodingAttr CTALayout = CTAEncodingAttr::fromSplitParams(context, CTAsPerCGA, CTASplitNum, CTAOrder);
 
-      return $_get(context, sizePerThread, threadsPerWarp, warpsPerCTA, order, CTALayout, isSme, smeMask, wpt);
-    }]>,
-
-    // Backward-compatible SME builder without smeMask.
-    AttrBuilder<(ins "bool":$isSme,
-                     "unsigned":$numWarps,
-                     "Type":$eltTy,
-                     "ArrayRef<int64_t>":$shape,
-                     "ArrayRef<unsigned>":$order,
-                     "ArrayRef<unsigned>":$sizePerThread,
-                     "ArrayRef<unsigned>":$threadsPerWarp,
-                     "ArrayRef<unsigned>":$warpsPerCTA,
-                     "unsigned":$numCTAs), [{
-      return get(context, isSme, /*smeMask=*/false, numWarps, eltTy, shape,
-                 order, sizePerThread, threadsPerWarp, warpsPerCTA, numCTAs);
+      return $_get(context, sizePerThread, threadsPerWarp, warpsPerCTA, order, CTALayout, smeMask, wpt, loadType);
     }]>
   ];
 
-  let extraClassDeclaration = extraDistributedDeclaration;
+  let extraClassDeclaration = extraDistributedDeclaration # [{
+    // Whether the tensor is distributed in SME hardware tiles, i.e. whether
+    // loadType names a tile-load family at all. See CorexCapabilities.h.
+    bool getIsSme() const;
+  }];
 
   let hasCustomAssemblyFormat = 1;
 }
@@ -1141,7 +1131,12 @@ with num_warps = 1 is( when dtype is bf16/f16):
 
 
   let extraClassDeclaration = extraDistributedDeclaration # [{
-    bool isVolta() const;
+    // Corex TCU generation, decoded from versionMajor. See CorexGeneration:
+    // MR = IVCore11, QS = IVCore20, CQ = IVCore30. Prefer these over comparing
+    // versionMajor directly, whose numeric values collide with NVIDIA's.
+    bool isMR() const;
+    bool isQS() const;
+    bool isCQ() const;
 
     SmallVector<int64_t> getRepForOperand(ArrayRef<int64_t> shape,
                                           int bitwidth, int kWidth,
@@ -1158,6 +1153,7 @@ with num_warps = 1 is( when dtype is bf16/f16):
   }];
 
   let hasCustomAssemblyFormat = 1;
+  let genVerifyDecl = 1;
 }
 
 def SliceEncodingAttr : DistributedEncoding<"SliceEncoding", "slice_encoding"> {

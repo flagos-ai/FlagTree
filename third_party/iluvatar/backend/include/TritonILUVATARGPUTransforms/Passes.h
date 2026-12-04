@@ -12,6 +12,11 @@ createTritonILUVATARGPUAccelerateMatmulPass(int computeCapability = 80,
 std::unique_ptr<Pass>
 createTritonILUVATARGPUSmeLoadPass(int computeCapability = 80);
 
+std::unique_ptr<Pass>
+createTritonILUVATARGPUHoistLayoutConversionsPass(int computeCapability = 80);
+
+std::unique_ptr<Pass> createTritonILUVATARGPUReorderInstructionsPass();
+
 std::unique_ptr<Pass> createTritonILUVATARGPUOptimizeEpiloguePass();
 
 std::unique_ptr<Pass> createTritonILUVATARGPUMMAReduceThreadLocalityPass();

@@ -1,16 +1,23 @@
+import os
 import subprocess
 import sys
-
-import triton.language as tl
 
 
 def nvsmi(attrs):
     from triton._internal_testing import is_corex
     attrs = ','.join(attrs)
-    if is_corex():
-        cmd = ['ixsmi', '-i', '0', '--query-gpu=' + attrs, '--format=csv,noheader,nounits']
+    visible = os.environ.get('CUDA_VISIBLE_DEVICES', '').strip()
+    if visible:
+        try:
+            gpu_id = str(int(visible.split(',')[0].strip()))
+        except ValueError:
+            gpu_id = '0'
     else:
-        cmd = ['nvidia-smi', '-i', '0', '--query-gpu=' + attrs, '--format=csv,noheader,nounits']
+        gpu_id = '0'
+    if is_corex():
+        cmd = ['ixsmi', '-i', gpu_id, '--query-gpu=' + attrs, '--format=csv,noheader,nounits']
+    else:
+        cmd = ['nvidia-smi', '-i', gpu_id, '--query-gpu=' + attrs, '--format=csv,noheader,nounits']
     out = subprocess.check_output(cmd)
     ret = out.decode(sys.stdout.encoding).split(',')
     ret = [int(x) for x in ret]
@@ -20,8 +27,10 @@ def nvsmi(attrs):
 def get_max_tensorcore_tflops(dtype, clock_rate, device=None):
     import torch
 
+    # NOTE: Must use absolute path import.
     from triton.runtime import driver
     from triton._internal_testing import is_corex
+    from triton._utils import canonicalize_dtype
     if not device:
         device = torch.cuda.current_device()
 
@@ -35,7 +44,7 @@ def get_max_tensorcore_tflops(dtype, clock_rate, device=None):
             ops_per_sub_core = 256
         elif dtype in [torch.float16, torch.bfloat16, torch.int16]:
             ops_per_sub_core = 512
-        elif dtype in [torch.int8, tl.float8e4nv, tl.float8e4b15, tl.float8e5]:
+        elif dtype == torch.int8 or canonicalize_dtype(dtype).startswith("fp8"):
             ops_per_sub_core = 1024
         else:
             raise RuntimeError("dtype not supported")
