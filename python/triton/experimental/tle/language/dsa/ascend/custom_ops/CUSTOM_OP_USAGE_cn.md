@@ -86,8 +86,8 @@ custom op 入口，与旧写法 `tle.dsa.ascend.raw("<op_name>", ...)` 生成的
 | 算子 | Core / Pipe | 功能 | `out=` 含义 | C++ 实现 |
 | --- | --- | --- | --- | --- |
 | `duplicate_bitwise_mask` | VECTOR / V | 将一个变量或立即数复制多次并填充到向量中 | 需要填充数据的向量，对应 Ascend C `const LocalTensor<T>& dst` | `mem_ops/ duplicate.cpp` |
-| `gather_gm_to_l1` | CUBE / MTE2 | 按索引将 GM 连续张量中的 half/bf16 数据行收集到 L1/CBUF，并完成 ND2NZ 搬运 | L1/CBUF half/bf16 目标张量，对应 C++ `dst` | `mem_ops/gather_gm_to_l1.cpp` |
-| `gather_gm_to_ub` | VECTOR / MTE2 | 按索引将 GM 连续张量中的 half/bf16 数据行收集到 UB | UB half/bf16 目标张量，对应 C++ `dst` | `mem_ops/gather_gm_to_ub.cpp` |
+| `gather_gm_to_l1` | CUBE / MTE2 | 按索引将 GM 连续张量中的 int8/half/bf16 数据行收集到 L1/CBUF，并完成 ND2NZ 搬运 | L1/CBUF int8/half/bf16 目标张量，对应 C++ `dst` | `mem_ops/gather_gm_to_l1.cpp` |
+| `gather_gm_to_ub` | VECTOR / MTE2 | 按索引将 GM 连续张量中的 int8/half/bf16 数据行收集到 UB | UB int8/half/bf16 目标张量，对应 C++ `dst` | `mem_ops/gather_gm_to_ub.cpp` |
 | `gather_mask_builtin_pattern` | VECTOR / V | 以内置固定模式对应的二进制对应的二进制为 gather mask, 从源操作数中选取元素写入目的操作数中 | 目的操作数，`out[0]` 对应 Ascend C `const LocalTensor<T>& dst`, `out[1]` 对应 Ascend C `uint64_t& rsvdCnt` | `mem_ops/gather_mask.cpp` |
 | `gather_mask_custom_pattern` | VECTOR / V | 以用户自定义输入的 Tensor 数值对应的二进制为 gather mask, 从源操作数中选取元素写入目的操作数中 | 目的操作数，`out[0]`对应 Ascend C `const LocalTensor<T>& dst`, `out[1]`对应 Ascend C `uint64_t& rsvdCnt` | `mem_ops/gather_mask.cpp` |
 | `pair_reduce_sum_continuous_mask` | VECTOR / V | 以 mask 连续模式进行相邻两个（奇偶）元素的求和 | 规约操作结果，对应 Ascend C `const LocalTensor<T>& dst` | `reduction_ops/pair_reduce_sum.cpp` |
@@ -136,11 +136,11 @@ tile_k = tle_raw.call(
 )
 ```
 
-- `src`：GM 二维 half/bf16 源张量，行连续；
+- `src`：GM 二维 int8/half/bf16 源张量，行连续；
 - `src_index`：GM 二维 int32 索引张量（形状 `(N, 1)`、stride `(1, 1)`），输出第 i 行的数据取自源张量第 `index[i]` 行（0-based 行号）；索引起始偏移通过 block ptr 的 `offsets` 表达；
 - `tile_size`：本次收集的行数；
 - `D`：每行元素数；
-- `out`：四维 L1/CBUF half/bf16 输出。
+- `out`：四维 L1/CBUF int8/half/bf16 输出。
 
 相邻索引（`index[i + 1] == index[i] + 1`）会合并为一次两行搬运。
 
@@ -163,7 +163,7 @@ tile_v = tle_raw.call(
 )
 ```
 
-参数含义与 `gather_gm_to_l1` 相同，区别是结果写入二维 UB half/bf16 张量。输出第一维 stride 不得小于 `D`。
+参数含义与 `gather_gm_to_l1` 相同，区别是结果写入二维 UB int8/half/bf16 张量。输出第一维 stride 不得小于 `D`。INT8 多行输出的每行起点须按 32 字节对齐。例如每行收集 16 个 INT8 元素时，保持 `D=16`，将 `out` 的行宽设为 32，仅使用前 16 列。
 
 > **重要**：与 `gather_gm_to_l1` 相同，调用本算子的 kernel 必须传 `enable_legacy_insert_load_store_for_mix_cv=True`（PIPE_MTE2 + `__ubuf__` ABI，原因同上）。
 >
