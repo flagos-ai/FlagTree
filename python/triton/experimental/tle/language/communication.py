@@ -25,7 +25,6 @@ from triton._flagtree_backend import FLAGTREE_BACKEND
 
 device_type = "cuda"
 _is_xpu = FLAGTREE_BACKEND == "xpu"
-_window_allocator = {"allocator": 1} if _is_xpu else {}
 _allocator = None
 _allocator_wrapper = None
 _mem_pool = None
@@ -236,8 +235,9 @@ def cleanup_communicator():
         flagcx.flagcxDevMemDestroy(comm, dev_mem)
     if dev_comm is not None:
         flagcx.flagcxDevCommDestroy(comm, dev_comm)
-    for win, dev_mem, buf_tensor in _dist_resources:
-        flagcx.flagcxCommWindowDeregister(comm, win, **_window_allocator)
+    if not _is_xpu:
+        for win, dev_mem, buf_tensor in _dist_resources:
+            flagcx.flagcxCommWindowDeregister(comm, win)
     flagcx.flagcxCommDestroy(comm)
     _dist_resources.clear()
     comm = None
@@ -307,9 +307,11 @@ def create_dist_tensor(buf_tensor):
     buf_ptr = buf_tensor.data_ptr()
     buf_size = buf_tensor.numel() * buf_tensor.element_size()
 
-    # Register buffer with symmetric window for LSA
-    win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=FLAGCX_WIN_COLL_SYMMETRIC, **_window_allocator)
-    print(f"[Rank {rank}] Window registered (symmetric)")
+    # XPU's XSHMEM heap already provides symmetric memory for DevMem.
+    win = None
+    if not _is_xpu:
+        win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=FLAGCX_WIN_COLL_SYMMETRIC)
+        print(f"[Rank {rank}] Window registered (symmetric)")
 
     if dev_comm is None:
         # All registered buffers share the communicator and its synchronization slots.
@@ -333,13 +335,12 @@ def create_dist_tensor(buf_tensor):
     if dev_comm_dptr is None:
         dev_comm_dptr = flagcx.flagcxDevCommGetDevicePtr(dev_comm)
 
-    # Create DevMem (with window)
     dev_mem = flagcx.flagcxDevMemCreate(comm, buf_ptr, buf_size, win)
     print(f"[Rank {rank}] DevMem created")
 
     # Get the per-buffer device pointer for Triton.
     dev_mem_dptr = flagcx.flagcxDevMemGetDevicePtr(dev_mem)
-    # Keep each allocation alive until its window is deregistered.
+    # Keep each allocation alive until its device memory view and window are released.
     _dist_resources.append((win, dev_mem, buf_tensor))
     print(f"[Rank {rank}] Device pointers: comm={dev_comm_dptr.value:#x}, "
           f"mem={dev_mem_dptr.value:#x}")

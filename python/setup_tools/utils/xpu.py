@@ -58,8 +58,8 @@ _PKG_METADATA_FILES = frozenset({"LICENSE", "PROVENANCE", "PROVENANCE.json"})
 # The XPU overlay ships its own `triton.experimental.tle`; see
 # _merge_xpu_packages for why the main-tree one is not merged in.
 TLE_PACKAGE = "triton.experimental.tle"
-_FLAGCX_REPOSITORY = "https://github.com/SabYic/FlagCX.git"
-_FLAGCX_REVISION = "06463a5b769e474c9d0468d69c5d6a3d24aeb4bc"
+_FLAGCX_REPOSITORY = "https://github.com/flagos-ai/FlagCX.git"
+_FLAGCX_REVISION = "368590e0fd017fb0b499fe61c6471ed0317dd43b"
 _FLAGCX_RELATIVE_PATH = os.path.join("xpu", "tle", "third_party", f"flagcx-{_FLAGCX_REVISION[:12]}")
 _FLAGCX_PACKAGE_LIBS = ("lib/libflagcx.so", "lib/libflagcx_device.bc")
 _flagcx_build_skipped = False
