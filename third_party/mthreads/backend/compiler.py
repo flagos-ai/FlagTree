@@ -1246,10 +1246,9 @@ class MUSABackend(BaseBackend):
         tle_mod = getattr(mthreads, "tle", None)
         if tle_mod is not None and hasattr(tle_mod, "passes"):
             tle_mod.passes.add_fuse_node_remote_transfers(pm)
-            # flagtree tle distributed: insert implicit runtime args after fuse,
-            # while pointer bindings still refer to the original argument indices.
-            if (DistributedRtContext().is_lite_mode
-                    and hasattr(tle_mod.passes, "add_params_for_distribution")):
+            # flagtree tle distributed: after fuse, prepend lite device_comm/mem
+            # params while node-transfer bindings still use pre-shift arg indices.
+            if (DistributedRtContext().is_lite_mode and hasattr(tle_mod.passes, "add_params_for_distribution")):
                 tle_mod.passes.add_params_for_distribution(pm)
 
         passes.ttir.add_convert_to_ttgpuir(pm, f"musa:{arch}", opt.num_warps, opt.warp_size, opt.num_ctas)

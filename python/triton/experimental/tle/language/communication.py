@@ -350,19 +350,10 @@ def create_dist_tensor(buf_tensor):
     dist.barrier()
 
     from triton.runtime import DistributedRtContext
-    # Positional (mem, comm): DistributedRtContext stores them as
-    # (_comm_ptr, _mem_ptr) but __getitem__ returns [_comm_ptr, _mem_ptr],
-    # so index 0 is mem and index 1 is comm for remote()/shard_id().
+    # Construct as (mem, comm). DistributedRtContext parameter names are
+    # (_comm_ptr, _mem_ptr), so the values land swapped: .comm_ptr is mem and
+    # .mem_ptr is comm. Lite launch therefore injects [comm_ptr, mem_ptr] ==
+    # [mem, comm]; bake paths that index the context see the same order.
+    # Callers pass this whole context as device_dptr under FLAGTREE_LITE_DIST.
     ctx = DistributedRtContext(dev_mem_dptr.value, dev_comm_dptr.value)
     return ctx
-
-
-def runtime_device_dptr(ctx):
-    """Unpack ``(mem_ptr, comm_ptr)`` for MUSA kernel launches.
-
-    MUSA illegally faults on constexpr-folded absolute device addresses
-    (``inttoptr`` immediates in the kernel). Callers should pass the returned
-    ints as ``do_not_specialize`` kernel arguments and rebuild
-    ``device_dptr = (mem_ptr, comm_ptr)`` inside the ``@triton.jit`` body.
-    """
-    return int(ctx[0]), int(ctx[1])

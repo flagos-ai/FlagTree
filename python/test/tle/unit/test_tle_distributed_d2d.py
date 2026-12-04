@@ -8,10 +8,6 @@ import triton.language as tl
 import triton.experimental.tle.language as tle
 
 DEVICE = tle.device_type
-# MUSA rejects constexpr-folded absolute device addresses inside kernels.
-# Lite mode injects device_comm/mem via runtime args instead of constexpr VA.
-_LITE_DIST = os.getenv("FLAGTREE_LITE_DIST", "").strip().upper() in {"1", "ON", "TRUE"}
-_USE_RUNTIME_DEVICE_DPTR = DEVICE in ("musa", "mtgpu") and not _LITE_DIST
 
 
 @triton.jit
@@ -22,30 +18,6 @@ def lsa_read_kernel(
     MY_RANK: tl.constexpr,
     N_RANKS: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    peer = (MY_RANK + 1) % N_RANKS
-
-    remote_mem = tle.remote(
-        device_dptr,
-        space="device",
-        dtype=tl.float32,
-        shard_id=peer,
-        offset=pid,
-    )
-    val = tl.load(remote_mem)
-    tl.store(output_ptr + pid, val)
-
-
-@triton.jit(do_not_specialize=["mem_ptr", "comm_ptr"])
-def lsa_read_kernel_runtime(
-    output_ptr,
-    mem_ptr,
-    comm_ptr,
-    N: tl.constexpr,
-    MY_RANK: tl.constexpr,
-    N_RANKS: tl.constexpr,
-):
-    device_dptr = (mem_ptr, comm_ptr)
     pid = tl.program_id(0)
     peer = (MY_RANK + 1) % N_RANKS
 
@@ -92,24 +64,13 @@ def main():
     dist.barrier()
 
     grid = (N, )
-    if _USE_RUNTIME_DEVICE_DPTR:
-        mem_ptr, comm_ptr = tle.runtime_device_dptr(device_dptr)
-        lsa_read_kernel_runtime[grid](
-            output,
-            mem_ptr,
-            comm_ptr,
-            N=N,
-            MY_RANK=rank,
-            N_RANKS=world_size,
-        )
-    else:
-        lsa_read_kernel[grid](
-            output,
-            device_dptr=device_dptr,
-            N=N,
-            MY_RANK=rank,
-            N_RANKS=world_size,
-        )
+    lsa_read_kernel[grid](
+        output,
+        device_dptr=device_dptr,
+        N=N,
+        MY_RANK=rank,
+        N_RANKS=world_size,
+    )
     torch.get_device_module(DEVICE).synchronize()
 
     import sys

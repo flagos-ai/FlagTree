@@ -828,9 +828,10 @@ class MusaLauncher(object):
         self._debug_enabled = bool(getattr(metadata, "debug_launch_hidden_arg", False))
 
         # flagtree tle distributed: match nvidia/iluvatar/enflame lite injection.
-        # compiler add_params_for_distribution prepends two i64 params; jit.run
-        # supplies [ctx.comm_ptr, ctx.mem_ptr]. Keep user_arg_count as the
-        # pre-injection count so debugger slices stay on bound user args.
+        # add_params_for_distribution prepends two i64 params; jit.run supplies
+        # [ctx.comm_ptr, ctx.mem_ptr] (create_dist_tensor swap => mem, then comm).
+        # user_arg_count is recorded above, before this prepend, so debugger
+        # slices stay on the bound user args.
         if DistributedRtContext().is_lite_mode:
             ordered_types = [signature[key] for key in sorted(signature.keys())]
             signature = {i: ty for i, ty in enumerate(["*i64", "*i64"] + ordered_types)}
@@ -842,10 +843,7 @@ class MusaLauncher(object):
 
             constants = {_shift_key(k): v for k, v in constants.items()}
             if ids["ids_of_const_exprs"]:
-                ids = {
-                    "ids_of_const_exprs":
-                        tuple(_shift_key(cst_key(k)) for k in ids["ids_of_const_exprs"])
-                }
+                ids = {"ids_of_const_exprs": tuple(_shift_key(cst_key(k)) for k in ids["ids_of_const_exprs"])}
 
         ordered_sig_keys = sorted(signature.keys())
         self._signature_types = [signature[key] for key in ordered_sig_keys]
@@ -999,9 +997,8 @@ class MusaLauncher(object):
             if callable(fill_):
                 fill_(0)
             else:
-                raise TypeError(
-                    "global scratch allocator must return a buffer with zero_() or fill_() "
-                    "so grid barriers start from a cleared counter")
+                raise TypeError("global scratch allocator must return a buffer with zero_() or fill_() "
+                                "so grid barriers start from a cleared counter")
         return buf
 
     def _set_and_keep_global_scratch(self, buf):

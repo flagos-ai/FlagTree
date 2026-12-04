@@ -71,7 +71,6 @@ from .communication import (
     init_communicator,
     cleanup_communicator,
     device_type,
-    runtime_device_dptr,
 )
 from triton._flagtree_backend import FLAGTREE_BACKEND
 
@@ -179,7 +178,6 @@ __all__ = [
     "allocate_dist_tensor",
     "create_dist_tensor",
     "cleanup_communicator",
-    "runtime_device_dptr",
     "device_type",
     "BarrierKind",
     "MemoryOrder",
