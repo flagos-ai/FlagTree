@@ -113,6 +113,41 @@ static Value getMemDescRoot(Value value) {
   return current;
 }
 
+// Map a source yielded from a region to the visible region result.
+static Value getEscapedSource(Value root, Operation *wait,
+                              const DominanceInfo &dominance) {
+  Value current = root;
+  SmallPtrSet<Operation *, 4> visited;
+  while (true) {
+    Block *block = current.getParentBlock();
+    if (!block)
+      return {};
+    Region *region = block->getParent();
+    Operation *parent = region ? region->getParentOp() : nullptr;
+    if (!parent || parent->isAncestor(wait) || !visited.insert(parent).second)
+      return {};
+    Operation *terminator = block->getTerminator();
+    if (!terminator)
+      return {};
+    Value rootOfCurrent = getMemDescRoot(current);
+    for (auto [index, operand] : llvm::enumerate(terminator->getOperands())) {
+      if (operand != current && getMemDescRoot(operand) != rootOfCurrent)
+        continue;
+      if (index >= parent->getNumResults())
+        continue;
+      Value result = parent->getResult(index);
+      if (!isa<ttg::MemDescType>(result.getType()))
+        continue;
+      if (dominance.properlyDominates(result, wait))
+        return result;
+      current = result;
+      break;
+    }
+    if (current == root)
+      return {};
+  }
+}
+
 static bool isTLEExplicitTMAStore(ttng::AsyncTMACopyLocalToGlobalOp op) {
   return op->hasAttr(kTleTMAStoreExplicitCommitAttr);
 }
@@ -256,8 +291,14 @@ public:
     if (failed(solver->initializeAndRun(module)))
       return failure();
     for (auto &entry : groups)
-      for (Value source : entry.second.sources)
+      for (Value source : entry.second.sources) {
         llvm::append_range(entry.second.roots, getRoots(source));
+        // Keep the source available as a wait operand when alias analysis is
+        // unknown. This also keeps its shared-memory allocation live.
+        Value root = getMemDescRoot(source);
+        if (root && !llvm::is_contained(entry.second.roots, root))
+          entry.second.roots.push_back(root);
+      }
 
     buildControlFlow();
     while (!worklist.empty()) {
@@ -358,13 +399,22 @@ private:
     if (auto *lattice =
             solver->lookupState<dataflow::Lattice<AliasInfo>>(value))
       llvm::append_range(roots, lattice->getValue().getAllocs());
+    if (isa<ttg::MemDescType>(value.getType()) &&
+        llvm::is_contained(roots, Value())) {
+      // Use the canonical memdesc root for an unknown function argument.
+      llvm::erase(roots, Value());
+      roots.push_back(getMemDescRoot(value));
+    }
     if (roots.empty()) {
       auto pointer =
           dyn_cast<tt::PointerType>(getElementTypeOrSelf(value.getType()));
-      if (isa<ttg::MemDescType>(value.getType()) ||
-          (pointer && pointer.getAddressSpace() == 3))
+      if (isa<ttg::MemDescType>(value.getType())) {
+        Value root = getMemDescRoot(value);
+        roots.push_back(root ? root : Value());
+      } else if (pointer && pointer.getAddressSpace() == 3) {
         roots.push_back(
             Value()); // Unknown shared alias: may refer to any source.
+      }
     }
     return roots;
   }
@@ -381,15 +431,23 @@ private:
       isolated = isolated->getParentOp();
     SmallVector<Value> sources;
     for (Value root : completed) {
-      if (!isa<ttg::MemDescType>(root.getType()) ||
-          !dominance.properlyDominates(root, op))
+      if (!isa<ttg::MemDescType>(root.getType()))
         continue;
-      Operation *owner = root.getDefiningOp();
+      Value source = root;
+      if (!dominance.properlyDominates(source, op))
+        source = getEscapedSource(root, op, dominance);
+      if (!source || !dominance.properlyDominates(source, op))
+        continue;
+      Operation *owner = source.getDefiningOp();
       if (!owner)
-        owner = root.getParentBlock()->getParentOp();
-      if (isolated && !isolated->isAncestor(owner))
+        owner = source.getParentBlock()->getParentOp();
+      // Function arguments are owned by the isolated function itself. MLIR's
+      // isAncestor relation is strict for this operation, so keep the
+      // operation itself as a valid owner as well as nested definitions.
+      if (isolated && owner != isolated && !isolated->isAncestor(owner))
         continue;
-      sources.push_back(root);
+      if (!llvm::is_contained(sources, source))
+        sources.push_back(source);
     }
     // Pending roots live in a hash map; order the operands by definition so
     // the output is deterministic.

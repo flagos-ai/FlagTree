@@ -21,8 +21,9 @@
 name: Nvidia3.6-Build-And-Test
 
 on:
+  workflow_dispatch:
   schedule:
-    - cron: '0 21 * * *'
+    - cron: '40 19 * * *'
   push:
     branches: [ "main", "triton_v3.6.x" ]
   pull_request:
@@ -61,6 +62,7 @@ jobs:
 
       - name: Check if backend-relevant files changed
         id: check_backend
+        if: ${{ github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
         uses: flagos-ai/FlagTree/.github/actions/check-backend-changed@main
         with:
           backend: nvidia
@@ -116,22 +118,27 @@ jobs:
           python3 python/tutorials/11-programmatic-dependent-launch.py --only_unit_test
           python3 python/tutorials/12-fused_inv_rope_fp8_quant_reorder.py --only_unit_test
           ## python unit test
-          python3 -m pytest -s python/test/unit/cuda
+          PYTHONPATH="$PWD/python/test/unit${PYTHONPATH:+:$PYTHONPATH}" \
+              python3 -m pytest -s python/test/unit/cuda
+          python3 -m pytest --import-mode=importlib -s python/test/unit/cuda
           python3 -m pytest -s python/test/unit/instrumentation
           python3 -m pytest -s python/test/unit/language \
               --ignore=python/test/unit/language/test_line_info.py
           python3 -m pytest -s python/test/unit/runtime
+          _FLAGTREE_TEST_DEVICE_AUTOTUNE=1 pytest -s python/test/unit/test_function_autotune.py
+          python3 -m pytest -s python/test/mixed_precision
           if [ -d "python/test/operators" ]; then
             python3 -m pytest -s python/test/operators
           fi
           ## flagtree tle python tutorials
           python3 python/tutorials/tle/01-fft.py
-          python3 python/tutorials/tle/02-moe_align_block_size.py
+          python3 python/tutorials/tle/02-moe_align_block_size.py --only_unit_test
           python3 python/tutorials/tle/03-topk.py
           python3 python/tutorials/tle/04-cluster-gemm.py
-          python3 python/tutorials/tle/deepseek_v32/01-topk_selector.py
-          python3 python/tutorials/tle/deepseek_v32/02-sparse-mla.py
+          python3 python/tutorials/tle/deepseek_v32/01-topk_selector.py --only_unit_test
+          python3 python/tutorials/tle/deepseek_v32/02-sparse-mla.py --only_unit_test
           ## flagtree tle python unit test
+          export CLANG=/usr/local/lib/python3.12/dist-packages/mlir/llvm_artifact/bin/clang-22
           python3 -m pytest -s python/test/tle/integration
           python3 -m pytest -s python/test/tle/unit \
               --ignore=python/test/tle/unit/test_tle_distributed_d2d.py \
@@ -159,7 +166,6 @@ jobs:
           python3 python/tutorials/tle/raw/mlir/05-topk.py --kernel tle
           python3 python/tutorials/tle/raw/mlir/06-test-vassert.py
           ## flagtree tle cuda
-          export CLANG=/usr/local/lib/python3.12/dist-packages/mlir/llvm_artifact/bin/clang-22
           python3 python/tutorials/tle/raw/cuda/01-vector-add.py
           python3 python/tutorials/tle/raw/cuda/02-fused-softmax.py
           python3 python/tutorials/tle/raw/cuda/03-matrix-multiplication.py

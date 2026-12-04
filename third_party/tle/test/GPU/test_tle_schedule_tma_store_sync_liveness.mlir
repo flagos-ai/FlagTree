@@ -54,6 +54,36 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
 // -----
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [1, 0]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 32}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // A yielded source is kept live through the region result.
+  // CHECK-LABEL: @source_carried_out_of_region
+  // CHECK: %[[RESULT:.+]] = scf.if
+  // CHECK: scf.yield %{{.+}} : !ttg.memdesc<16x16xf32, #shared, #smem, mutable>
+  // CHECK: ttng.async_tma_store_wait %[[RESULT]] : !ttg.memdesc<16x16xf32, #shared, #smem, mutable> {pendings = 0 : i32}
+  tt.func public @source_carried_out_of_region(%desc: !tt.tensordesc<tensor<16x16xf32, #shared>>, %cond: i1, %v: tensor<16x16xf32, #blocked>) {
+    %c0 = arith.constant 0 : i32
+    %result = scf.if %cond -> (!ttg.memdesc<16x16xf32, #shared, #smem, mutable>) {
+      %src = ttg.local_alloc %v : (tensor<16x16xf32, #blocked>) -> !ttg.memdesc<16x16xf32, #shared, #smem, mutable>
+      ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %src {tle.tma_store_explicit_commit} : !tt.tensordesc<tensor<16x16xf32, #shared>>, !ttg.memdesc<16x16xf32, #shared, #smem, mutable>
+      tle.tma_store.commit_group
+      scf.yield %src : !ttg.memdesc<16x16xf32, #shared, #smem, mutable>
+    } else {
+      %src = ttg.local_alloc %v : (tensor<16x16xf32, #blocked>) -> !ttg.memdesc<16x16xf32, #shared, #smem, mutable>
+      ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %src {tle.tma_store_explicit_commit} : !tt.tensordesc<tensor<16x16xf32, #shared>>, !ttg.memdesc<16x16xf32, #shared, #smem, mutable>
+      tle.tma_store.commit_group
+      scf.yield %src : !ttg.memdesc<16x16xf32, #shared, #smem, mutable>
+    }
+    ttng.async_tma_store_wait {pendings = 0 : i32}
+    tt.return
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [1, 0]}>
 #blocked_t = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [1, 1], order = [0, 1]}>
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 32}>
 #smem = #ttg.shared_memory

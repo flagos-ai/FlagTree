@@ -21,7 +21,6 @@
 import inspect
 import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -140,7 +139,7 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
     cache.store(
         file="iluvatar-llvm22-x86_64",
         condition=("iluvatar" == flagtree_backend),
-        url="https://baai-cp-web.ks3-cn-beijing.ksyuncs.com/trans/iluvatar-llvm22-x86_64_v0.6.1.tar.gz",
+        url="https://baai-cp-web.ks3-cn-beijing.ksyuncs.com/trans/iluvatar-llvm22-x86_64_v0.7.0.tar.gz",
         pre_hook=lambda: check_env("LLVM_SYSPATH"),
         post_hook=set_llvm_env,
     )
@@ -243,23 +242,13 @@ class IluvatarFlagCXRegistrar(FlagCXRegistrar):
             self.shared_lib_name: host_cmd,
         }
 
-    def _init_submodules(self):
-        if getattr(self, "_submodules_ready", False):
-            return
-        printinfo(f"Initializing FlagCX submodules in {self.flagcx_src_dir}...")
-        subprocess.run(
-            ["git", "submodule", "update", "--init", "--recursive"],
-            cwd=self.flagcx_src_dir,
-            check=True,
-        )
-        self._submodules_ready = True
-
     def _compile_and_cache(self):
-        self._init_submodules()
         return super()._compile_and_cache()
 
     def _copy_required_files(self):
-        src = Path(self.flagcx_src_dir) / "plugin" / "interservice" / "flagcx_wrapper.py"
+        src = Path(self.flagcx_src_dir) / "src" / "flagcx" / "api.py"
+        if not src.is_file():
+            src = Path(self.flagcx_src_dir) / "plugin" / "interservice" / "flagcx_wrapper.py"
         dst = Path(self.flagtree_dir) / "python" / "triton" / "experimental" / "tle" / "language" / "flagcx_wrapper.py"
         shutil.copy(src, dst)
         printinfo(f"flagcx_wrapper.py copied from {src} to {dst}")

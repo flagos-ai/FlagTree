@@ -30,11 +30,101 @@ import warnings
 from typing import List, Optional, Sequence, Tuple, Union
 
 from triton._C.libtriton import ir
+from triton.language.semantic import TritonSemantic
 import triton.language.core as tl
 from triton._common_ir import ENABLED as COMMON_IR_ENABLED
 from . import types as tle
 from .mthreads import copy as mthreads_copy
-from math import prod
+from math import prod, copysign
+
+
+class TLEFrontendSemantic(TritonSemantic):
+    """Triton frontend with logical descriptor carriers for TLE lowering."""
+
+    def scalar_constant(self, value, dtype):
+        # A floating negative zero has a nonzero sign bit. The native null
+        # constant shortcut uses numerical equality and would erase that bit.
+        if (isinstance(value, float) and value == 0.0 and copysign(1.0, value) < 0 and dtype is not None
+                and dtype.is_floating()):
+            source_dtype = tl.float64 if dtype == tl.float64 else tl.float32
+            get_value = self.builder.get_fp64 if source_dtype == tl.float64 else self.builder.get_fp32
+            scalar = self.tensor(get_value(value), source_dtype)
+            return self.cast(scalar, dtype)
+        return super().scalar_constant(value, dtype)
+
+    @staticmethod
+    def _reject_logical_descriptor_use(desc):
+        """Reject only logical descriptors; ordinary descriptors keep Triton semantics."""
+        if not isinstance(desc, tle._logical_tensor_descriptor):
+            return
+        raise ValueError("logical TLE tensor descriptors must be used with tle.gpu.copy")
+
+    def make_tensor_descriptor(self, base, shape, strides, block_shape, padding_option="zero"):
+        block_shape = tl._unwrap_shape(block_shape)
+        logical_shape = None
+        if any(dim & (dim - 1) for dim in block_shape):
+            from triton._flagtree_backend import FLAGTREE_BACKEND
+
+            if FLAGTREE_BACKEND:
+                raise ValueError(
+                    "TLE logical descriptors with non-power-of-two block shapes require the NVIDIA backend; "
+                    f"got backend {FLAGTREE_BACKEND!r}")
+            payload = block_shape[-2:]
+            if (len(block_shape) < 2 or any(dim != 1 for dim in block_shape[:-2])
+                    or sum(bool(dim & (dim - 1)) for dim in payload) != 1
+                    or any(dim <= 0 or dim % 16 for dim in payload)):
+                raise ValueError("TLE logical descriptors require unit leading dimensions and a rank-2 payload "
+                                 "with one non-power-of-two axis; payload dimensions must be multiples of 16")
+            logical_shape = block_shape
+            block_shape = [1 << (dim - 1).bit_length() for dim in block_shape]
+        desc = super().make_tensor_descriptor(base, shape, strides, block_shape, padding_option)
+        if logical_shape is not None:
+            # Keep the carrier descriptor ordinary until a TLE TMA copy
+            # consumes it.  This prevents unused descriptors from entering
+            # logical-domain planning.
+            self.builder.mark_logical_tensor_descriptor_pending(desc.handle, logical_shape)
+            desc = tle._logical_tensor_descriptor(desc, logical_shape)
+        return desc
+
+    def descriptor_load(self, desc, offsets, cache_modifier, eviction_policy):
+        self._reject_logical_descriptor_use(desc)
+        return super().descriptor_load(desc, offsets, cache_modifier, eviction_policy)
+
+    def descriptor_store(self, desc, value, offsets):
+        self._reject_logical_descriptor_use(desc)
+        return super().descriptor_store(desc, value, offsets)
+
+    def descriptor_atomic_add(self, desc, value, offsets):
+        self._reject_logical_descriptor_use(desc)
+        return super().descriptor_atomic_add(desc, value, offsets)
+
+    def descriptor_atomic_min(self, desc, value, offsets):
+        self._reject_logical_descriptor_use(desc)
+        return super().descriptor_atomic_min(desc, value, offsets)
+
+    def descriptor_atomic_max(self, desc, value, offsets):
+        self._reject_logical_descriptor_use(desc)
+        return super().descriptor_atomic_max(desc, value, offsets)
+
+    def descriptor_atomic_and(self, desc, value, offsets):
+        self._reject_logical_descriptor_use(desc)
+        return super().descriptor_atomic_and(desc, value, offsets)
+
+    def descriptor_atomic_or(self, desc, value, offsets):
+        self._reject_logical_descriptor_use(desc)
+        return super().descriptor_atomic_or(desc, value, offsets)
+
+    def descriptor_atomic_xor(self, desc, value, offsets):
+        self._reject_logical_descriptor_use(desc)
+        return super().descriptor_atomic_xor(desc, value, offsets)
+
+    def descriptor_gather(self, desc, x_offsets, y_offset, cache_modifier, eviction_policy):
+        self._reject_logical_descriptor_use(desc)
+        return super().descriptor_gather(desc, x_offsets, y_offset, cache_modifier, eviction_policy)
+
+    def descriptor_scatter(self, desc, value, x_offsets, y_offset):
+        self._reject_logical_descriptor_use(desc)
+        return super().descriptor_scatter(desc, value, x_offsets, y_offset)
 
 
 def _expand_index_to_shape(index, shape, axis, _semantic):
@@ -76,32 +166,53 @@ def alloc(shape, dtype, storage, layout, layout_handle, init_value, _semantic):
     return result
 
 
-def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None):
+def validate_common_ir_pointer_copy(src, dst, shape):
+    buffer = dst if isinstance(dst, tle.buffered_tensor) else src
+    pointers = src if buffer is dst else dst
+    requested_shape = tuple(int(tl._unwrap_if_constexpr(dim)) for dim in shape)
+    buffer_shape = tuple(buffer.type.shape)
+    if requested_shape != buffer_shape or tuple(pointers.shape) != buffer_shape:
+        raise ValueError("GPU CommonIR copy requires shape and pointer tensor shape to match the full buffer")
+    if not pointers.dtype.is_ptr() or pointers.dtype.element_ty != buffer.dtype:
+        raise ValueError("GPU CommonIR copy requires pointers with the buffer element type")
+
+
+def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None, eviction_policy="", cache_policy=None,
+         mask=None, other=None, is_async=False):
     descriptor = src if isinstance(src,
                                    tl.tensor_descriptor) else dst if isinstance(dst, tl.tensor_descriptor) else None
 
     if COMMON_IR_ENABLED:
         if descriptor is None:
+            validate_common_ir_pointer_copy(src, dst, shape)
+            if mask is None:
+                _semantic.builder.create_tile_copy(src.handle, dst.handle, False, is_async)
+                return
             buffer = dst if isinstance(dst, tle.buffered_tensor) else src
-            pointers = src if buffer is dst else dst
-            requested_shape = tuple(int(tl._unwrap_if_constexpr(dim)) for dim in shape)
-            buffer_shape = tuple(buffer.type.shape)
-            if requested_shape != buffer_shape or tuple(pointers.shape) != buffer_shape:
-                raise ValueError("GPU CommonIR copy requires shape and pointer tensor shape to match the full buffer")
-            if not pointers.dtype.is_ptr() or pointers.dtype.element_ty != buffer.dtype:
-                raise ValueError("GPU CommonIR copy requires pointers with the buffer element type")
-            _semantic.builder.create_tile_copy(src.handle, dst.handle, False)
+            mask = _semantic.to_tensor(mask)
+            if mask.dtype != tl.int1:
+                raise ValueError("copy mask must have boolean elements")
+            mask = _semantic.broadcast_impl_shape(mask, list(buffer.type.shape))
+            fill = ir.value()
+            if other is not None:
+                value = _semantic.broadcast_impl_shape(_semantic.to_tensor(other), list(buffer.type.shape))
+                fill = value.to(buffer.dtype, _semantic=_semantic).handle
+            _semantic.builder.create_masked_tile_copy(src.handle, dst.handle, mask.handle, fill)
             return
         indices = _semantic._convert_to_ir_values(offsets, require_i64=False)
         buffer = dst if isinstance(dst, tle.buffered_tensor) else src
         memdesc = get_memdesc(buffer, _semantic)
         src_handle = src.handle if src is descriptor else memdesc
         dst_handle = dst.handle if dst is descriptor else memdesc
+        eviction = _semantic._str_to_eviction_policy(eviction_policy) if eviction_policy else None
+        copy_kwargs = {} if eviction is None else {"eviction_policy": eviction}
+        if cache_policy is not None:
+            copy_kwargs["cachePolicy"] = cache_policy
         if completion_barrier is None:
-            _semantic.builder.create_tma_copy(src_handle, dst_handle, indices)
+            _semantic.builder.create_tma_copy(src_handle, dst_handle, indices, **copy_kwargs)
         else:
             _semantic.builder.create_tma_copy(src_handle, dst_handle, indices, completion_barrier.handle,
-                                              completion_barrier.expect_bytes)
+                                              completion_barrier.expect_bytes, **copy_kwargs)
         return
 
     if descriptor is not None:
@@ -163,7 +274,7 @@ def subview(src, offsets, shape, strides, layout, _semantic, alloc_shape=None):
 def to_tensor(buffer, writable, result_type, _semantic):
     if COMMON_IR_ENABLED:
         if tuple(result_type.shape) != tuple(buffer.type.shape):
-            raise ValueError("GPU CommonIR buffered_tensor.load requires the full buffer shape")
+            raise ValueError("GPU CommonIR to_tensor requires the full buffer shape")
         result = _semantic.builder.create_tile_to_tensor(buffer.handle, writable)
         return tl.tensor(result, result_type)
     from .core import local_ptr
@@ -174,7 +285,7 @@ def to_tensor(buffer, writable, result_type, _semantic):
 def store_tensor(value, dst, _semantic):
     if COMMON_IR_ENABLED:
         if tuple(value.shape) != tuple(dst.type.shape) or value.dtype != dst.dtype:
-            raise ValueError("GPU CommonIR buffered_tensor.store requires the full buffer shape and element type")
+            raise ValueError("GPU CommonIR store_tensor requires the full buffer shape and element type")
         _semantic.builder.create_tile_store_tensor(value.handle, dst.handle)
         return
     from .core import local_ptr
@@ -186,15 +297,18 @@ def local_ptr(result_ir, buffer, indices, _semantic):
     handles = [index.handle for index in indices]
     if not COMMON_IR_ENABLED:
         return _semantic.builder.create_local_pointers(result_ir, buffer.handle, *handles)
-    memdesc = get_memdesc(buffer, _semantic)
+    memdesc = get_memdesc(buffer, _semantic, storage_view_backends=("cuda", ))
     return _semantic.builder.create_local_pointers(result_ir, memdesc, *handles)
 
 
-def get_memdesc(buffer, _semantic):
-    """Bridge a CommonIR buffer to the descriptor type consumed by TLE pipe ops."""
+def get_memdesc(buffer, _semantic, *, storage_view_backends=()):
+    """Bridge a CommonIR buffer to the descriptor type consumed by TLE ops."""
     if not COMMON_IR_ENABLED:
         return buffer.handle
     result_type = buffer.type.to_memdesc_ir(_semantic.builder)
+    options = getattr(_semantic.builder, "options", None)
+    if getattr(options, "backend_name", None) in storage_view_backends:
+        return _semantic.builder.create_tile_storage_view(result_type, buffer.handle)
     return _semantic.builder.create_tile_get_memdesc(result_type, buffer.handle)
 
 

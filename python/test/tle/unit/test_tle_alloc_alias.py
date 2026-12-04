@@ -50,6 +50,18 @@ class TestAllocAlias:
             self.memdesc_alias_args = (result_ty, src, offset_bytes)
             return "alias_handle"
 
+        def tile_get_string_attr(self, name):
+            return f"tile_attr_{name}"
+
+        def tile_get_buffer_type(self, shape, element_ty, memory_space):
+            return ("tile_buf", tuple(shape), element_ty, memory_space)
+
+        def create_tile_get_memdesc(self, result_ty, src):
+            return src
+
+        def create_tile_buffer_from_memdesc(self, result_ty, src):
+            return src
+
         def mark_musa_tle_auto_shared_layout(self, handle):
             if handle != "alloc_handle":
                 raise ValueError("auto shared layout marker requires a local allocation")
@@ -77,9 +89,11 @@ class TestAllocAlias:
             semantic,
         )
 
-    @pytest.mark.require_tle("gpu.alloc")
-    def test_alloc_alias_creates_typed_memdesc_alias_view(self):
+    @pytest.mark.skip_if_tle_unsupported("gpu.alloc")
+    def test_alloc_alias_creates_typed_memdesc_alias_view(self, monkeypatch):
         """alloc(alias=...) returns a typed view without creating a new allocation."""
+        from triton.experimental.tle.language.gpu import core
+        monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", True)
         buffer, semantic = self._make_buffer([4, 16, 32])
         alias = tle.gpu.alloc(
             (2, 16, 16),
@@ -101,12 +115,13 @@ class TestAllocAlias:
             64,
         )
 
-    @pytest.mark.require_tle("gpu.alloc")
+    @pytest.mark.skip_if_tle_unsupported("gpu.alloc")
     def test_alloc_alias_skips_mthreads_auto_layout_marker(self, monkeypatch):
         """The mthreads auto-layout marker only accepts local allocations."""
         from triton.experimental.tle.language.gpu import core as gpu_core
 
         monkeypatch.setattr(gpu_core.mthreads_common, "enabled", lambda: True)
+        monkeypatch.setattr(gpu_core.tle_semantic, "COMMON_IR_ENABLED", True)
         buffer, semantic = self._make_buffer([4, 16, 32])
 
         alias = tle.gpu.alloc(
@@ -119,7 +134,7 @@ class TestAllocAlias:
         assert alias.handle == "alias_handle"
         assert semantic.builder.auto_shared_layout_handles == []
 
-    @pytest.mark.require_tle("gpu.alloc")
+    @pytest.mark.skip_if_tle_unsupported("gpu.alloc")
     def test_alloc_alias_rejects_init_value(self):
         buffer, semantic = self._make_buffer([4, 16, 32])
         init = self._FakeTensor("init", tl.float16)
@@ -134,7 +149,7 @@ class TestAllocAlias:
                 _semantic=semantic,
             )
 
-    @pytest.mark.require_tle("gpu.alloc")
+    @pytest.mark.skip_if_tle_unsupported("gpu.alloc")
     def test_alloc_alias_rejects_non_smem_buffer(self):
         """alias source must be a shared-memory buffered_tensor."""
         semantic = self._FakeSemantic()
@@ -148,7 +163,7 @@ class TestAllocAlias:
                 _semantic=semantic,
             )
 
-    @pytest.mark.require_tle("gpu.alloc")
+    @pytest.mark.skip_if_tle_unsupported("gpu.alloc")
     def test_alloc_alias_invalid_offset_type(self):
         """Bytes are a compile-time argument."""
         buffer, semantic = self._make_buffer([4, 16, 32])

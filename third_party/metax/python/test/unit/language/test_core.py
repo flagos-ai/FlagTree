@@ -45,6 +45,8 @@ from triton._internal_testing import (
 )
 from triton.runtime.errors import InterpreterError
 
+from precision_kernels import gather_test_kernel_1d, matmul_kernel
+
 
 @contextlib.contextmanager
 def promotion_numpy_2_0():
@@ -120,7 +122,7 @@ def check_type_supported(dtype, device):
     '''
     skip test if dtype is not supported on the current device
     '''
-    if device in ['cuda']:
+    if device in ['cuda'] and is_cuda():
         cc = torch.cuda.get_device_capability()
         if cc[0] < 8 and (dtype is tl.bfloat16 or dtype == "bfloat16" or dtype is torch.bfloat16):
             pytest.skip("bfloat16 is only supported on NVGPU with cc >= 80")
@@ -2535,6 +2537,7 @@ def test_sum_dtype(device):
     def kernel_default_float(out_ptr):
         x = tl.full((32, 32), 1.0, dtype=tl.bfloat16)
         x = tl.sum(x)
+        tl.static_assert(x.dtype == tl.float32)
         tl.store(out_ptr, x)
 
     out = torch.empty(1, dtype=torch.int32, device=device)
@@ -5645,42 +5648,10 @@ def f8_to_f16(x, dtype):
     return ret
 
 
-@triton.jit
-def matmul_kernel(  #
-        a_ptr, b_ptr, c_ptr,  #
-        M, N, K,  #
-        stride_am, stride_ak,  #
-        stride_bk, stride_bn,  #
-        stride_cm, stride_cn,  #
-        BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr,  #
-        low_precision_acc: tl.constexpr,  #
-        num_stages: tl.constexpr = 3  #
-):
-    pid = tl.program_id(axis=0)
-    num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
-    pid_m = pid % num_pid_m
-    pid_n = pid // num_pid_m
-    offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
-    offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
-    offs_k = tl.arange(0, BLOCK_SIZE_K)
-    a_ptrs = a_ptr + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
-    b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
-    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-    for k in tl.range(0, tl.cdiv(K, BLOCK_SIZE_K), num_stages=num_stages):
-        a = tl.load(a_ptrs)
-        b = tl.load(b_ptrs)
-        accumulator = tl.dot(a, b, acc=accumulator, max_num_imprecise_acc=low_precision_acc)
-        a_ptrs += BLOCK_SIZE_K * stride_ak
-        b_ptrs += BLOCK_SIZE_K * stride_bk
-    offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    c_ptrs = c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
-    tl.store(c_ptrs, accumulator)
-
-
 @pytest.mark.interpreter
 @pytest.mark.parametrize("M, N, K", [(128, 256, 256)])
-@pytest.mark.parametrize("BLOCK_M, BLOCK_N, BLOCK_K", [(128, 256, 128), (64, 64, 64)])
+# FP8 promotion to FP16 must fit C550's 64 KiB shared-memory limit.
+@pytest.mark.parametrize("BLOCK_M, BLOCK_N, BLOCK_K", [(64, 128, 64), (64, 64, 64)])
 @pytest.mark.parametrize(
     "in_type_str",
     ['float8e5', 'float8e5b16', 'float8e4b8', 'float8e4nv'] if is_hip() else ['float8e5', 'float8e4nv', 'float8e4b15'])
@@ -6355,21 +6326,6 @@ def gather_test_kernel(src_ptr, idx_ptr, out_ptr, axis: tl.constexpr, src_dim0: 
     out = tl.gather(src, idx, axis)
 
     out_offs = (tl.arange(0, out_dim0)[:, None] * out_stride0 + tl.arange(0, out_dim1)[None, :] * out_stride1)
-    tl.store(out_ptr + out_offs, out)
-
-
-@triton.jit
-def gather_test_kernel_1d(src_ptr, idx_ptr, out_ptr, axis: tl.constexpr, src_dim0: tl.constexpr, idx_dim0: tl.constexpr,
-                          out_dim0: tl.constexpr):
-    src_offs = tl.arange(0, src_dim0)
-    src = tl.load(src_ptr + src_offs)
-
-    idx_offs = tl.arange(0, idx_dim0)
-    idx = tl.load(idx_ptr + idx_offs)
-
-    out = tl.gather(src, idx, axis)
-
-    out_offs = tl.arange(0, out_dim0)
     tl.store(out_ptr + out_offs, out)
 
 

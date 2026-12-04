@@ -39,17 +39,20 @@ def tme_descriptor_attrs(signature):
             if isinstance(ty, str) and ty.startswith("tensordesc<")}
 
 
-def compile_musa(fn, signature, constexprs=None):
+def compile_musa(fn, signature, constexprs=None, attrs=None, options=None):
     src = ASTSource(
         fn=fn,
         signature=signature,
         constexprs=constexprs or {},
-        attrs=tme_descriptor_attrs(signature),
+        attrs={**tme_descriptor_attrs(signature), **(attrs or {})},
     )
-    return triton.compile(src, target=musa_target())
+    compile_kwargs = {"target": musa_target()}
+    if options is not None:
+        compile_kwargs["options"] = options
+    return triton.compile(src, **compile_kwargs)
 
 
-def compile_to_ttir(fn, signature, constexprs=None):
+def compile_to_ttir(fn, signature, constexprs=None, *, lower_common_ir=False):
     target, backend = mthreads_backend()
 
     context = ir.context()
@@ -65,4 +68,9 @@ def compile_to_ttir(fn, signature, constexprs=None):
         constexprs=constexprs or {},
         attrs=tme_descriptor_attrs(signature),
     )
-    return src.make_ir(target, options, codegen_fns, module_map, context).str_nodebug()
+    mod = src.make_ir(target, options, codegen_fns, module_map, context)
+    if lower_common_ir:
+        pm = ir.pass_manager(context)
+        libtriton.tle.passes.commonir.add_to_ttgir(pm, False)
+        pm.run(mod, "test_common_ir_to_ttgir")
+    return mod.str_nodebug()

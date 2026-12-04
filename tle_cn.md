@@ -105,19 +105,22 @@ tle.gpu.* -> tile.* / !tile.buf -> CommonIRToTTGIR -> 原生 TTGIR
 `CommonIRToTTGIR` pass 必须在进入后续 TTGIR 管线前，消除全部 `tile.*`、
 `!tile.buf` 以及临时的 buffer-to-memdesc 桥接。
 
-此路径在构建时选择，默认关闭，目前只支持默认 NVIDIA 后端。
-将官方 [FLIR](https://github.com/flagos-ai/flir) `main` 分支的兼容版本放到
-`third_party/flir`，然后构建 FlagTree：
+默认情况下，`enflame` / `hcu` / `iluvatar` / `metax` / `mthreads` 构建会自动下载
+[FLIR](https://github.com/flagos-ai/flir) 到 `third_party/flir`，并编译 CommonIR 支持。
+`ascend` 和 `tsingmicro` 构建也依赖 FLIR。NVIDIA 与 AMD 构建默认不编译 CommonIR；如需在 NVIDIA 上启用，
+请在安装时设置 `FLAGTREE_COMMON_IR=1`：
 
 ```bash
-git clone https://github.com/flagos-ai/flir.git third_party/flir
 FLAGTREE_COMMON_IR=1 python -m pip install -e . --no-build-isolation
+python test/CommonIR/native_matmul_gpu.py
 ```
 
-环境变量 `FLAGTREE_COMMON_IR` 设置内部 CMake 变量 `FLAGTREE_COMMON_IR_ENABLED`。
-开启时，C++ 构建定义 `__FLAGTREE_COMMON_IR__`，向 Python 暴露一个统一的能力查询接口，
-并仅在此构建中注册 CommonIR dialect 和 conversion pass。不要同时设置 `FLAGTREE_BACKEND`。
-在原生路径和 CommonIR 路径之间切换需要重新构建 FlagTree，这不是逐 kernel 的运行时选项。
+- **构建期**：`FLAGTREE_COMMON_IR=0` 可跳过 CommonIR 的编译（NVIDIA / AMD 默认即为关闭）。
+- **运行期**：构建中已包含 CommonIR 支持时，**默认走 CommonIR 路径**；如需退回原生
+  TTGIR 路径，请在启动进程前设置 `FLAGTREE_COMMON_IR=0`。若构建未包含 CommonIR，
+  运行期始终走原生路径，该变量不起作用。
+
+> 注：NVIDIA 的 CommonIR 适配仍在进行中，当前暂未默认开启，后续 PR 会恢复。
 
 支持的 GPU buffer 形式如下：
 
@@ -145,7 +148,7 @@ CommonIR 构建目前会对下列形式给出明确的前端错误，而不是�
 
 - 带 alias 的 `tle.gpu.alloc` buffer；
 - 带 mask 的 `tle.gpu.copy`，或在 GM 到 shared 的 TMA 拷贝之外使用完成屏障；
-- remote-buffer `tle.gpu.local_ptr`；
+- CUDA SM90 及以上线程块集群以外的远端缓冲区 `tle.gpu.local_ptr`；
 - 普通指针拷贝携带 offsets（应改为对指针操作数本身添加偏移）。
 
 构建完成后，可运行以下针对性检查：
@@ -525,6 +528,19 @@ tl.store(scatter_ptrs, values, mask=scatter_row_mask & col_mask)
 ###### Node 路径（node 间通信，FlagCX/RDMA）
 
 node 路径面向跨节点点对点传输，数据面基于 FlagCX 注册内存（对称窗口）。
+
+**HCU 后端：通信接口选择与环境连通性。** 在 HCU 后端使用 FlagCX/RDMA 通信时，应确保各 rank 所选的 SHCA 接口之间具备任务所需的网络连通性。在采用网络平面隔离的部署环境中，仅按 GPU 就近选择通信接口，可能选到无法互通的 SHCA，从而导致通信失败。
+
+例如，在本地测试环境中，由于网络隔离配置，`{shca_0, shca_3}` 与 `{shca_1, shca_2}` 分别组内互通、组间不通。该现象与具体部署环境有关，并非 HCU 后端的普遍限制；其他用户环境可能不存在此问题。下表中行表示发送端，列表示接收端（`PASS`：可通信；`FAIL`：不通）。
+
+| 发送端 / 接收端 | `shca_0` | `shca_1` | `shca_2` | `shca_3` |
+| --- | --- | --- | --- | --- |
+| `shca_0` | PASS | FAIL | FAIL | PASS |
+| `shca_1` | FAIL | PASS | PASS | FAIL |
+| `shca_2` | FAIL | PASS | PASS | FAIL |
+| `shca_3` | PASS | FAIL | FAIL | PASS |
+
+若遇到类似情况，应验证实际选用接口的连通性，并调整接口选择或检查网络配置。具体接口编号与分组应以实际环境为准。
 
 当前版本**仅支持连续数据传输**，使用前请注意：
 
@@ -1117,6 +1133,27 @@ vals = tl.load(remote_ptr)
 tle.gpu.copy(a_ptrs + ystride_a * yoffs[None, :], a_smem, [XBLOCK, YBLOCK])
 ```
 
+- Signature: `tle.gpu.copy(src, dst, shape, offsets=None, barrier=None, mask=None, cache_policy=None)`
+- `cache_policy`：可选的后端专属编译期策略对象；公共接口不规定其字段。
+- MThreads 接受 `tle.gpu.mthreads.TMECachePolicy(inner="normal", outer="normal")`。每个字段接受 `"none"`、`"once"`、`"normal"` 或 `"persist"`。该对象不可变，按字段值比较和计算哈希，用于 JIT 特化。
+- 显式策略仅支持 MThreads 后端的 tensor descriptor → shared memory 搬运。其他后端、CommonIR、普通指针 copy 和 shared → global copy 会拒绝非 `None` 策略。
+- 省略参数或传 Python `None` 保持既有行为（MUSA TME 为 `normal/normal`）。Python `None` 与字符串 `"none"` 不同。
+- 两个提示作用于同一次 copy；A、B 的 copy 可分别设置不同策略对象。缓存提示不改变 barrier 完成或同步语义。
+
+缓存驻留提示对性能影响很大。应从默认策略开始，针对实际 kernel、shape、dtype 和布局逐一实测非默认组合。不能仅因为访问是流式的就选 `inner="none"`：它可能使 GEMM 性能严重退化。`outer="none"` 有收益也不代表 `inner="none"` 有收益。这些名称不保证强制绕过缓存、固定复用次数或锁定驻留；本 API 不定义其与物理 L1/L2 的映射。
+
+显式使用默认驻留策略的 MUSA 示例：
+
+```python
+completion = tle.gpu.alloc_barrier(expect_bytes=BM * BK * 2)  # FP16/BF16
+tle.gpu.copy(a_desc, a_smem, [BM, BK], [m_offset, k_offset],
+             barrier=completion,
+             cache_policy=tle.gpu.mthreads.TMECachePolicy(inner="normal", outer="normal"))
+tle.gpu.barrier_wait(completion, phaseIdx=0)
+```
+
+`TMECachePolicy` 可在 host 或 JIT kernel 内构造，并作为 `tl.constexpr` 参数传给 `warp_specialize` 的 producer worker。裸元组和字符串不作为 MThreads 缓存策略对象接受。
+
 ##### 3.3.1.2 执行编排
 
 ###### 3.3.1.2.1 `tle.gpu.warp_specialize`
@@ -1129,7 +1166,7 @@ tle.gpu.copy(a_ptrs + ystride_a * yoffs[None, :], a_smem, [XBLOCK, YBLOCK])
   - `worker_num_warps`: worker partition 的 warp 数列表，长度必须等于 `len(functions_and_args) - 1`。
   - `worker_num_regs`: worker partition 的 requested register 数列表，长度必须等于 `len(functions_and_args) - 1`。
 - 语义：
-  - 每个 `args` 必须是 tuple；普通 Python `int/float/bool/tl.dtype` 会按 constexpr 传入。
+  - 每个 `args` 必须是 tuple；普通 Python `int/float/bool/str/tuple/tl.dtype`，以及 `.type` 为 `tl.constexpr_type` 的对象，会按 constexpr 传入。
   - default partition 可以返回值，`tle.gpu.warp_specialize(...)` 的返回值来自 default partition；worker partition 只执行副作用并以 warp return 结束。
   - worker partition 的 callee 会带上对应 `"ttg.num-warps"` 属性，region 上会记录 `requestedRegisters`。
   - 捕获到的 worker 参数会在 IR 中去重，多个 worker 可共享同一个 pipe endpoint 或 buffer handle。

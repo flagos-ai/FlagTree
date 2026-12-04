@@ -21,6 +21,8 @@
 name: Sunrise3.6-Build-And-Test
 
 on:
+  schedule:
+    - cron: '0 19 * * *'
   push:
     branches: [ "main", "triton_v3.6.x" ]
   pull_request:
@@ -53,6 +55,7 @@ jobs:
 
       - name: Check if backend-relevant files changed
         id: check_backend
+        if: ${{ github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
         uses: flagos-ai/FlagTree/.github/actions/check-backend-changed@main
         with:
           backend: sunrise
@@ -87,6 +90,7 @@ jobs:
         run: |
           set -x
           export LD_LIBRARY_PATH=/usr/local/tangrt/lib/linux-x86_64/stub:${LD_LIBRARY_PATH}
+          _FLAGTREE_TEST_DEVICE_AUTOTUNE=1 pytest -s python/test/unit/test_function_autotune.py
           python3 -m pytest third_party/sunrise/python/test/01-vector-add.py
           python3 -m pytest third_party/sunrise/python/test/02-tle-local_ptr.py
           python3 -m pytest third_party/sunrise/python/test/03-tle-extract_insert_tile.py

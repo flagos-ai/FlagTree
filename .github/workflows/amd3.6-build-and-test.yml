@@ -21,6 +21,8 @@
 name: Amd3.6-Build-And-Test
 
 on:
+  schedule:
+    - cron: '0 21 * * *'
   push:
     branches: [ "main", "triton_v3.6.x" ]
   pull_request:
@@ -53,6 +55,7 @@ jobs:
 
       - name: Check if backend-relevant files changed
         id: check_backend
+        if: ${{ github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
         uses: flagos-ai/FlagTree/.github/actions/check-backend-changed@main
         with:
           backend: amd
@@ -109,6 +112,7 @@ jobs:
           # python3 python/tutorials/11-programmatic-dependent-launch.py --only_unit_test
           # python3 python/tutorials/12-fused_inv_rope_fp8_quant_reorder.py --only_unit_test
           ## python unit test
+          _FLAGTREE_TEST_DEVICE_AUTOTUNE=1 pytest -s python/test/unit/test_function_autotune.py
           python3 -m pytest -s python/test/unit/cuda
           python3 -m pytest -s python/test/unit/instrumentation
           python3 -m pytest -s python/test/unit/language \

@@ -21,6 +21,8 @@
 name: Ppu3.6-Core-Build-And-Test
 
 on:
+  schedule:
+    - cron: '10 19 * * *'
   push:
     branches: [ "main", "triton_v3.6.x" ]
   pull_request:
@@ -53,6 +55,7 @@ jobs:
 
       - name: Check if backend-relevant files changed
         id: check_backend
+        if: ${{ github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
         uses: flagos-ai/FlagTree/.github/actions/check-backend-changed@main
         with:
           backend: ppu
@@ -83,4 +86,5 @@ jobs:
         run: |
           set -x
           source ~/env.sh
+          _FLAGTREE_TEST_DEVICE_AUTOTUNE=1 pytest -s python/test/unit/test_function_autotune.py
           python3 -m pytest third_party/ppu/python/test/unit/language/test_core.py

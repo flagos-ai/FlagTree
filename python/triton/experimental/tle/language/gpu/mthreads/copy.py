@@ -21,6 +21,8 @@
 import triton.language.core as tl
 
 from .. import types as tle
+from . import common
+from .types import TMECachePolicy, _TME_CACHE_POLICIES
 
 
 def normalize_copy_shape(shape) -> tuple[int, ...]:
@@ -85,11 +87,19 @@ def normalize_offsets(offsets, rank: int):
     return offsets_tuple
 
 
-def tmacopy(src, dst, direction, shape, offsets, barrier=None, _semantic=None) -> None:
-    shape = normalize_copy_shape(shape)
-    desc = src if direction.name == "GM_TO_LOCAL" else dst
-    buffer = dst if direction.name == "GM_TO_LOCAL" else src
+def normalize_cache_policy(cache_policy):
+    cache_policy = tl._unwrap_if_constexpr(cache_policy)
+    if cache_policy is None:
+        return None
+    if not common.enabled():
+        raise ValueError("copy cache_policy is only supported by the MUSA TLE backend")
+    if not isinstance(cache_policy, TMECachePolicy):
+        raise ValueError("cache_policy must be a compile-time tle.gpu.mthreads.TMECachePolicy")
+    return tuple(_TME_CACHE_POLICIES.index(value) for value in (cache_policy.inner, cache_policy.outer))
 
+
+def validate_descriptor_copy(desc, buffer, shape, offsets):
+    shape = normalize_copy_shape(shape)
     validate_copy_buffer(buffer, shape)
     desc_shape = tuple(int(tl._unwrap_if_constexpr(dim)) for dim in desc.block_shape)
     if desc_shape != shape:
@@ -97,8 +107,14 @@ def tmacopy(src, dst, direction, shape, offsets, barrier=None, _semantic=None) -
     if desc.dtype != buffer.dtype:
         raise ValueError(f"copy dtype mismatch: descriptor stores {desc.dtype}, buffer stores {buffer.dtype}")
 
-    offset_values = normalize_offsets(offsets, len(desc_shape))
-    offset_values = _semantic._convert_to_ir_values(offset_values, require_i64=False)
+    return normalize_offsets(offsets, len(desc_shape))
+
+
+def tmacopy(src, dst, direction, shape, offsets, barrier=None, cache_policy=None, _semantic=None) -> None:
+    desc = src if direction.name == "GM_TO_LOCAL" else dst
+    buffer = dst if direction.name == "GM_TO_LOCAL" else src
+    offsets = validate_descriptor_copy(desc, buffer, shape, offsets)
+    offset_values = _semantic._convert_to_ir_values(offsets, require_i64=False)
     if not hasattr(_semantic.builder, "create_tma_copy"):
         raise RuntimeError("TLE TMA copy builder binding is not available")
     if barrier is not None:
@@ -109,6 +125,6 @@ def tmacopy(src, dst, direction, shape, offsets, barrier=None, _semantic=None) -
         if barrier.expect_bytes is None or int(barrier.expect_bytes) <= 0:
             raise ValueError("TMA copy barrier must have positive expect_bytes")
         _semantic.builder.create_tma_copy(src.handle, dst.handle, offset_values, barrier.handle,
-                                          int(barrier.expect_bytes))
+                                          int(barrier.expect_bytes), cache_policy)
         return
-    _semantic.builder.create_tma_copy(src.handle, dst.handle, offset_values)
+    _semantic.builder.create_tma_copy(src.handle, dst.handle, offset_values, cachePolicy=cache_policy)

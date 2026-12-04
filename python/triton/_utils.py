@@ -32,7 +32,9 @@ if TYPE_CHECKING:
     IterableType = Union[list[Any], tuple[Any, ...], core.tuple, core.tuple_type]
     ObjPath = tuple[int, ...]
 
-TRITON_MAX_TENSOR_NUMEL = 1048576
+# Construction limit: NVIDIA and HCU node transfers may use large tensors that
+# are eliminated by fusion. Those pipelines limit surviving tensors to 2^20.
+TRITON_MAX_TENSOR_NUMEL = 33554432
 
 
 def get_iterable_path(iterable: IterableType, path: ObjPath) -> Any:
@@ -74,6 +76,10 @@ def is_power_of_two(x):
 
 
 def validate_block_shape(shape: List[int]):
+    impl = spec_func("validate_block_shape")
+    if impl is not None:
+        return impl(shape)
+
     numel = 1
     for i, d in enumerate(shape):
         if not isinstance(d, int):

@@ -32,13 +32,16 @@ from . import utils
 import importlib.util
 import importlib.metadata
 from typing import List, Tuple
+from importlib.machinery import PathFinder
 from setuptools import find_packages
+from urllib.parse import unquote, urlparse
 from .utils.tools import flagtree_configs as configs
+from .utils import DIST_DEV_MODE
 
 downloader = utils.tools.DownloadManager()
 configs = configs
 flagtree_backend = configs.flagtree_backend
-FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar"}
+FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "hcu", "enflame"}
 
 
 def get_console_colors() -> Tuple[str, str]:
@@ -67,7 +70,8 @@ def get_long_description():
 
 def init_backends(backend_installer):
     if flagtree_backend:
-        if flagtree_backend in ("aipu", "tsingmicro", "enflame", "rpu", "thrive", "sunrise", "tileir", "ppu", "amd"):
+        if flagtree_backend in ("aipu", "tsingmicro", "enflame", "rpu", "thrive", "sunrise", "tileir", "ppu", "amd",
+                                "ascend"):
             backends = [
                 *backend_installer.copy(configs.default_backends + tuple(configs.extend_backends)),
                 *backend_installer.copy_externals(),
@@ -119,6 +123,11 @@ def get_generated_backend_packages(backend):
             "include.cooperative_groups.details",
             "include.crt",
             "lib.cupti",
+            "tileir_cuda",
+            "tileir_cuda.bin",
+            "tileir_cuda.nvvm",
+            "tileir_cuda.nvvm.lib64",
+            "tileir_cuda.nvvm.libdevice",
         ),
         "xpu": (
             "xpu3",
@@ -184,6 +193,8 @@ def get_backend_cmake_args(*args, **kargs):
         cmake_args += ["-DEDITABLE_MODE=ON"]
     if flagtree_backend not in configs.default_backends:
         cmake_args += ["-DFLAGTREE_BACKEND={}".format(flagtree_backend)]
+    # NVIDIA and AMD share a CMake entry point but have different CommonIR defaults.
+    cmake_args.append("-DFLAGTREE_COMMON_IR_ENABLED:BOOL=" + ("ON" if common_ir_enabled else "OFF"))
     return cmake_args
 
 
@@ -227,15 +238,24 @@ def get_hook_instance(hook_name):
     return hook_instance if callable(hook_instance) else None
 
 
+def finalize_backend_build_tree(build_lib):
+    hook = get_hook_instance("finalize_build_tree")
+    if hook:
+        hook(build_lib)
+
+
 def enable_flagtree_third_party(name):
     return os.environ.get(f"USE_{name.upper()}", 'ON') == 'ON'
 
 
-def download_flagtree_third_party(name, condition, required=False, hook=None):
+def download_flagtree_third_party(name, condition, required=False, hook=None, download=True):
     if condition:
         if enable_flagtree_third_party(name):
             submodule = utils.flagtree_submodules[name]
-            downloader.download(module=submodule, required=required)
+            # A caller that already has the artifacts (e.g. a flagcx wheel) may
+            # skip fetching the source tree while still running the hook.
+            if download:
+                downloader.download(module=submodule, required=required)
             hook_call = get_hook_instance(hook)
             if hook_call:
                 hook_call(configs=configs, backend=submodule, cache=cache)
@@ -264,16 +284,16 @@ class FlagPrismSetup:
         self.project_root = Path(project_root).resolve()
         backend = configs.flagtree_backend or ""
         # FlagPrism: register all supported integration backends together.
-        supported_backends = {"ascend", "iluvatar", "mthreads"}
+        supported_backends = {"ascend", "iluvatar", "mthreads", "enflame", "metax", "hcu"}
         default = "ON" if backend in supported_backends else "OFF"
         self.enabled = self._check_env_flag("TRITON_BUILD_FLAGPRISM", default)
         self.build_config = None
         self._dependency_cmake_args = dependency_cmake_args
 
-        if self.enabled and backend not in supported_backends:
-            # FlagPrism: report the newly supported mthreads backend.
+        # FlagPrism: allow the default NVIDIA build and supported named backends.
+        if self.enabled and backend and backend not in supported_backends:
             raise RuntimeError("TRITON_BUILD_FLAGPRISM is only supported when "
-                               "FLAGTREE_BACKEND=ascend, iluvatar, or mthreads.")
+                               "FLAGTREE_BACKEND=ascend, iluvatar, mthreads, enflame, metax, or hcu.")
         if not self.enabled:
             return
         if self._check_env_flag("TRITON_BUILD_PROTON"):
@@ -384,7 +404,11 @@ def write_flagtree_backend_file(triton_pkg_dir=None):
         triton_pkg_dir = Path(__file__).resolve().parents[1] / "triton"
     os.makedirs(triton_pkg_dir, exist_ok=True)
     dest_file = Path(triton_pkg_dir) / "FLAGTREE_BACKEND"
-    dest_file.write_text(flagtree_backend)
+    # FLAGTREE_BACKEND=tileir selects the multi-backend build configuration.
+    # An empty runtime marker lets FlagTree detect NVIDIA as the active hardware
+    # backend; eligible kernels are then routed to TileIR individually.
+    runtime_backend = "" if flagtree_backend == "tileir" else flagtree_backend
+    dest_file.write_text(runtime_backend)
 
 
 def write_backend_file_to_build_lib(build_lib):
@@ -454,6 +478,13 @@ class FlagTreeCache:
         empty = (not os.path.exists(_path)) or (origin_file_path and not os.path.exists(origin_file_path))
         if empty:
             return False
+        # A cache entry may be a **directory**: `store()` downloads to the same
+        # path it later unpacks into, so a staged package stays unpacked.  That
+        # is a cache hit -- but `_md5()` on a directory raises
+        # `IsADirectoryError`, which made every install *after the first one*
+        # fail.  Directory entries are version-checked by the caller, so report the hit.
+        if os.path.isdir(_path):
+            return True
         if md5_digest is None:
             return True
         else:
@@ -481,7 +512,7 @@ class FlagTreeCache:
         return False
 
     def store(self, file=None, condition=None, url=None, copy_src_path=None, copy_dst_path=None, files=None,
-              md5_digest=None, pre_hook=None, post_hook=None, version=None):
+              md5_digest=None, pre_hook=None, post_hook=None, version=None, decompress=True):
 
         if not condition or (pre_hook and pre_hook()):
             return
@@ -499,31 +530,50 @@ class FlagTreeCache:
             if copy_dst_path is not None:
                 dst_path_root = Path(self.flagtree_dir) / copy_dst_path
                 dst_path = Path(dst_path_root) / file
-                if self.reverse_copy(dst_path, self.cache_files[file], md5_digest):
+                if decompress and self.reverse_copy(dst_path, self.cache_files[file], md5_digest):
                     return
 
         if is_url:
             cache_path = self.cache_files[file]
             need_download = not self.check_file(file_name=file, url=url, md5_digest=md5_digest)
-            # Version check: re-download if cached version doesn't match expected
+            if not decompress and not cache_path.is_file():
+                need_download = True
+            archive_name = Path(unquote(urlparse(url).path)).name
+            local_archive = Path(path) / archive_name
+            # A cache without this sibling marker is adopted and the marker is written.
+            marker_file = Path(path) / f".{file}.version"
             if not need_download and version is not None:
-                version_file = Path(cache_path) / "version.txt"
-                if version_file.exists():
-                    cached_ver = version_file.read_text().strip()
+                if marker_file.exists():
+                    cached_ver = marker_file.read_text().strip()
                     if cached_ver != version:
-                        print(
-                            f"[cache] version mismatch for '{file}': cached='{cached_ver}', expected='{version}', re-downloading..."
-                        )
-                        shutil.rmtree(cache_path)
+                        print(f"[cache] version mismatch for '{file}': cached='{cached_ver}', "
+                              f"expected='{version}', refreshing...")
+                        if cache_path.is_dir():
+                            shutil.rmtree(cache_path)
+                        else:
+                            cache_path.unlink()
                         need_download = True
-                # If no version.txt (legacy cache), keep using it
+                else:
+                    marker_file.write_text(version)
             if need_download:
-                downloader.download(url=url, path=path, file_name=file)
+                if cache_path.exists():
+                    if cache_path.is_dir():
+                        shutil.rmtree(cache_path)
+                    else:
+                        cache_path.unlink()
+                if decompress and local_archive.is_file():
+                    print(f"[cache] extracting local archive {local_archive}")
+                    utils.tools.decompress_file(url=url, archive_path=local_archive, dst_path=path, file_name=file)
+                else:
+                    downloader.download(url=url, path=path, file_name=file, is_decompress=decompress)
+                # md5_digest identifies the extracted result. Directory results are
+                # version-checked above; a file result that still mismatches is left
+                # in place so the failure can be inspected.
+                if md5_digest is not None and not self.check_file(path=cache_path, md5_digest=md5_digest):
+                    raise RuntimeError(f"[cache] extracted digest mismatch for '{cache_path}': "
+                                       f"expected '{md5_digest}'")
                 if version is not None:
-                    cache_path = self.cache_files[file]
-                    version_file = Path(cache_path) / "version.txt"
-                    if os.path.isdir(cache_path):
-                        version_file.write_text(version)
+                    marker_file.write_text(version)
 
         if copy_dst_path is not None:
             file_lists = [file] if files is None else list(files)
@@ -675,6 +725,12 @@ def get_spec_packages():
 
     if flagtree_backend == "xpu":
         yield "triton.language.extra.xpu"
+
+
+def generate_backend_intrinsic_tables():
+    hook_call = get_hook_instance("generate_intrinsic_tables")
+    if hook_call:
+        hook_call()
 
 
 def get_package_data(backends):
@@ -861,7 +917,22 @@ else:
 
 cache = FlagTreeCache()
 
-download_flagtree_third_party("flir", condition=(flagtree_backend == "tsingmicro"), required=True)
+# Match FlagTreeOptions.cmake and CMake's false constants.
+common_ir = os.environ.get("FLAGTREE_COMMON_IR")
+if common_ir is None:
+    common_ir_enabled = flagtree_backend in ("ascend", "enflame", "hcu", "iluvatar", "metax", "mthreads", "tsingmicro")
+else:
+    common_ir = common_ir.upper()
+    common_ir_enabled = common_ir not in ("", "0", "OFF", "NO", "FALSE", "N", "IGNORE",
+                                          "NOTFOUND") and not common_ir.endswith("-NOTFOUND")
+download_flagtree_third_party(
+    "flir", condition=(common_ir_enabled or flagtree_backend in ("tsingmicro", "ascend")
+                       or (flagtree_backend == "evas" and not offline_build)), required=True)
+
+# The ascend backend links the BiShengIR dialects built from AscendNPU-IR.
+if flagtree_backend == "ascend":
+    configs.activated_module.warn_stale_ascend_npu_ir_checkout(utils.flagtree_submodules["AscendNPU-IR"])
+    download_flagtree_third_party("AscendNPU-IR", condition=True, required=True)
 '''
    FlagCX is a third-party library adopted by the tle distributed system,
    refer to https://github.com/flagos-ai/FlagCX
@@ -870,8 +941,29 @@ download_flagtree_third_party("flir", condition=(flagtree_backend == "tsingmicro
 relocate_flagcx = get_hook_instance("relocate_flagcx")
 if relocate_flagcx:
     relocate_flagcx()
-download_flagtree_third_party("flagcx", condition=(flagtree_backend or "nvidia") in FLAGCX_SUPPORT_BACKENDS,
-                              hook="handle_flagcx", required=True)
+
+flagcx_wheel = PathFinder.find_spec("flagcx", sys.path)
+flagcx_backend = flagtree_backend or "nvidia"
+if flagcx_backend in FLAGCX_SUPPORT_BACKENDS:
+    is_enflame_flagcx = flagcx_backend == "enflame"
+    fetch_flagcx_source = not flagcx_wheel
+    # Enflame also runs its registrar to stage prebuilt wheels in dev mode.
+    download_flagtree_third_party(
+        "flagcx",
+        condition=DIST_DEV_MODE and (fetch_flagcx_source or is_enflame_flagcx),
+        hook="handle_flagcx",
+        required=fetch_flagcx_source,
+        download=fetch_flagcx_source,
+    )
+
+    if flagcx_wheel and not is_enflame_flagcx and enable_flagtree_third_party("flagcx"):
+        # Preinstalled packages supply the libraries directly, but clean checkouts
+        # still need the generated Python wrappers and consumer headers installed.
+        utils.default.FlagCXRegistrar({
+            "configs": configs,
+            "backend": utils.flagtree_submodules["flagcx"],
+            "cache": cache,
+        }).run()
 
 download_flagtree_third_party("cuda-tile", condition=(flagtree_backend == "tileir"), required=True)
 

@@ -113,7 +113,8 @@ public:
           }
           return hasLegalRegions && typeConverter.isLegal(op);
         });
-    addLegalOp<tle::RemotePointersOp, tle::NodePutOp, tle::NodeGetOp>();
+    addLegalOp<tle::LocalPointersOp, tle::RemotePointersOp, tle::NodePutOp,
+               tle::NodeGetOp>();
     // Allow non-TLE ops to remain during this partial conversion.
     markUnknownOpDynamicallyLegal([](Operation *) -> bool { return true; });
   }
@@ -178,8 +179,6 @@ struct ConvertTritonGPUToLLVM
                                                       benefit);
       mlir::triton::tle::populateDistributedBarrierOpToLLVMPatterns(
           typeConverter, patterns, benefit);
-      mlir::triton::tle::populateLocalPointersOpToLLVMPatterns(
-          typeConverter, targetInfo, patterns, benefit);
       mlir::triton::tle::populateExtractTileOpToLLVMPatterns(
           typeConverter, patterns, targetInfo, benefit);
       mlir::triton::tle::populateInsertTileOpToLLVMPatterns(
@@ -225,6 +224,11 @@ struct ConvertTritonGPUToLLVM
                                       computeCapability, patterns,
                                       axisInfoAnalysis, benefit);
 #ifdef __TLE__
+    // Keep local pointer SSA values alive until load/store patterns consume
+    // their AxisInfo. A preceding partial conversion replaces them by casts
+    // absent from the analysis and loses the proven vector alignment.
+    mlir::triton::tle::populateLocalPointersOpToLLVMPatterns(
+        typeConverter, targetInfo, patterns, benefit);
     mlir::triton::tle::populateRemotePointersOpToLLVMPatterns(
         typeConverter, targetInfo, patterns, benefit + 1);
     mlir::triton::tle::populateNodeTransferOpToLLVMPatterns(typeConverter,
@@ -365,14 +369,25 @@ bool NVIDIA::canSkipBarSync(Operation *before, Operation *after) {
     return false;
 
 #ifdef __TLE__
-  // An arrive followed by a wait or another arrive only touches mbarrier
-  // objects, which the mbarrier hardware orders by itself; the rendezvous
-  // inserted before the first arrive already covers its publication, so no
-  // extra barrier is needed.
-  if (isa<triton::nvidia_gpu::ArriveBarrierOp>(before) &&
-      isa<triton::nvidia_gpu::WaitBarrierOp,
-          triton::nvidia_gpu::ArriveBarrierOp>(after))
-    return true;
+  // Skip only the default elected-arrive pattern on the same barrier.
+  // Predicates, participant arrives, release fences, and other barriers keep
+  // the CTA rendezvous.
+  if (auto arrive = dyn_cast<triton::nvidia_gpu::ArriveBarrierOp>(before)) {
+    if (arrive.getPred() || arrive.getParticipantArrive() ||
+        arrive.getReleaseFence())
+      return false;
+    if (auto wait = dyn_cast<triton::nvidia_gpu::WaitBarrierOp>(after)) {
+      if (wait.getPred() || arrive.getAlloc() != wait.getAlloc())
+        return false;
+      return true;
+    }
+    if (auto next = dyn_cast<triton::nvidia_gpu::ArriveBarrierOp>(after)) {
+      if (next.getPred() || next.getParticipantArrive() ||
+          next.getReleaseFence() || arrive.getAlloc() != next.getAlloc())
+        return false;
+      return true;
+    }
+  }
 #endif
 
   // Even though WaitBarrierOp, AsyncTMACopyGlobalToLocalOp and
