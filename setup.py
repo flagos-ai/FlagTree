@@ -960,7 +960,7 @@ setup(
             "lit",
         ],
         "flagtune": [
-            "numpy>=1.26.4,<2.0",
+            "numpy>=1.26.4",
             "PyYAML>=6.0",
             "scikit-learn>=1.4,<2.0",
             "xgboost==3.3.0",
