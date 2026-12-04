@@ -2268,14 +2268,27 @@ SwizzledSharedEncodingAttr AMDMfmaEncodingAttr::composeSharedLayoutForOperand(
   // GFX950 supports LDS transpose load instructions, so we need swizzling even
   // when K dimension is not the contiguous dimension.
   bool isGFX950 = getVersion() == 4;
+  // HCU CDNA3 legacy 16x16 MMAC supports ds_read_m32x32_b8 for 8-bit
+  // non-K-contiguous operands, which loads 16-byte-contiguous chunks along the
+  // non-K dimension.
+  bool isHcuM32x32B8 = isHCUMmac() && getVersion() == 3 &&
+                       getMmacLayout() == MmacLayout::LEGACY &&
+                       getInstrShape()[0] == 16 && getInstrShape()[1] == 16 &&
+                       !isKContig && elemBitWidth == 8 &&
+                       operandShape[sharedOrder[0]] >= 16;
   bool swizzleNonKContig =
-      isGFX950 && (elemBitWidth == 8 || elemBitWidth == 16);
+      (isGFX950 && (elemBitWidth == 8 || elemBitWidth == 16)) || isHcuM32x32B8;
 
   if (!isKContig && !swizzleNonKContig) {
     // Do not swizzle. In this case accesses will go in different banks even
     // without swizzling.
     return SwizzledSharedEncodingAttr::get(getContext(), 1, 1, 1, sharedOrder,
                                            ctaLayout);
+  }
+
+  if (isHcuM32x32B8) {
+    // ds_read_m32x32_b8 requires 16-byte contiguity along the inner dimension.
+    vectorSize = std::max(vectorSize, 16u);
   }
 
   const unsigned numBanks = isGFX950 ? 64 : 32;
