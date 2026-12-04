@@ -102,6 +102,11 @@ def is_ivcore11():
     return target is not None and target.backend == "corex" and target.arch == 71
 
 
+def is_ivcore30():
+    target = get_current_target()
+    return target is not None and target.backend == "cuda" and target.arch == 81
+
+
 def is_hip():
     target = get_current_target()
     return False if target is None else target.backend == "hip"

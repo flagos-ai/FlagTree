@@ -927,8 +927,9 @@ else:
     common_ir = common_ir.upper()
     common_ir_enabled = common_ir not in ("", "0", "OFF", "NO", "FALSE", "N", "IGNORE",
                                           "NOTFOUND") and not common_ir.endswith("-NOTFOUND")
-download_flagtree_third_party("flir", condition=common_ir_enabled or flagtree_backend in ("tsingmicro", "ascend"),
-                              required=True)
+download_flagtree_third_party(
+    "flir", condition=(common_ir_enabled or flagtree_backend in ("tsingmicro", "ascend")
+                       or (flagtree_backend == "evas" and not offline_build)), required=True)
 
 # The ascend backend links the BiShengIR dialects built from AscendNPU-IR.
 if flagtree_backend == "ascend":

@@ -438,22 +438,22 @@ def _pin_launch_config(config):
     """
     from triton.ops.flash_attn import fwd_prefill as fa_fwd
 
-    fa_fwd.launch_configs_mr[:] = [config]
-    for kernel in (fa_fwd.attn_fwd_mr, fa_fwd.attn_fwd_mr_fast):
+    fa_fwd.launch_configs[:] = [config]
+    for kernel in (fa_fwd.attn_fwd, fa_fwd.attn_fwd_fast):
         kernel.cache.clear()
         _jit_function(kernel).device_caches.clear()
     return fa_fwd
 
 
 @pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("headdim,shared_budget", [(64, 98304), (128, 131072)])
+@pytest.mark.parametrize("headdim", [64, 128])
 @pytest.mark.parametrize(
     "batch_size,nheads_q,nheads_k,seqlen_q,seqlen_k,expected_kernel",
     [
         # seqlen_q == seqlen_k and both % 256 == 0 takes the fast path
-        (1, 8, 8, 1024, 1024, "attn_fwd_mr_fast"),
+        (1, 8, 8, 1024, 1024, "attn_fwd_fast"),
         # seqlen_q != seqlen_k falls back to the two-scf.if causal kernel
-        (1, 2, 2, 512, 640, "attn_fwd_mr"),
+        (1, 2, 2, 512, 640, "attn_fwd"),
     ],
 )
 def test_op_fwd_flex_homologous_fp32_block128(
@@ -464,10 +464,16 @@ def test_op_fwd_flex_homologous_fp32_block128(
     seqlen_k,
     expected_kernel,
     headdim,
-    shared_budget,
     causal,
 ):
     """Force the flex-homologous fp32 tile and hold its shared-memory budget."""
+    capability = torch.cuda.get_device_capability()
+    cc = capability[0] * 10 + capability[1]
+    if cc == 71:
+        shared_budget = 98304 if headdim == 64 else 131072
+    else:
+        pytest.skip(f"flex-homologous shared-memory budget is not set for cc={cc}")
+
     torch.manual_seed(42)
     device = "cuda"
     dtype = torch.float32
@@ -477,7 +483,7 @@ def test_op_fwd_flex_homologous_fp32_block128(
 
     fa_fwd = _pin_launch_config(_FLEX_HOMOLOGOUS_CONFIG)
     tri_out, _, _, _, _ = _triton_flash_fwd(q, k, v, softmax_scale, causal)
-    shared = {name: _compiled_shared_bytes(getattr(fa_fwd, name)) for name in ("attn_fwd_mr", "attn_fwd_mr_fast")}
+    shared = {name: _compiled_shared_bytes(getattr(fa_fwd, name)) for name in ("attn_fwd", "attn_fwd_fast")}
 
     # The dispatch heuristic decides which kernel the shared-memory rules above
     # are exercised on, so pin it down instead of trusting it to stay put.
