@@ -60,7 +60,7 @@ submodule_registrar = SubmoduleRegistrar(submodules=(
     },
     {
         "name": "flir", "url": "https://github.com/LeBlanc9/flir.git", "commit_id":
-        "6ab87805b824dc6ff2403236a07d407ff31e3d67"
+        "d76c1e9e8c24f8b9feca8ffeeed8809591d8faad"
     },
     {"name": "FlagPrism", "url": "https://github.com/flagos-ai/FlagPrism.git"},
     {
