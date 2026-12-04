@@ -1,8 +1,10 @@
 #include "RPUTTIRPatternMatcher.h"
+#include "RPUProfileMatcher.h"
 
 #include "RPUExecutableDirectElementwise1D.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Block.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -13,9 +15,12 @@
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/raw_ostream.h"
+#include <array>
+#include <cmath>
 #include <optional>
 
 namespace mlir {
@@ -89,6 +94,7 @@ void appendAllFailedAttempts(SmallVectorImpl<TraceAttempt> &attempts,
                              StringRef reason, const TraceAnchor &anchor) {
   attempts.push_back(failedAttempt(kAddPattern, reason, anchor));
   attempts.push_back(failedAttempt(kGemmPattern, reason, anchor));
+  attempts.push_back(failedAttempt(kFlashAttentionPattern, reason, anchor));
   attempts.push_back(failedAttempt(kSoftmaxPattern, reason, anchor));
   attempts.push_back(failedAttempt(kSqrtPattern, reason, anchor));
   attempts.push_back(failedAttempt(kReduceSumAllPattern, reason, anchor));
@@ -211,6 +217,10 @@ TraceAnchor gemmFailureAnchor(triton::FuncOp func) {
                                  return 2;
                                return -1;
                              });
+}
+
+TraceAnchor flashAttentionFailureAnchor(triton::FuncOp func) {
+  return functionAnchor(func);
 }
 
 TraceAnchor softmaxFailureAnchor(triton::FuncOp func) {
@@ -722,7 +732,139 @@ FailureOr<ReductionKind> classifyScalarReduction(triton::ReduceOp reduce) {
   return failure();
 }
 
+// Return true when `value` is transitively computed from `target`.  The FA
+// recognizer uses this only for dataflow proof; it never selects a profile from
+// a name or a fixed shape.
+static bool valueDependsOn(Value value, Value target,
+                           llvm::DenseSet<Value> &seen) {
+  if (value == target)
+    return true;
+  if (!seen.insert(value).second)
+    return false;
+  Operation *def = value.getDefiningOp();
+  if (!def)
+    return false;
+  for (Value operand : def->getOperands())
+    if (valueDependsOn(operand, target, seen))
+      return true;
+  return false;
+}
+
+static bool valueDependsOn(Value value, Value target) {
+  llvm::DenseSet<Value> seen;
+  return valueDependsOn(value, target, seen);
+}
+
+static FailureOr<ReductionKind>
+classifyFlashAttentionRowReduction(triton::ReduceOp reduce) {
+  if (reduce.getAxis() != 1 || reduce->getNumOperands() != 1 ||
+      reduce->getNumResults() != 1)
+    return failure();
+  Value result = reduce->getResult(0);
+  auto resultType = dyn_cast<RankedTensorType>(result.getType());
+  if (!resultType || resultType.getRank() != 1 ||
+      resultType.getElementType() != Float32Type::get(reduce.getContext()))
+    return failure();
+  Region &combine = reduce.getCombineOp();
+  if (!combine.hasOneBlock())
+    return failure();
+  Block &block = combine.front();
+  if (block.getNumArguments() != 2)
+    return failure();
+  for (BlockArgument arg : block.getArguments())
+    if (arg.getType() != Float32Type::get(reduce.getContext()))
+      return failure();
+  auto ret = dyn_cast<triton::ReduceReturnOp>(block.getTerminator());
+  if (!ret || ret->getNumOperands() != 1)
+    return failure();
+  Operation *producer = ret->getOperand(0).getDefiningOp();
+  if (!producer || producer->getBlock() != &block)
+    return failure();
+  if (auto max = dyn_cast<arith::MaxNumFOp>(producer)) {
+    if (isReduceBlockArgPair(max.getLhs(), max.getRhs(), block))
+      return ReductionKind::Max;
+  } else if (auto max = dyn_cast<arith::MaximumFOp>(producer)) {
+    if (isReduceBlockArgPair(max.getLhs(), max.getRhs(), block))
+      return ReductionKind::Max;
+  } else if (auto add = dyn_cast<arith::AddFOp>(producer)) {
+    if (isReduceBlockArgPair(add.getLhs(), add.getRhs(), block))
+      return ReductionKind::Sum;
+  }
+  return failure();
+}
+
+static std::optional<ReductionKind>
+classifyFlashAttentionReductionOperation(Operation *op) {
+  if (auto reduce = dyn_cast<triton::ReduceOp>(op)) {
+    FailureOr<ReductionKind> kind = classifyFlashAttentionRowReduction(reduce);
+    if (succeeded(kind))
+      return *kind;
+    return std::nullopt;
+  }
+  auto call = dyn_cast<triton::CallOp>(op);
+  if (!call || call->getNumOperands() != 1 || call->getNumResults() != 1)
+    return std::nullopt;
+  auto resultType = dyn_cast<RankedTensorType>(call->getResult(0).getType());
+  auto inputType = dyn_cast<RankedTensorType>(call->getOperand(0).getType());
+  if (!resultType || !inputType || resultType.getRank() != 1 ||
+      inputType.getRank() != 2 ||
+      resultType.getElementType() != Float32Type::get(call.getContext()) ||
+      inputType.getElementType() != Float32Type::get(call.getContext()) ||
+      resultType.getShape()[0] != inputType.getShape()[0])
+    return std::nullopt;
+  StringRef callee = call.getCallee();
+  if (callee.contains(".max__"))
+    return ReductionKind::Max;
+  if (callee.contains(".sum__"))
+    return ReductionKind::Sum;
+  return std::nullopt;
+}
+
+static bool isNestedInFlashLoop(Operation *op, triton::FuncOp func) {
+  for (Operation *parent = op->getParentOp(); parent && parent != func;
+       parent = parent->getParentOp())
+    if (isa<scf::ForOp>(parent))
+      return true;
+  return false;
+}
+
+static void collectFlashPointerArgs(Value value, Block &entry,
+                                    SmallVectorImpl<int64_t> &args,
+                                    llvm::DenseSet<Value> &seen) {
+  if (!seen.insert(value).second)
+    return;
+  if (auto arg = dyn_cast<BlockArgument>(value)) {
+    if (arg.getOwner() == &entry && isF16Ptr(arg.getType())) {
+      int64_t index = static_cast<int64_t>(arg.getArgNumber());
+      bool present = false;
+      for (int64_t existing : args)
+        present |= existing == index;
+      if (!present)
+        args.push_back(index);
+    }
+    return;
+  }
+  Operation *def = value.getDefiningOp();
+  if (!def)
+    return;
+  for (Value operand : def->getOperands())
+    collectFlashPointerArgs(operand, entry, args, seen);
+}
+
+static std::optional<int64_t> traceFlashPointerArg(Value value, Block &entry) {
+  SmallVector<int64_t, 4> args;
+  llvm::DenseSet<Value> seen;
+  collectFlashPointerArgs(value, entry, args, seen);
+  if (args.size() != 1)
+    return std::nullopt;
+  return args.front();
+}
+
 std::optional<int64_t> getSplatI32Constant(Value value) {
+  // Triton emits i32 loop bounds through an identity arith.bitcast.  Follow
+  // that cast while keeping the accepted form strictly scalar/splat-i32.
+  if (auto bitcast = value.getDefiningOp<arith::BitcastOp>())
+    return getSplatI32Constant(bitcast.getIn());
   auto constant = value.getDefiningOp<arith::ConstantOp>();
   if (!constant)
     return std::nullopt;
@@ -735,6 +877,32 @@ std::optional<int64_t> getSplatI32Constant(Value value) {
   if (!dense || !dense.isSplat())
     return std::nullopt;
   return dense.getSplatValue<APInt>().getSExtValue();
+}
+
+// Return the normalized PV division when the producer has one explicit,
+// side-effect-free addf of a zero tensor around it.  Triton may materialize a
+// harmless zero correction before the final truncation; accept only that
+// exact form so arbitrary arithmetic around the result remains rejected.
+static arith::DivFOp traceFlashNormalizedDivision(Value value) {
+  if (auto div = value.getDefiningOp<arith::DivFOp>())
+    return div;
+
+  auto add = value.getDefiningOp<arith::AddFOp>();
+  if (!add || add.getNumOperands() != 2 ||
+      add.getLhs().getType() != add.getResult().getType() ||
+      add.getRhs().getType() != add.getResult().getType())
+    return arith::DivFOp();
+
+  auto isZeroLike = [&](Value candidate, Value reference) {
+    auto type = dyn_cast<RankedTensorType>(reference.getType());
+    return type && isZeroF32Tensor(candidate, type.getShape());
+  };
+  bool lhsZero = isZeroLike(add.getLhs(), add.getRhs());
+  bool rhsZero = isZeroLike(add.getRhs(), add.getLhs());
+  if (lhsZero == rhsZero)
+    return arith::DivFOp();
+  Value normalized = lhsZero ? add.getRhs() : add.getLhs();
+  return normalized.getDefiningOp<arith::DivFOp>();
 }
 
 std::optional<int64_t> getMaskLogicalN(Value mask, Value range,
@@ -1059,6 +1227,20 @@ recognizeElementwise1DExecutableRequest(triton::FuncOp func) {
 }
 
 FailureOr<GemmOperands> recognizeGemm(triton::FuncOp func) {
+  if (func->getParentOfType<ModuleOp>()->hasAttr("rpu.pl_m") ||
+      (func.getNumArguments() && func.getArgAttr(0, "tt.rpu.pl_profile"))) {
+    auto pl = pl_detail::recognize(func);
+    if (!pl)
+      return failure();
+    return GemmOperands{functionAnchor(func),
+                        pl->m,
+                        pl->localN(),
+                        pl->localK(),
+                        pl->fullKAccumulation ? 0 : 4,
+                        pl->fullKAccumulation ? 1 : 0,
+                        pl->fullKAccumulation ? 2 : 1,
+                        *pl};
+  }
   FunctionType functionType = func.getFunctionType();
   if (functionType.getNumInputs() != 3 || functionType.getNumResults() != 0)
     return failure();
@@ -2403,6 +2585,1032 @@ FailureOr<BroadcastAddOperands> recognizeBroadcastAdd(triton::FuncOp func) {
   operands.out = *outArg;
   operands.lhs = *lhsArg;
   operands.rhs = *rhsArg;
+  return operands;
+}
+
+// Prove logical tensor addresses before lowering them to the packed DDR ABI.
+// Coefficients: pid.x, pid.y, KV induction, row, column, constant, scalar,
+// image=floor(pid.x/blocksPerImage) for the minibatch storage mapping.
+// This intentionally accepts affine operations emitted by the shared family,
+// rather than trusting a layout/profile annotation to stand in for addressing.
+using FAAddress = std::array<int64_t, 8>;
+static std::optional<FAAddress>
+faAddress(Value value, ArrayRef<FAAddress> coordinates, Value induction,
+          unsigned depth = 0, Value scalar = {}, int64_t blocksPerImage = 0) {
+  if (depth > 64)
+    return std::nullopt;
+  FAAddress result{};
+  if (scalar && value == scalar) {
+    result[6] = 1;
+    return result;
+  }
+  if (value == induction) {
+    result[2] = 1;
+    return result;
+  }
+  if (auto c = getSplatI32Constant(value)) {
+    result[5] = *c;
+    return result;
+  }
+  Operation *op = value.getDefiningOp();
+  if (!op)
+    return std::nullopt;
+  if (auto pid = dyn_cast<triton::GetProgramIdOp>(op)) {
+    unsigned axis = static_cast<unsigned>(pid.getAxis());
+    if (axis > 1)
+      return std::nullopt;
+    result[axis] = 1;
+    return result;
+  }
+  if (auto range = dyn_cast<triton::MakeRangeOp>(op)) {
+    if (coordinates.size() != 1 || range.getStart() != 0)
+      return std::nullopt;
+    return coordinates.front();
+  }
+  if (blocksPerImage > 0 && isa<arith::DivSIOp, arith::DivUIOp>(op)) {
+    auto pid = op->getOperand(0).getDefiningOp<triton::GetProgramIdOp>();
+    auto divisor = getSplatI32Constant(op->getOperand(1));
+    if (!pid || static_cast<unsigned>(pid.getAxis()) != 0 || !divisor ||
+        *divisor != blocksPerImage)
+      return std::nullopt;
+    result[7] = 1;
+    return result;
+  }
+  if (isa<triton::SplatOp>(op))
+    return faAddress(op->getOperand(0), {}, induction, depth + 1, scalar,
+                     blocksPerImage);
+  if (auto expand = dyn_cast<triton::ExpandDimsOp>(op)) {
+    SmallVector<FAAddress> inner(coordinates.begin(), coordinates.end());
+    if (expand.getAxis() >= inner.size())
+      return std::nullopt;
+    inner.erase(inner.begin() + expand.getAxis());
+    return faAddress(expand.getSrc(), inner, induction, depth + 1, scalar,
+                     blocksPerImage);
+  }
+  if (isa<triton::BroadcastOp>(op)) {
+    auto srcType = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+    if (!srcType || srcType.getRank() != coordinates.size())
+      return std::nullopt;
+    SmallVector<FAAddress> inner(coordinates.begin(), coordinates.end());
+    for (unsigned i = 0; i < inner.size(); ++i)
+      if (srcType.getDimSize(i) == 1)
+        inner[i] = FAAddress{};
+    return faAddress(op->getOperand(0), inner, induction, depth + 1, scalar,
+                     blocksPerImage);
+  }
+  if (!isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(op))
+    return std::nullopt;
+  auto a = faAddress(op->getOperand(0), coordinates, induction, depth + 1,
+                     scalar, blocksPerImage);
+  auto b = faAddress(op->getOperand(1), coordinates, induction, depth + 1,
+                     scalar, blocksPerImage);
+  if (!a || !b)
+    return std::nullopt;
+  if (isa<arith::AddIOp, arith::SubIOp>(op)) {
+    for (unsigned i = 0; i < result.size(); ++i)
+      if (isa<arith::SubIOp>(op)
+              ? __builtin_sub_overflow((*a)[i], (*b)[i], &result[i])
+              : __builtin_add_overflow((*a)[i], (*b)[i], &result[i]))
+        return std::nullopt;
+  } else {
+    auto constant = [](const FAAddress &v) {
+      return v[6] == 0 && v[7] == 0 &&
+             llvm::all_of(ArrayRef<int64_t>(v.data(), 5),
+                          [](int64_t x) { return x == 0; });
+    };
+    if (!constant(*a) && !constant(*b))
+      return std::nullopt;
+    if (!constant(*b))
+      std::swap(a, b);
+    for (unsigned i = 0; i < result.size(); ++i)
+      if (__builtin_mul_overflow((*a)[i], (*b)[5], &result[i]))
+        return std::nullopt;
+  }
+  return result;
+}
+
+static bool faPointerHasAddress(Value pointer, Block &entry, int64_t arg,
+                                Value induction, const FAAddress &expected,
+                                int64_t blocksPerImage = 0) {
+  SmallVector<FAAddress> coordinates(2);
+  coordinates[0][3] = 1;
+  coordinates[1][4] = 1;
+  while (auto broadcast = pointer.getDefiningOp<triton::BroadcastOp>()) {
+    auto type = dyn_cast<RankedTensorType>(broadcast.getSrc().getType());
+    if (!type || type.getRank() != 2)
+      return false;
+    for (unsigned i = 0; i < 2; ++i)
+      if (type.getDimSize(i) == 1)
+        coordinates[i] = FAAddress{};
+    pointer = broadcast.getSrc();
+  }
+  auto add = pointer.getDefiningOp<triton::AddPtrOp>();
+  if (!add)
+    return false;
+  auto splat = add.getPtr().getDefiningOp<triton::SplatOp>();
+  if (!splat || splat.getSrc() != entry.getArgument(arg))
+    return false;
+  auto address =
+      faAddress(add.getOffset(), coordinates, induction, 0, {}, blocksPerImage);
+  return address && *address == expected;
+}
+
+// Check the actual relative-image and physical-lane masks, not just pointer
+// arithmetic. Absolute packed KV rows are not bounded by per-image context.
+using FABound = std::pair<FAAddress, int64_t>;
+static bool faBoundsMask(Value value, ArrayRef<FAAddress> coordinates,
+                         Value induction, ArrayRef<FABound> bounds,
+                         unsigned &seen, unsigned depth = 0) {
+  if (!value || depth > 32)
+    return false;
+  auto *op = value.getDefiningOp();
+  if (!op)
+    return false;
+  if (auto both = dyn_cast<arith::AndIOp>(op))
+    return faBoundsMask(both.getLhs(), coordinates, induction, bounds, seen,
+                        depth + 1) &&
+           faBoundsMask(both.getRhs(), coordinates, induction, bounds, seen,
+                        depth + 1);
+  if (auto expand = dyn_cast<triton::ExpandDimsOp>(op)) {
+    SmallVector<FAAddress> inner(coordinates.begin(), coordinates.end());
+    if (expand.getAxis() >= inner.size())
+      return false;
+    inner.erase(inner.begin() + expand.getAxis());
+    return faBoundsMask(expand.getSrc(), inner, induction, bounds, seen,
+                        depth + 1);
+  }
+  if (auto broadcast = dyn_cast<triton::BroadcastOp>(op)) {
+    auto type = dyn_cast<RankedTensorType>(broadcast.getSrc().getType());
+    if (!type || type.getRank() != coordinates.size())
+      return false;
+    SmallVector<FAAddress> inner(coordinates.begin(), coordinates.end());
+    for (unsigned i = 0; i < inner.size(); ++i)
+      if (type.getDimSize(i) == 1)
+        inner[i] = FAAddress{};
+    return faBoundsMask(broadcast.getSrc(), inner, induction, bounds, seen,
+                        depth + 1);
+  }
+  auto cmp = dyn_cast<arith::CmpIOp>(op);
+  if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt)
+    return false;
+  auto lhs = faAddress(cmp.getLhs(), coordinates, induction);
+  auto rhs = getSplatI32Constant(cmp.getRhs());
+  if (!lhs || !rhs)
+    return false;
+  for (unsigned i = 0; i < bounds.size(); ++i)
+    if (*lhs == bounds[i].first && *rhs == bounds[i].second) {
+      seen |= 1u << i;
+      return true;
+    }
+  return false;
+}
+
+// Strip only row-preserving broadcast/expand operations. Arithmetic is never
+// treated as a transparent dependency in the online attention proof.
+static Value faRowSource(Value value) {
+  while (value) {
+    if (auto b = value.getDefiningOp<triton::BroadcastOp>()) {
+      auto src = dyn_cast<RankedTensorType>(b.getSrc().getType());
+      auto dst = dyn_cast<RankedTensorType>(value.getType());
+      if (!src || !dst || src.getRank() != 2 || dst.getRank() != 2 ||
+          src.getShape()[0] != dst.getShape()[0] || src.getShape()[1] != 1)
+        return value;
+      value = b.getSrc();
+    } else if (auto e = value.getDefiningOp<triton::ExpandDimsOp>()) {
+      if (e.getAxis() != 1)
+        return value;
+      value = e.getSrc();
+    } else
+      break;
+  }
+  return value;
+}
+
+static bool faFloatConstant(Value value, bool negativeInfinity) {
+  value = faRowSource(value);
+  auto c = value.getDefiningOp<arith::ConstantOp>();
+  auto dense =
+      c ? dyn_cast<DenseFPElementsAttr>(c.getValue()) : DenseFPElementsAttr{};
+  if (!dense || !dense.isSplat() || !dense.getElementType().isF32())
+    return false;
+  auto f = dense.getSplatValue<APFloat>();
+  return negativeInfinity ? f.isInfinity() && f.isNegative() : f.isZero();
+}
+
+bool hasFlashAttentionOnlineRecurrence(Operation *loopOp, Operation *pvOp,
+                                       Operation *maxReduce,
+                                       Operation *sumReduce,
+                                       Operation *probabilityExp,
+                                       Operation *alphaExp, Operation *division,
+                                       bool allowZeroMassPrefix) {
+  auto loop = dyn_cast_or_null<scf::ForOp>(loopOp);
+  auto pv = dyn_cast_or_null<triton::DotOp>(pvOp);
+  auto div = dyn_cast_or_null<arith::DivFOp>(division);
+  if (!pv || !div || !maxReduce || !sumReduce || !probabilityExp || !alphaExp)
+    return false;
+  auto alphaSub = alphaExp->getOperand(0).getDefiningOp<arith::SubFOp>();
+  auto probSub = probabilityExp->getOperand(0).getDefiningOp<arith::SubFOp>();
+  auto probCast = pv.getA().getDefiningOp<arith::TruncFOp>();
+  if (!alphaSub || !probSub || !probCast ||
+      probCast.getIn() != probabilityExp->getResult(0) ||
+      sumReduce->getOperand(0) != probabilityExp->getResult(0) ||
+      probSub.getLhs() != maxReduce->getOperand(0) ||
+      faRowSource(probSub.getRhs()) != alphaSub.getRhs())
+    return false;
+  Value oldMax = alphaSub.getLhs();
+  Value newMax = alphaSub.getRhs();
+  if (auto safe = newMax.getDefiningOp<arith::SelectOp>()) {
+    auto cmp = safe.getCondition().getDefiningOp<arith::CmpFOp>();
+    if (!allowZeroMassPrefix || !cmp ||
+        cmp.getPredicate() != arith::CmpFPredicate::OEQ ||
+        !faFloatConstant(safe.getTrueValue(), false))
+      return false;
+    newMax = safe.getFalseValue();
+    if (!((cmp.getLhs() == newMax && faFloatConstant(cmp.getRhs(), true)) ||
+          (cmp.getRhs() == newMax && faFloatConstant(cmp.getLhs(), true))))
+      return false;
+  }
+  Operation *maximum = newMax.getDefiningOp();
+  if (!maximum || maximum->getName().getStringRef() != "arith.maxnumf" ||
+      maximum->getNumOperands() != 2 ||
+      !((maximum->getOperand(0) == oldMax &&
+         maximum->getOperand(1) == maxReduce->getResult(0)) ||
+        (maximum->getOperand(1) == oldMax &&
+         maximum->getOperand(0) == maxReduce->getResult(0))))
+    return false;
+  Value nextSum = faRowSource(div.getRhs());
+  Value oldSum, oldAcc;
+  if (loop) {
+    if (loop.getInitArgs().size() != 3 || loop.getNumResults() != 3 ||
+        !faFloatConstant(loop.getInitArgs()[0], true) ||
+        !faFloatConstant(loop.getInitArgs()[1], false) ||
+        !faFloatConstant(loop.getInitArgs()[2], false) ||
+        oldMax != loop.getRegionIterArgs()[0] ||
+        div.getLhs() != loop.getResult(2) || nextSum != loop.getResult(1))
+      return false;
+    auto yield = dyn_cast<scf::YieldOp>(loop.getBody()->getTerminator());
+    if (!yield || yield.getNumOperands() != 3 ||
+        yield.getOperand(0) != newMax || yield.getOperand(2) != pv.getD())
+      return false;
+    oldSum = loop.getRegionIterArgs()[1];
+    oldAcc = loop.getRegionIterArgs()[2];
+    nextSum = yield.getOperand(1);
+  } else if (!faFloatConstant(oldMax, true) || div.getLhs() != pv.getD())
+    return false;
+  auto matchesCarry = [&](Value value, Value old) {
+    auto mul = faRowSource(value).getDefiningOp<arith::MulFOp>();
+    if (!mul)
+      return false;
+    for (unsigned side = 0; side < 2; ++side) {
+      Value state = faRowSource(mul->getOperand(side));
+      Value factor = faRowSource(mul->getOperand(1 - side));
+      if (factor == alphaExp->getResult(0) &&
+          (old ? state == old : faFloatConstant(state, false)))
+        return true;
+    }
+    return false;
+  };
+  auto sum = nextSum.getDefiningOp<arith::AddFOp>();
+  if (!sum ||
+      !((sum.getLhs() == sumReduce->getResult(0) &&
+         matchesCarry(sum.getRhs(), oldSum)) ||
+        (sum.getRhs() == sumReduce->getResult(0) &&
+         matchesCarry(sum.getLhs(), oldSum))) ||
+      !matchesCarry(pv.getC(), oldAcc))
+    return false;
+  return true;
+}
+
+static bool faMiniMask(Value value, ArrayRef<FAAddress> coordinates,
+                       Value induction, int64_t qBlock, int64_t rowLimit,
+                       int64_t kBlock, int64_t storage, bool query,
+                       unsigned &seen) {
+  FAAddress column{};
+  column[4] = 1;
+  FAAddress row{};
+  row[3] = 1;
+  FAAddress limitRow = row;
+  limitRow[query ? 0 : 2] = query ? qBlock : (induction ? 1 : 0);
+  SmallVector<FABound> bounds{{column, storage}, {limitRow, rowLimit}};
+  if (!query)
+    bounds.push_back({row, kBlock});
+  const bool valid = faBoundsMask(value, coordinates, induction, bounds, seen);
+  seen &= 3;
+  return valid;
+}
+
+FailureOr<FlashAttentionOperands> recognizeFlashAttention(triton::FuncOp func) {
+  FunctionType functionType = func.getFunctionType();
+  if (functionType.getNumInputs() < 4 || functionType.getNumResults() != 0 ||
+      func.getBody().empty() || !func.getBody().hasOneBlock())
+    return failure();
+  Block &entry = func.getBody().front();
+
+  auto intAttr = [&](unsigned arg, StringRef name) -> std::optional<int64_t> {
+    if (auto attr = func.getArgAttrOfType<IntegerAttr>(arg, name))
+      return attr.getInt();
+    return std::nullopt;
+  };
+  auto stringAttr = [&](unsigned arg,
+                        StringRef name) -> std::optional<std::string> {
+    if (auto attr = func.getArgAttrOfType<StringAttr>(arg, name))
+      return attr.getValue().str();
+    // The current Triton/RPU producer exposes ABI-stable enum attributes as
+    // integers.  Decode only the documented finite enum values; arbitrary
+    // integers never become semantic strings.
+    auto attr = func.getArgAttrOfType<IntegerAttr>(arg, name);
+    if (!attr)
+      return std::nullopt;
+    int64_t value = attr.getInt();
+    if (name == "tt.rpu.fa_profile") {
+      if (value == 101)
+        return "fa_univ_dp";
+      if (value == 102)
+        return "fa_univ_vctxlen";
+      if (value == 103)
+        return "fa_univ_vctxlen_minibatch";
+      return value > 0 ? (Twine("profile") + Twine(value)).str()
+                       : std::optional<std::string>();
+    }
+    if (name == "tt.rpu.fa_mask") {
+      if (value == 0)
+        return "none";
+      if (value == 1)
+        return "causal";
+      if (value == 2)
+        return "padding";
+      if (value >= 3 && value <= 6)
+        return (Twine("additive_") + Twine(value - 2) + "d").str();
+      return std::nullopt;
+    }
+    if (name == "tt.rpu.fa_memory_domain") {
+      if (value == 0)
+        return "public_ddr";
+      if (value == 1)
+        return "spm";
+      if (value == 2)
+        return "mixed";
+      return std::nullopt;
+    }
+    if (name == "tt.rpu.fa_abi_variant") {
+      if (value == 0)
+        return "dsl";
+      if (value == 1)
+        return "board";
+      return std::nullopt;
+    }
+    if (name == "tt.rpu.fa_layout") {
+      if (value == 0)
+        return "row_major";
+      if (value == 1)
+        return "col_major";
+      if (value == 2)
+        return "packed";
+      return std::nullopt;
+    }
+    if (name == "tt.rpu.fa_sync") {
+      if (value == 0)
+        return "tile_fence";
+      if (value == 1)
+        return "fence";
+      return std::nullopt;
+    }
+    if (name == "tt.rpu.fa_accumulate_rounding") {
+      if (value == 0)
+        return "fp32_rne";
+      if (value == 1)
+        return "fp32_rtz";
+      return std::nullopt;
+    }
+    if (name == "tt.rpu.fa_qk_accum" || name == "tt.rpu.fa_softmax_accum" ||
+        name == "tt.rpu.fa_pv_accum") {
+      if (value == 0)
+        return "f32";
+      if (value == 1)
+        return "f16";
+      return std::nullopt;
+    }
+    if (name == "tt.rpu.fa_mma_internal") {
+      if (value == 0)
+        return "f32";
+      return std::nullopt;
+    }
+    if (name == "tt.rpu.fa_tile_carry") {
+      if (value == 0)
+        return "f16";
+      return std::nullopt;
+    }
+    if (name == "tt.rpu.fa_abi") {
+      if (value == 0)
+        return "O,Q,K,V";
+      if (value == 1)
+        return "O,Q,K,V,Mask,s_qry_acc,K_spm,V_spm";
+      return std::nullopt;
+    }
+    if (name == "tt.rpu.fa_emission_feature") {
+      if (value == 0)
+        return "flash_attention";
+      return std::nullopt;
+    }
+    return std::nullopt;
+  };
+  auto requirePositive = [&](StringRef name, int64_t &out) -> bool {
+    auto value = intAttr(0, name);
+    if (!value || *value <= 0)
+      return false;
+    out = *value;
+    return true;
+  };
+  auto requireString = [&](StringRef name, std::string &out) -> bool {
+    auto value = stringAttr(0, name);
+    if (!value || value->empty())
+      return false;
+    out = *value;
+    return true;
+  };
+
+  std::string profile, mask, memoryDomain, abi, abiVariant, sync, rounding;
+  std::string qkAccum, softmaxAccum, pvAccum, mmaInternal, tileCarry,
+      emissionFeature;
+  if (!requireString("tt.rpu.fa_profile", profile) ||
+      !requireString("tt.rpu.fa_mask", mask) ||
+      !requireString("tt.rpu.fa_memory_domain", memoryDomain) ||
+      !requireString("tt.rpu.fa_abi", abi) ||
+      !requireString("tt.rpu.fa_abi_variant", abiVariant) ||
+      !requireString("tt.rpu.fa_sync", sync) ||
+      !requireString("tt.rpu.fa_accumulate_rounding", rounding) ||
+      !requireString("tt.rpu.fa_qk_accum", qkAccum) ||
+      !requireString("tt.rpu.fa_softmax_accum", softmaxAccum) ||
+      !requireString("tt.rpu.fa_pv_accum", pvAccum) ||
+      !requireString("tt.rpu.fa_mma_internal", mmaInternal) ||
+      !requireString("tt.rpu.fa_tile_carry", tileCarry) ||
+      !requireString("tt.rpu.fa_emission_feature", emissionFeature))
+    return failure();
+
+  int64_t batch = 0, seqQ = 0, seqK = 0, qHeads = 0, kvHeads = 0;
+  int64_t cores = 0, qBlock = 0, kBlock = 0, gridQ = 0, gridKV = 0;
+  int64_t warps = 0;
+  if (!requirePositive("tt.rpu.fa_batch", batch) ||
+      !requirePositive("tt.rpu.fa_seq_q", seqQ) ||
+      !requirePositive("tt.rpu.fa_seq_k", seqK) ||
+      !requirePositive("tt.rpu.fa_q_heads", qHeads) ||
+      !requirePositive("tt.rpu.fa_kv_heads", kvHeads) ||
+      !requirePositive("tt.rpu.fa_cores", cores) ||
+      !requirePositive("tt.rpu.fa_block_q", qBlock) ||
+      !requirePositive("tt.rpu.fa_block_kv", kBlock) ||
+      !requirePositive("tt.rpu.fa_grid_x", gridQ) ||
+      !requirePositive("tt.rpu.fa_grid_y", gridKV) ||
+      !requirePositive("tt.rpu.fa_warps_per_core", warps))
+    return failure();
+
+  auto noScale = intAttr(0, "tt.rpu.fa_no_scale");
+  auto kvPrepackedK = intAttr(0, "tt.rpu.fa_kv_prepacked");
+  auto headDimAttr = intAttr(0, "tt.rpu.fa_head_dim");
+  if (!noScale || (*noScale != 0 && *noScale != 1))
+    return failure();
+  if (!headDimAttr || *headDimAttr <= 0)
+    return failure();
+  auto logicalHeadDimAttr = intAttr(0, "tt.rpu.fa_logical_head_dim");
+  auto physicalHeadDimAttr = intAttr(0, "tt.rpu.fa_physical_head_dim");
+  auto contextLenAttr = intAttr(0, "tt.rpu.fa_context_len");
+  auto perImageCtxAttr = intAttr(0, "tt.rpu.fa_per_image_ctx");
+  auto imageBatchAttr = intAttr(0, "tt.rpu.fa_image_batch_count");
+  auto physicalSeqQAttr = intAttr(0, "tt.rpu.fa_physical_seq_q");
+  auto maskPhysicalKAttr = intAttr(0, "tt.rpu.fa_mask_physical_k");
+  if (profile.rfind("fa_univ_", 0) == 0) {
+    if (!physicalHeadDimAttr || *physicalHeadDimAttr <= 0)
+      return failure();
+    if (!logicalHeadDimAttr || !contextLenAttr || !imageBatchAttr ||
+        *logicalHeadDimAttr <= 0 || *contextLenAttr <= 0 ||
+        *imageBatchAttr <= 0)
+      return failure();
+    if (profile == "fa_univ_vctxlen_minibatch" &&
+        (!perImageCtxAttr || *perImageCtxAttr <= 0 || !physicalSeqQAttr ||
+         *physicalSeqQAttr <= 0))
+      return failure();
+  }
+  auto abiParameterCount = intAttr(0, "tt.rpu.fa_abi_parameter_count");
+  auto dslParameterCount = intAttr(0, "tt.rpu.fa_dsl_parameter_count");
+  auto boardParameterCount = intAttr(0, "tt.rpu.fa_board_parameter_count");
+  if (!abiParameterCount || *abiParameterCount != functionType.getNumInputs() ||
+      !dslParameterCount || *dslParameterCount <= 0 || !boardParameterCount ||
+      *boardParameterCount <= 0)
+    return failure();
+
+  SmallVector<triton::DotOp, 4> dots;
+  SmallVector<Operation *, 4> reductions;
+  SmallVector<Operation *, 4> exps;
+  SmallVector<scf::ForOp, 2> loops;
+  SmallVector<triton::StoreOp, 2> stores;
+  func.walk([&](Operation *op) {
+    if (auto dot = dyn_cast<triton::DotOp>(op))
+      dots.push_back(dot);
+    else if (isa<triton::ReduceOp>(op))
+      reductions.push_back(op);
+    else if (auto call = dyn_cast<triton::CallOp>(op)) {
+      StringRef callee = call.getCallee();
+      if (callee.contains(".max__") || callee.contains(".sum__"))
+        reductions.push_back(op);
+    } else if (isa<math::ExpOp>(op) ||
+               op->getName().getStringRef() == "math.exp")
+      exps.push_back(op);
+    else if (auto loop = dyn_cast<scf::ForOp>(op))
+      loops.push_back(loop);
+    else if (auto store = dyn_cast<triton::StoreOp>(op))
+      stores.push_back(store);
+  });
+  // A single KV tile is semantically online but the canonicalizer is allowed
+  // to remove its one-trip scf.for.  Keep the same dataflow checks below and
+  // only permit this loopless form when the contract has exactly one tile.
+  auto qkLoopAttr = intAttr(0, "tt.rpu.fa_qk_loop");
+  auto pvLoopAttr = intAttr(0, "tt.rpu.fa_pv_loop");
+  // One KV tile can be canonicalized out for any launch shape. The dot,
+  // softmax, pointer and final normalization checks below still prove the
+  // body; neither a profile name nor the metadata alone establishes a match.
+  const bool singleTile = loops.empty() && seqK <= kBlock && qkLoopAttr &&
+                          *qkLoopAttr == 1 && pvLoopAttr && *pvLoopAttr == 1;
+  if (dots.size() != 2 || reductions.size() != 2 || exps.size() != 2 ||
+      stores.size() != 1 || (!singleTile && loops.size() != 1))
+    return failure();
+  if (loops.empty() && !singleTile)
+    return failure();
+
+  int qkIndex = -1;
+  for (unsigned index = 0; index < dots.size(); ++index) {
+    auto lhsArg = traceFlashPointerArg(dots[index].getA(), entry);
+    auto rhsArg = traceFlashPointerArg(dots[index].getB(), entry);
+    if (lhsArg && rhsArg && *lhsArg != *rhsArg) {
+      if (qkIndex != -1)
+        return failure();
+      qkIndex = static_cast<int>(index);
+    }
+  }
+  if (qkIndex < 0)
+    return failure();
+  int pvIndex = qkIndex == 0 ? 1 : 0;
+  auto qArg = traceFlashPointerArg(dots[qkIndex].getA(), entry);
+  auto kArg = traceFlashPointerArg(dots[qkIndex].getB(), entry);
+  auto vArg = traceFlashPointerArg(dots[pvIndex].getB(), entry);
+  if (!qArg || !kArg || !vArg || *qArg == *kArg || *qArg == *vArg ||
+      *kArg == *vArg)
+    return failure();
+
+  auto qkShape = getF16DotShape(dots[qkIndex]);
+  auto pvShape = getF16DotShape(dots[pvIndex]);
+  if (!qkShape || !pvShape || qkShape->m != pvShape->m ||
+      qkShape->n != pvShape->k || qkShape->k != pvShape->n ||
+      qkShape->m != qBlock || qkShape->n != kBlock ||
+      (!singleTile && (!isNestedInFlashLoop(dots[qkIndex], func) ||
+                       !isNestedInFlashLoop(dots[pvIndex], func))))
+    return failure();
+
+  Operation *maxReduce = nullptr;
+  Operation *sumReduce = nullptr;
+  for (Operation *reduce : reductions) {
+    auto kind = classifyFlashAttentionReductionOperation(reduce);
+    if (!kind)
+      return failure();
+    if (*kind == ReductionKind::Max) {
+      if (maxReduce)
+        return failure();
+      maxReduce = reduce;
+    } else {
+      if (sumReduce)
+        return failure();
+      sumReduce = reduce;
+    }
+  }
+  if (!maxReduce || !sumReduce ||
+      !valueDependsOn(maxReduce->getOperand(0), dots[qkIndex].getD()))
+    return failure();
+  triton::LoadOp additiveMaskLoad;
+  const bool additiveMask = mask.rfind("additive_", 0) == 0;
+  if (profile.rfind("fa_univ_", 0) == 0) {
+    // Follow the selected score through masks, then prove the actual QK
+    // scale. Shape metadata cannot authorize a different arithmetic graph.
+    Value score = maxReduce->getOperand(0);
+    while (auto selected = score.getDefiningOp<arith::SelectOp>())
+      score = selected.getTrueValue();
+    const bool unitScale =
+        *noScale || (logicalHeadDimAttr && *logicalHeadDimAttr == 1);
+    bool fusedMask = false;
+    if (additiveMask) {
+      auto maskLoad = [&](Value term) -> triton::LoadOp {
+        if (auto ext = term.getDefiningOp<arith::ExtFOp>())
+          term = ext.getIn();
+        auto load = term.getDefiningOp<triton::LoadOp>();
+        auto arg =
+            load ? traceFlashPointerArg(load.getPtr(), entry) : std::nullopt;
+        return load && arg && *arg == 4 ? load : triton::LoadOp{};
+      };
+      if (auto sum = score.getDefiningOp<arith::AddFOp>()) {
+        for (unsigned side = 0; side < 2; ++side)
+          if (auto load = maskLoad(sum->getOperand(side))) {
+            if (additiveMaskLoad)
+              return failure();
+            additiveMaskLoad = load;
+            score = sum->getOperand(1 - side);
+          }
+      } else if (unitScale && score == dots[qkIndex].getD()) {
+        // Triton's dot/add fusion uses the bias as the FP32 MMA seed.
+        additiveMaskLoad = maskLoad(dots[qkIndex].getC());
+        fusedMask = true;
+      }
+      if (!additiveMaskLoad)
+        return failure();
+    }
+    if (!fusedMask && !isZeroF32Tensor(dots[qkIndex].getC(), {qBlock, kBlock}))
+      return failure();
+    if (unitScale) {
+      if (score != dots[qkIndex].getD())
+        return failure();
+    } else {
+      auto scaled = score.getDefiningOp<arith::MulFOp>();
+      if (!scaled || !logicalHeadDimAttr || *logicalHeadDimAttr <= 0)
+        return failure();
+      Value constant;
+      if (scaled.getLhs() == dots[qkIndex].getD())
+        constant = scaled.getRhs();
+      else if (scaled.getRhs() == dots[qkIndex].getD())
+        constant = scaled.getLhs();
+      else
+        return failure();
+      auto c = constant.getDefiningOp<arith::ConstantOp>();
+      auto dense = c ? dyn_cast<DenseFPElementsAttr>(c.getValue())
+                     : DenseFPElementsAttr{};
+      const float expected = static_cast<float>(
+          1.0 / std::sqrt(static_cast<double>(*logicalHeadDimAttr)));
+      if (!dense || !dense.isSplat() ||
+          dense.getSplatValue<APFloat>().convertToFloat() != expected)
+        return failure();
+    }
+  }
+
+  Operation *probabilityExp = nullptr;
+  Operation *alphaExp = nullptr;
+  for (Operation *exp : exps) {
+    if (exp->getNumResults() != 1)
+      return failure();
+    auto type = dyn_cast<RankedTensorType>(exp->getResult(0).getType());
+    if (!type)
+      return failure();
+    if (type.getRank() == 2 &&
+        valueDependsOn(exp->getResult(0), dots[qkIndex].getD()))
+      probabilityExp = exp;
+    if (type.getRank() == 1 &&
+        valueDependsOn(exp->getResult(0), maxReduce->getResult(0)))
+      alphaExp = exp;
+  }
+  if (!probabilityExp || !alphaExp ||
+      !valueDependsOn(sumReduce->getOperand(0), probabilityExp->getResult(0)) ||
+      !valueDependsOn(dots[pvIndex].getA(), probabilityExp->getResult(0)))
+    return failure();
+
+  // The mixed precision boundary is part of the graph, not a profile-only
+  // promise: the probability matrix is explicitly narrowed before the PV
+  // dot, matching the DSL/ASM family contract's half tile carry.
+  auto probabilityCast = dots[pvIndex].getA().getDefiningOp<arith::TruncFOp>();
+  if (!probabilityCast ||
+      !isRankedTensorOf(probabilityCast.getIn(),
+                        Float32Type::get(func.getContext()),
+                        {qBlock, kBlock}) ||
+      !isRankedTensorOf(probabilityCast.getResult(),
+                        Float16Type::get(func.getContext()), {qBlock, kBlock}))
+    return failure();
+
+  // Multi-tile attention must expose one loop carrying max, denominator and
+  // PV accumulator.  For one tile the same states are represented by the
+  // canonicalized values in the function body, so no synthetic loop result
+  // is introduced.
+  scf::ForOp loop;
+  if (!singleTile) {
+    loop = loops.front();
+    auto lower = getSplatI32Constant(loop.getLowerBound());
+    auto upper = getSplatI32Constant(loop.getUpperBound());
+    auto step = getSplatI32Constant(loop.getStep());
+    if (!lower || !upper || !step || *lower != 0 || *upper != seqK ||
+        *step != kBlock || loop.getInitArgs().size() != 3 ||
+        loop.getNumResults() != 3 || loop.getRegionIterArgs().size() != 3)
+      return failure();
+    auto yield = dyn_cast<scf::YieldOp>(loop.getBody()->getTerminator());
+    if (!yield || yield.getNumOperands() != 3)
+      return failure();
+    if (!valueDependsOn(yield.getOperand(0), maxReduce->getResult(0)) ||
+        !valueDependsOn(yield.getOperand(1), sumReduce->getResult(0)) ||
+        !valueDependsOn(yield.getOperand(2), dots[pvIndex].getD()))
+      return failure();
+  }
+
+  Value induction = loop ? loop.getInductionVar() : Value{};
+  triton::StoreOp store = stores.front();
+  auto outArg = traceFlashPointerArg(store.getPtr(), entry);
+  if (!outArg || *outArg == *qArg || *outArg == *kArg || *outArg == *vArg)
+    return failure();
+  Value stored = store.getValue();
+  auto trunc = stored.getDefiningOp<arith::TruncFOp>();
+  arith::DivFOp div = trunc ? traceFlashNormalizedDivision(trunc.getIn())
+                            : traceFlashNormalizedDivision(stored);
+  if (!div)
+    return failure();
+  if (singleTile) {
+    // Check the actual final division sources in the canonicalized body;
+    // never manufacture loop results for a one-tile contract.
+    if (!valueDependsOn(div.getLhs(), dots[pvIndex].getResult()) ||
+        !valueDependsOn(div.getRhs(), sumReduce->getResult(0)))
+      return failure();
+  } else if (!valueDependsOn(div.getLhs(), loop.getResult(2)) ||
+             !valueDependsOn(div.getRhs(), loop.getResult(1))) {
+    return failure();
+  }
+
+  if (!hasFlashAttentionOnlineRecurrence(
+          loop ? loop.getOperation() : nullptr, dots[pvIndex].getOperation(),
+          maxReduce, sumReduce, probabilityExp, alphaExp, div.getOperation(),
+          additiveMask))
+    return failure();
+
+  if (mask != "none" && !additiveMask) {
+    bool hasMask = false;
+    func.walk([&](Operation *op) {
+      auto select = dyn_cast<arith::SelectOp>(op);
+      if (select &&
+          valueDependsOn(maxReduce->getOperand(0), select.getResult()))
+        hasMask = true;
+    });
+    if (!hasMask)
+      return failure();
+  }
+
+  if ((profile == "fa_univ_dp" || profile == "fa_univ_vctxlen") &&
+      seqK % kBlock != 0) {
+    auto selected = maxReduce->getOperand(0).getDefiningOp<arith::SelectOp>();
+    Value condition = selected ? selected.getCondition() : Value{};
+    while (condition &&
+           isa_and_nonnull<triton::BroadcastOp, triton::ExpandDimsOp>(
+               condition.getDefiningOp()))
+      condition = condition.getDefiningOp()->getOperand(0);
+    auto cmp =
+        condition ? condition.getDefiningOp<arith::CmpIOp>() : arith::CmpIOp{};
+    auto rejected =
+        selected ? selected.getFalseValue().getDefiningOp<arith::ConstantOp>()
+                 : arith::ConstantOp{};
+    auto bits = rejected ? dyn_cast<DenseFPElementsAttr>(rejected.getValue())
+                         : DenseFPElementsAttr{};
+    if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt ||
+        getSplatI32Constant(cmp.getRhs()) != std::optional<int64_t>(seqK) ||
+        !bits || !bits.isSplat() ||
+        !bits.getSplatValue<APFloat>().isInfinity() ||
+        !bits.getSplatValue<APFloat>().isNegative())
+      return failure();
+    SmallVector<FAAddress> coordinates(2);
+    coordinates[0][3] = 1;
+    coordinates[1][4] = 1;
+    const FAAddress key{0, 0, singleTile ? 0 : 1, 0, 1, 0, 0};
+    auto address = faAddress(cmp.getLhs(), coordinates, induction, 0,
+                             entry.getArgument(5));
+    if (!address || *address != key)
+      return failure();
+  }
+
+  if ((profile == "fa_univ_dp" || profile == "fa_univ_vctxlen") &&
+      mask == "causal") {
+    // Prove the launcher's context - query length causal offset in the
+    // actual graph, not merely the scalar name in the contract.
+    if (mask != "causal" || entry.getNumArguments() != 8)
+      return failure();
+    SmallVector<FAAddress> coordinates(2);
+    coordinates[0][3] = 1;
+    coordinates[1][4] = 1;
+    const FAAddress query{
+        qBlock, 0, 0, 1, 0, profile == "fa_univ_vctxlen" ? -seqQ : 0, 1};
+    const FAAddress key{0, 0, singleTile ? 0 : 1, 0, 1, 0, 0};
+    bool proven = false;
+    func.walk([&](arith::SelectOp select) {
+      if (!valueDependsOn(maxReduce->getOperand(0), select.getResult()))
+        return;
+      auto cmp = select.getCondition().getDefiningOp<arith::CmpIOp>();
+      if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::sge)
+        return;
+      auto rejected = select.getFalseValue().getDefiningOp<arith::ConstantOp>();
+      auto rejectedValue =
+          rejected ? dyn_cast<DenseFPElementsAttr>(rejected.getValue())
+                   : DenseFPElementsAttr{};
+      if (!rejectedValue || !rejectedValue.isSplat() ||
+          !rejectedValue.getSplatValue<APFloat>().isInfinity() ||
+          !rejectedValue.getSplatValue<APFloat>().isNegative() ||
+          !valueDependsOn(select.getTrueValue(), dots[qkIndex].getD()))
+        return;
+      auto lhs = faAddress(cmp.getLhs(), coordinates, induction, 0,
+                           entry.getArgument(5));
+      auto rhs = faAddress(cmp.getRhs(), coordinates, induction, 0,
+                           entry.getArgument(5));
+      proven |= lhs && rhs && *lhs == query && *rhs == key;
+    });
+    if (!proven)
+      return failure();
+  }
+
+  if (additiveMask) {
+    if ((profile != "fa_univ_dp" && profile != "fa_univ_vctxlen") ||
+        !maskPhysicalKAttr || *maskPhysicalKAttr < seqK ||
+        intAttr(0, "tt.rpu.fa_mask_arg") != std::optional<int64_t>(4))
+      return failure();
+    const int64_t rowStride = mask == "additive_1d" ? 0 : *maskPhysicalKAttr;
+    int64_t headStride = 0, tileStride = 0;
+    if (__builtin_mul_overflow(qBlock, rowStride, &tileStride) ||
+        ((mask == "additive_3d" || mask == "additive_4d") &&
+         __builtin_mul_overflow(seqQ, rowStride, &headStride)))
+      return failure();
+    FAAddress address{tileStride, headStride, singleTile ? 0 : 1,
+                      rowStride,  1,          0};
+    if (!faPointerHasAddress(additiveMaskLoad.getPtr(), entry, 4, induction,
+                             address, 0))
+      return failure();
+    SmallVector<FAAddress> coordinates(2);
+    coordinates[0][3] = 1;
+    coordinates[1][4] = 1;
+    FAAddress query{qBlock, 0, 0, 1, 0, 0};
+    FAAddress key{0, 0, singleTile ? 0 : 1, 0, 1, 0};
+    FAAddress lane{0, 0, 0, 0, 1, 0};
+    SmallVector<FABound> bounds{
+        {query, seqQ}, {key, *maskPhysicalKAttr}, {lane, kBlock}};
+    unsigned seen = 0;
+    if (!faBoundsMask(additiveMaskLoad.getMask(), coordinates, induction,
+                      bounds, seen) ||
+        (seen & 3) != 3)
+      return failure();
+  }
+
+  auto layoutFor = [&](int64_t arg) -> std::optional<std::string> {
+    if (arg < 0 || arg >= functionType.getNumInputs())
+      return std::nullopt;
+    return stringAttr(static_cast<unsigned>(arg), "tt.rpu.fa_layout");
+  };
+  auto qLayout = layoutFor(*qArg);
+  auto kLayout = layoutFor(*kArg);
+  auto vLayout = layoutFor(*vArg);
+  auto outLayout = layoutFor(*outArg);
+  if (!qLayout || !kLayout || !vLayout || !outLayout || qLayout->empty() ||
+      kLayout->empty() || vLayout->empty() || outLayout->empty())
+    return failure();
+
+  RPUProfileContract contract;
+  contract.family = "flash_attention";
+  contract.profile = profile;
+  contract.batch = batch;
+  contract.qHeads = qHeads;
+  contract.kvHeads = kvHeads;
+  contract.seqQ = seqQ;
+  contract.seqK = seqK;
+  const int64_t physicalHeadDim =
+      physicalHeadDimAttr ? *physicalHeadDimAttr : qkShape->k;
+  if (*headDimAttr > qkShape->k || *headDimAttr % 16 != 0 ||
+      physicalHeadDim != qkShape->k || physicalHeadDim < *headDimAttr ||
+      physicalHeadDim % 16 != 0)
+    return failure();
+  contract.headDim = *headDimAttr;
+  contract.physicalHeadDim = physicalHeadDim;
+  if (profile == "fa_univ_dp" || profile == "fa_univ_vctxlen" ||
+      profile == "fa_univ_vctxlen_minibatch") {
+    if (qHeads % cores != 0 || qHeads / cores != gridKV)
+      return failure();
+    const bool minibatch = profile == "fa_univ_vctxlen_minibatch";
+    const int64_t stride = *headDimAttr;
+    const int64_t blocksPerImage = minibatch ? *perImageCtxAttr / qBlock : 0;
+    int64_t rowStride, tileStride, kvStride;
+    if (__builtin_mul_overflow(qHeads / cores, stride, &rowStride) ||
+        __builtin_mul_overflow(qBlock, rowStride, &tileStride) ||
+        __builtin_mul_overflow(minibatch ? seqQ : seqK, stride, &kvStride))
+      return failure();
+    FAAddress qo{tileStride, stride, 0, rowStride, 1, 0};
+    FAAddress kv{0, 0, singleTile ? 0 : stride, stride, 1, 0};
+    if (minibatch) {
+      // A single KV block is canonicalized out of scf.for. The same image,
+      // head, bounds and normalization proofs below still apply at offset0.
+      if (blocksPerImage < 2)
+        return failure();
+      kv[1] = kvStride;
+      if (__builtin_mul_overflow(*perImageCtxAttr, stride, &kv[7]))
+        return failure();
+    }
+    SmallVector<triton::LoadOp> qkvLoads;
+    func.walk([&](triton::LoadOp load) {
+      auto arg = traceFlashPointerArg(load.getPtr(), entry);
+      if (arg && (*arg == *qArg || *arg == *kArg || *arg == *vArg))
+        qkvLoads.push_back(load);
+    });
+    if (qkvLoads.size() != 3 ||
+        !faPointerHasAddress(store.getPtr(), entry, *outArg, induction, qo,
+                             blocksPerImage))
+      return failure();
+    {
+      SmallVector<FAAddress> coordinates(2);
+      coordinates[0][3] = 1;
+      coordinates[1][4] = 1;
+      unsigned seen = 0;
+      if (!faMiniMask(store.getMask(), coordinates, induction, qBlock, seqQ,
+                      kBlock, stride, true, seen) ||
+          seen != 3)
+        return failure();
+    }
+    for (auto load : qkvLoads) {
+      auto arg = traceFlashPointerArg(load.getPtr(), entry);
+      if (!faPointerHasAddress(load.getPtr(), entry, *arg, induction,
+                               *arg == *qArg ? qo : kv, blocksPerImage))
+        return failure();
+      {
+        // Padded dot lanes must contribute zero, not merely be out of bounds.
+        auto other = load.getOther()
+                         ? load.getOther().getDefiningOp<arith::ConstantOp>()
+                         : arith::ConstantOp{};
+        auto zeros = other ? dyn_cast<DenseFPElementsAttr>(other.getValue())
+                           : DenseFPElementsAttr{};
+        if (!zeros || !zeros.isSplat() ||
+            !zeros.getSplatValue<APFloat>().isZero())
+          return failure();
+        SmallVector<FAAddress> coordinates(2);
+        coordinates[0][3] = 1;
+        coordinates[1][4] = 1;
+        unsigned seen = 0;
+        const bool query = *arg == *qArg;
+        if (!faMiniMask(load.getMask(), coordinates, induction, qBlock,
+                        query ? seqQ : (minibatch ? *perImageCtxAttr : seqK),
+                        kBlock, stride, query, seen) ||
+            seen != 3)
+          return failure();
+      }
+    }
+    contract.storageHeadDim = stride;
+    contract.qHeadStride = stride;
+    contract.kvHeadStride = kvStride;
+  }
+  contract.logicalHeadDim =
+      logicalHeadDimAttr ? *logicalHeadDimAttr : contract.headDim;
+  contract.contextLen = contextLenAttr ? *contextLenAttr : contract.seqK;
+  contract.perImageCtxLen = perImageCtxAttr ? *perImageCtxAttr : 0;
+  contract.imageBatchCount = imageBatchAttr ? *imageBatchAttr : 1;
+  contract.physicalSeqQ = physicalSeqQAttr ? *physicalSeqQAttr : contract.seqQ;
+  contract.maskPhysicalK =
+      maskPhysicalKAttr ? *maskPhysicalKAttr : contract.seqK;
+  contract.qBlock = qBlock;
+  contract.kBlock = kBlock;
+  contract.qkLoop = (seqK + kBlock - 1) / kBlock;
+  contract.pvLoop = contract.qkLoop;
+  if (auto attr = intAttr(0, "tt.rpu.fa_qk_loop");
+      attr && *attr != contract.qkLoop)
+    return failure();
+  if (auto attr = intAttr(0, "tt.rpu.fa_pv_loop");
+      attr && *attr != contract.pvLoop)
+    return failure();
+  contract.looplessSingleTile = singleTile;
+  contract.gridX = gridQ;
+  contract.gridY = gridKV;
+  contract.cores = cores;
+  contract.warps = warps;
+  contract.qkAccum = qkAccum;
+  contract.softmaxAccum = softmaxAccum;
+  contract.pvAccum = pvAccum;
+  contract.mmaInternal = mmaInternal;
+  contract.tileCarry = tileCarry;
+  contract.mask = mask;
+  contract.scale = *noScale == 0;
+  contract.memoryDomain = memoryDomain;
+  contract.qLayout = *qLayout;
+  contract.kLayout = *kLayout;
+  contract.vLayout = *vLayout;
+  contract.outputLayout = *outLayout;
+  if (kvPrepackedK) {
+    if (*kvPrepackedK != 0 && *kvPrepackedK != 1)
+      return failure();
+    contract.kvPrepacked = *kvPrepackedK != 0;
+  }
+  contract.abi = abi;
+  contract.abiVariant = abiVariant;
+  contract.abiParameterCount = *abiParameterCount;
+  contract.dslParameterCount = *dslParameterCount;
+  contract.boardParameterCount = *boardParameterCount;
+  contract.sync = sync;
+  contract.accumulateRounding = rounding;
+  contract.emissionFeature = emissionFeature;
+  contract.qArg = *qArg;
+  contract.kArg = *kArg;
+  contract.vArg = *vArg;
+  contract.outArg = *outArg;
+  auto optionalArg = [&](StringRef name) -> int64_t {
+    if (auto attr = intAttr(0, name))
+      return *attr;
+    return -1;
+  };
+  contract.maskArg = optionalArg("tt.rpu.fa_mask_arg");
+  contract.qAccArg = optionalArg("tt.rpu.fa_q_acc_arg");
+  contract.kScratchArg = optionalArg("tt.rpu.fa_k_scratch_arg");
+  contract.vScratchArg = optionalArg("tt.rpu.fa_v_scratch_arg");
+  if (contract.validate(functionType.getNumInputs()))
+    return failure();
+
+  FlashAttentionOperands operands;
+  operands.anchor = opAnchor(store.getOperation());
+  operands.contract = std::move(contract);
   return operands;
 }
 
