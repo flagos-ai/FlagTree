@@ -11,7 +11,7 @@ flagtree_submodules = {
                  dst_path=os.path.join(flagtree_configs.flagtree_submodule_dir, "triton_shared")),
     "flir":
     tools.Module(name="flir", url="https://github.com/LeBlanc9/flir.git",
-                 commit_id="e7458bf264f4ebd0568072373cd22f35dfa34267",
+                 commit_id="6ab87805b824dc6ff2403236a07d407ff31e3d67",
                  dst_path=os.path.join(flagtree_configs.flagtree_submodule_dir, "flir")),
     "flagprism":
     tools.Module(name="FlagPrism", url="https://github.com/flagos-ai/FlagPrism.git",
