@@ -5,6 +5,8 @@ from triton import knobs
 from triton.runtime.errors import HSACOError
 from triton.runtime._distributed import DistributedRtContext
 from dataclasses import dataclass
+from .memory_schedule import prepare_memory_schedule
+from .native_isa_model import analysis_scope
 from typing import Any, Dict, Optional, Tuple
 from types import ModuleType
 import hashlib
@@ -84,8 +86,18 @@ class HIPOptions:
     disable_llvm_loop_unroll: bool = False
     # Keep wave-private synchronous staging in the operator tuning space.
     wave_private_sync: bool = False
+    # Coalesce a proved terminal read-only LDS publication suffix.
+    terminal_readonly_publication: bool = False
+    # Wave-group MMA motion, guarded by the native completion check.
+    memory_mma_schedule: bool = False
+    coalesce_lgkm_waits: bool = False
+    # Consume proved local-read MMAC operands before waiting for younger reads.
+    mmac_operand_reuse: bool = False
     # Preserve proved LDS-DMA alias metadata through native lowering.
     lds_dma_alias_workaround: bool = False
+    # Post-O3 same-BB readonly GPR/LDS issue interleaving; no wait rewrite.
+    interleave_global_lds_reads: bool = False
+    priority_after_first_mmac: bool = False
     launch_cooperative_grid: bool = False
     matrix_instr_nonkdim: int = 0
     kpack: int = 1
@@ -174,14 +186,22 @@ class HIPOptions:
             "mmac_pair_columns",
             "normalize_buffer_record_pitch",
             "prefer_wide_async_copy",
+            "priority_after_first_mmac",
+            "mmac_operand_reuse",
+            "terminal_readonly_publication",
             "wave_private_sync",
+            "interleave_global_lds_reads",
             "lds_dma_alias_workaround",
         )
         for name in boolean_options:
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be boolean")
         gfx936_options = (
+            "priority_after_first_mmac",
+            "mmac_operand_reuse",
+            "terminal_readonly_publication",
             "wave_private_sync",
+            "interleave_global_lds_reads",
             "lds_dma_alias_workaround",
         )
         if self.arch != "gfx936":
@@ -192,6 +212,11 @@ class HIPOptions:
             raise ValueError("mmac_pair_columns requires transposed legacy MMAC on gfx936")
         if self.use_block_pingpong is not None and type(self.use_block_pingpong) is not bool:
             raise ValueError("use_block_pingpong must be bool or None")
+        for name in ("memory_mma_schedule", "coalesce_lgkm_waits"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be boolean")
+            if getattr(self, name) and self.arch != "gfx936":
+                raise ValueError(f"{name} requires gfx936")
         if self.loop_unroll_stage not in ("ttir", "post-pipeline"):
             raise ValueError("loop_unroll_stage must be ttir or post-pipeline")
         if self.loop_unroll_stage == "post-pipeline" and self.arch != "gfx936":
@@ -255,6 +280,11 @@ class HIPBackend(BaseBackend):
     def get_target_name(self, options) -> str:
         return f"hip:{options.arch}"
 
+    @staticmethod
+    def get_codegen_capabilities():
+        """Semantic contracts for clients, independent of tuning option names."""
+        return frozenset({"readonly_interleave"})
+
     def parse_options(self, opts) -> Any:
         opts = dict(opts)
         legacy_sched_variant = opts.pop("instruction_sched_variant", None)
@@ -286,6 +316,10 @@ class HIPBackend(BaseBackend):
         args.update({k: opts[k] for k in HIPOptions.__dataclass_fields__.keys() \
                      if k in opts and opts[k] is not None})
 
+        # Use the effective arch after explicit overrides; explicit False remains an ablation.
+        if "terminal_readonly_publication" not in args:
+            args["terminal_readonly_publication"] = args["arch"] == "gfx936"
+
         # Persistent Config caches may represent booleans as binary integers.
         # Canonicalize only declared boolean options; retain strict validation
         # for other integers/types and keep compiler hashes stable on reload.
@@ -298,6 +332,18 @@ class HIPBackend(BaseBackend):
         # `schedule_hint`. If both are present, keep the explicit schedule_hint.
         if "schedule_hint" not in args and legacy_sched_variant is not None:
             args["schedule_hint"] = legacy_sched_variant
+
+        # gfx936 has four SIMD units per CU. Split computation into two
+        # full-SIMD wave groups only when the launch supplies enough waves.
+        # This is an initial scheduling heuristic; actual loop/queue proofs
+        # and final native readiness still decide whether it can be used.
+        # An explicit policy overrides the automatic default.
+        if "memory_mma_schedule" not in args:
+            waves = args.get("num_warps", HIPOptions.num_warps)
+            paired = (args["arch"] == "gfx936" and type(waves) is int and waves >= 8 and waves % 8 == 0
+                      and args.get("prefer_wide_async_copy", False) is True
+                      and "local-prefetch" in _schedule_hints(args.get("schedule_hint", "none")))
+            args["memory_mma_schedule"] = paired
 
         if args.get("wasp_enabled"):
             if args.get("wdra_enabled"):
@@ -731,6 +777,12 @@ class HIPBackend(BaseBackend):
         # Apply to TL and Gluon, including TTGIR FileSource recompilation.
         mod.set_attr("ttg.hcu.normalize_buffer_record_pitch",
                      ir.builder(mod.context).get_bool_attr(options.normalize_buffer_record_pitch))
+        if options.priority_after_first_mmac:
+            # Typed fences and the MMAC lowering own the SSA scheduling
+            # boundary. Never move final assembly instructions as text.
+            mod.set_attr("ttg.hcu.priority_after_first_mmac", ir.builder(mod.context).get_bool_attr(True))
+        if options.terminal_readonly_publication:
+            mod.set_attr("ttg.hcu.terminal_readonly_publication", ir.builder(mod.context).get_bool_attr(True))
         # Gluon skips make_ttgir; apply this existing opt-in for both frontends.
         if options.wave_private_sync:
             mod.set_attr("ttg.hcu.wave_private_sync", ir.builder(mod.context).get_int32_attr(1))
@@ -1007,11 +1059,94 @@ class HIPBackend(BaseBackend):
         hcu.lower_tagged_local_barriers(llvm_mod, options.arch)
         if options.lds_dma_alias_workaround:
             hcu.preserve_lds_dma_alias_scopes(llvm_mod, options.arch)
+        if options.interleave_global_lds_reads:
+            interleave = hcu.interleave_global_lds_reads(llvm_mod, options.arch)
+            for key, value in interleave.items():
+                metadata["hcu_global_lds_read_interleave_" + key] = int(value)
         return str(llvm_mod)
 
     ## TODO: [HCU] integrate with rocshmem
     @staticmethod
-    def make_amdgcn(src, metadata, options):
+    def make_amdgcn(src, metadata, options, _skip_schedules=False):
+        with analysis_scope():
+            amdgcn = HIPBackend._make_amdgcn_with_schedules(src, metadata, options, _skip_schedules)
+            if options.coalesce_lgkm_waits:
+                original = amdgcn
+                try:
+                    from .waitcnt_coalesce import coalesce_lgkm_waits
+                    from .mma_phase import check_native_readiness
+                    candidate, report = coalesce_lgkm_waits(amdgcn, metadata["name"])
+                    metadata["hcu_lgkm_wait_coalesce_result"] = report["reason"]
+                    metadata["hcu_lgkm_wait_coalesce_deleted"] = 0
+                    metadata["hcu_lgkm_wait_coalesce_strengthened"] = 0
+                    if report["accepted"] and report["changed"]:
+                        audit = check_native_readiness(candidate, metadata["name"])
+                        metadata["hcu_lgkm_wait_coalesce_completion"] = audit
+                        if audit["accepted"]:
+                            amdgcn = candidate
+                            metadata["hcu_lgkm_wait_coalesce_deleted"] = report["deleted_count"]
+                            metadata["hcu_lgkm_wait_coalesce_strengthened"] = report["strengthened_count"]
+                        else:
+                            metadata["hcu_lgkm_wait_coalesce_result"] = "fallback: completion: " + audit["reason"]
+                except Exception as error:
+                    amdgcn = original
+                    metadata["hcu_lgkm_wait_coalesce_deleted"] = 0
+                    metadata["hcu_lgkm_wait_coalesce_strengthened"] = 0
+                    metadata["hcu_lgkm_wait_coalesce_result"] = "fallback: " + str(error)
+            if options.mmac_operand_reuse and not _skip_schedules:
+                from .mmac_operand_reuse import schedule_mmac_operand_reuse
+                candidate, report = schedule_mmac_operand_reuse(amdgcn, metadata["name"])
+                metadata["hcu_mmac_operand_reuse_result"] = report["reason"]
+                metadata["hcu_mmac_operand_reuse_sites"] = len(report["sites"])
+                if report["accepted"] and report["changed"]:
+                    amdgcn = candidate
+            if (options.mmac_operand_reuse and not _skip_schedules and metadata.get("hcu_manual_warp_specialize")):
+                from .ready_lds_issue import schedule_ready_lds_issue
+                amdgcn, issue_report = schedule_ready_lds_issue(amdgcn, metadata["name"])
+                metadata["hcu_ready_lds_issue_sites"] = len(issue_report["sites"])
+                metadata["hcu_ready_lds_issue_result"] = issue_report["result"]
+            return amdgcn
+
+    @staticmethod
+    def _make_amdgcn_with_schedules(src, metadata, options, _skip_schedules=False):
+        # Scheduling preparations are late: cached LLIR stays exact, and all paths
+        # (including LLVM FileSource) use the same native completion check.
+        stage_original = src
+        schedule_original = None
+        # Retired experiment IR cannot recover its pre-schedule source and
+        # operand-overlap did not prove cross-wave WAR. Do not silently accept
+        # those old private attributes under a different scheduling policy.
+        if any(marker in src for marker in ("hcu.packet.wait.rotation", "hcu.packet.post_mma_wait",
+                                            "hcu.packet.operand_overlap.experimental")):
+            raise HSACOError("Retired experimental schedule IR; recompile the unscheduled source")
+        imported_schedule = any(marker in src for marker in ("hcu.mma.phase.loop", "hcu.memory.post_mma_wait"))
+        validate_imported_schedule = imported_schedule
+
+        def fallback_schedules(reason):
+            if options.memory_mma_schedule:
+                metadata["hcu_post_mma_wait_result"] = "fallback: " + reason
+                metadata["hcu_post_mma_wait_loops"] = 0
+            if options.memory_mma_schedule:
+                metadata["hcu_mma_phase_result"] = "fallback: " + reason
+                metadata["hcu_mma_phase_loops"] = 0
+            result = HIPBackend._make_amdgcn_with_schedules(stage_original, metadata, options, _skip_schedules=True)
+            # An imported already-scheduled FileSource has no earlier source
+            # to recover. Never let recursive fallback bypass its native guard.
+            if imported_schedule:
+                from .mma_phase import check_native_readiness
+                audit = check_native_readiness(result, metadata["name"])
+                if not audit["accepted"]:
+                    raise HSACOError("Imported schedule IR failed native completion: " + audit["reason"])
+            return result
+
+        try:
+            src, prepared = prepare_memory_schedule(src, metadata, options, llvm, _skip_schedules)
+            if prepared:
+                schedule_original = stage_original
+        except (RuntimeError, ValueError) as error:
+            if _skip_schedules:
+                raise
+            return fallback_schedules("preparation: " + str(error))
         # Find kernel names (there should only be one)
         # We get the name at the last possible step to accommodate `triton.compile`
         # on user-provided LLVM
@@ -1041,6 +1176,8 @@ class HIPBackend(BaseBackend):
             try:
                 kernel_ir = llvm.adapt_hcu_buffer_resources_for_clang18(kernel_ir)
             except ValueError as error:
+                if schedule_original is not None:
+                    return fallback_schedules("target buffer-resource ABI: " + str(error))
                 raise HSACOError(str(error)) from error
         llir_file = asm_file = linked_file = None
         try:
@@ -1088,9 +1225,13 @@ class HIPBackend(BaseBackend):
                 amdgcn = fd_out.read()
 
         except subprocess.CalledProcessError as e:
+            if schedule_original is not None:
+                return fallback_schedules("target compilation")
             print(f"Compilation failed: {e.stderr}")
             raise HSACOError(f"Compilation failed: {e.stderr}") from e
         except IOError as e:
+            if schedule_original is not None:
+                return fallback_schedules("target I/O: " + str(e))
             print(f"File operation failed: {str(e)}")
             raise HSACOError(f"File operation failed: {str(e)}") from e
         finally:
@@ -1098,6 +1239,25 @@ class HIPBackend(BaseBackend):
             for file in (llir_file, linked_file, asm_file):
                 if file is not None and os.path.exists(file):
                     os.remove(file)
+        if schedule_original is not None or validate_imported_schedule:
+            from .mma_phase import check_native_readiness
+            try:
+                audit = check_native_readiness(amdgcn, metadata["name"])
+            except Exception as error:
+                if schedule_original is not None:
+                    return fallback_schedules("native checker: " + str(error))
+                raise HSACOError("Imported schedule native checker failed: " + str(error)) from error
+            # Readiness of the final native code is separate from whether
+            # each requested IR scheduling preparation actually applied.
+            metadata["hcu_schedule_native_readiness"] = audit
+            if options.memory_mma_schedule and metadata.get("hcu_post_mma_wait_loops", 0):
+                metadata["hcu_post_mma_wait_result"] = audit["reason"]
+            if options.memory_mma_schedule:
+                metadata["hcu_mma_phase_result"] = audit["reason"]
+            if not audit["accepted"]:
+                if schedule_original is None:
+                    raise HSACOError("Imported schedule IR failed native completion: " + audit["reason"])
+                return fallback_schedules("native completion: " + audit["reason"])
         if knobs.hcu.dump_amdgcn:
             print("// -----// HCUGCN Dump //----- //")
             print(amdgcn)

@@ -62,6 +62,7 @@ using namespace mlir;
 
 #include "MatrixSharedCopy.h"
 #include "PhysicalSharedRegions.h"
+#include "TerminalReadonlyPublication.h"
 #include "WavePrivateSyncStaging.h"
 
 namespace {
@@ -252,6 +253,8 @@ struct ConvertTritonHCUGPUToLLVM
     };
     ModuleMembarAnalysis membarPass(&allocation, membarFilter);
     membarPass.run();
+
+    HCU::coalesceTerminalReadonlyPublication(mod, targetInfo.getArch());
 
     AMD::addWaitCntHCU(mod);
 
