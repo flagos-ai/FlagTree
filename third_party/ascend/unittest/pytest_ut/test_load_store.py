@@ -21,6 +21,7 @@
 import pytest
 import triton
 import triton.language as tl
+import triton.experimental.tle as tle
 import torch
 import torch_npu
 import test_common
@@ -96,6 +97,43 @@ def test_load_store(param_list):
     triton_load_store[(ncore, )](x0, y_cal, x0.numel(), xblock, xblock_sub)
     # 比较结果
     test_common.validate_cmp(dtype, y_cal, y_ref)
+
+
+@pytest.mark.parametrize("out_dtype", [torch.int8, torch.int16])
+def test_load_store_int8_storage(out_dtype):
+    # The last element starts a partial tile after all 256 byte encodings.
+    raw = torch.arange(257, dtype=torch.int32).to(torch.uint8)
+    src = raw.view(torch.int8).npu()
+    # Widening on store also checks the signed interpretation of each byte.
+    block = 64
+    blocks = triton.cdiv(raw.numel(), block)
+    guard = 32
+    expected = torch.full((guard + blocks * block, ), -91, dtype=out_dtype)
+    out = expected.npu()
+    expected[guard:guard + raw.numel()] = raw.view(torch.int8)
+
+    triton_load_store[(blocks, )](src, out[guard:], raw.numel(), block, block)
+    assert torch.equal(out.cpu(), expected)
+
+
+def test_load_store_int8_ub_strided():
+
+    @triton.jit
+    def kernel(src, dst, ROWS: tl.constexpr, COLS: tl.constexpr):
+        src_block = tl.make_block_ptr(src, (ROWS, COLS), (COLS, 1), (0, 0), (ROWS, COLS), (1, 0))
+        tile = tle.dsa.alloc([ROWS, COLS], tl.int8, tle.dsa.ascend.UB)
+        tle.dsa.copy(src_block, tile, [ROWS, COLS])
+        offsets = tl.arange(0, ROWS)[:, None] * COLS + tl.arange(0, COLS)[None, :]
+        tle.dsa.copy(tile, dst + 2 * offsets, [ROWS, COLS])
+
+    rows, cols = 8, 32
+    src = torch.arange(-128, 128, dtype=torch.int32).to(torch.int8)
+    guard = 32
+    expected = torch.full((guard + 2 * src.numel() + guard, ), 85, dtype=torch.int8)
+    actual = expected.npu()
+    expected[guard:-guard:2] = src
+    kernel[(1, )](src.npu(), actual[guard:], rows, cols)
+    assert torch.equal(actual.cpu(), expected)
 
 
 @pytest.mark.parametrize('param_list', [

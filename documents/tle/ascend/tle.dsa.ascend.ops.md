@@ -42,5 +42,21 @@ tle.dsa.ascend.UB
 | `tle.dsa.ascend.sync_block_set` | 分离式核间同步中的 set 操作，配合 `sync_block_wait` 使用。 | [tle.dsa.ascend.sync_block_set.md](tle.dsa.ascend.sync_block_set.md) |
 | `tle.dsa.ascend.sync_block_wait` | 分离式核间同步中的 wait 操作，等待指定同步事件后继续执行。 | [tle.dsa.ascend.sync_block_wait.md](tle.dsa.ascend.sync_block_wait.md) |
 | `tle.dsa.ascend.compile_hint` | 向编译器传递优化提示，指导代码生成和性能调优，支持 `bitwise_mask` 等 Hint 类型。 | [tle.dsa.ascend.compile_hint.md](tle.dsa.ascend.compile_hint.md) |
+| `tle.dsa.ascend.rint` | 对浮点 tensor 逐元素舍入至最近整数，中点取偶，返回相同浮点 dtype。 | [示例](#tensor-最近偶数舍入) |
 | `tle.dsa.ascend.raw` | 通用定制算子（custom op）调用入口，按名字调用编译器内置 `__builtin_*` 模板算子或 TLE 随包 bitcode 算子。 | [tle.dsa.ascend.raw_cn.md](tle.dsa.ascend.raw_cn.md) |
 | `tle.dsa.ascend.distribute` | Ascend 后端分布式通信 OP，涵盖通信域初始化、对称内存管理、远端访问、全 rank 同步与 Nz 索引排布。 | [tle.dsa.ascend.distribute.md](tle.dsa.ascend.distribute.md) |
+
+### tensor 最近偶数舍入
+
+`tle.dsa.ascend.rint(x)` 与 `triton.language.extra.cann.libdevice.rint(x)` 共用实现。
+在 910B 上，FP16 或 BF16 向量量化为饱和 INT8 的写法如下。
+
+```python
+import triton.experimental.tle as tle
+import triton.language as tl
+
+# Inside a Triton kernel, x is a floating-point tensor.
+q = tle.dsa.ascend.rint(x).to(tl.int8, overflow_mode="saturate")
+```
+
+若输入为 UB buffer，可先用 `x = tle.dsa.to_tensor(buf)` 取得 tensor。

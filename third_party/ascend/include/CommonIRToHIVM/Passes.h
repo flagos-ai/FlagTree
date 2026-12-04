@@ -37,6 +37,8 @@ namespace triton {
 /// Creates a pass to convert CommonIR dialect to HIVM dialect.
 std::unique_ptr<OperationPass<ModuleOp>> createCommonIRToHIVMPass();
 
+std::unique_ptr<OperationPass<ModuleOp>> createLegalizeStridedDotStoresPass();
+
 /// Creates a pass to reduce sum strength for profitable add reductions.
 std::unique_ptr<OperationPass<ModuleOp>> createReduceSumStrengthPass();
 /// Creates a pass that legalizes view base pointer kernel arguments to

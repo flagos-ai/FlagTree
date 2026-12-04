@@ -1,0 +1,247 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: MIT
+import math
+
+import pytest
+import torch
+import torch_npu  # noqa: F401
+import triton
+import triton.language as tl
+from triton.language.extra.cann import libdevice
+
+
+@triton.jit
+def _convert(src, dst, n, MODE: tl.constexpr, BLOCK: tl.constexpr, SCALAR: tl.constexpr = False):
+    i = tl.program_id(0) if SCALAR else tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    value = tl.load(src + i, i < n, other=0)
+    dtype: tl.constexpr = dst.dtype.element_ty
+    if MODE == "bits":
+        result = value.to(dtype, bitcast=True)
+    elif MODE == "saturate":
+        result = value.to(dtype, overflow_mode="saturate")
+    elif MODE == "floor":
+        result = tl.floor(value).to(dtype, overflow_mode="saturate")
+    elif MODE == "ceil":
+        result = tl.ceil(value).to(dtype, overflow_mode="saturate")
+    elif MODE == "round":
+        result = libdevice.round(value.to(tl.float32)).to(dtype, overflow_mode="saturate")
+    else:
+        result = value.to(dtype)
+    tl.store(dst + i, result, i <= n)
+
+
+def _check(values, expected, mode, src_format=None, dst_format=None, scalar=False):
+    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("910B INT8 cast lowering")
+    # One repeated element makes the last block partial. Write one padded
+    # element, leaving two destination guards untouched.
+    values = torch.cat((values, values[:1]))
+    expected = torch.cat((expected, expected[:1], torch.tensor([0, 85, 85], dtype=expected.dtype)))
+    x = values.npu()
+    y = torch.full(expected.shape, 85, dtype=expected.dtype, device="npu")
+    src = triton.reinterpret(x, src_format) if src_format is not None else x
+    dst = triton.reinterpret(y, dst_format) if dst_format is not None else y
+    block = 1 if scalar else 256
+    _convert[(triton.cdiv(values.numel() + 1, block), )](src, dst, values.numel(), mode, block, scalar)
+    assert torch.equal(y.cpu().view(torch.uint8), expected.view(torch.uint8))
+
+
+# (fraction bits, exponent bias) for the independent numerical reference.
+FP8_FORMATS = {
+    tl.float8e4nv: (3, 7),
+    tl.float8e5: (2, 15),
+    tl.float8e4b8: (3, 8),
+    tl.float8e5b16: (2, 16),
+    tl.float8e4b15: (3, 15),
+}
+
+
+def _fp8_value(code, fmt):
+    m, bias = FP8_FORMATS[fmt]
+    mag = code & 127
+    if fmt == tl.float8e4b15:
+        mag = min(mag, 126)
+    elif (fmt == tl.float8e4nv and mag == 127 or fmt == tl.float8e5 and mag > 124
+          or fmt in (tl.float8e4b8, tl.float8e5b16) and code == 128):
+        return math.nan
+    if fmt == tl.float8e5 and mag == 124:
+        return -math.inf if code & 128 else math.inf
+    exponent, fraction = divmod(mag, 1 << m)
+    significand = (1 if exponent else 0) + fraction / (1 << m)
+    absolute = math.ldexp(significand, max(exponent, 1) - bias)
+    return -absolute if code & 128 else absolute
+
+
+def _integer(value, saturate):
+    if math.isnan(value):
+        return 0
+    if math.isinf(value):
+        return (127 if value > 0 else -128) if saturate else 0
+    integer = math.trunc(value)
+    return max(-128, min(127, integer)) if saturate else (integer + 128) % 256 - 128
+
+
+@pytest.mark.parametrize("fmt", list(FP8_FORMATS), ids=str)
+@pytest.mark.parametrize("op", ["encode", "decode", "saturate", "bits_in", "bits_out"])
+def test_fp8_int8(fmt, op):
+    raw = torch.arange(256, dtype=torch.int32).to(torch.uint8)
+    signed = raw.view(torch.int8)
+    if op == "bits_in":
+        _check(raw, signed, "bits", src_format=fmt)
+    elif op == "bits_out":
+        _check(signed, raw, "bits", dst_format=fmt)
+    elif op == "encode":
+        positive = [(c, _fp8_value(c, fmt)) for c in range(128) if math.isfinite(_fp8_value(c, fmt))]
+        # Search the representable values; at a midpoint choose the even code.
+        expected = []
+        for v in signed.tolist():
+            c, _ = min(positive, key=lambda cv: (abs(cv[1] - abs(v)), cv[0] % 2, cv[0]))
+            expected.append(c | (128 if v < 0 else 0))
+        _check(signed, torch.tensor(expected, dtype=torch.uint8), "default", dst_format=fmt)
+    else:
+        expected = [_integer(_fp8_value(c, fmt), op == "saturate") for c in range(256)]
+        _check(raw, torch.tensor(expected, dtype=torch.int8), op, src_format=fmt)
+
+
+@pytest.mark.parametrize("mode", ["encode", "default", "saturate"])
+def test_fp64_int8(mode):
+    if mode == "encode":
+        src = torch.arange(-128, 128, dtype=torch.int32).to(torch.int8)
+        _check(src, src.double(), "default")
+        return
+    integers = torch.arange(-260, 261, dtype=torch.float64)
+    # Exercise both significand words at all exponents, including subnormals,
+    # infinities and NaNs; integer neighbours detect double rounding via FP32.
+    exp = torch.arange(2048, dtype=torch.int64) << 52
+    fraction = torch.tensor([0, 1, 0xabcde12345678, 2**52 - 1], dtype=torch.int64)
+    positive = (exp[:, None] | fraction).reshape(-1).view(torch.float64)
+    rng = torch.Generator().manual_seed(0)
+    words = torch.randint(0, 2**32, (2, 32768), dtype=torch.int64, generator=rng)
+    arbitrary = ((words[0] << 32) | words[1]).view(torch.float64)
+    src = torch.cat((integers, torch.nextafter(integers, torch.full_like(integers, -math.inf)),
+                     torch.nextafter(integers, torch.full_like(integers, math.inf)), positive, -positive, arbitrary))
+    expected = [_integer(v, mode == "saturate") for v in src.tolist()]
+    _check(src, torch.tensor(expected, dtype=torch.int8), mode)
+
+
+@pytest.mark.parametrize("mode", ["floor", "ceil", "round"])
+def test_fp16_rounded_int8(mode):
+    src = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(torch.float16)
+    wide = src.float()
+    if mode == "round":
+        expected = torch.copysign(torch.floor(wide.abs() + 0.5), wide)
+    else:
+        expected = wide.floor() if mode == "floor" else wide.ceil()
+    _check(src, expected.nan_to_num(nan=0.).clamp(-128, 127).to(torch.int8), mode)
+
+
+@triton.jit
+def _block_copy(src, dst, N: tl.constexpr, B: tl.constexpr, PAD: tl.constexpr, RAW: tl.constexpr = False):
+    x = tl.make_block_ptr(src, (N, ), (1, ), (0, ), (B, ), (0, ))
+    y = tl.make_block_ptr(dst, (N + 1 if RAW else N, ), (1, ), (0, ), (B, ), (0, ))
+    for _ in range(2):
+        v = tl.load(x, boundary_check=(0, ), padding_option=PAD)
+        tl.store(y, v.to(dst.dtype.element_ty, bitcast=RAW), boundary_check=(0, ))
+        x = tl.advance(x, (B, ))
+        y = tl.advance(y, (B, ))
+
+
+@pytest.mark.parametrize("fmt", [tl.float8e4nv, tl.float64], ids=str)
+def test_block_pointer_cast(fmt):
+    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("910B INT8 cast lowering")
+    src = torch.arange(257, dtype=torch.int32).to(torch.int8)
+    encoded = torch.zeros(260, dtype=torch.float64 if fmt == tl.float64 else torch.uint8, device="npu")
+    arg = encoded if fmt == tl.float64 else triton.reinterpret(encoded, fmt)
+    out = torch.full((260, ), -91, dtype=torch.int8, device="npu")
+    _block_copy[(1, )](src.npu(), arg, 257, 256, "zero")
+    _block_copy[(1, )](arg, out, 257, 256, "nan")
+    if fmt == tl.float64:
+        expected = src
+    else:
+        values = [_fp8_value(i, fmt) for i in range(127)]
+        codes = [
+            min(range(127), key=lambda i: (abs(values[i] - abs(v)), i % 2)) | (128 if v < 0 else 0)
+            for v in src.tolist()
+        ]
+        expected = torch.tensor([_integer(_fp8_value(c, fmt), False) for c in codes], dtype=torch.int8)
+    assert torch.equal(out.cpu()[:257], expected)
+    assert out.cpu()[257:].tolist() == [-91] * 3
+    raw_dtype = torch.uint64 if fmt == tl.float64 else torch.uint8
+    raw = torch.zeros(260, dtype=raw_dtype).npu()
+    _block_copy[(1, )](arg, raw, 257, 256, "nan", True)
+    payload = raw.cpu()
+    assert torch.equal(payload[:257], encoded.cpu().view(raw_dtype)[:257])
+    padded = payload.view(torch.float64)[257].item() if fmt == tl.float64 else _fp8_value(payload[257].item(), fmt)
+    assert math.isnan(padded)
+    assert payload[258:].tolist() == [0, 0]
+
+
+def test_scalar_fp64_int8():
+    src = torch.arange(-128, 128, dtype=torch.int32).to(torch.int8)
+    _check(src, src.double(), "default", scalar=True)
+    x = torch.tensor([-math.inf, math.inf, math.nan, -128.999999, -0., 0., 127.999999, 2.**60], dtype=torch.float64)
+    for mode in ("default", "saturate"):
+        expected = torch.tensor([_integer(v, mode == "saturate") for v in x.tolist()], dtype=torch.int8)
+        _check(x, expected, mode, scalar=True)
+
+
+@triton.jit
+def _uniform_fp64(src, dst, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    x = tl.broadcast_to(tl.expand_dims(tl.load(src + row), 0), (BLOCK, ))
+    tl.store(dst + row * BLOCK + tl.arange(0, BLOCK), x.to(tl.float64))
+
+
+def test_uniform_int8_to_fp64():
+    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("910B INT8 cast lowering")
+    x = torch.arange(-128, 128, dtype=torch.int32).to(torch.int8)
+    result = torch.empty((256, 32), dtype=torch.float64, device="npu")
+    _uniform_fp64[(256, )](x.npu(), result, 32)
+    assert torch.equal(result.cpu(), x.double()[:, None].expand_as(result))
+
+
+@triton.jit
+def _mixed_fp8_fp16(src, native, dst, BLOCK: tl.constexpr):
+    fp8_ptr = tl.make_block_ptr(src, (BLOCK, ), (1, ), (0, ), (BLOCK, ), (0, ))
+    fp16_ptr = tl.make_block_ptr(native, (BLOCK, ), (1, ), (0, ), (BLOCK, ), (0, ))
+    decoded = tl.load(fp8_ptr).to(tl.int8).to(tl.float16)
+    tl.store(dst + tl.arange(0, BLOCK), decoded + tl.load(fp16_ptr))
+
+
+def test_mixed_fp8_fp16_block_pointers():
+    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("910B software FP8 storage")
+    raw = torch.arange(256, dtype=torch.uint8)
+    native = torch.arange(256, dtype=torch.float16)
+    out = torch.empty_like(native, device="npu")
+    _mixed_fp8_fp16[(1, )](triton.reinterpret(raw.npu(), tl.float8e5), native.npu(), out, 256)
+    decoded = [_integer(_fp8_value(code, tl.float8e5), False) for code in raw.tolist()]
+    assert torch.equal(out.cpu(), torch.tensor(decoded) + native)
+
+
+@triton.jit
+def _fp8_literal(src, dst, OTHER: tl.constexpr):
+    lanes = tl.arange(0, 32)
+    value = tl.load(src + lanes, lanes == 0, other=OTHER)
+    tl.store(dst + lanes, value.to(tl.uint8, bitcast=True))
+
+
+@pytest.mark.parametrize("fmt, codes", [(tl.float8e4nv, (48, 127, 255, 127)), (tl.float8e5, (56, 124, 252, 126)),
+                                        (tl.float8e4b8, (56, 128, 128, 128)), (tl.float8e5b16, (60, 128, 128, 128)),
+                                        (tl.float8e4b15, (112, 126, 254, None))], ids=lambda x: str(x))
+def test_fp8_memory_literals(fmt, codes):
+    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("910B software FP8 storage")
+    raw = torch.ones(32, dtype=torch.uint8, device="npu")
+    out = torch.empty_like(raw)
+    for value, code in zip((0.5, math.inf, -math.inf, math.nan), codes):
+        src = triton.reinterpret(raw, fmt)
+        if code is None:
+            with pytest.raises(triton.CompilationError) as exc:
+                _fp8_literal[(1, )](src, out, value)
+            assert "fp8e4b15 has no NaN encoding" in str(exc.value.__cause__)
+        else:
+            _fp8_literal[(1, )](src, out, value)
+            assert out.cpu().tolist() == [1] + [code] * 31

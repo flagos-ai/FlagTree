@@ -184,23 +184,47 @@ def test_reduce_max(dtype_str, shape, axis, device):
     assert torch.equal(expected, actual)
 
 
+@triton.jit
+def _copy_descriptor(in_ptr, out_ptr, IM, IN, YM, YN, M_BLOCK: tl.constexpr, N_BLOCK: tl.constexpr,
+                     padding: tl.constexpr):
+    x_desc = tl.make_tensor_descriptor(in_ptr, shape=[IM, IN], strides=[IN, 1], block_shape=[M_BLOCK, N_BLOCK],
+                                       padding_option=padding)
+    out_desc = tl.make_tensor_descriptor(out_ptr, shape=[YM, YN], strides=[YN, 1], block_shape=[M_BLOCK, N_BLOCK])
+
+    moffset = tl.program_id(0) * M_BLOCK
+    noffset = tl.program_id(1) * N_BLOCK
+
+    value = x_desc.load([moffset, noffset])
+
+    out_desc.store([moffset, noffset], value)
+
+
+def test_tensor_descriptor_int8_partial_rows():
+    rows, tile_rows, cols = 9, 8, 32
+    grid = (triton.cdiv(rows, tile_rows), 1)
+    padded_rows = grid[0] * tile_rows
+    src = torch.full((padded_rows, cols), 37, dtype=torch.int8)
+    src[:rows] = torch.arange(rows * cols, dtype=torch.int32).to(torch.int8).reshape(rows, cols)
+    src_device = src.npu()
+
+    # Materialize all loaded lanes so an out-of-bounds load is observable.
+    loaded = torch.full_like(src, -91).npu()
+    _copy_descriptor[grid](src_device, loaded, rows, cols, padded_rows, cols, tile_rows, cols, "zero")
+    expected_load = torch.zeros_like(src)
+    expected_load[:rows] = src[:rows]
+    assert torch.equal(loaded.cpu(), expected_load)
+
+    # Store a full, nonzero tail tile into a descriptor with only one valid tail row.
+    expected_store = torch.full((padded_rows + 2, cols), 85, dtype=torch.int8)
+    stored = expected_store.npu()
+    expected_store[1:1 + rows] = src[:rows]
+    _copy_descriptor[grid](src_device, stored[1:], padded_rows, cols, rows, cols, tile_rows, cols, "zero")
+    assert torch.equal(stored.cpu(), expected_store)
+
+
 @pytest.mark.parametrize("dtype", ['float32', 'float16', 'bfloat16'])
 @pytest.mark.parametrize("padding", ["zero", "nan"])
 def test_tensor_descriptor_padding(dtype, padding):
-
-    @triton.jit
-    def device_tma_load(in_ptr, out_ptr, IM, IN, YM, YN, M_BLOCK: tl.constexpr, N_BLOCK: tl.constexpr,
-                        padding: tl.constexpr):
-        x_desc = tl.make_tensor_descriptor(in_ptr, shape=[IM, IN], strides=[IN, 1], block_shape=[M_BLOCK, N_BLOCK],
-                                           padding_option=padding)
-        out_desc = tl.make_tensor_descriptor(out_ptr, shape=[YM, YN], strides=[YN, 1], block_shape=[M_BLOCK, N_BLOCK])
-
-        moffset = tl.program_id(0) * M_BLOCK
-        noffset = tl.program_id(1) * N_BLOCK
-
-        value = x_desc.load([moffset, noffset])
-
-        out_desc.store([moffset, noffset], value)
 
     def alloc_fn(size: int, alignment: float, stream: float):
         return torch.ones(size, device="npu", dtype=torch.float32)
@@ -215,7 +239,7 @@ def test_tensor_descriptor_padding(dtype, padding):
     input_tensor = torch.arange(IM * IN, device="npu", dtype=torch_dtype).reshape(IM, IN)
     out_device_tma = torch.zeros((OM, ON), device="npu", dtype=torch_dtype)
     grid = (triton.cdiv(OM, M_BLOCK), triton.cdiv(ON, N_BLOCK))
-    device_tma_load[grid](input_tensor, out_device_tma, IM, IN, OM, ON, M_BLOCK, N_BLOCK, padding)
+    _copy_descriptor[grid](input_tensor, out_device_tma, IM, IN, OM, ON, M_BLOCK, N_BLOCK, padding)
     expected = torch.zeros((OM, ON), device="npu", dtype=torch_dtype)
     expected[0:IN, 0:IM] = input_tensor
     if padding == "nan":

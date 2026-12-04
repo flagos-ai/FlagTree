@@ -27,6 +27,7 @@ features are isolated here and can be extended independently.
 Author: Triton-Ascend Contributors
 """
 
+import sys
 import warnings
 import contextlib
 import numpy as np
@@ -158,6 +159,12 @@ class AscendInterpreterBuilder(InterpreterBuilder):
         # Import _patch_builtin from parent module
         from .interpreter import _patch_builtin
         self._patch_lang_ascend(fn)
+
+        # TLE re-exports Ascend builtins in a nested namespace. A kernel can
+        # import just tle, so this namespace is absent from its globals.
+        tle = sys.modules.get("triton.experimental.tle")
+        if tle is not None:
+            _patch_builtin(tle.dsa.ascend, self)
 
         # Patch all modules in fn's globals that might be extension modules
         for name, value in list(fn.__globals__.items()):
