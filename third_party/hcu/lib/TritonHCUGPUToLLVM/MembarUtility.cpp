@@ -19,11 +19,18 @@ void prepareMembarAnalysis(ModuleOp mod, bool annotateAsyncLoads) {
 
 void runMembarAnalysis(ModuleAllocation &allocation) {
   PhysicalSharedRegions sharedRegions(allocation.getModuleOp(), allocation);
+  runMembarAnalysis(allocation, sharedRegions);
+}
+
+void runMembarAnalysis(
+    ModuleAllocation &allocation, const PhysicalSharedRegions &sharedRegions,
+    llvm::function_ref<bool(Operation *, Operation *)> additionalFilter) {
   auto filter = [&](Operation *before, Operation *after) {
     // Waits publish their copies via barriers in the IR. A token alone cannot
     // prove that this particular copy has completed or that its slot is free.
     return (isLDSBarrierOp(before) && isLDSBarrierOp(after)) ||
-           sharedRegions.disjoint(before, after);
+           sharedRegions.disjoint(before, after) ||
+           (additionalFilter && additionalFilter(before, after));
   };
   ModuleMembarAnalysis analysis(&allocation, filter);
   analysis.run();

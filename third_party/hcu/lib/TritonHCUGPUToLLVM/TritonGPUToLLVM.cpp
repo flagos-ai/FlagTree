@@ -45,6 +45,10 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 
+namespace mlir::triton::HCU {
+LogicalResult verifyTargetMemoryOperations(ModuleOp mod, StringRef arch);
+}
+
 namespace mlir::triton {
 #define GEN_PASS_DEF_CONVERTTRITONHCUGPUTOLLVM
 #include "TritonHCUGPUToLLVM/Passes.h.inc"
@@ -52,6 +56,8 @@ namespace mlir::triton {
 
 using namespace mlir;
 
+#include "MatrixSharedCopy.h"
+#include "PhysicalSharedRegions.h"
 namespace {
 
 class TritonLLVMFunctionConversionTarget : public ConversionTarget {
@@ -81,6 +87,9 @@ public:
     addIllegalDialect<triton::TritonDialect>();
     addIllegalDialect<triton::gpu::TritonGPUDialect>();
     addIllegalDialect<triton::nvidia_gpu::TritonNvidiaGPUDialect>();
+    // Target memory ops must be legalized here. Partial conversion otherwise
+    // permits an unsupported HCU op to survive until LLVM translation.
+    addIllegalDialect<triton::hcugpu::TritonHCUGPUDialect>();
 #ifdef __TLE__
     addIllegalDialect<triton::tle::TleDialect>();
 #endif
@@ -182,6 +191,10 @@ struct ConvertTritonHCUGPUToLLVM
       return signalPassFailure();
     }
 
+    if (failed(triton::HCU::verifyTargetMemoryOperations(mod,
+                                                         targetInfo.getArch())))
+      return signalPassFailure();
+
     mlir::LowerToLLVMOptions option(context);
     option.overrideIndexBitwidth(32);
 
@@ -195,7 +208,12 @@ struct ConvertTritonHCUGPUToLLVM
     ModuleAllocation allocation(mod);
 
     HCU::prepareMembarAnalysis(mod, targetInfo.requiresAliasInfoForAsyncOps());
-    HCU::runMembarAnalysis(allocation);
+    HCU::PhysicalSharedRegions sharedRegions(mod, allocation);
+    HCU::MatrixSharedCopies sharedCopies(mod, sharedRegions,
+                                         targetInfo.getArch());
+    if (!sharedCopies.isValid())
+      return signalPassFailure();
+    HCU::runMembarAnalysis(allocation, sharedRegions);
 
     AMD::addWaitCntHCU(mod);
 
@@ -338,7 +356,8 @@ struct ConvertTritonHCUGPUToLLVM
                                             HCUBenefit);
     HCUBenefit += 1;
     HCU::populateMLSOpToLLVMPatterns(typeConverter, targetInfo, patterns,
-                                     axisInfoAnalysis, HCUBenefit);
+                                     axisInfoAnalysis, HCUBenefit,
+                                     sharedCopies);
 
     populatePatterns7(mlir::triton::populateReduceOpToLLVMPatterns,
                       commonBenefit);

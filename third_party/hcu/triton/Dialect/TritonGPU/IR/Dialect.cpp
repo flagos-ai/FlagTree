@@ -206,6 +206,8 @@ SmallVector<unsigned> getOrder(SharedEncodingTrait layout,
   if (auto sharedLayout = dyn_cast<AMDRotatingSharedEncodingAttr>(layout)) {
     return llvm::to_vector(sharedLayout.getOrder());
   }
+  if (auto mls = dyn_cast<HCUMlsSharedEncodingAttr>(layout))
+    return llvm::to_vector(mls.getOrder());
   llvm::report_fatal_error("Unimplemented usage of getOrder for MemDescType");
   return {};
 }

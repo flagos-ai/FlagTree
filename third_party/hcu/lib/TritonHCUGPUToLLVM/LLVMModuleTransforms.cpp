@@ -201,4 +201,588 @@ unsigned preserveBufferLoadByteOffsets(llvm::Module *module,
   return shifts.size();
 }
 
+namespace {
+// Use physical LDS objects rather than one scope for all DMA operations.
+// LLVM's AMDGPU wait pass tracks representative stores by complete AAInfo;
+// separate direct-G2L packets therefore need distinct scopes. This follows
+// AMDGPULowerModuleLDS's object-scope convention without changing any waits.
+struct LdsOffsetRange {
+  uint64_t low;
+  uint64_t high;
+};
+
+// Layout addresses combine masked bitfields and fragment additions. Recurse
+// through a bounded OR/add/sub tree before generic ValueTracking exhausts its
+// depth budget. KnownBits transfers model modular arithmetic; no no-wrap flags,
+// launch assumptions or frontend witnesses are required. Unknown expressions
+// and exhausted budgets retain their original conservative facts.
+static llvm::KnownBits getLdsIndexKnownBitsImpl(
+    llvm::Value *value, const llvm::DataLayout &layout, unsigned &budget,
+    llvm::DenseMap<llvm::Value *, llvm::KnownBits> &cache) {
+  if (auto found = cache.find(value); found != cache.end())
+    return found->second;
+  auto remember = [&](llvm::KnownBits bits) {
+    cache.try_emplace(value, bits);
+    return bits;
+  };
+  auto known = llvm::computeKnownBits(value, layout);
+  // A bound inside all LDS can still cross a smaller physical object.
+  // Refine nonconstant expressions within the node budget before partitioning.
+  if (!budget || known.isConstant())
+    return remember(known);
+  --budget;
+  // readfirstlane selects one lane's input without changing its bits. Bounds
+  // known for every possible input therefore also hold for that uniform copy
+  // address, before InstCombine propagates its demanded bits into the caller.
+  if (auto *call = llvm::dyn_cast<llvm::CallBase>(value))
+    if (call->getIntrinsicID() == llvm::Intrinsic::amdgcn_readfirstlane)
+      return remember(known.unionWith(getLdsIndexKnownBitsImpl(
+          call->getArgOperand(0), layout, budget, cache)));
+  // A layout can materialize a coordinate bit through select even when
+  // the address calculation has already constrained that bit. Use the same
+  // bounded analysis on equality operands before falling back to both arms.
+  if (auto *select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+    auto *compare = llvm::dyn_cast<llvm::ICmpInst>(select->getCondition());
+    if (compare && compare->isEquality() &&
+        compare->getOperand(0)->getType()->isIntegerTy()) {
+      auto lhs = getLdsIndexKnownBitsImpl(compare->getOperand(0), layout,
+                                          budget, cache);
+      auto rhs = getLdsIndexKnownBitsImpl(compare->getOperand(1), layout,
+                                          budget, cache);
+      bool different =
+          lhs.One.intersects(rhs.Zero) || rhs.One.intersects(lhs.Zero);
+      bool equal = lhs.isConstant() && rhs.isConstant() && lhs.One == rhs.One;
+      if (different || equal) {
+        bool takeTrue =
+            (compare->getPredicate() == llvm::ICmpInst::ICMP_EQ) == equal;
+        auto *arm = takeTrue ? select->getTrueValue() : select->getFalseValue();
+        return remember(known.unionWith(
+            getLdsIndexKnownBitsImpl(arm, layout, budget, cache)));
+      }
+    }
+    return remember(known);
+  }
+  auto *op = llvm::dyn_cast<llvm::Operator>(value);
+  if (!op)
+    return remember(known);
+  unsigned code = op->getOpcode();
+  if (code == llvm::Instruction::Shl || code == llvm::Instruction::LShr) {
+    auto *shift = llvm::dyn_cast<llvm::ConstantInt>(op->getOperand(1));
+    unsigned width = known.getBitWidth();
+    if (!shift || shift->getLimitedValue(width) >= width)
+      return remember(known);
+    unsigned amount = shift->getZExtValue();
+    auto input =
+        getLdsIndexKnownBitsImpl(op->getOperand(0), layout, budget, cache);
+    auto refined = input;
+    if (code == llvm::Instruction::Shl) {
+      refined.Zero =
+          (input.Zero << amount) | llvm::APInt::getLowBitsSet(width, amount);
+      refined.One = input.One << amount;
+    } else {
+      refined.Zero =
+          input.Zero.lshr(amount) | llvm::APInt::getHighBitsSet(width, amount);
+      refined.One = input.One.lshr(amount);
+    }
+    return remember(known.unionWith(refined));
+  }
+  if (code == llvm::Instruction::Mul) {
+    // Multiplication by a constant can hide disjoint shifted bitfields.
+    // Sum its set-bit shifts in modular arithmetic, without no-wrap flags.
+    auto *constant = llvm::dyn_cast<llvm::ConstantInt>(op->getOperand(1));
+    llvm::Value *input = op->getOperand(0);
+    if (!constant) {
+      constant = llvm::dyn_cast<llvm::ConstantInt>(op->getOperand(0));
+      input = op->getOperand(1);
+    }
+    if (!constant)
+      return remember(known);
+    auto lhs = getLdsIndexKnownBitsImpl(input, layout, budget, cache);
+    unsigned width = lhs.getBitWidth();
+    llvm::SmallVector<unsigned, 8> shifts;
+    for (unsigned bit = 0; bit < width; ++bit)
+      if (constant->getValue()[bit]) {
+        shifts.push_back(bit);
+        if (shifts.size() > budget)
+          return remember(known);
+      }
+    budget -= shifts.size();
+    llvm::KnownBits product(width);
+    product.Zero.setAllBits();
+    for (unsigned shift : shifts) {
+      auto term = lhs;
+      term.Zero =
+          (lhs.Zero << shift) | llvm::APInt::getLowBitsSet(width, shift);
+      term.One = lhs.One << shift;
+      product =
+          llvm::KnownBits::computeForAddSub(true, false, false, product, term);
+    }
+    return remember(known.unionWith(product));
+  }
+  if (code != llvm::Instruction::Or && code != llvm::Instruction::And &&
+      code != llvm::Instruction::Xor && code != llvm::Instruction::Add &&
+      code != llvm::Instruction::Sub)
+    return remember(known);
+  auto lhs = getLdsIndexKnownBitsImpl(op->getOperand(0), layout, budget, cache);
+  auto rhs = getLdsIndexKnownBitsImpl(op->getOperand(1), layout, budget, cache);
+  auto refined = lhs;
+  if (code == llvm::Instruction::Or)
+    refined |= rhs;
+  else if (code == llvm::Instruction::And) {
+    refined.Zero = lhs.Zero | rhs.Zero;
+    refined.One = lhs.One & rhs.One;
+  } else if (code == llvm::Instruction::Xor) {
+    refined.Zero = (lhs.Zero & rhs.Zero) | (lhs.One & rhs.One);
+    refined.One = (lhs.Zero & rhs.One) | (lhs.One & rhs.Zero);
+  } else
+    refined = llvm::KnownBits::computeForAddSub(code == llvm::Instruction::Add,
+                                                false, false, lhs, rhs);
+  return remember(known.unionWith(refined));
+}
+
+static llvm::KnownBits getLdsIndexKnownBits(llvm::Value *value,
+                                            const llvm::DataLayout &layout) {
+  // Layout expressions are DAGs: shared lane/warp terms must consume the
+  // bounded analysis budget only once. Cache only within this one query, so
+  // no result survives an IR mutation or changes another pointer's budget.
+  unsigned budget = 64;
+  llvm::DenseMap<llvm::Value *, llvm::KnownBits> cache;
+  return getLdsIndexKnownBitsImpl(value, layout, budget, cache);
+}
+
+static std::optional<LdsOffsetRange>
+getBoundedLdsOffset(llvm::Value *ptr, const llvm::DataLayout &layout,
+                    unsigned depth = 0) {
+  if (depth > 16 || !ptr->getType()->isPointerTy() ||
+      ptr->getType()->getPointerAddressSpace() != 3)
+    return std::nullopt;
+  if (auto *global = llvm::dyn_cast<llvm::GlobalVariable>(ptr)) {
+    if (global->getName() == "global_smem")
+      return LdsOffsetRange{0, 0};
+    return std::nullopt;
+  }
+  auto *gep = llvm::dyn_cast<llvm::GEPOperator>(ptr);
+  if (!gep)
+    return std::nullopt;
+  auto base = getBoundedLdsOffset(gep->getPointerOperand(), layout, depth + 1);
+  if (!base)
+    return std::nullopt;
+  llvm::SmallMapVector<llvm::Value *, llvm::APInt, 4> variables;
+  unsigned indexBits = layout.getIndexSizeInBits(3);
+  if (indexBits == 0 || indexBits > 64)
+    return std::nullopt;
+  llvm::APInt constant(indexBits, 0);
+  if (!gep->collectOffset(layout, indexBits, variables, constant))
+    return std::nullopt;
+  int64_t low = int64_t(base->low) + constant.getSExtValue();
+  int64_t high = int64_t(base->high) + constant.getSExtValue();
+  for (auto &[value, scale] : variables) {
+    if (!value->getType()->isIntegerTy() || scale.isNegative() ||
+        scale.getLimitedValue(65537) > 65536)
+      return std::nullopt;
+    llvm::KnownBits bits = getLdsIndexKnownBits(value, layout);
+    auto maximum = bits.getMaxValue();
+    // GEP indices are signed. Reject negative or wrapping index ranges.
+    if (!bits.Zero.isSignBitSet() || maximum.getActiveBits() > 16)
+      return std::nullopt;
+    low += bits.getMinValue().getZExtValue() * scale.getZExtValue();
+    high += maximum.getZExtValue() * scale.getZExtValue();
+    if (low < 0 || high >= 65536)
+      return std::nullopt;
+  }
+  if (low < 0 || high < low || high >= 65536)
+    return std::nullopt;
+  return LdsOffsetRange{uint64_t(low), uint64_t(high)};
+}
+
+static bool hasHcuAliasScope(llvm::MDNode *list, llvm::StringRef name,
+                             bool prefix = false) {
+  if (!list)
+    return false;
+  for (auto &operand : list->operands()) {
+    auto *scope = llvm::dyn_cast_or_null<llvm::MDNode>(operand.get());
+    if (!scope)
+      continue;
+    for (auto &field : scope->operands())
+      if (auto *text = llvm::dyn_cast_or_null<llvm::MDString>(field.get()))
+        if (prefix ? text->getString().starts_with(name)
+                   : text->getString() == name)
+          return true;
+  }
+  return false;
+}
+
+} // namespace
+
+unsigned annotateLdsObjectScopes(llvm::Module *module, const std::string &arch,
+                                 unsigned waveSize) {
+  if (arch != "gfx936" || waveSize != 64)
+    return 0;
+  unsigned changed = 0;
+  for (auto &fn : *module) {
+    uint64_t objectBytes = 4096;
+    struct Access {
+      llvm::Instruction *inst;
+      LdsOffsetRange range;
+      bool structured = false;
+    };
+    llvm::SmallVector<Access, 32> copies, reads;
+    llvm::SmallSetVector<uint64_t, 8> objects;
+    for (auto &block : fn)
+      for (auto &inst : block) {
+        auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+        auto *callee = call ? call->getCalledFunction() : nullptr;
+        llvm::Value *pointer = nullptr;
+        uint64_t bytes = 0;
+        bool raw = callee &&
+                   callee->getName() == "llvm.amdgcn.raw.ptr.buffer.load.lds" &&
+                   call->arg_size() == 7;
+        bool structured =
+            callee &&
+            callee->getName() == "llvm.amdgcn.struct.ptr.buffer.load.lds" &&
+            call->arg_size() == 8;
+        bool copy = raw || structured;
+        if (copy) {
+          if (!hasHcuAliasScope(
+                  inst.getMetadata(llvm::LLVMContext::MD_alias_scope),
+                  "hcug.AsyncCopies") &&
+              !hasHcuAliasScope(
+                  inst.getMetadata(llvm::LLVMContext::MD_alias_scope),
+                  "LDS bytes ", true))
+            continue;
+          auto *size =
+              llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(2));
+          if (!size ||
+              (size->getZExtValue() != 8 && size->getZExtValue() != 16) ||
+              (structured && size->getZExtValue() != 16))
+            continue; // Structured hardware footprint is verified for16B only.
+          pointer = call->getArgOperand(1);
+          // Byte width is per lane, as in AMD BufferEmitter::emitLoadToLds.
+          // The scalar dst selects a complete wave packet.
+          bytes = waveSize * size->getZExtValue();
+        } else {
+          if ((!hasHcuAliasScope(
+                   inst.getMetadata(llvm::LLVMContext::MD_alias_scope),
+                   "hcug.LocalLoads") &&
+               !hasHcuAliasScope(
+                   inst.getMetadata(llvm::LLVMContext::MD_alias_scope),
+                   "LDS reads")) ||
+              (!hasHcuAliasScope(
+                   inst.getMetadata(llvm::LLVMContext::MD_noalias),
+                   "hcug.AsyncCopies") &&
+               !hasHcuAliasScope(
+                   inst.getMetadata(llvm::LLVMContext::MD_noalias),
+                   "LDS bytes ", true)))
+            continue;
+          if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+            pointer = load->getPointerOperand();
+            auto size =
+                module->getDataLayout().getTypeStoreSize(load->getType());
+            if (size.isScalable() || size.getFixedValue() > 16)
+              continue;
+            bytes = size.getFixedValue();
+          } else if (callee &&
+                     (callee->getName() ==
+                          "llvm.hcu.ds.read.m32x16.b16.v4i32.p3" ||
+                      callee->getName() ==
+                          "llvm.hcu.ds.read.m32x16.b16.alt.v4i32.p3")) {
+            if (call->arg_size() != 2)
+              continue;
+            auto *mode =
+                llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
+            if (!mode || !mode->isZero())
+              continue;
+            pointer = call->getArgOperand(0);
+            // Normal and ALT both gather halfwords within an issuing
+            // lane's 16-byte row (the finite-read planner proves the
+            // distinct cross-lane permutations). Bound the union of all
+            // issuing-lane addresses plus [0,14].
+            // The range bounds all lanes, including native cross-lane reads.
+            bytes = 16;
+          }
+        }
+        if (!pointer || !bytes)
+          continue;
+        auto range = getBoundedLdsOffset(pointer, module->getDataLayout());
+        if (!range || range->high + bytes > 65536)
+          continue;
+        range->high += bytes; // high is now an exclusive access bound.
+        if (copy) {
+          bool fits4KiB = range->low / 4096 == (range->high - 1) / 4096;
+          bool full8KiB =
+              range->low % 8192 == 0 && range->high - range->low == 8192;
+          if (!fits4KiB && !full8KiB)
+            continue;
+          // Large tiles span a proven, aligned 8KiB region across all waves.
+          // Coarsening retains aliases; arbitrary crossing ranges still bail.
+          if (full8KiB)
+            objectBytes = 8192;
+          copies.push_back({&inst, *range, structured});
+        } else {
+          reads.push_back({&inst, *range});
+        }
+      }
+    // Storage extents survive descriptor lowering as standard assume bundles.
+    // They are granularity hints only: all exclusions below still come from
+    // the actual physical access bounds. In particular, dereferenceable does
+    // not mean noalias, and overlapping extents must share a scope.
+    llvm::SmallVector<LdsOffsetRange, 8> extents;
+    for (auto &block : fn)
+      for (auto &inst : block) {
+        auto *assume = llvm::dyn_cast<llvm::AssumeInst>(&inst);
+        if (!assume)
+          continue;
+        for (unsigned i = 0; i < assume->getNumOperandBundles(); ++i) {
+          auto bundle = assume->getOperandBundleAt(i);
+          if (bundle.getTagName() != "dereferenceable" ||
+              bundle.Inputs.size() != 2)
+            continue;
+          auto *size = llvm::dyn_cast<llvm::ConstantInt>(bundle.Inputs[1]);
+          if (!size || size->getLimitedValue(65537) > 65536 || size->isZero())
+            continue;
+          auto range =
+              getBoundedLdsOffset(bundle.Inputs[0], module->getDataLayout());
+          if (!range || range->high + size->getZExtValue() > 65536)
+            continue;
+          range->high += size->getZExtValue();
+          extents.push_back(*range);
+        }
+      }
+    const bool hasNarrowStructuredCopy =
+        objectBytes == 8192 && llvm::any_of(copies, [](const Access &copy) {
+          return copy.structured &&
+                 copy.range.low / 4096 == (copy.range.high - 1) / 4096;
+        });
+    if ((!extents.empty() || hasNarrowStructuredCopy) && !copies.empty() &&
+        !reads.empty()) {
+      llvm::SmallVector<LdsOffsetRange, 8> groups;
+      for (const auto &copy : copies) {
+        // Keep an independently bounded structured packet in its own slot
+        // even when another operand needs a wider object. Wider groups that
+        // overlap this slot still merge below.
+        const bool narrow =
+            hasNarrowStructuredCopy && copy.structured &&
+            copy.range.low / 4096 == (copy.range.high - 1) / 4096;
+        const uint64_t granularity = narrow ? 4096 : objectBytes;
+        const uint64_t base = copy.range.low / granularity * granularity;
+        LdsOffsetRange group{base, base + granularity};
+        const LdsOffsetRange *best = nullptr;
+        for (const auto &extent : extents)
+          if (extent.low <= copy.range.low && extent.high >= copy.range.high &&
+              (!best || extent.high - extent.low < best->high - best->low))
+            best = &extent;
+        if (best &&
+            (!narrow || (group.low <= best->low && best->high <= group.high)))
+          group = *best;
+        groups.push_back(group);
+      }
+      llvm::sort(groups, [](const auto &a, const auto &b) {
+        return a.low < b.low || (a.low == b.low && a.high < b.high);
+      });
+      llvm::SmallVector<LdsOffsetRange, 8> merged;
+      for (const auto &group : groups) {
+        if (!merged.empty() && group.low < merged.back().high)
+          merged.back().high = std::max(group.high, merged.back().high);
+        else
+          merged.push_back(group);
+      }
+      // Exceeding the hardware budget or having no useful distinction takes
+      // the original conservative path below. Never truncate a scope list.
+      if (merged.size() >= 2 && merged.size() <= 8) {
+        llvm::MDBuilder metadata(module->getContext());
+        auto *domain =
+            metadata.createAnonymousAliasScopeDomain("gfx936 LDS objects");
+        llvm::SmallVector<llvm::MDNode *, 8> scopes;
+        for (const auto &group : merged)
+          scopes.push_back(metadata.createAnonymousAliasScope(
+              domain, "LDS bytes " + std::to_string(group.low) + ".." +
+                          std::to_string(group.high)));
+        auto *localScope =
+            metadata.createAnonymousAliasScope(domain, "LDS reads");
+        auto *localList = llvm::MDNode::get(module->getContext(), {localScope});
+        for (auto &copy : copies) {
+          for (unsigned i = 0; i < merged.size(); ++i)
+            if (merged[i].low <= copy.range.low &&
+                merged[i].high >= copy.range.high) {
+              copy.inst->setMetadata(
+                  llvm::LLVMContext::MD_alias_scope,
+                  llvm::MDNode::get(module->getContext(), {scopes[i]}));
+              ++changed;
+              break;
+            }
+        }
+        for (auto &read : reads) {
+          llvm::SmallVector<llvm::Metadata *, 8> disjoint;
+          for (unsigned i = 0; i < merged.size(); ++i)
+            if (merged[i].high <= read.range.low ||
+                merged[i].low >= read.range.high)
+              disjoint.push_back(scopes[i]);
+          if (disjoint.empty())
+            continue;
+          read.inst->setMetadata(llvm::LLVMContext::MD_alias_scope, localList);
+          read.inst->setMetadata(
+              llvm::LLVMContext::MD_noalias,
+              llvm::MDNode::get(module->getContext(), disjoint));
+          ++changed;
+        }
+        continue;
+      }
+    }
+    for (const auto &copy : copies)
+      objects.insert(copy.range.low / objectBytes);
+    // LLVM18 reserves eight object-score slots. Coarsen proven byte ranges
+    // when 4KiB partitions exceed that budget; merging regions only reduces
+    // alias precision. Unsupported dynamic addresses retain conservative
+    // scopes.
+    llvm::DenseMap<uint64_t, uint64_t> representatives;
+    unsigned scopeCount = objects.size();
+    if (objects.size() > 8) {
+      // Objects indistinguishable to every proven read can share a scoreboard
+      // slot without losing any of that read-disjointness information.
+      llvm::SmallVector<llvm::SmallVector<uint8_t, 32>, 8> patterns;
+      llvm::SmallVector<uint64_t, 8> leaders;
+      for (uint64_t object : objects) {
+        llvm::SmallVector<uint8_t, 32> pattern;
+        for (const auto &read : reads)
+          pattern.push_back((object + 1) * objectBytes <= read.range.low ||
+                            object * objectBytes >= read.range.high);
+        unsigned group = 0;
+        while (group < patterns.size() && patterns[group] != pattern)
+          ++group;
+        if (group == patterns.size()) {
+          patterns.push_back(std::move(pattern));
+          leaders.push_back(object);
+        }
+        representatives[object] = leaders[group];
+      }
+      scopeCount = leaders.size();
+    }
+    if (scopeCount > 8) {
+      representatives.clear();
+      objectBytes = 8192;
+      objects.clear();
+      for (const auto &copy : copies)
+        objects.insert(copy.range.low / objectBytes);
+      scopeCount = objects.size();
+    }
+    if (scopeCount < 2 || scopeCount > 8 || reads.empty())
+      continue;
+    bool useful = llvm::any_of(reads, [&](const Access &read) {
+      return llvm::any_of(objects, [&](uint64_t object) {
+        return (object + 1) * objectBytes <= read.range.low ||
+               object * objectBytes >= read.range.high;
+      });
+    });
+    if (!useful)
+      continue;
+    llvm::MDBuilder metadata(module->getContext());
+    auto *domain =
+        metadata.createAnonymousAliasScopeDomain("gfx936 LDS objects");
+    llvm::DenseMap<uint64_t, llvm::MDNode *> scopes;
+    llvm::DenseMap<uint64_t, llvm::MDNode *> groupScopes;
+    for (auto object : objects) {
+      uint64_t leader = representatives.count(object)
+                            ? representatives.lookup(object)
+                            : object;
+      auto *&scope = groupScopes[leader];
+      if (!scope)
+        scope = metadata.createAnonymousAliasScope(
+            domain,
+            "LDS group led by bytes " + std::to_string(leader * objectBytes));
+      scopes[object] = scope;
+    }
+    auto *localScope = metadata.createAnonymousAliasScope(domain, "LDS reads");
+    auto *localList = llvm::MDNode::get(module->getContext(), {localScope});
+    for (auto &copy : copies) {
+      auto *scope = scopes.lookup(copy.range.low / objectBytes);
+      copy.inst->setMetadata(llvm::LLVMContext::MD_alias_scope,
+                             llvm::MDNode::get(module->getContext(), {scope}));
+      ++changed;
+    }
+    for (auto &read : reads) {
+      llvm::SmallVector<llvm::Metadata *, 8> disjoint;
+      for (auto object : objects)
+        if ((object + 1) * objectBytes <= read.range.low ||
+            object * objectBytes >= read.range.high)
+          if (!llvm::is_contained(disjoint, scopes.lookup(object)))
+            disjoint.push_back(scopes.lookup(object));
+      if (disjoint.empty())
+        continue;
+      read.inst->setMetadata(llvm::LLVMContext::MD_alias_scope, localList);
+      read.inst->setMetadata(llvm::LLVMContext::MD_noalias,
+                             llvm::MDNode::get(module->getContext(), disjoint));
+      ++changed;
+    }
+  }
+  return changed;
+}
+
+// DTK groups LDS DMA writes by AAMDNodes but keeps one pointer per group.
+// BasicAA can disambiguate a read from that representative even when it reads
+// another fragment of the same group. The wait pass then falls back to its
+// general LDS slot and unnecessarily drains future buffers. Forget only the
+// first DMA pointer's provenance, retaining the scoped-noalias contract and
+// BasicAA everywhere else. A tied empty asm preserves all 32 pointer bits;
+// it does not assert non-aliasing or remove any explicit synchronization.
+unsigned preserveLdsDmaAliasScopes(llvm::Module *module,
+                                   const std::string &arch) {
+  if (arch != "gfx936" || module->getDataLayout().getPointerSizeInBits(3) != 32)
+    return 0;
+  auto *i32 = llvm::Type::getInt32Ty(module->getContext());
+  auto *type = llvm::FunctionType::get(i32, {i32}, false);
+  auto *identity = llvm::InlineAsm::get(type, "", "=v,0", false);
+  unsigned changed = 0;
+  for (auto &fn : *module) {
+    llvm::SmallVector<llvm::AAMDNodes, 8> seen;
+    for (auto &block : fn)
+      for (auto &inst : block) {
+        auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+        auto *callee = call ? call->getCalledFunction() : nullptr;
+        if (!callee || call->getNumOperandBundles())
+          continue;
+        auto name = callee->getName();
+        bool raw = (name == "llvm.amdgcn.raw.ptr.buffer.load.lds" ||
+                    name.starts_with("llvm.amdgcn.raw.ptr.buffer.load.lds.")) &&
+                   call->arg_size() == 7;
+        bool structured =
+            (name == "llvm.amdgcn.struct.ptr.buffer.load.lds" ||
+             name.starts_with("llvm.amdgcn.struct.ptr.buffer.load.lds.")) &&
+            call->arg_size() == 8;
+        // Both typed DMA forms carry the exact same 32-bit LDS operand.
+        // Preserve the existing scope contract and all raw-path behavior.
+        if (!raw && !structured)
+          continue;
+        auto *ptr = call->getArgOperand(1);
+        auto *ptrType = llvm::dyn_cast<llvm::PointerType>(ptr->getType());
+        auto aa = call->getAAMetadata();
+        if (!ptrType || ptrType->getAddressSpace() != 3 || !aa.Scope ||
+            std::find(seen.begin(), seen.end(), aa) != seen.end())
+          continue;
+        seen.push_back(aa);
+        // Avoid adding another identity if this module is visited again.
+        if (auto *cast = llvm::dyn_cast<llvm::IntToPtrInst>(ptr))
+          if (auto *opaque =
+                  llvm::dyn_cast<llvm::CallInst>(cast->getOperand(0)))
+            if (auto *code =
+                    llvm::dyn_cast<llvm::InlineAsm>(opaque->getCalledOperand()))
+              if (code->getAsmString().empty() &&
+                  code->getConstraintString() == "=v,0" &&
+                  !code->hasSideEffects() && !opaque->getNumOperandBundles() &&
+                  opaque->arg_size() == 1 && opaque->getType() == i32 &&
+                  opaque->getArgOperand(0)->getType() == i32)
+                continue;
+        llvm::IRBuilder<> builder(call);
+        builder.SetCurrentDebugLocation(llvm::DebugLoc());
+        auto *address =
+            builder.CreatePtrToInt(ptr, i32, "lds.dma.alias.address");
+        auto *opaque =
+            builder.CreateCall(identity, {address}, "lds.dma.alias.opaque");
+        call->setArgOperand(
+            1, builder.CreateIntToPtr(opaque, ptrType, "lds.dma.alias.ptr"));
+        ++changed;
+      }
+  }
+  return changed;
+}
+
 } // namespace mlir::triton::HCU
