@@ -19,6 +19,8 @@
 # SOFTWARE.
 
 # flagtree tle
+from ..primitives import _EXPORT_BUFFER_ACCESS_ALIASES
+
 from . import mthreads
 from .core import (
     range,
@@ -36,6 +38,8 @@ from .core import (
     wgmma,
     wgmma_wait,
     set_layout,
+    tensor_map_fenceproxy_acquire,
+    reinterpret_tensor_map,
 )
 from .types import (layout, distributed_encoding, BlockEncoding, MmaEncoding, DotOperandEncoding, SlicedEncoding,
                     shared_layout, swizzled_shared_layout, tensor_memory_layout, nv_mma_shared_layout, scope,
@@ -60,6 +64,8 @@ __all__ = [
     "wgmma",
     "wgmma_wait",
     "set_layout",
+    "tensor_map_fenceproxy_acquire",
+    "reinterpret_tensor_map",
     "storage_kind",
     "layout",
     "distributed_encoding",
@@ -82,3 +88,8 @@ __all__ = [
     "smem",
     "tmem",
 ]
+
+if _EXPORT_BUFFER_ACCESS_ALIASES:
+    from .core import store_tensor, to_tensor
+
+    __all__ += ["to_tensor", "store_tensor"]

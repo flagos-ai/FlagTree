@@ -16,6 +16,7 @@ config.python_executable = "@Python3_EXECUTABLE@"
 config.enable_bindings_python = @MLIR_ENABLE_BINDINGS_PYTHON@
 config.flagtree_common_ir_enabled = @FLAGTREE_COMMON_IR_ENABLED@
 config.flagtree_keep_smem_read_order_enabled = @FLAGTREE_KEEP_SMEM_READ_ORDER_ENABLED@
+config.flagtree_reorder_loop_loads_enabled = @FLAGTREE_REORDER_LOOP_LOADS_ENABLED@
 
 
 import lit.llvm

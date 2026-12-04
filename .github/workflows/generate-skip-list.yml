@@ -1,0 +1,328 @@
+# Copyright 2025-     FlagOS Contributors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+name: Generate-Skip-List
+
+# Generates FlagGems CI skip lists on the self-hosted runners.
+#
+# This is an *additional* entry point: generate_skip_list.py can still be run
+# by hand on a runner exactly as before, and this workflow only passes ordinary
+# CLI flags to it. The single workflow-specific value is --work-dir, pinned so
+# the artifact path is known ahead of time.
+#
+# Division of labour:
+#   workflow          -> clones and installs FlagTree
+#   generate_skip_list.py -> clones FlagGems (--flaggems-ref), runs the rounds
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      BACKENDS:
+        description: >-
+          Comma-separated backends, or "all" for every supported backend.
+          Supported: amd, enflame, hcu, iluvatar, metax, mthreads, nvidia,
+          ppu, tsingmicro, xpu.
+        required: true
+        default: 'amd,enflame,hcu,iluvatar,metax,mthreads,nvidia,ppu,tsingmicro,xpu'
+      RUNNER_OVERRIDES:
+        description: >-
+          Pick which runner a backend is generated on, as
+          "<backend>=<runner-label>" pairs, comma-separated, e.g.
+          "hcu=hcu3.6-bw1100". Some backends have several runners differing
+          in hardware or python version; they still share one
+          skip_list/<backend>.yaml, so this selects the machine the detection
+          runs on, it does not produce a second list. Leave empty to use each
+          backend's default runner.
+        required: false
+        default: ''
+      FLAGGEMS_REF:
+        description: >-
+          FlagGems tag/branch. With REPO_KIND=flaggems this is the library
+          under test; with flaggems-vllm it is the flag_gems dependency that
+          flaggems_vllm imports.
+        required: true
+        default: 'v5.5.0.dev1'
+      FLAGGEMS_URL:
+        description: 'FlagGems git URL'
+        required: false
+        default: 'https://github.com/flagos-ai/FlagGems.git'
+      REPO_KIND:
+        description: 'Operator library kind: flaggems or flaggems-vllm (case-insensitive)'
+        required: false
+        default: 'flaggems'
+      FLAGGEMS_VLLM_REF:
+        description: >-
+          FlagGems-vllm tag/branch to test. Required when REPO_KIND is
+          flaggems-vllm; ignored otherwise.
+        required: false
+        default: ''
+      FLAGGEMS_VLLM_URL:
+        description: 'FlagGems-vllm git URL'
+        required: false
+        default: 'https://github.com/flagos-ai/FlagGems-vllm.git'
+      FLAGTREE_REF:
+        description: 'FlagTree branch/tag to check out and install'
+        required: false
+        default: 'main'
+      WINDOW_SIZE:
+        description: 'W: look-ahead window for cascade detection'
+        required: false
+        default: '10'
+      WINDOW_THRESHOLD:
+        description: 'T: fail rate in the window that marks a cascade source'
+        required: false
+        default: '0.8'
+      FLAKY_ROUNDS:
+        description: 'Consecutive clean rounds required to finish Phase 2'
+        required: false
+        default: '20'
+      MAX_DETECTION_ROUNDS:
+        description: 'Total round budget shared by Phase 1 and Phase 2'
+        required: false
+        default: '60'
+      SOURCE_RUN_ID:
+        description: >-
+          Reuse the artifacts of a previous run instead of regenerating. Set
+          this together with OPEN_PR to commit a list you already reviewed,
+          skipping the hour-long generation.
+        required: false
+        default: ''
+      OPEN_PR:
+        description: >-
+          Open a PR with the skip lists. Leave off to only upload them as
+          artifacts and review the result first.
+        type: boolean
+        required: false
+        default: false
+      PUBLISH_BASELINE:
+        description: >-
+          Also publish the final round as the FlagGems baseline on the runner,
+          replacing ~/flaggems_ci/Baseline/best_<library>_<tag>. Only applies to
+          backends whose generation succeeded, and is ignored when SOURCE_RUN_ID
+          is set (no rounds are run in that mode).
+        type: boolean
+        required: false
+        default: false
+
+# Three ways to use this workflow:
+#
+#   1. Generate + review      SOURCE_RUN_ID=''     OPEN_PR=false
+#        Runs every round, uploads artifacts, opens nothing. Inspect the
+#        artifact, then use mode 2 to commit exactly what you reviewed.
+#
+#   2. Commit a reviewed list SOURCE_RUN_ID=<id>   OPEN_PR=true
+#        Skips generation entirely: downloads that run's artifacts and opens
+#        the PR. Takes seconds, and the committed content is byte-identical to
+#        what was reviewed.
+#
+#   3. Generate + commit      SOURCE_RUN_ID=''     OPEN_PR=true
+#        Generates and opens the PR in one go.
+#
+# Generation is skipped whenever SOURCE_RUN_ID is set, so a typo'd run id
+# fails fast at the download step instead of silently re-running for an hour.
+#
+# PUBLISH_BASELINE is orthogonal to the three modes, but only has an effect in
+# modes 1 and 3: mode 2 runs no rounds, so there is no log directory to publish.
+#
+# RUNNER_OVERRIDES likewise only affects modes 1 and 3. A backend with several
+# runners (hcu3.6 and hcu3.6-bw1100 differ in hardware; ascend's runners differ
+# in hardware and python version) still produces one skip_list/<backend>.yaml,
+# shared by all of them: the override selects the machine the detection runs
+# on, it does not produce a per-runner list. The chosen runner is recorded as
+# the first line of the generated YAML, since nothing else says which variant
+# the list came from.
+
+
+jobs:
+  # ---------------------------------------------------------------------
+  # Emit this branch's backend map, then hand everything else to the
+  # shared template. The map is the only part that differs per branch:
+  # main carries the Triton 3.6 backends that have gems-test/baseline
+  # workflows, triton_v3.5.x carries ascend. It is built in Python rather
+  # than written as literal JSON so the build recipes stay readable and
+  # the shared runtime snippets below are defined once.
+  # ---------------------------------------------------------------------
+  backend-map:
+    runs-on: ubuntu-latest
+    if: ${{ github.repository == 'flagos-ai/flagtree' }}
+    outputs:
+      map: ${{ steps.emit.outputs.map }}
+    steps:
+      - name: Emit backend map
+        id: emit
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          INSTALL = "MAX_JOBS=32 python3 -m pip install . --no-build-isolation -v"
+
+          # tsingmicro's triton driver reads these at import time, so the same
+          # env must be present on every test round, not only during the build.
+          # Shared between build_cmd and test_env to avoid drift.
+          TSM_RUNTIME = (
+              "export TX8_DEPS_ROOT=~/.flagtree/tsingmicro/tx8_deps\n"
+              "export LLVM_SYSPATH=~/.flagtree/tsingmicro/tsingmicro-llvm22\n"
+              "export LLVM_BINARY_DIR=${LLVM_SYSPATH}/bin\n"
+              "export PYTHONPATH=${LLVM_SYSPATH}/python_packages/mlir_core:$PYTHONPATH\n"
+              "export LD_LIBRARY_PATH=$TX8_DEPS_ROOT/lib:$LD_LIBRARY_PATH\n"
+              "export PATH=${LLVM_BINARY_DIR}:${PATH}"
+          )
+
+          # iluvatar needs its corex libs (and a libgomp preload on aarch64)
+          # present when the backend loads during tests. Copied verbatim from
+          # iluvatar3.6-gems-test.yml's flaggems-pre-command.
+          ILUVATAR_RUNTIME = (
+              "export LD_LIBRARY_PATH=/usr/local/corex-4.5.0/lib64/:${LD_LIBRARY_PATH}\n"
+              'if [[ "$(uname -m)" == "aarch64" ]]; then\n'
+              "  libgomp_path=$(find /usr/lib /usr/lib64 /lib /lib64 -type f "
+              "-name 'libgomp.so*' 2>/dev/null | head -n 1)\n"
+              '  if [[ -n "$libgomp_path" ]]; then\n'
+              '    export LD_PRELOAD="$libgomp_path${LD_PRELOAD:+:$LD_PRELOAD}"\n'
+              "  fi\n"
+              "fi"
+          )
+
+          # build_cmd: run once in the build step.
+          # test_env (optional): runtime-only env sourced before every test
+          #   round via --pre-command, mirroring the gems-test template's
+          #   flaggems-pre-command. Omit it when the build leaves nothing the
+          #   runtime needs (the common case: ppu, mthreads, xpu, ...).
+          BACKENDS = {
+              "xpu": {
+                  "runner": "xpu3.6",
+                  "gpu_env": "CUDA_VISIBLE_DEVICES",
+                  "build_cmd": f"export FLAGTREE_BACKEND=xpu\n{INSTALL}",
+              },
+              "amd": {
+                  "runner": "amd3.6",
+                  "gpu_env": "HIP_VISIBLE_DEVICES",
+                  "build_cmd": f"source ~/env-3.6.sh\nexport FLAGTREE_BACKEND=amd\n{INSTALL}",
+              },
+              "nvidia": {
+                  "runner": "nvidia3.6",
+                  "gpu_env": "CUDA_VISIBLE_DEVICES",
+                  # nvidia is the default backend: no FLAGTREE_BACKEND needed.
+                  "build_cmd": f"source ~/env-3.6.sh\n{INSTALL}",
+              },
+              "mthreads": {
+                  "runner": "mthreads3.6",
+                  "gpu_env": "MUSA_VISIBLE_DEVICES",
+                  "build_cmd": f"export FLAGTREE_BACKEND=mthreads\n{INSTALL}",
+              },
+              "metax": {
+                  "runner": "metax3.6",
+                  "gpu_env": "MACA_VISIBLE_DEVICES",
+                  "build_cmd": f"export FLAGTREE_BACKEND=metax\n{INSTALL}",
+              },
+              "ppu": {
+                  "runner": "ppu3.6",
+                  "gpu_env": "CUDA_VISIBLE_DEVICES",
+                  "build_cmd": f"export FLAGTREE_BACKEND=ppu\n{INSTALL}",
+              },
+              "iluvatar": {
+                  "runner": "iluvatar3.6",
+                  "gpu_env": "CUDA_VISIBLE_DEVICES",
+                  "build_cmd": (
+                      "export FLAGTREE_BACKEND=iluvatar\n"
+                      "export TRITON_OFFLINE_BUILD=1\n"
+                      "export TRITON_BUILD_PROTON=OFF\n"
+                      "export USE_FLAGCX=ON\n"
+                      "export FLAGCX_RECOMPILE=ON\n"
+                      "export FLAGCX_CACHE=clean\n"
+                      'export FLAGCX_ILUVATAR_CLANG="${FLAGCX_ILUVATAR_CLANG:-$(command -v clang)}"\n'
+                      'export FLAGCX_ILUVATAR_SDK="${FLAGCX_ILUVATAR_SDK:-$(dirname "$(dirname "$(realpath "$FLAGCX_ILUVATAR_CLANG")")")}"\n'
+                      f"{INSTALL}"
+                  ),
+                  # Runtime only: both iluvatar3.6-build-and-test.yml and
+                  # iluvatar3.6-gems-test.yml set corex/libgomp in their test
+                  # steps, never in the build. Keep it out of build_cmd.
+                  "test_env": ILUVATAR_RUNTIME,
+              },
+              "hcu": {
+                  "runner": "hcu3.6",
+                  "gpu_env": "HIP_VISIBLE_DEVICES",
+                  "build_cmd": f"export FLAGTREE_BACKEND=hcu\n{INSTALL}",
+              },
+              "enflame": {
+                  "runner": "enflame3.6-gcu300",
+                  "gpu_env": "TOPS_VISIBLE_DEVICES",
+                  "build_cmd": (
+                      "python3 -m pip uninstall -y triton --break-system-packages\n"
+                      "python3 -m pip uninstall -y triton_gcu --break-system-packages\n"
+                      "export FLAGTREE_BACKEND=enflame\n"
+                      "MAX_JOBS=32 python3 -m pip install . --no-build-isolation -v "
+                      "--break-system-packages"
+                  ),
+              },
+              "tsingmicro": {
+                  "runner": "tsingmicro3.6",
+                  "gpu_env": "TXDA_VISIBLE_DEVICES",
+                  "build_cmd": (
+                      "export FLAGTREE_BACKEND=tsingmicro\n"
+                      'export TRITON_APPEND_CMAKE_ARGS="-DCMAKE_BUILD_TYPE=Release"\n'
+                      f"{TSM_RUNTIME}\n"
+                      "python3 -m pip install . --no-build-isolation -v"
+                  ),
+                  "test_env": TSM_RUNTIME,
+              },
+          }
+
+          out = json.dumps(BACKENDS)
+          print(f"Backend map: {out}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"map={out}\n")
+          PY
+
+  run:
+    needs: backend-map
+    # A called workflow can only downgrade the caller's GITHUB_TOKEN
+    # permissions, never elevate them, so the template's open-pr job needs
+    # these granted here. Without them the run fails at startup with
+    # "The nested job 'open-pr' is requesting 'actions: read, contents:
+    # write, pull-requests: write', only 'contents: read' is allowed".
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    uses: flagos-ai/FlagTree/.github/workflows/template-generate-skip-list.yml@main
+    with:
+      backend-map: ${{ needs.backend-map.outputs.map }}
+      BACKENDS: ${{ inputs.BACKENDS }}
+      RUNNER_OVERRIDES: ${{ inputs.RUNNER_OVERRIDES }}
+      FLAGGEMS_REF: ${{ inputs.FLAGGEMS_REF }}
+      FLAGGEMS_URL: ${{ inputs.FLAGGEMS_URL }}
+      REPO_KIND: ${{ inputs.REPO_KIND }}
+      FLAGGEMS_VLLM_REF: ${{ inputs.FLAGGEMS_VLLM_REF }}
+      FLAGGEMS_VLLM_URL: ${{ inputs.FLAGGEMS_VLLM_URL }}
+      FLAGTREE_REF: ${{ inputs.FLAGTREE_REF }}
+      WINDOW_SIZE: ${{ inputs.WINDOW_SIZE }}
+      WINDOW_THRESHOLD: ${{ inputs.WINDOW_THRESHOLD }}
+      FLAKY_ROUNDS: ${{ inputs.FLAKY_ROUNDS }}
+      MAX_DETECTION_ROUNDS: ${{ inputs.MAX_DETECTION_ROUNDS }}
+      SOURCE_RUN_ID: ${{ inputs.SOURCE_RUN_ID }}
+      OPEN_PR: ${{ inputs.OPEN_PR }}
+      PUBLISH_BASELINE: ${{ inputs.PUBLISH_BASELINE }}
+    # BOT_PAT_TOKEN is required to push under .github/workflows/; inherit also
+    # carries the Feishu credentials other steps may use.
+    secrets: inherit

@@ -27,6 +27,7 @@
 #ifdef __FLAGTREE_COMMON_IR__
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "tle/include/CommonIRToTTGIR/Passes.h"
 #endif // __FLAGTREE_COMMON_IR__
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
@@ -152,6 +153,19 @@ void init_triton_tle_ir(py::module &&m) {
 
   // Add TLE extensions to the existing TritonOpBuilder class
   builder_cls
+      .def("create_tle_gpu_tensor_map_fenceproxy_acquire",
+           [](TritonOpBuilder &self, Value descriptor) {
+             self.create<ttng::TensormapFenceproxyAcquireOp>(descriptor);
+           })
+      .def("create_tle_gpu_reinterpret_tensor_map",
+           [](TritonOpBuilder &self, Value descriptor, Type blockType,
+              bool isSigned) -> Value {
+             auto descriptorType = tt::TensorDescType::get(
+                 self.getContext(), cast<RankedTensorType>(blockType),
+                 isSigned);
+             return self.create<ttng::ReinterpretTensorDescOp>(descriptorType,
+                                                               descriptor);
+           })
       // TLE-Lite
       .def(
           "create_extract_tile",
@@ -552,8 +566,8 @@ void init_triton_tle_ir(py::module &&m) {
              return op.getResult();
            })
       .def("create_tile_copy",
-           [](TritonOpBuilder &self, Value &src, Value &dst,
-              bool interNoAlias) -> void {
+           [](TritonOpBuilder &self, Value &src, Value &dst, bool interNoAlias,
+              bool isAsync) -> void {
              auto op = self.create<tile::CopyOp>(
                  src, dst, /*engine=*/tile::EngineAttr(),
                  /*src_layout=*/
@@ -565,8 +579,29 @@ void init_triton_tle_ir(py::module &&m) {
              if (interNoAlias)
                op->setAttr("inter_no_alias",
                            self.getBuilder().getBoolAttr(true));
+             if (isAsync)
+               op->setAttr("tle.async", self.getBuilder().getUnitAttr());
+           })
+      .def("create_masked_tile_copy",
+           [](TritonOpBuilder &self, Value src, Value dst, Value mask,
+              Value other) {
+             SmallVector<Value, 2> predication{mask};
+             if (other)
+               predication.push_back(other);
+             self.create<tile::CopyOp>(
+                 src, dst, predication, tile::EngineAttr(),
+                 tile::LayoutAttr::get(self.getBuilder().getContext(),
+                                       tile::Layout::ND),
+                 tile::NZLayoutAttr(), UnitAttr(), StringAttr());
            })
       .def("create_tile_get_memdesc",
+           [](TritonOpBuilder &self, Type resultTy, Value source) -> Value {
+             return self
+                 .create<UnrealizedConversionCastOp>(TypeRange{resultTy},
+                                                     ValueRange{source})
+                 .getResult(0);
+           })
+      .def("create_tile_buffer_from_memdesc",
            [](TritonOpBuilder &self, Type resultTy, Value source) -> Value {
              return self
                  .create<UnrealizedConversionCastOp>(TypeRange{resultTy},
@@ -595,6 +630,10 @@ void init_triton_tle_ir(py::module &&m) {
                  builder.getI64ArrayAttr(strides));
              op->setAttr("tle.gpu_layout", targetLayout);
              return op.getResult();
+           })
+      .def("create_tile_storage_view",
+           [](TritonOpBuilder &self, Type resultTy, Value src) -> Value {
+             return self.create<tile::ToTensorOp>(resultTy, src).getResult();
            })
       .def("create_tile_to_tensor",
            [](TritonOpBuilder &self, Value &src, bool /*writable*/) -> Value {
@@ -783,7 +822,7 @@ void init_triton_tle_ir(py::module &&m) {
            [](TritonOpBuilder &self, std::vector<Value> fields,
               int32_t capacity, const std::string &scope,
               const std::string &pipeName, std::vector<std::string> fieldNames,
-              std::vector<std::string> readerNames, bool oneShot) -> void {
+              std::vector<std::string> readerNames, bool oneShot) -> Value {
              auto &builder = self.getBuilder();
              SmallVector<Attribute> fieldNameAttrs;
              fieldNameAttrs.reserve(fieldNames.size());
@@ -802,16 +841,17 @@ void init_triton_tle_ir(py::module &&m) {
              BoolAttr oneShotAttr;
              if (oneShot)
                oneShotAttr = builder.getBoolAttr(true);
-             self.create<tle::PipeCreateOp>(
-                 fields, builder.getI32IntegerAttr(capacity),
+             return self.create<tle::PipeCreateOp>(
+                 builder.getI32Type(), fields,
+                 builder.getI32IntegerAttr(capacity),
                  builder.getStringAttr(scope), pipeNameAttr,
                  builder.getArrayAttr(fieldNameAttrs), readerNamesAttr,
                  oneShotAttr);
            })
       .def("create_pipe_writer_acquire",
-           [](TritonOpBuilder &self, std::vector<Value> fields, Value stage,
-              Value phase, int32_t capacity, const std::string &scope,
-              const std::string &pipeName,
+           [](TritonOpBuilder &self, Value identity, std::vector<Value> fields,
+              Value stage, Value phase, int32_t capacity,
+              const std::string &scope, const std::string &pipeName,
               std::vector<std::string> fieldNames) -> void {
              auto &builder = self.getBuilder();
              SmallVector<Attribute> fieldNameAttrs;
@@ -822,13 +862,14 @@ void init_triton_tle_ir(py::module &&m) {
              if (!pipeName.empty())
                pipeNameAttr = builder.getStringAttr(pipeName);
              self.create<tle::PipeWriterAcquireOp>(
-                 fields, stage, phase, builder.getI32IntegerAttr(capacity),
+                 identity, fields, stage, phase,
+                 builder.getI32IntegerAttr(capacity),
                  builder.getStringAttr(scope), pipeNameAttr,
                  builder.getArrayAttr(fieldNameAttrs));
            })
       .def("create_pipe_writer_commit",
-           [](TritonOpBuilder &self, std::vector<Value> fields, Value stage,
-              int32_t capacity, const std::string &scope,
+           [](TritonOpBuilder &self, Value identity, std::vector<Value> fields,
+              Value stage, int32_t capacity, const std::string &scope,
               const std::string &pipeName,
               std::vector<std::string> fieldNames) -> void {
              auto &builder = self.getBuilder();
@@ -840,14 +881,14 @@ void init_triton_tle_ir(py::module &&m) {
              if (!pipeName.empty())
                pipeNameAttr = builder.getStringAttr(pipeName);
              self.create<tle::PipeWriterCommitOp>(
-                 fields, stage, builder.getI32IntegerAttr(capacity),
+                 identity, fields, stage, builder.getI32IntegerAttr(capacity),
                  builder.getStringAttr(scope), pipeNameAttr,
                  builder.getArrayAttr(fieldNameAttrs));
            })
       .def("create_pipe_writer_close",
-           [](TritonOpBuilder &self, std::vector<Value> fields, Value stage,
-              Value phase, int32_t capacity, const std::string &scope,
-              const std::string &pipeName,
+           [](TritonOpBuilder &self, Value identity, std::vector<Value> fields,
+              Value stage, Value phase, int32_t capacity,
+              const std::string &scope, const std::string &pipeName,
               std::vector<std::string> fieldNames) -> void {
              auto &builder = self.getBuilder();
              SmallVector<Attribute> fieldNameAttrs;
@@ -858,14 +899,16 @@ void init_triton_tle_ir(py::module &&m) {
              if (!pipeName.empty())
                pipeNameAttr = builder.getStringAttr(pipeName);
              self.create<tle::PipeWriterCloseOp>(
-                 fields, stage, phase, builder.getI32IntegerAttr(capacity),
+                 identity, fields, stage, phase,
+                 builder.getI32IntegerAttr(capacity),
                  builder.getStringAttr(scope), pipeNameAttr,
                  builder.getArrayAttr(fieldNameAttrs));
            })
       .def("create_pipe_reader_wait",
-           [](TritonOpBuilder &self, std::vector<Value> fields, Value stage,
-              Value phase, int32_t capacity, const std::string &scope,
-              const std::string &pipeName, std::vector<std::string> fieldNames,
+           [](TritonOpBuilder &self, Value identity, std::vector<Value> fields,
+              Value stage, Value phase, int32_t capacity,
+              const std::string &scope, const std::string &pipeName,
+              std::vector<std::string> fieldNames,
               const std::string &readerName,
               std::vector<std::string>) -> Value {
              auto &builder = self.getBuilder();
@@ -880,14 +923,14 @@ void init_triton_tle_ir(py::module &&m) {
              if (!readerName.empty())
                readerNameAttr = builder.getStringAttr(readerName);
              return self.create<tle::PipeReaderWaitOp>(
-                 builder.getI1Type(), fields, stage, phase,
+                 builder.getI1Type(), identity, fields, stage, phase,
                  builder.getI32IntegerAttr(capacity),
                  builder.getStringAttr(scope), pipeNameAttr,
                  builder.getArrayAttr(fieldNameAttrs), readerNameAttr);
            })
       .def("create_pipe_reader_release",
-           [](TritonOpBuilder &self, std::vector<Value> fields, Value stage,
-              int32_t capacity, const std::string &scope,
+           [](TritonOpBuilder &self, Value identity, std::vector<Value> fields,
+              Value stage, int32_t capacity, const std::string &scope,
               const std::string &pipeName, std::vector<std::string> fieldNames,
               const std::string &readerName, std::vector<std::string>) -> void {
              auto &builder = self.getBuilder();
@@ -902,9 +945,27 @@ void init_triton_tle_ir(py::module &&m) {
              if (!readerName.empty())
                readerNameAttr = builder.getStringAttr(readerName);
              self.create<tle::PipeReaderReleaseOp>(
-                 fields, stage, builder.getI32IntegerAttr(capacity),
+                 identity, fields, stage, builder.getI32IntegerAttr(capacity),
                  builder.getStringAttr(scope), pipeNameAttr,
                  builder.getArrayAttr(fieldNameAttrs), readerNameAttr);
+           })
+      .def("create_pipe_drain",
+           [](TritonOpBuilder &self, Value identity, std::vector<Value> fields,
+              int32_t capacity, const std::string &scope,
+              const std::string &pipeName,
+              std::vector<std::string> fieldNames) -> void {
+             auto &builder = self.getBuilder();
+             SmallVector<Attribute> fieldNameAttrs;
+             fieldNameAttrs.reserve(fieldNames.size());
+             for (StringRef name : fieldNames)
+               fieldNameAttrs.push_back(builder.getStringAttr(name));
+             StringAttr pipeNameAttr;
+             if (!pipeName.empty())
+               pipeNameAttr = builder.getStringAttr(pipeName);
+             self.create<tle::PipeDrainOp>(
+                 identity, fields, builder.getI32IntegerAttr(capacity),
+                 builder.getStringAttr(scope), pipeNameAttr,
+                 builder.getArrayAttr(fieldNameAttrs));
            })
       .def("create_exclusive_cumsum",
            [](TritonOpBuilder &self, Type exclusiveTy, Type totalTy, Value src,
@@ -920,7 +981,7 @@ void init_triton_tle_ir(py::module &&m) {
                  Value(), StringAttr(), StringAttr(), tle::MemoryOrderAttr(),
                  StringAttr(), IntegerAttr(), IntegerAttr(),
                  tle::SyncScopeAttr(), IntegerAttr(), DenseI32ArrayAttr(),
-                 DenseI32ArrayAttr(), DenseI32ArrayAttr());
+                 DenseI32ArrayAttr(), DenseI32ArrayAttr(), DenseI32ArrayAttr());
            })
       .def(
           "create_distributed_barrier",
@@ -949,7 +1010,7 @@ void init_triton_tle_ir(py::module &&m) {
                 src.value_or(Value()), spaceAttr, barrierTypeAttr, orderAttr,
                 kindAttr, barrierIndexAttr, contextIdAttr, memoryScopeAttr,
                 IntegerAttr(), DenseI32ArrayAttr(), DenseI32ArrayAttr(),
-                DenseI32ArrayAttr());
+                DenseI32ArrayAttr(), DenseI32ArrayAttr());
           },
           py::arg("src") = py::none(), py::arg("barrier_index"),
           py::arg("space"), py::arg("group_kind"), py::arg("order"),
@@ -960,7 +1021,7 @@ void init_triton_tle_ir(py::module &&m) {
           [](TritonOpBuilder &self, Value comm, Value peer, Value slotId,
              std::optional<Value> value, tle::SignalOpKind signalOp,
              tle::FlagCXTeamKind teamKind, tle::FlagCXCoopKind coopKind,
-             int32_t contextId, tle::SyncScope scope) -> void {
+             int32_t contextIdx, tle::SyncScope scope) -> void {
             auto &builder = self.getBuilder();
             if (auto err = tle::Signal::verifySignalOp(
                     signalOp, value.value_or(Value()), scope))
@@ -970,18 +1031,18 @@ void init_triton_tle_ir(py::module &&m) {
                 builder.getAttr<tle::SignalOpKindAttr>(signalOp),
                 builder.getAttr<tle::FlagCXTeamKindAttr>(teamKind),
                 builder.getAttr<tle::FlagCXCoopKindAttr>(coopKind),
-                builder.getI32IntegerAttr(contextId),
+                builder.getI32IntegerAttr(contextIdx),
                 builder.getAttr<tle::SyncScopeAttr>(scope));
           },
           py::arg("comm"), py::arg("peer"), py::arg("slot_id"),
           py::arg("value"), py::arg("signal_op"), py::arg("team_kind"),
-          py::arg("coop_kind"), py::arg("context_id"), py::arg("scope"),
+          py::arg("coop_kind"), py::arg("context_idx"), py::arg("scope"),
           "Create a standalone remote signal operation")
       .def(
           "create_signal_wait",
           [](TritonOpBuilder &self, Value comm_dev_ptr, Value slot_id,
              tle::SignalWaitKind wait_kind, std::optional<Value> target,
-             tle::FlagCXCoopKind coop_kind, int32_t contextId,
+             tle::FlagCXCoopKind coop_kind, int32_t context_idx,
              tle::MemoryOrder order) -> void {
             auto &builder = self.getBuilder();
             if (auto err = tle::Signal::verifySignalWaitOp(
@@ -991,21 +1052,22 @@ void init_triton_tle_ir(py::module &&m) {
                 builder.getAttr<tle::SignalWaitKindAttr>(wait_kind);
             auto coop_kind_attr =
                 builder.getAttr<tle::FlagCXCoopKindAttr>(coop_kind);
-            auto contextIdAttr = builder.getI32IntegerAttr(contextId);
+            auto context_idx_attr = builder.getI32IntegerAttr(context_idx);
             auto order_attr = builder.getAttr<tle::MemoryOrderAttr>(order);
             self.create<tle::SignalWaitOp>(
                 comm_dev_ptr, slot_id, wait_kind_attr, target.value_or(Value()),
-                coop_kind_attr, contextIdAttr, order_attr);
+                coop_kind_attr, context_idx_attr, order_attr);
           },
           py::arg("comm"), py::arg("slot_id"), py::arg("wait_kind"),
-          py::arg("target"), py::arg("coop_kind"), py::arg("context_id"),
+          py::arg("target"), py::arg("coop_kind"), py::arg("context_idx"),
           py::arg("order"), "Create a standalone remote signal_wait operation")
       .def(
           "create_distributed_barrier",
           [](TritonOpBuilder &self, const std::string &groupKind,
              const std::vector<int32_t> &groupShape,
              const std::vector<int32_t> &groupAxes,
-             const std::vector<int32_t> &groupMask) -> void {
+             const std::vector<int32_t> &groupMask,
+             const std::vector<int32_t> &groupDomainShape) -> void {
             auto &builder = self.getBuilder();
             auto *ctx = builder.getContext();
             StringAttr kindAttr;
@@ -1013,6 +1075,7 @@ void init_triton_tle_ir(py::module &&m) {
             DenseI32ArrayAttr shapeAttr;
             DenseI32ArrayAttr axesAttr;
             DenseI32ArrayAttr maskAttr;
+            DenseI32ArrayAttr domainShapeAttr;
 
             if (!groupKind.empty()) {
               kindAttr = builder.getStringAttr(groupKind);
@@ -1020,7 +1083,7 @@ void init_triton_tle_ir(py::module &&m) {
             // Only materialize subgroup metadata when provided.
             // This allows kind-only barriers (e.g. group_kind="grid").
             if (!groupShape.empty() || !groupAxes.empty() ||
-                !groupMask.empty()) {
+                !groupMask.empty() || !groupDomainShape.empty()) {
               rankAttr = builder.getI32IntegerAttr(
                   static_cast<int32_t>(groupShape.size()));
               if (!groupShape.empty()) {
@@ -1032,21 +1095,25 @@ void init_triton_tle_ir(py::module &&m) {
               if (!groupMask.empty()) {
                 maskAttr = DenseI32ArrayAttr::get(ctx, groupMask);
               }
+              if (!groupDomainShape.empty()) {
+                domainShapeAttr = DenseI32ArrayAttr::get(ctx, groupDomainShape);
+              }
             }
 
             self.create<tle::DistributedBarrierOp>(
                 Value(), StringAttr(), StringAttr(), tle::MemoryOrderAttr(),
                 kindAttr, IntegerAttr(), IntegerAttr(), tle::SyncScopeAttr(),
-                rankAttr, shapeAttr, axesAttr, maskAttr);
+                rankAttr, shapeAttr, axesAttr, maskAttr, domainShapeAttr);
           },
           py::arg("group_kind"), py::arg("group_shape"), py::arg("group_axes"),
-          py::arg("group_mask"))
+          py::arg("group_mask"),
+          py::arg("group_domain_shape") = std::vector<int32_t>{})
       .def(
           "create_remote_pointers",
           [](TritonOpBuilder &self, Type resultTy, std::optional<Value> src,
              Value shardId, const std::string &space,
              std::optional<Value> offset, std::optional<Value> comm,
-             std::optional<int32_t> contextId,
+             std::optional<int64_t> contextId,
              std::optional<tle::FlagCXCoopKind> coopKind) -> OpState {
             auto &builder = self.getBuilder();
             static const std::unordered_set<std::string> valid = {
@@ -1059,7 +1126,8 @@ void init_triton_tle_ir(py::module &&m) {
 
             auto spaceAttr = builder.getStringAttr(space);
             IntegerAttr contextIdAttr =
-                contextId ? builder.getI32IntegerAttr(*contextId)
+                contextId ? builder.getI32IntegerAttr(
+                                static_cast<int32_t>(*contextId))
                           : IntegerAttr();
             tle::FlagCXCoopKindAttr coopKindAttr =
                 coopKind ? builder.getAttr<tle::FlagCXCoopKindAttr>(*coopKind)
@@ -1268,6 +1336,12 @@ void init_triton_tle_passes(py::module &&m) {
 #endif // __TLE_TILED_SMEM__
   ADD_PASS_WRAPPER_0("add_lower_pipe_to_nvws",
                      tle::createTritonTleLowerPipeToNvws);
+  ADD_PASS_WRAPPER_0("add_lower_pipe_to_rdna",
+                     tle::createTritonTleLowerPipeToRDNA);
+  ADD_PASS_WRAPPER_0("add_restore_pipe_function_calls",
+                     tle::createTritonTleRestorePipeFunctionCalls);
+  ADD_PASS_WRAPPER_0("add_shared_offset_function_abi",
+                     tle::createTritonTleSharedOffsetFunctionABI);
   ADD_PASS_WRAPPER_0("add_lower_barriers", tle::createTritonTleLowerBarriers);
   ADD_PASS_WRAPPER_0("add_allocate_named_barriers",
                      tle::createTritonTleAllocateNamedBarriers);
@@ -1281,6 +1355,13 @@ void init_triton_tle_passes(py::module &&m) {
   ADD_PASS_WRAPPER_0("add_lower_insert_tile",
                      tle::createTritonTleLowerInsertTile);
 }
+
+#ifdef __FLAGTREE_COMMON_IR__
+void init_triton_tle_passes_commonir(py::module &&m) {
+  ADD_PASS_OPTION_WRAPPER_1("add_to_ttgir",
+                            mlir::triton::createTleCommonIRToTTGIR, bool);
+}
+#endif
 
 void init_tle_raw_ir(py::module &&m) {
   using ret = py::return_value_policy;
@@ -1377,6 +1458,10 @@ void init_triton_tle(py::module &&m) {
   init_triton_tle_utils(m.def_submodule("utils"));
   init_triton_tle_ir(m.def_submodule("ir"));
   init_triton_tle_passes(m.def_submodule("passes"));
+#ifdef __FLAGTREE_COMMON_IR__
+  init_triton_tle_passes_commonir(
+      m.def_submodule("passes").def_submodule("commonir"));
+#endif
   init_tle_raw_ir(m.def_submodule("raw_ir"));
   init_tle_raw_passes(m.def_submodule("raw_passes"));
   init_llvm(m.def_submodule("llvm"));

@@ -65,7 +65,7 @@ from .distributed import (
     sharding,
 )
 from . import communication
-from .communication import get_mem_pool, init_communicator, cleanup_communicator
+from .communication import allocate_dist_tensor, get_mem_pool, init_communicator, cleanup_communicator, device_type
 from triton._flagtree_backend import FLAGTREE_BACKEND
 
 if FLAGTREE_BACKEND == "ascend":
@@ -169,8 +169,10 @@ __all__ = [
     "mem_pool",
     "get_mem_pool",
     "init_communicator",
+    "allocate_dist_tensor",
     "create_dist_tensor",
     "cleanup_communicator",
+    "device_type",
     "BarrierKind",
     "MemoryOrder",
     "MemoryScope",
