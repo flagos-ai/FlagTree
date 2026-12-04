@@ -250,6 +250,10 @@ Operation *mlir::triton::predicateOp(RewriterBase &rewriter, Operation *op,
     return op;
   if (isa<ttg::LocalStoreOp>(op))
     return op;
+#ifdef __TLE__
+  if (isa<tt::tle::ExtractTileStoreOp>(op))
+    return op;
+#endif
   if (isa<ttng::TMEMAllocOp, ttng::TMEMLoadOp>(op))
     return op;
   if (auto ifOp = dyn_cast<scf::IfOp>(op)) {

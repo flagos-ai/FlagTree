@@ -10,6 +10,13 @@ namespace triton {
 
 namespace NVIDIA {
 
+#ifdef __TLE__
+// NVIDIA-only TLE lowering: stmatrix fast path plus scalar fallback.
+void populateExtractTileStoreOpToLLVMPatterns(
+    LLVMTypeConverter &typeConverter, const TargetInfo &targetInfo,
+    RewritePatternSet &patterns, PatternBenefit benefit);
+#endif
+
 void populateBarrierOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                      RewritePatternSet &patterns,
                                      PatternBenefit benefit,

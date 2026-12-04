@@ -450,6 +450,9 @@ class CUDABackend(BaseBackend):
             # flagtree tle: Apply TLE TMA copy lowering before standard NVIDIA TMA lowering
             tle.passes.add_lower_tma_copy(pm)
             tle.passes.add_schedule_tma_store_sync(pm)
+            # Fold MMA -> blocked -> extract_tile -> local_store after TMA
+            # store sync scheduling.
+            tle.passes.add_fuse_extract_tile_store(pm)
             nvidia.passes.ttnvgpuir.add_tma_lowering(pm)
         # flagtree rlc enhance
         passes.ttgpuir.add_remove_layout_conversions(pm, knobs.nvidia.rlc_enhance)

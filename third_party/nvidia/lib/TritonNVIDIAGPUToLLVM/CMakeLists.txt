@@ -1,3 +1,5 @@
+# TLE extract_tile_store lowering is included by TritonGPUToLLVM.cpp from
+# TleFuseExtractTileStoreutils.h; no separate translation unit is required.
 if(FLAGTREE_TLE)
     set(_TLE_LIBS
         TritonTLEAnalysis

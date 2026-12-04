@@ -67,6 +67,31 @@ def Tle_ExtractTileOp : Tle_Op<"extract_tile", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Tle_ExtractTileStoreOp
+    : Tle_Op<"extract_tile_store", [MemoryEffects<[MemWrite]>]> {
+  let summary = "extract a tensor tile directly into shared memory";
+
+  let description = [{
+    Materializes one logical tile of a distributed register tensor directly in
+    an existing shared-memory descriptor.  Unlike `tle.extract_tile`, this op
+    has no register-tensor result: source ownership is mapped straight to the
+    destination shared layout.  It is introduced after layout selection by a
+    fusion pass that folds `convert_layout + extract_tile + local_store`.
+
+    The `index` is the row-major linear tile index, with the same interpretation
+    as `tle.extract_tile`, and `tile_shape` must match the destination memdesc
+    shape.
+  }];
+
+  let arguments = (ins TT_Tensor:$src, TTG_MemDescType:$dst,
+                       TT_IntLike:$index, DenseI64ArrayAttr:$tile_shape);
+  let assemblyFormat = [{
+    $src `[` $index `]` `into` $dst attr-dict `:` qualified(type($src)) `,`
+    qualified(type($index)) `,` qualified(type($dst))
+  }];
+  let hasVerifier = 1;
+}
+
 def Tle_InsertTileOp
     : Tle_Op<"insert_tile", [Pure,
                              DeclareOpInterfaceMethods<InferTypeOpInterface>,
