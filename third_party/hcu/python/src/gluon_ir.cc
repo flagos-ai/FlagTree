@@ -565,6 +565,8 @@ void init_gluon_ir(py::module &&m) {
              return self.create<ttg::Fp4ToFpOp>(
                  cast<TypedValue<RankedTensorType>>(src), elemType, axis);
            })
+      .def("create_local_barrier",
+           [](GluonOpBuilder &self) { self.create<ttg::LocalBarrierOp>(); })
       .def("create_async_copy_global_to_local",
            [](GluonOpBuilder &self, Value smem, Value pointer, Value mask,
               Value other, tt::CacheModifier cacheModifier,

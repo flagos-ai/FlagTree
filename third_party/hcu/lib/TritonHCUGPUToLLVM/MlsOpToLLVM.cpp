@@ -68,11 +68,39 @@ LogicalResult verifyTargetMemoryOperations(ModuleOp mod, StringRef arch) {
   if (retiredEncoding)
     return mod.emitError("retired custom HCU MLS physical encoding is "
                          "unsupported; use an ordinary shared layout");
+  LogicalResult valid = success();
+  mod.walk([&](triton::hcugpu::WarpGroupIdOp query) {
+    int64_t size = query.getGroupSize();
+    if (size <= 0 || !llvm::isPowerOf2_64(size) || size > lookupNumWarps(query))
+      valid = query.emitError("warp group size must be a positive power of two "
+                              "within this partition");
+  });
+  if (failed(valid))
+    return failure();
   return verifyStructuredRegisterLoads(mod, arch);
 }
 } // namespace mlir::triton::HCU
 
 namespace {
+
+// This query is an ordinary partition-relative coordinate, independent of
+// the physical shared layout or any copy/publication protocol.
+struct WarpGroupIdConversion
+    : ConvertOpToLLVMPattern<triton::hcugpu::WarpGroupIdOp> {
+  using ConvertOpToLLVMPattern<
+      triton::hcugpu::WarpGroupIdOp>::ConvertOpToLLVMPattern;
+  LogicalResult
+  matchAndRewrite(triton::hcugpu::WarpGroupIdOp op, OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto ids = getLaneAndWarpId(rewriter, loc);
+    Value wave =
+        rewriter.create<ROCDL::ReadfirstlaneOp>(loc, i32_ty, ids.second);
+    rewriter.replaceOp(op, b.udiv(wave, b.i32_val(op.getGroupSize())));
+    return success();
+  }
+};
 
 // ===----------------------------------------------------------------------===//
 // Utility functions
@@ -1333,6 +1361,7 @@ void populateMLSOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                  const MatrixSharedCopies &sharedCopies) {
   patterns.add<StructuredRegisterLoadConversion>(typeConverter, targetInfo,
                                                  axisInfoAnalysis, benefit);
+  patterns.add<WarpGroupIdConversion>(typeConverter, benefit);
   patterns.add<MLSMatrixLoadToLocalOpConversion>(
       typeConverter, targetInfo, axisInfoAnalysis, benefit, sharedCopies);
   patterns.add<MLSLocalAllocOpConversion, MLSLocalLoadOpConversion>(

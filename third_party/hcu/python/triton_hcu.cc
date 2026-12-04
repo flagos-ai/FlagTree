@@ -406,6 +406,22 @@ static std::optional<std::string> lldInvoke(const char *inPath,
 // successor block. Reuse the empty memory-clobber fence from Triton's AMD
 // workaround (PRs 9624 and 11096; LLVM issue 181708). This emits no ISA.
 void init_triton_hcu(py::module &&m) {
+  m.def("create_accumulator_fence",
+        [](mlir::OpBuilder &builder, mlir::Location loc, mlir::Value acc,
+           int32_t priority) -> mlir::Value {
+          auto type = mlir::dyn_cast<mlir::RankedTensorType>(acc.getType());
+          if (!type || (!type.getElementType().isF32() &&
+                        !type.getElementType().isInteger(32)))
+            throw std::invalid_argument(
+                "accumulator fence requires an f32 or i32 tensor");
+          if (priority != 0 && priority != 1)
+            throw std::invalid_argument(
+                "accumulator fence priority must be 0 or 1");
+          return builder
+              .create<mlir::triton::hcugpu::AccumulatorFenceOp>(
+                  loc, acc.getType(), acc, builder.getI32IntegerAttr(priority))
+              .getResult();
+        });
   m.def("create_local_memory_wait",
         [](mlir::OpBuilder &builder, mlir::Location loc) {
           // Reuse the target counter operation so native wait insertion
@@ -415,6 +431,36 @@ void init_triton_hcu(py::module &&m) {
               loc, /*load=*/nullptr, /*store=*/nullptr,
               /*ds=*/builder.getI32IntegerAttr(0));
         });
+  m.def("has_warp_specialize", [](mlir::ModuleOp mod) {
+    bool found = false;
+    mod.walk([&](mlir::triton::gpu::WarpSpecializeOp) { found = true; });
+    return found;
+  });
+  m.def("has_cta_barrier", [](mlir::ModuleOp mod) {
+    bool found = false;
+    mod.walk([&](mlir::triton::gpu::LocalBarrierOp op) {
+      found |= op->hasAttr("hcu.cta_scope");
+    });
+    return found;
+  });
+  m.def("create_cta_barrier", [](mlir::OpBuilder &builder, mlir::Location loc) {
+    // GPU dialect's adjacent-barrier folding is invalid for independently
+    // phased WS actors. The standard TTG local barrier retains each rendezvous.
+    auto barrier = builder.create<mlir::triton::gpu::LocalBarrierOp>(loc);
+    barrier->setAttr("hcu.cta_scope", builder.getUnitAttr());
+  });
+  m.def("create_warp_group_id",
+        [](mlir::OpBuilder &builder, mlir::Location loc,
+           int32_t size) -> mlir::Value {
+          if (size <= 0 || !llvm::isPowerOf2_32(size))
+            throw std::invalid_argument(
+                "warp group size must be a positive power of two");
+          return builder
+              .create<mlir::triton::hcugpu::WarpGroupIdOp>(
+                  loc, builder.getI32Type(), builder.getI32IntegerAttr(size))
+              .getResult();
+        });
+  // Target scheduling boundary, independent of any shared-memory protocol.
   m.def(
       "create_sched_barrier",
       [](mlir::OpBuilder &builder, mlir::Location loc, int32_t mask) {
