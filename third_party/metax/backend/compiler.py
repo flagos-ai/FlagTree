@@ -252,6 +252,17 @@ class MACAOptions:
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
+@dataclass(frozen=True)
+class MACAFlagTreeOptions(MACAOptions):
+    pipeline_index_prefetch: bool = True
+    pipeline_merge_loads: str = "off"
+
+    def __post_init__(self):
+        if self.pipeline_merge_loads not in ("off", "all", "any"):
+            raise ValueError(f"Invalid pipeline_merge_loads: {self.pipeline_merge_loads!r}; expected off, all or any")
+        super().__post_init__()
+
+
 class MACABackend(BaseBackend):
 
     @staticmethod
@@ -276,10 +287,17 @@ class MACABackend(BaseBackend):
         self.binary_ext = "mcfatbin"
 
     def parse_options(self, opts) -> Any:
+        # Callers inspect the default options to discover supported launch hints.
+        # Expose the FlagTree hints only on its opt-in path.
+        option_type = MACAOptions
+        if opts.get("pipeline") == "flagtree":
+            option_type = MACAFlagTreeOptions
+        elif "pipeline_index_prefetch" in opts or "pipeline_merge_loads" in opts:
+            raise ValueError("pipeline_index_prefetch and pipeline_merge_loads require pipeline='flagtree'")
         args = {'arch': knobs.runtime.override_arch or f"sm{self.target.arch}"}
-        args.update({k: opts[k] for k in MACAOptions.__dataclass_fields__.keys() if k in opts})
+        args.update({k: opts[k] for k in option_type.__dataclass_fields__ if k in opts})
         args["max_num_imprecise_acc_default"] = 2**30 if self.capability == 90 else 0
-        return MACAOptions(**args)
+        return option_type(**args)
 
     def pack_metadata(self, metadata):
         return (
@@ -343,8 +361,8 @@ class MACABackend(BaseBackend):
         inner_stages = opt.inner_stages
         if len(inner_stages) != 2:
             assert False, "len(inner_stages) must be equal to 2, please check config."
-        use_opt_maca_mma = True
-        use_opt_maca_mma = (opt.pipeline != "" and not os.getenv("TRITON_DISABLE_MACA_OPT_MMA"))
+        use_flagtree_pipeline = opt.pipeline == "flagtree"
+        use_opt_maca_mma = opt.pipeline not in ("", "flagtree") and not os.getenv("TRITON_DISABLE_MACA_OPT_MMA")
         # TTIR -> TTGIR
         pm = ir.pass_manager(mod.context)
         dump_enabled = pm.enable_debug()
@@ -386,7 +404,14 @@ class MACABackend(BaseBackend):
         passes.common.add_canonicalizer(pm)
         if capability // 10 >= 8:
             passes.ttgpuir.add_combine_tensor_select_and_if(pm)
-            if use_opt_maca_mma:
+            if use_flagtree_pipeline:
+                enhance = knobs.metax.pipeline_enhance
+                passes.ttgpuir.add_assign_latencies(pm, opt.num_stages, not enhance or opt.pipeline_index_prefetch)
+                if enhance and opt.pipeline_merge_loads != "off":
+                    passes.ttgpuir.add_merge_duplicate_loads(pm, opt.pipeline_merge_loads)
+                passes.ttgpuir.add_schedule_loops(pm)
+                passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled, register_prefetch=True)
+            elif use_opt_maca_mma:
                 if opt.pipeline == "basic":
                     metax.passes.ttgpuir.add_pipeline_maca(pm, opt.num_stages, opt.pipeline_load_num, fullstage, False)
                 else:
