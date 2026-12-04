@@ -54,6 +54,7 @@ namespace mlir::triton {
 
 using namespace mlir;
 
+#include "PhysicalSharedRegions.h"
 namespace {
 
 class TritonLLVMFunctionConversionTarget : public ConversionTarget {
@@ -199,8 +200,13 @@ struct ConvertTritonHCUGPUToLLVM
       HCU::annotateLocalLoadsSyncedViaAsyncWait(mod);
 
     HCU::addLocalBarrierAfterAmdGpuAsyncWait(mod);
-    ModuleMembarAnalysis membarPass(&allocation,
-                                    mlir::triton::HCU::membarFilter);
+    HCU::PhysicalSharedRegions sharedRegions(mod, allocation);
+    auto membarFilter = [&](Operation *before, Operation *after) {
+      if (sharedRegions.disjoint(before, after))
+        return true;
+      return false;
+    };
+    ModuleMembarAnalysis membarPass(&allocation, membarFilter);
     membarPass.run();
 
     AMD::addWaitCntHCU(mod);

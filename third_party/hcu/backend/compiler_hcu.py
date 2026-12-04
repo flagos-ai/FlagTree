@@ -478,6 +478,9 @@ class HIPBackend(BaseBackend):
         tle.passes.add_lower_extract_tile(pm)
         # flagtree tle: lower tle.insert_tile
         tle.passes.add_lower_insert_tile(pm)
+        # Fuse global loads stored through local_ptr into the final shared
+        # buffer before local-pointer lowering obscures the copy pattern.
+        tle.passes.add_optimize_local_pointer_async_stores(pm)
         # TritonDistributed Extension
         # distributed.passes.ttir.add_convert_to_ttgpuir_ext(pm, f"hip:{options.arch}", options.num_warps,
         #                                                    options.warp_size, options.num_ctas)
@@ -818,6 +821,12 @@ class HIPBackend(BaseBackend):
         # Disable inlining of print related functions,
         # because inlining of these function could slow down compilation significantly
         hcu.disable_print_inline(llvm_mod)
+        hcu.preserve_buffer_load_byte_offsets(llvm_mod, options.arch)
+        metadata["hcu_uniform_resource_index_sites"] = hcu.preserve_uniform_resource_indices(llvm_mod, options.arch)
+        if options.arch == "gfx936":
+            native_version = _hcu_clang_version()
+            if re.search(r"\bversion\s+18\.", native_version):
+                hcu.preserve_lds_barrier_order(llvm_mod, options.arch)
         return str(llvm_mod)
 
     ## TODO: [HCU] integrate with rocshmem

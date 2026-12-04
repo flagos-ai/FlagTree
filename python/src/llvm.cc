@@ -24,6 +24,7 @@
  */
 
 #ifdef __HCU__
+#include "../../third_party/hcu/include/TritonHCUGPUToLLVM/LLVMModuleTransforms.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/Support/KnownBits.h"
