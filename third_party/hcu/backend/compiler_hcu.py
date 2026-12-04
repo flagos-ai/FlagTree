@@ -38,7 +38,9 @@ def get_min_dot_size(target: GPUTarget):
     return lambda lhs_type, rhs_type: (1, 1, 1)
 
 
-def is_pingpong_schedule_enabled(arch, use_async_copy):
+def is_pingpong_schedule_enabled(arch, use_async_copy, override=None):
+    if override is not None:
+        return override
     return (arch == "gfx942" or (arch == "gfx950" and use_async_copy is True)
             ) if knobs.hcu.use_block_pingpong is None else knobs.hcu.use_block_pingpong
 
@@ -62,6 +64,8 @@ def _retarget_clang_args(clang_args, asm_text):
 class HIPOptions:
     num_warps: int = 4
     waves_per_eu: int = 1
+    # Explicit launch resource budget; zero preserves the inferred LDS demand.
+    min_shared_memory: int = 0
     num_stages: int = 2
     num_ctas: int = 1
     extern_libs: dict = None
@@ -76,6 +80,10 @@ class HIPOptions:
     default_dot_input_precision: str = "ieee"
     allowed_dot_input_precisions: Tuple[str] = ("ieee", )
     enable_fp_fusion: bool = True
+    # Suppress automatic LLVM unrolling; explicit LLVM unroll hints prevail.
+    disable_llvm_loop_unroll: bool = False
+    # Keep wave-private synchronous staging in the operator tuning space.
+    wave_private_sync: bool = False
     # Preserve proved LDS-DMA alias metadata through native lowering.
     lds_dma_alias_workaround: bool = False
     launch_cooperative_grid: bool = False
@@ -101,6 +109,8 @@ class HIPOptions:
 
     async_copy_use_single_buffer: bool = True
 
+    # None preserves the existing environment/architecture policy.
+    use_block_pingpong: Optional[bool] = None
     prefer_wide_async_copy: bool = False
     # Factor eligible buffer records without changing addresses or bounds.
     # Keep the physical representation available for cache-policy tuning.
@@ -118,6 +128,9 @@ class HIPOptions:
     #                 Kernel library. Note, this variant requires the use of buffer load/store ops
     #                 and a special software pipelining style - i.e., 1x LDS and 1x register
     #                 prefetch buffers for each GEMM tile.
+    #                 On gfx936 this also enables LDS-to-register prefetch for
+    #                 eligible synchronous two- or three-stage single-dot loops.
+    #                 Three stages additionally prefetch global loads in registers.
     # attention: enables a bunch of optimizations for attention kernels, including:
     #            - iglp 2 and sched.barrier around it
     #            - sink-insts-to-avoid-spills flag to avoid register spills
@@ -130,6 +143,13 @@ class HIPOptions:
     # Option allows to set multiple variants divided by commas:
     # schedule_hint="attention,memory-bound-attention"
     schedule_hint: str = 'none'
+
+    # Optional LDS ring depth for eligible gfx936 synchronous local-prefetch.
+    # Other loops retain their existing allocation and barrier analysis.
+    sync_lds_buffers: int = 1
+
+    # Consume standard loop-unroll hints at the selected stage.
+    loop_unroll_stage: str = "ttir"
 
     # Extend options for HCU(legacy), used for old arch like gfx928, gfx936
     # 1. set scheduling latency for mmac and ds:
@@ -147,17 +167,21 @@ class HIPOptions:
     wdra_num_mma_regs_tail: int = None
 
     def __post_init__(self):
+        if type(self.min_shared_memory) is not int or self.min_shared_memory < 0:
+            raise ValueError("min_shared_memory must be a nonnegative integer")
         object.__setattr__(self, "schedule_hint", ",".join(_schedule_hints(self.schedule_hint)) or "none")
         boolean_options = (
             "mmac_pair_columns",
             "normalize_buffer_record_pitch",
             "prefer_wide_async_copy",
+            "wave_private_sync",
             "lds_dma_alias_workaround",
         )
         for name in boolean_options:
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be boolean")
         gfx936_options = (
+            "wave_private_sync",
             "lds_dma_alias_workaround",
         )
         if self.arch != "gfx936":
@@ -166,6 +190,12 @@ class HIPOptions:
                     raise ValueError(f"{name} requires gfx936")
         if self.mmac_pair_columns and (self.arch != "gfx936" or not self.mmac_transposed):
             raise ValueError("mmac_pair_columns requires transposed legacy MMAC on gfx936")
+        if self.use_block_pingpong is not None and type(self.use_block_pingpong) is not bool:
+            raise ValueError("use_block_pingpong must be bool or None")
+        if self.loop_unroll_stage not in ("ttir", "post-pipeline"):
+            raise ValueError("loop_unroll_stage must be ttir or post-pipeline")
+        if self.loop_unroll_stage == "post-pipeline" and self.arch != "gfx936":
+            raise ValueError("post-pipeline loop unrolling requires gfx936")
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
         object.__setattr__(self, 'warp_size', warp_size)
@@ -285,6 +315,10 @@ class HIPBackend(BaseBackend):
             args.pop("wdra_num_mma_regs_main", None)
             args.pop("wdra_num_mma_regs_tail", None)
 
+        if args.get("sync_lds_buffers", 1) not in (1, 2):
+            raise ValueError("sync_lds_buffers must be 1 or 2")
+        if args.get("sync_lds_buffers", 1) == 2 and args["arch"] != "gfx936":
+            raise ValueError("sync_lds_buffers=2 requires gfx936")
         return HIPOptions(**args)
 
     def pack_metadata(self, metadata):
@@ -487,7 +521,8 @@ class HIPBackend(BaseBackend):
         passes.common.add_cse(pm)
         passes.ttir.add_triton_licm(pm)
         passes.common.add_symbol_dce(pm)
-        passes.ttir.add_loop_unroll(pm)
+        if options.loop_unroll_stage == "ttir":
+            passes.ttir.add_loop_unroll(pm)
         pm.run(mod, 'make_ttir')
         return mod
 
@@ -495,6 +530,14 @@ class HIPBackend(BaseBackend):
     def make_ttgir(mod, metadata, options):
         if options.prefer_wide_async_copy:
             mod.set_attr("ttg.hcu.prefer_wide_async_copy", ir.builder(mod.context).get_int32_attr(1))
+        if options.wave_private_sync:
+            if options.arch != "gfx936":
+                raise ValueError("wave_private_sync requires gfx936")
+            mod.set_attr("ttg.hcu.wave_private_sync", ir.builder(mod.context).get_int32_attr(1))
+        if options.arch == "gfx936" and "local-prefetch" in _schedule_hints(options.schedule_hint):
+            mod.set_attr("ttg.hcu.local_prefetch", ir.builder(mod.context).get_int32_attr(1))
+        if options.sync_lds_buffers == 2:
+            mod.set_attr("ttg.hcu.sync_lds_buffers", ir.builder(mod.context).get_int32_attr(2))
         if options.mmac_transposed:
             mod.set_attr("ttg.hcu.mmac_transposed", ir.builder(mod.context).get_int32_attr(1))
         if options.mmac_warps_m:
@@ -566,7 +609,7 @@ class HIPBackend(BaseBackend):
                                                                              and not global_prefetch)
         hcu.passes.ttgpuir.add_mls_stream_pipeline(pm, options.num_stages, global_prefetch, async_copy_single_buffer)
 
-        use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy)
+        use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy, options.use_block_pingpong)
         hcu.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
 
         if not options.wasp_enabled:
@@ -612,6 +655,12 @@ class HIPBackend(BaseBackend):
         if options.arch == "gfx936" and options.prefer_wide_async_copy:
             hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
         passes.ttgpuir.add_reduce_data_duplication(pm)
+        if options.wave_private_sync:
+            # Ordinary dot-operand conversions become local allocations here.
+            # Reuse the existing producer coalescing/provenance policy after
+            # those stores exist, so wave-private staging can see the full path.
+            hcu.passes.ttgpuir.add_coalesce_async_copy(pm, options.arch)
+            passes.ttgpuir.add_remove_layout_conversions(pm)
         if is_in_thread_transpose_enabled(options.arch):
             hcu.passes.ttgpuir.add_in_thread_transpose(pm)
             passes.ttgpuir.add_remove_layout_conversions(pm)
@@ -682,6 +731,18 @@ class HIPBackend(BaseBackend):
         # Apply to TL and Gluon, including TTGIR FileSource recompilation.
         mod.set_attr("ttg.hcu.normalize_buffer_record_pitch",
                      ir.builder(mod.context).get_bool_attr(options.normalize_buffer_record_pitch))
+        # Gluon skips make_ttgir; apply this existing opt-in for both frontends.
+        if options.wave_private_sync:
+            mod.set_attr("ttg.hcu.wave_private_sync", ir.builder(mod.context).get_int32_attr(1))
+        if options.loop_unroll_stage == "post-pipeline":
+            late_pm = ir.pass_manager(mod.context)
+            late_pm.enable_debug()
+            passes.ttir.add_loop_unroll(late_pm)
+            passes.common.add_canonicalizer(late_pm)
+            passes.common.add_cse(late_pm)
+            late_pm.run(mod, "loop_unroll_post_pipeline")
+        if options.disable_llvm_loop_unroll:
+            hcu.disable_llvm_loop_unroll(mod)
         # TritonGPU -> LLVM-IR (MLIR)
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
@@ -694,6 +755,13 @@ class HIPBackend(BaseBackend):
         custom_lds_size = 0
         hcu.passes.ttgpuir.add_optimize_lds_usage(pm, options.arch, custom_lds_size)
         passes.convert.add_scf_to_cf(pm)
+        if options.arch == "gfx936" and (options.loop_unroll_stage == "post-pipeline" or options.wave_private_sync):
+            # Normalize constant ring-buffer paths before allocation and the
+            # wave-private provenance proof, independently of unroll placement.
+            passes.common.add_sccp(pm)
+            passes.common.add_canonicalizer(pm)
+            passes.common.add_cse(pm)
+            passes.common.add_canonicalizer(pm)
         passes.gluon.add_inliner(pm)
         passes.convert.add_index_to_llvmir(pm)
 
@@ -867,6 +935,7 @@ class HIPBackend(BaseBackend):
             default_libdir = Path(__file__).parent / 'lib'
             llvm.link_extern_libs(llvm_mod, [str(default_libdir / "libnvshmem_device.bc")])
 
+        hcu.strip_synchronous_barrier_markers(llvm_mod, options.arch)
         # Consume dense descriptor destination extents before LLVM folds
         # dereferenceable(base + offset, size) into weaker base-only facts.
         # The existing wide-copy policy enables this path; no new tuning axis.
@@ -895,6 +964,10 @@ class HIPBackend(BaseBackend):
         metadata["launch_cooperative_grid"] = options.launch_cooperative_grid or has_grid_barrier
         metadata["global_scratch_size"] = src.get_int_attr("ttg.global_scratch_memory_size") or 0
         metadata["global_scratch_align"] = src.get_int_attr("ttg.global_scratch_memory_alignment") or 1
+        if options.min_shared_memory:
+            # Keep the actual allocation for audit; only launch reservation grows.
+            metadata["hcu_allocated_shared"] = metadata["shared"] or 0
+            metadata["shared"] = max(metadata["hcu_allocated_shared"], options.min_shared_memory)
         metadata["profile_scratch_size"] = src.get_int_attr("ttg.profile_scratch_memory_size") or 0
         metadata["profile_scratch_align"] = src.get_int_attr("ttg.profile_scratch_memory_alignment") or 1
 
@@ -902,14 +975,19 @@ class HIPBackend(BaseBackend):
         # Disable inlining of print related functions,
         # because inlining of these function could slow down compilation significantly
         hcu.disable_print_inline(llvm_mod)
+        if options.arch == "gfx936" and "local-prefetch" in _schedule_hints(options.schedule_hint):
+            hcu.prefer_ready_shared_loads(llvm_mod, options.arch)
         hcu.preserve_buffer_load_byte_offsets(llvm_mod, options.arch)
         metadata["hcu_uniform_resource_index_sites"] = hcu.preserve_uniform_resource_indices(llvm_mod, options.arch)
         if options.arch == "gfx936":
             native_version = _hcu_clang_version()
             if re.search(r"\bversion\s+18\.", native_version):
                 hcu.preserve_lds_barrier_order(llvm_mod, options.arch)
+        if options.loop_unroll_stage == "post-pipeline":
+            hcu.annotate_lds_object_scopes(llvm_mod, options.arch, options.warp_size)
         if options.lds_dma_alias_workaround:
             hcu.preserve_lds_dma_alias_scopes(llvm_mod, options.arch)
+        hcu.lower_tagged_local_barriers(llvm_mod, options.arch)
         return str(llvm_mod)
 
     ## TODO: [HCU] integrate with rocshmem

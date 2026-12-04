@@ -1,5 +1,6 @@
 #include "TritonHCUGPUToLLVM/Passes.h"
 
+#include "Analysis/HCUGPUAllocation.h"
 #include "AsyncUtility.h"
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TargetInfo.h"
@@ -40,6 +41,7 @@
 #include "third_party/hcu/include/Dialect/TritonHCUGPU/IR/Dialect.h"
 #include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/Membar.h"
+#include "triton/Conversion/TritonGPUToLLVM/AllocateSharedMemoryUtility.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/TypeConverter.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
@@ -60,6 +62,8 @@ using namespace mlir;
 
 #include "MatrixSharedCopy.h"
 #include "PhysicalSharedRegions.h"
+#include "WavePrivateSyncStaging.h"
+
 namespace {
 
 class TritonLLVMFunctionConversionTarget : public ConversionTarget {
@@ -205,13 +209,20 @@ struct ConvertTritonHCUGPUToLLVM
     int numCTAs = triton::gpu::TritonGPUDialect::getNumCTAs(mod);
     int threadsPerWarp = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
 
-    // Allocate shared memory and set barrier
-    ModuleAllocation allocation(mod);
-
+    ModuleAllocation allocation(mod,
+                                triton::defaultAllocationAnalysisScratchSizeFn);
     if (targetInfo.requiresAliasInfoForAsyncOps())
       HCU::annotateLocalLoadsSyncedViaAsyncWait(mod);
 
     HCU::addLocalBarrierAfterAmdGpuAsyncWait(mod);
+    WavePrivateSyncStaging wavePrivate(mod, allocation, targetInfo);
+    wavePrivate.prepare();
+    SmallVector<std::pair<Operation *, Operation *>> twoSlotWAR;
+    SmallVector<std::pair<Operation *, Operation *>> asyncSlotWAR;
+    if (targetInfo.getArch() == "gfx936") {
+      twoSlotWAR = HCU::prepareTwoSlotPrefetchWAR(mod);
+      asyncSlotWAR = HCU::prepareAsyncSlotPrefetchWAR(mod);
+    }
     HCU::PhysicalSharedRegions sharedRegions(mod, allocation);
     HCU::MatrixSharedCopies sharedCopies(mod, sharedRegions,
                                          targetInfo.getArch());
@@ -220,7 +231,19 @@ struct ConvertTritonHCUGPUToLLVM
     auto membarFilter = [&](Operation *before, Operation *after) {
       if (sharedRegions.disjoint(before, after))
         return true;
-      return false;
+      // The helper proves these exact main-body pairs immediately above;
+      // membar only inserts barriers and leaves their operands unchanged.
+      auto load = dyn_cast<triton::gpu::LocalLoadOp>(before);
+      auto store = dyn_cast<triton::gpu::LocalStoreOp>(after);
+      if (load && store && load.getSrc() == store.getDst() &&
+          llvm::is_contained(twoSlotWAR, std::make_pair(before, after)))
+        return true;
+      // This read-only proof was computed on the same CF immediately above.
+      // Membar inserts barriers but never changes these operations/operands.
+      if (load && isa<triton::hcugpu::BufferLoadToLocalOp>(after) &&
+          llvm::is_contained(asyncSlotWAR, std::make_pair(before, after)))
+        return true;
+      return wavePrivate.filter(before, after);
     };
     ModuleMembarAnalysis membarPass(&allocation, membarFilter);
     membarPass.run();

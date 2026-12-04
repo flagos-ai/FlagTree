@@ -62,10 +62,13 @@
 namespace py = pybind11;
 
 using mlir::triton::HCU::annotateLdsObjectScopes;
+using mlir::triton::HCU::lowerTaggedLocalBarriers;
+using mlir::triton::HCU::preferReadySharedLoads;
 using mlir::triton::HCU::preserveBufferLoadByteOffsets;
 using mlir::triton::HCU::preserveLdsBarrierOrder;
 using mlir::triton::HCU::preserveLdsDmaAliasScopes;
 using mlir::triton::HCU::preserveUniformResourceIndices;
+using mlir::triton::HCU::stripSynchronousBarrierMarkers;
 
 namespace {
 const char *const hcuTargetTriple = "amdgcn-amd-amdhsa";
@@ -434,11 +437,50 @@ void init_triton_hcu(py::module &&m) {
             "structured register coordinate/extent/stride has wrong scalar "
             "type");
   };
+  // Reuse MLIR's standard LLVM loop metadata, as other backends do. Preserve
+  // other loop annotations; explicit LLVM unroll hints take precedence.
+  m.def("disable_llvm_loop_unroll", [](mlir::ModuleOp mod) {
+    auto *ctx = mod.getContext();
+    mod.walk([&](mlir::scf::ForOp loop) {
+      auto old = loop->getAttrOfType<mlir::LLVM::LoopAnnotationAttr>(
+          "llvm.loop_annotation");
+      if (old && old.getUnroll())
+        return;
+      if (!old)
+        old = mlir::LLVM::LoopAnnotationAttr::get(
+            ctx, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {});
+      auto unroll = mlir::LLVM::LoopUnrollAttr::get(
+          ctx, mlir::BoolAttr::get(ctx, true), {}, {}, {}, {}, {}, {});
+      auto annotation = mlir::LLVM::LoopAnnotationAttr::get(
+          ctx, old.getDisableNonforced(), old.getVectorize(),
+          old.getInterleave(), unroll, old.getUnrollAndJam(), old.getLicm(),
+          old.getDistribute(), old.getPipeline(), old.getPeeled(),
+          old.getUnswitch(), old.getMustProgress(), old.getIsVectorized(),
+          old.getStartLoc(), old.getEndLoc(), old.getParallelAccesses());
+      loop->setAttr("llvm.loop_annotation", annotation);
+    });
+  });
+
   m.def("preserve_buffer_load_byte_offsets", &preserveBufferLoadByteOffsets);
   m.def("preserve_uniform_resource_indices", &preserveUniformResourceIndices);
   m.def("preserve_lds_barrier_order", &preserveLdsBarrierOrder);
+  m.def("strip_synchronous_barrier_markers",
+        [](llvm::Module *module, const std::string &arch) {
+          auto result = stripSynchronousBarrierMarkers(module, arch);
+          if (!result)
+            throw std::invalid_argument(llvm::toString(result.takeError()));
+          return *result;
+        });
+  m.def("lower_tagged_local_barriers",
+        [](llvm::Module *module, const std::string &arch) {
+          auto result = lowerTaggedLocalBarriers(module, arch);
+          if (!result)
+            throw std::invalid_argument(llvm::toString(result.takeError()));
+          return *result;
+        });
   m.def("annotate_lds_object_scopes", &annotateLdsObjectScopes);
   m.def("preserve_lds_dma_alias_scopes", &preserveLdsDmaAliasScopes);
+  m.def("prefer_ready_shared_loads", &preferReadySharedLoads);
   m.doc() = "Python bindings to the HCU Triton backend";
 
   auto passes = m.def_submodule("passes");

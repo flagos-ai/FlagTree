@@ -131,6 +131,28 @@ def test_mmac_wave_partition_runtime(dtype):
     assert '#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 2]' in kernel.asm['ttgir']
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("shape,warps,warp_m", [
+    ((64, 64, 128), 4, None),
+    ((65, 97, 67), 8, 4),
+    ((65, 97, 17), 4, None),
+])
+def test_local_prefetch_runtime(dtype, shape, warps, warp_m):
+    _gfx936_codegen_require_gfx936()
+    m, n, k = shape
+    a = torch.randn((m, k), device="cuda", dtype=dtype)
+    b = torch.randn((k, n), device="cuda", dtype=dtype)
+    c = torch.empty((m, n), device="cuda", dtype=dtype)
+    options = {"num_warps": warps, "num_stages": 2, "optimize_epilogue": False, "schedule_hint": "local-prefetch"}
+    if warp_m is not None:
+        options["mmac_warps_m"] = warp_m
+    kernel = _gfx936_codegen_mm[(triton.cdiv(m, 64), triton.cdiv(n, 64))](a, b, c, m, n, k, *a.stride(), *b.stride(),
+                                                                          False, False, **options)
+    torch.testing.assert_close(c.float(), (a @ b).float(), rtol=0.02, atol=0.125)
+    if warp_m is not None:
+        assert f"warpsPerCTA = [{warp_m}, {warps // warp_m}]" in kernel.asm["ttgir"]
+
+
 # mmac transpose kpack
 from triton._C.libtriton import ir
 

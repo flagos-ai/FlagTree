@@ -1205,7 +1205,31 @@ public:
     rewriter.create<hcugpu::MemoryCounterWaitOp>(
         op->getLoc(), /* load= */ nullptr, /* store= */ nullptr,
         /* ds= */ dsAttr);
-    rewriter.replaceOpWithNewOp<ROCDL::SBarrierOp>(op);
+    auto barrier = rewriter.replaceOpWithNewOp<ROCDL::SBarrierOp>(op);
+    if (targetInfo.getArch() == "gfx936") {
+      // Keep the intrinsic through LLVM optimization and the existing LDS
+      // ordering/scheduler workarounds. This marker identifies only local
+      // barriers, whose contract excludes global-memory synchronization.
+      auto module = barrier->getParentOfType<ModuleOp>();
+      constexpr llvm::StringLiteral name = "__triton_hcu_local_barrier_marker";
+      auto marker = module.lookupSymbol<LLVM::LLVMFuncOp>(name);
+      if (!marker) {
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointToStart(module.getBody());
+        auto type = LLVM::LLVMFunctionType::get(
+            LLVM::LLVMVoidType::get(rewriter.getContext()), {}, false);
+        marker =
+            LLVM::LLVMFuncOp::create(rewriter, barrier.getLoc(), name, type);
+        marker.setConvergent(true);
+        marker.setPassthroughAttr(
+            rewriter.getArrayAttr({rewriter.getStringAttr("nounwind"),
+                                   rewriter.getStringAttr("willreturn"),
+                                   rewriter.getStringAttr("nocallback"),
+                                   rewriter.getStringAttr("nofree")}));
+      }
+      rewriter.setInsertionPointAfter(barrier);
+      LLVM::createLLVMCallOp(rewriter, barrier.getLoc(), marker, {});
+    }
 
     return success();
   }
