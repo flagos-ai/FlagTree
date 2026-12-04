@@ -19,6 +19,9 @@ import os
 from pathlib import Path
 from .distributed import Distributed, extern_libs_hash, link_flagcx
 
+_REGISTER_OWNER_DEFAULT_POLICY = "gfx936_optimize_epilogue_register_owner_shared_vector_v1"
+
+
 def _schedule_hints(value):
     return tuple(dict.fromkeys(hint for part in value.split(",") if (hint := part.strip().lower()) and hint != "none"))
 
@@ -90,11 +93,17 @@ class HIPOptions:
     terminal_readonly_publication: bool = False
     # Wave-group MMA motion, guarded by the native completion check.
     memory_mma_schedule: bool = False
+    # This has measured scheduling tradeoffs; retain the independent choice.
+    buffer_store_factor_offsets: bool = False
+    # A legal OR/shift fold can extend address live ranges; keep the cost choice.
+    combine_shifted_disjoint_or: bool = False
     coalesce_lgkm_waits: bool = False
     # Consume proved local-read MMAC operands before waiting for younger reads.
     mmac_operand_reuse: bool = False
     # Preserve proved LDS-DMA alias metadata through native lowering.
     lds_dma_alias_workaround: bool = False
+    # Direct VOFFSET, SOFFSET, split immediate, or a tied masked split base.
+    buffer_store_address_mode: str = "direct"
     # Post-O3 same-BB readonly GPR/LDS issue interleaving; no wait rewrite.
     interleave_global_lds_reads: bool = False
     priority_after_first_mmac: bool = False
@@ -183,6 +192,8 @@ class HIPOptions:
             raise ValueError("min_shared_memory must be a nonnegative integer")
         object.__setattr__(self, "schedule_hint", ",".join(_schedule_hints(self.schedule_hint)) or "none")
         boolean_options = (
+            "buffer_store_factor_offsets",
+            "combine_shifted_disjoint_or",
             "mmac_pair_columns",
             "normalize_buffer_record_pitch",
             "prefer_wide_async_copy",
@@ -197,6 +208,8 @@ class HIPOptions:
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be boolean")
         gfx936_options = (
+            "buffer_store_factor_offsets",
+            "combine_shifted_disjoint_or",
             "priority_after_first_mmac",
             "mmac_operand_reuse",
             "terminal_readonly_publication",
@@ -208,6 +221,10 @@ class HIPOptions:
             for name in gfx936_options:
                 if getattr(self, name):
                     raise ValueError(f"{name} requires gfx936")
+        if self.buffer_store_address_mode not in ("direct", "scalar", "scalar-split", "scalar-fold"):
+            raise ValueError("invalid buffer_store_address_mode")
+        if self.buffer_store_address_mode != "direct" and self.arch != "gfx936":
+            raise ValueError("buffer_store_address_mode requires gfx936")
         if self.mmac_pair_columns and (self.arch != "gfx936" or not self.mmac_transposed):
             raise ValueError("mmac_pair_columns requires transposed legacy MMAC on gfx936")
         if self.use_block_pingpong is not None and type(self.use_block_pingpong) is not bool:
@@ -574,6 +591,7 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def make_ttgir(mod, metadata, options):
+        metadata["hcu_register_owner_default_policy"] = _REGISTER_OWNER_DEFAULT_POLICY
         if options.prefer_wide_async_copy:
             mod.set_attr("ttg.hcu.prefer_wide_async_copy", ir.builder(mod.context).get_int32_attr(1))
         if options.wave_private_sync:
@@ -790,6 +808,9 @@ class HIPBackend(BaseBackend):
                      and (hcu.has_warp_specialize(mod) or hcu.has_cta_barrier(mod)))
         explicit_ws = manual_ws
         base_warps = mod.get_int_attr("ttg.num-warps") if explicit_ws else 0
+        if options.buffer_store_address_mode != "direct":
+            mod.set_attr("ttg.hcu.buffer_store_address_mode",
+                         ir.builder(mod.context).get_string_attr(options.buffer_store_address_mode))
         if options.loop_unroll_stage == "post-pipeline":
             late_pm = ir.pass_manager(mod.context)
             late_pm.enable_debug()
@@ -887,6 +908,9 @@ class HIPBackend(BaseBackend):
         # TritonDistributed Extension: libdevice -> llvm
         distributed.passes.ttgpuir.hcu.add_lib_device_to_llvmir(pm, __HIP_FTZ)
         pm.run(mod, 'make_llir')
+        metadata["hcu_register_batch_owner_count"] = (mod.get_int_attr("ttg.hcu.register_batch_owner_count") or 0)
+        metadata["hcu_register_batch_owner_shared_vector_count"] = (
+            mod.get_int_attr("ttg.hcu.register_batch_owner_shared_vector_count") or 0)
 
         finish_deferred_raw_materialize()
 

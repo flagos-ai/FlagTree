@@ -14,11 +14,207 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon._runtime import GluonASTSource
 from triton.experimental.gluon.language.amd.cdna3 import buffer_store
 
+if not hasattr(libtriton, "hcu"):
+    pytest.skip("HCU compiler required", allow_module_level=True)
+
+
+@g.jit
+def _buffer_store_pairing_store(C, BOUND: gl.constexpr, START: gl.constexpr, STRIDE: gl.constexpr):
+    layout: gl.constexpr = gl.DistributedLinearLayout([[2], [1]], [[4], [8], [16], [32], [64], [128]], [], [], [256])
+    i = gl.arange(0, 256, layout=layout)
+    offset = START + i * STRIDE
+    buffer_store((i + 19).to(gl.int16), C, offset, i < BOUND)
+
+
+@pytest.mark.parametrize(
+    "bound,start,stride,alignment,expected",
+    [
+        (254, 0, 1, 16, "dword"),
+        (253, 0, 1, 16, "short"),
+        (254, 1, 1, 16, "short"),
+        (254, 0, 2, 16, "short"),
+        (254, 0, 1, 2, "short"),
+        # The last scalar offset is in range but a pair there would cross the
+        # end of the gfx936 raw descriptor.
+        (256, 0x3FFFFF00, 1, 16, "mixed"),
+    ],
+)
+def test_buffer_store_pairs_preserve_mask_alignment_and_bounds(bound, start, stride, alignment, expected):
+    constants = {"BOUND": bound, "START": start, "STRIDE": stride}
+    source = GluonASTSource(
+        _buffer_store_pairing_store,
+        {"C": "*i16", **dict.fromkeys(constants, "constexpr")},
+        constants,
+        attrs={(0, ): [("tt.divisibility", alignment)]},
+    )
+    kernel = triton.compile(source, target=GPUTarget("hip", "gfx936", 64), options={"num_warps": 1})
+    stores = re.findall(r"^\s*buffer_store_(\w+)\s", kernel.asm["amdgcn"], re.M)
+    expected_stores = {
+        "dword": ["dword"] * 2,
+        "short": ["short"] * 4,
+        "mixed": ["dword", "short", "short"],
+    }
+    assert sorted(stores) == expected_stores[expected]
+
+
+@g.jit
+def _buffer_store_pairing_store_from_origin(C):
+    layout: gl.constexpr = gl.DistributedLinearLayout([[2], [1]], [[4], [8], [16], [32], [64], [128]], [], [], [256])
+    i = gl.arange(0, 256, layout=layout)
+    origin = gl.program_id(0) * 256
+    buffer_store(i.to(gl.int16), C, origin + i, i < 254)
+
+
+def test_buffer_store_pairs_skip_possible_descriptor_boundary():
+    source = GluonASTSource(
+        _buffer_store_pairing_store_from_origin,
+        {"C": "*i16"},
+        attrs={(0, ): [("tt.divisibility", 16)]},
+    )
+    kernel = triton.compile(source, target=GPUTarget("hip", "gfx936", 64), options={"num_warps": 1})
+    stores = re.findall(r"^\s*buffer_store_(\w+)\s", kernel.asm["amdgcn"], re.M)
+    assert sorted(stores) == ["dword", "short", "short"]
+
+
+@g.jit
+def _buffer_store_address_modes(C):
+    layout: gl.constexpr = gl.BlockedLayout([1], [64], [1], [0])
+    index = gl.arange(0, 128, layout=layout)
+    # Bound the complete offset for every possible program-id bit pattern.
+    origin = (gl.program_id(0) & 3) * 512
+    buffer_store((index + 19).to(gl.int16), C, origin + index + 5, index < 117)
+
+
+@pytest.mark.parametrize("mode", ["direct", "scalar", "scalar-split", "scalar-fold"])
+def test_address_strategies_preserve_payload_and_partial_mask(mode):
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("requires HCU device")
+    target = triton.runtime.driver.active.get_current_target()
+    if target.backend != "hip" or target.arch != "gfx936":
+        pytest.skip("requires gfx936 buffer address lowering")
+    output = torch.full((4096, ), -1, device="cuda", dtype=torch.int16)
+    _buffer_store_address_modes[(4, )](output, num_warps=1, buffer_store_address_mode=mode)
+    expected = torch.full((4096, ), -1, dtype=torch.int16)
+    for program in range(4):
+        begin = program * 512 + 5
+        expected[begin:begin + 117] = torch.arange(117, dtype=torch.int16) + 19
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
+# factor buffer store offsets
+
 from triton._C.libtriton import llvm
 
 _factor_buffer_store_offsets_INTRINSIC = "llvm.amdgcn.raw.ptr.buffer.store.i32"
 
 
+def _factor_buffer_store_offsets_fixture(
+    mask=255,
+    delta=12288,
+    masked=False,
+    distinct=False,
+    soffset=0,
+    separate_blocks=False,
+    payload="i32",
+    suffix="i32",
+    cache=0,
+):
+    intrinsic = "llvm.amdgcn.raw.ptr.buffer.store." + suffix
+
+    def store(resource, offset):
+        return (f"  call void @{intrinsic}({payload} %value, ptr addrspace(8) %{resource}, "
+                f"i32 %{offset}, i32 {soffset}, i32 {cache})\n")
+
+    ir = f"""define amdgpu_kernel void @mm(ptr addrspace(8) %r, ptr addrspace(8) %r2,
+                                  i32 %row, i32 %col, {payload} %value, i1 %valid) {{
+entry:
+  %left = mul i32 %row, 3072
+  %right = and i32 %col, {mask}
+  %next = add i32 %left, {delta}
+  %p0 = or i32 %left, %right
+  %p1 = or i32 %next, %right
+"""
+    if masked:
+        ir += "  %s0 = select i1 %valid, i32 %p0, i32 -1\n  %s1 = select i1 %valid, i32 %p1, i32 -1\n"
+    ir += store("r", "s0" if masked else "p0")
+    if separate_blocks:
+        ir += "  br label %next_block\nnext_block:\n"
+    ir += store("r2" if distinct else "r", "s1" if masked else "p1")
+    return ir + f"""  ret void
+}}
+declare void @{intrinsic}({payload}, ptr addrspace(8), i32, i32, i32 immarg)
+"""
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_factors_disjoint_shared_expressions(masked):
+    transformed, count = memory_rules.factor_offsets(_factor_buffer_store_offsets_fixture(masked=masked), "gfx936")
+    assert count == 2
+    stores = [
+        line.strip()
+        for line in transformed.splitlines()
+        if f"call void @{_factor_buffer_store_offsets_INTRINSIC}" in line
+    ]
+    assert len(stores) == 2
+    assert all("i32 %value, ptr addrspace(8) %r" in line and line.endswith("i32 0, i32 0)") for line in stores)
+    assert transformed.count("select i1 %valid") == (2 if masked else 0)
+    assert transformed.count("i32 -1") == (2 if masked else 0)
+    assert "or i32" not in transformed
+    assert transformed.count(", 12288") == 1
+
+
+@pytest.mark.parametrize(
+    "arch, kwargs",
+    [
+        ("gfx936", {"mask": 4095}),
+        ("gfx936", {"delta": 12289}),
+        ("gfx936", {"distinct": True}),
+        ("gfx936", {"separate_blocks": True}),
+        ("gfx942", {}),
+    ],
+)
+def test_keeps_unproved_or_unsupported_stores(arch, kwargs):
+    source = _factor_buffer_store_offsets_fixture(**kwargs)
+    assert memory_rules.factor_offsets(source, arch) == (source, 0)
+
+
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("payload,suffix", [
+    ("i16", "i16"),
+    ("half", "f16"),
+    ("float", "f32"),
+    ("<2 x i32>", "v2i32"),
+    ("<4 x i32>", "v4i32"),
+    ("<2 x float>", "v2f32"),
+])
+def test_address_factoring_does_not_depend_on_payload_type(masked, payload, suffix):
+    source = _factor_buffer_store_offsets_fixture(masked=masked, payload=payload, suffix=suffix)
+    transformed, count = memory_rules.factor_offsets(source, "gfx936")
+    assert count == 2
+    # The same modulo-i32 offset equality applies to every payload overload;
+    # neither data, descriptor, mask, cache policy nor store order changes.
+    intrinsic = "llvm.amdgcn.raw.ptr.buffer.store." + suffix
+    stores = [line for line in transformed.splitlines() if f"call void @{intrinsic}" in line]
+    assert len(stores) == 2 and all(f"{payload} %value" in line for line in stores)
+    assert transformed.count("select i1 %valid") == (2 if masked else 0)
+    assert memory_rules.factor_offsets(transformed, "gfx936") == (transformed, 0)
+
+
+@pytest.mark.parametrize("soffset", [0, 4096, -16])
+@pytest.mark.parametrize("cache", [0, 1, 2, 3])
+def test_preserves_other_address_and_cache_fields(soffset, cache):
+    transformed, count = memory_rules.factor_offsets(_factor_buffer_store_offsets_fixture(soffset=soffset, cache=cache),
+                                                     "gfx936")
+    assert count == 2
+    stores = [
+        line for line in transformed.splitlines() if f"call void @{_factor_buffer_store_offsets_INTRINSIC}" in line
+    ]
+    assert len(stores) == 2
+    assert all(line.endswith(f"i32 {soffset}, i32 {cache})") for line in stores)
+
+
+# uniform resource indices
 from importlib import import_module
 if not hasattr(libtriton, "hcu"):
     pytest.skip("HCU backend is not built", allow_module_level=True)
@@ -94,9 +290,113 @@ def _uniform_resource_indices_lower(tmp_path, mode='uniform', bits=64, arch='gfx
     return changed, before, after
 
 
+@pytest.mark.parametrize('bits', [1, 16, 32, 64])
+def test_preserves_defined_scalar_indices_and_is_idempotent(tmp_path, bits):
+    changed, before, after = _uniform_resource_indices_lower(tmp_path, bits=bits)
+    assert changed == 1
+    assert 'getelementptr i8' in after and 'llvm.amdgcn.readfirstlane' in after
+    assert 'hcu.uniform.resource.indices.done' in after
+    assert 'ptrtoint' not in after and 'inttoptr' not in after
+
+
+@pytest.mark.parametrize('mode',
+                         ['varying', 'undef', 'freeze', 'arg', 'wide_count', 'varying_count', 'arg_count', 'constant'])
+def test_unproved_or_unnecessary_stays_unchanged(tmp_path, mode):
+    changed, before, after = _uniform_resource_indices_lower(tmp_path, mode)
+    assert changed == 0 and before == after
+
+
+@pytest.mark.parametrize('arch,kernel', [('gfx942', True), ('gfx936', False)])
+def test_requires_the_proved_target_kernel_domain(tmp_path, arch, kernel):
+    changed, before, after = _uniform_resource_indices_lower(tmp_path, arch=arch, kernel=kernel)
+    assert changed == 0 and before == after
+
+
+# buffer load byte offsets
+
 from ._helpers import load_fixture
 from triton._C.libtriton import hcu
 
+_buffer_load_byte_offsets_BASE = '''
+declare i32 @input()
+declare i1 @input_pred()
+declare i32 @llvm.amdgcn.raw.ptr.buffer.load.i32(ptr addrspace(8), i32, i32, i32 immarg)
+declare void @llvm.amdgcn.raw.ptr.buffer.load.lds(ptr addrspace(8), ptr addrspace(3), i32 immarg, i32, i32, i32 immarg, i32 immarg)
+define void @fixture() {
+entry:
+  %base = call i32 @input()
+  %delta = call i32 @input()
+  %pred = call i1 @input_pred()
+  %off = add i32 %base, %delta
+  %bytes = shl i32 %off, 1
+  %masked = select i1 %pred, i32 %bytes, i32 -2147483648
+  %value = call i32 @llvm.amdgcn.raw.ptr.buffer.load.i32(ptr addrspace(8) poison, i32 %masked, i32 0, i32 0)
+  store i32 %value, ptr addrspace(1) poison
+  ret void
+}
+'''
+
+
+@pytest.mark.parametrize('case', ['masked_true', 'masked_false', 'unmasked', 'shared_scale'])
+def test_preserve_scale_and_idempotence(tmp_path, case):
+    text = _buffer_load_byte_offsets_BASE
+    if case == 'masked_false':
+        text = text.replace('i32 %bytes, i32 -2147483648', 'i32 -2147483648, i32 %bytes')
+    elif case == 'unmasked':
+        text = text.replace('i32 %masked, i32 0, i32 0)', 'i32 %bytes, i32 0, i32 0)')
+    elif case == 'shared_scale':
+        text = text.replace(
+            '  store i32 %value,',
+            '  %other = call i32 @llvm.amdgcn.raw.ptr.buffer.load.i32(ptr addrspace(8) poison, i32 %bytes, i32 0, i32 0)\n  store i32 %value,'
+        )
+    module, keep = load_fixture(tmp_path, text)
+    before = str(module)
+    assert hcu.preserve_buffer_load_byte_offsets(module, 'gfx936') == 1
+    after = str(module)
+    assert len(re.findall(r'freeze i32', after)) == 1
+    assert re.search(r'(%[^ ]+) = freeze i32 %off\n  %bytes = shl i32 \1, 1', after)
+    assert before.count('call i32 @llvm.amdgcn.raw.ptr.buffer.load') == after.count(
+        'call i32 @llvm.amdgcn.raw.ptr.buffer.load')
+    assert hcu.preserve_buffer_load_byte_offsets(module, 'gfx936') == 0
+    assert str(module) == after
+
+
+@pytest.mark.parametrize(
+    'case',
+    ['other_arch', 'other_scale', 'add_offset', 'already_frozen', 'non_kernel', 'to_lds', 'user_call', 'buffer_store'])
+def test_unrelated_operations_unchanged(tmp_path, case):
+    text = _buffer_load_byte_offsets_BASE
+    if case == 'other_scale':
+        text = text.replace('%bytes = shl i32 %off, 1', '%bytes = shl i32 %off, 2')
+    elif case == 'add_offset':
+        text = text.replace('%bytes = shl i32 %off, 1', '%bytes = add i32 %off, 1')
+    elif case == 'already_frozen':
+        text = text.replace('  %bytes = shl i32 %off, 1', '  %ready = freeze i32 %off\n  %bytes = shl i32 %ready, 1')
+    elif case == 'to_lds':
+        text = text.replace(
+            '  %value = call i32 @llvm.amdgcn.raw.ptr.buffer.load.i32(ptr addrspace(8) poison, i32 %masked, i32 0, i32 0)\n  store i32 %value, ptr addrspace(1) poison',
+            '  call void @llvm.amdgcn.raw.ptr.buffer.load.lds(ptr addrspace(8) poison, ptr addrspace(3) poison, i32 4, i32 %masked, i32 0, i32 0, i32 0)'
+        )
+    elif case == 'user_call':
+        text = text.replace('@llvm.amdgcn.raw.ptr.buffer.load.i32', '@user_load')
+    elif case == 'buffer_store':
+        text = text.replace(
+            'define void @fixture()',
+            'declare void @llvm.amdgcn.raw.ptr.buffer.store.i32(i32, ptr addrspace(8), i32, i32, i32 immarg)\ndefine void @fixture()'
+        )
+        text = text.replace(
+            '  %value = call i32 @llvm.amdgcn.raw.ptr.buffer.load.i32(ptr addrspace(8) poison, i32 %masked, i32 0, i32 0)\n  store i32 %value, ptr addrspace(1) poison',
+            '  call void @llvm.amdgcn.raw.ptr.buffer.store.i32(i32 1, ptr addrspace(8) poison, i32 %masked, i32 0, i32 0)'
+        )
+    module, keep = load_fixture(tmp_path, text)
+    if case == 'non_kernel':
+        next(fn for fn in module.get_functions() if fn.name == 'fixture').set_calling_conv(0)
+    before = str(module)
+    assert hcu.preserve_buffer_load_byte_offsets(module, 'gfx928' if case == 'other_arch' else 'gfx936') == 0
+    assert str(module) == before
+
+
+# kernelarg address remat
 from triton._C.libtriton import ir, passes
 try:
     from triton._C.libtriton import hcu
@@ -444,3 +744,15 @@ def test_private_pointer_argument_requires_uniform_base_proof(tmp_path, capfd, d
     with pytest.raises(RuntimeError, match="PassManager::run failed"):
         _structured_register_vectors_lower(tmp_path, dtype, "ordered", 16, 0, private=True)
     assert "structured-register: requires uniform AS1 base" in capfd.readouterr().err
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_combined_memory_rules_preserve_sequential_store_result(masked):
+    source = _factor_buffer_store_offsets_fixture(masked=masked)
+    sequential, count = memory_rules.factor_offsets(source, "gfx936")
+    sequential, _ = memory_rules.pack_rounds(sequential)
+    sequential, _, _ = memory_rules.combine_shifts(sequential, "gfx936")
+    combined, stats = llvm.optimize_hcu_memory_ir(source, "gfx936", True, True, True)
+    assert combined == sequential
+    assert stats["factored_stores"] == count == 2
+    assert llvm.optimize_hcu_memory_ir(source, "gfx936", False, False, False)[0] == source

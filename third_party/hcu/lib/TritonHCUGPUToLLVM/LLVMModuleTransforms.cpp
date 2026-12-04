@@ -1,5 +1,7 @@
 #include "TritonHCUGPUToLLVM/LLVMModuleTransforms.h"
+#include "TritonHCUGPUToLLVM/FactorBufferStoreOffsets.h"
 #include "TritonHCUGPUToLLVM/MmaPhaseScheduling.h"
+#include "TritonHCUGPUToLLVM/PackBf16Rounds.h"
 #include "TritonHCUGPUToLLVM/PostMmaWait.h"
 #include "TritonHCUGPUToLLVM/ShiftedDisjointOr.h"
 #include "llvm/ADT/DenseMap.h"
@@ -1196,6 +1198,16 @@ optimizeMemoryIR(const std::string &source, const std::string &arch,
         module = std::move(candidate);
       }
     }
+  }
+  if (factorStores)
+    result.factoredStores =
+        flagtree::hcu::factorBufferStoreOffsets(*module, arch);
+  if (packRounds)
+    result.packedBf16Rounds = flagtree::hcu::packBf16Rounds(*module);
+  if (combineShifts) {
+    auto stats = flagtree::hcu::combineShiftedDisjointOr(*module, arch);
+    result.combinedShifts = stats.combined;
+    result.shiftedReason = stats.reason;
   }
   if (!result.postLoops && !result.phaseLoops && !result.factoredStores &&
       !result.packedBf16Rounds && !result.combinedShifts)

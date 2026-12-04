@@ -142,6 +142,95 @@ public:
   bool prove(const llvm::Value *value) { return proveImpl(value, 0); }
 };
 
+struct ShiftedDisjointOrStats {
+  unsigned combined = 0;
+  unsigned skippedProvedUniform = 0;
+  std::string reason = "no eligible one-use i32 shifted disjoint OR";
+};
+
+// Late instruction selection only: (A | B) << K == (A + B) << K modulo
+// i32 when A and B cannot have a set bit in common. Never infer disjointness
+// from a tensor shape, a launch bound, a name, or an unchecked OR spelling.
+inline ShiftedDisjointOrStats combineShiftedDisjointOr(llvm::Module &module,
+                                                       llvm::StringRef arch) {
+  ShiftedDisjointOrStats stats;
+  if (arch != "gfx936") {
+    stats.reason = "unsupported architecture (requires gfx936)";
+    return stats;
+  }
+  const llvm::DataLayout &layout = module.getDataLayout();
+  llvm::SmallVector<llvm::BinaryOperator *, 32> shifts;
+  for (auto &fn : module) {
+    if (fn.isDeclaration())
+      continue;
+    for (auto &block : fn)
+      for (auto &inst : block)
+        if (auto *shift = llvm::dyn_cast<llvm::BinaryOperator>(&inst))
+          if (shift->getOpcode() == llvm::Instruction::Shl &&
+              shift->getType()->isIntegerTy(32) && shift->hasOneUse())
+            shifts.push_back(shift);
+  }
+  for (auto *shift : shifts) {
+    auto *amount = llvm::dyn_cast<llvm::ConstantInt>(shift->getOperand(1));
+    auto *bits = llvm::dyn_cast<llvm::BinaryOperator>(shift->getOperand(0));
+    if (!amount || amount->getZExtValue() < 1 || amount->getZExtValue() > 31 ||
+        !bits || bits->getOpcode() != llvm::Instruction::Or ||
+        !bits->hasOneUse() || !bits->getType()->isIntegerTy(32))
+      continue;
+
+    // The actual use instruction and this module's DataLayout are passed to
+    // ValueTracking. No AssumptionCache/DT is supplied: proofs requiring those
+    // are conservatively missed rather than invented. A known-zero bit cannot
+    // be set, so (~ZeroA & ~ZeroB)==0 proves every possible-one pair disjoint.
+    const llvm::KnownBits a = llvm::computeKnownBits(
+        bits->getOperand(0), layout, /*AC=*/nullptr, /*CxtI=*/shift,
+        /*DT=*/nullptr, /*UseInstrInfo=*/true, /*Depth=*/0);
+    const llvm::KnownBits b = llvm::computeKnownBits(
+        bits->getOperand(1), layout, /*AC=*/nullptr, /*CxtI=*/shift,
+        /*DT=*/nullptr, /*UseInstrInfo=*/true, /*Depth=*/0);
+    if (!(~a.Zero & ~b.Zero).isZero())
+      continue;
+
+    // Keep proved scalar work in LLVM so normal SGPR selection is preserved.
+    // A forced =v output would hide uniformity and can create descriptor EXEC
+    // waterfalls. Never insert readfirstlane or guess unknown inputs uniform.
+    ProvedWaveUniformInteger uniform(shift);
+    if (uniform.prove(bits->getOperand(0)) &&
+        uniform.prove(bits->getOperand(1))) {
+      ++stats.skippedProvedUniform;
+      continue;
+    }
+
+    auto *i32 = llvm::Type::getInt32Ty(module.getContext());
+    auto *functionType = llvm::FunctionType::get(i32, {i32, i32}, false);
+    const std::string code =
+        "v_add_lshl_u32 $0, $1, $2, " + std::to_string(amount->getZExtValue());
+    auto *assembly = llvm::InlineAsm::get(
+        functionType, code, "=v,v,v", /*hasSideEffects=*/false,
+        /*isAlignStack=*/false, llvm::InlineAsm::AD_ATT, /*canThrow=*/false);
+    llvm::IRBuilder<> builder(shift);
+    builder.SetCurrentDebugLocation(shift->getDebugLoc());
+    auto *combined = builder.CreateCall(
+        functionType, assembly, {bits->getOperand(0), bits->getOperand(1)});
+    combined->setDoesNotAccessMemory();
+    combined->setDoesNotThrow();
+    combined->addFnAttr(llvm::Attribute::WillReturn);
+    combined->takeName(shift);
+    shift->replaceAllUsesWith(combined);
+    shift->eraseFromParent();
+    // Only this now-dead OR is removed; operands, fences, and all memory and
+    // control-flow operations keep their original dependency ordering.
+    if (bits->use_empty())
+      bits->eraseFromParent();
+    ++stats.combined;
+  }
+  if (stats.combined)
+    stats.reason = "combined proved disjoint one-use i32 OR+shift";
+  if (stats.skippedProvedUniform)
+    stats.reason += "; skipped proved wave-uniform OR: " +
+                    std::to_string(stats.skippedProvedUniform);
+  return stats;
+}
 
 } // namespace flagtree::hcu
 #endif

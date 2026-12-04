@@ -499,6 +499,8 @@ static std::optional<uint64_t> getNonNegativeOffsetMax(Value value,
 }
 
 #include "BufferAddressFacts.h"
+#include "BufferStorePairing.inc"
+#include "BufferStoreScalarOffset.inc"
 
 std::optional<const char *> getHCUGPUMemScopeStr(MemSyncScope scope) {
   switch (scope) {
@@ -2415,6 +2417,7 @@ struct BufferStoreOpConversion
     //        buffer ops on HCUs as more hcu-specific details (stride field
     //        particularly) should be considered.
     // Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr, llStride);
+    auto storeModule = op->getParentOfType<ModuleOp>();
     Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr);
     MLIRContext *ctx = rewriter.getContext();
     auto moduleOp = op->getParentOfType<ModuleOp>();
@@ -2422,7 +2425,73 @@ struct BufferStoreOpConversion
     Value threadPred =
         emitRedundantThreadPredicate(freeVarMasks, rewriter, loc, targetInfo);
     uint32_t regMask = freeVarMasks[str_attr("reg")];
+    // SOFFSET can bypass resource bounds on some buffer modes. The planner
+    // independently proves the complete original lowered scalar offset, for
+    // every possible bit pattern of its inputs (without using the predicate),
+    // covers its full i16 within the unchanged raw descriptor. A lost tensor
+    // producer during conversion cannot supply or invalidate that proof.
+    // Unknown arithmetic keeps emitStore per element.
+    auto addressMode = storeModule->getAttrOfType<StringAttr>(
+        "ttg.hcu.buffer_store_address_mode");
+    auto mode = addressMode ? addressMode.getValue() : "direct";
+    bool scalarAddress =
+        mode == "scalar" || mode == "scalar-split" || mode == "scalar-fold";
+    bool splitAddress = mode == "scalar-split" || mode == "scalar-fold";
+    bool preserveMaskedBase = mode == "scalar-fold";
+    bool useScalarOffset = false;
+    if (scalarAddress && targetInfo.getArch() == "gfx936" &&
+        (vec == 1 || vec == 2 || vec == 4 || vec == 8) && !llStride &&
+        valueElemTy.getIntOrFloatBitWidth() == 16 &&
+        cacheMod == triton::CacheModifier::NONE) {
+      // Each plan() must prove the full original offset <= MaxElement and
+      // the exact nonnegative core+constant identity before any IR is emitted.
+      useScalarOffset = true;
+    }
+    // Existing vector stores keep their original lowering. For scalar
+    // halfword stores, search register pairs within the current lane and
+    // check the actual lowered offsets and predicates, including edge lanes.
+    SmallVector<int> pairedWith;
+    llvm::SmallBitVector pairedHigh;
+    auto *axisInfo = axisAnalysisPass.getAxisInfo(ptr);
+    auto warps = moduleOp->getAttrOfType<IntegerAttr>("ttg.total-num-warps");
+    int64_t numWarps =
+        warps ? warps.getInt() : triton::gpu::lookupNumWarps(moduleOp);
+    if (targetInfo.getArch() == "gfx936" && vec == 1 && !llStride &&
+        valueElemTy.getIntOrFloatBitWidth() == 16 && axisInfo &&
+        axisInfo->getDivisibility(0) % 4 == 0 && numWarps > 0 &&
+        numWarps <= 16 && TritonGPUDialect::getThreadsPerWarp(moduleOp) == 64 &&
+        cast<RankedTensorType>(offset.getType())
+            .getElementType()
+            .isInteger(32)) {
+      BufferStorePairing pairing(numWarps * 64);
+      for (auto [lo, hi] : pairing.plan(offsetElems, maskElems, regMask)) {
+        if (pairedWith.empty()) {
+          pairedWith.resize(numElems, -1);
+          pairedHigh.resize(numElems);
+        }
+        pairedWith[lo] = hi;
+        pairedHigh.set(hi);
+      }
+    }
+    BufferStoreScalarOffset scalarOffsets;
+    unsigned scalarOffsetSites = 0;
     for (size_t vecStart = 0; vecStart < numElems; vecStart += vec) {
+      if (!pairedWith.empty()) {
+        if (pairedHigh.test(vecStart))
+          continue;
+        int hi = pairedWith[vecStart];
+        if (hi >= 0) {
+          Value pred =
+              llMask ? b.and_(threadPred, maskElems[vecStart]) : threadPred;
+          auto type = cast<VectorType>(LLVM::getVectorType(valueElemTy, 2));
+          SmallVector<Value, 2> values{valueElems[vecStart], valueElems[hi]};
+          Value payload = packElementRangeIntoVector(
+              rewriter, getTypeConverter(), loc, type, values, 0);
+          bufferEmitter.emitStore(rsrcDesc, offsetElems[vecStart], payload,
+                                  pred, cacheMod);
+          continue;
+        }
+      }
       if (!isCanonicalIndex(vecStart, regMask)) {
         // Don't emit store ops for redundant elements within a thread
         continue;
@@ -2436,10 +2505,64 @@ struct BufferStoreOpConversion
       Value storeVal = packElementRangeIntoVector(
           rewriter, this->getTypeConverter(), loc, cast<VectorType>(vecTy),
           valueElems, vecStart);
+      if (useScalarOffset) {
+        if (auto plan = scalarOffsets.plan(offsetElems[vecStart], vec)) {
+          Value core = scalarOffsets.emitCore(plan, rewriter, loc);
+          Value bytes = b.mul(b.i32_val(2), core);
+          Value masked = b.select(pred, bytes, b.i32_val(INT32_MIN));
+          // Preserve the original vector store's payload and predicate. Only
+          // the independently proved address decomposition changes; there is
+          // no scalarization, mask relaxation, descriptor or cache change.
+          Type payloadType = i16_ty;
+          if (vec == 2)
+            payloadType = i32_ty;
+          else if (vec > 2)
+            payloadType = LLVM::getVectorType(i32_ty, vec / 2);
+          Value payload = b.bitcast(storeVal, payloadType);
+          Value voffset = masked;
+          uint64_t scalarBytes = plan->constant * 2;
+          if (splitAddress) {
+            // gfx936 MUBUF has a 12-bit byte immediate. Keep the original
+            // predicate/sentinel, and expose only this low displacement in
+            // VOFFSET so instruction selection may fold it into offset:imm.
+            uint64_t lowBytes = scalarBytes & 4095;
+            scalarBytes -= lowBytes;
+            // The full-domain plan gives coreBytes+allBytes <= NR-2.
+            // For a false predicate INT_MIN+lowBytes <= 0x80000fff.
+            // Both cases prove this unsigned addition cannot wrap.
+            if (lowBytes) {
+              // Exact i32 register identity. Keep the bounded masked base
+              // opaque to arithmetic reassociation across the select. This
+              // requests instruction selection; it is not a range proof.
+              // Tied allocation/CSE may still add copies or merge identities.
+              if (preserveMaskedBase)
+                masked =
+                    LLVM::InlineAsmOp::create(
+                        rewriter, loc, masked.getType(), ValueRange{masked}, "",
+                        "=v,0", false, false, LLVM::TailCallKind::None,
+                        LLVM::AsmDialectAttr::get(ctx,
+                                                  LLVM::AsmDialect::AD_ATT),
+                        ArrayAttr::get(ctx, {}))
+                        .getRes();
+              voffset = b.add(masked, b.i32_val(lowBytes),
+                              LLVM::IntegerOverflowFlags::nuw);
+            }
+          }
+          SmallVector<Value, 5> args{payload, rsrcDesc, voffset,
+                                     b.i32_val(scalarBytes), b.i32_val(0)};
+          ROCDL::RawPtrBufferStoreOp::create(rewriter, loc, TypeRange{}, args,
+                                             ArrayRef<NamedAttribute>());
+          ++scalarOffsetSites;
+          continue;
+        }
+      }
       bufferEmitter.emitStore(rsrcDesc, offsetElems[vecStart], storeVal, pred,
                               cacheMod);
     } // end vec
 
+    if (scalarOffsetSites)
+      op.emitRemark("buffer-store scalar-offset proven sites: ")
+          << scalarOffsetSites;
     rewriter.eraseOp(op);
     return success();
   }
