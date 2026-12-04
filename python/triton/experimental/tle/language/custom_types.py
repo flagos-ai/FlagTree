@@ -367,7 +367,7 @@ def _as_struct_type(value) -> _struct_type:
 
 
 def _cast(semantic, value, ty):
-    return tl.cast(value, ty, _semantic=semantic)
+    return semantic.cast(value, ty)
 
 
 def _byte_ptr(semantic, ptr):
@@ -384,7 +384,7 @@ def _byte_ptr(semantic, ptr):
 def _offset_ptr(semantic, p8, offset: int):
     if offset == 0:
         return p8
-    off = tl.full((), offset, _core.int64, _semantic=semantic)
+    off = semantic.full([], offset, _core.int64)
     return p8 + off
 
 
@@ -392,11 +392,22 @@ def _index_tensor(semantic, index):
     index = _core._unwrap_if_constexpr(index)
     if isinstance(index, tl.tensor):
         return _cast(semantic, index, _core.int64)
-    return tl.full((), index, _core.int64, _semantic=semantic)
+    return semantic.full([], index, _core.int64)
+
+
+def _load(semantic, ptr):
+    return semantic.load(ptr, None, None, (), padding_option="", cache_modifier="", eviction_policy="",
+                         is_volatile=False, flagtree_hints="")
+
+
+def _store(semantic, ptr, value):
+    semantic.store(ptr, value, None, (), "", "")
 
 
 def _load_field(ptr: "_StructPtr", name: str):
     semantic = ptr._semantic
+    if semantic is None:
+        raise RuntimeError(f"TLE struct pointer for {ptr.st.name!r} lost its semantic")
     _, field_ty, offset = ptr.st.field(name)
     p = _offset_ptr(semantic, ptr.base, offset)
     if isinstance(field_ty, _struct_type):
@@ -404,17 +415,19 @@ def _load_field(ptr: "_StructPtr", name: str):
     if isinstance(field_ty, _array_type):
         return _ArrayPtr(p, field_ty, semantic)
     if isinstance(field_ty, _core.pointer_type):
-        raw = tl.load(_cast(semantic, p, _core.pointer_type(_core.int64)), _semantic=semantic)
+        raw = _load(semantic, _cast(semantic, p, _core.pointer_type(_core.int64)))
         if isinstance(field_ty.element_ty, _struct_type):
             return _StructPtr(_cast(semantic, raw, _core.pointer_type(_core.int8)), field_ty.element_ty, semantic)
         if isinstance(field_ty.element_ty, _array_type):
             return _ArrayPtr(_cast(semantic, raw, _core.pointer_type(_core.int8)), field_ty.element_ty, semantic)
         return _cast(semantic, raw, field_ty)
-    return tl.load(_cast(semantic, p, _core.pointer_type(field_ty)), _semantic=semantic)
+    return _load(semantic, _cast(semantic, p, _core.pointer_type(field_ty)))
 
 
 def _store_field(ptr: "_StructPtr", name: str, value) -> None:
     semantic = ptr._semantic
+    if semantic is None:
+        raise RuntimeError(f"TLE struct pointer for {ptr.st.name!r} lost its semantic")
     _, field_ty, offset = ptr.st.field(name)
     if isinstance(field_ty, (_struct_type, _array_type)):
         raise ValueError(f"cannot assign to aggregate struct field '{name}'")
@@ -422,10 +435,9 @@ def _store_field(ptr: "_StructPtr", name: str, value) -> None:
     if isinstance(field_ty, _core.pointer_type):
         if isinstance(value, (_StructPtr, _ArrayPtr)):
             value = value.base
-        tl.store(_cast(semantic, p, _core.pointer_type(_core.int64)), _cast(semantic, value, _core.int64),
-                 _semantic=semantic)
+        _store(semantic, _cast(semantic, p, _core.pointer_type(_core.int64)), _cast(semantic, value, _core.int64))
         return
-    tl.store(_cast(semantic, p, _core.pointer_type(field_ty)), value, _semantic=semantic)
+    _store(semantic, _cast(semantic, p, _core.pointer_type(field_ty)), value)
 
 
 def _load_element(ptr: "_ArrayPtr", index, semantic=None):
@@ -437,13 +449,13 @@ def _load_element(ptr: "_ArrayPtr", index, semantic=None):
     if isinstance(elem_ty, _array_type):
         return _ArrayPtr(p, elem_ty, semantic)
     if isinstance(elem_ty, _core.pointer_type):
-        raw = tl.load(_cast(semantic, p, _core.pointer_type(_core.int64)), _semantic=semantic)
+        raw = _load(semantic, _cast(semantic, p, _core.pointer_type(_core.int64)))
         if isinstance(elem_ty.element_ty, _struct_type):
             return _StructPtr(_cast(semantic, raw, _core.pointer_type(_core.int8)), elem_ty.element_ty, semantic)
         if isinstance(elem_ty.element_ty, _array_type):
             return _ArrayPtr(_cast(semantic, raw, _core.pointer_type(_core.int8)), elem_ty.element_ty, semantic)
         return _cast(semantic, raw, elem_ty)
-    return tl.load(_cast(semantic, p, _core.pointer_type(elem_ty)), _semantic=semantic)
+    return _load(semantic, _cast(semantic, p, _core.pointer_type(elem_ty)))
 
 
 def _store_element(ptr: "_ArrayPtr", index, value) -> None:
@@ -455,10 +467,9 @@ def _store_element(ptr: "_ArrayPtr", index, value) -> None:
     if isinstance(elem_ty, _core.pointer_type):
         if isinstance(value, (_StructPtr, _ArrayPtr)):
             value = value.base
-        tl.store(_cast(semantic, p, _core.pointer_type(_core.int64)), _cast(semantic, value, _core.int64),
-                 _semantic=semantic)
+        _store(semantic, _cast(semantic, p, _core.pointer_type(_core.int64)), _cast(semantic, value, _core.int64))
         return
-    tl.store(_cast(semantic, p, _core.pointer_type(elem_ty)), value, _semantic=semantic)
+    _store(semantic, _cast(semantic, p, _core.pointer_type(elem_ty)), value)
 
 
 class _StructPtr(_core.base_value):
