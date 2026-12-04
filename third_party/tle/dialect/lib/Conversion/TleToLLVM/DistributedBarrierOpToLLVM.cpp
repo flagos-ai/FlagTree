@@ -168,24 +168,10 @@ struct DistributedBarrierOpConversion
                          domainAttr.asArrayRef().end());
     const bool isAxisGroup = !domainShape.empty();
     int32_t participantCount = 1;
-    int64_t musaGridAxisSize = 0;
     SmallVector<int32_t> extentByAxis(domainShape.size(), 1);
     if (isAxisGroup) {
       if (groupShape.size() != groupAxes.size())
         return op.emitOpError("grid axis group shape/axes rank mismatch");
-      if (isMusa()) {
-        musaGridAxisSize = 1;
-        for (int32_t dim : domainShape) {
-          if (dim <= 0 ||
-              musaGridAxisSize > std::numeric_limits<int32_t>::max() / dim)
-            return op.emitOpError("grid_axis domain must fit in a positive i32");
-          musaGridAxisSize *= dim;
-        }
-        if (auto size = mod->getAttrOfType<IntegerAttr>("tle.grid_axis_size");
-            size && size.getInt() != musaGridAxisSize)
-          return op.emitOpError(
-              "grid_axis barriers must agree on the launch grid size");
-      }
       for (auto [axis, extent] : llvm::zip(groupAxes, groupShape)) {
         if (axis < 0 || axis >= static_cast<int32_t>(domainShape.size()) ||
             extent <= 0 || domainShape[axis] % extent != 0)
@@ -358,9 +344,10 @@ struct DistributedBarrierOpConversion
               LLVM::AtomicOrdering::release, StringRef("agent"));
         // MUSA: avoid release ordering (expands to AtomicFence, unsupported).
         // Visibility relies on llvm.musa.membar.gl around the CTA barrier.
-        return rewriter.create<LLVM::AtomicRMWOp>(
-            loc, LLVM::AtomicBinOp::add, ptr, addVal,
-            LLVM::AtomicOrdering::monotonic, StringRef("musa_device"));
+        auto ordering = isMusa() ? LLVM::AtomicOrdering::monotonic
+                                 : LLVM::AtomicOrdering::release;
+        return rewriter.create<LLVM::AtomicRMWOp>(loc, LLVM::AtomicBinOp::add,
+                                                  ptr, addVal, ordering);
       }
 #ifdef TRITON_MTHREADS_BACKEND
       (void)ptr;
@@ -382,7 +369,8 @@ struct DistributedBarrierOpConversion
         // MUSA: same as atom add — no acquire (AtomicFence).
         load.setOrdering(isMusa() ? LLVM::AtomicOrdering::monotonic
                                   : LLVM::AtomicOrdering::acquire);
-        load.setSyncscope(isMusa() ? "musa_device" : "agent");
+        if (isHCU())
+          load.setSyncscope("agent");
         load.setAlignment(4);
         return load;
       }
@@ -427,14 +415,11 @@ struct DistributedBarrierOpConversion
       auto syncscope = rewriter.getStringAttr(isHCU() ? "agent" : "");
       rewriter.create<LLVM::FenceOp>(loc, TypeRange{},
                                      LLVM::AtomicOrdering::acquire, syncscope);
-    }
-    if (usesLlvmAtomics()) {
-      rewriter.modifyOpInPlace(mod, [&] {
-        mod->setAttr("tle.has_grid_barrier", rewriter.getBoolAttr(true));
-        if (musaGridAxisSize)
-          mod->setAttr("tle.grid_axis_size",
-                       rewriter.getI32IntegerAttr(musaGridAxisSize));
-      });
+      if (isHCU()) {
+        rewriter.modifyOpInPlace(mod, [&] {
+          mod->setAttr("tle.has_grid_barrier", rewriter.getBoolAttr(true));
+        });
+      }
     }
     rewriter.eraseOp(op);
     return success();

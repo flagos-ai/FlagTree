@@ -149,8 +149,6 @@ class TritonLLVMConversionTarget : public ConversionTarget {
 public:
   explicit TritonLLVMConversionTarget(MLIRContext &ctx)
       : ConversionTarget(ctx) {
-    // Grid barrier lowering records launch attributes on the enclosing module.
-    addLegalOp<ModuleOp>();
     addLegalDialect<LLVM::LLVMDialect>();
     addLegalDialect<cf::ControlFlowDialect>();
     addIllegalDialect<triton::TritonDialect>();
