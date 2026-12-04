@@ -33,6 +33,7 @@ from triton.language._custom_types import unsupported_backend_name
 #   spacemit- spine-triton-opt rebuilds int_to_ptr as an LLVM inttoptr with a
 #             ptr.ptr result type, which the LLVM verifier rejects.
 #   thrive  - the runtime faults on struct field writes (hardware exception).
+#   evas    - keeps its own FLIR pin, which has no tile-lower-structs pass.
 _unsupported_backend = unsupported_backend_name()
 if _unsupported_backend is not None:
     pytest.skip(f"custom struct/array types are not supported on the {_unsupported_backend} backend",

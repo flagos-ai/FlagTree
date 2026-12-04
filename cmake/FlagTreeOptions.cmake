@@ -378,6 +378,11 @@ macro(flagtree_configure_flir_dependency)
   endif()
   include_directories(${PROJECT_SOURCE_DIR}/third_party/flir/include)
   include_directories(${PROJECT_BINARY_DIR}/third_party/flir/include)
+  # The custom struct/array types and their lowering pass only exist in FLIR
+  # revisions that ship LowerStructs.cpp.  EVAS keeps its own older FLIR pin.
+  if(EXISTS "${PROJECT_SOURCE_DIR}/third_party/flir/lib/Dialect/CommonIR/Transforms/LowerStructs.cpp")
+    add_compile_definitions(__FLAGTREE_TILE_CUSTOM_TYPES__)
+  endif()
   if(NOT TARGET CommonIRIR)
     add_subdirectory(third_party/flir/include/mlir-ext/Dialect/CommonIR)
     add_subdirectory(third_party/flir/lib/Dialect/CommonIR)

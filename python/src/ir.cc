@@ -1180,6 +1180,7 @@ void init_triton_ir(py::module &&m) {
            [](TritonOpBuilder &self, Type &type, int addrSpace) -> Type {
              return PointerType::get(type, addrSpace);
            })
+#ifdef __FLAGTREE_TILE_CUSTOM_TYPES__
       .def("get_array_ty",
            [](TritonOpBuilder &self, Type &elementType, int64_t count) -> Type {
              return tile::ArrayType::get(self.getContext(), elementType, count);
@@ -1196,6 +1197,7 @@ void init_triton_ir(py::module &&m) {
              return tile::StructType::get(ctx, names, fieldTypes, fieldOffsets,
                                           size, align);
            })
+#endif
       .def("get_block_ty",
            [](TritonOpBuilder &self, Type &elementType,
               std::vector<int64_t> &shape) -> Type {
@@ -1518,6 +1520,7 @@ void init_triton_ir(py::module &&m) {
            [](TritonOpBuilder &self, Value &ptr, Value &offset) -> Value {
              return self.create<AddPtrOp>(ptr.getType(), ptr, offset);
            })
+#ifdef __FLAGTREE_TILE_CUSTOM_TYPES__
       .def("create_struct_gep",
            [](TritonOpBuilder &self, Value &ptr,
               const std::string &field) -> Value {
@@ -1538,6 +1541,7 @@ void init_triton_ir(py::module &&m) {
                                            ptrTy.getAddressSpace());
              return self.create<tile::ArrayGepOp>(resTy, ptr, index);
            })
+#endif
       // Comparison (int)
       .def("create_icmpSLE",
            [](TritonOpBuilder &self, Value &lhs, Value &rhs) -> Value {

@@ -492,14 +492,14 @@ insist on a pointer tracing back to a kernel argument reject that shape.
 
 | Backend | Status | Notes |
 | --- | --- | --- |
-| nvidia, amd | tested | run `python/test/unit/language` (this module included) plus the lit step |
+| nvidia, amd | tested | run `python/test/tle/unit` (this module included) plus the lit step |
 | hcu, iluvatar, metax, mthreads, ppu, rpu, sunrise | tested | this module is wired into their `*-build-and-test` workflow |
-| enflame, xpu, spacemit, thrive | **dropped** | frontend refuses, no lowering, no tests |
+| enflame, xpu, spacemit, thrive, evas | **dropped** | frontend refuses, no lowering, no tests |
 
-enflame, xpu, spacemit and thrive are **dropped**, not half-supported:
+enflame, xpu, spacemit, thrive and evas are **dropped**, not half-supported:
 
 * The frontend refuses. `python/triton/language/_custom_types.py` holds
-  `UNSUPPORTED_BACKENDS = ("enflame", "xpu", "spacemit", "thrive")`; `struct_type()`,
+  `UNSUPPORTED_BACKENDS = ("enflame", "xpu", "spacemit", "thrive", "evas")`; `struct_type()`,
   `parse_signature()` and the public `check_backend_supported()` raise
 
   ```
@@ -514,7 +514,7 @@ enflame, xpu, spacemit and thrive are **dropped**, not half-supported:
   back to the active driver's target on default builds.
 
   The dropped backends reach that check differently, because they differ in how
-  much frontend they own: **enflame, spacemit and thrive use the shared
+  much frontend they own: **enflame, spacemit, thrive and evas use the shared
   frontend**, so the shared `language/__init__.py` (which exports `struct_type`
   and the `struct…`/`array…` signature branch) fires the check directly.
   **xpu ships its own frontend** (~110 files overlaid from
@@ -549,6 +549,9 @@ Why they cannot lower it, for whoever picks this up:
 * **thrive** — the runtime faults on the generated struct field writes
   (`HW exception on GPU node`, then a `DFCA` copy error), so the emitted
   byte-offset access is not safe there yet.
+* **evas** — keeps its own FLIR revision, which predates the
+  `tile-lower-structs` pass. Moving it to the shared FLIR pin is a separate
+  backend change, so the frontend rejects the types there for now.
 
 Supporting them needs either those analyses to see through
 `int_to_ptr(add(ptr_to_int(base), offset))`, or the pass to emit

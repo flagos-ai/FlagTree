@@ -78,10 +78,12 @@ void init_triton_passes_ttir(py::module &&m) {
                             int, int, int);
 }
 
+#ifdef __FLAGTREE_TILE_CUSTOM_TYPES__
 void init_triton_passes_tile(py::module &&m) {
   using namespace mlir::triton::tile;
   ADD_PASS_WRAPPER_0("add_lower_structs", createTileLowerStructs);
 }
+#endif
 
 void init_triton_passes_ttgpuir(py::module &&m) {
   using namespace mlir;
@@ -226,7 +228,9 @@ void init_triton_passes(py::module &&m) {
   init_triton_passes_common(m.def_submodule("common"));
   init_triton_passes_convert(m.def_submodule("convert"));
   init_triton_passes_ttir(m.def_submodule("ttir"));
+#ifdef __FLAGTREE_TILE_CUSTOM_TYPES__
   init_triton_passes_tile(m.def_submodule("tile"));
+#endif
   init_triton_passes_ttgpuir(m.def_submodule("ttgpuir"));
   init_triton_passes_llvmir(m.def_submodule("llvmir"));
   init_gluon_passes(m.def_submodule("gluon"));

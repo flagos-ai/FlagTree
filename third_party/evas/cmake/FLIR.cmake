@@ -61,20 +61,12 @@ file(READ "${evas_flir_structured_pass}" evas_flir_structured_text)
 set(evas_flir_materialization "Location loc) { return inputs[0]; };")
 string(FIND "${evas_flir_structured_text}" "${evas_flir_materialization}" evas_flir_materialization_site)
 if(evas_flir_materialization_site EQUAL -1)
-  # Newer FLIR revisions materialize through a typed unrealized cast instead of
-  # returning the first input. That already satisfies the 1-to-N materialization
-  # requirement, so only reject revisions with neither form.
-  string(FIND "${evas_flir_structured_text}"
-    "inputs.front().getType() == resultType" evas_flir_materialization_fixed)
-  if(evas_flir_materialization_fixed EQUAL -1)
-    message(FATAL_ERROR "Review EVAS pointer tuple materialization for this FLIR revision")
-  endif()
-else()
-  string(REPLACE "${evas_flir_materialization}" [=[Location loc) {
+  message(FATAL_ERROR "Review EVAS pointer tuple materialization for this FLIR revision")
+endif()
+string(REPLACE "${evas_flir_materialization}" [=[Location loc) {
     return builder.create<UnrealizedConversionCastOp>(loc, resultType, inputs)
         .getResult(0);
   };]=] evas_flir_structured_text "${evas_flir_structured_text}")
-endif()
 # Restore the pointer projection before FLIR analyses the decomposed loops.
 set(evas_flir_reconcile "    pm.addPass(mlir::createReconcileUnrealizedCastsPass());")
 string(FIND "${evas_flir_structured_text}" "${evas_flir_reconcile}" evas_flir_reconcile_site)

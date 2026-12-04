@@ -33,7 +33,7 @@ _default_semantic = None
 # error naming the backend.  The IR definitions live in FLIR's `tile` dialect
 # (built for every backend) and are lowered by its `tile-lower-structs` pass.
 # See RFC.md, "Backend support".
-UNSUPPORTED_BACKENDS = ("enflame", "xpu", "spacemit", "thrive")
+UNSUPPORTED_BACKENDS = ("enflame", "xpu", "spacemit", "thrive", "evas")
 
 
 def _configured_backend_name() -> str:
