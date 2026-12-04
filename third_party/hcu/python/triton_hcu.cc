@@ -62,6 +62,7 @@
 namespace py = pybind11;
 
 using mlir::triton::HCU::annotateLdsObjectScopes;
+using mlir::triton::HCU::interleaveGlobalLdsReads;
 using mlir::triton::HCU::lowerTaggedLocalBarriers;
 using mlir::triton::HCU::preferReadySharedLoads;
 using mlir::triton::HCU::preserveBufferLoadByteOffsets;
@@ -483,6 +484,38 @@ void init_triton_hcu(py::module &&m) {
             "structured register coordinate/extent/stride has wrong scalar "
             "type");
   };
+  m.def("create_structured_register_load",
+        [scalarTypes](OpBuilder &b, Location loc, Value base, Type resultType,
+                      const std::vector<Value> &shape,
+                      const std::vector<Value> &strides,
+                      const std::vector<Value> &indices) -> Value {
+          auto result = dyn_cast<RankedTensorType>(resultType);
+          auto ptr = dyn_cast<tt::PointerType>(base.getType());
+          if (!result || result.getRank() != 2 ||
+              !(result.getElementType().isF16() ||
+                result.getElementType().isBF16()) ||
+              !isa<tg::DistributedEncodingTrait>(result.getEncoding()) ||
+              !ptr || ptr.getAddressSpace() != 1 ||
+              ptr.getPointeeType() != result.getElementType())
+            throw std::invalid_argument(
+                "structured register load needs matching AS1 f16/bf16 pointer "
+                "and rank-two distributed result");
+          scalarTypes(shape, 32, 2);
+          scalarTypes(strides, 64, 2);
+          scalarTypes(indices, 32, 3);
+          SmallVector<int32_t> tile;
+          for (int64_t d : result.getShape()) {
+            if (d < 1 || d > INT32_MAX)
+              throw std::invalid_argument("invalid structured register tile");
+            tile.push_back(int32_t(d));
+          }
+          auto op = b.create<tt::MatrixLoadOp>(
+              loc, resultType, base, shape, strides, tile, indices,
+              ArrayRef<int32_t>{}, tt::CacheModifier::NONE,
+              tt::EvictionPolicy::NORMAL, false);
+          op->setAttr("hcu.structured_register", b.getUnitAttr());
+          return op.getResult();
+        });
   // Reuse MLIR's standard LLVM loop metadata, as other backends do. Preserve
   // other loop annotations; explicit LLVM unroll hints take precedence.
   m.def("disable_llvm_loop_unroll", [](mlir::ModuleOp mod) {
@@ -527,6 +560,21 @@ void init_triton_hcu(py::module &&m) {
   m.def("annotate_lds_object_scopes", &annotateLdsObjectScopes);
   m.def("preserve_lds_dma_alias_scopes", &preserveLdsDmaAliasScopes);
   m.def("prefer_ready_shared_loads", &preferReadySharedLoads);
+  m.def("interleave_global_lds_reads",
+        [](llvm::Module *module, const std::string &arch) {
+          auto s = interleaveGlobalLdsReads(module, arch);
+          py::dict d;
+          d["transformed_windows"] = s.windows;
+          d["moved_global_reads"] = s.globalReads;
+          d["moved_pure_dependents"] = s.pureDependents;
+          d["split_lds_reads"] = s.ldsReads;
+          d["sched_barriers_added"] = s.fences;
+          d["rejected_dependencies"] = s.rejectedDependencies;
+          d["invalid_functions"] = s.invalidFunctions;
+          d["iglp_functions"] = s.iglpFunctions;
+          return d;
+        });
+
   m.doc() = "Python bindings to the HCU Triton backend";
 
   auto passes = m.def_submodule("passes");

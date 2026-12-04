@@ -108,7 +108,7 @@ def _explicit_warp_specialize_compile_probe(base, worker, alignment=16, outside=
     return triton.compile(
         source,
         target=GPUTarget("hip", "gfx936", 64),
-        options=dict(num_warps=base, num_stages=1),
+        options=dict(num_warps=base, num_stages=1, terminal_readonly_publication=False),
     )
 
 
@@ -172,7 +172,7 @@ def test_partition_captures_and_changed_input_replay(base, worker, total, dtype_
     b = torch.empty_like(a)
     storage = torch.empty((1536, ), device="cuda", dtype=dtype)
     out = storage[256:-256]
-    options = dict(num_warps=base, num_stages=1)
+    options = dict(num_warps=base, num_stages=1, terminal_readonly_publication=False)
     kernel = _explicit_warp_specialize_probe[(1, )](a, b, out, worker, False, False, **options)
     assert kernel.metadata.num_warps == total
     graph = torch.cuda.CUDAGraph()
@@ -482,6 +482,170 @@ def test_prefetched_dot_operand_stays_in_register_layout(dtype, k):
 # tle structured captures
 
 from triton.backends.hcu.compiler import HIPBackend
+
+
+def _tle_structured_captures_lower(tmp_path, dtype, alignment, divergent=False, control=None):
+    extra = ('%offset = "hcug.warp_group_id"() {groupSize = 1 : i32} : () -> i32\n'
+             "    %derived = tt.addptr %p, %offset : !tt.ptr<DT>, i32").replace("DT", dtype) if divergent else ""
+    base = "%derived" if divergent else "%p"
+    text = f'''#mma = #ttg.amd_mfma<{{version = 3, warpsPerCTA = [4, 1], instrShape = [16, 16, 16], isTransposed = true, mmacLayout = 1}}>
+module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32,
+    "ttg.threads-per-warp" = 64 : i32, ttg.target = "hip:gfx936"}} {{
+  tt.func public @captured_descriptor(%p: !tt.ptr<{dtype}> {{tt.divisibility = {alignment} : i32}}) {{
+    {extra}
+    ttg.warp_specialize({base}) attributes {{requestedRegisters = array<i32: 32>}}
+    default {{ ttg.warp_yield }}
+    partition0(%base: !tt.ptr<{dtype}>) num_warps(4) {{
+      %zero = arith.constant 0 : i32
+      %one = arith.constant 1 : i32
+      %M = arith.constant 128 : i32
+      %K = arith.constant 64 : i32
+      %stride = arith.constant 64 : i64
+      %unit_stride = arith.constant 1 : i64
+      %tile = tt.matrix_load %base, shape = [%M, %K], strides = [%stride, %unit_stride],
+        tensorShape = [128, 32], indices = [%zero, %zero, %one]
+        {{hcu.structured_register}} : <{dtype}> -> tensor<128x32x{dtype}, #ttg.dot_op<{{opIdx = 0, parent = #mma, kWidth = 8}}>>
+      ttg.warp_return
+    }} : (!tt.ptr<{dtype}>) -> ()
+    tt.return
+  }}
+}}'''
+    if control is not None:
+        # Isolate structured-register execution from warp-specialize structure.
+        begin = text.index("    ttg.warp_specialize(")
+        body = text.index("      %zero =", begin)
+        end = text.index("      ttg.warp_return", body)
+        load = text[body:end].replace("%base", "%p")
+        selector = ('%tid = "hcug.warp_group_id"() {groupSize = 1 : i32} : () -> i32'
+                    if control == "wave" else "%tid = rocdl.workitem.id.x : i32")
+        prefix = ("    " + selector + "\n    %limit = arith.constant 1 : i32\n"
+                  "    %take = arith.cmpi ult, %tid, %limit : i32\n")
+        if control == "reconverged":
+            code = ("    cf.cond_br %take, ^left, ^right\n  ^left:\n    cf.br ^join\n"
+                    "  ^right:\n    cf.br ^join\n  ^join:\n" + load + "    tt.return\n")
+        else:
+            code = ("    cf.cond_br %take, ^load, ^exit\n  ^load:\n" + load +
+                    "    cf.br ^exit\n  ^exit:\n    tt.return\n")
+        text = text[:begin] + prefix + code + "  }\n}"
+    path = tmp_path / "capture.mlir"
+    path.write_text(text)
+    context = libtriton.ir.context()
+    libtriton.ir.load_dialects(context)
+    HIPBackend(GPUTarget("hip", "gfx936", 64)).load_dialects(context)
+    module = libtriton.ir.parse_mlir_module(str(path), context)
+    manager = libtriton.ir.pass_manager(context)
+    libtriton.passes.ttgpuir.add_allocate_warp_groups(manager)
+    libtriton.hcu.passes.ttgpuir.add_to_llvmir(manager, "gfx936", False)
+    manager.run(module, "structured_capture")
+    return str(module)
+
+
+@pytest.mark.parametrize("dtype", ["bf16", "f16"])
+@pytest.mark.parametrize("alignment,width", [(16, "v4i32"), (2, "i16")])
+def test_descriptor_capture_uses_abi_base_and_alignment(tmp_path, dtype, alignment, width):
+    result = _tle_structured_captures_lower(tmp_path, dtype, alignment)
+    assert "llvm.amdgcn.struct.ptr.buffer.load." + width in result
+
+
+@pytest.mark.parametrize("dtype", ["bf16", "f16"])
+@pytest.mark.parametrize("alignment", [2, 16])
+def test_capture_does_not_make_wave_varying_pointer_uniform(tmp_path, capfd, dtype, alignment):
+    with pytest.raises(RuntimeError):
+        _tle_structured_captures_lower(tmp_path, dtype, alignment, True)
+    diagnostic = capfd.readouterr().err
+    (tmp_path / "diagnostic.log").write_text(diagnostic)
+    assert "uniform AS1 base" in diagnostic
+
+
+@pytest.mark.parametrize("control,accepted", [("reconverged", True), ("wave", True), ("lane", False)])
+def test_structured_register_control_is_site_relative(tmp_path, capfd, control, accepted):
+    if accepted:
+        result = _tle_structured_captures_lower(tmp_path, "bf16", 16, control=control)
+        assert "llvm.amdgcn.struct.ptr.buffer.load." in result
+    else:
+        with pytest.raises(RuntimeError):
+            _tle_structured_captures_lower(tmp_path, "bf16", 16, control=control)
+        assert "execution control" in capfd.readouterr().err
+
+
+# tle uniform division
+
+
+def _tle_uniform_division_lower(tmp_path, divisor, varying=False, dynamic=False):
+    leaf = ("%source = rocdl.workitem.id.x : i32" if varying else "%source = tt.get_program_id x : i32")
+    divisor_value = "%dynamic" if dynamic else "%divisor"
+    text = f'''#blocked = #ttg.blocked<{{sizePerThread = [8, 1], threadsPerWarp = [8, 8], warpsPerCTA = [1, 4], order = [0, 1]}}>
+#shared = #ttg.swizzled_shared<{{vec = 8, perPhase = 1, maxPhase = 8, order = [0, 1]}}>
+#smem = #ttg.shared_memory
+module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32,
+    "ttg.threads-per-warp" = 64 : i32, ttg.target = "hip:gfx936"}} {{
+  tt.func public @copy(%p: !tt.ptr<bf16> {{tt.divisibility = 16 : i32,
+      tt.pointer_range = 32 : i32}}, %dynamic: i32) {{
+    %divisor = arith.constant {divisor} : i32
+    %width = arith.constant 256 : i32
+    {leaf}
+    %group = arith.remui %source, {divisor_value} : i32
+    %origin = arith.muli %group, %width : i32
+    %columns = tt.make_range {{end = 256 : i32, start = 0 : i32}}
+      : tensor<256xi32, #ttg.slice<{{dim = 0, parent = #blocked}}>>
+    %base = tt.splat %origin
+      : i32 -> tensor<256xi32, #ttg.slice<{{dim = 0, parent = #blocked}}>>
+    %column = arith.addi %base, %columns
+      : tensor<256xi32, #ttg.slice<{{dim = 0, parent = #blocked}}>>
+    %expanded = tt.expand_dims %column {{axis = 0 : i32}}
+      : tensor<256xi32, #ttg.slice<{{dim = 0, parent = #blocked}}>>
+      -> tensor<1x256xi32, #blocked>
+    %stride = arith.constant dense<2048> : tensor<1x256xi32, #blocked>
+    %rows = arith.muli %expanded, %stride : tensor<1x256xi32, #blocked>
+    %row_offsets = tt.broadcast %rows
+      : tensor<1x256xi32, #blocked> -> tensor<64x256xi32, #blocked>
+    %krange = tt.make_range {{end = 64 : i32, start = 0 : i32}}
+      : tensor<64xi32, #ttg.slice<{{dim = 1, parent = #blocked}}>>
+    %kexpanded = tt.expand_dims %krange {{axis = 1 : i32}}
+      : tensor<64xi32, #ttg.slice<{{dim = 1, parent = #blocked}}>>
+      -> tensor<64x1xi32, #blocked>
+    %k = tt.broadcast %kexpanded
+      : tensor<64x1xi32, #blocked> -> tensor<64x256xi32, #blocked>
+    %offset = arith.addi %row_offsets, %k : tensor<64x256xi32, #blocked>
+    %dest = ttg.local_alloc : () -> !ttg.memdesc<64x256xbf16, #shared, #smem, mutable>
+    %copy = hcug.buffer_load_to_local %p[%offset] into %dest
+      {{contiguity = 8 : i32}} : <bf16>[tensor<64x256xi32, #blocked>]
+      -> <64x256xbf16, #shared, #smem, mutable>
+    %commit = ttg.async_commit_group tokens %copy
+    %wait = hcug.async_wait %commit {{num_inst = 0 : i32}}
+    tt.return
+  }}
+}}'''
+    path = tmp_path / "uniform_division.mlir"
+    path.write_text(text)
+    context = libtriton.ir.context()
+    libtriton.ir.load_dialects(context)
+    HIPBackend(GPUTarget("hip", "gfx936", 64)).load_dialects(context)
+    module = libtriton.ir.parse_mlir_module(str(path), context)
+    manager = libtriton.ir.pass_manager(context)
+    libtriton.hcu.passes.ttgpuir.add_allocate_shared_memory(manager)
+    libtriton.hcu.passes.ttgpuir.add_to_llvmir(manager, "gfx936", False)
+    manager.run(module, "uniform_division")
+    return str(module)
+
+
+@pytest.mark.parametrize("divisor", [3, 4, 5, 12, 192])
+def test_uniform_nonzero_constant_division_needs_no_lane_shuffle(tmp_path, divisor):
+    assert "bpermute" not in _tle_uniform_division_lower(tmp_path, divisor)
+
+
+@pytest.mark.parametrize("divisor,varying,dynamic", [
+    (12, True, False),
+    (192, True, False),
+    (12, False, True),
+])
+def test_lane_varying_and_unproved_divisors_keep_original_shuffle(tmp_path, divisor, varying, dynamic):
+    assert "bpermute" in _tle_uniform_division_lower(tmp_path, divisor, varying, dynamic)
+
+
+# memory boundaries
+
+
 @g.jit
 def _memory_boundaries_partition(O, VALUE: gl.constexpr):
     layout: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
@@ -504,7 +668,7 @@ def _memory_boundaries_multiwave_local_barrier(O, WORKER: gl.constexpr):
 def _memory_boundaries_compile(fn, constants, warps):
     signature = dict(O="*i32", **{k: "constexpr" for k in constants})
     return triton.compile(GluonASTSource(fn, signature, constants), target=GPUTarget("hip", "gfx936", 64),
-                          options=dict(num_warps=warps, num_stages=1))
+                          options=dict(num_warps=warps, num_stages=1, terminal_readonly_publication=False))
 
 
 def test_single_wave_partition_barrier_uses_wave_ordering():
@@ -553,10 +717,10 @@ def test_single_wave_partition_barrier_changed_replay():
         pytest.skip("gfx936 GPU required")
     storage = torch.full((512, ), -17, device="cuda", dtype=torch.int32)
     out = storage[128:384]
-    _memory_boundaries_local_barrier[(1, )](out, num_warps=1, num_stages=1)
+    _memory_boundaries_local_barrier[(1, )](out, num_warps=1, num_stages=1, terminal_readonly_publication=False)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        _memory_boundaries_local_barrier[(1, )](out, num_warps=1, num_stages=1)
+        _memory_boundaries_local_barrier[(1, )](out, num_warps=1, num_stages=1, terminal_readonly_publication=False)
     expected = torch.cat([torch.arange(128, device="cuda"), torch.arange(128, device="cuda") + 1]).int()
     for sentinel in [-1, -7, -123]:
         out.fill_(sentinel)
@@ -599,7 +763,7 @@ def test_single_wave_partition_actual_lds_changed_replay():
     a = torch.empty((256, ), device="cuda", dtype=torch.int32)
     storage = torch.full((512, ), -17, device="cuda", dtype=torch.int32)
     out = storage[128:384]
-    options = dict(num_warps=1, num_stages=1)
+    options = dict(num_warps=1, num_stages=1, terminal_readonly_publication=False)
     kernel = _memory_boundaries_shared_local_barrier[(1, )](a, out, **options)
     assert "llvm.amdgcn.wave.barrier" in kernel.asm["llir"]
     assert "ds_write" in kernel.asm["amdgcn"] and "ds_read" in kernel.asm["amdgcn"]

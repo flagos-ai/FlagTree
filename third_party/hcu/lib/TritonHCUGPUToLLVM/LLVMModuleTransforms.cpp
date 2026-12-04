@@ -1,4 +1,6 @@
 #include "TritonHCUGPUToLLVM/LLVMModuleTransforms.h"
+#include "TritonHCUGPUToLLVM/MmaPhaseScheduling.h"
+#include "TritonHCUGPUToLLVM/PostMmaWait.h"
 #include "TritonHCUGPUToLLVM/ShiftedDisjointOr.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -26,6 +28,7 @@
 #include <array>
 #include <optional>
 namespace mlir::triton::HCU {
+#include "ReadOnlyLoadInterleave.inc"
 // Run after LLVM optimization and only for the affected native compiler.
 unsigned preserveLdsBarrierOrder(llvm::Module *module,
                                  const std::string &arch) {
@@ -1136,4 +1139,74 @@ unsigned preserveLdsDmaAliasScopes(llvm::Module *module,
   return changed;
 }
 
+static llvm::Error verifyMemoryIR(llvm::Module &module, llvm::StringRef stage,
+                                  std::errc code) {
+  std::string errors;
+  llvm::raw_string_ostream stream(errors);
+  if (llvm::verifyModule(module, &stream))
+    return llvm::createStringError(std::make_error_code(code),
+                                   stage.str() + ": " + errors);
+  return llvm::Error::success();
+}
+
+llvm::Expected<NativeMemoryOptimizationResult>
+optimizeMemoryIR(const std::string &source, const std::string &arch,
+                 bool factorStores, bool packRounds, bool combineShifts,
+                 bool schedule, unsigned numWarps, unsigned sharedBytes) {
+  NativeMemoryOptimizationResult result;
+  result.source = source;
+  if (!schedule && !factorStores && !packRounds && !combineShifts)
+    return result;
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic diagnostic;
+  auto module = llvm::parseIR(llvm::MemoryBufferRef(source, "hcu-memory"),
+                              diagnostic, context);
+  if (!module)
+    return llvm::createStringError(
+        std::make_error_code(std::errc::invalid_argument),
+        "Invalid LLVM IR for HCU memory optimizations");
+  if (auto error = verifyMemoryIR(*module, "Input LLVM verification failed",
+                                  std::errc::invalid_argument))
+    return std::move(error);
+  // Each preparation is transactional. A declined proof may have created
+  // annotations or helper declarations; none may leak into the committed IR.
+  if (schedule) {
+    auto candidate = llvm::CloneModule(*module);
+    flagtree::hcu::PostMmaWaitOptions options;
+    options.threads = numWarps * 64;
+    options.sharedBytes = sharedBytes;
+    auto post = flagtree::hcu::placePostMmaWaits(*candidate, arch, options);
+    result.postLoops = post.transformed;
+    result.postReason = post.reason;
+    if (post.transformed) {
+      if (auto error = verifyMemoryIR(*candidate,
+                                      "Post-MMA wait SSA verification failed",
+                                      std::errc::state_not_recoverable))
+        return std::move(error);
+      module = std::move(candidate);
+      candidate = llvm::CloneModule(*module);
+      auto phase =
+          flagtree::hcu::prepareMmaPhaseLoops(*candidate, arch, numWarps);
+      result.phaseLoops = phase.versioned;
+      if (phase.versioned) {
+        if (auto error =
+                verifyMemoryIR(*candidate, "MMA phase SSA verification failed",
+                               std::errc::state_not_recoverable))
+          return std::move(error);
+        module = std::move(candidate);
+      }
+    }
+  }
+  if (!result.postLoops && !result.phaseLoops && !result.factoredStores &&
+      !result.packedBf16Rounds && !result.combinedShifts)
+    return result;
+  if (auto error =
+          verifyMemoryIR(*module, "HCU memory optimization verification failed",
+                         std::errc::state_not_recoverable))
+    return std::move(error);
+  result.source.clear();
+  llvm::raw_string_ostream stream(result.source);
+  module->print(stream, nullptr);
+  return result;
+}
 } // namespace mlir::triton::HCU
