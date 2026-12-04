@@ -533,6 +533,10 @@ void mlir::triton::combineRedundantWaitOps(
     while (next &&
            !isa<ttg::AsyncCommitGroupOp, RegionBranchOpInterface>(next)) {
       if (auto nextWait = dyn_cast<ttg::AsyncWaitOp>(next)) {
+#ifdef __FLAGTREE_COMMON_IR__
+        if (!waitOps.contains(nextWait))
+          break;
+#endif
         waitGroup.push_back(nextWait);
         minWaitNumber = std::min(minWaitNumber, nextWait.getNum());
         depTokens.append(nextWait.getOperands().begin(),
