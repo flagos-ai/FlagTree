@@ -17,6 +17,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/Pass.h"
@@ -46,7 +47,7 @@
 #define PLUGIN_EXPORT __attribute__((visibility("default")))
 #endif
 
-#ifdef __MCTLE__
+#if defined(__MCTLE__) || defined(__FLAGTREE_COMMON_IR__)
 // Pointer to the TritonOpBuilder class, used to register IR ops for third-party
 // dialects.
 static pybind11::class_<TritonOpBuilder> *builderClassPtr = nullptr;
@@ -460,6 +461,8 @@ PLUGIN_EXPORT void init_triton_ir(py::module &&m) {
              self.replaceAllUsesWith(newValue);
            })
       .def("get_type", &Value::getType)
+      .def("is_constant_zero",
+           [](Value &self) { return mlir::matchPattern(self, mlir::m_Zero()); })
       .def("id",
            [](Value &self) {
              // The Value is identified by and compared with
@@ -817,7 +820,7 @@ PLUGIN_EXPORT void init_triton_ir(py::module &&m) {
 
   static py::class_<TritonOpBuilder> builderClass(
       m, "builder", py::module_local(), py::dynamic_attr());
-#ifdef __MCTLE__
+#if defined(__MCTLE__) || defined(__FLAGTREE_COMMON_IR__)
   builderClassPtr = &builderClass;
 #endif
   builderClass.def(py::init<MLIRContext *>())

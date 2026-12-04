@@ -1,9 +1,12 @@
+#include "Dialect/TritonILUVATARGPU/Utility/AsyncWait.h"
 #include "TritonILUVATARGPUTransforms/Passes.h"
 
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+
+#include "Dialect/TritonILUVATARGPU/IR/CorexConstants.h"
 
 #include <functional>
 #include <limits>
@@ -24,8 +27,7 @@ namespace mlir {
 
 namespace {
 
-constexpr llvm::StringLiteral kIluvatarG2SWaitAttrName =
-    "ttg.iluvatar.g2sWaitCnt";
+using ttg::iluvatar::kG2SWaitCountAttrName;
 
 // Local copies of AMD's deduceMin helpers (anonymous namespace avoids ODR
 // clashes with third_party/amd/.../Utility.cpp when both link into libtriton).
@@ -40,6 +42,10 @@ int deduceMinCountBetweeOps(Operation *beginOp, Operation *endOp,
   int count = 0;
   for (auto op = beginOp; op != endOp; op = op->getNextNode()) {
     if (auto ifOp = llvm::dyn_cast<scf::IfOp>(op)) {
+      // Align with upstream triton #9034: a missing else means the false
+      // path runs no async ops, so this if contributes 0 to the minimum.
+      if (ifOp.getElseRegion().empty())
+        continue;
       assert(!ifOp.getThenRegion().empty() && !ifOp.getElseRegion().empty());
       auto minThen =
           deduceMinCountInBlock(ifOp.getThenRegion().front(), countFunc);
@@ -147,8 +153,10 @@ int getIluvatarSmeG2SCost(ttg::AsyncCopyGlobalToLocalOp op) {
   auto shape = srcTy.getShape();
 
   bool isRowMajor = order[0] != 0;
-  unsigned offset0 = isRowMajor ? 16 : 64 / elemBytes;
-  unsigned offset1 = isRowMajor ? 64 / elemBytes : 16;
+  unsigned offset0 =
+      isRowMajor ? ttg::kSmeTileRows : ttg::kSmeTileContigBytes / elemBytes;
+  unsigned offset1 =
+      isRowMajor ? ttg::kSmeTileContigBytes / elemBytes : ttg::kSmeTileRows;
   if (smeWpt[0] == 0 || smeWpt[1] == 0 || offset0 == 0 || offset1 == 0)
     return 0;
 
@@ -285,7 +293,7 @@ void updateWaitCount(ttg::AsyncWaitOp waitOp,
   // Keep ttg.async_wait but reinterpret num as outstanding G2S intrinsics
   rewriter.modifyOpInPlace(waitOp, [&]() {
     waitOp.setNum(waitCnt);
-    waitOp->setAttr(kIluvatarG2SWaitAttrName, rewriter.getUnitAttr());
+    waitOp->setAttr(kG2SWaitCountAttrName, rewriter.getUnitAttr());
   });
 }
 
@@ -299,7 +307,7 @@ struct TritonILUVATARGPUUpdateAsyncWaitCountPass
   void runOnOperation() override {
     SmallVector<ttg::AsyncWaitOp> waitOps;
     getOperation()->walk([&](ttg::AsyncWaitOp waitOp) {
-      if (!waitOp->hasAttr(kIluvatarG2SWaitAttrName))
+      if (!waitOp->hasAttr(kG2SWaitCountAttrName))
         waitOps.push_back(waitOp);
     });
 
