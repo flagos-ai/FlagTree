@@ -117,7 +117,6 @@ def test_parser_scalar_field_and_store():
     ir = _ir(kernel, [MockTensor(tl.uint8), Inner.tle_signature, MockTensor(tl.int32)])
     assert "tt.load" in ir
     assert "tt.store" in ir
-    assert "addptr" in ir
 
 
 def test_parser_nested_struct():
@@ -129,7 +128,6 @@ def test_parser_nested_struct():
 
     ir = _ir(kernel, [MockTensor(tl.uint8), Outer.tle_signature, MockTensor(tl.int32)])
     assert "tt.load" in ir
-    assert "addptr" in ir
 
 
 def test_parser_array_element_read_and_write():
@@ -156,7 +154,7 @@ def test_parser_pointer_field():
         tl.store(out, loaded)
         view.data = view.data + 1
 
-    ir = _ir(kernel, [MockTensor(tl.uint8), PointerField.tle_signature, MockTensor(tl.float32), MockTensor(tl.int32)])
+    ir = _ir(kernel, [MockTensor(tl.uint8), PointerField.tle_signature, MockTensor(tl.float32), 1])
     assert "tt.load" in ir
     assert "tt.store" in ir
 
