@@ -474,12 +474,12 @@ class _StructPtr(_core.base_value):
         handles.append(self.base.handle)
 
     def __getattr__(self, name):
-        if name.startswith("_"):
+        if name.startswith("_") or name == "handle":
             raise AttributeError(name)
         return _load_field(self, name)
 
     def __setattr__(self, name, value):
-        if name.startswith("_"):
+        if name.startswith("_") or name == "handle":
             object.__setattr__(self, name, value)
             return
         _store_field(self, name, value)
