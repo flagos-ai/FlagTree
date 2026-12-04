@@ -53,19 +53,28 @@ class SubmoduleRegistrar:
         self._registered[name] = module
 
 
+def _flir_pin():
+    # Temporary cross-repo pin: build the FLIR changes under review
+    # (flagos-ai/flir#93) instead of upstream main. Switch Ascend back to
+    # https://github.com/flagos-ai/flir.git with the merged commit before landing.
+    # EVAS still needs the FLIR revision that carries its backend.
+    backend = flagtree_configs.flagtree_backend
+    if backend == "ascend":
+        return ("https://github.com/zhongsanming/flir.git", "68f90de2c9ec1b781c11e8bcca4f2c4b35c7bf60")
+    if backend == "evas":
+        return ("https://github.com/flagos-ai/flir.git", "4ad96efad2f890c2b1d6135674775787d6c7f363")
+    return ("https://github.com/flagos-ai/flir.git", None)
+
+
+flir_url, flir_commit_id = _flir_pin()
+
 global submodule_registrar
 submodule_registrar = SubmoduleRegistrar(submodules=(
     {
         "name": "triton_shared", "url": "https://github.com/microsoft/triton-shared.git", "commit_id":
         "5842469a16b261e45a2c67fbfc308057622b03ee"
     },
-    # Temporary cross-repo pin: build the FLIR changes under review
-    # (flagos-ai/flir#93) instead of upstream main. Switch back to
-    # https://github.com/flagos-ai/flir.git with the merged commit before landing.
-    {
-        "name": "flir", "url": "https://github.com/zhongsanming/flir.git", "commit_id":
-        "68f90de2c9ec1b781c11e8bcca4f2c4b35c7bf60"
-    },
+    {"name": "flir", "url": flir_url, "commit_id": flir_commit_id},
     {"name": "FlagPrism", "url": "https://github.com/flagos-ai/FlagPrism.git"},
     {
         "name": "AscendNPU-IR", "url": "https://gitcode.com/Ascend/AscendNPU-IR.git", "relative_path":
