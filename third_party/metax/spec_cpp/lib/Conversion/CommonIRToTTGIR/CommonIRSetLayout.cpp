@@ -119,8 +119,8 @@ bool canPropagateTo(Value value, Attribute encoding) {
 }
 
 WalkResult validateHintedMmaDot(triton::DotOp dot) {
-  auto mma = dyn_cast_or_null<ttg::MACAMmaEncodingAttr>(
-      dot.getType().getEncoding());
+  auto mma =
+      dyn_cast_or_null<ttg::MACAMmaEncodingAttr>(dot.getType().getEncoding());
   if (!mma)
     return WalkResult::advance();
 
@@ -138,9 +138,8 @@ WalkResult validateHintedMmaDot(triton::DotOp dot) {
         "operand type or precision is unsupported by the target MMA");
   auto halfType = [](Type type) { return type.isF16() || type.isBF16(); };
   auto a = dot.getA().getType();
-  if (mma.getColMajor() &&
-      (!halfType(a.getElementType()) ||
-       !halfType(dot.getB().getType().getElementType())))
+  if (mma.getColMajor() && (!halfType(a.getElementType()) ||
+                            !halfType(dot.getB().getType().getElementType())))
     return dot.emitOpError("column-major MACA MMA requires FP16/BF16 operands");
   if (a.getRank() != 2)
     return dot.emitOpError("MACA MMA requires a rank-2 dot");

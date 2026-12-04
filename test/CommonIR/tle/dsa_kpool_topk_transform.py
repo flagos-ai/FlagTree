@@ -13,7 +13,6 @@ import triton.language as tl
 import triton.experimental.tle.language as tle
 from triton import knobs
 
-
 # ---------------------------------------------------------------------------
 # key transforms
 # ---------------------------------------------------------------------------
@@ -34,8 +33,7 @@ def _okey(x):
 
 
 @triton.jit
-def _emit_one(row_out, pos, idx, valid, off, table_base,
-              HAS_PT: tl.constexpr, HAS_OFF: tl.constexpr,
+def _emit_one(row_out, pos, idx, valid, off, table_base, HAS_PT: tl.constexpr, HAS_OFF: tl.constexpr,
               POOL: tl.constexpr):
     """Write one POOL-wide group per selected element, one column at a time."""
     for q in tl.static_range(POOL):
@@ -50,8 +48,7 @@ def _emit_one(row_out, pos, idx, valid, off, table_base,
 
 
 @triton.jit
-def _emit_tile(row_out, pos, idx, valid, off, table_base,
-               HAS_PT: tl.constexpr, HAS_OFF: tl.constexpr,
+def _emit_tile(row_out, pos, idx, valid, off, table_base, HAS_PT: tl.constexpr, HAS_OFF: tl.constexpr,
                POOL: tl.constexpr, POOL_PAD: tl.constexpr):
     """Emit a group with a single 2-D load and store to avoid serial page-table lookups."""
     qs = tl.arange(0, POOL_PAD)
@@ -67,16 +64,13 @@ def _emit_tile(row_out, pos, idx, valid, off, table_base,
 
 
 @triton.jit
-def _emit(row_out, pos, idx, valid, off, table_base,
-          HAS_PT: tl.constexpr, HAS_OFF: tl.constexpr,
-          POOL: tl.constexpr, POOL_PAD: tl.constexpr, TILE: tl.constexpr):
+def _emit(row_out, pos, idx, valid, off, table_base, HAS_PT: tl.constexpr, HAS_OFF: tl.constexpr, POOL: tl.constexpr,
+          POOL_PAD: tl.constexpr, TILE: tl.constexpr):
     """Choose column-wise or tiled emission according to the launch configuration."""
     if TILE:
-        _emit_tile(row_out, pos, idx, valid, off, table_base, HAS_PT, HAS_OFF,
-                   POOL, POOL_PAD)
+        _emit_tile(row_out, pos, idx, valid, off, table_base, HAS_PT, HAS_OFF, POOL, POOL_PAD)
     else:
-        _emit_one(row_out, pos, idx, valid, off, table_base, HAS_PT, HAS_OFF,
-                  POOL)
+        _emit_one(row_out, pos, idx, valid, off, table_base, HAS_PT, HAS_OFF, POOL)
 
 
 @triton.jit
@@ -97,8 +91,7 @@ def _scan_select(cnt, remain, NB: tl.constexpr, LOGB: tl.constexpr):
 
 
 @triton.jit
-def _rescan_refine(row_score, length, n_tiles, t_bin, remain0,
-                   SHIFT: tl.constexpr, BLOCK: tl.constexpr,
+def _rescan_refine(row_score, length, n_tiles, t_bin, remain0, SHIFT: tl.constexpr, BLOCK: tl.constexpr,
                    BINS: tl.constexpr):
     """Overflow fallback (v1, exact): 4 full-row rescan rounds."""
     pref = 0
@@ -120,8 +113,7 @@ def _rescan_refine(row_score, length, n_tiles, t_bin, remain0,
             if l == 0:
                 active = (b == t_bin) & m
             else:
-                active = (b == t_bin) & (
-                    (key >> (shift + 8)) == (pref >> (shift + 8))) & m
+                active = (b == t_bin) & ((key >> (shift + 8)) == (pref >> (shift + 8))) & m
             byte_v = tl.where(active, (key >> shift) & 0xFF, 0)
             hist_k += tl.histogram(byte_v.to(tl.int32), 256)
             n_active += tl.sum(active.to(tl.int32))
@@ -186,10 +178,7 @@ def kpool_topk_transform_kernel(
 
     row_score = score_ptr + row.to(tl.int64) * width + start.to(tl.int64)
     row_out = out_ptr + row.to(tl.int64) * out_cols
-    table_base = (
-        page_table_ptr
-        + (tl.load(trow_ptr + row) if HAS_TROW else row).to(tl.int64) * table_width
-    )
+    table_base = (page_table_ptr + (tl.load(trow_ptr + row) if HAS_TROW else row).to(tl.int64) * table_width)
 
     lane = tl.arange(0, BLOCK)
     ones = tl.full([BLOCK], 1, tl.int32)
@@ -222,32 +211,26 @@ def kpool_topk_transform_kernel(
             # dense output slot = lane index with the removed one skipped
             d1valid = d1m & (d1l != d1idx)
             d1slot = d1l - (d1l > d1idx).to(tl.int32)
-            _emit_one(row_out, d1slot, d1l, d1valid, off, table_base,
-                      HAS_PT, HAS_OFF, POOL)
+            _emit_one(row_out, d1slot, d1l, d1valid, off, table_base, HAS_PT, HAS_OFF, POOL)
             return
 
     # ---------------- shared memory -----------------------------------------
-    s_hist = tle.gpu.alloc([HISTN], dtype=tl.int32, layout=None,
-                           scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    hist_ptr = tle.gpu.local_ptr(s_hist, (0,))
+    s_hist = tle.gpu.alloc([HISTN], dtype=tl.int32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    hist_ptr = tle.gpu.local_ptr(s_hist, (0, ))
     # [0] output position counter, [1] staging counter, [2] tie counter
-    s_ctr = tle.gpu.alloc([4], dtype=tl.int32, layout=None,
-                          scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    ctr_ptr = tle.gpu.local_ptr(s_ctr, (0,))
+    s_ctr = tle.gpu.alloc([4], dtype=tl.int32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    ctr_ptr = tle.gpu.local_ptr(s_ctr, (0, ))
     # Indices above the threshold bin go straight into output order; indices in
     # the threshold bin need refinement. Both lists fit uint16 because width is at
     # most 65536. The position counters remain 32-bit.
-    s_sel = tle.gpu.alloc([CAPP], dtype=tl.uint16, layout=None,
-                          scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    sel_ptr = tle.gpu.local_ptr(s_sel, (0,))
-    s_sidx = tle.gpu.alloc([CAP], dtype=tl.uint16, layout=None,
-                           scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    sidx_ptr = tle.gpu.local_ptr(s_sidx, (0,))
+    s_sel = tle.gpu.alloc([CAPP], dtype=tl.uint16, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    sel_ptr = tle.gpu.local_ptr(s_sel, (0, ))
+    s_sidx = tle.gpu.alloc([CAP], dtype=tl.uint16, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    sidx_ptr = tle.gpu.local_ptr(s_sidx, (0, ))
     # Cache the coarse digit in shared memory when it fits, saving a second global read.
     if DIG:
-        s_dig = tle.gpu.alloc([DIGW], dtype=tl.uint16, layout=None,
-                              scope=tle.gpu.smem, nv_mma_shared_layout=False)
-        dig_ptr = tle.gpu.local_ptr(s_dig, (0,))
+        s_dig = tle.gpu.alloc([DIGW], dtype=tl.uint16, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+        dig_ptr = tle.gpu.local_ptr(s_dig, (0, ))
 
     n_tiles = tl.cdiv(length, BLOCK)
     hbins = tl.arange(0, BINS)
@@ -270,8 +253,7 @@ def kpool_topk_transform_kernel(
         mw = lane_w < length
         key_w = _okey(tl.load(row_score + lane_w, mask=mw, other=0.0))
         d_w = (tl.where(mw, key_w, 0) >> SHIFT0) & (BINS - 1)
-        tl.atomic_add(hist_ptr + d_w, ones_w, mask=mw, sem="relaxed",
-                      scope="cta")
+        tl.atomic_add(hist_ptr + d_w, ones_w, mask=mw, sem="relaxed", scope="cta")
     else:
         if SAMP > 0:
             # Sample a cutoff bin, classify the whole row, then check the exact counts.
@@ -284,15 +266,12 @@ def kpool_topk_transform_kernel(
                 m = idx < length
                 x = tl.load(row_score + idx, mask=m, other=0.0)
                 d = (tl.where(m, _okey(x), 0) >> SHIFT0) & (BINS - 1)
-                tl.atomic_add(hist_ptr + d, ones, mask=m, sem="relaxed",
-                              scope="cta")
+                tl.atomic_add(hist_ptr + d, ones, mask=m, sem="relaxed", scope="cta")
             tl.debug_barrier()
             if HISTN == BINS:
                 hs = s_hist.load()
             else:
-                hs = tl.atomic_add(hist_ptr + hbins,
-                                   tl.zeros([BINS], tl.int32),
-                                   sem="relaxed", scope="cta")
+                hs = tl.atomic_add(hist_ptr + hbins, tl.zeros([BINS], tl.int32), sem="relaxed", scope="cta")
             pres = tl.cumsum(hs, axis=0) - hs
             # Estimate the cutoff rank in proportion to the fraction sampled.
             tgt = (group_topk * (SAMP * BLOCK)) // length
@@ -310,15 +289,13 @@ def kpool_topk_transform_kernel(
                 keep = above | eq
                 acc_a += above.to(tl.int32)
                 acc_e += eq.to(tl.int32)
-                pos = tl.atomic_add(ctr_ptr + 1 + eq.to(tl.int32), ones,
-                                    mask=keep, sem="relaxed", scope="cta")
+                pos = tl.atomic_add(ctr_ptr + 1 + eq.to(tl.int32), ones, mask=keep, sem="relaxed", scope="cta")
                 # the threshold here is an estimate, so a slot can run past the end
                 # of its list before the guard below rejects the row: saturate instead
                 # of writing past the array (the row is rescanned, so a saturated
                 # slot is never read).
                 pos = tl.minimum(pos, tl.where(eq, CAP - 1, CAPP - 1))
-                tl.store(tl.where(eq, sidx_ptr + pos, sel_ptr + pos),
-                         idx.to(tl.uint16), mask=keep)
+                tl.store(tl.where(eq, sidx_ptr + pos, sel_ptr + pos), idx.to(tl.uint16), mask=keep)
             # Reduce the two counts separately. Packing a tie count of 32768 or more
             # into the high half of a signed sum would overflow.
             count_above = tl.sum(acc_a)
@@ -337,8 +314,7 @@ def kpool_topk_transform_kernel(
                 m = idx < length
                 x = tl.load(row_score + idx, mask=m, other=0.0)
                 d = (tl.where(m, _okey(x), 0) >> SHIFT0) & (BINS - 1)
-                tl.atomic_add(hist_ptr + d, ones, mask=m, sem="relaxed",
-                              scope="cta")
+                tl.atomic_add(hist_ptr + d, ones, mask=m, sem="relaxed", scope="cta")
                 if DIG:
                     # keep the digit so pass 2 needs no second global read.
                     # The array is a power-of-two window (the backend requires
@@ -354,21 +330,19 @@ def kpool_topk_transform_kernel(
         if HISTN == BINS:
             hcnt = s_hist.load()
         else:
-            hcnt = tl.atomic_add(hist_ptr + hbins, tl.zeros([BINS], tl.int32),
-                                 sem="relaxed", scope="cta")
+            hcnt = tl.atomic_add(hist_ptr + hbins, tl.zeros([BINS], tl.int32), sem="relaxed", scope="cta")
         # The cutoff is the largest bin with at least group_topk elements at or above it.
         pre = tl.cumsum(hcnt, axis=0) - hcnt
         t_bin = tl.max(tl.where(pre <= length - group_topk, hbins, -1))
         # Short rows fit both counts in 16 bits, so one reduction suffices.
         if WIDE > 0:
-            pack = tl.sum(tl.where(mw, (d_w > t_bin).to(tl.int32)
-                                   | ((d_w == t_bin).to(tl.int32) << 16), 0))
+            pack = tl.sum(tl.where(mw, (d_w > t_bin).to(tl.int32) | ((d_w == t_bin).to(tl.int32) << 16), 0))
         else:
             # Saturate the high field before shifting. Otherwise a large tie count
             # can set the sign bit and incorrectly pass the candidate capacity check.
-            pack = tl.sum(tl.where(hbins > t_bin, hcnt, 0)
-                          | (tl.minimum(tl.where(hbins == t_bin, hcnt, 0),
-                                        0x7FFF) << 16))
+            pack = tl.sum(
+                tl.where(hbins > t_bin, hcnt, 0)
+                | (tl.minimum(tl.where(hbins == t_bin, hcnt, 0), 0x7FFF) << 16))
         n_cand = pack >> 16
         count_above = pack & 0xFFFF
     remain0 = group_topk - count_above
@@ -386,9 +360,8 @@ def kpool_topk_transform_kernel(
     # "everything above the bin, plus the top `remain0` of the bin" IS the
     # exact top-k for whatever bin was chosen -- the estimate does not have to
     # be the canonical threshold, it only has to bracket the answer.
-    if (n_cand <= CAP) & (length <= WIDE) if WIDE > 0 else (
-            (n_cand <= CAP) & (count_above <= group_topk)
-            & (count_above + n_cand >= group_topk)):
+    if (n_cand <= CAP) & (length <= WIDE) if WIDE > 0 else ((n_cand <= CAP) & (count_above <= group_topk)
+                                                            & (count_above + n_cand >= group_topk)):
         # Stage indices in shared memory so both output ranges can be written densely.
         if SAMP > 0:
             # Already staged: the merged pass above classified the row while
@@ -399,10 +372,8 @@ def kpool_topk_transform_kernel(
             d_w = (tl.where(mw, key_w, 0) >> SHIFT0) & (BINS - 1)
             eq_w = mw & (d_w == t_bin)
             keep_w = mw & (d_w >= t_bin)
-            pos_w = tl.atomic_add(ctr_ptr + 1 + eq_w.to(tl.int32), ones_w,
-                                  mask=keep_w, sem="relaxed", scope="cta")
-            tl.store(tl.where(eq_w, sidx_ptr + pos_w, sel_ptr + pos_w),
-                     lane_w.to(tl.uint16), mask=keep_w)
+            pos_w = tl.atomic_add(ctr_ptr + 1 + eq_w.to(tl.int32), ones_w, mask=keep_w, sem="relaxed", scope="cta")
+            tl.store(tl.where(eq_w, sidx_ptr + pos_w, sel_ptr + pos_w), lane_w.to(tl.uint16), mask=keep_w)
         elif DIG:
             # The digit staged by pass 1 classifies the element exactly, so
             # this pass reads 2 bytes per element from shared memory instead of
@@ -416,10 +387,8 @@ def kpool_topk_transform_kernel(
                 d = tl.load(dig_ptr + idx, mask=m, other=0).to(tl.int32)
                 eq = m & (d == t_bin)
                 keep = m & (d >= t_bin)
-                pos = tl.atomic_add(ctr_ptr + 1 + eq.to(tl.int32), ones,
-                                    mask=keep, sem="relaxed", scope="cta")
-                tl.store(tl.where(eq, sidx_ptr + pos, sel_ptr + pos),
-                         idx.to(tl.uint16), mask=keep)
+                pos = tl.atomic_add(ctr_ptr + 1 + eq.to(tl.int32), ones, mask=keep, sem="relaxed", scope="cta")
+                tl.store(tl.where(eq, sidx_ptr + pos, sel_ptr + pos), idx.to(tl.uint16), mask=keep)
         else:
             # Without staged digits, classification rereads the scores from global memory.
             for t in tl.range(0, n_tiles):
@@ -430,10 +399,8 @@ def kpool_topk_transform_kernel(
                 d = (tl.where(m, key, 0) >> SHIFT0) & (BINS - 1)
                 eq = m & (d == t_bin)
                 keep = m & (d >= t_bin)
-                pos = tl.atomic_add(ctr_ptr + 1 + eq.to(tl.int32), ones,
-                                    mask=keep, sem="relaxed", scope="cta")
-                tl.store(tl.where(eq, sidx_ptr + pos, sel_ptr + pos),
-                         idx.to(tl.uint16), mask=keep)
+                pos = tl.atomic_add(ctr_ptr + 1 + eq.to(tl.int32), ones, mask=keep, sem="relaxed", scope="cta")
+                tl.store(tl.where(eq, sidx_ptr + pos, sel_ptr + pos), idx.to(tl.uint16), mask=keep)
         tl.debug_barrier()
 
         # ---------------- emit the selected set (dense positions) -----------
@@ -443,8 +410,7 @@ def kpool_topk_transform_kernel(
         plane = tl.arange(0, CAPP)
         live_ab = plane < count_above
         idx_a = tl.load(sel_ptr + plane, mask=live_ab, other=0).to(tl.int32)
-        _emit(row_out, plane, idx_a, live_ab, off, table_base,
-              HAS_PT, HAS_OFF, POOL, POOL_PAD, DIG)
+        _emit(row_out, plane, idx_a, live_ab, off, table_base, HAS_PT, HAS_OFF, POOL, POOL_PAD, DIG)
 
         # ---------------- exact radix refine over the staged candidates -----
         clane = tl.arange(0, CAP)
@@ -466,18 +432,15 @@ def kpool_topk_transform_kernel(
         d0 = (key_b >> R0S) & (R0N - 1)
         tl.store(hist_ptr + r0l, 0)
         tl.debug_barrier()
-        tl.atomic_add(hist_ptr + d0, cones, mask=live,
-                      sem="relaxed", scope="cta")
+        tl.atomic_add(hist_ptr + d0, cones, mask=live, sem="relaxed", scope="cta")
         tl.debug_barrier()
-        cnt0 = tl.atomic_add(hist_ptr + r0l, tl.zeros([R0N], tl.int32),
-                             sem="relaxed", scope="cta")
-        pre0 = tl.cumsum(cnt0, axis=0) - cnt0          # count of elements < b
+        cnt0 = tl.atomic_add(hist_ptr + r0l, tl.zeros([R0N], tl.int32), sem="relaxed", scope="cta")
+        pre0 = tl.cumsum(cnt0, axis=0) - cnt0  # count of elements < b
         tb = tl.max(tl.where(pre0 <= n_cand - remain, r0l, -1))
         # Both counts over the [CAP] candidate block, packed into one
         # reduction (see the coarse select): counting per bin would be two
         # more 512-lane reductions for the same two numbers.
-        pack = tl.sum(tl.where(live, (d0 > tb).to(tl.int32)
-                               | ((d0 == tb).to(tl.int32) << 16), 0))
+        pack = tl.sum(tl.where(live, (d0 > tb).to(tl.int32) | ((d0 == tb).to(tl.int32) << 16), 0))
         n_eq = pack >> 16
         remain -= pack & 0xFFFF
         pref = pref | (tb.to(tl.uint32) << R0S)
@@ -515,11 +478,9 @@ def kpool_topk_transform_kernel(
             tl.debug_barrier()
             tl.store(hist_ptr + rl1, 0)
             tl.debug_barrier()
-            tl.atomic_add(hist_ptr + (key_b & (R1N - 1)), cones, mask=act,
-                          sem="relaxed", scope="cta")
+            tl.atomic_add(hist_ptr + (key_b & (R1N - 1)), cones, mask=act, sem="relaxed", scope="cta")
             tl.debug_barrier()
-            cnt1 = tl.atomic_add(hist_ptr + rl1, tl.zeros([R1N], tl.int32),
-                                 sem="relaxed", scope="cta")
+            cnt1 = tl.atomic_add(hist_ptr + rl1, tl.zeros([R1N], tl.int32), sem="relaxed", scope="cta")
             pre1 = tl.cumsum(cnt1, axis=0) - cnt1
             tot = tl.sum(cnt1)
             # largest b with count(d >= b) >= remain <=> pre(b) <= tot - remain
@@ -543,15 +504,12 @@ def kpool_topk_transform_kernel(
         # are all admitted, so `key >= cut_key` (not `>`) is the right test.
         sel = live & ((key_b > cut_key) | ((key_b == cut_key) & full))
         tie = live & (key_b == cut_key) & (full == 0)
-        tpos = tl.atomic_add(ctr_ptr + 3 + tl.zeros([CAP], tl.int32), cones,
-                             mask=tie, sem="relaxed", scope="cta")
+        tpos = tl.atomic_add(ctr_ptr + 3 + tl.zeros([CAP], tl.int32), cones, mask=tie, sem="relaxed", scope="cta")
         tie_ok = tie & (tpos < tie_budget)
         # Strict winners and accepted ties share one counter because output order is unspecified.
         take = sel | tie_ok
-        pos = tl.atomic_add(ctr_ptr + tl.zeros([CAP], tl.int32), cones,
-                            mask=take, sem="relaxed", scope="cta")
-        _emit(row_out, count_above + pos, idx_b, take, off, table_base,
-              HAS_PT, HAS_OFF, POOL, POOL_PAD, DIG)
+        pos = tl.atomic_add(ctr_ptr + tl.zeros([CAP], tl.int32), cones, mask=take, sem="relaxed", scope="cta")
+        _emit(row_out, count_above + pos, idx_b, take, off, table_base, HAS_PT, HAS_OFF, POOL, POOL_PAD, DIG)
     else:
         # ---------------- overflow fallback: exact full-row rescan ----------
         # (no tl.cumsum here: two scans with differing layouts in one loop
@@ -568,27 +526,22 @@ def kpool_topk_transform_kernel(
                 m = idx < length
                 x = tl.load(row_score + idx, mask=m, other=0.0)
                 d = (tl.where(m, _okey(x), 0) >> SHIFT0) & (BINS - 1)
-                tl.atomic_add(hist_ptr + d, ones, mask=m, sem="relaxed",
-                              scope="cta")
+                tl.atomic_add(hist_ptr + d, ones, mask=m, sem="relaxed", scope="cta")
             tl.debug_barrier()
             if HISTN == BINS:
                 hcnt_l = s_hist.load()
             else:
-                hcnt_l = tl.atomic_add(hist_ptr + hbins,
-                                       tl.zeros([BINS], tl.int32),
-                                       sem="relaxed", scope="cta")
+                hcnt_l = tl.atomic_add(hist_ptr + hbins, tl.zeros([BINS], tl.int32), sem="relaxed", scope="cta")
             pre_l = tl.cumsum(hcnt_l, axis=0) - hcnt_l
             t_l = tl.max(tl.where(pre_l <= length - group_topk, hbins, -1))
-            pack_l = tl.sum(tl.where(hbins > t_l, hcnt_l, 0)
-                            | (tl.minimum(tl.where(hbins == t_l, hcnt_l, 0),
-                                          0x7FFF) << 16))
+            pack_l = tl.sum(
+                tl.where(hbins > t_l, hcnt_l, 0)
+                | (tl.minimum(tl.where(hbins == t_l, hcnt_l, 0), 0x7FFF) << 16))
             rem_l = group_topk - (pack_l & 0xFFFF)
         else:
             t_l = t_bin
             rem_l = remain0
-        cut_key, count_gt, remain = _rescan_refine(
-            row_score, length, n_tiles, t_l, rem_l, SHIFT0, BLOCK,
-                BINS)
+        cut_key, count_gt, remain = _rescan_refine(row_score, length, n_tiles, t_l, rem_l, SHIFT0, BLOCK, BINS)
 
         for t in tl.range(0, n_tiles):
             idx = t * BLOCK + lane
@@ -599,17 +552,12 @@ def kpool_topk_transform_kernel(
             in_bin = (d == t_l) & m
             above = ((d > t_l) & m) | (in_bin & (key > cut_key))
             tie = in_bin & (key == cut_key)
-            pos_a = tl.atomic_add(ctr_ptr + tl.zeros([BLOCK], tl.int32), ones,
-                                  mask=above, sem="relaxed", scope="cta")
-            _emit_one(row_out, pos_a, idx, above, off, table_base,
-                      HAS_PT, HAS_OFF, POOL)
-            tpos = tl.atomic_add(ctr_ptr + 3 + tl.zeros([BLOCK], tl.int32),
-                                 ones, mask=tie, sem="relaxed", scope="cta")
+            pos_a = tl.atomic_add(ctr_ptr + tl.zeros([BLOCK], tl.int32), ones, mask=above, sem="relaxed", scope="cta")
+            _emit_one(row_out, pos_a, idx, above, off, table_base, HAS_PT, HAS_OFF, POOL)
+            tpos = tl.atomic_add(ctr_ptr + 3 + tl.zeros([BLOCK], tl.int32), ones, mask=tie, sem="relaxed", scope="cta")
             tie_ok = tie & (tpos < remain)
-            pos_t = tl.atomic_add(ctr_ptr + tl.zeros([BLOCK], tl.int32), ones,
-                                  mask=tie_ok, sem="relaxed", scope="cta")
-            _emit_one(row_out, pos_t, idx, tie_ok, off, table_base,
-                      HAS_PT, HAS_OFF, POOL)
+            pos_t = tl.atomic_add(ctr_ptr + tl.zeros([BLOCK], tl.int32), ones, mask=tie_ok, sem="relaxed", scope="cta")
+            _emit_one(row_out, pos_t, idx, tie_ok, off, table_base, HAS_PT, HAS_OFF, POOL)
 
     # ---------------- tail + padding ---------------------------------------
     if HAS_TAIL:
@@ -627,7 +575,7 @@ def kpool_topk_transform_kernel(
         # columns [token_topk + tail_n, out_cols) must be -1; out_cols is
         # token_topk + POOL - 1, so never write past s == POOL - 1.
         pad = (s >= tail_n) & (s < POOL - 1)
-        tl.store(row_out + col, tl.full((POOL_PAD,), -1, tl.int32), mask=pad)
+        tl.store(row_out + col, tl.full((POOL_PAD, ), -1, tl.int32), mask=pad)
 
 
 # Split wide rows across CTAs when a small batch cannot fill the device.
@@ -636,10 +584,8 @@ def kpool_topk_transform_kernel(
 
 
 @triton.jit
-def _split_pre_kernel(score_ptr, lengths_ptr, starts_ptr, meta_ptr,
-                      width, group_topk,
-                      HAS_STARTS: tl.constexpr, BINS: tl.constexpr,
-                      SHIFT0: tl.constexpr, BLOCK: tl.constexpr):
+def _split_pre_kernel(score_ptr, lengths_ptr, starts_ptr, meta_ptr, width, group_topk, HAS_STARTS: tl.constexpr,
+                      BINS: tl.constexpr, SHIFT0: tl.constexpr, BLOCK: tl.constexpr):
     """One CTA per row: full-row histogram + threshold, straight into meta.
 
     This is the fused form of K1+K2 for rows that are not wide enough for the
@@ -656,9 +602,8 @@ def _split_pre_kernel(score_ptr, lengths_ptr, starts_ptr, meta_ptr,
     lane = tl.arange(0, BLOCK)
     ones = tl.full([BLOCK], 1, tl.int32)
     hbins = tl.arange(0, BINS)
-    s_hist = tle.gpu.alloc([BINS], dtype=tl.int32, layout=None,
-                           scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    hist_ptr = tle.gpu.local_ptr(s_hist, (0,))
+    s_hist = tle.gpu.alloc([BINS], dtype=tl.int32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    hist_ptr = tle.gpu.local_ptr(s_hist, (0, ))
     for c in tl.range(0, tl.cdiv(BINS, BLOCK)):
         bo = c * BLOCK + lane
         tl.store(hist_ptr + bo, 0, mask=bo < BINS)
@@ -674,9 +619,7 @@ def _split_pre_kernel(score_ptr, lengths_ptr, starts_ptr, meta_ptr,
     hcnt = s_hist.load()
     pre = tl.cumsum(hcnt, axis=0) - hcnt
     t_bin = tl.max(tl.where(pre <= length - group_topk, hbins, -1))
-    pack = tl.sum(tl.where(hbins > t_bin, hcnt, 0)
-                  | (tl.minimum(tl.where(hbins == t_bin, hcnt, 0),
-                                0x7FFF) << 16))
+    pack = tl.sum(tl.where(hbins > t_bin, hcnt, 0) | (tl.minimum(tl.where(hbins == t_bin, hcnt, 0), 0x7FFF) << 16))
     tl.store(meta_ptr + row.to(tl.int64) * 5 + 0, t_bin)
     tl.store(meta_ptr + row.to(tl.int64) * 5 + 1, pack & 0xFFFF)
     tl.store(meta_ptr + row.to(tl.int64) * 5 + 2, pack >> 16)
@@ -685,11 +628,8 @@ def _split_pre_kernel(score_ptr, lengths_ptr, starts_ptr, meta_ptr,
 
 
 @triton.jit
-def _split_hist_kernel(score_ptr, lengths_ptr, starts_ptr, phist_ptr,
-                       width,
-                       NSEG: tl.constexpr, HAS_STARTS: tl.constexpr,
-                       BINS: tl.constexpr, SHIFT0: tl.constexpr,
-                       BLOCK: tl.constexpr):
+def _split_hist_kernel(score_ptr, lengths_ptr, starts_ptr, phist_ptr, width, NSEG: tl.constexpr,
+                       HAS_STARTS: tl.constexpr, BINS: tl.constexpr, SHIFT0: tl.constexpr, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     row = pid // NSEG
     seg = pid % NSEG
@@ -703,9 +643,8 @@ def _split_hist_kernel(score_ptr, lengths_ptr, starts_ptr, phist_ptr,
     lane = tl.arange(0, BLOCK)
     ones = tl.full([BLOCK], 1, tl.int32)
     hbins = tl.arange(0, BINS)
-    s_hist = tle.gpu.alloc([BINS], dtype=tl.int32, layout=None,
-                           scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    hist_ptr = tle.gpu.local_ptr(s_hist, (0,))
+    s_hist = tle.gpu.alloc([BINS], dtype=tl.int32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    hist_ptr = tle.gpu.local_ptr(s_hist, (0, ))
     for c in tl.range(0, tl.cdiv(BINS, BLOCK)):
         bo = c * BLOCK + lane
         tl.store(hist_ptr + bo, 0, mask=bo < BINS)
@@ -724,23 +663,18 @@ def _split_hist_kernel(score_ptr, lengths_ptr, starts_ptr, phist_ptr,
 
 
 @triton.jit
-def _split_merge_kernel(phist_ptr, lengths_ptr, meta_ptr,
-                        group_topk,
-                        NSEG: tl.constexpr, BINS: tl.constexpr):
+def _split_merge_kernel(phist_ptr, lengths_ptr, meta_ptr, group_topk, NSEG: tl.constexpr, BINS: tl.constexpr):
     row = tl.program_id(0)
     length = tl.load(lengths_ptr + row)
     hbins = tl.arange(0, BINS)
     hcnt = tl.zeros([BINS], tl.int32)
     for s in tl.static_range(NSEG):
-        hcnt += tl.load(phist_ptr + (row * NSEG + s).to(tl.int64) * BINS
-                        + hbins)
+        hcnt += tl.load(phist_ptr + (row * NSEG + s).to(tl.int64) * BINS + hbins)
     pre = tl.cumsum(hcnt, axis=0) - hcnt
     t_bin = tl.max(tl.where(pre <= length - group_topk, hbins, -1))
     # same saturation as the single-CTA path: the tie-bin field must not reach
     # the sign bit, or `n_cand` reads back small and the guard lies.
-    pack = tl.sum(tl.where(hbins > t_bin, hcnt, 0)
-                  | (tl.minimum(tl.where(hbins == t_bin, hcnt, 0),
-                                0x7FFF) << 16))
+    pack = tl.sum(tl.where(hbins > t_bin, hcnt, 0) | (tl.minimum(tl.where(hbins == t_bin, hcnt, 0), 0x7FFF) << 16))
     tl.store(meta_ptr + row.to(tl.int64) * 5 + 0, t_bin)
     tl.store(meta_ptr + row.to(tl.int64) * 5 + 1, pack & 0xFFFF)
     tl.store(meta_ptr + row.to(tl.int64) * 5 + 2, pack >> 16)
@@ -751,14 +685,9 @@ def _split_merge_kernel(phist_ptr, lengths_ptr, meta_ptr,
 
 
 @triton.jit
-def _split_classify_kernel(score_ptr, lengths_ptr, starts_ptr, meta_ptr,
-                           sel_all_ptr, cand_all_ptr,
-                           width,
-                           NSEG: tl.constexpr, HAS_STARTS: tl.constexpr,
-                           BINS: tl.constexpr, SHIFT0: tl.constexpr,
-                           group_topk,
-                           CAP: tl.constexpr, CAPP: tl.constexpr,
-                           BLOCK: tl.constexpr):
+def _split_classify_kernel(score_ptr, lengths_ptr, starts_ptr, meta_ptr, sel_all_ptr, cand_all_ptr, width,
+                           NSEG: tl.constexpr, HAS_STARTS: tl.constexpr, BINS: tl.constexpr, SHIFT0: tl.constexpr,
+                           group_topk, CAP: tl.constexpr, CAPP: tl.constexpr, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     row = pid // NSEG
     seg = pid % NSEG
@@ -776,15 +705,12 @@ def _split_classify_kernel(score_ptr, lengths_ptr, starts_ptr, meta_ptr,
 
     lane = tl.arange(0, BLOCK)
     ones = tl.full([BLOCK], 1, tl.int32)
-    s_ctr = tle.gpu.alloc([4], dtype=tl.int32, layout=None,
-                          scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    ctr_ptr = tle.gpu.local_ptr(s_ctr, (0,))
-    s_sel = tle.gpu.alloc([CAPP], dtype=tl.uint16, layout=None,
-                          scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    sel_ptr = tle.gpu.local_ptr(s_sel, (0,))
-    s_cand = tle.gpu.alloc([CAP], dtype=tl.uint16, layout=None,
-                           scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    cand_ptr = tle.gpu.local_ptr(s_cand, (0,))
+    s_ctr = tle.gpu.alloc([4], dtype=tl.int32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    ctr_ptr = tle.gpu.local_ptr(s_ctr, (0, ))
+    s_sel = tle.gpu.alloc([CAPP], dtype=tl.uint16, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    sel_ptr = tle.gpu.local_ptr(s_sel, (0, ))
+    s_cand = tle.gpu.alloc([CAP], dtype=tl.uint16, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    cand_ptr = tle.gpu.local_ptr(s_cand, (0, ))
     tl.store(ctr_ptr + tl.arange(0, 4), 0)
     tl.debug_barrier()
 
@@ -797,20 +723,17 @@ def _split_classify_kernel(score_ptr, lengths_ptr, starts_ptr, meta_ptr,
         d = (tl.where(m, key, 0) >> SHIFT0) & (BINS - 1)
         eq = m & (d == t_bin)
         keep = m & (d >= t_bin)
-        pos = tl.atomic_add(ctr_ptr + 1 + eq.to(tl.int32), ones,
-                            mask=keep, sem="relaxed", scope="cta")
-        tl.store(tl.where(eq, cand_ptr + pos, sel_ptr + pos),
-                 idx.to(tl.uint16), mask=keep & (pos < tl.where(eq, CAP, CAPP)))
+        pos = tl.atomic_add(ctr_ptr + 1 + eq.to(tl.int32), ones, mask=keep, sem="relaxed", scope="cta")
+        tl.store(tl.where(eq, cand_ptr + pos, sel_ptr + pos), idx.to(tl.uint16),
+                 mask=keep & (pos < tl.where(eq, CAP, CAPP)))
     tl.debug_barrier()
 
     # Read the two counters with a BLOCK-wide masked atomic (a narrow smem
     # access does not lower on this backend) and pack them in one reduction.
     # A plain load is not usable here: the backend does not model the relaxed
     # smem atomics as writes, so it would be hoisted (the histogram bug).
-    cvals = tl.atomic_add(ctr_ptr + lane, tl.zeros([BLOCK], tl.int32),
-                          mask=lane < 4, sem="relaxed", scope="cta")
-    packed_cnt = tl.sum(tl.where(lane == 1, cvals, 0)
-                        | (tl.where(lane == 2, cvals, 0) << 16))
+    cvals = tl.atomic_add(ctr_ptr + lane, tl.zeros([BLOCK], tl.int32), mask=lane < 4, sem="relaxed", scope="cta")
+    packed_cnt = tl.sum(tl.where(lane == 1, cvals, 0) | (tl.where(lane == 2, cvals, 0) << 16))
     sel_cnt = packed_cnt & 0xFFFF
     cand_cnt = packed_cnt >> 16
     # One global atomic per segment reserves this segment's slice of the
@@ -819,29 +742,19 @@ def _split_classify_kernel(score_ptr, lengths_ptr, starts_ptr, meta_ptr,
     base_c = tl.atomic_add(meta_ptr + row.to(tl.int64) * 5 + 4, cand_cnt)
     lp = tl.arange(0, CAPP)
     lv = tl.load(sel_ptr + lp, mask=lp < sel_cnt, other=0).to(tl.int32)
-    tl.store(sel_all_ptr + row.to(tl.int64) * CAPP + base_s + lp, lv,
-             mask=lp < sel_cnt)
+    tl.store(sel_all_ptr + row.to(tl.int64) * CAPP + base_s + lp, lv, mask=lp < sel_cnt)
     cp = tl.arange(0, CAP)
     cv = tl.load(cand_ptr + cp, mask=cp < cand_cnt, other=0).to(tl.int32)
-    tl.store(cand_all_ptr + row.to(tl.int64) * CAP + base_c + cp, cv,
-             mask=(cp < cand_cnt) & (base_c + cp < CAP))
+    tl.store(cand_all_ptr + row.to(tl.int64) * CAP + base_c + cp, cv, mask=(cp < cand_cnt) & (base_c + cp < CAP))
 
 
 @triton.jit
-def _split_finish_kernel(score_ptr, lengths_ptr, out_ptr, page_table_ptr,
-                         offset_ptr, seq_ptr, trow_ptr, starts_ptr,
-                         meta_ptr, sel_all_ptr, cand_all_ptr,
-                         width, out_cols, table_width, token_topk,
-                         group_topk,
-                         NSEG: tl.constexpr, POOL: tl.constexpr,
-                         POOL_PAD: tl.constexpr, HAS_PT: tl.constexpr,
-                         HAS_OFF: tl.constexpr, HAS_TAIL: tl.constexpr,
-                         HAS_STARTS: tl.constexpr, HAS_TROW: tl.constexpr,
-                         BINS: tl.constexpr, SHIFT0: tl.constexpr,
-                         HISTN: tl.constexpr,
-                         R0S: tl.constexpr, R0N: tl.constexpr,
-                         R1N: tl.constexpr,
-                         CAP: tl.constexpr, CAPP: tl.constexpr,
+def _split_finish_kernel(score_ptr, lengths_ptr, out_ptr, page_table_ptr, offset_ptr, seq_ptr, trow_ptr, starts_ptr,
+                         meta_ptr, sel_all_ptr, cand_all_ptr, width, out_cols, table_width, token_topk, group_topk,
+                         NSEG: tl.constexpr, POOL: tl.constexpr, POOL_PAD: tl.constexpr, HAS_PT: tl.constexpr,
+                         HAS_OFF: tl.constexpr, HAS_TAIL: tl.constexpr, HAS_STARTS: tl.constexpr,
+                         HAS_TROW: tl.constexpr, BINS: tl.constexpr, SHIFT0: tl.constexpr, HISTN: tl.constexpr,
+                         R0S: tl.constexpr, R0N: tl.constexpr, R1N: tl.constexpr, CAP: tl.constexpr, CAPP: tl.constexpr,
                          BLOCK: tl.constexpr, ETILE: tl.constexpr):
     row = tl.program_id(0)
     length = tl.load(lengths_ptr + row)
@@ -850,11 +763,7 @@ def _split_finish_kernel(score_ptr, lengths_ptr, out_ptr, page_table_ptr,
     tail_n = tl.load(seq_ptr + row) % POOL if HAS_TAIL else 0
     row_score = score_ptr + row.to(tl.int64) * width + start.to(tl.int64)
     row_out = out_ptr + row.to(tl.int64) * out_cols
-    table_base = (
-        page_table_ptr
-        + (tl.load(trow_ptr + row) if HAS_TROW else row).to(tl.int64)
-        * table_width
-    )
+    table_base = (page_table_ptr + (tl.load(trow_ptr + row) if HAS_TROW else row).to(tl.int64) * table_width)
     lane = tl.arange(0, BLOCK)
     ones = tl.full([BLOCK], 1, tl.int32)
 
@@ -880,12 +789,10 @@ def _split_finish_kernel(score_ptr, lengths_ptr, out_ptr, page_table_ptr,
     n_cand = tl.load(meta_ptr + row.to(tl.int64) * 5 + 2)
     remain0 = group_topk - count_above
 
-    s_hist = tle.gpu.alloc([HISTN], dtype=tl.int32, layout=None,
-                           scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    hist_ptr = tle.gpu.local_ptr(s_hist, (0,))
-    s_ctr = tle.gpu.alloc([4], dtype=tl.int32, layout=None,
-                          scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    ctr_ptr = tle.gpu.local_ptr(s_ctr, (0,))
+    s_hist = tle.gpu.alloc([HISTN], dtype=tl.int32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    hist_ptr = tle.gpu.local_ptr(s_hist, (0, ))
+    s_ctr = tle.gpu.alloc([4], dtype=tl.int32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    ctr_ptr = tle.gpu.local_ptr(s_ctr, (0, ))
     tl.store(ctr_ptr + tl.arange(0, 4), 0)
     tl.debug_barrier()
 
@@ -893,17 +800,14 @@ def _split_finish_kernel(score_ptr, lengths_ptr, out_ptr, page_table_ptr,
         # ---------------- emit the selected set -----------------------------
         plane = tl.arange(0, CAPP)
         live_ab = plane < count_above
-        idx_a = tl.load(sel_all_ptr + row.to(tl.int64) * CAPP + plane,
-                        mask=live_ab, other=0).to(tl.int32)
-        _emit(row_out, plane, idx_a, live_ab, off, table_base,
-              HAS_PT, HAS_OFF, POOL, POOL_PAD, ETILE)
+        idx_a = tl.load(sel_all_ptr + row.to(tl.int64) * CAPP + plane, mask=live_ab, other=0).to(tl.int32)
+        _emit(row_out, plane, idx_a, live_ab, off, table_base, HAS_PT, HAS_OFF, POOL, POOL_PAD, ETILE)
 
         # ---------------- exact radix refine over the candidates ------------
         clane = tl.arange(0, CAP)
         live = clane < n_cand
         cones = tl.full([CAP], 1, tl.int32)
-        idx_b = tl.load(cand_all_ptr + row.to(tl.int64) * CAP + clane,
-                        mask=live, other=0).to(tl.int32)
+        idx_b = tl.load(cand_all_ptr + row.to(tl.int64) * CAP + clane, mask=live, other=0).to(tl.int32)
         key_b = _okey(tl.load(row_score + idx_b, mask=live, other=0.0))
 
         r0l = tl.arange(0, R0N)
@@ -912,15 +816,12 @@ def _split_finish_kernel(score_ptr, lengths_ptr, out_ptr, page_table_ptr,
         d0 = (key_b >> R0S) & (R0N - 1)
         tl.store(hist_ptr + r0l, 0)
         tl.debug_barrier()
-        tl.atomic_add(hist_ptr + d0, cones, mask=live,
-                      sem="relaxed", scope="cta")
+        tl.atomic_add(hist_ptr + d0, cones, mask=live, sem="relaxed", scope="cta")
         tl.debug_barrier()
-        cnt0 = tl.atomic_add(hist_ptr + r0l, tl.zeros([R0N], tl.int32),
-                             sem="relaxed", scope="cta")
+        cnt0 = tl.atomic_add(hist_ptr + r0l, tl.zeros([R0N], tl.int32), sem="relaxed", scope="cta")
         pre0 = tl.cumsum(cnt0, axis=0) - cnt0
         tb = tl.max(tl.where(pre0 <= n_cand - remain, r0l, -1))
-        packr = tl.sum(tl.where(live, (d0 > tb).to(tl.int32)
-                                | ((d0 == tb).to(tl.int32) << 16), 0))
+        packr = tl.sum(tl.where(live, (d0 > tb).to(tl.int32) | ((d0 == tb).to(tl.int32) << 16), 0))
         n_eq = packr >> 16
         remain -= packr & 0xFFFF
         pref = pref | (tb.to(tl.uint32) << R0S)
@@ -947,11 +848,9 @@ def _split_finish_kernel(score_ptr, lengths_ptr, out_ptr, page_table_ptr,
             tl.debug_barrier()
             tl.store(hist_ptr + rl1, 0)
             tl.debug_barrier()
-            tl.atomic_add(hist_ptr + (key_b & (R1N - 1)), cones, mask=act,
-                          sem="relaxed", scope="cta")
+            tl.atomic_add(hist_ptr + (key_b & (R1N - 1)), cones, mask=act, sem="relaxed", scope="cta")
             tl.debug_barrier()
-            cnt1 = tl.atomic_add(hist_ptr + rl1, tl.zeros([R1N], tl.int32),
-                                 sem="relaxed", scope="cta")
+            cnt1 = tl.atomic_add(hist_ptr + rl1, tl.zeros([R1N], tl.int32), sem="relaxed", scope="cta")
             pre1 = tl.cumsum(cnt1, axis=0) - cnt1
             tot = tl.sum(cnt1)
             tb1 = tl.max(tl.where(pre1 <= tot - remain, rl1, -1))
@@ -963,19 +862,15 @@ def _split_finish_kernel(score_ptr, lengths_ptr, out_ptr, page_table_ptr,
 
         sel = live & ((key_b > cut_key) | ((key_b == cut_key) & full))
         tie = live & (key_b == cut_key) & (full == 0)
-        tpos = tl.atomic_add(ctr_ptr + 3 + tl.zeros([CAP], tl.int32), cones,
-                             mask=tie, sem="relaxed", scope="cta")
+        tpos = tl.atomic_add(ctr_ptr + 3 + tl.zeros([CAP], tl.int32), cones, mask=tie, sem="relaxed", scope="cta")
         tie_ok = tie & (tpos < tie_budget)
         take = sel | tie_ok
-        pos = tl.atomic_add(ctr_ptr + tl.zeros([CAP], tl.int32), cones,
-                            mask=take, sem="relaxed", scope="cta")
-        _emit(row_out, count_above + pos, idx_b, take, off, table_base,
-              HAS_PT, HAS_OFF, POOL, POOL_PAD, ETILE)
+        pos = tl.atomic_add(ctr_ptr + tl.zeros([CAP], tl.int32), cones, mask=take, sem="relaxed", scope="cta")
+        _emit(row_out, count_above + pos, idx_b, take, off, table_base, HAS_PT, HAS_OFF, POOL, POOL_PAD, ETILE)
     else:
         # ---------------- overflow fallback: exact full-row rescan ----------
         n_tiles = tl.cdiv(length, BLOCK)
-        cut_key, count_gt, remain = _rescan_refine(
-            row_score, length, n_tiles, t_bin, remain0, SHIFT0, BLOCK, BINS)
+        cut_key, count_gt, remain = _rescan_refine(row_score, length, n_tiles, t_bin, remain0, SHIFT0, BLOCK, BINS)
         for t in tl.range(0, n_tiles):
             idx = t * BLOCK + lane
             m = idx < length
@@ -985,17 +880,12 @@ def _split_finish_kernel(score_ptr, lengths_ptr, out_ptr, page_table_ptr,
             in_bin = (d == t_bin) & m
             above = ((d > t_bin) & m) | (in_bin & (key > cut_key))
             tie = in_bin & (key == cut_key)
-            pos_a = tl.atomic_add(ctr_ptr + tl.zeros([BLOCK], tl.int32), ones,
-                                  mask=above, sem="relaxed", scope="cta")
-            _emit_one(row_out, pos_a, idx, above, off, table_base,
-                      HAS_PT, HAS_OFF, POOL)
-            tpos = tl.atomic_add(ctr_ptr + 3 + tl.zeros([BLOCK], tl.int32),
-                                 ones, mask=tie, sem="relaxed", scope="cta")
+            pos_a = tl.atomic_add(ctr_ptr + tl.zeros([BLOCK], tl.int32), ones, mask=above, sem="relaxed", scope="cta")
+            _emit_one(row_out, pos_a, idx, above, off, table_base, HAS_PT, HAS_OFF, POOL)
+            tpos = tl.atomic_add(ctr_ptr + 3 + tl.zeros([BLOCK], tl.int32), ones, mask=tie, sem="relaxed", scope="cta")
             tie_ok = tie & (tpos < remain)
-            pos_t = tl.atomic_add(ctr_ptr + tl.zeros([BLOCK], tl.int32), ones,
-                                  mask=tie_ok, sem="relaxed", scope="cta")
-            _emit_one(row_out, pos_t, idx, tie_ok, off, table_base,
-                      HAS_PT, HAS_OFF, POOL)
+            pos_t = tl.atomic_add(ctr_ptr + tl.zeros([BLOCK], tl.int32), ones, mask=tie_ok, sem="relaxed", scope="cta")
+            _emit_one(row_out, pos_t, idx, tie_ok, off, table_base, HAS_PT, HAS_OFF, POOL)
 
     # ---------------- tail + padding ---------------------------------------
     if HAS_TAIL:
@@ -1011,13 +901,12 @@ def _split_finish_kernel(score_ptr, lengths_ptr, out_ptr, page_table_ptr,
             val = raw_tail
         tl.store(row_out + col, val, mask=mtail)
         pad = (s >= tail_n) & (s < POOL - 1)
-        tl.store(row_out + col, tl.full((POOL_PAD,), -1, tl.int32), mask=pad)
+        tl.store(row_out + col, tl.full((POOL_PAD, ), -1, tl.int32), mask=pad)
 
 
 # ---------------------------------------------------------------------------
 # host wrapper
 # ---------------------------------------------------------------------------
-
 
 # C500 AP count: one wave of one program per AP. Above this the tiled path is
 # better off keeping two CTAs resident per AP.
@@ -1035,8 +924,8 @@ def _next_pow2(v: int) -> int:
 # The key includes all specialization and launch options except the eight data
 # pointers. Reuse requires the same 16-byte pointer alignment as compilation.
 _LAUNCH_CACHE: dict = {}
-_TENSOR_ARGS = ("score_ptr", "lengths_ptr", "out_ptr", "page_table_ptr",
-                "offset_ptr", "starts_ptr", "seq_ptr", "trow_ptr")
+_TENSOR_ARGS = ("score_ptr", "lengths_ptr", "out_ptr", "page_table_ptr", "offset_ptr", "starts_ptr", "seq_ptr",
+                "trow_ptr")
 _DIST_LITE = None
 
 # Scratch for the split path, keyed by (device, batch, NSEG, group_topk, cap,
@@ -1045,22 +934,18 @@ _DIST_LITE = None
 _SPLIT_CACHE: dict = {}
 
 
-def _split_topk(score, lengths, output, pool_size, page_table,
-                topk_indices_offset, row_starts, seq_lens,
-                page_table_row_index, width, out_cols, table_width,
-                token_topk, group_topk, nseg, block, cap, capp,
-                r0s, r0n, r1n, pre_pass=0) -> None:
+def _split_topk(score, lengths, output, pool_size, page_table, topk_indices_offset, row_starts, seq_lens,
+                page_table_row_index, width, out_cols, table_width, token_topk, group_topk, nseg, block, cap, capp, r0s,
+                r0n, r1n, pre_pass=0) -> None:
     """One row across `nseg` CTAs: partial hist -> merge -> classify -> finish."""
     batch = score.shape[0]
     dev = score.device
-    key = (dev.index if dev.index is not None else -1, batch, nseg,
-           group_topk, cap, capp, pre_pass)
+    key = (dev.index if dev.index is not None else -1, batch, nseg, group_topk, cap, capp, pre_pass)
     ent = _SPLIT_CACHE.get(key)
     if ent is None:
         n = batch * nseg
         ent = (
-            None if pre_pass else
-            torch.empty((n, 2048), dtype=torch.int32, device=dev),
+            None if pre_pass else torch.empty((n, 2048), dtype=torch.int32, device=dev),
             torch.empty((batch, 5), dtype=torch.int32, device=dev),
             torch.empty((batch, capp), dtype=torch.int32, device=dev),
             torch.empty((batch, cap), dtype=torch.int32, device=dev),
@@ -1074,35 +959,22 @@ def _split_topk(score, lengths, output, pool_size, page_table,
     to = page_table_row_index if page_table_row_index is not None else lengths
 
     if pre_pass:
-        _split_pre_kernel[(batch,)](
-            score, lengths, so, meta, width, group_topk,
-            HAS_STARTS=row_starts is not None, BINS=2048, SHIFT0=21,
-            BLOCK=block, num_warps=8)
+        _split_pre_kernel[(batch, )](score, lengths, so, meta, width, group_topk, HAS_STARTS=row_starts is not None,
+                                     BINS=2048, SHIFT0=21, BLOCK=block, num_warps=8)
     else:
-        _split_hist_kernel[(batch * nseg,)](
-            score, lengths, so, phist, width,
-            NSEG=nseg, HAS_STARTS=row_starts is not None, BINS=2048,
-            SHIFT0=21, BLOCK=block, num_warps=8)
-        _split_merge_kernel[(batch,)](
-            phist, lengths, meta, group_topk,
-            NSEG=nseg, BINS=2048, num_warps=8)
-    _split_classify_kernel[(batch * nseg,)](
-        score, lengths, so, meta, sell, candl, width,
-        NSEG=nseg, HAS_STARTS=row_starts is not None, BINS=2048, SHIFT0=21,
-        group_topk=group_topk, CAP=cap, CAPP=capp, BLOCK=block,
-        num_warps=8)
-    _split_finish_kernel[(batch,)](
-        score, lengths, output, po, oo, qo, to, so,
-        meta, sell, candl,
-        width, out_cols, table_width, token_topk, group_topk,
-        NSEG=nseg, POOL=pool_size, POOL_PAD=_next_pow2(pool_size),
-        HAS_PT=page_table is not None, HAS_OFF=topk_indices_offset is not None,
-        HAS_TAIL=seq_lens is not None, HAS_STARTS=row_starts is not None,
-        HAS_TROW=page_table_row_index is not None, BINS=2048, SHIFT0=21,
-        HISTN=max(2048, r0n),
-        R0S=r0s, R0N=r0n, R1N=r1n,
-        CAP=cap, CAPP=capp, BLOCK=block, ETILE=(1 if batch <= 2 else 0),
-        num_warps=8)
+        _split_hist_kernel[(batch * nseg, )](score, lengths, so, phist, width, NSEG=nseg, HAS_STARTS=row_starts
+                                             is not None, BINS=2048, SHIFT0=21, BLOCK=block, num_warps=8)
+        _split_merge_kernel[(batch, )](phist, lengths, meta, group_topk, NSEG=nseg, BINS=2048, num_warps=8)
+    _split_classify_kernel[(batch * nseg, )](score, lengths, so, meta, sell, candl, width, NSEG=nseg,
+                                             HAS_STARTS=row_starts is not None, BINS=2048, SHIFT0=21,
+                                             group_topk=group_topk, CAP=cap, CAPP=capp, BLOCK=block, num_warps=8)
+    _split_finish_kernel[(batch, )](score, lengths, output, po, oo, qo, to, so, meta, sell, candl, width, out_cols,
+                                    table_width, token_topk, group_topk, NSEG=nseg, POOL=pool_size,
+                                    POOL_PAD=_next_pow2(pool_size), HAS_PT=page_table is not None,
+                                    HAS_OFF=topk_indices_offset is not None, HAS_TAIL=seq_lens is not None,
+                                    HAS_STARTS=row_starts is not None, HAS_TROW=page_table_row_index is not None,
+                                    BINS=2048, SHIFT0=21, HISTN=max(2048, r0n), R0S=r0s, R0N=r0n, R1N=r1n, CAP=cap,
+                                    CAPP=capp, BLOCK=block, ETILE=(1 if batch <= 2 else 0), num_warps=8)
 
 
 def _dist_lite() -> bool:
@@ -1157,20 +1029,17 @@ def _direct_launch(key, tensors, grid0) -> bool:
 _FAST_LAUNCH: dict = {}
 
 
-def _fast_key(score, lengths, output, pool_size, page_table, topk_indices_offset,
-              row_starts, seq_lens, page_table_row_index, block, bins, shift0,
-              cap, num_warps, num_stages):
+def _fast_key(score, lengths, output, pool_size, page_table, topk_indices_offset, row_starts, seq_lens,
+              page_table_row_index, block, bins, shift0, cap, num_warps, num_stages):
     """Match tensor metadata and launch options before reusing a binary."""
-    tensors = (score, lengths, output, page_table, topk_indices_offset,
-               row_starts, seq_lens, page_table_row_index)
-    metadata = tuple(None if tensor is None else
-                     (tensor.device, tensor.dtype, tuple(tensor.shape), tensor.stride())
+    tensors = (score, lengths, output, page_table, topk_indices_offset, row_starts, seq_lens, page_table_row_index)
+    metadata = tuple(None if tensor is None else (tensor.device, tensor.dtype, tuple(tensor.shape), tensor.stride())
                      for tensor in tensors)
     return (metadata, pool_size, block, bins, shift0, cap, num_warps, num_stages)
 
 
-def _fast_launch(key, score, lengths, output, page_table, topk_indices_offset,
-                 row_starts, seq_lens, page_table_row_index) -> bool:
+def _fast_launch(key, score, lengths, output, page_table, topk_indices_offset, row_starts, seq_lens,
+                 page_table_row_index) -> bool:
     """Re-launch a cached binary for `key`; False means "run the full path"."""
     ent = _FAST_LAUNCH.get(key)
     if ent is None or not _hooks_idle() or _dist_lite():
@@ -1187,7 +1056,7 @@ def _fast_launch(key, score, lengths, output, page_table, topk_indices_offset,
         return False
     if quick:
         args[0:8] = (score, lengths, output, po, oo, so, qo, to)
-    else:                                   # non-contiguous slots: patch one by one
+    else:  # non-contiguous slots: patch one by one
         args[slot[0]] = score
         args[slot[1]] = lengths
         args[slot[2]] = output
@@ -1216,8 +1085,7 @@ def _cache_fast_launch(key, kern, kargs, kkw) -> None:
         # the eight tensor params are the leading arguments -> one slice store
         contiguous_slots = slots == (0, 1, 2, 3, 4, 5, 6, 7)
         args = list(params.values())
-        _FAST_LAUNCH[key] = (kern.run, kern.function, kern.packed_metadata, args,
-                             contiguous_slots, slots,
+        _FAST_LAUNCH[key] = (kern.run, kern.function, kern.packed_metadata, args, contiguous_slots, slots,
                              driver.active.get_current_stream, dev)
     except Exception:  # noqa: BLE001 - an unusable cache is not an error
         return
@@ -1239,8 +1107,8 @@ def _cache_launch(key, kern, kargs, kkw, grid0) -> None:
         tpl = list(params.values())
         if any(tpl[i].data_ptr() & 15 for i in slot):
             return
-        _LAUNCH_CACHE[key] = (kern.run, kern.function, kern.packed_metadata,
-                              tpl, slot, driver.active.get_current_stream, dev)
+        _LAUNCH_CACHE[key] = (kern.run, kern.function, kern.packed_metadata, tpl, slot,
+                              driver.active.get_current_stream, dev)
     except Exception:  # noqa: BLE001 - an unusable cache is not an error
         return
 
@@ -1264,13 +1132,10 @@ def fast_kpool_topk_transform_fused(
     num_stages: int = 3,
 ) -> None:
     """Select pooled groups and write their expanded token indices into output."""
-    fkey = _fast_key(score, lengths, output, pool_size, page_table,
-                     topk_indices_offset, row_starts, seq_lens,
-                     page_table_row_index, block, bins, shift0, cap,
-                     num_warps, num_stages)
-    if _FAST_LAUNCH and _fast_launch(fkey, score, lengths, output, page_table,
-                                     topk_indices_offset, row_starts, seq_lens,
-                                     page_table_row_index):
+    fkey = _fast_key(score, lengths, output, pool_size, page_table, topk_indices_offset, row_starts, seq_lens,
+                     page_table_row_index, block, bins, shift0, cap, num_warps, num_stages)
+    if _FAST_LAUNCH and _fast_launch(fkey, score, lengths, output, page_table, topk_indices_offset, row_starts,
+                                     seq_lens, page_table_row_index):
         return
 
     if score.dtype != torch.float32:
@@ -1298,8 +1163,7 @@ def fast_kpool_topk_transform_fused(
     # Budget shared memory for both candidate lists and the backend's load staging
     # buffer. A wider block helps small grids without a page table; a narrower one
     # leaves room for more resident CTAs or page-table data.
-    if ((4096 < wide <= 8192 or wide > 49152) and batch <= ONE_WAVE
-            and page_table is None):
+    if ((4096 < wide <= 8192 or wide > 49152) and batch <= ONE_WAVE and page_table is None):
         block = 8192
     if wide <= 1024:
         # Short rows fit in registers. Smaller blocks issue fewer inactive lanes.
@@ -1340,8 +1204,7 @@ def fast_kpool_topk_transform_fused(
         # candidate capacity costs c * 2 and the selected set next_pow2(group_topk)
         # * 2. The digit array (when the wrapper decides to keep one) is the
         # wide*2 term.
-        return (bins * 4 + 16 + c * 2 + _next_pow2(group_topk) * 2
-                + wide * 2) <= SMEM_BUDGET
+        return (bins * 4 + 16 + c * 2 + _next_pow2(group_topk) * 2 + wide * 2) <= SMEM_BUDGET
 
     # Stage digits only when the entire row fits and the occupancy cost is acceptable.
     dig = 0
@@ -1371,23 +1234,18 @@ def fast_kpool_topk_transform_fused(
         # lanes predicated off, which is issued work on this AP (D16).
         _chunk = (int(score.shape[1]) + nseg - 1) // nseg
         sblock = min(4096, max(512, 1 << (_chunk.bit_length() - 1)))
-        _split_topk(score, lengths, output, pool_size, page_table,
-                    topk_indices_offset, row_starts, seq_lens,
-                    page_table_row_index, width, out_cols, table_width,
-                    token_topk, group_topk, nseg, sblock, cap,
+        _split_topk(score, lengths, output, pool_size, page_table, topk_indices_offset, row_starts, seq_lens,
+                    page_table_row_index, width, out_cols, table_width, token_topk, group_topk, nseg, sblock, cap,
                     _next_pow2(group_topk), r0s, r0n, r1n)
         return
 
-    kargs = (score, lengths, output, po, oo, so, qo, to, width, out_cols,
-             table_width, token_topk, group_topk)
+    kargs = (score, lengths, output, po, oo, so, qo, to, width, out_cols, table_width, token_topk, group_topk)
     # Everything the launch depends on except the eight pointers (see the
     # fast-launch comment above `_direct_launch`).
-    lkey = (fkey, score.dtype, lengths.dtype, output.dtype, batch, score.shape[1],
-            width, out_cols, table_width, token_topk, group_topk, pool_size,
-            page_table is not None, topk_indices_offset is not None,
-            seq_lens is not None, row_starts is not None,
-            page_table_row_index is not None, block, bins, shift0, cap,
-            num_warps, num_stages, samp)
+    lkey = (fkey, score.dtype, lengths.dtype, output.dtype, batch, score.shape[1], width, out_cols, table_width,
+            token_topk, group_topk, pool_size, page_table is not None, topk_indices_offset is not None, seq_lens
+            is not None, row_starts is not None, page_table_row_index
+            is not None, block, bins, shift0, cap, num_warps, num_stages, samp)
     if _LAUNCH_CACHE and _direct_launch(lkey, kargs[:8], batch):
         return
 
@@ -1420,15 +1278,13 @@ def fast_kpool_topk_transform_fused(
         # group more than it selects, i.e. width <= group_topk + 1.  Gated on
         # the visible width so the extra reductions are not even compiled for
         # the wide bands (they would only add register pressure there).
-        DROP1=(1 if (int(score.shape[1]) <= group_topk + 1
-                    and seq_lens is None) else 0),
+        DROP1=(1 if (int(score.shape[1]) <= group_topk + 1 and seq_lens is None) else 0),
         num_warps=num_warps,
         num_stages=num_stages,
     )
-    kern = kpool_topk_transform_kernel[(batch,)](*kargs, **kkw)
+    kern = kpool_topk_transform_kernel[(batch, )](*kargs, **kkw)
     _cache_launch(lkey, kern, kargs, kkw, batch)
     _cache_fast_launch(fkey, kern, kargs, kkw)
 
 
 dsa_kpool_topk_transform = fast_kpool_topk_transform_fused
-

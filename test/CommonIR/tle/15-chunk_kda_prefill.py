@@ -32,7 +32,6 @@ L2NORM_EPS = 1e-6
 GC_CLAMP = -16.0  # Historical mcoplib baseline only.
 LOWER_BOUND = -5.0
 
-
 # =============================================================================
 # Kernel 1: intra
 # =============================================================================
@@ -41,13 +40,26 @@ LOWER_BOUND = -5.0
 @triton.layout_tune()
 @triton.jit
 def _kda_fwd_intra_tle_kernel(
-    q_ptr, k_ptr, g_ptr, beta_ptr,
-    A_log_ptr, dt_bias_ptr,
-    Aqk_ptr, Akk_ptr, ws_ptr, g_last_ptr,
-    lower_bound, g_scale, scale, l2norm_eps,
-    T_orig, T_pad,
-    H: tl.constexpr, HV: tl.constexpr,
-    K: tl.constexpr, BT: tl.constexpr,
+    q_ptr,
+    k_ptr,
+    g_ptr,
+    beta_ptr,
+    A_log_ptr,
+    dt_bias_ptr,
+    Aqk_ptr,
+    Akk_ptr,
+    ws_ptr,
+    g_last_ptr,
+    lower_bound,
+    g_scale,
+    scale,
+    l2norm_eps,
+    T_orig,
+    T_pad,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    BT: tl.constexpr,
 ):
     i_t = tl.program_id(0)
     i_bh = tl.program_id(1)
@@ -168,12 +180,29 @@ def _kda_fwd_intra_tle_kernel(
 
 @triton.jit
 def _async_copy_chunk(
-    ws_ptr, Aqk_ptr, Akk_ptr, v_ptr,
-    i_b, i_hv, i_t,
-    T, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
-    BT: tl.constexpr, ALIGNED_V: tl.constexpr,
-    o_i, o_k, o_v, mask_v,
-    w_slot, qg_slot, kg_slot, Aqk_slot, Akk_slot, v_slot,
+    ws_ptr,
+    Aqk_ptr,
+    Akk_ptr,
+    v_ptr,
+    i_b,
+    i_hv,
+    i_t,
+    T,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    ALIGNED_V: tl.constexpr,
+    o_i,
+    o_k,
+    o_v,
+    mask_v,
+    w_slot,
+    qg_slot,
+    kg_slot,
+    Aqk_slot,
+    Akk_slot,
+    v_slot,
 ):
     t_offset = i_t * BT
     ws_offs = ((i_b * T + t_offset) * HV + i_hv) * (3 * K)
@@ -204,12 +233,22 @@ def _async_copy_chunk(
 @triton.layout_tune()
 @triton.jit
 def _kda_fwd_state_output_tle_kernel(
-    ws_ptr, Aqk_ptr, Akk_ptr, g_last_ptr,
-    v_ptr, beta_ptr, h0_ptr, ht_ptr, o_ptr,
-    scale, T_pad,
+    ws_ptr,
+    Aqk_ptr,
+    Akk_ptr,
+    g_last_ptr,
+    v_ptr,
+    beta_ptr,
+    h0_ptr,
+    ht_ptr,
+    o_ptr,
+    scale,
+    T_pad,
     HV: tl.constexpr,
-    K: tl.constexpr, V: tl.constexpr,
-    BT: tl.constexpr, BV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BV: tl.constexpr,
     ALIGNED_V: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
     STORE_FINAL_STATE: tl.constexpr,
@@ -245,12 +284,28 @@ def _kda_fwd_state_output_tle_kernel(
         h = tl.zeros((K, BV), tl.float32)
 
     _async_copy_chunk(
-        ws_ptr, Aqk_ptr, Akk_ptr, v_ptr,
-        i_b, i_hv, 0, T_pad,
-        HV=HV, K=K, V=V, BT=BT, ALIGNED_V=ALIGNED_V,
-        o_i=o_i, o_k=o_k, o_v=o_v, mask_v=mask_v,
-        w_slot=w_smem.slot(0), qg_slot=qg_smem.slot(0), kg_slot=kg_smem.slot(0),
-        Aqk_slot=Aqk_smem.slot(0), Akk_slot=Akk_smem.slot(0),
+        ws_ptr,
+        Aqk_ptr,
+        Akk_ptr,
+        v_ptr,
+        i_b,
+        i_hv,
+        0,
+        T_pad,
+        HV=HV,
+        K=K,
+        V=V,
+        BT=BT,
+        ALIGNED_V=ALIGNED_V,
+        o_i=o_i,
+        o_k=o_k,
+        o_v=o_v,
+        mask_v=mask_v,
+        w_slot=w_smem.slot(0),
+        qg_slot=qg_smem.slot(0),
+        kg_slot=kg_smem.slot(0),
+        Aqk_slot=Aqk_smem.slot(0),
+        Akk_slot=Akk_smem.slot(0),
         v_slot=v_smem.slot(0),
     )
     for i_t in range(NT):
@@ -262,12 +317,28 @@ def _kda_fwd_state_output_tle_kernel(
 
         if i_t + 1 < NT:
             _async_copy_chunk(
-                ws_ptr, Aqk_ptr, Akk_ptr, v_ptr,
-                i_b, i_hv, i_t + 1, T_pad,
-                HV=HV, K=K, V=V, BT=BT, ALIGNED_V=ALIGNED_V,
-                o_i=o_i, o_k=o_k, o_v=o_v, mask_v=mask_v,
-                w_slot=w_smem.slot(nxt), qg_slot=qg_smem.slot(nxt), kg_slot=kg_smem.slot(nxt),
-                Aqk_slot=Aqk_smem.slot(nxt), Akk_slot=Akk_smem.slot(nxt),
+                ws_ptr,
+                Aqk_ptr,
+                Akk_ptr,
+                v_ptr,
+                i_b,
+                i_hv,
+                i_t + 1,
+                T_pad,
+                HV=HV,
+                K=K,
+                V=V,
+                BT=BT,
+                ALIGNED_V=ALIGNED_V,
+                o_i=o_i,
+                o_k=o_k,
+                o_v=o_v,
+                mask_v=mask_v,
+                w_slot=w_smem.slot(nxt),
+                qg_slot=qg_smem.slot(nxt),
+                kg_slot=kg_smem.slot(nxt),
+                Aqk_slot=Aqk_smem.slot(nxt),
+                Akk_slot=Akk_smem.slot(nxt),
                 v_slot=v_smem.slot(nxt),
             )
 
@@ -279,8 +350,7 @@ def _kda_fwd_state_output_tle_kernel(
         b_gk = tl.load(g_last_ptr + (i_b * NT + i_t) * HV * K + i_hv * K + o_k)
         b_v = v_smem.slot(cur).load()
         b_beta = tl.load(beta_ptr + (i_b * T_pad + i_t * BT) * HV + i_hv + o_i * HV)
-        b_vb = (b_v.to(tl.float32)
-                * tl.sigmoid(b_beta.to(tl.float32))[:, None]).to(v_ptr.dtype.element_ty)
+        b_vb = (b_v.to(tl.float32) * tl.sigmoid(b_beta.to(tl.float32))[:, None]).to(v_ptr.dtype.element_ty)
 
         # Apply the triangular inverse only to vb. Applying it to w@h as well gives
         # the same result for zero initial state but diverges on later chunks.
@@ -332,11 +402,20 @@ def _pad_to(x, target_T):
 
 
 def chunk_kda_prefill_tle(
-    q, k, v, g, beta,
-    scale=None, lower_bound=-5.0,
-    A_log=None, dt_bias=None,
-    initial_state=None, output_final_state=False,
-    chunk_size=16, BV=64, num_warps=4,
+    q,
+    k,
+    v,
+    g,
+    beta,
+    scale=None,
+    lower_bound=-5.0,
+    A_log=None,
+    dt_bias=None,
+    initial_state=None,
+    output_final_state=False,
+    chunk_size=16,
+    BV=64,
+    num_warps=4,
 ):
     assert ENABLED, "Requires a MetaX FLAGTREE_COMMON_IR build"
     B, T_orig, H, K = q.shape
@@ -350,7 +429,7 @@ def chunk_kda_prefill_tle(
     assert beta.ndim == 3 and beta.shape == (B, T_orig, HV)
 
     if scale is None:
-        scale = K ** -0.5
+        scale = K**-0.5
 
     NT = triton.cdiv(T_orig, BT)
     T_pad = NT * BT
@@ -364,13 +443,29 @@ def chunk_kda_prefill_tle(
 
     grid1 = (NT, B * HV)
     _kda_fwd_intra_tle_kernel[grid1](
-        q_p, k_p, g_p, beta_p,
-        A_log, dt_bias,
-        Aqk, Akk, ws, g_last,
-        float(lower_bound), float(LOG2E), float(scale), float(L2NORM_EPS),
-        T_orig, T_pad,
-        H=H, HV=HV, K=K, BT=BT,
-        num_warps=num_warps, num_stages=2, pipeline="cpasync",
+        q_p,
+        k_p,
+        g_p,
+        beta_p,
+        A_log,
+        dt_bias,
+        Aqk,
+        Akk,
+        ws,
+        g_last,
+        float(lower_bound),
+        float(LOG2E),
+        float(scale),
+        float(L2NORM_EPS),
+        T_orig,
+        T_pad,
+        H=H,
+        HV=HV,
+        K=K,
+        BT=BT,
+        num_warps=num_warps,
+        num_stages=2,
+        pipeline="cpasync",
     )
 
     o_pad = torch.empty(B, T_pad, HV, V, device=q.device, dtype=v.dtype)
@@ -383,14 +478,28 @@ def chunk_kda_prefill_tle(
 
     grid2 = (NV, B * HV)
     _kda_fwd_state_output_tle_kernel[grid2](
-        ws, Aqk, Akk, g_last,
-        v_p, beta_p, h0_arg, h_final, o_pad,
-        float(scale), T_pad,
-        HV=HV, K=K, V=V, BT=BT, BV=BV,
+        ws,
+        Aqk,
+        Akk,
+        g_last,
+        v_p,
+        beta_p,
+        h0_arg,
+        h_final,
+        o_pad,
+        float(scale),
+        T_pad,
+        HV=HV,
+        K=K,
+        V=V,
+        BT=BT,
+        BV=BV,
         ALIGNED_V=(V % BV == 0),
         USE_INITIAL_STATE=(initial_state is not None),
         STORE_FINAL_STATE=output_final_state,
-        num_warps=num_warps, num_stages=2, pipeline="cpasync",
+        num_warps=num_warps,
+        num_stages=2,
+        pipeline="cpasync",
     )
 
     o = o_pad[:, :T_orig]
@@ -398,16 +507,16 @@ def chunk_kda_prefill_tle(
         return o, h_final
     return o
 
+
 # Token-by-token FP32 reference
 
 
-def reference_chunk_kda(q, k, v, g, beta, A_log, dt_bias, lower_bound, scale=None,
-                       initial_state=None):
+def reference_chunk_kda(q, k, v, g, beta, A_log, dt_bias, lower_bound, scale=None, initial_state=None):
     B, T, H, K = q.shape
     HV = v.shape[2]
     V = v.shape[-1]
     if scale is None:
-        scale = K ** -0.5
+        scale = K**-0.5
     device = q.device
 
     qf = q.float() / (q.float().norm(dim=-1, keepdim=True) + L2NORM_EPS)
@@ -422,6 +531,7 @@ def reference_chunk_kda(q, k, v, g, beta, A_log, dt_bias, lower_bound, scale=Non
     NT = triton.cdiv(T, BT)
     T_pad = NT * BT
     if T_pad != T:
+
         def pad(x):
             if x.ndim == 4:
                 y = torch.zeros(x.shape[0], T_pad, *x.shape[2:], device=device, dtype=x.dtype)
@@ -429,6 +539,7 @@ def reference_chunk_kda(q, k, v, g, beta, A_log, dt_bias, lower_bound, scale=Non
                 y = torch.zeros(x.shape[0], T_pad, x.shape[2], device=device, dtype=x.dtype)
             y[:, :T] = x
             return y
+
         qf, kf = pad(qf), pad(kf)
         v_padded = pad(v.float())
         b_g = pad(b_g)
@@ -478,13 +589,10 @@ def reference_chunk_kda(q, k, v, g, beta, A_log, dt_bias, lower_bound, scale=Non
             h_hv = h[:, hv]
             v_new = u_i - torch.matmul(w_i, h_hv)
             o[:, t0:t1, hv] = scale * torch.matmul(qg_i, h_hv) + torch.matmul(Aqk_i, v_new)
-            h[:, hv] = h_hv * torch.exp2(gc_last)[:, :, None] + torch.matmul(
-                kg_last_i.transpose(-1, -2), v_new
-            )
+            h[:, hv] = h_hv * torch.exp2(gc_last)[:, :, None] + torch.matmul(kg_last_i.transpose(-1, -2), v_new)
 
     o = o[:, :T]
     return o, h
-
 
 
 # Vectorized FP32 reference for larger shapes
@@ -501,13 +609,13 @@ def reference_chunk_kda_fast(x, scale, BT=16, clamp=None):
     V = v.shape[-1]
     assert T % BT == 0, f"参考实现要求 T%{BT}==0，当前 T={T}"
 
-    qf = F.normalize(q.float(), dim=-1).permute(0, 2, 1, 3)   # [B,H,T,K]
+    qf = F.normalize(q.float(), dim=-1).permute(0, 2, 1, 3)  # [B,H,T,K]
     kf = F.normalize(k.float(), dim=-1).permute(0, 2, 1, 3)
-    vf = v.float().permute(0, 2, 1, 3)                        # [B,H,T,V]
+    vf = v.float().permute(0, 2, 1, 3)  # [B,H,T,V]
     A = torch.exp(A_log.float())
     xx = g.float().permute(0, 2, 1, 3) + dt_bias.float()[None, :, None, :]  # [B,H,T,K]
     bg = (LOWER_BOUND * LOG2E) * torch.sigmoid(A[None, :, None, None] * xx)
-    bb = torch.sigmoid(beta.float()).permute(0, 2, 1)          # [B,H,T]
+    bb = torch.sigmoid(beta.float()).permute(0, 2, 1)  # [B,H,T]
 
     o = torch.zeros(B, H, T, V, device=q.device)
     h = torch.zeros(B, H, K, V, device=q.device)
@@ -515,7 +623,7 @@ def reference_chunk_kda_fast(x, scale, BT=16, clamp=None):
         s = slice(i * BT, (i + 1) * BT)
         gc = bg[:, :, s].cumsum(-2)
         if clamp is not None:
-            gc = gc.clamp_min(clamp)                          # [B,H,BT,K]
+            gc = gc.clamp_min(clamp)  # [B,H,BT,K]
         gq, gk2 = torch.exp2(gc), torch.exp2(-gc)
         qg = qf[:, :, s] * gq
         kg_ = kf[:, :, s] * gk2
@@ -529,7 +637,7 @@ def reference_chunk_kda_fast(x, scale, BT=16, clamp=None):
         w = Ai @ (kf[:, :, s] * bb[:, :, s, None] * gq)
         u = Ai @ (vf[:, :, s] * bb[:, :, s, None])
 
-        gl = gc[:, :, -1:]                                     # [B,H,1,K]
+        gl = gc[:, :, -1:]  # [B,H,1,K]
         kgl = kf[:, :, s] * torch.exp2(gl - gc)
 
         v_new = u - w @ h
@@ -547,16 +655,15 @@ def reference_chunk_kda_fast(x, scale, BT=16, clamp=None):
 def _load_mcoplib():
     """Load the mcoplib intra, inter_solve_fused and fwd_h stages."""
     try:
-        for p in (os.environ.get("MCOPLIB_ROOT", "/home/flagos-ly/mcoplib"),):
+        for p in (os.environ.get("MCOPLIB_ROOT", "/home/flagos-ly/mcoplib"), ):
             if os.path.isdir(p) and p not in sys.path:
                 sys.path.insert(0, p)
         with contextlib.redirect_stdout(io.StringIO()):
-            from mcoplib.triton_sglang_chunk_intra_token_parallel import (
-                chunk_kda_fwd_intra_token_parallel as mc_intra)
-            from mcoplib.triton_chunk_kda_fwd_kernel_inter_solve_fused import (
-                chunk_kda_fwd_kernel_inter_solve_fused as mc_inter)
-            from mcoplib.triton_sglang_chunk_delta_h import (
-                chunk_gated_delta_rule_fwd_h as mc_fwd_h)
+            from mcoplib.triton_sglang_chunk_intra_token_parallel import (chunk_kda_fwd_intra_token_parallel as
+                                                                          mc_intra)
+            from mcoplib.triton_chunk_kda_fwd_kernel_inter_solve_fused import (chunk_kda_fwd_kernel_inter_solve_fused as
+                                                                               mc_inter)
+            from mcoplib.triton_sglang_chunk_delta_h import (chunk_gated_delta_rule_fwd_h as mc_fwd_h)
         return dict(intra=mc_intra, inter=mc_inter, fwd_h=mc_fwd_h)
     except Exception:
         traceback.print_exc()
@@ -605,8 +712,7 @@ def _patch_fg_source(src):
     """Replace FP16 accumulation with FP32 accumulation followed by FP16 rounding.
     Preserve each site's indentation and return the patched source and match count.
     """
-    patched, n = _FP16_DOT_RE.subn(
-        lambda m: _FP16_DOT_NEW.format(i=m.group("i")), src)
+    patched, n = _FP16_DOT_RE.subn(lambda m: _FP16_DOT_NEW.format(i=m.group("i")), src)
     return patched, n
 
 
@@ -654,16 +760,21 @@ def _load_fg_full():
         return None
 
 
-
 # End-to-end benchmark pipelines
 
 
 def tle_pipeline(x, scale):
     """Run the TLE wrapper and both kernels."""
     return chunk_kda_prefill_tle(
-        x["q"], x["k"], x["v"], x["g"], x["beta"],
-        scale=scale, lower_bound=LOWER_BOUND,
-        A_log=x["A_log"], dt_bias=x["dt_bias"],
+        x["q"],
+        x["k"],
+        x["v"],
+        x["g"],
+        x["beta"],
+        scale=scale,
+        lower_bound=LOWER_BOUND,
+        A_log=x["A_log"],
+        dt_bias=x["dt_bias"],
         output_final_state=False,
     )
 
@@ -684,13 +795,12 @@ def mcoplib_pipeline(mc, fg_o, x, scale):
     bg = (LOWER_BOUND * LOG2E) * torch.sigmoid(A[None, None, :, None] * xx)
     NT = T // BT
     gc = bg.view(B, NT, BT, H, K).cumsum(2).clamp_min(GC_CLAMP)
-    gc = gc.view(B, T, H, K).contiguous()                      # FP32, log2 scale
+    gc = gc.view(B, T, H, K).contiguous()  # FP32, log2 scale
     beta_s = torch.sigmoid(beta.float()).contiguous()
 
     Aqk = torch.zeros(B, T, H, BT, device=q.device, dtype=q.dtype)
     Akkd = torch.empty(B, T, H, BC, device=q.device, dtype=torch.float32)
-    mc["intra"](qn, kn, gc, beta_s, Aqk, Akkd, scale,
-                None, chunk_size=BT, sub_chunk_size=BC)
+    mc["intra"](qn, kn, gc, beta_s, Aqk, Akkd, scale, None, chunk_size=BT, sub_chunk_size=BC)
 
     # Compute the off-diagonal blocks and inverse, then recompute w, u and kg.
     w = torch.empty_like(kn)
@@ -698,26 +808,48 @@ def mcoplib_pipeline(mc, fg_o, x, scale):
     kg = torch.empty_like(kn)
     Akk = torch.empty(B, T, H, BT, device=q.device, dtype=q.dtype)
     mc["inter"][(NT, B * H)](
-        q=qn, k=kn, g=gc, beta=beta_s,
-        Aqk=Aqk, Akkd=Akkd, Akk=Akk, scale=scale,
-        v_in=v, w_out=w, u_out=u, kg_out=kg,
-        cu_seqlens=None, chunk_indices=None,
-        T=T, H=H, K=K, BT=BT, BC=BC, V=V,
-        USE_SAFE_GATE=False, FUSE_DIAGONAL=True, FUSE_RECOMPUTE=True,
+        q=qn,
+        k=kn,
+        g=gc,
+        beta=beta_s,
+        Aqk=Aqk,
+        Akkd=Akkd,
+        Akk=Akk,
+        scale=scale,
+        v_in=v,
+        w_out=w,
+        u_out=u,
+        kg_out=kg,
+        cu_seqlens=None,
+        chunk_indices=None,
+        T=T,
+        H=H,
+        K=K,
+        BT=BT,
+        BC=BC,
+        V=V,
+        USE_SAFE_GATE=False,
+        FUSE_DIAGONAL=True,
+        FUSE_RECOMPUTE=True,
     )
 
     # Update h0 in place across chunks.
     h0 = torch.zeros(B, H, K, V, device=q.device, dtype=torch.float32)
     idx = torch.arange(B, device=q.device, dtype=torch.int32)
     h, v_new = mc["fwd_h"](
-        k=kg, w=w, u=u, gk=gc,
-        initial_state=h0, initial_state_indices=idx,
-        cu_seqlens=None, chunk_indices=None, use_exp2=True,
+        k=kg,
+        w=w,
+        u=u,
+        gk=gc,
+        initial_state=h0,
+        initial_state_indices=idx,
+        cu_seqlens=None,
+        chunk_indices=None,
+        use_exp2=True,
     )
 
     # The FlagGems output kernel expects the state_v_first layout [B, NT, H, V, K].
-    o = fg_o(q=qn, v=v_new, g=gc, A=Aqk, h=h, scale=scale,
-             chunk_size=BT, cu_seqlens=None, state_v_first=True)
+    o = fg_o(q=qn, v=v_new, g=gc, A=Aqk, h=h, scale=scale, chunk_size=BT, cu_seqlens=None, state_v_first=True)
     return o
 
 
@@ -725,10 +857,18 @@ def fg_pipeline(fg_full, x, scale):
     """Run the FlagGems pipeline with BT=16 and fused gate activation and accumulation."""
     with torch.no_grad():
         return fg_full(
-            x["q"], x["k"], x["v"], x["g"], x["beta"],
-            scale=scale, lower_bound=LOWER_BOUND,
-            A_log=x["A_log"], dt_bias=x["dt_bias"],
-            chunk_size=16, safe_gate=True, output_final_state=False,
+            x["q"],
+            x["k"],
+            x["v"],
+            x["g"],
+            x["beta"],
+            scale=scale,
+            lower_bound=LOWER_BOUND,
+            A_log=x["A_log"],
+            dt_bias=x["dt_bias"],
+            chunk_size=16,
+            safe_gate=True,
+            output_final_state=False,
         )[0]
 
 
@@ -772,10 +912,9 @@ def test_reference_equivalence():
     ok = True
     for (B, T, H) in [(1, 16, 2), (1, 48, 2), (2, 64, 2)]:
         q, k, v, g, beta, A_log, dt_bias = _make_inputs(B, T, H, 128, 128, seed=11)
-        o_slow, h_slow = reference_chunk_kda(q, k, v, g, beta, A_log, dt_bias,
-                                             LOWER_BOUND)
+        o_slow, h_slow = reference_chunk_kda(q, k, v, g, beta, A_log, dt_bias, LOWER_BOUND)
         x = dict(q=q, k=k, v=v, g=g, beta=beta, A_log=A_log, dt_bias=dt_bias)
-        o_fast, h_fast = reference_chunk_kda_fast(x, 128 ** -0.5, BT=16)
+        o_fast, h_fast = reference_chunk_kda_fast(x, 128**-0.5, BT=16)
         d_o = (o_slow.float() - o_fast).abs().max().item()
         d_h = (h_slow - h_fast).abs().max().item()
         mag = o_slow.abs().max().item()
@@ -801,7 +940,13 @@ def test_gate_decay():
     A_log = torch.zeros(1, device="cuda")
     dt_bias = torch.zeros(1, 128, device="cuda")
     out, final = chunk_kda_prefill_tle(
-        q, q, v, g, beta, A_log=A_log, dt_bias=dt_bias,
+        q,
+        q,
+        v,
+        g,
+        beta,
+        A_log=A_log,
+        dt_bias=dt_bias,
         output_final_state=True,
     )
     decay = torch.exp(torch.tensor(-5.0)).item()
@@ -809,7 +954,7 @@ def test_gate_decay():
     expected = []
     for _ in range(32):
         state = 0.5 * decay * state + 0.5
-        expected.append(state * 128 ** -0.5)
+        expected.append(state * 128**-0.5)
     expected = torch.tensor(expected, device=q.device).view(1, 32, 1, 1)
     expected_final = torch.zeros_like(final)
     expected_final[..., 0, :] = state
@@ -824,14 +969,13 @@ def test_correctness():
     print("| shape | max_abs_o | max_abs_h | h_max(ref) | allclose |")
     print("| --- | --- | --- | --- | --- |")
     ok = True
-    for (B, T, H, K, V) in [
-        (1, 16, 2, 128, 128),   # One chunk
-        (1, 32, 2, 128, 128),   # Two chunks exercise the recurrence.
-        (1, 48, 2, 128, 128),   # NT=3
-        (2, 64, 2, 128, 128),   # Multiple batches and chunks
-        (2, 63, 2, 128, 128),   # Partial final chunk
-        (1, 17, 1, 128, 128),   # One head and a one-token tail
-    ]:
+    for (B, T, H, K, V) in [(1, 16, 2, 128, 128),  # One chunk
+                            (1, 32, 2, 128, 128),  # Two chunks exercise the recurrence.
+                            (1, 48, 2, 128, 128),  # NT=3
+                            (2, 64, 2, 128, 128),  # Multiple batches and chunks
+                            (2, 63, 2, 128, 128),  # Partial final chunk
+                            (1, 17, 1, 128, 128),  # One head and a one-token tail
+                            ]:
         # A nonzero initial state exercises decay on the very first chunk.
         use_h0 = T in (16, 32)
         if use_h0:
@@ -841,12 +985,18 @@ def test_correctness():
             h0 = None
         q, k, v, g, beta, A_log, dt_bias = _make_inputs(B, T, H, K, V)
         o_tle, h_tle = chunk_kda_prefill_tle(
-            q, k, v, g, beta, lower_bound=LOWER_BOUND,
-            A_log=A_log, dt_bias=dt_bias, output_final_state=True,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            lower_bound=LOWER_BOUND,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            output_final_state=True,
             initial_state=h0,
         )
-        o_ref, h_ref = reference_chunk_kda(q, k, v, g, beta, A_log, dt_bias,
-                                           LOWER_BOUND, initial_state=h0)
+        o_ref, h_ref = reference_chunk_kda(q, k, v, g, beta, A_log, dt_bias, LOWER_BOUND, initial_state=h0)
         diff_o = (o_tle.float() - o_ref).abs().max().item()
         diff_h = (h_tle - h_ref).abs().max().item()
         h_mag = h_ref.abs().max().item()
@@ -869,7 +1019,7 @@ def test_ab_accuracy(mc, fg_o, fg_full):
     print("| --- | --- | --- | --- | --- | --- | --- |")
     for (B, T, H) in [(1, 64, 2), (2, 128, 2), (1, 256, 4), (1, 512, 4)]:
         K = V = 128
-        scale = K ** -0.5
+        scale = K**-0.5
         x = _make_ab_inputs(B, T, H, K, V, seed=7)
         o_ref, _ = reference_chunk_kda_fast(x, scale, BT=16)
         o_ref64, _ = reference_chunk_kda_fast(x, scale, BT=64, clamp=GC_CLAMP)
@@ -927,7 +1077,7 @@ def bench(only_t=None):
     shapes = _pick_shapes(only_t)
     for (B, T, H) in shapes:
         K, V = 128, 128
-        scale = K ** -0.5
+        scale = K**-0.5
         q, k, v, g, beta, A_log, dt_bias = _make_inputs(B, T, H, K, V, seed=7)
         x = dict(q=q, k=k, v=v, g=g, beta=beta, A_log=A_log, dt_bias=dt_bias)
         fn = lambda: tle_pipeline(_clone_inputs(x), scale)  # noqa: E731
@@ -943,9 +1093,7 @@ def _bench_interleaved(fns, rounds=3, warmup=10, rep=50):
     acc = [[] for _ in fns]
     for _ in range(rounds):
         for i, fn in enumerate(fns):
-            acc[i].append(
-                triton.testing.do_bench(fn, warmup=warmup, rep=rep,
-                                        return_mode="median"))
+            acc[i].append(triton.testing.do_bench(fn, warmup=warmup, rep=rep, return_mode="median"))
     return [sorted(a)[len(a) // 2] for a in acc]
 
 
@@ -959,19 +1107,23 @@ def bench_ab(mc, fg_o, fg_full, only_t=None, rounds=3):
     print("-" * 64)
     for (B, T, H) in shapes:
         K, V = 128, 128
-        scale = K ** -0.5
+        scale = K**-0.5
         x = _make_ab_inputs(B, T, H, K, V, seed=7)
 
         fns = [lambda: tle_pipeline(_clone_inputs(x), scale)]
         labels = ["tle"]
         if fg_full is not None:
+
             def fn_fg(x=x, scale=scale, fg_full=fg_full):
                 return fg_pipeline(fg_full, _clone_inputs(x), scale)
+
             fns.append(fn_fg)
             labels.append("fg")
         if mc is not None and fg_o is not None:
+
             def fn_mc(x=x, scale=scale, mc=mc, fg_o=fg_o):
                 return mcoplib_pipeline(mc, fg_o, _clone_inputs(x), scale)
+
             fns.append(fn_mc)
             labels.append("mc")
 
@@ -1003,18 +1155,13 @@ def bench_ab(mc, fg_o, fg_full, only_t=None, rounds=3):
 # =============================================================================
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description="chunk_kda_prefill: 精度 + TLE 延迟 + 三方 A/B")
-    parser.add_argument("--accuracy", action="store_true",
-                        help="只跑精度（参考互锁 + 形状扫描）")
+    parser = argparse.ArgumentParser(description="chunk_kda_prefill: 精度 + TLE 延迟 + 三方 A/B")
+    parser.add_argument("--accuracy", action="store_true", help="只跑精度（参考互锁 + 形状扫描）")
     parser.add_argument("--perf", action="store_true", help="只跑 TLE 延迟")
-    parser.add_argument("--ab", action="store_true",
-                        help="只跑三方 speedup（flaggems、mcoplib vs TLE）")
-    parser.add_argument("--shapes", default=None,
-                        help="逗号分隔的 T 值，用于 --perf / --ab"
-                             "（可选 512,2048,8192）")
-    parser.add_argument("--rounds", type=int, default=3,
-                        help="--ab 交替测量轮数（默认 3）")
+    parser.add_argument("--ab", action="store_true", help="只跑三方 speedup（flaggems、mcoplib vs TLE）")
+    parser.add_argument("--shapes", default=None, help="逗号分隔的 T 值，用于 --perf / --ab"
+                        "（可选 512,2048,8192）")
+    parser.add_argument("--rounds", type=int, default=3, help="--ab 交替测量轮数（默认 3）")
     args = parser.parse_args()
     only_t = [int(s) for s in args.shapes.split(",")] if args.shapes else None
 

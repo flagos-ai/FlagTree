@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 """Fused, unquantized FP16/BF16 MoE for MetaX C550. The first expert GEMM
 computes gate and up together and applies SiLU. The second projects back to
 the output dimension. A final reduction applies the router weights.
@@ -32,13 +31,24 @@ import triton.language as tl
 
 @triton.jit
 def _tle_pair_fused_moe_kernel(
-    a_ptr, b_ptr, c_ptr,
+    a_ptr,
+    b_ptr,
+    c_ptr,
     topk_weights_ptr,
-    sorted_token_ids_ptr, expert_ids_ptr, num_tokens_post_padded_ptr,
-    N, K, EM, num_valid_tokens,
-    stride_am, stride_ak,
-    stride_be, stride_bk, stride_bn,
-    stride_cm, stride_cn,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_padded_ptr,
+    N,
+    K,
+    EM,
+    num_valid_tokens,
+    stride_am,
+    stride_ak,
+    stride_be,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
@@ -78,9 +88,7 @@ def _tle_pair_fused_moe_kernel(
         c_zero_mask = token_mask[:, None]
         if not N_DIVISIBLE_BY_BLOCK_N:
             c_zero_mask = c_zero_mask & (offs_zero[None, :] < N_out)
-        tl.store(c_zero_ptrs,
-                 tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=compute_type),
-                 mask=c_zero_mask)
+        tl.store(c_zero_ptrs, tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=compute_type), mask=c_zero_mask)
         return
 
     offs_k = tl.arange(0, BLOCK_SIZE_K)
@@ -91,11 +99,7 @@ def _tle_pair_fused_moe_kernel(
         N_out + pid_n * BLOCK_SIZE_N + offs_pair - BLOCK_SIZE_N,
     )
     a_ptrs = a_ptr + (offs_token[:, None] // top_k * stride_am) + offs_k[None, :] * stride_ak
-    b_pair_ptrs = (
-        b_ptr + off_experts * stride_be
-        + offs_k[:, None] * stride_bk
-        + offs_pair_bn[None, :] * stride_bn
-    )
+    b_pair_ptrs = (b_ptr + off_experts * stride_be + offs_k[:, None] * stride_bk + offs_pair_bn[None, :] * stride_bn)
     pair_acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N * 2), dtype=tl.float32)
     for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
         if K_DIVISIBLE_BY_BLOCK_K:
@@ -106,8 +110,7 @@ def _tle_pair_fused_moe_kernel(
                 b_pair = tl.load(b_pair_ptrs, mask=offs_pair_bn[None, :] < N, other=0.0)
         else:
             k_remaining = K - k * BLOCK_SIZE_K
-            a = tl.load(a_ptrs, mask=token_mask[:, None] & (offs_k[None, :] < k_remaining),
-                        other=0.0)
+            a = tl.load(a_ptrs, mask=token_mask[:, None] & (offs_k[None, :] < k_remaining), other=0.0)
             b_pair = tl.load(
                 b_pair_ptrs,
                 mask=(offs_k[:, None] < k_remaining) & (offs_pair_bn[None, :] < N),
@@ -118,14 +121,10 @@ def _tle_pair_fused_moe_kernel(
         b_pair_ptrs += BLOCK_SIZE_K * stride_bk
 
     # FlagTree Triton requires permutation dimensions as positional args.
-    gate_up = tl.trans(
-        tl.reshape(pair_acc, (BLOCK_SIZE_M, 2, BLOCK_SIZE_N)), 0, 2, 1
-    )
+    gate_up = tl.trans(tl.reshape(pair_acc, (BLOCK_SIZE_M, 2, BLOCK_SIZE_N)), 0, 2, 1)
     gate_acc, up_acc = tl.split(gate_up)
     gate_sig = tl.sigmoid(gate_acc)
-    accumulator = (
-        gate_acc.to(compute_type) * gate_sig.to(compute_type) * up_acc.to(compute_type)
-    )
+    accumulator = (gate_acc.to(compute_type) * gate_sig.to(compute_type) * up_acc.to(compute_type))
 
     if MUL_ROUTED_WEIGHT:
         moe_weight = tl.load(topk_weights_ptr + offs_token, mask=token_mask, other=0)
@@ -142,13 +141,24 @@ def _tle_pair_fused_moe_kernel(
 
 @triton.jit
 def _tle_fused_moe_kernel(
-    a_ptr, b_ptr, c_ptr,
+    a_ptr,
+    b_ptr,
+    c_ptr,
     topk_weights_ptr,
-    sorted_token_ids_ptr, expert_ids_ptr, num_tokens_post_padded_ptr,
-    N, K, EM, num_valid_tokens,
-    stride_am, stride_ak,
-    stride_be, stride_bk, stride_bn,
-    stride_cm, stride_cn,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_padded_ptr,
+    N,
+    K,
+    EM,
+    num_valid_tokens,
+    stride_am,
+    stride_ak,
+    stride_be,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
@@ -185,19 +195,13 @@ def _tle_fused_moe_kernel(
         c_zero_mask = token_mask[:, None]
         if not N_DIVISIBLE_BY_BLOCK_N:
             c_zero_mask = c_zero_mask & (offs_zero[None, :] < N)
-        tl.store(c_zero_ptrs,
-                 tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=compute_type),
-                 mask=c_zero_mask)
+        tl.store(c_zero_ptrs, tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=compute_type), mask=c_zero_mask)
         return
 
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     offs_bn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)
     a_ptrs = a_ptr + (offs_token[:, None] // top_k * stride_am) + offs_k[None, :] * stride_ak
-    b_ptrs = (
-        b_ptr + off_experts * stride_be
-        + offs_k[:, None] * stride_bk
-        + offs_bn[None, :] * stride_bn
-    )
+    b_ptrs = (b_ptr + off_experts * stride_be + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
     for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
         if K_DIVISIBLE_BY_BLOCK_K:
@@ -208,11 +212,8 @@ def _tle_fused_moe_kernel(
                 b = tl.load(b_ptrs, mask=offs_bn[None, :] < N, other=0.0)
         else:
             k_remaining = K - k * BLOCK_SIZE_K
-            a = tl.load(a_ptrs, mask=token_mask[:, None] & (offs_k[None, :] < k_remaining),
-                        other=0.0)
-            b = tl.load(b_ptrs,
-                        mask=(offs_k[:, None] < k_remaining) & (offs_bn[None, :] < N),
-                        other=0.0)
+            a = tl.load(a_ptrs, mask=token_mask[:, None] & (offs_k[None, :] < k_remaining), other=0.0)
+            b = tl.load(b_ptrs, mask=(offs_k[:, None] < k_remaining) & (offs_bn[None, :] < N), other=0.0)
         accumulator += tl.dot(a, b)
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
@@ -233,6 +234,7 @@ def _tle_fused_moe_kernel(
 # =============================================================================
 # Host side
 # =============================================================================
+
 
 def _qwen_tp2_config(M: int, gemm_stage: str) -> dict[str, Any]:
     """Choose C550 tile sizes by token count for the Qwen TP2 shapes.
@@ -283,14 +285,20 @@ def _qwen_tp2_config(M: int, gemm_stage: str) -> dict[str, Any]:
 
 # ---- 4-stage moe_align_block_size (port of the non-TLE orchestration) ----
 
+
 @triton.jit
 def _align_stage1(
-    topk_ids_ptr, tokens_cnts_ptr,
-    num_experts: tl.constexpr, numel,
+    topk_ids_ptr,
+    tokens_cnts_ptr,
+    num_experts: tl.constexpr,
+    numel,
     tokens_per_thread: tl.constexpr,
-    sorted_token_ids_ptr, expert_ids_ptr,
-    numel_sorted: tl.constexpr, numel_expert: tl.constexpr,
-    block_size_sorted: tl.constexpr, block_size_expert: tl.constexpr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    numel_sorted: tl.constexpr,
+    numel_expert: tl.constexpr,
+    block_size_sorted: tl.constexpr,
+    block_size_expert: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs_s = pid * block_size_sorted + tl.arange(0, block_size_sorted)
@@ -324,8 +332,11 @@ def _align_stage2(tokens_cnts_ptr, num_experts: tl.constexpr):
 
 @triton.jit
 def _align_stage3(
-    total_ptr, tokens_cnts_ptr, cumsum_ptr,
-    num_experts: tl.constexpr, num_experts_pow2: tl.constexpr,
+    total_ptr,
+    tokens_cnts_ptr,
+    cumsum_ptr,
+    num_experts: tl.constexpr,
+    num_experts_pow2: tl.constexpr,
     block_size: tl.constexpr,
 ):
     off_cnt = num_experts * num_experts
@@ -339,10 +350,15 @@ def _align_stage3(
 
 @triton.jit(do_not_specialize=["numel"])
 def _align_stage4(
-    topk_ids_ptr, sorted_token_ids_ptr, expert_ids_ptr,
-    tokens_cnts_ptr, cumsum_ptr,
-    num_experts: tl.constexpr, block_size: tl.constexpr,
-    numel, tokens_per_thread: tl.constexpr,
+    topk_ids_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    tokens_cnts_ptr,
+    cumsum_ptr,
+    num_experts: tl.constexpr,
+    block_size: tl.constexpr,
+    numel,
+    tokens_per_thread: tl.constexpr,
 ):
     pid = tl.program_id(0)
     start_idx = tl.load(cumsum_ptr + pid)
@@ -370,63 +386,80 @@ def moe_align_block_size(topk_ids, num_experts, block_size):
     max_padded = numel + num_experts * (block_size - 1)
     if numel < num_experts:
         max_padded = min(numel * block_size, max_padded)
-    sorted_ids = torch.empty((max_padded,), dtype=torch.int32, device=topk_ids.device)
+    sorted_ids = torch.empty((max_padded, ), dtype=torch.int32, device=topk_ids.device)
     numel_expert = triton.cdiv(max_padded, block_size)
-    expert_ids = torch.empty((numel_expert,), dtype=torch.int32, device=topk_ids.device)
-    num_tokens_post_pad = torch.empty((1,), dtype=torch.int32, device=topk_ids.device)
+    expert_ids = torch.empty((numel_expert, ), dtype=torch.int32, device=topk_ids.device)
+    num_tokens_post_pad = torch.empty((1, ), dtype=torch.int32, device=topk_ids.device)
 
-    cumsum = torch.zeros((num_experts + 1,), dtype=torch.int32, device=topk_ids.device)
-    tokens_cnts = torch.zeros(
-        (num_experts + 1, num_experts), dtype=torch.int32, device=topk_ids.device
-    )
+    cumsum = torch.zeros((num_experts + 1, ), dtype=torch.int32, device=topk_ids.device)
+    tokens_cnts = torch.zeros((num_experts + 1, num_experts), dtype=torch.int32, device=topk_ids.device)
     tokens_per_thread = triton.next_power_of_2(max(1, _ceil_div(numel, num_experts)))
     block_sorted = triton.next_power_of_2(max(1, _ceil_div(max_padded, num_experts)))
     block_expert = triton.next_power_of_2(max(1, _ceil_div(numel_expert, num_experts)))
     E_pow2 = triton.next_power_of_2(num_experts)
-    grid = (num_experts,)
+    grid = (num_experts, )
 
     _align_stage1[grid](
-        topk_ids, tokens_cnts, num_experts, numel, tokens_per_thread,
-        sorted_ids, expert_ids, max_padded, numel_expert,
-        block_sorted, block_expert,
+        topk_ids,
+        tokens_cnts,
+        num_experts,
+        numel,
+        tokens_per_thread,
+        sorted_ids,
+        expert_ids,
+        max_padded,
+        numel_expert,
+        block_sorted,
+        block_expert,
     )
     if num_experts == E_pow2:
         _align_stage2_vec[grid](tokens_cnts, num_experts)
     else:
         _align_stage2[grid](tokens_cnts, num_experts)
-    _align_stage3[(1,)](num_tokens_post_pad, tokens_cnts, cumsum,
-                        num_experts, E_pow2, block_size)
+    _align_stage3[(1, )](num_tokens_post_pad, tokens_cnts, cumsum, num_experts, E_pow2, block_size)
     _align_stage4[grid](
-        topk_ids, sorted_ids, expert_ids, tokens_cnts, cumsum,
-        num_experts, block_size, numel, tokens_per_thread,
+        topk_ids,
+        sorted_ids,
+        expert_ids,
+        tokens_cnts,
+        cumsum,
+        num_experts,
+        block_size,
+        numel,
+        tokens_per_thread,
     )
     return sorted_ids, expert_ids, num_tokens_post_pad
 
 
 # ---- moe_sum: fused top-k reduce (router weight applied in-kernel) ----
 
+
 @triton.jit
 def _moe_sum_kernel(
-    input_ptr, output_ptr, router_weights_ptr,
-    rw_stride_token, rw_stride_topk,
-    num_tokens, hidden_size: tl.constexpr,
-    TOPK: tl.constexpr, APPLY_ROUTER_WEIGHT: tl.constexpr,
+    input_ptr,
+    output_ptr,
+    router_weights_ptr,
+    rw_stride_token,
+    rw_stride_topk,
+    num_tokens,
+    hidden_size: tl.constexpr,
+    TOPK: tl.constexpr,
+    APPLY_ROUTER_WEIGHT: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     token_idx = tl.program_id(0)
     hidden_offsets = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     hidden_mask = hidden_offsets < hidden_size
     input_base = input_ptr + token_idx * TOPK * hidden_size + hidden_offsets
-    acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_SIZE, ), dtype=tl.float32)
     for expert_idx in tl.static_range(0, TOPK):
         values = tl.load(input_base + expert_idx * hidden_size, mask=hidden_mask, other=0.0)
         if APPLY_ROUTER_WEIGHT:
-            rw = tl.load(router_weights_ptr + token_idx * rw_stride_token
-                         + expert_idx * rw_stride_topk)
+            rw = tl.load(router_weights_ptr + token_idx * rw_stride_token + expert_idx * rw_stride_topk)
             values = values.to(tl.float32) * rw.to(tl.float32)
         acc += values.to(tl.float32)
-    tl.store(output_ptr + token_idx * hidden_size + hidden_offsets,
-             acc.to(output_ptr.dtype.element_ty), mask=hidden_mask)
+    tl.store(output_ptr + token_idx * hidden_size + hidden_offsets, acc.to(output_ptr.dtype.element_ty),
+             mask=hidden_mask)
 
 
 def moe_sum(input, output, router_weights=None):
@@ -441,19 +474,27 @@ def moe_sum(input, output, router_weights=None):
     grid = (num_tokens, triton.cdiv(hidden_size, block))
     rw = input if router_weights is None else router_weights
     _moe_sum_kernel[grid](
-        input, output, rw,
+        input,
+        output,
+        rw,
         router_weights.stride(0) if router_weights is not None else 0,
         router_weights.stride(1) if router_weights is not None else 0,
-        num_tokens, hidden_size,
-        TOPK=topk, APPLY_ROUTER_WEIGHT=router_weights is not None,
-        BLOCK_SIZE=block, num_warps=8,
+        num_tokens,
+        hidden_size,
+        TOPK=topk,
+        APPLY_ROUTER_WEIGHT=router_weights is not None,
+        BLOCK_SIZE=block,
+        num_warps=8,
     )
 
 
 def invoke_tle_pair_moe_kernel(
-    A: torch.Tensor, B: torch.Tensor, C: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
     topk_weights: torch.Tensor,
-    sorted_token_ids, expert_ids: torch.Tensor,
+    sorted_token_ids,
+    expert_ids: torch.Tensor,
     num_tokens_post_padded: torch.Tensor,
     mul_routed_weight: bool,
     top_k: int,
@@ -468,17 +509,26 @@ def invoke_tle_pair_moe_kernel(
     N = B.size(1)
     K = B.size(2)
     actual_N = N // 2
-    grid = lambda META: (
-        triton.cdiv(EM, META["BLOCK_SIZE_M"]) * triton.cdiv(actual_N, META["BLOCK_SIZE_N"]),
-    )
+    grid = lambda META: (triton.cdiv(EM, META["BLOCK_SIZE_M"]) * triton.cdiv(actual_N, META["BLOCK_SIZE_N"]), )
     _tle_pair_fused_moe_kernel[grid](
-        A, B, C,
+        A,
+        B,
+        C,
         topk_weights,
-        sorted_token_ids, expert_ids, num_tokens_post_padded,
-        N, K, EM, num_tokens,
-        A.stride(0), A.stride(1),
-        B.stride(0), B.stride(2), B.stride(1),
-        C.stride(1), C.stride(2),
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        N,
+        K,
+        EM,
+        num_tokens,
+        A.stride(0),
+        A.stride(1),
+        B.stride(0),
+        B.stride(2),
+        B.stride(1),
+        C.stride(1),
+        C.stride(2),
         MUL_ROUTED_WEIGHT=mul_routed_weight,
         top_k=top_k,
         compute_type=compute_type,
@@ -489,9 +539,12 @@ def invoke_tle_pair_moe_kernel(
 
 
 def invoke_tle_moe_kernel(
-    A: torch.Tensor, B: torch.Tensor, C: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
     topk_weights: torch.Tensor,
-    sorted_token_ids, expert_ids: torch.Tensor,
+    sorted_token_ids,
+    expert_ids: torch.Tensor,
     num_tokens_post_padded: torch.Tensor,
     mul_routed_weight: bool,
     top_k: int,
@@ -505,17 +558,26 @@ def invoke_tle_moe_kernel(
         EM = min(sorted_token_ids.size(0), A.size(0) * top_k * config["BLOCK_SIZE_M"])
     N = B.size(1)
     K = B.size(2)
-    grid = lambda META: (
-        triton.cdiv(EM, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
-    )
+    grid = lambda META: (triton.cdiv(EM, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]), )
     _tle_fused_moe_kernel[grid](
-        A, B, C,
+        A,
+        B,
+        C,
         topk_weights,
-        sorted_token_ids, expert_ids, num_tokens_post_padded,
-        N, K, EM, num_tokens,
-        A.stride(0), A.stride(1),
-        B.stride(0), B.stride(2), B.stride(1),
-        C.stride(1), C.stride(2),
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        N,
+        K,
+        EM,
+        num_tokens,
+        A.stride(0),
+        A.stride(1),
+        B.stride(0),
+        B.stride(2),
+        B.stride(1),
+        C.stride(1),
+        C.stride(2),
         MUL_ROUTED_WEIGHT=mul_routed_weight,
         top_k=top_k,
         compute_type=compute_type,
@@ -551,33 +613,32 @@ def fused_experts_impl(
 
     out = hidden_states if inplace else torch.empty_like(hidden_states)
     # PAIR GEMM1 output is the silu-activated intermediate, width N//2.
-    cache1 = torch.empty(
-        num_tokens * top_k_num * (N // 2), device=hidden_states.device, dtype=hidden_states.dtype
-    ).view(num_tokens, top_k_num, N // 2)
+    cache1 = torch.empty(num_tokens * top_k_num * (N // 2), device=hidden_states.device,
+                         dtype=hidden_states.dtype).view(num_tokens, top_k_num, N // 2)
     cache3 = torch.empty(  # GEMM2 output, pre-reduce
-        num_tokens * top_k_num * K, device=hidden_states.device, dtype=hidden_states.dtype
-    ).view(num_tokens, top_k_num, K)
+        num_tokens * top_k_num * K, device=hidden_states.device,
+        dtype=hidden_states.dtype).view(num_tokens, top_k_num, K)
 
     cfg1 = _qwen_tp2_config(num_tokens, "gemm1")
     cfg2 = _qwen_tp2_config(num_tokens, "gemm2")
     # Both stages read the SAME token sort, so a differing BLOCK_SIZE_M
     # silently misreads sorted_token_ids (flaggems raises on this too).
     if cfg1["BLOCK_SIZE_M"] != cfg2["BLOCK_SIZE_M"]:
-        raise ValueError(
-            f"gemm1 BLOCK_SIZE_M {cfg1['BLOCK_SIZE_M']} must match the "
-            f"base config's {cfg2['BLOCK_SIZE_M']}: both read the same token sort"
-        )
+        raise ValueError(f"gemm1 BLOCK_SIZE_M {cfg1['BLOCK_SIZE_M']} must match the "
+                         f"base config's {cfg2['BLOCK_SIZE_M']}: both read the same token sort")
     block_m = cfg1["BLOCK_SIZE_M"]
-    sorted_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-        topk_ids, E, block_m
-    )
+    sorted_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(topk_ids, E, block_m)
 
     # GEMM1: PAIR fused path. A = raw hidden_states (one row per (token,slot)
     # via offs_token // top_k), silu applied in-register, no routed weight.
     invoke_tle_pair_moe_kernel(
-        hidden_states, w1, cache1,
+        hidden_states,
+        w1,
+        cache1,
         None,  # no routed weight on input
-        sorted_ids, expert_ids, num_tokens_post_padded,
+        sorted_ids,
+        expert_ids,
+        num_tokens_post_padded,
         mul_routed_weight=False,
         top_k=top_k_num,
         config=cfg1,
@@ -587,9 +648,13 @@ def fused_experts_impl(
     # GEMM2: plain path. A = silu-activated cache1 (one row per (token,slot),
     # so top_k=1 for the A-row mapping), no routed weight in-kernel.
     invoke_tle_moe_kernel(
-        cache1.view(num_tokens * top_k_num, N // 2), w2, cache3,
+        cache1.view(num_tokens * top_k_num, N // 2),
+        w2,
+        cache3,
         None,
-        sorted_ids, expert_ids, num_tokens_post_padded,
+        sorted_ids,
+        expert_ids,
+        num_tokens_post_padded,
         mul_routed_weight=False,
         top_k=1,
         config=cfg2,
@@ -603,6 +668,7 @@ def fused_experts_impl(
 # =============================================================================
 # Correctness: fp32 torch reference
 # =============================================================================
+
 
 def reference_fused_experts(hidden_states, w1, w2, topk_weights, topk_ids):
     """fp32 torch chain, token-loop: GEMM1 -> silu -> GEMM2 -> weighted top-k
@@ -619,10 +685,10 @@ def reference_fused_experts(hidden_states, w1, w2, topk_weights, topk_ids):
     for t in range(M):
         for s in range(topk):
             e = topk_ids[t, s].item()
-            gu = hs[t] @ w1[e].float().t()          # [N]
-            g, u = gu[: N // 2], gu[N // 2:]
-            act = g * torch.sigmoid(g) * u          # [N/2]
-            h = act @ w2[e].float().t()             # [K]
+            gu = hs[t] @ w1[e].float().t()  # [N]
+            g, u = gu[:N // 2], gu[N // 2:]
+            act = g * torch.sigmoid(g) * u  # [N/2]
+            h = act @ w2[e].float().t()  # [K]
             out[t] += h * topk_weights[t, s].float()
     return out.to(hidden_states.dtype)
 
@@ -647,9 +713,9 @@ def reference_fused_experts_fast(hidden_states, w1, w2, topk_weights, topk_ids):
     w2f = w2.float()
     out = torch.zeros(M, K, device=hidden_states.device, dtype=torch.float32)
 
-    flat_ids = topk_ids.reshape(-1).long()          # [M*topk]
+    flat_ids = topk_ids.reshape(-1).long()  # [M*topk]
     token_of = torch.arange(M, device=hidden_states.device).repeat_interleave(topk)
-    weight_of = topk_weights.reshape(-1).float()    # [M*topk]
+    weight_of = topk_weights.reshape(-1).float()  # [M*topk]
 
     # One pass per expert; every (token, slot) pair assigned to it is handled
     # as a batch, so peak memory is (pairs_of_one_expert, N).
@@ -657,12 +723,12 @@ def reference_fused_experts_fast(hidden_states, w1, w2, topk_weights, topk_ids):
         sel = (flat_ids == e).nonzero(as_tuple=True)[0]
         if sel.numel() == 0:
             continue
-        toks = token_of[sel]                        # [n_e]
-        a = hs.index_select(0, toks)                # [n_e, K]
-        gu = a @ w1f[e].t()                         # [n_e, N]
-        g, u = gu[:, : N // 2], gu[:, N // 2:]
-        act = g * torch.sigmoid(g) * u              # [n_e, N/2]
-        h = act @ w2f[e].t()                        # [n_e, K]
+        toks = token_of[sel]  # [n_e]
+        a = hs.index_select(0, toks)  # [n_e, K]
+        gu = a @ w1f[e].t()  # [n_e, N]
+        g, u = gu[:, :N // 2], gu[:, N // 2:]
+        act = g * torch.sigmoid(g) * u  # [n_e, N/2]
+        h = act @ w2f[e].t()  # [n_e, K]
         h = h * weight_of[sel][:, None]
         out.index_add_(0, toks, h)
     return out.to(hidden_states.dtype)
@@ -673,8 +739,7 @@ def test_reference_equivalence():
     torch.manual_seed(1)
     device = "cuda"
     dtype = torch.bfloat16
-    for M, E, N, K, topk in [(1, 16, 64, 128, 2), (7, 16, 64, 128, 4),
-                             (33, 32, 128, 256, 3)]:
+    for M, E, N, K, topk in [(1, 16, 64, 128, 2), (7, 16, 64, 128, 4), (33, 32, 128, 256, 3)]:
         hs = torch.randn(M, K, device=device, dtype=dtype)
         w1 = torch.randn(E, N, K, device=device, dtype=dtype) * 0.01
         w2 = torch.randn(E, K, N // 2, device=device, dtype=dtype) * 0.01
@@ -696,26 +761,20 @@ def test_correctness():
     shapes = [
         # (M, E, N, K, topk) - Qwen TP2 MoE shapes (flaggems PAIR domain)
         # each tier boundary and its +1, so both sides of every step run
-        (1, 256, 256, 2048, 8),      # M<=8 tier
-        (8, 256, 256, 2048, 8),      # M<=8 / M<=384 edge
-        (9, 256, 256, 2048, 8),      # just past M<=8
-        (64, 256, 256, 2048, 8),
-        (384, 256, 256, 2048, 8),    # M<=384 edge
-        (385, 256, 256, 2048, 8),    # just past M<=384
-        (896, 256, 256, 2048, 8),    # M<=896 edge
-        (897, 256, 256, 2048, 8),    # just past M<=896
-        (1152, 256, 256, 2048, 8),   # M<=1152 edge
-        (1153, 256, 256, 2048, 8),
-        (1664, 256, 256, 2048, 8),   # M<=1664 edge
-        (1665, 256, 256, 2048, 8),
-        (2048, 256, 256, 2048, 8),   # M<=2048 edge
-        (2049, 256, 256, 2048, 8),
-        (3072, 256, 256, 2048, 8),   # M<=3072 edge
-        (3073, 256, 256, 2048, 8),
-        (4096, 256, 256, 2048, 8),   # M<=4096 edge, gemm2 BN=256 tier
-        (4097, 256, 256, 2048, 8),
-        (8192, 256, 256, 2048, 8),   # M<=8192 edge
-        (8193, 256, 256, 2048, 8),   # else tier
+        (1, 256, 256, 2048, 8),  # M<=8 tier
+        (8, 256, 256, 2048, 8),  # M<=8 / M<=384 edge
+        (9, 256, 256, 2048, 8),  # just past M<=8
+        (64, 256, 256, 2048, 8), (384, 256, 256, 2048, 8),  # M<=384 edge
+        (385, 256, 256, 2048, 8),  # just past M<=384
+        (896, 256, 256, 2048, 8),  # M<=896 edge
+        (897, 256, 256, 2048, 8),  # just past M<=896
+        (1152, 256, 256, 2048, 8),  # M<=1152 edge
+        (1153, 256, 256, 2048, 8), (1664, 256, 256, 2048, 8),  # M<=1664 edge
+        (1665, 256, 256, 2048, 8), (2048, 256, 256, 2048, 8),  # M<=2048 edge
+        (2049, 256, 256, 2048, 8), (3072, 256, 256, 2048, 8),  # M<=3072 edge
+        (3073, 256, 256, 2048, 8), (4096, 256, 256, 2048, 8),  # M<=4096 edge, gemm2 BN=256 tier
+        (4097, 256, 256, 2048, 8), (8192, 256, 256, 2048, 8),  # M<=8192 edge
+        (8193, 256, 256, 2048, 8),  # else tier
     ]
     worst = 0.0
     for M, E, N, K, topk in shapes:
@@ -724,12 +783,8 @@ def test_correctness():
         w2 = torch.randn(E, K, N // 2, device=device, dtype=dtype) * 0.01
         topk_weights = torch.rand(M, topk, device=device, dtype=dtype)
         topk_ids = torch.randint(0, E, (M, topk), device=device, dtype=torch.int32)
-        out = fused_experts_impl(
-            hidden_states, w1, w2, topk_weights, topk_ids, inplace=False
-        )
-        ref = reference_fused_experts_fast(
-            hidden_states, w1, w2, topk_weights, topk_ids
-        )
+        out = fused_experts_impl(hidden_states, w1, w2, topk_weights, topk_ids, inplace=False)
+        ref = reference_fused_experts_fast(hidden_states, w1, w2, topk_weights, topk_ids)
         diff = (out.float() - ref.float()).abs()
         max_abs = diff.max().item()
         worst = max(worst, max_abs)
@@ -759,9 +814,8 @@ def bench(only_m=None):
         topk_ids = torch.randint(0, E, (M, topk), device="cuda", dtype=torch.int32)
 
         def run():
-            fused_experts_impl(
-                hidden_states, w1, w2, topk_weights, topk_ids, inplace=False
-            )
+            fused_experts_impl(hidden_states, w1, w2, topk_weights, topk_ids, inplace=False)
+
         ms = testing.do_bench(run, warmup=10, rep=50, return_mode="median")
         print(f"M={M:5d} fused_moe bf16: {ms:.4f} ms")
 
@@ -896,15 +950,22 @@ class _McoplibMoE:
             cache2.copy_(torch.nn.functional.silu(g).mul(u))
         return cache2
 
-    def _gemm(self, A, B, C, tw, ti, sorted_ids, expert_ids, ntpp,
-              mul_w, top_k, cfg, compute_type):
+    def _gemm(self, A, B, C, tw, ti, sorted_ids, expert_ids, ntpp, mul_w, top_k, cfg, compute_type):
         self._invoke(
-            A, B, None, C,
-            None, None, None,                 # A_scale, B_scale, B_zp
+            A,
+            B,
+            None,
+            C,
+            None,
+            None,
+            None,  # A_scale, B_scale, B_zp
             tw,
             ti,
-            sorted_ids, expert_ids, ntpp,
-            mul_w, top_k,
+            sorted_ids,
+            expert_ids,
+            ntpp,
+            mul_w,
+            top_k,
             config=cfg,
             compute_type=compute_type,
             use_fp8_w8a8=False,
@@ -929,12 +990,10 @@ class _McoplibMoE:
         import triton.testing as testing
         best = None
         for (_, bn, bk, gm, nw, ns) in cands:
-            cfg = dict(BLOCK_SIZE_M=cands[0][0], BLOCK_SIZE_N=bn,
-                       BLOCK_SIZE_K=bk, GROUP_SIZE_M=gm,
-                       num_warps=nw, num_stages=ns)
+            cfg = dict(BLOCK_SIZE_M=cands[0][0], BLOCK_SIZE_N=bn, BLOCK_SIZE_K=bk, GROUP_SIZE_M=gm, num_warps=nw,
+                       num_stages=ns)
             try:
-                ms = testing.do_bench(lambda: run_fn(cfg), warmup=10, rep=30,
-                                      return_mode="median")
+                ms = testing.do_bench(lambda: run_fn(cfg), warmup=10, rep=30, return_mode="median")
             except Exception:
                 continue
             if best is None or ms < best[0]:
@@ -961,36 +1020,30 @@ class _McoplibMoE:
             cache2 = torch.empty(rows * act_w, device=hs.device, dtype=hs.dtype).view(rows, act_w)
             cache3 = torch.empty(rows * K, device=hs.device, dtype=hs.dtype).view(M, topk, K)
 
-            t_align = testing.do_bench(
-                lambda: moe_align_block_size(ti, E, bm), warmup=10, rep=30,
-                return_mode="median")
+            t_align = testing.do_bench(lambda: moe_align_block_size(ti, E, bm), warmup=10, rep=30, return_mode="median")
 
             b1 = self._sweep(
-                lambda cfg: self._gemm(hs, w1, cache1, None, ti, sorted_ids,
-                                       expert_ids, ntpp, False, topk, cfg, compute_type),
-                c1)
+                lambda cfg: self._gemm(hs, w1, cache1, None, ti, sorted_ids, expert_ids, ntpp, False, topk, cfg,
+                                       compute_type), c1)
             if b1 is None:
                 continue
             self._silu_mul(cache1, cache2, rows, act_w)
 
             tw2 = tw.reshape(rows, 1)
             b2 = self._sweep(
-                lambda cfg: self._gemm(cache2, w2, cache3, tw2, ti, sorted_ids,
-                                       expert_ids, ntpp, True, 1, cfg, compute_type),
-                c2)
+                lambda cfg: self._gemm(cache2, w2, cache3, tw2, ti, sorted_ids, expert_ids, ntpp, True, 1, cfg,
+                                       compute_type), c2)
             if b2 is None:
                 continue
             total = t_align + b1[0] + b2[0]
             if best is None or total < best[0]:
-                best = (total, dict(bm=bm, cfg1=b1[1], cfg2=b2[1],
-                                    align_ms=t_align, g1_ms=b1[0], g2_ms=b2[0]))
+                best = (total, dict(bm=bm, cfg1=b1[1], cfg2=b2[1], align_ms=t_align, g1_ms=b1[0], g2_ms=b2[0]))
         return best[1] if best else None
 
     def config_for(self, hs, w1, w2, tw, ti):
         key = (hs.size(0), tuple(w1.shape), tuple(w2.shape), ti.size(1))
         if key not in self._cfg_cache:
-            self._cfg_cache[key] = self.autotune(
-                hs, w1, w2, tw, ti, tl.bfloat16)
+            self._cfg_cache[key] = self.autotune(hs, w1, w2, tw, ti, tl.bfloat16)
         return self._cfg_cache[key]
 
     def __call__(self, hs, w1, w2, tw, ti, cfg):
@@ -1006,11 +1059,10 @@ class _McoplibMoE:
         cache3 = torch.empty(rows * K, device=hs.device, dtype=hs.dtype).view(M, topk, K)
         out = torch.empty_like(hs)
 
-        self._gemm(hs, w1, cache1, None, ti, sorted_ids, expert_ids, ntpp,
-                   False, topk, cfg["cfg1"], tl.bfloat16)
+        self._gemm(hs, w1, cache1, None, ti, sorted_ids, expert_ids, ntpp, False, topk, cfg["cfg1"], tl.bfloat16)
         self._silu_mul(cache1, cache2, rows, act_w)
-        self._gemm(cache2, w2, cache3, tw.reshape(rows, 1), ti, sorted_ids,
-                   expert_ids, ntpp, True, 1, cfg["cfg2"], tl.bfloat16)
+        self._gemm(cache2, w2, cache3, tw.reshape(rows, 1), ti, sorted_ids, expert_ids, ntpp, True, 1, cfg["cfg2"],
+                   tl.bfloat16)
         self._sum_reduce(cache3, out, self._reduce_kernel)
         return out
 
@@ -1021,8 +1073,7 @@ def _bench_interleaved(fns, rounds=3, warmup=10, rep=50):
     acc = [[] for _ in fns]
     for _ in range(rounds):
         for i, fn in enumerate(fns):
-            acc[i].append(
-                testing.do_bench(fn, warmup=warmup, rep=rep, return_mode="median"))
+            acc[i].append(testing.do_bench(fn, warmup=warmup, rep=rep, return_mode="median"))
     return [sorted(a)[len(a) // 2] for a in acc]
 
 
@@ -1032,9 +1083,8 @@ def _bench_native(hs, w1, w2, tw, ti, fn_tle, expected, rounds):
     from vllm_metax import envs as mx_envs
     from vllm_metax.model_executor.layers.fused_moe import fused_moe as moe
 
-    if not mx_envs.MACA_VLLM_ENABLE_MCTLASS_FUSED_MOE or not getattr(
-        mx_envs, "MACA_VLLM_ENABLE_MCTLASS_PYTHON_API", True
-    ):
+    if not mx_envs.MACA_VLLM_ENABLE_MCTLASS_FUSED_MOE or not getattr(mx_envs, "MACA_VLLM_ENABLE_MCTLASS_PYTHON_API",
+                                                                     True):
         raise RuntimeError("The native benchmark requires the vLLM-MetaX mctlassEx BF16 path")
 
     config = nullcontext()
@@ -1048,13 +1098,11 @@ def _bench_native(hs, w1, w2, tw, ti, fn_tle, expected, rounds):
         m, k = ti.shape
         experts = w1.size(0)
         gemm = FusedMoeGEMM()
-        stages = moe.initialize_staged_config(
-            moe.try_get_optimal_moe_config(w1.size(), w2.size(), k, None, m))
+        stages = moe.initialize_staged_config(moe.try_get_optimal_moe_config(w1.size(), w2.size(), k, None, m))
 
         def block_m(a, b, topk, weighted):
             out = hs.new_empty((m, k, b.size(1)))
-            return gemm.get_kernel_m(
-                a, b, out, experts, a.size(0), b.size(1), a.size(1), topk, mul_weight=weighted)
+            return gemm.get_kernel_m(a, b, out, experts, a.size(0), b.size(1), a.size(1), topk, mul_weight=weighted)
 
         stages[0]["BLOCK_SIZE_M"] = block_m(hs, w1, k, False)
         stages[1]["BLOCK_SIZE_M"] = block_m(hs.new_empty((m * k, w2.size(2))), w2, 1, True)
@@ -1124,8 +1172,10 @@ def bench_ab(only_m=None, rounds=3, native=False):
         fns = [fn_t]
         out_g = out_m = None
         if gems is not None:
+
             def fn_g():
                 return gems.fused_experts_impl(hs, w1, w2, tw, ti, inplace=False)
+
             out_g = fn_g()
             fns.append(fn_g)
 
@@ -1134,12 +1184,13 @@ def bench_ab(only_m=None, rounds=3, native=False):
             mc_cfg = mc_impl.config_for(hs, w1, w2, tw, ti)
             if mc_cfg is None:
                 # no candidate compiled: fall back to a plain 64x64x64 tile
-                plain = dict(BLOCK_SIZE_M=64, BLOCK_SIZE_N=64, BLOCK_SIZE_K=64,
-                             GROUP_SIZE_M=8, num_warps=8, num_stages=3)
+                plain = dict(BLOCK_SIZE_M=64, BLOCK_SIZE_N=64, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, num_warps=8,
+                             num_stages=3)
                 mc_cfg = dict(bm=64, cfg1=plain, cfg2=plain)
 
             def fn_m(cfg=mc_cfg):
                 return mc_impl(hs, w1, w2, tw, ti, cfg)
+
             out_m = fn_m()
             fns.append(fn_m)
 
@@ -1149,19 +1200,20 @@ def bench_ab(only_m=None, rounds=3, native=False):
         s_g = s_m = float("nan")
         ms_g = ms_m = float("nan")
         if gems is not None:
-            ms_g = ms[i]; s_g = ms_g / t_tle; i += 1
+            ms_g = ms[i]
+            s_g = ms_g / t_tle
+            i += 1
         if mc_impl is not None:
-            ms_m = ms[i]; s_m = ms_m / t_tle
+            ms_m = ms[i]
+            s_m = ms_m / t_tle
 
         match = "-"
         if out_g is not None or out_m is not None:
             marks = []
             if out_g is not None:
-                marks.append("g" if torch.allclose(
-                    out_t.float(), out_g.float(), atol=0.05, rtol=0.05) else "x")
+                marks.append("g" if torch.allclose(out_t.float(), out_g.float(), atol=0.05, rtol=0.05) else "x")
             if out_m is not None:
-                marks.append("m" if torch.allclose(
-                    out_t.float(), out_m.float(), atol=0.05, rtol=0.05) else "x")
+                marks.append("m" if torch.allclose(out_t.float(), out_m.float(), atol=0.05, rtol=0.05) else "x")
             match = "".join(marks)
 
         cfgstr = ""
@@ -1187,30 +1239,23 @@ if __name__ == "__main__":
 
     ap = argparse.ArgumentParser(
         description="17 fused_moe: accuracy and performance tests",
-        epilog=(
-            "examples:\n"
-            "  python3 17-fused_moe.py --accuracy       # accuracy only\n"
-            "  python3 17-fused_moe.py --perf           # TLE latency only\n"
-            "  python3 17-fused_moe.py --ab             # three-way speedup only\n"
-            "  python3 17-fused_moe.py --native         # TLE vs vLLM-MetaX mctlassEx\n"
-            "  python3 17-fused_moe.py                  # accuracy, perf and --ab\n"
-        ),
+        epilog=("examples:\n"
+                "  python3 17-fused_moe.py --accuracy       # accuracy only\n"
+                "  python3 17-fused_moe.py --perf           # TLE latency only\n"
+                "  python3 17-fused_moe.py --ab             # three-way speedup only\n"
+                "  python3 17-fused_moe.py --native         # TLE vs vLLM-MetaX mctlassEx\n"
+                "  python3 17-fused_moe.py                  # accuracy, perf and --ab\n"),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    ap.add_argument("--accuracy", action="store_true",
-                    help="accuracy only: reference cross-check + all tier "
-                         "boundaries vs fp32")
-    ap.add_argument("--perf", action="store_true",
-                    help="TLE latency only (no baselines)")
-    ap.add_argument("--ab", action="store_true",
-                    help="three-way speedup only (flaggems and mcoplib vs TLE)")
+    ap.add_argument("--accuracy", action="store_true", help="accuracy only: reference cross-check + all tier "
+                    "boundaries vs fp32")
+    ap.add_argument("--perf", action="store_true", help="TLE latency only (no baselines)")
+    ap.add_argument("--ab", action="store_true", help="three-way speedup only (flaggems and mcoplib vs TLE)")
     ap.add_argument("--native", action="store_true",
                     help="compare TLE with the full vLLM-MetaX BF16 MoE using mctlassEx")
-    ap.add_argument("--shapes", default="",
-                    help="comma separated M values for --perf / --ab / --native, "
-                         "e.g. 64,512")
-    ap.add_argument("--rounds", type=int, default=3,
-                    help="interleaved A/B rounds (default 3)")
+    ap.add_argument("--shapes", default="", help="comma separated M values for --perf / --ab / --native, "
+                    "e.g. 64,512")
+    ap.add_argument("--rounds", type=int, default=3, help="interleaved A/B rounds (default 3)")
     a = ap.parse_args()
 
     only = {int(x) for x in a.shapes.split(",") if x.strip()} or None

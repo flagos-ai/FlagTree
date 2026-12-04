@@ -25,8 +25,12 @@ from triton._common_ir import ENABLED
 @triton.layout_tune()
 @triton.jit
 def _rmsnorm_gate_kernel(
-    x_ptr, g_ptr, w_ptr, o_ptr,
-    M, eps,
+    x_ptr,
+    g_ptr,
+    w_ptr,
+    o_ptr,
+    M,
+    eps,
     D: tl.constexpr,
     BD: tl.constexpr,
     BM: tl.constexpr,
@@ -74,8 +78,12 @@ def _rmsnorm_gate_kernel(
 @triton.layout_tune()
 @triton.jit
 def _rmsnorm_gate_row_kernel(
-    x_ptr, g_ptr, w_ptr, o_ptr,
-    M, eps,
+    x_ptr,
+    g_ptr,
+    w_ptr,
+    o_ptr,
+    M,
+    eps,
     D: tl.constexpr,
     BD: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
@@ -103,8 +111,12 @@ def _rmsnorm_gate_row_kernel(
 @triton.layout_tune()
 @triton.jit
 def _rmsnorm_gate_loop_kernel(
-    x_ptr, g_ptr, w_ptr, o_ptr,
-    M, eps,
+    x_ptr,
+    g_ptr,
+    w_ptr,
+    o_ptr,
+    M,
+    eps,
     D: tl.constexpr,
     BD: tl.constexpr,
     BM: tl.constexpr,
@@ -120,29 +132,25 @@ def _rmsnorm_gate_loop_kernel(
     for off in range(0, D, BD):
         cols = off + d
         m = row_mask[:, None] & (cols[None, :] < D)
-        x = tl.load(x_ptr + rows[:, None] * D + cols[None, :],
-                    mask=m, other=0.0).to(tl.float32)
+        x = tl.load(x_ptr + rows[:, None] * D + cols[None, :], mask=m, other=0.0).to(tl.float32)
         ss += tl.sum(x * x, axis=1, keep_dims=True)
     rstd = 1.0 / tl.sqrt(ss / D + eps)
 
     for off in range(0, D, BD):
         cols = off + d
         m = row_mask[:, None] & (cols[None, :] < D)
-        x = tl.load(x_ptr + rows[:, None] * D + cols[None, :],
-                    mask=m, other=0.0).to(tl.float32)
+        x = tl.load(x_ptr + rows[:, None] * D + cols[None, :], mask=m, other=0.0).to(tl.float32)
         y = x * rstd
         if HAS_WEIGHT:
             w = tl.load(w_ptr + cols, mask=cols < D, other=0.0).to(tl.float32)
             y = y * w[None, :]
-        g = tl.load(g_ptr + rows[:, None] * D + cols[None, :],
-                    mask=m, other=0.0).to(tl.float32)
+        g = tl.load(g_ptr + rows[:, None] * D + cols[None, :], mask=m, other=0.0).to(tl.float32)
         if ACT_SWISH:
             gate = g * (1.0 / (1.0 + tl.exp(-g)))
         else:
             gate = 1.0 / (1.0 + tl.exp(-g))
         y = y * gate
-        tl.store(o_ptr + rows[:, None] * D + cols[None, :],
-                 y.to(o_ptr.dtype.element_ty), mask=m)
+        tl.store(o_ptr + rows[:, None] * D + cols[None, :], y.to(o_ptr.dtype.element_ty), mask=m)
 
 
 def _resolve_bm(M):
@@ -174,8 +182,7 @@ def _act_swish(activation):
     raise ValueError(f"activation 仅支持 'sigmoid'/'swish'/'silu'，got {activation!r}")
 
 
-def fused_rmsnorm_gated(x, gate, weight=None, eps=1e-6, activation="sigmoid",
-                        bm=None, num_warps=None):
+def fused_rmsnorm_gated(x, gate, weight=None, eps=1e-6, activation="sigmoid", bm=None, num_warps=None):
     """Apply gated RMSNorm to contiguous x and gate [M, D] and an optional contiguous weight.
     The result has the same shape and dtype as x. For D <= 4096, setting bm
     selects the multi-row path. num_warps only applies to that path. Wider rows
@@ -188,18 +195,15 @@ def fused_rmsnorm_gated(x, gate, weight=None, eps=1e-6, activation="sigmoid",
         raise ValueError(f"仅支持 fp16/bf16，got {x.dtype}")
 
     o = torch.empty_like(x)
-    has_w = weight is not None          # Judge before the placeholder, which is never None.
-    if has_w and weight.numel() != D:   # v1 skipped this and multiplied the output memory as weight.
+    has_w = weight is not None  # Judge before the placeholder, which is never None.
+    if has_w and weight.numel() != D:  # v1 skipped this and multiplied the output memory as weight.
         raise ValueError(f"weight 期望 [{D}]，got {tuple(weight.shape)}")
     # Every kernel indexes flat (row*D+d), so a non-contiguous tensor reads the wrong
     # data with no error (measured max_abs 4.8 for x/gate, 14.3 for weight).
-    if not (x.is_contiguous() and gate.is_contiguous()
-            and (not has_w or weight.is_contiguous())):
-        raise ValueError(
-            f"x/gate/weight 必须 contiguous（got x.stride={tuple(x.stride())}, "
-            f"gate.stride={tuple(gate.stride())}"
-            + (f", weight.stride={tuple(weight.stride())}" if has_w else "")
-            + "）；请先 .contiguous()")
+    if not (x.is_contiguous() and gate.is_contiguous() and (not has_w or weight.is_contiguous())):
+        raise ValueError(f"x/gate/weight 必须 contiguous（got x.stride={tuple(x.stride())}, "
+                         f"gate.stride={tuple(gate.stride())}" +
+                         (f", weight.stride={tuple(weight.stride())}" if has_w else "") + "）；请先 .contiguous()")
     # Inlined next_power_of_2(D) saves a Python call (~1us per invocation).
     BD = min(1 << max(D - 1, 0).bit_length(), 4096)
     if not has_w:
@@ -209,20 +213,34 @@ def fused_rmsnorm_gated(x, gate, weight=None, eps=1e-6, activation="sigmoid",
     if D > 4096:
         BM = bm if bm is not None else _resolve_bm(M)
         BD_LOOP = min(BD, 1024)
-        grid = (triton.cdiv(M, BM),)
+        grid = (triton.cdiv(M, BM), )
         _rmsnorm_gate_loop_kernel[grid](
-            x, gate, weight, o, M, float(eps),
-            D=D, BD=BD_LOOP, BM=BM,
+            x,
+            gate,
+            weight,
+            o,
+            M,
+            float(eps),
+            D=D,
+            BD=BD_LOOP,
+            BM=BM,
             HAS_WEIGHT=has_w,
             ACT_SWISH=act_swish,
-            num_warps=4, num_stages=1,
+            num_warps=4,
+            num_stages=1,
         )
     elif bm is None and (D >= 512 or M <= 1024):
         # Single-row path: wide D or small M. One warp suffices for BD <= 1024, wider
         # tiles take two.
-        _rmsnorm_gate_row_kernel[(M,)](
-            x, gate, weight, o, M, float(eps),
-            D=D, BD=BD,
+        _rmsnorm_gate_row_kernel[(M, )](
+            x,
+            gate,
+            weight,
+            o,
+            M,
+            float(eps),
+            D=D,
+            BD=BD,
             HAS_WEIGHT=has_w,
             ACT_SWISH=act_swish,
             num_warps=1 if BD <= 1024 else 2,
@@ -232,19 +250,26 @@ def fused_rmsnorm_gated(x, gate, weight=None, eps=1e-6, activation="sigmoid",
         nw = num_warps if num_warps is not None else (4 if BD >= 1024 else 2)
         # Within each warp, 16 lanes share each row.
         x_enc = tle.gpu.BlockEncoding([1, 1], [4, 16], [int(nw), 1], [1, 0])
-        grid = (triton.cdiv(M, BM),)
+        grid = (triton.cdiv(M, BM), )
         _rmsnorm_gate_kernel[grid](
-            x, gate, weight, o, M, float(eps),
-            D=D, BD=BD, BM=BM,
+            x,
+            gate,
+            weight,
+            o,
+            M,
+            float(eps),
+            D=D,
+            BD=BD,
+            BM=BM,
             HAS_WEIGHT=has_w,
-            ACT_SWISH=act_swish, X_ENC=x_enc,
+            ACT_SWISH=act_swish,
+            X_ENC=x_enc,
             num_warps=int(nw),
         )
     return o
 
 
 FusedRMSNormGated = fused_rmsnorm_gated
-
 
 # mcoplib baseline: the standalone (vLLM-derived) rms_norm is only exposed through
 # pybind -- rms_norm(result, input, weight, eps, residual, inv_rms, fuse_params), with
@@ -322,14 +347,22 @@ def _build_flaggems_vllm():
     @libentry()
     @triton.jit(do_not_specialize=["eps"])
     def add_rms_norm_kernel(
-        out_ptr, in_ptr1, in_ptr2, w_ptr,
-        y_stride_r, y_stride_c, x1_stride_r, x1_stride_c,
-        x2_stride_r, x2_stride_c, N, eps,
+        out_ptr,
+        in_ptr1,
+        in_ptr2,
+        w_ptr,
+        y_stride_r,
+        y_stride_c,
+        x1_stride_r,
+        x1_stride_c,
+        x2_stride_r,
+        x2_stride_c,
+        N,
+        eps,
         BLOCK_SIZE: tl.constexpr,
     ):
         if tl.constexpr(in_ptr1.dtype.element_ty == tl.float16) or tl.constexpr(
-            in_ptr1.dtype.element_ty == tl.bfloat16
-        ):
+                in_ptr1.dtype.element_ty == tl.bfloat16):
             cdtype = tl.float32
         else:
             cdtype = in_ptr1.dtype.element_ty
@@ -360,11 +393,16 @@ def _build_flaggems_vllm():
     )
     @triton.jit(do_not_specialize=["eps"])
     def add_rms_norm_loop_kernel(
-        out_ptr, in_ptr1, in_ptr2, w_ptr, N, eps, TILE_N: tl.constexpr,
+        out_ptr,
+        in_ptr1,
+        in_ptr2,
+        w_ptr,
+        N,
+        eps,
+        TILE_N: tl.constexpr,
     ):
         if tl.constexpr(in_ptr1.dtype.element_ty == tl.float16) or tl.constexpr(
-            in_ptr1.dtype.element_ty == tl.bfloat16
-        ):
+                in_ptr1.dtype.element_ty == tl.bfloat16):
             cdtype = tl.float32
         else:
             cdtype = in_ptr1.dtype.element_ty
@@ -372,7 +410,7 @@ def _build_flaggems_vllm():
         pid = tle.program_id(0)
 
         # Pass 1: compute sum(x^2) in chunks
-        acc = tl.zeros((TILE_N,), dtype=tl.float32)
+        acc = tl.zeros((TILE_N, ), dtype=tl.float32)
         num_steps = tl.cdiv(N, TILE_N)
 
         for step in range(0, num_steps - 1):
@@ -402,11 +440,15 @@ def _build_flaggems_vllm():
             mask = n_offsets < N
             x1 = tl.load(
                 in_ptr1 + pid * N + n_offsets,
-                mask=mask, other=0.0, eviction_policy="evict_first",
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
             ).to(cdtype)
             x2 = tl.load(
                 in_ptr2 + pid * N + n_offsets,
-                mask=mask, other=0.0, eviction_policy="evict_first",
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
             ).to(cdtype)
             x = x1 + x2
             w = tl.load(w_ptr + n_offsets, mask=mask, other=0.0)
@@ -433,9 +475,7 @@ def _build_flaggems_vllm():
         M = math.prod(x1.shape[:dim])
         N = math.prod(normalized_shape)
 
-        assert x1.shape == x2.shape, (
-            f"Input shapes must match: {tuple(x1.shape)} vs {tuple(x2.shape)}"
-        )
+        assert x1.shape == x2.shape, (f"Input shapes must match: {tuple(x1.shape)} vs {tuple(x2.shape)}")
 
         x1 = x1.contiguous()
         x2 = x2.contiguous()
@@ -445,11 +485,13 @@ def _build_flaggems_vllm():
         with torch_device_fn.device(x1.device):
             if N <= 4096:
                 BLOCK_SIZE = triton.next_power_of_2(N)
-                add_rms_norm_kernel[M,](
-                    y, x1, x2, weight, N, 1, N, 1, N, 1, N, eps, BLOCK_SIZE
-                )
+                add_rms_norm_kernel[
+                    M,
+                ](y, x1, x2, weight, N, 1, N, 1, N, 1, N, eps, BLOCK_SIZE)
             else:
-                add_rms_norm_loop_kernel[M,](y, x1, x2, weight, N, eps)
+                add_rms_norm_loop_kernel[
+                    M,
+                ](y, x1, x2, weight, N, eps)
 
         return y
 
@@ -463,9 +505,16 @@ def _build_flaggems_vllm():
     )
     @triton.jit
     def _gate_sigmoid_mul_kernel(
-        A, G, O, N,
-        WIDTH: tl.constexpr, SHAPE: tl.constexpr, A_STRIDES: tl.constexpr,
-        G_STRIDES: tl.constexpr, FLAT: tl.constexpr, LAYOUT_KEY: tl.constexpr,
+        A,
+        G,
+        O,
+        N,
+        WIDTH: tl.constexpr,
+        SHAPE: tl.constexpr,
+        A_STRIDES: tl.constexpr,
+        G_STRIDES: tl.constexpr,
+        FLAT: tl.constexpr,
+        LAYOUT_KEY: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
         index = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -475,8 +524,8 @@ def _build_flaggems_vllm():
             g_offset = index
         else:
             remaining = index
-            a_offset = tl.full((BLOCK_SIZE,), 0, tl.int64)
-            g_offset = tl.full((BLOCK_SIZE,), 0, tl.int64)
+            a_offset = tl.full((BLOCK_SIZE, ), 0, tl.int64)
+            g_offset = tl.full((BLOCK_SIZE, ), 0, tl.int64)
             for dim in tl.static_range(len(SHAPE) - 1, -1, -1):
                 coordinate = remaining % SHAPE[dim]
                 remaining = remaining // SHAPE[dim]
@@ -490,9 +539,7 @@ def _build_flaggems_vllm():
 
     def gate_sigmoid_mul(attn_out, gate):
         # The embedded gate kernel supports same-rank inputs only.
-        assert attn_out.ndim == gate.ndim, (
-            "嵌入版 gate_sigmoid_mul 仅支持同秩输入（广播 pad 未移植）"
-        )
+        assert attn_out.ndim == gate.ndim, ("嵌入版 gate_sigmoid_mul 仅支持同秩输入（广播 pad 未移植）")
         a_shape = tuple(attn_out.shape)
         g_shape = tuple(gate.shape)
         a_stride = attn_out.stride()
@@ -508,16 +555,13 @@ def _build_flaggems_vllm():
             g_strides.append(0 if g_size == 1 else g_step)
             n *= size
         output = torch.empty(
-            tuple(shape), device=attn_out.device,
+            tuple(shape),
+            device=attn_out.device,
             dtype=torch.result_type(attn_out, gate),
         )
         if n == 0:
             return output
-        flat = (
-            attn_out.shape == gate.shape
-            and attn_out.is_contiguous()
-            and gate.is_contiguous()
-        )
+        flat = (attn_out.shape == gate.shape and attn_out.is_contiguous() and gate.is_contiguous())
         width = shape[-1] if shape else 1
         layout_key = f"{shape}:{a_strides}:{g_strides}:{flat}"
         # Pass BLOCK_SIZE only when the tuner has no configuration to inject: libtuner
@@ -526,13 +570,17 @@ def _build_flaggems_vllm():
         tuned = runtime.get_tuned_config("gate_sigmoid_mul")
         block = 1024 if not tuned else None
         with torch_device_fn.device(attn_out.device):
-            _gate_sigmoid_mul_kernel[
-                lambda meta: (triton.cdiv(n, meta["BLOCK_SIZE"] if block is None
-                                           else block),)
-            ](
-                attn_out, gate, output, n, width,
-                tuple(shape), tuple(a_strides), tuple(g_strides),
-                flat, layout_key,
+            _gate_sigmoid_mul_kernel[lambda meta: (triton.cdiv(n, meta["BLOCK_SIZE"] if block is None else block), )](
+                attn_out,
+                gate,
+                output,
+                n,
+                width,
+                tuple(shape),
+                tuple(a_strides),
+                tuple(g_strides),
+                flat,
+                layout_key,
                 **({} if block is None else {"BLOCK_SIZE": block}),
             )
         return output
@@ -577,16 +625,13 @@ def reference(x, gate, weight=None, eps=1e-6, activation="sigmoid"):
     return (y * torch.sigmoid(gate.float())).to(x.dtype)
 
 
-ACC_CASES = [
-    (16, 128),          # Single-token decode with 16 value heads
-    (4096, 128),        # prefill 4k tokens
-    (8192, 128),        # prefill 8k tokens
-    (32768, 128),
-    (65536, 128),
-    (4096, 96),         # Non-power-of-two head dimension
-    (4096, 8192),       # Streaming reduction
-    (1000, 128),        # Partial row and column tiles
-]
+ACC_CASES = [(16, 128),  # Single-token decode with 16 value heads
+             (4096, 128),  # prefill 4k tokens
+             (8192, 128),  # prefill 8k tokens
+             (32768, 128), (65536, 128), (4096, 96),  # Non-power-of-two head dimension
+             (4096, 8192),  # Streaming reduction
+             (1000, 128),  # Partial row and column tiles
+             ]
 
 
 def run_accuracy(atol=1e-2, rtol=1e-2):
@@ -601,16 +646,14 @@ def run_accuracy(atol=1e-2, rtol=1e-2):
             g = g.to(dtype)
             for act in ("sigmoid", "swish"):
                 for use_w in (False, True):
-                    w = (torch.randn(D, device="cuda", dtype=dtype) * 0.1
-                         if use_w else None)
+                    w = (torch.randn(D, device="cuda", dtype=dtype) * 0.1 if use_w else None)
                     ref = reference(x, g, w, activation=act)
                     # None selects the default kernel; explicit block sizes exercise the multi-row kernel.
                     for bm in (None, 4, 8, 16):
                         try:
                             got = fused_rmsnorm_gated(x, g, w, activation=act, bm=bm)
                             diff = (got.float() - ref.float()).abs().max().item()
-                            ok = torch.allclose(got.float(), ref.float(),
-                                                atol=atol, rtol=rtol)
+                            ok = torch.allclose(got.float(), ref.float(), atol=atol, rtol=rtol)
                         except Exception:
                             traceback.print_exc()
                             diff, ok = float("nan"), False
@@ -651,16 +694,13 @@ def run_benchmark(warmup=25, rep=100):
         got = fused_rmsnorm_gated(x, g, w)
         assert torch.allclose(got.float(), ref.float(), atol=1e-2, rtol=1e-2), name
 
-        tle_us = triton.testing.do_bench(
-            lambda: fused_rmsnorm_gated(x, g, w), warmup=warmup, rep=rep) * 1e3
+        tle_us = triton.testing.do_bench(lambda: fused_rmsnorm_gated(x, g, w), warmup=warmup, rep=rep) * 1e3
         gems_us = float("nan")
         if gems is not None:
-            gems_us = triton.testing.do_bench(
-                lambda: _rmsnorm_gate_gems(x, g, w), warmup=warmup, rep=rep) * 1e3
+            gems_us = triton.testing.do_bench(lambda: _rmsnorm_gate_gems(x, g, w), warmup=warmup, rep=rep) * 1e3
         mcop_us = float("nan")
         if mcop is not None:
-            mcop_us = triton.testing.do_bench(
-                lambda: _rmsnorm_gate_mcop(x, g, w), warmup=warmup, rep=rep) * 1e3
+            mcop_us = triton.testing.do_bench(lambda: _rmsnorm_gate_mcop(x, g, w), warmup=warmup, rep=rep) * 1e3
         gems_s = f"{gems_us:.1f}" if gems_us == gems_us else "n/a"
         gems_r = f"{gems_us / tle_us:.2f}" if gems_us == gems_us else "-"
         mcop_s = f"{mcop_us:.1f}" if mcop_us == mcop_us else "n/a"

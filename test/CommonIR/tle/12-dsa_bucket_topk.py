@@ -18,7 +18,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 """Per-row bucket TopK for DeepSeek V4 prefill, adapted from FlagTree's
 python/tutorials/tle/deepseek_v32/01-topk_selector.py for the vLLM interface.
 Run this script for correctness checks or pass --bench to include the mcoplib baseline.
@@ -29,7 +28,6 @@ import types
 import torch
 import triton
 import triton.language as tl
-
 
 _LAUNCH_GEOMETRY = None
 
@@ -61,12 +59,9 @@ def _num_warps(block_size):
 
 def _supports_topk_tle(language) -> bool:
     gpu = getattr(language, "gpu", None)
-    return (
-        gpu is not None
-        and hasattr(gpu, "smem")
-        and all(callable(getattr(gpu, name, None)) for name in ("alloc", "local_ptr"))
-        and callable(getattr(language, "cumsum", None))
-    )
+    return (gpu is not None and hasattr(gpu, "smem")
+            and all(callable(getattr(gpu, name, None)) for name in ("alloc", "local_ptr"))
+            and callable(getattr(language, "cumsum", None)))
 
 
 try:
@@ -79,7 +74,6 @@ try:
 except ImportError:
     tle = None
     HAS_TLE = False
-
 
 if HAS_TLE:
 
@@ -167,7 +161,7 @@ def _distribute_to_bins(
 @triton.jit
 def _stable_output_positions(base, mask):
     # The row-owning CTA carries its counter through the scan in registers.
-    counts = tl.reshape(mask.to(tl.int32), (mask.numel,))
+    counts = tl.reshape(mask.to(tl.int32), (mask.numel, ))
     positions = base + tl.cumsum(counts, axis=0) - 1
     return tl.reshape(positions, mask.shape), base + tl.sum(counts, axis=0)
 
@@ -259,9 +253,7 @@ def _process_bins(
                     scope="cta",
                 )
             else:
-                final_pos, final_count = _stable_output_positions(
-                    final_count, take_eq_final
-                )
+                final_pos, final_count = _stable_output_positions(final_count, take_eq_final)
             tl.store(
                 s_final_logits_ptr + final_pos,
                 logits,
@@ -374,9 +366,7 @@ def _process_histogram_step(
     zeros = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
     zeros_vec_2d = tl.zeros([BLOCK_SIZE, VEC], dtype=tl.int32)
 
-    threshold_rounds: tl.constexpr = (
-        RADIX10_SIZE // BLOCK_SIZE if STEP == 3 else RADIX11_SIZE // BLOCK_SIZE
-    )
+    threshold_rounds: tl.constexpr = (RADIX10_SIZE // BLOCK_SIZE if STEP == 3 else RADIX11_SIZE // BLOCK_SIZE)
     for clear_round in tl.static_range(0, threshold_rounds):
         clear_bins = clear_round * BLOCK_SIZE + lane
         tl.store(s_histogram_ptr + clear_bins, 0)
@@ -446,9 +436,7 @@ def _process_histogram_step(
         if skip_elems > 0:
             offs = lane
             in_range = lane < skip_elems
-            x = tl.load(
-                logits_ptr + row_start + offs, mask=in_range, other=float("-inf")
-            )
+            x = tl.load(logits_ptr + row_start + offs, mask=in_range, other=float("-inf"))
             _distribute_to_bins(
                 x,
                 in_range,
@@ -622,9 +610,7 @@ def _process_histogram_step(
         if not HAS_TLE and skip_elems > 0:
             offs = lane
             in_range = lane < skip_elems
-            x = tl.load(
-                logits_ptr + row_start + offs, mask=in_range, other=float("-inf")
-            )
+            x = tl.load(logits_ptr + row_start + offs, mask=in_range, other=float("-inf"))
             found_count, final_count, equal_count = _process_bins(
                 x,
                 in_range,
@@ -716,9 +702,7 @@ def _process_histogram_step(
         if HAS_TLE and skip_elems > 0:
             offs = lane
             in_range = lane < skip_elems
-            x = tl.load(
-                logits_ptr + row_start + offs, mask=in_range, other=float("-inf")
-            )
+            x = tl.load(logits_ptr + row_start + offs, mask=in_range, other=float("-inf"))
             found_count, final_count, equal_count = _process_bins(
                 x,
                 in_range,
@@ -860,12 +844,7 @@ def _top_k_per_row_job(
     # 0-d tensor keeps it a runtime scalar; the +0 folds away for normal shapes.
     vocab_size = vocab_size + tl.zeros((), dtype=tl.int32)
 
-    assume_aligned = (
-        (row_start == 0)
-        & (row_end == vocab_size)
-        & (stride1 == 1)
-        & ((vocab_size % BLOCK_SIZE) == 0)
-    )
+    assume_aligned = ((row_start == 0) & (row_end == vocab_size) & (stride1 == 1) & ((vocab_size % BLOCK_SIZE) == 0))
     if assume_aligned:
         tl.assume(row_start == 0)
         tl.assume(row_end == vocab_size)
@@ -979,19 +958,13 @@ def _top_k_per_row_job(
                 for j in tl.range(0, final_cnt):
                     logit_j = tl.load(s_final_logits_ptr + j)
                     if HAS_TLE:
-                        better = (logit_i < logit_j) | (
-                            (logit_i == logit_j) & (pos < j)
-                        )
+                        better = (logit_i < logit_j) | ((logit_i == logit_j) & (pos < j))
                     elif CANONICAL_OUTPUT or MERGE_BLOCKS:
                         original_j = tl.load(s_histogram_ptr + j)
-                        better = (logit_i < logit_j) | (
-                            (logit_i == logit_j) & (original_i > original_j)
-                        )
+                        better = (logit_i < logit_j) | ((logit_i == logit_j) & (original_i > original_j))
                     else:
                         # Stable collection visits original indices in order.
-                        better = (logit_i < logit_j) | (
-                            (logit_i == logit_j) & (pos > j)
-                        )
+                        better = (logit_i < logit_j) | ((logit_i == logit_j) & (pos > j))
                     out_rank = out_rank + (valid & better).to(tl.int32)
                 dst_pos = base_idx + out_rank
                 take = valid & (dst_pos < TOPK)
@@ -1009,9 +982,7 @@ def _top_k_per_row_job(
         # Atomic collection can reorder an otherwise identical selected set.
         SORT_SIZE: tl.constexpr = triton.next_power_of_2(TOPK)
         positions = tl.arange(0, SORT_SIZE)
-        selected = tl.load(
-            out_indices_ptr + positions, mask=positions < TOPK, other=0x7FFFFFFF
-        )
+        selected = tl.load(out_indices_ptr + positions, mask=positions < TOPK, other=0x7FFFFFFF)
         ordered = tl.sort(selected, descending=False)
         tl.store(out_indices_ptr + positions, ordered, mask=positions < TOPK)
 
@@ -1026,9 +997,7 @@ def _top_k_per_row_job(
                 out_vals = tl.where(out_vals >= 0, out_vals + row_start, out_vals)
             tl.store(out_indices_ptr + pos, out_vals, mask=mask)
             if MULTIPLE_BLOCKS_PER_ROW:
-                split_logits = tl.load(
-                    s_out_logits_ptr + pos, mask=mask, other=float("-inf")
-                )
+                split_logits = tl.load(s_out_logits_ptr + pos, mask=mask, other=float("-inf"))
                 tl.store(out_logits_ptr + pos, split_logits, mask=mask)
 
 
@@ -1111,13 +1080,13 @@ def kernel_tle_bucket_sort_topk(
         scope=tle.gpu.smem,
         nv_mma_shared_layout=False,
     )
-    s_histogram_ptr = tle.gpu.local_ptr(s_histogram, (0,))
-    s_final_logits_ptr = tle.gpu.local_ptr(s_final_logits, (0,))
-    s_out_indices_ptr = tle.gpu.local_ptr(s_out_indices, (0,))
-    s_final_cnt_ptr = tle.gpu.local_ptr(s_final_cnt, (0,))
-    s_threshold_bin_idx_ptr = tle.gpu.local_ptr(s_threshold_bin_idx, (0,))
-    s_final_bin_size_ptr = tle.gpu.local_ptr(s_final_bin_size, (0,))
-    s_found_topk_values_ptr = tle.gpu.local_ptr(s_found_topk_values, (0,))
+    s_histogram_ptr = tle.gpu.local_ptr(s_histogram, (0, ))
+    s_final_logits_ptr = tle.gpu.local_ptr(s_final_logits, (0, ))
+    s_out_indices_ptr = tle.gpu.local_ptr(s_out_indices, (0, ))
+    s_final_cnt_ptr = tle.gpu.local_ptr(s_final_cnt, (0, ))
+    s_threshold_bin_idx_ptr = tle.gpu.local_ptr(s_threshold_bin_idx, (0, ))
+    s_final_bin_size_ptr = tle.gpu.local_ptr(s_final_bin_size, (0, ))
+    s_found_topk_values_ptr = tle.gpu.local_ptr(s_found_topk_values, (0, ))
 
     _top_k_per_row_job(
         logits_ptr,
@@ -1146,7 +1115,6 @@ def kernel_tle_bucket_sort_topk(
         MERGE_BLOCKS=False,
         ABS_INDICES=ABS_INDICES,
     )
-
 
 
 # MetaX TLE implementation (inlined from the FlagGems-vllm MetaX shim;
@@ -1255,19 +1223,17 @@ def tle_bucket_sort_topk(inputs, starts, ends, topk, *, out=None):
     num_rows, vocab_size = inputs.shape
     if out is None:
         out = torch.empty((num_rows, topk), dtype=torch.int32, device=inputs.device)
-    elif (out.shape != (num_rows, topk) or out.dtype != torch.int32
-          or out.device != inputs.device or not out.is_contiguous()):
+    elif (out.shape != (num_rows, topk) or out.dtype != torch.int32 or out.device != inputs.device
+          or not out.is_contiguous()):
         raise ValueError("out must be contiguous int32 [B, topk] on the input device")
 
     block = _tile_size(vocab_size)
     num_warps = _num_warps(block)
     topkp = triton.next_power_of_2(topk)
     use_rank_helper = _use_rank_helper_for_prefill(vocab_size)
-    num_insert_sort_blocks = (
-        0 if use_rank_helper else min(num_rows, SORTING_ALGORITHM_THRESHOLD)
-    )
+    num_insert_sort_blocks = (0 if use_rank_helper else min(num_rows, SORTING_ALGORITHM_THRESHOLD))
     if num_insert_sort_blocks > 0:
-        kernel_tle_bucket_sort_topk[(num_insert_sort_blocks,)](
+        kernel_tle_bucket_sort_topk[(num_insert_sort_blocks, )](
             inputs,
             out,
             starts,
@@ -1284,7 +1250,7 @@ def tle_bucket_sort_topk(inputs, starts, ends, topk, *, out=None):
             num_warps=num_warps,
         )
     if num_rows > num_insert_sort_blocks:
-        kernel_tle_bucket_sort_topk[(num_rows - num_insert_sort_blocks,)](
+        kernel_tle_bucket_sort_topk[(num_rows - num_insert_sort_blocks, )](
             inputs,
             out,
             starts,
@@ -1317,6 +1283,7 @@ def dsa_bucket_topk(inputs, starts, ends, topk, *, out=None):
 # Self-check / --bench (main path: torch + triton; bench optionally uses mcoplib)
 # ---------------------------------------------------------------------------
 
+
 def _make_case(batch, seq_len, topk, pad=7, partial=False, seed=0):
     """Build inputs with stride0 padding; partial=True uses non-zero starts/ends.
 
@@ -1327,14 +1294,14 @@ def _make_case(batch, seq_len, topk, pad=7, partial=False, seed=0):
     buf = torch.randn((batch, seq_len + pad), device="cuda", dtype=torch.float32)
     x = buf.as_strided((batch, seq_len), (seq_len + pad, 1))
     if partial:
-        starts = torch.randint(0, max(1, seq_len // 4), (batch,), dtype=torch.int32, device="cuda")
+        starts = torch.randint(0, max(1, seq_len // 4), (batch, ), dtype=torch.int32, device="cuda")
         ends = torch.minimum(
-            starts + torch.randint(1, max(2, seq_len // 2), (batch,), dtype=torch.int32, device="cuda"),
-            torch.full((batch,), seq_len, dtype=torch.int32, device="cuda"),
+            starts + torch.randint(1, max(2, seq_len // 2), (batch, ), dtype=torch.int32, device="cuda"),
+            torch.full((batch, ), seq_len, dtype=torch.int32, device="cuda"),
         )
     else:
         starts = torch.zeros(batch, dtype=torch.int32, device="cuda")
-        ends = torch.full((batch,), seq_len, dtype=torch.int32, device="cuda")
+        ends = torch.full((batch, ), seq_len, dtype=torch.int32, device="cuda")
     for b in range(batch):
         st, en = int(starts[b]), int(ends[b])
         x[b, :st] = 1e9
@@ -1360,8 +1327,7 @@ def _check_case(x, starts, ends, topk, tag):
         assert bool((pad == -1).all()), f"{tag} row {b}: padding value is not -1"
         if idx.numel():
             assert int(idx.min()) >= st and int(idx.max()) < en, (
-                f"{tag} row {b}: index out of range [{int(idx.min())},{int(idx.max())}) vs [{st},{en})"
-            )
+                f"{tag} row {b}: index out of range [{int(idx.min())},{int(idx.max())}) vs [{st},{en})")
         got = torch.sort(x[b, idx], descending=True).values
         assert torch.equal(got, want), f"{tag} row {b}: selected-value multiset mismatch"
     print(f"[PASS] {tag}: B={x.shape[0]} S={x.shape[1]} K={topk}")
@@ -1391,7 +1357,7 @@ def _official_inputs(batch, seq_len, stride0):
     buf = torch.randn((batch - 1) * stride0 + seq_len, device="cuda", dtype=torch.float32)
     x = torch.as_strided(buf, (batch, seq_len), (stride0, 1))
     starts = torch.zeros(batch, dtype=torch.int32, device="cuda")
-    ends = torch.full((batch,), seq_len, dtype=torch.int32, device="cuda")
+    ends = torch.full((batch, ), seq_len, dtype=torch.int32, device="cuda")
     return x, starts, ends
 
 
@@ -1407,9 +1373,7 @@ def _upstream_inputs(batch, seq_len):
     torch.manual_seed(1234)
     x = torch.randn((batch, seq_len), device="cuda", dtype=torch.float32)
     starts = torch.zeros(batch, dtype=torch.int32, device="cuda")
-    ends = torch.randint(
-        max(1, seq_len // 2), seq_len + 1, (batch,), dtype=torch.int32, device="cuda"
-    )
+    ends = torch.randint(max(1, seq_len // 2), seq_len + 1, (batch, ), dtype=torch.int32, device="cuda")
     return x, starts, ends
 
 
@@ -1444,15 +1408,11 @@ def _bench_all(args):
         print("!! MACA native op not available (mcoplib); maca column will be '-'")
 
     suite = "all"
-    print(
-        f"tle impl: bin_topk_tle | suite: {suite} ({len(BENCH_CASES)} cases) | "
-        f"device: MACA_VISIBLE_DEVICES={os.environ.get('MACA_VISIBLE_DEVICES', '<unset>')} "
-        f"(visible={torch.cuda.device_count()}, {torch.cuda.get_device_name(0)})"
-    )
-    print(
-        f"{'B':>6} {'S':>7} {'K':>5} {'s0':>7} | {'tle':>9} {'maca':>9}"
-        f" | {'tle/maca':>8} {'gate':>6}"
-    )
+    print(f"tle impl: bin_topk_tle | suite: {suite} ({len(BENCH_CASES)} cases) | "
+          f"device: MACA_VISIBLE_DEVICES={os.environ.get('MACA_VISIBLE_DEVICES', '<unset>')} "
+          f"(visible={torch.cuda.device_count()}, {torch.cuda.get_device_name(0)})")
+    print(f"{'B':>6} {'S':>7} {'K':>5} {'s0':>7} | {'tle':>9} {'maca':>9}"
+          f" | {'tle/maca':>8} {'gate':>6}")
 
     ratios = []
     passed = 0
@@ -1497,11 +1457,8 @@ def _bench_all(args):
             ok = ratio >= GATE
             passed += int(ok)
             ratio_txt, gate = f"{ratio:.1%}", "PASS" if ok else "FAIL"
-        print(
-            f"{batch:>6} {seq_len:>7} {topk:>5} {x.stride(0):>7} | "
-            f"{tle_txt:>9} {maca_txt:>9} | {ratio_txt:>8} {gate:>6}"
-            + (f"  # {desc}" if desc else "")
-        )
+        print(f"{batch:>6} {seq_len:>7} {topk:>5} {x.stride(0):>7} | "
+              f"{tle_txt:>9} {maca_txt:>9} | {ratio_txt:>8} {gate:>6}" + (f"  # {desc}" if desc else ""))
 
     if ratios:
         geo = 1.0
@@ -1515,9 +1472,7 @@ def _bench_all(args):
 def main(argv=None):
     import argparse
 
-    parser = argparse.ArgumentParser(
-        description="dsa_bucket_topk self-check / 13-case TLE vs MACA comparison"
-    )
+    parser = argparse.ArgumentParser(description="dsa_bucket_topk self-check / 13-case TLE vs MACA comparison")
     parser.add_argument("--batch", type=int, default=None)
     parser.add_argument("--seq-len", type=int, default=None)
     parser.add_argument("--topk", type=int, default=None)
@@ -1542,9 +1497,7 @@ def main(argv=None):
         ]
 
     for i, (batch, seq_len, topk, partial) in enumerate(cases):
-        x, starts, ends, k = _make_case(
-            batch, seq_len, topk, partial=partial, seed=args.seed + i
-        )
+        x, starts, ends, k = _make_case(batch, seq_len, topk, partial=partial, seed=args.seed + i)
         _check_case(x, starts, ends, k, f"case{i}")
 
     print("ALL PASS")
@@ -1553,4 +1506,3 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

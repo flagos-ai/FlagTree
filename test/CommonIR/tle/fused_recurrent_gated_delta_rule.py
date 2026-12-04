@@ -8,6 +8,8 @@ The module has no framework-specific imports.  The only runtime requirements
 are PyTorch, Triton, and Triton's MetaX TLE extension.
 """
 import math
+from functools import wraps
+from typing import Optional, Tuple
 
 import torch
 import triton
@@ -79,33 +81,26 @@ def _recurrent_gdn_kernel(
         if SPEC:
             col = tl.load(Accepted + n).to(tl.int64) - 1
         valid = (col >= 0) & (col < WIDTH)
-        slot = tl.load(Indices + n * IX[0] + col * IX[1], mask=valid, other=0).to(
-            tl.int64
-        )
+        slot = tl.load(Indices + n * IX[0] + col * IX[1], mask=valid, other=0).to(tl.int64)
         valid = valid & (slot > 0) & (slot < POOL)
     state_offsets = hv * SS[1] + rv[:, None] * SS[2] + rk[None, :] * SS[3]
     acc = tl.full((BV, BK), 0, tl.float32)
     if INITIAL and K == BK and V % BV == 0 and not INDEXED:
         state_tile = tle.gpu.alloc(
-            [BV, BK], dtype=State.dtype.element_ty, layout=None,
-            scope=tle.gpu.smem, nv_mma_shared_layout=False,
+            [BV, BK],
+            dtype=State.dtype.element_ty,
+            layout=None,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
         )
         tle.gpu.copy(State + slot * SS[0] + state_offsets, state_tile, (BV, BK), is_async=True)
         tle.gpu.async_commit_group()
     elif INITIAL:
-        acc = tl.load(
-            State + slot * SS[0] + state_offsets, mask=mask & valid, other=0
-        ).to(tl.float32)
+        acc = tl.load(State + slot * SS[0] + state_offsets, mask=mask & valid, other=0).to(tl.float32)
     for t in range(start, end):
-        q = tl.load(
-            Q + batch * QS[0] + t * QS[1] + h * QS[2] + rk * QS[3], rk < K, 0
-        ).to(tl.float32)
-        k = tl.load(
-            Kp + batch * KS[0] + t * KS[1] + h * KS[2] + rk * KS[3], rk < K, 0
-        ).to(tl.float32)
-        v = tl.load(
-            Vp + batch * VS[0] + t * VS[1] + hv * VS[2] + rv * VS[3], rv < V, 0
-        ).to(tl.float32)
+        q = tl.load(Q + batch * QS[0] + t * QS[1] + h * QS[2] + rk * QS[3], rk < K, 0).to(tl.float32)
+        k = tl.load(Kp + batch * KS[0] + t * KS[1] + h * KS[2] + rk * KS[3], rk < K, 0).to(tl.float32)
+        v = tl.load(Vp + batch * VS[0] + t * VS[1] + hv * VS[2] + rv * VS[3], rv < V, 0).to(tl.float32)
         if NORMALIZE:
             q = q / tl.sqrt(tl.sum(q * q, 0) + 1.0e-6)
             k = k / tl.sqrt(tl.sum(k * k, 0) + 1.0e-6)
@@ -134,9 +129,7 @@ def _recurrent_gdn_kernel(
             store = valid
             if TABLE:
                 final_col = t - start
-                dest = tl.load(
-                    Indices + n * IX[0] + final_col * IX[1], final_col < WIDTH, 0
-                ).to(tl.int64)
+                dest = tl.load(Indices + n * IX[0] + final_col * IX[1], final_col < WIDTH, 0).to(tl.int64)
                 store = store & (dest > 0) & (dest < POOL) & (final_col < WIDTH)
             else:
                 store = store & (t == end - 1)
@@ -193,8 +186,8 @@ def fused_recurrent_gated_delta_rule_fwd(
         if B != 1 or cu_seqlens.ndim != 1 or cu_seqlens.numel() < 1:
             raise ValueError("Packed varlen requires B=1 and cu_seqlens[N+1]")
         if not cu_seqlens.is_contiguous() or cu_seqlens.dtype not in (
-            torch.int32,
-            torch.int64,
+                torch.int32,
+                torch.int64,
         ):
             raise ValueError("cu_seqlens must be contiguous int32/int64")
         N = cu_seqlens.numel() - 1
@@ -238,45 +231,38 @@ def fused_recurrent_gated_delta_rule_fwd(
     if num_accepted_tokens is not None:
         if ssm_state_indices is None or ssm_state_indices.ndim != 2:
             raise ValueError("Accepted-token counts require a 2D state table")
-        if (
-            num_accepted_tokens.shape != (N,)
-            or not num_accepted_tokens.is_contiguous()
-            or num_accepted_tokens.dtype not in (torch.int32, torch.int64)
-        ):
+        if (num_accepted_tokens.shape != (N, ) or not num_accepted_tokens.is_contiguous()
+                or num_accepted_tokens.dtype not in (torch.int32, torch.int64)):
             raise ValueError("Accepted-token counts must be contiguous int32/int64 [N]")
     if g is not None and g.shape != (B, T, HV):
         raise ValueError("g must have shape [B,T,HV]")
     if beta is not None and beta.shape not in ((B, T, HV), (B, T, HV, V)):
         raise ValueError("beta must have shape [B,T,HV] or [B,T,HV,V]")
     for tensor in (
-        k,
-        v,
-        g,
-        beta,
-        initial_state,
-        cu_seqlens,
-        ssm_state_indices,
-        num_accepted_tokens,
+            k,
+            v,
+            g,
+            beta,
+            initial_state,
+            cu_seqlens,
+            ssm_state_indices,
+            num_accepted_tokens,
     ):
         if tensor is not None and tensor.device != q.device:
             raise ValueError("All inputs must be on the same device")
     for tensor in (g, beta):
         if tensor is not None and tensor.dtype not in (
-            torch.float16,
-            torch.bfloat16,
-            torch.float32,
+                torch.float16,
+                torch.bfloat16,
+                torch.float32,
         ):
             raise ValueError("g/beta must be floating point")
     o = torch.empty(v.shape, dtype=v.dtype, device=v.device)
-    final = (
-        initial_state
-        if inplace_final_state
-        else torch.empty(
-            (B * T, HV, V, K),
-            dtype=initial_state.dtype if initial_state is not None else torch.float32,
-            device=q.device,
-        )
-    )
+    final = (initial_state if inplace_final_state else torch.empty(
+        (B * T, HV, V, K),
+        dtype=initial_state.dtype if initial_state is not None else torch.float32,
+        device=q.device,
+    ))
     if B * T == 0:
         return o, final
     if N == 0:
@@ -288,7 +274,7 @@ def fused_recurrent_gated_delta_rule_fwd(
     if len(bs) == 3:
         bs = (*bs, 0)
     total = N * HV * triton.cdiv(V, bv)
-    grid, kernel = (total,), _recurrent_gdn_kernel
+    grid, kernel = (total, ), _recurrent_gdn_kernel
     kernel[grid](
         q,
         k,
@@ -358,7 +344,7 @@ def benchmark_fused_recurrent_gated_delta_rule(
     or external package is imported here.
     """
     if scale is None:
-        scale = k.shape[-1] ** -0.5
+        scale = k.shape[-1]**-0.5
 
     def run():
         return fused_recurrent_gated_delta_rule_fwd(
@@ -388,7 +374,6 @@ __all__ = [
     "benchmark_fused_recurrent_gated_delta_rule",
 ]
 
-
 # ---------------------------------------------------------------------------
 # Embedded mcoplib MACA reference implementation.
 # This section is copied into the submission file so runtime users do not need
@@ -399,14 +384,6 @@ __all__ = [
 # -*- coding: utf-8 -*-
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
-from typing import Optional, Tuple
-
-import torch
-import triton
-import triton.language as tl
-
-from functools import wraps
-
 
 def input_guard(fn):
     """Require dense tensors for legacy recurrent paths; never copy state pools.
@@ -414,6 +391,7 @@ def input_guard(fn):
     This local guard deliberately rejects unsupported layouts instead of silently
     cloning mutable state. Packed decode has its own stride-aware validation.
     """
+
     @wraps(fn)
     def guarded(*args, **kwargs):
         tensors = [x for x in (*args, *kwargs.values()) if isinstance(x, torch.Tensor)]
@@ -426,6 +404,7 @@ def input_guard(fn):
             with torch.cuda.device(device):
                 return fn(*args, **kwargs)
         return fn(*args, **kwargs)
+
     return guarded
 
 
@@ -471,9 +450,7 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int64)
+        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         all = T
         T = eos - bos
     else:
@@ -847,15 +824,11 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     if reuse_q and group_value_heads is False:
         raise ValueError("reuse_q requires group_value_heads=True")
     if mixed_qkv.ndim != 2:
-        raise ValueError(
-            f"`mixed_qkv` must be a 2D tensor (got ndim={mixed_qkv.ndim})."
-        )
+        raise ValueError(f"`mixed_qkv` must be a 2D tensor (got ndim={mixed_qkv.ndim}).")
     if mixed_qkv.stride(-1) != 1:
         raise ValueError("`mixed_qkv` must be contiguous in the last dim.")
     if a.ndim != 2 or b.ndim != 2:
-        raise ValueError(
-            f"`a` and `b` must be 2D tensors (got a.ndim={a.ndim}, b.ndim={b.ndim})."
-        )
+        raise ValueError(f"`a` and `b` must be 2D tensors (got a.ndim={a.ndim}, b.ndim={b.ndim}).")
     if a.stride(-1) != 1 or b.stride(-1) != 1:
         raise ValueError("`a`/`b` must be contiguous in the last dim.")
     if A_log.ndim != 1 or dt_bias.ndim != 1:
@@ -863,81 +836,58 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     if A_log.stride(0) != 1 or dt_bias.stride(0) != 1:
         raise ValueError("`A_log`/`dt_bias` must be contiguous.")
     if ssm_state_indices.ndim != 1:
-        raise ValueError(
-            f"`ssm_state_indices` must be 1D for packed decode (got ndim={ssm_state_indices.ndim})."
-        )
+        raise ValueError(f"`ssm_state_indices` must be 1D for packed decode (got ndim={ssm_state_indices.ndim}).")
     if not out.is_contiguous():
         raise ValueError("`out` must be contiguous.")
 
-    if initial_state.ndim == 4 and (
-        initial_state.stride(1) != initial_state.shape[2] * initial_state.shape[3]
-        or initial_state.stride(2) != initial_state.shape[3]
-    ):
+    if initial_state.ndim == 4 and (initial_state.stride(1) != initial_state.shape[2] * initial_state.shape[3]
+                                    or initial_state.stride(2) != initial_state.shape[3]):
         raise ValueError("State head/V/K dimensions must be dense; slot stride may vary")
     dev = mixed_qkv.device
     if dev.type != "cuda":
         raise ValueError("Packed decode requires GPU tensors")
-    if any(
-        t.device != dev
-        for t in (a, b, A_log, dt_bias, initial_state, out, ssm_state_indices)
-    ):
+    if any(t.device != dev for t in (a, b, A_log, dt_bias, initial_state, out, ssm_state_indices)):
         raise ValueError("All inputs must be on the same device.")
 
     B = mixed_qkv.shape[0]
     if a.shape[0] != B or b.shape[0] != B:
-        raise ValueError(
-            "Mismatched batch sizes: "
-            f"mixed_qkv.shape[0]={B}, a.shape[0]={a.shape[0]}, b.shape[0]={b.shape[0]}."
-        )
+        raise ValueError("Mismatched batch sizes: "
+                         f"mixed_qkv.shape[0]={B}, a.shape[0]={a.shape[0]}, b.shape[0]={b.shape[0]}.")
     if ssm_state_indices.shape[0] != B:
         raise ValueError(
-            f"`ssm_state_indices` must have shape [B] (got {tuple(ssm_state_indices.shape)}; expected ({B},))."
-        )
+            f"`ssm_state_indices` must have shape [B] (got {tuple(ssm_state_indices.shape)}; expected ({B},)).")
 
     if initial_state.ndim != 4:
-        raise ValueError(
-            f"`initial_state` must be a 4D tensor (got ndim={initial_state.ndim})."
-        )
+        raise ValueError(f"`initial_state` must be a 4D tensor (got ndim={initial_state.ndim}).")
     if initial_state.stride(-1) != 1:
         raise ValueError("`initial_state` must be contiguous in the last dim.")
     HV, V, K = initial_state.shape[-3:]
     if a.shape[1] != HV or b.shape[1] != HV:
         raise ValueError(
-            f"`a`/`b` must have shape [B, HV] with HV={HV} (got a.shape={tuple(a.shape)}, b.shape={tuple(b.shape)})."
-        )
+            f"`a`/`b` must have shape [B, HV] with HV={HV} (got a.shape={tuple(a.shape)}, b.shape={tuple(b.shape)}).")
     if A_log.numel() != HV or dt_bias.numel() != HV:
         raise ValueError(
             f"`A_log` and `dt_bias` must have {HV} elements (got A_log.numel()={A_log.numel()}, dt_bias.numel()={dt_bias.numel()})."
         )
     if out.shape != (B, 1, HV, V):
-        raise ValueError(
-            f"`out` must have shape {(B, 1, HV, V)} (got out.shape={tuple(out.shape)})."
-        )
+        raise ValueError(f"`out` must have shape {(B, 1, HV, V)} (got out.shape={tuple(out.shape)}).")
 
     qkv_dim = mixed_qkv.shape[1]
     qk_dim = qkv_dim - HV * V
     if qk_dim <= 0 or qk_dim % 2 != 0:
-        raise ValueError(
-            f"Invalid packed `mixed_qkv` last dim={qkv_dim} for HV={HV}, V={V}."
-        )
+        raise ValueError(f"Invalid packed `mixed_qkv` last dim={qkv_dim} for HV={HV}, V={V}.")
     q_dim = qk_dim // 2
     if q_dim % K != 0:
         raise ValueError(f"Invalid packed Q size {q_dim}: must be divisible by K={K}.")
     H = q_dim // K
     if H <= 0 or HV % H != 0:
-        raise ValueError(
-            f"Invalid head config inferred from mixed_qkv: H={H}, HV={HV}."
-        )
+        raise ValueError(f"Invalid head config inferred from mixed_qkv: H={H}, HV={HV}.")
     if group_value_heads and HV == H:
-        raise ValueError(
-            "group_value_heads requires more than one value head per Q/K head"
-        )
+        raise ValueError("group_value_heads requires more than one value head per Q/K head")
 
     BK = triton.next_power_of_2(K)
     if triton.cdiv(K, BK) != 1:
-        raise ValueError(
-            f"Packed decode kernel only supports NK=1 (got K={K}, BK={BK})."
-        )
+        raise ValueError(f"Packed decode kernel only supports NK=1 (got K={K}, BK={BK}).")
     BV = min(triton.next_power_of_2(V), 32) if bv is None else bv
     if BV <= 0 or BV & (BV - 1):
         raise ValueError("bv must be a positive power of two")
@@ -945,22 +895,14 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         raise ValueError("Unsupported launch configuration")
 
     if load_order is None:
-        is_measured_shape = (
-            ((H == 16 and HV == 32) or (H == 8 and HV == 24))
-            and K == 128 and V == 128 and BV == 32 and num_warps == 1
-        )
-        load_order = 1 if is_measured_shape and B * HV <= 128 else (
-            3 if is_measured_shape else 0
-        )
+        is_measured_shape = (((H == 16 and HV == 32) or (H == 8 and HV == 24)) and K == 128 and V == 128 and BV == 32
+                             and num_warps == 1)
+        load_order = 1 if is_measured_shape and B * HV <= 128 else (3 if is_measured_shape else 0)
 
     grouped_num_warps = num_warps
     if group_value_heads is None:
-        is_measured_27b_tp2_shape = (
-            H == 8 and HV == 24 and K == 128 and V == 128 and BV == 32
-        )
-        if is_measured_27b_tp2_shape and (
-            B == 8 or (16 <= B <= 128 and B % 8 == 0)
-        ):
+        is_measured_27b_tp2_shape = (H == 8 and HV == 24 and K == 128 and V == 128 and BV == 32)
+        if is_measured_27b_tp2_shape and (B == 8 or (16 <= B <= 128 and B % 8 == 0)):
             group_value_heads = True
             reuse_q = True
             BV = 16
@@ -1090,11 +1032,9 @@ class FusedRecurrentFunction(torch.autograd.Function):
     @staticmethod
     @input_guard
     def backward(ctx, do, dht):
-        raise NotImplementedError(
-            "Backward pass is not implemented yet and we do not have plans to implement it "
-            "because we haven't figured out how to compute dg without materializing the full "
-            "hidden states for all time steps."
-        )
+        raise NotImplementedError("Backward pass is not implemented yet and we do not have plans to implement it "
+                                  "because we haven't figured out how to compute dg without materializing the full "
+                                  "hidden states for all time steps.")
 
 
 def fused_recurrent_gated_delta_rule(
@@ -1170,17 +1110,13 @@ def fused_recurrent_gated_delta_rule(
     """
     if cu_seqlens is not None:
         if q.shape[0] != 1:
-            raise ValueError(
-                f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`."
-                f"Please flatten variable-length inputs before processing."
-            )
+            raise ValueError(f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`."
+                             f"Please flatten variable-length inputs before processing.")
         if initial_state is not None and initial_state.shape[0] != len(cu_seqlens) - 1:
-            raise ValueError(
-                f"The number of initial states is expected to be equal to the number of input sequences, "
-                f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}."
-            )
+            raise ValueError(f"The number of initial states is expected to be equal to the number of input sequences, "
+                             f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}.")
     if scale is None:
-        scale = k.shape[-1] ** -0.5
+        scale = k.shape[-1]**-0.5
     else:
         assert scale > 0, "scale must be positive"
     if beta is None:
@@ -1243,9 +1179,7 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int64)
+        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         all = T
         T = eos - bos
     else:
@@ -1267,11 +1201,8 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     if HAS_EAGLE_TREE_CUSTOM_ATTN_MASK:
         token_indices = tl.arange(0, NP2_T)
         mask_retrieve = token_indices < T
-        retrieve_parent_token_base = (
-            retrieve_parent_token_ptr
-            + (i_n * stride_retrieve_parent_token_seq)
-            + token_indices * stride_retrieve_parent_token_token
-        )
+        retrieve_parent_token_base = (retrieve_parent_token_ptr + (i_n * stride_retrieve_parent_token_seq) +
+                                      token_indices * stride_retrieve_parent_token_token)
         parent_idx_tokens = tl.load(retrieve_parent_token_base, mask_retrieve)
 
     mask_k = o_k < K
@@ -1283,13 +1214,7 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
         idx = tl.load(h0_indices + i_n).to(tl.int64)
         # Add bounds checking for idx
         if idx >= 0:  # Assuming negative indices are invalid
-            p_h0 = (
-                h0_source
-                + idx * HV * K * V
-                + i_hv * K * V
-                + o_v[:, None] * K
-                + o_k[None, :]
-            )
+            p_h0 = (h0_source + idx * HV * K * V + i_hv * K * V + o_v[:, None] * K + o_k[None, :])
             b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
     # Prepare intermediate state cache variables if enabled
@@ -1303,18 +1228,10 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
             # step_idx = 0 should use the b_h from USE_INITIAL_STATE
             if step_idx != 0 and cache_idx >= 0:
                 # when calculating current step's attention, load the state from the parent token
-                parent_step_idx = tl.sum(
-                    tl.where(token_indices == step_idx, parent_idx_tokens, 0)
-                )
+                parent_step_idx = tl.sum(tl.where(token_indices == step_idx, parent_idx_tokens, 0))
                 step_offset = parent_step_idx * HV * K * V
-                cache_ptr = (
-                    intermediate_states_buffer
-                    + cache_idx * cache_steps * HV * K * V
-                    + step_offset
-                    + i_hv * K * V
-                    + o_v[:, None] * K
-                    + o_k[None, :]
-                )
+                cache_ptr = (intermediate_states_buffer + cache_idx * cache_steps * HV * K * V + step_offset +
+                             i_hv * K * V + o_v[:, None] * K + o_k[None, :])
                 b_h = tl.load(cache_ptr, mask=mask_h, other=0).to(tl.float32)
 
         b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
@@ -1348,14 +1265,8 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
             if cache_idx >= 0:
                 # Compute cache pointer for this step
                 step_offset = step_idx * HV * K * V
-                cache_ptr = (
-                    intermediate_states_buffer
-                    + cache_idx * cache_steps * HV * K * V
-                    + step_offset
-                    + i_hv * K * V
-                    + o_v[:, None] * K
-                    + o_k[None, :]
-                )
+                cache_ptr = (intermediate_states_buffer + cache_idx * cache_steps * HV * K * V + step_offset +
+                             i_hv * K * V + o_v[:, None] * K + o_k[None, :])
                 tl.store(cache_ptr, b_h.to(cache_ptr.dtype.element_ty), mask=mask_h)
 
         step_idx += 1
@@ -1372,13 +1283,7 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     if not DISABLE_STATE_UPDATE and USE_INITIAL_STATE:
         idx = tl.load(h0_indices + i_n).to(tl.int64)
         if idx >= 0:  # Add bounds checking
-            p_h0 = (
-                h0_source
-                + idx * HV * K * V
-                + i_hv * K * V
-                + o_v[:, None] * K
-                + o_k[None, :]
-            )
+            p_h0 = (h0_source + idx * HV * K * V + i_hv * K * V + o_v[:, None] * K + o_k[None, :])
             tl.store(p_h0, b_h.to(p_h0.dtype.element_ty), mask=mask_h)
 
 
@@ -1526,11 +1431,9 @@ class FusedRecurrentUpdateFunction(torch.autograd.Function):
     @staticmethod
     @input_guard
     def backward(ctx, do, dht):
-        raise NotImplementedError(
-            "Backward pass is not implemented yet and we do not have plans to implement it "
-            "because we haven't figured out how to compute dg without materializing the full "
-            "hidden states for all time steps."
-        )
+        raise NotImplementedError("Backward pass is not implemented yet and we do not have plans to implement it "
+                                  "because we haven't figured out how to compute dg without materializing the full "
+                                  "hidden states for all time steps.")
 
 
 def fused_recurrent_gated_delta_rule_update(
@@ -1553,23 +1456,20 @@ def fused_recurrent_gated_delta_rule_update(
 ) -> torch.Tensor:
     if cu_seqlens is not None:
         if q.shape[0] != 1:
-            raise ValueError(
-                f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`."
-                f"Please flatten variable-length inputs before processing."
-            )
+            raise ValueError(f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`."
+                             f"Please flatten variable-length inputs before processing.")
         if initial_state_source is not None:
             if initial_state_indices.shape[0] != len(cu_seqlens) - 1:
                 raise ValueError(
                     f"The number of initial states is expected to be equal to the number of input sequences, "
-                    f"i.e., {len(cu_seqlens) - 1} rather than {initial_state_indices.shape[0]}."
-                )
-            if intermediate_state_indices is not None and initial_state_indices.shape[0] != intermediate_state_indices.shape[0]:
+                    f"i.e., {len(cu_seqlens) - 1} rather than {initial_state_indices.shape[0]}.")
+            if intermediate_state_indices is not None and initial_state_indices.shape[
+                    0] != intermediate_state_indices.shape[0]:
                 raise ValueError(
                     f"The number of intermediate state indices is expected to be equal to the number of input sequences, "
-                    f"i.e., {initial_state_indices.shape[0]} != {intermediate_state_indices.shape[0]}."
-                )
+                    f"i.e., {initial_state_indices.shape[0]} != {intermediate_state_indices.shape[0]}.")
     if scale is None:
-        scale = k.shape[-1] ** -0.5
+        scale = k.shape[-1]**-0.5
     else:
         assert scale > 0, "scale must be positive"
     if beta is None:
@@ -1597,13 +1497,12 @@ def fused_recurrent_gated_delta_rule_update(
 
 fused_recurrent_gdn = fused_recurrent_gated_delta_rule
 
-
 # ---------------------------------------------------------------------------
 # Single-file correctness and performance helpers.
 # ---------------------------------------------------------------------------
 
-def benchmark_tle_vs_mcoplib(q, k, v, g, beta, scale, initial_state, *,
-                             warmup=25, rep=100):
+
+def benchmark_tle_vs_mcoplib(q, k, v, g, beta, scale, initial_state, *, warmup=25, rep=100):
     """Return ``(tle_ms, maca_ms, maca_over_tle)`` using ``do_bench``.
 
     Both implementations receive the same tensors and return separate state
@@ -1613,22 +1512,42 @@ def benchmark_tle_vs_mcoplib(q, k, v, g, beta, scale, initial_state, *,
 
     def run_tle():
         return fused_recurrent_gated_delta_rule_fwd(
-            q, k, v, g, beta, scale, initial_state,
-            inplace_final_state=False, use_qk_l2norm_in_kernel=True,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale,
+            initial_state,
+            inplace_final_state=False,
+            use_qk_l2norm_in_kernel=True,
         )
 
     def run_maca():
         return mcoplib_fused_recurrent_gated_delta_rule_fwd(
-            q, k, v, g, beta, scale, initial_state,
-            output_final_state=True, use_qk_l2norm_in_kernel=True,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale,
+            initial_state,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
         )
 
     tle_ms = triton.testing.do_bench(
-        run_tle, warmup=warmup, rep=rep, return_mode="median",
+        run_tle,
+        warmup=warmup,
+        rep=rep,
+        return_mode="median",
         device_type="metax",
     )
     maca_ms = triton.testing.do_bench(
-        run_maca, warmup=warmup, rep=rep, return_mode="median",
+        run_maca,
+        warmup=warmup,
+        rep=rep,
+        return_mode="median",
         device_type="metax",
     )
     return tle_ms, maca_ms, maca_ms / tle_ms
@@ -1661,13 +1580,22 @@ if __name__ == "__main__":
     parser.add_argument("--warmup", type=int, default=25)
     parser.add_argument("--rep", type=int, default=100)
     args = parser.parse_args()
-    print(f"{'B':>4} {'T':>3} {'H':>3} {'HV':>3} {'K':>4} {'V':>4} {'dtype':>8} {'tle_ms':>10} {'maca_ms':>10} {'maca/tle':>10}")
+    print(
+        f"{'B':>4} {'T':>3} {'H':>3} {'HV':>3} {'K':>4} {'V':>4} {'dtype':>8} {'tle_ms':>10} {'maca_ms':>10} {'maca/tle':>10}"
+    )
     for batch in args.batches:
         for dtype in (torch.float16, torch.bfloat16):
             q, k, v, g, beta, scale, state = _benchmark_inputs(batch, dtype)
             tle_ms, maca_ms, speedup = benchmark_tle_vs_mcoplib(
-                q, k, v, g, beta, scale, state,
-                warmup=args.warmup, rep=args.rep,
+                q,
+                k,
+                v,
+                g,
+                beta,
+                scale,
+                state,
+                warmup=args.warmup,
+                rep=args.rep,
             )
             print(
                 f"{batch:4d} {1:3d} {4:3d} {8:3d} {128:4d} {128:4d} "
@@ -1675,4 +1603,3 @@ if __name__ == "__main__":
                 f"{maca_ms:10.6f} {speedup:10.6f}",
                 flush=True,
             )
-

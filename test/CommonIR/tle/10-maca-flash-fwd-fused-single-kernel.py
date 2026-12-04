@@ -49,8 +49,8 @@ def _v_layouts(head_dim):
     lanes = [[0, 0, (head_dim // 16) << i] for i in range(4)] + [[0, 4, 0], [1, 0, 0]]
     copy = tle.gpu.distributed_linear_layout(regs, lanes, [[0, 8, 0], [0, 16, 0]], [], [2, 32, head_dim])
     # Keep each slot contiguous. XOR column bits 1 and 5 in its shared mapping.
-    offsets = [[0, 1, 0], [0, 2, 0], [0, 0, 4], [0, 0, 8], [0, 0, 16], [0, 0, 32],
-               [0, 0, 1], [0, 0, 34], [0, 4, 0], [0, 8, 0], [0, 16, 0]]
+    offsets = [[0, 1, 0], [0, 2, 0], [0, 0, 4], [0, 0, 8], [0, 0, 16], [0, 0, 32], [0, 0, 1], [0, 0, 34], [0, 4, 0],
+               [0, 8, 0], [0, 16, 0]]
     if head_dim == 128:
         offsets.append([0, 0, 64])
     return copy, tle.gpu.shared_linear_layout(offsets + [[1, 0, 0]])
@@ -86,7 +86,6 @@ def _flash_fwd_tile(
     EVEN_MN: tl.constexpr,
     NEGATIVE_SCALE: tl.constexpr = False,
 ):
-    current_n = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
     n0 = n_block * BLOCK_N + tl.arange(0, 32)
     n1 = n_block * BLOCK_N + 32 + tl.arange(0, 32)
 
