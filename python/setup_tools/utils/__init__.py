@@ -53,6 +53,12 @@ class SubmoduleRegistrar:
         self._registered[name] = module
 
 
+_flagcx_backend = flagtree_configs.flagtree_backend or "nvidia"
+_flagcx_commit = (
+    "a53e18eaf22446216e1b3528526a9fce6f853a8a"
+    if _flagcx_backend == "mthreads" else "36bf2c56a1de599d4fd09ad134f0593babd0ae16"
+)
+
 global submodule_registrar
 submodule_registrar = SubmoduleRegistrar(submodules=(
     {
@@ -66,8 +72,9 @@ submodule_registrar = SubmoduleRegistrar(submodules=(
         "ascend/AscendNPU-IR", "commit_id": "efb7141581c009bbd1d676b18941ed15ede62a68"
     },
     {
-        "name": "flagcx", "url": "https://github.com/flagos-ai/FlagCX.git", "relative_path": "tle/third_party/flagcx",
-        "commit_id": "a53e18eaf22446216e1b3528526a9fce6f853a8a"
+        "name": "flagcx", "url": "https://github.com/flagos-ai/FlagCX.git",
+        "relative_path": f"tle/third_party/flagcx-{_flagcx_backend}-{_flagcx_commit[:8]}",
+        "commit_id": _flagcx_commit
     },
     {
         "name": "cuda-tile", "url": "https://github.com/NVIDIA/cuda-tile.git", "relative_path":
