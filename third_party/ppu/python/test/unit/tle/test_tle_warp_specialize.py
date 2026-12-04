@@ -203,6 +203,34 @@ def _idle():
     pass
 
 
+@triton.jit(noinline=True)
+def _store_offsets_helper(out, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    tl.store(out + offs, offs)
+
+
+@triton.jit
+def _wider_worker_kernel(out, BLOCK: tl.constexpr):
+    tle.gpu.warp_specialize([(_idle, ()), (_store_offsets_helper, (out, BLOCK))], [8], [128])
+
+
+def test_noinline_helper_masks_thread_index_with_its_own_warp_count():
+    """A noinline helper compiled for more warps than the default group masks
+    its thread index with its own count. The GPU to LLVM conversion drops
+    ttg.num-warps from the outlined function and records the effective count as
+    ws_num_warps, which the PPU lookupNumWarps must use; falling back to the
+    module's 4 warps makes the 8-warp worker alias itself onto the first four
+    warps and drops half of the stores, with no error."""
+    block = 256
+    out = torch.full((block, ), -1, device="cuda", dtype=torch.int32)
+    ck = _wider_worker_kernel[(1, )](out, BLOCK=block, num_warps=4)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, torch.arange(block, device="cuda", dtype=torch.int32))
+    # 8 warps of 32 threads: the helper masks with 255, not the default
+    # group's 127.
+    assert re.search(r"and i32 %\w+, 255", ck.asm["llir"])
+
+
 @triton.jit
 def _capture_partition(v, y, BLOCK: tl.constexpr):
     tl.store(y + tl.arange(0, BLOCK), tl.zeros([BLOCK], dtype=tl.float32) + v)
