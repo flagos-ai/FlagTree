@@ -162,8 +162,8 @@ struct GluonLayouts {
         py::object(layouts.attr("SwizzledSharedLayout")).release();
     SharedLinearLayout =
         py::object(layouts.attr("SharedLinearLayout")).release();
-    HCUMFMALayout = py::object(amdLayouts.attr("HCUMFMALayout")).release();
-    HCUWMMALayout = py::object(amdLayouts.attr("HCUWMMALayout")).release();
+    HCUMFMALayout = py::object(amdLayouts.attr("AMDMFMALayout")).release();
+    HCUWMMALayout = py::object(amdLayouts.attr("AMDWMMALayout")).release();
     PaddedSharedLayout =
         py::object(layouts.attr("PaddedSharedLayout")).release();
 
@@ -254,7 +254,7 @@ py::object layoutToGluon(Attribute layout) {
         amdMfma.getVersion(), toStdVector(amdMfma.getInstrShape()),
         amdMfma.getIsTransposed(), toStdVector(amdMfma.getWarpsPerCTA()),
         amdMfma.getElementBitWidth(), toStdVector(amdMfma.getTilesPerWarp()),
-        cgaBases);
+        cgaBases, static_cast<unsigned>(amdMfma.getMmacLayout()));
   } else if (auto amdWmma = dyn_cast<ttg::AMDWmmaEncodingAttr>(layout)) {
     auto cgaBases = getCgaLayoutBases(amdWmma.getCTALayout());
     return layouts.HCUWMMALayout(
@@ -297,6 +297,8 @@ template <typename CondT> static void check(CondT &&cond, const char *msg) {
 }
 
 void init_gluon_ir(py::module &&m) {
+  m.def("get_amd_mfma_default_mmac_layout",
+        []() { return static_cast<int>(ttg::MmacLayout::LEGACY); });
   using ret = py::return_value_policy;
 
   py::class_<GluonOpBuilder, TritonOpBuilder>(
@@ -396,20 +398,32 @@ void init_gluon_ir(py::module &&m) {
                  ctx, version[0], version[1], warpsPerCta, ctaLayout,
                  instrShape);
            })
-      .def("get_amd_mfma_layout",
-           [](GluonOpBuilder &self, unsigned version,
-              std::vector<unsigned> &warpsPerCta,
-              std::vector<unsigned> &instrShape, bool transposed,
-              std::vector<std::vector<int32_t>> &cgaBases,
-              std::vector<unsigned> &tilesPerWarp,
-              unsigned elementBitWidth) -> Attribute {
-             auto ctx = self.getContext();
-             unsigned rank = warpsPerCta.size();
-             auto ctaLayout = buildCtaLayoutAttr(ctx, cgaBases, rank);
-             return ttg::AMDMfmaEncodingAttr::get(
-                 ctx, version, warpsPerCta, instrShape, transposed, ctaLayout,
-                 tilesPerWarp, elementBitWidth);
-           })
+      .def(
+          "get_amd_mfma_layout",
+          [](GluonOpBuilder &self, unsigned version,
+             std::vector<unsigned> &warpsPerCta,
+             std::vector<unsigned> &instrShape, bool transposed,
+             std::vector<std::vector<int32_t>> &cgaBases,
+             std::vector<unsigned> &tilesPerWarp, unsigned elementBitWidth,
+             int mmacLayout) -> Attribute {
+            auto ctx = self.getContext();
+            unsigned rank = warpsPerCta.size();
+            auto ctaLayout = buildCtaLayoutAttr(ctx, cgaBases, rank);
+            if (mmacLayout == -1)
+              return ttg::AMDMfmaEncodingAttr::get(
+                  ctx, version, warpsPerCta, instrShape, transposed, ctaLayout,
+                  tilesPerWarp, elementBitWidth);
+            if (mmacLayout < 0 || mmacLayout > 5)
+              throw std::invalid_argument("unknown HCU MMAC layout");
+            return ttg::AMDMfmaEncodingAttr::get(
+                ctx, version, warpsPerCta, instrShape, transposed, ctaLayout,
+                tilesPerWarp, elementBitWidth,
+                static_cast<ttg::MmacLayout>(mmacLayout));
+          },
+          py::arg("version"), py::arg("warps_per_cta"), py::arg("instr_shape"),
+          py::arg("transposed"), py::arg("cga_bases"),
+          py::arg("tiles_per_warp"), py::arg("element_bit_width"),
+          py::arg("mmac_layout") = -1)
       .def("get_amd_wmma_layout",
            [](GluonOpBuilder &self, unsigned version, bool transposed,
               std::vector<unsigned> &warpsPerCta,
