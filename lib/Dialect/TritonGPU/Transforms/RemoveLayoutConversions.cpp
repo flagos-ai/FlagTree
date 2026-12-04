@@ -5079,12 +5079,13 @@ bool rematerializeStoreLayout(ModuleOp module) {
 
 #ifdef __TLE__
 static void eraseOpsCreatedAfter(Operation *previous, Operation *insertBefore) {
-  Operation *cur =
-      previous ? previous->getNextNode() : &insertBefore->getBlock()->front();
-  while (cur && cur != insertBefore) {
-    Operation *next = cur->getNextNode();
+  if (!insertBefore || !insertBefore->getBlock())
+    return;
+  Operation *cur = insertBefore->getPrevNode();
+  while (cur && cur != previous) {
+    Operation *prev = cur->getPrevNode();
     cur->erase();
-    cur = next;
+    cur = prev;
   }
 }
 
