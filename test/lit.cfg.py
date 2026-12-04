@@ -22,6 +22,11 @@ config.suffixes = ['.mlir', '.ll']
 if getattr(config, "flagtree_common_ir_enabled", False):
     config.available_features.add("flagtree-common-ir")
 
+# The keep-smem-read-order option of the pass exists only in a build that
+# defines __FLAGTREE_KEEP_SMEM_READ_ORDER__.
+if getattr(config, "flagtree_keep_smem_read_order_enabled", False):
+    config.available_features.add("flagtree-keep-smem-read-order")
+
 # The reorder-loop-loads step of LoopUnroll exists only in a build that
 # defines __FLAGTREE_REORDER_LOOP_LOADS__.
 if getattr(config, "flagtree_reorder_loop_loads_enabled", False):
