@@ -65,9 +65,9 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
             os.environ[env_k] = str(env_v)
 
     cache.store(
-        file="tsingmicro-llvm22",
+        file="tsingmicro-llvm23",
         condition=("tsingmicro" == flagtree_backend),
-        url="https://baai-cp-web.ks3-cn-beijing.ksyuncs.com/trans/tsingmicro-llvm22-x64_v0.6.1.tar.gz",
+        url="https://baai-cp-web.ks3-cn-beijing.ksyuncs.com/trans/tsingmicro-llvm23-x64_v0.8.0.tar.gz",
         pre_hook=lambda: check_env('LLVM_SYSPATH'),
         post_hook=set_llvm_env,
     )
