@@ -5,6 +5,7 @@ import torch
 import triton
 import triton.language as tl
 import triton.experimental.tle.language as tle
+from triton._flagtree_backend import FLAGTREE_BACKEND
 
 pytestmark = pytest.mark.skip_if_tle_unsupported("range")
 
@@ -81,6 +82,7 @@ def test_loop_vectorize_varying_if_fallback(device):
     torch.testing.assert_close(y_vector, y_scalar, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(FLAGTREE_BACKEND == "metax", reason="Metax does not support tt.gather")
 def test_loop_vectorize_last_value(device):
 
     @triton.jit(do_not_specialize=["N"])
