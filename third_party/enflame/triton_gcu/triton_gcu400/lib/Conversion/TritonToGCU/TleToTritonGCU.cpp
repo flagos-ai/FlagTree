@@ -26,6 +26,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -92,6 +93,108 @@ static Value traceToRootAlloc(Value memdesc) {
       break;
   }
   return memdesc;
+}
+
+// ===----------------------------------------------------------------------===//
+// Phase 0: cluster-shared dot operands.
+//
+// When the kernel launches with a CTA cluster (cluster dims x/y > 1), a dot
+// whose two operands are both read from SMEM does not need one copy per CTA:
+// the left operand only needs one copy per cluster-y coordinate and the right
+// operand one per cluster-x coordinate. Mark the owning ttg.local_alloc so the
+// backend can place the buffer through the cluster shared-memory
+// (remote_memref) path. The marker is advisory IR metadata; backends that do
+// not consume it keep the per-CTA allocation.
+// ===----------------------------------------------------------------------===//
+
+/// Follow `v` back through data-movement ops until the ttg.local_alloc that
+/// owns the storage is reached. Returns an empty Value when the chain leaves
+/// the locally analysable region (function argument, opaque user, ...).
+static Value traceToLocalAlloc(Value v, unsigned depth = 0) {
+  if (!v || depth > 32)
+    return Value();
+  Operation *def = v.getDefiningOp();
+  if (!def) {
+    auto arg = dyn_cast<BlockArgument>(v);
+    if (!arg)
+      return Value();
+    Block *block = arg.getOwner();
+    auto forOp = dyn_cast<scf::ForOp>(block->getParentOp());
+    if (!forOp || forOp.getBody() != block)
+      return Value();
+    unsigned idx = arg.getArgNumber();
+    if (idx == 0) // induction variable
+      return Value();
+    if (Value root = traceToLocalAlloc(forOp.getInitArgs()[idx - 1], depth + 1))
+      return root;
+    auto yield = cast<scf::YieldOp>(block->getTerminator());
+    return traceToLocalAlloc(yield.getOperand(idx - 1), depth + 1);
+  }
+
+  if (isa<triton::gpu::LocalAllocOp>(def))
+    return v;
+
+  // if/else results: resolve both branches when present; without an else
+  // there is only one path, so follow the then branch.
+  if (auto ifOp = dyn_cast<scf::IfOp>(def)) {
+    unsigned resIdx = cast<OpResult>(v).getResultNumber();
+    auto thenYield =
+        cast<scf::YieldOp>(ifOp.getThenRegion().front().getTerminator());
+    Value thenRoot = traceToLocalAlloc(thenYield.getOperand(resIdx), depth + 1);
+    if (ifOp.getElseRegion().empty())
+      return thenRoot;
+    auto elseYield =
+        cast<scf::YieldOp>(ifOp.getElseRegion().front().getTerminator());
+    Value elseRoot = traceToLocalAlloc(elseYield.getOperand(resIdx), depth + 1);
+    return (thenRoot && thenRoot == elseRoot) ? thenRoot : Value();
+  }
+
+  if (def->getNumResults() != 1 || def->getNumOperands() < 1)
+    return Value();
+
+  // Ops that only forward the underlying storage.
+  if (isa<triton::LoadOp, triton::gpu::ConvertLayoutOp,
+          triton::gpu::LocalLoadOp, triton::gpu::MemDescIndexOp,
+          triton::gpu::MemDescSubsliceOp, triton::gpu::MemDescTransOp,
+          triton::gpu::MemDescReshapeOp, triton::gcu::MemDescToPtrOp>(def))
+    return traceToLocalAlloc(def->getOperand(0), depth + 1);
+
+  // TLE ops that source a shared-memory buffer (pointer views, pipe slots).
+  StringRef name = def->getName().getStringRef();
+  if (name == "tle.local_pointers" || name == "tle.remote_pointers" ||
+      name == "tle.pipe.reader_wait" || name == "tle.pipe.writer_acquire")
+    return traceToLocalAlloc(def->getOperand(0), depth + 1);
+
+  return Value();
+}
+
+/// Mark the SMEM allocations feeding a dot as cluster-shared: left operand on
+/// the cluster y axis, right operand on the cluster x axis.
+static void markClusterSharedDotOperands(gpu::GPUModuleOp module,
+                                         unsigned clusterDimX,
+                                         unsigned clusterDimY) {
+  if (clusterDimX <= 1 && clusterDimY <= 1)
+    return;
+  MLIRContext *ctx = module.getContext();
+  module.walk([&](triton::DotOp dot) {
+    Value lhsRoot = traceToLocalAlloc(dot.getA());
+    Value rhsRoot = traceToLocalAlloc(dot.getB());
+    // Both operands must be SMEM-backed, and must not share one allocation.
+    if (!lhsRoot || !rhsRoot || lhsRoot == rhsRoot)
+      return;
+    auto mark = [&](Value root, StringRef axis) {
+      Operation *alloc = root.getDefiningOp();
+      if (!alloc || alloc->hasAttr("ttg.local_alloc.mesh_share"))
+        return;
+      LLVM_DEBUG(llvm::dbgs()
+                 << "[tle-to-triton-gcu] cluster-shared dot operand " << axis
+                 << " on " << *alloc << "\n");
+      alloc->setAttr("ttg.local_alloc.mesh_share", BoolAttr::get(ctx, true));
+      alloc->setAttr("ttg.local_alloc.mesh_axis", StringAttr::get(ctx, axis));
+    };
+    mark(lhsRoot, "cluster_y");
+    mark(rhsRoot, "cluster_x");
+  });
 }
 
 /// Collect all tle.local_pointers result values and their derived values
@@ -2457,6 +2560,11 @@ struct TleToTritonGCUPass
   void runOnOperation() override {
     auto module = getOperation();
     MLIRContext *ctx = &getContext();
+
+    // Step 0: Mark the SMEM buffers feeding a dot as cluster-shared. Runs on
+    // the original IR so the operand chain (local_pointers / pipe slots) is
+    // still traceable back to ttg.local_alloc.
+    markClusterSharedDotOperands(module, clusterDimX, clusterDimY);
 
     // Step 1: Canonicalize tle.local_pointers - extract memdesc view ops
     // (memdesc_index, memdesc_subslice, memdesc_trans, memdesc_reshape).
