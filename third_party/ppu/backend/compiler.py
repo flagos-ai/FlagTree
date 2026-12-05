@@ -456,11 +456,14 @@ class PPUBackend(BaseBackend):
     def _add_assign_latencies(pm, opt):
         """assign_latencies, then the merge of the duplicate loads, with the FlagTree switches.
 
-        FLAGTREE_PIPELINE_ENHANCE=0 restores the upstream TTGIR pipelining (the
-        index prefetch and the load merge); otherwise each switch follows its
-        HGGCOptions field. The two fields keep the defaults of the NVIDIA
-        backend, so the index prefetch stays the upstream one unless a kernel
-        asks for False, while the merge runs by default.
+        FLAGTREE_PIPELINE_ENHANCE=0 restores the upstream passes of this
+        backend (the index prefetch and the load merge); otherwise each switch
+        follows its HGGCOptions field. The knob does not reach the operator
+        side: the fields stay on HGGCOptions, so a launch rule that keys off
+        them (the num_stages rules of FlagGems-vllm) keeps applying. The two
+        fields keep the defaults of the NVIDIA backend, so the index prefetch
+        stays the upstream one unless a kernel asks for False, while the merge
+        runs by default.
 
         A build without __FLAGTREE_PIPELINE_ENHANCE__ only has the upstream
         passes, so the merge is skipped and the per-kernel fields have no
