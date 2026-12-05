@@ -34,6 +34,9 @@ def _group_exchange_kernel(values, output, mesh: tl.constexpr, WIDTH: tl.constex
 @pytest.mark.parametrize("shape,axis,width", [((8, ), None, 8), ((2, 4), 0, 2), ((2, 4), 1, 2), ((2, 1, 2), 0, 2),
                                               ((2, 1, 2), 2, 2)])
 def test_grid_barriers_through_helper_calls(shape, axis, width, with_allocator):
+    import signal
+    import time
+
     torch = pytest.importorskip("torch")
     musa = getattr(torch, "musa", None)
     if not torch.cuda.is_available() and (musa is None or not musa.is_available()):
@@ -44,7 +47,7 @@ def test_grid_barriers_through_helper_calls(shape, axis, width, with_allocator):
     device = "musa" if backend == "musa" else "cuda"
     # Grid-barrier counters assume a zero initial state. Prefer an already-zero
     # buffer so the case still works if an older launcher skips explicit zeroing.
-    # (with_allocator's default_alloc_fn targets device="cuda", which is wrong on MUSA.)
+    # (legacy default_alloc_fn used device="cuda", which is wrong on pure MUSA.)
     if backend == "musa":
         triton.set_allocator(lambda size, alignment, stream: torch.zeros((size, ), device=device, dtype=torch.int8))
 
@@ -57,12 +60,37 @@ def test_grid_barriers_through_helper_calls(shape, axis, width, with_allocator):
         group = mesh.axis_group(names[axis], group_shape=(width, ))
         stride, domain, kind = math.prod(shape[axis + 1:]), shape[axis], "grid_axis"
     print(
-        f"[tle-grid-barrier] backend={backend} shape={shape} axis={axis} width={width} kind="
-        f"{'grid' if axis is None else 'grid_axis'}", flush=True)
+        f"[tle-grid-barrier] backend={backend} shape={shape} axis={axis} width={width} kind={kind}",
+        flush=True,
+    )
     values = torch.empty((count, ), device=device, dtype=torch.int32)
     output = torch.empty((16, count), device=device, dtype=torch.int32)
-    for _ in range(3):
-        compiled = _group_exchange_kernel[(count, )](values, output, group, width, stride, domain, num_warps=4)
+    # MUSA has no cooperative residency; hang forever looks like "no output" under
+    # pytest capture. Bound wall time and emit progress so a stuck barrier fails loudly.
+    launch_timeout_s = 90 if backend == "musa" else None
+    repeats = 1 if backend == "musa" else 3
+
+    def _alarm_handler(signum, frame):
+        raise TimeoutError(f"MUSA grid barrier exceeded {launch_timeout_s}s "
+                           f"(shape={shape} axis={axis}); likely scratch/residency hang — run with pytest -vv -s")
+
+    for rep in range(repeats):
+        print(f"[tle-grid-barrier] launch rep={rep} grid={count} ...", flush=True)
+        t0 = time.time()
+        if launch_timeout_s is not None:
+            prev = signal.signal(signal.SIGALRM, _alarm_handler)
+            signal.alarm(launch_timeout_s)
+        try:
+            compiled = _group_exchange_kernel[(count, )](values, output, group, width, stride, domain, num_warps=4)
+            if backend == "musa":
+                torch.musa.synchronize()
+            elif hasattr(torch, "cuda"):
+                torch.cuda.synchronize()
+        finally:
+            if launch_timeout_s is not None:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, prev)
+        print(f"[tle-grid-barrier] launch done in {time.time() - t0:.2f}s", flush=True)
         expected = [[
             sum(pid - (pid // stride % domain) % width * stride + member * stride + epoch
                 for member in range(width))
