@@ -1,6 +1,22 @@
 # flagtree tle
 import triton.language.core as tl
 
+
+class range(tl.range):
+    """TLE extension of :func:`triton.language.range` for Ascend loops.
+
+    ::param loop_vectorize_factor: Number of independent iterations to vectorize
+        together. Must be a compile-time integer and a positive power of two.
+    """
+
+    def __init__(self, arg1, arg2=None, step=None, num_stages=None, loop_unroll_factor=None,
+                 disallow_acc_multi_buffer=False, flatten=False, warp_specialize=False, disable_licm=False,
+                 loop_vectorize_factor=None):
+        super().__init__(arg1, arg2, step, num_stages, loop_unroll_factor, disallow_acc_multi_buffer, flatten,
+                         warp_specialize, disable_licm)
+        self.loop_vectorize_factor = loop_vectorize_factor
+
+
 # -----------------------
 # Non-Atomic Memory Operations
 # -----------------------
