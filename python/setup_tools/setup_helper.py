@@ -41,7 +41,7 @@ from .utils import DIST_DEV_MODE
 downloader = utils.tools.DownloadManager()
 configs = configs
 flagtree_backend = configs.flagtree_backend
-FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "hcu", "enflame"}
+FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "hcu", "enflame", "mthreads"}
 
 
 def get_console_colors() -> Tuple[str, str]:
@@ -937,10 +937,6 @@ if flagtree_backend == "ascend":
    FlagCX is a third-party library adopted by the tle distributed system,
    refer to https://github.com/flagos-ai/FlagCX
 '''
-
-relocate_flagcx = get_hook_instance("relocate_flagcx")
-if relocate_flagcx:
-    relocate_flagcx()
 
 flagcx_wheel = PathFinder.find_spec("flagcx", sys.path)
 flagcx_backend = flagtree_backend or "nvidia"
