@@ -42,9 +42,11 @@ def test_grid_barriers_through_helper_calls(shape, axis, width, with_allocator):
     if backend not in ("cuda", "hip", "musa"):
         pytest.skip("requires CUDA, HIP or MUSA grid barrier lowering")
     device = "musa" if backend == "musa" else "cuda"
-    # Driver zeroes scratch after allocate; return a tensor that supports zero_().
+    # Grid-barrier counters assume a zero initial state. Prefer an already-zero
+    # buffer so the case still works if an older launcher skips explicit zeroing.
+    # (with_allocator's default_alloc_fn targets device="cuda", which is wrong on MUSA.)
     if backend == "musa":
-        triton.set_allocator(lambda size, alignment, stream: torch.empty((size, ), device=device, dtype=torch.int8))
+        triton.set_allocator(lambda size, alignment, stream: torch.zeros((size, ), device=device, dtype=torch.int8))
 
     names = tuple(f"block_{i}" for i in range(len(shape)))
     mesh = tle.device_mesh({"block": list(zip(names, shape))})
@@ -54,6 +56,9 @@ def test_grid_barriers_through_helper_calls(shape, axis, width, with_allocator):
     else:
         group = mesh.axis_group(names[axis], group_shape=(width, ))
         stride, domain, kind = math.prod(shape[axis + 1:]), shape[axis], "grid_axis"
+    print(
+        f"[tle-grid-barrier] backend={backend} shape={shape} axis={axis} width={width} kind="
+        f"{'grid' if axis is None else 'grid_axis'}", flush=True)
     values = torch.empty((count, ), device=device, dtype=torch.int32)
     output = torch.empty((16, count), device=device, dtype=torch.int32)
     for _ in range(3):
