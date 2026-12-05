@@ -369,7 +369,11 @@ struct DistributedBarrierOpConversion
         // MUSA: same as atom add — no acquire (AtomicFence).
         load.setOrdering(isMusa() ? LLVM::AtomicOrdering::monotonic
                                   : LLVM::AtomicOrdering::acquire);
-        if (isHCU())
+        // MUSA needs musa_device scope so polls observe arrivals from other
+        // CTAs.
+        if (isMusa())
+          load.setSyncscope("musa_device");
+        else if (isHCU())
           load.setSyncscope("agent");
         load.setAlignment(4);
         return load;
