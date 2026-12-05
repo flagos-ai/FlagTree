@@ -865,6 +865,9 @@ class MUSAOptions:
     cluster_dims: tuple = (1, 1, 1)  # flagtree mthreads3.2
     enable_fp_fusion: bool = True
     launch_cooperative_grid: bool = False
+    # MP31 has no cooperative-launch API; mesh grid/grid_axis barriers use an
+    # ordinary launch plus zeroed global-scratch counters instead.
+    supports_cooperative_grid: bool = False
     supported_fp8_dtypes: Tuple[str, ...] = ("fp8e5", )
     supported_fp8_storage_dtypes: Tuple[str, ...] = ("fp8e5", )
     supported_fp8_cast_dtypes: Tuple[str, ...] = ()
@@ -1331,6 +1334,11 @@ class MUSABackend(BaseBackend):
         pm.run(mod, "make_ttgir")
         metadata["uses_sqmma"] = _module_uses_sqmma(mod)
         metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
+        # launch_cooperative_grid may be toggled during frontend mesh/barrier
+        # lowering; refresh metadata like nvidia so the launcher sees False on
+        # MUSA (supports_cooperative_grid=False).
+        metadata["launch_cooperative_grid"] = opt.launch_cooperative_grid
+        metadata["cluster_dims"] = tuple(opt.cluster_dims)
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 

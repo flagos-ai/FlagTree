@@ -31,32 +31,46 @@ def _group_exchange_kernel(values, output, mesh: tl.constexpr, WIDTH: tl.constex
 
 
 @pytest.mark.skip_if_tle_unsupported("distributed_barrier")
-@pytest.mark.parametrize("shape,axis,width", [((2, 4), 0, 2), ((2, 4), 1, 2), ((2, 1, 2), 0, 2), ((2, 1, 2), 2, 2)])
-def test_grid_axis_groups_through_helper_calls(shape, axis, width, with_allocator):
+@pytest.mark.parametrize("shape,axis,width", [((8, ), None, 8), ((2, 4), 0, 2), ((2, 4), 1, 2), ((2, 1, 2), 0, 2),
+                                              ((2, 1, 2), 2, 2)])
+def test_grid_barriers_through_helper_calls(shape, axis, width, with_allocator):
     torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("requires a CUDA or HIP device")
+    musa = getattr(torch, "musa", None)
+    if not torch.cuda.is_available() and (musa is None or not musa.is_available()):
+        pytest.skip("requires a CUDA, HIP or MUSA device")
     backend = triton.runtime.driver.active.get_current_target().backend
-    if backend not in ("cuda", "hip"):
-        pytest.skip("requires CUDA or HIP grid barrier lowering")
+    if backend not in ("cuda", "hip", "musa"):
+        pytest.skip("requires CUDA, HIP or MUSA grid barrier lowering")
+    device = "musa" if backend == "musa" else "cuda"
+    # Driver zeroes scratch after allocate; return a tensor that supports zero_().
+    if backend == "musa":
+        triton.set_allocator(lambda size, alignment, stream: torch.empty((size, ), device=device, dtype=torch.int8))
+
     names = tuple(f"block_{i}" for i in range(len(shape)))
     mesh = tle.device_mesh({"block": list(zip(names, shape))})
-    group = mesh.axis_group(names[axis], group_shape=(width, ))
     count = math.prod(shape)
-    stride = math.prod(shape[axis + 1:])
-    values = torch.empty((count, ), device="cuda", dtype=torch.int32)
-    output = torch.empty((16, count), device="cuda", dtype=torch.int32)
+    if axis is None:
+        group, stride, domain, kind = mesh, 1, count, "grid"
+    else:
+        group = mesh.axis_group(names[axis], group_shape=(width, ))
+        stride, domain, kind = math.prod(shape[axis + 1:]), shape[axis], "grid_axis"
+    values = torch.empty((count, ), device=device, dtype=torch.int32)
+    output = torch.empty((16, count), device=device, dtype=torch.int32)
     for _ in range(3):
-        compiled = _group_exchange_kernel[(count, )](values, output, group, width, stride, shape[axis], num_warps=4)
+        compiled = _group_exchange_kernel[(count, )](values, output, group, width, stride, domain, num_warps=4)
         expected = [[
-            sum(pid - (pid // stride % shape[axis]) % width * stride + member * stride + epoch
+            sum(pid - (pid // stride % domain) % width * stride + member * stride + epoch
                 for member in range(width))
             for pid in range(count)
         ]
                     for epoch in range(16)]
         torch.testing.assert_close(output.cpu(), torch.tensor(expected, dtype=torch.int32), rtol=0, atol=0)
-    assert compiled.metadata.launch_cooperative_grid
-    assert 'group_kind = "grid_axis"' in compiled.asm["ttgir"]
+    # CUDA/HIP use cooperative launch; MUSA falls back to ordinary launch.
+    if backend == "musa":
+        assert not compiled.metadata.launch_cooperative_grid
+    else:
+        assert compiled.metadata.launch_cooperative_grid
+    assert f'group_kind = "{kind}"' in compiled.asm["ttgir"]
     if backend == "cuda":
         assert "atom.add.release.gpu.u32" in compiled.asm["ptx"]
     else:
