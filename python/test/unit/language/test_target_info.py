@@ -1,4 +1,5 @@
 import importlib.util
+import warnings
 from pathlib import Path
 
 import pytest
@@ -54,3 +55,16 @@ def test_triton_kernels_reexports_is_hip_gfx1250():
         assert getattr(kernels_target_info, name) is getattr(target_info, name)
         assert name in kernels_target_info.__all__
 
+
+def test_compiling_for_gfx1250_warns_that_flagtree_does_not_support_it():
+    amd = pytest.importorskip("triton.backends.amd.compiler")
+    with pytest.warns(RuntimeWarning, match=r"FlagTree does not support gfx1250 \(CDNA5\)"):
+        amd.HIPOptions(arch="gfx1250")
+
+
+@pytest.mark.parametrize("arch", ["gfx1201", "gfx1100", "gfx950", "gfx942"])
+def test_supported_amd_targets_do_not_warn(arch):
+    amd = pytest.importorskip("triton.backends.amd.compiler")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        amd.HIPOptions(arch=arch)
