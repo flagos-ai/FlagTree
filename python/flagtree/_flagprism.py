@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 from importlib import import_module
+from math import prod
 from threading import RLock
 from typing import Any
 
@@ -223,10 +224,18 @@ def transform_backend_artifact(backend, stage, value, metadata, options):
     return value
 
 
-def profile_launch_validator(allocator_slot):
-    """Only the active FlagPrism allocator receives pre-allocation launch geometry."""
-    allocator = allocator_slot.get() if allocator_slot is not None else None
-    return allocator.validate_launch if is_recording_hook(allocator) else None
+def allocate_recording_scratch(allocator_slot, metadata, function, grid, stream):
+    """Validate and allocate a FlagPrism buffer through a single allocator snapshot."""
+    allocator = allocator_slot.get()
+    mode = getattr(metadata, "instrumentation_mode", None)
+    if not mode or not is_recording_hook(allocator) or getattr(allocator, "recording_mode", None) != mode:
+        raise RuntimeError("This kernel requires an active FlagPrism allocator for its compiled recording mode")
+    size = metadata.profile_scratch_size
+    alignment = metadata.profile_scratch_align
+    num_ctas = getattr(metadata, "num_ctas", 1)
+    allocator.validate_launch(function=function, grid=grid, scratch_size=size, alignment=alignment, num_ctas=num_ctas,
+                              stream=stream)
+    return allocator(prod(grid) * num_ctas * size, alignment, stream)
 
 
 def transform_optimized_llvm(instrumentation, text: str, metadata: dict[str, Any]) -> str:
@@ -236,8 +245,8 @@ def transform_optimized_llvm(instrumentation, text: str, metadata: dict[str, Any
     result = instrumentation.transform_optimized_llvm(text, metadata)
     if not isinstance(result, str) or not result.strip():
         raise RuntimeError("Optimized LLVM transform must return nonempty text")
-    # Ordinary launches never consult the recording allocator.
-    metadata["flagprism_recorded"] = True
+    if metadata.get("profile_scratch_size", 0) > 0 and "flagprism_recorded" not in metadata:
+        raise ComponentCompatibilityError("The FlagPrism recorder must declare ownership of its scratch buffer")
     return result
 
 

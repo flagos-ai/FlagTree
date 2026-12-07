@@ -816,7 +816,7 @@ class CudaLauncher(object):
         self.launch = wrap_handle_tensordesc(mod.launch, signature, tensordesc_meta)
         self.global_scratch_size = metadata.global_scratch_size
         self.global_scratch_align = metadata.global_scratch_align
-        self._flagprism_recorded = getattr(metadata, "flagprism_recorded", False)
+        self._flagprism_recorded = getattr(metadata, "flagprism_recorded", False) and metadata.profile_scratch_size > 0
         self.profile_scratch_size = metadata.profile_scratch_size
         self.profile_scratch_align = metadata.profile_scratch_align
         self.launch_cooperative_grid = metadata.launch_cooperative_grid
@@ -836,10 +836,9 @@ class CudaLauncher(object):
         # ``launch`` so each debugger prepare/launch cycle allocates exactly
         # once and appends hidden arguments after user arguments.
         def launch(hidden_args=()):
-            if self._flagprism_recorded and (validate := _flagprism.profile_launch_validator(
-                    _allocation._profile_allocator)):
-                validate(function=function, grid=(gridX, gridY, gridZ), scratch_size=self.profile_scratch_size,
-                         alignment=self.profile_scratch_align, num_ctas=self.num_ctas, stream=stream)
+            if self._flagprism_recorded:
+                profile_scratch = _flagprism.allocate_recording_scratch(_allocation._profile_allocator, self.metadata,
+                                                                        function, (gridX, gridY, gridZ), stream)
             global_scratch = allocate_scratch(self.global_scratch_size, self.global_scratch_align,
                                               _allocation._allocator)
             # begin flagtree tle
@@ -855,8 +854,9 @@ class CudaLauncher(object):
                     fill_ = getattr(global_scratch, "fill_", None)
                     if callable(fill_):
                         fill_(0)
-            profile_scratch = allocate_scratch(self.profile_scratch_size, self.profile_scratch_align,
-                                               _allocation._profile_allocator)
+            if not self._flagprism_recorded:
+                profile_scratch = allocate_scratch(self.profile_scratch_size, self.profile_scratch_align,
+                                                   _allocation._profile_allocator)
             self.launch(gridX, gridY, gridZ, stream, function, self.launch_cooperative_grid, self.launch_pdl,
                         global_scratch, profile_scratch, *args, *hidden_args)
             # end flagtree tle

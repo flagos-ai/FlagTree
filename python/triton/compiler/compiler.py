@@ -399,7 +399,8 @@ def compile(src, target=None, options=None, _env_vars=None):
     try:
         run_stages(module)
     except ReplaceLowering as e:
-        metadata.update(e.metadata)
+        # ReplaceLowering supplies the winning candidate's full metadata, including FlagPrism records.
+        metadata = e.metadata
 
         def replay(product):
             return lambda src, metadata: product

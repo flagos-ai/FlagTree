@@ -424,8 +424,8 @@ def make_gcuir(mod, metadata, options):
 
     if not debug_enabled:
         return pm.run(patched_mod)
-    for name in _flagprism.transform_backend_artifact("gcu", "gcuir_print_passes", [], metadata, options):
-        pm.add_pass("flagprism-" + name)
+    if _flagprism.transform_backend_artifact("gcu", "print_debug_info", False, metadata, options):
+        pm.add_pass("flagprism-mlir-print-debuginfo")
     return _flagprism.transform_backend_artifact("gcu", "gcuir", pm.run(patched_mod), metadata, options)
 
 

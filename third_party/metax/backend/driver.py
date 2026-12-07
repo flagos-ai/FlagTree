@@ -497,7 +497,7 @@ class MacaLauncher(object):
         self.launch = _wrap_tensor_descriptors(mod.launch, signature)
         self.global_scratch_size = metadata.global_scratch_size
         self.global_scratch_align = metadata.global_scratch_align
-        self._flagprism_recorded = getattr(metadata, "flagprism_recorded", False)
+        self._flagprism_recorded = getattr(metadata, "flagprism_recorded", False) and metadata.profile_scratch_size > 0
         self.profile_scratch_size = metadata.profile_scratch_size
         self.profile_scratch_align = metadata.profile_scratch_align
 
@@ -517,14 +517,14 @@ class MacaLauncher(object):
         #                                    _allocation._profile_allocator)
         # self.launch(gridX, gridY, gridZ, stream, function, global_scratch, profile_scratch, *args)
         def launch(hidden_args=()):
-            if self._flagprism_recorded and (validate := _flagprism.profile_launch_validator(
-                    _allocation._profile_allocator)):
-                validate(function=function, grid=(gridX, gridY, gridZ), scratch_size=self.profile_scratch_size,
-                         alignment=self.profile_scratch_align, num_ctas=self.num_ctas, stream=stream)
+            if self._flagprism_recorded:
+                profile_scratch = _flagprism.allocate_recording_scratch(_allocation._profile_allocator, self.metadata,
+                                                                        function, (gridX, gridY, gridZ), stream)
             global_scratch = allocate_scratch(self.global_scratch_size, self.global_scratch_align,
                                               _allocation._allocator)
-            profile_scratch = allocate_scratch(self.profile_scratch_size, self.profile_scratch_align,
-                                               _allocation._profile_allocator)
+            if not self._flagprism_recorded:
+                profile_scratch = allocate_scratch(self.profile_scratch_size, self.profile_scratch_align,
+                                                   _allocation._profile_allocator)
             self.launch(gridX, gridY, gridZ, stream, function, global_scratch, profile_scratch, *args, *hidden_args)
 
         # if not bool(getattr(self.metadata, "debug_enabled", False)):
