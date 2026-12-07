@@ -145,13 +145,21 @@ def pipe(
         raise ValueError(f"tle.pipe scope must be 'cluster' or 'cta', got {scope!r}")
     if scope == "cluster":
         # Only the Enflame backend implements the cross-CTA commit/wait/release
-        # handoff a cluster pipe needs. Other backends would lower it to a
-        # CTA-local channel a peer CTA can never observe, so reject up front.
+        # handoff a cluster pipe needs, and only its GCU400/410 pipeline
+        # registers the pipe lowering (gcu300/gcu500 do not). Other backends
+        # would lower it to a CTA-local channel a peer CTA can never observe,
+        # so reject up front. The build marker alone cannot tell gcu300 from
+        # gcu400, so also consult the compilation target's arch. Synthetic
+        # frontend-test builders carry no options; fall back to the marker
+        # there rather than rejecting a target we cannot inspect.
         from triton import _flagtree_backend
         backend = getattr(_flagtree_backend, "FLAGTREE_BACKEND", "")
-        if backend != "enflame":
-            raise ValueError("tle.pipe scope='cluster' is only supported on the Enflame (GCU400/410) backend; "
-                             f"current FLAGTREE_BACKEND is {backend!r}")
+        options = getattr(_semantic.builder, "options", None)
+        arch = getattr(options, "arch", None)
+        enflame_pipe_arch = arch is None or arch in ("gcu400", "gcu410")
+        if backend != "enflame" or not enflame_pipe_arch:
+            raise ValueError("tle.pipe scope='cluster' is only supported on the Enflame (GCU400/410) pipe pipeline; "
+                             f"current FLAGTREE_BACKEND is {backend!r}, target arch is {arch!r}")
     if name is not None and not isinstance(name, str):
         raise ValueError(f"tle.pipe name must be a string or None, got {type(name).__name__}")
     if not isinstance(one_shot, bool):

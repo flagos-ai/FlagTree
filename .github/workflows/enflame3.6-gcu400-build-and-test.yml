@@ -115,8 +115,15 @@ jobs:
               --ignore=python/test/tle/unit/test_tle_gather_axis_codegen.py \
               --ignore=python/test/tle/integration/test_tle_shared_arena_alignment.py
 
-          ## enflame tle unit test
-          python3 -m pytest third_party/enflame/python/test/tle/unit/test_tle.py::TestPipeFrontend::test_pipe_rejects_invalid_scope
+          ## enflame tle unit test: cluster-scope arch gate (mock target arch)
+          python3 -m pytest \
+              third_party/enflame/python/test/tle/unit/test_tle.py::TestPipeFrontend::test_pipe_cluster_scope_uses_compilation_target_arch \
+              third_party/enflame/python/test/tle/unit/test_tle.py::TestPipeFrontend::test_pipe_cluster_scope_falls_back_to_build_marker_without_arch \
+              third_party/enflame/python/test/tle/unit/test_tle.py::TestPipeFrontend::test_pipe_rejects_invalid_scope
+
+          ## enflame tle unit test: warp_specialize with constexpr device_mesh
+          python3 -m pytest \
+              third_party/enflame/python/test/tle/unit/test_tle_warp_specialize_constexpr_mesh.py
 
           ## tle raw test
           # python3 -m pytest third_party/enflame/python/test/tle/raw \

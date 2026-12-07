@@ -23,6 +23,7 @@ import torch
 import triton
 import importlib.util
 import inspect
+import types
 import triton.language as tl
 import triton.experimental.tle.language as tle
 #import triton.experimental.tle.mega as tlem
@@ -927,6 +928,45 @@ class TestPipeFrontend:
 
         with pytest.raises(ValueError, match="scope must be 'cluster' or 'cta'"):
             tle.pipe(capacity=4, scope="device", a=a, _semantic=semantic)
+
+    def test_pipe_cluster_scope_uses_compilation_target_arch(self, monkeypatch):
+        from triton import _flagtree_backend
+
+        a, semantic = self._make_buffer([4, 16])
+
+        def set_arch(arch):
+            semantic.builder.options = types.SimpleNamespace(arch=arch)
+
+        # Non-Enflame builds reject cluster scope regardless of the target arch.
+        monkeypatch.setattr(_flagtree_backend, "FLAGTREE_BACKEND", "nvidia")
+        set_arch("gcu400")
+        with pytest.raises(ValueError, match="only supported on the Enflame"):
+            tle.pipe(capacity=4, scope="cluster", a=a, _semantic=semantic)
+
+        # GCU300/500 do not register the pipe lowering: the build marker alone
+        # would accept them, so the target arch must be checked too.
+        monkeypatch.setattr(_flagtree_backend, "FLAGTREE_BACKEND", "enflame")
+        for arch in ("gcu300", "gcu500"):
+            set_arch(arch)
+            with pytest.raises(ValueError, match="only supported on the Enflame"):
+                tle.pipe(capacity=4, scope="cluster", a=a, _semantic=semantic)
+
+        # GCU400/410 register add_tle_lower_pipe_to_gcuws: accept.
+        for arch in ("gcu400", "gcu410"):
+            set_arch(arch)
+            pipe = tle.pipe(capacity=4, scope="cluster", a=a, _semantic=semantic)
+            assert pipe.scope == "cluster"
+
+    def test_pipe_cluster_scope_falls_back_to_build_marker_without_arch(self, monkeypatch):
+        from triton import _flagtree_backend
+
+        a, semantic = self._make_buffer([4, 16])
+        # Synthetic frontend-test builders carry no compilation options.
+        assert not hasattr(semantic.builder, "options")
+
+        monkeypatch.setattr(_flagtree_backend, "FLAGTREE_BACKEND", "enflame")
+        pipe = tle.pipe(capacity=4, scope="cluster", a=a, _semantic=semantic)
+        assert pipe.scope == "cluster"
 
     def test_pipe_rejects_dynamic_or_invalid_capacity(self):
         a, semantic = self._make_buffer([4, 16])
