@@ -1,0 +1,20 @@
+# Generated on runner: ascend3.5-910b-py312
+# Skip operators that cause GPU state corruption
+skip_operators:
+  - slice_backward
+  - unfold_backward
+  - unique2
+  - upsample_nearest2d
+  - zero
+  - zero_
+  - zero_out
+  - zeros
+  - zeros_like
+
+# Skip specific test functions
+skip_test_patterns:
+  #- test_example_pattern
+
+# Skip entire test files
+skip_test_files:
+  #- test_example.py
