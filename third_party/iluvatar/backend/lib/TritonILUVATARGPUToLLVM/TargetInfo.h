@@ -11,8 +11,9 @@ public:
   explicit TargetInfo(std::string arch) : arch(std::move(arch)) {}
 
   StringRef getArch() const { return arch; }
-
-  ISAFamily getISAFamily() const { return deduceISAFamily(arch); }
+  gpu::CorexGeneration getCorexGeneration() const {
+    return deduceCorexGeneration(arch);
+  }
 
   int getWarpSize() const;
 

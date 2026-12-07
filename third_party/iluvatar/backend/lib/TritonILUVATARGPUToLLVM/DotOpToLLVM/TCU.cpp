@@ -16,6 +16,8 @@ namespace {
 
 using ValueTable = std::map<std::pair<int, int>, Value>;
 
+static bool isFp8Ty(Type t) { return isa<Float8E4M3FNType, Float8E5M2Type>(t); }
+
 // Element coordinate reached by register index `reg` with lane/warp/block = 0.
 // Deriving repeat positions from the layout is deliberate: the order in which
 // repeat bits sit in the register basis differs between A, B and the
@@ -65,6 +67,22 @@ ValueTable extractLoadedOperand(Value llStruct, RankedTensorType operandTy,
   ValueTable rcds;
   SmallVector<Value> elems = unpackLLElements(loc, llStruct, rewriter);
 
+  bool packedAsI32 = elemsPerTCUPack == 8 && !elems.empty() &&
+                     static_cast<int>(elems.size()) == repOuter * repK * 2;
+  if (packedAsI32) {
+    Type v2i32Ty = vec_ty(i32_ty, 2);
+    int offset = 0;
+    for (int outer = 0; outer < repOuter; ++outer) {
+      for (int k = 0; k < repK; ++k) {
+        Value pack = b.undef(v2i32Ty);
+        pack = b.insert_element(v2i32Ty, pack, elems[offset++], b.i32_val(0));
+        pack = b.insert_element(v2i32Ty, pack, elems[offset++], b.i32_val(1));
+        rcds[{outer, k}] = pack;
+      }
+    }
+    return rcds;
+  }
+
   assert(static_cast<int>(elems.size()) == repOuter * repK * elemsPerTCUPack &&
          "unexpected number of scalar TCU operand values");
 
@@ -77,10 +95,10 @@ ValueTable extractLoadedOperand(Value llStruct, RankedTensorType operandTy,
   assert(static_cast<int>(byCoord.size()) == repOuter * repK &&
          "TCU operand repeats do not tile the operand shape");
 
-  // Generic LinearLayout conversion provides scalar elements; pack them into
-  // x4/x8 operands consumed by the TCU intrinsic. The pack bits are the low
-  // register bits, so every `elemsPerTCUPack`-aligned index starts one pack.
-  Type packTy = vec_ty(operandTy.getElementType(), elemsPerTCUPack);
+  Type packElemTy = isFp8Ty(operandTy.getElementType())
+                        ? Type(i8_ty)
+                        : operandTy.getElementType();
+  Type packTy = vec_ty(packElemTy, elemsPerTCUPack);
   int rep = 0;
   for (auto &[coord, offset] : byCoord) {
     Value pack = b.undef(packTy);
@@ -90,26 +108,6 @@ ValueTable extractLoadedOperand(Value llStruct, RankedTensorType operandTy,
     ++rep;
   }
   return rcds;
-}
-
-std::pair<Value, RankedTensorType>
-getTCUOperand(Value operand, Value convertedOperand,
-              ConversionPatternRewriter &rewriter) {
-  auto operandTy = cast<RankedTensorType>(operand.getType());
-  if (operandTy.getElementType().isF16())
-    return {convertedOperand, operandTy};
-
-  auto extOp = operand.getDefiningOp<arith::ExtFOp>();
-  if (!extOp)
-    return {convertedOperand, operandTy};
-
-  auto sourceTy = dyn_cast<RankedTensorType>(extOp.getIn().getType());
-  if (!sourceTy || !sourceTy.getElementType().isF16())
-    return {convertedOperand, operandTy};
-
-  Value convertedSource = rewriter.getRemappedValue(extOp.getIn());
-  assert(convertedSource && "expected converted f16 TCU operand");
-  return {convertedSource, sourceTy};
 }
 
 } // namespace
@@ -125,29 +123,27 @@ LogicalResult convertTCU161616(triton::DotOp op, triton::DotOp::Adaptor adaptor,
   Value A = op.getA();
   Value B = op.getB();
   Value D = op.getResult();
-  auto [convertedA, ATensorTy] = getTCUOperand(A, adaptor.getA(), rewriter);
-  auto [convertedB, BTensorTy] = getTCUOperand(B, adaptor.getB(), rewriter);
-  if (ATensorTy.getElementType() != BTensorTy.getElementType()) {
-    // Mixed-dtype dots unify operands via extf before tt.dot. Only peel extf
-    // when both sides resolve to the same TCU operand type.
-    convertedA = adaptor.getA();
-    convertedB = adaptor.getB();
-    ATensorTy = cast<RankedTensorType>(A.getType());
-    BTensorTy = cast<RankedTensorType>(B.getType());
-  }
+  Value convertedA = adaptor.getA();
+  Value convertedB = adaptor.getB();
+  auto ATensorTy = cast<RankedTensorType>(A.getType());
+  auto BTensorTy = cast<RankedTensorType>(B.getType());
   auto DTensorTy = cast<RankedTensorType>(D.getType());
   auto mmaLayout = cast<IluvatarMmaEncodingAttr>(DTensorTy.getEncoding());
   auto ALayout = cast<DotOperandEncodingAttr>(ATensorTy.getEncoding());
   auto BLayout = cast<DotOperandEncodingAttr>(BTensorTy.getEncoding());
   Type elemTy = ATensorTy.getElementType();
+  Type bElemTy = BTensorTy.getElementType();
+  Type dElemTy = DTensorTy.getElementType();
+  bool isFp8 = isFp8Ty(elemTy);
 
-  assert(mmaLayout.isVolta() && "only Iluvatar TCU v1 is supported");
-  assert(ATensorTy.getElementType() == BTensorTy.getElementType() &&
-         ((DTensorTy.getElementType().isF32() &&
-           (elemTy.isF16() || elemTy.isBF16() || elemTy.isF32())) ||
-          (DTensorTy.getElementType().isInteger(32) && elemTy.isInteger(8))) &&
-         "TCU currently supports f16/bf16/f32 inputs with f32 accum and i8 "
-         "inputs with i32 accum");
+  assert(mmaLayout.isMR() && "only Iluvatar MR has a TCU dot lowering");
+  assert(((isFp8 && isFp8Ty(bElemTy) && (dElemTy.isF32() || dElemTy.isF16())) ||
+          (elemTy == bElemTy &&
+           ((dElemTy.isF32() &&
+             (elemTy.isF16() || elemTy.isBF16() || elemTy.isF32())) ||
+            (dElemTy.isInteger(32) && elemTy.isInteger(8))))) &&
+         "TCU currently supports f16/bf16/f32 inputs with f32 accum, i8 inputs "
+         "with i32 accum, and fp8 inputs with f32 or f16 accum");
   assert(ALayout.getOpIdx() == 0 && BLayout.getOpIdx() == 1 &&
          "unexpected Iluvatar TCU dot operand indices");
   // kRotate relabels the reduced K axis, which only cancels out if both
@@ -173,7 +169,7 @@ LogicalResult convertTCU161616(triton::DotOp op, triton::DotOp::Adaptor adaptor,
   int rep_n = bRep[2];
   assert(rep_k == bRep[1] && "A/B K repetitions must match");
 
-  int elemsPerTCUPack = elemTy.isInteger(8) ? 8 : 4;
+  int elemsPerTCUPack = elemTy.getIntOrFloatBitWidth() == 8 ? 8 : 4;
   ValueTable has =
       extractLoadedOperand(convertedA, ATensorTy, /*opIdx=*/0, rep_m, rep_k,
                            elemsPerTCUPack, loc, rewriter);
@@ -181,8 +177,6 @@ LogicalResult convertTCU161616(triton::DotOp op, triton::DotOp::Adaptor adaptor,
       extractLoadedOperand(convertedB, BTensorTy, /*opIdx=*/1, rep_n, rep_k,
                            elemsPerTCUPack, loc, rewriter);
 
-  // Initialize accumulators with external values. In Triton 3.6, the
-  // accumulator struct order is defined by LinearLayout unpacking.
   SmallVector<Value> acc = unpackLLElements(loc, adaptor.getC(), rewriter);
   assert(static_cast<int>(acc.size()) == rep_m * rep_n * 4 &&
          "unexpected number of TCU accumulator values");
@@ -197,9 +191,11 @@ LogicalResult convertTCU161616(triton::DotOp op, triton::DotOp::Adaptor adaptor,
   for (auto &[coord, offset] : accByCoord)
     accSlot.push_back(offset);
 
-  Type accElemTy = elemTy.isInteger(8) ? Type(i32_ty) : Type(f32_ty);
+  Type accElemTy = elemTy.isInteger(8)          ? Type(i32_ty)
+                   : (isFp8 && dElemTy.isF16()) ? Type(f16_ty)
+                                                : Type(f32_ty);
   Type elemX4Ty = vec_ty(accElemTy, 4);
-  StringRef intrinsic;
+  std::string intrinsic;
   if (elemTy.isInteger(8))
     intrinsic = "llvm.bi.matrix.mad.i32x4.i8x8";
   else if (elemTy.isF16())
@@ -208,12 +204,28 @@ LogicalResult convertTCU161616(triton::DotOp op, triton::DotOp::Adaptor adaptor,
     intrinsic = "llvm.bi.matrix.mad.f32x4.bf16x4";
   else if (elemTy.isF32())
     intrinsic = "llvm.bi.matrix.mad.f32x4.f32x4";
-  else
+  else if (isFp8) {
+    auto fmt = [](Type t) {
+      return isa<Float8E4M3FNType>(t) ? "e4m3" : "e5m2";
+    };
+    intrinsic = std::string("llvm.bi.matrix.mad.") +
+                (dElemTy.isF16() ? "f16" : "f32") + "." + fmt(elemTy) + "." +
+                fmt(bElemTy) + ".m16n16k32";
+  } else
     llvm_unreachable("unsupported Iluvatar TCU operand type");
 
   auto callMMA = [&](unsigned m, unsigned n, unsigned k) {
     Value ha = has.at({m, k});
     Value hb = hbs.at({n, k});
+    if (isFp8) {
+      Type v2i32Ty = vec_ty(i32_ty, 2);
+      ha = b.bitcast(ha, v2i32Ty);
+      hb = b.bitcast(hb, v2i32Ty);
+    } else if (elemTy.isInteger(8)) {
+      Type v8i8Ty = vec_ty(i8_ty, 8);
+      ha = b.bitcast(ha, v8i8Ty);
+      hb = b.bitcast(hb, v8i8Ty);
+    }
 
     Value accVec = b.undef(elemX4Ty);
     int accIdx = accSlot[m * rep_n + n];

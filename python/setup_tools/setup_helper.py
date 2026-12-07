@@ -41,7 +41,7 @@ from .utils import DIST_DEV_MODE
 downloader = utils.tools.DownloadManager()
 configs = configs
 flagtree_backend = configs.flagtree_backend
-FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "hcu", "enflame"}
+FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "hcu", "enflame", "mthreads"}
 
 
 def get_console_colors() -> Tuple[str, str]:
@@ -59,8 +59,8 @@ def get_flagtree_version(git_commit_hash_fn):
             return flagtree_ver
         return flagtree_ver + git_commit_hash_fn().replace("+", ".")
     if flagtree_backend:
-        return "0.7.0+" + flagtree_backend + git_commit_hash_fn().replace("+", ".")
-    return "0.7.0" + git_commit_hash_fn()
+        return "0.8.0+" + flagtree_backend + git_commit_hash_fn().replace("+", ".")
+    return "0.8.0" + git_commit_hash_fn()
 
 
 def get_long_description():
@@ -925,8 +925,9 @@ else:
     common_ir = common_ir.upper()
     common_ir_enabled = common_ir not in ("", "0", "OFF", "NO", "FALSE", "N", "IGNORE",
                                           "NOTFOUND") and not common_ir.endswith("-NOTFOUND")
-download_flagtree_third_party("flir", condition=common_ir_enabled or flagtree_backend in ("tsingmicro", "ascend"),
-                              required=True)
+download_flagtree_third_party(
+    "flir", condition=(common_ir_enabled or flagtree_backend in ("tsingmicro", "ascend")
+                       or (flagtree_backend == "evas" and not offline_build)), required=True)
 
 # The ascend backend links the BiShengIR dialects built from AscendNPU-IR.
 if flagtree_backend == "ascend":
@@ -936,10 +937,6 @@ if flagtree_backend == "ascend":
    FlagCX is a third-party library adopted by the tle distributed system,
    refer to https://github.com/flagos-ai/FlagCX
 '''
-
-relocate_flagcx = get_hook_instance("relocate_flagcx")
-if relocate_flagcx:
-    relocate_flagcx()
 
 flagcx_wheel = PathFinder.find_spec("flagcx", sys.path)
 flagcx_backend = flagtree_backend or "nvidia"

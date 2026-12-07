@@ -11,6 +11,7 @@ from triton.backends.mthreads._musa_arch import musa_capability_from_arch, musa_
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import DriverBase
 from triton.runtime import _allocation
+from triton.runtime._distributed import DistributedRtContext
 from triton.runtime.build import compile_module_from_src
 
 dirname = os.path.dirname(os.path.realpath(__file__))
@@ -826,6 +827,24 @@ class MusaLauncher(object):
         self.metadata = metadata
         self._debug_enabled = bool(getattr(metadata, "debug_launch_hidden_arg", False))
 
+        # flagtree tle distributed: match nvidia/iluvatar/enflame lite injection.
+        # add_params_for_distribution prepends two i64 params; jit.run supplies
+        # [ctx.comm_ptr, ctx.mem_ptr] (create_dist_tensor swap => mem, then comm).
+        # user_arg_count is recorded above, before this prepend, so debugger
+        # slices stay on the bound user args.
+        if DistributedRtContext().is_lite_mode:
+            ordered_types = [signature[key] for key in sorted(signature.keys())]
+            signature = {i: ty for i, ty in enumerate(["*i64", "*i64"] + ordered_types)}
+
+            def _shift_key(key):
+                if isinstance(key, tuple) and key:
+                    return (key[0] + 2, ) + key[1:]
+                return key + 2
+
+            constants = {_shift_key(k): v for k, v in constants.items()}
+            if ids["ids_of_const_exprs"]:
+                ids = {"ids_of_const_exprs": tuple(_shift_key(cst_key(k)) for k in ids["ids_of_const_exprs"])}
+
         ordered_sig_keys = sorted(signature.keys())
         self._signature_types = [signature[key] for key in ordered_sig_keys]
         self._has_structured_args = any(isinstance(ty, tuple) for ty in self._signature_types)
@@ -968,7 +987,19 @@ class MusaLauncher(object):
         grid_size = gridX * gridY * gridZ
         alloc_size = grid_size * int(self.global_scratch_size)
         alloc_fn = _allocation._allocator.get()
-        return alloc_fn(alloc_size, int(self.global_scratch_align), stream)
+        buf = alloc_fn(alloc_size, int(self.global_scratch_align), stream)
+        # Grid barriers assume a zeroed arrival counter on first use.
+        zero_ = getattr(buf, "zero_", None)
+        if callable(zero_):
+            zero_()
+        else:
+            fill_ = getattr(buf, "fill_", None)
+            if callable(fill_):
+                fill_(0)
+            else:
+                raise TypeError("global scratch allocator must return a buffer with zero_() or fill_() "
+                                "so grid barriers start from a cleared counter")
+        return buf
 
     def _set_and_keep_global_scratch(self, buf):
         if buf is None:

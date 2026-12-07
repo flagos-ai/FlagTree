@@ -33,18 +33,6 @@ _SHCA_HEADER = "infiniband/shca_17b_types.h"
 _SHCA_PREFIXES = (Path("/opt/shca-userspace"), Path("/usr/local"), Path("/usr"))
 
 
-def relocate_flagcx():
-    from python.setup_tools.utils import flagtree_submodules
-    from python.setup_tools.utils.tools import flagtree_configs
-
-    dependency = flagtree_submodules.get("flagcx")
-    if dependency is None:
-        return
-    source_dir = os.environ.get("FLAGCX_SOURCE_DIR")
-    dependency.dst_path = str(Path(source_dir).expanduser().resolve()) if source_dir else str(
-        Path(flagtree_configs.flagtree_submodule_dir) / "hcu/third_party/flagcx")
-
-
 def _device_arch(sdk):
     requested = os.environ.get("DEVICE_BITCODE_ARCH", "").strip()
     if requested and requested != "native":
@@ -239,9 +227,9 @@ class HCUFlagCXRegistrar(FlagCXRegistrar):
         source = Path(self.flagcx_src_dir)
         if os.environ.get("COMPILE_KERNEL", "1") != "1":
             raise RuntimeError("HCU FlagCX device bitcode requires COMPILE_KERNEL=1.")
-        if not (source / "bindings/ir/du/Makefile").is_file():
-            raise RuntimeError(f"{source} lacks the Hygon bitcode build. Use the shared pinned FlagCX revision, "
-                               "or set FLAGCX_SOURCE_DIR to a compatible checkout.")
+        makefile = source / "bindings/ir/du/Makefile"
+        if not makefile.is_file():
+            raise RuntimeError(f"Hygon FlagCX device bitcode requires {makefile}.")
         sdk, llvm_tools = _toolchain()
         self.arch = _device_arch(sdk)
         shca_args = _shca_make_args(source)
