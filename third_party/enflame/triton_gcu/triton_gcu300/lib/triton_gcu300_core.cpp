@@ -108,7 +108,7 @@ void gcu300_pipeline_add_pass(Gcu300Pipeline p, const char *pass_name,
 
   llvm::StringRef name(pass_name);
 
-  if (name == "mlir-print-debuginfo") {
+  if (name == "flagprism-mlir-print-debuginfo") {
     p->printDebugInfo = true;
     return;
   }

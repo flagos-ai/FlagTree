@@ -476,7 +476,7 @@ class CUDABackend(BaseBackend):
         if knobs.nvidia.concat_dot_operand and hasattr(passes.ttgpuir, "add_expand_concat_dot_operand"):
             passes.ttgpuir.add_expand_concat_dot_operand(pm)
 
-        if CUDABackend.instrumentation:
+        if _flagprism.is_recording_hook(CUDABackend.instrumentation):
             # FlagPrism places automatic scopes after TTGPU IR transformations.
             CUDABackend.instrumentation.patch("ttgpuir_complete", pm, mod.context)
         pm.run(mod, 'make_ttgir')
@@ -545,7 +545,7 @@ class CUDABackend(BaseBackend):
         passes.gluon.add_canonicalizer(pm)
         passes.ttgpuir.add_combine_tensor_select_and_if(pm)
 
-        if CUDABackend.instrumentation:
+        if _flagprism.is_recording_hook(CUDABackend.instrumentation):
             # FlagPrism places automatic scopes after TTGPU IR transformations.
             CUDABackend.instrumentation.patch("ttgpuir_complete", pm, mod.context)
         pm.run(mod, 'gluon_to_ttgir')

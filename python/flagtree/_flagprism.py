@@ -204,6 +204,15 @@ def apply_compile_options(options: dict[str, Any]) -> None:
     _call_registered("apply_compile_options", options)
 
 
+class RecordingHook:
+    """Explicit opt-in for FlagPrism compiler instrumentation and scratch allocators."""
+
+
+def is_recording_hook(value):
+    # Inspect the real type without invoking a foreign object's attribute hooks.
+    return issubclass(type(value), RecordingHook)
+
+
 def transform_backend_artifact(backend, stage, value, metadata, options):
     """Let FlagPrism instrument artifacts produced by a vendor lowering stage."""
     for callback in _registered_callbacks("transform_backend_artifact"):
@@ -214,22 +223,21 @@ def transform_backend_artifact(backend, stage, value, metadata, options):
     return value
 
 
-def validate_profile_launch(allocator_slot, **launch):
-    """FlagPrism needs the launch geometry before the launcher allocates its record buffer."""
+def profile_launch_validator(allocator_slot):
+    """Only the active FlagPrism allocator receives pre-allocation launch geometry."""
     allocator = allocator_slot.get() if allocator_slot is not None else None
-    validator = getattr(allocator, "validate_launch", None)
-    if validator is not None:
-        validator(**launch)
+    return allocator.validate_launch if is_recording_hook(allocator) else None
 
 
 def transform_optimized_llvm(instrumentation, text: str, metadata: dict[str, Any]) -> str:
     """Run the FlagPrism recorder after optimization, while source locations are available."""
-    transform = getattr(instrumentation, "transform_optimized_llvm", None)
-    if transform is None:
+    if not is_recording_hook(instrumentation):
         return text
-    result = transform(text, metadata)
+    result = instrumentation.transform_optimized_llvm(text, metadata)
     if not isinstance(result, str) or not result.strip():
         raise RuntimeError("Optimized LLVM transform must return nonempty text")
+    # Ordinary launches never consult the recording allocator.
+    metadata["flagprism_recorded"] = True
     return result
 
 

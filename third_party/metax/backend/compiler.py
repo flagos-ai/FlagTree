@@ -471,7 +471,7 @@ class MACABackend(BaseBackend):
     @staticmethod
     def make_llir(src, metadata, options, capability):
         mlir_opt_path = knobs.metax.mlir_opt_path
-        if getattr(MACABackend.instrumentation, "transform_optimized_llvm", None) is not None:
+        if _flagprism.is_recording_hook(MACABackend.instrumentation):
             mlir_opt_path += " --mlir-print-debuginfo"
         opted_mlir = metax.mlir_opt(src, mlir_opt_path)
         mlir_translate_path = knobs.metax.mlir_translate_path

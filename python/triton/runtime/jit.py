@@ -746,8 +746,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
 
     def run(self, *args, grid, warmup, **kwargs):
         kwargs["debug"] = kwargs.get("debug", self.debug) or knobs.runtime.debug
-        # FlagPrism needs each launch's recording mode in the specialization key.
-        kwargs.setdefault("instrumentation_mode", knobs.compilation.instrumentation_mode)
+        kwargs["instrumentation_mode"] = knobs.compilation.instrumentation_mode
+        # FlagPrism: options must affect specialization and cache keys.
         _flagprism.apply_compile_options(kwargs)
 
         # parse options
