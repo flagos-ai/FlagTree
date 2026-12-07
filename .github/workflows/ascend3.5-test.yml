@@ -85,6 +85,11 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           backend: ascend
 
+      - name: Test Torch-FL launcher policy
+        if: steps.check_backend.outputs.should_skip != 'true'
+        shell: bash
+        run: python3 -m pytest --noconftest -q third_party/ascend/unittest/flagos/test_backend_policy.py
+
       - name: Unit Test
         if: steps.check_backend.outputs.should_skip != 'true'
         shell: bash
