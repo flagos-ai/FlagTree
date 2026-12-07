@@ -18,6 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+# CI probe: no-op change to verify whether PR-1797-class failures are environmental.
+
 import os
 import sys
 import shutil
