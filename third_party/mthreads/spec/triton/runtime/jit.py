@@ -804,8 +804,21 @@ class JITFunction(JITCallable, KernelInterface[T]):
             grid_2 = grid[2] if grid_size > 2 else 1
             # launch kernel
             launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
-            kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata, launch_metadata,
-                       knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *bound_args.values())
+            # flagtree tle distributed: prepend lite [comm_ptr, mem_ptr] to launch.
+            from triton.runtime._distributed import DistributedRtContext
+            dist_param = []
+            ctx = DistributedRtContext()
+            if ctx.is_lite_mode:
+                # Prefer the live context from bound constexpr args; a fresh
+                # DistributedRtContext() only reflects the class-level lite flag.
+                live = next((v for v in bound_args.values() if isinstance(v, DistributedRtContext)), None)
+                if live is not None:
+                    dist_param += [live.comm_ptr, live.mem_ptr]
+                else:
+                    dist_param += [ctx.comm_ptr, ctx.mem_ptr]
+            kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata,
+                       launch_metadata, knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *dist_param,
+                       *bound_args.values())
         return kernel
 
     def repr(self, _):

@@ -65,7 +65,13 @@ from .distributed import (
     sharding,
 )
 from . import communication
-from .communication import allocate_dist_tensor, get_mem_pool, init_communicator, cleanup_communicator, device_type
+from .communication import (
+    allocate_dist_tensor,
+    get_mem_pool,
+    init_communicator,
+    cleanup_communicator,
+    device_type,
+)
 from triton._flagtree_backend import FLAGTREE_BACKEND
 
 if FLAGTREE_BACKEND == "ascend":
