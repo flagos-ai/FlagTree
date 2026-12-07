@@ -41,7 +41,7 @@ from .utils import DIST_DEV_MODE
 downloader = utils.tools.DownloadManager()
 configs = configs
 flagtree_backend = configs.flagtree_backend
-FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "hcu", "enflame", "mthreads"，"xpu"}
+FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "hcu", "enflame", "mthreads", "xpu"}
 
 
 def get_console_colors() -> Tuple[str, str]:
