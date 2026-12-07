@@ -559,9 +559,11 @@ static bool tryFoldPointerConvertLayout(triton::gpu::ConvertLayoutOp convert,
     // Moving the conversion across an access changes its execution layout.
     // Do not replace an explicit memory contract with the pointer's layout.
     Attribute required = getTleExplicitMemoryEncoding(owner);
+#if (defined(__TLE__) || defined(__ILUVATAR_TLE__)) && !defined(__HCU__)
     if (auto load = dyn_cast<triton::LoadOp>(owner);
         !required && load && usesCudaLayoutHints(load))
       required = getTleLayoutHint(load.getResult());
+#endif
     if (required && required != srcEncoding)
       return false;
     uses.push_back(&use);
