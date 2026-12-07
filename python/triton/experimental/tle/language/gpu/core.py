@@ -245,7 +245,20 @@ def _as_call_args(args):
         # constexpr_type, so rebuilding does not need to re-derive it (which
         # would ask a bare device_mesh for ``.type``).
         if isinstance(arg, tl.tuple):
-            return tl.tuple([normalize(item) for item in arg.values], arg.type)
+            values = [normalize(item) for item in arg.values]
+            rebuilt = tl.tuple(values, arg.type)
+            # A tuple of compile-time leaves that includes a host-only object
+            # (e.g. ``tle.device_mesh``) cannot cross the call boundary as an
+            # IR ``tl.tuple``: when the callee unpacks it, the generic
+            # assignment sanitizer unwraps each constexpr leaf and feeds it to
+            # ``to_tensor``, which rejects objects with no tensor form.  Carry
+            # the whole tuple as one constexpr instead; that routes it through
+            # the constexpr arg channel and keeps the leaves intact through
+            # unpacking/indexing in the callee.
+            if all(isinstance(item, constexpr) for item in values) and any(
+                    not isinstance(item.value, (bool, int, float, tl.tensor)) for item in values):
+                return tl.constexpr(rebuilt)
+            return rebuilt
         if isinstance(arg, (tl.dtype, float, int, bool, str, builtins.tuple)) or isinstance(
                 getattr(arg, "type", None), tl.constexpr_type):
             return tl.constexpr(arg)
