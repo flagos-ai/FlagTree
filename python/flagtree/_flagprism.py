@@ -12,7 +12,6 @@ import ast
 from copy import deepcopy
 from dataclasses import dataclass
 from importlib import import_module
-from math import prod
 from threading import RLock
 from typing import Any
 
@@ -270,18 +269,15 @@ DEFAULT_PROFILE_SCRATCH = object()
 
 def allocate_recording_scratch(allocator_slot, metadata, function, grid, stream):
     """Validate and allocate a FlagPrism buffer through a single allocator snapshot."""
-    if not getattr(metadata, "flagprism_recorded", False) or not metadata.profile_scratch_size:
+    if not getattr(metadata, "flagprism_recorded", False) or metadata.profile_scratch_size <= 0:
         return DEFAULT_PROFILE_SCRATCH
     allocator = allocator_slot.get()
-    mode = getattr(metadata, "instrumentation_mode", None)
-    if not mode or not is_recording_hook(allocator) or getattr(allocator, "recording_mode", None) != mode:
+    if not is_recording_hook(allocator):
         raise RuntimeError("This kernel requires an active FlagPrism allocator for its compiled recording mode")
-    size = metadata.profile_scratch_size
-    alignment = metadata.profile_scratch_align
-    num_ctas = getattr(metadata, "num_ctas", 1)
-    allocator.validate_launch(function=function, grid=grid, scratch_size=size, alignment=alignment, num_ctas=num_ctas,
-                              stream=stream)
-    return allocator(prod(grid) * num_ctas * size, alignment, stream)
+    allocate = getattr(allocator, "allocate_for_launch", None)
+    if allocate is None:
+        raise ComponentCompatibilityError("Update FlagPrism to support launch-local scratch allocation")
+    return allocate(metadata, function, grid, stream)
 
 
 def gcu_debug_launcher(metadata, signature):
