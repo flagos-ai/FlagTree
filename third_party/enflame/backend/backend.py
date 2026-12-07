@@ -748,12 +748,7 @@ class GcuLauncher(object):
         cst_key = lambda i: src.fn.arg_names.index(i) if isinstance(i, str) else i
         constants = {cst_key(key): value for key, value in constants.items()}
         signature = {cst_key(key): value for key, value in src.signature.items()}
-        # FlagPrism appends its control pointer only to a debugger-instrumented launcher.
-        debug_enabled = getattr(metadata, "debug_enabled", False)
-        if debug_enabled:
-            user_arg_count = len(signature)
-            if getattr(metadata, "debug_launch_hidden_arg", False):
-                signature[user_arg_count] = "*i32"
+        wrap_debug = _flagprism.gcu_debug_launcher(metadata, signature)
         redundant_sip = getattr(metadata, 'redundant_sip', False)
         if isinstance(metadata, dict):
             ptr_int_args = set(metadata.get('ptr_int_args', ()))
@@ -779,18 +774,7 @@ class GcuLauncher(object):
         src = generate_launcher(constants, signature, metadata.arch, redundant_sip=redundant_sip,
                                 ptr_int_args=ptr_int_args)
         mod = compile_module_from_src(src, "__triton_launcher")
-        self.launch = wrap_handle_tensordesc(mod.launch, signature)
-        if debug_enabled:
-            native_launch = self.launch
-
-            def debug_launch(*args, **kwargs):
-                # Distributed launches prepend runtime pointers before the user arguments.
-                user_args = args[-user_arg_count:] if user_arg_count else ()
-                with _flagprism.debugger_launch_context("gcu", metadata, args[:3], args[3], args[6],
-                                                        user_args) as hidden:
-                    return native_launch(*args, *hidden, **kwargs)
-
-            self.launch = debug_launch
+        self.launch = wrap_debug(wrap_handle_tensordesc(mod.launch, signature))
 
     def __call__(self, *args, **kwargs):
         grid_0 = args[0]

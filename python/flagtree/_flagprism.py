@@ -9,6 +9,7 @@ until their package is imported and registers a compatible component.
 from __future__ import annotations
 
 import ast
+from copy import deepcopy
 from dataclasses import dataclass
 from importlib import import_module
 from math import prod
@@ -214,8 +215,31 @@ def is_recording_hook(value):
     return issubclass(type(value), RecordingHook)
 
 
+def patch_ttgpuir(instrumentation, pm, context):
+    """Place automatic scopes after the last TTGPU IR transform."""
+    if is_recording_hook(instrumentation):
+        instrumentation.patch("ttgpuir_complete", pm, context)
+
+
+def save_lowering_input(source_ir, instrumentation, metadata):
+    if is_recording_hook(instrumentation):
+        # Nested recorder metadata belongs to exactly one lowering candidate.
+        source_ir["input_metadata"] = deepcopy(metadata)
+
+
+def retry_lowering_metadata(source_ir, metadata, context, **changed_options):
+    if "input_metadata" not in source_ir:
+        return dict(metadata)
+    load_dialects(context)
+    retry = deepcopy(source_ir["input_metadata"])
+    retry.update(changed_options)
+    return retry
+
+
 def transform_backend_artifact(backend, stage, value, metadata, options):
     """Let FlagPrism instrument artifacts produced by a vendor lowering stage."""
+    if not metadata.get("debug_enabled"):
+        return value
     for callback in _registered_callbacks("transform_backend_artifact"):
         transformed = callback(backend, stage, value, metadata, options)
         if not isinstance(transformed, type(value)):
@@ -224,8 +248,30 @@ def transform_backend_artifact(backend, stage, value, metadata, options):
     return value
 
 
+def lowering_artifacts(backend, metadata, options):
+    """Resolve lowering options once and use them for every artifact in this stage."""
+    if not metadata.get("debug_enabled"):
+        return options, _unchanged_artifact
+    options = transform_backend_artifact(backend, "lowering_options", options, metadata, options)
+
+    def transform(stage, value):
+        return transform_backend_artifact(backend, stage, value, metadata, options)
+
+    return options, transform
+
+
+def _unchanged_artifact(stage, value):
+    return value
+
+
+# A recorded zero-grid launch may legitimately allocate None.
+DEFAULT_PROFILE_SCRATCH = object()
+
+
 def allocate_recording_scratch(allocator_slot, metadata, function, grid, stream):
     """Validate and allocate a FlagPrism buffer through a single allocator snapshot."""
+    if not getattr(metadata, "flagprism_recorded", False) or not metadata.profile_scratch_size:
+        return DEFAULT_PROFILE_SCRATCH
     allocator = allocator_slot.get()
     mode = getattr(metadata, "instrumentation_mode", None)
     if not mode or not is_recording_hook(allocator) or getattr(allocator, "recording_mode", None) != mode:
@@ -236,6 +282,39 @@ def allocate_recording_scratch(allocator_slot, metadata, function, grid, stream)
     allocator.validate_launch(function=function, grid=grid, scratch_size=size, alignment=alignment, num_ctas=num_ctas,
                               stream=stream)
     return allocator(prod(grid) * num_ctas * size, alignment, stream)
+
+
+def gcu_debug_launcher(metadata, signature):
+    """Prepare the launcher ABI before the backend prepends distributed arguments."""
+    if not getattr(metadata, "debug_enabled", False):
+        return _identity_launcher
+    user_arg_count = len(signature)
+    if getattr(metadata, "debug_launch_hidden_arg", False):
+        signature[user_arg_count] = "*i32"
+
+    def wrap(launch):
+
+        def debug_launch(*args, **kwargs):
+            user_args = args[-user_arg_count:] if user_arg_count else ()
+            with debugger_launch_context("gcu", metadata, args[:3], args[3], args[6], user_args) as hidden:
+                return launch(*args, *hidden, **kwargs)
+
+        return debug_launch
+
+    return wrap
+
+
+def _identity_launcher(launch):
+    return launch
+
+
+def with_profile_scratch(launch):
+    """Append the launch-local scratch pointer after host argument expansion."""
+
+    def launch_with_scratch(*args, _flagprism_profile_scratch):
+        return launch(*args, _flagprism_profile_scratch)
+
+    return launch_with_scratch
 
 
 def transform_optimized_llvm(instrumentation, text: str, metadata: dict[str, Any]) -> str:

@@ -6,7 +6,6 @@ from flagtree import _flagprism
 from triton.runtime.errors import PTXASError
 from triton.runtime._distributed import DistributedRtContext
 
-from copy import deepcopy
 import dataclasses  # flagtree pipeline enhance
 from dataclasses import dataclass
 import functools
@@ -477,9 +476,7 @@ class CUDABackend(BaseBackend):
         if knobs.nvidia.concat_dot_operand and hasattr(passes.ttgpuir, "add_expand_concat_dot_operand"):
             passes.ttgpuir.add_expand_concat_dot_operand(pm)
 
-        if _flagprism.is_recording_hook(CUDABackend.instrumentation):
-            # FlagPrism places automatic scopes after TTGPU IR transformations.
-            CUDABackend.instrumentation.patch("ttgpuir_complete", pm, mod.context)
+        _flagprism.patch_ttgpuir(CUDABackend.instrumentation, pm, mod.context)
         pm.run(mod, 'make_ttgir')
         # flagtree pipeline enhance: whether a loop keeps its wgmma accumulator
         # in flight across the iterations (see _make_cubin_with_carry_guard).
@@ -546,9 +543,7 @@ class CUDABackend(BaseBackend):
         passes.gluon.add_canonicalizer(pm)
         passes.ttgpuir.add_combine_tensor_select_and_if(pm)
 
-        if _flagprism.is_recording_hook(CUDABackend.instrumentation):
-            # FlagPrism places automatic scopes after TTGPU IR transformations.
-            CUDABackend.instrumentation.patch("ttgpuir_complete", pm, mod.context)
+        _flagprism.patch_ttgpuir(CUDABackend.instrumentation, pm, mod.context)
         pm.run(mod, 'gluon_to_ttgir')
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
@@ -804,12 +799,8 @@ please share the reproducer above with Triton project.
         context = ir.context()
         ir.load_dialects(context)
         self.load_dialects(context)
-        if "input_metadata" in source_ir:
-            _flagprism.load_dialects(context)
-            probe_metadata = deepcopy(source_ir["input_metadata"])
-            probe_metadata["pipeline_wgmma_carry"] = probe_options.pipeline_wgmma_carry
-        else:
-            probe_metadata = dict(metadata)
+        probe_metadata = _flagprism.retry_lowering_metadata(source_ir, metadata, context,
+                                                            pipeline_wgmma_carry=probe_options.pipeline_wgmma_carry)
 
         def parse_module(text, suffix):
             with tempfile.NamedTemporaryFile(mode="w", suffix=suffix, delete=False) as f:
@@ -857,9 +848,7 @@ please share the reproducer above with Triton project.
             def make_ttgir_keeping_ttir(src, metadata):
                 if knobs.nvidia.pipeline_enhance and options.pipeline_wgmma_carry:
                     source_ir["ttir"] = str(src)
-                    if _flagprism.is_recording_hook(CUDABackend.instrumentation):
-                        # FlagPrism binds its manifest to one lowering candidate.
-                        source_ir["input_metadata"] = deepcopy(metadata)
+                    _flagprism.save_lowering_input(source_ir, CUDABackend.instrumentation, metadata)
                 return make_ttgir(src, metadata)
 
             stages["ttgir"] = make_ttgir_keeping_ttir
