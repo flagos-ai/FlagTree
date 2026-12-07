@@ -20,6 +20,7 @@
 
 import importlib
 import os
+from contextlib import contextmanager
 
 from triton._flagtree_backend import FLAGTREE_BACKEND
 
@@ -34,6 +35,28 @@ _runtime = None
 FLAGCX_LIB_PATH = ""
 FLAGCX_INCLUDE_PATH = ""
 
+
+# Optional per-backend adapter (MUSA). NVIDIA/Iluvatar on main only export
+# flagcx_rt_conf; fall back to CUDA/NCCL defaults for those backends.
+class _CudaFlagCXBackendAdapter:
+    device_type = "cuda"
+    distributed_backend_name = "nccl"
+
+    @property
+    def allocator_class(self):
+        from torch.cuda.memory import CUDAPluggableAllocator
+        return CUDAPluggableAllocator
+
+    @property
+    def device_module(self):
+        import torch
+        return torch.cuda
+
+    @contextmanager
+    def compile_allocator_guard(self):
+        yield
+
+
 try:
     _backend = importlib.import_module(f"triton.backends.{FLAGTREE_BACKEND or 'nvidia'}.distributed")
     flagcx_rt_conf = _backend.flagcx_rt_conf
@@ -41,11 +64,12 @@ try:
     if _runtime is not None:
         device_type = _runtime.name
     else:
-        backend_adapter = _backend.backend_adapter
+        backend_adapter = getattr(_backend, "backend_adapter", None) or _CudaFlagCXBackendAdapter()
         device_type = backend_adapter.device_type
     enabled = flagcx_rt_conf.is_available
 except Exception:
     enabled = False
+    backend_adapter = _CudaFlagCXBackendAdapter()
 
 if enabled:
     from .flagcx_wrapper import (
@@ -307,11 +331,11 @@ def create_dist_tensor(buf_tensor):
     buf_ptr = buf_tensor.data_ptr()
     buf_size = buf_tensor.numel() * buf_tensor.element_size()
 
-    # XPU's XSHMEM heap already provides symmetric memory for DevMem.
-    win = None
     if not _is_xpu:
-        win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=FLAGCX_WIN_COLL_SYMMETRIC)
-        print(f"[Rank {rank}] Window registered (symmetric)")
+        backend = _runtime if _runtime is not None else backend_adapter
+        win_flags = getattr(backend, "window_registration_flags", FLAGCX_WIN_COLL_SYMMETRIC)
+        win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=win_flags)
+        print(f"[Rank {rank}] Window registered (flags=0x{win_flags:x})")
 
     if dev_comm is None:
         # All registered buffers share the communicator and its synchronization slots.
@@ -349,5 +373,10 @@ def create_dist_tensor(buf_tensor):
     dist.barrier()
 
     from triton.runtime import DistributedRtContext
+    # Construct as (mem, comm). DistributedRtContext parameter names are
+    # (_comm_ptr, _mem_ptr), so the values land swapped: .comm_ptr is mem and
+    # .mem_ptr is comm. Lite launch therefore injects [comm_ptr, mem_ptr] ==
+    # [mem, comm]; bake paths that index the context see the same order.
+    # Callers pass this whole context as device_dptr under FLAGTREE_LITE_DIST.
     ctx = DistributedRtContext(dev_mem_dptr.value, dev_comm_dptr.value)
     return ctx

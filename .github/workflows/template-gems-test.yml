@@ -190,6 +190,31 @@ jobs:
           flaggems-tag: ${{ inputs.flaggems-tag }}
           backend: ${{ inputs.backend }}
 
+      - name: Print FlagGems pytest log
+        if: ${{ always() && steps.check_backend.outputs.should_skip != 'true' }}
+        shell: bash
+        env:
+          TEST_OUTPUT_DIR: ${{ steps.run-flaggems-test.outputs.test-output-dir }}
+        run: |
+          set -u
+          if [[ -z "${TEST_OUTPUT_DIR}" || ! -d "${TEST_OUTPUT_DIR}" ]]; then
+            echo "No test output dir (${TEST_OUTPUT_DIR:-<unset>}), skip printing pytest log"
+            exit 0
+          fi
+
+          shopt -s nullglob
+          logs=("${TEST_OUTPUT_DIR}"/pytest_stdout*.log)
+          if [[ ${#logs[@]} -eq 0 ]]; then
+            echo "pytest_stdout.log not found in ${TEST_OUTPUT_DIR}"
+            exit 0
+          fi
+
+          for log in "${logs[@]}"; do
+            echo "===== $(basename "${log}") ====="
+            cat "${log}"
+            echo "===== end of $(basename "${log}") ====="
+          done
+
       - name: Compare with Baseline
         id: compare-baseline
         if: ${{ success() && steps.check_backend.outputs.should_skip != 'true' }}
@@ -283,6 +308,31 @@ jobs:
           flaggems-tag: ${{ inputs.flaggems-vllm-tag }}
           backend: ${{ inputs.backend }}
           repo-kind: flaggems-vllm
+
+      - name: Print FlagGems-vllm pytest log
+        if: ${{ always() && inputs.flaggems-vllm-tag != '' && steps.check_backend.outputs.should_skip != 'true' }}
+        shell: bash
+        env:
+          TEST_OUTPUT_DIR: ${{ steps.run-vllm-test.outputs.test-output-dir }}
+        run: |
+          set -u
+          if [[ -z "${TEST_OUTPUT_DIR}" || ! -d "${TEST_OUTPUT_DIR}" ]]; then
+            echo "No test output dir (${TEST_OUTPUT_DIR:-<unset>}), skip printing pytest log"
+            exit 0
+          fi
+
+          shopt -s nullglob
+          logs=("${TEST_OUTPUT_DIR}"/pytest_stdout*.log)
+          if [[ ${#logs[@]} -eq 0 ]]; then
+            echo "pytest_stdout.log not found in ${TEST_OUTPUT_DIR}"
+            exit 0
+          fi
+
+          for log in "${logs[@]}"; do
+            echo "===== $(basename "${log}") ====="
+            cat "${log}"
+            echo "===== end of $(basename "${log}") ====="
+          done
 
       - name: Compare FlagGems-vllm with Baseline
         id: compare-vllm-baseline
