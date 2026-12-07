@@ -27,22 +27,23 @@
 #include "TritonToGraph/LayoutMemoryOptimization.h"
 #include "TritonToLinalg/BlockPtrAnalysis.h"
 #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h"
-#include "ascend/include/TritonToLinalg/ArgMinMaxConverter.h"
 #include "ascend/include/TritonToLinalg/CanonicalizeDebugLocationsPass.h"
 #include "ascend/include/TritonToLinalg/DeduplicateDebugNopsPass.h"
 #include "ascend/include/TritonToLinalg/DescriptorConverter.h"
 #include "ascend/include/TritonToLinalg/DevicePrintOffsetRewrite.h"
 #include "ascend/include/TritonToLinalg/FunctionConverter.h"
-#include "ascend/include/TritonToLinalg/HoistBroadcast.h"
 #include "ascend/include/TritonToLinalg/ImplicitPermute.h"
 #include "ascend/include/TritonToLinalg/LoadStoreConverter.h"
 #include "ascend/include/TritonToLinalg/MarkTensorKindPass.h"
 #include "ascend/include/TritonToLinalg/TritonOpConverter.h"
 #include "ascend/include/TritonToLinalg/TritonToLinalgPass.h"
-#include "ascend/include/TritonToLinalg/UseAnalysis.h"
 #include "ascend/include/TritonToStructured/CannonicalizerConverter.h"
 #include "ascend/include/TritonToUnstructure/UnstructureConversionPass.h"
 #include "ascend/include/Utils/InterleaveOptimization.h"
+#include "triton-shared/Conversion/CommonIRToHIVM/AscendTritonToLinalgHooks.h"
+#include "triton-shared/Conversion/TritonToLinalgGeneric/ArgMinMaxConverter.h"
+#include "triton-shared/Conversion/TritonToLinalgGeneric/HoistBroadcast.h"
+#include "triton-shared/Conversion/TritonToLinalgGeneric/UseAnalysis.h"
 
 #include "bishengir/Dialect/HFusion/IR/HFusion.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -1537,7 +1538,7 @@ void TritonToLinalgPass::populateTritonToLinalgConversionPatterns(
   populateFunctionOpInterfaceTypeConversionPattern<triton::FuncOp>(
       patterns, typeConverter);
 
-  patterns.add<triton::MetaUseEraser>(patterns.getContext());
+  patterns.add<TTOpConverters::MetaUseEraser>(patterns.getContext());
   patterns.add<LoadStoreConverter::StoreConverter>(patterns.getContext());
   patterns.add<LoadStoreConverter::AddPtrConverter>(patterns.getContext());
   patterns
@@ -1703,14 +1704,15 @@ TritonToLinalgPass::processPtrBroadcastOperations(ModuleOp moduleOp) {
       return true;
     }
     auto resultType = dyn_cast<RankedTensorType>(op.getType());
-    HoistBroadcast::BroadcastHoister hoister(op);
+    TTOpConverters::HoistBroadcast::BroadcastHoister hoister(op);
     return !(isa<triton::PointerType>(resultType.getElementType()) &&
              hoister.canBroadcast());
   });
 
   // --- Patterns ---
   mlir::RewritePatternSet patterns(&getContext());
-  patterns.add<HoistBroadcast::BroadcastConverter>(patterns.getContext());
+  patterns.add<TTOpConverters::HoistBroadcast::BroadcastConverter>(
+      patterns.getContext());
 
   if (failed(applyPartialConversion(moduleOp, target, std::move(patterns)))) {
     moduleOp->emitError("failed to convert ptr broadcast operations");
@@ -1812,6 +1814,7 @@ void TritonToLinalgPass::runOnOperation() {
     return;
   }
   compileModeFlag = *compileMode;
+  TTOpConverters::installAscendTritonToLinalgHooks();
 
   auto moduleOp = getOperation();
 
@@ -1952,7 +1955,7 @@ void TritonToLinalgPass::runOnOperation() {
 
   // 2. Perform use analysis on FuncOp.
   moduleOp.walk([this](triton::FuncOp op) {
-    if (failed(runUseAnalysis(op))) {
+    if (failed(TTOpConverters::runUseAnalysis(op))) {
       signalPassFailure();
     }
   });

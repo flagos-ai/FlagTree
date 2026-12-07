@@ -14,7 +14,6 @@ add_subdirectory(TritonToUnstructure)
 add_subdirectory(TritonToLLVM)
 add_subdirectory(DynamicCVPipeline)
 add_subdirectory(LibEntry)
-add_subdirectory(CommonIRToHIVM)
 
 if(TRITON_ENABLE_COVERAGE_HITEST)
   set(_instrument_targets

@@ -21,8 +21,23 @@ set(TRITON_DISTRIBUTED_ASCEND_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/Triton-dis
 include_directories(${ASCENDNPU_IR_SRC_DIR}/bishengir/include)
 include_directories(${ASCENDNPU_IR_BINARY_DIR}/bishengir/include) # Tablegen'd files
 
+set(TRITON_TO_LINALG_GENERIC_SKIP_OPS ON)
+add_subdirectory(
+  ${PROJECT_SOURCE_DIR}/third_party/flir/lib/Conversion/TritonToLinalgGeneric
+  ${PROJECT_BINARY_DIR}/third_party/flir/lib/Conversion/TritonToLinalgGeneric)
+unset(TRITON_TO_LINALG_GENERIC_SKIP_OPS)
 add_subdirectory(include)
 add_subdirectory(lib)
+
+# CommonIRToHIVM lowers FLIR's CommonIR dialect to HIVM, so it is Ascend-only,
+# but the sources live in FLIR to keep the backend free of the conversion
+# itself. It is added after lib/ so TritonAscendIR is already defined.
+add_subdirectory(
+  ${PROJECT_SOURCE_DIR}/third_party/flir/include/triton-shared/Conversion/CommonIRToHIVM
+  ${PROJECT_BINARY_DIR}/third_party/flir/include/triton-shared/Conversion/CommonIRToHIVM)
+add_subdirectory(
+  ${PROJECT_SOURCE_DIR}/third_party/flir/lib/Conversion/CommonIRToHIVM
+  ${PROJECT_BINARY_DIR}/third_party/flir/lib/Conversion/CommonIRToHIVM)
 add_subdirectory(bin)
 
 if(TRITON_BUILD_TD)

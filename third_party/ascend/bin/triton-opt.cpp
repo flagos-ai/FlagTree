@@ -46,7 +46,6 @@
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 
 #include "ascend/include/AutoBlockify/Passes.h"
-#include "ascend/include/CommonIRToHIVM/Passes.h"
 #include "ascend/include/DiscreteMaskAccessConversion/Passes.h"
 #include "ascend/include/TritonControlFlowOpt/Passes.h"
 #include "ascend/include/TritonToAnnotation/Passes.h"
@@ -57,6 +56,7 @@
 #include "ascend/include/TritonToLinalg/Passes.h"
 #include "ascend/include/TritonToStructured/Passes.h"
 #include "ascend/include/TritonToUnstructure/Passes.h"
+#include "triton-shared/Conversion/CommonIRToHIVM/Passes.h"
 
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition.h"
 #include "ascend/include/DynamicCVPipeline/AllocMultiCache/AddMultiBufferInnerScope.h"
