@@ -105,6 +105,15 @@ on:
         description: 'Total round budget across both phases'
         required: false
         default: '60'
+      TIMEOUT_MINUTES:
+        description: >-
+          Wall-clock budget per backend, in minutes. Defaults to 720 (12h)
+          rather than the template's 360: an ascend round takes about six
+          minutes, so the default 60 rounds need over six hours and the job
+          used to be cancelled mid-detection, losing the skip list.
+          Self-hosted runners allow up to 5 days.
+        required: false
+        default: '720'
       SOURCE_RUN_ID:
         description: >-
           Reuse the artifacts of a previous run instead of regenerating. Set
@@ -198,6 +207,9 @@ jobs:
       WINDOW_THRESHOLD: ${{ inputs.WINDOW_THRESHOLD }}
       FLAKY_ROUNDS: ${{ inputs.FLAKY_ROUNDS }}
       MAX_DETECTION_ROUNDS: ${{ inputs.MAX_DETECTION_ROUNDS }}
+      # fromJSON: workflow_dispatch inputs are strings, but the template's
+      # TIMEOUT_MINUTES is a number (timeout-minutes rejects a string).
+      TIMEOUT_MINUTES: ${{ fromJSON(inputs.TIMEOUT_MINUTES) }}
       SOURCE_RUN_ID: ${{ inputs.SOURCE_RUN_ID }}
       OPEN_PR: ${{ inputs.OPEN_PR }}
       PUBLISH_BASELINE: ${{ inputs.PUBLISH_BASELINE }}
