@@ -206,23 +206,23 @@ def apply_compile_options(options: dict[str, Any]) -> None:
 
 
 class RecordingHook:
-    """Explicit opt-in for FlagPrism compiler instrumentation and scratch allocators."""
+    """Base class for compiler hooks and buffer allocators provided by FlagPrism."""
 
 
 def is_recording_hook(value):
-    # Inspect the real type without invoking a foreign object's attribute hooks.
+    # Other profilers can install hooks here. Check the class without reading attributes from the instance.
     return issubclass(type(value), RecordingHook)
 
 
 def patch_ttgpuir(instrumentation, pm, context):
-    """Place automatic scopes after the last TTGPU IR transform."""
+    """Mark the regions to profile after Triton finishes optimizing the GPU IR."""
     if is_recording_hook(instrumentation):
         instrumentation.patch("ttgpuir_complete", pm, context)
 
 
 def save_lowering_input(source_ir, instrumentation, metadata):
     if is_recording_hook(instrumentation):
-        # Nested recorder metadata belongs to exactly one lowering candidate.
+        # Save a copy before compilation adds profiling records. A retry starts from this copy.
         source_ir["input_metadata"] = deepcopy(metadata)
 
 
@@ -236,19 +236,19 @@ def retry_lowering_metadata(source_ir, metadata, context, **changed_options):
 
 
 def transform_backend_artifact(backend, stage, value, metadata, options):
-    """Let FlagPrism instrument artifacts produced by a vendor lowering stage."""
+    """Let FlagPrism update a compiler value, such as the pass list or the generated IR."""
     if not metadata.get("debug_enabled"):
         return value
     for callback in _registered_callbacks("transform_backend_artifact"):
         transformed = callback(backend, stage, value, metadata, options)
         if not isinstance(transformed, type(value)):
-            raise TypeError(f"{backend} {stage} transform changed the artifact type")
+            raise TypeError(f"FlagPrism must return the same Python type it received for {backend} {stage}")
         value = transformed
     return value
 
 
 def lowering_artifacts(backend, metadata, options):
-    """Resolve lowering options once and use them for every artifact in this stage."""
+    """Use the same compiler options for all FlagPrism callbacks in this stage."""
     if not metadata.get("debug_enabled"):
         return options, _unchanged_artifact
     options = transform_backend_artifact(backend, "lowering_options", options, metadata, options)
@@ -263,25 +263,25 @@ def _unchanged_artifact(stage, value):
     return value
 
 
-# A recorded zero-grid launch may legitimately allocate None.
+# An empty launch can return None. This separate value tells the launcher to use its usual allocator.
 DEFAULT_PROFILE_SCRATCH = object()
 
 
 def allocate_recording_scratch(allocator_slot, metadata, function, grid, stream):
-    """Validate and allocate a FlagPrism buffer through a single allocator snapshot."""
+    """Look up the active allocator once so the same profiler checks the launch and provides its buffer."""
     if not getattr(metadata, "flagprism_recorded", False) or metadata.profile_scratch_size <= 0:
         return DEFAULT_PROFILE_SCRATCH
     allocator = allocator_slot.get()
     if not is_recording_hook(allocator):
-        raise RuntimeError("This kernel requires an active FlagPrism allocator for its compiled recording mode")
+        raise RuntimeError("Start FlagPrism in the mode used to compile this kernel before launching it")
     allocate = getattr(allocator, "allocate_for_launch", None)
     if allocate is None:
-        raise ComponentCompatibilityError("Update FlagPrism to support launch-local scratch allocation")
+        raise ComponentCompatibilityError("Update FlagPrism so it can allocate a recording buffer for this launch")
     return allocate(metadata, function, grid, stream)
 
 
 def gcu_debug_launcher(metadata, signature):
-    """Prepare the launcher ABI before the backend prepends distributed arguments."""
+    """Save the user argument count before GCU adds arguments for distributed execution."""
     if not getattr(metadata, "debug_enabled", False):
         return _identity_launcher
     user_arg_count = len(signature)
@@ -305,7 +305,7 @@ def _identity_launcher(launch):
 
 
 def with_profile_scratch(launch):
-    """Append the launch-local scratch pointer after host argument expansion."""
+    """Pass this launch's recording buffer as the last argument to the native launcher."""
 
     def launch_with_scratch(*args, _flagprism_profile_scratch):
         return launch(*args, _flagprism_profile_scratch)
@@ -314,14 +314,15 @@ def with_profile_scratch(launch):
 
 
 def transform_optimized_llvm(instrumentation, text: str, metadata: dict[str, Any]) -> str:
-    """Run the FlagPrism recorder after optimization, while source locations are available."""
+    """Let FlagPrism add profiling instructions while the optimized LLVM IR still has source locations."""
     if not is_recording_hook(instrumentation):
         return text
     result = instrumentation.transform_optimized_llvm(text, metadata)
     if not isinstance(result, str) or not result.strip():
-        raise RuntimeError("Optimized LLVM transform must return nonempty text")
+        raise RuntimeError("FlagPrism must return the optimized LLVM IR as nonempty text")
     if metadata.get("profile_scratch_size", 0) > 0 and "flagprism_recorded" not in metadata:
-        raise ComponentCompatibilityError("The FlagPrism recorder must declare ownership of its scratch buffer")
+        raise ComponentCompatibilityError(
+            "FlagPrism requested a recording buffer but did not set flagprism_recorded in the kernel metadata")
     return result
 
 

@@ -788,7 +788,7 @@ def wrap_handle_tensordesc(launcher, signature, tensordesc_meta):
 
 
 class CudaLauncher(object):
-    profile_admission_version = 2  # FlagPrism can validate a launch before scratch allocation.
+    profile_admission_version = 2  # FlagPrism checks the launch before allocating its recording buffer.
 
     def __init__(self, src, metadata):
         constants = src.constants if hasattr(src, "constants") else dict()

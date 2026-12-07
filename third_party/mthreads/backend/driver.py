@@ -451,7 +451,7 @@ def _make_tensordesc_cache_key(arg, rank: int, metadata, dtype=None):
 
 
 def make_launcher(constants, signature, ids, warp_size, *, profile_scratch=False):
-    # FlagPrism supplies the existing scratch slot as a launch-local host argument.
+    # Pass this launch's FlagPrism buffer through the kernel's existing scratch pointer.
     if profile_scratch:
         signature = {**signature, len(signature): "u64"}
     params = [i for i, ty in signature.items() if ty != "constexpr" and i not in constants]

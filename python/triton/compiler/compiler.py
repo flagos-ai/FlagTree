@@ -399,7 +399,7 @@ def compile(src, target=None, options=None, _env_vars=None):
     try:
         run_stages(module)
     except ReplaceLowering as e:
-        # ReplaceLowering supplies the winning candidate's full metadata, including FlagPrism records.
+        # Keep only the metadata for the kernel that will run. A retry may have different FlagPrism probes.
         metadata = e.metadata
 
         def replay(product):

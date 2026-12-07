@@ -193,7 +193,7 @@ class CUDAOptions:
 
 
 class CUDABackend(BaseBackend):
-    optimized_llvm_transform_version = 1  # FlagPrism can instrument optimized LLVM on this backend.
+    optimized_llvm_transform_version = 1  # FlagPrism can add probes after LLVM optimization.
     instrumentation = None
 
     @staticmethod

@@ -315,7 +315,7 @@ def make_ttgir(mod, metadata, options):
 
 
 def make_gcuir(mod, metadata, options):
-    # FlagPrism needs source locations through GCU lowering to bind records to Triton lines.
+    # Keep source locations so FlagPrism can show which Triton line produced each GCU record.
     options, transform = _flagprism.lowering_artifacts("gcu", metadata, options)
     patched_mod = _patch_kernel_for_gcuir(str(mod))
     metadata['name'] = re.search('tt.func public @(\\w+)\\(', patched_mod).group(1).strip()
