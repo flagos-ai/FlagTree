@@ -451,10 +451,11 @@ def _make_tensordesc_cache_key(arg, rank: int, metadata, dtype=None):
 
 
 def make_launcher(constants, signature, ids, warp_size, *, profile_scratch=False):
-    # Pass this launch's FlagPrism buffer through the kernel's existing scratch pointer.
+    # FlagPrism: accept the recording buffer as an extra argument to the host launcher.
     if profile_scratch:
         signature = {**signature, len(signature): "u64"}
     params = [i for i, ty in signature.items() if ty != "constexpr" and i not in constants]
+    # FlagPrism: pass that pointer in the kernel's existing scratch slot, exactly once.
     kernel_params = params[:-1] if profile_scratch else params
     scratch_value = f"arg{params[-1]}" if profile_scratch else "0"
     arg_decls = ', '.join(f"{ty_to_cpp_param(signature[i])} arg{i}" for i in params)
@@ -812,7 +813,7 @@ PyMODINIT_FUNC PyInit___triton_launcher(void) {{
 
 
 class MusaLauncher(object):
-    flagprism_profile_scratch_abi = 2
+    flagprism_profile_scratch_abi = 2  # FlagPrism: the launcher accepts a separate buffer for each call.
 
     def __init__(self, src, metadata):
         ids = {"ids_of_const_exprs": src.fn.constexprs if hasattr(src, "fn") else tuple()}
@@ -868,6 +869,7 @@ class MusaLauncher(object):
         target = getattr(metadata, "target", None)
         target_warp_size = getattr(target, "warp_size", None)
         warp_size = int(target_warp_size) if target_warp_size else 32
+        # FlagPrism: only kernels compiled with probes need the extra launcher argument.
         profile_scratch = bool(getattr(metadata, "flagprism_late_manifest", None))
         src = make_launcher(expanded_constants, expanded_signature, expanded_ids, warp_size,
                             profile_scratch=profile_scratch)
@@ -879,6 +881,7 @@ class MusaLauncher(object):
             libraries=["musa"],
         )
         self.launch = mod.launch
+        # FlagPrism: forward this call's recording buffer after expanding the user arguments.
         if profile_scratch:
             self.launch = _flagprism.with_profile_scratch(self.launch)
         self._set_global_scratch = mod.set_global_scratch

@@ -194,7 +194,7 @@ class CUDAOptions:
 
 
 class CUDABackend(BaseBackend):
-    optimized_llvm_transform_version = 1  # FlagPrism can add probes after LLVM optimization.
+    optimized_llvm_transform_version = 1  # FlagPrism: supports inserting probes into optimized LLVM IR.
     instrumentation = None
 
     @staticmethod
@@ -477,6 +477,7 @@ class CUDABackend(BaseBackend):
         if knobs.nvidia.concat_dot_operand and hasattr(passes.ttgpuir, "add_expand_concat_dot_operand"):
             passes.ttgpuir.add_expand_concat_dot_operand(pm)
 
+        # FlagPrism: mark the regions to profile after the Triton GPU optimization passes.
         if _flagprism.is_recording_hook(CUDABackend.instrumentation):
             CUDABackend.instrumentation.patch("ttgpuir_complete", pm, mod.context)
         pm.run(mod, 'make_ttgir')
@@ -545,6 +546,7 @@ class CUDABackend(BaseBackend):
         passes.gluon.add_canonicalizer(pm)
         passes.ttgpuir.add_combine_tensor_select_and_if(pm)
 
+        # FlagPrism: mark the regions to profile after the Gluon GPU optimization passes.
         if _flagprism.is_recording_hook(CUDABackend.instrumentation):
             CUDABackend.instrumentation.patch("ttgpuir_complete", pm, mod.context)
         pm.run(mod, 'gluon_to_ttgir')
@@ -657,6 +659,7 @@ class CUDABackend(BaseBackend):
         metadata["profile_scratch_size"] = src.get_int_attr("ttg.profile_scratch_memory_size") or 0
         metadata["profile_scratch_align"] = src.get_int_attr("ttg.profile_scratch_memory_alignment") or 1
         ret = str(llvm_mod)
+        # FlagPrism: insert probes into the optimized LLVM IR before generating PTX.
         if _flagprism.is_recording_hook(CUDABackend.instrumentation):
             ret = _flagprism.transform_optimized_llvm(CUDABackend.instrumentation, ret, metadata)
         del llvm_mod
@@ -805,7 +808,7 @@ please share the reproducer above with Triton project.
         ir.load_dialects(context)
         self.load_dialects(context)
         if "metadata_before_ttgir" in source_ir:
-            # The second compilation must generate its own profiling records.
+            # FlagPrism: start the retry with fresh metadata so it generates its own probe locations.
             _flagprism.load_dialects(context)
             probe_metadata = deepcopy(source_ir["metadata_before_ttgir"])
             probe_metadata["pipeline_wgmma_carry"] = probe_options.pipeline_wgmma_carry
@@ -830,7 +833,7 @@ please share the reproducer above with Triton project.
         probe_cubin = self.make_cubin(ptx, probe_metadata, probe_options, self.target.arch)
         probe_spills = self._ptxas_spill_bytes(probe_metadata)
         if probe_spills < spills:
-            # A profiled retry already contains the settings from its own compilation.
+            # FlagPrism: a profiled retry already recorded the settings it actually used.
             if "metadata_before_ttgir" not in source_ir:
                 probe_metadata.update(probe_options.__dict__)
             products = {"ttgir": parse_module(ttgir, ".ttgir"), "llir": llir, "ptx": ptx, "cubin": probe_cubin}
@@ -859,6 +862,7 @@ please share the reproducer above with Triton project.
             def make_ttgir_keeping_ttir(src, metadata):
                 if knobs.nvidia.pipeline_enhance and options.pipeline_wgmma_carry:
                     source_ir["ttir"] = str(src)
+                    # FlagPrism: save the inputs before the first compilation adds its probe locations.
                     if _flagprism.is_recording_hook(CUDABackend.instrumentation):
                         source_ir["metadata_before_ttgir"] = deepcopy(metadata)
                 return make_ttgir(src, metadata)

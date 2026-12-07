@@ -315,6 +315,7 @@ def make_ttgir(mod, metadata, options):
 
 
 def make_gcuir(mod, metadata, options):
+    # FlagPrism: some probes need 64-bit values during GCU lowering.
     debug_enabled = metadata.get("debug_enabled", False)
     if debug_enabled:
         options = _flagprism.gcu_options_for_probes(options, metadata)
@@ -421,6 +422,7 @@ def make_gcuir(mod, metadata, options):
                 gcu_passes.gcu400.add_tle_dslregion_inline(pm)
     gcu_passes.mlir.add_print_op_generic(pm)
 
+    # FlagPrism: include Triton source locations in the GCU IR before inserting probes.
     if debug_enabled and _flagprism.gcu_needs_source_locations(metadata, options):
         pm.add_pass("flagprism-mlir-print-debuginfo")
     gcu_ir = pm.run(patched_mod)
@@ -430,6 +432,7 @@ def make_gcuir(mod, metadata, options):
 
 
 def make_llir(mod, metadata, options):
+    # FlagPrism: use the same probe options when lowering GCU IR to LLVM.
     debug_enabled = metadata.get("debug_enabled", False)
     if debug_enabled:
         options = _flagprism.gcu_options_for_probes(options, metadata)
@@ -451,6 +454,7 @@ def make_llir(mod, metadata, options):
             raise RuntimeError("FlagCX kernel requires libflagcx_device.bc: install FlagCX or set "
                                "FLAGCX_BITCODE_PATH / FLAGCX_MODULE_PATH")
         extern_libs += list(flagcx_libs.items())
+    # FlagPrism: link the SDK timer library when a probe reads the device clock.
     if debug_enabled:
         extern_libs = _flagprism.add_gcu_clock_libraries(extern_libs, metadata, options)
     passes = []
@@ -486,9 +490,10 @@ def make_llir(mod, metadata, options):
     #    llvm.link_extern_libs(llvm_mod, paths)
 
     if debug_enabled:
-        # Keep source locations and skip passes that the installed GCU SDK does not support.
+        # FlagPrism: keep source locations and skip passes the installed SDK does not support.
         passes = _flagprism.gcu_debug_passes(passes, metadata, options)
     llvm_ir = toolkit.gcu_compiler_opt(mod, *passes)
+    # FlagPrism: carry probe locations into the IR used to build the device binary.
     if debug_enabled:
         llvm_ir = _flagprism.preserve_gcu_source_locations(llvm_ir, metadata, options)
     return llvm_ir
@@ -537,6 +542,7 @@ def make_fatbin(mod, metadata, options):
             toolkit.compile(mod, *compile_args)
             with open(bin, "rb") as f:
                 binary = f.read()
+            # FlagPrism: look up the probe locations in the finished binary.
             if metadata.get("debug_enabled"):
                 binary = _flagprism.bind_gcu_probes_to_binary(binary, metadata, options)
             return binary

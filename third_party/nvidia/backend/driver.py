@@ -788,7 +788,7 @@ def wrap_handle_tensordesc(launcher, signature, tensordesc_meta):
 
 
 class CudaLauncher(object):
-    profile_admission_version = 2  # FlagPrism checks the launch before allocating its recording buffer.
+    profile_admission_version = 2  # FlagPrism: supports checking the launch before allocating the recording buffer.
 
     def __init__(self, src, metadata):
         constants = src.constants if hasattr(src, "constants") else dict()
@@ -838,7 +838,7 @@ class CudaLauncher(object):
             uses_flagprism_buffer = self.profile_scratch_size > 0 and getattr(self.metadata, "flagprism_recorded",
                                                                               False)
             if uses_flagprism_buffer:
-                # Reject a stale profiling session before allocating device memory.
+                # FlagPrism: check the recording session before allocating any device buffers.
                 profile_scratch = _flagprism.allocate_recording_scratch(_allocation._profile_allocator, self.metadata,
                                                                         function, (gridX, gridY, gridZ), stream)
             global_scratch = allocate_scratch(self.global_scratch_size, self.global_scratch_align,
@@ -856,6 +856,7 @@ class CudaLauncher(object):
                     fill_ = getattr(global_scratch, "fill_", None)
                     if callable(fill_):
                         fill_(0)
+            # FlagPrism: leave other kernels on the standard profiling allocator.
             if not uses_flagprism_buffer:
                 profile_scratch = allocate_scratch(self.profile_scratch_size, self.profile_scratch_align,
                                                    _allocation._profile_allocator)

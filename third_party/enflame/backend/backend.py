@@ -748,6 +748,7 @@ class GcuLauncher(object):
         cst_key = lambda i: src.fn.arg_names.index(i) if isinstance(i, str) else i
         constants = {cst_key(key): value for key, value in constants.items()}
         signature = {cst_key(key): value for key, value in src.signature.items()}
+        # FlagPrism: count user arguments before adding the optional debug pointer and distributed arguments.
         debug_enabled = getattr(metadata, "debug_enabled", False)
         user_arg_count = len(signature)
         if debug_enabled and getattr(metadata, "debug_launch_hidden_arg", False):
@@ -778,6 +779,7 @@ class GcuLauncher(object):
                                 ptr_int_args=ptr_int_args)
         mod = compile_module_from_src(src, "__triton_launcher")
         self.launch = wrap_handle_tensordesc(mod.launch, signature)
+        # FlagPrism: supply the debug arguments when launching an instrumented kernel.
         if debug_enabled:
             self.launch = _flagprism.wrap_gcu_debug_launch(self.launch, metadata, user_arg_count)
 
