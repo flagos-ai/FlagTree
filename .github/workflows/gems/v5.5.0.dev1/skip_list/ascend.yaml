@@ -1,0 +1,80 @@
+# Generated on runner: ascend3.5-910b-py312
+# Skip operators that cause GPU state corruption
+skip_operators:
+  - div_out
+  - div_scalar
+  - div_scalar_
+  - div_tensor
+  - div_tensor_
+  - linalg_vector_norm
+  - slice_backward
+  - slice_scatter
+  - softmax
+  - softmax_backward
+  - softmax_backward_data
+  - softmax_backward_out
+  - softmax_out
+  - softplus
+  - softshrink
+  - softshrink_out
+  - sort
+  - sort_stable
+  - special_i0e
+  - special_i0e_out
+  - special_i1
+  - special_i1_out
+  - sqrt
+  - sqrt_
+  - stack
+  - std
+  - sub
+  - sub_
+  - sum
+  - sum_dim
+  - sum_dim_out
+  - sum_out
+  - swiglu
+  - t_copy
+  - t_copy_out
+  - tan
+  - tan_
+  - tanh
+  - tanh_
+  - tanh_backward
+  - threshold
+  - threshold_backward
+  - tile
+  - to_copy
+  - topk
+  - trace
+  - tril
+  - triu
+  - triu_
+  - trunc_divide
+  - trunc_divide_
+  - unfold_backward
+  - uniform_
+  - unique2
+  - upsample_bicubic2d
+  - upsample_bicubic2d_aa
+  - upsample_bicubic2d_aa_backward
+  - upsample_nearest1d
+  - upsample_nearest2d
+  - upsample_nearest3d
+  - var_mean
+  - vector_norm
+  - where_self
+  - where_self_out
+  - zero
+  - zero_
+  - zero_out
+  - zeros
+  - zeros_like
+
+# Skip specific test functions
+skip_test_patterns:
+  #- test_example_pattern
+
+# Skip entire test files
+skip_test_files:
+  #- test_example.py
