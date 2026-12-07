@@ -27,9 +27,9 @@ source "${SCRIPT_DIR}/disable_local_proxy.sh"
 
 echo "[INFO] vLLM $(python3 -m pip show vllm |grep Version)"
 echo "[INFO] vllm-plugin-fl $(python3 -m pip show vllm-plugin-FL |grep Version)"
-echo "[INFO] flagcx $(python3 -m pip show flagcx |grep Version)"
 echo "[INFO] Torch $(python3 -m pip show torch |grep Version)"
 echo "[INFO] FlagGems $(python3 -m pip show flag_gems |grep Version)"
+echo "[INFO] FlagGems-vllm $(python3 -m pip show flaggems-vllm |grep Version)"
 echo "[INFO] FlagTree $(python3 -m pip show flagtree |grep Version)"
 
 PID_FILE="pid.txt"
@@ -48,6 +48,7 @@ if [[ -f "$PID_FILE" ]]; then
     fi
 fi
 bash "${SCRIPT_DIR}/clear_fuser_process.sh"
+rm -f /dev/shm/* 2>/dev/null || true
 
 start=$(date +%s)
 

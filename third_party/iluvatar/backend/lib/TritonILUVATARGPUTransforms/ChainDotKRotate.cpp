@@ -1,7 +1,9 @@
 #include "TritonILUVATARGPUTransforms/Passes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#ifdef __ILUVATAR_TLE__
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#endif
 
 namespace mlir {
 
@@ -21,10 +23,6 @@ namespace {
 // the ~17 warp shuffles the generic transferWithinWarp needs -- on every
 // iteration of a flash-attention KV loop. This is the LinearLayout-era
 // replacement for v3.2's isMmaToDotShortcutForB + kSwizzle pair.
-//
-// A pays for the rotation only in the order it reads K out of shared memory,
-// and LocalLoadOpConversion derives those addresses from the layout, so no
-// lowering code changes.
 
 // Only the fp16/bf16 tile (kWidth == 2) has a derived rotation.
 ttg::DotOperandEncodingAttr getRotatableEncoding(Value operand,
@@ -52,8 +50,10 @@ ttg::DotOperandEncodingAttr rotate(ttg::DotOperandEncodingAttr enc) {
 // alone rather than fixed up.
 bool canRetypeInPlace(Value operand) {
   Operation *def = operand.getDefiningOp();
+#ifdef __ILUVATAR_TLE__
   if (def && hasTleExplicitEncoding(def))
     return false;
+#endif
   return def && def->hasOneUse() &&
          isa<ttg::ConvertLayoutOp, ttg::LocalLoadOp>(def);
 }
@@ -63,6 +63,7 @@ bool rewriteDot(triton::DotOp dot) {
   auto bEnc = getRotatableEncoding(dot.getB(), /*opIdx=*/1);
   if (!aEnc || !bEnc || aEnc.getParent() != bEnc.getParent())
     return false;
+  auto mma = cast<ttg::IluvatarMmaEncodingAttr>(aEnc.getParent());
   if (!canRetypeInPlace(dot.getA()) || !canRetypeInPlace(dot.getB()))
     return false;
 

@@ -21,6 +21,7 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include "Dialect/TritonILUVATARGPU/IR/CorexCapabilities.h"
 #include "TritonILUVATARGPUTransforms/Passes.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
@@ -102,24 +103,25 @@ static bool storeMatchesMmaContiguity(RankedTensorType ptrType,
 // Returns null store op if not suitable.
 static triton::StoreOp
 usePermlaneSwapToOptimizeStore(PatternRewriter &rewriter, Value ptr, Value val,
-                               Value mask, triton::StoreOp oldStoreOp) {
+                               Value mask, triton::StoreOp oldStoreOp,
+                               unsigned contigDim) {
   auto ptrType = cast<RankedTensorType>(ptr.getType());
   auto valType = cast<RankedTensorType>(val.getType());
 
-  // Build a store-friendly layout: each thread holds 2 consecutive columns
-  // (-> 32-bit 2xfp16/bf16 global stores) AND adjacent lanes map to adjacent
-  // columns (coalesced). The 16x32 tile differs from the TCU mma tile by
-  // exactly one mixed register<->lane transposition, so its convert clears the
-  // default cvtNeedsWarpShuffle gate (<2) and lowers to a register-only
-  // multi-shuffle (prmt + slb.shfl, no shared-memory round-trip). The
-  // single-16x16 fallback tile needs two and therefore does not clear that
-  // gate: it still gets the wide coalesced store, but pays a shared-memory
-  // round-trip for the convert. See the comments on iluvatarStoreTile2TCU.
-  // Coalescing is load-bearing: an uncoalesced 2-element layout regresses vs
-  // the blocked+SMEM baseline, and only reaching 32B instead of 64B per warp
-  // costs ~1.5% on fp16 matmul.
+  // Build a store-friendly layout: each thread holds 2 consecutive elements
+  // along the dim that is contiguous in memory (-> 32-bit 2xfp16/bf16 global
+  // stores) AND adjacent lanes map to adjacent positions along it (coalesced).
+  // The 16x32 tile differs from the TCU mma tile by exactly one mixed
+  // register<->lane transposition, so its convert clears the default
+  // cvtNeedsWarpShuffle gate (<2) and lowers to a register-only multi-shuffle
+  // (prmt + slb.shfl, no shared-memory round-trip). The single-16x16 fallback
+  // tile needs two and therefore does not clear that gate: it still gets the
+  // wide coalesced store, but pays a shared-memory round-trip for the convert.
+  // See the comments on iluvatarStoreTile2TCU. Coalescing is load-bearing: an
+  // uncoalesced 2-element layout regresses vs the blocked+SMEM baseline, and
+  // only reaching 32B instead of 64B per warp costs ~1.5% on fp16 matmul.
   std::optional<triton::LinearLayout> storeLL =
-      triton::gpu::chooseIluvatarStoreLayout(valType);
+      triton::gpu::chooseIluvatarStoreLayout(valType, contigDim);
   if (!storeLL)
     return nullptr;
 
@@ -161,7 +163,7 @@ usePermlaneSwapToOptimizeStore(PatternRewriter &rewriter, Value ptr, Value val,
 //
 // Store with xmma layout directly
 //
-// xmma layout is either MFMA or WMMA
+// xmma layout is Iluvatar MMA (TCU) encoding
 class BypassEpilogueSMEM : public mlir::OpRewritePattern<triton::StoreOp> {
 
 public:
@@ -171,10 +173,12 @@ public:
   matchAndRewrite(triton::StoreOp stOp,
                   mlir::PatternRewriter &rewriter) const override {
 
+#ifdef __ILUVATAR_TLE__
     Attribute explicitEncoding;
     if (failed(inferTleExplicitMemoryEncoding(stOp, explicitEncoding)) ||
         explicitEncoding)
       return failure();
+#endif
     Value ptr = stOp.getPtr();
     Value val = stOp.getValue();
     Value mask = stOp.getMask();
@@ -185,13 +189,28 @@ public:
         !isa<triton::gpu::BlockedEncodingAttr>(valType.getEncoding()))
       return mlir::failure();
 
+    // Storing straight from the mma layout is only worth it if it can still be
+    // vectorized, which needs the thread's consecutive element pair to sit on
+    // the dim that is contiguous in memory. Which one that is depends on the
+    // kernel -- dim1 for an ordinary row-major epilogue, dim0 for a transposed
+    // one -- and the coalescing pass already worked it out from the pointer's
+    // axis info and recorded it as the fastest dim of the blocked order.
+    auto ptrOrder =
+        cast<triton::gpu::BlockedEncodingAttr>(ptrType.getEncoding())
+            .getOrder();
+    if (ptrOrder.size() != 2)
+      return mlir::failure();
+    unsigned contigDim = ptrOrder[0];
+
     llvm::SmallVector<mlir::Operation *> chainedOps;
     while (true) {
       auto chainedOp = val.getDefiningOp();
       if (!chainedOp)
         return mlir::failure();
+#ifdef __ILUVATAR_TLE__
       if (hasTleExplicitEncoding(chainedOp))
         return failure();
+#endif
       if (llvm::isa<triton::gpu::ConvertLayoutOp>(chainedOp))
         break;
       if (!chainedOp->hasOneUse())
@@ -213,17 +232,29 @@ public:
     if (!cvtOp.getResult().hasOneUse())
       return mlir::failure();
 
-    // Trading the round trip for coalescing is only a good deal on the way out
-    // of the kernel. A store inside a loop pays that trip every iteration --
-    // including the barrier pair, which serializes against the pipelined loads
-    // it shares the loop with -- and its scratch stays allocated for the whole
-    // kernel. Col-major-S flash attention hits this with its debug softmax
-    // mask: a [BLOCK_N, BLOCK_M] f32 store in the KV loop, whose 128KB of
-    // scratch on top of the epilogue's own put the kernel over the
-    // shared-memory limit.
-    if (!stOp->getParentOfType<LoopLikeOpInterface>() &&
-        !storeMatchesMmaContiguity(ptrType, encoding))
-      return mlir::failure();
+    // Settle this before the rewrite starts mutating the chain below, since by
+    // then bailing out is no longer an option.
+    //
+    // Sending the store back to the SMEM path is only a good deal on the way
+    // out of the kernel. A store inside a loop pays that round trip every
+    // iteration -- including the barrier pair, which serializes against the
+    // pipelined loads it shares the loop with -- and its scratch stays
+    // allocated for the whole kernel. Col-major-S flash attention hits this
+    // with its debug softmax mask: a [BLOCK_N, BLOCK_M] f32 store in the KV
+    // loop, whose 128KB of scratch on top of the epilogue's own put the kernel
+    // over the shared-memory limit.
+    bool inLoop =
+        static_cast<bool>(stOp->getParentOfType<LoopLikeOpInterface>());
+
+    if (!inLoop) {
+      bool vectorized = triton::gpu::chooseIluvatarStoreLayout(
+                            valType.cloneWithEncoding(encoding), contigDim)
+                            .has_value();
+      bool worthIt = valType.getElementTypeBitWidth() >= 32 &&
+                     storeMatchesMmaContiguity(ptrType, encoding);
+      if (!vectorized && !worthIt)
+        return mlir::failure();
+    }
 
     auto newEncoding =
         cast<RankedTensorType>(cvtOp.getSrc().getType()).getEncoding();
@@ -252,8 +283,8 @@ public:
       newMask = triton::gpu::ConvertLayoutOp::create(rewriter, mask.getLoc(),
                                                      newMaskType, mask);
     }
-    triton::StoreOp newStoreOp =
-        usePermlaneSwapToOptimizeStore(rewriter, newPtr, newVal, newMask, stOp);
+    triton::StoreOp newStoreOp = usePermlaneSwapToOptimizeStore(
+        rewriter, newPtr, newVal, newMask, stOp, contigDim);
     if (!newStoreOp) {
       newStoreOp =
           triton::StoreOp::create(rewriter, stOp.getLoc(), newPtr, newVal,

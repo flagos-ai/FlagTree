@@ -27,18 +27,28 @@ macro(flagtree_configure_options)
     set(FLAGTREE_DEFAULT_OPTION OFF)
   endif()
 
-  # CommonIR is an explicit opt-in for the default NVIDIA backend. Keep the
-  # build contract as a C/C++ macro without introducing a CMake cache option.
-  set(FLAGTREE_COMMON_IR_ENABLED "$ENV{FLAGTREE_COMMON_IR}")
-  if(FLAGTREE_COMMON_IR_ENABLED)
-    if(FLAGTREE_BACKEND)
-      message(FATAL_ERROR "FLAGTREE_COMMON_IR requires the default NVIDIA backend")
+  # Python packaging provides the build setting and provisions FLIR.
+  # Keep the default for direct CMake builds aligned with setup_helper.py.
+  if(DEFINED ENV{FLAGTREE_COMMON_IR})
+    set(FLAGTREE_COMMON_IR_ENABLED "$ENV{FLAGTREE_COMMON_IR}")
+  elseif(NOT DEFINED FLAGTREE_COMMON_IR_ENABLED)
+    if(FLAGTREE_BACKEND MATCHES "^(ascend|enflame|hcu|iluvatar|metax|mthreads|tsingmicro)$")
+      set(FLAGTREE_COMMON_IR_ENABLED ON)
+    else()
+      set(FLAGTREE_COMMON_IR_ENABLED OFF)
     endif()
+  endif()
+  if(FLAGTREE_COMMON_IR_ENABLED)
     add_compile_definitions(__FLAGTREE_COMMON_IR__)
   endif()
 
+  # Ascend always requires CommonIR, without a C/C++ feature gate.
+  if(FLAGTREE_BACKEND STREQUAL "ascend")
+    set(FLAGTREE_COMMON_IR_ENABLED ON)
+  endif()
+
   set(FLAGCX_ENABLED OFF)
-  set(FLAGCX_SUPPORT_BACKENDS nvidia iluvatar)
+  set(FLAGCX_SUPPORT_BACKENDS nvidia iluvatar hcu mthreads)
   if(NOT FLAGTREE_BACKEND OR
      "${FLAGTREE_BACKEND}" IN_LIST FLAGCX_SUPPORT_BACKENDS)
     add_compile_definitions(FLAGCX_ENABLED)
@@ -46,7 +56,7 @@ macro(flagtree_configure_options)
   endif()
 
   set(FLAGTREE_TLE ON)
-  if(FLAGTREE_BACKEND STREQUAL "xpu")
+  if(FLAGTREE_BACKEND MATCHES "^(xpu|evas)$")
     set(FLAGTREE_TLE OFF)
   endif()
   if(FLAGTREE_TLE)
@@ -59,6 +69,7 @@ macro(flagtree_configure_options)
     add_definitions(-D__TLE_TILED_SMEM__)
     list(APPEND LLVM_TABLEGEN_FLAGS -D__TLE_TILED_SMEM__)
     add_definitions(-D__FLAGTREE_REORDER_LOOP_LOADS__)
+    set(FLAGTREE_REORDER_LOOP_LOADS_ENABLED ON)
     add_definitions(-D__FLAGTREE_RLC_ENHANCE__)
     list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_RLC_ENHANCE__)
     set(FLAGTREE_PIPELINE_ENHANCE ON)
@@ -76,13 +87,38 @@ macro(flagtree_configure_options)
     set(ENV{PATH} "$ENV{LLVM_SYSPATH}/bin:$ENV{PATH}")
     set(CMAKE_C_COMPILER clang)
     set(CMAKE_CXX_COMPILER clang++)
-    set(FLAGTREE_TLE OFF)
+    if(NOT FLAGTREE_COMMON_IR_ENABLED)   # [mthreads+CommonIR] keep TLE on for shared CommonIR frontend
+      set(FLAGTREE_TLE OFF)
+    endif()
     set(FLAGTREE_MTHREADS_TLE ON)
   elseif(FLAGTREE_BACKEND STREQUAL "aipu")
     set(CMAKE_C_COMPILER clang-16)
     set(CMAKE_CXX_COMPILER clang++-16)
     add_definitions(-D__NVIDIA__)
     add_definitions(-D__AMD__)
+  elseif(FLAGTREE_BACKEND STREQUAL "ascend")
+    set(CMAKE_C_COMPILER clang)
+    set(CMAKE_CXX_COMPILER clang++)
+    # AscendNPU-IR gates its sources on the LLVM major version. cmake/llvm-hash.txt
+    # pins LLVM 22 here.
+    #
+    # Deliberately leave LLVM_MAJOR_VERSION_21_COMPATIBLE unset: LLVM 22 renamed
+    # the Mesh dialect to Shard (only libMLIRShardDialect.a ships in the pinned
+    # package), so turning it on would reference a missing target.
+    set(LLVM_MAJOR_VERSION_22_OR_HIGHER ON)
+    set(LLVM_MAJOR_VERSION_22_COMPATIBLE ON CACHE BOOL
+        "AscendNPU-IR build with llvm major version 22 or later" FORCE)
+    add_definitions(-D__LLVM_MAJOR_VERSION_22_COMPATIBLE__)
+    add_compile_options("-Wno-deprecated-declarations")
+    add_compile_options("-Wno-error=deprecated-declarations")
+    # AscendNPU-IR: build only the standalone IR, and keep it out of the
+    # backend's own CMakeLists so the subdirectory is added exactly once.
+    set(BISHENGIR_ENABLE_A5_UNPUBLISHED_FEATURES ON)
+    set(BISHENGIR_BUILD_STANDALONE_IR_ONLY ON)
+    set(ASCENDNPU_IR_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ascend/AscendNPU-IR)
+    set(ASCENDNPU_IR_BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR}/third_party/ascend/AscendNPU-IR)
+    include_directories(${ASCENDNPU_IR_SRC_DIR}/bishengir/include)
+    include_directories(${ASCENDNPU_IR_BINARY_DIR}/bishengir/include)
   elseif(FLAGTREE_BACKEND STREQUAL "tsingmicro")
     set(CMAKE_C_COMPILER clang)
     set(CMAKE_CXX_COMPILER clang++)
@@ -94,14 +130,16 @@ macro(flagtree_configure_options)
     if(BUILD_MCTLE)
       list(APPEND TRITON_PLUGIN_NAMES "mctle")
       add_definitions(-D__MCTLE__)
-      # The .td files guard their mctle parts with #ifdef __MCTLE__ too
-      # (TritonOps.td's atomic_rmw / atomic_cas pointer constraint and
-      # shared-memory effects), and add_definitions does not reach mlir-tblgen.
       list(APPEND LLVM_TABLEGEN_FLAGS -D__MCTLE__)
     endif()
-    set(FLAGTREE_TLE OFF)
+    # MetaX spec headers do not implement the generic TLE dialect. Drop
+    # __TLE__ for every MetaX build. Keep FLAGTREE_TLE on when CommonIR is
+    # enabled so third_party/tle still configures the slim DSL->tile.* plugin.
     remove_definitions(-D__TLE__)
     list(REMOVE_ITEM LLVM_TABLEGEN_FLAGS -D__TLE__)
+    if(NOT FLAGTREE_COMMON_IR_ENABLED)
+      set(FLAGTREE_TLE OFF)
+    endif()
   elseif(FLAGTREE_BACKEND STREQUAL "sunrise")
     find_package(Python3 3.10 REQUIRED COMPONENTS Development.Module Interpreter)
   elseif(FLAGTREE_BACKEND STREQUAL "ppu")
@@ -128,7 +166,7 @@ endmacro()
 macro(flagtree_configure_flagprism)
   set(_flagprism_default OFF)
   # FlagPrism: enable the external tools for supported backends.
-  if(FLAGTREE_BACKEND MATCHES "^(ascend|iluvatar|mthreads|enflame|metax)$")
+  if(FLAGTREE_BACKEND MATCHES "^(ascend|iluvatar|mthreads|enflame|metax|hcu)$")
     set(_flagprism_default ON)
   endif()
   option(TRITON_BUILD_FLAGPRISM
@@ -138,10 +176,10 @@ macro(flagtree_configure_flagprism)
   if(TRITON_BUILD_FLAGPRISM)
     # FlagPrism: allow the default NVIDIA build and supported named backends.
     if(FLAGTREE_BACKEND AND
-       NOT FLAGTREE_BACKEND MATCHES "^(ascend|iluvatar|mthreads|enflame|metax)$")
+       NOT FLAGTREE_BACKEND MATCHES "^(ascend|iluvatar|mthreads|enflame|metax|hcu)$")
       message(FATAL_ERROR
         "TRITON_BUILD_FLAGPRISM is only supported when "
-        "FLAGTREE_BACKEND is ascend, iluvatar, mthreads, enflame, or metax.")
+        "FLAGTREE_BACKEND is ascend, iluvatar, mthreads, enflame, metax, or hcu.")
     endif()
     if(TRITON_BUILD_PROTON)
       message(FATAL_ERROR
@@ -214,7 +252,7 @@ endmacro()
 
 
 macro(flagtree_configure_backend_cxx_flags)
-  if(FLAGTREE_BACKEND MATCHES "^(enflame|hcu|rpu|thrive|metax|xpu|tileir|ppu|spacemit)$")
+  if(FLAGTREE_BACKEND MATCHES "^(enflame|hcu|rpu|thrive|metax|xpu|tileir|ppu|spacemit|evas)$")
     # Suppress visibility warnings in gluon_ir.cc (GCC 13+ -Wattributes on
     # pybind11 hidden types), and -Wcomment for generated
     # TritonGPUAttrDefs.h.inc (ASCII diagrams in TableGen output).
@@ -240,10 +278,14 @@ macro(flagtree_configure_core_source)
   endif()
 
   if(FLAGTREE_BACKEND MATCHES
-     "^(xpu|cambricon|aipu|tsingmicro|enflame|rpu|thrive|metax|tileir|ppu|spacemit|sunrise)$")
+     "^(xpu|cambricon|aipu|tsingmicro|enflame|rpu|thrive|metax|tileir|ppu|spacemit|sunrise|ascend|evas)$")
     include_directories(${PROJECT_SOURCE_DIR}/include)
     include_directories(${PROJECT_BINARY_DIR}/include) # Tablegen'd files
-    if(FLAGTREE_BACKEND STREQUAL "xpu")
+    set(_flagtree_minimal_gpu_dialects OFF)
+    if(FLAGTREE_BACKEND MATCHES "^(xpu|evas)$")
+      set(_flagtree_minimal_gpu_dialects ON)
+    endif()
+    if(_flagtree_minimal_gpu_dialects)
       include_directories(${PROJECT_SOURCE_DIR}/third_party/nvidia/include)
       include_directories(${PROJECT_BINARY_DIR}/third_party/nvidia/include) # Tablegen'd files
       add_subdirectory(third_party/nvidia/include)
@@ -253,15 +295,15 @@ macro(flagtree_configure_core_source)
     endif()
     add_subdirectory(include)
     add_subdirectory(lib)
-    if(FLAGTREE_BACKEND STREQUAL "xpu")
+    if(_flagtree_minimal_gpu_dialects)
       add_subdirectory(third_party/nvidia/lib/Dialect/NVGPU/IR)
       add_subdirectory(third_party/nvidia/lib/Dialect/NVWS/IR)
       add_subdirectory(third_party/nvidia/lib/Dialect/NVWS/Transforms)
       add_subdirectory(third_party/amd/lib/Dialect/TritonAMDGPU)
-      foreach(_flagtree_xpu_core_target IN ITEMS
+      foreach(_flagtree_minimal_gpu_core_target IN ITEMS
           TritonGPUTransforms)
-        if(TARGET ${_flagtree_xpu_core_target})
-          add_dependencies(${_flagtree_xpu_core_target}
+        if(TARGET ${_flagtree_minimal_gpu_core_target})
+          add_dependencies(${_flagtree_minimal_gpu_core_target}
             NVGPUTableGen
             NVGPUAttrDefsIncGen
             NVWSTableGen
@@ -304,9 +346,18 @@ function(flagtree_add_distributed_plugin)
       ${PYTHON_DIST_SRC_PATH}/triton_distributed.cc
       ${PYTHON_DIST_SRC_PATH}/passes.cc
       ${PYTHON_DIST_SRC_PATH}/ir.cc)
+    add_dependencies(TritonDistributed LLVMIRIncGen
+      TritonConversionPassIncGen TritonDistributedConversionPassIncGen
+      TritonDistributedToLLVMConversionPassIncGen)
     target_link_libraries(
       TritonDistributed
       PRIVATE DistributedIR SIMTIR ProtonIR Python3::Module pybind11::headers)
+    if(TRITON_BUILD_FLAGPRISM)
+      target_include_directories(TritonDistributed PRIVATE
+        "${FLAGPRISM_SOURCE_DIR}/Profiler/Dialect/include"
+        "${FLAGPRISM_SOURCE_DIR}"
+        "${PROJECT_BINARY_DIR}/third_party/FlagPrism")
+    endif()
   endif()
 endfunction()
 
@@ -330,7 +381,7 @@ endmacro()
 macro(flagtree_configure_flir_dependency)
   if(FLAGTREE_COMMON_IR_ENABLED)
     if(NOT EXISTS "${PROJECT_SOURCE_DIR}/third_party/flir/CMakeLists.txt")
-      message(FATAL_ERROR "FLAGTREE_COMMON_IR requires third_party/flir")
+      message(FATAL_ERROR "CommonIR support requires third_party/flir")
     endif()
     include_directories(${PROJECT_SOURCE_DIR}/third_party/flir/include)
     include_directories(${PROJECT_BINARY_DIR}/third_party/flir/include)
@@ -356,6 +407,21 @@ macro(flagtree_configure_flir_dependency)
 endmacro()
 
 
+# AscendNPU-IR provides the BiShengIR dialects the ascend backend links against.
+# Added from the top level (not from the backend's own CMakeLists) so the source
+# directory is only ever associated with one binary directory.
+macro(flagtree_configure_ascend_npu_ir_dependency)
+  if(FLAGTREE_BACKEND STREQUAL "ascend")
+    if(NOT EXISTS "${ASCENDNPU_IR_SRC_DIR}/CMakeLists.txt")
+      message(FATAL_ERROR
+        "The ascend backend requires AscendNPU-IR at ${ASCENDNPU_IR_SRC_DIR}. "
+        "Run the Python package build to download third-party dependencies.")
+    endif()
+    add_subdirectory(${ASCENDNPU_IR_SRC_DIR} ${ASCENDNPU_IR_BINARY_DIR})
+  endif()
+endmacro()
+
+
 macro(flagtree_configure_tle_plugin append_tle_plugin)
   if(FLAGTREE_TLE)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/tle/CMakeLists.txt")
@@ -376,7 +442,11 @@ macro(flagtree_configure_python_plugins)
   # FlagPrism: its external component supplies ProtonIR and dialect registration.
   # if(FLAGTREE_BACKEND STREQUAL "hcu")
   if(TRITON_BUILD_FLAGPRISM)
-    # FlagPrism supplies the ProtonIR target and dialect registration.
+    # FlagPrism supplies ProtonIR; HCU still uses shared NVIDIA IR/lowering
+    # libraries in its compiler independently of the profiler implementation.
+    if(FLAGTREE_BACKEND STREQUAL "hcu")
+      add_subdirectory(third_party/nvidia)
+    endif()
   elseif(FLAGTREE_BACKEND STREQUAL "hcu")
     list(APPEND TRITON_PLUGIN_DIRS
       "${CMAKE_CURRENT_SOURCE_DIR}/third_party/hcu/proton")
@@ -401,7 +471,9 @@ endmacro()
 
 
 macro(flagtree_configure_backend_libraries)
-  if(FLAGTREE_BACKEND STREQUAL "iluvatar")
+  if(FLAGTREE_BACKEND STREQUAL "ascend")
+    list(APPEND TRITON_LIBRARIES MLIRFuncInlinerExtension)
+  elseif(FLAGTREE_BACKEND STREQUAL "iluvatar")
     set(TRITON_LIBRARIES
       ${triton_libs}
       ${triton_plugins}
@@ -585,6 +657,10 @@ macro(flagtree_configure_tools_and_tests)
       flagtree_add_tle_generated_header_dependencies()
     endif()
     add_subdirectory(test)
+  elseif(FLAGTREE_BACKEND STREQUAL "ascend")
+    if(FLAGTREE_TLE)
+      flagtree_add_tle_generated_header_dependencies()
+    endif()
   elseif(FLAGTREE_BACKEND STREQUAL "iluvatar")
     option(FLAGTREE_ILUVATAR_BUILD_BIN
       "Build third_party/iluvatar/bin tools and lit tests" OFF)
@@ -593,6 +669,19 @@ macro(flagtree_configure_tools_and_tests)
         ${TRITON_CORE_SOURCE_DIR}/bin ${TRITON_CORE_BINARY_DIR}/bin)
       add_subdirectory(test)
     endif()
+  endif()
+
+  # HCU shares compiler headers across backend and plugin targets.
+  if(FLAGTREE_BACKEND STREQUAL "hcu" AND TRITON_BUILD_FLAGPRISM)
+    add_dependencies(TritonHCUAnalysis TritonHCUGPUAttrDefsIncGen)
+    add_dependencies(TritonDistributedToLLVM SIMTTableGen SIMTAttrDefsIncGen)
+    if(FLAGTREE_TLE)
+      add_dependencies(TleToLLVM NVGPUTableGen NVGPUAttrDefsIncGen)
+      add_dependencies(TritonTLETransforms TritonGPUTransformsIncGen)
+      add_dependencies(NVHopperTransforms TritonGPUTransformsIncGen
+        NVWSTableGen NVWSAttrDefsIncGen)
+    endif()
+    add_dependencies(TritonProton ProtonGPUTransformsIncGen)
   endif()
 
   # When PPU backend is built, the upstream TritonGPU transforms reference
@@ -655,12 +744,16 @@ function(flagtree_add_tle_generated_header_dependencies)
   foreach(_flagtree_tle_header_target IN ITEMS
       TritonAnalysis
       TritonAMDAnalysis
+      TritonHCUAnalysis
+      TritonHCUGPUToLLVM
       TritonToTritonGPU
       TritonGPUTransforms
       TritonNvidiaGPUTransforms
       TritonNVIDIAGPUToLLVM
       TritonGPUToLLVM
       NVHopperTransforms
+      TritonHCUAnalysis
+      TritonHCUGPUToLLVM
       ${_flagtree_enflame_tle_header_targets}
       triton
       triton-opt
@@ -693,8 +786,25 @@ macro(flagtree_added_python_src)
   endforeach()
   add_library(triton SHARED ${_flagtree_python_sources})
 
+  if(FLAGTREE_BACKEND STREQUAL "ascend")
+    # third_party/ascend/triton_ascend.cc registers the buffer_ir submodule, so
+    # its implementation must be part of the triton module.
+    target_sources(triton PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ascend/python/triton/extension/buffer/src/buffer_ir.cc)
+  endif()
+
   if(FLAGTREE_BACKEND STREQUAL "xpu")
     target_sources(triton PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xpu/python/src/mlir_pass_abi_shim.cc)
+    add_dependencies(triton TritonAMDGPUTableGen TritonAMDGPUAttrDefsIncGen)
+    target_link_libraries(triton PRIVATE TritonAMDGPUIR TritonAMDUtils)
+  elseif(FLAGTREE_BACKEND STREQUAL "evas")
+    # Core TritonInstrumentToLLVM references PTXBuilder and
+    # createElectPredicateWarp0 from PTXAsmFormat.cpp/Utility.cpp, and
+    # gluon_ir.cc uses TritonAMDGPUDialect; pull only those minimal units
+    # instead of the full NVIDIA/AMD backends.
+    target_sources(triton PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/PTXAsmFormat.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/Utility.cpp)
     add_dependencies(triton TritonAMDGPUTableGen TritonAMDGPUAttrDefsIncGen)
     target_link_libraries(triton PRIVATE TritonAMDGPUIR TritonAMDUtils)
   endif()

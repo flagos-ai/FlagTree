@@ -1278,10 +1278,8 @@ class CodeGenerator(ast.NodeVisitor):
         # flagtree tle
         try:
             from ..experimental.tle import language as tle
-            tle_pipeline = tle.gpu.pipeline
             tle_range = tle.range  # flagtree reorder-loop-loads
         except (ImportError, AttributeError):
-            tle_pipeline = None
             tle_range = None
         try:
             from ..experimental.tle import language as tle
@@ -1290,10 +1288,10 @@ class CodeGenerator(ast.NodeVisitor):
             tle_dsa_pipeline = None
 
         # flagtree tle: check supported
-        if IteratorClass in (tle_pipeline, tle_range, tle_dsa_pipeline) and IteratorClass is not None:
+        if IteratorClass in (tle_range, tle_dsa_pipeline) and IteratorClass is not None:
             self._require_tle_primitive(IteratorClass)
 
-        if IteratorClass in [language.range, tle_pipeline, tle_range, tle_dsa_pipeline]:  # flagtree reorder-loop-loads
+        if IteratorClass in [language.range, tle_range, tle_dsa_pipeline]:  # flagtree reorder-loop-loads
             iterator = IteratorClass(*iter_args, **iter_kwargs)
             # visit iterator arguments
             # note: only `range` iterator is supported now
@@ -1307,7 +1305,7 @@ class CodeGenerator(ast.NodeVisitor):
             flatten = iterator.flatten
             warp_specialize = iterator.warp_specialize
             disable_licm = iterator.disable_licm
-            reorder = getattr(iterator, 'reorder', False)  # flagtree reorder-loop-loads
+            reorder = _unwrap_if_constexpr(getattr(iterator, 'reorder', False))  # flagtree reorder-loop-loads
         elif IteratorClass is range:
             # visit iterator arguments
             # note: only `range` iterator is supported now
@@ -1372,9 +1370,12 @@ class CodeGenerator(ast.NodeVisitor):
                 for_op.set_attr("tt.warp_specialize", self.builder.get_unit_attr())
             if disable_licm:
                 for_op.set_attr("llvm.loop_annotation", self.builder.get_disable_loop_licm_attr())
-            # flagtree reorder-loop-loads
+            # flagtree reorder-loop-loads: True moves every unrolled iteration's loads first, an int k >= 1 keeps
+            # them at most k iterations ahead
             if reorder and knobs.language.reorder_loop_loads and _unwrap_if_constexpr(loop_unroll_factor) is not None:
-                for_op.set_attr("tt.reorder", self.builder.get_bool_attr(True))
+                for_op.set_attr(
+                    "tt.reorder",
+                    self.builder.get_bool_attr(True) if reorder is True else self.builder.get_int32_attr(int(reorder)))
 
             self.scf_stack.append(node)
             for_op_body = for_op.get_body(0)

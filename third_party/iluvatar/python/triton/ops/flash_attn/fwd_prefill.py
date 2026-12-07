@@ -50,13 +50,13 @@ def compute_alibi_block(alibi_slope, seqlen_q, seqlen_k, offs_m, offs_n):
 
 
 @triton.jit
-def _attn_fwd_mr_inner(acc, l_i, m_i, q, k_ptrs, v_ptrs, stride_kn, stride_vn, stride_sn, start_m, actual_seqlen_k,
-                       actual_seqlen_q, dropout_p, philox_seed, philox_ptrs, sd_mask_ptrs, dropout_mask_ptrs,
-                       alibi_slope, block_min, block_max, offs_n_causal, n_extra_tokens, IS_CAUSAL: tl.constexpr,
-                       BLOCK_M: tl.constexpr, BLOCK_DMODEL: tl.constexpr, BLOCK_N: tl.constexpr, OFFS_M, OFFS_N,
-                       MASK_STEPS: tl.constexpr, PADDED_HEAD: tl.constexpr, ACTUAL_BLOCK_DMODEL: tl.constexpr, SM_SCALE,
-                       USE_EXP2: tl.constexpr, USE_ALIBI: tl.constexpr, RETURN_SCORES: tl.constexpr,
-                       ENABLE_DROPOUT: tl.constexpr, ACCUMULATOR_TYPE):
+def _attn_fwd_inner(acc, l_i, m_i, q, k_ptrs, v_ptrs, stride_kn, stride_vn, stride_sn, start_m, actual_seqlen_k,
+                    actual_seqlen_q, dropout_p, philox_seed, philox_ptrs, sd_mask_ptrs, dropout_mask_ptrs, alibi_slope,
+                    block_min, block_max, offs_n_causal, n_extra_tokens, IS_CAUSAL: tl.constexpr, BLOCK_M: tl.constexpr,
+                    BLOCK_DMODEL: tl.constexpr, BLOCK_N: tl.constexpr, OFFS_M, OFFS_N, MASK_STEPS: tl.constexpr,
+                    PADDED_HEAD: tl.constexpr, ACTUAL_BLOCK_DMODEL: tl.constexpr, SM_SCALE, USE_EXP2: tl.constexpr,
+                    USE_ALIBI: tl.constexpr, RETURN_SCORES: tl.constexpr, ENABLE_DROPOUT: tl.constexpr,
+                    ACCUMULATOR_TYPE):
     if USE_EXP2:
         RCP_LN2: tl.constexpr = 1.4426950408889634
 
@@ -165,7 +165,12 @@ def _attn_fwd_mr_inner(acc, l_i, m_i, q, k_ptrs, v_ptrs, stride_kn, stride_vn, s
     return acc, l_i, m_i
 
 
-launch_configs_mr = [triton.Config({"BLOCK_M": 256, "BLOCK_N": 128}, num_warps=16, num_stages=1)]
+capability = torch.cuda.get_device_capability("cuda")
+
+if capability == (7, 1):
+    launch_configs = [triton.Config({"BLOCK_M": 256, "BLOCK_N": 128}, num_warps=16, num_stages=1, maxnreg=128)]
+else:
+    assert False, f"Unsupported capability: {capability}"
 
 # Hoisted: inspect.getblock (Python < 3.10.10, gh-102647) drops `def` when heuristics lambdas are inline.
 _ATTN_FWD_MR_HEURISTICS = {
@@ -175,12 +180,12 @@ _ATTN_FWD_MR_HEURISTICS = {
 
 
 @triton.autotune(
-    configs=launch_configs_mr,
+    configs=launch_configs,
     key=["MAX_SEQLENS_Q", "MAX_SEQLENS_K"],
 )
 @triton.heuristics(_ATTN_FWD_MR_HEURISTICS)
 @triton.jit
-def attn_fwd_mr(
+def attn_fwd(
     Q,
     K,
     V,
@@ -388,15 +393,15 @@ def attn_fwd_mr(
 
     if n_full_blocks > 0:
         block_max = (n_blocks - masked_blocks) * BLOCK_N
-        acc, l_i, m_i = _attn_fwd_mr_inner(acc, l_i, m_i, q, k_ptrs, v_ptrs, stride_kn, stride_vn, stride_sn, start_m,
-                                           seqlen_k, seqlen_q, dropout_p, philox_seed, philox_ptrs, sd_mask_ptrs,
-                                           dropout_mask_ptrs, alibi_slope, block_min, block_max, 0,  # offs_n_causal
-                                           0,  # n_extra_tokens
-                                           False,  # IS_CAUSAL
-                                           BLOCK_M, BLOCK_DMODEL, BLOCK_N, offs_m, offs_n, False,  # MASK_STEPS
-                                           PADDED_HEAD, ACTUAL_BLOCK_DMODEL, SM_SCALE, USE_EXP2=USE_EXP2,
-                                           USE_ALIBI=USE_ALIBI, RETURN_SCORES=RETURN_SCORES,
-                                           ENABLE_DROPOUT=ENABLE_DROPOUT, ACCUMULATOR_TYPE=ACCUMULATOR_TYPE)
+        acc, l_i, m_i = _attn_fwd_inner(acc, l_i, m_i, q, k_ptrs, v_ptrs, stride_kn, stride_vn, stride_sn, start_m,
+                                        seqlen_k, seqlen_q, dropout_p, philox_seed, philox_ptrs, sd_mask_ptrs,
+                                        dropout_mask_ptrs, alibi_slope, block_min, block_max, 0,  # offs_n_causal
+                                        0,  # n_extra_tokens
+                                        False,  # IS_CAUSAL
+                                        BLOCK_M, BLOCK_DMODEL, BLOCK_N, offs_m, offs_n, False,  # MASK_STEPS
+                                        PADDED_HEAD, ACTUAL_BLOCK_DMODEL, SM_SCALE, USE_EXP2=USE_EXP2,
+                                        USE_ALIBI=USE_ALIBI, RETURN_SCORES=RETURN_SCORES, ENABLE_DROPOUT=ENABLE_DROPOUT,
+                                        ACCUMULATOR_TYPE=ACCUMULATOR_TYPE)
         block_min = block_max
         block_max = n_blocks * BLOCK_N
 
@@ -415,13 +420,13 @@ def attn_fwd_mr(
             philox_ptrs += n_full_blocks * BLOCK_N * stride_sn
 
         MASK_STEPS: tl.constexpr = not EVEN_N
-        acc, l_i, m_i = _attn_fwd_mr_inner(acc, l_i, m_i, q, k_ptrs, v_ptrs, stride_kn, stride_vn, stride_sn, start_m,
-                                           seqlen_k, seqlen_q, dropout_p, philox_seed, philox_ptrs, sd_mask_ptrs,
-                                           dropout_mask_ptrs, alibi_slope, block_min, block_max, offs_n_causal,
-                                           n_extra_tokens, IS_CAUSAL, BLOCK_M, BLOCK_DMODEL, BLOCK_N, offs_m, offs_n,
-                                           MASK_STEPS, PADDED_HEAD, ACTUAL_BLOCK_DMODEL, SM_SCALE, USE_EXP2=USE_EXP2,
-                                           USE_ALIBI=USE_ALIBI, RETURN_SCORES=RETURN_SCORES,
-                                           ENABLE_DROPOUT=ENABLE_DROPOUT, ACCUMULATOR_TYPE=ACCUMULATOR_TYPE)
+        acc, l_i, m_i = _attn_fwd_inner(acc, l_i, m_i, q, k_ptrs, v_ptrs, stride_kn, stride_vn, stride_sn, start_m,
+                                        seqlen_k, seqlen_q, dropout_p, philox_seed, philox_ptrs, sd_mask_ptrs,
+                                        dropout_mask_ptrs, alibi_slope, block_min, block_max, offs_n_causal,
+                                        n_extra_tokens, IS_CAUSAL, BLOCK_M, BLOCK_DMODEL, BLOCK_N, offs_m, offs_n,
+                                        MASK_STEPS, PADDED_HEAD, ACTUAL_BLOCK_DMODEL, SM_SCALE, USE_EXP2=USE_EXP2,
+                                        USE_ALIBI=USE_ALIBI, RETURN_SCORES=RETURN_SCORES, ENABLE_DROPOUT=ENABLE_DROPOUT,
+                                        ACCUMULATOR_TYPE=ACCUMULATOR_TYPE)
 
     # epilogue
     acc = fast_dividef(acc, l_i[None, :])
@@ -479,11 +484,11 @@ def attn_fwd_mr(
 
 
 @triton.autotune(
-    configs=launch_configs_mr,
+    configs=launch_configs,
     key=["N_CTX"],
 )
 @triton.jit
-def attn_fwd_mr_fast(
+def attn_fwd_fast(
     Q,
     K,
     V,
@@ -557,18 +562,20 @@ def attn_fwd_mr_fast(
         k = tl.load(k_ptrs, stride=stride_kn)
         qk = tl.zeros([BLOCK_N, BLOCK_M], dtype=tl.float32)
         qk += tl.dot(k, q)
-        qk *= SM_SCALE
         if IS_CAUSAL:
             if start_n >= start_m * BLOCK_M:
                 qk = tl.where(offs_m[None, :] >= (start_n + offs_n[:, None]), qk, float("-inf"))
 
         v = tl.load(v_ptrs, stride=stride_vn)
-        m_curr = tl.maximum(tl.max(qk, 0), m_prev)
+        # Scaling commutes with the max and can be applied to the reduced row
+        # instead of the whole tile. What is left on the tile is a multiply-add
+        # the backend can contract into one FMA instruction.
+        m_curr = tl.maximum(tl.max(qk, 0) * SM_SCALE, m_prev)
         alpha = tl.math.exp2(m_prev - m_curr)
-        p = tl.math.exp2(qk - m_curr[None, :])
+        p = tl.math.exp2(qk * SM_SCALE - m_curr[None, :])
         l_prev = l_prev * alpha + tl.sum(p, 0)
         acc *= alpha[None, :]
-        acc += tl.dot(v, p.to(Q.dtype.element_ty))
+        acc += tl.dot(v, p.to(V.dtype.element_ty))
         m_prev = m_curr
 
         k_ptrs += BLOCK_N * stride_kn
