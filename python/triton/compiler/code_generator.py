@@ -688,14 +688,11 @@ class CodeGenerator(ast.NodeVisitor):
             if not isinstance(val, TypedConst):
                 continue
             if self.is_gluon:
-                set_iterable_path(arg_values, path,
-                                  language.constexpr(val.value))
+                set_iterable_path(arg_values, path, language.constexpr(val.value))
             else:
                 set_iterable_path(
                     arg_values, path,
-                    language.core.full([], val.value,
-                                       str_to_ty(val.dtype, None),
-                                       _semantic=self.semantic))
+                    language.core.full([], val.value, str_to_ty(val.dtype, None), _semantic=self.semantic))
         # bind arguments to symbols
         for arg_name, arg_value in zip(arg_names, arg_values):
             self._maybe_set_loc_to_name(arg_value, arg_name)
@@ -1877,8 +1874,7 @@ def ast_to_ttir(fn, src, context, options, codegen_fns, module_map, module=None)
         if len(indices) == 0:
             # TypedConst records the annotated scalar type (i32/i64/...), not a
             # constexpr_type wrapping the wrapper object.
-            ty = (str_to_ty(value.dtype, None) if isinstance(value, TypedConst)
-                  else constexpr(value).type)
+            ty = (str_to_ty(value.dtype, None) if isinstance(value, TypedConst) else constexpr(value).type)
             if isinstance(argument, list):
                 argument[index] = ty
             else:

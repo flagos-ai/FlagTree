@@ -403,9 +403,8 @@ class KernelInterface(Generic[T]):
 
 def serialize_specialization_data(name, signature, constants, attrs, options, key):
     constants = {
-        key: str(value) if value.__class__.__name__ == "dtype" else
-        {"constexpr": value.value} if value.__class__.__name__ == "constexpr" else
-        value.value if value.__class__.__name__ == "TypedConst" else value
+        key: str(value) if value.__class__.__name__ == "dtype" else {"constexpr": value.value} if
+        value.__class__.__name__ == "constexpr" else value.value if value.__class__.__name__ == "TypedConst" else value
         for key, value in constants.items()
     }
 
