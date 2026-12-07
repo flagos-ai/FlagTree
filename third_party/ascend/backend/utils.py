@@ -30,27 +30,46 @@ from typing import Optional
 import logging
 import platform
 from triton.tools.get_ascend_devices import is_compile_on_910_95
-from triton.backends.ascend.backend_register import backend_strategy_registry
+from triton.backends.ascend.backend_register import backend_strategy_registry, get_flagos_device_module
 
 import pybind11
 
 backend_policy = None
 
 
-def get_backend_func(name, *args, **kwargs):
+def get_backend_policy():
     global backend_policy
     if backend_policy is None:
         backend_policy_env = os.getenv("TRITON_BACKEND", "default").lower()
-        if backend_policy_env == "torch_npu" or backend_policy_env == "mindspore":
+        if backend_policy_env == "flagos":
+            if get_flagos_device_module() is None:
+                raise RuntimeError("TRITON_BACKEND=flagos requires importing an Ascend Torch-FL build first")
+            backend_policy = "flagos"
+        elif backend_policy_env in ("torch_npu", "mindspore"):
             backend_policy = backend_policy_env
-        if backend_policy is None:
+        elif get_flagos_device_module() is not None:
+            backend_policy = "flagos"
+        else:
             try:
                 import torch
                 import torch_npu
                 backend_policy = "torch_npu"
             except ImportError:
                 backend_policy = "mindspore"
-    return backend_strategy_registry.execute_func(backend_policy, name, *args, **kwargs)
+    return backend_policy
+
+
+def get_backend_func(name, *args, **kwargs):
+    return backend_strategy_registry.execute_func(get_backend_policy(), name, *args, **kwargs)
+
+
+def is_taskqueue_enabled():
+    flagos = get_backend_policy() == "flagos"
+    default = "false" if flagos else "true"
+    enabled = os.getenv("TRITON_ENABLE_TASKQUEUE", default).lower() in ("true", "1")
+    if flagos and enabled:
+        raise RuntimeError("TRITON_ENABLE_TASKQUEUE requires torch_npu or MindSpore on Ascend")
+    return enabled
 
 
 def get_logger(logger_name, logger_level_str):

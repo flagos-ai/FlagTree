@@ -37,7 +37,7 @@ from triton.backends.compiler import GPUTarget
 from triton.backends.ascend.utils import (_precompile_npu_hash, _precompile_npu_ext, _build_npu_ext, _check_cxx11_abi,
                                           convert_sigtype_to_int, _is_auto_map_parallel_blocks_enabled,
                                           get_ascend_arch_from_env, is_ffts_supported, force_disable_ffts,
-                                          get_backend_func)
+                                          get_backend_func, get_backend_policy, is_taskqueue_enabled)
 
 
 class NPUUtils(object):
@@ -228,6 +228,9 @@ class NPUDriver(DriverBase):
 
     def get_active_torch_device(self):
         import torch
+
+        if get_backend_policy() == "flagos":
+            return torch.device("flagos", self.get_current_device())
         import torch_npu
         return torch.device("npu", self.get_current_device())
 
@@ -241,8 +244,6 @@ class NPUDriver(DriverBase):
         """
         Get stream for current device
         """
-        # According to torch_npu, the content of a torch.npu.Stream is essentilly an rtStream_t
-        # TODO: use CANN API instead of torchnpu
         return get_backend_func("get_current_stream", device)
 
     def get_benchmarker(self):
@@ -412,7 +413,7 @@ def extract_device_print_code_from_cann():
 
 
 def generate_npu_header_src():
-    enable_taskqueue = os.getenv("TRITON_ENABLE_TASKQUEUE", 'true').lower() in ('true', '1')
+    enable_taskqueue = is_taskqueue_enabled()
     return f"""
 /*
  * Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
@@ -595,7 +596,7 @@ def make_launcher(constants, signature, metadata):
     arch = get_ascend_arch_from_env()
     target_support_ffts = is_ffts_supported(arch) and (not force_disable_ffts())
     enable_device_print = os.getenv("TRITON_DEVICE_PRINT", 'false').lower() in ('true', '1')
-    enable_taskqueue = os.getenv("TRITON_ENABLE_TASKQUEUE", 'true').lower() in ('true', '1')
+    enable_taskqueue = is_taskqueue_enabled()
     enable_grid_warn_print = os.getenv("TRITON_GRID_WARN_PRINT", 'false').lower() in ('true', '1')
     enable_auto_map_parallel_blocks = _is_auto_map_parallel_blocks_enabled(
         getattr(metadata, "enable_auto_blockify", None))
