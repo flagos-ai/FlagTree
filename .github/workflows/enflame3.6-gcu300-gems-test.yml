@@ -45,7 +45,7 @@ jobs:
       runner: enflame3.6-gcu300
       backend: enflame
       gpu-env-var: TOPS_VISIBLE_DEVICES
-      flaggems-tag: 'v5.3.5'
+      flaggems-tag: 'v5.5.0.dev1'
       flagtree-build-command: |
         set -x
         source ~/env.sh

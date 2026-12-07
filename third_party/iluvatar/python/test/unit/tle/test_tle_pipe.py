@@ -10,6 +10,9 @@ import torch
 import triton
 import triton.language as tl
 import triton.experimental.tle.language as tle
+from triton.compiler.experimental_pipe_ws import SKIP_REASON, pipe_ws_enabled
+
+pytestmark = pytest.mark.skipif(not pipe_ws_enabled(), reason=SKIP_REASON)
 
 
 def _is_corex():

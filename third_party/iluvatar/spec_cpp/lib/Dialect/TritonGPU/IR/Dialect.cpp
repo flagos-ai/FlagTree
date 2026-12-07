@@ -5,6 +5,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "Dialect/TritonILUVATARGPU/IR/CorexCapabilities.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/OpImplementation.h"
@@ -26,7 +27,6 @@
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/MathExtras.h"
-
 // Include TableGen'erated code
 #include "triton/Dialect/TritonGPU/IR/Dialect.cpp.inc"
 #include "triton/Dialect/TritonGPU/IR/OpInterfaces.cpp.inc"
@@ -465,8 +465,8 @@ LogicalResult BlockedEncodingAttr::verify(
     function_ref<InFlightDiagnostic()> emitError,
     ArrayRef<unsigned> sizePerThread, ArrayRef<unsigned> threadsPerWarp,
     ArrayRef<unsigned> warpsPerCTA, ArrayRef<unsigned> order,
-    CTAEncodingAttr CTALayout, bool isSme, bool smeMask,
-    ArrayRef<unsigned> smeWarpsPerCTA) {
+    CTAEncodingAttr CTALayout, bool smeMask, ArrayRef<unsigned> smeWarpsPerCTA,
+    unsigned loadType) {
   if (!llvm::all_equal({sizePerThread.size(), threadsPerWarp.size(),
                         warpsPerCTA.size(), order.size()})) {
     return emitError() << "sizePerThread, threadsPerWarp, warpsPerCTA, and "
@@ -494,6 +494,23 @@ LogicalResult BlockedEncodingAttr::verify(
     return emitError() << "BlockedEncodingAttr and CTALayout's fields must "
                           "have the same rank.";
   }
+
+#ifdef __ILUVATAR__
+  switch (loadType) {
+  case CorexLoadNone:
+  case CorexLoadSME:
+  case CorexLoadAsyncCp:
+    break;
+  default:
+    return emitError() << "loadType must be CorexLoadNone, CorexLoadSME or "
+                          "CorexLoadAsyncCp.";
+  }
+  // smeMask marks a clone of an SME layout, so it needs tiles to be a clone of.
+  if (smeMask && loadType == CorexLoadNone) {
+    return emitError() << "smeMask is only meaningful on an SME layout.";
+  }
+#endif
+
   return verifyLayoutOrder(emitError, order);
 }
 
@@ -826,9 +843,9 @@ Attribute BlockedEncodingAttr::parse(AsmParser &parser, Type type) {
   SmallVector<unsigned> threadsPerWarp;
   SmallVector<unsigned> warpsPerCTA;
   SmallVector<unsigned> order;
-  bool isSme = false;
   bool smeMask = false;
   SmallVector<unsigned> smeWarpsPerCTA;
+  unsigned loadType = 0;
   Attribute ctaAttr = nullptr;
 
   for (const NamedAttribute &attr : dict) {
@@ -852,9 +869,6 @@ Attribute BlockedEncodingAttr::parse(AsmParser &parser, Type type) {
         return {};
     } else if (attr.getName() == "CGALayout") {
       ctaAttr = attr.getValue();
-    } else if (attr.getName() == "isSme") {
-      if (parseBoolAttrValue(parser, attr.getValue(), isSme, "isSme").failed())
-        return {};
     } else if (attr.getName() == "smeMask") {
       if (parseBoolAttrValue(parser, attr.getValue(), smeMask, "smeMask")
               .failed())
@@ -862,6 +876,9 @@ Attribute BlockedEncodingAttr::parse(AsmParser &parser, Type type) {
     } else if (attr.getName() == "smeWarpsPerCTA") {
       if (parseIntArrayAttr(parser, attr, smeWarpsPerCTA, "smeWarpsPerCTA")
               .failed())
+        return {};
+    } else if (attr.getName() == "loadType") {
+      if (parseUInt(parser, attr, loadType, "loadType").failed())
         return {};
     } else {
       parser.emitError(parser.getNameLoc(), "unexpected key: ")
@@ -877,7 +894,7 @@ Attribute BlockedEncodingAttr::parse(AsmParser &parser, Type type) {
 
   return parser.getChecked<BlockedEncodingAttr>(
       parser.getContext(), sizePerThread, threadsPerWarp, warpsPerCTA, order,
-      *CTALayout, isSme, smeMask, smeWarpsPerCTA);
+      *CTALayout, smeMask, smeWarpsPerCTA, loadType);
 }
 
 void BlockedEncodingAttr::print(mlir::AsmPrinter &printer) const {
@@ -886,8 +903,9 @@ void BlockedEncodingAttr::print(mlir::AsmPrinter &printer) const {
           << ", threadsPerWarp = [" << ArrayRef(getThreadsPerWarp()) << "]"
           << ", warpsPerCTA = [" << ArrayRef(getWarpsPerCTA()) << "]"
           << ", order = [" << getOrder() << "]"
-          << ", isSme = " << getIsSme() << ", smeMask = " << getSmeMask()
-          << ", smeWarpsPerCTA = [" << getSmeWarpsPerCTA() << "]";
+          << ", smeMask = " << getSmeMask() << ", smeWarpsPerCTA = ["
+          << getSmeWarpsPerCTA() << "]"
+          << ", loadType = " << getLoadType();
 
   maybePrintCTALayout(getContext(), printer, getCTALayout(),
                       /*rank=*/getSizePerThread().size());
@@ -948,6 +966,12 @@ LinearEncodingAttr::verify(function_ref<InFlightDiagnostic()> emitError,
 SmallVector<unsigned> BlockedEncodingAttr::getRepOrder() const {
   return SmallVector<unsigned>(getOrder());
 }
+
+#ifdef __ILUVATAR__
+bool BlockedEncodingAttr::getIsSme() const {
+  return getLoadType() != CorexLoadNone;
+}
+#endif
 
 //===----------------------------------------------------------------------===//
 // Linear Encoding
@@ -1318,6 +1342,23 @@ void IluvatarMmaEncodingAttr::print(AsmPrinter &printer) const {
                       /*rank=*/getWarpsPerCTA().size());
 
   printer << ", instrShape = [" << getInstrShape() << "]}>";
+}
+
+LogicalResult IluvatarMmaEncodingAttr::verify(
+    function_ref<InFlightDiagnostic()> emitError, unsigned versionMajor,
+    unsigned versionMinor, ArrayRef<unsigned> warpsPerCTA,
+    CTAEncodingAttr CTALayout, ArrayRef<unsigned> instrShape) {
+  if (warpsPerCTA.size() < 2 || warpsPerCTA.size() > 3)
+    return emitError() << "Iluvatar MMA layout rank must be 2 or 3";
+  if (warpsPerCTA.size() != CTALayout.getRank())
+    return emitError()
+           << "Iluvatar MMA layout and CTALayout must have the same rank";
+  if (instrShape.size() != 3)
+    return emitError() << "Iluvatar MMA instrShape must contain M, N and K";
+  if (instrShape[0] != 16 || instrShape[1] != 16)
+    return emitError() << "Iluvatar MMA result layout only supports a 16x16 "
+                          "instruction tile";
+  return success();
 }
 #endif
 
@@ -2049,7 +2090,17 @@ NvidiaMmaEncodingAttr::getRepOrderForOperand(int opIdx) const {
 }
 
 #ifdef __ILUVATAR__
-bool IluvatarMmaEncodingAttr::isVolta() const { return getVersionMajor() == 1; }
+bool IluvatarMmaEncodingAttr::isMR() const {
+  return getVersionMajor() == corexVersionMajor(CorexGeneration::MR);
+}
+
+bool IluvatarMmaEncodingAttr::isQS() const {
+  return getVersionMajor() == corexVersionMajor(CorexGeneration::QS);
+}
+
+bool IluvatarMmaEncodingAttr::isCQ() const {
+  return getVersionMajor() == corexVersionMajor(CorexGeneration::CQ);
+}
 
 SmallVector<unsigned> IluvatarMmaEncodingAttr::getRepOrder() const {
   return getMatrixOrder(getWarpsPerCTA().size(), /*rowMajor*/ true);
@@ -2229,8 +2280,8 @@ LogicalResult DotOperandEncodingAttr::verify(
 
 #ifdef __ILUVATAR__
   if (auto parentAttr = mlir::dyn_cast<IluvatarMmaEncodingAttr>(parent)) {
-    if (!parentAttr.isVolta())
-      return emitError() << "ttg.dot_op only supports Iluvatar MMA v1 for now";
+    if (!parentAttr.isMR())
+      return emitError() << "ttg.dot_op only supports Iluvatar MR";
     return success();
   }
 #endif
@@ -2408,7 +2459,7 @@ struct TritonGPUInferLayoutInterface
           applyPermutation(enc.getThreadsPerWarp(), order),
           applyPermutation(enc.getWarpsPerCTA(), order),
           applyPermutation(invOrderUnsigned, enc.getOrder()), ctaLayout,
-          enc.getIsSme(), enc.getSmeMask(), enc.getSmeWarpsPerCTA());
+          enc.getSmeMask(), enc.getSmeWarpsPerCTA(), enc.getLoadType());
       return success();
     }
     // Generic case
@@ -2752,13 +2803,13 @@ struct TritonGPUInferLayoutInterface
     auto CTALayout =
         CTAEncodingAttr::getDefault(src.getContext(), dstShape.size());
 
-    bool isSme = src.getIsSme();
     bool smeMask = src.getSmeMask();
     ArrayRef<unsigned> smeWarpsPerCTA = src.getSmeWarpsPerCTA();
+    unsigned loadType = src.getLoadType();
 
     dstEnc = BlockedEncodingAttr::get(
         src.getContext(), dstSizePerThread, dstThreadsPerWarp, dstWarpsPerCTA,
-        dstOrder, CTALayout, isSme, smeMask, smeWarpsPerCTA);
+        dstOrder, CTALayout, smeMask, smeWarpsPerCTA, loadType);
 
     return success();
   }

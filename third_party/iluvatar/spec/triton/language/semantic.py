@@ -1880,6 +1880,16 @@ class TritonSemantic(Generic[TensorTy]):
         x.handle.set_attr("tt.constancy", ir.make_attr(values, x.handle.get_context()))
         return x
 
+    def corex_sme(self, x: TensorTy, values: List[int]) -> TensorTy:
+        # The hint names the row stride, which is a single number; accept it for
+        # a 2D tensor by repeating it across both axes.
+        if len(values) == 1:
+            values = values * 2
+        if len(values) != 2:
+            raise ValueError("corex_sme only supports 2d tensors")
+        x.handle.set_attr("tt.corex_stride", ir.make_attr(values, x.handle.get_context()))
+        return x
+
     def debug_barrier(self) -> TensorTy:
         return self.tensor(self.builder.create_barrier(), tl.void)
 

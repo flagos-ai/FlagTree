@@ -275,7 +275,7 @@ jobs:
           RUNNER_LABEL: ${{ matrix.runner }}
         run: |
           source ~/env.sh
-          env | grep -E '^(http_proxy|https_proxy|all_proxy|no_proxy)=' >> $GITHUB_ENV || true
+          env | grep -E "^(http_proxy|https_proxy|all_proxy|no_proxy|${GPU_ENV_VAR})=" >> $GITHUB_ENV || true
 
           # Device list for --gpus, e.g. "0" or "0,1,2,3".
           GPU_DEVICES="${!GPU_ENV_VAR:-0}"
