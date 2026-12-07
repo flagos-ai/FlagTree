@@ -227,13 +227,11 @@ macro(flagtree_include_directories root_include_dir)
   # flagtree third_party include dir
   set(BACKEND_INCLUDE_DIR ${FLAGTREE_BACKEND_DIR}/include)
   if(FLAGTREE_BACKEND AND EXISTS "${BACKEND_INCLUDE_DIR}")
-    # XPU backend Analysis headers (Utility.h, etc.) are structurally different
-    # from the main-tree headers (not a superset), so core lib compilation needs
-    # the main-tree include as well. XPU's own sub-cmake uses
-    # include_directories(BEFORE ...) to ensure XPU targets pick up the XPU
-    # versions first. Other backends provide superset headers and do not need
-    # this.
-    if(FLAGTREE_BACKEND STREQUAL "xpu")
+    # XPU and HCU build shared core targets from the main tree, so keep the
+    # main-tree headers available ahead of their backend-only include trees.
+    # Backend specializations, when present, were added before both directories
+    # above and therefore still take precedence.
+    if(FLAGTREE_BACKEND MATCHES "^(xpu|hcu)$")
       include_directories("${root_include_dir}")
     endif()
     include_directories(${BACKEND_INCLUDE_DIR})
@@ -270,7 +268,7 @@ macro(flagtree_configure_core_source)
   endif()
 
   if(FLAGTREE_BACKEND MATCHES
-     "^(xpu|cambricon|aipu|tsingmicro|enflame|rpu|thrive|metax|tileir|ppu|spacemit|sunrise|ascend|evas)$")
+     "^(xpu|cambricon|aipu|tsingmicro|enflame|hcu|rpu|thrive|metax|tileir|ppu|spacemit|sunrise|ascend|evas)$")
     include_directories(${PROJECT_SOURCE_DIR}/include)
     include_directories(${PROJECT_BINARY_DIR}/include) # Tablegen'd files
     set(_flagtree_minimal_gpu_dialects OFF)

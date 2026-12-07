@@ -1,3 +1,28 @@
+/*
+ * Copyright 2018-2020 Philippe Tillet
+ * Copyright 2020-2022 OpenAI
+ * Copyright 2025-     FlagOS Contributors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining
+ * a copy of this software and associated documentation files
+ * (the "Software"), to deal in the Software without restriction,
+ * including without limitation the rights to use, copy, modify, merge,
+ * publish, distribute, sublicense, and/or sell copies of the Software,
+ * and to permit persons to whom the Software is furnished to do so,
+ * subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be
+ * included in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+ * IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ * CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+ * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+
 #include "triton/Analysis/Utility.h"
 
 #include <fstream>
@@ -15,6 +40,8 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #ifdef __TLE__
 #include "tle/dialect/include/IR/Dialect.h"
+#include "tle/dialect/include/IR/ExactSMEM.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Twine.h"
 #endif
 #include "llvm/Support/Debug.h"
@@ -91,6 +118,7 @@ static LogicalResult mergeTleExplicitMemoryEncoding(Operation *op, Value value,
     encoding = candidate;
     return success();
   }
+
   if (encoding == candidate)
     return success();
 
@@ -102,6 +130,7 @@ static LogicalResult mergeTleExplicitMemoryEncoding(Operation *op, Value value,
 LogicalResult inferTleExplicitMemoryEncoding(Operation *op,
                                              Attribute &encoding) {
   encoding = getTleExplicitMemoryEncoding(op);
+
   for (OpResult result : op->getResults()) {
     if (failed(mergeTleExplicitMemoryEncoding(
             op, result,
@@ -109,12 +138,14 @@ LogicalResult inferTleExplicitMemoryEncoding(Operation *op,
             encoding)))
       return failure();
   }
+
   for (OpOperand &operand : op->getOpOperands()) {
     if (failed(mergeTleExplicitMemoryEncoding(
             op, operand.get(), getTleExplicitValueEncoding(operand.get()),
             encoding)))
       return failure();
   }
+
   return success();
 }
 
@@ -497,6 +528,29 @@ static Attribute inferSrcEncoding(GatherOp op, Attribute dstEnc) {
   return dstEnc;
 }
 
+#ifdef __FLAGTREE_CONCAT_DOT_OPERAND__
+// The op is absent from RemoveLayoutConversions' propagateToUsers and rewriteOp
+// lists, which assume a shape-preserving op and would report a fatal error on
+// this one. These two only answer what encoding crosses the op, which is dot_op
+// or nothing in either direction.
+static Attribute inferSrcEncoding(ttg::ConcatDotOperandOp op,
+                                  Attribute dstEnc) {
+  // dot_op carries no K extent, so it is the only encoding a concat shares
+  // unchanged with its fragments; shape-coupled ones take the generic path.
+  if (isa<ttg::DotOperandEncodingAttr>(dstEnc))
+    return dstEnc;
+  return {};
+}
+
+static Attribute inferDstEncoding(ttg::ConcatDotOperandOp op,
+                                  Attribute srcEnc) {
+  // Symmetric to inferSrcEncoding above.
+  if (isa<ttg::DotOperandEncodingAttr>(srcEnc))
+    return srcEnc;
+  return {};
+}
+#endif // __FLAGTREE_CONCAT_DOT_OPERAND__
+
 static Attribute inferTransOpDstEncoding(Attribute srcEnc,
                                          ArrayRef<int64_t> shape,
                                          ArrayRef<int32_t> order) {
@@ -647,6 +701,11 @@ Attribute inferSrcEncoding(Operation *op, Attribute encoding) {
   if (auto fp4ToFp = dyn_cast<triton::gpu::Fp4ToFpOp>(op))
     return inferSrcEncoding(fp4ToFp, encoding);
 
+#ifdef __FLAGTREE_CONCAT_DOT_OPERAND__
+  if (auto concat = dyn_cast<ttg::ConcatDotOperandOp>(op))
+    return inferSrcEncoding(concat, encoding);
+#endif // __FLAGTREE_CONCAT_DOT_OPERAND__
+
   return {};
 }
 
@@ -680,6 +739,11 @@ Attribute inferDstEncoding(Operation *op, Attribute encoding) {
     return inferDstEncoding(gather, encoding);
   if (auto fp4ToFp = dyn_cast<triton::gpu::Fp4ToFpOp>(op))
     return inferDstEncoding(fp4ToFp, encoding);
+
+#ifdef __FLAGTREE_CONCAT_DOT_OPERAND__
+  if (auto concat = dyn_cast<ttg::ConcatDotOperandOp>(op))
+    return inferDstEncoding(concat, encoding);
+#endif // __FLAGTREE_CONCAT_DOT_OPERAND__
 
   return {};
 }
@@ -1499,10 +1563,18 @@ ttg::LocalAllocOp findShmemAlloc(Value operand) {
   // come from an MemDescIndex op. Only ConvertLayout and MemdescView ops are
   // allowed in between.
   Value transitiveOperand = operand;
+#ifdef __TLE__
+  while (
+      isa_and_nonnull<ttg::ConvertLayoutOp, tt::TransOp, ttg::MemDescTransOp,
+                      ttg::MemDescReshapeOp, ttg::MemDescSubsliceOp,
+                      tle::MemDescAliasOp>(transitiveOperand.getDefiningOp()) ||
+      isa<BlockArgument>(transitiveOperand)) {
+#else
   while (isa_and_nonnull<ttg::ConvertLayoutOp, tt::TransOp, ttg::MemDescTransOp,
                          ttg::MemDescReshapeOp, ttg::MemDescSubsliceOp>(
              transitiveOperand.getDefiningOp()) ||
          isa<BlockArgument>(transitiveOperand)) {
+#endif
     if (auto blockArg = dyn_cast<BlockArgument>(transitiveOperand)) {
       assert(isa<scf::ForOp>(blockArg.getOwner()->getParentOp()) &&
              "Block argument must come from a for loop");
@@ -1695,9 +1767,41 @@ void replaceUsesAndPropagateType(
           oldType.getMemorySpace(), isMutable, oldType.getAllocShape());
       newVal = ttg::MemDescSubsliceOp::create(
           builder, subslice.getLoc(), newDstType, val, subslice.getOffsets());
+#ifdef __TLE__
+    } else if (auto alias = dyn_cast<tle::MemDescAliasOp>(user)) {
+      ttg::MemDescType oldType = alias.getType();
+      bool isMutable = cast<ttg::MemDescType>(val.getType()).getMutableMemory();
+      Type newDstType = ttg::MemDescType::get(
+          oldType.getShape(), oldType.getElementType(), oldType.getEncoding(),
+          oldType.getMemorySpace(), isMutable, oldType.getAllocShape());
+      newVal = tle::MemDescAliasOp::create(builder, alias.getLoc(), newDstType,
+                                           val, alias.getOffsetBytesAttr());
+#endif
     } else if (auto trans = dyn_cast<ttg::MemDescTransOp>(user)) {
       newVal = ttg::MemDescTransOp::create(builder, trans.getLoc(), val,
                                            trans.getOrder());
+#ifdef __TLE__
+    } else if (auto reinterpret = dyn_cast<ttg::MemDescReinterpretOp>(user);
+               reinterpret && reinterpret->hasAttr(tle::kExactSMEMStageAttr)) {
+      ttg::MemDescType oldType = reinterpret.getType();
+      bool isMutable = cast<ttg::MemDescType>(val.getType()).getMutableMemory();
+      Type newDstType = ttg::MemDescType::get(
+          oldType.getShape(), oldType.getElementType(), oldType.getEncoding(),
+          oldType.getMemorySpace(), isMutable, oldType.getAllocShape());
+      newVal = ttg::MemDescReinterpretOp::create(builder, reinterpret.getLoc(),
+                                                 newDstType, val);
+      newVal.getDefiningOp()->setAttr(tle::kExactSMEMStageAttr,
+                                      builder.getUnitAttr());
+    } else if (auto view = dyn_cast<triton::tle::MemDescWGMMAViewOp>(user)) {
+      ttg::MemDescType oldType = view.getType();
+      bool isMutable = cast<ttg::MemDescType>(val.getType()).getMutableMemory();
+      Type newDstType = ttg::MemDescType::get(
+          oldType.getShape(), oldType.getElementType(), oldType.getEncoding(),
+          oldType.getMemorySpace(), isMutable, oldType.getAllocShape());
+      builder.getContext()->getOrLoadDialect<triton::tle::TleDialect>();
+      newVal = triton::tle::MemDescWGMMAViewOp::create(
+          builder, view.getLoc(), newDstType, val, view.getOrder());
+#endif
     } else if (auto reshape = dyn_cast<ttg::MemDescReshapeOp>(user)) {
       auto shape = reshape.getType().getShape();
       newVal =
@@ -1713,6 +1817,40 @@ void replaceUsesAndPropagateType(
   }
 
   // Perform late replacement.
+#ifdef __TLE__
+  SmallVector<OpOperand *> nonWaitOperandsToReplace;
+  SmallVector<std::pair<ttng::WarpGroupDotWaitOp, SmallVector<unsigned>>>
+      waitOperandsToReplace;
+  for (OpOperand *operand : operandsToReplace) {
+    if (auto wait = dyn_cast<ttng::WarpGroupDotWaitOp>(operand->getOwner())) {
+      auto existing = llvm::find_if(waitOperandsToReplace, [&](auto &entry) {
+        return entry.first == wait;
+      });
+      if (existing == waitOperandsToReplace.end()) {
+        waitOperandsToReplace.push_back({wait, {}});
+        waitOperandsToReplace.back().second.push_back(
+            operand->getOperandNumber());
+        continue;
+      }
+      existing->second.push_back(operand->getOperandNumber());
+    } else {
+      nonWaitOperandsToReplace.push_back(operand);
+    }
+  }
+  for (OpOperand *operand : nonWaitOperandsToReplace)
+    operand->set(val);
+  for (auto &[wait, operandNumbers] : waitOperandsToReplace) {
+    // Need to update the return type on the wait op as well.
+    builder.setInsertionPointAfter(wait);
+    auto operands = llvm::to_vector(wait.getOperands());
+    for (unsigned operandNumber : operandNumbers)
+      operands[operandNumber] = val;
+    auto newWait = ttng::WarpGroupDotWaitOp::create(
+        builder, wait.getLoc(), operands, wait.getPendings());
+    wait.replaceAllUsesWith(newWait.getResults());
+    wait.erase();
+  }
+#else
   for (OpOperand *operand : operandsToReplace) {
     if (auto wait = dyn_cast<ttng::WarpGroupDotWaitOp>(operand->getOwner())) {
       // Need to update the return type on the wait op as well
@@ -1727,6 +1865,7 @@ void replaceUsesAndPropagateType(
       operand->set(val);
     }
   }
+#endif
 
   // Perform late op erasure.
   for (Operation *op : opsToDelete)
