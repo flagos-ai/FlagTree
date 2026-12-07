@@ -450,14 +450,20 @@ def _make_tensordesc_cache_key(arg, rank: int, metadata, dtype=None):
     )
 
 
-def make_launcher(constants, signature, ids, warp_size, *, profile_scratch=False):
-    # FlagPrism: accept the recording buffer as an extra argument to the host launcher.
+def make_launcher(constants, signature, ids, warp_size):
+    return _make_launcher_source(constants, signature, warp_size)
+
+
+def _make_launcher_source(constants, signature, warp_size, *, profile_scratch=False):
+    kernel_params = [i for i, ty in signature.items() if ty != "constexpr" and i not in constants]
+    params = kernel_params
+    scratch_value = "0"
     if profile_scratch:
-        signature = {**signature, len(signature): "u64"}
-    params = [i for i, ty in signature.items() if ty != "constexpr" and i not in constants]
-    # FlagPrism: pass that pointer in the kernel's existing scratch slot, exactly once.
-    kernel_params = params[:-1] if profile_scratch else params
-    scratch_value = f"arg{params[-1]}" if profile_scratch else "0"
+        # FlagPrism: the host accepts one extra pointer for the kernel's existing scratch slot.
+        scratch_index = len(signature)
+        signature = {**signature, scratch_index: "u64"}
+        params = [*kernel_params, scratch_index]
+        scratch_value = f"arg{scratch_index}"
     arg_decls = ', '.join(f"{ty_to_cpp_param(signature[i])} arg{i}" for i in params)
 
     def _parse_type(ty):
@@ -869,10 +875,12 @@ class MusaLauncher(object):
         target = getattr(metadata, "target", None)
         target_warp_size = getattr(target, "warp_size", None)
         warp_size = int(target_warp_size) if target_warp_size else 32
-        # FlagPrism: only kernels compiled with probes need the extra launcher argument.
         profile_scratch = bool(getattr(metadata, "flagprism_late_manifest", None))
-        src = make_launcher(expanded_constants, expanded_signature, expanded_ids, warp_size,
-                            profile_scratch=profile_scratch)
+        if profile_scratch:
+            # FlagPrism: only a kernel compiled with probes needs a launcher that accepts a recording buffer.
+            src = _make_launcher_source(expanded_constants, expanded_signature, warp_size, profile_scratch=True)
+        else:
+            src = make_launcher(expanded_constants, expanded_signature, expanded_ids, warp_size)
         mod = compile_module_from_src(
             src=src,
             name="__triton_launcher",
