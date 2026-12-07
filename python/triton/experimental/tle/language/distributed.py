@@ -797,6 +797,11 @@ def sharding(
 
     This is annotation metadata today. Communication lowering is added in later
     phases.
+
+    On the Enflame backend the split axes must be launch axes: only
+    ``mesh._launch_dim_names`` map onto per-program coordinates the device can
+    address (``node`` / ``device`` coordinates come from FlagCX and are not part
+    of the Triton launch grid), so splitting along them cannot be lowered.
     """
     if not isinstance(mesh, device_mesh):
         raise TypeError(f"mesh must be device_mesh, got {type(mesh).__name__}")
@@ -821,6 +826,15 @@ def sharding(
     unknown = [axis for axis in split_axes + list(partial_axes) if axis not in mesh.dim_names]
     if unknown:
         raise ValueError(f"unknown mesh axis names: {unknown}; mesh axes are {mesh.dim_names}")
+
+    # Enflame addresses shards through per-program launch coordinates, so a split
+    # axis has to be one of the mesh's launch axes; node/device axes are runtime
+    # ranks and never name a program coordinate in the launch grid.
+    if FLAGTREE_BACKEND == "enflame":
+        non_launch = [axis for axis in split_axes if axis not in mesh._launch_dim_names]
+        if non_launch:
+            raise ValueError(f"enflame split axes must be launch axes {mesh._launch_dim_names}, "
+                             f"got {non_launch}")
 
     overlap = split_set.intersection(partial_set)
     if overlap:
