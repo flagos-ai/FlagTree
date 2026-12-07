@@ -73,7 +73,7 @@ TLE_PRIMITIVES = frozenset({
     "gpu.wgmma",
     "gpu.wgmma_wait",
 
-    # TLE-Struct GPU: MetaX
+    ## TLE-Struct GPU (metax)
     "gpu.metax.barrier",
     "gpu.metax.barrier_shared",
     "gpu.metax.sched_bound",

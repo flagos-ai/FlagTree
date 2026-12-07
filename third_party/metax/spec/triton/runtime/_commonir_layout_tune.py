@@ -127,7 +127,7 @@ class LayoutTuner(KernelInterface):
     def run(self, *args, grid, warmup, **kwargs):
         from triton._common_ir import ENABLED
         from triton._C.libtriton import get_cache_invalidating_env_vars
-        from triton.backends.metax.autolayout import prepare_layout_candidates
+        from triton.backends.metax.layout_tune import prepare_layout_candidates
         from triton.runtime import _async_compile
         from flagtree import _flagprism
 

@@ -52,7 +52,7 @@ py::list enumerateDotLayoutPlanDescriptions(mlir::ModuleOp &module,
 
 } // namespace
 
-void init_triton_metax_autolayout(py::module &&m) {
+void init_triton_metax_layout_tune(py::module &&m) {
   m.def(
       "enumerate_dot_layout_plans", &enumerateDotLayoutPlanDescriptions,
       py::arg("module"), py::arg("capability"), py::arg("num_warps"),

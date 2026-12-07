@@ -786,7 +786,7 @@ macro(flagtree_added_python_src)
   endif()
 
   if(FLAGTREE_BACKEND STREQUAL "metax" AND FLAGTREE_COMMON_IR_ENABLED)
-    target_sources(triton PRIVATE ${BACKEND_PYTHON_SRC_PATH}/autolayout.cc)
+    target_sources(triton PRIVATE ${BACKEND_PYTHON_SRC_PATH}/layout_tune.cc)
   endif()
 
   if(FLAGTREE_BACKEND STREQUAL "xpu")

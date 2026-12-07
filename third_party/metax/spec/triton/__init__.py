@@ -1,6 +1,6 @@
 def layout_tune():
     """Tune layout candidates for the wrapped @triton.jit kernel (MetaX CommonIR)."""
-    from triton.runtime._commonir_autolayout import LayoutTuner
+    from triton.runtime._commonir_layout_tune import LayoutTuner
     return LayoutTuner
 
 

@@ -45,7 +45,7 @@ def compose_kernel_candidates(domains):
 def insert_dot_layout_candidate(module, candidate):
     """Insert candidate A/B/result anchors in unencoded TTIR."""
     layouts = {dot_id: [plan[key] for key in ("mma", "operand_a", "operand_b")] for dot_id, plan in candidate.items()}
-    metax.autolayout.insert_dot_layout_hints(module, layouts)
+    metax.layout_tune.insert_dot_layout_hints(module, layouts)
     return module
 
 
@@ -97,7 +97,7 @@ def prepare_layout_candidates(src, backend, options, env_vars):
 
 
 def _make_candidates(module, options, capability, cache):
-    domains = metax.autolayout.enumerate_dot_layout_plans(module, capability, options.num_warps)
+    domains = metax.layout_tune.enumerate_dot_layout_plans(module, capability, options.num_warps)
 
     assignments = compose_kernel_candidates(domains)
     variants, failures = [], []

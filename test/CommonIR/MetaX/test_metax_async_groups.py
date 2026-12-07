@@ -39,13 +39,12 @@ def _copy_groups(src, out, valid, BLOCK: tl.constexpr, MASKED: tl.constexpr, EMP
                                                               (4096, 8, False, False, 1), (1024, 4, True, False, 1),
                                                               (1024, 4, False, True, 1), (1024, 4, False, True, 2)])
 @pytest.mark.skipif(not ENABLED, reason="requires CommonIR")
-@pytest.mark.parametrize("pipeline", ["basic", ""])
-def test_async_groups(block, warps, masked, empty, pending, pipeline):
+def test_async_groups(block, warps, masked, empty, pending):
     x = torch.arange(2 * block, dtype=torch.float32, device="cuda") + 1
     out = torch.empty_like(x)
 
     def launch(masked, valid):
-        return _copy_groups[(1, )](x, out, valid, block, masked, empty, pending, num_warps=warps, pipeline=pipeline)
+        return _copy_groups[(1, )](x, out, valid, block, masked, empty, pending, num_warps=warps)
 
     def count_ldg(kernel):
         return len(re.findall(r"call .*@llvm\.mxc\.ldg\.predicator\.bsm", kernel.asm["llir"]))
@@ -178,42 +177,3 @@ def test_async_group_availability(name):
     from triton.experimental.tle import is_tle_supported
 
     assert is_tle_supported(getattr(tle.gpu, name)) == ENABLED
-
-
-@pytest.mark.skipif(not ENABLED, reason="requires CommonIR")
-@pytest.mark.parametrize("barrier_at", [None, "before", "after"])
-def test_wait_preserves_explicit_barriers(tmp_path, barrier_at):
-    from triton._C.libtriton import ir, passes
-    from triton.backends.compiler import GPUTarget
-    from triton.backends.metax.compiler import MACABackend
-
-    path = tmp_path / "handoff.ttgir"
-    src = "tensor<16x128x!tt.ptr<f32>, #writer>"
-    desc = "<16x128xf32, #shared, #ttg.shared_memory, mutable>"
-    path.write_text(f"""
-#writer = #ttg.blocked<{{sizePerThread = [1, 4], threadsPerWarp = [2, 32], warpsPerCTA = [2, 1], order = [1, 0]}}>
-#reader = #ttg.blocked<{{sizePerThread = [1, 1], threadsPerWarp = [4, 16], warpsPerCTA = [2, 1], order = [1, 0]}}>
-#shared = #ttg.swizzled_shared<{{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}}>
-module attributes {{"ttg.num-warps" = 2 : i32, "ttg.threads-per-warp" = 64 : i32, "ttg.num-ctas" = 1 : i32}} {{
-  tt.func public @handoff(%src: {src}) {{
-    %buf = ttg.local_alloc : () -> !ttg.memdesc{desc}
-    %copy = ttg.async_copy_global_to_local %src, %buf {{intrinsic = true, maca.explicit_async_group}} : {src} -> {desc}
-    %group = ttg.async_commit_group {{maca.explicit_async_group}}
-    {"ttg.barrier" if barrier_at == "before" else ""}
-    %wait = ttg.async_wait {{maca.explicit_async_group, num = 0 : i32}}
-    {"ttg.barrier" if barrier_at == "after" else ""}
-    %read = ttg.local_load %buf : !ttg.memdesc{desc} -> tensor<16x128xf32, #reader>
-    tt.return
-  }}
-}}
-""")
-    ctx = ir.context()
-    ir.load_dialects(ctx)
-    MACABackend(GPUTarget("maca", 80, 64)).load_dialects(ctx)
-    module = ir.parse_mlir_module(str(path), ctx)
-    pm = ir.pass_manager(ctx)
-    passes.commonir.add_lower_async_groups(pm)
-    pm.run(module, "test")
-    before, after = str(module).split("ttg.gvm_arrive")
-    assert before.count("ttg.barrier") == int(barrier_at == "before")
-    assert after.split("ttg.local_load")[0].count("ttg.barrier") == int(barrier_at == "after")

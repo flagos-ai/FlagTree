@@ -48,6 +48,9 @@
 #ifdef __FLAGTREE_COMMON_IR__
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "nvidia/include/CommonIRToTTGIR/Passes.h"
+#ifdef USE_MACA
+#include "triton/Conversion/CommonIRToTTGIR/Passes.h"
+#endif
 #endif // __FLAGTREE_COMMON_IR__
 #include "triton/Dialect/Gluon/Transforms/Passes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -115,6 +118,10 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
 #endif
 #ifdef __FLAGTREE_COMMON_IR__
   mlir::triton::registerCommonIRToTTGIRPasses();
+#ifdef USE_MACA
+  mlir::triton::metax::registerCommonIROptimizeSharedLayouts();
+  mlir::triton::metax::registerCommonIRLowerAsyncGroups();
+#endif
 #endif // __FLAGTREE_COMMON_IR__
   mlir::test::registerTestAliasPass();
   mlir::test::registerTestAlignmentPass();
