@@ -105,6 +105,16 @@ on:
         required: false
         type: string
         default: '60'
+      TIMEOUT_MINUTES:
+        description: >-
+          Wall-clock budget for one backend's generate job. Must cover
+          MAX_DETECTION_ROUNDS whole test rounds plus the FlagTree build:
+          a backend whose round takes 6 minutes needs over 6 hours for the
+          default 60 rounds, and ascend is exactly that case. Self-hosted
+          runners allow up to 5 days, so there is room to raise this.
+        required: false
+        type: number
+        default: 360
       SOURCE_RUN_ID:
         required: false
         type: string
@@ -259,7 +269,7 @@ jobs:
     # artifacts, so spending an hour regenerating would defeat the purpose.
     if: ${{ github.repository == 'flagos-ai/flagtree' && inputs.SOURCE_RUN_ID == '' }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 360
+    timeout-minutes: ${{ inputs.TIMEOUT_MINUTES }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
