@@ -45,6 +45,7 @@ jobs:
         run: |
           source ~/env.sh
           env | grep -E '^(http_proxy|https_proxy|all_proxy|no_proxy)=' >> $GITHUB_ENV || true
+          env | grep -E '^(NCCL_SOCKET_IFNAME|GLOO_SOCKET_IFNAME|NCCL_SOCKET_FAMILY)=' >> $GITHUB_ENV || true
 
       - name: Smart Checkout
         uses: flagos-ai/FlagTree/.github/actions/smart-checkout@main

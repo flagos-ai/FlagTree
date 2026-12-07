@@ -3,12 +3,13 @@ import torch
 from .. import Config, autotune, cdiv, heuristics, jit
 from .. import language as tl
 from .matmul_perf_model import early_config_prune, estimate_matmul_time
+from .._utils import canonicalize_dtype
 
 _ordered_datatypes = [torch.int8, torch.float16, torch.bfloat16, torch.float32]
 
 
 def upcast_if_fp8(a):
-    if "fp8" in str(a):
+    if canonicalize_dtype(a).startswith("fp8"):
         return torch.float16
     return a
 
@@ -101,6 +102,95 @@ _MATMUL_HEURISTICS = {
     'EVEN_M': lambda args: args['M'] % args['BLOCK_M'] == 0,
     'EVEN_N': lambda args: args['N'] % args['BLOCK_N'] == 0,
 }
+
+
+@jit
+def _sme_pad_2d_kernel(src, dst, src_rows, src_cols, dst_rows, dst_cols,  #
+                       stride_src_row, stride_src_col, stride_dst_row, stride_dst_col,  #
+                       ROW_CONTIGUOUS: tl.constexpr,  #
+                       BLOCK_SIZE: tl.constexpr):
+    program = tl.program_id(0)
+    program_count = tl.num_programs(0)
+    inner_offsets = tl.arange(0, BLOCK_SIZE)
+    outer_size = dst_cols if ROW_CONTIGUOUS else dst_rows
+    inner_size = dst_rows if ROW_CONTIGUOUS else dst_cols
+
+    for outer in tl.range(program, outer_size, program_count):
+        for inner_block in range(0, tl.cdiv(inner_size, BLOCK_SIZE)):
+            inner = inner_block * BLOCK_SIZE + inner_offsets
+            if ROW_CONTIGUOUS:
+                # Column-major: one program walks a contiguous column.
+                dst_row = inner
+                dst_col = outer
+            else:
+                # Row-major: one program walks a contiguous row.
+                dst_row = outer
+                dst_col = inner
+            dst_mask = inner < inner_size
+            src_mask = dst_mask & (dst_row < src_rows) & (dst_col < src_cols)
+            value = tl.load(src + dst_row * stride_src_row + dst_col * stride_src_col, mask=src_mask, other=0.0)
+            tl.store(dst + dst_row * stride_dst_row + dst_col * stride_dst_col, value, mask=dst_mask)
+
+
+def _pad_operand_for_sme(x):
+    """Pack a 2-D operand to an SME-compatible physical layout when needed."""
+    if not hasattr(torch, "corex") or x.ndim != 2:
+        return x
+
+    element_size = x.element_size()
+    if element_size not in (1, 2, 4) or 64 % element_size != 0:
+        return x
+
+    alignment = 64 // element_size
+    max_stride_bytes = 1 << 20
+    rows, cols = x.shape
+    stride_row, stride_col = x.stride()
+
+    if stride_row == 1:
+        leading_dim = stride_col
+        if (leading_dim % alignment == 0 and leading_dim * element_size < max_stride_bytes and x.data_ptr() % 64 == 0):
+            return x
+
+        # Padding cannot reduce a stride that already exceeds the descriptor
+        # limit. Leave it unchanged so the compiler selects the non-SME path.
+        if leading_dim * element_size >= max_stride_bytes:
+            return x
+        pad_rows = (rows + alignment - 1) // alignment * alignment
+        backing = torch.empty((cols, pad_rows), device=x.device, dtype=x.dtype)
+        padded = backing.T
+        dst_rows, dst_cols = pad_rows, cols
+    elif stride_col == 1:
+        leading_dim = stride_row
+        if (leading_dim % alignment == 0 and leading_dim * element_size < max_stride_bytes and x.data_ptr() % 64 == 0):
+            return x
+
+        if leading_dim * element_size >= max_stride_bytes:
+            return x
+        pad_cols = (cols + alignment - 1) // alignment * alignment
+        backing = torch.empty((rows, pad_cols), device=x.device, dtype=x.dtype)
+        padded = backing
+        dst_rows, dst_cols = rows, pad_cols
+    else:
+        return x
+
+    row_contiguous = padded.stride(0) == 1
+    outer_size = dst_cols if row_contiguous else dst_rows
+    grid = (min(outer_size, 1024), )
+    _sme_pad_2d_kernel[grid](
+        x,
+        padded,
+        rows,
+        cols,
+        dst_rows,
+        dst_cols,
+        stride_row,
+        stride_col,
+        padded.stride(0),
+        padded.stride(1),
+        ROW_CONTIGUOUS=row_contiguous,
+        BLOCK_SIZE=256,
+    )
+    return padded[:rows, :cols]
 
 
 @autotune(
@@ -240,6 +330,12 @@ class _matmul(torch.autograd.Function):
         assert a.shape[1] == b.shape[0], "incompatible dimensions"
         M, K = a.shape
         _, N = b.shape
+
+        # SME requires 64-byte aligned bases and leading dimensions.  Pack
+        # misaligned operands before GEMM while preserving their logical shape.
+        if K > 128 and (K * a.element_size()) % 64 == 0 and (K * b.element_size()) % 64 == 0:
+            a = _pad_operand_for_sme(a)
+            b = _pad_operand_for_sme(b)
 
         # common type between a and b
         ab_dtype = get_higher_dtype(a.dtype, b.dtype)

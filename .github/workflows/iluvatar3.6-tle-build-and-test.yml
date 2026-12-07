@@ -107,7 +107,7 @@ jobs:
           _FLAGTREE_TEST_DEVICE_AUTOTUNE=1 pytest -s python/test/unit/test_function_autotune.py
 
           # triton language unit test
-          UMD_CUDAMODULELOADING=0 pytest third_party/iluvatar/python/test/unit/language/test_core.py
+          UMD_CUDAMODULELOADING=0 TRITON_ILU_ASM_ALL_ARCH=1 pytest third_party/iluvatar/python/test/unit/language/test_core.py
           pytest third_party/iluvatar/python/test/unit/language/test_annotations.py
           pytest third_party/iluvatar/python/test/unit/language/test_block_pointer.py
           pytest third_party/iluvatar/python/test/unit/language/test_compile_errors.py
@@ -127,6 +127,7 @@ jobs:
           UMD_CUDAMODULELOADING=0 pytest third_party/iluvatar/python/test/unit/language/test_tensor_descriptor.py
           pytest third_party/iluvatar/python/test/unit/language/test_tuple.py
           pytest third_party/iluvatar/python/test/unit/language/test_warp_specialization.py
+          TRITON_ILU_ASM_ALL_ARCH=1 pytest third_party/iluvatar/python/test/unit/language/test_iluvatar_packed_half_elementwise.py
 
           # TLE unit test
           pytest python/test/tle/integration/test_tle_local_store.py
@@ -150,8 +151,8 @@ jobs:
           pytest third_party/iluvatar/python/test/unit/tle/test_tle_cumsum.py
           pytest third_party/iluvatar/python/test/unit/tle/test_tle_set_layout.py
           pytest third_party/iluvatar/python/test/unit/tle/test_tle_set_layout_passes.py
-          pytest third_party/iluvatar/python/test/unit/tle/test_tle_warp_specialize.py
-          pytest third_party/iluvatar/python/test/unit/tle/test_tle_pipe.py
+          ILU_ENABLE_TLE_PIPE_WS=1 pytest third_party/iluvatar/python/test/unit/tle/test_tle_warp_specialize.py
+          ILU_ENABLE_TLE_PIPE_WS=1 pytest third_party/iluvatar/python/test/unit/tle/test_tle_pipe.py
           pytest third_party/iluvatar/python/test/unit/tle/test_tle_get_device_id.py
           pytest third_party/iluvatar/python/test/unit/tle/test_tle_distributed.py
           pytest third_party/iluvatar/python/test/unit/tle/test_tle_n_pes.py
