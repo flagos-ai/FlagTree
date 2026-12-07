@@ -9,7 +9,6 @@ until their package is imported and registers a compatible component.
 from __future__ import annotations
 
 import ast
-from copy import deepcopy
 from dataclasses import dataclass
 from importlib import import_module
 from threading import RLock
@@ -214,63 +213,46 @@ def is_recording_hook(value):
     return issubclass(type(value), RecordingHook)
 
 
-def patch_ttgpuir(instrumentation, pm, context):
-    """Mark the regions to profile after Triton finishes optimizing the GPU IR."""
-    if is_recording_hook(instrumentation):
-        instrumentation.patch("ttgpuir_complete", pm, context)
-
-
-def save_lowering_input(source_ir, instrumentation, metadata):
-    if is_recording_hook(instrumentation):
-        # Save a copy before compilation adds profiling records. A retry starts from this copy.
-        source_ir["input_metadata"] = deepcopy(metadata)
-
-
-def retry_lowering_metadata(source_ir, metadata, context, **changed_options):
-    if "input_metadata" not in source_ir:
-        return dict(metadata)
-    load_dialects(context)
-    retry = deepcopy(source_ir["input_metadata"])
-    retry.update(changed_options)
-    return retry
-
-
-def transform_backend_artifact(backend, stage, value, metadata, options):
-    """Let FlagPrism update a compiler value, such as the pass list or the generated IR."""
-    if not metadata.get("debug_enabled"):
-        return value
+def _gcu_debug_value(stage, value, metadata, options):
+    # The debugger component uses these stage names to support multiple FlagTree versions.
     for callback in _registered_callbacks("transform_backend_artifact"):
-        transformed = callback(backend, stage, value, metadata, options)
+        transformed = callback("gcu", stage, value, metadata, options)
         if not isinstance(transformed, type(value)):
-            raise TypeError(f"FlagPrism must return the same Python type it received for {backend} {stage}")
+            raise TypeError(f"FlagPrism must return the same Python type it received for GCU {stage}")
         value = transformed
     return value
 
 
-def lowering_artifacts(backend, metadata, options):
-    """Use the same compiler options for all FlagPrism callbacks in this stage."""
-    if not metadata.get("debug_enabled"):
-        return options, _unchanged_artifact
-    options = transform_backend_artifact(backend, "lowering_options", options, metadata, options)
-
-    def transform(stage, value):
-        return transform_backend_artifact(backend, stage, value, metadata, options)
-
-    return options, transform
+def gcu_options_for_probes(options, metadata):
+    return _gcu_debug_value("lowering_options", options, metadata, options)
 
 
-def _unchanged_artifact(stage, value):
-    return value
+def add_gcu_clock_libraries(libraries, metadata, options):
+    return _gcu_debug_value("extern_libs", libraries, metadata, options)
 
 
-# An empty launch can return None. This separate value tells the launcher to use its usual allocator.
-DEFAULT_PROFILE_SCRATCH = object()
+def gcu_needs_source_locations(metadata, options):
+    return _gcu_debug_value("print_debug_info", False, metadata, options)
+
+
+def instrument_gcu_ir(gcu_ir, metadata, options):
+    return _gcu_debug_value("gcuir", gcu_ir, metadata, options)
+
+
+def gcu_debug_passes(passes, metadata, options):
+    return _gcu_debug_value("lowering_passes", passes, metadata, options)
+
+
+def preserve_gcu_source_locations(llvm_ir, metadata, options):
+    return _gcu_debug_value("codegen_input", llvm_ir, metadata, options)
+
+
+def bind_gcu_probes_to_binary(binary, metadata, options):
+    return _gcu_debug_value("codegen_binary", binary, metadata, options)
 
 
 def allocate_recording_scratch(allocator_slot, metadata, function, grid, stream):
     """Look up the active allocator once so the same profiler checks the launch and provides its buffer."""
-    if not getattr(metadata, "flagprism_recorded", False) or metadata.profile_scratch_size <= 0:
-        return DEFAULT_PROFILE_SCRATCH
     allocator = allocator_slot.get()
     if not is_recording_hook(allocator):
         raise RuntimeError("Start FlagPrism in the mode used to compile this kernel before launching it")
@@ -280,28 +262,15 @@ def allocate_recording_scratch(allocator_slot, metadata, function, grid, stream)
     return allocate(metadata, function, grid, stream)
 
 
-def gcu_debug_launcher(metadata, signature):
-    """Save the user argument count before GCU adds arguments for distributed execution."""
-    if not getattr(metadata, "debug_enabled", False):
-        return _identity_launcher
-    user_arg_count = len(signature)
-    if getattr(metadata, "debug_launch_hidden_arg", False):
-        signature[user_arg_count] = "*i32"
+def wrap_gcu_debug_launch(launch, metadata, user_arg_count):
 
-    def wrap(launch):
+    def debug_launch(*args, **kwargs):
+        # Distributed launchers can insert pointers before the user's arguments.
+        user_args = args[-user_arg_count:] if user_arg_count else ()
+        with debugger_launch_context("gcu", metadata, args[:3], args[3], args[6], user_args) as hidden:
+            return launch(*args, *hidden, **kwargs)
 
-        def debug_launch(*args, **kwargs):
-            user_args = args[-user_arg_count:] if user_arg_count else ()
-            with debugger_launch_context("gcu", metadata, args[:3], args[3], args[6], user_args) as hidden:
-                return launch(*args, *hidden, **kwargs)
-
-        return debug_launch
-
-    return wrap
-
-
-def _identity_launcher(launch):
-    return launch
+    return debug_launch
 
 
 def with_profile_scratch(launch):

@@ -315,8 +315,9 @@ def make_ttgir(mod, metadata, options):
 
 
 def make_gcuir(mod, metadata, options):
-    # Keep source locations so FlagPrism can show which Triton line produced each GCU record.
-    options, transform = _flagprism.lowering_artifacts("gcu", metadata, options)
+    debug_enabled = metadata.get("debug_enabled", False)
+    if debug_enabled:
+        options = _flagprism.gcu_options_for_probes(options, metadata)
     patched_mod = _patch_kernel_for_gcuir(str(mod))
     metadata['name'] = re.search('tt.func public @(\\w+)\\(', patched_mod).group(1).strip()
     metadata['tle_raw'] = '"tle.dsl_region"' in patched_mod
@@ -420,13 +421,18 @@ def make_gcuir(mod, metadata, options):
                 gcu_passes.gcu400.add_tle_dslregion_inline(pm)
     gcu_passes.mlir.add_print_op_generic(pm)
 
-    if transform("print_debug_info", False):
+    if debug_enabled and _flagprism.gcu_needs_source_locations(metadata, options):
         pm.add_pass("flagprism-mlir-print-debuginfo")
-    return transform("gcuir", pm.run(patched_mod))
+    gcu_ir = pm.run(patched_mod)
+    if debug_enabled:
+        gcu_ir = _flagprism.instrument_gcu_ir(gcu_ir, metadata, options)
+    return gcu_ir
 
 
 def make_llir(mod, metadata, options):
-    options, transform = _flagprism.lowering_artifacts("gcu", metadata, options)
+    debug_enabled = metadata.get("debug_enabled", False)
+    if debug_enabled:
+        options = _flagprism.gcu_options_for_probes(options, metadata)
     mod = _patch_kernel_for_llir(str(mod), options.arch)
     # flagtree tle raw: attach the efshmem device bitcode only to kernels that
     # stamped `tle.raw.efshmem_device_bc` (see TOPSJITFunction.mark_kernel_init_hook).
@@ -445,7 +451,8 @@ def make_llir(mod, metadata, options):
             raise RuntimeError("FlagCX kernel requires libflagcx_device.bc: install FlagCX or set "
                                "FLAGCX_BITCODE_PATH / FLAGCX_MODULE_PATH")
         extern_libs += list(flagcx_libs.items())
-    extern_libs = transform("extern_libs", extern_libs)
+    if debug_enabled:
+        extern_libs = _flagprism.add_gcu_clock_libraries(extern_libs, metadata, options)
     passes = []
     if toolkit.get_bool_env("MLIR_ENABLE_DUMP"):
         passes.append('-mlir-print-ir-after-all')
@@ -478,8 +485,13 @@ def make_llir(mod, metadata, options):
     #    paths = [path for (name, path) in options.extern_libs]
     #    llvm.link_extern_libs(llvm_mod, paths)
 
-    passes = transform("lowering_passes", passes)
-    return transform("codegen_input", toolkit.gcu_compiler_opt(mod, *passes))
+    if debug_enabled:
+        # Keep source locations and skip passes that the installed GCU SDK does not support.
+        passes = _flagprism.gcu_debug_passes(passes, metadata, options)
+    llvm_ir = toolkit.gcu_compiler_opt(mod, *passes)
+    if debug_enabled:
+        llvm_ir = _flagprism.preserve_gcu_source_locations(llvm_ir, metadata, options)
+    return llvm_ir
 
 
 def make_fatbin(mod, metadata, options):
@@ -524,7 +536,10 @@ def make_fatbin(mod, metadata, options):
             ]
             toolkit.compile(mod, *compile_args)
             with open(bin, "rb") as f:
-                return _flagprism.transform_backend_artifact("gcu", "codegen_binary", f.read(), metadata, options)
+                binary = f.read()
+            if metadata.get("debug_enabled"):
+                binary = _flagprism.bind_gcu_probes_to_binary(binary, metadata, options)
+            return binary
 
 
 def _make_fatbin_gcu500(src_str, metadata, options):

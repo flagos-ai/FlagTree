@@ -878,7 +878,9 @@ class MusaLauncher(object):
             library_dirs=_library_dirs(),
             libraries=["musa"],
         )
-        self.launch = _flagprism.with_profile_scratch(mod.launch) if profile_scratch else mod.launch
+        self.launch = mod.launch
+        if profile_scratch:
+            self.launch = _flagprism.with_profile_scratch(self.launch)
         self._set_global_scratch = mod.set_global_scratch
         self.global_scratch_size = getattr(metadata, "global_scratch_size", 0)
         self.global_scratch_align = getattr(metadata, "global_scratch_align", 1)

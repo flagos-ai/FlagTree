@@ -482,7 +482,9 @@ class MACABackend(BaseBackend):
             assert maca_path, "Not found MACA_PATH"
             llir = metax.link_extern_libs(llir, paths, maca_path)
         metadata["name"] = maca_get_kernel_name(llir)
-        return _flagprism.transform_optimized_llvm(MACABackend.instrumentation, llir, metadata)
+        if _flagprism.is_recording_hook(MACABackend.instrumentation):
+            llir = _flagprism.transform_optimized_llvm(MACABackend.instrumentation, llir, metadata)
+        return llir
 
     @staticmethod
     def make_mcfatbin(src, metadata, opt, capability):

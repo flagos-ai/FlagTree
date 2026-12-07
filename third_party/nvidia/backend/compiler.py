@@ -6,6 +6,7 @@ from flagtree import _flagprism
 from triton.runtime.errors import PTXASError
 from triton.runtime._distributed import DistributedRtContext
 
+from copy import deepcopy
 import dataclasses  # flagtree pipeline enhance
 from dataclasses import dataclass
 import functools
@@ -476,7 +477,8 @@ class CUDABackend(BaseBackend):
         if knobs.nvidia.concat_dot_operand and hasattr(passes.ttgpuir, "add_expand_concat_dot_operand"):
             passes.ttgpuir.add_expand_concat_dot_operand(pm)
 
-        _flagprism.patch_ttgpuir(CUDABackend.instrumentation, pm, mod.context)
+        if _flagprism.is_recording_hook(CUDABackend.instrumentation):
+            CUDABackend.instrumentation.patch("ttgpuir_complete", pm, mod.context)
         pm.run(mod, 'make_ttgir')
         # flagtree pipeline enhance: whether a loop keeps its wgmma accumulator
         # in flight across the iterations (see _make_cubin_with_carry_guard).
@@ -543,7 +545,8 @@ class CUDABackend(BaseBackend):
         passes.gluon.add_canonicalizer(pm)
         passes.ttgpuir.add_combine_tensor_select_and_if(pm)
 
-        _flagprism.patch_ttgpuir(CUDABackend.instrumentation, pm, mod.context)
+        if _flagprism.is_recording_hook(CUDABackend.instrumentation):
+            CUDABackend.instrumentation.patch("ttgpuir_complete", pm, mod.context)
         pm.run(mod, 'gluon_to_ttgir')
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
@@ -653,7 +656,9 @@ class CUDABackend(BaseBackend):
         metadata["global_scratch_align"] = src.get_int_attr("ttg.global_scratch_memory_alignment")
         metadata["profile_scratch_size"] = src.get_int_attr("ttg.profile_scratch_memory_size") or 0
         metadata["profile_scratch_align"] = src.get_int_attr("ttg.profile_scratch_memory_alignment") or 1
-        ret = _flagprism.transform_optimized_llvm(CUDABackend.instrumentation, str(llvm_mod), metadata)
+        ret = str(llvm_mod)
+        if _flagprism.is_recording_hook(CUDABackend.instrumentation):
+            ret = _flagprism.transform_optimized_llvm(CUDABackend.instrumentation, ret, metadata)
         del llvm_mod
         del context
         return ret
@@ -799,8 +804,13 @@ please share the reproducer above with Triton project.
         context = ir.context()
         ir.load_dialects(context)
         self.load_dialects(context)
-        probe_metadata = _flagprism.retry_lowering_metadata(source_ir, metadata, context,
-                                                            pipeline_wgmma_carry=probe_options.pipeline_wgmma_carry)
+        if "metadata_before_ttgir" in source_ir:
+            # The second compilation must generate its own profiling records.
+            _flagprism.load_dialects(context)
+            probe_metadata = deepcopy(source_ir["metadata_before_ttgir"])
+            probe_metadata["pipeline_wgmma_carry"] = probe_options.pipeline_wgmma_carry
+        else:
+            probe_metadata = dict(metadata)
 
         def parse_module(text, suffix):
             with tempfile.NamedTemporaryFile(mode="w", suffix=suffix, delete=False) as f:
@@ -820,7 +830,8 @@ please share the reproducer above with Triton project.
         probe_cubin = self.make_cubin(ptx, probe_metadata, probe_options, self.target.arch)
         probe_spills = self._ptxas_spill_bytes(probe_metadata)
         if probe_spills < spills:
-            if "input_metadata" not in source_ir:
+            # A profiled retry already contains the settings from its own compilation.
+            if "metadata_before_ttgir" not in source_ir:
                 probe_metadata.update(probe_options.__dict__)
             products = {"ttgir": parse_module(ttgir, ".ttgir"), "llir": llir, "ptx": ptx, "cubin": probe_cubin}
             raise ReplaceLowering(products, probe_metadata,
@@ -848,7 +859,8 @@ please share the reproducer above with Triton project.
             def make_ttgir_keeping_ttir(src, metadata):
                 if knobs.nvidia.pipeline_enhance and options.pipeline_wgmma_carry:
                     source_ir["ttir"] = str(src)
-                    _flagprism.save_lowering_input(source_ir, CUDABackend.instrumentation, metadata)
+                    if _flagprism.is_recording_hook(CUDABackend.instrumentation):
+                        source_ir["metadata_before_ttgir"] = deepcopy(metadata)
                 return make_ttgir(src, metadata)
 
             stages["ttgir"] = make_ttgir_keeping_ttir

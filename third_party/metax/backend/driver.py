@@ -516,11 +516,15 @@ class MacaLauncher(object):
         #                                    _allocation._profile_allocator)
         # self.launch(gridX, gridY, gridZ, stream, function, global_scratch, profile_scratch, *args)
         def launch(hidden_args=()):
-            profile_scratch = _flagprism.allocate_recording_scratch(_allocation._profile_allocator, self.metadata,
-                                                                    function, (gridX, gridY, gridZ), stream)
+            uses_flagprism_buffer = self.profile_scratch_size > 0 and getattr(self.metadata, "flagprism_recorded",
+                                                                              False)
+            if uses_flagprism_buffer:
+                # Reject a stale profiling session before allocating device memory.
+                profile_scratch = _flagprism.allocate_recording_scratch(_allocation._profile_allocator, self.metadata,
+                                                                        function, (gridX, gridY, gridZ), stream)
             global_scratch = allocate_scratch(self.global_scratch_size, self.global_scratch_align,
                                               _allocation._allocator)
-            if profile_scratch is _flagprism.DEFAULT_PROFILE_SCRATCH:
+            if not uses_flagprism_buffer:
                 profile_scratch = allocate_scratch(self.profile_scratch_size, self.profile_scratch_align,
                                                    _allocation._profile_allocator)
             self.launch(gridX, gridY, gridZ, stream, function, global_scratch, profile_scratch, *args, *hidden_args)
