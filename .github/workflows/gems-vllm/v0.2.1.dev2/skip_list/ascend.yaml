@@ -1,0 +1,13 @@
+# Generated on runner: ascend3.5-910c-py311
+# Skip operators that cause GPU state corruption
+skip_operators:
+  - moe_align_block_size
+  - moe_align_block_size_triton
+
+# Skip specific test functions
+skip_test_patterns:
+  #- test_example_pattern
+
+# Skip entire test files
+skip_test_files:
+  #- test_example.py
