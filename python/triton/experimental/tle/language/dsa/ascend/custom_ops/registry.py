@@ -725,36 +725,6 @@ _FIXPIPE_SUFFIX_BY_SRC_AND_QUANT = {
     (tl.float32, 16): "f32_f322bf16",
 }
 
-_CUBE_HARD_EVENT_SUFFIX = {
-    0: "mte2_mte1",
-    1: "mte1_mte2",
-    2: "mte1_m",
-    3: "m_mte1",
-    14: "mte2_m",
-    15: "m_mte2",
-    17: "m_fix",
-    18: "fix_m",
-    23: "s_mte2",
-    24: "mte2_s",
-    27: "mte2_fix",
-    28: "fix_mte2",
-    29: "fix_s",
-    30: "m_s",
-    32: "mte1_fix",
-    33: "fix_mte1",
-    34: "fix_fix",
-}
-
-_CUBE_PIPE_BARRIER_SUFFIX = {
-    0: "s",
-    2: "m",
-    3: "mte1",
-    4: "mte2",
-    6: "all",
-    10: "fix",
-}
-
-
 def _check_bool_arg(value, arg_name, op_name):
     assert not isinstance(value, int) or isinstance(
         value, bool), (f"{op_name} requires {arg_name} to be a Python bool or tensor, got int {value!r}")
@@ -1007,10 +977,10 @@ class fixpipe_l0c2gm:
     CFG_ROW_MAJOR. ND_PARA and DEQSCALE (for DEQF16) are configured per call
     without inserting a PIPE_FIX barrier so consecutive transfers (for example
     across double-buffered L0C banks) can pipeline; callers needing an explicit
-    PIPE_FIX drain can call `pipe_barrier(PIPE_TYPE_FIX)`. No value is returned.
+    PIPE_FIX drain can call `tle.dsa.tile_pipe_barrier(5)`. No value is returned.
     Note: BiShengIR automatically tracks PIPE_M <-> PIPE_FIX synchronization
     on compiler-allocated L0C (#cc) buffers; avoid emitting redundant manual
-    HARD_EVENT_M_FIX / HARD_EVENT_FIX_M on eventID 0 for those buffers.
+    M-to-FIX / FIX-to-M flags on eventID 0 for those buffers.
     """
 
     core = al.CORE.CUBE
@@ -1034,74 +1004,4 @@ class fixpipe_l0c2gm:
         assert not isinstance(isChannelSplit, bool) or not isChannelSplit, (
             "fixpipe_l0c2gm (CFG_ROW_MAJOR) requires isChannelSplit=False")
         self.symbol = f"custom_fixpipe_l0c2gm_{suffix}_r{rank}"
-        self.bitcode = CUSTOM_OPS_BITCODE
-
-
-@al.register_custom_op
-class set_flag:
-    """AscendC SetFlag<HardEvent>(int32_t eventID) for dav-c220 Cube pipelines.
-
-    Matches CANN 9.1 `impl/basic_api/kernel_event.h` SetFlagImpl. `event` must
-    be a compile-time `HardEvent` integer; `eventID` may be compile-time or
-    runtime int32 in [0, 7]. No value is returned.
-    """
-
-    core = al.CORE.CUBE
-    pipe = al.PIPE.PIPE_S
-    mode = al.MODE.SIMD
-
-    def __init__(self, event: tl.int32, eventID: tl.int32):
-        assert isinstance(event, int) and not isinstance(event, bool), (
-            f"set_flag requires compile-time HardEvent integer, got {event!r}")
-        suffix = _CUBE_HARD_EVENT_SUFFIX.get(event)
-        assert suffix is not None, f"set_flag unsupported Cube HardEvent {event}"
-        assert not isinstance(eventID, int) or (0 <= eventID < 8), (
-            f"set_flag eventID must be in [0, 7], got {eventID}")
-        self.symbol = f"custom_set_flag_{suffix}"
-        self.bitcode = CUSTOM_OPS_BITCODE
-
-
-@al.register_custom_op
-class wait_flag:
-    """AscendC WaitFlag<HardEvent>(int32_t eventID) for dav-c220 Cube pipelines.
-
-    Matches CANN 9.1 `impl/basic_api/kernel_event.h` WaitFlagImpl. `event` must
-    be a compile-time `HardEvent` integer; `eventID` may be compile-time or
-    runtime int32 in [0, 7]. No value is returned.
-    """
-
-    core = al.CORE.CUBE
-    pipe = al.PIPE.PIPE_S
-    mode = al.MODE.SIMD
-
-    def __init__(self, event: tl.int32, eventID: tl.int32):
-        assert isinstance(event, int) and not isinstance(event, bool), (
-            f"wait_flag requires compile-time HardEvent integer, got {event!r}")
-        suffix = _CUBE_HARD_EVENT_SUFFIX.get(event)
-        assert suffix is not None, f"wait_flag unsupported Cube HardEvent {event}"
-        assert not isinstance(eventID, int) or (0 <= eventID < 8), (
-            f"wait_flag eventID must be in [0, 7], got {eventID}")
-        self.symbol = f"custom_wait_flag_{suffix}"
-        self.bitcode = CUSTOM_OPS_BITCODE
-
-
-@al.register_custom_op
-class pipe_barrier:
-    """AscendC PipeBarrier<pipe_t>() for dav-c220 Cube pipelines.
-
-    Matches CANN 9.1 `impl/basic_api/kernel_event.h` PipeBarrierInternal.
-    `pipe` must be a compile-time `PipeType` integer (PIPE_S/M/MTE1/MTE2/FIX/ALL).
-    No value is returned.
-    """
-
-    core = al.CORE.CUBE
-    pipe = al.PIPE.PIPE_S
-    mode = al.MODE.SIMD
-
-    def __init__(self, pipe: tl.int32):
-        assert isinstance(pipe, int) and not isinstance(pipe, bool), (
-            f"pipe_barrier requires compile-time PipeType integer, got {pipe!r}")
-        suffix = _CUBE_PIPE_BARRIER_SUFFIX.get(pipe)
-        assert suffix is not None, f"pipe_barrier unsupported Cube PipeType {pipe}"
-        self.symbol = f"custom_pipe_barrier_{suffix}"
         self.bitcode = CUSTOM_OPS_BITCODE

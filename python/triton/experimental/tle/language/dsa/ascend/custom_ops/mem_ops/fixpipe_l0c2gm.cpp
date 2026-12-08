@@ -30,7 +30,7 @@ fixpipe_l0c2gm_impl(uint64_t dst, memref_t<__cc__ SrcT, Rank> *src,
   // Omit pipe_barrier(PIPE_FIX) so back-to-back transfers across
   // double-buffered L0C banks can overlap (matching AscendNPU-IR Fixpipe.cpp
   // and FixpipeL0C2L1Impl); callers needing an explicit drain call
-  // pipe_barrier(PIPE_TYPE_FIX).
+  // tle.dsa.tile_pipe_barrier(5) (CommonIR PIPE_FIX).
   set_nd_para(ndPara);
   if constexpr (QMode == QuantMode_t::DEQF16) {
     set_quant_pre(deqScalar);

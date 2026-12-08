@@ -41,7 +41,6 @@ CUSTOM_OPS=(
   "mem_ops/gather_mask.cpp:dav-c220-vec"
   "mem_ops/load_data_l12l0.cpp:dav-c220-cube"
   "mma_ops/mmad.cpp:dav-c220-cube"
-  "sync_ops/pipe_sync.cpp:dav-c220-cube"
   "reduction_ops/pair_reduce_sum.cpp:dav-c220-vec"
   "sort_ops/sort32.cpp:dav-c220-vec"
   "sort_ops/sort_1d_pack.cpp:dav-c220-vec"
