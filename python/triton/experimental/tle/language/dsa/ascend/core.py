@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+import triton.language.core as tl
+
 from triton.language.extra.cann.extension.core import ascend_address_space, sub_vec_id, sub_vec_num, sync_block_set, sync_block_wait, sync_block_all
 import triton.language.extra.cann.extension as ascend_langugage_cann_extension
 from triton.language.extra.cann.extension import compile_hint, custom as raw, multibuffer
@@ -21,6 +23,57 @@ compile_hint = compile_hint
 raw = raw
 multibuffer = multibuffer
 PIPE = ascend_langugage_cann_extension.PIPE
+
+
+@tl.builtin
+def mmad_l1(a, b, acc, init=True, transpose_b=False, keep_l0c=False, _semantic=None):
+    """Multiply two Ascend tiles using native HIVM L1 MMAD, returning the accumulator.
+
+    Rank-2 operands use logical matrix shapes. Rank-4 operands describe physical
+    NZ storage [column_blocks, row_blocks, 16, c0], with c0=32 for INT8 or
+    16 for BF16; L0C uses c0=16. transpose_b operates on the unpacked B.
+    init=True clears the accumulator; init=False adds to its previous value.
+    Set keep_l0c=True only when the caller keeps the result in an L0C buffer
+    and handles its eventual Fixpipe writeback.
+    """
+    transpose_b = tl._unwrap_if_constexpr(transpose_b)
+    if not isinstance(transpose_b, bool):
+        raise ValueError("transpose_b must be a compile-time boolean")
+    keep_l0c = tl._unwrap_if_constexpr(keep_l0c)
+    if not isinstance(keep_l0c, bool):
+        raise ValueError("keep_l0c must be a compile-time boolean")
+    if not all(isinstance(x, tl.tensor) and x.type.is_block() for x in (a, b, acc)):
+        raise TypeError("mmad_l1 requires three matrix tiles")
+    if a.dtype not in (tl.int8, tl.bfloat16) or a.dtype != b.dtype:
+        raise TypeError("mmad_l1 requires matching signed INT8 or BF16 inputs")
+    expected = tl.int32 if a.dtype == tl.int8 else tl.float32
+    if acc.dtype != expected:
+        raise TypeError(f"mmad_l1 requires a {expected} accumulator")
+    sa, sb, sc = (list(tile.type.shape) for tile in (a, b, acc))
+    if len(sa) == len(sb) == len(sc) == 2:
+        (m, k), (bk, n), (cm, cn) = sa, sb, sc
+        if transpose_b:
+            bk, n = n, bk
+    elif len(sa) == len(sb) == len(sc) == 4:
+        c0 = 32 if a.dtype == tl.int8 else 16
+        if sa[2:] != [16, c0] or sb[2:] != [16, c0] or sc[2:] != [16, 16]:
+            raise ValueError("invalid NZ inner dimensions for mmad_l1")
+        m, k = sa[1] * 16, sa[0] * c0
+        bk, n = sb[1] * 16, sb[0] * c0
+        if transpose_b:
+            bk, n = n, bk
+        cm, cn = sc[1] * 16, sc[0] * 16
+    else:
+        raise ValueError("mmad_l1 expects three rank-2 or three rank-4 tiles")
+    if (bk, cm, cn) != (k, m, n):
+        raise ValueError("mmad_l1 operand and accumulator shapes do not agree")
+    clear = _semantic.to_tensor(init)
+    if clear.type != tl.int1:
+        raise TypeError("mmad_l1 init must be a scalar boolean")
+    value = _semantic.builder.create_mmad_l1(a.handle, b.handle, acc.handle, clear.handle, m, k, n, transpose_b)
+    if keep_l0c:
+        value.set_attr("fixpipe_for_result_already_inserted", _semantic.builder.get_bool_attr(True))
+    return tl.tensor(value, acc.type)
 
 
 @dataclass(frozen=True)

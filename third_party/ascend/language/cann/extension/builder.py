@@ -73,6 +73,7 @@ def setup_unified_builder(main_builder, ascend_builder):
         'create_copy_buffer',
         'create_copy_tensor',
         'create_fixpipe',
+        'create_mmad_l1',
         'create_annotation_mark',
         'create_bind_buffer',
         'create_debug_barrier',
