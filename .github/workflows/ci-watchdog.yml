@@ -43,7 +43,7 @@
 #     LOG_BYTES of those, because every pattern describes a failure the runner
 #     reports before any build output. A genuine build or test failure, which
 #     is the common case, costs one API call and no log download.
-#   * No cross-run concurrency group. All 49 watched workflows can fail at
+#   * No cross-run concurrency group. All watched workflows can fail at
 #     once, and a shared group would not queue them: GitHub keeps a single
 #     pending run per group and cancels any earlier pending one, so most of
 #     those failures would be dropped without a trace. The burst is made
@@ -73,6 +73,7 @@ on:
       - "Enflame3.6-GCU400-Build-And-Test"
       - "Enflame3.6-Qwen-Benchmark"
       - "FlagCICD-NV3.6-Build-And-Test"
+      - "FlagMega-Test"
       - "Hcu3.6"
       - "Hcu3.6-Gems-Baseline"
       - "Hcu3.6-Gems-Test"
@@ -115,7 +116,7 @@ on:
       - "Xpu3.6-Qwen-Benchmark"
 
 # Name each run after the run it is watching, so the Actions list shows which
-# workflow / trigger / branch it came from instead of 50 identical rows.
+# workflow / trigger / branch it came from instead of identical rows.
 # pull_requests[] is empty for fork PRs, hence the '?' fallback; every other
 # trigger (push / schedule / workflow_dispatch) is labelled by event + branch.
 run-name: >-
