@@ -53,8 +53,7 @@ def test_shard_id_device_and_node_axes():
     tle.init_communicator()
     buf = torch.zeros(64, dtype=torch.float32, device="cuda") + rank
     ctx = tle.create_dist_tensor(buf)
-    mesh = tle.device_mesh(
-        tle.MeshConfig(node=WORLD_SIZE // LOCAL_WORLD_SIZE, device=LOCAL_WORLD_SIZE))
+    mesh = tle.device_mesh(tle.MeshConfig(node=WORLD_SIZE // LOCAL_WORLD_SIZE, device=LOCAL_WORLD_SIZE))
 
     components = torch.full((2, ), -1, dtype=torch.int32, device="cuda")
     _rank_components[(1, )](components, ctx, num_warps=4)
@@ -67,9 +66,10 @@ def test_shard_id_device_and_node_axes():
     torch.cuda.synchronize()
 
     device_axis, node_axis = out.cpu().tolist()
-    print(f"[rank {rank}] world={world_rank} intra={intra_size} "
-          f"device={device_axis} node={node_axis} "
-          f"(expected {local_rank}/{rank // LOCAL_WORLD_SIZE})", flush=True)
+    print(
+        f"[rank {rank}] world={world_rank} intra={intra_size} "
+        f"device={device_axis} node={node_axis} "
+        f"(expected {local_rank}/{rank // LOCAL_WORLD_SIZE})", flush=True)
     assert device_axis == local_rank, (rank, device_axis, local_rank)
     assert node_axis == rank // LOCAL_WORLD_SIZE, (rank, node_axis)
     assert dist.get_world_size() == WORLD_SIZE

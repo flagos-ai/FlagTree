@@ -104,8 +104,8 @@ def _ensure_json_headers(source: Path) -> None:
         return
     if (source / ".git").exists():
         _info("initializing FlagCX third-party/json submodule")
-        subprocess.run(["git", "submodule", "update", "--init", "--depth", "1", "third-party/json"],
-                       cwd=str(source), check=True)
+        subprocess.run(["git", "submodule", "update", "--init", "--depth", "1", "third-party/json"], cwd=str(source),
+                       check=True)
     if not header.is_file():
         raise PPUFlagCXError("FlagCX needs nlohmann/json.hpp. Initialize FlagCX's third-party/json "
                              "submodule or set JSON_INCLUDE_DIR.")
@@ -158,9 +158,7 @@ def _bitcode_target(bitcode: Path, home: Path) -> tuple[str, str]:
     llvm_dis = home / "bin" / "llvm-dis"
     if not llvm_dis.is_file():
         return "unknown", "unknown"
-    proc = subprocess.Popen([str(llvm_dis), "-o", "-", str(bitcode)],
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL,
+    proc = subprocess.Popen([str(llvm_dis), "-o", "-", str(bitcode)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             text=True)
     head = []
     try:
@@ -192,8 +190,9 @@ def _stamp_text(source: Path, arch: str) -> str:
 
 
 def _forced_rebuild() -> bool:
-    return any(os.environ.get(key, "").strip().lower() in ("1", "on", "true", "yes")
-               for key in ("FLAGCX_RECOMPILE", "DIST_RECOMPILE"))
+    return any(
+        os.environ.get(key, "").strip().lower() in ("1", "on", "true", "yes")
+        for key in ("FLAGCX_RECOMPILE", "DIST_RECOMPILE"))
 
 
 class PPUFlagCXRegistrar:
@@ -226,8 +225,8 @@ class PPUFlagCXRegistrar:
             metadata = json.loads(metadata_path.read_text())
         except (OSError, ValueError):
             return False
-        required = ("metadata_version", "flagcx_commit", "arch", "target_triple",
-                    "host_library_sha256", "device_bitcode_sha256", "headers_sha256")
+        required = ("metadata_version", "flagcx_commit", "arch", "target_triple", "host_library_sha256",
+                    "device_bitcode_sha256", "headers_sha256")
         return all(key in metadata for key in required)
 
     def _build(self) -> None:
@@ -245,13 +244,18 @@ class PPUFlagCXRegistrar:
         # hgcc's -arch, which only accepts vm_*/ppu_10/15/17/all.  The host
         # helper objects use hgcc's default device target; the separately
         # built Device IR bitcode uses --ppu-arch=ppu001.
-        _run([make, "-j", jobs, "USE_PPU=1", "USE_ACCL_BAREX=1", "USE_UCX=0", "COMPILE_KERNEL=1",
-              f"DEVICE_HOME={self.home}", f"CCL_HOME={self.home}"], cwd=self.source, env=env)
+        _run([
+            make, "-j", jobs, "USE_PPU=1", "USE_ACCL_BAREX=1", "USE_UCX=0", "COMPILE_KERNEL=1",
+            f"DEVICE_HOME={self.home}", f"CCL_HOME={self.home}"
+        ], cwd=self.source, env=env)
 
         bitcode = _bitcode_path(self.source, self.arch)
-        _run(common + ["-C", "bindings/ir/ppu", f"BITCODE_LIB_ARCH={self.arch}",
-                       f"BUILDDIR={_bitcode_dir(self.source, self.arch)}", "headers", "check_public_symbols",
-                       str(bitcode)], cwd=self.source, env=env)
+        _run(
+            common + [
+                "-C", "bindings/ir/ppu", f"BITCODE_LIB_ARCH={self.arch}",
+                f"BUILDDIR={_bitcode_dir(self.source, self.arch)}", "headers", "check_public_symbols",
+                str(bitcode)
+            ], cwd=self.source, env=env)
 
         host_lib = _host_lib(self.source)
         if not host_lib.is_file():

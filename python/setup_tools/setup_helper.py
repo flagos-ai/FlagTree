@@ -939,9 +939,8 @@ download_flagtree_third_party("flagcx", condition=not flagcx_wheel
 
 # PPU uses a backend-local FlagCX checkout: its Device IR bitcode postdates the
 # shared flagcx pin. FLAGCX_MODULE_PATH still wins for preinstalled bundles.
-download_flagtree_third_party("flagcx_ppu",
-                              condition=(flagtree_backend == "ppu") and not os.environ.get("FLAGCX_MODULE_PATH"),
-                              hook="handle_flagcx_ppu", required=True)
+download_flagtree_third_party("flagcx_ppu", condition=(flagtree_backend == "ppu")
+                              and not os.environ.get("FLAGCX_MODULE_PATH"), hook="handle_flagcx_ppu", required=True)
 
 download_flagtree_third_party("cuda-tile", condition=(flagtree_backend == "tileir"), required=True)
 

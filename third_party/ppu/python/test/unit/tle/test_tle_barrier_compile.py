@@ -32,68 +32,68 @@ _DEVICE_MESH = tle.device_mesh(tle.MeshConfig(device=2))
 _WORLD_MESH = tle.device_mesh(tle.MeshConfig(node=1, device=2))
 _INTER_MESH = tle.device_mesh(tle.MeshConfig(node=2, device=2))
 _BLOCK_MESH = tle.device_mesh({"block": [("block_x", 2)]})
-_AXIS_MESH = _BLOCK_MESH.axis_group("block_x", group_shape=(1,))
+_AXIS_MESH = _BLOCK_MESH.axis_group("block_x", group_shape=(1, ))
 
 
 @triton.jit
 def _barrier_ops(out, ctx: tl.constexpr, device_mesh: tl.constexpr, world_mesh: tl.constexpr):
-    tle.distributed_barrier(device_mesh, device_dptr=ctx, space="device", barrier_kind="sync",
-                            group_kind="block", index=0, context_id=0)
-    tle.distributed_barrier(device_mesh, device_dptr=ctx, space="device", barrier_kind="arrive",
-                            group_kind="warp", index=1, context_id=1)
-    tle.distributed_barrier(device_mesh, device_dptr=ctx, space="device", barrier_kind="wait",
-                            group_kind="warp", index=1, context_id=1)
-    tle.distributed_barrier(world_mesh, device_dptr=ctx, space="world", barrier_kind="sync",
-                            group_kind="block", index=2, context_id=0)
+    tle.distributed_barrier(device_mesh, device_dptr=ctx, space="device", barrier_kind="sync", group_kind="block",
+                            index=0, context_id=0)
+    tle.distributed_barrier(device_mesh, device_dptr=ctx, space="device", barrier_kind="arrive", group_kind="warp",
+                            index=1, context_id=1)
+    tle.distributed_barrier(device_mesh, device_dptr=ctx, space="device", barrier_kind="wait", group_kind="warp",
+                            index=1, context_id=1)
+    tle.distributed_barrier(world_mesh, device_dptr=ctx, space="world", barrier_kind="sync", group_kind="block",
+                            index=2, context_id=0)
     tl.store(out, 1)
 
 
 @triton.jit
 def _barrier_thread_only(out, ctx: tl.constexpr, mesh: tl.constexpr):
-    tle.distributed_barrier(mesh, device_dptr=ctx, space="device", barrier_kind="sync",
-                            group_kind="thread", index=7, context_id=3)
+    tle.distributed_barrier(mesh, device_dptr=ctx, space="device", barrier_kind="sync", group_kind="thread", index=7,
+                            context_id=3)
     tl.store(out, 1)
 
 
 @triton.jit
 def _barrier_world_only(out, ctx: tl.constexpr, mesh: tl.constexpr):
-    tle.distributed_barrier(mesh, device_dptr=ctx, space="world", barrier_kind="sync",
-                            group_kind="block", index=0, context_id=0)
+    tle.distributed_barrier(mesh, device_dptr=ctx, space="world", barrier_kind="sync", group_kind="block", index=0,
+                            context_id=0)
     tl.store(out, 1)
 
 
 @triton.jit
 def _barrier_world_warp(out, ctx: tl.constexpr, mesh: tl.constexpr):
-    tle.distributed_barrier(mesh, device_dptr=ctx, space="world", barrier_kind="sync",
-                            group_kind="warp", index=0, context_id=0)
+    tle.distributed_barrier(mesh, device_dptr=ctx, space="world", barrier_kind="sync", group_kind="warp", index=0,
+                            context_id=0)
     tl.store(out, 1)
 
 
 @triton.jit
 def _barrier_inter(out, ctx: tl.constexpr, mesh: tl.constexpr):
-    tle.distributed_barrier(mesh, device_dptr=ctx, space="inter", barrier_kind="sync",
-                            group_kind="block", index=0, context_id=0)
+    tle.distributed_barrier(mesh, device_dptr=ctx, space="inter", barrier_kind="sync", group_kind="block", index=0,
+                            context_id=0)
     tl.store(out, 1)
 
 
 @triton.jit
 def _barrier_invalid_group(out, ctx: tl.constexpr, mesh: tl.constexpr):
-    tle.distributed_barrier(mesh, device_dptr=ctx, space="device", barrier_kind="sync",
-                            group_kind="bogus", index=0, context_id=0)
+    tle.distributed_barrier(mesh, device_dptr=ctx, space="device", barrier_kind="sync", group_kind="bogus", index=0,
+                            context_id=0)
     tl.store(out, 1)
 
 
 @triton.jit
 def _barrier_invalid_index(out, ctx: tl.constexpr, mesh: tl.constexpr):
-    tle.distributed_barrier(mesh, device_dptr=ctx, space="device", barrier_kind="sync",
-                            group_kind="block", index=8, context_id=0)
+    tle.distributed_barrier(mesh, device_dptr=ctx, space="device", barrier_kind="sync", group_kind="block", index=8,
+                            context_id=0)
     tl.store(out, 1)
 
 
 @triton.jit
 def _barrier_invalid_context(out, ctx: tl.constexpr, mesh: tl.constexpr):
-    tle.distributed_barrier(mesh, device_dptr=ctx, space="device", barrier_kind="sync",
-                            group_kind="block", index=0, context_id=4)
+    tle.distributed_barrier(mesh, device_dptr=ctx, space="device", barrier_kind="sync", group_kind="block", index=0,
+                            context_id=4)
     tl.store(out, 1)
 
 
@@ -176,8 +176,7 @@ def test_world_space_requires_proven_single_node(monkeypatch):
 )
 def test_invalid_space_index_context_are_rejected(fn, mesh, match):
     with pytest.raises(NotImplementedError, match=match):
-        _compile(fn, {"out": "*i32", "ctx": "constexpr", "mesh": "constexpr"},
-                 {"ctx": _ctx(), "mesh": mesh})
+        _compile(fn, {"out": "*i32", "ctx": "constexpr", "mesh": "constexpr"}, {"ctx": _ctx(), "mesh": mesh})
 
 
 def test_invalid_group_is_rejected_by_tle_verifier(capfd):
@@ -193,8 +192,8 @@ def test_invalid_group_is_rejected_by_tle_verifier(capfd):
 
 @triton.jit
 def _barrier_warp_only(out, ctx: tl.constexpr, mesh: tl.constexpr):
-    tle.distributed_barrier(mesh, device_dptr=ctx, space="device", barrier_kind="sync",
-                            group_kind="warp", index=0, context_id=0)
+    tle.distributed_barrier(mesh, device_dptr=ctx, space="device", barrier_kind="sync", group_kind="warp", index=0,
+                            context_id=0)
     tl.store(out, 1)
 
 
@@ -204,8 +203,7 @@ def test_warp_group_requires_single_warp_cta():
                  {"ctx": _ctx(), "mesh": _DEVICE_MESH})
     if not _ppu_sdk_available():
         pytest.skip("PPU SDK not available")
-    compiled = _compile(_barrier_warp_only,
-                        {"out": "*i32", "ctx": "constexpr", "mesh": "constexpr"},
+    compiled = _compile(_barrier_warp_only, {"out": "*i32", "ctx": "constexpr", "mesh": "constexpr"},
                         {"ctx": _ctx(), "mesh": _DEVICE_MESH}, options={"num_warps": 1})
     assert "flagcxDevBarrierSync" in compiled.asm["llir"]
 
@@ -219,8 +217,7 @@ def test_world_warp_group_is_rejected_as_unverified():
 def test_grid_barrier_compiles_with_cooperative_metadata():
     if not _ppu_sdk_available():
         pytest.skip("PPU SDK not available")
-    compiled = _compile(_barrier_grid, {"out": "*i32", "mesh": "constexpr"},
-                        {"mesh": _BLOCK_MESH})
+    compiled = _compile(_barrier_grid, {"out": "*i32", "mesh": "constexpr"}, {"mesh": _BLOCK_MESH})
     assert "distributed_barrier" in compiled.asm["ttir"]
     assert compiled.metadata.launch_cooperative_grid is True
     assert compiled.metadata.global_scratch_size == 4
@@ -234,8 +231,7 @@ def test_grid_barrier_compiles_with_cooperative_metadata():
 def test_grid_axis_barrier_compiles_with_group_scratch():
     if not _ppu_sdk_available():
         pytest.skip("PPU SDK not available")
-    compiled = _compile(_barrier_grid, {"out": "*i32", "mesh": "constexpr"},
-                        {"mesh": _AXIS_MESH})
+    compiled = _compile(_barrier_grid, {"out": "*i32", "mesh": "constexpr"}, {"mesh": _AXIS_MESH})
     assert compiled.metadata.launch_cooperative_grid is True
     # 2 CTAs grouped by 1 => 2 disjoint groups, 4 bytes each.
     assert compiled.metadata.global_scratch_size == 8

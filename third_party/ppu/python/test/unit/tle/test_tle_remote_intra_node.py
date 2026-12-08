@@ -74,24 +74,21 @@ def _read_fp16(out, ctx: tl.constexpr, peer: tl.constexpr, offset: tl.constexpr,
 
 
 @triton.jit
-def _write_contig(ctx: tl.constexpr, peer: tl.constexpr, rank: tl.constexpr, offset: tl.constexpr,
-                  BLOCK: tl.constexpr):
+def _write_contig(ctx: tl.constexpr, peer: tl.constexpr, rank: tl.constexpr, offset: tl.constexpr, BLOCK: tl.constexpr):
     offs = tl.arange(0, BLOCK)
     remote = tle.remote(ctx, space="device", dtype=tl.float32, shard_id=peer, offset=offset)
     tl.store(remote + offs, offs.to(tl.float32) + rank * 1000.0)
 
 
 @triton.jit
-def _write_masked(ctx: tl.constexpr, peer: tl.constexpr, rank: tl.constexpr, offset: tl.constexpr,
-                  BLOCK: tl.constexpr):
+def _write_masked(ctx: tl.constexpr, peer: tl.constexpr, rank: tl.constexpr, offset: tl.constexpr, BLOCK: tl.constexpr):
     offs = tl.arange(0, BLOCK)
     remote = tle.remote(ctx, space="device", dtype=tl.float32, shard_id=peer, offset=offset)
     tl.store(remote + offs, offs.to(tl.float32) + rank * 1000.0, mask=offs < BLOCK // 2)
 
 
 @triton.jit
-def _read_grid(out, ctx: tl.constexpr, peer: tl.constexpr, offset: tl.constexpr, N: tl.constexpr,
-               BLOCK: tl.constexpr):
+def _read_grid(out, ctx: tl.constexpr, peer: tl.constexpr, offset: tl.constexpr, N: tl.constexpr, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < N
@@ -100,8 +97,8 @@ def _read_grid(out, ctx: tl.constexpr, peer: tl.constexpr, offset: tl.constexpr,
 
 
 @triton.jit
-def _write_grid(ctx: tl.constexpr, peer: tl.constexpr, rank: tl.constexpr, offset: tl.constexpr,
-                N: tl.constexpr, BLOCK: tl.constexpr):
+def _write_grid(ctx: tl.constexpr, peer: tl.constexpr, rank: tl.constexpr, offset: tl.constexpr, N: tl.constexpr,
+                BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < N
@@ -125,11 +122,9 @@ def test_remote_intra_node_matrix():
     tle.init_communicator()
     with torch.cuda.use_mem_pool(tle.get_mem_pool()):
         buf = torch.empty(BUFFER_ELEMS, dtype=torch.float32, device="cuda")
-    buf[SMALL_DATA:SMALL_DATA + SMALL_N] = torch.arange(SMALL_N, dtype=torch.float32,
-                                                        device="cuda") + rank * 1000
+    buf[SMALL_DATA:SMALL_DATA + SMALL_N] = torch.arange(SMALL_N, dtype=torch.float32, device="cuda") + rank * 1000
     buf[SMALL_WB:SMALL_WB + SMALL_N] = -1
-    buf[LARGE_DATA:LARGE_DATA + LARGE_N] = torch.arange(LARGE_N, dtype=torch.float32,
-                                                        device="cuda") + rank * 1000
+    buf[LARGE_DATA:LARGE_DATA + LARGE_N] = torch.arange(LARGE_N, dtype=torch.float32, device="cuda") + rank * 1000
     buf[LARGE_WB:LARGE_WB + LARGE_N] = -1
 
     ctx = tle.create_dist_tensor(buf)
@@ -153,8 +148,7 @@ def test_remote_intra_node_matrix():
 
     _read_masked[(1, )](out, ctx, peer, SMALL_DATA, SMALL_N, num_warps=4)
     torch.cuda.synchronize()
-    expected_masked = torch.cat(
-        [peer_small[:SMALL_N // 2], torch.full((SMALL_N // 2, ), -7.0, device="cuda")])
+    expected_masked = torch.cat([peer_small[:SMALL_N // 2], torch.full((SMALL_N // 2, ), -7.0, device="cuda")])
     _check("read_masked", out, expected_masked, rank)
 
     out_i32 = torch.full((SMALL_N, ), -3, dtype=torch.int32, device="cuda")
@@ -179,9 +173,10 @@ def test_remote_intra_node_matrix():
     _write_masked[(1, )](ctx, peer, rank, SMALL_WB, SMALL_N, num_warps=4)
     torch.cuda.synchronize()
     dist.barrier()
-    expected_masked_write = torch.cat(
-        [torch.arange(SMALL_N // 2, dtype=torch.float32, device="cuda") + sender * 1000,
-         torch.full((SMALL_N // 2, ), -1.0, device="cuda")])
+    expected_masked_write = torch.cat([
+        torch.arange(SMALL_N // 2, dtype=torch.float32, device="cuda") + sender * 1000,
+        torch.full((SMALL_N // 2, ), -1.0, device="cuda")
+    ])
     _check("write_masked", buf[SMALL_WB:SMALL_WB + SMALL_N], expected_masked_write, rank)
 
     grid = (triton.cdiv(LARGE_N, GRID_BLOCK), )

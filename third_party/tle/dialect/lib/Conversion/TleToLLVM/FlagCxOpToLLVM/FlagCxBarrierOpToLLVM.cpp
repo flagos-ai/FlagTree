@@ -39,8 +39,7 @@ struct FlagCxBarrierOpConversion
                             PatternBenefit benefit, unsigned ptrAddressSpace,
                             bool collectiveFence)
       : ConvertOpToLLVMPattern(typeConverter, benefit),
-        ptrAddressSpace(ptrAddressSpace),
-        collectiveFence(collectiveFence) {}
+        ptrAddressSpace(ptrAddressSpace), collectiveFence(collectiveFence) {}
 
   unsigned ptrAddressSpace;
   bool collectiveFence;
@@ -55,8 +54,8 @@ struct FlagCxBarrierOpConversion
         static_cast<int32_t>(op.getContextIdAttr().getInt()),
         static_cast<int32_t>(op.getCoopKind()),
         static_cast<int32_t>(op.getOrder()),
-        static_cast<int32_t>(op.getScope()),
-        op.getBarrierTypeAttr().getValue(), ptrAddressSpace, collectiveFence);
+        static_cast<int32_t>(op.getScope()), op.getBarrierTypeAttr().getValue(),
+        ptrAddressSpace, collectiveFence);
     rewriter.eraseOp(op);
     return success();
   }

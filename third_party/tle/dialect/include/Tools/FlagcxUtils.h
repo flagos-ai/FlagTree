@@ -36,8 +36,7 @@ using namespace mlir;
 
 LLVM::CallOp getLocalPeFuncCall(mlir::Location loc,
                                 ConversionPatternRewriter &rewriter,
-                                Value memPtrInt,
-                                unsigned ptrAddressSpace = 1);
+                                Value memPtrInt, unsigned ptrAddressSpace = 1);
 
 LLVM::CallOp getWorldRankFuncCall(mlir::Location loc,
                                   ConversionPatternRewriter &rewriter,
@@ -46,8 +45,7 @@ LLVM::CallOp getWorldRankFuncCall(mlir::Location loc,
 
 LLVM::CallOp getNumPesFunCall(mlir::Location loc,
                               ConversionPatternRewriter &rewriter,
-                              Value memPtrInt,
-                              unsigned ptrAddressSpace = 1);
+                              Value memPtrInt, unsigned ptrAddressSpace = 1);
 
 LLVM::CallOp getUnifiedBarrierFuncCall(
     mlir::Location loc, ConversionPatternRewriter &rewriter, Value comm,

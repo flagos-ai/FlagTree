@@ -100,8 +100,7 @@ static LLVM::LLVMFuncOp getOrInsertNetGet(ModuleOp module, MLIRContext *ctx) {
   return func;
 }
 
-static LLVM::LLVMFuncOp getOrInsertNetFlush(ModuleOp module,
-                                            MLIRContext *ctx) {
+static LLVM::LLVMFuncOp getOrInsertNetFlush(ModuleOp module, MLIRContext *ctx) {
   const char *funcName = "flagcxDevNetFlushS";
   if (auto func = module.lookupSymbol<LLVM::LLVMFuncOp>(funcName))
     return func;
@@ -134,8 +133,7 @@ lowerNodeTransfer(Location loc, Operation *op, Value srcHandle, Value dstHandle,
                   Value dstOffset, Value nelems, int32_t contextId,
                   int64_t elemBytes, int64_t coopKindValue,
                   NodeTransferKind kind, std::optional<int64_t> constantNelems,
-                  bool waitForCompletion,
-                  ConversionPatternRewriter &rewriter) {
+                  bool waitForCompletion, ConversionPatternRewriter &rewriter) {
   ModuleOp module = op->getParentOfType<ModuleOp>();
   if (!module)
     return rewriter.notifyMatchFailure(op, "expected a parent module");
@@ -277,7 +275,6 @@ private:
 void mlir::triton::tle::populateNodeTransferOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
     PatternBenefit benefit, bool waitForCompletion) {
-  patterns.add<NodePutOpConversion, NodeGetOpConversion>(typeConverter,
-                                                         benefit,
+  patterns.add<NodePutOpConversion, NodeGetOpConversion>(typeConverter, benefit,
                                                          waitForCompletion);
 }

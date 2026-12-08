@@ -240,9 +240,8 @@ def init_communicator():
     _init_communicator_ = True
 
 
-def create_dist_tensor(buf_tensor, *, barrier_count=8, intra_barrier_count=8,
-                       inter_barrier_count=8, inter_signal_count=8,
-                       inter_counter_count=8):
+def create_dist_tensor(buf_tensor, *, barrier_count=8, intra_barrier_count=8, inter_barrier_count=8,
+                       inter_signal_count=8, inter_counter_count=8):
     global comm, rank, dev_mem, dev_comm, win
     buf_ptr = buf_tensor.data_ptr()
     buf_size = buf_tensor.numel() * buf_tensor.element_size()

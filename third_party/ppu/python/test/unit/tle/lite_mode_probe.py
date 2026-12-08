@@ -8,7 +8,6 @@ import os
 os.environ["FLAGTREE_LITE_DIST"] = "1"
 
 import torch
-import torch.distributed as dist
 import triton
 import triton.language as tl
 import triton.experimental.tle.language as tle

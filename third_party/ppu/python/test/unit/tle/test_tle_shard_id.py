@@ -22,6 +22,7 @@ def _ppu_sdk_available() -> bool:
     sdk = os.environ.get("PPU_SDK") or os.environ.get("PPU_HOME")
     return bool(sdk and os.path.isfile(os.path.join(sdk, "bin", "ppu-llc"))) or bool(shutil.which("ppu-llc"))
 
+
 import triton.experimental.tle.language as tle  # noqa: E402
 from triton.experimental.tle import is_tle_supported  # noqa: E402
 from triton.experimental.tle.language.distributed import _resolve_launch_axis  # noqa: E402

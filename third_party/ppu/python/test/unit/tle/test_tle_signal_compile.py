@@ -88,8 +88,8 @@ def test_signal_wait_lowering_reaches_as0_device_calls():
 
     assert "tle.signal" in ttgir
     assert "tle.signal_wait" in ttgir
-    for symbol in ("flagcxDevSignalInc", "flagcxDevSignalAdd", "flagcxDevWaitSignal",
-                   "flagcxDevWaitCounter", "flagcxDevWaitSignalMeetShadow"):
+    for symbol in ("flagcxDevSignalInc", "flagcxDevSignalAdd", "flagcxDevWaitSignal", "flagcxDevWaitCounter",
+                   "flagcxDevWaitSignalMeetShadow"):
         assert symbol in llir, symbol
     # The comm pointer is generic AS0; the signal path does no AS cast.
     assert "inttoptr (i64" in llir

@@ -90,8 +90,7 @@ def _runtime_is_multi_node() -> bool:
     return world != local
 
 
-def reject_unsupported_tle(mod, multi_node=None, num_warps=None, num_ctas=1, cooperative_grid=False,
-                           lite_dist=False):
+def reject_unsupported_tle(mod, multi_node=None, num_warps=None, num_ctas=1, cooperative_grid=False, lite_dist=False):
     if multi_node is None:
         multi_node = _runtime_is_multi_node()
     features = set()
@@ -135,14 +134,12 @@ def reject_unsupported_tle(mod, multi_node=None, num_warps=None, num_ctas=1, coo
                 # building TTIR; reject a hand-written IR that skips it, since
                 # a non-resident grid can deadlock.
                 if space is not None:
-                    features.add(
-                        f"tle.distributed_barrier(space={space!r}, group_kind={group_kind!r})")
+                    features.add(f"tle.distributed_barrier(space={space!r}, group_kind={group_kind!r})")
                 elif num_ctas != 1:
                     features.add(
                         f"tle.distributed_barrier(group_kind={group_kind!r}) requires num_ctas=1, got {num_ctas}")
                 elif not cooperative_grid:
-                    features.add(
-                        f"tle.distributed_barrier(group_kind={group_kind!r}) requires launch_cooperative_grid")
+                    features.add(f"tle.distributed_barrier(group_kind={group_kind!r}) requires launch_cooperative_grid")
                 else:
                     uses_grid_barrier = True
                 return
@@ -161,19 +158,16 @@ def reject_unsupported_tle(mod, multi_node=None, num_warps=None, num_ctas=1, coo
                 # mask in this phase; a one-warp CTA is the only provable warp
                 # grouping.  Thread-group runtime use is UNVERIFIED.
                 elif group_kind == "thread":
-                    features.add(
-                        "tle.distributed_barrier(group_kind='thread') is UNVERIFIED "
-                        "(one-thread masking is unavailable)")
+                    features.add("tle.distributed_barrier(group_kind='thread') is UNVERIFIED "
+                                 "(one-thread masking is unavailable)")
                 elif group_kind == "warp" and num_warps != 1:
-                    features.add(
-                        f"tle.distributed_barrier(group_kind='warp') requires num_warps=1, got {num_warps}")
+                    features.add(f"tle.distributed_barrier(group_kind='warp') requires num_warps=1, got {num_warps}")
                 # The world/inter net barrier signals peers with non-idempotent
                 # signal increments and a shared shadow counter that is not
                 # atomically updated.  Only a block-wide cooperative keeps one
                 # waiter per peer and lockstep rounds; warp is UNVERIFIED.
                 elif space == "world" and group_kind not in (None, "block"):
-                    features.add(
-                        f"tle.distributed_barrier(space='world', group_kind={group_kind!r}) is UNVERIFIED")
+                    features.add(f"tle.distributed_barrier(space='world', group_kind={group_kind!r}) is UNVERIFIED")
                 index = op.get_int_attr("barrier_index")
                 if index is not None and not 0 <= index < PPU_FLAGCX_BARRIER_COUNT:
                     features.add(f"tle.distributed_barrier(index={index})")
@@ -326,8 +320,7 @@ def file_hash(path):
     if stat.st_mtime_ns >= time.time_ns() - 10_000_000_000:
         with open(os.path.realpath(path), "rb") as f:
             return hashlib.sha256(f.read()).hexdigest()
-    return _file_hash_cached(os.path.realpath(path), stat.st_mtime_ns,
-                             stat.st_size, stat.st_ino)
+    return _file_hash_cached(os.path.realpath(path), stat.st_mtime_ns, stat.st_size, stat.st_ino)
 
 
 def sm_arch_from_capability(capability: int):
@@ -522,9 +515,8 @@ class PPUBackend(BaseBackend):
 
     @staticmethod
     def make_ttir(mod, metadata, opt, capability):
-        uses_grid_barrier = reject_unsupported_tle(
-            mod, opt.dist_multi_node, opt.num_warps, opt.num_ctas, opt.launch_cooperative_grid,
-            lite_dist=opt.lite_dist)
+        uses_grid_barrier = reject_unsupported_tle(mod, opt.dist_multi_node, opt.num_warps, opt.num_ctas,
+                                                   opt.launch_cooperative_grid, lite_dist=opt.lite_dist)
         # The TLE frontend sets launch_cooperative_grid while building TTIR,
         # after compile() snapshots options into metadata.  Re-publish it here
         # so the launcher actually uses HG_LAUNCH_ATTRIBUTE_COOPERATIVE.

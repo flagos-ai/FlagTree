@@ -83,8 +83,7 @@ class FlagcxRuntimeConfig:
         self.include_path = None
         self.is_available = False
 
-        self.enabled = not any(os.environ.get(key, "ON").strip().lower() in ("off", "0", "false")
-                               for key in _ENV_KEYS)
+        self.enabled = not any(os.environ.get(key, "ON").strip().lower() in ("off", "0", "false") for key in _ENV_KEYS)
         if not self.enabled:
             return
 
@@ -162,9 +161,8 @@ class FlagcxRuntimeConfig:
             if not paths:
                 return
             merged: dict = {}
-            consistency_keys = ("metadata_version", "flagcx_commit", "arch", "target_triple",
-                                "host_library_sha256", "device_bitcode_sha256", "headers_sha256",
-                                "wrapper_sha256")
+            consistency_keys = ("metadata_version", "flagcx_commit", "arch", "target_triple", "host_library_sha256",
+                                "device_bitcode_sha256", "headers_sha256", "wrapper_sha256")
             for path in paths:
                 try:
                     data = json.loads(path.read_text())
@@ -180,13 +178,11 @@ class FlagcxRuntimeConfig:
                     if value is None:
                         continue
                     if key in merged and merged[key] != value:
-                        raise RuntimeError(
-                            f"FlagCX bundle mismatch for {key}: {merged[key]!r} vs {value!r} ({path})")
+                        raise RuntimeError(f"FlagCX bundle mismatch for {key}: {merged[key]!r} vs {value!r} ({path})")
                     merged[key] = value
             triple = merged.get("target_triple")
             if triple is not None and triple != _EXPECTED_TRIPLE:
-                raise RuntimeError(
-                    f"FlagCX device bitcode target triple is {triple!r}, expected {_EXPECTED_TRIPLE!r}")
+                raise RuntimeError(f"FlagCX device bitcode target triple is {triple!r}, expected {_EXPECTED_TRIPLE!r}")
             expected_arch = os.environ.get("FLAGCX_PPU_ARCH", "ppu001").strip()
             arch = merged.get("arch")
             if arch is not None and expected_arch and arch != expected_arch:
@@ -213,8 +209,7 @@ class FlagcxRuntimeConfig:
         for key, path in (
             ("host_library_sha256", self.shared_lib_path),
             ("device_bitcode_sha256", self.bitcode_path),
-            ("wrapper_sha256",
-             self.triton_path / "experimental" / "tle" / "language" / "flagcx_wrapper.py"),
+            ("wrapper_sha256", self.triton_path / "experimental" / "tle" / "language" / "flagcx_wrapper.py"),
         ):
             expected = self.metadata.get(key)
             if not expected:
@@ -254,10 +249,9 @@ class FlagcxRuntimeConfig:
         if not self.enabled:
             return
         if self.window_flags & 0x1:
-            raise RuntimeError(
-                "PPU does not support the symmetric FlagCX window "
-                "(FLAGCX_PPU_WINDOW_FLAGS=1): VMM signal buffers cannot be "
-                "IPC-exported on PPU. Keep FLAGCX_PPU_WINDOW_FLAGS=0 (asymmetric).")
+            raise RuntimeError("PPU does not support the symmetric FlagCX window "
+                               "(FLAGCX_PPU_WINDOW_FLAGS=1): VMM signal buffers cannot be "
+                               "IPC-exported on PPU. Keep FLAGCX_PPU_WINDOW_FLAGS=0 (asymmetric).")
         vmm = os.environ.get("FLAGCX_VMM_ENABLE")
         if vmm is None:
             os.environ["FLAGCX_VMM_ENABLE"] = "0"

@@ -144,8 +144,7 @@ LLVM::CallOp getUnifiedBarrierFuncCall(
       runtimeNames.lookup(funcName).data(), module,
       {ptrTy, i32Ty, i32Ty, i32Ty, i32Ty, i32Ty, i32Ty}, voidTy);
 
-  auto commDevPtr =
-      getFlagcxMemOrCommPtr(loc, rewriter, comm, ptrAddressSpace);
+  auto commDevPtr = getFlagcxMemOrCommPtr(loc, rewriter, comm, ptrAddressSpace);
   auto teamKindVal = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, teamKind);
   auto barrierIndexVal =
       rewriter.create<LLVM::ConstantOp>(loc, i32Ty, barrierIndex);
@@ -157,10 +156,13 @@ LLVM::CallOp getUnifiedBarrierFuncCall(
   // FlagCX's collective barrier is executed by a subset of threads (the
   // leader in block/warp groups).  Publish prior payload stores before the
   // barrier and acquire peer writes afterwards for every thread.
-  const bool needsFence = collectiveFence &&
-                          coopKind != static_cast<int32_t>(FlagCXCoopKind::THREAD);
-  const bool fenceBefore = needsFence && (barrierType == "arrive" || barrierType == "sync");
-  const bool fenceAfter = needsFence && (barrierType == "wait" || barrierType == "sync");
+  const bool needsFence =
+      collectiveFence &&
+      coopKind != static_cast<int32_t>(FlagCXCoopKind::THREAD);
+  const bool fenceBefore =
+      needsFence && (barrierType == "arrive" || barrierType == "sync");
+  const bool fenceAfter =
+      needsFence && (barrierType == "wait" || barrierType == "sync");
   if (fenceBefore)
     emitPpuSystemFence(loc, rewriter);
   auto call = rewriter.create<LLVM::CallOp>(
@@ -221,8 +223,7 @@ LLVM::CallOp getSignalFuncCall(mlir::Location loc,
   auto i32Ty = IntegerType::get(ctx, 32);
   auto i64Ty = IntegerType::get(ctx, 64);
   auto voidTy = LLVM::LLVMVoidType::get(ctx);
-  auto commPtr =
-      getFlagcxMemOrCommPtr(loc, rewriter, comm, ptrAddressSpace);
+  auto commPtr = getFlagcxMemOrCommPtr(loc, rewriter, comm, ptrAddressSpace);
 
   auto teamKindValue = rewriter.create<LLVM::ConstantOp>(
       loc, i32Ty, rewriter.getI32IntegerAttr(static_cast<int32_t>(teamKind)));
@@ -280,8 +281,7 @@ LLVM::CallOp getDevNetWaitFuncCallByKind(
   auto I64Ty = IntegerType::get(ctx, 64);
   auto VoidTy = LLVM::LLVMVoidType::get(ctx);
 
-  auto commPtr =
-      getFlagcxMemOrCommPtr(loc, rewriter, comm, ptrAddressSpace);
+  auto commPtr = getFlagcxMemOrCommPtr(loc, rewriter, comm, ptrAddressSpace);
   auto coop_kind_val = rewriter.create<LLVM::ConstantOp>(
       loc, I32Ty, rewriter.getI32IntegerAttr(static_cast<int32_t>(coop_kind)));
   auto contextIdValue = rewriter.create<LLVM::ConstantOp>(

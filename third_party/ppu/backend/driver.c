@@ -114,13 +114,12 @@ static PyObject *getDeviceProperties(PyObject *self, PyObject *args) {
   HGGC_CHECK_AND_RETURN_NULL(hgDeviceGetAttribute(
       &mem_bus_width, HG_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, device));
 
-  return Py_BuildValue("{s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i}",
-                       "max_shared_mem", max_shared_mem, "max_num_regs",
-                       max_num_regs, "multiprocessor_count",
-                       multiprocessor_count, "cooperative_launch",
-                       cooperative_launch, "warpSize", warp_size,
-                       "sm_clock_rate", sm_clock_rate, "mem_clock_rate",
-                       mem_clock_rate, "mem_bus_width", mem_bus_width);
+  return Py_BuildValue(
+      "{s:i, s:i, s:i, s:i, s:i, s:i, s:i, s:i}", "max_shared_mem",
+      max_shared_mem, "max_num_regs", max_num_regs, "multiprocessor_count",
+      multiprocessor_count, "cooperative_launch", cooperative_launch,
+      "warpSize", warp_size, "sm_clock_rate", sm_clock_rate, "mem_clock_rate",
+      mem_clock_rate, "mem_bus_width", mem_bus_width);
 
 cleanup:
   return NULL;
@@ -285,7 +284,7 @@ cleanup:
 }
 
 static PyObject *occupancyMaxActiveBlocksPerMultiprocessor(PyObject *self,
-                                                          PyObject *args) {
+                                                           PyObject *args) {
   unsigned long long func = 0;
   int blockSize = 0;
   unsigned long long shared = 0;

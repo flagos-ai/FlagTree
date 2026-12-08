@@ -40,8 +40,7 @@ struct FlagCxSignalOpConversion
                            PatternBenefit benefit, unsigned ptrAddressSpace,
                            bool collectiveFence)
       : ConvertOpToLLVMPattern(typeConverter, benefit),
-        ptrAddressSpace(ptrAddressSpace),
-        collectiveFence(collectiveFence) {}
+        ptrAddressSpace(ptrAddressSpace), collectiveFence(collectiveFence) {}
 
   unsigned ptrAddressSpace;
   bool collectiveFence;
@@ -72,8 +71,7 @@ struct FlagCxSignalWaitOpConversion
                                PatternBenefit benefit, unsigned ptrAddressSpace,
                                bool collectiveFence)
       : ConvertOpToLLVMPattern(typeConverter, benefit),
-        ptrAddressSpace(ptrAddressSpace),
-        collectiveFence(collectiveFence) {}
+        ptrAddressSpace(ptrAddressSpace), collectiveFence(collectiveFence) {}
 
   unsigned ptrAddressSpace;
   bool collectiveFence;
@@ -90,10 +88,9 @@ struct FlagCxSignalWaitOpConversion
     auto target = adaptor.getTarget();
     auto contextId = adaptor.getContextId();
 
-    tle::getDevNetWaitFuncCallByKind(loc, rewriter, comm, slot_id, wait_kind,
-                                     target, coop_kind, contextId,
-                                     adaptor.getOrder(), ptrAddressSpace,
-                                     collectiveFence);
+    tle::getDevNetWaitFuncCallByKind(
+        loc, rewriter, comm, slot_id, wait_kind, target, coop_kind, contextId,
+        adaptor.getOrder(), ptrAddressSpace, collectiveFence);
 
     rewriter.eraseOp(op);
     return success();
@@ -104,8 +101,7 @@ struct FlagCxSignalWaitOpConversion
 
 void mlir::triton::tle::populateFlagCxSignalOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
-    PatternBenefit benefit, unsigned ptrAddressSpace,
-    bool collectiveFence) {
+    PatternBenefit benefit, unsigned ptrAddressSpace, bool collectiveFence) {
   patterns.add<FlagCxSignalOpConversion>(typeConverter, benefit,
                                          ptrAddressSpace, collectiveFence);
   patterns.add<FlagCxSignalWaitOpConversion>(typeConverter, benefit,

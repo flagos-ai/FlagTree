@@ -22,7 +22,6 @@
 import functools
 import os
 import subprocess
-import triton
 import re
 from pathlib import Path
 from triton.runtime.build import compile_module_from_src
@@ -614,23 +613,43 @@ def make_tensordesc_arg(arg, metadata):
 
 
 def wrap_handle_tensordesc(launcher, signature, tensordesc_meta):
-    has_tensor_desc_arg = any(isinstance(sig, str) and sig.startswith("tensordesc") for sig in signature.values())
-    if not has_tensor_desc_arg:
+    signature_values = list(signature.values())
+    has_tensor_desc_arg = any(isinstance(sig, str) and sig.startswith("tensordesc") for sig in signature_values)
+    # make_launcher flattens tuple signatures into individual launcher
+    # parameters, so the wrapper must flatten the matching Python tuple values
+    # as well.  This path is exercised on PPU because tensor descriptors with
+    # explicit shape/strides are rewritten to pointer + shape/strides tuples,
+    # leaving no "tensordesc" argument in the final signature.
+    has_tuple_arg = any(isinstance(sig, tuple) for sig in signature_values)
+    if not has_tensor_desc_arg and not has_tuple_arg:
         return launcher
 
     tensordesc_indices = set(
-        [i for i, sig in enumerate(signature.values()) if isinstance(sig, str) and sig.startswith("tensordesc")])
+        [i for i, sig in enumerate(signature_values) if isinstance(sig, str) and sig.startswith("tensordesc")])
     assert not tensordesc_meta or len(tensordesc_meta) == len(tensordesc_indices)
     if not tensordesc_meta:
         tensordesc_meta = [None] * len(tensordesc_indices)
+
+    def flatten_value(sig, arg, output):
+        # Follow the same recursive structure as make_launcher's
+        # _flatten_signature so nested tuples/namedtuples expand to the exact
+        # number of scalar launcher parameters.
+        if isinstance(sig, tuple):
+            for sub_sig, sub_arg in zip(sig, arg):
+                flatten_value(sub_sig, sub_arg, output)
+        else:
+            output.append(arg)
 
     def inner(*args):
         final_args = list(args[:_BASE_ARGS_FORMAT_LEN])
         tensordesc_idx = 0
         for i, arg in enumerate(args[_BASE_ARGS_FORMAT_LEN:]):
+            sig = signature_values[i]
             if i in tensordesc_indices:
                 final_args.extend(make_tensordesc_arg(arg, tensordesc_meta[tensordesc_idx]))
                 tensordesc_idx += 1
+            elif isinstance(sig, tuple):
+                flatten_value(sig, arg, final_args)
             else:
                 final_args.append(arg)
         return launcher(*final_args)
@@ -682,14 +701,12 @@ class HggcLauncher(object):
                                f"got num_ctas={self.num_ctas}")
         import torch
         device = torch.cuda.current_device()
-        if (self._cooperative_block_limit is None or
-                device != self._cooperative_limit_device):
+        if (self._cooperative_block_limit is None or device != self._cooperative_limit_device):
             utils = HggcUtils()
             props = utils.get_device_properties(device)
             if not props.get("cooperative_launch", 0):
                 raise RuntimeError("PPU device does not report cooperative launch support")
-            per_sm = utils.hgOccupancyMaxActiveBlocksPerMultiprocessor(
-                function, 32 * self.num_warps, self.shared)
+            per_sm = utils.hgOccupancyMaxActiveBlocksPerMultiprocessor(function, 32 * self.num_warps, self.shared)
             if per_sm <= 0:
                 raise RuntimeError("could not determine PPU cooperative occupancy "
                                    f"(max active blocks per SM={per_sm})")
@@ -697,10 +714,9 @@ class HggcLauncher(object):
             self._cooperative_limit_device = device
         blocks = gridX * gridY * gridZ * self.num_ctas
         if blocks > self._cooperative_block_limit:
-            raise RuntimeError(
-                "cooperative grid barrier grid is too large: "
-                f"{blocks} CTAs > resident capacity {self._cooperative_block_limit} "
-                f"(num_warps={self.num_warps}, shared={self.shared})")
+            raise RuntimeError("cooperative grid barrier grid is too large: "
+                               f"{blocks} CTAs > resident capacity {self._cooperative_block_limit} "
+                               f"(num_warps={self.num_warps}, shared={self.shared})")
 
     def __call__(self, gridX, gridY, gridZ, stream, function, *args):
         self._check_cooperative_capacity(gridX, gridY, gridZ, function)

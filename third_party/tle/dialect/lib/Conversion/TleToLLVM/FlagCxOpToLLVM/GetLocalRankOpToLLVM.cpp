@@ -113,6 +113,5 @@ void tle::populateGetNumPesOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                             RewritePatternSet &patterns,
                                             PatternBenefit benefit,
                                             unsigned ptrAddressSpace) {
-  patterns.add<GetNumPesOpConversion>(typeConverter, benefit,
-                                      ptrAddressSpace);
+  patterns.add<GetNumPesOpConversion>(typeConverter, benefit, ptrAddressSpace);
 }

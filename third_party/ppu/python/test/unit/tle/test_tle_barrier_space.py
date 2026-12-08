@@ -32,9 +32,8 @@ LARGE_N = int(os.environ.get("BARRIER_LARGE_N", str(1 << 20)))
 
 
 @triton.jit
-def _sync_loop(buf, err, ctx: tl.constexpr, mesh: tl.constexpr, sender: tl.constexpr,
-               rounds, n, delay, BLOCK: tl.constexpr, RANK: tl.constexpr,
-               GROUP: tl.constexpr, INDEX: tl.constexpr, CONTEXT: tl.constexpr,
+def _sync_loop(buf, err, ctx: tl.constexpr, mesh: tl.constexpr, sender: tl.constexpr, rounds, n, delay,
+               BLOCK: tl.constexpr, RANK: tl.constexpr, GROUP: tl.constexpr, INDEX: tl.constexpr, CONTEXT: tl.constexpr,
                SPACE: tl.constexpr, VOLATILE: tl.constexpr, CACHE: tl.constexpr):
     offs = tl.arange(0, BLOCK)
     # Optional rank-dependent delay to exercise different arrival times.  The
@@ -48,32 +47,27 @@ def _sync_loop(buf, err, ctx: tl.constexpr, mesh: tl.constexpr, sender: tl.const
             values = start.to(tl.float32) + offs.to(tl.float32) + RANK * 100000.0 + round_f * 1000.0
             tl.store(buf + start + offs, values, mask=mask)
 
-        tle.distributed_barrier(mesh, device_dptr=ctx, space=SPACE, barrier_kind="sync",
-                                group_kind=GROUP, index=INDEX, context_id=CONTEXT,
-                                order="acqrel", memory_scope="system")
+        tle.distributed_barrier(mesh, device_dptr=ctx, space=SPACE, barrier_kind="sync", group_kind=GROUP, index=INDEX,
+                                context_id=CONTEXT, order="acqrel", memory_scope="system")
 
         remote = tle.remote(ctx, space="device", dtype=tl.float32, shard_id=sender, offset=0)
         error = tl.zeros((), tl.int32)
         for start in range(0, n, BLOCK):
             mask = start + offs < n
-            values = tl.load(remote + start + offs, mask=mask, other=0.0, volatile=VOLATILE,
-                             cache_modifier=CACHE)
-            expected = (start.to(tl.float32) + offs.to(tl.float32) + sender * 100000.0 +
-                        round_f * 1000.0)
+            values = tl.load(remote + start + offs, mask=mask, other=0.0, volatile=VOLATILE, cache_modifier=CACHE)
+            expected = (start.to(tl.float32) + offs.to(tl.float32) + sender * 100000.0 + round_f * 1000.0)
             error += tl.sum(tl.where(mask, (values != expected).to(tl.int32), 0))
         if error != 0:
             tl.store(err, 1)
 
-        tle.distributed_barrier(mesh, device_dptr=ctx, space=SPACE, barrier_kind="sync",
-                                group_kind=GROUP, index=INDEX, context_id=CONTEXT,
-                                order="acqrel", memory_scope="system")
+        tle.distributed_barrier(mesh, device_dptr=ctx, space=SPACE, barrier_kind="sync", group_kind=GROUP, index=INDEX,
+                                context_id=CONTEXT, order="acqrel", memory_scope="system")
 
 
 @triton.jit
-def _arrive_wait_loop(buf, err, ctx: tl.constexpr, mesh: tl.constexpr, sender: tl.constexpr,
-                      rounds, n, BLOCK: tl.constexpr, RANK: tl.constexpr,
-                      GROUP: tl.constexpr, INDEX: tl.constexpr, CONTEXT: tl.constexpr,
-                      SPACE: tl.constexpr):
+def _arrive_wait_loop(buf, err, ctx: tl.constexpr, mesh: tl.constexpr, sender: tl.constexpr, rounds, n,
+                      BLOCK: tl.constexpr, RANK: tl.constexpr, GROUP: tl.constexpr, INDEX: tl.constexpr,
+                      CONTEXT: tl.constexpr, SPACE: tl.constexpr):
     offs = tl.arange(0, BLOCK)
     for r in range(rounds):
         round_f = r.to(tl.float32)
@@ -82,30 +76,25 @@ def _arrive_wait_loop(buf, err, ctx: tl.constexpr, mesh: tl.constexpr, sender: t
             values = start.to(tl.float32) + offs.to(tl.float32) + RANK * 100000.0 + round_f * 1000.0
             tl.store(buf + start + offs, values, mask=mask)
 
-        tle.distributed_barrier(mesh, device_dptr=ctx, space=SPACE, barrier_kind="arrive",
-                                group_kind=GROUP, index=INDEX, context_id=CONTEXT,
-                                order="acqrel", memory_scope="system")
-        tle.distributed_barrier(mesh, device_dptr=ctx, space=SPACE, barrier_kind="wait",
-                                group_kind=GROUP, index=INDEX, context_id=CONTEXT,
-                                order="acqrel", memory_scope="system")
+        tle.distributed_barrier(mesh, device_dptr=ctx, space=SPACE, barrier_kind="arrive", group_kind=GROUP,
+                                index=INDEX, context_id=CONTEXT, order="acqrel", memory_scope="system")
+        tle.distributed_barrier(mesh, device_dptr=ctx, space=SPACE, barrier_kind="wait", group_kind=GROUP, index=INDEX,
+                                context_id=CONTEXT, order="acqrel", memory_scope="system")
 
         remote = tle.remote(ctx, space="device", dtype=tl.float32, shard_id=sender, offset=0)
         error = tl.zeros((), tl.int32)
         for start in range(0, n, BLOCK):
             mask = start + offs < n
             values = tl.load(remote + start + offs, mask=mask, other=0.0, volatile=True)
-            expected = (start.to(tl.float32) + offs.to(tl.float32) + sender * 100000.0 +
-                        round_f * 1000.0)
+            expected = (start.to(tl.float32) + offs.to(tl.float32) + sender * 100000.0 + round_f * 1000.0)
             error += tl.sum(tl.where(mask, (values != expected).to(tl.int32), 0))
         if error != 0:
             tl.store(err, 1)
 
-        tle.distributed_barrier(mesh, device_dptr=ctx, space=SPACE, barrier_kind="arrive",
-                                group_kind=GROUP, index=INDEX, context_id=CONTEXT,
-                                order="acqrel", memory_scope="system")
-        tle.distributed_barrier(mesh, device_dptr=ctx, space=SPACE, barrier_kind="wait",
-                                group_kind=GROUP, index=INDEX, context_id=CONTEXT,
-                                order="acqrel", memory_scope="system")
+        tle.distributed_barrier(mesh, device_dptr=ctx, space=SPACE, barrier_kind="arrive", group_kind=GROUP,
+                                index=INDEX, context_id=CONTEXT, order="acqrel", memory_scope="system")
+        tle.distributed_barrier(mesh, device_dptr=ctx, space=SPACE, barrier_kind="wait", group_kind=GROUP, index=INDEX,
+                                context_id=CONTEXT, order="acqrel", memory_scope="system")
 
 
 def test_barrier_space_matrix():
@@ -123,18 +112,16 @@ def test_barrier_space_matrix():
     device_mesh = tle.device_mesh(tle.MeshConfig(device=WORLD_SIZE))
     world_mesh = tle.device_mesh(tle.MeshConfig(node=1, device=WORLD_SIZE))
 
-    def run(name, kernel, mesh, group, index, context, rounds, n, num_warps,
-            volatile=True, delay=0, must_pass=True, cache=""):
+    def run(name, kernel, mesh, group, index, context, rounds, n, num_warps, volatile=True, delay=0, must_pass=True,
+            cache=""):
         dist.barrier()
         err.zero_()
         if kernel is _sync_loop:
-            kernel[(1, )](buf, err, ctx, mesh, sender, rounds, n, delay, BLOCK, rank,
-                          group, index, context, "world" if mesh is world_mesh else "device",
-                          volatile, cache, num_warps=num_warps)
+            kernel[(1, )](buf, err, ctx, mesh, sender, rounds, n, delay, BLOCK, rank, group, index, context,
+                          "world" if mesh is world_mesh else "device", volatile, cache, num_warps=num_warps)
         else:
-            kernel[(1, )](buf, err, ctx, mesh, sender, rounds, n, BLOCK, rank,
-                          group, index, context, "world" if mesh is world_mesh else "device",
-                          num_warps=num_warps)
+            kernel[(1, )](buf, err, ctx, mesh, sender, rounds, n, BLOCK, rank, group, index, context,
+                          "world" if mesh is world_mesh else "device", num_warps=num_warps)
         torch.cuda.synchronize()
         failed = err.item() != 0
         print(f"[rank {rank}] {name} {'FAIL' if failed else 'PASS'}", flush=True)
@@ -147,35 +134,27 @@ def test_barrier_space_matrix():
     run("sync_block_nw1", _sync_loop, device_mesh, "block", 0, 0, ROUNDS, 256, 1)
     run("sync_block_nw2", _sync_loop, device_mesh, "block", 0, 0, ROUNDS, 256, 2)
     run("sync_warp_nw1", _sync_loop, device_mesh, "warp", 0, 0, max(16, ROUNDS // 8), 256, 1)
-    run("arrive_wait_block", _arrive_wait_loop, device_mesh, "block", 1, 0,
-        max(16, ROUNDS // 8), 256, 4)
-    run("index1_context1", _sync_loop, device_mesh, "block", 1, 1,
-        max(16, ROUNDS // 8), 256, 4)
-    run("index7_context3", _sync_loop, device_mesh, "block", 7, 3,
-        max(8, ROUNDS // 32), 256, 4)
-    run("arrival_delay", _sync_loop, device_mesh, "block", 3, 0, 16, 256, 4,
-        delay=rank * 2000 + 1)
+    run("arrive_wait_block", _arrive_wait_loop, device_mesh, "block", 1, 0, max(16, ROUNDS // 8), 256, 4)
+    run("index1_context1", _sync_loop, device_mesh, "block", 1, 1, max(16, ROUNDS // 8), 256, 4)
+    run("index7_context3", _sync_loop, device_mesh, "block", 7, 3, max(8, ROUNDS // 32), 256, 4)
+    run("arrival_delay", _sync_loop, device_mesh, "block", 3, 0, 16, 256, 4, delay=rank * 2000 + 1)
     # Compare normal/`.cg`/volatile peer reads after the barrier.  These are
     # observations, not pass criteria; volatile remains the conservative
     # choice for cross-rank polling (see PPU_TLE_ADAPTATION.md 13.6).
-    run("normal_load_observation", _sync_loop, device_mesh, "block", 4, 0, 8, 256, 4,
-        volatile=False, must_pass=False)
-    run("cg_load_observation", _sync_loop, device_mesh, "block", 4, 0, 8, 256, 4,
-        volatile=False, cache=".cg", must_pass=False)
-    run("normal_long_observation", _sync_loop, device_mesh, "block", 4, 0, LONG_ROUNDS, LONG_N, 4,
-        volatile=False, must_pass=False)
+    run("normal_load_observation", _sync_loop, device_mesh, "block", 4, 0, 8, 256, 4, volatile=False, must_pass=False)
+    run("cg_load_observation", _sync_loop, device_mesh, "block", 4, 0, 8, 256, 4, volatile=False, cache=".cg",
+        must_pass=False)
+    run("normal_long_observation", _sync_loop, device_mesh, "block", 4, 0, LONG_ROUNDS, LONG_N, 4, volatile=False,
+        must_pass=False)
     run("long_4096", _sync_loop, device_mesh, "block", 5, 0, LONG_ROUNDS, LONG_N, 4)
     run("large_payload", _sync_loop, device_mesh, "block", 6, 0, 4, LARGE_N, 4)
 
     # World-space runs use the same communicator.  Re-init is deliberately
     # not exercised here (FlagCX/NCCL bootstrap race); cleanup must be safe to
     # call more than once.
-    run("world_block", _sync_loop, world_mesh, "block", 2, 0,
-        max(8, ROUNDS // 32), 256, 4)
-    run("world_arrive_wait", _arrive_wait_loop, world_mesh, "block", 3, 0,
-        max(8, ROUNDS // 32), 256, 4)
-    run("world_index1_context1", _sync_loop, world_mesh, "block", 1, 1,
-        max(8, ROUNDS // 32), 256, 4)
+    run("world_block", _sync_loop, world_mesh, "block", 2, 0, max(8, ROUNDS // 32), 256, 4)
+    run("world_arrive_wait", _arrive_wait_loop, world_mesh, "block", 3, 0, max(8, ROUNDS // 32), 256, 4)
+    run("world_index1_context1", _sync_loop, world_mesh, "block", 1, 1, max(8, ROUNDS // 32), 256, 4)
 
     tle.cleanup_communicator()
     assert not dist.is_initialized()

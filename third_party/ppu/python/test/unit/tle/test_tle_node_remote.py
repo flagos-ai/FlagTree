@@ -51,8 +51,7 @@ BUFFER_ELEMS = 3 * ROUNDS * N
 
 
 @triton.jit
-def _node_put_kernel(buf, ctx: tl.constexpr, peer: tl.constexpr,
-                     src_offset, dst_offset, BLOCK: tl.constexpr):
+def _node_put_kernel(buf, ctx: tl.constexpr, peer: tl.constexpr, src_offset, dst_offset, BLOCK: tl.constexpr):
     offs = tl.arange(0, BLOCK)
     remote = tle.remote(ctx, space="node", dtype=tl.float32, shard_id=peer)
     values = tl.load(buf + src_offset + offs)
@@ -60,8 +59,7 @@ def _node_put_kernel(buf, ctx: tl.constexpr, peer: tl.constexpr,
 
 
 @triton.jit
-def _node_get_kernel(buf, ctx: tl.constexpr, peer: tl.constexpr,
-                     src_offset, dst_offset, BLOCK: tl.constexpr):
+def _node_get_kernel(buf, ctx: tl.constexpr, peer: tl.constexpr, src_offset, dst_offset, BLOCK: tl.constexpr):
     offs = tl.arange(0, BLOCK)
     remote = tle.remote(ctx, space="node", dtype=tl.float32, shard_id=peer)
     values = tl.load(remote + src_offset + offs)
@@ -79,8 +77,9 @@ def _check(name, got, expected, rank, peer, rnd):
         print(f"[rank {rank}] {name} peer={peer} round={rnd}: PASS", flush=True)
         return True
     first = int(bad[0].item())
-    print(f"[rank {rank}] {name} peer={peer} round={rnd}: FAILED at index {first}: "
-          f"got={got[first].item()} expected={expected[first].item()}", flush=True)
+    print(
+        f"[rank {rank}] {name} peer={peer} round={rnd}: FAILED at index {first}: "
+        f"got={got[first].item()} expected={expected[first].item()}", flush=True)
     return False
 
 
@@ -136,14 +135,15 @@ def main():
     )
     dist.barrier()
 
-    print(f"[rank {rank}] topology: world={world_size} local={LOCAL_WORLD_SIZE} "
-          f"nodes={num_nodes} node_rank={node_rank} peer={peer} sender={sender}", flush=True)
+    print(
+        f"[rank {rank}] topology: world={world_size} local={LOCAL_WORLD_SIZE} "
+        f"nodes={num_nodes} node_rank={node_rank} peer={peer} sender={sender}", flush=True)
 
     ok = True
     for rnd in range(ROUNDS):
         src = PUT_SRC + rnd * N
         dst = PUT_DST + rnd * N
-        _node_put_kernel[(1,)](buf, ctx, peer, src, dst, N, num_warps=4)
+        _node_put_kernel[(1, )](buf, ctx, peer, src, dst, N, num_warps=4)
         # The kernel returned after the in-kernel FIFO flush, so every byte of
         # this round's PUT has retired.  synchronize() only waits for the
         # launch; the barrier only makes the peer's validation happen after
@@ -155,7 +155,7 @@ def main():
 
         src = PUT_SRC + rnd * N
         dst = GET_DST + rnd * N
-        _node_get_kernel[(1,)](buf, ctx, peer, src, dst, N, num_warps=4)
+        _node_get_kernel[(1, )](buf, ctx, peer, src, dst, N, num_warps=4)
         # GET's destination is readable when the kernel returns because the
         # lowering waits for the FIFO completion, not merely for enqueue.
         torch.cuda.synchronize()

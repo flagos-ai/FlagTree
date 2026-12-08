@@ -21,8 +21,7 @@ LOCAL_WORLD_SIZE = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
 if WORLD_SIZE <= 0 or LOCAL_WORLD_SIZE <= 0 or WORLD_SIZE % LOCAL_WORLD_SIZE:
     pytest.skip("torchrun with WORLD_SIZE/LOCAL_WORLD_SIZE is required", allow_module_level=True)
 if WORLD_SIZE != LOCAL_WORLD_SIZE:
-    pytest.skip("ping-pong is validated on a single node; multi-node paths are UNVERIFIED",
-                allow_module_level=True)
+    pytest.skip("ping-pong is validated on a single node; multi-node paths are UNVERIFIED", allow_module_level=True)
 
 import torch  # noqa: E402
 import torch.distributed as dist  # noqa: E402
@@ -38,9 +37,8 @@ STAR_ROUNDS = int(os.environ.get("PINGPONG_STAR_ROUNDS", "128"))
 
 
 @triton.jit
-def _ring_pingpong(buf, err, ctx: tl.constexpr, peer: tl.constexpr, sender: tl.constexpr,
-                   rounds, base, N, BLOCK: tl.constexpr, RANK: tl.constexpr,
-                   SIGNALS: tl.constexpr, GROUP: tl.constexpr):
+def _ring_pingpong(buf, err, ctx: tl.constexpr, peer: tl.constexpr, sender: tl.constexpr, rounds, base, N,
+                   BLOCK: tl.constexpr, RANK: tl.constexpr, SIGNALS: tl.constexpr, GROUP: tl.constexpr):
     offs = tl.arange(0, BLOCK)
     for r in range(rounds):
         round_f = r.to(tl.float32)
@@ -51,42 +49,36 @@ def _ring_pingpong(buf, err, ctx: tl.constexpr, peer: tl.constexpr, sender: tl.c
 
         tle.signal(ctx, peer, slot_id=0, op="inc", space="intra_node", group_kind=GROUP)
         target = base + (r + 1) * SIGNALS
-        tle.signal_wait(ctx, slot_id=0, wait_kind="signal", target=target, group_kind=GROUP,
-                        order="acquire")
+        tle.signal_wait(ctx, slot_id=0, wait_kind="signal", target=target, group_kind=GROUP, order="acquire")
 
         remote = tle.remote(ctx, space="device", dtype=tl.float32, shard_id=sender, offset=0)
         error = tl.zeros((), tl.int32)
         for start in range(0, N, BLOCK):
             mask = start + offs < N
             values = tl.load(remote + start + offs, mask=mask, other=0.0, volatile=True)
-            expected = (start.to(tl.float32) + offs.to(tl.float32) + sender * 100000.0 +
-                        round_f * 1000.0)
+            expected = (start.to(tl.float32) + offs.to(tl.float32) + sender * 100000.0 + round_f * 1000.0)
             error += tl.sum(tl.where(mask, (values != expected).to(tl.int32), 0))
         if error != 0:
             tl.store(err, 1)
 
         tle.signal(ctx, sender, slot_id=1, op="inc", space="intra_node", group_kind=GROUP)
-        tle.signal_wait(ctx, slot_id=1, wait_kind="signal", target=target, group_kind=GROUP,
-                        order="acquire")
+        tle.signal_wait(ctx, slot_id=1, wait_kind="signal", target=target, group_kind=GROUP, order="acquire")
 
 
 @triton.jit
-def _star_consumer(buf, err, ctx: tl.constexpr, rounds, base, N, BLOCK: tl.constexpr,
-                   PRODUCERS: tl.constexpr):
+def _star_consumer(buf, err, ctx: tl.constexpr, rounds, base, N, BLOCK: tl.constexpr, PRODUCERS: tl.constexpr):
     offs = tl.arange(0, BLOCK)
     for r in range(rounds):
         round_f = r.to(tl.float32)
         target = base + (r + 1) * PRODUCERS
-        tle.signal_wait(ctx, slot_id=0, wait_kind="signal", target=target, group_kind="block",
-                        order="acquire")
+        tle.signal_wait(ctx, slot_id=0, wait_kind="signal", target=target, group_kind="block", order="acquire")
         for source in tl.static_range(1, PRODUCERS + 1):
             remote = tle.remote(ctx, space="device", dtype=tl.float32, shard_id=source, offset=0)
             error = tl.zeros((), tl.int32)
             for start in range(0, N, BLOCK):
                 mask = start + offs < N
                 values = tl.load(remote + start + offs, mask=mask, other=0.0, volatile=True)
-                expected = (start.to(tl.float32) + offs.to(tl.float32) + source * 100000.0 +
-                            round_f * 1000.0)
+                expected = (start.to(tl.float32) + offs.to(tl.float32) + source * 100000.0 + round_f * 1000.0)
                 error += tl.sum(tl.where(mask, (values != expected).to(tl.int32), 0))
             if error != 0:
                 tl.store(err, 1)
@@ -94,8 +86,7 @@ def _star_consumer(buf, err, ctx: tl.constexpr, rounds, base, N, BLOCK: tl.const
 
 
 @triton.jit
-def _star_producer(buf, ctx: tl.constexpr, rounds, base, N, BLOCK: tl.constexpr,
-                   RANK: tl.constexpr):
+def _star_producer(buf, ctx: tl.constexpr, rounds, base, N, BLOCK: tl.constexpr, RANK: tl.constexpr):
     offs = tl.arange(0, BLOCK)
     for r in range(rounds):
         round_f = r.to(tl.float32)
@@ -104,8 +95,7 @@ def _star_producer(buf, ctx: tl.constexpr, rounds, base, N, BLOCK: tl.constexpr,
             values = start.to(tl.float32) + offs.to(tl.float32) + RANK * 100000.0 + round_f * 1000.0
             tl.store(buf + start + offs, values, mask=mask)
         tle.signal(ctx, 0, slot_id=0, op="inc", space="intra_node", group_kind="block")
-        tle.signal_wait(ctx, slot_id=1, wait_kind="signal", target=base + (r + 1),
-                        group_kind="block", order="acquire")
+        tle.signal_wait(ctx, slot_id=1, wait_kind="signal", target=base + (r + 1), group_kind="block", order="acquire")
 
 
 def test_signal_pingpong_matrix():
@@ -127,8 +117,8 @@ def test_signal_pingpong_matrix():
         nonlocal base
         dist.barrier()
         err.zero_()
-        _ring_pingpong[(1, )](buf, err, ctx, peer, sender, rounds, base, n, BLOCK, rank,
-                              signals, group, num_warps=num_warps)
+        _ring_pingpong[(1, )](buf, err, ctx, peer, sender, rounds, base, n, BLOCK, rank, signals, group,
+                              num_warps=num_warps)
         torch.cuda.synchronize()
         if err.item() != 0:
             raise AssertionError(f"[rank {rank}] {name} payload mismatch")
@@ -145,8 +135,7 @@ def test_signal_pingpong_matrix():
         dist.barrier()
         err.zero_()
         if rank == 0:
-            _star_consumer[(1, )](buf, err, ctx, STAR_ROUNDS, base, 256, BLOCK, WORLD_SIZE - 1,
-                                  num_warps=4)
+            _star_consumer[(1, )](buf, err, ctx, STAR_ROUNDS, base, 256, BLOCK, WORLD_SIZE - 1, num_warps=4)
         else:
             _star_producer[(1, )](buf, ctx, STAR_ROUNDS, base, 256, BLOCK, rank, num_warps=4)
         torch.cuda.synchronize()

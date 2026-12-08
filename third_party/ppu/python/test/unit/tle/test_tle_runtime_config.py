@@ -34,8 +34,8 @@ def _headers_hash(headers: dict[str, bytes]) -> str:
     return digest.hexdigest()
 
 
-def _make_bundle(root, *, commit="deadbeef", bitcode=b"bitcode", shared=b"shared",
-                 target_triple="ppu", write_metadata=True):
+def _make_bundle(root, *, commit="deadbeef", bitcode=b"bitcode", shared=b"shared", target_triple="ppu",
+                 write_metadata=True):
     root.mkdir(parents=True, exist_ok=True)
     (root / "libflagcx_device.bc").write_bytes(bitcode)
     (root / "libflagcx.so").write_bytes(shared)
@@ -62,9 +62,8 @@ def _make_bundle(root, *, commit="deadbeef", bitcode=b"bitcode", shared=b"shared
 
 @pytest.fixture(autouse=True)
 def clean_flagcx_env(monkeypatch):
-    for key in ("FLAGCX_MODULE_PATH", "FLAGCX_BITCODE_PATH", "FLAGCX_LIB_PATH",
-                "FLAGCX_INCLUDE_PATH", "FLAGCX_PPU_WINDOW_FLAGS", "FLAGCX_VMM_ENABLE",
-                "FLAGCX_PPU_ARCH"):
+    for key in ("FLAGCX_MODULE_PATH", "FLAGCX_BITCODE_PATH", "FLAGCX_LIB_PATH", "FLAGCX_INCLUDE_PATH",
+                "FLAGCX_PPU_WINDOW_FLAGS", "FLAGCX_VMM_ENABLE", "FLAGCX_PPU_ARCH"):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -75,11 +74,10 @@ def _config(monkeypatch, tmp_path, root):
 
 def test_import_does_not_set_vmm(monkeypatch):
     env = {k: v for k, v in os.environ.items() if k != "FLAGCX_VMM_ENABLE"}
-    result = subprocess.run(
-        [sys.executable, "-c",
-         "import os; import triton.backends.ppu.distributed; "
-         "print(os.environ.get('FLAGCX_VMM_ENABLE', '<unset>'))"],
-        env=env, capture_output=True, text=True, timeout=120)
+    result = subprocess.run([
+        sys.executable, "-c", "import os; import triton.backends.ppu.distributed; "
+        "print(os.environ.get('FLAGCX_VMM_ENABLE', '<unset>'))"
+    ], env=env, capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "<unset>"
 
