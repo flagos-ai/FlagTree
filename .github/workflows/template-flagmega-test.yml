@@ -215,3 +215,63 @@ jobs:
 
           echo "FlagMega test exit codes (CPU $cpu_status, shared GPU $gpu_status, exclusive GPU $exclusive_status)"
           (( cpu_status == 0 && gpu_status == 0 && exclusive_status == 0 ))
+
+      - name: Gate FlagMega example decode performance
+        if: ${{ steps.gate.outputs.run == 'true' && github.event_name == 'pull_request' && github.base_ref == 'main' }}
+        timeout-minutes: 45
+        env:
+          BASE_REVISION: ${{ github.event.pull_request.base.sha }}
+          CHECKPOINT: ${{ vars.FLAGMEGA_QWEN3_1_7B_CHECKPOINT }}
+          FLAGTREE_BUILD_COMMAND: ${{ inputs.flagtree-build-command }}
+          GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
+          HF_HUB_DISABLE_XET: '1'
+          HF_HUB_DOWNLOAD_TIMEOUT: '60'
+          USE_FLAGMEGA: 'ON'
+          DIST_DEV: '1'
+          OMP_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
+        shell: bash
+        run: |
+          source ~/env.sh
+          set -euo pipefail
+          source "$FLAGMEGA_VENV/bin/activate"
+          checkpoint_args=()
+          if [[ -n "$CHECKPOINT" ]]; then
+            checkpoint_args=(--checkpoint "$CHECKPOINT")
+          elif ! python3 -c 'import huggingface_hub' 2>/dev/null; then
+            PIP_CONSTRAINT=/dev/null python3 -m pip install huggingface_hub
+          fi
+
+          # Build the PR base with the same toolchain in a separate environment.
+          perf_root=$(mktemp -d "$RUNNER_TEMP/flagmega-perf.XXXXXX")
+          baseline="$perf_root/source"
+          cleanup() {
+            if [[ -f "$baseline/.git" ]]; then
+              git worktree remove --force "$baseline" || return
+            fi
+            python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$perf_root"
+          }
+          trap cleanup EXIT
+          git worktree add --detach "$baseline" "$BASE_REVISION"
+          python3 -m venv --without-pip --system-site-packages "$perf_root/venv"
+          if ! (
+            cd "$baseline" &&
+              source "$perf_root/venv/bin/activate" &&
+              bash -euxo pipefail -c "$FLAGTREE_BUILD_COMMAND" &&
+              PIP_CONSTRAINT=/dev/null python3 -m pip install './third_party/flagmega[safetensors]'
+          ) > "$perf_root/baseline-build.log" 2>&1; then
+            tail -n 100 "$perf_root/baseline-build.log"
+            exit 1
+          fi
+
+          # Run after the parallel suite and use only the first assigned GPU.
+          visible_devices=${!GPU_ENV_VAR:-0}
+          env "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$perf_root" python3 \
+            third_party/flagmega/examples/02-qwen3-1.7b-bf16/performance_gate.py \
+            "${checkpoint_args[@]}" \
+            --baseline-python "$perf_root/venv/bin/python3" \
+            --baseline-revision "$BASE_REVISION" \
+            --candidate-revision "$(git rev-parse HEAD)" \
+            --baseline-flagmega "$(git -C "$baseline/third_party/flagmega" rev-parse HEAD)" \
+            --candidate-flagmega "$(git -C third_party/flagmega rev-parse HEAD)"
