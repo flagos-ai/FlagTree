@@ -929,6 +929,9 @@ download_flagtree_third_party(
     "flir", condition=(common_ir_enabled or flagtree_backend in ("tsingmicro", "ascend")
                        or (flagtree_backend == "evas" and not offline_build)), required=True)
 
+# FlagMega is installed separately by its consumers after building FlagTree.
+download_flagtree_third_party("flagmega", condition=os.environ.get("USE_FLAGMEGA") == "ON", required=True)
+
 # The ascend backend links the BiShengIR dialects built from AscendNPU-IR.
 if flagtree_backend == "ascend":
     configs.activated_module.warn_stale_ascend_npu_ir_checkout(utils.flagtree_submodules["AscendNPU-IR"])
