@@ -170,6 +170,7 @@ python/lib/
 third_party/tsingmicro/backend/bin/
 third_party/tsingmicro/backend/lib/
 third_party/flir
+/third_party/flagmega/
 tsingmicro_launch.log
 python/tsingmicro_launch.log
 
