@@ -1196,7 +1196,8 @@ ctx = tle.create_dist_tensor(
 
 - `inter_barrier_count=0`、`inter_signal_count=0`：PPU/BAREX 上若请求 inter barrier/signal，`flagcxDevCommCreate` 会因 `netSignalReady=0` 失败（见 15.4）。
 - `inter_counter_count=1`：`defaultDevApiCommCreate` 只有在 `interSignalCount>0 || interCounterCount>0 || interBarrierCount>0` 时才分配/注册 PutValue staging buffer；`flagcxDevMemCreate` 在多节点（或 force-net）时要求 `netPutValueReady=1`，否则返回 “Net fallback is required but incomplete (putValue=0)”。counter 本身在 GET/PUT 中不使用，仅用于触发 staging 注册。
-- 普通 `create_dist_tensor(buf)` 的默认 8 保持给 barrier API 使用；node-transfer-only context 必须显式传上述值。
+- 普通 `create_dist_tensor(buf)` 保持上游默认值（barrier 8/8/8、inter signal 16、inter counter 8）给 barrier API 使用；node-transfer-only context 必须显式传上述值。
+- 合并 upstream/main 后，`create_dist_tensor` 对所有已注册 buffer 复用同一个 `dev_comm`；上述计数只在创建该 DevComm 的第一次调用生效。因此同一 communicator 上的多个 buffer 共享同一套 staging/context 资源，不再需要每 buffer 建 DevComm。
 
 窗口仍使用 PPU 已验证的 asymmetric IPC window（`FLAGCX_PPU_WINDOW_FLAGS=0`、`FLAGCX_VMM_ENABLE=0`）。跨节点时 `flagcxSymWindowValidateDataRoutes` 因 `localRanks < nRanks` 走 network MR 路径，`flagcxSymWindowEnsureNetworkMr` 注册网络 MR；`flagcxOneSideBuildFullMesh` 建立 net context 的 full mesh。
 
@@ -1287,6 +1288,35 @@ bash third_party/ppu/python/test/unit/tle/test_tle_node_remote.sh
 3. **无远端 atomic**：BAREX 的 `iputSignal=NULL` 使 fused put+signal、remote signal、inter barrier 全部不可用；本次未实现替代通知协议。若需要设备侧 ping-pong，需要 BAREX/FlagCX 上游补齐 remote atomic 或提供经证实的代理 signal。
 4. **Lite-mode**：`tle.remote(space="node")` 在 PPU Lite-mode 下仍拒绝；沿用 Phase 4.5 的共享 JIT 空指针限制。
 5. **不支持形态**：`coop_kind="thread"/"warp"`、`context_id>3`、cluster/chiplet、稀疏/多维/非连续 mask、remote-to-remote/local-to-local 均保持明确诊断。
-6. **上下文要求**：PPU node-transfer-only 必须用 `create_dist_tensor(..., inter_barrier_count=0, inter_signal_count=0, inter_counter_count=1)`；默认 8 的上下文用于 barrier API。
-7. **单 communicator 单 node DevComm**：`inter_counter_count=1` 会注册 PutValue staging buffer；FlagCX 的 `flagcxOneSideStagingRegister` 每个 `heteroComm` 只允许一个 staging buffer，因此同一进程对同一 communicator 调用第二个 `create_dist_tensor(..., inter_counter_count=1)` 会报 “already registered with a different buffer”。本阶段测试与文档采用**一个注册 buffer + 分区（PUT source/destination、GET destination）**。若需要多个独立 buffer，应后续让多个 `DistributedRtContext` 共享一个 `dev_comm`/staging 注册，而不是每个 buffer 建一个 DevComm。
+6. **上下文要求**：PPU node-transfer-only 必须用 `create_dist_tensor(..., inter_barrier_count=0, inter_signal_count=0, inter_counter_count=1)`；默认 barrier 上下文用于 barrier API。
+7. **DevComm 共享**：合并 upstream/main 后，`create_dist_tensor` 在第一次调用时创建 `dev_comm`，后续 buffer 复用该 DevComm 和 staging 注册；`_dist_resources` 逐 buffer 跟踪 window/dev_mem。因此多个独立 buffer 已可用；node-only 计数只在第一次调用生效。
 8. 下一步：在满足 15.8 最小条件的双主机环境运行 15.7 命令；若通过，再将 GET/PUT 标记为“跨节点实机通过”。若失败，按脚本打印的 direction/rank/round/index 与 FlagCX `FLAGCX_DEBUG=INFO` 日志定位是 BAREX 连接、MR 注册还是 proxy 完成路径问题。
+
+### 15.10 PR #1809 CI 修复与 upstream 合并
+
+PR #1809 的 CI 失败定位与处理：
+
+| CI 检查 | 根因 | 处理 |
+|---|---|---|
+| `pre-commit` | 分支文件未通过 yapf / clang-format | 用 CI 同版本格式化全部改动文件；`pre-commit run --all-files` 全部 Passed |
+| `ppu36x-unit-test` | `HggcLauncher` 未展开 tuple/namedtuple 实参，而 `make_launcher` 已展平签名；tensor descriptor 重写后 shape/strides 以 tuple 传入，触发 `function takes exactly N arguments` / `torch.Size object cannot be interpreted as an integer` | `wrap_handle_tensordesc` 递归 `flatten_value`，与 `_flatten_signature` 结构一致 |
+| `amd36x / gems-test` | 50 个 FlagGems 算子精度失败；`amd36x-unit-test` 通过 | 与 PPU/TLE 无关，AMD 环境/FlagGems 问题 |
+| `flagcicd-nv36x-gems-test` | runner `docker: command not found` | NVIDIA runner 基础设施 |
+| `rpu36x-unit-test` | 24h 超时 | runner 基础设施 |
+| `ppu36x-core-test` | pending | 待 push 后复跑 |
+
+为恢复 PR 可合并状态并触发 CI，合并 `upstream/main`（67 个提交）。冲突文件：
+
+- `cmake/FlagTreeOptions.cmake`：合并 `FLAGCX_SUPPORT_BACKENDS` 为 `nvidia iluvatar hcu mthreads ppu`。
+- `python/triton/experimental/tle/language/communication.py`：采用 upstream 的 `_runtime`/`backend_adapter`、共享 `dev_comm`、`_dist_resources` 模型；保留 PPU 的 `apply_runtime_env()`、asymmetric `window_flags` 和 node-transfer-only 计数参数。
+- `third_party/tle/dialect/lib/Tools/FlagcxUtils.cpp` 及 `.h`：保留 PPU 的 `ptrAddressSpace=0` 与 `collectiveFence` 参数；MUSA 注册改为显式传 `ptrAddressSpace=0`，保持其 generic/i8* ABI。
+
+合并后验证：
+
+| 项目 | 结果 |
+|---|---|
+| 增量构建 | **EXIT=0**（262 targets） |
+| PPU TLE 全量 | **240 passed, 6 skipped, 1 xfailed** |
+| `test_tensor_descriptor.py` + `test_tuple.py` | **1450 passed, 1273 skipped** |
+| 单机双卡 forced-net node GET/PUT | **ALL PASS**（2 轮，N=64） |
+| `pre-commit run --all-files` | **全部 Passed**（ruff/yapf/clang-format/mypy） |

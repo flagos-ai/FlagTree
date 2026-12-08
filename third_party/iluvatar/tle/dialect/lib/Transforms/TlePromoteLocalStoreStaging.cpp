@@ -55,7 +55,7 @@ constexpr StringLiteral kPromotedStagingAttr = "iluvatar_tle.promoted_staging";
 // Trunk reads the depth off the loop, which only carries tt.num_stages when the
 // kernel spells out tl.range(..., num_stages=N). A plain range leaves it unset,
 // so fall back to the kernel-wide compile option.
-static bool hasPipelineStages(scf::ForOp forOp, int64_t defaultNumStages) {
+static bool hasPipelineStages(scf::ForOp forOp, int32_t defaultNumStages) {
   auto stageAttr = forOp->getAttrOfType<IntegerAttr>("tt.num_stages");
   return stageAttr ? stageAttr.getInt() > 1 : defaultNumStages > 1;
 }

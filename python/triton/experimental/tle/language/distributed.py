@@ -32,7 +32,12 @@ import triton.language.core as tl
 try:
     from triton._C.libtriton.tle import attr, utils
 except ImportError:
-    pass
+    try:
+        # mthreads builds keep the standalone tle plugin disabled and expose
+        # FlagCX attr/utils under the backend module instead.
+        from triton._C.libtriton.mthreads.tle import attr, utils
+    except ImportError:
+        pass
 if TYPE_CHECKING:
     from . import TLESemantic
 
@@ -61,15 +66,44 @@ def _as_positive_int(value: Any, label: str) -> int:
 
 
 def _parse_src_arg(builder, src, index=0):
+    src = tl._unwrap_if_constexpr(src)
+    if isinstance(src, tl.tuple):
+        if len(src) != 2:
+            raise ValueError("a runtime device context requires a memory handle and a communicator handle")
+        handle = src[index]
+        if not isinstance(handle, tl.tensor) or handle.shape or handle.dtype not in (tl.int64, tl.uint64):
+            raise TypeError("a runtime device context requires scalar 64-bit integer handles")
+        return handle.handle
     try:
         from triton.runtime import DistributedRtContext
-        src = tl._unwrap_if_constexpr(src)
+        # Runtime (mem, comm) tensor pair — required on MUSA where constexpr
+        # absolute device addresses illegally fault inside kernels.
+        # tl.tuple is handled above; also accept Python tuple/list (and ints).
+        is_pair = isinstance(src, (tuple, list))
+        if is_pair and len(src) >= 2:
+            el = tl._unwrap_if_constexpr(src[index])
+            if isinstance(el, tl.tensor):
+                return el.handle
+            if isinstance(el, int):
+                return builder.get_int64(el)
         if isinstance(src, DistributedRtContext):
+            # MUSA rejects baking absolute device VAs as inttoptr immediates.
+            # With FLAGTREE_LITE_DIST, omit the operand so FlagCX lowering reads
+            # the lite-injected leading i64 args instead. Other backends still bake.
+            from triton._flagtree_backend import FLAGTREE_BACKEND
+            if FLAGTREE_BACKEND in ("mthreads", "musa", "mtgpu"):
+                if DistributedRtContext().is_lite_mode:
+                    return None
+                raise TypeError("On MUSA/mthreads, pass DistributedRtContext as "
+                                "tl.constexpr device_dptr only with FLAGTREE_LITE_DIST=1 "
+                                "so runtime injects device_comm/mem instead of baking VA.")
             return builder.get_int64(src[index])
         elif src:
             return src.handle
         else:
             return None
+    except TypeError:
+        raise
     except Exception:
         return src.handle
 

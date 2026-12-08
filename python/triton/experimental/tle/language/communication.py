@@ -18,17 +18,64 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import importlib
+import os
+from contextlib import contextmanager
+
+from triton._flagtree_backend import FLAGTREE_BACKEND
+
+device_type = "cuda"
+_allocator = None
+_allocator_wrapper = None
+_mem_pool = None
+_flagcx_allocator_failed_to_compile = False
+_init_communicator_ = False
+_runtime = None
+FLAGCX_LIB_PATH = ""
+FLAGCX_INCLUDE_PATH = ""
+
+
+# Optional per-backend adapter (MUSA). NVIDIA/Iluvatar on main only export
+# flagcx_rt_conf; fall back to CUDA/NCCL defaults for those backends.
+class _CudaFlagCXBackendAdapter:
+    device_type = "cuda"
+    distributed_backend_name = "nccl"
+
+    @property
+    def allocator_class(self):
+        from torch.cuda.memory import CUDAPluggableAllocator
+        return CUDAPluggableAllocator
+
+    @property
+    def device_module(self):
+        import torch
+        return torch.cuda
+
+    @property
+    def window_registration_flags(self):
+        # PPU exports window_flags to select its asymmetric IPC window.
+        # Other backends keep the symmetric default.
+        from .flagcx_wrapper import FLAGCX_WIN_COLL_SYMMETRIC
+        return getattr(flagcx_rt_conf, "window_flags", FLAGCX_WIN_COLL_SYMMETRIC)
+
+    @contextmanager
+    def compile_allocator_guard(self):
+        yield
+
+
 try:
-    from triton._flagtree_backend import FLAGTREE_BACKEND
-except ImportError:
-    FLAGTREE_BACKEND = "nvidia"
-try:
-    import importlib
-    flagcx_rt_conf = importlib.import_module(
-        f"triton.backends.{FLAGTREE_BACKEND or 'nvidia'}.distributed").flagcx_rt_conf
+    _backend = importlib.import_module(f"triton.backends.{FLAGTREE_BACKEND or 'nvidia'}.distributed")
+    flagcx_rt_conf = _backend.flagcx_rt_conf
+    _runtime = getattr(flagcx_rt_conf, "communication_runtime", None)
+    if _runtime is not None:
+        device_type = _runtime.name
+    else:
+        backend_adapter = getattr(_backend, "backend_adapter", None) or _CudaFlagCXBackendAdapter()
+        device_type = backend_adapter.device_type
     enabled = flagcx_rt_conf.is_available
 except Exception:
     enabled = False
+    backend_adapter = _CudaFlagCXBackendAdapter()
 
 if enabled:
     from .flagcx_wrapper import (
@@ -37,29 +84,27 @@ if enabled:
         flagcxUniqueId,  # noqa: F401
         FLAGCX_WIN_COLL_SYMMETRIC,
     )
-
-    # Backends may need a different window mode (PPU uses the asymmetric IPC
-    # window because its symmetric/VMM path cannot export signal buffers).
-    FLAGCX_WINDOW_FLAGS = getattr(flagcx_rt_conf, "window_flags", FLAGCX_WIN_COLL_SYMMETRIC)
-    import os
     import tempfile
     import torch
     import torch.distributed as dist
-    from torch.cuda.memory import CUDAPluggableAllocator
-    from torch.utils.cpp_extension import load_inline
-    from pathlib import Path
 
     FLAGCX_LIB_PATH = str(flagcx_rt_conf.shared_lib_path.parent)
     FLAGCX_INCLUDE_PATH = str(flagcx_rt_conf.include_path)
 
-    def _libflagcx_path():
-        return Path(FLAGCX_LIB_PATH) / "libflagcx.so"
+    def _default_torch_dist_backend():
+        """ProcessGroup backend for the bootstrap (unique-id broadcast only)."""
+        if _runtime is not None:
+            return _runtime.dist_backend()
+        return backend_adapter.distributed_backend_name
 
-    _allocator = None
-    _allocator_wrapper = None
-    _mem_pool = None
-    _flagcx_allocator_failed_to_compile = False
-    _init_communicator_ = False
+    def _set_device(local_rank):
+        if _runtime is not None:
+            return _runtime.set_device(local_rank)
+        backend_adapter.device_module.set_device(local_rank)
+        return local_rank
+
+    def _libflagcx_path():
+        return flagcx_rt_conf.shared_lib_path
 
     def _cleanup_flagcx_mem_pool():
         global _mem_pool
@@ -73,7 +118,11 @@ if enabled:
     atexit.register(_cleanup_flagcx_mem_pool)
     atexit.register(_cleanup_flagcx_allocator_wrapper)
     flagcx = FLAGCXLibrary(so_file=_libflagcx_path())
-    global comm, rank, dev_mem, dev_comm, win
+    comm = None
+    rank = None
+    dev_comm = None
+    dev_comm_dptr = None
+    _dist_resources = []
 
     flagcx_allocator_source = """
     #include <flagcx.h>
@@ -99,11 +148,13 @@ if enabled:
 
 
 def compile_flagcx_allocator():
+    # pylint: disable=possibly-used-before-assignment
     global _allocator, _allocator_wrapper, _flagcx_allocator_failed_to_compile
 
     try:
         out_dir = tempfile.gettempdir()
-        lib_name = "flagcx_allocator"
+        # The GCU shim calls a different FlagCX allocation API and links TOPS.
+        lib_name = f"flagcx_allocator_{_runtime.name}" if _runtime is not None else "flagcx_allocator"
         lib_path = os.path.join(out_dir, f"{lib_name}.so")
 
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -113,23 +164,28 @@ def compile_flagcx_allocator():
                 flush=True,
             )
 
-            load_inline(
-                name=lib_name,
-                cpp_sources=flagcx_allocator_source,
-                # Backends that can build the host-only shim without a CUDA
-                # toolchain set allocator_with_cuda=False (PPU does); the
-                # default preserves the previous behavior elsewhere.
-                with_cuda=getattr(flagcx_rt_conf, "allocator_with_cuda", True),
-                extra_ldflags=[
-                    f"-L{FLAGCX_LIB_PATH}",
-                    "-lflagcx",
-                    f"-Wl,-rpath,{FLAGCX_LIB_PATH}",
-                ],
-                verbose=True,
-                is_python_module=False,
-                build_directory=out_dir,
-                extra_include_paths=[FLAGCX_INCLUDE_PATH],
-            )
+            if _runtime is not None:
+                _runtime.compile_allocator(lib_path, FLAGCX_INCLUDE_PATH, FLAGCX_LIB_PATH)
+            else:
+                from torch.utils.cpp_extension import load_inline
+
+                with backend_adapter.compile_allocator_guard():
+                    load_inline(
+                        name=lib_name,
+                        cpp_sources=flagcx_allocator_source,
+                        # This shim only calls the host FlagCX API. No device
+                        # sources or CUDA/HIP runtime headers are needed.
+                        with_cuda=False,
+                        extra_ldflags=[
+                            f"-L{FLAGCX_LIB_PATH}",
+                            "-lflagcx",
+                            f"-Wl,-rpath,{FLAGCX_LIB_PATH}",
+                        ],
+                        verbose=True,
+                        is_python_module=False,
+                        build_directory=out_dir,
+                        extra_include_paths=[FLAGCX_INCLUDE_PATH],
+                    )
         else:
             print(
                 f"[INFO] Using cached FlagCX allocator: {lib_path}",
@@ -142,11 +198,8 @@ def compile_flagcx_allocator():
         if not os.path.isfile(lib_path):
             raise FileNotFoundError(f"FlagCX allocator library not found after compilation: {lib_path}")
 
-        _allocator_wrapper = CUDAPluggableAllocator(
-            lib_path,
-            "flagcx_alloc_plug",
-            "flagcx_free_plug",
-        )
+        pluggable_allocator = _runtime.pluggable_allocator if _runtime is not None else backend_adapter.allocator_class
+        _allocator_wrapper = pluggable_allocator(lib_path, "flagcx_alloc_plug", "flagcx_free_plug")
 
         _allocator = _allocator_wrapper.allocator()
 
@@ -162,64 +215,85 @@ def get_mem_pool():
     init_communicator()
     """Return a cached PyTorch MemPool backed by flagcxMemAlloc."""
     global _mem_pool, _flagcx_allocator_failed_to_compile
-    if _mem_pool is None and not _flagcx_allocator_failed_to_compile:
+    if enabled and _mem_pool is None and not _flagcx_allocator_failed_to_compile:
         compile_flagcx_allocator()
         if _allocator is not None:
-            _mem_pool = torch.cuda.MemPool(_allocator)
+            if _runtime is not None:
+                _mem_pool = _runtime.make_mem_pool(_allocator)
+            else:
+                _mem_pool = backend_adapter.device_module.MemPool(_allocator)
     return _mem_pool
 
 
-def _cleanup_flagcx_mem_pool():
-    global _mem_pool
-    _mem_pool = None
+def allocate_dist_tensor(shape, *, dtype, device):
+    """Allocate a tensor at the base of a CUDA allocation for FlagCX IPC."""
+    if not enabled:
+        raise RuntimeError("FlagCX/TLE is unavailable")
+    shape = (shape, ) if isinstance(shape, int) else tuple(shape)
+    if not shape or any(size <= 0 for size in shape):
+        raise ValueError(f"symmetric tensor shape must be positive, got {shape}")
 
+    import torch
 
-def _cleanup_flagcx_allocator_wrapper():
-    global _allocator_wrapper
-    _allocator_wrapper = None
+    init_communicator()
+    # CUDA IPC maps the allocation base. An exclusive pool keeps the tensor
+    # at offset zero, even when the default allocator has partially used blocks.
+    with torch.cuda.device(device):
+        pool = torch.cuda.MemPool()
+        with torch.cuda.use_mem_pool(pool):
+            tensor = torch.empty(shape, dtype=dtype, device=device)
+    tensor._tle_window_pool = pool
+    return tensor
 
 
 def cleanup_communicator():
-    global comm, rank, dev_mem, dev_comm, win, _init_communicator_
-    if not _init_communicator_:
+    global comm, dev_comm, dev_comm_dptr, _init_communicator_
+    if not enabled or not _init_communicator_:
         return
+
+    device_module = _runtime.device_module() if _runtime is not None else backend_adapter.device_module
+    device_module.synchronize()
     dist.barrier()
-    flagcx.flagcxDevMemFreeDevicePtr(dev_mem)
-    flagcx.flagcxDevCommFreeDevicePtr(dev_comm)
-    flagcx.flagcxDevMemDestroy(comm, dev_mem)
-    flagcx.flagcxDevCommDestroy(comm, dev_comm)
-    flagcx.flagcxCommWindowDeregister(comm, win)
-    # buf_tensor memory is managed by torch, no explicit free needed
+    for win, dev_mem, buf_tensor in _dist_resources:
+        flagcx.flagcxDevMemFreeDevicePtr(dev_mem)
+    if dev_comm is not None:
+        flagcx.flagcxDevCommFreeDevicePtr(dev_comm)
+    for win, dev_mem, buf_tensor in _dist_resources:
+        flagcx.flagcxDevMemDestroy(comm, dev_mem)
+    if dev_comm is not None:
+        flagcx.flagcxDevCommDestroy(comm, dev_comm)
+    for win, dev_mem, buf_tensor in _dist_resources:
+        flagcx.flagcxCommWindowDeregister(comm, win)
     flagcx.flagcxCommDestroy(comm)
+    _dist_resources.clear()
+    comm = None
+    dev_comm = None
+    dev_comm_dptr = None
+    _init_communicator_ = False
 
     dist.destroy_process_group()
-    done_rank = rank
-    comm = None
-    dev_mem = None
-    dev_comm = None
-    win = None
-    _init_communicator_ = False
-    print(f"[Rank {done_rank}] Done")
+    print(f"[Rank {rank}] Done")
 
 
 def init_communicator():
     global comm, rank, _init_communicator_
-    if enabled and _init_communicator_:
+    if not enabled or _init_communicator_:
         return
     # Backends may defer environment setup until the communicator is created
     # (PPU does), keeping compile-only imports free of runtime side effects.
     apply_env = getattr(flagcx_rt_conf, "apply_runtime_env", None)
     if apply_env is not None:
         apply_env()
-    dist.init_process_group(backend="nccl")
+    dist.init_process_group(backend=_default_torch_dist_backend())
     rank = dist.get_rank()
     world_size = dist.get_world_size()
     local_rank = int(os.environ.get("LOCAL_RANK", rank))
-    torch.cuda.set_device(local_rank)
+    device_index = _set_device(local_rank)
 
-    print(f"[Rank {rank}] Starting (world_size={world_size})")
+    print(f"[Rank {rank}] Starting (world_size={world_size}, device={device_index})")
 
-    # Create unique ID on rank 0 and broadcast
+    # Create unique ID on rank 0 and broadcast. GCU keeps this on the host:
+    # the composite cpu:gloo backend carries the 256-byte payload.
     if rank == 0:
         unique_id = flagcx.flagcxGetUniqueId()
         id_bytes = bytes(unique_id.internal)
@@ -227,7 +301,10 @@ def init_communicator():
         id_bytes = b"\x00" * 256
 
     # Broadcast unique_id bytes via torch distributed
-    id_tensor = torch.frombuffer(bytearray(id_bytes), dtype=torch.uint8).cuda()
+    if _runtime is not None:
+        id_tensor = _runtime.prepare_uid_tensor(id_bytes)
+    else:
+        id_tensor = torch.frombuffer(bytearray(id_bytes), dtype=torch.uint8).to(device=f"{device_type}:{device_index}")
     dist.broadcast(id_tensor, src=0)
     id_bytes = id_tensor.cpu().numpy().tobytes()
 
@@ -241,43 +318,47 @@ def init_communicator():
 
 
 def create_dist_tensor(buf_tensor, *, barrier_count=8, intra_barrier_count=8, inter_barrier_count=8,
-                       inter_signal_count=8, inter_counter_count=8):
-    global comm, rank, dev_mem, dev_comm, win
+                       inter_signal_count=None, inter_counter_count=None):
+    global dev_comm, dev_comm_dptr
     buf_ptr = buf_tensor.data_ptr()
     buf_size = buf_tensor.numel() * buf_tensor.element_size()
 
-    # Register buffer with the backend-selected window mode (symmetric by
-    # default; PPU uses the asymmetric IPC window).
-    win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=FLAGCX_WINDOW_FLAGS)
-    print(f"[Rank {rank}] Window registered (flags={FLAGCX_WINDOW_FLAGS})")
+    backend = _runtime if _runtime is not None else backend_adapter
+    win_flags = getattr(backend, "window_registration_flags", FLAGCX_WIN_COLL_SYMMETRIC)
+    win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=win_flags)
+    print(f"[Rank {rank}] Window registered (flags=0x{win_flags:x})")
 
-    # Create DevComm.  The defaults cover the collective/barrier APIs.  A
-    # node-transfer-only context can pass zero inter barrier/signal/counter
-    # counts: the FlagCX proxy puts/gets need the net contexts and FIFO, not
-    # the inter signal plane.  That matters on PPU/BAREX, which has no remote
-    # atomic and therefore cannot register network signal buffers.
-    reqs = flagcxDevCommRequirements()
-    reqs.intraMulticast = False
-    reqs.barrierCount = barrier_count
-    reqs.intraBarrierCount = intra_barrier_count
-    reqs.interBarrierCount = inter_barrier_count
-    reqs.intraLLA2ABlockCount = 0
-    reqs.intraLLA2ASlotCount = 0
-    reqs.interForceEnable = False
-    reqs.interContextCount = 4
-    reqs.interSignalCount = inter_signal_count
-    reqs.interCounterCount = inter_counter_count
+    if dev_comm is None:
+        # All registered buffers share the communicator and its synchronization slots.
+        reqs = flagcxDevCommRequirements()
+        reqs.intraMulticast = False
+        reqs.barrierCount = barrier_count
+        reqs.intraBarrierCount = intra_barrier_count
+        reqs.interBarrierCount = inter_barrier_count
+        reqs.intraLLA2ABlockCount = 0
+        reqs.intraLLA2ASlotCount = 0
+        reqs.interForceEnable = False
+        reqs.interContextCount = 4
+        # PPU node-transfer-only contexts pass inter_signal_count=0 and
+        # inter_counter_count=1: BAREX has no remote atomic, but FlagCX still
+        # needs the PutValue staging registration triggered by one counter.
+        reqs.interSignalCount = 16 if inter_signal_count is None else inter_signal_count
+        reqs.interCounterCount = 8 if inter_counter_count is None else inter_counter_count
 
-    dev_comm = flagcx.flagcxDevCommCreate(comm, reqs)
-    print(f"[Rank {rank}] DevComm created")
+        dev_comm = flagcx.flagcxDevCommCreate(comm, reqs)
+        print(f"[Rank {rank}] DevComm created")
+        dev_comm_dptr = flagcx.flagcxDevCommGetDevicePtr(dev_comm)
+    else:
+        print(f"[Rank {rank}] DevComm reused")
 
     # Create DevMem (with window)
     dev_mem = flagcx.flagcxDevMemCreate(comm, buf_ptr, buf_size, win)
     print(f"[Rank {rank}] DevMem created")
 
-    # Get device pointers for Triton
-    dev_comm_dptr = flagcx.flagcxDevCommGetDevicePtr(dev_comm)
+    # Get the per-buffer device pointer for Triton.
     dev_mem_dptr = flagcx.flagcxDevMemGetDevicePtr(dev_mem)
+    # Keep each allocation alive until its window is deregistered.
+    _dist_resources.append((win, dev_mem, buf_tensor))
     print(f"[Rank {rank}] Device pointers: comm={dev_comm_dptr.value:#x}, "
           f"mem={dev_mem_dptr.value:#x}")
 
@@ -285,5 +366,10 @@ def create_dist_tensor(buf_tensor, *, barrier_count=8, intra_barrier_count=8, in
     dist.barrier()
 
     from triton.runtime import DistributedRtContext
+    # Construct as (mem, comm). DistributedRtContext parameter names are
+    # (_comm_ptr, _mem_ptr), so the values land swapped: .comm_ptr is mem and
+    # .mem_ptr is comm. Lite launch therefore injects [comm_ptr, mem_ptr] ==
+    # [mem, comm]; bake paths that index the context see the same order.
+    # Callers pass this whole context as device_dptr under FLAGTREE_LITE_DIST.
     ctx = DistributedRtContext(dev_mem_dptr.value, dev_comm_dptr.value)
     return ctx

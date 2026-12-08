@@ -27,13 +27,9 @@
 #include "mlir/Pass/Pass.h"
 #include "tle/dialect/include/IR/Dialect.h"
 #include "tle/dialect/include/Transforms/Passes.h"
-#include "triton/Dialect/TritonGPU/IR/Dialect.h"
-#include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 
 namespace mlir::triton::tle {
-
-namespace ttg = mlir::triton::gpu;
-namespace ttng = mlir::triton::nvidia_gpu;
 
 #define GEN_PASS_DEF_TRITONTLEADDDISTRIBUTEDPARAMS
 #include "tle/dialect/include/Transforms/Passes.h.inc"

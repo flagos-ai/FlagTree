@@ -178,7 +178,9 @@ public:
         return;
       auto dstDotOp =
           dyn_cast<triton::gpu::DotOperandEncodingAttr>(dstType.getEncoding());
-      if (!dstDotOp)
+      // The shared-memory dot operand path builds a swizzle for matrix data.
+      // Address tensors use the ordinary convert_layout lowering.
+      if (!dstDotOp || !srcType.getElementType().isIntOrFloat())
         return;
 #ifdef __TLE__
       DenseSet<Value> visited;

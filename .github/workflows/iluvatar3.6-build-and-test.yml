@@ -102,6 +102,7 @@ jobs:
             fi
           fi
 
+          _FLAGTREE_TEST_DEVICE_AUTOTUNE=1 pytest -s python/test/unit/test_function_autotune.py
           # triton operators unit test
           pytest third_party/iluvatar/python/test/unit/operators/test_blocksparse.py
           pytest third_party/iluvatar/python/test/unit/operators/test_cross_entropy.py
@@ -111,6 +112,7 @@ jobs:
           pytest third_party/iluvatar/python/test/unit/operators/test_inductor.py
           pytest third_party/iluvatar/python/test/unit/operators/test_matmul.py
           pytest third_party/iluvatar/python/test/unit/operators/test_sme.py
+          pytest third_party/iluvatar/python/test/unit/operators/test_extf_f32_dot_sme.py
 
           # triton runtime unit test
           pytest third_party/iluvatar/python/test/unit/runtime/test_autotuner.py
@@ -138,6 +140,8 @@ jobs:
           pytest third_party/iluvatar/python/test/unit/test_filecheck.py
           pytest third_party/iluvatar/python/test/unit/test_knobs.py
           UMD_CUDAMODULELOADING=0 pytest third_party/iluvatar/python/test/unit/test_link.py
+          pytest python/test/tle/unit/test_custom_types.py
+          python3 python/tutorials/tle/11-struct-types.py
           pytest third_party/iluvatar/python/test/unit/test_perf_warning.py
 
           # triton regression test
@@ -156,6 +160,6 @@ jobs:
           pytest third_party/iluvatar/python/test/unit/integrations/inductor/test_swfw3436_var_mean_reshape_reduce.py
 
           # triton gluon unit test
-          pytest third_party/iluvatar/python/test/gluon/test_core.py
+          pytest third_party/iluvatar/python/test/gluon/test_gluon_core.py
           pytest third_party/iluvatar/python/test/gluon/test_lowerings.py
           pytest third_party/iluvatar/python/test/gluon/test_frontend.py

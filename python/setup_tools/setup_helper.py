@@ -36,11 +36,12 @@ from importlib.machinery import PathFinder
 from setuptools import find_packages
 from urllib.parse import unquote, urlparse
 from .utils.tools import flagtree_configs as configs
+from .utils import DIST_DEV_MODE
 
 downloader = utils.tools.DownloadManager()
 configs = configs
 flagtree_backend = configs.flagtree_backend
-FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar"}
+FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "hcu", "enflame", "mthreads"}
 
 
 def get_console_colors() -> Tuple[str, str]:
@@ -58,8 +59,8 @@ def get_flagtree_version(git_commit_hash_fn):
             return flagtree_ver
         return flagtree_ver + git_commit_hash_fn().replace("+", ".")
     if flagtree_backend:
-        return "0.7.0+" + flagtree_backend + git_commit_hash_fn().replace("+", ".")
-    return "0.7.0" + git_commit_hash_fn()
+        return "0.8.0+" + flagtree_backend + git_commit_hash_fn().replace("+", ".")
+    return "0.8.0" + git_commit_hash_fn()
 
 
 def get_long_description():
@@ -192,6 +193,8 @@ def get_backend_cmake_args(*args, **kargs):
         cmake_args += ["-DEDITABLE_MODE=ON"]
     if flagtree_backend not in configs.default_backends:
         cmake_args += ["-DFLAGTREE_BACKEND={}".format(flagtree_backend)]
+    # NVIDIA and AMD share a CMake entry point but have different CommonIR defaults.
+    cmake_args.append("-DFLAGTREE_COMMON_IR_ENABLED:BOOL=" + ("ON" if common_ir_enabled else "OFF"))
     return cmake_args
 
 
@@ -248,11 +251,14 @@ def enable_flagtree_third_party(name):
     return os.environ.get(f"USE_{env_name.upper()}", 'ON') == 'ON'
 
 
-def download_flagtree_third_party(name, condition, required=False, hook=None):
+def download_flagtree_third_party(name, condition, required=False, hook=None, download=True):
     if condition:
         if enable_flagtree_third_party(name):
             submodule = utils.flagtree_submodules[name]
-            downloader.download(module=submodule, required=required)
+            # A caller that already has the artifacts (e.g. a flagcx wheel) may
+            # skip fetching the source tree while still running the hook.
+            if download:
+                downloader.download(module=submodule, required=required)
             hook_call = get_hook_instance(hook)
             if hook_call:
                 hook_call(configs=configs, backend=submodule, cache=cache)
@@ -282,7 +288,7 @@ class FlagPrismSetup:
         self.project_root = Path(project_root).resolve()
         backend = configs.flagtree_backend or ""
         # FlagPrism: register all supported integration backends together.
-        supported_backends = {"ascend", "iluvatar", "mthreads", "enflame", "metax"}
+        supported_backends = {"ascend", "iluvatar", "mthreads", "enflame", "metax", "hcu"}
         default = "ON" if backend in supported_backends else "OFF"
         self.enabled = self._check_env_flag("TRITON_BUILD_FLAGPRISM", default)
         self.build_config = None
@@ -291,7 +297,7 @@ class FlagPrismSetup:
         # FlagPrism: allow the default NVIDIA build and supported named backends.
         if self.enabled and backend and backend not in supported_backends:
             raise RuntimeError("TRITON_BUILD_FLAGPRISM is only supported when "
-                               "FLAGTREE_BACKEND=ascend, iluvatar, mthreads, enflame, or metax.")
+                               "FLAGTREE_BACKEND=ascend, iluvatar, mthreads, enflame, metax, or hcu.")
         if not self.enabled:
             return
         if self._check_env_flag("TRITON_BUILD_PROTON"):
@@ -915,9 +921,17 @@ else:
 
 cache = FlagTreeCache()
 
-# FLIR supplies the CommonIR dialect, which the ascend backend requires for its
-# CommonIRToHIVM lowering and FLIR's triton-lane-vectorize pass.
-download_flagtree_third_party("flir", condition=(flagtree_backend in ("tsingmicro", "ascend")), required=True)
+# Match FlagTreeOptions.cmake and CMake's false constants.
+common_ir = os.environ.get("FLAGTREE_COMMON_IR")
+if common_ir is None:
+    common_ir_enabled = flagtree_backend in ("ascend", "enflame", "hcu", "iluvatar", "metax", "mthreads", "tsingmicro")
+else:
+    common_ir = common_ir.upper()
+    common_ir_enabled = common_ir not in ("", "0", "OFF", "NO", "FALSE", "N", "IGNORE",
+                                          "NOTFOUND") and not common_ir.endswith("-NOTFOUND")
+download_flagtree_third_party(
+    "flir", condition=(common_ir_enabled or flagtree_backend in ("tsingmicro", "ascend")
+                       or (flagtree_backend == "evas" and not offline_build)), required=True)
 
 # The ascend backend links the BiShengIR dialects built from AscendNPU-IR.
 if flagtree_backend == "ascend":
@@ -928,14 +942,28 @@ if flagtree_backend == "ascend":
    refer to https://github.com/flagos-ai/FlagCX
 '''
 
-relocate_flagcx = get_hook_instance("relocate_flagcx")
-if relocate_flagcx:
-    relocate_flagcx()
-
 flagcx_wheel = PathFinder.find_spec("flagcx", sys.path)
-download_flagtree_third_party("flagcx", condition=not flagcx_wheel
-                              and (flagtree_backend or "nvidia") in FLAGCX_SUPPORT_BACKENDS, hook="handle_flagcx",
-                              required=True)
+flagcx_backend = flagtree_backend or "nvidia"
+if flagcx_backend in FLAGCX_SUPPORT_BACKENDS:
+    is_enflame_flagcx = flagcx_backend == "enflame"
+    fetch_flagcx_source = not flagcx_wheel
+    # Enflame also runs its registrar to stage prebuilt wheels in dev mode.
+    download_flagtree_third_party(
+        "flagcx",
+        condition=DIST_DEV_MODE and (fetch_flagcx_source or is_enflame_flagcx),
+        hook="handle_flagcx",
+        required=fetch_flagcx_source,
+        download=fetch_flagcx_source,
+    )
+
+    if flagcx_wheel and not is_enflame_flagcx and enable_flagtree_third_party("flagcx"):
+        # Preinstalled packages supply the libraries directly, but clean checkouts
+        # still need the generated Python wrappers and consumer headers installed.
+        utils.default.FlagCXRegistrar({
+            "configs": configs,
+            "backend": utils.flagtree_submodules["flagcx"],
+            "cache": cache,
+        }).run()
 
 # PPU uses a backend-local FlagCX checkout: its Device IR bitcode postdates the
 # shared flagcx pin. FLAGCX_MODULE_PATH still wins for preinstalled bundles.

@@ -64,6 +64,8 @@ static PyObject *block_shape_attr = nullptr;
 static PyObject *layout_attr = nullptr;
 static PyObject *has_native_tensor_spec_attr = nullptr;
 static PyObject *get_tensor_spec_attr = nullptr;
+static PyObject *has_native_int_spec_attr = nullptr;
+static PyObject *get_int_spec_attr = nullptr;
 static PyObject *align_kwarg = nullptr;
 
 static DtypePtr2Str dtype_ptr2str;
@@ -113,6 +115,9 @@ void init_interned_strings() {
   has_native_tensor_spec_attr =
       intern_from_string("supports_native_tensor_specialization");
   get_tensor_spec_attr = intern_from_string("get_tensor_specialization");
+  has_native_int_spec_attr =
+      intern_from_string("supports_native_int_specialization");
+  get_int_spec_attr = intern_from_string("get_int_specialization");
 
   align_kwarg = py::make_tuple("align").release().ptr();
 }
@@ -240,17 +245,10 @@ std::pair<py::object, py::object> handle_long_type(PyObject *backend,
   }
 
   py::handle type_str;
-  py::handle key_obj;
+  unsigned long long val_bits;
   if (overflow == 0) {
     type_str = (val >= INT32_MIN && val <= INT32_MAX) ? i32_str : i64_str;
-    if (specialize_value) {
-#ifdef __ILUVATAR__
-      // corex global ld/st is 32-bit, so 4-byte alignment is sufficient
-      key_obj = (align && ((val & 3) == 0)) ? D_str : empty_str;
-#else
-      key_obj = (align && ((val & 15) == 0)) ? D_str : empty_str;
-#endif
-    }
+    val_bits = static_cast<unsigned long long>(val);
   } else {
     unsigned long long val_64 = PyLong_AsUnsignedLongLong(arg);
     if (PyErr_Occurred()) {
@@ -264,18 +262,38 @@ std::pair<py::object, py::object> handle_long_type(PyObject *backend,
       return {};
     }
     type_str = u64_str;
-    if (specialize_value) {
-#ifdef __ILUVATAR__
-      // corex global ld/st is 32-bit, so 4-byte alignment is sufficient
-      key_obj = (align && ((val_64 & 3) == 0)) ? D_str : empty_str;
-#else
-      key_obj = (align && ((val_64 & 15) == 0)) ? D_str : empty_str;
-#endif
-    }
+    val_bits = val_64;
   }
-  if (!key_obj) {
+  if (!specialize_value) {
     return {from_borrowed_ref(type_str), py::none()};
   }
+
+  bool native_impl_available = true;
+  auto native_spec_obj =
+      from_new_ref(PyObject_GetAttr(backend, has_native_int_spec_attr));
+  if (native_spec_obj) {
+    native_impl_available = PyObject_IsTrue(native_spec_obj.ptr());
+  } else {
+    PyErr_Clear();
+    // on error we fall back to the native implementation gracefully
+  }
+
+  if (!native_impl_available) {
+    PyObject *args[3] = {backend, arg, align ? Py_True : Py_False};
+    PyObject *kwnames = align_kwarg;
+    auto key = from_new_ref(
+        PyObject_VectorcallMethod(get_int_spec_attr, args, 2, kwnames));
+    if (!key)
+      return {};
+    return {from_borrowed_ref(type_str), std::move(key)};
+  }
+
+#ifdef __ILUVATAR__
+  // corex global ld/st is 32-bit, so 4-byte alignment is sufficient
+  auto key_obj = (align && ((val_bits & 3) == 0)) ? D_str : empty_str;
+#else
+  auto key_obj = (align && ((val_bits & 15) == 0)) ? D_str : empty_str;
+#endif
   return {from_borrowed_ref(type_str), from_borrowed_ref(key_obj)};
 }
 
