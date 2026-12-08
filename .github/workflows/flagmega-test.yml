@@ -65,7 +65,7 @@ jobs:
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     uses: ./.github/workflows/template-flagmega-test.yml
     with:
-      runner: amd3.6
+      runner: amd3.6-dist
       backend: amd
       gpu-env-var: HIP_VISIBLE_DEVICES
       # Cooperative-launch kernels need co-residency on one RDNA device.
