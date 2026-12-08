@@ -1192,8 +1192,8 @@ public:
     // `createEncoding` saturates it at one slot and the lowering covers only
     // half its lanes (see `bf16PointerRowSlots`).
     if (int64_t ptrRow = bf16PointerRowSlots(unrollOpTree))
-      run.ctx.vecRow = run.ctx.vecRow > 0 ? std::min(run.ctx.vecRow, ptrRow)
-                                          : ptrRow;
+      run.ctx.vecRow =
+          run.ctx.vecRow > 0 ? std::min(run.ctx.vecRow, ptrRow) : ptrRow;
     run.ctx.vrfBudget = this->vrfBudget;
     run.ctx.loopResults = loopResults;
     run.ctx.boundaryCrossings = countBoundaryCrossings(unrollOpTree);
