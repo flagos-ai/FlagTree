@@ -427,6 +427,7 @@ _SHARDING_ARCHS = ("gcu400", "gcu410")
 # spell its cluster axes however it likes (cluster_m, block_cluster, ...).
 _CLUSTER_AXIS_TOKENS = ("cluster_x", "cluster_y", "cluster_z")
 
+
 def _require_sharding_backend(_semantic=None):
     """Reject cluster placement on backends/archs that ignore the placement attrs."""
     from triton import _flagtree_backend
