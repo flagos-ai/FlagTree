@@ -105,7 +105,7 @@ tle.gpu.* -> tile.* / !tile.buf -> CommonIRToTTGIR -> 原生 TTGIR
 `CommonIRToTTGIR` pass 必须在进入后续 TTGIR 管线前，消除全部 `tile.*`、
 `!tile.buf` 以及临时的 buffer-to-memdesc 桥接。
 
-默认情况下，`enflame` / `hcu` / `iluvatar` / `metax` / `mthreads` 构建会自动下载
+默认情况下，`enflame` / `hcu` / `iluvatar` / `metax` / `mthreads` / `ppu` 构建会自动下载
 [FLIR](https://github.com/flagos-ai/flir) 到 `third_party/flir`，并编译 CommonIR 支持。
 `ascend` 和 `tsingmicro` 构建也依赖 FLIR。NVIDIA 与 AMD 构建默认不编译 CommonIR；如需在 NVIDIA 上启用，
 请在安装时设置 `FLAGTREE_COMMON_IR=1`：

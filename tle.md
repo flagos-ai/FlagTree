@@ -107,7 +107,7 @@ final NVIDIA backend contract. The `CommonIRToTTGIR` pass must eliminate all
 `tile.*`, `!tile.buf`, and temporary buffer-to-memdesc bridges before the
 remaining TTGIR pipeline runs.
 
-By default the `enflame` / `hcu` / `iluvatar` / `metax` / `mthreads` builds
+By default the `enflame` / `hcu` / `iluvatar` / `metax` / `mthreads` / `ppu` builds
 automatically download [FLIR](https://github.com/flagos-ai/flir) into
 `third_party/flir` and compile CommonIR support. The `ascend` and `tsingmicro` builds also
 use FLIR.
