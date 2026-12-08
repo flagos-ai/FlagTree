@@ -88,9 +88,9 @@ if FLAGTREE_BACKEND == "ascend":
         return _ascend_communication().cleanup_communicator(peer_mem)
 else:
 
-    def create_dist_tensor(buf_tensor):
+    def create_dist_tensor(buf_tensor, **kwargs):
         """Create a distributed tensor context and bind it to ``buf_tensor``."""
-        ctx = communication.create_dist_tensor(buf_tensor)
+        ctx = communication.create_dist_tensor(buf_tensor, **kwargs)
         ctx.register_buffer(buf_tensor)
         return ctx
 

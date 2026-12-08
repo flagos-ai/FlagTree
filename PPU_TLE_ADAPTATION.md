@@ -1090,5 +1090,203 @@ Grid 测试覆盖：
 - **Grid barrier：Go**。cooperative metadata、occupancy、scratch 清零、allocator 错误路径和运行测试均已落实。
 - **grid_axis：Go**。多 group 的 4/8/16 CTA 测试通过；仍需注意 launch grid 与 mesh 的一致性。
 - **cluster/submesh：No-Go**。保持拒绝，等待 PPU cluster 能力验证。
-- **Phase 6：No-Go**。多节点/BAREX 条件不变。
+- **Phase 6：No-Go（本阶段结论）**。多节点/BAREX 条件不变；第 15 节已实现并验证 node GET/PUT 的编译与单机 forced-net 链路，但真实双节点仍未执行。
 - 若后续需要 CUDA Graph 或 auto-allocator，应在不改变 barrier 协议的前提下单独验证。
+
+## 15. Phase 6：PPU TLE Node Remote GET/PUT
+
+### 15.1 目标、范围与结论
+
+Phase 6 为 `tle.remote(..., space="node")` 补齐**普通跨节点 GET/PUT**：
+
+- `tl.load(local) -> tl.store(remote)` 融合为 `tle.node_put`；
+- `tl.load(remote) -> tl.store(local)` 融合为 `tle.node_get`；
+- 复用 TLE 既有融合 pass、`NodeTransferOpToLLVM` 和 FlagCX Device IR，不新增第二套传输算法；
+- 支持标量/连续 range、共享前缀 mask、非负偏移、`context_id` 0–3、`coop_kind="block"`；
+- 显式拒绝 `thread`/`warp` coop、越界 `context_id`、Lite-mode、cluster/chiplet、跨节点 signal/barrier。
+
+结论：**GET/PUT 实现完成，编译级与单机 forced-net 链路通过；真实双节点实机未执行，因此不标记“跨节点实机通过”。**
+远端通知（PUT+signal / remote signal）**No-Go**：BAREX 没有远端 atomic，`iputSignal` 为 NULL。
+
+### 15.2 调用链
+
+```
+tle.remote(ctx, space="node", dtype=..., shard_id=peer_world_rank,
+           coopkind="block", context_id=c)
+  -> tle.remote_pointers(space="node")
+  -> TleFuseNodeRemoteTransfers
+       put: tl.load(local)+tl.store(remote) -> tle.node_put
+       get: tl.load(remote)+tl.store(local) -> tle.node_get
+       module attr tle.node_buffer_bindings = "s:<arg>:<mem_handle>" / "d:<arg>:<mem_handle>"
+  -> NodeTransferOpToLLVM (AS0 指针)
+       flagcxDevNetGetFromCommS(comm, context_id)
+       flagcxDevNetPutS / flagcxDevNetGetS (teamKind=WORLD, peer=world rank, coop=BLOCK)
+       flagcxDevNetFlushS (AcqRel)   # PPU 专用 completion drain
+  -> FlagCX DefaultBackend<PpuPlatform> Proxy FIFO
+       PrimPut  -> proxy.cc -> net->iput
+       PrimGet  -> proxy.cc -> net->iget
+  -> BAREX barexIput / barexIget -> WriteSingle / ReadSingle
+```
+
+关键 ABI：
+
+- PPU 的 FlagCX Device IR 使用泛型 AS0 指针；LLIR 中 `inttoptr (i64 ...)` 构造参数，node 路径无 `addrspacecast`。
+- `flagcxDevNetPutS/GetS` 的 `peer` 是 **world rank**；`flagcxMakeTeamFromKind(WORLD)` 的 `teamRankToWorld` 在 WORLD team 下保持 peer 不变。
+- `tle_node_buffer_bindings` 由融合 pass 生成，PPU `make_ttgir` 写入 metadata；runtime 在 launch 前校验本地 buffer 与 `DistributedRtContext` 注册的 buffer 是同一块内存。
+
+### 15.3 完成与可见性语义
+
+FlagCX DefaultBackend 的 put/get 是**异步 proxy 传输**，不是 kernel 内同步完成：
+
+| 阶段 | PUT | GET |
+|---|---|---|
+| 设备发起 | `proxyPut` 在 CTA 内 `coop.sync()`，threadRank 0 向 FIFO 入队 `PrimPut` | `proxyGet` 同理入队 `PrimGet` |
+| 请求入队 | `fifoEnqueue` 写 FIFO slot 后返回；数据尚未传输 | 同左 |
+| 传输完成 | proxy 调用 BAREX `iput`；请求在 NIC 完成后 retire，FIFO `completed` 前进 | proxy 调用 BAREX `iget`；本地目标内存写入完成，请求 retire |
+| 源/目标可复用 | `flagcxDevNetFlushS` 返回后，本地源 buffer 可复用 | `flagcxDevNetFlushS` 返回后，本地目标 buffer 可读 |
+| 对端可见 | 仅保证本端 NIC 写完成；对端消费需要额外同步（host barrier 或未来的 remote signal） | 对端源 buffer 在 GET 完成前不得被对端修改；本端 flush 返回即可读 |
+
+实现上在 PPU lowering 中为每个 `node_put`/`node_get` 追加 `flagcxDevNetFlushS(net, coop_kind, ACQ_REL)`：
+
+- `proxyFlush` -> `fifoFlush` 先快照 `produced`，再自旋等待 `completed >= snapshot`；完成由 proxy 在 native request retire 后推进。
+- 该 flush 让 kernel 返回即代表本端 transfer 完成，而不是只完成入队。
+- 因此 GET 的完成点由 kernel 内 flush 建立；kernel 返回后 host 读取只需正常的 stream/device 同步，不需要再插入额外的全设备 fence。PUT 的**源 buffer 复用**也由该 flush 保证。
+- PUT 的**目标端消费**仍需 rank 间同步（测试中使用 host `dist.barrier()`）；BAREX 没有 remote atomic，不能提供设备侧“PUT 完成通知”。
+
+### 15.4 BAREX / FlagCX 能力核对
+
+源码位置（当前 pin `4879b88dafb631cef9361cc7eae5b0449d5b63ac`）：
+
+- `flagcx/adaptor/net/barex_adaptor.cc:1957-1980`：注释明确 “BAREX has no remote atomic primitive”，`flagcxNetBarex.iputSignal = NULL`；`1976-1979` 的 `barexIput`/`barexIget` 非空。
+- `flagcx/adaptor/include/device_api/default_comm_traits.h`：
+  - `proxyPut`/`proxyGet` 只调用 `enqueueFifoPut`/`enqueueFifoGet`，返回时未等待完成；
+  - `proxyFlush`/`ProxyProvider::fifoFlush` 才等待 `completed` 覆盖 `produced` 快照。
+- `flagcx/core/proxy.cc:2750-2767`：`FLAGCX_RMA_PUT`/`GET` 分别调用 `net->iput`/`net->iget`；`FLAGCX_RMA_PUT_SIGNAL` 在 `net->iputSignal == NULL` 时返回 `flagcxNotSupported`（`2785-2799`、`3219-3239`）。
+- `flagcx/flagcx.cc:2079-2085`：`flagcxOneSideSignalRegisterInternal` 在 `iputSignal == NULL` 时跳过网络 signal MR 注册；若 IPC slot 存在则返回成功，但 `signalHandle` 为空。
+- `flagcx/adaptor/device_api/default_dev_api_backend.cc:885-890`：多节点（`nInterPeers > 0`）且 `netSignalReady == 0` 时，`flagcxDevCommCreate` 返回 `flagcxNotSupported`。
+- `flagcx/adaptor/flagcx_device.cc:185-198`：`contextCount` 来自 `interContextCount`，`fifoBuffers[i]` 来自 proxy kernel state；node-only context 仍需要这些 FIFO。
+
+受影响的操作：
+
+| 操作 | 路径 | 状态 |
+|---|---|---|
+| `flagcxDevNetPutS` / `flagcxDevNetGetS` | `iput` / `iget` | **可用**（BAREX 非空） |
+| `flagcxDevNetFlushS` | FIFO `completed` 自旋 | **可用** |
+| `flagcxDevNetPutS_RSigInc` / `_RSigAdd` | `proxyPut` -> `PrimPutSignal` -> `iputSignal` | **不可用** |
+| `flagcxDevNetSignalSigIncS` / `_SigAddS` | `proxySignal` 跨节点 -> FIFO `PrimSignal` -> `iputSignal` | **不可用** |
+| `flagcxDevNetPutValueS_RSigInc` / `_RSigAdd` | `proxyPutValue` -> `PrimPutValue` + `PrimSignal` -> `iputSignal` | **不可用** |
+| `tle.distributed_barrier(space="inter"/多节点 world)` | inter signal relay -> `iputSignal` | **不可用，保持拒绝** |
+
+### 15.5 Runtime 资源绑定
+
+`create_dist_tensor()` 增加仅关键字参数，默认值保持既有行为：
+
+```python
+ctx = tle.create_dist_tensor(
+    buf,
+    barrier_count=0,
+    intra_barrier_count=0,
+    inter_barrier_count=0,
+    inter_signal_count=0,
+    inter_counter_count=1,
+)
+```
+
+原因：node GET/PUT 只需要 `interContextCount=4` 的 net context、proxy FIFO 和 network MR。
+
+- `inter_barrier_count=0`、`inter_signal_count=0`：PPU/BAREX 上若请求 inter barrier/signal，`flagcxDevCommCreate` 会因 `netSignalReady=0` 失败（见 15.4）。
+- `inter_counter_count=1`：`defaultDevApiCommCreate` 只有在 `interSignalCount>0 || interCounterCount>0 || interBarrierCount>0` 时才分配/注册 PutValue staging buffer；`flagcxDevMemCreate` 在多节点（或 force-net）时要求 `netPutValueReady=1`，否则返回 “Net fallback is required but incomplete (putValue=0)”。counter 本身在 GET/PUT 中不使用，仅用于触发 staging 注册。
+- 普通 `create_dist_tensor(buf)` 的默认 8 保持给 barrier API 使用；node-transfer-only context 必须显式传上述值。
+
+窗口仍使用 PPU 已验证的 asymmetric IPC window（`FLAGCX_PPU_WINDOW_FLAGS=0`、`FLAGCX_VMM_ENABLE=0`）。跨节点时 `flagcxSymWindowValidateDataRoutes` 因 `localRanks < nRanks` 走 network MR 路径，`flagcxSymWindowEnsureNetworkMr` 注册网络 MR；`flagcxOneSideBuildFullMesh` 建立 net context 的 full mesh。
+
+### 15.6 代码修改
+
+| 文件 | 修改 |
+|---|---|
+| `third_party/tle/dialect/include/Conversion/TleToLLVM/NodeTransferOpToLLVM.h` | `populateNodeTransferOpToLLVMPatterns` 增加 `waitForCompletion=false` 参数 |
+| `third_party/tle/dialect/lib/Conversion/TleToLLVM/NodeTransferOpToLLVM.cpp` | 新增 `flagcxDevNetFlushS` 声明；PUT/GET 后按需发射 completion flush（AcqRel） |
+| `third_party/ppu/lib/TritonPPUGPUToLLVM/TritonGPUToLLVM.cpp` | PPU 注册 NodeTransfer patterns 时传 `waitForCompletion=true` |
+| `third_party/ppu/backend/compiler.py` | 允许 `tle.remote(space="node")`；门控 FlagCX 可用、`context_id` 0–3、`coop_kind="block"`、非 Lite-mode；`PPU_TLE_GATE_VERSION=3` |
+| `python/triton/experimental/tle/language/communication.py` | `create_dist_tensor` 增加 barrier/signal/counter 计数的仅关键字参数 |
+| `python/triton/experimental/tle/language/__init__.py` | `create_dist_tensor` 透传关键字参数 |
+| `third_party/ppu/python/test/unit/tle/test_tle_node_remote_compile.py` | 新增 GET/PUT 编译、flush、AS0、binding、门控拒绝测试 |
+| `third_party/ppu/python/test/unit/tle/test_tle_remote_compile.py` | 将 node space “必须拒绝”用例改为“可编译且命中 node_get+flush” |
+| `third_party/ppu/python/test/unit/tle/test_tle_node_remote.py/.sh` | 新增双节点/forced-net 数据正确性测试与启动脚本 |
+
+### 15.7 测试结果
+
+编译级：
+
+| 项目 | 命令 | 结果 |
+|---|---|---|
+| Node GET/PUT 编译 | `pytest -q test_tle_node_remote_compile.py test_tle_remote_compile.py` | **8 passed** |
+| 融合 IR | TTGIR | `tle.node_put` / `tle.node_get`，无残留 `tle.remote_pointers` |
+| 设备调用 | LLIR | `flagcxDevNetGetFromCommS`、`flagcxDevNetPutS`/`GetS`、`flagcxDevNetFlushS` 均出现 |
+| AS/ABI | LLIR | `inttoptr (i64 ...)` 存在，node 路径无 `addrspacecast`；产物 `hgbin` |
+| 窗口绑定 | metadata | PUT `s:0:<dev_mem handle>`，GET `d:0:<dev_mem handle>` |
+| 门控 | pytest | `context_id=4`、`coop_kind=thread` 均以 `NotImplementedError` 拒绝 |
+
+单机双卡 forced-net 链路（**不是跨节点实机结果**）：
+
+```bash
+PYTHONPATH=$PWD/python FLAGTREE_BACKEND=ppu \
+NPROC_PER_NODE=2 LOCAL_WORLD_SIZE=2 NNODES=1 \
+TLE_NODE_ALLOW_SINGLE_NODE=1 TLE_NODE_FORCE_NET=1 \
+NODE_REMOTE_N=64 NODE_REMOTE_ROUNDS=4 RUN_TIMEOUT=300 \
+bash third_party/ppu/python/test/unit/tle/test_tle_node_remote.sh
+```
+
+- 2 Rank 在同一主机，`FLAGCX_DEVICE_ONE_SIDED_FORCE_NET=1` 强制 window 走 BAREX network MR / proxy put-get，而不是 IPC。
+- 双向 ring、非零偏移；每轮 payload 为 `rank*100000 + round*1000 + index`。
+- 结果：**N=64/4 轮与 N=256/8 轮均 PUT、GET 全 PASS，两 Rank ALL PASS**。
+- context 使用 `inter_barrier_count=0, inter_signal_count=0, inter_counter_count=1`，与真实多节点 node-only context 相同（见 15.5）。该结果证明 proxy/BAREX 数据链路，但仍是单主机。
+- 该结果证明融合 lowering、AS0 调用、`flagcxDevNetFlushS`、BAREX `iput/iget` 和窗口绑定链路可用；**不证明两台物理主机 / 跨节点 BAREX 网络**。
+
+真实双节点启动命令（当前环境无第二台主机，未执行）：
+
+```bash
+# node 0
+PYTHONPATH=$PWD/python FLAGTREE_BACKEND=ppu \
+NNODES=2 NODE_RANK=0 MASTER_ADDR=<node0-ip> NPROC_PER_NODE=1 \
+NODE_REMOTE_N=256 NODE_REMOTE_ROUNDS=16 RUN_TIMEOUT=900 \
+bash third_party/ppu/python/test/unit/tle/test_tle_node_remote.sh
+
+# node 1
+PYTHONPATH=$PWD/python FLAGTREE_BACKEND=ppu \
+NNODES=2 NODE_RANK=1 MASTER_ADDR=<node0-ip> NPROC_PER_NODE=1 \
+NODE_REMOTE_N=256 NODE_REMOTE_ROUNDS=16 RUN_TIMEOUT=900 \
+bash third_party/ppu/python/test/unit/tle/test_tle_node_remote.sh
+```
+
+预期输出：每个 Rank 打印 `topology: ... nodes=2 ...`，每轮 `PUT ... PASS`、`GET ... PASS`，最后 `node remote GET/PUT: ALL PASS`，退出码 0。判定标准：所有 Rank 所有轮次 PASS 且 `all_reduce(MIN)` 为 1；任一 Rank 失败则退出码非 0，并打印方向/rank/round/首个错误下标。
+
+回归：
+
+| 项目 | 命令 | 结果 |
+|---|---|---|
+| PPU TLE 全量单测 | `pytest -q third_party/ppu/python/test/unit/tle/` | **206 passed, 6 skipped, 1 xfailed**（新增 4 个编译测试；node runtime 测试在无 WORLD_SIZE 时跳过） |
+| 2 卡 intra-node remote | `NPROC_PER_NODE=2 test_tle_remote_intra_node.sh` | **PASS**（N=4096，large N=1M；read/write contig/offset/strided/masked/int32/fp16） |
+
+构建：增量 `ninja -C build/cmake.linux-x86_64-cpython-3.12 -j64` **EXIT=0**（540 个目标）；`libtriton.so` 重新链接。
+
+### 15.8 支持矩阵
+
+| 能力 | 实现状态 | 验证层级 | 证据 | 剩余阻塞 |
+|---|---|---|---|---|
+| 跨节点 GET | **已实现** | 编译 + 单机 forced-net 实机；**真实双节点未验证** | `tle.node_get`、`flagcxDevNetGetS`、`flagcxDevNetFlushS`；2 卡 forced-net 4 轮 PASS | 需要两台物理 PPU 主机 + BAREX/ACCL 网络互通 |
+| 跨节点 PUT | **已实现** | 编译 + 单机 forced-net 实机；**真实双节点未验证** | `tle.node_put`、`flagcxDevNetPutS`、`flagcxDevNetFlushS`；2 卡 forced-net 4 轮 PASS | 同上；目标端消费需 host barrier/未来 signal |
+| 远端通知（PUT+signal / remote signal） | **未实现（No-Go）** | 源码确认 | BAREX `iputSignal=NULL`；proxy `FLAGCX_RMA_PUT_SIGNAL` 返回 notSupported | 需 BAREX 提供 remote atomic，或 FlagCX 提供不依赖 iputSignal 的代理通知 |
+| 跨节点 inter/multi-node world barrier | **未开放** | 保持编译拒绝 | `netSignalReady` 依赖 iputSignal | 同上 |
+| 真实双节点数据正确性 | **未执行** | 环境阻塞 | 当前仅单主机；未发现第二台 PPU 主机 | 提供第二台主机、MASTER_ADDR、BAREX 网络与一致 FlagCX bundle |
+
+### 15.9 限制与下一步
+
+1. **真实双节点未验证**：本轮所有运行级结果均为单主机（2 卡 forced-net）。不得将 15.7 的单机结果表述为“跨节点实机通过”。
+2. **PUT 对端可见性**：本端 flush 只保证 NIC 写完成；对端消费必须通过 host/rank 同步（或未来 remote signal）。测试中的 `dist.barrier()` 是 rank 协调，不是 transfer completion 机制。
+3. **无远端 atomic**：BAREX 的 `iputSignal=NULL` 使 fused put+signal、remote signal、inter barrier 全部不可用；本次未实现替代通知协议。若需要设备侧 ping-pong，需要 BAREX/FlagCX 上游补齐 remote atomic 或提供经证实的代理 signal。
+4. **Lite-mode**：`tle.remote(space="node")` 在 PPU Lite-mode 下仍拒绝；沿用 Phase 4.5 的共享 JIT 空指针限制。
+5. **不支持形态**：`coop_kind="thread"/"warp"`、`context_id>3`、cluster/chiplet、稀疏/多维/非连续 mask、remote-to-remote/local-to-local 均保持明确诊断。
+6. **上下文要求**：PPU node-transfer-only 必须用 `create_dist_tensor(..., inter_barrier_count=0, inter_signal_count=0, inter_counter_count=1)`；默认 8 的上下文用于 barrier API。
+7. **单 communicator 单 node DevComm**：`inter_counter_count=1` 会注册 PutValue staging buffer；FlagCX 的 `flagcxOneSideStagingRegister` 每个 `heteroComm` 只允许一个 staging buffer，因此同一进程对同一 communicator 调用第二个 `create_dist_tensor(..., inter_counter_count=1)` 会报 “already registered with a different buffer”。本阶段测试与文档采用**一个注册 buffer + 分区（PUT source/destination、GET destination）**。若需要多个独立 buffer，应后续让多个 `DistributedRtContext` 共享一个 `dev_comm`/staging 注册，而不是每个 buffer 建一个 DevComm。
+8. 下一步：在满足 15.8 最小条件的双主机环境运行 15.7 命令；若通过，再将 GET/PUT 标记为“跨节点实机通过”。若失败，按脚本打印的 direction/rank/round/index 与 FlagCX `FLAGCX_DEBUG=INFO` 日志定位是 BAREX 连接、MR 注册还是 proxy 完成路径问题。

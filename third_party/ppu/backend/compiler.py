@@ -52,10 +52,13 @@ PPU_UNSUPPORTED_TLE_OPS = {
     "ttg.tma_copy": "tle.gpu.copy.tensor_descriptor",
 }
 
-# Remote pointers are lowered for intra-node device space in Phase 3.  Node
-# space stays gated until the inter-node transfer path is validated; cluster
-# and chiplet spaces have no PPU semantics.
-PPU_SUPPORTED_REMOTE_SPACES = {"device"}
+# Remote pointers are lowered for intra-node device space (Phase 3) and, for
+# plain GET/PUT only, inter-node node space (Phase 6).  Node transfers use the
+# FlagCX proxy/FIFO transport plus an explicit completion flush; the BAREX
+# adaptor has no remote atomic, so node-space signal/notification stays gated.
+# Cluster and chiplet spaces have no PPU semantics.
+PPU_SUPPORTED_REMOTE_SPACES = {"device", "node"}
+PPU_FLAGCX_COOP_BLOCK = 2
 
 # Phase 5.1 supports the FlagCX team barrier for device and single-node world
 # spaces.  Phase 5.2 adds the global-scratch grid/grid_axis barrier.  Cluster
@@ -68,7 +71,7 @@ PPU_FLAGCX_CONTEXT_COUNT = 4
 # Bump when the TLE capability policy changes.  The gate runs after Triton's
 # compile-cache lookup, so this token must participate in HGGCOptions.hash()
 # or a kernel cached under an older policy would bypass the new gate.
-PPU_TLE_GATE_VERSION = 2
+PPU_TLE_GATE_VERSION = 3
 
 
 def _runtime_is_multi_node() -> bool:
@@ -87,7 +90,8 @@ def _runtime_is_multi_node() -> bool:
     return world != local
 
 
-def reject_unsupported_tle(mod, multi_node=None, num_warps=None, num_ctas=1, cooperative_grid=False):
+def reject_unsupported_tle(mod, multi_node=None, num_warps=None, num_ctas=1, cooperative_grid=False,
+                           lite_dist=False):
     if multi_node is None:
         multi_node = _runtime_is_multi_node()
     features = set()
@@ -102,6 +106,25 @@ def reject_unsupported_tle(mod, multi_node=None, num_warps=None, num_ctas=1, coo
             space = op.get_str_attr("space")
             if space not in PPU_SUPPORTED_REMOTE_SPACES:
                 features.add(f"tle.remote(space={space!r})")
+            elif space == "node":
+                # Phase 6 opens plain GET/PUT only.  BAREX has no remote
+                # atomic (iputSignal is NULL), so a fused put+signal or a
+                # device-side remote notification has no completion path here.
+                if not Distributed().is_available:
+                    features.add("tle.remote(space='node') (FlagCX disabled)")
+                context_id = op.get_int_attr("context_id")
+                if context_id is None or not 0 <= context_id < PPU_FLAGCX_CONTEXT_COUNT:
+                    features.add(f"tle.remote(space='node', context_id={context_id})")
+                # The fused copy is one contiguous range per call, which is
+                # what the BLOCK-cooperative FlagCX put/get implements.  Thread
+                # or warp cooperation would enqueue the same range once per
+                # thread/warp and duplicate the transfer.
+                coop_kind = op.get_int_attr("coop_kind")
+                if coop_kind != PPU_FLAGCX_COOP_BLOCK:
+                    features.add(f"tle.remote(space='node', coop_kind={coop_kind}) "
+                                 "(only 'block' is supported)")
+                if lite_dist:
+                    features.add("tle.remote(space='node') in lite mode")
             return
         if name == "tle.distributed_barrier":
             space = op.get_str_attr("space")
@@ -500,7 +523,8 @@ class PPUBackend(BaseBackend):
     @staticmethod
     def make_ttir(mod, metadata, opt, capability):
         uses_grid_barrier = reject_unsupported_tle(
-            mod, opt.dist_multi_node, opt.num_warps, opt.num_ctas, opt.launch_cooperative_grid)
+            mod, opt.dist_multi_node, opt.num_warps, opt.num_ctas, opt.launch_cooperative_grid,
+            lite_dist=opt.lite_dist)
         # The TLE frontend sets launch_cooperative_grid while building TTIR,
         # after compile() snapshots options into metadata.  Re-publish it here
         # so the launcher actually uses HG_LAUNCH_ATTRIBUTE_COOPERATIVE.

@@ -1,7 +1,8 @@
 """Compile-level coverage for ``tle.remote`` on the PPU backend.
 
-Phase 3 enables the intra-node device space only.  The node space must stay
-rejected by the PPU compiler guard until the inter-node path is validated.
+Phase 3 enables the intra-node device space.  Phase 6 adds plain inter-node
+GET/PUT through node space; node transfers lower to the FlagCX proxy transport
+and emit an explicit completion flush.
 """
 
 import os
@@ -91,11 +92,23 @@ def test_remote_device_requires_offset():
         )
 
 
-def test_remote_node_space_is_rejected():
+def test_remote_node_space_compiles_to_flagged_transfer():
+    if not _ppu_sdk_available():
+        pytest.skip("PPU SDK not available")
     ctx = DistributedRtContext(0x1000, 0x2000)
-    with pytest.raises(NotImplementedError, match=r"tle\.remote\(space='node'\)"):
-        _compile(
-            _remote_node_space,
-            {"out": "*fp32", "ctx": "constexpr", "peer": "constexpr"},
-            {"ctx": ctx, "peer": 1},
-        )
+    compiled = _compile(
+        _remote_node_space,
+        {"out": "*fp32", "ctx": "constexpr", "peer": "constexpr"},
+        {"ctx": ctx, "peer": 1},
+    )
+    ttgir = compiled.asm["ttgir"]
+    llir = compiled.asm["llir"]
+    assert "tle.node_get" in ttgir
+    assert "tle.remote_pointers" not in ttgir
+    assert "flagcxDevNetGetS" in llir
+    assert "flagcxDevNetFlushS" in llir
+    assert "inttoptr (i64" in llir
+    assert "addrspacecast" not in llir
+    # The node transfer backend argument is the first packed context value
+    # (the dev-mem handle passed by create_dist_tensor).
+    assert compiled.metadata.tle_node_buffer_bindings == f"d:0:{ctx.comm_ptr}"

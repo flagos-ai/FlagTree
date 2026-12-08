@@ -240,7 +240,9 @@ def init_communicator():
     _init_communicator_ = True
 
 
-def create_dist_tensor(buf_tensor):
+def create_dist_tensor(buf_tensor, *, barrier_count=8, intra_barrier_count=8,
+                       inter_barrier_count=8, inter_signal_count=8,
+                       inter_counter_count=8):
     global comm, rank, dev_mem, dev_comm, win
     buf_ptr = buf_tensor.data_ptr()
     buf_size = buf_tensor.numel() * buf_tensor.element_size()
@@ -250,18 +252,22 @@ def create_dist_tensor(buf_tensor):
     win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=FLAGCX_WINDOW_FLAGS)
     print(f"[Rank {rank}] Window registered (flags={FLAGCX_WINDOW_FLAGS})")
 
-    # Create DevComm with 1 intra barrier
+    # Create DevComm.  The defaults cover the collective/barrier APIs.  A
+    # node-transfer-only context can pass zero inter barrier/signal/counter
+    # counts: the FlagCX proxy puts/gets need the net contexts and FIFO, not
+    # the inter signal plane.  That matters on PPU/BAREX, which has no remote
+    # atomic and therefore cannot register network signal buffers.
     reqs = flagcxDevCommRequirements()
     reqs.intraMulticast = False
-    reqs.barrierCount = 8
-    reqs.intraBarrierCount = 8
-    reqs.interBarrierCount = 8
+    reqs.barrierCount = barrier_count
+    reqs.intraBarrierCount = intra_barrier_count
+    reqs.interBarrierCount = inter_barrier_count
     reqs.intraLLA2ABlockCount = 0
     reqs.intraLLA2ASlotCount = 0
     reqs.interForceEnable = False
     reqs.interContextCount = 4
-    reqs.interSignalCount = 8
-    reqs.interCounterCount = 8
+    reqs.interSignalCount = inter_signal_count
+    reqs.interCounterCount = inter_counter_count
 
     dev_comm = flagcx.flagcxDevCommCreate(comm, reqs)
     print(f"[Rank {rank}] DevComm created")
