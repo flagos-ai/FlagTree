@@ -41,6 +41,12 @@ try:
     from triton._C.libtriton import distributed
 except ImportError:
     distributed = None
+try:
+    from triton._C.libtriton import tle
+except ImportError:
+    tle = None
+from triton.runtime._distributed import DistributedRtContext
+from .distributed import bitcode_content_hash, get_flagcx_bitcode_path
 from triton.backends.ascend.utils import (
     _multibuffer_mode_to_tuple,
     _check_bishengir_api_change,
@@ -413,6 +419,13 @@ def make_ttir(mod, metadata, opt):
     passes.common.add_inliner(pm)
     # passes.ttir.add_rewrite_tensor_pointer(pm)
     passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
+    if tle is not None and hasattr(tle, "passes"):
+        # Fuse node-space remote transfers before inserting implicit distributed
+        # context parameters so recorded local argument indices match launch args.
+        if hasattr(tle.passes, "add_fuse_node_remote_transfers"):
+            tle.passes.add_fuse_node_remote_transfers(pm)
+        if DistributedRtContext().is_lite_mode and hasattr(tle.passes, "add_params_for_distribution"):
+            tle.passes.add_params_for_distribution(pm)
     passes.ttir.add_combine(pm)
     passes.common.add_canonicalizer(pm)
     passes.ttir.add_reorder_broadcast(pm)
@@ -426,6 +439,7 @@ def make_ttir(mod, metadata, opt):
     if opt.enable_graph_optimize:
         ascend.passes.ttir.add_graph_optimize(pm, **_graph_optimize_kwargs(opt))
     pm.run(mod, 'make_ttir')
+    metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
     if opt.debug:
         dump_manager = get_dump_manager(metadata["hash"])
         print(f"Dumping intermediate results to {dump_manager.cache_dir}")
@@ -479,6 +493,10 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         pm.enable_debug()
         if distributed is not None:
             distributed.ascend_passes.ttgpuir.add_convert_triton_distributed_to_hivm(pm)
+        if hasattr(ascend.passes.ttir, "add_tle_distributed_to_hivm"):
+            flagcx_bc = get_flagcx_bitcode_path(opt.target_arch) or ""
+            symbol_suffix = os.environ.get("FLAGCX_ASCEND_SYMBOL_SUFFIX", "")
+            ascend.passes.ttir.add_tle_distributed_to_hivm(pm, flagcx_bc, symbol_suffix)
 
         ascend.passes.ttir.add_triton_control_flow_opt(pm)
         ascend.passes.ttir.add_triton_to_structure(pm, False, False)
@@ -741,9 +759,10 @@ def _parse_linalg_metadata(linalg: str, metadata: dict):
     # init the ub bits of triton kernel for inductor autotune using
     metadata["required_ub_bits"] = 0
 
-    # Parse all bitcode paths
+    # Parse all bitcode paths (order-preserving dedup so repeated custom ops do
+    # not pass the same --link-aicore-bitcode flag multiple times).
     bitcodes = re.findall(BITCODES_REGEX, linalg)
-    metadata["bitcodes"] = [val for group in bitcodes for val in group if val]
+    metadata["bitcodes"] = list(dict.fromkeys(val for group in bitcodes for val in group if val))
     return linalg, metadata
 
 
@@ -1809,6 +1828,8 @@ class AscendBackend(BaseBackend):
         from triton._C.libtriton.ascend import ir as ascend_ir
         if distributed is not None:
             distributed.ir.load_dialects(ctx)
+        if tle is not None:
+            tle.load_dialects(ctx)
         buffer_ir.load_dialects(ctx)
         ascend_ir.load_dialects(ctx)
         ascend.load_dialects(ctx)
