@@ -35,14 +35,15 @@ def test_two_tile_mmad_l1(dtype, transpose):
         a *= 0.25
         b *= 0.125
     acc_dtype = torch.int32 if dtype == torch.int8 else torch.float32
-    guard = torch.full((32 * 64 + 32,), -12345, dtype=acc_dtype, device="npu")
-    k = _two_tiles[(1,)](a.npu(), (b.T if transpose else b).contiguous().npu(), guard[16:-16], transpose, 64, 128,
-                         tl.int32 if dtype == torch.int8 else tl.float32, num_warps=1)
+    guard = torch.full((32 * 64 + 32, ), -12345, dtype=acc_dtype, device="npu")
+    k = _two_tiles[(1, )](a.npu(), (b.T if transpose else b).contiguous().npu(), guard[16:-16], transpose, 64, 128,
+                          tl.int32 if dtype == torch.int8 else tl.float32, num_warps=1)
     assert "hivm.hir.mmadL1" in k.asm["ttadapter"]
     assert "hivm.hir.custom" not in k.asm["ttadapter"]
     result = guard.cpu()
     assert torch.equal(result[16:-16].reshape(32, 64), (a.double() @ b.double()).to(acc_dtype))
     assert torch.all(result[:16] == -12345) and torch.all(result[-16:] == -12345)
+
 
 @pytest.mark.parametrize("dtype,acc_type,error", [
     (torch.float32, tl.float32, "matching signed INT8 or BF16"),
@@ -51,4 +52,4 @@ def test_two_tile_mmad_l1(dtype, transpose):
 def test_mmad_l1_invalid_types(dtype, acc_type, error):
     from triton.compiler.errors import CompilationError
     with pytest.raises(CompilationError, match=error):
-        _two_tiles.warmup(dtype, dtype, torch.float32, False, 64, 128, acc_type, grid=(1,), num_warps=1)
+        _two_tiles.warmup(dtype, dtype, torch.float32, False, 64, 128, acc_type, grid=(1, ), num_warps=1)
