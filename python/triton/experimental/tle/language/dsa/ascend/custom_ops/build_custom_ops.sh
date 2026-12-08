@@ -34,9 +34,14 @@ fi
 # bitcode: "<src>::<arch>" — arch is the ccec aicore target for that op.
 CUSTOM_OPS=(
   "mem_ops/duplicate.cpp:dav-c220-vec"
+  "mem_ops/data_copy_gm2l1_nd2nz.cpp:dav-c220-cube"
+  "mem_ops/fixpipe_l0c2gm.cpp:dav-c220-cube"
   "mem_ops/gather_gm_to_l1.cpp:dav-c220-cube"
   "mem_ops/gather_gm_to_ub.cpp:dav-c220-vec"
   "mem_ops/gather_mask.cpp:dav-c220-vec"
+  "mem_ops/load_data_l12l0.cpp:dav-c220-cube"
+  "mma_ops/mmad.cpp:dav-c220-cube"
+  "sync_ops/pipe_sync.cpp:dav-c220-cube"
   "reduction_ops/pair_reduce_sum.cpp:dav-c220-vec"
   "sort_ops/sort32.cpp:dav-c220-vec"
   "sort_ops/sort_1d_pack.cpp:dav-c220-vec"

@@ -685,3 +685,423 @@ class cast_int4_to_fp16:
         self.arg_type["count"] = tl.int32
         self.symbol = "custom_cast_int4_to_fp16"
         self.bitcode = CUSTOM_OPS_BITCODE
+
+
+_ND2NZ_SUFFIX_BY_DTYPE = {
+    tl.int8: "b8",
+    tl.uint8: "b8",
+    tl.float16: "b16",
+    tl.bfloat16: "b16",
+    tl.int16: "b16",
+    tl.uint16: "b16",
+    tl.int32: "b32",
+    tl.uint32: "b32",
+    tl.float32: "b32",
+}
+
+_LOAD_DATA_SUFFIX_BY_DTYPE = {
+    tl.int8: "s8",
+    tl.uint8: "u8",
+    tl.float16: "f16",
+    tl.bfloat16: "bf16",
+    tl.int16: "f16",
+    tl.uint16: "f16",
+    tl.float32: "f32",
+}
+
+_LOAD_DATA_TRANSPOSE_SUFFIX_BY_DTYPE = {
+    tl.int8: "s8",
+    tl.uint8: "u8",
+    tl.float16: "f16",
+    tl.bfloat16: "bf16",
+    tl.float32: "f32",
+}
+
+_FIXPIPE_SUFFIX_BY_SRC_AND_QUANT = {
+    (tl.int32, 0): "s32_noquant",
+    (tl.int32, 11): "s32_deqf16",
+    (tl.float32, 0): "f32_noquant",
+    (tl.float32, 1): "f32_f322f16",
+    (tl.float32, 16): "f32_f322bf16",
+}
+
+_CUBE_HARD_EVENT_SUFFIX = {
+    0: "mte2_mte1",
+    1: "mte1_mte2",
+    2: "mte1_m",
+    3: "m_mte1",
+    14: "mte2_m",
+    15: "m_mte2",
+    17: "m_fix",
+    18: "fix_m",
+    23: "s_mte2",
+    24: "mte2_s",
+    27: "mte2_fix",
+    28: "fix_mte2",
+    29: "fix_s",
+    30: "m_s",
+    32: "mte1_fix",
+    33: "fix_mte1",
+    34: "fix_fix",
+}
+
+_CUBE_PIPE_BARRIER_SUFFIX = {
+    0: "s",
+    2: "m",
+    3: "mte1",
+    4: "mte2",
+    6: "all",
+    10: "fix",
+}
+
+
+def _check_bool_arg(value, arg_name, op_name):
+    assert not isinstance(value, int) or isinstance(
+        value, bool), (f"{op_name} requires {arg_name} to be a Python bool or tensor, got int {value!r}")
+
+
+@al.register_custom_op
+class data_copy_gm2l1_nd2nz:
+    """AscendC DataCopy<T>(dstL1, srcGM, Nd2NzParams) (GM ND -> L1 NZ).
+
+    Matches CANN 9.1 `dav_c220/kernel_operator_data_copy_impl.h`
+    DataCopyGM2L1ND2NZImplBase. `src` is a 64-bit GM byte address; `out` is a
+    required 1D..4D L1 (#cbuf) tensor (or subview) of int8/uint8/fp16/bf16/
+    int16/uint16/int32/uint32/fp32 elements. The 8 remaining parameters match
+    `AscendC::Nd2NzParams` in declaration order, types, and units.
+
+    Declared with pipe=PIPE_MTE1 so BiShengIR preserves the L1 (#cbuf) output
+    memref without inserting an unsupported hivm.hir.load; hardware execution
+    runs on PIPE_MTE2. No pipeline sync is inserted; the caller owns MTE2/MTE1
+    synchronization.
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_MTE1
+    mode = al.MODE.SIMD
+
+    def __init__(self, src: tl.uint64, ndNum: tl.uint16, nValue: tl.uint16, dValue: tl.uint16,
+                 srcNdMatrixStride: tl.uint16, srcDValue: tl.uint16, dstNzC0Stride: tl.uint16, dstNzNStride: tl.uint16,
+                 dstNzMatrixStride: tl.uint16, out=None):
+        assert out is not None, "data_copy_gm2l1_nd2nz requires an L1 out buffer"
+        rank = len(out.shape)
+        assert 1 <= rank <= 4, f"data_copy_gm2l1_nd2nz supports 1D..4D L1 tensors, got {rank}D"
+        dtype = _element_dtype(out)
+        suffix = _ND2NZ_SUFFIX_BY_DTYPE.get(dtype)
+        assert suffix is not None, f"data_copy_gm2l1_nd2nz does not support dtype {dtype}"
+        self.symbol = f"custom_data_copy_gm2l1_nd2nz_{suffix}_r{rank}"
+        self.bitcode = CUSTOM_OPS_BITCODE
+
+
+@al.register_custom_op
+class load_data_l12l0a:
+    """AscendC LoadData<T>(dstL0A, srcL1, LoadData2DParams) (L1 -> L0A).
+
+    Matches CANN 9.1 `dav_c220/kernel_operator_mm_impl.h` LoadData2DL12L0ACal.
+    `dst` is a 32-bit L0A byte offset; `src` is a 1D..4D L1 (#cbuf) tensor.
+    The remaining arguments expose every `AscendC::LoadData2DParams` field in
+    struct declaration order, types, and units. `addrMode` must be 0 (inc) on
+    dav-c220. No value is returned and no pipeline sync is inserted.
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_MTE1
+    mode = al.MODE.SIMD
+
+    def __init__(self, dst: tl.uint32, src, startIndex: tl.uint16, dstGap: tl.uint16, srcStride: tl.uint16,
+                 ifTranspose: tl.int1, repeatTimes: tl.uint8, sid: tl.uint8, addrMode: tl.uint8):
+        rank = len(src.shape)
+        assert 1 <= rank <= 4, f"load_data_l12l0a supports 1D..4D L1 sources, got {rank}D"
+        dtype = _element_dtype(src)
+        suffix = _LOAD_DATA_SUFFIX_BY_DTYPE.get(dtype)
+        assert suffix is not None, f"load_data_l12l0a does not support dtype {dtype}"
+        _check_bool_arg(ifTranspose, "ifTranspose", "load_data_l12l0a")
+        assert not isinstance(addrMode, int) or addrMode == 0, (
+            f"load_data_l12l0a only supports addrMode=0 (inc) on dav-c220, got {addrMode}")
+        self.symbol = f"custom_load_data_l12l0a_{suffix}_r{rank}"
+        self.bitcode = CUSTOM_OPS_BITCODE
+
+
+@al.register_custom_op
+class load_data_l12l0b:
+    """AscendC LoadData<T>(dstL0B, srcL1, LoadData2DParams) (L1 -> L0B).
+
+    Matches CANN 9.1 `dav_c220/kernel_operator_mm_impl.h` LoadData2DL12L0BCal.
+    `dst` is a 32-bit L0B byte offset; `src` is a 1D..4D L1 (#cbuf) tensor.
+    The remaining arguments expose every `AscendC::LoadData2DParams` field in
+    struct declaration order, types, and units. `addrMode` must be 0 (inc) on
+    dav-c220. No value is returned and no pipeline sync is inserted.
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_MTE1
+    mode = al.MODE.SIMD
+
+    def __init__(self, dst: tl.uint32, src, startIndex: tl.uint16, dstGap: tl.uint16, srcStride: tl.uint16,
+                 ifTranspose: tl.int1, repeatTimes: tl.uint8, sid: tl.uint8, addrMode: tl.uint8):
+        rank = len(src.shape)
+        assert 1 <= rank <= 4, f"load_data_l12l0b supports 1D..4D L1 sources, got {rank}D"
+        dtype = _element_dtype(src)
+        suffix = _LOAD_DATA_SUFFIX_BY_DTYPE.get(dtype)
+        assert suffix is not None, f"load_data_l12l0b does not support dtype {dtype}"
+        _check_bool_arg(ifTranspose, "ifTranspose", "load_data_l12l0b")
+        assert not isinstance(addrMode, int) or addrMode == 0, (
+            f"load_data_l12l0b only supports addrMode=0 (inc) on dav-c220, got {addrMode}")
+        self.symbol = f"custom_load_data_l12l0b_{suffix}_r{rank}"
+        self.bitcode = CUSTOM_OPS_BITCODE
+
+
+@al.register_custom_op
+class load_data_l12l0b_transpose:
+    """AscendC LoadDataWithTranspose<T>(dstL0B, srcL1, LoadData2dTransposeParams).
+
+    Matches CANN 9.1 `dav_c220/kernel_operator_mm_impl.h`
+    LoadData2DL12L0BTransposeCal. `dst` is a 32-bit L0B byte offset; `src` is a
+    1D..4D L1 (#cbuf) tensor. The remaining arguments expose every
+    `AscendC::LoadData2dTransposeParams` field in struct declaration order,
+    types, and units. `addrMode` must be 0 (inc) on dav-c220. No value is
+    returned and no pipeline sync is inserted.
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_MTE1
+    mode = al.MODE.SIMD
+
+    def __init__(self, dst: tl.uint32, src, startIndex: tl.uint16, repeatTimes: tl.uint8, srcStride: tl.uint16,
+                 dstGap: tl.uint16, dstFracGap: tl.uint16, addrMode: tl.uint8):
+        rank = len(src.shape)
+        assert 1 <= rank <= 4, f"load_data_l12l0b_transpose supports 1D..4D L1 sources, got {rank}D"
+        dtype = _element_dtype(src)
+        suffix = _LOAD_DATA_TRANSPOSE_SUFFIX_BY_DTYPE.get(dtype)
+        assert suffix is not None, f"load_data_l12l0b_transpose does not support dtype {dtype}"
+        assert not isinstance(addrMode, int) or addrMode == 0, (
+            f"load_data_l12l0b_transpose only supports addrMode=0 (inc) on dav-c220, got {addrMode}")
+        self.symbol = f"custom_load_data_l12l0b_transpose_{suffix}_r{rank}"
+        self.bitcode = CUSTOM_OPS_BITCODE
+
+
+def _validate_mmad_common(op_name, expected_out_dtype, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB,
+                          kDirectionAlign, cmatrixSource, cmatrixInitVal, out):
+    assert out is not None, f"{op_name} requires an L0C out buffer"
+    rank = len(out.shape)
+    assert 1 <= rank <= 3, f"{op_name} supports 1D..3D L0C tensors, got {rank}D"
+    out_dtype = _element_dtype(out)
+    assert out_dtype == expected_out_dtype, f"{op_name} requires {expected_out_dtype} L0C out, got {out_dtype}"
+    for val, name in ((isBias, "isBias"), (enSsparse, "enSsparse"), (enWinogradA, "enWinogradA"),
+                      (enWinogradB, "enWinogradB"), (kDirectionAlign, "kDirectionAlign"),
+                      (cmatrixSource, "cmatrixSource"), (cmatrixInitVal, "cmatrixInitVal")):
+        _check_bool_arg(val, name, op_name)
+    assert not isinstance(fmOffset, int) or fmOffset == 0, f"{op_name} requires fmOffset=0 on dav-c220, got {fmOffset}"
+    assert not isinstance(enSsparse, bool) or not enSsparse, f"{op_name} does not support structured sparsity"
+    assert not isinstance(enWinogradA, bool) or not enWinogradA, f"{op_name} requires enWinogradA=False"
+    assert not isinstance(enWinogradB, bool) or not enWinogradB, f"{op_name} requires enWinogradB=False"
+    return rank
+
+
+@al.register_custom_op
+class mmad_s8:
+    """AscendC Mmad<int32_t, int8_t, int8_t>(dstL0C, fmL0A, filterL0B, MmadParams).
+
+    Matches CANN 9.1 `dav_c220/kernel_operator_mm_impl.h` MmadCal. `fm` and
+    `filter` are 32-bit L0A/L0B byte offsets; `out` is a required 1D..3D int32
+    L0C (#cc) tensor. The 12 middle arguments expose every `AscendC::MmadParams`
+    field in struct declaration order, types, and units. No pipeline sync is
+    inserted.
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_M
+    mode = al.MODE.SIMD
+
+    def __init__(self, fm: tl.uint32, filter: tl.uint32, m: tl.uint16, n: tl.uint16, k: tl.uint16, isBias: tl.int1,
+                 fmOffset: tl.int32, enSsparse: tl.int1, enWinogradA: tl.int1, enWinogradB: tl.int1, unitFlag: tl.uint8,
+                 kDirectionAlign: tl.int1, cmatrixSource: tl.int1, cmatrixInitVal: tl.int1, out=None):
+        rank = _validate_mmad_common("mmad_s8", tl.int32, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB,
+                                     kDirectionAlign, cmatrixSource, cmatrixInitVal, out)
+        self.symbol = f"custom_mmad_s8_r{rank}"
+        self.bitcode = CUSTOM_OPS_BITCODE
+
+
+@al.register_custom_op
+class mmad_f16:
+    """AscendC Mmad<float, half, half>(dstL0C, fmL0A, filterL0B, MmadParams).
+
+    Matches CANN 9.1 `dav_c220/kernel_operator_mm_impl.h` MmadCal. `fm` and
+    `filter` are 32-bit L0A/L0B byte offsets; `out` is a required 1D..3D fp32
+    L0C (#cc) tensor. Parameter order matches `AscendC::MmadParams`.
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_M
+    mode = al.MODE.SIMD
+
+    def __init__(self, fm: tl.uint32, filter: tl.uint32, m: tl.uint16, n: tl.uint16, k: tl.uint16, isBias: tl.int1,
+                 fmOffset: tl.int32, enSsparse: tl.int1, enWinogradA: tl.int1, enWinogradB: tl.int1, unitFlag: tl.uint8,
+                 kDirectionAlign: tl.int1, cmatrixSource: tl.int1, cmatrixInitVal: tl.int1, out=None):
+        rank = _validate_mmad_common("mmad_f16", tl.float32, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB,
+                                     kDirectionAlign, cmatrixSource, cmatrixInitVal, out)
+        self.symbol = f"custom_mmad_f16_r{rank}"
+        self.bitcode = CUSTOM_OPS_BITCODE
+
+
+@al.register_custom_op
+class mmad_bf16:
+    """AscendC Mmad<float, bfloat16_t, bfloat16_t>(dstL0C, fmL0A, filterL0B, MmadParams).
+
+    Matches CANN 9.1 `dav_c220/kernel_operator_mm_impl.h` MmadCal. `fm` and
+    `filter` are 32-bit L0A/L0B byte offsets; `out` is a required 1D..3D fp32
+    L0C (#cc) tensor. Parameter order matches `AscendC::MmadParams`.
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_M
+    mode = al.MODE.SIMD
+
+    def __init__(self, fm: tl.uint32, filter: tl.uint32, m: tl.uint16, n: tl.uint16, k: tl.uint16, isBias: tl.int1,
+                 fmOffset: tl.int32, enSsparse: tl.int1, enWinogradA: tl.int1, enWinogradB: tl.int1, unitFlag: tl.uint8,
+                 kDirectionAlign: tl.int1, cmatrixSource: tl.int1, cmatrixInitVal: tl.int1, out=None):
+        rank = _validate_mmad_common("mmad_bf16", tl.float32, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB,
+                                     kDirectionAlign, cmatrixSource, cmatrixInitVal, out)
+        self.symbol = f"custom_mmad_bf16_r{rank}"
+        self.bitcode = CUSTOM_OPS_BITCODE
+
+
+@al.register_custom_op
+class mmad_f32:
+    """AscendC Mmad<float, float, float>(dstL0C, fmL0A, filterL0B, MmadParams).
+
+    Matches CANN 9.1 `dav_c220/kernel_operator_mm_impl.h` MmadCal. `fm` and
+    `filter` are 32-bit L0A/L0B byte offsets; `out` is a required 1D..3D fp32
+    L0C (#cc) tensor. Parameter order matches `AscendC::MmadParams`.
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_M
+    mode = al.MODE.SIMD
+
+    def __init__(self, fm: tl.uint32, filter: tl.uint32, m: tl.uint16, n: tl.uint16, k: tl.uint16, isBias: tl.int1,
+                 fmOffset: tl.int32, enSsparse: tl.int1, enWinogradA: tl.int1, enWinogradB: tl.int1, unitFlag: tl.uint8,
+                 kDirectionAlign: tl.int1, cmatrixSource: tl.int1, cmatrixInitVal: tl.int1, out=None):
+        rank = _validate_mmad_common("mmad_f32", tl.float32, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB,
+                                     kDirectionAlign, cmatrixSource, cmatrixInitVal, out)
+        self.symbol = f"custom_mmad_f32_r{rank}"
+        self.bitcode = CUSTOM_OPS_BITCODE
+
+
+@al.register_custom_op
+class fixpipe_l0c2gm:
+    """AscendC Fixpipe<DstT, SrcT, CFG_ROW_MAJOR>(dstGM, srcL0C, FixpipeParamsV220).
+
+    Matches CANN 9.1 `dav_c220/kernel_operator_fixpipe_v2_impl.h`
+    FixpipeL0C2GMImpl and FixpipeL0cToOut for scalar-quant and no-quant modes:
+      - (int32 L0C, QuantMode.NO_QUANT=0)   -> int32 GM
+      - (int32 L0C, QuantMode.DEQF16=11)    -> float16 GM (scalar deqScalar)
+      - (float32 L0C, QuantMode.NO_QUANT=0) -> float32 GM
+      - (float32 L0C, QuantMode.F322F16=1)  -> float16 GM
+      - (float32 L0C, QuantMode.F322BF16=16)-> bfloat16 GM
+
+    `dst` is a 64-bit GM byte address; `src` is a 1D..3D L0C (#cc) tensor.
+    The remaining 12 arguments expose every `AscendC::FixpipeParamsV220` field
+    in struct declaration order, types, and units. `quantPre` must be a
+    compile-time QuantMode integer; `isChannelSplit` must be False for
+    CFG_ROW_MAJOR. ND_PARA and DEQSCALE (for DEQF16) are configured per call
+    without inserting a PIPE_FIX barrier so consecutive transfers (for example
+    across double-buffered L0C banks) can pipeline; callers needing an explicit
+    PIPE_FIX drain can call `pipe_barrier(PIPE_TYPE_FIX)`. No value is returned.
+    Note: BiShengIR automatically tracks PIPE_M <-> PIPE_FIX synchronization
+    on compiler-allocated L0C (#cc) buffers; avoid emitting redundant manual
+    HARD_EVENT_M_FIX / HARD_EVENT_FIX_M on eventID 0 for those buffers.
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_FIX
+    mode = al.MODE.SIMD
+
+    def __init__(self, dst: tl.uint64, src, nSize: tl.uint16, mSize: tl.uint16, srcStride: tl.uint16,
+                 dstStride: tl.uint32, quantPre: tl.int32, deqScalar: tl.uint64, ndNum: tl.uint16,
+                 srcNdStride: tl.uint16, dstNdStride: tl.uint16, reluEn: tl.int1, unitFlag: tl.uint8,
+                 isChannelSplit: tl.int1):
+        rank = len(src.shape)
+        assert 1 <= rank <= 3, f"fixpipe_l0c2gm supports 1D..3D L0C sources, got {rank}D"
+        src_dtype = _element_dtype(src)
+        assert isinstance(quantPre, int) and not isinstance(quantPre, bool), (
+            f"fixpipe_l0c2gm requires compile-time QuantMode integer quantPre, got {quantPre!r}")
+        suffix = _FIXPIPE_SUFFIX_BY_SRC_AND_QUANT.get((src_dtype, quantPre))
+        assert suffix is not None, (f"fixpipe_l0c2gm unsupported (src_dtype={src_dtype}, quantPre={quantPre}); "
+                                    f"supported pairs: {list(_FIXPIPE_SUFFIX_BY_SRC_AND_QUANT.keys())}")
+        _check_bool_arg(reluEn, "reluEn", "fixpipe_l0c2gm")
+        _check_bool_arg(isChannelSplit, "isChannelSplit", "fixpipe_l0c2gm")
+        assert not isinstance(isChannelSplit, bool) or not isChannelSplit, (
+            "fixpipe_l0c2gm (CFG_ROW_MAJOR) requires isChannelSplit=False")
+        self.symbol = f"custom_fixpipe_l0c2gm_{suffix}_r{rank}"
+        self.bitcode = CUSTOM_OPS_BITCODE
+
+
+@al.register_custom_op
+class set_flag:
+    """AscendC SetFlag<HardEvent>(int32_t eventID) for dav-c220 Cube pipelines.
+
+    Matches CANN 9.1 `impl/basic_api/kernel_event.h` SetFlagImpl. `event` must
+    be a compile-time `HardEvent` integer; `eventID` may be compile-time or
+    runtime int32 in [0, 7]. No value is returned.
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_S
+    mode = al.MODE.SIMD
+
+    def __init__(self, event: tl.int32, eventID: tl.int32):
+        assert isinstance(event, int) and not isinstance(event, bool), (
+            f"set_flag requires compile-time HardEvent integer, got {event!r}")
+        suffix = _CUBE_HARD_EVENT_SUFFIX.get(event)
+        assert suffix is not None, f"set_flag unsupported Cube HardEvent {event}"
+        assert not isinstance(eventID, int) or (0 <= eventID < 8), (
+            f"set_flag eventID must be in [0, 7], got {eventID}")
+        self.symbol = f"custom_set_flag_{suffix}"
+        self.bitcode = CUSTOM_OPS_BITCODE
+
+
+@al.register_custom_op
+class wait_flag:
+    """AscendC WaitFlag<HardEvent>(int32_t eventID) for dav-c220 Cube pipelines.
+
+    Matches CANN 9.1 `impl/basic_api/kernel_event.h` WaitFlagImpl. `event` must
+    be a compile-time `HardEvent` integer; `eventID` may be compile-time or
+    runtime int32 in [0, 7]. No value is returned.
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_S
+    mode = al.MODE.SIMD
+
+    def __init__(self, event: tl.int32, eventID: tl.int32):
+        assert isinstance(event, int) and not isinstance(event, bool), (
+            f"wait_flag requires compile-time HardEvent integer, got {event!r}")
+        suffix = _CUBE_HARD_EVENT_SUFFIX.get(event)
+        assert suffix is not None, f"wait_flag unsupported Cube HardEvent {event}"
+        assert not isinstance(eventID, int) or (0 <= eventID < 8), (
+            f"wait_flag eventID must be in [0, 7], got {eventID}")
+        self.symbol = f"custom_wait_flag_{suffix}"
+        self.bitcode = CUSTOM_OPS_BITCODE
+
+
+@al.register_custom_op
+class pipe_barrier:
+    """AscendC PipeBarrier<pipe_t>() for dav-c220 Cube pipelines.
+
+    Matches CANN 9.1 `impl/basic_api/kernel_event.h` PipeBarrierInternal.
+    `pipe` must be a compile-time `PipeType` integer (PIPE_S/M/MTE1/MTE2/FIX/ALL).
+    No value is returned.
+    """
+
+    core = al.CORE.CUBE
+    pipe = al.PIPE.PIPE_S
+    mode = al.MODE.SIMD
+
+    def __init__(self, pipe: tl.int32):
+        assert isinstance(pipe, int) and not isinstance(pipe, bool), (
+            f"pipe_barrier requires compile-time PipeType integer, got {pipe!r}")
+        suffix = _CUBE_PIPE_BARRIER_SUFFIX.get(pipe)
+        assert suffix is not None, f"pipe_barrier unsupported Cube PipeType {pipe}"
+        self.symbol = f"custom_pipe_barrier_{suffix}"
+        self.bitcode = CUSTOM_OPS_BITCODE

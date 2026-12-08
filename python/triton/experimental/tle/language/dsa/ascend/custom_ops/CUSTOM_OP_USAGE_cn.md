@@ -24,10 +24,17 @@ custom_ops/
 ├── build_custom_ops.sh             # 手动重新编译统一 bitcode
 ├── custom_ops.bc                   # 所有注册算子共用的 bitcode，编译后生成
 ├── mem_ops/
+│   ├── data_copy_gm2l1_nd2nz.cpp   # AscendC DataCopy GM ND → L1 NZ (Nd2NzParams)
 │   ├── duplicate.cpp               # 将一个变量或立即数复制多次并填充到向量中，暂只支持 tensor 高维切分计算中 mask 逐比特模式
+│   ├── fixpipe_l0c2gm.cpp          # AscendC Fixpipe L0C → GM (FixpipeParamsV220, CFG_ROW_MAJOR)
 │   ├── gather_gm_to_l1.cpp         # GM → L1/CBUF 按索引行 gather
 │   ├── gather_gm_to_ub.cpp         # GM → UB 按索引行 gather
-│   └── gather_mask.cpp             # 以内置固定模式对应的二进制或用户自定义输入的 Tensor 数值对应的二进制为 gather mask, 从源操作数中选取元素写入目的操作数中
+│   ├── gather_mask.cpp             # 以内置固定模式对应的二进制或用户自定义输入的 Tensor 数值对应的二进制为 gather mask, 从源操作数中选取元素写入目的操作数中
+│   └── load_data_l12l0.cpp         # AscendC LoadData / LoadDataWithTranspose L1 → L0A/L0B
+├── mma_ops/
+│   └── mmad.cpp                    # AscendC Mmad L0A × L0B → L0C (MmadParams)
+├── sync_ops/
+│   └── pipe_sync.cpp               # AscendC SetFlag / WaitFlag / PipeBarrier (Cube pipelines)
 ├── cast_ops/
 │   └── cast_int4_to_fp16.cpp       # packed signed INT4 → FP16
 ├── mask_ops/
@@ -97,6 +104,13 @@ custom op 入口，与旧写法 `tle.dsa.ascend.raw("<op_name>", ...)` 生成的
 | `mrgsort` | VECTOR / V | 对最多四路有序 proposal 执行归并排序 | 排序结果，对应 Ascend C `const LocalTensor<T>& dst` | `sort_ops/mrgsort.cpp` |
 | `unpack_sort` | VECTOR / V | 将 `[value, encoded_index]` proposal 拆分成 value 和 index | `[dst_value, dst_index]` | `sort_ops/unpack_sort.cpp:20-24` |
 | `flip` | VECTOR / V | 2D UB tile 沿最后一维整体倒序（向量化） | 倒序结果，对应 C++ `dst` | `vec_ops/flip.cpp` |
+| `data_copy_gm2l1_nd2nz` | CUBE / MTE1 (HW MTE2) | AscendC `DataCopy` GM ND → L1 NZ（完整 `Nd2NzParams`） | 1D..4D L1/CBUF 目标张量 | `mem_ops/data_copy_gm2l1_nd2nz.cpp` |
+| `load_data_l12l0a` | CUBE / MTE1 | AscendC `LoadData` L1 → L0A（完整 `LoadData2DParams`） | 无（写入 L0A 字节偏移） | `mem_ops/load_data_l12l0.cpp` |
+| `load_data_l12l0b` | CUBE / MTE1 | AscendC `LoadData` L1 → L0B（完整 `LoadData2DParams`） | 无（写入 L0B 字节偏移） | `mem_ops/load_data_l12l0.cpp` |
+| `load_data_l12l0b_transpose` | CUBE / MTE1 | AscendC `LoadDataWithTranspose` L1 → L0B（完整 `LoadData2dTransposeParams`） | 无（写入 L0B 字节偏移） | `mem_ops/load_data_l12l0.cpp` |
+| `mmad_s8` / `mmad_f16` / `mmad_bf16` / `mmad_f32` | CUBE / M | AscendC `Mmad` L0A × L0B → L0C（完整 `MmadParams`） | 1D..3D L0C 目标张量 | `mma_ops/mmad.cpp` |
+| `fixpipe_l0c2gm` | CUBE / FIX | AscendC `Fixpipe` L0C → GM `CFG_ROW_MAJOR`（完整 `FixpipeParamsV220`，支持 NoQuant/DEQF16/F322F16/F322BF16） | 无（写入 GM 字节地址） | `mem_ops/fixpipe_l0c2gm.cpp` |
+| `set_flag` / `wait_flag` / `pipe_barrier` | CUBE / S | AscendC `SetFlag` / `WaitFlag` / `PipeBarrier`（Cube 流水同步） | 无 | `sync_ops/pipe_sync.cpp` |
 
 ## 算子使用方法
 
@@ -509,6 +523,19 @@ y = tle_raw.call("ascend_flip", x, t, out=y)
 ```
 
 完整示例见 `python/tutorials/tle/custom/test_flip_ops.py`
+
+## CANN 9.1 原生 Cube 原语（`data_copy_gm2l1_nd2nz` / `load_data_*` / `mmad_*` / `fixpipe_l0c2gm` / `set_flag` / `wait_flag` / `pipe_barrier`）
+
+本组算子 1:1 复刻 CANN 9.1 `dav_c220` `basic_api` 实现，结构体参数均按 SDK 声明顺序展开为位置参数，保留原字段名、整数位宽与硬件单位：
+
+- `data_copy_gm2l1_nd2nz(src, ndNum, nValue, dValue, srcNdMatrixStride, srcDValue, dstNzC0Stride, dstNzNStride, dstNzMatrixStride, out=dst_l1)`：对应 `DataCopyGM2L1ND2NZImplBase`（`Nd2NzParams`）。支持 1D..4D L1（`#cbuf`）张量及 `tle.dsa.subview`，支持 B8/B16/B32 类型。因 BiShengIR 约束声明为 `PIPE_MTE1`，硬件实际执行在 `PIPE_MTE2`，调用方自行管理 `MTE2_MTE1` 同步。
+- `load_data_l12l0a(dst, src, startIndex, dstGap, srcStride, ifTranspose, repeatTimes, sid, addrMode)` 与 `load_data_l12l0b(...)`：对应 `LoadData2DL12L0ACal` / `LoadData2DL12L0BCal`（`LoadData2DParams` 字段声明顺序），`dst` 为 L0A/L0B 字节偏移，`addrMode` 须为 0。
+- `load_data_l12l0b_transpose(dst, src, startIndex, repeatTimes, srcStride, dstGap, dstFracGap, addrMode)`：对应 `LoadData2DL12L0BTransposeCal`（`LoadData2dTransposeParams` 字段声明顺序）。
+- `mmad_s8` / `mmad_f16` / `mmad_bf16` / `mmad_f32(fm, filter, m, n, k, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB, unitFlag, kDirectionAlign, cmatrixSource, cmatrixInitVal, out=dst_l0c)`：对应 `MmadCal`（`MmadParams` 字段声明顺序），`dst_l0c` 为编译器分配的 1D..3D L0C（`#cc`）张量。
+- `fixpipe_l0c2gm(dst, src, nSize, mSize, srcStride, dstStride, quantPre, deqScalar, ndNum, srcNdStride, dstNdStride, reluEn, unitFlag, isChannelSplit)`：对应 `FixpipeL0C2GMImpl`（`FixpipeParamsV220` 字段声明顺序，`CFG_ROW_MAJOR`）。`src` 为 1D..3D L0C 张量，`quantPre` 使用 `common.py` 中导出的 `QUANT_MODE_NO_QUANT`（0）/ `QUANT_MODE_F322F16`（1）/ `QUANT_MODE_DEQF16`（11）/ `QUANT_MODE_F322BF16`（16）。每次调用会按参数设置 `ND_PARA` / `DEQSCALE`，但不插入 `pipe_barrier(PIPE_FIX)` 以允许双缓冲 L0C 连续流水搬出；若调用方需要显式排空 `PIPE_FIX`，可调用 `pipe_barrier(PIPE_TYPE_FIX)`。注意：对编译器分配的 L0C（`#cc`）张量，BiShengIR 会自动插入 `PIPE_M <-> PIPE_FIX` 同步，调用方无需再对同一缓冲手动发送 `HARD_EVENT_M_FIX` / `HARD_EVENT_FIX_M`（避免与编译器自动分配的 `EVENT_ID0` 冲突）。
+- `set_flag(event, eventID)` / `wait_flag(event, eventID)` / `pipe_barrier(pipe)`：对应 `kernel_event.h` `SetFlagImpl` / `WaitFlagImpl` / `PipeBarrierInternal`，支持 `HARD_EVENT_*` / `PIPE_TYPE_*` 常量及运行时 `eventID`（`[0, 7]`）。其中 `data_copy_gm2l1_nd2nz`、`load_data_l12l0*` 与 `mmad_*` 之间的 `MTE2_MTE1`、`MTE1_MTE2`、`MTE1_M`、`M_MTE1` 同步由调用方显式管理。
+
+完整测试见 `python/tutorials/tle/custom/test_cube_native_ops.py`。
 
 ## @dialect(name="cann")：算子层面混合语言编程
 

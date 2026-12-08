@@ -343,9 +343,9 @@ def _parse_linalg_metadata(linalg: str, metadata: dict):
     # init the ub bits of triton kernel for inductor autotune using
     metadata["required_ub_bits"] = 0
 
-    # Parse all bitcode paths
+    # Parse all unique bitcode paths in first-seen order.
     bitcodes = re.findall(BITCODES_REGEX, linalg)
-    metadata["bitcodes"] = [val for group in bitcodes for val in group if val]
+    metadata["bitcodes"] = list(dict.fromkeys(val for group in bitcodes for val in group if val))
     return linalg, metadata
 
 

@@ -44,9 +44,12 @@
 #include "ascend/include/CommonIRToHIVM/Utils.h"
 
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -861,9 +864,9 @@ struct TileToTensorEliminate : OpRewritePattern<tile::ToTensorOp> {
 
   LogicalResult matchAndRewrite(tile::ToTensorOp op,
                                 PatternRewriter &rewriter) const final {
-    // The src is now memref (from Step 1).  The result type is tensor<>.
-    // Bridge the gap with UnrealizedConversionCast: memref → tensor.
-    Value src = op.getOperand();
+    // Convert !tile.buf operands (e.g. helper-function arguments before Step N
+    // rewrites function signatures) to memref before emitting to_tensor.
+    Value src = getAsMemRef(op.getOperand(), rewriter);
     auto resultTy = op.getResult().getType();
     if (op->getAttr("writable")) {
       // The caller (tle.dsa.to_tensor defaults to writable=True) expects an
@@ -1317,6 +1320,159 @@ struct FoldStagingCopyPattern : public OpRewritePattern<memref::CopyOp> {
   }
 };
 
+static Value getToTensorBuffer(bufferization::ToTensorOp op) {
+#ifndef __LLVM_MAJOR_VERSION_22_COMPATIBLE__
+  return op.getMemref();
+#else
+  return op.getBuffer();
+#endif
+}
+
+static Value getToBufferSourceTensor(Operation *op) {
+  if (!op)
+    return Value();
+#ifndef __LLVM_MAJOR_VERSION_22_COMPATIBLE__
+  if (auto toMemref = dyn_cast<bufferization::ToMemrefOp>(op))
+    return toMemref.getTensor();
+#else
+  if (auto toBuffer = dyn_cast<bufferization::ToBufferOp>(op))
+    return toBuffer.getTensor();
+#endif
+  return Value();
+}
+
+static bool isOnChipMemSpace(Attribute space) {
+  auto addr = dyn_cast_or_null<hivm::AddressSpaceAttr>(space);
+  return addr && addr.getAddressSpace() != hivm::AddressSpace::GM;
+}
+
+static bool isInCubeScope(Operation *op) {
+  if (auto scopeOp = op->getParentOfType<scope::ScopeOp>()) {
+    if (auto coreType =
+            scopeOp->getAttrOfType<hivm::TCoreTypeAttr>("hivm.tcore_type"))
+      return coreType.getTcoretype() == hivm::TCoreType::CUBE;
+  }
+  return false;
+}
+
+static bool areEquivalentMemRefs(Value a, Value b) {
+  if (a == b)
+    return true;
+  auto svA = a.getDefiningOp<memref::SubViewOp>();
+  auto svB = b.getDefiningOp<memref::SubViewOp>();
+  if (!svA || !svB)
+    return false;
+  if (!areEquivalentMemRefs(svA.getSource(), svB.getSource()))
+    return false;
+  return svA.getMixedOffsets() == svB.getMixedOffsets() &&
+         svA.getMixedSizes() == svB.getMixedSizes() &&
+         svA.getMixedStrides() == svB.getMixedStrides();
+}
+
+/// Fix `memref.extract_aligned_pointer_as_index` on `memref.reinterpret_cast`
+/// with a non-zero element offset. `memref.extract_aligned_pointer_as_index`
+/// extracts only the memref descriptor's `aligned_ptr` and drops the descriptor
+/// `offset` field, causing `tt.ptr_to_int(tt.addptr(ptr, off))` lowered via
+/// `memref.reinterpret_cast` to silently lose the pointer offset.
+struct FixOffsetExtractAlignedPointerPattern
+    : public OpRewritePattern<memref::ExtractAlignedPointerAsIndexOp> {
+  using OpRewritePattern<
+      memref::ExtractAlignedPointerAsIndexOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(memref::ExtractAlignedPointerAsIndexOp op,
+                                PatternRewriter &rewriter) const override {
+    auto rcOp = op.getSource().getDefiningOp<memref::ReinterpretCastOp>();
+    if (!rcOp)
+      return failure();
+
+    auto dstTy = dyn_cast<MemRefType>(rcOp.getType());
+    if (!dstTy || !dstTy.getElementType().isIntOrFloat())
+      return failure();
+
+    unsigned bitWidth = dstTy.getElementTypeBitWidth();
+    if (bitWidth < 8 || (bitWidth % 8) != 0)
+      return failure();
+    int64_t elemBytes = static_cast<int64_t>(bitWidth / 8);
+
+    Location loc = op.getLoc();
+    Value offIdx;
+    if (rcOp.isDynamicOffset(0)) {
+      offIdx = rcOp.getOffsets()[0];
+    } else {
+      int64_t staticOff = rcOp.getStaticOffsets()[0];
+      if (staticOff == 0)
+        return failure();
+      offIdx = rewriter.create<arith::ConstantIndexOp>(loc, staticOff);
+    }
+
+    Value basePtr = rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(
+        loc, rcOp.getSource());
+    Value byteOff = offIdx;
+    if (elemBytes != 1) {
+      Value stride = rewriter.create<arith::ConstantIndexOp>(loc, elemBytes);
+      byteOff = rewriter.create<arith::MulIOp>(loc, offIdx, stride);
+    }
+    Value adjusted = rewriter.create<arith::AddIOp>(loc, basePtr, byteOff);
+    rewriter.replaceOp(op, adjusted);
+    return success();
+  }
+};
+
+/// Fold self-copies where a DPS op (e.g. `hivm.hir.custom`) already takes
+/// `bufferization.to_tensor %dst` as its DPS init operand and the caller
+/// writes its tensor result back to `%dst` via `tle.dsa.to_buffer`:
+///   %t   = bufferization.to_tensor %dst restrict writable
+///   %res = dps_op ins(...) outs(%t) -> tensor<...>
+///   %buf = bufferization.to_buffer %res
+///   hivm.hir.copy ins(%buf) outs(%dst)
+/// Rewrite the trailing `to_buffer + hivm.hir.copy` to
+/// `bufferization.materialize_in_destination %res in writable %dst {restrict}`
+/// so downstream one-shot bufferization updates `%dst` in-place without buffer
+/// cloning or illegal on-chip self-copies (e.g. cbuf->cbuf, cc->cc).
+struct FoldInPlaceSelfCopyPattern : public OpRewritePattern<hivm::CopyOp> {
+  using OpRewritePattern<hivm::CopyOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(hivm::CopyOp copyOp,
+                                PatternRewriter &rewriter) const override {
+    Value dst = copyOp.getDst();
+    auto dstMemRefTy = dyn_cast<MemRefType>(dst.getType());
+    if (!dstMemRefTy || !isOnChipMemSpace(dstMemRefTy.getMemorySpace()))
+      return failure();
+
+    Operation *toBufOp = copyOp.getSrc().getDefiningOp();
+    Value res = getToBufferSourceTensor(toBufOp);
+    if (!res)
+      return failure();
+
+    auto dpsOp = res.getDefiningOp<DestinationStyleOpInterface>();
+    if (!dpsOp)
+      return failure();
+
+    unsigned resIdx = cast<OpResult>(res).getResultNumber();
+    if (resIdx >= dpsOp.getNumDpsInits())
+      return failure();
+
+    auto toTensorOp = dpsOp.getDpsInitOperand(resIdx)
+                          ->get()
+                          .getDefiningOp<bufferization::ToTensorOp>();
+    if (!toTensorOp ||
+        !areEquivalentMemRefs(getToTensorBuffer(toTensorOp), dst))
+      return failure();
+
+    rewriter.modifyOpInPlace(toTensorOp, [&]() {
+      toTensorOp.setRestrict(true);
+      toTensorOp.setWritable(true);
+    });
+    rewriter.create<bufferization::MaterializeInDestinationOp>(
+        copyOp.getLoc(), Type{}, res, dst, /*restrict=*/true,
+        /*writable=*/true);
+    rewriter.eraseOp(copyOp);
+    if (toBufOp->use_empty())
+      rewriter.eraseOp(toBufOp);
+    return success();
+  }
+};
+
 // =============================================================================
 // view base pointer signature legalization
 // =============================================================================
@@ -1551,6 +1707,57 @@ void CommonIRToHIVMPass::runOnOperation() {
   reconcileUnrealizedCasts(casts);
 
   APPLY_REWRITE_PATTERN(FoldStagingCopyPattern);
+  APPLY_REWRITE_PATTERN(FixOffsetExtractAlignedPointerPattern,
+                        FoldInPlaceSelfCopyPattern);
+
+  // Infer mix_mode when TritonToLinalg defaulted to "aiv" (e.g. kernels using
+  // explicit CUBE scopes, CUBE custom ops, or L1/L0C allocations without
+  // tt.dot).
+  module.walk([](func::FuncOp funcOp) {
+    auto mixMode = funcOp->getAttrOfType<StringAttr>("mix_mode");
+    if (!mixMode || mixMode.getValue() != "aiv")
+      return;
+    bool hasCube = false;
+    bool hasVector = false;
+    funcOp.walk([&](Operation *op) {
+      if (auto scopeOp = dyn_cast<scope::ScopeOp>(op)) {
+        if (auto ct = scopeOp->getAttrOfType<hivm::TCoreTypeAttr>(
+                "hivm.tcore_type")) {
+          if (ct.getTcoretype() == hivm::TCoreType::CUBE)
+            hasCube = true;
+          else if (ct.getTcoretype() == hivm::TCoreType::VECTOR)
+            hasVector = true;
+        }
+      } else if (auto customOp = dyn_cast<hivm::CustomOp>(op)) {
+        if (auto ct = customOp->getAttrOfType<hivm::TCoreTypeAttr>(
+                "hivm.tcore_type")) {
+          if (ct.getTcoretype() == hivm::TCoreType::CUBE)
+            hasCube = true;
+          else if (ct.getTcoretype() == hivm::TCoreType::VECTOR)
+            hasVector = true;
+        }
+      } else if (auto allocOp = dyn_cast<memref::AllocOp>(op)) {
+        if (auto space = dyn_cast_or_null<hivm::AddressSpaceAttr>(
+                allocOp.getType().getMemorySpace())) {
+          auto addrSpace = space.getAddressSpace();
+          if (addrSpace == hivm::AddressSpace::L1 ||
+              addrSpace == hivm::AddressSpace::L0A ||
+              addrSpace == hivm::AddressSpace::L0B ||
+              addrSpace == hivm::AddressSpace::L0C)
+            hasCube = true;
+          else if (addrSpace == hivm::AddressSpace::UB)
+            hasVector = true;
+        }
+      } else if (isa<linalg::LinalgOp>(op) && !isa<linalg::MatmulOp>(op)) {
+        if (!isInCubeScope(op))
+          hasVector = true;
+      }
+    });
+    if (hasCube) {
+      funcOp->setAttr("mix_mode", StringAttr::get(funcOp.getContext(),
+                                                  hasVector ? "mix" : "aic"));
+    }
+  });
 }
 
 std::unique_ptr<OperationPass<ModuleOp>>
