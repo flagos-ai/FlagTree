@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from triton._flagtree_backend import FLAGTREE_BACKEND
 
 device_type = "cuda"
+_is_xpu = FLAGTREE_BACKEND == "xpu"
 _allocator = None
 _allocator_wrapper = None
 _mem_pool = None
@@ -123,7 +124,7 @@ if enabled:
 
     void* flagcx_alloc_plug(size_t size, int device, void* stream) {
     void* ptr = nullptr;
-    flagcxResult_t err = flagcxMemAlloc(&ptr, size);
+    flagcxResult_t err = flagcxMemAlloc(&ptr, size%(allocator_arg)s);
     if (err != flagcxSuccess) {
         return nullptr;
     }
@@ -132,12 +133,12 @@ if enabled:
 
     void flagcx_free_plug(void* ptr, size_t size, int device, void* stream) {
     if (ptr != nullptr) {
-        flagcxMemFree(ptr);
+        flagcxMemFree(ptr%(allocator_arg)s);
     }
     }
 
     }
-    """
+    """ % {"allocator_arg": ", flagcxMemSHMEM" if _is_xpu else ""}
 
 
 def compile_flagcx_allocator():
@@ -146,6 +147,9 @@ def compile_flagcx_allocator():
 
     try:
         out_dir = tempfile.gettempdir()
+        if _is_xpu:
+            out_dir = os.path.join(out_dir, "flagcx_xpu")
+            os.makedirs(out_dir, exist_ok=True)
         # The GCU shim calls a different FlagCX allocation API and links TOPS.
         lib_name = f"flagcx_allocator_{_runtime.name}" if _runtime is not None else "flagcx_allocator"
         lib_path = os.path.join(out_dir, f"{lib_name}.so")
@@ -204,10 +208,10 @@ def compile_flagcx_allocator():
         )
 
 
-def get_mem_pool():
-    init_communicator()
+def get_mem_pool(*, backend=None):
     """Return a cached PyTorch MemPool backed by flagcxMemAlloc."""
     global _mem_pool, _flagcx_allocator_failed_to_compile
+    init_communicator(backend=backend)
     if enabled and _mem_pool is None and not _flagcx_allocator_failed_to_compile:
         compile_flagcx_allocator()
         if _allocator is not None:
@@ -249,14 +253,15 @@ def cleanup_communicator():
     dist.barrier()
     for win, dev_mem, buf_tensor in _dist_resources:
         flagcx.flagcxDevMemFreeDevicePtr(dev_mem)
-    if dev_comm is not None:
+    if dev_comm_dptr is not None:
         flagcx.flagcxDevCommFreeDevicePtr(dev_comm)
     for win, dev_mem, buf_tensor in _dist_resources:
         flagcx.flagcxDevMemDestroy(comm, dev_mem)
     if dev_comm is not None:
         flagcx.flagcxDevCommDestroy(comm, dev_comm)
-    for win, dev_mem, buf_tensor in _dist_resources:
-        flagcx.flagcxCommWindowDeregister(comm, win)
+    if not _is_xpu:
+        for win, dev_mem, buf_tensor in _dist_resources:
+            flagcx.flagcxCommWindowDeregister(comm, win)
     flagcx.flagcxCommDestroy(comm)
     _dist_resources.clear()
     comm = None
@@ -268,11 +273,11 @@ def cleanup_communicator():
     print(f"[Rank {rank}] Done")
 
 
-def init_communicator():
-    global comm, rank, _init_communicator_
+def init_communicator(*, backend=None):
+    global comm, rank, dev_comm, _init_communicator_
     if not enabled or _init_communicator_:
         return
-    dist.init_process_group(backend=_default_torch_dist_backend())
+    dist.init_process_group(backend=backend if backend is not None else _default_torch_dist_backend())
     rank = dist.get_rank()
     world_size = dist.get_world_size()
     local_rank = int(os.environ.get("LOCAL_RANK", rank))
@@ -302,6 +307,22 @@ def init_communicator():
     # Init FlagCX communicator
     comm = flagcx.flagcxCommInitRank(world_size, unique_id, rank)
     print(f"[Rank {rank}] FlagCX comm initialized")
+    if _is_xpu:
+        # Initialize XSHMEM before the first allocation from the FlagCX pool.
+        reqs = flagcxDevCommRequirements()
+        reqs.intraMulticast = False
+        reqs.barrierCount = 8
+        reqs.intraBarrierCount = 8
+        reqs.interBarrierCount = 8
+        reqs.intraLLA2ABlockCount = 0
+        reqs.intraLLA2ASlotCount = 0
+        reqs.interForceEnable = False
+        reqs.interContextCount = 4
+        reqs.interSignalCount = 8
+        reqs.interCounterCount = 8
+
+        dev_comm = flagcx.flagcxDevCommCreate(comm, reqs)
+        print(f"[Rank {rank}] DevComm created")
     _init_communicator_ = True
 
 
@@ -310,10 +331,11 @@ def create_dist_tensor(buf_tensor):
     buf_ptr = buf_tensor.data_ptr()
     buf_size = buf_tensor.numel() * buf_tensor.element_size()
 
-    backend = _runtime if _runtime is not None else backend_adapter
-    win_flags = getattr(backend, "window_registration_flags", FLAGCX_WIN_COLL_SYMMETRIC)
-    win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=win_flags)
-    print(f"[Rank {rank}] Window registered (flags=0x{win_flags:x})")
+    if not _is_xpu:
+        backend = _runtime if _runtime is not None else backend_adapter
+        win_flags = getattr(backend, "window_registration_flags", FLAGCX_WIN_COLL_SYMMETRIC)
+        win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=win_flags)
+        print(f"[Rank {rank}] Window registered (flags=0x{win_flags:x})")
 
     if dev_comm is None:
         # All registered buffers share the communicator and its synchronization slots.
@@ -331,17 +353,18 @@ def create_dist_tensor(buf_tensor):
 
         dev_comm = flagcx.flagcxDevCommCreate(comm, reqs)
         print(f"[Rank {rank}] DevComm created")
-        dev_comm_dptr = flagcx.flagcxDevCommGetDevicePtr(dev_comm)
     else:
         print(f"[Rank {rank}] DevComm reused")
 
-    # Create DevMem (with window)
+    if dev_comm_dptr is None:
+        dev_comm_dptr = flagcx.flagcxDevCommGetDevicePtr(dev_comm)
+
     dev_mem = flagcx.flagcxDevMemCreate(comm, buf_ptr, buf_size, win)
     print(f"[Rank {rank}] DevMem created")
 
     # Get the per-buffer device pointer for Triton.
     dev_mem_dptr = flagcx.flagcxDevMemGetDevicePtr(dev_mem)
-    # Keep each allocation alive until its window is deregistered.
+    # Keep each allocation alive until its device memory view and window are released.
     _dist_resources.append((win, dev_mem, buf_tensor))
     print(f"[Rank {rank}] Device pointers: comm={dev_comm_dptr.value:#x}, "
           f"mem={dev_mem_dptr.value:#x}")
