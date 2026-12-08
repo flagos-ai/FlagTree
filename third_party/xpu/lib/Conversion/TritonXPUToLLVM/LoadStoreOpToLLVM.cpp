@@ -2716,10 +2716,13 @@ struct XPUGM2LMOpConversion
       */
       SmallVector<bool> maskLists;
       if (predMask) {
-        // Per-element masked load. Each lane gets its own DMA whose length is 0
-        // for masked-off lanes: that leaves the lane's LM slot holding the
-        // `other` prefill instead of being overwritten with the neighbours'
-        // data, and it never dereferences an out-of-range GM address.
+        // Per-element masked load. Each lane gets its own DMA whose address is
+        // clamped to llGMPtrs[0] for masked-off lanes and whose length stays
+        // the full element size: a zero-length descriptor is only safe when
+        // the DMA engine ignores its address field (dma_excp_mask=1), which
+        // not all runtime stacks guarantee. The clamped full-length copy may
+        // overwrite a masked-off lane's LM slot with GM[0] data; consumers
+        // that need the `other` prefill must re-apply the mask downstream.
         readBytes = elemBytes;
         for (size_t i = 0; i < llGMPtrs.size(); ++i) {
           Value laneMask = i < llMasks.size() ? llMasks[i] : llMasks[0];
@@ -2727,7 +2730,7 @@ struct XPUGM2LMOpConversion
           Value dstPtr = bitcast(llLMPtrs[i], ptr_ty(ctx, 0));
           Value srcPtr = bitcast(base, ptr_ty(ctx, 1));
           createGM2LMOp(rewriter, ctx, loc, srcPtr, dstPtr, offsetBytes,
-                        select(laneMask, readBytes, i32_val(0)));
+                        readBytes);
         }
         if (!async)
           createMfenceLMOp(rewriter, loc);
