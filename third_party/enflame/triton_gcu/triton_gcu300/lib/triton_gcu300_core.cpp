@@ -79,7 +79,8 @@ struct Gcu300Pipeline_ {
   std::vector<std::pair<std::string, std::string>> passes;
   std::string lastError;
   bool printGeneric = false;
-  bool printDebugInfo = false; // FlagPrism: include source locations only when requested.
+  // FlagPrism: print source locations only when requested.
+  bool printDebugInfo = false;
   bool printAfterAll = false;
   bool disableThreading = false;
   bool printModuleScope = false;
@@ -108,7 +109,7 @@ void gcu300_pipeline_add_pass(Gcu300Pipeline p, const char *pass_name,
 
   llvm::StringRef name(pass_name);
 
-  // FlagPrism: this option controls IR printing, so handle it before building the pass pipeline.
+  // FlagPrism: handle this IR printing option before building the pipeline.
   if (name == "flagprism-mlir-print-debuginfo") {
     p->printDebugInfo = true;
     return;
