@@ -60,6 +60,8 @@ jobs:
         MAX_JOBS=32 python3 -m pip install . --no-build-isolation -v
       flaggems-pre-command: |-
         source /usr/local/Ascend/ascend-toolkit/set_env.sh
+      flaggems-vllm-pre-command: |-
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
       FLAGTREE_FEISHU_APP_ID: ${{ secrets.FLAGTREE_FEISHU_APP_ID }}
