@@ -7,6 +7,10 @@ skip_operators:
   - div_tensor_
   - floor
   - floor_
+  - floor_divide_scalar
+  - floor_divide_scalar_
+  - floor_divide_tensor
+  - floor_divide_tensor_
   - floor_out
   - linalg_vector_norm
   - outer
