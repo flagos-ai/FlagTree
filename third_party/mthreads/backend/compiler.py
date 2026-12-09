@@ -18,7 +18,6 @@ import subprocess
 import tempfile
 
 _DEFAULT_MUSA_PREFIX = "/usr/local/musa"
-_RLC_POLICY_CACHE_VERSION = "musa-rlc-v7"
 
 # FlagGems uses this feature level to distinguish a backend that turns known
 # MTGPU register-allocation failures into recoverable autotuning failures from
@@ -269,10 +268,6 @@ def _max_static_shared_memory_from_arch(arch: object) -> Optional[int]:
     if capability == 22:
         return 73728
     return None
-
-
-def _rlc_policy_signature() -> str:
-    return f"{_RLC_POLICY_CACHE_VERSION}-{int(bool(knobs.musa.rlc_enhance))}"
 
 
 def _check_static_shared_memory(metadata: Dict[str, Any], arch: object) -> None:
@@ -820,10 +815,6 @@ class MUSAOptions:
     arch: Optional[str] = None
     instrumentation_mode: str = ""
     inplace_alias_pairs: str = ""
-    # Compile-key fragment for FLAGTREE_MUSA_RLC_*. Stamped from knobs in
-    # parse_options so JITFunction.device_caches (which keys on str(options))
-    # cannot reuse an incumbent binary after an in-process enhance flip.
-    rlc_policy: str = ""
 
     def __post_init__(self):
         default_libdir = Path(__file__).parent / "lib"
@@ -1047,7 +1038,6 @@ class MUSABackend(BaseBackend):
         })
         if "warp_size" not in args:
             args["warp_size"] = _warp_size_from_capability(capability)
-        args["rlc_policy"] = _rlc_policy_signature()
         return MUSAOptions(**args)
 
     def pack_metadata(self, metadata):
@@ -1415,9 +1405,7 @@ class MUSABackend(BaseBackend):
         if knobs.runtime.add_stages_inspection_hook is not None:
             knobs.runtime.add_stages_inspection_hook(self, stages, options, language, arch)
 
+    @functools.lru_cache()
     def hash(self):
-        # Do not lru_cache: RLC knobs are process environment. A no-arg cache
-        # freezes the first FLAGTREE_MUSA_RLC_ENHANCE value for the backend
-        # instance and makes later enhance flips a disk-cache no-op.
         version = get_musa_version()
-        return f"{version}-{self.target.arch}-rlc{_rlc_policy_signature()}"
+        return f"{version}-{self.target.arch}"
