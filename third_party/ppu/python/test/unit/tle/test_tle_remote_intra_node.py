@@ -6,7 +6,7 @@ multi-node run)::
     LOCAL_WORLD_SIZE=2 torchrun --nproc_per_node=2 --nnodes=1 \
         third_party/ppu/python/test/unit/tle/test_tle_remote_intra_node.py
 
-``test_tle_remote_intra_node.sh`` applies the validated PPU FlagCX defaults.
+``run_tle_distributed.sh`` applies the validated PPU FlagCX defaults.
 Without ``WORLD_SIZE``/``LOCAL_WORLD_SIZE`` the module is skipped, so the
 ordinary single-process PPU unit suite is unaffected.
 """

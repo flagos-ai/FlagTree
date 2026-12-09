@@ -11,7 +11,7 @@ Run on one node::
     LOCAL_WORLD_SIZE=2 torchrun --nproc_per_node=2 --nnodes=1 \
         third_party/ppu/python/test/unit/tle/test_tle_signal_wait.py
 
-``test_tle_signal_wait.sh`` applies the validated PPU FlagCX defaults and a
+``run_tle_distributed.sh`` applies the validated PPU FlagCX defaults and a
 wall-clock timeout for deadlock detection.
 """
 

@@ -187,15 +187,18 @@ python3 -m pytest -q $T/test_tle_comm_config.py $T/test_tle_runtime_config.py \
 python3 -m pytest -q $T/test_tle_grid_barrier.py
 ```
 
-节点内 2/4 卡（脚本都是 `run_tle_distributed.sh` 的薄封装）：
+节点内 2/4 卡（统一通过 `run_tle_distributed.sh` 启动）：
 
 ```bash
-NPROC_PER_NODE=2 bash $T/test_tle_shard_id_distributed.sh
-NPROC_PER_NODE=2 bash $T/test_tle_remote_intra_node.sh
-NPROC_PER_NODE=2 bash $T/test_tle_signal_wait.sh
-NPROC_PER_NODE=2 bash $T/test_tle_signal_pingpong.sh
-NPROC_PER_NODE=2 bash $T/test_tle_barrier_space.sh      # RUN_TIMEOUT=1800
+NPROC_PER_NODE=2 bash $T/run_tle_distributed.sh $T/test_tle_shard_id_distributed.py
+NPROC_PER_NODE=2 bash $T/run_tle_distributed.sh $T/test_tle_remote_intra_node.py
+NPROC_PER_NODE=2 bash $T/run_tle_distributed.sh $T/test_tle_signal_wait.py
+NPROC_PER_NODE=2 bash $T/run_tle_distributed.sh $T/test_tle_signal_pingpong.py
+NPROC_PER_NODE=2 bash $T/run_tle_distributed.sh $T/test_tle_barrier_space.py
 ```
+
+launcher 保留了各测试原来的默认超时（signal_wait 600s、pingpong 900s、
+barrier 1800s；shard_id/remote 无默认超时），可用 `RUN_TIMEOUT` 覆盖。
 
 单机双卡 forced-net（**不是跨节点结果**）：
 

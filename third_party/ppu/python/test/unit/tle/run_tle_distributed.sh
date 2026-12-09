@@ -23,7 +23,28 @@ nnodes="${NNODES:-1}"
 node_rank="${NODE_RANK:-0}"
 master_addr="${MASTER_ADDR:-127.0.0.1}"
 port="${MASTER_PORT:-29640}"
-run_timeout="${RUN_TIMEOUT:-}"
+
+# Preserve the per-test wall-clock guards that used to live in the thin
+# wrappers. RUN_TIMEOUT overrides the default. Tests without a deadlock-prone
+# device loop (shard_id, intra-node remote) keep the old no-timeout behavior.
+case "$(basename "${test_py}")" in
+    test_tle_shard_id_distributed.py | test_tle_remote_intra_node.py)
+        default_timeout=""
+        ;;
+    test_tle_signal_wait.py)
+        default_timeout=600
+        ;;
+    test_tle_signal_pingpong.py)
+        default_timeout=900
+        ;;
+    test_tle_barrier_space.py)
+        default_timeout=1800
+        ;;
+    *)
+        default_timeout=1800
+        ;;
+esac
+run_timeout="${RUN_TIMEOUT:-${default_timeout}}"
 
 export LOCAL_WORLD_SIZE="${LOCAL_WORLD_SIZE:-${nproc_per_node}}"
 export FLAGCX_ADAPTOR="${FLAGCX_ADAPTOR:-ppu}"

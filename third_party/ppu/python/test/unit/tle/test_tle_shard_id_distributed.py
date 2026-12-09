@@ -7,7 +7,7 @@ multi-node run)::
         third_party/ppu/python/test/unit/tle/test_tle_shard_id_distributed.py
 
 The PPU FlagCX runtime currently needs the P2P staging buffers to be smaller
-than FlagCX's 64 MB default; ``test_tle_shard_id_distributed.sh`` applies the
+than FlagCX's 64 MB default; ``run_tle_distributed.sh`` applies the
 validated values unless the caller overrides them.  Without
 ``WORLD_SIZE``/``LOCAL_WORLD_SIZE`` the module is skipped, so the ordinary
 single-process PPU unit suite is unaffected.
