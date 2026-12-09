@@ -65,7 +65,11 @@ submodule_registrar = SubmoduleRegistrar(submodules=(
     },
     {
         "name": "flir", "url": "https://github.com/flagos-ai/flir.git", "commit_id":
-        "4ad96efad2f890c2b1d6135674775787d6c7f363" if flagtree_configs.flagtree_backend == "evas" else None
+        "d5645bfd747c85d2cd177922940494304f200e8f"
+    },
+    {
+        "name": "flagmega", "url": "https://github.com/flagos-ai/FlagMega.git", "commit_id":
+        "98cfb6f76ea7495a7af83a0f29aff113b4ecfa8e"
     },
     {"name": "FlagPrism", "url": "https://github.com/flagos-ai/FlagPrism.git"},
     {
