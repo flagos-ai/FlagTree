@@ -76,6 +76,15 @@ jobs:
         with:
           backend: rpu
 
+      - name: Mask board connection details
+        if: steps.check_backend.outputs.should_skip != 'true'
+        shell: bash
+        run: |
+          board_host="$(ssh -G rpuboard 2>/dev/null | awk '$1 == "hostname" { print $2 }')"
+          if [[ -n "$board_host" && "$board_host" != rpuboard ]]; then
+            printf '::add-mask::%s\n' "$board_host"
+          fi
+
       - name: Sync source to RPU board
         if: steps.check_backend.outputs.should_skip != 'true'
         shell: bash
@@ -112,8 +121,9 @@ jobs:
           n=0
           while :; do
             rc=0
-            ssh -tt -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=20 rpuboard 'set -e
+            ssh -q -tt -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=20 rpuboard 'set -e
               cd ~/FlagTree-ci
+              printf "::add-mask::%s\n" "$HOME" "$(dirname "$(pwd -P)")"
               source ~/env.sh
               export FLAGTREE_BACKEND=rpu
               HXCC_DIR="${HXCC_ROOT:-${RPU_LLVM_ROOT:?Set HXCC_ROOT}}"
@@ -167,8 +177,9 @@ jobs:
           n=0
           while :; do
             rc=0
-            ssh -tt -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=20 rpuboard 'set -e
+            ssh -q -tt -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=20 rpuboard 'set -e
             cd ~/FlagTree-ci
+            printf "::add-mask::%s\n" "$HOME" "$(dirname "$(pwd -P)")"
             source ~/env.sh
             HXCC_DIR="${HXCC_ROOT:-${RPU_LLVM_ROOT:?Set HXCC_ROOT}}"
             export HXCC_ROOT="$HXCC_DIR" RPU_LLVM_ROOT="$HXCC_DIR" RPU_HXCC="$HXCC_DIR/bin/hxcc"
