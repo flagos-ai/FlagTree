@@ -1878,9 +1878,9 @@ struct SCFForPattern : public OpConversionPattern<scf::ForOp> {
     // convenience. Otherwise, failure is returned.
     if (failed(
 #ifdef __TLE__
-            convertRegionTypesWithValueContext(&newOp.getRegion(),
-                                               *getTypeConverter<TritonGPUTypeConverter>(),
-                                               rewriter)
+            convertRegionTypesWithValueContext(
+                &newOp.getRegion(), *getTypeConverter<TritonGPUTypeConverter>(),
+                rewriter)
 #else
             rewriter.convertRegionTypes(&newOp.getRegion(), *getTypeConverter())
 #endif

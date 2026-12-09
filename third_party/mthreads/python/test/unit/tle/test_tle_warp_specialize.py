@@ -889,8 +889,7 @@ def _ws_scf_accumulate_worker(src, out, steps, BLOCK: tl.constexpr):
 @triton.jit
 def _ws_asymmetric_scf_accumulate(src, out, steps, BLOCK: tl.constexpr):
     tle.gpu.warp_specialize(
-        [(_ws_simple_default, (out, )),
-         (_ws_scf_accumulate_worker, (src, out, steps, BLOCK))],
+        [(_ws_simple_default, (out, )), (_ws_scf_accumulate_worker, (src, out, steps, BLOCK))],
         worker_num_warps=[1],
         worker_num_regs=[32],
     )
