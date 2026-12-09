@@ -1822,13 +1822,14 @@ static void eraseDeadMaterializations(
 
 static LogicalResult
 convertRegionTypesWithValueContext(Region *region,
-                                   const TypeConverter &converter,
+                                   const TritonGPUTypeConverter &converter,
                                    ConversionPatternRewriter &rewriter) {
   if (region->empty())
     return success();
   Block &entry = region->front();
   TypeConverter::SignatureConversion signature(entry.getNumArguments());
   for (BlockArgument argument : entry.getArguments()) {
+    converter.rememberBlockArgumentWarpCount(argument);
     Type converted = converter.convertType(argument);
     if (!converted)
       return failure();
@@ -1878,7 +1879,8 @@ struct SCFForPattern : public OpConversionPattern<scf::ForOp> {
     if (failed(
 #ifdef __TLE__
             convertRegionTypesWithValueContext(&newOp.getRegion(),
-                                               *getTypeConverter(), rewriter)
+                                               *getTypeConverter<TritonGPUTypeConverter>(),
+                                               rewriter)
 #else
             rewriter.convertRegionTypes(&newOp.getRegion(), *getTypeConverter())
 #endif
@@ -1987,8 +1989,9 @@ public:
       rewriter.inlineRegionBefore(op.getRegion(i), dstRegion, dstRegion.end());
       if (failed(
 #ifdef __TLE__
-              convertRegionTypesWithValueContext(&dstRegion, *converter,
-                                                 rewriter)
+              convertRegionTypesWithValueContext(
+                  &dstRegion, *getTypeConverter<TritonGPUTypeConverter>(),
+                  rewriter)
 #else
               rewriter.convertRegionTypes(&dstRegion, *converter)
 #endif

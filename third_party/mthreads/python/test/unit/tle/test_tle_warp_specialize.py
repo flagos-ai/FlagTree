@@ -870,3 +870,40 @@ def test_ws_late_wait_and_nested_loops_runtime(tmp_path):
     result = subprocess.run([sys.executable, "-c", command], env=environment, capture_output=True, text=True,
                             timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@triton.jit
+def _ws_scf_accumulate_worker(src, out, steps, BLOCK: tl.constexpr):
+    lane = tl.arange(0, BLOCK)
+    seed = tl.load(src + lane)
+    first = seed
+    second = seed
+    for step in tl.range(1, steps):
+        value = tl.load(src + step * BLOCK + lane)
+        first = first + value
+        second = second + value * 0.5
+    tl.store(out + 1 + lane, first)
+    tl.store(out + 1 + BLOCK + lane, second)
+
+
+@triton.jit
+def _ws_asymmetric_scf_accumulate(src, out, steps, BLOCK: tl.constexpr):
+    tle.gpu.warp_specialize(
+        [(_ws_simple_default, (out, )),
+         (_ws_scf_accumulate_worker, (src, out, steps, BLOCK))],
+        worker_num_warps=[1],
+        worker_num_regs=[32],
+    )
+
+
+def test_asymmetric_worker_scf_iter_args_keep_partition_layout():
+    compiled = compile_musa(
+        _ws_asymmetric_scf_accumulate,
+        {"src": "*fp32", "out": "*fp32", "steps": "i32"},
+        {"BLOCK": 256},
+        options={"num_warps": 4, "enable_fp_fusion": False},
+    )
+    ttgir = compiled.asm["ttgir"]
+    assert "num_warps(1)" in ttgir
+    assert "scf.for" in ttgir
+    assert re.search(r"warpsPerCTA = \[1\]", ttgir), ttgir

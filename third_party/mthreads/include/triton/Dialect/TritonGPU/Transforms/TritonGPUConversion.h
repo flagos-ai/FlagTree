@@ -8,6 +8,9 @@
 #define TRITON_DIALECT_TRITONGPU_TRANSFORMS_TRITONGPUCONVERSION_H_
 
 #include "mlir/Transforms/DialectConversion.h"
+#ifdef __TLE__
+#include "llvm/ADT/DenseMap.h"
+#endif
 
 namespace mlir {
 
@@ -18,6 +21,7 @@ public:
   int getNumWarps() const { return numWarps; }
 #ifdef __TLE__
   int getNumWarps(Value value) const;
+  void rememberBlockArgumentWarpCount(BlockArgument argument) const;
 #endif
   int getThreadsPerWarp() const { return threadsPerWarp; }
   int getNumCTAs() const { return numCTAs; }
@@ -31,6 +35,9 @@ private:
   int numWarps;
   int threadsPerWarp;
   int numCTAs;
+#ifdef __TLE__
+  mutable llvm::DenseMap<BlockArgument, int> originalBlockArgumentWarpCounts;
+#endif
 };
 
 class TritonGPUConversionTarget : public ConversionTarget {
