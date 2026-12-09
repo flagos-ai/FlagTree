@@ -110,16 +110,18 @@ def from_buffer_to_tensor_pointer(src: buffer, _semantic=None) -> tl.tensor:
 
 
 @builtin
-def copy(src, dst, shape, inter_no_alias=False, _semantic=None):
+def copy(src, dst, shape, inter_no_alias=False, cache_modifier="", _semantic=None):
     """Copy data from `src` to `dst` shaped by `shape`.
 
     :param inter_no_alias: If True, the copy is annotated as no aliasing between different iterations.
+    :param cache_modifier: Use `.l2_disable` to bypass L2 cache at the GM endpoint.
     """
     assert len(shape) != 0, "Can't deduce copy extents from args"
 
     shape = _unwrap_if_constexpr(shape)
     inter_no_alias = _unwrap_if_constexpr(inter_no_alias)
-    tle_semantic.copy(src, dst, shape, inter_no_alias, _semantic.builder)
+    cache_modifier = _unwrap_if_constexpr(cache_modifier)
+    tle_semantic.copy(src, dst, shape, inter_no_alias, cache_modifier, _semantic.builder)
 
 
 @builtin

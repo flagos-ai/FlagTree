@@ -972,6 +972,8 @@ class TritonSemantic(Generic[TensorTy]):
                 cache = ir.CACHE_MODIFIER.CG
             elif cache_modifier == ".cv":
                 cache = ir.CACHE_MODIFIER.CV
+            elif cache_modifier == ".l2_disable":
+                cache = ir.CACHE_MODIFIER.L2_DISABLE
             else:
                 raise ValueError(f"Cache modifier {cache_modifier} not supported")
         return cache
@@ -987,6 +989,8 @@ class TritonSemantic(Generic[TensorTy]):
                 cache = ir.CACHE_MODIFIER.CS
             elif cache_modifier == ".wt":
                 cache = ir.CACHE_MODIFIER.WT
+            elif cache_modifier == ".l2_disable":
+                cache = ir.CACHE_MODIFIER.L2_DISABLE
             else:
                 raise ValueError(f"Cache modifier {cache_modifier} not supported")
         return cache

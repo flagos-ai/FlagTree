@@ -14,6 +14,7 @@ def TT_CacheModifierAttr : I32EnumAttr<
         I32EnumAttrCase<"CS", 5, "cs">,
         I32EnumAttrCase<"WT", 6, "wt">,
         I32EnumAttrCase<"CV", 7, "cv">,
+        I32EnumAttrCase<"L2_DISABLE", 8, "l2_disable">,
     ]> {
     let cppNamespace = "::mlir::triton";
 }
