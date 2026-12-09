@@ -176,6 +176,13 @@ python3 -m pip show flagtree
 python3 -c 'import triton; print(triton.__path__)'
 ```
 
+如需在构建 FlagTree 时下载指定版本的 [FlagMega](https://github.com/flagos-ai/FlagMega) 源码，并将其作为独立的包安装，请执行：
+
+```shell
+USE_FLAGMEGA=ON python3 -m pip install . --no-build-isolation -v
+python3 -m pip install ./third_party/flagmega
+```
+
 ## 免源码安装
 
 参见 [用户手册](https://github.com/flagos-ai/FlagTree/wiki/User-Manual)。
