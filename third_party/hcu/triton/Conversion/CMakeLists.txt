@@ -1,0 +1,2 @@
+add_subdirectory(TritonDistributedToTritonGPU)
+add_subdirectory(TritonDistributedToLLVM)

@@ -2,19 +2,9 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)
 include_directories(${CMAKE_CURRENT_BINARY_DIR})
 
-# Distributed and SIMT are HCU-only dialects and conversions. Keep them under
-# the backend while the shared Triton core is built from the main tree.
-add_subdirectory(include/triton/Dialect/Distributed)
-add_subdirectory(include/triton/Dialect/SIMT)
-add_subdirectory(include/triton/Conversion/TritonDistributedToTritonGPU)
-add_subdirectory(include/triton/Conversion/TritonDistributedToLLVM)
 add_subdirectory(include)
-
-add_subdirectory(triton/Dialect/Distributed)
-add_subdirectory(triton/Dialect/SIMT)
+add_subdirectory(triton)
 add_subdirectory(lib)
-add_subdirectory(triton/Conversion/TritonDistributedToTritonGPU)
-add_subdirectory(triton/Conversion/TritonDistributedToLLVM)
 if(FLAGTREE_TLE)
   add_subdirectory(tle_raw)
 endif()
