@@ -222,11 +222,8 @@ jobs:
         env:
           BASE_REVISION: ${{ github.event.pull_request.base.sha }}
           BENCHMARK_BACKEND: ${{ inputs.backend }}
-          CHECKPOINT: ${{ vars.FLAGMEGA_QWEN3_1_7B_CHECKPOINT }}
           FLAGTREE_BUILD_COMMAND: ${{ inputs.flagtree-build-command }}
           GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
-          HF_HUB_DISABLE_XET: '1'
-          HF_HUB_DOWNLOAD_TIMEOUT: '60'
           USE_FLAGMEGA: 'ON'
           DIST_DEV: '1'
           OMP_NUM_THREADS: '1'
@@ -237,13 +234,6 @@ jobs:
           source ~/env.sh
           set -euo pipefail
           source "$FLAGMEGA_VENV/bin/activate"
-          checkpoint_args=()
-          if [[ -n "$CHECKPOINT" ]]; then
-            checkpoint_args=(--checkpoint "$CHECKPOINT")
-          elif ! python3 -c 'import huggingface_hub' 2>/dev/null; then
-            PIP_CONSTRAINT=/dev/null python3 -m pip install huggingface_hub
-          fi
-
           # Build the PR base with the same toolchain in a separate environment.
           perf_root=$(mktemp -d "$RUNNER_TEMP/flagmega-perf.XXXXXX")
           baseline="$perf_root/source"
@@ -278,7 +268,6 @@ jobs:
           visible_devices=${!GPU_ENV_VAR:-0}
           env "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$perf_root" python3 \
             third_party/flagmega/examples/02-qwen3-1.7b-bf16/performance_gate.py \
-            "${checkpoint_args[@]}" \
             --baseline-python "$perf_root/venv/bin/python3" \
             --baseline-revision "$BASE_REVISION" \
             --candidate-revision "$(git rev-parse HEAD)" \
