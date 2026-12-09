@@ -163,6 +163,29 @@ def main():
         ok &= _check("GET", buf[dst:dst + N], _expected(peer, rnd), rank, peer, rnd)
         dist.barrier()
 
+    # The first buffer fixed the node-transfer-only dev_comm layout.  A second
+    # buffer registered the default way (no counts repeated) must reuse that
+    # same DevComm; one round through it proves the shared layout is usable.
+    buf2 = tle.allocate_dist_tensor(BUFFER_ELEMS, dtype=torch.float32, device=torch.device("cuda", local_rank))
+    ctx2 = tle.create_dist_tensor(buf2)
+    dist.barrier()
+    buf2[PUT_SRC:PUT_SRC + N] = _expected(rank, ROUNDS)
+    buf2[PUT_DST:PUT_DST + N].fill_(-1)
+    buf2[GET_DST:GET_DST + N].fill_(-1)
+    torch.cuda.synchronize()
+
+    _node_put_kernel[(1, )](buf2, ctx2, peer, PUT_SRC, PUT_DST, N, num_warps=4)
+    torch.cuda.synchronize()
+    dist.barrier()
+    ok &= _check("PUT2", buf2[PUT_DST:PUT_DST + N], _expected(sender, ROUNDS), rank, peer, ROUNDS)
+    dist.barrier()
+
+    _node_get_kernel[(1, )](buf2, ctx2, peer, PUT_SRC, GET_DST, N, num_warps=4)
+    torch.cuda.synchronize()
+    dist.barrier()
+    ok &= _check("GET2", buf2[GET_DST:GET_DST + N], _expected(peer, ROUNDS), rank, peer, ROUNDS)
+    dist.barrier()
+
     result = torch.tensor([int(ok)], dtype=torch.int32, device="cuda")
     dist.all_reduce(result, op=dist.ReduceOp.MIN)
     tle.cleanup_communicator()
