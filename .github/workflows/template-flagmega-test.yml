@@ -221,6 +221,7 @@ jobs:
         timeout-minutes: 45
         env:
           BASE_REVISION: ${{ github.event.pull_request.base.sha }}
+          BENCHMARK_BACKEND: ${{ inputs.backend }}
           CHECKPOINT: ${{ vars.FLAGMEGA_QWEN3_1_7B_CHECKPOINT }}
           FLAGTREE_BUILD_COMMAND: ${{ inputs.flagtree-build-command }}
           GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
@@ -258,12 +259,20 @@ jobs:
           if ! (
             cd "$baseline" &&
               source "$perf_root/venv/bin/activate" &&
-              bash -euxo pipefail -c "$FLAGTREE_BUILD_COMMAND" &&
-              PIP_CONSTRAINT=/dev/null python3 -m pip install './third_party/flagmega[safetensors]'
+              bash -euxo pipefail -c "$FLAGTREE_BUILD_COMMAND"
           ) > "$perf_root/baseline-build.log" 2>&1; then
             tail -n 100 "$perf_root/baseline-build.log"
             exit 1
           fi
+          baseline_flagmega="$baseline/third_party/flagmega"
+          # The initial AMD pin picked a kernel with an NVIDIA-only codegen
+          # template for this model. Use the fixed checkout for that baseline.
+          if [[ "$BENCHMARK_BACKEND" == "amd" &&
+                "$(git -C "$baseline_flagmega" rev-parse HEAD)" == "98cfb6f76ea7495a7af83a0f29aff113b4ecfa8e" ]]; then
+            baseline_flagmega="$GITHUB_WORKSPACE/third_party/flagmega"
+            echo "Using the fixed FlagMega checkout for the initial AMD baseline"
+          fi
+          PIP_CONSTRAINT=/dev/null "$perf_root/venv/bin/python3" -m pip install "${baseline_flagmega}[safetensors]"
 
           # Run after the parallel suite and use only the first assigned GPU.
           visible_devices=${!GPU_ENV_VAR:-0}
@@ -273,5 +282,5 @@ jobs:
             --baseline-python "$perf_root/venv/bin/python3" \
             --baseline-revision "$BASE_REVISION" \
             --candidate-revision "$(git rev-parse HEAD)" \
-            --baseline-flagmega "$(git -C "$baseline/third_party/flagmega" rev-parse HEAD)" \
+            --baseline-flagmega "$(git -C "$baseline_flagmega" rev-parse HEAD)" \
             --candidate-flagmega "$(git -C third_party/flagmega rev-parse HEAD)"
