@@ -1429,7 +1429,9 @@ def copy(
                     )
                 elif iluvatar_enabled:
                     # Iluvatar's semantic.load carries an extra stride slot
-                    # after other; ordinary TLE copies leave it unset.
+                    # after other; ordinary TLE copies leave it unset. A copy
+                    # that declares the row stride goes through
+                    # tle.gpu.iluvatar.copy instead.
                     tt_load = _semantic.load(src, mask, other, None, boundary_check, padding_option, cache_modifier,
                                              eviction_policy, volatile)
                 else:

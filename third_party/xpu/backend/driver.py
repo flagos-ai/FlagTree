@@ -7,10 +7,11 @@ import functools
 from typing import List
 from pathlib import Path
 
-from triton.runtime.build import _build
-from triton.runtime.cache import get_cache_manager
+from triton._utils import find_paths_if, get_iterable_path
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import GPUDriver
+from triton.runtime.build import _build
+from triton.runtime.cache import get_cache_manager
 
 # Imported once here, not per launch. A `from ... import` inside the hot
 # XPULauncher.__call__ still calls builtins.__import__ every launch; in envs
@@ -563,19 +564,17 @@ def ty_to_cpp(ty):
     }[ty]
 
 
-def make_launcher(constants, signature, ids, metadata):
+def make_launcher(signature, metadata):
     xpu_arch = metadata.xpu_arch
     is_sdnn = metadata.is_sdnn
     ewtable = metadata.ewtable
     tensor_args = metadata.tensor_args
     kernel_name = metadata.name
 
-    # Triton 3.6 keeps constexpr parameters in the signature dict; they are not
-    # runtime arguments to the kernel ABI. The XPU LLVM kernel takes only the
-    # non-constexpr params; gridX/gridY/gridZ are appended by the LoopGrid pass
-    # and injected at device-launch time (see device/xpu3/launch.cpp), so they
-    # must NOT be passed via the python launcher either.
-    signature = {i: ty for i, ty in signature.items() if ty != "constexpr"}
+    # The launcher receives only flattened runtime parameters. Grid dimensions
+    # appended by LoopGrid are injected separately by xpuLaunchKernel.
+    if getattr(metadata, "flagcx_implicit_args", False):
+        signature = {0: "i64", 1: "i64", **{i + 2: ty for i, ty in enumerate(signature.values())}}
 
     # TensorDescType is lowered to a single ptr<1> in the LLVM kernel (no
     # multi-arg expansion). Map "tensordesc<...>" to a pointer type in the
@@ -975,38 +974,26 @@ class XPULauncher(object):
         self._fn_name = _get_launcher_fn_name(src)
         self._signature = dict(src.signature) if hasattr(src, 'signature') else {}
         self._constants = dict(src.constants) if hasattr(src, 'constants') else {}
-        ids = {"ids_of_const_exprs": src.fn.constexprs if hasattr(src, "fn") else tuple()}
-        constants = src.constants if hasattr(src, "constants") else dict()
-
-        def cst_key(i):
-            if isinstance(i, str):
-                return src.fn.arg_names.index(i)
-            if isinstance(i, tuple):
-                assert len(i) == 1, f"unexpected nested constant key: {i}"
-                return i[0]
-            return i
-
-        constants = {cst_key(key): value for key, value in constants.items()}
-        signature = {cst_key(key): value for key, value in src.signature.items()}
+        # Use the same leaf order for the launcher signature and its values.
+        # A DistributedRtContext supplies its two handles through indexing.
+        arg_types = tuple(self._signature.values())
+        self._runtime_arg_paths = find_paths_if(arg_types, lambda _, ty: ty != "constexpr")
+        signature = {i: get_iterable_path(arg_types, path) for i, path in enumerate(self._runtime_arg_paths)}
         # Must match make_launcher's descriptor expansion (T-1): the cluster (non-SDNN)
         # path converts TensorDescType to a single ptr<1>, so only rank .shape (i32) +
         # rank .strides (i64) follow the base pointer -- the old unconditional SDNN-style
         # expansion doubled the args and zeroed the trailing grid params.
         self._is_sdnn = bool(getattr(metadata, "is_sdnn", False))
-        src = make_launcher(constants, signature, ids, metadata)
+        self._implicit_dist = bool(getattr(metadata, "flagcx_implicit_args", False))
+        src = make_launcher(signature, metadata)
         mod = compile_module_from_src(src, "__triton_launcher_xpu", metadata.xpu_arch)
         self.launch = mod.launch
-        # Everything the launch path can know up front is resolved here: which
-        # operands survive to the kernel ABI, and whether any of them can be a
-        # descriptor that needs expanding. Recomputing this per call (the old
-        # zip list-comp + import + expand loop) costs about as much as a small
-        # kernel's whole device time, so it is lifted out of __call__.
-        sig_types = list(self._signature.values())
-        self._num_operands = len(sig_types)
-        self._keep = tuple(i for i, ty in enumerate(sig_types) if ty != "constexpr")
-        self._all_kept = len(self._keep) == self._num_operands
-        # Same test make_launcher uses to decide the descriptor expansion.
-        self._maybe_desc = any(str(ty).startswith("tensordesc") for ty in sig_types)
+        # Flat kernels with no descriptors or implicit handles can use the
+        # arguments directly. Nested tuples need the same leaf order as the ABI.
+        self._num_operands = len(arg_types)
+        self._can_launch_flat = (not self._implicit_dist
+                                 and self._runtime_arg_paths == [(i, ) for i in range(self._num_operands)]
+                                 and not any(ty.startswith("tensordesc") for ty in signature.values()))
 
     def __call__(self, *args):
         if _PRINT_TRITON_FUNC:
@@ -1016,25 +1003,12 @@ class XPULauncher(object):
         # Drop constexpr entries from bound_args: kernel ABI only takes
         # non-constexpr runtime params; gridX/Y/Z are injected by
         # xpuLaunchKernel itself (LoopGrid pass appended them as kernel args).
-        kernel_args = args[9:]
-        aligned = len(kernel_args) == self._num_operands
-        if self._all_kept and aligned and not self._maybe_desc:
-            # Nothing to drop and nothing to expand: hand the operands over as
-            # they arrived. This is the common case, so it stays allocation-free.
+        if self._can_launch_flat and len(args) == 9 + self._num_operands:
             self.launch(*args)
             return
 
-        if self._all_kept and aligned:
-            filtered = kernel_args
-        else:
-            # zip() semantics of the original loop: operands past the signature
-            # are dropped, which is what the kernel ABI expects.
-            filtered = [kernel_args[i] for i in self._keep if i < len(kernel_args)]
-        if not self._maybe_desc:
-            self.launch(*args[:9], *filtered)
-            return
-
         fixed = args[:9]
+        kernel_args = args[9:]
         # A TensorDescriptor expands to (4*rank + 2) flat arguments, matching
         # tensor_descriptor_type._flatten_ir: the handle group (base pointer,
         # shape and strides as i64, padding flag) followed by the Python-visible
@@ -1042,8 +1016,9 @@ class XPULauncher(object):
         # therefore passed twice, with the same values.
         TensorDescriptor = _TensorDescriptor
         expanded = []
-        for arg in filtered:
-            if isinstance(arg, TensorDescriptor):
+        for path in self._runtime_arg_paths:
+            arg = kernel_args[path[0]] if len(path) == 1 else get_iterable_path(kernel_args, path)
+            if TensorDescriptor is not None and isinstance(arg, TensorDescriptor):
                 expanded.append(arg.base)  # tensor with data_ptr/numel
                 # Must match make_launcher's expansion: only SDNN adds the handle group
                 # (i64 shape/strides + padding flag); on the cluster path it is already
@@ -1056,6 +1031,11 @@ class XPULauncher(object):
                 expanded.extend(arg.strides)  # .strides, i64
             else:
                 expanded.append(arg)
+        if self._implicit_dist:
+            from triton.backends.xpu.distributed import get_implicit_context
+            ctx = get_implicit_context()
+            # Context indices are DevMem then DevComm. The kernel expects DevComm first.
+            expanded[:0] = [int(ctx[1]), int(ctx[0])]
         self.launch(*fixed, *expanded)
 
 

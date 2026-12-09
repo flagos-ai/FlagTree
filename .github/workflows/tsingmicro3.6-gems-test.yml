@@ -22,7 +22,7 @@ name: Tsingmicro3.6-Gems-Test
 
 on:
   pull_request:
-    branches: ["main", "triton_v3.6.x"]
+    branches: ["triton_v3.7.x"]  # Upgrade to Triton 3.7
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
