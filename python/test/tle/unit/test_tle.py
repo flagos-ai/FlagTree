@@ -10,6 +10,7 @@ Tests core functionality of TLE module, including:
 """
 
 import pytest
+from triton._common_ir import ENABLED as COMMON_IR_ENABLED
 import torch
 import triton
 import inspect
@@ -73,6 +74,14 @@ def _masked_copy_zero_fill_kernel(src, dst):
     tle.gpu.copy(src + offsets, smem, [16], mask=mask)
     values = tl.load(tle.gpu.local_ptr(smem, (offsets, )))
     tl.store(dst + offsets, values)
+
+
+@triton.jit
+def _masked_copy_to_global_kernel(src, dst):
+    offsets = tl.arange(0, 16)
+    smem = tle.gpu.alloc([16], dtype=tl.float32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    tle.gpu.copy(src + offsets, smem, [16])
+    tle.gpu.copy(smem, dst + offsets, [16], mask=offsets < 8)
 
 
 @triton.jit
@@ -241,8 +250,12 @@ class TestCopyFrontend:
             target=target,
         )
         ir = module.str_nodebug()
-        assert "arith.constant dense<0.000000e+00> : tensor<16xf32>" in ir
-        assert "tt.load" in ir
+        if COMMON_IR_ENABLED:
+            copy = next(line for line in ir.splitlines() if "tile.copy" in line)
+            assert " mask " in copy and " other " not in copy
+        else:
+            assert "arith.constant dense<0.000000e+00> : tensor<16xf32>" in ir
+            assert "tt.load" in ir
 
     @pytest.mark.skipif(
         not is_ampere_or_newer(),
@@ -261,6 +274,14 @@ class TestCopyFrontend:
         _masked_copy_zero_fill_kernel[(1, )](src, dst, num_warps=4)
         expected = torch.cat((src[:8], torch.zeros_like(src[8:])))
         torch.testing.assert_close(dst, expected, atol=0, rtol=0)
+
+    @pytest.mark.skipif(not _cuda_backend_available(), reason="requires cuda backend")
+    @pytest.mark.skip_if_tle_unsupported("gpu.alloc", "gpu.copy")
+    def test_masked_copy_to_global_preserves_excluded_lanes(self):
+        src = torch.arange(16, device="cuda", dtype=torch.float32)
+        dst = torch.full_like(src, -1)
+        _masked_copy_to_global_kernel[(1, )](src, dst)
+        torch.testing.assert_close(dst, torch.cat((src[:8], torch.full_like(src[8:], -1))), atol=0, rtol=0)
 
     @staticmethod
     def _make_copy_buffer():
@@ -287,7 +308,11 @@ class TestCopyFrontend:
         )
         ir = module.str_nodebug()
         assert "arith.constant dense<0xFF800000> : tensor<16xf32>" in ir
-        assert "tt.load" in ir
+        if COMMON_IR_ENABLED:
+            copy = next(line for line in ir.splitlines() if "tile.copy" in line)
+            assert " mask " in copy and " other " in copy
+        else:
+            assert "tt.load" in ir
 
     @pytest.mark.skipif(not _cuda_backend_available(), reason="requires cuda backend")
     @pytest.mark.skip_if_tle_unsupported("gpu.alloc", "gpu.copy")
@@ -305,7 +330,11 @@ class TestCopyFrontend:
         assert ("arith.constant dense<0xFC00> : tensor<16xf16>" in ir
                 or ("arith.constant dense<0xFF800000> : tensor<16xf32>" in ir and
                     ("arith.truncf" in ir or "tt.fp_to_fp" in ir)))
-        assert "tt.load" in ir
+        if COMMON_IR_ENABLED:
+            copy = next(line for line in ir.splitlines() if "tile.copy" in line)
+            assert " mask " in copy and " other " in copy
+        else:
+            assert "tt.load" in ir
 
     @pytest.mark.skipif(
         not is_ampere_or_newer(),
@@ -524,6 +553,7 @@ class TestBufferedTensor:
             self.memdesc_type_args = None
             self.memdesc_index_args = None
             self.memdesc_subslice_args = None
+            self.tile_subview_args = None
             self.swizzled_encoding_args = None
             self.pipe_create_args = None
             self.tma_copy_args = None
@@ -561,6 +591,10 @@ class TestBufferedTensor:
             self.memdesc_subslice_args = (result_ty, src, list(offsets))
             return "subslice_handle"
 
+        def create_tile_subview(self, src, offsets, shape, strides, layout):
+            self.tile_subview_args = (src, list(offsets), list(shape), list(strides), layout)
+            return "tile_subview_handle"
+
         def create_tma_copy(self, src, dst, offsets, barrier=None, expect_bytes=-1, eviction_policy=None):
             self.tma_copy_args = (src, dst, list(offsets), barrier, expect_bytes)
             if eviction_policy is not None:
@@ -572,29 +606,33 @@ class TestBufferedTensor:
         def create_pipe_create(self, fields, capacity, scope, pipe_name, field_names, reader_names, one_shot):
             self.pipe_create_args = (list(fields), capacity, scope, pipe_name, list(field_names), list(reader_names),
                                      one_shot)
+            return "pipe_identity"
 
-        def create_pipe_writer_acquire(self, fields, stage, phase, capacity, scope, pipe_name, field_names):
+        def create_pipe_writer_acquire(self, identity, fields, stage, phase, capacity, scope, pipe_name, field_names):
             self.pipe_ops.append(
-                ("writer_acquire", list(fields), stage, phase, capacity, scope, pipe_name, list(field_names)))
+                ("writer_acquire", identity, list(fields), stage, phase, capacity, scope, pipe_name, list(field_names)))
 
-        def create_pipe_writer_commit(self, fields, stage, capacity, scope, pipe_name, field_names):
-            self.pipe_ops.append(("writer_commit", list(fields), stage, capacity, scope, pipe_name, list(field_names)))
-
-        def create_pipe_writer_close(self, fields, stage, phase, capacity, scope, pipe_name, field_names):
+        def create_pipe_writer_commit(self, identity, fields, stage, capacity, scope, pipe_name, field_names):
             self.pipe_ops.append(
-                ("writer_close", list(fields), stage, phase, capacity, scope, pipe_name, list(field_names)))
+                ("writer_commit", identity, list(fields), stage, capacity, scope, pipe_name, list(field_names)))
 
-        def create_pipe_reader_wait(self, fields, stage, phase, capacity, scope, pipe_name, field_names, reader_name,
-                                    reader_field_names):
-            self.pipe_ops.append(("reader_wait", list(fields), stage, phase, capacity, scope, pipe_name,
+        def create_pipe_writer_close(self, identity, fields, stage, phase, capacity, scope, pipe_name, field_names):
+            self.pipe_ops.append(
+                ("writer_close", identity, list(fields), stage, phase, capacity, scope, pipe_name, list(field_names)))
+
+        def create_pipe_reader_wait(self, identity, fields, stage, phase, capacity, scope, pipe_name, field_names,
+                                    reader_name, reader_field_names):
+            self.pipe_ops.append(("reader_wait", identity, list(fields), stage, phase, capacity, scope, pipe_name,
                                   list(field_names), reader_name, list(reader_field_names)))
             return "is_closed"
 
-        def create_pipe_reader_release(self, fields, stage, capacity, scope, pipe_name, field_names, reader_name,
-                                       reader_field_names):
-            self.pipe_ops.append(
-                ("reader_release", list(fields), stage, capacity, scope, pipe_name, list(field_names), reader_name,
-                 list(reader_field_names)))
+        def create_pipe_reader_release(self, identity, fields, stage, capacity, scope, pipe_name, field_names,
+                                       reader_name, reader_field_names):
+            self.pipe_ops.append(("reader_release", identity, list(fields), stage, capacity, scope, pipe_name,
+                                  list(field_names), reader_name, list(reader_field_names)))
+
+        def create_pipe_drain(self, identity, fields, capacity, scope, pipe_name, field_names):
+            self.pipe_ops.append(("drain", identity, list(fields), capacity, scope, pipe_name, list(field_names)))
 
     class _FakeSemantic:
 
@@ -640,24 +678,22 @@ class TestBufferedTensor:
         assert hasattr(tle.gpu.buffered_tensor, 'subslice')
 
     @pytest.mark.skip_if_tle_unsupported("gpu.buffered_tensor.slot")
-    def test_buffered_tensor_slot_indexes_leading_dimension(self):
+    def test_buffered_tensor_slot_indexes_leading_dimension(self, monkeypatch):
         """slot(stage) returns a typed view with the leading stage dimension removed."""
+        from triton.experimental.tle.language.gpu import core
+        monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", True)
         buffer, semantic = self._make_buffer([4, 16, 32])
 
         slot = buffer.slot(1, _semantic=semantic)
 
         assert isinstance(slot, tle.gpu.buffered_tensor)
-        assert slot.handle == "slot_handle"
+        assert slot.handle == "tile_subview_handle"
         assert slot.shape == [16, 32]
         assert slot.dtype == tl.float16
         assert slot.type.storage is tle.gpu.smem
         assert semantic.builder.swizzled_encoding_args == (1, 1, 1, [1, 0], [1, 1], [1, 1], [1, 0])
-        assert semantic.builder.memdesc_type_args == ([16, 32], "fp16", "fake_layout", "smem", [16, 32])
-        assert semantic.builder.memdesc_index_args == (
-            ("memdesc", (16, 32), "fp16", "fake_layout", "smem", (16, 32)),
-            "base",
-            "stage_1",
-        )
+        assert semantic.builder.tile_subview_args == ("base", ["stage_1", "stage_0",
+                                                               "stage_0"], [16, 32], [1, 1], "fake_layout")
 
     def test_buffered_tensor_slot_rejects_rank_zero_buffer(self):
         """slot(stage) only indexes a real leading stage dimension."""
@@ -685,35 +721,68 @@ class TestBufferedTensor:
             buffer.slot(stage, _semantic=semantic)
 
     @pytest.mark.skip_if_tle_unsupported("gpu.buffered_tensor.subslice")
-    def test_buffered_tensor_subslice_preserves_rank_layout_and_alloc_shape(self):
+    def test_buffered_tensor_subslice_preserves_rank_layout_and_alloc_shape(self, monkeypatch):
+        from triton.experimental.tle.language.gpu import core
+        monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", True)
         buffer, semantic = self._make_buffer([4, 16, 32])
 
         subslice = buffer.subslice(4, 8, 1, _semantic=semantic)
 
         assert isinstance(subslice, tle.gpu.buffered_tensor)
-        assert subslice.handle == "subslice_handle"
+        assert subslice.handle == "tile_subview_handle"
         assert subslice.shape == [4, 8, 32]
         assert subslice.type.layout is buffer.type.layout
         assert subslice.type.alloc_shape == [4, 16, 32]
-        assert semantic.builder.memdesc_subslice_args == (
-            ("memdesc", (4, 8, 32), "fp16", "fake_layout", "smem", (4, 16, 32)),
-            "base",
-            [0, 4, 0],
-        )
+        assert semantic.builder.tile_subview_args == ("base", ["stage_0", "stage_4",
+                                                               "stage_0"], [4, 8, 32], [1, 1, 1], "fake_layout")
 
     @pytest.mark.skip_if_tle_unsupported("gpu.buffered_tensor.slot", "gpu.buffered_tensor.subslice")
-    def test_buffered_tensor_subslice_slot_preserves_backing_allocation_shape(self):
+    def test_buffered_tensor_subslice_slot_preserves_backing_allocation_shape(self, monkeypatch):
+        from triton.experimental.tle.language.gpu import core
+        monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", True)
         buffer, semantic = self._make_buffer([4, 16, 32])
 
         slot = buffer.subslice(4, 8, 1, _semantic=semantic).slot(1, _semantic=semantic)
 
         assert slot.shape == [8, 32]
         assert slot.type.alloc_shape == [4, 16, 32]
-        assert semantic.builder.memdesc_index_args == (
-            ("memdesc", (8, 32), "fp16", "fake_layout", "smem", (4, 16, 32)),
-            "subslice_handle",
-            "stage_1",
-        )
+        assert semantic.builder.tile_subview_args == ("tile_subview_handle", ["stage_1", "stage_0",
+                                                                              "stage_0"], [8, 32], [1,
+                                                                                                    1], "fake_layout")
+
+    @pytest.mark.skip_if_tle_unsupported("gpu.buffered_tensor.slot", "gpu.buffered_tensor.subslice")
+    def test_common_ir_buffered_tensor_subviews_preserve_metadata(self, monkeypatch):
+        from triton.experimental.tle.language.gpu import core
+        monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", True)
+        buffer, semantic = self._make_buffer([4, 16, 32])
+        builder = semantic.builder
+
+        slot = buffer.slot(1, _semantic=semantic)
+
+        assert isinstance(slot, tle.gpu.buffered_tensor)
+        assert slot.handle == "tile_subview_handle"
+        assert slot.shape == [16, 32]
+        assert slot.dtype == tl.float16
+        assert slot.type.storage is tle.gpu.smem
+        assert builder.swizzled_encoding_args == (1, 1, 1, [1, 0], [1, 1], [1, 1], [1, 0])
+        assert builder.tile_subview_args == ("base", ["stage_1", "stage_0", "stage_0"], [16, 32], [1, 1], "fake_layout")
+
+        subslice = buffer.subslice(4, 8, 1, _semantic=semantic)
+
+        assert isinstance(subslice, tle.gpu.buffered_tensor)
+        assert subslice.handle == "tile_subview_handle"
+        assert subslice.shape == [4, 8, 32]
+        assert subslice.type.layout is buffer.type.layout
+        assert subslice.type.alloc_shape == [4, 16, 32]
+        assert builder.tile_subview_args == ("base", ["stage_0", "stage_4", "stage_0"], [4, 8, 32], [1, 1,
+                                                                                                     1], "fake_layout")
+
+        slot = subslice.slot(1, _semantic=semantic)
+
+        assert slot.shape == [8, 32]
+        assert slot.type.alloc_shape == [4, 16, 32]
+        assert builder.tile_subview_args == ("tile_subview_handle", ["stage_1", "stage_0",
+                                                                     "stage_0"], [8, 32], [1, 1], "fake_layout")
 
     @pytest.mark.parametrize("start,length,dim", [(-1, 1, 0), (0, 0, 0), (12, 8, 1), (0, 1, 3)])
     def test_buffered_tensor_subslice_rejects_invalid_ranges(self, start, length, dim):
@@ -723,19 +792,17 @@ class TestBufferedTensor:
             buffer.subslice(start, length, dim, _semantic=semantic)
 
     @pytest.mark.skip_if_tle_unsupported("gpu.buffered_tensor.subslice")
-    def test_buffered_tensor_subslice_preserves_allocation_shape(self):
+    def test_buffered_tensor_subslice_preserves_allocation_shape(self, monkeypatch):
+        from triton.experimental.tle.language.gpu import core
+        monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", True)
         buffer, semantic = self._make_buffer([32, 1024])
 
         view = buffer.subslice([16, 0], [8, 1024], _semantic=semantic)
 
-        assert view.handle == "subslice_handle"
+        assert view.handle == "tile_subview_handle"
         assert view.shape == [8, 1024]
         assert view.type.alloc_shape == [32, 1024]
-        assert semantic.builder.memdesc_subslice_args == (
-            ("memdesc", (8, 1024), "fp16", "fake_layout", "smem", (32, 1024)),
-            "base",
-            [16, 0],
-        )
+        assert semantic.builder.tile_subview_args == ("base", ["stage_16", "stage_0"], [8, 1024], [1, 1], "fake_layout")
 
     @pytest.mark.parametrize(
         ("offsets", "shape", "message"),
@@ -789,7 +856,7 @@ class TestCachePolicyFrontend:
         policy = tl.constexpr(None) if wrapped else None
         assert core.mthreads_copy.normalize_cache_policy(policy) is None
 
-    @pytest.mark.parametrize("enabled,common_ir", [(False, False), (False, True), (True, True)])
+    @pytest.mark.parametrize("enabled,common_ir", [(False, False), (False, True)])
     @pytest.mark.parametrize("wrapped", [False, True])
     def test_normalize_rejects_unsupported_backend(self, monkeypatch, enabled, common_ir, wrapped):
         from triton.experimental.tle.language.gpu import core
@@ -800,11 +867,12 @@ class TestCachePolicyFrontend:
         with pytest.raises(ValueError, match="only supported by the MUSA TLE backend"):
             core.mthreads_copy.normalize_cache_policy(policy)
 
+    @pytest.mark.parametrize("common_ir", [False, True])
     @pytest.mark.parametrize("wrapped", [False, True])
-    def test_normalize_accepts_musa_policy(self, monkeypatch, wrapped):
+    def test_normalize_accepts_musa_policy(self, monkeypatch, common_ir, wrapped):
         from triton.experimental.tle.language.gpu import core
         monkeypatch.setattr(core.mthreads_common, "enabled", lambda: True)
-        monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", False)
+        monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", common_ir)
         policy = tle.gpu.mthreads.TMECachePolicy("once", "none")
         policy = tl.constexpr(policy) if wrapped else policy
         assert core.mthreads_copy.normalize_cache_policy(policy) == (1, 0)
@@ -862,7 +930,9 @@ class TestTmaCopyBarrierFrontend:
 
     @pytest.mark.skip_if_tle_unsupported("gpu.copy")
     @pytest.mark.parametrize("eviction_policy", ["", "evict_first", "evict_last"])
-    def test_copy_accepts_explicit_tma_completion_barrier(self, eviction_policy):
+    def test_copy_accepts_explicit_tma_completion_barrier(self, monkeypatch, eviction_policy):
+        from triton.experimental.tle.language.gpu import core
+        monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", True)
         desc, buffer, semantic = self._make_desc_buffer_semantic([16, 16])
         barrier = self._make_barrier(semantic, 512, shape=[1, 1])
 
@@ -1000,14 +1070,12 @@ class TestPipeFrontend:
         with pytest.raises(ValueError, match="compile-time bool"):
             tle.pipe(capacity=4, one_shot="yes", a=a, _semantic=semantic)
 
-    def test_pipe_rejects_missing_or_invalid_fields(self):
+    def test_pipe_rejects_invalid_fields(self):
         a, semantic = self._make_buffer([4, 16])
         tmem, _ = self._make_buffer([4, 16], storage=tle.gpu.tmem)
         wrong_capacity, _ = self._make_buffer([2, 16])
         rank_one, _ = self._make_buffer([4])
 
-        with pytest.raises(ValueError, match="at least one"):
-            tle.pipe(capacity=4, _semantic=semantic)
         with pytest.raises(ValueError, match="reserved"):
             tle.pipe(capacity=4, fields=a, _semantic=semantic)
         with pytest.raises(ValueError, match="buffered_tensor"):
@@ -1063,7 +1131,9 @@ class TestPipeFrontend:
             pipe.reader(name="missing", _semantic=semantic)
 
     @pytest.mark.skip_if_tle_unsupported("pipe")
-    def test_pipe_reader_field_subset_is_endpoint_type_view_only(self):
+    def test_pipe_reader_field_subset_is_endpoint_type_view_only(self, monkeypatch):
+        from triton.experimental.tle.language.gpu import core
+        monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", True)
         a, semantic = self._make_buffer([4, 16, 32])
         b, _ = self._make_buffer([4, 32, 16])
         pipe = tle.pipe(capacity=4, readers=("left", "right"), a=a, b=b, _semantic=semantic)
@@ -1077,10 +1147,10 @@ class TestPipeFrontend:
         assert result.slot.b.shape == [32, 16]
         assert not hasattr(result.slot, "a")
         assert result.slot.type.fields == [("b", result.slot.b.type)]
-        assert semantic.builder.pipe_ops[0] == ("reader_wait", ["base", "base"], "stage_0", "pred_False", 4, "cta", "",
-                                                ["a", "b"], "right", ["b"])
-        assert semantic.builder.pipe_ops[1] == ("reader_release", ["base", "base"], "stage_0", 4, "cta", "", ["a", "b"],
-                                                "right", ["b"])
+        assert semantic.builder.pipe_ops[0] == ("reader_wait", "pipe_identity", ["base", "base"], "stage_0",
+                                                "pred_False", 4, "cta", "", ["a", "b"], "right", ["b"])
+        assert semantic.builder.pipe_ops[1] == ("reader_release", "pipe_identity", ["base", "base"], "stage_0", 4,
+                                                "cta", "", ["a", "b"], "right", ["b"])
 
     def test_pipe_reader_rejects_invalid_field_subset(self):
         a, semantic = self._make_buffer([4, 16])
@@ -1103,7 +1173,9 @@ class TestPipeFrontend:
         "pipe_writer.close",
         "pipe_writer.commit",
     )
-    def test_pipe_lifecycle_emits_pipe_ir_ops(self):
+    def test_pipe_lifecycle_emits_pipe_ir_ops(self, monkeypatch):
+        from triton.experimental.tle.language.gpu import core
+        monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", True)
         a, semantic = self._make_buffer([4, 16])
         pipe = tle.pipe(capacity=4, scope="cta", name="a", a=a, _semantic=semantic)
         writer = pipe.writer(_semantic=semantic)
@@ -1132,13 +1204,15 @@ class TestPipeFrontend:
             "reader_wait",
             "reader_release",
         ]
-        assert semantic.builder.pipe_ops[0] == ("writer_acquire", ["base"], "stage_0", "pred_False", 4, "cta", "a",
-                                                ["a"])
-        assert semantic.builder.pipe_ops[3] == ("reader_wait", ["base"], "stage_0", "pred_False", 4, "cta", "a", ["a"],
-                                                "", ["a"])
+        assert semantic.builder.pipe_ops[0] == ("writer_acquire", "pipe_identity", ["base"], "stage_0", "pred_False", 4,
+                                                "cta", "a", ["a"])
+        assert semantic.builder.pipe_ops[3] == ("reader_wait", "pipe_identity", ["base"], "stage_0", "pred_False", 4,
+                                                "cta", "a", ["a"], "", ["a"])
 
     @pytest.mark.skip_if_tle_unsupported("pipe")
-    def test_pipe_one_shot_keeps_frontend_contract(self):
+    def test_pipe_one_shot_keeps_frontend_contract(self, monkeypatch):
+        from triton.experimental.tle.language.gpu import core
+        monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", True)
         a, semantic = self._make_buffer([1, 16])
         pipe = tle.pipe(capacity=1, readers=("left", "right"), one_shot=True, a=a, _semantic=semantic)
         writer = pipe.writer(_semantic=semantic)
@@ -1155,6 +1229,57 @@ class TestPipeFrontend:
         assert isinstance(wait_result, tle.pipe_wait_result)
         with pytest.raises(ValueError, match="one_shot"):
             writer.close(0, _semantic=semantic)
+
+    @pytest.mark.skip_if_tle_unsupported("pipe")
+    def test_pipe_fieldless_one_shot_is_a_control_handoff(self):
+        _, semantic = self._make_buffer([1, 16])
+        pipe = tle.pipe(capacity=1, name="ready", one_shot=True, _semantic=semantic)
+        writer = pipe.writer(_semantic=semantic)
+        reader = pipe.reader(_semantic=semantic)
+
+        writer.commit(0, _semantic=semantic)
+        wait_result = reader.wait(0, _semantic=semantic)
+
+        assert pipe.fields == {}
+        assert pipe.type.fields == []
+        assert semantic.builder.pipe_create_args == ([], 1, "cta", "ready", [], [], True)
+        assert semantic.builder.pipe_ops[0] == ("writer_commit", "pipe_identity", [], "stage_0", 1, "cta", "ready", [])
+        assert semantic.builder.pipe_ops[1] == ("reader_wait", "pipe_identity", [], "stage_0", "pred_False", 1, "cta",
+                                                "ready", [], "", [])
+        assert wait_result.slot.fields == {}
+
+    @pytest.mark.skip_if_tle_unsupported("pipe")
+    def test_pipe_fieldless_cyclic_control_handoff_and_drain(self):
+        _, semantic = self._make_buffer([1, 16])
+        pipe = tle.pipe(capacity=1, name="handoff", _semantic=semantic)
+        writer = pipe.writer(_semantic=semantic)
+        reader = pipe.reader(_semantic=semantic)
+
+        writer.acquire(3, _semantic=semantic)
+        writer.commit(3, _semantic=semantic)
+        reader.wait(3, _semantic=semantic)
+        reader.release(3, _semantic=semantic)
+        writer.close(4, _semantic=semantic)
+        pipe.wait_drained(_semantic=semantic)
+
+        assert pipe.fields == {}
+        assert semantic.builder.pipe_create_args == ([], 1, "cta", "handoff", [], [], False)
+        assert [op[0] for op in semantic.builder.pipe_ops] == [
+            "writer_acquire",
+            "writer_commit",
+            "reader_wait",
+            "reader_release",
+            "writer_close",
+            "drain",
+        ]
+
+    @pytest.mark.skip_if_tle_unsupported("pipe")
+    def test_one_shot_pipe_rejects_drain(self):
+        _, semantic = self._make_buffer([1, 16])
+        pipe = tle.pipe(capacity=1, one_shot=True, _semantic=semantic)
+
+        with pytest.raises(ValueError, match="one_shot"):
+            pipe.wait_drained(_semantic=semantic)
 
 
 class TestIntegration:
@@ -1235,3 +1360,151 @@ class TestErrorHandling:
 if __name__ == "__main__":
     # Run tests
     pytest.main([__file__, "-v"])
+
+
+class _MusaBuilder(TestBufferedTensor._FakeBuilder):
+    mark_musa_tle_auto_shared_layout = True
+
+    def create_pipe_create(self, fields, capacity, scope, pipe_name, field_names, readers, one_shot):
+        super().create_pipe_create(fields, capacity, scope, pipe_name, field_names, readers, one_shot)
+
+    def create_pipe_writer_acquire(self, fields, stage, phase, capacity, scope, pipe_name, field_names):
+        self.pipe_ops.append(("acquire", fields, stage, phase))
+
+    def create_pipe_writer_commit(self, fields, stage, capacity, scope, pipe_name, field_names):
+        self.pipe_ops.append(("commit", fields, stage))
+
+    def create_pipe_writer_close(self, fields, stage, phase, capacity, scope, pipe_name, field_names):
+        self.pipe_ops.append(("close", fields, stage, phase))
+
+    def create_pipe_reader_wait(self, fields, stage, phase, capacity, scope, pipe_name, field_names, reader_name,
+                                reader_field_names):
+        self.pipe_ops.append(("wait", fields, stage, phase))
+        return "is_closed"
+
+    def create_pipe_reader_release(self, fields, stage, capacity, scope, pipe_name, field_names, reader_name,
+                                   reader_field_names):
+        self.pipe_ops.append(("release", fields, stage))
+
+
+def test_musa_native_pipe_uses_existing_field_only_signature(monkeypatch):
+    from triton.experimental.tle.language.gpu import types
+    from triton.experimental.tle.language.gpu.mthreads import common
+    monkeypatch.setattr(common, "enabled", lambda: True)
+    semantic = TestBufferedTensor._FakeSemantic()
+    semantic.builder = _MusaBuilder()
+    field = types.buffered_tensor("base", tl.float16, [2, 16], types.smem,
+                                  tle.gpu.swizzled_shared_layout.make_default(rank=2), semantic)
+    edge = tle.pipe(capacity=2, data=field, _semantic=semantic)
+    writer, reader = edge.writer(_semantic=semantic), edge.reader(_semantic=semantic)
+    writer.acquire(0, _semantic=semantic)
+    writer.commit(0, _semantic=semantic)
+    writer.close(1, _semantic=semantic)
+    reader.wait(0, _semantic=semantic)
+    reader.release(0, _semantic=semantic)
+    assert [x[0] for x in semantic.builder.pipe_ops] == ["acquire", "commit", "close", "wait", "release"]
+    values = []
+    edge._flatten_ir(values)
+    assert values == ["base"]
+    copied, cursor = edge.type._unflatten_ir(values, 0)
+    assert cursor == 1 and copied.fields["data"].handle == "base"
+
+
+class _IluvatarBuilder:
+    """The field-only ``create_pipe_*`` signatures ``iluvatar_tle`` binds.
+
+    Stands in for the Iluvatar builder's pipe methods only; the frontend picks
+    this ABI from the backend identity, which no synthetic builder can carry.
+    """
+
+    def __init__(self):
+        self._base = TestBufferedTensor._FakeBuilder()
+        self.pipe_ops = []
+        self.pipe_create_args = None
+
+    def __getattr__(self, name):
+        # Buffer helpers (memdesc types, tile accessors) come from the shared
+        # fake; only the pipe methods below are field-only.
+        return getattr(self._base, name)
+
+    def create_pipe_create(self, fields, capacity, scope, pipe_name, field_names, readers, one_shot):
+        self.pipe_create_args = (list(fields), capacity, scope, pipe_name, list(field_names), list(readers), one_shot)
+
+    def create_pipe_writer_acquire(self, fields, stage, phase, capacity, scope, pipe_name, field_names):
+        self.pipe_ops.append(("acquire", list(fields), stage, phase))
+
+    def create_pipe_writer_commit(self, fields, stage, capacity, scope, pipe_name, field_names):
+        self.pipe_ops.append(("commit", list(fields), stage))
+
+    def create_pipe_writer_close(self, fields, stage, phase, capacity, scope, pipe_name, field_names):
+        self.pipe_ops.append(("close", list(fields), stage, phase))
+
+    def create_pipe_reader_wait(self, fields, stage, phase, capacity, scope, pipe_name, field_names, reader_name,
+                                reader_field_names):
+        self.pipe_ops.append(("wait", list(fields), stage, phase))
+        return "is_closed"
+
+    def create_pipe_reader_release(self, fields, stage, capacity, scope, pipe_name, field_names, reader_name,
+                                   reader_field_names):
+        self.pipe_ops.append(("release", list(fields), stage))
+
+
+def test_iluvatar_pipe_detection_follows_backend_and_rejects_synthetic_builders(monkeypatch):
+    """The ABI follows the build's backend, and only for a real builder.
+
+    Capability probes on the builder cannot separate the two ABIs (an Iluvatar
+    build links the shared TLE IR library as well), so detection reads the
+    backend. Synthetic builders must keep the shared model because the portable
+    frontend tests run on every backend, Iluvatar included.
+    """
+    from triton._C.libtriton import ir
+    from triton.experimental.tle.language.gpu.iluvatar import pipe as iluvatar_pipe
+
+    real_builder = ir.builder.__new__(ir.builder)
+    monkeypatch.setattr(iluvatar_pipe, "_is_iluvatar_backend", lambda: True)
+    assert iluvatar_pipe.is_backend_builder(real_builder)
+    assert not iluvatar_pipe.is_backend_builder(_IluvatarBuilder())
+    assert not iluvatar_pipe.is_backend_builder(object())
+
+    monkeypatch.setattr(iluvatar_pipe, "_is_iluvatar_backend", lambda: False)
+    assert not iluvatar_pipe.is_backend_builder(real_builder)
+
+
+def test_iluvatar_native_pipe_uses_field_only_signature(monkeypatch):
+    from triton.compiler.code_generator import flatten_values_to_ir, unflatten_ir_values
+    from triton.experimental.tle.language.gpu import types
+    from triton.experimental.tle.language.gpu.iluvatar import pipe as iluvatar_pipe
+    # The ABI follows the active backend; stand in the Iluvatar builder.
+    monkeypatch.setattr(iluvatar_pipe, "is_backend_builder", lambda builder: True)
+    semantic = TestBufferedTensor._FakeSemantic()
+    semantic.builder = _IluvatarBuilder()
+    field = types.buffered_tensor("base", tl.float16, [2, 16], types.smem,
+                                  tle.gpu.swizzled_shared_layout.make_default(rank=2), semantic)
+    edge = tle.pipe(capacity=2, data=field, _semantic=semantic)
+    writer, reader = edge.writer(_semantic=semantic), edge.reader(_semantic=semantic)
+    # JIT calls and warp-specialize captures reconstruct endpoints from IR.
+    handles = flatten_values_to_ir((writer, reader))
+    assert handles == ["base", "base"]
+    writer, reader = unflatten_ir_values(handles, [writer.type, reader.type])
+    writer.acquire(0, _semantic=semantic)
+    writer.commit(0, _semantic=semantic)
+    writer.close(1, _semantic=semantic)
+    reader.wait(0, _semantic=semantic)
+    reader.release(0, _semantic=semantic)
+
+    # iluvatar_tle keeps the field-only ABI: no SSA identity is threaded through.
+    assert semantic.builder.pipe_create_args == (["base"], 2, "cta", "", ["data"], [], False)
+    assert [x[0] for x in semantic.builder.pipe_ops] == ["acquire", "commit", "close", "wait", "release"]
+    # The first operand after the op name is the pipe's field handle list.
+    assert all(isinstance(x[1], list) and x[1] == ["base"] for x in semantic.builder.pipe_ops)
+    assert edge.identity is None
+    values = []
+    edge._flatten_ir(values)
+    assert values == ["base"]
+    copied, cursor = edge.type._unflatten_ir(values, 0)
+    assert cursor == 1 and copied.fields["data"].handle == "base"
+
+    with pytest.raises(NotImplementedError, match="wait_drained"):
+        edge.wait_drained(_semantic=semantic)
+    with pytest.raises(ValueError, match="at least one payload field"):
+        tle.pipe(capacity=1, name="p", one_shot=True, _semantic=semantic)

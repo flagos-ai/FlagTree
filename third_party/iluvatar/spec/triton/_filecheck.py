@@ -7,7 +7,7 @@ from triton.backends.compiler import GPUTarget
 # variant takes an extra operand), so tt.load spells out attributes upstream leaves implicit.
 # None of that changes the IR's meaning, so erase it before comparing against upstream text.
 COREX_PATS = [
-    (re.compile(', isSme = false, smeMask = false, smeWarpsPerCTA = \\[\\]'
+    (re.compile(', smeMask = false, smeWarpsPerCTA = \\[\\], loadType = 0'
                 '|, useTcu = false'
                 '|, useSme = 0'
                 '|, kRotate = 0'), ''),

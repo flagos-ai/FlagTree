@@ -10,6 +10,18 @@
 #include "Dialect/MUSATLE/IR/Dialect.h"
 #include "MUSATLE/Transforms/TransformAttrs.h"
 #include "TritonMUSACommon/TMEUtils.h"
+#ifdef FLAGCX_ENABLED
+#include "tle/dialect/include/Conversion/TleToLLVM/DistributedBarrierOpToLLVM.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/FlagCxOpToLLVM/FlagCxBarrierOpToLLVM.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/FlagCxOpToLLVM/FlagCxSignalOpToLLVM.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/FlagCxOpToLLVM/GetLocalRankOpToLLVM.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/FlagCxOpToLLVM/GetWorldRankOpToLLVM.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/GetDeviceIdToFlagCX.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/LocalPointersOpToLLVM.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/NodeTransferOpToLLVM.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/SignalOpToLLVM.h"
+#include "tle/dialect/include/IR/Dialect.h"
+#endif
 #endif
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
 #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
@@ -137,6 +149,9 @@ class TritonLLVMConversionTarget : public ConversionTarget {
 public:
   explicit TritonLLVMConversionTarget(MLIRContext &ctx)
       : ConversionTarget(ctx) {
+    // Grid barrier lowering may record launch attributes on the enclosing
+    // module.
+    addLegalOp<ModuleOp>();
     addLegalDialect<LLVM::LLVMDialect>();
     addLegalDialect<cf::ControlFlowDialect>();
     addIllegalDialect<triton::TritonDialect>();
@@ -146,6 +161,9 @@ public:
     addIllegalDialect<triton::musa::MUSADialect>();
 #ifdef __TLE__
     addIllegalDialect<triton::musa_tle::MUSATLEDialect>();
+#ifdef FLAGCX_ENABLED
+    addIllegalDialect<triton::tle::TleDialect>();
+#endif
 #endif
     addLegalOp<mlir::UnrealizedConversionCastOp>();
 
@@ -396,8 +414,10 @@ struct ConvertTritonMUSAGPUToLLVM
   ConvertTritonMUSAGPUToLLVM() = default;
   ConvertTritonMUSAGPUToLLVM(int32_t computeCapability)
       : ConvertTritonMUSAGPUToLLVMBase({computeCapability}) {}
-  ConvertTritonMUSAGPUToLLVM(int32_t computeCapability, bool enableFp8Burst2)
-      : ConvertTritonMUSAGPUToLLVMBase({computeCapability, enableFp8Burst2}) {}
+  ConvertTritonMUSAGPUToLLVM(int32_t computeCapability, bool enableFp8Burst2,
+                             bool enableVectorArithmetic)
+      : ConvertTritonMUSAGPUToLLVMBase(
+            {computeCapability, enableFp8Burst2, enableVectorArithmetic}) {}
 
   void runOnOperation() override {
     MLIRContext *context = &getContext();
@@ -481,6 +501,28 @@ struct ConvertTritonMUSAGPUToLLVM
 #ifdef __TLE__
     mlir::triton::musa_tle::populateMUSATLEToLLVMPatterns(
         typeConverter, targetInfo, patterns, benefit);
+#ifdef FLAGCX_ENABLED
+    mlir::triton::tle::populateDistributedBarrierOpToLLVMPatterns(
+        typeConverter, patterns, benefit, &targetInfo);
+    mlir::triton::tle::populateFlagCxBarrierOpToLLVMPatterns(typeConverter,
+                                                             patterns, benefit);
+    mlir::triton::tle::populateGetDeviceIdOpToFlagCxPatterns(typeConverter,
+                                                             patterns, benefit);
+    mlir::triton::tle::populateGetLocalRankOpToLLVMPatterns(typeConverter,
+                                                            patterns, benefit);
+    mlir::triton::tle::populateGetWorldRankOpToLLVMPatterns(typeConverter,
+                                                            patterns, benefit);
+    mlir::triton::tle::populateGetNumPesOpToLLVMPatterns(typeConverter,
+                                                         patterns, benefit);
+    mlir::triton::tle::populateSignalOpToLLVMPatterns(typeConverter, patterns,
+                                                      benefit);
+    mlir::triton::tle::populateFlagCxSignalOpToLLVMPatterns(typeConverter,
+                                                            patterns, benefit);
+    mlir::triton::tle::populateRemotePointersOpToLLVMPatterns(
+        typeConverter, targetInfo, patterns, benefit);
+    mlir::triton::tle::populateNodeTransferOpToLLVMPatterns(typeConverter,
+                                                            patterns, benefit);
+#endif
 #endif
     mlir::triton::MUSA::populateConvertLayoutOpToLLVMPatterns(
         typeConverter, targetInfo, patterns, benefit);
@@ -492,7 +534,8 @@ struct ConvertTritonMUSAGPUToLLVM
                                                       benefit, targetInfo);
     mlir::triton::MUSA::populateElementwiseOpToLLVMPatterns(
         typeConverter, patterns, axisInfoAnalysis, computeCapability,
-        enableFp8Burst2, targetInfo, benefit);
+        enableFp8Burst2, enableVectorArithmetic && computeCapability == 31,
+        targetInfo, benefit);
     mlir::triton::MUSA::populateLoadStoreOpToLLVMPatterns(
         typeConverter, targetInfo, computeCapability, patterns,
         axisInfoAnalysis, benefit);
@@ -618,9 +661,10 @@ createConvertTritonMUSAGPUToLLVMPass(int32_t computeCapability) {
 
 std::unique_ptr<OperationPass<ModuleOp>>
 createConvertTritonMUSAGPUToLLVMPass(int32_t computeCapability,
-                                     bool enableFp8Burst2) {
-  return std::make_unique<ConvertTritonMUSAGPUToLLVM>(computeCapability,
-                                                      enableFp8Burst2);
+                                     bool enableFp8Burst2,
+                                     bool enableVectorArithmetic) {
+  return std::make_unique<ConvertTritonMUSAGPUToLLVM>(
+      computeCapability, enableFp8Burst2, enableVectorArithmetic);
 }
 
 } // namespace mlir::triton

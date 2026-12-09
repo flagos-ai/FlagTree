@@ -191,9 +191,9 @@ def test_tle_cumsum_exclusive_and_total(dtype, n, block, reverse, num_warps):
 # ---------------------------------------------------------------------------
 
 _BLOCKED = ("#ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], "
-            "warpsPerCTA = [4], order = [0], isSme = false, smeWarpsPerCTA = [0]}>")
+            "warpsPerCTA = [4], order = [0], smeWarpsPerCTA = [0]}>")
 _BLOCKED1 = ("#ttg.blocked<{sizePerThread = [2], threadsPerWarp = [64], "
-             "warpsPerCTA = [4], order = [0], isSme = false, smeWarpsPerCTA = [0]}>")
+             "warpsPerCTA = [4], order = [0], smeWarpsPerCTA = [0]}>")
 
 _MODULE_HEADER = ('module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, '
                   'ttg.target = "cuda:71", "ttg.threads-per-warp" = 64 : i32} {')

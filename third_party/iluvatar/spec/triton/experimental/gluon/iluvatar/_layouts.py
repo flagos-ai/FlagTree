@@ -89,17 +89,19 @@ class IluvatarBlockedLayout(BlockedLayout):
     A BlockedLayout describing an Iluvatar SME (streaming memory engine) access.
 
     Args:
-        is_sme (bool): Whether this is an SME source layout.
+        load_type (int): CorexLoadType. ``0`` is a normal blocked layout; any
+            other value distributes the tensor in hardware tiles and says how
+            they are addressed. ivcore11 uses ``CorexLoadSME`` (1).
         sme_mask (bool): Whether this layout carries an SME mask.
         sme_warps_per_cta (Optional[List[int]]): Warp distribution used by SME.
     """
-    is_sme: bool = False
+    load_type: int = 0
     sme_mask: bool = False
     sme_warps_per_cta: List[int] = field(default_factory=list)
 
     def __post_init__(self):
         super().__post_init__()
-        super().__setattr__("is_sme", _unwrap_if_constexpr(self.is_sme))
+        super().__setattr__("load_type", _unwrap_if_constexpr(self.load_type))
         super().__setattr__("sme_mask", _unwrap_if_constexpr(self.sme_mask))
         super().__setattr__("sme_warps_per_cta", _unwrap_if_constexpr(self.sme_warps_per_cta))
         assert not self.sme_warps_per_cta or len(self.sme_warps_per_cta) == len(self.order)
@@ -111,17 +113,25 @@ class IluvatarBlockedLayout(BlockedLayout):
             self.warps_per_cta,
             self.order,
             self.cga_layout,
-            self.is_sme,
+            self.load_type,
             self.sme_mask,
             self.sme_warps_per_cta,
         )
 
     def mangle(self) -> str:
-        mangled = super().mangle()
-        if not _sme_extra(self):
-            return mangled
-        sme_warps_per_cta = "_".join(map(str, self.sme_warps_per_cta))
-        return mangled + f"SME{int(self.is_sme)}_{int(self.sme_mask)}_{sme_warps_per_cta}SME"
+        result = super().mangle()
+        if self.load_type or self.sme_mask or self.sme_warps_per_cta:
+            sme_warps_per_cta = "_".join(map(str, self.sme_warps_per_cta))
+            result += f"SME{self.load_type}_{int(self.sme_mask)}_{sme_warps_per_cta}SME"
+        return result
+
+    def __repr__(self):
+        fields = (f"size_per_thread={self.size_per_thread!r}, threads_per_warp={self.threads_per_warp!r}, "
+                  f"warps_per_cta={self.warps_per_cta!r}, order={self.order!r}, cga_layout={self.cga_layout!r}")
+        if self.load_type or self.sme_mask or self.sme_warps_per_cta:
+            fields += (f", load_type={self.load_type!r}, sme_mask={self.sme_mask!r}, "
+                       f"sme_warps_per_cta={self.sme_warps_per_cta!r}")
+        return f"IluvatarBlockedLayout({fields})"
 
     def __eq__(self, other):
         if not isinstance(other, BlockedLayout):
@@ -129,9 +139,9 @@ class IluvatarBlockedLayout(BlockedLayout):
         return _base_eq(BlockedLayout, self, other) and _sme_extra(self) == _sme_extra(other)
 
     def __hash__(self):
-        base = BlockedLayout.__hash__(self)
-        extra = _sme_extra(self)
-        return hash((base, ) + extra) if extra else base
+        values = (tuple(self.size_per_thread), tuple(self.threads_per_warp), tuple(self.warps_per_cta),
+                  tuple(self.order), tuple(tuple(vec) for vec in self.cga_layout))
+        return hash(values + _sme_extra(self))
 
 
 @dataclass(frozen=True, eq=False)
@@ -156,10 +166,16 @@ class IluvatarDotOperandLayout(DotOperandLayout):
                                               self.use_sme, self.k_rotate)
 
     def mangle(self) -> str:
-        result = f"DO{self.operand_index}_{self.parent.mangle()}_{self.k_width}DO"
+        result = super().mangle()
         if self.use_sme or self.k_rotate:
             result += f"SME{self.use_sme}_{self.k_rotate}SME"
         return result
+
+    def __repr__(self):
+        fields = f"operand_index={self.operand_index!r}, parent={self.parent!r}, k_width={self.k_width!r}"
+        if self.use_sme or self.k_rotate:
+            fields += f", use_sme={self.use_sme!r}, k_rotate={self.k_rotate!r}"
+        return f"IluvatarDotOperandLayout({fields})"
 
     def __eq__(self, other):
         if not isinstance(other, DotOperandLayout):
@@ -168,13 +184,10 @@ class IluvatarDotOperandLayout(DotOperandLayout):
                 and self.k_rotate == getattr(other, "k_rotate", 0))
 
     def __hash__(self):
-        base = DotOperandLayout.__hash__(self)
-        extra = ()
-        if self.use_sme:
-            extra += (self.use_sme, )
-        if self.k_rotate:
-            extra += (self.k_rotate, )
-        return hash((base, ) + extra) if extra else base
+        values = (self.operand_index, self.parent, self.k_width)
+        if self.use_sme or self.k_rotate:
+            values += (self.use_sme, self.k_rotate)
+        return hash(values)
 
 
 @dataclass(frozen=True, eq=False)
@@ -202,8 +215,17 @@ class IluvatarSwizzledSharedLayout(SwizzledSharedLayout):
         )
 
     def mangle(self) -> str:
-        mangled = super().mangle()
-        return mangled + "TCU" if self.use_tcu else mangled
+        result = super().mangle()
+        if self.use_tcu:
+            result += "TCU"
+        return result
+
+    def __repr__(self):
+        fields = (f"vec={self.vec!r}, per_phase={self.per_phase!r}, max_phase={self.max_phase!r}, "
+                  f"order={self.order!r}, cga_layout={self.cga_layout!r}")
+        if self.use_tcu:
+            fields += f", use_tcu={self.use_tcu!r}"
+        return f"IluvatarSwizzledSharedLayout({fields})"
 
     def __eq__(self, other):
         if not isinstance(other, SwizzledSharedLayout):
@@ -211,8 +233,11 @@ class IluvatarSwizzledSharedLayout(SwizzledSharedLayout):
         return _base_eq(SwizzledSharedLayout, self, other) and self.use_tcu == getattr(other, "use_tcu", False)
 
     def __hash__(self):
-        base = SwizzledSharedLayout.__hash__(self)
-        return hash((base, self.use_tcu)) if self.use_tcu else base
+        values = (self.vec, self.per_phase, self.max_phase, tuple(self.order),
+                  tuple(tuple(vec) for vec in self.cga_layout))
+        if self.use_tcu:
+            values += (self.use_tcu, )
+        return hash(values)
 
 
 def _base_eq(base_cls, lhs, rhs):
@@ -221,9 +246,9 @@ def _base_eq(base_cls, lhs, rhs):
 
 
 def _sme_extra(layout):
-    is_sme = getattr(layout, "is_sme", False)
+    load_type = getattr(layout, "load_type", 0)
     sme_mask = getattr(layout, "sme_mask", False)
     sme_warps_per_cta = tuple(getattr(layout, "sme_warps_per_cta", ()) or ())
-    if not (is_sme or sme_mask or sme_warps_per_cta):
+    if not (load_type or sme_mask or sme_warps_per_cta):
         return ()
-    return (is_sme, sme_mask, sme_warps_per_cta)
+    return (load_type, sme_mask, sme_warps_per_cta)

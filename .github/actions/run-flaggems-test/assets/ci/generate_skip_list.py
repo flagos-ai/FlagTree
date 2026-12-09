@@ -231,6 +231,7 @@ _YAML_HEADER = """\
 # Skip operators that cause GPU state corruption
 skip_operators:
 {ops}
+
 # Skip specific test functions
 skip_test_patterns:
   #- test_example_pattern
@@ -687,85 +688,6 @@ def phase0_setup(
 # ---------------------------------------------------------------------------
 
 
-def warn(msg: str) -> None:
-    print(f"{YELLOW}[WARN]{NC} {msg}", flush=True)
-
-
-def error(msg: str) -> None:
-    print(f"{RED}[ERROR]{NC} {msg}", flush=True)
-
-
-def section(msg: str) -> None:
-    print(f"\n{BOLD}{CYAN}{'='*70}{NC}", flush=True)
-    print(f"{BOLD}{CYAN}  {msg}{NC}", flush=True)
-    print(f"{BOLD}{CYAN}{'='*70}{NC}\n", flush=True)
-
-
-# ---------------------------------------------------------------------------
-# Skip list YAML I/O
-# ---------------------------------------------------------------------------
-
-_YAML_HEADER = """\
-# Skip operators that cause GPU state corruption
-skip_operators:
-{ops}
-# Skip specific test functions
-skip_test_patterns:
-  #- test_example_pattern
-
-# Skip entire test files
-skip_test_files:
-  #- test_example.py
-"""
-
-
-def write_skip_yaml(skip_operators: List[str], path: Path) -> None:
-    """Write a skip list YAML in the canonical FlagTree format."""
-    if skip_operators:
-        ops_lines = "\n".join(f"  - {op}" for op in sorted(skip_operators))
-    else:
-        ops_lines = "  #- example_operator"
-    path.write_text(_YAML_HEADER.format(ops=ops_lines), encoding="utf-8")
-    info(f"Wrote skip list ({len(skip_operators)} ops) → {path}")
-
-
-def read_skip_yaml(path: Path) -> List[str]:
-    """Read skip_operators from a YAML skip list file."""
-    try:
-        import yaml
-        data = yaml.safe_load(path.read_text())
-        if isinstance(data, dict):
-            return list(data.get("skip_operators") or [])
-    except Exception:
-        pass
-    return []
-
-
-# ---------------------------------------------------------------------------
-# State persistence (resumability)
-# ---------------------------------------------------------------------------
-
-
-def load_state(state_path: Path) -> dict:
-    if state_path.exists():
-        try:
-            return json.loads(state_path.read_text())
-        except Exception:
-            warn(f"Could not parse state file {state_path}; starting fresh.")
-    return {}
-
-
-def save_state(state_path: Path, state: dict) -> None:
-    tmp = state_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2))
-    tmp.replace(state_path)
-
-
-# ---------------------------------------------------------------------------
-# Running ci_run_tests.py
-# ---------------------------------------------------------------------------
-
-
 def _build_cmd(
     runner_script: Path,
     flaggems_path: Path,
@@ -925,16 +847,41 @@ def parse_stdout_cases(stdout_log: Path) -> List[Tuple[str, bool]]:
     return cases
 
 
+def normalize_test_path(path: str) -> str:
+    """
+    Reduce a test file path to a form that compares equal across our sources.
+
+    The same file is named three different ways:
+      pytest progress lines  'test_DSA/test_sparse_mla_ops.py'
+      accuracy_all.json keys 'tests/test_DSA/test_sparse_mla_ops.py::test_x[..]'
+      collected_marks.yaml   'tests/test_DSA/test_sparse_mla_ops.py'
+
+    Only the leading 'tests/' differs, because pytest runs with cwd=tests, so
+    stripping it makes all three line up.
+
+    Comparing basenames instead would be wrong: tests/ has subdirectories
+    (test_DSA, test_FLA, flagtune, core, ppu) and a basename both loses the
+    directory and risks matching a same-named file in another one.
+    """
+    path = path.strip()
+    if path.startswith("tests/"):
+        path = path[len("tests/"):]
+    return path.lstrip("./")
+
+
 def get_ops_for_file(accuracy_json: dict, filename: str) -> Set[str]:
     """
     Extract operator names for all test cases in the given file.
 
-    accuracy_json keys look like 'tests/test_foo.py::test_bar[...]'.
-    filename is the basename (e.g. 'test_foo.py').
+    accuracy_json keys look like 'tests/test_foo.py::test_bar[...]'; filename
+    is as it appears in the pytest progress output, which for a file in a
+    subdirectory includes that directory ('test_DSA/test_sparse_mla_ops.py').
+    Both go through normalize_test_path so the two shapes match.
     """
+    target = normalize_test_path(filename)
     ops: Set[str] = set()
     for key, val in accuracy_json.items():
-        if key.split("::")[0].split("/")[-1] == filename:
+        if normalize_test_path(key.split("::")[0]) == target:
             for op in (val.get("opname") or []):
                 ops.add(op)
     return ops
@@ -947,9 +894,10 @@ def get_ops_from_marks(marks_yaml: list, filename: str) -> Set[str]:
     Used when the test process was killed and accuracy_all.json is unavailable.
     marks_yaml is a list of {file, function, marks, ...} dicts.
     """
+    target = normalize_test_path(filename)
     ops: Set[str] = set()
     for item in marks_yaml:
-        if item.get("file", "").split("/")[-1] == filename:
+        if normalize_test_path(item.get("file", "")) == target:
             for op in (item.get("marks") or []):
                 ops.add(op)
     return ops
@@ -1222,6 +1170,14 @@ def phase1_sliding_window(
 
         if trigger_file:
             info(f"  Trigger: '{trigger_file}' → adding {sorted(new_ops_set)}")
+            if not new_ops_set:
+                # Nothing to add means the next round repeats this one exactly,
+                # so the loop would spin until the budget runs out and emit an
+                # empty skip list. Say so instead of logging the same line 20
+                # times: either the file maps to no operator marker, or its
+                # operators are already skipped.
+                warn(f"Cascade at '{trigger_file}' yielded no new operators; "
+                     f"the skip list cannot grow from this round.")
             skip_list.extend(sorted(new_ops_set))
             p1["skip_list"] = list(skip_list)
             save_state(state_path, state)
@@ -1392,6 +1348,25 @@ def phase2_flaky(
             cascade_ops = get_ops_for_file(accuracy, trigger_file) - set(skip_list)
             info(f"  Cascade detected at '{trigger_file}' → "
                  f"adding {sorted(cascade_ops)}")
+            if not cascade_ops:
+                # Resetting the counter without adding anything makes the phase
+                # unable to ever finish: the same cascade fires every round and
+                # drives consecutive_stable back to 0 until the budget is gone.
+                # Warn and let the round be treated as stable instead, so the
+                # run can still converge on whatever else it found.
+                warn(f"Cascade at '{trigger_file}' yielded no new operators; "
+                     f"treating the round as stable to avoid resetting the "
+                     f"counter forever.")
+                consecutive_stable += 1
+                p2["consecutive_stable"] = consecutive_stable
+                p2["rounds"].append({
+                    "round_num": round_num,
+                    "new_ops": [],
+                    "consecutive_stable": consecutive_stable,
+                    "status": "cascade_no_ops",
+                })
+                save_state(state_path, state)
+                continue
             skip_list.extend(sorted(cascade_ops))
             consecutive_stable = 0
             # reference_results is deliberately left untouched: this round's

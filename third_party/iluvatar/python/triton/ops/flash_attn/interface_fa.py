@@ -11,13 +11,22 @@ Implementation is inspired by Dao-AILab
 import torch
 import triton
 
-from .fwd_prefill import attn_fwd_mr, attn_fwd_mr_fast
+from .fwd_prefill import attn_fwd, attn_fwd_fast
 
 from typing import Optional
 
 import os
 
 DEBUG = os.environ.get('FLASH_ATTENTION_TRITON_COREX_DEBUG', '0').lower() in ('1', 'true', 'yes')
+
+_SUPPORTED_CC = {(7, 1)}
+
+
+def _require_supported_cc():
+    cc = torch.cuda.get_device_capability()
+    if cc not in _SUPPORTED_CC:
+        raise ValueError(f"Unsupported device capability: {cc}")
+    return cc
 
 
 def fwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: Optional[torch.Tensor],
@@ -68,6 +77,10 @@ def fwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: Optional[torch.T
     rng_state = torch.as_tensor([philox_seed, philox_offset])  # as_tensors uses the underlying data and doesnot cast
 
     use_dropout = (dropout_p > 0.0)
+    # cc = _require_supported_cc()
+    # if cc == (7, 1):
+    #     FAST_BLOCK_M = 256
+    #     FAST_BLOCK_N = 128
     FAST_BLOCK_M = 256
     FAST_BLOCK_N = 128
     use_prefill_fast_path = (not use_dropout and not return_softmax and not use_alibi and window_size_left == -1
@@ -77,7 +90,7 @@ def fwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: Optional[torch.T
 
     if use_prefill_fast_path:
         grid = lambda META: (triton.cdiv(seqlen_q, META["BLOCK_M"]), nheads_q, batch)
-        attn_fwd_mr_fast[grid](
+        attn_fwd_fast[grid](
             q,
             k,
             v,
@@ -127,7 +140,7 @@ def fwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: Optional[torch.T
     grid = lambda META: (triton.cdiv(seqlen_q, META['BLOCK_M']), nheads_q, batch)
 
     # Default layout is BSHD
-    attn_fwd_mr[grid](
+    attn_fwd[grid](
         q,
         k,
         v,
@@ -200,6 +213,7 @@ def varlen_fwd(
     return_softmax: bool,
 ):
     """Forward path for packed THD varlen inputs."""
+    _require_supported_cc()
 
     if seqused_k is not None:
         raise NotImplementedError("seqused_k is not supported yet")
@@ -287,7 +301,7 @@ def varlen_fwd(
     v_strides = (0, v.stride(1), v.stride(0), v.stride(2))
     o_strides = (0, out.stride(1), out.stride(0), out.stride(2))
 
-    attn_fwd_mr[grid](
+    attn_fwd[grid](
         q,
         k,
         v,

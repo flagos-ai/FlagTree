@@ -22,10 +22,14 @@ import os
 import sys
 import shutil
 import inspect
+import re
 import subprocess
+import tempfile
 import importlib.machinery
 import importlib.util
 from pathlib import Path
+
+from python.setup_tools.utils.default import FlagCXRegistrar, printinfo
 
 BACKEND_ROOT = "third_party/xpu/backend"
 # Intrinsic tables: `python/triton/backends/_tables/<tag>.json`.
@@ -57,6 +61,206 @@ XPU_OPS_ROOT = "third_party/xpu/python/triton/ops"
 # flattened installers, into `triton/backends/` and `TritonSDNN/IR/`), where
 # nothing tracked them and a `git add -A` would sweep them into a commit.
 _PKG_METADATA_FILES = frozenset({"LICENSE", "PROVENANCE", "PROVENANCE.json"})
+TLE_PACKAGE = "triton.experimental.tle"
+_FLAGCX_REPOSITORY = "https://github.com/flagos-ai/FlagCX.git"
+_FLAGCX_REVISION = "368590e0fd017fb0b499fe61c6471ed0317dd43b"
+_FLAGCX_RELATIVE_PATH = os.path.join("xpu", "tle", "third_party", f"flagcx-{_FLAGCX_REVISION[:12]}")
+_FLAGCX_PACKAGE_LIBS = ("lib/libflagcx.so", "lib/libflagcx_device.bc")
+_flagcx_build_skipped = False
+
+
+def flagcx_enabled():
+    return not _flagcx_build_skipped and os.environ.get("USE_FLAGCX", "ON").strip().upper() in ("ON", "1", "TRUE")
+
+
+def relocate_flagcx(*args, **kwargs):
+    from python.setup_tools.utils import flagtree_submodules
+    from python.setup_tools.utils.tools import flagtree_configs
+
+    flagcx = flagtree_submodules.get("flagcx")
+    if flagcx is not None:
+        flagcx.dst_path = os.path.join(flagtree_configs.flagtree_submodule_dir, _FLAGCX_RELATIVE_PATH)
+        flagcx.url = _FLAGCX_REPOSITORY
+        flagcx.commit_id = _FLAGCX_REVISION
+
+
+def _has_xpu_sdk(path):
+    path = Path(path).expanduser()
+    return (path / "include/xpu/runtime.h").is_file() and (path / "so/libxpurt.so").is_file()
+
+
+def _has_xccl(path):
+    path = Path(path).expanduser()
+    return all((path / name).is_file()
+               for name in ("include/bkcl.h", "include/xshmem/xshmem.h", "include/xshmem/xshmemx.h", "so/libbkcl.so"))
+
+
+class _FlagCXDependencyError(FileNotFoundError):
+    pass
+
+
+def _resolve_flagcx_toolchain(cache_dir):
+    sdk_dir = Path(cache_dir).expanduser() / "xpu" / "sdk"
+    default_xre = sdk_dir / "xre"
+    default_xccl = sdk_dir / "xccl"
+    xre_override = next((os.environ[key]
+                         for key in ("FLAGCX_XPU_DEVICE_HOME", "XPU_HOME", "XPU_SDK_HOME", "DEVICE_HOME")
+                         if os.environ.get(key)), None)
+    xccl_override = next((os.environ[key]
+                          for key in ("FLAGCX_XPU_CCL_HOME", "XCCL_HOME", "BKCL_HOME", "CCL_HOME")
+                          if os.environ.get(key)), None)
+    sdk_path = Path(xre_override or (default_xre if default_xre.is_dir() else "/usr/local/xre")).expanduser()
+    ccl_path = Path(xccl_override or (default_xccl if default_xccl.is_dir() else "/usr/local/xccl")).expanduser()
+    if not _has_xpu_sdk(sdk_path):
+        raise _FlagCXDependencyError(f"XPU FlagCX needs include/xpu/runtime.h and so/libxpurt.so under {sdk_path}. "
+                                     f"The default SDK path is {default_xre}. "
+                                     "Set FLAGCX_XPU_DEVICE_HOME to use another XRE SDK.")
+    if not _has_xccl(ccl_path):
+        raise _FlagCXDependencyError(f"XPU FlagCX needs BKCL and XSHMEM headers and so/libbkcl.so under {ccl_path}. "
+                                     f"The default SDK path is {default_xccl}. "
+                                     "Set FLAGCX_XPU_CCL_HOME to use another XCCL SDK.")
+    explicit_archive = os.environ.get("FLAGCX_XSHMEM_DEVICE_LIB")
+    archive = Path(explicit_archive).expanduser() if explicit_archive else ccl_path / "lib/libxshmem_device.a"
+    if not archive.is_file():
+        raise _FlagCXDependencyError(f"XPU FlagCX needs the XSHMEM device archive at {archive}.")
+    return sdk_path.resolve(), ccl_path.resolve()
+
+
+class XPUFlagCXRegistrar(FlagCXRegistrar):
+
+    def _build_env(self, sdk_path, ccl_path):
+        env = os.environ.copy()
+        runtime_dir = Path(self.flagtree_dir) / "third_party" / "_xtdk_llvm19" / "lib"
+        library_dirs = (runtime_dir, sdk_path / "so", sdk_path / "lib64", ccl_path / "so")
+        current = env.get("LD_LIBRARY_PATH")
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(map(str, library_dirs)) + (os.pathsep + current if current else "")
+        return env
+
+    def _set_path(self, external):
+        relocate_flagcx()
+        super()._set_path(external)
+        self.cache_dir = Path(external["cache"].dir_path).expanduser().resolve()
+        self.cache_lib_dir = self.cache_dir / "xpu" / "lib"
+        self.cache_lib_dir.mkdir(parents=True, exist_ok=True)
+
+    def _get_runtime_path(self, lib_name):
+        if lib_name not in (self.bitcode_name, self.shared_lib_name):
+            raise ValueError(f"XPU FlagCX does not provide {lib_name}")
+        path = Path(self.flagtree_dir) / "third_party" / "xpu" / "backend" / "lib" / lib_name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def get_compile_cmds(self, build_dir, sdk_path, ccl_path):
+        makefile = Path(self.flagcx_src_dir) / "makefiles" / "kunlunxin.mk"
+        if not makefile.is_file():
+            raise FileNotFoundError(f"FlagCX KunlunXin build configuration not found: {makefile}")
+        device_dir = Path(self.flagcx_src_dir) / "bindings" / "ir" / "kunlunxin"
+        if not device_dir.is_dir():
+            raise FileNotFoundError(f"FlagCX KunlunXin device IR build entry not found: {device_dir}")
+        default_bin = Path(self.flagtree_dir) / "third_party/xpu/backend/llvm19/bin"
+        clang_candidates = (
+            os.environ.get("FLAGCX_XPU_CLANG"),
+            default_bin / "clang",
+            str(Path(os.environ["XTDK_HOME"]) / "bin" / "clang") if os.environ.get("XTDK_HOME") else None,
+        )
+        clang_path = next((Path(path).expanduser().absolute()
+                           for path in clang_candidates
+                           if path and Path(path).expanduser().is_file()), default_bin / "clang")
+        llvm_bin = clang_path.parent
+        # Keep the build-only tools out of the runtime bin directory. A staged
+        # opt there also enables the backend's LLVM read-in path.
+        build_tools = self.cache_dir / "xpu/xtdk-llvm19-printf/bin"
+        opt, llvm_as = (next((root / name for root in (llvm_bin, build_tools) if (root / name).is_file()),
+                             build_tools / name) for name in ("opt", "llvm-as"))
+        llvm_link = Path(os.environ.get("FLAGCX_XPU_LLVM_LINK") or llvm_bin / "llvm-link").expanduser()
+        for tool in (clang_path, opt, llvm_as, llvm_link):
+            if not tool.is_file() or not os.access(tool, os.X_OK):
+                raise _FlagCXDependencyError(f"XPU FlagCX needs the executable LLVM 19 tool {tool}.")
+        if shutil.which("make") is None:
+            raise _FlagCXDependencyError("XPU FlagCX needs make on PATH.")
+        clang_version = subprocess.run([str(clang_path), "--version"], capture_output=True, text=True, check=True,
+                                       env=self._build_env(sdk_path, ccl_path)).stdout
+        if not re.search(r"\bversion 19(?:\.|\b)", clang_version):
+            raise RuntimeError(f"XPU FlagCX device IR requires XTDK LLVM 19 clang: {clang_path}")
+        build_args = [f"BUILDDIR={build_dir}", f"DEVICE_HOME={sdk_path}", f"CCL_HOME={ccl_path}"]
+        xtdk_home = llvm_bin.parent
+        device_cmd = [
+            "make", "-C",
+            str(device_dir), "EMIT_LLVM_IR=1", f"XPU_CLANG={clang_path}", f"XTDK_HOME={xtdk_home}", f"OPT={opt}",
+            f"LLVM_AS={llvm_as}", *build_args, "llvm_ir"
+        ]
+        sdk_rpath = f"LINKER_FLAGS=-Wl,-rpath,{sdk_path / 'so'}"
+        host_cmd = [
+            "make", "USE_KUNLUNXIN=1", "USE_SHMEM=1", "COMPILE_KERNEL=0", f"XTDK_HOME={xtdk_home}", sdk_rpath,
+            *build_args, "-j",
+            os.environ.get("MAX_JOBS") or str(os.cpu_count() or 1)
+        ]
+        return {self.bitcode_name: device_cmd, self.shared_lib_name: host_cmd}
+
+    def _compile_and_cache(self):
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.flagcx_src_dir, text=True).strip()
+        if revision != _FLAGCX_REVISION:
+            raise RuntimeError(f"XPU FlagCX checkout {self.flagcx_src_dir} is at {revision}. "
+                               f"Expected {_FLAGCX_REVISION} from {_FLAGCX_REPOSITORY}.")
+        sdk_path, ccl_path = _resolve_flagcx_toolchain(self.cache_dir)
+        env = self._build_env(sdk_path, ccl_path)
+        with tempfile.TemporaryDirectory(prefix="flagcx-", dir=self.cache_lib_dir) as directory:
+            build_dir = Path(directory) / "build"
+            commands = self.get_compile_cmds(build_dir, sdk_path, ccl_path)
+            subprocess.run(["git", "submodule", "update", "--init", "--depth", "1", "--", "third-party/json"],
+                           cwd=self.flagcx_src_dir, check=True)
+            for command in commands.values():
+                subprocess.run(command, cwd=self.flagcx_src_dir, check=True, env=env)
+
+            libraries = [build_dir / "lib" / name for name in commands]
+            for library in libraries:
+                if not library.is_file():
+                    raise FileNotFoundError(f"Expected FlagCX build output at {library}")
+            self._copy_required_files()
+            for library in libraries:
+                shutil.copy2(library, self._get_runtime_path(library.name))
+            for library in libraries:
+                library.replace(self.cache_lib_dir / library.name)
+            printinfo(f"Cached XPU FlagCX artifacts in {self.cache_lib_dir}")
+
+    def run(self):
+        self._compile_and_cache()
+
+    def _get_required_src_files_paths(self):
+        return {
+            "wrapper": Path(self.flagcx_src_dir) / "src" / "flagcx" / "api.py",
+            "include": Path(self.flagcx_src_dir) / "flagcx" / "include",
+        }
+
+    def _get_required_dst_files_paths(self):
+        root = Path(self.flagtree_dir)
+        language = Path("triton") / "experimental" / "tle" / "language"
+        return {
+            "wrapper": (root / FLAGTREE_PYTHON_ROOT / language / "flagcx_wrapper.py", ),
+            "include": (root / XPU_TLE_ROOT / "language" / "include", self.cache_lib_dir / "include"),
+        }
+
+    def _copy_required_files(self):
+        super()._copy_required_files()
+        paths = self._get_required_dst_files_paths()
+        wrapper, = paths["wrapper"]
+        xpu_include = paths["include"][0]
+        xpu_wrapper = xpu_include.parent / wrapper.name
+        # XPU packages its TLE overlay. Link the shared wrapper like communication.py.
+        with tempfile.TemporaryDirectory(dir=xpu_wrapper.parent) as tmpdir:
+            link = Path(tmpdir) / wrapper.name
+            link.symlink_to(os.path.relpath(wrapper, xpu_wrapper.parent))
+            link.replace(xpu_wrapper)
+        (Path(self.flagtree_dir) / BACKEND_ROOT / wrapper.name).unlink(missing_ok=True)
+
+
+def handle_flagcx(*args, **kwargs):
+    global _flagcx_build_skipped
+    try:
+        XPUFlagCXRegistrar(kwargs).run()
+    except _FlagCXDependencyError as exc:
+        _flagcx_build_skipped = True
+        print(f"[XPU] Warning: {exc} Continuing the FlagTree build without FlagCX.", file=sys.stderr)
 
 
 def _use_xtdk_frontend():
@@ -193,8 +397,31 @@ def _patch_xpu_cmdclass(existing_cmdclass):
 
     class XpuBuildPy(original_build_py):
 
+        def find_package_modules(self, package, package_dir):
+            modules = super().find_package_modules(package, package_dir)
+            if package == f"{TLE_PACKAGE}.language" and not flagcx_enabled():
+                return [module for module in modules if module[1] != "flagcx_wrapper"]
+            return modules
+
         def find_data_files(self, package, src_dir):
-            return [path for path in super().find_data_files(package, src_dir) if Path(path).is_file()]
+            # setuptools >= 79 can include symlink directories themselves in the
+            # manifest file list (SOURCES.txt), which then causes build_py to
+            # attempt to copy a directory as if it were a regular file and fail
+            # with "can't copy '...': doesn't exist or not a regular file".
+            # Filter out anything that is not a regular file so that only actual
+            # .py / binary files are passed to the copy step.
+            files = [path for path in super().find_data_files(package, src_dir) if Path(path).is_file()]
+            if flagcx_enabled():
+                return files
+            if package in ("triton.backends.xpu", "triton.backends.xpu.lib"):
+                # Setuptools can discover the existing lib directory as a separate package.
+                backend_dir = Path(src_dir).parent if package.endswith(".lib") else Path(src_dir)
+                return [
+                    path for path in files if Path(path).relative_to(backend_dir).as_posix() not in _FLAGCX_PACKAGE_LIBS
+                ]
+            if package == f"{TLE_PACKAGE}.language":
+                return [path for path in files if Path(src_dir) / "include" not in Path(path).parents]
+            return files
 
         def run(self):
             self.force = True
@@ -398,7 +625,7 @@ def _sweep_stale_llvm19_staging(flagtree_dir):
     """Drop the staged LLVM 19 trees before re-staging them.
 
     Every LLVM 19 tool in this staging must come from the same package (see the
-    `xtdk-llvm19` entry in `register_cache`): `llc19` produces the kernel
+    versioned LLVM 19 entry in `register_cache`): `llc19` produces the kernel
     object, `clang` produces the CRT object, and the two are linked together by
     `ld.lld`.  LLVM 19 and LLVM 22 stamp different ELF section *types* on
     `.XPU.attributes` (0x70000003 vs 0x7000000b); mixing them makes the linker
@@ -716,7 +943,7 @@ def check_pybind11_abi(cache):
     """Verify the env pybind11 ABI matches the prebuilt SDNN objects."""
     scan_dir = None
     try:
-        scan_dir = Path(cache.get("xpu-sdnn-objects_v0.3.6.9.1"))
+        scan_dir = Path(cache.get("xpu-sdnn-objects_v0.3.6.9.2"))
     except KeyError:
         scan_dir = None
     if scan_dir is None or not scan_dir.is_dir():
@@ -790,6 +1017,7 @@ def _add_compiled_python_package_data(package_data):
 
 
 def get_package_data(backends):
+    include_flagcx = flagcx_enabled()
     package_data = {
         "triton": ["FLAGTREE_BACKEND"], "triton.backends": ["_tables/*.json"],
         # The one shared copy of the LLVM 19 runtime.  The package is
@@ -807,9 +1035,17 @@ def get_package_data(backends):
     for backend in backends:
         if backend.name == "xpu":
             files = collect_xpu_backend_package_data(backend)
+            if include_flagcx:
+                files.extend(path for path in _FLAGCX_PACKAGE_LIBS if (Path(backend.backend_dir) / path).is_file())
             if files:
                 package_data["triton.backends.xpu"] = files
             break
+    language_dir = Path(XPU_TLE_ROOT) / "language"
+    flagcx_include = language_dir / "include"
+    if include_flagcx and flagcx_include.is_dir():
+        package_data["triton.experimental.tle.language"] = [
+            str(path.relative_to(language_dir)) for path in flagcx_include.rglob("*") if path.is_file()
+        ]
     # Compiled XPU Python implementation: `.so` files sit where the `.py`
     # modules used to, and only `package_data` copies them into the wheel.
     _add_compiled_python_package_data(package_data)
@@ -920,6 +1156,27 @@ def _warn_external_llvm_syspath():
 
 def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
     """Register all XPU cache artifacts and post-install hooks."""
+    # Cache layout produced below. The cache root defaults to ~/.flagtree
+    # (override with FLAGTREE_CACHE_DIR), and every XPU package lives under
+    # <root>/xpu/. Some packages stay in the cache and are referenced through
+    # env vars, while others are copied into the source tree under
+    # third_party/xpu/backend/.
+    #
+    #   <root>/xpu/llvm_trust         XTDK LLVM 22 (fallback frontend and the
+    #                                 source of xpu3-elfconv-triton, copied to
+    #                                 third_party/xpu/backend/xpu3/bin).
+    #   <root>/xpu/llvm-pub22         Public LLVM 22 frontend, referenced by
+    #                                 LLVM_SYSPATH; not copied into the tree.
+    #   <root>/xpu/xtdk-llvm19_<date> XTDK LLVM 19 device toolchain; its tools
+    #                                 (llc/clang/ld.lld/...) are copied to
+    #                                 third_party/xpu/backend/llvm19/bin, and
+    #                                 the shared runtime libraries go to
+    #                                 third_party/_xtdk_llvm19/lib.
+    #   <root>/xpu/xtdk-llvm19-printf XPU device printf runtime.
+    #   <root>/xpu/xre-Linux-x86_64   XPU runtime for the base backend build.
+    #   <root>/xpu/xpu-device-libs    XPU device libraries.
+    #   <root>/xpu/xpu-sdnn-objects   Prebuilt SDNN objects.
+    #   <root>/xpu/xpu-python-impl-so Compiled Python implementation modules.
     is_xpu = "xpu" == flagtree_backend
     if is_xpu:
         _warn_external_llvm_syspath()
@@ -972,19 +1229,20 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
                 copy_src_path=f"{cache.dir_path}/{flagtree_backend}/xpu-device-libs",
                 copy_dst_path=f"third_party/{flagtree_backend}/device")
     cache.store(
-        file="xpu-sdnn-objects_v0.3.6.9.1", condition=is_xpu,
-        # v0.3.6.9.1: prebuilt SDNN objects (TritonSDNN dialect / conversions /
+        file="xpu-sdnn-objects_v0.3.6.9.2", condition=is_xpu,
+        # v0.3.6.9.2: prebuilt SDNN objects (TritonSDNN dialect / conversions /
         # analysis) plus libTritonSharedForXPU.a, linked into libtriton at build
         # time. libTritonSharedForXPU.a is a CMake IMPORTED target with no build
         # rule of its own, so it must be present for a cold-cache build to link.
-        url="https://klx-sdk-release-public.su.bcebos.com/XTriton/xpu-sdnn-objects_v0.3.6.9.1.tar.gz",
+        url="https://klx-sdk-release-public.su.bcebos.com/XTriton/xpu-sdnn-objects_v0.3.6.9.2.tar.gz",
         # Only the first 8 hex chars of the digest are compared (see
         # setup_helper.check_file). Use the file's md5, not BOS's multipart ETag
         # (an ETag prefixed with '-' is not the file md5).
-        md5_digest="bf4a67e0", version="v0.3.6.9.1",
+        # sha256 0b4b56329a633691b3fd945078c236b131c1f7538e6c3dfd6f9333ac8610ec8c
+        md5_digest="7e28986d", version="v0.3.6.9.2",
         post_hook=lambda path: install_sdnn_objects(path, cache.flagtree_dir))
     cache.store(
-        file="xpu-python-impl-so_v0.3.6.9.2", condition=is_xpu,
+        file="xpu-python-impl-so_v0.3.6.9.5", condition=is_xpu,
         # The XPU Python implementation, compiled to extension modules.  abi3
         # (`Py_LIMITED_API`) is what makes this shippable as a prebuilt artifact
         # at all: one `.so` serves every CPython >= 3.8, so the package does not
@@ -995,14 +1253,17 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
         # The `.py` it replaces are absent from the tree on purpose -- this
         # download is the only source for them, so a fetch failure must surface
         # rather than fall back to readable sources that no longer exist.
-        url="https://klx-sdk-release-public.su.bcebos.com/XTriton/xpu-python-impl-so_v0.3.6.9.2.tar.gz",
+        url="https://klx-sdk-release-public.su.bcebos.com/XTriton/xpu-python-impl-so_v0.3.6.9.5.tar.gz",
         # Only the first 8 hex chars of the digest are compared (see
         # setup_helper.check_file). Use the file's md5, not BOS's multipart ETag
         # (an ETag prefixed with '-' is not the file md5).
-        md5_digest="98126024", version="v0.3.6.9.2",
+        # sha256 3d1f2f4d06b76b0b928552cce0adb3641cc266d0435e05b48e900c5483033ed2
+        md5_digest="34d2303c", version="v0.3.6.9.5",
         post_hook=lambda path: install_python_impl(path, cache.flagtree_dir))
+    llvm19_release = "20261013"
+    llvm19_cache_name = f"xtdk-llvm19_{llvm19_release}"
     cache.store(
-        file="xtdk-llvm19_20261013",
+        file=llvm19_cache_name,
         condition=is_xpu,
         # The per-arch elfconv toolchain, and it must be LLVM 19 -- not the
         # LLVM 22 frontend `llvm_trust` stages.  `make_elf` lowers the kernel
@@ -1010,15 +1271,13 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
         # object carries LLVM 19's `.XPU.attributes` section type
         # (0x70000003); the CRT object is compiled by `$CLANG_PATH/clang` and
         # must agree, or the link dies with `section type mismatch`.  This pin
-        # is the *desensitized* build (version.txt `Date: 20261012` / commit
-        # bdb544df); the internal tree stays on 20260827 until the change is
-        # carried back.  The URL is pinned to the dated `trust/20261013/` path
-        # rather than rolling `trust/latest/` (which may be re-uploaded in
-        # place); the digest pin turns any drift into a loud failure.
-        url=
-        "https://klx-sdk-release-public.su.bcebos.com/xtdk_llvm19/trust/20261013/xtdk-llvm19-ubuntu2004_x86_64.tar.gz",
-        md5_digest="d1eb1e77",
-        version="20261013",
+        # is the archive used by main (version.txt Date: 20261012, commit
+        # bdb544df). The dated URL and cache name keep it separate from old
+        # trust/latest downloads that may be missing device tools.
+        url=(f"https://klx-sdk-release-public.su.bcebos.com/xtdk_llvm19/trust/{llvm19_release}/"
+             "xtdk-llvm19-ubuntu2004_x86_64.tar.gz"),
+        md5_digest="87e03d05",
+        version=llvm19_release,
     )
     cache.store(
         file="xtdk-llvm19-printf",
@@ -1031,7 +1290,7 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
         url="https://klx-sdk-release-public.su.bcebos.com/v1/triton/XTDK/20260403/xtdk-llvm19-ubuntu2004_x86_64.tar.gz",
         version="20260403",
     )
-    _llvm19_pkg = f"{cache.dir_path}/{flagtree_backend}/xtdk-llvm19_20261013"
+    _llvm19_pkg = cache.dir_path / flagtree_backend / llvm19_cache_name
     _printf_pkg = f"{cache.dir_path}/{flagtree_backend}/xtdk-llvm19-printf"
     if is_xpu:
         _sweep_stale_llvm19_staging(cache.flagtree_dir)
@@ -1045,9 +1304,6 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
                "llvm-objdump", "xpu-elfconv", "xpu2-elfconv", "xpu3-elfconv", "xpu4-elfconv", "xpu5-elfconv", "xpu-xxd",
                "xpu-crt.xpu", "xpu3-crt.xpu", "xpu4-crt.xpu", "xpu-kernel.t"), condition=is_xpu,
         copy_src_path=f"{_llvm19_pkg}/bin", copy_dst_path="third_party/xpu/backend/llvm19/bin")
-    # `opt` (read-in) and `llvm-link` (tle.raw merge) are not in the desensitized
-    # package: the read-in degrades when `opt` is absent (see compiler.py) and
-    # tle.raw payload kernels fail loudly without `llvm-link`.
     cache.store(
         # clang's resource dir for the LLVM 19 side (the tools above read it
         # through `$ORIGIN/../lib/clang/19`).
@@ -1057,6 +1313,9 @@ def register_cache(cache, flagtree_backend, check_env, set_llvm_env):
                 copy_src_path=f"{_llvm19_pkg}/lib/linux", copy_dst_path="third_party/xpu/backend/llvm19/lib/linux")
     cache.store(files=("libclang_rt.xpuprintf-xpu3.a", "libclang_rt.xpuprintfs-xpu3.a"), condition=is_xpu,
                 copy_src_path=f"{_printf_pkg}/lib/linux", copy_dst_path="third_party/xpu/backend/llvm19/lib/linux")
+    # Runtime bitcode linking uses llvm-link from the complete LLVM 19 release.
+    cache.store(files=("llvm-link", ), condition=is_xpu, copy_src_path=f"{_printf_pkg}/bin",
+                copy_dst_path="third_party/xpu/backend/llvm19/bin")
     cache.store(
         # ONE shared copy of the LLVM 19 runtime for the whole install.  The
         # staged tools are dynamically linked against `libLLVM.so.19.1`; without
