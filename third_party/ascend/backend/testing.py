@@ -27,6 +27,7 @@ import fnmatch
 
 import triton.runtime as runtime
 from triton.knobs import cache
+from triton.backends.ascend.utils import get_flagos_device_interface
 
 
 class ProfilerResultMismatchError(RuntimeError):
@@ -50,6 +51,9 @@ def do_bench_npu_profiler(
     target_kernel_name: Optional[str] = None,
     _raise_on_mismatch: bool = False,
 ):
+    if get_flagos_device_interface() is not None:
+        raise RuntimeError(
+            "Torch-NPU profiling is unavailable with the FlagOS launcher. Use MSPTI for kernel profiling.")
     import torch
     import torch_npu
     if not isinstance(funcs, list):
@@ -254,14 +258,18 @@ def do_bench_npu_mspti(
     clear_l2_cache=False,
     target_kernel_name: Optional[str] = None,
 ):
-    import torch
-    import torch_npu
+    device = get_flagos_device_interface()
+    if device is None:
+        import torch
+        import torch_npu  # noqa: F401
+
+        device = torch.npu
     if not isinstance(funcs, list):
         funcs = [funcs]
 
     for fn in funcs:
         fn()
-        torch.npu.synchronize()
+        device.synchronize()
 
     if clear_l2_cache:
         buffer = runtime.driver.active.get_empty_cache_for_benchmark()
@@ -278,7 +286,7 @@ def do_bench_npu_mspti(
         all_kernel_durations.append(data.end - data.start)
 
     monitor = KernelMonitor()
-    torch.npu.synchronize()
+    device.synchronize()
 
     monitor.start(callback)
 
@@ -290,7 +298,7 @@ def do_bench_npu_mspti(
                     buffer.zero_()
                 fn()
     finally:
-        torch.npu.synchronize()
+        device.synchronize()
         monitor.stop()
 
     num_funcs = len(funcs)
@@ -338,6 +346,31 @@ def _check_mspti_env():
                 print("[WARNING] libmspti.so not set in LD_PRELOAD, please set libmspti.so in LD_PRELOAD to use mspti.")
 
 
+def _bench_flagos_events(device, funcs, warmup, active, clear_l2_cache):
+    if active < 1:
+        raise ValueError("active must be positive")
+    l2 = runtime.driver.active.get_empty_cache_for_benchmark() if clear_l2_cache else None
+    results = []
+    for fn in funcs:
+        for _ in range(warmup):
+            if l2 is not None:
+                l2.zero_()
+            fn()
+        events = []
+        for _ in range(active):
+            if l2 is not None:
+                l2.zero_()
+            start = device.Event(enable_timing=True)
+            end = device.Event(enable_timing=True)
+            start.record()
+            fn()
+            end.record()
+            events.append((start, end))
+        events[-1][1].synchronize()
+        results.append(sum(start.elapsed_time(end) for start, end in events) / active)
+    return results[0] if len(results) == 1 else results
+
+
 def do_bench_npu(
     funcs,
     warmup=5,
@@ -368,11 +401,10 @@ def do_bench_npu(
     :type target_kernel_name: str, optional
     """
     import math
-    import os
-    mspti_available = True
-    if KernelMonitor is None:
-        mspti_available = False
-        print(f"[WARNING] mspti package not found. Falling back to torch_npu.profiler.")
+    device = get_flagos_device_interface()
+    mspti_available = KernelMonitor is not None
+    if not mspti_available and device is None:
+        print("[WARNING] mspti package not found. Falling back to torch_npu.profiler.")
     _check_mspti_env()
 
     if not isinstance(funcs, list):
@@ -393,6 +425,10 @@ def do_bench_npu(
                 need_fallback = False
         except Exception:
             pass
+    if need_fallback and device is not None:
+        if prof_dir is not None or keep_res or (target_kernel_name is not None and not use_autotune):
+            raise RuntimeError("FlagOS trace export and kernel filtering require CANN profiling")
+        return _bench_flagos_events(device, funcs, warmup, active, clear_l2_cache)
     if need_fallback:
         results = do_bench_npu_profiler(funcs, warmup, active, clear_l2_cache, prof_dir, keep_res, target_kernel_name,
                                         use_autotune)

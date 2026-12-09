@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import sysconfig
 from pathlib import Path
 from typing import Optional
@@ -35,6 +36,19 @@ from triton.backends.ascend.backend_register import backend_strategy_registry
 import pybind11
 
 backend_policy = None
+
+
+def get_flagos_device_interface():
+    """Return the registered Torch-FL device module for the FlagOS policy."""
+    policy = os.getenv("TRITON_BACKEND", "default").lower()
+    if policy not in ("default", "flagos"):
+        return None
+    torch = sys.modules.get("torch")
+    if torch is not None and torch._C._get_privateuse1_backend_name() == "flagos":
+        return torch.get_device_module("flagos")
+    if policy == "flagos":
+        raise RuntimeError("TRITON_BACKEND=flagos requires Torch-FL to register torch.flagos first")
+    return None
 
 
 def get_backend_func(name, *args, **kwargs):

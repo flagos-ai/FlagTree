@@ -39,9 +39,13 @@ from typing import (
 
 import triton
 import torch
-import torch_npu  # noqa: F401
+from triton.backends.ascend.utils import get_flagos_device_interface
 
-torch_device_fn = torch.npu
+torch_device_fn = get_flagos_device_interface()
+if torch_device_fn is None:
+    import torch_npu  # noqa: F401
+
+    torch_device_fn = torch.npu
 
 from .code_cache import config_cache_dir  # noqa: E402
 
