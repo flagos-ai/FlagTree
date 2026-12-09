@@ -100,6 +100,13 @@ on:
         description: 'Total round budget shared by Phase 1 and Phase 2'
         required: false
         default: '60'
+      TIMEOUT_MINUTES:
+        description: >-
+          Wall-clock budget per backend, in minutes. Raise it for a backend
+          whose test round is slow: MAX_DETECTION_ROUNDS rounds must fit, or
+          the job is cancelled mid-detection and the skip list is lost.
+        required: false
+        default: '360'
       SOURCE_RUN_ID:
         description: >-
           Reuse the artifacts of a previous run instead of regenerating. Set
@@ -320,6 +327,9 @@ jobs:
       WINDOW_THRESHOLD: ${{ inputs.WINDOW_THRESHOLD }}
       FLAKY_ROUNDS: ${{ inputs.FLAKY_ROUNDS }}
       MAX_DETECTION_ROUNDS: ${{ inputs.MAX_DETECTION_ROUNDS }}
+      # fromJSON: workflow_dispatch inputs are strings, but the template's
+      # TIMEOUT_MINUTES is a number (timeout-minutes rejects a string).
+      TIMEOUT_MINUTES: ${{ fromJSON(inputs.TIMEOUT_MINUTES) }}
       SOURCE_RUN_ID: ${{ inputs.SOURCE_RUN_ID }}
       OPEN_PR: ${{ inputs.OPEN_PR }}
       PUBLISH_BASELINE: ${{ inputs.PUBLISH_BASELINE }}

@@ -54,8 +54,7 @@ SmallVector<StringAttr> permuteDimNames(const SmallVector<StringAttr> &names,
 }
 
 LinearLayout swizzledSharedToLinearLayout(ArrayRef<int64_t> shape,
-                                          SwizzledSharedEncodingAttr shared,
-                                          bool useI8RowXfb8Surrogate = false) {
+                                          SwizzledSharedEncodingAttr shared) {
   MLIRContext *ctx = shared.getContext();
 
   auto shapePerCTA = getShapePerCTA(shared, shape);
@@ -91,9 +90,10 @@ LinearLayout swizzledSharedToLinearLayout(ArrayRef<int64_t> shape,
   //    granularity and the `smeContigElems = 16` constant are specific to the
   //    rowxfb16/colxfb16 intrinsics and are NOT valid for other widths.
   //  * int8 col-major (colxfb8) is GF(2)-linear and handled in the dedicated
-  //    `elemBitWidth == 8` branch below. int8 row-major (rowxfb8) needs the
-  //    private linear surrogate plus physical-address correction used only by
-  //    LocalLoadOpConversion; it must not enter generic toLinearLayout().
+  //    `elemBitWidth == 8` branch below. int8 row-major (rowxfb8) is not
+  //    GF(2)-linear at all: it needs a linear surrogate plus a physical-address
+  //    correction, so it must not enter generic toLinearLayout() and lives in
+  //    the iluvatar backend instead (iluvatarRowXfb8ToLinearLayout).
   //
   // SME rowxfb16/colxfb16 write each 16 x 64B tile with a 2x4 -> 4x2
   // block-transpose at the bf16x2/f16x2 granularity.
@@ -108,29 +108,8 @@ LinearLayout swizzledSharedToLinearLayout(ArrayRef<int64_t> shape,
   // Therefore the offset bit order is:
   //   bit order: row0, col[0:4], row1, row2, row3, row2^col4,
   //              col[5:], row[4:].
-  if (useI8RowXfb8Surrogate) {
-    assert(shared.getUseTcu() && elemBitWidth == 8 &&
-           shared.getOrder()[0] != 0 && numCols >= 64 && numRows >= 16);
-    // GF(2)-linear part of int8 rowxfb8. The exact hardware map differs only
-    // when offset bits 6 and 8 are both set; the physical local-load path
-    // corrects that by toggling bit 7. Keep this surrogate private so generic
-    // layout conversion never treats the non-linear hardware map as exact.
-    bases2D.push_back({1, 0});
-    bases2D.push_back({2, 0});
-    bases2D.push_back({0, 1});
-    bases2D.push_back({0, 2});
-    bases2D.push_back({0, 4});
-    bases2D.push_back({0, 8});
-    bases2D.push_back({4, 0});
-    bases2D.push_back({8, 0});
-    bases2D.push_back({12, 16});
-    bases2D.push_back({8, 32});
-    for (int b = 64; b < numCols; b *= 2)
-      bases2D.push_back({0, b});
-    for (int b = 16; b < numRows; b *= 2)
-      bases2D.push_back({b, 0});
-  } else if (shared.getUseTcu() && elemBitWidth == 8 &&
-             shared.getOrder()[0] == 0 && numCols >= 64 && numRows >= 16) {
+  if (shared.getUseTcu() && elemBitWidth == 8 && shared.getOrder()[0] == 0 &&
+      numCols >= 64 && numRows >= 16) {
     // int8 col-major (colxfb8). The first 10 bases are the 16x64 hardware tile
     // dump; inter-tile bits follow lowerSmeStore's col-major placement: dim0
     // (colDim/contiguous) first, then dim1 (rowDim/strided).
@@ -267,14 +246,6 @@ LinearLayout swizzledSharedToLinearLayout(ArrayRef<int64_t> shape,
 }
 
 } // namespace
-
-#ifdef __ILUVATAR__
-LinearLayout iluvatarRowXfb8ToLinearLayout(ArrayRef<int64_t> shape,
-                                           SwizzledSharedEncodingAttr shared) {
-  return swizzledSharedToLinearLayout(shape, shared,
-                                      /*useI8RowXfb8Surrogate=*/true);
-}
-#endif
 
 // Returns the layout of a single core matrix which tiles the nvmma layout
 LinearLayout getCoreMatrixLinearLayout(NVMMASharedEncodingAttr shared,
@@ -619,9 +590,8 @@ LinearLayout nvidiaDotToLinearLayout(ArrayRef<int64_t> shape,
 // extra contiguity is unusable.
 static constexpr int64_t kContigColsPerWarp = 32;
 
-// How many N repeats to fold into `register` for a `colTile`-wide tile.
-static int64_t nRepsToFold(int64_t colTile, int64_t colShape,
-                           unsigned colWarps) {
+static int64_t nRepsToFold(int64_t colTile, int64_t colShape, unsigned colWarps,
+                           int64_t contigColsPerWarp = kContigColsPerWarp) {
   // With a single warp along N nothing interleaves the columns, so every repeat
   // already stays inside the warp and there is nothing to fix.
   if (colWarps < 2 || colTile == 0)
@@ -634,22 +604,24 @@ static int64_t nRepsToFold(int64_t colTile, int64_t colShape,
   // after the M repeats, breaking the register order the TCU lowering derives.
   if (!llvm::isPowerOf2_64(nRep))
     return 1;
-  return std::min(nRep, std::max<int64_t>(1, kContigColsPerWarp / colTile));
+  return std::min(nRep, std::max<int64_t>(1, contigColsPerWarp / colTile));
 }
 
 // Contiguous columns a single warp owns once the N repeats have been folded.
-static int64_t contigColsPerWarp(int64_t colTile, int64_t colShape,
-                                 unsigned colWarps) {
+static int64_t
+contigColsPerWarp(int64_t colTile, int64_t colShape, unsigned colWarps,
+                  int64_t contigColsPerWarp = kContigColsPerWarp) {
   if (colWarps < 2)
     return colShape;
-  return colTile * nRepsToFold(colTile, colShape, colWarps);
+  return colTile * nRepsToFold(colTile, colShape, colWarps, contigColsPerWarp);
 }
 
-static LinearLayout foldNRepsIntoRegister(LinearLayout ctaLayout,
-                                          StringAttr colDim, int64_t colShape,
-                                          unsigned colWarps) {
+static LinearLayout
+foldNRepsIntoRegister(LinearLayout ctaLayout, StringAttr colDim,
+                      int64_t colShape, unsigned colWarps,
+                      int64_t contigColsPerWarp = kContigColsPerWarp) {
   int64_t colTile = ctaLayout.getOutDimSize(colDim);
-  int64_t fold = nRepsToFold(colTile, colShape, colWarps);
+  int64_t fold = nRepsToFold(colTile, colShape, colWarps, contigColsPerWarp);
   if (fold < 2)
     return ctaLayout;
   MLIRContext *ctx = colDim.getContext();
@@ -734,8 +706,11 @@ IluvatarMmaEncodingAttr::toLinearLayout(ArrayRef<int64_t> shape) const {
   LinearLayout ctaLayout = iluvatarMmaTile(ctx, dimM, dimN);
 
   auto shapePerCTA = getShapePerCTA(*this, shape);
-  ctaLayout = foldNRepsIntoRegister(ctaLayout, dimN, shapePerCTA[rank - 1],
-                                    getWarpsPerCTA()[rank - 1]);
+  // The 32-col/warp fold is what enables the 64B stores in the epilogue.
+  int64_t contigColsPerWarp = kContigColsPerWarp;
+  ctaLayout =
+      foldNRepsIntoRegister(ctaLayout, dimN, shapePerCTA[rank - 1],
+                            getWarpsPerCTA()[rank - 1], contigColsPerWarp);
 
   auto warpOrder = getDefaultMmaOrder(*this);
   ctaLayout *= identityStandardND(S("warp"), getWarpsPerCTA(), warpOrder)
@@ -776,8 +751,13 @@ LinearLayout iluvatarDotToLinearLayout(ArrayRef<int64_t> shape,
   // order is unchanged, so it needs no folding.
   if (dot.getOpIdx() == 1) {
     auto shapePerCTA = getShapePerCTA(mma, shape);
+    // Match the accumulator's per-warp column count so the B operand's
+    // warp->column map cannot drift from the C tiles the warp computes -- the
+    // mma->store convert is only a within-warp shuffle when all three agree.
+    int64_t contigColsPerWarp = kContigColsPerWarp;
     ctaLayout = foldNRepsIntoRegister(ctaLayout, dimNonK, shapePerCTA[rank - 1],
-                                      mma.getWarpsPerCTA()[rank - 1]);
+                                      mma.getWarpsPerCTA()[rank - 1],
+                                      contigColsPerWarp);
   }
 
   auto kDim = dot.getOpIdx() == 0 ? rank - 1 : rank - 2;
@@ -1401,10 +1381,60 @@ static LinearLayout iluvatarStoreTile2TCU(MLIRContext *ctx, StringAttr rowDim,
       {rowDim, colDim});
 }
 
-std::optional<LinearLayout>
-chooseIluvatarStoreLayout(RankedTensorType valType) {
+// Warp-local 32x16 atom for col-major store.
+// Each 16 lanes stores 32 consecutive 16-bit M elements (four 64B rows/warp).
+// Repetition, warp distribution and CTA composition are added by the caller.
+static LinearLayout chooseIluvatarColMajorStoreLayout(MLIRContext *ctx,
+                                                      StringAttr dimM,
+                                                      StringAttr dimN) {
+  return LinearLayout(
+      {{S("register"), {{1, 0}, {0, 4}, {0, 8}}},
+       {S("lane"), {{2, 0}, {4, 0}, {8, 0}, {16, 0}, {0, 1}, {0, 2}}}},
+      {dimM, dimN});
+}
+
+bool canUseIluvatarColMajorStoreLayout(RankedTensorType valType,
+                                       unsigned contigDim) {
+  Type elemType = valType.getElementType();
+  if (contigDim != 0 || valType.getRank() != 2 ||
+      !(elemType.isF16() || elemType.isBF16()))
+    return false;
+  auto mma = dyn_cast<IluvatarMmaEncodingAttr>(valType.getEncoding());
+  if (!mma || !mma.isMR() || mma.getVersionMinor() != 0)
+    return false;
+  auto instrShape = mma.getInstrShape();
+  if (!(instrShape.size() >= 2 && instrShape[0] == 16 && instrShape[1] == 16))
+    return false;
+
+  // The col-major store layout requires complete 32-row atoms within each warp.
+  // Verified shapes are powers of two; one warp along M and enough N columns
+  // ensure that each warp owns complete, non-replicated tiles in a single CTA.
+  auto shape = valType.getShape();
+  auto warpsPerCTA = mma.getWarpsPerCTA();
+  return warpsPerCTA[0] == 1 && shape[0] >= 32 &&
+         shape[1] >= 16 * warpsPerCTA[1] && getNumCTAs(mma) == 1;
+}
+
+std::optional<LinearLayout> chooseIluvatarStoreLayout(RankedTensorType valType,
+                                                      unsigned contigDim) {
   auto mma = mlir::dyn_cast<IluvatarMmaEncodingAttr>(valType.getEncoding());
   if (!mma)
+    return std::nullopt;
+  if (contigDim > 1)
+    return std::nullopt;
+
+  // Both store tiles below are derived from the 16x16 iluvatarMmaTile: they
+  // rearrange exactly its element set and rely on its specific basis
+  // assignment. A wider instrShape distributes the accumulator differently, so
+  // reusing these tiles would silently produce a wrong store layout.
+  //
+  // Unlike the mma tile itself, an unsupported shape here does not have to be
+  // fatal: returning nullopt makes usePermlaneSwapToOptimizeStore bail and
+  // BypassEpilogueSMEM leave the ordinary blocked store in place. That costs
+  // performance but stays correct, which is the right trade-off for an
+  // epilogue optimization.
+  auto instrShape = mma.getInstrShape();
+  if (!(instrShape.size() >= 2 && instrShape[0] == 16 && instrShape[1] == 16))
     return std::nullopt;
 
   // Wide stores only pay off for the 16-bit dot output dtypes, and the tile is
@@ -1418,8 +1448,11 @@ chooseIluvatarStoreLayout(RankedTensorType valType) {
 
   auto ctx = mma.getContext();
   auto dimNames = standardOutDimNames(ctx, 2);
-  auto dimM = dimNames[0];
-  auto dimN = dimNames[1];
+  // Both tiles put the thread's consecutive element pair, and the low lane
+  // bits, on their `colDim`. That is what has to line up with the dim that is
+  // contiguous in memory, so hand them the dims in whichever order does it.
+  auto rowDim = dimNames[1 - contigDim];
+  auto colDim = dimNames[contigDim];
 
   // Use the 2-TCU (16x32) scanline tile whenever a warp owns at least two
   // adjacent 16-column tiles: it reaches a 64B coalesced store with a single
@@ -1429,16 +1462,36 @@ chooseIluvatarStoreLayout(RankedTensorType valType) {
   // upstream interleaved warp order the N+16 bit would live in another warp.
   auto warpsPerCTA = mma.getWarpsPerCTA();
   int64_t colsPerCTA = getShapePerCTA(mma, shape)[1];
+  int64_t storeContigColsPerWarp = kContigColsPerWarp;
   // Ask the accumulator's own fold (16-wide mma tile) how many adjacent columns
   // a warp ends up owning: the 16x32 tile is only reachable if that is at
   // least 32.
+  //
+  // The 16x32 tile is also only the cheap one when the dim it doubles is N,
+  // because that is where the mma tile already keeps its second-tile register
+  // bit; the swap then stays within N. Doubling M instead puts the tile's rep
+  // bit on the other dim from the mma's, which costs a third mixed
+  // transposition, over the shuffle conversion's budget. Col-major stores use
+  // a shared-memory conversion, otherwise the square fallback tile is selected.
   bool canUse2TCU =
-      warpsPerCTA.size() == 2 && colsPerCTA % 32 == 0 &&
-      contigColsPerWarp(16, colsPerCTA, warpsPerCTA[1]) >= kContigColsPerWarp;
-  LinearLayout ctaLayout = canUse2TCU ? iluvatarStoreTile2TCU(ctx, dimM, dimN)
-                                      : iluvatarStoreTile(ctx, dimM, dimN);
-  ctaLayout =
-      foldNRepsIntoRegister(ctaLayout, dimN, colsPerCTA, warpsPerCTA[1]);
+      contigDim == 1 && warpsPerCTA.size() == 2 && colsPerCTA % 32 == 0 &&
+      contigColsPerWarp(16, colsPerCTA, warpsPerCTA[1],
+                        storeContigColsPerWarp) >= kContigColsPerWarp;
+  bool canUseColMajor = canUseIluvatarColMajorStoreLayout(valType, contigDim);
+  LinearLayout ctaLayout =
+      canUseColMajor
+          ? chooseIluvatarColMajorStoreLayout(ctx, dimNames[0], dimNames[1])
+      : canUse2TCU ? iluvatarStoreTile2TCU(ctx, rowDim, colDim)
+                   : iluvatarStoreTile(ctx, rowDim, colDim);
+  // Back to standard out-dim order so the fold below, the warp layout whose
+  // warpsPerCTA is indexed by tensor dim, and combineCtaCgaWithShape all see
+  // the dims where they expect them.
+  ctaLayout = ctaLayout.transposeOuts(dimNames);
+  // Folded along N whichever way the store is oriented: the accumulator is
+  // folded unconditionally (see IluvatarMmaEncodingAttr::toLinearLayout), and
+  // the two have to agree on which warp owns which column.
+  ctaLayout = foldNRepsIntoRegister(ctaLayout, dimNames[1], colsPerCTA,
+                                    warpsPerCTA[1], storeContigColsPerWarp);
   auto warpOrder = getDefaultMmaOrder(mma);
   ctaLayout *= identityStandardND(S("warp"), mma.getWarpsPerCTA(), warpOrder)
                    .transposeOuts(llvm::to_vector(ctaLayout.getOutDimNames()));

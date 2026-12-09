@@ -29,44 +29,173 @@ GLUON_MODULE = "triton.experimental.gluon.language"
 T = TypeVar("T")
 
 
-def get_corex_sme(args, specialization):
-    import torch
+def get_disable_sme():
     import os
-    can_use_sme = 0
-    if not (hasattr(torch, "corex") and torch.corex == True):
-        return can_use_sme
-    close_sme = os.getenv("TRITON_DISABLE_SME", default="0")
-    if close_sme == "1":
-        return can_use_sme
+    if os.getenv("TRITON_DISABLE_SME", default="0") == "1":
+        return True
+    # ivcore10 has no SME engine.
+    return driver.active.get_current_target().arch == 70
 
-    index = 0
-    for arg, spec in zip(args, specialization):
-        # In v3.6 constexpr information lives in specialization instead of the
-        # old constexpr_indices argument. Constexprs are not function operands,
-        # so they must not consume a use_sme bit position.
-        if spec[0] == "constexpr":
-            continue
 
-        # fp16/bf16 share the 16-bit SME layout+intrinsic (rowxfb16/colxfb16);
-        # fp32 uses rowxfb32/colxfb32 with a dedicated bitwidth-aware blocked
-        # encoding and read-back layout. int8 row uses native rowxfb8 plus an
-        # S2R offset correction (linear surrogate is not exact);
-        sme_dtypes = [torch.float16, torch.bfloat16, torch.float32, torch.int8]
-        if torch.is_tensor(arg) and arg.dtype in sme_dtypes and arg.dim() >= 2:
-            # Match the v3.2 bitmask frontend: size-1 dimensions should not
-            # hide the innermost logical 2D tile used for SME eligibility.
-            squeezed_arg = arg.squeeze()
-            if squeezed_arg.dim() >= 2:
-                dim_m = squeezed_arg.shape[-2]
-                dim_k = squeezed_arg.shape[-1]
-                sme_dim = 64 // arg.element_size()
-                is_row_major_sme = arg.is_contiguous() and dim_k % sme_dim == 0
-                is_col_major_sme = not arg.is_contiguous() and dim_m % sme_dim == 0
-                can_use_arg_sme = is_row_major_sme or is_col_major_sme
-                if can_use_arg_sme:
-                    can_use_sme |= 1 << index
-        index += 1
-    return can_use_sme
+def get_corex_sme(enable_sme=True):
+    """Whether SME may be considered at all for this launch.
+
+    Per-operand eligibility is decided by the compiler from the declared row
+    strides (``tt.corex_stride``), not here; this is only the global switch.
+    """
+    import torch
+    if not enable_sme:
+        return 0
+    if not (hasattr(torch, "corex") and torch.corex):
+        return 0
+    if get_disable_sme():
+        return 0
+    return 1
+
+
+class CallVisitor:
+    """
+    Frontend analysis over a kernel and the JITFunctions it transitively calls.
+
+    It computes three properties that drive the SME cache decisions in `run`:
+
+      * ``use_sme``: whether the kernel (or a callee) contains a ``dot``. Kept as
+        a simple ``'dot' in src`` substring test for backward compatibility.
+      * ``found_dot``: whether a real ``dot`` call exists (AST-level, including
+        transitively-called kernels).
+      * ``all_strided``: whether *every* ``load`` whose result flows into a
+        ``dot`` operand supplies an explicit ``stride=`` argument. When both
+        ``found_dot`` and ``all_strided`` hold, the SME stride is expressed
+        directly in the kernel source, so the compiled kernel does not need to
+        be specialized on (and keyed by) the runtime tensor strides; the caller
+        can enable SME unconditionally and skip the per-invocation corex stride
+        hashing.
+
+    The stride analysis is intentionally conservative: whenever a dot operand
+    cannot be proven to originate solely from strided loads, ``all_strided`` is
+    ``False`` so the caller falls back to the runtime-value-based path.
+    """
+
+    def __init__(self, globals, current_src, visited=None):
+        self.globals = globals
+        self.visited = visited if visited is not None else set()
+        self.use_sme = False
+        self._found_dot = False
+        self._all_strided = True
+        self._analyze(current_src)
+
+    @property
+    def found_dot(self):
+        # Whether a real ``dot`` call exists in the kernel (or a callee).
+        return self._found_dot
+
+    @property
+    def all_strided(self):
+        # Whether every load feeding a dot operand carries an explicit stride.
+        # Vacuously True when no dot is present.
+        return self._all_strided
+
+    @staticmethod
+    def _callee_name(call):
+        func = call.func
+        if isinstance(func, ast.Attribute):
+            return func.attr
+        if isinstance(func, ast.Name):
+            return func.id
+        return None
+
+    @staticmethod
+    def _load_has_stride(call):
+        for kw in call.keywords:
+            if kw.arg == "stride":
+                return not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+        # positional signature: load(pointer, mask, other, stride, ...)
+        if len(call.args) >= 4:
+            arg = call.args[3]
+            return not (isinstance(arg, ast.Constant) and arg.value is None)
+        return False
+
+    def _dot_operands(self, call):
+        operands = list(call.args[:2])
+        for kw in call.keywords:
+            if kw.arg in ("input", "other"):
+                operands.append(kw.value)
+        return operands
+
+    def _resolve(self, node, assigns, seen):
+        """
+        Return ``(found_load, all_strided)`` for the data flowing into ``node``.
+
+        ``found_load`` is True if at least one ``load`` feeds ``node``; when so,
+        ``all_strided`` tells whether every such load carries an explicit stride.
+        """
+        if isinstance(node, ast.Name):
+            if node.id in seen:
+                return False, True
+            values = assigns.get(node.id)
+            if not values:
+                # A kernel parameter or otherwise untracked value: no load here.
+                return False, True
+            seen = seen | {node.id}
+            found, strided = False, True
+            for value in values:
+                f, s = self._resolve(value, assigns, seen)
+                found = found or f
+                strided = strided and s
+            return found, strided
+        if isinstance(node, ast.Call) and self._callee_name(node) == "load":
+            return True, self._load_has_stride(node)
+        # Generic: combine over all child expressions (handles `.to(...)`,
+        # `tl.trans(...)`, arithmetic on pointers, subscripts, etc.).
+        found, strided = False, True
+        for child in ast.iter_child_nodes(node):
+            f, s = self._resolve(child, assigns, seen)
+            found = found or f
+            strided = strided and s
+        return found, strided
+
+    def _analyze(self, current_src):
+        # ``use_sme`` keeps its historical substring semantics.
+        self.use_sme = 'dot' in current_src
+        try:
+            tree = ast.parse(current_src)
+        except (SyntaxError, ValueError):
+            return
+        if not tree.body or not isinstance(tree.body[0], ast.FunctionDef):
+            return
+        fn = tree.body[0]
+
+        # name -> value expressions assigned to it anywhere in the body.
+        assigns = defaultdict(list)
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        assigns[tgt.id].append(node.value)
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                if isinstance(node.target, ast.Name) and node.value is not None:
+                    assigns[node.target.id].append(node.value)
+
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Call):
+                continue
+            if self._callee_name(node) == "dot":
+                self._found_dot = True
+                for operand in self._dot_operands(node):
+                    found_load, strided = self._resolve(operand, assigns, set())
+                    if not (found_load and strided):
+                        self._all_strided = False
+            elif isinstance(node.func, ast.Name):
+                # Recurse into transitively-called kernels so a dot (and its
+                # operand loads) defined in a helper is still accounted for.
+                val = self.globals.get(node.func.id, None)
+                if isinstance(val, JITFunction) and val not in self.visited:
+                    self.visited.add(val)
+                    sub = CallVisitor(val.__globals__, val.src, self.visited)
+                    self.use_sme = self.use_sme or sub.use_sme
+                    if sub.found_dot:
+                        self._found_dot = True
+                        self._all_strided = self._all_strided and sub.all_strided
 
 
 # -----------------------------------------------------------------------------
@@ -590,6 +719,27 @@ class JITCallable:
         """
         self.hash = None
         self._src = new_src
+        for prop in ("_call_visitor", "use_sme", "dot_found", "dot_all_strided"):
+            self.__dict__.pop(prop, None)
+
+    @cached_property
+    def _call_visitor(self):
+        return CallVisitor(self.__globals__, self.src)
+
+    @cached_property
+    def use_sme(self):
+        # True iff the kernel (or a transitive callee) mentions a dot at all.
+        return self._call_visitor.use_sme
+
+    @cached_property
+    def dot_found(self):
+        # True iff a real dot call exists in the kernel (or a transitive callee).
+        return self._call_visitor.found_dot
+
+    @cached_property
+    def dot_all_strided(self):
+        # True iff every load feeding a dot operand supplies an explicit stride.
+        return self._call_visitor.all_strided
 
     def _set_src(self):
         raise AttributeError("Cannot set attribute 'src' directly. "
@@ -609,7 +759,7 @@ class JitFunctionInfo:
     jit_function: JITFunction
 
 
-def compute_cache_key(kernel_key_cache, specialization, options):
+def compute_cache_key(kernel_key_cache, specialization, options, backend):
     key = (tuple(specialization), str(options))
     cache_key = kernel_key_cache.get(key, None)
     if cache_key is not None:
@@ -628,7 +778,8 @@ def compute_cache_key(kernel_key_cache, specialization, options):
             return obj.cache_key
         return obj
 
-    cache_key = str(replace_callables(specialization)) + str(options)
+    keyed = backend.cache_key_specialization(specialization)
+    cache_key = str(replace_callables(keyed)) + str(options)
     kernel_key_cache[key] = cache_key
     return cache_key
 
@@ -711,6 +862,11 @@ class JITFunction(JITCallable, KernelInterface[T]):
         from ..compiler import CompiledKernel, compile, ASTSource, make_backend
         target = driver.active.get_current_target()
         backend = make_backend(target)
+        # A kernel that spells the stride of every dot operand in its source
+        # already tells the compiler what it needs, so only the others have to
+        # pay for carrying the runtime strides into the specialization.
+        backend.corex_sme_specialize = bool(get_corex_sme(self.use_sme)) and \
+            self.dot_found and not self.dot_all_strided
         self.CompiledKernel = CompiledKernel
         self.compile = compile
         self.ASTSource = ASTSource
@@ -760,12 +916,17 @@ class JITFunction(JITCallable, KernelInterface[T]):
         # the type and the second parameter is the 'specialization' value.
         bound_args, specialization, options = binder(*args, **kwargs)
 
-        key = compute_cache_key(kernel_key_cache, specialization, options)
+        key = compute_cache_key(kernel_key_cache, specialization, options, backend)
         kernel = kernel_cache.get(key, None)
 
         # Kernel is not cached; we have to compile.
         if kernel is None:
-            kwargs["use_sme"] = get_corex_sme(bound_args.values(), specialization)
+            # A kernel that spells every dot-operand stride in its source does
+            # not depend on the runtime strides, so SME can be enabled for it
+            # even when the launch would not otherwise qualify.
+            enabled = get_corex_sme(self.use_sme)
+            found_dot = enabled and self.dot_found
+            kwargs["use_sme"] = 1 if (found_dot and self.dot_all_strided) else enabled
             options, signature, constexprs, attrs = self._pack_args(backend, kwargs, bound_args, specialization,
                                                                     options)
 
