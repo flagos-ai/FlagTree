@@ -16,6 +16,13 @@
 
 namespace mlir::triton::metax {
 
+inline bool isMixedFP8Dot(triton::DotOp dot) {
+  Type a = dot.getA().getType().getElementType();
+  Type b = dot.getB().getType().getElementType();
+  return a != b && isa<Float8E4M3FNType, Float8E5M2Type>(a) &&
+         isa<Float8E4M3FNType, Float8E5M2Type>(b);
+}
+
 struct DotLayoutPlan {
   Attribute mma;
   Attribute operandA;
@@ -35,8 +42,8 @@ struct DotLayoutDomain {
   SmallVector<DotLayoutPlan> plans;
 };
 
-// Skip dots with explicit dot-operand layouts on both A and B and an explicit
-// MMA layout on the accumulator or result.
+// Skip mixed FP8 dots and dots with explicit dot-operand layouts on both A
+// and B and an explicit MMA layout on the accumulator or result.
 FailureOr<SmallVector<DotLayoutDomain>>
 enumerateDotLayoutPlans(ModuleOp module, int computeCapability, int numWarps);
 

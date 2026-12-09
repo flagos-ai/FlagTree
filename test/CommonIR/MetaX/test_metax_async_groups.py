@@ -11,6 +11,12 @@ from triton._flagtree_backend import FLAGTREE_BACKEND
 pytestmark = pytest.mark.skipif(FLAGTREE_BACKEND != "metax", reason="requires MetaX")
 
 
+def _count_async_copy_requests(kernel):
+    count = len(re.findall(r"call .*@llvm\.mxc\.ldg\.predicator\.bsm", kernel.asm["llir"]))
+    assert count > 0, "No MetaX async-copy LDG calls found in LLVM IR. Check the copy lowering and the intrinsic pattern."
+    return count
+
+
 @triton.jit
 def _copy_groups(src, out, valid, BLOCK: tl.constexpr, MASKED: tl.constexpr, EMPTY: tl.constexpr,
                  PENDING: tl.constexpr):
@@ -46,12 +52,10 @@ def test_async_groups(block, warps, masked, empty, pending):
     def launch(masked, valid):
         return _copy_groups[(1, )](x, out, valid, block, masked, empty, pending, num_warps=warps)
 
-    def count_ldg(kernel):
-        return len(re.findall(r"call .*@llvm\.mxc\.ldg\.predicator\.bsm", kernel.asm["llir"]))
-
     # Both unmasked copies emit the same number of LDGs. Subtract the first
     # copy's count to measure the second in each specialization.
-    first_copy = count_ldg(launch(False, block)) // 2
+    first_copy = _count_async_copy_requests(launch(False, block)) // 2
+    assert first_copy > 0
     for valid in ([0, block // 2, block - 1, block] if masked else [block]):
         out.fill_(-1)
         kernel = launch(masked, valid)
@@ -61,8 +65,7 @@ def test_async_groups(block, warps, masked, empty, pending):
             reference[block + valid:] = 0
         torch.testing.assert_close(out, reference, rtol=0, atol=0)
         waits = [int(n) for n in re.findall(r"ttg.gvm_arrive \{num = (\d+)", kernel.asm["ttgir"])]
-        assert first_copy > 0
-        assert waits == [0 if empty and pending == 1 else min(63, count_ldg(kernel) - first_copy), 0]
+        assert waits == [0 if empty and pending == 1 else min(63, _count_async_copy_requests(kernel) - first_copy), 0]
     ttgir = kernel.asm["ttgir"]
     assert len(re.findall(r"ttg\.async_copy_global_to_local[^\n]*intrinsic = true", ttgir)) == 2
     assert ttgir.count("ttg.barrier_shared") == 2
@@ -101,8 +104,8 @@ def test_wait_at_loop_header(extra_at_entry):
     kernel = _loop_groups[(1, )](src, out, 3, extra_at_entry, block, num_warps=4)
     torch.testing.assert_close(out, src)
     # The entry and backedge groups contain one and two copies in either order.
-    ldg = len(re.findall(r"call .*@llvm\.mxc\.ldg\.predicator\.bsm", kernel.asm["llir"]))
-    assert ldg > 0 and ldg % 3 == 0
+    ldg = _count_async_copy_requests(kernel)
+    assert ldg % 3 == 0
     waits = [int(n) for n in re.findall(r"ttg.gvm_arrive \{num = (\d+)", kernel.asm["ttgir"])]
     assert waits == [ldg // 3, 0, 0]
     assert kernel.asm["ttgir"].count("ttg.barrier_shared") == 2

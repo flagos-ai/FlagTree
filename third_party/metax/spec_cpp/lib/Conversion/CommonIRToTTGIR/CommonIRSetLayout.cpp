@@ -3,6 +3,7 @@
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir-ext/Dialect/CommonIR/Transforms/LayoutHintPropagation.h"
 #include "triton/Analysis/Utility.h"
+#include "triton/Conversion/CommonIRToTTGIR/DotLayoutPlanner.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/STLExtras.h"
@@ -108,13 +109,36 @@ bool canPropagateTo(Value value, Attribute encoding) {
   auto type = cast<RankedTensorType>(value.getType());
   if (isa<triton::PointerType>(type.getElementType()))
     return false;
+  // A mixed FP8 dot uses the default lowering. Keep a neighboring dot's
+  // native operand layout at its set_layout boundary if they share A or B.
+  if (auto operand = dyn_cast<ttg::DotOperandEncodingAttr>(encoding);
+      operand && isa<ttg::MACAMmaEncodingAttr>(operand.getParent()) &&
+      !isa_and_nonnull<tile::SetLayoutOp>(producer)) {
+    for (OpOperand &use : value.getUses())
+      if (auto dot = dyn_cast<triton::DotOp>(use.getOwner());
+          dot && use.getOperandNumber() < 2 && isMixedFP8Dot(dot))
+        return false;
+  }
   if (!producer)
     return true;
   // Keep specialized dot layouts at the conversion after a global load.
   if (isa<triton::LoadOp>(producer))
     return false;
-  if (isa<triton::DotOp>(producer))
-    return isa<ttg::MACAMmaEncodingAttr>(encoding);
+  if (auto dot = dyn_cast<triton::DotOp>(producer)) {
+    if (!isa<ttg::MACAMmaEncodingAttr>(encoding))
+      return false;
+    // A neighboring dot's accumulator layout must not bypass FP8 promotion.
+    if (isMixedFP8Dot(dot)) {
+      auto requestsMma = [&](tile::SetLayoutOp hint) {
+        return hint && hint.getLayout() == encoding;
+      };
+      return requestsMma(dot.getC().getDefiningOp<tile::SetLayoutOp>()) ||
+             llvm::any_of(value.getUsers(), [&](Operation *user) {
+               return requestsMma(dyn_cast<tile::SetLayoutOp>(user));
+             });
+    }
+    return true;
+  }
   return true;
 }
 
@@ -133,6 +157,8 @@ WalkResult validateHintedMmaDot(triton::DotOp dot) {
       capability / 10 != 8 || capability % 10 != minor)
     return dot.emitOpError(
         "MMA versionMinor must match the target compute capability");
+  if (isMixedFP8Dot(dot))
+    return dot.emitOpError("native FP8 MACA MMA requires matching FP8 formats");
   if (!supportMMA(dot, 2, minor))
     return dot.emitOpError(
         "operand type or precision is unsupported by the target MMA");
@@ -143,6 +169,9 @@ WalkResult validateHintedMmaDot(triton::DotOp dot) {
     return dot.emitOpError("column-major MACA MMA requires FP16/BF16 operands");
   if (a.getRank() != 2)
     return dot.emitOpError("MACA MMA requires a rank-2 dot");
+  if (dot.getType().getElementType().isF64() &&
+      mma.getElementsMNK() != ArrayRef<unsigned>({1, 1, 1}))
+    return dot.emitOpError("FP64 MACA MMA requires elementsMNK = [1, 1, 1]");
   unsigned group = mma.getElementsMNK()[2];
   if (group < getMinMmaElementsPerK(dot, minor) ||
       a.getShape()[1] % (int64_t(group) * ttg::getMmaThreadShape()[2]) != 0)

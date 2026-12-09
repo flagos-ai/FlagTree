@@ -119,6 +119,9 @@ void appendPlansForWarpGrid(tt::DotOp dot,
       unsigned elementsN = colMajor ? outer : inner;
       for (unsigned elementsK = constraints.minElementsK;
            elementsK <= constraints.maxElementsK; elementsK <<= 1) {
+        if (dot.getType().getElementType().isF64() &&
+            (elementsM != 1 || elementsN != 1 || elementsK != 1))
+          continue;
         auto mma = ttg::MACAMmaEncodingAttr::get(
             dot.getContext(), 2, constraints.versionMinor, warps,
             {elementsM, elementsN, elementsK}, colMajor, /*isATrans=*/false,
@@ -176,7 +179,8 @@ FailureOr<SmallVector<DotLayoutDomain>> collectTunableDots(ModuleOp module) {
       return WalkResult::interrupt();
     }
     unsigned index = nextIndex[function.getOperation()]++;
-    if (!hasExplicitMmaLayout(dot))
+    // Leave mixed FP8 unhinted so matmul acceleration can promote it to FP16.
+    if (!isMixedFP8Dot(dot) && !hasExplicitMmaLayout(dot))
       domains.push_back(
           {dot,
            function.getSymName().str() + "/dot/" + std::to_string(index),

@@ -157,6 +157,14 @@ jobs:
             -k "not test_local_pointer_tiled_matmul_matches_torch and \
                 not test_local_pointer_full_view_dot_avoids_pointer_convert_layout"
 
+      - name: Test MetaX CommonIR
+        if: steps.check_backend.outputs.should_skip != 'true'
+        shell: bash
+        run: |
+          source ~/env.sh
+          LIT_FILTER='CommonIR/MetaX/' make test-lit PYTHON=python3
+          python3 -m pytest -q test/CommonIR/MetaX/
+
       - name: Build MetaX precision plugin from source
         if: steps.check_backend.outputs.should_skip != 'true'
         shell: bash

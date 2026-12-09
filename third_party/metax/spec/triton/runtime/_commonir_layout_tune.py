@@ -9,6 +9,7 @@ import statistics
 import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 from triton.runtime.cache import get_cache_manager
@@ -41,6 +42,7 @@ def _specialization_key(bundle):
 def _scratch_arguments(args):
     """Copy complete storages so strides, offsets and aliases survive replay."""
     import torch
+    from triton.tools.tensor_descriptor import TensorDescriptor
 
     storages = {}
 
@@ -58,6 +60,8 @@ def _scratch_arguments(args):
             _, scratch = storages[identity]
             result = torch.empty(0, dtype=value.dtype, device=value.device)
             return result.set_(scratch.untyped_storage(), value.storage_offset(), value.shape, value.stride())
+        if isinstance(value, TensorDescriptor):
+            return replace(value, base=copy(value.base))
         if isinstance(value, tuple):
             return tuple(copy(item) for item in value)
         if isinstance(value, list):
