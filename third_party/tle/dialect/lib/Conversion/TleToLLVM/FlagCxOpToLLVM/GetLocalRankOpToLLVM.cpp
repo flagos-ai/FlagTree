@@ -63,9 +63,8 @@ struct GetNumPesOpConversion : public ConvertOpToLLVMPattern<tle::GetNumPesOp> {
     };
     auto loc = op.getLoc();
     auto srcElems = unpackLLElements(loc, adaptor.getSrc(), rewriter);
-    auto getLocalPeCall = tle::getNumPesFunCall(loc, rewriter, srcElems[0],
-                                                ptrAddressSpace,
-                                                srcPtrAddressSpace);
+    auto getLocalPeCall = tle::getNumPesFunCall(
+        loc, rewriter, srcElems[0], ptrAddressSpace, srcPtrAddressSpace);
 
     Value nPes = getLocalPeCall.getResult();
     if (!nPes.getType().isInteger(32))

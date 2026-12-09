@@ -50,9 +50,8 @@ struct GetWorldRankOpConversion
                   ConversionPatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
     auto srcElems = unpackLLElements(loc, adaptor.getInput(), rewriter);
-    auto worldRank = tle::getWorldRankFuncCall(loc, rewriter, srcElems[0],
-                                               ptrAddressSpace,
-                                               srcPtrAddressSpace);
+    auto worldRank = tle::getWorldRankFuncCall(
+        loc, rewriter, srcElems[0], ptrAddressSpace, srcPtrAddressSpace);
     rewriter.replaceOp(op, worldRank.getResult());
     return success();
   }
@@ -66,6 +65,5 @@ void tle::populateGetWorldRankOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                                unsigned ptrAddressSpace,
                                                unsigned srcPtrAddressSpace) {
   patterns.add<GetWorldRankOpConversion>(typeConverter, benefit,
-                                         ptrAddressSpace,
-                                         srcPtrAddressSpace);
+                                         ptrAddressSpace, srcPtrAddressSpace);
 }

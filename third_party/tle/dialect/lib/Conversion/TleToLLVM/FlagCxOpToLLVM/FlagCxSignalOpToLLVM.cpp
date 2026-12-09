@@ -94,10 +94,10 @@ struct FlagCxSignalWaitOpConversion
     auto target = adaptor.getTarget();
     auto contextId = adaptor.getContextId();
 
-    tle::getDevNetWaitFuncCallByKind(
-        loc, rewriter, comm, slot_id, wait_kind, target, coop_kind, contextId,
-        adaptor.getOrder(), ptrAddressSpace, collectiveFence,
-        srcPtrAddressSpace);
+    tle::getDevNetWaitFuncCallByKind(loc, rewriter, comm, slot_id, wait_kind,
+                                     target, coop_kind, contextId,
+                                     adaptor.getOrder(), ptrAddressSpace,
+                                     collectiveFence, srcPtrAddressSpace);
 
     rewriter.eraseOp(op);
     return success();

@@ -41,8 +41,7 @@ LLVM::CallOp getLocalPeFuncCall(mlir::Location loc,
 
 LLVM::CallOp getWorldRankFuncCall(mlir::Location loc,
                                   ConversionPatternRewriter &rewriter,
-                                  Value memPtrInt,
-                                  unsigned ptrAddressSpace = 1,
+                                  Value memPtrInt, unsigned ptrAddressSpace = 1,
                                   unsigned srcPtrAddressSpace = 1);
 
 LLVM::CallOp getNumPesFunCall(mlir::Location loc,

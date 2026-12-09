@@ -95,8 +95,8 @@ LLVM::CallOp getNumPesFunCall(mlir::Location loc,
   auto func = createFuncInstance(
       runtimeNames.lookup("getNumPesFunction").data(), module, {PtrTy}, i32Ty);
 
-  auto comm_dev_ptr = getFlagcxMemOrCommPtr(loc, rewriter, memPtrInt,
-                                            ptrAddressSpace, srcPtrAddressSpace);
+  auto comm_dev_ptr = getFlagcxMemOrCommPtr(
+      loc, rewriter, memPtrInt, ptrAddressSpace, srcPtrAddressSpace);
   return rewriter.create<LLVM::CallOp>(
       loc, TypeRange{func.getFunctionType().getReturnType()},
       FlatSymbolRefAttr::get(func), ValueRange{comm_dev_ptr});
@@ -198,8 +198,8 @@ LLVM::CallOp getLocalPeFuncCall(mlir::Location loc,
   auto func = createFuncInstance(
       runtimeNames.lookup("getLocalPeFunction").data(), module, {PtrTy}, i32Ty);
 
-  auto comm_dev_ptr = getFlagcxMemOrCommPtr(loc, rewriter, memPtrInt,
-                                            ptrAddressSpace, srcPtrAddressSpace);
+  auto comm_dev_ptr = getFlagcxMemOrCommPtr(
+      loc, rewriter, memPtrInt, ptrAddressSpace, srcPtrAddressSpace);
   return rewriter.create<LLVM::CallOp>(
       loc, TypeRange{func.getFunctionType().getReturnType()},
       FlatSymbolRefAttr::get(func), ValueRange{comm_dev_ptr});

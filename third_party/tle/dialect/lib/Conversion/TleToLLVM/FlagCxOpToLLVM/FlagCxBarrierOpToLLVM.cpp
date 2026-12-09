@@ -37,8 +37,7 @@ struct FlagCxBarrierOpConversion
     : public ConvertOpToLLVMPattern<tle::FlagCxBarrierOp> {
   FlagCxBarrierOpConversion(LLVMTypeConverter &typeConverter,
                             PatternBenefit benefit, unsigned ptrAddressSpace,
-                            bool collectiveFence,
-                            unsigned srcPtrAddressSpace)
+                            bool collectiveFence, unsigned srcPtrAddressSpace)
       : ConvertOpToLLVMPattern(typeConverter, benefit),
         ptrAddressSpace(ptrAddressSpace), collectiveFence(collectiveFence),
         srcPtrAddressSpace(srcPtrAddressSpace) {}
