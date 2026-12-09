@@ -565,10 +565,20 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
               op.getLoc(), valueType,
               cast<TypedAttr>(builder.getZeroAttr(valueType)));
         }
+#ifdef __FLAGTREE_NATIVE_CACHE_POLICY__
+        auto cacheAttr = op->getAttrOfType<triton::CacheModifierAttr>("cache");
+        auto cache =
+            cacheAttr ? cacheAttr.getValue() : triton::CacheModifier::NONE;
+        auto evictAttr = op->getAttrOfType<triton::EvictionPolicyAttr>("evict");
+        auto evict =
+            evictAttr ? evictAttr.getValue() : triton::EvictionPolicy::NORMAL;
+#else
+        auto cache = triton::CacheModifier::NONE;
+        auto evict = triton::EvictionPolicy::NORMAL;
+#endif
         if (useAsync) {
           auto copy = builder.create<ttg::AsyncCopyGlobalToLocalOp>(
-              op.getLoc(), src, dst, mask, other, triton::CacheModifier::NONE,
-              triton::EvictionPolicy::NORMAL, false);
+              op.getLoc(), src, dst, mask, other, cache, evict, false);
           auto commit = builder.create<ttg::AsyncCommitGroupOp>(
               op.getLoc(), ValueRange{copy.getToken()});
           copies.push_back(copy);
@@ -577,8 +587,7 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
           builder.create<ttg::AsyncWaitOp>(op.getLoc(), commit.getResult(), 0);
         } else {
           Value value = builder.create<triton::LoadOp>(
-              op.getLoc(), src, mask, other, triton::CacheModifier::NONE,
-              triton::EvictionPolicy::NORMAL, false);
+              op.getLoc(), src, mask, other, cache, evict, false);
           builder.create<ttg::LocalStoreOp>(op.getLoc(), value, dst);
         }
       } else if (isa<ttg::MemDescType>(src.getType()) &&
@@ -593,11 +602,21 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
           failedConversion = true;
           return;
         }
+#ifdef __FLAGTREE_NATIVE_CACHE_POLICY__
+        auto cacheAttr = op->getAttrOfType<triton::CacheModifierAttr>("cache");
+        auto cache =
+            cacheAttr ? cacheAttr.getValue() : triton::CacheModifier::NONE;
+        auto evictAttr = op->getAttrOfType<triton::EvictionPolicyAttr>("evict");
+        auto evict =
+            evictAttr ? evictAttr.getValue() : triton::EvictionPolicy::NORMAL;
+#else
+        auto cache = triton::CacheModifier::NONE;
+        auto evict = triton::EvictionPolicy::NORMAL;
+#endif
         Value value =
             builder.create<ttg::LocalLoadOp>(op.getLoc(), valueType, src);
         builder.create<triton::StoreOp>(op.getLoc(), dst, value, op.getMask(),
-                                        triton::CacheModifier::NONE,
-                                        triton::EvictionPolicy::NORMAL);
+                                        cache, evict);
       } else {
         op.emitError("unsupported operands for GPU tile.copy conversion");
         failedConversion = true;

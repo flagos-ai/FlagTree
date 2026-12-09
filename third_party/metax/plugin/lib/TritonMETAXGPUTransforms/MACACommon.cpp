@@ -2234,7 +2234,11 @@ int getMmaInstNum(Type type) {
              isa<Float8E4M3FNType, Float8E5M2Type>(type)) {
     return 2;
   } else {
+#ifdef __FLAGTREE_NATIVE_CACHE_POLICY__
+    llvm::report_fatal_error("invalid dtype for mma");
+#else
     assert(false && "invalid dtype for mma");
+#endif
   }
 }
 
