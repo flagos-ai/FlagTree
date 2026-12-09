@@ -708,7 +708,11 @@ bool isChainDotTail(tt::DotOpInterface dotOp) {
 }
 
 SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
-                                    bool toFp16, Value packedVec) {
+                                    bool toFp16, Value packedVec,
+                                    mlir::triton::HCU::ISAFamily isaFamily,
+                                    Value scale) {
+  (void)isaFamily;
+  assert(!scale && "HCU software FP4 upcast applies E8M0 scales separately");
   assert((isa<triton::hcugpu::UpcastMXFPOp, triton::gpu::Fp4ToFpOp>(op)) &&
          "Expected UpcastMXFPOp or Fp4ToFpOp");
   Location loc = op->getLoc();

@@ -121,7 +121,9 @@ bool isChainDotTail(mlir::triton::DotOpInterface dotOp);
 
 // Decode eight E2M1 values using integer operations, without FP8 instructions.
 SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
-                                    bool toFp16, Value packedVec);
+                                    bool toFp16, Value packedVec,
+                                    mlir::triton::HCU::ISAFamily isaFamily,
+                                    Value scale = nullptr);
 
 template <typename ConvertOp>
 SmallVector<Value, 4>

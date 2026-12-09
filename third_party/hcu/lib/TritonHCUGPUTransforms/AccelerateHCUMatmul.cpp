@@ -337,9 +337,15 @@ getCompatibleDotOpEncoding(int opIdx, ttg::DotOperandEncodingAttr dotAEncoding,
 
 FailureOr<MfmaIntrinsic>
 chooseMfmaInstructionWithMLS(tt::DotOp dot, int mfmaVersion,
+                             int enforcedNonKDim,
                              std::optional<MatrixLoadInfo> &aMatInfo,
                              std::optional<MatrixLoadInfo> &bMatInfo,
                              HCUISAFeature features = HCUISAFeature::NONE) {
+  if (enforcedNonKDim != 0 && enforcedNonKDim != 16) {
+    mlir::emitRemark(dot.getLoc())
+        << "HCU matrix loads require a 16x16 MMAC instruction";
+    return failure();
+  }
   RankedTensorType aType = dot.getA().getType();
   RankedTensorType bType = dot.getB().getType();
   RankedTensorType cType = dot.getC().getType();
@@ -876,14 +882,11 @@ public:
     auto aMatInfo = getDotOperandMatrixLoadInfo(dotOp, 0);
     auto bMatInfo = getDotOperandMatrixLoadInfo(dotOp, 1);
     bool useMatrixLoad = aMatInfo.has_value() || bMatInfo.has_value();
-    if (useMatrixLoad && nonKDim != 0 && nonKDim != 16)
-      return rewriter.notifyMatchFailure(
-          dotOp, "HCU matrix loads require a 16x16 MMAC instruction");
 
     FailureOr<MfmaIntrinsic> mfmaInstr;
     if (useMatrixLoad) {
-      mfmaInstr = chooseMfmaInstructionWithMLS(dotOp, mfmaVersion, aMatInfo,
-                                               bMatInfo, features);
+      mfmaInstr = chooseMfmaInstructionWithMLS(dotOp, mfmaVersion, nonKDim,
+                                               aMatInfo, bMatInfo, features);
       if (failed(mfmaInstr))
         return failure();
     } else {

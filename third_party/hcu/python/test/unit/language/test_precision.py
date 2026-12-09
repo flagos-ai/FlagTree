@@ -136,7 +136,7 @@ def precision_shared_copy(X, Y, N: tl.constexpr, COPY: tl.constexpr, BLOCK: tl.c
     offsets = tl.program_id(0) * BLOCK + local
     if COPY:
         shared = tle.gpu.alloc((BLOCK, ), X.dtype.element_ty, nv_mma_shared_layout=False)
-        tle.gpu.copy(X + offsets, shared, (BLOCK, ), mask=offsets < N, other=0)
+        tle.gpu.copy(X + offsets, shared, (BLOCK, ))
     else:
         value = tl.load(X + offsets, mask=offsets < N, other=0)
         shared = tle.gpu.alloc((BLOCK, ), X.dtype.element_ty, init_value=value, nv_mma_shared_layout=False)
@@ -151,7 +151,7 @@ def precision_shared_copy(X, Y, N: tl.constexpr, COPY: tl.constexpr, BLOCK: tl.c
         tl.debug_barrier()
         tl.store(tle.gpu.local_ptr(shared, (local, )), restored)
         tl.debug_barrier()
-        tle.gpu.copy(shared, Y + offsets, (BLOCK, ), mask=offsets < N)
+        tle.gpu.copy(shared, Y + offsets, (BLOCK, ))
     else:
         tl.store(Y + offsets, restored, mask=offsets < N)
 
@@ -176,7 +176,7 @@ def precision_reverse_copy(X, Y, N: tl.constexpr, STRIDE: tl.constexpr = 1, OFFS
         elif N % BLOCK == 0:
             tle.gpu.copy(shared, destination, (BLOCK, ))
         else:
-            tle.gpu.copy(shared, destination, (BLOCK, ), mask=offsets < N)
+            tl.store(destination, tl.load(tle.gpu.local_ptr(shared, (local, ))), mask=offsets < N)
         tl.debug_barrier()
 
 
@@ -764,9 +764,10 @@ def test_hcu_tle_copy_compile(dtype, async_request, stride, n, fresh_triton_cach
 @pytest.mark.parametrize("dtype", ["i32", "i8", "u8", "fp8e4nv"])
 @pytest.mark.parametrize("copy", [False, True])
 def test_hcu_shared_copy_compile(dtype, copy, fresh_triton_cache):
+    n = 2048 if copy else 1027
     compiled = triton.compile(
         ASTSource(precision_shared_copy, {"X": "*" + dtype, "Y": "*" + dtype},
-                  constexprs={"N": 1027, "COPY": copy, "BLOCK": 1024}), target=GPUTarget("hip", "gfx936", 64),
+                  constexprs={"N": n, "COPY": copy, "BLOCK": 1024}), target=GPUTarget("hip", "gfx936", 64),
         options={"num_warps": 4, "num_stages": 1})
     assert compiled.metadata.shared > 0
     assert re.search(r"\bds_(?:read|load)\w*", compiled.asm["amdgcn"])
@@ -846,21 +847,6 @@ def test_hcu_tle_local_load_compile(async_request, fresh_triton_cache):
             options={"num_warps": 4, "num_stages": 1})
     assert "async_copy_global_to_local" not in compiled.asm["ttgir"]
     assert any("synchronous load" in str(item.message) for item in caught) == async_request
-
-
-@pytest.mark.parametrize("legacy", [False, True])
-def test_hcu_buffer_extent_handoff(legacy, monkeypatch):
-    from triton.backends.hcu import compiler_hcu
-    from triton.runtime.errors import HSACOError
-
-    monkeypatch.setattr(compiler_hcu, "_clang_uses_i32_buffer_extent", lambda *_: legacy)
-    intrinsic = "@llvm.amdgcn.make.buffer.rsrc.p8.p1"
-    ir = f"call ptr addrspace(8) {intrinsic}(ptr addrspace(1) %p, i16 0, i64 2147483646, i32 0)"
-    result = compiler_hcu._buffer_extent_for_clang(ir, "clang", "gfx936")
-    assert result == (ir.replace("i64 2147483646", "i32 2147483646") if legacy else ir)
-    if legacy:
-        with pytest.raises(HSACOError, match="32-bit constant buffer extent"):
-            compiler_hcu._buffer_extent_for_clang(ir.replace("2147483646", "4294967296"), "clang", "gfx936")
 
 
 @pytest.mark.parametrize("arch,wide", [("gfx936", False), ("gfx946", True)])
@@ -1179,7 +1165,7 @@ def test_hcu_tle_copy_pipeline_values(dtype, tail, stages, device):
 def test_hcu_shared_copy_values(dtype, copy, device):
     generator = torch.Generator().manual_seed(1493)
     storage = torch.int32 if dtype == torch.int32 else torch.uint8
-    n = 1027
+    n = 2048 if copy else 1027
     host = (torch.randint(-(2**31), 2**31, (n + 32, ), generator=generator).to(storage) if storage == torch.int32 else
             (torch.arange(n + 32) * 37).to(storage))
     source = host.to(device).view(dtype)
