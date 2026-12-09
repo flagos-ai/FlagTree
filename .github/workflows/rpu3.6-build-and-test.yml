@@ -183,8 +183,6 @@ jobs:
             # RPU benchmarking is unsupported; run only the device-independent tests.
             _FLAGTREE_TEST_DEVICE_AUTOTUNE=0 pytest -s python/test/unit/test_function_autotune.py
             pytest -q third_party/rpu/python/test/unit
-            pytest -q python/test/tle/unit/test_custom_types.py
-            python3 python/tutorials/tle/11-struct-types.py
             # The legacy smoke takes these locks here; the profile tests below
             # take the same locks in their launch helper.
             sudo -n mkdir -p /run/lock/rpu
@@ -206,7 +204,10 @@ jobs:
                 python3 third_party/rpu/python/test/board/lk_board_smoke.py --require-board --cores 1 2 4 8 -v
               " bash "$HXCC_DIR"
             python3 third_party/rpu/python/test/board/test_rpu_flashattention.py --require-board --output build/board-tests/fa
-            python3 third_party/rpu/python/test/board/test_rpu_parallel_linear.py --require-board --output build/board-tests/pl' || rc=$?
+            python3 third_party/rpu/python/test/board/test_rpu_parallel_linear.py --require-board --output build/board-tests/pl
+            # Report the hardware results before running the generic TLE checks.
+            pytest -q python/test/tle/unit/test_custom_types.py
+            python3 python/tutorials/tle/11-struct-types.py' || rc=$?
             if [ "$rc" -ne 255 ]; then exit "$rc"; fi
             n=$((n+1))
             if [ "$n" -ge 6 ]; then echo "::error::ssh to board failed (connection) after $n attempts"; exit 255; fi
