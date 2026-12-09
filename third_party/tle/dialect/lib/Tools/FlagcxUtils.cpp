@@ -64,20 +64,28 @@ static inline LLVM::LLVMFuncOp createFuncInstance(const char *funcName,
 }
 
 // The frontend passes the FlagCX global memory/communication pointer as an
-// integer. Convert it back to an LLVM pointer in global address space (AS1)
-// before passing it to device/runtime functions.
+// integer. Materialize it in the source address space (AS1 for Triton global
+// pointers) and cast to the FlagCX ABI address space at the call boundary when
+// the two differ. MUSA keeps the historical AS1->AS0 addrspacecast; PPU's
+// Device IR exports generic AS0 pointers and asks for AS0 directly.
 static inline Value getFlagcxMemOrCommPtr(mlir::Location loc,
                                           ConversionPatternRewriter &rewriter,
                                           Value memPtrInt,
-                                          unsigned ptrAddressSpace) {
+                                          unsigned ptrAddressSpace,
+                                          unsigned srcPtrAddressSpace) {
   auto ctx = rewriter.getContext();
-  auto ptrTy = LLVM::LLVMPointerType::get(ctx, ptrAddressSpace);
-  return rewriter.create<LLVM::IntToPtrOp>(loc, ptrTy, memPtrInt);
+  Value ptr = rewriter.create<LLVM::IntToPtrOp>(
+      loc, LLVM::LLVMPointerType::get(ctx, srcPtrAddressSpace), memPtrInt);
+  if (srcPtrAddressSpace != ptrAddressSpace)
+    ptr = rewriter.create<LLVM::AddrSpaceCastOp>(
+        loc, LLVM::LLVMPointerType::get(ctx, ptrAddressSpace), ptr);
+  return ptr;
 }
 
 LLVM::CallOp getNumPesFunCall(mlir::Location loc,
                               ConversionPatternRewriter &rewriter,
-                              Value memPtrInt, unsigned ptrAddressSpace) {
+                              Value memPtrInt, unsigned ptrAddressSpace,
+                              unsigned srcPtrAddressSpace) {
   auto ctx = rewriter.getContext();
   ModuleOp module =
       rewriter.getInsertionPoint()->getParentOp()->getParentOfType<ModuleOp>();
@@ -87,8 +95,8 @@ LLVM::CallOp getNumPesFunCall(mlir::Location loc,
   auto func = createFuncInstance(
       runtimeNames.lookup("getNumPesFunction").data(), module, {PtrTy}, i32Ty);
 
-  auto comm_dev_ptr =
-      getFlagcxMemOrCommPtr(loc, rewriter, memPtrInt, ptrAddressSpace);
+  auto comm_dev_ptr = getFlagcxMemOrCommPtr(loc, rewriter, memPtrInt,
+                                            ptrAddressSpace, srcPtrAddressSpace);
   return rewriter.create<LLVM::CallOp>(
       loc, TypeRange{func.getFunctionType().getReturnType()},
       FlatSymbolRefAttr::get(func), ValueRange{comm_dev_ptr});
@@ -96,7 +104,8 @@ LLVM::CallOp getNumPesFunCall(mlir::Location loc,
 
 LLVM::CallOp getWorldRankFuncCall(mlir::Location loc,
                                   ConversionPatternRewriter &rewriter,
-                                  Value memPtrInt, unsigned ptrAddressSpace) {
+                                  Value memPtrInt, unsigned ptrAddressSpace,
+                                  unsigned srcPtrAddressSpace) {
   auto ctx = rewriter.getContext();
   ModuleOp module =
       rewriter.getInsertionPoint()->getParentOp()->getParentOfType<ModuleOp>();
@@ -107,8 +116,8 @@ LLVM::CallOp getWorldRankFuncCall(mlir::Location loc,
       createFuncInstance(runtimeNames.lookup("getWorldRankFunction").data(),
                          module, {ptrTy}, i32Ty);
 
-  auto commDevPtr =
-      getFlagcxMemOrCommPtr(loc, rewriter, memPtrInt, ptrAddressSpace);
+  auto commDevPtr = getFlagcxMemOrCommPtr(loc, rewriter, memPtrInt,
+                                          ptrAddressSpace, srcPtrAddressSpace);
   return rewriter.create<LLVM::CallOp>(
       loc, TypeRange{func.getFunctionType().getReturnType()},
       FlatSymbolRefAttr::get(func), ValueRange{commDevPtr});
@@ -121,7 +130,8 @@ LLVM::CallOp getUnifiedBarrierFuncCall(
     mlir::Location loc, ConversionPatternRewriter &rewriter, Value comm,
     int32_t teamKind, int32_t barrierIndex, int32_t contextId, int32_t coopKind,
     int32_t order, int32_t scope, llvm::StringRef barrierType,
-    unsigned ptrAddressSpace, bool collectiveFence) {
+    unsigned ptrAddressSpace, bool collectiveFence,
+    unsigned srcPtrAddressSpace) {
   auto ctx = rewriter.getContext();
   ModuleOp module =
       rewriter.getInsertionPoint()->getParentOp()->getParentOfType<ModuleOp>();
@@ -144,7 +154,8 @@ LLVM::CallOp getUnifiedBarrierFuncCall(
       runtimeNames.lookup(funcName).data(), module,
       {ptrTy, i32Ty, i32Ty, i32Ty, i32Ty, i32Ty, i32Ty}, voidTy);
 
-  auto commDevPtr = getFlagcxMemOrCommPtr(loc, rewriter, comm, ptrAddressSpace);
+  auto commDevPtr = getFlagcxMemOrCommPtr(loc, rewriter, comm, ptrAddressSpace,
+                                          srcPtrAddressSpace);
   auto teamKindVal = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, teamKind);
   auto barrierIndexVal =
       rewriter.create<LLVM::ConstantOp>(loc, i32Ty, barrierIndex);
@@ -176,7 +187,8 @@ LLVM::CallOp getUnifiedBarrierFuncCall(
 
 LLVM::CallOp getLocalPeFuncCall(mlir::Location loc,
                                 ConversionPatternRewriter &rewriter,
-                                Value memPtrInt, unsigned ptrAddressSpace) {
+                                Value memPtrInt, unsigned ptrAddressSpace,
+                                unsigned srcPtrAddressSpace) {
   auto ctx = rewriter.getContext();
   ModuleOp module =
       rewriter.getInsertionPoint()->getParentOp()->getParentOfType<ModuleOp>();
@@ -186,8 +198,8 @@ LLVM::CallOp getLocalPeFuncCall(mlir::Location loc,
   auto func = createFuncInstance(
       runtimeNames.lookup("getLocalPeFunction").data(), module, {PtrTy}, i32Ty);
 
-  auto comm_dev_ptr =
-      getFlagcxMemOrCommPtr(loc, rewriter, memPtrInt, ptrAddressSpace);
+  auto comm_dev_ptr = getFlagcxMemOrCommPtr(loc, rewriter, memPtrInt,
+                                            ptrAddressSpace, srcPtrAddressSpace);
   return rewriter.create<LLVM::CallOp>(
       loc, TypeRange{func.getFunctionType().getReturnType()},
       FlatSymbolRefAttr::get(func), ValueRange{comm_dev_ptr});
@@ -214,7 +226,8 @@ LLVM::CallOp getSignalFuncCall(mlir::Location loc,
                                uint32_t contextId, FlagCXTeamKind teamKind,
                                FlagCXCoopKind coopKind, SignalOpKind signalOp,
                                SyncScope scope, unsigned ptrAddressSpace,
-                               bool collectiveFence) {
+                               bool collectiveFence,
+                               unsigned srcPtrAddressSpace) {
   auto ctx = rewriter.getContext();
   ModuleOp module =
       rewriter.getInsertionPoint()->getParentOp()->getParentOfType<ModuleOp>();
@@ -223,7 +236,8 @@ LLVM::CallOp getSignalFuncCall(mlir::Location loc,
   auto i32Ty = IntegerType::get(ctx, 32);
   auto i64Ty = IntegerType::get(ctx, 64);
   auto voidTy = LLVM::LLVMVoidType::get(ctx);
-  auto commPtr = getFlagcxMemOrCommPtr(loc, rewriter, comm, ptrAddressSpace);
+  auto commPtr = getFlagcxMemOrCommPtr(loc, rewriter, comm, ptrAddressSpace,
+                                       srcPtrAddressSpace);
 
   auto teamKindValue = rewriter.create<LLVM::ConstantOp>(
       loc, i32Ty, rewriter.getI32IntegerAttr(static_cast<int32_t>(teamKind)));
@@ -271,7 +285,8 @@ LLVM::CallOp getDevNetWaitFuncCallByKind(
     mlir::Location loc, ConversionPatternRewriter &rewriter, Value comm,
     Value slot_id, SignalWaitKind wait_kind, std::optional<Value> target,
     FlagCXCoopKind coop_kind, uint32_t contextId, MemoryOrder order,
-    unsigned ptrAddressSpace, bool collectiveFence) {
+    unsigned ptrAddressSpace, bool collectiveFence,
+    unsigned srcPtrAddressSpace) {
   auto ctx = rewriter.getContext();
   ModuleOp module =
       rewriter.getInsertionPoint()->getParentOp()->getParentOfType<ModuleOp>();
@@ -281,7 +296,8 @@ LLVM::CallOp getDevNetWaitFuncCallByKind(
   auto I64Ty = IntegerType::get(ctx, 64);
   auto VoidTy = LLVM::LLVMVoidType::get(ctx);
 
-  auto commPtr = getFlagcxMemOrCommPtr(loc, rewriter, comm, ptrAddressSpace);
+  auto commPtr = getFlagcxMemOrCommPtr(loc, rewriter, comm, ptrAddressSpace,
+                                       srcPtrAddressSpace);
   auto coop_kind_val = rewriter.create<LLVM::ConstantOp>(
       loc, I32Ty, rewriter.getI32IntegerAttr(static_cast<int32_t>(coop_kind)));
   auto contextIdValue = rewriter.create<LLVM::ConstantOp>(

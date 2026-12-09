@@ -326,10 +326,11 @@ struct ConvertTritonGPUToLLVMPPU
       mlir::triton::tle::populateSignalOpToLLVMPatterns(typeConverter,
                                                         tlePatterns, benefit);
       // PPU's FlagCX Device IR exports generic (AS0) pointers; the shared
-      // lowering defaults to NVIDIA's AS1.
+      // lowering defaults to NVIDIA's AS1.  Materialize the context pointer
+      // directly in AS0 so the LLIR has no addrspacecast on this path.
       mlir::triton::tle::populateFlagCxOpToLLVMPatterns(
           typeConverter, tlePatterns, benefit, /*ptrAddressSpace=*/0,
-          /*collectiveFence=*/true);
+          /*collectiveFence=*/true, /*srcPtrAddressSpace=*/0);
 #endif
       if (failed(
               applyPartialConversion(mod, tleTarget, std::move(tlePatterns)))) {

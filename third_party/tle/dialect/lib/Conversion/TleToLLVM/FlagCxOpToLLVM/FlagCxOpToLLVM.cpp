@@ -32,20 +32,23 @@ void populateFlagCxOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                     RewritePatternSet &patterns,
                                     PatternBenefit benefit,
                                     unsigned ptrAddressSpace,
-                                    bool collectiveFence) {
+                                    bool collectiveFence,
+                                    unsigned srcPtrAddressSpace) {
 #ifdef FLAGCX_ENABLED
   mlir::triton::tle::populateGetDeviceIdOpToFlagCxPatterns(typeConverter,
                                                            patterns, benefit);
   mlir::triton::tle::populateGetLocalRankOpToLLVMPatterns(
-      typeConverter, patterns, benefit, ptrAddressSpace);
+      typeConverter, patterns, benefit, ptrAddressSpace, srcPtrAddressSpace);
   mlir::triton::tle::populateGetNumPesOpToLLVMPatterns(
-      typeConverter, patterns, benefit, ptrAddressSpace);
+      typeConverter, patterns, benefit, ptrAddressSpace, srcPtrAddressSpace);
   mlir::triton::tle::populateGetWorldRankOpToLLVMPatterns(
-      typeConverter, patterns, benefit, ptrAddressSpace);
+      typeConverter, patterns, benefit, ptrAddressSpace, srcPtrAddressSpace);
   mlir::triton::tle::populateFlagCxBarrierOpToLLVMPatterns(
-      typeConverter, patterns, benefit, ptrAddressSpace, collectiveFence);
+      typeConverter, patterns, benefit, ptrAddressSpace, collectiveFence,
+      srcPtrAddressSpace);
   mlir::triton::tle::populateFlagCxSignalOpToLLVMPatterns(
-      typeConverter, patterns, benefit, ptrAddressSpace, collectiveFence);
+      typeConverter, patterns, benefit, ptrAddressSpace, collectiveFence,
+      srcPtrAddressSpace);
 #endif
 }
 

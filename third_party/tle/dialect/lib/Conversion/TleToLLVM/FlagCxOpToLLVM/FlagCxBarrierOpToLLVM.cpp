@@ -37,12 +37,15 @@ struct FlagCxBarrierOpConversion
     : public ConvertOpToLLVMPattern<tle::FlagCxBarrierOp> {
   FlagCxBarrierOpConversion(LLVMTypeConverter &typeConverter,
                             PatternBenefit benefit, unsigned ptrAddressSpace,
-                            bool collectiveFence)
+                            bool collectiveFence,
+                            unsigned srcPtrAddressSpace)
       : ConvertOpToLLVMPattern(typeConverter, benefit),
-        ptrAddressSpace(ptrAddressSpace), collectiveFence(collectiveFence) {}
+        ptrAddressSpace(ptrAddressSpace), collectiveFence(collectiveFence),
+        srcPtrAddressSpace(srcPtrAddressSpace) {}
 
   unsigned ptrAddressSpace;
   bool collectiveFence;
+  unsigned srcPtrAddressSpace;
 
   LogicalResult
   matchAndRewrite(tle::FlagCxBarrierOp op, OpAdaptor adaptor,
@@ -55,7 +58,7 @@ struct FlagCxBarrierOpConversion
         static_cast<int32_t>(op.getCoopKind()),
         static_cast<int32_t>(op.getOrder()),
         static_cast<int32_t>(op.getScope()), op.getBarrierTypeAttr().getValue(),
-        ptrAddressSpace, collectiveFence);
+        ptrAddressSpace, collectiveFence, srcPtrAddressSpace);
     rewriter.eraseOp(op);
     return success();
   }
@@ -65,7 +68,9 @@ struct FlagCxBarrierOpConversion
 
 void mlir::triton::tle::populateFlagCxBarrierOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
-    PatternBenefit benefit, unsigned ptrAddressSpace, bool collectiveFence) {
+    PatternBenefit benefit, unsigned ptrAddressSpace, bool collectiveFence,
+    unsigned srcPtrAddressSpace) {
   patterns.add<FlagCxBarrierOpConversion>(typeConverter, benefit,
-                                          ptrAddressSpace, collectiveFence);
+                                          ptrAddressSpace, collectiveFence,
+                                          srcPtrAddressSpace);
 }

@@ -45,11 +45,14 @@ using namespace mlir::triton;
 
 struct GetNumPesOpConversion : public ConvertOpToLLVMPattern<tle::GetNumPesOp> {
   GetNumPesOpConversion(LLVMTypeConverter &typeConverter,
-                        PatternBenefit benefit, unsigned ptrAddressSpace)
+                        PatternBenefit benefit, unsigned ptrAddressSpace,
+                        unsigned srcPtrAddressSpace)
       : ConvertOpToLLVMPattern(typeConverter, benefit),
-        ptrAddressSpace(ptrAddressSpace) {}
+        ptrAddressSpace(ptrAddressSpace),
+        srcPtrAddressSpace(srcPtrAddressSpace) {}
 
   unsigned ptrAddressSpace;
+  unsigned srcPtrAddressSpace;
 
   LogicalResult
   matchAndRewrite(tle::GetNumPesOp op, OpAdaptor adaptor,
@@ -60,8 +63,9 @@ struct GetNumPesOpConversion : public ConvertOpToLLVMPattern<tle::GetNumPesOp> {
     };
     auto loc = op.getLoc();
     auto srcElems = unpackLLElements(loc, adaptor.getSrc(), rewriter);
-    auto getLocalPeCall =
-        tle::getNumPesFunCall(loc, rewriter, srcElems[0], ptrAddressSpace);
+    auto getLocalPeCall = tle::getNumPesFunCall(loc, rewriter, srcElems[0],
+                                                ptrAddressSpace,
+                                                srcPtrAddressSpace);
 
     Value nPes = getLocalPeCall.getResult();
     if (!nPes.getType().isInteger(32))
@@ -74,11 +78,14 @@ struct GetNumPesOpConversion : public ConvertOpToLLVMPattern<tle::GetNumPesOp> {
 struct GetLocalRankOpConversion
     : public ConvertOpToLLVMPattern<tle::GetLocalRankOp> {
   GetLocalRankOpConversion(LLVMTypeConverter &typeConverter,
-                           PatternBenefit benefit, unsigned ptrAddressSpace)
+                           PatternBenefit benefit, unsigned ptrAddressSpace,
+                           unsigned srcPtrAddressSpace)
       : ConvertOpToLLVMPattern(typeConverter, benefit),
-        ptrAddressSpace(ptrAddressSpace) {}
+        ptrAddressSpace(ptrAddressSpace),
+        srcPtrAddressSpace(srcPtrAddressSpace) {}
 
   unsigned ptrAddressSpace;
+  unsigned srcPtrAddressSpace;
 
   LogicalResult
   matchAndRewrite(tle::GetLocalRankOp op, OpAdaptor adaptor,
@@ -89,8 +96,8 @@ struct GetLocalRankOpConversion
     };
     auto loc = op.getLoc();
     auto comm = op.getSrc();
-    auto getLocalPeCall =
-        tle::getLocalPeFuncCall(loc, rewriter, comm, ptrAddressSpace);
+    auto getLocalPeCall = tle::getLocalPeFuncCall(
+        loc, rewriter, comm, ptrAddressSpace, srcPtrAddressSpace);
 
     Value localPe = getLocalPeCall.getResult();
     if (!localPe.getType().isInteger(32))
@@ -104,14 +111,17 @@ struct GetLocalRankOpConversion
 void tle::populateGetLocalRankOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                                RewritePatternSet &patterns,
                                                PatternBenefit benefit,
-                                               unsigned ptrAddressSpace) {
+                                               unsigned ptrAddressSpace,
+                                               unsigned srcPtrAddressSpace) {
   patterns.add<GetLocalRankOpConversion>(typeConverter, benefit,
-                                         ptrAddressSpace);
+                                         ptrAddressSpace, srcPtrAddressSpace);
 }
 
 void tle::populateGetNumPesOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                             RewritePatternSet &patterns,
                                             PatternBenefit benefit,
-                                            unsigned ptrAddressSpace) {
-  patterns.add<GetNumPesOpConversion>(typeConverter, benefit, ptrAddressSpace);
+                                            unsigned ptrAddressSpace,
+                                            unsigned srcPtrAddressSpace) {
+  patterns.add<GetNumPesOpConversion>(typeConverter, benefit, ptrAddressSpace,
+                                      srcPtrAddressSpace);
 }

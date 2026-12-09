@@ -31,7 +31,8 @@ namespace mlir::triton::tle {
 void populateGetWorldRankOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                           RewritePatternSet &patterns,
                                           PatternBenefit benefit,
-                                          unsigned ptrAddressSpace = 1);
+                                          unsigned ptrAddressSpace = 1,
+                                          unsigned srcPtrAddressSpace = 1);
 
 } // namespace mlir::triton::tle
 

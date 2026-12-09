@@ -38,12 +38,14 @@ struct FlagCxSignalOpConversion
     : public ConvertOpToLLVMPattern<tle::FlagCxSignalOp> {
   FlagCxSignalOpConversion(LLVMTypeConverter &typeConverter,
                            PatternBenefit benefit, unsigned ptrAddressSpace,
-                           bool collectiveFence)
+                           bool collectiveFence, unsigned srcPtrAddressSpace)
       : ConvertOpToLLVMPattern(typeConverter, benefit),
-        ptrAddressSpace(ptrAddressSpace), collectiveFence(collectiveFence) {}
+        ptrAddressSpace(ptrAddressSpace), collectiveFence(collectiveFence),
+        srcPtrAddressSpace(srcPtrAddressSpace) {}
 
   unsigned ptrAddressSpace;
   bool collectiveFence;
+  unsigned srcPtrAddressSpace;
 
   LogicalResult
   matchAndRewrite(tle::FlagCxSignalOp op, OpAdaptor adaptor,
@@ -59,7 +61,8 @@ struct FlagCxSignalOpConversion
                            adaptor.getSlotId(), adaptor.getValue(), contextId,
                            adaptor.getTeamKind(), adaptor.getCoopKind(),
                            adaptor.getSignalOp(), adaptor.getScope(),
-                           ptrAddressSpace, collectiveFence);
+                           ptrAddressSpace, collectiveFence,
+                           srcPtrAddressSpace);
     rewriter.eraseOp(op);
     return success();
   }
@@ -69,12 +72,15 @@ struct FlagCxSignalWaitOpConversion
     : public ConvertOpToLLVMPattern<tle::FlagCxSignalWaitOp> {
   FlagCxSignalWaitOpConversion(LLVMTypeConverter &typeConverter,
                                PatternBenefit benefit, unsigned ptrAddressSpace,
-                               bool collectiveFence)
+                               bool collectiveFence,
+                               unsigned srcPtrAddressSpace)
       : ConvertOpToLLVMPattern(typeConverter, benefit),
-        ptrAddressSpace(ptrAddressSpace), collectiveFence(collectiveFence) {}
+        ptrAddressSpace(ptrAddressSpace), collectiveFence(collectiveFence),
+        srcPtrAddressSpace(srcPtrAddressSpace) {}
 
   unsigned ptrAddressSpace;
   bool collectiveFence;
+  unsigned srcPtrAddressSpace;
 
   LogicalResult
   matchAndRewrite(tle::FlagCxSignalWaitOp op, OpAdaptor adaptor,
@@ -90,7 +96,8 @@ struct FlagCxSignalWaitOpConversion
 
     tle::getDevNetWaitFuncCallByKind(
         loc, rewriter, comm, slot_id, wait_kind, target, coop_kind, contextId,
-        adaptor.getOrder(), ptrAddressSpace, collectiveFence);
+        adaptor.getOrder(), ptrAddressSpace, collectiveFence,
+        srcPtrAddressSpace);
 
     rewriter.eraseOp(op);
     return success();
@@ -101,9 +108,12 @@ struct FlagCxSignalWaitOpConversion
 
 void mlir::triton::tle::populateFlagCxSignalOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
-    PatternBenefit benefit, unsigned ptrAddressSpace, bool collectiveFence) {
+    PatternBenefit benefit, unsigned ptrAddressSpace, bool collectiveFence,
+    unsigned srcPtrAddressSpace) {
   patterns.add<FlagCxSignalOpConversion>(typeConverter, benefit,
-                                         ptrAddressSpace, collectiveFence);
+                                         ptrAddressSpace, collectiveFence,
+                                         srcPtrAddressSpace);
   patterns.add<FlagCxSignalWaitOpConversion>(typeConverter, benefit,
-                                             ptrAddressSpace, collectiveFence);
+                                             ptrAddressSpace, collectiveFence,
+                                             srcPtrAddressSpace);
 }

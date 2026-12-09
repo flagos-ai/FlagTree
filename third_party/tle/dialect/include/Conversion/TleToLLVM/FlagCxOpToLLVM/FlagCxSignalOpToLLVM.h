@@ -33,7 +33,8 @@ void populateFlagCxSignalOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                           RewritePatternSet &patterns,
                                           PatternBenefit benefit,
                                           unsigned ptrAddressSpace = 1,
-                                          bool collectiveFence = false);
+                                          bool collectiveFence = false,
+                                          unsigned srcPtrAddressSpace = 1);
 
 } // namespace mlir::triton::tle
 
