@@ -91,12 +91,14 @@ TritonGPUConversionTarget::TritonGPUConversionTarget(
                scf::ReduceReturnOp>();
 
 #if defined(__MCTLE__) || defined(__FLAGTREE_COMMON_IR__)
-  addDynamicallyLegalOp<triton::gpu::LocalAllocOp, triton::gpu::LocalStoreOp>(
+  addDynamicallyLegalOp<triton::gpu::LocalAllocOp, triton::gpu::LocalStoreOp,
+                        triton::gpu::LocalLoadOp>(
       [&](Operation *op) { return isDynamicallyLegal(op, typeConverter); });
 #endif
-  addDynamicallyLegalOp<triton::gpu::LocalLoadOp,
-                        triton::gpu::AsyncCopyGlobalToLocalOp>(
+#ifdef __FLAGTREE_COMMON_IR__
+  addDynamicallyLegalOp<triton::gpu::AsyncCopyGlobalToLocalOp>(
       [&](Operation *op) { return isDynamicallyLegal(op, typeConverter); });
+#endif
   addDynamicallyLegalDialect<arith::ArithDialect, math::MathDialect,
                              triton::TritonDialect, cf::ControlFlowDialect,
                              scf::SCFDialect, ub::UBDialect

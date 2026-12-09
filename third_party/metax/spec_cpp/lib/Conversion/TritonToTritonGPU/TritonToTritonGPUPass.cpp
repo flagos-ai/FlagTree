@@ -652,12 +652,11 @@ void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
       // clang-format on
       >(typeConverter, context);
 #ifdef __FLAGTREE_COMMON_IR__
-  patterns.add<GenericOpPattern<LocalAllocOp>, GenericOpPattern<LocalStoreOp>>(
-      typeConverter, context);
-#endif
-  patterns.add<GenericOpPattern<LocalLoadOp>,
+  patterns.add<GenericOpPattern<LocalAllocOp>, GenericOpPattern<LocalStoreOp>,
+               GenericOpPattern<LocalLoadOp>,
                GenericOpPattern<AsyncCopyGlobalToLocalOp>>(typeConverter,
                                                            context);
+#endif
 }
 //
 // SCF patterns

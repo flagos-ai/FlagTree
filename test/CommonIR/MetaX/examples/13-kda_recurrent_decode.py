@@ -170,36 +170,36 @@ def fused_recurrent_gated_delta_rule_fwd(
     """Decode one token, update the state in place and return (out, initial_state)."""
     assert ENABLED, "Requires a MetaX FLAGTREE_COMMON_IR build"
     if mixed_qkv.dim() != 2 or mixed_qkv.stride(-1) != 1:
-        raise ValueError("mixed_qkv 必须是 [B, 2*H*K + HV*V] 且最后一维连续")
+        raise ValueError("mixed_qkv must have shape [B, 2*H*K + HV*V] and unit stride in the last dimension")
     if a.dim() != 2 or b.dim() != 2:
-        raise ValueError("a/b 必须是 2D")
+        raise ValueError("a and b must both be 2D")
     if a.stride(-1) != 1 or b.stride(-1) != 1:
-        raise ValueError("a/b 最后一维必须连续")
+        raise ValueError("a and b must have unit stride in the last dimension")
     if initial_state.dim() != 4:
-        raise ValueError("initial_state 必须是 4D")
+        raise ValueError("initial_state must be 4D")
     if initial_state.stride(-1) != 1:
-        raise ValueError("initial_state 最后一维必须连续")
+        raise ValueError("initial_state must have unit stride in the last dimension")
     if ssm_state_indices.dim() != 1:
-        raise ValueError("ssm_state_indices 必须是 1D")
+        raise ValueError("ssm_state_indices must be 1D")
 
     B = mixed_qkv.shape[0]
     HV, V, K = initial_state.shape[-3:]
     if out.shape != (B, 1, HV, V):
-        raise ValueError(f"out 期望 {(B, 1, HV, V)}，got {tuple(out.shape)}")
+        raise ValueError(f"Expected out of shape {(B, 1, HV, V)}, got {tuple(out.shape)}")
     qkv_dim = mixed_qkv.shape[1]
     q_dim = (qkv_dim - HV * V) // 2
     if q_dim <= 0 or q_dim % K != 0:
-        raise ValueError(f"mixed_qkv 宽度 {qkv_dim} 与 HV={HV}/V={V}/K={K} 不匹配")
+        raise ValueError(f"mixed_qkv width {qkv_dim} is incompatible with HV={HV}, V={V}, K={K}")
     H = q_dim // K
     if H <= 0 or HV % H != 0:
-        raise ValueError(f"推不出合法 head 配置：H={H}, HV={HV}")
+        raise ValueError(f"Invalid head counts (H={H}, HV={HV})")
 
     BK = triton.next_power_of_2(K)
     if use_qk_l2norm_in_kernel:
         # Normalize Q/K across a full MACA warp, padding short rows with zeros.
         BK = max(BK, 64)
     if triton.cdiv(K, BK) != 1:
-        raise ValueError(f"仅支持 NK=1（K={K}, BK={BK}）")
+        raise ValueError(f"Only NK=1 is supported (K={K}, BK={BK})")
     # BV follows the warp count: each warp handles 16 rows (1 warp->16, 2->32,
     # 4->64). An explicit num_warps derives BV from it; otherwise bv is used (default
     # 16, which must pair with 1 warp -- a mismatch is an order of magnitude slower).
@@ -373,7 +373,7 @@ VARIANTS = [
 
 
 def run_accuracy():
-    print("### packed decode（每个形状 × 3 条 TLE 路径）")
+    print("### Packed decode (three TLE variants per shape)")
     print("| case | max_abs | ok |")
     print("| --- | --- | --- |")
     total = 0
@@ -388,7 +388,7 @@ def run_accuracy():
                 traceback.print_exc()
                 print(f"| {name} | ERR | False |")
                 print(f"| {name} | state | - | False |")
-    print(f"\n结果：{ok}/{total} 行通过")
+    print(f"\n{ok}/{total} cases passed")
 
 
 # Benchmark baseline adapted from the packed decode kernels in
@@ -694,7 +694,7 @@ def _bench_packed(B, H, HV, K, V, bv=16, warps=None):
 
 
 def run_benchmark():
-    print("### packed decode benchmark（us，spd = mcoplib/ours，>1 我方快）")
+    print("### Packed decode benchmark (us, spd = mcoplib/TLE, values above 1 favor TLE)")
     print("| case | ours_us | mc_us | spd(mc) |")
     print("| --- | --- | --- | --- |")
     for B in (1, 8, 32, 128):
@@ -711,7 +711,7 @@ def run_benchmark():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--benchmark", action="store_true", help="只跑延迟对比，不做精度自测")
+    parser.add_argument("--benchmark", action="store_true", help="Compare latency and skip accuracy checks")
     args = parser.parse_args()
     if args.benchmark:
         run_benchmark()

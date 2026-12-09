@@ -444,9 +444,9 @@ def sigmoid_gating_delta_rule_pc(A_log, a, dt_bias, softplus_beta, softplus_thre
     beta_pre = torch.empty(B * T * HV, device=q.device, dtype=torch.float32)
     if is_kda:
         if a.dim() != 4 or a.shape[-1] != K:
-            raise ValueError(f"KDA 模式 a 期望 [B, T, HV, K={K}]，got {tuple(a.shape)}")
+            raise ValueError(f"KDA expects a with shape [B, T, HV, K={K}], got {tuple(a.shape)}")
         if dt_bias.dim() != 2 or tuple(dt_bias.shape) != (HV, K):
-            raise ValueError(f"KDA 模式 dt_bias 期望 [HV={HV}, K={K}]，got {tuple(dt_bias.shape)}")
+            raise ValueError(f"KDA expects dt_bias with shape [{HV}, {K}], got {tuple(dt_bias.shape)}")
         g_pre = torch.empty(B * T * HV * K, device=q.device, dtype=torch.float32)
         _beta_precompute_kernel[(triton.cdiv(total, BS), )](b, beta_pre, total, HV=HV, BS=BS, num_warps=2)
         _kda_gate_precompute_kernel[(total, )](
@@ -504,7 +504,8 @@ def sigmoid_gating_delta_rule_pc(A_log, a, dt_bias, softplus_beta, softplus_thre
     use_pool = initial_state_source is not None and initial_state_indices is not None
     if use_pool:
         if initial_state_source.dim() != 4 or initial_state_source.shape[1:] != (HV, K, V):
-            raise ValueError(f"initial_state_source 期望 [num_slots, HV, K, V]，got {tuple(initial_state_source.shape)}")
+            raise ValueError(f"Expected initial_state_source of shape [num_slots, HV, K, V], "
+                             f"got {tuple(initial_state_source.shape)}")
         h0_source = initial_state_source
         h0_indices = initial_state_indices
         if initial_state_indices.dtype != torch.int32:

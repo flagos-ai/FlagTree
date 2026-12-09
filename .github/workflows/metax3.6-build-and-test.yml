@@ -162,7 +162,7 @@ jobs:
         shell: bash
         run: |
           source ~/env.sh
-          LIT_FILTER='CommonIR/MetaX/' make test-lit PYTHON=python3
+          LIT_USE_INTERNAL_SHELL=1 LIT_FILTER='CommonIR/MetaX/' make test-lit PYTHON=python3
           # Mixed FP8 execution uses the FP16 lowering in the source-built plugin below.
           python3 -m pytest -q test/CommonIR/MetaX/ -k 'not test_mixed_fp8_matmul_on_device'
 

@@ -422,9 +422,9 @@ def chunk_kda_prefill_tle(
     HV = v.shape[2]
     V = v.shape[-1]
     BT = chunk_size
-    assert K == V and K in (64, 128), "需要 K=V=64 或 K=V=128"
-    assert q.dtype in (torch.bfloat16, torch.float16), "需要 bf16 或 fp16 输入"
-    assert H > 0 and HV > 0 and HV % H == 0, "HV 必须是 H 的正整数倍"
+    assert K == V and K in (64, 128), "K and V must both be 64 or both be 128"
+    assert q.dtype in (torch.bfloat16, torch.float16), "Expected bf16 or fp16 input"
+    assert H > 0 and HV > 0 and HV % H == 0, "H must be positive and HV must be a positive multiple of H"
     assert A_log is not None and dt_bias is not None
     assert beta.ndim == 3 and beta.shape == (B, T_orig, HV)
 
@@ -607,7 +607,7 @@ def reference_chunk_kda_fast(x, scale, BT=16, clamp=None):
     A_log, dt_bias = x["A_log"], x["dt_bias"]
     B, T, H, K = q.shape
     V = v.shape[-1]
-    assert T % BT == 0, f"参考实现要求 T%{BT}==0，当前 T={T}"
+    assert T % BT == 0, f"The reference requires T to be divisible by {BT}, got T={T}"
 
     qf = F.normalize(q.float(), dim=-1).permute(0, 2, 1, 3)  # [B,H,T,K]
     kf = F.normalize(k.float(), dim=-1).permute(0, 2, 1, 3)
@@ -722,27 +722,27 @@ def _load_fg_full():
     """
     os.environ.setdefault("FLAGGEMS_CHUNK_KDA_BACKEND", "triton")
     if not os.path.isdir(FG_VLLM_SRC):
-        print(f"[load] fg-full : 缺少 FlagGems-vllm 源码树 {FG_VLLM_SRC} -> 该列 n/a")
+        print(f"[load] fg-full : FlagGems-vllm source tree missing at {FG_VLLM_SRC} -> column n/a")
         return None
     if FG_VLLM_SRC not in sys.path:
         sys.path.insert(0, FG_VLLM_SRC)
 
     path = os.path.join(FG_VLLM_SRC, FG_KDA_REL)
     if not os.path.isfile(path):
-        print(f"[load] fg-full : 缺少 {path} -> 该列 n/a")
+        print(f"[load] fg-full : missing {path} -> column n/a")
         return None
     try:
         with open(path, "r", encoding="utf-8") as fh:
             src = fh.read()
         patched, n_sites = _patch_fg_source(src)
         if n_sites == 0:
-            print(f"[load] fg-full : 上游 {FG_KDA_REL} 未找到 fp16-accum patch 点"
-                  "（上游可能已改），拒绝在未 patch 状态下编译 -> 该列 n/a")
+            print(f"[load] fg-full : no FP16 accumulation pattern found in {FG_KDA_REL}. "
+                  "The upstream source may have changed. Skipping compilation -> column n/a")
             return None
         residual = len(re.findall(r"out_dtype=tl\.float16", patched))
         if residual:
-            print(f"[load] fg-full : patch 后仍残留 {residual} 处 out_dtype=tl.float16"
-                  "（上游改动超出预期），未 patch 的 kernel 会编译失败 -> 该列 n/a")
+            print(f"[load] fg-full : {residual} occurrences of out_dtype=tl.float16 remain after patching. "
+                  "The kernel cannot compile with FP16 accumulation -> column n/a")
             return None
 
         spec = importlib.util.spec_from_loader("_fg_chunk_kda_patched", loader=None)
@@ -753,7 +753,7 @@ def _load_fg_full():
         linecache.cache[path] = (len(patched), None, patched_lines, path)
         with contextlib.redirect_stdout(io.StringIO()):
             exec(compile(patched, path, "exec"), mod.__dict__)
-        print(f"[load] fg-full : patch {n_sites} 处 fp16-accum -> fp32-accum")
+        print(f"[load] fg-full : changed {n_sites} FP16 accumulation sites to FP32")
         return mod.chunk_kda
     except Exception:
         traceback.print_exc()
@@ -785,7 +785,7 @@ def mcoplib_pipeline(mc, fg_o, x, scale):
     B, T, H, K = q.shape
     V = v.shape[-1]
     BT, BC = 64, 16
-    assert T % BT == 0, f"mcoplib 路径要求 T%{BT}==0，当前 T={T}"
+    assert T % BT == 0, f"The mcoplib path requires T to be divisible by {BT}, got T={T}"
 
     # Preserve the historical baseline's gate clipping.
     qn = F.normalize(q.float(), dim=-1).to(q.dtype).contiguous()
@@ -908,7 +908,7 @@ def _clone_inputs(x):
 
 def test_reference_equivalence():
     """Cross-check the vectorized FP32 reference against the scalar token recurrence."""
-    print("== 两个 fp32 参考互锁（fast vs token-loop oracle）==")
+    print("== Cross-checking FP32 references (vectorized vs. token loop) ==")
     ok = True
     for (B, T, H) in [(1, 16, 2), (1, 48, 2), (2, 64, 2)]:
         q, k, v, g, beta, A_log, dt_bias = _make_inputs(B, T, H, 128, 128, seed=11)
@@ -1013,7 +1013,7 @@ def test_correctness():
 def test_ab_accuracy(mc, fg_o, fg_full):
     """Check each pipeline against FP32 with its own chunk size and clipping mode."""
     print()
-    print("== 三方精度（各自 vs 同 chunk / 同 clamp 的 fp32 参考）==")
+    print("== Accuracy against FP32 references with matching chunk sizes and clipping ==")
     print("| shape | ref_max(BT16) | tle_abs | ref_max(BT64) | mc_abs "
           "| ref_max(no-clamp) | fg_abs |")
     print("| --- | --- | --- | --- | --- | --- | --- |")
@@ -1030,8 +1030,8 @@ def test_ab_accuracy(mc, fg_o, fg_full):
             nf = int(o.isnan().sum())
             bi = tuple(torch.nonzero(o.isnan())[0].tolist())
             am = o.float().abs().nan_to_num(0.0).max().item()
-            print(f"  [tle-nan] B{B}T{T}H{H}: o 含 {nf} 个 nan，"
-                  f"首位置(b,t,h,v)={bi}，非nan abs_max={am}")
+            print(f"  [tle-nan] B{B}T{T}H{H}: output contains {nf} NaNs, "
+                  f"first at (b,t,h,v)={bi}, max absolute value excluding NaNs={am}")
         d_tle = (o.float() - o_ref).abs().max().item()
 
         d_mc = float("nan")
@@ -1046,13 +1046,13 @@ def test_ab_accuracy(mc, fg_o, fg_full):
                 d_fg = (o.float() - o_ref_nc).abs().max().item()
             except Exception:
                 traceback.print_exc()
-                print(f"  [fg-fail] B{B}T{T}H{H}: 该行 fg 列记为 n/a")
+                print(f"  [fg-fail] B{B}T{T}H{H}: fg unavailable for this shape")
 
         print(f"| B{B}T{T}H{H} | {o_ref.abs().max().item():.3g} "
               f"| {d_tle:.3g} "
               f"| {o_ref64.abs().max().item():.3g} | {d_mc:.3g} "
               f"| {o_ref_nc.abs().max().item():.3g} | {d_fg:.3g} |")
-    print("  注：TLE/FlagGems 对无截断参考；历史 mcoplib 基线对带截断参考。")
+    print("  TLE and FlagGems use an unclipped reference. The historical mcoplib baseline uses a clipped reference.")
 
 
 BENCH_SHAPES = [(1, 512, 16), (1, 2048, 16), (4, 2048, 16), (1, 8192, 16)]
@@ -1065,7 +1065,7 @@ def _pick_shapes(only_t):
     picked = [s for s in BENCH_SHAPES if s[1] in only_t]
     if not picked:
         avail = sorted({s[1] for s in BENCH_SHAPES})
-        print(f"\n--shapes {','.join(map(str, only_t))} 没有匹配：可用 T 值 {avail}")
+        print(f"\nNo shapes match --shapes {','.join(map(str, only_t))}. Available T values: {avail}")
     return picked
 
 
@@ -1131,7 +1131,7 @@ def bench_ab(mc, fg_o, fg_full, only_t=None, rounds=3):
             times = _bench_interleaved(fns, rounds=rounds)
         except Exception:
             traceback.print_exc()
-            print(f"  [bench-fail] B{B}T{T}H{H}: 跳过该行")
+            print(f"  [bench-fail] B{B}T{T}H{H}: skipping this shape")
             continue
         ms = dict(zip(labels, times))
 
@@ -1145,9 +1145,10 @@ def bench_ab(mc, fg_o, fg_full, only_t=None, rounds=3):
         print(f"{f'B{B}T{T}H{H}':>12} {t_tle:9.4f} "
               f"{ms.get('fg', float('nan')):12.4f} {fmt(s_g):>9} "
               f"{ms.get('mc', float('nan')):9.4f} {fmt(s_m):>8}  {tag or '-'}")
-    print(f"\n交替测量 {rounds} 轮取中位数；mcoplib 保留历史截断语义，加速比记为 n/a。")
-    print("mcoplib 列补了 torch 前处理 + flaggems o kernel，fg 列打了 fp32-accum "
-          "patch —— 两处都只会让基线更慢。")
+    print(f"\nTimes are medians over {rounds} interleaved rounds. "
+          "The historical mcoplib baseline clips gate sums, so its speedup is n/a.")
+    print("Extra PyTorch preprocessing and the FlagGems output kernel add to the mcoplib time. "
+          "The FP32 accumulation patch can also slow the FlagGems baseline.")
 
 
 # =============================================================================
@@ -1155,13 +1156,13 @@ def bench_ab(mc, fg_o, fg_full, only_t=None, rounds=3):
 # =============================================================================
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="chunk_kda_prefill: 精度 + TLE 延迟 + 三方 A/B")
-    parser.add_argument("--accuracy", action="store_true", help="只跑精度（参考互锁 + 形状扫描）")
-    parser.add_argument("--perf", action="store_true", help="只跑 TLE 延迟")
-    parser.add_argument("--ab", action="store_true", help="只跑三方 speedup（flaggems、mcoplib vs TLE）")
-    parser.add_argument("--shapes", default=None, help="逗号分隔的 T 值，用于 --perf / --ab"
-                        "（可选 512,2048,8192）")
-    parser.add_argument("--rounds", type=int, default=3, help="--ab 交替测量轮数（默认 3）")
+    parser = argparse.ArgumentParser(description="Check chunk_kda_prefill accuracy and compare three implementations")
+    parser.add_argument("--accuracy", action="store_true", help="Compare references and check accuracy across shapes")
+    parser.add_argument("--perf", action="store_true", help="Measure TLE latency")
+    parser.add_argument("--ab", action="store_true", help="Compare TLE latency with FlagGems and mcoplib")
+    parser.add_argument("--shapes", default=None, help="Comma-separated T values for --perf and --ab "
+                        "(choices: 512,2048,8192)")
+    parser.add_argument("--rounds", type=int, default=3, help="Interleaved benchmark rounds for --ab (default: 3)")
     args = parser.parse_args()
     only_t = [int(s) for s in args.shapes.split(",")] if args.shapes else None
 
@@ -1175,14 +1176,14 @@ if __name__ == "__main__":
         print()
         print("[load] mcoplib ...")
         mc = _load_mcoplib()
-        print(f"[load] mcoplib : {'ok' if mc else 'FAILED -> 该列 n/a'}")
+        print(f"[load] mcoplib : {'ok' if mc else 'FAILED -> column n/a'}")
         print("[load] fg-o ...")
         fg_o = _load_fg_o()
-        print(f"[load] fg-o    : {'ok' if fg_o else 'FAILED -> mcoplib 列 n/a'}")
+        print(f"[load] fg-o    : {'ok' if fg_o else 'FAILED -> mcoplib column n/a'}")
         print("[load] fg-full ...")
         fg_full = _load_fg_full()
         print(f"[load] fg-full : "
-              f"{'ok (MACA-patched fp32-accum)' if fg_full else 'FAILED -> 该列 n/a'}")
+              f"{'ok (MACA-patched fp32-accum)' if fg_full else 'FAILED -> column n/a'}")
         bench_ab(mc, fg_o, fg_full, only_t, rounds=args.rounds)
         test_ab_accuracy(mc, fg_o, fg_full)
 

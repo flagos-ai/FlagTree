@@ -179,7 +179,7 @@ def _act_swish(activation):
         return False
     if a in ("swish", "silu"):
         return True
-    raise ValueError(f"activation 仅支持 'sigmoid'/'swish'/'silu'，got {activation!r}")
+    raise ValueError(f"Expected activation 'sigmoid', 'swish', or 'silu', got {activation!r}")
 
 
 def fused_rmsnorm_gated(x, gate, weight=None, eps=1e-6, activation="sigmoid", bm=None, num_warps=None):
@@ -190,20 +190,20 @@ def fused_rmsnorm_gated(x, gate, weight=None, eps=1e-6, activation="sigmoid", bm
     """
     assert ENABLED, "Requires a MetaX FLAGTREE_COMMON_IR build"
     M, D = x.shape
-    assert gate.shape == x.shape, "gate 形状必须与 x 一致"
+    assert gate.shape == x.shape, "gate and x must have the same shape"
     if x.dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError(f"仅支持 fp16/bf16，got {x.dtype}")
+        raise ValueError(f"Expected fp16 or bf16 input, got {x.dtype}")
 
     o = torch.empty_like(x)
     has_w = weight is not None  # Judge before the placeholder, which is never None.
     if has_w and weight.numel() != D:  # v1 skipped this and multiplied the output memory as weight.
-        raise ValueError(f"weight 期望 [{D}]，got {tuple(weight.shape)}")
+        raise ValueError(f"Expected weight with {D} elements, got shape {tuple(weight.shape)}")
     # Every kernel indexes flat (row*D+d), so a non-contiguous tensor reads the wrong
     # data with no error (measured max_abs 4.8 for x/gate, 14.3 for weight).
     if not (x.is_contiguous() and gate.is_contiguous() and (not has_w or weight.is_contiguous())):
-        raise ValueError(f"x/gate/weight 必须 contiguous（got x.stride={tuple(x.stride())}, "
+        raise ValueError(f"x, gate, and weight (if supplied) must be contiguous (got x.stride={tuple(x.stride())}, "
                          f"gate.stride={tuple(gate.stride())}" +
-                         (f", weight.stride={tuple(weight.stride())}" if has_w else "") + "）；请先 .contiguous()")
+                         (f", weight.stride={tuple(weight.stride())}" if has_w else "") + "). Use .contiguous().")
     # Inlined next_power_of_2(D) saves a Python call (~1us per invocation).
     BD = min(1 << max(D - 1, 0).bit_length(), 4096)
     if not has_w:
@@ -297,7 +297,7 @@ def _rmsnorm_gate_mcop(x, gate, weight=None, eps=1e-6):
     """Run mcoplib RMSNorm followed by ATen sigmoid and multiplication."""
     mcop = _load_mcoplib()
     if mcop is None:
-        raise RuntimeError("mcoplib 不可用")
+        raise RuntimeError("mcoplib is unavailable")
     if weight is None:
         weight = torch.ones(x.shape[-1], device=x.device, dtype=x.dtype)
     r = torch.empty_like(x)
@@ -539,7 +539,7 @@ def _build_flaggems_vllm():
 
     def gate_sigmoid_mul(attn_out, gate):
         # The embedded gate kernel supports same-rank inputs only.
-        assert attn_out.ndim == gate.ndim, ("嵌入版 gate_sigmoid_mul 仅支持同秩输入（广播 pad 未移植）")
+        assert attn_out.ndim == gate.ndim, "The embedded gate_sigmoid_mul requires inputs of the same rank"
         a_shape = tuple(attn_out.shape)
         g_shape = tuple(gate.shape)
         a_stride = attn_out.stride()
@@ -599,9 +599,9 @@ def _rmsnorm_gate_gems(x, gate, weight=None, eps=1e-6, activation="sigmoid"):
     """Apply add_rms_norm(x, 0, w) followed by gate_sigmoid_mul."""
     gems2 = _load_flaggems_vllm()
     if gems2 is None:
-        raise RuntimeError("flaggems_vllm 不可用")
+        raise RuntimeError("flaggems_vllm is unavailable")
     if _act_swish(activation):
-        raise ValueError("gems 2-launch 基线不支持 swish（gate_sigmoid_mul 仅 sigmoid）")
+        raise ValueError("The two-launch FlagGems baseline only supports sigmoid gates")
     if weight is None:
         weight = torch.ones(x.shape[-1], device=x.device, dtype=x.dtype)
     key = (tuple(x.shape), x.dtype, x.device.index)
@@ -677,13 +677,13 @@ BENCH_CASES = [
 
 def run_benchmark(warmup=25, rep=100):
     print("### fused_rmsnorm_gate TLE benchmark"
-          "（vs flaggems_vllm 2-launch 融合组合 + mcoplib 库 ops 组合）")
+          " (TLE vs. the two-launch flaggems_vllm baseline and the mcoplib baseline)")
     print("| case | tle_us | gems_us | spd_gems | mcop_us | spd_mcop |")
     print("| --- | --- | --- | --- | --- | --- |")
     gems = _load_flaggems_vllm()
     mcop = _load_mcoplib()
     if gems is None:
-        print("（flaggems_vllm 加载失败，gems 列为 n/a；堆栈见上方输出）")
+        print("Could not load flaggems_vllm. The gems column is n/a. See the traceback above.")
     for name, M, D in BENCH_CASES:
         torch.manual_seed(0)
         x = torch.randn(M, D, device="cuda", dtype=torch.bfloat16) * 0.5
@@ -706,11 +706,11 @@ def run_benchmark(warmup=25, rep=100):
         mcop_s = f"{mcop_us:.1f}" if mcop_us == mcop_us else "n/a"
         mcop_r = f"{mcop_us / tle_us:.2f}" if mcop_us == mcop_us else "-"
         print(f"| {name} | {tle_us:.1f} | {gems_s} | {gems_r} | {mcop_s} | {mcop_r} |")
-    print("\n列义：gems = flaggems_vllm 库 2-launch 融合组合"
-          "（add_rms_norm + gate_sigmoid_mul；本算子无 residual，x2 喂缓存"
-          " zeros 占位 x+0≡x，基线多读一份零张量），mcop = mcoplib 库 ops"
-          " 组合（裸 rms_norm + sigmoid + mul，库内 sigmoid 无独立单算子走"
-          " ATen），spd = 基线 / TLE，>1 我方快。")
+    print("\ngems runs add_rms_norm and gate_sigmoid_mul in two launches. "
+          "This kernel has no residual, so the baseline reads a cached zero tensor as its second input. "
+          "mcop runs rms_norm, sigmoid, and multiplication. It uses ATen for sigmoid because "
+          "mcoplib has no standalone sigmoid operator. "
+          "Speedup is baseline time divided by TLE time. Values above 1 favor TLE.")
 
 
 if __name__ == "__main__":
