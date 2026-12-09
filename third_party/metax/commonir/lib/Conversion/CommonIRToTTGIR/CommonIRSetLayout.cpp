@@ -1,7 +1,9 @@
 #include "triton/Conversion/CommonIRToTTGIR/CommonIRSetLayout.h"
 
+#include "mlir-ext/Conversion/CommonIRToTritonGPU/Patterns.h"
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir-ext/Dialect/CommonIR/Transforms/LayoutHintPropagation.h"
+#include "mlir/Transforms/DialectConversion.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Conversion/CommonIRToTTGIR/DotLayoutPlanner.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
@@ -326,7 +328,31 @@ void insertRequiredLayoutConversions(ModuleOp module) {
   });
 }
 
+// Boundary conversions can consume values that have no encoding in TTIR yet.
+struct LayoutConversionPattern : OpConversionPattern<ttg::ConvertLayoutOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(ttg::ConvertLayoutOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto attrs = op->getAttrs();
+    auto converted = rewriter.replaceOpWithNewOp<ttg::ConvertLayoutOp>(
+        op, getTypeConverter()->convertType(op.getType()), adaptor.getSrc());
+    converted->setAttrs(attrs);
+    return success();
+  }
+};
+
 } // namespace
+
+void populateCommonIRTensorPatternsAndLegality(TypeConverter &typeConverter,
+                                               RewritePatternSet &patterns,
+                                               ConversionTarget &target) {
+  tile::populateSetLayoutToTritonGPUPatterns(typeConverter, patterns, target);
+  patterns.add<LayoutConversionPattern>(typeConverter, patterns.getContext());
+  target.addDynamicallyLegalOp<ttg::ConvertLayoutOp>(
+      [&typeConverter](Operation *op) { return typeConverter.isLegal(op); });
+}
 
 LogicalResult applyCommonIRLayoutHints(ModuleOp module) {
   bool hasHints = false;

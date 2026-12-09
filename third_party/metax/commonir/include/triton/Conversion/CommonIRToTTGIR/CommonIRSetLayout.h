@@ -3,11 +3,21 @@
 
 #include "mlir/IR/BuiltinOps.h"
 
-namespace mlir::triton::metax {
+namespace mlir {
+class ConversionTarget;
+class RewritePatternSet;
+class TypeConverter;
+
+namespace triton::metax {
+
+void populateCommonIRTensorPatternsAndLegality(TypeConverter &typeConverter,
+                                               RewritePatternSet &patterns,
+                                               ConversionTarget &target);
 
 // Apply explicit CommonIR layout hints and insert required conversions.
 LogicalResult applyCommonIRLayoutHints(ModuleOp module);
 
-} // namespace mlir::triton::metax
+} // namespace triton::metax
+} // namespace mlir
 
 #endif

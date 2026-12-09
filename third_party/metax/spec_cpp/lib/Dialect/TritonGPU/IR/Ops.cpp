@@ -378,8 +378,8 @@ struct CanonicalizeConvertFromConvert
           isExpensiveCat(cat, op.getType().getEncoding()))
         return failure();
 
-      replaceWithHint<CatOp>(op, rewriter, op->getResult(0).getType(),
-                             cat.getOperands());
+      rewriter.replaceOpWithNewOp<CatOp>(op, op->getResult(0).getType(),
+                                         cat.getOperands());
       return success();
     }
 
