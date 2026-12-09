@@ -14,9 +14,20 @@ fi
 #export FLAGCX_SOCKET_IFNAME=eth0
 export FLAGCX_IB_HCA=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_6,mlx5_7,mlx5_8,mlx5_9
 export FLAGCX_USE_HETERO_COMM=1
+# Optional: set FLAGCX_PATH to a FlagCX build/install prefix before running.
+if [ -n "${FLAGCX_PATH:-}" ]; then
+    export LD_LIBRARY_PATH="${FLAGCX_PATH}/lib:${LD_LIBRARY_PATH:-}"
+fi
 export FLAGCX_MEM_ENABLE=1
-export FLAGCX_VMM_ENABLE=0
-export FLAGCX_P2P_DISABLE=1
+export FLAGCX_VMM_ENABLE="${FLAGCX_VMM_ENABLE:-0}"
+# MUSA ASYMMETRIC/IPC windows need P2P; other backends keep historical default.
+if [ -z "${FLAGCX_P2P_DISABLE+x}" ]; then
+    if [ "${FLAGTREE_BACKEND:-}" = "mthreads" ]; then
+        export FLAGCX_P2P_DISABLE=0
+    else
+        export FLAGCX_P2P_DISABLE=1
+    fi
+fi
 #export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 # Need to preload customized gloo library specified for FlagCX linkage
 #export LD_PRELOAD=/usr/local/lib/libgloo.so

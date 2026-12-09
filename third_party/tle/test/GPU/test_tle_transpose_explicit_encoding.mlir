@@ -29,7 +29,8 @@ module {
     %input_value = tt.load %input_ptrs : tensor<64x128x!tt.ptr<bf16>>
     // CHECK: %[[TRANS:.*]] = tt.trans
     %trans = tt.trans %input_value {order = array<i32: 1, 0>} : tensor<64x128xbf16> -> tensor<128x64xbf16>
-    // CHECK: %[[RESULT:.*]] = ttg.convert_layout %[[TRANS]] {{.*}} -> tensor<128x64xbf16, #ttg.dot_op<{{.*}}>>
+    // The store already requires the dot layout. RLC can still move the conversion.
+    // CHECK: %[[RESULT:.*]] = ttg.convert_layout %[[TRANS]] {tle.inferred_encoding.0} {{.*}} -> tensor<128x64xbf16, #ttg.dot_op<{{.*}}>>
     %result = tle.gpu.set_layout %trans {target_encoding = #rhs} : tensor<128x64xbf16> -> tensor<128x64xbf16>
     %output_ptrs = tt.splat %output : !tt.ptr<bf16> -> tensor<128x64x!tt.ptr<bf16>>
     // CHECK: tt.store %{{.*}}, %[[RESULT]]

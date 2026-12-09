@@ -41,7 +41,7 @@ from .utils import DIST_DEV_MODE
 downloader = utils.tools.DownloadManager()
 configs = configs
 flagtree_backend = configs.flagtree_backend
-FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "hcu", "enflame"}
+FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "hcu", "enflame", "mthreads", "xpu"}
 
 
 def get_console_colors() -> Tuple[str, str]:
@@ -59,8 +59,8 @@ def get_flagtree_version(git_commit_hash_fn):
             return flagtree_ver
         return flagtree_ver + git_commit_hash_fn().replace("+", ".")
     if flagtree_backend:
-        return "0.7.0+" + flagtree_backend + git_commit_hash_fn().replace("+", ".")
-    return "0.7.0" + git_commit_hash_fn()
+        return "0.8.0+" + flagtree_backend + git_commit_hash_fn().replace("+", ".")
+    return "0.8.0" + git_commit_hash_fn()
 
 
 def get_long_description():
@@ -245,6 +245,8 @@ def finalize_backend_build_tree(build_lib):
 
 
 def enable_flagtree_third_party(name):
+    if name == "flagcx" and flagtree_backend == "xpu":
+        return configs.activated_module.flagcx_enabled()
     return os.environ.get(f"USE_{name.upper()}", 'ON') == 'ON'
 
 
@@ -929,6 +931,9 @@ download_flagtree_third_party(
     "flir", condition=(common_ir_enabled or flagtree_backend in ("tsingmicro", "ascend")
                        or (flagtree_backend == "evas" and not offline_build)), required=True)
 
+# FlagMega is installed separately by its consumers after building FlagTree.
+download_flagtree_third_party("flagmega", condition=os.environ.get("USE_FLAGMEGA") == "ON", required=True)
+
 # The ascend backend links the BiShengIR dialects built from AscendNPU-IR.
 if flagtree_backend == "ascend":
     configs.activated_module.warn_stale_ascend_npu_ir_checkout(utils.flagtree_submodules["AscendNPU-IR"])
@@ -942,9 +947,13 @@ relocate_flagcx = get_hook_instance("relocate_flagcx")
 if relocate_flagcx:
     relocate_flagcx()
 
+register_backend_cache()
+
 flagcx_wheel = PathFinder.find_spec("flagcx", sys.path)
 flagcx_backend = flagtree_backend or "nvidia"
-if flagcx_backend in FLAGCX_SUPPORT_BACKENDS:
+if flagcx_backend == "xpu":
+    download_flagtree_third_party("flagcx", condition=True, hook="handle_flagcx", required=True)
+elif flagcx_backend in FLAGCX_SUPPORT_BACKENDS:
     is_enflame_flagcx = flagcx_backend == "enflame"
     fetch_flagcx_source = not flagcx_wheel
     # Enflame also runs its registrar to stage prebuilt wheels in dev mode.
@@ -968,5 +977,3 @@ if flagcx_backend in FLAGCX_SUPPORT_BACKENDS:
 download_flagtree_third_party("cuda-tile", condition=(flagtree_backend == "tileir"), required=True)
 
 handle_flagtree_backend()
-
-register_backend_cache()
