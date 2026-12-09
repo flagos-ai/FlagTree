@@ -418,12 +418,18 @@ def make_ttir(mod, metadata, opt):
     passes.ttir.add_reorder_broadcast(pm)
     # commonir: lane-vectorize merges per-lane tensor computations into a single
     # tensor with a synthesized leading lane dimension.
-    ascend.passes.ttir.add_lane_vectorize(pm)
+    explicit_simd = ascend.passes.ttir.has_tile_simd_scope(mod)
+    if explicit_simd:
+        if not opt.compile_on_910_95 or opt.compile_mode == "simt_only":
+            raise ValueError("explicit SIMD regions require an Ascend 950 SIMD target")
+        metadata["tle_explicit_simd"] = True
+    else:
+        ascend.passes.ttir.add_lane_vectorize(pm)
     passes.common.add_cse(pm)
     passes.common.add_licm(pm)
     passes.common.add_symbol_dce(pm)
     passes.ttir.add_loop_unroll(pm)
-    if opt.enable_graph_optimize:
+    if opt.enable_graph_optimize and not explicit_simd:
         ascend.passes.ttir.add_graph_optimize(pm, **_graph_optimize_kwargs(opt))
     pm.run(mod, 'make_ttir')
     if opt.debug:
@@ -477,6 +483,9 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
 
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
+        if metadata.get("tle_explicit_simd"):
+            # Preserve the tensor chain before the general Triton rewrites.
+            ascend.passes.ttir.add_commonir_to_hivm(pm)
         if distributed is not None:
             distributed.ascend_passes.ttgpuir.add_convert_triton_distributed_to_hivm(pm)
 
@@ -906,6 +915,15 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             bin_file_with_ext = "kernel_reloc.o"
         bin_path = os.path.join(tmpdir, bin_file_with_ext)
         callback_path = os.path.join(tmpdir, "libkernel.so")
+        if metadata.get("tle_explicit_simd"):
+            # The target memory planner expects marked SIMD scopes outlined.
+            opt_bin, opt_env = _get_bishengir_opt_path()
+            outlined = os.path.join(tmpdir, "outlined.mlir")
+            subprocess.run([opt_bin, ttadapter_path, "--outline-scope=outline-marked-scopes-only=true",
+                            "-o", outlined], check=True, env=opt_env)
+            ttadapter_path = outlined
+            if opt.debug:
+                get_dump_manager(metadata["hash"]).put(Path(outlined).read_text(), "kernel.vf.mlir", binary=False)
         _compile_option_list = get_common_bishengir_compile_options(metadata)
 
         multibuffer_mode = metadata.get("multibuffer_mode")

@@ -466,6 +466,25 @@ void init_tle_dsa_ir(py::module &&m) {
                                                         memSpace);
            })
 
+      .def("create_tile_simd_scope", [](TritonOpBuilder &self) -> OpState {
+        return self.create<mlir::triton::tile::SimdScopeOp>();
+      })
+      .def("create_tile_simd_yield", [](TritonOpBuilder &self) {
+        self.create<mlir::triton::tile::SimdYieldOp>();
+      })
+      // The ODS result constraint (AnyRankedTensor) makes getResult() return
+      // TypedValue<RankedTensorType>, which has no pybind caster; the return
+      // type annotation converts it to Value at the boundary.
+      .def("create_tile_vload", [](TritonOpBuilder &self, Value src) -> Value {
+        auto buf = dyn_cast<mlir::triton::tile::BufType>(src.getType());
+        if (!buf)
+          throw std::invalid_argument("vload requires a tile buffer");
+        auto type = RankedTensorType::get(buf.getShape(), buf.getElementType());
+        return self.create<mlir::triton::tile::VLoadOp>(type, src).getResult();
+      })
+      .def("create_tile_vstore", [](TritonOpBuilder &self, Value dst, Value value) {
+        self.create<mlir::triton::tile::VStoreOp>(dst, value);
+      })
       // tile.alloc — result type carries the memory space; pass it as the
       // $space attr
       .def("create_tile_alloc",

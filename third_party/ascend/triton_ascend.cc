@@ -66,6 +66,11 @@ namespace py = pybind11;
 using namespace mlir;
 
 void init_triton_ascend_passes_ttir(py::module &&m) {
+  m.def("has_tile_simd_scope", [](ModuleOp mod) {
+    return mod.walk([](triton::tile::SimdScopeOp op) {
+      return WalkResult::interrupt();
+    }).wasInterrupted();
+  });
   m.def("add_lane_vectorize", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::tile::createTritonLaneVectorize());
   });

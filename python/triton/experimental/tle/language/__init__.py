@@ -128,6 +128,9 @@ _LEGACY_LANGUAGE_TYPES = frozenset({"tensor_view", "tensor_view_type"})
 
 # Keep ordinary TLE imports independent of backend-specific extensions.
 def __getattr__(name):
+    if name in {"vload", "vstore"} and FLAGTREE_BACKEND == "ascend":
+        from .dsa.ascend import compat
+        return getattr(compat, name)
     if name in _LEGACY_LANGUAGE_TYPES:
         return getattr(_language, name)
     if name in {"tile_load", "tile_store"}:
