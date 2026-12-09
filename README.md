@@ -176,6 +176,13 @@ python3 -m pip show flagtree
 python3 -c 'import triton; print(triton.__path__)'
 ```
 
+To fetch the pinned [FlagMega](https://github.com/flagos-ai/FlagMega) source during the build and install it as a separate package:
+
+```shell
+USE_FLAGMEGA=ON python3 -m pip install . --no-build-isolation -v
+python3 -m pip install ./third_party/flagmega
+```
+
 ## Source-free Installation
 
 Refer to [User Manual](https://github.com/flagos-ai/FlagTree/wiki/User-Manual).
