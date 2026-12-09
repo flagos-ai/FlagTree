@@ -30,6 +30,15 @@ from types import ModuleType
 
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
 
+# The JIT's per-process cache looks up a kernel before parse_options runs.
+# Read the environment default once so the selected route cannot change behind
+# an existing cache entry. An explicit launch option participates in that key.
+RPU_NATIVE_TLE_ENABLED = os.getenv("TRITON_RPU_NATIVE_TLE") == "1"
+
+
+def _native_tle_enabled(option):
+    return option is True or (option is None and RPU_NATIVE_TLE_ENABLED)
+
 
 @dataclass(frozen=True)
 class RPUOptions:
@@ -38,6 +47,9 @@ class RPUOptions:
     num_stages: int = 1
     cluster_dims: tuple = (1, 1, 1)
     debug: bool = False
+    instrumentation_mode: str = ""
+    native_tle: bool | None = None
+    native_tle_identity: str = ""
     llvm_root: str = "/opt/rpu/llvm"
     compiler_path: str = ""
     compiler_identity: str = ""
@@ -90,6 +102,14 @@ class RPUExecutableStageBundle:
         return self.artifact_text if self.artifact_text is not None else str(self.module)
 
 
+@dataclass(frozen=True)
+class RPUNativeTLEStageBundle:
+    ttir: object
+
+    def __str__(self):
+        return json.dumps({"source_kind": "native_tle_ttir", "kernel_name": self.ttir.get_entry_func_name()})
+
+
 LEGACY_DIRECT_FALLBACK_REASONS = (
     "env_opt_out",
     "missing_executable_hooks",
@@ -123,10 +143,17 @@ class RPUBackend(BaseBackend):
 
     def parse_options(self, options: dict) -> RPUOptions:
         accepted = {name: options[name] for name in RPUOptions.__dataclass_fields__ if name in options}
+        if accepted.get("instrumentation_mode"):
+            raise NotImplementedError("Triton instrumentation is not supported by the RPU backend")
+        native_tle = accepted.get("native_tle")
+        if native_tle is not None and type(native_tle) is not bool:
+            raise ValueError("native_tle must be a boolean")
+        accepted["native_tle_identity"] = self._native_tle_identity() if _native_tle_enabled(native_tle) else ""
         if "pl_contract" in accepted:
             fields = accepted["pl_contract"]
-            if (not isinstance(fields, tuple) or len(fields) != 8
-                    or any(type(v) is not int or not -(2**31) <= v < 2**31 for v in fields)):
+            if not isinstance(fields, tuple) or (
+                    fields and
+                (len(fields) != 8 or any(type(v) is not int or not -(2**31) <= v < 2**31 for v in fields))):
                 raise ValueError("pl_contract requires eight i32 fields")
         split = accepted.get("block_split", 1)
         if type(split) is not int or not 1 <= split <= 32768:
@@ -151,11 +178,22 @@ class RPUBackend(BaseBackend):
         accepted["compiler_identity"] = self._compiler_identity(compiler)
         return RPUOptions(**accepted)
 
+    @staticmethod
+    def _native_tle_identity():
+        package = Path(__file__).resolve().parent
+        files = (package / "native_tle.py", package / "driver.py", package / "native_tle_runtime.py", *sorted(
+            (package / "native_tle_device").glob("*.h")))
+        digest = hashlib.sha256()
+        for path in files:
+            digest.update(path.name.encode("utf-8"))
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+        return digest.hexdigest()
+
     def add_stages(self, stages: dict, options: RPUOptions, language) -> None:
         if language != Language.TRITON:
             raise NotImplementedError(f"RPU backend does not yet support language={language}")
         stages["ttir"] = lambda src, metadata: self.make_ttir(src, metadata, options)
-        stages["rpuplan"] = lambda src, metadata: self.make_post_ttir(src, metadata)
+        stages["rpuplan"] = lambda src, metadata: self._make_rpuplan_or_native_tle(src, metadata, options)
         stages["rpuexec"] = lambda src, metadata: self.make_rpuexec(src, metadata)
         stages["rpurc"] = lambda src, metadata: self.make_rpurc(src, metadata)
         stages["rpuelf"] = lambda src, metadata: self.make_rpuelf(src, metadata, options)
@@ -325,6 +363,8 @@ class RPUBackend(BaseBackend):
             {"passes": cleanup_passes},
         )
         RPUBackend._record_debug_text_artifact(metadata, "ttir", "ttir.mlir", str(src))
+        if options and _native_tle_enabled(options.native_tle):
+            metadata["_rpu_native_tle_ttir"] = hashlib.sha256(src.str_nodebug().encode("utf-8")).hexdigest()
         return src
 
     @staticmethod
@@ -366,6 +406,49 @@ class RPUBackend(BaseBackend):
     @staticmethod
     def make_rpuplan(src, metadata):
         return RPUBackend.make_post_ttir(src, metadata)
+
+    @staticmethod
+    def _make_rpuplan_or_native_tle(src, metadata, options):
+        fresh_ttir = metadata.pop("_rpu_native_tle_ttir", None)
+        if fresh_ttir is None:
+            if options.native_tle is True:
+                raise ValueError("native_tle requires fresh TTIR from the Triton frontend")
+            return RPUBackend.make_post_ttir(src, metadata)
+        ttir = src.str_nodebug()
+        if hashlib.sha256(ttir.encode("utf-8")).hexdigest() != fresh_ttir:
+            raise ValueError("native_tle cannot use overridden TTIR")
+        if options.native_tle is True:
+            return RPUBackend._bind_native_tle_plan(src, metadata, options)
+        if (options.block_split != 1 or options.launch_grid or options.launch_cores or options.pl_contract
+                or (hasattr(rpu, "_has_flash_attention_contract") and rpu._has_flash_attention_contract(src))
+                or (hasattr(rpu, "_has_parallel_linear_contract") and rpu._has_parallel_linear_contract(src))):
+            return RPUBackend.make_post_ttir(src, metadata)
+        try:
+            return RPUBackend.make_post_ttir(src, metadata)
+        except RuntimeError:
+            trace = RPUBackend._get_optional_module_str_attr(src, "rpu.plan.trace")
+            if not trace or json.loads(trace).get("matched") is not False:
+                raise
+        # Earlier recognizers may have modified their input. Use the fresh
+        # frontend TTIR captured before those passes for the native emitter.
+        with tempfile.TemporaryDirectory(prefix="rpu-native-tle-ttir-") as directory:
+            path = Path(directory) / "input.ttir"
+            path.write_text(ttir, encoding="utf-8")
+            native_src = ir.parse_mlir_module(str(path), src.context)
+        native_src.context = src.context
+        return RPUBackend._bind_native_tle_plan(native_src, metadata, options)
+
+    @staticmethod
+    def _bind_native_tle_plan(src, metadata, options):
+        if (options.num_warps != 1 or options.num_ctas != 1 or options.cluster_dims != (1, 1, 1)
+                or options.block_split != 1 or options.launch_grid or options.launch_cores or options.pl_contract):
+            raise ValueError("native_tle requires a single-warp, single-CTA JIT launch without AOT options")
+        metadata["rpu_pattern"] = "native_tle"
+        metadata["rpu_launch_abi"] = "native_tle"
+        metadata.pop("_rpu_requested_launch_grid", None)
+        metadata.pop("rpu_launch_grid", None)
+        metadata.pop("rpu_launch_cores", None)
+        return RPUNativeTLEStageBundle(src)
 
     @staticmethod
     def _record_optional_plan_trace(mod, metadata):
@@ -673,6 +756,8 @@ class RPUBackend(BaseBackend):
 
     @staticmethod
     def make_rpuexec(src, metadata):
+        if isinstance(src, RPUNativeTLEStageBundle):
+            return src
         if isinstance(src, RPUExecutableStageBundle):
             summary = {"kernel_name": src.kernel_name, "pattern": src.pattern}
             metadata["name"] = summary["kernel_name"]
@@ -864,6 +949,15 @@ class RPUBackend(BaseBackend):
 
     @staticmethod
     def make_rpurc(src, metadata):
+        if isinstance(src, RPUNativeTLEStageBundle):
+            from .native_tle import lower
+
+            source = lower(src.ttir, metadata)
+            if not isinstance(metadata.get("rpu_native_tle"), dict):
+                raise RuntimeError("native_tle emitter did not provide launch metadata")
+            metadata["name"] = src.ttir.get_entry_func_name()
+            metadata["rpu_rpurc_source_kind"] = "native_tle_ttir"
+            return source
         if not isinstance(src, RPUExecutableStageBundle):
             error = "RPU make_rpurc requires RPUExecutableStageBundle from rpuexec stage"
             RPUBackend._record_rpurc_failure(metadata, "missing_rpuexec_bundle", error)

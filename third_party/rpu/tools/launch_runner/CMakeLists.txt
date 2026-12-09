@@ -46,3 +46,32 @@ foreach(runner launch_kernel_runner profile_runner)
         INSTALL_RPATH "${_rhino_launch_libdir}")
   endif()
 endforeach()
+
+option(RPU_BUILD_TLE_LAUNCHER "Build the native TLE DDR launcher" OFF)
+if(RPU_BUILD_TLE_LAUNCHER)
+  find_program(RPU_TLE_HXCC NAMES hxcc HINTS "$ENV{HXCC_ROOT}/bin")
+  if(NOT RPU_TLE_HXCC)
+    message(FATAL_ERROR "An Hxcc toolchain is required for the native TLE launcher")
+  endif()
+  set(_tle_transport "${CMAKE_CURRENT_SOURCE_DIR}/tle_transfer_packet.rc")
+  set(_tle_upload "${CMAKE_CURRENT_BINARY_DIR}/tle_packet_upload.ref")
+  set(_tle_download "${CMAKE_CURRENT_BINARY_DIR}/tle_packet_download.ref")
+  add_custom_command(
+      OUTPUT "${_tle_upload}" "${_tle_download}"
+      COMMAND "${RPU_TLE_HXCC}" -x rpu -std=c++17 -O2 -DRPU_TLE_UPLOAD
+              -c "${_tle_transport}" -o "${_tle_upload}"
+      COMMAND "${RPU_TLE_HXCC}" -x rpu -std=c++17 -O2
+              -c "${_tle_transport}" -o "${_tle_download}"
+      DEPENDS "${_tle_transport}" "${RPU_TLE_HXCC}"
+      VERBATIM)
+  add_custom_target(rpu_tle_transport DEPENDS "${_tle_upload}" "${_tle_download}")
+  add_library(rpu_tle_launcher SHARED tle_launcher.cc)
+  target_compile_features(rpu_tle_launcher PRIVATE cxx_std_17)
+  target_link_libraries(rpu_tle_launcher
+      PRIVATE rhino_launch::rhino_launch Hxil rpu_api pthread)
+  add_dependencies(rpu_tle_launcher rpu_tle_transport)
+  if(_rhino_launch_libdir)
+    set_target_properties(rpu_tle_launcher PROPERTIES
+        BUILD_RPATH "${_rhino_launch_libdir}")
+  endif()
+endif()

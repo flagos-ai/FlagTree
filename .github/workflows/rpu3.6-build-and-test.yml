@@ -205,9 +205,11 @@ jobs:
               " bash "$HXCC_DIR"
             python3 third_party/rpu/python/test/board/test_rpu_flashattention.py --require-board --output build/board-tests/fa
             python3 third_party/rpu/python/test/board/test_rpu_parallel_linear.py --require-board --output build/board-tests/pl
-            # Report the hardware results before running the generic TLE checks.
-            pytest -q python/test/tle/unit/test_custom_types.py
-            python3 python/tutorials/tle/11-struct-types.py' || rc=$?
+            # Hold the board locks across synchronous TLE execution as the test user.
+            sudo -n flock -n /run/lock/rpu.device \
+              flock -n /run/lock/rpu/board-workload.lock \
+              flock -n /run/lock/rpu-board.lock \
+              sudo -n -u "$(id -un)" bash third_party/rpu/python/test/board/run_native_tle_ci.sh "$RPU_HXCC"' || rc=$?
             if [ "$rc" -ne 255 ]; then exit "$rc"; fi
             n=$((n+1))
             if [ "$n" -ge 6 ]; then echo "::error::ssh to board failed (connection) after $n attempts"; exit 255; fi

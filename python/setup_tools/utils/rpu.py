@@ -71,3 +71,7 @@ def install_extension(*args, **kargs):
 
 def post_install():
     _link_rpu_libtriton_into_main_package()
+
+
+def get_package_data(backends):
+    return {"triton.backends.rpu": ["native_tle_device/*.h"]}
