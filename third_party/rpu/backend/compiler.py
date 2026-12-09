@@ -193,7 +193,9 @@ class RPUBackend(BaseBackend):
         if language != Language.TRITON:
             raise NotImplementedError(f"RPU backend does not yet support language={language}")
         stages["ttir"] = lambda src, metadata: self.make_ttir(src, metadata, options)
-        stages["rpuplan"] = lambda src, metadata: self._make_rpuplan_or_native_tle(src, metadata, options)
+        stages["rpuplan"] = lambda src, metadata: self.make_post_ttir(src, metadata)
+        if _native_tle_enabled(options.native_tle):
+            stages["rpuplan"] = lambda src, metadata: self._make_rpuplan_or_native_tle(src, metadata, options)
         stages["rpuexec"] = lambda src, metadata: self.make_rpuexec(src, metadata)
         stages["rpurc"] = lambda src, metadata: self.make_rpurc(src, metadata)
         stages["rpuelf"] = lambda src, metadata: self.make_rpuelf(src, metadata, options)
@@ -423,20 +425,7 @@ class RPUBackend(BaseBackend):
                 or (hasattr(rpu, "_has_flash_attention_contract") and rpu._has_flash_attention_contract(src))
                 or (hasattr(rpu, "_has_parallel_linear_contract") and rpu._has_parallel_linear_contract(src))):
             return RPUBackend.make_post_ttir(src, metadata)
-        try:
-            return RPUBackend.make_post_ttir(src, metadata)
-        except RuntimeError:
-            trace = RPUBackend._get_optional_module_str_attr(src, "rpu.plan.trace")
-            if not trace or json.loads(trace).get("matched") is not False:
-                raise
-        # Earlier recognizers may have modified their input. Use the fresh
-        # frontend TTIR captured before those passes for the native emitter.
-        with tempfile.TemporaryDirectory(prefix="rpu-native-tle-ttir-") as directory:
-            path = Path(directory) / "input.ttir"
-            path.write_text(ttir, encoding="utf-8")
-            native_src = ir.parse_mlir_module(str(path), src.context)
-        native_src.context = src.context
-        return RPUBackend._bind_native_tle_plan(native_src, metadata, options)
+        return RPUBackend._bind_native_tle_plan(src, metadata, options)
 
     @staticmethod
     def _bind_native_tle_plan(src, metadata, options):

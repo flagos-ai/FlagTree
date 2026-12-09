@@ -3,11 +3,12 @@ import os
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import DriverBase
 
-from .compiler import RPU_NATIVE_TLE_ENABLED
-
 
 def _env_flag(name: str) -> bool:
     return os.getenv(name, "").upper() in {"1", "ON", "TRUE", "YES", "Y"}
+
+
+RPU_NATIVE_TLE_ENABLED = os.getenv("TRITON_RPU_NATIVE_TLE") == "1"
 
 
 class RPUFunction(str):
