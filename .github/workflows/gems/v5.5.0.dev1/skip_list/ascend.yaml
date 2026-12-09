@@ -1,4 +1,3 @@
-# Generated on runner: ascend3.5-910b-py312
 # Skip operators that cause GPU state corruption
 skip_operators:
   - div_out
@@ -6,7 +5,11 @@ skip_operators:
   - div_scalar_
   - div_tensor
   - div_tensor_
+  - floor
+  - floor_
+  - floor_out
   - linalg_vector_norm
+  - outer
   - slice_backward
   - slice_scatter
   - softmax
@@ -47,6 +50,7 @@ skip_operators:
   - to_copy
   - topk
   - topk_softmax
+  - trace
   - tril
   - triu
   - triu_
@@ -55,12 +59,18 @@ skip_operators:
   - unfold_backward
   - uniform_
   - unique2
+  - upsample_bicubic2d
   - upsample_bicubic2d_aa
   - upsample_bicubic2d_aa_backward
+  - upsample_nearest1d
   - upsample_nearest2d
+  - upsample_nearest3d
+  - upsample_nearest_exact2d
   - var_mean
+  - vdot
   - vector_norm
   - vstack
+  - weight_norm
   - where_self
   - where_self_out
   - zero

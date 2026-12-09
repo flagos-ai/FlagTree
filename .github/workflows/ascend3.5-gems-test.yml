@@ -53,7 +53,7 @@ jobs:
       # label is what keeps their records apart in the Bitable.
       variant: ${{ matrix.runner }}
       gpu-env-var: ASCEND_RT_VISIBLE_DEVICES
-      flaggems-tag: 'v5.3.5'
+      flaggems-tag: 'v5.5.0.dev1'
       flagtree-build-command: |-
         set -x
         export FLAGTREE_BACKEND=ascend
