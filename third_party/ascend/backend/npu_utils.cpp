@@ -108,6 +108,14 @@ static PyObject *loadKernelBinary(PyObject *self, PyObject *args) {
   return Py_BuildValue("(KKiii)", mod, func, 0, 0, n_max_threads);
 }
 
+static PyObject *getCurrentDevice(PyObject *, PyObject *) {
+  int32_t device;
+  if (rtGetDevice(&device) != RT_ERROR_NONE || device < 0) {
+    Py_RETURN_NONE;
+  }
+  return PyLong_FromLong(device);
+}
+
 static PyObject *getArch(PyObject *self, PyObject *args) {
   char name[64] = {'\0'};
 
@@ -331,6 +339,8 @@ static PyMethodDef NpuUtilsMethods[] = {
     {"load_kernel_binary", loadKernelBinary, METH_VARARGS,
      "Load NPU kernel binary into NPU driver"},
     {"get_arch", getArch, METH_VARARGS, "Get soc version of NPU"},
+    {"get_current_device", getCurrentDevice, METH_NOARGS,
+     "Get the current device or None when there is no device context"},
     // sentinel
     {"get_aicore_num", getAiCoreNum, METH_VARARGS, "Get the number of AI core"},
     {"create_stream", createStream, METH_VARARGS, "Create a stream"},
