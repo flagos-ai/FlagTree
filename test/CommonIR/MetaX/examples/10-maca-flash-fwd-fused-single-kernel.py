@@ -588,7 +588,6 @@ def launch_flash_fwd(q, k, v, out=None, lse=None, scale=None, causal=False, bloc
         num_stages=num_stages,
         num_ctas=1,
         pipeline=pipeline,
-        scenario="commonir-fa-fwd" if pipeline == "basic" and num_stages == 2 else "",
     )
     return out, lse
 

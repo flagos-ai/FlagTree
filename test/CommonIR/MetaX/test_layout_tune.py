@@ -50,13 +50,31 @@ def _make_dot_module(capability, a_type, b_type, out_type="*fp32", second_dot=Fa
     return backend.make_ir(src, options, backend.get_codegen_implementation(options), backend.get_module_map(), ctx)
 
 
-def test_fp64_layout_candidates():
+def test_fp64_layout_candidates(tmp_path):
     from triton._C.libtriton import metax
+    from triton.backends.metax.layout_tune import insert_dot_layout_candidate
 
-    module = _make_dot_module(80, "*fp64", "*fp64", "*fp64")
-    domain, = metax.layout_tune.enumerate_dot_layout_plans(module, 80, 4)
+    target = triton.runtime.driver.active.get_current_target()
+    module = _make_dot_module(target.arch, "*fp64", "*fp64", "*fp64")
+    domain, = metax.layout_tune.enumerate_dot_layout_plans(module, target.arch, 4)
     assert domain["plans"]
-    assert all("elementsMNK = [1, 1, 1]" in str(plan["mma"]) for plan in domain["plans"])
+
+    # Give each K position a distinct, exactly representable contribution.
+    a = (2.0**torch.arange(32, dtype=torch.float64)).expand(64, 32).contiguous()
+    b = torch.ones((32, 64), dtype=torch.float64)
+    expected = a @ b
+    a, b = a.cuda(), b.cuda()
+    out = torch.empty_like(expected, device="cuda")
+    for plan in domain["plans"]:
+        mma = str(plan["mma"])
+        assert "elementsMNK = [1, 1, 1]" in mma, mma
+        variant = insert_dot_layout_candidate(module.clone(), {domain["dot_id"]: plan})
+        path = tmp_path / f"{plan['plan_id']}.ttir"
+        path.write_text(variant.str())
+        kernel = triton.compile(str(path), target=target, options={"num_warps": 4})
+        out.fill_(float("nan"))
+        kernel[(1, 1, 1)](a, b, out)
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0, msg=lambda msg: f"{mma}\n{msg}")
 
 
 @pytest.mark.parametrize("a_type,b_type", [("*fp8e4nv", "*fp8e5"), ("*fp8e5", "*fp8e4nv")])
@@ -68,6 +86,19 @@ def test_mixed_fp8_uses_ordinary_variant(a_type, b_type):
     mod = _make_dot_module(86, a_type, b_type)
     domains = metax.layout_tune.enumerate_dot_layout_plans(mod, 86, 4)
     assert compose_kernel_candidates(domains) == [{}]
+
+
+@pytest.mark.parametrize("a_type,b_type", [(torch.float8_e4m3fn, torch.float8_e5m2),
+                                           (torch.float8_e5m2, torch.float8_e4m3fn)])
+def test_mixed_fp8_matmul_on_device(a_type, b_type):
+    rng = torch.Generator().manual_seed(1834)
+    a = (torch.randint(-8, 9, (64, 32), generator=rng).float() / 4).to(a_type)
+    b = (torch.randint(-8, 9, (32, 64), generator=rng).float() / 4).to(b_type)
+    expected = a.float() @ b.float()
+    a, b = a.cuda(), b.cuda()
+    out = torch.full_like(expected, float("nan"), device="cuda")
+    triton.layout_tune()(_dot)[(1, )](a, b, out, num_warps=4)
+    torch.testing.assert_close(out.cpu(), expected, rtol=1e-5, atol=1e-5)
 
 
 def test_mixed_fp8_keeps_other_dot_tunable():
