@@ -5142,7 +5142,12 @@ void LayoutRematerialization::backwardRematerialization(
   // the convert (bmm 4x98x1024x4096 float32: -11%). CSE later merges the
   // duplicate and keeps the worse layout. Keep the convert for this case;
   // loop-resident/scatter stores still rematerialize.
-  if (isa<BlockedEncodingAttr>(targetType.getEncoding()) &&
+  // Gate on the enhancement: with --enable-rlc-enhance=0 this pass must stay
+  // byte-for-byte the original. Without the gate the guard also suppressed the
+  // baseline backward remat for one-shot stores and made RLC-off 49x slower on
+  // moe_sum 10000x1x65536 (A 61.7ms vs 1.25ms before the guard).
+  if ((enableStoreLayoutRemat || enableDuplicableLoadRemat) &&
+      isa<BlockedEncodingAttr>(targetType.getEncoding()) &&
       isa<BlockedEncodingAttr>(
           cast<RankedTensorType>(convertOp.getSrc().getType())
               .getEncoding())) {
