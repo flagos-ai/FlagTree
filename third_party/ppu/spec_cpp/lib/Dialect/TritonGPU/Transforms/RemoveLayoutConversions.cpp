@@ -1925,6 +1925,35 @@ static bool producerConeReachesReduce(Value value, int depth) {
   return false;
 }
 
+// A producer cone reaching a tt.dot within a few transparent hops marks a
+// matmul epilogue. Small-component proposals that retag such a store value
+// remove a blocked-to-blocked convert by duplicating the store address chain;
+// CSE then merges the duplicate and can keep the worse layout (mm -2.6%).
+static bool producerConeReachesDot(Value value, int depth) {
+  if (depth <= 0)
+    return false;
+  Operation *def = value.getDefiningOp();
+  if (!def)
+    return false;
+  if (isa<DotOp, DotScaledOp, nvidia_gpu::WarpGroupDotOp>(def))
+    return true;
+  if (auto forOp = dyn_cast<scf::ForOp>(def)) {
+    for (Value yielded : forOp.getYieldedValues())
+      if (isa<RankedTensorType>(yielded.getType()) &&
+          producerConeReachesDot(yielded, depth - 1))
+        return true;
+    return false;
+  }
+  if (!(isRegionFreeElementwise(def) || isRegionFreeSameEncoding(def) ||
+        isa<ExpandDimsOp, BroadcastOp, ConvertLayoutOp>(def)))
+    return false;
+  for (Value operand : def->getOperands())
+    if (isa<RankedTensorType>(operand.getType()) &&
+        producerConeReachesDot(operand, depth - 1))
+      return true;
+  return false;
+}
+
 // A convert_layout is a Phase 1b candidate when it is a single-use,
 // blocked-to-blocked writeback-tail convert whose source is a non-frozen local
 // producer and whose result reaches a store/atomic through a short, single-use
@@ -2762,6 +2791,59 @@ bool LayoutPropagation::solveSmallComponents() {
       return false;
     if (proposalWidensLoadAccess(proposal))
       return false;
+
+#ifdef __PPU__
+    // A small-component proposal that retags a matmul epilogue store to remove
+    // a blocked-to-blocked convert duplicates the store's address/mask chain.
+    // CSE later merges the duplicate and may keep the worse layout (mm -2.6%).
+    // Keep the convert for one-shot, warp-coalesced matmul stores; loop and
+    // scatter stores keep the existing behavior.
+    auto proposalHitsOneShotMatmulStore = [&](const Proposal &proposal) {
+      for (auto &it : proposal) {
+        Value v = it.first;
+        Attribute target = it.second;
+        if (!target)
+          continue;
+        for (Operation *user : v.getUsers()) {
+          auto store = dyn_cast<StoreOp>(user);
+          if (!store) {
+            auto cvt = dyn_cast<ConvertLayoutOp>(user);
+            if (!cvt)
+              continue;
+            for (Operation *u2 : cvt.getResult().getUsers())
+              if (auto s2 = dyn_cast<StoreOp>(u2)) {
+                store = s2;
+                break;
+              }
+          }
+          if (!store)
+            continue;
+          if (store->getParentOfType<scf::ForOp>() ||
+              store->getParentOfType<scf::WhileOp>())
+            continue;
+          auto ptrType = dyn_cast<RankedTensorType>(store.getPtr().getType());
+          if (!ptrType)
+            continue;
+          SmallVector<unsigned> order = getOrderForMemory(ptrType);
+          SmallVector<unsigned> threads = getThreadsPerWarp(ptrType);
+          if (order.empty() || order.front() >= threads.size() ||
+              threads[order.front()] <= 1)
+            continue;
+          if (!producerConeReachesDot(store.getValue(), 4))
+            continue;
+          auto valType =
+              dyn_cast<RankedTensorType>(store.getValue().getType());
+          if ((v == store.getValue() && valType &&
+               valType.getEncoding() != target) ||
+              (v == store.getPtr() && ptrType.getEncoding() != target))
+            return true;
+        }
+      }
+      return false;
+    };
+    if (proposalHitsOneShotMatmulStore(proposal))
+      return false;
+#endif // __PPU__
     // In a pure data-movement kernel, amplifying a scatter store to remove a
     // convert is a loss when the stored value is only a copy of a coalesced
     // load (the bridging convert is an on-chip reshuffle cheaper than the
