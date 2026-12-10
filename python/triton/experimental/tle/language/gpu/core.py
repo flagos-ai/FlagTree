@@ -1643,7 +1643,7 @@ def copy(
             if backend not in ("cuda", "corex"):
                 raise ValueError("GPU CommonIR copy does not support explicit async transport")
         options = getattr(_semantic.builder, "options", None)
-        supports_masked_copy = mthreads_enabled or getattr(options, "backend_name", None) in ("cuda", "gcu")
+        supports_masked_copy = mthreads_enabled or getattr(options, "backend_name", None) in ("cuda", "gcu", "maca")
         if other is not None and not supports_masked_copy:
             raise ValueError("GPU CommonIR copy does not yet support other")
         if mask is not None and not supports_masked_copy:
