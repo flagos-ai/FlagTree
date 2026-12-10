@@ -35,6 +35,8 @@ from typing import Any, Dict, Optional, Tuple, Union
 from flagtree import _flagprism  # FlagPrism
 from triton._C.libtriton import ir, passes, ascend
 from triton.backends.ascend.utils import (
+    get_ascend_arch_from_env,
+    is_ascend_910b_arch,
     _check_bishengir_api_change,
     _check_bishengir_able_save_ir,
     _check_bishengir_is_regbased,
@@ -57,6 +59,7 @@ from triton.backends.ascend.utils import (
     force_disable_ffts,
     triton_enable_libdevice_simt,
     get_cann_version_file_hash,
+    get_file_hash256,
 )
 from triton.backends.ascend.driver import (NPUUtils)
 from triton.backends.compiler import (
@@ -86,6 +89,8 @@ def make_ttir(mod, metadata, opt):
     pm = ir.pass_manager(mod.context)
     pm.enable_debug()
     passes.common.add_inliner(pm)
+    if is_ascend_910b_arch(opt.arch):
+        ascend.passes.ttir.add_legalize_cast_storage(pm)
     passes.ttir.add_combine(pm)
     passes.common.add_canonicalizer(pm)
     passes.ttir.add_reorder_broadcast(pm)
@@ -166,6 +171,9 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=False):
         passes.common.add_canonicalizer(pm)
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
+
+        if is_ascend_910b_arch(opt.arch):
+            ascend.passes.ttir.add_legalize_strided_dot_stores(pm)
 
         if metadata["enable_dynamic_cv_pipeline"]:
             ascend.passes.ttir.add_dynamic_cv_pipeline(pm, compile_on_910_95)
@@ -989,6 +997,8 @@ class NPUOptions:
     disable_fma: bool = False
 
     def __post_init__(self):
+        if not self.arch:
+            object.__setattr__(self, "arch", get_ascend_arch_from_env())
         # Parse compile_mode and set related fields
         if self.compile_mode == "simd":
             object.__setattr__(self, "parallel_mode", "simd")
@@ -1137,9 +1147,13 @@ class AscendBackend(BaseBackend):
 
     @functools.lru_cache()
     def hash(self):
-        # TODO fetch compiler version
-        version_key = self.target
-        return str(version_key)
+        # The common cache key scans triton/language, outside the Ascend
+        # semantic overlay actually used to build TTIR.
+        from triton.language import core, semantic
+        from triton.language.extra.cann import libdevice
+        from triton.language.extra.cann.extension import vec_ops
+        hashes = (get_file_hash256(module.__file__) for module in (core, semantic, libdevice, vec_ops))
+        return "-".join((str(self.target), *hashes))
 
     def get_module_map(self) -> Dict[str, ModuleType]:
         return {}

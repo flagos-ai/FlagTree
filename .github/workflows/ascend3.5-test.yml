@@ -159,7 +159,7 @@ jobs:
           python3 -m pytest test_atomic_cas.py -k test_atomic_cas_with_full
           python3 -m pytest test_atomic_max.py -k test_atomic_max_2d_supply
           python3 -m pytest test_atomic_min.py -k test_atomic_min_2d_supply
-          python3 -m pytest test_dot_scaled.py -k test_scaled_dot_fast_math
+          python3 -m pytest test_dot_scaled.py -k "test_scaled_dot_fast_math or test_dot_scaled_"
           python3 -m pytest test_implicit_permute.py -k test_addptr_implicit_perm_load_2d
           python3 -m pytest test_index_select.py -k test_index_select_manual
           python3 -m pytest test_linearize_mask.py -k test_linearize_mask_rem
@@ -169,7 +169,7 @@ jobs:
           python3 -m pytest test_scalar_calc.py -k test_scalar_ceil_calc
           python3 -m pytest test_sort.py -k test_sort_2d
           python3 -m pytest test_sum_vector.py -k test_sum
-          python3 -m pytest test_tensor_descriptor.py -k test_tensor_descriptor_functional_interface
+          python3 -m pytest test_tensor_descriptor.py -k "test_tensor_descriptor_functional_interface or test_tensor_descriptor_int8_partial_rows"
           export LD_PRELOAD=/usr/local/python3.11.15/lib/python3.11/site-packages/torch/lib/libtorch_cpu.so  # device_print
           python3 -m pytest test_device_print.py
           python3 -m pytest test_device_print_comprehensive.py

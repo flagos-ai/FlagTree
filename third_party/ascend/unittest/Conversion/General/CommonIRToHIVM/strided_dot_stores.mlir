@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MIT
+// RUN: triton-opt %s -ascend-legalize-strided-dot-stores | FileCheck %s
+
+// CHECK-LABEL: func.func @unit(
+// CHECK-NOT: memref.alloc
+// CHECK: bufferization.materialize_in_destination
+// CHECK-NOT: hivm.hir.store
+// CHECK: return
+func.func @unit(%a: tensor<16x64xi8>, %b: tensor<64x32xi8>, %init: tensor<16x32xi32>, %dst: memref<16x32xi32, strided<[64, 1]>>) {
+  %dot = linalg.matmul ins(%a, %b : tensor<16x64xi8>, tensor<64x32xi8>) outs(%init : tensor<16x32xi32>) -> tensor<16x32xi32>
+  bufferization.materialize_in_destination %dot in writable %dst : (tensor<16x32xi32>, memref<16x32xi32, strided<[64, 1]>>) -> ()
+  return
+}
+
+// CHECK-LABEL: func.func @strided(
+// CHECK: scope.scope
+// CHECK: hivm.hir.store
+// CHECK: #hivm.tcore_type<VECTOR>
+// CHECK: return
+func.func @strided(%a: tensor<16x64xi8>, %b: tensor<64x32xi8>, %init: tensor<16x32xi32>, %dst: memref<16x32xi32, strided<[64, 2]>>) {
+  %dot = linalg.matmul ins(%a, %b : tensor<16x64xi8>, tensor<64x32xi8>) outs(%init : tensor<16x32xi32>) -> tensor<16x32xi32>
+  bufferization.materialize_in_destination %dot in writable %dst : (tensor<16x32xi32>, memref<16x32xi32, strided<[64, 2]>>) -> ()
+  return
+}
+
+// CHECK-LABEL: func.func @dynamic(
+// CHECK: arith.cmpi eq
+// CHECK: scf.if
+// CHECK: memref.reinterpret_cast {{.*}}strides: [64, 1]
+// CHECK: bufferization.materialize_in_destination
+// CHECK: } else {
+// CHECK: scope.scope
+// CHECK: hivm.hir.store
+// CHECK: #hivm.tcore_type<VECTOR>
+// CHECK: return
+func.func @dynamic(%a: tensor<16x64xi8>, %b: tensor<64x32xi8>, %init: tensor<16x32xi32>, %base: memref<*xi32>, %stride: index) {
+  %dot = linalg.matmul ins(%a, %b : tensor<16x64xi8>, tensor<64x32xi8>) outs(%init : tensor<16x32xi32>) -> tensor<16x32xi32>
+  %dst = memref.reinterpret_cast %base to offset: [0], sizes: [16,32], strides: [64,%stride] : memref<*xi32> to memref<16x32xi32, strided<[64, ?]>>
+  bufferization.materialize_in_destination %dot in writable %dst : (tensor<16x32xi32>, memref<16x32xi32, strided<[64, ?]>>) -> ()
+  return
+}
+
+// CHECK-LABEL: func.func @cube(
+// CHECK-NOT: memref.alloc
+// CHECK: bufferization.materialize_in_destination
+// CHECK-NOT: hivm.hir.store
+// CHECK: #hivm.tcore_type<CUBE>
+// CHECK: return
+func.func @cube(%a: tensor<16x64xi8>, %b: tensor<64x32xi8>, %init: tensor<16x32xi32>, %dst: memref<16x32xi32, strided<[64, 2]>>) {
+  %dot = linalg.matmul ins(%a, %b : tensor<16x64xi8>, tensor<64x32xi8>) outs(%init : tensor<16x32xi32>) -> tensor<16x32xi32>
+  scope.scope : () -> () {
+    bufferization.materialize_in_destination %dot in writable %dst : (tensor<16x32xi32>, memref<16x32xi32, strided<[64, 2]>>) -> ()
+    scope.return
+  } {hivm.tcore_type = #hivm.tcore_type<CUBE>}
+  return
+}
+
+// CHECK-LABEL: func.func @clipped(
+// CHECK: %[[DOT:.*]] = linalg.matmul
+// CHECK: arith.cmpi eq
+// CHECK: arith.andi
+// CHECK: scf.if
+// CHECK: %[[UNIT:.*]] = memref.reinterpret_cast {{.*}}strides: [64, 1]
+// CHECK: bufferization.materialize_in_destination %[[DOT]] in writable %[[UNIT]] : (tensor<16x32xi32>
+// CHECK: } else {
+// CHECK: hivm.hir.store
+func.func @clipped(%a: tensor<16x64xi8>, %b: tensor<64x32xi8>, %init: tensor<16x32xi32>, %base: memref<*xi32>, %stride: index, %rows: index, %cols: index) {
+  %dot = linalg.matmul ins(%a, %b : tensor<16x64xi8>, tensor<64x32xi8>) outs(%init : tensor<16x32xi32>) -> tensor<16x32xi32>
+  %full = memref.reinterpret_cast %base to offset: [0], sizes: [16, 32], strides: [64, %stride] : memref<*xi32> to memref<16x32xi32, strided<[64, ?]>>
+  %src = tensor.extract_slice %dot[0, 0][%rows, %cols][1, 1] : tensor<16x32xi32> to tensor<?x?xi32>
+  %dst = memref.subview %full[0, 0][%rows, %cols][1, 1] : memref<16x32xi32, strided<[64, ?]>> to memref<?x?xi32, strided<[64, ?]>>
+  bufferization.materialize_in_destination %src in writable %dst : (tensor<?x?xi32>, memref<?x?xi32, strided<[64, ?]>>) -> ()
+  return
+}
+
+// CHECK-LABEL: func.func @dynamic_dest_shape(
+// CHECK-NOT: scf.if
+// CHECK: scope.scope
+// CHECK: hivm.hir.store
+func.func @dynamic_dest_shape(%a: tensor<16x64xi8>, %b: tensor<64x32xi8>, %init: tensor<16x32xi32>, %base: memref<*xi32>, %cols: index, %stride: index) {
+  %dot = linalg.matmul ins(%a, %b : tensor<16x64xi8>, tensor<64x32xi8>) outs(%init : tensor<16x32xi32>) -> tensor<16x32xi32>
+  %dst = memref.reinterpret_cast %base to offset: [0], sizes: [16, %cols], strides: [64, %stride] : memref<*xi32> to memref<16x?xi32, strided<[64, ?]>>
+  bufferization.materialize_in_destination %dot in writable %dst : (tensor<16x32xi32>, memref<16x?xi32, strided<[64, ?]>>) -> ()
+  return
+}

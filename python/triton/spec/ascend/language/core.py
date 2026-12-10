@@ -1970,6 +1970,17 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
     :param bitcast: If true, the tensor is bitcasted to the given
         :code:`dtype`, instead of being numerically casted.
     :type bitcast: bool, optional
+    :param overflow_mode: For integer-to-integer conversions, `"saturate"` clips to the
+        destination range before conversion. The default and `"trunc"` keep the low
+        bits when narrowing. Conversion to bool tests for a nonzero value.
+        For FP16, BF16 or FP32 to INT8, saturation rounds toward zero, clips to
+        [-128, 127], and maps NaN to zero. Other floating-to-integer destinations
+        except bool reject explicit saturation. Ascend 910B also supports direct
+        signed INT8 conversions with FP64 and the five FP8 formats. Converting
+        INT8 to FP8 rounds to nearest, ties to even (E4M3B15 clips to 1.75).
+        FP8/FP64 to INT8 truncates finite values toward zero. The default keeps
+        the low byte and maps nonfinite values to zero; saturation clips to
+        [-128, 127], maps infinities to the limits, and maps NaN to zero.
     """
     input = _semantic.to_tensor(input)
     dtype = _unwrap_if_constexpr(dtype)
@@ -1977,7 +1988,10 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
     bitcast = _unwrap_if_constexpr(bitcast)
     if bitcast:
         return _semantic.bitcast(input, dtype)
-    return _semantic.cast(input, dtype, fp_downcast_rounding)
+    overflow_mode = _unwrap_if_constexpr(overflow_mode)
+    if overflow_mode not in (None, "trunc", "saturate"):
+        raise ValueError(f"Unknown overflow_mode: {overflow_mode}")
+    return _semantic.cast(input, dtype, fp_downcast_rounding, overflow_mode)
 
 
 # -----------------------
@@ -2039,12 +2053,12 @@ def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None,
     lhs and rhs use microscaling formats described here:
     https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf
 
-    Software emulation enables targeting hardware architectures without native microscaling
-    operation support. Right now for such case, microscaled lhs/rhs are upcasted to
-    :code:`bf16` element type beforehand for dot computation, with one exception:
-    for AMD CDNA3 specifically, if one of the inputs is of :code:`fp16` element type,
-    the other input is also upcasted to :code:`fp16` element type instead.
-    This behavior is experimental and may be subject to change in the future.
+    On Ascend 910B, each uint8 E8M0 scale applies to 32 consecutive K
+    elements of an FP16 or BF16 operand. The operand is scaled in FP32.
+    Code 127 means one, code 0 means 2**-127, and code 255 is NaN.
+    Either scale may be None for unit scaling. An int8 scale retains the
+    Ascend signed-exponent convention (zero means one, and -1 is the NaN
+    sentinel when fast_math is disabled).
 
     :param lhs: The first tensor to be multiplied.
     :type lhs: 2D tensor representing fp4, fp8 or bf16 elements. Fp4 elements are packed into uint8 inputs with the first element in lower bits. Fp8 are stored as uint8 or the corresponding fp8 type.
@@ -2066,6 +2080,10 @@ def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None,
     """
     out_dtype = _unwrap_if_constexpr(out_dtype)
     assert out_dtype == float32, "Only float32 is supported for out_dtype at the moment"
+    acc = _unwrap_if_constexpr(acc)
+    fast_math = _unwrap_if_constexpr(fast_math)
+    lhs_k_pack = _unwrap_if_constexpr(lhs_k_pack)
+    rhs_k_pack = _unwrap_if_constexpr(rhs_k_pack)
     return _semantic.dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc, fast_math, lhs_k_pack,
                                 rhs_k_pack, out_dtype)
 
@@ -2132,7 +2150,7 @@ def load(pointer, mask=None, other=None, boundary_check=(), padding_option="", c
     if mask is not None:
         mask = _semantic.to_tensor(mask)
     if other is not None:
-        other = _semantic.to_tensor(other)
+        other = _semantic.memory_value_to_tensor(other, pointer)
     padding_option = _unwrap_if_constexpr(padding_option)
     cache_modifier = _unwrap_if_constexpr(cache_modifier)
     eviction_policy = _unwrap_if_constexpr(eviction_policy)
@@ -2198,7 +2216,7 @@ def store(pointer, value, mask=None, boundary_check=(), cache_modifier="", evict
     :type eviction_policy: str, optional, should be one of {"", "evict_first", "evict_last"}
     """
     # `value` can be constexpr
-    value = _semantic.to_tensor(value)
+    value = _semantic.memory_value_to_tensor(value, pointer)
     mask = _unwrap_if_constexpr(mask)
     if mask is not None:
         mask = _semantic.to_tensor(mask)

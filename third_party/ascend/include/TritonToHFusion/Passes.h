@@ -34,6 +34,8 @@ namespace triton {
 /// Creates a pass to convert Triton dialect to HFusion dialect.
 std::unique_ptr<OperationPass<ModuleOp>> createTritonToHFusionPass();
 
+std::unique_ptr<OperationPass<ModuleOp>> createLegalizeCastStoragePass();
+
 #define GEN_PASS_REGISTRATION
 #include "ascend/include/TritonToHFusion/Passes.h.inc"
 
