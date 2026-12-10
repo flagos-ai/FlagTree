@@ -9,8 +9,6 @@
 #include "triton/Dialect/TritonGPU/IR/Types.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/LinearLayout.h"
-#include "triton/Tools/Sys/GetEnv.hpp"
-
 using ::mlir::triton::gpu::MemDescType;
 
 namespace {
@@ -329,7 +327,7 @@ private:
 // element-wise LDS read (or the register transpose in front of it) for a
 // V tile that is stored once in its natural [k, n] order.
 //
-// Opt-in: TRITON_HCU_DS_READ_M32X16=1.
+// Opt-in per kernel: the `lds_dot_operands` launch option marks the module.
 class LocalLoadDsReadM32x16OpConversion
     : public ConvertOpToLLVMPattern<triton::gpu::LocalLoadOp> {
 public:
@@ -343,11 +341,9 @@ public:
   LogicalResult
   matchAndRewrite(triton::gpu::LocalLoadOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    // Opt-in per kernel (the `tle_lds_dot_operands` launch option marks the
-    // module) or globally through the environment.
+    // Opt-in per kernel: the `lds_dot_operands` launch option marks the module.
     auto mod = op->getParentOfType<ModuleOp>();
-    if (!triton::tools::getBoolEnv("TRITON_HCU_DS_READ_M32X16") &&
-        !(mod && mod->hasAttr("hcu.ds_read_m32x16")))
+    if (!mod || !mod->hasAttr("hcu.ds_read_m32x16"))
       return failure();
     if (!targetInfo.getArch().starts_with("gfx938"))
       return failure();

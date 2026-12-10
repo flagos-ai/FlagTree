@@ -85,11 +85,11 @@ class HIPOptions:
     # See the option's description in Passes.td.
     fold_load_to_dot_operand: bool = False
     # Read a natural-order LDS tile back as a dot operand without a staging copy:
-    # runs the generic dot-operand pass (which retags a TLE local buffer for the
-    # transposed read) ahead of HCU's own, and lets PV read the tile through
-    # ds_read_m32x16. Only kernels that keep their KV tile in a tle.gpu.alloc
-    # buffer benefit; for the rest the generic pass is a no-op or a loss.
-    tle_lds_dot_operands: bool = False
+    # runs the generic dot-operand pass (which retags the buffer for the
+    # transposed read) ahead of HCU's own, and lets the read go through
+    # ds_read_m32x16. Only a kernel that keeps the tile in LDS benefits; for the
+    # rest the generic pass is a no-op or a loss.
+    lds_dot_operands: bool = False
     # Use the gfx938 scheduling model. Helps a peeled single-block attention
     # body, but loses 27-36% on other launch shapes, so it stays per-kernel.
     gfx938_sched_model_v2: bool = False
@@ -483,7 +483,7 @@ class HIPBackend(BaseBackend):
         passes.ttgpuir.add_remove_layout_conversions(pm)
         if options.optimize_epilogue:
             hcu.passes.ttgpuir.add_optimize_epilogue(pm)
-        if options.tle_lds_dot_operands:
+        if options.lds_dot_operands:
             passes.ttgpuir.add_optimize_dot_operands(pm, False)
             mod.set_attr("hcu.ds_read_m32x16", ir.builder(mod.context).get_unit_attr())
         hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch, options.fold_load_to_dot_operand)
