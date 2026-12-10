@@ -784,12 +784,10 @@ public:
     // those ops are lowered, remove their dead block arguments and captures
     // before erasing the defining pipe.create ops (mirrors the NVWS lowering).
     RewritePatternSet patterns(&getContext());
-    ttg::WarpSpecializeOp::getCanonicalizationPatterns(patterns,
-                                                       &getContext());
+    ttg::WarpSpecializeOp::getCanonicalizationPatterns(patterns, &getContext());
     SmallVector<Operation *> warpSpecializations;
-    mod.walk([&](ttg::WarpSpecializeOp ws) {
-      warpSpecializations.push_back(ws);
-    });
+    mod.walk(
+        [&](ttg::WarpSpecializeOp ws) { warpSpecializations.push_back(ws); });
     GreedyRewriteConfig config;
     config.setStrictness(GreedyRewriteStrictness::ExistingOps);
     if (failed(applyOpPatternsGreedily(

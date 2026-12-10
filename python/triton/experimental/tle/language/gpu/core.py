@@ -255,8 +255,9 @@ def _as_call_args(args):
             # the whole tuple as one constexpr instead; that routes it through
             # the constexpr arg channel and keeps the leaves intact through
             # unpacking/indexing in the callee.
-            if all(isinstance(item, constexpr) for item in values) and any(
-                    not isinstance(item.value, (bool, int, float, tl.tensor)) for item in values):
+            if all(isinstance(item, constexpr)
+                   for item in values) and any(not isinstance(item.value, (bool, int, float, tl.tensor))
+                                               for item in values):
                 return tl.constexpr(rebuilt)
             return rebuilt
         if isinstance(arg, (tl.dtype, float, int, bool, str, builtins.tuple)) or isinstance(

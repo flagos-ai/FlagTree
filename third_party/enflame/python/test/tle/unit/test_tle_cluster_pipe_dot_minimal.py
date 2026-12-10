@@ -59,8 +59,7 @@ import triton.language as tl
 import triton.experimental.tle.language as tle
 
 # cluster_x = N axis (2), cluster_y = M axis (2) -> cluster_dims (2,2,1), 4 CTAs.
-BLOCK_CLUSTER_MESH_2X2 = tle.device_mesh(
-    {"block_cluster": [("cluster_x", 2), ("cluster_y", 2)]})
+BLOCK_CLUSTER_MESH_2X2 = tle.device_mesh({"block_cluster": [("cluster_x", 2), ("cluster_y", 2)]})
 
 
 # ===========================================================================
@@ -72,8 +71,10 @@ BLOCK_CLUSTER_MESH_2X2 = tle.device_mesh(
 def _min_producer(
     a_ptr,
     b_ptr,
-    a_w0, a_w1,
-    b_w0, b_w1,
+    a_w0,
+    a_w1,
+    b_w0,
+    b_w1,
     M,
     N,
     K,
@@ -155,8 +156,10 @@ def _min_producer(
 @triton.jit
 def _min_consumer(
     c_ptr,
-    a_r0, a_r1,
-    b_r0, b_r1,
+    a_r0,
+    a_r1,
+    b_r0,
+    b_r1,
     M,
     N,
     stride_cm,
@@ -243,17 +246,17 @@ def _min_kernel(
     NUM_STAGES: tl.constexpr,
 ):
     # program_id(0) = N axis, program_id(1) = M axis; grid=(1,1) -> 4 CTAs.
-    rank_x = tl.program_id(0) % CLUSTER_N   # N-axis rank, [0, CLUSTER_N)
-    rank_y = tl.program_id(1) % CLUSTER_M   # M-axis rank, [0, CLUSTER_M)
+    rank_x = tl.program_id(0) % CLUSTER_N  # N-axis rank, [0, CLUSTER_N)
+    rank_y = tl.program_id(1) % CLUSTER_M  # M-axis rank, [0, CLUSTER_M)
     hw_linear = rank_x + rank_y * CLUSTER_N
 
     # One A buffer + one B buffer per CTA (DSM).  A slabs are sharded along
     # cluster_y, B slabs along cluster_x; per-slab selection is done with
     # tle.remote + local_ptr, not by allocating one buffer per slab.
-    a_buf = tle.gpu.alloc([NUM_STAGES, BLOCK_SIZE_M, BLOCK_SIZE_K], dtype=tl.float16, layout=None,
-                          scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    b_buf = tle.gpu.alloc([NUM_STAGES, BLOCK_SIZE_K, BLOCK_SIZE_N], dtype=tl.float16, layout=None,
-                          scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    a_buf = tle.gpu.alloc([NUM_STAGES, BLOCK_SIZE_M, BLOCK_SIZE_K], dtype=tl.float16, layout=None, scope=tle.gpu.smem,
+                          nv_mma_shared_layout=False)
+    b_buf = tle.gpu.alloc([NUM_STAGES, BLOCK_SIZE_K, BLOCK_SIZE_N], dtype=tl.float16, layout=None, scope=tle.gpu.smem,
+                          nv_mma_shared_layout=False)
 
     # 2 A pipes (one per M-rank) + 2 B pipes (one per N-rank).  The NAME keeps the
     # same-buffer pipes distinct; each is produced by exactly one CTA.
@@ -271,21 +274,48 @@ def _min_kernel(
         [
             # Default partition: 4 compute warps.
             (_min_consumer, (
-                c_ptr, a_r0, a_r1, b_r0, b_r1,
-                M, N, stride_cm, stride_cn, rank_x, rank_y,
+                c_ptr,
+                a_r0,
+                a_r1,
+                b_r0,
+                b_r1,
+                M,
+                N,
+                stride_cm,
+                stride_cn,
+                rank_x,
+                rank_y,
                 tl.constexpr(mesh),
-                tl.constexpr(BLOCK_SIZE_M), tl.constexpr(BLOCK_SIZE_N), tl.constexpr(BLOCK_SIZE_K),
+                tl.constexpr(BLOCK_SIZE_M),
+                tl.constexpr(BLOCK_SIZE_N),
+                tl.constexpr(BLOCK_SIZE_K),
                 tl.constexpr(K_LOOP),
             )),
             # Worker partition: 1 data-movement warp.
             (_min_producer, (
-                a_ptr, b_ptr, a_w0, a_w1, b_w0, b_w1,
-                M, N, K,
-                stride_am, stride_ak, stride_bk, stride_bn,
-                rank_x, rank_y, hw_linear,
+                a_ptr,
+                b_ptr,
+                a_w0,
+                a_w1,
+                b_w0,
+                b_w1,
+                M,
+                N,
+                K,
+                stride_am,
+                stride_ak,
+                stride_bk,
+                stride_bn,
+                rank_x,
+                rank_y,
+                hw_linear,
                 tl.constexpr(mesh),
-                tl.constexpr(BLOCK_SIZE_M), tl.constexpr(BLOCK_SIZE_N), tl.constexpr(BLOCK_SIZE_K),
-                tl.constexpr(CLUSTER_M), tl.constexpr(CLUSTER_N), tl.constexpr(K_LOOP),
+                tl.constexpr(BLOCK_SIZE_M),
+                tl.constexpr(BLOCK_SIZE_N),
+                tl.constexpr(BLOCK_SIZE_K),
+                tl.constexpr(CLUSTER_M),
+                tl.constexpr(CLUSTER_N),
+                tl.constexpr(K_LOOP),
             )),
         ],
         [1],  # worker_num_warps -> 4 compute + 1 producer = ThreadDim 5
@@ -309,7 +339,7 @@ class TestTLEClusterPipeDotMinimal:
         m = cluster_m * bm  # 256
         n = cluster_n * bn  # 256
         k = 512
-        k_loop = k // bk    # 4 rounds
+        k_loop = k // bk  # 4 rounds
         assert (m, n, k_loop) == (256, 256, 4)
         assert k_loop > num_stages  # ring buffer is actually recycled
 
@@ -319,23 +349,24 @@ class TestTLEClusterPipeDotMinimal:
         b = torch.randn((k, n), device="cuda", dtype=torch.float16)
         c = torch.empty((m, n), device="cuda", dtype=torch.float16)
 
-        launch_args = dict(
-            mesh=BLOCK_CLUSTER_MESH_2X2,
-            BLOCK_SIZE_M=bm,
-            BLOCK_SIZE_N=bn,
-            BLOCK_SIZE_K=bk,
-            CLUSTER_M=cluster_m,
-            CLUSTER_N=cluster_n,
-            K_LOOP=k_loop,
-            NUM_STAGES=num_stages,
-            num_ctas=1,     # cluster size is inferred from the mesh
-            num_warps=4,    # 4 compute warps; +1 producer warp = ThreadDim 5
-        )
+        launch_args = dict(mesh=BLOCK_CLUSTER_MESH_2X2, BLOCK_SIZE_M=bm, BLOCK_SIZE_N=bn, BLOCK_SIZE_K=bk,
+                           CLUSTER_M=cluster_m, CLUSTER_N=cluster_n, K_LOOP=k_loop, NUM_STAGES=num_stages,
+                           num_ctas=1,  # cluster size is inferred from the mesh
+                           num_warps=4,  # 4 compute warps; +1 producer warp = ThreadDim 5
+                           )
         ptr_args = (
-            a, b, c, m, n, k,
-            a.stride(0), a.stride(1),
-            b.stride(0), b.stride(1),
-            c.stride(0), c.stride(1),
+            a,
+            b,
+            c,
+            m,
+            n,
+            k,
+            a.stride(0),
+            a.stride(1),
+            b.stride(0),
+            b.stride(1),
+            c.stride(0),
+            c.stride(1),
         )
 
         _min_kernel[grid](*ptr_args, **launch_args)
