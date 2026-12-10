@@ -7,15 +7,10 @@
 
 template <typename T>
 __aiv__ __attribute__((always_inline)) void
-copy_gm_to_ub(__gm__ T *gm_ptr, __ubuf__ T *ub_ptr, uint16_t burst_cnt,
-              uint32_t burst_len, uint32_t src_gap, uint32_t dst_gap) {
-  if constexpr (sizeof(T) == 1) {
-    INTRINSIC(copy_gm_to_ubuf_align_b8, ub_ptr, gm_ptr, 0, burst_cnt, burst_len,
-              0, 0, src_gap, dst_gap);
-  } else {
-    INTRINSIC(copy_gm_to_ubuf_align_b16, ub_ptr, gm_ptr, 0, burst_cnt,
-              burst_len, 0, 0, src_gap, dst_gap);
-  }
+copy_gm_to_ub_b16(__gm__ T *gm_ptr, __ubuf__ T *ub_ptr, uint16_t burst_cnt,
+                  uint32_t burst_len, uint32_t src_gap, uint32_t dst_gap) {
+  INTRINSIC(copy_gm_to_ubuf_align_b16, ub_ptr, gm_ptr, 0, burst_cnt, burst_len,
+            0, 0, src_gap, dst_gap);
 }
 
 // Generic row gather: out row i <- src row index[i]. Both src rows and the
@@ -33,9 +28,7 @@ gather_gm_to_ub_impl(memref_t<__gm__ T, 2> *src,
   uint32_t row_bytes = static_cast<uint32_t>(cols * sizeof(T));
   int64_t idx_stride = index->strides[0];
   int64_t dst_stride = dst->strides[0];
-  // UB burst gaps count 32-byte blocks after the implicitly padded row.
-  uint32_t dst_gap =
-      static_cast<uint32_t>((dst_stride - cols) * sizeof(T) / 32);
+  uint32_t dst_gap = static_cast<uint32_t>((dst_stride - cols) * sizeof(T));
 
   for (int64_t i = 0; i < tile_size;) {
     int64_t row = static_cast<int64_t>(gm_idx[i * idx_stride]);
@@ -45,25 +38,17 @@ gather_gm_to_ub_impl(memref_t<__gm__ T, 2> *src,
 
     if (i + 1 < tile_size &&
         static_cast<int64_t>(gm_idx[(i + 1) * idx_stride]) == row + 1) {
-      copy_gm_to_ub(src_row, dst_row, 2, row_bytes, 0, dst_gap);
+      copy_gm_to_ub_b16(src_row, dst_row, 2, row_bytes, 0, dst_gap);
       i += 2;
       continue;
     }
 
-    copy_gm_to_ub(src_row, dst_row, 1, row_bytes, 0, 0);
+    copy_gm_to_ub_b16(src_row, dst_row, 1, row_bytes, 0, 0);
     i += 1;
   }
 }
 
 extern "C" {
-
-__aiv__ __attribute__((always_inline)) void
-_mlir_ciface_custom_gather_gm_to_ub_i8(memref_t<__gm__ int8_t, 2> *src,
-                                       memref_t<__gm__ int32_t, 2> *index,
-                                       int64_t tile_size, int64_t cols,
-                                       memref_t<__ubuf__ int8_t, 2> *dst) {
-  gather_gm_to_ub_impl<int8_t>(src, index, tile_size, cols, dst);
-}
 
 __aiv__ __attribute__((always_inline)) void
 _mlir_ciface_custom_gather_gm_to_ub_half(memref_t<__gm__ half, 2> *src,

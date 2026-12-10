@@ -183,8 +183,8 @@ __builtin_scatter_store(dst, value, index, bound: tl.int64, dim, dst_stride: tl.
 | 算子名 | 签名（省略 `out`） | symbol | 关键约束 |
 |--------|--------------------|--------|----------|
 | `duplicate_bitwise_mask` | `(scalar_value, mask, repeat_times, dst_block_stride, dst_repeat_stride)` | `custom_duplicate_bitwise_mask_{half,bf16,float}` | 对应 Ascend C `Duplicate`，仅支持 mask 逐比特模式 |
-| `gather_gm_to_l1` | `(src, index, tile_size, D)` | `custom_gather_gm_to_l1_<dtype>` | int8/fp16/bf16；`src` 行连续 2D GM，`index` 为 `(N, 1)` int32；`out` 为 4D L1/CBUF，含 ND2NZ 转换 |
-| `gather_gm_to_ub` | `(src, index, tile_size, D)` | `custom_gather_gm_to_ub_<dtype>` | int8/fp16/bf16；`out` 为 2D UB，首维 stride ≥ `D`；INT8 多行输出的行宽须补齐到 32 字节的倍数 |
+| `gather_gm_to_l1` | `(src, index, tile_size, D)` | `custom_gather_gm_to_l1_<dtype>` | fp16/bf16；`src` 行连续 2D GM，`index` 为 `(N, 1)` int32；`out` 为 4D L1/CBUF，含 ND2NZ 转换 |
+| `gather_gm_to_ub` | `(src, index, tile_size, D)` | `custom_gather_gm_to_ub_<dtype>` | fp16/bf16；`out` 为 2D UB，首维 stride ≥ `D` |
 | `gather_mask_builtin_pattern` | `(src0, src1_pattern, reduce_mode, mask, src0_block_stride, repeat_times, src0_repeat_stride, src1_repeat_stride)` | `custom_gather_mask_builtin_pattern_<dtype>` | 对应 `GatherMask`，内置固定 pattern；`out=[dst, rsvd_cnt]` |
 | `gather_mask_custom_pattern` | 同上（`src1_pattern` 为用户 tensor） | `custom_gather_mask_custom_pattern_<dtype>` | 用户自定义 pattern；`out=[dst, rsvd_cnt]` |
 | `pair_reduce_sum_continuous_mask` | `(src, repeat_times, mask, dst_rep_stride, src_blk_stride, src_rep_stride)` | `custom_pair_reduce_sum_continuous_mask_{half,float}` | 对应 `PairReduceSum`，仅 mask 连续模式；`out` dtype 须与 `src` 一致 |

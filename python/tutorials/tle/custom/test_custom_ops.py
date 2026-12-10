@@ -7,8 +7,8 @@ Ascend custom op per-op correctness tests
 Minimal standalone correctness checks for every op registered in
 custom_ops.bc, one group per op:
 
-  - gather_gm_to_l1      (int8 / fp16 / bf16): verified through a following tl.dot
-  - gather_gm_to_ub      (int8 / fp16 / bf16): verified by storing the result to GM
+  - gather_gm_to_l1      (fp16 / bf16): verified through a following tl.dot
+  - gather_gm_to_ub      (fp16 / bf16): verified by storing the result to GM
   - sort_1d_pack         (all three sort paths BASE / S4096_K129_512 /
                           S4096_K1_128_K2048, plus an index_offset case)
   - merge_exhaust_sort4  (4-way / 2-way / 3-way with a hole way)
@@ -127,7 +127,6 @@ def gather_gm_to_ub_store_kernel(
     TILE_SIZE: tl.constexpr,
     D: tl.constexpr,
     DTYPE: tl.constexpr,
-    PAD_COLS: tl.constexpr = 0,
 ):
     src_2d = tl.make_block_ptr(
         base=src,
@@ -145,7 +144,7 @@ def gather_gm_to_ub_store_kernel(
         block_shape=(TILE_SIZE, 1),
         order=(1, 0),
     )
-    tile_v = tl.full((TILE_SIZE, D + PAD_COLS), 0, DTYPE)
+    tile_v = tl.full((TILE_SIZE, D), 0, DTYPE)
     tile_v = tle_raw.call(
         "ascend_gather_gm_to_ub",
         src_2d,
@@ -157,10 +156,10 @@ def gather_gm_to_ub_store_kernel(
 
     output_2d = tl.make_block_ptr(
         base=output,
-        shape=(TILE_SIZE, D + PAD_COLS),
-        strides=(D + PAD_COLS, 1),
+        shape=(TILE_SIZE, D),
+        strides=(D, 1),
         offsets=(0, 0),
-        block_shape=(TILE_SIZE, D + PAD_COLS),
+        block_shape=(TILE_SIZE, D),
         order=(1, 0),
     )
     tl.store(output_2d, tile_v)
@@ -407,41 +406,6 @@ def test_gather_gm_to_ub(torch_dtype):
     expected = src[src_index.long(), :]
     torch.testing.assert_close(output.cpu(), expected.cpu(), rtol=0, atol=0)
     print(f"[PASS] gather_gm_to_ub store correctness ({torch_dtype})")
-
-
-def test_int8_gather():
-    # Two 32-byte NZ blocks per row, with both adjacent and repeated indices.
-    width = 64
-    indices = torch.tensor([19, 20, 4, 4, 31, 1, 2, 0, 16, 17, 9, 3, 7, 8, 23, 5], dtype=torch.int32)
-    rng = torch.Generator().manual_seed(1805)
-    src = torch.randint(-128, 128, (NUM_ROWS, width), dtype=torch.int8, generator=rng)
-    query = torch.randint(-128, 128, (TILE_SIZE, width), dtype=torch.int8, generator=rng)
-    src_device, index_device = src.npu(), indices.npu()
-    expected = src[indices.long()]
-    # Exercise packed rows, a two-block UB gap, and a padded short row.
-    for cols, pad_cols in ((width, 0), (width, 64), (16, 16)):
-        src_rows = src[:, :cols].contiguous().npu()
-        output = torch.empty((TILE_SIZE, cols + pad_cols), dtype=torch.int8, device=DEVICE)
-        gather_gm_to_ub_store_kernel[(1, )](src_rows, index_device, output, NUM_ROWS, TILE_SIZE, cols, tl.int8,
-                                            pad_cols, enable_legacy_insert_load_store_for_mix_cv=True)
-        assert torch.equal(output.cpu()[:, :cols], expected[:, :cols])
-
-    dot = torch.empty((TILE_SIZE, TILE_SIZE), dtype=torch.int32, device=DEVICE)
-    gather_gm_to_l1_dot_kernel[(1, )](src_device, index_device, query.npu(), dot, NUM_ROWS, TILE_SIZE, width, tl.int8,
-                                      enable_legacy_insert_load_store_for_mix_cv=True)
-    assert torch.equal(dot.cpu(), (query.long() @ expected.long().T).int())
-
-
-def test_int8_gather_unaligned_ub():
-    import pytest
-
-    src = torch.empty((NUM_ROWS, 16), dtype=torch.int8, device=DEVICE)
-    index = torch.empty(TILE_SIZE, dtype=torch.int32, device=DEVICE)
-    out = torch.empty((TILE_SIZE, 16), dtype=torch.int8, device=DEVICE)
-    with pytest.raises(triton.CompilationError) as exc:
-        gather_gm_to_ub_store_kernel.warmup(src, index, out, NUM_ROWS, TILE_SIZE, 16, tl.int8,
-                                            enable_legacy_insert_load_store_for_mix_cv=True, grid=(1, ))
-    assert "32-byte aligned INT8 output row stride" in str(exc.value.__cause__)
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -721,8 +685,6 @@ def main():
     for torch_dtype, tol in ((torch.float16, 1e-3), (torch.bfloat16, 1e-2)):
         test_gather_gm_to_l1(torch_dtype, tol)
         test_gather_gm_to_ub(torch_dtype)
-    test_int8_gather()
-    test_int8_gather_unaligned_ub()
     test_sort_1d_pack()
     test_merge_exhaust_sort4()
     test_unpack_sort()
