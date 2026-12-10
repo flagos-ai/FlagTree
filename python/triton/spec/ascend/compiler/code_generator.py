@@ -1212,8 +1212,11 @@ class CodeGenerator(ast.NodeVisitor):
         warp_specialize = False
         disable_licm = False
         bind_sub_block = None
+        reorder = False
         tle = importlib.import_module("triton.experimental.tle", package=__package__)
-        if IteratorClass in [language.range, extension.parallel, tle.dsa.pipeline, tle.dsa.parallel]:
+        if IteratorClass in [
+                language.range, tle.language.range, extension.parallel, tle.dsa.pipeline, tle.dsa.parallel
+        ]:
             iterator = IteratorClass(*iter_args, **iter_kwargs)
             # visit iterator arguments
             # note: only `range` iterator is supported now
@@ -1230,6 +1233,7 @@ class CodeGenerator(ast.NodeVisitor):
             flatten = iterator.flatten
             warp_specialize = iterator.warp_specialize
             disable_licm = iterator.disable_licm
+            reorder = _unwrap_if_constexpr(getattr(iterator, "reorder", False))
             if (IteratorClass is extension.parallel):
                 bind_sub_block = iterator.bind_sub_block  # noqa: F841
         elif IteratorClass is range:
@@ -1282,6 +1286,11 @@ class CodeGenerator(ast.NodeVisitor):
                 for_op.set_attr("tt.num_stages", self.builder.get_int32_attr(num_stages))
             if _unwrap_if_constexpr(loop_unroll_factor) is not None:
                 for_op.set_attr("tt.loop_unroll_factor", self.builder.get_int32_attr(loop_unroll_factor))
+                if reorder and knobs.language.reorder_loop_loads:
+                    for_op.set_attr(
+                        "tt.reorder",
+                        self.builder.get_bool_attr(True) if reorder is True else self.builder.get_int32_attr(reorder),
+                    )
             if disallow_acc_multi_buffer:
                 for_op.set_attr("tt.disallow_acc_multi_buffer", self.builder.get_unit_attr())
             if flatten:

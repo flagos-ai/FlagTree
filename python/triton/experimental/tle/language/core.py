@@ -1,5 +1,28 @@
 # flagtree tle
+import builtins
+
 import triton.language.core as tl
+
+
+class range(tl.range):
+    """
+    Behaves exactly like ``tl.range`` but adds TLE's ``reorder`` hint.
+
+    ``reorder`` only takes effect with ``loop_unroll_factor``. ``True`` issues
+    every unrolled iteration's loads as early as possible. An integer ``k >= 1``
+    keeps them at most ``k`` iterations ahead of the compute that consumes them.
+    """
+
+    def __init__(self, arg1, arg2=None, step=None, num_stages=None, loop_unroll_factor=None,
+                 disallow_acc_multi_buffer=False, flatten=False, warp_specialize=False, disable_licm=False,
+                 reorder=False):
+        super().__init__(arg1, arg2, step, num_stages, loop_unroll_factor, disallow_acc_multi_buffer, flatten,
+                         warp_specialize, disable_licm)
+        reorder = tl._unwrap_if_constexpr(reorder)
+        if not (isinstance(reorder, builtins.bool) or (isinstance(reorder, builtins.int) and reorder >= 1)):
+            raise ValueError(f"tle.range: reorder must be a bool or an int >= 1, got {reorder!r}")
+        self.reorder = reorder
+
 
 # -----------------------
 # Non-Atomic Memory Operations

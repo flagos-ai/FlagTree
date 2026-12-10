@@ -8,6 +8,9 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/Transforms/Passes.h"
+#ifdef __FLAGTREE_REORDER_LOOP_LOADS__
+#include "tle/dialect/include/Transforms/ReorderLoopLoads.h"
+#endif // __FLAGTREE_REORDER_LOOP_LOADS__
 #include "llvm/Support/Debug.h"
 
 namespace mlir::triton {
@@ -46,9 +49,29 @@ public:
     auto ctx = getOperation()->getContext();
     for (auto loop : loops) {
       auto unrollFactor = getUnrollFactorOrDefault(loop);
+#ifdef __FLAGTREE_REORDER_LOOP_LOADS__
+      std::optional<int64_t> reorderDistance =
+          tle::getReorderLoopLoadsDistance(loop);
+      tle::removeReorderLoopLoadsAttr(loop);
+      Block *parentBlock = loop->getBlock();
+      Operation *opBeforeLoop = loop->getPrevNode(); // may be nullptr
+      Operation *opAfterLoop = loop->getNextNode();  // at worst the terminator
+#endif // __FLAGTREE_REORDER_LOOP_LOADS__
       loop->removeAttr(loopUnrollFactorAttrName);
       LDBG("Unrolling loop by " << unrollFactor << " times\n" << loop);
+#ifdef __FLAGTREE_REORDER_LOOP_LOADS__
+      auto annotate = [](unsigned i, Operation *op, OpBuilder b) {
+        tle::annotateUnrolledIteration(i, op, b);
+      };
+      auto resultLoops = reorderDistance
+                             ? loopUnrollByFactor(loop, unrollFactor, annotate)
+                             : loopUnrollByFactor(loop, unrollFactor);
+      if (reorderDistance)
+        tle::reorderLoopLoadsAfterUnroll(parentBlock, opBeforeLoop, opAfterLoop,
+                                         *reorderDistance);
+#else
       auto resultLoops = loopUnrollByFactor(loop, unrollFactor);
+#endif // __FLAGTREE_REORDER_LOOP_LOADS__
       // Do not pipeline the epilog loop.
       if (succeeded(resultLoops) && resultLoops->epilogueLoopOp) {
         (*resultLoops->epilogueLoopOp)

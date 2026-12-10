@@ -1249,14 +1249,17 @@ class CodeGenerator(ast.NodeVisitor):
         flatten = False
         warp_specialize = False
         disable_licm = False
+        reorder = False
         # flagtree tle
         try:
             from ..experimental.tle import language as tle
+            tle_range = tle.range
             tle_pipeline = tle.gpu.pipeline
         except ImportError:
+            tle_range = None
             tle_pipeline = None
 
-        if IteratorClass in [language.range, tle_pipeline]:
+        if IteratorClass in [language.range, tle_range, tle_pipeline]:
             iterator = IteratorClass(*iter_args, **iter_kwargs)
             # visit iterator arguments
             # note: only `range` iterator is supported now
@@ -1270,6 +1273,7 @@ class CodeGenerator(ast.NodeVisitor):
             flatten = iterator.flatten
             warp_specialize = iterator.warp_specialize
             disable_licm = iterator.disable_licm
+            reorder = _unwrap_if_constexpr(getattr(iterator, "reorder", False))
         elif IteratorClass is range:
             # visit iterator arguments
             # note: only `range` iterator is supported now
@@ -1320,6 +1324,11 @@ class CodeGenerator(ast.NodeVisitor):
                 for_op.set_attr("tt.num_stages", self.builder.get_int32_attr(num_stages))
             if _unwrap_if_constexpr(loop_unroll_factor) is not None:
                 for_op.set_attr("tt.loop_unroll_factor", self.builder.get_int32_attr(loop_unroll_factor))
+                if reorder and knobs.language.reorder_loop_loads:
+                    for_op.set_attr(
+                        "tt.reorder",
+                        self.builder.get_bool_attr(True) if reorder is True else self.builder.get_int32_attr(reorder),
+                    )
             if disallow_acc_multi_buffer:
                 for_op.set_attr("tt.disallow_acc_multi_buffer", self.builder.get_unit_attr())
             if flatten:

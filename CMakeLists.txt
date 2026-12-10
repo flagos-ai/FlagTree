@@ -70,6 +70,8 @@ endif()
 if(FLAGTREE_TLE)
   add_definitions(-D__TLE__)
   list(APPEND LLVM_TABLEGEN_FLAGS -D__TLE__)
+  add_definitions(-D__FLAGTREE_REORDER_LOOP_LOADS__)
+  set(FLAGTREE_REORDER_LOOP_LOADS_ENABLED ON)
 endif()
 
 # FLAGTREE SPEC LIB GET FUNC
