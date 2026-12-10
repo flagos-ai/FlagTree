@@ -233,6 +233,6 @@ jobs:
           # Run after the parallel suite and use only the first assigned GPU.
           visible_devices=${!GPU_ENV_VAR:-0}
           env "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP" python3 \
-            third_party/flagmega/examples/02-qwen3-1.7b-bf16/performance_gate.py \
+            third_party/flagmega/examples/02-qwen3-1.7b-bf16/benchmark/performance_gate.py \
             --candidate-revision "$(git rev-parse HEAD)" \
             --candidate-flagmega "$(git -C third_party/flagmega rev-parse HEAD)"
