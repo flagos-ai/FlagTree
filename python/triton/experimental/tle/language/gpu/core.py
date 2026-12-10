@@ -1636,14 +1636,18 @@ def copy(
         raise ValueError("copy other requires a mask: it is the fill value of the lanes the mask excludes")
 
     if tle_semantic.COMMON_IR_ENABLED:
+        from triton._flagtree_backend import FLAGTREE_BACKEND
+
+        backend = getattr(getattr(_semantic.builder, "options", None), "backend_name", None)
         if is_async:
             # Only backends with an async global-to-shared lowering support
             # is_async through CommonIR tile.copy (CUDA cp.async, Iluvatar SME G2S).
-            backend = getattr(getattr(_semantic.builder, "options", None), "backend_name", None)
             if backend not in ("cuda", "corex"):
                 raise ValueError("GPU CommonIR copy does not support explicit async transport")
-        options = getattr(_semantic.builder, "options", None)
-        supports_masked_copy = mthreads_enabled or getattr(options, "backend_name", None) in ("cuda", "gcu", "maca")
+        # HCU shares the hip target name with AMD. Masked tile.copy has no async marker.
+        supports_masked_copy = (mthreads_enabled or backend in ("cuda", "gcu", "maca") or
+                                (backend == "hip" and FLAGTREE_BACKEND == "hcu") or
+                                (backend == "corex" and not is_async))
         if other is not None and not supports_masked_copy:
             raise ValueError("GPU CommonIR copy does not yet support other")
         if mask is not None and not supports_masked_copy:
