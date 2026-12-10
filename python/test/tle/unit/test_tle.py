@@ -394,12 +394,18 @@ class TestCopyFrontend:
             tle.gpu.copy(desc, buffer, [16], mask=mask, other=float("-inf"), _semantic=semantic)
 
     @pytest.mark.skip_if_tle_unsupported("gpu.copy")
-    def test_copy_other_rejects_common_ir(self, monkeypatch):
+    def test_copy_other_rejects_unsupported_common_ir_backend(self, monkeypatch):
+        from types import SimpleNamespace
+        from triton import _flagtree_backend
         from triton.experimental.tle.language.gpu import core
 
         monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", True)
+        monkeypatch.setattr(_flagtree_backend, "FLAGTREE_BACKEND", "amd")
+        monkeypatch.setattr(core.mthreads_common, "enabled", lambda: False)
+        monkeypatch.setattr(core.iluvatar_copy, "enabled", lambda: False)
         src = self._make_global_tensor()
         buffer, semantic = self._make_copy_buffer()
+        semantic.builder.options = SimpleNamespace(backend_name="hip")
 
         with pytest.raises(ValueError, match="GPU CommonIR copy does not yet support other"):
             tle.gpu.copy(src, buffer, [16], mask=True, other=float("-inf"), _semantic=semantic)
