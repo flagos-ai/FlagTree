@@ -694,35 +694,22 @@ _ND2NZ_SUFFIX_BY_DTYPE = {
     tl.bfloat16: "b16",
     tl.int16: "b16",
     tl.uint16: "b16",
-    tl.int32: "b32",
-    tl.uint32: "b32",
-    tl.float32: "b32",
 }
 
 _LOAD_DATA_SUFFIX_BY_DTYPE = {
     tl.int8: "s8",
-    tl.uint8: "u8",
-    tl.float16: "f16",
     tl.bfloat16: "bf16",
-    tl.int16: "f16",
-    tl.uint16: "f16",
-    tl.float32: "f32",
 }
 
 _LOAD_DATA_TRANSPOSE_SUFFIX_BY_DTYPE = {
     tl.int8: "s8",
-    tl.uint8: "u8",
-    tl.float16: "f16",
     tl.bfloat16: "bf16",
-    tl.float32: "f32",
 }
 
 _FIXPIPE_SUFFIX_BY_SRC_AND_QUANT = {
     (tl.int32, 0): "s32_noquant",
     (tl.int32, 11): "s32_deqf16",
     (tl.float32, 0): "f32_noquant",
-    (tl.float32, 1): "f32_f322f16",
-    (tl.float32, 16): "f32_f322bf16",
 }
 
 def _check_bool_arg(value, arg_name, op_name):
@@ -737,7 +724,7 @@ class data_copy_gm2l1_nd2nz:
     Matches CANN 9.1 `dav_c220/kernel_operator_data_copy_impl.h`
     DataCopyGM2L1ND2NZImplBase. `src` is a 64-bit GM byte address; `out` is a
     required 1D..4D L1 (#cbuf) tensor (or subview) of int8/uint8/fp16/bf16/
-    int16/uint16/int32/uint32/fp32 elements. The 8 remaining parameters match
+    int16/uint16 elements. The 8 remaining parameters match
     `AscendC::Nd2NzParams` in declaration order, types, and units.
 
     Declared with pipe=PIPE_MTE1 so BiShengIR preserves the L1 (#cbuf) output
@@ -893,28 +880,6 @@ class mmad_s8:
 
 
 @al.register_custom_op
-class mmad_f16:
-    """AscendC Mmad<float, half, half>(dstL0C, fmL0A, filterL0B, MmadParams).
-
-    Matches CANN 9.1 `dav_c220/kernel_operator_mm_impl.h` MmadCal. `fm` and
-    `filter` are 32-bit L0A/L0B byte offsets; `out` is a required 1D..3D fp32
-    L0C (#cc) tensor. Parameter order matches `AscendC::MmadParams`.
-    """
-
-    core = al.CORE.CUBE
-    pipe = al.PIPE.PIPE_M
-    mode = al.MODE.SIMD
-
-    def __init__(self, fm: tl.uint32, filter: tl.uint32, m: tl.uint16, n: tl.uint16, k: tl.uint16, isBias: tl.int1,
-                 fmOffset: tl.int32, enSsparse: tl.int1, enWinogradA: tl.int1, enWinogradB: tl.int1, unitFlag: tl.uint8,
-                 kDirectionAlign: tl.int1, cmatrixSource: tl.int1, cmatrixInitVal: tl.int1, out=None):
-        rank = _validate_mmad_common("mmad_f16", tl.float32, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB,
-                                     kDirectionAlign, cmatrixSource, cmatrixInitVal, out)
-        self.symbol = f"custom_mmad_f16_r{rank}"
-        self.bitcode = CUSTOM_OPS_BITCODE
-
-
-@al.register_custom_op
 class mmad_bf16:
     """AscendC Mmad<float, bfloat16_t, bfloat16_t>(dstL0C, fmL0A, filterL0B, MmadParams).
 
@@ -937,28 +902,6 @@ class mmad_bf16:
 
 
 @al.register_custom_op
-class mmad_f32:
-    """AscendC Mmad<float, float, float>(dstL0C, fmL0A, filterL0B, MmadParams).
-
-    Matches CANN 9.1 `dav_c220/kernel_operator_mm_impl.h` MmadCal. `fm` and
-    `filter` are 32-bit L0A/L0B byte offsets; `out` is a required 1D..3D fp32
-    L0C (#cc) tensor. Parameter order matches `AscendC::MmadParams`.
-    """
-
-    core = al.CORE.CUBE
-    pipe = al.PIPE.PIPE_M
-    mode = al.MODE.SIMD
-
-    def __init__(self, fm: tl.uint32, filter: tl.uint32, m: tl.uint16, n: tl.uint16, k: tl.uint16, isBias: tl.int1,
-                 fmOffset: tl.int32, enSsparse: tl.int1, enWinogradA: tl.int1, enWinogradB: tl.int1, unitFlag: tl.uint8,
-                 kDirectionAlign: tl.int1, cmatrixSource: tl.int1, cmatrixInitVal: tl.int1, out=None):
-        rank = _validate_mmad_common("mmad_f32", tl.float32, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB,
-                                     kDirectionAlign, cmatrixSource, cmatrixInitVal, out)
-        self.symbol = f"custom_mmad_f32_r{rank}"
-        self.bitcode = CUSTOM_OPS_BITCODE
-
-
-@al.register_custom_op
 class fixpipe_l0c2gm:
     """AscendC Fixpipe<DstT, SrcT, CFG_ROW_MAJOR>(dstGM, srcL0C, FixpipeParamsV220).
 
@@ -967,8 +910,6 @@ class fixpipe_l0c2gm:
       - (int32 L0C, QuantMode.NO_QUANT=0)   -> int32 GM
       - (int32 L0C, QuantMode.DEQF16=11)    -> float16 GM (scalar deqScalar)
       - (float32 L0C, QuantMode.NO_QUANT=0) -> float32 GM
-      - (float32 L0C, QuantMode.F322F16=1)  -> float16 GM
-      - (float32 L0C, QuantMode.F322BF16=16)-> bfloat16 GM
 
     `dst` is a 64-bit GM byte address; `src` is a 1D..3D L0C (#cc) tensor.
     The remaining 12 arguments expose every `AscendC::FixpipeParamsV220` field

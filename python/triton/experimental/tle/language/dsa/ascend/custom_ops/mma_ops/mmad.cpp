@@ -51,9 +51,7 @@ mmad_impl(uint32_t fm, uint32_t filter, uint16_t m, uint16_t n, uint16_t k,
   DEFINE_MMAD_OP(SUFFIX, DST_T, IN_T, 3)
 
 DEFINE_MMAD_ALL_RANKS(s8, int32_t, int8_t)
-DEFINE_MMAD_ALL_RANKS(f16, float, half)
 DEFINE_MMAD_ALL_RANKS(bf16, float, bfloat16_t)
-DEFINE_MMAD_ALL_RANKS(f32, float, float)
 
 #undef DEFINE_MMAD_ALL_RANKS
 #undef DEFINE_MMAD_OP

@@ -62,8 +62,6 @@ fixpipe_l0c2gm_impl(uint64_t dst, memref_t<__cc__ SrcT, Rank> *src,
 DEFINE_FIXPIPE_ALL_RANKS(s32_noquant, int32_t, int32_t, QuantMode_t::NoQuant)
 DEFINE_FIXPIPE_ALL_RANKS(s32_deqf16, half, int32_t, QuantMode_t::DEQF16)
 DEFINE_FIXPIPE_ALL_RANKS(f32_noquant, float, float, QuantMode_t::NoQuant)
-DEFINE_FIXPIPE_ALL_RANKS(f32_f322f16, half, float, QuantMode_t::F322F16)
-DEFINE_FIXPIPE_ALL_RANKS(f32_f322bf16, bfloat16_t, float, QuantMode_t::F322BF16)
 
 #undef DEFINE_FIXPIPE_ALL_RANKS
 #undef DEFINE_FIXPIPE_OP

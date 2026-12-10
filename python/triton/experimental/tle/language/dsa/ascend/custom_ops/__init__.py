@@ -4,8 +4,6 @@
 # Enum constants
 from .common import (
     QUANT_MODE_DEQF16,
-    QUANT_MODE_F322BF16,
-    QUANT_MODE_F322F16,
     QUANT_MODE_NO_QUANT,
     QuantMode,
     SORT_IMPL_BASE,
@@ -29,8 +27,6 @@ from .registry import (
     load_data_l12l0b_transpose,
     merge_exhaust_sort4,
     mmad_bf16,
-    mmad_f16,
-    mmad_f32,
     mmad_s8,
     mrgsort,
     pair_reduce_sum_continuous_mask,
@@ -45,9 +41,7 @@ __all__ = [
     "SORT_IMPL_S4096_K1_128_K2048",
     "QuantMode",
     "QUANT_MODE_NO_QUANT",
-    "QUANT_MODE_F322F16",
     "QUANT_MODE_DEQF16",
-    "QUANT_MODE_F322BF16",
     "duplicate_bitwise_mask",
     "gather_gm_to_l1",
     "gather_gm_to_ub",
@@ -67,8 +61,6 @@ __all__ = [
     "load_data_l12l0b",
     "load_data_l12l0b_transpose",
     "mmad_s8",
-    "mmad_f16",
     "mmad_bf16",
-    "mmad_f32",
     "fixpipe_l0c2gm",
 ]

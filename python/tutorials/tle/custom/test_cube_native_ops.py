@@ -7,8 +7,8 @@ Exercises the 1:1 CANN basic_api Cube primitives registered in custom_ops.bc:
   - load_data_l12l0a           (L1 -> L0A)
   - load_data_l12l0b           (L1 -> L0B)
   - load_data_l12l0b_transpose (L1 -> L0B with fractal transpose, INT8 PV)
-  - mmad_s8 / mmad_f16 / mmad_bf16 (L0A x L0B -> compiler-allocated L0C)
-  - fixpipe_l0c2gm             (NoQuant s32/f32, DEQF16, F322F16, F322BF16)
+  - mmad_s8 / mmad_bf16        (L0A x L0B -> compiler-allocated L0C)
+  - fixpipe_l0c2gm             (NoQuant s32/f32, DEQF16)
   - native TLE tile flags and the Fixpipe barrier
   - Mix CV composition with PR #1805 tle.dsa.ascend.rint & saturating INT8 cast
 """
@@ -26,8 +26,6 @@ import triton.language as tl
 import triton.language.extra.cann.extension as al
 from triton.experimental.tle.language.dsa.ascend.custom_ops import (
     QUANT_MODE_DEQF16,
-    QUANT_MODE_F322BF16,
-    QUANT_MODE_F322F16,
     QUANT_MODE_NO_QUANT,
 )
 
@@ -165,18 +163,17 @@ def _cube_s8_gemm_kernel(
 
 
 @triton.jit
-def _cube_f16_bf16_gemm_kernel(
+def _cube_bf16_gemm_kernel(
     A_ptr,
     B_ptr,
     C_ptr,
     M: tl.constexpr,
     N: tl.constexpr,
     K: tl.constexpr,
-    IN_DTYPE: tl.constexpr,
     QUANT_MODE: tl.constexpr,
 ):
-    a_l1 = tle.dsa.alloc([M, K], IN_DTYPE, tle.dsa.ascend.L1)
-    b_l1 = tle.dsa.alloc([N, K], IN_DTYPE, tle.dsa.ascend.L1)
+    a_l1 = tle.dsa.alloc([M, K], tl.bfloat16, tle.dsa.ascend.L1)
+    b_l1 = tle.dsa.alloc([N, K], tl.bfloat16, tle.dsa.ascend.L1)
     c_l0 = tle.dsa.alloc([M, N], tl.float32, tle.dsa.ascend.L0C)
 
     a_t = tle.dsa.to_tensor(a_l1, writable=True)
@@ -223,44 +220,24 @@ def _cube_f16_bf16_gemm_kernel(
     tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 0)
 
     c_t = tle.dsa.to_tensor(c_l0, writable=True)
-    if IN_DTYPE == tl.float16:
-        c_t = tle_raw.call(
-            "ascend_mmad_f16",
-            0,
-            0,
-            M,
-            N,
-            K,
-            False,
-            0,
-            False,
-            False,
-            False,
-            0,
-            False,
-            False,
-            True,
-            out=c_t,
-        )
-    else:
-        c_t = tle_raw.call(
-            "ascend_mmad_bf16",
-            0,
-            0,
-            M,
-            N,
-            K,
-            False,
-            0,
-            False,
-            False,
-            False,
-            0,
-            False,
-            False,
-            True,
-            out=c_t,
-        )
+    c_t = tle_raw.call(
+        "ascend_mmad_bf16",
+        0,
+        0,
+        M,
+        N,
+        K,
+        False,
+        0,
+        False,
+        False,
+        False,
+        0,
+        False,
+        False,
+        True,
+        out=c_t,
+    )
     tle.dsa.to_buffer(c_t, bind_buffer=c_l0)
 
     tle_raw.call(
@@ -507,21 +484,14 @@ def test_cube_s8_gemm_and_fixpipe_modes():
         np.testing.assert_array_equal(actual_f16[:, 128:], np.float16(123.0))
 
 
-def test_cube_f16_bf16_gemm_and_fixpipe():
+def test_cube_bf16_gemm_and_fixpipe():
     gen = torch.Generator().manual_seed(202613)
-    for torch_dtype, tl_dtype, qmode, out_dtype in (
-        (torch.bfloat16, tl.bfloat16, QUANT_MODE_NO_QUANT, torch.float32),
-        (torch.bfloat16, tl.bfloat16, QUANT_MODE_F322BF16, torch.bfloat16),
-        (torch.float16, tl.float16, QUANT_MODE_NO_QUANT, torch.float32),
-        (torch.float16, tl.float16, QUANT_MODE_F322F16, torch.float16),
-    ):
-        a = torch.randn((64, 64), dtype=torch_dtype, generator=gen) * 0.5
-        b = torch.randn((128, 64), dtype=torch_dtype, generator=gen) * 0.5
-        ref = (a.float() @ b.float().T).to(out_dtype)
-        out = torch.empty((64, 128), dtype=out_dtype, device=DEVICE)
-        _cube_f16_bf16_gemm_kernel[(1, )](a.to(DEVICE), b.to(DEVICE), out, 64, 128, 64, tl_dtype, qmode, num_warps=1)
-        atol = 1e-4 if out_dtype == torch.float32 else (5e-2 if out_dtype == torch.bfloat16 else 1e-2)
-        torch.testing.assert_close(out.cpu(), ref, rtol=1e-2, atol=atol)
+    a = torch.randn((64, 64), dtype=torch.bfloat16, generator=gen) * 0.5
+    b = torch.randn((128, 64), dtype=torch.bfloat16, generator=gen) * 0.5
+    ref = a.float() @ b.float().T
+    out = torch.empty((64, 128), dtype=torch.float32, device=DEVICE)
+    _cube_bf16_gemm_kernel[(1, )](a.to(DEVICE), b.to(DEVICE), out, 64, 128, 64, QUANT_MODE_NO_QUANT, num_warps=1)
+    torch.testing.assert_close(out.cpu(), ref, rtol=1e-2, atol=1e-4)
 
 
 def test_cube_paged_pv_transpose():
@@ -679,21 +649,25 @@ def test_cube_custom_op_validation():
     with pytest.raises(AssertionError, match="requires an L1 out buffer"):
         data_copy_gm2l1_nd2nz(0, 1, 16, 32, 0, 32, 16, 1, 0, out=None)
 
+    with pytest.raises(AssertionError, match="does not support dtype"):
+        data_copy_gm2l1_nd2nz(0, 1, 16, 32, 0, 32, 16, 1, 0, out=_FakeTensor((16, 32), tl.float32))
+
     with pytest.raises(AssertionError, match="addrMode=0"):
         load_data_l12l0a(0, _FakeTensor((16, 32), tl.int8), 0, 0, 1, False, 1, 0, 1)
+
+    with pytest.raises(AssertionError, match="does not support dtype"):
+        load_data_l12l0a(0, _FakeTensor((16, 32), tl.float16), 0, 0, 1, False, 1, 0, 0)
 
     with pytest.raises(AssertionError, match="structured sparsity"):
         mmad_s8(0, 0, 16, 16, 32, False, 0, True, False, False, 0, False, False, True, out=_FakeTensor((16, 16),
                                                                                                        tl.int32))
 
     with pytest.raises(AssertionError, match="unsupported"):
-        fixpipe_l0c2gm(0, _FakeTensor((16, 16), tl.int32), 16, 16, 16, 16, int(QUANT_MODE_F322F16.value), 0, 1, 0, 0,
-                       False, 0, False)
+        fixpipe_l0c2gm(0, _FakeTensor((16, 16), tl.int32), 16, 16, 16, 16, 1, 0, 1, 0, 0, False, 0, False)
 
     with pytest.raises(AssertionError, match="isChannelSplit=False"):
         fixpipe_l0c2gm(0, _FakeTensor((16, 16), tl.float32), 16, 16, 16, 16, int(QUANT_MODE_NO_QUANT.value), 0, 1, 0, 0,
                        False, 0, True)
-
 
 
 def test_parse_linalg_metadata_deduplicates_bitcodes():
@@ -713,7 +687,7 @@ if __name__ == "__main__":
     test_cube_custom_op_validation()
     test_parse_linalg_metadata_deduplicates_bitcodes()
     test_cube_s8_gemm_and_fixpipe_modes()
-    test_cube_f16_bf16_gemm_and_fixpipe()
+    test_cube_bf16_gemm_and_fixpipe()
     test_cube_paged_pv_transpose()
     test_mix_cv_cube_and_rint_cast()
     test_fixpipe_back_to_back_pipelined()

@@ -31,10 +31,6 @@ data_copy_gm2l1_nd2nz_impl(uint64_t src, uint16_t ndNum, uint16_t nValue,
     copy_gm_to_cbuf_multi_nd2nz_b16(dstPtr, srcPtr, 0, ndNum, nValue, dValue,
                                     srcNdMatrixStride, srcDValue, dstNzC0Stride,
                                     dstNzNStride, dstNzMatrixStride);
-  } else if constexpr (sizeof(T) == 4) {
-    copy_gm_to_cbuf_multi_nd2nz_b32s(
-        dstPtr, srcPtr, 0, ndNum, nValue, dValue, srcNdMatrixStride, srcDValue,
-        dstNzC0Stride, dstNzNStride, dstNzMatrixStride);
   }
 }
 
@@ -58,7 +54,6 @@ data_copy_gm2l1_nd2nz_impl(uint64_t src, uint16_t ndNum, uint16_t nValue,
 
 DEFINE_ND2NZ_ALL_RANKS(b8, int8_t)
 DEFINE_ND2NZ_ALL_RANKS(b16, uint16_t)
-DEFINE_ND2NZ_ALL_RANKS(b32, uint32_t)
 
 #undef DEFINE_ND2NZ_ALL_RANKS
 #undef DEFINE_ND2NZ_OP
