@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 import pytest
 import torch
 import triton
@@ -44,6 +45,45 @@ class _FakeSemantic:
 
     def __init__(self, inferred_layout):
         self.builder = _FakeBuilder(inferred_layout)
+
+
+class _FakeCommonIRBuilder(_FakeBuilder):
+
+    def __init__(self, inferred_layout):
+        super().__init__(inferred_layout)
+        self.options = SimpleNamespace(backend_name="cuda")
+        self.storage_view_args = None
+        self.buffer_from_memdesc_args = None
+
+    def get_half_ty(self):
+        return "f16"
+
+    def make_nv_mma_shared_encoding_attr(self, shape, order, elem_ty, ctas_per_cga, cta_split_num, cta_order,
+                                         fp4_padded, swizzled):
+        return ("nv_mma", tuple(shape), tuple(order), elem_ty, fp4_padded, swizzled)
+
+    def get_memdesc_type(self, shape, elem_ty, layout, space, alloc_shape=None):
+        return ("memdesc", tuple(shape), elem_ty, layout, space, None if alloc_shape is None else tuple(alloc_shape))
+
+    def tile_get_string_attr(self, name):
+        return name
+
+    def tile_get_buffer_type(self, shape, elem_ty, space):
+        return ("tile_buf", tuple(shape), elem_ty, space)
+
+    def create_tile_storage_view(self, result_ty, src):
+        self.storage_view_args = (result_ty, src)
+        return "storage_view_handle"
+
+    def create_tile_buffer_from_memdesc(self, result_ty, src):
+        self.buffer_from_memdesc_args = (result_ty, src)
+        return "reshaped_tile_buf_handle"
+
+
+class _FakeCommonIRSemantic:
+
+    def __init__(self, inferred_layout):
+        self.builder = _FakeCommonIRBuilder(inferred_layout)
 
 
 def test_buffered_tensor_reshape_uses_inferred_shared_linear_and_preserves_alloc_prefix():
@@ -112,6 +152,45 @@ def test_buffered_tensor_reshape_keeps_inferred_nv_mma_encoding():
     assert reshaped.type.alloc_shape == [_ROWS * _GROUPS, _NEW_COLS]
 
 
+def test_buffered_tensor_reshape_bridges_common_ir_storage_view_and_result(monkeypatch):
+    from triton.experimental.tle.language.gpu import semantic as tle_semantic
+
+    inferred_layout = {
+        "kind": "shared_linear",
+        "offset_bases": [[0, 0, 1], [0, 0, 2], [0, 1, 0], [1, 0, 0]],
+        "block_bases": [],
+        "alignment": 16,
+        "rank": 3,
+    }
+    semantic = _FakeCommonIRSemantic(inferred_layout)
+    monkeypatch.setattr(tle_semantic, "COMMON_IR_ENABLED", True)
+    source_layout = tle.gpu.nv_mma_shared_layout.make_default([_ROWS, _OLD_COLS], tl.float16)
+    source = tle.gpu.buffered_tensor(
+        "source_tile_buf",
+        tl.float16,
+        [_ROWS, _OLD_COLS],
+        tle.gpu.smem,
+        source_layout,
+        semantic,
+        alloc_shape=[3, _ROWS, _OLD_COLS],
+    )
+
+    reshaped = source.reshape([_ROWS, _GROUPS, _NEW_COLS], _semantic=semantic)
+
+    assert semantic.builder.storage_view_args[1] == "source_tile_buf"
+    assert semantic.builder.storage_view_args[0][1] == (_ROWS, _OLD_COLS)
+    assert semantic.builder.storage_view_args[0][5] == (3, _ROWS, _OLD_COLS)
+    assert semantic.builder.reshape_args == ("storage_view_handle", [_ROWS, _GROUPS, _NEW_COLS])
+    assert semantic.builder.buffer_from_memdesc_args == (
+        ("tile_buf", (_ROWS, _GROUPS, _NEW_COLS), "f16", "shared"),
+        "reshaped_handle",
+    )
+    assert reshaped.handle == "reshaped_tile_buf_handle"
+    assert reshaped.shape == [_ROWS, _GROUPS, _NEW_COLS]
+    assert reshaped.type.alloc_shape == [3, _ROWS, _GROUPS, _NEW_COLS]
+    assert isinstance(reshaped.type.layout, _shared_linear_layout)
+
+
 @triton.jit
 def _reshape_fallback_kernel(src, dst):
     flat_offsets = tl.arange(0, _K_NUMEL)
@@ -164,6 +243,29 @@ def test_buffered_tensor_reshape_shared_linear_fallback_executes_without_copying
     torch.testing.assert_close(dst, src, atol=0, rtol=0)
 
 
+@triton.jit
+def _reshape_slot_and_chain_kernel(src, dst):
+    flat_offsets = tl.arange(0, _K_NUMEL)
+    src_ptrs = tl.reshape(src + flat_offsets, (_K_ROWS, _K_OLD_COLS))
+    smem = tle.gpu.alloc(
+        [2, _K_ROWS, _K_OLD_COLS],
+        dtype=tl.float16,
+        layout=None,
+        scope=tle.gpu.smem,
+        nv_mma_shared_layout=True,
+    )
+    slot = smem.slot(1)
+    tle.gpu.copy(src_ptrs, slot, [_K_ROWS, _K_OLD_COLS])
+    tl.debug_barrier()
+
+    reshaped = slot.reshape([_K_ROWS, _K_GROUPS, _K_NEW_COLS])
+    remerged = reshaped.reshape([_K_ROWS, _K_OLD_COLS])
+    rows = tl.broadcast_to(tl.arange(0, _K_ROWS)[:, None], (_K_ROWS, _K_OLD_COLS))
+    cols = tl.broadcast_to(tl.arange(0, _K_OLD_COLS)[None, :], (_K_ROWS, _K_OLD_COLS))
+    values = tl.load(tle.gpu.local_ptr(remerged, (rows, cols)))
+    tl.store(dst + rows * _K_OLD_COLS + cols, values)
+
+
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="requires NVIDIA Hopper or newer")
 @pytest.mark.skip_if_tle_unsupported("gpu.alloc", "gpu.buffered_tensor.reshape", "gpu.local_ptr")
 def test_buffered_tensor_reshape_preserves_nv_mma_when_exactly_representable():
@@ -174,3 +276,21 @@ def test_buffered_tensor_reshape_preserves_nv_mma_when_exactly_representable():
     assert "ttg.memdesc_reshape" in ttgir
     assert "#ttg.nvmma_shared" in ttgir
     assert "#ttg.shared_linear" not in ttgir
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="requires NVIDIA Hopper or newer")
+@pytest.mark.skip_if_tle_unsupported("gpu.alloc", "gpu.buffered_tensor.slot", "gpu.buffered_tensor.reshape", "gpu.copy",
+                                     "gpu.local_ptr")
+def test_buffered_tensor_slot_and_chained_reshape_executes_without_extra_alloc():
+    src = torch.arange(_NUMEL, device="cuda", dtype=torch.float32).to(torch.float16)
+    dst = torch.empty_like(src)
+
+    compiled = _reshape_slot_and_chain_kernel.warmup(src, dst, grid=(1, ), num_warps=8)
+    ttgir = compiled.asm["ttgir"]
+    assert ttgir.count("ttg.local_alloc") == 1
+    assert "ttg.memdesc_index" in ttgir
+    assert "ttg.memdesc_reshape" in ttgir
+    assert "tile." not in ttgir
+
+    _reshape_slot_and_chain_kernel[(1, )](src, dst, num_warps=8)
+    torch.testing.assert_close(dst, src, atol=0, rtol=0)

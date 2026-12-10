@@ -4,6 +4,7 @@
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem = #ttg.shared_memory
 #shared2d = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#shared_reshaped = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [1, 0]], block = []}, alignment = 16>
 
 module {
   // CHECK-LABEL: tt.func private @read
@@ -66,5 +67,22 @@ module {
     %alias = builtin.unrealized_conversion_cast %view : !ttg.memdesc<8xi16, #shared, #smem, mutable> to !tile.buf<[8], i16, shared>
     %value = tile.to_tensor %alias : <[8], i16, shared> -> tensor<8xi16>
     tt.return %value : tensor<8xi16>
+  }
+
+  // CHECK-LABEL: tt.func public @reshape_view
+  // CHECK: %[[BASE:.*]] = ttg.local_alloc
+  // CHECK-NOT: ttg.local_alloc
+  // CHECK: %[[VIEW:.*]] = ttg.memdesc_reshape %[[BASE]]
+  // CHECK-NOT: ttg.local_alloc
+  // CHECK: "tle.local_pointers"(%[[VIEW]])
+  tt.func public @reshape_view() -> tensor<2x8xf32> {
+    %buf = tile.alloc {space = 7 : i64, tle.gpu_layout = #shared} : <[16], f32, shared>
+    %base = tile.to_tensor %buf : <[16], f32, shared> -> !ttg.memdesc<16xf32, #shared, #smem, mutable>
+    %view = ttg.memdesc_reshape %base : !ttg.memdesc<16xf32, #shared, #smem, mutable> -> !ttg.memdesc<2x8xf32, #shared_reshaped, #smem, mutable>
+    %reshaped = builtin.unrealized_conversion_cast %view : !ttg.memdesc<2x8xf32, #shared_reshaped, #smem, mutable> to !tile.buf<[2, 8], f32, shared>
+    %reshaped_desc = tile.to_tensor %reshaped : <[2, 8], f32, shared> -> !ttg.memdesc<2x8xf32, #shared_reshaped, #smem, mutable>
+    %ptrs = "tle.local_pointers"(%reshaped_desc) : (!ttg.memdesc<2x8xf32, #shared_reshaped, #smem, mutable>) -> tensor<2x8x!tt.ptr<f32, 3>>
+    %value = tt.load %ptrs : tensor<2x8x!tt.ptr<f32, 3>>
+    tt.return %value : tensor<2x8xf32>
   }
 }
