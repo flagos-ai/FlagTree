@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import socket
 import tarfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1199,6 +1201,40 @@ def test_one_remote_platform_download_serves_all_variants(tmp_path, monkeypatch)
     assert len(requests) == 1
     assert requests[0].full_url == f"https://example.invalid/{remote_filename}"
     assert not list(cache_root.rglob("*.tmp"))
+
+
+def test_package_transfer_deadline_closes_connection_and_allows_retry(tmp_path, monkeypatch):
+    remote = _install_platform_package(tmp_path / "remote", "1.0.0")
+    payload = remote.read_bytes()
+    requests = _configure_platform_download(monkeypatch, tmp_path / "manifest.json", "1.0.0", payload)
+    cache_root = tmp_path / "cache"
+    monkeypatch.setenv("FLAGTUNE_MODEL_CACHE", str(cache_root))
+    manager = FlagTuneModelManager()
+    identity = ModelIdentity("nvidia-h20", "flaggems/mm", "gemv", "bf16-bf16-bf16")
+    load_args = {"platform_key": identity.platform_key, "dtype_key": identity.dtype_key}
+
+    client, peer = socket.socketpair()
+    with client, peer, monkeypatch.context() as stalled:
+        peer.settimeout(2)
+        peer.sendall(payload[:16])
+
+        @contextmanager
+        def open_stalled(_request, *, timeout, handlers):
+            handler, = handlers
+            with handler._connect(None, timeout, None) as connection, connection.makefile("rb") as response:
+                yield response
+
+        stalled.setattr(model_loader, "_PACKAGE_DOWNLOAD_TIMEOUT_SECONDS", 0.2)
+        stalled.setattr(socket, "create_connection", lambda *_args: client)
+        stalled.setattr(model_loader, "_open_https", open_stalled)
+        with pytest.raises(ModelUnavailableError, match="package download timed out"):
+            manager.resolve(identity.op_id, identity.variant, **load_args)
+        assert peer.recv(1) == b""
+        assert not cache_root.exists()
+
+    selected = manager.resolve(identity.op_id, identity.variant, **load_args)
+    assert selected.read_bytes() == payload
+    assert len(requests) == 1
 
 
 def test_default_cache_manifest_downloads_package_without_being_modified(tmp_path, monkeypatch):

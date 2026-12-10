@@ -60,13 +60,19 @@ import hashlib
 import json
 import logging
 import os
+import socket
 import tempfile
+import time
+from concurrent.futures import Future
+from contextlib import suppress
 from dataclasses import dataclass
+from http.client import HTTPSConnection
 from pathlib import Path
+from threading import Lock, Thread
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from urllib.error import HTTPError
 from urllib.parse import urlparse
-from urllib.request import HTTPRedirectHandler
+from urllib.request import HTTPSHandler, HTTPRedirectHandler
 
 from triton.flagtune._dependencies import require_optional_dependency, require_xgboost
 from triton.flagtune._version import __version__ as _FLAGTUNE_VERSION
@@ -105,6 +111,7 @@ if TYPE_CHECKING:
     from triton.flagtune.runtime.model_sources import RemotePackage
 
 logger = logging.getLogger(__name__)
+_PACKAGE_DOWNLOAD_TIMEOUT_SECONDS = 120
 
 
 def _cache_root() -> Path:
@@ -196,10 +203,81 @@ class _HttpsOnlyRedirectHandler(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _open_https(request, *, timeout: int):
+def _open_https(request, *, timeout: int, handlers=()):
     from urllib.request import build_opener
 
-    return build_opener(_HttpsOnlyRedirectHandler()).open(request, timeout=timeout)
+    return build_opener(_HttpsOnlyRedirectHandler(), *handlers).open(request, timeout=timeout)
+
+
+class _PackageHTTPSHandler(HTTPSHandler):
+    """Keep a socket handle that can interrupt TLS and HTTP reads on timeout."""
+
+    def __init__(self):
+        super().__init__()
+        self._lock = Lock()
+        self._cancelled = False
+        self._socket = None
+
+    def https_open(self, request):
+        return self.do_open(self._connection, request, context=self._context)
+
+    def _connection(self, host, **kwargs):
+        connection = HTTPSConnection(host, **kwargs)
+        connection._create_connection = self._connect
+        return connection
+
+    def _connect(self, address, timeout, source_address):
+        connection = socket.create_connection(address, timeout, source_address)
+        try:
+            with self._lock:
+                if self._cancelled:
+                    raise TimeoutError("FlagTune package download cancelled")
+                if self._socket is not None:
+                    self._socket.close()
+                # TLS takes ownership of the original descriptor. A duplicate
+                # can still shut down the connection even during the handshake.
+                self._socket = connection.dup()
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
+    def cancel(self):
+        with self._lock:
+            self._cancelled = True
+            if self._socket is not None:
+                with self._socket, suppress(OSError):
+                    self._socket.shutdown(socket.SHUT_RDWR)
+                self._socket = None
+
+
+def _read_remote_package(request) -> bytes:
+    timeout = _PACKAGE_DOWNLOAD_TIMEOUT_SECONDS
+    deadline = time.monotonic() + timeout
+    handler = _PackageHTTPSHandler()
+    result = Future()
+
+    def read():
+        try:
+            with _open_https(request, timeout=timeout, handlers=(handler, )) as response:
+                payload = response.read()
+            if time.monotonic() >= deadline:
+                raise TimeoutError("FlagTune package download exceeded its deadline")
+        except BaseException as exc:
+            result.set_exception(exc)
+        else:
+            result.set_result(payload)
+
+    # urllib's socket timeout only bounds individual waits. Use one deadline
+    # across connection setup, redirects and the entire response body.
+    Thread(target=read, name="flagtune-package-download", daemon=True).start()
+    try:
+        return result.result(timeout=max(0, deadline - time.monotonic()))
+    except TimeoutError as exc:
+        raise ModelUnavailableError(
+            f"FlagTune package download timed out after {timeout}s: {request.full_url}") from exc
+    finally:
+        handler.cancel()
 
 
 def _archive_sha256(path: Path) -> str:
@@ -588,8 +666,7 @@ class FlagTuneModelManager:
             # Package validation requires XGBoost, so check before downloading.
             require_xgboost("FlagTune model loading")
             request = Request(package.url, headers={"User-Agent": f"FlagTune/{_FLAGTUNE_VERSION}"})
-            with _open_https(request, timeout=120) as response:
-                payload = response.read()
+            payload = _read_remote_package(request)
             digest = hashlib.sha256(payload).hexdigest()
             if digest != package.sha256:
                 raise IncompatibleModelError(f"FlagTune platform package SHA-256 mismatch for {package.url}: "
