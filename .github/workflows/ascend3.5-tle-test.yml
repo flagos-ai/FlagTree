@@ -99,6 +99,7 @@ jobs:
           python3 test_vec_add_mix.py
           python3 test_vec_mathOps.py
           python3 test_tle_with_hints.py
+          python3 -m pytest -v test_tle_loop_vectorize.py --device npu
           popd
           ## flagtree tle tutorial
           pushd python/tutorials/tle/dsa

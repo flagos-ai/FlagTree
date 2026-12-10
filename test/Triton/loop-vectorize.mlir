@@ -87,6 +87,156 @@ tt.func @last_value(%X: !tt.ptr<f32>, %Y: !tt.ptr<f32>, %N: i32, %INITIAL: f32) 
 
 // -----
 
+// Keep the scan within each iteration's tile: shift axis 1 to axis 2 and
+// preserve the reverse flag and scalar combiner. The tail keeps axis 1.
+// CHECK-LABEL: @scan_values
+tt.func @scan_values(%X: tensor<2x4xf32>, %Y: tensor<2x4x!tt.ptr<f32>>, %N: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c8 = arith.constant 8 : i32
+  // CHECK: scf.for
+  // CHECK: %[[SCAN:.*]] = "tt.scan"({{.*}}) <{axis = 2 : i32, reverse = true}>
+  // CHECK: %[[SUM:.*]] = arith.addf {{.*}} : f32
+  // CHECK: tt.scan.return %[[SUM]] : f32
+  // CHECK: }) : (tensor<4x2x4xf32>) -> tensor<4x2x4xf32>
+  // CHECK: tt.store {{.*}}, %[[SCAN]] : tensor<4x2x4x!tt.ptr<f32>>
+  // CHECK: scf.for
+  // CHECK: "tt.scan"({{.*}}) <{axis = 1 : i32, reverse = true}>
+  // CHECK: }) : (tensor<2x4xf32>) -> tensor<2x4xf32>
+  scf.for %i = %c0 to %N step %c1 : i32 {
+    %offset = arith.muli %i, %c8 : i32
+    %offsets = tt.splat %offset : i32 -> tensor<2x4xi32>
+    %dst = tt.addptr %Y, %offsets : tensor<2x4x!tt.ptr<f32>>, tensor<2x4xi32>
+    %scan = "tt.scan"(%X) <{axis = 1 : i32, reverse = true}> ({
+    ^bb0(%lhs: f32, %rhs: f32):
+      %sum = arith.addf %lhs, %rhs : f32
+      tt.scan.return %sum : f32
+    }) : (tensor<2x4xf32>) -> tensor<2x4xf32>
+    tt.store %dst, %scan : tensor<2x4x!tt.ptr<f32>>
+  } {tt.loop_vectorize_factor = 4 : i32}
+  tt.return
+}
+
+// -----
+
+// Gather along the original tile axis, not the new iteration dimension.
+// Both the source and indices acquire the same leading VF dimension.
+// CHECK-LABEL: @gather_values
+tt.func @gather_values(%X: tensor<8xf32>, %INDICES: tensor<4xi32>, %Y: tensor<4x!tt.ptr<f32>>, %N: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c4 = arith.constant 4 : i32
+  // CHECK: scf.for
+  // CHECK: %[[GATHER:.*]] = tt.gather {{.*}} {axis = 1 : i32} : (tensor<4x8xf32>, tensor<4x4xi32>) -> tensor<4x4xf32>
+  // CHECK: tt.store {{.*}}, %[[GATHER]] : tensor<4x4x!tt.ptr<f32>>
+  // CHECK: scf.for
+  // CHECK: tt.gather {{.*}} {axis = 0 : i32} : (tensor<8xf32>, tensor<4xi32>) -> tensor<4xf32>
+  scf.for %i = %c0 to %N step %c1 : i32 {
+    %offset = arith.muli %i, %c4 : i32
+    %offsets = tt.splat %offset : i32 -> tensor<4xi32>
+    %dst = tt.addptr %Y, %offsets : tensor<4x!tt.ptr<f32>>, tensor<4xi32>
+    %gather = tt.gather %X[%INDICES] {axis = 0 : i32} : (tensor<8xf32>, tensor<4xi32>) -> tensor<4xf32>
+    tt.store %dst, %gather : tensor<4x!tt.ptr<f32>>
+  } {tt.loop_vectorize_factor = 4 : i32}
+  tt.return
+}
+
+// -----
+
+// Transpose tile dimensions while keeping the iteration dimension first.
+// CHECK-LABEL: @transpose_values
+tt.func @transpose_values(%X: tensor<2x8xf32>, %Y: tensor<8x2x!tt.ptr<f32>>, %N: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c16 = arith.constant 16 : i32
+  // CHECK: scf.for
+  // CHECK: %[[TRANSPOSE:.*]] = tt.trans {{.*}} {order = array<i32: 0, 2, 1>} : tensor<4x2x8xf32> -> tensor<4x8x2xf32>
+  // CHECK: tt.store {{.*}}, %[[TRANSPOSE]] : tensor<4x8x2x!tt.ptr<f32>>
+  // CHECK: scf.for
+  // CHECK: tt.trans {{.*}} {order = array<i32: 1, 0>} : tensor<2x8xf32> -> tensor<8x2xf32>
+  scf.for %i = %c0 to %N step %c1 : i32 {
+    %offset = arith.muli %i, %c16 : i32
+    %offsets = tt.splat %offset : i32 -> tensor<8x2xi32>
+    %dst = tt.addptr %Y, %offsets : tensor<8x2x!tt.ptr<f32>>, tensor<8x2xi32>
+    %transposed = tt.trans %X {order = array<i32: 1, 0>} : tensor<2x8xf32> -> tensor<8x2xf32>
+    tt.store %dst, %transposed : tensor<8x2x!tt.ptr<f32>>
+  } {tt.loop_vectorize_factor = 4 : i32}
+  tt.return
+}
+
+// -----
+
+// Join and split the last dimension, preserving the leading VF dimension
+// and the distinct split results used by the two stores.
+// CHECK-LABEL: @join_split_values
+tt.func @join_split_values(%X: tensor<8xf32>, %Z: tensor<8xf32>, %Y: tensor<8x!tt.ptr<f32>>, %W: tensor<8x!tt.ptr<f32>>, %N: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c8 = arith.constant 8 : i32
+  // CHECK: scf.for
+  // CHECK: %[[JOIN:.*]] = tt.join {{.*}} : tensor<4x8xf32> -> tensor<4x8x2xf32>
+  // CHECK: %[[LHS:.*]], %[[RHS:.*]] = tt.split %[[JOIN]] : tensor<4x8x2xf32> -> tensor<4x8xf32>
+  // CHECK: tt.store {{.*}}, %[[LHS]] : tensor<4x8x!tt.ptr<f32>>
+  // CHECK: tt.store {{.*}}, %[[RHS]] : tensor<4x8x!tt.ptr<f32>>
+  // CHECK: scf.for
+  // CHECK: %[[TAIL_JOIN:.*]] = tt.join {{.*}} : tensor<8xf32> -> tensor<8x2xf32>
+  // CHECK: %[[TAIL_LHS:.*]], %[[TAIL_RHS:.*]] = tt.split %[[TAIL_JOIN]] : tensor<8x2xf32> -> tensor<8xf32>
+  // CHECK: tt.store {{.*}}, %[[TAIL_LHS]] : tensor<8x!tt.ptr<f32>>
+  // CHECK: tt.store {{.*}}, %[[TAIL_RHS]] : tensor<8x!tt.ptr<f32>>
+  scf.for %i = %c0 to %N step %c1 : i32 {
+    %offset = arith.muli %i, %c8 : i32
+    %offsets = tt.splat %offset : i32 -> tensor<8xi32>
+    %dst_y = tt.addptr %Y, %offsets : tensor<8x!tt.ptr<f32>>, tensor<8xi32>
+    %dst_w = tt.addptr %W, %offsets : tensor<8x!tt.ptr<f32>>, tensor<8xi32>
+    %joined = tt.join %X, %Z : tensor<8xf32> -> tensor<8x2xf32>
+    %lhs, %rhs = tt.split %joined : tensor<8x2xf32> -> tensor<8xf32>
+    tt.store %dst_y, %lhs : tensor<8x!tt.ptr<f32>>
+    tt.store %dst_w, %rhs : tensor<8x!tt.ptr<f32>>
+  } {tt.loop_vectorize_factor = 4 : i32}
+  tt.return
+}
+
+// -----
+
+// An invariant scalar condition stays scalar while both branches, their
+// yielded values, and the scf.if result acquire the iteration dimension.
+// CHECK-LABEL: @conditional_result
+tt.func @conditional_result(%COND: i1, %X: tensor<8xf32>, %Y: tensor<8x!tt.ptr<f32>>, %N: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c8 = arith.constant 8 : i32
+  // CHECK: scf.for
+  // CHECK: %[[IF_RESULT:.*]] = scf.if %arg0 -> (tensor<4x8xf32>) {
+  // CHECK: %[[THEN:.*]] = arith.addf {{.*}} : tensor<4x8xf32>
+  // CHECK: scf.yield %[[THEN]] : tensor<4x8xf32>
+  // CHECK: } else {
+  // CHECK: %[[ELSE:.*]] = arith.mulf {{.*}} : tensor<4x8xf32>
+  // CHECK: scf.yield %[[ELSE]] : tensor<4x8xf32>
+  // CHECK: tt.store {{.*}}, %[[IF_RESULT]] : tensor<4x8x!tt.ptr<f32>>
+  // CHECK: scf.for
+  // CHECK: %[[TAIL_RESULT:.*]] = scf.if %arg0 -> (tensor<8xf32>) {
+  // CHECK: arith.addf {{.*}} : tensor<8xf32>
+  // CHECK: } else {
+  // CHECK: arith.mulf {{.*}} : tensor<8xf32>
+  // CHECK: tt.store {{.*}}, %[[TAIL_RESULT]] : tensor<8x!tt.ptr<f32>>
+  scf.for %i = %c0 to %N step %c1 : i32 {
+    %offset = arith.muli %i, %c8 : i32
+    %offsets = tt.splat %offset : i32 -> tensor<8xi32>
+    %dst = tt.addptr %Y, %offsets : tensor<8x!tt.ptr<f32>>, tensor<8xi32>
+    %result = scf.if %COND -> (tensor<8xf32>) {
+      %then = arith.addf %X, %X : tensor<8xf32>
+      scf.yield %then : tensor<8xf32>
+    } else {
+      %else = arith.mulf %X, %X : tensor<8xf32>
+      scf.yield %else : tensor<8xf32>
+    }
+    tt.store %dst, %result : tensor<8x!tt.ptr<f32>>
+  } {tt.loop_vectorize_factor = 4 : i32}
+  tt.return
+}
+
+// -----
+
 // Include INITIAL in only one lane, combine the partial sums once, and use
 // that sum to initialize the scalar tail. Empty loops preserve INITIAL.
 // CHECK-LABEL: @sum_values

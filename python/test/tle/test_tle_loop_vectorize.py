@@ -22,7 +22,8 @@ def test_loop_vectorize_store(device):
     y_vector = torch.zeros_like(y_scalar)
 
     kernel[(1, )](x, y_scalar, n, VF=None, num_warps=4)
-    kernel[(1, )](x, y_vector, n, VF=4, num_warps=4)
+    compiled = kernel[(1, )](x, y_vector, n, VF=4, num_warps=4)
+    assert "tensor<4x!tt.ptr" in compiled.asm["ttir"], compiled.asm["ttir"]
     torch.testing.assert_close(y_vector, y_scalar, rtol=0, atol=0)
 
 
@@ -40,7 +41,8 @@ def test_loop_vectorize_nested_loop_fallback(device):
     y_vector = torch.zeros_like(y_scalar)
 
     kernel[(1, )](x, y_scalar, n, VF=None, num_warps=4)
-    kernel[(1, )](x, y_vector, n, VF=4, num_warps=4)
+    compiled = kernel[(1, )](x, y_vector, n, VF=4, num_warps=4)
+    assert "tensor<4x!tt.ptr" not in compiled.asm["ttir"], compiled.asm["ttir"]
     torch.testing.assert_close(y_vector, y_scalar, rtol=0, atol=0)
 
 
@@ -59,7 +61,8 @@ def test_loop_vectorize_invariant_if(mode, device):
     y_vector = torch.zeros_like(y_scalar)
 
     kernel[(1, )](x, y_scalar, n, mode, VF=None, num_warps=4)
-    kernel[(1, )](x, y_vector, n, mode, VF=4, num_warps=4)
+    compiled = kernel[(1, )](x, y_vector, n, mode, VF=4, num_warps=4)
+    assert "tensor<4x!tt.ptr" in compiled.asm["ttir"], compiled.asm["ttir"]
     torch.testing.assert_close(y_vector, y_scalar, rtol=0, atol=0)
 
 
@@ -77,7 +80,8 @@ def test_loop_vectorize_varying_if_fallback(device):
     y_vector = torch.zeros_like(y_scalar)
 
     kernel[(1, )](x, y_scalar, n, VF=None, num_warps=4)
-    kernel[(1, )](x, y_vector, n, VF=4, num_warps=4)
+    compiled = kernel[(1, )](x, y_vector, n, VF=4, num_warps=4)
+    assert "tensor<4x!tt.ptr" not in compiled.asm["ttir"], compiled.asm["ttir"]
     torch.testing.assert_close(y_vector, y_scalar, rtol=0, atol=0)
 
 
@@ -96,7 +100,8 @@ def test_loop_vectorize_last_value(device):
     y_vector = torch.zeros_like(y_scalar)
 
     kernel[(1, )](x, y_scalar, n, VF=None, num_warps=4)
-    kernel[(1, )](x, y_vector, n, VF=4, num_warps=4)
+    compiled = kernel[(1, )](x, y_vector, n, VF=4, num_warps=4)
+    assert "tensor<4x!tt.ptr" in compiled.asm["ttir"], compiled.asm["ttir"]
     torch.testing.assert_close(y_vector, y_scalar, rtol=0, atol=0)
 
 
@@ -115,7 +120,8 @@ def test_loop_vectorize_read_before_overwrite_fallback(device):
     y_vector = torch.zeros_like(y_scalar)
 
     kernel[(1, )](x, y_scalar, n, VF=None, num_warps=4)
-    kernel[(1, )](x, y_vector, n, VF=4, num_warps=4)
+    compiled = kernel[(1, )](x, y_vector, n, VF=4, num_warps=4)
+    assert "tensor<4x!tt.ptr" not in compiled.asm["ttir"], compiled.asm["ttir"]
     torch.testing.assert_close(y_vector, y_scalar, rtol=0, atol=0)
 
 
@@ -134,7 +140,8 @@ def test_loop_vectorize_sum(device):
     y_vector = torch.zeros_like(y_scalar)
 
     kernel[(1, )](x, y_scalar, n, VF=None, num_warps=4)
-    kernel[(1, )](x, y_vector, n, VF=4, num_warps=4)
+    compiled = kernel[(1, )](x, y_vector, n, VF=4, num_warps=4)
+    assert "tensor<4x!tt.ptr" in compiled.asm["ttir"], compiled.asm["ttir"]
     # Vectorization changes the order of FP32 additions.
     torch.testing.assert_close(y_vector, y_scalar, rtol=1e-5, atol=1e-5)
 
@@ -154,7 +161,8 @@ def test_loop_vectorize_intermediate_sum_fallback(device):
     y_vector = torch.zeros_like(y_scalar)
 
     kernel[(1, )](x, y_scalar, n, VF=None, num_warps=4)
-    kernel[(1, )](x, y_vector, n, VF=4, num_warps=4)
+    compiled = kernel[(1, )](x, y_vector, n, VF=4, num_warps=4)
+    assert "tensor<4x!tt.ptr" not in compiled.asm["ttir"], compiled.asm["ttir"]
     torch.testing.assert_close(y_vector, y_scalar, rtol=0, atol=0)
 
 
@@ -178,7 +186,8 @@ def test_loop_vectorize_flat_reduction(reduction, device):
     y_vector = torch.zeros_like(y_scalar)
 
     kernel[(1, )](x, y_scalar, n, REDUCTION=reduction, VF=None, num_warps=4)
-    kernel[(1, )](x, y_vector, n, REDUCTION=reduction, VF=4, num_warps=4)
+    compiled = kernel[(1, )](x, y_vector, n, REDUCTION=reduction, VF=4, num_warps=4)
+    assert "tensor<4x!tt.ptr" in compiled.asm["ttir"], compiled.asm["ttir"]
     torch.testing.assert_close(y_vector, y_scalar, rtol=0, atol=0)
 
 
@@ -202,7 +211,8 @@ def test_loop_vectorize_reshaped_reduction_fallback(reduction, device):
     y_vector = torch.zeros_like(y_scalar)
 
     kernel[(1, )](x, y_scalar, n, REDUCTION=reduction, VF=None, num_warps=4)
-    kernel[(1, )](x, y_vector, n, REDUCTION=reduction, VF=4, num_warps=4)
+    compiled = kernel[(1, )](x, y_vector, n, REDUCTION=reduction, VF=4, num_warps=4)
+    assert "tensor<4x!tt.ptr" not in compiled.asm["ttir"], compiled.asm["ttir"]
     torch.testing.assert_close(y_vector, y_scalar, rtol=0, atol=0)
 
 
@@ -228,5 +238,6 @@ def test_loop_vectorize_scalar_select(mode, device):
     y_vector = torch.zeros_like(x)
 
     kernel[(1, )](x, y_scalar, n, mode, VF=None, num_warps=4)
-    kernel[(1, )](x, y_vector, n, mode, VF=4, num_warps=4)
+    compiled = kernel[(1, )](x, y_vector, n, mode, VF=4, num_warps=4)
+    assert "tensor<4x32x!tt.ptr" in compiled.asm["ttir"], compiled.asm["ttir"]
     torch.testing.assert_close(y_vector, y_scalar, rtol=0, atol=0)
