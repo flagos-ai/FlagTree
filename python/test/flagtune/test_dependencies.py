@@ -53,11 +53,14 @@ def test_xgboost_dependency_check_reports_missing_scikit_learn(monkeypatch):
 
 
 @pytest.mark.parametrize(("module", "distribution"), [("xgboost", "xgboost"), ("sklearn", "scikit-learn")])
-def test_download_checks_dependencies_before_network(tmp_path, monkeypatch, module, distribution):
+@pytest.mark.parametrize("error_type", [ModuleNotFoundError, OSError, ValueError])
+def test_download_checks_dependencies_before_network(tmp_path, monkeypatch, module, distribution, error_type):
+    import_error = (_missing_module(module)
+                    if error_type is ModuleNotFoundError else error_type(f"{module} failed to initialize"))
 
     def import_dependency(name):
         if name == module:
-            raise _missing_module(name)
+            raise import_error
         return SimpleNamespace()
 
     cache = tmp_path / "cache"
@@ -76,12 +79,14 @@ def test_download_checks_dependencies_before_network(tmp_path, monkeypatch, modu
 
     manager = model_loader.FlagTuneModelManager()
     message = f"requires optional dependency '{distribution}'"
-    with pytest.raises(FlagTuneDependencyError, match=message):
+    with pytest.raises(FlagTuneDependencyError, match=message) as download_error:
         manager._download_package("nvidia-h20", package, remote_disabled=False)
     with pytest.raises(ModelValidationError, match=message) as error:
         manager.load("flaggems/mm", "gemv", platform_key="nvidia-h20", dtype_key="bf16-bf16-bf16")
 
     assert isinstance(error.value.__cause__, FlagTuneDependencyError)
+    assert error.value.__cause__.__cause__ is import_error
+    assert download_error.value.__cause__ is import_error
     assert not cache.exists()
 
 
