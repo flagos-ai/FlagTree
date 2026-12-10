@@ -5,6 +5,9 @@ from .common import (
     SORT_IMPL_BASE,
     SORT_IMPL_S4096_K129_512,
     SORT_IMPL_S4096_K1_128_K2048,
+    QuantMode,
+    QUANT_MODE_NO_QUANT,
+    QUANT_MODE_DEQF16,
 )
 # 面向用户的 custom op
 from .registry import (
@@ -22,12 +25,22 @@ from .registry import (
     compare_scalar,
     cast_int4_to_fp16,
     flip,
+    data_copy_gm2l1_nd2nz,
+    load_data_l12l0a,
+    load_data_l12l0b,
+    load_data_l12l0b_transpose,
+    mmad_s8,
+    mmad_bf16,
+    fixpipe_l0c2gm,
 )
 
 __all__ = [
     "SORT_IMPL_BASE",
     "SORT_IMPL_S4096_K129_512",
     "SORT_IMPL_S4096_K1_128_K2048",
+    "QuantMode",
+    "QUANT_MODE_NO_QUANT",
+    "QUANT_MODE_DEQF16",
     "duplicate_bitwise_mask",
     "gather_gm_to_l1",
     "gather_gm_to_ub",
@@ -42,4 +55,11 @@ __all__ = [
     "compare_scalar",
     "cast_int4_to_fp16",
     "flip",
+    "data_copy_gm2l1_nd2nz",
+    "load_data_l12l0a",
+    "load_data_l12l0b",
+    "load_data_l12l0b_transpose",
+    "mmad_s8",
+    "mmad_bf16",
+    "fixpipe_l0c2gm",
 ]

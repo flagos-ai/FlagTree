@@ -24,10 +24,15 @@ custom_ops/
 ├── build_custom_ops.sh             # 手动重新编译统一 bitcode
 ├── custom_ops.bc                   # 所有注册算子共用的 bitcode，编译后生成
 ├── mem_ops/
+│   ├── data_copy_gm2l1_nd2nz.cpp   # AscendC DataCopy GM ND → L1 NZ (Nd2NzParams)
 │   ├── duplicate.cpp               # 将一个变量或立即数复制多次并填充到向量中，暂只支持 tensor 高维切分计算中 mask 逐比特模式
+│   ├── fixpipe_l0c2gm.cpp          # AscendC Fixpipe L0C → GM (FixpipeParamsV220, CFG_ROW_MAJOR)
 │   ├── gather_gm_to_l1.cpp         # GM → L1/CBUF 按索引行 gather
 │   ├── gather_gm_to_ub.cpp         # GM → UB 按索引行 gather
-│   └── gather_mask.cpp             # 以内置固定模式对应的二进制或用户自定义输入的 Tensor 数值对应的二进制为 gather mask, 从源操作数中选取元素写入目的操作数中
+│   ├── gather_mask.cpp             # 以内置固定模式对应的二进制或用户自定义输入的 Tensor 数值对应的二进制为 gather mask, 从源操作数中选取元素写入目的操作数中
+│   └── load_data_l12l0.cpp         # AscendC LoadData / LoadDataWithTranspose L1 → L0A/L0B
+├── mma_ops/
+│   └── mmad.cpp                    # AscendC Mmad L0A × L0B → L0C (MmadParams)
 ├── cast_ops/
 │   └── cast_int4_to_fp16.cpp       # packed signed INT4 → FP16
 ├── mask_ops/
@@ -97,6 +102,12 @@ custom op 入口，与旧写法 `tle.dsa.ascend.raw("<op_name>", ...)` 生成的
 | `mrgsort` | VECTOR / V | 对最多四路有序 proposal 执行归并排序 | 排序结果，对应 Ascend C `const LocalTensor<T>& dst` | `sort_ops/mrgsort.cpp` |
 | `unpack_sort` | VECTOR / V | 将 `[value, encoded_index]` proposal 拆分成 value 和 index | `[dst_value, dst_index]` | `sort_ops/unpack_sort.cpp:20-24` |
 | `flip` | VECTOR / V | 2D UB tile 沿最后一维整体倒序（向量化） | 倒序结果，对应 C++ `dst` | `vec_ops/flip.cpp` |
+| `data_copy_gm2l1_nd2nz` | CUBE / MTE2 | AscendC `DataCopy` GM ND → L1 NZ（完整 `Nd2NzParams`） | 1D..4D L1/CBUF 目标张量 | `mem_ops/data_copy_gm2l1_nd2nz.cpp` |
+| `load_data_l12l0a` | CUBE / MTE1 | AscendC `LoadData` L1 → L0A（完整 `LoadData2DParams`） | 无（写入 L0A 字节偏移） | `mem_ops/load_data_l12l0.cpp` |
+| `load_data_l12l0b` | CUBE / MTE1 | AscendC `LoadData` L1 → L0B（完整 `LoadData2DParams`） | 无（写入 L0B 字节偏移） | `mem_ops/load_data_l12l0.cpp` |
+| `load_data_l12l0b_transpose` | CUBE / MTE1 | AscendC `LoadDataWithTranspose` L1 → L0B（完整 `LoadData2dTransposeParams`） | 无（写入 L0B 字节偏移） | `mem_ops/load_data_l12l0.cpp` |
+| `mmad_s8` / `mmad_bf16` | CUBE / M | AscendC `Mmad` L0A × L0B → L0C（完整 `MmadParams`） | 1D..3D L0C 目标张量 | `mma_ops/mmad.cpp` |
+| `fixpipe_l0c2gm` | CUBE / FIX | AscendC `Fixpipe` L0C → GM `CFG_ROW_MAJOR`（完整 `FixpipeParamsV220`，支持 NoQuant/DEQF16） | 无（首参传入 GM 指针或 1D/2D block ptr） | `mem_ops/fixpipe_l0c2gm.cpp` |
 
 ## 算子使用方法
 
@@ -509,6 +520,21 @@ y = tle_raw.call("ascend_flip", x, t, out=y)
 ```
 
 完整示例见 `python/tutorials/tle/custom/test_flip_ops.py`
+
+## CANN 9.1 原生 Cube 原语（`data_copy_gm2l1_nd2nz` / `load_data_*` / `mmad_*` / `fixpipe_l0c2gm`）
+
+本组算子 1:1 对齐 CANN 9.1 `dav_c220` `basic_api` 实现，结构体参数均按 `basic_api/kernel_struct_*.h` 中的**结构体成员声明顺序**展开为位置参数（注意部分结构体如 `LoadData2DParams` 的成员声明顺序与 C++ 构造函数参数顺序不同），保留原字段名、整数位宽与硬件单位：
+
+- `data_copy_gm2l1_nd2nz(src, ndNum, nValue, dValue, srcNdMatrixStride, srcDValue, dstNzC0Stride, dstNzNStride, dstNzMatrixStride, out=dst_l1)`：对应 `DataCopyGM2L1ND2NZImplBase`（`Nd2NzParams`），声明为 `CUBE / PIPE_MTE2`。`src` 为 GM Triton 指针（如 `ptr + off`）或 1D/2D `tl.make_block_ptr`（C++ 侧通过 `memref_t<__gm__ T, 1|2> *` 传入），元素类型须与 `out` 一致；`out` 支持 1D..4D L1（`#cbuf`）张量及 `tle.dsa.subview`，支持 B8/B16 类型。算子内部不插入同步，调用方自行管理 `MTE2_MTE1` 同步。
+- `load_data_l12l0a(dst, src, startIndex, dstGap, srcStride, ifTranspose, repeatTimes, sid, addrMode)` 与 `load_data_l12l0b(...)`：对应 `LoadData2DL12L0ACal` / `LoadData2DL12L0BCal`（`LoadData2DParams` 成员声明顺序），支持 INT8/BF16。因 BiShengIR 1.2.0 仅支持 `UB | L1 | L0C` 内存空间的 `memref.alloc`（尚不支持 L0A/L0B 分配），`dst` 使用 32 位 L0A/L0B 字节偏移；`addrMode` 须为编译期 0。
+- `load_data_l12l0b_transpose(dst, src, startIndex, repeatTimes, srcStride, dstGap, dstFracGap, addrMode)`：对应 `LoadData2DL12L0BTransposeCal`（`LoadData2dTransposeParams` 成员声明顺序），支持 INT8/BF16，`dst` 为 32 位 L0B 字节偏移，`addrMode` 须为编译期 0。
+- `mmad_s8` / `mmad_bf16(fm, filter, m, n, k, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB, unitFlag, kDirectionAlign, cmatrixSource, cmatrixInitVal, out=dst_l0c)`：对应 `MmadCal`（`MmadParams` 成员声明顺序），`fm`/`filter` 为 32 位 L0A/L0B 字节偏移，`dst_l0c` 为编译器分配的 1D..3D L0C（`#cc`）张量（`fmOffset=0` 及 `enSsparse/enWinogradA/enWinogradB=False` 须为编译期常量）。由于 L0A/L0B 字节偏移不携带输入元素类型信息，拆分为 `mmad_s8` 与 `mmad_bf16` 两个算子。
+- `fixpipe_l0c2gm(dst, src, nSize, mSize, srcStride, dstStride, quantPre, deqScalar, ndNum, srcNdStride, dstNdStride, reluEn, unitFlag, isChannelSplit)`：对应 `FixpipeL0C2GMImpl`（`FixpipeParamsV220` 成员声明顺序，`CFG_ROW_MAJOR`）。`dst` 为 GM Triton 指针（如 `ptr + off`）或 1D/2D `tl.make_block_ptr`（C++ 侧通过 `memref_t<__gm__ DstT, 1|2> *` 传入），按 `__builtin_index_put` / `__builtin_scatter_store` 约定作为首参传入（因 `hivm.hir.custom` 的 `outs` 仅接受 tensor/memref），且元素类型须与模式输出类型匹配（`int32` / `float16` / `float32`）；`src` 为 1D..3D L0C 张量；`quantPre` 使用 `common.py` 中导出的编译期常量 `QUANT_MODE_NO_QUANT`（0）/ `QUANT_MODE_DEQF16`（11）；`isChannelSplit` 须为编译期 `False`。每次调用会按参数设置 `ND_PARA` / `DEQSCALE`，但不插入 `pipe_barrier(PIPE_FIX)` 以允许双缓冲 L0C 连续流水搬出（与 AscendNPU-IR `Fixpipe.cpp` 及 `FixpipeL0C2L1Impl` 一致）；若调用方需要显式排空 `PIPE_FIX`，可调用 `tle.dsa.tile_pipe_barrier(5)`（CommonIR `PIPE_FIX`）。注意：对编译器分配的 L0C（`#cc`）张量，BiShengIR 会自动插入 `PIPE_M <-> PIPE_FIX` 同步，调用方无需再对同一缓冲手动发送 `M → FIX` / `FIX → M` 事件（避免与编译器自动分配的 `EVENT_ID0` 冲突）。
+- 流水事件使用已有的 `tle.dsa.tile_set_flag(producer, consumer, event_id)` 和 `tile_wait_flag`。流水线和事件号须在编译期确定，流水线编号遵循 CommonIR 的 `tile.Pipe` 枚举。
+
+> **重要**：与 `gather_gm_to_l1` 相同，在 CANN 9.1.0（bishengir 1.2.0）上调用 `data_copy_gm2l1_nd2nz`（`PIPE_MTE2` + `__gm__`→`__cbuf__`）或 `fixpipe_l0c2gm`（`PIPE_FIX` + `__cc__`→`__gm__`）的 kernel 必须在 launch 时传 `enable_legacy_insert_load_store_for_mix_cv=True`，以规避新版 `InsertLoadStoreForMixCV` 对跨 GM/片上自定义算子单一 `pipe` 推断 memscope 的缺陷；待 BiShengIR 修复后可去掉该 kwarg。
+
+完整测试见 `python/tutorials/tle/custom/test_cube_native_ops.py`（亦已接入 `test_custom_ops.py`）。
 
 ## @dialect(name="cann")：算子层面混合语言编程
 
