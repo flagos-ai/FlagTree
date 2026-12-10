@@ -106,6 +106,10 @@ jobs:
               --ignore=third_party/enflame/python/test/unit/language/test_core.py
 
           ## tle unit test
+          python3 -m pytest -v \
+              third_party/enflame/python/test/tle/unit/test_tle_copy_other.py::TestCopyOther::test_other_default_zero \
+              third_party/enflame/python/test/tle/unit/test_tle_copy_other.py::TestCopyOther::test_other_inf_tail \
+              'third_party/enflame/python/test/tle/raw/tops/test_tops_scripts.py::test_tops_script[04-topk-mradix-struct-raw-persistent]'
           python3 -m pytest python/test/tle \
               --ignore=python/test/tle/unit/test_tle_distributed_d2d.py \
               --ignore=python/test/tle/unit/test_tle_get_local_pe.py \

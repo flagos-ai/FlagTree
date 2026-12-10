@@ -13,6 +13,10 @@ add_triton_library(TleCommonIRToTTGIR
   TritonGPUIR
 )
 
+if(FLAGTREE_BACKEND MATCHES "^(enflame|mthreads)$")
+  target_compile_definitions(TleCommonIRToTTGIR PRIVATE FLAGTREE_COMMON_IR_MASKED_COPY)
+endif()
+
 if(FLAGTREE_BACKEND STREQUAL "mthreads")
   target_compile_definitions(TleCommonIRToTTGIR PRIVATE FLAGTREE_COMMON_IR_MTHREADS)
 endif()
