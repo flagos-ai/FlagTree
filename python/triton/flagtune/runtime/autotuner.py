@@ -43,7 +43,8 @@ from __future__ import annotations
 
 import logging
 import warnings
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from copy import copy
+from typing import Any, Callable, Dict, Iterable, Optional, Tuple
 
 from triton.runtime.autotuner import Autotuner
 from triton.flagtune.runtime.benchmark_protocol import (
@@ -89,41 +90,13 @@ def _infer_tensor_dtypes(values: Iterable[Any]) -> Tuple[Any, ...]:
     return tuple(dtypes)
 
 
-def _configs_to_dicts(configs: List[Any], param_fields: List[str]) -> List[Dict[str, Any]]:
-    """Convert Triton configs into the dictionary form accepted by proposers.
-
-    Only requested kernel parameter fields and Triton launch metadata are
-    copied. Kernel parameters retain their declared scalar types, launch values
-    are coerced to integers, incomplete configs are retained, empty results are
-    omitted, and config hooks are intentionally not carried
-    into model features or predictions.
-    """
-    result = []
-    for cfg in configs:
-        d: Dict[str, Any] = {}
-        if hasattr(cfg, "kwargs"):
-            for f in param_fields:
-                if f in cfg.kwargs:
-                    d[f] = cfg.kwargs[f]
-        if hasattr(cfg, "num_warps"):
-            d["num_warps"] = int(cfg.num_warps)
-        if hasattr(cfg, "num_stages"):
-            d["num_stages"] = int(cfg.num_stages)
-        if hasattr(cfg, "num_ctas"):
-            d["num_ctas"] = int(cfg.num_ctas)
-        if d:
-            result.append(d)
-    return result
-
-
 class Flagtuner(Autotuner):
     """Triton autotuner with optional config-driven FlagTune prediction.
 
-    This subclass first executes Triton's normal ``prune_configs`` logic.  If
-    ``op_id`` and ``variant`` are supplied and
-    ``FLAGTUNE_ENABLE=1``, it lazily creates a FlagTune proposer and replaces
-    the pruned list with predicted candidates. When explicitly enabled,
-    initialization, prediction, and config-conversion failures propagate.
+    With FlagTune enabled for an operator variant, the proposer ranks the
+    model parameters of early-pruned candidates. Triton benchmarks copies of
+    the selected configurations with their launch options and hooks intact.
+    Otherwise, Triton's normal pruning applies.
 
     Args:
         fn: JIT kernel passed to :class:`triton.runtime.autotuner.Autotuner`.
@@ -277,13 +250,7 @@ class Flagtuner(Autotuner):
         return result
 
     def prune_configs(self, kwargs):
-        """Return FlagTune candidates when available, otherwise Triton candidates.
-
-        Predicted dictionaries are converted to fresh ``triton.Config`` objects.
-        Individual conversion failures are skipped.  Triton's configured early
-        pruning is applied again to predicted configs; an empty result at any
-        stage restores the original pruned list.
-        """
+        """Rank early-pruned runtime configs, retaining their launch options and hooks."""
         if not self._flagtune_op_id or not self._flagtune_variant:
             return super().prune_configs(kwargs)
         from triton.flagtune import is_enabled as _is_enabled
@@ -294,7 +261,8 @@ class Flagtuner(Autotuner):
         model = self._ensure_flagtune(identity)
         proposer, variant_info = model
 
-        param_fields = variant_info.param_names
+        from triton.flagtune.runtime.proposer import rank_runtime_configs
+
         # The caller's active configs come from the runtime Expanded + Default
         # resolver. Do not regenerate the contract parameter Cartesian product.
         legal_configs = list(self.configs)
@@ -302,7 +270,6 @@ class Flagtuner(Autotuner):
             legal_configs = self.early_config_prune(legal_configs, self.nargs, **kwargs)
         if not legal_configs:
             raise RuntimeError(f"FlagTune early_config_prune returned no configs for {identity.artifact_key}")
-        initial = _configs_to_dicts(legal_configs, param_fields)
         meta = {
             "op_id": identity.op_id,
             "variant": identity.variant,
@@ -310,19 +277,18 @@ class Flagtuner(Autotuner):
             "dtype_key": identity.dtype_key,
         }
 
-        config_dicts = proposer(None, {**(self.nargs or {}), **kwargs}, initial, meta)
-
-        if not config_dicts:
+        result = rank_runtime_configs(proposer, variant_info, {**(self.nargs or {}), **kwargs}, legal_configs, meta)
+        if not result:
             raise RuntimeError(f"FlagTune proposer returned no configs for {identity.artifact_key}")
 
-        result = []
-        for d in config_dicts:
-            result.append(variant_info.to_config(d))
-
-        if not result:
-            raise RuntimeError(f"FlagTune proposer produced no usable configs for {identity.artifact_key}")
-
-        return result
+        # Triton's automatic block-size adjustment can mutate config.kwargs.
+        # Keep these changes local to the tuning run while sharing the original hook.
+        candidates = []
+        for config in result:
+            candidate = copy(config)
+            candidate.kwargs = config.kwargs.copy()
+            candidates.append(candidate)
+        return candidates
 
 
 def flagtune(
