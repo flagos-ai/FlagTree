@@ -181,6 +181,9 @@ private:
         numElems * getIntOrFloatOrPtrBitWidth(allocType.getElementType()) / 8;
 
     auto alignment = alloc.getAlignmentOrDefault();
+    if (alloc->hasAttr(gpu::kExplicitSharedAlignmentAttr))
+      allocation->explicitSharedAlignment =
+          std::max(allocation->explicitSharedAlignment, size_t(alignment));
     allocation->addBuffer<BufferT::BufferKind::Explicit>(alloc, bytes,
                                                          alignment);
   }
@@ -206,8 +209,11 @@ private:
       auto funcOp = dyn_cast<FunctionOpInterface>(callable);
       auto *funcAlloc = &(*funcAllocMap)[funcOp];
       auto bytes = funcAlloc->getSharedMemorySize();
-      maybeAddScratchBuffer<BufferT::BufferKind::Virtual>(op, bytes,
-                                                          scratchAlignment);
+      size_t alignment = funcAlloc->getExplicitSharedAlignment();
+      allocation->explicitSharedAlignment =
+          std::max(allocation->explicitSharedAlignment, alignment);
+      maybeAddScratchBuffer<BufferT::BufferKind::Virtual>(
+          op, bytes, std::max(scratchAlignment, alignment));
       return;
     }
     if (auto ws = dyn_cast<gpu::WarpSpecializeOp>(op)) {

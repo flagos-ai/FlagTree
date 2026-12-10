@@ -348,6 +348,9 @@ static void applyRootRewrite(LogicalRootRewriteAction &action) {
   if (IntegerAttr oldAlignment = oldAlloc.getAlignmentAttr())
     alignment = std::max(alignment, oldAlignment.getInt());
   exactAlloc.setAlignmentAttr(builder.getI32IntegerAttr(alignment));
+  if (oldAlloc->hasAttr(ttg::kExplicitSharedAlignmentAttr))
+    exactAlloc->setAttr(ttg::kExplicitSharedAlignmentAttr,
+                        exactAlloc.getAlignmentAttr());
 
   for (LogicalMemDescUseAction &memdescUse : action.memdescUses) {
     OpOperand *use = memdescUse.use;
