@@ -199,6 +199,7 @@ def _configure_platform_download(
     monkeypatch.setenv("FLAGTUNE_LOCAL_MANIFEST", str(manifest))
     monkeypatch.setattr(model_loader, "_open_https", urlopen)
     if skip_runtime_validation:
+        monkeypatch.setattr(model_loader, "require_xgboost", lambda _feature: None)
         monkeypatch.setattr(
             FlagTuneModelManager,
             "_validate_bundle_members",
@@ -258,6 +259,7 @@ def _configure_platform_manifest(monkeypatch, manifest, packages):
         return Response(payloads[request.full_url])
 
     monkeypatch.setattr(model_loader, "_open_https", urlopen)
+    monkeypatch.setattr(model_loader, "require_xgboost", lambda _feature: None)
     monkeypatch.setattr(
         FlagTuneModelManager,
         "_validate_bundle_members",
@@ -1246,6 +1248,7 @@ def test_default_cache_manifest_downloads_package_without_being_modified(tmp_pat
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("FLAGTUNE_MODEL_CACHE", str(cache_root))
     monkeypatch.setattr(model_loader, "_open_https", open_https)
+    monkeypatch.setattr(model_loader, "require_xgboost", lambda _feature: None)
     monkeypatch.setattr(FlagTuneModelManager, "_validate_bundle_members", lambda *_args, **_kwargs: None)
 
     selected = FlagTuneModelManager().resolve(
@@ -1384,6 +1387,7 @@ def test_remote_package_rejects_malformed_training_summary_before_cache(tmp_path
         remote.read_bytes(),
         skip_runtime_validation=False,
     )
+    monkeypatch.setattr(model_loader, "require_xgboost", lambda _feature: None)
     monkeypatch.setattr(model_loader, "_XGBoostPredictorCompat", lambda *_args: object())
     monkeypatch.setenv("FLAGTUNE_MODEL_CACHE", str(tmp_path / "cache"))
 
@@ -1476,6 +1480,7 @@ def test_three_model_loads_reuse_one_parsed_platform_package(tmp_path, monkeypat
         )
 
     monkeypatch.setattr(model_loader, "read_platform_package", counted_read, raising=False)
+    monkeypatch.setattr(model_loader, "require_xgboost", lambda _feature: None)
     monkeypatch.setattr(FlagTuneModelManager, "_load_bundle_members", load_members)
     manager = FlagTuneModelManager()
 
@@ -1505,6 +1510,7 @@ def test_missing_bundle_raises_its_own_error_but_stays_an_incompatible_model_err
     _install_platform_package(tmp_path / "models", "1.0.0")
     monkeypatch.setenv("FLAGTUNE_MODEL_DIR", str(tmp_path / "models"))
     monkeypatch.delenv("FLAGTUNE_MODEL_VERSION", raising=False)
+    monkeypatch.setattr(model_loader, "require_xgboost", lambda _feature: None)
 
     with pytest.raises(ModelBundleMissingError) as excinfo:
         FlagTuneModelManager().load(
@@ -1573,6 +1579,7 @@ def test_mixed_versions_download_load_and_cache_by_package(tmp_path, monkeypatch
         packages.append(path)
     # Exercise config/summary validation while keeping this test CPU-only and
     # independent of XGBoost; the predictor bytes are test markers.
+    monkeypatch.setattr(model_loader, "require_xgboost", lambda _feature: None)
     monkeypatch.setattr(model_loader, "_XGBoostPredictorCompat", lambda *_args: object())
     monkeypatch.setenv("FLAGTUNE_MODEL_CACHE", str(tmp_path / "cache"))
     requests = _configure_platform_download(monkeypatch, tmp_path / "manifest.json", "2.0.0", packages[0].read_bytes(),

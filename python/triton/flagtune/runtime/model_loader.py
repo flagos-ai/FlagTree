@@ -326,6 +326,8 @@ class FlagTuneModelManager:
         if requested is not None and (identity, requested) in self._loaded:
             return self._loaded[(identity, requested)]
 
+        # Fail before source resolution if the XGBoost predictor cannot be loaded.
+        require_xgboost("FlagTune model loading")
         package_path = self.resolve(
             op_id,
             variant,
@@ -583,6 +585,8 @@ class FlagTuneModelManager:
 
             from urllib.request import Request
 
+            # Package validation requires XGBoost, so check before downloading.
+            require_xgboost("FlagTune model loading")
             request = Request(package.url, headers={"User-Agent": f"FlagTune/{_FLAGTUNE_VERSION}"})
             with _open_https(request, timeout=120) as response:
                 payload = response.read()
