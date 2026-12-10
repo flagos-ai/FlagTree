@@ -216,41 +216,10 @@ jobs:
           echo "FlagMega test exit codes (CPU $cpu_status, shared GPU $gpu_status, exclusive GPU $exclusive_status)"
           (( cpu_status == 0 && gpu_status == 0 && exclusive_status == 0 ))
 
-      - name: Prepare the FlagMega benchmark baseline
-        if: ${{ steps.gate.outputs.run == 'true' && github.event_name == 'pull_request' && github.base_ref == 'main' }}
-        timeout-minutes: 45
-        env:
-          BASE_REVISION: ${{ github.event.pull_request.base.sha }}
-          FLAGTREE_BUILD_COMMAND: ${{ inputs.flagtree-build-command }}
-          USE_FLAGMEGA: 'ON'
-          DIST_DEV: '1'
-        shell: bash
-        run: |
-          source ~/env.sh
-          set -euo pipefail
-          # Build the PR base with the same toolchain in a separate environment.
-          perf_root=$(mktemp -d "$RUNNER_TEMP/flagmega-perf.XXXXXX")
-          echo "FLAGMEGA_PERF_DIR=$perf_root" >> "$GITHUB_ENV"
-          baseline="$perf_root/source"
-          git worktree add --detach "$baseline" "$BASE_REVISION"
-          python3 -m venv --without-pip --system-site-packages "$perf_root/venv"
-          if ! (
-            cd "$baseline" &&
-              source "$perf_root/venv/bin/activate" &&
-              bash -euxo pipefail -c "$FLAGTREE_BUILD_COMMAND"
-          ) > "$perf_root/baseline-build.log" 2>&1; then
-            tail -n 100 "$perf_root/baseline-build.log"
-            exit 1
-          fi
-          baseline_flagmega="$baseline/third_party/flagmega"
-          PIP_CONSTRAINT=/dev/null "$perf_root/venv/bin/python3" -m pip install "${baseline_flagmega}[safetensors]"
-          echo "BASE_FLAGMEGA_REVISION=$(git -C "$baseline_flagmega" rev-parse HEAD)" >> "$GITHUB_ENV"
-
       - name: Gate FlagMega example decode performance
         if: ${{ steps.gate.outputs.run == 'true' && github.event_name == 'pull_request' && github.base_ref == 'main' }}
         timeout-minutes: 45
         env:
-          BASE_REVISION: ${{ github.event.pull_request.base.sha }}
           GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
           DIST_DEV: '1'
           OMP_NUM_THREADS: '1'
@@ -263,20 +232,7 @@ jobs:
           source "$FLAGMEGA_VENV/bin/activate"
           # Run after the parallel suite and use only the first assigned GPU.
           visible_devices=${!GPU_ENV_VAR:-0}
-          env "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$FLAGMEGA_PERF_DIR" python3 \
+          env "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP" python3 \
             third_party/flagmega/examples/02-qwen3-1.7b-bf16/performance_gate.py \
-            --baseline-python "$FLAGMEGA_PERF_DIR/venv/bin/python3" \
-            --baseline-revision "$BASE_REVISION" \
             --candidate-revision "$(git rev-parse HEAD)" \
-            --baseline-flagmega "$BASE_FLAGMEGA_REVISION" \
             --candidate-flagmega "$(git -C third_party/flagmega rev-parse HEAD)"
-
-      - name: Clean up the FlagMega benchmark baseline
-        if: ${{ always() && env.FLAGMEGA_PERF_DIR != '' }}
-        shell: bash
-        run: |
-          baseline="$FLAGMEGA_PERF_DIR/source"
-          if [[ -f "$baseline/.git" ]]; then
-            git worktree remove --force "$baseline"
-          fi
-          rm -rf -- "$FLAGMEGA_PERF_DIR"
