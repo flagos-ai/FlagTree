@@ -110,31 +110,6 @@ def _apply_to_tuple_values(value, fn):
     return language.tuple(vals, language.tuple_type(types, fields))
 
 
-def _sanitize_assignment_value(value, semantic):
-    """Turn an assignment right-hand side into IR values.
-
-    A ``tl.constexpr`` leaf that wraps a compile-time-only object (e.g. a
-    ``tle.device_mesh`` threaded through a warp_specialize partition tuple)
-    has no tensor form.  Unwrapping it and handing it to ``semantic.to_tensor``
-    fails when a mixed tuple such as ``(constexpr(mesh), program_id(0))`` is
-    unpacked (``mesh, offset = ctx``).  Preserve the constexpr wrapper for
-    those leaves; scalar/tensor constexprs still decay to tensors as before.
-    """
-    if isinstance(value, language.tuple):
-        return _apply_to_tuple_values(value, lambda item: _sanitize_assignment_value(item, semantic))
-    native_nontensor_types = (language.dtype, language.tuple)
-    if isinstance(value, constexpr):
-        inner = value.value
-        if inner is not None and not isinstance(inner, (bool, int, float, base_value, language.dtype)):
-            return value
-    value = _unwrap_if_constexpr(value)
-    if value is not None and \
-        not _is_triton_value(value) and \
-        not isinstance(value, native_nontensor_types):
-        value = semantic.to_tensor(value)
-    return value
-
-
 def flatten_values_to_ir(values: Iterable[base_value]):
     handles = []
     for v in values:
@@ -779,14 +754,37 @@ class CodeGenerator(ast.NodeVisitor):
 
     def visit_Assign(self, node):
         # construct values to assign
+        def _sanitize_value(value):
+            if isinstance(value, language.tuple):
+                return _apply_to_tuple_values(value, _sanitize_value)
+            native_nontensor_types = (language.dtype, language.tuple)
+            # begin flagtree tle
+            # A ``constexpr`` leaf wrapping a compile-time-only TLE object (e.g. a
+            # ``tle.device_mesh`` threaded through a warp_specialize partition
+            # tuple) has no tensor form; unwrapping it would hand the host object
+            # to ``to_tensor``, which fails when a mixed tuple such as
+            # ``(constexpr(mesh), program_id(0))`` is unpacked (``mesh, offset =
+            # ctx``). The preservation policy is owned by the TLE semantic, so
+            # native Triton keeps its original unwrap/to_tensor behavior.
+            preserve_leaf = getattr(self.semantic, "preserve_constexpr_assignment_leaf", None)
+            if preserve_leaf is not None and isinstance(value, constexpr) and preserve_leaf(value.value):
+                return value
+            # end flagtree tle
+            value = _unwrap_if_constexpr(value)
+            if value is not None and \
+                not _is_triton_value(value) and \
+                not isinstance(value, native_nontensor_types):
+                value = self.semantic.to_tensor(value)
+            return value
+
         targets = [node.target] if isinstance(node, ast.AnnAssign) else node.targets
         assert len(targets) == 1
         target = targets[0]
         if isinstance(target, ast.Name):
             with self._name_loc_prefix(target.id):
-                values = _sanitize_assignment_value(self.visit(node.value), self.semantic)
+                values = _sanitize_value(self.visit(node.value))
         else:
-            values = _sanitize_assignment_value(self.visit(node.value), self.semantic)
+            values = _sanitize_value(self.visit(node.value))
         # FlagPrism: emit normalized statement data before symbol binding.
         _flagprism.emit_statement_event("assignment", self, node, target, values)
         self.assignTarget(target, values)
