@@ -216,34 +216,22 @@ jobs:
           echo "FlagMega test exit codes (CPU $cpu_status, shared GPU $gpu_status, exclusive GPU $exclusive_status)"
           (( cpu_status == 0 && gpu_status == 0 && exclusive_status == 0 ))
 
-      - name: Gate FlagMega example decode performance
+      - name: Prepare the FlagMega benchmark baseline
         if: ${{ steps.gate.outputs.run == 'true' && github.event_name == 'pull_request' && github.base_ref == 'main' }}
         timeout-minutes: 45
         env:
           BASE_REVISION: ${{ github.event.pull_request.base.sha }}
-          BENCHMARK_BACKEND: ${{ inputs.backend }}
           FLAGTREE_BUILD_COMMAND: ${{ inputs.flagtree-build-command }}
-          GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
           USE_FLAGMEGA: 'ON'
           DIST_DEV: '1'
-          OMP_NUM_THREADS: '1'
-          MKL_NUM_THREADS: '1'
-          OPENBLAS_NUM_THREADS: '1'
         shell: bash
         run: |
           source ~/env.sh
           set -euo pipefail
-          source "$FLAGMEGA_VENV/bin/activate"
           # Build the PR base with the same toolchain in a separate environment.
           perf_root=$(mktemp -d "$RUNNER_TEMP/flagmega-perf.XXXXXX")
+          echo "FLAGMEGA_PERF_DIR=$perf_root" >> "$GITHUB_ENV"
           baseline="$perf_root/source"
-          cleanup() {
-            if [[ -f "$baseline/.git" ]]; then
-              git worktree remove --force "$baseline" || return
-            fi
-            python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$perf_root"
-          }
-          trap cleanup EXIT
           git worktree add --detach "$baseline" "$BASE_REVISION"
           python3 -m venv --without-pip --system-site-packages "$perf_root/venv"
           if ! (
@@ -255,21 +243,40 @@ jobs:
             exit 1
           fi
           baseline_flagmega="$baseline/third_party/flagmega"
-          # The initial AMD pin picked a kernel with an NVIDIA-only codegen
-          # template for this model. Use the fixed checkout for that baseline.
-          if [[ "$BENCHMARK_BACKEND" == "amd" &&
-                "$(git -C "$baseline_flagmega" rev-parse HEAD)" == "98cfb6f76ea7495a7af83a0f29aff113b4ecfa8e" ]]; then
-            baseline_flagmega="$GITHUB_WORKSPACE/third_party/flagmega"
-            echo "Using the fixed FlagMega checkout for the initial AMD baseline"
-          fi
           PIP_CONSTRAINT=/dev/null "$perf_root/venv/bin/python3" -m pip install "${baseline_flagmega}[safetensors]"
+          echo "BASE_FLAGMEGA_REVISION=$(git -C "$baseline_flagmega" rev-parse HEAD)" >> "$GITHUB_ENV"
 
+      - name: Gate FlagMega example decode performance
+        if: ${{ steps.gate.outputs.run == 'true' && github.event_name == 'pull_request' && github.base_ref == 'main' }}
+        timeout-minutes: 45
+        env:
+          BASE_REVISION: ${{ github.event.pull_request.base.sha }}
+          GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
+          DIST_DEV: '1'
+          OMP_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
+        shell: bash
+        run: |
+          source ~/env.sh
+          set -euo pipefail
+          source "$FLAGMEGA_VENV/bin/activate"
           # Run after the parallel suite and use only the first assigned GPU.
           visible_devices=${!GPU_ENV_VAR:-0}
-          env "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$perf_root" python3 \
+          env "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$FLAGMEGA_PERF_DIR" python3 \
             third_party/flagmega/examples/02-qwen3-1.7b-bf16/performance_gate.py \
-            --baseline-python "$perf_root/venv/bin/python3" \
+            --baseline-python "$FLAGMEGA_PERF_DIR/venv/bin/python3" \
             --baseline-revision "$BASE_REVISION" \
             --candidate-revision "$(git rev-parse HEAD)" \
-            --baseline-flagmega "$(git -C "$baseline_flagmega" rev-parse HEAD)" \
+            --baseline-flagmega "$BASE_FLAGMEGA_REVISION" \
             --candidate-flagmega "$(git -C third_party/flagmega rev-parse HEAD)"
+
+      - name: Clean up the FlagMega benchmark baseline
+        if: ${{ always() && env.FLAGMEGA_PERF_DIR != '' }}
+        shell: bash
+        run: |
+          baseline="$FLAGMEGA_PERF_DIR/source"
+          if [[ -f "$baseline/.git" ]]; then
+            git worktree remove --force "$baseline"
+          fi
+          rm -rf -- "$FLAGMEGA_PERF_DIR"
