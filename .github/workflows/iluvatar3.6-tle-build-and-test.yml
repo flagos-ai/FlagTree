@@ -132,6 +132,7 @@ jobs:
           # TLE unit test
           pytest python/test/tle/integration/test_tle_local_store.py
           pytest python/test/tle/unit/test_tle_gpu_local_ptr.py
+          pytest python/test/tle/unit/test_tle_masked_copy.py
           pytest python/test/tle/unit/test_extract_tile_static_index.py
           pytest python/test/tle/unit/test_extract_tile_dynamic_index.py
           pytest python/test/tle/unit/test_insert_tile_static_index.py
