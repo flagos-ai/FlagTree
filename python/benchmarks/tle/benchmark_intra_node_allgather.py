@@ -1,4 +1,4 @@
-r"""Function-level autotuned TLE AllGather versus torch.distributed AllGather.
+"""Function-level autotuned TLE AllGather versus torch.distributed AllGather.
 
 Based on 05-intra-node-allgather.py, with the kernels, context and @autotune
 definition included below. The tuner searches block, num_warps and CTAs per peer
