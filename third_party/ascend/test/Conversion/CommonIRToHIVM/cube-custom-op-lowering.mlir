@@ -6,7 +6,7 @@
 module {
   // CHECK-LABEL: func.func @test_infer_cube_mix_mode_from_custom
   // CHECK-SAME: mix_mode = "aic"
-  func.func @test_infer_cube_mix_mode_from_custom(%src: i64) attributes {mix_mode = "aiv"} {
+  func.func @test_infer_cube_mix_mode_from_custom(%src: memref<?xi8>) attributes {mix_mode = "aiv"} {
     %buf = memref.alloc() : memref<16x64xi8, #hivm.address_space<cbuf>>
     %t = bufferization.to_tensor %buf restrict writable : memref<16x64xi8, #hivm.address_space<cbuf>> to tensor<16x64xi8>
     %c1 = arith.constant 1 : i16
@@ -16,11 +16,11 @@ module {
     %res = hivm.hir.custom {
       arg_attrs = [{}, {}, {}, {}, {}, {}, {}, {}, {}, {}],
       bitcode = "/tmp/dummy.bc",
-      hivm.pipe = #hivm.pipe<PIPE_MTE1>,
+      hivm.pipe = #hivm.pipe<PIPE_MTE2>,
       hivm.tcore_type = #hivm.tcore_type<CUBE>,
       hivm.vf_mode = #hivm.vf_mode<SIMD>,
-      symbol = "custom_data_copy_gm2l1_nd2nz_b8_r2"
-    } "data_copy_gm2l1_nd2nz" ins(%src, %c1, %c16, %c64, %c0, %c64, %c16, %c1, %c0 : i64, i16, i16, i16, i16, i16, i16, i16, i16) outs(%t : tensor<16x64xi8>) -> tensor<16x64xi8>
+      symbol = "custom_data_copy_gm2l1_nd2nz_b8_s1_d2"
+    } "data_copy_gm2l1_nd2nz" ins(%src, %c1, %c16, %c64, %c0, %c64, %c16, %c1, %c0 : memref<?xi8>, i16, i16, i16, i16, i16, i16, i16, i16) outs(%t : tensor<16x64xi8>) -> tensor<16x64xi8>
     %res_buf = bufferization.to_buffer %res : tensor<16x64xi8> to memref<16x64xi8>
     hivm.hir.copy ins(%res_buf : memref<16x64xi8>) outs(%buf : memref<16x64xi8, #hivm.address_space<cbuf>>)
     return
@@ -28,7 +28,7 @@ module {
 
   // CHECK-LABEL: func.func @test_infer_mix_mode_from_cube_and_ub
   // CHECK-SAME: mix_mode = "mix"
-  func.func @test_infer_mix_mode_from_cube_and_ub(%src: i64, %val: tensor<16xf32>) attributes {mix_mode = "aiv"} {
+  func.func @test_infer_mix_mode_from_cube_and_ub(%src: memref<?xi8>, %val: tensor<16xf32>) attributes {mix_mode = "aiv"} {
     %l1 = memref.alloc() : memref<16x64xi8, #hivm.address_space<cbuf>>
     %t = bufferization.to_tensor %l1 restrict writable : memref<16x64xi8, #hivm.address_space<cbuf>> to tensor<16x64xi8>
     %c1 = arith.constant 1 : i16
@@ -38,11 +38,11 @@ module {
     %res = hivm.hir.custom {
       arg_attrs = [{}, {}, {}, {}, {}, {}, {}, {}, {}, {}],
       bitcode = "/tmp/dummy.bc",
-      hivm.pipe = #hivm.pipe<PIPE_MTE1>,
+      hivm.pipe = #hivm.pipe<PIPE_MTE2>,
       hivm.tcore_type = #hivm.tcore_type<CUBE>,
       hivm.vf_mode = #hivm.vf_mode<SIMD>,
-      symbol = "custom_data_copy_gm2l1_nd2nz_b8_r2"
-    } "data_copy_gm2l1_nd2nz" ins(%src, %c1, %c16, %c64, %c0, %c64, %c16, %c1, %c0 : i64, i16, i16, i16, i16, i16, i16, i16, i16) outs(%t : tensor<16x64xi8>) -> tensor<16x64xi8>
+      symbol = "custom_data_copy_gm2l1_nd2nz_b8_s1_d2"
+    } "data_copy_gm2l1_nd2nz" ins(%src, %c1, %c16, %c64, %c0, %c64, %c16, %c1, %c0 : memref<?xi8>, i16, i16, i16, i16, i16, i16, i16, i16) outs(%t : tensor<16x64xi8>) -> tensor<16x64xi8>
     bufferization.materialize_in_destination %res in restrict writable %l1 : (tensor<16x64xi8>, memref<16x64xi8, #hivm.address_space<cbuf>>) -> ()
     %ub = memref.alloc() : memref<16xf32, #hivm.address_space<ub>>
     bufferization.materialize_in_destination %val in restrict writable %ub : (tensor<16xf32>, memref<16xf32, #hivm.address_space<ub>>) -> ()
@@ -54,7 +54,7 @@ module {
   // CHECK: %[[RES:.*]] = hivm.hir.custom
   // CHECK: bufferization.materialize_in_destination %[[RES]] in restrict writable %[[BUF]]
   // CHECK-NOT: hivm.hir.copy
-  func.func @test_fold_inplace_self_copy_cbuf(%src: i64) attributes {mix_mode = "mix"} {
+  func.func @test_fold_inplace_self_copy_cbuf(%src: memref<?xi8>) attributes {mix_mode = "mix"} {
     %buf = memref.alloc() : memref<16x64xi8, #hivm.address_space<cbuf>>
     %t = bufferization.to_tensor %buf restrict writable : memref<16x64xi8, #hivm.address_space<cbuf>> to tensor<16x64xi8>
     %c1 = arith.constant 1 : i16
@@ -64,11 +64,11 @@ module {
     %res = hivm.hir.custom {
       arg_attrs = [{}, {}, {}, {}, {}, {}, {}, {}, {}, {}],
       bitcode = "/tmp/dummy.bc",
-      hivm.pipe = #hivm.pipe<PIPE_MTE1>,
+      hivm.pipe = #hivm.pipe<PIPE_MTE2>,
       hivm.tcore_type = #hivm.tcore_type<CUBE>,
       hivm.vf_mode = #hivm.vf_mode<SIMD>,
-      symbol = "custom_data_copy_gm2l1_nd2nz_b8_r2"
-    } "data_copy_gm2l1_nd2nz" ins(%src, %c1, %c16, %c64, %c0, %c64, %c16, %c1, %c0 : i64, i16, i16, i16, i16, i16, i16, i16, i16) outs(%t : tensor<16x64xi8>) -> tensor<16x64xi8>
+      symbol = "custom_data_copy_gm2l1_nd2nz_b8_s1_d2"
+    } "data_copy_gm2l1_nd2nz" ins(%src, %c1, %c16, %c64, %c0, %c64, %c16, %c1, %c0 : memref<?xi8>, i16, i16, i16, i16, i16, i16, i16, i16) outs(%t : tensor<16x64xi8>) -> tensor<16x64xi8>
     %res_buf = bufferization.to_buffer %res : tensor<16x64xi8> to memref<16x64xi8>
     hivm.hir.copy ins(%res_buf : memref<16x64xi8>) outs(%buf : memref<16x64xi8, #hivm.address_space<cbuf>>)
     return

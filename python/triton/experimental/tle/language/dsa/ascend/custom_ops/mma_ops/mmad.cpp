@@ -1,19 +1,13 @@
-/**
- * Copyright (c) 2025 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under
- * the terms and conditions of CANN Open Software License Agreement Version 2.0
- * (the "License"). Please refer to the License for details. You may not use
- * this file except in compliance with the License. THIS SOFTWARE IS PROVIDED ON
- * AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS
- * FOR A PARTICULAR PURPOSE. See LICENSE in the root of the software repository
- * for the full text of the License.
- */
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
 #include "Utils.h"
 
-// CANN 9.1 dav_c220/kernel_operator_mm_impl.h:
+// Based on CANN 9.1 dav_c220/kernel_operator_mm_impl.h:
 // MmadCal(c, a, b, MmadParams).
-// Field order matches AscendC::MmadParams in kernel_struct_mm.h.
+// Scalar parameter order matches AscendC::MmadParams member declarations in
+// basic_api/kernel_struct_mm.h. fm and filter are 32-bit L0A/L0B byte offsets
+// because BiShengIR 1.2.0 only supports UB/L1/L0C memref allocations. Pipeline
+// barriers are the caller's responsibility; this op inserts none.
 template <typename DstT, typename InT, int Rank>
 __aicore__ __attribute__((always_inline)) void
 mmad_impl(uint32_t fm, uint32_t filter, uint16_t m, uint16_t n, uint16_t k,
@@ -21,9 +15,16 @@ mmad_impl(uint32_t fm, uint32_t filter, uint16_t m, uint16_t n, uint16_t k,
           bool enWinogradB, uint8_t unitFlag, bool kDirectionAlign,
           bool cmatrixSource, bool cmatrixInitVal,
           memref_t<__cc__ DstT, Rank> *dst) {
-  if (fmOffset != 0 || enSsparse || enWinogradA || enWinogradB) {
-    return;
-  }
+#ifdef ENABLE_CPU_TRACE_INTRINSIC
+  assert((fmOffset == 0) && "mmad: fmOffset must be 0 on dav-c220");
+  assert((!enSsparse) && "mmad: structured sparsity is not supported");
+  assert((!enWinogradA && !enWinogradB) &&
+         "mmad: Winograd modes are not supported");
+#endif
+  (void)fmOffset;
+  (void)enSsparse;
+  (void)enWinogradA;
+  (void)enWinogradB;
   bool initVal = cmatrixInitVal && (!isBias);
   __cc__ DstT *c = dst->aligned + dst->offset;
   __ca__ InT *a = reinterpret_cast<__ca__ InT *>(static_cast<uint64_t>(fm));

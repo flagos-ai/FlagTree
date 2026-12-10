@@ -681,6 +681,7 @@ def test_duplicate():
 def main():
     from test_cast_ops import main as test_cast_ops
     from test_compare_scalar import main as test_compare_scalar
+    from test_cube_native_ops import main as test_cube_native_ops
 
     for torch_dtype, tol in ((torch.float16, 1e-3), (torch.bfloat16, 1e-2)):
         test_gather_gm_to_l1(torch_dtype, tol)
@@ -690,6 +691,7 @@ def main():
     test_unpack_sort()
     test_compare_scalar()
     test_cast_ops()
+    test_cube_native_ops()
     test_sort32()
     test_mrgsort()
     test_gather_mask()

@@ -706,15 +706,29 @@ _LOAD_DATA_TRANSPOSE_SUFFIX_BY_DTYPE = {
     tl.bfloat16: "bf16",
 }
 
-_FIXPIPE_SUFFIX_BY_SRC_AND_QUANT = {
-    (tl.int32, 0): "s32_noquant",
-    (tl.int32, 11): "s32_deqf16",
-    (tl.float32, 0): "f32_noquant",
+_FIXPIPE_SPEC_BY_SRC_AND_QUANT = {
+    (tl.int32, 0): ("s32_noquant", tl.int32),
+    (tl.int32, 11): ("s32_deqf16", tl.float16),
+    (tl.float32, 0): ("f32_noquant", tl.float32),
 }
+
 
 def _check_bool_arg(value, arg_name, op_name):
     assert not isinstance(value, int) or isinstance(
         value, bool), (f"{op_name} requires {arg_name} to be a Python bool or tensor, got int {value!r}")
+
+
+def _gm_ptr_rank(value, arg_name, op_name):
+    ty = getattr(value, "type", getattr(value, "dtype", None))
+    assert ty is not None and hasattr(ty, "is_ptr") and ty.is_ptr(), (
+        f"{op_name} requires {arg_name} to be a GM pointer or 1D/2D block pointer, "
+        f"got {type(value).__name__} ({ty})")
+    elem = getattr(ty, "element_ty", None)
+    if elem is not None and hasattr(elem, "is_block") and elem.is_block():
+        rank = len(elem.shape)
+        assert rank in (1, 2), (f"{op_name} supports 1D/2D GM block pointers for {arg_name}, got {rank}D")
+        return rank
+    return 1
 
 
 @al.register_custom_op
@@ -722,31 +736,37 @@ class data_copy_gm2l1_nd2nz:
     """AscendC DataCopy<T>(dstL1, srcGM, Nd2NzParams) (GM ND -> L1 NZ).
 
     Matches CANN 9.1 `dav_c220/kernel_operator_data_copy_impl.h`
-    DataCopyGM2L1ND2NZImplBase. `src` is a 64-bit GM byte address; `out` is a
-    required 1D..4D L1 (#cbuf) tensor (or subview) of int8/uint8/fp16/bf16/
-    int16/uint16 elements. The 8 remaining parameters match
-    `AscendC::Nd2NzParams` in declaration order, types, and units.
+    DataCopyGM2L1ND2NZImplBase. `src` is a GM Triton pointer (`ptr + off`) or
+    1D/2D block pointer (`tl.make_block_ptr`) matching the element dtype of
+    `out`; `out` is a required 1D..4D L1 (#cbuf) tensor (or subview) of
+    int8/uint8/fp16/bf16/int16/uint16 elements. The 8 remaining parameters
+    expose every `AscendC::Nd2NzParams` field in struct member declaration order
+    (`basic_api/kernel_struct_data_copy.h`), types, and units.
 
-    Declared with pipe=PIPE_MTE1 so BiShengIR preserves the L1 (#cbuf) output
-    memref without inserting an unsupported hivm.hir.load; hardware execution
-    runs on PIPE_MTE2. No pipeline sync is inserted; the caller owns MTE2/MTE1
-    synchronization.
+    Note: Like `gather_gm_to_l1` (CUBE / PIPE_MTE2 + `#cbuf` out), kernels
+    calling this op must pass `enable_legacy_insert_load_store_for_mix_cv=True`
+    at launch time on CANN 9.1.0 / BiShengIR 1.2.0. No pipeline sync is
+    inserted; the caller owns MTE2/MTE1 synchronization.
     """
 
     core = al.CORE.CUBE
-    pipe = al.PIPE.PIPE_MTE1
+    pipe = al.PIPE.PIPE_MTE2
     mode = al.MODE.SIMD
 
-    def __init__(self, src: tl.uint64, ndNum: tl.uint16, nValue: tl.uint16, dValue: tl.uint16,
-                 srcNdMatrixStride: tl.uint16, srcDValue: tl.uint16, dstNzC0Stride: tl.uint16, dstNzNStride: tl.uint16,
-                 dstNzMatrixStride: tl.uint16, out=None):
+    def __init__(self, src, ndNum: tl.uint16, nValue: tl.uint16, dValue: tl.uint16, srcNdMatrixStride: tl.uint16,
+                 srcDValue: tl.uint16, dstNzC0Stride: tl.uint16, dstNzNStride: tl.uint16, dstNzMatrixStride: tl.uint16,
+                 out=None):
         assert out is not None, "data_copy_gm2l1_nd2nz requires an L1 out buffer"
-        rank = len(out.shape)
-        assert 1 <= rank <= 4, f"data_copy_gm2l1_nd2nz supports 1D..4D L1 tensors, got {rank}D"
-        dtype = _element_dtype(out)
-        suffix = _ND2NZ_SUFFIX_BY_DTYPE.get(dtype)
-        assert suffix is not None, f"data_copy_gm2l1_nd2nz does not support dtype {dtype}"
-        self.symbol = f"custom_data_copy_gm2l1_nd2nz_{suffix}_r{rank}"
+        src_rank = _gm_ptr_rank(src, "src", "data_copy_gm2l1_nd2nz")
+        dst_rank = len(out.shape)
+        assert 1 <= dst_rank <= 4, f"data_copy_gm2l1_nd2nz supports 1D..4D L1 tensors, got {dst_rank}D"
+        src_dtype = _element_dtype(src)
+        dst_dtype = _element_dtype(out)
+        assert src_dtype == dst_dtype, (
+            f"data_copy_gm2l1_nd2nz requires src dtype ({src_dtype}) to match out dtype ({dst_dtype})")
+        suffix = _ND2NZ_SUFFIX_BY_DTYPE.get(dst_dtype)
+        assert suffix is not None, f"data_copy_gm2l1_nd2nz does not support dtype {dst_dtype}"
+        self.symbol = f"custom_data_copy_gm2l1_nd2nz_{suffix}_s{src_rank}_d{dst_rank}"
         self.bitcode = CUSTOM_OPS_BITCODE
 
 
@@ -755,10 +775,12 @@ class load_data_l12l0a:
     """AscendC LoadData<T>(dstL0A, srcL1, LoadData2DParams) (L1 -> L0A).
 
     Matches CANN 9.1 `dav_c220/kernel_operator_mm_impl.h` LoadData2DL12L0ACal.
-    `dst` is a 32-bit L0A byte offset; `src` is a 1D..4D L1 (#cbuf) tensor.
-    The remaining arguments expose every `AscendC::LoadData2DParams` field in
-    struct declaration order, types, and units. `addrMode` must be 0 (inc) on
-    dav-c220. No value is returned and no pipeline sync is inserted.
+    `dst` is a 32-bit L0A byte offset (BiShengIR 1.2.0 only supports UB/L1/L0C
+    memref allocations); `src` is a 1D..4D L1 (#cbuf) tensor. The remaining
+    arguments expose every `AscendC::LoadData2DParams` field in struct member
+    declaration order (`basic_api/kernel_struct_mm.h`, which differs from the
+    C++ constructor parameter order). `addrMode` must be compile-time 0 (inc)
+    on dav-c220. No value is returned and no pipeline sync is inserted.
     """
 
     core = al.CORE.CUBE
@@ -773,8 +795,8 @@ class load_data_l12l0a:
         suffix = _LOAD_DATA_SUFFIX_BY_DTYPE.get(dtype)
         assert suffix is not None, f"load_data_l12l0a does not support dtype {dtype}"
         _check_bool_arg(ifTranspose, "ifTranspose", "load_data_l12l0a")
-        assert not isinstance(addrMode, int) or addrMode == 0, (
-            f"load_data_l12l0a only supports addrMode=0 (inc) on dav-c220, got {addrMode}")
+        assert isinstance(addrMode, int) and not isinstance(addrMode, bool) and addrMode == 0, (
+            f"load_data_l12l0a requires compile-time addrMode=0 (inc) on dav-c220, got {addrMode!r}")
         self.symbol = f"custom_load_data_l12l0a_{suffix}_r{rank}"
         self.bitcode = CUSTOM_OPS_BITCODE
 
@@ -784,10 +806,12 @@ class load_data_l12l0b:
     """AscendC LoadData<T>(dstL0B, srcL1, LoadData2DParams) (L1 -> L0B).
 
     Matches CANN 9.1 `dav_c220/kernel_operator_mm_impl.h` LoadData2DL12L0BCal.
-    `dst` is a 32-bit L0B byte offset; `src` is a 1D..4D L1 (#cbuf) tensor.
-    The remaining arguments expose every `AscendC::LoadData2DParams` field in
-    struct declaration order, types, and units. `addrMode` must be 0 (inc) on
-    dav-c220. No value is returned and no pipeline sync is inserted.
+    `dst` is a 32-bit L0B byte offset (BiShengIR 1.2.0 only supports UB/L1/L0C
+    memref allocations); `src` is a 1D..4D L1 (#cbuf) tensor. The remaining
+    arguments expose every `AscendC::LoadData2DParams` field in struct member
+    declaration order (`basic_api/kernel_struct_mm.h`). `addrMode` must be
+    compile-time 0 (inc) on dav-c220. No value is returned and no pipeline sync
+    is inserted.
     """
 
     core = al.CORE.CUBE
@@ -802,8 +826,8 @@ class load_data_l12l0b:
         suffix = _LOAD_DATA_SUFFIX_BY_DTYPE.get(dtype)
         assert suffix is not None, f"load_data_l12l0b does not support dtype {dtype}"
         _check_bool_arg(ifTranspose, "ifTranspose", "load_data_l12l0b")
-        assert not isinstance(addrMode, int) or addrMode == 0, (
-            f"load_data_l12l0b only supports addrMode=0 (inc) on dav-c220, got {addrMode}")
+        assert isinstance(addrMode, int) and not isinstance(addrMode, bool) and addrMode == 0, (
+            f"load_data_l12l0b requires compile-time addrMode=0 (inc) on dav-c220, got {addrMode!r}")
         self.symbol = f"custom_load_data_l12l0b_{suffix}_r{rank}"
         self.bitcode = CUSTOM_OPS_BITCODE
 
@@ -813,11 +837,12 @@ class load_data_l12l0b_transpose:
     """AscendC LoadDataWithTranspose<T>(dstL0B, srcL1, LoadData2dTransposeParams).
 
     Matches CANN 9.1 `dav_c220/kernel_operator_mm_impl.h`
-    LoadData2DL12L0BTransposeCal. `dst` is a 32-bit L0B byte offset; `src` is a
-    1D..4D L1 (#cbuf) tensor. The remaining arguments expose every
-    `AscendC::LoadData2dTransposeParams` field in struct declaration order,
-    types, and units. `addrMode` must be 0 (inc) on dav-c220. No value is
-    returned and no pipeline sync is inserted.
+    LoadData2DL12L0BTransposeCal. `dst` is a 32-bit L0B byte offset (BiShengIR
+    1.2.0 only supports UB/L1/L0C memref allocations); `src` is a 1D..4D L1
+    (#cbuf) tensor. The remaining arguments expose every
+    `AscendC::LoadData2dTransposeParams` field in struct member declaration
+    order (`basic_api/kernel_struct_mm.h`). `addrMode` must be compile-time 0
+    (inc) on dav-c220. No value is returned and no pipeline sync is inserted.
     """
 
     core = al.CORE.CUBE
@@ -831,8 +856,8 @@ class load_data_l12l0b_transpose:
         dtype = _element_dtype(src)
         suffix = _LOAD_DATA_TRANSPOSE_SUFFIX_BY_DTYPE.get(dtype)
         assert suffix is not None, f"load_data_l12l0b_transpose does not support dtype {dtype}"
-        assert not isinstance(addrMode, int) or addrMode == 0, (
-            f"load_data_l12l0b_transpose only supports addrMode=0 (inc) on dav-c220, got {addrMode}")
+        assert isinstance(addrMode, int) and not isinstance(addrMode, bool) and addrMode == 0, (
+            f"load_data_l12l0b_transpose requires compile-time addrMode=0 (inc) on dav-c220, got {addrMode!r}")
         self.symbol = f"custom_load_data_l12l0b_transpose_{suffix}_r{rank}"
         self.bitcode = CUSTOM_OPS_BITCODE
 
@@ -844,14 +869,14 @@ def _validate_mmad_common(op_name, expected_out_dtype, isBias, fmOffset, enSspar
     assert 1 <= rank <= 3, f"{op_name} supports 1D..3D L0C tensors, got {rank}D"
     out_dtype = _element_dtype(out)
     assert out_dtype == expected_out_dtype, f"{op_name} requires {expected_out_dtype} L0C out, got {out_dtype}"
-    for val, name in ((isBias, "isBias"), (enSsparse, "enSsparse"), (enWinogradA, "enWinogradA"),
-                      (enWinogradB, "enWinogradB"), (kDirectionAlign, "kDirectionAlign"),
-                      (cmatrixSource, "cmatrixSource"), (cmatrixInitVal, "cmatrixInitVal")):
+    for val, name in ((isBias, "isBias"), (kDirectionAlign, "kDirectionAlign"), (cmatrixSource, "cmatrixSource"),
+                      (cmatrixInitVal, "cmatrixInitVal")):
         _check_bool_arg(val, name, op_name)
-    assert not isinstance(fmOffset, int) or fmOffset == 0, f"{op_name} requires fmOffset=0 on dav-c220, got {fmOffset}"
-    assert not isinstance(enSsparse, bool) or not enSsparse, f"{op_name} does not support structured sparsity"
-    assert not isinstance(enWinogradA, bool) or not enWinogradA, f"{op_name} requires enWinogradA=False"
-    assert not isinstance(enWinogradB, bool) or not enWinogradB, f"{op_name} requires enWinogradB=False"
+    assert isinstance(fmOffset, int) and not isinstance(fmOffset, bool) and fmOffset == 0, (
+        f"{op_name} requires compile-time fmOffset=0 on dav-c220, got {fmOffset!r}")
+    assert isinstance(enSsparse, bool) and not enSsparse, f"{op_name} does not support structured sparsity"
+    assert isinstance(enWinogradA, bool) and not enWinogradA, f"{op_name} requires compile-time enWinogradA=False"
+    assert isinstance(enWinogradB, bool) and not enWinogradB, f"{op_name} requires compile-time enWinogradB=False"
     return rank
 
 
@@ -860,9 +885,12 @@ class mmad_s8:
     """AscendC Mmad<int32_t, int8_t, int8_t>(dstL0C, fmL0A, filterL0B, MmadParams).
 
     Matches CANN 9.1 `dav_c220/kernel_operator_mm_impl.h` MmadCal. `fm` and
-    `filter` are 32-bit L0A/L0B byte offsets; `out` is a required 1D..3D int32
-    L0C (#cc) tensor. The 12 middle arguments expose every `AscendC::MmadParams`
-    field in struct declaration order, types, and units. No pipeline sync is
+    `filter` are 32-bit L0A/L0B byte offsets (BiShengIR 1.2.0 only supports
+    UB/L1/L0C memref allocations); `out` is a required 1D..3D int32 L0C (#cc)
+    tensor. Kept separate from `mmad_bf16` because L0A/L0B offsets carry no
+    input element type metadata. The 12 middle arguments expose every
+    `AscendC::MmadParams` field in struct member declaration order
+    (`basic_api/kernel_struct_mm.h`), types, and units. No pipeline sync is
     inserted.
     """
 
@@ -884,8 +912,10 @@ class mmad_bf16:
     """AscendC Mmad<float, bfloat16_t, bfloat16_t>(dstL0C, fmL0A, filterL0B, MmadParams).
 
     Matches CANN 9.1 `dav_c220/kernel_operator_mm_impl.h` MmadCal. `fm` and
-    `filter` are 32-bit L0A/L0B byte offsets; `out` is a required 1D..3D fp32
-    L0C (#cc) tensor. Parameter order matches `AscendC::MmadParams`.
+    `filter` are 32-bit L0A/L0B byte offsets (BiShengIR 1.2.0 only supports
+    UB/L1/L0C memref allocations); `out` is a required 1D..3D fp32 L0C (#cc)
+    tensor. Parameter order matches `AscendC::MmadParams` member declarations
+    (`basic_api/kernel_struct_mm.h`). No pipeline sync is inserted.
     """
 
     core = al.CORE.CUBE
@@ -911,16 +941,25 @@ class fixpipe_l0c2gm:
       - (int32 L0C, QuantMode.DEQF16=11)    -> float16 GM (scalar deqScalar)
       - (float32 L0C, QuantMode.NO_QUANT=0) -> float32 GM
 
-    `dst` is a 64-bit GM byte address; `src` is a 1D..3D L0C (#cc) tensor.
-    The remaining 12 arguments expose every `AscendC::FixpipeParamsV220` field
-    in struct declaration order, types, and units. `quantPre` must be a
-    compile-time QuantMode integer; `isChannelSplit` must be False for
-    CFG_ROW_MAJOR. ND_PARA and DEQSCALE (for DEQF16) are configured per call
-    without inserting a PIPE_FIX barrier so consecutive transfers (for example
-    across double-buffered L0C banks) can pipeline; callers needing an explicit
-    PIPE_FIX drain can call `tle.dsa.tile_pipe_barrier(5)`. No value is returned.
-    Note: BiShengIR automatically tracks PIPE_M <-> PIPE_FIX synchronization
-    on compiler-allocated L0C (#cc) buffers; avoid emitting redundant manual
+    `dst` is a GM Triton pointer (`ptr + off`) or 1D/2D block pointer
+    (`tl.make_block_ptr`) matching the expected output element dtype, passed as
+    the first positional input (matching `__builtin_index_put` /
+    `__builtin_scatter_store`, since `hivm.hir.custom` requires `outs` to be
+    tensor/memref); `src` is a 1D..3D L0C (#cc) tensor. The remaining 12
+    arguments expose every `AscendC::FixpipeParamsV220` field in struct member
+    declaration order (`basic_api/kernel_struct_fixpipe.h`), types, and units.
+    `quantPre` must be a compile-time QuantMode integer; `isChannelSplit` must
+    be compile-time False for CFG_ROW_MAJOR. ND_PARA and DEQSCALE (for DEQF16)
+    are configured per call without inserting a PIPE_FIX barrier so consecutive
+    transfers across double-buffered L0C banks can pipeline; callers needing an
+    explicit PIPE_FIX drain can call `tle.dsa.tile_pipe_barrier(5)`. No value
+    is returned.
+
+    Note: Kernels passing GM pointers to `fixpipe_l0c2gm` must pass
+    `enable_legacy_insert_load_store_for_mix_cv=True` at launch time on CANN
+    9.1.0 / BiShengIR 1.2.0 (same reason as `gather_gm_to_l1`). BiShengIR
+    automatically tracks PIPE_M <-> PIPE_FIX synchronization on
+    compiler-allocated L0C (#cc) buffers; avoid emitting redundant manual
     M-to-FIX / FIX-to-M flags on eventID 0 for those buffers.
     """
 
@@ -928,21 +967,24 @@ class fixpipe_l0c2gm:
     pipe = al.PIPE.PIPE_FIX
     mode = al.MODE.SIMD
 
-    def __init__(self, dst: tl.uint64, src, nSize: tl.uint16, mSize: tl.uint16, srcStride: tl.uint16,
-                 dstStride: tl.uint32, quantPre: tl.int32, deqScalar: tl.uint64, ndNum: tl.uint16,
-                 srcNdStride: tl.uint16, dstNdStride: tl.uint16, reluEn: tl.int1, unitFlag: tl.uint8,
-                 isChannelSplit: tl.int1):
-        rank = len(src.shape)
-        assert 1 <= rank <= 3, f"fixpipe_l0c2gm supports 1D..3D L0C sources, got {rank}D"
+    def __init__(self, dst, src, nSize: tl.uint16, mSize: tl.uint16, srcStride: tl.uint16, dstStride: tl.uint32,
+                 quantPre: tl.int32, deqScalar: tl.uint64, ndNum: tl.uint16, srcNdStride: tl.uint16,
+                 dstNdStride: tl.uint16, reluEn: tl.int1, unitFlag: tl.uint8, isChannelSplit: tl.int1):
+        dst_rank = _gm_ptr_rank(dst, "dst", "fixpipe_l0c2gm")
+        src_rank = len(src.shape)
+        assert 1 <= src_rank <= 3, f"fixpipe_l0c2gm supports 1D..3D L0C sources, got {src_rank}D"
         src_dtype = _element_dtype(src)
         assert isinstance(quantPre, int) and not isinstance(quantPre, bool), (
             f"fixpipe_l0c2gm requires compile-time QuantMode integer quantPre, got {quantPre!r}")
-        suffix = _FIXPIPE_SUFFIX_BY_SRC_AND_QUANT.get((src_dtype, quantPre))
-        assert suffix is not None, (f"fixpipe_l0c2gm unsupported (src_dtype={src_dtype}, quantPre={quantPre}); "
-                                    f"supported pairs: {list(_FIXPIPE_SUFFIX_BY_SRC_AND_QUANT.keys())}")
+        spec = _FIXPIPE_SPEC_BY_SRC_AND_QUANT.get((src_dtype, quantPre))
+        assert spec is not None, (f"fixpipe_l0c2gm unsupported (src_dtype={src_dtype}, quantPre={quantPre}); "
+                                  f"supported pairs: {list(_FIXPIPE_SPEC_BY_SRC_AND_QUANT.keys())}")
+        suffix, expected_dst_dtype = spec
+        dst_dtype = _element_dtype(dst)
+        assert dst_dtype == expected_dst_dtype, (
+            f"fixpipe_l0c2gm ({suffix}) requires {expected_dst_dtype} GM dst pointer, got {dst_dtype}")
         _check_bool_arg(reluEn, "reluEn", "fixpipe_l0c2gm")
-        _check_bool_arg(isChannelSplit, "isChannelSplit", "fixpipe_l0c2gm")
-        assert not isinstance(isChannelSplit, bool) or not isChannelSplit, (
-            "fixpipe_l0c2gm (CFG_ROW_MAJOR) requires isChannelSplit=False")
-        self.symbol = f"custom_fixpipe_l0c2gm_{suffix}_r{rank}"
+        assert isinstance(isChannelSplit, bool) and not isChannelSplit, (
+            "fixpipe_l0c2gm (CFG_ROW_MAJOR) requires compile-time isChannelSplit=False")
+        self.symbol = f"custom_fixpipe_l0c2gm_{suffix}_d{dst_rank}_s{src_rank}"
         self.bitcode = CUSTOM_OPS_BITCODE

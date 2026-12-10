@@ -16,7 +16,7 @@ from triton.language.extra.cann.extension import compile_hint, custom as raw, mu
 | 类别 | 名字特征 | 设备侧实现来源 | 数量 |
 |------|----------|----------------|------|
 | 编译器内置模板算子 | 以 `__builtin_` 开头 | bishengir-compile 自带的 SIMT 模板库，无需 `symbol` / `bitcode` | 4 |
-| TLE 随包 bitcode 算子 | 普通名字 | `custom_ops/custom_ops.bc`，由 `registry.py` 提供 `symbol` | 13 |
+| TLE 随包 bitcode 算子 | 普通名字 | `custom_ops/custom_ops.bc`，由 `registry.py` 提供 `symbol` | 21 |
 
 # 2. 接口说明
 
@@ -86,7 +86,7 @@ tle.dsa.ascend.raw("__builtin_scatter_store", out_ptr, value, index, 1, 0, (1, )
 
 ## 3.1 总览
 
-当前仓库（`python/triton`）注册表共 17 个算子：
+当前仓库（`python/triton`）注册表共 25 个算子（4 个编译器内置模板 + 21 个随包 bitcode 算子，含 7 个 CANN 9.1 原生 Cube 原语）：
 
 | 算子名 | core | pipe | mode | 实现来源 | 输出个数 |
 |--------|------|------|------|----------|----------|
@@ -107,6 +107,14 @@ tle.dsa.ascend.raw("__builtin_scatter_store", out_ptr, value, index, 1, 0, (1, )
 | `unpack_sort` | VECTOR | PIPE_V | SIMD | `custom_ops.bc` | 2 |
 | `compare_scalar` | VECTOR | PIPE_V | SIMD | `custom_ops.bc` | 1 |
 | `cast_int4_to_fp16` | VECTOR | PIPE_V | SIMD | `custom_ops.bc` | 1 |
+| `flip` | VECTOR | PIPE_V | SIMD | `custom_ops.bc` | 1 |
+| `data_copy_gm2l1_nd2nz` | CUBE | PIPE_MTE2 | SIMD | `custom_ops.bc` | 1 |
+| `load_data_l12l0a` | CUBE | PIPE_MTE1 | SIMD | `custom_ops.bc` | 0 |
+| `load_data_l12l0b` | CUBE | PIPE_MTE1 | SIMD | `custom_ops.bc` | 0 |
+| `load_data_l12l0b_transpose` | CUBE | PIPE_MTE1 | SIMD | `custom_ops.bc` | 0 |
+| `mmad_s8` | CUBE | PIPE_M | SIMD | `custom_ops.bc` | 1 |
+| `mmad_bf16` | CUBE | PIPE_M | SIMD | `custom_ops.bc` | 1 |
+| `fixpipe_l0c2gm` | CUBE | PIPE_FIX | SIMD | `custom_ops.bc` | 0 |
 
 可在运行时自行确认当前环境实际注册了哪些算子：
 
@@ -178,7 +186,7 @@ __builtin_scatter_store(dst, value, index, bound: tl.int64, dim, dst_stride: tl.
 
 ## 3.3 TLE 随包 bitcode 算子
 
-这 13 个算子在 `python/triton/experimental/tle/language/dsa/ascend/custom_ops/registry.py` 注册，设备侧 C++ 实现统一编译进 `custom_ops.bc`，每个算子的 `symbol` 指向其中的函数。参数语义、逐算子的详细数值约束和更多示例见同目录下的 `CUSTOM_OP_USAGE.md`，此处仅给出签名与关键约束。
+这些随包算子在 `python/triton/experimental/tle/language/dsa/ascend/custom_ops/registry.py` 注册，设备侧 C++ 实现统一编译进 `custom_ops.bc`，每个算子的 `symbol` 指向其中的函数。参数语义、逐算子的详细数值约束和更多示例见同目录下的 `CUSTOM_OP_USAGE_cn.md`，此处仅给出签名与关键约束。
 
 | 算子名 | 签名（省略 `out`） | symbol | 关键约束 |
 |--------|--------------------|--------|----------|
@@ -195,6 +203,12 @@ __builtin_scatter_store(dst, value, index, bound: tl.int64, dim, dst_stride: tl.
 | `unpack_sort` | `(src_proposals, topk)` | `custom_unpack_sort_float` | 把紧凑 proposal 拆为值和索引；`out=[dst_value(fp32), dst_index(int32)]` |
 | `compare_scalar` | `(src, scalar, cmpMode, count)` | `custom_compare_scalar_{half,float}[_mask32]` | `cmpMode` 为 CANN CMPMODE：0=LT 1=GT 2=EQ 3=LE 4=GE 5=NE；`count` 须等于源长度；`out` 为 `uint16[N/16]` 或（仅 fp32）`uint32[N/32]`；size 为 2 的幂，fp32 ∈ [256, 4096]，fp16 ∈ [256, 32768] |
 | `cast_int4_to_fp16` | `(src, roundMode, count)` | `custom_cast_int4_to_fp16` | `src` 为 1D uint8，字节数为 2 的幂 ∈ [32, 8192]；`roundMode` 只支持 0（`CAST_NONE`）；`out` 为 `float16[2*N]`，`count == 2*N`；低 nibble 先输出 |
+| `data_copy_gm2l1_nd2nz` | `(src, ndNum, nValue, dValue, srcNdMatrixStride, srcDValue, dstNzC0Stride, dstNzNStride, dstNzMatrixStride)` | `custom_data_copy_gm2l1_nd2nz_{b8,b16}_s{1,2}_d{1..4}` | `src` 为 GM 指针或 1D/2D `make_block_ptr`，dtype 须与 `out` 一致（B8/B16）；`out` 为 1D..4D L1 张量；需 `enable_legacy_insert_load_store_for_mix_cv=True` |
+| `load_data_l12l0a` | `(dst, src, startIndex, dstGap, srcStride, ifTranspose, repeatTimes, sid, addrMode)` | `custom_load_data_l12l0a_{s8,bf16}_r{1..4}` | `dst` 为 32 位 L0A 字节偏移；`src` 为 1D..4D L1（int8/bf16）；`addrMode` 须为编译期 0 |
+| `load_data_l12l0b` | `(dst, src, startIndex, dstGap, srcStride, ifTranspose, repeatTimes, sid, addrMode)` | `custom_load_data_l12l0b_{s8,bf16}_r{1..4}` | `dst` 为 32 位 L0B 字节偏移；`src` 为 1D..4D L1（int8/bf16）；`addrMode` 须为编译期 0 |
+| `load_data_l12l0b_transpose` | `(dst, src, startIndex, repeatTimes, srcStride, dstGap, dstFracGap, addrMode)` | `custom_load_data_l12l0b_transpose_{s8,bf16}_r{1..4}` | `dst` 为 32 位 L0B 字节偏移；`src` 为 1D..4D L1（int8/bf16）；`addrMode` 须为编译期 0 |
+| `mmad_s8` / `mmad_bf16` | `(fm, filter, m, n, k, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB, unitFlag, kDirectionAlign, cmatrixSource, cmatrixInitVal)` | `custom_mmad_{s8,bf16}_r{1..3}` | `fm`/`filter` 为 32 位 L0A/L0B 字节偏移；`out` 为 1D..3D L0C（int32/fp32）；`fmOffset=0` 且 `enSsparse/enWinogradA/enWinogradB=False`（编译期） |
+| `fixpipe_l0c2gm` | `(dst, src, nSize, mSize, srcStride, dstStride, quantPre, deqScalar, ndNum, srcNdStride, dstNdStride, reluEn, unitFlag, isChannelSplit)` | `custom_fixpipe_l0c2gm_{s32_noquant,s32_deqf16,f32_noquant}_d{1,2}_s{1..3}` | `dst` 为 GM 指针或 1D/2D `make_block_ptr`（dtype 须匹配输出类型）；`src` 为 1D..3D L0C；`quantPre` 须为编译期 `QuantMode`；`isChannelSplit` 须为编译期 `False`；需 `enable_legacy_insert_load_store_for_mix_cv=True` |
 
 `sort_1d_pack` 的 `sort_impl` 取值（`tle.dsa.ascend.custom_ops` 导出的 constexpr）：
 
@@ -295,9 +309,9 @@ dst_shape=(1, 2, 3), dst_offset=(4, 5, 6), dst_stride=(8, 4, 1))
 tle.dsa.ascend.raw("__builtin_scatter_store", out_ptr, value, index, 1, 0, (1, ), (2, ), (1, ))
 ```
 
-## 4.4 MTE2 gather 算子需要额外的 launch 选项
+## 4.4 跨 GM / 片上搬运算子需要额外的 launch 选项
 
-`gather_gm_to_l1` / `gather_gm_to_ub` 使用 PIPE_MTE2 + `__cbuf__` / `__ubuf__` 的 C++ ABI，必须在 kernel launch 时传 `enable_legacy_insert_load_store_for_mix_cv=True`：
+`gather_gm_to_l1` / `gather_gm_to_ub` / `data_copy_gm2l1_nd2nz` / `fixpipe_l0c2gm` 使用 `PIPE_MTE2` / `PIPE_FIX` 且同时操作 `__gm__` 与 `__cbuf__` / `__ubuf__` / `__cc__` 的 C++ ABI，在 CANN 9.1.0（BiShengIR 1.2.0）上必须在 kernel launch 时传 `enable_legacy_insert_load_store_for_mix_cv=True`：
 
 ```python
 gather_l1_kernel[grid](src, index, query, output,
@@ -305,7 +319,7 @@ gather_l1_kernel[grid](src, index, query, output,
                        enable_legacy_insert_load_store_for_mix_cv=True)
 ```
 
-完整可运行示例见 `python/tutorials/tle/custom/test_custom_ops.py`、`test_compare_scalar.py`、`test_cast_ops.py`。
+完整可运行示例见 `python/tutorials/tle/custom/test_custom_ops.py`、`test_compare_scalar.py`、`test_cast_ops.py`、`test_cube_native_ops.py`。
 
 # 5. 约束说明
 
