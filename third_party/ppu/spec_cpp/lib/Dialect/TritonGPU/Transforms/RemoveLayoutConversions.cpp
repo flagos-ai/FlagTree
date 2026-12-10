@@ -5053,6 +5053,36 @@ void LayoutRematerialization::backwardRematerialization(
   RankedTensorType targetType = convertOp.getType();
   if (isa<DotOperandEncodingAttr>(targetType.getEncoding()))
     return;
+
+#ifdef __PPU__
+  // A one-shot coalesced store value convert: rematerializing it duplicates
+  // the store's address/mask chain in another layout and can cost more than
+  // the convert (bmm 4x98x1024x4096 float32: -11%). CSE later merges the
+  // duplicate and keeps the worse layout. Keep the convert for this case;
+  // loop-resident/scatter stores still rematerialize.
+  if (isa<BlockedEncodingAttr>(targetType.getEncoding()) &&
+      isa<BlockedEncodingAttr>(
+          cast<RankedTensorType>(convertOp.getSrc().getType())
+              .getEncoding())) {
+    for (Operation *user : convertOp.getResult().getUsers()) {
+      auto store = dyn_cast<StoreOp>(user);
+      if (!store)
+        continue;
+      bool inLoop = store->getParentOfType<scf::ForOp>() ||
+                    store->getParentOfType<scf::WhileOp>();
+      if (inLoop)
+        continue;
+      auto ptrType = dyn_cast<RankedTensorType>(store.getPtr().getType());
+      if (!ptrType)
+        continue;
+      SmallVector<unsigned> order = getOrderForMemory(ptrType);
+      SmallVector<unsigned> threads = getThreadsPerWarp(ptrType);
+      if (!order.empty() && order.front() < threads.size() &&
+          threads[order.front()] > 1)
+        return;
+    }
+  }
+#endif // __PPU__
   Value oldV = convertOp.getSrc();
   LDBG("check backward remat with source " << oldV << " encoding "
                                            << targetType.getEncoding());
