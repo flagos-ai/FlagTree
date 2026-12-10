@@ -2158,12 +2158,22 @@ static bool widensPastVectorAccess(ModuleAxisInfoAnalysis *axisInfo, Value ptr,
   unsigned current = getContigAlongMemoryOrder(ptrType);
   unsigned target =
       getContigAlongMemoryOrder(ptrType.cloneWithEncoding(targetEncoding));
-  if (target <= current || current * bits < kMaxAccessBits)
+  if (target <= current)
     return false;
+  // A narrow per-thread access (e.g. 32-bit x 1) used to return early because
+  // it was not a full 128-bit vector. That skipped AxisInfo entirely, so a
+  // scatter store could be widened from 1 to 4 unchecked. Consult the real
+  // contiguity first: if the addresses cannot back the wider run, reject.
   SmallVector<unsigned> order = getOrderForMemory(ptrType);
   AxisInfo *info = axisInfo ? axisInfo->getAxisInfo(ptr) : nullptr;
   if (!info || order.empty())
-    return true;
+    return current * bits >= kMaxAccessBits;
+  int64_t contiguity = std::min<int64_t>(info->getContiguity(order.front()),
+                                         ptrType.getDimSize(order.front()));
+  if (contiguity <= int64_t(current))
+    return true; // real addresses are scatter/narrower than the layout width
+  if (current * bits < kMaxAccessBits)
+    return false; // a genuinely coalesced narrow access can widen safely
   // The vector width the lowering issues today (as LoadStoreConversionBase::
   // getVectorSize computes it).
   unsigned vec = std::min(current, axisInfo->getContiguity(ptr));
@@ -2171,8 +2181,6 @@ static bool widensPastVectorAccess(ModuleAxisInfoAnalysis *axisInfo, Value ptr,
     vec = std::min(vec, axisInfo->getMaskAlignment(mask));
   if (vec * bits < kMaxAccessBits)
     return false;
-  int64_t contiguity = std::min<int64_t>(info->getContiguity(order.front()),
-                                         ptrType.getDimSize(order.front()));
   return contiguity > current;
 }
 
@@ -2623,6 +2631,36 @@ bool LayoutPropagation::solveSmallComponents() {
     return false;
   };
 
+  // Commit-layer load guard: the forward pass already checks loads in
+  // collectProducerClosure, but a small-component/merged proposal can retag a
+  // load without going through that path. Reuse the existing real-contiguity
+  // and memory-order logic instead of inventing a second load guard.
+  auto proposalWidensLoadAccess = [&](const Proposal &proposal) {
+    for (auto &it : proposal) {
+      for (Operation *user : it.first.getUsers()) {
+        auto loadOp = dyn_cast<LoadOp>(user);
+        if (!loadOp || loadOp.getPtr() != it.first)
+          continue;
+        auto ptrType = dyn_cast<RankedTensorType>(it.first.getType());
+        if (!ptrType || !ptrType.getEncoding())
+          continue;
+        Attribute target = getProposalEncoding(proposal, it.first);
+        if (!target || target == ptrType.getEncoding())
+          continue;
+        SmallVector<unsigned> currentOrder = getOrderForMemory(ptrType);
+        SmallVector<unsigned> targetOrder =
+            getOrderForMemory(ptrType.cloneWithEncoding(target));
+        if (!currentOrder.empty() && !targetOrder.empty() &&
+            currentOrder.front() != targetOrder.front())
+          return true;
+        if (widensPastRealContiguity(axisInfoAnalysis, it.first,
+                                     ptrType.getElementType(), target))
+          return true;
+      }
+    }
+    return false;
+  };
+
   auto commitIfProfitable = [&](Proposal &proposal, bool requireBenefit,
                                 bool rejectReachableReductionOrScan = true,
                                 bool restrictWeakStoreProposals = false) {
@@ -2714,13 +2752,15 @@ bool LayoutPropagation::solveSmallComponents() {
       }
     }
 #endif // __PPU__
-    // A "weak" proposal removes a single one-shot convert outside any loop; its
-    // layout ripple can cost more than it saves, so only loop-resident or
-    // multi-convert components are admitted.
-    bool isWeakProposal =
-        removedConverts < 2 && !proposalHasLoopResidentValue(proposal);
-    if (isWeakProposal &&
-        (restrictWeakStoreProposals || proposalAmplifiesScatterStore(proposal)))
+    // Access safety is independent of the convert count and of whether the
+    // proposal is loop-resident. Sort's sweep kernel removes four converts and
+    // is loop-resident, so the old isWeakProposal gate let a scatter-store
+    // retag through; keep the check unconditional.
+    if (proposalAmplifiesScatterStore(proposal))
+      return false;
+    if (proposalDecoalescesContiguousStore(proposal))
+      return false;
+    if (proposalWidensLoadAccess(proposal))
       return false;
     // In a pure data-movement kernel, amplifying a scatter store to remove a
     // convert is a loss when the stored value is only a copy of a coalesced
@@ -2736,8 +2776,6 @@ bool LayoutPropagation::solveSmallComponents() {
     // only shifts the layout boundary (unpriced by the convert-only cost model)
     // and can turn a register-local pack/unpack into a decoalescing shuffle.
     if (memoryMovementOnly && proposalBridgesRadixSplitMerge(proposal))
-      return false;
-    if (removedConverts < 2 && proposalDecoalescesContiguousStore(proposal))
       return false;
     if (!proposalHasOnlyPairedForBlockArgs(proposal))
       return false;
@@ -2833,6 +2871,14 @@ bool LayoutPropagation::solveSmallComponents() {
         widensPastVectorAccess(axisInfoAnalysis, atomicOp.getPtr(),
                                atomicOp.getMask(), valType.getElementType(),
                                encoding))
+      return false;
+    // An atomic retag can keep the same per-thread width but spread the value
+    // over fewer cooperating threads (e.g. 1-D #blocked -> slice of a 2-D
+    // #blocked). That turns a 16-way atomic into a 1-way atomic and serializes
+    // the reduction; keep the current layout when parallelism drops.
+    auto targetValType = valType.cloneWithEncoding(encoding);
+    if (getStoreThreadParallelism(targetValType) <
+        getStoreThreadParallelism(valType))
       return false;
     if (!collectOperand(atomicOp.getVal()) ||
         !collectOperand(atomicOp.getPtr()))
@@ -3602,6 +3648,32 @@ static bool loopCarriesSizeOneValue(Value value) {
   return false;
 }
 
+// The result of an scf.for and its region iter arg are the same loop-carried
+// value. rewriteForOp converts the init operand to the result's encoding and
+// maps the iter arg to the new loop argument, so the two must resolve to one
+// encoding. A performance filter that prunes one of them must prune both.
+static SmallVector<Value, 2> loopCarriedPartners(Value value) {
+  SmallVector<Value, 2> partners;
+  auto add = [&](Value v) {
+    if (v && isa<RankedTensorType>(v.getType()))
+      partners.push_back(v);
+  };
+  if (auto result = dyn_cast<OpResult>(value)) {
+    if (auto forOp = dyn_cast<scf::ForOp>(result.getOwner())) {
+      unsigned i = result.getResultNumber();
+      add(forOp.getRegionIterArg(i));
+    }
+  } else if (auto arg = dyn_cast<BlockArgument>(value)) {
+    if (auto forOp = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp())) {
+      unsigned i = arg.getArgNumber();
+      if (i >= forOp.getNumInductionVars()) {
+        add(forOp.getResult(i - forOp.getNumInductionVars()));
+      }
+    }
+  }
+  return partners;
+}
+
 void LayoutPropagation::resolveConflicts() {
 #ifdef __FLAGTREE_RLC_ENHANCE__
   // A value reached only through synthesized parents keeps its own encoding
@@ -3663,16 +3735,33 @@ void LayoutPropagation::resolveConflicts() {
       if (reduceAxes.size() > 1)
         continue;
       for (unsigned axis : reduceAxes) {
+        // A layout assigned to an scf.for result and its region iter arg must
+        // agree; rewriteForOp rewires one to the other. Prune the whole
+        // loop-carried component, not just the value that feeds the reduce.
+        SmallVector<Value, 3> component;
+        component.push_back(it.first);
+        for (Value partner : loopCarriedPartners(it.first))
+          component.push_back(partner);
+
         unsigned fewestWarps = ~0u;
         unsigned mostWarps = 0;
-        for (Attribute enc : info.encodings) {
-          auto blocked = dyn_cast<BlockedEncodingAttr>(enc);
-          if (!blocked)
+        unsigned mostThreads = 0;
+        for (Value member : component) {
+          auto layoutIt = layouts.find(member);
+          if (layoutIt == layouts.end())
             continue;
-          ArrayRef<unsigned> warps = blocked.getWarpsPerCTA();
-          if (axis < warps.size()) {
-            fewestWarps = std::min(fewestWarps, warps[axis]);
-            mostWarps = std::max(mostWarps, warps[axis]);
+          for (Attribute enc : layoutIt->second.encodings) {
+            auto blocked = dyn_cast<BlockedEncodingAttr>(enc);
+            if (!blocked)
+              continue;
+            ArrayRef<unsigned> warps = blocked.getWarpsPerCTA();
+            if (axis < warps.size()) {
+              fewestWarps = std::min(fewestWarps, warps[axis]);
+              mostWarps = std::max(mostWarps, warps[axis]);
+            }
+            ArrayRef<unsigned> threads = blocked.getThreadsPerWarp();
+            if (axis < threads.size())
+              mostThreads = std::max(mostThreads, threads[axis]);
           }
         }
         if (fewestWarps == ~0u)
@@ -3683,24 +3772,99 @@ void LayoutPropagation::resolveConflicts() {
         // the fast layout is the one with the most reduce-axis warps.
         bool avoidReplication = loopCarriesSizeOneValue(it.first);
         unsigned wanted = avoidReplication ? mostWarps : fewestWarps;
-        SmallVector<Attribute, 8> keep;
-        for (Attribute enc : info.encodings) {
-          auto blocked = dyn_cast<BlockedEncodingAttr>(enc);
-          if (!blocked) {
-            keep.push_back(enc);
+
+        // Warp count alone is not enough.  A layout with one warp on the reduce
+        // axis but only one *thread* on that axis serializes a 1024-wide
+        // reduction inside each lane (compute_global_hist_kernel: A uses
+        // threadsPerWarp=[1,32], B [32,1], and B is ~30x slower).  When the
+        // reduce axis is large and a candidate really spreads threads across
+        // it, reject candidates that leave a single thread on that axis.  Keep
+        // the rule local to large axes so small reductions are unaffected.
+        auto valueType = dyn_cast<RankedTensorType>(it.first.getType());
+        int64_t axisSize =
+            valueType && axis < unsigned(valueType.getRank())
+                ? valueType.getDimSize(axis)
+                : 0;
+        bool preferThreadedAxis = axisSize >= 64 && mostThreads >= 16;
+
+        SmallVector<SmallVector<Attribute, 8>, 4> keeps;
+        bool impossible = false;
+        for (Value member : component) {
+          auto layoutIt = layouts.find(member);
+          if (layoutIt == layouts.end()) {
+            keeps.emplace_back();
             continue;
           }
-          ArrayRef<unsigned> warps = blocked.getWarpsPerCTA();
-          if (axis >= warps.size() ||
-              (avoidReplication ? warps[axis] >= wanted
-                                : warps[axis] <= wanted))
-            keep.push_back(enc);
+          SmallVector<Attribute, 8> keep;
+          for (Attribute enc : layoutIt->second.encodings) {
+            auto blocked = dyn_cast<BlockedEncodingAttr>(enc);
+            if (!blocked) {
+              keep.push_back(enc);
+              continue;
+            }
+            ArrayRef<unsigned> warps = blocked.getWarpsPerCTA();
+            ArrayRef<unsigned> threads = blocked.getThreadsPerWarp();
+            if (preferThreadedAxis && axis < threads.size() &&
+                threads[axis] < 16)
+              continue;
+            if (axis >= warps.size() ||
+                (avoidReplication ? warps[axis] >= wanted
+                                  : warps[axis] <= wanted))
+              keep.push_back(enc);
+          }
+          // If one member has no surviving candidate, pruning the rest would
+          // make the loop-carried pair disagree. Leave the whole component
+          // alone and let the cost model decide.
+          if (keep.empty()) {
+            impossible = true;
+            break;
+          }
+          keeps.push_back(std::move(keep));
         }
-        if (keep.empty() || keep.size() == info.encodings.size())
+        if (impossible)
           continue;
-        info.encodings.clear();
-        for (Attribute enc : keep)
-          info.encodings.insert(enc);
+
+        // The result and its iter arg must use the same encoding (they are the
+        // same scf.for type slot). Keep only the candidates every member can
+        // use; if that intersection is empty, this axis cannot be satisfied by
+        // a shared layout and the component is left to the cost model.
+        SmallVector<Attribute, 8> shared;
+        bool haveShared = false;
+        for (auto [member, keep] : llvm::zip(component, keeps)) {
+          if (layouts.find(member) == layouts.end())
+            continue;
+          if (!haveShared) {
+            shared = keep;
+            haveShared = true;
+            continue;
+          }
+          llvm::erase_if(shared, [&](Attribute enc) {
+            return !llvm::is_contained(keep, enc);
+          });
+        }
+        if (!haveShared || shared.empty())
+          continue;
+
+        bool changed = false;
+        for (auto [member, keep] : llvm::zip(component, keeps)) {
+          auto layoutIt = layouts.find(member);
+          if (layoutIt == layouts.end())
+            continue;
+          changed |= shared.size() != layoutIt->second.encodings.size() ||
+                     !llvm::all_of(layoutIt->second.encodings, [&](Attribute enc) {
+                       return llvm::is_contained(shared, enc);
+                     });
+        }
+        if (!changed)
+          continue;
+        for (Value member : component) {
+          auto layoutIt = layouts.find(member);
+          if (layoutIt == layouts.end())
+            continue;
+          layoutIt->second.encodings.clear();
+          for (Attribute enc : shared)
+            layoutIt->second.encodings.insert(enc);
+        }
       }
     }
   }
@@ -5618,6 +5782,34 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
 }
 
 #ifdef __FLAGTREE_RLC_ENHANCE__
+// Duplicable-load remat exists to replace the shared-memory round trip of a
+// small vector broadcast onto an MMA accumulator. A function with no MMA
+// encoding has no such round trip, so enabling the path there only copies the
+// load's address/mask chain into a second encoding. any_dims (no MMA) is the
+// motivating case: the vals address chain is duplicated into [1,32] and the
+// pointer converted back to [32,1], and the leftover duplicate later makes
+// TleSelectEncodings flip the whole kernel (~-69%). Scope the path to functions
+// that actually contain an MMA layout.
+static bool functionHasMmaEncoding(FuncOp funcOp) {
+  bool found = false;
+  funcOp.walk([&](Operation *op) {
+    if (found)
+      return;
+    for (Value result : op->getResults()) {
+      auto type = dyn_cast<RankedTensorType>(result.getType());
+      if (!type)
+        continue;
+      Attribute encoding = type.getEncoding();
+      if (encoding &&
+          (isa<MmaEncodingTrait>(encoding) || isMmaSliceEncoding(encoding))) {
+        found = true;
+        return;
+      }
+    }
+  });
+  return found;
+}
+
 bool backwardRematerialization(ModuleOp module, bool duplicableLoadRemat,
                                bool replicationCost) {
 #else  // __FLAGTREE_RLC_ENHANCE__
@@ -5636,7 +5828,9 @@ bool backwardRematerialization(ModuleOp module) {
 #endif // __FLAGTREE_RLC_ENHANCE__
   module.walk([&](FuncOp funcOp) {
 #ifdef __FLAGTREE_RLC_ENHANCE__
-    LayoutRematerialization layoutRemat(funcOp, duplicableLoadRemat, axisInfo,
+    bool funcDupLoads = duplicableLoadRemat && functionHasMmaEncoding(funcOp);
+    LayoutRematerialization layoutRemat(funcOp, funcDupLoads,
+                                       funcDupLoads ? axisInfo : nullptr,
                                        /*storeLayoutRemat=*/false,
                                        replicationCost);
 #else  // __FLAGTREE_RLC_ENHANCE__
@@ -5860,7 +6054,11 @@ public:
     // are enabled so the all-disabled path stays identical to the original
     // pass.
     std::optional<ModuleAxisInfoAnalysis> axisInfoAnalysis;
-    if (smallComponentSolving)
+    // The access-safety guards also depend on AxisInfo. Build it whenever any
+    // RLC phase that consults real contiguity is enabled, not only for the
+    // small-component phase; otherwise opening access-safety alone would see
+    // realContig == 1 and reject every store widening.
+    if (costBased || smallComponentSolving)
       axisInfoAnalysis.emplace(m);
     ModuleAxisInfoAnalysis *axisInfo =
         axisInfoAnalysis ? &*axisInfoAnalysis : nullptr;
@@ -5904,7 +6102,11 @@ public:
       // producer operation to avoid having to convert. Under Phase 3 the
       // slices may additionally duplicate small access-preserving vector
       // loads (a per-row vector consumed in two layouts).
-      changed = backwardRematerialization(m, storeLayoutRemat, enableRlcEnhance);
+      // Keep duplicable-load remat independent of the store-remat sub-switch.
+      // Previously --store-remat=0 also disabled duplicable loads, which made
+      // the ablation label wrong and removed a potential win.
+      changed = backwardRematerialization(
+          m, /*duplicableLoadRemat=*/enableRlcEnhance, enableRlcEnhance);
 #else
       // producer operation to avoid having to convert.
       changed = backwardRematerialization(m);
