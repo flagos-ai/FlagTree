@@ -19,5 +19,6 @@ include python/test-requirements.txt
 prune python/triton/backends/*
 prune python/triton/language/extra/*
 prune python/triton/profiler
+prune third_party/flagmega
 exclude python/triton/spec/*
 global-exclude *.py[cod]
