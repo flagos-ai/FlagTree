@@ -280,7 +280,8 @@ def get_current_stream(device):
 
 @backend_strategy_registry.register("mindspore", "header_file")
 def header_file(enable_taskqueue):
-    return f'''#include "include/utils/device_manager_conf.h"
+    return f'''#include <memory>
+#include "include/utils/device_manager_conf.h"
 #include "include/runtime/hardware_abstract/device_context/device_context_manager.h"
 #include "include/mindspore/ops/kernel/ascend/aclnn/pyboost_impl/aclnn_utils.h"
 {'#include "include/pynative/utils/runtime/op_executor.h"' if {enable_taskqueue} else ''}
@@ -290,30 +291,161 @@ def header_file(enable_taskqueue):
 @backend_strategy_registry.register("torch_npu", "header_file")
 def header_file(enable_taskqueue):
     return f'''#include <ATen/ATen.h>
-#include <torch_npu/csrc/core/npu/NPUWorkspaceAllocator.h>
+#include <torch_npu/csrc/core/npu/NPUCachingAllocator.h>
+#include <torch_npu/csrc/core/npu/NPUStream.h>
+#include <torch_npu/csrc/core/npu/NPUGraphsUtils.h>
+#include <c10/core/DeviceGuard.h>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
 {'#include <torch_npu/csrc/framework/OpCommand.h>' if {enable_taskqueue} else ''}'''
+
+
+@backend_strategy_registry.register("mindspore", "workspace_support")
+def workspace_support():
+    return "", "workspace_addr_ptr", ""
+
+
+@backend_strategy_registry.register("torch_npu", "workspace_support")
+def workspace_support():
+    return r"""
+// The task handler shares ownership until submission. Cached blocks then use
+// allocator stream tracking. Raw blocks require a successful completion wait.
+class LaunchWorkspace {
+ public:
+  LaunchWorkspace(uint64_t size, aclrtStream stream, c10_npu::NPUStream current,
+                  bool managed, bool capturing) : stream_(stream), device_(current.device()) {
+    TORCH_CHECK(size > 0 && size <= INT64_MAX - 32,
+                "Triton scratch allocation size is out of range");
+    static const bool force_uncached = [] {
+      const char* value = std::getenv("PYTORCH_NO_NPU_MEMORY_CACHING");
+      return value && std::strtol(value, nullptr, 10) != 0;
+    }();
+    if (managed && (!force_uncached || capturing)) {
+      tensor_ = at::empty(static_cast<int64_t>(size),
+                          at::TensorOptions().device(device_).dtype(at::kByte));
+      // Capture submits inline on the allocation stream and uses its private pool.
+      if (!capturing) {
+        try {
+          c10_npu::NPUCachingAllocator::recordStream(tensor_.storage().data_ptr(), current);
+        } catch (...) {
+          release_cached();
+          throw;
+        }
+      }
+      data_ = tensor_.data_ptr();
+      return;
+    }
+    // External/raw stream handles cannot be recorded by TorchNPU's allocator.
+    auto status = aclrtCreateEventWithFlag(&event_, ACL_EVENT_SYNC);
+    TORCH_CHECK(status == ACL_SUCCESS, "Triton scratch event creation failed: ", status);
+    status = aclrtMallocAlign32(&data_, size + 32, ACL_MEM_MALLOC_HUGE_FIRST);
+    if (status != ACL_SUCCESS) {
+      if (aclrtDestroyEvent(event_) != ACL_SUCCESS) {
+        std::fprintf(stderr, "Triton scratch event cleanup failed\n");
+      }
+      TORCH_CHECK(false, "Triton scratch allocation failed: ", status);
+    }
+  }
+
+  LaunchWorkspace(const LaunchWorkspace&) = delete;
+  LaunchWorkspace& operator=(const LaunchWorkspace&) = delete;
+  void* data() const noexcept { return data_; }
+
+  void initialize_lock(int64_t count, int64_t value) {
+    if (tensor_.defined()) {
+      // ATen fill is ordered on the managed stream and re-executes on replay.
+      tensor_.view(at::kLong).fill_(value);
+    } else {
+      std::vector<int64_t> values(count, value);
+      TORCH_CHECK(aclrtMemcpy(data_, count * sizeof(int64_t), values.data(),
+                              count * sizeof(int64_t), ACL_MEMCPY_HOST_TO_DEVICE) == ACL_SUCCESS,
+                  "Triton sync-block-lock initialization failed");
+    }
+  }
+
+  void retire() noexcept {
+    if (event_ != nullptr) {
+      recorded_ = aclrtRecordEvent(event_, stream_) == ACL_SUCCESS;
+      if (!recorded_) {
+        std::fprintf(stderr, "Triton scratch event record failed, waiting on launch stream\n");
+      }
+    }
+  }
+
+  ~LaunchWorkspace() noexcept {
+    if (tensor_.defined()) {
+      release_cached();
+      return;
+    }
+    try {
+      const c10::DeviceGuard guard(device_);
+      const bool complete = recorded_ ? aclrtSynchronizeEvent(event_) == ACL_SUCCESS
+                                     : aclrtSynchronizeStream(stream_) == ACL_SUCCESS;
+      if (!complete) {
+        // Failed completion proof must retain both memory and its event.
+        std::fprintf(stderr, "Triton scratch completion unknown, retaining allocation\n");
+        return;
+      }
+      if (aclrtFree(data_) != ACL_SUCCESS) {
+        std::fprintf(stderr, "Triton scratch free failed, retaining allocation\n");
+      }
+      if (aclrtDestroyEvent(event_) != ACL_SUCCESS) {
+        std::fprintf(stderr, "Triton scratch event destruction failed\n");
+      }
+    } catch (...) {
+      std::fprintf(stderr, "Triton scratch cleanup failed, retaining allocation\n");
+    }
+  }
+
+ private:
+  void release_cached() noexcept {
+    try {
+      // Detach before calling the allocator so a failed deleter cannot escape
+      // Tensor's noexcept destruction or run twice after a partial release.
+      auto& allocation = tensor_.storage().mutable_data_ptr();
+      const auto deleter = allocation.get_deleter();
+      void* context = allocation.release_context();
+      const c10::DeviceGuard guard(device_);
+      deleter(context);
+    } catch (...) {
+      (void)tensor_.unsafeReleaseTensorImpl();
+      std::fprintf(stderr, "Triton cached scratch cleanup failed, retaining allocation\n");
+    }
+  }
+
+  at::Tensor tensor_;
+  aclrtStream stream_;
+  c10::Device device_;
+  aclrtEvent event_ = nullptr;
+  void* data_ = nullptr;
+  bool recorded_ = false;
+};
+""", "workspace->data()", "workspace->retire();"
 
 
 @backend_strategy_registry.register("mindspore", "allocate_memory")
 def allocate_memory(size, stream):
-    return f'''auto work_ptr = std::make_shared<mindspore::kernel::pyboost::MemBlock>(device_context, {size}, reinterpret_cast<uint64_t>({stream}));
+    return f'''auto work_ptr = std::make_unique<mindspore::kernel::pyboost::MemBlock>(device_context, {size}, reinterpret_cast<uint64_t>({stream}));
     workspace_addr_ptr = work_ptr->ptr_;'''
 
 
 @backend_strategy_registry.register("torch_npu", "allocate_memory")
 def allocate_memory(size, stream):
-    return f"workspace_addr_ptr = const_cast<void *>(at::empty({size}, at::TensorOptions().device(at::kPrivateUse1).dtype(at::kByte)).storage().data());"
+    return (f"auto workspace = std::make_shared<LaunchWorkspace>"
+            f"({size}, {stream}, current_stream, managed_stream, capturing);")
 
 
 @backend_strategy_registry.register("mindspore", "allocate_sync_block_lock")
 def allocate_sync_block_lock(size, stream):
-    return f'''auto sync_ptr = std::make_shared<mindspore::kernel::pyboost::MemBlock>(device_context, {size}, reinterpret_cast<uint64_t>({stream}));
-    syncBlockLock_ptr = work_ptr->ptr_;'''
+    return f'''auto sync_ptr = std::make_unique<mindspore::kernel::pyboost::MemBlock>(device_context, {size}, reinterpret_cast<uint64_t>({stream}));
+    void *syncBlockLock_ptr = sync_ptr->ptr_;'''
 
 
 @backend_strategy_registry.register("torch_npu", "allocate_sync_block_lock")
 def allocate_sync_block_lock(size, stream):
-    return f"syncBlockLock_ptr = const_cast<void *>(at_npu::native::allocate_workspace({size}, {stream}).storage().data());"
+    return f'''auto sync_block_lock = std::make_shared<LaunchWorkspace>({size}, {stream}, current_stream, managed_stream, capturing);
+    void *syncBlockLock_ptr = sync_block_lock->data();'''
 
 
 @backend_strategy_registry.register("mindspore", "pre_launch")
@@ -331,11 +463,14 @@ def pre_launch(first_call):
 
 
 @backend_strategy_registry.register("mindspore", "async_launch")
-def async_launch(func):
+def async_launch(func, needs_owner=False):
     return f'''mindspore::runtime::OpExecutor::DispatchLaunchTask({func});'''
 
 
 @backend_strategy_registry.register("torch_npu", "async_launch")
-def async_launch(func):
+def async_launch(func, needs_owner=False):
+    if needs_owner:
+        # EXECUTE_OPAPI retains the captured owners through the queue release path.
+        return f"at_npu::native::OpCommand::RunOpApi(name, std::move({func}));"
     return f'''at_npu::native::OpCommand cmd;
     cmd.Name(name.c_str()).SetCustomHandler({func}).Run();'''
