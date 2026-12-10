@@ -114,3 +114,27 @@ def test_transposed_k_keeps_staging(target):
 
 def test_strided_k_keeps_staging(target):
     assert not _folded(_dot_strided, _PLAIN, target)
+
+
+@triton.jit
+def _dot_blocked(q_ptr, k_ptr, out_ptr, BK: tl.constexpr, TQ: tl.constexpr, BLOCK: tl.constexpr):
+    # The K loop is what num_stages pipelines; fold must not change its result.
+    acc = tl.zeros((64, BK), dtype=tl.float32)
+    for t in range(0, TQ, BLOCK):
+        q = tl.load(q_ptr + tl.arange(0, 64)[:, None] * TQ + (t + tl.arange(0, BLOCK))[None, :])
+        k = tl.load(k_ptr + (t + tl.arange(0, BLOCK))[:, None] * BK + tl.arange(0, BK)[None, :])
+        acc = tl.dot(q, k, acc)
+    tl.store(out_ptr + tl.arange(0, 64)[:, None] * BK + tl.arange(0, BK)[None, :], acc)
+
+
+def test_fold_matches_reference_with_num_stages(target):
+    import torch
+
+    torch.manual_seed(0)
+    q = torch.randn((64, 512), dtype=torch.bfloat16, device="cuda")
+    k = torch.randn((512, 128), dtype=torch.bfloat16, device="cuda")
+    ref = q.float() @ k.float()
+    for fold in (False, True):
+        out = torch.empty((64, 128), dtype=torch.float32, device="cuda")
+        _dot_blocked[(1, )](q, k, out, 128, 512, 128, num_warps=4, num_stages=2, fold_load_to_dot_operand=fold)
+        torch.testing.assert_close(out, ref, atol=1e-4, rtol=1e-4)
