@@ -101,26 +101,4 @@ module {
     return
   }
 
-  // CHECK-LABEL: func.func @test_fix_offset_extract_aligned_pointer
-  // CHECK-DAG: %[[C4:.*]] = arith.constant 4 : index
-  // CHECK: %[[BASE:.*]] = memref.extract_aligned_pointer_as_index %arg0 : memref<?xi32> -> index
-  // CHECK: %[[BYTES:.*]] = arith.muli %arg1, %[[C4]] : index
-  // CHECK: %[[ADDR:.*]] = arith.addi %[[BASE]], %[[BYTES]] : index
-  // CHECK: return %[[ADDR]]
-  func.func @test_fix_offset_extract_aligned_pointer(%gm: memref<?xi32>, %off: index) -> index {
-    %view = memref.reinterpret_cast %gm to offset: [%off], sizes: [1], strides: [1] : memref<?xi32> to memref<1xi32, strided<[1], offset: ?>>
-    %ptr = memref.extract_aligned_pointer_as_index %view : memref<1xi32, strided<[1], offset: ?>> -> index
-    return %ptr : index
-  }
-
-  // CHECK-LABEL: func.func @test_fix_offset_extract_aligned_pointer_i8
-  // CHECK: %[[BASE:.*]] = memref.extract_aligned_pointer_as_index %arg0 : memref<?xi8> -> index
-  // CHECK: %[[ADDR:.*]] = arith.addi %[[BASE]], %arg1 : index
-  // CHECK-NOT: arith.muli
-  // CHECK: return %[[ADDR]]
-  func.func @test_fix_offset_extract_aligned_pointer_i8(%gm: memref<?xi8>, %off: index) -> index {
-    %view = memref.reinterpret_cast %gm to offset: [%off], sizes: [1], strides: [1] : memref<?xi8> to memref<1xi8, strided<[1], offset: ?>>
-    %ptr = memref.extract_aligned_pointer_as_index %view : memref<1xi8, strided<[1], offset: ?>> -> index
-    return %ptr : index
-  }
 }

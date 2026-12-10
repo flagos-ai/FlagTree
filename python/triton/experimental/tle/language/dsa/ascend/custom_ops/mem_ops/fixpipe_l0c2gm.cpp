@@ -8,13 +8,11 @@
 // in basic_api/kernel_struct_fixpipe.h.
 template <typename DstT, typename SrcT, QuantMode_t QMode, int DstRank,
           int SrcRank>
-__aicore__ __attribute__((always_inline)) void
-fixpipe_l0c2gm_impl(memref_t<__gm__ DstT, DstRank> *dst,
-                    memref_t<__cc__ SrcT, SrcRank> *src, uint16_t nSize,
-                    uint16_t mSize, uint16_t srcStride, uint32_t dstStride,
-                    int32_t quantPre, uint64_t deqScalar, uint16_t ndNum,
-                    uint16_t srcNdStride, uint16_t dstNdStride, bool reluEn,
-                    uint8_t unitFlag, bool isChannelSplit) {
+__aicore__ __attribute__((always_inline)) void fixpipe_l0c2gm_impl(
+    memref_t<__gm__ DstT, DstRank> *dst, memref_t<__cc__ SrcT, SrcRank> *src,
+    uint16_t nSize, uint16_t mSize, uint16_t srcStride, uint32_t dstStride,
+    int32_t quantPre, uint64_t deqScalar, uint16_t ndNum, uint16_t srcNdStride,
+    uint16_t dstNdStride, bool reluEn, uint8_t unitFlag, bool isChannelSplit) {
 #ifdef ENABLE_CPU_TRACE_INTRINSIC
   assert((quantPre == static_cast<int32_t>(QMode)) &&
          "fixpipe_l0c2gm: quantPre must match selected specialization");

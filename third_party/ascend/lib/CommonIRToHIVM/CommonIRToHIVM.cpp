@@ -1369,55 +1369,6 @@ static bool areEquivalentMemRefs(Value a, Value b) {
          svA.getMixedStrides() == svB.getMixedStrides();
 }
 
-/// Fix `memref.extract_aligned_pointer_as_index` on `memref.reinterpret_cast`
-/// with a non-zero element offset. `memref.extract_aligned_pointer_as_index`
-/// extracts only the memref descriptor's `aligned_ptr` and drops the descriptor
-/// `offset` field, causing `tt.ptr_to_int(tt.addptr(ptr, off))` lowered via
-/// `memref.reinterpret_cast` to silently lose the pointer offset.
-struct FixOffsetExtractAlignedPointerPattern
-    : public OpRewritePattern<memref::ExtractAlignedPointerAsIndexOp> {
-  using OpRewritePattern<
-      memref::ExtractAlignedPointerAsIndexOp>::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(memref::ExtractAlignedPointerAsIndexOp op,
-                                PatternRewriter &rewriter) const override {
-    auto rcOp = op.getSource().getDefiningOp<memref::ReinterpretCastOp>();
-    if (!rcOp)
-      return failure();
-
-    auto dstTy = dyn_cast<MemRefType>(rcOp.getType());
-    if (!dstTy || !dstTy.getElementType().isIntOrFloat())
-      return failure();
-
-    unsigned bitWidth = dstTy.getElementTypeBitWidth();
-    if (bitWidth < 8 || (bitWidth % 8) != 0)
-      return failure();
-    int64_t elemBytes = static_cast<int64_t>(bitWidth / 8);
-
-    Location loc = op.getLoc();
-    Value offIdx;
-    if (rcOp.isDynamicOffset(0)) {
-      offIdx = rcOp.getOffsets()[0];
-    } else {
-      int64_t staticOff = rcOp.getStaticOffsets()[0];
-      if (staticOff == 0)
-        return failure();
-      offIdx = rewriter.create<arith::ConstantIndexOp>(loc, staticOff);
-    }
-
-    Value basePtr = rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(
-        loc, rcOp.getSource());
-    Value byteOff = offIdx;
-    if (elemBytes != 1) {
-      Value stride = rewriter.create<arith::ConstantIndexOp>(loc, elemBytes);
-      byteOff = rewriter.create<arith::MulIOp>(loc, offIdx, stride);
-    }
-    Value adjusted = rewriter.create<arith::AddIOp>(loc, basePtr, byteOff);
-    rewriter.replaceOp(op, adjusted);
-    return success();
-  }
-};
-
 /// Fold self-copies where a DPS op (e.g. `hivm.hir.custom`) already takes
 /// `bufferization.to_tensor %dst` as its DPS init operand and the caller
 /// writes its tensor result back to `%dst` via `tle.dsa.to_buffer`:
@@ -1707,8 +1658,7 @@ void CommonIRToHIVMPass::runOnOperation() {
   reconcileUnrealizedCasts(casts);
 
   APPLY_REWRITE_PATTERN(FoldStagingCopyPattern);
-  APPLY_REWRITE_PATTERN(FixOffsetExtractAlignedPointerPattern,
-                        FoldInPlaceSelfCopyPattern);
+  APPLY_REWRITE_PATTERN(FoldInPlaceSelfCopyPattern);
 
   // Infer mix_mode when TritonToLinalg defaulted to "aiv" (e.g. kernels using
   // explicit CUBE scopes, CUBE custom ops, or L1/L0C allocations without

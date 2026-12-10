@@ -1,38 +1,37 @@
 # Copyright 2026- Xcoresigma Technology Co., Ltd
-# Copyright 2026- FlagOS Contributors
 
-# Enum constants
+# 枚举变量
 from .common import (
-    QUANT_MODE_DEQF16,
-    QUANT_MODE_NO_QUANT,
-    QuantMode,
     SORT_IMPL_BASE,
     SORT_IMPL_S4096_K129_512,
     SORT_IMPL_S4096_K1_128_K2048,
+    QuantMode,
+    QUANT_MODE_NO_QUANT,
+    QUANT_MODE_DEQF16,
 )
-# User-facing custom ops
+# 面向用户的 custom op
 from .registry import (
-    cast_int4_to_fp16,
-    compare_scalar,
-    data_copy_gm2l1_nd2nz,
     duplicate_bitwise_mask,
-    fixpipe_l0c2gm,
-    flip,
     gather_gm_to_l1,
     gather_gm_to_ub,
     gather_mask_builtin_pattern,
     gather_mask_custom_pattern,
-    load_data_l12l0a,
-    load_data_l12l0b,
-    load_data_l12l0b_transpose,
-    merge_exhaust_sort4,
-    mmad_bf16,
-    mmad_s8,
-    mrgsort,
     pair_reduce_sum_continuous_mask,
     sort32,
     sort_1d_pack,
+    merge_exhaust_sort4,
+    mrgsort,
     unpack_sort,
+    compare_scalar,
+    cast_int4_to_fp16,
+    flip,
+    data_copy_gm2l1_nd2nz,
+    load_data_l12l0a,
+    load_data_l12l0b,
+    load_data_l12l0b_transpose,
+    mmad_s8,
+    mmad_bf16,
+    fixpipe_l0c2gm,
 )
 
 __all__ = [

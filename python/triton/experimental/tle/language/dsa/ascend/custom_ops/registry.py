@@ -720,9 +720,9 @@ def _check_bool_arg(value, arg_name, op_name):
 
 def _gm_ptr_rank(value, arg_name, op_name):
     ty = getattr(value, "type", getattr(value, "dtype", None))
-    assert ty is not None and hasattr(ty, "is_ptr") and ty.is_ptr(), (
-        f"{op_name} requires {arg_name} to be a GM pointer or 1D/2D block pointer, "
-        f"got {type(value).__name__} ({ty})")
+    assert ty is not None and hasattr(
+        ty, "is_ptr") and ty.is_ptr(), (f"{op_name} requires {arg_name} to be a GM pointer or 1D/2D block pointer, "
+                                        f"got {type(value).__name__} ({ty})")
     elem = getattr(ty, "element_ty", None)
     if elem is not None and hasattr(elem, "is_block") and elem.is_block():
         rank = len(elem.shape)
@@ -753,9 +753,8 @@ class data_copy_gm2l1_nd2nz:
     pipe = al.PIPE.PIPE_MTE2
     mode = al.MODE.SIMD
 
-    def __init__(self, src, ndNum: tl.uint16, nValue: tl.uint16, dValue: tl.uint16, srcNdMatrixStride: tl.uint16,
-                 srcDValue: tl.uint16, dstNzC0Stride: tl.uint16, dstNzNStride: tl.uint16, dstNzMatrixStride: tl.uint16,
-                 out=None):
+    def __init__(self, src, ndNum, nValue, dValue, srcNdMatrixStride, srcDValue, dstNzC0Stride, dstNzNStride,
+                 dstNzMatrixStride, out=None):
         assert out is not None, "data_copy_gm2l1_nd2nz requires an L1 out buffer"
         src_rank = _gm_ptr_rank(src, "src", "data_copy_gm2l1_nd2nz")
         dst_rank = len(out.shape)
@@ -766,6 +765,16 @@ class data_copy_gm2l1_nd2nz:
             f"data_copy_gm2l1_nd2nz requires src dtype ({src_dtype}) to match out dtype ({dst_dtype})")
         suffix = _ND2NZ_SUFFIX_BY_DTYPE.get(dst_dtype)
         assert suffix is not None, f"data_copy_gm2l1_nd2nz does not support dtype {dst_dtype}"
+        self.arg_type.update({
+            "ndNum": tl.uint16,
+            "nValue": tl.uint16,
+            "dValue": tl.uint16,
+            "srcNdMatrixStride": tl.uint16,
+            "srcDValue": tl.uint16,
+            "dstNzC0Stride": tl.uint16,
+            "dstNzNStride": tl.uint16,
+            "dstNzMatrixStride": tl.uint16,
+        })
         self.symbol = f"custom_data_copy_gm2l1_nd2nz_{suffix}_s{src_rank}_d{dst_rank}"
         self.bitcode = CUSTOM_OPS_BITCODE
 
@@ -787,8 +796,7 @@ class load_data_l12l0a:
     pipe = al.PIPE.PIPE_MTE1
     mode = al.MODE.SIMD
 
-    def __init__(self, dst: tl.uint32, src, startIndex: tl.uint16, dstGap: tl.uint16, srcStride: tl.uint16,
-                 ifTranspose: tl.int1, repeatTimes: tl.uint8, sid: tl.uint8, addrMode: tl.uint8):
+    def __init__(self, dst, src, startIndex, dstGap, srcStride, ifTranspose, repeatTimes, sid, addrMode):
         rank = len(src.shape)
         assert 1 <= rank <= 4, f"load_data_l12l0a supports 1D..4D L1 sources, got {rank}D"
         dtype = _element_dtype(src)
@@ -797,6 +805,16 @@ class load_data_l12l0a:
         _check_bool_arg(ifTranspose, "ifTranspose", "load_data_l12l0a")
         assert isinstance(addrMode, int) and not isinstance(addrMode, bool) and addrMode == 0, (
             f"load_data_l12l0a requires compile-time addrMode=0 (inc) on dav-c220, got {addrMode!r}")
+        self.arg_type.update({
+            "dst": tl.uint32,
+            "startIndex": tl.uint16,
+            "dstGap": tl.uint16,
+            "srcStride": tl.uint16,
+            "ifTranspose": tl.int1,
+            "repeatTimes": tl.uint8,
+            "sid": tl.uint8,
+            "addrMode": tl.uint8,
+        })
         self.symbol = f"custom_load_data_l12l0a_{suffix}_r{rank}"
         self.bitcode = CUSTOM_OPS_BITCODE
 
@@ -818,8 +836,7 @@ class load_data_l12l0b:
     pipe = al.PIPE.PIPE_MTE1
     mode = al.MODE.SIMD
 
-    def __init__(self, dst: tl.uint32, src, startIndex: tl.uint16, dstGap: tl.uint16, srcStride: tl.uint16,
-                 ifTranspose: tl.int1, repeatTimes: tl.uint8, sid: tl.uint8, addrMode: tl.uint8):
+    def __init__(self, dst, src, startIndex, dstGap, srcStride, ifTranspose, repeatTimes, sid, addrMode):
         rank = len(src.shape)
         assert 1 <= rank <= 4, f"load_data_l12l0b supports 1D..4D L1 sources, got {rank}D"
         dtype = _element_dtype(src)
@@ -828,6 +845,16 @@ class load_data_l12l0b:
         _check_bool_arg(ifTranspose, "ifTranspose", "load_data_l12l0b")
         assert isinstance(addrMode, int) and not isinstance(addrMode, bool) and addrMode == 0, (
             f"load_data_l12l0b requires compile-time addrMode=0 (inc) on dav-c220, got {addrMode!r}")
+        self.arg_type.update({
+            "dst": tl.uint32,
+            "startIndex": tl.uint16,
+            "dstGap": tl.uint16,
+            "srcStride": tl.uint16,
+            "ifTranspose": tl.int1,
+            "repeatTimes": tl.uint8,
+            "sid": tl.uint8,
+            "addrMode": tl.uint8,
+        })
         self.symbol = f"custom_load_data_l12l0b_{suffix}_r{rank}"
         self.bitcode = CUSTOM_OPS_BITCODE
 
@@ -849,8 +876,7 @@ class load_data_l12l0b_transpose:
     pipe = al.PIPE.PIPE_MTE1
     mode = al.MODE.SIMD
 
-    def __init__(self, dst: tl.uint32, src, startIndex: tl.uint16, repeatTimes: tl.uint8, srcStride: tl.uint16,
-                 dstGap: tl.uint16, dstFracGap: tl.uint16, addrMode: tl.uint8):
+    def __init__(self, dst, src, startIndex, repeatTimes, srcStride, dstGap, dstFracGap, addrMode):
         rank = len(src.shape)
         assert 1 <= rank <= 4, f"load_data_l12l0b_transpose supports 1D..4D L1 sources, got {rank}D"
         dtype = _element_dtype(src)
@@ -858,8 +884,35 @@ class load_data_l12l0b_transpose:
         assert suffix is not None, f"load_data_l12l0b_transpose does not support dtype {dtype}"
         assert isinstance(addrMode, int) and not isinstance(addrMode, bool) and addrMode == 0, (
             f"load_data_l12l0b_transpose requires compile-time addrMode=0 (inc) on dav-c220, got {addrMode!r}")
+        self.arg_type.update({
+            "dst": tl.uint32,
+            "startIndex": tl.uint16,
+            "repeatTimes": tl.uint8,
+            "srcStride": tl.uint16,
+            "dstGap": tl.uint16,
+            "dstFracGap": tl.uint16,
+            "addrMode": tl.uint8,
+        })
         self.symbol = f"custom_load_data_l12l0b_transpose_{suffix}_r{rank}"
         self.bitcode = CUSTOM_OPS_BITCODE
+
+
+_MMAD_ARG_TYPES = {
+    "fm": tl.uint32,
+    "filter": tl.uint32,
+    "m": tl.uint16,
+    "n": tl.uint16,
+    "k": tl.uint16,
+    "isBias": tl.int1,
+    "fmOffset": tl.int32,
+    "enSsparse": tl.int1,
+    "enWinogradA": tl.int1,
+    "enWinogradB": tl.int1,
+    "unitFlag": tl.uint8,
+    "kDirectionAlign": tl.int1,
+    "cmatrixSource": tl.int1,
+    "cmatrixInitVal": tl.int1,
+}
 
 
 def _validate_mmad_common(op_name, expected_out_dtype, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB,
@@ -898,11 +951,11 @@ class mmad_s8:
     pipe = al.PIPE.PIPE_M
     mode = al.MODE.SIMD
 
-    def __init__(self, fm: tl.uint32, filter: tl.uint32, m: tl.uint16, n: tl.uint16, k: tl.uint16, isBias: tl.int1,
-                 fmOffset: tl.int32, enSsparse: tl.int1, enWinogradA: tl.int1, enWinogradB: tl.int1, unitFlag: tl.uint8,
-                 kDirectionAlign: tl.int1, cmatrixSource: tl.int1, cmatrixInitVal: tl.int1, out=None):
+    def __init__(self, fm, filter, m, n, k, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB, unitFlag,
+                 kDirectionAlign, cmatrixSource, cmatrixInitVal, out=None):
         rank = _validate_mmad_common("mmad_s8", tl.int32, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB,
                                      kDirectionAlign, cmatrixSource, cmatrixInitVal, out)
+        self.arg_type.update(_MMAD_ARG_TYPES)
         self.symbol = f"custom_mmad_s8_r{rank}"
         self.bitcode = CUSTOM_OPS_BITCODE
 
@@ -922,11 +975,11 @@ class mmad_bf16:
     pipe = al.PIPE.PIPE_M
     mode = al.MODE.SIMD
 
-    def __init__(self, fm: tl.uint32, filter: tl.uint32, m: tl.uint16, n: tl.uint16, k: tl.uint16, isBias: tl.int1,
-                 fmOffset: tl.int32, enSsparse: tl.int1, enWinogradA: tl.int1, enWinogradB: tl.int1, unitFlag: tl.uint8,
-                 kDirectionAlign: tl.int1, cmatrixSource: tl.int1, cmatrixInitVal: tl.int1, out=None):
+    def __init__(self, fm, filter, m, n, k, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB, unitFlag,
+                 kDirectionAlign, cmatrixSource, cmatrixInitVal, out=None):
         rank = _validate_mmad_common("mmad_bf16", tl.float32, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB,
                                      kDirectionAlign, cmatrixSource, cmatrixInitVal, out)
+        self.arg_type.update(_MMAD_ARG_TYPES)
         self.symbol = f"custom_mmad_bf16_r{rank}"
         self.bitcode = CUSTOM_OPS_BITCODE
 
@@ -967,9 +1020,8 @@ class fixpipe_l0c2gm:
     pipe = al.PIPE.PIPE_FIX
     mode = al.MODE.SIMD
 
-    def __init__(self, dst, src, nSize: tl.uint16, mSize: tl.uint16, srcStride: tl.uint16, dstStride: tl.uint32,
-                 quantPre: tl.int32, deqScalar: tl.uint64, ndNum: tl.uint16, srcNdStride: tl.uint16,
-                 dstNdStride: tl.uint16, reluEn: tl.int1, unitFlag: tl.uint8, isChannelSplit: tl.int1):
+    def __init__(self, dst, src, nSize, mSize, srcStride, dstStride, quantPre, deqScalar, ndNum, srcNdStride,
+                 dstNdStride, reluEn, unitFlag, isChannelSplit):
         dst_rank = _gm_ptr_rank(dst, "dst", "fixpipe_l0c2gm")
         src_rank = len(src.shape)
         assert 1 <= src_rank <= 3, f"fixpipe_l0c2gm supports 1D..3D L0C sources, got {src_rank}D"
@@ -986,5 +1038,19 @@ class fixpipe_l0c2gm:
         _check_bool_arg(reluEn, "reluEn", "fixpipe_l0c2gm")
         assert isinstance(isChannelSplit, bool) and not isChannelSplit, (
             "fixpipe_l0c2gm (CFG_ROW_MAJOR) requires compile-time isChannelSplit=False")
+        self.arg_type.update({
+            "nSize": tl.uint16,
+            "mSize": tl.uint16,
+            "srcStride": tl.uint16,
+            "dstStride": tl.uint32,
+            "quantPre": tl.int32,
+            "deqScalar": tl.uint64,
+            "ndNum": tl.uint16,
+            "srcNdStride": tl.uint16,
+            "dstNdStride": tl.uint16,
+            "reluEn": tl.int1,
+            "unitFlag": tl.uint8,
+            "isChannelSplit": tl.int1,
+        })
         self.symbol = f"custom_fixpipe_l0c2gm_{suffix}_d{dst_rank}_s{src_rank}"
         self.bitcode = CUSTOM_OPS_BITCODE
