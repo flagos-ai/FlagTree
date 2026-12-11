@@ -48,6 +48,7 @@ if(TRITON_BUILD_PYTHON_MODULE)
   set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/lib/RPUTransforms/RecognizeRPUPlan.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/lib/RPUTransforms/RPUTTIRPatternMatcher.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/lib/RPUTransforms/RPUProfileMatcher.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/lib/RPUTransforms/RPUPlanJSON.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/lib/RPUTransforms/RPUDSLSourceBuilder.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/lib/RPUTransforms/RPUDSLEmitter.cpp
@@ -69,6 +70,7 @@ if(TRITON_BUILD_PYTHON_MODULE)
     ${CMAKE_CURRENT_SOURCE_DIR}/triton_rpu.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/lib/RPUTransforms/RecognizeRPUPlan.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/lib/RPUTransforms/RPUTTIRPatternMatcher.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/lib/RPUTransforms/RPUProfileMatcher.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/lib/RPUTransforms/RPUPlanJSON.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/lib/RPUTransforms/RPUDSLSourceBuilder.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/lib/RPUTransforms/RPUDSLEmitter.cpp

@@ -14,8 +14,7 @@ def test_rpu_compile_add_kernel_produces_binary(tmp_path, monkeypatch):
     assert "ttir" in kernel.asm
     assert "rpuplan" in kernel.asm
     assert "rpurc" in kernel.asm
-    assert "rpuinstr" in kernel.asm
-    assert "rpubin" in kernel.asm
+    assert "rpuelf" in kernel.asm
     _assert_native_exec_artifact(kernel.asm["rpuplan"], "generic")
     assert kernel.asm["rpuplan"] == kernel.asm["rpuexec"]
     plan = _recognized_plan_from_kernel(kernel, tmp_path, monkeypatch)
@@ -27,18 +26,14 @@ def test_rpu_compile_add_kernel_produces_binary(tmp_path, monkeypatch):
     ]
     assert plan["layout"] == {"access": "linear", "memory": "contiguous_vector"}
     assert plan["required_dsl_features"] == [
-        "ctx.load_contig",
+        "rpu.TensorTileView",
+        "ctx.load",
         "tile.add",
-        "ctx.store_contig",
+        "ctx.store",
     ]
-    assert len(kernel.asm["rpuinstr"]) > 0
-    assert len(kernel.asm["rpubin"]) > 0
-    assert isinstance(kernel.asm["rpubin"], bytes)
-    # rpuinstr is the hex listing of the rpubin payload; both are
-    # non-empty and consistent. Exact instruction encodings are not pinned
-    # here (that is hardware ISA detail); end-to-end correctness is covered
-    # by the on-board launch_kernel smoke test.
-    assert len(kernel.asm["rpuinstr"].split()) * 8 == len(kernel.asm["rpubin"])
+    assert len(kernel.asm["rpuelf"]) > 0
+    assert isinstance(kernel.asm["rpuelf"], bytes)
+    assert kernel.asm["rpuelf"].startswith(b"\x7fELF")
     assert kernel.metadata.name == "rpu_add_kernel"
 
 
@@ -62,9 +57,10 @@ def test_rpu_compile_add_kernel_uses_mlir_plan_pass(tmp_path, monkeypatch):
         "mask": {"masked": False},
         "pattern": "add",
         "required_dsl_features": [
-            "ctx.load_contig",
+            "rpu.TensorTileView",
+            "ctx.load",
             "tile.add",
-            "ctx.store_contig",
+            "ctx.store",
         ],
         "shape": {"logical_n": 16, "n": 16},
         "signature": {
@@ -183,6 +179,7 @@ module {
     assert [attempt["pattern"] for attempt in trace["attempts"]] == [
         "add",
         "gemm",
+        "flashattention",
         "softmax",
         "sqrt",
         "reduce_sum_all",
@@ -238,6 +235,7 @@ module {
     assert [attempt["pattern"] for attempt in trace["attempts"]] == [
         "add",
         "gemm",
+        "flashattention",
         "softmax",
         "sqrt",
         "reduce_sum_all",
@@ -257,30 +255,19 @@ module {
 def test_rpu_compile_add_kernel_accepts_32_elements(tmp_path, monkeypatch):
     kernel = _compile_rpu_add_kernel(tmp_path, monkeypatch, n_elements=32)
 
-    assert "rpubin" in kernel.asm
-    assert len(kernel.asm["rpubin"]) > 0
-    assert "ctx.load_contig<32>" in kernel.asm["rpurc"]
-    assert "ctx.store_contig<32>" in kernel.asm["rpurc"]
+    assert "rpuelf" in kernel.asm
+    assert len(kernel.asm["rpuelf"]) > 0
+    assert "rpu::TensorTileView<half,16,32,rpu::MemScope::Local>" in kernel.asm["rpurc"]
+    assert "ctx.store(output_view" in kernel.asm["rpurc"]
 
 
-@pytest.mark.skip(
-    reason=
-    "v3.6 raised the elementwise1D threshold from 128 to 256 so n=256 now goes through single-shot load_contig<256> rather than the chunked tile_frame path this test asserts."
-)
-def test_rpu_compile_add_kernel_chunks_large_vectors(tmp_path, monkeypatch):
+def test_rpu_compile_add_kernel_at_v256_boundary(tmp_path, monkeypatch):
     kernel = _compile_rpu_add_kernel(tmp_path, monkeypatch, n_elements=256)
-
     rpurc = kernel.asm["rpurc"]
-    assert len(kernel.asm["rpubin"]) > 0
-    assert "ctx.load_contig<256>" not in rpurc
-    assert rpurc.count("auto frame = ctx.tile_frame();") == 4
-    assert "make_shape(4096, 16)" in rpurc
-    assert rpurc.count("ctx.load<half, 1024, 16>") == 8
-    assert rpurc.count("ctx.store(") == 4
-    assert "rpu::make_coord(0, 0)" in rpurc
-    assert "rpu::make_coord(1024, 0)" in rpurc
-    assert "rpu::make_coord(2048, 0)" in rpurc
-    assert "rpu::make_coord(3072, 0)" in rpurc
+    assert len(kernel.asm["rpuelf"]) > 0
+    assert rpurc.count("ctx.load_contig<256>") == 2
+    assert rpurc.count("ctx.store_contig<256>") == 1
+    assert "make_shape(4096, 16)" not in rpurc
 
 
 def test_rpu_compile_add_kernel_handles_masked_tail(tmp_path, monkeypatch):
@@ -291,7 +278,7 @@ def test_rpu_compile_add_kernel_handles_masked_tail(tmp_path, monkeypatch):
     assert "ctx.load<half, 16, 32>" in rpurc
     assert "ctx.store(" in rpurc
     assert "ctx.store_contig<32>" not in rpurc
-    assert len(kernel.asm["rpubin"]) > 0
+    assert len(kernel.asm["rpuelf"]) > 0
 
 
 def test_rpu_compile_masked_add_variant_uses_executable_source(tmp_path, monkeypatch):
@@ -331,9 +318,9 @@ def test_rpu_compile_add32_defaults_to_executable(tmp_path, monkeypatch):
     assert "rpu.kernel" in kernel.asm["rpuexec"]
     assert 'kind = "generic"' in kernel.asm["rpuexec"]
     assert "n = 32 : i32" in kernel.asm["rpuexec"]
-    assert "auto tile0 = ctx.load_contig<32>(arg1);" in kernel.asm["rpurc"]
-    assert "auto tile1 = ctx.load_contig<32>(arg2);" in kernel.asm["rpurc"]
-    assert "ctx.store_contig<32>(arg0, tile2);" in kernel.asm["rpurc"]
+    assert "auto tile0_loaded = ctx.load(tile0_view);" in kernel.asm["rpurc"]
+    assert "auto tile1_loaded = ctx.load(tile1_view);" in kernel.asm["rpurc"]
+    assert "ctx.store(output_view, rpu::Tile<half,16,32>{tile2.offset,tile2.top});" in kernel.asm["rpurc"]
     assert "auto result = lhs + rhs;" not in kernel.asm["rpurc"]
 
 
@@ -346,7 +333,9 @@ def test_rpu_compile_add_direct_opt_out_uses_plan_kernel(tmp_path, monkeypatch, 
     assert kernel.metadata.rpu_rpuexec_source_kind == "rpu_plan_kernel"
     assert "source_kind: rpu_plan_kernel" in kernel.asm["rpuexec"]
     assert "reason: env_opt_out" in kernel.asm["rpuexec"]
-    assert f"ctx.load_contig<{n_elements}>(arg1)" in kernel.asm["rpurc"]
+    assert f"TensorTileView<half,16,{n_elements},rpu::MemScope::Local> lhs_view" in kernel.asm["rpurc"]
+    assert "ctx.load(lhs_view)" in kernel.asm["rpurc"]
+    assert "ctx.store(out_view, result)" in kernel.asm["rpurc"]
 
 
 def test_rpu_compile_add_executable_lowering_opt_in(tmp_path, monkeypatch):
@@ -355,9 +344,9 @@ def test_rpu_compile_add_executable_lowering_opt_in(tmp_path, monkeypatch):
     kernel = _compile_rpu_add_kernel(tmp_path, monkeypatch, n_elements=16)
 
     assert kernel.metadata.rpu_rpurc_source_kind == "rpu_executable"
-    assert "auto tile0 = ctx.load_contig<16>(arg1);" in kernel.asm["rpurc"]
-    assert "auto tile1 = ctx.load_contig<16>(arg2);" in kernel.asm["rpurc"]
-    assert "ctx.store_contig<16>(arg0, tile2)" in kernel.asm["rpurc"]
+    assert "auto tile0_loaded = ctx.load(tile0_view);" in kernel.asm["rpurc"]
+    assert "auto tile1_loaded = ctx.load(tile1_view);" in kernel.asm["rpurc"]
+    assert "ctx.store(output_view, rpu::Tile<half,16,16>{tile2.offset,tile2.top})" in kernel.asm["rpurc"]
     assert "auto result = lhs + rhs;" not in kernel.asm["rpurc"]
     _assert_native_exec_artifact(kernel.asm["rpuplan"], "generic")
     assert "rpu_plan.kernel" not in kernel.asm["rpuplan"]
@@ -365,21 +354,14 @@ def test_rpu_compile_add_executable_lowering_opt_in(tmp_path, monkeypatch):
     assert 'kind = "generic"' in kernel.asm["rpuexec"]
 
 
-@pytest.mark.skip(
-    reason=
-    "v3.6 raised the elementwise1D threshold from 128 to 256 so n=256 routes to kind='generic' single-shot rather than the kind='add' chunked path this test asserts."
-)
 def test_rpu_compile_large_add_defaults_to_executable(tmp_path, monkeypatch):
     kernel = _compile_rpu_add_kernel(tmp_path, monkeypatch, n_elements=256)
-
     assert kernel.metadata.rpu_rpurc_source_kind == "rpu_executable"
     assert kernel.metadata.rpu_rpuexec_source_kind == "rpu_executable"
-    assert "rpu.kernel" in kernel.asm["rpuexec"]
-    assert 'kind = "add"' in kernel.asm["rpuexec"]
+    assert 'kind = "generic"' in kernel.asm["rpuexec"]
     assert "n = 256 : i32" in kernel.asm["rpuexec"]
-    assert "auto frame = ctx.tile_frame();" in kernel.asm["rpurc"]
-    assert "make_shape(4096, 16)" in kernel.asm["rpurc"]
-    assert "ctx.load_contig<256>" not in kernel.asm["rpurc"]
+    assert kernel.asm["rpurc"].count("ctx.load_contig<256>") == 2
+    assert kernel.asm["rpurc"].count("ctx.store_contig<256>") == 1
 
 
 def test_rpu_compile_masked_add_defaults_to_executable(tmp_path, monkeypatch):
@@ -406,19 +388,19 @@ def test_rpu_compile_mul_defaults_to_generic_executable(tmp_path, monkeypatch):
     assert "rpu.kernel @rpu_mul_kernel" in kernel.asm["rpuexec"]
     assert "rpu.mul" in kernel.asm["rpuexec"]
     assert "rpu_plan.kernel" not in kernel.asm["rpuexec"]
-    assert "auto tile0 = ctx.load_contig<16>(arg1);" in kernel.asm["rpurc"]
-    assert "auto tile1 = ctx.load_contig<16>(arg2);" in kernel.asm["rpurc"]
+    assert "auto tile0_loaded = ctx.load(tile0_view);" in kernel.asm["rpurc"]
+    assert "auto tile1_loaded = ctx.load(tile1_view);" in kernel.asm["rpurc"]
     assert "auto tile2 = tile0 * tile1;" in kernel.asm["rpurc"]
-    assert "ctx.store_contig<16>(arg0, tile2);" in kernel.asm["rpurc"]
+    assert "ctx.store(output_view, rpu::Tile<half,16,16>{tile2.offset,tile2.top});" in kernel.asm["rpurc"]
 
 
-def test_rpu_compile_add_default_omits_elf(tmp_path, monkeypatch):
+def test_rpu_compile_add_default_emits_ref(tmp_path, monkeypatch):
     monkeypatch.delenv("RPU_OUTPUT_ELF", raising=False)
     kernel = _compile_rpu_add_kernel(tmp_path, monkeypatch)
 
-    assert "rpuelf" not in kernel.asm
+    assert "rpuelf" in kernel.asm
     rpu_artifacts = getattr(kernel.metadata, "rpu_artifacts", {}) or {}
-    assert "rpuelf" not in rpu_artifacts
+    assert "rpuelf" in rpu_artifacts
 
 
 def test_rpu_compile_add_emits_elf_when_requested(tmp_path, monkeypatch):
@@ -426,21 +408,19 @@ def test_rpu_compile_add_emits_elf_when_requested(tmp_path, monkeypatch):
     kernel = _compile_rpu_add_kernel(tmp_path, monkeypatch)
 
     assert "rpuelf" in kernel.asm
-    # The ELF is surfaced as hex text in kernel.asm["rpuelf"]; decode to bytes.
     elf_hex = kernel.asm["rpuelf"]
-    assert isinstance(elf_hex, str)
-    elf = bytes.fromhex(elf_hex)
+    assert isinstance(elf_hex, bytes)
+    elf = elf_hex
     assert elf.startswith(b"\x7fELF"), elf[:8]
-    # The ELFs flagtree's clang emits are >= 1 KiB even for trivial kernels
+    # The REF images Hxcc emits are >= 1 KiB even for trivial kernels
     # (descriptor + instruction + symbol/string table sections).
     assert len(elf) >= 512
     rpu_artifacts = getattr(kernel.metadata, "rpu_artifacts", {}) or {}
     assert "rpuelf" in rpu_artifacts
     assert rpu_artifacts["rpuelf"]["bytes"] == len(elf)
-    # rpubin path must remain intact alongside ELF emission.
-    assert "rpubin" in kernel.asm
-    assert isinstance(kernel.asm["rpubin"], bytes)
-    assert len(kernel.asm["rpubin"]) > 0
+    assert "rpuelf" in kernel.asm
+    assert isinstance(kernel.asm["rpuelf"], bytes)
+    assert len(kernel.asm["rpuelf"]) > 0
 
 
 def test_rpu_compile_mul_add_defaults_to_generic_executable(tmp_path, monkeypatch):
@@ -454,12 +434,12 @@ def test_rpu_compile_mul_add_defaults_to_generic_executable(tmp_path, monkeypatc
     assert "rpu.mul" in kernel.asm["rpuexec"]
     assert "rpu.add" in kernel.asm["rpuexec"]
     assert "rpu_plan.kernel" not in kernel.asm["rpuexec"]
-    assert "auto tile0 = ctx.load_contig<16>(arg1);" in kernel.asm["rpurc"]
-    assert "auto tile1 = ctx.load_contig<16>(arg2);" in kernel.asm["rpurc"]
-    assert "auto tile2 = ctx.load_contig<16>(arg3);" in kernel.asm["rpurc"]
+    assert "auto tile0_loaded = ctx.load(tile0_view);" in kernel.asm["rpurc"]
+    assert "auto tile1_loaded = ctx.load(tile1_view);" in kernel.asm["rpurc"]
+    assert "auto tile2_loaded = ctx.load(tile2_view);" in kernel.asm["rpurc"]
     assert "auto tile3 = tile0 * tile1;" in kernel.asm["rpurc"]
     assert "auto tile4 = tile3 + tile2;" in kernel.asm["rpurc"]
-    assert "ctx.store_contig<16>(arg0, tile4);" in kernel.asm["rpurc"]
+    assert "ctx.store(output_view, rpu::Tile<half,16,16>{tile4.offset,tile4.top});" in kernel.asm["rpurc"]
 
 
 def test_rpu_compile_masked_mul_add_defaults_to_generic_executable(tmp_path, monkeypatch):
@@ -495,12 +475,12 @@ def test_rpu_compile_add_mul_defaults_to_generic_executable(tmp_path, monkeypatc
     assert "rpu.add" in kernel.asm["rpuexec"]
     assert "rpu.mul" in kernel.asm["rpuexec"]
     assert "rpu_plan.kernel" not in kernel.asm["rpurc"]
-    assert "auto tile0 = ctx.load_contig<16>(arg1);" in kernel.asm["rpurc"]
-    assert "auto tile1 = ctx.load_contig<16>(arg2);" in kernel.asm["rpurc"]
-    assert "auto tile2 = ctx.load_contig<16>(arg3);" in kernel.asm["rpurc"]
+    assert "auto tile0_loaded = ctx.load(tile0_view);" in kernel.asm["rpurc"]
+    assert "auto tile1_loaded = ctx.load(tile1_view);" in kernel.asm["rpurc"]
+    assert "auto tile2_loaded = ctx.load(tile2_view);" in kernel.asm["rpurc"]
     assert "auto tile3 = tile0 + tile1;" in kernel.asm["rpurc"]
     assert "auto tile4 = tile3 * tile2;" in kernel.asm["rpurc"]
-    assert "ctx.store_contig<16>(arg0, tile4);" in kernel.asm["rpurc"]
+    assert "ctx.store(output_view, rpu::Tile<half,16,16>{tile4.offset,tile4.top});" in kernel.asm["rpurc"]
 
 
 def test_rpu_compile_masked_add_mul_add_defaults_to_generic_executable(tmp_path, monkeypatch):
@@ -532,7 +512,7 @@ def test_rpu_compile_cache_hit_restores_full_artifact_group_without_rpu_stages(t
         always_compile=True,
     )
 
-    assert {"ttir", "rpuplan", "rpuexec", "rpurc", "rpuinstr", "rpubin"} <= set(fresh_kernel.asm)
+    assert {"ttir", "rpuplan", "rpuexec", "rpurc", "rpuelf"} <= set(fresh_kernel.asm)
     _assert_no_rpu_transient_metadata_fields(fresh_kernel.metadata._fields)
 
     from triton.backends import backends
@@ -559,12 +539,11 @@ def test_rpu_compile_cache_hit_restores_full_artifact_group_without_rpu_stages(t
         always_compile=False,
     )
 
-    assert {"ttir", "rpuplan", "rpuexec", "rpurc", "rpuinstr", "rpubin"} <= set(cached_kernel.asm)
+    assert {"ttir", "rpuplan", "rpuexec", "rpurc", "rpuelf"} <= set(cached_kernel.asm)
     assert cached_kernel.asm["rpuplan"] == fresh_kernel.asm["rpuplan"]
     assert cached_kernel.asm["rpuexec"] == fresh_kernel.asm["rpuexec"]
     assert cached_kernel.asm["rpurc"] == fresh_kernel.asm["rpurc"]
-    assert cached_kernel.asm["rpuinstr"] == fresh_kernel.asm["rpuinstr"]
-    assert cached_kernel.asm["rpubin"] == fresh_kernel.asm["rpubin"]
+    assert cached_kernel.asm["rpuelf"] == fresh_kernel.asm["rpuelf"]
     assert "RPUPlanStageBundle" not in cached_kernel.asm["rpuplan"]
     assert "_rpu_plan_module" not in cached_kernel.metadata._fields
     _assert_no_rpu_transient_metadata_fields(cached_kernel.metadata._fields)
@@ -624,8 +603,7 @@ def test_rpu_compile_cache_hit_ignores_rpuplan_override(tmp_path, monkeypatch):
     assert manager.calls == []
     assert cached_kernel.asm["rpuplan"] == fresh_kernel.asm["rpuplan"]
     assert cached_kernel.asm["rpurc"] == fresh_kernel.asm["rpurc"]
-    assert cached_kernel.asm["rpuinstr"] == fresh_kernel.asm["rpuinstr"]
-    assert cached_kernel.asm["rpubin"] == fresh_kernel.asm["rpubin"]
+    assert cached_kernel.asm["rpuelf"] == fresh_kernel.asm["rpuelf"]
     _assert_native_exec_artifact(cached_kernel.asm["rpuplan"], "generic")
     assert "RPUPlanStageBundle" not in cached_kernel.asm["rpuplan"]
     assert "rpu_plan.kernel" not in cached_kernel.asm["rpuplan"]
@@ -658,8 +636,8 @@ def test_rpu_compile_cache_metadata_excludes_transient_stage_keys(tmp_path, monk
         "direct_executable_lower",
         "rpuexec_lower",
         "rpurc_emit",
-        "rpuinstr_compile",
-        "rpuinstr_compile",
+        "rpuelf_compile",
+        "rpuelf_compile",
     ]
     assert [(event["stage"], event["event"]) for event in metadata["rpu_pipeline_events"][2:6]] == [
         ("direct_executable_lower", "start"),
@@ -835,7 +813,7 @@ def _compile_rpu_masked_add_mul_add_kernel(tmp_path, monkeypatch, logical_n=17, 
     return triton.compile(src=src, target=GPUTarget("rpu", "rpu-v1", 1), options={"num_warps": 1})
 
 
-def _compile_rpu_add_kernel_with_cache_mode(tmp_path, monkeypatch, n_elements=16, *, always_compile):
+def _compile_rpu_add_kernel_with_cache_mode(tmp_path, monkeypatch, n_elements=16, *, always_compile, block_split=1):
     llvm_root = require_rpu_toolchain()
 
     monkeypatch.setenv("RPU_LLVM_ROOT", str(llvm_root))
@@ -865,7 +843,8 @@ def _compile_rpu_add_kernel_with_cache_mode(tmp_path, monkeypatch, n_elements=16
         constants={3: n_elements},
         signature={0: "*fp16", 1: "*fp16", 2: "*fp16"},
     )
-    return triton.compile(src=src, target=GPUTarget("rpu", "rpu-v1", 1), options={"num_warps": 1})
+    return triton.compile(src=src, target=GPUTarget("rpu", "rpu-v1", 1),
+                          options={"num_warps": 1, "block_split": block_split})
 
 
 def _cache_metadata_json_files(cache_root):
@@ -957,3 +936,21 @@ def _compile_rpu_masked_add_kernel(tmp_path, monkeypatch, logical_n, block_size)
         signature={0: "*fp16", 1: "*fp16", 2: "*fp16"},
     )
     return triton.compile(src=src, target=GPUTarget("rpu", "rpu-v1", 1), options={"num_warps": 1})
+
+
+@pytest.mark.parametrize("n,blocks", [(512, 1), (512, 2), (1024, 4)])
+def test_rpu_add_partition_uses_actual_triton_elements(tmp_path, monkeypatch, n, blocks):
+    kernel = _compile_rpu_add_kernel_with_cache_mode(tmp_path, monkeypatch, n_elements=n, always_compile=True,
+                                                     block_split=blocks)
+    assert tuple(kernel.metadata.rpu_launch_grid) == (blocks, 1, 1)
+    assert f"tile::load_contig<{n // blocks // 256}>" in kernel.asm["rpurc"]
+    assert len(kernel.asm["rpuelf"]) > 0
+    if blocks > 1:
+        assert f"rpu::bid<0>() * {n // blocks}" in kernel.asm["rpurc"]
+        assert f"rpu::num_blocks<0>() != {blocks}" in kernel.asm["rpurc"]
+
+
+def test_rpu_add_partition_rejects_partial_v256(tmp_path, monkeypatch):
+    with pytest.raises(RuntimeError, match="rpurc emission failed"):
+        _compile_rpu_add_kernel_with_cache_mode(tmp_path, monkeypatch, n_elements=512, always_compile=True,
+                                                block_split=4)
