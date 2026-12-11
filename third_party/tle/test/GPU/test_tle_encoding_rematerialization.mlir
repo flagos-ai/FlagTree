@@ -123,3 +123,60 @@ module attributes {tle.enable_encoding_rematerialization, "ttg.num-ctas" = 1 : i
     tt.return
   }
 }
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [2, 2], order = [0, 1]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 64, 16]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+
+module attributes {tle.enable_encoding_rematerialization, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tt.func @local_store_rollback_erases_remat_chain_in_reverse
+  // CHECK-NOT: tt.splat {{.*}} #mma
+  // CHECK: ttg.local_store %{{.*}}, %{{.*}} : tensor<64x64xf32, #blocked>
+  // CHECK: tt.return %{{.*}} : tensor<64x64xf32, #mma>
+  tt.func @local_store_rollback_erases_remat_chain_in_reverse(
+      %base: i64,
+      %unremat: tensor<64x64xf32, #blocked>,
+      %dst: !ttg.memdesc<64x64xf32, #shared, #smem, mutable>) -> tensor<64x64xf32, #mma> {
+    %cst_mma = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #mma>
+    %cst_blk = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #blocked>
+    %range = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %ext = arith.extsi %range : tensor<64xi32, #ttg.slice<{dim = 1, parent = #blocked}>> to tensor<64xi64, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %splat = tt.splat %base : i64 -> tensor<64xi64, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %idx = arith.addi %splat, %ext : tensor<64xi64, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %c0 = arith.constant dense<0> : tensor<64xi64, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %cmp = arith.cmpi slt, %idx, %c0 : tensor<64xi64, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %exp = tt.expand_dims %cmp {axis = 1 : i32} : tensor<64xi1, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<64x1xi1, #blocked>
+    %cond = tt.broadcast %exp : tensor<64x1xi1, #blocked> -> tensor<64x64xi1, #blocked>
+    %sel = arith.select %cond, %unremat, %cst_blk : tensor<64x64xi1, #blocked>, tensor<64x64xf32, #blocked>
+    ttg.local_store %sel, %dst : tensor<64x64xf32, #blocked> -> !ttg.memdesc<64x64xf32, #shared, #smem, mutable>
+    tt.return %cst_mma : tensor<64x64xf32, #mma>
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 128, 16]}>
+
+module attributes {tle.enable_encoding_rematerialization, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tt.func @store_mask_failure_rollback_erases_ptr_chain_in_reverse
+  // CHECK-NOT: tt.addptr {{.*}} #mma
+  // CHECK: ttg.convert_layout %{{.*}} : tensor<64x128xbf16, #mma> -> tensor<64x128xbf16, #blocked>
+  // CHECK: tt.store %{{.*}}, %{{.*}}, %{{.*}} : tensor<64x128x!tt.ptr<bf16>, #blocked>
+  tt.func @store_mask_failure_rollback_erases_ptr_chain_in_reverse(
+      %ptr_base: !tt.ptr<bf16>,
+      %val_mma: tensor<64x128xbf16, #mma>,
+      %mask_unremat: tensor<64x128xi1, #blocked>) {
+    %range = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %exp = tt.expand_dims %range {axis = 0 : i32} : tensor<128xi32, #ttg.slice<{dim = 0, parent = #blocked}>> -> tensor<1x128xi32, #blocked>
+    %off = tt.broadcast %exp : tensor<1x128xi32, #blocked> -> tensor<64x128xi32, #blocked>
+    %ptr_splat = tt.splat %ptr_base : !tt.ptr<bf16> -> tensor<64x128x!tt.ptr<bf16>, #blocked>
+    %ptr = tt.addptr %ptr_splat, %off : tensor<64x128x!tt.ptr<bf16>, #blocked>, tensor<64x128xi32, #blocked>
+    %val_blk = ttg.convert_layout %val_mma : tensor<64x128xbf16, #mma> -> tensor<64x128xbf16, #blocked>
+    tt.store %ptr, %val_blk, %mask_unremat : tensor<64x128x!tt.ptr<bf16>, #blocked>
+    tt.return
+  }
+}
