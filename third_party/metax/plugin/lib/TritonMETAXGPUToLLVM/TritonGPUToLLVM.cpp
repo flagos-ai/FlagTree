@@ -19,6 +19,18 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
+#ifdef FLAGCX_ENABLED
+#include "FlagCxToLLVM/DistributedBarrierOpToLLVM.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/FlagCxOpToLLVM/FlagCxOpToLLVM.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/FlagCxOpToLLVM/FlagCxSignalOpToLLVM.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/FlagCxOpToLLVM/GetLocalRankOpToLLVM.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/FlagCxOpToLLVM/GetWorldRankOpToLLVM.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/GetDeviceIdToFlagCX.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/LocalPointersOpToLLVM.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/SignalOpToLLVM.h"
+#include "tle/dialect/include/IR/Dialect.h"
+#endif
+
 #include "PatternTritonGPUOpToLLVM.h"
 #include "Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
@@ -62,6 +74,13 @@ public:
     addLegalDialect<MACA::MACADialect>();
     addIllegalDialect<triton::TritonDialect>();
     addIllegalDialect<triton::gpu::TritonGPUDialect>();
+#ifdef FLAGCX_ENABLED
+    // Every distributed op has to be lowered here; FlagCx only provides the
+    // distributed subset. Without this, a pattern that declines to match leaves
+    // the op in place, and the failure only surfaces later in the external
+    // mlir-opt/mlir-translate step as "unregistered dialect".
+    addIllegalDialect<mlir::triton::tle::TleDialect>();
+#endif
     addLegalDialect<mlir::scf::SCFDialect>();
     addIllegalDialect<mlir::gpu::GPUDialect>();
     addLegalOp<mlir::UnrealizedConversionCastOp>();
@@ -138,6 +157,20 @@ struct ConvertTritonGPUToLLVM
     mlir::triton::populateGatherOpToLLVMPatterns(typeConverter, patterns,
                                                  targetInfo, benefit);
     populateBarrierOpToLLVMPatterns(typeConverter, patterns, benefit);
+#ifdef FLAGCX_ENABLED
+    // flagtree tle distributed: tle.distributed_barrier / remote / signal, and
+    // the FlagCx ops they lower to.
+    mlir::triton::tle::populateDistributedBarrierOpToLLVMPatterns(
+        typeConverter, patterns, benefit, &targetInfo);
+    mlir::triton::tle::populateRemotePointersOpToLLVMPatterns(
+        typeConverter, targetInfo, patterns, benefit);
+    // Register the whole flagcx.* set through the shared aggregate: listing a
+    // subset by hand had already dropped get_num_pes.
+    mlir::triton::tle::populateFlagCxOpToLLVMPatterns(typeConverter, patterns,
+                                                      benefit);
+    mlir::triton::tle::populateSignalOpToLLVMPatterns(typeConverter, patterns,
+                                                      benefit);
+#endif
     populateTensorPtrOpsToLLVMPatterns(typeConverter, patterns, benefit);
     mlir::triton::METAX::populateHistogramOpToLLVMPatterns(
         typeConverter, patterns, targetInfo, benefit);
