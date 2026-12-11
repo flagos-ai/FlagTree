@@ -21,6 +21,7 @@
 
 from triton.backends.compiler import BaseBackend, DotCap, DotSupport, GPUTarget, Language
 from triton._C.libtriton import ir, passes, llvm, ppu
+from triton._common_ir import ENABLED as COMMON_IR_ENABLED
 try:
     from triton._C.libtriton import tle
 except ImportError:
@@ -345,6 +346,8 @@ class PPUBackend(BaseBackend):
 
     def load_dialects(self, ctx):
         ppu.load_dialects(ctx)
+        if COMMON_IR_ENABLED:
+            tle.load_tile_dialects(ctx)
         if PPUBackend.instrumentation:
             PPUBackend.instrumentation.load_dialects(ctx)
 
@@ -354,6 +357,8 @@ class PPUBackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         passes.common.add_inliner(pm)
+        if COMMON_IR_ENABLED:
+            tle.passes.commonir.add_to_ttgir(pm, capability >= 80)
         ppu.passes.ttppugpuir.add_tle_promote_async_load_to_aiu(pm)
         passes.ttir.add_rewrite_tensor_pointer(pm)
         if capability // 10 < 9:
