@@ -504,6 +504,8 @@ def Tle_RemotePointersOp : Tle_Op<"remote_pointers", [
     TT_Int:$shard_id,
     StrAttr:$space,
     Optional<TT_IntLike>:$offset,
+    Optional<I32>:$signal_slot,
+    Optional<I64>:$local_mem,
     OptionalAttr<I32Attr>:$context_id,
     OptionalAttr<Tle_FlagCXCoopKindAttr>:$coop_kind
   );
@@ -521,7 +523,7 @@ def Tle_GetNumPesOp : Tle_Op<"get_num_pes"> {
   let hasVerifier = 1;
 }
 
-class Tle_NodeTransferOp<string mnemonic> : Tle_Op<mnemonic, [
+class Tle_NodeTransferOp<string mnemonic, dag extraArgs = (ins)> : Tle_Op<mnemonic, [
     MemoryEffects<[MemRead, MemWrite]>
 ]> {
   let summary = "execute a fused inter-node memory transfer";
@@ -534,7 +536,7 @@ class Tle_NodeTransferOp<string mnemonic> : Tle_Op<mnemonic, [
     [0, INT32_MAX] selecting an existing network context.
   }];
 
-  let arguments = (ins
+  let arguments = !con((ins
     I64:$src,
     I64:$dst_mem,
     I64:$comm,
@@ -545,13 +547,17 @@ class Tle_NodeTransferOp<string mnemonic> : Tle_Op<mnemonic, [
     I32Attr:$context_id,
     I64Attr:$elem_bytes,
     Tle_FlagCXCoopKindAttr:$coop_kind
-  );
+  ), extraArgs);
 
   let hasVerifier = 1;
 }
 
-def Tle_NodePutOp : Tle_NodeTransferOp<"node_put"> {
+def Tle_NodePutOp : Tle_NodeTransferOp<"node_put", (ins Optional<I32>:$signal_slot)> {
   let summary = "put data from local registered memory to a remote node";
+  let description = [{
+    When signal_slot is present, the put increments that signal slot on the
+    destination after the transferred data is visible there.
+  }];
 }
 
 def Tle_NodeGetOp : Tle_NodeTransferOp<"node_get"> {

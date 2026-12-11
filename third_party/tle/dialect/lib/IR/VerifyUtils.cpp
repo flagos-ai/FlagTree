@@ -115,6 +115,10 @@ llvm::LogicalResult verifyNodeSpace(RemotePointersOp op) {
     if (std::optional<int64_t> peer = getConstantIntValue(op.getShardId());
         peer && *peer < 0)
       return op.emitOpError() << "expects constant peer to be >= 0";
+    if (Value slot = op.getSignalSlot()) {
+      if (auto value = getConstantIntValue(slot); value && *value < 0)
+        return op.emitOpError("expects constant signal_slot to be >= 0");
+    }
     return success();
   }
 

@@ -1271,6 +1271,11 @@ LogicalResult DistributedBarrierOp::verify() {
 }
 
 LogicalResult NodePutOp::verify() {
+  if (Value slot = getSignalSlot()) {
+    if (auto constant = slot.getDefiningOp<arith::ConstantOp>();
+        constant && cast<IntegerAttr>(constant.getValue()).getInt() < 0)
+      return emitOpError("expects constant signal_slot to be >= 0");
+  }
   return verifyNodeTransfer(getOperation(), getSrc(), getDstMem(), getComm(),
                             getPeer(), getSrcOffset(), getDstOffset(),
                             getNelems(), getContextIdAttr(), getElemBytesAttr(),
@@ -1286,6 +1291,8 @@ LogicalResult NodeGetOp::verify() {
 
 LogicalResult RemotePointersOp::verify() {
   StringRef spaceAttr = getSpace();
+  if (spaceAttr != "node" && (getSignalSlot() || getLocalMem()))
+    return emitOpError("signal_slot and local_mem are only supported in node space");
 
   if (spaceAttr == "chiplet") {
     if (!getShardId().getType().isInteger(32))

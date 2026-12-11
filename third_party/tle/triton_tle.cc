@@ -1114,7 +1114,9 @@ void init_triton_tle_ir(py::module &&m) {
              Value shardId, const std::string &space,
              std::optional<Value> offset, std::optional<Value> comm,
              std::optional<int64_t> contextId,
-             std::optional<tle::FlagCXCoopKind> coopKind) -> OpState {
+             std::optional<tle::FlagCXCoopKind> coopKind,
+             std::optional<Value> signalSlot,
+             std::optional<Value> localMem) -> OpState {
             auto &builder = self.getBuilder();
             static const std::unordered_set<std::string> valid = {
                 "cluster", "chiplet", "device", "node"};
@@ -1134,13 +1136,15 @@ void init_triton_tle_ir(py::module &&m) {
                          : tle::FlagCXCoopKindAttr();
             return self.create<tle::RemotePointersOp>(
                 resultTy, src.value_or(Value()), comm.value_or(Value()),
-                shardId, spaceAttr, offset.value_or(Value()), contextIdAttr,
-                coopKindAttr);
+                shardId, spaceAttr, offset.value_or(Value()),
+                signalSlot.value_or(Value()), localMem.value_or(Value()),
+                contextIdAttr, coopKindAttr);
           },
           py::arg("resultTy"), py::arg("src") = py::none(), py::arg("shardId"),
           py::arg("space"), py::arg("offset") = py::none(),
           py::arg("comm") = py::none(), py::arg("context_id") = py::none(),
-          py::arg("coop_kind") = py::none())
+          py::arg("coop_kind") = py::none(), py::arg("signal_slot") = py::none(),
+          py::arg("local_mem") = py::none())
       .def("get_device_id",
            [](TritonOpBuilder &self, Type resultTy,
               std::optional<Value> src) -> Value {

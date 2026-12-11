@@ -1673,15 +1673,16 @@ def _normalize_node_context_id(context_id) -> int:
     return context_id
 
 
-def _parse_node_context(builder, value, label: str, index: int):
+def _parse_node_context(builder, value, index: int):
     from triton.runtime import DistributedRtContext
     value = tl._unwrap_if_constexpr(value)
-    if not isinstance(value, DistributedRtContext):
-        raise TypeError(f"node space {label} must be DistributedRtContext, got {type(value).__name__}")
+    if not isinstance(value, (DistributedRtContext, tl.tuple)):
+        raise TypeError("node space requires DistributedRtContext or a (memory, communicator) handle pair")
     return _parse_src_arg(builder, value, index)
 
 
-def _create_node_remote_pointer(ctx, shard_id, scope, dtype, coopkind, context_id, _semantic) -> tl.tensor:
+def _create_node_remote_pointer(ctx, shard_id, scope, dtype, coopkind, context_id, signal_slot,
+                                local_mem, _semantic) -> tl.tensor:
     if dtype is None:
         raise TypeError('tle.remote(..., space="node") requires dtype')
 
@@ -1700,8 +1701,15 @@ def _create_node_remote_pointer(ctx, shard_id, scope, dtype, coopkind, context_i
         expected = "thread, warp, or block"
         raise ValueError(f"coopkind must be {expected}, got {coop_kind!r}")
 
-    src_mem = _parse_node_context(builder, ctx, "ctx", 0)
-    comm = _parse_node_context(builder, ctx, "ctx", 1)
+    src_mem = _parse_node_context(builder, ctx, 0)
+    comm = _parse_node_context(builder, ctx, 1)
+    options = {}
+    if signal_slot is not None:
+        options["signal_slot"] = signal_slot.handle
+    if local_mem is not None:
+        if not isinstance(local_mem, tl.tensor) or local_mem.shape or local_mem.dtype not in (tl.int64, tl.uint64):
+            raise TypeError("local_mem must be a scalar 64-bit device memory handle")
+        options["local_mem"] = local_mem.handle
     remote_ptr_dtype = tl.pointer_type(dtype, 1)
     remote_op = builder.create_remote_pointers(
         remote_ptr_dtype.to_ir(builder),
@@ -1712,6 +1720,7 @@ def _create_node_remote_pointer(ctx, shard_id, scope, dtype, coopkind, context_i
         comm,
         context_id,
         coop_kind,
+        **options,
     )
     return tl.tensor(remote_op.get_result(0), remote_ptr_dtype)
 
@@ -1726,6 +1735,8 @@ def remote(
     offset: int | tl.tensor | None = None,
     coopkind: GroupKind | str | None = None,
     context_id: int = 0,
+    signal_slot: int | tl.tensor | None = None,
+    local_mem: tl.tensor | None = None,
     _semantic: TLESemantic | None = None,
 ):
     """
@@ -1744,11 +1755,20 @@ def remote(
     dimensions are inferred from that mesh and this mode requires `num_ctas=1`
     (one program maps to one block).
 
-    For `space="node"`, `tensor` must be the registered-memory
-    `DistributedRtContext` created by `create_dist_tensor`. A load from the
-    local buffer followed by a store through the returned pointer performs a
-    put; the reverse performs a get. The local buffer root must be the entry
-    pointer for that buffer.
+    For `space="node"`, `tensor` is a registered-memory `DistributedRtContext`
+    or a pair of scalar 64-bit device handles `(memory, communicator)`.
+    A load from the local buffer followed by a store through the returned
+    pointer performs a put; the reverse performs a get. The local buffer
+    root must be the kernel argument for the registered allocation.
+    Pass a scalar device handle as `local_mem` when that allocation is
+    registered separately from the peer's allocation in `tensor`.
+
+    Set `signal_slot` on a node put to increment that remote FlagCX signal
+    slot by one after the data is visible on the peer. It uses the same
+    peer and network context as the put. The caller must allocate the slot
+    and supply an in-range scalar index. The put is asynchronous and the
+    receiver still needs its acquire wait before accessing the data.
+    `signal_slot` is only accepted for node puts.
 
     Scalar copies transfer one element and default source/destination offsets
     to zero. Tensor copies require the same contiguous range
@@ -1775,6 +1795,8 @@ def remote(
         raise ValueError(f"space must be 'cluster', 'chiplet', 'device', or 'node', got {space!r}")
     shard_id = _unwrap_remote_shard_id(shard_id)
     scope = tl._unwrap_if_constexpr(scope)
+    signal_slot = tl._unwrap_if_constexpr(signal_slot)
+    local_mem = tl._unwrap_if_constexpr(local_mem)
     if space == "node":
         if offset is not None:
             raise TypeError('tle.remote(..., space="node") does not accept offset; '
@@ -1784,8 +1806,15 @@ def remote(
         # BLOCK as documented.
         if coopkind is None:
             coopkind = GroupKind.BLOCK
-        return _create_node_remote_pointer(tensor, shard_id, scope, dtype, coopkind, context_id, _semantic)
+        if signal_slot is not None:
+            signal_slot = _normalize_signal_scalar(signal_slot, "signal_slot", tl.int32, _semantic)
+        return _create_node_remote_pointer(tensor, shard_id, scope, dtype, coopkind, context_id, signal_slot,
+                                           local_mem, _semantic)
     node_only_args = ["coopkind"] if coopkind is not None else []
+    if signal_slot is not None:
+        node_only_args.append("signal_slot")
+    if local_mem is not None:
+        node_only_args.append("local_mem")
     unwrapped_context_id = tl._unwrap_if_constexpr(context_id)
     if not isinstance(unwrapped_context_id, int) or unwrapped_context_id != 0:
         node_only_args.append("context_id")
