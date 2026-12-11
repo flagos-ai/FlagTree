@@ -1287,6 +1287,21 @@ class TestPipeFrontend:
         with pytest.raises(ValueError, match="one_shot"):
             pipe.wait_drained(_semantic=semantic)
 
+    @pytest.mark.skip_if_tle_unsupported("pipe")
+    def test_pipe_wait_drained_bridges_common_ir_field_handles(self, monkeypatch):
+        from triton.experimental.tle.language.gpu import semantic as tle_semantic
+
+        a, semantic = self._make_buffer([2, 16])
+        monkeypatch.setattr(tle_semantic, "COMMON_IR_ENABLED", True)
+        monkeypatch.setattr(semantic.builder, "create_tile_get_memdesc", lambda result_ty, buffer: f"memdesc:{buffer}")
+        pipe = tle.pipe(capacity=2, name="buffered", data=a, _semantic=semantic)
+
+        pipe.wait_drained(_semantic=semantic)
+
+        assert semantic.builder.pipe_create_args == (["memdesc:base"], 2, "cta", "buffered", ["data"], [], False)
+        assert semantic.builder.pipe_ops == [("drain", "pipe_identity", ["memdesc:base"], 2, "cta", "buffered",
+                                              ["data"])]
+
 
 class TestIntegration:
     """Integration tests"""
