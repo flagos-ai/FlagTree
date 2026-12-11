@@ -172,7 +172,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--repeat", type=int, default=50, help="Timed calls per provider per round")
     parser.add_argument("--rounds", type=int, default=6, help="Measured rounds; even counts balance provider order")
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--retune", action="store_true", help="Search again, without reading/writing the autotune cache")
+    parser.add_argument("--retune", action="store_true",
+                        help="Search again, without reading/writing the autotune cache")
     args = parser.parse_args()
     for name in ("m", "n", "warmup", "repeat", "rounds"):
         if getattr(args, name) < 1:
@@ -183,11 +184,14 @@ def _parse_args() -> argparse.Namespace:
 def _align_ranks(args: argparse.Namespace, group) -> None:
     settings = vars(args)
     reports = [None] * dist.get_world_size(group)
-    dist.all_gather_object(reports, {
-        "settings": settings,
-        "single_node": dist.get_rank() == int(os.environ["LOCAL_RANK"])
-        and dist.get_world_size() == int(os.environ["LOCAL_WORLD_SIZE"]),
-    }, group=group)
+    dist.all_gather_object(
+        reports, {
+            "settings":
+            settings,
+            "single_node":
+            dist.get_rank() == int(os.environ["LOCAL_RANK"])
+            and dist.get_world_size() == int(os.environ["LOCAL_WORLD_SIZE"]),
+        }, group=group)
     if not all(report["single_node"] for report in reports):
         raise ValueError("This benchmark requires a single node with rank == LOCAL_RANK")
     if any(report["settings"] != reports[0]["settings"] for report in reports):
@@ -326,9 +330,10 @@ def main() -> None:
     # failures must propagate to torchrun.
     tle.cleanup_communicator()
     if rank == 0:
-        print(f"TLE: {measurements['tle_us']:.3f} us | "
-              f"Torch ({torch_backend}): {measurements['torch_us']:.3f} us | "
-              f"speedup: {measurements['speedup']:.3f}x", flush=True)
+        print(
+            f"TLE: {measurements['tle_us']:.3f} us | "
+            f"Torch ({torch_backend}): {measurements['torch_us']:.3f} us | "
+            f"speedup: {measurements['speedup']:.3f}x", flush=True)
 
 
 if __name__ == "__main__":
