@@ -20,129 +20,109 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING
 
-import warnings
-
-from triton._flagtree_backend import FLAGTREE_BACKEND
-
 import triton.language as tl
-from triton.language.core import builtin, base_type, base_value, constexpr as tl_constexpr, tensor
+from triton._flagtree_backend import FLAGTREE_BACKEND
 from triton.experimental.tle.language.gpu import buffered_tensor
+from triton.experimental.tle.language.gpu import semantic as gpu_semantic
+from triton.language.core import base_type, base_value, builtin
 
 if TYPE_CHECKING:
     from .. import TLESemantic
 
 
-def _tle_raw_call_eager_mode(func, args, output_indices, hint, smem, _semantic, _generator):
-    context = _semantic.builder.get_context()
-    llvm = func.make_llvm(context)
-    extern_func_name = getattr(func, "lowered_func_name", None) or getattr(func, "extern_func_name", None) or ""
-    handles = [(_semantic.to_tensor(arg) if isinstance(arg, tl_constexpr) else arg).handle for arg in args]
-    alias_indices = output_indices
-    if alias_indices is None:
-        alias_indices = _semantic.builder.compute_alias_operand_indices(llvm, handles, extern_func_name)
-    dsl_region_op = func.create_region_by_llvm(_semantic.builder, llvm, handles, alias_indices, hint, extern_func_name)
-    aliased_args = [args[idx] for idx in alias_indices]
-    results = dsl_region_op.get_results()
-    if len(results) == 0:
+def _normalize_raw_arg(arg, semantic):
+    arg = tl.core._unwrap_if_constexpr(arg)
+    if isinstance(arg, (buffered_tensor, tensor_fragment)):
+        return arg
+    return semantic.to_tensor(arg)
+
+
+def _raw_arg_kind(arg):
+    if isinstance(arg, tensor_fragment):
+        return "tensor_fragment"
+    if isinstance(arg, buffered_tensor):
+        return "buffered_tensor"
+    if arg.type.is_block():
+        return "tensor"
+    return "scalar"
+
+
+def _raw_operand_handle(arg, tile_builder, _semantic):
+    if isinstance(arg, tensor_fragment):
+        return arg.full_tensor.handle
+    if tile_builder is not None and isinstance(arg, buffered_tensor):
+        # Raw calls hand native memref descriptors to the LLVM function, so a
+        # CommonIR tile buffer must be bridged back to a memdesc first.
+        return gpu_semantic.get_memdesc(arg, _semantic)
+    return arg.handle
+
+
+def _wrap_results(results, args, output_indices, tile_builder):
+    if not results:
         return None
-    if smem:
-        buffer_tensors = [
-            buffered_tensor(
-                result,
-                aliased.dtype,
-                aliased.shape,
-                aliased.type.storage,
-                aliased.type.layout,
-                aliased.type.semantic,
-            ) for result, aliased in zip(results, aliased_args)
-        ]
-        if len(buffer_tensors) == 1:
-            return buffer_tensors[0]
-        return tl.tuple(buffer_tensors)
-    tensors = [tensor(result, aliased.type) for result, aliased in zip(results, aliased_args)]
-    if len(tensors) == 1:
-        return tensors[0]
-    return tl.tuple(tensors)
+    values = []
+    for result, index in zip(results, output_indices):
+        arg = args[index]
+        if isinstance(arg, buffered_tensor):
+            # Restore the original tile buffer type before wrapping the result.
+            if tile_builder is not None:
+                result = tile_builder.create_tile_buffer_from_memdesc(arg.handle.get_type(), result)
+            value, _ = arg.type._unflatten_ir([result], 0)
+        else:
+            ty = arg.full_tensor.type if isinstance(arg, tensor_fragment) else arg.type
+            value = tl.tensor(result, ty)
+        values.append(value)
+    if len(values) == 1:
+        return values[0]
+    return tl.tuple(values)
 
 
-def _tle_raw_call(func, args, *, output_indices, hint, smem, _semantic: TLESemantic | None, _generator):
+def _tle_raw_call(func, args, *, output_indices, hint, _semantic: TLESemantic | None, _generator):
     func = tl.core._unwrap_if_constexpr(func)
     output_indices = tl.core._unwrap_if_constexpr(output_indices)
-    hint = tl.core._unwrap_if_constexpr(hint)
-    hint = str(hint) if hint else ""
-
+    hint = str(tl.core._unwrap_if_constexpr(hint) or "")
     mark_kernel_init_hook = getattr(func, "mark_kernel_init_hook", None)
     if mark_kernel_init_hook is not None:
         mark_kernel_init_hook(_semantic, _generator)
     if output_indices is not None and any(idx < 0 or idx >= len(args) for idx in output_indices):
         raise RuntimeError("Using invalid output_indices in tle_raw.call")
-    unwrapped_args = [tl.core._unwrap_if_constexpr(arg) for arg in args]
-    has_fragment_args = any(isinstance(arg, tensor_fragment) for arg in unwrapped_args)
-    deferred = getattr(func, "deferred", False)
 
-    if not deferred:
-        if not has_fragment_args:
-            return _tle_raw_call_eager_mode(func, args, output_indices, hint, smem, _semantic, _generator)
+    args = [_normalize_raw_arg(arg, _semantic) for arg in args]
+    deferred = getattr(func, "deferred", False)
+    if not deferred and any(isinstance(arg, tensor_fragment) for arg in args):
         warnings.warn(
             "Tensor fragment arguments require deferred compilation in tle_raw.call; "
             "continuing in deferred mode. Set deferred=True in @dialect to avoid this warning.",
             UserWarning,
             stacklevel=2,
         )
-    if output_indices is None:
-        raise RuntimeError("Deferred tle_raw.call requires explicit output_indices=")
+        deferred = True
 
-    handles = []
-    arg_info_list = []
-    for i, arg in enumerate(args):
-        ioflag = i in output_indices
-        unwrapped_arg = unwrapped_args[i]
-        if isinstance(unwrapped_arg, tensor_fragment):
-            arg_info = "tensor_fragment"
-            arg = unwrapped_arg.full_tensor
-        elif isinstance(unwrapped_arg, tl.tensor) and unwrapped_arg.type.is_block():
-            arg_info = "tensor"
-        elif isinstance(unwrapped_arg, buffered_tensor):
-            arg_info = "buffered_tensor"
-        elif ioflag:
-            raise TypeError(f"Argument {i} cannot be designated as an output."
-                            "Only block tensors, tensor fragments, and buffered tensors are allowed.")
-        else:
-            arg_info = "scalar"
-        arg_info_list.append(arg_info)
-        handles.append((_semantic.to_tensor(arg) if isinstance(arg, tl_constexpr) else arg).handle)
+    builder = _semantic.builder
+    tile_builder = None
+    if gpu_semantic.COMMON_IR_ENABLED and FLAGTREE_BACKEND in ("hcu", "iluvatar"):
+        tile_builder = builder
 
-    dsl_region_op = func.create_region_deferred(_semantic.builder, handles, output_indices, hint=hint,
-                                                arg_info_list=arg_info_list)
-    results = dsl_region_op.get_results()
-
-    if len(results) == 0:
-        return None
-
-    tensors = []
-    for i, idx in enumerate(output_indices):
-        unwrapped_arg = unwrapped_args[idx]
-        result = results[i]
-        if isinstance(unwrapped_arg, tensor_fragment):
-            tensors.append(tl.tensor(result, unwrapped_arg.full_tensor.type))
-        elif isinstance(unwrapped_arg, tl.tensor):
-            tensors.append(tl.tensor(result, unwrapped_arg.type))
-        elif isinstance(unwrapped_arg, buffered_tensor):
-            tensors.append(
-                buffered_tensor(
-                    result,
-                    unwrapped_arg.dtype,
-                    unwrapped_arg.shape,
-                    unwrapped_arg.type.storage,
-                    unwrapped_arg.type.layout,
-                    unwrapped_arg.type.semantic,
-                    unwrapped_arg.type.alloc_shape,
-                ))
-    if len(tensors) == 1:
-        return tensors[0]
-    return tl.tuple(tensors)
+    handles = [_raw_operand_handle(arg, tile_builder, _semantic) for arg in args]
+    if deferred:
+        if output_indices is None:
+            raise RuntimeError("Deferred tle_raw.call requires explicit output_indices=")
+        kinds = [_raw_arg_kind(arg) for arg in args]
+        for index in output_indices:
+            if kinds[index] == "scalar":
+                raise TypeError(f"Argument {index} cannot be designated as an output. "
+                                "Only block tensors, tensor fragments, and buffered tensors are allowed.")
+        region = func.create_region_deferred(builder, handles, output_indices, hint=hint, arg_info_list=kinds)
+    else:
+        llvm = func.make_llvm(builder.get_context())
+        name = getattr(func, "lowered_func_name", None) or getattr(func, "extern_func_name", None) or ""
+        if output_indices is None:
+            output_indices = builder.compute_alias_operand_indices(llvm, handles, name)
+        region = func.create_region_by_llvm(builder, llvm, handles, output_indices, hint, name)
+    return _wrap_results(region.get_results(), args, output_indices, tile_builder)
 
 
 class tensor_fragment_type(base_type):
@@ -190,13 +170,13 @@ def fragment(x: tl.tensor, _semantic=None):
 
 @builtin
 def call(func, args, output_indices=None, hint="", _semantic: TLESemantic | None = None, _generator=None):
-    return _tle_raw_call(func, args, output_indices=output_indices, hint=hint, smem=False, _semantic=_semantic,
+    return _tle_raw_call(func, args, output_indices=output_indices, hint=hint, _semantic=_semantic,
                          _generator=_generator)
 
 
 @builtin
 def call_smem(func, args, output_indices=None, hint="", _semantic: TLESemantic | None = None, _generator=None):
-    return _tle_raw_call(func, args, output_indices=output_indices, hint=hint, smem=True, _semantic=_semantic,
+    return _tle_raw_call(func, args, output_indices=output_indices, hint=hint, _semantic=_semantic,
                          _generator=_generator)
 
 

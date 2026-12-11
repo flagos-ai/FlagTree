@@ -1,7 +1,14 @@
 from triton.backends.compiler import BaseBackend, DotCap, DotSupport, GPUTarget, Language
 from triton.backends.mthreads._musa_arch import musa_capability_from_arch, normalize_musa_arch
 from triton._C.libtriton import ir, passes, mthreads
+try:
+    from triton._C.libtriton import tle
+    from triton._common_ir import ENABLED as COMMON_IR_ENABLED
+except ImportError:
+    tle = None
+    COMMON_IR_ENABLED = False
 from triton import knobs
+from triton.runtime._distributed import DistributedRtContext
 from triton.runtime.errors import OutOfResources, PTXASError
 
 from dataclasses import dataclass
@@ -16,6 +23,13 @@ import shutil
 import shlex
 import subprocess
 import tempfile
+
+try:
+    from .distributed import Distributed, extern_libs_hash, link_flagcx
+except ImportError:  # FlagCX wiring optional when the module is absent
+    Distributed = None
+    extern_libs_hash = None
+    link_flagcx = None
 
 _DEFAULT_MUSA_PREFIX = "/usr/local/musa"
 
@@ -851,6 +865,9 @@ class MUSAOptions:
     cluster_dims: tuple = (1, 1, 1)  # flagtree mthreads3.2
     enable_fp_fusion: bool = True
     launch_cooperative_grid: bool = False
+    # MP31 has no cooperative-launch API; mesh grid/grid_axis barriers use an
+    # ordinary launch plus zeroed global-scratch counters instead.
+    supports_cooperative_grid: bool = False
     supported_fp8_dtypes: Tuple[str, ...] = ("fp8e5", )
     supported_fp8_storage_dtypes: Tuple[str, ...] = ("fp8e5", )
     supported_fp8_cast_dtypes: Tuple[str, ...] = ()
@@ -876,6 +893,8 @@ class MUSAOptions:
     exp2_native: bool = False
     fp32_vector_width: int = 1
     local_max_vector_width: int = 1
+    mp31_vector_arithmetic: bool = False
+    canonicalize_lane_shuffles: bool = False
     enable_llvm_compat: bool = True
     extern_libs: Optional[tuple] = None
     debug: bool = False
@@ -892,6 +911,8 @@ class MUSAOptions:
             extern_libs["libdevice"] = knobs.musa.libdevice_path or str(default_libdir / "libdevice.31.bc")
         if self.arch is not None and _capability_from_arch(self.arch) == 31 and not extern_libs.get("printf", None):
             extern_libs["printf"] = knobs.musa.libprintf_path or str(default_libdir / "libprintf.bc")
+        if Distributed is not None and "flagcx" not in extern_libs:
+            extern_libs.update(Distributed().get_extern_libs())
         object.__setattr__(self, "extern_libs", tuple(extern_libs.items()))
         assert self.num_warps > 0 and (self.num_warps & (self.num_warps - 1)) == 0, \
             "num_warps must be a power of 2"
@@ -910,7 +931,10 @@ class MUSAOptions:
         hash_dict["llc_asm_tool_signature"] = _tool_version_signature(llc_asm_path or "")
         hash_dict["musa_k128_sqmma_opt_in_live"] = os.getenv("TRITON_MUSA_ENABLE_K128_SQMMA", "") == "1"
         if hash_dict["extern_libs"]:
-            hash_dict["extern_libs"] = tuple((k, file_hash(v)) for k, v in sorted(hash_dict["extern_libs"]))
+            if extern_libs_hash is not None:
+                hash_dict["extern_libs"] = extern_libs_hash(hash_dict["extern_libs"])
+            else:
+                hash_dict["extern_libs"] = tuple((k, file_hash(v)) for k, v in sorted(hash_dict["extern_libs"]))
         key = "_".join([f"{name}-{val}" for name, val in sorted(hash_dict.items())])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
@@ -1075,6 +1099,11 @@ class MUSABackend(BaseBackend):
             raise ValueError("fp8_downcast_burst4 currently requires MP31")
         if type(opts.get("lower_dead_tied_register_fences", False)) is not bool:
             raise ValueError("lower_dead_tied_register_fences must be a bool")
+        for name in ("mp31_vector_arithmetic", "canonicalize_lane_shuffles"):
+            if type(opts.get(name, False)) is not bool:
+                raise ValueError(f"{name} must be a bool")
+            if opts.get(name) and capability != 31:
+                raise ValueError(f"{name} requires MP31")
         # The bundled MTGPU llc currently only provides processors through
         # mp_32. Reject future numeric capabilities here rather than letting
         # instruction selection terminate the compiler process.
@@ -1171,12 +1200,17 @@ class MUSABackend(BaseBackend):
 
     def load_dialects(self, ctx):
         mthreads.load_dialects(ctx)
+        if COMMON_IR_ENABLED and tle is not None:
+            tle.load_dialects(ctx)
+            tle.load_tile_dialects(ctx)
 
     @staticmethod
     def make_ttir(mod, metadata, opt, capability):
         pre_pm = ir.pass_manager(mod.context)
         pre_pm.enable_debug()
         passes.common.add_inliner(pre_pm)
+        if COMMON_IR_ENABLED and tle is not None:
+            tle.passes.commonir.add_to_ttgir(pre_pm, False)  # CommonIR(tile.*) -> ttg.local_*
         passes.ttir.add_rewrite_tensor_pointer(pre_pm)
         pre_pm.run(mod, "make_ttir_pre")
 
@@ -1207,6 +1241,18 @@ class MUSABackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         dump_enabled = pm.enable_debug()
         emu_tf32 = capability >= 31
+
+        # Keep the source pointer DAG visible in TTIR, just like the device
+        # remote path. Fuse node transfers only at the TTIR -> TTGIR boundary,
+        # while pointer provenance and original argument ordinals are intact.
+        # mthreads builds expose this under mthreads.tle (no standalone tle plugin).
+        tle_mod = getattr(mthreads, "tle", None)
+        if tle_mod is not None and hasattr(tle_mod, "passes"):
+            tle_mod.passes.add_fuse_node_remote_transfers(pm)
+            # flagtree tle distributed: after fuse, prepend lite device_comm/mem
+            # params while node-transfer bindings still use pre-shift arg indices.
+            if (DistributedRtContext().is_lite_mode and hasattr(tle_mod.passes, "add_params_for_distribution")):
+                tle_mod.passes.add_params_for_distribution(pm)
 
         passes.ttir.add_convert_to_ttgpuir(pm, f"musa:{arch}", opt.num_warps, opt.warp_size, opt.num_ctas)
         passes.ttgpuir.add_coalesce(pm)
@@ -1287,6 +1333,12 @@ class MUSABackend(BaseBackend):
             mthreads.passes.ttgpuir.add_tle_finalize_explicit_layouts(pm)
         pm.run(mod, "make_ttgir")
         metadata["uses_sqmma"] = _module_uses_sqmma(mod)
+        metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
+        # launch_cooperative_grid may be toggled during frontend mesh/barrier
+        # lowering; refresh metadata like nvidia so the launcher sees False on
+        # MUSA (supports_cooperative_grid=False).
+        metadata["launch_cooperative_grid"] = opt.launch_cooperative_grid
+        metadata["cluster_dims"] = tuple(opt.cluster_dims)
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 
@@ -1323,7 +1375,7 @@ class MUSABackend(BaseBackend):
         mthreads.passes.ttgpuir.add_allocate_shared_memory(pm, capability)
         passes.ttgpuir.add_allocate_global_scratch_memory(pm)
         mthreads.passes.ttgpuir.add_mtgpu_to_llvm(pm, capability)
-        mthreads.passes.ttgpuir.add_to_llvmir(pm, capability, options.enable_fp8_burst2)
+        mthreads.passes.ttgpuir.add_to_llvmir(pm, capability, options.enable_fp8_burst2, options.mp31_vector_arithmetic)
         if has_static_ws:
             # The retained operation still owns the default and static worker
             # regions here. Lower their hardware barriers once, then emit
@@ -1348,17 +1400,24 @@ class MUSABackend(BaseBackend):
         llvm_mod = llvm.to_module(mod, context)
         mthreads.attach_datalayout(llvm_mod)
 
+        if link_flagcx is not None and link_flagcx(llvm_mod, options.extern_libs, llvm, options.arch):
+            metadata["uses_flagcx"] = True
         if options.extern_libs:
-            inline_paths = [path for (name, path) in options.extern_libs if name != "printf"]
+            inline_paths = [path for (name, path) in options.extern_libs if name not in ("printf", "flagcx")]
             printf_paths = [path for (name, path) in options.extern_libs if name == "printf"]
             if inline_paths:
                 llvm.link_extern_libs(llvm_mod, inline_paths)
             if printf_paths:
                 llvm.link_extern_libs(llvm_mod, printf_paths, force_inline=False)
 
+        # Optimize with FlagCX definitions available for inlining.
         MUSABackend._optimize_llir_module(llvm_mod, metadata, capability)
         metadata["readonly_register_fence_count"] = (mthreads.lower_dead_tied_register_fences(llvm_mod)
                                                      if options.lower_dead_tied_register_fences else 0)
+        if options.canonicalize_lane_shuffles:
+            metadata["canonicalized_lane_shuffle_count"] = mthreads.canonicalize_lane_shuffles(llvm_mod)
+        if options.mp31_vector_arithmetic:
+            metadata["mp31_fp32_add_count"] = mthreads.lower_mp31_fp32_adds(llvm_mod)
         maxntidx = max(1, int(launch_num_warps) * int(options.warp_size))
         kernel_name_hint = src.get_entry_func_name() if hasattr(src, "get_entry_func_name") else ""
         mthreads.decorate_kernel_abi(llvm_mod, kernel_name_hint, maxntidx)
@@ -1429,7 +1488,9 @@ class MUSABackend(BaseBackend):
             print(ir_text)
 
         capability = _capability_from_arch(arch)
-        llc_opt_level = _llc_opt_level(opt)
+        # FlagCX-linked kernels: bundled llc crashes in MachineDominatorTree / ISel
+        # at -O1/-O2; -O0 is a known-good workaround until the bitcode/llc gap closes.
+        llc_opt_level = "-O0" if metadata.get("uses_flagcx") else _llc_opt_level(opt)
         llc_opts = [
             "-march=mtgpu",
             f"-mcpu=mp_{capability}",
@@ -1437,7 +1498,8 @@ class MUSABackend(BaseBackend):
             llc_opt_level,
             "-filetype=obj",
         ]
-        llc_opts.extend(_llc_extra_options(metadata, opt, capability))
+        if not metadata.get("uses_flagcx"):
+            llc_opts.extend(_llc_extra_options(metadata, opt, capability))
 
         tmp_dir = tempfile.mkdtemp(prefix="triton-musa-")
         tmp_path = Path(tmp_dir)
@@ -1480,6 +1542,10 @@ class MUSABackend(BaseBackend):
                     print("// -----// MUASM Dump //----- //")
                     print(asm_file.read_text())
 
+            # FlagCX helpers are separate functions in the same module; PIC
+            # avoids REL32 against non-preemptible locals under -shared.
+            if metadata.get("uses_flagcx"):
+                llc_opts = list(llc_opts) + ["-relocation-model=pic"]
             llc_cmd = [llc_path, str(ll_file), *llc_opts, "-o", str(obj_file)]
             _run_tool_command(
                 "llc",
@@ -1488,7 +1554,7 @@ class MUSABackend(BaseBackend):
                 dump_log=knobs.musa.dump_toolchain_log,
             )
 
-            lld_cmd = [lld_path, "-flavor", "gnu", "-shared", str(obj_file), "-o", str(mubin_file)]
+            lld_cmd = [lld_path, "-flavor", "gnu", "-shared", "-Bsymbolic", str(obj_file), "-o", str(mubin_file)]
             _run_tool_command(
                 "ld.lld",
                 lld_cmd,

@@ -18,24 +18,30 @@ from __future__ import annotations
 from importlib import import_module
 from types import ModuleType
 
+_PREDICTOR_IMPORT_ERRORS = (ImportError, OSError, ValueError)
+
 
 class FlagTuneDependencyError(ImportError):
     """Report an unavailable dependency required by one FlagTune feature."""
 
 
 def require_optional_dependency(
-    module_name: str,
-    *,
-    distribution_name: str,
-    feature: str,
+        module_name: str,
+        *,
+        distribution_name: str,
+        feature: str,
+        import_errors: tuple[type[Exception], ...] = (ImportError, ),
 ) -> ModuleType:
     """Import one optional package or identify the extra that provides it."""
     try:
         return import_module(module_name)
-    except ImportError as exc:
+    except import_errors as exc:
         missing_name = getattr(exc, "name", None) or module_name
+        detail = f"failed to import {missing_name!r}"
+        if not isinstance(exc, ImportError):
+            detail = f"{detail}: {exc}"
         raise FlagTuneDependencyError(f"{feature} requires optional dependency {distribution_name!r} "
-                                      f"(failed to import {missing_name!r}); install FlagTree with the "
+                                      f"({detail}); install FlagTree with the "
                                       "'flagtune' extra") from exc
 
 
@@ -45,10 +51,12 @@ def require_xgboost(feature: str) -> ModuleType:
         "xgboost",
         distribution_name="xgboost",
         feature=feature,
+        import_errors=_PREDICTOR_IMPORT_ERRORS,
     )
     require_optional_dependency(
         "sklearn",
         distribution_name="scikit-learn",
         feature=feature,
+        import_errors=_PREDICTOR_IMPORT_ERRORS,
     )
     return xgboost

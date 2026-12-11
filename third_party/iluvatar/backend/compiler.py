@@ -1,5 +1,6 @@
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
 from triton._C.libtriton import ir, passes, llvm, iluvatar
+from triton._common_ir import ENABLED as COMMON_IR_ENABLED
 from triton import knobs
 from triton.runtime.errors import PTXASError
 from triton.runtime._distributed import DistributedRtContext
@@ -9,6 +10,7 @@ import functools
 from typing import Any, Dict, Tuple, Optional
 from types import ModuleType
 import hashlib
+import os
 import re
 import tempfile
 import signal
@@ -35,6 +37,84 @@ def has_tle_pass(pass_name: Optional[str] = None) -> bool:
             or (iluvatar_tle_raw is not None and hasattr(iluvatar_tle_raw, pass_name)))
 
 
+# Align with JIRA SWCOMP-2985 / ixcc a6c311d91fc: a public release corex only
+# prints assembly text for ivcore11.
+ASM_PRINTABLE_ARCH = "ivcore11"
+ASM_ALL_ARCH_ENV = "TRITON_ILU_ASM_ALL_ARCH"
+
+
+def _asm_arch_restricted() -> bool:
+    """Whether the corex this wheel was built against withholds other arches."""
+    forced = os.environ.get(ASM_ALL_ARCH_ENV)
+    if forced is not None:
+        return forced != "1"
+    try:
+        from . import build_config
+    except ImportError:
+        return True
+    return str(getattr(build_config, "PUBLIC", "1")).strip() not in ("0", "")
+
+
+ASM_ARCH_RESTRICTED = _asm_arch_restricted()
+
+# Top of the corexFlag lattice, mirroring AxisInfo::kUnknownCorexFlag. A scalar
+# at or above it carries no usable stride.
+_UNKNOWN_COREX_FLAG = (1 << 31) - 1
+
+
+@functools.lru_cache(None)
+def _corex_sme_dtypes():
+    import torch
+    names = ("float16", "bfloat16", "float32", "int8", "float8_e5m2", "float8_e4m3fn", "float8_e5m2fnuz",
+             "float8_e4m3fnuz")
+    return frozenset(getattr(torch, n) for n in names if hasattr(torch, n))
+
+
+def corex_row_stride(arg):
+    """Row length in elements of a tensor an SME load could walk, else None.
+
+    This is the distance the hardware has to advance between tile rows. The
+    alignment analysis can fold it out of the address arithmetic only when the
+    kernel spells it as a constant, so declare it per argument to cover the
+    cases where it arrives at runtime.
+    """
+    try:
+        import torch
+    except ImportError:
+        return None
+    base = getattr(arg, "base", None)
+    if base is not None and torch.is_tensor(base):
+        arg = base
+    if not torch.is_tensor(arg) or arg.dtype not in _corex_sme_dtypes():
+        return None
+    # An SME transaction starts on a 64-byte boundary.
+    if arg.data_ptr() % 64 != 0:
+        return None
+    if arg.dim() < 2:
+        # Declared, but never a usable row stride. Saying so keeps the pointer
+        # out of the "stride unknown" state without granting it SME.
+        return 1
+    strides = arg.stride()
+    try:
+        # The row is laid out along whichever axis is unit-strided.
+        contig_dim = len(strides) - 1 - strides[::-1].index(1)
+    except ValueError:
+        return None
+
+    row_strides = [int(stride) for dim, stride in enumerate(strides) if dim != contig_dim and stride > 0]
+    if not row_strides:
+        return None
+    row = min(row_strides)
+    row_bytes = row * arg.element_size()
+
+    if row_bytes % 64 != 0:
+        return None
+
+    if row_bytes >= (1 << 20):
+        return None
+    return row
+
+
 def min_dot_size(target: GPUTarget):
 
     def check_dot_compatibility(lhs_type, rhs_type) -> Tuple[int, int, int]:  # [m, n, k]
@@ -50,65 +130,6 @@ def min_dot_size(target: GPUTarget):
     return check_dot_compatibility
 
 
-def get_ptxas(arch: int) -> knobs.NvidiaTool:
-    return knobs.nvidia.ptxas_blackwell if arch >= 100 else knobs.nvidia.ptxas
-
-
-@functools.lru_cache()
-def get_ptxas_version(arch: int = 80):
-    mock_ver = knobs.nvidia.mock_ptx_version
-    if mock_ver is not None:
-        return mock_ver  # This is not really a version of ptxas, but it is good enough for testing
-    version = subprocess.check_output([get_ptxas(arch).path, "--version"]).decode("utf-8")
-    return version
-
-
-@functools.lru_cache()
-def ptx_get_version(cuda_version) -> int:
-    '''
-    Get the highest PTX version supported by the current CUDA driver.
-    '''
-    assert isinstance(cuda_version, str)
-    major, minor = map(int, cuda_version.split('.'))
-    if major == 12:
-        if minor < 6:
-            return 80 + minor
-        else:
-            return 80 + minor - 1
-    if major == 11:
-        return 70 + minor
-    if major == 10:
-        return 63 + minor
-
-    if major >= 13:
-        base_ptx = 90
-        return base_ptx + (major - 13) * 10 + minor
-
-    raise RuntimeError("Triton only support CUDA 10.0 or higher, but got CUDA version: " + cuda_version)
-
-
-def get_ptx_version_from_options(options, arch: int):
-    ptx_version = options.ptx_version
-    if ptx_version is None:
-        cuda_version = get_ptxas(arch).version
-        ptx_version = ptx_get_version(cuda_version)
-    return ptx_version
-
-
-@functools.lru_cache()
-def get_features(options, arch: int):
-    ptx_version = get_ptx_version_from_options(options, arch)
-
-    # PTX 8.6 is the max version supported by llvm c1188642.
-    #
-    # To check if a newer PTX version is supported, increase this value
-    # and run a test.  If it's not supported, LLVM will print a warning
-    # like "+ptx8.4 is not a recognized feature for this target".
-    llvm_ptx_version = min(86, ptx_version)
-    features = f'+ptx{llvm_ptx_version}'
-    return features
-
-
 @functools.lru_cache(None)
 def file_hash(path):
     with open(path, "rb") as f:
@@ -120,6 +141,8 @@ def sm_arch_from_capability(capability: int):
         return "ivcore11"
     elif capability == 80:
         return "ivcore20"
+    elif capability == 81:
+        return "ivcore30"
     else:
         raise ValueError(f"Unsupported capability: {capability}")
 
@@ -186,6 +209,57 @@ class CorexBackend(BaseBackend):
     def supports_target(target: GPUTarget):
         return target.backend in ('corex', 'cuda')
 
+    @property
+    def supports_native_tensor_specialization(self):
+        # The native fast path cannot report a row stride, so opt out of it for
+        # the kernels that need one. Everything else keeps the fast path.
+        return not self.corex_sme_specialize
+
+    @property
+    def supports_native_int_specialization(self):
+        return not self.corex_sme_specialize
+
+    def get_tensor_specialization(self, arg, **kwargs):
+        desc = BaseBackend.get_tensor_specialization(arg, **kwargs)
+        stride = corex_row_stride(arg)
+        # The stride rides along in the descriptor so that it lands in the cache
+        # key; otherwise a kernel compiled for one stride would be reused for
+        # another.
+        return desc if stride is None else f"{desc}S{stride}"
+
+    def get_int_specialization(self, arg, **kwargs):
+        desc = BaseBackend.get_int_specialization(arg, **kwargs)
+        # The row stride usually reaches the kernel as one of these scalars, and
+        # the alignment analysis can only fold it out of the address arithmetic
+        # when it is a constant. Declaring every scalar keeps the value in the
+        # cache key, which is what makes it safe to fold.
+        stride = arg if arg < _UNKNOWN_COREX_FLAG else _UNKNOWN_COREX_FLAG
+        return f"{desc}S{stride}"
+
+    @staticmethod
+    def cache_key_specialization(specialization):
+        # OPT_SME_CACHE keeps the declared stride on every scalar but takes only
+        # the tensor ones into the cache key, so a kernel is not rebuilt for
+        # every distinct M, N or K. The reused kernel has the first launch's
+        # scalars baked in, and the declared stride is what the SME load walks
+        # with, so this is only safe when the scalars that reach an address are
+        # the same across the launches that share the kernel.
+        if os.environ.get("OPT_SME_CACHE", "0") != "1":
+            return specialization
+        keyed = []
+        for entry in specialization:
+            is_scalar_desc = (isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[0], str)
+                              and not entry[0].startswith("*") and isinstance(entry[1], str))
+            keyed.append((entry[0], entry[1].partition("S")[0]) if is_scalar_desc else entry)
+        return keyed
+
+    def parse_attr(self, desc):
+        ret = BaseBackend.parse_attr(desc)
+        stride = desc.partition("S")[2]
+        if stride:
+            ret += [["tt.corex_stride", int(stride)]]
+        return ret
+
     def _parse_arch(self, arch):
         pattern = r"^sm(\d+)$"
         match = re.fullmatch(pattern, arch)
@@ -212,14 +286,12 @@ class CorexBackend(BaseBackend):
         args.update({k: opts[k] for k in CorexOptions.__dataclass_fields__.keys() if k in opts if opts[k] is not None})
         capability = int(self._parse_arch(args["arch"]))
 
-        if args.get("num_ctas", 1) > 1 and capability < 90:
-            raise ValueError((f"num_ctas > 1 requires NVIDIA SM90+ (Hopper). "
-                              f"Current target is sm_{capability}. This configuration will fail. "
-                              f"Please set num_ctas=1 or target an SM90+ GPU."))
+        if args.get("num_ctas", 1) > 1:
+            raise ValueError(f"Iluvatar backend does not support num_ctas > 1 "
+                             f"(got num_ctas={args.get('num_ctas')}, sm_{capability}).")
 
         if "supported_fp8_dtypes" not in args:
             supported_fp8_dtypes = set(CorexOptions.supported_fp8_dtypes)
-            # ivcore11 (sm71): software FP8; ivcore30 will use native HW when mapped.
             if capability >= 89 or capability == 71:
                 supported_fp8_dtypes.add("fp8e4nv")
             args["supported_fp8_dtypes"] = tuple(sorted(supported_fp8_dtypes))
@@ -239,14 +311,7 @@ class CorexBackend(BaseBackend):
         )
 
     def get_codegen_implementation(self, options):
-        import triton.language.extra.corex as corex
-        capability = int(self._parse_arch(options.arch))
-        codegen_fns = {
-            "convert_custom_types":
-            corex.convert_custom_float8_sm80 if capability >= 80 else corex.convert_custom_float8_sm70, "min_dot_size":
-            min_dot_size(self.target)
-        }
-        return codegen_fns
+        return {"min_dot_size": min_dot_size(self.target)}
 
     def get_module_map(self) -> Dict[str, ModuleType]:
         from triton.language.extra.corex import libdevice
@@ -254,6 +319,11 @@ class CorexBackend(BaseBackend):
 
     def load_dialects(self, ctx):
         iluvatar.load_dialects(ctx)
+        if COMMON_IR_ENABLED:
+            load_tile_dialects = getattr(iluvatar, "load_tile_dialects", None)
+            if load_tile_dialects is None:
+                raise RuntimeError("FLAGTREE_COMMON_IR is enabled but iluvatar.load_tile_dialects is missing")
+            load_tile_dialects(ctx)
         if CorexBackend.instrumentation:
             CorexBackend.instrumentation.load_dialects(ctx)
 
@@ -262,6 +332,11 @@ class CorexBackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         passes.common.add_inliner(pm)
+        if COMMON_IR_ENABLED:
+            add_to_ttgir = getattr(getattr(getattr(iluvatar, "passes", None), "commonir", None), "add_to_ttgir", None)
+            if add_to_ttgir is None:
+                raise RuntimeError("FLAGTREE_COMMON_IR is enabled but iluvatar.passes.commonir.add_to_ttgir is missing")
+            add_to_ttgir(pm, False)
         passes.ttir.add_rewrite_tensor_pointer(pm)
         if capability // 10 < 9:
             passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
@@ -279,7 +354,6 @@ class CorexBackend(BaseBackend):
         # Set maxnreg on all kernels, if it was provided.
         if opt.maxnreg is not None:
             mod.set_attr("ttg.maxnreg", ir.builder(mod.context).get_int32_attr(opt.maxnreg))
-
         pm = ir.pass_manager(mod.context)
         dump_enabled = pm.enable_debug()
         emuTF32 = (capability // 10 >= 8)
@@ -299,6 +373,8 @@ class CorexBackend(BaseBackend):
         if has_tle_pass():
             if has_tle_pass("add_optimize_local_pointer_async_stores"):
                 tle.passes.add_optimize_local_pointer_async_stores(pm, opt.use_sme, opt.num_stages)
+            if has_tle_pass("add_downgrade_invalid_async_copy"):
+                tle.passes.add_downgrade_invalid_async_copy(pm, opt.num_stages)
             if has_tle_pass("add_early_assign_memory_space"):
                 tle.passes.add_early_assign_memory_space(pm)
             if has_tle_pass("add_optimize_exclusive_cumsum_layouts"):
@@ -310,7 +386,7 @@ class CorexBackend(BaseBackend):
             tle.passes.add_optimize_local_pointer_stores(pm)
             if has_tle_pass("add_lower_pipe_to_barriers"):
                 tle.passes.add_lower_pipe_to_barriers(pm)
-        iluvatar.passes.ttgpuir.add_accelerate_matmul(pm, opt.use_sme)
+        iluvatar.passes.ttgpuir.add_accelerate_matmul(pm, capability, opt.use_sme)
         passes.ttgpuir.add_remove_layout_conversions(pm)
         iluvatar.passes.ttgpuir.add_mma_reduce_thread_locality(pm)
         iluvatar.passes.ttgpuir.add_optimize_epilogue(pm)
@@ -323,6 +399,7 @@ class CorexBackend(BaseBackend):
             tle.passes.add_mark_sme_dot_operands(pm, opt.use_sme)
         iluvatar.passes.ttgpuir.add_matmul_smeload(pm, capability)
         passes.ttir.add_loop_aware_cse(pm)
+        iluvatar.passes.ttgpuir.add_hoist_layout_conversions(pm, capability)
         if capability // 10 in [7, 8, 9]:
             passes.ttgpuir.add_fuse_nested_loops(pm)
             passes.common.add_canonicalizer(pm)
@@ -368,7 +445,7 @@ class CorexBackend(BaseBackend):
             # have rewritten encodings and dropped the early useSme. Re-mark
             # so LocalLoadOpConversion still applies the rowxfb8 S2R fix.
             tle.passes.add_mark_sme_dot_operands(pm, opt.use_sme)
-        passes.ttgpuir.add_reorder_instructions(pm)
+        iluvatar.passes.ttgpuir.add_reorder_instructions(pm)
         if capability == 71:
             iluvatar.passes.ttgpuir.add_fa_pipeline(pm, opt.num_stages)
         passes.ttir.add_loop_aware_cse(pm)
@@ -442,7 +519,7 @@ class CorexBackend(BaseBackend):
         if CorexBackend.instrumentation:
             CorexBackend.instrumentation.patch("ttgpuir_to_llvmir", pm, mod.context)
         proc = sm_arch_from_capability(capability)
-        iluvatar.passes.ttgpuir.add_to_llvmir(pm, proc, options.enable_reflect_ftz)
+        iluvatar.passes.ttgpuir.add_to_llvmir(pm, proc, options.enable_reflect_ftz, options.enable_fp_fusion)
         passes.common.add_canonicalizer(pm)
         passes.common.add_cse(pm)
         # [WA] On ivcore11 this relies on a shared-memory software barrier
@@ -482,6 +559,8 @@ class CorexBackend(BaseBackend):
         # LLVM-IR (MLIR) -> LLVM-IR (LLVM)
         llvm.init_targets()
         context = llvm.context()
+        if knobs.compilation.enable_asan:
+            raise RuntimeError("Address Sanitizer Error: Address sanitizer is not supported on the Iluvatar backend")
         llvm_mod = llvm.to_module(mod, context)
         iluvatar.attach_target_triple(llvm_mod)
         target_features = ''
@@ -548,7 +627,13 @@ class CorexBackend(BaseBackend):
             stages["ttgir"] = lambda src, metadata: self.gluon_to_ttgir(src, metadata, options, capability)
         stages["llir"] = lambda src, metadata: self.make_llir(src, metadata, options, capability)
         stages["asm"] = lambda src, metadata: self.make_asm(src, metadata, options, capability)
-        stages["cubin"] = lambda src, metadata: self.make_cubin(src, metadata, options, self.target.arch)
+        # Must be `capability`, not self.target.arch: every stage above lowers
+        # for options.arch (which honours the arch override), so selecting the
+        # cubin's target from the physical device instead would codegen a
+        # different architecture than the IR was built for. When the IR happens
+        # to use only intrinsics common to both, that mismatch produces a
+        # wrong-arch binary with no diagnostic at all.
+        stages["cubin"] = lambda src, metadata: self.make_cubin(src, metadata, options, capability)
         if knobs.runtime.add_stages_inspection_hook is not None:
             knobs.runtime.add_stages_inspection_hook(self, stages, options, language, capability)
 

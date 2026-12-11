@@ -101,10 +101,14 @@ jobs:
           set -x
 
           ## triton unit test
+          _FLAGTREE_TEST_DEVICE_AUTOTUNE=1 pytest -s python/test/unit/test_function_autotune.py
           python3 -m pytest third_party/enflame/python/test/unit \
               --ignore=third_party/enflame/python/test/unit/language/test_core.py
 
           ## tle unit test
+          python3 -m pytest -v \
+              third_party/enflame/python/test/tle/unit/test_tle_copy_other.py::TestCopyOther::test_other_default_zero \
+              third_party/enflame/python/test/tle/unit/test_tle_copy_other.py::TestCopyOther::test_other_inf_tail
           python3 -m pytest python/test/tle \
               --ignore=python/test/tle/unit/test_tle_distributed_d2d.py \
               --ignore=python/test/tle/unit/test_tle_get_local_pe.py \

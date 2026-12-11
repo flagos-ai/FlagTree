@@ -11,6 +11,8 @@ if(FLAGTREE_ILUVATAR_TLE)
 endif()
 add_subdirectory(backend/include)
 add_subdirectory(backend/lib)
+target_link_libraries(TritonAnalysis PUBLIC TritonILUVATARGPUIR TritonILUVATARUtils)
+add_dependencies(TritonAnalysis TritonILUVATARGPUTableGen)
 if(TRITON_BUILD_PYTHON_MODULE)
   find_package(LLD REQUIRED CONFIG PATHS "${LLD_DIR}")
   include_directories(${LLD_INCLUDE_DIRS})
@@ -34,6 +36,28 @@ if(TRITON_BUILD_PYTHON_MODULE)
     LINK_LIBS TritonILUVATARGPUToLLVM ${_ILUVATAR_TLE_PLUGIN_LIBS})
   if(FLAGTREE_ILUVATAR_TLE)
     add_dependencies(TritonILUVATAR ${_ILUVATAR_TLE_PLUGIN_DEPS})
+  endif()
+  if(FLAGTREE_COMMON_IR_ENABLED)
+    if(NOT TARGET CommonIRIR)
+      message(FATAL_ERROR "FLAGTREE_COMMON_IR requires the FLIR CommonIR dialect")
+    endif()
+    if(NOT TARGET TleCommonIRToTTGIR)
+      add_subdirectory(
+        ${PROJECT_SOURCE_DIR}/third_party/tle/include/CommonIRToTTGIR
+        ${PROJECT_BINARY_DIR}/third_party/tle/include/CommonIRToTTGIR)
+      add_subdirectory(
+        ${PROJECT_SOURCE_DIR}/third_party/tle/lib/CommonIRToTTGIR
+        ${PROJECT_BINARY_DIR}/third_party/tle/lib/CommonIRToTTGIR)
+    endif()
+    target_link_libraries(TritonILUVATAR PRIVATE CommonIRIR TleCommonIRToTTGIR)
+    target_include_directories(TritonILUVATAR PRIVATE
+      ${PROJECT_SOURCE_DIR}/third_party
+      ${PROJECT_BINARY_DIR}/third_party)
+    add_dependencies(TritonILUVATAR
+      CommonIRTableGen
+      CommonIRAttrDefsIncGen
+      CommonIRTypesIncGen
+      TleCommonIRToTTGIRPassIncGen)
   endif()
   target_link_libraries(TritonILUVATAR PRIVATE Python3::Module pybind11::headers lldCommon lldELF)
 endif()

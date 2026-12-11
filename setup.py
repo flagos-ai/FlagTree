@@ -506,7 +506,7 @@ class CMakeBuild(build_ext):
         # with an actionable message otherwise. Done here (build_ext) rather than at
         # import so non-build commands don't run the check.
         helper.check_pybind11_abi()
-        if active_backend not in ("xpu", "spacemit"):
+        if active_backend not in ("xpu", "spacemit", "evas"):
             download_and_copy_dependencies()
 
         try:
@@ -997,7 +997,7 @@ setup(
             "lit",
         ],
         "flagtune": [
-            "numpy>=1.26.4,<2.0",
+            "numpy>=1.26.4",
             "PyYAML>=6.0",
             "scikit-learn>=1.4,<2.0",
             "xgboost==3.3.0",

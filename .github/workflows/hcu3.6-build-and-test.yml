@@ -91,18 +91,23 @@ jobs:
           set -x
           source ~/env.sh
           export PYTHONPATH=~/.flagtree/hcu/hcu-llvm22-188a510-glibc2.35-glibcxx3.4.30-ubuntu-x86_64/python_packages/mlir_core/:$PYTHONPATH
+          _FLAGTREE_TEST_DEVICE_AUTOTUNE=1 pytest -s python/test/unit/test_function_autotune.py
           python3 -m pytest -s third_party/hcu/python/test/unit
           python3 -m pytest -s python/test/tle/integration/test_tle_local_store.py
           python3 -m pytest -s python/test/tle/integration/test_tle_gemm.py
           python3 -m pytest -s python/test/tle/integration/test_tle_raw_fragment.py
           python3 -m pytest -s python/test/tle/integration/test_tle_topk_smem_fallback.py
           python3 -m pytest -s python/test/tle/unit/test_tle_gpu_local_ptr.py
+          python3 -m pytest -s python/test/tle/unit/test_tle_masked_copy.py
           python3 -m pytest -s python/test/tle/unit/test_tle_gpu_slot.py
           python3 -m pytest -s python/test/tle/unit/test_tle_cumsum.py
           python3 -m pytest -s python/test/tle/unit/test_extract_tile_dynamic_index.py
           python3 -m pytest -s python/test/tle/unit/test_extract_tile_static_index.py
           python3 -m pytest -s python/test/tle/unit/test_insert_tile_dynamic_index.py
           python3 -m pytest -s python/test/tle/unit/test_insert_tile_static_index.py
+          python3 -m pytest -s python/test/tle/unit/test_custom_types.py
+          python3 python/tutorials/tle/11-struct-types.py
+
           python3 python/tutorials/tle/01-fft.py
           python3 python/tutorials/tle/03-topk.py
           python3 third_party/hcu/python/tutorials/tle/raw/hip/01-vector-add.py
