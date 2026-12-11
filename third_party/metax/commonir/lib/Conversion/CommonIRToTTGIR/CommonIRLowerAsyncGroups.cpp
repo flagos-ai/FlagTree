@@ -6,6 +6,7 @@
 #include "triton/Dialect/TritonGPU/IR/AsyncGroup.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "llvm/ADT/DenseMap.h"
 #include <optional>
 
 namespace mlir::triton::metax {
@@ -36,38 +37,72 @@ unsigned guaranteedRequests(ttg::AsyncCopyGlobalToLocalOp copy,
   return ttg::getTotalElemsPerThread(src) / maxVec;
 }
 
-// Count only the committed suffix. A group can start in the preceding loop
-// iteration. At its header both the initial and backedge counts must be safe.
-unsigned pendingRequests(Operation *before, unsigned groups, unsigned commits,
-                         ModuleAxisInfoAnalysis &axisInfo, bool followLoop) {
-  unsigned requests = 0;
-  for (auto *op = before->getPrevNode(); op; op = op->getPrevNode()) {
+// Take the smallest guaranteed request count over all paths to the wait.
+unsigned pendingRequests(ttg::AsyncWaitOp wait,
+                         ModuleAxisInfoAnalysis &axisInfo) {
+  struct State {
+    Operation *before;
+    unsigned commits;
+    unsigned requests;
+  };
+  SmallVector<State> pending{{wait, 0, 0}};
+  llvm::DenseMap<std::pair<Operation *, unsigned>, unsigned> seen;
+  unsigned minimum = 63; // ARRIVE encodes the GVM count in six bits.
+  while (!pending.empty() && minimum) {
+    auto [before, commits, requests] = pending.pop_back_val();
+    if (requests >= minimum)
+      continue;
+    // Revisiting the same point and group count with more requests cannot
+    // lower the minimum. This also closes loops that do not commit a group.
+    auto [it, inserted] = seen.try_emplace({before, commits}, requests);
+    if (!inserted && it->second <= requests)
+      continue;
+    it->second = requests;
+    auto follow = [&](Operation *point) {
+      pending.push_back({point, commits, requests});
+    };
+    Operation *op = before->getPrevNode();
+    // Both the header and the exit may come from before the loop (first
+    // iteration or zero trips), or from the end of its body.
+    if (auto loop = dyn_cast<scf::ForOp>(op ? op : before->getParentOp())) {
+      follow(loop);
+      follow(loop.getBody()->getTerminator());
+      continue;
+    }
+    if (!op) {
+      Operation *parent = before->getParentOp();
+      if (isa<scf::IfOp>(parent))
+        follow(parent);
+      else
+        minimum = requests;
+      continue;
+    }
+    if (auto branch = dyn_cast<scf::IfOp>(op)) {
+      follow(branch.thenYield());
+      follow(branch.elseBlock() ? branch.elseYield().getOperation() : op);
+      continue;
+    }
     if (isa<ttg::AsyncCommitGroupOp>(op) && op->hasAttr(kExplicitAsyncGroup)) {
-      if (++commits > groups)
-        return requests;
+      if (++commits > wait.getNum()) {
+        minimum = requests;
+        continue;
+      }
     } else if (auto copy = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(op)) {
-      // ARRIVE encodes the GVM request count in its low six bits.
       if (commits)
         requests = std::min(63u, requests + guaranteedRequests(copy, axisInfo));
-    } else if (isa<ttg::AsyncWaitOp>(op) && op->hasAttr(kExplicitAsyncGroup)) {
-      continue;
-    } else if (isa<ttg::IGLPOp, ttg::SchedBoundOp, ttg::LocalLoadOp,
+    } else if ((isa<ttg::AsyncWaitOp>(op) &&
+                op->hasAttr(kExplicitAsyncGroup)) ||
+               isa<ttg::IGLPOp, ttg::SchedBoundOp, ttg::LocalLoadOp,
                    ttg::BarrierOp, ttg::BarrierSharedOp, ttg::GVMArriveOp>(
                    op)) {
       // These operations do not issue copies or change group membership.
-      continue;
     } else if (op->getNumRegions() || !isMemoryEffectFree(op)) {
-      return requests;
+      minimum = requests;
+      continue;
     }
+    follow(op);
   }
-  auto loop = dyn_cast<scf::ForOp>(before->getParentOp());
-  if (!followLoop || !loop)
-    return requests;
-  // Bound the lookback to one iteration. Older history contributes zero.
-  unsigned initial = pendingRequests(loop, groups, commits, axisInfo, false);
-  unsigned backedge = pendingRequests(loop.getBody()->getTerminator(), groups,
-                                      commits, axisInfo, false);
-  return std::min(63u, requests + std::min(initial, backedge));
+  return minimum;
 }
 
 struct CommonIRLowerAsyncGroups
@@ -87,10 +122,10 @@ struct CommonIRLowerAsyncGroups
       if (auto wait = dyn_cast<ttg::AsyncWaitOp>(op)) {
         OpBuilder builder(wait);
         unsigned requests = 0;
-        if (unsigned groups = wait.getNum()) {
+        if (wait.getNum()) {
           if (!axisInfo)
             axisInfo.emplace(getOperation());
-          requests = pendingRequests(wait, groups, 0, *axisInfo, true);
+          requests = pendingRequests(wait, *axisInfo);
         }
         builder.create<ttg::GVMArriveOp>(wait.getLoc(), requests);
         wait.erase();

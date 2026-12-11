@@ -73,7 +73,7 @@ def test_async_groups(block, warps, masked, empty, pending):
 
 
 @triton.jit
-def _loop_groups(src, out, n, EXTRA_AT_ENTRY: tl.constexpr, BLOCK: tl.constexpr):
+def _loop_groups(src, out, n, EXTRA_AT_ENTRY: tl.constexpr, NESTED: tl.constexpr, BLOCK: tl.constexpr):
     idx = tl.arange(0, BLOCK)
     a = tle.gpu.alloc((BLOCK, ), tl.float32)
     b = tle.gpu.alloc((BLOCK, ), tl.float32)
@@ -82,7 +82,12 @@ def _loop_groups(src, out, n, EXTRA_AT_ENTRY: tl.constexpr, BLOCK: tl.constexpr)
         tle.gpu.copy(src + BLOCK + idx, b, (BLOCK, ), is_async=True)
     tle.gpu.async_commit_group()
     for _ in range(n):
-        tle.gpu.async_wait_group(1)
+        if NESTED:
+            for j in range(n):
+                if j % 2 == 0:
+                    tle.gpu.async_wait_group(1)
+        else:
+            tle.gpu.async_wait_group(1)
         tle.gpu.async_wait_group(0)
         tle.gpu.metax.barrier_shared()
         tle.gpu.copy(src + idx, a, (BLOCK, ), is_async=True)
@@ -97,11 +102,12 @@ def _loop_groups(src, out, n, EXTRA_AT_ENTRY: tl.constexpr, BLOCK: tl.constexpr)
 
 @pytest.mark.skipif(not ENABLED, reason="requires CommonIR")
 @pytest.mark.parametrize("extra_at_entry", [True, False])
-def test_wait_at_loop_header(extra_at_entry):
+@pytest.mark.parametrize("nested", [False, True])
+def test_wait_at_loop_header(extra_at_entry, nested):
     block = 1024
     src = torch.arange(2 * block, device="cuda", dtype=torch.float32)
     out = torch.empty_like(src)
-    kernel = _loop_groups[(1, )](src, out, 3, extra_at_entry, block, num_warps=4)
+    kernel = _loop_groups[(1, )](src, out, 3, extra_at_entry, nested, block, num_warps=4)
     torch.testing.assert_close(out, src)
     # The entry and backedge groups contain one and two copies in either order.
     ldg = _count_async_copy_requests(kernel)
