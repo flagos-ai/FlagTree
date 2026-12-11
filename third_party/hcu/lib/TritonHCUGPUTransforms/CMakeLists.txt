@@ -32,6 +32,9 @@ add_triton_library(TritonHCUGPUTransforms
   TritonHCUUtils
   TritonHCUAnalysis
   DistributedIR
+
+  LINK_LIBS PUBLIC
+  DistributedIR
 )
 
 target_include_directories(TritonHCUGPUTransforms PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
