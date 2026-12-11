@@ -11,6 +11,7 @@
 #include "mlir/Pass/Pass.h"
 #include "tle/dialect/include/IR/ExactSMEM.h"
 #include "tle/dialect/include/Transforms/Passes.h"
+#include "triton/Dialect/TritonGPU/IR/SharedMemoryAlignment.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/TypeSwitch.h"

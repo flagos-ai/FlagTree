@@ -75,8 +75,6 @@ constexpr static char kPartitionAttrName[] = "ttg.partition";
 constexpr static char kPartitionOutputsAttrName[] = "ttg.partition.outputs";
 constexpr static char kPartitionStagesAttrName[] = "ttg.partition.stages";
 constexpr static char kWarpSpecializeTagAttrName[] = "ttg.warp_specialize.tag";
-constexpr static char kExplicitSharedAlignmentAttr[] = "tle.gpu_alignment_bytes";
-constexpr static char kSharedMemoryAlignmentAttr[] = "ttg.shared_memory_alignment";
 
 // Find the contextual number of warps on which this operation is executed.
 int lookupNumWarps(Operation *op);

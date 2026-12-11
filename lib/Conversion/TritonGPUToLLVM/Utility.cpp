@@ -32,6 +32,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "triton/Dialect/TritonGPU/IR/SharedMemoryAlignment.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/GenericSwizzling.h"
 #include "triton/Tools/LayoutUtils.h"
@@ -1153,8 +1154,8 @@ Value getStackPointer(RewriterBase &rewriter, FunctionOpInterface funcOp) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   Value address = b.ptrtoint(rewriter.getI32Type(), base);
   int32_t align = alignment.getInt();
-  Value aligned = b.and_(b.add(address, b.i32_val(align - 1)),
-                         b.i32_val(-align));
+  Value aligned =
+      b.and_(b.add(address, b.i32_val(align - 1)), b.i32_val(-align));
   return b.inttoptr(base.getType(), aligned);
 }
 

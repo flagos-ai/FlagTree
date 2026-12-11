@@ -161,7 +161,8 @@ public:
   /// Returns the size of total shared memory allocated
   size_t getSharedMemorySize() const { return sharedMemorySize; }
 
-  /// Returns the explicit base alignment required by this frame and its callees.
+  /// Returns the explicit base alignment required by this frame and its
+  /// callees.
   size_t getExplicitSharedAlignment() const { return explicitSharedAlignment; }
 
   /// Returns mapping from operation to list of live LDS buffers
@@ -275,14 +276,6 @@ public:
 
   size_t getSharedMemorySize(FunctionOpInterface funcOp) {
     return getFuncData(funcOp)->getSharedMemorySize();
-  }
-
-  size_t getExplicitSharedAlignment() {
-    size_t alignment = 1;
-    for (auto funcOp : getRoots())
-      alignment =
-          std::max(alignment, getFuncData(funcOp)->getExplicitSharedAlignment());
-    return alignment;
   }
 
   void setFunctionSharedMemoryValue(FunctionOpInterface funcOp, Value value) {

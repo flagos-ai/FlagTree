@@ -12,6 +12,7 @@
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/SharedMemoryAlignment.h"
 #include "triton/Tools/GenericSwizzling.h"
 #include "triton/Tools/LayoutUtils.h"
 #ifdef __TLE__
@@ -47,7 +48,11 @@ struct AllocateSharedMemoryNv
 
     // The CUDA dynamic shared-memory symbol can begin after reserved storage.
     // Leave room to align its address before applying the allocator's offsets.
-    size_t alignment = allocation.getExplicitSharedAlignment();
+    size_t alignment = 1;
+    mod.walk([&](mlir::triton::gpu::LocalAllocOp alloc) {
+      if (alloc->hasAttr(mlir::triton::gpu::kExplicitSharedAlignmentAttr))
+        alignment = std::max(alignment, size_t(alloc.getAlignmentOrDefault()));
+    });
     constexpr size_t symbolAlignment = 16;
     if (alignment <= symbolAlignment)
       return;
