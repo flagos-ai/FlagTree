@@ -1143,7 +1143,8 @@ void init_triton_tle_ir(py::module &&m) {
           py::arg("resultTy"), py::arg("src") = py::none(), py::arg("shardId"),
           py::arg("space"), py::arg("offset") = py::none(),
           py::arg("comm") = py::none(), py::arg("context_id") = py::none(),
-          py::arg("coop_kind") = py::none(), py::arg("signal_slot") = py::none(),
+          py::arg("coop_kind") = py::none(),
+          py::arg("signal_slot") = py::none(),
           py::arg("local_mem") = py::none())
       .def("get_device_id",
            [](TritonOpBuilder &self, Type resultTy,

@@ -1681,8 +1681,8 @@ def _parse_node_context(builder, value, index: int):
     return _parse_src_arg(builder, value, index)
 
 
-def _create_node_remote_pointer(ctx, shard_id, scope, dtype, coopkind, context_id, signal_slot,
-                                local_mem, _semantic) -> tl.tensor:
+def _create_node_remote_pointer(ctx, shard_id, scope, dtype, coopkind, context_id, signal_slot, local_mem,
+                                _semantic) -> tl.tensor:
     if dtype is None:
         raise TypeError('tle.remote(..., space="node") requires dtype')
 
@@ -1808,8 +1808,8 @@ def remote(
             coopkind = GroupKind.BLOCK
         if signal_slot is not None:
             signal_slot = _normalize_signal_scalar(signal_slot, "signal_slot", tl.int32, _semantic)
-        return _create_node_remote_pointer(tensor, shard_id, scope, dtype, coopkind, context_id, signal_slot,
-                                           local_mem, _semantic)
+        return _create_node_remote_pointer(tensor, shard_id, scope, dtype, coopkind, context_id, signal_slot, local_mem,
+                                           _semantic)
     node_only_args = ["coopkind"] if coopkind is not None else []
     if signal_slot is not None:
         node_only_args.append("signal_slot")

@@ -1292,7 +1292,8 @@ LogicalResult NodeGetOp::verify() {
 LogicalResult RemotePointersOp::verify() {
   StringRef spaceAttr = getSpace();
   if (spaceAttr != "node" && (getSignalSlot() || getLocalMem()))
-    return emitOpError("signal_slot and local_mem are only supported in node space");
+    return emitOpError(
+        "signal_slot and local_mem are only supported in node space");
 
   if (spaceAttr == "chiplet") {
     if (!getShardId().getType().isInteger(32))

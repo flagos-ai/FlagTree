@@ -57,7 +57,7 @@ static LLVM::LLVMFuncOp getOrInsertNetFromComm(ModuleOp module,
 }
 
 static LLVM::LLVMFuncOp getOrInsertNetPut(ModuleOp module, MLIRContext *ctx,
-                                         bool withSignal) {
+                                          bool withSignal) {
   const char *funcName =
       withSignal ? "flagcxDevNetPutS_RSigInc" : "flagcxDevNetPutS";
   if (auto func = module.lookupSymbol<LLVM::LLVMFuncOp>(funcName))
@@ -108,14 +108,15 @@ static std::optional<int64_t> getConstantInt(Value value) {
   return integer.getInt();
 }
 
-static LogicalResult
-lowerNodeTransfer(Location loc, Operation *op, Value srcHandle, Value dstHandle,
-                  Value commHandle, Value peer, Value srcOffset,
-                  Value dstOffset, Value nelems, int32_t contextId,
-                  int64_t elemBytes, int64_t coopKindValue,
-                  NodeTransferKind kind, Value signalSlot,
-                  std::optional<int64_t> constantNelems,
-                  ConversionPatternRewriter &rewriter) {
+static LogicalResult lowerNodeTransfer(Location loc, Operation *op,
+                                       Value srcHandle, Value dstHandle,
+                                       Value commHandle, Value peer,
+                                       Value srcOffset, Value dstOffset,
+                                       Value nelems, int32_t contextId,
+                                       int64_t elemBytes, int64_t coopKindValue,
+                                       NodeTransferKind kind, Value signalSlot,
+                                       std::optional<int64_t> constantNelems,
+                                       ConversionPatternRewriter &rewriter) {
   ModuleOp module = op->getParentOfType<ModuleOp>();
   if (!module)
     return rewriter.notifyMatchFailure(op, "expected a parent module");
@@ -154,13 +155,13 @@ lowerNodeTransfer(Location loc, Operation *op, Value srcHandle, Value dstHandle,
 
     if (kind == NodeTransferKind::Put) {
       LLVM::LLVMFuncOp put = getOrInsertNetPut(module, ctx, bool(signalSlot));
-      SmallVector<Value> args{getNetCall.getResult(), comm, teamKind, peer,
-                              dstMem, dstByteOffset, srcMem, srcByteOffset,
-                              byteCount, coopKind};
+      SmallVector<Value> args{
+          getNetCall.getResult(), comm,   teamKind,      peer,      dstMem,
+          dstByteOffset,          srcMem, srcByteOffset, byteCount, coopKind};
       if (signalSlot)
         args.push_back(signalSlot);
-      rewriter.create<LLVM::CallOp>(loc, TypeRange{}, FlatSymbolRefAttr::get(put),
-                                    args);
+      rewriter.create<LLVM::CallOp>(loc, TypeRange{},
+                                    FlatSymbolRefAttr::get(put), args);
       return;
     }
 

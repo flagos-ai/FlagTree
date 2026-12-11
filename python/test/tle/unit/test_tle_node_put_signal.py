@@ -24,7 +24,8 @@ def _fuse(tmp_path, src):
 
 
 def test_put_signal_separate_windows(tmp_path):
-    module = _fuse(tmp_path, """
+    module = _fuse(
+        tmp_path, """
 tt.func @put_signal(%buf: !tt.ptr<i64>, %local: i64, %remote: i64, %comm: i64, %peer: i32, %slot: i32) {
   %dst = "tle.remote_pointers"(%remote, %comm, %peer, %slot, %local)
     <{operandSegmentSizes = array<i32: 1, 1, 1, 0, 1, 1>, space = "node", context_id = 0 : i32, coop_kind = 0 : i32}>
@@ -42,7 +43,8 @@ tt.func @put_signal(%buf: !tt.ptr<i64>, %local: i64, %remote: i64, %comm: i64, %
 
 
 def test_put_without_signal(tmp_path):
-    module = _fuse(tmp_path, """
+    module = _fuse(
+        tmp_path, """
 tt.func @put_plain(%buf: !tt.ptr<i64>, %mem: i64, %comm: i64, %peer: i32) {
   %dst = "tle.remote_pointers"(%mem, %comm, %peer)
     <{operandSegmentSizes = array<i32: 1, 1, 1, 0, 0, 0>, space = "node", context_id = 0 : i32, coop_kind = 0 : i32}>
@@ -61,7 +63,8 @@ tt.func @put_plain(%buf: !tt.ptr<i64>, %mem: i64, %comm: i64, %peer: i32) {
 
 def test_get_with_signal_is_rejected(tmp_path, capfd):
     with pytest.raises(RuntimeError, match="PassManager::run failed"):
-        _fuse(tmp_path, """
+        _fuse(
+            tmp_path, """
 tt.func @invalid_get(%buf: !tt.ptr<i64>, %mem: i64, %comm: i64, %peer: i32, %slot: i32) {
   %src = "tle.remote_pointers"(%mem, %comm, %peer, %slot)
     <{operandSegmentSizes = array<i32: 1, 1, 1, 0, 1, 0>, space = "node", context_id = 0 : i32, coop_kind = 0 : i32}>

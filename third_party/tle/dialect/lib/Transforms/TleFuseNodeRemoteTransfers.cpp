@@ -755,7 +755,8 @@ struct TritonTleFuseNodeRemoteTransfers
                       "valid_n on tl.load and tl.store");
         continue;
       }
-      Value localMem = marker.getLocalMem() ? marker.getLocalMem() : marker.getSrc();
+      Value localMem =
+          marker.getLocalMem() ? marker.getLocalMem() : marker.getSrc();
       if (isPut) {
         builder.create<tle::NodePutOp>(
             loc, localMem, marker.getSrc(), marker.getComm(),
