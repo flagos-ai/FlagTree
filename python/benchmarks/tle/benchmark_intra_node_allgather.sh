@@ -14,8 +14,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export FLAGCX_MEM_ENABLE="${FLAGCX_MEM_ENABLE:-1}"
 export FLAGCX_USE_HETERO_COMM="${FLAGCX_USE_HETERO_COMM:-1}"
 export FLAGCX_VMM_ENABLE="${FLAGCX_VMM_ENABLE:-0}"
-export FLAGCX_P2P_DISABLE="${FLAGCX_P2P_DISABLE:-1}"
-
+export FLAGCX_P2P_DISABLE="${FLAGCX_P2P_DISABLE:-0}"
+export FLAGCX_IB_DISABLE=1 
 exec torchrun \
     --nproc_per_node="${NPROC_PER_NODE:-gpu}" \
     --nnodes=1 \
