@@ -133,6 +133,11 @@ TLE_PRIMITIVES = frozenset({
     "make_tensor_view",
     "make_partition_view",
     "make_view",
+    
+    # TLE-Lite (tileir): simd
+    "vload",
+    "vstore",
+    "vcvt",
 })
 
 if _EXPORT_BUFFER_ACCESS_ALIASES:
