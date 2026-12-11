@@ -56,8 +56,10 @@ static LLVM::LLVMFuncOp getOrInsertNetFromComm(ModuleOp module,
   return func;
 }
 
-static LLVM::LLVMFuncOp getOrInsertNetPut(ModuleOp module, MLIRContext *ctx) {
-  const char *funcName = "flagcxDevNetPutS";
+static LLVM::LLVMFuncOp getOrInsertNetPut(ModuleOp module, MLIRContext *ctx,
+                                          bool withSignal) {
+  const char *funcName =
+      withSignal ? "flagcxDevNetPutS_RSigInc" : "flagcxDevNetPutS";
   if (auto func = module.lookupSymbol<LLVM::LLVMFuncOp>(funcName))
     return func;
 
@@ -67,6 +69,8 @@ static LLVM::LLVMFuncOp getOrInsertNetPut(ModuleOp module, MLIRContext *ctx) {
   auto i64Ty = IntegerType::get(ctx, 64);
   SmallVector<Type> argTypes{ptrTy, ptrTy, i32Ty, i32Ty, ptrTy,
                              i64Ty, ptrTy, i64Ty, i64Ty, i32Ty};
+  if (withSignal)
+    argTypes.push_back(i32Ty);
   auto funcTy = LLVM::LLVMFunctionType::get(voidTy, argTypes, false);
   OpBuilder builder(module.getBodyRegion());
   auto func =
@@ -104,13 +108,15 @@ static std::optional<int64_t> getConstantInt(Value value) {
   return integer.getInt();
 }
 
-static LogicalResult
-lowerNodeTransfer(Location loc, Operation *op, Value srcHandle, Value dstHandle,
-                  Value commHandle, Value peer, Value srcOffset,
-                  Value dstOffset, Value nelems, int32_t contextId,
-                  int64_t elemBytes, int64_t coopKindValue,
-                  NodeTransferKind kind, std::optional<int64_t> constantNelems,
-                  ConversionPatternRewriter &rewriter) {
+static LogicalResult lowerNodeTransfer(Location loc, Operation *op,
+                                       Value srcHandle, Value dstHandle,
+                                       Value commHandle, Value peer,
+                                       Value srcOffset, Value dstOffset,
+                                       Value nelems, int32_t contextId,
+                                       int64_t elemBytes, int64_t coopKindValue,
+                                       NodeTransferKind kind, Value signalSlot,
+                                       std::optional<int64_t> constantNelems,
+                                       ConversionPatternRewriter &rewriter) {
   ModuleOp module = op->getParentOfType<ModuleOp>();
   if (!module)
     return rewriter.notifyMatchFailure(op, "expected a parent module");
@@ -148,12 +154,14 @@ lowerNodeTransfer(Location loc, Operation *op, Value srcHandle, Value dstHandle,
         loc, i32Ty, rewriter.getI32IntegerAttr(coopKindValue));
 
     if (kind == NodeTransferKind::Put) {
-      LLVM::LLVMFuncOp put = getOrInsertNetPut(module, ctx);
-      rewriter.create<LLVM::CallOp>(
-          loc, TypeRange{}, FlatSymbolRefAttr::get(put),
-          ValueRange{getNetCall.getResult(), comm, teamKind, peer, dstMem,
-                     dstByteOffset, srcMem, srcByteOffset, byteCount,
-                     coopKind});
+      LLVM::LLVMFuncOp put = getOrInsertNetPut(module, ctx, bool(signalSlot));
+      SmallVector<Value> args{
+          getNetCall.getResult(), comm,   teamKind,      peer,      dstMem,
+          dstByteOffset,          srcMem, srcByteOffset, byteCount, coopKind};
+      if (signalSlot)
+        args.push_back(signalSlot);
+      rewriter.create<LLVM::CallOp>(loc, TypeRange{},
+                                    FlatSymbolRefAttr::get(put), args);
       return;
     }
 
@@ -195,7 +203,7 @@ struct NodePutOpConversion : public ConvertOpToLLVMPattern<tle::NodePutOp> {
             static_cast<int32_t>(op.getContextIdAttr().getInt()),
             op.getElemBytesAttr().getInt(),
             static_cast<int32_t>(op.getCoopKind()), NodeTransferKind::Put,
-            getConstantInt(op.getNelems()), rewriter)))
+            adaptor.getSignalSlot(), getConstantInt(op.getNelems()), rewriter)))
       return failure();
     rewriter.eraseOp(op);
     return success();
@@ -216,7 +224,7 @@ struct NodeGetOpConversion : public ConvertOpToLLVMPattern<tle::NodeGetOp> {
             static_cast<int32_t>(op.getContextIdAttr().getInt()),
             op.getElemBytesAttr().getInt(),
             static_cast<int32_t>(op.getCoopKind()), NodeTransferKind::Get,
-            getConstantInt(op.getNelems()), rewriter)))
+            Value(), getConstantInt(op.getNelems()), rewriter)))
       return failure();
     rewriter.eraseOp(op);
     return success();
