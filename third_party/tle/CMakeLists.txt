@@ -26,6 +26,26 @@ if((("$ENV{FLAGTREE_BACKEND}" STREQUAL "metax") OR ("$ENV{FLAGTREE_BACKEND}" STR
     ${CMAKE_CURRENT_SOURCE_DIR}/triton_tle_commonir.cc
     LINK_LIBS TritonIR ${_slim_common_ir_libs})
   target_link_libraries(TritonTLE PRIVATE Python3::Module pybind11::headers)
+  # A slim backend that provides the shared TLE IR also gets the distributed
+  # FlagCX bindings in this same tle module, instead of registering a second
+  # submodule (the name would have to be in TRITON_BACKENDS_TUPLE, which is
+  # expanded before this file is configured). Keyed on the targets that only
+  # such a backend creates, so the check stays backend-agnostic and every other
+  # slim build compiles exactly as before.
+  if(FLAGCX_ENABLED AND TARGET TleIR AND TARGET TleTools AND TLE_SLIM_FLAGCX_SOURCES)
+    # The backend supplies its own bindings translation unit through
+    # TLE_SLIM_FLAGCX_SOURCES, so no backend name or header path lives here. It
+    # resolves "tle/dialect/include/IR/..." and needs python/src for ir.h
+    # (TritonOpBuilder).
+    target_sources(TritonTLE PRIVATE ${TLE_SLIM_FLAGCX_SOURCES})
+    target_compile_definitions(TritonTLE PRIVATE TLE_SLIM_FLAGCX_BINDINGS=1)
+    target_include_directories(TritonTLE PRIVATE
+      ${CMAKE_SOURCE_DIR}/third_party/tle/dialect/include
+      ${CMAKE_BINARY_DIR}/third_party/tle/dialect/include
+      ${PROJECT_SOURCE_DIR}/python/src
+    )
+    target_link_libraries(TritonTLE PRIVATE TleIR TleTools)
+  endif()
   if(TARGET CommonIRTableGen)
     add_dependencies(TritonTLE CommonIRTableGen CommonIRAttrDefsIncGen CommonIRTypesIncGen)
   endif()

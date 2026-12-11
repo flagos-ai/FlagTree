@@ -3,6 +3,15 @@ TLE_SUPPORTED_PRIMITIVES = [
     "extract_tile",
     "insert_tile",
 
+    ## TLE distributed
+    "device_mesh",
+    "distributed_barrier",
+    "sharding",
+    "shard_id",
+    "remote",
+    "signal",
+    "signal_wait",
+
     ## TLE-Struct GPU
     "gpu.alloc",
     "gpu.copy",

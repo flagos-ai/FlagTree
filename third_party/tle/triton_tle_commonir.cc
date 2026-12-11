@@ -18,6 +18,19 @@
 #include "pybind11/pybind11.h"
 #include "pybind11/stl.h"
 #include "llvm/ADT/SmallVector.h"
+
+#ifdef TLE_SLIM_FLAGCX_BINDINGS
+// The FlagCx frontend bindings come from a backend-local translation unit that
+// this target also compiles, the way the MThreads backend ships its own copy.
+// Declared here so the shared sources do not include a backend header.
+#include "tle/dialect/include/IR/Dialect.h"
+
+namespace tle_flagcx_bindings {
+// Fully qualified: this block sits above the `py` alias in this file.
+void initBindings(pybind11::module &m,
+                  pybind11::class_<TritonOpBuilder> &builderClass);
+} // namespace tle_flagcx_bindings
+#endif
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -62,8 +75,16 @@ void init_triton_tle_passes_commonir(py::module &&m) {
 
 void init_triton_tle(py::module &&m) {
   m.def("is_common_ir_enabled", []() { return true; });
-  m.def("load_dialects",
-        [](mlir::MLIRContext &context) { context.loadAllAvailableDialects(); });
+  m.def("load_dialects", [](mlir::MLIRContext &context) {
+#ifdef TLE_SLIM_FLAGCX_BINDINGS
+    // The distributed builders create tle.* ops, and loadAllAvailableDialects()
+    // cannot discover a dialect that was never inserted into the registry.
+    mlir::DialectRegistry registry;
+    registry.insert<mlir::triton::tle::TleDialect>();
+    context.appendDialectRegistry(registry);
+#endif
+    context.loadAllAvailableDialects();
+  });
   m.def("load_tile_dialects", [](mlir::MLIRContext &context) {
     mlir::DialectRegistry registry;
     registry.insert<mlir::triton::tile::CommonIRDialect>();
@@ -197,4 +218,8 @@ void init_triton_tle(py::module &&m) {
                                            strideValues)
                  .getResult();
            });
+#ifdef TLE_SLIM_FLAGCX_BINDINGS
+  // Defined by the backend-local translation unit added to this target.
+  tle_flagcx_bindings::initBindings(m, builder_cls);
+#endif
 }
