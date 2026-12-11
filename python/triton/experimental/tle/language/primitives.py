@@ -73,6 +73,12 @@ TLE_PRIMITIVES = frozenset({
     "gpu.wgmma",
     "gpu.wgmma_wait",
 
+    ## TLE-Struct GPU (metax)
+    "gpu.metax.barrier",
+    "gpu.metax.barrier_shared",
+    "gpu.metax.sched_bound",
+    "gpu.metax.iglp",
+
     ## TLE-Struct DSA
     "dsa.alloc",
     "dsa.copy",
@@ -137,5 +143,8 @@ TLE_PRIMITIVES = frozenset({
 
 if _EXPORT_BUFFER_ACCESS_ALIASES:
     TLE_PRIMITIVES |= {"gpu.to_tensor", "gpu.store_tensor"}
+
+if FLAGTREE_BACKEND == "metax":
+    TLE_PRIMITIVES |= {"gpu.async_commit_group", "gpu.async_wait_group"}
 
 __all__ = ["TLE_PRIMITIVES"]
