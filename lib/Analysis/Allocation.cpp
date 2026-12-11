@@ -182,9 +182,6 @@ private:
         numElems * getIntOrFloatOrPtrBitWidth(allocType.getElementType()) / 8;
 
     auto alignment = alloc.getAlignmentOrDefault();
-    if (alloc->hasAttr(gpu::kExplicitSharedAlignmentAttr))
-      allocation->explicitSharedAlignment =
-          std::max(allocation->explicitSharedAlignment, size_t(alignment));
     allocation->addBuffer<BufferT::BufferKind::Explicit>(alloc, bytes,
                                                          alignment);
   }
@@ -210,11 +207,17 @@ private:
       auto funcOp = dyn_cast<FunctionOpInterface>(callable);
       auto *funcAlloc = &(*funcAllocMap)[funcOp];
       auto bytes = funcAlloc->getSharedMemorySize();
-      size_t alignment = funcAlloc->getExplicitSharedAlignment();
-      allocation->explicitSharedAlignment =
-          std::max(allocation->explicitSharedAlignment, alignment);
-      maybeAddScratchBuffer<BufferT::BufferKind::Virtual>(
-          op, bytes, std::max(scratchAlignment, alignment));
+      // The callee has already been analyzed in call-graph postorder. Its
+      // virtual buffers carry the alignment of any nested calls.
+      size_t alignment = scratchAlignment;
+      for (const auto &entry : funcAlloc->bufferSet) {
+        const auto &buffer = entry.second;
+        if (buffer.kind == BufferT::BufferKind::Virtual ||
+            (buffer.kind == BufferT::BufferKind::Explicit &&
+             buffer.owner->hasAttr(gpu::kExplicitSharedAlignmentAttr)))
+          alignment = std::max(alignment, buffer.alignment);
+      }
+      maybeAddScratchBuffer<BufferT::BufferKind::Virtual>(op, bytes, alignment);
       return;
     }
     if (auto ws = dyn_cast<gpu::WarpSpecializeOp>(op)) {
