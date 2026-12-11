@@ -213,7 +213,6 @@ def make_launcher(constants, signature, tensordesc_meta):
     signature = {i: s for i, s in enumerate(expand_signature)}
 
     args_format = ''.join([format_of(ty) for ty in signature.values()])
-    format = _BASE_ARGS_FORMAT + args_format
 
     flat_signature = []
     for sig in signature.values():
@@ -221,7 +220,12 @@ def make_launcher(constants, signature, tensordesc_meta):
     # flagtree tle distributed
     if DistributedRtContext().is_lite_mode:
         flat_signature.insert(0, "*i64")  # flagcx_dev_comm_ptr
-        flat_signature.insert(1, "*i64")  # flagcx_dev_comm_ptr
+        flat_signature.insert(1, "*i64")  # flagcx_dev_mem_ptr
+        # jit.run passes the two pointers ahead of the user args, so the parse
+        # format must grow the matching leading slots. Keep args_format built
+        # from the unflattened signature: tuples need their "(...)" grouping.
+        args_format = "OO" + args_format
+    format = _BASE_ARGS_FORMAT + args_format
     signature = {i: s for i, s in enumerate(flat_signature)}
     args_list = ', ' + ', '.join(f"&_arg{i}" for i, ty in signature.items()) if len(signature) > 0 else ''
     # Record the end of regular arguments;
