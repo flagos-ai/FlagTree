@@ -295,6 +295,18 @@ void init_triton_iluvatar_tle_ir(py::module m) {
              if (isAsync)
                op->setAttr("tle.async", self.getBuilder().getUnitAttr());
            })
+      .def("create_masked_tile_copy",
+           [](TritonOpBuilder &self, mlir::Value src, mlir::Value dst,
+              mlir::Value mask, mlir::Value other) {
+             llvm::SmallVector<mlir::Value, 2> predication{mask};
+             if (other)
+               predication.push_back(other);
+             self.create<tile::CopyOp>(
+                 src, dst, predication, tile::EngineAttr(),
+                 tile::LayoutAttr::get(self.getBuilder().getContext(),
+                                       tile::Layout::ND),
+                 tile::NZLayoutAttr(), mlir::UnitAttr(), mlir::StringAttr());
+           })
       .def("create_tile_get_memdesc",
            [](TritonOpBuilder &self, mlir::Type resultTy,
               mlir::Value source) -> mlir::Value {

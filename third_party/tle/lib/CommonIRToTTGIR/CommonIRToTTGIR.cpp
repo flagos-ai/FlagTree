@@ -7,6 +7,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/InliningUtils.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -614,13 +615,17 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
     }
 
     if (auto op = dyn_cast<tile::CopyOp>(operation)) {
+#ifndef FLAGTREE_COMMON_IR_MASKED_COPY
       if (op->getNumOperands() != 2) {
         op.emitError("masked tile.copy is not supported by this lowering");
         failedConversion = true;
         return;
       }
+#endif
       Value src = op.getSrc();
       Value dst = op.getDst();
+      Value mask = op.getMask();
+      Value other = op.getOther();
       if (isa<tile::BufType>(src.getType())) {
         auto converted = lookupBuffer(op, src, mapped);
         if (failed(converted)) {
@@ -644,7 +649,8 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
           failedConversion = true;
           return;
         }
-        bool useAsyncCopy = enableAsyncCopy || op->hasAttr("tle.async");
+        bool useAsyncCopy =
+            !mask && (enableAsyncCopy || op->hasAttr("tle.async"));
 #ifdef __PPU__
         const bool explicitAsync = op->hasAttr("tle.async");
         if (explicitAsync && !enableAsyncCopy) {
@@ -680,13 +686,22 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
           // explicit so later GPU passes can reason about shared-memory reads.
           builder.create<ttg::AsyncWaitOp>(op.getLoc(), commit.getResult(), 0);
         } else {
+          if (mask && !other) {
+            Type valueType = getPointeeValueType(src.getType());
+            other = builder.create<arith::ConstantOp>(
+                op.getLoc(), valueType,
+                cast<TypedAttr>(builder.getZeroAttr(valueType)));
+          }
           Value value = builder.create<triton::LoadOp>(
-              op.getLoc(), src, triton::CacheModifier::NONE,
+              op.getLoc(), src, mask, other, triton::CacheModifier::NONE,
               triton::EvictionPolicy::NORMAL, false);
           [[maybe_unused]] auto store =
               builder.create<ttg::LocalStoreOp>(op.getLoc(), value, dst);
 #ifdef FLAGTREE_COMMON_IR_MTHREADS
-          store->setAttr("musa_tle.commonir_copy", builder.getUnitAttr());
+          // MUSA async copies fill masked lanes with zero bits.
+          if (!op.getOther() || matchPattern(other, m_Zero()) ||
+              matchPattern(other, m_PosZeroFloat()))
+            store->setAttr("musa_tle.commonir_copy", builder.getUnitAttr());
 #endif
         }
       } else if (isa<ttg::MemDescType>(src.getType()) &&
@@ -703,7 +718,7 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
         }
         Value value =
             builder.create<ttg::LocalLoadOp>(op.getLoc(), valueType, src);
-        builder.create<triton::StoreOp>(op.getLoc(), dst, value,
+        builder.create<triton::StoreOp>(op.getLoc(), dst, value, mask,
                                         triton::CacheModifier::NONE,
                                         triton::EvictionPolicy::NORMAL);
       } else {

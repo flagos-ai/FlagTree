@@ -232,15 +232,42 @@ def _unwrap_warp_specialize_values(value):
 def _as_call_args(args):
     args = _unwrap_warp_specialize_values(args)
     if isinstance(args, tl.tuple):
-        args = tuple(args.values)
-    elif isinstance(args, tuple):
-        args = args
-    else:
+        args = builtins.tuple(args.values)
+    elif not isinstance(args, builtins.tuple):
         raise ValueError(f"warp_specialize function arguments must be a tuple, got {type(args).__name__}")
 
     def normalize(arg):
-        if isinstance(arg, (tl.dtype, float, int, bool, str, tuple)) or isinstance(getattr(arg, "type", None),
-                                                                                   tl.constexpr_type):
+        # A tl.tuple is an IR container, not a static value: recurse so compile-
+        # time leaves that _unwrap_warp_specialize_values stripped (e.g. a
+        # ``constexpr(mesh)`` nested in the argument tuple) are re-wrapped as
+        # constexpr, while tensor leaves stay IR values that get captured.  Reuse
+        # the original tuple type; it already marks each compile-time slot as
+        # constexpr_type, so rebuilding does not need to re-derive it (which
+        # would ask a bare device_mesh for ``.type``).
+        if isinstance(arg, tl.tuple):
+            values = [normalize(item) for item in arg.values]
+            rebuilt = tl.tuple(values, arg.type)
+            # A tuple of compile-time leaves that includes a host-only object
+            # (e.g. ``tle.device_mesh``) cannot cross the call boundary as an
+            # IR ``tl.tuple``: when the callee unpacks it, the generic
+            # assignment sanitizer unwraps each constexpr leaf and feeds it to
+            # ``to_tensor``, which rejects objects with no tensor form.  Carry
+            # the whole tuple as one constexpr instead; that routes it through
+            # the constexpr arg channel and keeps the leaves intact through
+            # unpacking/indexing in the callee.
+            if all(isinstance(item, constexpr)
+                   for item in values) and any(not isinstance(item.value, (bool, int, float, tl.tensor))
+                                               for item in values):
+                return tl.constexpr(rebuilt)
+            return rebuilt
+        if isinstance(arg, (tl.dtype, float, int, bool, str, builtins.tuple)) or isinstance(
+                getattr(arg, "type", None), tl.constexpr_type):
+            return tl.constexpr(arg)
+        # Compile-time objects that are not triton IR values (e.g. tle.device_mesh)
+        # must be carried as constexpr so call_JitFunction routes them through the
+        # constexpr arg channel (args_cst) instead of flatten_values_to_ir, which
+        # would otherwise treat them as IR values and require .type/_flatten_ir.
+        if not isinstance(arg, tl.base_value) and not isinstance(arg, constexpr):
             return tl.constexpr(arg)
         # Distributed runtime contexts are host-side constexpr handles.  They
         # must not be captured as warp-specialize IR operands (they have no
@@ -250,14 +277,14 @@ def _as_call_args(args):
             return tl.constexpr(arg)
         return arg
 
-    return tuple(normalize(arg) for arg in args)
+    return builtins.tuple(normalize(arg) for arg in args)
 
 
 def _as_warp_specialize_entry(entry, index: int):
     entry = _unwrap_warp_specialize_values(entry)
     if isinstance(entry, tl.tuple):
-        entry = tuple(entry.values)
-    if not isinstance(entry, tuple):
+        entry = builtins.tuple(entry.values)
+    if not isinstance(entry, builtins.tuple):
         raise ValueError(f"warp_specialize entry {index} must be a tuple, got {type(entry).__name__}")
     if len(entry) != 2:
         raise ValueError(f"warp_specialize entry {index} must be (fn, args); pass cid as a normal constexpr arg")
@@ -1636,17 +1663,20 @@ def copy(
         raise ValueError("copy other requires a mask: it is the fill value of the lanes the mask excludes")
 
     if tle_semantic.COMMON_IR_ENABLED:
+        from triton._flagtree_backend import FLAGTREE_BACKEND
+
+        backend = getattr(getattr(_semantic.builder, "options", None), "backend_name", None)
         if is_async:
             # Only backends with an async global-to-shared lowering support
             # is_async through CommonIR tile.copy (CUDA and PPU cp.async, Iluvatar SME G2S).
-            backend = getattr(getattr(_semantic.builder, "options", None), "backend_name", None)
             if backend not in ("cuda", "corex", "ppu"):
                 raise ValueError("GPU CommonIR copy does not support explicit async transport")
-        options = getattr(_semantic.builder, "options", None)
-        cuda_masked = mask is not None and getattr(options, "backend_name", None) == "cuda"
-        if other is not None and not cuda_masked:
+        # Iluvatar's masked tile.copy supports only synchronous transfers.
+        supports_masked_copy = (backend == "cuda" or mthreads_enabled or FLAGTREE_BACKEND in ("enflame", "hcu", "metax")
+                                or (iluvatar_enabled and not is_async))
+        if other is not None and not supports_masked_copy:
             raise ValueError("GPU CommonIR copy does not yet support other")
-        if mask is not None and not cuda_masked:
+        if mask is not None and not supports_masked_copy:
             raise ValueError("GPU CommonIR copy does not yet support masks")
         descriptor = src if isinstance(
             src, tl.tensor_descriptor) else (dst if isinstance(dst, tl.tensor_descriptor) else None)
