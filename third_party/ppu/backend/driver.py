@@ -22,11 +22,11 @@
 import functools
 import os
 import subprocess
-import triton
 import re
 from pathlib import Path
 from triton.runtime.build import compile_module_from_src
 from triton.runtime import _allocation
+from triton.runtime._distributed import DistributedRtContext
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import GPUDriver
 
@@ -89,6 +89,7 @@ class HggcUtils(object):
         self.load_binary = mod.load_binary
         self.get_device_properties = mod.get_device_properties
         self.hgOccupancyMaxActiveClusters = mod.hgOccupancyMaxActiveClusters
+        self.hgOccupancyMaxActiveBlocksPerMultiprocessor = mod.hgOccupancyMaxActiveBlocksPerMultiprocessor
         self.set_printf_fifo_size = mod.set_printf_fifo_size
 
 
@@ -220,13 +221,20 @@ def make_launcher(constants, signature, tensordesc_meta):
     expand_signature = _expand_signature(signature.values())
     signature = {i: s for i, s in enumerate(expand_signature)}
 
-    args_format = ''.join([format_of(ty) for ty in signature.values()])
-    format = _BASE_ARGS_FORMAT + args_format
-
     flat_signature = []
     for sig in signature.values():
         _flatten_signature(sig, flat_signature)
+    # flagtree tle distributed: the JIT prepends the two lite-mode runtime
+    # pointers when FLAGTREE_LITE_DIST is active.  Keep the launcher signature
+    # in sync with that call order.
+    if DistributedRtContext().is_lite_mode:
+        flat_signature.insert(0, "*i64")  # device_comm_ptr
+        flat_signature.insert(1, "*i64")  # device_mem_ptr
     signature = {i: s for i, s in enumerate(flat_signature)}
+    # Build the PyArg format after the lite-mode prefixes are inserted;
+    # otherwise PyArg_ParseTuple rejects the two extra JIT arguments.
+    args_format = ''.join([format_of(ty) for ty in signature.values()])
+    format = _BASE_ARGS_FORMAT + args_format
     args_list = ', ' + ', '.join(f"&_arg{i}" for i, ty in signature.items()) if len(signature) > 0 else ''
     # Record the end of regular arguments;
     # subsequent arguments are architecture-specific descriptors, such as tensor descriptors for HGGC.
@@ -317,9 +325,19 @@ static hgLaunchKernelEx_t getLaunchKernelExHandle() {{
   return hgLaunchKernelExHandle;
 }}
 
-static void _launch(int gridX, int gridY, int gridZ, int num_warps, int num_ctas, int launch_cooperative_grid, int launch_pdl, int shared_memory, HGstream stream, HGfunction function, HGdeviceptr global_scratch, HGdeviceptr profile_scratch{', ' + arg_decls if len(arg_decls) > 0 else ''}) {{
+static void _launch(int gridX, int gridY, int gridZ, int num_warps, int num_ctas, int launch_cooperative_grid, int launch_pdl, int shared_memory, int zero_global_scratch, int global_scratch_size, HGstream stream, HGfunction function, HGdeviceptr global_scratch, HGdeviceptr profile_scratch{', ' + arg_decls if len(arg_decls) > 0 else ''}) {{
   void *params[] = {{ {', '.join(params)} }};
   if (gridX*gridY*gridZ > 0) {{
+    // Grid barriers keep a sense-reversing counter in global scratch.  The
+    // launcher allocates that scratch per launch but the allocator contract
+    // does not promise zeroed memory, so clear the per-kernel region first.
+    if (zero_global_scratch != 0 && global_scratch != 0 && global_scratch_size > 0) {{
+      HGresult memset_res = hgMemsetD8Async(global_scratch, 0, (size_t)global_scratch_size, stream);
+      if (memset_res != HGGC_SUCCESS) {{
+        gpuAssert(memset_res, __FILE__, __LINE__);
+        return;
+      }}
+    }}
     // 4 attributes that we can currently pass maximum
     HGlaunchAttribute launchAttr[4];
     static hgLaunchKernelEx_t hgLaunchKernelExHandle = NULL;
@@ -493,8 +511,9 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
     return NULL;
   }}
 
-  int num_warps, num_ctas, shared_memory;
-  if (!PyArg_ParseTuple(kernel_metadata, \"iii\", &num_warps, &num_ctas, &shared_memory)) {{
+  int num_warps, num_ctas, shared_memory, zero_global_scratch, global_scratch_size;
+  if (!PyArg_ParseTuple(kernel_metadata, \"iiiii\", &num_warps, &num_ctas, &shared_memory,
+                        &zero_global_scratch, &global_scratch_size)) {{
     PyErr_SetString(PyExc_TypeError, "kernel_metadata must be a tuple");
     return NULL;
   }}
@@ -529,7 +548,7 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
   {newline.join(ptr_decls)}
   {newline.join(float_storage_decls)}
   Py_BEGIN_ALLOW_THREADS;
-  _launch(gridX, gridY, gridZ, num_warps, num_ctas, launch_cooperative_grid, launch_pdl, shared_memory, (HGstream)_stream, (HGfunction)_function, global_scratch, profile_scratch{', ' + ', '.join(internal_args_list) if len(internal_args_list) > 0 else ''});
+  _launch(gridX, gridY, gridZ, num_warps, num_ctas, launch_cooperative_grid, launch_pdl, shared_memory, zero_global_scratch, global_scratch_size, (HGstream)_stream, (HGfunction)_function, global_scratch, profile_scratch{', ' + ', '.join(internal_args_list) if len(internal_args_list) > 0 else ''});
   Py_END_ALLOW_THREADS;
   if (PyErr_Occurred()) {{
     return NULL;
@@ -594,23 +613,43 @@ def make_tensordesc_arg(arg, metadata):
 
 
 def wrap_handle_tensordesc(launcher, signature, tensordesc_meta):
-    has_tensor_desc_arg = any(isinstance(sig, str) and sig.startswith("tensordesc") for sig in signature.values())
-    if not has_tensor_desc_arg:
+    signature_values = list(signature.values())
+    has_tensor_desc_arg = any(isinstance(sig, str) and sig.startswith("tensordesc") for sig in signature_values)
+    # make_launcher flattens tuple signatures into individual launcher
+    # parameters, so the wrapper must flatten the matching Python tuple values
+    # as well.  This path is exercised on PPU because tensor descriptors with
+    # explicit shape/strides are rewritten to pointer + shape/strides tuples,
+    # leaving no "tensordesc" argument in the final signature.
+    has_tuple_arg = any(isinstance(sig, tuple) for sig in signature_values)
+    if not has_tensor_desc_arg and not has_tuple_arg:
         return launcher
 
     tensordesc_indices = set(
-        [i for i, sig in enumerate(signature.values()) if isinstance(sig, str) and sig.startswith("tensordesc")])
+        [i for i, sig in enumerate(signature_values) if isinstance(sig, str) and sig.startswith("tensordesc")])
     assert not tensordesc_meta or len(tensordesc_meta) == len(tensordesc_indices)
     if not tensordesc_meta:
         tensordesc_meta = [None] * len(tensordesc_indices)
+
+    def flatten_value(sig, arg, output):
+        # Follow the same recursive structure as make_launcher's
+        # _flatten_signature so nested tuples/namedtuples expand to the exact
+        # number of scalar launcher parameters.
+        if isinstance(sig, tuple):
+            for sub_sig, sub_arg in zip(sig, arg):
+                flatten_value(sub_sig, sub_arg, output)
+        else:
+            output.append(arg)
 
     def inner(*args):
         final_args = list(args[:_BASE_ARGS_FORMAT_LEN])
         tensordesc_idx = 0
         for i, arg in enumerate(args[_BASE_ARGS_FORMAT_LEN:]):
+            sig = signature_values[i]
             if i in tensordesc_indices:
                 final_args.extend(make_tensordesc_arg(arg, tensordesc_meta[tensordesc_idx]))
                 tensordesc_idx += 1
+            elif isinstance(sig, tuple):
+                flatten_value(sig, arg, final_args)
             else:
                 final_args.append(arg)
         return launcher(*final_args)
@@ -636,6 +675,8 @@ class HggcLauncher(object):
         )
 
         self.num_ctas = getattr(metadata, "num_ctas", 1)
+        self.num_warps = getattr(metadata, "num_warps", 4)
+        self.shared = getattr(metadata, "shared", 0) or 0
         self.launch = wrap_handle_tensordesc(mod.launch, signature, tensordesc_meta)
         self.global_scratch_size = metadata.global_scratch_size
         self.global_scratch_align = metadata.global_scratch_align
@@ -643,8 +684,42 @@ class HggcLauncher(object):
         self.profile_scratch_align = metadata.profile_scratch_align
         self.launch_cooperative_grid = metadata.launch_cooperative_grid
         self.launch_pdl = metadata.launch_pdl
+        self._cooperative_block_limit = None
+        self._cooperative_limit_device = None
+
+    def _check_cooperative_capacity(self, gridX, gridY, gridZ, function):
+        """Reject a cooperative launch larger than the resident block capacity.
+
+        The grid barrier spins until every CTA arrives.  If the grid cannot be
+        resident at once the kernel deadlocks, so fail before launch with a
+        clear error instead of relying on the driver timeout.
+        """
+        if not self.launch_cooperative_grid or gridX * gridY * gridZ == 0:
+            return
+        if self.num_ctas != 1:
+            raise RuntimeError("cooperative grid barrier requires num_ctas=1, "
+                               f"got num_ctas={self.num_ctas}")
+        import torch
+        device = torch.cuda.current_device()
+        if (self._cooperative_block_limit is None or device != self._cooperative_limit_device):
+            utils = HggcUtils()
+            props = utils.get_device_properties(device)
+            if not props.get("cooperative_launch", 0):
+                raise RuntimeError("PPU device does not report cooperative launch support")
+            per_sm = utils.hgOccupancyMaxActiveBlocksPerMultiprocessor(function, 32 * self.num_warps, self.shared)
+            if per_sm <= 0:
+                raise RuntimeError("could not determine PPU cooperative occupancy "
+                                   f"(max active blocks per SM={per_sm})")
+            self._cooperative_block_limit = per_sm * props["multiprocessor_count"]
+            self._cooperative_limit_device = device
+        blocks = gridX * gridY * gridZ * self.num_ctas
+        if blocks > self._cooperative_block_limit:
+            raise RuntimeError("cooperative grid barrier grid is too large: "
+                               f"{blocks} CTAs > resident capacity {self._cooperative_block_limit} "
+                               f"(num_warps={self.num_warps}, shared={self.shared})")
 
     def __call__(self, gridX, gridY, gridZ, stream, function, *args):
+        self._check_cooperative_capacity(gridX, gridY, gridZ, function)
 
         def allocate_scratch(size, align, allocator):
             if size > 0:

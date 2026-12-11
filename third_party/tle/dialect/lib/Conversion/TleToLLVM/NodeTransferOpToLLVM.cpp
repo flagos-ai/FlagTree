@@ -40,6 +40,12 @@ using namespace mlir::triton;
 
 enum class NodeTransferKind { Put, Get };
 
+// AcqRel is the conservative order for the completion wait. The PPU proxy
+// flush ignores the order argument and spins on an acquire load of the FIFO
+// completed counter, but keeping AcqRel documents the required semantics if a
+// future provider consumes it.
+static constexpr int64_t kCompletionMemoryOrder = 4; // ACQ_REL
+
 static LLVM::LLVMFuncOp getOrInsertNetFromComm(ModuleOp module,
                                                MLIRContext *ctx) {
   const char *funcName = "flagcxDevNetGetFromCommS";
@@ -94,6 +100,23 @@ static LLVM::LLVMFuncOp getOrInsertNetGet(ModuleOp module, MLIRContext *ctx) {
   return func;
 }
 
+static LLVM::LLVMFuncOp getOrInsertNetFlush(ModuleOp module, MLIRContext *ctx) {
+  const char *funcName = "flagcxDevNetFlushS";
+  if (auto func = module.lookupSymbol<LLVM::LLVMFuncOp>(funcName))
+    return func;
+
+  auto voidTy = LLVM::LLVMVoidType::get(ctx);
+  auto ptrTy = LLVM::LLVMPointerType::get(ctx);
+  auto i32Ty = IntegerType::get(ctx, 32);
+  auto funcTy =
+      LLVM::LLVMFunctionType::get(voidTy, {ptrTy, i32Ty, i32Ty}, false);
+  OpBuilder builder(module.getBodyRegion());
+  auto func =
+      builder.create<LLVM::LLVMFuncOp>(module.getLoc(), funcName, funcTy);
+  func.setLinkage(LLVM::Linkage::External);
+  return func;
+}
+
 static std::optional<int64_t> getConstantInt(Value value) {
   auto constant = value.getDefiningOp<arith::ConstantOp>();
   if (!constant)
@@ -110,7 +133,7 @@ lowerNodeTransfer(Location loc, Operation *op, Value srcHandle, Value dstHandle,
                   Value dstOffset, Value nelems, int32_t contextId,
                   int64_t elemBytes, int64_t coopKindValue,
                   NodeTransferKind kind, std::optional<int64_t> constantNelems,
-                  ConversionPatternRewriter &rewriter) {
+                  bool waitForCompletion, ConversionPatternRewriter &rewriter) {
   ModuleOp module = op->getParentOfType<ModuleOp>();
   if (!module)
     return rewriter.notifyMatchFailure(op, "expected a parent module");
@@ -154,14 +177,28 @@ lowerNodeTransfer(Location loc, Operation *op, Value srcHandle, Value dstHandle,
           ValueRange{getNetCall.getResult(), comm, teamKind, peer, dstMem,
                      dstByteOffset, srcMem, srcByteOffset, byteCount,
                      coopKind});
-      return;
+    } else {
+      LLVM::LLVMFuncOp get = getOrInsertNetGet(module, ctx);
+      rewriter.create<LLVM::CallOp>(
+          loc, TypeRange{}, FlatSymbolRefAttr::get(get),
+          ValueRange{getNetCall.getResult(), comm, teamKind, peer, srcMem,
+                     srcByteOffset, dstMem, dstByteOffset, byteCount,
+                     coopKind});
     }
 
-    LLVM::LLVMFuncOp get = getOrInsertNetGet(module, ctx);
-    rewriter.create<LLVM::CallOp>(
-        loc, TypeRange{}, FlatSymbolRefAttr::get(get),
-        ValueRange{getNetCall.getResult(), comm, teamKind, peer, srcMem,
-                   srcByteOffset, dstMem, dstByteOffset, byteCount, coopKind});
+    if (waitForCompletion) {
+      // The FlagCX proxy only enqueues the transfer; a flush drains the FIFO
+      // and spins until the completion counter covers this operation. For GET
+      // that makes the local destination readable; for PUT it retires the
+      // source buffer. Providers whose put/get are synchronous pay only an
+      // already-satisfied counter check.
+      LLVM::LLVMFuncOp flush = getOrInsertNetFlush(module, ctx);
+      Value order = rewriter.create<LLVM::ConstantOp>(
+          loc, i32Ty, rewriter.getI32IntegerAttr(kCompletionMemoryOrder));
+      rewriter.create<LLVM::CallOp>(
+          loc, TypeRange{}, FlatSymbolRefAttr::get(flush),
+          ValueRange{getNetCall.getResult(), coopKind, order});
+    }
   };
 
   if (!constantNelems) {
@@ -182,8 +219,10 @@ lowerNodeTransfer(Location loc, Operation *op, Value srcHandle, Value dstHandle,
 }
 
 struct NodePutOpConversion : public ConvertOpToLLVMPattern<tle::NodePutOp> {
-  NodePutOpConversion(LLVMTypeConverter &typeConverter, PatternBenefit benefit)
-      : ConvertOpToLLVMPattern(typeConverter, benefit) {}
+  NodePutOpConversion(LLVMTypeConverter &typeConverter, PatternBenefit benefit,
+                      bool waitForCompletion)
+      : ConvertOpToLLVMPattern(typeConverter, benefit),
+        waitForCompletion(waitForCompletion) {}
 
   LogicalResult
   matchAndRewrite(tle::NodePutOp op, OpAdaptor adaptor,
@@ -195,16 +234,21 @@ struct NodePutOpConversion : public ConvertOpToLLVMPattern<tle::NodePutOp> {
             static_cast<int32_t>(op.getContextIdAttr().getInt()),
             op.getElemBytesAttr().getInt(),
             static_cast<int32_t>(op.getCoopKind()), NodeTransferKind::Put,
-            getConstantInt(op.getNelems()), rewriter)))
+            getConstantInt(op.getNelems()), waitForCompletion, rewriter)))
       return failure();
     rewriter.eraseOp(op);
     return success();
   }
+
+private:
+  bool waitForCompletion;
 };
 
 struct NodeGetOpConversion : public ConvertOpToLLVMPattern<tle::NodeGetOp> {
-  NodeGetOpConversion(LLVMTypeConverter &typeConverter, PatternBenefit benefit)
-      : ConvertOpToLLVMPattern(typeConverter, benefit) {}
+  NodeGetOpConversion(LLVMTypeConverter &typeConverter, PatternBenefit benefit,
+                      bool waitForCompletion)
+      : ConvertOpToLLVMPattern(typeConverter, benefit),
+        waitForCompletion(waitForCompletion) {}
 
   LogicalResult
   matchAndRewrite(tle::NodeGetOp op, OpAdaptor adaptor,
@@ -216,18 +260,21 @@ struct NodeGetOpConversion : public ConvertOpToLLVMPattern<tle::NodeGetOp> {
             static_cast<int32_t>(op.getContextIdAttr().getInt()),
             op.getElemBytesAttr().getInt(),
             static_cast<int32_t>(op.getCoopKind()), NodeTransferKind::Get,
-            getConstantInt(op.getNelems()), rewriter)))
+            getConstantInt(op.getNelems()), waitForCompletion, rewriter)))
       return failure();
     rewriter.eraseOp(op);
     return success();
   }
+
+private:
+  bool waitForCompletion;
 };
 
 } // namespace
 
 void mlir::triton::tle::populateNodeTransferOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
-    PatternBenefit benefit) {
-  patterns.add<NodePutOpConversion, NodeGetOpConversion>(typeConverter,
-                                                         benefit);
+    PatternBenefit benefit, bool waitForCompletion) {
+  patterns.add<NodePutOpConversion, NodeGetOpConversion>(typeConverter, benefit,
+                                                         waitForCompletion);
 }

@@ -31,6 +31,9 @@ _allocator_wrapper = None
 _mem_pool = None
 _flagcx_allocator_failed_to_compile = False
 _init_communicator_ = False
+# The first buffer registered through a communicator fixes the
+# synchronization-slot layout; later buffers share the same dev_comm.
+_dev_comm_config = None
 _runtime = None
 FLAGCX_LIB_PATH = ""
 FLAGCX_INCLUDE_PATH = ""
@@ -51,6 +54,13 @@ class _CudaFlagCXBackendAdapter:
     def device_module(self):
         import torch
         return torch.cuda
+
+    @property
+    def window_registration_flags(self):
+        # PPU exports window_flags to select its asymmetric IPC window.
+        # Other backends keep the symmetric default.
+        from .flagcx_wrapper import FLAGCX_WIN_COLL_SYMMETRIC
+        return getattr(flagcx_rt_conf, "window_flags", FLAGCX_WIN_COLL_SYMMETRIC)
 
     @contextmanager
     def compile_allocator_guard(self):
@@ -244,7 +254,7 @@ def allocate_dist_tensor(shape, *, dtype, device):
 
 
 def cleanup_communicator():
-    global comm, dev_comm, dev_comm_dptr, _init_communicator_
+    global comm, dev_comm, dev_comm_dptr, _init_communicator_, _dev_comm_config
     if not enabled or not _init_communicator_:
         return
 
@@ -267,6 +277,7 @@ def cleanup_communicator():
     comm = None
     dev_comm = None
     dev_comm_dptr = None
+    _dev_comm_config = None
     _init_communicator_ = False
 
     dist.destroy_process_group()
@@ -274,9 +285,14 @@ def cleanup_communicator():
 
 
 def init_communicator(*, backend=None):
-    global comm, rank, dev_comm, _init_communicator_
+    global comm, rank, dev_comm, _init_communicator_, _dev_comm_config
     if not enabled or _init_communicator_:
         return
+    # Backends may defer environment setup until the communicator is created
+    # (PPU does), keeping compile-only imports free of runtime side effects.
+    apply_env = getattr(flagcx_rt_conf, "apply_runtime_env", None)
+    if apply_env is not None:
+        apply_env()
     dist.init_process_group(backend=backend if backend is not None else _default_torch_dist_backend())
     rank = dist.get_rank()
     world_size = dist.get_world_size()
@@ -322,12 +338,56 @@ def init_communicator(*, backend=None):
         reqs.interCounterCount = 8
 
         dev_comm = flagcx.flagcxDevCommCreate(comm, reqs)
+        _dev_comm_config = {
+            "barrier_count": reqs.barrierCount,
+            "intra_barrier_count": reqs.intraBarrierCount,
+            "inter_barrier_count": reqs.interBarrierCount,
+            "inter_signal_count": reqs.interSignalCount,
+            "inter_counter_count": reqs.interCounterCount,
+        }
         print(f"[Rank {rank}] DevComm created")
     _init_communicator_ = True
 
 
-def create_dist_tensor(buf_tensor):
-    global dev_comm, dev_comm_dptr
+_DEV_COMM_CONFIG_DEFAULTS = {
+    "barrier_count": 8,
+    "intra_barrier_count": 8,
+    "inter_barrier_count": 8,
+    "inter_signal_count": 16,
+    "inter_counter_count": 8,
+}
+
+
+def _resolve_dev_comm_config(**requested):
+    """Resolve which synchronization-slot layout the shared dev_comm must use.
+
+    ``None`` means the caller omitted the option: the first registration
+    resolves it to its default, later registrations reuse whatever the
+    communicator was created with.  Explicit values are validated against that
+    effective configuration before any window or resource-table change.
+    """
+    effective = _dev_comm_config
+    resolved = {}
+    for name, value in requested.items():
+        if value is None:
+            value = _DEV_COMM_CONFIG_DEFAULTS[name] if effective is None else effective[name]
+        elif effective is not None and value != effective[name]:
+            raise ValueError(f"create_dist_tensor: {name}={value!r} conflicts with the effective "
+                             f"value {effective[name]!r} of the shared FlagCX dev_comm. All buffers "
+                             f"registered through one communicator share a single slot layout; call "
+                             f"cleanup_communicator() before choosing a different configuration.")
+        resolved[name] = value
+    return resolved
+
+
+def create_dist_tensor(buf_tensor, *, barrier_count=None, intra_barrier_count=None, inter_barrier_count=None,
+                       inter_signal_count=None, inter_counter_count=None):
+    global dev_comm, dev_comm_dptr, _dev_comm_config
+    # Validate before registering a window or touching _dist_resources so a
+    # conflicting request cannot leak resources or corrupt the layout table.
+    config = _resolve_dev_comm_config(barrier_count=barrier_count, intra_barrier_count=intra_barrier_count,
+                                      inter_barrier_count=inter_barrier_count, inter_signal_count=inter_signal_count,
+                                      inter_counter_count=inter_counter_count)
     buf_ptr = buf_tensor.data_ptr()
     buf_size = buf_tensor.numel() * buf_tensor.element_size()
 
@@ -341,17 +401,23 @@ def create_dist_tensor(buf_tensor):
         # All registered buffers share the communicator and its synchronization slots.
         reqs = flagcxDevCommRequirements()
         reqs.intraMulticast = False
-        reqs.barrierCount = 8
-        reqs.intraBarrierCount = 8
-        reqs.interBarrierCount = 8
+        reqs.barrierCount = config["barrier_count"]
+        reqs.intraBarrierCount = config["intra_barrier_count"]
+        reqs.interBarrierCount = config["inter_barrier_count"]
         reqs.intraLLA2ABlockCount = 0
         reqs.intraLLA2ASlotCount = 0
         reqs.interForceEnable = False
         reqs.interContextCount = 4
-        reqs.interSignalCount = 16
-        reqs.interCounterCount = 8
+        # PPU node-transfer-only contexts pass inter_signal_count=0 and
+        # inter_counter_count=1: BAREX has no remote atomic, but FlagCX still
+        # needs the PutValue staging registration triggered by one counter.
+        reqs.interSignalCount = config["inter_signal_count"]
+        reqs.interCounterCount = config["inter_counter_count"]
 
         dev_comm = flagcx.flagcxDevCommCreate(comm, reqs)
+        # Record only after the communicator exists so a failed creation does
+        # not leave a configuration that no resource backs.
+        _dev_comm_config = dict(config)
         print(f"[Rank {rank}] DevComm created")
     else:
         print(f"[Rank {rank}] DevComm reused")

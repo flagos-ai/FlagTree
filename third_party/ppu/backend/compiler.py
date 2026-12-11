@@ -26,6 +26,8 @@ try:
 except ImportError:
     tle = None
 from triton import knobs
+from triton.runtime._distributed import DistributedRtContext
+from .distributed import Distributed
 
 from dataclasses import dataclass
 import functools
@@ -33,6 +35,7 @@ from typing import Any, Dict, Tuple, Optional
 from types import ModuleType
 import hashlib
 import re
+import time
 import tempfile
 import os
 import subprocess
@@ -47,24 +50,154 @@ from pathlib import Path
 PPU_UNSUPPORTED_TLE_OPS = {
     "ttg.warp_specialize": "tle.warp_specialize",
     "ttg.tma_copy": "tle.gpu.copy.tensor_descriptor",
-    "tle.distributed_barrier": "tle.distributed_barrier",
-    "tle.remote_pointers": "tle.remote",
 }
 
+# Remote pointers are lowered for intra-node device space (Phase 3) and, for
+# plain GET/PUT only, inter-node node space (Phase 6).  Node transfers use the
+# FlagCX proxy/FIFO transport plus an explicit completion flush; the BAREX
+# adaptor has no remote atomic, so node-space signal/notification stays gated.
+# Cluster and chiplet spaces have no PPU semantics.
+PPU_SUPPORTED_REMOTE_SPACES = {"device", "node"}
+PPU_FLAGCX_COOP_BLOCK = 2
 
-def reject_unsupported_tle(mod):
+# Phase 5.1 supports the FlagCX team barrier for device and single-node world
+# spaces.  Phase 5.2 adds the global-scratch grid/grid_axis barrier.  Cluster
+# and submesh barriers stay gated.
+PPU_SUPPORTED_BARRIER_SPACES = {"device", "world"}
+PPU_GRID_BARRIER_KINDS = {"grid", "grid_axis"}
+# Mirrors create_dist_tensor(): 8 intra/inter barriers and 4 network contexts.
+PPU_FLAGCX_BARRIER_COUNT = 8
+PPU_FLAGCX_CONTEXT_COUNT = 4
+# Bump when the TLE capability policy changes.  The gate runs after Triton's
+# compile-cache lookup, so this token must participate in HGGCOptions.hash()
+# or a kernel cached under an older policy would bypass the new gate.
+PPU_TLE_GATE_VERSION = 3
+
+
+def _runtime_is_multi_node() -> bool:
+    try:
+        world = int(os.environ.get("WORLD_SIZE", "0") or 0)
+        local = int(os.environ.get("LOCAL_WORLD_SIZE", "0") or 0)
+    except ValueError:
+        return False
+    # world <= 1 is compile-only or a single rank: world space is single-node.
+    if world <= 1:
+        return False
+    # A multi-rank runtime that does not publish LOCAL_WORLD_SIZE cannot be
+    # proven single-node, so treat world space as multi-node/UNVERIFIED.
+    if local <= 0:
+        return True
+    return world != local
+
+
+def reject_unsupported_tle(mod, multi_node=None, num_warps=None, num_ctas=1, cooperative_grid=False, lite_dist=False):
+    if multi_node is None:
+        multi_node = _runtime_is_multi_node()
     features = set()
+    uses_grid_barrier = False
 
     # mod.walk takes a void callback and cannot be interrupted from Python, so
     # collect during the walk and report every unsupported feature at once.
     def visit(op):
-        feature = PPU_UNSUPPORTED_TLE_OPS.get(op.get_name())
+        nonlocal uses_grid_barrier
+        name = op.get_name()
+        if name == "tle.remote_pointers":
+            space = op.get_str_attr("space")
+            if space not in PPU_SUPPORTED_REMOTE_SPACES:
+                features.add(f"tle.remote(space={space!r})")
+            elif space == "node":
+                # Phase 6 opens plain GET/PUT only.  BAREX has no remote
+                # atomic (iputSignal is NULL), so a fused put+signal or a
+                # device-side remote notification has no completion path here.
+                if not Distributed().is_available:
+                    features.add("tle.remote(space='node') (FlagCX disabled)")
+                context_id = op.get_int_attr("context_id")
+                if context_id is None or not 0 <= context_id < PPU_FLAGCX_CONTEXT_COUNT:
+                    features.add(f"tle.remote(space='node', context_id={context_id})")
+                # The fused copy is one contiguous range per call, which is
+                # what the BLOCK-cooperative FlagCX put/get implements.  Thread
+                # or warp cooperation would enqueue the same range once per
+                # thread/warp and duplicate the transfer.
+                coop_kind = op.get_int_attr("coop_kind")
+                if coop_kind != PPU_FLAGCX_COOP_BLOCK:
+                    features.add(f"tle.remote(space='node', coop_kind={coop_kind}) "
+                                 "(only 'block' is supported)")
+                if lite_dist:
+                    features.add("tle.remote(space='node') in lite mode")
+            return
+        if name == "tle.distributed_barrier":
+            space = op.get_str_attr("space")
+            group_kind = op.get_str_attr("group_kind")
+            if group_kind in PPU_GRID_BARRIER_KINDS:
+                # Grid barriers use the per-launch global scratch counter.  The
+                # mesh-driven frontend sets launch_cooperative_grid while
+                # building TTIR; reject a hand-written IR that skips it, since
+                # a non-resident grid can deadlock.
+                if space is not None:
+                    features.add(f"tle.distributed_barrier(space={space!r}, group_kind={group_kind!r})")
+                elif num_ctas != 1:
+                    features.add(
+                        f"tle.distributed_barrier(group_kind={group_kind!r}) requires num_ctas=1, got {num_ctas}")
+                elif not cooperative_grid:
+                    features.add(f"tle.distributed_barrier(group_kind={group_kind!r}) requires launch_cooperative_grid")
+                else:
+                    uses_grid_barrier = True
+                return
+            if not Distributed().is_available:
+                features.add("tle.distributed_barrier (FlagCX disabled)")
+            elif space not in PPU_SUPPORTED_BARRIER_SPACES:
+                features.add(f"tle.distributed_barrier(space={space!r})")
+            elif space == "world" and multi_node:
+                features.add("tle.distributed_barrier(space='world') on multi-node")
+            else:
+                if group_kind is not None and group_kind not in ("thread", "warp", "block"):
+                    features.add(f"tle.distributed_barrier(group_kind={group_kind!r})")
+                # FlagCX barrier indices share one epoch slot per rank, so a
+                # thread-group call must be made by exactly one thread and a
+                # warp-group call by exactly one warp.  TLE has no thread-id
+                # mask in this phase; a one-warp CTA is the only provable warp
+                # grouping.  Thread-group runtime use is UNVERIFIED.
+                elif group_kind == "thread":
+                    features.add("tle.distributed_barrier(group_kind='thread') is UNVERIFIED "
+                                 "(one-thread masking is unavailable)")
+                elif group_kind == "warp" and num_warps != 1:
+                    features.add(f"tle.distributed_barrier(group_kind='warp') requires num_warps=1, got {num_warps}")
+                # The world/inter net barrier signals peers with non-idempotent
+                # signal increments and a shared shadow counter that is not
+                # atomically updated.  Only a block-wide cooperative keeps one
+                # waiter per peer and lockstep rounds; warp is UNVERIFIED.
+                elif space == "world" and group_kind not in (None, "block"):
+                    features.add(f"tle.distributed_barrier(space='world', group_kind={group_kind!r}) is UNVERIFIED")
+                index = op.get_int_attr("barrier_index")
+                if index is not None and not 0 <= index < PPU_FLAGCX_BARRIER_COUNT:
+                    features.add(f"tle.distributed_barrier(index={index})")
+                context_id = op.get_int_attr("context_id")
+                if context_id is not None and not 0 <= context_id < PPU_FLAGCX_CONTEXT_COUNT:
+                    features.add(f"tle.distributed_barrier(context_id={context_id})")
+            return
+        if name == "tle.signal":
+            team_kind = op.get_int_attr("team_kind")
+            if team_kind == 1:  # FlagCXTeamKind::INTER
+                features.add("tle.signal(space='inter')")
+            elif team_kind == 2 and multi_node:  # WORLD
+                features.add("tle.signal(space='world') on multi-node")
+            context_id = op.get_int_attr("context_id")
+            if context_id is not None and not 0 <= context_id < PPU_FLAGCX_CONTEXT_COUNT:
+                features.add(f"tle.signal(context_id={context_id})")
+            return
+        if name == "tle.signal_wait":
+            context_id = op.get_int_attr("context_id")
+            if context_id is not None and not 0 <= context_id < PPU_FLAGCX_CONTEXT_COUNT:
+                features.add(f"tle.signal_wait(context_id={context_id})")
+            return
+        feature = PPU_UNSUPPORTED_TLE_OPS.get(name)
         if feature is not None:
             features.add(feature)
 
     mod.walk(visit)
     if features:
         raise NotImplementedError("unsupported TLE feature on the 'ppu' backend: " + ", ".join(sorted(features)))
+    return uses_grid_barrier
 
 
 def min_dot_size(target: GPUTarget):
@@ -169,10 +302,25 @@ def get_ppu_llc_version():
     return version
 
 
-@functools.lru_cache(None)
-def file_hash(path):
+@functools.lru_cache(maxsize=64)
+def _file_hash_cached(path, mtime_ns, size, inode):
     with open(path, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
+
+
+def file_hash(path):
+    # Key the cache on file identity/stat instead of path alone: rebuilding a
+    # FlagCX bitcode in place must change HGGCOptions.hash() and invalidate
+    # the Triton compile cache within a long-running process.
+    stat = os.stat(path)
+    # Filesystems may expose a coarser timestamp than a same-size in-place
+    # rewrite.  Do not trust the stat-keyed cache for a file that was just
+    # modified; stable installed artifacts (libdevice, FlagCX bitcode) still
+    # avoid re-hashing on every compile.
+    if stat.st_mtime_ns >= time.time_ns() - 10_000_000_000:
+        with open(os.path.realpath(path), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    return _file_hash_cached(os.path.realpath(path), stat.st_mtime_ns, stat.st_size, stat.st_ino)
 
 
 def sm_arch_from_capability(capability: int):
@@ -229,14 +377,29 @@ class HGGCOptions:
     sanitize_overflow: bool = True
     arch: str = None
     instrumentation_mode: str = ""
+    lite_dist: bool = False
+    # Runtime topology participates in the cache key so a world-space kernel
+    # compiled on a single node is never reused on a multi-node launch.
+    dist_multi_node: bool = False
+    tle_gate_version: int = PPU_TLE_GATE_VERSION
 
     def __post_init__(self):
         default_libdir = Path(__file__).parent / 'lib'
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
         if not extern_libs.get('libdevice', None):
             extern_libs['libdevice'] = knobs.ppu.libdevice_path or str(default_libdir / 'libdevice.ppu.bc')
+        # FlagCX Device IR bitcode, discovered from the PPU backend-local
+        # checkout.  Distributed() returns {} when the dependency is disabled
+        # or not installed, keeping ordinary kernels free of this library.
+        extern_libs.update(Distributed().get_extern_libs())
 
         object.__setattr__(self, 'extern_libs', tuple(extern_libs.items()))
+        # Lite mode changes the kernel ABI (two implicit runtime pointers), so
+        # it must participate in the compile-cache key.  The JIT only enables
+        # it when FLAGTREE_LITE_DIST is set and a context has been created.
+        object.__setattr__(self, 'lite_dist', DistributedRtContext().is_lite_mode)
+        object.__setattr__(self, 'dist_multi_node', _runtime_is_multi_node())
+        object.__setattr__(self, 'tle_gate_version', PPU_TLE_GATE_VERSION)
         assert self.num_warps > 0 and (self.num_warps & (self.num_warps - 1)) == 0, \
                "num_warps must be a power of 2"
 
@@ -323,6 +486,8 @@ class PPUBackend(BaseBackend):
             metadata.num_warps,
             metadata.num_ctas,
             metadata.shared,
+            int(getattr(metadata, "tle_zero_global_scratch", False)),
+            int(getattr(metadata, "global_scratch_size", 0) or 0),
         )
 
     def get_codegen_implementation(self, options):
@@ -350,7 +515,15 @@ class PPUBackend(BaseBackend):
 
     @staticmethod
     def make_ttir(mod, metadata, opt, capability):
-        reject_unsupported_tle(mod)
+        uses_grid_barrier = reject_unsupported_tle(mod, opt.dist_multi_node, opt.num_warps, opt.num_ctas,
+                                                   opt.launch_cooperative_grid, lite_dist=opt.lite_dist)
+        # The TLE frontend sets launch_cooperative_grid while building TTIR,
+        # after compile() snapshots options into metadata.  Re-publish it here
+        # so the launcher actually uses HG_LAUNCH_ATTRIBUTE_COOPERATIVE.
+        metadata["launch_cooperative_grid"] = opt.launch_cooperative_grid
+        # The grid barrier's sense-reversing counter requires a zeroed global
+        # scratch.  Flag it so the launcher can memset the per-launch buffer.
+        metadata["tle_zero_global_scratch"] = uses_grid_barrier
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         passes.common.add_inliner(pm)
@@ -376,6 +549,12 @@ class PPUBackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         dump_enabled = pm.enable_debug()
         emuTF32 = (capability // 10 >= 8)
+        if tle is not None:
+            # Fuse node-space copies before conversion so pointer provenance
+            # still refers to the original function argument ordinals.
+            tle.passes.add_fuse_node_remote_transfers(pm)
+            if opt.lite_dist:
+                tle.passes.add_params_for_distribution(pm)
         passes.ttir.add_convert_to_ttgpuir(pm, f"ppu:{capability}", opt.num_warps, 32, opt.num_ctas)
         if tle is not None:
             tle.raw_passes.add_tle_convert_arg_to_memdesc(pm)
@@ -431,6 +610,7 @@ class PPUBackend(BaseBackend):
         passes.common.add_canonicalizer(pm)
 
         pm.run(mod, 'make_ttgir')
+        metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 
@@ -530,8 +710,16 @@ class PPUBackend(BaseBackend):
                 ppu.set_smemsize(k, shared_size)
 
         if options.extern_libs and ppu.has_extern_deps(llvm_mod):
-            paths = [path for (name, path) in options.extern_libs]
-            llvm.link_extern_libs(llvm_mod, paths)
+            paths = []
+            for name, path in options.extern_libs:
+                # The FlagCX bitcode is large; only link it when the kernel
+                # actually references a flagcx symbol.  libdevice and any
+                # other extern libraries keep their existing behavior.
+                if name == "libflagcx" and not ppu.need_extern_lib(llvm_mod, "flagcx"):
+                    continue
+                paths.append(path)
+            if paths:
+                llvm.link_extern_libs(llvm_mod, paths)
 
         llvm.optimize_module(llvm_mod, llvm.OPTIMIZE_O3)
 
