@@ -76,6 +76,15 @@ jobs:
         with:
           backend: rpu
 
+      - name: Mask board connection details
+        if: steps.check_backend.outputs.should_skip != 'true'
+        shell: bash
+        run: |
+          board_host="$(ssh -G rpuboard 2>/dev/null | awk '$1 == "hostname" { print $2 }')"
+          if [[ -n "$board_host" && "$board_host" != rpuboard ]]; then
+            printf '::add-mask::%s\n' "$board_host"
+          fi
+
       - name: Sync source to RPU board
         if: steps.check_backend.outputs.should_skip != 'true'
         shell: bash
@@ -112,12 +121,32 @@ jobs:
           n=0
           while :; do
             rc=0
-            ssh -tt -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=20 rpuboard 'set -e
+            ssh -q -tt -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=20 rpuboard 'set -e
               cd ~/FlagTree-ci
+              printf "::add-mask::%s\n" "$HOME" "$(dirname "$(pwd -P)")"
               source ~/env.sh
               export FLAGTREE_BACKEND=rpu
+              HXCC_DIR="${HXCC_ROOT:-${RPU_LLVM_ROOT:?Set HXCC_ROOT}}"
+              export HXCC_ROOT="$HXCC_DIR" RPU_LLVM_ROOT="$HXCC_DIR" RPU_HXCC="$HXCC_DIR/bin/hxcc"
+              test -x "$RPU_HXCC"
+              HXCC_HASH="$(sha256sum < "$RPU_HXCC")"
               rm -rf build
-              MAX_JOBS=8 pip3 install --user --force-reinstall . --no-build-isolation' || rc=$?
+              MAX_JOBS=8 pip3 install --user --force-reinstall . --no-build-isolation
+              mkdir -p build
+              if ! (
+                umask 077
+                exec >build/rpu-launch-runner.log 2>&1
+                cmake -S third_party/rpu/tools/launch_runner -B build/rpu-launch-runner -DCMAKE_BUILD_TYPE=Release &&
+                  cmake --build build/rpu-launch-runner --parallel 2
+              ); then
+                echo "RPU launcher build failed. See build/rpu-launch-runner.log on the board." >&2
+                exit 1
+              fi
+              printf "%s\n" "$HXCC_HASH" > build/rpu-ci-hxcc.sha256
+              sha256sum third_party/rpu/tools/launch_runner/launch_kernel_runner.cc \
+                third_party/rpu/tools/launch_runner/CMakeLists.txt \
+                third_party/rpu/tools/launch_runner/profile_runner.cc \
+                build/rpu-launch-runner/launch_kernel_runner build/rpu-launch-runner/profile_runner' || rc=$?
             if [ "$rc" -ne 255 ]; then exit "$rc"; fi
             n=$((n+1))
             if [ "$n" -ge 6 ]; then echo "::error::ssh to board failed (connection) after $n attempts"; exit 255; fi
@@ -142,35 +171,56 @@ jobs:
           # uses --require-board so a misconfigured board (missing toolchain /
           # runtime / /dev/rpu) fails the job instead of silently skipping.
           # Retry only on SSH connection errors (255 = kex drop under load); a
-          # real test failure returns a different code and is NOT retried. Unit +
-          # smoke are idempotent (the smoke reaps first), so a reconnect re-runs
-          # safely.
+          # real test failure returns a different code and is NOT retried. The
+          # board tests use the shared locks; an active workload makes a retry fail
+          # without interfering with the existing process.
           n=0
           while :; do
             rc=0
-            ssh -tt -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=20 rpuboard 'set -e
+            ssh -q -tt -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=20 rpuboard 'set -e
             cd ~/FlagTree-ci
+            printf "::add-mask::%s\n" "$HOME" "$(dirname "$(pwd -P)")"
             source ~/env.sh
-            # Reap any leaked launch_kernel_runner before the smoke: an orphan
-            # from a prior run holding /dev/rpu leaves run_work stuck in the RPU
-            # queue and makes every dispatch here time out. Runs are serialized
-            # board-wide (see workflow `concurrency: rpu3.6-board`), so no
-            # concurrent job owns a runner -- reap ALL of them, not just old
-            # ones. (The previous 130s age guard left a gap: a runner orphaned
-            # <130s before the next run survived and wedged it.) Match on the
-            # real executable via /proc/PID/exe so this never kills its own
-            # reap shell, whose cmdline also contains "launch_kernel_runner".
-            for pid in $(ls /proc 2>/dev/null | grep -E "^[0-9]+$"); do
-              case "$(readlink /proc/$pid/exe 2>/dev/null)" in
-                */launch_kernel_runner) sudo -n kill -9 "$pid" 2>/dev/null || true ;;
-              esac
-            done
+            HXCC_DIR="${HXCC_ROOT:-${RPU_LLVM_ROOT:?Set HXCC_ROOT}}"
+            export HXCC_ROOT="$HXCC_DIR" RPU_LLVM_ROOT="$HXCC_DIR" RPU_HXCC="$HXCC_DIR/bin/hxcc"
+            if ! test "$(sha256sum < "$RPU_HXCC")" = "$(cat build/rpu-ci-hxcc.sha256)"; then
+              echo "Hxcc differs from the build stage"; exit 1
+            fi
+            export RPU_LK_RUNNER="$PWD/build/rpu-launch-runner/launch_kernel_runner"
+            export RPU_PROFILE_RUNNER="$PWD/build/rpu-launch-runner/profile_runner"
+            test -x "$RPU_LK_RUNNER"
+            test -x "$RPU_PROFILE_RUNNER"
+            sha256sum build/rpu-launch-runner/launch_kernel_runner build/rpu-launch-runner/profile_runner
             # RPU benchmarking is unsupported; run only the device-independent tests.
             _FLAGTREE_TEST_DEVICE_AUTOTUNE=0 pytest -s python/test/unit/test_function_autotune.py
             pytest -q third_party/rpu/python/test/unit
-            pytest -q python/test/tle/unit/test_custom_types.py
-            python3 python/tutorials/tle/11-struct-types.py
-            python3 third_party/rpu/python/test/board/lk_board_smoke.py --require-board -v' || rc=$?
+            # The legacy smoke takes these locks here; the profile tests below
+            # take the same locks in their launch helper.
+            sudo -n mkdir -p /run/lock/rpu
+            sudo -n flock -n /run/lock/rpu.device \
+              flock -n /run/lock/rpu/board-workload.lock \
+              flock -n /run/lock/rpu-board.lock \
+              sudo -n -u "$(id -un)" bash -c "
+                set -e
+                cd \"$PWD\"
+                source ~/env.sh
+                export HXCC_ROOT=\"\$1\" RPU_LLVM_ROOT=\"\$1\" RPU_HXCC=\"\$1/bin/hxcc\"
+                export RPU_LK_RUNNER=\"$PWD/build/rpu-launch-runner/launch_kernel_runner\"
+                test -c /dev/rpu
+                status=0
+                detail=\$(sudo -n fuser /dev/rpu 2>&1) || status=\$?
+                if [ \"\$status\" -ne 1 ] || [ -n \"\$detail\" ]; then
+                  echo RPU device busy or occupancy check failed >&2; exit 75
+                fi
+                python3 third_party/rpu/python/test/board/lk_board_smoke.py --require-board --cores 1 2 4 8 -v
+              " bash "$HXCC_DIR"
+            python3 third_party/rpu/python/test/board/test_rpu_flashattention.py --require-board --output build/board-tests/fa
+            python3 third_party/rpu/python/test/board/test_rpu_parallel_linear.py --require-board --output build/board-tests/pl
+            # Hold the board locks across synchronous TLE execution as the test user.
+            sudo -n flock -n /run/lock/rpu.device \
+              flock -n /run/lock/rpu/board-workload.lock \
+              flock -n /run/lock/rpu-board.lock \
+              sudo -n -u "$(id -un)" bash third_party/rpu/python/test/board/run_native_tle_ci.sh "$RPU_HXCC"' || rc=$?
             if [ "$rc" -ne 255 ]; then exit "$rc"; fi
             n=$((n+1))
             if [ "$n" -ge 6 ]; then echo "::error::ssh to board failed (connection) after $n attempts"; exit 255; fi

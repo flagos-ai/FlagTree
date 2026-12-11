@@ -1,0 +1,25 @@
+#include "rpu_tile.h"
+
+using namespace rpu;
+
+__rprog__ void tle_transfer_packet(DDR_large ddr, unsigned bytes) {
+    constexpr unsigned packet_base = 32u * 1024u;
+    constexpr unsigned max_packet_bytes = 256u * 1024u;
+    if (static_cast<unsigned>(threadId) != 0 || !bytes || bytes > max_packet_bytes || (bytes & 31u))
+        return;
+
+    __local__ u8v16 lane[1];
+    const LOCALSRAM_1B spm(static_cast<int>(packet_base));
+    for (unsigned offset = 0; offset < bytes; offset += 16u) {
+#ifdef RPU_TLE_UPLOAD
+        vldExecute(lane, ddr, offset, __ABGran::a_glarge_b_g1B);
+        fenceVld(0);
+        vstExecute(lane, spm, offset, __ABGran::ab_g1B);
+#else
+        vldExecute(lane, spm, offset, __ABGran::ab_g1B);
+        fenceVld(0);
+        vstExecute(lane, ddr, offset, __ABGran::a_glarge_b_g1B);
+#endif
+        fenceVst(0);
+    }
+}

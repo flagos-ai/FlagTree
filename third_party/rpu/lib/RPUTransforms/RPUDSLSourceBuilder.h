@@ -11,8 +11,12 @@ std::string buildRPUDSLProgram(llvm::StringRef kernelName, llvm::StringRef args,
                                llvm::StringRef body);
 std::string buildAddBody(int64_t n, int64_t logicalN, int64_t out, int64_t lhs,
                          int64_t rhs, bool masked);
+std::string buildSplitAddBody(int64_t elements, int64_t blocks, int64_t out,
+                              int64_t lhs, int64_t rhs);
 std::string buildGemmBody(int64_t m, int64_t n, int64_t k, int64_t out,
                           int64_t lhs, int64_t rhs);
+std::string buildMultiVectorSoftmaxBody(int64_t vectors, int64_t input,
+                                        int64_t out);
 std::string buildSoftmaxBody(int64_t n, int64_t input, int64_t out);
 std::string buildSqrtBody(int64_t n, int64_t input, int64_t out);
 std::string buildReduceSumAllBody(int64_t n, int64_t input, int64_t out);
