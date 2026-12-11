@@ -46,6 +46,9 @@ CUSTOM_OPS=(
   "mask_ops/compare_scalar.cpp:dav-c220-vec"
   "cast_ops/cast_int4_to_fp16.cpp:dav-c220-vec"
   "vec_ops/flip.cpp:dav-c220-vec"
+  "cast_ops/dequant_e4m3_ue8m0_rows.cpp:dav-c220-vec"
+  "mma_ops/mma_m64_tile.cpp:dav-c220-cube"
+  "mma_ops/mma_m64_resident.cpp:dav-c220-cube"
 )
 
 if [[ ! -d "${TEMPLATE_INCLUDE}" ]]; then
