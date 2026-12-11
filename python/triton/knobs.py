@@ -588,6 +588,8 @@ class nvidia_knobs(base_knobs):
     libdevice_path: env_opt_str = env_opt_str("TRITON_LIBDEVICE_PATH")
     libcuda_path: env_opt_str = env_opt_str("TRITON_LIBCUDA_PATH")
 
+    flagcx_load: env_bool = env_bool("FLAGCX_LOAD")
+
     # flagtree tle-raw cuda nvshmem
     nvshmem_home: env_opt_str = env_opt_str("NVSHMEM_HOME")
     tle_raw_clang: env_opt_str = env_opt_str("CLANG")

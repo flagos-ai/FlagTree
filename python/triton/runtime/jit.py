@@ -721,7 +721,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
         return {}, {}, target, backend, binder
 
     def _pack_args(self, backend, kwargs, bound_args, specialization, options):
-        # options
+        # Backends can consume options in place before keyword validation.
+        kwargs = {**kwargs, **options}
         options = backend.parse_options(kwargs)
         # signature
         sigkeys = [x.name for x in self.params]
@@ -762,6 +763,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
         # specialization is list[tuple[str, Any]], where first element of tuple is
         # the type and the second parameter is the 'specialization' value.
         bound_args, specialization, options = binder(*args, **kwargs)
+        backend.set_env_option_defaults(options)
 
         key = compute_cache_key(kernel_key_cache, specialization, options)
         kernel = kernel_cache.get(key, None)
