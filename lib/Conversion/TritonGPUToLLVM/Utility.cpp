@@ -32,6 +32,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "triton/Dialect/TritonGPU/IR/SharedMemoryAlignment.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/GenericSwizzling.h"
 #include "triton/Tools/LayoutUtils.h"
@@ -1144,7 +1145,18 @@ Value getStackPointer(RewriterBase &rewriter, FunctionOpInterface funcOp) {
   auto mod = funcOp->getParentOfType<ModuleOp>();
   auto globalBase = dyn_cast<LLVM::GlobalOp>(mod.lookupSymbol("global_smem"));
   assert(globalBase);
-  return LLVM::AddressOfOp::create(rewriter, funcOp.getLoc(), globalBase);
+  auto loc = funcOp.getLoc();
+  Value base = LLVM::AddressOfOp::create(rewriter, loc, globalBase);
+  auto alignment =
+      mod->getAttrOfType<IntegerAttr>(triton::gpu::kSharedMemoryAlignmentAttr);
+  if (!alignment)
+    return base;
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value address = b.ptrtoint(rewriter.getI32Type(), base);
+  int32_t align = alignment.getInt();
+  Value aligned =
+      b.and_(b.add(address, b.i32_val(align - 1)), b.i32_val(-align));
+  return b.inttoptr(base.getType(), aligned);
 }
 
 Value getGlobalScratchPtr(Location loc, RewriterBase &rewriter,

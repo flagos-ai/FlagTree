@@ -34,6 +34,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/SharedMemoryAlignment.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Tools/GenericSwizzling.h"
 #include "triton/Tools/LayoutUtils.h"
@@ -206,8 +207,17 @@ private:
       auto funcOp = dyn_cast<FunctionOpInterface>(callable);
       auto *funcAlloc = &(*funcAllocMap)[funcOp];
       auto bytes = funcAlloc->getSharedMemorySize();
-      maybeAddScratchBuffer<BufferT::BufferKind::Virtual>(op, bytes,
-                                                          scratchAlignment);
+      // The callee has already been analyzed in call-graph postorder. Its
+      // virtual buffers carry the alignment of any nested calls.
+      size_t alignment = scratchAlignment;
+      for (const auto &entry : funcAlloc->bufferSet) {
+        const auto &buffer = entry.second;
+        if (buffer.kind == BufferT::BufferKind::Virtual ||
+            (buffer.kind == BufferT::BufferKind::Explicit &&
+             buffer.owner->hasAttr(gpu::kExplicitSharedAlignmentAttr)))
+          alignment = std::max(alignment, buffer.alignment);
+      }
+      maybeAddScratchBuffer<BufferT::BufferKind::Virtual>(op, bytes, alignment);
       return;
     }
     if (auto ws = dyn_cast<gpu::WarpSpecializeOp>(op)) {

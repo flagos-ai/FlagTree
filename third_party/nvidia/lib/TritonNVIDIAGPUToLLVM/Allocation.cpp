@@ -12,6 +12,7 @@
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/SharedMemoryAlignment.h"
 #include "triton/Tools/GenericSwizzling.h"
 #include "triton/Tools/LayoutUtils.h"
 #ifdef __TLE__
@@ -44,6 +45,27 @@ struct AllocateSharedMemoryNv
         mod, mlir::triton::nvidia_gpu::getNvidiaAllocationAnalysisScratchSizeFn(
                  targetInfo));
     mlir::triton::gpu::attachAllocationSizeAndOffsetAttr(mod, allocation);
+
+    // The CUDA dynamic shared-memory symbol can begin after reserved storage.
+    // Leave room to align its address before applying the allocator's offsets.
+    size_t alignment = 1;
+    mod.walk([&](mlir::triton::gpu::LocalAllocOp alloc) {
+      if (alloc->hasAttr(mlir::triton::gpu::kExplicitSharedAlignmentAttr))
+        alignment = std::max(alignment, size_t(alloc.getAlignmentOrDefault()));
+    });
+    constexpr size_t symbolAlignment = 16;
+    if (alignment <= symbolAlignment)
+      return;
+    size_t paddedSize =
+        allocation.getSharedMemorySize() + (alignment - symbolAlignment);
+    if (paddedSize > std::numeric_limits<int32_t>::max()) {
+      mod.emitError("aligned shared memory allocation exceeds the size limit");
+      return signalPassFailure();
+    }
+    Builder builder(mod.getContext());
+    mod->setAttr(mlir::triton::gpu::kSharedMemoryAlignmentAttr,
+                 builder.getI32IntegerAttr(alignment));
+    mod->setAttr("ttg.shared", builder.getI32IntegerAttr(paddedSize));
   }
 };
 } // namespace
