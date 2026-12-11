@@ -2729,8 +2729,8 @@ struct XPUGM2LMOpConversion
           Value base = select(laneMask, llGMPtrs[i], llGMPtrs[0]);
           Value dstPtr = bitcast(llLMPtrs[i], ptr_ty(ctx, 0));
           Value srcPtr = bitcast(base, ptr_ty(ctx, 1));
-          createGM2LMOp(rewriter, ctx, loc, srcPtr, dstPtr, offsetBytes,
-                        readBytes);
+          createGuardedGM2LMOp(rewriter, ctx, loc, srcPtr, dstPtr, offsetBytes,
+                        select(laneMask, readBytes, i32_val(0)));
         }
         if (!async)
           createMfenceLMOp(rewriter, loc);
