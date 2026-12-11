@@ -635,6 +635,7 @@ class XPUBackend(BaseBackend):
                 "math.log": np.log,
                 "math.rsqrt": lambda x: 1.0 / np.sqrt(x),
                 "tt.gelu": np_gelu,
+                "tt.silu": lambda x: x / (1.0 + np.exp(-x)),
             }[fn]
             dtype = {0: np.float32, 1: np.float16}[dtype]
             table = [0.0] * size * 2
