@@ -71,6 +71,18 @@ class BoundPointer:
         return self.descriptor.itemsize
 
 
+def _is_stream_capturing(torch_mod):
+    """Return True when ``torch_mod.lpu`` is currently capturing an LPU graph."""
+    lpu = getattr(torch_mod, "lpu", None)
+    fn = getattr(lpu, "is_current_stream_capturing", None)
+    if not callable(fn):
+        return False
+    try:
+        return bool(fn())
+    except Exception:
+        return False
+
+
 def _placement(tensor):
     if not callable(getattr(tensor, "split_dim", None)) or not callable(getattr(tensor, "die_affinity", None)):
         raise ValueError("EVAS buffer has no verifiable allocation placement")
@@ -542,7 +554,7 @@ class TorchBufferRuntime:
             # back-to-back split_dim >= 0 -> single-die copies; serialize and
             # drain a preceding in-flight split copy per device before starting
             # another one.
-            if is_split_gather:
+            if is_split_gather and not _is_stream_capturing(self.torch):
                 dev_key, dev_lock, pending = self._split_copy_context(destination.device)
                 with dev_lock:
                     if dev_key in pending:
@@ -607,7 +619,7 @@ class TorchBufferRuntime:
         """Reuse an already resident linear window when its geometry is known."""
         if descriptor.detached_view:
             return None
-        if descriptor.split_dim == -1 and descriptor.affinity == die:
+        if descriptor.split_dim == -1 and (descriptor.affinity == die or _is_stream_capturing(self.torch)):
             return self.flat_view(descriptor.root, begin, end - begin)
         if descriptor.split_dim == 0 and _logical_contiguous(descriptor.root):
             root = descriptor.root
@@ -620,6 +632,11 @@ class TorchBufferRuntime:
         return None
 
     def synchronize(self, device):
+        if _is_stream_capturing(self.torch):
+            # During LPU graph capture, all staged copies and Triton launches
+            # execute in-order on the active capturing stream; host device sync
+            # is illegal and unnecessary.
+            return
         dev_key, dev_lock, pending = self._split_copy_context(device)
         with dev_lock:
             self.torch.lpu.synchronize(device)
