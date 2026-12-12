@@ -332,6 +332,8 @@ struct ConvertTritonGPUToLLVMPPU
                                       axisInfoAnalysis, benefit);
     mlir::triton::populateReduceOpToLLVMPatterns(typeConverter, patterns,
                                                  targetInfo, benefit);
+    mlir::triton::ppu::populateReduceOpToLLVMPatterns(typeConverter, targetInfo,
+                                                      patterns, benefit);
     mlir::triton::populateScanOpToLLVMPatterns(typeConverter, patterns,
                                                targetInfo, benefit);
     mlir::triton::populateGatherOpToLLVMPatterns(typeConverter, patterns,
@@ -367,6 +369,7 @@ struct ConvertTritonGPUToLLVMPPU
         typeConverter, patterns, computeCapability, benefit);
     mlir::triton::populateInstrumentationToLLVMPatterns(
         typeConverter, targetInfo, patterns, benefit);
+    mlir::triton::ppu::tagInterReduceSubgroupBarriers(mod);
 
     TritonLLVMConversionTarget convTarget(*context);
     if (failed(applyPartialConversion(mod, convTarget, std::move(patterns))))

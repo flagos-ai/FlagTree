@@ -93,6 +93,11 @@ public:
 
   int getComputeCapability() const { return computeCapability; }
 
+  // Emit a subgroup-scoped shared-memory barrier when warp subgroups access
+  // disjoint scratch slices. Returns false if unsupported.
+  bool subgroupBarrier(Location loc, RewriterBase &rewriter, Value subgroupId,
+                       unsigned numSubgroupThreads) const;
+
 private:
   int computeCapability;
 };
