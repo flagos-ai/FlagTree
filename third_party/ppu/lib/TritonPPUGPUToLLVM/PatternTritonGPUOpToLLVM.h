@@ -81,6 +81,13 @@ void populateClampFOpToLLVMPattern(LLVMTypeConverter &typeConverter,
                                    int computeCapability,
                                    PatternBenefit benefit);
 
+void populateReduceOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
+                                    const TargetInfo &targetInfo,
+                                    RewritePatternSet &patterns,
+                                    PatternBenefit benefit);
+
+void tagInterReduceSubgroupBarriers(ModuleOp mod);
+
 } // namespace ppu
 } // namespace triton
 } // namespace mlir

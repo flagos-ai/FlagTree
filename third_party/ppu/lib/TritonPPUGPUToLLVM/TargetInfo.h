@@ -42,11 +42,6 @@ public:
   void barrier(Location loc, RewriterBase &rewriter,
                bool isWarpSync = false) const override;
 
-  bool preferDirectInterWarpReduceGather() const override { return true; }
-
-  bool subgroupBarrier(Location loc, RewriterBase &rewriter, Value subgroupId,
-                       unsigned numSubgroupThreads) const override;
-
   void storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
                     std::optional<Value> ctaId, Value val,
                     Value pred) const override;
@@ -97,6 +92,11 @@ public:
   bool supportVectorizedAtomics() const override;
 
   int getComputeCapability() const { return computeCapability; }
+
+  // Emit a subgroup-scoped shared-memory barrier when warp subgroups access
+  // disjoint scratch slices. Returns false if unsupported.
+  bool subgroupBarrier(Location loc, RewriterBase &rewriter, Value subgroupId,
+                       unsigned numSubgroupThreads) const;
 
 private:
   int computeCapability;
