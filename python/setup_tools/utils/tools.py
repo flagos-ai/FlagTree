@@ -234,6 +234,9 @@ class DownloadManager:
             try:
                 repo = git.Repo.clone_from(module.url, module.dst_path)
                 if module.commit_id:
+                    if module.name == "flagmega":
+                        # A validation pin may be reachable only from a pull request ref.
+                        repo.git.fetch("--no-tags", "origin", module.commit_id)
                     repo.git.checkout(module.commit_id)
                 return True
             except git.GitCommandError:
@@ -248,6 +251,9 @@ class DownloadManager:
             try:
                 subprocess.run(["git", "clone", module.url, module.dst_path], check=True)
                 if has_specialization_commit:
+                    if module.name == "flagmega":
+                        subprocess.run(["git", "fetch", "--no-tags", "origin", module.commit_id], cwd=module.dst_path,
+                                       check=True)
                     subprocess.run(["git", "checkout", module.commit_id], cwd=module.dst_path, check=True)
                 return True
             except subprocess.CalledProcessError:
