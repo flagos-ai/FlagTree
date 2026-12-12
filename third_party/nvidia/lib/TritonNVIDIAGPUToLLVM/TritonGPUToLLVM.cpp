@@ -368,6 +368,28 @@ bool NVIDIA::canSkipBarSync(Operation *before, Operation *after) {
       isa<triton::nvidia_gpu::WaitBarrierOp>(after))
     return false;
 
+#ifdef __TLE__
+  // Skip only the default elected-arrive pattern on the same barrier.
+  // Predicates, participant arrives, release fences, and other barriers keep
+  // the CTA rendezvous.
+  if (auto arrive = dyn_cast<triton::nvidia_gpu::ArriveBarrierOp>(before)) {
+    if (arrive.getPred() || arrive.getParticipantArrive() ||
+        arrive.getReleaseFence())
+      return false;
+    if (auto wait = dyn_cast<triton::nvidia_gpu::WaitBarrierOp>(after)) {
+      if (wait.getPred() || arrive.getAlloc() != wait.getAlloc())
+        return false;
+      return true;
+    }
+    if (auto next = dyn_cast<triton::nvidia_gpu::ArriveBarrierOp>(after)) {
+      if (next.getPred() || next.getParticipantArrive() ||
+          next.getReleaseFence() || arrive.getAlloc() != next.getAlloc())
+        return false;
+      return true;
+    }
+  }
+#endif
+
   // Even though WaitBarrierOp, AsyncTMACopyGlobalToLocalOp and
   // AsyncTMACopyGlobalToLocalOp read and write to the mbarrier allocation it is
   // valid for them to happen in different order on different threads, therefore
