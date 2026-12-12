@@ -17,6 +17,7 @@ try:
 except ImportError:
     enable_mctle = False
 from triton import knobs
+from flagtree import _flagprism
 
 from dataclasses import dataclass, field
 import functools
@@ -253,6 +254,8 @@ class MACAOptions:
 
 
 class MACABackend(BaseBackend):
+    optimized_llvm_transform_version = 1  # FlagPrism: supports inserting probes into optimized LLVM IR.
+    instrumentation = None
 
     @staticmethod
     def supports_target(target: GPUTarget):
@@ -468,6 +471,9 @@ class MACABackend(BaseBackend):
     @staticmethod
     def make_llir(src, metadata, options, capability):
         mlir_opt_path = knobs.metax.mlir_opt_path
+        # FlagPrism: keep source lines through MLIR optimization so LLVM probes can refer back to Triton.
+        if _flagprism.is_recording_hook(MACABackend.instrumentation):
+            mlir_opt_path += " --mlir-print-debuginfo"
         opted_mlir = metax.mlir_opt(src, mlir_opt_path)
         mlir_translate_path = knobs.metax.mlir_translate_path
         llir = metax.translate_mlir_to_llir(opted_mlir, mlir_translate_path)
@@ -477,6 +483,9 @@ class MACABackend(BaseBackend):
             assert maca_path, "Not found MACA_PATH"
             llir = metax.link_extern_libs(llir, paths, maca_path)
         metadata["name"] = maca_get_kernel_name(llir)
+        # FlagPrism: insert probes after linking the device libraries.
+        if _flagprism.is_recording_hook(MACABackend.instrumentation):
+            llir = _flagprism.transform_optimized_llvm(MACABackend.instrumentation, llir, metadata)
         return llir
 
     @staticmethod
