@@ -183,9 +183,12 @@ static bool mayWriteGlobalMemory(Operation *op) {
       continue;
     SideEffects::Resource *resource = effect.getResource();
     // Writes to shared memory do not change what a global load returns.
-    if (resource == ttg::SharedMemory::get() ||
-        resource == tt::SharedMemory::get())
+    if (resource == ttg::SharedMemory::get())
       continue;
+#if !defined(USE_MACA) || defined(__MCTLE__)
+    if (resource == tt::SharedMemory::get())
+      continue;
+#endif
     return true;
   }
   return false;

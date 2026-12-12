@@ -21,10 +21,9 @@ if(NOT FLAGTREE_BACKEND)
   )
 endif()
 
-# The pass definition is only emitted by tablegen when
-# __FLAGTREE_PIPELINE_ENHANCE__ is defined (see cmake/FlagTreeOptions.cmake).
+# Match the merge pass registration in Passes.td.
 set(TritonGPUTransformsPipelineEnhanceSources)
-if(NOT FLAGTREE_BACKEND)
+if(NOT FLAGTREE_BACKEND OR FLAGTREE_BACKEND STREQUAL "metax")
   list(APPEND TritonGPUTransformsPipelineEnhanceSources
     Pipeliner/MergeDuplicateLoads.cpp
   )

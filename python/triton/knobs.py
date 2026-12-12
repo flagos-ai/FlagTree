@@ -650,6 +650,7 @@ class hcu_knobs(base_knobs):
 
 # flagtree metax
 class metax_knobs(base_knobs):
+    pipeline_enhance: env_bool = env_bool("FLAGTREE_PIPELINE_ENHANCE", True)
     maca_path = env_str("MACA_PATH", "/opt/maca/").get()
     use_maca: bool = maca_path is not None and os.path.exists(maca_path)
     # compiler related path
