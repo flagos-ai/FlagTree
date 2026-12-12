@@ -291,7 +291,10 @@ def save_state(state_path: Path, state: dict) -> None:
 FLAGTREE_URL = "https://github.com/flagos-ai/FlagTree.git"
 DEFAULT_FLAGGEMS_URL = "https://github.com/flagos-ai/FlagGems.git"
 DEFAULT_FLAGGEMS_VLLM_URL = "https://github.com/flagos-ai/FlagGems-vllm.git"
-FLAGTREE_PIP_NAME = "flagtree"
+# FlagTree is published as the `triton` distribution (it owns that import name);
+# `flagtree` is the legacy name, still in use on branches that have not migrated.
+# This action is referenced as @main from every branch, so handle both.
+FLAGTREE_PIP_NAMES = ("triton", "flagtree")
 
 # Shell used for every user-supplied command.  /bin/sh is dash on Debian/Ubuntu
 # and lacks bash builtins such as `source`, which --pre-command relies on.
@@ -418,20 +421,22 @@ def _run(cmd: str, cwd=None, env=None, check: bool = True, label: str = ""):
 
 
 def _current_flagtree_version() -> Optional[str]:
-    """Return the installed flagtree package version, or None."""
-    try:
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "show", FLAGTREE_PIP_NAME],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            return None
-        for line in result.stdout.splitlines():
-            if line.startswith("Version:"):
-                return line.split(":", 1)[1].strip()
-    except Exception:
-        pass
+    """Return the installed FlagTree package version, or None."""
+    for name in FLAGTREE_PIP_NAMES:
+        try:
+            result = subprocess.run(
+                [sys.executable, "-m", "pip", "show", name],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode != 0:
+                continue
+            for line in result.stdout.splitlines():
+                if line.startswith("Version:"):
+                    # Keep the bare version: it is recorded as `installed_version`.
+                    return line.split(":", 1)[1].strip()
+        except Exception:
+            continue
     return None
 
 
@@ -516,10 +521,10 @@ def _clone_repo(url: str, ref: str, dest: Path, label: str, max_retries: int = 5
 
 
 def _uninstall_flagtree() -> None:
-    """Remove the installed flagtree package and leftover triton directory."""
-    info("Uninstalling existing flagtree pip package…")
+    """Remove the installed FlagTree package and leftover triton directory."""
+    info("Uninstalling existing FlagTree pip package…")
     _run(
-        f"{sys.executable} -m pip uninstall -y {FLAGTREE_PIP_NAME} "
+        f"{sys.executable} -m pip uninstall -y {' '.join(FLAGTREE_PIP_NAMES)} "
         f"--break-system-packages 2>&1 || true",
         label="uninstall",
         check=False,
@@ -558,7 +563,8 @@ def _build_flagtree(flagtree_dir: Path, backend: str, build_command: str, env: d
 
     version = _current_flagtree_version()
     if version is None:
-        raise RuntimeError("FlagTree build finished but `pip show flagtree` found no package.")
+        raise RuntimeError("FlagTree build finished but `pip show` found none of "
+                           f"{', '.join(FLAGTREE_PIP_NAMES)}.")
     info(f"FlagTree installed: {version}")
     return version
 

@@ -29,6 +29,7 @@ from pathlib import Path
 import hashlib
 from distutils.sysconfig import get_python_lib
 from . import utils
+from . import version
 import importlib.util
 import importlib.metadata
 from typing import List, Tuple
@@ -50,17 +51,14 @@ def get_console_colors() -> Tuple[str, str]:
     return "\033[1;33m", "\033[0m"
 
 
-def get_flagtree_version(git_commit_hash_fn):
-    pypi_key_md5 = "ed98ae2a2ba0429b189537c0d3dbef43"
-    key = os.environ.get("FLAGTREE_PYPI_KEY", "")
-    flagtree_ver = os.environ.get("FLAGTREE_WHEEL_VERSION", "")
-    if flagtree_ver:
-        if hashlib.md5(key.encode()).hexdigest() == pypi_key_md5:
-            return flagtree_ver
-        return flagtree_ver + git_commit_hash_fn().replace("+", ".")
-    if flagtree_backend:
-        return "0.8.0+" + flagtree_backend + git_commit_hash_fn().replace("+", ".")
-    return "0.8.0" + git_commit_hash_fn()
+def get_flagtree_version(git_commit_hash_fn=None):
+    # Composition lives in version.py so CI can ask for the same string without
+    # importing this module (which downloads dependencies at import time).
+    return version.get_flagtree_version(git_commit_hash_fn)
+
+
+def get_wheel_name():
+    return version.get_wheel_name()
 
 
 def get_long_description():
@@ -885,24 +883,6 @@ def write_backend_site_pth(dest_dir):
     hook_call = get_hook_instance("write_site_pth")
     if hook_call:
         hook_call(dest_dir)
-
-
-def uninstall_triton():
-    is_bdist_wheel = any(cmd in sys.argv for cmd in ['bdist_wheel', 'egg_info', 'sdist'])
-    if is_bdist_wheel:
-        return
-    try:
-        import pkg_resources
-        import subprocess
-        try:
-            pkg_resources.get_distribution('triton')
-            print("Detected existing 'triton' package. Uninstalling to avoid conflicts...")
-            subprocess.check_call([sys.executable, "-m", "pip", "uninstall", "-y", "triton"])
-            print("Successfully uninstalled 'triton'.")
-        except pkg_resources.DistributionNotFound:
-            print("'triton' package not found, no need to uninstall.")
-    except Exception as e:
-        print(f"Warning: Failed to check/uninstall triton: {e}")
 
 
 offline_handler = utils.OfflineBuildManager()

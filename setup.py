@@ -858,7 +858,6 @@ class plugin_bdist_wheel(bdist_wheel):
 class plugin_develop(develop):
 
     def run(self):
-        helper.uninstall_triton()  # flagtree
         add_links(external_only=False)
         helper.write_flagtree_backend_file()  # flagtree
         super().run()
@@ -882,7 +881,6 @@ class plugin_egg_info(egg_info):
 class plugin_install(install):
 
     def run(self):
-        helper.uninstall_triton()  # flagtree
         add_links(external_only=True)
         super().run()
 
@@ -952,7 +950,10 @@ PYTHON_CLASSIFIERS = [
 CLASSIFIERS = BASE_CLASSIFIERS + PYTHON_CLASSIFIERS
 
 setup(
-    name=os.environ.get("FLAGTREE_WHEEL_NAME", "flagtree"),
+    # flagtree: published as the `triton` distribution so pip replaces an
+    # upstream Triton instead of overwriting it, and so `Requires-Dist: triton`
+    # (torch, vLLM) is satisfied. See python/setup_tools/version.py.
+    name=helper.get_wheel_name(),
     version=helper.get_flagtree_version(get_git_commit_hash),
     author="FlagOS",
     author_email="contact@flagos.io",

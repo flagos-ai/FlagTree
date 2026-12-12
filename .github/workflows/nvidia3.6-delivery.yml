@@ -119,28 +119,27 @@ jobs:
           unset FLAGTREE_BACKEND  # nvidia
           WHL_VER=${{ inputs.WHL_VER }}
           PYTHON_VER=${{ inputs.PYTHON_VER }}
-          if [[ "${TRITON_VER}" == "3.6" ]]; then
-            export FLAGTREE_WHEEL_VERSION="${WHL_VER}"
-          else
-            BACKEND=${{ inputs.BACKEND }}  # nvidia
-            export FLAGTREE_WHEEL_VERSION="${WHL_VER}+${BACKEND}${CHIP}${TRITON_VER}"  # nvidia
-          fi
+          { export FLAGTREE_PYPI_KEY=${{ inputs.FLAGTREE_PYPI_KEY }}; } 2>/dev/null
+          export FLAGTREE_RELEASE_VERSION="${WHL_VER}"
+          export FLAGTREE_CHIP="${CHIP}"
+          FLAGTREE_WHEEL_NAME=$(python${PYTHON_VER} python/setup_tools/version.py --name)
+          FLAGTREE_WHEEL_VERSION=$(python${PYTHON_VER} python/setup_tools/version.py --version)
+          export FLAGTREE_WHEEL_NAME FLAGTREE_WHEEL_VERSION
 
           unset https_proxy http_proxy all_proxy
           RES="--index-url=https://resource.flagos.net/repository/flagos-pypi-hosted/simple"
-          if python${PYTHON_VER} -m pip download --no-deps "flagtree===${FLAGTREE_WHEEL_VERSION}" -d . $RES >/dev/null 2>&1; then
-            echo "❌ flagtree===${FLAGTREE_WHEEL_VERSION} already exists!"
+          if python${PYTHON_VER} -m pip download --no-deps "${FLAGTREE_WHEEL_NAME}===${FLAGTREE_WHEEL_VERSION}" -d . $RES >/dev/null 2>&1; then
+            echo "❌ ${FLAGTREE_WHEEL_NAME}===${FLAGTREE_WHEEL_VERSION} already exists!"
             exit 1
           else
-            echo "✅ flagtree===${FLAGTREE_WHEEL_VERSION} does not exist, proceed to build"
+            echo "✅ ${FLAGTREE_WHEEL_NAME}===${FLAGTREE_WHEEL_VERSION} does not exist, proceed to build"
           fi
           source ~/env.sh
 
           rm -rf ./build ./*.egg-info
-          { export FLAGTREE_PYPI_KEY=${{ inputs.FLAGTREE_PYPI_KEY }}; } 2>/dev/null
           # export TRITON_APPEND_CMAKE_ARGS="-DCMAKE_BUILD_TYPE=Release"
           MAX_JOBS=32 python${PYTHON_VER} setup.py bdist_wheel -d ~/dist-flagtree
-          env | grep -E '^(FLAGTREE_WHEEL_VERSION)=' >> $GITHUB_ENV || true
+          env | grep -E '^(FLAGTREE_WHEEL_NAME|FLAGTREE_WHEEL_VERSION)=' >> $GITHUB_ENV || true
 
       - name: FlagTree push tag
         shell: bash
@@ -179,11 +178,18 @@ jobs:
         shell: bash
         run: |
           set -x
-          PLATFORM=${{ inputs.PLATFORM }}
           PYTHON_VER=${{ inputs.PYTHON_VER }}
           CP_VER=$(printf '%s' "$PYTHON_VER" | tr -d '.')
-          FLAGTREE_WHL="flagtree-${FLAGTREE_WHEEL_VERSION}-cp${CP_VER}-cp${CP_VER}-linux_${PLATFORM}.whl"
           pushd ~/dist-flagtree
+          shopt -s nullglob
+          # Match the wheel setuptools actually wrote instead of re-deriving its
+          # name: the abi/platform tags are not the same for every backend.
+          CANDIDATES=("${FLAGTREE_WHEEL_NAME}-${FLAGTREE_WHEEL_VERSION}-cp${CP_VER}-"*.whl)
+          if [ ${#CANDIDATES[@]} -ne 1 ]; then
+            echo "❌ expected one ${FLAGTREE_WHEEL_NAME}-${FLAGTREE_WHEEL_VERSION} cp${CP_VER} wheel, got: ${CANDIDATES[*]:-none}"
+            exit 1
+          fi
+          FLAGTREE_WHL="${CANDIDATES[0]}"
           twine check ${FLAGTREE_WHL}
           echo "Upload ${FLAGTREE_WHL}"
           bash upload_flagtree_whl.sh "${FLAGTREE_WHL}"

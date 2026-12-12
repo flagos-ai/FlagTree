@@ -8,11 +8,20 @@
 # Usage:
 #   ./packaging/build-helpers/fetch-wheel.sh <backend> <version> <outdir>
 #
-# <version> is the upstream version without a local segment, e.g. 0.7.0; the
-# published file carries the backend and chip generation as a PEP 440 local
-# version, e.g. flagtree-0.7.0+metax3.6-cp312-cp312-linux_x86_64.whl. The
-# highest local version matching this interpreter and architecture wins;
-# FLAGTREE_WHEEL_LOCAL pins one explicitly (e.g. metax3.6).
+# <version> is the FlagTree release, e.g. 0.8.0. Two published layouts are
+# accepted, in this order:
+#
+#   triton-3.6.0+flagtree0.8.0.metax-cp312-cp312-linux_x86_64.whl
+#       current: FlagTree is published as the `triton` distribution, with the
+#       Triton line as the public version and the FlagTree release, backend and
+#       chip in the PEP 440 local label.
+#   flagtree-0.7.0+metax3.6-cp312-cp312-linux_x86_64.whl
+#       released before the rename: the `flagtree` distribution, with the
+#       FlagTree release as the public version.
+#
+# The highest match for this interpreter and architecture wins;
+# FLAGTREE_WHEEL_LOCAL pins a local label explicitly (e.g. flagtree0.8.0.metax,
+# or metax3.6 for the legacy layout).
 #
 # Environment:
 #   FLAGTREE_PYPI_INDEX    index to read (default: the FlagOS hosted index)
@@ -45,28 +54,51 @@ case "$(uname -m)" in
     *)       echo "ERROR: no FlagTree wheels are published for $(uname -m)" >&2; exit 1 ;;
 esac
 
-echo ">>> Looking for flagtree ${VERSION}+${BACKEND}* ${py_tag} ${plat_tag} in ${INDEX}"
+echo ">>> Looking for a ${BACKEND} wheel for FlagTree ${VERSION} (${py_tag} ${plat_tag}) in ${INDEX}"
 listing="$(mktemp)"
 trap 'rm -f "${listing}"' EXIT
-curl -fsSL --retry 3 --retry-delay 5 "${INDEX}/flagtree/" > "${listing}"
 
-local_re="${FLAGTREE_WHEEL_LOCAL:-${BACKEND}[0-9.]*}"
-# Each link is <a href="../../packages/flagtree/<ver>/<file>#sha256=<digest>" ...>.
-# Sorting by -V puts the highest chip generation last (tsingmicro3.3 before
-# tsingmicro3.6); the version itself is fixed by the caller.
-match="$(grep -oE "\.\./\.\./packages/flagtree/[^\"#]+/flagtree-${VERSION}\+${local_re}-${py_tag}-${py_tag}-${plat_tag}\.whl#sha256=[0-9a-f]+" \
-            "${listing}" | sort -V | tail -1 || true)"
+version_re="${VERSION//./\\.}"
+# Each link is <a href="../../packages/<project>/<ver>/<file>#sha256=<digest>" ...>.
+# Sorting by -V puts the highest Triton line and chip generation last
+# (tsingmicro3.3 before tsingmicro3.6); the FlagTree release is fixed by the
+# caller. The current layout is tried first so a rebuilt wheel wins over one
+# published before the rename.
+match=""
+project=""
+for candidate in triton flagtree; do
+    if [ "${candidate}" = "triton" ]; then
+        local_re="${FLAGTREE_WHEEL_LOCAL:-flagtree${version_re}\.${BACKEND}[0-9a-z.]*}"
+        file_re="triton-[0-9][^+\"]*\+${local_re}"
+    else
+        local_re="${FLAGTREE_WHEEL_LOCAL:-${BACKEND}[0-9.]*}"
+        file_re="flagtree-${version_re}\+${local_re}"
+    fi
+    curl -fsSL --retry 3 --retry-delay 5 "${INDEX}/${candidate}/" > "${listing}" || continue
+    match="$(grep -oE "\.\./\.\./packages/${candidate}/[^\"#]+/${file_re}-${py_tag}-${py_tag}-${plat_tag}\.whl#sha256=[0-9a-f]+" \
+                "${listing}" | sort -V | tail -1 || true)"
+    if [ -n "${match}" ]; then
+        project="${candidate}"
+        break
+    fi
+done
 if [ -z "${match}" ]; then
-    echo "ERROR: no flagtree-${VERSION}+${BACKEND}*-${py_tag}-${py_tag}-${plat_tag}.whl in ${INDEX}" >&2
-    echo "       published wheels for ${VERSION}:" >&2
-    grep -oE "flagtree-${VERSION}[^\"<]*\.whl" "${listing}" | sort -u | sed 's/^/         /' >&2
+    echo "ERROR: no ${BACKEND} wheel for FlagTree ${VERSION} (${py_tag} ${plat_tag}) in ${INDEX}" >&2
+    echo "       wheels published for ${VERSION}:" >&2
+    for candidate in triton flagtree; do
+        {
+            curl -fsSL --retry 3 --retry-delay 5 "${INDEX}/${candidate}/" 2>/dev/null |
+                grep -oE "${candidate}-[^\"<]*${version_re}[^\"<]*\.whl" | sort -u | sed 's/^/         /' >&2
+        } || true
+    done
     exit 1
 fi
 
 path="${match%#sha256=*}"
 digest="${match##*#sha256=}"
 file="$(basename "${path}")"
-# The index is served under <index>/flagtree/, the packages one level above it.
+# The index is served under <index>/<project>/, the packages one level above it.
+echo ">>> matched under ${project}/"
 url="${INDEX%/simple}/${path#../../}"
 
 mkdir -p "${OUTDIR}"

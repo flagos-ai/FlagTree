@@ -167,15 +167,26 @@ General building and installation procedure (Recommended for environments with g
 ```shell
 # Set FLAGTREE_BACKEND using the backend name from the table above
 export FLAGTREE_BACKEND=${backend_name}  # Do not set it on nvidia
-python3 -m pip install . --no-build-isolation -v  # Install flagtree and uninstall triton
+python3 -m pip install . --no-build-isolation -v
 ```
 
-After installing `flagtree`, you can check it with:
+FlagTree provides the `triton` import namespace, so it is published as the `triton`
+distribution: pip replaces an already installed upstream Triton instead of
+overwriting its files, and `Requires-Dist: triton==<x.y.z>` (carried by torch and
+vLLM) is satisfied without pulling upstream Triton back in on top of FlagTree.
+
+After installing, you can check it with:
 
 ```shell
-python3 -m pip show flagtree
+python3 -m pip show triton  # Version reads <triton-line>+flagtree<release>[.<backend>]
 python3 -c 'import triton; print(triton.__path__)'
 ```
+
+If a previous install left a second distribution owning the same files -- a
+`flagtree`-named wheel from before the rename, or a `pytorch-triton*` nightly --
+`import triton` fails with the list of conflicting distributions and the
+`pip uninstall` command to run. Set `FLAGTREE_ALLOW_MIXED_TRITON=1` to downgrade
+that error to a warning.
 
 To fetch the pinned [FlagMega](https://github.com/flagos-ai/FlagMega) source during the build and install it as a separate package:
 
