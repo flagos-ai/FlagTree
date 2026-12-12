@@ -252,8 +252,8 @@ class DownloadManager:
                 subprocess.run(["git", "clone", module.url, module.dst_path], check=True)
                 if has_specialization_commit:
                     if module.name == "flagmega":
-                        subprocess.run(["git", "fetch", "--no-tags", "origin", module.commit_id],
-                                       cwd=module.dst_path, check=True)
+                        subprocess.run(["git", "fetch", "--no-tags", "origin", module.commit_id], cwd=module.dst_path,
+                                       check=True)
                     subprocess.run(["git", "checkout", module.commit_id], cwd=module.dst_path, check=True)
                 return True
             except subprocess.CalledProcessError:
