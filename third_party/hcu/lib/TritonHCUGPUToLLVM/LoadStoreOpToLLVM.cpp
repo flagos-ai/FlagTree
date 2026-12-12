@@ -6,17 +6,32 @@
 #include "TDMUtility.h"
 #include "TargetInfo.h"
 #include "Utility.h"
+#include "WarpSpecializeUtils.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Dominance.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Types.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SmallBitVector.h"
+#include "llvm/ADT/TypeSwitch.h"
+
+#include <algorithm>
+#include <functional>
+#include <memory>
 
 using namespace mlir;
 using namespace mlir::triton::gpu;
@@ -30,6 +45,377 @@ using ::mlir::triton::HCU::ISAFamily;
 
 namespace {
 
+// A masked raw buffer load already returns all-zero bits for the OOB
+// sentinel. Recognize the original constant before unpack/insert-element
+// construction hides it from BufferEmitter's LLVM constant matcher. Only an
+// explicit all-bit-zero constant qualifies: -0, NaNs, mixed values and unknown
+// SSA values keep their original fallback selects. No mask fact is inferred.
+static bool isAllZeroBitsConstant(Value value) {
+  Attribute attr;
+  if (!value || !matchPattern(value, m_Constant(&attr)))
+    return false;
+  if (auto integer = dyn_cast<IntegerAttr>(attr))
+    return integer.getValue().isZero();
+  if (auto real = dyn_cast<FloatAttr>(attr))
+    return real.getValue().bitcastToAPInt().isZero();
+  if (auto integers = dyn_cast<DenseIntElementsAttr>(attr))
+    return integers.isSplat() && integers.getSplatValue<APInt>().isZero();
+  if (auto reals = dyn_cast<DenseFPElementsAttr>(attr))
+    return reals.isSplat() &&
+           reals.getSplatValue<APFloat>().bitcastToAPInt().isZero();
+  return false;
+}
+
+static Value peelBufferMaskAggregate(Value value);
+
+// Prove only explicit scalar integer uniformity. In particular, a scalar
+// LLVM type, a load result, and an arbitrary PHI are not uniformity proofs.
+// The CF recurrence case is the ordinary SCF-to-CF integer induction schema:
+// one dominating initial edge and one backedge with uniform arithmetic and
+// control. No warp-specialization marker or matrix configuration is used.
+static bool isRematerializationUniform(Value root,
+                                       bool loopCycleControlsOnly = false) {
+  DenseMap<Value, bool> memo;
+  llvm::SmallDenseSet<Value, 8> induction;
+  llvm::SmallDenseSet<Value, 64> active;
+  unsigned steps = 0;
+  auto arithmetic = [](Operation *op) {
+    // A defined unsigned quotient/remainder of CTA-uniform values remains
+    // uniform for every nonzero constant divisor, not just powers of two.
+    // This is a frontier proof: the existing division stays at its original
+    // position and is reused, never speculated or cloned at another lane.
+    if (isa<arith::DivUIOp, arith::RemUIOp, LLVM::UDivOp, LLVM::URemOp>(op)) {
+      APInt divisor;
+      return matchPattern(op->getOperand(1), m_ConstantInt(&divisor)) &&
+             !divisor.isZero();
+    }
+    return isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
+               arith::AndIOp, arith::OrIOp, arith::XOrIOp, arith::ShLIOp,
+               arith::ShRUIOp, arith::ShRSIOp, arith::ExtSIOp, arith::ExtUIOp,
+               arith::TruncIOp, arith::CmpIOp, arith::SelectOp,
+               LLVM::ConstantOp, LLVM::AddOp, LLVM::SubOp, LLVM::MulOp,
+               LLVM::AndOp, LLVM::OrOp, LLVM::XOrOp, LLVM::ShlOp, LLVM::LShrOp,
+               LLVM::AShrOp, LLVM::SExtOp, LLVM::ZExtOp, LLVM::TruncOp,
+               LLVM::ICmpOp, LLVM::SelectOp>(op);
+  };
+  std::function<bool(Value)> prove = [&](Value value) -> bool {
+    if (loopCycleControlsOnly) {
+      value = peelBufferMaskAggregate(value);
+      if (!value)
+        return false;
+    }
+    if (!isa<IntegerType>(value.getType()) || ++steps > 512)
+      return false;
+    if (induction.contains(value))
+      return true;
+    if (auto it = memo.find(value); it != memo.end())
+      return it->second;
+    if (!active.insert(value).second)
+      return false;
+    auto finish = [&](bool result) {
+      active.erase(value);
+      memo[value] = result;
+      return result;
+    };
+    if (auto arg = dyn_cast<BlockArgument>(value)) {
+      Block *block = arg.getOwner();
+      Operation *parent = block->getParentOp();
+      if (auto func = dyn_cast<LLVM::LLVMFuncOp>(parent)) {
+        auto marker = func->getAttrOfType<IntegerAttr>("nvvm.kernel");
+        if (block == &func.getBody().front() && triton::isKernel(func) &&
+            marker && marker.getValue().isOne())
+          return finish(true);
+      }
+      // Explicit capture is an identity edge, not a new uniformity fact.
+      if (auto parts = dyn_cast<WarpSpecializePartitionsOp>(parent)) {
+        if (block == &block->getParent()->front()) {
+          auto ws = parts.getParentOp();
+          return finish(arg.getArgNumber() < ws.getExplicitCaptures().size() &&
+                        prove(ws.getExplicitCaptures()[arg.getArgNumber()]));
+        }
+        // Non-entry region arguments are ordinary CFG values, not captures.
+      }
+      if (!block->hasNoPredecessors()) {
+        SmallVector<std::pair<Block *, Value>> incoming;
+        bool valid = true;
+        for (Block *pred : block->getPredecessors()) {
+          Operation *term = pred->getTerminator();
+          if (auto branch = dyn_cast<cf::BranchOp>(term)) {
+            incoming.emplace_back(pred,
+                                  branch.getDestOperands()[arg.getArgNumber()]);
+          } else if (auto branch = dyn_cast<LLVM::BrOp>(term)) {
+            incoming.emplace_back(pred,
+                                  branch.getDestOperands()[arg.getArgNumber()]);
+          } else {
+            valid = false;
+          }
+        }
+        if (valid && incoming.size() == 2) {
+          DominanceInfo dominance(parent);
+          auto a = incoming[0], b = incoming[1];
+          if (dominance.dominates(block, a.first))
+            std::swap(a, b);
+          // Exactly one initial edge and one actual backedge.
+          if (!dominance.dominates(block, a.first) &&
+              dominance.dominates(block, b.first) && prove(a.second)) {
+            induction.insert(value);
+            valid = prove(b.second);
+            // A recurrence depends on control that can return to its
+            // backedge. A divergent branch after the loop cannot change the
+            // induction value. Keep existing callers' conservative scope;
+            // buffer-mask factoring opts into the natural-cycle scope.
+            llvm::SmallPtrSet<Block *, 32> cycle;
+            if (loopCycleControlsOnly) {
+              SmallVector<Block *> reverse{b.first};
+              while (valid && !reverse.empty()) {
+                Block *cursor = reverse.pop_back_val();
+                if (!cycle.insert(cursor).second)
+                  continue;
+                if (cycle.size() > 64) {
+                  valid = false;
+                  break;
+                }
+                if (cursor == block)
+                  continue;
+                for (Block *pred : cursor->getPredecessors())
+                  if (pred->getParent() == block->getParent() &&
+                      dominance.dominates(block, pred))
+                    reverse.push_back(pred);
+              }
+              valid = valid && cycle.contains(block);
+            }
+            SmallVector<Block *> pending{block};
+            llvm::SmallPtrSet<Block *, 32> seen;
+            while (valid && !pending.empty()) {
+              Block *cursor = pending.pop_back_val();
+              if (!seen.insert(cursor).second)
+                continue;
+              if (seen.size() > 64) {
+                valid = false;
+                break;
+              }
+              Operation *term = cursor->getTerminator();
+              if (auto branch = dyn_cast<cf::CondBranchOp>(term))
+                valid = prove(branch.getCondition());
+              else if (auto branch = dyn_cast<LLVM::CondBrOp>(term))
+                valid = prove(branch.getCondition());
+              else if (!isa<cf::BranchOp, LLVM::BrOp>(term))
+                valid = term->getNumSuccessors() == 0;
+              for (Block *next : cursor->getSuccessors())
+                if (next != block && next->getParent() == block->getParent() &&
+                    dominance.dominates(block, next) &&
+                    (!loopCycleControlsOnly || cycle.contains(next)))
+                  pending.push_back(next);
+            }
+            induction.erase(value);
+            return finish(valid);
+          }
+        }
+      }
+      return finish(false);
+    }
+    Operation *op = value.getDefiningOp();
+    if (!op || op->getNumRegions() || op->getNumSuccessors() ||
+        op->getNumResults() != 1)
+      return finish(false);
+    StringRef name = op->getName().getStringRef();
+    if (isa<triton::GetProgramIdOp, triton::GetNumProgramsOp>(op) ||
+        name == "rocdl.workgroup.id.x" || name == "rocdl.workgroup.id.y" ||
+        name == "rocdl.workgroup.id.z" || name == "rocdl.grid.size.x" ||
+        name == "rocdl.grid.size.y" || name == "rocdl.grid.size.z")
+      return finish(true);
+    return finish(arithmetic(op) && llvm::all_of(op->getOperands(), prove));
+  };
+  return prove(root);
+}
+
+// Factor a proved uniform Boolean conjunct out of a raw-buffer load mask.
+// NUM_RECORDS=0 suppresses the same accesses as the existing OOB offset,
+// without making the per-lane address depend on a loop-uniform condition.
+// Keep the original vector length, offsets, and nonuniform mask conjuncts.
+// This deliberately reuses the existing integer/CFG uniformity proof: a
+// scalar LLVM type, an arbitrary PHI, or a lane/load result is insufficient.
+static Value peelBufferMaskAggregate(Value value) {
+  unsigned steps = 0;
+  while (true) {
+    // Tensor splats currently introduce same-type integer bitcasts. They
+    // are identity edges, not additional uniformity facts.
+    if (auto cast = value.getDefiningOp<LLVM::BitcastOp>()) {
+      if (cast.getArg().getType() != value.getType() ||
+          !isa<IntegerType>(value.getType()) || ++steps > 512)
+        return {};
+      value = cast.getArg();
+      continue;
+    }
+    auto extract = value.getDefiningOp<LLVM::ExtractValueOp>();
+    if (!extract)
+      return value;
+    auto position = extract.getPosition();
+    auto type =
+        dyn_cast<LLVM::LLVMStructType>(extract.getContainer().getType());
+    if (position.size() != 1 || !type || type.isOpaque() || position[0] < 0 ||
+        position[0] >= type.getBody().size() ||
+        type.getBody()[position[0]] != value.getType())
+      return {};
+    Value container = extract.getContainer();
+    while (true) {
+      if (++steps > 512)
+        return {};
+      auto insert = container.getDefiningOp<LLVM::InsertValueOp>();
+      if (!insert || insert.getPosition().size() != 1 ||
+          insert.getContainer().getType() != type || insert.getType() != type)
+        return {};
+      int64_t field = insert.getPosition()[0];
+      if (field < 0 || field >= type.getBody().size() ||
+          insert.getValue().getType() != type.getBody()[field])
+        return {};
+      if (field == position[0]) {
+        value = insert.getValue();
+        break;
+      }
+      container = insert.getContainer();
+    }
+  }
+}
+
+static Value findUniformBufferMaskFactor(Value value, unsigned depth = 0) {
+  if (!value || !value.getType().isInteger(1) || depth > 32)
+    return {};
+  value = peelBufferMaskAggregate(value);
+  if (!value)
+    return {};
+  Attribute constant;
+  if (matchPattern(value, m_Constant(&constant)))
+    return {};
+  if (isRematerializationUniform(value, /*loopCycleControlsOnly=*/true))
+    return value;
+  Operation *op = value.getDefiningOp();
+  if (!op || !isa<arith::AndIOp, LLVM::AndOp>(op))
+    return {};
+  if (Value factor = findUniformBufferMaskFactor(op->getOperand(0), depth + 1))
+    return factor;
+  return findUniformBufferMaskFactor(op->getOperand(1), depth + 1);
+}
+
+static bool collectBufferMaskResidual(Value value, Value factor,
+                                      SmallVectorImpl<Value> &residual,
+                                      bool &found, unsigned depth = 0) {
+  if (depth > 32 || !value.getType().isInteger(1))
+    return false;
+  // Unknown aggregates remain opaque residual predicates, never proof roots.
+  if (Value peeled = peelBufferMaskAggregate(value))
+    value = peeled;
+  if (value == factor) {
+    found = true;
+    return true;
+  }
+  Operation *op = value.getDefiningOp();
+  if (op && isa<arith::AndIOp, LLVM::AndOp>(op))
+    return collectBufferMaskResidual(op->getOperand(0), factor, residual, found,
+                                     depth + 1) &&
+           collectBufferMaskResidual(op->getOperand(1), factor, residual, found,
+                                     depth + 1);
+  residual.push_back(value);
+  return true;
+}
+
+static bool factorUniformBufferLoadMask(ConversionPatternRewriter &rewriter,
+                                        Location loc, Value &resource,
+                                        SmallVectorImpl<Value> &maskElems,
+                                        unsigned vec) {
+  if (maskElems.empty())
+    return false;
+  Value factor = findUniformBufferMaskFactor(maskElems.front());
+  auto descriptor = resource.getDefiningOp<ROCDL::MakeBufferRsrcOp>();
+  if (!factor || !descriptor || descriptor->getNumOperands() != 4 ||
+      !descriptor->getOperand(2).getType().isInteger(64))
+    return false;
+
+  // All emitted transactions must contain the exact same proved factor.
+  // Plan first, so an unsupported predicate leaves the old lowering intact.
+  SmallVector<SmallVector<Value>> residuals;
+  for (unsigned i = 0; i < maskElems.size(); i += vec) {
+    SmallVector<Value> residual;
+    bool found = false;
+    if (!collectBufferMaskResidual(maskElems[i], factor, residual, found) ||
+        !found)
+      return false;
+    residuals.push_back(std::move(residual));
+  }
+
+  TritonLLVMOpBuilder b(loc, rewriter);
+  Value records = b.select(factor, descriptor->getOperand(2), b.int_val(64, 0));
+  resource = rewriter.createOrFold<ROCDL::MakeBufferRsrcOp>(
+      loc, resource.getType(), descriptor->getOperand(0),
+      descriptor->getOperand(1), records, descriptor->getOperand(3));
+  for (unsigned i = 0, j = 0; i < maskElems.size(); i += vec, ++j) {
+    Value pred = b.int_val(1, 1);
+    for (Value leaf : residuals[j])
+      pred = b.and_(pred, leaf);
+    maskElems[i] = pred;
+  }
+  return true;
+}
+
+// A deliberately small range proof for explicit offset terms. Bounds apply
+// to every tensor lane, independently of masks. Unknown arguments/loads/PHIs
+// and arithmetic that might wrap fall back to the existing offset lowering.
+static std::optional<uint64_t> getNonNegativeOffsetMax(Value value,
+                                                       unsigned depth = 0) {
+  if (depth > 16)
+    return std::nullopt;
+  auto ty = dyn_cast<IntegerType>(getElementTypeOrSelf(value.getType()));
+  if (!ty || (ty.getWidth() != 32 && ty.getWidth() != 64))
+    return std::nullopt;
+  constexpr uint64_t limit = INT32_MAX;
+  Attribute attr;
+  if (matchPattern(value, m_Constant(&attr))) {
+    if (auto integer = dyn_cast<IntegerAttr>(attr)) {
+      const APInt &v = integer.getValue();
+      if (!v.isNegative() && v.getActiveBits() <= 31)
+        return v.getZExtValue();
+    }
+    if (auto dense = dyn_cast<DenseIntElementsAttr>(attr)) {
+      if (dense.getNumElements() > 4096 && !dense.isSplat())
+        return std::nullopt;
+      uint64_t maximum = 0;
+      for (const APInt &v : dense.getValues<APInt>()) {
+        if (v.isNegative() || v.getActiveBits() > 31)
+          return std::nullopt;
+        maximum = std::max(maximum, v.getZExtValue());
+      }
+      return maximum;
+    }
+    return std::nullopt;
+  }
+  if (auto range = value.getDefiningOp<triton::MakeRangeOp>()) {
+    if (range.getStart() >= 0 && range.getEnd() > range.getStart())
+      return uint64_t(range.getEnd() - 1);
+  }
+  Operation *op = value.getDefiningOp();
+  if (!op)
+    return std::nullopt;
+  if (isa<triton::SplatOp, triton::ExpandDimsOp, triton::BroadcastOp,
+          ConvertLayoutOp, arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp>(op))
+    return getNonNegativeOffsetMax(op->getOperand(0), depth + 1);
+  if (!isa<arith::AddIOp, arith::MulIOp, arith::AndIOp>(op))
+    return std::nullopt;
+  auto a = getNonNegativeOffsetMax(op->getOperand(0), depth + 1);
+  auto b = getNonNegativeOffsetMax(op->getOperand(1), depth + 1);
+  // AND with any nonnegative bounded value clears the sign bit even when
+  // the other operand is unknown (including an arbitrary kernel argument).
+  if (isa<arith::AndIOp>(op))
+    return a && b ? std::min(*a, *b) : (a ? a : b);
+  if (!a || !b)
+    return std::nullopt;
+  if (isa<arith::AddIOp>(op) && *a <= limit - *b)
+    return *a + *b;
+  if (isa<arith::MulIOp>(op) && (!*b || *a <= limit / *b))
+    return *a * *b;
+  return std::nullopt;
+}
+
+#include "BufferAddressFacts.h"
 std::optional<const char *> getHCUGPUMemScopeStr(MemSyncScope scope) {
   switch (scope) {
   case MemSyncScope::GPU:
@@ -761,7 +1147,7 @@ struct BufferLoadOpConversion
 
     // Get the `other` value (if any)
     SmallVector<Value> otherElems;
-    if (llOther)
+    if (llOther && !isAllZeroBitsConstant(other))
       otherElems = unpackLLElements(loc, llOther, rewriter);
 
     // FIXME: Explicitly disable cache swizzling(introduced by oai commit
@@ -771,6 +1157,14 @@ struct BufferLoadOpConversion
     // Create the resource descriptor and then emit the buffer_load intrinsic(s)
     // Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr, llStride);
     Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr);
+    auto module = op->getParentOfType<ModuleOp>();
+    auto target = module->getAttrOfType<StringAttr>("ttg.target");
+    // Nonzero, negative-zero, and unknown fallback values retain the entire
+    // old predicate/select path. This optimization changes regular raw loads
+    // only; direct-to-LDS transfers and their synchronization are untouched.
+    if (mask && otherElems.empty() && target &&
+        target.getValue() == "hip:gfx936")
+      factorUniformBufferLoadMask(rewriter, loc, rsrcDesc, maskElems, vec);
     SmallVector<Value> loadedVals;
     Type vecTy = LLVM::getVectorType(valueElemTy, vec);
     for (size_t vecStart = 0; vecStart < numElems; vecStart += vec) {

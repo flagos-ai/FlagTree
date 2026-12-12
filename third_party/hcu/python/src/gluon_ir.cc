@@ -554,26 +554,37 @@ void init_gluon_ir(py::module &&m) {
       .def("create_async_copy_global_to_local",
            [](GluonOpBuilder &self, Value smem, Value pointer, Value mask,
               Value other, tt::CacheModifier cacheModifier,
-              tt::EvictionPolicy evictionPolicy, bool isVolatile) {
-             self.create<ttg::AsyncCopyGlobalToLocalOp>(
-                 pointer, smem, mask, other, cacheModifier, evictionPolicy,
-                 isVolatile);
+              tt::EvictionPolicy evictionPolicy, bool isVolatile) -> Value {
+             return self
+                 .create<ttg::AsyncCopyGlobalToLocalOp>(
+                     pointer, smem, mask, other, cacheModifier, evictionPolicy,
+                     isVolatile)
+                 .getToken();
            })
       .def("create_async_copy_mbarrier_arrive",
            [](GluonOpBuilder &self, Value mbarrier, bool incrementCount) {
              self.create<ttng::AsyncCopyMbarrierArriveOp>(mbarrier,
                                                           !incrementCount);
            })
-      .def("create_async_commit_group",
-           [](GluonOpBuilder &self) {
-             ValueRange tokens;
-             self.create<ttg::AsyncCommitGroupOp>(tokens);
+      .def(
+          "create_async_commit_group",
+          [](GluonOpBuilder &self, std::vector<Value> tokens) -> Value {
+            return self.create<ttg::AsyncCommitGroupOp>(ValueRange(tokens))
+                .getResult();
+          },
+          py::arg("tokens") = std::vector<Value>{})
+      .def("get_async_token_ty",
+           [](GluonOpBuilder &self) -> Type {
+             return ttg::AsyncTokenType::get(self.getContext());
            })
-      .def("create_async_wait_group",
-           [](GluonOpBuilder &self, int num) {
-             ValueRange tokens;
-             self.create<ttg::AsyncWaitOp>(tokens, num);
-           })
+      .def(
+          "create_async_wait_group",
+          [](GluonOpBuilder &self, int num,
+             std::vector<Value> tokens) -> Value {
+            return self.create<ttg::AsyncWaitOp>(ValueRange(tokens), num)
+                .getResult();
+          },
+          py::arg("num"), py::arg("tokens") = std::vector<Value>{})
       .def("create_convert_layout",
            [](GluonOpBuilder &self, Type resultTy, Value value) -> Value {
              return self.create<ttg::ConvertLayoutOp>(resultTy, value);
@@ -593,6 +604,11 @@ void init_gluon_ir(py::module &&m) {
       .def("create_local_load",
            [](GluonOpBuilder &self, Type resultTy, Value memDesc) -> Value {
              return self.create<ttg::LocalLoadOp>(resultTy, memDesc);
+           })
+      .def("create_local_load",
+           [](GluonOpBuilder &self, Type resultTy, Value memDesc,
+              Value token) -> Value {
+             return self.create<ttg::LocalLoadOp>(resultTy, memDesc, token);
            })
       .def("get_shared_bank_conflicts",
            [](GluonOpBuilder &self, Attribute regLayoutAttr,
