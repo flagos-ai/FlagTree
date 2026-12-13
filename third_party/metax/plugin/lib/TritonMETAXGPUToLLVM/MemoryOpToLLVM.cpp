@@ -488,7 +488,73 @@ lowerLocalLdswithoutPerm(Location loc, MLIRContext *ctx,
   return outVals;
 }
 
+// Partition register basis columns [startIdx, numBases) into additive
+// (disjoint from baseBits and every non-additive register basis) and
+// non-additive (kept as XOR) sets via fixed point.
+static std::pair<SmallVector<size_t>, SmallVector<size_t>>
+partitionAdditiveRegBases(ArrayRef<std::vector<int32_t>> regBases,
+                          size_t startIdx, uint64_t baseBits) {
+  const size_t numBases = regBases.size();
+  startIdx = std::min(startIdx, numBases);
+  auto getBasis = [&](size_t idx) -> uint64_t {
+    return static_cast<uint64_t>(static_cast<uint32_t>(regBases[idx][0]));
+  };
+  SmallVector<bool> isFront(numBases, false);
+  for (size_t idx = startIdx; idx < numBases; ++idx) {
+    if ((getBasis(idx) & baseBits) == 0)
+      isFront[idx] = true;
+  }
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    uint64_t backBits = baseBits;
+    for (size_t idx = startIdx; idx < numBases; ++idx) {
+      if (!isFront[idx])
+        backBits |= getBasis(idx);
+    }
+    for (size_t idx = startIdx; idx < numBases; ++idx) {
+      if (isFront[idx] && (getBasis(idx) & backBits) != 0) {
+        isFront[idx] = false;
+        changed = true;
+      }
+    }
+  }
+  SmallVector<size_t> front, back;
+  front.reserve(numBases);
+  for (size_t idx = 0; idx < startIdx; ++idx)
+    front.push_back(idx);
+  for (size_t idx = startIdx; idx < numBases; ++idx)
+    (isFront[idx] ? front : back).push_back(idx);
+  return {std::move(front), std::move(back)};
+}
+
+// Exact inverse of actionRemoveBroadcastedRegs (which strips all-zero register
+// basis columns, even when non-zero register bases are linearly dependent).
+static SmallVector<Value> expandZeroRegBases(ArrayRef<Value> values,
+                                             const LinearLayout &layout,
+                                             StringAttr kReg) {
+  const auto &bases = layout.getBases().lookup(kReg);
+  size_t total = size_t{1} << bases.size();
+  SmallVector<Value> expanded;
+  expanded.reserve(total);
+  for (size_t i = 0; i < total; ++i) {
+    size_t srcIdx = 0;
+    size_t bit = 0;
+    for (size_t b = 0; b < bases.size(); ++b) {
+      if (llvm::any_of(bases[b], [](int32_t x) { return x != 0; })) {
+        if ((i >> b) & 1)
+          srcIdx |= (size_t{1} << bit);
+        ++bit;
+      }
+    }
+    expanded.push_back(values[srcIdx]);
+  }
+  return expanded;
+}
+
 struct PackedI8Plan {
+  LinearLayout origCvt;
+  ColumnAction removeBroadcast;
   LinearLayout words;
   ColumnAction order;
   int laneBits[2];
@@ -512,7 +578,11 @@ static bool hasAlignedWordBase(Value descriptor) {
     }
     if (auto alloc = value.getDefiningOp<LocalAllocOp>()) {
       foundAllocation = true;
-      if (alloc.getAlignmentOrDefault() < 4)
+      int32_t align = alloc.getAlignmentOrDefault();
+      if (!alloc.isSharedMemoryAlloc() || align < 4 || (align % 4) != 0)
+        return false;
+      if (auto offAttr = alloc->getAttrOfType<IntegerAttr>("allocation.offset");
+          offAttr && (offAttr.getValue().getZExtValue() & 3) != 0)
         return false;
       continue;
     }
@@ -526,9 +596,18 @@ static bool hasAlignedWordBase(Value descriptor) {
       pending.push_back(index.getSrc());
       continue;
     }
-    if (isa_and_nonnull<MemDescTransOp, MemDescSubsliceOp>(
-            value.getDefiningOp())) {
-      pending.push_back(value.getDefiningOp()->getOperand(0));
+    if (auto subslice = value.getDefiningOp<MemDescSubsliceOp>()) {
+      auto srcTy = subslice.getSrc().getType();
+      auto dstTy = subslice.getType();
+      if (srcTy.getShape() == dstTy.getShape() &&
+          llvm::any_of(subslice.getOffsets(),
+                       [](int32_t off) { return off != 0; }))
+        return false;
+      pending.push_back(subslice.getSrc());
+      continue;
+    }
+    if (auto trans = value.getDefiningOp<MemDescTransOp>()) {
+      pending.push_back(trans.getSrc());
       continue;
     }
     auto arg = dyn_cast<BlockArgument>(value);
@@ -538,8 +617,11 @@ static bool hasAlignedWordBase(Value descriptor) {
       auto br = dyn_cast<BranchOpInterface>(use.getOwner());
       if (!br)
         return false;
-      Value incoming =
-          br.getSuccessorOperands(use.getOperandNumber())[arg.getArgNumber()];
+      auto succOps = br.getSuccessorOperands(use.getOperandNumber());
+      if (arg.getArgNumber() >= succOps.size() ||
+          succOps.isOperandProduced(arg.getArgNumber()))
+        return false;
+      Value incoming = succOps[arg.getArgNumber()];
       if (!incoming)
         return false;
       pending.push_back(incoming);
@@ -557,12 +639,17 @@ static std::optional<PackedI8Plan> planPackedI8(MLIRContext *ctx,
   if (!memTy.getElementType().isIntOrFloat() ||
       memTy.getElementType().getIntOrFloatBitWidth() != 8 ||
       isa<PaddedSharedEncodingAttr>(memTy.getEncoding()) ||
+      memTy.getAllocShape().size() < memTy.getShape().size() ||
+      memTy.getAllocShape().size() - memTy.getShape().size() > 1 ||
       (SharedMemoryObject::getMaskSpanOffsets(memTy) & 3))
     return std::nullopt;
   auto kReg = str_attr("register");
   auto kLane = str_attr("lane");
   auto kOffset = str_attr("offset");
-  auto bases = cvt.getBases();
+  auto removeBroadcast = actionRemoveBroadcastedRegs(cvt);
+  LinearLayout compactCvt =
+      removeBroadcast.isIdentity() ? cvt : removeBroadcast.apply(cvt);
+  auto bases = compactCvt.getBases();
   auto &regs = bases[kReg];
   auto &lanes = bases[kLane];
   if (regs.size() < 2 || lanes.size() != 6)
@@ -604,22 +691,29 @@ static std::optional<PackedI8Plan> planPackedI8(MLIRContext *ctx,
       order.push_back(i);
 
   ColumnAction perm(order, kReg, regs.size());
-  auto packed = perm.apply(LinearLayout(bases, cvt.getOutDims(), false));
+  auto packed = perm.apply(LinearLayout(bases, compactCvt.getOutDims(), false));
   auto words = divideLeft(packed, LinearLayout::identity1D(4, kReg, kOffset));
   if (!words)
     return std::nullopt;
-  return PackedI8Plan{*words, perm, {laneBits[0], laneBits[1]}};
+  return PackedI8Plan{cvt,
+                      std::move(removeBroadcast),
+                      *words,
+                      std::move(perm),
+                      {laneBits[0], laneBits[1]}};
 }
 
 static SmallVector<Value> emitPackedI8(Operation *op, const PackedI8Plan &plan,
                                        MemDescType memTy,
                                        SharedMemoryObject smem,
                                        ArrayRef<Value> input,
-                                       ConversionPatternRewriter &rewriter,
-                                       const TargetInfoBase &target) {
+                                       ConversionPatternRewriter &rewriter) {
   auto loc = op->getLoc();
   auto *ctx = op->getContext();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
+  auto kReg = str_attr("register");
+  auto kLane = str_attr("lane");
+  auto kWarp = str_attr("warp");
+  auto kOffset = str_attr("offset");
   auto perm = [&](Value hi, Value lo, Value selector) {
     return LLVM::createBuiltinFunc(rewriter, loc, op, "llvm.mxc.byte.perm",
                                    i32_ty, ValueRange{hi, lo, selector});
@@ -660,26 +754,92 @@ static SmallVector<Value> emitPackedI8(Operation *op, const PackedI8Plan &plan,
   };
   SmallVector<Value> words;
   if (!input.empty()) {
-    auto values = plan.order.apply(input);
+    SmallVector<Value> compactInput =
+        plan.removeBroadcast.isIdentity()
+            ? to_vector(input)
+            : plan.removeBroadcast.apply(to_vector(input));
+    auto values = plan.order.apply(compactInput);
     for (size_t i = 0; i < values.size(); i += 4)
       words.push_back(transposeLanes(b.bitcast(
           packLLVector(loc, ArrayRef(values).slice(i, 4), rewriter), i32_ty)));
   }
-  Value offset = smem.getShmemOffset(loc, rewriter, memTy);
-  words = lowerLdSt(
-      loc, ctx, plan.words, words, i32_ty, smem.getBase(),
-      [](Value addr) { return addr; }, b.lshr(offset, b.i32_val(2)),
-      smem.getMaskSpanOffsets(memTy) >> 2, lane, warp, rewriter, target,
-      /*maybeMaxVecElems=*/1,
-      [&](RewriterBase &, Location, ArrayRef<Value> values, Value ptr, int idx,
-          VectorType) -> SmallVector<Value> {
-        if (values.empty())
-          return {b.load(i32_ty, ptr, /*align=*/4)};
-        b.store(values[idx], ptr, /*align=*/4);
-        return {};
-      });
-  if (!input.empty())
+
+  // Partition word register bases with full fixed-point overlap checking
+  // against lane, warp, subslice mask, and non-additive register bases so
+  // additive offsets are always bitwise-disjoint from XOR terms.
+  const auto &wordRegBases = plan.words.getBases().lookup(kReg);
+  const auto &wordLaneBases = plan.words.getBases().lookup(kLane);
+  const auto &wordWarpBases = plan.words.getBases().lookup(kWarp);
+  uint64_t wordBaseBits =
+      static_cast<uint64_t>(smem.getMaskSpanOffsets(memTy) >> 2);
+  for (const auto &basis : wordLaneBases)
+    wordBaseBits |= static_cast<uint64_t>(static_cast<uint32_t>(basis[0]));
+  for (const auto &basis : wordWarpBases)
+    wordBaseBits |= static_cast<uint64_t>(static_cast<uint32_t>(basis[0]));
+  auto [front, back] =
+      partitionAdditiveRegBases(wordRegBases, /*startIdx=*/0, wordBaseBits);
+  SmallVector<size_t> wordPerm = front;
+  llvm::append_range(wordPerm, back);
+  ColumnAction wordOrder(wordPerm, kReg, wordRegBases.size());
+  LinearLayout orderedWords = wordOrder.apply(plan.words);
+  size_t nAdditive = size_t{1} << front.size();
+
+  std::vector<std::vector<int32_t>> byteLaneBases;
+  byteLaneBases.reserve(wordLaneBases.size());
+  for (const auto &basis : wordLaneBases)
+    byteLaneBases.push_back({basis[0] << 2});
+  std::vector<std::vector<int32_t>> byteWarpBases;
+  byteWarpBases.reserve(wordWarpBases.size());
+  for (const auto &basis : wordWarpBases)
+    byteWarpBases.push_back({basis[0] << 2});
+  LinearLayout byteAddrLayout(
+      {{kLane, std::move(byteLaneBases)}, {kWarp, std::move(byteWarpBases)}},
+      {{kOffset, plan.words.getOutDimSize(kOffset) * 4}},
+      /*requireSurjective=*/false);
+  Value byteBase = applyLinearLayout(loc, rewriter, byteAddrLayout,
+                                     {{kLane, lane}, {kWarp, warp}})[0]
+                       .second;
+  byteBase = b.xor_(byteBase, smem.getShmemOffset(loc, rewriter, memTy));
+  auto smemPtrTy = ptr_ty(ctx, 3);
+  size_t numWords = plan.words.getInDimSize(kReg);
+  if (!input.empty()) {
+    words = wordOrder.apply(words);
+    for (size_t i = 0; i < numWords; i += nAdditive) {
+      uint32_t outerWord =
+          orderedWords.apply({{kReg, i}, {kLane, 0}, {kWarp, 0}})[0].second;
+      Value outerByte =
+          outerWord ? b.xor_(byteBase, b.i32_val(outerWord << 2)) : byteBase;
+      for (size_t j = 0; j < nAdditive; ++j) {
+        uint32_t innerWord =
+            orderedWords.apply({{kReg, j}, {kLane, 0}, {kWarp, 0}})[0].second;
+        Value innerByte =
+            innerWord ? b.add(outerByte, b.i32_val(innerWord << 2)) : outerByte;
+        Value ptr = b.gep(smemPtrTy, i8_ty, smem.getBase(), innerByte,
+                          LLVM::GEPNoWrapFlags::inbounds);
+        b.store(words[i + j], ptr, /*align=*/4);
+      }
+    }
     return {};
+  }
+
+  SmallVector<Value> orderedOutWords;
+  orderedOutWords.reserve(numWords);
+  for (size_t i = 0; i < numWords; i += nAdditive) {
+    uint32_t outerWord =
+        orderedWords.apply({{kReg, i}, {kLane, 0}, {kWarp, 0}})[0].second;
+    Value outerByte =
+        outerWord ? b.xor_(byteBase, b.i32_val(outerWord << 2)) : byteBase;
+    for (size_t j = 0; j < nAdditive; ++j) {
+      uint32_t innerWord =
+          orderedWords.apply({{kReg, j}, {kLane, 0}, {kWarp, 0}})[0].second;
+      Value innerByte =
+          innerWord ? b.add(outerByte, b.i32_val(innerWord << 2)) : outerByte;
+      Value ptr = b.gep(smemPtrTy, i8_ty, smem.getBase(), innerByte,
+                        LLVM::GEPNoWrapFlags::inbounds);
+      orderedOutWords.push_back(b.load(i32_ty, ptr, /*align=*/4));
+    }
+  }
+  words = wordOrder.inverse().apply(orderedOutWords);
 
   auto bytesTy = vec_ty(smem.getBaseElemType(), 4);
   SmallVector<Value> values(words.size() * 4);
@@ -719,7 +879,10 @@ static SmallVector<Value> emitPackedI8(Operation *op, const PackedI8Plan &plan,
       }
     }
   }
-  return plan.order.inverse().apply(values);
+  values = plan.order.inverse().apply(values);
+  if (!plan.removeBroadcast.isIdentity())
+    values = expandZeroRegBases(values, plan.origCvt, kReg);
+  return values;
 }
 
 template <typename Op>
@@ -733,20 +896,29 @@ struct PackedI8StoreConversion : ConvertOpToLLVMPattern<Op> {
                   ConversionPatternRewriter &rewriter) const override {
     MemDescType memTy;
     if constexpr (std::is_same_v<Op, LocalAllocOp>) {
-      if (!op.isSharedMemoryAlloc() || !op.getSrc() ||
-          op.getAlignmentOrDefault() < 4)
+      int32_t align = op.getAlignmentOrDefault();
+      if (!op.isSharedMemoryAlloc() || !op.getSrc() || align < 4 ||
+          (align % 4) != 0)
+        return failure();
+      if (auto offAttr =
+              op->template getAttrOfType<IntegerAttr>("allocation.offset");
+          offAttr && (offAttr.getValue().getZExtValue() & 3) != 0)
         return failure();
       memTy = op.getType();
     } else {
       memTy = op.getDst().getType();
     }
-    if (!memTy.getElementType().isIntOrFloat() ||
-        memTy.getElementType().getIntOrFloatBitWidth() != 8 ||
-        isa<PaddedSharedEncodingAttr>(memTy.getEncoding()))
+    auto srcTy = dyn_cast<RankedTensorType>(op.getSrc().getType());
+    if (!srcTy || !isa<DistributedEncodingTrait>(srcTy.getEncoding()))
+      return failure();
+    auto elemTy = this->getTypeConverter()->convertType(memTy.getElementType());
+    if (!elemTy || !elemTy.isInteger(8) ||
+        isa<PaddedSharedEncodingAttr>(memTy.getEncoding()) ||
+        memTy.getAllocShape().size() < memTy.getShape().size() ||
+        memTy.getAllocShape().size() - memTy.getShape().size() > 1)
       return failure();
     auto *ctx = op.getContext();
-    auto cvt = toLinearLayout(op.getSrc().getType())
-                   .invertAndCompose(toLinearLayout(memTy));
+    auto cvt = toLinearLayout(srcTy).invertAndCompose(toLinearLayout(memTy));
     if (!cvt.isTrivialOver({str_attr("block")}))
       return failure();
     cvt = cvt.sublayout(
@@ -759,7 +931,6 @@ struct PackedI8StoreConversion : ConvertOpToLLVMPattern<Op> {
       if (!hasAlignedWordBase(op.getDst()))
         return failure();
     auto loc = op.getLoc();
-    auto elemTy = this->getTypeConverter()->convertType(memTy.getElementType());
     auto smem = [&]() {
       if constexpr (std::is_same_v<Op, LocalAllocOp>) {
         Value base = LLVM::getSharedMemoryBase(loc, rewriter, target, op);
@@ -770,8 +941,7 @@ struct PackedI8StoreConversion : ConvertOpToLLVMPattern<Op> {
       }
     }();
     emitPackedI8(op, *plan, memTy, smem,
-                 unpackLLElements(loc, adaptor.getSrc(), rewriter), rewriter,
-                 target);
+                 unpackLLElements(loc, adaptor.getSrc(), rewriter), rewriter);
     if constexpr (std::is_same_v<Op, LocalAllocOp>)
       rewriter.replaceOp(op,
                          getStructFromSharedMemoryObject(loc, smem, rewriter));
@@ -856,12 +1026,12 @@ public:
     }
 
     SmallVector<Value> outVals;
-    auto packed = dotOpEnc && isa<MACAMmaEncodingAttr>(dotOpEnc.getParent())
+    auto packed = llvmElemTy && llvmElemTy.isInteger(8) && dotOpEnc &&
+                          isa<MACAMmaEncodingAttr>(dotOpEnc.getParent())
                       ? planPackedI8(ctx, cvt, memDescTy, false)
                       : std::nullopt;
     if (packed && hasAlignedWordBase(memDescVal)) {
-      outVals = emitPackedI8(op, *packed, memDescTy, smemObj, {}, rewriter,
-                             targetInfo);
+      outVals = emitPackedI8(op, *packed, memDescTy, smemObj, {}, rewriter);
     } else if (canMatrixPerm) {
       if (std::getenv("TRITON_DISABLE_SPLIT_PERM") == nullptr &&
           op.getMmaMode() == TT_MODE) {
