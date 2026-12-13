@@ -26,6 +26,7 @@
 
 #include "TargetInfo.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
+#include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/AxisInfo.h"
 
 namespace mlir {
@@ -86,7 +87,9 @@ void populateReduceOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                     RewritePatternSet &patterns,
                                     PatternBenefit benefit);
 
-void tagInterReduceSubgroupBarriers(ModuleOp mod);
+void planSubgroupReduceBarriers(
+    ModuleOp mod, ModuleAllocation &allocation,
+    const DenseSet<Operation *> &preExistingBarriers);
 
 } // namespace ppu
 } // namespace triton

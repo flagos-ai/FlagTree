@@ -249,12 +249,21 @@ struct ConvertTritonGPUToLLVMPPU
     ModuleOp mod = getOperation();
     TargetInfo targetInfo(computeCapability);
 
+    // Snapshot pre-existing barriers so subgroup-barrier planning only
+    // considers barriers freshly inserted by MembarAnalysis.
+    DenseSet<Operation *> preExistingBarriers;
+    mod.walk([&](triton::gpu::LocalBarrierOp bar) {
+      preExistingBarriers.insert(bar.getOperation());
+    });
+
     // Allocate shared memory and set barrier
     ModuleAllocation allocation(
         mod, mlir::triton::ppu_gpu::getPPUAllocationAnalysisScratchSizeFn(
                  targetInfo));
     ModuleMembarAnalysis membarPass(&allocation);
     membarPass.run();
+    mlir::triton::ppu::planSubgroupReduceBarriers(mod, allocation,
+                                                  preExistingBarriers);
 
     mlir::LowerToLLVMOptions option(context);
     option.overrideIndexBitwidth(32);
@@ -369,7 +378,6 @@ struct ConvertTritonGPUToLLVMPPU
         typeConverter, patterns, computeCapability, benefit);
     mlir::triton::populateInstrumentationToLLVMPatterns(
         typeConverter, targetInfo, patterns, benefit);
-    mlir::triton::ppu::tagInterReduceSubgroupBarriers(mod);
 
     TritonLLVMConversionTarget convTarget(*context);
     if (failed(applyPartialConversion(mod, convTarget, std::move(patterns))))
