@@ -15,6 +15,109 @@
 using ::mlir::triton::gpu::MemDescType;
 
 namespace {
+static bool isPositivePowerOfTwoShape(ArrayRef<int64_t> shape) {
+  return llvm::all_of(shape, [](int64_t dim) {
+    return dim >= 1 && dim <= std::numeric_limits<uint32_t>::max() &&
+           llvm::isPowerOf2_32(static_cast<uint32_t>(dim));
+  });
+}
+
+// Match the shared memory encodings handled by toLinearLayout(MemDescType) so
+// specialized encodings such as HCUMlsSharedEncodingAttr fall through to their
+// own lowering patterns without triggering an assertion.
+static bool isSupportedLinearSharedMemDesc(MemDescType memDescTy) {
+  Attribute enc = memDescTy.getEncoding();
+  if (!isa<triton::gpu::SwizzledSharedEncodingAttr,
+           triton::gpu::SharedLinearEncodingAttr,
+           triton::gpu::NVMMASharedEncodingAttr,
+           triton::gpu::AMDRotatingSharedEncodingAttr>(enc))
+    return false;
+  return isPositivePowerOfTwoShape(
+      memDescTy.getAllocShape().take_back(memDescTy.getRank()));
+}
+
+static Value applyPaddedOffset(Location loc, RewriterBase &rewriter,
+                               triton::gpu::PaddedSharedEncodingAttr paddedEnc,
+                               unsigned bitWidth, Value smemOffset) {
+  if (!paddedEnc)
+    return smemOffset;
+  TritonLLVMOpBuilder b(loc, rewriter);
+  Value padOffset = emitPadding(loc, rewriter, paddedEnc, bitWidth, smemOffset,
+                                /*offsetInBytes=*/true);
+  return b.add(smemOffset, padOffset);
+}
+
+static FailureOr<LinearLayout>
+buildSharedToRegLayout(MemDescType srcTy, RankedTensorType dstTy,
+                       unsigned minPaddedInterval, unsigned requiredPaddedAlign,
+                       bool requireSupportedLinearShared) {
+  auto *ctx = srcTy.getContext();
+  auto paddedEnc =
+      dyn_cast<triton::gpu::PaddedSharedEncodingAttr>(srcTy.getEncoding());
+  LinearLayout cvtDstLL = LinearLayout::empty();
+  if (paddedEnc) {
+    if (paddedEnc.getMinInterval() < minPaddedInterval)
+      return failure();
+    if (requiredPaddedAlign > 1 &&
+        llvm::any_of(paddedEnc.getPaddings(), [&](unsigned pad) {
+          return pad % requiredPaddedAlign != 0;
+        }))
+      return failure();
+    cvtDstLL = triton::gpu::toLinearLayout(dstTy).invertAndCompose(
+        paddedEnc.getLinearComponent());
+  } else {
+    if (requireSupportedLinearShared && !isSupportedLinearSharedMemDesc(srcTy))
+      return failure();
+    auto sharedLL = triton::gpu::toLinearLayout(srcTy);
+    cvtDstLL = triton::gpu::toLinearLayout(dstTy).invertAndCompose(sharedLL);
+  }
+  auto kBlock = StringAttr::get(ctx, "block");
+  auto maybeSublayout = cvtDstLL.quotient({kBlock});
+  if (!maybeSublayout)
+    return failure();
+  return *maybeSublayout;
+}
+
+static LinearLayout buildTransposedAddrLayout(
+    const LinearLayout &fullTile, const LinearLayout &reps, StringAttr kLane,
+    StringAttr kWarp, StringAttr kOffset, StringAttr kAddr) {
+  LinearLayout addrToOffset = fullTile.invert().compose(reps);
+  return LinearLayout({{kLane, addrToOffset.getBases().lookup(kAddr)},
+                       {kWarp, reps.getBases().lookup(kWarp)}},
+                      {{kOffset, reps.getOutDimSize(kOffset)}},
+                      /*requireSurjective=*/false);
+}
+
+static void emitTransposedLocalLoadLoop(
+    RewriterBase &rewriter, TritonLLVMOpBuilder &b, const LinearLayout &reps,
+    StringAttr kReg, StringAttr kLane, StringAttr kWarp, Value smemBase,
+    Value regBase, unsigned elemBytes, int nAdditive, int elemsPerInstr,
+    bool hoistOuterPtr, VectorType vecElemTy, Type llvmElemTy, int keepElems,
+    llvm::function_ref<Value(Value /*outerOffset*/, Value /*outerPtr*/,
+                             int /*regIdxAddBytes*/)>
+        emitLoad,
+    SmallVector<Value> &outVals) {
+  auto smemPtrTy = ptr_ty(rewriter.getContext(), 3);
+  for (int i = 0; i < reps.getInDimSize(kReg); i += nAdditive) {
+    int regIdxBytes =
+        reps.apply({{kReg, i}, {kLane, 0}, {kWarp, 0}})[0].second * elemBytes;
+    Value outerOffset =
+        regIdxBytes ? b.xor_(regBase, b.i32_val(regIdxBytes)) : regBase;
+    Value outerPtr = hoistOuterPtr
+                         ? b.gep(smemPtrTy, i8_ty, smemBase, outerOffset,
+                                 LLVM::GEPNoWrapFlags::inbounds)
+                         : Value();
+    for (int j = 0; j < nAdditive; j += elemsPerInstr) {
+      int regIdxAddBytes =
+          reps.apply({{kReg, j}, {kLane, 0}, {kWarp, 0}})[0].second * elemBytes;
+      Value rawVec = emitLoad(outerOffset, outerPtr, regIdxAddBytes);
+      Value vecVal = b.bitcast(rawVec, vecElemTy);
+      for (int v = 0; v < keepElems; ++v)
+        outVals.push_back(b.extract_element(llvmElemTy, vecVal, b.i32_val(v)));
+    }
+  }
+}
+
 class TransLocalLoadOpConversion
     : public ConvertOpToLLVMPattern<triton::gpu::LocalLoadOp> {
 public:
@@ -47,36 +150,19 @@ public:
 
     auto paddedEnc =
         dyn_cast<triton::gpu::PaddedSharedEncodingAttr>(srcTy.getEncoding());
-    LinearLayout cvtDstLL = LinearLayout::empty();
-    if (paddedEnc) {
-      const auto &sharedLL = paddedEnc.getLinearComponent();
-      cvtDstLL = triton::gpu::toLinearLayout(dstTy).invertAndCompose(sharedLL);
-      if (paddedEnc.getMinInterval() < ldsParams->tileSize)
-        return failure();
-    } else {
-      auto sharedLL = triton::gpu::toLinearLayout(srcTy);
-      cvtDstLL = triton::gpu::toLinearLayout(dstTy).invertAndCompose(sharedLL);
-    }
-    auto kBlock = StringAttr::get(ctx, "block");
-    auto maybeSublayout = cvtDstLL.quotient({kBlock});
-    if (!maybeSublayout) {
+    auto maybeCvtDstLL = buildSharedToRegLayout(
+        srcTy, dstTy, /*minPaddedInterval=*/ldsParams->tileSize,
+        /*requiredPaddedAlign=*/1, /*requireSupportedLinearShared=*/false);
+    if (failed(maybeCvtDstLL))
       return failure();
-    }
-    cvtDstLL = maybeSublayout.value();
+    LinearLayout cvtDstLL = *maybeCvtDstLL;
     auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, adaptor.getSrc(),
                                                          llvmElemTy, rewriter);
     auto smemBase = smemObj.getBase();
     auto affineOffset = smemObj.getShmemOffset(loc, rewriter, srcTy);
     auto maskSpanAffineOffset = smemObj.getMaskSpanOffsets(srcTy);
     auto calcPaddedOffset = [&](Value smemOffset) {
-      TritonLLVMOpBuilder b(loc, rewriter);
-      if (paddedEnc) {
-        // Apply the offset needed for padding.
-        Value padOffset = emitPadding(loc, rewriter, paddedEnc, bitWidth,
-                                      smemOffset, /*offsetInBytes=*/true);
-        smemOffset = b.add(smemOffset, padOffset);
-      }
-      return smemOffset;
+      return applyPaddedOffset(loc, rewriter, paddedEnc, bitWidth, smemOffset);
     };
 
     llvm::SmallVector<Value> values;
@@ -200,18 +286,8 @@ private:
       return failure();
     }
 
-    // fullTile.invert() is a map from kOffset, kAddr into kReg, kLane, kWarp
-    // addrToOffset gives us a map from kAddr into kOffset, which is the map of
-    // the addresses each lane should hold
-    auto addrToOffset = fullTile.invert().compose(reps);
-    // sanity check
-    assert(addrToOffset.getInDimSizeLog2(kAddr) >= 3 &&
-           addrToOffset.getInDimSizeLog2(kAddr) <= 6);
-
     LinearLayout addrLayout =
-        LinearLayout({{kLane, addrToOffset.getBases().lookup(kAddr)},
-                      {kWarp, reps.getBases().lookup(kWarp)}},
-                     {{kOffset, reps.getOutDimSize(kOffset)}}, false);
+        buildTransposedAddrLayout(fullTile, reps, kLane, kWarp, kOffset, kAddr);
 
     // Compute the bits that are moved by one instruction
     // Compute elements for which we can swap the xor by an add
@@ -237,77 +313,60 @@ private:
     auto affineOffsetI8 = b.mul(affineOffset, b.i32_val(bitWidth / 8));
     regBase = b.xor_(regBase, affineOffsetI8);
 
-    auto lowerInst = [&](RewriterBase &rewriter, Location loc, Value vecAddr,
-                         int idx, VectorType vTy) -> SmallVector<Value> {
-      assert(bitWidth == 16 || bitWidth == 8);
-      Value dsReadTr;
-      // tr16 instructions return vectors of bf16/f16 while "tr8" instructions
-      // return vectors of i32. Generate the corresponding i32 vector
-      auto numElemsI32 = (vTy.getNumElements() * bitWidth / 32);
-      auto vTyI32 = VectorType::get(numElemsI32, i32_ty);
-      switch (targetInfo.getISAFamily()) {
-      case HCU::ISAFamily::GFX1250: {
-        if (bitWidth == 16) {
-          dsReadTr = LLVM::createLLVMIntrinsicCallOp(
-                         rewriter, loc, "llvm.amdgcn.ds.load.tr16.b128", {vTy},
-                         {vecAddr})
-                         .getResult(0);
-        } else
-          dsReadTr = LLVM::createLLVMIntrinsicCallOp(
-                         rewriter, loc, "llvm.amdgcn.ds.load.tr8.b64", {vTyI32},
-                         {vecAddr})
-                         .getResult(0);
-        break;
-      }
-      case HCU::ISAFamily::CDNA4: {
-        if (bitWidth == 16) {
-          dsReadTr =
-              ROCDL::ds_read_tr16_b64::create(rewriter, loc, vTy, vecAddr);
-        } else {
-          dsReadTr =
-              ROCDL::ds_read_tr8_b64::create(rewriter, loc, vTyI32, vecAddr);
-        }
-        break;
-      }
-      default:
-        return {};
-      }
-      // GFX1250 is currently using LLVM intrinsics so it cannot cast it to
-      // AliasAnalysisOpInterface
-      if (targetInfo.getISAFamily() != HCU::ISAFamily::GFX1250)
-        HCU::addLocalLoadNoAliasScope(
-            op, cast<LLVM::AliasAnalysisOpInterface>(dsReadTr.getDefiningOp()));
-      Value vecVal = b.bitcast(dsReadTr, vTy);
-      SmallVector<Value> loadedVals;
-      for (int v = 0; v < vTy.getNumElements(); v++) {
-        loadedVals.push_back(
-            b.extract_element(llvmElemTy, vecVal, b.i32_val(v)));
-      }
-
-      return loadedVals;
-    };
-
     // Elements per op
     auto elemsPerInstr = fullTile.getInDimSize(kReg);
     auto elemsPerVec = ldsParams.instBitWidth / bitWidth;
     auto vecTy = vec_ty(llvmElemTy, elemsPerVec);
-    for (int i = 0; i < cvt.getInDimSize(kReg); i += nAdditive) {
-      auto regIdx = reps.apply({{kReg, i}, {kLane, 0}, {kWarp, 0}})[0].second;
-      auto regIdxI8 = regIdx * (bitWidth / 8);
-      Value offset = b.xor_(regBase, b.i32_val(regIdxI8));
-      for (int i2 = 0; i2 < nAdditive; i2 += elemsPerInstr) {
-        // all these constants will go as immediate values to ds_read_tr
-        auto regIdxAdd =
-            reps.apply({{kReg, i2}, {kLane, 0}, {kWarp, 0}})[0].second;
-        auto regIdxAddI8 = regIdxAdd * (bitWidth / 8);
-        Value innerOffset = b.add(offset, b.i32_val(regIdxAddI8));
-        auto vecAddr =
-            b.gep(smemPtrTy, i8_ty, smemBase, calcPaddedOffset(innerOffset),
-                  LLVM::GEPNoWrapFlags::inbounds);
-        llvm::append_range(vals,
-                           lowerInst(rewriter, loc, vecAddr, i + i2, vecTy));
-      }
-    }
+    auto numElemsI32 = (vecTy.getNumElements() * bitWidth / 32);
+    auto vTyI32 = VectorType::get(numElemsI32, i32_ty);
+
+    emitTransposedLocalLoadLoop(
+        rewriter, b, reps, kReg, kLane, kWarp, smemBase, regBase, bitWidth / 8,
+        nAdditive, elemsPerInstr, /*hoistOuterPtr=*/false, vecTy, llvmElemTy,
+        vecTy.getNumElements(),
+        [&](Value outerOffset, Value /*outerPtr*/, int regIdxAddBytes) {
+          Value innerOffset = b.add(outerOffset, b.i32_val(regIdxAddBytes));
+          Value vecAddr =
+              b.gep(smemPtrTy, i8_ty, smemBase, calcPaddedOffset(innerOffset),
+                    LLVM::GEPNoWrapFlags::inbounds);
+          Value dsReadTr;
+          switch (targetInfo.getISAFamily()) {
+          case HCU::ISAFamily::GFX1250: {
+            if (bitWidth == 16) {
+              dsReadTr = LLVM::createLLVMIntrinsicCallOp(
+                             rewriter, loc, "llvm.amdgcn.ds.load.tr16.b128",
+                             {vecTy}, {vecAddr})
+                             .getResult(0);
+            } else {
+              dsReadTr = LLVM::createLLVMIntrinsicCallOp(
+                             rewriter, loc, "llvm.amdgcn.ds.load.tr8.b64",
+                             {vTyI32}, {vecAddr})
+                             .getResult(0);
+            }
+            break;
+          }
+          case HCU::ISAFamily::CDNA4: {
+            if (bitWidth == 16) {
+              dsReadTr = ROCDL::ds_read_tr16_b64::create(rewriter, loc, vecTy,
+                                                         vecAddr);
+            } else {
+              dsReadTr = ROCDL::ds_read_tr8_b64::create(rewriter, loc, vTyI32,
+                                                        vecAddr);
+            }
+            break;
+          }
+          default:
+            llvm_unreachable("unsupported ISA family for ds_read_tr");
+          }
+          // GFX1250 is currently using LLVM intrinsics so it cannot cast it to
+          // AliasAnalysisOpInterface
+          if (targetInfo.getISAFamily() != HCU::ISAFamily::GFX1250)
+            HCU::addLocalLoadNoAliasScope(
+                op,
+                cast<LLVM::AliasAnalysisOpInterface>(dsReadTr.getDefiningOp()));
+          return dsReadTr;
+        },
+        vals);
     // apply all the inverse permutations in the reverse order
     assert(vals.size() == cvt.getInDimSize(kReg));
     vals = permStrides.inverse().apply(vals);
@@ -378,16 +437,10 @@ private:
     auto affineOffset = smemObj.getShmemOffset(loc, rewriter, srcTy);
     auto maskSpanAffineOffset = smemObj.getMaskSpanOffsets(srcTy);
     auto calcPaddedOffset = [&](Value smemOffset) {
-      TritonLLVMOpBuilder b(loc, rewriter);
-      auto bitWidth = llvmElemTy.getIntOrFloatBitWidth();
-      if (auto paddedLayout = dyn_cast<triton::gpu::PaddedSharedEncodingAttr>(
-              srcTy.getEncoding())) {
-        // Apply the offset needed for padding.
-        Value padOffset = emitPadding(loc, rewriter, paddedLayout, bitWidth,
-                                      smemOffset, /*offsetInBytes=*/true);
-        smemOffset = b.add(smemOffset, padOffset);
-      }
-      return smemOffset;
+      return applyPaddedOffset(
+          loc, rewriter,
+          dyn_cast<triton::gpu::PaddedSharedEncodingAttr>(srcTy.getEncoding()),
+          bitWidth, smemOffset);
     };
 
     auto shape = srcTy.getShape();
@@ -628,27 +681,6 @@ getOrInsertHcuDsReadM32x32B8Intrinsic(ModuleOp moduleOp, Location loc,
                                   LLVM::Linkage::External);
 }
 
-static bool isPositivePowerOfTwoShape(ArrayRef<int64_t> shape) {
-  return llvm::all_of(shape, [](int64_t dim) {
-    return dim >= 1 && dim <= std::numeric_limits<uint32_t>::max() &&
-           llvm::isPowerOf2_32(static_cast<uint32_t>(dim));
-  });
-}
-
-// Match the shared memory encodings handled by toLinearLayout(MemDescType) so
-// specialized encodings such as HCUMlsSharedEncodingAttr fall through to their
-// own lowering patterns without triggering an assertion.
-static bool isSupportedLinearSharedMemDesc(MemDescType memDescTy) {
-  Attribute enc = memDescTy.getEncoding();
-  if (!isa<triton::gpu::SwizzledSharedEncodingAttr,
-           triton::gpu::SharedLinearEncodingAttr,
-           triton::gpu::NVMMASharedEncodingAttr,
-           triton::gpu::AMDRotatingSharedEncodingAttr>(enc))
-    return false;
-  return isPositivePowerOfTwoShape(
-      memDescTy.getAllocShape().take_back(memDescTy.getRank()));
-}
-
 // Partition outer register basis columns [startIdx, numBases) into additive
 // (disjoint from baseBits and every non-additive register basis, with OR-sum <=
 // maxAdditiveOffset) and non-additive (kept as XOR) sets via fixed point.
@@ -769,9 +801,18 @@ static bool hasProvenSharedBaseAlignmentImpl(Value val, uint64_t requiredAlign,
   if (auto transOp = val.getDefiningOp<triton::gpu::MemDescTransOp>())
     return hasProvenSharedBaseAlignmentImpl(transOp.getSrc(), requiredAlign,
                                             visited, sawAlloc);
-  if (auto subOp = val.getDefiningOp<triton::gpu::MemDescSubsliceOp>())
+  if (auto subOp = val.getDefiningOp<triton::gpu::MemDescSubsliceOp>()) {
+    auto srcTy = subOp.getSrc().getType();
+    auto dstTy = subOp.getType();
+    auto offsets = subOp.getOffsets();
+    // Guard against MemDescSubsliceOp::verify() allowing non-zero offsets on
+    // identity subslices (srcShape == dstShape).
+    if (srcTy.getShape() == dstTy.getShape() &&
+        llvm::any_of(offsets, [](int32_t off) { return off != 0; }))
+      return false;
     return hasProvenSharedBaseAlignmentImpl(subOp.getSrc(), requiredAlign,
                                             visited, sawAlloc);
+  }
   if (auto indexOp = val.getDefiningOp<triton::gpu::MemDescIndexOp>()) {
     MemDescType dstTy = indexOp.getResult().getType();
     int elemBits = getIntOrFloatOrPtrBitWidth(dstTy.getElementType());
@@ -861,7 +902,7 @@ public:
   LogicalResult
   matchAndRewrite(triton::gpu::LocalLoadOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (targetInfo.getGPUKind() != llvm::AMDGPU::GK_GFX936 ||
+    if (!targetInfo.supportsHcuMatrixTransLoadB8() ||
         targetInfo.getWarpSize() != 64)
       return failure();
 
@@ -871,43 +912,39 @@ public:
     RankedTensorType dstTy = op.getType();
     const auto *typeConverter = this->getTypeConverter();
     Type llvmElemTy = typeConverter->convertType(dstTy.getElementType());
-    unsigned bitWidth = getIntOrFloatOrPtrBitWidth(llvmElemTy);
-    if (bitWidth != 8)
+    if (!llvmElemTy || !llvmElemTy.isInteger(8))
       return failure();
 
     if (!isa<triton::gpu::DistributedEncodingTrait>(dstTy.getEncoding()) ||
         !isPositivePowerOfTwoShape(dstTy.getShape()) ||
-        !isa<triton::gpu::SharedEncodingTrait>(srcTy.getEncoding()))
+        !isa<triton::gpu::SharedEncodingTrait>(srcTy.getEncoding()) ||
+        srcTy.getAllocShape().size() < srcTy.getShape().size() ||
+        srcTy.getAllocShape().size() - srcTy.getShape().size() > 1)
       return failure();
     if (!hasProvenSharedBaseAlignment(op.getSrc(), /*requiredAlign=*/16))
       return failure();
 
+    // gfx936 ds_read_m32x32_b8 silently masks the low 4 address bits (16-byte
+    // alignment required), so every padded interval must be >= 16 bytes and
+    // every padding must be a multiple of 16 bytes (1 element == 1 byte).
+    // Validate the shared encoding before querying getMaskSpanOffsets(), which
+    // may call toLinearLayout() on subslice descriptors.
     auto paddedEnc =
         dyn_cast<triton::gpu::PaddedSharedEncodingAttr>(srcTy.getEncoding());
-    LinearLayout cvtDstLL = LinearLayout::empty();
-    if (paddedEnc) {
-      // gfx936 ds_read_m32x32_b8 silently masks the low 4 address bits
-      // (16-byte alignment required), so every interval must be >= 16 bytes
-      // (contiguity) and every padding must be a multiple of 16 bytes
-      // (physical alignment; 1 element == 1 byte for bitWidth == 8).
-      if (paddedEnc.getMinInterval() < 16 ||
-          llvm::any_of(paddedEnc.getPaddings(),
-                       [](unsigned pad) { return pad % 16 != 0; }))
-        return failure();
-      cvtDstLL = triton::gpu::toLinearLayout(dstTy).invertAndCompose(
-          paddedEnc.getLinearComponent());
-    } else {
-      if (!isSupportedLinearSharedMemDesc(srcTy))
-        return failure();
-      auto sharedLL = triton::gpu::toLinearLayout(srcTy);
-      cvtDstLL = triton::gpu::toLinearLayout(dstTy).invertAndCompose(sharedLL);
-    }
-
-    auto kBlock = str_attr("block");
-    auto maybeSublayout = cvtDstLL.quotient({kBlock});
-    if (!maybeSublayout)
+    auto maybeCvtDstLL = buildSharedToRegLayout(
+        srcTy, dstTy, /*minPaddedInterval=*/16, /*requiredPaddedAlign=*/16,
+        /*requireSupportedLinearShared=*/true);
+    if (failed(maybeCvtDstLL))
       return failure();
-    cvtDstLL = *maybeSublayout;
+    LinearLayout cvtDstLL = *maybeCvtDstLL;
+
+    // Check subslice alignment statically before touching the IR.
+    // Subslice offset must not perturb the 16-byte contiguous lane tile (also
+    // conservatively falls back for padded subslices whose mask is ~0).
+    uint64_t maskSpanAffineOffset =
+        SharedMemoryObject::getMaskSpanOffsets(srcTy);
+    if ((maskSpanAffineOffset & 15) != 0)
+      return failure();
 
     auto kReg = str_attr("register");
     auto kLane = str_attr("lane");
@@ -928,14 +965,7 @@ public:
     if (!maybeQuot)
       return failure();
 
-    auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, adaptor.getSrc(),
-                                                         llvmElemTy, rewriter);
-    uint64_t maskSpanAffineOffset = smemObj.getMaskSpanOffsets(srcTy);
-    // Subslice offset must not perturb the 16-byte contiguous lane tile (also
-    // conservatively falls back for padded subslices whose mask is ~0).
-    if ((maskSpanAffineOffset & 15) != 0)
-      return failure();
-
+    // All legality checks passed; begin IR emission.
     LinearLayout reps = zerosLike(tile) * *maybeQuot;
     bool isHalfTile = cvt.getInDimSize(kReg) == 8;
     if (isHalfTile) {
@@ -952,11 +982,8 @@ public:
          {kWarp, {}}},
         {{kOffset, 16}, {kAddr, 64}}, /*requireSurjective=*/true);
 
-    LinearLayout addrToOffset = fullTile.invert().compose(reps);
-    LinearLayout addrLayout({{kLane, addrToOffset.getBases().lookup(kAddr)},
-                             {kWarp, reps.getBases().lookup(kWarp)}},
-                            {{kOffset, reps.getOutDimSize(kOffset)}},
-                            /*requireSurjective=*/false);
+    LinearLayout addrLayout =
+        buildTransposedAddrLayout(fullTile, reps, kLane, kWarp, kOffset, kAddr);
 
     // Split outer register bases (idx >= 4) into additive (disjoint bits from
     // lane/warp/affine and all non-additive register bases, folding into
@@ -982,6 +1009,8 @@ public:
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     auto smemPtrTy = ptr_ty(ctx, 3);
     auto v16ElemTy = vec_ty(llvmElemTy, 16);
+    auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, adaptor.getSrc(),
+                                                         llvmElemTy, rewriter);
     Value smemBase = smemObj.getBase();
     Value affineOffset = smemObj.getShmemOffset(loc, rewriter, srcTy);
 
@@ -995,50 +1024,32 @@ public:
     LLVM::LLVMFuncOp intrinFunc =
         getOrInsertHcuDsReadM32x32B8Intrinsic(moduleOp, loc, rewriter);
 
-    auto calcPaddedOffset = [&](Value smemOffset) {
-      if (paddedEnc) {
-        Value padOffset = emitPadding(loc, rewriter, paddedEnc, bitWidth,
-                                      smemOffset, /*offsetInBytes=*/true);
-        smemOffset = b.add(smemOffset, padOffset);
-      }
-      return smemOffset;
-    };
-
     SmallVector<Value> outVals;
     outVals.reserve(cvt.getInDimSize(kReg));
     int keepElems = isHalfTile ? 8 : 16;
-    for (int i = 0; i < reps.getInDimSize(kReg); i += nAdditive) {
-      int regIdx = reps.apply({{kReg, i}, {kLane, 0}, {kWarp, 0}})[0].second;
-      Value outerOffset = regIdx ? b.xor_(regBase, b.i32_val(regIdx)) : regBase;
-      Value unpaddedBasePtr =
-          paddedEnc ? Value()
-                    : b.gep(smemPtrTy, i8_ty, smemBase, outerOffset,
-                            LLVM::GEPNoWrapFlags::inbounds);
-      for (int j = 0; j < nAdditive; j += 16) {
-        int regIdxAdd =
-            reps.apply({{kReg, j}, {kLane, 0}, {kWarp, 0}})[0].second;
-        Value callRes;
-        if (paddedEnc) {
-          Value innerOff = regIdxAdd ? b.add(outerOffset, b.i32_val(regIdxAdd))
-                                     : outerOffset;
-          Value ptr =
-              b.gep(smemPtrTy, i8_ty, smemBase, calcPaddedOffset(innerOff),
-                    LLVM::GEPNoWrapFlags::inbounds);
-          callRes = LLVM::CallOp::create(rewriter, loc, intrinFunc,
-                                         ValueRange{ptr, b.i32_val(0)})
-                        .getResult();
-        } else {
-          callRes = LLVM::CallOp::create(
-                        rewriter, loc, intrinFunc,
-                        ValueRange{unpaddedBasePtr, b.i32_val(regIdxAdd)})
-                        .getResult();
-        }
-        Value vecVal = b.bitcast(callRes, v16ElemTy);
-        for (int v = 0; v < keepElems; ++v)
-          outVals.push_back(
-              b.extract_element(llvmElemTy, vecVal, b.i32_val(v)));
-      }
-    }
+    emitTransposedLocalLoadLoop(
+        rewriter, b, reps, kReg, kLane, kWarp, smemBase, regBase,
+        /*elemBytes=*/1, nAdditive, /*elemsPerInstr=*/16,
+        /*hoistOuterPtr=*/!paddedEnc, v16ElemTy, llvmElemTy, keepElems,
+        [&](Value outerOffset, Value outerPtr, int regIdxAddBytes) {
+          if (paddedEnc) {
+            Value innerOff = regIdxAddBytes
+                                 ? b.add(outerOffset, b.i32_val(regIdxAddBytes))
+                                 : outerOffset;
+            Value paddedOff = applyPaddedOffset(loc, rewriter, paddedEnc,
+                                                /*bitWidth=*/8, innerOff);
+            Value ptr = b.gep(smemPtrTy, i8_ty, smemBase, paddedOff,
+                              LLVM::GEPNoWrapFlags::inbounds);
+            return LLVM::CallOp::create(rewriter, loc, intrinFunc,
+                                        ValueRange{ptr, b.i32_val(0)})
+                .getResult();
+          }
+          return LLVM::CallOp::create(
+                     rewriter, loc, intrinFunc,
+                     ValueRange{outerPtr, b.i32_val(regIdxAddBytes)})
+              .getResult();
+        },
+        outVals);
 
     if (!isHalfTile)
       outVals = permStrides.inverse().apply(outVals);
@@ -1072,9 +1083,10 @@ struct PackedI8StorePlan {
 // 32-bit stores (ds_write_b32) using 2 butterfly shuffles + v_perm_b32.
 static std::optional<PackedI8StorePlan>
 planPackedI8LocalStore(MLIRContext *ctx, RankedTensorType regTy,
-                       MemDescType memDescTy, uint64_t maskSpanAffineOffset,
+                       MemDescType memDescTy, bool isZeroOffset,
                        const HCU::TargetInfo &targetInfo) {
-  if (!HCU::isCDNA(targetInfo.getISAFamily()) || targetInfo.getWarpSize() != 64)
+  if (!targetInfo.supportsPackedB8LocalStore() ||
+      targetInfo.getWarpSize() != 64)
     return std::nullopt;
   if (getIntOrFloatOrPtrBitWidth(memDescTy.getElementType()) != 8)
     return std::nullopt;
@@ -1082,8 +1094,15 @@ planPackedI8LocalStore(MLIRContext *ctx, RankedTensorType regTy,
       !isPositivePowerOfTwoShape(regTy.getShape()) ||
       !isa<triton::gpu::SharedEncodingTrait>(memDescTy.getEncoding()) ||
       isa<triton::gpu::PaddedSharedEncodingAttr>(memDescTy.getEncoding()) ||
+      memDescTy.getAllocShape().size() < memDescTy.getShape().size() ||
+      memDescTy.getAllocShape().size() - memDescTy.getShape().size() > 1 ||
       !isSupportedLinearSharedMemDesc(memDescTy))
     return std::nullopt;
+  // Query getMaskSpanOffsets() only after confirming target, dtype, and
+  // LinearLayout-supported shared encoding so special encodings (e.g. MLS)
+  // fall back cleanly without asserting.
+  uint64_t maskSpanAffineOffset =
+      isZeroOffset ? 0 : SharedMemoryObject::getMaskSpanOffsets(memDescTy);
   if ((maskSpanAffineOffset & 3) != 0)
     return std::nullopt;
 
@@ -1142,6 +1161,20 @@ planPackedI8LocalStore(MLIRContext *ctx, RankedTensorType regTy,
       return std::nullopt;
   }
   if (regBases[0][0] == regBases[1][0])
+    return std::nullopt;
+
+  // Lightweight profitability gate calibrated on gfx936 (BW1000):
+  // laneBit 0/1 lower to 1x DPP quad_perm and laneBit 4 lowers to 1x
+  // ds_swizzle_b32 (cost 1), whereas laneBit 2/3 lower to 2x DPP row_shl/shr +
+  // moves and laneBit 5 lowers to ds_bpermute_b32 + address VALU (cost 2).
+  // When both shuffle stages need multi-instruction lowering (cost >= 4, e.g.
+  // (2,3)/(2,5)/(3,5)) at high per-thread register counts (>= 32 bytes),
+  // VALU/VGPR pressure outweighs the 4x ds_write reduction.
+  auto shuffleXorCost = [](int laneBit) -> int {
+    return (laneBit == 0 || laneBit == 1 || laneBit == 4) ? 1 : 2;
+  };
+  int shuffleCost = shuffleXorCost(laneBit0) + shuffleXorCost(laneBit1);
+  if (shuffleCost >= 4 && cvt.getInDimSize(kReg) >= 32)
     return std::nullopt;
 
   // Swap (regBit0, regBit1) <-> (laneBit0, laneBit1) so each lane in the
@@ -1262,19 +1295,23 @@ public:
     auto *ctx = op.getContext();
     auto regTy = cast<RankedTensorType>(op.getSrc().getType());
     auto memDescTy = cast<MemDescType>(op.getDst().getType());
-    if (!hasProvenSharedBaseAlignment(op.getDst(), /*requiredAlign=*/4))
-      return failure();
     const auto *typeConverter = getTypeConverter();
     Type llvmElemTy = typeConverter->convertType(memDescTy.getElementType());
+    if (!llvmElemTy || !llvmElemTy.isInteger(8))
+      return failure();
+    if (!hasProvenSharedBaseAlignment(op.getDst(), /*requiredAlign=*/4))
+      return failure();
 
-    auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, adaptor.getDst(),
-                                                         llvmElemTy, rewriter);
-    uint64_t maskSpanAffineOffset = smemObj.getMaskSpanOffsets(memDescTy);
+    // Validate all static legality, encoding, and profitability preconditions
+    // before querying getMaskSpanOffsets() or extracting the shared memory
+    // object from IR.
     auto plan = planPackedI8LocalStore(ctx, regTy, memDescTy,
-                                       maskSpanAffineOffset, targetInfo);
+                                       /*isZeroOffset=*/false, targetInfo);
     if (!plan)
       return failure();
 
+    auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, adaptor.getDst(),
+                                                         llvmElemTy, rewriter);
     auto inVals = unpackLLElements(loc, adaptor.getSrc(), rewriter);
     emitPackedI8LocalStore(loc, ctx, *plan, inVals, llvmElemTy, memDescTy,
                            smemObj, rewriter, targetInfo);
@@ -1299,23 +1336,26 @@ public:
   LogicalResult
   matchAndRewrite(triton::gpu::LocalAllocOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (!op.isSharedMemoryAlloc() || !op.getSrc() ||
-        !hasProvenSharedBaseAlignment(op.getResult(), /*requiredAlign=*/4))
+    if (!op.isSharedMemoryAlloc() || !op.getSrc())
       return failure();
 
     auto loc = op.getLoc();
     auto *ctx = op.getContext();
     auto regTy = cast<RankedTensorType>(op.getSrc().getType());
     auto memDescTy = cast<MemDescType>(op.getType());
+    const auto *typeConverter = getTypeConverter();
+    Type llvmElemTy = typeConverter->convertType(memDescTy.getElementType());
+    if (!llvmElemTy || !llvmElemTy.isInteger(8))
+      return failure();
+    if (!hasProvenSharedBaseAlignment(op.getResult(), /*requiredAlign=*/4))
+      return failure();
 
     // LocalAlloc always allocates at offset 0 (maskSpanAffineOffset == 0).
     auto plan = planPackedI8LocalStore(ctx, regTy, memDescTy,
-                                       /*maskSpanAffineOffset=*/0, targetInfo);
+                                       /*isZeroOffset=*/true, targetInfo);
     if (!plan)
       return failure();
 
-    const auto *typeConverter = getTypeConverter();
-    Type llvmElemTy = typeConverter->convertType(memDescTy.getElementType());
     Value smemBase =
         LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op.getOperation());
     auto smemObj = SharedMemoryObject(smemBase, llvmElemTy, memDescTy.getRank(),

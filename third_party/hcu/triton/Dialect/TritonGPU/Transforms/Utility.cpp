@@ -1,4 +1,5 @@
 #include "triton/Analysis/Utility.h"
+#include "TritonHCUGPUToLLVM/TargetUtils.h"
 
 #include <fstream>
 
@@ -1272,9 +1273,13 @@ getSharedEncIfAllUsersAreDotEnc(Value val, bool &incompatible) {
               dyn_cast<ttg::DotOperandEncodingAttr>(dstTy.getEncoding())) {
         auto order = getOrderForMemory(srcTy);
         unsigned bitWidth = srcTy.getElementTypeBitWidth();
+        auto mod = user->getParentOfType<ModuleOp>();
+        auto arch = mod ? getHCUArch(mod) : std::nullopt;
+        bool enableHcuTrans =
+            arch && triton::HCU::supportsHcuMatrixTransLoadB8(*arch);
         tempAttr = ttg::SwizzledSharedEncodingAttr::get(
             val.getContext(), dot, srcTy.getShape(), order, CTALayout, bitWidth,
-            /*needTrans=*/false);
+            /*needTrans=*/false, enableHcuTrans);
       } else {
         // Try to see if the layout is like an mma microtile
         tempAttr = swizzleDotOperandLike(dstTy, CTALayout);

@@ -311,7 +311,7 @@ def test_int8_transposed_load_overlapping_reg_bases(device):
         pytest.skip("HCU ds_read_m32x32_b8 test targets gfx936")
     aliases = (
         "#blocked = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [16, 4], warpsPerCTA = [1, 1], order = [1, 0]}>\n"
-        "#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 1], instrShape = [16, 16, 32], isTransposed = false, isHCUMmac = true}>\n"
+        "#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 1], instrShape = [16, 16, 32], isTransposed = false, mmacLayout = 1}>\n"
         "#dot = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>\n"
         "#shared = #ttg.swizzled_shared<{vec = 16, perPhase = 32, maxPhase = 4, order = [1, 0]}>")
     ttgir = _ttgir_2d_roundtrip(arch, "test_load_overlap", 128, 64, aliases, "#shared", "#dot")
@@ -333,7 +333,7 @@ def test_int8_transposed_load_padded_shared_alignment(device, pad_spec, expect_m
         pytest.skip("HCU ds_read_m32x32_b8 test targets gfx936")
     aliases = (
         "#blocked = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [32, 2], warpsPerCTA = [1, 1], order = [1, 0]}>\n"
-        "#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 1], instrShape = [16, 16, 32], isTransposed = false, isHCUMmac = true}>\n"
+        "#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 1], instrShape = [16, 16, 32], isTransposed = false, mmacLayout = 1}>\n"
         "#dot_b = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>\n"
         f"#padded = #ttg.padded_shared<{pad_spec} {{order = [1, 0], shape = [32, 32]}}>")
     ttgir = _ttgir_2d_roundtrip(arch, "test_pad", 32, 32, aliases, "#padded", "#dot_b")
@@ -742,3 +742,174 @@ module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.tar
     (out_ir, ) = _run_ttgir_passes(ttgir, _run)
     assert "ttg.convert_layout" in out_ir and "ttg.memdesc_trans" not in out_ir, out_ir
     assert _shared_bytes(out_ir) == 32 * 1024, out_ir
+
+
+@pytest.mark.parametrize("target_arch,expect_swizzle", [
+    ("gfx936", True),
+    ("gfx936:xnack-", True),
+    ("gfx928", False),
+    ("gfx938", False),
+    ("gfx92a", False),
+])
+def test_compose_shared_layout_gated_by_hcu_capability(target_arch, expect_swizzle):
+    # Direct non-K-contiguous 8-bit convert_layout -> #dot_op must only select
+    # vec >= 16 swizzling on targets that support ds_read_m32x32_b8 (gfx936).
+    ttgir = f"""
+#blocked = #ttg.blocked<{{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}}>
+#mma = #ttg.amd_mfma<{{version = 3, warpsPerCTA = [4, 1], instrShape = [16, 16, 32], isTransposed = false, mmacLayout = 1}}>
+#dot_b = #ttg.dot_op<{{opIdx = 1, parent = #mma, kWidth = 8}}>
+module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:{target_arch}", "ttg.threads-per-warp" = 64 : i32}} {{
+  tt.func public @test_direct_dot_swizzle(%src: tensor<32x64xi8, #blocked>, %out_ptr: !tt.ptr<i8>) {{
+    %cvt = ttg.convert_layout %src : tensor<32x64xi8, #blocked> -> tensor<32x64xi8, #dot_b>
+    %base = tt.splat %out_ptr : !tt.ptr<i8> -> tensor<32x64x!tt.ptr<i8>, #dot_b>
+    tt.store %base, %cvt : tensor<32x64x!tt.ptr<i8>, #dot_b>
+    tt.return
+  }}
+}}
+"""
+    (out_ir, ) = _run_ttgir_passes(ttgir, passes.ttgpuir.add_reduce_data_duplication)
+    assert "ttg.local_alloc" in out_ir, out_ir
+    if expect_swizzle:
+        assert "vec = 16" in out_ir, out_ir
+    else:
+        assert "vec = 1, perPhase = 1, maxPhase = 1" in out_ir, out_ir
+
+
+@pytest.mark.parametrize("target_arch,expect_packed", [
+    ("gfx936", True),
+    ("gfx928", False),
+    ("gfx92a", False),
+    ("gfx908", False),
+])
+def test_packed_store_gated_by_hcu_capability(target_arch, expect_packed):
+    # Packed 8-bit store lowering is restricted to verified gfx936 targets
+    # (excluding CDNA1/gfx908 without DPP and other unverified HCU SKUs).
+    aliases = (
+        "#blocked = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [2, 32], warpsPerCTA = [1, 1], order = [1, 0]}>\n"
+        "#blocked_out = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [16, 4], warpsPerCTA = [1, 1], order = [1, 0]}>\n"
+        "#shared = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [1, 0]}>")
+    ttgir = _ttgir_2d_roundtrip(target_arch, "test_cap_store", 16, 64, aliases, "#shared", "#blocked_out")
+
+    def _to_llvm(pm):
+        passes.convert.add_scf_to_cf(pm)
+        hcu.passes.ttgpuir.add_allocate_shared_memory(pm)
+        passes.ttgpuir.add_allocate_global_scratch_memory(pm)
+        hcu.passes.ttgpuir.add_to_llvmir(pm, target_arch, True)
+
+    (llvm_ir, ) = _run_ttgir_passes(ttgir, _to_llvm)
+    assert ("llvm.amdgcn.perm" in llvm_ir) == expect_packed
+
+
+@pytest.mark.parametrize("lane_case,rows,cols,expect_packed",
+                         [("lb23", 64, 64, True),  # numRegs = 16 -> profitable (1.8x on BW1000)
+                          ("lb23", 64, 128, False),  # numRegs = 32, cost 4 -> heuristic falls back
+                          ("lb01", 64, 128, True),  # numRegs = 32, cost 2 (DPP quad_perm) -> packed
+                          ("lb45", 64, 128, True),  # numRegs = 32, cost 3 (ds_swizzle+bpermute) -> packed
+                          ])
+def test_packed_store_profitability_heuristic(device, lane_case, rows, cols, expect_packed):
+    arch = _get_arch()
+    if arch != "gfx936":
+        pytest.skip("HCU packed store profitability test targets gfx936")
+    # Construct #blocked_in layouts with specific (laneBit0, laneBit1) on dim 1.
+    if lane_case == "lb01":
+        # 4 warps -> 64*128/256 = 32 regs; lane[0..1] along cols (order=[1,0], tpw=[16,4] -> wait tpw=[4,16] has lane[0..3]=cols)
+        # Use explicit #ttg.linear for exact lane bits.
+        in_enc = (
+            "#blocked = #ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [16, 4], warpsPerCTA = [1, 4], order = [1, 0]}>"
+            if cols == 64 else
+            "#blocked = #ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [16, 4], warpsPerCTA = [1, 4], order = [1, 0]}>"
+        )
+        # With sizePerThread=[4,1], threadsPerWarp=[16,4], warpsPerCTA=[1,4], order=[1,0]:
+        # total_m = 4*16*1 = 64, total_n = 1*4*4 = 16 -> rep along n for cols=128 gives 4*8=32 regs; lane[0..1] = cols 1,2!
+    elif lane_case == "lb23":
+        # order=[0,1], sizePerThread=[4,1], threadsPerWarp=[4,16], warpsPerCTA=[4,1]:
+        # lane[0..1] = rows 4,8; lane[2..5] = cols 1,2,4,8 -> laneBit0=2, laneBit1=3!
+        # total_m = 4*4*4 = 64, total_n = 16 -> cols=64 => 16 regs, cols=128 => 32 regs!
+        in_enc = "#blocked = #ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [4, 16], warpsPerCTA = [4, 1], order = [0, 1]}>"
+    else:
+        # lb45: order=[0,1], sizePerThread=[4,1], threadsPerWarp=[16,4], warpsPerCTA=[1,4]:
+        # lane[0..3] = rows 4..32, lane[4..5] = cols 1,2 -> laneBit0=4, laneBit1=5!
+        # total_m = 4*16*1 = 64, total_n = 16 -> cols=128 => 32 regs!
+        in_enc = "#blocked = #ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [16, 4], warpsPerCTA = [1, 4], order = [0, 1]}>"
+    out_enc = "#blocked_out = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>"
+    smem_enc = "#shared = #ttg.swizzled_shared<{vec = 16, perPhase = 1, maxPhase = 4, order = [1, 0]}>"
+    ttgir = f"""
+{in_enc}
+{out_enc}
+{smem_enc}
+#smem = #ttg.shared_memory
+module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:{arch}", "ttg.threads-per-warp" = 64 : i32}} {{
+  tt.func public @test_heur(%in_ptr: !tt.ptr<i8> {{tt.divisibility = 16 : i32}}, %out_ptr: !tt.ptr<i8> {{tt.divisibility = 16 : i32}}) {{
+{_ttgir_2d_ptrs("%in_ptr", rows, cols, "#blocked", "in")}
+    %val = tt.load %ptrs_in : tensor<{rows}x{cols}x!tt.ptr<i8>, #blocked>
+    %buf = ttg.local_alloc %val : (tensor<{rows}x{cols}xi8, #blocked>) -> !ttg.memdesc<{rows}x{cols}xi8, #shared, #smem, mutable>
+    %loaded = ttg.local_load %buf : !ttg.memdesc<{rows}x{cols}xi8, #shared, #smem, mutable> -> tensor<{rows}x{cols}xi8, #blocked_out>
+{_ttgir_2d_ptrs("%out_ptr", rows, cols, "#blocked_out", "out")}
+    tt.store %ptrs_out, %loaded : tensor<{rows}x{cols}x!tt.ptr<i8>, #blocked_out>
+    tt.return
+  }}
+}}
+"""
+    inp = ((torch.arange(rows * cols, device=device) * 43 + 19) % 256 - 128).to(torch.int8).view(rows, cols)
+    out = torch.empty_like(inp)
+    compiled = _compile_and_run_ttgir(ttgir, (inp, out))
+    assert torch.equal(out.cpu(), inp.cpu()), f"mismatches={(out != inp).sum().item()}"
+    asm = compiled.asm["amdgcn"]
+    assert (_count_inst(asm, "v_perm_b32") > 0) == expect_packed
+    if expect_packed:
+        assert _count_inst(asm, "ds_write_b8") == 0
+    else:
+        assert _count_inst(asm, "ds_write_b8") > 0
+
+
+@pytest.mark.parametrize("mlir_ty", ["i8", "f8E4M3FN", "f8E5M2"])
+def test_8bit_dtypes_bit_exact_packed_store_and_trans_load(device, mlir_ty):
+    # Verify bit-exact movement across all 256 8-bit encodings (int8, uint8,
+    # FP8 NaN/Inf/-0/subnormals, and packed FP4 pairs in i8) through both
+    # packed 32-bit store and ds_read_m32x32_b8 transposed load.
+    arch = _get_arch()
+    if arch != "gfx936":
+        pytest.skip("HCU 8-bit packed store + ds_read_m32x32_b8 test targets gfx936")
+    m, n = 32, 32
+    ttgir = f"""
+#blocked = #ttg.blocked<{{sizePerThread = [4, 1], threadsPerWarp = [8, 8], warpsPerCTA = [1, 1], order = [1, 0]}}>
+#mma = #ttg.amd_mfma<{{version = 3, warpsPerCTA = [1, 1], instrShape = [16, 16, 32], isTransposed = false, mmacLayout = 1}}>
+#dot_b = #ttg.dot_op<{{opIdx = 1, parent = #mma, kWidth = 8}}>
+#shared = #ttg.swizzled_shared<{{vec = 16, perPhase = 1, maxPhase = 2, order = [1, 0]}}>
+#smem = #ttg.shared_memory
+module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:{arch}", "ttg.threads-per-warp" = 64 : i32}} {{
+  tt.func public @test_8bit_roundtrip(%in_ptr: !tt.ptr<{mlir_ty}> {{tt.divisibility = 16 : i32}}, %out_ptr: !tt.ptr<{mlir_ty}> {{tt.divisibility = 16 : i32}}) {{
+    %c_in = arith.constant dense<{n}> : tensor<{m}x1xi32, #blocked>
+    %r_in = tt.make_range {{end = {m} : i32, start = 0 : i32}} : tensor<{m}xi32, #ttg.slice<{{dim = 1, parent = #blocked}}>>
+    %k_in = tt.make_range {{end = {n} : i32, start = 0 : i32}} : tensor<{n}xi32, #ttg.slice<{{dim = 0, parent = #blocked}}>>
+    %r2_in = tt.expand_dims %r_in {{axis = 1 : i32}} : tensor<{m}xi32, #ttg.slice<{{dim = 1, parent = #blocked}}>> -> tensor<{m}x1xi32, #blocked>
+    %k2_in = tt.expand_dims %k_in {{axis = 0 : i32}} : tensor<{n}xi32, #ttg.slice<{{dim = 0, parent = #blocked}}>> -> tensor<1x{n}xi32, #blocked>
+    %rm_in = arith.muli %r2_in, %c_in : tensor<{m}x1xi32, #blocked>
+    %rb_in = tt.broadcast %rm_in : tensor<{m}x1xi32, #blocked> -> tensor<{m}x{n}xi32, #blocked>
+    %kb_in = tt.broadcast %k2_in : tensor<1x{n}xi32, #blocked> -> tensor<{m}x{n}xi32, #blocked>
+    %off_in = arith.addi %rb_in, %kb_in : tensor<{m}x{n}xi32, #blocked>
+    %base_in = tt.splat %in_ptr : !tt.ptr<{mlir_ty}> -> tensor<{m}x{n}x!tt.ptr<{mlir_ty}>, #blocked>
+    %ptrs_in = tt.addptr %base_in, %off_in : tensor<{m}x{n}x!tt.ptr<{mlir_ty}>, #blocked>, tensor<{m}x{n}xi32, #blocked>
+    %val = tt.load %ptrs_in : tensor<{m}x{n}x!tt.ptr<{mlir_ty}>, #blocked>
+    %buf = ttg.local_alloc %val : (tensor<{m}x{n}x{mlir_ty}, #blocked>) -> !ttg.memdesc<{m}x{n}x{mlir_ty}, #shared, #smem, mutable>
+    %loaded = ttg.local_load %buf : !ttg.memdesc<{m}x{n}x{mlir_ty}, #shared, #smem, mutable> -> tensor<{m}x{n}x{mlir_ty}, #dot_b>
+    %off_out = ttg.convert_layout %off_in : tensor<{m}x{n}xi32, #blocked> -> tensor<{m}x{n}xi32, #dot_b>
+    %base_out = tt.splat %out_ptr : !tt.ptr<{mlir_ty}> -> tensor<{m}x{n}x!tt.ptr<{mlir_ty}>, #dot_b>
+    %ptrs_out = tt.addptr %base_out, %off_out : tensor<{m}x{n}x!tt.ptr<{mlir_ty}>, #dot_b>, tensor<{m}x{n}xi32, #dot_b>
+    tt.store %ptrs_out, %loaded : tensor<{m}x{n}x!tt.ptr<{mlir_ty}>, #dot_b>
+    tt.return
+  }}
+}}
+"""
+    # Cover every single 8-bit pattern 0x00..0xFF four times across 32x32=1024 bytes.
+    raw_in = ((torch.arange(m * n, device=device, dtype=torch.int32) * 17 + 3) & 0xFF).to(torch.uint8)
+    raw_in[:256] = torch.arange(256, device=device, dtype=torch.uint8)
+    raw_in = raw_in.view(m, n)
+    raw_out = torch.empty_like(raw_in)
+    compiled = _compile_and_run_ttgir(ttgir, (raw_in, raw_out))
+    assert torch.equal(raw_out.cpu(), raw_in.cpu()), f"bit mismatches={(raw_out != raw_in).sum().item()}"
+    asm = compiled.asm["amdgcn"]
+    assert _count_inst(asm, "v_perm_b32") > 0
+    assert _count_inst(asm, "ds_write_b8") == 0
+    assert _count_inst(asm, "ds_read_m32x32_b8") > 0
+    assert _count_inst(asm, "ds_read_u8") == 0

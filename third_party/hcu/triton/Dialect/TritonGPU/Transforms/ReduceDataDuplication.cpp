@@ -1,3 +1,4 @@
+#include "TritonHCUGPUToLLVM/TargetUtils.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -20,6 +21,7 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
+#include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
 
 namespace mlir {
@@ -100,11 +102,12 @@ class TritonGPUReduceDataDuplicationPass
 public:
   void runOnOperation() override {
     ModuleOp mod = getOperation();
-    auto targetAttr =
-        mod->getAttrOfType<StringAttr>(triton::gpu::AttrTargetName);
-    bool isGfx936 =
-        targetAttr && targetAttr.getValue().starts_with("hip:") &&
-        targetAttr.getValue().drop_front(4).split(':').first == "gfx936";
+    auto arch = getHCUArch(mod);
+    bool supportsHcuTrans =
+        arch && triton::HCU::supportsHcuMatrixTransLoadB8(*arch);
+    size_t hcuLdsLimit =
+        arch ? static_cast<size_t>(triton::HCU::getSharedMemorySize(*arch))
+             : 64 * 1024;
     // Skip in warp-specialized modules so Membar never inserts an unrewritten
     // CTA-wide s_barrier for a subset of waves.
     bool hasWarpSpec =
@@ -116,7 +119,7 @@ public:
                         : WalkResult::advance();
            })
             .wasInterrupted();
-    bool enableHcuTrans = isGfx936 && !hasWarpSpec;
+    bool enableHcuTrans = supportsHcuTrans && !hasWarpSpec;
     SmallVector<triton::gpu::ConvertLayoutOp> cvtOps;
     mod.walk(
         [&](triton::gpu::ConvertLayoutOp cvtOp) { cvtOps.push_back(cvtOp); });
@@ -188,13 +191,13 @@ public:
                 transOp.getOrder()));
         auto sharedEnc = triton::gpu::SwizzledSharedEncodingAttr::get(
             mod.getContext(), transDotOp, srcType.getShape(), order,
-            newCTALayout, srcType.getElementType(), /*needTrans=*/true);
-        constexpr size_t kHcuLdsLimit = 64 * 1024;
+            newCTALayout, srcType.getElementType(), /*needTrans=*/true,
+            /*enableHcuTransLoadB8=*/true);
         size_t allocBytes = 1;
         bool exceedsLimit = false;
         for (int64_t dim : triton::gpu::getAllocationShapePerCTA(
                  sharedEnc, srcType.getShape())) {
-          if (dim <= 0 || allocBytes > kHcuLdsLimit / static_cast<size_t>(dim))
+          if (dim <= 0 || allocBytes > hcuLdsLimit / static_cast<size_t>(dim))
             exceedsLimit = true;
           else
             allocBytes *= static_cast<size_t>(dim);
@@ -228,7 +231,7 @@ public:
         size_t peak = (func && triton::isKernel(func))
                           ? afterAlloc.getSharedMemorySize(func)
                           : afterAlloc.getSharedMemorySize();
-        if (peak > kHcuLdsLimit) {
+        if (peak > hcuLdsLimit) {
           OpBuilder rb(cvtAnchor);
           auto rCvt = triton::gpu::ConvertLayoutOp::create(rb, cvtLoc, dstType,
                                                            origSrc);
@@ -260,7 +263,8 @@ public:
           dstType.getShape(), dstType.getElementType(),
           triton::gpu::SwizzledSharedEncodingAttr::get(
               mod.getContext(), dstDotOp, srcType.getShape(), order,
-              triton::gpu::getCTALayout(srcEncoding), srcType.getElementType()),
+              triton::gpu::getCTALayout(srcEncoding), srcType.getElementType(),
+              /*needTrans=*/false, supportsHcuTrans),
           sharedMemorySpace);
       auto tmp = triton::gpu::LocalAllocOp::create(builder, cvtOp.getLoc(),
                                                    tmpType, cvtOp.getSrc());

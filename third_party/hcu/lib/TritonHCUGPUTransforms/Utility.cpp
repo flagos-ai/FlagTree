@@ -343,6 +343,34 @@ ttg::PaddedSharedEncodingAttr composePaddedLayoutForAsyncCopyCDNA4(
       ctx, {{paddingInterval, paddingInElems}}, linearComponent);
 }
 
+ttg::AMDMfmaEncodingAttr getDotEncoding(Value inputValue, unsigned *opIdx,
+                                        unsigned *vecSize, bool *needTrans) {
+  if (!inputValue.hasOneUse())
+    return nullptr;
+
+  Operation *user = *inputValue.getUsers().begin();
+  if (user->getNumResults() != 1 ||
+      user->getBlock() != inputValue.getParentBlock())
+    return nullptr;
+
+  if (auto transOp = dyn_cast<tt::TransOp>(user)) {
+    if (transOp.getOrder() == ArrayRef<int32_t>{1, 0} && needTrans)
+      *needTrans = !*needTrans;
+  }
+  if (auto dotOp = dyn_cast<tt::DotOpInterface>(user)) {
+    OpOperand &use = *inputValue.getUses().begin();
+    *opIdx = use.getOperandNumber();
+    if (vecSize) {
+      auto operandType = cast<RankedTensorType>(inputValue.getType());
+      *vecSize = ttg::toLinearLayout(operandType).getNumConsecutiveInOut();
+    }
+    auto dotType = cast<RankedTensorType>(dotOp->getResult(0).getType());
+    return dyn_cast<ttg::AMDMfmaEncodingAttr>(dotType.getEncoding());
+  }
+
+  return getDotEncoding(user->getResult(0), opIdx, vecSize, needTrans);
+}
+
 ttg::PaddedSharedEncodingAttr
 composePaddedLayout(const tt::HCU::TargetInfo &targetInfo,
                     ttg::DotOperandEncodingAttr dotOpEnc,
