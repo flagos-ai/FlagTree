@@ -130,6 +130,9 @@ jobs:
           source "$FLAGMEGA_VENV/bin/activate"
           bash -euxo pipefail -c "$FLAGTREE_BUILD_COMMAND"
           git -C third_party/flagmega log -1 --format='FlagMega %H %s'
+          if [[ -f third_party/flagmega/ci/restore-example-publications.sh ]]; then
+            bash third_party/flagmega/ci/restore-example-publications.sh
+          fi
           PIP_CONSTRAINT=/dev/null python3 -m pip install './third_party/flagmega[test]'
           python3 -c "import triton, flagmega; print('triton', triton.__version__, triton.__file__); print('flagmega', flagmega.__file__)"
           echo "FLAGMEGA_VENV=$FLAGMEGA_VENV" >> "$GITHUB_ENV"
