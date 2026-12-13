@@ -23,7 +23,7 @@ def _ppu_sdk_available():
     return bool(os.environ.get("PPU_SDK") or os.environ.get("PPU_HOME") or shutil.which("ppu-llc"))
 
 
-def _lower_ttgir_to_llvm(ttgir_src: str, capability: int = 80) -> str:
+def _lower_ttgir_to_llvm(ttgir_src: str, capability: int = 80, *, check_odd_base: bool = False) -> str:
     ctx = ir.context()
     ir.load_dialects(ctx)
     ppu.load_dialects(ctx)
@@ -37,6 +37,14 @@ def _lower_ttgir_to_llvm(ttgir_src: str, capability: int = 80) -> str:
         pm.enable_debug()
         passes.convert.add_scf_to_cf(pm)
         ppu.passes.ttgpuir.add_allocate_shared_memory_ppu(pm, capability)
+        if check_odd_base:
+            pm.run(mod, "check_odd_shared_base")
+            allocs = [line for line in str(mod).splitlines() if "ttg.local_alloc" in line and "alignment = 1 :" in line]
+            assert len(allocs) == 1, str(mod)
+            offset = re.search(r"allocation.offset = (\d+)", allocs[0])
+            assert offset and int(offset.group(1)) % 2 == 1, allocs[0]
+            pm = ir.pass_manager(ctx)
+            pm.enable_debug()
         passes.ttgpuir.add_allocate_global_scratch_memory(pm)
         ppu.passes.ttgpuir.add_to_llvmir(pm, capability)
         ppu.passes.ttppugpuir.add_ppugpu_to_llvm(pm)
@@ -61,6 +69,17 @@ def _ptr_block_ir(prefix: str, ptr_arg: str, rows: int, cols: int, dtype: str, l
     %{prefix}_spl = tt.splat {ptr_arg} : !tt.ptr<{dtype}> -> tensor<{rows}x{cols}x!tt.ptr<{dtype}>, {layout}>
     %{prefix}_ptr = tt.addptr %{prefix}_spl, %{prefix}_off : tensor<{rows}x{cols}x!tt.ptr<{dtype}>, {layout}>, tensor<{rows}x{cols}xi32, {layout}>
     """
+
+
+def _odd_base_reservation(enabled):
+    if not enabled:
+        return "", "", ""
+    # Allocation places larger buffers first. The single internal padding
+    # byte makes this reservation 2049 bytes, just larger than the i8 tile.
+    # A dealloc keeps it live without reading uninitialized data.
+    layout = "#pad_shared = #ttg.padded_shared<[1024:+1] {order = [0], shape = [2048]}>"
+    memdesc = "!ttg.memdesc<2048xi8, #pad_shared, #ttg.shared_memory, mutable>"
+    return layout, f"%pad_buf = ttg.local_alloc : () -> {memdesc}", f"ttg.local_dealloc %pad_buf : {memdesc}"
 
 
 def _make_store_ttgir(
@@ -107,20 +126,7 @@ def _make_store_ttgir(
             store_enc = "#ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [8, 4], warpsPerCTA = [2, 2], order = [0, 1]}>"
         load_enc = "#ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [8, 4], warpsPerCTA = [2, 2], order = [0, 1]}>"
 
-    prefix_ir = ""
-    if odd_prefix_alloc:
-        # Live 1-byte padded allocation forces a subsequent alignment=1 alloc to
-        # receive an odd allocation.offset (not 4-byte aligned).
-        prefix_ir = """
-        %pad_buf = ttg.local_alloc {alignment = 1 : i32} : () -> !ttg.memdesc<1xi8, #pad_shared, #ttg.shared_memory, mutable>
-        """
-    keep_pad_ir = ""
-    if odd_prefix_alloc:
-        keep_pad_ir = """
-        %pad_val = ttg.local_load %pad_buf : !ttg.memdesc<1xi8, #pad_shared, #ttg.shared_memory, mutable> -> tensor<1xi8, #pad_blocked>
-        %pad_spl = tt.splat %y : !tt.ptr<i8> -> tensor<1x!tt.ptr<i8>, #pad_blocked>
-        tt.store %pad_spl, %pad_val : tensor<1x!tt.ptr<i8>, #pad_blocked>
-        """
+    pad_defs, prefix_ir, keep_pad_ir = _odd_base_reservation(odd_prefix_alloc)
 
     if use_reinterpret:
         mem_ir = f"""
@@ -141,11 +147,6 @@ def _make_store_ttgir(
         ttg.local_store %val, %buf : tensor<32x64xi8, #store> -> !ttg.memdesc<32x64xi8, #shared, #ttg.shared_memory, mutable>
         %out = ttg.local_load %buf : !ttg.memdesc<32x64xi8, #shared, #ttg.shared_memory, mutable> -> tensor<32x64xi8, #load>
         """
-
-    pad_defs = """
-    #pad_shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
-    #pad_blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
-    """ if odd_prefix_alloc else ""
 
     return f"""
     #store = {store_enc}
@@ -210,24 +211,7 @@ def _make_dot_transpose_load_ttgir(
         alloc_rows, alloc_cols = (BK * 2 if subslice_offsets and subslice_offsets[0] else BK,
                                   BN * 2 if subslice_offsets and subslice_offsets[1] else BN)
 
-    prefix_ir = ""
-    keep_pad_ir = ""
-    pad_defs = ""
-    if odd_prefix_alloc:
-        pad_defs = """
-        #pad_shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
-        #pad_blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
-        """
-        prefix_ir = """
-        %pad_buf = ttg.local_alloc {alignment = 1 : i32} : () -> !ttg.memdesc<1xi8, #pad_shared, #ttg.shared_memory, mutable>
-        """
-        keep_pad_ir = """
-        %pad_val = ttg.local_load %pad_buf : !ttg.memdesc<1xi8, #pad_shared, #ttg.shared_memory, mutable> -> tensor<1xi8, #pad_blocked>
-        %pad_spl = tt.splat %a_ptr : !tt.ptr<i8> -> tensor<1x!tt.ptr<i8>, #pad_blocked>
-        %pad_ld = tt.load %pad_spl : tensor<1x!tt.ptr<i8>, #pad_blocked>
-        %pad_sum = arith.addi %pad_val, %pad_ld : tensor<1xi8, #pad_blocked>
-        ttg.local_store %pad_sum, %pad_buf : tensor<1xi8, #pad_blocked> -> !ttg.memdesc<1xi8, #pad_shared, #ttg.shared_memory, mutable>
-        """
+    pad_defs, prefix_ir, keep_pad_ir = _odd_base_reservation(odd_prefix_alloc)
 
     if op_idx == 0:
         a_alloc_shape = f"{alloc_rows}x{alloc_cols}"
@@ -391,10 +375,10 @@ def test_ir_packed_i8_fallbacks(reason):
         llvm_ir = _lower_ttgir_to_llvm(ttgir, capability=89)
     elif reason == "unaligned_store":
         ttgir = _make_store_ttgir(2, "local_store", 16, 1, 4, [1, 0], alignment=1, odd_prefix_alloc=True)
-        llvm_ir = _lower_ttgir_to_llvm(ttgir, capability=80)
+        llvm_ir = _lower_ttgir_to_llvm(ttgir, capability=80, check_odd_base=True)
     elif reason == "unaligned_load":
         ttgir = _make_dot_transpose_load_ttgir(1, 16, 1, 4, alignment=1, odd_prefix_alloc=True)
-        llvm_ir = _lower_ttgir_to_llvm(ttgir, capability=80)
+        llvm_ir = _lower_ttgir_to_llvm(ttgir, capability=80, check_odd_base=True)
     elif reason == "identity_odd_subslice_load":
         ttgir = _make_dot_transpose_load_ttgir(1, 16, 1, 4, subslice_offsets=(0, 32), identity_odd_subslice=True)
         llvm_ir = _lower_ttgir_to_llvm(ttgir, capability=80)
@@ -408,6 +392,8 @@ def test_ir_packed_i8_fallbacks(reason):
         ttgir = _make_dot_transpose_load_ttgir(1, 1, 1, 4, subslice_offsets=(0, 32))
         llvm_ir = _lower_ttgir_to_llvm(ttgir, capability=80)
     assert "__flagtree_ppu_intrinsic__mat.trans.b8" not in llvm_ir
+    if reason == "unaligned_load":
+        assert "ppu.ldmatrix.sync.aligned.m16n16.x1.trans.b8" not in llvm_ir
 
 
 # ============================================================================
@@ -496,18 +482,41 @@ def test_hw_packed_transpose_load_only_bit_exact(tmp_path, op_idx, vec, per_phas
 
 
 @pytest.mark.skipif(not (_ppu_sdk_available() and _is_ppu_target()), reason="requires PPU hardware and SDK")
-def test_hw_unaligned_fallback_bit_exact(tmp_path):
-    ttgir = _make_store_ttgir(2, "local_store", 16, 1, 4, [1, 0], alignment=1, odd_prefix_alloc=True)
+@pytest.mark.parametrize("op_kind", ["local_alloc", "local_store"])
+def test_hw_unaligned_fallback_bit_exact(tmp_path, op_kind):
+    ttgir = _make_store_ttgir(2, op_kind, 16, 1, 4, [1, 0], alignment=1, odd_prefix_alloc=True)
+    llvm_ir = _lower_ttgir_to_llvm(ttgir, check_odd_base=True)
+    assert "__flagtree_ppu_intrinsic__mat.trans.b8" not in llvm_ir
     path = tmp_path / "unaligned_store.ttgir"
     path.write_text(ttgir)
     src = _all_byte_pattern_i8((32, 64), "cuda")
     dst = torch.empty_like(src)
     kernel = triton.compile(str(path))
+    llir = kernel.asm["llir"]
+    assert "mat.trans.b8" not in llir and "ldmatrix" not in llir
+    assert re.search(r"load i8, ptr addrspace\(3\).*align 1\b", llir)
     kernel[(1, 1, 1)](src, dst)
     torch.cuda.synchronize()
+    assert torch.equal(src.cpu(), dst.cpu())
+
+
+@pytest.mark.skipif(not (_ppu_sdk_available() and _is_ppu_target()), reason="requires PPU hardware and SDK")
+@pytest.mark.parametrize("op_idx", [0, 1])
+def test_hw_odd_base_dot_fallback_bit_exact(tmp_path, op_idx):
+    ttgir = _make_dot_transpose_load_ttgir(op_idx, 16, 1, 4, alignment=1, odd_prefix_alloc=True)
+    llvm_ir = _lower_ttgir_to_llvm(ttgir, check_odd_base=True)
+    assert "__flagtree_ppu_intrinsic__mat.trans.b8" not in llvm_ir
+    path = tmp_path / "unaligned_dot.ttgir"
+    path.write_text(ttgir)
+    a = _all_byte_pattern_i8((32, 64), "cuda")
+    b = _all_byte_pattern_i8((64, 32), "cuda")
+    c = torch.empty((32, 32), dtype=torch.int32, device="cuda")
+    kernel = triton.compile(str(path))
     assert "mat.trans.b8" not in kernel.asm["llir"]
-    # Element 0 is overwritten by the live 1-byte pad store; verify the rest bit-exact.
-    assert torch.equal(src.cpu().flatten()[1:], dst.cpu().flatten()[1:])
+    assert "ppu.ldmatrix.sync.aligned.m16n16.x1.trans.b8" not in kernel.asm["llir"]
+    assert re.search(r"store (?:<1 x i8>|i8) .*, ptr addrspace\(3\).*align 1\b", kernel.asm["llir"])
+    kernel[(1, 1, 1)](a, b, c)
+    assert torch.equal(c.cpu(), a.cpu().int() @ b.cpu().int())
 
 
 @triton.jit

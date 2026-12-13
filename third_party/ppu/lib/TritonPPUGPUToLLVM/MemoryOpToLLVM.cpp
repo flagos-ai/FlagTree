@@ -202,6 +202,17 @@ bool hasProvenPackedI8Alignment(Value memDescVal, MemDescType memDescType,
          sawAlloc;
 }
 
+// Both matrix loads and ordinary vectorized shared accesses can issue
+// word transactions. Use the same alignment proof before selecting either.
+bool requiresByteAccess(Value memDescVal, MemDescType memDescType,
+                        const ppu::TargetInfo &targetInfo) {
+  return targetInfo.getComputeCapability() == 80 &&
+         memDescType.getRank() == 2 &&
+         memDescType.getElementType().isInteger(8) &&
+         isa<SwizzledSharedEncodingAttr>(memDescType.getEncoding()) &&
+         !hasProvenPackedI8Alignment(memDescVal, memDescType);
+}
+
 std::optional<PackedI8TransposePlan> matchPackedI8TransposeLayout(
     MLIRContext *ctx, const LinearLayout &regLayout, MemDescType memDescType,
     ArrayRef<unsigned> candidateLanes, bool requireInvertibleRegLayout) {
@@ -278,18 +289,15 @@ Value emitPackedI8SmemAddress(Location loc, RewriterBase &rewriter,
 }
 
 LogicalResult lowerPackedI8SharedStore(
-    Location loc, const LinearLayout &regLayout, Value memDescVal,
-    MemDescType memDescType, ArrayRef<Value> values, Value smemBase,
-    Value affineOffset, ConversionPatternRewriter &rewriter,
-    const ppu::TargetInfo &targetInfo) {
+    Location loc, const LinearLayout &regLayout, MemDescType memDescType,
+    ArrayRef<Value> values, Value smemBase, Value affineOffset,
+    ConversionPatternRewriter &rewriter, const ppu::TargetInfo &targetInfo) {
   auto module = rewriter.getBlock()->getParent()->getParentOfType<ModuleOp>();
   if (targetInfo.getComputeCapability() != 80 ||
       memDescType.getAllocShape() != memDescType.getShape())
     return failure();
   APInt affine;
   if (!matchPattern(affineOffset, m_ConstantInt(&affine)) || !affine.isZero())
-    return failure();
-  if (!hasProvenPackedI8Alignment(memDescVal, memDescType))
     return failure();
   // Native mat.trans.b8 exchanges register byte bits 0/1 with lane bits 2/3.
   // For lane bits 0/1, permute source lanes before the transpose and invert
@@ -332,7 +340,7 @@ LogicalResult lowerPackedI8SharedStore(
 }
 
 LogicalResult lowerLdStMatrix(
-    Location loc, const LinearLayout &regLayout, Value memDescVal,
+    Location loc, const LinearLayout &regLayout, bool byteAccess,
     MemDescType memDescType,
     SmallVector<Value> &vals, // Input for stmatrix, output for ldmatrix
     SharedMemoryObject smemObj, ConversionPatternRewriter &rewriter,
@@ -345,12 +353,12 @@ LogicalResult lowerLdStMatrix(
     if (isStore) {
       auto newRegLayout = removeBroadcast.apply(regLayout);
       vals = removeBroadcast.apply(vals);
-      return lowerLdStMatrix(loc, newRegLayout, memDescVal, memDescType, vals,
+      return lowerLdStMatrix(loc, newRegLayout, byteAccess, memDescType, vals,
                              smemObj, rewriter, targetInfo, typeConverter);
     } else {
       auto newRegLayout = removeBroadcast.apply(regLayout);
       auto result =
-          lowerLdStMatrix(loc, newRegLayout, memDescVal, memDescType, vals,
+          lowerLdStMatrix(loc, newRegLayout, byteAccess, memDescType, vals,
                           smemObj, rewriter, targetInfo, typeConverter);
       if (succeeded(result)) {
         vals = broadcastAs(vals, regLayout);
@@ -373,9 +381,20 @@ LogicalResult lowerLdStMatrix(
   auto affineOffset = smemObj.getShmemOffset(loc, rewriter, memDescType);
   auto maskSpanAffineOffset = smemObj.getMaskSpanOffsets(memDescType);
   auto llvmElemTy = typeConverter->convertType(memDescType.getElementType());
+  if (byteAccess) {
+    // Generic lowering would infer vector width from the layout alone.
+    // Cap it at one byte even when registers hold adjacent elements.
+    auto loaded = lowerLdStShared(
+        loc, loc.getContext(), cvt, vals, llvmElemTy, smemBase,
+        [](Value offset) { return offset; }, affineOffset, maskSpanAffineOffset,
+        rewriter, targetInfo, /*maybeMaxVecElems=*/1);
+    if (!isStore)
+      vals = std::move(loaded);
+    return success();
+  }
   if (isStore && succeeded(lowerPackedI8SharedStore(
-                     loc, regLayout, memDescVal, memDescType, vals, smemBase,
-                     affineOffset, rewriter, targetInfo)))
+                     loc, regLayout, memDescType, vals, smemBase, affineOffset,
+                     rewriter, targetInfo)))
     return success();
   for (bool transpose : {false, true}) {
     auto result = LLVM::PPU::lowerLdStMatrix(
@@ -391,15 +410,14 @@ LogicalResult lowerLdStMatrix(
 // Load packed INT8 operands through a register transpose. The shared-memory
 // offset includes any swizzled subslice offset.
 LogicalResult lowerPackedI8Transpose(Location loc, RankedTensorType tensorTy,
-                                     Value memDescVal, MemDescType memDescType,
-                                     Value &src, Value smemBase,
-                                     Value affineOffset, Type llvmElemTy,
+                                     MemDescType memDescType, Value &src,
+                                     Value smemBase, Value affineOffset,
+                                     Type llvmElemTy,
                                      ConversionPatternRewriter &rewriter,
                                      const ppu::TargetInfo &targetInfo,
                                      const LLVMTypeConverter *typeConverter) {
   auto *ctx = loc.getContext();
   if (targetInfo.getComputeCapability() != 80 ||
-      !hasProvenPackedI8Alignment(memDescVal, memDescType) ||
       minimalCvtLayout(memDescType, tensorTy)
           .hasInDim(StringAttr::get(ctx, "block")))
     return failure();
@@ -437,8 +455,8 @@ LogicalResult lowerPackedI8Transpose(Location loc, RankedTensorType tensorTy,
 }
 
 LogicalResult lowerPPULdMatrix(
-    Location loc, RankedTensorType tensorTy, Value memDescVal,
-    MemDescType memDescType, bool transpose, Value &src, // Output for ldmatrix
+    Location loc, RankedTensorType tensorTy, MemDescType memDescType,
+    bool transpose, Value &src, // Output for ldmatrix
     Value smemBase, Value affineOffset, Type llvmElemTy,
     ConversionPatternRewriter &rewriter, const ppu::TargetInfo &targetInfo,
     const LLVMTypeConverter *typeConverter,
@@ -480,8 +498,8 @@ LogicalResult lowerPPULdMatrix(
                              tensorTy.getElementType().isInteger(8) &&
                              shape[kOrder] >= 32 && shape[nonKOrder] >= 16;
   if (packedInt8Transpose &&
-      succeeded(lowerPackedI8Transpose(loc, tensorTy, memDescVal, memDescType,
-                                       src, smemBase, affineOffset, llvmElemTy,
+      succeeded(lowerPackedI8Transpose(loc, tensorTy, memDescType, src,
+                                       smemBase, affineOffset, llvmElemTy,
                                        rewriter, targetInfo, typeConverter)))
     return success();
 
@@ -727,31 +745,29 @@ public:
       }
     }
 
-    Value affineOffset =
-        smemObj.getShmemOffset(op.getLoc(), rewriter, memDescType);
-
-    // Try to lower to ppu.ldmatrix
-    bool lowered = false;
-    Value val;
-    for (bool transpose : {false, true}) {
-      lowered =
-          lowerPPULdMatrix(op.getLoc(), dstTy, op.getSrc(), memDescType,
-                           transpose, val, smemBase, affineOffset, llvmElemTy,
-                           rewriter, targetInfo, getTypeConverter())
-              .succeeded();
-      if (lowered) {
-        rewriter.replaceOp(op, val);
-        return success();
+    // The legacy operand-B ldmatrix path also requires an aligned base.
+    bool byteAccess = requiresByteAccess(op.getSrc(), memDescType, targetInfo);
+    if (!byteAccess) {
+      Value affineOffset =
+          smemObj.getShmemOffset(op.getLoc(), rewriter, memDescType);
+      for (bool transpose : {false, true}) {
+        Value val;
+        if (succeeded(lowerPPULdMatrix(op.getLoc(), dstTy, memDescType,
+                                       transpose, val, smemBase, affineOffset,
+                                       llvmElemTy, rewriter, targetInfo,
+                                       getTypeConverter()))) {
+          rewriter.replaceOp(op, val);
+          return success();
+        }
       }
     }
 
-    // Try to lower to ldmatrix
     auto *typeConverter = getTypeConverter();
     llvm::SmallVector<Value> values;
     auto regLayout = toLinearLayout(dstTy);
-    auto result = lowerLdStMatrix(op.getLoc(), regLayout, op.getSrc(),
-                                  memDescType, values, smemObj, rewriter,
-                                  targetInfo, getTypeConverter());
+    auto result =
+        lowerLdStMatrix(op.getLoc(), regLayout, byteAccess, memDescType, values,
+                        smemObj, rewriter, targetInfo, getTypeConverter());
     if (failed(result)) {
       return failure();
     }
@@ -908,9 +924,11 @@ struct LocalAllocOpConversion
 
     auto regLayout = toLinearLayout(regTy);
     auto values = unpackLLElements(op.getLoc(), adaptor.getSrc(), rewriter);
-    auto result = lowerLdStMatrix(op.getLoc(), regLayout, op.getResult(),
-                                  memDescType, values, smemObj, rewriter,
-                                  targetInfo, getTypeConverter());
+    bool byteAccess =
+        requiresByteAccess(op.getResult(), memDescType, targetInfo);
+    auto result =
+        lowerLdStMatrix(op.getLoc(), regLayout, byteAccess, memDescType, values,
+                        smemObj, rewriter, targetInfo, getTypeConverter());
     if (failed(result)) {
       return failure();
     }
@@ -944,9 +962,10 @@ struct LocalStoreOpConversion
 
     auto regLayout = toLinearLayout(srcTy);
     auto values = unpackLLElements(op.getLoc(), adaptor.getSrc(), rewriter);
-    auto result = lowerLdStMatrix(op.getLoc(), regLayout, op.getDst(),
-                                  memDescType, values, smemObj, rewriter,
-                                  targetInfo, getTypeConverter());
+    bool byteAccess = requiresByteAccess(op.getDst(), memDescType, targetInfo);
+    auto result =
+        lowerLdStMatrix(op.getLoc(), regLayout, byteAccess, memDescType, values,
+                        smemObj, rewriter, targetInfo, getTypeConverter());
     if (failed(result)) {
       return failure();
     }
