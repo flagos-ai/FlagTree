@@ -124,6 +124,7 @@ jobs:
         env:
           FLAGTREE_BUILD_COMMAND: ${{ inputs.flagtree-build-command }}
           USE_FLAGMEGA: 'ON'
+          QWEN4_H800: ${{ inputs.qwen4-h800 }}
         run: |
           set -euo pipefail
           # FlagMega's OR-Tools needs protobuf >= 5.26.1, which the runners'
@@ -134,10 +135,13 @@ jobs:
           source "$FLAGMEGA_VENV/bin/activate"
           bash -euxo pipefail -c "$FLAGTREE_BUILD_COMMAND"
           git -C third_party/flagmega log -1 --format='FlagMega %H %s'
-          if [[ -f third_party/flagmega/ci/restore-example-publications.sh ]]; then
+          extras=test
+          if [[ "$QWEN4_H800" == true ]]; then
+            extras=gguf
+          elif [[ -f third_party/flagmega/ci/restore-example-publications.sh ]]; then
             bash third_party/flagmega/ci/restore-example-publications.sh
           fi
-          PIP_CONSTRAINT=/dev/null python3 -m pip install './third_party/flagmega[test]'
+          PIP_CONSTRAINT=/dev/null python3 -m pip install "./third_party/flagmega[$extras]"
           python3 -c "import triton, flagmega; print('triton', triton.__version__, triton.__file__); print('flagmega', flagmega.__file__)"
           echo "FLAGMEGA_VENV=$FLAGMEGA_VENV" >> "$GITHUB_ENV"
 
@@ -249,7 +253,6 @@ jobs:
         if: ${{ steps.gate.outputs.run == 'true' && inputs.qwen4-h800 }}
         timeout-minutes: 45
         env:
-          QWEN4_CHECKPOINT: ${{ vars.FLAGMEGA_QWEN4_H800_CHECKPOINT }}
           OMP_NUM_THREADS: '1'
           MKL_NUM_THREADS: '1'
           OPENBLAS_NUM_THREADS: '1'
@@ -258,10 +261,10 @@ jobs:
           source ~/env.sh
           set -euo pipefail
           source "$FLAGMEGA_VENV/bin/activate"
-          : "${QWEN4_CHECKPOINT:?Set FLAGMEGA_QWEN4_H800_CHECKPOINT to the cached first GGUF shard}"
+          flagtree_revision=$(git rev-parse HEAD)
+          cd third_party/flagmega
           visible_devices=${CUDA_VISIBLE_DEVICES:-0}
-          CUDA_VISIBLE_DEVICES="${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP" python3 \
-            third_party/flagmega/examples/04-qwen4-35b-a3b-iq4/nvidia-h800/performance_gate.py \
-            --checkpoint "$QWEN4_CHECKPOINT" \
-            --candidate-revision "$(git rev-parse HEAD)" \
-            --candidate-flagmega "$(git -C third_party/flagmega rev-parse HEAD)"
+          CUDA_VISIBLE_DEVICES="${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP" \
+            python3 -m tests.qwen4.performance_gate \
+            --candidate-revision "$flagtree_revision" \
+            --candidate-flagmega "$(git rev-parse HEAD)"
