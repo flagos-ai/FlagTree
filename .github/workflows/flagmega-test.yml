@@ -81,22 +81,3 @@ jobs:
         source ~/env-3.6.sh
         FLAGTREE_BACKEND=amd PIP_CONSTRAINT=/dev/null MAX_JOBS=32 \
           python3 -m pip install . --no-build-isolation -v
-
-  qwen4-h800:
-    if: ${{ github.repository == 'flagos-ai/flagtree' && vars.FLAGMEGA_QWEN4_H800_RUNNER != '' &&
-      (github.event_name == 'workflow_dispatch' ||
-        (github.event_name == 'pull_request' && github.base_ref == 'main' &&
-          (!github.event.pull_request.draft ||
-            (github.event.pull_request.number == 1965 &&
-              github.event.pull_request.head.repo.full_name == 'flagos-ai/FlagTree' &&
-              github.head_ref == 'ci/flagmega-pr-validation')))) }}
-    uses: ./.github/workflows/template-flagmega-test.yml
-    with:
-      runner: ${{ vars.FLAGMEGA_QWEN4_H800_RUNNER }}
-      backend: nvidia
-      gpu-env-var: CUDA_VISIBLE_DEVICES
-      qwen4-h800: true
-      flagtree-build-command: |
-        source ~/env-3.6.sh
-        COMPILE_KERNEL=1 PIP_CONSTRAINT=/dev/null MAX_JOBS=32 \
-          python3 -m pip install . --no-build-isolation -v

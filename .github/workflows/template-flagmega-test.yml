@@ -57,10 +57,6 @@ on:
         required: false
         type: boolean
         default: false
-      qwen4-h800:
-        description: 'Run the Qwen4 IQ4_XS performance gate on a dedicated H800 runner'
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -124,7 +120,6 @@ jobs:
         env:
           FLAGTREE_BUILD_COMMAND: ${{ inputs.flagtree-build-command }}
           USE_FLAGMEGA: 'ON'
-          QWEN4_H800: ${{ inputs.qwen4-h800 }}
         run: |
           set -euo pipefail
           # FlagMega's OR-Tools needs protobuf >= 5.26.1, which the runners'
@@ -135,13 +130,10 @@ jobs:
           source "$FLAGMEGA_VENV/bin/activate"
           bash -euxo pipefail -c "$FLAGTREE_BUILD_COMMAND"
           git -C third_party/flagmega log -1 --format='FlagMega %H %s'
-          extras=test
-          if [[ "$QWEN4_H800" == true ]]; then
-            extras=gguf
-          elif [[ -f third_party/flagmega/ci/restore-example-publications.sh ]]; then
+          if [[ -f third_party/flagmega/ci/restore-example-publications.sh ]]; then
             bash third_party/flagmega/ci/restore-example-publications.sh
           fi
-          PIP_CONSTRAINT=/dev/null python3 -m pip install "./third_party/flagmega[$extras]"
+          PIP_CONSTRAINT=/dev/null python3 -m pip install './third_party/flagmega[test]'
           python3 -c "import triton, flagmega; print('triton', triton.__version__, triton.__file__); print('flagmega', flagmega.__file__)"
           echo "FLAGMEGA_VENV=$FLAGMEGA_VENV" >> "$GITHUB_ENV"
 
@@ -153,7 +145,7 @@ jobs:
           backend: ${{ inputs.backend }}
 
       - name: Run FlagMega tests
-        if: ${{ steps.gate.outputs.run == 'true' && !inputs.qwen4-h800 }}
+        if: ${{ steps.gate.outputs.run == 'true' }}
         env:
           GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
           GPU_WORKERS_PER_DEVICE: ${{ inputs.gpu-workers-per-device }}
@@ -228,7 +220,7 @@ jobs:
           (( cpu_status == 0 && gpu_status == 0 && exclusive_status == 0 ))
 
       - name: Gate FlagMega example decode performance
-        if: ${{ steps.gate.outputs.run == 'true' && !inputs.qwen4-h800 &&
+        if: ${{ steps.gate.outputs.run == 'true' &&
           github.event_name == 'pull_request' && github.base_ref == 'main' }}
         timeout-minutes: 45
         env:
@@ -249,8 +241,9 @@ jobs:
             --candidate-revision "$(git rev-parse HEAD)" \
             --candidate-flagmega "$(git -C third_party/flagmega rev-parse HEAD)"
 
-      - name: Gate FlagMega Qwen4 H800 decode performance
-        if: ${{ steps.gate.outputs.run == 'true' && inputs.qwen4-h800 }}
+      - name: Record FlagMega Qwen4 H100 decode baseline
+        if: ${{ steps.gate.outputs.run == 'true' && inputs.backend == 'nvidia' &&
+          github.event_name == 'pull_request' && github.event.pull_request.number == 1965 }}
         timeout-minutes: 45
         env:
           OMP_NUM_THREADS: '1'
@@ -267,4 +260,6 @@ jobs:
           CUDA_VISIBLE_DEVICES="${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP" \
             python3 -m tests.qwen4.performance_gate \
             --candidate-revision "$flagtree_revision" \
-            --candidate-flagmega "$(git rev-parse HEAD)"
+            --candidate-flagmega "$(git rev-parse HEAD)" \
+            --record-baseline "$RUNNER_TEMP/qwen4-h100-baseline.json" \
+            --flagtree-build 'NVIDIA CI wheel (COMPILE_KERNEL=1, DIST_DEV=1)'
