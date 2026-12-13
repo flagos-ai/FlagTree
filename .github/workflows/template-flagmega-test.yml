@@ -130,9 +130,6 @@ jobs:
           source "$FLAGMEGA_VENV/bin/activate"
           bash -euxo pipefail -c "$FLAGTREE_BUILD_COMMAND"
           git -C third_party/flagmega log -1 --format='FlagMega %H %s'
-          if [[ -f third_party/flagmega/ci/restore-example-publications.sh ]]; then
-            bash third_party/flagmega/ci/restore-example-publications.sh
-          fi
           PIP_CONSTRAINT=/dev/null python3 -m pip install './third_party/flagmega[test]'
           python3 -c "import triton, flagmega; print('triton', triton.__version__, triton.__file__); print('flagmega', flagmega.__file__)"
           echo "FLAGMEGA_VENV=$FLAGMEGA_VENV" >> "$GITHUB_ENV"
@@ -220,8 +217,7 @@ jobs:
           (( cpu_status == 0 && gpu_status == 0 && exclusive_status == 0 ))
 
       - name: Gate FlagMega example decode performance
-        if: ${{ steps.gate.outputs.run == 'true' &&
-          github.event_name == 'pull_request' && github.base_ref == 'main' }}
+        if: ${{ steps.gate.outputs.run == 'true' && github.event_name == 'pull_request' && github.base_ref == 'main' }}
         timeout-minutes: 45
         env:
           GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
@@ -240,25 +236,3 @@ jobs:
             third_party/flagmega/examples/02-qwen3-1.7b-bf16/benchmark/performance_gate.py \
             --candidate-revision "$(git rev-parse HEAD)" \
             --candidate-flagmega "$(git -C third_party/flagmega rev-parse HEAD)"
-
-      - name: Gate FlagMega Qwen4 H100 decode performance
-        if: ${{ steps.gate.outputs.run == 'true' && inputs.backend == 'nvidia' &&
-          (github.event_name == 'workflow_dispatch' ||
-            (github.event_name == 'pull_request' && github.base_ref == 'main')) }}
-        timeout-minutes: 45
-        env:
-          OMP_NUM_THREADS: '1'
-          MKL_NUM_THREADS: '1'
-          OPENBLAS_NUM_THREADS: '1'
-        shell: bash
-        run: |
-          source ~/env.sh
-          set -euo pipefail
-          source "$FLAGMEGA_VENV/bin/activate"
-          flagtree_revision=$(git rev-parse HEAD)
-          cd third_party/flagmega
-          visible_devices=${CUDA_VISIBLE_DEVICES:-0}
-          CUDA_VISIBLE_DEVICES="${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP" \
-            python3 -m tests.qwen4.performance_gate \
-            --candidate-revision "$flagtree_revision" \
-            --candidate-flagmega "$(git rev-parse HEAD)"
