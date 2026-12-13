@@ -685,4 +685,6 @@ please share the reproducer above with Triton project.
     @functools.lru_cache()
     def hash(self):
         version = get_ppu_llc_version()
+        if COMMON_IR_ENABLED:
+            return f'{version}-{self.target.arch}-common-ir'
         return f'{version}-{self.target.arch}'

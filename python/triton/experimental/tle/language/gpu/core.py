@@ -1674,9 +1674,9 @@ def copy(
             # is_async through CommonIR tile.copy (CUDA and PPU cp.async, Iluvatar SME G2S).
             if backend not in ("cuda", "corex", "ppu"):
                 raise ValueError("GPU CommonIR copy does not support explicit async transport")
-        # Iluvatar's masked tile.copy supports only synchronous transfers.
+        # Iluvatar and PPU support masked tile.copy for synchronous transfers.
         supports_masked_copy = (backend == "cuda" or mthreads_enabled or FLAGTREE_BACKEND in ("enflame", "hcu", "metax")
-                                or (iluvatar_enabled and not is_async))
+                                or ((iluvatar_enabled or backend == "ppu") and not is_async))
         if other is not None and not supports_masked_copy:
             raise ValueError("GPU CommonIR copy does not yet support other")
         if mask is not None and not supports_masked_copy:
