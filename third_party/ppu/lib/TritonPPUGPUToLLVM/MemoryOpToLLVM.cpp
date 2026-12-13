@@ -29,9 +29,12 @@
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/ControlFlowInterfaces.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "triton/Analysis/Allocation.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
@@ -80,39 +83,146 @@ LLVM::LLVMFuncOp getPPUMatTransB8Intrinsic(RewriterBase &rewriter, Location loc,
   return func;
 }
 
-LogicalResult lowerPackedI8SharedStore(
-    Location loc, const LinearLayout &regLayout, MemDescType memDescType,
-    ArrayRef<Value> values, Value smemBase, Value affineOffset,
-    ConversionPatternRewriter &rewriter, const ppu::TargetInfo &targetInfo) {
-  auto module = rewriter.getBlock()->getParent()->getParentOfType<ModuleOp>();
-  if (targetInfo.getComputeCapability() != 80 || memDescType.getRank() != 2 ||
+struct PackedI8TransposePlan {
+  LinearLayout layout;
+  unsigned laneStart = 2;
+  unsigned offsetIndex = 0;
+  unsigned regCount = 0;
+};
+
+// Verify that both the shared-memory base address and any dynamic subslice XOR
+// offset are provably 4-byte aligned, so 32-bit packed loads/stores are
+// aligned and XORing affineOffset never permutes bytes within a 4-byte word.
+bool hasProvenPackedI8AlignmentImpl(Value val, uint64_t requiredAlign,
+                                    DenseSet<Value> &visited, bool &sawAlloc) {
+  if (!val)
+    return false;
+  if (!visited.insert(val).second)
+    return true;
+  if (auto castOp = val.getDefiningOp<UnrealizedConversionCastOp>()) {
+    if (castOp.getInputs().size() != 1)
+      return false;
+    return hasProvenPackedI8AlignmentImpl(castOp.getInputs().front(),
+                                          requiredAlign, visited, sawAlloc);
+  }
+  if (auto allocOp = val.getDefiningOp<LocalAllocOp>()) {
+    if (!allocOp.isSharedMemoryAlloc())
+      return false;
+    int32_t align = allocOp.getAlignmentOrDefault();
+    auto offAttr = allocOp->getAttrOfType<IntegerAttr>("allocation.offset");
+    if (align <= 0 || (static_cast<uint64_t>(align) % requiredAlign) != 0 ||
+        !offAttr || (offAttr.getValue().getZExtValue() % requiredAlign) != 0)
+      return false;
+    auto func = allocOp->getParentOfType<FunctionOpInterface>();
+    auto mod = allocOp->getParentOfType<ModuleOp>();
+    if (!func || !mod || !triton::isKernel(func))
+      return false;
+    if (auto llvmFn = dyn_cast<LLVM::LLVMFuncOp>(func.getOperation());
+        llvmFn && llvmFn.getLinkage() != LLVM::Linkage::External)
+      return false;
+    auto globalBase = mod.lookupSymbol<LLVM::GlobalOp>("global_smem");
+    if (!globalBase)
+      return false;
+    uint64_t gAlign = globalBase.getAlignment().value_or(1);
+    if (gAlign < requiredAlign || (gAlign % requiredAlign) != 0)
+      return false;
+    sawAlloc = true;
+    return true;
+  }
+  if (auto subsliceOp = val.getDefiningOp<MemDescSubsliceOp>()) {
+    auto srcTy = subsliceOp.getSrc().getType();
+    auto dstTy = subsliceOp.getType();
+    auto offsets = subsliceOp.getOffsets();
+    // Guard against MemDescSubsliceOp::verify() allowing non-zero offsets on
+    // identity subslices (srcShape == dstShape).
+    if (srcTy.getShape() == dstTy.getShape() &&
+        llvm::any_of(offsets, [](int32_t off) { return off != 0; }))
+      return false;
+    for (auto [dim, off] : llvm::enumerate(offsets)) {
+      int64_t dimSize = dstTy.getDimSize(dim);
+      if (off < 0 || dimSize <= 0 || (off & (dimSize - 1)) != 0)
+        return false;
+    }
+    auto order = getOrder(dstTy);
+    if (!order.empty() && order[0] < offsets.size() &&
+        (static_cast<uint64_t>(offsets[order[0]]) % requiredAlign) != 0)
+      return false;
+    return hasProvenPackedI8AlignmentImpl(subsliceOp.getSrc(), requiredAlign,
+                                          visited, sawAlloc);
+  }
+  if (auto transOp = val.getDefiningOp<MemDescTransOp>())
+    return hasProvenPackedI8AlignmentImpl(transOp.getSrc(), requiredAlign,
+                                          visited, sawAlloc);
+  if (auto indexOp = val.getDefiningOp<MemDescIndexOp>()) {
+    auto dstTy = indexOp.getType();
+    if (isa<PaddedSharedEncodingAttr>(dstTy.getEncoding()))
+      return false;
+    uint64_t sliceBits = static_cast<uint64_t>(product(getAllocationShapePerCTA(
+                             dstTy.getEncoding(), dstTy.getShape()))) *
+                         dstTy.getElementTypeBitWidth();
+    if ((sliceBits % (requiredAlign * 8)) != 0)
+      return false;
+    return hasProvenPackedI8AlignmentImpl(indexOp.getSrc(), requiredAlign,
+                                          visited, sawAlloc);
+  }
+  if (auto arg = dyn_cast<BlockArgument>(val)) {
+    Block *owner = arg.getOwner();
+    if (!owner || owner->hasNoPredecessors())
+      return false;
+    for (BlockOperand &use : owner->getUses()) {
+      auto branch = dyn_cast<BranchOpInterface>(use.getOwner());
+      if (!branch)
+        return false;
+      auto succOps = branch.getSuccessorOperands(use.getOperandNumber());
+      if (arg.getArgNumber() >= succOps.size() ||
+          succOps.isOperandProduced(arg.getArgNumber()))
+        return false;
+      if (!hasProvenPackedI8AlignmentImpl(succOps[arg.getArgNumber()],
+                                          requiredAlign, visited, sawAlloc))
+        return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool hasProvenPackedI8Alignment(Value memDescVal, MemDescType memDescType,
+                                uint64_t requiredAlign = 4) {
+  if (!memDescVal ||
+      memDescType.getAllocShape().size() < memDescType.getShape().size() ||
+      memDescType.getAllocShape().size() - memDescType.getShape().size() > 1)
+    return false;
+  if ((SharedMemoryObject::getMaskSpanOffsets(memDescType) &
+       (requiredAlign - 1)) != 0)
+    return false;
+  DenseSet<Value> visited;
+  bool sawAlloc = false;
+  return hasProvenPackedI8AlignmentImpl(memDescVal, requiredAlign, visited,
+                                        sawAlloc) &&
+         sawAlloc;
+}
+
+std::optional<PackedI8TransposePlan> matchPackedI8TransposeLayout(
+    MLIRContext *ctx, const LinearLayout &regLayout, MemDescType memDescType,
+    ArrayRef<unsigned> candidateLanes, bool requireInvertibleRegLayout) {
+  if (memDescType.getRank() != 2 ||
       !memDescType.getElementType().isInteger(8) ||
       !isa<SwizzledSharedEncodingAttr>(memDescType.getEncoding()) ||
-      memDescType.getAllocShape() != memDescType.getShape() ||
-      !regLayout.isInvertible())
-    return failure();
-  APInt affine;
-  if (!matchPattern(affineOffset, m_ConstantInt(&affine)) || !affine.isZero())
-    return failure();
-  auto *ctx = rewriter.getContext();
+      (requireInvertibleRegLayout && !regLayout.isInvertible()))
+    return std::nullopt;
   auto key = [ctx](StringRef name) { return StringAttr::get(ctx, name); };
-  auto kReg = key("register"), kLane = key("lane"), kWarp = key("warp");
-  auto kBlock = key("block"), kOffset = key("offset");
+  auto kReg = key("register"), kLane = key("lane"), kOffset = key("offset");
   auto bases = regLayout.getBases();
   if (bases[kReg].size() < 2 || bases[kLane].size() < 4)
-    return failure();
+    return std::nullopt;
   unsigned count = regLayout.getInDimSize(kReg);
-  if (count < 4 || count % 4 || values.size() != count)
-    return failure();
+  if (count < 4 || count % 4 != 0)
+    return std::nullopt;
   auto memLayout = toLinearLayout(memDescType);
   if (!memLayout.isInvertible())
-    return failure();
-  std::optional<LinearLayout> store;
-  unsigned laneStart = 2, offsetIndex = 0;
-  // Native byte transpose exchanges register byte bits with lane bits 2/3.
-  // For lane bits 0/1, permute source lanes before the transpose and invert
-  // that permutation through the store addresses.
-  for (unsigned candidateLane : {2u, 0u}) {
+    return std::nullopt;
+
+  for (unsigned candidateLane : candidateLanes) {
     auto candidateBases = bases;
     std::swap(candidateBases[kReg][0], candidateBases[kLane][candidateLane]);
     std::swap(candidateBases[kReg][1],
@@ -121,11 +231,12 @@ LogicalResult lowerPackedI8SharedStore(
     auto conversion = candidate.invertAndCompose(memLayout);
     auto names = llvm::to_vector(conversion.getOutDimNames());
     auto offsetIt = llvm::find(names, kOffset);
-    if (offsetIt == names.end())
+    if (offsetIt == names.end() || !conversion.hasInDim(kReg))
       continue;
     unsigned position = std::distance(names.begin(), offsetIt);
-    // A packed 32-bit store is valid only when every other basis preserves
-    // 4-byte alignment on the shared-memory offset dimension.
+    // A packed 32-bit access is valid only when register bits 0..1 map to
+    // contiguous bytes 1, 2 and every other basis preserves 4-byte alignment
+    // on the shared-memory offset dimension.
     bool contiguous = true;
     for (const auto &entry : conversion.getBases()) {
       for (unsigned bit = 0; bit < entry.second.size(); ++bit) {
@@ -140,20 +251,59 @@ LogicalResult lowerPackedI8SharedStore(
         }
       }
     }
-    if (contiguous) {
-      store = std::move(conversion);
-      laneStart = candidateLane;
-      offsetIndex = position;
-      break;
-    }
+    if (contiguous)
+      return PackedI8TransposePlan{std::move(conversion), candidateLane,
+                                   position, count};
   }
-  if (!store)
+  return std::nullopt;
+}
+
+Value emitPackedI8SmemAddress(Location loc, RewriterBase &rewriter,
+                              TritonLLVMOpBuilder &b,
+                              const PackedI8TransposePlan &plan,
+                              unsigned regIndex, Value lane, Value warpId,
+                              Value smemBase, Value affineOffset,
+                              Type llvmElemTy) {
+  auto *ctx = rewriter.getContext();
+  auto key = [ctx](StringRef name) { return StringAttr::get(ctx, name); };
+  auto offsets = applyLinearLayout(loc, rewriter, plan.layout,
+                                   {{key("register"), b.i32_val(regIndex)},
+                                    {key("lane"), lane},
+                                    {key("warp"), warpId},
+                                    {key("block"), b.i32_val(0)}});
+  return b.gep(
+      ptr_ty(ctx, 3), llvmElemTy, smemBase,
+      b.xor_(offsets[plan.offsetIndex].second, affineOffset).getResult(),
+      LLVM::GEPNoWrapFlags::inbounds);
+}
+
+LogicalResult lowerPackedI8SharedStore(
+    Location loc, const LinearLayout &regLayout, Value memDescVal,
+    MemDescType memDescType, ArrayRef<Value> values, Value smemBase,
+    Value affineOffset, ConversionPatternRewriter &rewriter,
+    const ppu::TargetInfo &targetInfo) {
+  auto module = rewriter.getBlock()->getParent()->getParentOfType<ModuleOp>();
+  if (targetInfo.getComputeCapability() != 80 ||
+      memDescType.getAllocShape() != memDescType.getShape())
+    return failure();
+  APInt affine;
+  if (!matchPattern(affineOffset, m_ConstantInt(&affine)) || !affine.isZero())
+    return failure();
+  if (!hasProvenPackedI8Alignment(memDescVal, memDescType))
+    return failure();
+  // Native mat.trans.b8 exchanges register byte bits 0/1 with lane bits 2/3.
+  // For lane bits 0/1, permute source lanes before the transpose and invert
+  // that involution through the store addresses.
+  auto plan = matchPackedI8TransposeLayout(rewriter.getContext(), regLayout,
+                                           memDescType, {2u, 0u},
+                                           /*requireInvertibleRegLayout=*/true);
+  if (!plan || values.size() != plan->regCount)
     return failure();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto nativeTranspose = getPPUMatTransB8Intrinsic(rewriter, loc, module);
   auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
   Value shuffledLane;
-  if (laneStart == 0) {
+  if (plan->laneStart == 0) {
     shuffledLane =
         b.or_(b.and_(laneId, b.i32_val(16)),
               b.or_(b.shl(b.and_(laneId, b.i32_val(3)), b.i32_val(2)),
@@ -161,28 +311,20 @@ LogicalResult lowerPackedI8SharedStore(
   }
   auto element = rewriter.getI8Type();
   auto packed = vec_ty(element, 4);
-  for (unsigned index = 0; index < count; index += 4) {
+  Value storeLane = plan->laneStart == 0 ? shuffledLane : laneId;
+  for (unsigned index = 0; index < plan->regCount; index += 4) {
     Value bytes = b.undef(packed);
     for (unsigned byte = 0; byte < 4; ++byte)
       bytes = b.insert_element(bytes, values[index + byte], b.i32_val(byte));
     Value word = b.bitcast(bytes, i32_ty);
-    if (laneStart == 0)
+    if (plan->laneStart == 0)
       word = LLVM::PPU::shuffleIdx(loc, rewriter, word, shuffledLane);
     Value changed =
         createLLVMCallOp(rewriter, loc, nativeTranspose, ValueRange{word})
             .getResult();
-    // The lane permutation is an involution, so remap the address instead of
-    // shuffling the transposed value a second time.
-    Value storeLane = laneStart == 0 ? shuffledLane : laneId;
-    auto offsets = applyLinearLayout(loc, rewriter, *store,
-                                     {{kReg, b.i32_val(index)},
-                                      {kLane, storeLane},
-                                      {kWarp, warpId},
-                                      {kBlock, b.i32_val(0)}});
     Value address =
-        b.gep(ptr_ty(ctx, 3), element, smemBase,
-              b.xor_(offsets[offsetIndex].second, affineOffset).getResult(),
-              LLVM::GEPNoWrapFlags::inbounds);
+        emitPackedI8SmemAddress(loc, rewriter, b, *plan, index, storeLane,
+                                warpId, smemBase, affineOffset, element);
     auto operation = b.store(changed, address);
     operation.setAlignment(4);
   }
@@ -190,7 +332,8 @@ LogicalResult lowerPackedI8SharedStore(
 }
 
 LogicalResult lowerLdStMatrix(
-    Location loc, const LinearLayout &regLayout, MemDescType memDescType,
+    Location loc, const LinearLayout &regLayout, Value memDescVal,
+    MemDescType memDescType,
     SmallVector<Value> &vals, // Input for stmatrix, output for ldmatrix
     SharedMemoryObject smemObj, ConversionPatternRewriter &rewriter,
     const ppu::TargetInfo &targetInfo, const LLVMTypeConverter *typeConverter) {
@@ -202,13 +345,13 @@ LogicalResult lowerLdStMatrix(
     if (isStore) {
       auto newRegLayout = removeBroadcast.apply(regLayout);
       vals = removeBroadcast.apply(vals);
-      return lowerLdStMatrix(loc, newRegLayout, memDescType, vals, smemObj,
-                             rewriter, targetInfo, typeConverter);
+      return lowerLdStMatrix(loc, newRegLayout, memDescVal, memDescType, vals,
+                             smemObj, rewriter, targetInfo, typeConverter);
     } else {
       auto newRegLayout = removeBroadcast.apply(regLayout);
       auto result =
-          lowerLdStMatrix(loc, newRegLayout, memDescType, vals, smemObj,
-                          rewriter, targetInfo, typeConverter);
+          lowerLdStMatrix(loc, newRegLayout, memDescVal, memDescType, vals,
+                          smemObj, rewriter, targetInfo, typeConverter);
       if (succeeded(result)) {
         vals = broadcastAs(vals, regLayout);
       }
@@ -231,8 +374,8 @@ LogicalResult lowerLdStMatrix(
   auto maskSpanAffineOffset = smemObj.getMaskSpanOffsets(memDescType);
   auto llvmElemTy = typeConverter->convertType(memDescType.getElementType());
   if (isStore && succeeded(lowerPackedI8SharedStore(
-                     loc, regLayout, memDescType, vals, smemBase, affineOffset,
-                     rewriter, targetInfo)))
+                     loc, regLayout, memDescVal, memDescType, vals, smemBase,
+                     affineOffset, rewriter, targetInfo)))
     return success();
   for (bool transpose : {false, true}) {
     auto result = LLVM::PPU::lowerLdStMatrix(
@@ -248,92 +391,54 @@ LogicalResult lowerLdStMatrix(
 // Load packed INT8 operands through a register transpose. The shared-memory
 // offset includes any swizzled subslice offset.
 LogicalResult lowerPackedI8Transpose(Location loc, RankedTensorType tensorTy,
-                                     MemDescType memDescType, Value &src,
-                                     Value smemBase, Value affineOffset,
-                                     Type llvmElemTy,
+                                     Value memDescVal, MemDescType memDescType,
+                                     Value &src, Value smemBase,
+                                     Value affineOffset, Type llvmElemTy,
                                      ConversionPatternRewriter &rewriter,
+                                     const ppu::TargetInfo &targetInfo,
                                      const LLVMTypeConverter *typeConverter) {
-  if (!isa<SwizzledSharedEncodingAttr>(memDescType.getEncoding()))
-    return failure();
-
   auto *ctx = loc.getContext();
-  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  if (targetInfo.getComputeCapability() != 80 ||
+      !hasProvenPackedI8Alignment(memDescVal, memDescType) ||
+      minimalCvtLayout(memDescType, tensorTy)
+          .hasInDim(StringAttr::get(ctx, "block")))
+    return failure();
   auto regL = toLinearLayout(tensorTy.getShape(), tensorTy.getEncoding());
-  auto memL = toLinearLayout(memDescType);
-  auto kReg = StringAttr::get(ctx, "register");
-  auto kLane = StringAttr::get(ctx, "lane");
-  auto kWarp = StringAttr::get(ctx, "warp");
-  auto kBlock = StringAttr::get(ctx, "block");
-  auto kOffset = StringAttr::get(ctx, "offset");
-  auto smemPtrTy = ptr_ty(ctx, 3);
-  if (minimalCvtLayout(memDescType, tensorTy).hasInDim(kBlock))
+  auto plan =
+      matchPackedI8TransposeLayout(ctx, regL, memDescType, {2u},
+                                   /*requireInvertibleRegLayout=*/false);
+  if (!plan)
     return failure();
 
-  auto inputBases = regL.getBases();
-  if (inputBases[kReg].size() >= 2 && inputBases[kLane].size() >= 4) {
-    // mat.trans.b8 exchanges register byte bits 0/1 with lane bits 2/3.
-    std::swap(inputBases[kReg][0], inputBases[kLane][2]);
-    std::swap(inputBases[kReg][1], inputBases[kLane][3]);
-    LinearLayout inputLayout(inputBases, regL.getOutDims(), false);
-    auto inputToShared = inputLayout.invertAndCompose(memL);
-    auto outputNames = llvm::to_vector(inputToShared.getOutDimNames());
-    auto offsetIt = llvm::find(outputNames, kOffset);
-    if (offsetIt != outputNames.end() && inputToShared.hasInDim(kReg)) {
-      unsigned offsetIndex = std::distance(outputNames.begin(), offsetIt);
-      bool contiguous = true;
-      for (const auto &entry : inputToShared.getBases()) {
-        for (unsigned bit = 0; bit < entry.second.size(); ++bit) {
-          const auto &basis = entry.second[bit];
-          for (unsigned dim = 0; dim < outputNames.size(); ++dim) {
-            if (entry.first == kReg && bit < 2)
-              contiguous &= basis[dim] == (dim == offsetIndex ? (1 << bit) : 0);
-            else if (dim == offsetIndex)
-              contiguous &= (basis[dim] & 3) == 0;
-            else
-              contiguous &= basis[dim] == 0;
-          }
-        }
-      }
-      unsigned count = regL.getInDimSize(kReg);
-      if (contiguous && count >= 4 && count % 4 == 0) {
-        auto directModule =
-            rewriter.getBlock()->getParent()->getParentOfType<ModuleOp>();
-        auto nativeTranspose =
-            getPPUMatTransB8Intrinsic(rewriter, loc, directModule);
-        auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
-        SmallVector<Value> values;
-        for (unsigned index = 0; index < count; index += 4) {
-          auto offsets = applyLinearLayout(loc, rewriter, inputToShared,
-                                           {{kReg, b.i32_val(index)},
-                                            {kLane, laneId},
-                                            {kWarp, warpId},
-                                            {kBlock, b.i32_val(0)}});
-          Value address = b.gep(
-              smemPtrTy, llvmElemTy, smemBase,
-              b.xor_(offsets[offsetIndex].second, affineOffset).getResult(),
-              LLVM::GEPNoWrapFlags::inbounds);
-          Value word = b.load(i32_ty, address);
-          Value changed =
-              createLLVMCallOp(rewriter, loc, nativeTranspose, ValueRange{word})
-                  .getResult();
-          Value bytes = b.bitcast(changed, vec_ty(llvmElemTy, 4));
-          for (unsigned byte = 0; byte < 4; ++byte)
-            values.push_back(
-                b.extract_element(llvmElemTy, bytes, b.i32_val(byte)));
-        }
-        auto packedType = LLVM::LLVMStructType::getLiteral(
-            ctx, SmallVector<Type>(values.size(), llvmElemTy));
-        src = packLLElements(loc, typeConverter, values, rewriter, packedType);
-        return success();
-      }
-    }
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  auto directModule =
+      rewriter.getBlock()->getParent()->getParentOfType<ModuleOp>();
+  auto nativeTranspose = getPPUMatTransB8Intrinsic(rewriter, loc, directModule);
+  auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
+  SmallVector<Value> values;
+  values.reserve(plan->regCount);
+  for (unsigned index = 0; index < plan->regCount; index += 4) {
+    Value address =
+        emitPackedI8SmemAddress(loc, rewriter, b, *plan, index, laneId, warpId,
+                                smemBase, affineOffset, llvmElemTy);
+    auto loadOp = b.load(i32_ty, address);
+    loadOp.setAlignment(4);
+    Value changed = createLLVMCallOp(rewriter, loc, nativeTranspose,
+                                     ValueRange{loadOp.getResult()})
+                        .getResult();
+    Value bytes = b.bitcast(changed, vec_ty(llvmElemTy, 4));
+    for (unsigned byte = 0; byte < 4; ++byte)
+      values.push_back(b.extract_element(llvmElemTy, bytes, b.i32_val(byte)));
   }
-  return failure();
+  auto packedType = LLVM::LLVMStructType::getLiteral(
+      ctx, SmallVector<Type>(values.size(), llvmElemTy));
+  src = packLLElements(loc, typeConverter, values, rewriter, packedType);
+  return success();
 }
 
 LogicalResult lowerPPULdMatrix(
-    Location loc, RankedTensorType tensorTy, MemDescType memDescType,
-    bool transpose, Value &src, // Output for ldmatrix
+    Location loc, RankedTensorType tensorTy, Value memDescVal,
+    MemDescType memDescType, bool transpose, Value &src, // Output for ldmatrix
     Value smemBase, Value affineOffset, Type llvmElemTy,
     ConversionPatternRewriter &rewriter, const ppu::TargetInfo &targetInfo,
     const LLVMTypeConverter *typeConverter,
@@ -366,14 +471,18 @@ LogicalResult lowerPPULdMatrix(
   if (dotEnc.getKWidth() * bitwidth != 32)
     return failure();
 
-  // Try the packed transpose before any legacy ldmatrix subslice rejection.
+  // On PPU0010 (cc == 80), prefer packed 32-bit loads + v.mat.trans.b8 over
+  // legacy ppu.ldmatrix.sync.aligned.m16n16.x1.trans.b8.shared: the legacy
+  // macro expands in ppu-llc into a tsmcnt(0) stall, 4 warp shuffles, masked
+  // moves, and still 2 v.mat.trans.b8 ops, whereas packed transpose avoids
+  // shuffles, pipelines TSM loads, and also supports Operand A and subslices.
   bool packedInt8Transpose = isPPU0010 && transpose && rank == 2 &&
                              tensorTy.getElementType().isInteger(8) &&
                              shape[kOrder] >= 32 && shape[nonKOrder] >= 16;
   if (packedInt8Transpose &&
-      succeeded(lowerPackedI8Transpose(loc, tensorTy, memDescType, src,
-                                       smemBase, affineOffset, llvmElemTy,
-                                       rewriter, typeConverter)))
+      succeeded(lowerPackedI8Transpose(loc, tensorTy, memDescVal, memDescType,
+                                       src, smemBase, affineOffset, llvmElemTy,
+                                       rewriter, targetInfo, typeConverter)))
     return success();
 
   // Limitation: Only support 2d matrices now but we should
@@ -393,8 +502,6 @@ LogicalResult lowerPPULdMatrix(
   assert(llvmOpCount == nullptr && "NYI");
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto *ctx = tensorTy.getContext();
-  auto regL = toLinearLayout(tensorTy.getShape(), tensorTy.getEncoding());
-  auto memL = toLinearLayout(memDescType);
   auto cvt = minimalCvtLayout(memDescType, tensorTy);
 
   auto S = [ctx](StringRef v) { return StringAttr::get(ctx, v); };
@@ -627,10 +734,11 @@ public:
     bool lowered = false;
     Value val;
     for (bool transpose : {false, true}) {
-      lowered = lowerPPULdMatrix(op.getLoc(), dstTy, memDescType, transpose,
-                                 val, smemBase, affineOffset, llvmElemTy,
-                                 rewriter, targetInfo, getTypeConverter())
-                    .succeeded();
+      lowered =
+          lowerPPULdMatrix(op.getLoc(), dstTy, op.getSrc(), memDescType,
+                           transpose, val, smemBase, affineOffset, llvmElemTy,
+                           rewriter, targetInfo, getTypeConverter())
+              .succeeded();
       if (lowered) {
         rewriter.replaceOp(op, val);
         return success();
@@ -641,9 +749,9 @@ public:
     auto *typeConverter = getTypeConverter();
     llvm::SmallVector<Value> values;
     auto regLayout = toLinearLayout(dstTy);
-    auto result =
-        lowerLdStMatrix(op.getLoc(), regLayout, memDescType, values, smemObj,
-                        rewriter, targetInfo, getTypeConverter());
+    auto result = lowerLdStMatrix(op.getLoc(), regLayout, op.getSrc(),
+                                  memDescType, values, smemObj, rewriter,
+                                  targetInfo, getTypeConverter());
     if (failed(result)) {
       return failure();
     }
@@ -800,9 +908,9 @@ struct LocalAllocOpConversion
 
     auto regLayout = toLinearLayout(regTy);
     auto values = unpackLLElements(op.getLoc(), adaptor.getSrc(), rewriter);
-    auto result =
-        lowerLdStMatrix(op.getLoc(), regLayout, memDescType, values, smemObj,
-                        rewriter, targetInfo, getTypeConverter());
+    auto result = lowerLdStMatrix(op.getLoc(), regLayout, op.getResult(),
+                                  memDescType, values, smemObj, rewriter,
+                                  targetInfo, getTypeConverter());
     if (failed(result)) {
       return failure();
     }
@@ -836,9 +944,9 @@ struct LocalStoreOpConversion
 
     auto regLayout = toLinearLayout(srcTy);
     auto values = unpackLLElements(op.getLoc(), adaptor.getSrc(), rewriter);
-    auto result =
-        lowerLdStMatrix(op.getLoc(), regLayout, memDescType, values, smemObj,
-                        rewriter, targetInfo, getTypeConverter());
+    auto result = lowerLdStMatrix(op.getLoc(), regLayout, op.getDst(),
+                                  memDescType, values, smemObj, rewriter,
+                                  targetInfo, getTypeConverter());
     if (failed(result)) {
       return failure();
     }
