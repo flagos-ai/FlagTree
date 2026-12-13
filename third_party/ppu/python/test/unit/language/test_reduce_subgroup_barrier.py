@@ -29,9 +29,10 @@ import triton.language as tl
 from triton._C.libtriton import ir, passes, ppu
 from triton.backends.compiler import GPUTarget
 
-SUBGROUP_BARRIER_RE = re.compile(r"__ppukernel_barrier_sync_cnt_void\(i32 %")
+# Count calls only. The same intrinsic also appears in a declaration.
+SUBGROUP_BARRIER_RE = re.compile(r"\bcall void @__ppukernel_barrier_sync_cnt_void\(i32 %")
 CTA_BARRIER_RE = re.compile(
-    r"(?:barrier\.cta\.sync\.aligned\.all|llvm\.nvvm\.barrier0|__ppukernel_barrier_sync_cnt_void\(i32 0,)")
+    r"\bcall void @(?:llvm\.nvvm\.barrier(?:\.cta\.sync\.aligned\.all|0)\(|__ppukernel_barrier_sync_cnt_void\(i32 0,)")
 
 
 def _has_ppu_hw():
@@ -164,7 +165,7 @@ def test_broadcast_warp_1d_reduce_uses_cta_barrier():
         x = torch.full((64, ), 7, device="cuda", dtype=torch.int32)
         y = torch.zeros((64, ), device="cuda", dtype=torch.int32)
         out = torch.full((64, ), -1, device="cuda", dtype=torch.int32)
-        broadcast_1d_reduce_kernel[(1024, )](x, y, out, N=64, num_warps=16)
+        broadcast_1d_reduce_kernel[(1, )](x, y, out, N=64, num_warps=16)
         torch.cuda.synchronize()
         assert torch.equal(out, torch.zeros_like(out))
 
@@ -248,11 +249,38 @@ def test_transitive_three_reduce_chain_uses_only_subgroup_barriers():
 # ============================================================================
 
 
-def _make_single_reduce_raw_hazard_ttgir():
+def _make_single_reduce_raw_hazard_ttgir(case):
     # LocalAlloc/Store(A) by warpsPerCTA=[8,1] -> Disjoint Reduce(B) by [4,2]
     # -> LocalLoad(A) by warpsPerCTA=[1,8] (cross-subgroup RAW on A!).
     # Membar trusts Reduce(B)'s internal barrier to sync A; our planner MUST
     # retract Reduce(B) so it emits a full CTA barrier.
+    # Keep a 2 KiB allocation live only across the reduction. Its freed space
+    # can hold tile scratch without overlapping the reduction scratch. A
+    # static, CTA-aligned tile only permutes registers and emits no barrier.
+    tile_arg = reserve = tile_ir = ""
+    if case in ("extract", "insert"):
+        tile_arg = ", %tile_out: !tt.ptr<i32>"
+        scratch = "!ttg.memdesc<16x32xi32, #shared_a, #smem, mutable>"
+        reserve = f"%reserve = ttg.local_alloc : () -> {scratch}"
+        tile_ir = f"""
+    ttg.local_dealloc %reserve : {scratch}
+    %idx = arith.constant 1 : i32
+    """
+        if case == "extract":
+            rows = 8
+            tile_ir += """
+    %tile = tle.extract_tile %aval[%idx] {tile_shape = array<i64: 8, 32>} : tensor<32x32xi32, #a_w>, i32 -> tensor<8x32xi32, #a_w>
+    """
+        else:
+            rows = 32
+            tile_ir += """
+    %ones = arith.constant dense<1> : tensor<8x32xi32, #a_w>
+    %tile = tle.insert_tile %aval[%idx] = %ones {tile_shape = array<i64: 8, 32>} : tensor<32x32xi32, #a_w>, i32, tensor<8x32xi32, #a_w> -> tensor<32x32xi32, #a_w>
+    """
+        tile_ir += _ptr_2d_ir("tile", "%tile_out", rows, 32, "i32", "#a_w", "#a_wr", "#a_wc")
+        tile_ir += f"    tt.store %tile_ptr, %tile : tensor<{rows}x32x!tt.ptr<i32>, #a_w>"
+    # An input attribute must not override a failed safety proof.
+    tag = "{ppu.subgroup_barrier = array<i32: 1, 64>}" if case == "stale_tag" else ""
     return f"""
 #a_w = #ttg.blocked<{{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [8, 1], order = [1, 0]}}>
 #a_r = #ttg.blocked<{{sizePerThread = [1, 1], threadsPerWarp = [8, 4], warpsPerCTA = [1, 8], order = [1, 0]}}>
@@ -267,20 +295,22 @@ def _make_single_reduce_raw_hazard_ttgir():
 #red_out = #ttg.slice<{{dim = 1, parent = #red_in}}>
 #smem = #ttg.shared_memory
 module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "cuda:80", "ttg.threads-per-warp" = 32 : i32}} {{
-  tt.func public @single_reduce_raw(%a_in: !tt.ptr<i32>, %a_out: !tt.ptr<i32>, %x_in: !tt.ptr<f32>, %r_out: !tt.ptr<f32>) {{
-    {_ptr_2d_ir("aw", "%a_in", 8, 32, "i32", "#a_w", "#a_wr", "#a_wc")}
-    %aval = tt.load %aw_ptr : tensor<8x32x!tt.ptr<i32>, #a_w>
-    %abuf = ttg.local_alloc %aval : (tensor<8x32xi32, #a_w>) -> !ttg.memdesc<8x32xi32, #shared_a, #smem, mutable>
+  tt.func public @single_reduce_raw(%a_in: !tt.ptr<i32>, %a_out: !tt.ptr<i32>, %x_in: !tt.ptr<f32>, %r_out: !tt.ptr<f32>{tile_arg}) {{
+    {_ptr_2d_ir("aw", "%a_in", 32, 32, "i32", "#a_w", "#a_wr", "#a_wc")}
+    %aval = tt.load %aw_ptr : tensor<32x32x!tt.ptr<i32>, #a_w>
+    %abuf = ttg.local_alloc %aval : (tensor<32x32xi32, #a_w>) -> !ttg.memdesc<32x32xi32, #shared_a, #smem, mutable>
+    {reserve}
     {_ptr_2d_ir("xi", "%x_in", 8, 32, "f32", "#red_in", "#red_r", "#red_c")}
     %xval = tt.load %xi_ptr : tensor<8x32x!tt.ptr<f32>, #red_in>
     %r = "tt.reduce"(%xval) <{{axis = 1 : i32}}> ({{
     ^bb0(%arg0: f32, %arg1: f32):
       %s = arith.addf %arg0, %arg1 : f32
       tt.reduce.return %s : f32
-    }}) : (tensor<8x32xf32, #red_in>) -> tensor<8xf32, #red_out>
-    %aload = ttg.local_load %abuf : !ttg.memdesc<8x32xi32, #shared_a, #smem, mutable> -> tensor<8x32xi32, #a_r>
-    {_ptr_2d_ir("ar", "%a_out", 8, 32, "i32", "#a_r", "#a_rr", "#a_rc")}
-    tt.store %ar_ptr, %aload : tensor<8x32x!tt.ptr<i32>, #a_r>
+    }}) {tag} : (tensor<8x32xf32, #red_in>) -> tensor<8xf32, #red_out>
+    {tile_ir}
+    %aload = ttg.local_load %abuf : !ttg.memdesc<32x32xi32, #shared_a, #smem, mutable> -> tensor<32x32xi32, #a_r>
+    {_ptr_2d_ir("ar", "%a_out", 32, 32, "i32", "#a_r", "#a_rr", "#a_rc")}
+    tt.store %ar_ptr, %aload : tensor<32x32x!tt.ptr<i32>, #a_r>
     %ro = tt.make_range {{start = 0 : i32, end = 8 : i32}} : tensor<8xi32, #red_out>
     %rspl = tt.splat %r_out : !tt.ptr<f32> -> tensor<8x!tt.ptr<f32>, #red_out>
     %rptr = tt.addptr %rspl, %ro : tensor<8x!tt.ptr<f32>, #red_out>, tensor<8xi32, #red_out>
@@ -291,8 +321,9 @@ module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.tar
 """
 
 
-def test_single_reduce_cross_subgroup_raw_hazard_keeps_cta_barrier(tmp_path):
-    ttgir = _make_single_reduce_raw_hazard_ttgir()
+@pytest.mark.parametrize("case", ["plain", "stale_tag", "extract", "insert"])
+def test_single_reduce_cross_subgroup_raw_hazard_keeps_cta_barrier(tmp_path, case):
+    ttgir = _make_single_reduce_raw_hazard_ttgir(case)
     mlir_llvm = _compile_ttgir_llir(ttgir)
     assert _has_mlir_cta_barrier(mlir_llvm), mlir_llvm
     assert _count_mlir_subgroup_barriers(mlir_llvm) == 0, mlir_llvm
@@ -301,12 +332,21 @@ def test_single_reduce_cross_subgroup_raw_hazard_keeps_cta_barrier(tmp_path):
         path = tmp_path / "single_raw.ttgir"
         path.write_text(ttgir)
         kernel = triton.compile(str(path))
-        a_in = torch.arange(8 * 32, device="cuda", dtype=torch.int32).view(8, 32)
+        a_in = torch.arange(32 * 32, device="cuda", dtype=torch.int32).view(32, 32)
         a_out = torch.empty_like(a_in)
+        torch.manual_seed(1783)
         x_in = torch.randn((8, 32), device="cuda", dtype=torch.float32)
         r_out = torch.empty((8, ), device="cuda", dtype=torch.float32)
-        kernel[(256, 1, 1)](a_in, a_out, x_in, r_out)
+        extra = []
+        if case in ("extract", "insert"):
+            tile_ref = a_in[8:16] if case == "extract" else a_in.clone()
+            if case == "insert":
+                tile_ref[8:16] = 1
+            extra.append(torch.empty_like(tile_ref))
+        kernel[(1, 1, 1)](a_in, a_out, x_in, r_out, *extra)
         torch.cuda.synchronize()
+        if extra:
+            assert torch.equal(extra[0].cpu(), tile_ref.cpu())
         assert torch.equal(a_out.cpu(), a_in.cpu())
         torch.testing.assert_close(r_out.cpu(), x_in.cpu().sum(dim=1), atol=1e-4, rtol=1e-4)
 
@@ -365,9 +405,10 @@ module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.tar
         kernel = triton.compile(str(path))
         a_in = torch.arange(8 * 32, device="cuda", dtype=torch.int32).view(8, 32)
         a_out = torch.empty_like(a_in)
+        torch.manual_seed(1783)
         x_in = torch.randn((8, 32), device="cuda", dtype=torch.float32)
         r_out = torch.empty((8, ), device="cuda", dtype=torch.float32)
-        kernel[(256, 1, 1)](a_in, a_out, x_in, r_out)
+        kernel[(1, 1, 1)](a_in, a_out, x_in, r_out)
         torch.cuda.synchronize()
         assert torch.equal(a_out.cpu(), (2 * a_in + 1).cpu())
         torch.testing.assert_close(r_out.cpu(), x_in.cpu().sum(dim=1), atol=1e-4, rtol=1e-4)
@@ -438,9 +479,10 @@ module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.tar
         kernel = triton.compile(str(path))
         a_in = torch.arange(8 * 32, device="cuda", dtype=torch.int32).view(8, 32)
         a_out = torch.empty_like(a_in)
+        torch.manual_seed(1783)
         x_in = torch.randn((8, 32), device="cuda", dtype=torch.float32)
         r_out = torch.empty((8, ), device="cuda", dtype=torch.float32)
-        kernel[(256, 1, 1)](a_in, a_out, x_in, r_out)
+        kernel[(1, 1, 1)](a_in, a_out, x_in, r_out)
         torch.cuda.synchronize()
         assert torch.equal(a_out.cpu(), (2 * a_in).cpu())
         ref_r = 2.0 * (x_in.cpu().max(dim=1).values + x_in.cpu().sum(dim=1))
@@ -520,6 +562,18 @@ module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.tar
 """
     mlir_pre = _compile_ttgir_llir(pre_bar_ttgir)
     assert _has_mlir_cta_barrier(mlir_pre), mlir_pre
+    stale = pre_bar_ttgir.replace("ttg.local_barrier", "ttg.local_barrier {ppu.subgroup_barrier = array<i32: 1, 64>}")
+    assert _mlir_barrier_counts(_compile_ttgir_llir(stale)) == _mlir_barrier_counts(mlir_pre)
+
+    # An opaque Triton inline assembly op has no MemDesc operand and has
+    # not yet become llvm.inline_asm at planning time.
+    opaque = pre_bar_ttgir.replace(
+        "ttg.local_barrier", """
+    %c = arith.constant 1 : i32
+    %v = tt.elementwise_inline_asm "mov.b32 $0, $1;" {constraints = "=r,r", packed_element = 1 : i32, pure = false} %c : i32 -> i32
+    """)
+    mlir_asm = _compile_ttgir_llir(opaque)
+    assert _has_mlir_cta_barrier(mlir_asm) and not _count_mlir_subgroup_barriers(mlir_asm), mlir_asm
 
 
 def test_mixed_subgroup_topology_separates_barrier_id_epochs(tmp_path):
@@ -570,11 +624,12 @@ module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.tar
         path = tmp_path / "mixed_epochs.ttgir"
         path.write_text(ttgir)
         kernel = triton.compile(str(path))
+        torch.manual_seed(1783)
         x1 = torch.randn((8, 32), device="cuda", dtype=torch.float32)
         x2 = torch.randn((8, 32), device="cuda", dtype=torch.float32)
         o1 = torch.empty((8, ), device="cuda", dtype=torch.float32)
         o2 = torch.empty((8, ), device="cuda", dtype=torch.float32)
-        kernel[(128, 1, 1)](x1, x2, o1, o2)
+        kernel[(1, 1, 1)](x1, x2, o1, o2)
         torch.cuda.synchronize()
         torch.testing.assert_close(o1.cpu(), x1.cpu().sum(dim=1), atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(o2.cpu(), x2.cpu().sum(dim=1), atol=1e-4, rtol=1e-4)
@@ -793,16 +848,17 @@ def test_direct_gather_widths_and_dtypes(num_warps, dtype_str, torch_dtype):
     else:
         assert len(CTA_BARRIER_RE.findall(llir)) == 1, llir
         if num_warps >= 4:
-            assert re.search(r"load <[248] x ", llir), llir
+            assert re.search(r"load <[248] x \w+>, ptr addrspace\(3\)", llir), llir
 
     if _has_ppu_hw():
         torch.manual_seed(num_warps)
-        x = (torch.randn((N, ), device="cuda", dtype=torch.float32) * 0.25).to(torch_dtype)
+        acc_dtype = torch.float64 if torch_dtype == torch.float64 else torch.float32
+        x = (torch.randn((N, ), device="cuda", dtype=acc_dtype) * 0.25).to(torch_dtype)
         out = torch.empty((1, ), device="cuda", dtype=torch_dtype)
         _reduce_1d_sum_kernel[(1, )](x, out, N=N, num_warps=num_warps)
         torch.cuda.synchronize()
-        ref = x.cpu().float().sum().to(torch_dtype)
-        tol = 5e-2 if torch_dtype in (torch.float16, torch.bfloat16) else 1e-4
+        ref = x.cpu().sum(dtype=acc_dtype).to(torch_dtype)
+        tol = {torch.float64: 1e-12, torch.float32: 1e-4}.get(torch_dtype, 5e-2)
         torch.testing.assert_close(out.cpu().reshape(()), ref, atol=tol, rtol=tol)
 
 

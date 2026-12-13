@@ -108,6 +108,11 @@ struct SubgroupSliceSig {
 bool hasUnsupportedSyncOrWarpSpecialize(FunctionOpInterface func) {
   bool found = false;
   func.walk([&](Operation *child) {
+    // Triton inline assembly is still opaque here. It becomes LLVM inline
+    // assembly only after the barrier plan has been computed.
+    auto asmOp = dyn_cast<triton::ElementwiseInlineAsmOp>(child);
+    if (asmOp && !asmOp.getPure())
+      found = true;
     StringRef name = child->getName().getStringRef();
     if (name == "ttg.warp_specialize" ||
         name == "ttg.warp_specialize_partitions" ||
@@ -205,10 +210,6 @@ getDisjointReduceSubgroupSig(triton::ReduceOp op, ReduceOpHelper &helper,
 
   unsigned numSubgroups = numWarps / sizeInterWarps;
   if (1 + numSubgroups > 16)
-    return std::nullopt;
-
-  auto func = op->getParentOfType<FunctionOpInterface>();
-  if (!func || hasUnsupportedSyncOrWarpSpecialize(func))
     return std::nullopt;
 
   if (!isa<RankedTensorType>(op.getResult()[0].getType()))
@@ -944,15 +945,20 @@ void planSubgroupReduceBarriersForFunc(
           writes.push_back(scratchIv);
           checkCtaAccessConflicts(state, reads, writes, conflicts);
 
-          bool isWarpSync = false;
+          // Reserving scratch is not a synchronization guarantee. In
+          // particular, static TLE tile operations can lower entirely to
+          // register permutations. Retain pending accesses and named barrier
+          // epochs unless the selected lowering synchronizes the whole CTA.
+          bool hasCTABarrier = isa<triton::ReduceOp, triton::ScanOp,
+                                   triton::GatherOp, triton::HistogramOp>(op);
           if (auto cvt = dyn_cast<triton::gpu::ConvertLayoutOp>(op)) {
             auto srcTy = cast<RankedTensorType>(cvt.getSrc().getType());
             auto dstTy = cast<RankedTensorType>(cvt.getType());
-            isWarpSync =
-                mlir::isCvtWarpSync(triton::gpu::toLinearLayout(srcTy),
-                                    triton::gpu::toLinearLayout(dstTy));
+            hasCTABarrier =
+                !mlir::isCvtWarpSync(triton::gpu::toLinearLayout(srcTy),
+                                     triton::gpu::toLinearLayout(dstTy));
           }
-          if (!isWarpSync) {
+          if (hasCTABarrier) {
             state.clearCTA();
           } else {
             for (const auto &rIv : reads)
@@ -1080,6 +1086,12 @@ void mlir::triton::ppu::populateReduceOpToLLVMPatterns(
 void mlir::triton::ppu::planSubgroupReduceBarriers(
     ModuleOp mod, ModuleAllocation &allocation,
     const DenseSet<Operation *> &preExistingBarriers) {
+  // Only this invocation can certify a downgrade. Discard input tags even
+  // when a function or the entire module is ineligible for planning.
+  mod.walk([](Operation *op) {
+    if (isa<triton::ReduceOp, triton::gpu::LocalBarrierOp>(op))
+      op->removeAttr(kSubgroupBarrierAttr);
+  });
   if (triton::gpu::TritonGPUDialect::getNumCTAs(mod) != 1)
     return;
   unsigned numLanes = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
