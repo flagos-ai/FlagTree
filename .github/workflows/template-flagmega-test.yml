@@ -57,6 +57,10 @@ on:
         required: false
         type: boolean
         default: false
+      qwen4-h800:
+        description: 'Run the Qwen4 IQ4_XS performance gate on a dedicated H800 runner'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -145,7 +149,7 @@ jobs:
           backend: ${{ inputs.backend }}
 
       - name: Run FlagMega tests
-        if: ${{ steps.gate.outputs.run == 'true' }}
+        if: ${{ steps.gate.outputs.run == 'true' && !inputs.qwen4-h800 }}
         env:
           GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
           GPU_WORKERS_PER_DEVICE: ${{ inputs.gpu-workers-per-device }}
@@ -220,7 +224,8 @@ jobs:
           (( cpu_status == 0 && gpu_status == 0 && exclusive_status == 0 ))
 
       - name: Gate FlagMega example decode performance
-        if: ${{ steps.gate.outputs.run == 'true' && github.event_name == 'pull_request' && github.base_ref == 'main' }}
+        if: ${{ steps.gate.outputs.run == 'true' && !inputs.qwen4-h800 &&
+          github.event_name == 'pull_request' && github.base_ref == 'main' }}
         timeout-minutes: 45
         env:
           GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
@@ -237,5 +242,26 @@ jobs:
           visible_devices=${!GPU_ENV_VAR:-0}
           env "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP" python3 \
             third_party/flagmega/examples/02-qwen3-1.7b-bf16/benchmark/performance_gate.py \
+            --candidate-revision "$(git rev-parse HEAD)" \
+            --candidate-flagmega "$(git -C third_party/flagmega rev-parse HEAD)"
+
+      - name: Gate FlagMega Qwen4 H800 decode performance
+        if: ${{ steps.gate.outputs.run == 'true' && inputs.qwen4-h800 }}
+        timeout-minutes: 45
+        env:
+          QWEN4_CHECKPOINT: ${{ vars.FLAGMEGA_QWEN4_H800_CHECKPOINT }}
+          OMP_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
+        shell: bash
+        run: |
+          source ~/env.sh
+          set -euo pipefail
+          source "$FLAGMEGA_VENV/bin/activate"
+          : "${QWEN4_CHECKPOINT:?Set FLAGMEGA_QWEN4_H800_CHECKPOINT to the cached first GGUF shard}"
+          visible_devices=${CUDA_VISIBLE_DEVICES:-0}
+          CUDA_VISIBLE_DEVICES="${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP" python3 \
+            third_party/flagmega/examples/04-qwen4-35b-a3b-iq4/nvidia-h800/performance_gate.py \
+            --checkpoint "$QWEN4_CHECKPOINT" \
             --candidate-revision "$(git rev-parse HEAD)" \
             --candidate-flagmega "$(git -C third_party/flagmega rev-parse HEAD)"
