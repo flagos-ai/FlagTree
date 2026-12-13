@@ -1308,8 +1308,7 @@ LogicalResult RemotePointersOp::verify() {
     return emitOpError()
            << "cluster/device space does not accept node-only attributes";
   if (spaceAttr != "device" && getComm())
-    return emitOpError()
-           << "cluster space does not accept node-only operands";
+    return emitOpError() << "cluster space does not accept node-only operands";
   if (!getResult())
     return emitOpError()
            << "cluster/device space must produce a remote pointer result";
