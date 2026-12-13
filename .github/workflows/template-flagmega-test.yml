@@ -219,12 +219,15 @@ jobs:
           echo "FlagMega test exit codes (CPU $cpu_status, shared GPU $gpu_status, exclusive GPU $exclusive_status)"
           (( cpu_status == 0 && gpu_status == 0 && exclusive_status == 0 ))
 
-      - name: Gate FlagMega example decode performance
-        if: ${{ steps.gate.outputs.run == 'true' && github.event_name == 'pull_request' && github.base_ref == 'main' }}
-        timeout-minutes: 45
+      - name: Gate FlagMega decode performance
+        if: ${{ steps.gate.outputs.run == 'true' &&
+          ((github.event_name == 'pull_request' && github.base_ref == 'main') ||
+            (github.event_name == 'workflow_dispatch' && inputs.backend == 'nvidia')) }}
+        timeout-minutes: 90
         env:
           GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
-          DIST_DEV: '1'
+          BACKEND: ${{ inputs.backend }}
+          EVENT_NAME: ${{ github.event_name }}
           OMP_NUM_THREADS: '1'
           MKL_NUM_THREADS: '1'
           OPENBLAS_NUM_THREADS: '1'
@@ -233,32 +236,16 @@ jobs:
           source ~/env.sh
           set -euo pipefail
           source "$FLAGMEGA_VENV/bin/activate"
+          models=()
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            models+=(qwen3)
+          fi
+          if [[ "$BACKEND" == nvidia ]]; then
+            models+=(qwen4)
+          fi
           # Run after the parallel suite and use only the first assigned GPU.
           visible_devices=${!GPU_ENV_VAR:-0}
           env "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP" python3 \
-            third_party/flagmega/examples/02-qwen3-1.7b-bf16/benchmark/performance_gate.py \
+            third_party/flagmega/ci/run-performance-gates.py --model "${models[@]}" \
             --candidate-revision "$(git rev-parse HEAD)" \
             --candidate-flagmega "$(git -C third_party/flagmega rev-parse HEAD)"
-
-      - name: Gate FlagMega Qwen4 H100 decode performance
-        if: ${{ steps.gate.outputs.run == 'true' && inputs.backend == 'nvidia' &&
-          (github.event_name == 'workflow_dispatch' ||
-            (github.event_name == 'pull_request' && github.base_ref == 'main')) }}
-        timeout-minutes: 45
-        env:
-          GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
-          OMP_NUM_THREADS: '1'
-          MKL_NUM_THREADS: '1'
-          OPENBLAS_NUM_THREADS: '1'
-        shell: bash
-        run: |
-          source ~/env.sh
-          set -euo pipefail
-          source "$FLAGMEGA_VENV/bin/activate"
-          flagtree_revision=$(git rev-parse HEAD)
-          cd third_party/flagmega
-          visible_devices=${!GPU_ENV_VAR:-0}
-          env "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP" \
-            python3 -m tests.qwen4.performance_gate \
-            --candidate-revision "$flagtree_revision" \
-            --candidate-flagmega "$(git rev-parse HEAD)"
