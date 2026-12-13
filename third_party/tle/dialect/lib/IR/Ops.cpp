@@ -1304,10 +1304,12 @@ LogicalResult RemotePointersOp::verify() {
     return RemotePointers::verifyNodeSpace(*this);
 
   auto coopKindAttr = getCoopKindAttr();
-  if (getComm() || getContextIdAttr() || coopKindAttr)
+  if (getContextIdAttr() || coopKindAttr)
     return emitOpError()
-           << "cluster/device space does not accept node-only operands or "
-              "attributes";
+           << "cluster/device space does not accept node-only attributes";
+  if (spaceAttr != "device" && getComm())
+    return emitOpError()
+           << "cluster space does not accept node-only operands";
   if (!getResult())
     return emitOpError()
            << "cluster/device space must produce a remote pointer result";
@@ -1315,6 +1317,8 @@ LogicalResult RemotePointersOp::verify() {
   if (spaceAttr == "device") {
     if (failed(RemotePointers::verifyDeviceSpace(getSrc(), getResult())))
       return failure();
+    if (getComm() && !getComm().getType().isSignlessInteger(64))
+      return emitOpError() << "device space expects comm to be i64";
   } else {
     if (!getSrc())
       return emitOpError() << "cluster space requires a source pointer";
