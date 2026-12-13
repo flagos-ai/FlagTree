@@ -8,7 +8,6 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language._layouts import (
     BlockedLayout,
-    DistributedLinearLayout,
     SliceLayout,
     SwizzledSharedLayout,
 )
@@ -138,7 +137,8 @@ def test_row_major_shared_copy(metax_device, subslice, dtype):
 
 
 @pytest.mark.parametrize("subslice", [False, True])
-def test_additive_reg_basis_overlap(metax_device, tmp_path, subslice):
+@pytest.mark.parametrize("broadcast", [False, True])
+def test_additive_reg_basis_overlap(metax_device, tmp_path, subslice, broadcast):
     # Reproduces packed word register bases [4, 13] (from raw register bases
     # [4, 8, 16, 52] and lane bases [1, 2, 64, 128, 256, 512]) where 4 overlaps
     # bit 2 of non-additive basis 13. Using ADD for 4 on top of XOR for 13
@@ -155,7 +155,12 @@ def test_additive_reg_basis_overlap(metax_device, tmp_path, subslice):
         %tile = ttg.local_alloc %lin : (tensor<16x64xi8, #linear>) -> !ttg.memdesc<16x64xi8, #shared, #ttg.shared_memory>
         %out = ttg.local_load %tile : !ttg.memdesc<16x64xi8, #shared, #ttg.shared_memory> -> tensor<16x64xi8, #blocked>
         """
-    path = tmp_path / f"overlap_{int(subslice)}.ttgir"
+    # Insert a zero basis between the two registers exchanged with lanes.
+    # Compaction must preserve the overlapping word bases in either case.
+    registers = [[0, 4], [0, 8], [0, 16], [0, 52]]
+    if broadcast:
+        registers.insert(1, [0, 0])
+    path = tmp_path / "overlap.ttgir"
     path.write_text(f"""
     #blocked = #ttg.blocked<{{sizePerThread=[1,4], threadsPerWarp=[4,16], warpsPerCTA=[1,1], order=[1,0]}}>
     #src_blocked = #ttg.blocked<{{sizePerThread=[1,1], threadsPerWarp=[16,4], warpsPerCTA=[1,1], order=[1,0]}}>
@@ -163,7 +168,7 @@ def test_additive_reg_basis_overlap(metax_device, tmp_path, subslice):
     #ns = #ttg.slice<{{dim=0, parent=#src_blocked}}>
     #m = #ttg.slice<{{dim=1, parent=#blocked}}>
     #n = #ttg.slice<{{dim=0, parent=#blocked}}>
-    #linear = #ttg.linear<{{register=[[0,4],[0,8],[0,16],[0,52]],
+    #linear = #ttg.linear<{{register={registers},
                            lane=[[0,1],[0,2],[1,0],[2,0],[4,0],[8,0]],
                            warp=[], block=[]}}>
     #shared = #ttg.swizzled_shared<{{vec=1, perPhase=1, maxPhase=1, order=[1,0]}}>
@@ -285,10 +290,10 @@ def test_dot_from_subslice(metax_device, tmp_path, width, alignment):
     assert torch.equal(dst.cpu(), src[:, :64].cpu().int() @ src[:, 64:].cpu().int())
 
 
-def test_broadcast_reg_packed_load(metax_device, tmp_path):
-    # Operand B with elementsMNK=[1, 8, 4] on a 64x4 tile has a broadcasted
-    # register basis (tN=8 > N=4). Packed load must strip the zero basis before
-    # loading and restore the full register layout via expandZeroRegBases.
+@pytest.mark.parametrize("n_per_thread", [4, 8, 16])
+def test_broadcast_reg_packed_load(metax_device, tmp_path, n_per_thread):
+    # Operand B has four columns. Larger N fragments introduce one or two
+    # broadcast bits between the K fragment and its repetitions.
     path = tmp_path / "dot_bcast_load.ttgir"
     path.write_text("""
     #blocked_a = #ttg.blocked<{sizePerThread=[1,4], threadsPerWarp=[4,16], warpsPerCTA=[1,1], order=[1,0]}>
@@ -301,7 +306,7 @@ def test_broadcast_reg_packed_load(metax_device, tmp_path):
     #m_o = #ttg.slice<{dim=1, parent=#blocked_out}>
     #n_o = #ttg.slice<{dim=0, parent=#blocked_out}>
     #shared = #ttg.swizzled_shared<{vec=4, perPhase=1, maxPhase=1, order=[1,0]}>
-    #mma = #ttg.maca_mma<{versionMajor=2, versionMinor=0, warpsPerCTA=[1,1], elementsMNK=[1,8,4],
+    #mma = #ttg.maca_mma<{versionMajor=2, versionMinor=0, warpsPerCTA=[1,1], elementsMNK=[1,$TN,4],
                           colMajor=0, isATrans=false, isBTrans=false, elementsStride=[1,1]}>
     #a = #ttg.dot_op<{opIdx=0, parent=#mma}>
     #b = #ttg.dot_op<{opIdx=1, parent=#mma}>
@@ -355,12 +360,16 @@ def test_broadcast_reg_packed_load(metax_device, tmp_path):
         tt.store %op, %res : tensor<64x4x!tt.ptr<i32>, #blocked_out>
         tt.return
       }
-    }""")
+    }""".replace("$TN", str(n_per_thread)))
     torch.manual_seed(1892)
     a = random_i8((64, 64), metax_device)
     b = random_i8((64, 4), metax_device)
     dst = torch.empty((64, 4), dtype=torch.int32, device=metax_device)
     kernel = triton.compile(str(path))
     kernel[(1, 1, 1)](a, b, dst)
-    assert "llvm.mxc.byte.perm" in kernel.asm["llir"]
+    llir = kernel.asm["llir"]
+    assert "llvm.mxc.byte.perm" in llir
+    # Four lanes partition K=64. Each thread reads 16 rows of four bytes
+    # from B, independent of the number of broadcast bits.
+    assert len(re.findall(r"load i32, ptr addrspace\(3\)", llir)) == 16
     assert torch.equal(dst.cpu(), a.cpu().int() @ b.cpu().int())
