@@ -101,23 +101,27 @@ void init_triton_tle(py::module &&m) {
              op->setAttr("tle.gpu_layout", targetLayout);
              return op.getResult();
            })
-      .def("create_tile_copy",
-           [](TritonOpBuilder &self, Value &src, Value &dst, bool interNoAlias,
-              bool isAsync) -> void {
-             auto op = self.create<tile::CopyOp>(
-                 src, dst, /*engine=*/tile::EngineAttr(),
-                 /*src_layout=*/
-                 tile::LayoutAttr::get(self.getBuilder().getContext(),
-                                       tile::Layout::ND),
-                 /*dst_nz_layout=*/tile::NZLayoutAttr(),
-                 /*transpose=*/mlir::UnitAttr(),
-                 /*comment=*/mlir::StringAttr());
-             if (interNoAlias)
-               op->setAttr("inter_no_alias",
-                           self.getBuilder().getBoolAttr(true));
-             if (isAsync)
-               op->setAttr("tle.async", self.getBuilder().getUnitAttr());
-           })
+      .def(
+          "create_tile_copy",
+          [](TritonOpBuilder &self, Value &src, Value &dst, bool interNoAlias,
+             bool isAsync, const Value *mask) -> void {
+            auto op = self.create<tile::CopyOp>(
+                src, dst, mask ? ValueRange(*mask) : ValueRange{},
+                /*engine=*/tile::EngineAttr(),
+                /*src_layout=*/
+                tile::LayoutAttr::get(self.getBuilder().getContext(),
+                                      tile::Layout::ND),
+                /*dst_nz_layout=*/tile::NZLayoutAttr(),
+                /*transpose=*/mlir::UnitAttr(),
+                /*comment=*/mlir::StringAttr());
+            if (interNoAlias)
+              op->setAttr("inter_no_alias",
+                          self.getBuilder().getBoolAttr(true));
+            if (isAsync)
+              op->setAttr("tle.async", self.getBuilder().getUnitAttr());
+          },
+          py::arg("src"), py::arg("dst"), py::arg("inter_no_alias"),
+          py::arg("is_async"), py::arg("mask") = nullptr)
       .def("create_masked_tile_copy",
            [](TritonOpBuilder &self, Value src, Value dst, Value mask,
               Value other) {

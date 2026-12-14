@@ -158,6 +158,15 @@ jobs:
             -k "not test_local_pointer_tiled_matmul_matches_torch and \
                 not test_local_pointer_full_view_dot_avoids_pointer_convert_layout"
 
+      - name: Test MetaX CommonIR
+        if: steps.check_backend.outputs.should_skip != 'true'
+        shell: bash
+        run: |
+          source ~/env.sh
+          LIT_USE_INTERNAL_SHELL=1 LIT_FILTER='CommonIR/MetaX/' make test-lit PYTHON=python3
+          # Mixed FP8 execution uses the FP16 lowering in the source-built plugin below.
+          python3 -m pytest -q test/CommonIR/MetaX/ -k 'not test_mixed_fp8_matmul_on_device'
+
       - name: Build MetaX precision plugin from source
         if: steps.check_backend.outputs.should_skip != 'true'
         shell: bash
@@ -175,3 +184,16 @@ jobs:
           set -x
           source ~/env.sh
           python3 -m pytest -s third_party/metax/python/test/precision
+          python3 -m pytest -q test/CommonIR/MetaX/test_layout_tune.py::test_mixed_fp8_matmul_on_device
+
+      - name: Build MetaX without CommonIR
+        if: steps.check_backend.outputs.should_skip != 'true'
+        shell: bash
+        run: |
+          source ~/env.sh
+          export FLAGTREE_BACKEND=metax FLAGTREE_COMMON_IR=0
+          export TRITON_BUILD_DIR="$RUNNER_TEMP/metax-commonir-off-build"
+          export TRITON_CACHE_DIR="$RUNNER_TEMP/metax-commonir-off-cache"
+          MAX_JOBS=32 python3 -m pip install . --no-build-isolation --force-reinstall --no-deps -v
+          python3 -c 'from triton._common_ir import AVAILABLE; assert not AVAILABLE, "CommonIR was compiled in"'
+          python3 -m pytest -q python/test/tle/unit/test_tle_gpu_buffer_access.py::test_buffer_access_roundtrip

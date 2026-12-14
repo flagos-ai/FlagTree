@@ -356,13 +356,19 @@ class MACABackend(BaseBackend):
         passes.ttir.add_convert_to_ttgpuir(pm, f"cuda:{capability}", opt.num_warps, 64, opt.num_ctas)
         # optimize TTGIR
         passes.ttgpuir.add_coalesce(pm)
+        if COMMON_IR_ENABLED:
+            passes.commonir.add_optimize_shared_layouts(pm)
+            passes.commonir.add_coalesce_async_copy(pm)
         passes.ttgpuir.add_f32_dot_tc(pm, emuTF32)
         passes.ttgpuir.add_remove_layout_conversions(pm)
         passes.ttgpuir.add_optimize_thread_locality(pm)
+        has_layout_hints = COMMON_IR_ENABLED and passes.commonir.has_layout_hints(mod)
         if enable_mctle:
             mctle.passes.add_reject_dot_op(pm)
             mctle.passes.add_early_assign_memory_space(pm)
-            mctle.passes.add_select_encodings(pm)
+            # The prebuilt MCTLE selector does not preserve explicit layouts.
+            if not has_layout_hints:
+                mctle.passes.add_select_encodings(pm)
             mctle.passes.add_insert_local_pointer_barriers(pm)
             mctle.passes.add_optimize_local_pointer_loads(pm)
             mctle.passes.add_optimize_local_pointer_stores(pm)
@@ -407,6 +413,9 @@ class MACABackend(BaseBackend):
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
         passes.common.add_canonicalizer(pm)
+        if COMMON_IR_ENABLED:
+            passes.commonir.add_lower_async_groups(pm)
+            passes.commonir.add_clear_layout_hints(pm)
         pm.run(mod, 'make_ttgir')
         return mod
 
