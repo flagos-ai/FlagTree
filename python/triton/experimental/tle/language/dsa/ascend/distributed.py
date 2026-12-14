@@ -6,6 +6,9 @@ import triton
 from triton.language.core import builtin, tensor
 from typing import List
 
+from ...distributed import MeshConfig as _LogicalMeshConfig
+from ...distributed import device_mesh as _LogicalDeviceMesh
+
 _SHMEM_DTYPE_MAP = {
     tl.float16: "half",
     tl.float32: "float",
@@ -123,47 +126,30 @@ def _extern_call(
     )
 
 
-class MeshConfig:
-    """Lightweight mesh configuration for Ascend.
+class MeshConfig(_LogicalMeshConfig):
+    """Shared logical topology with the Ascend device-first constructor."""
 
-    Only ``device`` level is implemented; ``node``, ``block_cluster``,
-    ``block`` accept values but trigger assert at usage time.
-    """
-
-    def __init__(self, device=None, node=None, block_cluster=None, block=None):
-        self.device = device
-        self.node = node
-        self.block_cluster = block_cluster
-        self.block = block
-
-    def __repr__(self):
-        return (f"MeshConfig(device={self.device}, node={self.node}, "
-                f"block_cluster={self.block_cluster}, block={self.block})")
+    def __init__(self, device=None, node=None, block_cluster=None, block=None, *, chiplet=None):
+        super().__init__(node=node, device=device, chiplet=chiplet, block_cluster=block_cluster, block=block)
 
 
-class device_mesh:
-    """Lightweight logical view of physical device topology."""
-
-    def __init__(self, topology: MeshConfig):
-        if not isinstance(topology, MeshConfig):
-            raise TypeError(f"topology must be MeshConfig, got {type(topology).__name__}")
-        self._mesh_config = topology
-        # Only device level is implemented
-        assert topology.node is None, "TODO: node level not yet implemented"
-        assert topology.block_cluster is None, "TODO: block_cluster level not yet implemented"
-        assert topology.block is None, "TODO: block level not yet implemented"
-        assert topology.device is not None and topology.device > 0, "device count must be > 0"
+class device_mesh(_LogicalDeviceMesh):
+    """Logical topology independent of the lowering backend."""
 
     @property
     def device_count(self) -> int:
-        return self._mesh_config.device
+        return self.shape[self.dim_names.index("device")]
 
-    @property
-    def shape(self) -> tuple:
-        return (self.device_count, )
 
-    def __repr__(self):
-        return f"DeviceMesh(device={self.device_count})"
+def _validate_device_mesh(mesh):
+    mesh = tl._unwrap_if_constexpr(mesh)
+    if mesh is None:
+        return
+    if not isinstance(mesh, _LogicalDeviceMesh):
+        raise TypeError(f"expected a device_mesh, got {type(mesh).__name__}")
+    # SHMEM lowering uses world ranks and the world barrier.
+    if mesh.dim_names != ("device",) or mesh != _LogicalDeviceMesh({"device": mesh.size}):
+        raise ValueError("Ascend distributed operations require a complete device mesh.")
 
 
 @builtin
@@ -181,9 +167,7 @@ def remote(
     Signature aligned with distributed.py::remote().
     Currently only ``device`` level is supported.
     """
-    scope = tl._unwrap_if_constexpr(scope)
-    if scope is not None:
-        assert isinstance(scope, device_mesh), f"scope must be device_mesh, got {type(scope).__name__}"
+    _validate_device_mesh(scope)
 
     space = tl._unwrap_if_constexpr(space)
     if space is not None and not isinstance(space, str):
@@ -225,9 +209,7 @@ def shard_id(
     Signature aligned with distributed.py::shard_id().
     Currently only ``device`` axis is supported.
     """
-    mesh = tl._unwrap_if_constexpr(mesh)
-    if mesh is not None:
-        assert isinstance(mesh, device_mesh), f"mesh must be device_mesh, got {type(mesh).__name__}"
+    _validate_device_mesh(mesh)
 
     axis = tl._unwrap_if_constexpr(axis)
     if isinstance(axis, str):
@@ -260,9 +242,7 @@ def distributed_barrier(
     Distributed barrier across all ranks.
     Currently only ``device`` level is supported.
     """
-    mesh = tl._unwrap_if_constexpr(mesh)
-    if mesh is not None:
-        assert isinstance(mesh, device_mesh), f"mesh must be device_mesh, got {type(mesh).__name__}"
+    _validate_device_mesh(mesh)
 
     space = tl._unwrap_if_constexpr(space)
     if space is not None and not isinstance(space, str):

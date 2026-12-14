@@ -4,6 +4,7 @@ import copy
 import pytest
 
 import triton.experimental.tle.language as tle
+from triton.experimental.tle.language import distributed
 from triton.experimental.tle.language import (
     _infer_submesh_barrier_group,
     _mesh_to_cluster_dims,
@@ -145,7 +146,7 @@ class TestRemoteShardId:
                 self.type = object()
 
         buf = buffered_tensor()
-        remote_buf = tle.remote(buf, 1, _semantic=_FakeSemantic())
+        remote_buf = distributed.remote(buf, 1, _semantic=_FakeSemantic())
 
         assert remote_buf is not buf
         shard_id = getattr(remote_buf.type, "_tle_remote_shard_id", getattr(remote_buf, "_tle_remote_shard_id", None))
@@ -164,9 +165,9 @@ class TestRemoteShardId:
                 self.handle = object()
                 self.type = object()
 
-        remote_buf = tle.remote(buffered_tensor(), 0, _semantic=_FakeSemantic())
+        remote_buf = distributed.remote(buffered_tensor(), 0, _semantic=_FakeSemantic())
         with pytest.raises(ValueError, match="cannot be applied twice"):
-            tle.remote(remote_buf, 1, _semantic=_FakeSemantic())
+            distributed.remote(remote_buf, 1, _semantic=_FakeSemantic())
 
     def test_remote_buffered_tensor_validates_shard_id_early(self):
 
@@ -178,9 +179,9 @@ class TestRemoteShardId:
 
         buf = buffered_tensor()
         with pytest.raises(ValueError, match="shard_id must be >= 0"):
-            tle.remote(buf, -1, _semantic=_FakeSemantic())
+            distributed.remote(buf, -1, _semantic=_FakeSemantic())
         with pytest.raises(ValueError, match="tuple shard_id requires scope"):
-            tle.remote(buf, (0, 0), _semantic=_FakeSemantic())
+            distributed.remote(buf, (0, 0), _semantic=_FakeSemantic())
 
 
 class TestClusterDims:
@@ -297,20 +298,20 @@ class TestShardId:
         mesh = tle.device_mesh({"node": 2, "device": 4})
         semantic = _FakeSemantic()
         with pytest.raises(ValueError, match=rf"device_dptr is required for axis '{axis}'"):
-            tle.shard_id(mesh, axis, _semantic=semantic)
+            distributed.shard_id(mesh, axis, _semantic=semantic)
 
     def test_block_grid_axis_does_not_configure_a_hardware_cluster(self):
         mesh = tle.device_mesh({"block": [("block_y", 8), ("block_x", 16)]})
         semantic = _FakeSemantic()
 
-        assert tle.shard_id(mesh, "block_x", _semantic=semantic) == 0
+        assert distributed.shard_id(mesh, "block_x", _semantic=semantic) == 0
         assert semantic.builder.options.cluster_dims == (1, 1, 1)
 
     def test_cluster_axis_configures_the_hardware_cluster(self):
         mesh = tle.device_mesh({"block_cluster": [("cluster_x", 2)]})
         semantic = _FakeSemantic()
 
-        assert tle.shard_id(mesh, "cluster_x", _semantic=semantic) == 0
+        assert distributed.shard_id(mesh, "cluster_x", _semantic=semantic) == 0
         assert semantic.builder.options.cluster_dims == (2, 1, 1)
 
 
@@ -324,7 +325,7 @@ class TestDistributedBarrierScope:
     )
     def test_flagcx_barrier_requires_matching_mesh_axis(self, space, mesh, required_level):
         with pytest.raises(ValueError, match=rf"requires mesh to define a '{required_level}' topology axis"):
-            tle.distributed_barrier(
+            distributed.distributed_barrier(
                 mesh=mesh,
                 device_dptr=_FakeDevicePtr(),
                 space=space,
@@ -333,7 +334,7 @@ class TestDistributedBarrierScope:
 
     def test_flagcx_barrier_requires_mesh(self):
         with pytest.raises(ValueError, match="mesh is required"):
-            tle.distributed_barrier(
+            distributed.distributed_barrier(
                 device_dptr=_FakeDevicePtr(),
                 space="device",
                 _semantic=_FakeSemantic(),
@@ -342,12 +343,12 @@ class TestDistributedBarrierScope:
     def test_flagcx_barrier_requires_device_pointer(self):
         mesh = tle.device_mesh({"node": 2})
         with pytest.raises(ValueError, match="device_dptr is required"):
-            tle.distributed_barrier(mesh=mesh, space="world", _semantic=_FakeSemantic())
+            distributed.distributed_barrier(mesh=mesh, space="world", _semantic=_FakeSemantic())
 
     def test_distributed_barrier_full_cluster_mesh(self):
         mesh = tle.device_mesh({"block_cluster": [("cluster_x", 2), ("cluster_y", 1)]})
         semantic = _FakeSemantic()
-        tle.distributed_barrier(mesh=mesh, _semantic=semantic)
+        distributed.distributed_barrier(mesh=mesh, _semantic=semantic)
         assert semantic.builder.options.cluster_dims == (2, 1, 1)
         assert semantic.builder.distributed_barrier_calls == 1
         assert semantic.builder.distributed_barrier_group_args == [tuple()]
@@ -357,7 +358,7 @@ class TestDistributedBarrierScope:
         mesh = tle.device_mesh({"block_cluster": [("cluster_x", 2), ("cluster_y", 2)]})
         sub = mesh[0, :]
         semantic = _FakeSemantic()
-        tle.distributed_barrier(mesh=sub, _semantic=semantic)
+        distributed.distributed_barrier(mesh=sub, _semantic=semantic)
         assert semantic.builder.distributed_barrier_calls == 1
         args = semantic.builder.distributed_barrier_group_args[0]
         assert args[0] == "submesh"
@@ -370,13 +371,13 @@ class TestDistributedBarrierScope:
         sub = mesh[0, :]
         semantic = _LegacyBarrierSemantic()
         with pytest.raises(NotImplementedError, match="requires rebuilt TLE extension"):
-            tle.distributed_barrier(mesh=sub, _semantic=semantic)
+            distributed.distributed_barrier(mesh=sub, _semantic=semantic)
 
     @pytest.mark.skip_if_tle_unsupported("distributed_barrier")
     def test_distributed_barrier_grid_mesh_enables_coop_launch(self):
         mesh = tle.device_mesh({"block": [("block_x", 4)]})
         semantic = _FakeSemantic()
-        tle.distributed_barrier(mesh=mesh, _semantic=semantic)
+        distributed.distributed_barrier(mesh=mesh, _semantic=semantic)
         assert semantic.builder.options.launch_cooperative_grid is True
         assert semantic.builder.options.cluster_dims == (1, 1, 1)
         assert semantic.builder.distributed_barrier_calls == 1
@@ -387,7 +388,7 @@ class TestDistributedBarrierScope:
         mesh = tle.device_mesh({"block": [("block_y", 8), ("block_x", 16)]})
         semantic = _FakeSemantic()
 
-        tle.distributed_barrier(mesh=mesh.axis_group(("block_y", )), _semantic=semantic)
+        distributed.distributed_barrier(mesh=mesh.axis_group(("block_y", )), _semantic=semantic)
 
         assert semantic.builder.options.launch_cooperative_grid is True
         assert semantic.builder.distributed_barrier_group_args == [("grid_axis", [8], [0], [], [8, 16])]
@@ -396,7 +397,7 @@ class TestDistributedBarrierScope:
     def test_full_grid_preserves_existing_backend_builder_signature(self):
         mesh = tle.device_mesh({"block": [("block_x", 4)]})
         semantic = _FakeSemantic(builder=_FourArgumentDistributedBarrierBuilder())
-        tle.distributed_barrier(mesh=mesh, _semantic=semantic)
+        distributed.distributed_barrier(mesh=mesh, _semantic=semantic)
         assert semantic.builder.distributed_barrier_group_args == [("grid", [], [], [])]
 
     def test_distributed_barrier_grid_mesh_rejects_cluster_launch(self):
@@ -404,7 +405,7 @@ class TestDistributedBarrierScope:
         semantic = _FakeSemantic()
         semantic.builder.options.cluster_dims = (2, 1, 1)
         with pytest.raises(ValueError, match="requires cluster_dims=\\(1, 1, 1\\)"):
-            tle.distributed_barrier(mesh=mesh, _semantic=semantic)
+            distributed.distributed_barrier(mesh=mesh, _semantic=semantic)
 
     @pytest.mark.skip_if_tle_unsupported("distributed_barrier")
     def test_distributed_barrier_auto_can_pick_cluster_or_grid(self):
@@ -414,11 +415,11 @@ class TestDistributedBarrierScope:
         })
 
         semantic_cluster = _FakeSemantic()
-        tle.distributed_barrier(mesh=mesh[:, 0], _semantic=semantic_cluster)
+        distributed.distributed_barrier(mesh=mesh[:, 0], _semantic=semantic_cluster)
         assert semantic_cluster.builder.distributed_barrier_group_args == [tuple()]
 
         semantic_grid = _FakeSemantic()
-        tle.distributed_barrier(mesh=mesh[0, :], _semantic=semantic_grid)
+        distributed.distributed_barrier(mesh=mesh[0, :], _semantic=semantic_grid)
         assert semantic_grid.builder.distributed_barrier_group_args == [("grid", [], [], [])]
 
     def test_infer_submesh_barrier_group(self):
