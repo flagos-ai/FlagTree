@@ -684,8 +684,7 @@ def alloc(
             # layouts require 16 B. An explicit arena requirement is a
             # lower bound, never an override that weakens either layout.
             layout_alignment = 1024 if isinstance(layout, tle.nv_mma_shared_layout) else 16
-            handle.set_attr("alignment",
-                            _semantic.builder.get_int32_attr(max(alignment_bytes, layout_alignment)))
+            handle.set_attr("alignment", _semantic.builder.get_int32_attr(max(alignment_bytes, layout_alignment)))
 
         if tle_semantic.COMMON_IR_ENABLED and alias is None:
             buffer = tle_semantic.alloc(
