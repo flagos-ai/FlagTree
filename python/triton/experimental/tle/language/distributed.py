@@ -1104,10 +1104,32 @@ def _resolve_launch_axis(mesh: device_mesh, axis: str | int) -> int:
     raise TypeError(f"axis must be int or str, got {type(axis).__name__}")
 
 
+def _launch_shard_id(mesh: device_mesh, axis_idx: int, _semantic):
+    launch_shape = tuple(int(v) for v in mesh.launch_shape)
+    launch_size = _prod(launch_shape)
+    if launch_size <= 0:
+        raise ValueError(f"invalid launch mesh shape: {launch_shape}")
+    linear = tl.program_id(0, _semantic=_semantic)
+    if launch_size > 1:
+        linear = _semantic.mod(linear, launch_size)
+    stride = _prod(launch_shape[axis_idx + 1:])
+    if stride > 1:
+        linear = _semantic.floordiv(linear, stride)
+    dim = launch_shape[axis_idx]
+    if dim == 1:
+        return tl.full((), 0, tl.int32, _semantic=_semantic)
+    return _semantic.mod(linear, dim)
+
+
+def _distributed_lowering(_semantic, primitive):
+    codegen_fns = getattr(_semantic.builder, "codegen_fns", {}) if _semantic is not None else {}
+    return codegen_fns.get(primitive)
+
+
 @tl.builtin
 def shard_id(
-    mesh: device_mesh,
-    axis: str | int,
+    mesh: device_mesh | None = None,
+    axis: str | int = -1,
     device_dptr=None,
     _semantic: TLESemantic | None = None,
 ):
@@ -1118,6 +1140,10 @@ def shard_id(
     `device` returns the intra-node rank; `node` returns the inter-node rank.
     The returned value is a scalar int32 tensor.
     """
+    lower = _distributed_lowering(_semantic, "tle.shard_id")
+    if lower is not None:
+        return lower(mesh, axis, device_dptr=device_dptr, _semantic=_semantic)
+
     mesh = tl._unwrap_if_constexpr(mesh)
     axis = tl._unwrap_if_constexpr(axis)
 
@@ -1134,33 +1160,13 @@ def shard_id(
     if not isinstance(mesh, device_mesh):
         raise TypeError(f"mesh must be device_mesh, got {type(mesh).__name__}")
     axis_idx = _resolve_launch_axis(mesh, axis)
-    launch_shape = tuple(int(v) for v in mesh.launch_shape)
-    launch_size = _prod(launch_shape)
-    if launch_size <= 0:
-        raise ValueError(f"invalid launch mesh shape: {launch_shape}")
-
     # A block-only launch mesh describes cooperative-grid coordinates.  Only
     # explicit cluster axes are allowed to mutate the hardware cluster launch
     # contract; treating block axes as cluster dimensions makes shard_id()
     # incompatible with distributed_barrier() on the same grid mesh.
     if any("cluster" in name for name in mesh.launch_dim_names):
         _apply_mesh_cluster_launch(mesh, _semantic)
-    linear = tl.program_id(0, _semantic=_semantic)
-    if launch_size > 1:
-        linear = _semantic.mod(linear, launch_size)
-
-    stride = _prod(launch_shape[axis_idx + 1:]) if axis_idx + 1 < len(launch_shape) else 1
-    coord = linear
-    if stride > 1:
-        coord = _semantic.floordiv(coord, stride)
-    dim = launch_shape[axis_idx]
-    if dim > 1:
-        coord = _semantic.mod(coord, dim)
-    else:
-        # A unit axis always has coordinate zero, independently of the
-        # program's coordinates on the other launch axes.
-        coord = tl.full((), 0, tl.int32, _semantic=_semantic)
-    return coord
+    return _launch_shard_id(mesh, axis_idx, _semantic)
 
 
 def _normalize_barrier_space(space: str | attr.FlagCXTeamKind | None) -> str | None:
@@ -1375,6 +1381,11 @@ def distributed_barrier(mesh: device_mesh | None = None, device_dptr=None,
     pre-created FlagCX device context.
     Both values must agree across all participants in the barrier.
     """
+    lower = _distributed_lowering(_semantic, "tle.distributed_barrier")
+    if lower is not None:
+        return lower(mesh, device_dptr, space, group_kind, barrier_kind, order, index=index, context_id=context_id,
+                     memory_scope=memory_scope, _semantic=_semantic)
+
     mesh = tl._unwrap_if_constexpr(mesh)
     if mesh is not None and not isinstance(mesh, device_mesh):
         raise TypeError(f"mesh must be device_mesh or None, got {type(mesh).__name__}")
@@ -1716,12 +1727,15 @@ def _create_node_remote_pointer(ctx, shard_id, scope, dtype, coopkind, context_i
     return tl.tensor(remote_op.get_result(0), remote_ptr_dtype)
 
 
+_DEFAULT_REMOTE_SPACE = object()
+
+
 @tl.builtin
 def remote(
     tensor=tl.tensor | None,
     shard_id=None,
     scope: device_mesh | None = None,
-    space: str = "cluster",
+    space: str | object = _DEFAULT_REMOTE_SPACE,
     dtype: tl.dtype = None,
     offset: int | tl.tensor | None = None,
     coopkind: GroupKind | str | None = None,
@@ -1767,7 +1781,16 @@ def remote(
 
     For `space="device"`, `offset` is the remote-memory element offset and
     may be a Python `int` or scalar integer `tl.tensor`.
+    The default space is cluster for GPU shared memory and device for
+    Ascend SHMEM.
     """
+    lower = _distributed_lowering(_semantic, "tle.remote")
+    if lower is not None:
+        return lower(tensor, shard_id, scope, None if space is _DEFAULT_REMOTE_SPACE else space, dtype, offset,
+                     coopkind=coopkind, context_id=context_id, _semantic=_semantic)
+
+    if space is _DEFAULT_REMOTE_SPACE:
+        space = "cluster"
     space = tl._unwrap_if_constexpr(space)
     if not isinstance(space, str):
         raise TypeError(f"space must be str, got {type(space).__name__}")

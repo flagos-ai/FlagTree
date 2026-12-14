@@ -1802,7 +1802,14 @@ class AscendBackend(BaseBackend):
 
     def get_codegen_implementation(self, options):
         # Ascend frontend initialization and with dispatch live in CodeGenerator.
-        return {"min_dot_size": min_dot_size(self.target)}
+        from triton.experimental.tle.language.dsa.ascend.distributed import distributed_barrier, remote, shard_id
+
+        return {
+            "min_dot_size": min_dot_size(self.target),
+            "tle.distributed_barrier": distributed_barrier,
+            "tle.remote": remote,
+            "tle.shard_id": shard_id,
+        }
 
     def load_dialects(self, ctx):
         from triton._C.libtriton import buffer_ir

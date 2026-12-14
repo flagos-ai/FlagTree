@@ -4,7 +4,6 @@ import copy
 import pytest
 
 import triton.experimental.tle.language as tle
-from triton._flagtree_backend import FLAGTREE_BACKEND
 from triton.experimental.tle.language import (
     _infer_submesh_barrier_group,
     _mesh_to_cluster_dims,
@@ -13,11 +12,6 @@ from triton.experimental.tle.language import (
     _is_cluster_submesh,
 )
 import triton.language.core as tlcore
-
-_requires_generic_distributed_lowering = pytest.mark.skipif(
-    FLAGTREE_BACKEND == "ascend",
-    reason="Ascend uses SHMEM distributed lowering",
-)
 
 
 class TestDeviceMesh:
@@ -142,7 +136,6 @@ class TestRemoteShardId:
         assert tlcore.is_builtin(tle.distributed_barrier)
         assert tlcore.is_builtin(tle.shard_id)
 
-    @_requires_generic_distributed_lowering
     def test_remote_buffered_tensor_attach_metadata(self):
 
         class buffered_tensor:
@@ -163,7 +156,6 @@ class TestRemoteShardId:
         assert not hasattr(buf.type, "_tle_remote_shard_id")
         assert not hasattr(buf.type, "_tle_remote_scope")
 
-    @_requires_generic_distributed_lowering
     def test_remote_buffered_tensor_rejects_duplicate_annotation(self):
 
         class buffered_tensor:
@@ -176,7 +168,6 @@ class TestRemoteShardId:
         with pytest.raises(ValueError, match="cannot be applied twice"):
             tle.remote(remote_buf, 1, _semantic=_FakeSemantic())
 
-    @_requires_generic_distributed_lowering
     def test_remote_buffered_tensor_validates_shard_id_early(self):
 
         class buffered_tensor:
@@ -299,7 +290,6 @@ class _LegacyBarrierSemantic:
         self.builder = _LegacyDistributedBarrierBuilder()
 
 
-@_requires_generic_distributed_lowering
 class TestShardId:
 
     @pytest.mark.parametrize("axis", ("device", "node"))
@@ -324,8 +314,7 @@ class TestShardId:
         assert semantic.builder.options.cluster_dims == (2, 1, 1)
 
 
-@_requires_generic_distributed_lowering
-class TestDistributedBarrierLowering:
+class TestDistributedBarrierScope:
 
     @pytest.mark.skip_if_tle_unsupported("distributed_barrier")
     @pytest.mark.parametrize(
@@ -431,9 +420,6 @@ class TestDistributedBarrierLowering:
         semantic_grid = _FakeSemantic()
         tle.distributed_barrier(mesh=mesh[0, :], _semantic=semantic_grid)
         assert semantic_grid.builder.distributed_barrier_group_args == [("grid", [], [], [])]
-
-
-class TestDistributedBarrierScope:
 
     def test_infer_submesh_barrier_group(self):
         mesh = tle.device_mesh({"block_cluster": [("cluster_x", 2), ("cluster_y", 2)]})

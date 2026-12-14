@@ -8,6 +8,12 @@ from typing import List
 
 from ...distributed import MeshConfig as _LogicalMeshConfig
 from ...distributed import device_mesh as _LogicalDeviceMesh
+from ...distributed import (
+    _launch_shard_id,
+    _normalize_compile_time_remote_shard_id,
+    _resolve_launch_axis,
+    _unwrap_remote_shard_id,
+)
 
 _SHMEM_DTYPE_MAP = {
     tl.float16: "half",
@@ -161,40 +167,44 @@ def remote(
     dtype: tl.dtype = None,
     offset: int = None,
     _semantic=None,
+    *,
+    coopkind=None,
+    context_id=0,
 ):
     """Distributed pointer shuffle: remote pointer access by peer rank.
 
     Signature aligned with distributed.py::remote().
     Currently only ``device`` level is supported.
     """
+    scope = tl._unwrap_if_constexpr(scope)
     _validate_device_mesh(scope)
+    if tl._unwrap_if_constexpr(coopkind) is not None or tl._unwrap_if_constexpr(context_id) != 0:
+        raise ValueError("Ascend remote access uses the SHMEM world communicator.")
 
     space = tl._unwrap_if_constexpr(space)
     if space is not None and not isinstance(space, str):
         raise TypeError(f"space must be str or None, got {type(space).__name__}")
-    assert space is None or space == "device", \
-        f"TODO: space='{space}' not yet implemented (only 'device' is supported)"
+    if space not in (None, "device"):
+        raise ValueError(f"Ascend SHMEM remote access requires device space, got {space!r}")
 
     dtype = tl._unwrap_if_constexpr(dtype)
     if dtype is not None:
         assert dtype in _SHMEM_DTYPE_MAP, \
             f"dtype {dtype} is not in the supported SHMEM type map: {list(_SHMEM_DTYPE_MAP.keys())}"
 
-    offset = tl._unwrap_if_constexpr(offset)
-    if offset is not None and not isinstance(offset, (int, tl.tensor)):
-        raise TypeError(f"offset must be int, tl.tensor, or None, got {type(offset).__name__}")
+    if tl._unwrap_if_constexpr(offset) is not None:
+        raise NotImplementedError("Add element offsets to the pointer returned by Ascend tle.remote.")
 
-    assert not tensor.type.is_block() and tensor.type.is_ptr(), "only support scalar pointer"
+    if not isinstance(tensor, tl.tensor) or tensor.type.is_block() or not tensor.type.is_ptr():
+        raise TypeError("Ascend remote access requires a scalar pointer into SHMEM.")
+    shard_id = _unwrap_remote_shard_id(shard_id)
+    if isinstance(shard_id, tl.tensor):
+        if shard_id.shape or not shard_id.dtype.is_int():
+            raise TypeError("Ascend peer rank must be a scalar integer.")
+    else:
+        shard_id = _normalize_compile_time_remote_shard_id(shard_id, scope)
     rank = _semantic._convert_elem_to_ir_value(shard_id, require_i64=False)
-    remote_ptr = tl.tensor(_semantic.builder.create_symm_at(tensor.handle, rank), tensor.type)
-
-    # offset is accepted for interface compatibility but not yet applied at
-    # the HIVM level — the TT addptr is lost during TT→HIVM bufferization.
-    # Callers should use `remote_ptr + offset` at the call site instead.
-    assert offset is None, "offset not applied at the HIVM level"
-    # TODO: wire offset into symm_at / HIVM custom op
-
-    return remote_ptr
+    return tl.tensor(_semantic.builder.create_symm_at(tensor.handle, rank), tensor.type)
 
 
 @builtin
@@ -206,23 +216,24 @@ def shard_id(
 ):
     """Return current shard coordinate.
 
-    Signature aligned with distributed.py::shard_id().
-    Currently only ``device`` axis is supported.
+    Launch axes are coordinates in the per-device grid. The ``device``
+    axis on a complete device mesh uses the SHMEM world rank.
     """
-    _validate_device_mesh(mesh)
-
+    mesh = tl._unwrap_if_constexpr(mesh)
     axis = tl._unwrap_if_constexpr(axis)
-    if isinstance(axis, str):
-        assert axis == "device", f"TODO: axis='{axis}' not yet implemented (only 'device' is supported)"
-        axis = 0
-        if device_dptr is not None:
-            assert isinstance(device_dptr, tl.tensor) and device_dptr.dtype.is_ptr(), \
-                "device_dptr must be a pointer tensor"
-    elif not isinstance(axis, int):
-        raise TypeError(f"axis must be int or str, got {type(axis).__name__}")
-    else:
-        assert axis == -1 or axis == 0, f"TODO: axis={axis} not yet implemented (only 'device'/0/-1)"
+    if mesh is not None and not isinstance(mesh, _LogicalDeviceMesh):
+        raise TypeError(f"expected a device_mesh, got {type(mesh).__name__}")
+    if mesh is not None and mesh.launch_shape and axis not in ("device", "node"):
+        return _launch_shard_id(mesh, _resolve_launch_axis(mesh, axis), _semantic)
 
+    _validate_device_mesh(mesh)
+    if axis == "device":
+        axis = 0
+    if not isinstance(axis, int) or axis not in (-1, 0):
+        raise ValueError(f"Ascend SHMEM rank lookup expects the device axis, got {axis!r}")
+    if device_dptr is not None:
+        assert isinstance(device_dptr, tl.tensor) and device_dptr.dtype.is_ptr(), \
+            "device_dptr must be a pointer tensor"
     axis = _semantic._convert_elem_to_ir_value(axis, require_i64=False)
     return tl.tensor(_semantic.builder.create_get_rank(axis), tl.int32)
 
@@ -237,22 +248,33 @@ def distributed_barrier(
     order=None,
     index: int = None,
     _semantic=None,
+    *,
+    context_id=0,
+    memory_scope=None,
 ):
     """
-    Distributed barrier across all ranks.
-    Currently only ``device`` level is supported.
+    Synchronize all ranks in the SHMEM world communicator.
     """
+    mesh = tl._unwrap_if_constexpr(mesh)
+    if isinstance(mesh, _LogicalDeviceMesh) and mesh.launch_shape:
+        raise NotImplementedError("Ascend grid and cluster barriers are not supported by SHMEM.")
     _validate_device_mesh(mesh)
 
     space = tl._unwrap_if_constexpr(space)
     if space is not None and not isinstance(space, str):
         raise TypeError(f"space must be str or None, got {type(space).__name__}")
-    assert space is None or space == "device", \
-        f"TODO: space='{space}' not yet implemented (only 'device' is supported)"
+    if space not in (None, "device", "world"):
+        raise ValueError(f"Ascend SHMEM barrier supports only device and world scope, got {space!r}")
 
     index = tl._unwrap_if_constexpr(index)
     if index is not None and not isinstance(index, int):
         raise TypeError(f"index must be int or None, got {type(index).__name__}")
+    if (index not in (None, 0) or tl._unwrap_if_constexpr(context_id) != 0
+            or tl._unwrap_if_constexpr(group_kind) not in (None, "block")
+            or tl._unwrap_if_constexpr(barrier_kind) not in (None, "sync")
+            or tl._unwrap_if_constexpr(order) not in (None, "acqrel")
+            or tl._unwrap_if_constexpr(memory_scope) not in (None, "system")):
+        raise ValueError("Ascend SHMEM barrier supports only a full world synchronization.")
 
     if device_dptr is not None:
         assert isinstance(device_dptr, tl.tensor) and device_dptr.dtype.is_ptr(), \
