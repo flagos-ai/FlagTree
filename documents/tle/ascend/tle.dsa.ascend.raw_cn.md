@@ -182,11 +182,11 @@ __builtin_scatter_store(dst, value, index, bound: tl.int64, dim, dst_stride: tl.
 
 | 算子名 | 签名（省略 `out`） | symbol | 关键约束 |
 |--------|--------------------|--------|----------|
-| `duplicate_bitwise_mask` | `(scalar_value, mask, repeat_times, dst_block_stride, dst_repeat_stride)` | `custom_duplicate_bitwise_mask_{half,bf16,float}` | 对应 Ascend C `Duplicate`，仅支持 mask 逐比特模式 |
+| `duplicate_bitwise_mask` | `(scalar_value, mask, repeat_times, dst_block_stride, dst_repeat_stride)` | `custom_duplicate_bitwise_mask_{half,bf16,float}` | 逐位掩码填充。INT8 经 FP16 临时张量处理 |
 | `gather_gm_to_l1` | `(src, index, tile_size, D)` | `custom_gather_gm_to_l1_<dtype>` | int8/fp16/bf16，`src` 为行内连续的 2D GM，`index` 为 `(N, 1)` int32，二维逻辑输出经 ND2NZ 转换写入 4D L1/CBUF |
-| `gather_gm_to_ub` | `(src, index, tile_size, D)` | `custom_gather_gm_to_ub_<dtype>` | int8/fp16/bf16，`out` 为 2D UB，行步长 ≥ `D`。INT8 多行输出的行宽须补齐到 32 字节的倍数 |
-| `gather_mask_builtin_pattern` | `(src0, src1_pattern, reduce_mode, mask, src0_block_stride, repeat_times, src0_repeat_stride, src1_repeat_stride)` | `custom_gather_mask_builtin_pattern_<dtype>` | 对应 `GatherMask`，内置固定 pattern；`out=[dst, rsvd_cnt]` |
-| `gather_mask_custom_pattern` | 同上（`src1_pattern` 为用户 tensor） | `custom_gather_mask_custom_pattern_<dtype>` | 用户自定义 pattern；`out=[dst, rsvd_cnt]` |
+| `gather_gm_to_ub` | `(src, index, tile_size, D)` | `custom_gather_gm_to_ub_<dtype>` | int8/fp16/bf16，`out` 为 2D UB，行步长 ≥ `D`。编译器将 INT8 多行输出的物理行步长对齐到 32 字节，逻辑行宽不变 |
+| `gather_mask_builtin_pattern` | `(src0, src1_pattern, reduce_mode, mask, src0_block_stride, repeat_times, src0_repeat_stride, src1_repeat_stride)` | `custom_gather_mask_builtin_pattern_<dtype>` | 内置固定模式，INT8 经 INT16 临时张量处理，`out=[dst, rsvd_cnt]` |
+| `gather_mask_custom_pattern` | 同上（`src1_pattern` 为用户 tensor） | `custom_gather_mask_custom_pattern_<dtype>` | 自定义模式，INT8 复用 INT16 筛选指令和 UINT16 掩码，`out=[dst, rsvd_cnt]` |
 | `pair_reduce_sum_continuous_mask` | `(src, repeat_times, mask, dst_rep_stride, src_blk_stride, src_rep_stride)` | `custom_pair_reduce_sum_continuous_mask_{half,float}` | 对应 `PairReduceSum`，仅 mask 连续模式；`out` dtype 须与 `src` 一致 |
 | `sort32` | `(src0, src1, repeat_times)` | `custom_sort32` | `src0` fp32 值、`src1` uint32 索引、`out` fp32；每次迭代排 32 个数，输出 `[value, index]` 对 |
 | `sort_1d_pack` | `(src, tmp_buf, descending, TOPK, index_offset, sort_impl)` | `custom_sort_1d_pack_float` | 全 fp32；`out` 至少 `2 * TOPK` 个 float slot；`sort_impl` 见下表 |

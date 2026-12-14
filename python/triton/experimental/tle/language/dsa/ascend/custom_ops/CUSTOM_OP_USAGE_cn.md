@@ -114,14 +114,16 @@ dst = tle_raw.call(
 )
 ```
 
-- `scalar_value`：UB 一维 half/bf16/fp32，tensor 的第一个数据为被复制的源操作数，类型与dst中元素的数据类型保持一致
+- `scalar_value`：UB 一维 int8/half/bf16/fp32，tensor 的第一个数据为被复制的源操作数，类型与dst中元素的数据类型保持一致
 - `mask`：UB 一维 uint64, tensor 的前两个数据用作 mask，按位控制哪些元素参与计算
 - `repeat_times`：表示迭代的次数，每次迭代处理8个 datablock (每个 block 32 Bytes, 共256 Bytes)
 - `dst_block_stride`：单次迭代内，目的操作数不同 datablock 间地址步长
 - `dst_repeat_stride`：单次迭代内，目的操作数相同 datablock 地址步长
-- `dst`：UB 一维 half/bf16/fp32 输出
+- `dst`：UB 一维 int8/half/bf16/fp32 输出
 
-完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_duplicate`）。
+910B 对 INT8 使用 FP16 临时张量执行掩码填充，再将结果转回 INT8。FP16 可以精确表示全部 256 个有符号字节。掩码为两个 64 位整数，每次重复对应 128 个元素。步长按 FP16 临时张量的 32 字节块计算。未选中的元素保留原值。
+
+完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_duplicate` 和 `test_int8_masks`）。
 
 ### `gather_gm_to_l1`
 
@@ -142,7 +144,7 @@ tile_k = tle_raw.call(
 - `D`：每行元素数；
 - `out`：传入二维逻辑张量，编译器将其转换为四维 NZ 布局的 L1/CBUF int8/half/bf16 输出。
 
-INT8 的 `tile_size` 和 `D` 必须是正的编译期常量，不能超过输出张量对应的维度。`D` 不能超过源块的列数。L1 的 ND2NZ 指令使用 16 位的 `D`。源张量最后一维的步长须为 1，行间可有填充。调用者须保证每个索引均指向有效行。
+INT8 的 `tile_size` 和 `D` 可使用编译期常量或运行时整数标量。两者必须为正数且不能超过输出张量对应的维度。调用者须保证运行时的 `tile_size` 不超过索引行数，`D` 不超过源块列数。L1 的 ND2NZ 指令使用 16 位的 `D`。源张量最后一维的步长须为 1，行间可有填充。调用者须保证每个索引均指向有效行。
 
 当源行步长等于 `D` 且相邻索引满足 `index[i + 1] == index[i] + 1` 时，合并为一次两行搬运。其他情况按源行步长逐行读取。
 
@@ -165,7 +167,7 @@ tile_v = tle_raw.call(
 )
 ```
 
-参数含义与 `gather_gm_to_l1` 相同，区别是结果写入二维 UB int8/half/bf16 张量。输出第一维 stride 不得小于 `D`。INT8 多行输出的每行起点须按 32 字节对齐。例如每行收集 16 个 INT8 元素时，保持 `D=16`，将 `out` 的行宽设为 32，仅使用前 16 列。
+参数含义与 `gather_gm_to_l1` 相同，区别是结果写入二维 UB int8/half/bf16 张量。输出第一维 stride 不得小于 `D`。INT8 多行输出由编译器自动将 UB 物理行步长对齐到 32 字节。每行收集 16 个 INT8 元素时，传入 `D=16` 和形状为 `(tile_size, 16)` 的输出即可。原有显式填充到 32 列的写法仍可使用。
 
 > **重要**：与 `gather_gm_to_l1` 相同，调用本算子的 kernel 必须传 `enable_legacy_insert_load_store_for_mix_cv=True`（PIPE_MTE2 + `__ubuf__` ABI，原因同上）。
 >
@@ -174,6 +176,8 @@ tile_v = tle_raw.call(
 完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_gather_gm_to_ub` 和 `test_int8_gather`）。
 
 ### `gather_mask_builtin_pattern`
+
+910B 上的两种 `gather_mask` 接口将 INT8 输入符号扩展到 INT16，使用 16 位筛选指令后转回 INT8，`rsvd_cnt` 仍为 INT64。每次完整重复处理 128 个元素。步长按 16 位临时张量的 32 字节块计算。与直接按字节搬运相比，额外的转换和临时张量会增加 UB 占用。
 
 ```python
 [dst, rsvd_cnt] = tle_raw.call(
@@ -190,7 +194,7 @@ tile_v = tle_raw.call(
 )
 ```
 
-- `src0`：UB 一维 half/bf16/uint16/int16/uint32/int32/fp32，源操作数
+- `src0`：UB 一维 int8/half/bf16/uint16/int16/uint32/int32/fp32，源操作数
 - `src1_pattern`：立即数，取值范围为[1,7]。1: 每个 repeat 取偶数索引元素；2. 每个 repeat 取奇数索引元素，其他各个值对应的 gather 模式参见 https://www.hiascend.com/document/detail/zh/canncommercial/latest/API/ascendcopapi/atlasascendc_api_07_0071.html
 - `reduce_mode`：false, Normal 模式，每次 repeat 操作256 Byts 数据；ture, Counter模式，每次repeat操作 mask 个元素
 - `mask`：用于控制每次迭代内参与计算的元素，Normal 模式下建议设为0
@@ -198,10 +202,10 @@ tile_v = tle_raw.call(
 - `repeat_times`：迭代的次数
 - `src0_repeat_stride`：src0 迭代间的地址步长
 - `src1_repeat_stride`：src1 迭代间的地址步长
-- `dst`：UB 一维 half/bf16/uint16/int16/uint32/int32/fp32，目的操作数
+- `dst`：UB 一维 int8/half/bf16/uint16/int16/uint32/int32/fp32，目的操作数
 - `rsvd_cnt`：dst 中有效元素个数
 
-完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_gather_mask`）。
+完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_gather_mask` 和 `test_int8_masks`）。
 
 ### `gather_mask_custom_pattern`
 
@@ -220,18 +224,18 @@ tile_v = tle_raw.call(
 )
 ```
 
-- `src0`：UB 一维 half/bf16/uint16/int16/uint32/int32/fp32，源操作数
-- `src1_pattern`：UB 一维 uint16/uint32，存储用于 gather 的索引，元素类型的数据长度与 src0 的元素类型的数据长度一致，迭代间间隔由 src1RepeatStride 决定， 迭代内 src1Pattern 连续消耗
+- `src0`：UB 一维 int8/half/bf16/uint16/int16/uint32/int32/fp32，源操作数
+- `src1_pattern`：UB 一维 uint16/uint32，存储用于 gather 的索引，INT8 和 16 位输入均使用 uint16 掩码，32 位输入使用 uint32 掩码，迭代间间隔由 src1RepeatStride 决定， 迭代内 src1Pattern 连续消耗
 - `reduce_mode`：false, Normal 模式，每次 repeat 操作256 Byts 数据；ture, Counter模式，每次repeat操作 mask 个元素
 - `mask`：用于控制每次迭代内参与计算的元素，Normal 模式下建议设为0
 - `src0_block_stride`：单次迭代内，src0 不同 datablock 间地址步长
 - `repeat_times`：迭代的次数
 - `src0_repeat_stride`：src0 迭代间的地址步长
 - `src1_repeat_stride`：src1 迭代间的地址步长
-- `dst`：UB 一维 half/bf16/uint16/int16/uint32/int32/fp32，目的操作数
+- `dst`：UB 一维 int8/half/bf16/uint16/int16/uint32/int32/fp32，目的操作数
 - `rsvd_cnt`：dst 中有效元素个数
 
-完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_gather_mask`）。
+完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_gather_mask` 和 `test_int8_masks`）。
 
 ### `pair_reduce_sum_continuous_mask`
 

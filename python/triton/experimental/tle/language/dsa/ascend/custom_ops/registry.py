@@ -38,15 +38,34 @@ def _gather_dtype_suffix(src, index, tile_size, cols, out, op_name):
         if len(out.shape) != 2:
             raise ValueError(f"{op_name} requires a 2D INT8 output tile")
         rows, width = out.type.shape
-        if not isinstance(tile_size, int) or not 0 < tile_size <= min(rows, index.dtype.element_ty.shape[0]):
-            raise ValueError(f"{op_name} requires a positive constant tile_size fitting the index and output rows")
-        if not isinstance(cols, int) or not 0 < cols <= min(width, src.dtype.element_ty.shape[1]):
-            raise ValueError(f"{op_name} requires a positive constant D fitting the source and output widths")
-        if op_name == "gather_gm_to_ub" and rows > 1 and width % 32:
-            raise ValueError("gather_gm_to_ub requires a 32-byte aligned INT8 output row stride, pad the output width")
-        if op_name == "gather_gm_to_l1" and cols > 65535:
-            raise ValueError("gather_gm_to_l1 requires D to fit the 16-bit ND2NZ field")
+        max_rows = min(rows, index.dtype.element_ty.shape[0])
+        max_cols = min(width, src.dtype.element_ty.shape[1])
+        if op_name == "gather_gm_to_l1":
+            max_cols = min(max_cols, 65535)  # ND2NZ dValue is uint16.
+        for name, extent, limit in (("tile_size", tile_size, max_rows), ("D", cols, max_cols)):
+            if isinstance(extent, tl.tensor):
+                if extent.type.is_block() or not extent.dtype.is_int():
+                    raise TypeError(f"{op_name} requires a scalar integer {name}")
+            elif type(extent) is not int or not 0 < extent <= limit:
+                raise ValueError(f"{op_name} requires 0 < {name} <= {limit}, got {extent}")
     return suffix
+
+
+def _duplicate_int8(name, semantic, scalar_value, mask, repeat_times, dst_block_stride, dst_repeat_stride, out):
+    # VectorDup has no byte form on 910B. Every signed byte, including the
+    # original value of an unmasked lane, is exactly representable in FP16.
+    result = al.custom(name, semantic.cast(scalar_value, tl.float16), mask, repeat_times, dst_block_stride,
+                       dst_repeat_stride, out=semantic.cast(out, tl.float16), _semantic=semantic)
+    return semantic.cast(result, tl.int8)
+
+
+def _gather_mask_int8(name, semantic, src0, src1_pattern, reduce_mode, mask, src0_block_stride, repeat_times,
+                      src0_repeat_stride, src1_repeat_stride, out):
+    # Keep the same 128-lane repeat and uint16 mask words as the 16-bit paths.
+    values, count = al.custom(name, semantic.cast(src0, tl.int16), src1_pattern, reduce_mode, mask, src0_block_stride,
+                              repeat_times, src0_repeat_stride, src1_repeat_stride,
+                              out=[semantic.cast(out[0], tl.int16), out[1]], _semantic=semantic)
+    return tl.tuple([semantic.cast(values, tl.int8), count])
 
 
 @al.register_custom_op
@@ -78,6 +97,9 @@ class duplicate_bitwise_mask:
         assert _element_dtype(out) == _element_dtype(scalar_value), (
             f"duplicate_bitwise_mask requires dst dtype ({_element_dtype(out)}) "
             f"to match scalar_value dtype ({_element_dtype(scalar_value)})")
+        if _element_dtype(out) == tl.int8:
+            self.lower_custom_op = _duplicate_int8
+            return
         if _element_dtype(out) == tl.float16:
             self.symbol = "custom_duplicate_bitwise_mask_half"
         elif _element_dtype(out) == tl.bfloat16:
@@ -152,7 +174,7 @@ class gather_gm_to_ub:
      *   out: required 2D UB int8/fp16/bf16 destination tensor (same dtype as
      *     src), corresponding to dst in the C++ ABI; the stride of the first
      *     dimension must be no smaller than D. For multi-row INT8 outputs,
-     *     pad the output width to a multiple of 32 bytes. The gathered result is
+     *     the compiler aligns the physical row stride to 32 bytes. The gathered result is
      *     written into this tensor directly and it is returned on the
      *     Python side.
      */
@@ -164,6 +186,9 @@ class gather_gm_to_ub:
 
     def __init__(self, src, index, tile_size, D, out=None):
         suffix = _gather_dtype_suffix(src, index, tile_size, D, out, "gather_gm_to_ub")
+        # Align the physical UB row stride while retaining the logical tile width.
+        if suffix == "i8" and out.type.shape[0] > 1 and out.type.shape[1] % 32:
+            self.align_dim = {"out": 0}
         self.symbol = "custom_gather_gm_to_ub_" + suffix
         self.bitcode = CUSTOM_OPS_BITCODE
 
@@ -205,6 +230,9 @@ class gather_mask_builtin_pattern:
             f"to match src0 dtype ({_element_dtype(src0)})")
         assert _element_dtype(out[1]) == tl.int64, (
             f"gather_mask_builtin_pattern only supports int64 rsvd_cnt, got {_element_dtype(out[1])}")
+        if _element_dtype(src0) == tl.int8:
+            self.lower_custom_op = _gather_mask_int8
+            return
         if _element_dtype(src0) == tl.float16:
             self.symbol = "custom_gather_mask_builtin_pattern_half"
         elif _element_dtype(src0) == tl.bfloat16:
@@ -263,6 +291,11 @@ class gather_mask_custom_pattern:
         assert _element_dtype(out[1]) == tl.int64, (
             f"gather_mask_custom_pattern only supports int64 rsvd_cnt, got {_element_dtype(out[1])}")
         assert isinstance(src1_pattern, tl.tensor), "gather_mask_custom_pattern requires src1_pattern to be a tensor"
+        if _element_dtype(src0) == tl.int8:
+            if _element_dtype(src1_pattern) != tl.uint16:
+                raise TypeError("INT8 gather_mask_custom_pattern requires a uint16 mask")
+            self.lower_custom_op = _gather_mask_int8
+            return
         if _element_dtype(src1_pattern) == tl.uint16:
             if _element_dtype(src0) == tl.float16:
                 self.symbol = "custom_gather_mask_custom_pattern_half"

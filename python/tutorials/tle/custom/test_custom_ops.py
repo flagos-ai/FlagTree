@@ -70,6 +70,8 @@ def gather_gm_to_l1_dot_kernel(
     D: tl.constexpr,
     DTYPE: tl.constexpr,
     SRC_PAD: tl.constexpr = 0,
+    active_rows=None,
+    active_cols=None,
 ):
     src_2d = tl.make_block_ptr(
         base=src,
@@ -92,8 +94,8 @@ def gather_gm_to_l1_dot_kernel(
         "ascend_gather_gm_to_l1",
         src_2d,
         src_index_2d,
-        TILE_SIZE,
-        D,
+        TILE_SIZE if active_rows is None else active_rows,
+        D if active_cols is None else active_cols,
         out=tile_k,
     )
 
@@ -130,6 +132,8 @@ def gather_gm_to_ub_store_kernel(
     DTYPE: tl.constexpr,
     PAD_COLS: tl.constexpr = 0,
     SRC_PAD: tl.constexpr = 0,
+    active_rows=None,
+    active_cols=None,
 ):
     src_2d = tl.make_block_ptr(
         base=src,
@@ -152,8 +156,8 @@ def gather_gm_to_ub_store_kernel(
         "ascend_gather_gm_to_ub",
         src_2d,
         src_index_2d,
-        TILE_SIZE,
-        D,
+        TILE_SIZE if active_rows is None else active_rows,
+        D if active_cols is None else active_cols,
         out=tile_v,
     )
 
@@ -166,6 +170,29 @@ def gather_gm_to_ub_store_kernel(
         order=(1, 0),
     )
     tl.store(output_2d, tile_v)
+
+
+@triton.jit
+def _int8_mask_kernel(src, pattern, dst, count, OP: tl.constexpr, ACTIVE: tl.constexpr):
+    lanes = tl.arange(0, 256)
+    buf = tle.dsa.alloc([256], tl.int8, tle.dsa.ascend.UB)
+    tle.dsa.copy(src + lanes, buf, [256])
+    x = tle.dsa.to_tensor(buf, writable=True)
+    if OP == "duplicate":
+        mask = tl.where(tl.arange(0, 2) == 0, 0x5555555555555555, 0x3333333333333333)
+        fill = tl.full((1, ), -128, tl.int8)
+        y = tle_raw.call("ascend_duplicate_bitwise_mask", fill, mask, 2, 1, 8, out=x)
+    else:
+        y = tl.zeros([256], tl.int8)
+        n = tl.zeros([1], tl.int64)
+        if OP == "builtin":
+            y, n = tle_raw.call("ascend_gather_mask_builtin_pattern", x, 2, ACTIVE != 0, ACTIVE, 1, 2, 8, 0, out=[y, n])
+        else:
+            bits = tl.load(pattern + tl.arange(0, 8))
+            y, n = tle_raw.call("ascend_gather_mask_custom_pattern", x, bits, ACTIVE != 0, ACTIVE, 1, 2, 8, 0,
+                                out=[y, n])
+        tl.store(count + tl.arange(0, 1), n)
+    tl.store(dst + lanes, y)
 
 
 @triton.jit
@@ -420,35 +447,41 @@ def test_int8_gather():
     query = torch.randint(-128, 128, (TILE_SIZE, width), dtype=torch.int8, generator=rng)
     index_device = indices.npu()
     expected = src[indices.long()]
-    # Exercise tight and padded source rows, a two-block UB gap, and a short row.
-    for cols, pad_cols, src_pad in ((width, 0, 0), (width, 64, 0), (16, 16, 0), (32, 0, 32)):
+    # Use both compile-time and run-time extents. A 16-byte row needs
+    # physical alignment in UB, even when the logical width stays at 16.
+    for cols, pad_cols, src_pad in ((width, 0, 0), (width, 64, 0), (16, 16, 0), (16, 0, 0), (32, 0, 32)):
         src_rows = src[:, :cols + src_pad].contiguous().npu()
-        output = torch.empty((TILE_SIZE, cols + pad_cols), dtype=torch.int8, device=DEVICE)
-        kernel = gather_gm_to_ub_store_kernel[(1, )](src_rows, index_device, output, NUM_ROWS, TILE_SIZE, cols, tl.int8,
-                                                     pad_cols, src_pad, enable_legacy_insert_load_store_for_mix_cv=True)
+        guarded = torch.full((TILE_SIZE + 2, cols + pad_cols), 85, dtype=torch.int8, device=DEVICE)
+        extents = (TILE_SIZE, cols) if cols == 16 and not pad_cols else (None, None)
+        kernel = gather_gm_to_ub_store_kernel[(1, )](src_rows, index_device, guarded[1:-1], NUM_ROWS, TILE_SIZE, cols,
+                                                     tl.int8, pad_cols, src_pad, *extents,
+                                                     enable_legacy_insert_load_store_for_mix_cv=True)
         assert "custom_gather_gm_to_ub_i8" in kernel.asm["ttadapter"]
-        assert torch.equal(output.cpu()[:, :cols], expected[:, :cols])
+        result = guarded.cpu()
+        assert torch.equal(result[1:-1, :cols], expected[:, :cols])
+        assert torch.all(result[[0, -1]] == 85)
 
-    for cols in (32, width):
+    for cols in (16, 32, width):
         dot = torch.empty((TILE_SIZE, TILE_SIZE), dtype=torch.int32, device=DEVICE)
         q = query[:, :cols].contiguous()
+        extents = (TILE_SIZE, cols) if cols == 16 else (None, None)
         kernel = gather_gm_to_l1_dot_kernel[(1, )](src.npu(), index_device, q.npu(), dot, NUM_ROWS, TILE_SIZE, cols,
-                                                   tl.int8, width - cols,
+                                                   tl.int8, width - cols, *extents,
                                                    enable_legacy_insert_load_store_for_mix_cv=True)
         assert "custom_gather_gm_to_l1_i8" in kernel.asm["ttadapter"]
         assert torch.equal(dot.cpu(), (q.long() @ expected[:, :cols].long().T).int())
 
 
-def test_int8_gather_unaligned_ub():
+def test_int8_gather_invalid_width():
     import pytest
 
-    src = torch.empty((NUM_ROWS, 16), dtype=torch.int8, device=DEVICE)
+    src = torch.empty((NUM_ROWS, 32), dtype=torch.int8, device=DEVICE)
     index = torch.empty(TILE_SIZE, dtype=torch.int32, device=DEVICE)
     out = torch.empty((TILE_SIZE, 16), dtype=torch.int8, device=DEVICE)
     with pytest.raises(triton.CompilationError) as exc:
-        gather_gm_to_ub_store_kernel.warmup(src, index, out, NUM_ROWS, TILE_SIZE, 16, tl.int8,
+        gather_gm_to_ub_store_kernel.warmup(src, index, out, NUM_ROWS, TILE_SIZE, 32, tl.int8, -16,
                                             enable_legacy_insert_load_store_for_mix_cv=True, grid=(1, ))
-    assert "32-byte aligned INT8 output row stride" in str(exc.value.__cause__)
+    assert "gather_gm_to_ub requires 0 < D <= 16" in str(exc.value.__cause__)
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -641,6 +674,33 @@ def test_mrgsort():
     print("[PASS] mrgsort correctness")
 
 
+def test_int8_masks():
+    # Two 128-lane repeats exercise all signed bytes and both halves of the mask.
+    src = torch.arange(-128, 128, dtype=torch.int32).to(torch.int8)
+    words = [0x8001, 0, 0x5555, 0xbada, 0xffff, 0x000a, 0xf0f0, 0x0123]
+    bits = torch.tensor(words, dtype=torch.uint16).npu()
+    dup = src.clone().view(2, 128)
+    dup[:, :64:2] = -128
+    dup[:, 64::4] = -128
+    dup[:, 65::4] = -128
+    src_device = src.npu()
+    for op, active in (("duplicate", 0), ("builtin", 0), ("custom", 0), ("builtin", 64), ("custom", 64)):
+        guarded = torch.full((320, ), 85, dtype=torch.int8, device=DEVICE)
+        count = torch.full((1, ), -1, dtype=torch.int64, device=DEVICE)
+        _int8_mask_kernel[(1, )](src_device, bits, guarded[32:-32], count, op, active, num_warps=1)
+        if op == "duplicate":
+            expected = dup.flatten()
+        else:
+            lanes = range(active or 128)
+            selected = [i for i in lanes
+                        if i % 2] if op == "builtin" else [i for i in lanes if words[i // 16] & (1 << (i % 16))]
+            expected = src.view(2, 128)[:, selected].flatten()
+            assert count.cpu().item() == expected.numel()
+        actual = guarded.cpu()
+        assert torch.equal(actual[32:32 + expected.numel()], expected)
+        assert torch.all(actual[:32] == 85) and torch.all(actual[-32:] == 85)
+
+
 def test_gather_mask():
     ONE_REPEAT_SORT_NUM = 32
     torch.manual_seed(0)
@@ -729,7 +789,7 @@ def main():
         test_gather_gm_to_l1(torch_dtype, tol)
         test_gather_gm_to_ub(torch_dtype)
     test_int8_gather()
-    test_int8_gather_unaligned_ub()
+    test_int8_gather_invalid_width()
     test_sort_1d_pack()
     test_merge_exhaust_sort4()
     test_unpack_sort()
@@ -738,6 +798,7 @@ def main():
     test_sort32()
     test_mrgsort()
     test_gather_mask()
+    test_int8_masks()
     test_pair_reduce_sum()
     test_duplicate()
     print("\nAll custom op correctness tests passed.")
