@@ -1840,49 +1840,324 @@ class TritonSemantic(Generic[TensorTy]):
             assert val.dtype == unsigned_ty, f"Unexpected dtype for {float_format}. Got {val.dtype}"
             return self.bitcast(val, triton_ty)
 
-    def _scale_dot_operand_910b(self, value: TensorTy, scale: Optional[TensorTy], rhs: bool,
-                                fast_math: bool) -> TensorTy:
-        if scale is None:
-            return self.cast(value, tl.float32)
-        shape = list(value.type.get_block_shapes())
-        k_axis = len(shape) - (2 if rhs else 1)
-        k = shape[k_axis]
-        scale_shape = list(scale.type.shape) if scale.type.is_block() else []
-        rows = shape[-1] if rhs else shape[-2]
-        if not scale_shape or scale_shape[:-1] != shape[:-2] + [rows] or k % scale_shape[-1]:
-            raise ValueError(f"Invalid dot_scaled scale shape {scale_shape} for operand {shape}")
-        groups = scale_shape[-1]
-        if scale.dtype == tl.uint8:
-            if k != 32 * groups:
+    def _scaled_dot_910b(self, lhs: TensorTy, lhs_scale: Optional[TensorTy], rhs: TensorTy,
+                         rhs_scale: Optional[TensorTy], acc: Optional[TensorTy], fast_math: bool, out_dtype: tl.dtype,
+                         group_size: Optional[int]) -> TensorTy:
+        k = lhs.type.shape[-1]
+
+        def group_width(value, scale, rows):
+            if scale is None:
+                return group_size or k
+            shape = scale.type.shape if scale.type.is_block() else []
+            if (len(shape) != len(value.type.shape) or shape[:-2] != value.type.shape[:-2]
+                    or not (shape[-2] == rows or (value.dtype.is_int8() and shape[-2] == 1)) or k % shape[-1]):
+                raise ValueError(f"Invalid dot_scaled scale shape {shape} for operand {value.type.shape}")
+            width = k // shape[-1]
+            if group_size is not None and width != group_size:
+                raise ValueError(
+                    f"dot_scaled group_size={group_size} requires {k // group_size} scales along K, got {shape[-1]}")
+            if group_size is None and scale.dtype == tl.uint8 and width != 32:
                 raise ValueError("E8M0 dot_scaled requires one scale per 32 K elements")
-            # E8M0 and binary32 have the same exponent bias. Code zero is
-            # 2**-127 (a binary32 subnormal) and 0xff is the NaN encoding.
-            code = self.cast(scale, tl.int32)
-            bits = self.shl(code, 23)
-            bits = self.where(self.equal(code, 0), 0x00400000, bits)
-            bits = self.where(self.equal(code, 255), 0x7fc00000, bits)
-            factors = self.bitcast(bits, tl.float32)
+            return width
+
+        left_width = group_width(lhs, lhs_scale, lhs.type.shape[-2])
+        right_width = group_width(rhs, rhs_scale, rhs.type.shape[-1])
+        width = min(left_width, right_width)
+        if max(left_width, right_width) % width:
+            raise ValueError("dot_scaled scale group widths must divide one another")
+
+        def section(x, axis, start, size):
+            shape = list(x.type.shape)
+            if shape[axis] == size:
+                return x
+            offsets = [0] * len(shape)
+            offsets[axis], shape[axis] = start, size
+            offsets = [self.builder.get_int32(i) if isinstance(i, int) else i for i in offsets]
+            handle = self.builder.create_extract_slice(x.handle, offsets, shape, [1] * len(shape))
+            return self.tensor(handle, tl.block_type(x.dtype, shape))
+
+        def scale_exponent(code, rhs, batched):
+            if code is None:
+                return self.to_tensor(0), self.to_tensor(False)
+            unsigned = code.dtype == tl.uint8
+            code = self.cast(code, tl.int32)
+            rank = len(code.type.shape)
+            if batched or rhs:
+                code = self.permute(code, (*range(rank - 2), rank - 1, rank - 2))
+            if batched:
+                code = self.expand_dims(code, 1 if rhs else 2)
+            if unsigned:
+                return self.sub(code, 127, False), self.equal(code, 255)
+            return code, self.to_tensor(False) if fast_math else self.equal(code, -1)
+
+        def clamp_exp(x, low, high):
+            return self.minimum(self.maximum(x, low, tl.PropagateNan.NONE), high, tl.PropagateNan.NONE)
+
+        def power_of_two(exponent):
+            return self.bitcast(self.shl(self.add(exponent, 127, False), 23), tl.float32)
+
+        def reduce_fp32(lanes, axis, op):
+
+            def combine(reduction):
+                with tl._insertion_guard(self.builder):
+                    ty = tl.float32.to_ir(self.builder)
+                    block = self.builder.create_block_with_parent(reduction.get_region(0), [ty, ty])
+                    self.builder.create_reduce_ret(op(block.arg(0), block.arg(1)))
+
+            bound, = self.reduction([lanes], axis, combine)
+            return bound
+
+        def extreme(lanes, axis, op):
+            bound = reduce_fp32(lanes, axis, op)
+            return self.expand_dims(self.sub(self.cast(bound, tl.int32), 127, False), axis)
+
+        def prepare_operand(value, axis, batched):
+            if value.dtype.is_fp16():
+                # The 910B FP16 dot can misread a K slice in a multi-group tile.
+                return self.cast(value, tl.float32) if width < k and not batched else value, self.to_tensor(0), None
+            dtype = value.dtype
             value = self.cast(value, tl.float32)
+            # Rebalance each group before the Cube dot. A group too wide to keep
+            # its smallest products normal uses the extended-exponent reduction.
+            bits = self.and_(self.bitcast(value, tl.int32), 0x7fffffff)
+            # The Vector core can reduce FP32 bounds directly. All 256
+            # exponent codes are exact in FP32, including subnormal/NaN codes.
+            fields = self.cast(self.lshr(bits, 23), tl.float32)
+            axis %= len(value.type.shape)
+
+            peak = extreme(fields, axis, self.builder.create_maxnumf)
+            floor = extreme(self.where(self.equal(bits, 0), 255., fields), axis, self.builder.create_minnumf)
+            shift = self.sub(peak, clamp_exp(peak, -48, 48), False)
+            # Biased exponent zero includes BF16 subnormals down to 2**-133.
+            floor = self.where(self.equal(floor, -127), -133, floor)
+            # With 7 fraction bits per operand, two exponents >= -54
+            # keep even the least product bit (2**-122) normal in FP32.
+            unsafe = self.less_than(self.sub(floor, shift, False), -54)
+            normalized = self.mul(value, power_of_two(self.sub(0, shift, False)), False)
+            return self.cast(normalized, dtype), shift, unsafe
+
+        def scale_result(value, exponent):
+            # Apply the residual first and the largest allowed factor last.
+            # All factors are normal; a subnormal output is rounded only once.
+            last = clamp_exp(exponent, -126, 127)
+            rest = self.sub(exponent, last, False)
+            middle = clamp_exp(rest, -126, 127)
+            first = self.sub(rest, middle, False)
+            value = self.mul(value, power_of_two(first), False)
+            value = self.mul(value, power_of_two(middle), False)
+            return self.mul(value, power_of_two(last), False)
+
+        if lhs.dtype.is_int8():
+
+            def multiplier(column, rhs):
+                if column is None:
+                    return self.to_tensor(1.)
+                if column.dtype.is_floating():
+                    value = self.cast(column, tl.float32)
+                    if rhs:
+                        rank = len(value.type.shape)
+                        value = self.permute(value, (*range(rank - 2), rank - 1, rank - 2))
+                    return value
+                exponent, nan = scale_exponent(column, rhs, False)
+                return self.where(nan, self.to_tensor(float("nan")), scale_result(self.to_tensor(1.), exponent))
+
+            shape = lhs.type.shape[:-1] + [rhs.type.shape[-1]]
+            result_ty = tl.block_type(tl.float32, shape)
+            if acc is not None and getattr(acc, "type", None) != result_ty:
+                raise ValueError(f"expected accumulator type {result_ty}, got {getattr(acc, 'type', type(acc))}")
+            result = acc if acc is not None else self.full(shape, 0., tl.float32)
+            groups, m, n = k // width, lhs.type.shape[-2], rhs.type.shape[-1]
+            if groups > 1:
+                # A column slice of row-major LHS is strided. Materialize
+                # group-major planes so each Cube dot reads the intended group.
+                lhs = self.permute(self.reshape(lhs, [m, groups, width], False), (1, 0, 2))
+                rhs = self.reshape(rhs, [groups, width, n], False)
+            for start in range(0, k, width):
+                a, b = lhs, rhs
+                if groups > 1:
+                    a = self.reshape(section(lhs, 0, start // width, 1), [m, width], False)
+                    b = self.reshape(section(rhs, 0, start // width, 1), [width, n], False)
+                partial = self.cast(self.dot(a, b, None, None, None, tl.int32), tl.float32)
+                s = None if lhs_scale is None else section(lhs_scale, -1, start // left_width, 1)
+                t = None if rhs_scale is None else section(rhs_scale, -1, start // right_width, 1)
+                if (s is None or s.dtype.is_int()) and (t is None or t.dtype.is_int()):
+                    # The product of two encoded scales may underflow even
+                    # when scaling the signed partial gives a nonzero FP32.
+                    left, nan_l = scale_exponent(s, False, False)
+                    right, nan_r = scale_exponent(t, True, False)
+                    scaled = scale_result(partial, self.add(left, right, False))
+                    scaled = self.where(self.or_(nan_l, nan_r), self.to_tensor(float("nan")), scaled)
+                else:
+                    factor = self.mul(multiplier(s, False), multiplier(t, True), False)
+                    scaled = self.mul(partial, factor, False)
+                result = self.add(result, scaled, False)
+            return result
+
+        def parts(x):
+            # BF16 mantissas and their products are exactly representable in FP32.
+            raw = self.cast(self.bitcast(x, tl.uint16), tl.int32)
+            field = self.and_(self.lshr(raw, 7), 255)
+            fraction = self.cast(self.and_(raw, 127), tl.float32)
+            subnormal = self.equal(field, 0)
+            significand = self.add(self.mul(fraction, 2.**-7, False), self.where(subnormal, 0., 1.), False)
+            significand = self.where(self.greater_equal(raw, 0x8000), self.minus(significand), significand)
+            significand = self.where(self.equal(field, 255), self.cast(x, tl.float32), significand)
+            exponent = self.sub(self.maximum(field, 1, tl.PropagateNan.NONE), 127, False)
+            return significand, exponent
+
+        def wide_rows(a, b, scale, result_ty):
+            # A single row/column shift cannot protect both ends of this group.
+            # Accumulate BF16 products with a separate binary exponent per
+            # output; apply the combined scale before converting back to FP32.
+            builder = self.builder
+            zero = self.full(result_ty.shape, 0., tl.float32)
+            exp0 = self.full(result_ty.shape, 0, tl.int32)
+            loop = builder.create_for_op(builder.get_int32(0), builder.get_int32(width), builder.get_int32(1),
+                                         [zero.handle, exp0.handle])
+            body = loop.get_body(0)
+            with tl._insertion_guard(builder):
+                builder.set_insertion_point_to_start(body)
+                index = loop.get_induction_var()
+                lhs_m, lhs_e = parts(section(a, -1, index, 1))
+                rhs_m, rhs_e = parts(section(b, -2, index, 1))
+                term = self.mul(lhs_m, rhs_m, False)
+                term_e = self.add(lhs_e, rhs_e, False)
+                total = self.tensor(body.arg(1), result_ty)
+                exp = self.tensor(body.arg(2), exp0.type)
+                common = self.maximum(exp, term_e, tl.PropagateNan.NONE)
+                common = self.where(self.equal(term, 0.), exp, common)
+                common = self.where(self.equal(total, 0.), term_e, common)
+                total = self.add(scale_result(total, clamp_exp(self.sub(exp, common, False), -278, 278)),
+                                 scale_result(term, clamp_exp(self.sub(term_e, common, False), -278, 278)), False)
+                builder.create_yield_op([total.handle, common.handle])
+            total = self.tensor(loop.get_result(0), result_ty)
+            exp = self.tensor(loop.get_result(1), exp0.type)
+            return scale_result(total, clamp_exp(self.add(exp, scale, False), -278, 278))
+
+        def wide_dot(a, b, scale, result_ty):
+            # Stream rows through the Vector core: the per-product mantissas,
+            # exponents and running sums must fit in UB even for batched tiles.
+            builder = self.builder
+            tile_shape = list(result_ty.shape)
+            rows = tile_shape[-2]
+            tile_shape[-2] = 1
+            row_ty = tl.block_type(tl.float32, tile_shape)
+            init = self.full(result_ty.shape, 0., tl.float32)
+            loop = builder.create_for_op(builder.get_int32(0), builder.get_int32(rows), builder.get_int32(1),
+                                         [init.handle])
+            body = loop.get_body(0)
+            with tl._insertion_guard(builder):
+                builder.set_insertion_point_to_start(body)
+                row = loop.get_induction_var()
+                offset = [builder.get_int32(0)] * len(tile_shape)
+                offset[-2] = row
+                factor = scale
+                if scale.type.is_block() and scale.type.shape[-2] != 1:
+                    factor = section(scale, -2, row, 1)
+                values = wide_rows(section(a, -2, row, 1), b, factor, row_ty)
+                updated = builder.create_insert_slice(body.arg(1), values.handle, offset, tile_shape,
+                                                      [1] * len(tile_shape))
+                builder.create_yield_op([updated])
+            return self.tensor(loop.get_result(0), result_ty)
+
+        def partial_dot(a, b, s, t, batched):
+            left, nan_left = scale_exponent(s, False, batched)
+            right, nan_right = scale_exponent(t, True, batched)
+            x, a_shift, a_unsafe = prepare_operand(a, -1, batched)
+            y, b_shift, b_unsafe = prepare_operand(b, -2, batched)
+            partial = self.dot(x, y, None, "ieee", None, out_dtype)
+            scale = self.add(left, right, False)
+            exponent = self.add(scale, self.add(a_shift, b_shift, False), False)
+            partial = scale_result(partial, clamp_exp(exponent, -278, 278))
+            if a_unsafe is not None:
+                left_bad = reduce_fp32(self.cast(a_unsafe, tl.float32), None, self.builder.create_maxnumf)
+                right_bad = reduce_fp32(self.cast(b_unsafe, tl.float32), None, self.builder.create_maxnumf)
+                need_wide = self.or_(self.not_equal(left_bad, 0.), self.not_equal(right_bad, 0.))
+                branch = self.builder.create_if_op([partial.type.to_ir(self.builder)], need_wide.handle, True)
+                with tl._insertion_guard(self.builder):
+                    self.builder.set_insertion_point_to_end(branch.get_then_block())
+                    self.builder.create_yield_op([wide_dot(a, b, scale, partial.type).handle])
+                    self.builder.set_insertion_point_to_end(branch.get_else_block())
+                    self.builder.create_yield_op([partial.handle])
+                partial = self.tensor(branch.get_result(0), partial.type)
+            return self.where(self.or_(nan_left, nan_right), self.to_tensor(float("nan")), partial)
+
+        result = None
+        m, n = lhs.type.shape[-2], rhs.type.shape[-1]
+        groups = k // width
+        # Materializing the group dimension requires space for all partial
+        # results. Limit batching to tested 32 KiB FP32 tiles on 910B.
+        batch_lanes = max(m * k, k * n, groups * m * n)
+        batched = (len(lhs.type.shape) == 2 and width == 32 and groups > 1 and batch_lanes <= 8192
+                   and (lhs_scale is None or left_width == width) and (rhs_scale is None or right_width == width))
+        if batched:
+            # [G, M, 32] x [G, 32, N] produces one FP32 tile per K group.
+            a = self.permute(self.reshape(lhs, [m, groups, width], False), (1, 0, 2))
+            b = self.reshape(rhs, [groups, width, n], False)
+            partials = partial_dot(a, b, lhs_scale, rhs_scale, True)
+            # Preserve the ascending-K order, including cancellation between groups.
+            for group in range(groups):
+                part = self.reshape(section(partials, 0, group, 1), [m, n], False)
+                result = part if result is None else self.add(result, part, False)
         else:
-            # Preserve signed-exponent semantics when only the other side uses E8M0.
-            exp = self.add(self.cast(scale, tl.int16), 127, False)
-            factors = self.cast(self.bitcast(self.cast(self.shl(exp, 7), tl.int16), tl.bfloat16), value.dtype)
-            if not fast_math:
-                factors = self.where(self.equal(scale, -1), self.scalar_constant(float("nan"), value.dtype), factors)
-        if rhs:
-            order = list(range(len(shape)))
-            order[-2], order[-1] = order[-1], order[-2]
-            factors = self.permute(factors, tuple(order))
-        factors = self.expand_dims(factors, k_axis + 1)
-        grouped = self.reshape(value, shape[:k_axis] + [groups, k // groups] + shape[k_axis + 1:], False)
-        scaled = self.mul(grouped, factors, False)
-        return self.cast(self.reshape(scaled, shape, False), tl.float32)
+            for start in range(0, k, width):
+                s = None if lhs_scale is None else section(lhs_scale, -1, start // left_width, 1)
+                t = None if rhs_scale is None else section(rhs_scale, -1, start // right_width, 1)
+                part = partial_dot(section(lhs, -1, start, width), section(rhs, -2, start, width), s, t, False)
+                result = part if result is None else self.add(result, part, False)
+
+        if acc is None:
+            return result
+        if acc.type != result.type:
+            raise ValueError(f"expected accumulator type {result.type}, got {acc.type}")
+        return self.add(acc, result, False)
 
     def dot_scaled(self, lhs: TensorTy, lhs_scale: Optional[TensorTy], lhs_format: str, rhs: TensorTy,
                    rhs_scale: Optional[TensorTy], rhs_format: str, acc: TensorTy | None, fast_math: bool,
-                   lhs_k_pack: bool, rhs_k_pack: bool, out_dtype: tl.dtype) -> TensorTy:
+                   lhs_k_pack: bool, rhs_k_pack: bool, out_dtype: tl.dtype,
+                   group_size: Optional[int] = None) -> TensorTy:
         assert lhs.type.is_block() and rhs.type.is_block()
         on_910b = is_ascend_910b_arch(self.builder.options.arch)
+        lhs_format, rhs_format = tl._unwrap_if_constexpr(lhs_format), tl._unwrap_if_constexpr(rhs_format)
+        int8_format = "int8" in (lhs_format, rhs_format)
+        from triton.runtime.interpreter import InterpreterBuilder
+        interpreter = isinstance(self.builder, InterpreterBuilder)
+        if group_size is not None:
+            if not (on_910b or (interpreter and int8_format)):
+                raise ValueError("explicit dot_scaled group_size requires Ascend 910B")
+            if type(group_size) is not int or group_size <= 0 or lhs.type.shape[-1] % group_size:
+                raise ValueError(f"group_size must be a positive compile-time divisor of K={lhs.type.shape[-1]}")
+        if int8_format or (on_910b and tl.int8 in (lhs.dtype, rhs.dtype)):
+            if not (on_910b or interpreter):
+                raise ValueError("W8A8 dot_scaled requires Ascend 910B")
+            if (lhs_format, rhs_format) != ("int8", "int8") or (lhs.dtype, rhs.dtype) != (tl.int8, tl.int8):
+                raise ValueError('W8A8 dot_scaled requires signed INT8 operands and format "int8" on both sides')
+            if not lhs_k_pack or not rhs_k_pack:
+                raise ValueError("W8A8 dot_scaled requires unpacked signed bytes with the default K layout")
+            lshape, rshape = lhs.type.shape, rhs.type.shape
+            if len(lshape) != 2 or len(rshape) != 2:
+                raise ValueError("910B W8A8 dot_scaled requires 2D tiles; select batch or head with program_id")
+            if lshape[-1] != rshape[-2]:
+                raise ValueError(f"incompatible W8A8 dot_scaled operand shapes {lshape} and {rshape}")
+
+            def w8a8_scale(scale):
+                scale = tl._unwrap_if_constexpr(scale)
+                if scale is None:
+                    return None
+                if not isinstance(scale, tl.tensor) or scale.dtype not in (tl.int8, tl.uint8, tl.float16, tl.bfloat16,
+                                                                           tl.float32):
+                    raise ValueError("W8A8 scales must be FP16, BF16, FP32, int8 or uint8 tensors")
+                if not scale.type.is_block():
+                    width = group_size or (32 if scale.dtype == tl.uint8 else lshape[-1])
+                    if lshape[-1] % width:
+                        raise ValueError("E8M0 dot_scaled requires one scale per 32 K elements")
+                    return self.splat(scale, [1, lshape[-1] // width])
+                if len(scale.type.shape) == 1:
+                    return self.expand_dims(scale, 0)
+                return scale
+
+            return self._scaled_dot_910b(lhs, w8a8_scale(lhs_scale), rhs, w8a8_scale(rhs_scale), acc, fast_math,
+                                         out_dtype, group_size)
         allow_fp8_fp4 = is_compile_on_910_95 and not on_910b
         if allow_fp8_fp4:
             assert lhs.dtype in [tl.float16, tl.bfloat16, tl.uint8, tl.float8e5,
@@ -1897,8 +2172,6 @@ class TritonSemantic(Generic[TensorTy]):
         lhs_rank = len(lhs.shape)
         rhs_rank = len(rhs.shape)
         assert lhs_rank == rhs_rank == 2 or lhs_rank == rhs_rank == 3, f"Both inputs must be either 2D or 3D; (lhs: {lhs.shape} vs rhs: {rhs.shape})"
-        lhs_format: str = lhs_format.value
-        rhs_format: str = rhs_format.value
         lhs_format_enum = self._str_to_fp_type(lhs_format)
         rhs_format_enum = self._str_to_fp_type(rhs_format)
         if allow_fp8_fp4:
@@ -1953,17 +2226,9 @@ class TritonSemantic(Generic[TensorTy]):
         if not rhs_k_pack:
             N = N * PACKED_B
         if on_910b:
-            if lhs_scale is None and rhs_scale is None:
+            if lhs_scale is None and rhs_scale is None and group_size is None:
                 return self.dot(lhs, rhs, acc, None, None, out_dtype)
-            # TTIR represents both uint8 and int8 as signless i8. Decode E8M0
-            # before creating the dot so a raw scale never reaches the signed path.
-            if any(scale is not None and scale.dtype == tl.uint8 for scale in (lhs_scale, rhs_scale)):
-                a = self._scale_dot_operand_910b(lhs, lhs_scale, False, fast_math)
-                b = self._scale_dot_operand_910b(rhs, rhs_scale, True, fast_math)
-                return self.dot(a, b, acc, "ieee", None, out_dtype)
-            if lhs_scale is None:
-                # The legacy signed-exponent lowering requires a left scale.
-                lhs_scale = self.full([*lhs.type.shape[:-1], 1], 0, tl.int8)
+            return self._scaled_dot_910b(lhs, lhs_scale, rhs, rhs_scale, acc, fast_math, out_dtype, group_size)
         ret_ty = tl.block_type(out_dtype, [B, M, N] if B else [M, N])
         _0 = self.builder.get_fp32(0)
         if acc is None:
