@@ -79,6 +79,9 @@ TLE_PRIMITIVES = frozenset({
     "gpu.metax.sched_bound",
     "gpu.metax.iglp",
 
+    ## TLE-Struct GPU (gcu)
+    "gpu.gcu.mesh_shared",
+
     ## TLE-Struct DSA
     "dsa.alloc",
     "dsa.copy",

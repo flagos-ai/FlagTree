@@ -66,3 +66,19 @@ module {
     tt.return %value : tensor<8xf32>
   }
 }
+
+// CHECK-LABEL: tt.func public @mesh_shared
+// CHECK: %[[ALLOC:.*]] = ttg.local_alloc {gcu_tle.mesh_shared = true} : () -> !ttg.memdesc<16xf32, #shared1, #smem, mutable>
+// CHECK: %[[VIEW:.*]] = ttg.memdesc_subslice %[[ALLOC]][8]
+// CHECK: ttg.local_load %[[VIEW]]
+module {
+  tt.func public @mesh_shared() -> tensor<8xf32> {
+    %buf = tile.alloc {layout = 0 : i64, space = 7 : i64, tle.gpu_layout = #shared1, gcu_tle.mesh_shared = true}
+      : <[16], f32, shared>
+    %c8 = arith.constant 8 : index
+    %view = tile.subview %buf[%c8] [[8]] [[1]] {tle.gpu_layout = #shared1}
+      : <[16], f32, shared> -> <[8], f32, shared>
+    %value = tile.to_tensor %view : <[8], f32, shared> -> tensor<8xf32>
+    tt.return %value : tensor<8xf32>
+  }
+}

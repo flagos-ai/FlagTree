@@ -96,3 +96,7 @@ if _EXPORT_BUFFER_ACCESS_ALIASES:
     from .core import store_tensor, to_tensor
 
     __all__ += ["to_tensor", "store_tensor"]
+
+from . import gcu
+
+__all__.append("gcu")

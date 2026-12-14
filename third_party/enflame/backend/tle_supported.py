@@ -34,4 +34,5 @@ TLE_SUPPORTED_PRIMITIVES = [
     "gpu.buffered_tensor.reshape",
     "gpu.buffered_tensor.slot",
     "gpu.buffered_tensor.subslice",
+    "gpu.gcu.mesh_shared",
 ]
