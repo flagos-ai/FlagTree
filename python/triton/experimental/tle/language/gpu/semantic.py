@@ -41,6 +41,18 @@ from math import prod, copysign
 class TLEFrontendSemantic(TritonSemantic):
     """Triton frontend with logical descriptor carriers for TLE lowering."""
 
+    def preserve_constexpr_assignment_leaf(self, value) -> bool:
+        """Whether a ``constexpr`` wrapping ``value`` must stay wrapped.
+
+        Assignment sanitization otherwise unwraps the leaf and feeds the inner
+        object to ``to_tensor``.  Compile-time-only TLE objects (e.g. a
+        ``tle.device_mesh`` threaded through a warp_specialize partition tuple)
+        have no tensor form, so they must remain constexpr to survive unpacking
+        of a mixed tuple such as ``(constexpr(mesh), program_id(0))``.  Scalars,
+        dtypes, tuples and IR values still decay along the native path.
+        """
+        return value is not None and not isinstance(value, (bool, int, float, tl.base_value, tl.dtype))
+
     def scalar_constant(self, value, dtype):
         # A floating negative zero has a nonzero sign bit. The native null
         # constant shortcut uses numerical equality and would erase that bit.

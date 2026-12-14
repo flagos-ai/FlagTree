@@ -48,9 +48,9 @@ def test_rpu_compile_relu_n16(tmp_path, monkeypatch):
         tl.store(out + o, tl.maximum(v, 0.0).to(tl.float16))
 
     kernel = _compile_kernel(k_relu, n_args=2, constants={2: 16})
-    assert "rpubin" in kernel.asm
-    assert isinstance(kernel.asm["rpubin"], bytes)
-    assert len(kernel.asm["rpubin"]) > 0
+    assert "rpuelf" in kernel.asm
+    assert isinstance(kernel.asm["rpuelf"], bytes)
+    assert len(kernel.asm["rpuelf"]) > 0
     assert kernel.metadata.rpu_pattern == "relu"
     assert "rpu.relu" in kernel.asm["rpuexec"]
     assert "rpu::maximum" in kernel.asm["rpurc"]
@@ -70,8 +70,8 @@ def test_rpu_compile_relu_n128(tmp_path, monkeypatch):
 
     kernel = _compile_kernel(k_relu, n_args=2, constants={2: 128})
     assert kernel.metadata.rpu_pattern == "relu"
-    # Relu follows sqrt's nvec=n/16 convention (warp count, not element count).
-    assert "ctx.load_contig<8>" in kernel.asm["rpurc"]
+    # The padded 128-element input occupies one V256.
+    assert "rpu::tile::load_contig<1>" in kernel.asm["rpurc"]
     assert "rpu::maximum" in kernel.asm["rpurc"]
 
 
@@ -88,7 +88,7 @@ def test_rpu_compile_maximum_n16(tmp_path, monkeypatch):
         tl.store(out + o, tl.maximum(av, bv))
 
     kernel = _compile_kernel(k_max, n_args=3, constants={3: 16})
-    assert "rpubin" in kernel.asm
+    assert "rpuelf" in kernel.asm
     assert kernel.metadata.rpu_pattern == "maximum"
     assert "rpu.max" in kernel.asm["rpuexec"]
     assert "rpu::max" in kernel.asm["rpurc"] or "rpu::maximum" in kernel.asm["rpurc"]
@@ -152,5 +152,46 @@ def test_rpu_compile_broadcast_add_16x16(tmp_path, monkeypatch):
     # composes load_contig + rank-1 add + store_contig. The harness preloads
     # `b` in a V256 broadcast layout, so a rank-1 add already realises the
     # broadcast.
-    assert "ctx.load_contig<1>(arg2 + 0)" in kernel.asm["rpurc"]
-    assert "ctx.store_contig<1>(arg0 + 0," in kernel.asm["rpurc"]
+    assert "rpu::tile::load_contig<1>(arg2 + 0, &ctx)" in kernel.asm["rpurc"]
+    assert "rpu::tile::store_contig<1>(arg0 + 0," in kernel.asm["rpurc"]
+
+
+@pytest.mark.parametrize("n", [16, 256])
+def test_rpu_compile_sqrt_bounded_io(tmp_path, monkeypatch, n):
+    _common_setup(tmp_path, monkeypatch)
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def sqrt_vector(out, x, N: tl.constexpr):
+        offsets = tl.arange(0, N)
+        tl.store(out + offsets, tl.sqrt(tl.load(x + offsets).to(tl.float32)))
+
+    kernel = _compile_kernel(sqrt_vector, 2, {2: n}, {"num_warps": 1, "rpu_board": True})
+    assert kernel.asm["rpuelf"]
+    source = kernel.asm["rpurc"]
+    if n == 256:
+        assert "rpu::tile::load_contig<1>" in source
+        assert "rpu::tile::store_contig<1>" in source
+    else:
+        assert "TensorTileView<half,16,16,rpu::MemScope::Local>" in source
+
+
+@pytest.mark.parametrize("n", [16, 256])
+def test_rpu_compile_reduce_sum_all_scalar_store(tmp_path, monkeypatch, n):
+    _common_setup(tmp_path, monkeypatch)
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def scalar_sum(out, x, N: tl.constexpr):
+        values = tl.load(x + tl.arange(0, N))
+        tl.store(out, tl.sum(values, 0, dtype=tl.float16))
+
+    kernel = _compile_kernel(scalar_sum, 2, {2: n}, {"num_warps": 1, "rpu_board": True})
+    assert kernel.asm["rpuelf"]
+    source = kernel.asm["rpurc"]
+    assert "if (threadId == 0) arg0[0] = scalar" in source
+    assert "store_contig" not in source
+    if n == 256:
+        assert "rpu::tile::load_contig<1>" in source
