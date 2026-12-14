@@ -3,6 +3,7 @@
 from itertools import product
 from importlib import import_module
 from pathlib import Path
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +13,53 @@ _memory_schedule_policy_compiler = pytest.importorskip("triton.backends.hcu.comp
 # The public backend entrypoint re-exports HIPBackend from compiler_hcu.
 # Patch the defining module, where the method resolves its globals.
 _memory_schedule_policy_compiler = import_module(_memory_schedule_policy_compiler.HIPBackend.__module__)
+
+
+def test_common_ir_lowers_nested_warp_capture_at_noinline_call(tmp_path):
+    from triton._C.libtriton import ir, tle
+
+    if not hasattr(tle, "load_tile_dialects"):
+        pytest.skip("CommonIR support is disabled")
+
+    source = tmp_path / "capture.mlir"
+    source.write_text("""
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+module {
+  tt.func private @consume(%buf: !tile.buf<[16], f32, shared>) attributes {noinline = true} {
+    tt.return
+  }
+  tt.func public @kernel() {
+    %buf = tile.alloc {space = 7 : i64, tle.gpu_layout = #shared} : <[16], f32, shared>
+    ttg.warp_specialize(%buf)
+    default {
+      ttg.warp_yield
+    }
+    partition0(%capture: !tile.buf<[16], f32, shared>) num_warps(4) {
+      %zero = arith.constant 0 : index
+      %one = arith.constant 1 : index
+      %result = scf.for %iv = %zero to %one step %one iter_args(%iter = %capture) -> (!tile.buf<[16], f32, shared>) {
+        tt.call @consume(%iter) : (!tile.buf<[16], f32, shared>) -> ()
+        scf.yield %iter : !tile.buf<[16], f32, shared>
+      }
+      ttg.warp_return
+    } : (!tile.buf<[16], f32, shared>) -> ()
+    tt.return
+  }
+}
+""")
+    context = ir.context()
+    ir.load_dialects(context)
+    tle.load_tile_dialects(context)
+    module = ir.parse_mlir_module(str(source), context)
+    pm = ir.pass_manager(context)
+    tle.passes.commonir.add_to_ttgir(pm, False)
+    pm.run(module, "test_common_ir_capture")
+
+    lowered = str(module)
+    assert re.search(r"partition0\(%\w+: !ttg.memdesc<16xf32,", lowered)
+    assert re.search(r"tt.call @consume\(%\w+\) : \(!ttg.memdesc<16xf32,", lowered)
+    assert "tile." not in lowered
+    assert "builtin.unrealized_conversion_cast" not in lowered
 
 
 @pytest.mark.parametrize("enabled,loops", product((False, True), (0, 2)))

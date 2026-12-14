@@ -53,34 +53,6 @@ module {
     tt.return
   }
 
-  // CHECK-LABEL: tt.func private @consume_capture
-  // CHECK-SAME: !ttg.memdesc<16xf32, #shared, #smem, mutable>
-  tt.func private @consume_capture(%buf: !tile.buf<[16], f32, shared>) attributes {noinline = true} {
-    tt.return
-  }
-
-  // CHECK-LABEL: tt.func public @call_from_partition
-  // CHECK: partition0(%[[CAPTURE:[^:]+]]: !ttg.memdesc<16xf32, #shared, #smem, mutable>)
-  // CHECK: scf.for {{.*}} iter_args(%[[ITER:[^ ]+]] = %[[CAPTURE]])
-  // CHECK: tt.call @consume_capture(%[[ITER]]) : (!ttg.memdesc<16xf32, #shared, #smem, mutable>)
-  tt.func public @call_from_partition() {
-    %buf = tile.alloc {space = 7 : i64, tle.gpu_layout = #shared} : <[16], f32, shared>
-    ttg.warp_specialize(%buf)
-    default {
-      ttg.warp_yield
-    }
-    partition0(%capture: !tile.buf<[16], f32, shared>) num_warps(4) {
-      %c0 = arith.constant 0 : index
-      %c1 = arith.constant 1 : index
-      %result = scf.for %iv = %c0 to %c1 step %c1 iter_args(%iter = %capture) -> (!tile.buf<[16], f32, shared>) {
-        tt.call @consume_capture(%iter) : (!tile.buf<[16], f32, shared>) -> ()
-        scf.yield %iter : !tile.buf<[16], f32, shared>
-      }
-      ttg.warp_return
-    } : (!tile.buf<[16], f32, shared>) -> ()
-    tt.return
-  }
-
   // CHECK-LABEL: tt.func public @alias_view
   // CHECK: %[[BASE:.*]] = ttg.local_alloc
   // CHECK-NOT: ttg.local_alloc
