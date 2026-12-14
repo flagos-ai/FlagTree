@@ -609,8 +609,8 @@ class HIPBackend(BaseBackend):
 
         if not options.wasp_enabled:
             if hasattr(hcu.passes.ttgpuir, "add_stream_pipeline"):
-                hcu.passes.ttgpuir.add_stream_pipeline(pm, options.num_stages, global_prefetch, 0,
-                                                       use_async_copy, use_block_pingpong)
+                hcu.passes.ttgpuir.add_stream_pipeline(pm, options.num_stages, global_prefetch, 0, use_async_copy,
+                                                       use_block_pingpong)
             else:
                 hcu.passes.ttgpuir.add_pipeline(pm, use_async_copy, use_block_pingpong)
         # Keep the legacy knob as the default policy, but allow
