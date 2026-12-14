@@ -2,6 +2,7 @@
 #include "AtomicRMWOpsEmitter.h"
 #include "BufferOpsEmitter.h"
 #include "Dialect/TritonHCUGPU/IR/Dialect.h"
+#include "DirectToLDSCopy.h"
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TDMUtility.h"
 #include "TargetInfo.h"
@@ -1177,14 +1178,7 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
     srcLayout = removeBroadcastSrc.apply(srcLayout);
     loadVals = removeBroadcastSrc.apply(loadVals);
 
-    LinearLayout sharedLayout;
-    if (auto paddedEnc = dyn_cast<triton::gpu::PaddedSharedEncodingAttr>(
-            dstTy.getEncoding())) {
-      sharedLayout = paddedEnc.getLinearComponent();
-    } else {
-      sharedLayout = triton::gpu::toLinearLayout(dstTy);
-    }
-    auto cvt = srcLayout.invertAndCompose(sharedLayout);
+    auto cvt = HCU::directToLDSLayout(srcLayout, dstTy);
     if (!cvt.isTrivialOver({str_attr("block")})) {
       return emitError(
           loc,
@@ -1529,9 +1523,8 @@ struct BufferLoadToLocalOpConversion
     //  2. The mask (if present) has "alignment" N, meaning that each group of N
     //     mask bits are the same.  For example if N=2, the mask must be
     //     [x, x, y, y, ...].
-    unsigned vec = getVectorSize(ptr, offset, axisAnalysisPass);
     SmallVector<Value> maskElems =
-        getMaskElemsAndUpdateVeclen(rewriter, loc, llMask, mask, vec);
+        llMask ? unpackLLElements(loc, llMask, rewriter) : SmallVector<Value>{};
 
     SmallVector<Value> offsetElems = unpackLLElements(loc, llOffset, rewriter);
     SmallVector<Value> otherElems;
@@ -1547,13 +1540,9 @@ struct BufferLoadToLocalOpConversion
     auto resElemTy = getTypeConverter()->convertType(dstTy.getElementType());
     auto dstEnc = dstTy.getEncoding();
 
-    // If the op has a contiguity hint use it to increase the vector size.
-    vec = std::max(vec, op.getContiguity());
-
-    // For padded encodings restrict vec by the min interval
-    if (auto padEnc = dyn_cast<PaddedSharedEncodingAttr>(dstEnc)) {
-      vec = std::min(vec, padEnc.getMinInterval());
-    }
+    unsigned vec = HCU::directToLDSVectorLimit(
+        dstTy, mask, getVectorSize(ptr, offset, axisAnalysisPass),
+        op.getContiguity(), axisAnalysisPass);
 
     auto maybeSwizzledEnc = dyn_cast<SwizzledSharedEncodingAttr>(dstEnc);
     bool requiresSrcPtrSwizzling =
@@ -1566,18 +1555,13 @@ struct BufferLoadToLocalOpConversion
 
     // For swizzled layouts we need to use the non swizzled layout to compute
     // the LDS addresses since we gather into LDS
-    auto flatDstTy = dstTy;
+    auto flatDstTy =
+        HCU::directToLDSAddressType(dstTy, requiresSrcPtrSwizzling);
     SmallVector<Value> swizzledLaneOffsets;
-
     if (requiresSrcPtrSwizzling) {
       // TODO (alex): this is only correct as long as the lds view is a
       // contiguous block. So this can break if we slice along the 2 minor
       // dimensions.
-      auto flatSharedEnc = SwizzledSharedEncodingAttr::get(
-          op->getContext(), maybeSwizzledEnc.getVec(), 1, 1,
-          maybeSwizzledEnc.getOrder(), maybeSwizzledEnc.getCTALayout());
-      flatDstTy = MemDescType::get(dstTy.getShape(), dstTy.getElementType(),
-                                   flatSharedEnc, dstTy.getMemorySpace());
       swizzledLaneOffsets = emitSwizzledLaneOffsets(
           rewriter, op, ptrType, dstTy, flatDstTy, llDst, resElemTy, vec);
     }
@@ -1758,22 +1742,18 @@ struct AsyncCopyGlobalToLocalOpConversion
     //  2. The mask (if present) has "alignment" N, meaning that each group of N
     //     mask bits are the same.  For example if N=2, the mask must be
     //     [x, x, y, y, ...].
-    unsigned vec = getVectorSize(op.getSrc(), axisAnalysisPass);
-    auto maskElements = getMaskElemsAndUpdateVeclen(
-        rewriter, loc, adaptor.getMask(), op.getMask(), vec);
+    SmallVector<Value> maskElements =
+        adaptor.getMask() ? unpackLLElements(loc, adaptor.getMask(), rewriter)
+                          : SmallVector<Value>{};
 
     auto srcElems = unpackLLElements(loc, adaptor.getSrc(), rewriter);
     SmallVector<Value> otherElems;
     if (op.getOther())
       otherElems = unpackLLElements(loc, adaptor.getOther(), rewriter);
 
-    // If the op has a contiguity hint use it to increase the vector size.
-    vec = std::max(vec, op.getContiguity());
-
-    // For padded encodings restrict vec by the min interval
-    if (auto padEnc = dyn_cast<PaddedSharedEncodingAttr>(dstEnc)) {
-      vec = std::min(vec, padEnc.getMinInterval());
-    }
+    unsigned vec = HCU::directToLDSVectorLimit(
+        dstTy, op.getMask(), getVectorSize(op.getSrc(), axisAnalysisPass),
+        op.getContiguity(), axisAnalysisPass);
 
     auto maybeSwizzledEnc = dyn_cast<SwizzledSharedEncodingAttr>(dstEnc);
     bool requiresSrcPtrSwizzling =
@@ -1787,14 +1767,10 @@ struct AsyncCopyGlobalToLocalOpConversion
 
     // For swizzled layouts we need to use the non swizzled layout to compute
     // the LDS addresses since we gather into LDS
-    auto flatDstTy = dstTy;
+    auto flatDstTy =
+        HCU::directToLDSAddressType(dstTy, requiresSrcPtrSwizzling);
     SmallVector<Value> swizzledLaneOffsets;
     if (requiresSrcPtrSwizzling) {
-      auto flatSharedEnc = SwizzledSharedEncodingAttr::get(
-          op->getContext(), maybeSwizzledEnc.getVec(), 1, 1,
-          maybeSwizzledEnc.getOrder(), maybeSwizzledEnc.getCTALayout());
-      flatDstTy = MemDescType::get(dstTy.getShape(), dstTy.getElementType(),
-                                   flatSharedEnc, dstTy.getMemorySpace());
       swizzledLaneOffsets = emitSwizzledLaneOffsets(
           rewriter, op, srcTy, dstTy, flatDstTy, llDst, resElemTy, vec);
     }
