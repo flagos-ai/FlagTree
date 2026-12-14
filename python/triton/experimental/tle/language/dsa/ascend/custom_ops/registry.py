@@ -6,7 +6,7 @@ import triton.language.extra.cann.extension as al
 
 CUSTOM_OPS_BITCODE = str(Path(__file__).with_name("custom_ops.bc").resolve())
 
-_GATHER_SUFFIX_BY_DTYPE = {tl.float16: "half", tl.bfloat16: "bf16"}
+_GATHER_SUFFIX_BY_DTYPE = {tl.int8: "i8", tl.float16: "half", tl.bfloat16: "bf16"}
 
 
 def _element_dtype(value):
@@ -18,10 +18,34 @@ def _element_dtype(value):
     return dtype
 
 
-def _gather_dtype_suffix(value, op_name):
-    dtype = _element_dtype(value)
+def _gather_dtype_suffix(src, index, tile_size, cols, out, op_name):
+    if out is None:
+        raise ValueError(f"{op_name} requires an output buffer")
+    dtype = _element_dtype(src)
     suffix = _GATHER_SUFFIX_BY_DTYPE.get(dtype)
-    assert suffix is not None, (f"{op_name} only supports fp16/bf16, got {dtype}")
+    if suffix is None:
+        raise TypeError(f"{op_name} only supports int8/fp16/bf16, got {dtype}")
+    if _element_dtype(out) != dtype:
+        raise TypeError(f"{op_name} requires out dtype ({_element_dtype(out)}) to match src dtype ({dtype})")
+    if _element_dtype(index) != tl.int32:
+        raise TypeError(f"{op_name} requires int32 index, got {_element_dtype(index)}")
+    if dtype == tl.int8:
+        for name, ptr in (("src", src), ("index", index)):
+            if not ptr.dtype.is_ptr() or not ptr.dtype.element_ty.is_block() or len(ptr.dtype.element_ty.shape) != 2:
+                raise TypeError(f"{op_name} requires a 2D block pointer for {name}")
+        if index.dtype.element_ty.shape[1] != 1:
+            raise ValueError(f"{op_name} requires an (N, 1) INT32 index block")
+        if len(out.shape) != 2:
+            raise ValueError(f"{op_name} requires a 2D INT8 output tile")
+        rows, width = out.type.shape
+        if not isinstance(tile_size, int) or not 0 < tile_size <= min(rows, index.dtype.element_ty.shape[0]):
+            raise ValueError(f"{op_name} requires a positive constant tile_size fitting the index and output rows")
+        if not isinstance(cols, int) or not 0 < cols <= min(width, src.dtype.element_ty.shape[1]):
+            raise ValueError(f"{op_name} requires a positive constant D fitting the source and output widths")
+        if op_name == "gather_gm_to_ub" and rows > 1 and width % 32:
+            raise ValueError("gather_gm_to_ub requires a 32-byte aligned INT8 output row stride, pad the output width")
+        if op_name == "gather_gm_to_l1" and cols > 65535:
+            raise ValueError("gather_gm_to_l1 requires D to fit the 16-bit ND2NZ field")
     return suffix
 
 
@@ -71,23 +95,23 @@ class gather_gm_to_l1:
     """
     /*
      * Function:
-     *   Gather fp16/bf16 rows from a row-contiguous 2D GM tensor by discrete
+     *   Gather int8/fp16/bf16 rows from a row-contiguous 2D GM tensor by discrete
      *   indices, write them into an L1/CBUF tensor and perform the ND2NZ
      *   layout conversion for CUBE use. Output row i comes from source row
      *   index[i]; adjacent indices (index[i + 1] == index[i] + 1) are merged
      *   into a single two-row copy.
      *
      * Inputs:
-     *   src: row-contiguous 2D fp16/bf16 source tensor in GM.
+     *   src: row-contiguous 2D int8/fp16/bf16 source tensor in GM.
      *   index: 2D int32 index tensor in GM (shape (N, 1), stride (1, 1));
      *     output row i takes its data from source row index[i] (0-based row
      *     number); the starting offset of the indices is expressed through
      *     the block ptr offsets, so no extra parameter is needed.
      *   tile_size: number of data rows to gather.
-     *   D: number of fp16/bf16 elements in each source row.
+     *   D: number of int8/fp16/bf16 elements in each source row.
      *
      * Outputs:
-     *   out: required 4D L1/CBUF fp16/bf16 destination tensor (same dtype as
+     *   out: logical 2D tile packed as a 4D L1/CBUF tensor (same dtype as
      *     src), corresponding to dst in the C++ ABI; the gathered result is
      *     written into this tensor directly and it is returned on the Python
      *     side.
@@ -99,13 +123,8 @@ class gather_gm_to_l1:
     mode = al.MODE.SIMD
 
     def __init__(self, src, index, tile_size, D, out=None):
-        assert out is not None, "out buffer is required"
-        assert _element_dtype(out) == _element_dtype(src), (
-            f"gather_gm_to_l1 requires out dtype ({_element_dtype(out)}) "
-            f"to match src dtype ({_element_dtype(src)})")
-        assert _element_dtype(index) == tl.int32, (f"gather_gm_to_l1 requires int32 index, "
-                                                   f"got {_element_dtype(index)}")
-        self.symbol = ("custom_gather_gm_to_l1_" + _gather_dtype_suffix(src, "gather_gm_to_l1"))
+        suffix = _gather_dtype_suffix(src, index, tile_size, D, out, "gather_gm_to_l1")
+        self.symbol = "custom_gather_gm_to_l1_" + suffix
         self.bitcode = CUSTOM_OPS_BITCODE
 
 
@@ -114,25 +133,26 @@ class gather_gm_to_ub:
     """
     /*
      * Function:
-     *   On the VECTOR core, gather fp16/bf16 rows from a row-contiguous 2D
+     *   On the VECTOR core, gather int8/fp16/bf16 rows from a row-contiguous 2D
      *   GM tensor by index and write them into a UB tensor. Output row i
      *   comes from source row index[i]; adjacent indices
      *   (index[i + 1] == index[i] + 1) are merged into a single two-row DMA
      *   copy.
      *
      * Inputs:
-     *   src: row-contiguous 2D fp16/bf16 source tensor in GM.
+     *   src: row-contiguous 2D int8/fp16/bf16 source tensor in GM.
      *   index: 2D int32 index tensor in GM (shape (N, 1), stride (1, 1));
      *     output row i takes its data from source row index[i] (0-based row
      *     number); the starting offset of the indices is expressed through
      *     the block ptr offsets, so no extra parameter is needed.
      *   tile_size: number of data rows to gather.
-     *   D: number of fp16/bf16 elements copied from each source row.
+     *   D: number of int8/fp16/bf16 elements copied from each source row.
      *
      * Outputs:
-     *   out: required 2D UB fp16/bf16 destination tensor (same dtype as
+     *   out: required 2D UB int8/fp16/bf16 destination tensor (same dtype as
      *     src), corresponding to dst in the C++ ABI; the stride of the first
-     *     dimension must be no smaller than D. The gathered result is
+     *     dimension must be no smaller than D. For multi-row INT8 outputs,
+     *     pad the output width to a multiple of 32 bytes. The gathered result is
      *     written into this tensor directly and it is returned on the
      *     Python side.
      */
@@ -143,13 +163,8 @@ class gather_gm_to_ub:
     mode = al.MODE.SIMD
 
     def __init__(self, src, index, tile_size, D, out=None):
-        assert out is not None, "out buffer is required"
-        assert _element_dtype(out) == _element_dtype(src), (
-            f"gather_gm_to_ub requires out dtype ({_element_dtype(out)}) "
-            f"to match src dtype ({_element_dtype(src)})")
-        assert _element_dtype(index) == tl.int32, (f"gather_gm_to_ub requires int32 index, "
-                                                   f"got {_element_dtype(index)}")
-        self.symbol = ("custom_gather_gm_to_ub_" + _gather_dtype_suffix(src, "gather_gm_to_ub"))
+        suffix = _gather_dtype_suffix(src, index, tile_size, D, out, "gather_gm_to_ub")
+        self.symbol = "custom_gather_gm_to_ub_" + suffix
         self.bitcode = CUSTOM_OPS_BITCODE
 
 
