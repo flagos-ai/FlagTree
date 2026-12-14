@@ -41,14 +41,15 @@
 
 namespace mlir::triton::tle {
 
-#define GEN_PASS_DEF_TRITONTLEFUSENODEREMOTETRANSFERS
+#define GEN_PASS_DEF_TRITONTLEFUSEREMOTETRANSFERS
 #include "tle/dialect/include/Transforms/Passes.h.inc"
 
 namespace {
 
 namespace tt = mlir::triton;
 
-constexpr StringLiteral kNodeBufferBindingsAttr = "tle.node_buffer_bindings";
+constexpr StringLiteral kRemoteBufferBindingsAttr =
+    "tle.remote_buffer_bindings";
 
 struct PointerExpr {
   Value root;
@@ -312,21 +313,21 @@ static std::optional<std::string>
 getUnsupportedLoadOptionsReason(tt::LoadOp load) {
   if (load.getOther() || !load.getBoundaryCheck().empty() ||
       load.getPaddingAttr())
-    return "the FlagCX node transfer cannot represent tl.load other, "
+    return "the FlagCX remote transfer cannot represent tl.load other, "
            "padding_option, or boundary_check values; omit these options, use "
            "the same contiguous prefix mask (offsets < valid_n) on tl.load "
            "and tl.store, and perform default-value filling separately";
 
   if (load.getCache() != tt::CacheModifier::NONE ||
       load.getEvict() != tt::EvictionPolicy::NORMAL || load.getIsVolatile())
-    return "the FlagCX node transfer has no GPU-local cache, eviction, or "
+    return "the FlagCX remote transfer has no GPU-local cache, eviction, or "
            "volatile semantics; omit cache_modifier and eviction_policy and "
            "use volatile=False";
 
 #if !defined(TRITON_MTHREADS_BACKEND)
   // mthreads Triton's LoadOp does not carry flagtree_hints.
   if (!load.getFlagtreeHints().empty())
-    return "the FlagCX node transfer does not support load hints; omit the "
+    return "the FlagCX remote transfer does not support load hints; omit the "
            "hints and use a plain tl.load";
 #endif
   return std::nullopt;
@@ -335,13 +336,13 @@ getUnsupportedLoadOptionsReason(tt::LoadOp load) {
 static std::optional<std::string>
 getUnsupportedStoreOptionsReason(tt::StoreOp store) {
   if (!store.getBoundaryCheck().empty())
-    return "the FlagCX node transfer cannot represent tl.store "
+    return "the FlagCX remote transfer cannot represent tl.store "
            "boundary_check; omit it and use the same contiguous prefix mask "
            "(offsets < valid_n) on tl.load and tl.store";
 
   if (store.getCache() != tt::CacheModifier::NONE ||
       store.getEvict() != tt::EvictionPolicy::NORMAL)
-    return "the FlagCX node transfer has no GPU-local cache or eviction "
+    return "the FlagCX remote transfer has no GPU-local cache or eviction "
            "semantics; omit cache_modifier and eviction_policy";
   return std::nullopt;
 }
@@ -440,10 +441,10 @@ static void eraseDeadAddressOps(ModuleOp module) {
   }
 }
 
-// Large tensors are permitted only as temporary descriptions of node copies.
+// Large tensors are permitted only as temporary descriptions of remote copies.
 // Once fusion has removed those descriptions, ordinary GPU computation retains
 // the original limit. Check all operations, not just Triton ops or functions
-// containing node markers, including values carried through nested regions.
+// containing transfer markers, including values carried through nested regions.
 static LogicalResult verifySurvivingTensorSizes(ModuleOp module) {
   constexpr int64_t maxComputeTensorNumElements = 1048576;
   auto result = module.walk([&](Operation *op) -> WalkResult {
@@ -458,7 +459,7 @@ static LogicalResult verifySurvivingTensorSizes(ModuleOp module) {
              << "tensor with " << numElements
              << " elements exceeds the maximum allowed number of elements "
              << maxComputeTensorNumElements
-             << " after node remote transfer fusion; only node transfer "
+             << " after remote transfer fusion; only remote transfer "
                 "tensors eliminated by fusion may exceed this limit";
     };
     for (Type type : op->getOperandTypes())
@@ -493,7 +494,7 @@ static void
 setBindingAttr(ModuleOp module,
                SmallVectorImpl<std::tuple<char, unsigned, int64_t>> &bindings) {
   if (bindings.empty()) {
-    module->removeAttr(kNodeBufferBindingsAttr);
+    module->removeAttr(kRemoteBufferBindingsAttr);
     return;
   }
 
@@ -506,13 +507,13 @@ setBindingAttr(ModuleOp module,
        << std::get<2>(binding);
   });
 
-  module->setAttr(kNodeBufferBindingsAttr,
+  module->setAttr(kRemoteBufferBindingsAttr,
                   StringAttr::get(module.getContext(), os.str()));
 }
 
-struct TritonTleFuseNodeRemoteTransfers
-    : public impl::TritonTleFuseNodeRemoteTransfersBase<
-          TritonTleFuseNodeRemoteTransfers> {
+struct TritonTleFuseRemoteTransfers
+    : public impl::TritonTleFuseRemoteTransfersBase<
+          TritonTleFuseRemoteTransfers> {
   void runOnOperation() override {
     ModuleOp module = getOperation();
 
@@ -555,7 +556,7 @@ struct TritonTleFuseNodeRemoteTransfers
         recordFailure(candidateMarker,
                       "the source load must be used only by its paired store; "
                       "if another store needs the data, issue a separate "
-                      "tl.load/tl.store outside the node-transfer pair");
+                      "tl.load/tl.store outside the remote transfer pair");
         continue;
       }
 
@@ -575,7 +576,7 @@ struct TritonTleFuseNodeRemoteTransfers
 
       if (!hasOnlyEffectFreeOpsBetween(load, store)) {
         recordFailure(candidateMarker,
-                      "the node transfer is emitted at the paired store, so "
+                      "the remote transfer is emitted at the paired store, so "
                       "memory accesses, atomics, barriers, and communication "
                       "operations are forbidden between tl.load and tl.store; "
                       "move such operations before the load or after the "
@@ -602,7 +603,7 @@ struct TritonTleFuseNodeRemoteTransfers
       bool isGet = srcExpr.remote && !dstExpr.remote;
       if (!isPut && !isGet) {
         recordFailure(candidateMarker,
-                      "exactly one side of the copy must be node-remote; use "
+                      "exactly one side of the copy must be remote; use "
                       "tl.load(local) followed by tl.store(tle.remote(...), "
                       "value) for PUT, or tl.load(tle.remote(...)) followed by "
                       "tl.store(local, value) for GET; local-to-local and "
@@ -616,7 +617,7 @@ struct TritonTleFuseNodeRemoteTransfers
 
       if (isScalarCopy && (load.getMask() || store.getMask())) {
         recordFailure(candidateMarker,
-                      "scalar node remote copies do not support masks; omit "
+                      "scalar remote copies do not support masks; omit "
                       "the mask for a single-element transfer, or use shared "
                       "offsets = tl.arange(0, N) and mask = offsets < valid_n "
                       "for a masked tensor transfer");

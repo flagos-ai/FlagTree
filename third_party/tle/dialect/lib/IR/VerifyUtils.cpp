@@ -50,7 +50,7 @@ std::optional<int64_t> getConstantIntValue(Value value) {
   return integer.getInt();
 }
 
-LogicalResult verifyNodeContextId(Operation *op, IntegerAttr contextId) {
+LogicalResult verifyTransferContextId(Operation *op, IntegerAttr contextId) {
   if (!contextId)
     return op->emitOpError() << "requires context_id";
   if (contextId.getInt() < 0)
@@ -95,7 +95,7 @@ llvm::LogicalResult verifyTransferMarker(RemotePointersOp op) {
         !op.getComm().getType().isSignlessInteger(64))
       return op.emitOpError()
              << "expects " << space << " marker src and comm to be i64 handles";
-    if (failed(verifyNodeContextId(op, op.getContextIdAttr())))
+    if (failed(verifyTransferContextId(op, op.getContextIdAttr())))
       return failure();
     if (!op.getCoopKindAttr())
       return op.emitOpError() << space << " marker requires coop_kind";
@@ -127,11 +127,11 @@ llvm::LogicalResult verifyTransferMarker(RemotePointersOp op) {
 
 } // namespace RemotePointers
 
-LogicalResult verifyNodeTransfer(Operation *op, Value src, Value dstMem,
-                                 Value comm, Value peer, Value srcOffset,
-                                 Value dstOffset, Value nelems,
-                                 IntegerAttr contextId, IntegerAttr elemBytes,
-                                 FlagCXCoopKind coopKind) {
+LogicalResult verifyRemoteTransfer(Operation *op, Value src, Value dstMem,
+                                   Value comm, Value peer, Value srcOffset,
+                                   Value dstOffset, Value nelems,
+                                   IntegerAttr contextId, IntegerAttr elemBytes,
+                                   FlagCXCoopKind coopKind) {
   auto emitError = [&]() { return op->emitOpError(); };
 
   if (!src.getType().isSignlessInteger(64))
@@ -149,7 +149,7 @@ LogicalResult verifyNodeTransfer(Operation *op, Value src, Value dstMem,
     return emitError() << "expects source and destination offsets to be i64";
   if (!nelems.getType().isSignlessInteger(64))
     return emitError() << "expects nelems to be i64";
-  if (failed(verifyNodeContextId(op, contextId)))
+  if (failed(verifyTransferContextId(op, contextId)))
     return failure();
   if (!elemBytes || elemBytes.getInt() <= 0)
     return emitError() << "expects elem_bytes to be > 0";

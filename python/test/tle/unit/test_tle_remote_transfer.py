@@ -12,6 +12,8 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler.compiler import ASTSource, make_backend
 from triton.compiler.errors import CompilationError
 from triton.runtime import DistributedRtContext, driver
+from triton.runtime._distributed import validate_remote_launch_bindings
+from triton.runtime.jit import compute_cache_key
 
 pytestmark = pytest.mark.skipif("nvidia" not in backends, reason="requires the NVIDIA compiler")
 
@@ -51,16 +53,38 @@ def _remote_access(buffer, ctx: tl.constexpr, SPACE: tl.constexpr, MODE: tl.cons
     tl.store(buffer, value + 1)
 
 
-def _compile(kernel, signature, *, target, emit_llir=False, **constants):
+@triton.jit
+def _put_and_get(buffer, peer, ctx: tl.constexpr):
+    remote = tle.remote(ctx, shard_id=peer, space="device", dtype=tl.float32, mode="copy")
+    offsets = tl.arange(0, 16)
+    # Keep both source regions immutable while the two ranks exchange data.
+    tl.store(remote + 16 + offsets, tl.load(buffer + offsets))
+    tl.store(buffer + 48 + offsets, tl.load(remote + 32 + offsets))
+
+
+@triton.jit
+def _mesh_put(buffer, ctx: tl.constexpr, scope: tl.constexpr, peer: tl.constexpr, mode: tl.constexpr,
+              offset: tl.constexpr):
+    remote = tle.remote(ctx, shard_id=peer, scope=scope, space="device", dtype=tl.float32, mode=mode, offset=offset)
+    tl.store(remote, tl.load(buffer))
+
+
+def _mock_context():
+    ctx = DistributedRtContext()
+    # The runtime packs the registered-memory handle before the communicator.
+    ctx._comm_ptr = 0x2000
+    ctx._mem_ptr = 0x1000
+    return ctx
+
+
+def _compile(kernel, signature, *, target, emit_llir=False, ctx=None, **constants):
     backend = make_backend(target)
     options = backend.parse_options({})
     context = ir.context()
     ir.load_dialects(context)
     backend.load_dialects(context)
-    ctx = DistributedRtContext()
-    # The runtime packs the registered-memory handle before the communicator.
-    ctx._comm_ptr = 0x2000
-    ctx._mem_ptr = 0x1000
+    if ctx is None:
+        ctx = _mock_context()
     source = ASTSource(kernel, signature, constexprs={"ctx": ctx, **constants})
     module = source.make_ir(target, options, backend.get_codegen_implementation(options), backend.get_module_map(),
                             context)
@@ -102,8 +126,76 @@ def test_transfer_fusion(target, space, mode, flagcx_load, context_id, order, or
     assert "elem_bytes = 4 : i64" in ttgir
     assert "tt.load" not in ttgir
     assert "tt.store" not in ttgir
-    assert metadata["tle_node_buffer_bindings"] == ("s:0:8192" if is_put else "d:0:8192")
+    assert metadata["tle_remote_buffer_bindings"] == ("s:0:8192" if is_put else "d:0:8192")
     assert re.search(rf"\bcall void @flagcxDev{direction.title()}\([^\n]*, i32 {order_value}\)", asm["llir"])
+
+
+def test_device_put_and_get_in_one_kernel(target, monkeypatch):
+    from triton.backends.nvidia.distributed import flagcx_rt_conf
+
+    monkeypatch.setattr(flagcx_rt_conf, "is_available", False)
+    ctx = _mock_context()
+    buffer = SimpleNamespace(data_ptr=lambda: 0x3000)
+    ctx.register_buffer(buffer)
+    asm, metadata = _compile(_put_and_get, {"buffer": "*fp32", "peer": "i32"}, target=target, emit_llir=True, ctx=ctx)
+    for direction in ("put", "get"):
+        assert asm["ttgir"].count(f'"tle.remote_{direction}"') == 1
+        assert asm["llir"].count(f"call void @flagcxDev{direction.title()}(") == 1
+    assert "tle.remote_pointers" not in asm["ttgir"]
+    bindings = metadata["tle_remote_buffer_bindings"]
+    assert {entry.strip() for entry in bindings.split(",")} == {"s:0:8192", "d:0:8192"}
+
+    # Exercise the same validation as JITFunction.run with the compiler's actual metadata.
+    kernel = SimpleNamespace(name="put_and_get", metadata=SimpleNamespace(**metadata))
+    args = {"buffer": buffer, "peer": 1, "ctx": ctx}
+    specialization = [("*fp32", None), ("i32", None), ("constexpr", ctx)]
+    validate_remote_launch_bindings(kernel, args, specialization)
+    with pytest.raises(ValueError, match="does not match its context buffer"):
+        validate_remote_launch_bindings(kernel, dict(args, buffer=0x4000), specialization)
+
+
+def test_legacy_remote_bindings_validate_second_buffer():
+    ctx = _mock_context()
+    buffer = SimpleNamespace(data_ptr=lambda: 0x3000)
+    ctx.register_buffer(buffer)
+    metadata = SimpleNamespace(tle_node_buffer_bindings="d:0:8192, s:1:8192")
+    kernel = SimpleNamespace(name="legacy_bindings", metadata=metadata)
+    args = {"dst": buffer, "src": buffer, "ctx": ctx}
+    specialization = [("*fp32", None), ("*fp32", None), ("constexpr", ctx)]
+    validate_remote_launch_bindings(kernel, args, specialization)
+    with pytest.raises(ValueError, match="source buffer argument 'src'"):
+        validate_remote_launch_bindings(kernel, dict(args, src=0x4000), specialization)
+
+
+@pytest.mark.parametrize("mode,offset", [(None, 0), ("copy", None)])
+@pytest.mark.parametrize("scope,peer,expected", [
+    (tle.device_mesh({"device": 4})[2:4], (0, ), 2),
+    (tle.device_mesh({"node": 2, "device": 4})[1, 2:4], (0, ), 2),
+    (tle.device_mesh({"device": [("row", 2), ("col", 2)]})[:, 1].flatten(), (1, ), 3),
+    (tle.device_mesh({"node": 2, "device": 4, "block": 2})[1, 2:, 1], (0, ), 2),
+    (tle.device_mesh({"device": 4})[2:4], 1, 1),
+], ids=["slice", "node-local", "flattened", "block-stride", "integer-rank"])
+def test_device_mesh_peer(target, monkeypatch, scope, peer, expected, mode, offset):
+    from triton.backends.nvidia.distributed import flagcx_rt_conf
+
+    monkeypatch.setattr(flagcx_rt_conf, "is_available", False)
+    asm, _ = _compile(_mesh_put, {"buffer": "*fp32"}, target=target, emit_llir=True, scope=scope, peer=peer, mode=mode,
+                      offset=offset)
+    if mode == "copy":
+        assert re.search(rf"call void @flagcxDevPut\([^\n]*, i64 4, i32 0, i32 {expected},", asm["llir"])
+    else:
+        assert re.search(rf"call ptr @flagcxGetIntraPointerC\([^\n]*, i32 {expected}\)", asm["llir"])
+
+
+def test_device_mesh_slices_have_distinct_cache_keys():
+    mesh = tle.device_mesh({"device": 4})
+    keys = {}
+
+    def key(scope):
+        return compute_cache_key(keys, [("constexpr", scope)], {})
+
+    assert key(mesh[:2]) != key(mesh[2:])
+    assert key(mesh[2:]) == key(tle.device_mesh({"device": 4})[2:4])
 
 
 @pytest.mark.parametrize("flagcx_load", [None, "OFF"])
@@ -115,7 +207,7 @@ def test_default_device_mode_keeps_pointer_access(target, flagcx_load, monkeypat
     assert 'space = "device"' in ttgir
     assert "tt.load" in ttgir
     assert "tt.store" in ttgir
-    assert not metadata.get("tle_node_buffer_bindings")
+    assert not metadata.get("tle_remote_buffer_bindings")
 
 
 def test_flagcx_load_separates_jit_cache_entries(target, monkeypatch):
@@ -183,11 +275,11 @@ def _run_two_gpu_test():
     peer = 1 - local_rank
     src_offset, dst_offset, valid_n, block_size = 3, 21, 9, 16
     with torch.cuda.use_mem_pool(pool):
-        buffer = torch.empty(48, dtype=torch.float32, device="cuda")
+        buffer = torch.empty(64, dtype=torch.float32, device="cuda")
     ctx = tle.create_dist_tensor(buffer)
     try:
+        payload = torch.arange(16, device="cuda", dtype=torch.float32)
         for is_put, order in ((True, "release"), (False, "acquire")):
-            payload = torch.arange(16, device="cuda", dtype=torch.float32)
             buffer.fill_(-1)
             buffer[:16] = payload + 100 * local_rank
             torch.cuda.synchronize()
@@ -205,6 +297,22 @@ def _run_two_gpu_test():
             dist.all_reduce(matches, op=dist.ReduceOp.MIN)
             direction = "PUT" if is_put else "GET"
             assert matches.item() == 1, f"node-local {direction} copied incorrect data"
+
+        buffer.fill_(-1)
+        buffer[:16] = payload + 100 * local_rank
+        buffer[32:48] = payload + 100 * local_rank + 32
+        torch.cuda.synchronize()
+        dist.barrier()
+        _put_and_get[(1, )](buffer, peer, ctx)
+        torch.cuda.synchronize()
+        dist.barrier()
+
+        expected = torch.cat([
+            payload + 100 * local_rank, payload + 100 * peer, payload + 100 * local_rank + 32, payload + 100 * peer + 32
+        ])
+        matches = (buffer == expected).all().to(torch.int32)
+        dist.all_reduce(matches, op=dist.ReduceOp.MIN)
+        assert matches.item() == 1, "combined node-local PUT and GET copied incorrect data"
     finally:
         tle.cleanup_communicator()
 

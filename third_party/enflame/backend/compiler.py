@@ -280,13 +280,10 @@ def make_ttir(mod, metadata, options):
 def make_ttgir(mod, metadata, options):
     pm = ir.pass_manager(mod.context)
     pm.enable_debug()
-    # flagtree tle distributed (node space): fuse the load/store pair around a
-    # space="node" remote pointer into the node-transfer op while the pointer
-    # provenance is visible. The GCU pipeline cannot legalize an unfused
-    # tle.remote_pointers with space="node" at LLVM conversion time.
-    fuse_node_remote = getattr(getattr(tle, "passes", None), "add_fuse_node_remote_transfers", None)
-    if fuse_node_remote is not None:
-        fuse_node_remote(pm)
+    # Fuse device and node copies before GPU lowering obscures pointer provenance.
+    fuse_remote = getattr(getattr(tle, "passes", None), "add_fuse_remote_transfers", None)
+    if fuse_remote is not None:
+        fuse_remote(pm)
     # TritonToTritonGPU -- add GPU encoding (BlockedEncodingAttr).
     # GCU300/400 handle this later in make_gcuir; GCU500 does it here (like NV/AMD).
     if options.arch == "gcu500":
@@ -308,6 +305,7 @@ def make_ttgir(mod, metadata, options):
         pm.run(mod)
     else:
         pm.run(mod, "ttgir")
+    metadata["tle_remote_buffer_bindings"] = mod.get_operation().get_str_attr("tle.remote_buffer_bindings") or ""
     metadata["launch_cooperative_grid"] = getattr(options, "launch_cooperative_grid", False)
     metadata["cluster_dims"] = tuple(getattr(options, "cluster_dims", (1, 1, 1)))
     return mod

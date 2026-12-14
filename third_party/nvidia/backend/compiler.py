@@ -338,9 +338,9 @@ class CUDABackend(BaseBackend):
         dump_enabled = pm.enable_debug()
         emuTF32 = (capability // 10 >= 8)
         # Keep the source pointer DAG visible in TTIR, just like the device
-        # remote path. Fuse node transfers only at the TTIR -> TTGIR boundary,
+        # remote path. Fuse remote transfers only at the TTIR -> TTGIR boundary,
         # while pointer provenance and original argument ordinals are intact.
-        tle.passes.add_fuse_node_remote_transfers(pm)
+        tle.passes.add_fuse_remote_transfers(pm)
         # flagtree tle distributed
         if DistributedRtContext().is_lite_mode:
             tle.passes.add_params_for_distribution(pm)
@@ -485,7 +485,7 @@ class CUDABackend(BaseBackend):
         # in flight across the iterations (see _make_cubin_with_carry_guard).
         metadata["pipeline_wgmma_carry_applied"] = bool(
             mod.get_operation().get_bool_attr("flagtree.pipeline_wgmma_carry"))
-        metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
+        metadata["tle_remote_buffer_bindings"] = mod.get_operation().get_str_attr("tle.remote_buffer_bindings") or ""
         # begin flagtree tle
         # launch_cooperative_grid may be toggled during frontend semantic lowering
         # (e.g. device_mesh + distributed_barrier grid mode), so refresh it here.

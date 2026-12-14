@@ -1271,17 +1271,17 @@ LogicalResult DistributedBarrierOp::verify() {
 }
 
 LogicalResult RemotePutOp::verify() {
-  return verifyNodeTransfer(getOperation(), getSrc(), getDstMem(), getComm(),
-                            getPeer(), getSrcOffset(), getDstOffset(),
-                            getNelems(), getContextIdAttr(), getElemBytesAttr(),
-                            getCoopKind());
+  return verifyRemoteTransfer(getOperation(), getSrc(), getDstMem(), getComm(),
+                              getPeer(), getSrcOffset(), getDstOffset(),
+                              getNelems(), getContextIdAttr(),
+                              getElemBytesAttr(), getCoopKind());
 }
 
 LogicalResult RemoteGetOp::verify() {
-  return verifyNodeTransfer(getOperation(), getSrc(), getDstMem(), getComm(),
-                            getPeer(), getSrcOffset(), getDstOffset(),
-                            getNelems(), getContextIdAttr(), getElemBytesAttr(),
-                            getCoopKind());
+  return verifyRemoteTransfer(getOperation(), getSrc(), getDstMem(), getComm(),
+                              getPeer(), getSrcOffset(), getDstOffset(),
+                              getNelems(), getContextIdAttr(),
+                              getElemBytesAttr(), getCoopKind());
 }
 
 LogicalResult RemotePointersOp::verify() {
@@ -1312,7 +1312,7 @@ LogicalResult RemotePointersOp::verify() {
   auto coopKindAttr = getCoopKindAttr();
   if (getComm() || getContextIdAttr() || coopKindAttr)
     return emitOpError()
-           << "cluster/device space does not accept node-only operands or "
+           << "cluster/device space does not accept transfer-only operands or "
               "attributes";
   if (!getResult())
     return emitOpError()

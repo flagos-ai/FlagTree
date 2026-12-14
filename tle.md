@@ -545,6 +545,8 @@ tl.store(scatter_ptrs, values, mask=scatter_row_mask & col_mask)
 
 On the NVIDIA backend, set `FLAGCX_LOAD=ON` or pass `mode="copy"` to compile a paired `tl.load` and `tl.store` in `space="device"` into an intra-node FlagCX put/get. Use a node-local rank for `shard_id` and add element offsets to the returned pointer. The copy follows the same contiguous-range and load/store pairing constraints as the node path below.
 
+For both device paths, an integer `shard_id` is a node-local rank. A tuple is a coordinate in `scope`. For example, with `scope=tle.device_mesh({"device": 4})[2:4]` created on the host, `shard_id=(0,)` selects local rank 2, while `shard_id=0` still selects local rank 0.
+
 ###### Node Path (inter-node communication, FlagCX/RDMA)
 
 The node path targets cross-node point-to-point transfers, using FlagCX registered memory (symmetric window) for the data plane.

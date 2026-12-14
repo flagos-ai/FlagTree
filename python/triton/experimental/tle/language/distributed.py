@@ -22,8 +22,10 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import os
 from dataclasses import dataclass, asdict
+from functools import cached_property
 from itertools import product
 from typing import Any, Iterable, Mapping, Sequence, List, Tuple, Union, Optional, Dict, TYPE_CHECKING
 from enum import Enum
@@ -397,6 +399,7 @@ class device_mesh:
         _launch_shape: Sequence[int] | None = None,
         _launch_dim_names: Sequence[str] | None = None,
         _physical_shape: Sequence[int] | None = None,
+        _device_layout: tuple[int, int] | None = None,
         _physical_dim_names: Sequence[str] | None = None,
         _grid_group_axes: Sequence[int] | None = None,
         _grid_group_shape: Sequence[int] | None = None,
@@ -407,6 +410,7 @@ class device_mesh:
             self._shape = tuple(_shape)
             self._dim_names = tuple(_dim_names)
             self._physical_ids = tuple(_physical_ids)
+            self._device_layout = _device_layout
             self._launch_shape = tuple(_launch_shape if _launch_shape is not None else _shape)
             self._launch_dim_names = tuple(_launch_dim_names if _launch_dim_names is not None else _dim_names)
             self._physical_shape = tuple(_physical_shape if _physical_shape is not None else self._launch_shape)
@@ -426,12 +430,16 @@ class device_mesh:
         dim_names = []
         launch_shape = []
         launch_dim_names = []
+        device_end = device_count = 0
         for level_name, level_desc in topology.items():
             if not isinstance(level_name, str) or not level_name:
                 raise ValueError(f"invalid topology level name: {level_name!r}")
             level_shape, level_names = self._parse_level(level_name, level_desc)
             shape.extend(level_shape)
             dim_names.extend(level_names)
+            if level_name == "device":
+                device_end = len(shape)
+                device_count = _prod(level_shape)
             # Device and node coordinates identify the owning rank; they are
             # supplied by FlagCX and therefore are not dimensions of the
             # per-rank Triton launch grid.  Cluster and block coordinates are
@@ -446,6 +454,9 @@ class device_mesh:
         self._shape = tuple(shape)
         self._dim_names = tuple(dim_names)
         self._physical_ids = tuple(range(_prod(shape)))
+        # Preserve the device stride and extent in the original row-major
+        # topology, even when slicing or reshaping removes the device axes.
+        self._device_layout = (_prod(shape[device_end:]), device_count) if device_count else None
         self._physical_shape = self._shape
         self._physical_dim_names = self._dim_names
         self._launch_shape = tuple(launch_shape)
@@ -560,6 +571,7 @@ class device_mesh:
             _launch_shape=self._launch_shape,
             _launch_dim_names=self._launch_dim_names,
             _physical_shape=self._physical_shape,
+            _device_layout=self._device_layout,
             _physical_dim_names=self._physical_dim_names,
             _grid_group_axes=axis_indices,
             _grid_group_shape=extents,
@@ -592,6 +604,7 @@ class device_mesh:
             _launch_shape=self._launch_shape,
             _launch_dim_names=self._launch_dim_names,
             _physical_shape=self._physical_shape,
+            _device_layout=self._device_layout,
             _physical_dim_names=self._physical_dim_names,
         )
 
@@ -655,49 +668,40 @@ class device_mesh:
             _launch_shape=self._launch_shape,
             _launch_dim_names=self._launch_dim_names,
             _physical_shape=self._physical_shape,
+            _device_layout=self._device_layout,
             _physical_dim_names=self._physical_dim_names,
         )
 
-    def __repr__(self):
-        return f"DeviceMesh(shape={self._shape}, names={self._dim_names})"
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, device_mesh):
-            return NotImplemented
+    def _identity(self):
         return (
             self._shape,
             self._dim_names,
             self._physical_ids,
             self._physical_shape,
             self._physical_dim_names,
+            self._device_layout,
             self._launch_shape,
             self._launch_dim_names,
             self._grid_group_axes,
             self._grid_group_shape,
-        ) == (
-            other._shape,
-            other._dim_names,
-            other._physical_ids,
-            other._physical_shape,
-            other._physical_dim_names,
-            other._launch_shape,
-            other._launch_dim_names,
-            other._grid_group_axes,
-            other._grid_group_shape,
         )
 
+    @cached_property
+    def _topology_key(self):
+        # Both JIT and ASTSource stringify constexpr meshes. Equal-shaped slices
+        # can bake different peer ranks into the kernel.
+        return hashlib.sha256(repr(self._identity()).encode()).hexdigest()
+
+    def __repr__(self):
+        return f"DeviceMesh(shape={self._shape}, names={self._dim_names}, topology={self._topology_key})"
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, device_mesh):
+            return NotImplemented
+        return self._identity() == other._identity()
+
     def __hash__(self) -> int:
-        return hash((
-            self._shape,
-            self._dim_names,
-            self._physical_ids,
-            self._physical_shape,
-            self._physical_dim_names,
-            self._launch_shape,
-            self._launch_dim_names,
-            self._grid_group_axes,
-            self._grid_group_shape,
-        ))
+        return hash(self._identity())
 
 
 class _BroadcastSpec:
@@ -1483,8 +1487,16 @@ def _is_buffered_tensor_like(value: Any) -> bool:
 def _normalize_compile_time_remote_shard_id(
     shard_id: int | tuple[int, ...] | list[int],
     scope: device_mesh | None,
+    space: str = "cluster",
 ) -> int:
     linear_shard_id = _normalize_remote_shard_id(shard_id, scope)
+    # Integers already name a rank. Only coordinates are relative to the view.
+    if isinstance(shard_id, (tuple, list)) and scope is not None:
+        if space == "node":
+            linear_shard_id = scope.physical_ids[linear_shard_id]
+        elif space == "device" and scope._device_layout is not None:
+            stride, count = scope._device_layout
+            linear_shard_id = (scope.physical_ids[linear_shard_id] // stride) % count
     if linear_shard_id > 0x7FFFFFFF:
         raise ValueError(f"linearized shard_id {linear_shard_id} exceeds int32 range")
     return linear_shard_id
@@ -1616,7 +1628,7 @@ def _remote_pointer(
         return res
     # Compile-time constant shard id path.
     if isinstance(shard_id, (int, tuple, list)):
-        linear_shard_id = _normalize_compile_time_remote_shard_id(shard_id, scope)
+        linear_shard_id = _normalize_compile_time_remote_shard_id(shard_id, scope, space)
         shard_id_tensor = _semantic.to_tensor(int(linear_shard_id))
         shard_id_tensor = _normalize_runtime_remote_shard_id_tensor(shard_id_tensor)
         return _create_remote_pointers_tensor(tensor, shard_id_tensor, _semantic, dtype=dtype, space=space,
@@ -1647,15 +1659,7 @@ def _normalize_transfer_peer(shard_id, scope, space, _semantic) -> tl.tensor:
         raise TypeError(f"{space} space scope must be device_mesh or None, got {type(scope).__name__}")
 
     if isinstance(shard_id, (int, tuple, list)):
-        is_coordinate = isinstance(shard_id, (tuple, list))
-        peer = _normalize_compile_time_remote_shard_id(shard_id, scope)
-        if space == "node" and is_coordinate:
-            # Coordinates are relative to the selected mesh. Resolve through
-            # physical_ids so coordinates on a sliced submesh still produce
-            # the corresponding world rank rather than a submesh-local rank.
-            peer = scope.physical_ids[peer]
-            if peer > 0x7FFFFFFF:
-                raise ValueError(f"node space world rank {peer} exceeds int32 range")
+        peer = _normalize_compile_time_remote_shard_id(shard_id, scope, space)
         shard_id = _semantic.to_tensor(peer)
     elif not isinstance(shard_id, tl.tensor):
         shard_id = _semantic.to_tensor(shard_id)
@@ -1744,7 +1748,10 @@ def remote(
     - DistributedRtContext in copy mode: returns a global pointer marker
       consumed by a direct `tl.load`/`tl.store` copy pattern.
 
-    `shard_id` is the target block id inside the current thread block cluster.
+    In cluster space, `shard_id` is the target block id within the cluster.
+    In device space, an integer names a node-local rank. Tuple coordinates
+    are relative to `scope` and resolve to the original node-local rank even
+    when the device mesh has been sliced or reshaped.
     For cluster/device pointer paths, when `scope` is provided, launch cluster
     dimensions are inferred from that mesh and this mode requires `num_ctas=1`
     (one program maps to one block).

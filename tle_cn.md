@@ -526,6 +526,8 @@ tl.store(scatter_ptrs, values, mask=scatter_row_mask & col_mask)
 
 在 NVIDIA 后端，设置 `FLAGCX_LOAD=ON` 或显式传入 `mode="copy"`，可将 `space="device"` 上配对的 `tl.load` / `tl.store` 编译为节点内 FlagCX put/get。`shard_id` 使用节点内 rank，元素偏移加在返回的指针上。拷贝遵循下文 node 路径的连续区间和 load/store 配对约束。
 
+两条 device 路径都将整数 `shard_id` 解释为节点内 rank，将元组解释为 `scope` 中的坐标。例如，在主机端创建 `scope = tle.device_mesh({"device": 4})[2:4]` 后，`shard_id=(0,)` 对应节点内 rank 2，`shard_id=0` 仍对应节点内 rank 0。
+
 ###### Node 路径（node 间通信，FlagCX/RDMA）
 
 node 路径面向跨节点点对点传输，数据面基于 FlagCX 注册内存（对称窗口）。
