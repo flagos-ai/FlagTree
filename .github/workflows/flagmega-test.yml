@@ -46,8 +46,12 @@ concurrency:
 
 jobs:
   nvidia:
+    # The permanent FlagMega validation PR must run while it stays in draft.
     if: ${{ github.repository == 'flagos-ai/flagtree' &&
-      (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft ||
+        (github.event.pull_request.number == 1965 &&
+          github.event.pull_request.head.repo.full_name == 'flagos-ai/FlagTree' &&
+          github.head_ref == 'ci/flagmega-pr-validation')) }}
     uses: ./.github/workflows/template-flagmega-test.yml
     with:
       # The generated ABI tests link FlagCX, whose build requires the NCCL SDK.
@@ -62,7 +66,10 @@ jobs:
 
   amd:
     if: ${{ github.repository == 'flagos-ai/flagtree' &&
-      (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft ||
+        (github.event.pull_request.number == 1965 &&
+          github.event.pull_request.head.repo.full_name == 'flagos-ai/FlagTree' &&
+          github.head_ref == 'ci/flagmega-pr-validation')) }}
     uses: ./.github/workflows/template-flagmega-test.yml
     with:
       runner: amd3.6-dist
