@@ -145,13 +145,18 @@ FailureOr<IRMapping> cloneLLVMSymbols(ModuleOp dstModule, ModuleOp srcModule) {
   OpBuilder::InsertionGuard guard(builder);
   builder.setInsertionPointToStart(dstModule.getBody());
   IRMapping mapper;
+
   for (auto func : srcModule.getOps<LLVM::LLVMFuncOp>()) {
     if (auto target =
-            dstModule.lookupSymbol<LLVM::LLVMFuncOp>(func.getSymName()))
+            dstModule.lookupSymbol<LLVM::LLVMFuncOp>(func.getSymName())) {
       mapper.map(func.getOperation(), target.getOperation());
-    else
-      builder.clone(*func, mapper);
+    } else {
+      auto imported = cast<LLVM::LLVMFuncOp>(builder.clone(*func, mapper));
+      // The source module's COMDAT selector is outside the imported function.
+      imported.removeComdatAttr();
+    }
   }
+
   for (auto global : srcModule.getOps<LLVM::GlobalOp>()) {
     auto target = dstModule.lookupSymbol<LLVM::GlobalOp>(global.getSymName());
     if (!target) {

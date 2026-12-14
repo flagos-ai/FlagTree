@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import ctypes
 import functools
-import hashlib
 import os
 import re
 import shlex
@@ -39,6 +38,7 @@ from triton._C.libtriton.tle.llvm import parse_llvm_ir  # pyright: ignore[report
 # Backend-neutral hook registry. The registry helpers are re-exported for
 # out-of-tree code that still imports them from here; in-tree callers import
 # `triton.experimental.tle.raw.kernel_hooks` directly.
+from triton.experimental.tle.raw.cpp import RAW_INCLUDE, eager_entry_reference, resolve_entry_reference
 from triton.experimental.tle.raw.kernel_hooks import (
     KERNEL_INIT_HOOK_ATTR as _KERNEL_INIT_HOOK_ATTR,
     register_kernel_init_hook,
@@ -126,7 +126,7 @@ def _nvidia_backend_include() -> Path | None:
 
 def _default_clang_flags() -> list[str]:
     cuda_home = _cuda_home()
-    flags = [f"--cuda-path={cuda_home}", f"-I{cuda_home / 'include'}"]
+    flags = [f"-I{RAW_INCLUDE}", f"--cuda-path={cuda_home}", f"-I{cuda_home / 'include'}"]
     backend_include = _nvidia_backend_include()
     if backend_include is not None:
         flags.append(f"-I{backend_include}")
@@ -267,24 +267,12 @@ class CUDAJITFunction(RawJITFunction):
         name = self.extern_func_name
         entry_reference = None
         if name:
-            if not re.fullmatch(r"(?:::)?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*", name, re.ASCII):
-                raise ValueError(f"expected a qualified CUDA function name, got {name!r}")
-            entry_reference = "__tle_raw_remove_after_ir_parse__entry_" + hashlib.sha256(name.encode()).hexdigest()
-            source += (f'\nextern "C" {{ extern __attribute__((device, used)) '
-                       f'decltype(&{name}) const {entry_reference} = &{name}; }}\n')
+            suffix, entry_reference = eager_entry_reference(name)
+            source += suffix
 
         ir = _compile_cuda_source(source, self.opt_level)
-
         if entry_reference:
-            # LLVM identifiers can be quoted and contain hex-escaped bytes.
-            symbol = r'(?:"((?:[^"\\]|\\[0-9A-Fa-f]{2})*)"|([-A-Za-z$._0-9]+))'
-            match = re.search(rf'^@{entry_reference} = [^\n@]*\bconstant\b[^\n@]*@{symbol}', ir, re.MULTILINE)
-            if not match:
-                raise RuntimeError(f"could not resolve CUDA raw entry {name!r} from LLVM marker @{entry_reference}")
-            name = match[2]
-            if name is None:
-                raw = re.sub(rb"\\([0-9A-Fa-f]{2})", lambda m: bytes.fromhex(m[1].decode()), match[1].encode())
-                name = raw.decode()
+            name = resolve_entry_reference(ir, entry_reference)
 
         module = parse_llvm_ir(_sanitize_clang_ir(ir), llvm.context(), mlir_context)
         self.lowered_func_name = name

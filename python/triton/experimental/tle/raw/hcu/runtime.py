@@ -32,6 +32,7 @@ import subprocess
 from triton._C.libtriton import hcu, llvm
 from triton._C.libtriton.tle.llvm import parse_llvm_ir
 from triton.backends.hcu.compiler import HIPBackend
+from triton.experimental.tle.raw.cpp import RAW_INCLUDE, eager_entry_reference, resolve_entry_reference
 from triton.experimental.tle.raw.runtime import RawJITFunction
 
 from triton.experimental.tle.raw.hcu.dushmem import (
@@ -184,6 +185,7 @@ def _infer_device_function_name(source: str, source_file: str) -> str:
         f"--offload-arch={arch}",
         "-nogpulib",
         "-nogpuinc",
+        f"-I{RAW_INCLUDE}",
         "-fsyntax-only",
         "-Wno-everything",
         "-ferror-limit=0",
@@ -325,6 +327,7 @@ def _extract_function_closure(
 
 def _clang_flags(library: str | None = None) -> list[str]:
     return [
+        f"-I{RAW_INCLUDE}",
         "-fgpu-rdc",
         "-nogpulib",
         "-Wno-unused-command-line-argument",
@@ -336,7 +339,7 @@ def _clang_flags(library: str | None = None) -> list[str]:
 
 
 def _compile_hip_source(source_text: str, source_file: str, required_funcs: list[str], opt_level: str, library: str,
-                        mlir_context) -> tuple[str, list[str]]:
+                        mlir_context, *, entry_reference: str | None = None) -> tuple[str, list[str]]:
     if not required_funcs:
         raise RuntimeError("TLE-Raw HCU requires at least one entry function")
 
@@ -384,7 +387,8 @@ def _compile_hip_source(source_text: str, source_file: str, required_funcs: list
                            f"{emitted_triple!r}; expected {expected_triple!r}. "
                            "Use the same DTK compiler family as compiler.py.")
 
-    symbols = [_find_lowered_function_symbol(text, name) for name in required_funcs]
+    symbols = ([resolve_entry_reference(text, entry_reference)]
+               if entry_reference else [_find_lowered_function_symbol(text, name) for name in required_funcs])
     text = _extract_function_closure(text, symbols)
 
     # Keep dushmem calls/global declarations unresolved here. Only this
@@ -432,8 +436,14 @@ class HCUJITFunction(RawJITFunction):
             ))
 
     def make_llvm(self, mlir_context) -> str:
-        llvm_ir, symbols = _compile_hip_source(self.code, self.source_file, [self.extern_func_name], self.opt_level,
-                                               self.library, mlir_context)
+        source = self.code
+        marker = None
+        # Existing HCU callers may select an emitted Itanium symbol directly.
+        if not self.extern_func_name.startswith("_Z"):
+            suffix, marker = eager_entry_reference(self.extern_func_name)
+            source += suffix
+        llvm_ir, symbols = _compile_hip_source(source, self.source_file, [self.extern_func_name], self.opt_level,
+                                               self.library, mlir_context, entry_reference=marker)
         self.lowered_func_name = symbols[0]
         return llvm_ir
 
