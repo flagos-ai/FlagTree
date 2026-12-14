@@ -148,7 +148,7 @@ def _validate_device_mesh(mesh):
     if not isinstance(mesh, _LogicalDeviceMesh):
         raise TypeError(f"expected a device_mesh, got {type(mesh).__name__}")
     # SHMEM lowering uses world ranks and the world barrier.
-    if mesh.dim_names != ("device",) or mesh != _LogicalDeviceMesh({"device": mesh.size}):
+    if mesh.dim_names != ("device", ) or mesh != _LogicalDeviceMesh({"device": mesh.size}):
         raise ValueError("Ascend distributed operations require a complete device mesh.")
 
 

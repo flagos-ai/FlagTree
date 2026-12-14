@@ -13,7 +13,7 @@ def test_ascend_mesh_describes_block_axes_on_the_host():
     assert mesh == distributed.device_mesh(topology)
     assert mesh.shape == (2, 2, 4)
     assert mesh.launch_shape == (2, 4)
-    assert mesh.axis_group("block_x").grid_group_shape == (4,)
+    assert mesh.axis_group("block_x").grid_group_shape == (4, )
 
 
 @pytest.mark.parametrize("operation, arguments", [
