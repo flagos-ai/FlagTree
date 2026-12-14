@@ -45,10 +45,14 @@ import triton.experimental.tle.language as tle
 
 from flagtree.tune import autotune, to_hashable
 
+BLOCK_VALUES = (512, 1024, 2048, 4096, 8192, 16384, 32768)
+NUM_WARPS_VALUES = (2, 4, 8, 16, 32)
+CTAS_PER_PEER_VALUES = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
+
 CONFIG_SPACE = [{"block": block, "num_warps": num_warps, "ctas_per_peer": ctas_per_peer}
-                for block in (1024, 4096, 16384)
-                for num_warps in (4, 8)
-                for ctas_per_peer in (4, 16, 64)]
+                for block in BLOCK_VALUES
+                for num_warps in NUM_WARPS_VALUES
+                for ctas_per_peer in CTAS_PER_PEER_VALUES]
 
 
 @triton.jit
@@ -119,9 +123,27 @@ def _all_gather_key(local_input, ctx):
     return to_hashable(local_input), to_hashable(ctx.output), ctx.world_size
 
 
+def _prune_all_gather_config(config, local_input, ctx):
+    block, num_warps, ctas_per_peer = config["block"], config["num_warps"], config["ctas_per_peer"]
+    warp_size = getattr(triton.runtime.driver.active.get_current_target(), "warp_size", 32)
+    threads = num_warps * warp_size
+    if threads > 1024 or not 4 <= block // threads <= 128:
+        return False
+    if block * local_input.element_size() > 64 * 1024:
+        return False
+    elements_per_rank = local_input.numel()
+    max_block = max(BLOCK_VALUES[0], 4 * NUM_WARPS_VALUES[0] * warp_size, triton.next_power_of_2(elements_per_rank))
+    if block > max_block:
+        return False
+    num_blocks = triton.cdiv(elements_per_rank, block)
+    idx = CTAS_PER_PEER_VALUES.index(ctas_per_peer)
+    return idx == 0 or CTAS_PER_PEER_VALUES[idx - 1] < num_blocks
+
+
 @autotune(
     config_space=CONFIG_SPACE,
     key_fn=_all_gather_key,
+    prune_fn=_prune_all_gather_config,
     cache_version="tle-intra-push2d-barriers-v1",
 )
 def all_gather(
