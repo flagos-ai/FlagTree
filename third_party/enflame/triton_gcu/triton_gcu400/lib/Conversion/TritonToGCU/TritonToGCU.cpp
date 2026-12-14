@@ -5328,22 +5328,13 @@ void ConvertTritonToGCUPass::runOnOperation() {
   });
   assert(entryFunc && "entry function not found");
 
-  // Scan triton IR for triton_gcu.remote_memdesc or mesh-shared local allocs
-  // to detect cross-CTA sharing. (tle.remote_pointers has already been lowered
-  // to remote_memdesc by TleToTritonGCUPass which runs before this pass.)
+  // Scan triton IR for triton_gcu.remote_memdesc to detect cross-CTA sharing.
+  // (tle.remote_pointers has already been lowered to remote_memdesc by
+  // TleToTritonGCUPass which runs before this pass.)
   bool hasCrossCTAShare = false;
-  moduleOp.walk([&](Operation *op) {
-    if (isa<triton::gcu::RemoteMemDescOp>(op)) {
-      hasCrossCTAShare = true;
-      return WalkResult::interrupt();
-    }
-    auto meshShared =
-        llvm::cast_if_present<BoolAttr>(op->getAttr("gcu_tle.mesh_shared"));
-    if (meshShared && meshShared.getValue()) {
-      hasCrossCTAShare = true;
-      return WalkResult::interrupt();
-    }
-    return WalkResult::advance();
+  moduleOp.walk([&](triton::gcu::RemoteMemDescOp) {
+    hasCrossCTAShare = true;
+    return WalkResult::interrupt();
   });
 
   // Private tag pool
