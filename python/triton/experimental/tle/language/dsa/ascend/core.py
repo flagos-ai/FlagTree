@@ -32,7 +32,9 @@ def mmad_l1(a, b, acc, init=True, transpose_b=False, keep_l0c=False, _semantic=N
     Rank-2 operands use logical matrix shapes. Rank-4 operands describe physical
     NZ storage [column_blocks, row_blocks, 16, c0], with c0=32 for INT8 or
     16 for BF16; L0C uses c0=16. transpose_b operates on the unpacked B.
-    init=True clears the accumulator; init=False adds to its previous value.
+    init=True clears the accumulator. init=False adds to its previous value.
+    For signed INT8, every partial sum must fit in INT32. Overflow can
+    saturate on Cube or wrap when the initial value is added separately.
     Set keep_l0c=True only when the caller keeps the result in an L0C buffer
     and handles its eventual Fixpipe writeback.
     """

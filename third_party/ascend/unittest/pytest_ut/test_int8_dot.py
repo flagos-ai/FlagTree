@@ -99,3 +99,28 @@ def test_int8_dot_bf16_output():
     _int8_dot[(1, 1)](a.npu(), b.npu(), None, y, 1, m, n, k, n, 1, False, False, n, num_warps=1)
     ref = torch.tensor([16908288, -16908288], dtype=torch.int32).repeat(m, n // 2)
     assert torch.equal(y.cpu().int(), ref)
+
+
+def test_int8_dot_accumulation_boundary():
+    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("910B INT32 accumulation boundary")
+    # Even columns sum to 2**31. Odd columns are 128 below that limit.
+    # Observe the Cube loop and a reloaded accumulator separately.
+    k = 1 << 17
+    a = torch.full((16, k), -128, dtype=torch.int8)
+    b = torch.full((k, 16), -128, dtype=torch.int8)
+    b[0, 1::2] = -127
+
+    def run(x, w, init=None):
+        out = torch.empty((16, 16), dtype=torch.int32, device="npu")
+        _int8_dot[(1, 1)](x.contiguous().npu(), w.contiguous().npu(), init, out, 1, 16, 16, x.shape[1], 16, 1, True,
+                          init is not None, 16, 16, num_warps=1, multibuffer=False)
+        return out
+
+    single = run(a, b).cpu()
+    partial = run(a[:, :-64], b[:-64])
+    split = run(a[:, -64:], b[-64:], partial).cpu()
+    exact = a.long() @ b.long()
+    assert torch.equal(partial.cpu().long(), exact - 64 * 128 * 128)
+    assert torch.equal(single.long(), exact.clamp(max=2**31 - 1))
+    assert torch.equal(split, exact.int())

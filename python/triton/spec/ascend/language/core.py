@@ -2013,6 +2013,11 @@ def dot(input, other, acc=None, input_precision=None, allow_tf32=None, max_num_i
     For three-dimensional blocks, `tl.dot` performs the batched matrix product,
     where the first dimension of each block represents the batch dimension.
 
+    On Ascend 910B, signed INT8 inputs use an INT32 accumulator and
+    result. The initial value and every partial sum must fit in INT32.
+    A Cube accumulation can saturate on overflow while adding a reloaded
+    accumulator can wrap. Do not rely on either behavior outside this range.
+
     :param input: The first tensor to be multiplied.
     :type input: 2D or 3D tensor of scalar-type in {:code:`int8`, :code:`float8_e5m2`, :code:`float16`, :code:`bfloat16`, :code:`float32`}
     :param other: The second tensor to be multiplied.
@@ -2067,6 +2072,7 @@ def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None,
 
     For W8A8 on 910B, use signed INT8 tensors and the format string
     `"int8"` for both operands. Each K group produces an INT32 dot.
+    All integer partial sums within each group must fit in INT32.
     The partial is converted to FP32 and multiplied by the product of
     the left and right FP32 scales, accumulating into `acc` in K order.
     Floating scales (FP16, BF16, FP32) are direct multipliers. Byte
