@@ -301,7 +301,7 @@ class HIPBackend(BaseBackend):
     @staticmethod
     def get_codegen_capabilities():
         """Semantic contracts for clients, independent of tuning option names."""
-        return frozenset({"readonly_interleave"})
+        return frozenset({"explicit_warp_specialize", "readonly_interleave"})
 
     def parse_options(self, opts) -> Any:
         opts = dict(opts)
