@@ -97,6 +97,7 @@ jobs:
           python3 -m pytest -s python/test/tle/integration/test_tle_gemm.py
           python3 -m pytest -s python/test/tle/integration/test_tle_topk_smem_fallback.py
           python3 -m pytest -s python/test/tle/unit/test_tle_gpu_local_ptr.py
+          python3 -m pytest -s python/test/tle/unit/test_tle_masked_copy.py
           python3 -m pytest -s python/test/tle/unit/test_tle_gpu_slot.py
           python3 -m pytest -s python/test/tle/unit/test_tle_cumsum.py
           python3 -m pytest -s python/test/tle/unit/test_extract_tile_dynamic_index.py
