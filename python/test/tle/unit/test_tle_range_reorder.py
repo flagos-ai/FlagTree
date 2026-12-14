@@ -129,6 +129,9 @@ def test_ascend_debug_barrier_emits_memory_effect_fence():
     assert "annotation.mark" in ttir
 
 
+# `reorder` is usually a constexpr argument of a kernel. Triton keys constexprs by value, and
+# True == 1 with the same hash, so without the bool-aware key a launch with reorder=1 and one
+# with reorder=True would share the first compiled binary although they are different schedules.
 @triton.jit
 def _copy_loop_launch_key(src, dst, REORDER: tl.constexpr):
     for i in tle.range(0, 16, 1, loop_unroll_factor=4, reorder=REORDER):

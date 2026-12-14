@@ -1286,6 +1286,8 @@ class CodeGenerator(ast.NodeVisitor):
                 for_op.set_attr("tt.num_stages", self.builder.get_int32_attr(num_stages))
             if _unwrap_if_constexpr(loop_unroll_factor) is not None:
                 for_op.set_attr("tt.loop_unroll_factor", self.builder.get_int32_attr(loop_unroll_factor))
+                # flagtree reorder-loop-loads: True moves every unrolled iteration's loads first, an int k >= 1 keeps
+                # them at most k iterations ahead.
                 if reorder and knobs.language.reorder_loop_loads:
                     for_op.set_attr(
                         "tt.reorder",
