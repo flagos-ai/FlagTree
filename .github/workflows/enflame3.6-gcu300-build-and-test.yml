@@ -103,3 +103,8 @@ jobs:
           _FLAGTREE_TEST_DEVICE_AUTOTUNE=1 pytest -s python/test/unit/test_function_autotune.py
           python3 -m pytest third_party/enflame/python/test/unit \
               --ignore=third_party/enflame/python/test/unit/language/test_core.py
+
+          ## tle pipe frontend: mock arch gate rejects cluster scope on gcu300
+          python3 -m pytest \
+              third_party/enflame/python/test/tle/unit/test_tle.py::TestPipeFrontend::test_pipe_cluster_scope_uses_compilation_target_arch \
+              third_party/enflame/python/test/tle/unit/test_tle.py::TestPipeFrontend::test_pipe_cluster_scope_falls_back_to_build_marker_without_arch
