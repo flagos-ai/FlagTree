@@ -2,6 +2,36 @@
 // RUN: triton-opt %s -triton-to-hfusion | FileCheck %s
 
 module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
+  // CHECK-LABEL: tt.func @uniform_signed
+  // CHECK: arith.cmpf ord
+  // CHECK: arith.select
+  // CHECK: arith.maxnumf
+  // CHECK: arith.minnumf
+  // CHECK: arith.fptosi
+  // CHECK: tt.splat
+  // CHECK-NOT: annotation.mark
+  // CHECK: tt.return
+  tt.func @uniform_signed(%x: f32) -> tensor<32xi8> {
+    %byte = arith.fptosi %x : f32 to i8
+    %tile = tt.splat %byte : i8 -> tensor<32xi8>
+    annotation.mark %tile {overflow_mode = "saturate"} : tensor<32xi8>
+    tt.return %tile : tensor<32xi8>
+  }
+
+  // CHECK-LABEL: tt.func @uniform_unsigned
+  // CHECK: arith.maxnumf
+  // CHECK: arith.minnumf
+  // CHECK: arith.fptoui
+  // CHECK: tt.splat
+  // CHECK-NOT: annotation.mark
+  // CHECK: tt.return
+  tt.func @uniform_unsigned(%x: f16) -> tensor<32xi8> {
+    %byte = arith.fptoui %x : f16 to i8
+    %tile = tt.splat %byte : i8 -> tensor<32xi8>
+    annotation.mark %tile {overflow_mode = "saturate"} : tensor<32xi8>
+    tt.return %tile : tensor<32xi8>
+  }
+
   // CHECK-LABEL: tt.func @saturate
   // CHECK-NOT: math.roundeven
   // CHECK: hfusion.cast {{.*}}enable_overflow = false{{.*}}round_mode<rint>{{.*}}tensor<64xf16>{{.*}}tensor<64xi8>

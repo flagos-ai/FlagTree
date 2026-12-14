@@ -402,6 +402,42 @@ struct PackExactHighWord : OpRewritePattern<arith::ShLIOp> {
   }
 };
 
+// Combining a uniform tile moves the conversion before tt.splat, leaving the
+// overflow marker on the tile. Scalar FP-to-int instructions do not saturate.
+static LogicalResult saturateSplat(triton::SplatOp splat,
+                                   annotation::MarkOp mark,
+                                   PatternRewriter &rewriter) {
+  Operation *castOp = splat.getSrc().getDefiningOp();
+  if (!isa_and_nonnull<arith::FPToSIOp, arith::FPToUIOp>(castOp) ||
+      !splat.getSrc().getType().isInteger(8))
+    return failure();
+  Value x = castOp->getOperand(0);
+  auto ty = dyn_cast<FloatType>(x.getType());
+  if (!ty || (!ty.isF16() && !ty.isF32()))
+    return failure();
+  bool isSigned = isa<arith::FPToSIOp>(castOp);
+  rewriter.setInsertionPoint(splat);
+  Location loc = splat.getLoc();
+  auto bound = [&](double value) {
+    return rewriter.create<arith::ConstantOp>(loc,
+                                              rewriter.getFloatAttr(ty, value));
+  };
+  Value ordered =
+      rewriter.create<arith::CmpFOp>(loc, arith::CmpFPredicate::ORD, x, x);
+  x = rewriter.create<arith::SelectOp>(loc, ordered, x, bound(0));
+  x = rewriter.create<arith::MaxNumFOp>(loc, x, bound(isSigned ? -128 : 0));
+  x = rewriter.create<arith::MinNumFOp>(loc, x, bound(isSigned ? 127 : 255));
+  IRMapping mapping;
+  mapping.map(castOp->getOperand(0), x);
+  Value saturated = rewriter.clone(*castOp, mapping)->getResult(0);
+  rewriter.modifyOpInPlace(splat,
+                           [&] { splat.getSrcMutable().assign(saturated); });
+  rewriter.modifyOpInPlace(mark, [&] { mark->removeAttr("overflow_mode"); });
+  if (mark->getAttrs().empty())
+    rewriter.eraseOp(mark);
+  return success();
+}
+
 // tl.cast(..., overflow_mode="saturate") marks the FP-to-byte conversion.
 struct FuseSaturatingByteRound : OpRewritePattern<annotation::MarkOp> {
   using OpRewritePattern::OpRewritePattern;
@@ -410,6 +446,8 @@ struct FuseSaturatingByteRound : OpRewritePattern<annotation::MarkOp> {
     auto mode = mark->getAttrOfType<StringAttr>("overflow_mode");
     if (!mode || mode.getValue() != "saturate" || mark->getNumOperands() != 1)
       return failure();
+    if (auto splat = mark->getOperand(0).getDefiningOp<triton::SplatOp>())
+      return saturateSplat(splat, mark, rewriter);
     auto castOp = mark->getOperand(0).getDefiningOp<arith::FPToSIOp>();
     if (!castOp)
       return failure();

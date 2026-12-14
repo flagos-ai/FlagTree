@@ -245,3 +245,30 @@ def test_fp8_memory_literals(fmt, codes):
         else:
             _fp8_literal[(1, )](src, out, value)
             assert out.cpu().tolist() == [1] + [code] * 31
+
+
+@triton.jit
+def _masked_fp8_literals(src, out, VALUES: tl.constexpr):
+    i = tl.arange(0, 32)
+    for row in tl.static_range(len(VALUES)):
+        x = tl.load(src + i, i < 16, other=VALUES[row])
+        tl.store(out + row * 32 + i, x.to(tl.uint8, bitcast=True))
+
+
+@pytest.mark.parametrize("fmt", list(FP8_FORMATS), ids=str)
+def test_masked_fp8_literals(fmt):
+    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("910B FP8 storage")
+    values = (1., 1.5, -1.5, 128., 1.0625, 1.1875, 2.**-16, -2.**-30, -0.)
+    finite = [(i, _fp8_value(i, fmt)) for i in range(128) if math.isfinite(_fp8_value(i, fmt))]
+    unsigned_zero = fmt in (tl.float8e4b8, tl.float8e5b16)
+    expected = []
+    for value in values:
+        code, _ = min(finite, key=lambda item: (abs(item[1] - abs(value)), item[0] % 2, item[0]))
+        if (code or not unsigned_zero) and math.copysign(1., value) < 0:
+            code |= 128
+        expected.append([0] * 16 + [code] * 16)
+    src = triton.reinterpret(torch.zeros(32, dtype=torch.uint8, device="npu"), fmt)
+    out = torch.empty((len(values), 32), dtype=torch.uint8, device="npu")
+    _masked_fp8_literals[(1, )](src, out, values)
+    assert torch.equal(out.cpu(), torch.tensor(expected, dtype=torch.uint8))

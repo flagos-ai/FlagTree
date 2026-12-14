@@ -224,8 +224,9 @@ def test_float_to_int8_overflow_modes(src_dtype, use_extension):
         limit = torch.tensor(2.**31, dtype=src_dtype)
         below = torch.nextafter(limit, torch.zeros_like(limit))
         above = torch.nextafter(limit, torch.full_like(limit, torch.inf))
-        src = torch.cat((src, torch.stack(
-            (below, limit, above, -below, -limit, -above, limit * 2, -limit * 2)).repeat(2)))
+        src = torch.cat((src, torch.stack((below, limit, above, -below, -limit, -above, limit * 2, -limit * 2)),
+                         torch.tensor([x * sign for x in (2.**30 + 128, 2.**33, 2.**40, 2.**50) for sign in (-1., 1.)],
+                                      dtype=src_dtype)))
     saturated = torch.empty(src.shape, dtype=torch.int8, device="npu")
     truncated = torch.empty_like(saturated)
     _cast_integer_modes[(1, )](src.npu(), saturated, truncated, src.numel(), use_extension)
@@ -234,6 +235,33 @@ def test_float_to_int8_overflow_modes(src_dtype, use_extension):
     assert torch.equal(saturated.cpu(), expected)
     wrapped = [((int(x) + 128) % 256 - 128) if np.isfinite(x) else 0 for x in f32.tolist()]
     assert torch.equal(truncated.cpu(), torch.tensor(wrapped, dtype=torch.int8))
+
+
+@triton.jit
+def _uniform_byte_cast(src, dst, BLOCK: tl.constexpr, CONSTANT: tl.constexpr):
+    i = tl.arange(0, BLOCK)
+    if CONSTANT:
+        x = tl.full((BLOCK, ), -129, src.dtype.element_ty)
+    else:
+        x = tl.broadcast_to(tl.load(src + tl.program_id(0)), (BLOCK, ))
+    tl.store(dst + tl.program_id(0) * BLOCK + i, x.to(dst.dtype.element_ty, overflow_mode="saturate"))
+
+
+@pytest.mark.parametrize(
+    "src_dtype,dst_dtype,values",
+    [(torch.int32, torch.int8, [-129, 128]),
+     (torch.float16, torch.int8, [-129., 128., -float("inf"), float("inf"),
+                                  float("nan")]), (torch.int8, torch.uint8, [-128, 127])])
+def test_saturating_uniform_byte(src_dtype, dst_dtype, values):
+    src = torch.tensor(values, dtype=src_dtype)
+    out = torch.empty((src.numel(), 32), dtype=dst_dtype, device="npu")
+    bounds = torch.iinfo(dst_dtype)
+    _uniform_byte_cast[(src.numel(), )](src.npu(), out, 32, False)
+    expected = src.float().nan_to_num(nan=0.).clamp(bounds.min, bounds.max).to(dst_dtype)
+    assert torch.equal(out.cpu(), expected[:, None].expand_as(out))
+    if dst_dtype == torch.int8:
+        _uniform_byte_cast[(src.numel(), )](src.npu(), out, 32, True)
+        assert torch.equal(out.cpu(), torch.full(out.shape, -128, dtype=torch.int8))
 
 
 def test_float_to_int32_saturation_diagnostic():
