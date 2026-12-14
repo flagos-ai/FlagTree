@@ -23,9 +23,6 @@ void runMembarAnalysis(
     ModuleAllocation &allocation, const PhysicalSharedRegions &sharedRegions,
     llvm::function_ref<bool(Operation *, Operation *)> additionalFilter = {});
 
-// A proved same-iteration WAR on disjoint slots in one async ring.
-bool hasAlternatingSlotWAR(Operation *before, Operation *after);
-
 // Private gfx936 diagnostic. Prove a narrowly shaped synchronous two-slot CF
 // loop immediately before membar, synchronize its unique preheader, and return
 // only its exact LocalLoad -> LocalStore WAR pairs. No global state or IR

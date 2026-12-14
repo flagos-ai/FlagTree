@@ -157,15 +157,17 @@ bool hasOnlyTwoSlotTileViews(ttg::LocalAllocOp root, Block *entry, Block *body,
          (!registerDrain || deallocs == 1);
 }
 
-// Prove only a same-iteration WAR between full planes of one ring
-// allocation, including a shifted descriptor queue. The existing head
-// publication barrier must remain: next iteration reuses the slot read by the
-// previous iteration.
-bool filterAlternatingSlotWAR(Operation *before, Operation *after) {
+// Prove disjoint full planes within one iteration of an async ring.
+// The head publication barrier still protects reuse across iterations.
+bool filterAlternatingSlotAccesses(Operation *before, Operation *after) {
   auto read = dyn_cast<ttg::LocalLoadOp>(before);
   auto copy = dyn_cast<hcugpu::BufferLoadToLocalOp>(after);
+  if (!read || !copy) {
+    read = dyn_cast<ttg::LocalLoadOp>(after);
+    copy = dyn_cast<hcugpu::BufferLoadToLocalOp>(before);
+  }
   if (!read || !copy || !read.getToken() ||
-      read->getBlock() != copy->getBlock() || !read->isBeforeInBlock(copy))
+      read->getBlock() != copy->getBlock())
     return false;
   auto mod = before->getParentOfType<ModuleOp>();
   auto target = mod->getAttrOfType<StringAttr>("ttg.target");
@@ -198,7 +200,7 @@ bool filterAlternatingSlotWAR(Operation *before, Operation *after) {
       !isI32Constant(wrap.getFalseValue(), 0) ||
       !isIncrementByOne(wrap.getTrueValue(), counter))
     return false;
-  Block *header = desc.getOwner(), *body = before->getBlock();
+  Block *header = desc.getOwner(), *body = read->getBlock();
   auto func = dyn_cast<triton::FuncOp>(header->getParentOp());
   if (!func || func.getBody().empty())
     return false;
@@ -287,7 +289,7 @@ bool filterAlternatingSlotWAR(Operation *before, Operation *after) {
            : ttg::LocalBarrierOp{};
   if (!wait || wait->getBlock() != body ||
       (slots == 2 && wait.getNumInst() != 0) || !barrier ||
-      !barrier->isBeforeInBlock(read))
+      !barrier->isBeforeInBlock(read) || !barrier->isBeforeInBlock(copy))
     return false;
   for (Operation &op : *body) {
     if (&op == wait.getOperation())
@@ -315,10 +317,9 @@ bool filterAlternatingSlotWAR(Operation *before, Operation *after) {
     return false;
   // Same physical full-plane stride as common getFullSlotInterval and
   // MemDescIndex lowering. read=(counter+readPhase)%slots, write=counter+1.
-  // Only this same-iteration WAR pair is disjoint. The head LDS barrier above
-  // still completes every prior-iteration read before slot reuse. Partial VM
-  // waits are unchanged: publication RAW and every other effect retain their
-  // original handling. No async token is treated as a reverse-WAR exemption.
+  // Either order is safe within this iteration. The publication barrier above
+  // still completes prior-iteration reads before reuse and publishes the
+  // matching async copies before they can be consumed.
   return true;
 }
 
@@ -832,10 +833,6 @@ prepareAsyncSlotPrefetchWAR(ModuleOp mod) {
   return allocations == 2 ? pairs : decltype(pairs){};
 }
 
-bool hasAlternatingSlotWAR(Operation *before, Operation *after) {
-  return filterAlternatingSlotWAR(before, after);
-}
-
 void prepareMembarAnalysis(ModuleOp mod, bool annotateAsyncLoads) {
   if (annotateAsyncLoads)
     annotateLocalLoadsSyncedViaAsyncWait(mod);
@@ -855,6 +852,7 @@ void runMembarAnalysis(
     // prove that this particular copy has completed or that its slot is free.
     return (isLDSBarrierOp(before) && isLDSBarrierOp(after)) ||
            sharedRegions.disjoint(before, after) ||
+           filterAlternatingSlotAccesses(before, after) ||
            (additionalFilter && additionalFilter(before, after));
   };
   ModuleMembarAnalysis analysis(&allocation, filter);

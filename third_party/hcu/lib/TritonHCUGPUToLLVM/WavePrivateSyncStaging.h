@@ -508,7 +508,7 @@ public:
       return a != accesses.end() && b != accesses.end() &&
              (a->second == b->second ||
               sameWavePartition(a->second, b->second));
-    return mlir::triton::HCU::hasAlternatingSlotWAR(before, after);
+    return false;
   }
 
   void prepare() {
