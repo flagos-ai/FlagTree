@@ -1345,7 +1345,7 @@ class pipe_value(tl.base_value):
     def wait_drained(self, _semantic: TLESemantic | None = None):
         if self.one_shot:
             raise ValueError("tle.pipe one_shot pipes do not support wait_drained")
-        _semantic.builder.create_pipe_drain(self.identity, self._field_handles(), self.capacity, self.scope,
+        _semantic.builder.create_pipe_drain(self.identity, self._field_handles(_semantic), self.capacity, self.scope,
                                             self._ir_name(), self._field_names())
 
 
