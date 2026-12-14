@@ -327,6 +327,8 @@ convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
     if (!op->hasAttr("metax.auto_shared_layout"))
       alloc->setAttr("tle.gpu_layout", memDescType->getEncoding());
 #endif
+    if (Attribute alignment = op->getAttr("alignment"))
+      alloc->setAttr("alignment", alignment);
     mapped[op.getResult()] = alloc;
     eraseOps.push_back(op);
     return WalkResult::advance();
