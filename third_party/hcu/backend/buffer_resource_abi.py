@@ -8,7 +8,8 @@ import subprocess
 from triton.runtime.errors import HSACOError
 
 _RESOURCE_INTRINSIC = "llvm.amdgcn.make.buffer.rsrc.p8.p1"
-_PROBE = """+target triple = "amdgcn-amd-amdhsa"
+_PROBE = """
+target triple = "amdgcn-amd-amdhsa"
 declare ptr addrspace(8) @{intrinsic}(ptr addrspace(1), i16, {count}, i32)
 declare i32 @llvm.amdgcn.raw.ptr.buffer.load.i32(ptr addrspace(8), i32, i32, i32 immarg)
 

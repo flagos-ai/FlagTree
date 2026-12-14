@@ -156,6 +156,7 @@ def test_buffer_resource_abi_checks_the_selected_tools(monkeypatch, clang_widths
     from types import SimpleNamespace
 
     def run(command, *, input, capture_output, text):
+        assert input.lstrip().startswith('target triple = "amdgcn-amd-amdhsa"')
         widths = clang_widths if command[0] == "/clang" else linker_widths
         width = 64 if "(ptr addrspace(1), i16, i64, i32)" in input else 32
         return SimpleNamespace(returncode=0 if width in widths else 1, stderr="incorrect argument type")
