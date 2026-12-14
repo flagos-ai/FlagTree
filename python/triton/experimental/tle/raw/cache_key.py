@@ -95,7 +95,7 @@ def compute_tle_raw_source_cache_key(
     *,
     edsl: Any | None = None,
 ) -> str:
-    """Hash @dialect kwargs plus the contents of referenced source files."""
+    """Hash @dialect options, source files and built-in compiler headers."""
     normalized = _normalize_dialect_kwargs(dialect_kwargs)
     hasher = hashlib.sha256()
     hasher.update(_serialize_dialect_kwargs(normalized).encode())
@@ -110,6 +110,14 @@ def compute_tle_raw_source_cache_key(
         if inline_source is not None:
             hasher.update(b"inline_edsl_source")
             hasher.update(inline_source.encode())
+
+    from .cpp import RAW_INCLUDE
+
+    # Hash relative names and contents so relocating the package is harmless.
+    for header in sorted(RAW_INCLUDE.rglob("*.hpp")):
+        hasher.update(header.relative_to(RAW_INCLUDE).as_posix().encode())
+        hasher.update(b"\0")
+        hasher.update(hashlib.sha256(header.read_bytes()).digest())
 
     return hasher.hexdigest()
 
