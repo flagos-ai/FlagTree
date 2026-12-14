@@ -35,9 +35,15 @@ def _gather_dtype_suffix(src, index, tile_size, cols, out, op_name):
                 raise TypeError(f"{op_name} requires a 2D block pointer for {name}")
         if index.dtype.element_ty.shape[1] != 1:
             raise ValueError(f"{op_name} requires an (N, 1) INT32 index block")
-        if len(out.shape) != 2:
-            raise ValueError(f"{op_name} requires a 2D INT8 output tile")
-        rows, width = out.type.shape
+        if len(out.shape) == 2:
+            rows, width = out.type.shape
+        elif op_name == "gather_gm_to_l1" and len(out.shape) == 4:
+            blocks, row_blocks, inner_rows, c0 = out.type.shape
+            if (inner_rows, c0) != (16, 32):
+                raise ValueError("INT8 L1 gather requires NZ inner dimensions [16, 32]")
+            rows, width = row_blocks * inner_rows, blocks * c0
+        else:
+            raise ValueError(f"{op_name} received an invalid INT8 output shape {out.type.shape}")
         max_rows = min(rows, index.dtype.element_ty.shape[0])
         max_cols = min(width, src.dtype.element_ty.shape[1])
         if op_name == "gather_gm_to_l1":
@@ -133,10 +139,9 @@ class gather_gm_to_l1:
      *   D: number of int8/fp16/bf16 elements in each source row.
      *
      * Outputs:
-     *   out: logical 2D tile packed as a 4D L1/CBUF tensor (same dtype as
-     *     src), corresponding to dst in the C++ ABI; the gathered result is
-     *     written into this tensor directly and it is returned on the Python
-     *     side.
+     *   out: logical 2D tile for ordinary dot or a packed INT8 L1 tile
+     *     [column_blocks, row_blocks, 16, 32] for rank-4 MMAD. The dtype
+     *     must match src. The operation returns the gathered tile.
      */
     """
 
@@ -146,6 +151,8 @@ class gather_gm_to_l1:
 
     def __init__(self, src, index, tile_size, D, out=None):
         suffix = _gather_dtype_suffix(src, index, tile_size, D, out, "gather_gm_to_l1")
+        if suffix == "i8":
+            self.arg_type.update(tile_size=tl.int64, D=tl.int64)
         self.symbol = "custom_gather_gm_to_l1_" + suffix
         self.bitcode = CUSTOM_OPS_BITCODE
 
