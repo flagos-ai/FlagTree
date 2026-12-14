@@ -479,7 +479,7 @@ def remote(
     coopkind=None,             # FlagCX put/get 可选 "thread" | "warp" | "block" 或 GroupKind
                                # 缺省为 GroupKind.BLOCK
     context_id=0,              # FlagCX put/get 可选 [0, INT32_MAX] 内的编译期整数，缺省为 0
-    mode=None,                 # "transfer" 为 device 路径显式选择 FlagCX put/get
+    mode=None,                 # "copy" 为 device 路径显式选择 FlagCX put/get
 ):
     """
     cluster 指针输入返回 cluster remote pointer，buffered_tensor 输入返回
@@ -524,7 +524,7 @@ scatter_ptrs = (remote_base +
 tl.store(scatter_ptrs, values, mask=scatter_row_mask & col_mask)
 ```
 
-在 NVIDIA 后端，设置 `FLAGCX_LOAD=ON` 或显式传入 `mode="transfer"`，可将 `space="device"` 上配对的 `tl.load` / `tl.store` 编译为节点内 FlagCX put/get。`shard_id` 使用节点内 rank，元素偏移加在返回的指针上。拷贝遵循下文 node 路径的连续区间和 load/store 配对约束。
+在 NVIDIA 后端，设置 `FLAGCX_LOAD=ON` 或显式传入 `mode="copy"`，可将 `space="device"` 上配对的 `tl.load` / `tl.store` 编译为节点内 FlagCX put/get。`shard_id` 使用节点内 rank，元素偏移加在返回的指针上。拷贝遵循下文 node 路径的连续区间和 load/store 配对约束。
 
 ###### Node 路径（node 间通信，FlagCX/RDMA）
 

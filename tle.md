@@ -497,7 +497,7 @@ def remote(
     coopkind=None,             # optional for FlagCX put/get, one of "thread" | "warp" | "block" or GroupKind
                                # defaults to GroupKind.BLOCK
     context_id=0,              # optional for FlagCX put/get, compile-time int in [0, INT32_MAX], default 0
-    mode=None,                 # "transfer" explicitly selects FlagCX put/get for device space
+    mode=None,                 # "copy" explicitly selects FlagCX put/get for device space
 ):
     """
     For cluster, a pointer input returns a cluster remote pointer and a buffered_tensor
@@ -543,7 +543,7 @@ scatter_ptrs = (remote_base +
 tl.store(scatter_ptrs, values, mask=scatter_row_mask & col_mask)
 ```
 
-On the NVIDIA backend, set `FLAGCX_LOAD=ON` or pass `mode="transfer"` to compile a paired `tl.load` and `tl.store` in `space="device"` into an intra-node FlagCX put/get. Use a node-local rank for `shard_id` and add element offsets to the returned pointer. The copy follows the same contiguous-range and load/store pairing constraints as the node path below.
+On the NVIDIA backend, set `FLAGCX_LOAD=ON` or pass `mode="copy"` to compile a paired `tl.load` and `tl.store` in `space="device"` into an intra-node FlagCX put/get. Use a node-local rank for `shard_id` and add element offsets to the returned pointer. The copy follows the same contiguous-range and load/store pairing constraints as the node path below.
 
 ###### Node Path (inter-node communication, FlagCX/RDMA)
 

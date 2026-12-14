@@ -74,11 +74,11 @@ def _compile(kernel, signature, *, target, emit_llir=False, **constants):
 
 
 @pytest.mark.parametrize("space,mode,flagcx_load,context_id,order,order_value", [
-    ("device", "transfer", None, None, None, 0),
-    ("device", "transfer", "OFF", 2, tle.MemoryOrder.RELEASE, 2),
+    ("device", "copy", None, None, None, 0),
+    ("device", "copy", "OFF", 2, tle.MemoryOrder.RELEASE, 2),
     ("device", None, "ON", None, None, 0),
     ("node", None, "ON", 3, "acquire", 1),
-    ("node", "transfer", None, 1, "acq_rel", 3),
+    ("node", "copy", None, 1, "acq_rel", 3),
 ])
 @pytest.mark.parametrize("is_put", [True, False], ids=["put", "get"])
 def test_transfer_fusion(target, space, mode, flagcx_load, context_id, order, order_value, is_put, monkeypatch):
@@ -143,10 +143,12 @@ def test_flagcx_load_separates_jit_cache_entries(target, monkeypatch):
 
 
 @pytest.mark.parametrize("space,mode,offset,order,error", [
-    ("device", "pointer", None, None, "mode must be None or"),
-    ("cluster", "transfer", None, None, "cluster space does not support"),
-    ("device", "transfer", 0, None, "in transfer mode does not accept offset"),
-    ("device", None, 2, "release", r"does not accept transfer-only argument\(s\): order"),
+    ("device", "pointer", None, None, 'mode must be None or "copy"'),
+    ("device", "transfer", None, None, 'mode must be None or "copy"'),
+    ("device", "direct", None, None, 'mode must be None or "copy"'),
+    ("cluster", "copy", None, None, "cluster space does not support"),
+    ("device", "copy", 0, None, "in copy mode does not accept offset"),
+    ("device", None, 2, "release", r"does not accept copy-only argument\(s\): order"),
     ("node", None, None, "invalid", "order must be"),
 ])
 def test_invalid_remote_mode_arguments(target, space, mode, offset, order, error):
@@ -156,7 +158,7 @@ def test_invalid_remote_mode_arguments(target, space, mode, offset, order, error
 
 def test_device_transfer_requires_a_paired_copy(target, capfd):
     with pytest.raises(RuntimeError, match="PassManager::run failed"):
-        _compile(_remote_access, {"buffer": "*fp32"}, target=target, SPACE="device", MODE="transfer", OFFSET=None)
+        _compile(_remote_access, {"buffer": "*fp32"}, target=target, SPACE="device", MODE="copy", OFFSET=None)
     assert "could not fuse device remote pointer" in capfd.readouterr().err
 
 
@@ -164,7 +166,7 @@ def test_device_transfer_rejects_strided_copy(target, capfd):
     with pytest.raises(RuntimeError, match="PassManager::run failed"):
         _compile(_transfer,
                  {"buffer": "*fp32", "peer": "i32", "src_offset": "i64", "dst_offset": "i64", "valid_n": "i32"},
-                 target=target, SPACE="device", MODE="transfer", IS_PUT=True, CONTEXT_ID=None, BLOCK_SIZE=16, STRIDE=2)
+                 target=target, SPACE="device", MODE="copy", IS_PUT=True, CONTEXT_ID=None, BLOCK_SIZE=16, STRIDE=2)
     assert "must use a scalar offset plus a contiguous" in capfd.readouterr().err
 
 
@@ -191,7 +193,7 @@ def _run_two_gpu_test():
             torch.cuda.synchronize()
             dist.barrier()
 
-            _transfer[(1, )](buffer, peer, src_offset, dst_offset, valid_n, ctx, SPACE="device", MODE="transfer",
+            _transfer[(1, )](buffer, peer, src_offset, dst_offset, valid_n, ctx, SPACE="device", MODE="copy",
                              IS_PUT=is_put, CONTEXT_ID=None, BLOCK_SIZE=block_size, ORDER=order)
             torch.cuda.synchronize()
             dist.barrier()

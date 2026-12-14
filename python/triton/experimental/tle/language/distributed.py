@@ -1677,7 +1677,7 @@ def _create_transfer_remote_pointer(ctx, shard_id, scope, space, dtype, coopkind
                                     _semantic) -> tl.tensor:
     from triton.runtime import DistributedRtContext
     if dtype is None:
-        raise TypeError(f'tle.remote(..., space="{space}") in transfer mode requires dtype')
+        raise TypeError(f'tle.remote(..., space="{space}") in copy mode requires dtype')
 
     ctx = tl._unwrap_if_constexpr(ctx)
     if not isinstance(ctx, DistributedRtContext):
@@ -1741,7 +1741,7 @@ def remote(
       should then use `tle.gpu.local_ptr(...)` to materialize remote pointers.
     - tl.tensor shared-memory pointer (scalar or tensor): returns remote
       pointer directly.
-    - DistributedRtContext in transfer mode: returns a global pointer marker
+    - DistributedRtContext in copy mode: returns a global pointer marker
       consumed by a direct `tl.load`/`tl.store` copy pattern.
 
     `shard_id` is the target block id inside the current thread block cluster.
@@ -1749,9 +1749,9 @@ def remote(
     dimensions are inferred from that mesh and this mode requires `num_ctas=1`
     (one program maps to one block).
 
-    Transfer mode is selected by `space="node"`. For `space="device"`, use
-    `mode="transfer"` or set `FLAGCX_LOAD=ON` on the NVIDIA backend.
-    In transfer mode, `tensor` must be the registered-memory
+    Copy mode is selected by `space="node"`. For `space="device"`, use
+    `mode="copy"` or set `FLAGCX_LOAD=ON` on the NVIDIA backend.
+    In copy mode, `tensor` must be the registered-memory
     `DistributedRtContext` created by `create_dist_tensor`. A load from the local
     buffer followed by a store through the returned pointer performs a put.
     Loading through the returned pointer and storing to the local buffer performs
@@ -1773,14 +1773,14 @@ def remote(
     path. `shard_id` is a world rank for node space and a node-local rank for
     device space. A compile-time mesh coordinate requires `scope=device_mesh`.
 
-    In transfer mode, `order` sets the FlagCX put/get memory order. It accepts
+    In copy mode, `order` sets the FlagCX put/get memory order. It accepts
     a compile-time `MemoryOrder` or a string (`"relaxed"`, `"acquire"`,
     `"release"`, `"acq_rel"` or `"acqrel"`). The default is `"relaxed"`.
     On the FlagCX peer-to-peer path, `"release"` and `"acq_rel"` fence before
     a put, and `"acquire"` and `"acq_rel"` fence after a get. The network path
     uses FlagCX's transport ordering.
 
-    Use pointer arithmetic for offsets in transfer mode. For direct device
+    Use pointer arithmetic for offsets in copy mode. For direct device
     pointer access, `offset` is the required remote-memory element offset and
     may be a Python `int` or scalar integer `tl.tensor`.
     """
@@ -1791,18 +1791,18 @@ def remote(
         raise ValueError(f"space must be 'cluster', 'chiplet', 'device', or 'node', got {space!r}")
     mode = tl._unwrap_if_constexpr(mode)
     if mode is not None:
-        if not isinstance(mode, str) or mode != "transfer":
-            raise ValueError('mode must be None or "transfer"')
+        if not isinstance(mode, str) or mode != "copy":
+            raise ValueError('mode must be None or "copy"')
         if space not in ("device", "node"):
-            raise ValueError(f'{space} space does not support mode="transfer"')
+            raise ValueError(f'{space} space does not support mode="copy"')
     shard_id = _unwrap_remote_shard_id(shard_id)
     scope = tl._unwrap_if_constexpr(scope)
     offset = tl._unwrap_if_constexpr(offset)
     order = tl._unwrap_if_constexpr(order)
-    if (space == "node" or mode == "transfer"
+    if (space == "node" or mode == "copy"
             or (space == "device" and getattr(_semantic.builder.options, "flagcx_load", False))):
         if offset is not None:
-            raise TypeError(f'tle.remote(..., space="{space}") in transfer mode does not accept offset; '
+            raise TypeError(f'tle.remote(..., space="{space}") in copy mode does not accept offset; '
                             'add element offsets to the returned pointer')
         remote_ptr = _create_transfer_remote_pointer(tensor, shard_id, scope, space, dtype, coopkind, context_id, order,
                                                      _semantic)
@@ -1816,7 +1816,7 @@ def remote(
     if order is not None:
         transfer_only_args.append("order")
     if transfer_only_args:
-        raise TypeError(f'{space} space does not accept transfer-only argument(s): '
+        raise TypeError(f'{space} space does not accept copy-only argument(s): '
                         f'{", ".join(transfer_only_args)}')
     if scope is not None and not isinstance(scope, device_mesh):
         raise TypeError(f"scope must be device_mesh or None, got {type(scope).__name__}")
