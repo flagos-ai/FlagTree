@@ -296,9 +296,13 @@ def _tle_warp_specialize_role_copy(A, C, D):
 
 
 @triton.jit
-def _tle_warp_specialize_shared_producer(A, owner):
+def _tle_warp_specialize_shared_producer(A, owner, ASYNC: tl.constexpr):
     i = tl.arange(0, 256)
-    owner.slot(0).store(tl.load(A + i))
+    if ASYNC:
+        value = tl.load(A + i)
+    else:
+        value = tle.load(A + i, is_async=False)
+    owner.slot(0).store(value)
     _tle_warp_specialize_cta_phase()
     _tle_warp_specialize_cta_phase()
 
@@ -313,12 +317,12 @@ def _tle_warp_specialize_shared_consumer(C, owner):
 
 
 @triton.jit
-def _tle_warp_specialize_role_shared_round(A, C):
+def _tle_warp_specialize_role_shared_round(A, C, ASYNC: tl.constexpr):
     # Existing HCU-compatible default chart for this interface probe only.
     # Production GEMM still needs backend-selected operand/shared layouts.
     owner = tle.gpu.alloc([1, 256], A.dtype.element_ty, nv_mma_shared_layout=False)
     tle.gpu.warp_specialize(
-        [(_tle_warp_specialize_shared_consumer, (C, owner)), (_tle_warp_specialize_shared_producer, (A, owner))],
+        [(_tle_warp_specialize_shared_consumer, (C, owner)), (_tle_warp_specialize_shared_producer, (A, owner, ASYNC))],
         [4],
         [32],
     )
@@ -379,9 +383,10 @@ def test_partition_local_warp_layout(main, worker):
     assert kernel.metadata.shared == 0
 
 
-def test_direct_lds_indexes_stay_in_isolated_worker():
-    kernel = _tle_warp_specialize_compile_role(_tle_warp_specialize_role_shared_round, 8)
-    assert "hcug.buffer_load_to_local" in kernel.asm["ttgir"]
+@pytest.mark.parametrize("use_async", (True, False))
+def test_direct_lds_indexes_stay_in_isolated_worker(use_async):
+    kernel = _tle_warp_specialize_compile_role(_tle_warp_specialize_role_shared_round, 8, dict(ASYNC=use_async))
+    assert ("hcug.buffer_load_to_local" in kernel.asm["ttgir"]) == use_async
     assert kernel.metadata.num_warps == 12
     assert kernel.metadata.shared == 1024
 

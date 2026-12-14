@@ -57,18 +57,6 @@ static Value stripConvertLayouts(Value value) {
   return current;
 }
 
-static Value stripStoreValueWrappers(Value value) {
-  Value current = value;
-  while (true) {
-    if (auto cvt = current.getDefiningOp<ttg::ConvertLayoutOp>()) {
-      current = cvt.getSrc();
-      continue;
-    }
-    break;
-  }
-  return current;
-}
-
 static bool isGlobalPointerTensor(Value value) {
   auto tensorTy = dyn_cast<RankedTensorType>(value.getType());
   if (!tensorTy)
@@ -290,27 +278,38 @@ static Value createSubviewForStore(OpBuilder &builder, Location loc,
                                         match.offsets);
 }
 
-static std::optional<AsyncStoreCandidate>
-matchAsyncStoreCandidate(triton::StoreOp store) {
-  Value strippedStoreValue = stripStoreValueWrappers(store.getValue());
-  auto load = strippedStoreValue.getDefiningOp<tt::LoadOp>();
+static tt::LoadOp matchAsyncLoad(Value value) {
+  while (auto cvt = value.getDefiningOp<ttg::ConvertLayoutOp>()) {
+    if (!value.hasOneUse())
+      return {};
+    value = cvt.getSrc();
+  }
+  auto load = value.getDefiningOp<tt::LoadOp>();
   if (!load || !load->hasOneUse())
-    return std::nullopt;
+    return {};
   if (load.getIsVolatile())
-    return std::nullopt;
+    return {};
   // An explicit synchronous load must keep its policy even when its only
   // consumer is a store into shared memory. Unannotated copy idioms remain
   // eligible for the existing automatic fusion.
   if (auto asyncAttr = load->getAttrOfType<BoolAttr>("tt.load.async");
       asyncAttr && !asyncAttr.getValue())
-    return std::nullopt;
+    return {};
   // cp.async zero-fills bytes, not floating values. Preserve signed zero and
   // nonzero fills, while recognizing bytewise zero through layout changes.
   if (load.getOther() && !hasZeroFillBits(load.getOther()))
-    return std::nullopt;
+    return {};
   if (!isa<RankedTensorType>(load.getType()))
-    return std::nullopt;
+    return {};
   if (!isGlobalPointerTensor(load.getPtr()))
+    return {};
+  return load;
+}
+
+static std::optional<AsyncStoreCandidate>
+matchAsyncStoreCandidate(triton::StoreOp store) {
+  auto load = matchAsyncLoad(store.getValue());
+  if (!load)
     return std::nullopt;
   auto match = matchStaticSubviewMemDesc(store);
   if (!match)
@@ -425,6 +424,42 @@ static void eraseDeadStoreValueWrappers(Value originalStoreValue,
   load.erase();
 }
 
+static Value emitAsyncCopyForStore(OpBuilder &builder, Operation *store,
+                                   tt::LoadOp load, Value dest) {
+  auto copy = builder.create<ttg::AsyncCopyGlobalToLocalOp>(
+      store->getLoc(), load.getPtr(), dest, load.getMask(), load.getOther(),
+      load.getCache(), load.getEvict(), load.getIsVolatile());
+  copy->setAttr(kTleLocalPointerAsyncStoreAttr, builder.getUnitAttr());
+  if (Attribute plan = store->getAttr(kCopyPlanAttr))
+    copy->setAttr(kCopyPlanAttr, plan);
+  return copy.getToken();
+}
+
+// CommonIR produces descriptor stores directly. Fuse the full copy while the
+// intervening operations still prove that moving the load to the store is safe.
+static void fuseDescriptorStore(ttg::LocalStoreOp store) {
+  Value src = store.getSrc();
+  auto load = matchAsyncLoad(src);
+  if (!load || load->getBlock() != store->getBlock() ||
+      !load->isBeforeInBlock(store))
+    return;
+  auto dest = cast<ttg::MemDescType>(store.getDst().getType());
+  auto type = cast<RankedTensorType>(load.getType());
+  if (dest.getShape() != type.getShape() ||
+      dest.getElementType() != type.getElementType())
+    return;
+  for (Operation *op = load->getNextNode(); op != store; op = op->getNextNode())
+    if (!canInterleaveBeforeGroupedWait(op))
+      return;
+
+  OpBuilder builder(store);
+  Value token = emitAsyncCopyForStore(builder, store, load, store.getDst());
+  auto commit = builder.create<ttg::AsyncCommitGroupOp>(store.getLoc(), token);
+  builder.create<ttg::AsyncWaitOp>(store.getLoc(), commit.getResult(), 0);
+  store.erase();
+  eraseDeadStoreValueWrappers(src, load);
+}
+
 static void rewriteAsyncStoreGroup(ArrayRef<AsyncStoreCandidate *> group) {
   if (group.empty())
     return;
@@ -436,15 +471,8 @@ static void rewriteAsyncStoreGroup(ArrayRef<AsyncStoreCandidate *> group) {
     OpBuilder builder(store);
     Value dst =
         createSubviewForStore(builder, store.getLoc(), candidate->match);
-    auto asyncCopy = builder.create<ttg::AsyncCopyGlobalToLocalOp>(
-        store.getLoc(), candidate->load.getPtr(), dst,
-        candidate->load.getMask(), candidate->load.getOther(),
-        candidate->load.getCache(), candidate->load.getEvict(),
-        candidate->load.getIsVolatile());
-    asyncCopy->setAttr(kTleLocalPointerAsyncStoreAttr, builder.getUnitAttr());
-    if (Attribute plan = store->getAttr(kCopyPlanAttr))
-      asyncCopy->setAttr(kCopyPlanAttr, plan);
-    tokens.push_back(asyncCopy.getToken());
+    tokens.push_back(
+        emitAsyncCopyForStore(builder, store, candidate->load, dst));
   }
 
   bool pipeCommitsTrackCopies = markPipeCommitsForAsyncCopies(group);
@@ -467,6 +495,9 @@ class OptimizeLocalPointerAsyncStoresPass
     : public impl::TritonTleOptimizeLocalPointerAsyncStoresBase<
           OptimizeLocalPointerAsyncStoresPass> {
   void runOnOperation() override {
+    getOperation().walk(
+        [](ttg::LocalStoreOp store) { fuseDescriptorStore(store); });
+
     ModuleOp module = getOperation();
 
     SmallVector<Operation *> orderedStores;
