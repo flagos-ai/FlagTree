@@ -4,8 +4,11 @@
 from types import SimpleNamespace
 
 import pytest
+import triton
 import triton.language as tl
 import triton.experimental.tle as tle
+from triton._filecheck import run_parser
+from triton.backends.compiler import GPUTarget
 
 
 class _FakeHandle:
@@ -48,3 +51,27 @@ def test_mesh_shared_rejects_tmem_buffer():
     with pytest.raises(ValueError, match="supports only smem"):
         tle.language.gpu.gcu.mesh_shared(buffer, _semantic=semantic)
     assert buffer.handle.attrs == {}
+
+
+@triton.jit
+def _mesh_shared_frontend_kernel():
+    buf = tle.gpu.alloc([16], tl.float32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    tle.gpu.gcu.mesh_shared(buf)
+
+
+@pytest.mark.skip_if_tle_unsupported("gpu.alloc", "gpu.gcu.mesh_shared")
+@pytest.mark.parametrize("common_ir", [False, True])
+def test_mesh_shared_frontend_ir(monkeypatch, common_ir):
+    from triton.experimental.tle.language.gpu import semantic as gpu_semantic
+
+    monkeypatch.setattr(gpu_semantic, "COMMON_IR_ENABLED", common_ir)
+    module = run_parser(_mesh_shared_frontend_kernel, target=GPUTarget("gcu", "gcu400", 64))
+    ir = module.str_nodebug()
+    if common_ir:
+        assert "tile.alloc" in ir
+        assert "ttg.local_alloc" not in ir
+    else:
+        assert "ttg.local_alloc" in ir
+        assert "tile.alloc" not in ir
+    alloc_line = next(line for line in ir.splitlines() if "gcu_tle.mesh_shared" in line)
+    assert "gcu_tle.mesh_shared = true" in alloc_line

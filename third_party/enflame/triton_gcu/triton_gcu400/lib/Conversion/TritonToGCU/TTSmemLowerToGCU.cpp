@@ -83,9 +83,14 @@ struct TTSmemLocalAllocOpLowering
                            replaced2Origin, memrefType);
     }
     if (Operation *defOp = output.getDefiningOp()) {
-      if (auto meshShareAttr =
-              alloc->getAttrOfType<BoolAttr>("ttg.local_alloc.mesh_share")) {
-        defOp->setAttr("ttg.local_alloc.mesh_share", meshShareAttr);
+      auto meshShareAttr =
+          alloc->getAttrOfType<BoolAttr>("ttg.local_alloc.mesh_share");
+      auto meshSharedAttr =
+          alloc->getAttrOfType<BoolAttr>("gcu_tle.mesh_shared");
+      if ((meshShareAttr && meshShareAttr.getValue()) ||
+          (meshSharedAttr && meshSharedAttr.getValue())) {
+        defOp->setAttr("ttg.local_alloc.mesh_share",
+                       BoolAttr::get(alloc.getContext(), true));
       }
       if (auto meshAxisAttr =
               alloc->getAttrOfType<StringAttr>("ttg.local_alloc.mesh_axis")) {

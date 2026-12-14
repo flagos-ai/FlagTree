@@ -21,6 +21,7 @@
 # flagtree tle
 from ..primitives import _EXPORT_BUFFER_ACCESS_ALIASES
 
+from . import gcu
 from . import mthreads
 from .core import (
     range,
@@ -50,6 +51,7 @@ from .types import (layout, distributed_encoding, BlockEncoding, MmaEncoding, Do
 storage_kind = memory_space
 
 __all__ = [
+    "gcu",
     "mthreads",
     "range",
     "alloc",
@@ -96,7 +98,3 @@ if _EXPORT_BUFFER_ACCESS_ALIASES:
     from .core import store_tensor, to_tensor
 
     __all__ += ["to_tensor", "store_tensor"]
-
-from . import gcu
-
-__all__.append("gcu")

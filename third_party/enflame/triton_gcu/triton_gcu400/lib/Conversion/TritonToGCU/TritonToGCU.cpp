@@ -5337,9 +5337,9 @@ void ConvertTritonToGCUPass::runOnOperation() {
       hasCrossCTAShare = true;
       return WalkResult::interrupt();
     }
-    auto meshShare = llvm::cast_if_present<BoolAttr>(
-        op->getAttr("ttg.local_alloc.mesh_share"));
-    if (meshShare && meshShare.getValue()) {
+    auto meshShared = llvm::cast_if_present<BoolAttr>(
+        op->getAttr("gcu_tle.mesh_shared"));
+    if (meshShared && meshShared.getValue()) {
       hasCrossCTAShare = true;
       return WalkResult::interrupt();
     }

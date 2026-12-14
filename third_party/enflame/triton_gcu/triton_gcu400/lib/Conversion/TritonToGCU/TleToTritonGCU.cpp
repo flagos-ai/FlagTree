@@ -94,20 +94,6 @@ static Value traceToRootAlloc(Value memdesc) {
   return memdesc;
 }
 
-/// Map the frontend `gcu_tle.mesh_shared` marker onto the canonical
-/// `ttg.local_alloc.mesh_share` attribute consumed by GCU lowering.
-static void normalizeMeshSharedAttrs(gpu::GPUModuleOp module) {
-  MLIRContext *ctx = module.getContext();
-  module.walk([&](triton::gpu::LocalAllocOp alloc) {
-    auto meshShared = alloc->getAttrOfType<BoolAttr>("gcu_tle.mesh_shared");
-    if (!meshShared)
-      return;
-    if (meshShared.getValue())
-      alloc->setAttr("ttg.local_alloc.mesh_share", BoolAttr::get(ctx, true));
-    alloc->removeAttr("gcu_tle.mesh_shared");
-  });
-}
-
 /// Collect all tle.local_pointers result values and their derived values
 /// (through broadcast, convert_layout), grouped by their source memdesc.
 /// Also registers memdesc values from ttg.tma_copy into the same groups
@@ -2471,8 +2457,6 @@ struct TleToTritonGCUPass
   void runOnOperation() override {
     auto module = getOperation();
     MLIRContext *ctx = &getContext();
-
-    normalizeMeshSharedAttrs(module);
 
     // Step 1: Canonicalize tle.local_pointers - extract memdesc view ops
     // (memdesc_index, memdesc_subslice, memdesc_trans, memdesc_reshape).
