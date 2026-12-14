@@ -2287,10 +2287,13 @@ def make_tensor_descriptor(
 ) -> tensor_descriptor:
     """Make a tensor descriptor object
 
-    :param base: the base pointer of the tensor, must be 16-byte aligned
+    :param base: the tensor base pointer, normally aligned to 16 bytes
     :param shape: A list of non-negative integers representing the tensor shape
-    :param strides: A list of tensor strides. Leading dimensions must be multiples
-        of 16-byte strides and the last dimension must be contiguous.
+    :param strides: the last dimension must be contiguous. Leading strides
+        are normally aligned to 16 bytes. On Ascend 910B, signed INT8
+        load/store tiles can have eight contiguous columns. For these
+        tiles the base, leading strides and column offsets can be aligned
+        to eight bytes.
     :param block_shape: The shape of block to be loaded/stored from global memory
 
     Notes

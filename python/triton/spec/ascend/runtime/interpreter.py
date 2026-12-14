@@ -103,22 +103,24 @@ class TensorDescHandle:
         self.strides = strides
         self.block_shape = block_shape
         self.padding = padding
+        self.alignment = 8 if base.dtype.element_ty == tl.int8 and block_shape[-1] < 16 else 16
 
     def validate(self):
-        assert self.base.data.item() % 16 == 0, "base must be 16-byte aligned"
+        assert self.base.data.item() % self.alignment == 0, f"base must be {self.alignment}-byte aligned"
         assert len(self.strides) == self.ndim
         assert len(self.block_shape) == self.ndim
         assert self.ndim >= 1, "descriptor cannot be 0 dimensional"
 
         for stride in self.strides[:-1]:
-            assert stride.data.item() % 16 == 0, "stride must be 16-byte aligned"
+            assert stride.data.item() % self.alignment == 0, f"stride must be {self.alignment}-byte aligned"
         assert self.strides[-1].data.item() == 1, "last dim must be contiguous"
 
     def materialize_pointers(self, offsets: List[TensorHandle]):
         assert len(offsets) == self.ndim
         scalar_ty = self.base.dtype.element_ty
         itemsize = scalar_ty.primitive_bitwidth // 8
-        assert (offsets[-1].data * itemsize) % 16 == 0, "block offset start must be 16-byte aligned"
+        assert (offsets[-1].data *
+                itemsize) % self.alignment == 0, f"block offset start must be {self.alignment}-byte aligned"
 
         ptrs = np.broadcast_to(self.base.data, self.block_shape)
         masks = np.ones(self.block_shape, dtype=bool)

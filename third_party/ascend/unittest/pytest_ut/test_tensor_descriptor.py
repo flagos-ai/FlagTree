@@ -199,8 +199,11 @@ def _copy_descriptor(in_ptr, out_ptr, IM, IN, YM, YN, M_BLOCK: tl.constexpr, N_B
     out_desc.store([moffset, noffset], value)
 
 
-def test_tensor_descriptor_int8_partial_rows():
-    rows, tile_rows, cols = 9, 8, 32
+@pytest.mark.parametrize("cols", [8, 32])
+def test_tensor_descriptor_int8_partial_rows(cols):
+    if cols == 8 and not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("Eight-byte INT8 descriptor rows require 910B")
+    rows, tile_rows = 256 // cols + 1, 8
     grid = (triton.cdiv(rows, tile_rows), 1)
     padded_rows = grid[0] * tile_rows
     src = torch.full((padded_rows, cols), 37, dtype=torch.int8)

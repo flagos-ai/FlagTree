@@ -2518,9 +2518,16 @@ class TritonSemantic(Generic[TensorTy]):
         assert isinstance(base.dtype, tl.pointer_type)
         elem_size = base.dtype.element_ty.primitive_bitwidth // 8
         contig_dim_size = tl._unwrap_if_constexpr(block_shape[-1])
-        if contig_dim_size * elem_size < 16:
+        # 910B lowers INT8 descriptors to strided memory operations. An
+        # eight-column tile is valid even though it holds only eight bytes.
+        min_bytes = 16
+        if base.dtype.element_ty == tl.int8:
+            from triton.runtime.interpreter import InterpreterBuilder
+            if is_ascend_910b_arch(self.builder.options.arch) or isinstance(self.builder, InterpreterBuilder):
+                min_bytes = 8
+        if contig_dim_size * elem_size < min_bytes:
             raise ValueError(
-                f"Descriptor block shape must have at least 16 bytes in the last dimension, but got {contig_dim_size} * {elem_size} = {contig_dim_size * elem_size} bytes"
+                f"Descriptor block shape must have at least {min_bytes} bytes in the last dimension, but got {contig_dim_size} * {elem_size} = {contig_dim_size * elem_size} bytes"
             )
 
         last_stride = tl._unwrap_if_constexpr(strides[-1])
