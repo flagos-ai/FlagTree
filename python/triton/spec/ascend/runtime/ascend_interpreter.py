@@ -47,8 +47,7 @@ class AscendReduceOps(ReduceOps):
             return self.min_max(input_param[0], val_reduce_op=np.min, idx_reduce_op=np.argmin)
         elif self.combine_fn == tl.standard._argmax_combine_tie_break_left:
             return self.min_max(input_param[0], val_reduce_op=np.max, idx_reduce_op=np.argmax)
-        # Ta has modified the implemention of tl.max
-        elif self.combine_fn == tl.standard._elementwise_max_default:
+        elif self.combine_fn == tl.standard._elementwise_max:
             return self.min_max(input_param[0], val_reduce_op=np.nanmax, idx_reduce_op=None)
         elif self.combine_fn == tl.standard._elementwise_max_propagate_nan:
             return self.min_max(input_param[0], val_reduce_op=np.max, idx_reduce_op=None)

@@ -1148,10 +1148,10 @@ class AscendBackend(BaseBackend):
         # The common key scans triton/language, not the active Ascend overlay
         # or the TLE sources and device bitcode used by raw memory operations.
         import triton
-        from triton.language import core, semantic
+        from triton.language import core, semantic, standard
         from triton.language.extra.cann import libdevice
         from triton.language.extra.cann.extension import mem_ops, vec_ops
-        files = [module.__file__ for module in (core, semantic, libdevice, mem_ops, vec_ops)]
+        files = [module.__file__ for module in (core, semantic, standard, libdevice, mem_ops, vec_ops)]
         tle = Path(triton.__file__).parent / "experimental/tle/language/dsa/ascend"
         for name in ("core.py", "custom_ops/registry.py", "custom_ops/custom_ops.bc"):
             path = tle / name

@@ -49,12 +49,13 @@ def test_get_cann_version_file_hash_file_not_find_case():
 
 
 @pytest.mark.parametrize(
-    "changed", ["core", "semantic", "libdevice", "mem_ops", "vec_ops", "core.py", "registry.py", "custom_ops.bc"])
+    "changed",
+    ["core", "semantic", "standard", "libdevice", "mem_ops", "vec_ops", "core.py", "registry.py", "custom_ops.bc"])
 def test_ascend_backend_frontend_hash(changed, tmp_path, monkeypatch):
     import triton
     from triton.backends.compiler import GPUTarget
     from triton.backends.ascend.compiler import AscendBackend
-    from triton.language import core, semantic
+    from triton.language import core, semantic, standard
     from triton.language.extra.cann import libdevice
     from triton.language.extra.cann.extension import mem_ops, vec_ops
 
@@ -62,7 +63,7 @@ def test_ascend_backend_frontend_hash(changed, tmp_path, monkeypatch):
     tle = tmp_path / "experimental/tle/language/dsa/ascend"
     (tle / "custom_ops").mkdir(parents=True)
     sources = [tle / "core.py", tle / "custom_ops/registry.py", tle / "custom_ops/custom_ops.bc"]
-    for module in (core, semantic, libdevice, mem_ops, vec_ops):
+    for module in (core, semantic, standard, libdevice, mem_ops, vec_ops):
         path = tmp_path / module.__name__.split(".")[-1]
         sources.append(path)
         monkeypatch.setattr(module, "__file__", str(path))
