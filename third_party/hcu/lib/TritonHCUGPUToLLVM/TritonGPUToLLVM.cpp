@@ -214,11 +214,8 @@ struct ConvertTritonHCUGPUToLLVM
     WavePrivateSyncStaging wavePrivate(mod, allocation, targetInfo);
     wavePrivate.prepare();
     SmallVector<std::pair<Operation *, Operation *>> twoSlotWAR;
-    SmallVector<std::pair<Operation *, Operation *>> asyncSlotWAR;
-    if (targetInfo.getArch() == "gfx936") {
+    if (targetInfo.getArch() == "gfx936")
       twoSlotWAR = HCU::prepareTwoSlotPrefetchWAR(mod);
-      asyncSlotWAR = HCU::prepareAsyncSlotPrefetchWAR(mod);
-    }
     HCU::PhysicalSharedRegions sharedRegions(mod, allocation);
     HCU::MatrixSharedCopies sharedCopies(mod, sharedRegions,
                                          targetInfo.getArch());
@@ -231,11 +228,6 @@ struct ConvertTritonHCUGPUToLLVM
       auto store = dyn_cast<triton::gpu::LocalStoreOp>(after);
       if (load && store && load.getSrc() == store.getDst() &&
           llvm::is_contained(twoSlotWAR, std::make_pair(before, after)))
-        return true;
-      // This read-only proof was computed on the same CF immediately above.
-      // Membar inserts barriers but never changes these operations/operands.
-      if (load && isa<triton::hcugpu::BufferLoadToLocalOp>(after) &&
-          llvm::is_contained(asyncSlotWAR, std::make_pair(before, after)))
         return true;
       return wavePrivate.filter(before, after);
     };

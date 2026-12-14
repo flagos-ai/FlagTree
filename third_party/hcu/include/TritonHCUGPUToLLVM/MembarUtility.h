@@ -30,12 +30,6 @@ void runMembarAnalysis(
 llvm::SmallVector<std::pair<Operation *, Operation *>>
 prepareTwoSlotPrefetchWAR(ModuleOp mod);
 
-// Private gfx936 read-first diagnostic. Prove the final two-root async CF
-// queue's slot phases and mandatory publication barrier without mutating IR.
-// Return only exact main-body LocalLoad -> BufferLoadToLocal WAR pairs;
-// unsupported CFGs/aliases return no pairs. Call immediately before membar.
-llvm::SmallVector<std::pair<Operation *, Operation *>>
-prepareAsyncSlotPrefetchWAR(ModuleOp mod);
 } // namespace mlir::triton::HCU
 
 #endif
