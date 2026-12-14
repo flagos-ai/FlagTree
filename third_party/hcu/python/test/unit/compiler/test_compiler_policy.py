@@ -15,7 +15,7 @@ _memory_schedule_policy_compiler = pytest.importorskip("triton.backends.hcu.comp
 _memory_schedule_policy_compiler = import_module(_memory_schedule_policy_compiler.HIPBackend.__module__)
 
 
-def test_common_ir_lowers_nested_warp_capture_at_noinline_call(tmp_path):
+def test_common_ir_lowers_nested_warp_captures_and_inlines_helpers(tmp_path):
     from triton._C.libtriton import ir, tle
 
     if not hasattr(tle, "load_tile_dialects"):
@@ -24,8 +24,14 @@ def test_common_ir_lowers_nested_warp_capture_at_noinline_call(tmp_path):
     source = tmp_path / "capture.mlir"
     source.write_text("""
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
 module {
   tt.func private @consume(%buf: !tile.buf<[16], f32, shared>) attributes {noinline = true} {
+    tt.return
+  }
+  tt.func private @write(%buf: !tile.buf<[16], f32, shared>, %value: tensor<16xf32>) attributes {noinline = false} {
+    %desc = tile.to_tensor %buf : <[16], f32, shared> -> !ttg.memdesc<16xf32, #shared, #smem, mutable>
+    ttg.local_store %value, %desc : tensor<16xf32> -> !ttg.memdesc<16xf32, #shared, #smem, mutable>
     tt.return
   }
   tt.func public @kernel() {
@@ -39,6 +45,8 @@ module {
       %one = arith.constant 1 : index
       %result = scf.for %iv = %zero to %one step %one iter_args(%iter = %capture) -> (!tile.buf<[16], f32, shared>) {
         tt.call @consume(%iter) : (!tile.buf<[16], f32, shared>) -> ()
+        %value = arith.constant dense<1.0> : tensor<16xf32>
+        tt.call @write(%iter, %value) : (!tile.buf<[16], f32, shared>, tensor<16xf32>) -> ()
         scf.yield %iter : !tile.buf<[16], f32, shared>
       }
       ttg.warp_return
@@ -51,13 +59,15 @@ module {
     ir.load_dialects(context)
     tle.load_tile_dialects(context)
     module = ir.parse_mlir_module(str(source), context)
-    pm = ir.pass_manager(context)
-    tle.passes.commonir.add_to_ttgir(pm, False)
-    pm.run(module, "test_common_ir_capture")
+    module.context = context
+    compiler = _memory_schedule_policy_compiler
+    compiler.HIPBackend.make_ttir(module, {}, compiler.HIPOptions(arch="gfx936"))
 
     lowered = str(module)
     assert re.search(r"partition0\(%\w+: !ttg.memdesc<16xf32,", lowered)
     assert re.search(r"tt.call @consume\(%\w+\) : \(!ttg.memdesc<16xf32,", lowered)
+    assert "@write" not in lowered
+    assert "ttg.local_store" in lowered
     assert "tile." not in lowered
     assert "builtin.unrealized_conversion_cast" not in lowered
 
@@ -196,23 +206,11 @@ def test_retired_unsafe_imported_schedule_is_rejected(monkeypatch, marker):
     assert calls == []
 
 
-@pytest.mark.parametrize("arch,waves,wide,hint,expected", [
-    ("gfx936", 8, True, "local-prefetch", True),
-    ("gfx936", 8, True, " attention, LOCAL-PREFETCH , attention ", True),
-    ("gfx936", 16, True, "local-prefetch", True),
-    ("gfx936", 4, True, "local-prefetch", False),
-    ("gfx936", 2, True, "local-prefetch", False),
-    ("gfx936", 8, False, "local-prefetch", False),
-    ("gfx936", 8, True, "none", False),
-    ("gfx936", 8, True, "attention", False),
-    ("gfx942", 8, True, "local-prefetch", False),
-])
-def test_paired_default_uses_target_wave_coverage_and_intent_only(arch, waves, wide, hint, expected):
+def test_copy_and_prefetch_options_do_not_enable_memory_mma_schedule():
     from triton.backends.compiler import GPUTarget
-    backend = _memory_schedule_policy_compiler.HIPBackend(GPUTarget("hip", arch, 64))
-    args = dict(num_warps=waves, prefer_wide_async_copy=wide, schedule_hint=hint)
-    parsed = backend.parse_options(args)
-    assert parsed.memory_mma_schedule is expected
+    backend = _memory_schedule_policy_compiler.HIPBackend(GPUTarget("hip", "gfx936", 64))
+    parsed = backend.parse_options(dict(num_warps=8, prefer_wide_async_copy=True, schedule_hint="local-prefetch"))
+    assert parsed.memory_mma_schedule is False
 
 
 def test_schedule_hint_normalization_and_explicit_none():
@@ -225,12 +223,29 @@ def test_schedule_hint_normalization_and_explicit_none():
 
 
 @pytest.mark.parametrize("manual", [False, True, 0, 1])
-def test_explicit_schedule_policy_overrides_automatic_default(manual):
+def test_explicit_memory_schedule_policy_accepts_persistent_values(manual):
     from triton.backends.compiler import GPUTarget
     backend = _memory_schedule_policy_compiler.HIPBackend(GPUTarget("hip", "gfx936", 64))
     parsed = backend.parse_options(
         dict(num_warps=8, prefer_wide_async_copy=True, schedule_hint="local-prefetch", memory_mma_schedule=manual))
     assert parsed.memory_mma_schedule is bool(manual)
+
+
+@pytest.mark.parametrize("reuse,issue", product((False, True), repeat=2))
+def test_native_operand_and_issue_schedules_are_independent(monkeypatch, reuse, issue):
+    from triton.backends.hcu import mmac_operand_reuse, ready_lds_issue
+
+    compiler = _memory_schedule_policy_compiler
+    monkeypatch.setattr(compiler.HIPBackend, "_make_amdgcn_with_schedules", lambda *_: "base")
+    monkeypatch.setattr(
+        mmac_operand_reuse, "schedule_mmac_operand_reuse", lambda asm, _:
+        (asm + " reuse", {"reason": "proved", "sites": [0], "accepted": True, "changed": True}))
+    monkeypatch.setattr(ready_lds_issue, "schedule_ready_lds_issue", lambda asm, _:
+                        (asm + " issue", {"result": "proved", "sites": [0]}))
+
+    options = compiler.HIPOptions(arch="gfx936", mmac_operand_reuse=reuse, ready_lds_issue=issue)
+    result = compiler.HIPBackend.make_amdgcn("", {"name": "kernel", "hcu_manual_warp_specialize": True}, options)
+    assert result.split()[1:] == [name for enabled, name in ((reuse, "reuse"), (issue, "issue")) if enabled]
 
 
 # min shared memory

@@ -101,6 +101,8 @@ class HIPOptions:
     coalesce_lgkm_waits: bool = False
     # Consume proved local-read MMAC operands before waiting for younger reads.
     mmac_operand_reuse: bool = False
+    # Start independent local reads earlier in explicit warp partitions.
+    ready_lds_issue: bool = False
     # Preserve proved LDS-DMA alias metadata through native lowering.
     lds_dma_alias_workaround: bool = False
     # Direct VOFFSET, SOFFSET, split immediate, or a tied masked split base.
@@ -200,6 +202,7 @@ class HIPOptions:
             "prefer_wide_async_copy",
             "priority_after_first_mmac",
             "mmac_operand_reuse",
+            "ready_lds_issue",
             "terminal_readonly_publication",
             "wave_private_sync",
             "interleave_global_lds_reads",
@@ -213,6 +216,7 @@ class HIPOptions:
             "combine_shifted_disjoint_or",
             "priority_after_first_mmac",
             "mmac_operand_reuse",
+            "ready_lds_issue",
             "terminal_readonly_publication",
             "wave_private_sync",
             "interleave_global_lds_reads",
@@ -350,18 +354,6 @@ class HIPBackend(BaseBackend):
         # `schedule_hint`. If both are present, keep the explicit schedule_hint.
         if "schedule_hint" not in args and legacy_sched_variant is not None:
             args["schedule_hint"] = legacy_sched_variant
-
-        # gfx936 has four SIMD units per CU. Split computation into two
-        # full-SIMD wave groups only when the launch supplies enough waves.
-        # This is an initial scheduling heuristic; actual loop/queue proofs
-        # and final native readiness still decide whether it can be used.
-        # An explicit policy overrides the automatic default.
-        if "memory_mma_schedule" not in args:
-            waves = args.get("num_warps", HIPOptions.num_warps)
-            paired = (args["arch"] == "gfx936" and type(waves) is int and waves >= 8 and waves % 8 == 0
-                      and args.get("prefer_wide_async_copy", False) is True
-                      and "local-prefetch" in _schedule_hints(args.get("schedule_hint", "none")))
-            args["memory_mma_schedule"] = paired
 
         if args.get("wasp_enabled"):
             if args.get("wdra_enabled"):
@@ -577,6 +569,9 @@ class HIPBackend(BaseBackend):
         passes.common.add_inliner(pm)
         if COMMON_IR_ENABLED:
             tle.passes.commonir.add_to_ttgir(pm, False)
+            # TileIR buffer operations can keep warp-partition helpers from
+            # inlining until they have been lowered to TritonGPU descriptors.
+            passes.common.add_inliner(pm)
         passes.ttir.add_rewrite_tensor_pointer(pm)
         passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
         passes.common.add_canonicalizer(pm)
@@ -1121,7 +1116,7 @@ class HIPBackend(BaseBackend):
                 metadata["hcu_mmac_operand_reuse_sites"] = len(report["sites"])
                 if report["accepted"] and report["changed"]:
                     amdgcn = candidate
-            if (options.mmac_operand_reuse and not _skip_schedules and metadata.get("hcu_manual_warp_specialize")):
+            if options.ready_lds_issue and not _skip_schedules and metadata.get("hcu_manual_warp_specialize"):
                 from .ready_lds_issue import schedule_ready_lds_issue
                 amdgcn, issue_report = schedule_ready_lds_issue(amdgcn, metadata["name"])
                 metadata["hcu_ready_lds_issue_sites"] = len(issue_report["sites"])
