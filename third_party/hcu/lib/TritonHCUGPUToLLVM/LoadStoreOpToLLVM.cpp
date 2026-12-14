@@ -357,65 +357,6 @@ static bool factorUniformBufferLoadMask(ConversionPatternRewriter &rewriter,
   return true;
 }
 
-// A deliberately small range proof for explicit offset terms. Bounds apply
-// to every tensor lane, independently of masks. Unknown arguments/loads/PHIs
-// and arithmetic that might wrap fall back to the existing offset lowering.
-static std::optional<uint64_t> getNonNegativeOffsetMax(Value value,
-                                                       unsigned depth = 0) {
-  if (depth > 16)
-    return std::nullopt;
-  auto ty = dyn_cast<IntegerType>(getElementTypeOrSelf(value.getType()));
-  if (!ty || (ty.getWidth() != 32 && ty.getWidth() != 64))
-    return std::nullopt;
-  constexpr uint64_t limit = INT32_MAX;
-  Attribute attr;
-  if (matchPattern(value, m_Constant(&attr))) {
-    if (auto integer = dyn_cast<IntegerAttr>(attr)) {
-      const APInt &v = integer.getValue();
-      if (!v.isNegative() && v.getActiveBits() <= 31)
-        return v.getZExtValue();
-    }
-    if (auto dense = dyn_cast<DenseIntElementsAttr>(attr)) {
-      if (dense.getNumElements() > 4096 && !dense.isSplat())
-        return std::nullopt;
-      uint64_t maximum = 0;
-      for (const APInt &v : dense.getValues<APInt>()) {
-        if (v.isNegative() || v.getActiveBits() > 31)
-          return std::nullopt;
-        maximum = std::max(maximum, v.getZExtValue());
-      }
-      return maximum;
-    }
-    return std::nullopt;
-  }
-  if (auto range = value.getDefiningOp<triton::MakeRangeOp>()) {
-    if (range.getStart() >= 0 && range.getEnd() > range.getStart())
-      return uint64_t(range.getEnd() - 1);
-  }
-  Operation *op = value.getDefiningOp();
-  if (!op)
-    return std::nullopt;
-  if (isa<triton::SplatOp, triton::ExpandDimsOp, triton::BroadcastOp,
-          ConvertLayoutOp, arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp>(op))
-    return getNonNegativeOffsetMax(op->getOperand(0), depth + 1);
-  if (!isa<arith::AddIOp, arith::MulIOp, arith::AndIOp>(op))
-    return std::nullopt;
-  auto a = getNonNegativeOffsetMax(op->getOperand(0), depth + 1);
-  auto b = getNonNegativeOffsetMax(op->getOperand(1), depth + 1);
-  // AND with any nonnegative bounded value clears the sign bit even when
-  // the other operand is unknown (including an arbitrary kernel argument).
-  if (isa<arith::AndIOp>(op))
-    return a && b ? std::min(*a, *b) : (a ? a : b);
-  if (!a || !b)
-    return std::nullopt;
-  if (isa<arith::AddIOp>(op) && *a <= limit - *b)
-    return *a + *b;
-  if (isa<arith::MulIOp>(op) && (!*b || *a <= limit / *b))
-    return *a * *b;
-  return std::nullopt;
-}
-
-#include "BufferAddressFacts.h"
 std::optional<const char *> getHCUGPUMemScopeStr(MemSyncScope scope) {
   switch (scope) {
   case MemSyncScope::GPU:

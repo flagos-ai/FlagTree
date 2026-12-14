@@ -15,7 +15,9 @@ import functools
 import warnings
 import os
 from pathlib import Path
+from .buffer_resource_abi import adapt_buffer_resources
 from .distributed import Distributed, extern_libs_hash, link_flagcx
+
 
 def _schedule_hints(value):
     return tuple(dict.fromkeys(hint for part in value.split(",") if (hint := part.strip().lower()) and hint != "none"))
@@ -135,17 +137,6 @@ class HIPOptions:
 
     def __post_init__(self):
         object.__setattr__(self, "schedule_hint", ",".join(_schedule_hints(self.schedule_hint)) or "none")
-        boolean_options = (
-        )
-        for name in boolean_options:
-            if type(getattr(self, name)) is not bool:
-                raise ValueError(f"{name} must be boolean")
-        gfx936_options = (
-        )
-        if self.arch != "gfx936":
-            for name in gfx936_options:
-                if getattr(self, name):
-                    raise ValueError(f"{name} requires gfx936")
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
         object.__setattr__(self, 'warp_size', warp_size)
@@ -856,12 +847,9 @@ class HIPBackend(BaseBackend):
         use_dcc = (bool(metadata.get("hcu_tle_raw")) and dcc.is_file()
                    and "llvm.amdgcn.make.buffer.rsrc" not in kernel_ir)
         metadata["hcu_raw_dcc"] = use_dcc
-        if (not use_dcc and "llvm.amdgcn.make.buffer.rsrc." in kernel_ir
-                and re.search(r"\bversion\s+18\.", _hcu_clang_version())):
-            try:
-                kernel_ir = llvm.adapt_hcu_buffer_resources_for_clang18(kernel_ir)
-            except ValueError as error:
-                raise HSACOError(str(error)) from error
+        asm_compiler = str(dcc) if use_dcc else HIPBackend.path_to_rocm_clang()
+        llvm_link = HIPBackend.path_to_rocm_llvm() / "bin" / "llvm-link" if metadata.get("use_dushmem") else None
+        kernel_ir = adapt_buffer_resources(kernel_ir, asm_compiler, options.arch, llvm, llvm_link)
         llir_file = asm_file = linked_file = None
         try:
             with tempfile.NamedTemporaryFile(mode='w', suffix=".ll", delete=False) as f:
@@ -870,16 +858,14 @@ class HIPBackend(BaseBackend):
 
             asm_file = tempfile.mktemp(suffix=".amdgcn")
             # dcc or aillvm clang: both drive llir -> .s
-            asm_compiler = str(dcc) if use_dcc else HIPBackend.path_to_rocm_clang()
             asm_args = (["-target", hcu.TARGET_TRIPLE, f"-mcpu={options.arch}", "-O3"]
                         if use_dcc else HIPBackend._get_clang_args(metadata, options) + flags)
 
             # Fixme: link it before run llvm.optimize_module()
-            if metadata.get('use_dushmem', False):
+            if llvm_link is not None:
                 from triton.experimental.tle.raw.hcu.dushmem import resolve_dushmem_device_bitcode
                 linked_file = tempfile.mktemp(suffix="_linked.bc")
                 bitcode = resolve_dushmem_device_bitcode(arch=options.arch)
-                llvm_link = str(HIPBackend.path_to_rocm_llvm() / "bin" / "llvm-link")
                 link_command = [
                     llvm_link,
                     llir_file,

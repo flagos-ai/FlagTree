@@ -1,6 +1,7 @@
 #include "AsyncUtility.h"
 
 #include "Dialect/TritonHCUGPU/IR/Dialect.h"
+#include "MemDescProvenance.h"
 #include "TargetInfo.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
@@ -13,44 +14,22 @@ namespace mlir::triton::HCU {
 namespace {
 constexpr const char *syncedViaAsyncWaitAttrName =
     "ttg.hcug.syncedViaAsyncWait";
-// Traverses the def-chain including control flow of the token and returns true
-// if all defining operations are an AsyncWait
-bool comesFromAsyncWait(Value token) {
-  if (auto defOp = token.getDefiningOp()) {
+// Only a wait on every incoming path supplies this completion dependency.
+bool comesFromAsyncWait(Value token, llvm::DenseMap<Value, bool> &proven,
+                        unsigned depth = 0) {
+  if (auto defOp = token.getDefiningOp())
     return isa<triton::gpu::AsyncWaitOp, hcugpu::AsyncWaitOp>(defOp);
-  }
-
-  auto blockArg = dyn_cast<BlockArgument>(token);
-  // If the token has no defining op and is not an BlockArgument bail out
-  if (!blockArg) {
+  if (depth == 64)
     return false;
-  }
-
-  auto block = blockArg.getOwner();
-  auto argId = blockArg.getArgNumber();
-
-  auto destOperandFromAsyncWait = [argId](auto &&operands) {
-    assert(argId < operands.size());
-    return comesFromAsyncWait(operands[argId]);
-  };
-
-  // Check all predecessor block's terminator and follow the passed value at
-  // argId to see if they are immediately an AsyncWait.
-  for (auto *pred : block->getPredecessors()) {
-    auto terminator = pred->getTerminator();
-    if (auto br = dyn_cast<BranchOpInterface>(terminator)) {
-      for (auto successor : llvm::enumerate(br->getSuccessors())) {
-        if (block != successor.value())
-          continue;
-        auto operands = br.getSuccessorOperands(successor.index());
-        if (!destOperandFromAsyncWait(operands))
-          return false;
-      }
-    } else {
-      return false;
-    }
-  }
-  return true;
+  // An in-progress entry is false, so cycles keep the conservative behavior.
+  if (!proven.try_emplace(token, false).second)
+    return proven.lookup(token);
+  auto values = shared_view::branchIncoming(token);
+  bool completed = values && llvm::all_of(*values, [&](Value incoming) {
+                     return comesFromAsyncWait(incoming, proven, depth + 1);
+                   });
+  proven[token] = completed;
+  return completed;
 }
 // A completed async copy can publish at an existing immediate common
 // continuation barrier. Follow only unconditional forward CF branches in the
@@ -78,8 +57,6 @@ bool isFollowedByCommonLocalBarrier(Operation *op, DominanceInfo &dominance) {
 } // namespace
 
 void addLocalBarrierAfterAmdGpuAsyncWait(ModuleOp mod) {
-  auto *ctx = mod->getContext();
-
   SmallVector<hcugpu::AsyncWaitOp> waits;
   mod->walk([&waits](hcugpu::AsyncWaitOp waitOp) { waits.push_back(waitOp); });
 
@@ -96,7 +73,7 @@ void addLocalBarrierAfterAmdGpuAsyncWait(ModuleOp mod) {
 
 void annotateLocalLoadsSyncedViaAsyncWait(ModuleOp mod) {
   auto *ctx = mod->getContext();
-
+  llvm::DenseMap<Value, bool> proven;
   mod->walk([&](Operation *op) {
     TypeSwitch<Operation *, void>(op)
         .Case<triton::gpu::LocalLoadOp,
@@ -104,7 +81,8 @@ void annotateLocalLoadsSyncedViaAsyncWait(ModuleOp mod) {
           if (loadOp->hasAttr(syncedViaAsyncWaitAttrName))
             return;
           Value token = loadOp.getToken();
-          bool isSyncedViaAsyncWait = token && comesFromAsyncWait(token);
+          bool isSyncedViaAsyncWait =
+              token && comesFromAsyncWait(token, proven);
           loadOp->setAttr(syncedViaAsyncWaitAttrName,
                           BoolAttr::get(ctx, isSyncedViaAsyncWait));
         });

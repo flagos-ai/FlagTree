@@ -32,8 +32,10 @@ class PhysicalSharedRegions {
     llvm::BitVector bytes;
   };
   ModuleAllocation &allocation;
-  llvm::DenseMap<Operation *, Region> accesses;
+  llvm::DenseMap<Operation *, Value> accesses;
+  llvm::DenseMap<Value, std::optional<Region>> regions;
   static constexpr uint64_t PointBudget = uint64_t(1) << 20;
+  static constexpr uint64_t ModulePointBudget = 8 * PointBudget;
 
   static std::optional<unsigned> elementBytes(MD type) {
     auto elem = type.getElementType();
@@ -153,8 +155,15 @@ class PhysicalSharedRegions {
     if (dims.size() != size_t(type.getRank()) || !ll.isSurjective() ||
         ll.getTotalInDimSize() != ll.getTotalOutDimSize())
       return std::nullopt;
-    auto inverse = ll.invert();
     llvm::BitVector result(*bytes, false);
+    if (llvm::equal(ll.getOutDimSizes(), type.getShape())) {
+      // The inverse chart and XOR offset permute the entire address interval.
+      if (view.base > *bytes || *count > (*bytes - view.base) / *elem)
+        return std::nullopt;
+      result.set(view.base, view.base + *count * *elem);
+      return result;
+    }
+    auto inverse = ll.invert();
     for (uint64_t index = 0; index < *count; ++index) {
       uint64_t remainder = index;
       SmallVector<std::pair<StringAttr, int32_t>> xy(dims.size());
@@ -209,6 +218,10 @@ class PhysicalSharedRegions {
       if (bound >= uint64_t(src.getShape()[0]) || bound >= PointBudget ||
           input->size() > PointBudget / (bound + 1))
         return std::nullopt;
+      uint64_t viewCount = input->size() * (singleton ? 1 : bound + 1);
+      if (viewCount > budget)
+        return std::nullopt;
+      budget -= viewCount;
       uint64_t stride = product(triton::gpu::getAllocationShapePerCTA(
           type.getEncoding(), type.getAllocShape().take_back(type.getRank())));
       SmallVector<View> output;
@@ -280,18 +293,18 @@ class PhysicalSharedRegions {
     }
     return std::nullopt;
   }
-  std::optional<Region> resolve(Value source) const {
+  std::optional<Region> resolve(Value source, uint64_t &budget) const {
     llvm::DenseSet<Value> seen, anchored;
     llvm::DenseMap<Value, SmallVector<Value>> dependents;
     SmallVector<Value> pending{source}, seeds;
-    uint64_t budget = PointBudget;
     Region result;
     while (!pending.empty()) {
       Value v = pending.pop_back_val();
       if (!seen.insert(v).second)
         continue;
-      if (seen.size() > 4096)
+      if (seen.size() > 4096 || !budget)
         return std::nullopt;
+      --budget;
       auto follow = [&](Value input) {
         dependents[input].push_back(v);
         pending.push_back(input);
@@ -340,6 +353,7 @@ public:
       : allocation(allocation) {
     if (triton::gpu::TritonGPUDialect::getNumCTAs(mod) != 1)
       return;
+    uint64_t remaining = ModulePointBudget;
     mod.walk([&](Operation *op) {
       Value value;
       if (auto load = dyn_cast<triton::gpu::LocalLoadOp>(op))
@@ -352,8 +366,15 @@ public:
         value = copy.getDest();
       else
         return;
-      if (auto region = resolve(value))
-        accesses[op] = std::move(*region);
+      auto [entry, inserted] = regions.try_emplace(value);
+      if (inserted && remaining) {
+        uint64_t limit = std::min(remaining, PointBudget);
+        uint64_t budget = limit;
+        entry->second = resolve(value, budget);
+        remaining -= limit - budget;
+      }
+      if (entry->second)
+        accesses[op] = value;
     });
   }
   // Producer eligibility needs each possible view to be a contiguous actual
@@ -384,9 +405,11 @@ public:
   }
   bool disjoint(Operation *before, Operation *after) const {
     auto a = accesses.find(before), b = accesses.find(after);
-    return a != accesses.end() && b != accesses.end() &&
-           a->second.root == b->second.root &&
-           !a->second.bytes.anyCommon(b->second.bytes);
+    if (a == accesses.end() || b == accesses.end() || a->second == b->second)
+      return false;
+    const Region &lhs = *regions.find(a->second)->second;
+    const Region &rhs = *regions.find(b->second)->second;
+    return lhs.root == rhs.root && !lhs.bytes.anyCommon(rhs.bytes);
   }
 };
 } // namespace mlir::triton::HCU

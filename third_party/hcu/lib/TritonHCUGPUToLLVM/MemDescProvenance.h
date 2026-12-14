@@ -8,9 +8,7 @@
 namespace mlir::triton::HCU::shared_view {
 // Read-only SSA forwarding facts. No equal-type or allocation may-alias result
 // establishes identity. Region ownership and lifetime proofs belong to callers.
-inline std::optional<SmallVector<Value>> incoming(Value value) {
-  if (Value capture = resolveWarpSpecializeCapture(value); capture != value)
-    return SmallVector<Value>{capture};
+inline std::optional<SmallVector<Value>> branchIncoming(Value value) {
   auto arg = dyn_cast<BlockArgument>(value);
   if (!arg)
     return std::nullopt;
@@ -40,6 +38,12 @@ inline std::optional<SmallVector<Value>> incoming(Value value) {
       return std::nullopt;
   }
   return result.empty() ? std::nullopt : std::optional(std::move(result));
+}
+
+inline std::optional<SmallVector<Value>> incoming(Value value) {
+  if (Value capture = resolveWarpSpecializeCapture(value); capture != value)
+    return SmallVector<Value>{capture};
+  return branchIncoming(value);
 }
 
 inline Value identical(Value value) {

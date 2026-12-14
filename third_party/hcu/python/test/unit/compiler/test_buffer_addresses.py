@@ -18,7 +18,6 @@ from triton._C.libtriton import llvm
 
 _factor_buffer_store_offsets_INTRINSIC = "llvm.amdgcn.raw.ptr.buffer.store.i32"
 
-
 from importlib import import_module
 if not hasattr(libtriton, "hcu"):
     pytest.skip("HCU backend is not built", allow_module_level=True)
@@ -97,7 +96,7 @@ def _uniform_resource_indices_lower(tmp_path, mode='uniform', bits=64, arch='gfx
 from ._helpers import load_fixture
 from triton._C.libtriton import hcu
 
-from triton.backends.hcu import compiler_hcu
+from triton.backends.hcu import buffer_resource_abi, compiler_hcu
 from triton.runtime.errors import HSACOError
 
 _buffer_resource_native_abi_INTRINSIC = "@llvm.amdgcn.make.buffer.rsrc.p8.p1"
@@ -132,8 +131,11 @@ def test_clang18_buffer_resource_count_cannot_drop_nonzero_bits():
         llvm.adapt_hcu_buffer_resources_for_clang18(_buffer_resource_native_abi_resource_module("4294967296"))
 
 
-def test_clang18_buffer_resource_rejection_is_backend_compile_failure(monkeypatch):
-    monkeypatch.setattr(compiler_hcu, "_hcu_clang_version", lambda: "clang version 18.0.0")
+def test_clang18_buffer_resource_rejection_is_backend_compile_failure(monkeypatch, tmp_path):
+    clang = tmp_path / "clang"
+    clang.touch()
+    monkeypatch.setattr(compiler_hcu.HIPBackend, "path_to_rocm_clang", staticmethod(lambda: clang))
+    monkeypatch.setattr(buffer_resource_abi, "_count_width", lambda *args: 32)
     backend = compiler_hcu.HIPBackend(GPUTarget("hip", "gfx936", 64))
     source = _buffer_resource_native_abi_resource_module("4294967296") + """
 define amdgpu_kernel void @kernel() {
@@ -142,6 +144,31 @@ define amdgpu_kernel void @kernel() {
 """
     with pytest.raises(HSACOError, match="32-bit buffer resource count"):
         backend.make_amdgcn(source, {}, backend.parse_options({}))
+
+
+@pytest.mark.parametrize(("clang_widths", "linker_widths", "expected"), [
+    ((32, ), None, 32),
+    ((64, ), None, 64),
+    ((64, 32), (32, ), 32),
+    ((64, ), (32, ), None),
+])
+def test_buffer_resource_abi_checks_the_selected_tools(monkeypatch, clang_widths, linker_widths, expected):
+    from types import SimpleNamespace
+
+    def run(command, *, input, capture_output, text):
+        widths = clang_widths if command[0] == "/clang" else linker_widths
+        width = 64 if "(ptr addrspace(1), i16, i64, i32)" in input else 32
+        return SimpleNamespace(returncode=0 if width in widths else 1, stderr="incorrect argument type")
+
+    monkeypatch.setattr(buffer_resource_abi.subprocess, "run", run)
+    # Bypass the cache so each test supplies independent tool behavior.
+    count_width = buffer_resource_abi._count_width.__wrapped__
+    linker = ("/llvm-link", ()) if linker_widths is not None else None
+    if expected is None:
+        with pytest.raises(HSACOError, match="No compatible HCU buffer-resource count width"):
+            count_width(("/clang", ()), "gfx936", linker)
+    else:
+        assert count_width(("/clang", ()), "gfx936", linker) == expected
 
 
 # range analysis
