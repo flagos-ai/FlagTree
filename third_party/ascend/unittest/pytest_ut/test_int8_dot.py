@@ -83,3 +83,19 @@ def test_int8_dot_invalid_accumulator(acc_dtype, acc_n, diagnostic):
     with pytest.raises(triton.CompilationError) as exc:
         _int8_dot.warmup(a, b, init, y, 1, 16, 32, 64, 32, 1, True, True, acc_n, grid=(1, 1), num_warps=1)
     assert diagnostic in str(exc.value.__cause__)
+
+
+def test_int8_dot_bf16_output():
+    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("910B signed INT32 conversion")
+    # 1044 * 127**2 + 32 * 127 + 13 is one above a BF16 midpoint.
+    m, n, k = 16, 32, 1088
+    a = torch.zeros((m, k), dtype=torch.int8)
+    b = torch.zeros((k, n), dtype=torch.int8)
+    a[:, :1045], a[:, 1045] = 127, 1
+    b[:1044], b[1044], b[1045] = 127, 32, 13
+    b[:, 1::2].neg_()
+    y = torch.empty((m, n), dtype=torch.bfloat16, device="npu")
+    _int8_dot[(1, 1)](a.npu(), b.npu(), None, y, 1, m, n, k, n, 1, False, False, n, num_warps=1)
+    ref = torch.tensor([16908288, -16908288], dtype=torch.int32).repeat(m, n // 2)
+    assert torch.equal(y.cpu().int(), ref)

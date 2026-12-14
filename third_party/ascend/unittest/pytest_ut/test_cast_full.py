@@ -20,136 +20,22 @@
 
 import re
 
+import numpy as np
+import pytest
+import torch
+import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
 from triton.language.extra.cann import libdevice
 
-import torch
-import torch_npu
-import pytest
-import test_common
-
-Dimensions = tuple[int, int, int]
-
 
 @triton.jit
-def cast_to_bool(output_ptr, x_ptr, dims: Dimensions, overflow_mode: tl.constexpr):
-    xidx = tl.arange(0, dims.XB)
-    yidx = tl.arange(0, dims.YB)
-    zidx = tl.arange(0, dims.ZB)
-    idx = xidx[:, None, None] * YB * ZB + yidx[None, :, None] * ZB + zidx[None, None, :]
-
-    X = tl.load(x_ptr + idx)
-    overflow_mode = "trunc" if overflow_mode == 0 else "saturate"
-    ret = tl.cast(X, dtype=tl.int1, overflow_mode=overflow_mode)
-
-    tl.store(output_ptr + idx, ret)
-
-
-@triton.jit
-def cast_to_i8(output_ptr, x_ptr, dims: Dimensions, overflow_mode: tl.constexpr):
-    xidx = tl.arange(0, dims.XB)
-    yidx = tl.arange(0, dims.YB)
-    zidx = tl.arange(0, dims.ZB)
-    idx = xidx[:, None, None] * YB * ZB + yidx[None, :, None] * ZB + zidx[None, None, :]
-
-    X = tl.load(x_ptr + idx)
-    overflow_mode = "trunc" if overflow_mode == 0 else "saturate"
-    ret = tl.cast(X, dtype=tl.int8, overflow_mode=overflow_mode)
-
-    tl.store(output_ptr + idx, ret)
-
-
-def cast_to_i16(output_ptr, x_ptr, dims: Dimensions, overflow_mode: tl.constexpr):
-    xidx = tl.arange(0, dims.XB)
-    yidx = tl.arange(0, dims.YB)
-    zidx = tl.arange(0, dims.ZB)
-    idx = xidx[:, None, None] * YB * ZB + yidx[None, :, None] * ZB + zidx[None, None, :]
-
-    X = tl.load(x_ptr + idx)
-    overflow_mode = "trunc" if overflow_mode == 0 else "saturate"
-    ret = tl.cast(X, dtype=tl.int16, overflow_mode=overflow_mode)
-
-    tl.store(output_ptr + idx, ret)
-
-
-@triton.jit
-def cast_to_i32(output_ptr, x_ptr, dims: Dimensions, overflow_mode: tl.constexpr):
-    xidx = tl.arange(0, dims.XB)
-    yidx = tl.arange(0, dims.YB)
-    zidx = tl.arange(0, dims.ZB)
-    idx = xidx[:, None, None] * YB * ZB + yidx[None, :, None] * ZB + zidx[None, None, :]
-
-    X = tl.load(x_ptr + idx)
-    overflow_mode = "trunc" if overflow_mode == 0 else "saturate"
-    ret = tl.cast(X, dtype=tl.int32, overflow_mode=overflow_mode)
-
-    tl.store(output_ptr + idx, ret)
-
-
-@triton.jit
-def cast_to_i64(output_ptr, x_ptr, dims: Dimensions, overflow_mode: tl.constexpr):
-    xidx = tl.arange(0, dims.XB)
-    yidx = tl.arange(0, dims.YB)
-    zidx = tl.arange(0, dims.ZB)
-    idx = xidx[:, None, None] * YB * ZB + yidx[None, :, None] * ZB + zidx[None, None, :]
-
-    X = tl.load(x_ptr + idx)
-    overflow_mode = "trunc" if overflow_mode == 0 else "saturate"
-    ret = tl.cast(X, dtype=tl.int64, overflow_mode=overflow_mode)
-
-    tl.store(output_ptr + idx, ret)
-
-
-@triton.jit
-def cast_to_fp32(output_ptr, x_ptr, dims: Dimensions, overflow_mode: tl.constexpr):
-    xidx = tl.arange(0, dims.XB)
-    yidx = tl.arange(0, dims.YB)
-    zidx = tl.arange(0, dims.ZB)
-    idx = xidx[:, None, None] * YB * ZB + yidx[None, :, None] * ZB + zidx[None, None, :]
-
-    X = tl.load(x_ptr + idx)
-    overflow_mode = "trunc" if overflow_mode == 0 else "saturate"
-    ret = tl.cast(X, dtype=tl.float32, overflow_mode=overflow_mode)
-
-    tl.store(output_ptr + idx, ret)
-
-
-@triton.jit
-def cast_to_fp16(output_ptr, x_ptr, dims: Dimensions, overflow_mode: tl.constexpr):
-    xidx = tl.arange(0, dims.XB)
-    yidx = tl.arange(0, dims.YB)
-    zidx = tl.arange(0, dims.ZB)
-    idx = xidx[:, None, None] * YB * ZB + yidx[None, :, None] * ZB + zidx[None, None, :]
-
-    X = tl.load(x_ptr + idx)
-    overflow_mode = "trunc" if overflow_mode == 0 else "saturate"
-    ret = tl.cast(X, dtype=tl.float16, overflow_mode=overflow_mode)
-
-    tl.store(output_ptr + idx, ret)
-
-
-@triton.jit
-def cast_to_bf16(output_ptr, x_ptr, dims: Dimensions, overflow_mode: tl.constexpr):
-    xidx = tl.arange(0, dims.XB)
-    yidx = tl.arange(0, dims.YB)
-    zidx = tl.arange(0, dims.ZB)
-    idx = xidx[:, None, None] * YB * ZB + yidx[None, :, None] * ZB + zidx[None, None, :]
-
-    X = tl.load(x_ptr + idx)
-    overflow_mode = "trunc" if overflow_mode == 0 else "saturate"
-    ret = tl.cast(X, dtype=tl.bfloat16, overflow_mode=overflow_mode)
-
-    tl.store(output_ptr + idx, ret)
-
-
-import numpy as np
-
-
-@triton.jit
-def _cast_integer_modes(src, saturated, truncated, BLOCK: tl.constexpr, USE_EXTENSION: tl.constexpr):
+def _cast_modes(src, saturated, truncated, BLOCK: tl.constexpr, USE_EXTENSION: tl.constexpr,
+                SHAPE: tl.constexpr = None):
     offsets = tl.arange(0, BLOCK)
+    if SHAPE is not None:
+        offsets = tl.reshape(offsets, SHAPE)
     x = tl.load(src + offsets)
     dtype: tl.constexpr = saturated.dtype.element_ty
     if USE_EXTENSION:
@@ -191,7 +77,7 @@ def test_integer_cast_overflow_modes(src_dtype, dst_dtype, values, use_extension
     src = torch.tensor(values, dtype=src_dtype)
     saturated = torch.empty(src.shape, dtype=dst_dtype, device="npu")
     truncated = torch.empty_like(saturated)
-    _cast_integer_modes[(1, )](src.npu(), saturated, truncated, src.numel(), use_extension)
+    _cast_modes[(1, )](src.npu(), saturated, truncated, src.numel(), use_extension)
 
     limits = torch.iinfo(dst_dtype)
     expected = torch.tensor([min(max(x, limits.min), limits.max) for x in values], dtype=dst_dtype)
@@ -229,7 +115,7 @@ def test_float_to_int8_overflow_modes(src_dtype, use_extension):
                                       dtype=src_dtype)))
     saturated = torch.empty(src.shape, dtype=torch.int8, device="npu")
     truncated = torch.empty_like(saturated)
-    _cast_integer_modes[(1, )](src.npu(), saturated, truncated, src.numel(), use_extension)
+    _cast_modes[(1, )](src.npu(), saturated, truncated, src.numel(), use_extension)
     f32 = src.float()
     expected = f32.nan_to_num(nan=0.).clamp(-128, 127).trunc().to(torch.int8)
     assert torch.equal(saturated.cpu(), expected)
@@ -268,7 +154,7 @@ def test_float_to_int32_saturation_diagnostic():
     src = torch.empty(8, dtype=torch.float32, device="npu")
     dst = torch.empty_like(src, dtype=torch.int32)
     with pytest.raises(triton.CompilationError) as exc:
-        _cast_integer_modes.warmup(src, dst, dst, 8, False, grid=(1, ))
+        _cast_modes.warmup(src, dst, dst, 8, False, grid=(1, ))
     assert "Saturating fp32 to int32 is unsupported" in str(exc.value.__cause__)
 
 
@@ -344,87 +230,61 @@ def test_910b_clamped_rint_int8_fusion(dtype, clamp_first):
     assert torch.equal(out.cpu(), expected)
 
 
-def cast_npu(para_type, data_type, to_para, to_dtype, XB, YB, ZB, overflow_mode):
-
-    print(f"TESTING: cast from {para_type} to {to_para} in shape ({XB}, {YB}, {ZB})")
-
-    if para_type == "*i1":
-        x = torch.randint(low=0, high=2, size=(XB, YB, ZB), dtype=data_type).npu()
-    elif (para_type == "*i8" or para_type == "*i16" or para_type == "*i32" or para_type == "*64"):
-        x = torch.randint(low=-128, high=128, size=(XB, YB, ZB), dtype=data_type).npu()
-    elif para_type == "*i16":
-        x = torch.randint(low=-32768, high=32768, size=(XB, YB, ZB), dtype=data_type).npu()
-    elif para_type == "*i32":
-        x = torch.randint(low=-65536, high=65536, size=(XB, YB, ZB), dtype=data_type).npu()
-    elif para_type == "*i64":
-        x = torch.randint(low=-65536, high=65536, size=(XB, YB, ZB), dtype=data_type).npu()
-    else:  # float
-        x = torch.randn((XB, YB, ZB), dtype=data_type).npu()
-
-    if to_para == "*i1":
-        triton_func = cast_to_bool
-        cmp_type = "bool"
-    elif to_para == "*i8":
-        triton_func = cast_to_i8
-        cmp_type = "int8"
-    elif to_para == "*i16":
-        triton_func = cast_to_i16
-        cmp_type = "int16"
-    elif to_para == "*i32":
-        triton_func = cast_to_i32
-        cmp_type = "int32"
-    elif to_para == "*i64":
-        triton_func = cast_to_i64
-        cmp_type = "int64"
-    elif to_para == "*fp16":
-        triton_func = cast_to_fp16
-        cmp_type = "float16"
-    elif to_para == "*fp32":
-        triton_func = cast_to_fp32
-        cmp_type = "float32"
-    elif to_para == "*bf16":
-        triton_func = cast_to_bf16
-        cmp_type = "bfloat16"
-
-    output = torch.randint(1, (XB, YB, ZB), dtype=to_dtype).npu()
-
-    a = x.to(to_dtype)
-    dims = Dimensions(XB=XB, YB=YB, ZB=ZB)
-
-    triton_func[1, 1, 1](output, x, dims, overflow_mode)
-
-    test_common.validate_cmp(cmp_type, a, output, overflow_mode)
+@pytest.mark.parametrize("src_dtype,dst_dtype", [(src, dst)
+                                                 for src in (torch.int8, torch.float16, torch.float32)
+                                                 for dst in (torch.int8, torch.float16, torch.float32)
+                                                 if src != dst])
+def test_cast_high_priority_dtype(src_dtype, dst_dtype):
+    shape = (8, 32, 32)
+    lanes = torch.arange(int(np.prod(shape)), dtype=torch.int32).reshape(shape)
+    src = lanes.to(torch.int8) if src_dtype == torch.int8 else ((lanes - 4096) / 8).to(src_dtype)
+    sat = torch.empty(shape, dtype=dst_dtype, device="npu")
+    trunc = torch.empty_like(sat)
+    _cast_modes[(1, )](src.npu(), sat, trunc, src.numel(), False, shape)
+    if dst_dtype == torch.int8:
+        ref = src.trunc().to(torch.int32)
+        assert torch.equal(sat.cpu(), ref.clamp(-128, 127).to(dst_dtype))
+        assert torch.equal(trunc.cpu(), ref.to(dst_dtype))
+    else:
+        expected = src.to(dst_dtype)
+        assert torch.equal(sat.cpu(), expected)
+        assert torch.equal(trunc.cpu(), expected)
 
 
-def test_cast_high_priority_dtype():
+@triton.jit
+def _int32_to_bf16(src, dst, n, BLOCK: tl.constexpr, MODE: tl.constexpr):
+    i = tl.program_id(0) if MODE == "scalar" else tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(src + i, i < n, other=0)
+    y = al.cast(x, tl.bfloat16) if MODE == "extension" else x.to(tl.bfloat16)
+    tl.store(dst + i, y, i < n)
 
-    typelist = [
-        (torch.int8, "*i8"),
-        (torch.float32, "*fp32"),
-        (torch.float16, "*fp16"),
-    ]
 
-    overflow_mode = [
-        0,  # "trunc",
-        1,  # "saturate",
-    ]
+@pytest.mark.parametrize("mode", ["tensor", "extension", "scalar"])
+def test_int32_to_bf16_rtne(mode):
+    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("910B signed INT32 conversion")
+    # Every integral BF16 midpoint and both neighbors, including binade boundaries.
+    values = {0, 1, -1, -(2**31), 2**31 - 1}
+    for exponent in range(8, 31):
+        step = 1 << (exponent - 7)
+        for mantissa in range(128, 256):
+            midpoint = mantissa * step + step // 2
+            for delta in (-1, 0, 1):
+                values.update((midpoint + delta, -midpoint - delta))
 
-    shapes = [(8, 32, 32)]
-    ContinueList = []
-    for src in typelist:
-        for dst in typelist:
-            if src != dst and (src[1], dst[1]) not in ContinueList:
-                for shape in shapes:
-                    for mode in overflow_mode:
-                        (
-                            src[1],
-                            src[0],
-                            dst[1],
-                            dst[0],
-                            shape[0],
-                            shape[1],
-                            shape[2],
-                            mode,
-                        )
+    def reference(x):
+        # Keep eight significant bits. A reference through FP32 would hide double rounding.
+        step = 1 << max(0, abs(x).bit_length() - 8)
+        q, r = divmod(abs(x), step)
+        if 2 * r > step or (2 * r == step and q % 2):
+            q += 1
+        return (-q if x < 0 else q) * step
 
-    print("test_cast_full passed")
+    src = torch.tensor(sorted(values), dtype=torch.int32)
+    expected = torch.tensor([reference(x) for x in src.tolist()], dtype=torch.int64)
+    dst = torch.full((src.numel() + 32, ), 85, dtype=torch.bfloat16, device="npu")
+    block = 1 if mode == "scalar" else 256
+    _int32_to_bf16[(triton.cdiv(src.numel(), block), )](src.npu(), dst[16:-16], src.numel(), block, mode)
+    actual = dst.cpu()
+    assert torch.equal(actual[16:-16].double(), expected.double())
+    assert torch.all(actual[:16] == 85) and torch.all(actual[-16:] == 85)

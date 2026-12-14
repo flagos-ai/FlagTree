@@ -655,6 +655,20 @@ void TritonToHFusionPass::runOnOperation() {
       [](arith::ShLIOp op) { op->removeAttr("ascend.exact_fp32_high_word"); });
   // Lower floating results that survive integer-cast fusion.
   if (on910B) {
+    // Discrete stores extract individual lanes. Moving an extract before
+    // fptosi would leave the saturation marker on the unused tensor result.
+    module.walk([](annotation::MarkOp mark) {
+      auto mode = mark->getAttrOfType<StringAttr>("overflow_mode");
+      if (!mode || mode.getValue() != "saturate" || mark->getNumOperands() != 1)
+        return;
+      Value value = mark->getOperand(0);
+      if (!value.getDefiningOp<arith::FPToSIOp>() ||
+          !getElementTypeOrSelf(value).isInteger(8))
+        return;
+      for (Operation *user : value.getUsers())
+        if (isa<tensor::ExtractOp, tensor::ExtractSliceOp>(user))
+          user->setAttr("disable_bubble_up", UnitAttr::get(mark.getContext()));
+    });
     IRRewriter rewriter(&getContext());
     module.walk(
         [&](math::RoundEvenOp op) { lowerRemainingRint(op, rewriter); });

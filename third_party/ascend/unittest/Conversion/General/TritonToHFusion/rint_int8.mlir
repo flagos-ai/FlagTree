@@ -1,7 +1,22 @@
 // SPDX-License-Identifier: MIT
 // RUN: triton-opt %s -triton-to-hfusion | FileCheck %s
 
+// RUN: triton-opt %s -triton-to-hfusion --bubble-up-operation | FileCheck %s --check-prefix=STORE
+
 module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
+  // STORE-LABEL: tt.func @saturating_extract
+  // STORE: %[[BYTES:.*]] = arith.fptosi {{.*}} : tensor<32xf32> to tensor<32xi8>
+  // STORE: annotation.mark %[[BYTES]] {overflow_mode = "saturate"}
+  // STORE: tensor.extract %[[BYTES]]
+  // STORE-NOT: arith.fptosi
+  // STORE: tt.return
+  tt.func @saturating_extract(%x: tensor<32xf32>, %i: index) -> i8 {
+    %s = arith.fptosi %x : tensor<32xf32> to tensor<32xi8>
+    annotation.mark %s {overflow_mode = "saturate"} : tensor<32xi8>
+    %v = tensor.extract %s[%i] : tensor<32xi8>
+    tt.return %v : i8
+  }
+
   // CHECK-LABEL: tt.func @uniform_signed
   // CHECK: arith.cmpf ord
   // CHECK: arith.select

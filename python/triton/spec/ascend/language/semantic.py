@@ -942,6 +942,22 @@ class TritonSemantic(Generic[TensorTy]):
             signed = self.where(self.greater_equal(exponent, 60), 0, signed)
         return self.cast(self.where(self.less_than(exponent, 0), 0, signed), tl.int8)
 
+    def _int32_to_bf16(self, x: TensorTy) -> TensorTy:
+        # Above 2**24, converting to FP32 can round a neighbor onto a BF16
+        # midpoint. All such midpoints are multiples of 256. Map each open
+        # interval between multiples of 256 to its exactly representable
+        # center, preserving the side of every tie, also for negative x.
+        exact_limit = 1 << 24
+        large = self.or_(self.less_than(x, -exact_limit), self.greater_than(x, exact_limit))
+        lower = self.and_(x, -256)
+        adjust = self.and_(large, self.not_equal(x, lower))
+        exact = self.where(adjust, self.or_(lower, 128), x)
+        bits = self.bitcast(self.cast(exact, tl.float32), tl.int32)
+        # All results are finite. Bias the discarded 16 bits for ties-to-even.
+        odd = self.and_(self.lshr(bits, 16), 1)
+        biased = self.add(bits, self.add(0x7fff, odd, False), False)
+        return self.bitcast(self.cast(self.lshr(biased, 16), tl.uint16), tl.bfloat16)
+
     def _saturate_to_byte_910b(self, x: TensorTy, dst: tl.dtype) -> TensorTy:
         # BiSheng lowers saturating F16/F32 -> S8 to vector conversions. F32
         # represents every INT8 exactly, including both saturation boundaries.
@@ -981,6 +997,11 @@ class TritonSemantic(Generic[TensorTy]):
                 raise ValueError("fp_downcast_rounding should be set only for truncating fp conversions. "
                                  "Source scalar type is " + str(src_sca_ty) + " and destination type is " +
                                  str(dst_sca_ty))
+
+        if src_sca_ty == tl.int32 and dst_sca_ty == tl.bfloat16:
+            from triton.runtime.interpreter import InterpreterBuilder
+            if is_ascend_910b_arch(self.builder.options.arch) or isinstance(self.builder, InterpreterBuilder):
+                return self._int32_to_bf16(input)
 
         int8_on_910b = tl.int8 in (src_sca_ty, dst_sca_ty) and is_ascend_910b_arch(self.builder.options.arch)
         if tl.int8 in (src_sca_ty, dst_sca_ty):

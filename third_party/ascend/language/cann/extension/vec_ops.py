@@ -524,8 +524,8 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
         return _semantic.bitcast(input, dtype)
     overflow_mode = _unwrap_if_constexpr(overflow_mode)
     dst = _unwrap_if_constexpr(dtype).scalar
-    if (input.dtype.is_floating() and dst.is_int() and overflow_mode == "saturate"
-            and not _use_910_95_hw_saturate(_semantic)
+    if (input.dtype == tl.int32 and dst == tl.bfloat16 or input.dtype.is_floating() and dst.is_int()
+            and overflow_mode == "saturate" and not _use_910_95_hw_saturate(_semantic)
             or dst.is_int8() and (input.dtype in (tl.float16, tl.bfloat16, tl.float32)
                                   or _semantic._software_storage_type(input.dtype) is not None)
             or input.dtype.is_int8() and _semantic._software_storage_type(dst) is not None):

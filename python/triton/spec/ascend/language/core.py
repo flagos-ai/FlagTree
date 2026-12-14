@@ -1959,6 +1959,9 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
     """
     Casts a tensor to the given :code:`dtype`.
 
+    On Ascend 910B, converting signed INT32 to BF16 rounds directly
+    to nearest, ties to even, including values outside the exact FP32 range.
+
     :param dtype: The target data type.
     :type dtype: tl.dtype
     :param fp_downcast_rounding: The rounding mode for downcasting
