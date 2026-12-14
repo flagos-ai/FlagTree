@@ -35,7 +35,7 @@ module {
     tt.return
   }
   tt.func public @kernel() {
-    %buf = tile.alloc {space = 7 : i64, tle.gpu_layout = #shared} : <[16], f32, shared>
+    %buf = tile.alloc {space = 7 : i64, tle.gpu_layout = #shared, hcu.auto_shared_layout = true} : <[16], f32, shared>
     ttg.warp_specialize(%buf)
     default {
       ttg.warp_yield
@@ -68,6 +68,7 @@ module {
     assert re.search(r"tt.call @consume\(%\w+\) : \(!ttg.memdesc<16xf32,", lowered)
     assert "@write" not in lowered
     assert "ttg.local_store" in lowered
+    assert "hcu.auto_shared_layout = true" in lowered
     assert "tile." not in lowered
     assert "builtin.unrealized_conversion_cast" not in lowered
 

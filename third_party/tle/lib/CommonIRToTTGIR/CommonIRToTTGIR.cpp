@@ -344,9 +344,10 @@ convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
             ? builder.create<ttg::LocalAllocOp>(op.getLoc(), *memDescType,
                                                 initialValue)
             : builder.create<ttg::LocalAllocOp>(op.getLoc(), *memDescType);
-    constexpr char autoSharedLayoutAttr[] = "musa_tle.auto_shared_layout";
-    if (Attribute layout = op->getAttr(autoSharedLayoutAttr))
-      alloc->setAttr(autoSharedLayoutAttr, layout);
+    for (StringRef attr :
+         {"musa_tle.auto_shared_layout", "hcu.auto_shared_layout"})
+      if (Attribute layout = op->getAttr(attr))
+        alloc->setAttr(attr, layout);
     mapped[op.getResult()] = alloc;
     eraseOps.push_back(op);
     return WalkResult::advance();

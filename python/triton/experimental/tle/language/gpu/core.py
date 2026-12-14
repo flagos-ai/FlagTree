@@ -659,6 +659,8 @@ def alloc(
             )
             if mthreads_auto_sqmma_shared_layout:
                 buffer.handle.set_attr("musa_tle.auto_shared_layout", _semantic.builder.get_unit_attr())
+            if hcu_auto_shared_layout:
+                buffer.handle.set_attr("hcu.auto_shared_layout", _semantic.builder.get_bool_attr(True))
             if init_value is not None and mthreads_common.enabled():
                 buffer.handle.set_attr("musa_tle.initialized_alloc", _semantic.builder.get_unit_attr())
             return buffer
