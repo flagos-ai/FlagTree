@@ -1,8 +1,8 @@
 """One late LLVM transaction; native completion remains mandatory."""
 
 
-def prepare_memory_schedule(source, metadata, options, llvm, skip_schedule=False):
-    schedule = options.memory_mma_schedule and not skip_schedule
+def prepare_memory_schedule(source, metadata, options, llvm):
+    schedule = options.memory_mma_schedule
     # Legality alone does not prove profitability: factoring and OR/shift
     # folding can worsen scheduling or extend address-register live ranges.
     factor = options.buffer_store_factor_offsets

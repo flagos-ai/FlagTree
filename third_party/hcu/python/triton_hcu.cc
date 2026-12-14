@@ -471,51 +471,6 @@ void init_triton_hcu(py::module &&m) {
         mlir::ROCDL::SchedBarrier::create(builder, loc, mask);
       },
       py::arg("builder"), py::arg("loc"), py::arg("mask") = 0);
-  using namespace mlir;
-  namespace tt = mlir::triton;
-  namespace tg = mlir::triton::gpu;
-  auto scalarTypes = [](ValueRange values, unsigned width, unsigned count) {
-    if (values.size() != count)
-      throw std::invalid_argument(
-          "structured register coordinate/extent/stride count mismatch");
-    for (Value value : values)
-      if (!value || !value.getType().isInteger(width))
-        throw std::invalid_argument(
-            "structured register coordinate/extent/stride has wrong scalar "
-            "type");
-  };
-  m.def("create_structured_register_load",
-        [scalarTypes](OpBuilder &b, Location loc, Value base, Type resultType,
-                      const std::vector<Value> &shape,
-                      const std::vector<Value> &strides,
-                      const std::vector<Value> &indices) -> Value {
-          auto result = dyn_cast<RankedTensorType>(resultType);
-          auto ptr = dyn_cast<tt::PointerType>(base.getType());
-          if (!result || result.getRank() != 2 ||
-              !(result.getElementType().isF16() ||
-                result.getElementType().isBF16()) ||
-              !isa<tg::DistributedEncodingTrait>(result.getEncoding()) ||
-              !ptr || ptr.getAddressSpace() != 1 ||
-              ptr.getPointeeType() != result.getElementType())
-            throw std::invalid_argument(
-                "structured register load needs matching AS1 f16/bf16 pointer "
-                "and rank-two distributed result");
-          scalarTypes(shape, 32, 2);
-          scalarTypes(strides, 64, 2);
-          scalarTypes(indices, 32, 3);
-          SmallVector<int32_t> tile;
-          for (int64_t d : result.getShape()) {
-            if (d < 1 || d > INT32_MAX)
-              throw std::invalid_argument("invalid structured register tile");
-            tile.push_back(int32_t(d));
-          }
-          auto op = b.create<tt::MatrixLoadOp>(
-              loc, resultType, base, shape, strides, tile, indices,
-              ArrayRef<int32_t>{}, tt::CacheModifier::NONE,
-              tt::EvictionPolicy::NORMAL, false);
-          op->setAttr("hcu.structured_register", b.getUnitAttr());
-          return op.getResult();
-        });
   // Reuse MLIR's standard LLVM loop metadata, as other backends do. Preserve
   // other loop annotations; explicit LLVM unroll hints take precedence.
   m.def("disable_llvm_loop_unroll", [](mlir::ModuleOp mod) {

@@ -1130,153 +1130,109 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def _make_amdgcn_with_schedules(src, metadata, options, _skip_schedules=False):
-        # Scheduling preparations are late: cached LLIR stays exact, and all paths
-        # (including LLVM FileSource) use the same native completion check.
-        stage_original = src
-        schedule_original = None
-        # Retired experiment IR cannot recover its pre-schedule source and
-        # operand-overlap did not prove cross-wave WAR. Do not silently accept
-        # those old private attributes under a different scheduling policy.
         if any(marker in src for marker in ("hcu.packet.wait.rotation", "hcu.packet.post_mma_wait",
                                             "hcu.packet.operand_overlap.experimental")):
             raise HSACOError("Retired experimental schedule IR; recompile the unscheduled source")
-        imported_schedule = any(marker in src for marker in ("hcu.mma.phase.loop", "hcu.memory.post_mma_wait"))
-        validate_imported_schedule = imported_schedule
+        imported = any(marker in src for marker in ("hcu.mma.phase.loop", "hcu.memory.post_mma_wait"))
 
-        def fallback_schedules(reason):
+        def validate(asm, result_metadata):
+            from .mma_phase import check_native_readiness
+            label = "Imported schedule IR failed " if imported else ""
+            try:
+                audit = check_native_readiness(asm, result_metadata["name"])
+            except Exception as error:
+                raise HSACOError(label + "native checker: " + str(error)) from error
+            if not audit["accepted"]:
+                raise HSACOError(label + "native completion: " + audit["reason"])
+            result_metadata["hcu_schedule_native_readiness"] = audit
+            if result_metadata.get("hcu_post_mma_wait_loops", 0):
+                result_metadata["hcu_post_mma_wait_result"] = audit["reason"]
             if options.memory_mma_schedule:
-                metadata["hcu_post_mma_wait_result"] = "fallback: " + reason
-                metadata["hcu_post_mma_wait_loops"] = 0
-            if options.memory_mma_schedule:
-                metadata["hcu_mma_phase_result"] = "fallback: " + reason
-                metadata["hcu_mma_phase_loops"] = 0
-            result = HIPBackend._make_amdgcn_with_schedules(stage_original, metadata, options, _skip_schedules=True)
-            # An imported already-scheduled FileSource has no earlier source
-            # to recover. Never let recursive fallback bypass its native guard.
-            if imported_schedule:
-                from .mma_phase import check_native_readiness
-                audit = check_native_readiness(result, metadata["name"])
-                if not audit["accepted"]:
-                    raise HSACOError("Imported schedule IR failed native completion: " + audit["reason"])
-            return result
+                result_metadata["hcu_mma_phase_result"] = audit["reason"]
 
-        try:
-            src, prepared = prepare_memory_schedule(src, metadata, options, llvm, _skip_schedules)
-            if prepared:
-                schedule_original = stage_original
-        except (RuntimeError, ValueError) as error:
-            if _skip_schedules:
-                raise
-            return fallback_schedules("preparation: " + str(error))
-        # Find kernel names (there should only be one)
-        # We get the name at the last possible step to accommodate `triton.compile`
-        # on user-provided LLVM
+        candidate, needs_native_check = src, False
+        candidate_metadata = dict(metadata)
+        fallback_reason = None
+        if not _skip_schedules:
+            try:
+                candidate, needs_native_check = prepare_memory_schedule(src, candidate_metadata, options, llvm)
+            except (RuntimeError, ValueError) as error:
+                fallback_reason = "preparation: " + str(error)
+
+        if fallback_reason is None:
+            try:
+                asm = HIPBackend._compile_native_assembly(candidate, candidate_metadata, options)
+                if imported or needs_native_check:
+                    validate(asm, candidate_metadata)
+            except HSACOError as error:
+                if candidate == src:
+                    raise
+                fallback_reason = error.error_message or str(error)
+            else:
+                metadata.update(candidate_metadata)
+                return asm
+
+        # Retry the original input once with fresh metadata. This path bypasses
+        # every optional LLVM rewrite, including address and packing transforms.
+        original_metadata = dict(metadata)
+        asm = HIPBackend._compile_native_assembly(src, original_metadata, options)
+        if imported:
+            validate(asm, original_metadata)
+        message = "fallback: " + fallback_reason
+        original_metadata["hcu_memory_transform_result"] = message
+        if options.memory_mma_schedule:
+            original_metadata.update(hcu_post_mma_wait_result=message, hcu_post_mma_wait_loops=0,
+                                     hcu_mma_phase_result=message, hcu_mma_phase_loops=0)
+        metadata.update(original_metadata)
+        return asm
+
+    @staticmethod
+    def _compile_native_assembly(src, metadata, options):
         names = re.findall(r"define amdgpu_kernel void @([a-zA-Z_][a-zA-Z0-9_]*)", src)
         assert len(names) == 1
         metadata["name"] = names[0]
-        # llvm -> hsaco
+
         flags = []
-        # The sink-insts-to-avoid-spills flag asks LLVM backend to sink instructions
-        # into loops to avoid register spills in the MachineSinking pass, while it
-        # can also lead to regression in some cases. But from current observation,
-        # the regression is not significant. It would be better to have some heuristics.
         if "attention" in _schedule_hints(options.schedule_hint):
-            flags.append('sink-insts-to-avoid-spills')
-        # features = '-real-true16' if 'gfx11' in options.arch else ''
-        # amdgcn = llvm.translate_to_asm(src, hcu.TARGET_TRIPLE, options.arch, features, flags, options.enable_fp_fusion,
-        #                                False)
-        kernel_ir = str(src)
-        # Prefer dcc for tle.raw when IR has no buffer.rsrc (dcc rejects that intrinsic).
-        # Path follows FlagTree/DTK layout: {ROCM_PATH|/opt/dtk}/dcc/bin/dcc
+            flags.append("sink-insts-to-avoid-spills")
         dcc = Path(HIPBackend.path_to_rocm()) / "dcc" / "bin" / "dcc"
-        use_dcc = (bool(metadata.get("hcu_tle_raw")) and dcc.is_file()
-                   and "llvm.amdgcn.make.buffer.rsrc" not in kernel_ir)
+        use_dcc = (bool(metadata.get("hcu_tle_raw")) and dcc.is_file() and "llvm.amdgcn.make.buffer.rsrc" not in src)
         metadata["hcu_raw_dcc"] = use_dcc
         asm_compiler = str(dcc) if use_dcc else HIPBackend.path_to_rocm_clang()
         llvm_link = HIPBackend.path_to_rocm_llvm() / "bin" / "llvm-link" if metadata.get("use_dushmem") else None
+        kernel_ir = adapt_buffer_resources(src, asm_compiler, options.arch, llvm, llvm_link)
+
         try:
-            kernel_ir = adapt_buffer_resources(kernel_ir, asm_compiler, options.arch, llvm, llvm_link)
-        except HSACOError as error:
-            if schedule_original is not None:
-                return fallback_schedules("target buffer-resource ABI: " + str(error))
-            raise
-        llir_file = asm_file = linked_file = None
-        try:
-            with tempfile.NamedTemporaryFile(mode='w', suffix=".ll", delete=False) as f:
-                llir_file = f.name
-                f.write(kernel_ir)
+            with tempfile.TemporaryDirectory(prefix="hcu-codegen-") as directory:
+                llir_file = Path(directory) / "kernel.ll"
+                asm_file = Path(directory) / "kernel.s"
+                llir_file.write_text(kernel_ir)
+                asm_input = llir_file
+                if llvm_link is not None:
+                    from triton.experimental.tle.raw.hcu.dushmem import resolve_dushmem_device_bitcode
+                    bitcode = resolve_dushmem_device_bitcode(arch=options.arch)
+                    asm_input = Path(directory) / "linked.bc"
+                    subprocess.run([llvm_link, llir_file, bitcode, "-o", asm_input], check=True, capture_output=True,
+                                   text=True)
 
-            asm_file = tempfile.mktemp(suffix=".amdgcn")
-            # dcc or aillvm clang: both drive llir -> .s
-            asm_args = (["-target", hcu.TARGET_TRIPLE, f"-mcpu={options.arch}", "-O3"]
-                        if use_dcc else HIPBackend._get_clang_args(metadata, options) + flags)
-
-            # Fixme: link it before run llvm.optimize_module()
-            if llvm_link is not None:
-                from triton.experimental.tle.raw.hcu.dushmem import resolve_dushmem_device_bitcode
-                linked_file = tempfile.mktemp(suffix="_linked.bc")
-                bitcode = resolve_dushmem_device_bitcode(arch=options.arch)
-                link_command = [
-                    llvm_link,
-                    llir_file,
-                    bitcode,
-                    "-o",
-                    linked_file,
-                ]
-                subprocess.run(link_command, check=True, capture_output=True, text=True)
-
-            # Compile to ASM; if dcc fails, retry with aillvm.
-            asm_input = linked_file or llir_file
-            asm_command = [asm_compiler] + asm_args + [asm_input, "-S", "-o", asm_file]
-            result = subprocess.run(asm_command, capture_output=True, text=True)
-            if result.returncode != 0 and use_dcc:
-                print(f"[hcu_raw_dcc] dcc failed; falling back to aillvm\n{result.stderr}", flush=True)
-                metadata["hcu_raw_dcc"] = False
-                asm_command = ([HIPBackend.path_to_rocm_clang()] + HIPBackend._get_clang_args(metadata, options) +
-                               flags + [asm_input, "-S", "-o", asm_file])
-                result = subprocess.run(asm_command, check=True, capture_output=True, text=True)
-            elif result.returncode != 0:
-                raise subprocess.CalledProcessError(result.returncode, asm_command, result.stdout, result.stderr)
-            if options.wdra_enabled:
-                print(result.stdout + result.stderr, flush=True)
-
-            with open(asm_file, "r") as fd_out:
-                amdgcn = fd_out.read()
-
-        except subprocess.CalledProcessError as e:
-            if schedule_original is not None:
-                return fallback_schedules("target compilation")
-            print(f"Compilation failed: {e.stderr}")
-            raise HSACOError(f"Compilation failed: {e.stderr}") from e
-        except IOError as e:
-            if schedule_original is not None:
-                return fallback_schedules("target I/O: " + str(e))
-            print(f"File operation failed: {str(e)}")
-            raise HSACOError(f"File operation failed: {str(e)}") from e
-        finally:
-            # Clean up temporary files
-            for file in (llir_file, linked_file, asm_file):
-                if file is not None and os.path.exists(file):
-                    os.remove(file)
-        if schedule_original is not None or validate_imported_schedule:
-            from .mma_phase import check_native_readiness
-            try:
-                audit = check_native_readiness(amdgcn, metadata["name"])
-            except Exception as error:
-                if schedule_original is not None:
-                    return fallback_schedules("native checker: " + str(error))
-                raise HSACOError("Imported schedule native checker failed: " + str(error)) from error
-            # Readiness of the final native code is separate from whether
-            # each requested IR scheduling preparation actually applied.
-            metadata["hcu_schedule_native_readiness"] = audit
-            if options.memory_mma_schedule and metadata.get("hcu_post_mma_wait_loops", 0):
-                metadata["hcu_post_mma_wait_result"] = audit["reason"]
-            if options.memory_mma_schedule:
-                metadata["hcu_mma_phase_result"] = audit["reason"]
-            if not audit["accepted"]:
-                if schedule_original is None:
-                    raise HSACOError("Imported schedule IR failed native completion: " + audit["reason"])
-                return fallback_schedules("native completion: " + audit["reason"])
+                asm_args = (["-target", hcu.TARGET_TRIPLE, f"-mcpu={options.arch}", "-O3"]
+                            if use_dcc else HIPBackend._get_clang_args(metadata, options) + flags)
+                output_args = [asm_input, "-S", "-o", asm_file]
+                result = subprocess.run([asm_compiler] + asm_args + output_args, check=not use_dcc, capture_output=True,
+                                        text=True)
+                if result.returncode:
+                    print(f"[hcu_raw_dcc] dcc failed; falling back to aillvm\n{result.stderr}", flush=True)
+                    metadata["hcu_raw_dcc"] = False
+                    result = subprocess.run([HIPBackend.path_to_rocm_clang()] +
+                                            HIPBackend._get_clang_args(metadata, options) + flags + output_args,
+                                            check=True, capture_output=True, text=True)
+                if options.wdra_enabled:
+                    print(result.stdout + result.stderr, flush=True)
+                amdgcn = asm_file.read_text()
+        except subprocess.CalledProcessError as error:
+            raise HSACOError(f"Compilation failed: {error.stderr}") from error
+        except OSError as error:
+            raise HSACOError(f"File operation failed: {error}") from error
         if knobs.hcu.dump_amdgcn:
             print("// -----// HCUGCN Dump //----- //")
             print(amdgcn)

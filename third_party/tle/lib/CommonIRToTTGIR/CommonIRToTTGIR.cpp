@@ -77,6 +77,47 @@ getSubviewMemDescType(tile::SubViewOp op, ttg::MemDescType sourceType) {
   return *resultType;
 }
 
+// [CommonIR] The TritonGPU dialect exposes a warp_specialize op's explicit
+// captures directly on the op in most backends (upstream/metax/enflame/hcu),
+// but on the nested partitions op in others (mthreads). Pick whichever
+// accessor compiles so this generic pass stays backend-agnostic.
+namespace {
+template <typename Op>
+auto getWarpSpecializeExplicitCaptures(Op op, int)
+    -> decltype(op.getExplicitCaptures()) {
+  return op.getExplicitCaptures();
+}
+template <typename Op>
+auto getWarpSpecializeExplicitCaptures(Op op, long)
+    -> decltype(op.getPartitionOp().getExplicitCaptures()) {
+  return op.getPartitionOp().getExplicitCaptures();
+}
+} // namespace
+
+// Follow the same forwarding edges as buffer-region conversion, which runs
+// after callee argument types are established.
+static Value getRegionBufferSource(BlockArgument argument) {
+  Block *block = argument.getOwner();
+  Region *region = block->getParent();
+  Operation *owner = region->getParentOp();
+  if (&region->front() != block)
+    return {};
+  unsigned index = argument.getArgNumber();
+  if (auto loop = dyn_cast<scf::ForOp>(owner)) {
+    if (index != 0 && index <= loop.getInitArgs().size())
+      return loop.getInitArgs()[index - 1];
+    return {};
+  }
+
+  auto warp = dyn_cast<ttg::WarpSpecializeOp>(owner);
+  if (!warp)
+    warp = owner->getParentOfType<ttg::WarpSpecializeOp>();
+  if (!warp || !llvm::is_contained(warp.getPartitionRegions(), region))
+    return {};
+  auto captures = getWarpSpecializeExplicitCaptures(warp, 0);
+  return index < captures.size() ? captures[index] : Value{};
+}
+
 static FailureOr<ttg::MemDescType>
 inferCallOperandMemDescType(Value operand,
                             const llvm::DenseMap<Value, Value> &mapped) {
@@ -84,6 +125,11 @@ inferCallOperandMemDescType(Value operand,
     return dyn_cast<ttg::MemDescType>(it->second.getType());
   if (auto type = dyn_cast<ttg::MemDescType>(operand.getType()))
     return type;
+
+  if (auto argument = dyn_cast<BlockArgument>(operand)) {
+    if (Value source = getRegionBufferSource(argument))
+      return inferCallOperandMemDescType(source, mapped);
+  }
 
   // Calls can pass a view before the pass has lowered tile.subview.
   auto subview = operand.getDefiningOp<tile::SubViewOp>();
@@ -175,23 +221,6 @@ static LogicalResult convertFunctionArguments(
   }
   return success();
 }
-
-// [CommonIR] The TritonGPU dialect exposes a warp_specialize op's explicit
-// captures directly on the op in most backends (upstream/metax/enflame/hcu),
-// but on the nested partitions op in others (mthreads). Pick whichever
-// accessor compiles so this generic pass stays backend-agnostic.
-namespace {
-template <typename Op>
-auto getWarpSpecializeExplicitCaptures(Op op, int)
-    -> decltype(op.getExplicitCaptures()) {
-  return op.getExplicitCaptures();
-}
-template <typename Op>
-auto getWarpSpecializeExplicitCaptures(Op op, long)
-    -> decltype(op.getPartitionOp().getExplicitCaptures()) {
-  return op.getPartitionOp().getExplicitCaptures();
-}
-} // namespace
 
 static WalkResult convertWarpSpecializeCaptures(
     ttg::WarpSpecializeOp op, llvm::DenseMap<Value, Value> &mapped,

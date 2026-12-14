@@ -106,6 +106,37 @@ def test_failed_fresh_schedule_recovers_exact_original_source(monkeypatch):
     assert metadata["hcu_post_mma_wait_result"].startswith("fallback: native completion")
 
 
+@pytest.mark.parametrize("transform", [
+    "hcu_factored_buffer_store_offsets",
+    "hcu_packed_bf16_round_sites",
+    "hcu_shifted_disjoint_or_sites",
+])
+def test_failed_memory_rewrite_retries_without_its_artifacts(monkeypatch, transform):
+    compiler = _memory_schedule_policy_compiler
+    calls = []
+    original = 'define amdgpu_kernel void @kernel() { ret void }'
+
+    def prepare(source, metadata, options, llvm):
+        metadata[transform] = 1
+        return source + "\n; rewritten", False
+
+    def compile_native(source, metadata, options):
+        calls.append(source)
+        if source != original:
+            metadata["name"] = "rejected"
+            raise compiler.HSACOError("rejected target IR")
+        metadata["name"] = "kernel"
+        return "original assembly"
+
+    monkeypatch.setattr(compiler, "prepare_memory_schedule", prepare)
+    monkeypatch.setattr(compiler.HIPBackend, "_compile_native_assembly", staticmethod(compile_native))
+    metadata = {"shared": 1024}
+    result = compiler.HIPBackend._make_amdgcn_with_schedules(original, metadata, compiler.HIPOptions(arch="gfx936"))
+    assert result == "original assembly"
+    assert calls == [original + "\n; rewritten", original]
+    assert metadata == {"shared": 1024, "name": "kernel", "hcu_memory_transform_result": "fallback: rejected target IR"}
+
+
 @pytest.mark.parametrize(
     "marker", ["hcu.packet.wait.rotation", "hcu.packet.post_mma_wait", "hcu.packet.operand_overlap.experimental"])
 def test_retired_unsafe_imported_schedule_is_rejected(monkeypatch, marker):
