@@ -1145,13 +1145,19 @@ class AscendBackend(BaseBackend):
 
     @functools.lru_cache()
     def hash(self):
-        # The common cache key scans triton/language, outside the Ascend
-        # semantic overlay actually used to build TTIR.
+        # The common key scans triton/language, not the active Ascend overlay
+        # or the TLE sources and device bitcode used by raw memory operations.
+        import triton
         from triton.language import core, semantic
         from triton.language.extra.cann import libdevice
-        from triton.language.extra.cann.extension import vec_ops
-        hashes = (get_file_hash256(module.__file__) for module in (core, semantic, libdevice, vec_ops))
-        return "-".join((str(self.target), *hashes))
+        from triton.language.extra.cann.extension import mem_ops, vec_ops
+        files = [module.__file__ for module in (core, semantic, libdevice, mem_ops, vec_ops)]
+        tle = Path(triton.__file__).parent / "experimental/tle/language/dsa/ascend"
+        for name in ("core.py", "custom_ops/registry.py", "custom_ops/custom_ops.bc"):
+            path = tle / name
+            if path.is_file():
+                files.append(str(path))
+        return "-".join((str(self.target), *(get_file_hash256(path) for path in files)))
 
     def get_module_map(self) -> Dict[str, ModuleType]:
         return {}

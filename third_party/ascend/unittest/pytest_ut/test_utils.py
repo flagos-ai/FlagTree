@@ -48,19 +48,27 @@ def test_get_cann_version_file_hash_file_not_find_case():
             get_cann_version_file_hash()
 
 
-@pytest.mark.parametrize("changed", ["core", "semantic", "libdevice", "vec_ops"])
+@pytest.mark.parametrize(
+    "changed", ["core", "semantic", "libdevice", "mem_ops", "vec_ops", "core.py", "registry.py", "custom_ops.bc"])
 def test_ascend_backend_frontend_hash(changed, tmp_path, monkeypatch):
+    import triton
     from triton.backends.compiler import GPUTarget
     from triton.backends.ascend.compiler import AscendBackend
     from triton.language import core, semantic
     from triton.language.extra.cann import libdevice
-    from triton.language.extra.cann.extension import vec_ops
+    from triton.language.extra.cann.extension import mem_ops, vec_ops
 
-    for module in (core, semantic, libdevice, vec_ops):
+    monkeypatch.setattr(triton, "__file__", str(tmp_path / "__init__.py"))
+    tle = tmp_path / "experimental/tle/language/dsa/ascend"
+    (tle / "custom_ops").mkdir(parents=True)
+    sources = [tle / "core.py", tle / "custom_ops/registry.py", tle / "custom_ops/custom_ops.bc"]
+    for module in (core, semantic, libdevice, mem_ops, vec_ops):
         path = tmp_path / module.__name__.split(".")[-1]
-        path.write_text("original")
+        sources.append(path)
         monkeypatch.setattr(module, "__file__", str(path))
+    for path in sources:
+        path.write_text("original")
     target = GPUTarget("npu", "Ascend910B4", 32)
     original = AscendBackend(target).hash()
-    (tmp_path / changed).write_text("modified")
+    next(path for path in sources if path.name == changed).write_text("modified")
     assert AscendBackend(target).hash() != original

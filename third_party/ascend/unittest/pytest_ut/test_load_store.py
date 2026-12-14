@@ -21,6 +21,7 @@
 import pytest
 import triton
 import triton.language as tl
+import triton.language.extra.cann.extension as al
 import triton.experimental.tle as tle
 import torch
 import torch_npu
@@ -134,6 +135,95 @@ def test_load_store_int8_ub_strided():
     expected[guard:-guard:2] = src
     kernel[(1, )](src.npu(), actual[guard:], rows, cols)
     assert torch.equal(actual.cpu(), expected)
+
+
+@triton.jit
+def _indexed_byte_copy(src, idx, dst, OP: tl.constexpr, PITCH: tl.constexpr):
+    row, col = tl.arange(0, 8), tl.arange(0, 32)
+    lanes = row[:, None] * 32 + col[None, :]
+    if OP == "put":
+        rows = tl.load(idx + row)
+        values = tl.load(src + lanes)
+        al.index_put(dst, rows, values, 0, 8, (8, 33), (0, 2), (PITCH, 2))
+    elif OP == "select":
+        rows = tl.load(idx + row)
+        values = al.index_select_simd(src, 0, rows, (8, 32), (-1, 0), (-1, 32))
+        tl.store(dst + lanes, values)
+    else:
+        indices = tl.load(idx + lanes)
+        if OP == "gather":
+            values = al.gather_out_to_ub(src, indices, 8, 0, (PITCH, 2), (9, 33), (1, 2), other=-91)
+            tl.store(dst + lanes, values)
+        elif OP == "scatter":
+            values = tl.load(src + lanes)
+            al.scatter_ub_to_out(dst, values, indices, 8, 0, (PITCH, 2), (9, 33), (1, 2))
+        else:
+            al.scatter_ub_to_out(dst, -127, indices, 32, 1, (PITCH, 2), (9, 34), (1, 2))
+
+
+@pytest.mark.parametrize("op", ["gather", "scatter", "put", "select", "scatter_scalar"])
+def test_load_store_int8_indexed(op):
+    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("910B INT8 indexed memory operations")
+    pitch, guard = 83, 32
+    packed = torch.arange(-128, 128, dtype=torch.int32).to(torch.int8).reshape(8, 32)
+    storage = torch.full((guard + 10 * pitch + guard, ), 85, dtype=torch.int8)
+    rows = torch.tensor([7, 0, 4, 2, 5, 6, 1, 3], dtype=torch.int32)
+    idx = rows
+    if op == "select":
+        expected, src = packed[rows.long()], packed
+    else:
+        if op == "put":
+            idx = rows.clone()
+            idx[1:3] = torch.tensor([-1, 8])
+            target_rows = idx.long()[:, None].expand(8, 32)
+            target_cols = torch.arange(32)[None, :].expand(8, 32)
+        elif op == "scatter_scalar":
+            idx = torch.arange(31, -1, -1).repeat(8, 1)
+            target_rows = torch.arange(8)[:, None].expand(8, 32)
+            target_cols = idx
+        else:
+            idx = (rows[:, None] + torch.arange(32, dtype=torch.int32)) % 8
+            idx[1, 2], idx[2, 3] = -1, 8
+            target_rows, target_cols = idx.long(), torch.arange(32)[None, :].expand(8, 32)
+        offset = 0 if op == "put" else 1
+        address = guard + (target_rows + offset) * pitch + (target_cols + 2) * 2
+        valid = (target_rows >= 0) & (target_rows < 8)
+        if op != "scatter_scalar":
+            valid &= target_cols < 31
+        if op == "gather":
+            src = torch.arange(storage.numel(), dtype=torch.int32).to(torch.int8)
+            expected = torch.full_like(packed, -91)
+            expected[valid] = src[address[valid]]
+            src = src[guard:]
+        else:
+            src, expected = packed, storage
+            expected[address[valid]] = -127 if op == "scatter_scalar" else src[valid]
+
+    result = torch.full_like(expected, 85, device="npu")
+    output = result if op in ("gather", "select") else result[guard:]
+    _indexed_byte_copy[(1, )](src.npu(), idx.npu(), output, op, pitch, num_warps=1)
+    assert torch.equal(result.cpu(), expected)
+
+
+def test_load_store_int8_index_put_3d():
+    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+        pytest.skip("910B INT8 indexed memory operations")
+
+    @triton.jit
+    def kernel(src, idx, dst, pitch):
+        i, j, k = tl.arange(0, 2), tl.arange(0, 4), tl.arange(0, 32)
+        values = tl.load(src + i[:, None, None] * 128 + j[None, :, None] * 32 + k[None, None, :])
+        indices = tl.load(idx + tl.reshape(j, (2, 2)))
+        al.index_put(dst, indices, values, 1, 4, (2, 4, 32), (0, 0, 0), (4 * pitch, pitch, 1))
+
+    src = torch.arange(-128, 128, dtype=torch.int32).to(torch.int8).reshape(2, 4, 32)
+    indices = torch.tensor([2, 3, 1, 0], dtype=torch.int64)
+    expected = torch.full((2, 4, 39), 85, dtype=torch.int8)
+    out = expected.npu()
+    expected[:, indices, :32] = src
+    kernel[(1, )](src.npu(), indices.npu(), out, 39, num_warps=1)
+    assert torch.equal(out.cpu(), expected)
 
 
 @pytest.mark.parametrize('param_list', [
