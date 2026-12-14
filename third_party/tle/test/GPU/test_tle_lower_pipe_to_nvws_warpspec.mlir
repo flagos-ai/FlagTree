@@ -122,7 +122,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     ttg.warp_specialize(%a, %b, %pipe_identity_4, %pipe_identity_5) attributes {requestedRegisters = array<i32: 240, 168>}
     default {
       // CHECK: default
-      // CHECK: nvws.producer_acquire %{{.*}}{{.*}} {async_task_id = array<i32: 0>}
+      // CHECK: nvws.producer_acquire %{{.*}}{{.*}} {async_task_id = array<i32: 0>, tle.pipe_collective_acquire}
       tle.pipe.writer_acquire %pipe_identity_4, %a[%c0, %false] {capacity = 2 : i32, pipe_name = "left", field_names = ["a"], scope = "cta"} : !ttg.memdesc<2x16xf16, #shared, #smem, mutable>
       tle.pipe.writer_commit %pipe_identity_4, %a[%c0] {capacity = 2 : i32, pipe_name = "left", field_names = ["a"], scope = "cta"} : !ttg.memdesc<2x16xf16, #shared, #smem, mutable>
       ttg.warp_yield
@@ -132,7 +132,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
       %p0_false = arith.constant false
       // CHECK: partition0
       // CHECK: nvws.consumer_wait %{{.*}}{{.*}} {async_task_id = array<i32: 1>}
-      // CHECK: nvws.producer_acquire %{{.*}}{{.*}} {async_task_id = array<i32: 1>}
+      // CHECK: nvws.producer_acquire %{{.*}}{{.*}} {async_task_id = array<i32: 1>, tle.pipe_collective_acquire}
       %closed_left = tle.pipe.reader_wait %pipe_identity_4_p0, %arg0[%p0_c0, %p0_false] {capacity = 2 : i32, pipe_name = "left", field_names = ["a"], scope = "cta"} : !ttg.memdesc<2x16xf16, #shared, #smem, mutable>
       tle.pipe.reader_release %pipe_identity_4_p0, %arg0[%p0_c0] {capacity = 2 : i32, pipe_name = "left", field_names = ["a"], scope = "cta"} : !ttg.memdesc<2x16xf16, #shared, #smem, mutable>
       tle.pipe.writer_acquire %pipe_identity_5_p0, %arg1[%p0_c0, %p0_false] {capacity = 1 : i32, pipe_name = "score", field_names = ["b"], scope = "cta"} : !ttg.memdesc<1x16xf16, #shared, #smem, mutable>
@@ -170,7 +170,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
       %p0_c0 = arith.constant 0 : i32
       %p0_false = arith.constant false
       // CHECK: partition0
-      // CHECK: nvws.producer_acquire %{{.*}}{{.*}} {async_task_id = array<i32: 1>}
+      // CHECK: nvws.producer_acquire %{{.*}}{{.*}} {async_task_id = array<i32: 1>, tle.pipe_collective_acquire}
       // CHECK: nvws.producer_commit %{{.*}}{{.*}} {async_task_id = array<i32: 1>}
       // CHECK: nvws.consumer_wait %{{.*}}{{.*}} {async_task_id = array<i32: 1>}
       // CHECK: nvws.consumer_release %{{.*}}{{.*}} {async_task_id = array<i32: 1>, release_count = 128 : i32}
