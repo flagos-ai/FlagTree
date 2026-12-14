@@ -646,7 +646,9 @@ def alloc(
 
         alignment_attr = None
         if alignment_bytes is not None:
-            # An explicit requirement can only strengthen the layout alignment.
+            # NVMMA's largest swizzle period is 1024 B; ordinary Swizzled
+            # layouts require 16 B. An explicit arena requirement is a
+            # lower bound, never an override that weakens either layout.
             layout_alignment = 1024 if isinstance(layout, tle.nv_mma_shared_layout) else 16
             alignment_attr = _semantic.builder.get_int32_attr(max(alignment_bytes, layout_alignment))
 
@@ -661,7 +663,7 @@ def alloc(
                 _semantic,
             )
             if alignment_attr is not None:
-                buffer.handle.set_attr("tle.gpu_alignment_bytes", alignment_attr)
+                buffer.handle.set_attr("alignment", alignment_attr)
             if mthreads_auto_sqmma_shared_layout:
                 buffer.handle.set_attr("musa_tle.auto_shared_layout", _semantic.builder.get_unit_attr())
             if init_value is not None and mthreads_common.enabled():
@@ -706,7 +708,6 @@ def alloc(
                         _semantic.builder.create_local_store(slot.handle, value.handle)
             if alignment_attr is not None:
                 tensor_handle.set_attr("alignment", alignment_attr)
-                tensor_handle.set_attr("tle.gpu_alignment_bytes", alignment_attr)
             if mthreads_auto_sqmma_shared_layout and alias is None:
                 mthreads_wgmma.mark_auto_shared_layout(_semantic.builder, tensor_handle)
             if logical_candidate:

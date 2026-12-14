@@ -319,8 +319,8 @@ private:
     // Set array size 0 and external linkage indicates that we use dynamic
     // shared allocation to allow a larger shared memory size for each kernel.
     //
-    // The base declaration provides 16B alignment for ordinary accesses.
-    // getStackPointer handles stronger explicit allocation requirements.
+    // Ask for 16B alignment on global_smem because that's the largest we should
+    // ever need (4xi32).
     auto arrayTy = LLVM::LLVMArrayType::get(elemTy, 0);
     LLVM::GlobalOp::create(
         b, loc, arrayTy, /*isConstant=*/false, LLVM::Linkage::External,
