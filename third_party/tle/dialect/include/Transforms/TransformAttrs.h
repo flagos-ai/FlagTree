@@ -53,6 +53,10 @@ inline constexpr llvm::StringLiteral
 inline constexpr llvm::StringLiteral
     kTlePipeCommitCpAsyncAttr("tle.pipe_commit_cp_async");
 
+// A reusable TLE pipe acquires the empty phase collectively in its writer role.
+inline constexpr llvm::StringLiteral
+    kTlePipeCollectiveAcquireAttr("tle.pipe_collective_acquire");
+
 // Marks TMA store ops whose commit-group boundary is represented explicitly by
 // a following tle.tma_store.commit_group op.
 inline constexpr llvm::StringLiteral
