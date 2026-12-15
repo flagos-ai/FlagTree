@@ -5,6 +5,9 @@
 
 namespace mlir::triton {
 
+// Infer the descriptor for a shared TileIR buffer before lowering.
+Type inferTileMemDescType(Value buffer);
+
 #define GEN_PASS_DECL
 #include "tle/include/CommonIRToTTGIR/Passes.h.inc"
 

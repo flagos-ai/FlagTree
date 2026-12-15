@@ -47,3 +47,26 @@ def test_tma_copy_binding_preserves_call_forms(logical_shape, policy):
         assert policy in source
     if logical_shape:
         assert "tle.logical_copy_shape = array<i64: 8, 8>" in source
+
+
+@builtin
+def _round_trip_with_binding(descriptor, shared, _semantic=None):
+    offsets = [_semantic.to_tensor(0).handle for _ in shared.shape]
+    copy = _semantic.builder.create_tma_copy
+    copy(descriptor.handle, shared.handle, offsets, barrier=None, expect_bytes=-1, copy_shape=list(shared.shape))
+    copy(shared.handle, descriptor.handle, offsets)
+
+
+@triton.jit
+def _round_trip_kernel():
+    pointer = tl.full((), 0, tl.uint64).to(tl.pointer_type(tl.uint8))
+    shared = tle.gpu.alloc([2, 8, 8], tl.float16, scope=tle.gpu.smem).slot(1)
+    descriptor = tle.gpu.reinterpret_tensor_map(pointer, shared)
+    _round_trip_with_binding(descriptor, shared)
+
+
+def test_tma_binding_keyword_load_and_three_argument_store():
+    module = run_parser(_round_trip_kernel, kwargs={"num_warps": 4}, target=GPUTarget("cuda", 90, 32))
+    load, store = [line for line in module.str_nodebug().splitlines() if "ttg.tma_copy" in line]
+    assert "tle.logical_copy_shape = array<i64: 8, 8>" in load
+    assert "!ttg.memdesc" in load and "!ttg.memdesc" in store

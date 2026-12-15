@@ -889,4 +889,24 @@ public:
 
 } // namespace
 
+Type inferTileMemDescType(Value buffer) {
+  auto type = dyn_cast<tile::BufType>(buffer.getType());
+  if (!type || type.getMemorySpace() != tile::MemorySpace::Shared)
+    return {};
+
+  if (auto alloc = buffer.getDefiningOp<tile::AllocOp>())
+    return getMemDescType(alloc, type).value_or(ttg::MemDescType{});
+  if (auto view = buffer.getDefiningOp<tile::SubViewOp>()) {
+    auto source = dyn_cast_if_present<ttg::MemDescType>(
+        inferTileMemDescType(view.getSource()));
+    if (source)
+      return getSubviewMemDescType(view, source).value_or(ttg::MemDescType{});
+  }
+  if (auto cast = buffer.getDefiningOp<UnrealizedConversionCastOp>()) {
+    if (cast.getInputs().size() == 1 && cast->getNumResults() == 1)
+      return dyn_cast<ttg::MemDescType>(cast.getInputs().front().getType());
+  }
+  return {};
+}
+
 } // namespace mlir::triton
