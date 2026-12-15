@@ -271,8 +271,8 @@ def rs_norm_ag_kernel(
     res_ptr,  # [rows of this rank, H], updated in place
     w_ptr,  # [H]
     out_ptr,  # [T, H], may alias x; QUANT: [rows of this rank, H]
-    q_ptr,  # QUANT: [T, H] fp8 of the normed rows
-    s_ptr,  # QUANT: [T] fp32 scale of every row of q
+    q_ptr,  # QUANT: fp8 of the normed rows, [T, H] with DO_AG else [rows of this rank, H]
+    s_ptr,  # QUANT: fp32 scale of every row of q
     buf_ptr,  # local data slots (start of the shared buffer), x dtype
     flag_ptr,  # local flags: [pid] for ring, [pid, source slot] for twoshot
     peer_ptr,  # int64 [W], every rank's buffer (IPC path)
@@ -297,8 +297,9 @@ def rs_norm_ag_kernel(
     BLOCK_H: tl.constexpr,
     TWO_SHOT: tl.constexpr,
     DO_AG: tl.constexpr,  # False: stop after the norm, out holds only my rows
-    QUANT: tl.constexpr,  # AG per-token fp8 codes + scale of the normed rows instead of the rows
+    QUANT: tl.constexpr,  # per-token fp8 codes + scale of the normed rows, AG'd in place of the rows with DO_AG
     FP8_MAX: tl.constexpr,
+    SCALE_MIN: tl.constexpr,  # QUANT without DO_AG: scale floor of vLLM's per-token fp8 quant
     BLOCK_W: tl.constexpr,  # QUANT: >= H / 4 + 1, the int32 words of a row on the wire
     PEER_PTR: tl.constexpr,
     RECV_LOAD: tl.constexpr,
@@ -390,7 +391,12 @@ def rs_norm_ag_kernel(
         rrms = 1 / tl.sqrt(tl.sum(x * x) / H + eps)
         tl.store(res_ptr + row + cols, x.to(dt), mask=m)
         y = (x * rrms * w).to(dt)
-        if QUANT:
+        if QUANT and not DO_AG:
+            tl.store(out_ptr + row + cols, y, mask=m)
+            q, sc = _quant_row_min_scale(y.to(tl.float32), m, FP8_MAX, SCALE_MIN)
+            tl.store(q_ptr + row + cols, q.to(q_ptr.dtype.element_ty), mask=m)
+            tl.store(s_ptr + lr, sc)
+        elif QUANT:
             tl.store(out_ptr + row + cols, y, mask=m)
             q, sc = _quant_row(y.to(tl.float32), m, FP8_MAX)
             words = _pack_fp8(q.to(q_ptr.dtype.element_ty), BLOCK_H)
@@ -1139,9 +1145,11 @@ class fused_rs_add_rms_norm_ag:
 
     gather=True (default): RS + add + RMSNorm + AG, replaces all_reduce + add norm.
     gather=False: RS + add + RMSNorm only, every rank keeps its normed rows.
-    quant=True (gather=True only): the AG carries per-token float8_e4m3fn codes of the normed rows and
+    quant=True, gather=True: the AG carries per-token float8_e4m3fn codes of the normed rows and
     their fp32 scale, max(amax, 1e-10) / 448, instead of the rows: half the bytes. Returns
     (out, q, scale); out holds only the normed rows of this rank, q is [T, H], scale [T, 1].
+    quant=True, gather=False: also quantizes the normed rows of this rank like vLLM's per-token fp8
+    quant, scale max(amax / 448, 1 / (448 * 512)), to feed an fp8 GEMM. q is [e - b, H], scale [e - b, 1].
     """
 
     @staticmethod
@@ -1175,7 +1183,8 @@ class fused_rs_add_rms_norm_ag:
         gather=True: returns the normed full [T, H], written into x unless `out` is given.
         gather=False: returns the normed rows of this rank [e - b, H], written into
         x[b:e] unless `out` is given.
-        quant=True: returns (out [e - b, H], q [T, H] float8_e4m3fn, scale [T, 1] float32)."""
+        quant=True: returns (out [e - b, H], q float8_e4m3fn, scale float32), q / scale hold T rows with
+        gather else e - b."""
         comm = self.comm
         T, H = x.shape
         W = comm.world_size
@@ -1190,17 +1199,18 @@ class fused_rs_add_rms_norm_ag:
             raise ValueError("tensors must be contiguous")
         if quant and not comm.platform.fp8_supported:
             raise NotImplementedError(f"{comm.platform.name}: fp8 quant AG is only enabled on fp8_supported platforms")
-        if quant and not (gather and x.element_size() == 2 and H % 4 == 0):
+        if quant and gather and not (x.element_size() == 2 and H % 4 == 0):
             # a row is H / 4 int32 words + a scale, and has to fit the H 16-bit elements of a slot row
-            raise ValueError("quant needs gather=True, a 16-bit x and H % 4 == 0")
+            raise ValueError("quant AG needs a 16-bit x and H % 4 == 0")
         full = gather and not quant
         if out is None:
             out = x if full else x[b:e]
         elif tuple(out.shape) != ((T, H) if full else (e - b, H)) or not out.is_contiguous():
             raise ValueError(f"bad out shape {tuple(out.shape)}")
         if quant:
-            q = torch.empty((T, H), dtype=torch.float8_e4m3fn, device=x.device) if q is None else q
-            scale = torch.empty((T, 1), dtype=torch.float32, device=x.device) if scale is None else scale
+            rows = T if gather else e - b
+            q = torch.empty((rows, H), dtype=torch.float8_e4m3fn, device=x.device) if q is None else q
+            scale = torch.empty((rows, 1), dtype=torch.float32, device=x.device) if scale is None else scale
             if q.dtype != torch.float8_e4m3fn:
                 raise ValueError(f"q must be float8_e4m3fn, got {q.dtype}")
         if T == 0:
@@ -1210,13 +1220,14 @@ class fused_rs_add_rms_norm_ag:
         steps = 1 if comm.mode == "twoshot" else W - 1
         epoch = comm.call_args(2 * steps if gather else steps)
         BLOCK_H = triton.next_power_of_2(H)
+        fp8_max = torch.finfo(torch.float8_e4m3fn).max if quant else 1.0
         comm.platform.kernel(rs_norm_ag_kernel)[(grid, )](
             x,
             residual if residual.numel() else x,
             weight,
             out if out.numel() else x,
-            q if quant else x,
-            scale if quant else x,
+            q if quant and q.numel() else x,
+            scale if quant and scale.numel() else x,
             self.data,
             comm.flags,
             comm.peers,
@@ -1237,7 +1248,8 @@ class fused_rs_add_rms_norm_ag:
             BLOCK_H=BLOCK_H,
             DO_AG=gather,
             QUANT=quant,
-            FP8_MAX=torch.finfo(torch.float8_e4m3fn).max if quant else 1.0,
+            FP8_MAX=fp8_max,
+            SCALE_MIN=1.0 / (fp8_max * 512.0),
             BLOCK_W=triton.next_power_of_2(H // 4 + 1),
             num_warps=comm.platform.num_warps(BLOCK_H),
             **epoch,
@@ -1528,37 +1540,45 @@ def _check_rs(op, T, weight, eps, gather, seed):
     _assert_close(residual, ref_res)
 
 
-def _check_quant(op, T, weight, eps, seed):
+def _check_quant(op, T, weight, eps, seed, gather=True):
     comm = op.comm
     W, H, dt = comm.world_size, op.hidden_size, op.dtype
     b, e = comm.row_range(T)
+    tag = f"T={T} fp8 {'AG' if gather else 'local'}"
     xs = [_rank_input(r, T, H, dt, seed) for r in range(W)]
     residual_full = _shared_input(T, H, dt, seed)
     x, residual = xs[comm.rank].clone(), residual_full[b:e].clone()
-    out, q, scale = op(x, residual, weight, eps, quant=True)
+    out, q, scale = op(x, residual, weight, eps, gather=gather, quant=True)
     torch.cuda.synchronize()
     # the normed rows of this rank are what the plain call returns, up to rounding
     z = torch.stack(xs).float().sum(0) + residual_full.float()
     ref_out = _rms(z, weight, eps).to(dt)
     _assert_close(out, ref_out[b:e])
-    # every rank must hold exactly what the owner of a row quantized
-    q_all = [torch.empty_like(q.view(torch.uint8)) for _ in range(W)]
-    s_all = [torch.empty_like(scale) for _ in range(W)]
-    dist.all_gather(q_all, q.view(torch.uint8).contiguous())
-    dist.all_gather(s_all, scale.contiguous())
-    if not all(torch.equal(a, q_all[0]) for a in q_all) or not all(torch.equal(a, s_all[0]) for a in s_all):
-        raise AssertionError(f"T={T} fp8 AG: ranks hold different q / scale")
+    if gather:
+        # every rank must hold exactly what the owner of a row quantized
+        q_all = [torch.empty_like(q.view(torch.uint8)) for _ in range(W)]
+        s_all = [torch.empty_like(scale) for _ in range(W)]
+        dist.all_gather(q_all, q.view(torch.uint8).contiguous())
+        dist.all_gather(s_all, scale.contiguous())
+        if not all(torch.equal(a, q_all[0]) for a in q_all) or not all(torch.equal(a, s_all[0]) for a in s_all):
+            raise AssertionError(f"{tag}: ranks hold different q / scale")
+        q, scale = q[b:e], scale[b:e]
     # reference: quantize the normed rows this rank returned, they are what the kernel quantized. A code may differ
     # only where the exact quotient sits on the midpoint of two adjacent codes: the fp32 division of the two
     # implementations then differs by an ulp and the tie goes the other way. +0 and -0 are the same value.
     if out.numel() == 0:  # trailing ranks own no rows
         return
     fmax = torch.finfo(torch.float8_e4m3fn).max
-    ref_s = out.float().abs().amax(-1, keepdim=True).clamp_min(1e-10) / fmax
-    quotient = (out.float() / ref_s).clamp(-fmax, fmax)
-    ref_q, mine_q = quotient.to(torch.float8_e4m3fn), q[b:e]
-    if (ref_s - scale[b:e]).abs().div(ref_s).max().item() > 1e-5:
-        raise AssertionError(f"T={T} fp8 AG: scale differs from the reference")
+    amax = out.float().abs().amax(-1, keepdim=True)
+    if gather:
+        ref_s = amax.clamp_min(1e-10) / fmax
+        quotient = (out.float() / ref_s).clamp(-fmax, fmax)
+    else:
+        ref_s = (amax / fmax).clamp_min(1.0 / (fmax * 512.0))
+        quotient = (out.float() * (1.0 / ref_s)).clamp(-fmax, fmax)
+    ref_q, mine_q = quotient.to(torch.float8_e4m3fn), q
+    if (ref_s - scale).abs().div(ref_s).max().item() > 1e-5:
+        raise AssertionError(f"{tag}: scale differs from the reference")
     differ = ref_q.float() != mine_q.float()
     rb, gb = ref_q.view(torch.uint8).short(), mine_q.view(torch.uint8).short()
     adjacent = (((rb & 0x7F) - (gb & 0x7F)).abs() == 1) & ((rb ^ gb) & 0x80 == 0)
@@ -1566,7 +1586,7 @@ def _check_quant(op, T, weight, eps, seed):
     on_tie = (quotient - midpoint).abs() <= 1e-6 * midpoint.abs()
     bad = differ & ~(adjacent & on_tie)
     if bad.any():
-        raise AssertionError(f"T={T} fp8 AG: {bad.sum().item()} / {mine_q.numel()} codes differ from the reference "
+        raise AssertionError(f"{tag}: {bad.sum().item()} / {mine_q.numel()} codes differ from the reference "
                              f"away from a rounding tie")
 
 
@@ -1730,6 +1750,7 @@ def main():
         _check_rs(rs, T, weight, eps, gather=False, seed=3)
         if platform.fp8_supported:
             _check_quant(rs, T, weight, eps, seed=4)
+            _check_quant(rs, T, weight, eps, seed=7, gather=False)
             _check_qkv_fp8(qkv_fp8, T, qw, kvw, eps, seed=5)
             if qkv_fp8_kw is not None:
                 _check_qkv_fp8(qkv_fp8_kw, T, qw, kvw, eps, seed=6)
@@ -1737,7 +1758,7 @@ def main():
     dist.all_reduce(errs)
     if errs.item():
         raise RuntimeError(f"{errs.item()} wait timeouts")
-    fp8_msg = " / rs+norm+fp8 ag / qkv norm+fp8+ag" if platform.fp8_supported else ""
+    fp8_msg = " / rs+norm+fp8 ag / rs+norm+fp8 / qkv norm+fp8+ag" if platform.fp8_supported else ""
     log(f"correctness: rs+norm+ag / qkv norm+ag / rs+norm{fp8_msg}, T={sizes} up and down: pass")
 
     fg = None
