@@ -37,13 +37,13 @@ void lowerBatch(ArrayRef<IntrinsicInst *> calls, AllocaInst *scratch) {
     slots.push_back(slot);
     builder.CreateAlignedStore(call->getArgOperand(0), slot, PacketAlign, true);
     for (unsigned lane = 0; lane < Lanes; ++lane)
-      code << "loadli.w $" << lane << ", " << (i * Lanes + lane) * 4
-           << "($" << Lanes << ")\n";
+      code << "loadli.w $" << lane << ", " << (i * Lanes + lane) * 4 << "($"
+           << Lanes << ")\n";
     for (unsigned lane = 0; lane < Lanes; ++lane)
       code << "exp.f.rn $" << lane << ", $" << lane << "\n";
     for (unsigned lane = 0; lane < Lanes; ++lane)
-      code << "storeli.w $" << lane << ", " << (i * Lanes + lane) * 4
-           << "($" << Lanes << ")\n";
+      code << "storeli.w $" << lane << ", " << (i * Lanes + lane) * 4 << "($"
+           << Lanes << ")\n";
   }
   code << "mfence { lm }";
 
@@ -63,6 +63,43 @@ void lowerBatch(ArrayRef<IntrinsicInst *> calls, AllocaInst *scratch) {
   }
   for (auto *call : calls)
     call->eraseFromParent();
+}
+
+// A compare followed by a vector select in a reduction otherwise expands
+// into 16 branches and as many as 32 extracts on KL3. Keep the comparison
+// (including its tie and NaN semantics) and move with the resulting mask.
+// Use the exact same masked OR intrinsic already used by KL3 VSelect.
+bool packOrderedSelects(Function &fn, FixedVectorType *packet) {
+  auto *move = fn.getParent()->getFunction("llvm.xpu.vvor_f_mh_rn");
+  auto *mask = FixedVectorType::get(Type::getInt1Ty(fn.getContext()), 32);
+  if (!move || !move->isDeclaration() ||
+      move->getFunctionType() !=
+          FunctionType::get(packet, {mask, packet, packet, packet}, false))
+    return false;
+  bool changed = false;
+  for (auto &bb : fn)
+    for (auto &inst : make_early_inc_range(bb)) {
+      auto *select = dyn_cast<SelectInst>(&inst);
+      if (!select || select->getType() != packet)
+        continue;
+      auto *cmp = dyn_cast<FCmpInst>(select->getCondition());
+      if (!cmp || cmp->getPredicate() != FCmpInst::FCMP_OGT ||
+          cmp->getOperand(0) != select->getTrueValue() ||
+          cmp->getOperand(1) != select->getFalseValue())
+        continue;
+      IRBuilder<> b(select);
+      auto *bits = b.CreateBitCast(cmp, b.getInt16Ty());
+      auto *packed = b.CreateBitCast(b.CreateZExt(bits, b.getInt32Ty()), mask);
+      auto *zero = InlineAsm::get(FunctionType::get(packet, false),
+                                  "vxor.s.mz $0{mr1}, $0, $0", "=v", false);
+      auto *result = b.CreateCall(
+          move, {packed, b.CreateCall(zero->getFunctionType(), zero, {}),
+                 select->getTrueValue(), select->getFalseValue()});
+      select->replaceAllUsesWith(result);
+      select->eraseFromParent();
+      changed = true;
+    }
+  return changed;
 }
 
 bool lowerFunction(Function &function, FixedVectorType *packet) {
@@ -93,11 +130,15 @@ bool lowerFunction(Function &function, FixedVectorType *packet) {
       lowerBatch(batch, scratch);
     }
   }
-  return scratch != nullptr;
+  if (!scratch)
+    return false;
+  packOrderedSelects(function, packet);
+  return true;
 }
 } // namespace
 
-PreservedAnalyses KL3GroupedExpPass::run(Module &module, ModuleAnalysisManager &) {
+PreservedAnalyses KL3GroupedExpPass::run(Module &module,
+                                         ModuleAnalysisManager &) {
   auto *exp = module.getFunction("llvm.exp.v16f32");
   if (!exp || exp->use_empty() ||
       Triple(module.getTargetTriple()).getArchName() != "xpu3")

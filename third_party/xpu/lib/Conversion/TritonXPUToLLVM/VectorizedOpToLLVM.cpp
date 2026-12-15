@@ -337,8 +337,10 @@ struct UnaryOpConversion : public ConvertOpToLLVMPattern<SrcOp>,
         // Keep natural exp distinct from base-two exp in LLVM IR. The KL3
         // LLVM pass consumes this exact packet type before code generation.
         if (xpuArch == 3 && !vectorTy.isScalable() && vectorTy.getRank() == 1 &&
-            vectorTy.getNumElements() == 16 && vectorTy.getElementType().isF32()) {
-          calculatedVals.push_back(rewriter.create<LLVM::ExpOp>(loc, vectorTy, input));
+            vectorTy.getNumElements() == 16 &&
+            vectorTy.getElementType().isF32()) {
+          calculatedVals.push_back(
+              rewriter.create<LLVM::ExpOp>(loc, vectorTy, input));
           continue;
         }
       }

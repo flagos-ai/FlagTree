@@ -71,3 +71,32 @@ define <16 x float> @sdnn(<16 x float> %x) #0 {
   ret <16 x float> %r
 }
 attributes #0 = { "target-features"="+cdnn3" }
+
+; A TLE reduction feeds the same operands to ordered gt and select. Keep
+; the mask in vector registers while preserving ties and unordered lanes.
+declare <16 x float> @llvm.xpu.vvor_f_mh_rn(<32 x i1>, <16 x float>, <16 x float>, <16 x float>)
+
+; CHECK-LABEL: define <16 x float> @ordered(
+; CHECK: [[GT:%[^ ]+]] = fcmp ogt <16 x float> %a, %b
+; CHECK: bitcast <16 x i1> [[GT]] to i16
+; CHECK: zext i16
+; CHECK: call <16 x float> @llvm.xpu.vvor_f_mh_rn({{.*}}, <16 x float> %a, <16 x float> %b)
+; CHECK-NOT: select <16 x i1>
+; CHECK: ret <16 x float>
+; KL2-LABEL: define <16 x float> @ordered(
+; KL2: select <16 x i1>
+define <16 x float> @ordered(<16 x float> %a, <16 x float> %b) {
+  %gt = fcmp ogt <16 x float> %a, %b
+  %max = select <16 x i1> %gt, <16 x float> %a, <16 x float> %b
+  %out = call <16 x float> @llvm.exp.v16f32(<16 x float> %max)
+  ret <16 x float> %out
+}
+
+; CHECK-LABEL: define <16 x float> @reverse(
+; CHECK: select <16 x i1> %gt, <16 x float> %b, <16 x float> %a
+define <16 x float> @reverse(<16 x float> %a, <16 x float> %b) {
+  %gt = fcmp ogt <16 x float> %a, %b
+  %min = select <16 x i1> %gt, <16 x float> %b, <16 x float> %a
+  %out = call <16 x float> @llvm.exp.v16f32(<16 x float> %min)
+  ret <16 x float> %out
+}

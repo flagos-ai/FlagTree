@@ -21,12 +21,34 @@ endif()
 
 set(KL3_OPT "${LLVM_TOOLS_BINARY_DIR}/opt" CACHE FILEPATH "XPU-enabled opt matching this LLVM")
 set(fixture "${CMAKE_CURRENT_SOURCE_DIR}/../../../../test/kl3-grouped-exp.ll")
+execute_process(COMMAND "${KL3_OPT}" -mtriple=xpu3-baidu-none-gnu -disable-output "${fixture}"
+                RESULT_VARIABLE kl3_status ERROR_QUIET OUTPUT_QUIET)
+if(kl3_status STREQUAL "0")
+  set(check3 "${KL3_OPT}" -load-pass-plugin=$<TARGET_FILE:KL3GroupedExp>
+      -passes=kl3-grouped-exp,kl3-grouped-exp,verify -S "${fixture}" -o kl3-exp.ll)
+  set(check2 "${KL3_OPT}" -mtriple=xpu2-baidu-none-gnu -load-pass-plugin=$<TARGET_FILE:KL3GroupedExp>
+      -passes=kl3-grouped-exp,verify -S "${fixture}" -o kl2-exp.ll)
+else()
+  # Generic opt rejects xpu3 before loading the plugin. Use its LLVM libraries
+  # to run the plugin on the original target triple, with IR verification.
+  add_executable(KL3GroupedExpCheck EXCLUDE_FROM_ALL CheckGroupedExp.cpp)
+  set_target_properties(KL3GroupedExpCheck PROPERTIES ENABLE_EXPORTS ON)
+  target_include_directories(KL3GroupedExpCheck PRIVATE ${LLVM_INCLUDE_DIRS})
+  target_compile_features(KL3GroupedExpCheck PRIVATE cxx_std_17)
+  if(NOT LLVM_ENABLE_RTTI AND NOT MSVC)
+    target_compile_options(KL3GroupedExpCheck PRIVATE -fno-rtti)
+  endif()
+  target_link_libraries(KL3GroupedExpCheck PRIVATE LLVMPasses LLVMIRReader)
+  if(TARGET LLVMPlugins)
+    target_link_libraries(KL3GroupedExpCheck PRIVATE LLVMPlugins)
+  endif()
+  set(check3 KL3GroupedExpCheck $<TARGET_FILE:KL3GroupedExp> "${fixture}" xpu3 kl3-exp.ll)
+  set(check2 KL3GroupedExpCheck $<TARGET_FILE:KL3GroupedExp> "${fixture}" xpu2 kl2-exp.ll)
+endif()
 add_custom_target(check-kl3-grouped-exp
-  COMMAND "${KL3_OPT}" -load-pass-plugin=$<TARGET_FILE:KL3GroupedExp>
-          -passes=kl3-grouped-exp,kl3-grouped-exp,verify -S "${fixture}" -o kl3-exp.ll
+  COMMAND ${check3}
   COMMAND "${LLVM_TOOLS_BINARY_DIR}/FileCheck" "${fixture}" --input-file=kl3-exp.ll
-  COMMAND "${KL3_OPT}" -mtriple=xpu2-baidu-none-gnu -load-pass-plugin=$<TARGET_FILE:KL3GroupedExp>
-          -passes=kl3-grouped-exp,verify -S "${fixture}" -o kl2-exp.ll
+  COMMAND ${check2}
   COMMAND "${LLVM_TOOLS_BINARY_DIR}/FileCheck" "${fixture}" --input-file=kl2-exp.ll
           --check-prefix=KL2 "--implicit-check-not=asm sideeffect"
   DEPENDS KL3GroupedExp VERBATIM)
