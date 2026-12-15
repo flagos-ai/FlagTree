@@ -43,3 +43,27 @@ def test_periodic_wide_add(period, block, prefix, dtype):
         assert (actual[length:] == -777.).all()
     assert torch.equal(b.cpu(), storage)
     assert torch.equal(x.cpu(), a)
+
+
+@pytest.mark.parametrize("period,prefix", [(513, False), (513, True), (2048, False)])
+def test_widening_dma_lowering(tmp_path, monkeypatch, period, prefix):
+    """Check the converted DMA and its row split without a device."""
+    from triton._C import libtriton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler.compiler import ASTSource
+    if not hasattr(libtriton, "xpu"):
+        pytest.skip("requires an XPU build")
+
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("TRITON_REPRODUCER_PATH", str(tmp_path / "widen"))
+    src = ASTSource(_periodic_add, {"x": "*fp32", "bias": "*bf16", "out": "*fp32"},
+                    constexprs={"PERIOD": period, "N": 6131, "BLOCK": 1024, "PREFIX": prefix})
+    kernel = triton.compile(src, target=GPUTarget("cuda", 3, 1), options={"is_sdnn": True})
+    assert kernel.metadata.is_sdnn and kernel.asm["xpubin"]
+    ir = (tmp_path / "widen.make_llir.repro.mlir").read_text()
+    # Keep one copy site so the scheduler can issue one completion event.
+    copies = [line for line in ir.splitlines() if "sdnn.dma in" in line and "xbf16" in line]
+    assert len(copies) == 1 and "xf32" in copies[0]
+    # Period 513 can start inside a row. Full 1024-element tiles at period
+    # 2048 have statically aligned destinations and need no row calculation.
+    assert ("arith.remui" in ir) == (period == 513)
