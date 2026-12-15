@@ -81,6 +81,15 @@ class HIPOptions:
     schedule_hint: str = 'none'
 
     def __post_init__(self):
+        if self.arch.startswith('gfx1250'):
+            # The gfx1250 paths come from upstream Triton and are not
+            # supported by FlagTree; triton.language.target_info.is_hip_gfx1250
+            # (is_hip_cdna5) only reports the architecture.
+            warnings.warn(
+                f"FlagTree does not support gfx1250 (CDNA5) yet: compiling for {self.arch} uses gfx1250 code paths "
+                "inherited from upstream Triton that FlagTree does not test or support. Kernels may fail to compile "
+                "or produce incorrect results.", RuntimeWarning, stacklevel=2)
+
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
         object.__setattr__(self, 'warp_size', warp_size)

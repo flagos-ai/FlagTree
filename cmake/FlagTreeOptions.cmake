@@ -48,7 +48,7 @@ macro(flagtree_configure_options)
   endif()
 
   set(FLAGCX_ENABLED OFF)
-  set(FLAGCX_SUPPORT_BACKENDS nvidia iluvatar hcu)
+  set(FLAGCX_SUPPORT_BACKENDS nvidia iluvatar hcu xpu mthreads)
   if(NOT FLAGTREE_BACKEND OR
      "${FLAGTREE_BACKEND}" IN_LIST FLAGCX_SUPPORT_BACKENDS)
     add_compile_definitions(FLAGCX_ENABLED)
@@ -791,6 +791,10 @@ macro(flagtree_added_python_src)
       ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ascend/python/triton/extension/buffer/src/buffer_ir.cc)
   endif()
 
+  if(FLAGTREE_BACKEND STREQUAL "metax" AND FLAGTREE_COMMON_IR_ENABLED)
+    target_sources(triton PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/metax/commonir/python/layout_tune.cc)
+  endif()
+
   if(FLAGTREE_BACKEND STREQUAL "xpu")
     target_sources(triton PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xpu/python/src/mlir_pass_abi_shim.cc)
     add_dependencies(triton TritonAMDGPUTableGen TritonAMDGPUAttrDefsIncGen)
@@ -942,7 +946,7 @@ endmacro()
 # linked against TRITON_LIBRARIES: the conceal-IR definition, the GCC 11 static
 # libstdc++ archive, and the repeated public-LLVM archives.
 macro(flagtree_configure_backend_triton_target target)
-  if(FLAGTREE_BACKEND STREQUAL "xpu")
+  if(FLAGTREE_BACKEND STREQUAL "xpu" AND TRITON_XPU_CONCEAL_IR)
     target_compile_definitions(${target} PRIVATE TRITON_CONCEAL_IR=1)
   endif()
   # Link the GCC 11 static libstdc++ archive after all LLVM archives.

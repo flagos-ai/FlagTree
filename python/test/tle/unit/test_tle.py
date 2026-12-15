@@ -394,12 +394,18 @@ class TestCopyFrontend:
             tle.gpu.copy(desc, buffer, [16], mask=mask, other=float("-inf"), _semantic=semantic)
 
     @pytest.mark.skip_if_tle_unsupported("gpu.copy")
-    def test_copy_other_rejects_common_ir(self, monkeypatch):
+    def test_copy_other_rejects_unsupported_common_ir_backend(self, monkeypatch):
+        from types import SimpleNamespace
+        from triton import _flagtree_backend
         from triton.experimental.tle.language.gpu import core
 
         monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", True)
+        monkeypatch.setattr(_flagtree_backend, "FLAGTREE_BACKEND", "amd")
+        monkeypatch.setattr(core.mthreads_common, "enabled", lambda: False)
+        monkeypatch.setattr(core.iluvatar_copy, "enabled", lambda: False)
         src = self._make_global_tensor()
         buffer, semantic = self._make_copy_buffer()
+        semantic.builder.options = SimpleNamespace(backend_name="hip")
 
         with pytest.raises(ValueError, match="GPU CommonIR copy does not yet support other"):
             tle.gpu.copy(src, buffer, [16], mask=True, other=float("-inf"), _semantic=semantic)
@@ -1054,10 +1060,10 @@ class TestPipeFrontend:
         assert pipe.type.one_shot is False
         assert semantic.builder.pipe_create_args == (["base", "base"], 4, "cta", "ab", ["a", "b"], [], False)
 
-    def test_pipe_rejects_non_cta_scope(self):
+    def test_pipe_rejects_invalid_scope(self):
         a, semantic = self._make_buffer([4, 16])
 
-        with pytest.raises(ValueError, match="scope='cta'"):
+        with pytest.raises(ValueError, match="scope must be 'cluster' or 'cta'"):
             tle.pipe(capacity=4, scope="device", a=a, _semantic=semantic)
 
     def test_pipe_rejects_dynamic_or_invalid_capacity(self):
@@ -1280,6 +1286,21 @@ class TestPipeFrontend:
 
         with pytest.raises(ValueError, match="one_shot"):
             pipe.wait_drained(_semantic=semantic)
+
+    @pytest.mark.skip_if_tle_unsupported("pipe")
+    def test_pipe_wait_drained_bridges_common_ir_field_handles(self, monkeypatch):
+        from triton.experimental.tle.language.gpu import semantic as tle_semantic
+
+        a, semantic = self._make_buffer([2, 16])
+        monkeypatch.setattr(tle_semantic, "COMMON_IR_ENABLED", True)
+        monkeypatch.setattr(semantic.builder, "create_tile_get_memdesc", lambda result_ty, buffer: f"memdesc:{buffer}")
+        pipe = tle.pipe(capacity=2, name="buffered", data=a, _semantic=semantic)
+
+        pipe.wait_drained(_semantic=semantic)
+
+        assert semantic.builder.pipe_create_args == (["memdesc:base"], 2, "cta", "buffered", ["data"], [], False)
+        assert semantic.builder.pipe_ops == [("drain", "pipe_identity", ["memdesc:base"], 2, "cta", "buffered",
+                                              ["data"])]
 
 
 class TestIntegration:

@@ -1,5 +1,6 @@
 #include "RPUPlan/IR/Dialect.h"
 #include "RPUPlanModel.h"
+#include "RPUProfileMatcher.h"
 #include "RPUTTIRPatternMatcher.h"
 #include "RPUTransforms/Passes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -262,8 +263,8 @@ RPUPlan makeAddPlan(triton::FuncOp func, const AddOperands &operands) {
         {"access", "linear"},
     };
     plan.mask = llvm::json::Object{{"masked", false}};
-    plan.requiredDslFeatures = {"ctx.load_contig", "tile.add",
-                                "ctx.store_contig"};
+    plan.requiredDslFeatures = {"rpu.TensorTileView", "ctx.load", "tile.add",
+                                "ctx.store"};
   } else {
     plan.layout = llvm::json::Object{
         {"memory", "tensor"},
@@ -321,6 +322,178 @@ RPUPlan makeGemmPlan(triton::FuncOp func, const GemmOperands &operands) {
       {"rhs", operands.rhs},
   };
   addF16PtrSignature(plan, func);
+  if (operands.pl) {
+    const auto &c = *operands.pl;
+    plan.shape.insert({{"pl", 1},
+                       {"global_n", c.n},
+                       {"global_k", c.k},
+                       {"cores", c.cores},
+                       {"tile_m", c.tileM},
+                       {"tile_n", c.tileN},
+                       {"row", c.row},
+                       {"bias", c.bias}});
+    if (!c.fullKAccumulation)
+      plan.args.insert({{"scale", 2}, {"bias", 3}});
+    else if (c.bias)
+      plan.args["bias"] = 3;
+    plan.shape["full_k_accumulation"] = c.fullKAccumulation;
+    plan.shape["grid_x"] = c.gridX;
+    plan.shape["grid_y"] = c.gridY;
+    plan.layout = llvm::json::Object{
+        {"memory", "local_x_y_ddr_weight"},
+        {"access", "tensor_parallel_packed"},
+        {"order", "nb_kb_core_n16_pack"},
+        {"pack", 16},
+        {"output", c.row ? "partial_y" : "column_shard"},
+        {"collective", "none"},
+        {"rounding", c.fullKAccumulation ? "fp32_full_k_then_bias_then_fp16"
+                                         : "dot_fp32_half_carry"}};
+    plan.mask = llvm::json::Object{{"masked", true}, {"tile_padding", true}};
+    plan.emission["pl"] = true;
+    plan.requiredDslFeatures = {"ctx.load", "tile.load_explicit_2d", "ctx.mma",
+                                "ctx.store"};
+  }
+  return plan;
+}
+
+void addFlashAttentionSignature(RPUPlan &plan, triton::FuncOp func,
+                                const RPUProfileContract &contract) {
+  FunctionType functionType = func.getFunctionType();
+  for (auto [index, type] : llvm::enumerate(functionType.getInputs())) {
+    bool scalarI32 = isa<IntegerType>(type);
+    std::string name = ("arg" + Twine(index)).str();
+    std::string kind = scalarI32 ? "scalar" : "ptr";
+    std::string elementType = scalarI32 ? "u32" : "f16";
+    if (auto abiKind =
+            func.getArgAttrOfType<IntegerAttr>(index, "tt.rpu.fa_abi_kind")) {
+      if (abiKind.getInt() == 2)
+        kind = "ddr_large";
+      else if (abiKind.getInt() == 3)
+        kind = "ptr";
+    }
+    llvm::json::Object param{{"index", static_cast<int64_t>(index)},
+                             {"name", name},
+                             {"kind", kind},
+                             {"element_type", elementType}};
+    if (static_cast<int64_t>(index) == contract.qAccArg && scalarI32) {
+      if (contract.profile == "fa_univ_vctxlen") {
+        param["name"] = "context_len";
+        param["exact_value"] = contract.contextLen;
+      } else if (contract.profile == "fa_univ_vctxlen_minibatch") {
+        param["name"] = "per_image_ctx";
+        param["exact_value"] = contract.perImageCtxLen;
+      } else if (contract.profile == "fa_univ_dp") {
+        param["name"] = "s_qry_acc";
+      } else if (contract.abiVariant == "board" &&
+                 contract.profile == "fixed_board") {
+        param["name"] = "s_qry_acc";
+        param["exact_value"] = 0;
+      }
+    }
+    plan.signatureParams.push_back(std::move(param));
+  }
+}
+
+RPUPlan makeFlashAttentionPlan(triton::FuncOp func,
+                               const FlashAttentionOperands &operands) {
+  const RPUProfileContract &contract = operands.contract;
+  RPUPlan plan;
+  plan.kernelName = func.getSymName().str();
+  plan.pattern = "flashattention";
+  plan.shape = {
+      {"batch", contract.batch},      {"q_heads", contract.qHeads},
+      {"kv_heads", contract.kvHeads}, {"seq_q", contract.seqQ},
+      {"seq_k", contract.seqK},       {"head_dim", contract.headDim},
+      {"q_block", contract.qBlock},   {"k_block", contract.kBlock},
+      {"qk_loop", contract.qkLoop},   {"pv_loop", contract.pvLoop},
+      {"grid_q", contract.gridX},     {"grid_kv", contract.gridY},
+      {"cores", contract.cores},      {"warps", contract.warps},
+  };
+  if (contract.profile.rfind("fa_univ_", 0) == 0) {
+    plan.shape["logical_head_dim"] = contract.logicalHeadDim;
+    plan.shape["physical_head_dim"] = contract.physicalHeadDim;
+    plan.shape["context_len"] = contract.contextLen;
+    plan.shape["per_image_ctx_len"] = contract.perImageCtxLen;
+    plan.shape["image_batch_count"] = contract.imageBatchCount;
+    plan.shape["physical_seq_q"] = contract.physicalSeqQ;
+    plan.shape["mask_physical_k"] = contract.maskPhysicalK;
+  }
+  plan.args = {{"q", contract.qArg},
+               {"k", contract.kArg},
+               {"v", contract.vArg},
+               {"out", contract.outArg}};
+  if (contract.maskArg >= 0)
+    plan.args["mask"] = contract.maskArg;
+  if (contract.qAccArg >= 0)
+    plan.args["q_acc"] = contract.qAccArg;
+  if (contract.kScratchArg >= 0)
+    plan.args["k_scratch"] = contract.kScratchArg;
+  if (contract.vScratchArg >= 0)
+    plan.args["v_scratch"] = contract.vScratchArg;
+
+  plan.layout = llvm::json::Object{
+      {"memory", contract.memoryDomain},
+      {"access", "qk_pv_tiles"},
+      {"order", "row_major"},
+      {"tile", llvm::json::Object{{"q_block", contract.qBlock},
+                                  {"k_block", contract.kBlock},
+                                  {"grid_q", contract.gridX},
+                                  {"grid_kv", contract.gridY}}},
+      {"window", llvm::json::Object{{"kv_prepacked", contract.kvPrepacked},
+                                    {"q", contract.qLayout},
+                                    {"k", contract.kLayout},
+                                    {"v", contract.vLayout},
+                                    {"output", contract.outputLayout}}},
+      {"profile", contract.profile},
+      {"context_len", contract.contextLen},
+      {"per_image_ctx_len", contract.perImageCtxLen},
+      {"image_batch_count", contract.imageBatchCount},
+      {"logical_head_dim", contract.logicalHeadDim},
+      {"physical_seq_q", contract.physicalSeqQ},
+      {"mask_physical_k", contract.maskPhysicalK},
+      {"semantic", llvm::json::Object{{"memory_domain", contract.memoryDomain},
+                                      {"q", contract.qLayout},
+                                      {"k", contract.kLayout},
+                                      {"v", contract.vLayout},
+                                      {"output", contract.outputLayout}}},
+  };
+  plan.mask = llvm::json::Object{{"masked", contract.mask != "none"},
+                                 {"kind", contract.mask}};
+  plan.requiredDslFeatures = {
+      "rpu.Array",      "ctx.load",       "ctx.zeros",
+      "ctx.mma",        "ctx.reduce_max", "rpu.exp",
+      "ctx.reduce_sum", "tile.scale",     "tile.add",
+      "rpu.reciprocal", "ctx.store",      "rpu.flash_attention",
+  };
+  llvm::json::Object contractJson = contract.toJson();
+  plan.emission = llvm::json::Object{
+      {"kind", "flashattention"},
+      {"loopless_single_tile", contract.looplessSingleTile},
+      {"contract", std::move(contractJson)},
+      // Keep the emitter view explicitly tied to the typed contract.  These
+      // fields are derived from the recognized dataflow, never from a
+      // profile-only default.
+      {"seq_q", contract.seqQ},
+      {"seq_k", contract.seqK},
+      {"head_dim", contract.headDim},
+      {"q_heads", contract.qHeads},
+      {"kv_heads", contract.kvHeads},
+      {"cores", contract.cores},
+      {"block_q", contract.qBlock},
+      {"block_kv", contract.kBlock},
+      {"causal", contract.mask == "causal"},
+      {"online_witness",
+       contract.onlineMax && contract.onlineSum && contract.onlineAlpha},
+      {"q", contract.qArg},
+      {"k", contract.kArg},
+      {"v", contract.vArg},
+      {"out", contract.outArg},
+      {"mask", contract.maskArg},
+      {"q_acc", contract.qAccArg},
+      {"k_scratch", contract.kScratchArg},
+      {"v_scratch", contract.vScratchArg},
+  };
+  addFlashAttentionSignature(plan, func, contract);
   return plan;
 }
 
@@ -614,6 +787,57 @@ public:
     }
     attempts.push_back(failedAttempt(kGemmPattern, kGemmFailureReason,
                                      gemmFailureAnchor(*maybeFunc)));
+
+    // Preserve the reviewed PACKED exact profiles through the same plan pass.
+    // This is source-level compatibility, never a prebuilt-product fallback.
+    auto packedProfile =
+        maybeFunc->getArgAttrOfType<IntegerAttr>(0, "tt.rpu.fa_profile");
+    if (packedProfile && packedProfile.getInt() >= 2 &&
+        packedProfile.getInt() <= 4) {
+      auto operands = packed_compat::recognizeFlashAttention(*maybeFunc);
+      if (failed(operands)) {
+        maybeFunc->emitError(
+            "PACKED shared-family semantic recognition failed");
+        signalPassFailure();
+        return;
+      }
+      auto plan = packed_compat::makeFlashAttentionPlan(*maybeFunc, *operands);
+      // Current plan dialect uses canonical scheduling names. Keep the old
+      // emission fields for its reviewed emitter, derived from the same graph.
+      plan.shape["q_block"] = operands->blockQ;
+      plan.shape["k_block"] = operands->blockKV;
+      plan.shape["qk_loop"] =
+          (operands->seqK + operands->blockKV - 1) / operands->blockKV;
+      plan.shape["pv_loop"] =
+          (operands->seqK + operands->blockKV - 1) / operands->blockKV;
+      plan.shape["grid_q"] = operands->gridX;
+      plan.shape["grid_kv"] = operands->gridY;
+      plan.shape["warps"] = operands->warpsPerCore;
+      attempts.push_back(
+          matchedAttempt(kFlashAttentionPattern, operands->anchor));
+      if (failed(emitPlanOpJsonAndTrace(module, *maybeFunc, plan,
+                                        kFlashAttentionPattern, functionName,
+                                        functionLocation, attempts)))
+        signalPassFailure();
+      return;
+    }
+    if (FailureOr<FlashAttentionOperands> operands =
+            recognizeFlashAttention(*maybeFunc);
+        succeeded(operands)) {
+      RPUPlan plan = makeFlashAttentionPlan(*maybeFunc, *operands);
+      attempts.push_back(
+          matchedAttempt(kFlashAttentionPattern, operands->anchor));
+      if (failed(emitPlanOpJsonAndTrace(module, *maybeFunc, plan,
+                                        kFlashAttentionPattern, functionName,
+                                        functionLocation, attempts))) {
+        signalPassFailure();
+        return;
+      }
+      return;
+    }
+    attempts.push_back(failedAttempt(kFlashAttentionPattern,
+                                     kFlashAttentionFailureReason,
+                                     flashAttentionFailureAnchor(*maybeFunc)));
 
     if (FailureOr<SoftmaxOperands> operands = recognizeSoftmax(*maybeFunc);
         succeeded(operands)) {

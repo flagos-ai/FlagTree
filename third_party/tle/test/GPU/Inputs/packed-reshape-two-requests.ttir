@@ -1,0 +1,25 @@
+#a = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#b = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module {
+  tt.func public @two_requests(%dst: !tt.ptr<i32>, %tmp: !tt.ptr<i32>, %add: i32) {
+    %r = tt.make_range {start = 0 : i32, end = 256 : i32} : tensor<256xi32>
+    %matrix = tt.reshape %r : tensor<256xi32> -> tensor<2x128xi32>
+    %shift = tt.splat %add : i32 -> tensor<2x128xi32>
+    %sum = arith.addi %matrix, %shift : tensor<2x128xi32>
+    %flat = tt.reshape %sum allow_reorder : tensor<2x128xi32> -> tensor<256xi32>
+    %extra = tle.gpu.set_layout %flat {target_encoding = #a} : tensor<256xi32> -> tensor<256xi32>
+    %input = tle.gpu.set_layout %flat {target_encoding = #b} : tensor<256xi32> -> tensor<256xi32>
+    %exbase = tt.splat %tmp : !tt.ptr<i32> -> tensor<256x!tt.ptr<i32>>
+    %exout = tt.addptr %exbase, %r : tensor<256x!tt.ptr<i32>>, tensor<256xi32>
+    tt.store %exout, %extra : tensor<256x!tt.ptr<i32>>
+    %asm = tt.elementwise_inline_asm "mov.b32 $0, $5; mov.b32 $1, $5;" {constraints = "=r,=r,r,r,r,r", packed_element = 2 : i32, pure = true} %input, %r : tensor<256xi32>, tensor<256xi32> -> tensor<256xi32>
+    %dstbase = tt.splat %dst : !tt.ptr<i32> -> tensor<256x!tt.ptr<i32>>
+    %out = tt.addptr %dstbase, %r : tensor<256x!tt.ptr<i32>>, tensor<256xi32>
+    %limit = arith.constant dense<3> : tensor<256xi32>
+    %mask = arith.cmpi slt, %asm, %limit : tensor<256xi32>
+    %constant = arith.constant dense<5> : tensor<256xi32>
+    %stored = tle.gpu.set_layout %constant {target_encoding = #a} : tensor<256xi32> -> tensor<256xi32>
+    tt.store %out, %stored, %mask : tensor<256x!tt.ptr<i32>>
+    tt.return
+  }
+}
