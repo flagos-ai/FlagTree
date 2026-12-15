@@ -2,6 +2,7 @@
 #include "TargetInfo.h"
 #include "TritonILUVATARGPUToLLVM/TargetUtils.h"
 #include "Utility.h"
+#include "mlir/Conversion/ArithCommon/AttrToLLVMConverter.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -169,7 +170,7 @@ Fp16_to_Fp8E5M2_RTNE_SW(Location loc, ConversionPatternRewriter &rewriter,
   return result;
 }
 
-ConverterT Fp16_to_Fp8E5M2_RTNE(ILUVATAR::ISAFamily isaFamily) {
+ConverterT Fp16_to_Fp8E5M2_RTNE(triton::gpu::CorexGeneration corexGen) {
   return Fp16_to_Fp8E5M2_RTNE_SW;
 }
 
@@ -358,7 +359,7 @@ Fp16_to_Fp8E4M3FN_RTNE_SW(Location loc, ConversionPatternRewriter &rewriter,
   return result;
 }
 
-ConverterT Fp16_to_Fp8E4M3FN_RTNE(ILUVATAR::ISAFamily isaFamily) {
+ConverterT Fp16_to_Fp8E4M3FN_RTNE(triton::gpu::CorexGeneration corexGen) {
   return Fp16_to_Fp8E4M3FN_RTNE_SW;
 }
 
@@ -381,7 +382,7 @@ Fp32_to_Fp8E4M3FN_RTNE_SW(Location loc, ConversionPatternRewriter &rewriter,
   return result;
 }
 
-ConverterT Fp32_to_Fp8E4M3FN_RTNE(ILUVATAR::ISAFamily isaFamily) {
+ConverterT Fp32_to_Fp8E4M3FN_RTNE(triton::gpu::CorexGeneration corexGen) {
   return Fp32_to_Fp8E4M3FN_RTNE_SW;
 }
 
@@ -464,7 +465,7 @@ Fp32_to_Fp8E5M2_RTNE_SW(Location loc, ConversionPatternRewriter &rewriter,
   return result;
 }
 
-ConverterT Fp32_to_Fp8E5M2_RTNE(ILUVATAR::ISAFamily isaFamily) {
+ConverterT Fp32_to_Fp8E5M2_RTNE(triton::gpu::CorexGeneration corexGen) {
   return Fp32_to_Fp8E5M2_RTNE_SW;
 }
 
@@ -521,7 +522,7 @@ Fp8E4M3FN_to_Fp16_SW(Location loc, ConversionPatternRewriter &rewriter,
   return results;
 }
 
-ConverterT Fp8E4M3FN_to_Fp16(ILUVATAR::ISAFamily isaFamily) {
+ConverterT Fp8E4M3FN_to_Fp16(triton::gpu::CorexGeneration corexGen) {
   return Fp8E4M3FN_to_Fp16_SW;
 }
 
@@ -554,7 +555,7 @@ Fp8E5M2_to_Fp16_SW(Location loc, ConversionPatternRewriter &rewriter,
           b.extract_element(f16_ty, fp16x2Vec1, b.i32_val(1))};
 }
 
-ConverterT Fp8E5M2_to_Fp16(ILUVATAR::ISAFamily isaFamily) {
+ConverterT Fp8E5M2_to_Fp16(triton::gpu::CorexGeneration corexGen) {
   return Fp8E5M2_to_Fp16_SW;
 }
 
@@ -569,29 +570,6 @@ convertFp32ToFp16RTZ(Location loc, ConversionPatternRewriter &rewriter,
                       rewriter, loc, "llvm.bi.float2half.rz", f16_ty, {val})
                       .getResult(0));
   }
-  return ret;
-}
-
-// Fp32->Fp16/Bf16 (RTNE)
-static SmallVector<Value>
-convertFp32ToFp16RTNE(Location loc, ConversionPatternRewriter &rewriter,
-                      ArrayRef<Value> v, Type outElemTy) {
-  auto b = TritonLLVMOpBuilder(loc, rewriter);
-  if (v.size() == 1)
-    return {b.fptrunc(outElemTy, v.front())};
-
-  assert(v.size() == 2);
-  auto inVecTy = vec_ty(f32_ty, 2);
-  auto retVecTy = vec_ty(outElemTy, 2);
-  Value inVec = b.undef(inVecTy);
-  auto idx0 = b.i32_val(0);
-  auto idx1 = b.i32_val(1);
-  inVec = b.insert_element(inVecTy, inVec, v[0], idx0);
-  inVec = b.insert_element(inVecTy, inVec, v[1], idx1);
-  Value retVec = b.fptrunc(retVecTy, inVec);
-  SmallVector<Value> ret(2);
-  ret[0] = b.extract_element(outElemTy, retVec, idx0);
-  ret[1] = b.extract_element(outElemTy, retVec, idx1);
   return ret;
 }
 
@@ -639,23 +617,10 @@ static Value convertFp32ToBf16(Location loc,
 }
 
 // Fp32_to_F16/Bf16 RTNE
-static SmallVector<Value> Fp32_to_F16_RTNE(Location loc,
-                                           ConversionPatternRewriter &rewriter,
-                                           Type inElemTy, Type outElemTy,
-                                           MultipleOperandsRange operands,
-                                           ILUVATAR::ISAFamily isaFamily) {
-  // For ivcore30 we can potentially use packed v_cvt_pk_[b]f16_f32
-  // instructions.
-  if (isaFamily == ILUVATAR::ISAFamily::IVCORE30) {
-    SmallVector<Value> inVals;
-    size_t numElem = std::min(size_t(2), operands.size());
-    inVals.reserve(numElem);
-    for (unsigned i = 0; i < numElem; i++) {
-      inVals.push_back(operands[i][0]);
-    }
-    return convertFp32ToFp16RTNE(loc, rewriter, inVals, outElemTy);
-  }
-
+static SmallVector<Value>
+Fp32_to_F16_RTNE(Location loc, ConversionPatternRewriter &rewriter,
+                 Type inElemTy, Type outElemTy, MultipleOperandsRange operands,
+                 triton::gpu::CorexGeneration corexGen) {
   if (outElemTy.isBF16()) {
     assert(inElemTy.isF32() && "unsupported conversion");
     return {
@@ -746,7 +711,7 @@ Fp8E5M2_to_Bf16_SW(Location loc, ConversionPatternRewriter &rewriter,
   return OcpF8_to_Bf16_SW<Float8E5M2Type>(loc, rewriter, v);
 }
 
-ConverterT Fp8E5M2_to_Bf16(ILUVATAR::ISAFamily isaFamily) {
+ConverterT Fp8E5M2_to_Bf16(triton::gpu::CorexGeneration corexGen) {
   return Fp8E5M2_to_Bf16_SW;
 }
 
@@ -827,7 +792,7 @@ Bf16_to_Fp8E5M2_SW(Location loc, ConversionPatternRewriter &rewriter,
   return result;
 }
 
-static ConverterT Bf16_to_Fp8E5M2(ILUVATAR::ISAFamily isaFamily) {
+static ConverterT Bf16_to_Fp8E5M2(triton::gpu::CorexGeneration corexGen) {
   return Bf16_to_Fp8E5M2_SW;
 }
 
@@ -843,7 +808,7 @@ Bf16_to_Fp8E4M3FN_RTNE_SW(Location loc, ConversionPatternRewriter &rewriter,
   return result;
 }
 
-ConverterT Bf16_to_Fp8E4M3FN(ILUVATAR::ISAFamily isaFamily) {
+ConverterT Bf16_to_Fp8E4M3FN(triton::gpu::CorexGeneration corexGen) {
   return Bf16_to_Fp8E4M3FN_RTNE_SW;
 }
 
@@ -854,7 +819,7 @@ Fp8E4M3FN_to_Bf16_SW(Location loc, ConversionPatternRewriter &rewriter,
   return OcpF8_to_Bf16_SW<Float8E4M3FNType>(loc, rewriter, v);
 }
 
-ConverterT Fp8E4M3FN_to_Bf16(ILUVATAR::ISAFamily isaFamily) {
+ConverterT Fp8E4M3FN_to_Bf16(triton::gpu::CorexGeneration corexGen) {
   return Fp8E4M3FN_to_Bf16_SW;
 }
 
@@ -867,10 +832,10 @@ struct FpToFpOpConversion
     : public ElementwiseOpConversionBase<triton::FpToFpOp, FpToFpOpConversion> {
   explicit FpToFpOpConversion(LLVMTypeConverter &typeConverter,
                               ModuleAxisInfoAnalysis &axisAnalysisPass,
-                              ILUVATAR::ISAFamily isaFamily,
+                              triton::gpu::CorexGeneration corexGen,
                               PatternBenefit benefit = patternBenefitDefault)
       : ElementwiseOpConversionBase(typeConverter, axisAnalysisPass, benefit),
-        isaFamily(isaFamily) {}
+        corexGen(corexGen) {}
 
   static Value convertFp16ToFp32(Location loc,
                                  ConversionPatternRewriter &rewriter,
@@ -894,28 +859,28 @@ struct FpToFpOpConversion
         srcMap = {
             // F8 -> F16
             {{F8E4M3FNTyID, F16TyID, undefRounding},
-             Fp8E4M3FN_to_Fp16(isaFamily)},
-            {{F8E5M2TyID, F16TyID, undefRounding}, Fp8E5M2_to_Fp16(isaFamily)},
+             Fp8E4M3FN_to_Fp16(corexGen)},
+            {{F8E5M2TyID, F16TyID, undefRounding}, Fp8E5M2_to_Fp16(corexGen)},
             // F16 -> F8
             {{F16TyID, F8E4M3FNTyID, RoundingMode::RTNE},
-             Fp16_to_Fp8E4M3FN_RTNE(isaFamily)},
+             Fp16_to_Fp8E4M3FN_RTNE(corexGen)},
             {{F16TyID, F8E5M2TyID, RoundingMode::RTNE},
-             Fp16_to_Fp8E5M2_RTNE(isaFamily)},
+             Fp16_to_Fp8E5M2_RTNE(corexGen)},
             {{F16TyID, F8E5M2TyID, RoundingMode::RTZ}, Fp16_to_Fp8E5M2_RTZ},
             // F8 -> BF16
-            {{F8E5M2TyID, BF16TyID, undefRounding}, Fp8E5M2_to_Bf16(isaFamily)},
+            {{F8E5M2TyID, BF16TyID, undefRounding}, Fp8E5M2_to_Bf16(corexGen)},
             {{F8E4M3FNTyID, BF16TyID, undefRounding},
-             Fp8E4M3FN_to_Bf16(isaFamily)},
+             Fp8E4M3FN_to_Bf16(corexGen)},
             // BF16 -> F8
             {{BF16TyID, F8E5M2TyID, RoundingMode::RTNE},
-             Bf16_to_Fp8E5M2(isaFamily)},
+             Bf16_to_Fp8E5M2(corexGen)},
             {{BF16TyID, F8E4M3FNTyID, RoundingMode::RTNE},
-             Bf16_to_Fp8E4M3FN(isaFamily)},
+             Bf16_to_Fp8E4M3FN(corexGen)},
             // F32 <-> F8
             {{F32TyID, F8E4M3FNTyID, RoundingMode::RTNE},
-             Fp32_to_Fp8E4M3FN_RTNE(isaFamily)},
+             Fp32_to_Fp8E4M3FN_RTNE(corexGen)},
             {{F32TyID, F8E5M2TyID, RoundingMode::RTNE},
-             Fp32_to_Fp8E5M2_RTNE(isaFamily)},
+             Fp32_to_Fp8E5M2_RTNE(corexGen)},
             {{F32TyID, F8E5M2TyID, RoundingMode::RTZ}, Fp32_to_Fp8E5M2_RTZ},
             // F32 -> F16 with RTZ
             {{F32TyID, F16TyID, RoundingMode::RTZ}, convertFp32ToFp16RTZ},
@@ -944,7 +909,7 @@ struct FpToFpOpConversion
              "rounding mode must be specified for fp32->fp16/bf16 conversion");
       if (roundingMode.value() == RoundingMode::RTNE) {
         return Fp32_to_F16_RTNE(loc, rewriter, srcElementType, dstElementType,
-                                operands, isaFamily);
+                                operands, corexGen);
       }
       if (roundingMode.value() == RoundingMode::RTZ) {
         if (dstElementType.isBF16()) {
@@ -968,8 +933,6 @@ struct FpToFpOpConversion
         roundingMode == RoundingMode::RTZ)
       numElements = 2;
 
-    // OCP fp8 currently has software paths only (no llvm.bi.* HW yet).
-    // fp32->fp8 RTNE uses the direct SW converters below (not via fp16).
     // fp8->fp32 goes through fp16 then fpext.
     bool useFP16IntermediateSrc = false;
 
@@ -999,12 +962,8 @@ struct FpToFpOpConversion
       return outVals;
     }
     if (useFP16IntermediateSrc) {
-      if (isaFamily == ILUVATAR::ISAFamily::IVCORE30)
-        inVals = convertFp32ToFp16RTNE(loc, rewriter, inVals, f16_ty);
-      else {
-        for (Value &v : inVals)
-          v = LLVM::ILUVATAR::cvtFp32ToFp16RTNE_oneValue(loc, rewriter, v);
-      }
+      for (Value &v : inVals)
+        v = LLVM::ILUVATAR::cvtFp32ToFp16RTNE_oneValue(loc, rewriter, v);
     }
 
     inVals.resize(numElements, b.undef(typeConverter->convertType(srcType)));
@@ -1037,18 +996,8 @@ struct FpToFpOpConversion
   }
 
 private:
-  ILUVATAR::ISAFamily isaFamily;
+  triton::gpu::CorexGeneration corexGen;
 };
-
-template <typename OP>
-Value EmitDualBF16ElementwiseOp(Location loc,
-                                ConversionPatternRewriter &rewriter,
-                                MultipleOperandsRange operands) {
-  auto v0 = convertBf16ToFp32(loc, rewriter, operands[0][0]);
-  auto v1 = convertBf16ToFp32(loc, rewriter, operands[0][1]);
-  auto result = OP::create(rewriter, loc, f32_ty, v0, v1);
-  return convertFp32ToBf16(loc, rewriter, result, RoundingMode::RTNE);
-}
 
 struct FDivOpConversion
     : ElementwiseOpConversionBase<arith::DivFOp, FDivOpConversion> {
@@ -1066,26 +1015,15 @@ struct FDivOpConversion
 
 struct FMulOpConversion
     : ElementwiseOpConversionBase<arith::MulFOp, FMulOpConversion> {
-
-  explicit FMulOpConversion(LLVMTypeConverter &typeConverter,
-                            ModuleAxisInfoAnalysis &axisAnalysisPass,
-                            ILUVATAR::ISAFamily isaFamily,
-                            PatternBenefit benefit = patternBenefitDefault)
-      : ElementwiseOpConversionBase(typeConverter, axisAnalysisPass, benefit),
-        isaFamily(isaFamily) {}
+  using ElementwiseOpConversionBase::ElementwiseOpConversionBase;
 
   SmallVector<Value> createDestOps(arith::MulFOp op, OpAdaptor adaptor,
                                    ConversionPatternRewriter &rewriter,
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
-    auto lhsElemTy = getElementType(op.getLhs());
-    auto rhsElemTy = getElementType(op.getRhs());
     return {LLVM::FMulOp::create(rewriter, loc, elemTy, operands[0][0],
                                  operands[0][1])};
   }
-
-private:
-  ILUVATAR::ISAFamily isaFamily;
 };
 
 struct FAddOpConversion
@@ -1096,14 +1034,10 @@ struct FAddOpConversion
                                    ConversionPatternRewriter &rewriter,
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
-    auto lhsElemTy = getElementType(op.getLhs());
-    auto rhsElemTy = getElementType(op.getRhs());
-    if (lhsElemTy.isBF16() && rhsElemTy.isBF16()) {
-      return {EmitDualBF16ElementwiseOp<LLVM::FAddOp>(loc, rewriter, operands)};
-    } else {
-      return {LLVM::FAddOp::create(rewriter, loc, elemTy, operands[0][0],
-                                   operands[0][1])};
-    }
+    auto flags = arith::convertArithFastMathFlagsToLLVM(op.getFastmath());
+    auto flagsAttr = LLVM::FastmathFlagsAttr::get(rewriter.getContext(), flags);
+    return {LLVM::FAddOp::create(rewriter, loc, elemTy, operands[0][0],
+                                 operands[0][1], flagsAttr)};
   }
 };
 
@@ -1115,14 +1049,8 @@ struct FSubOpConversion
                                    ConversionPatternRewriter &rewriter,
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
-    auto lhsElemTy = getElementType(op.getLhs());
-    auto rhsElemTy = getElementType(op.getRhs());
-    if (lhsElemTy.isBF16() && rhsElemTy.isBF16()) {
-      return {EmitDualBF16ElementwiseOp<LLVM::FSubOp>(loc, rewriter, operands)};
-    } else {
-      return {LLVM::FSubOp::create(rewriter, loc, elemTy, operands[0][0],
-                                   operands[0][1])};
-    }
+    return {LLVM::FSubOp::create(rewriter, loc, elemTy, operands[0][0],
+                                 operands[0][1])};
   }
 };
 
@@ -1208,10 +1136,10 @@ struct TruncFOpConversion
 
   explicit TruncFOpConversion(LLVMTypeConverter &typeConverter,
                               ModuleAxisInfoAnalysis &axisAnalysisPass,
-                              ILUVATAR::ISAFamily isaFamily,
+                              triton::gpu::CorexGeneration corexGen,
                               PatternBenefit benefit = patternBenefitDefault)
       : ElementwiseOpConversionBase(typeConverter, axisAnalysisPass, benefit),
-        isaFamily(isaFamily) {}
+        corexGen(corexGen) {}
 
   SmallVector<Value> createDestOps(arith::TruncFOp op, OpAdaptor adaptor,
                                    ConversionPatternRewriter &rewriter,
@@ -1221,13 +1149,13 @@ struct TruncFOpConversion
     auto inElemTy = getElementType(op.getIn());
     if (inElemTy.isF32() && (outElemTy.isBF16() || outElemTy.isF16())) {
       return Fp32_to_F16_RTNE(loc, rewriter, inElemTy, outElemTy, operands,
-                              isaFamily);
+                              corexGen);
     }
     return {LLVM::FPTruncOp::create(rewriter, loc, elemTy, operands[0][0])};
   }
 
 private:
-  ILUVATAR::ISAFamily isaFamily;
+  triton::gpu::CorexGeneration corexGen;
 };
 
 struct ExpOpConversionApprox
@@ -1387,8 +1315,9 @@ private:
 namespace mlir::triton::ILUVATAR {
 void populateElementwiseOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns, bool ftz,
-    ModuleAxisInfoAnalysis &axisInfoAnalysis, ModuleAllocation &allocation,
-    const TargetInfo &targetInfo, PatternBenefit benefit) {
+    bool enableFPFusion, ModuleAxisInfoAnalysis &axisInfoAnalysis,
+    ModuleAllocation &allocation, const TargetInfo &targetInfo,
+    PatternBenefit benefit) {
 
   // fmin (return NaN if either op is NaN)
   patterns.add<ElementwiseOpConversion<arith::MinimumFOp, LLVM::MinimumOp>>(
@@ -1402,16 +1331,15 @@ void populateElementwiseOpToLLVMPatterns(
   patterns.add<FDivOpConversion>(typeConverter, axisInfoAnalysis, benefit);
   patterns.add<FSubOpConversion>(typeConverter, axisInfoAnalysis, benefit);
   patterns.add<FAddOpConversion>(typeConverter, axisInfoAnalysis, benefit);
-  patterns.add<FMulOpConversion>(typeConverter, axisInfoAnalysis,
-                                 targetInfo.getISAFamily(), benefit);
+  patterns.add<FMulOpConversion>(typeConverter, axisInfoAnalysis, benefit);
 
   patterns.add<ExtFOpConversion>(typeConverter, axisInfoAnalysis, benefit);
   patterns.add<TruncFOpConversion>(typeConverter, axisInfoAnalysis,
-                                   targetInfo.getISAFamily(), benefit);
+                                   targetInfo.getCorexGeneration(), benefit);
   patterns.add<FPToSIOpConversion>(typeConverter, axisInfoAnalysis, benefit);
   patterns.add<SIToFPOpConversion>(typeConverter, axisInfoAnalysis, benefit);
   patterns.add<FpToFpOpConversion>(typeConverter, axisInfoAnalysis,
-                                   targetInfo.getISAFamily(), benefit);
+                                   targetInfo.getCorexGeneration(), benefit);
 
   patterns.add<ExpOpConversionApprox>(typeConverter, axisInfoAnalysis, benefit);
   // Exp2OpConversion: fp32 uses llvm.exp2.f32 or the NVVM ftz approx intrinsic

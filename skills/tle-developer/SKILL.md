@@ -32,6 +32,8 @@ Impact scope (optional):
 ## Mandatory Read Order
 1. `references/tle-sources.md`
 2. `references/workflow-templates.md`
+3. `references/tle-flagcx.md` — required when the task involves TLE distributed
+   execution or FlagCX (host runtime, bitcode, parameter injection).
 
 ## Operating Contract
 1. Treat `references/tle-sources.md` as the technical source of truth for:
@@ -70,3 +72,4 @@ Impact scope (optional):
 ## References
 1. `references/tle-sources.md`
 2. `references/workflow-templates.md`
+3. `references/tle-flagcx.md`

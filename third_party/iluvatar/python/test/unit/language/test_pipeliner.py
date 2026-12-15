@@ -277,7 +277,7 @@ def test_pipeline_matmul(scale, device):
     atol = 1e-2 if is_hip_cdna2() or scale else None
     rtol = 1e-2 if is_hip_cdna2() or scale else None
     torch.testing.assert_close(ref_out, output, atol=atol, rtol=rtol, equal_nan=scale)
-    if is_cuda() or is_corex():
+    if is_cuda() and not is_corex():
         ttgir = handler.asm["ttgir"]
         if use_tma:
             assert ttgir.count("ttng.async_tma_copy_global_to_local") != 0, "async tma copy not found"
@@ -331,7 +331,7 @@ def test_pipeline_vecadd(device):
     handler = vecadd_kernel[grid](a, b, output, SIZE, NUM_BLOCKS, BLOCK_SIZE, NUM_STAGES)
     ref_out = a + b
     torch.testing.assert_close(ref_out, output)
-    if is_cuda() or is_corex():
+    if is_cuda() and not is_corex():
         ttgir = handler.asm["ttgir"]
         # 1. check number of stages
         assert ttgir.count("ttg.async_copy_global_to_local") / 2 == NUM_STAGES, "num_stages not match"

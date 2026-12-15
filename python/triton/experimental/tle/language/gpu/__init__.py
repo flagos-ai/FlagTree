@@ -19,15 +19,18 @@
 # SOFTWARE.
 
 # flagtree tle
+from ..primitives import _EXPORT_BUFFER_ACCESS_ALIASES
+
 from . import mthreads
 from .core import (
-    pipeline,
     range,
     alloc,
     alloc_barrier,
     alloc_barriers,
     barrier_arrive,
     barrier_wait,
+    async_commit_group,
+    async_wait_group,
     copy,
     memory_space,
     local_ptr,
@@ -35,29 +38,35 @@ from .core import (
     wgmma,
     wgmma_wait,
     set_layout,
+    tensor_map_fenceproxy_acquire,
+    reinterpret_tensor_map,
 )
 from .types import (layout, distributed_encoding, BlockEncoding, MmaEncoding, DotOperandEncoding, SlicedEncoding,
-                    shared_layout, swizzled_shared_layout, tensor_memory_layout, nv_mma_shared_layout, scope,
-                    buffered_tensor, buffered_tensor_type, barrier, barrier_type, smem, tmem, PENDING, READY)
+                    distributed_linear_layout, shared_linear_layout, shared_layout, swizzled_shared_layout,
+                    tensor_memory_layout, nv_mma_shared_layout, scope, buffered_tensor, buffered_tensor_type, barrier,
+                    barrier_type, smem, tmem, PENDING, READY)
 
 # Backward-compat alias expected by existing tests/tutorials.
 storage_kind = memory_space
 
 __all__ = [
     "mthreads",
-    "pipeline",
     "range",
     "alloc",
     "alloc_barrier",
     "alloc_barriers",
     "barrier_arrive",
     "barrier_wait",
+    "async_commit_group",
+    "async_wait_group",
     "copy",
     "local_ptr",
     "warp_specialize",
     "wgmma",
     "wgmma_wait",
     "set_layout",
+    "tensor_map_fenceproxy_acquire",
+    "reinterpret_tensor_map",
     "storage_kind",
     "layout",
     "distributed_encoding",
@@ -65,6 +74,8 @@ __all__ = [
     "MmaEncoding",
     "DotOperandEncoding",
     "SlicedEncoding",
+    "distributed_linear_layout",
+    "shared_linear_layout",
     "memory_space",
     "shared_layout",
     "swizzled_shared_layout",
@@ -80,3 +91,8 @@ __all__ = [
     "smem",
     "tmem",
 ]
+
+if _EXPORT_BUFFER_ACCESS_ALIASES:
+    from .core import store_tensor, to_tensor
+
+    __all__ += ["to_tensor", "store_tensor"]

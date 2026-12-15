@@ -144,6 +144,62 @@ class BlockEncoding(distributed_encoding):
                      tuple(self.order), tuple(tuple(basis) for basis in self.cga_layout)))
 
 
+def _linear_layout_bases(bases, rank):
+    bases = [[tl._unwrap_if_constexpr(x)
+              for x in tl._unwrap_if_constexpr(basis)]
+             for basis in tl._unwrap_if_constexpr(bases)]
+    if any(len(basis) != rank for basis in bases):
+        raise ValueError("linear layout bases must have a consistent rank")
+    if any(type(x) is not int or x < 0 or x >= (1 << 30) for basis in bases for x in basis):
+        raise ValueError("linear layout bases must contain non-negative integers below 2**30")
+    return bases
+
+
+class distributed_linear_layout(distributed_encoding):
+    """Explicit register/lane/warp/block bases for ``set_layout``.
+
+    Uses Gluon's DistributedLinearLayout arguments; requires backend support.
+    """
+
+    def __init__(self, reg_bases, lane_bases, warp_bases, block_bases, shape):
+        self.shape = [tl._unwrap_if_constexpr(x) for x in tl._unwrap_if_constexpr(shape)]
+        if not self.shape or any(type(x) is not int or x <= 0 or x >= (1 << 31) or x & (x - 1) for x in self.shape):
+            raise ValueError("distributed linear layout shape must contain positive int32 powers of two")
+        self.reg_bases = _linear_layout_bases(reg_bases, self.rank)
+        self.lane_bases = _linear_layout_bases(lane_bases, self.rank)
+        self.warp_bases = _linear_layout_bases(warp_bases, self.rank)
+        self.block_bases = _linear_layout_bases(block_bases, self.rank)
+        bases = self.reg_bases + self.lane_bases + self.warp_bases + self.block_bases
+        if any(x >= size for basis in bases for x, size in zip(basis, self.shape)):
+            raise ValueError("distributed linear layout bases must be smaller than shape")
+        if len(bases) > 64 or sum(x.bit_length() - 1 for x in self.shape) > 64:
+            raise ValueError("linear layout supports at most 64 input and output bits")
+
+    @property
+    def rank(self):
+        return len(self.shape)
+
+    def to_ir(self, builder):
+        if not hasattr(builder, "get_distributed_linear_layout"):
+            raise RuntimeError("distributed_linear_layout is not supported by this backend "
+                               "(ir.builder.get_distributed_linear_layout is missing).")
+        return builder.get_distributed_linear_layout(self.reg_bases, self.lane_bases, self.warp_bases, self.block_bases,
+                                                     self.shape)
+
+    def __repr__(self):
+        return (f"distributed_linear_layout(reg_bases={self.reg_bases}, lane_bases={self.lane_bases}, "
+                f"warp_bases={self.warp_bases}, block_bases={self.block_bases}, shape={self.shape})")
+
+    def __eq__(self, other):
+        return (type(self) is type(other) and self.reg_bases == other.reg_bases and self.lane_bases == other.lane_bases
+                and self.warp_bases == other.warp_bases and self.block_bases == other.block_bases
+                and self.shape == other.shape)
+
+    def __hash__(self):
+        return hash((tuple(map(tuple, self.reg_bases)), tuple(map(tuple, self.lane_bases)),
+                     tuple(map(tuple, self.warp_bases)), tuple(map(tuple, self.block_bases)), tuple(self.shape)))
+
+
 class MmaEncoding(distributed_encoding):
     """Explicit #ttg.nvidia_mma encoding for a dot result or accumulator."""
 
@@ -159,7 +215,12 @@ class MmaEncoding(distributed_encoding):
         rank = len(self.warps_per_cta)
         if len(self.version) != 2:
             raise ValueError("MmaEncoding version must contain major and minor")
-        if len(self.instr_shape) != rank:
+        # Hopper describes its instruction in M/N/K dimensions even for a
+        # two-dimensional result; warp and CGA layouts still use tensor rank.
+        if self.version[0] == 3:
+            if len(self.instr_shape) != 3:
+                raise ValueError("Hopper MmaEncoding instr_shape must have three M/N/K dimensions")
+        elif len(self.instr_shape) != rank:
             raise ValueError("MmaEncoding instr_shape rank must match warps_per_cta")
         for basis in self.cga_layout:
             if len(basis) != rank:
@@ -309,6 +370,46 @@ class _shared_linear_layout(shared_layout):
         return (type(self) is type(other) and self.offset_bases == other.offset_bases
                 and self.block_bases == other.block_bases and self.alignment == other.alignment
                 and self.rank == other.rank)
+
+
+class shared_linear_layout(_shared_linear_layout):
+    """Explicit shared-memory offset/block bases for ``alloc(layout=...)``.
+
+    Arguments follow Gluon's SharedLinearLayout. MetaX currently supports
+    ordinary buffer loads/stores and contiguous slots; async copy is not supported.
+    """
+
+    def __init__(self, offset_bases, block_bases=None, alignment=16):
+        offset_bases = tl._unwrap_if_constexpr(offset_bases)
+        if not offset_bases:
+            raise ValueError("shared linear layout offset_bases must not be empty")
+        rank = len(tl._unwrap_if_constexpr(offset_bases[0]))
+        offset_bases = _linear_layout_bases(offset_bases, rank)
+        block_bases = _linear_layout_bases([] if block_bases is None else block_bases, rank)
+        alignment = tl._unwrap_if_constexpr(alignment)
+        if type(alignment) is not int:
+            raise ValueError("shared linear layout alignment must be an integer")
+        bases = offset_bases + block_bases
+        if len(bases) > 64 or sum(max(b[i] for b in bases).bit_length() for i in range(rank)) > 64:
+            raise ValueError("linear layout supports at most 64 input and output bits")
+        super().__init__(offset_bases, block_bases, alignment, rank)
+
+    def to_ir(self, builder):
+        if not hasattr(builder, "make_shared_linear_encoding_attr"):
+            raise RuntimeError("shared_linear_layout is not supported by this backend "
+                               "(ir.builder.make_shared_linear_encoding_attr is missing).")
+        return super().to_ir(builder)
+
+    def make_permute(self, dims):
+        return shared_linear_layout([[basis[dim] for dim in dims] for basis in self.offset_bases],
+                                    [[basis[dim] for dim in dims] for basis in self.block_bases], self.alignment)
+
+    def __repr__(self):
+        return (f"shared_linear_layout(offset_bases={self.offset_bases}, "
+                f"block_bases={self.block_bases}, alignment={self.alignment})")
+
+    def __hash__(self):
+        return hash((tuple(map(tuple, self.offset_bases)), tuple(map(tuple, self.block_bases)), self.alignment))
 
 
 class swizzled_shared_layout(shared_layout):
@@ -517,6 +618,34 @@ def _make_slot_layout(src_layout: shared_layout, slot_shape: List[int]) -> share
     raise ValueError(f"buffered_tensor.slot does not support layout {type(src_layout).__name__}")
 
 
+def _make_shared_linear_slot_layout(src_layout: _shared_linear_layout, slot_shape: List[int], *,
+                                    source_shape: List[int], element_bytes: int) -> shared_linear_layout:
+    if source_shape is None or src_layout.rank != len(source_shape) or list(source_shape[1:]) != slot_shape:
+        raise ValueError("shared_linear_layout slot requires a matching full-buffer shape")
+    if src_layout.block_bases:
+        raise ValueError("shared_linear_layout slot currently requires a single CTA")
+    bases = src_layout.offset_bases
+    layout_shape = [1 << max((basis[d].bit_length() for basis in bases), default=0) for d in range(src_layout.rank)]
+    if layout_shape != list(source_shape):
+        raise ValueError("shared_linear_layout slot layout shape must match the full buffer")
+
+    # memdesc_index advances by index * product(slot_shape) elements.
+    # Low offset bits must stay within one slot; high bits must map to
+    # the stage index in order, without also permuting the payload.
+    slot_bits = math.prod(slot_shape).bit_length() - 1
+    stage_bits = source_shape[0].bit_length() - 1
+    expected_stage_bases = [[1 << bit] + [0] * len(slot_shape) for bit in range(stage_bits)]
+    if (len(bases) != slot_bits + stage_bits or any(basis[0] != 0 for basis in bases[:slot_bits])
+            or bases[slot_bits:] != expected_stage_bases):
+        raise ValueError("shared_linear_layout slot requires contiguous stages in index order "
+                         "with identical layouts within each stage")
+
+    alignment = math.gcd(src_layout.alignment, math.prod(slot_shape) * element_bytes)
+    slot_bases = [basis[1:] for basis in bases[:slot_bits]]
+    # A zero basis preserves the rank of a one-element slot in textual IR.
+    return shared_linear_layout(slot_bases or [[0] * len(slot_shape)], alignment=alignment)
+
+
 def _layout_from_reshaped_memdesc(handle, shape, element_ty, builder) -> shared_layout:
     """Mirror the encoding already inferred by MemDescReshapeOp."""
     inferred = builder.get_tle_shared_layout_from_memdesc(handle)
@@ -667,6 +796,15 @@ class buffered_tensor(tl.base_value):
         if stage_ty != tl.int32:
             raise ValueError(f"buffered_tensor.slot stage must be int32, got {stage_ty}")
 
+        from . import semantic as tle_semantic
+        if tle_semantic.COMMON_IR_ENABLED:
+            from .mthreads import common as mthreads_common
+            constant_stage = tl._unwrap_if_constexpr(stage)
+            if mthreads_common.enabled() and isinstance(constant_stage,
+                                                        int) and not 0 <= constant_stage < self.shape[0]:
+                raise ValueError(
+                    f"mthreads TLE memdesc index {constant_stage} out of bounds for leading dimension {self.shape[0]}")
+
         # A slot is an ordinary carrier view. Logical extents are seeded on
         # local_alloc and propagated through memdesc_index in TTIR.
         slot_shape = list(self.shape[1:])
@@ -677,13 +815,19 @@ class buffered_tensor(tl.base_value):
         # Root allocations keep the legacy compact slot type.
         slot_alloc_shape = list(self.type.alloc_shape if is_subview else slot_shape)
         physical_slot_shape = list(self.type.alloc_shape[-len(slot_shape):])
-        slot_layout = _make_slot_layout(self.type.layout, physical_slot_shape)
+        if isinstance(self.type.layout, _shared_linear_layout):
+            if is_subview:
+                raise ValueError("shared_linear_layout slot currently requires a full buffer, not a subview")
+            slot_layout = _make_shared_linear_slot_layout(self.type.layout, physical_slot_shape,
+                                                          source_shape=list(self.shape),
+                                                          element_bytes=max(1, self.dtype.primitive_bitwidth // 8))
+        else:
+            slot_layout = _make_slot_layout(self.type.layout, physical_slot_shape)
         slot_ty = buffered_tensor_type(self.dtype, slot_shape, self.type.storage, slot_layout, _semantic,
                                        alloc_shape=slot_alloc_shape)
         offsets = [stage_tensor]
         for _ in range(len(self.shape) - 1):
             offsets.append(_semantic.to_tensor(0))
-        from . import semantic as tle_semantic
         slot_handle = tle_semantic.subview(
             self,
             offsets,
@@ -1228,27 +1372,29 @@ class pipe_value_type(tl.base_type):
         self.one_shot = one_shot
 
     def _unflatten_ir(self, handles: List[ir.value], cursor: int) -> Tuple["pipe_value", int]:
+        identity = handles[cursor]
+        cursor += 1
         values = {}
         for field_name, ty in self.fields:
             value, cursor = ty._unflatten_ir(handles, cursor)
             values[field_name] = value
-        return pipe_value(self.capacity, self.scope, self.name, values, self.readers, one_shot=self.one_shot), cursor
+        return pipe_value(self.capacity, self.scope, self.name, values, self.readers, one_shot=self.one_shot,
+                          identity=identity), cursor
 
     def _flatten_ir_types(self, builder: ir.builder, out: List[ir.type]) -> None:
+        tl.int32._flatten_ir_types(builder, out)
         for _, ty in self.fields:
             ty._flatten_ir_types(builder, out)
 
     def mangle(self) -> str:
-        name = "anon" if self.name is None else self.name
         fields = "_".join(f"{field_name}_{ty.mangle()}" for field_name, ty in self.fields)
         readers = "spsc" if self.readers is None else "readers_" + "_".join(self.readers)
         mode = "oneshot" if self.one_shot else "cyclic"
-        return f"pipe_{self.scope}_{self.capacity}_{name}_{mode}_{readers}_{fields}"
+        return f"pipe_{self.scope}_{self.capacity}_{mode}_{readers}_{fields}"
 
     def __eq__(self, other) -> bool:
         return (type(self) is type(other) and self.capacity == other.capacity and self.scope == other.scope
-                and self.name == other.name and self.fields == other.fields and self.readers == other.readers
-                and self.one_shot == other.one_shot)
+                and self.fields == other.fields and self.readers == other.readers and self.one_shot == other.one_shot)
 
     def __str__(self) -> str:
         fields = ", ".join(f"{name}: {ty}" for name, ty in self.fields)
@@ -1259,7 +1405,8 @@ class pipe_value_type(tl.base_type):
 
 class pipe_value(tl.base_value):
 
-    def __init__(self, capacity: int, scope: str, name: Optional[str], fields, readers=None, one_shot=False):
+    def __init__(self, capacity: int, scope: str, name: Optional[str], fields, readers=None, one_shot=False,
+                 identity=None):
         super().__init__()
         self.capacity = capacity
         self.scope = scope
@@ -1267,8 +1414,12 @@ class pipe_value(tl.base_value):
         self.fields = dict(fields)
         self.readers = None if readers is None else tuple(readers)
         self.one_shot = one_shot
+        self.identity = identity
 
     def _flatten_ir(self, handles) -> None:
+        if self.identity is None:
+            raise ValueError("tle.pipe value is missing its SSA identity")
+        handles.append(self.identity)
         for field in self.fields.values():
             field._flatten_ir(handles)
 
@@ -1320,6 +1471,13 @@ class pipe_value(tl.base_value):
         reader_name = _validate_pipe_reader_name(self, name)
         field_names = _validate_pipe_reader_fields(self, fields)
         return pipe_reader(self, reader_name=reader_name, field_names=field_names)
+
+    @tl.builtin
+    def wait_drained(self, _semantic: TLESemantic | None = None):
+        if self.one_shot:
+            raise ValueError("tle.pipe one_shot pipes do not support wait_drained")
+        _semantic.builder.create_pipe_drain(self.identity, self._field_handles(_semantic), self.capacity, self.scope,
+                                            self._ir_name(), self._field_names())
 
 
 class _pipe_endpoint_type(tl.base_type):
@@ -1408,26 +1566,26 @@ class pipe_writer(_pipe_endpoint):
     @tl.builtin
     def acquire(self, iter, _semantic: TLESemantic | None = None):
         stage, phase = self.pipe._stage_phase(iter, _semantic=_semantic)
-        _semantic.builder.create_pipe_writer_acquire(self.pipe._field_handles(_semantic), stage.handle, phase.handle,
-                                                     self.pipe.capacity, self.pipe.scope, self.pipe._ir_name(),
-                                                     self.pipe._field_names())
+        _semantic.builder.create_pipe_writer_acquire(self.pipe.identity, self.pipe._field_handles(_semantic),
+                                                     stage.handle, phase.handle, self.pipe.capacity, self.pipe.scope,
+                                                     self.pipe._ir_name(), self.pipe._field_names())
         return self.pipe._make_slot(stage, _semantic=_semantic)
 
     @tl.builtin
     def commit(self, iter, _semantic: TLESemantic | None = None):
         stage, _ = self.pipe._stage_phase(iter, _semantic=_semantic)
-        _semantic.builder.create_pipe_writer_commit(self.pipe._field_handles(_semantic), stage.handle,
-                                                    self.pipe.capacity, self.pipe.scope, self.pipe._ir_name(),
-                                                    self.pipe._field_names())
+        _semantic.builder.create_pipe_writer_commit(self.pipe.identity, self.pipe._field_handles(_semantic),
+                                                    stage.handle, self.pipe.capacity, self.pipe.scope,
+                                                    self.pipe._ir_name(), self.pipe._field_names())
 
     @tl.builtin
     def close(self, iter, _semantic: TLESemantic | None = None):
         if self.pipe.one_shot:
             raise ValueError("tle.pipe one_shot pipes do not support close")
         stage, phase = self.pipe._stage_phase(iter, _semantic=_semantic)
-        _semantic.builder.create_pipe_writer_close(self.pipe._field_handles(_semantic), stage.handle, phase.handle,
-                                                   self.pipe.capacity, self.pipe.scope, self.pipe._ir_name(),
-                                                   self.pipe._field_names())
+        _semantic.builder.create_pipe_writer_close(self.pipe.identity, self.pipe._field_handles(_semantic),
+                                                   stage.handle, phase.handle, self.pipe.capacity, self.pipe.scope,
+                                                   self.pipe._ir_name(), self.pipe._field_names())
 
 
 class pipe_reader(_pipe_endpoint):
@@ -1442,20 +1600,21 @@ class pipe_reader(_pipe_endpoint):
     @tl.builtin
     def wait(self, iter, _semantic: TLESemantic | None = None):
         stage, phase = self.pipe._stage_phase(iter, _semantic=_semantic)
-        is_closed = _semantic.builder.create_pipe_reader_wait(self.pipe._field_handles(_semantic), stage.handle,
-                                                              phase.handle, self.pipe.capacity, self.pipe.scope,
-                                                              self.pipe._ir_name(), self.pipe._field_names(),
-                                                              self.reader_name or "", self._reader_field_names())
+        is_closed = _semantic.builder.create_pipe_reader_wait(self.pipe.identity, self.pipe._field_handles(_semantic),
+                                                              stage.handle, phase.handle, self.pipe.capacity,
+                                                              self.pipe.scope, self.pipe._ir_name(),
+                                                              self.pipe._field_names(), self.reader_name or "",
+                                                              self._reader_field_names())
         slot = self.pipe._make_slot(stage, _semantic=_semantic, field_names=self.field_names)
         return pipe_wait_result(slot, tl.tensor(is_closed, tl.int1))
 
     @tl.builtin
     def release(self, iter, _semantic: TLESemantic | None = None):
         stage, _ = self.pipe._stage_phase(iter, _semantic=_semantic)
-        _semantic.builder.create_pipe_reader_release(self.pipe._field_handles(_semantic), stage.handle,
-                                                     self.pipe.capacity, self.pipe.scope, self.pipe._ir_name(),
-                                                     self.pipe._field_names(), self.reader_name or "",
-                                                     self._reader_field_names())
+        _semantic.builder.create_pipe_reader_release(self.pipe.identity, self.pipe._field_handles(_semantic),
+                                                     stage.handle, self.pipe.capacity, self.pipe.scope,
+                                                     self.pipe._ir_name(), self.pipe._field_names(), self.reader_name
+                                                     or "", self._reader_field_names())
 
 
 pipe_writer_type.value_cls = pipe_writer
