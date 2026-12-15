@@ -20,3 +20,7 @@ endif()
 if(FLAGTREE_BACKEND STREQUAL "mthreads")
   target_compile_definitions(TleCommonIRToTTGIR PRIVATE FLAGTREE_COMMON_IR_MTHREADS)
 endif()
+
+if(FLAGTREE_BACKEND STREQUAL "metax")
+  target_include_directories(TleCommonIRToTTGIR PRIVATE ${PROJECT_SOURCE_DIR}/third_party/metax/commonir/include)
+endif()
