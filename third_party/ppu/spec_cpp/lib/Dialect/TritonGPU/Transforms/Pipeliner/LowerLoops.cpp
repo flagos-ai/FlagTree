@@ -373,6 +373,10 @@ struct AsyncLoad {
   Value barrier;
   Operation *waitOp;
   SharedEncodingTrait sharedEncoding;
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+  // Slots of the ring beyond the load distance (see kFlagTreeRingInsertAttr).
+  int ringSlack = 0;
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 };
 struct LoadGroupInfo {
   Value insertIdx;
@@ -538,7 +542,12 @@ bool loadRequiresAdditionalBuffer(Operation *loadOp) {
 }
 
 scf::ForOp lowerLoads(scf::ForOp forOp, CoarseSchedule &schedule,
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+                      triton::ModuleAxisInfoAnalysis &axisInfoAnalysis,
+                      bool enablePipelineEnhance) {
+#else  // __FLAGTREE_PIPELINE_ENHANCE__
                       triton::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   llvm::MapVector<Operation *, AsyncLoad> asyncLoads;
   llvm::MapVector<int, LoadGroupInfo> loadGroups;
   llvm::SmallVector<Operation *> scalarLoads;
@@ -605,6 +614,9 @@ scf::ForOp lowerLoads(scf::ForOp forOp, CoarseSchedule &schedule,
           || isAIULoad(&op)
 #endif
       ) {
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+        int loadDistance = stageDiff;
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 #ifdef __TLE__
         if (useTileStylePipeline && schedule[&op].first == 0 && stageDiff > 1 &&
             requiresAdditionalBuffer) {
@@ -619,6 +631,9 @@ scf::ForOp lowerLoads(scf::ForOp forOp, CoarseSchedule &schedule,
         asyncLoad.stageDiff = stageDiff;
         asyncLoad.contiguity = contiguity;
         asyncLoad.sharedEncoding = sharedEncoding;
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+        asyncLoad.ringSlack = stageDiff - loadDistance;
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
       } else if (stageDiff > 1) {
 #ifdef __TLE__
         if (keepInRegistersForTileStyle)
@@ -751,6 +766,40 @@ scf::ForOp lowerLoads(scf::ForOp forOp, CoarseSchedule &schedule,
     if (loadGroup.phase)
       forYield.setOperand(argIdx++, loadGroup.phase);
   }
+
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+  // Tag each ring view with the slack of its buffer, so a later pass can
+  // tell the slot a copy writes from the slot read in the same iteration
+  // (see Schedule.h). Nothing reads these attributes on a PPU today.
+  if (enablePipelineEnhance) {
+    DenseMap<Value, int> ringSlack;
+    for (auto &[loadOp, asyncLoad] : asyncLoads)
+      ringSlack[asyncLoad.alloc] = asyncLoad.ringSlack;
+    for (auto view : forOp.getBody()->getOps<ttg::MemDescIndexOp>()) {
+      auto it = ringSlack.find(view.getSrc());
+      if (it == ringSlack.end())
+        continue;
+      bool isInsert = llvm::any_of(view->getUses(), [&](OpOperand &use) {
+        Operation *user = use.getOwner();
+        if (auto copy = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(user))
+          return use.get() == copy.getResult();
+        if (auto copy = dyn_cast<ttng::AsyncTMACopyGlobalToLocalOp>(user))
+          return use.get() == copy.getResult();
+        if (auto gather = dyn_cast<ttng::AsyncTMAGatherOp>(user))
+          return use.get() == gather.getResult();
+#ifdef __PPU__
+        if (auto copy =
+                dyn_cast<triton::ppu_gpu::AsyncAIUCopyGlobalToLocalOp>(user))
+          return use.get() == copy.getResult();
+#endif
+        return false;
+      });
+      view->setAttr(isInsert ? kFlagTreeRingInsertAttr
+                             : kFlagTreeRingExtractAttr,
+                    builder.getI32IntegerAttr(it->second));
+    }
+  }
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 
   // Automatically discover dependencies and schedule new insert/extract ops to
   // correct stages.
@@ -1185,27 +1234,45 @@ scf::ForOp lowerMMAs(scf::ForOp forOp, CoarseSchedule &schedule) {
 /////////////////////////////
 
 void lowerLoop(scf::ForOp forOp,
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+               triton::ModuleAxisInfoAnalysis &axisInfoAnalysis,
+               bool enablePipelineEnhance) {
+#else  // __FLAGTREE_PIPELINE_ENHANCE__
                triton::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   CoarseSchedule schedule;
   if (failed(schedule.deSerialize(forOp))) {
     return;
   }
   scf::ForOp newForOp = lowerMMAs(forOp, schedule);
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+  newForOp =
+      lowerLoads(newForOp, schedule, axisInfoAnalysis, enablePipelineEnhance);
+#else  // __FLAGTREE_PIPELINE_ENHANCE__
   newForOp = lowerLoads(newForOp, schedule, axisInfoAnalysis);
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   newForOp = lowerTMADescriptors(newForOp, schedule);
   schedule.serialize(newForOp);
 }
 
 } // namespace
 
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+void lowerLoops(ModuleOp moduleOp, bool enablePipelineEnhance) {
+#else  // __FLAGTREE_PIPELINE_ENHANCE__
 void lowerLoops(ModuleOp moduleOp) {
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   triton::ModuleAxisInfoAnalysis axisInfoAnalysis(moduleOp);
   SmallVector<scf::ForOp> loops;
   moduleOp->walk([&](scf::ForOp forOp) { loops.push_back(forOp); });
   if (loops.empty())
     return;
   for (auto forOp : loops) {
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+    lowerLoop(forOp, axisInfoAnalysis, enablePipelineEnhance);
+#else  // __FLAGTREE_PIPELINE_ENHANCE__
     lowerLoop(forOp, axisInfoAnalysis);
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   }
 }
 
