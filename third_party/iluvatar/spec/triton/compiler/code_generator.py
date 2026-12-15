@@ -1150,14 +1150,7 @@ class CodeGenerator(ast.NodeVisitor):
         flatten = False
         warp_specialize = False
         disable_licm = False
-        # flagtree tle
-        try:
-            from ..experimental.tle import language as tle
-            tle_pipeline = tle.gpu.pipeline
-        except ImportError:
-            tle_pipeline = None
-
-        if IteratorClass in [language.range, tle_pipeline]:
+        if IteratorClass in [language.range]:
             iterator = IteratorClass(*iter_args, **iter_kwargs)
             # visit iterator arguments
             # note: only `range` iterator is supported now
@@ -1361,6 +1354,10 @@ class CodeGenerator(ast.NodeVisitor):
             if '_generator' in sig.parameters:
                 extra_kwargs['_generator'] = self
             try:
+                # Iluvatar: tle.pipe / tle.gpu.warp_specialize stay off unless
+                # ILU_ENABLE_TLE_PIPE_WS is set
+                from .experimental_pipe_ws import reject_if_disabled
+                reject_if_disabled(fn)
                 ret = fn(*args, **extra_kwargs, **kws)
                 # builtin functions return plain tuples for readability
                 if isinstance(ret, tuple):

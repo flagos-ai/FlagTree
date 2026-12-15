@@ -14,8 +14,7 @@ def test_rpu_compile_softmax16_kernel_produces_binary(tmp_path, monkeypatch):
     assert "ttir" in kernel.asm
     assert "rpuplan" in kernel.asm
     assert "rpurc" in kernel.asm
-    assert "rpuinstr" in kernel.asm
-    assert "rpubin" in kernel.asm
+    assert "rpuelf" in kernel.asm
     _assert_native_exec_artifact(kernel.asm["rpuplan"], "softmax")
     assert kernel.asm["rpuplan"] == kernel.asm["rpuexec"]
     plan = _recognized_plan_from_kernel(kernel, tmp_path, monkeypatch)
@@ -24,11 +23,11 @@ def test_rpu_compile_softmax16_kernel_produces_binary(tmp_path, monkeypatch):
     assert plan["args"] == {"input": 1, "out": 0}
     assert plan["layout"] == {"access": "linear", "memory": "contiguous_vector"}
     assert "ctx.reduce_sum_all" in plan["required_dsl_features"]
-    assert len(kernel.asm["rpubin"]) > 0
+    assert len(kernel.asm["rpuelf"]) > 0
     assert "ctx.reduce_max_all" in kernel.asm["rpurc"]
     assert "rpu::exp" in kernel.asm["rpurc"]
     assert "ctx.reduce_sum_all" in kernel.asm["rpurc"]
-    assert "ctx.store_contig<1>" in kernel.asm["rpurc"]
+    assert "rpu::tile::store_contig<1>" in kernel.asm["rpurc"]
 
 
 def test_rpu_compile_softmax16_kernel_uses_mlir_plan_pass(tmp_path, monkeypatch):
@@ -95,7 +94,7 @@ def test_rpu_compile_softmax16_defaults_to_executable(tmp_path, monkeypatch):
     assert "_rpu_direct_rpurc_result" not in kernel.metadata._fields
 
 
-@pytest.mark.parametrize("n_elements,nvec", [(16, 1), (64, 4)])
+@pytest.mark.parametrize("n_elements,nvec", [(16, 1), (64, 1), (512, 2)])
 def test_rpu_compile_softmax16_direct_opt_out_uses_plan_kernel(tmp_path, monkeypatch, n_elements, nvec):
     monkeypatch.setenv("RPU_USE_EXECUTABLE_DIALECT", "0")
     kernel = _compile_rpu_softmax_kernel(tmp_path, monkeypatch, n_elements=n_elements)
@@ -104,7 +103,9 @@ def test_rpu_compile_softmax16_direct_opt_out_uses_plan_kernel(tmp_path, monkeyp
     assert kernel.metadata.rpu_rpuexec_source_kind == "rpu_plan_kernel"
     assert "source_kind: rpu_plan_kernel" in kernel.asm["rpuexec"]
     assert "reason: env_opt_out" in kernel.asm["rpuexec"]
-    assert f"ctx.load_contig<{nvec}>" in kernel.asm["rpurc"]
+    assert "rpu::tile::load_contig<1>" in kernel.asm["rpurc"]
+    if nvec > 1:
+        assert f"constexpr int vectors = {nvec};" in kernel.asm["rpurc"]
     assert "ctx.reduce_sum_all" in kernel.asm["rpurc"]
 
 
@@ -113,9 +114,9 @@ def test_rpu_compile_softmax16_executable_opt_in(tmp_path, monkeypatch):
     kernel = _compile_rpu_softmax_kernel(tmp_path, monkeypatch, n_elements=16)
 
     assert kernel.metadata.rpu_rpurc_source_kind == "rpu_executable"
-    assert "auto tile0 = ctx.load_contig<1>(arg1);" in kernel.asm["rpurc"]
+    assert "auto tile0 = rpu::tile::load_contig<1>(arg1, &ctx);" in kernel.asm["rpurc"]
     assert "auto tile3 = tile2 * scalar2;" in kernel.asm["rpurc"]
-    assert "ctx.store_contig<1>(arg0, tile3);" in kernel.asm["rpurc"]
+    assert "rpu::tile::store_contig<1>(arg0, tile3, &ctx);" in kernel.asm["rpurc"]
     assert "auto y = e * inv_s;" not in kernel.asm["rpurc"]
 
 
@@ -126,9 +127,9 @@ def test_rpu_compile_softmax32_defaults_to_executable(tmp_path, monkeypatch):
     assert kernel.metadata.rpu_rpuexec_source_kind == "rpu_executable"
     assert "rpu.kernel" in kernel.asm["rpuexec"]
     assert 'kind = "softmax"' in kernel.asm["rpuexec"]
-    assert "n = 2 : i32" in kernel.asm["rpuexec"]
-    assert "auto tile0 = ctx.load_contig<2>(arg1);" in kernel.asm["rpurc"]
-    assert "ctx.store_contig<2>" in kernel.asm["rpurc"]
+    assert "n = 1 : i32" in kernel.asm["rpuexec"]
+    assert "auto tile0 = rpu::tile::load_contig<1>(arg1, &ctx);" in kernel.asm["rpurc"]
+    assert "rpu::tile::store_contig<1>" in kernel.asm["rpurc"]
 
 
 def test_rpu_compile_softmax64_defaults_to_executable(tmp_path, monkeypatch):
@@ -138,9 +139,9 @@ def test_rpu_compile_softmax64_defaults_to_executable(tmp_path, monkeypatch):
     assert kernel.metadata.rpu_rpuexec_source_kind == "rpu_executable"
     assert "rpu.kernel" in kernel.asm["rpuexec"]
     assert 'kind = "softmax"' in kernel.asm["rpuexec"]
-    assert "n = 4 : i32" in kernel.asm["rpuexec"]
-    assert "auto tile0 = ctx.load_contig<4>(arg1);" in kernel.asm["rpurc"]
-    assert "ctx.store_contig<4>" in kernel.asm["rpurc"]
+    assert "n = 1 : i32" in kernel.asm["rpuexec"]
+    assert "auto tile0 = rpu::tile::load_contig<1>(arg1, &ctx);" in kernel.asm["rpurc"]
+    assert "rpu::tile::store_contig<1>" in kernel.asm["rpurc"]
 
 
 def _compile_rpu_softmax_kernel(tmp_path, monkeypatch, n_elements):

@@ -1,7 +1,10 @@
 #include "AtomicRMWOpsEmitter.h"
+#include "Dialect/TritonILUVATARGPU/IR/CorexCapabilities.h"
+#include "Dialect/TritonILUVATARGPU/IR/CorexConstants.h"
 #include "Dialect/TritonILUVATARGPU/IR/Dialect.h"
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TargetInfo.h"
+#include "TritonILUVATARGPUToLLVM/SmeUtility.h"
 #include "Utility.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -12,6 +15,7 @@
 #include "mlir/IR/ValueRange.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
@@ -28,6 +32,7 @@ using ::mlir::LLVM::ILUVATAR::getVectorSize;
 using ::mlir::LLVM::ILUVATAR::llLoad;
 using ::mlir::LLVM::ILUVATAR::llStore;
 using ::mlir::triton::gpu::BlockedEncodingAttr;
+using ::mlir::triton::gpu::CorexGeneration;
 using ::mlir::triton::gpu::getTotalElemsPerThread;
 
 namespace {
@@ -39,6 +44,7 @@ enum class StoreStpKind { None, LinearStore, Blocked, Mma };
 struct StoreStpInfo {
   StoreStpKind kind = StoreStpKind::None;
   SmallVector<SmallVector<unsigned>> offsets;
+  bool uniformWarpOffset = false;
 };
 
 StoreStpMode getStoreStpMode() {
@@ -120,20 +126,18 @@ bool hasLoadDerivedNonContiguousPointerOffset(
   return false;
 }
 
-// STP issues a single predicate per word (`wordNElems` elements packed into
-// one `stp.vs.pred` call), so masked STP is only correct when the mask is
-// uniform across every word. The store emission shrinks the vectorization to
-// `getMaskAlignment(mask)` (the mask's constancy along the fastest-varying
-// dim, see getMaskElemsAndUpdateVeclen), so requiring
-// `wordNElems <= getMaskAlignment(mask)` guarantees the per-word predicate is
-// exact.
 bool isStoreStpMaskCompatible(triton::StoreOp op,
                               ModuleAxisInfoAnalysis &axisAnalysisPass,
-                              size_t wordNElems) {
+                              size_t wordNElems, unsigned contigDim) {
   Value mask = op.getMask();
   if (!mask)
     return true;
-  return axisAnalysisPass.getMaskAlignment(mask) >= wordNElems;
+  if (!dyn_cast<RankedTensorType>(mask.getType()))
+    return false;
+  auto *maskAxisInfo = axisAnalysisPass.getAxisInfo(mask);
+  if (!maskAxisInfo)
+    return false;
+  return maskAxisInfo->getConstancy(contigDim) >= wordNElems;
 }
 
 StoreStpInfo getStoreStpInfo(triton::StoreOp op,
@@ -176,12 +180,14 @@ StoreStpInfo getStoreStpInfo(triton::StoreOp op,
   if (mode == StoreStpMode::Auto && !fullContiguousStore)
     return info;
 
-  if (!isStoreStpMaskCompatible(op, axisAnalysisPass, wordNElems))
+  if (!isStoreStpMaskCompatible(op, axisAnalysisPass, wordNElems, contigDim))
     return info;
 
   info.offsets = emitOffsetForLayout(ptrLayout, ptrTy);
   if (info.offsets.empty() || info.offsets.size() < wordNElems)
     return StoreStpInfo{};
+
+  info.uniformWarpOffset = fullContiguousStore;
 
   if (mlir::isa<LinearEncodingAttr>(ptrLayout) &&
       mlir::isa<LinearEncodingAttr>(valueLayout) && ptrLayout == valueLayout) {
@@ -212,14 +218,13 @@ StoreStpInfo getStoreStpInfo(triton::StoreOp op,
   return info;
 }
 
-std::optional<const char *> getMemScopeStr(MemSyncScope scope) {
+std::optional<const char *> getIluvatarMemScopeStr(MemSyncScope scope) {
   switch (scope) {
   case MemSyncScope::GPU:
     return "agent";
   case MemSyncScope::CTA:
     return "workgroup";
-  // The default LLVM sync scope is "system", so no string is
-  // provided here
+  // SYSTEM maps to the default LLVM sync scope, so no string is provided
   case MemSyncScope::SYSTEM:
   default:
     return "";
@@ -257,7 +262,7 @@ LogicalResult emitFence(Operation *op, ConversionPatternRewriter &rewriter,
   if (MemSyncScope::SYSTEM == memScope)
     return rewriter.notifyMatchFailure(
         op, "System memory scope is not supported for Buffer Atomic Ops");
-  auto scopeStr = getMemScopeStr(memScope);
+  auto scopeStr = getIluvatarMemScopeStr(memScope);
   if (!scopeStr)
     return rewriter.notifyMatchFailure(
         op, "Unsupported memory scope for Buffer Atomic Ops");
@@ -584,7 +589,7 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
   LogicalResult lowerDirectToLDSLoad(
       RewriterBase &rewriter, Location loc, RankedTensorType srcTy,
       MemDescType dstTy, SmallVector<Value> loadVals, Value llDst,
-      Type resElemTy, unsigned vec, ILUVATAR::ISAFamily isaFamily,
+      Type resElemTy, unsigned vec,
       std::function<SmallVector<Value>(RewriterBase &, Location,
                                        ArrayRef<Value>, Value, int, VectorType,
                                        Value)>
@@ -727,7 +732,11 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
                        << "\n";
     }
 
-    // no mask use sme, only pass-through begin ptr
+    // An SME load moves nothing here: the global->shared engine does, driven by
+    // the local_alloc/local_store that consumes this result. So the load passes
+    // its addresses through. The SME distribution makes one warp tile one
+    // hardware tile, so element i is the origin of the tile it names and the
+    // emitter can address each tile directly (see emitIluvatarSmeTileLoads).
     auto loadresTy = dyn_cast<RankedTensorType>(valueTy);
 
     if (loadresTy) {
@@ -737,7 +746,7 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
         SmallVector<Value> loadedVals;
         unsigned numElementsPerThread = getTotalElemsPerThread(valueTy);
         for (int i = 0; i < numElementsPerThread; i++) {
-          loadedVals.push_back(ptrElems[0]);
+          loadedVals.push_back(ptrElems[i]);
         }
         Type llvmResultStructTy = getTypeConverter()->convertType(valueTy);
 
@@ -835,7 +844,7 @@ static LogicalResult
 emitStaticSmeAsyncCopy(triton::gpu::AsyncCopyGlobalToLocalOp op,
                        triton::gpu::AsyncCopyGlobalToLocalOp::Adaptor adaptor,
                        const LLVMTypeConverter *typeConverter,
-                       const TargetInfoBase &targetInfo,
+                       const ILUVATAR::TargetInfo &targetInfo,
                        ConversionPatternRewriter &rewriter) {
   auto srcTy = mlir::dyn_cast<RankedTensorType>(op.getSrc().getType());
   if (!srcTy)
@@ -856,30 +865,12 @@ emitStaticSmeAsyncCopy(triton::gpu::AsyncCopyGlobalToLocalOp op,
   auto *ctx = op.getContext();
   auto dstTy = mlir::cast<MemDescType>(op.getResult().getType());
   auto elemTy = typeConverter->convertType(dstTy.getElementType());
+  // isExplicitSmeAsyncCopy is what got us here, so the source already carries
+  // the tile-shaped SME distribution SmeLoad.cpp assigned.
   RankedTensorType smeTy = srcTy;
-  if (!srcEnc.getIsSme()) {
-    unsigned numWarps = product<unsigned>(srcEnc.getWarpsPerCTA());
-    unsigned elemBits = dstTy.getElementType().getIntOrFloatBitWidth();
-    unsigned contigElems = 512 / elemBits;
-    unsigned tileRows = srcEnc.getOrder()[0] == 1 ? 16 : contigElems;
-    unsigned tileCols = srcEnc.getOrder()[0] == 1 ? contigElems : 16;
-    SmallVector<unsigned> smeWarpsPerCTA({1, 1});
-    if (srcTy.getShape()[0] > tileRows)
-      smeWarpsPerCTA[0] =
-          std::min<unsigned>(numWarps, srcTy.getShape()[0] / tileRows);
-    if (smeWarpsPerCTA[0] < numWarps && srcTy.getShape()[1] > tileCols)
-      smeWarpsPerCTA[1] = std::min<unsigned>(numWarps / smeWarpsPerCTA[0],
-                                             srcTy.getShape()[1] / tileCols);
-    auto smeEnc = BlockedEncodingAttr::get(
-        ctx, srcEnc.getSizePerThread(), srcEnc.getThreadsPerWarp(),
-        srcEnc.getWarpsPerCTA(), srcEnc.getOrder(), srcEnc.getCTALayout(),
-        /*isSme=*/true, /*smeMask=*/false, smeWarpsPerCTA);
-    smeTy = srcTy.cloneWithEncoding(smeEnc);
-  }
 
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto srcElems = unpackLLElements(loc, adaptor.getSrc(), rewriter);
-  Value gPtr = srcElems[0];
   auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, adaptor.getResult(),
                                                        elemTy, rewriter);
   Value pred;
@@ -888,34 +879,35 @@ emitStaticSmeAsyncCopy(triton::gpu::AsyncCopyGlobalToLocalOp op,
       getIluvatarSmeConstantMaskExtent(op.getMask());
   auto finalSmeEnc = cast<BlockedEncodingAttr>(smeTy.getEncoding());
   unsigned contiguousDim = finalSmeEnc.getOrder()[0];
-  if (validContiguousElems) {
+  if (validContiguousElems.has_value()) {
     if (*validContiguousElems == 0)
       constantMask = false;
     else if (*validContiguousElems >= smeTy.getShape()[contiguousDim])
       constantMask = true;
   }
   if (Value mask = op.getMask()) {
-    if (!constantMask)
+    if (!constantMask.has_value())
       if (auto splat = mask.getDefiningOp<SplatOp>())
         pred = splat.getSrc();
   }
   Block *afterPredBlock = nullptr;
-  if (pred && !constantMask)
+  if (pred && !constantMask.has_value())
     afterPredBlock = emitBranch(rewriter, loc, pred).second;
   LogicalResult result = success();
-  if (!constantMask || *constantMask)
-    result = emitIluvatarSmeTileLoads(loc, ctx, smeTy, elemTy,
-                                      smemObj.getBase(), gPtr, llvmStride,
-                                      rewriter, validContiguousElems);
+  if (!constantMask.has_value() || *constantMask)
+    result = emitIluvatarSmeTileLoads(
+        loc, ctx, smeTy, elemTy, smemObj.getBase(), srcElems, llvmStride,
+        rewriter, targetInfo.getCorexGeneration(), validContiguousElems);
   if (afterPredBlock)
     rewriter.setInsertionPointToStart(afterPredBlock);
-  if (failed(result) || !op.getMask() || (constantMask && *constantMask))
+  if (failed(result) || !op.getMask() ||
+      (constantMask.has_value() && *constantMask))
     return result;
 
   // Keep the v3.2 value semantics without converting the mask to the dot
   // operand layout. A false constant skips SME entirely; dynamic/non-uniform
   // masks drain G2S once and patch only their false elements in shared.
-  if (!constantMask) {
+  if (!constantMask.has_value()) {
     auto i64Ty = rewriter.getIntegerType(64);
     Value waitCnt = LLVM::ConstantOp::create(rewriter, loc, i64Ty,
                                              IntegerAttr::get(i64Ty, 8));
@@ -1055,9 +1047,8 @@ struct AsyncCopyGlobalToLocalOpConversion
       return {};
     };
 
-    auto res = lowerDirectToLDSLoad(
-        rewriter, loc, srcTy, flatDstTy, loadVals, llDst, resElemTy, vec,
-        targetInfo.getISAFamily(), emitGlobalLoadLds);
+    auto res = lowerDirectToLDSLoad(rewriter, loc, srcTy, flatDstTy, loadVals,
+                                    llDst, resElemTy, vec, emitGlobalLoadLds);
     if (failed(res)) {
       return failure();
     }
@@ -1153,6 +1144,10 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
     Value threadPred =
         emitRedundantThreadPredicate(freeVarMasks, rewriter, loc, targetInfo);
     uint32_t regMask = freeVarMasks[str_attr("reg")];
+    bool useUnpredicatedStp = !llMask &&
+                              freeVarMasks.lookup(str_attr("lane")) == 0 &&
+                              freeVarMasks.lookup(str_attr("warp")) == 0 &&
+                              freeVarMasks.lookup(str_attr("block")) == 0;
     for (size_t vecStart = 0; vecStart < elemsPerThread; vecStart += vec) {
       if (!isCanonicalIndex(vecStart, regMask)) {
         // Don't emit store ops for redundant elements within a thread
@@ -1186,20 +1181,28 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
           Value baseElemPtrI64 = b.ptrtoint(i64_ty, ptrElems[0]);
           Value wordDelta = b.sub(ptrI64, baseElemPtrI64);
           Value warpOffset64 =
-              LLVM::ILUVATAR::shuffleIdx(loc, rewriter, wordDelta, 0);
+              stpInfo.uniformWarpOffset
+                  ? wordDelta
+                  : LLVM::ILUVATAR::shuffleIdx(loc, rewriter, wordDelta, 0);
+
           Value laneOffset64 = b.sub(baseElemPtrI64, stpLane0PtrI64);
           Value warpOffset = b.trunc(i32_ty, warpOffset64);
           Value laneOffset = b.trunc(i32_ty, laneOffset64);
 
           StringRef intrinsic;
           if (width == 8)
-            intrinsic = "llvm.bi.stp.vs.pred.i8";
+            intrinsic = useUnpredicatedStp ? "llvm.bi.stp.vs.i8"
+                                           : "llvm.bi.stp.vs.pred.i8";
           else if (width == 16)
-            intrinsic = "llvm.bi.stp.vs.pred.i16";
+            intrinsic = useUnpredicatedStp ? "llvm.bi.stp.vs.i16"
+                                           : "llvm.bi.stp.vs.pred.i16";
           else
-            intrinsic = "llvm.bi.stp.vs.pred.i32";
-          SmallVector<Value> args{llWord,     stpLane0Ptr, warpOffset,
-                                  laneOffset, stpKop,      pred};
+            intrinsic = useUnpredicatedStp ? "llvm.bi.stp.vs.i32"
+                                           : "llvm.bi.stp.vs.pred.i32";
+          SmallVector<Value> args{llWord, stpLane0Ptr, warpOffset, laneOffset,
+                                  stpKop};
+          if (!useUnpredicatedStp)
+            args.push_back(pred);
           LLVM::createLLVMIntrinsicCallOp(rewriter, loc, intrinsic, {}, args);
         }
       } else {
@@ -1248,7 +1251,7 @@ struct AtomicCASOpConversion
     if (!atomicMemOrdering)
       return rewriter.notifyMatchFailure(op, "Unknown memory ordering");
     auto scope = op.getScope();
-    auto scopeStr = getMemScopeStr(scope);
+    auto scopeStr = getIluvatarMemScopeStr(scope);
     if (!scopeStr)
       return rewriter.notifyMatchFailure(op, "Unknown memory scope");
 
@@ -1415,7 +1418,7 @@ struct AtomicRMWOpConversion
     if (!memOrder)
       return rewriter.notifyMatchFailure(op, "Unsupported RMW memory order");
 
-    auto scopeStr = getMemScopeStr(op.getScope());
+    auto scopeStr = getIluvatarMemScopeStr(op.getScope());
     if (!scopeStr)
       return rewriter.notifyMatchFailure(op, "Unsupported RMW scope");
 
@@ -1449,17 +1452,13 @@ struct AtomicRMWOpConversion
     if (tensorTy) {
       bool isF16Ty = valueElemTy.isF16() || valueElemTy.isBF16();
       unsigned availableVecSize = isF16Ty ? 2 : 1;
-#ifdef __ILUVATAR__
-      if (targetInfo.getISAFamily() == ILUVATAR::ISAFamily::IVCORE11) {
+      if (isMR(targetInfo.getCorexGeneration())) {
         availableVecSize = 1;
       }
-#endif
       vec = std::min<unsigned>(vec, availableVecSize);
       numElems = tensorTy.getNumElements();
     }
 
-    // Emit a remark when atomic vectorization falls back to scalar so
-    // test_annotations can observe the fallback.
     if (vec == 1 && numElems > 1) {
       op->emitRemark() << "Warning: vectorization fails vec = " << vec
                        << " origin vec = " << vecOrig
@@ -1472,7 +1471,6 @@ struct AtomicRMWOpConversion
     auto freeVarMasks = getFreeVariableMasks(op.getPtr().getType());
     Value threadPred =
         emitRedundantThreadPredicate(freeVarMasks, rewriter, loc, targetInfo);
-    auto tid = getThreadId(rewriter, loc);
 
     bool needLdsStaging = !tensorTy && !opResult.use_empty();
     std::optional<Value> atomicSharedMemBase =
@@ -1486,63 +1484,60 @@ struct AtomicRMWOpConversion
       // TODO: in case llMask is zero we can create only one branch for all
       // elemsPerThread.
       Value rmwMask = llMask ? b.and_(threadPred, maskElements[i]) : threadPred;
-      {
-        Value valElement;
-        if (vec == 1) {
-          valElement = valElements[i];
+      Value valElement;
+      if (vec == 1) {
+        valElement = valElements[i];
+      } else {
+        Value vecVal = b.undef(vecTy);
+        for (size_t ii = 0; ii < vec; ++ii)
+          vecVal = b.insert_element(vecTy, vecVal, valElements[i + ii],
+                                    b.i32_val(ii));
+        valElement = vecVal;
+      }
+
+      // If we have a single tl.atomic_rmw that is lowered into multiple
+      // llvm.atomic_rmw, and we set the ordering for each to aql_rel (the
+      // default if no sem value is explicitly set in the DSL level
+      // tl.atomic_add. The llvm backend will insert extra buffer invalidates
+      // and L2 write backs causing a perforance degration. To avoid this we
+      // set the ordering to release for the first, acquire for the last, and
+      // relaxed for anything in between so that only a single set of
+      // buffer_inv and buffer_wbl2 instructions are inserted by the backend
+      // for any "cluster" of atomic ops.
+      if ((vec > 1 || elemsPerThread > 1) &&
+          op.getSem() == MemSemantic::ACQUIRE_RELEASE) {
+        if (i == 0) {
+          // First
+          emitter.setAtomicOrdering(LLVM::AtomicOrdering::release);
+        } else if (i == elemsPerThread - vec) {
+          // Last
+          emitter.setAtomicOrdering(LLVM::AtomicOrdering::acquire);
         } else {
-          Value vecVal = b.undef(vecTy);
-          for (size_t ii = 0; ii < vec; ++ii)
-            vecVal = b.insert_element(vecTy, vecVal, valElements[i + ii],
-                                      b.i32_val(ii));
-          valElement = vecVal;
+          // Middle
+          emitter.setAtomicOrdering(LLVM::AtomicOrdering::monotonic);
         }
+      }
 
-        // If we have a single tl.atomic_rmw that is lowered into multiple
-        // llvm.atomic_rmw, and we set the ordering for each to aql_rel (the
-        // default if no sem value is explicitly set in the DSL level
-        // tl.atomic_add. The llvm backend will insert extra buffer invalidates
-        // and L2 write backs causing a perforance degration. To avoid this we
-        // set the ordering to release for the first, acquire for the last, and
-        // relaxed for anything in between so that only a single set of
-        // buffer_inv and buffer_wbl2 instructions are inserted by the backend
-        // for any "cluster" of atomic ops.
-        if ((vec > 1 || elemsPerThread > 1) &&
-            op.getSem() == MemSemantic::ACQUIRE_RELEASE) {
-          if (i == 0) {
-            // First
-            emitter.setAtomicOrdering(LLVM::AtomicOrdering::release);
-          } else if (i == elemsPerThread - vec) {
-            // Last
-            emitter.setAtomicOrdering(LLVM::AtomicOrdering::acquire);
-          } else {
-            // Middle
-            emitter.setAtomicOrdering(LLVM::AtomicOrdering::monotonic);
-          }
+      Value retVal = emitter.emitAtomicRMW(rewriter, ptrElements[i], valElement,
+                                           rmwMask, atomicSharedMemBase);
+
+      if (tensorTy) {
+        for (int ii = 0; ii < vec; ++ii) {
+          resultVals[i + ii] =
+              vec == 1 ? retVal
+                       : b.extract_element(valueElemTy, retVal, b.i32_val(ii));
         }
-
-        Value retVal = emitter.emitAtomicRMW(
-            rewriter, ptrElements[i], valElement, rmwMask, atomicSharedMemBase);
-
-        if (tensorTy) {
-          for (int ii = 0; ii < vec; ++ii) {
-            resultVals[i + ii] =
-                vec == 1
-                    ? retVal
-                    : b.extract_element(valueElemTy, retVal, b.i32_val(ii));
-          }
-        } else {
-          if (!atomicSharedMemBase.has_value()) {
-            rewriter.eraseOp(op);
-            return success();
-          }
-          Value atomPtr = *atomicSharedMemBase;
-          b.barrier();
-          Value ret = b.load(valueElemTy, atomPtr);
-
-          rewriter.replaceOp(op, {ret});
+      } else {
+        if (!atomicSharedMemBase.has_value()) {
+          rewriter.eraseOp(op);
           return success();
         }
+        Value atomPtr = *atomicSharedMemBase;
+        b.barrier();
+        Value ret = b.load(valueElemTy, atomPtr);
+
+        rewriter.replaceOp(op, {ret});
+        return success();
       }
     }
     finalizeTensorAtomicResults(op, tensorTy, rewriter, resultVals, valueElemTy,
@@ -1555,18 +1550,38 @@ struct AsyncWaitOpConversion
     : public ConvertOpToLLVMPattern<triton::gpu::AsyncWaitOp> {
   using ConvertOpToLLVMPattern<
       triton::gpu::AsyncWaitOp>::ConvertOpToLLVMPattern;
+  // nbarr can sync smem, so sl_wait not need LM
+  static bool hasNamedBarrierSync(Operation *op) {
+    Operation *root = nullptr;
+    for (Operation *p = op->getParentOp(); p && !root; p = p->getParentOp()) {
+      if (isa<LLVM::LLVMFuncOp, triton::FuncOp>(p))
+        root = p;
+    }
+    if (!root)
+      return false;
+    bool found = false;
+    root->walk([&](Operation *cur) -> WalkResult {
+      if (auto callee = cur->getAttrOfType<SymbolRefAttr>("callee")) {
+        if (callee.getLeafReference().str().find("nbarrier") !=
+            std::string::npos) {
+          found = true;
+          return WalkResult::interrupt();
+        }
+      }
+      return WalkResult::advance();
+    });
+    return found;
+  }
 
   LogicalResult
   matchAndRewrite(triton::gpu::AsyncWaitOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
-    // WaitCount layout (MR): bit3 = G2S enable, bits 23-28 = G2S_CNT.
-    // After tritoniluvatargpu-update-async-wait-count, op.num is outstanding
-    // SME loads; clamp to the 6-bit HW field. Lower values wait more
-    // (conservative). Base value 8 enables G2S with G2S_CNT=0.
-    unsigned g2sCnt = std::min(63u, static_cast<unsigned>(op.getNum()));
-    int64_t waitCntValue = 8 + (static_cast<int64_t>(g2sCnt) << 23);
     auto cntTy = rewriter.getIntegerType(64);
+    int64_t queueMask = triton::gpu::kCorexWaitG2SQueue;
+    if (!hasNamedBarrierSync(op))
+      queueMask |= triton::gpu::kCorexWaitLmQueue;
+    int64_t waitCntValue = triton::gpu::corexWaitCnt(queueMask, op.getNum());
     Value waitCnt = LLVM::ConstantOp::create(
         rewriter, loc, cntTy, IntegerAttr::get(cntTy, waitCntValue));
     LLVM::createLLVMIntrinsicCallOp(rewriter, loc, "llvm.bi.sl.waitcnt", {},

@@ -58,6 +58,35 @@ def MaskedLoadOp : TT_ILUVATARGPU_Op<"masked_load", []> {
   }];
 }
 
+def EmptyAsmRegInputsOp : TT_ILUVATARGPU_Op<"empty_asm_reg_inputs", []> {
+  let summary = "Side-effecting empty inline asm with packed register inputs";
+  let description = [{
+    Lowers to an input-only, side-effecting empty inline asm. Tensor elements
+    are packed into 32-bit registers with one `r` constraint per register.
+    Equivalent to asm volatile("" : : "r"(packed0), "r"(packed1), ...).
+    There are no output constraints or tied read/write (`+r`) operands.
+    It has no hardware synchronization or memory access. It provides an opaque
+    use of the inputs through LLVM optimization and machine scheduling.
+    If placed after an SME async_wait, Membar places that wait's barrier after
+    any immediately following empty asm uses.
+    This operation deliberately has no Pure trait and no results.
+  }];
+  let arguments = (ins RankedTensorOf<[F16, BF16, F32]>:$value);
+  let assemblyFormat = "$value attr-dict `:` type($value)";
+}
+
+//===----------------------------------------------------------------------===//
+// Rendezvous operations
+//===----------------------------------------------------------------------===//
+def AluBarrierOp : TT_ILUVATARGPU_Op<"alu_barrier", []> {
+  let summary = "CTA thread rendezvous without draining memory queues";
+  let description = [{
+    Lowers to llvm.bi.sl.barrier.alu. All CTA threads participate; the caller
+    must separately wait for asynchronous memory operations as required.
+  }];
+  let assemblyFormat = "attr-dict";
+}
+
 //===----------------------------------------------------------------------===//
 // MaskedStoreOp
 //===----------------------------------------------------------------------===//

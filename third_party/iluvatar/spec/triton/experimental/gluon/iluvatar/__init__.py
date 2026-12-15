@@ -5,7 +5,6 @@ from ._layouts import (
     IluvatarSwizzledSharedLayout,
 )
 from . import ivcore11
-from . import ivcore30
 
 __all__ = [
     "IluvatarBlockedLayout",
@@ -13,5 +12,4 @@ __all__ = [
     "IluvatarMMALayout",
     "IluvatarSwizzledSharedLayout",
     "ivcore11",
-    "ivcore30",
 ]

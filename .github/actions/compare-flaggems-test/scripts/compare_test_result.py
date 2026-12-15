@@ -188,6 +188,37 @@ class Change:
     candidate_status: str
     change_type: ChangeType
     severity: Severity
+    # pytest node id ("test_mm.py::test_mm[False-dtype2-1-1-32]"), resolved
+    # from the candidate run's collected_marks.yaml. None when that file is
+    # absent or does not list this case, in which case reports fall back to
+    # printing "<operator>: <test_case>".
+    node_id: Optional[str] = None
+
+
+def repro_command(change: "Change") -> str:
+    """A copy-pasteable pytest command for one change.
+
+    An explicit node id selects the case directly, so --first-parameter-only
+    is deliberately omitted: CI only uses it to pick one case per function,
+    and passing it here would filter the very case being reproduced.
+
+    Falls back to "<operator>: <test_case>" when the node id is unknown,
+    which is all summary.json alone can tell us.
+    """
+    if not change.node_id:
+        return f"{change.operator}: {change.test_case}"
+    return f'python3 -m pytest -v --tb=short "{change.node_id}"'
+
+
+def md_repro(change: "Change") -> str:
+    """The repro command as a markdown table cell.
+
+    Node ids contain `[`/`]` and the command contains quotes, so it is wrapped
+    in a code span. Pipes would end the cell early, hence the escape.
+    """
+    if not change.node_id:
+        return "n/a"
+    return "`" + repro_command(change).replace("|", "\\|") + "`"
 
 
 @dataclass
@@ -240,6 +271,60 @@ class TestComparator:
         self.baseline: Optional[TestSummary] = None
         self.candidate: Optional[TestSummary] = None
         self.report: Optional[ComparisonReport] = None
+        # test_case -> pytest node id, built lazily from the candidate run's
+        # collected_marks.yaml. Empty when that file is missing or unreadable.
+        self._node_ids: Optional[Dict[str, str]] = None
+
+    def _load_node_ids(self) -> Dict[str, str]:
+        """Map each test case name to a runnable pytest node id.
+
+        summary.json records only the case name ("test_mm[False-dtype2]"),
+        which is not enough to re-run it: pytest needs the file too. The
+        candidate run writes collected_marks.yaml next to summary.json, and
+        that does carry the file (and class, for the few cases inside one).
+
+        Missing or unparseable marks are not an error. Mark collection is
+        known to break on its own (a stray pytest plugin is enough), and a
+        comparison that still reports the status changes is far more useful
+        than one that fails because it could not decorate them.
+        """
+        if self._node_ids is not None:
+            return self._node_ids
+
+        self._node_ids = {}
+        marks_file = Path(self.candidate_path).parent / "collected_marks.yaml"
+        if not marks_file.is_file():
+            return self._node_ids
+
+        try:
+            # Imported here rather than at module scope: this script is
+            # deliberately dependency-light so it can run straight from the
+            # action without the checkout, and node ids are a nicety.
+            import yaml
+
+            entries = yaml.safe_load(marks_file.read_text()) or []
+        except Exception as exc:
+            print(f"[WARN] Could not read {marks_file}: {exc}")
+            print("[WARN] Reports will name test cases without a repro command.")
+            return self._node_ids
+
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            test_case = item.get("test_case") or ""
+            test_file = item.get("file") or ""
+            if not test_case or not test_file:
+                continue
+            # pytest runs with cwd=tests (pytest.ini sets pythonpath), so the
+            # node id must be relative to that directory, not the repo root.
+            if test_file.startswith("tests/"):
+                test_file = test_file[len("tests/"):]
+            test_class = item.get("class") or ""
+            parts = [test_file] + ([test_class] if test_class else []) + [test_case]
+            # First entry wins: duplicates name the same case.
+            self._node_ids.setdefault(test_case, "::".join(parts))
+
+        return self._node_ids
 
     def load_summaries(self) -> bool:
         """Load both summary files"""
@@ -409,6 +494,7 @@ class TestComparator:
                     candidate_status=candidate_status,
                     change_type=change_type,
                     severity=severity,
+                    node_id=self._load_node_ids().get(test_case),
                 )
 
                 # Add to appropriate category
@@ -577,38 +663,41 @@ class ReportGenerator:
         # Regressions (Critical)
         if report.regressions:
             lines.append(f"\n### 🔴 Critical Regressions ({len(report.regressions)})")
-            lines.append("| Operator | Test Case | Baseline | Candidate |")
-            lines.append("|----------|-----------|----------|-----------|")
+            lines.append("| Operator | Test Case | Baseline | Candidate | Repro |")
+            lines.append("|----------|-----------|----------|-----------|-------|")
             for change in report.regressions[:20]:
                 lines.append(f"| `{change.operator}` | `{change.test_case}` |"
-                             f" {change.baseline_status} | {change.candidate_status} |")
+                             f" {change.baseline_status} | {change.candidate_status} |"
+                             f" {md_repro(change)} |")
             if len(report.regressions) > 20:
-                lines.append("| ... | ... | ... | ... |")
-                lines.append(f"| **Total** | **{len(report.regressions)} regressions** | | |")
+                lines.append("| ... | ... | ... | ... | ... |")
+                lines.append(f"| **Total** | **{len(report.regressions)} regressions** | | | |")
 
         # Improvements
         if report.improvements:
             lines.append(f"\n### 🟢 Improvements ({len(report.improvements)})")
-            lines.append("| Operator | Test Case | Baseline | Candidate |")
-            lines.append("|----------|-----------|----------|-----------|")
+            lines.append("| Operator | Test Case | Baseline | Candidate | Repro |")
+            lines.append("|----------|-----------|----------|-----------|-------|")
             for change in report.improvements[:20]:
                 lines.append(f"| `{change.operator}` | `{change.test_case}` |"
-                             f" {change.baseline_status} | {change.candidate_status} |")
+                             f" {change.baseline_status} | {change.candidate_status} |"
+                             f" {md_repro(change)} |")
             if len(report.improvements) > 20:
-                lines.append("| ... | ... | ... | ... |")
-                lines.append(f"| **Total** | **{len(report.improvements)} improvements** | | |")
+                lines.append("| ... | ... | ... | ... | ... |")
+                lines.append(f"| **Total** | **{len(report.improvements)} improvements** | | | |")
 
         # Warnings
         if report.warnings:
             lines.append(f"\n### 🟡 Warnings ({len(report.warnings)})")
-            lines.append("| Operator | Test Case | Change |")
-            lines.append("|----------|-----------|--------|")
+            lines.append("| Operator | Test Case | Change | Repro |")
+            lines.append("|----------|-----------|--------|-------|")
             for change in report.warnings[:10]:
                 label = CHANGE_LABELS.get(change.change_type, change.change_type.value)
-                lines.append(f"| `{change.operator}` | `{change.test_case}` | {label} |")
+                lines.append(f"| `{change.operator}` | `{change.test_case}` | {label} |"
+                             f" {md_repro(change)} |")
             if len(report.warnings) > 10:
-                lines.append("| ... | ... | ... |")
-                lines.append(f"| **Total** | **{len(report.warnings)} warnings** | |")
+                lines.append("| ... | ... | ... | ... |")
+                lines.append(f"| **Total** | **{len(report.warnings)} warnings** | | |")
 
         # Recommendation
         lines.append("\n### 📝 Recommendation")
@@ -758,6 +847,8 @@ class ReportGenerator:
             for change in report.regressions[:10]:
                 lines.append(f"  {change.operator}: {change.test_case}")
                 lines.append(f"    {change.baseline_status} → {change.candidate_status}")
+                if change.node_id:
+                    lines.append(f"    {repro_command(change)}")
             if len(report.regressions) > 10:
                 lines.append(f"  ... and {len(report.regressions) - 10} more")
 
@@ -773,6 +864,8 @@ class ReportGenerator:
             for change in report.improvements[:10]:
                 lines.append(f"  {change.operator}: {change.test_case}")
                 lines.append(f"    {change.baseline_status} → {change.candidate_status}")
+                if change.node_id:
+                    lines.append(f"    {repro_command(change)}")
             if len(report.improvements) > 10:
                 lines.append(f"  ... and {len(report.improvements) - 10} more")
 
@@ -788,6 +881,8 @@ class ReportGenerator:
                 label = CHANGE_LABELS.get(change.change_type, change.change_type.value)
                 lines.append(f"  {change.operator}: {change.test_case}")
                 lines.append(f"    {change.baseline_status} → {change.candidate_status} ({label})")
+                if change.node_id:
+                    lines.append(f"    {repro_command(change)}")
             if len(report.warnings) > 10:
                 lines.append(f"  ... and {len(report.warnings) - 10} more")
 
@@ -800,6 +895,8 @@ class ReportGenerator:
                 label = CHANGE_LABELS.get(change.change_type, change.change_type.value)
                 lines.append(f"  {change.operator}: {change.test_case}")
                 lines.append(f"    {change.baseline_status} → {change.candidate_status} ({label})")
+                if change.node_id:
+                    lines.append(f"    {repro_command(change)}")
             if len(report.info_changes) > 10:
                 lines.append(f"  ... and {len(report.info_changes) - 10} more")
 

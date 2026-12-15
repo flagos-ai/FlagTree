@@ -1,4 +1,9 @@
 #include "triton/Analysis/AxisInfo.h"
+#ifdef __ILUVATAR__
+#include "Dialect/TritonILUVATARGPU/IR/CorexCapabilities.h"
+#include "Dialect/TritonILUVATARGPU/IR/CorexConstants.h"
+#include "Dialect/TritonILUVATARGPU/Utility/CommonUtils.h"
+#endif
 #include "mlir/Analysis/DataFlowFramework.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "triton/Dialect/Gluon/IR/Dialect.h"
@@ -8,6 +13,8 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <cstdlib>
+#include <cstring>
 #include <numeric>
 
 #define DEBUG_TYPE "axis-info"
@@ -18,6 +25,16 @@ namespace mlir::triton {
 namespace {
 
 constexpr int64_t kMaxDivisor = highestPowOf2Divisor<int64_t>(0);
+
+// The symbolic value a make_range contributes to corexFlag. Consumers check
+// the recovered offset against the SME tile width, which is 64 bytes divided
+// by the element size, so the sentinel is chosen to be divisible by every such
+// width.
+constexpr int64_t kCorexRangeFlag = 64;
+
+constexpr int64_t kMinCorexSmeDim = 16;
+
+constexpr int64_t kUnknownCorexFlag = AxisInfo::kUnknownCorexFlag;
 
 template <typename... Args> int64_t gcd(int64_t a, int64_t b, Args... args) {
   if (a == 0)
@@ -92,6 +109,10 @@ public:
            rank == 1 && "Expected ranked tensor or scalar");
     assert(operands.size() == 2 && "Expected two operands");
     auto constantValue = getConstantValue(op, lhsInfo, rhsInfo);
+    auto stride = getStride(op, lhsInfo, rhsInfo);
+    AxisInfo::DimVectorT corexFlag;
+    for (auto d = 0; d < rank; ++d)
+      corexFlag.push_back(getCorexFlag(op, lhsInfo, rhsInfo, d));
     if (constantValue.has_value()) {
       auto resTy = dyn_cast<RankedTensorType>(op.getType());
       AxisInfo::DimVectorT constancy =
@@ -99,7 +120,8 @@ public:
       AxisInfo::DimVectorT contiguity(rank, 1);
       AxisInfo::DimVectorT divisibility(
           rank, highestPowOf2Divisor<int64_t>(constantValue.value()));
-      return AxisInfo(contiguity, divisibility, constancy, constantValue);
+      return AxisInfo(contiguity, divisibility, constancy, constantValue,
+                      corexFlag, stride);
     }
     AxisInfo::DimVectorT contiguity;
     AxisInfo::DimVectorT divisibility;
@@ -109,7 +131,8 @@ public:
       constancy.push_back(getConstancy(op, lhsInfo, rhsInfo, d));
       divisibility.push_back(getDivisibility(op, lhsInfo, rhsInfo, d));
     }
-    return AxisInfo(contiguity, divisibility, constancy, constantValue);
+    return AxisInfo(contiguity, divisibility, constancy, constantValue,
+                    corexFlag, stride);
   }
 
 protected:
@@ -130,6 +153,19 @@ protected:
   virtual std::optional<int64_t> getConstantValue(OpTy op, const AxisInfo &lhs,
                                                   const AxisInfo &rhs) {
     return {};
+  }
+
+  // Operations that do not model their effect on the offset expression report
+  // a zero contribution, which keeps them from inventing a stride: a wrong
+  // guess here would silently widen a load into an SME access that reads the
+  // wrong addresses.
+  virtual int64_t getCorexFlag(OpTy op, const AxisInfo &lhs,
+                               const AxisInfo &rhs, int dim) {
+    return 0;
+  }
+
+  virtual int64_t getStride(OpTy op, const AxisInfo &lhs, const AxisInfo &rhs) {
+    return lhs.getStride() ? lhs.getStride() : rhs.getStride();
   }
 };
 
@@ -222,7 +258,9 @@ public:
     auto end = op.getEnd();
     return AxisInfo(/*contiguity=*/{end - start},
                     /*divisibility=*/{highestPowOf2Divisor(start)},
-                    /*constancy=*/{1});
+                    /*constancy=*/{1},
+                    /*knownConstantValue=*/std::nullopt,
+                    /*corexFlag=*/{kCorexRangeFlag + start});
   }
 };
 
@@ -238,19 +276,28 @@ public:
     auto boolAttr = dyn_cast<BoolAttr>(op.getValue());
     if (intAttr || boolAttr) {
       int64_t value{};
-      if (intAttr)
+      // corexFlag folds the offset expression arithmetically, so a negative
+      // constant has to stay negative there even though constantValue keeps
+      // the zero-extended interpretation used everywhere else.
+      int64_t signedValue{};
+      if (intAttr) {
         value = intAttr.getValue().getZExtValue();
-      else
+        signedValue = intAttr.getValue().getSExtValue();
+      } else {
         value = boolAttr.getValue() ? 1 : 0;
+        signedValue = value;
+      }
       return AxisInfo(/*contiguity=*/{1},
                       /*divisibility=*/{highestPowOf2Divisor(value)},
                       /*constancy=*/{1},
-                      /*knownConstantValue=*/{value});
+                      /*knownConstantValue=*/{value},
+                      /*corexFlag=*/{signedValue});
     }
     // TODO: generalize to dense attr
     auto splatAttr = dyn_cast<SplatElementsAttr>(op.getValue());
     if (splatAttr && splatAttr.getElementType().isIntOrIndex()) {
-      int64_t value = splatAttr.template getSplatValue<APInt>().getZExtValue();
+      APInt splatValue = splatAttr.template getSplatValue<APInt>();
+      int64_t value = splatValue.getZExtValue();
       TensorType ty = cast<TensorType>(splatAttr.getType());
       return AxisInfo(
           /*contiguity=*/AxisInfo::DimVectorT(ty.getRank(), 1),
@@ -258,7 +305,9 @@ public:
           AxisInfo::DimVectorT(ty.getRank(), highestPowOf2Divisor(value)),
           /*constancy=*/
           AxisInfo::DimVectorT(ty.getShape().begin(), ty.getShape().end()),
-          /*knownConstantValue=*/{value});
+          /*knownConstantValue=*/{value},
+          /*corexFlag=*/
+          AxisInfo::DimVectorT(ty.getRank(), splatValue.getSExtValue()));
     }
     return AxisInfo();
   }
@@ -344,6 +393,57 @@ private:
     }
     return {};
   }
+
+  int64_t getCorexFlag(OpTy op, const AxisInfo &lhs, const AxisInfo &rhs,
+                       int dim) override {
+    if (lhs.getCorexFlag(dim) == kUnknownCorexFlag ||
+        rhs.getCorexFlag(dim) == kUnknownCorexFlag)
+      return kUnknownCorexFlag;
+    auto resTy = dyn_cast<RankedTensorType>(op.getType());
+    // A side that is constant along dim only shifts the whole axis, so the
+    // offset step is carried by the other side alone.
+    int64_t res = 0;
+    if constexpr (std::is_same_v<OpTy, arith::AddIOp>) {
+      if (resTy) {
+        auto shape = resTy.getShape();
+        if (rhs.getConstancy(dim) == shape[dim])
+          return lhs.getCorexFlag(dim);
+        else if (lhs.getConstancy(dim) == shape[dim])
+          return rhs.getCorexFlag(dim);
+      }
+      res = lhs.getCorexFlag(dim) + rhs.getCorexFlag(dim);
+    } else if constexpr (std::is_same_v<OpTy, triton::AddPtrOp>) {
+      if (resTy) {
+        auto shape = resTy.getShape();
+        if (lhs.getContiguity(dim) != shape[dim] &&
+            rhs.getConstancy(dim) == shape[dim])
+          return lhs.getCorexFlag(dim);
+      }
+      res = lhs.getCorexFlag(dim) + rhs.getCorexFlag(dim);
+    } else if constexpr (std::is_same_v<OpTy, arith::SubIOp>) {
+      if (resTy) {
+        auto shape = resTy.getShape();
+        if (rhs.getConstancy(dim) == shape[dim])
+          return lhs.getCorexFlag(dim);
+        else if (lhs.getConstancy(dim) == shape[dim])
+          return rhs.getCorexFlag(dim);
+      }
+      res = lhs.getCorexFlag(dim) - rhs.getCorexFlag(dim);
+    }
+    return res;
+  }
+
+  int64_t getStride(OpTy op, const AxisInfo &lhs,
+                    const AxisInfo &rhs) override {
+    // Advancing a scalar base pointer is what turns a declared per-argument
+    // stride into the stride of the tile the pointer now addresses.
+    if constexpr (std::is_same_v<OpTy, triton::AddPtrOp>) {
+      auto resTy = dyn_cast<RankedTensorType>(op.getType());
+      if (!resTy && lhs.getStride() == 0)
+        return lhs.getCorexFlag(0);
+    }
+    return lhs.getStride() ? lhs.getStride() : rhs.getStride();
+  }
 };
 
 class MulIOpAxisInfoVisitor final : public BinaryOpVisitorImpl<arith::MulIOp> {
@@ -391,6 +491,38 @@ private:
         (rhsConst.has_value() && rhsConst.value() == 0))
       return 0;
     return {};
+  }
+
+  int64_t getCorexFlag(arith::MulIOp op, const AxisInfo &lhs,
+                       const AxisInfo &rhs, int dim) override {
+    if (lhs.getCorexFlag(dim) == kUnknownCorexFlag &&
+        rhs.getCorexFlag(dim) == kUnknownCorexFlag)
+      return kUnknownCorexFlag;
+    auto resTy = dyn_cast<RankedTensorType>(op.getType());
+    if (!resTy) {
+      if (lhs.getCorexFlag(dim) == kUnknownCorexFlag)
+        return rhs.getCorexFlag(dim);
+      if (rhs.getCorexFlag(dim) == kUnknownCorexFlag)
+        return lhs.getCorexFlag(dim);
+      return lhs.getCorexFlag(dim) * rhs.getCorexFlag(dim);
+    }
+    auto shape = resTy.getShape();
+    bool lhsIsContiguity = lhs.getContiguity(dim) == shape[dim];
+    bool rhsIsContiguity = rhs.getContiguity(dim) == shape[dim];
+
+    // Scaling an index vector by a value that is uniform along dim is what a
+    // row stride looks like, so the result reports the multiplier itself.
+    if ((lhs.getCorexFlag(dim) == kUnknownCorexFlag ||
+         rhs.getConstancy(dim) == shape[dim]) &&
+        lhsIsContiguity)
+      return rhs.getCorexFlag(dim);
+    if (lhs.getCorexFlag(dim) == kUnknownCorexFlag && !lhsIsContiguity)
+      return kUnknownCorexFlag;
+    if ((rhs.getCorexFlag(dim) == kUnknownCorexFlag ||
+         lhs.getConstancy(dim) == shape[dim]) &&
+        rhsIsContiguity)
+      return lhs.getCorexFlag(dim);
+    return kUnknownCorexFlag;
   }
 };
 
@@ -461,6 +593,16 @@ private:
         rhs.getConstantValue().has_value())
       return {lhs.getConstantValue().value() / rhs.getConstantValue().value()};
     return {};
+  }
+
+  int64_t getCorexFlag(OpTy op, const AxisInfo &lhs, const AxisInfo &rhs,
+                       int dim) override {
+    if (lhs.getCorexFlag(dim) == kUnknownCorexFlag ||
+        rhs.getCorexFlag(dim) == kUnknownCorexFlag)
+      return kUnknownCorexFlag;
+    if (rhs.getCorexFlag(dim) > 0)
+      return lhs.getCorexFlag(dim) / rhs.getCorexFlag(dim);
+    return 0;
   }
 };
 
@@ -534,6 +676,16 @@ private:
       return {0};
     return {};
   }
+
+  int64_t getCorexFlag(OpTy op, const AxisInfo &lhs, const AxisInfo &rhs,
+                       int dim) override {
+    if (lhs.getCorexFlag(dim) == kUnknownCorexFlag ||
+        rhs.getCorexFlag(dim) == kUnknownCorexFlag)
+      return kUnknownCorexFlag;
+    if (rhs.getCorexFlag(dim))
+      return lhs.getCorexFlag(dim) % rhs.getCorexFlag(dim);
+    return 0;
+  }
 };
 
 class SplatOpAxisInfoVisitor final
@@ -550,15 +702,98 @@ public:
     AxisInfo::DimVectorT contiguity;
     AxisInfo::DimVectorT divisibility;
     AxisInfo::DimVectorT constancy;
+    AxisInfo::DimVectorT corexFlag;
+    bool isPtr = isa<triton::PointerType>(op->getOperand(0).getType());
     for (int d = 0; d < retTy.getRank(); ++d) {
       contiguity.push_back(1);
       divisibility.push_back(opInfo.getDivisibility(0));
       constancy.push_back(retTy.getShape()[d]);
+      // A splatted base pointer is the same address on every axis, so whatever
+      // scalar arithmetic produced it contributes no per-index step: the step
+      // comes from the offsets added on top, and the row stride travels
+      // separately in `stride` below.
+      if (isPtr && opInfo.getCorexFlag(0) != kUnknownCorexFlag) {
+        corexFlag.push_back(0);
+      } else if (!isPtr && opInfo.getCorexFlag(0) == kUnknownCorexFlag &&
+                 retTy.getRank() == 1 &&
+                 opInfo.getDivisibility(0) % kMinCorexSmeDim == 0) {
+        corexFlag.push_back(opInfo.getDivisibility(0));
+      } else {
+        corexFlag.push_back(opInfo.getCorexFlag(0));
+      }
+    }
+    if (isPtr) {
+      int64_t stride = opInfo.getCorexFlag(0);
+      if (opInfo.getStride() > 0)
+        stride = opInfo.getStride();
+      return AxisInfo(contiguity, divisibility, constancy,
+                      operands[0]->getValue().getConstantValue(), corexFlag,
+                      stride);
     }
     return AxisInfo(contiguity, divisibility, constancy,
-                    operands[0]->getValue().getConstantValue());
+                    operands[0]->getValue().getConstantValue(), corexFlag);
   }
 };
+
+#ifdef __ILUVATAR__
+// The compute capability the module targets, or 0 when it carries no target.
+// Equivalent to getNVIDIAComputeCapability, inlined so that the analysis does
+// not have to depend on the TritonGPU transforms library.
+static int getComputeCapability(Operation *op) {
+  auto mod = op->getParentOfType<ModuleOp>();
+  if (!mod)
+    return 0;
+  auto targetAttr = mod->getAttrOfType<StringAttr>(triton::gpu::AttrTargetName);
+  if (!targetAttr)
+    return 0;
+  StringRef ref = targetAttr.strref();
+  if (!ref.consume_front("cuda:"))
+    return 0;
+  int capability = 0;
+  if (ref.getAsInteger(10, capability))
+    return 0;
+  return capability;
+}
+
+// The dimension order of a tensor in memory, fastest first. This has to be
+// getOrderForMemory and not getOrder: the latter reports the order of the
+// linearized *elements*, which degenerates when every axis holds one element
+// per thread, and the pointer tensors feeding an SME load are exactly that
+// shape. Before layout assignment a tensor has no encoding at all, in which
+// case the last dimension is the fast one.
+static SmallVector<unsigned> getOrderOrDefault(RankedTensorType ty) {
+  if (auto dist = dyn_cast_or_null<triton::gpu::DistributedEncodingTrait>(
+          ty.getEncoding()))
+    return triton::gpu::getOrderForMemory(dist, ty.getShape());
+  SmallVector<unsigned> order;
+  for (int64_t d = ty.getRank() - 1; d >= 0; --d)
+    order.push_back(d);
+  return order;
+}
+
+static bool hasKnownMisalignedSmeStride(triton::LoadOp op) {
+  Value inputStride = op.getInputStride();
+  if (!inputStride)
+    return false;
+
+  auto constantStride = inputStride.getDefiningOp<arith::ConstantIntOp>();
+  if (!constantStride)
+    return false;
+
+  auto resultTy = dyn_cast<RankedTensorType>(op.getType());
+  if (!resultTy)
+    return true;
+  Type elementTy = resultTy.getElementType();
+  if (!elementTy.isIntOrFloat())
+    return true;
+
+  int64_t elementBytes =
+      std::max<int64_t>(1, elementTy.getIntOrFloatBitWidth() / 8);
+  return (constantStride.value() * elementBytes) %
+             (gpu::kSmeTileContigBits / 8) !=
+         0;
+}
+#endif
 
 class LoadOpAxisInfoVisitor final : public AxisInfoVisitorImpl<triton::LoadOp> {
 public:
@@ -570,14 +805,39 @@ public:
     // If pointers and mask both have constancy properties, those properties
     // will also extend to output.
     AxisInfo ptrInfo = operands[0]->getValue();
+    // mask, other and stride are all optional and none of them occupies a slot
+    // when absent, so neither the operand count nor a fixed index can tell them
+    // apart: a load carrying only a stride looks exactly like a masked one. Ask
+    // the op, which records the size of every operand group.
     std::optional<AxisInfo> maskInfo;
-    if (operands.size() > 1) {
-      maskInfo = operands[1]->getValue();
-    }
+    if (op.getMask())
+      maskInfo =
+          operands
+              [op.getMaskMutable().getAsOperandRange().getBeginOperandIndex()]
+                  ->getValue();
+    // A stride spelled on the load is the caller demanding the SME path.
+    bool hasStride = static_cast<bool>(op.getInputStride());
+
     AxisInfo::DimVectorT contiguity;
     AxisInfo::DimVectorT divisibility;
     AxisInfo::DimVectorT constancy;
-
+    AxisInfo::DimVectorT corexFlag;
+    int64_t stride = ptrInfo.getStride();
+    // SME eligibility belongs to the Iluvatar backend. Other builds must not
+    // infer it from the shared DotOperand/Shared encoding interfaces.
+    bool isUseSme = false;
+#ifdef __ILUVATAR__
+    auto tensorTy = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+    if (tensorTy) {
+      isUseSme = ILUVATAR::canUseSmeForLoadUsers(
+          op.getResult(), maskInfo.has_value(), getComputeCapability(op));
+      auto shape = tensorTy.getShape();
+      auto order = getOrderOrDefault(tensorTy);
+      isUseSme &= (shape[order[0]] == ptrInfo.getContiguity(order[0]));
+      // SME g2s requires each row stride to be 64-byte aligned.
+      isUseSme = isUseSme && !hasKnownMisalignedSmeStride(op);
+    }
+#endif
     for (int d = 0; d < ptrInfo.getRank(); ++d) {
       contiguity.push_back(1);
       divisibility.push_back(1);
@@ -586,9 +846,19 @@ public:
               (maskInfo.has_value() && (d < maskInfo->getRank()))
                   ? maskInfo->getConstancy(d)
                   : 0));
+      if (hasStride && isUseSme) {
+        corexFlag.push_back(kCorexRangeFlag);
+        stride = kCorexRangeFlag;
+      } else {
+        corexFlag.push_back(isUseSme
+                                ? ptrInfo.getCorexFlag(d)
+                                : (ptrInfo.getCorexFlag(d) == kUnknownCorexFlag
+                                       ? kUnknownCorexFlag
+                                       : 0));
+      }
     }
-
-    return AxisInfo(contiguity, divisibility, constancy);
+    return AxisInfo(contiguity, divisibility, constancy, std::nullopt,
+                    corexFlag, stride);
   }
 };
 
@@ -604,6 +874,7 @@ public:
     AxisInfo::DimVectorT contiguity = opInfo.getContiguity();
     AxisInfo::DimVectorT divisibility = opInfo.getDivisibility();
     AxisInfo::DimVectorT constancy = opInfo.getConstancy();
+    AxisInfo::DimVectorT corexFlag = opInfo.getCorexFlag();
     int64_t newDivisibility = 1;
     if (opInfo.getConstantValue().has_value()) {
       // The tensor is constant, same as ConstantOpAxisInfoVisitor
@@ -622,8 +893,13 @@ public:
     contiguity.insert(contiguity.begin() + op.getAxis(), 1);
     divisibility.insert(divisibility.begin() + op.getAxis(), newDivisibility);
     constancy.insert(constancy.begin() + op.getAxis(), 1);
+    // The inserted axis has extent one, so it contributes no offset.
+    corexFlag.insert(corexFlag.begin() + op.getAxis(),
+                     corexFlag.empty() ? 0 : corexFlag[0]);
+    corexFlag[op.getAxis()] = 0;
     return AxisInfo(contiguity, divisibility, constancy,
-                    operands[0]->getValue().getConstantValue());
+                    operands[0]->getValue().getConstantValue(), corexFlag,
+                    opInfo.getStride());
   }
 };
 
@@ -645,14 +921,17 @@ public:
     AxisInfo::DimVectorT contiguity;
     AxisInfo::DimVectorT divisibility;
     AxisInfo::DimVectorT constancy;
+    AxisInfo::DimVectorT corexFlag;
     for (int d = 0; d < retTy.getRank(); ++d) {
       contiguity.push_back(opShape[d] == 1 ? 1 : opInfo.getContiguity(d));
       divisibility.push_back(opInfo.getDivisibility(d));
       constancy.push_back(opShape[d] == 1 ? retShape[d]
                                           : opInfo.getConstancy(d));
+      corexFlag.push_back(opInfo.getCorexFlag(d));
     }
     return AxisInfo(contiguity, divisibility, constancy,
-                    operands[0]->getValue().getConstantValue());
+                    operands[0]->getValue().getConstantValue(), corexFlag,
+                    opInfo.getStride());
   }
 };
 
@@ -664,15 +943,21 @@ public:
   AxisInfo
   getAxisInfo(OpTy op,
               ArrayRef<const dataflow::Lattice<AxisInfo> *> operands) override {
+    auto lhsInfo = operands[0]->getValue();
+    auto rhsInfo = operands[1]->getValue();
+    if (isa<IntegerType>(op.getType()))
+      return AxisInfo({1}, {1}, {1}, std::nullopt,
+                      {compare(getPredicate(op), lhsInfo.getCorexFlag(0),
+                               rhsInfo.getCorexFlag(0))
+                           ? 1
+                           : 0});
     auto resTy = dyn_cast<RankedTensorType>(op.getType());
     if (!resTy)
       return AxisInfo();
     auto shape = resTy.getShape();
     short rank = resTy.getRank();
-    auto lhsInfo = operands[0]->getValue();
-    auto rhsInfo = operands[1]->getValue();
 
-    AxisInfo::DimVectorT contiguity, divisibility, constancy;
+    AxisInfo::DimVectorT contiguity, divisibility, constancy, corexFlag;
     std::optional<int64_t> constantValue;
     for (short d = 0; d < rank; ++d) {
       int64_t constHint;
@@ -724,9 +1009,16 @@ public:
       constancy.push_back(constHint);
       divisibility.push_back(1);
       contiguity.push_back(1);
+      corexFlag.push_back(compare(getPredicate(op), lhsInfo.getCorexFlag(d),
+                                  rhsInfo.getCorexFlag(d))
+                              ? 1
+                              : 0);
     }
 
-    return AxisInfo(contiguity, divisibility, constancy, constantValue);
+    auto stride =
+        lhsInfo.getStride() ? lhsInfo.getStride() : rhsInfo.getStride();
+    return AxisInfo(contiguity, divisibility, constancy, constantValue,
+                    corexFlag, stride);
   }
 
 private:
@@ -797,7 +1089,7 @@ public:
     auto rhsInfo = operands[2]->getValue();
     auto rank = lhsInfo.getRank();
 
-    AxisInfo::DimVectorT contiguity, divisibility, constancy;
+    AxisInfo::DimVectorT contiguity, divisibility, constancy, corexFlag;
     std::optional<int64_t> constantValue;
     if (operands[0]->getValue().getConstantValue().has_value()) {
       if (operands[0]->getValue().getConstantValue() == 0) {
@@ -846,7 +1138,17 @@ public:
       }
     }
 
-    return AxisInfo(contiguity, divisibility, constancy, constantValue);
+    auto condCorexFlag = operands[0]->getValue().getCorexFlag(0);
+    int64_t stride = 0;
+    if (condCorexFlag == 0) {
+      corexFlag = rhsInfo.getCorexFlag();
+      stride = rhsInfo.getStride();
+    } else {
+      corexFlag = lhsInfo.getCorexFlag();
+      stride = lhsInfo.getStride();
+    }
+    return AxisInfo(contiguity, divisibility, constancy, constantValue,
+                    corexFlag, stride);
   }
 };
 
@@ -958,16 +1260,25 @@ public:
     auto rhsInfo = operands[1]->getValue();
     auto rank = lhsInfo.getRank();
     std::optional<int64_t> constantValue;
+    AxisInfo::DimVectorT corexFlag;
+    auto stride =
+        lhsInfo.getStride() ? lhsInfo.getStride() : rhsInfo.getStride();
     if (lhsInfo.getConstantValue().has_value() &&
         rhsInfo.getConstantValue().has_value()) {
       if constexpr (std::is_same_v<OpTy, arith::MaxSIOp> ||
                     std::is_same_v<OpTy, arith::MaxUIOp>) {
         constantValue = {std::max(lhsInfo.getConstantValue().value(),
                                   rhsInfo.getConstantValue().value())};
+        for (auto d = 0; d < rank; ++d)
+          corexFlag.push_back(
+              std::max(lhsInfo.getCorexFlag(d), rhsInfo.getCorexFlag(d)));
       } else if constexpr (std::is_same_v<OpTy, arith::MinSIOp> ||
                            std::is_same_v<OpTy, arith::MinUIOp>) {
         constantValue = {std::min(lhsInfo.getConstantValue().value(),
                                   rhsInfo.getConstantValue().value())};
+        for (auto d = 0; d < rank; ++d)
+          corexFlag.push_back(
+              std::min(lhsInfo.getCorexFlag(d), rhsInfo.getCorexFlag(d)));
       }
       auto resTy = dyn_cast<RankedTensorType>(op.getType());
       assert(resTy || rank == 1);
@@ -978,7 +1289,7 @@ public:
       return AxisInfo(/*knownContiguity=*/AxisInfo::DimVectorT(rank, 1),
                       /*knownDivisibility=*/divisibility,
                       /*knownConstancy=*/constancy,
-                      /*constantValue=*/constantValue);
+                      /*constantValue=*/constantValue, corexFlag, stride);
     } else {
       AxisInfo::DimVectorT contiguity, divisibility, constancy;
       for (auto d = 0; d < rank; ++d) {
@@ -988,8 +1299,11 @@ public:
             getDivisibilityFromContiguity(lhsInfo, rhsInfo, d));
         contiguity.push_back(
             gcd(lhsInfo.getContiguity(d), rhsInfo.getContiguity(d)));
+        corexFlag.push_back(
+            std::min(lhsInfo.getCorexFlag(d), rhsInfo.getCorexFlag(d)));
       }
-      return AxisInfo(contiguity, divisibility, constancy, std::nullopt);
+      return AxisInfo(contiguity, divisibility, constancy, std::nullopt,
+                      corexFlag, stride);
     }
   }
 };
@@ -1010,16 +1324,18 @@ public:
     AxisInfo::DimVectorT contiguity;
     AxisInfo::DimVectorT divisibility;
     AxisInfo::DimVectorT constancy;
+    AxisInfo::DimVectorT corexFlag;
 
     for (int d = 0; d < rank; ++d) {
       int srcDim = order[d];
       contiguity.push_back(srcInfo.getContiguity(srcDim));
       divisibility.push_back(srcInfo.getDivisibility(srcDim));
       constancy.push_back(srcInfo.getConstancy(srcDim));
+      corexFlag.push_back(srcInfo.getCorexFlag(srcDim));
     }
 
     return AxisInfo(contiguity, divisibility, constancy,
-                    srcInfo.getConstantValue());
+                    srcInfo.getConstantValue(), corexFlag, srcInfo.getStride());
   }
 };
 
@@ -1039,6 +1355,7 @@ AxisInfoAnalysis::AxisInfoAnalysis(DataFlowSolver &solver,
   visitors.append<CastOpAxisInfoVisitor<arith::ExtSIOp>,
                   CastOpAxisInfoVisitor<arith::ExtUIOp>,
                   CastOpAxisInfoVisitor<arith::TruncIOp>,
+                  CastOpAxisInfoVisitor<arith::ExtFOp>,
                   CastOpAxisInfoVisitor<triton::gpu::ConvertLayoutOp>,
                   CastOpAxisInfoVisitor<triton::BitcastOp>,
                   CastOpAxisInfoVisitor<triton::gluon::SetAutoLayoutOp>>();
@@ -1083,6 +1400,23 @@ LogicalResult AxisInfoAnalysis::visitOperation(
     if (op->getValue().getRank() == 0)
       setToEntryState((dataflow::Lattice<AxisInfo> *)op);
   AxisInfo curr = visitors.apply(op, operands);
+
+  // Dumps what a visitor made of each operation, which is the only way to see
+  // where a corex flag stops being an affine offset. Writes to errs() so that
+  // it interleaves with op->dump() in the order the analysis ran.
+  if (const char *debugVar = getenv("DEBUG_SME_AXISINFO");
+      debugVar && strcmp(debugVar, "1") == 0) {
+    op->dump();
+    llvm::errs() << "curr valInfo ";
+    curr.print(llvm::errs());
+    llvm::errs() << "\n";
+    for (auto *result : results) {
+      llvm::errs() << "init res valInfo ";
+      result->getValue().print(llvm::errs());
+      llvm::errs() << "\n";
+    }
+  }
+
   if (curr.getRank() == 0) {
     setAllToEntryStates(results);
     return success();
@@ -1091,14 +1425,26 @@ LogicalResult AxisInfoAnalysis::visitOperation(
   auto newContiguity = curr.getContiguity();
   auto newDivisibility = curr.getDivisibility();
   auto newConstancy = curr.getConstancy();
+  auto newCorexFlag = curr.getCorexFlag();
   AxisInfo::initDimVectorFromHint(op->getDiscardableAttr("tt.contiguity"),
                                   &newContiguity);
   AxisInfo::initDimVectorFromHint(op->getDiscardableAttr("tt.divisibility"),
                                   &newDivisibility);
   AxisInfo::initDimVectorFromHint(op->getDiscardableAttr("tt.constancy"),
                                   &newConstancy);
+  int64_t newStride = curr.getStride();
+  if (Attribute hint = op->getDiscardableAttr("tt.corex_stride")) {
+    AxisInfo::initDimVectorFromHint(hint, &newCorexFlag);
+    if (newCorexFlag.size() != newContiguity.size())
+      newCorexFlag = AxisInfo::DimVectorT(
+          newContiguity.size(),
+          newCorexFlag.empty() ? kUnknownCorexFlag : newCorexFlag[0]);
+    // The hint names the row stride, so it also stands in for a declaration on
+    // the pointer this expression was built from.
+    newStride = newCorexFlag[0];
+  }
   curr = AxisInfo(newContiguity, newDivisibility, newConstancy,
-                  curr.getConstantValue());
+                  curr.getConstantValue(), newCorexFlag, newStride);
   // join all lattice elements
   for (auto *result : results)
     propagateIfChanged(result, result->join(curr));
@@ -1140,16 +1486,15 @@ void AxisInfoAnalysis::visitWarpSpecializeExplicitCaptures(
 
 } // anonymous namespace
 
-void AxisInfo::initPessimisticStateFromFunc(int argNumber,
-                                            FunctionOpInterface funcOp,
-                                            DimVectorT *contiguity,
-                                            DimVectorT *divisibility,
-                                            DimVectorT *constancy) {
+void AxisInfo::initPessimisticStateFromFunc(
+    int argNumber, FunctionOpInterface funcOp, DimVectorT *contiguity,
+    DimVectorT *divisibility, DimVectorT *constancy, DimVectorT *corexFlag) {
   // list of attributes that we care about
   SmallVector<std::pair<DimVectorT *, std::string>> retVecs;
   retVecs.push_back({contiguity, "tt.contiguity"});
   retVecs.push_back({divisibility, "tt.divisibility"});
   retVecs.push_back({constancy, "tt.constancy"});
+  retVecs.push_back({corexFlag, "tt.corex_stride"});
   // initialize attributes one by one
   for (auto [vec, attrName] : retVecs) {
     Attribute attr = funcOp.getArgAttr(argNumber, attrName);
@@ -1177,6 +1522,8 @@ void AxisInfo::initDimVectorFromHint(Attribute attr, DimVectorT *vec) {
   DimVectorT knownContiguity(rank, 1);
   DimVectorT knownDivisibility(rank, 1);
   DimVectorT knownConstancy(rank, 1);
+  DimVectorT knownCorexFlag(rank, kUnknownCorexFlag);
+  int64_t stride = 0;
 
   BlockArgument blockArg = dyn_cast<BlockArgument>(value);
 
@@ -1185,7 +1532,7 @@ void AxisInfo::initDimVectorFromHint(Attribute attr, DimVectorT *vec) {
     if (auto fun = dyn_cast<FunctionOpInterface>(op)) {
       initPessimisticStateFromFunc(blockArg.getArgNumber(), fun,
                                    &knownContiguity, &knownDivisibility,
-                                   &knownConstancy);
+                                   &knownConstancy, &knownCorexFlag);
     } else if (isa<RegionBranchOpInterface, gpu::WarpSpecializePartitionsOp>(
                    op)) {
       // scf::ForOp, scf::IfOp, scf::WhileOp, gpu::WarpSpecializePartitionsOp
@@ -1194,6 +1541,7 @@ void AxisInfo::initDimVectorFromHint(Attribute attr, DimVectorT *vec) {
       knownDivisibility = DimVectorT(rank, kMaxDivisor);
       knownConstancy = DimVectorT(rank, kMaxDivisor);
       knownContiguity = DimVectorT(rank, kMaxDivisor);
+      knownCorexFlag = DimVectorT(rank, kMaxDivisor);
     }
   } else if (Operation *op = value.getDefiningOp()) {
     if (isa<RegionBranchOpInterface>(op)) {
@@ -1212,9 +1560,23 @@ void AxisInfo::initDimVectorFromHint(Attribute attr, DimVectorT *vec) {
                                     &knownContiguity);
     AxisInfo::initDimVectorFromHint(op->getDiscardableAttr("tt.constancy"),
                                     &knownConstancy);
+    if (Attribute hint = op->getDiscardableAttr("tt.corex_stride")) {
+      AxisInfo::initDimVectorFromHint(hint, &knownCorexFlag);
+      stride = knownCorexFlag[0];
+    }
   }
 
-  return AxisInfo(knownContiguity, knownDivisibility, knownConstancy);
+  // A scalar hint declares one stride for the whole value, so spread it over
+  // the axes rather than leaving a vector the lattice cannot use. The length to
+  // match is contiguity's, not the rank: a scalar tt.contiguity hint collapses
+  // that vector to one entry too, and AxisInfo requires all four to agree.
+  if (knownCorexFlag.size() != knownContiguity.size())
+    knownCorexFlag = DimVectorT(knownContiguity.size(),
+                                knownCorexFlag.empty() ? kUnknownCorexFlag
+                                                       : knownCorexFlag[0]);
+
+  return AxisInfo(knownContiguity, knownDivisibility, knownConstancy,
+                  std::nullopt, knownCorexFlag, stride);
 }
 
 /*static*/ AxisInfo AxisInfo::join(const AxisInfo &lhs, const AxisInfo &rhs) {
@@ -1227,17 +1589,30 @@ void AxisInfo::initDimVectorFromHint(Attribute attr, DimVectorT *vec) {
   DimVectorT contiguity;
   DimVectorT divisibility;
   DimVectorT constancy;
+  DimVectorT corexFlag;
   for (auto d = 0; d < lhs.getRank(); ++d) {
     contiguity.push_back(gcd(lhs.getContiguity(d), rhs.getContiguity(d)));
     divisibility.push_back(getDivisibilityFromContiguity(lhs, rhs, d));
     constancy.push_back(gcd(lhs.getConstancy(d), rhs.getConstancy(d)));
+    // gcd() reduces a pair through std::gcd, which reports a magnitude, so a
+    // negative flag would not survive being joined with itself. The dataflow
+    // framework asserts that join is idempotent, hence the equality case.
+    int64_t lhsFlag = lhs.getCorexFlag(d);
+    int64_t rhsFlag = rhs.getCorexFlag(d);
+    corexFlag.push_back(lhsFlag == rhsFlag
+                            ? lhsFlag
+                            : gcd(std::abs(lhsFlag), std::abs(rhsFlag)));
   }
   std::optional<int64_t> constantValue;
   if (lhs.getConstantValue().has_value() &&
       rhs.getConstantValue().has_value() &&
       lhs.getConstantValue() == rhs.getConstantValue())
     constantValue = lhs.getConstantValue();
-  return AxisInfo(contiguity, divisibility, constancy, constantValue);
+  int64_t stride = 0;
+  if (lhs.getStride() || rhs.getStride())
+    stride = lhs.getStride() ? lhs.getStride() : rhs.getStride();
+  return AxisInfo(contiguity, divisibility, constancy, constantValue, corexFlag,
+                  stride);
 }
 
 unsigned ModuleAxisInfoAnalysis::getContiguity(Value value) {
@@ -1401,6 +1776,7 @@ void ModuleAxisInfoAnalysis::update(CallOpInterface callOp,
     setAttrFn("tt.contiguity", axisInfo.getContiguity(0));
     setAttrFn("tt.divisibility", axisInfo.getDivisibility(0));
     setAttrFn("tt.constancy", axisInfo.getConstancy(0));
+    setAttrFn("tt.corex_stride", axisInfo.getCorexFlag(0));
   }
 }
 
