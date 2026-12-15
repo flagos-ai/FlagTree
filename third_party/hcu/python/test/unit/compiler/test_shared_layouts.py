@@ -38,6 +38,7 @@ def _auto_shared_layout_frontend_alloc(C, MODE: tl.constexpr):
 def test_allocator_policy_does_not_require_runtime_device_discovery(monkeypatch, backend_name, mode):
     import triton._flagtree_backend as configured
     from triton.compiler.code_generator import CodeGenerator
+    from triton.experimental.tle.language.gpu import semantic as tle_semantic
 
     def unexpected_device_discovery():
         raise AssertionError("Shared allocator must not discover an active GPU")
@@ -47,6 +48,7 @@ def test_allocator_policy_does_not_require_runtime_device_discovery(monkeypatch,
     monkeypatch.setattr(CodeGenerator, "_get_tle_backend_name", lambda self: "hcu")
     monkeypatch.setattr(configured, "FLAGTREE_BACKEND", backend_name)
     monkeypatch.setattr(configured, "get_active_backend_name", unexpected_device_discovery, raising=False)
+    monkeypatch.setattr(tle_semantic, "COMMON_IR_ENABLED", False)
     context = libtriton.ir.context()
     libtriton.ir.load_dialects(context)
     target = GPUTarget("hip", "gfx936", 64)
@@ -378,9 +380,13 @@ def test_alt_matrix_read_reuses_base_for_aligned_subslice(start, transpose, wave
     )
     by_base = {}
     for base, offset in reads:
-        by_base.setdefault(base, set()).add(int(offset or 0))
+        offsets = by_base.setdefault(base, {})
+        byte_offset = int(offset or 0)
+        offsets[byte_offset] = offsets.get(byte_offset, 0) + 1
     assert len(reads) == 8
-    assert len(by_base) == 4 and all(offsets == {0, 1024} for offsets in by_base.values())
+    # Physical VGPRs can be reused after a pair. Each base must still issue
+    # equal numbers of the low and high reads.
+    assert all(set(offsets) == {0, 1024} and offsets[0] == offsets[1024] for offsets in by_base.values())
 
 
 @pytest.mark.parametrize("start", [0, 32])

@@ -10,6 +10,7 @@ import triton.experimental.tle.language as tle
 from triton import knobs
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
+from triton.experimental.tle.language.gpu import semantic as tle_semantic
 
 pytest.importorskip("triton.backends.hcu.compiler_hcu")
 from triton.backends.hcu.compiler_hcu import HIPBackend
@@ -128,6 +129,9 @@ def test_pipelined_loads_are_not_copied_twice(monkeypatch, block_ptr, global_asy
 
 @pytest.mark.parametrize("copy,policy", [(False, -1), (False, 0), (False, 1), (True, -1)])
 def test_global_to_local_store_policy(monkeypatch, copy, policy):
+    # This stage implements direct staging through local pointers. CommonIR
+    # descriptor-store fusion is introduced with warp specialization.
+    monkeypatch.setattr(tle_semantic, "COMMON_IR_ENABLED", False)
     captured = []
 
     def capture(mod, metadata, opts):

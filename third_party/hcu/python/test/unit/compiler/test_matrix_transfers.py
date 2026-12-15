@@ -788,7 +788,8 @@ def test_register_descriptor_padded_rows_and_zero_boundaries(dtype, pitch):
             num_warps=4,
             num_stages=1,
         )
-        assert ("hcu.structured_register" in kernel.asm["ttgir"]) == (pitch < 8192)
+        structured = kernel.metadata.target.arch == "gfx936" and pitch < 8192
+        assert ("hcu.structured_register" in kernel.asm["ttgir"]) == structured
         expected = torch.zeros((16, 32), device="cuda", dtype=dtype)
         start, end = max(0, -row), min(16, 19 - row)
         if start < end and 0 <= column < 64:
@@ -824,7 +825,7 @@ def test_register_descriptor_clamped_row_extremes(dtype, pitch):
                 num_warps=4,
                 num_stages=1,
             )
-            assert "hcu.structured_register" in kernel.asm["ttgir"]
+            assert ("hcu.structured_register" in kernel.asm["ttgir"]) == (kernel.metadata.target.arch == "gfx936")
             expected = torch.zeros((16, 32), device="cuda", dtype=dtype)
             start, end = max(0, -row), min(16, logical_rows - row)
             if start < end:
