@@ -91,4 +91,23 @@ def AsyncAIUCopyGlobalToLocalOp : TT_PPUGPU_Op<"async_aiu_copy_global_to_local",
   }];
 }
 
+// D = A * B + C with B read tile-by-tile from AIU shared memory to keep
+// operand fragments from spilling when B is wide.
+def InlineDotOp : TT_PPUGPU_Op<"inline_dot",
+    [MemoryEffects<[MemRead<SharedMemory>]>]> {
+  let summary = "D = A * B + C with B consumed tile by tile from shared memory";
+  let arguments = (ins
+    TT_Tensor:$a,
+    Arg<TTG_MemDescType, "", [MemRead<SharedMemory>]>:$b,
+    TT_Tensor:$c,
+    I32Attr:$b_inline,
+    TypeAttr:$b_type
+  );
+  let results = (outs TT_Tensor:$result);
+  let assemblyFormat = [{
+    $a `,` $b `,` $c attr-dict `:`
+      type($a) `,` qualified(type($b)) `,` type($c) `->` type($result)
+  }];
+}
+
 #endif

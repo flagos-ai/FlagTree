@@ -446,6 +446,101 @@ def memory_space(input, space, _builder=None, _semantic: TLESemantic | None = No
     return input
 
 
+def _unwrap_seq(seq, name: str) -> tuple:
+    seq = tl._unwrap_if_constexpr(seq)
+    if isinstance(seq, tl.tuple):
+        return tuple(seq.values)
+    if isinstance(seq, (tuple, list)):
+        return tuple(seq)
+    if hasattr(seq, "__iter__"):
+        return tuple(seq)
+    raise ValueError(f"{name} parameter must be a sequence, but got {type(seq).__name__}")
+
+
+def _copy_to_aiu_shared(
+    src: tl.tensor,
+    dst: tle.buffered_tensor,
+    shape,
+    offsets,
+    barrier,
+    mask,
+    cache_policy,
+    other,
+    is_async: bool,
+    eviction_policy: str,
+    _semantic,
+) -> None:
+    """Lower a bulk global-pointer copy targeting an AIU-layout shared buffer."""
+    if barrier is not None or mask is not None or other is not None or cache_policy is not None or eviction_policy:
+        raise ValueError("AIU copy does not support barrier, mask, other, cache_policy, or eviction_policy")
+    if not src.type.is_ptr() or src.type.is_block():
+        raise ValueError("AIU copy source must be a scalar global pointer")
+    if src.type.address_space != 1:
+        raise ValueError(f"AIU copy source pointer must use global address space 1, got {src.type.address_space}")
+    if src.type.element_ty != dst.dtype:
+        raise ValueError(
+            f"AIU copy element type mismatch: source points to {src.type.element_ty}, destination stores {dst.dtype}")
+    if offsets is None:
+        raise ValueError("AIU copy requires offsets")
+    shape_tuple = _unwrap_seq(shape, "Shape")
+    offsets_tuple = _unwrap_seq(offsets, "Offsets")
+    if len(shape_tuple) != len(dst.type.shape) or len(offsets_tuple) != len(shape_tuple):
+        raise ValueError("AIU copy shape, offsets, and destination buffer must have the same rank")
+    if not hasattr(_semantic.builder, "create_aiu_copy"):
+        raise RuntimeError("AIU copy requires a PPU FlagTree build")
+    coords = _semantic._convert_to_ir_values(offsets_tuple, require_i64=False)
+    dims = _semantic._convert_to_ir_values(shape_tuple, require_i64=True)
+    memdesc = tle_semantic.get_memdesc(dst, _semantic)
+    _semantic.builder.create_aiu_copy(src.handle, coords, dims, memdesc, not is_async)
+
+
+@tl.builtin
+def dot(
+    a,
+    b,
+    acc=None,
+    *,
+    mma_warps=None,
+    trans_view=None,
+    k_chunk=None,
+    b_inline=None,
+    input_precision=None,
+    out_dtype=tl.float32,
+    _semantic=None,
+    _generator=None,
+):
+    """``tl.dot`` with opt-in per-dot PPU AIU scheduling attributes."""
+    res = tl.dot(a, b, acc, input_precision=input_precision, out_dtype=out_dtype, _semantic=_semantic)
+    builder = _semantic.builder
+    handle = res.handle
+    if mma_warps is not None:
+        spec_in = tl._unwrap_if_constexpr(mma_warps)
+        if isinstance(spec_in, tl.tuple):
+            spec_in = spec_in.values
+        vals = [int(tl._unwrap_if_constexpr(v)) for v in spec_in]
+        if len(vals) != 2 or any(v <= 0 for v in vals):
+            raise ValueError(f"tle.gpu.dot mma_warps must be 2 positive ints, got {vals}")
+        handle.set_attr("tt.ppu.mma_warps", builder.get_string_attr(",".join(str(v) for v in vals)))
+    if trans_view is not None:
+        tv = bool(tl._unwrap_if_constexpr(trans_view))
+        handle.set_attr("tt.ppu.aiu_trans_view", builder.get_bool_attr(tv))
+        if tv and _generator is not None:
+            _generator.module.set_attr("ppu.aiu_dot_opt", builder.get_bool_attr(True))
+    if k_chunk is not None:
+        kc = int(tl._unwrap_if_constexpr(k_chunk))
+        if kc <= 0:
+            raise ValueError(f"tle.gpu.dot k_chunk must be positive, got {kc}")
+        handle.set_attr("tt.ppu.dot_k_chunk", builder.get_int32_attr(kc))
+        if _generator is not None:
+            _generator.module.set_attr("ppu.aiu_dot_opt", builder.get_bool_attr(True))
+    if b_inline is not None:
+        bi = int(tl._unwrap_if_constexpr(b_inline))
+        if bi <= 0:
+            raise ValueError(f"tle.gpu.dot b_inline must be positive, got {bi}")
+        handle.set_attr("tt.ppu.dot_b_inline", builder.get_int32_attr(bi))
+    return res
+
+
 @tl.builtin
 def alloc(
     shape: tuple,
@@ -585,10 +680,17 @@ def alloc(
             _semantic.builder, unwrapped_shape))
         if use_mthreads_buffer:
             mthreads_buffer.validate_shape(unwrapped_shape)
+        if isinstance(layout, tle.aiu_shared_layout):
+            if unwrapped_shape != layout.shape or dtype != layout.dtype:
+                raise ValueError(
+                    f"aiu_shared_layout ({layout.shape}, {layout.dtype}) must match alloc ({unwrapped_shape}, {dtype})")
         # A plain linear MemDesc describes a physical arena, not a logical
         # matrix. Its byte extent need not fit a ranked register tensor.
-        physical_buffer = (len(unwrapped_shape) == 1 and not nv_mma_shared_layout) or (isinstance(
-            layout, tle.shared_layout) and all(dim & (dim - 1) == 0 for dim in unwrapped_shape[1:]))
+        physical_buffer = (len(unwrapped_shape) == 1
+                           and not nv_mma_shared_layout) or (isinstance(layout, tle.shared_layout)
+                                                             and not isinstance(layout, tle.aiu_shared_layout)
+                                                             and all(dim & (dim - 1) == 0
+                                                                     for dim in unwrapped_shape[1:]))
         non_power_payload_axes = ([] if use_mthreads_buffer or physical_buffer else
                                   [axis for axis, dim in enumerate(payload_shape, payload_offset) if dim & (dim - 1)])
         if len(non_power_payload_axes) > 1:
@@ -1644,6 +1746,11 @@ def copy(
 
     if cache_policy is not None and (is_normcopy or direction != CopyDirection.GM_TO_LOCAL):
         raise ValueError("copy cache_policy is only supported for descriptor-to-shared copies")
+    if direction == CopyDirection.GM_TO_LOCAL and isinstance(src, tl.tensor) and isinstance(
+            getattr(dst.type, "layout", None), tle.aiu_shared_layout):
+        _copy_to_aiu_shared(src, dst, shape, offsets, barrier, mask, cache_policy, tl._unwrap_if_constexpr(other),
+                            is_async, eviction_policy, _semantic)
+        return
     if is_async:
         backend = getattr(getattr(_semantic.builder, "options", None), "backend_name", None)
         if backend == "maca" and not tle_semantic.COMMON_IR_ENABLED:

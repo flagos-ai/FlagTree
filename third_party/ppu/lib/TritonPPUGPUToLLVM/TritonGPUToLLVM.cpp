@@ -292,6 +292,71 @@ struct ConvertTritonGPUToLLVMPPU
     // function
     initSharedMemory(typeConverter);
 #ifdef __TLE__
+    // [FLAGTREE-PPU-DOT-INLINE] `tt.dot` + `tt.ppu.dot_b_inline = W`: hand the
+    // B operand over as the memdesc and drop the `ttg.local_load` here, before
+    // `applyPartialConversion` starts.  Doing it here is what makes the lazy B
+    // reads possible: leaving the load alive as a "dynamically legal" op makes
+    // the conversion driver materialise an orphan unrealized cast.
+    {
+      IRRewriter rewriter(context);
+      SmallVector<triton::DotOp> inlineDots;
+      mod.walk([&](triton::DotOp d) {
+        auto attr = d->getAttrOfType<IntegerAttr>("tt.ppu.dot_b_inline");
+        if (!attr || attr.getInt() <= 0 || !d.getB().hasOneUse())
+          return;
+        auto load = d.getB().getDefiningOp<triton::gpu::LocalLoadOp>();
+        if (!load)
+          return;
+        auto srcTy =
+            dyn_cast<triton::gpu::MemDescType>(load.getSrc().getType());
+        if (!srcTy ||
+            !isa<triton::gpu::PPUAIUSharedEncodingAttr>(srcTy.getEncoding()))
+          return;
+        auto aTy = dyn_cast<RankedTensorType>(d.getA().getType());
+        auto bTy = dyn_cast<RankedTensorType>(load.getType());
+        auto dTy = dyn_cast<RankedTensorType>(d.getType());
+        if (!aTy || !bTy || !dTy)
+          return;
+        bool supportedF32 =
+            dTy.getElementType().isF32() &&
+            ((aTy.getElementType().isF16() && bTy.getElementType().isF16()) ||
+             (aTy.getElementType().isBF16() && bTy.getElementType().isBF16()));
+        bool supportedF16 = dTy.getElementType().isF16() &&
+                            aTy.getElementType().isF16() &&
+                            bTy.getElementType().isF16();
+        if (!supportedF32 && !supportedF16)
+          return;
+        auto aEnc =
+            dyn_cast<triton::gpu::DotOperandEncodingAttr>(aTy.getEncoding());
+        auto bEnc =
+            dyn_cast<triton::gpu::DotOperandEncodingAttr>(bTy.getEncoding());
+        if (!aEnc || !bEnc || aEnc.getOpIdx() != 0 || bEnc.getOpIdx() != 1 ||
+            aEnc.getKWidth() != 2 || bEnc.getKWidth() != 2)
+          return;
+        auto aParent =
+            dyn_cast<triton::gpu::PPUMmaEncodingAttr>(aEnc.getParent());
+        auto bParent =
+            dyn_cast<triton::gpu::PPUMmaEncodingAttr>(bEnc.getParent());
+        if (!aParent || !bParent || !aParent.isPPU0010() ||
+            !bParent.isPPU0010())
+          return;
+        inlineDots.push_back(d);
+      });
+      for (auto d : inlineDots) {
+        auto load = d.getB().getDefiningOp<triton::gpu::LocalLoadOp>();
+        auto attr = d->getAttrOfType<IntegerAttr>("tt.ppu.dot_b_inline");
+        rewriter.setInsertionPoint(d);
+        auto inlineDot = rewriter.create<mlir::triton::ppu_gpu::InlineDotOp>(
+            d.getLoc(), d.getType(), d.getA(), load.getSrc(), d.getC(),
+            rewriter.getI32IntegerAttr(attr.getInt()),
+            mlir::TypeAttr::get(load.getType()));
+        rewriter.replaceOp(d, inlineDot.getResult());
+        if (load->use_empty())
+          rewriter.eraseOp(load);
+      }
+    }
+#endif
+#ifdef __TLE__
     mlir::triton::tle::ModuleAxisInfoAnalysis axisInfoAnalysis(mod);
 #else
     ModuleAxisInfoAnalysis axisInfoAnalysis(mod);

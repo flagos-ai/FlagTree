@@ -44,7 +44,9 @@
 #include "triton/Tools/StrUtil.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Casting.h"
+#include <optional>
 
 namespace mlir {
 namespace triton {
@@ -292,19 +294,58 @@ getSharedMemoryScale(Value arg, mlir::PatternRewriter &rewriter, Location loc) {
   return LocalAllocOp::create(rewriter, loc, newType, arg);
 }
 
+// [FLAGTREE-PPU-DOT-ATTR] Per-dot override, set by `tle.gpu.dot(...,
+// mma_warps=)`. Attribute form: `tt.ppu.mma_warps = "M,N"` on the tt.dot
+// itself, so one kernel can give different layouts to dots of different
+// geometry.
+static std::optional<SmallVector<unsigned, 3>>
+parseWarpsSpec(llvm::StringRef spec) {
+  SmallVector<unsigned, 3> out;
+  SmallVector<llvm::StringRef> parts;
+  spec.split(parts, ',');
+  for (llvm::StringRef part : parts) {
+    unsigned value = 0;
+    if (part.trim().getAsInteger(10, value)) {
+      out.clear();
+      break;
+    }
+    out.push_back(value);
+  }
+  if (out.empty())
+    return std::optional<SmallVector<unsigned, 3>>();
+  return std::optional<SmallVector<unsigned, 3>>(out);
+}
+
+static std::optional<SmallVector<unsigned, 3>>
+getWarpsPerTileAttr(DotOpInterface dotOp) {
+  Operation *op = dotOp.getOperation();
+  if (!op)
+    return std::nullopt;
+  if (auto attr = op->getAttrOfType<mlir::StringAttr>("tt.ppu.mma_warps"))
+    return parseWarpsSpec(attr.getValue());
+  return std::nullopt;
+}
+
 SmallVector<unsigned, 3>
 getWarpsPerTile(DotOpInterface dotOp, const ArrayRef<int64_t> shape,
                 int version, int numWarps,
                 const SmallVector<unsigned, 3> &instrShape) {
+  SmallVector<unsigned, 3> warpsPerTile;
   switch (version) {
   case 1:
-    return warpsPerTileMmaV1(dotOp, shape, numWarps);
+    warpsPerTile = warpsPerTileMmaV1(dotOp, shape, numWarps);
+    break;
   case 2:
-    return warpsPerTileMmaV2(dotOp, shape, numWarps);
+    warpsPerTile = warpsPerTileMmaV2(dotOp, shape, numWarps);
+    break;
   default:
     assert(false && "not supported version");
     return {0, 0};
   }
+  if (auto attrOverride = getWarpsPerTileAttr(dotOp))
+    if (attrOverride->size() == warpsPerTile.size())
+      return *attrOverride;
+  return warpsPerTile;
 }
 
 static bool bwdFilter(Operation *op) {
@@ -487,6 +528,14 @@ public:
     newDot = DotOp::create(rewriter, dotOp.getLoc(), mmaResult.newRetType, a, b,
                            mmaResult.newAcc, dotOp.getInputPrecision(),
                            dotOp.getMaxNumImpreciseAcc());
+    // [FLAGTREE-PPU-DOT-ATTR] Carry per-dot scheduling attributes (`tt.ppu.*`)
+    // onto the rebuilt dot (`tt.ppu.aiu_trans_view`, `tt.ppu.dot_k_chunk`,
+    // `tt.ppu.dot_b_inline`) so downstream passes observe them.
+    for (const NamedAttribute &attr : dotOp->getAttrs()) {
+      llvm::StringRef attrName = attr.getName().strref();
+      if (attrName.starts_with("tt.ppu."))
+        newDot->setAttr(attr.getName(), attr.getValue());
+    }
 
     rewriter.replaceOpWithNewOp<ConvertLayoutOp>(dotOp, dotOp.getType(),
                                                  newDot->getResult(0));

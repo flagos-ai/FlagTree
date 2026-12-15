@@ -22,18 +22,23 @@
  */
 
 #include "Dialect/PPUGPU/IR/Dialect.h"
+#include "Dialect/TritonPPUGPU/IR/AIULayout.h"
 #include "Dialect/TritonPPUGPU/IR/Dialect.h"
 #include "PPUGPUToLLVM/Passes.h"
 #include "TritonPPUGPUToLLVM/Passes.h"
 #include "TritonPPUGPUTransforms/Passes.h"
 #include "acblas_instance.h"
+#include "ir.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
 #include "passes.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/IR/Constants.h"
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <pybind11/stl_bind.h>
+#include <stdexcept>
 
 namespace py = pybind11;
 
@@ -118,7 +123,64 @@ static void checkMatmulConstraints(const std::string &A_dtype,
   }
 }
 
+#ifdef __TLE__
+void init_triton_ppu_ir(py::module &m) {
+  (void)m;
+  auto &builder_cls = *ir::getBuilderClass();
+  builder_cls
+      .def(
+          "create_aiu_copy",
+          [](TritonOpBuilder &self, mlir::Value src,
+             std::vector<mlir::Value> coords, std::vector<mlir::Value> shape,
+             mlir::Value dst, bool wait) {
+            if (coords.size() != 2 || shape.size() != 2)
+              throw std::invalid_argument(
+                  "create_aiu_copy requires 2D coords and shape");
+            auto memTy =
+                mlir::dyn_cast<mlir::triton::gpu::MemDescType>(dst.getType());
+            if (!memTy)
+              throw std::invalid_argument(
+                  "create_aiu_copy destination must be a MemDescType");
+            auto aiuEnc =
+                mlir::dyn_cast<mlir::triton::gpu::PPUAIUSharedEncodingAttr>(
+                    memTy.getEncoding());
+            if (!aiuEnc)
+              throw std::invalid_argument(
+                  "create_aiu_copy destination must use "
+                  "PPUAIUSharedEncodingAttr");
+            auto order = aiuEnc.getOrder();
+            mlir::Value one = self.create<mlir::arith::ConstantIntOp>(
+                self.getBuilder().getI64Type(), 1);
+            std::vector<mlir::Value> strides =
+                (order.size() == 2 && order[0] == 0)
+                    ? std::vector<mlir::Value>{one, shape[0]}
+                    : std::vector<mlir::Value>{shape[1], one};
+            auto boundaryCheck = self.getBuilder().getDenseI32ArrayAttr({});
+            auto op =
+                self.create<mlir::triton::ppu_gpu::AsyncAIUCopyGlobalToLocalOp>(
+                    src, coords, shape, strides, boundaryCheck, dst);
+            auto commit = self.create<mlir::triton::gpu::AsyncCommitGroupOp>(
+                op->getResult(0));
+            if (wait)
+              self.create<mlir::triton::gpu::AsyncWaitOp>(commit->getResult(0),
+                                                          0);
+          })
+      .def("get_aiu_shared_layout",
+           [](TritonOpBuilder &self, std::vector<int64_t> shape,
+              mlir::Type &elementType, unsigned numWarps,
+              std::vector<int32_t> order, unsigned version) {
+             auto context = self.getBuilder().getContext();
+             return mlir::triton::ppu::createAIUSharedLayout(
+                 context, llvm::ArrayRef<int64_t>(shape), elementType, numWarps,
+                 llvm::ArrayRef<int32_t>(order), version);
+           });
+}
+#endif
+
 void init_triton_ppu(py::module &&m) {
+#ifdef __TLE__
+  init_triton_ppu_ir(m);
+#endif
   auto passes = m.def_submodule("passes");
   init_triton_ppu_passes_ttgpuir(passes.def_submodule("ttgpuir"));
   init_triton_ppu_passes_ttppugpuir(passes.def_submodule("ttppugpuir"));
