@@ -32,19 +32,7 @@ OPS_PYTHON_ROOT = "third_party/iluvatar/python"
 OPS_DISCOVERY_ROOT = f"{OPS_PYTHON_ROOT}/triton"
 OPS_PACKAGE = "triton.ops"
 
-__all__ = ["handle_flagcx", "relocate_flagcx"]
-
-_FLAGCX_RELATIVE_PATH = os.path.join("iluvatar", "tle", "third_party", "flagcx")
-
-
-def relocate_flagcx(*args, **kwargs):
-    from python.setup_tools.utils import flagtree_submodules
-    from python.setup_tools.utils.tools import flagtree_configs
-
-    flagcx = flagtree_submodules.get("flagcx")
-    if flagcx is None:
-        return
-    flagcx.dst_path = os.path.join(flagtree_configs.flagtree_submodule_dir, _FLAGCX_RELATIVE_PATH)
+__all__ = ["handle_flagcx"]
 
 
 def _first_existing_file(candidates):
@@ -203,7 +191,6 @@ class IluvatarFlagCXRegistrar(FlagCXRegistrar):
         return arch
 
     def _set_path(self, external):
-        relocate_flagcx()
         super()._set_path(external)
         self.iluvatar_arch = self._get_iluvatar_arch()
         self.cache_lib_dir = Path(external["cache"].dir_path) / "flagcx" / self.iluvatar_arch

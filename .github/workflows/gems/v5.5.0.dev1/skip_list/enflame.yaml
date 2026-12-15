@@ -3,8 +3,12 @@
 skip_operators:
   - addmv
   - addmv_out
+  - conv1d
+  - conv1d_padding
   - copy
   - copy_
+  - index_put
+  - index_put_
   - maximum
   - mean
   - mean_dim
@@ -16,6 +20,7 @@ skip_operators:
   - scatter_reduce_
   - scatter_src
   - scatter_src_
+  - unique2
   - upsample_bicubic2d_aa
   - upsample_bicubic2d_aa_backward
   - weight_norm

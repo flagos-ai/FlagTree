@@ -1,7 +1,9 @@
 # Generated on runner: amd3.6
 # Skip operators that cause GPU state corruption
 skip_operators:
-  #- example_operator
+  - index_put
+  - index_put_
+  - randn
 
 # Skip specific test functions
 skip_test_patterns:

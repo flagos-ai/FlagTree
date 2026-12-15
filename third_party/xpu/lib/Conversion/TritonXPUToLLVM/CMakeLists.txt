@@ -8,6 +8,14 @@ add_triton_library(TritonXPUToLLVM
   LoadStoreOpToLLVM.cpp
   MakeRangeOpToLLVM.cpp
   RawOpToLLVM.cpp
+  RemotePointerOpToLLVM.cpp
+  FlagCxOpToLLVM/FlagCxOpToLLVM.cpp
+  FlagCxOpToLLVM/FlagcxUtils.cpp
+  FlagCxOpToLLVM/GetLocalRankOpToLLVM.cpp
+  GetDeviceIdToFlagCX.cpp
+  FlagCxOpToLLVM/DeviceInitOpToLLVM.cpp
+  FlagCxOpToLLVM/DeviceIntraBarrierOpToLLVM.cpp
+  FlagCxOpToLLVM/DeviceSignalOpToLLVM.cpp
   ReduceOpToLLVM.cpp
   ScanOpToLLVM.cpp
   SPMDOpToLLVM.cpp
