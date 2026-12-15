@@ -95,11 +95,12 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32}
     %cst = arith.constant dense<0.000000e+00> : tensor<32x32xf32, #mma>
     %A = tt.load %arg0 : tensor<32x32x!tt.ptr<f32>, #blocked>
     %P = ttg.local_alloc : () -> !ttg.memdesc<1x32x32xf32, #shared3, #smem, mutable>
+    %pipe = tle.pipe.create %P {capacity = 1 : i32, field_names = ["data"], pipe_name = "r", readers = ["r"], scope = "cta"} : !ttg.memdesc<1x32x32xf32, #shared3, #smem, mutable>
     %PS = ttg.memdesc_index %P[%c0] : !ttg.memdesc<1x32x32xf32, #shared3, #smem, mutable> -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
     ttg.local_store %A, %PS : tensor<32x32xf32, #blocked> -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
     %AD = ttg.local_load %PS : !ttg.memdesc<32x32xf32, #shared, #smem, mutable> -> tensor<32x32xf32, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>>
     %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %cst) -> (tensor<32x32xf32, #mma>) : i32 {
-      tle.pipe.reader_release %P[%c0] {capacity = 1 : i32, field_names = ["data"], reader_name = "r", scope = "cta"} : !ttg.memdesc<1x32x32xf32, #shared3, #smem, mutable>
+      tle.pipe.reader_release %pipe, %P[%c0] {capacity = 1 : i32, field_names = ["data"], pipe_name = "r", reader_name = "r", scope = "cta"} : !ttg.memdesc<1x32x32xf32, #shared3, #smem, mutable>
       %BD = ttg.local_load %PS : !ttg.memdesc<32x32xf32, #shared, #smem, mutable> -> tensor<32x32xf32, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 1}>>
       %d = tt.dot %AD, %BD, %acc, inputPrecision = tf32 : tensor<32x32xf32, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>> * tensor<32x32xf32, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 1}>> -> tensor<32x32xf32, #mma>
       scf.yield %d : tensor<32x32xf32, #mma>

@@ -55,14 +55,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // COMMON-LABEL: tt.func @writers_of_two_halves
   tt.func @writers_of_two_halves(%a: tensor<64x64xbf16, #blocked>, %acc: tensor<64x256xf32, #blocked>, %out: tensor<64x256x!tt.ptr<f32>, #blocked>, %src: tensor<64x256x!tt.ptr<bf16>, #blocked_col>) {
     %buf = ttg.local_alloc : () -> !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
-    ttg.warp_specialize(%buf, %a, %acc, %out, %src) attributes {requestedRegisters = array<i32: 216, 216>}
+    %pipe_sK_r = tle.pipe.create %buf {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+    %pipe_sK_l = tle.pipe.create %buf {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", readers = ["qk"], scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+    ttg.warp_specialize(%buf, %a, %acc, %out, %src, %pipe_sK_r, %pipe_sK_l) attributes {requestedRegisters = array<i32: 216, 216>}
     default {
       ttg.warp_yield
     }
-    partition0(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>) num_warps(4) {
+    partition0(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>, %pipe_sK_r_p: i32, %pipe_sK_l_p: i32) num_warps(4) {
       %c0 = arith.constant 0 : i32
       %false = arith.constant false
-      %wait = tle.pipe.reader_wait %arg0[%c0, %false] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      %wait = tle.pipe.reader_wait %pipe_sK_r_p, %arg0[%c0, %false] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %slot = ttg.memdesc_index %arg0[%c0] : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable> -> !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable>
       %right = ttg.memdesc_subslice %slot[0, 256] : !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable> -> !ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>
       %ptr = "tle.local_pointers"(%right) : (!ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>) -> tensor<64x256x!tt.ptr<bf16, 3>, #blocked_col>
@@ -76,29 +78,29 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       // STAGE-NOT: ttg.local_alloc %{{.*}} : (tensor<64x256xbf16
       // STAGE: ttng.warp_group_dot
       %b = tt.load %ptr : tensor<64x256x!tt.ptr<bf16, 3>, #blocked_col>
-      tle.pipe.reader_release %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", reader_name = "qk", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.reader_release %pipe_sK_l_p, %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", reader_name = "qk", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %a_dot = ttg.convert_layout %arg1 : tensor<64x64xbf16, #blocked> -> tensor<64x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
       %b_dot = ttg.convert_layout %b : tensor<64x256xbf16, #blocked_col> -> tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
       %r = tt.dot %a_dot, %b_dot, %arg2, inputPrecision = tf32 : tensor<64x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<64x256xf32, #blocked>
       tt.store %arg3, %r : tensor<64x256x!tt.ptr<f32>, #blocked>
       ttg.warp_return
     }
-    partition1(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>) num_warps(4) {
+    partition1(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>, %pipe_sK_r_p: i32, %pipe_sK_l_p: i32) num_warps(4) {
       %c0 = arith.constant 0 : i32
       %true = arith.constant true
       // The writer of sK_l fills the left half, the writer of sK_r the right.
-      tle.pipe.writer_acquire %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_acquire %pipe_sK_l_p, %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %wslot_l = ttg.memdesc_index %arg0[%c0] : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable> -> !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable>
       %left = ttg.memdesc_subslice %wslot_l[0, 0] : !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable> -> !ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>
       %lt = ttg.async_copy_global_to_local %arg4, %left : tensor<64x256x!tt.ptr<bf16>, #blocked_col> -> <64x256xbf16, #shared_slot, #smem, mutable, 64x512>
-      tle.pipe.writer_commit %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
-      tle.pipe.writer_acquire %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_commit %pipe_sK_l_p, %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_acquire %pipe_sK_r_p, %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %wslot_r = ttg.memdesc_index %arg0[%c0] : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable> -> !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable>
       %rightw = ttg.memdesc_subslice %wslot_r[0, 256] : !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable> -> !ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>
       %rt = ttg.async_copy_global_to_local %arg4, %rightw : tensor<64x256x!tt.ptr<bf16>, #blocked_col> -> <64x256xbf16, #shared_slot, #smem, mutable, 64x512>
-      tle.pipe.writer_commit %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_commit %pipe_sK_r_p, %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       ttg.warp_return
-    } : (!ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, tensor<64x64xbf16, #blocked>, tensor<64x256xf32, #blocked>, tensor<64x256x!tt.ptr<f32>, #blocked>, tensor<64x256x!tt.ptr<bf16>, #blocked_col>) -> ()
+    } : (!ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, tensor<64x64xbf16, #blocked>, tensor<64x256xf32, #blocked>, tensor<64x256x!tt.ptr<f32>, #blocked>, tensor<64x256x!tt.ptr<bf16>, #blocked_col>, i32, i32) -> ()
     tt.return
   }
 }
@@ -117,14 +119,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // COMMON-LABEL: tt.func @release_of_the_writer_of_the_same_half
   tt.func @release_of_the_writer_of_the_same_half(%a: tensor<64x64xbf16, #blocked>, %acc: tensor<64x256xf32, #blocked>, %out: tensor<64x256x!tt.ptr<f32>, #blocked>, %src: tensor<64x256x!tt.ptr<bf16>, #blocked_col>) {
     %buf = ttg.local_alloc : () -> !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
-    ttg.warp_specialize(%buf, %a, %acc, %out, %src) attributes {requestedRegisters = array<i32: 216, 216>}
+    %pipe_sK_r = tle.pipe.create %buf {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", readers = ["qk"], scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+    %pipe_sK_l = tle.pipe.create %buf {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+    ttg.warp_specialize(%buf, %a, %acc, %out, %src, %pipe_sK_r, %pipe_sK_l) attributes {requestedRegisters = array<i32: 216, 216>}
     default {
       ttg.warp_yield
     }
-    partition0(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>) num_warps(4) {
+    partition0(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>, %pipe_sK_r_p: i32, %pipe_sK_l_p: i32) num_warps(4) {
       %c0 = arith.constant 0 : i32
       %false = arith.constant false
-      %wait = tle.pipe.reader_wait %arg0[%c0, %false] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      %wait = tle.pipe.reader_wait %pipe_sK_r_p, %arg0[%c0, %false] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %slot = ttg.memdesc_index %arg0[%c0] : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable> -> !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable>
       %view = ttg.memdesc_subslice %slot[0, 256] : !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable> -> !ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>
       %ptr = "tle.local_pointers"(%view) : (!ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>) -> tensor<64x256x!tt.ptr<bf16, 3>, #blocked_col>
@@ -134,29 +138,29 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       // OFF: tle.pipe.reader_release
       // OFF: ttg.local_load
       %b = tt.load %ptr : tensor<64x256x!tt.ptr<bf16, 3>, #blocked_col>
-      tle.pipe.reader_release %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", reader_name = "qk", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.reader_release %pipe_sK_r_p, %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", reader_name = "qk", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %a_dot = ttg.convert_layout %arg1 : tensor<64x64xbf16, #blocked> -> tensor<64x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
       %b_dot = ttg.convert_layout %b : tensor<64x256xbf16, #blocked_col> -> tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
       %r = tt.dot %a_dot, %b_dot, %arg2, inputPrecision = tf32 : tensor<64x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<64x256xf32, #blocked>
       tt.store %arg3, %r : tensor<64x256x!tt.ptr<f32>, #blocked>
       ttg.warp_return
     }
-    partition1(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>) num_warps(4) {
+    partition1(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>, %pipe_sK_r_p: i32, %pipe_sK_l_p: i32) num_warps(4) {
       %c0 = arith.constant 0 : i32
       %true = arith.constant true
-      tle.pipe.writer_acquire %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_acquire %pipe_sK_l_p, %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %ws_l = ttg.memdesc_index %arg0[%c0] : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable> -> !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable>
       %wv_l = ttg.memdesc_subslice %ws_l[0, 0] : !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable> -> !ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>
       %wc_l = ttg.async_copy_global_to_local %arg4, %wv_l : tensor<64x256x!tt.ptr<bf16>, #blocked_col> -> <64x256xbf16, #shared_slot, #smem, mutable, 64x512>
-      tle.pipe.writer_commit %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
-      tle.pipe.writer_acquire %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_commit %pipe_sK_l_p, %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_acquire %pipe_sK_r_p, %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %ws_r = ttg.memdesc_index %arg0[%c0] : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable> -> !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable>
       %wv_r = ttg.memdesc_subslice %ws_r[0, 256] : !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable> -> !ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>
       %wc_r = ttg.async_copy_global_to_local %arg4, %wv_r : tensor<64x256x!tt.ptr<bf16>, #blocked_col> -> <64x256xbf16, #shared_slot, #smem, mutable, 64x512>
-      tle.pipe.writer_commit %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_commit %pipe_sK_r_p, %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
 
       ttg.warp_return
-    } : (!ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, tensor<64x64xbf16, #blocked>, tensor<64x256xf32, #blocked>, tensor<64x256x!tt.ptr<f32>, #blocked>, tensor<64x256x!tt.ptr<bf16>, #blocked_col>) -> ()
+    } : (!ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, tensor<64x64xbf16, #blocked>, tensor<64x256xf32, #blocked>, tensor<64x256x!tt.ptr<f32>, #blocked>, tensor<64x256x!tt.ptr<bf16>, #blocked_col>, i32, i32) -> ()
     tt.return
   }
 }
@@ -175,14 +179,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // COMMON-LABEL: tt.func @writer_of_the_released_pipe_fills_the_whole_buffer
   tt.func @writer_of_the_released_pipe_fills_the_whole_buffer(%a: tensor<64x64xbf16, #blocked>, %acc: tensor<64x256xf32, #blocked>, %out: tensor<64x256x!tt.ptr<f32>, #blocked>, %src: tensor<64x256x!tt.ptr<bf16>, #blocked_col>) {
     %buf = ttg.local_alloc : () -> !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
-    ttg.warp_specialize(%buf, %a, %acc, %out, %src) attributes {requestedRegisters = array<i32: 216, 216>}
+    %pipe_sK_r = tle.pipe.create %buf {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+    %pipe_sK_l = tle.pipe.create %buf {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", readers = ["qk"], scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+    ttg.warp_specialize(%buf, %a, %acc, %out, %src, %pipe_sK_r, %pipe_sK_l) attributes {requestedRegisters = array<i32: 216, 216>}
     default {
       ttg.warp_yield
     }
-    partition0(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>) num_warps(4) {
+    partition0(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>, %pipe_sK_r_p: i32, %pipe_sK_l_p: i32) num_warps(4) {
       %c0 = arith.constant 0 : i32
       %false = arith.constant false
-      %wait = tle.pipe.reader_wait %arg0[%c0, %false] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      %wait = tle.pipe.reader_wait %pipe_sK_r_p, %arg0[%c0, %false] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %slot = ttg.memdesc_index %arg0[%c0] : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable> -> !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable>
       %view = ttg.memdesc_subslice %slot[0, 256] : !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable> -> !ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>
       %ptr = "tle.local_pointers"(%view) : (!ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>) -> tensor<64x256x!tt.ptr<bf16, 3>, #blocked_col>
@@ -192,31 +198,31 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       // OFF: tle.pipe.reader_release
       // OFF: ttg.local_load
       %b = tt.load %ptr : tensor<64x256x!tt.ptr<bf16, 3>, #blocked_col>
-      tle.pipe.reader_release %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", reader_name = "qk", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.reader_release %pipe_sK_l_p, %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", reader_name = "qk", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %a_dot = ttg.convert_layout %arg1 : tensor<64x64xbf16, #blocked> -> tensor<64x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
       %b_dot = ttg.convert_layout %b : tensor<64x256xbf16, #blocked_col> -> tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
       %r = tt.dot %a_dot, %b_dot, %arg2, inputPrecision = tf32 : tensor<64x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<64x256xf32, #blocked>
       tt.store %arg3, %r : tensor<64x256x!tt.ptr<f32>, #blocked>
       ttg.warp_return
     }
-    partition1(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>) num_warps(4) {
+    partition1(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>, %pipe_sK_r_p: i32, %pipe_sK_l_p: i32) num_warps(4) {
       %c0 = arith.constant 0 : i32
       %true = arith.constant true
-      tle.pipe.writer_acquire %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_acquire %pipe_sK_l_p, %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %ws_l = ttg.memdesc_index %arg0[%c0] : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable> -> !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable>
       %wv_l = ttg.memdesc_subslice %ws_l[0, 0] : !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable> -> !ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>
       %wc_l = ttg.async_copy_global_to_local %arg4, %wv_l : tensor<64x256x!tt.ptr<bf16>, #blocked_col> -> <64x256xbf16, #shared_slot, #smem, mutable, 64x512>
       %wv2_l = ttg.memdesc_subslice %ws_l[0, 256] : !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable> -> !ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>
       %wc2_l = ttg.async_copy_global_to_local %arg4, %wv2_l : tensor<64x256x!tt.ptr<bf16>, #blocked_col> -> <64x256xbf16, #shared_slot, #smem, mutable, 64x512>
-      tle.pipe.writer_commit %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
-      tle.pipe.writer_acquire %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_commit %pipe_sK_l_p, %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_acquire %pipe_sK_r_p, %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %ws_r = ttg.memdesc_index %arg0[%c0] : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable> -> !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable>
       %wv_r = ttg.memdesc_subslice %ws_r[0, 256] : !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable> -> !ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>
       %wc_r = ttg.async_copy_global_to_local %arg4, %wv_r : tensor<64x256x!tt.ptr<bf16>, #blocked_col> -> <64x256xbf16, #shared_slot, #smem, mutable, 64x512>
-      tle.pipe.writer_commit %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_commit %pipe_sK_r_p, %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
 
       ttg.warp_return
-    } : (!ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, tensor<64x64xbf16, #blocked>, tensor<64x256xf32, #blocked>, tensor<64x256x!tt.ptr<f32>, #blocked>, tensor<64x256x!tt.ptr<bf16>, #blocked_col>) -> ()
+    } : (!ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, tensor<64x64xbf16, #blocked>, tensor<64x256xf32, #blocked>, tensor<64x256x!tt.ptr<f32>, #blocked>, tensor<64x256x!tt.ptr<bf16>, #blocked_col>, i32, i32) -> ()
     tt.return
   }
 }
@@ -236,14 +242,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // COMMON-LABEL: tt.func @writer_with_effects_not_known
   tt.func @writer_with_effects_not_known(%a: tensor<64x64xbf16, #blocked>, %acc: tensor<64x256xf32, #blocked>, %out: tensor<64x256x!tt.ptr<f32>, #blocked>, %src: tensor<64x256x!tt.ptr<bf16>, #blocked_col>) {
     %buf = ttg.local_alloc : () -> !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
-    ttg.warp_specialize(%buf, %a, %acc, %out, %src) attributes {requestedRegisters = array<i32: 216, 216>}
+    %pipe_sK_r = tle.pipe.create %buf {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+    %pipe_sK_l = tle.pipe.create %buf {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", readers = ["qk"], scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+    ttg.warp_specialize(%buf, %a, %acc, %out, %src, %pipe_sK_r, %pipe_sK_l) attributes {requestedRegisters = array<i32: 216, 216>}
     default {
       ttg.warp_yield
     }
-    partition0(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>) num_warps(4) {
+    partition0(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>, %pipe_sK_r_p: i32, %pipe_sK_l_p: i32) num_warps(4) {
       %c0 = arith.constant 0 : i32
       %false = arith.constant false
-      %wait = tle.pipe.reader_wait %arg0[%c0, %false] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      %wait = tle.pipe.reader_wait %pipe_sK_r_p, %arg0[%c0, %false] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %slot = ttg.memdesc_index %arg0[%c0] : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable> -> !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable>
       %view = ttg.memdesc_subslice %slot[0, 256] : !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable> -> !ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>
       %ptr = "tle.local_pointers"(%view) : (!ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>) -> tensor<64x256x!tt.ptr<bf16, 3>, #blocked_col>
@@ -253,30 +261,30 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       // OFF: tle.pipe.reader_release
       // OFF: ttg.local_load
       %b = tt.load %ptr : tensor<64x256x!tt.ptr<bf16, 3>, #blocked_col>
-      tle.pipe.reader_release %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", reader_name = "qk", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.reader_release %pipe_sK_l_p, %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", reader_name = "qk", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %a_dot = ttg.convert_layout %arg1 : tensor<64x64xbf16, #blocked> -> tensor<64x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
       %b_dot = ttg.convert_layout %b : tensor<64x256xbf16, #blocked_col> -> tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
       %r = tt.dot %a_dot, %b_dot, %arg2, inputPrecision = tf32 : tensor<64x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<64x256xf32, #blocked>
       tt.store %arg3, %r : tensor<64x256x!tt.ptr<f32>, #blocked>
       ttg.warp_return
     }
-    partition1(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>) num_warps(4) {
+    partition1(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>, %pipe_sK_r_p: i32, %pipe_sK_l_p: i32) num_warps(4) {
       %c0 = arith.constant 0 : i32
       %true = arith.constant true
-      tle.pipe.writer_acquire %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_acquire %pipe_sK_l_p, %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %ws_l = ttg.memdesc_index %arg0[%c0] : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable> -> !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable>
       %wv_l = ttg.memdesc_subslice %ws_l[0, 0] : !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable> -> !ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>
       %wc_l = ttg.async_copy_global_to_local %arg4, %wv_l : tensor<64x256x!tt.ptr<bf16>, #blocked_col> -> <64x256xbf16, #shared_slot, #smem, mutable, 64x512>
       gpu.barrier
-      tle.pipe.writer_commit %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
-      tle.pipe.writer_acquire %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_commit %pipe_sK_l_p, %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_acquire %pipe_sK_r_p, %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %ws_r = ttg.memdesc_index %arg0[%c0] : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable> -> !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable>
       %wv_r = ttg.memdesc_subslice %ws_r[0, 256] : !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable> -> !ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>
       %wc_r = ttg.async_copy_global_to_local %arg4, %wv_r : tensor<64x256x!tt.ptr<bf16>, #blocked_col> -> <64x256xbf16, #shared_slot, #smem, mutable, 64x512>
-      tle.pipe.writer_commit %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_commit %pipe_sK_r_p, %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
 
       ttg.warp_return
-    } : (!ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, tensor<64x64xbf16, #blocked>, tensor<64x256xf32, #blocked>, tensor<64x256x!tt.ptr<f32>, #blocked>, tensor<64x256x!tt.ptr<bf16>, #blocked_col>) -> ()
+    } : (!ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, tensor<64x64xbf16, #blocked>, tensor<64x256xf32, #blocked>, tensor<64x256x!tt.ptr<f32>, #blocked>, tensor<64x256x!tt.ptr<bf16>, #blocked_col>, i32, i32) -> ()
     tt.return
   }
 }
@@ -295,14 +303,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // COMMON-LABEL: tt.func @pipe_without_a_writer_in_the_module
   tt.func @pipe_without_a_writer_in_the_module(%a: tensor<64x64xbf16, #blocked>, %acc: tensor<64x256xf32, #blocked>, %out: tensor<64x256x!tt.ptr<f32>, #blocked>, %src: tensor<64x256x!tt.ptr<bf16>, #blocked_col>) {
     %buf = ttg.local_alloc : () -> !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
-    ttg.warp_specialize(%buf, %a, %acc, %out, %src) attributes {requestedRegisters = array<i32: 216, 216>}
+    %pipe_sK_r = tle.pipe.create %buf {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+    %pipe_sK_l = tle.pipe.create %buf {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", readers = ["qk"], scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+    %pipe_sK_x = tle.pipe.create %buf {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_x", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+    ttg.warp_specialize(%buf, %a, %acc, %out, %src, %pipe_sK_r, %pipe_sK_l, %pipe_sK_x) attributes {requestedRegisters = array<i32: 216, 216>}
     default {
       ttg.warp_yield
     }
-    partition0(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>) num_warps(4) {
+    partition0(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>, %pipe_sK_r_p: i32, %pipe_sK_l_p: i32, %pipe_sK_x_p: i32) num_warps(4) {
       %c0 = arith.constant 0 : i32
       %false = arith.constant false
-      %wait = tle.pipe.reader_wait %arg0[%c0, %false] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      %wait = tle.pipe.reader_wait %pipe_sK_r_p, %arg0[%c0, %false] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %slot = ttg.memdesc_index %arg0[%c0] : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable> -> !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable>
       %view = ttg.memdesc_subslice %slot[0, 256] : !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable> -> !ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>
       %ptr = "tle.local_pointers"(%view) : (!ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>) -> tensor<64x256x!tt.ptr<bf16, 3>, #blocked_col>
@@ -312,29 +323,29 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       // OFF: tle.pipe.reader_release
       // OFF: ttg.local_load
       %b = tt.load %ptr : tensor<64x256x!tt.ptr<bf16, 3>, #blocked_col>
-      tle.pipe.reader_release %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", reader_name = "qk", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.reader_release %pipe_sK_l_p, %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", reader_name = "qk", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %a_dot = ttg.convert_layout %arg1 : tensor<64x64xbf16, #blocked> -> tensor<64x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
       %b_dot = ttg.convert_layout %b : tensor<64x256xbf16, #blocked_col> -> tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
       %r = tt.dot %a_dot, %b_dot, %arg2, inputPrecision = tf32 : tensor<64x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<64x256xf32, #blocked>
       tt.store %arg3, %r : tensor<64x256x!tt.ptr<f32>, #blocked>
       ttg.warp_return
     }
-    partition1(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>) num_warps(4) {
+    partition1(%arg0: !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: tensor<64x256x!tt.ptr<bf16>, #blocked_col>, %pipe_sK_r_p: i32, %pipe_sK_l_p: i32, %pipe_sK_x_p: i32) num_warps(4) {
       %c0 = arith.constant 0 : i32
       %true = arith.constant true
-      tle.pipe.writer_acquire %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_x", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_acquire %pipe_sK_x_p, %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_x", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %ws_x = ttg.memdesc_index %arg0[%c0] : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable> -> !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable>
       %wv_x = ttg.memdesc_subslice %ws_x[0, 0] : !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable> -> !ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>
       %wc_x = ttg.async_copy_global_to_local %arg4, %wv_x : tensor<64x256x!tt.ptr<bf16>, #blocked_col> -> <64x256xbf16, #shared_slot, #smem, mutable, 64x512>
-      tle.pipe.writer_commit %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_x", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
-      tle.pipe.writer_acquire %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_commit %pipe_sK_x_p, %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_x", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_acquire %pipe_sK_r_p, %arg0[%c0, %true] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
       %ws_r = ttg.memdesc_index %arg0[%c0] : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable> -> !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable>
       %wv_r = ttg.memdesc_subslice %ws_r[0, 256] : !ttg.memdesc<64x512xbf16, #shared_slot, #smem, mutable> -> !ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable, 64x512>
       %wc_r = ttg.async_copy_global_to_local %arg4, %wv_r : tensor<64x256x!tt.ptr<bf16>, #blocked_col> -> <64x256xbf16, #shared_slot, #smem, mutable, 64x512>
-      tle.pipe.writer_commit %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
+      tle.pipe.writer_commit %pipe_sK_r_p, %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>
 
       ttg.warp_return
-    } : (!ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, tensor<64x64xbf16, #blocked>, tensor<64x256xf32, #blocked>, tensor<64x256x!tt.ptr<f32>, #blocked>, tensor<64x256x!tt.ptr<bf16>, #blocked_col>) -> ()
+    } : (!ttg.memdesc<1x64x512xbf16, #shared, #smem, mutable>, tensor<64x64xbf16, #blocked>, tensor<64x256xf32, #blocked>, tensor<64x256x!tt.ptr<f32>, #blocked>, tensor<64x256x!tt.ptr<bf16>, #blocked_col>, i32, i32, i32) -> ()
     tt.return
   }
 }

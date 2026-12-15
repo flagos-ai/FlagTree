@@ -62,16 +62,18 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // COMMON-LABEL: tt.func @pipe_release_of_same_buffer_between_load_and_dot
   tt.func @pipe_release_of_same_buffer_between_load_and_dot(%a: tensor<64x64xbf16, #blocked>, %acc: tensor<64x256xf32, #blocked>, %out: tensor<64x256x!tt.ptr<f32>, #blocked>) {
     %buf = ttg.local_alloc : () -> !ttg.memdesc<1x64x256xbf16, #shared, #smem, mutable>
+    %pipe_r = tle.pipe.create %buf {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x256xbf16, #shared, #smem, mutable>
+    %pipe_l = tle.pipe.create %buf {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", readers = ["qk"], scope = "cta"} : !ttg.memdesc<1x64x256xbf16, #shared, #smem, mutable>
     // COMMON: ttg.warp_specialize
-    ttg.warp_specialize(%buf, %a, %acc, %out) attributes {requestedRegisters = array<i32: 216>}
+    ttg.warp_specialize(%buf, %a, %acc, %out, %pipe_r, %pipe_l) attributes {requestedRegisters = array<i32: 216>}
     default {
       ttg.warp_yield
     }
-    partition0(%arg0: !ttg.memdesc<1x64x256xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>) num_warps(4) {
+    partition0(%arg0: !ttg.memdesc<1x64x256xbf16, #shared, #smem, mutable>, %arg1: tensor<64x64xbf16, #blocked>, %arg2: tensor<64x256xf32, #blocked>, %arg3: tensor<64x256x!tt.ptr<f32>, #blocked>, %arg4: i32, %arg5: i32) num_warps(4) {
       %c0 = arith.constant 0 : i32
       %false = arith.constant false
       // COMMON: tle.pipe.reader_wait
-      %wait = tle.pipe.reader_wait %arg0[%c0, %false] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x256xbf16, #shared, #smem, mutable>
+      %wait = tle.pipe.reader_wait %arg4, %arg0[%c0, %false] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_r", scope = "cta"} : !ttg.memdesc<1x64x256xbf16, #shared, #smem, mutable>
       // COMMON: %[[SLOT:.*]] = ttg.memdesc_index
       %slot = ttg.memdesc_index %arg0[%c0] : !ttg.memdesc<1x64x256xbf16, #shared, #smem, mutable> -> !ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable>
       %ptr = "tle.local_pointers"(%slot) : (!ttg.memdesc<64x256xbf16, #shared_slot, #smem, mutable>) -> tensor<64x256x!tt.ptr<bf16, 3>, #blocked_col>
@@ -81,7 +83,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       // OFF-NOT: ttg.local_alloc %{{.*}} : (tensor<64x256xbf16
       %b = tt.load %ptr : tensor<64x256x!tt.ptr<bf16, 3>, #blocked_col>
       // COMMON: tle.pipe.reader_release
-      tle.pipe.reader_release %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", reader_name = "qk", scope = "cta"} : !ttg.memdesc<1x64x256xbf16, #shared, #smem, mutable>
+      tle.pipe.reader_release %arg5, %arg0[%c0] {capacity = 1 : i32, field_names = ["sK"], pipe_name = "sK_l", reader_name = "qk", scope = "cta"} : !ttg.memdesc<1x64x256xbf16, #shared, #smem, mutable>
       %a_dot = ttg.convert_layout %arg1 : tensor<64x64xbf16, #blocked> -> tensor<64x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
       %b_dot = ttg.convert_layout %b : tensor<64x256xbf16, #blocked_col> -> tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
       // ON: ttng.warp_group_dot %{{.*}}, %[[STAGED]],
@@ -89,7 +91,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       %r = tt.dot %a_dot, %b_dot, %arg2, inputPrecision = tf32 : tensor<64x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<64x256xf32, #blocked>
       tt.store %arg3, %r : tensor<64x256x!tt.ptr<f32>, #blocked>
       ttg.warp_return
-    } : (!ttg.memdesc<1x64x256xbf16, #shared, #smem, mutable>, tensor<64x64xbf16, #blocked>, tensor<64x256xf32, #blocked>, tensor<64x256x!tt.ptr<f32>, #blocked>) -> ()
+    } : (!ttg.memdesc<1x64x256xbf16, #shared, #smem, mutable>, tensor<64x64xbf16, #blocked>, tensor<64x256xf32, #blocked>, tensor<64x256x!tt.ptr<f32>, #blocked>, i32, i32) -> ()
     tt.return
   }
 }

@@ -14,8 +14,10 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, ttg.targ
   tt.func @missing_create(%ring: !ttg.memdesc<4x128xf32, #shared, #smem, mutable>) {
     %c0 = arith.constant 0 : i32
     %phase = arith.constant false
+    // A handle no create of this function produces.
+    %id = arith.constant 0 : i32
     // expected-error @below {{has no matching pipe.create in this function}}
-    tle.pipe.writer_acquire %ring[%c0, %phase] {capacity = 4 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
+    tle.pipe.writer_acquire %id, %ring[%c0, %phase] {capacity = 4 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
     tt.return
   }
 }
@@ -32,9 +34,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, ttg.targ
   tt.func @undeclared_reader(%ring: !ttg.memdesc<4x128xf32, #shared, #smem, mutable>) {
     %c0 = arith.constant 0 : i32
     %phase = arith.constant false
-    tle.pipe.create %ring {capacity = 4 : i32, field_names = ["data"], readers = ["local"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
+    %ring_pipe = tle.pipe.create %ring {capacity = 4 : i32, field_names = ["data"], readers = ["local"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
     // expected-error @below {{names reader 'remote' that the pipe does not declare}}
-    %closed = tle.pipe.reader_wait %ring[%c0, %phase] {capacity = 4 : i32, field_names = ["data"], reader_name = "remote", scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
+    %closed = tle.pipe.reader_wait %ring_pipe, %ring[%c0, %phase] {capacity = 4 : i32, field_names = ["data"], reader_name = "remote", scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
     tt.return
   }
 }
@@ -51,9 +53,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, ttg.targ
   tt.func @named_reader_without_declaration(%ring: !ttg.memdesc<4x128xf32, #shared, #smem, mutable>) {
     %c0 = arith.constant 0 : i32
     %phase = arith.constant false
-    tle.pipe.create %ring {capacity = 4 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
+    %ring_pipe = tle.pipe.create %ring {capacity = 4 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
     // expected-error @below {{names reader 'local' of a pipe without declared readers}}
-    %closed = tle.pipe.reader_wait %ring[%c0, %phase] {capacity = 4 : i32, field_names = ["data"], reader_name = "local", scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
+    %closed = tle.pipe.reader_wait %ring_pipe, %ring[%c0, %phase] {capacity = 4 : i32, field_names = ["data"], reader_name = "local", scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
     tt.return
   }
 }
@@ -71,9 +73,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, ttg.targ
     %c0 = arith.constant 0 : i32
     %phase = arith.constant false
     // expected-error @below {{needs a writer and at least one reader in this kernel}}
-    tle.pipe.create %ring {capacity = 4 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
-    tle.pipe.writer_acquire %ring[%c0, %phase] {capacity = 4 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
-    tle.pipe.writer_commit %ring[%c0] {capacity = 4 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
+    %ring_pipe = tle.pipe.create %ring {capacity = 4 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
+    tle.pipe.writer_acquire %ring_pipe, %ring[%c0, %phase] {capacity = 4 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
+    tle.pipe.writer_commit %ring_pipe, %ring[%c0] {capacity = 4 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
     tt.return
   }
 }
@@ -92,13 +94,13 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, ttg.targ
     %c0 = arith.constant 0 : i32
     %phase = arith.constant false
     // expected-error @below {{run in the same warp group; one reader per group}}
-    tle.pipe.create %ring {capacity = 4 : i32, field_names = ["data"], readers = ["a", "b"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
-    tle.pipe.writer_acquire %ring[%c0, %phase] {capacity = 4 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
-    tle.pipe.writer_commit %ring[%c0] {capacity = 4 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
-    %closed_a = tle.pipe.reader_wait %ring[%c0, %phase] {capacity = 4 : i32, field_names = ["data"], reader_name = "a", scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
-    tle.pipe.reader_release %ring[%c0] {capacity = 4 : i32, field_names = ["data"], reader_name = "a", scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
-    %closed_b = tle.pipe.reader_wait %ring[%c0, %phase] {capacity = 4 : i32, field_names = ["data"], reader_name = "b", scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
-    tle.pipe.reader_release %ring[%c0] {capacity = 4 : i32, field_names = ["data"], reader_name = "b", scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
+    %ring_pipe = tle.pipe.create %ring {capacity = 4 : i32, field_names = ["data"], readers = ["a", "b"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
+    tle.pipe.writer_acquire %ring_pipe, %ring[%c0, %phase] {capacity = 4 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
+    tle.pipe.writer_commit %ring_pipe, %ring[%c0] {capacity = 4 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
+    %closed_a = tle.pipe.reader_wait %ring_pipe, %ring[%c0, %phase] {capacity = 4 : i32, field_names = ["data"], reader_name = "a", scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
+    tle.pipe.reader_release %ring_pipe, %ring[%c0] {capacity = 4 : i32, field_names = ["data"], reader_name = "a", scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
+    %closed_b = tle.pipe.reader_wait %ring_pipe, %ring[%c0, %phase] {capacity = 4 : i32, field_names = ["data"], reader_name = "b", scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
+    tle.pipe.reader_release %ring_pipe, %ring[%c0] {capacity = 4 : i32, field_names = ["data"], reader_name = "b", scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
     tt.return
   }
 }
@@ -115,9 +117,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, ttg.targ
   tt.func @close_on_one_shot(%ring: !ttg.memdesc<1x128xf32, #shared, #smem, mutable>) {
     %c0 = arith.constant 0 : i32
     %phase = arith.constant false
-    tle.pipe.create %ring {capacity = 1 : i32, field_names = ["data"], one_shot = true, scope = "cta"} : !ttg.memdesc<1x128xf32, #shared, #smem, mutable>
+    %ring_pipe = tle.pipe.create %ring {capacity = 1 : i32, field_names = ["data"], one_shot = true, scope = "cta"} : !ttg.memdesc<1x128xf32, #shared, #smem, mutable>
     // expected-error @below {{does not support close on one_shot pipe}}
-    tle.pipe.writer_close %ring[%c0, %phase] {capacity = 1 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<1x128xf32, #shared, #smem, mutable>
+    tle.pipe.writer_close %ring_pipe, %ring[%c0, %phase] {capacity = 1 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<1x128xf32, #shared, #smem, mutable>
     tt.return
   }
 }
@@ -138,21 +140,21 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, ttg.targ
     %c1 = arith.constant 1 : i32
     %phase = arith.constant false
     // expected-error @below {{hands over between warp groups inside a loop}}
-    tle.pipe.create %ring {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+    %ring_pipe = tle.pipe.create %ring {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
     scf.for %i = %c0 to %n step %c1 : i32 {
-      ttg.warp_specialize(%ring)
+      ttg.warp_specialize(%ring, %ring_pipe)
       default {
-        tle.pipe.writer_acquire %ring[%c0, %phase] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
-        tle.pipe.writer_commit %ring[%c0] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+        tle.pipe.writer_acquire %ring_pipe, %ring[%c0, %phase] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+        tle.pipe.writer_commit %ring_pipe, %ring[%c0] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
         ttg.warp_yield
       }
-      partition0(%reader: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>) num_warps(4) {
+      partition0(%reader: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>, %ring_pipe_p: i32) num_warps(4) {
         %stage = arith.constant 0 : i32
         %parity = arith.constant false
-        %closed = tle.pipe.reader_wait %reader[%stage, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
-        tle.pipe.reader_release %reader[%stage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+        %closed = tle.pipe.reader_wait %ring_pipe_p, %reader[%stage, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+        tle.pipe.reader_release %ring_pipe_p, %reader[%stage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
         ttg.warp_return
-      } : (!ttg.memdesc<2x128xf32, #shared, #smem, mutable>) -> ()
+      } : (!ttg.memdesc<2x128xf32, #shared, #smem, mutable>, i32) -> ()
     }
     tt.return
   }
@@ -171,21 +173,24 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, ttg.targ
   tt.func @create_in_default_region(%ring: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>) {
     %c0 = arith.constant 0 : i32
     %phase = arith.constant false
-    ttg.warp_specialize(%ring)
+    // The reader's handle is a value it was handed, not this pipe's create:
+    // what the test is about is that the create cannot be its source.
+    %id = arith.constant 0 : i32
+    ttg.warp_specialize(%ring, %id)
     default {
       // expected-error @below {{is inside the warp_specialize that its readers run in}}
-      tle.pipe.create %ring {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
-      tle.pipe.writer_acquire %ring[%c0, %phase] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
-      tle.pipe.writer_commit %ring[%c0] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      %ring_pipe = tle.pipe.create %ring {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      tle.pipe.writer_acquire %ring_pipe, %ring[%c0, %phase] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      tle.pipe.writer_commit %ring_pipe, %ring[%c0] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
       ttg.warp_yield
     }
-    partition0(%reader: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>) num_warps(4) {
+    partition0(%reader: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>, %pipe: i32) num_warps(4) {
       %stage = arith.constant 0 : i32
       %parity = arith.constant false
-      %closed = tle.pipe.reader_wait %reader[%stage, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
-      tle.pipe.reader_release %reader[%stage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      %closed = tle.pipe.reader_wait %pipe, %reader[%stage, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      tle.pipe.reader_release %pipe, %reader[%stage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
       ttg.warp_return
-    } : (!ttg.memdesc<2x128xf32, #shared, #smem, mutable>) -> ()
+    } : (!ttg.memdesc<2x128xf32, #shared, #smem, mutable>, i32) -> ()
     tt.return
   }
 }
@@ -206,21 +211,21 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, ttg.targ
     %c1 = arith.constant 1 : i32
     %phase = arith.constant false
     // expected-error @below {{hands over between warp groups inside a loop; the hardware barriers and the shared-memory counters keep their state across executions}}
-    tle.pipe.create %buf {capacity = 1 : i32, field_names = ["data"], one_shot = true, scope = "cta"} : !ttg.memdesc<1x128xf32, #shared, #smem, mutable>
+    %buf_pipe = tle.pipe.create %buf {capacity = 1 : i32, field_names = ["data"], one_shot = true, scope = "cta"} : !ttg.memdesc<1x128xf32, #shared, #smem, mutable>
     scf.for %i = %c0 to %n step %c1 : i32 {
-      ttg.warp_specialize(%buf)
+      ttg.warp_specialize(%buf, %buf_pipe)
       default {
-        tle.pipe.writer_acquire %buf[%c0, %phase] {capacity = 1 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<1x128xf32, #shared, #smem, mutable>
-        tle.pipe.writer_commit %buf[%c0] {capacity = 1 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<1x128xf32, #shared, #smem, mutable>
+        tle.pipe.writer_acquire %buf_pipe, %buf[%c0, %phase] {capacity = 1 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<1x128xf32, #shared, #smem, mutable>
+        tle.pipe.writer_commit %buf_pipe, %buf[%c0] {capacity = 1 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<1x128xf32, #shared, #smem, mutable>
         ttg.warp_yield
       }
-      partition0(%reader: !ttg.memdesc<1x128xf32, #shared, #smem, mutable>) num_warps(4) {
+      partition0(%reader: !ttg.memdesc<1x128xf32, #shared, #smem, mutable>, %buf_pipe_p: i32) num_warps(4) {
         %stage = arith.constant 0 : i32
         %parity = arith.constant false
-        %closed = tle.pipe.reader_wait %reader[%stage, %parity] {capacity = 1 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<1x128xf32, #shared, #smem, mutable>
-        tle.pipe.reader_release %reader[%stage] {capacity = 1 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<1x128xf32, #shared, #smem, mutable>
+        %closed = tle.pipe.reader_wait %buf_pipe_p, %reader[%stage, %parity] {capacity = 1 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<1x128xf32, #shared, #smem, mutable>
+        tle.pipe.reader_release %buf_pipe_p, %reader[%stage] {capacity = 1 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<1x128xf32, #shared, #smem, mutable>
         ttg.warp_return
-      } : (!ttg.memdesc<1x128xf32, #shared, #smem, mutable>) -> ()
+      } : (!ttg.memdesc<1x128xf32, #shared, #smem, mutable>, i32) -> ()
     }
     tt.return
   }
@@ -239,31 +244,31 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, ttg.targ
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, ttg.target = "ppu:80", "ttg.threads-per-warp" = 32 : i32} {
   tt.func @endpoints_in_two_warp_specializes(%ring: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>) {
     // expected-error @below {{hands over to reader '' between warp groups that do not run at the same time}}
-    tle.pipe.create %ring {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+    %ring_pipe = tle.pipe.create %ring {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
     // expected-note @below {{the writer runs here}}
-    ttg.warp_specialize(%ring)
+    ttg.warp_specialize(%ring, %ring_pipe)
     default {
       ttg.warp_yield
     }
-    partition0(%writer: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>) num_warps(4) {
+    partition0(%writer: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>, %ring_pipe_p: i32) num_warps(4) {
       %stage = arith.constant 0 : i32
       %parity = arith.constant false
-      tle.pipe.writer_acquire %writer[%stage, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
-      tle.pipe.writer_commit %writer[%stage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      tle.pipe.writer_acquire %ring_pipe_p, %writer[%stage, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      tle.pipe.writer_commit %ring_pipe_p, %writer[%stage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
       ttg.warp_return
-    } : (!ttg.memdesc<2x128xf32, #shared, #smem, mutable>) -> ()
+    } : (!ttg.memdesc<2x128xf32, #shared, #smem, mutable>, i32) -> ()
     // expected-note @below {{this reader runs here}}
-    ttg.warp_specialize(%ring)
+    ttg.warp_specialize(%ring, %ring_pipe)
     default {
       ttg.warp_yield
     }
-    partition0(%reader: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>) num_warps(4) {
+    partition0(%reader: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>, %ring_pipe_p: i32) num_warps(4) {
       %stage = arith.constant 0 : i32
       %parity = arith.constant false
-      %closed = tle.pipe.reader_wait %reader[%stage, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
-      tle.pipe.reader_release %reader[%stage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      %closed = tle.pipe.reader_wait %ring_pipe_p, %reader[%stage, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      tle.pipe.reader_release %ring_pipe_p, %reader[%stage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
       ttg.warp_return
-    } : (!ttg.memdesc<2x128xf32, #shared, #smem, mutable>) -> ()
+    } : (!ttg.memdesc<2x128xf32, #shared, #smem, mutable>, i32) -> ()
     tt.return
   }
 }
@@ -280,7 +285,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, ttg.targ
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, ttg.target = "ppu:80", "ttg.threads-per-warp" = 32 : i32} {
   tt.func @duplicate_create(%ring: !ttg.memdesc<4x128xf32, #shared, #smem, mutable>) {
     // expected-note @below {{earlier pipe.create}}
-    tle.pipe.create %ring {capacity = 4 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
+    %ring_pipe = tle.pipe.create %ring {capacity = 4 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
     // expected-error @below {{duplicates an earlier pipe.create of the same capacity, scope, name and fields}}
     tle.pipe.create %ring {capacity = 4 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
     tt.return
@@ -302,22 +307,22 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, ttg.targ
     %stage = arith.constant 0 : i32
     %parity = arith.constant false
     // expected-error @below {{hands over to reader '' between warp groups that do not run at the same time}}
-    tle.pipe.create %ring {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+    %ring_pipe = tle.pipe.create %ring {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
     // expected-note @below {{the writer runs here}}
-    tle.pipe.writer_acquire %ring[%stage, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
-    tle.pipe.writer_commit %ring[%stage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+    tle.pipe.writer_acquire %ring_pipe, %ring[%stage, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+    tle.pipe.writer_commit %ring_pipe, %ring[%stage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
     // expected-note @below {{this reader runs here}}
-    ttg.warp_specialize(%ring)
+    ttg.warp_specialize(%ring, %ring_pipe)
     default {
       ttg.warp_yield
     }
-    partition0(%reader: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>) num_warps(4) {
+    partition0(%reader: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>, %ring_pipe_p: i32) num_warps(4) {
       %rstage = arith.constant 0 : i32
       %rparity = arith.constant false
-      %closed = tle.pipe.reader_wait %reader[%rstage, %rparity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
-      tle.pipe.reader_release %reader[%rstage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      %closed = tle.pipe.reader_wait %ring_pipe_p, %reader[%rstage, %rparity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      tle.pipe.reader_release %ring_pipe_p, %reader[%rstage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
       ttg.warp_return
-    } : (!ttg.memdesc<2x128xf32, #shared, #smem, mutable>) -> ()
+    } : (!ttg.memdesc<2x128xf32, #shared, #smem, mutable>, i32) -> ()
     tt.return
   }
 }
@@ -338,27 +343,27 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, ttg.targ
     %c1 = arith.constant 1 : i32
     %parity = arith.constant false
     // expected-note @below {{pipe created here}}
-    tle.pipe.create %ring {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
-    ttg.warp_specialize(%ring, %n)
+    %ring_pipe = tle.pipe.create %ring {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+    ttg.warp_specialize(%ring, %n, %ring_pipe)
     default {
       scf.for %i = %c0 to %n step %c1 : i32 {
-        tle.pipe.writer_acquire %ring[%c0, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
-        tle.pipe.writer_commit %ring[%c0] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+        tle.pipe.writer_acquire %ring_pipe, %ring[%c0, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+        tle.pipe.writer_commit %ring_pipe, %ring[%c0] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
         // expected-error @below {{closes the pipe inside a loop the pipe is created outside of}}
-        tle.pipe.writer_close %ring[%c1, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+        tle.pipe.writer_close %ring_pipe, %ring[%c1, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
       }
       ttg.warp_yield
     }
-    partition0(%reader: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>, %rn: i32) num_warps(4) {
+    partition0(%reader: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>, %rn: i32, %ring_pipe_p: i32) num_warps(4) {
       %rc0 = arith.constant 0 : i32
       %rc1 = arith.constant 1 : i32
       %rparity = arith.constant false
       scf.for %i = %rc0 to %rn step %rc1 : i32 {
-        %closed = tle.pipe.reader_wait %reader[%rc0, %rparity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
-        tle.pipe.reader_release %reader[%rc0] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+        %closed = tle.pipe.reader_wait %ring_pipe_p, %reader[%rc0, %rparity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+        tle.pipe.reader_release %ring_pipe_p, %reader[%rc0] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
       }
       ttg.warp_return
-    } : (!ttg.memdesc<2x128xf32, #shared, #smem, mutable>, i32) -> ()
+    } : (!ttg.memdesc<2x128xf32, #shared, #smem, mutable>, i32, i32) -> ()
     tt.return
   }
 }
@@ -378,22 +383,22 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, ttg.targ
   tt.func @commit_after_warp_specialize(%ring: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>) {
     %stage = arith.constant 0 : i32
     %parity = arith.constant false
-    tle.pipe.create %ring {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+    %ring_pipe = tle.pipe.create %ring {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
     // expected-note @below {{the other endpoints run here}}
-    ttg.warp_specialize(%ring)
+    ttg.warp_specialize(%ring, %ring_pipe)
     default {
-      tle.pipe.writer_acquire %ring[%stage, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      tle.pipe.writer_acquire %ring_pipe, %ring[%stage, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
       ttg.warp_yield
     }
-    partition0(%reader: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>) num_warps(4) {
+    partition0(%reader: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>, %ring_pipe_p: i32) num_warps(4) {
       %rstage = arith.constant 0 : i32
       %rparity = arith.constant false
-      %closed = tle.pipe.reader_wait %reader[%rstage, %rparity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
-      tle.pipe.reader_release %reader[%rstage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      %closed = tle.pipe.reader_wait %ring_pipe_p, %reader[%rstage, %rparity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      tle.pipe.reader_release %ring_pipe_p, %reader[%rstage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
       ttg.warp_return
-    } : (!ttg.memdesc<2x128xf32, #shared, #smem, mutable>) -> ()
+    } : (!ttg.memdesc<2x128xf32, #shared, #smem, mutable>, i32) -> ()
     // expected-error @below {{runs outside the warp_specialize that holds the other endpoints of its pipe}}
-    tle.pipe.writer_commit %ring[%stage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+    tle.pipe.writer_commit %ring_pipe, %ring[%stage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
     tt.return
   }
 }
@@ -411,22 +416,22 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, ttg.targ
   tt.func @release_after_warp_specialize(%ring: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>) {
     %stage = arith.constant 0 : i32
     %parity = arith.constant false
-    tle.pipe.create %ring {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+    %ring_pipe = tle.pipe.create %ring {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
     // expected-note @below {{the other endpoints run here}}
-    ttg.warp_specialize(%ring)
+    ttg.warp_specialize(%ring, %ring_pipe)
     default {
-      %closed = tle.pipe.reader_wait %ring[%stage, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      %closed = tle.pipe.reader_wait %ring_pipe, %ring[%stage, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
       ttg.warp_yield
     }
-    partition0(%writer: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>) num_warps(4) {
+    partition0(%writer: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>, %ring_pipe_p: i32) num_warps(4) {
       %wstage = arith.constant 0 : i32
       %wparity = arith.constant false
-      tle.pipe.writer_acquire %writer[%wstage, %wparity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
-      tle.pipe.writer_commit %writer[%wstage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      tle.pipe.writer_acquire %ring_pipe_p, %writer[%wstage, %wparity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      tle.pipe.writer_commit %ring_pipe_p, %writer[%wstage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
       ttg.warp_return
-    } : (!ttg.memdesc<2x128xf32, #shared, #smem, mutable>) -> ()
+    } : (!ttg.memdesc<2x128xf32, #shared, #smem, mutable>, i32) -> ()
     // expected-error @below {{runs outside the warp_specialize that holds the other endpoints of its pipe}}
-    tle.pipe.reader_release %ring[%stage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+    tle.pipe.reader_release %ring_pipe, %ring[%stage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
     tt.return
   }
 }
@@ -445,24 +450,24 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, ttg.targ
   tt.func @commit_in_another_warp_specialize(%ring: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>) {
     %stage = arith.constant 0 : i32
     %parity = arith.constant false
-    tle.pipe.create %ring {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+    %ring_pipe = tle.pipe.create %ring {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
     // expected-note @below {{the other endpoints run here}}
-    ttg.warp_specialize(%ring)
+    ttg.warp_specialize(%ring, %ring_pipe)
     default {
-      tle.pipe.writer_acquire %ring[%stage, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      tle.pipe.writer_acquire %ring_pipe, %ring[%stage, %parity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
       ttg.warp_yield
     }
-    partition0(%reader: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>) num_warps(4) {
+    partition0(%reader: !ttg.memdesc<2x128xf32, #shared, #smem, mutable>, %ring_pipe_p: i32) num_warps(4) {
       %rstage = arith.constant 0 : i32
       %rparity = arith.constant false
-      %closed = tle.pipe.reader_wait %reader[%rstage, %rparity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
-      tle.pipe.reader_release %reader[%rstage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      %closed = tle.pipe.reader_wait %ring_pipe_p, %reader[%rstage, %rparity] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      tle.pipe.reader_release %ring_pipe_p, %reader[%rstage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
       ttg.warp_return
-    } : (!ttg.memdesc<2x128xf32, #shared, #smem, mutable>) -> ()
+    } : (!ttg.memdesc<2x128xf32, #shared, #smem, mutable>, i32) -> ()
     ttg.warp_specialize()
     default {
       // expected-error @below {{runs outside the warp_specialize that holds the other endpoints of its pipe}}
-      tle.pipe.writer_commit %ring[%stage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
+      tle.pipe.writer_commit %ring_pipe, %ring[%stage] {capacity = 2 : i32, field_names = ["data"], scope = "cta"} : !ttg.memdesc<2x128xf32, #shared, #smem, mutable>
       ttg.warp_yield
     } : () -> ()
     tt.return
