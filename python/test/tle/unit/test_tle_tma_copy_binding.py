@@ -65,6 +65,7 @@ def _round_trip_kernel():
     _round_trip_with_binding(descriptor, shared)
 
 
+@pytest.mark.skip_if_tle_unsupported("gpu.reinterpret_tensor_map")
 def test_tma_binding_keyword_load_and_three_argument_store():
     module = run_parser(_round_trip_kernel, kwargs={"num_warps": 4}, target=GPUTarget("cuda", 90, 32))
     load, store = [line for line in module.str_nodebug().splitlines() if "ttg.tma_copy" in line]
