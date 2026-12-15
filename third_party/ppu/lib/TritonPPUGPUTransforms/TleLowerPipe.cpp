@@ -1623,6 +1623,22 @@ public:
         for (Operation *op : pipe.ops)
           lowering.lower(op);
       }
+      // The handle is virtual on PPU: every op of the pipe is a barrier or a
+      // counter by now. A warp_specialize that captured the handle to hand it
+      // to its writer partition still lists it as an operand, and the
+      // partition reads it nowhere after the lowering. Give that operand a
+      // value of its own so that the create does not outlive its use.
+      Value handle = pipe.create.getIdentity();
+      if (!handle.use_empty()) {
+        for (Operation *user : handle.getUsers())
+          assert(isa<ttg::WarpSpecializeOp>(user) &&
+                 "a pipe op outlived its lowering");
+        OpBuilder builder(pipe.create);
+        Value unused =
+            arith::ConstantIntOp::create(builder, pipe.create.getLoc(), 0, 32)
+                .getResult();
+        handle.replaceAllUsesWith(unused);
+      }
       pipe.create.erase();
     }
 #endif
