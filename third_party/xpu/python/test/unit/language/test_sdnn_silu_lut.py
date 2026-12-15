@@ -21,7 +21,7 @@ def test_sdnn_silu_lut():
 
     x = torch.linspace(-3.0, 3.0, 65536, dtype=torch.float32, device="cuda")
     out = torch.full_like(x, float("nan"))
-    _silu_kernel[(8,)](x, out, BLOCK=8192, num_warps=8, num_stages=1, is_sdnn=True)
+    _silu_kernel[(8, )](x, out, BLOCK=8192, num_warps=8, num_stages=1, is_sdnn=True)
     torch.cuda.synchronize()
     max_abs_error = (out - torch.nn.functional.silu(x)).abs().max().item()
     assert max_abs_error < 3e-4, max_abs_error
