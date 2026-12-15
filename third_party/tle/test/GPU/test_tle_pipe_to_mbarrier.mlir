@@ -80,6 +80,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK-LABEL: @pipe_cpasync_to_mbarrier
   // CHECK-NOT: nvws.
   // CHECK: ttng.wait_barrier {{.*}} {async_task_id = array<i32: 0>}
+  // CHECK-NEXT: ttg.local_barrier {async_task_id = array<i32: 0>}
   // CHECK: ttng.async_copy_mbarrier_arrive {{.*}} {async_task_id = array<i32: 0>, noIncrement}
   // CHECK: ttng.wait_barrier {{.*}} {async_task_id = array<i32: 1>}
   tt.func @pipe_cpasync_to_mbarrier(%a: !ttg.memdesc<2x16xf16, #shared, #smem, mutable>) {
@@ -159,6 +160,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK: ttg.local_alloc : () -> !ttg.memdesc<1x1xi64
   // CHECK: ttng.init_barrier {{.*}}, 1
   // CHECK-NOT: ttng.init_barrier {{.*}}, 128
+  // CHECK-NOT: ttg.local_barrier
   // CHECK: ttng.barrier_expect {{.*}}, 8192
   // CHECK: ttng.async_tma_copy_global_to_local
   // CHECK: ttng.wait_barrier {{.*}} {async_task_id = array<i32: 1>}

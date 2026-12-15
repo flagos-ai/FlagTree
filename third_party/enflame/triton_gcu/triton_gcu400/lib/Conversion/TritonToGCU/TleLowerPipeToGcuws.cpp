@@ -28,6 +28,7 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/DenseMap.h"
@@ -767,8 +768,44 @@ public:
       opsToErase.push_back(closeOp);
     });
 
-    for (auto it = opsToErase.rbegin(); it != opsToErase.rend(); ++it)
+    // Erase the lifecycle ops first (uses before defs): they reference both
+    // the pipe.create results and the partition-region arguments that carry
+    // the pipe handles, so they must be gone before the captures can be
+    // pruned and the create ops erased.
+    SmallVector<Operation *> createOps;
+    SmallVector<Operation *> lifecycleOps;
+    for (Operation *op : opsToErase)
+      (isa<tle::PipeCreateOp>(op) ? createOps : lifecycleOps).push_back(op);
+    for (auto it = lifecycleOps.rbegin(); it != lifecycleOps.rend(); ++it)
       (*it)->erase();
+
+    // Pipe identities are explicit warp-specialize captures so lifecycle ops
+    // in isolated partition regions retain structural instance identity. Once
+    // those ops are lowered, remove their dead block arguments and captures
+    // before erasing the defining pipe.create ops (mirrors the NVWS lowering).
+    RewritePatternSet patterns(&getContext());
+    ttg::WarpSpecializeOp::getCanonicalizationPatterns(patterns, &getContext());
+    SmallVector<Operation *> warpSpecializations;
+    mod.walk(
+        [&](ttg::WarpSpecializeOp ws) { warpSpecializations.push_back(ws); });
+    GreedyRewriteConfig config;
+    config.setStrictness(GreedyRewriteStrictness::ExistingOps);
+    if (failed(applyOpPatternsGreedily(
+            warpSpecializations, FrozenRewritePatternSet(std::move(patterns)),
+            config))) {
+      mod.emitError("failed to canonicalize lowered pipe captures");
+      signalPassFailure();
+      return;
+    }
+
+    for (Operation *op : createOps) {
+      if (!op->use_empty()) {
+        op->emitError("pipe.create still has uses after lowering pipe ops");
+        signalPassFailure();
+        return;
+      }
+      op->erase();
+    }
 
     LDBG("Lowered " << pipeStates.size() << " pipe(s) to GCUWS");
 #endif // ENABLE_TLE

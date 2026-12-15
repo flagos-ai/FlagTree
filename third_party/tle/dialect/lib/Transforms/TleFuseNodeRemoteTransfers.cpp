@@ -323,9 +323,12 @@ getUnsupportedLoadOptionsReason(tt::LoadOp load) {
            "volatile semantics; omit cache_modifier and eviction_policy and "
            "use volatile=False";
 
+#if !defined(TRITON_MTHREADS_BACKEND)
+  // mthreads Triton's LoadOp does not carry flagtree_hints.
   if (!load.getFlagtreeHints().empty())
     return "the FlagCX node transfer does not support load hints; omit the "
            "hints and use a plain tl.load";
+#endif
   return std::nullopt;
 }
 

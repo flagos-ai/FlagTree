@@ -7,12 +7,16 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/InliningUtils.h"
 #include "tle/dialect/include/Transforms/TransformAttrs.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#ifdef USE_MACA
+#include "triton/Dialect/TritonGPU/IR/AsyncGroup.h"
+#endif
 
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "llvm/ADT/DenseMap.h"
@@ -359,6 +363,11 @@ convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
          {"musa_tle.auto_shared_layout", "hcu.auto_shared_layout"})
       if (Attribute layout = op->getAttr(attr))
         alloc->setAttr(attr, layout);
+#ifdef USE_MACA
+    // Keep explicit layouts fixed during shared layout optimization.
+    if (!op->hasAttr("metax.auto_shared_layout"))
+      alloc->setAttr("tle.gpu_layout", memDescType->getEncoding());
+#endif
     mapped[op.getResult()] = alloc;
     eraseOps.push_back(op);
     return WalkResult::advance();
@@ -621,13 +630,53 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
     }
 
     if (auto op = dyn_cast<tile::CopyOp>(operation)) {
+#ifdef USE_MACA
+      if (op->hasAttr("tle.async") &&
+          isa<tile::BufType>(op.getDst().getType())) {
+        if (op.getOther()) {
+          op.emitError("MetaX async copy supports implicit zero fill only");
+          failedConversion = true;
+          return;
+        }
+        auto dst = lookupBuffer(op, op.getDst(), mapped);
+        if (failed(dst) ||
+            failed(checkCopy(op, op.getSrc(),
+                             cast<ttg::MemDescType>((*dst).getType())))) {
+          failedConversion = true;
+          return;
+        }
+        builder.setInsertionPoint(op);
+        auto loc = op.getLoc();
+        auto type =
+            cast<RankedTensorType>(getPointeeValueType(op.getSrc().getType()));
+        auto mask = op.getMask();
+        if (!mask) {
+          auto maskType = type.clone(builder.getI1Type());
+          mask = builder.create<arith::ConstantOp>(
+              loc, DenseElementsAttr::get(maskType, builder.getBoolAttr(true)));
+        }
+        auto zero =
+            builder.create<arith::ConstantOp>(loc, builder.getZeroAttr(type));
+        auto copy = builder.create<ttg::AsyncCopyGlobalToLocalOp>(
+            loc, op.getSrc(), *dst, mask, zero, triton::CacheModifier::NONE,
+            triton::EvictionPolicy::NORMAL, /*isVolatile=*/false,
+            /*intrinsic=*/true);
+        copy->setAttr(metax::kExplicitAsyncGroup, builder.getUnitAttr());
+        eraseOps.push_back(op);
+        return;
+      }
+#endif
+#ifndef FLAGTREE_COMMON_IR_MASKED_COPY
       if (op->getNumOperands() != 2) {
         op.emitError("masked tile.copy is not supported by this lowering");
         failedConversion = true;
         return;
       }
+#endif
       Value src = op.getSrc();
       Value dst = op.getDst();
+      Value mask = op.getMask();
+      Value other = op.getOther();
       if (isa<tile::BufType>(src.getType())) {
         auto converted = lookupBuffer(op, src, mapped);
         if (failed(converted)) {
@@ -651,7 +700,7 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
           failedConversion = true;
           return;
         }
-        if (enableAsyncCopy || op->hasAttr("tle.async")) {
+        if (!mask && (enableAsyncCopy || op->hasAttr("tle.async"))) {
           auto copy = builder.create<ttg::AsyncCopyGlobalToLocalOp>(
               op.getLoc(), src, dst, Value(), Value(),
               triton::CacheModifier::NONE, triton::EvictionPolicy::NORMAL,
@@ -663,15 +712,24 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
           // explicit so later GPU passes can reason about shared-memory reads.
           builder.create<ttg::AsyncWaitOp>(op.getLoc(), commit.getResult(), 0);
         } else {
+          if (mask && !other) {
+            Type valueType = getPointeeValueType(src.getType());
+            other = builder.create<arith::ConstantOp>(
+                op.getLoc(), valueType,
+                cast<TypedAttr>(builder.getZeroAttr(valueType)));
+          }
           Value value = builder.create<triton::LoadOp>(
-              op.getLoc(), src, triton::CacheModifier::NONE,
+              op.getLoc(), src, mask, other, triton::CacheModifier::NONE,
               triton::EvictionPolicy::NORMAL, false);
           [[maybe_unused]] auto store =
               builder.create<ttg::LocalStoreOp>(op.getLoc(), value, dst);
           store->setAttr(tle::kTleCommonIRDescriptorStoreAttr,
                          builder.getUnitAttr());
 #ifdef FLAGTREE_COMMON_IR_MTHREADS
-          store->setAttr("musa_tle.commonir_copy", builder.getUnitAttr());
+          // MUSA async copies fill masked lanes with zero bits.
+          if (!op.getOther() || matchPattern(other, m_Zero()) ||
+              matchPattern(other, m_PosZeroFloat()))
+            store->setAttr("musa_tle.commonir_copy", builder.getUnitAttr());
 #endif
         }
       } else if (isa<ttg::MemDescType>(src.getType()) &&
@@ -688,7 +746,7 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
         }
         Value value =
             builder.create<ttg::LocalLoadOp>(op.getLoc(), valueType, src);
-        builder.create<triton::StoreOp>(op.getLoc(), dst, value,
+        builder.create<triton::StoreOp>(op.getLoc(), dst, value, mask,
                                         triton::CacheModifier::NONE,
                                         triton::EvictionPolicy::NORMAL);
       } else {
@@ -833,6 +891,11 @@ public:
     bool hasRemainingGpuTileOps = false;
     module.walk([&](Operation *op) {
       if (op->getName().getDialectNamespace() == "tile") {
+#ifdef USE_MACA
+        // The TTIR-to-TTGIR pass consumes this hint when it assigns encodings.
+        if (isa<tile::SetLayoutOp>(op))
+          return;
+#endif
         op->emitError("was not eliminated by GPU TileIR conversion");
         hasRemainingGpuTileOps = true;
         return;

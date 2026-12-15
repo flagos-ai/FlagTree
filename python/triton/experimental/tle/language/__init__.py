@@ -65,7 +65,13 @@ from .distributed import (
     sharding,
 )
 from . import communication
-from .communication import allocate_dist_tensor, get_mem_pool, init_communicator, cleanup_communicator, device_type
+from .communication import (
+    allocate_dist_tensor,
+    get_mem_pool,
+    init_communicator,
+    cleanup_communicator,
+    device_type,
+)
 from triton._flagtree_backend import FLAGTREE_BACKEND
 
 if FLAGTREE_BACKEND == "ascend":
@@ -197,5 +203,30 @@ from .gpu import range
 
 if TYPE_CHECKING:
     from triton.experimental.tle.language.gpu.semantic import TLESemantic as TLESemantic
+
+# Custom C-interoperable struct/array types.
+from .custom_types import (
+    StructView,
+    array_pointer,
+    from_device,
+    parse_signature,
+    struct_pointer,
+    struct_ptr,
+    struct_signature,
+    struct_type,
+    to_device,
+)
+
+__all__.extend([
+    "StructView",
+    "array_pointer",
+    "from_device",
+    "parse_signature",
+    "struct_pointer",
+    "struct_ptr",
+    "struct_signature",
+    "struct_type",
+    "to_device",
+])
 
 __all__.append("range")
