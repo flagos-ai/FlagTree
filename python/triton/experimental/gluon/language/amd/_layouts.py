@@ -36,7 +36,9 @@ __all__ = [
 
 def _default_mmac_layout():
     from triton._C.libtriton import gluon_ir
-    return gluon_ir.get_amd_mfma_default_mmac_layout()
+    get_default = getattr(gluon_ir, "get_amd_mfma_default_mmac_layout", None)
+    # Backends using the original MFMA builder have a single ownership layout.
+    return 0 if get_default is None else get_default()
 
 
 @dataclass(frozen=True)
