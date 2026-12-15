@@ -432,6 +432,22 @@ def test_alt_transpose_isomorphism_on_device(start, transpose, waves):
     torch.testing.assert_close(output, source[start:start + 32], rtol=0, atol=0)
 
 
+def test_mfma_layout_with_original_builder(monkeypatch):
+    from triton.experimental.gluon.language.amd import AMDMFMALayout
+
+    monkeypatch.delattr(libtriton.gluon_ir, "get_amd_mfma_default_mmac_layout", raising=False)
+    layout = AMDMFMALayout(1, [32, 32, 8], True, [2, 2])
+
+    class OriginalBuilder:
+
+        def get_amd_mfma_layout(self, version, waves, shape, transposed, cga, tiles, width):
+            return version, waves, shape, transposed, cga, tiles, width
+
+    assert layout.mmac_layout == 0
+    assert layout.mangle() == "MFMA_1_32_32_8_True_2_2_32_1_1__MFMA"
+    assert layout._to_ir(OriginalBuilder()) == (1, [2, 2], [32, 32, 8], True, [], [1, 1], 32)
+
+
 def test_paired_mmac_layout_roundtrip():
     from triton.experimental.gluon.language.amd import AMDMFMALayout
     context = libtriton.ir.context()
