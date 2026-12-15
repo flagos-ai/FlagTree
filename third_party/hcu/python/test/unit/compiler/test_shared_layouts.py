@@ -35,10 +35,14 @@ def _auto_shared_layout_frontend_alloc(C, MODE: tl.constexpr):
 
 @pytest.mark.parametrize("backend_name", ["", "nvidia", "hcu"])
 @pytest.mark.parametrize("mode", [0, 1, 2])
-def test_allocator_policy_does_not_require_runtime_device_discovery(monkeypatch, backend_name, mode):
+@pytest.mark.parametrize("common_ir", [False, True])
+def test_allocator_policy_does_not_require_runtime_device_discovery(monkeypatch, backend_name, mode, common_ir):
     import triton._flagtree_backend as configured
     from triton.compiler.code_generator import CodeGenerator
     from triton.experimental.tle.language.gpu import semantic as tle_semantic
+
+    if common_ir and not tle_semantic.COMMON_IR_ENABLED:
+        pytest.skip("requires CommonIR support")
 
     def unexpected_device_discovery():
         raise AssertionError("Shared allocator must not discover an active GPU")
@@ -48,7 +52,7 @@ def test_allocator_policy_does_not_require_runtime_device_discovery(monkeypatch,
     monkeypatch.setattr(CodeGenerator, "_get_tle_backend_name", lambda self: "hcu")
     monkeypatch.setattr(configured, "FLAGTREE_BACKEND", backend_name)
     monkeypatch.setattr(configured, "get_active_backend_name", unexpected_device_discovery, raising=False)
-    monkeypatch.setattr(tle_semantic, "COMMON_IR_ENABLED", False)
+    monkeypatch.setattr(tle_semantic, "COMMON_IR_ENABLED", common_ir)
     context = libtriton.ir.context()
     libtriton.ir.load_dialects(context)
     target = GPUTarget("hip", "gfx936", 64)

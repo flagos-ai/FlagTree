@@ -128,10 +128,11 @@ def test_pipelined_loads_are_not_copied_twice(monkeypatch, block_ptr, global_asy
 
 
 @pytest.mark.parametrize("copy,policy", [(False, -1), (False, 0), (False, 1), (True, -1)])
-def test_global_to_local_store_policy(monkeypatch, copy, policy):
-    # This stage implements direct staging through local pointers. CommonIR
-    # descriptor-store fusion is introduced with warp specialization.
-    monkeypatch.setattr(tle_semantic, "COMMON_IR_ENABLED", False)
+@pytest.mark.parametrize("common_ir", [False, True])
+def test_global_to_local_store_policy(monkeypatch, copy, policy, common_ir):
+    if common_ir and not tle_semantic.COMMON_IR_ENABLED:
+        pytest.skip("requires CommonIR support")
+    monkeypatch.setattr(tle_semantic, "COMMON_IR_ENABLED", common_ir)
     captured = []
 
     def capture(mod, metadata, opts):
