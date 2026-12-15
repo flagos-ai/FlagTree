@@ -36,6 +36,8 @@ class PhysicalSharedRegions {
   llvm::DenseMap<Value, std::optional<Region>> regions;
   static constexpr uint64_t PointBudget = uint64_t(1) << 20;
   static constexpr uint64_t ModulePointBudget = 8 * PointBudget;
+  uint64_t producerBudget = ModulePointBudget;
+  llvm::DenseMap<std::pair<Value, unsigned>, bool> contiguousViews;
 
   static std::optional<unsigned> elementBytes(MD type) {
     auto elem = type.getElementType();
@@ -379,11 +381,23 @@ public:
   }
   // Producer eligibility needs each possible view to be a contiguous actual
   // byte interval, rather than treating the union of ring slots as one view.
-  bool contiguousAligned(Value source, unsigned alignment) const {
+  bool contiguousAligned(Value source, unsigned alignment) {
+    auto [entry, inserted] = contiguousViews.try_emplace({source, alignment});
+    if (inserted && producerBudget) {
+      uint64_t limit = std::min(producerBudget, PointBudget);
+      uint64_t budget = limit;
+      entry->second = proveContiguousAlignment(source, alignment, budget);
+      producerBudget -= limit - budget;
+    }
+    return entry->second;
+  }
+
+private:
+  bool proveContiguousAlignment(Value source, unsigned alignment,
+                                uint64_t &budget) const {
     auto type = dyn_cast<MD>(source.getType());
     if (!ordinary(type) || !alignment)
       return false;
-    uint64_t budget = PointBudget;
     auto states = views(source, 0, budget);
     auto count = logicalElements(type);
     if (!states || !count || states->empty())
@@ -403,6 +417,8 @@ public:
     }
     return true;
   }
+
+public:
   bool disjoint(Operation *before, Operation *after) const {
     auto a = accesses.find(before), b = accesses.find(after);
     if (a == accesses.end() || b == accesses.end() || a->second == b->second)
