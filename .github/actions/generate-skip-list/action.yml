@@ -1,0 +1,145 @@
+# Copyright 2025-     FlagOS Contributors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+name: 'Generate FlagGems Skip List'
+description: >-
+  Run generate_skip_list.py to detect cascade-failure and flaky operators and
+  emit a FlagGems skip list. Thin wrapper whose real purpose is to make the
+  scripts available to every branch: the generator lives next to
+  ci_run_tests.py under run-flaggems-test/assets/ci/, and this action resolves
+  it through $GITHUB_ACTION_PATH, which points at the ref in `uses:` rather
+  than the branch under test. A branch with no .github/actions/ of its own
+  (triton_v3.5.x) therefore needs no copy of either script.
+
+inputs:
+  backend:
+    description: 'Backend name; sets FLAGTREE_BACKEND and names the output YAML'
+    required: true
+  repo-kind:
+    description: "Operator library: 'flaggems' or 'flaggems-vllm'"
+    required: false
+    default: 'flaggems'
+  work-dir:
+    description: 'Directory for the clone and this run output'
+    required: true
+  gpus:
+    description: 'GPU ids, comma-separated'
+    required: true
+  flaggems-ref:
+    description: 'FlagGems tag/branch to clone'
+    required: true
+  flaggems-url:
+    description: 'FlagGems git URL'
+    required: false
+    default: 'https://github.com/flagos-ai/FlagGems.git'
+  flaggems-vllm-ref:
+    description: 'FlagGems-vllm tag/branch; required when repo-kind is flaggems-vllm'
+    required: false
+    default: ''
+  flaggems-vllm-url:
+    description: 'FlagGems-vllm git URL'
+    required: false
+    default: 'https://github.com/flagos-ai/FlagGems-vllm.git'
+  pre-command:
+    description: >-
+      Shell snippet sourced before every test round. Needed by backends whose
+      triton driver reads environment at import time (tsingmicro reads
+      TX8_DEPS_ROOT, iluvatar needs its corex libs); mirrors the gems-test
+      template's flaggems-pre-command. Empty for most backends.
+    required: false
+    default: ''
+  window-size:
+    required: false
+    default: '10'
+  window-threshold:
+    required: false
+    default: '0.8'
+  flaky-rounds:
+    required: false
+    default: '20'
+  max-detection-rounds:
+    required: false
+    default: '60'
+
+runs:
+  using: "composite"
+  steps:
+    - name: Generate skip list
+      shell: bash
+      env:
+        BACKEND: ${{ inputs.backend }}
+        REPO_KIND: ${{ inputs.repo-kind }}
+        WORK_DIR: ${{ inputs.work-dir }}
+        GPUS: ${{ inputs.gpus }}
+        FLAGGEMS_REF: ${{ inputs.flaggems-ref }}
+        FLAGGEMS_URL: ${{ inputs.flaggems-url }}
+        FLAGGEMS_VLLM_REF: ${{ inputs.flaggems-vllm-ref }}
+        FLAGGEMS_VLLM_URL: ${{ inputs.flaggems-vllm-url }}
+        PRE_COMMAND: ${{ inputs.pre-command }}
+        WINDOW_SIZE: ${{ inputs.window-size }}
+        WINDOW_THRESHOLD: ${{ inputs.window-threshold }}
+        FLAKY_ROUNDS: ${{ inputs.flaky-rounds }}
+        MAX_DETECTION_ROUNDS: ${{ inputs.max-detection-rounds }}
+      run: |
+        set -x
+        # The scripts ship with this action, so they exist once for every
+        # branch: $GITHUB_ACTION_PATH resolves under the ref in `uses:`, not
+        # the branch under test. generate_skip_list.py finds ci_run_tests.py
+        # beside itself, so --runner-script is not needed.
+        SCRIPT="${GITHUB_ACTION_PATH}/../run-flaggems-test/assets/ci/generate_skip_list.py"
+        if [ ! -f "$SCRIPT" ]; then
+          echo "::error::generate_skip_list.py not found at $SCRIPT"
+          exit 1
+        fi
+
+        # Start clean: an earlier run's state.json would otherwise be picked up
+        # and the rounds continued instead of regenerated.
+        if [ -e "$WORK_DIR" ]; then
+          echo "Removing existing work dir: $WORK_DIR"
+          rm -rf "$WORK_DIR"
+        fi
+
+        EXTRA_ARGS=()
+        if [ "$REPO_KIND" = "flaggems-vllm" ]; then
+          if [ -z "$FLAGGEMS_VLLM_REF" ]; then
+            echo "::error::repo-kind is flaggems-vllm but flaggems-vllm-ref is empty."
+            exit 1
+          fi
+          EXTRA_ARGS+=(--flaggems-vllm-ref "$FLAGGEMS_VLLM_REF")
+          EXTRA_ARGS+=(--flaggems-vllm-url "$FLAGGEMS_VLLM_URL")
+        fi
+
+        if [ -n "$PRE_COMMAND" ]; then
+          EXTRA_ARGS+=(--pre-command "$PRE_COMMAND")
+        fi
+
+        python3 "$SCRIPT" \
+          --backend "$BACKEND" \
+          --repo-kind "$REPO_KIND" \
+          --flaggems-ref "$FLAGGEMS_REF" \
+          --flaggems-url "$FLAGGEMS_URL" \
+          "${EXTRA_ARGS[@]}" \
+          --work-dir "$WORK_DIR" \
+          --gpus "$GPUS" \
+          --first-parameter-only \
+          --window-size "$WINDOW_SIZE" \
+          --window-threshold "$WINDOW_THRESHOLD" \
+          --flaky-rounds "$FLAKY_ROUNDS" \
+          --max-detection-rounds "$MAX_DETECTION_ROUNDS"

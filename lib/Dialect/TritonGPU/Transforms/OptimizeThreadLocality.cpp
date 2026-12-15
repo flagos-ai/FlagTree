@@ -35,9 +35,15 @@
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#if defined(__TLE__) || defined(__ILUVATAR_TLE__)
+#include "triton/Dialect/TritonGPU/IR/ExplicitLayout.h"
+#endif
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
+#ifdef __TLE__
+#include "tle/dialect/include/Analysis/GatherLayout.h"
+#endif
 
 namespace mlir {
 namespace triton {
@@ -47,6 +53,13 @@ namespace gpu {
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h.inc"
 
 namespace {
+#if defined(__TLE__) || defined(__ILUVATAR_TLE__)
+static bool hasTleLayoutHint(Operation *op) {
+  return op->hasAttr("tle.explicit_memory_encoding") ||
+         llvm::any_of(op->getResults(), getTleLayoutHint);
+}
+#endif
+
 // Change the destination layout of reshape ops allowing reorder when used by a
 // reduction in order to minimize the amount of cross thread communication for
 // the reduction.
@@ -56,6 +69,10 @@ struct OptimizeReshapeLayoutPattern : public OpRewritePattern<ReshapeOp> {
 
   LogicalResult matchAndRewrite(ReshapeOp viewOp,
                                 PatternRewriter &rewriter) const override {
+#if defined(__TLE__) || defined(__ILUVATAR_TLE__)
+    if (hasTleLayoutHint(viewOp))
+      return failure();
+#endif
     if (!viewOp.getAllowReorder())
       return failure();
     std::optional<int> reductionAxis;
@@ -253,8 +270,18 @@ struct OptimizeGatherLayoutPattern : public mlir::OpRewritePattern<GatherOp> {
 
   LogicalResult matchAndRewrite(GatherOp op,
                                 PatternRewriter &rewriter) const override {
+#if defined(__TLE__) || defined(__ILUVATAR_TLE__)
+    if (hasTleLayoutHint(op))
+      return failure();
+#endif
     if (op.getEfficientLayout())
       return failure();
+#ifdef __TLE__
+    if (tle::hasUniformWarpLocalGather(op)) {
+      rewriter.modifyOpInPlace(op, [&] { op.setEfficientLayout(true); });
+      return success();
+    }
+#endif
     return setOptimizedGatherLayout(op, rewriter);
   }
 };
@@ -306,6 +333,10 @@ class TritonGPUOptimizeThreadLocalityPass
       if (!reduce->hasOneUse())
         return;
       Operation *user = *(reduce->getUsers().begin());
+#if defined(__TLE__) || defined(__ILUVATAR_TLE__)
+      if (hasTleLayoutHint(reduce) || hasTleLayoutHint(user))
+        return;
+#endif
       if (!user->hasOneUse())
         return;
       OpOperand &yieldOpOperand = *(user->getUses().begin());

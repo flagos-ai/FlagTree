@@ -33,8 +33,18 @@
 #define TRITON_DIALECT_TRITONGPU_TRANSFORMS_TRITONGPUCONVERSION_H_
 
 #include "mlir/Transforms/DialectConversion.h"
+#ifdef __TLE__
+#include "llvm/ADT/DenseMap.h"
+#endif
 
 namespace mlir {
+
+#ifdef __TLE__
+// The load legalization pattern consumes this target. Once its access tuple
+// is encoded, the inferred result hint follows the type through cloning.
+inline constexpr llvm::StringLiteral kTleSelectedLoadEncoding =
+    "tle.selected_load_encoding";
+#endif
 
 class TritonGPUTypeConverter : public TypeConverter {
 public:
@@ -43,6 +53,7 @@ public:
   int getNumWarps() const { return numWarps; }
 #ifdef __TLE__
   int getNumWarps(Value value) const;
+  void snapshotNumWarps(Operation *root);
 #endif
   int getThreadsPerWarp() const { return threadsPerWarp; }
   int getNumCTAs() const { return numCTAs; }
@@ -56,6 +67,9 @@ private:
   int numWarps;
   int threadsPerWarp;
   int numCTAs;
+#ifdef __TLE__
+  llvm::DenseMap<Value, int> originalNumWarps;
+#endif
 };
 
 class TritonGPUConversionTarget : public ConversionTarget {
