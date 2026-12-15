@@ -1,6 +1,7 @@
 #pragma once
 
 #include "RPUExecutableElementwise16ValueMapLowering.h"
+#include "RPUProfileContract.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LogicalResult.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -39,6 +40,22 @@ struct GemmOperands {
   int64_t out = -1;
   int64_t lhs = -1;
   int64_t rhs = -1;
+  std::optional<RPUProfileContract> pl = std::nullopt;
+};
+
+// Structural FlashAttention match.  All profile-dependent values are carried
+// by the typed contract and must be present in explicit TTIR attributes; this
+// record is not a profile-label dispatch mechanism.
+bool hasFlashAttentionOnlineRecurrence(Operation *loop, Operation *pv,
+                                       Operation *maxReduce,
+                                       Operation *sumReduce,
+                                       Operation *probabilityExp,
+                                       Operation *alphaExp, Operation *division,
+                                       bool allowZeroMassPrefix);
+
+struct FlashAttentionOperands {
+  TraceAnchor anchor;
+  RPUProfileContract contract;
 };
 
 struct SoftmaxOperands {
@@ -141,6 +158,7 @@ struct TraceAttempt {
 
 constexpr StringRef kAddPattern = "add";
 constexpr StringRef kGemmPattern = "gemm";
+constexpr StringRef kFlashAttentionPattern = "flashattention";
 constexpr StringRef kSoftmaxPattern = "softmax";
 constexpr StringRef kSqrtPattern = "sqrt";
 constexpr StringRef kReduceSumAllPattern = "reduce_sum_all";
@@ -157,6 +175,8 @@ constexpr StringRef kSinglePublicFuncReason =
     "expects exactly one public tt.func";
 constexpr StringRef kAddFailureReason = "did not match supported vector add";
 constexpr StringRef kGemmFailureReason = "did not match supported dot kernel";
+constexpr StringRef kFlashAttentionFailureReason =
+    "did not match supported flash-attention dataflow";
 constexpr StringRef kSoftmaxFailureReason =
     "did not match supported vector softmax";
 constexpr StringRef kSqrtFailureReason = "did not match supported vector sqrt";
@@ -189,6 +209,7 @@ void appendAllFailedAttempts(SmallVectorImpl<TraceAttempt> &attempts,
 
 TraceAnchor addFailureAnchor(triton::FuncOp func);
 TraceAnchor gemmFailureAnchor(triton::FuncOp func);
+TraceAnchor flashAttentionFailureAnchor(triton::FuncOp func);
 TraceAnchor softmaxFailureAnchor(triton::FuncOp func);
 TraceAnchor sqrtFailureAnchor(triton::FuncOp func);
 TraceAnchor reduceSumAllFailureAnchor(triton::FuncOp func);
@@ -203,6 +224,7 @@ TraceAnchor resNet50BottleneckFailureAnchor(triton::FuncOp func);
 FailureOr<triton::FuncOp> getSinglePublicFunc(ModuleOp module);
 FailureOr<AddOperands> recognizeAdd(triton::FuncOp func);
 FailureOr<GemmOperands> recognizeGemm(triton::FuncOp func);
+FailureOr<FlashAttentionOperands> recognizeFlashAttention(triton::FuncOp func);
 FailureOr<SoftmaxOperands> recognizeSoftmax(triton::FuncOp func);
 FailureOr<SqrtOperands> recognizeSqrt(triton::FuncOp func);
 FailureOr<ReduceSumAllOperands> recognizeReduceSumAll(triton::FuncOp func);

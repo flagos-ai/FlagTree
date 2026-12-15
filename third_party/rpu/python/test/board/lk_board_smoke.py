@@ -4,25 +4,30 @@
 This validates ONLY the on-board ``launch_kernel`` dispatch path and nothing
 else. It is meant to be invoked directly by CI on an RPU board runner:
 
-    python3 third_party/rpu/python/test/board/lk_board_smoke.py
+    python3 third_party/rpu/python/test/board/lk_board_smoke.py --cores 1 2 4 8
 
 What it does, end to end, for each case in the op suite:
 
-  1. compile the kernel with ``RPU_OUTPUT_ELF=1`` so the backend emits the
+  1. compile the kernel with Hxcc so the backend emits the
      ``.ref`` ELF the launch_kernel runtime consumes;
   2. stage one raw little-endian SPM buffer per kernel argument, laid out the
      way the device kernel expects to read it (see per-op notes below);
   3. dispatch the kernel on the real device through the ``launch_kernel_runner``
      CLI (a front-end over the ``rhino-launch-kernel`` runtime library);
-  4. read the output buffer back and compare it to the numpy golden.
+  4. compare every selected core output and guard to the same numpy golden.
+
+Inputs are replicated per physical core; --cores does not partition tensors.
+The add_blocks4 case separately exercises four compiler-generated blocks per core.
 
 Op coverage (all run on ``/dev/rpu``):
   * elementwise (byte-exact): add, mul, fused mul-add / add-mul, relu, maximum,
     broadcast_add (rank-2 [N,C] + rank-1 [N]);
-  * fp32-accumulating (fp16 tolerance): gemm, softmax, reduce_sum over axis 0/1.
+  * fp16 tolerance: gemm, softmax, sqrt, reduce_sum (all / axis 0 / axis 1),
+    conv3x3 / conv7x7, ResNet block and ResNet50 bottleneck.
 
 Per-op SPM layout contracts that the device imposes (mirrored when staging):
-  * gemm: ``ctx.mma`` consumes the RHS in column-major, so RHS is staged as
+  * gemm, convolution and ResNet: ``ctx.mma`` consumes each RHS tile
+    in column-major, so each weight tile is staged as
     ``rhs.T`` (plain row-major fails numerically);
   * softmax: ``ctx.load_contig<NVEC>`` reads a full V256 (256 fp16), so the
     unused input lanes are padded with fp16 -inf — ``exp(-inf - max) = 0`` keeps
@@ -41,14 +46,13 @@ failure — use that on the dedicated board runner so a misconfigured
 environment is caught instead of silently skipped.
 
   * triton with the RPU backend importable
-  * a usable RPU clang under ``RPU_LLVM_ROOT`` (and ``RPU_ASM_PATH`` for the
-    assembler), to compile the kernel and emit the ``.ref``
+  * official Hxcc and its bundled headers under ``HXCC_ROOT``, to compile the kernel and emit the ``.ref``
   * the ``launch_kernel_runner`` CLI: ``RPU_LK_RUNNER``, or on PATH
   * the ``/dev/rpu`` device node
 
 Environment knobs:
-  RPU_LLVM_ROOT       install prefix containing bin/clang (or build/bin/clang)
-  RPU_ASM_PATH        path to the RPU assembler executable
+  HXCC_ROOT            official Hxcc prefix containing bin/hxcc
+  RPU_HXCC            optional explicit path to the packaged hxcc executable
   RPU_LK_RUNNER       path to launch_kernel_runner (else searched on PATH)
   RPU_LK_SUDO=0       do not prefix the runner with ``sudo -n``
   RPU_LK_REQUIRE=1    treat skips as failures
@@ -57,6 +61,7 @@ Exit codes: 0 = pass (or skip when not required); 1 = failure.
 """
 
 import argparse
+import json
 import os
 import shutil
 import signal
@@ -85,14 +90,14 @@ def _v256_size(used_bytes):
     return max(n, 1) * V256_BYTES
 
 
-def _resolve_clang():
-    root = os.environ.get("RPU_LLVM_ROOT")
+def _resolve_hxcc():
+    root = os.getenv("HXCC_ROOT") or os.getenv("RPU_LLVM_ROOT")
     if not root:
-        raise Skip("RPU_LLVM_ROOT is not set")
-    for rel in ("bin/clang", "build/bin/clang"):
-        if (Path(root) / rel).exists():
-            return
-    raise Skip(f"no clang under RPU_LLVM_ROOT={root} (tried bin/clang, build/bin/clang)")
+        raise Skip("HXCC_ROOT is not set")
+    path = Path(os.getenv("RPU_HXCC") or str(Path(root) / "bin/hxcc"))
+    if not path.is_file():
+        raise Skip(f"no official Hxcc at {path}")
+    return path
 
 
 def _resolve_runner():
@@ -111,7 +116,6 @@ def _set_compile_env(work_dir):
     os.environ.setdefault("RPU_ARCH", "rpu-v1")
     os.environ.setdefault("RPU_LOGICAL_LANES", "16")
     os.environ.setdefault("TRITON_CODEGEN_BACKENDS", "rpu")
-    os.environ["RPU_OUTPUT_ELF"] = "1"
     os.environ["TRITON_ALWAYS_COMPILE"] = "1"
     os.environ["TRITON_CACHE_DIR"] = str(Path(work_dir) / "cache")
 
@@ -273,6 +277,142 @@ def _build_cases():
     add_case("broadcast_add_16x16", rpu_bcast_kernel, 3, {3: N, 4: K}, [None, ba.flatten(), b_buf], 0, N * K,
              bcast_gold, "exact")
 
+    # Remaining direct-lowering families. Keep the original eleven inputs
+    # above unchanged, and use a separate deterministic stream here.
+    rng = np.random.default_rng(43)
+
+    @triton.jit
+    def rpu_sqrt_kernel(out, x, N: tl.constexpr):
+        offsets = tl.arange(0, N)
+        tl.store(out + offsets, tl.sqrt(tl.load(x + offsets).to(tl.float32)))
+
+    @triton.jit
+    def rpu_sum_all_kernel(out, x, N: tl.constexpr):
+        values = tl.load(x + tl.arange(0, N))
+        tl.store(out, tl.sum(values, 0, dtype=tl.float16))
+
+    @triton.jit
+    def rpu_convkxk_kernel(
+        y,
+        x,
+        w,
+        PIXELS: tl.constexpr,
+        IN_CH: tl.constexpr,
+        OUT_CH: tl.constexpr,
+        KERNEL: tl.constexpr,
+        INPUT_WIDTH: tl.constexpr,
+    ):
+        offs_p = tl.arange(0, PIXELS)
+        offs_i = tl.arange(0, IN_CH)
+        offs_o = tl.arange(0, OUT_CH)
+        acc = tl.zeros((PIXELS, OUT_CH), tl.float32)
+        for ky in tl.static_range(0, KERNEL):
+            for kx in tl.static_range(0, KERNEL):
+                x_base = offs_p[:, None] + ky * INPUT_WIDTH + kx
+                x_tile = tl.load(x + x_base * IN_CH + offs_i[None, :])
+                kernel_index = ky * KERNEL + kx
+                w_tile = tl.load(w + (kernel_index * IN_CH + offs_i[:, None]) * OUT_CH + offs_o[None, :])
+                acc += tl.dot(x_tile, w_tile)
+        tl.store(y + offs_p[:, None] * OUT_CH + offs_o[None, :], acc)
+
+    @triton.jit
+    def rpu_resnet50_bottleneck_kernel(
+        y,
+        x,
+        w1,
+        w2,
+        w3,
+        PIXELS: tl.constexpr,
+        CHANNELS: tl.constexpr,
+        BOTTLENECK: tl.constexpr,
+        KERNEL: tl.constexpr,
+        INPUT_WIDTH: tl.constexpr,
+    ):
+        offs_p = tl.arange(0, PIXELS)
+        offs_c = tl.arange(0, CHANNELS)
+        offs_b = tl.arange(0, BOTTLENECK)
+        x_skip = tl.load(x + offs_p[:, None] * CHANNELS + offs_c[None, :])
+        conv2_acc = tl.zeros((PIXELS, BOTTLENECK), tl.float32)
+        for ky in tl.static_range(0, KERNEL):
+            for kx in tl.static_range(0, KERNEL):
+                x_base = offs_p[:, None] + ky * INPUT_WIDTH + kx
+                x_patch = tl.load(x + x_base * CHANNELS + offs_c[None, :])
+                w1_tile = tl.load(w1 + offs_c[:, None] * BOTTLENECK + offs_b[None, :])
+                conv1 = tl.dot(x_patch, w1_tile)
+                relu1 = tl.maximum(conv1, 0.0).to(tl.float16)
+                kernel_index = ky * KERNEL + kx
+                w2_tile = tl.load(w2 + (kernel_index * BOTTLENECK + offs_b[:, None]) * BOTTLENECK + offs_b[None, :])
+                conv2_acc += tl.dot(relu1, w2_tile)
+        relu2 = tl.maximum(conv2_acc, 0.0).to(tl.float16)
+        w3_tile = tl.load(w3 + offs_b[:, None] * CHANNELS + offs_c[None, :])
+        conv3 = tl.dot(relu2, w3_tile)
+        residual = conv3 + x_skip.to(tl.float32)
+        out_tile = tl.maximum(residual, 0.0)
+        tl.store(y + offs_p[:, None] * CHANNELS + offs_c[None, :], out_tile)
+
+    @triton.jit
+    def rpu_resnet_block_kernel(y, x, w1, w2, PIXELS: tl.constexpr, CHANNELS: tl.constexpr, HIDDEN: tl.constexpr):
+        offs_p = tl.arange(0, PIXELS)
+        offs_c = tl.arange(0, CHANNELS)
+        offs_h = tl.arange(0, HIDDEN)
+        x_tile = tl.load(x + offs_p[:, None] * CHANNELS + offs_c[None, :])
+        w1_tile = tl.load(w1 + offs_c[:, None] * HIDDEN + offs_h[None, :])
+        conv1 = tl.dot(x_tile, w1_tile)
+        relu1 = tl.maximum(conv1, 0.0).to(tl.float16)
+        w2_tile = tl.load(w2 + offs_h[:, None] * CHANNELS + offs_c[None, :])
+        conv2 = tl.dot(relu1, w2_tile)
+        residual = conv2 + x_tile.to(tl.float32)
+        out_tile = tl.maximum(residual, 0.0)
+        tl.store(y + offs_p[:, None] * CHANNELS + offs_c[None, :], out_tile)
+
+    sx = rand(256, lo=0.125, hi=4.0)
+    add_case("sqrt_n256", rpu_sqrt_kernel, 2, {2: 256}, [None, sx], 0, 256, np.sqrt(sx.astype(np.float32)), "tol")
+    rx = rand(256, lo=-0.25, hi=0.25)
+    add_case("reduce_sum_all_n256", rpu_sum_all_kernel, 2, {2: 256}, [None, rx], 0, 1,
+             rx.astype(np.float32).sum(), "tol")
+
+    # The SPM matrix RHS ABI is column-major within each weight tile.
+    for size in (3, 7):
+        rows = (size - 1) * 16 + size - 1 + 16
+        x = rand(rows, 16, lo=-0.125, hi=0.125)
+        w = rand(size * size, 16, 16, lo=-0.125, hi=0.125)
+        gold = np.zeros((16, 16), np.float32)
+        for ky in range(size):
+            for kx in range(size):
+                start = ky * 16 + kx
+                gold += x[start:start + 16].astype(np.float32) @ w[ky * size + kx].astype(np.float32)
+        add_case(f"conv{size}x{size}_16", rpu_convkxk_kernel, 3, {3: 16, 4: 16, 5: 16, 6: size, 7: 16},
+                 [None, x, w.transpose(0, 2, 1).copy()], 0, 256, gold, "tol")
+
+    x = rand(16, 16, lo=-0.25, hi=0.25)
+    w1, w2 = rand(16, 16, lo=-0.125, hi=0.125), rand(16, 16, lo=-0.125, hi=0.125)
+    h = np.maximum(x.astype(np.float32) @ w1.astype(np.float32), 0).astype(np.float16)
+    gold = np.maximum(h.astype(np.float32) @ w2.astype(np.float32) + x.astype(np.float32), 0)
+    add_case("resnet_block_16", rpu_resnet_block_kernel, 4, {4: 16, 5: 16, 6: 16},
+             [None, x, w1.T.copy(), w2.T.copy()], 0, 256, gold, "tol")
+
+    x = rand(50, 16, lo=-0.25, hi=0.25)
+    w1 = rand(16, 16, lo=-0.125, hi=0.125)
+    w2 = rand(9, 16, 16, lo=-0.125, hi=0.125)
+    w3 = rand(16, 16, lo=-0.125, hi=0.125)
+    h2 = np.zeros((16, 16), np.float32)
+    for ky in range(3):
+        for kx in range(3):
+            start = ky * 16 + kx
+            h1 = np.maximum(x[start:start + 16].astype(np.float32) @ w1.astype(np.float32), 0).astype(np.float16)
+            h2 += h1.astype(np.float32) @ w2[ky * 3 + kx].astype(np.float32)
+    h2 = np.maximum(h2, 0).astype(np.float16)
+    gold = np.maximum(h2.astype(np.float32) @ w3.astype(np.float32) + x[:16].astype(np.float32), 0)
+    add_case("resnet50_bottleneck_16", rpu_resnet50_bottleneck_kernel, 5, {5: 16, 6: 16, 7: 16, 8: 3, 9: 16},
+             [None, x, w1.T.copy(), w2.transpose(0, 2, 1).copy(),
+              w3.T.copy()], 0, 256, gold, "tol")
+
+    # Exercise compiled block slicing and metadata-checked runtime dispatch
+    # in the existing board CI entry, with the same numerical comparison.
+    aa, bb = rand(1024), rand(1024)
+    add_case("add_blocks4_n1024", rpu_add_kernel, 3, {3: 1024}, [None, aa, bb], 0, 1024, aa + bb, "exact")
+    cases[-1]["options"] = {"block_split": 4}
+
     return cases
 
 
@@ -287,13 +427,18 @@ def _compile_case(case):
     signature = {arg_names[i]: "*fp16" for i in range(case["n_ptr_args"])}
     constexprs = {(idx, ): val for idx, val in case["constants"].items()}
     src = ASTSource(fn=fn, constexprs=constexprs, signature=signature)
-    kernel = triton.compile(src=src, target=GPUTarget("rpu", "rpu-v1", 1), options={"num_warps": 1})
+    kernel = triton.compile(src=src, target=GPUTarget("rpu", "rpu-v1", 1),
+                            options={"num_warps": 1, **case.get("options", {})})
+    case["metadata"] = {
+        key: getattr(kernel.metadata, key)
+        for key in ("name", "rpu_launch_grid", "rpu_launch_elf_fnv1a64", "rpu_launch_abi", "rpu_launch_cores")
+    }
+    case["rpurc"] = kernel.asm["rpurc"]
+    case["compiler_command"] = kernel.metadata.rpu_compiler_command
     elf_hex = kernel.asm.get("rpuelf")
     if not elf_hex:
         raise RuntimeError(f"{case['name']}: kernel.asm has no 'rpuelf' "
-                           "(RPU_OUTPUT_ELF=1 did not take effect)")
-    # The backend surfaces the device ELF as hex text in kernel.asm["rpuelf"];
-    # decode it back to the raw ELF bytes the launch runner expects.
+                           "(the REF compile stage returned no output)")
     elf = bytes.fromhex(elf_hex) if isinstance(elf_hex, str) else bytes(elf_hex)
     if not elf.startswith(b"\x7fELF"):
         raise RuntimeError(f"{case['name']}: rpuelf is not an ELF (head={elf[:8]!r})")
@@ -315,7 +460,7 @@ def _stage_lk_case(case_dir, elf, args, out_index, out_elems):
     for i, arr in enumerate(args):
         path = case / f"lk_arg{i}.bin"
         if i == out_index:
-            size = _v256_size(out_elems * 2)
+            size = _v256_size(out_elems * 2) + V256_BYTES
             path.write_bytes(b"\x00" * size)
             specs.append(("out", size, path))
         else:
@@ -356,9 +501,11 @@ def _kill_dispatch(proc, case_dir, use_sudo):
         pass
 
 
-def _run_cli(runner, case_dir, elf_name, kernel_name, specs):
+def _run_cli(runner, case_dir, elf_name, kernel_name, specs, cores=1):
     use_sudo = os.environ.get("RPU_LK_SUDO", "1") not in ("0", "OFF", "FALSE", "NO")
-    cmd = (["sudo", "-n"] if use_sudo else []) + [runner, str(Path(case_dir) / elf_name), kernel_name]
+    cmd = (["sudo", "-n"] if use_sudo else []) + [
+        runner, "--cores", str(cores), str(Path(case_dir) / elf_name), kernel_name
+    ]
     cmd += [f"{role}:{size}:{path}" for role, size, path in specs]
     # start_new_session so the dispatch is its own process group and a hang can
     # be torn down as a group (see _kill_dispatch) instead of leaking an orphan.
@@ -381,7 +528,11 @@ def _run_cli(runner, case_dir, elf_name, kernel_name, specs):
 def _compare(out_path, golden, n_elements, compare):
     import numpy as np
 
-    out = np.frombuffer(Path(out_path).read_bytes(), dtype="<f2")[:n_elements].astype(np.float16)
+    raw = Path(out_path).read_bytes()
+    boundary = _v256_size(n_elements * 2)
+    if len(raw) != boundary + V256_BYTES or any(raw[boundary:]):
+        return False, "output allocation or trailing guard changed"
+    out = np.frombuffer(raw, dtype="<f2")[:n_elements].astype(np.float16)
     gold = np.asarray(golden, dtype=np.float16).flatten()[:n_elements]
     if out.shape != gold.shape:
         return False, f"shape mismatch out={out.shape} gold={gold.shape}"
@@ -395,21 +546,31 @@ def _compare(out_path, golden, n_elements, compare):
     return False, f"mismatch max_diff={diff.max():.3e} out[:4]={out[:4]} gold[:4]={gold[:4]}"
 
 
-def _run_one(case, runner, work_dir, verbose):
+def _run_one(case, runner, work_dir, verbose, core_counts=(1, )):
     elf = _compile_case(case)
-    case_dir = Path(work_dir) / f"case_{case['name']}"
-    specs = _stage_lk_case(case_dir, elf, case["args"], case["out_index"], case["out_elems"])
-    r = _run_cli(runner, case_dir, "kernel.ref", case["kernel"].__name__, specs)
-    if r.returncode != 0:
-        if verbose:
-            print(r.stdout)
-            print(r.stderr)
-        return f"FAIL:lk_dispatch_exit={r.returncode} stderr={r.stderr.strip()[:200]}"
-    ok, info = _compare(specs[case["out_index"]][2], case["golden"], case["out_elems"], case["compare"])
-    return "PASS" if ok else f"FAIL:{info}"
+    for cores in core_counts:
+        case_dir = Path(work_dir) / f"case_{case['name']}_cores{cores}"
+        specs = _stage_lk_case(case_dir, elf, case["args"], case["out_index"], case["out_elems"])
+        if cores > 1:
+            role, size, path = specs[case["out_index"]]
+            specs[case["out_index"]] = (role, size, path.with_name(path.stem + "_core%d.bin"))
+        (case_dir / "kernel.ref.json").write_text(json.dumps(case["metadata"], indent=2))
+        r = _run_cli(runner, case_dir, "kernel.ref", case["kernel"].__name__, specs, cores)
+        if r.returncode != 0:
+            if verbose:
+                print(r.stdout)
+                print(r.stderr)
+            return f"FAIL:cores={cores} lk_dispatch_exit={r.returncode} stderr={r.stderr.strip()[:200]}"
+        for core in range(cores):
+            output = str(specs[case["out_index"]][2])
+            output = Path(output % core) if cores > 1 else Path(output)
+            ok, info = _compare(output, case["golden"], case["out_elems"], case["compare"])
+            if not ok:
+                return f"FAIL:cores={cores} core={core} {info}"
+    return "PASS"
 
 
-def run(only=None, verbose=False):
+def run(only=None, verbose=False, core_counts=(1, )):
     """Run the LK smoke suite. Returns (overall, results) where overall is
     'PASS'/'FAIL'/'SKIP:<reason>' and results is a list of (name, status)."""
     try:
@@ -421,7 +582,7 @@ def run(only=None, verbose=False):
     except Exception as exc:  # noqa: BLE001
         raise Skip(f"triton unavailable: {exc}")
 
-    _resolve_clang()
+    _resolve_hxcc()
     runner = _resolve_runner()
     if not Path("/dev/rpu").exists():
         raise Skip("/dev/rpu not present")
@@ -437,10 +598,10 @@ def run(only=None, verbose=False):
         results = []
         for case in cases:
             try:
-                status = _run_one(case, runner, work_dir, verbose)
+                status = _run_one(case, runner, work_dir, verbose, core_counts)
             except Exception as exc:  # noqa: BLE001
                 status = f"FAIL:exception={type(exc).__name__}:{exc}"
-            print(f"  {case['name']:<26} {status}")
+            print(f"  {case['name']:<26} cores={list(core_counts)} {status}")
             results.append((case["name"], status))
         overall = "PASS" if all(s == "PASS" for _, s in results) else "FAIL"
         return overall, results
@@ -458,11 +619,13 @@ def main():
         default=os.environ.get("RPU_LK_REQUIRE") in ("1", "ON", "TRUE", "YES"),
         help="treat a skipped prerequisite as a failure (use on the board runner)",
     )
+    parser.add_argument("--cores", type=int, nargs="+", choices=range(1, 9), default=[1],
+                        help="physical core counts to test (default: 1); inputs are replicated per core")
     args = parser.parse_args()
 
     print("=== RPU launch_kernel board smoke test ===")
     try:
-        overall, results = run(only=args.only, verbose=args.verbose)
+        overall, results = run(only=args.only, verbose=args.verbose, core_counts=tuple(dict.fromkeys(args.cores)))
     except Skip as skip:
         if args.require_board:
             print(f"FAIL: prerequisite missing but --require-board set: {skip}")

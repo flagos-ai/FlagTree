@@ -32,8 +32,10 @@ if TYPE_CHECKING:
     IterableType = Union[list[Any], tuple[Any, ...], core.tuple, core.tuple_type]
     ObjPath = tuple[int, ...]
 
-# Construction limit: NVIDIA node transfers may use large tensors that are
-# eliminated by fusion. That pipeline separately limits surviving tensors to 2^20.
+# Construction limit: NVIDIA/HCU/MUSA node transfers may use large tensors that
+# are eliminated by fusion. Those pipelines separately limit surviving tensors
+# to 2^20. Keep this in sync with maxTensorNumElements in Traits.h (incl. the
+# mthreads Traits.h overlay).
 TRITON_MAX_TENSOR_NUMEL = 33554432
 
 
@@ -76,6 +78,10 @@ def is_power_of_two(x):
 
 
 def validate_block_shape(shape: List[int]):
+    impl = spec_func("validate_block_shape")
+    if impl is not None:
+        return impl(shape)
+
     numel = 1
     for i, d in enumerate(shape):
         if not isinstance(d, int):

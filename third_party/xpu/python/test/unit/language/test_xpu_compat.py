@@ -88,7 +88,7 @@ def test_xpu_libdevice_externs_use_semantic():
 def test_xpu_libdevice_extern_calls_use_semantic():
     source = _libdevice_path().read_text()
     assert "_builder" not in source
-    assert source.count("_semantic=_semantic") == 198
+    assert source.count("_semantic=_semantic") == 237
 
 
 def test_build_extern_generates_semantic_stubs():
@@ -106,7 +106,7 @@ def test_xpu_libdevice_symbols():
     assert "_ZN3xpu6rsqrtfEf" in rsqrt_source
     assert "_ZN3xpu6rsqrtfEd" in rsqrt_source
     assert "_ZN3xpu9__fdiv_rnEff" in div_source
-    assert '"Unsupported", core.dtype("fp64")' in div_source
+    assert '"Unsupported.div_rn", core.dtype("fp64")' in div_source
 
 
 def test_xpu_large_tensor_override_is_vendored():

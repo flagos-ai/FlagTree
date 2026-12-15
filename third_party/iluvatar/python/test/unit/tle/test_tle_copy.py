@@ -49,10 +49,12 @@ def test_tle_copy_async_codegen(dtype_str, tl_dtype, torch_dtype):
     )
 
     ttgir = compiled.asm["ttgir"]
-    # The GM->local staging (global tt.load + local_pointers tt.store) must be
-    # fused into an async copy chain, and the marker attribute must be present.
-    assert "ttg.async_copy_global_to_local" in ttgir, ttgir
-    assert "iluvatar_tle.local_ptr_async_store" in ttgir, ttgir
+    # The GM->local staging (global tt.load + local_pointers tt.store) is fused
+    # into an async copy chain, but only a copy something is scheduled across
+    # stays one. These copies sit outside any loop, so whatever their width the
+    # downgrade puts every dtype back on the register path.
+    assert "ttg.async_copy_global_to_local" not in ttgir, ttgir
+    assert "ttg.local_store" in ttgir, ttgir
     # The local->GM leg still reads shared memory back via local_load.
     assert "ttg.local_load" in ttgir, ttgir
     # The pointer op must not survive to LLVM.

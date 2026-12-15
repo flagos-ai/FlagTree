@@ -8,6 +8,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 #include <algorithm>
+#include <type_traits>
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -92,11 +93,12 @@ struct FpToFpOpConversion
 
   explicit FpToFpOpConversion(LLVMTypeConverter &typeConverter,
                               ModuleAxisInfoAnalysis &axisAnalysisPass,
-                              bool enableFp8Burst2,
+                              bool enableFp8Burst2, bool enableVectorArithmetic,
                               PatternBenefit benefit = patternBenefitDefault,
                               bool nativeBf16Cvt = false)
       : Base(typeConverter, axisAnalysisPass, benefit),
-        nativeBf16Cvt(nativeBf16Cvt), enableFp8Burst2(enableFp8Burst2) {}
+        nativeBf16Cvt(nativeBf16Cvt), enableFp8Burst2(enableFp8Burst2),
+        enableVectorArithmetic(enableVectorArithmetic) {}
 
   const bool nativeBf16Cvt;
 
@@ -366,6 +368,39 @@ struct FpToFpOpConversion
               "MUSA fp8 downcast requires RTNE rounding mode");
         }
       }
+      auto module = op->getParentOfType<ModuleOp>();
+      auto burst4 =
+          module
+              ? module->getAttrOfType<IntegerAttr>("musa.fp8_downcast_burst4")
+              : IntegerAttr();
+      if ((enableVectorArithmetic || (burst4 && burst4.getInt())) &&
+          srcElemTy.isF32() && isa<Float8E4M3FNType>(dstElemTy) &&
+          roundingMode == RoundingMode::RTNE && operands.size() >= 4) {
+        // MP31 packs four independent RTNE E4M3 conversions in one register.
+        // This is target lowering of an ordinary fp_to_fp op, without changing
+        // the source layout, rounding mode or any caller-generated IR.
+        Value input = b.undef(vec_ty(f32_ty, 4));
+        for (unsigned i = 0; i < 4; ++i)
+          input = b.insert_element(input.getType(), input, operands[i][0],
+                                   b.i32_val(i));
+        auto bytesTy = vec_ty(i8_ty, 4);
+        // The device SDK recognizes the intrinsic. Declare it explicitly for
+        // host-side MLIR builds without the MUSA intrinsic table.
+        auto fnType = LLVM::LLVMFunctionType::get(bytesTy, {input.getType()});
+        auto fn = appendOrGetExternFuncOp(rewriter, op,
+                                          "llvm.musa.f2e4m3.rn.bst4", fnType);
+        fn.setMemoryEffectsAttr(LLVM::MemoryEffectsAttr::get(
+            rewriter.getContext(),
+            SmallVector<LLVM::ModRefInfo>(6, LLVM::ModRefInfo::NoModRef)));
+        fn.setNoUnwind(true);
+        Value bytes =
+            LLVM::createLLVMCallOp(rewriter, loc, fn, ValueRange{input})
+                .getResult();
+        SmallVector<Value> result;
+        for (unsigned i = 0; i < 4; ++i)
+          result.push_back(b.extract_element(i8_ty, bytes, b.i32_val(i)));
+        return result;
+      }
       auto [funcName, numElements] = getFp8ConversionFunc(
           srcElemTy, dstElemTy, roundingMode, enableFp8Burst2);
       SmallVector<Value> inVals;
@@ -421,6 +456,7 @@ struct FpToFpOpConversion
 
 private:
   bool enableFp8Burst2 = false;
+  bool enableVectorArithmetic;
 };
 
 // Lower triton.precise_sqrt through f64 for better f32 precision.
@@ -534,11 +570,14 @@ struct SIToFPOpConversion
 
   explicit SIToFPOpConversion(LLVMTypeConverter &typeConverter,
                               ModuleAxisInfoAnalysis &axisAnalysisPass,
-                              PatternBenefit benefit, bool nativeBf16Cvt)
+                              PatternBenefit benefit, bool nativeBf16Cvt,
+                              bool enableVectorArithmetic)
       : Base(typeConverter, axisAnalysisPass, benefit),
-        nativeBf16Cvt(nativeBf16Cvt) {}
+        nativeBf16Cvt(nativeBf16Cvt),
+        enableVectorArithmetic(enableVectorArithmetic) {}
 
   const bool nativeBf16Cvt;
+  const bool enableVectorArithmetic;
 
   SmallVector<Value> createDestOps(arith::SIToFPOp op, OpAdaptor adaptor,
                                    ConversionPatternRewriter &rewriter,
@@ -546,6 +585,19 @@ struct SIToFPOpConversion
                                    Location loc) const {
     // Pre-PH1 cannot select a bare bf16 cvt; detour through f32 explicitly.
     Type outElemTy = getElementType(op.getOut());
+    if (enableVectorArithmetic && operands.size() >= 4 && outElemTy.isF32() &&
+        operands[0][0].getType().isInteger(32)) {
+      TritonLLVMOpBuilder b(loc, rewriter);
+      auto intsTy = vec_ty(i32_ty, 4);
+      Value ints = b.undef(intsTy);
+      for (unsigned i = 0; i < 4; ++i)
+        ints = b.insert_element(intsTy, ints, operands[i][0], b.i32_val(i));
+      Value fp = LLVM::SIToFPOp::create(rewriter, loc, vec_ty(f32_ty, 4), ints);
+      SmallVector<Value> result;
+      for (unsigned i = 0; i < 4; ++i)
+        result.push_back(b.extract_element(f32_ty, fp, b.i32_val(i)));
+      return result;
+    }
     if (outElemTy.isBF16() && !nativeBf16Cvt) {
       Value f32Val =
           LLVM::SIToFPOp::create(rewriter, loc, f32_ty, operands[0][0]);
@@ -639,6 +691,143 @@ struct TruncFOpConversion
   }
 };
 
+// Vectorize ordinary FP32 exp2 while retaining the scalar libdevice subnormal
+// treatment. The per-kernel width is a backend option; short fragments retain
+// the existing burst-2 path. Width one selects the generic scalar lowering.
+// Explicit native mode uses the hardware's approximate/FTZ behavior instead.
+struct Exp2OpConversionBurst2
+    : ElementwiseOpConversionBase<math::Exp2Op, Exp2OpConversionBurst2> {
+  using Base =
+      ElementwiseOpConversionBase<math::Exp2Op, Exp2OpConversionBurst2>;
+  using Base::Base;
+  using Adaptor = typename Base::OpAdaptor;
+
+  SmallVector<Value> createDestOps(math::Exp2Op op, Adaptor adaptor,
+                                   ConversionPatternRewriter &rewriter,
+                                   Type elemTy, MultipleOperandsRange operands,
+                                   Location loc) const {
+    unsigned width = 1;
+    bool native = false;
+    if (auto module = op->getParentOfType<ModuleOp>()) {
+      if (auto attr =
+              module->getAttrOfType<IntegerAttr>("musa.exp2_vector_width"))
+        width = attr.getInt();
+      if (auto attr = module->getAttrOfType<IntegerAttr>("musa.exp2_native"))
+        native = attr.getInt() != 0;
+    }
+    if (width != 2 && width != 4)
+      return {};
+    unsigned resultWidth = width;
+    if (operands.size() < width) {
+      resultWidth = width = 2;
+    }
+    if (!elemTy.isF32() || operands.size() < resultWidth)
+      return {};
+    TritonLLVMOpBuilder b(loc, rewriter);
+    auto vectorTy = vec_ty(f32_ty, width);
+    Value input = b.undef(vectorTy);
+    SmallVector<Value> conditions;
+    for (unsigned i = 0; i < width; ++i) {
+      Value x = operands[i % resultWidth][0];
+      if (native) {
+        input = b.insert_element(vectorTy, input, x, b.i32_val(i));
+        continue;
+      }
+      Value bits = b.bitcast(x, i32_ty);
+      Value subnormal =
+          LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::ugt, bits,
+                               b.i32_val(-1023672320));
+      Value adjusted = b.select(subnormal, b.fmul(x, b.f32_val(0.5)), x);
+      input = b.insert_element(vectorTy, input, adjusted, b.i32_val(i));
+      conditions.push_back(subnormal);
+    }
+    auto fnType = LLVM::LLVMFunctionType::get(vectorTy, {vectorTy});
+    auto fn = appendOrGetExternFuncOp(
+        rewriter, op,
+        width == 4 ? "llvm.musa.exp2.f.bst4" : "llvm.musa.exp2.f.bst2", fnType);
+    // These register-only hardware operations have no memory effects. The
+    // target-independent LLVM used for middle-end optimization does not know
+    // the SDK intrinsic IDs, so make the contract explicit before translation.
+    // Otherwise calls become opaque memory barriers and inhibit scheduling.
+    fn.setMemoryEffectsAttr(LLVM::MemoryEffectsAttr::get(
+        rewriter.getContext(),
+        SmallVector<LLVM::ModRefInfo>(6, LLVM::ModRefInfo::NoModRef)));
+    fn.setNoUnwind(true);
+    auto result = LLVM::createLLVMCallOp(rewriter, loc, fn, ValueRange{input})
+                      .getResult();
+    SmallVector<Value> output;
+    for (unsigned i = 0; i < resultWidth; ++i) {
+      Value y = b.extract_element(f32_ty, result, b.i32_val(i));
+      output.push_back(native ? y : b.select(conditions[i], b.fmul(y, y), y));
+    }
+    return output;
+  }
+};
+
+// Componentwise FP32 vectors retain the standard LLVM intrinsic semantics.
+// No contraction/reassociation flags are changed. Scalar/short fragments use
+// the existing lowering. This is independent of FP8 and attention.
+template <typename Op>
+struct Fp32VectorIntrinsic
+    : ElementwiseOpConversionBase<Op, Fp32VectorIntrinsic<Op>> {
+  using Base = ElementwiseOpConversionBase<Op, Fp32VectorIntrinsic<Op>>;
+  using Base::Base;
+  using Adaptor = typename Base::OpAdaptor;
+  SmallVector<Value> createDestOps(Op op, Adaptor adaptor,
+                                   ConversionPatternRewriter &rewriter,
+                                   Type elemTy, MultipleOperandsRange operands,
+                                   Location loc) const {
+    auto module = op->template getParentOfType<ModuleOp>();
+    auto attr = module ? module->template getAttrOfType<IntegerAttr>(
+                             "musa.fp32_vector_width")
+                       : IntegerAttr();
+    if (!attr || attr.getInt() != 4 || !elemTy.isF32() || operands.size() < 4)
+      return {};
+    if constexpr (std::is_same_v<Op, arith::SIToFPOp>) {
+      if (!operands[0][0].getType().isInteger(32))
+        return {};
+      TritonLLVMOpBuilder b(loc, rewriter);
+      auto inputTy = vec_ty(i32_ty, 4);
+      auto outputTy = vec_ty(f32_ty, 4);
+      Value input = b.undef(inputTy);
+      for (unsigned i = 0; i < 4; ++i)
+        input = b.insert_element(inputTy, input, operands[i][0], b.i32_val(i));
+      Value result = LLVM::SIToFPOp::create(rewriter, loc, outputTy, input);
+      SmallVector<Value> output;
+      for (unsigned i = 0; i < 4; ++i)
+        output.push_back(b.extract_element(f32_ty, result, b.i32_val(i)));
+      return output;
+    }
+    constexpr unsigned arity = std::is_same_v<Op, math::FmaOp> ? 3 : 2;
+    StringRef symbol;
+    if constexpr (std::is_same_v<Op, math::FmaOp>)
+      symbol = "llvm.fma.v4f32";
+    else if constexpr (std::is_same_v<Op, arith::MaxNumFOp>)
+      symbol = "llvm.maxnum.v4f32";
+    else
+      symbol = "llvm.maximum.v4f32";
+    TritonLLVMOpBuilder b(loc, rewriter);
+    auto vectorTy = vec_ty(f32_ty, 4);
+    SmallVector<Value> inputs;
+    for (unsigned arg = 0; arg < arity; ++arg) {
+      Value input = b.undef(vectorTy);
+      for (unsigned i = 0; i < 4; ++i)
+        input =
+            b.insert_element(vectorTy, input, operands[i][arg], b.i32_val(i));
+      inputs.push_back(input);
+    }
+    auto fn = appendOrGetExternFuncOp(
+        rewriter, op, symbol,
+        LLVM::LLVMFunctionType::get(vectorTy,
+                                    SmallVector<Type>(arity, vectorTy)));
+    auto result = LLVM::createLLVMCallOp(rewriter, loc, fn, inputs).getResult();
+    SmallVector<Value> output;
+    for (unsigned i = 0; i < 4; ++i)
+      output.push_back(b.extract_element(f32_ty, result, b.i32_val(i)));
+    return output;
+  }
+};
+
 struct ExpOpConversionApprox
     : ElementwiseOpConversionBase<math::ExpOp, ExpOpConversionApprox> {
   using Base = ElementwiseOpConversionBase<math::ExpOp, ExpOpConversionApprox>;
@@ -665,8 +854,8 @@ struct ExpOpConversionApprox
 void mlir::triton::MUSA::populateElementwiseOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
     ModuleAxisInfoAnalysis &axisInfoAnalysis, int computeCapability,
-    bool enableFp8Burst2, const TargetInfo &targetInfo,
-    PatternBenefit benefit) {
+    bool enableFp8Burst2, bool enableVectorArithmetic,
+    const TargetInfo &targetInfo, PatternBenefit benefit) {
   PatternBenefit priorityBenefit(benefit.getBenefit() + 1);
   // Pre-PH1 cannot select plain bf16 cvt ops and uses intrinsics instead.
   const bool nativeBf16Cvt = computeCapability >= 31;
@@ -690,16 +879,28 @@ void mlir::triton::MUSA::populateElementwiseOpToLLVMPatterns(
                                    nativeBf16Cvt);
   patterns.add<FPToSIOpConversion>(typeConverter, axisInfoAnalysis, benefit,
                                    nativeBf16Cvt);
-  patterns.add<SIToFPOpConversion>(typeConverter, axisInfoAnalysis, benefit,
-                                   nativeBf16Cvt);
+  patterns.add<SIToFPOpConversion>(typeConverter, axisInfoAnalysis,
+                                   enableVectorArithmetic ? priorityBenefit
+                                                          : benefit,
+                                   nativeBf16Cvt, enableVectorArithmetic);
   patterns.add<FpToFpOpConversion>(typeConverter, axisInfoAnalysis,
-                                   enableFp8Burst2, benefit, nativeBf16Cvt);
+                                   enableFp8Burst2, enableVectorArithmetic,
+                                   benefit, nativeBf16Cvt);
   patterns.add<PreciseSqrtOpConversion>(typeConverter, axisInfoAnalysis,
                                         priorityBenefit);
   patterns.add<PreciseDivOpConversion>(typeConverter, axisInfoAnalysis,
                                        priorityBenefit);
   patterns.add<ExpOpConversionApprox>(typeConverter, axisInfoAnalysis,
                                       priorityBenefit);
+  if (computeCapability >= 31)
+    patterns.add<Exp2OpConversionBurst2>(typeConverter, axisInfoAnalysis,
+                                         priorityBenefit);
+  if (computeCapability >= 31)
+    patterns.add<Fp32VectorIntrinsic<math::FmaOp>,
+                 Fp32VectorIntrinsic<arith::MaxNumFOp>,
+                 Fp32VectorIntrinsic<arith::MaximumFOp>,
+                 Fp32VectorIntrinsic<arith::SIToFPOp>>(
+        typeConverter, axisInfoAnalysis, priorityBenefit);
   mlir::triton::populateElementwiseOpToLLVMPatterns(
       typeConverter, patterns, axisInfoAnalysis, targetInfo, benefit);
   bool hwNanPropagationSupported = targetInfo.supportMaximumMinimum();

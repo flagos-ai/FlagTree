@@ -758,6 +758,18 @@ class CodeGenerator(ast.NodeVisitor):
             if isinstance(value, language.tuple):
                 return _apply_to_tuple_values(value, _sanitize_value)
             native_nontensor_types = (language.dtype, language.tuple)
+            # begin flagtree tle
+            # A ``constexpr`` leaf wrapping a compile-time-only TLE object (e.g. a
+            # ``tle.device_mesh`` threaded through a warp_specialize partition
+            # tuple) has no tensor form; unwrapping it would hand the host object
+            # to ``to_tensor``, which fails when a mixed tuple such as
+            # ``(constexpr(mesh), program_id(0))`` is unpacked (``mesh, offset =
+            # ctx``). The preservation policy is owned by the TLE semantic, so
+            # native Triton keeps its original unwrap/to_tensor behavior.
+            preserve_leaf = getattr(self.semantic, "preserve_constexpr_assignment_leaf", None)
+            if preserve_leaf is not None and isinstance(value, constexpr) and preserve_leaf(value.value):
+                return value
+            # end flagtree tle
             value = _unwrap_if_constexpr(value)
             if value is not None and \
                 not _is_triton_value(value) and \
@@ -1278,10 +1290,8 @@ class CodeGenerator(ast.NodeVisitor):
         # flagtree tle
         try:
             from ..experimental.tle import language as tle
-            tle_pipeline = tle.gpu.pipeline
             tle_range = tle.range  # flagtree reorder-loop-loads
         except (ImportError, AttributeError):
-            tle_pipeline = None
             tle_range = None
         try:
             from ..experimental.tle import language as tle
@@ -1290,10 +1300,10 @@ class CodeGenerator(ast.NodeVisitor):
             tle_dsa_pipeline = None
 
         # flagtree tle: check supported
-        if IteratorClass in (tle_pipeline, tle_range, tle_dsa_pipeline) and IteratorClass is not None:
+        if IteratorClass in (tle_range, tle_dsa_pipeline) and IteratorClass is not None:
             self._require_tle_primitive(IteratorClass)
 
-        if IteratorClass in [language.range, tle_pipeline, tle_range, tle_dsa_pipeline]:  # flagtree reorder-loop-loads
+        if IteratorClass in [language.range, tle_range, tle_dsa_pipeline]:  # flagtree reorder-loop-loads
             iterator = IteratorClass(*iter_args, **iter_kwargs)
             # visit iterator arguments
             # note: only `range` iterator is supported now
@@ -1307,7 +1317,7 @@ class CodeGenerator(ast.NodeVisitor):
             flatten = iterator.flatten
             warp_specialize = iterator.warp_specialize
             disable_licm = iterator.disable_licm
-            reorder = getattr(iterator, 'reorder', False)  # flagtree reorder-loop-loads
+            reorder = _unwrap_if_constexpr(getattr(iterator, 'reorder', False))  # flagtree reorder-loop-loads
         elif IteratorClass is range:
             # visit iterator arguments
             # note: only `range` iterator is supported now
@@ -1372,9 +1382,12 @@ class CodeGenerator(ast.NodeVisitor):
                 for_op.set_attr("tt.warp_specialize", self.builder.get_unit_attr())
             if disable_licm:
                 for_op.set_attr("llvm.loop_annotation", self.builder.get_disable_loop_licm_attr())
-            # flagtree reorder-loop-loads
+            # flagtree reorder-loop-loads: True moves every unrolled iteration's loads first, an int k >= 1 keeps
+            # them at most k iterations ahead
             if reorder and knobs.language.reorder_loop_loads and _unwrap_if_constexpr(loop_unroll_factor) is not None:
-                for_op.set_attr("tt.reorder", self.builder.get_bool_attr(True))
+                for_op.set_attr(
+                    "tt.reorder",
+                    self.builder.get_bool_attr(True) if reorder is True else self.builder.get_int32_attr(int(reorder)))
 
             self.scf_stack.append(node)
             for_op_body = for_op.get_body(0)

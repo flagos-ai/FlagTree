@@ -616,6 +616,7 @@ void init_triton_llvm(py::module &&m) {
       // External functions that are definitions (i.e. not declarations) are
       // kernel functions.
       .def("is_declaration", &llvm::Function::isDeclaration)
+      .def("has_uses", [](const llvm::Function &fn) { return !fn.use_empty(); })
       .def("is_external_linkage", [](llvm::Function *fn) {
         return fn->getLinkage() == llvm::GlobalValue::ExternalLinkage;
       });
