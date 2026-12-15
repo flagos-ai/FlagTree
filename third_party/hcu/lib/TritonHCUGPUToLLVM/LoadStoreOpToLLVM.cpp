@@ -921,7 +921,11 @@ struct BufferLoadToLocalOpConversion
       Value vecBytesVal = b.i32_val(vecBits / 8);
 
       Value maybeSwizzledMaskElem = maskElem;
-      if (requiresSrcPtrSwizzling)
+      if (requiresSrcPtrSwizzling && op->hasAttr("hcug.linear_row") &&
+          !op.getMask() && vecBits == 128 && vecTy.getNumElements() == 16) {
+        // Same LDS swizzle, but compute the source address locally.
+        offsetElem = b.add(offsetElem, b.shl(swizzleLaneOffset, b.i32_val(4)));
+      } else if (requiresSrcPtrSwizzling)
         applySwizzling(rewriter, loc, offsetElem, maybeSwizzledMaskElem, laneId,
                        swizzleLaneOffset);
 
