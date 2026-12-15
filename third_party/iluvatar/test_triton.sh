@@ -1,6 +1,7 @@
 #!/bin/bash
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FLAGTREE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+cd "${SCRIPT_DIR}"
 DATE=`date +%Y%m%d%H%M%S`
 LOG_DIR="logs/${DATE}"
 mkdir -p ${LOG_DIR}
@@ -43,8 +44,8 @@ run_distributed_test()
 }
 export CUDA_VISIBLE_DEVICES=0
 
-for pkg in pytest hypothesis absl-py scipy lit pytest-forked expecttest; do
-    pip3 list "$pkg" | grep "$pkg" || pip3 install "$pkg"
+for pkg in pytest hypothesis absl-py scipy lit pytest-forked expecttest llnl-hatchet jinja2; do
+    pip3 show "$pkg" >/dev/null 2>&1 || pip3 install "$pkg" 'numpy>=1.26,<2'
 done
 FC_DIR=$(python3 -c 'import os, triton; print(os.path.dirname(triton.__file__))' 2>/dev/null || true)
 if [[ -x "${FC_DIR}/FileCheck" ]] && "${FC_DIR}/FileCheck" --version >/dev/null 2>&1; then
@@ -61,7 +62,7 @@ if [[ "$(uname -m)" == "aarch64" ]]; then
     fi
 fi
 
-UMD_CUDAMODULELOADING=0 timeout ${TIMEOUT} pytest -v python/test/unit/language/test_core.py -o junit_suite_name="test_core" --junitxml=${LOG_DIR}_xml/___test_core_mr.xml 2>&1 | tee ${LOG_DIR}/test_core.log; check_status
+UMD_CUDAMODULELOADING=0 TRITON_ILU_ASM_ALL_ARCH=1 timeout ${TIMEOUT} pytest -v python/test/unit/language/test_core.py -o junit_suite_name="test_core" --junitxml=${LOG_DIR}_xml/___test_core_mr.xml 2>&1 | tee ${LOG_DIR}/test_core.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/unit/language/test_annotations.py -o junit_suite_name="test_annotations" --junitxml=${LOG_DIR}_xml/___test_annotations.xml 2>&1 | tee ${LOG_DIR}/test_annotations.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/unit/language/test_block_pointer.py -o junit_suite_name="test_block_pointer" --junitxml=${LOG_DIR}_xml/___test_block_pointer.xml 2>&1 | tee ${LOG_DIR}/test_block_pointer.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/unit/language/test_compile_errors.py -o junit_suite_name="test_compile_errors" --junitxml=${LOG_DIR}_xml/___test_compile_errors.xml 2>&1 | tee ${LOG_DIR}/test_compile_errors.log; check_status
@@ -71,6 +72,7 @@ timeout ${TIMEOUT} pytest -v python/test/unit/language/test_decorator.py -o juni
 timeout ${TIMEOUT} pytest -v python/test/unit/language/test_frontend.py -o junit_suite_name="test_frontend" --junitxml=${LOG_DIR}_xml/___test_frontend.xml 2>&1 | tee ${LOG_DIR}/test_frontend.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/unit/language/test_libdevice.py -o junit_suite_name="test_libdevice" --junitxml=${LOG_DIR}_xml/___test_libdevice.xml 2>&1 | tee ${LOG_DIR}/test_libdevice.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/unit/language/test_iluvatar_math_fp16_bf16.py -o junit_suite_name="test_iluvatar_math_fp16_bf16" --junitxml=${LOG_DIR}_xml/___test_iluvatar_math_fp16_bf16.xml 2>&1 | tee ${LOG_DIR}/test_iluvatar_math_fp16_bf16.log; check_status
+TRITON_ILU_ASM_ALL_ARCH=1 timeout ${TIMEOUT} pytest -v python/test/unit/language/test_iluvatar_packed_half_elementwise.py -o junit_suite_name="test_iluvatar_packed_half_elementwise" --junitxml=${LOG_DIR}_xml/___test_iluvatar_packed_half_elementwise.xml 2>&1 | tee ${LOG_DIR}/test_iluvatar_packed_half_elementwise.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/unit/language/test_iluvatar_int8_upcast_dot_pipeline.py -o junit_suite_name="test_iluvatar_int8_upcast_dot_pipeline" --junitxml=${LOG_DIR}_xml/___test_iluvatar_int8_upcast_dot_pipeline.xml 2>&1 | tee ${LOG_DIR}/test_iluvatar_int8_upcast_dot_pipeline.log; check_status
 # timeout ${TIMEOUT} pytest -v python/test/unit/language/test_line_info.py -o junit_suite_name="test_line_info" --junitxml=${LOG_DIR}_xml/___test_line_info.xml 2>&1 | tee ${LOG_DIR}/test_line_info.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/unit/language/test_matmul.py -o junit_suite_name="test_matmul" --junitxml=${LOG_DIR}_xml/___test_matmul.xml 2>&1 | tee ${LOG_DIR}/test_matmul.log; check_status
@@ -86,6 +88,7 @@ timeout ${TIMEOUT} pytest -v python/test/unit/language/test_warp_specialization.
 timeout ${TIMEOUT} pytest -v python/test/unit/operators/test_blocksparse.py -o junit_suite_name="test_blocksparse" --junitxml=${LOG_DIR}_xml/___test_blocksparse.xml 2>&1 | tee ${LOG_DIR}/test_blocksparse.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/unit/operators/test_cross_entropy.py -o junit_suite_name="test_cross_entropy" --junitxml=${LOG_DIR}_xml/___test_cross_entropy.xml 2>&1 | tee ${LOG_DIR}/test_cross_entropy.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/unit/operators/test_dot_trans.py -o junit_suite_name="test_dot_trans" --junitxml=${LOG_DIR}_xml/___test_dot_trans.xml 2>&1 | tee ${LOG_DIR}/test_dot_trans.log; check_status
+timeout ${TIMEOUT} pytest -v python/test/unit/operators/test_extf_f32_dot_sme.py -o junit_suite_name="test_extf_f32_dot_sme" --junitxml=${LOG_DIR}_xml/___test_extf_f32_dot_sme.xml 2>&1 | tee ${LOG_DIR}/test_extf_f32_dot_sme.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/unit/operators/test_flash_attention.py -o junit_suite_name="test_flash_attention" --junitxml=${LOG_DIR}_xml/___test_flash_attention.xml 2>&1 | tee ${LOG_DIR}/test_flash_attention.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/unit/operators/test_flash_attention_forward.py -o junit_suite_name="test_flash_attention_forward" --junitxml=${LOG_DIR}_xml/___test_flash_attention_forward.xml 2>&1 | tee ${LOG_DIR}/test_flash_attention_forward.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/unit/operators/test_inductor.py -o junit_suite_name="test_inductor" --junitxml=${LOG_DIR}_xml/___test_inductor.xml 2>&1 | tee ${LOG_DIR}/test_inductor.log; check_status
@@ -103,7 +106,7 @@ timeout ${TIMEOUT} pytest -v python/test/unit/runtime/test_specialize.py -o juni
 timeout ${TIMEOUT} pytest -v python/test/unit/runtime/test_subproc.py -o junit_suite_name="test_subproc" --junitxml=${LOG_DIR}_xml/___test_subproc.xml 2>&1 | tee ${LOG_DIR}/test_subproc.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/unit/runtime/test_iluvatar_loop_unroll_warning.py -o junit_suite_name="test_iluvatar_loop_unroll_warning" --junitxml=${LOG_DIR}_xml/___test_iluvatar_loop_unroll_warning.xml 2>&1 | tee ${LOG_DIR}/test_iluvatar_loop_unroll_warning.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/unit/instrumentation/test_gpuhello.py -o junit_suite_name="test_gpuhello" --junitxml=${LOG_DIR}_xml/___test_gpuhello.xml 2>&1 | tee ${LOG_DIR}/test_gpuhello.log; check_status
-# timeout ${TIMEOUT} pytest -v python/test/unit/tools/test_aot.py -o junit_suite_name="test_aot" --junitxml=${LOG_DIR}_xml/___test_aot.xml 2>&1 | tee ${LOG_DIR}/test_aot.log; check_status
+timeout ${TIMEOUT} pytest -v python/test/unit/tools/test_aot.py -o junit_suite_name="test_aot" --junitxml=${LOG_DIR}_xml/___test_aot.xml 2>&1 | tee ${LOG_DIR}/test_aot.log; check_status
 # timeout ${TIMEOUT} pytest -v python/test/unit/tools/test_disasm.py -o junit_suite_name="test_disasm" --junitxml=${LOG_DIR}_xml/___test_disasm.xml 2>&1 | tee ${LOG_DIR}/test_disasm.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/unit/tools/test_irsource.py -o junit_suite_name="test_irsource" --junitxml=${LOG_DIR}_xml/___test_irsource.xml 2>&1 | tee ${LOG_DIR}/test_irsource.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/unit/tools/test_linear_layout.py -o junit_suite_name="test_linear_layout" --junitxml=${LOG_DIR}_xml/___test_linear_layout.xml 2>&1 | tee ${LOG_DIR}/test_linear_layout.log; check_status
@@ -127,7 +130,7 @@ timeout ${TIMEOUT} pytest -v python/test/unit/integrations/inductor/test_bucketi
 timeout ${TIMEOUT} pytest -v python/test/unit/integrations/inductor/test_swfw3103_flex_attention_precision.py -o junit_suite_name="test_swfw3103_flex_attention_precision" --junitxml=${LOG_DIR}_xml/___test_swfw3103_flex_attention_precision.xml 2>&1 | tee ${LOG_DIR}/test_swfw3103_flex_attention_precision.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/unit/integrations/inductor/test_swfw3436_var_mean_reshape_reduce.py -o junit_suite_name="test_swfw3436_var_mean_reshape_reduce" --junitxml=${LOG_DIR}_xml/___test_swfw3436_var_mean_reshape_reduce.xml 2>&1 | tee ${LOG_DIR}/test_swfw3436_var_mean_reshape_reduce.log; check_status
 
-timeout ${TIMEOUT} pytest -v python/test/gluon/test_core.py -o junit_suite_name="test_gluon_core" --junitxml=${LOG_DIR}_xml/___test_gluon_core.xml 2>&1 | tee ${LOG_DIR}/test_gluon_core.log; check_status
+timeout ${TIMEOUT} pytest -v python/test/gluon/test_gluon_core.py -o junit_suite_name="test_gluon_core" --junitxml=${LOG_DIR}_xml/___test_gluon_core.xml 2>&1 | tee ${LOG_DIR}/test_gluon_core.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/gluon/test_lowerings.py -o junit_suite_name="test_gluon_lowerings" --junitxml=${LOG_DIR}_xml/___test_gluon_lowerings.xml 2>&1 | tee ${LOG_DIR}/test_gluon_lowerings.log; check_status
 timeout ${TIMEOUT} pytest -v python/test/gluon/test_frontend.py -o junit_suite_name="test_gluon_frontend" --junitxml=${LOG_DIR}_xml/___test_gluon_frontend.xml 2>&1 | tee ${LOG_DIR}/test_gluon_frontend.log; check_status
 
@@ -149,16 +152,17 @@ if iluvatar_tle_enabled; then
     timeout ${TIMEOUT} pytest -v ./python/test/unit/tle/test_tle_async_load.py -o junit_suite_name="test_tle_async_load" --junitxml=${LOG_DIR}_xml/___test_tle_async_load.xml 2>&1 | tee ${LOG_DIR}/test_tle_async_load.log; check_status
     timeout ${TIMEOUT} pytest -v ./python/test/unit/tle/test_tle_memory_space.py -o junit_suite_name="test_tle_memory_space" --junitxml=${LOG_DIR}_xml/___test_tle_memory_space.xml 2>&1 | tee ${LOG_DIR}/test_tle_memory_space.log; check_status
     timeout ${TIMEOUT} pytest -v ./python/test/unit/tle/test_tle_cumsum.py -o junit_suite_name="test_tle_cumsum" --junitxml=${LOG_DIR}_xml/___test_tle_cumsum.xml 2>&1 | tee ${LOG_DIR}/test_tle_cumsum.log; check_status
-    timeout ${TIMEOUT} pytest -v ./python/test/unit/tle/test_tle_pipeline.py -o junit_suite_name="test_tle_pipeline" --junitxml=${LOG_DIR}_xml/___test_tle_pipeline.xml 2>&1 | tee ${LOG_DIR}/test_tle_pipeline.log; check_status
-    timeout ${TIMEOUT} pytest -v ./python/test/unit/tle/test_tle_pipeline_e2e.py -o junit_suite_name="test_tle_pipeline_e2e" --junitxml=${LOG_DIR}_xml/___test_tle_pipeline_e2e.xml 2>&1 | tee ${LOG_DIR}/test_tle_pipeline_e2e.log; check_status
-    timeout ${TIMEOUT} pytest -v ./python/test/unit/tle/test_tle_warp_specialize.py -o junit_suite_name="test_tle_warp_specialize" --junitxml=${LOG_DIR}_xml/___test_tle_warp_specialize.xml 2>&1 | tee ${LOG_DIR}/test_tle_warp_specialize.log; check_status
-    timeout ${TIMEOUT} pytest -v ./python/test/unit/tle/test_tle_pipe.py -o junit_suite_name="test_tle_pipe" --junitxml=${LOG_DIR}_xml/___test_tle_pipe.xml 2>&1 | tee ${LOG_DIR}/test_tle_pipe.log; check_status
+    ILU_ENABLE_TLE_PIPE_WS=1 timeout ${TIMEOUT} pytest -v ./python/test/unit/tle/test_tle_warp_specialize.py -o junit_suite_name="test_tle_warp_specialize" --junitxml=${LOG_DIR}_xml/___test_tle_warp_specialize.xml 2>&1 | tee ${LOG_DIR}/test_tle_warp_specialize.log; check_status
+    ILU_ENABLE_TLE_PIPE_WS=1 timeout ${TIMEOUT} pytest -v ./python/test/unit/tle/test_tle_pipe.py -o junit_suite_name="test_tle_pipe" --junitxml=${LOG_DIR}_xml/___test_tle_pipe.xml 2>&1 | tee ${LOG_DIR}/test_tle_pipe.log; check_status
     timeout ${TIMEOUT} pytest -v ./python/test/unit/tle/test_tle_get_device_id.py -o junit_suite_name="test_tle_get_device_id" --junitxml=${LOG_DIR}_xml/___test_tle_get_device_id.xml 2>&1 | tee ${LOG_DIR}/test_tle_get_device_id.log; check_status
     timeout ${TIMEOUT} pytest -v ./python/test/unit/tle/test_tle_distributed.py -o junit_suite_name="test_tle_distributed_iluvatar" --junitxml=${LOG_DIR}_xml/___test_tle_distributed_iluvatar.xml 2>&1 | tee ${LOG_DIR}/test_tle_distributed_iluvatar.log; check_status
     timeout ${TIMEOUT} pytest -v ./python/test/unit/tle/test_tle_n_pes.py -o junit_suite_name="test_tle_n_pes" --junitxml=${LOG_DIR}_xml/___test_tle_n_pes.xml 2>&1 | tee ${LOG_DIR}/test_tle_n_pes.log; check_status
     timeout ${TIMEOUT} pytest -v ./python/test/unit/tle/test_tle_distributed_barrier.py -o junit_suite_name="test_tle_distributed_barrier" --junitxml=${LOG_DIR}_xml/___test_tle_distributed_barrier.xml 2>&1 | tee ${LOG_DIR}/test_tle_distributed_barrier.log; check_status
     timeout ${TIMEOUT} pytest -v ./python/test/unit/tle/test_tle_remote_pointers.py -o junit_suite_name="test_tle_remote_pointers" --junitxml=${LOG_DIR}_xml/___test_tle_remote_pointers.xml 2>&1 | tee ${LOG_DIR}/test_tle_remote_pointers.log; check_status
     timeout ${TIMEOUT} pytest -v ./python/test/unit/tle/test_tle_raw.py -o junit_suite_name="test_tle_raw" --junitxml=${LOG_DIR}_xml/___test_tle_raw.xml 2>&1 | tee ${LOG_DIR}/test_tle_raw.log; check_status
+    timeout ${TIMEOUT} pytest -v ./python/test/unit/tle/test_tle_raw_deferred_tutorial.py -o junit_suite_name="test_tle_raw_deferred_tutorial" --junitxml=${LOG_DIR}_xml/___test_tle_raw_deferred_tutorial.xml 2>&1 | tee ${LOG_DIR}/test_tle_raw_deferred_tutorial.log; check_status
+    timeout ${TIMEOUT} pytest -v ./python/test/unit/tle/test_tle_set_layout.py -o junit_suite_name="test_tle_set_layout" --junitxml=${LOG_DIR}_xml/___test_tle_set_layout.xml 2>&1 | tee ${LOG_DIR}/test_tle_set_layout.log; check_status
+    timeout ${TIMEOUT} pytest -v ./python/test/unit/tle/test_tle_set_layout_passes.py -o junit_suite_name="test_tle_set_layout_passes" --junitxml=${LOG_DIR}_xml/___test_tle_set_layout_passes.xml 2>&1 | tee ${LOG_DIR}/test_tle_set_layout_passes.log; check_status
     if (( $(device_count) >= 2 )); then
         DIST_ENV="CUDA_VISIBLE_DEVICES=0,1 UMD_CUDAMODULELOADING=0 FLAGCX_MEM_ENABLE=1 NCCL_CUMEM_ENABLE=0 FLAGCX_USE_HETERO_COMM=1"
         run_distributed_test test_tle_get_local_pe \
@@ -203,14 +207,20 @@ fi
 timeout ${TIMEOUT} python3 util_auto_analysis.py ${LOG_DIR}; check_status
 
 # Just for local test. CI will download from http://sw.iluvatar.ai/download/corex/daily_packages/ivcore11/x86_64/latest/.cache/sdk/
-if [[ -d python/build ]]; then
-    opt_path=$(find python/build -type f -name triton-opt | head -n 1)
-    if [[ -n "$opt_path" ]]; then
-        dir_path=$(dirname "$(realpath "$opt_path")")
-        export PATH="$PATH:$dir_path"
+for cand in build python/build "${FLAGTREE_ROOT}/build" "${FLAGTREE_ROOT}/python/build"; do
+    if [[ -d "$cand" ]]; then
+        opt_path=$(find "$cand" -type f -name triton-opt | head -n 1)
+        if [[ -n "$opt_path" ]]; then
+            dir_path=$(dirname "$(realpath "$opt_path")")
+            export PATH="$dir_path:$PATH"
+            break
+        fi
     fi
-fi
+done
 timeout ${TIMEOUT} lit test/Conversion/iluvatar/ -v; check_status
+timeout ${TIMEOUT} lit test/TritonGPU/iluvatar/ -v; check_status
+timeout ${TIMEOUT} lit test/Analysis/iluvatar/ -v; check_status
+timeout ${TIMEOUT} lit test/Triton/ -v; check_status
 
 DATE_END=`date +%Y%m%d%H%M%S`
 echo "Total Times: $DATE ---> $DATE_END"

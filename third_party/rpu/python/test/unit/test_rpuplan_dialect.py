@@ -459,6 +459,7 @@ def test_rpuplan_direct_emitter_lists_supported_patterns(monkeypatch):
     assert set(rpu._direct_rpurc_supported_patterns()) == {
         "add",
         "gemm",
+        "flashattention",
         "softmax",
         "convkxk",
         "resnet_block",
@@ -632,9 +633,13 @@ def test_rpuplan_direct_emitter_add_contiguous(tmp_path, monkeypatch):
     assert result["pattern"] == "add"
     assert '#include "rpu_tile.h"\nusing namespace rpu;\n' in result["source"]
     assert "\\n" not in result["source"]
-    assert "ctx.load_contig<16>(arg1)" in result["source"]
-    assert "ctx.load_contig<16>(arg2)" in result["source"]
-    assert "ctx.store_contig<16>(arg0, result)" in result["source"]
+    assert "TensorTileView<half,16,16,rpu::MemScope::Local>" in result["source"]
+    assert "lhs_view{arg1,1,16,16,1,0,0}" in result["source"]
+    assert "rhs_view{arg2,1,16,16,1,0,0}" in result["source"]
+    assert "out_view{arg0,1,16,16,1,0,0}" in result["source"]
+    assert "ctx.load(lhs_view)" in result["source"]
+    assert "ctx.load(rhs_view)" in result["source"]
+    assert "ctx.store(out_view, result)" in result["source"]
 
 
 def test_rpuplan_direct_emitter_add_large_and_masked(tmp_path, monkeypatch):
@@ -662,8 +667,13 @@ def test_rpuplan_direct_emitter_add_large_and_masked(tmp_path, monkeypatch):
     assert "auto frame = ctx.tile_frame();" in large["source"]
     assert "\\n" not in large["source"]
     assert "\\n" not in masked["source"]
-    assert "make_shape(4096, 16)" in large["source"]
-    assert "rpu::make_coord(2048, 0)" in large["source"]
+    # 256 Triton elements form exactly one V256, not 256 V256s.
+    assert large["source"].count("rpu::tile::load_contig<1>") == 2
+    assert large["source"].count("rpu::tile::store_contig<1>") == 1
+    assert "arg1 + block_base + 0" in large["source"]
+    assert "arg0 + block_base + 0" in large["source"]
+    assert large["source"].count("auto frame = ctx.tile_frame();") == 1
+    assert "make_shape(4096, 16)" not in large["source"]
     assert "make_shape(1, 17)" in masked["source"]
     assert "ctx.load<half, 16, 32>" in masked["source"]
     assert "ctx.store_contig<32>" not in masked["source"]
@@ -688,7 +698,7 @@ def test_rpuplan_direct_emitter_gemm_and_softmax(tmp_path, monkeypatch):
     assert "ctx.store<half, 32, 16>" in gemm["source"]
     assert "ctx.reduce_max_all" in softmax["source"]
     assert "rpu::exp" in softmax["source"]
-    assert "ctx.store_contig<1>(arg0, y)" in softmax["source"]
+    assert "rpu::tile::store_contig<1>(arg0, y, &ctx)" in softmax["source"]
 
 
 def test_rpuplan_direct_emitter_convkxk(tmp_path, monkeypatch):
