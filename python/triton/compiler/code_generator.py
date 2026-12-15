@@ -758,6 +758,18 @@ class CodeGenerator(ast.NodeVisitor):
             if isinstance(value, language.tuple):
                 return _apply_to_tuple_values(value, _sanitize_value)
             native_nontensor_types = (language.dtype, language.tuple)
+            # begin flagtree tle
+            # A ``constexpr`` leaf wrapping a compile-time-only TLE object (e.g. a
+            # ``tle.device_mesh`` threaded through a warp_specialize partition
+            # tuple) has no tensor form; unwrapping it would hand the host object
+            # to ``to_tensor``, which fails when a mixed tuple such as
+            # ``(constexpr(mesh), program_id(0))`` is unpacked (``mesh, offset =
+            # ctx``). The preservation policy is owned by the TLE semantic, so
+            # native Triton keeps its original unwrap/to_tensor behavior.
+            preserve_leaf = getattr(self.semantic, "preserve_constexpr_assignment_leaf", None)
+            if preserve_leaf is not None and isinstance(value, constexpr) and preserve_leaf(value.value):
+                return value
+            # end flagtree tle
             value = _unwrap_if_constexpr(value)
             if value is not None and \
                 not _is_triton_value(value) and \
