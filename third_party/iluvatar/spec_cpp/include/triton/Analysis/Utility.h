@@ -52,6 +52,10 @@ public:
 
   bool isWarpSynchronous();
 
+  // True if the reduction axis varies only across registers, never across
+  // lanes, warps or CTAs. Other axes may still be distributed across threads.
+  bool isThreadLocal();
+
   unsigned getInterWarpSizeWithUniqueData();
 
   unsigned getIntraWarpSizeWithUniqueData();

@@ -73,3 +73,18 @@ def is_hip_cdna3():
 def is_hip_cdna4():
     target = current_target()
     return target is not None and target.arch == "gfx950"
+
+
+@constexpr_function
+def is_hip_gfx1250():
+    # Triton 3.8/3.9 API parity (triton-lang/triton#9651, #11945) for
+    # packages written against it, such as vLLM's triton_kernels. An
+    # architecture check only: FlagTree does not support gfx1250, so it is
+    # False on every device FlagTree supports.
+    target = current_target()
+    return target is not None and target.backend == "hip" and target.arch.startswith("gfx1250")
+
+
+# Upstream main renamed the predicate is_hip_cdna5 (triton-lang/triton#12279);
+# both names are the same constexpr function.
+is_hip_cdna5 = is_hip_gfx1250

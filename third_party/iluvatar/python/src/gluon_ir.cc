@@ -121,15 +121,12 @@ struct GluonOpBuilder : public TritonOpBuilder {
 struct GluonLayouts {
   py::handle AutoLayout;
   py::handle CoalescedLayout;
-  py::handle BlockedLayout;
   py::handle SliceLayout;
   py::handle DistributedLinearLayout;
-  py::handle DotOperandLayout;
   py::handle NVMMADistributedLayout;
   py::handle TensorMemoryScalesLayout;
   py::handle TensorMemoryLayout;
   py::handle NVMMASharedLayout;
-  py::handle SwizzledSharedLayout;
   py::handle SharedLinearLayout;
   py::handle PaddedSharedLayout;
   py::handle IluvatarMMALayout;
@@ -146,11 +143,9 @@ struct GluonLayouts {
         py::module::import("triton.experimental.gluon.iluvatar._layouts");
     AutoLayout = py::object(layouts.attr("AutoLayout")).release();
     CoalescedLayout = py::object(layouts.attr("CoalescedLayout")).release();
-    BlockedLayout = py::object(layouts.attr("BlockedLayout")).release();
     SliceLayout = py::object(layouts.attr("SliceLayout")).release();
     DistributedLinearLayout =
         py::object(layouts.attr("DistributedLinearLayout")).release();
-    DotOperandLayout = py::object(layouts.attr("DotOperandLayout")).release();
     NVMMADistributedLayout =
         py::object(layouts.attr("NVMMADistributedLayout")).release();
     TensorMemoryScalesLayout =
@@ -158,8 +153,6 @@ struct GluonLayouts {
     TensorMemoryLayout =
         py::object(blackwellLayouts.attr("TensorMemoryLayout")).release();
     NVMMASharedLayout = py::object(layouts.attr("NVMMASharedLayout")).release();
-    SwizzledSharedLayout =
-        py::object(layouts.attr("SwizzledSharedLayout")).release();
     SharedLinearLayout =
         py::object(layouts.attr("SharedLinearLayout")).release();
     PaddedSharedLayout =
@@ -203,17 +196,12 @@ py::object layoutToGluon(Attribute layout) {
   static GluonLayouts layouts;
   if (auto blocked = dyn_cast<ttg::BlockedEncodingAttr>(layout)) {
     auto cgaBases = getCgaLayoutBases(blocked.getCTALayout());
-    if (blocked.getIsSme() || blocked.getSmeMask())
-      return layouts.IluvatarBlockedLayout(
-          toStdVector(blocked.getSizePerThread()),
-          toStdVector(blocked.getThreadsPerWarp()),
-          toStdVector(blocked.getWarpsPerCTA()),
-          toStdVector(blocked.getOrder()), cgaBases, blocked.getIsSme(),
-          blocked.getSmeMask(), toStdVector(blocked.getSmeWarpsPerCTA()));
-    return layouts.BlockedLayout(toStdVector(blocked.getSizePerThread()),
-                                 toStdVector(blocked.getThreadsPerWarp()),
-                                 toStdVector(blocked.getWarpsPerCTA()),
-                                 toStdVector(blocked.getOrder()), cgaBases);
+    return layouts.IluvatarBlockedLayout(
+        toStdVector(blocked.getSizePerThread()),
+        toStdVector(blocked.getThreadsPerWarp()),
+        toStdVector(blocked.getWarpsPerCTA()), toStdVector(blocked.getOrder()),
+        cgaBases, blocked.getLoadType(), blocked.getSmeMask(),
+        toStdVector(blocked.getSmeWarpsPerCTA()));
   } else if (auto sliced = dyn_cast<ttg::SliceEncodingAttr>(layout)) {
     return layouts.SliceLayout(sliced.getDim(),
                                layoutToGluon(sliced.getParent()));
@@ -229,12 +217,9 @@ py::object layoutToGluon(Attribute layout) {
         ll.getBases().lookup(kWarp), ll.getBases().lookup(kBlock),
         toStdVector(ll.getOutDimSizes()));
   } else if (auto dotOp = dyn_cast<ttg::DotOperandEncodingAttr>(layout)) {
-    if (dotOp.getUseSme() != 0 || dotOp.getKRotate() != 0)
-      return layouts.IluvatarDotOperandLayout(
-          dotOp.getOpIdx(), layoutToGluon(dotOp.getParent()), dotOp.getKWidth(),
-          dotOp.getUseSme(), dotOp.getKRotate());
-    return layouts.DotOperandLayout(
-        dotOp.getOpIdx(), layoutToGluon(dotOp.getParent()), dotOp.getKWidth());
+    return layouts.IluvatarDotOperandLayout(
+        dotOp.getOpIdx(), layoutToGluon(dotOp.getParent()), dotOp.getKWidth(),
+        dotOp.getUseSme(), dotOp.getKRotate());
   } else if (auto mma = dyn_cast<ttg::NvidiaMmaEncodingAttr>(layout)) {
     auto cgaBases = getCgaLayoutBases(mma.getCTALayout());
     return layouts.NVMMADistributedLayout(
@@ -259,13 +244,9 @@ py::object layoutToGluon(Attribute layout) {
   } else if (auto swizzled =
                  dyn_cast<ttg::SwizzledSharedEncodingAttr>(layout)) {
     auto cgaBases = getCgaLayoutBases(swizzled.getCTALayout());
-    if (swizzled.getUseTcu())
-      return layouts.IluvatarSwizzledSharedLayout(
-          swizzled.getVec(), swizzled.getPerPhase(), swizzled.getMaxPhase(),
-          toStdVector(swizzled.getOrder()), cgaBases, swizzled.getUseTcu());
-    return layouts.SwizzledSharedLayout(
+    return layouts.IluvatarSwizzledSharedLayout(
         swizzled.getVec(), swizzled.getPerPhase(), swizzled.getMaxPhase(),
-        toStdVector(swizzled.getOrder()), cgaBases);
+        toStdVector(swizzled.getOrder()), cgaBases, swizzled.getUseTcu());
   } else if (auto sharedLl = dyn_cast<ttg::SharedLinearEncodingAttr>(layout)) {
     const auto &ll = sharedLl.getLinearLayout();
     auto ctx = layout.getContext();
@@ -347,26 +328,20 @@ void init_gluon_ir(py::module &&m) {
                  /*mutableMemory=*/true,
                  /*allocShape=*/allocShape);
            })
-      // The SME arguments default so that the core BlockedLayout, which knows
-      // nothing about SME, can keep calling this with five arguments.
-      .def(
-          "get_blocked_layout",
-          [](GluonOpBuilder &self, std::vector<unsigned> &sizePerThread,
-             std::vector<unsigned> &threadsPerWarp,
-             std::vector<unsigned> &warpsPerCta, std::vector<unsigned> &order,
-             std::vector<std::vector<int32_t>> &cgaBases, bool isSme,
-             bool smeMask, std::vector<unsigned> &smeWarpsPerCTA) -> Attribute {
-            auto ctx = self.getContext();
-            unsigned rank = order.size();
-            auto ctaLayout = buildCtaLayoutAttr(ctx, cgaBases, rank);
-            return self.getChecked<ttg::BlockedEncodingAttr>(
-                ctx, sizePerThread, threadsPerWarp, warpsPerCta, order,
-                ctaLayout, isSme, smeMask, smeWarpsPerCTA);
-          },
-          py::arg("size_per_thread"), py::arg("threads_per_warp"),
-          py::arg("warps_per_cta"), py::arg("order"), py::arg("cga_layout"),
-          py::arg("is_sme") = false, py::arg("sme_mask") = false,
-          py::arg("sme_warps_per_cta") = std::vector<unsigned>())
+      .def("get_blocked_layout",
+           [](GluonOpBuilder &self, std::vector<unsigned> &sizePerThread,
+              std::vector<unsigned> &threadsPerWarp,
+              std::vector<unsigned> &warpsPerCta, std::vector<unsigned> &order,
+              std::vector<std::vector<int32_t>> &cgaBases, unsigned loadType,
+              bool smeMask,
+              std::vector<unsigned> &smeWarpsPerCTA) -> Attribute {
+             auto ctx = self.getContext();
+             unsigned rank = order.size();
+             auto ctaLayout = buildCtaLayoutAttr(ctx, cgaBases, rank);
+             return self.getChecked<ttg::BlockedEncodingAttr>(
+                 ctx, sizePerThread, threadsPerWarp, warpsPerCta, order,
+                 ctaLayout, smeMask, smeWarpsPerCTA, loadType);
+           })
       .def("get_slice_layout",
            [](GluonOpBuilder &self, unsigned dim,
               Attribute parent) -> Attribute {
@@ -402,15 +377,12 @@ void init_gluon_ir(py::module &&m) {
              auto attr = ttg::LinearEncodingAttr::get(ctx, linearLayout);
              return layoutToGluon(attr);
            })
-      .def(
-          "get_dot_operand_layout",
-          [](GluonOpBuilder &self, unsigned opIdx, Attribute parent,
-             unsigned kWidth, unsigned useSme, unsigned kRotate) -> Attribute {
-            return self.getChecked<ttg::DotOperandEncodingAttr>(
-                self.getContext(), opIdx, parent, kWidth, useSme, kRotate);
-          },
-          py::arg("operand_index"), py::arg("parent"), py::arg("k_width"),
-          py::arg("use_sme") = 0, py::arg("k_rotate") = 0)
+      .def("get_dot_operand_layout",
+           [](GluonOpBuilder &self, unsigned opIdx, Attribute parent,
+              unsigned kWidth, unsigned useSme, unsigned kRotate) -> Attribute {
+             return self.getChecked<ttg::DotOperandEncodingAttr>(
+                 self.getContext(), opIdx, parent, kWidth, useSme, kRotate);
+           })
       .def("get_mma_layout",
            [](GluonOpBuilder &self, std::vector<unsigned> &version,
               std::vector<unsigned> &warpsPerCta,

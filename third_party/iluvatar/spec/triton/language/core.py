@@ -2156,8 +2156,6 @@ def load(pointer, mask=None, other=None, stride=None, boundary_check=(), padding
     # `mask` and `other` can be constexpr
     mask = _unwrap_if_constexpr(mask)
     other = _unwrap_if_constexpr(other)
-    if mask is not None and other is None:
-        other = 0
     # `stride` (Iluvatar SME): when provided, the load is forced through the SME
     # path with this row stride; the user owns alignment/correctness.
     stride = _unwrap_if_constexpr(stride)
@@ -2951,6 +2949,26 @@ def max_constancy(input, values, _semantic=None):
             raise TypeError(f"values element {i} must have type `constexpr[int]`, got `constexpr[{type(d.value)}]")
     values = [x.value for x in values]
     return _semantic.max_constancy(input, values)
+
+
+@builtin
+def corex_sme(input, values, _semantic=None):
+    """
+    Let the compiler know the row stride of :code:`input`, so that loads from it
+    can be widened into Corex SME strided accesses.
+
+    e.g. if :code:`values` is 32, consecutive rows of :code:`input` start 32
+    elements apart.
+    """
+    if isinstance(values, constexpr):
+        values = [values]
+    for i, d in enumerate(values):
+        if not isinstance(d, constexpr):
+            raise TypeError(f"values element {i} must have type `constexpr`")
+        if not isinstance(d.value, int):
+            raise TypeError(f"values element {i} must have type `constexpr[int]`, got `constexpr[{type(d.value)}]")
+    values = [x.value for x in values]
+    return _semantic.corex_sme(input, values)
 
 
 @builtin

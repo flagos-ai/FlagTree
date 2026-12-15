@@ -53,6 +53,13 @@ namespace gpu {
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h.inc"
 
 namespace {
+#if defined(__TLE__) || defined(__ILUVATAR_TLE__)
+static bool hasTleLayoutHint(Operation *op) {
+  return op->hasAttr("tle.explicit_memory_encoding") ||
+         llvm::any_of(op->getResults(), getTleLayoutHint);
+}
+#endif
+
 // Change the destination layout of reshape ops allowing reorder when used by a
 // reduction in order to minimize the amount of cross thread communication for
 // the reduction.
@@ -63,7 +70,7 @@ struct OptimizeReshapeLayoutPattern : public OpRewritePattern<ReshapeOp> {
   LogicalResult matchAndRewrite(ReshapeOp viewOp,
                                 PatternRewriter &rewriter) const override {
 #if defined(__TLE__) || defined(__ILUVATAR_TLE__)
-    if (hasTleExplicitEncoding(viewOp))
+    if (hasTleLayoutHint(viewOp))
       return failure();
 #endif
     if (!viewOp.getAllowReorder())
@@ -264,7 +271,7 @@ struct OptimizeGatherLayoutPattern : public mlir::OpRewritePattern<GatherOp> {
   LogicalResult matchAndRewrite(GatherOp op,
                                 PatternRewriter &rewriter) const override {
 #if defined(__TLE__) || defined(__ILUVATAR_TLE__)
-    if (hasTleExplicitEncoding(op))
+    if (hasTleLayoutHint(op))
       return failure();
 #endif
     if (op.getEfficientLayout())
@@ -327,7 +334,7 @@ class TritonGPUOptimizeThreadLocalityPass
         return;
       Operation *user = *(reduce->getUsers().begin());
 #if defined(__TLE__) || defined(__ILUVATAR_TLE__)
-      if (hasTleExplicitEncoding(reduce) || hasTleExplicitEncoding(user))
+      if (hasTleLayoutHint(reduce) || hasTleLayoutHint(user))
         return;
 #endif
       if (!user->hasOneUse())

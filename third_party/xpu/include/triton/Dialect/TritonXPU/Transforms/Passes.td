@@ -41,6 +41,17 @@ def TritonXPUTLELegalize : Pass<"tritonxpu-tle-legalize", "mlir::ModuleOp"> {
   let dependentDialects = ["mlir::triton::xpu::TritonXPUDialect"];
 }
 
+def TritonXPUAddDistributedParams
+    : Pass<"tritonxpu-add-distributed-params", "mlir::ModuleOp"> {
+  let summary = "Add FlagCX communicator and memory parameters to TLE kernels.";
+}
+
+def TritonXPUInsertDeviceInit
+    : Pass<"tritonxpu-insert-device-init", "mlir::ModuleOp"> {
+  let summary = "Bind FlagCX device state once at the XPU kernel entry.";
+  let dependentDialects = ["mlir::triton::xpu::TritonXPUDialect"];
+}
+
 def TritonXPULegalize : Pass<"tritonxpu-legalize", "mlir::ModuleOp"> {
   let summary = "Legalize for XPU.";
 
@@ -58,6 +69,12 @@ def TritonXPULegalize : Pass<"tritonxpu-legalize", "mlir::ModuleOp"> {
                         /*default*/ "1", "groups per cluster">,
                  Option<"isUseMaskZero", "is-use-mask-zero", "bool",
                         /*default*/ "0", "Whether Use Mask Zero Method">,
+                 Option<"allowRank3", "allow-rank3", "bool",
+                        /*default*/ "0",
+                        "Accept rank-3 tensors. Off by default: CoreTiling, "
+                        "Vectorize and TritonXPUToLLVM still assume rank <= 2, "
+                        "so enabling this only makes Legalize produce rank-3 IR "
+                        "for its own tests.">,
   ];
 }
 

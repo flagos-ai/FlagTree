@@ -431,7 +431,14 @@ def create_function_from_signature(sig, kparams, backend):
     # signature
     for name, kp in zip(sig.parameters.keys(), kparams):
         if kp.is_constexpr:
-            specialization.append(f'("constexpr", {name})')
+            # flagtree reorder-loop-loads: True == 1 and hash(True) == hash(1), so the
+            # key of a constexpr launched with True would equal the key of the same
+            # constexpr launched with 1 and the first binary would serve both. That
+            # matters now that `tle.range(reorder=...)` takes both (`True` and `k = 1`
+            # are different schedules). A bool therefore carries its type in the key;
+            # every other constexpr keeps the key it always had.
+            specialization.append(
+                f'("constexpr", {name}, _bool_type) if {name}.__class__ is _bool_type else ("constexpr", {name})')
         else:
             is_const = 'True' if kp.is_const else 'False'
             specialize = 'False' if kp.do_not_specialize else 'True'
@@ -473,6 +480,7 @@ def dynamic_func({", ".join(list(map(arg, sig.parameters.items())) + ["**options
     func_namespace["specialize_impl"] = specialize_impl
     func_namespace["backend"] = backend
     func_namespace["JITCallable"] = JITCallable
+    func_namespace["_bool_type"] = bool  # flagtree reorder-loop-loads: keep True apart from 1
 
     # Execute the function string in func_namespace to create the function
     exec(func_body, func_namespace)
@@ -897,7 +905,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
                 kernel_cache[key] = kernel
                 # flagtree tle raw
                 try:
-                    from triton.experimental.tle.raw.cuda.runtime import run_kernel_init_hooks
+                    from triton.experimental.tle.raw.kernel_hooks import run_kernel_init_hooks
                 except ImportError:
                     pass
                 else:
@@ -911,7 +919,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
             kernel_cache[key] = kernel
             # flagtree tle raw
             try:
-                from triton.experimental.tle.raw.cuda.runtime import run_kernel_init_hooks
+                from triton.experimental.tle.raw.kernel_hooks import run_kernel_init_hooks
             except ImportError:
                 pass
             else:
