@@ -710,6 +710,10 @@ class HIPBackend(BaseBackend):
         # register read before data-duplication lowering allocates LDS staging.
         if options.arch == "gfx936" and options.prefer_wide_async_copy:
             hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
+        # Reuse dominating layout conversions before materializing LDS copies.
+        # A late CSE can merge the allocations but leave a reload in a nested
+        # region, extending the LDS lifetime into later tiles.
+        passes.common.add_cse(pm)
         passes.ttgpuir.add_reduce_data_duplication(pm)
         if options.wave_private_sync:
             # Ordinary dot-operand conversions become local allocations here.
