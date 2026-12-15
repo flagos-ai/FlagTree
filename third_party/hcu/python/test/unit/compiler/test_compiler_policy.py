@@ -249,6 +249,50 @@ def test_native_operand_and_issue_schedules_are_independent(monkeypatch, reuse, 
     assert result.split()[1:] == [name for enabled, name in ((reuse, "reuse"), (issue, "issue")) if enabled]
 
 
+@pytest.mark.parametrize("selection", ("unchanged", "accepted", "rejected", "override"))
+def test_assembly_and_binary_commit_the_same_candidate(monkeypatch, selection):
+    from triton import knobs
+    from triton.backends.compiler import GPUTarget, Language
+
+    compiler = _memory_schedule_policy_compiler
+    backend = compiler.HIPBackend(GPUTarget("hip", "gfx936", 64))
+    events = []
+
+    def emit(src, metadata, options, _skip_schedules=False):
+        candidate = selection != "unchanged" and not _skip_schedules
+        events.append(("emit", candidate))
+        metadata["variant"] = "rewrite" if candidate else "original"
+        if candidate:
+            metadata["hcu_native_candidate"] = True
+            metadata["candidate_only"] = True
+        return metadata["variant"]
+
+    def assemble(asm, metadata, options):
+        events.append(("assemble", asm))
+        if selection == "rejected" and asm == "rewrite":
+            raise compiler.HSACOError("rejected rewrite")
+        return asm.encode()
+
+    monkeypatch.setattr(knobs.compilation, "override", selection == "override")
+    monkeypatch.setattr(compiler.HIPBackend, "make_amdgcn", staticmethod(emit))
+    monkeypatch.setattr(compiler.HIPBackend, "make_hsaco", staticmethod(assemble))
+    stages, metadata = {}, {}
+    backend.add_stages(stages, compiler.HIPOptions(arch="gfx936"), Language.TRITON)
+    asm = stages["amdgcn"]("llir", metadata)
+    if selection == "override":
+        assert events == [("emit", True)]
+        assert stages["hsaco"]("overridden", metadata) == b"overridden"
+    else:
+        assert stages["hsaco"](asm, metadata) == asm.encode()
+        if selection == "rejected":
+            assert asm == "original"
+            assert "candidate_only" not in metadata
+            assert events == [("emit", True), ("assemble", "rewrite"), ("emit", False), ("assemble", "original")]
+        else:
+            assert events == [("emit", selection == "accepted"), ("assemble", asm)]
+    assert "hcu_native_candidate" not in metadata
+
+
 # min shared memory
 from triton.backends.compiler import GPUTarget
 from triton._C import libtriton

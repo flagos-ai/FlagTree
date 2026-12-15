@@ -1,7 +1,7 @@
 """Issue independent LDS operand reads before adjacent global register loads."""
 
 import re
-from itertools import takewhile
+from itertools import groupby
 
 from . import native_isa_model as isa
 from .native_isa_model import _registers
@@ -33,32 +33,45 @@ def _lds_read(inst):
     return bool(address and _DS_FLAGS.fullmatch(address[1]))
 
 
+def _read_kind(inst):
+    if _vm_read(inst):
+        return "vm"
+    if _lds_read(inst):
+        return "lds"
+    return None
+
+
 def _move_groups(assembly, name):
     model = isa.parse_kernel(assembly, name)
     ops, lines = model["instructions"], model["lines"]
     label_lines = set(model["label_lines"].values())
     target_lines = {model["label_lines"][label] for label in model["leaders"]}
     edits, sites = {}, []
-    for index, inst in enumerate(ops[1:], 1):
-        if not _vm_read(ops[index - 1]) or not _lds_read(inst):
+    vm = []
+    for kind, group in groupby(ops, _read_kind):
+        if kind == "vm":
+            vm = list(group)
             continue
-        vm = list(takewhile(_vm_read, reversed(ops[:index])))[::-1]
-        lds = list(takewhile(_lds_read, ops[index:]))
-        if len(vm) < 2 or len(lds) < 2:
+        if kind != "lds" or len(vm) < 2:
+            vm = []
             continue
-        start, end = vm[0]["line"], lds[-1]["line"]
+        loads, vm = vm, []
+        lds = list(group)
+        if len(lds) < 2:
+            continue
+        start, end = loads[0]["line"], lds[-1]["line"]
         block = range(start, end + 1)
         if target_lines.intersection(block) or any(line not in label_lines and lines[line].lstrip().startswith(".")
                                                    and not lines[line].lstrip().startswith((".loc", ".file"))
                                                    for line in block):
             continue
-        vm_registers = set().union(*(_registers(i["args"]) for i in vm))
+        vm_registers = set().union(*(_registers(i["args"]) for i in loads))
         lds_registers = set().union(*(_registers(i["args"]) for i in lds))
         if vm_registers & lds_registers:
             continue
         edits[start] = "".join(lines[i["line"]] for i in lds) + lines[start]
         edits.update({i["line"]: "" for i in lds})
-        sites.append({"vm_count": len(vm), "lds_count": len(lds), "line": start + 1})
+        sites.append({"vm_count": len(loads), "lds_count": len(lds), "line": start + 1})
     return "".join(edits.get(index, line) for index, line in enumerate(lines)), sites
 
 
