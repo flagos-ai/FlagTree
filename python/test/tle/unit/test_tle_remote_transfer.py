@@ -263,21 +263,34 @@ def test_device_transfer_rejects_strided_copy(target, capfd):
 
 
 def _run_two_gpu_test():
-    """Run with torchrun --standalone --nproc-per-node=2 and a P2P-enabled FlagCX runtime."""
+    """Run test_tle_remote_transfer.sh on two P2P-capable NVIDIA GPUs."""
     import torch
     import torch.distributed as dist
 
     if int(os.environ["WORLD_SIZE"]) != 2 or int(os.environ["LOCAL_WORLD_SIZE"]) != 2:
         raise RuntimeError("this test requires two ranks on one node")
+    if torch.cuda.device_count() < 2:
+        raise RuntimeError("this test requires two visible CUDA devices")
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
-    pool = tle.get_mem_pool()
     peer = 1 - local_rank
+
+    def check_result(actual, expected, operation):
+        matches = (actual == expected).all().to(torch.int32)
+        dist.all_reduce(matches, op=dist.ReduceOp.MIN)
+        if matches.item() != 1:
+            raise AssertionError(f"node-local {operation} copied incorrect data")
+        if local_rank == 0:
+            print(f"PASSED: node-local {operation}", flush=True)
+
     src_offset, dst_offset, valid_n, block_size = 3, 21, 9, 16
-    with torch.cuda.use_mem_pool(pool):
-        buffer = torch.empty(64, dtype=torch.float32, device="cuda")
-    ctx = tle.create_dist_tensor(buffer)
     try:
+        pool = tle.get_mem_pool()
+        if pool is None:
+            raise RuntimeError("Failed to initialize the FlagCX memory pool")
+        with torch.cuda.use_mem_pool(pool):
+            buffer = torch.empty(64, dtype=torch.float32, device="cuda")
+        ctx = tle.create_dist_tensor(buffer)
         payload = torch.arange(16, device="cuda", dtype=torch.float32)
         for is_put, order in ((True, "release"), (False, "acquire")):
             buffer.fill_(-1)
@@ -293,10 +306,7 @@ def _run_two_gpu_test():
             expected = torch.full_like(buffer, -1)
             expected[:16] = payload + 100 * local_rank
             expected[dst_offset:dst_offset + valid_n] = payload[src_offset:src_offset + valid_n] + 100 * peer
-            matches = (buffer == expected).all().to(torch.int32)
-            dist.all_reduce(matches, op=dist.ReduceOp.MIN)
-            direction = "PUT" if is_put else "GET"
-            assert matches.item() == 1, f"node-local {direction} copied incorrect data"
+            check_result(buffer, expected, "PUT" if is_put else "GET")
 
         buffer.fill_(-1)
         buffer[:16] = payload + 100 * local_rank
@@ -310,9 +320,7 @@ def _run_two_gpu_test():
         expected = torch.cat([
             payload + 100 * local_rank, payload + 100 * peer, payload + 100 * local_rank + 32, payload + 100 * peer + 32
         ])
-        matches = (buffer == expected).all().to(torch.int32)
-        dist.all_reduce(matches, op=dist.ReduceOp.MIN)
-        assert matches.item() == 1, "combined node-local PUT and GET copied incorrect data"
+        check_result(buffer, expected, "PUT + GET in one kernel")
     finally:
         tle.cleanup_communicator()
 
