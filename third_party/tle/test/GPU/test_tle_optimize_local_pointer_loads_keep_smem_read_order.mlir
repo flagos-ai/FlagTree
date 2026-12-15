@@ -28,6 +28,10 @@
 // reads: a write through a descriptor of the same allocation (through views),
 // a store through a shared pointer, or an op whose effects are unknown. A
 // write to another allocation or to global memory does not hold it back.
+// A shared-memory barrier the local pointers are ordered by counts as an op
+// whose effects are unknown, so a conversion behind one is out of reach; the
+// load is then re-issued just before that barrier, which it does not cross,
+// and the shortened interval is checked the same way.
 // Without the option the load is re-issued regardless.
 
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [2], order = [0]}>
@@ -290,5 +294,109 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.targ
       scf.yield %sum : tensor<64xi32, #blocked_alt>
     }
     tt.return %r : tensor<64xi32, #blocked_alt>
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [2], order = [0]}>
+#blocked_alt = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [2], order = [0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // A shared-memory barrier stands between the load and its conversion, and
+  // nothing before the barrier writes the buffer the load reads: the load is
+  // re-issued just before the barrier, not carried up to the conversion.
+  // The barrier itself is not crossed: the conversion it protects still reads
+  // the buffer after it.
+  // COMMON-LABEL: tt.func @rematerialize_before_shared_barrier
+  tt.func @rematerialize_before_shared_barrier(%slot_scalar: i32, %v: tensor<64xi32, #blocked>) -> tensor<64xi32, #blocked_alt> {
+    %smem = ttg.local_alloc : () -> !ttg.memdesc<2x64xi32, #shared, #smem, mutable>
+    %other = ttg.local_alloc : () -> !ttg.memdesc<64xi32, #shared1, #smem, mutable>
+    %slot = tt.splat %slot_scalar : i32 -> tensor<64xi32, #blocked>
+    %offs = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #blocked>
+    %ptr = "tle.local_pointers"(%smem, %slot, %offs) : (!ttg.memdesc<2x64xi32, #shared, #smem, mutable>, tensor<64xi32, #blocked>, tensor<64xi32, #blocked>) -> tensor<64x!tt.ptr<i32, 3>, #blocked>
+    // COMMON-NOT: tt.load
+    %ids = tt.load %ptr : tensor<64x!tt.ptr<i32, 3>, #blocked>
+    // COMMON: ttg.local_store
+    ttg.local_store %v, %other : tensor<64xi32, #blocked> -> !ttg.memdesc<64xi32, #shared1, #smem, mutable>
+    // ON: tt.load
+    // ON-NEXT: gpu.barrier
+    // OFF: gpu.barrier
+    // OFF: tt.load
+    // COMMON-NOT: ttg.convert_layout
+    gpu.barrier {tle.shared_only}
+    %out = ttg.convert_layout %ids : tensor<64xi32, #blocked> -> tensor<64xi32, #blocked_alt>
+    tt.return %out : tensor<64xi32, #blocked_alt>
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [2], order = [0]}>
+#blocked_alt = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [2], order = [0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // The barrier is not the only op in between: the store writes the buffer the
+  // load reads, so the load stays where it is and the conversion stays.
+  // COMMON-LABEL: tt.func @keep_convert_after_write_before_shared_barrier
+  tt.func @keep_convert_after_write_before_shared_barrier(%slot_scalar: i32, %v: tensor<64xi32, #blocked>) -> tensor<64xi32, #blocked_alt> {
+    %smem = ttg.local_alloc : () -> !ttg.memdesc<2x64xi32, #shared, #smem, mutable>
+    %slot = tt.splat %slot_scalar : i32 -> tensor<64xi32, #blocked>
+    %offs = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #blocked>
+    %ptr = "tle.local_pointers"(%smem, %slot, %offs) : (!ttg.memdesc<2x64xi32, #shared, #smem, mutable>, tensor<64xi32, #blocked>, tensor<64xi32, #blocked>) -> tensor<64x!tt.ptr<i32, 3>, #blocked>
+    // ON: %[[IDS:.*]] = tt.load
+    // OFF-NOT: tt.load
+    %ids = tt.load %ptr : tensor<64x!tt.ptr<i32, 3>, #blocked>
+    // ON-NEXT: tt.store
+    // OFF: tt.store
+    tt.store %ptr, %v : tensor<64x!tt.ptr<i32, 3>, #blocked>
+    // ON: gpu.barrier
+    // OFF: gpu.barrier
+    gpu.barrier {tle.shared_only}
+    // ON: ttg.convert_layout %[[IDS]]
+    // OFF: tt.load
+    // OFF-NOT: ttg.convert_layout
+    %out = ttg.convert_layout %ids : tensor<64xi32, #blocked> -> tensor<64xi32, #blocked_alt>
+    tt.return %out : tensor<64xi32, #blocked_alt>
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [2], order = [0]}>
+#blocked_alt = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [2], order = [0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // A plain barrier also drains the global memory of the warp, so the load is
+  // not re-issued before it: only a barrier marked tle.shared_only, which the
+  // local pointers alone are ordered by, is one the load may be moved onto.
+  // COMMON-LABEL: tt.func @keep_convert_after_plain_barrier
+  tt.func @keep_convert_after_plain_barrier(%slot_scalar: i32, %v: tensor<64xi32, #blocked>) -> tensor<64xi32, #blocked_alt> {
+    %smem = ttg.local_alloc : () -> !ttg.memdesc<2x64xi32, #shared, #smem, mutable>
+    %other = ttg.local_alloc : () -> !ttg.memdesc<64xi32, #shared1, #smem, mutable>
+    %slot = tt.splat %slot_scalar : i32 -> tensor<64xi32, #blocked>
+    %offs = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #blocked>
+    %ptr = "tle.local_pointers"(%smem, %slot, %offs) : (!ttg.memdesc<2x64xi32, #shared, #smem, mutable>, tensor<64xi32, #blocked>, tensor<64xi32, #blocked>) -> tensor<64x!tt.ptr<i32, 3>, #blocked>
+    // ON: %[[IDS:.*]] = tt.load
+    // OFF-NOT: tt.load
+    %ids = tt.load %ptr : tensor<64x!tt.ptr<i32, 3>, #blocked>
+    // COMMON: ttg.local_store
+    ttg.local_store %v, %other : tensor<64xi32, #blocked> -> !ttg.memdesc<64xi32, #shared1, #smem, mutable>
+    // ON: gpu.barrier
+    gpu.barrier
+    // ON: ttg.convert_layout %[[IDS]]
+    // OFF: gpu.barrier
+    // OFF: tt.load
+    // OFF-NOT: ttg.convert_layout
+    %out = ttg.convert_layout %ids : tensor<64xi32, #blocked> -> tensor<64xi32, #blocked_alt>
+    tt.return %out : tensor<64xi32, #blocked_alt>
   }
 }

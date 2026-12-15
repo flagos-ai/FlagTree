@@ -24,8 +24,10 @@
 #include "tle/dialect/include/Analysis/SmemReadOrder.h"
 #include "tle/dialect/include/IR/Dialect.h"
 #include "tle/dialect/include/Transforms/Passes.h"
+#include "tle/dialect/include/Transforms/TransformAttrs.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -686,6 +688,40 @@ rematerializeForLayout(Value value, RankedTensorType targetTy,
   return rematerialized;
 }
 
+// A conversion the rematerialization cannot reach from the conversion itself
+// because a shared-memory barrier stands between the load it rebuilds and the
+// conversion: the barrier may write anything, so the write test stops there.
+// Such a barrier only orders the buffers of the local pointers, and the ops the
+// load would move past write none of the buffer it reads. Re-issue the load
+// just before the first such barrier and check the shortened interval as the
+// first attempt does, so that the value is not held in registers from the load
+// up to the conversion. The barrier stays where it is: the load does not cross
+// it.
+static std::optional<RematerializedValue>
+rematerializeBeforeSharedBarrier(ttg::ConvertLayoutOp convert,
+                                 RankedTensorType targetTy,
+                                 SmemReadOrderAnalysis &smemReadOrder) {
+  auto load =
+      stripConvertLayouts(convert.getSrc()).getDefiningOp<triton::LoadOp>();
+  if (!load || load->getBlock() != convert->getBlock())
+    return std::nullopt;
+
+  for (Operation *op = load->getNextNode(); op && op != convert;
+       op = op->getNextNode()) {
+    if (!isa<mlir::gpu::BarrierOp>(op) ||
+        !op->hasAttr(kTleSharedOnlyBarrierAttr))
+      continue;
+    // No barrier after this one can succeed where this one fails: its
+    // interval holds everything this one holds, the barrier itself included.
+    OpBuilder builder(op);
+    RematerializationState state;
+    state.keepSmemReadOrder = true;
+    state.smemReadOrder = &smemReadOrder;
+    return rematerializeLocalPointerLoad(load, targetTy, builder, state, 0);
+  }
+  return std::nullopt;
+}
+
 static bool isLocalPointerLoad(triton::LoadOp load) {
   if (!load || load.getIsVolatile() || load.getMask() || load.getOther())
     return false;
@@ -755,6 +791,9 @@ public:
       state.smemReadOrder = &smemReadOrder;
       auto rematerialized =
           rematerializeForLayout(convert.getSrc(), targetTy, builder, state);
+      if (!rematerialized && state.keepSmemReadOrder)
+        rematerialized =
+            rematerializeBeforeSharedBarrier(convert, targetTy, smemReadOrder);
       if (!rematerialized || !rematerialized->usesLocalPointerLoad)
         return;
       convertRewrites.push_back(

@@ -120,8 +120,9 @@ def TritonTleOptimizeLocalPointerLoads
   let options = [
     Option<"keepSmemReadOrder", "keep-smem-read-order",
            "bool", /*default*/"false",
-           "Re-issue a load at a layout conversion only within its block and "
-           "with no write in between (FLAGTREE_KEEP_SMEM_READ_ORDER)">
+           "Re-issue a load within its block and with no write in between: at "
+           "the layout conversion that uses it, or just before the shared "
+           "barrier that stops it (FLAGTREE_KEEP_SMEM_READ_ORDER)">
   ];
 }
 
