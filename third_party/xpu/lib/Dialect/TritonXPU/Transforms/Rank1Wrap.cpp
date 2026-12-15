@@ -87,7 +87,7 @@ struct CaptureRank1Wrap
       return signalPassFailure();
     }
     SmallVector<Attribute> specs;
-    bool failed = false;
+    bool unsupported = false;
     module.walk([&](Operation *load) {
       if (!named(load, "tt.load"))
         return;
@@ -100,10 +100,9 @@ struct CaptureRank1Wrap
         return;
 
       auto reject = [&]() {
-        load->emitError("unsupported P800 SDNN rank-1 modulo load: expected "
-                        "a direct argument plus (pid * BLOCK + lane) % PERIOD "
-                        "with positive constant PERIOD and x < LENGTH mask");
-        failed = true;
+        load->emitError("unsupported P800 SDNN rank-1 modulo load; "
+                        "cannot prove its DMA addresses");
+        unsupported = true;
       };
       int64_t width = type.getDimSize(0);
       // Nested control flow, reused pointers, arbitrary strides, dynamic
@@ -131,24 +130,28 @@ struct CaptureRank1Wrap
       if (!rampType || !rampType.getElementType().isInteger(32))
         return reject();
       int64_t period = values.getSplatValue<APInt>().getSExtValue();
-      if (period <= 0 || period > maxIndex || load->getNumOperands() < 2)
+      if (period <= 0 || period > maxIndex)
         return reject();
-      Operation *mask = load->getOperand(1).getDefiningOp();
-      if (!named(mask, "arith.cmpi") ||
-          mask->getOperand(0) != rem->getOperand(0))
-        return reject();
-      auto predicate =
-          mask->getAttrOfType<arith::CmpIPredicateAttr>("predicate");
-      Operation *limitOp = mask->getOperand(1).getDefiningOp();
-      auto limit = limitOp
-                       ? limitOp->getAttrOfType<DenseIntElementsAttr>("value")
-                       : DenseIntElementsAttr();
-      if (!predicate || predicate.getValue() != arith::CmpIPredicate::slt ||
-          !limit || !limit.isSplat())
-        return reject();
-      int64_t length = limit.getSplatValue<APInt>().getSExtValue();
-      if (length < 0 || length > maxIndex - width)
-        return reject();
+      // Maskless tiles transfer the whole width. Masked tiles must expose a
+      // contiguous prefix so that the lowered DMA count is the active length.
+      if (load->getNumOperands() > 1) {
+        Operation *mask = load->getOperand(1).getDefiningOp();
+        if (!named(mask, "arith.cmpi") ||
+            mask->getOperand(0) != rem->getOperand(0))
+          return reject();
+        auto predicate =
+            mask->getAttrOfType<arith::CmpIPredicateAttr>("predicate");
+        Operation *limitOp = mask->getOperand(1).getDefiningOp();
+        auto limit = limitOp
+                         ? limitOp->getAttrOfType<DenseIntElementsAttr>("value")
+                         : DenseIntElementsAttr();
+        if (!predicate || predicate.getValue() != arith::CmpIPredicate::slt ||
+            !limit || !limit.isSplat())
+          return reject();
+        int64_t length = limit.getSplatValue<APInt>().getSExtValue();
+        if (length < 0 || length > maxIndex - width)
+          return reject();
+      }
 
       Builder builder(module.getContext());
       int64_t id = specs.size();
@@ -160,10 +163,14 @@ struct CaptureRank1Wrap
       specs.push_back(builder.getDictionaryAttr(
           {builder.getNamedAttr("id", builder.getI64IntegerAttr(id)),
            builder.getNamedAttr("period", builder.getI64IntegerAttr(period)),
+           builder.getNamedAttr("unmasked_width",
+                                builder.getI64IntegerAttr(
+                                    load->getNumOperands() == 1 ? width : 0)),
            builder.getNamedAttr(
                "arg", builder.getI64IntegerAttr(arg.getArgNumber()))}));
     });
-    if (failed)
+
+    if (unsupported)
       return signalPassFailure();
     module->setAttr(specsAttr, ArrayAttr::get(module.getContext(), specs));
   }
@@ -239,18 +246,34 @@ struct RepairRank1Wrap : PassWrapper<RepairRank1Wrap, OperationPass<ModuleOp>> {
       auto castOp = dma->getOperand(0).getDefiningOp<memref::CastOp>();
       auto src = castOp ? castOp.getSource().getDefiningOp<memref::SubViewOp>()
                         : memref::SubViewOp();
+      // A masked load lowers to matching active-prefix subviews. For a
+      // maskless load the source cast points directly at the (possibly
+      // period-sized) GM view, while the destination is the full SRAM tile.
+      auto widthAttr = spec.getAs<IntegerAttr>("unmasked_width");
+      int64_t fullWidth = widthAttr ? widthAttr.getInt() : 0;
       auto view =
           src ? src.getSource().getDefiningOp<memref::ReinterpretCastOp>()
-              : memref::ReinterpretCastOp();
-      auto dst = dma->getOperand(1).getDefiningOp<memref::SubViewOp>();
+              : (castOp ? castOp.getSource()
+                              .getDefiningOp<memref::ReinterpretCastOp>()
+                        : memref::ReinterpretCastOp());
+      Value destination = dma->getOperand(1);
+      auto dst = destination.getDefiningOp<memref::SubViewOp>();
+      auto dstType = dyn_cast<MemRefType>(destination.getType());
       auto arg =
           view ? dyn_cast<BlockArgument>(view.getSource()) : BlockArgument();
-      if (!view || !dst || src.getType().getRank() != 1 ||
-          dst.getType().getRank() != 1 || !arg ||
+      bool fullTile = fullWidth > 0 && !src && dstType &&
+                      dstType.getRank() == 1 &&
+                      dstType.getDimSize(0) == fullWidth &&
+                      dstType.getLayout().isIdentity() &&
+                      destination.getDefiningOp<memref::AllocOp>();
+      bool prefixTile = src && dst && src.getType().getRank() == 1 &&
+                        dst.getType().getRank() == 1 &&
+                        src.getMixedSizes() == dst.getMixedSizes() &&
+                        isConstantIntValue(src.getMixedOffsets()[0], 0) &&
+                        isConstantIntValue(src.getMixedStrides()[0], 1);
+      if (!view || view.getType().getRank() != 1 ||
+          (!fullTile && !prefixTile) || !arg ||
           arg.getArgNumber() != cast<IntegerAttr>(spec.get("arg")).getInt() ||
-          src.getMixedSizes() != dst.getMixedSizes() ||
-          !isConstantIntValue(src.getMixedOffsets()[0], 0) ||
-          !isConstantIntValue(src.getMixedStrides()[0], 1) ||
           !isConstantIntValue(view.getMixedStrides()[0], 1)) {
         dma->emitError("unexpected rank-1 wrap DMA views; refusing repair");
         return signalPassFailure();
@@ -262,7 +285,10 @@ struct RepairRank1Wrap : PassWrapper<RepairRank1Wrap, OperationPass<ModuleOp>> {
         return getValueOrCreateConstantIndexOp(builder, loc, value);
       };
       Value offset = materialize(view.getMixedOffsets()[0]);
-      Value count = materialize(src.getMixedSizes()[0]);
+      Value count = fullTile
+                        ? builder.create<arith::ConstantIndexOp>(loc, fullWidth)
+                              .getResult()
+                        : materialize(src.getMixedSizes()[0]);
       Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
       Value one = builder.create<arith::ConstantIndexOp>(loc, 1);
       Value modulus = builder.create<arith::ConstantIndexOp>(loc, period);
@@ -293,24 +319,69 @@ struct RepairRank1Wrap : PassWrapper<RepairRank1Wrap, OperationPass<ModuleOp>> {
       auto type =
           MemRefType::get({ShapedType::kDynamic}, oldType.getElementType(),
                           layout, oldType.getMemorySpace());
-      auto source = builder.create<memref::ReinterpretCastOp>(
-          loc, type, view.getSource(), OpFoldResult(wrapped),
-          ArrayRef<OpFoldResult>{length},
-          ArrayRef<OpFoldResult>{builder.getIndexAttr(1)});
-      auto dynamicSource = builder.create<memref::CastOp>(loc, oldType, source);
-      auto dest = builder.create<memref::SubViewOp>(
-          loc, dst.getResult(), ArrayRef<OpFoldResult>{pos},
-          ArrayRef<OpFoldResult>{length},
-          ArrayRef<OpFoldResult>{builder.getIndexAttr(1)});
-      Operation *copy = dma->clone();
-      copy->setOperands({dynamicSource.getResult(), dest.getResult()});
-      builder.insert(copy);
+      auto transfer = [&](Value from, Value to, Value size) {
+        auto source = builder.create<memref::ReinterpretCastOp>(
+            loc, type, view.getSource(), OpFoldResult(from),
+            ArrayRef<OpFoldResult>{size},
+            ArrayRef<OpFoldResult>{builder.getIndexAttr(1)});
+        auto dynamicSource =
+            builder.create<memref::CastOp>(loc, oldType, source);
+        auto dest = builder.create<memref::SubViewOp>(
+            loc, destination, ArrayRef<OpFoldResult>{to},
+            ArrayRef<OpFoldResult>{size},
+            ArrayRef<OpFoldResult>{builder.getIndexAttr(1)});
+        Operation *copy = dma->clone();
+        copy->setOperands({dynamicSource.getResult(), dest.getResult()});
+        builder.insert(copy);
+      };
+
+      // KL3 converts a BF16 input in rows of 32 FP32 lanes. A converted
+      // DMA starting inside a row drops the leading lanes of subsequent
+      // rows. Split only its unaligned head, keeping the rest as one DMA.
+      constexpr int64_t lanes = 32;
+      bool alignedTile =
+          fullTile && fullWidth % lanes == 0 && period % lanes == 0;
+      if (!alignedTile && oldType.getElementType().isBF16() &&
+          dstType.getElementType().isF32()) {
+        Value row = builder.create<arith::ConstantIndexOp>(loc, lanes);
+        Value base = pos;
+        if (!fullTile)
+          base = builder.create<arith::AddIOp>(
+              loc, pos, materialize(dst.getMixedOffsets()[0]));
+        Value lane = builder.create<arith::RemUIOp>(loc, base, row);
+        Value left = builder.create<arith::SubIOp>(loc, row, lane);
+        Value aligned = builder.create<arith::CmpIOp>(
+            loc, arith::CmpIPredicate::eq, lane, zero);
+        Value head = builder.create<arith::MinUIOp>(loc, length, left);
+        Value first =
+            builder.create<arith::SelectOp>(loc, aligned, length, head);
+        Value more = builder.create<arith::CmpIOp>(
+            loc, arith::CmpIPredicate::ult, first, length);
+        Value two = builder.create<arith::ConstantIndexOp>(loc, 2);
+        Value runs = builder.create<arith::SelectOp>(loc, more, two, one);
+        // Keep a single DMA site inside the wrap loop so the SDNN scheduler
+        // can issue a single completion event for the whole destination.
+        auto parts = builder.create<scf::ForOp>(loc, zero, runs, one);
+        builder.setInsertionPointToStart(parts.getBody());
+        Value iv = parts.getInductionVar();
+        Value skip = builder.create<arith::MulIOp>(loc, iv, first);
+        Value isFirst = builder.create<arith::CmpIOp>(
+            loc, arith::CmpIPredicate::eq, iv, zero);
+        Value rest = builder.create<arith::SubIOp>(loc, length, first);
+        Value size = builder.create<arith::SelectOp>(loc, isFirst, first, rest);
+        Value from = builder.create<arith::AddIOp>(loc, wrapped, skip);
+        Value to = builder.create<arith::AddIOp>(loc, pos, skip);
+        transfer(from, to, size);
+        builder.setInsertionPointAfter(parts);
+      } else {
+        transfer(wrapped, pos, length);
+      }
       Value next = builder.create<arith::AddIOp>(loc, pos, length);
       builder.create<scf::YieldOp>(loc, next);
       dma->erase();
       if (castOp->use_empty())
         castOp->erase();
-      if (src->use_empty())
+      if (src && src->use_empty())
         src->erase();
       if (view->use_empty())
         view->erase();

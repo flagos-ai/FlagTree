@@ -1,6 +1,6 @@
 # P800 SDNN rank-1 modulo loads
 
-The prebuilt `libTritonSharedForXPU.a` in `xpu-sdnn-objects v0.3.6.9.0`
+The prebuilt `libTritonSharedForXPU.a` in affected SDNN packages
 can lower a rank-1 load of `src[x % PERIOD]` to `src[x]`. This loses wrap
 boundaries even though the load mask is retained. For example, with
 `BLOCK=16`, `LENGTH=19`, and `PERIOD=17`, the second tile incorrectly reads
@@ -9,17 +9,23 @@ indices `16, 17, 18` instead of `16, 0, 1`.
 The XPU compiler now captures the wrapped-load contract before
 `triton-to-linalg-experimental` and repairs its DMA after SDNN fusion, before
 LoopGrid. The repair emits a loop of contiguous DMA segments inside the same
-kernel. Each segment stops at the next modulo boundary; its destination is the
-next valid portion of the original local buffer. Fully masked tiles execute no
-DMA. The vendor objects are not modified.
+kernel. Each segment stops at the next modulo boundary and writes to the next
+valid portion of the original local buffer. Fully masked reads execute no DMA.
+A load without a mask reads the full tile, even when a later store has a tail
+mask or no active lanes. Store predicates remain independent.
+
+For a BF16 load widened to FP32, a transfer that starts inside a 32-lane
+SRAM row can lose lanes in the next row. Split the unaligned prefix at the
+row boundary. Advance both source and destination by the prefix length, then
+copy the remaining values starting at the aligned destination.
 
 This repair is enabled for the P800 (`arch == 3`) SDNN path. It supports direct
 source arguments, rank-1 unit-stride `lane` or `program_id * BLOCK + lane`
-indices in i32, a positive constant period, and the prefix mask `x < LENGTH`
-with a constant nonnegative length. The pointer must have a single load user,
-and that load must be in the function's entry block. A captured load must remain
-uniquely associated with one DMA through fusion. Unsupported tensor modulo
-loads or ambiguous DMA provenance produce a compilation error instead of an
+indices in i32 and a positive constant period. A load can be unmasked or use
+the prefix mask `x < LENGTH` with a constant nonnegative length. The
+pointer must have a single load user in the function's entry block.
+A captured load must remain uniquely associated with one DMA through fusion.
+Unsupported tensor modulo loads or ambiguous DMA provenance produce a compilation error instead of an
 incorrect result. Scalar modulo offsets and loads without tensor modulo keep
 their existing behavior. Other architectures and the Cluster path are unchanged.
 
@@ -56,7 +62,8 @@ CUDA_VISIBLE_DEVICES= XPU_VISIBLE_DEVICES= python -m pytest -q \
 ```
 
 These evaluate the addresses in the actual generated SSA against the original
-per-lane modulo expression, including an extra fully masked tile. They also
+per-lane modulo expression, including an extra fully masked tile. With no load
+mask, they check every address even on this extra tile. They also
 check unsupported patterns, pass ordering, and unchanged contiguous/scalar
 modulo loads.
 
@@ -64,16 +71,17 @@ Run the device tests on an idle, healthy P800 with both visibility variables
 selecting the same physical device:
 
 ```bash
-python -m pytest -q -x third_party/xpu/python/test/unit/language/test_rank1_wrap.py
+python -m pytest -q -x third_party/xpu/python/test/unit/language/test_rank1_wrap.py \
+  third_party/xpu/python/test/unit/language/test_xpu_wrapped_widen.py
 ```
 
-Device coverage includes the original periods 7/17/32, multiple wraps in one
-tile, short and exact tails, and period 4099 with blocks 512/1024. FP32, FP16,
-and BF16 outputs are checked bitwise for ordinary values, signed zeros,
+Device tests cover both masked and unmasked loads. They include periods
+7/17/32, multiple wraps in one tile, short and exact tails, and period 4099
+with blocks 512/1024. FP32, FP16, and BF16 outputs are checked bitwise for ordinary values, signed zeros,
 infinities, NaNs, subnormals, and one-hot data. The source and destination guard
 regions must remain unchanged. Physical source allocations are padded so that
 an old unwrapped read is detected numerically without a device allocation
-overrun. This padding is a test diagnostic, not the fix.
+overrun. Only the tests use this padding.
 
 ## Vendor updates
 
@@ -82,4 +90,4 @@ architecture condition `arch == 3` does not detect the vendor package version.
 Revalidate changes to the vendor package, including its content digest: a new
 version may preserve modulo itself or emit a different DMA structure. Remove or
 disable this compensation when the original lowering is fixed. The version
-policy must be agreed before promoting this draft to a permanent backend fix.
+policy must preserve both masked and unmasked load semantics.

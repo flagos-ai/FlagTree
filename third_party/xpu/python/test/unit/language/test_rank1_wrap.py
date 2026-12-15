@@ -7,10 +7,13 @@ import triton.language as tl
 
 
 @triton.jit
-def wrapped_copy(src, dst, PERIOD: tl.constexpr, LENGTH: tl.constexpr, BLOCK: tl.constexpr):
+def wrapped_copy(src, dst, PERIOD: tl.constexpr, LENGTH: tl.constexpr, BLOCK: tl.constexpr, MASKED: tl.constexpr):
     x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = x < LENGTH
-    value = tl.load(src + x % PERIOD, mask)
+    if MASKED:
+        value = tl.load(src + x % PERIOD, mask)
+    else:
+        value = tl.load(src + x % PERIOD)
     tl.store(dst + x, value, mask)
 
 
@@ -36,7 +39,8 @@ CASES = [(7, 19, 16), (17, 19, 16), (32, 19, 16), (7, 16, 16), (17, 1, 16), (2, 
 
 @pytest.mark.parametrize("period,length,block", CASES)
 @pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
-def test_wrapped_copy_bits_and_guards(p800, tmp_path, period, length, block, dtype):
+@pytest.mark.parametrize("masked", [True, False])
+def test_wrapped_copy_bits_and_guards(p800, tmp_path, period, length, block, dtype, masked):
     torch = p800
     dtype = getattr(torch, dtype)
     integer = torch.int32 if dtype == torch.float32 else torch.int16
@@ -63,7 +67,7 @@ def test_wrapped_copy_bits_and_guards(p800, tmp_path, period, length, block, dty
         src = host.to("cuda")
         dst = torch.full((grid * block + 64, ), -777, dtype=dtype, device="cuda")
         kernel = wrapped_copy[(grid, )](src[:period], dst[:length], PERIOD=period, LENGTH=length, BLOCK=block,
-                                        is_sdnn=True)
+                                        MASKED=masked, is_sdnn=True)
         torch.cuda.synchronize()
         actual = dst.cpu()
         expected = host[torch.arange(length) % period]
