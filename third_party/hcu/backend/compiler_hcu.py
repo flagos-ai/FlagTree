@@ -164,6 +164,8 @@ class HIPOptions:
     mmac_layout_force: int = -1
 
     async_copy_use_single_buffer: bool = True
+    # Ordinary GEMM, independent of the MLS-specific option above.
+    gemm_buffer_mode: str = "default"
 
     # The following option provides hints to the HCUGPU backend regarding instruction scheduling
     # for all `tt.dot` operations in a kernel. The "none" variant preserves the default
@@ -298,6 +300,14 @@ class HIPBackend(BaseBackend):
 
         args.update({k: opts[k] for k in HIPOptions.__dataclass_fields__.keys() \
                      if k in opts and opts[k] is not None})
+
+        mode = args.get("gemm_buffer_mode", "default")
+        if mode not in ("default", "sync", "double", "single", "auto"):
+            raise ValueError(f"Invalid gemm_buffer_mode: {mode}")
+        # The staging rewrite assumes a uniform, non-specialized gfx938 CTA.
+        if (self.target.arch != "gfx938" or args["arch"] != "gfx938" or args.get("wasp_enabled")
+                or args.get("num_ctas", 1) != 1):
+            args["gemm_buffer_mode"] = "default"
 
         # Consume the legacy `instruction_sched_variant` option and map it to
         # `schedule_hint`. If both are present, keep the explicit schedule_hint.
@@ -600,7 +610,11 @@ class HIPBackend(BaseBackend):
 
         global_prefetch = getattr(knobs.hcu, "global_prefetch", 0)
         local_prefetch = getattr(knobs.hcu, "local_prefetch", 0)
-        use_async_copy = knobs.hcu.use_async_copy
+        mode = options.gemm_buffer_mode
+        use_async_copy = knobs.hcu.use_async_copy if mode == "default" else mode != "sync"
+        if mode in ("single", "auto") and options.num_stages == 2:
+            policy = 1 if mode == "single" else 2
+            mod.set_attr("hcug.gemm_slots", ir.builder(mod.context).get_int32_attr(policy))
 
         # The `local-prefetch` scheduling variant requires turning on buffer ops.
         if options.schedule_hint == "local-prefetch":
