@@ -100,8 +100,8 @@ struct PreserveBF16RoundTrip : public OpRewritePattern<arith::ExtFOp> {
     Location loc = ext.getLoc();
     auto i32 = type.clone(b.getI32Type());
     auto constant = [&](uint32_t value) -> Value {
-      return b.create<arith::ConstantOp>(loc, DenseElementsAttr::get(
-          i32, b.getI32IntegerAttr(value)));
+      return b.create<arith::ConstantOp>(
+          loc, DenseElementsAttr::get(i32, b.getI32IntegerAttr(value)));
     };
     Value bits = b.create<triton::BitcastOp>(loc, i32, trunc.getIn());
     Value hi = b.create<arith::ShRUIOp>(loc, bits, constant(16));
@@ -110,7 +110,7 @@ struct PreserveBF16RoundTrip : public OpRewritePattern<arith::ExtFOp> {
     Value rounded = b.create<arith::AddIOp>(loc, bits, bias);
     Value abs = b.create<arith::AndIOp>(loc, bits, constant(0x7fffffff));
     Value nan = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ugt, abs,
-                                       constant(0x7f800000));
+                                        constant(0x7f800000));
     Value quiet = b.create<arith::OrIOp>(loc, bits, constant(0x00400000));
     Value selected = b.create<arith::SelectOp>(loc, nan, quiet, rounded);
     Value result = b.create<arith::AndIOp>(loc, selected, constant(0xffff0000));

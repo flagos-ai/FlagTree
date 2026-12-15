@@ -408,6 +408,10 @@ static void amendLLVMFunc(llvm::Function *func, const XPUMetadata &metadata,
 
 using ret = py::return_value_policy;
 
+namespace mlir::triton {
+void roundKL3SDNNToBF16(ModuleOp);
+} // namespace mlir::triton
+
 void init_triton_xpu_llvm(py::module &&m) {
 
   m.def("get_kernel_name", [](llvm::Module &mod) {
@@ -557,6 +561,7 @@ void init_triton_xpu(py::module &&m) {
     return hasTLEOp;
   });
 
+  m.def("round_kl3_sdnn_to_bf16", &mlir::triton::roundKL3SDNNToBF16);
   m.def("get_tensor_args", [](mlir::ModuleOp &mod,
                               std::vector<int64_t> &tensorArgs) {
     mod.walk([&](mlir::triton::FuncOp funcOp) {

@@ -384,6 +384,9 @@ class XPUBackend(BaseBackend):
         TTSDNN_F_DMA_MODE = int(os.environ.get("XMLIR_DMA_FAST_MODE", 0))
         TTSDNN_F_KILL_EW_FILL_MODE = int(os.environ.get("XMLIR_KILL_EW_FILL_MODE", 0))
 
+        if opt.arch == 3 and metadata["is_sdnn"] and not metadata["is_tle"]:
+            xpu.round_kl3_sdnn_to_bf16(mod)
+
         if opt.isClusterOneCoreActOnly and TTXPU_F_OHTER_VALUE_SIM:
             assert 0, "isClusterOneCoreActOnly and TRITONXPU_OTHER_SIM can't act simultaneously"
 
@@ -457,7 +460,10 @@ class XPUBackend(BaseBackend):
             passes.common.add_cse(pm)
             passes.common.add_symbol_dce(pm)
         elif metadata["is_sdnn"]:
-            xpu.passes.ttsdnnir.add_tritonsdnn_strip_all_ops_pass(pm, opt.arch)
+            # The legacy pass erases every function whose name contains
+            # "conv", including ordinary KL3 kernels such as convert_dtype.
+            if opt.arch != 3:
+                xpu.passes.ttsdnnir.add_tritonsdnn_strip_all_ops_pass(pm, opt.arch)
             if metadata["use_int4_w4a8"] == True:
                 xpu.passes.ttsdnnir.add_triton_convert_type_pass(pm, opt.arch, 2)
             else:
