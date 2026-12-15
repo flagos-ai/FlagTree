@@ -12,6 +12,8 @@ if not hasattr(libtriton, "hcu"):
 
 from triton.experimental import gluon as g
 from triton.experimental.gluon import language as gl
+
+
 def _memory_boundaries_compile(fn, constants, warps):
     signature = dict(O="*i32", **{k: "constexpr" for k in constants})
     return triton.compile(GluonASTSource(fn, signature, constants), target=GPUTarget("hip", "gfx936", 64),

@@ -85,6 +85,7 @@ public:
     addIllegalDialect<triton::tle::TleDialect>();
 #endif
     addIllegalDialect<mlir::gpu::GPUDialect>();
+    addIllegalOp<triton::hcugpu::BufferLoadToLocalOp>();
     addLegalOp<mlir::UnrealizedConversionCastOp>();
     addLegalOp<triton::hcugpu::InstructionSchedHint>();
 

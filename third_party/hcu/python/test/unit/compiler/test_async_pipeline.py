@@ -14,7 +14,6 @@ from triton.compiler import ASTSource
 pytest.importorskip("triton.backends.hcu.compiler_hcu")
 from triton.backends.hcu.compiler_hcu import HIPBackend
 
-
 # lds barrier order
 from ._helpers import load_fixture
 from triton._C.libtriton import hcu

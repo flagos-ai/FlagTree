@@ -142,6 +142,5 @@ public:
   bool prove(const llvm::Value *value) { return proveImpl(value, 0); }
 };
 
-
 } // namespace flagtree::hcu
 #endif

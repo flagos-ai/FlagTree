@@ -469,9 +469,6 @@ class HIPBackend(BaseBackend):
         tle.passes.add_lower_extract_tile(pm)
         # flagtree tle: lower tle.insert_tile
         tle.passes.add_lower_insert_tile(pm)
-        # Fuse global loads stored through local_ptr into the final shared
-        # buffer before local-pointer lowering obscures the copy pattern.
-        tle.passes.add_optimize_local_pointer_async_stores(pm)
         # TritonDistributed Extension
         # distributed.passes.ttir.add_convert_to_ttgpuir_ext(pm, f"hip:{options.arch}", options.num_warps,
         #                                                    options.warp_size, options.num_ctas)
