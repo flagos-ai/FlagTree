@@ -5,7 +5,10 @@ mlir_tablegen(Ops.h.inc -gen-op-decls)
 mlir_tablegen(Ops.cpp.inc -gen-op-defs)
 mlir_tablegen(OpsEnums.h.inc -gen-enum-decls)
 mlir_tablegen(OpsEnums.cpp.inc -gen-enum-defs)
-add_mlir_doc(TritonOps TritonOps dialects/ -gen-op-doc)
+string(REGEX REPLACE "\\.td$" "" _flagtree_triton_ops_doc_stem
+  "${LLVM_TARGET_DEFINITIONS}")
+add_mlir_doc(
+  "${_flagtree_triton_ops_doc_stem}" TritonOps dialects/ -gen-op-doc)
 
 set(LLVM_TARGET_DEFINITIONS TritonDialect.td)
 mlir_tablegen(Dialect.h.inc -gen-dialect-decls)
