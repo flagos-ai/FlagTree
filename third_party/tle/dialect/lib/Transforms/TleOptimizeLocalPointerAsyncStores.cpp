@@ -495,10 +495,13 @@ class OptimizeLocalPointerAsyncStoresPass
     : public impl::TritonTleOptimizeLocalPointerAsyncStoresBase<
           OptimizeLocalPointerAsyncStoresPass> {
   void runOnOperation() override {
-    getOperation().walk(
-        [](ttg::LocalStoreOp store) { fuseDescriptorStore(store); });
-
     ModuleOp module = getOperation();
+    auto target = module->getAttrOfType<StringAttr>("ttg.target");
+    if (target && target.getValue() == "hip:gfx936")
+      module.walk([](ttg::LocalStoreOp store) {
+        if (store->hasAttr(kTleCommonIRDescriptorStoreAttr))
+          fuseDescriptorStore(store);
+      });
 
     SmallVector<Operation *> orderedStores;
     llvm::DenseMap<Operation *, AsyncStoreCandidate> candidates;

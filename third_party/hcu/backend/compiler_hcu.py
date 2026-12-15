@@ -1086,7 +1086,8 @@ class HIPBackend(BaseBackend):
     def make_amdgcn(src, metadata, options, _skip_schedules=False):
         with analysis_scope():
             amdgcn = HIPBackend._make_amdgcn_with_schedules(src, metadata, options, _skip_schedules)
-            if options.coalesce_lgkm_waits:
+            native = amdgcn
+            if options.coalesce_lgkm_waits and not _skip_schedules:
                 original = amdgcn
                 try:
                     from .waitcnt_coalesce import coalesce_lgkm_waits
@@ -1111,16 +1112,26 @@ class HIPBackend(BaseBackend):
                     metadata["hcu_lgkm_wait_coalesce_result"] = "fallback: " + str(error)
             if options.mmac_operand_reuse and not _skip_schedules:
                 from .mmac_operand_reuse import schedule_mmac_operand_reuse
-                candidate, report = schedule_mmac_operand_reuse(amdgcn, metadata["name"])
-                metadata["hcu_mmac_operand_reuse_result"] = report["reason"]
-                metadata["hcu_mmac_operand_reuse_sites"] = len(report["sites"])
-                if report["accepted"] and report["changed"]:
-                    amdgcn = candidate
+                try:
+                    candidate, report = schedule_mmac_operand_reuse(amdgcn, metadata["name"])
+                except (RuntimeError, ValueError) as error:
+                    metadata["hcu_mmac_operand_reuse_result"] = "fallback: " + str(error)
+                else:
+                    metadata["hcu_mmac_operand_reuse_result"] = report["reason"]
+                    metadata["hcu_mmac_operand_reuse_sites"] = len(report["sites"])
+                    if report["accepted"] and report["changed"]:
+                        amdgcn = candidate
             if options.ready_lds_issue and not _skip_schedules and metadata.get("hcu_manual_warp_specialize"):
                 from .ready_lds_issue import schedule_ready_lds_issue
-                amdgcn, issue_report = schedule_ready_lds_issue(amdgcn, metadata["name"])
-                metadata["hcu_ready_lds_issue_sites"] = len(issue_report["sites"])
-                metadata["hcu_ready_lds_issue_result"] = issue_report["result"]
+                try:
+                    amdgcn, report = schedule_ready_lds_issue(amdgcn, metadata["name"])
+                except (RuntimeError, ValueError) as error:
+                    metadata["hcu_ready_lds_issue_result"] = "fallback: " + str(error)
+                else:
+                    metadata["hcu_ready_lds_issue_sites"] = len(report["sites"])
+                    metadata["hcu_ready_lds_issue_result"] = report["result"]
+            if amdgcn != native:
+                metadata["hcu_native_candidate"] = True
             return amdgcn
 
     @staticmethod
@@ -1164,6 +1175,8 @@ class HIPBackend(BaseBackend):
                     raise
                 fallback_reason = error.error_message or str(error)
             else:
+                if candidate != src:
+                    candidate_metadata["hcu_native_candidate"] = True
                 metadata.update(candidate_metadata)
                 return asm
 
@@ -1274,14 +1287,39 @@ class HIPBackend(BaseBackend):
             raise HSACOError(f"File operation failed: {e.strerror}") from e
 
     def add_stages(self, stages, options, language):
+        assembled = None
+
+        def emit_assembly(src, metadata):
+            nonlocal assembled
+            candidate = dict(metadata)
+            asm = self.make_amdgcn(src, candidate, options)
+            changed = candidate.pop("hcu_native_candidate", False)
+            # An override supplies its own assembly to the next stage.
+            if changed and not (knobs.compilation.override or metadata.get("ir_override")):
+                try:
+                    binary = self.make_hsaco(asm, candidate, options)
+                except HSACOError as error:
+                    candidate = dict(metadata)
+                    asm = self.make_amdgcn(src, candidate, options, _skip_schedules=True)
+                    binary = self.make_hsaco(asm, candidate, options)
+                    candidate["hcu_native_assembly_result"] = "fallback: " + str(error)
+                assembled = asm, binary
+            metadata.update(candidate)
+            return asm
+
+        def assemble(src, metadata):
+            if assembled is not None and src == assembled[0]:
+                return assembled[1]
+            return self.make_hsaco(src, metadata, options)
+
         if language == Language.TRITON:
             stages["ttir"] = lambda src, metadata: self.make_ttir(src, metadata, options)
             stages["ttgir"] = lambda src, metadata: self.make_ttgir(src, metadata, options)
         elif language == Language.GLUON:
             stages["ttgir"] = lambda src, metadata: self.gluon_to_ttgir(src, metadata, options)
         stages["llir"] = lambda src, metadata: self.make_llir(src, metadata, options)
-        stages["amdgcn"] = lambda src, metadata: self.make_amdgcn(src, metadata, options)
-        stages["hsaco"] = lambda src, metadata: self.make_hsaco(src, metadata, options)
+        stages["amdgcn"] = emit_assembly
+        stages["hsaco"] = assemble
         if knobs.runtime.add_stages_inspection_hook is not None:
             knobs.runtime.add_stages_inspection_hook(self, stages, options, language, None)
 
