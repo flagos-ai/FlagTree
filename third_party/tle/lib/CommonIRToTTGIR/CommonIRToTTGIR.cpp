@@ -10,9 +10,9 @@
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/InliningUtils.h"
+#include "tle/dialect/include/Transforms/TransformAttrs.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
-#include "tle/dialect/include/Transforms/TransformAttrs.h"
 
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "llvm/ADT/DenseMap.h"
@@ -122,8 +122,9 @@ inferBufferTypes(ModuleOp module, const llvm::DenseMap<Value, Value> &mapped,
     if (previous == type)
       return success();
     if (previous) {
-      emitError(value.getLoc()) << "incompatible descriptors for TileIR buffer: "
-                                << previous << " and " << type;
+      emitError(value.getLoc())
+          << "incompatible descriptors for TileIR buffer: " << previous
+          << " and " << type;
       return failure();
     }
     previous = type;
@@ -147,8 +148,8 @@ inferBufferTypes(ModuleOp module, const llvm::DenseMap<Value, Value> &mapped,
   // Index all return sites before connecting call results.
   module.walk([&](triton::ReturnOp ret) {
     auto func = ret->getParentOfType<triton::FuncOp>();
-    auto [it, inserted] =
-        returns.try_emplace(func.getOperation(), llvm::to_vector(ret.getOperands()));
+    auto [it, inserted] = returns.try_emplace(
+        func.getOperation(), llvm::to_vector(ret.getOperands()));
     if (!inserted)
       connectRanges(it->second, ret.getOperands());
   });
@@ -171,7 +172,8 @@ inferBufferTypes(ModuleOp module, const llvm::DenseMap<Value, Value> &mapped,
     if (auto call = dyn_cast<triton::CallOp>(op)) {
       auto func = module.lookupSymbol<triton::FuncOp>(call.getCallee());
       if (func && !func.getBody().empty()) {
-        connectRanges(call.getOperands(), func.getBody().front().getArguments());
+        connectRanges(call.getOperands(),
+                      func.getBody().front().getArguments());
         if (auto it = returns.find(func.getOperation()); it != returns.end())
           connectRanges(call.getResults(), it->second);
       }
@@ -229,7 +231,8 @@ inferBufferTypes(ModuleOp module, const llvm::DenseMap<Value, Value> &mapped,
 
   for (auto [value, type] : types)
     if (!type) {
-      emitError(value.getLoc()) << "cannot infer a TritonGPU descriptor type for TileIR buffer";
+      emitError(value.getLoc())
+          << "cannot infer a TritonGPU descriptor type for TileIR buffer";
       return failure();
     }
   return success();
@@ -448,9 +451,9 @@ finalizeConvertedValues(ModuleOp module,
   }
 }
 
-static LogicalResult convertBufferViews(
-    ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
-    SmallVectorImpl<Operation *> &eraseOps) {
+static LogicalResult
+convertBufferViews(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
+                   SmallVectorImpl<Operation *> &eraseOps) {
   WalkResult result =
       module.walk<WalkOrder::PreOrder>([&](Operation *operation) {
         auto op = dyn_cast<tile::SubViewOp>(operation);
@@ -611,7 +614,8 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
       }
       builder.setInsertionPoint(op);
       builder.create<ttg::LocalStoreOp>(op.getLoc(), op.getSrc(), *destination)
-          ->setAttr(tle::kTleCommonIRDescriptorStoreAttr, builder.getUnitAttr());
+          ->setAttr(tle::kTleCommonIRDescriptorStoreAttr,
+                    builder.getUnitAttr());
       eraseOps.push_back(op);
       return;
     }
@@ -794,7 +798,8 @@ public:
     recordNativeBufferBridges(module, mapped, eraseOps);
 
     llvm::DenseMap<Value, ttg::MemDescType> types;
-    if (failed(convertAllocations(module, mapped, foldedInitializers, eraseOps)) ||
+    if (failed(
+            convertAllocations(module, mapped, foldedInitializers, eraseOps)) ||
         failed(inferBufferTypes(module, mapped, types))) {
       signalPassFailure();
       return;
