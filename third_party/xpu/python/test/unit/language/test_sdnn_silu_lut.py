@@ -25,3 +25,27 @@ def test_sdnn_silu_lut():
     torch.cuda.synchronize()
     max_abs_error = (out - torch.nn.functional.silu(x)).abs().max().item()
     assert max_abs_error < 3e-4, max_abs_error
+
+
+def test_silu_table_cache_separates_intervals(tmp_path, monkeypatch):
+    """Exercise a direct SiLU table request even if the kernel folds to sigmoid."""
+    from types import SimpleNamespace
+    import numpy as np
+    from triton._C import libtriton
+    if not hasattr(libtriton, "xpu"):
+        pytest.skip("requires an XPU build")
+    from triton.backends.xpu import compiler
+
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    paths = []
+    for interval in (0.5, 0.25, 0.5):
+        info = SimpleNamespace(dtype=0, mode=1, size=8, min=-2., interval=interval)
+        monkeypatch.setattr(compiler.xpu, "get_lut_info", lambda mod: {"tt.silu@0": info})
+        metadata = {}
+        compiler.XPUBackend.make_ewtable(None, metadata, None)
+        paths.append(metadata["ewtable"])
+        # Interpolation stores even samples first, then odd samples.
+        table = np.fromfile(paths[-1], dtype=np.float32).reshape(2, 8).T.reshape(-1)
+        x = torch.arange(16, dtype=torch.float64) * interval - 2.
+        torch.testing.assert_close(torch.from_numpy(table), torch.nn.functional.silu(x).float())
+    assert paths[0] == paths[2] and paths[0] != paths[1]
