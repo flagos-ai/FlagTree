@@ -31,7 +31,6 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/EquivalenceClasses.h"
 #include "llvm/ADT/SmallPtrSet.h"
-#include <cstdlib>
 #include <deque>
 #include <optional>
 
@@ -66,11 +65,6 @@ constexpr int kCachedLoadCostPerByte = 8;
 constexpr int kCheapMathCostPerByte = 1;
 constexpr int kExpensiveMathCostPerByte = 8;
 constexpr int kInterWarpReduceCost = 8;
-
-static bool tracePhase2Costs() {
-  const char *enabled = std::getenv("FLAGTREE_MUSA_RLC_COST_TRACE");
-  return enabled && StringRef(enabled) == "1";
-}
 
 static bool isExplicitLayoutConversion(Operation *op) {
 #ifdef __TLE__
@@ -1209,11 +1203,6 @@ bool LayoutPropagation::shouldAcceptProposal(const Proposal &proposal) const {
                                         /*useProposal=*/true);
   }
 
-  if (tracePhase2Costs())
-    llvm::errs() << "[rlc-cost] phase2-proposal values=" << proposal.size()
-                 << " cvt_estimate_before=" << beforeCost
-                 << " cvt_estimate_after=" << afterCost
-                 << " passes_cost_gate=" << (afterCost < beforeCost) << '\n';
   return afterCost < beforeCost;
 }
 
@@ -2208,112 +2197,6 @@ static bool preservesStoreMemoryAccess(StoreOp storeOp,
       /*allowNarrowerContiguity=*/false);
 }
 
-// Count logical runs per warp issue. Non-contiguous axes remain separate
-// because AxisInfo alone cannot give their byte strides. Runtime predicates
-// are left unapplied; replay the real addresses and masks offline for sectors.
-static void traceStoreLayout(StoreOp store, Attribute encoding,
-                             ModuleAxisInfoAnalysis &axisInfo, StringRef side) {
-  Value ptr = store.getPtr();
-  auto type = dyn_cast<RankedTensorType>(ptr.getType());
-  auto facts = axisInfo.getAxisInfo(ptr);
-  if (!type || !facts || !isa_and_nonnull<BlockedEncodingAttr>(encoding))
-    return;
-  auto proposed = type.cloneWithEncoding(encoding);
-  auto linear = toLinearEncoding(proposed);
-  unsigned axis = linear.getOrder().front();
-  // The vector axis can change when all per-thread contiguities tie. Use
-  // the same logical address axis for comparing runs in both layouts.
-  unsigned runAxis = 0;
-  for (unsigned d = 1; d < type.getRank(); ++d)
-    if (facts->getContiguity(d) > facts->getContiguity(runAxis))
-      runAxis = d;
-  unsigned bits = getPointeeBitWidth(proposed);
-  if (!bits || facts->getContiguity(runAxis) < 2)
-    return;
-
-  unsigned alignment = std::max<int64_t>(1, facts->getDivisibility(axis) /
-                                                std::max(1u, bits / 8));
-  Value mask = store.getMask();
-  unsigned maskAlignment = 1;
-  if (mask) {
-    auto maskType = dyn_cast<RankedTensorType>(mask.getType());
-    if (auto maskFacts = axisInfo.getAxisInfo(mask)) {
-      if (maskType) {
-        auto maskLinear =
-            toLinearEncoding(maskType.cloneWithEncoding(encoding));
-        maskAlignment = std::max<int64_t>(
-            1, maskFacts->getConstancy(maskLinear.getOrder().front()));
-      }
-    }
-  }
-
-  auto layout = toLinearLayout(proposed);
-  auto name = [&](StringRef key) {
-    return StringAttr::get(type.getContext(), key);
-  };
-  auto reg = name("register"), lane = name("lane"), warp = name("warp"),
-       block = name("block");
-  unsigned regs = layout.getInDimSize(reg);
-  unsigned lanes = layout.getInDimSize(lane);
-  unsigned warps = layout.getInDimSize(warp);
-  if (layout.getInDimSize(block) != 1 || uint64_t(regs) * lanes * warps > 4096)
-    return;
-  unsigned vec = std::min({alignment, unsigned(facts->getContiguity(axis)),
-                           linear.getContigPerThread()[axis], regs,
-                           std::max(1u, 128 / bits)});
-  if (mask)
-    vec = std::min(vec, maskAlignment);
-  while (vec > 1 && regs % vec)
-    vec /= 2;
-
-  auto free = layout.getFreeVariableMasks();
-  unsigned slots = 0, runs = 0;
-  for (unsigned w = 0; w < warps; ++w) {
-    if (w & free.lookup(warp))
-      continue;
-    for (unsigned r = 0; r < regs; r += vec) {
-      if (r & free.lookup(reg))
-        continue;
-      SmallVector<SmallVector<int32_t>> points;
-      for (unsigned l = 0; l < lanes; ++l) {
-        if (l & free.lookup(lane))
-          continue;
-        for (unsigned i = 0; i < vec; ++i) {
-          auto coords =
-              layout.apply({{reg, r + i}, {lane, l}, {warp, w}, {block, 0}});
-          SmallVector<int32_t> point;
-          for (unsigned d = 0; d < coords.size(); ++d)
-            if (d != runAxis)
-              point.push_back(coords[d].second);
-          point.push_back(coords[runAxis].second);
-          points.push_back(std::move(point));
-        }
-      }
-      ++slots;
-      llvm::sort(points, [](const auto &a, const auto &b) {
-        return std::lexicographical_compare(a.begin(), a.end(), b.begin(),
-                                            b.end());
-      });
-      for (unsigned i = 0; i < points.size(); ++i) {
-        if (i && points[i] == points[i - 1])
-          continue;
-        if (!i ||
-            ArrayRef(points[i]).drop_back() !=
-                ArrayRef(points[i - 1]).drop_back() ||
-            points[i].back() != points[i - 1].back() + 1)
-          ++runs;
-      }
-    }
-  }
-  llvm::errs() << "[rlc-cost] phase2-store side=" << side << " bits=" << bits
-               << " vec_axis=" << axis << " run_axis=" << runAxis
-               << " vec_estimate=" << vec << " alignment=" << alignment
-               << " mask_alignment=" << (mask ? maskAlignment : 0)
-               << " tile_slots=" << slots << " tile_runs=" << runs
-               << " loop_weight=" << getOpLoopFrequencyWeight(store)
-               << " loc=" << store.getLoc() << " layout=" << encoding << '\n';
-}
-
 // Number of threads that own at least one element of `type`, i.e. the store's
 // effective lane parallelism. Each dimension distributes
 // `threadsPerWarp[d] * warpsPerCTA[d]` threads capped at the dimension size;
@@ -2553,17 +2436,8 @@ bool LayoutPropagation::solveSmallComponents() {
     if (auto storeOp = dyn_cast<StoreOp>(user)) {
       if (!preservesStoreMemoryAccess(storeOp, encoding))
         return false;
-      bool losesScalarPairs =
-          axisInfoAnalysis &&
-          losesCoalescedScalarStorePairs(storeOp, encoding, *axisInfoAnalysis);
-      if (axisInfoAnalysis && tracePhase2Costs()) {
-        traceStoreLayout(storeOp, getTensorEncoding(storeOp.getPtr()),
-                         *axisInfoAnalysis, "current");
-        traceStoreLayout(storeOp, encoding, *axisInfoAnalysis, "proposed");
-        llvm::errs() << "[rlc-cost] phase2-store-guard scalar_pair_veto="
-                     << losesScalarPairs << " loc=" << storeOp.getLoc() << '\n';
-      }
-      if (losesScalarPairs ||
+      if ((axisInfoAnalysis && losesCoalescedScalarStorePairs(
+                                   storeOp, encoding, *axisInfoAnalysis)) ||
           widensPastVectorAccess(
               axisInfoAnalysis, storeOp.getPtr(), storeOp.getMask(),
               getElementTypeOrSelf(storeOp.getValue().getType()), encoding))
@@ -5975,10 +5849,6 @@ static void foldProvenSingleTileCounts(FuncOp func, bool writebackOnly) {
     for (Operation *user : coordinateUsers)
       (void)folder.tryToFold(user);
   }
-  if (writebackOnly && !folded.empty() && tracePhase2Costs())
-    llvm::errs() << "[rlc-cost] before-layout-writeback-fold divisions="
-                 << folded.size()
-                 << " coordinate_users=" << coordinateUsers.size() << '\n';
 }
 
 // Express a contiguous register group's address once, ahead of store lowering.
@@ -6146,36 +6016,6 @@ public:
       axisInfoAnalysis.emplace(m);
     ModuleAxisInfoAnalysis *axisInfo =
         axisInfoAnalysis ? &*axisInfoAnalysis : nullptr;
-    const bool trace = enhance && tracePhase2Costs();
-    auto traceConversions = [&](StringRef stage) {
-      unsigned local = 0, shuffle = 0, shared = 0, unknown = 0, div = 0,
-               rem = 0;
-      m.walk([&](Operation *op) {
-        div += isa<arith::DivSIOp, arith::DivUIOp>(op);
-        rem += isa<arith::RemSIOp, arith::RemUIOp>(op);
-        auto cvt = dyn_cast<ConvertLayoutOp>(op);
-        if (!cvt || cvt->use_empty())
-          return;
-        auto src = cvt.getSrc().getType();
-        auto dst = cvt.getType();
-        if (!isa_and_nonnull<DistributedEncodingTrait>(src.getEncoding()) ||
-            !isa_and_nonnull<DistributedEncodingTrait>(dst.getEncoding()))
-          ++unknown;
-        else if (cvtReordersRegisters(src, dst))
-          ++local;
-        else if (cvtNeedsWarpShuffle(src, dst))
-          ++shuffle;
-        else
-          ++shared;
-      });
-      llvm::errs() << "[rlc-cost] rlc-ir stage=" << stage
-                   << " register=" << local << " shuffle=" << shuffle
-                   << " shared_or_distributed=" << shared
-                   << " unclassified=" << unknown << " div=" << div
-                   << " rem=" << rem << '\n';
-    };
-    if (trace)
-      traceConversions("entry");
     m.walk([enhance, axisInfo](FuncOp funcOp) {
       LayoutPropagation layoutPropagation(funcOp, enhance, axisInfo);
       layoutPropagation.initAnchorLayout();
@@ -6195,8 +6035,6 @@ public:
 
     if (failed(cleanupConvertOps(m)))
       return failure();
-    if (trace)
-      traceConversions("after-propagation-cleanup");
 
     bool changed = false;
     do {
@@ -6260,8 +6098,6 @@ public:
         packReductionWritebackRows(funcOp);
         foldProvenSingleTileCounts(funcOp, /*writebackOnly=*/false);
       });
-    if (trace)
-      traceConversions("exit");
     LLVM_DEBUG({
       DBGS() << "Module after final cleanups:\n";
       m.dump();

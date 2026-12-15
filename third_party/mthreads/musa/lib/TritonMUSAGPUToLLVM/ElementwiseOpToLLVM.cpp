@@ -665,7 +665,7 @@ struct UIToFPOpConversion
             op, this->getTypeConverter(), rewriter, elemTy, operands, loc))
       return std::move(*preserved);
 
-    return {LLVM::UIToFPOp::create(rewriter, loc, elemTy, operands[0][0])};
+    return {};
   }
 };
 
