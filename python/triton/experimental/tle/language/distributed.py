@@ -1678,7 +1678,12 @@ def _parse_node_context(builder, value, label: str, index: int):
     value = tl._unwrap_if_constexpr(value)
     if not isinstance(value, DistributedRtContext):
         raise TypeError(f"node space {label} must be DistributedRtContext, got {type(value).__name__}")
-    return _parse_src_arg(builder, value, index)
+    handle = _parse_src_arg(builder, value, index)
+    if handle is None:
+        # The lite pass replaces these transient TTIR constants with runtime
+        # arguments after buffer-binding metadata has been recorded.
+        handle = builder.get_int64(value[index])
+    return handle
 
 
 def _create_node_remote_pointer(ctx, shard_id, scope, dtype, coopkind, context_id, _semantic) -> tl.tensor:

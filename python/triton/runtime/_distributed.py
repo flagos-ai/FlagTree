@@ -64,7 +64,7 @@ class DistributedRtContext:
             "ON",
             "TRUE",
         }
-        inner_action = self._init_count == 1
+        inner_action = self._init_count >= 1
         return inner_action and user_action
 
     def __getitem__(self, index=0):

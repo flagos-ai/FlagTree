@@ -16,10 +16,11 @@ set -euo pipefail
 # defaults to gpu (all visible GPUs).
 # MASTER_PORT defaults to 29501.
 
+# Optionally set FLAGCX_IB_HCA_PER_RANK to a comma-separated list in local rank order.
 export FLAGCX_IB_HCA=mlx5_0,mlx5_1,mlx5_bond_0
 export FLAGCX_USE_HETERO_COMM=1
 export FLAGCX_MEM_ENABLE=1
-export FLAGCX_VMM_ENABLE=0
+export FLAGCX_VMM_ENABLE=1
 export FLAGCX_P2P_DISABLE=0
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
