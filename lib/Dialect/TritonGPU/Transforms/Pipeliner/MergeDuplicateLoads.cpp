@@ -186,6 +186,8 @@ static bool mayWriteGlobalMemory(Operation *op) {
     if (resource == ttg::SharedMemory::get())
       continue;
 #if !defined(USE_MACA) || defined(__MCTLE__)
+    // A MetaX build without MCTLE does not declare this resource, and no op
+    // it compiles writes to it.
     if (resource == tt::SharedMemory::get())
       continue;
 #endif

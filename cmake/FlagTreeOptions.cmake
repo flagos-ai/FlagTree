@@ -132,6 +132,8 @@ macro(flagtree_configure_options)
     # __FLAGTREE_PIPELINE_ENHANCE__ also gates, so turn on only the load
     # pipeline; the register prefetch replaces the async copies instead.
     set(FLAGTREE_LOAD_PIPELINE ON)
+    # Passes.td emits the register-prefetch option under #ifdef USE_MACA, so
+    # tablegen needs the define as well.
     list(APPEND LLVM_TABLEGEN_FLAGS -DUSE_MACA)
     option(BUILD_MCTLE "use maca triton language extensions" ON)
     if(BUILD_MCTLE)

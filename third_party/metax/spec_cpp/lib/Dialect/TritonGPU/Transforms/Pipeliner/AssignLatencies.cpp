@@ -75,19 +75,21 @@ public:
     if (loadOpToIndLevel.empty())
       return;
 
-    // Keep index reads with the address calculation of the data prefetch.
-    // This gives the data the full stage distance for indirect loads.
-    if (!prefetchIndexLoads) {
-      for (auto &[load, info] : loadOpToIndLevel)
-        if (info.first == 0)
-          opLatency[load] = numStages - 1;
-      return;
-    }
-
     // Calculate the stage distance between applicable loads.
     int maxIndirectionLevel = 0;
     for (auto &[loadOp, info] : loadOpToIndLevel)
       maxIndirectionLevel = std::max(maxIndirectionLevel, info.first);
+    if (!prefetchIndexLoads && maxIndirectionLevel > 0) {
+      // The index loads (level >= 1) are small and the data loads they
+      // address are large, so sharing the prefetch depth between them wastes
+      // most of it: the index loads stay synchronous and the data loads get
+      // the whole depth.
+      for (auto &[loadOp, info] : loadOpToIndLevel) {
+        if (info.first == 0)
+          opLatency[loadOp] = numStages - 1;
+      }
+      return;
+    }
     unsigned loadLatency = (numStages - 1) / (maxIndirectionLevel + 1);
 
     for (auto [loadOp, dist] : loadOpToIndLevel) {
@@ -114,6 +116,7 @@ public:
                          tt::ModuleAxisInfoAnalysis &axisInfoAnalysis,
                          bool filterSmall) {
     if (auto loadOp = dyn_cast<tt::LoadOp>(op)) {
+      // A volatile load must not become a pipelined copy.
       if (loadOp.getIsVolatile())
         return false;
       if (filterSmall && !canBeConvertedToAsyncLoad(loadOp, axisInfoAnalysis)) {

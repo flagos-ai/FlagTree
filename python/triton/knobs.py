@@ -651,21 +651,12 @@ class hcu_knobs(base_knobs):
 # flagtree metax
 class metax_knobs(base_knobs):
     pipeline_enhance: env_bool = env_bool("FLAGTREE_PIPELINE_ENHANCE", True)
-    # flagtree metax: pipeline of a kernel that does not pass one itself.
-    # "basic" is MACA's own pipeliner (unchanged default); "flagtree" selects
-    # the shared TTGIR pipeliner with the FlagTree load options, which lets a
-    # whole workload be measured with or without them. A launch keyword or a
-    # triton.Config still overrides it per kernel.
+    # flagtree metax: pipeline of a kernel that does not pass one itself;
+    # "flagtree" is the shared TTGIR pipeliner with the two options below.
     pipeline: env_str = env_str("FLAGTREE_METAX_PIPELINE", "basic")
-    # flagtree metax: default of pipeline_merge_loads for the FlagTree pipeline
-    # ("off", "all" or "any"). Same default as the NVIDIA and PPU backends;
-    # a launch keyword or a triton.Config still wins.
+    # flagtree metax: defaults of the two load options, the same as the NVIDIA
+    # and PPU backends.
     merge_loads: env_str = env_str("FLAGTREE_METAX_MERGE_LOADS", "all")
-    # flagtree metax: default of pipeline_index_prefetch for the FlagTree
-    # pipeline. True keeps the upstream rule (index loads prefetched), which is
-    # what the NVIDIA and PPU backends default to; a kernel that wants the
-    # index loads synchronous and the data loads to get the whole depth passes
-    # False. A launch keyword or a triton.Config still wins.
     index_prefetch: env_bool = env_bool("FLAGTREE_METAX_INDEX_PREFETCH", True)
     maca_path = env_str("MACA_PATH", "/opt/maca/").get()
     use_maca: bool = maca_path is not None and os.path.exists(maca_path)

@@ -82,8 +82,14 @@ void init_triton_passes_ttgpuir(py::module &&m) {
       },
       py::arg("pm"), py::arg("num_stages"),
       py::arg("prefetch_index_loads") = true);
-  ADD_PASS_OPTION_WRAPPER_1("add_merge_duplicate_loads",
-                            createTritonGPUMergeDuplicateLoads, std::string);
+  m.def(
+      "add_merge_duplicate_loads",
+      [](PassManager &pm, const std::string &mode) {
+        TritonGPUMergeDuplicateLoadsOptions options;
+        options.mode = mode;
+        pm.addPass(createTritonGPUMergeDuplicateLoads(options));
+      },
+      py::arg("pm"), py::arg("mode") = "all");
   ADD_PASS_WRAPPER_0("add_schedule_loops", createTritonGPUScheduleLoops);
   m.def(
       "add_pipeline",

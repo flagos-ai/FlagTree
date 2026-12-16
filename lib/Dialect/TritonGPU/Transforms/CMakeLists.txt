@@ -24,9 +24,9 @@ endif()
 # The pass definition is only emitted by tablegen when
 # __FLAGTREE_LOAD_PIPELINE__ is defined; both the define and this source list
 # follow FLAGTREE_LOAD_PIPELINE (see cmake/FlagTreeOptions.cmake).
-set(TritonGPUTransformsPipelineEnhanceSources)
+set(TritonGPUTransformsLoadPipelineSources)
 if(FLAGTREE_LOAD_PIPELINE)
-  list(APPEND TritonGPUTransformsPipelineEnhanceSources
+  list(APPEND TritonGPUTransformsLoadPipelineSources
     Pipeliner/MergeDuplicateLoads.cpp
   )
 endif()
@@ -65,7 +65,7 @@ add_triton_library(TritonGPUTransforms
   Pipeliner/MMAv5PipelineUtility.cpp
   Pipeliner/ScheduleLoops.cpp
   ${TritonGPUTransformsTleSources}
-  ${TritonGPUTransformsPipelineEnhanceSources}
+  ${TritonGPUTransformsLoadPipelineSources}
   Pipeliner/WGMMAPipeline.cpp
   Pipeliner/PipelineExpander.cpp
   Pipeliner/TestPipelineLowerLoop.cpp
