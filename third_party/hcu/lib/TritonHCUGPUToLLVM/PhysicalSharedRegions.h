@@ -31,7 +31,13 @@ class PhysicalSharedRegions {
     Operation *root = nullptr;
     llvm::BitVector bytes;
   };
+  struct AddressChart {
+    LinearLayout inverse;
+    bool hasAffineOffset;
+    std::optional<uint64_t> contiguousMask;
+  };
   ModuleAllocation &allocation;
+  mutable llvm::DenseMap<MD, std::optional<AddressChart>> charts;
   llvm::DenseMap<Operation *, Value> accesses;
   llvm::DenseMap<Value, std::optional<Region>> regions;
   static constexpr uint64_t PointBudget = uint64_t(1) << 20;
@@ -92,29 +98,60 @@ class PhysicalSharedRegions {
       return std::nullopt;
     return triton::gpu::toLinearLayout(type);
   }
-  // Mirror SharedMemoryObject::getShmemOffset, with compile-time offsets.
-  // A bijection avoids claiming a unique address for broadcast storage.
-  static std::optional<uint64_t> affine(MD type, const View &view) {
-    if (view.offsets.size() != size_t(type.getRank()))
+  // A bijective XOR-linear chart maps a power-of-two logical box to an
+  // aligned interval if all its varying bases fit in the low address bits.
+  static std::optional<uint64_t> contiguousMask(MD type,
+                                                const LinearLayout &inverse) {
+    auto count = logicalElements(type);
+    if (!count || !llvm::isPowerOf2_64(*count))
       return std::nullopt;
-    auto maybe = chart(type);
-    if (!maybe)
-      return std::nullopt;
-    if (!LLVM::SharedMemoryObject::isAffineSharedMemoryAccess(type))
-      return 0;
-    auto ll = *maybe;
-    auto offset = StringAttr::get(type.getContext(), "offset");
-    auto dims = llvm::to_vector(ll.getOutDimNames());
-    ll = ll.sublayout({offset}, dims);
-    if (!ll.isSurjective() || ll.getTotalInDimSize() != ll.getTotalOutDimSize())
-      return std::nullopt;
-    SmallVector<std::pair<StringAttr, int32_t>> inputs;
-    for (auto [i, dim] : llvm::enumerate(dims)) {
-      if (view.offsets[i] < 0 || view.offsets[i] >= ll.getOutDimSize(dim))
+    uint64_t bits = 0;
+    for (auto [extent, dim] :
+         llvm::zip(type.getShape(), inverse.getInDimNames())) {
+      if (!llvm::isPowerOf2_64(extent) || extent > inverse.getInDimSize(dim))
         return std::nullopt;
-      inputs.push_back({dim, view.offsets[i]});
+      for (unsigned i = 0; i < llvm::Log2_64(extent); ++i)
+        bits |= uint32_t(inverse.getBasis(dim, i)[0]);
     }
-    return uint64_t(ll.invert().apply(inputs)[0].second);
+    if (bits != *count - 1)
+      return std::nullopt;
+    return bits;
+  }
+  const AddressChart *addressChart(MD type) const {
+    auto [entry, inserted] = charts.try_emplace(type);
+    if (inserted) {
+      if (auto layout = chart(type)) {
+        auto offset = StringAttr::get(type.getContext(), "offset");
+        auto dims = llvm::to_vector(layout->getOutDimNames());
+        auto ll = layout->sublayout({offset}, dims);
+        if (dims.size() == size_t(type.getRank()) && ll.isSurjective() &&
+            ll.getTotalInDimSize() == ll.getTotalOutDimSize()) {
+          auto inverse = ll.invert();
+          auto mask = contiguousMask(type, inverse);
+          entry->second.emplace(AddressChart{
+              std::move(inverse),
+              LLVM::SharedMemoryObject::isAffineSharedMemoryAccess(type),
+              mask});
+        }
+      }
+    }
+    return entry->second ? &*entry->second : nullptr;
+  }
+  // Mirror SharedMemoryObject::getShmemOffset with compile-time offsets.
+  static std::optional<uint64_t> affine(const AddressChart &chart,
+                                        const View &view) {
+    if (view.offsets.size() != chart.inverse.getNumInDims())
+      return std::nullopt;
+    if (!chart.hasAffineOffset)
+      return 0;
+    SmallVector<std::pair<StringAttr, int32_t>> inputs;
+    for (auto [dim, offset] :
+         llvm::zip(chart.inverse.getInDimNames(), view.offsets)) {
+      if (offset < 0 || offset >= chart.inverse.getInDimSize(dim))
+        return std::nullopt;
+      inputs.push_back({dim, offset});
+    }
+    return uint32_t(chart.inverse.apply(inputs)[0].second);
   }
   std::optional<uint64_t> rootBytes(triton::gpu::LocalAllocOp root) const {
     auto type = root.getType();
@@ -143,32 +180,29 @@ class PhysicalSharedRegions {
                                            uint64_t &budget) const {
     auto count = logicalElements(type), bytes = rootBytes(view.root);
     auto elem = elementBytes(type);
-    auto origin = affine(type, view);
-    if (!count || !bytes || !elem || !origin || *count > budget)
+    if (!count || !bytes || !elem || *count > budget)
+      return std::nullopt;
+    const auto *chart = addressChart(type);
+    if (!chart)
+      return std::nullopt;
+    auto origin = affine(*chart, view);
+    if (!origin)
       return std::nullopt;
     budget -= *count;
-    auto maybe = chart(type);
-    if (!maybe)
-      return std::nullopt;
-    auto ll = *maybe;
-    auto off = StringAttr::get(type.getContext(), "offset");
-    auto dims = llvm::to_vector(ll.getOutDimNames());
-    ll = ll.sublayout({off}, dims);
-    if (dims.size() != size_t(type.getRank()) || !ll.isSurjective() ||
-        ll.getTotalInDimSize() != ll.getTotalOutDimSize())
-      return std::nullopt;
     llvm::BitVector result(*bytes, false);
-    if (llvm::equal(ll.getOutDimSizes(), type.getShape())) {
-      // The inverse chart and XOR offset permute the entire address interval.
-      if (view.base > *bytes || *count > (*bytes - view.base) / *elem)
+    if (chart->contiguousMask) {
+      // XORing an aligned low-bit interval only changes its upper bits.
+      uint64_t begin = view.base + (*origin & ~*chart->contiguousMask) * *elem;
+      if (begin > *bytes || *count > (*bytes - begin) / *elem)
         return std::nullopt;
-      result.set(view.base, view.base + *count * *elem);
+      result.set(begin, begin + *count * *elem);
       return result;
     }
-    auto inverse = ll.invert();
+    const auto &inverse = chart->inverse;
+    auto dims = llvm::to_vector(inverse.getInDimNames());
+    SmallVector<std::pair<StringAttr, int32_t>> xy(dims.size());
     for (uint64_t index = 0; index < *count; ++index) {
       uint64_t remainder = index;
-      SmallVector<std::pair<StringAttr, int32_t>> xy(dims.size());
       for (int d = type.getRank() - 1; d >= 0; --d) {
         xy[d] = {dims[d], int32_t(remainder % type.getShape()[d])};
         remainder /= type.getShape()[d];
@@ -277,8 +311,10 @@ class PhysicalSharedRegions {
         return std::nullopt;
       for (auto &view : *input) {
         auto region = footprint(src, view, budget);
-        auto origin = affine(src, view);
-        if (!region || !origin || region->none())
+        if (!region || region->none())
+          return std::nullopt;
+        auto origin = affine(*addressChart(src), view);
+        if (!origin)
           return std::nullopt;
         uint64_t base = view.base + *origin * *elementBytes(src);
         uint64_t size = region->count();
