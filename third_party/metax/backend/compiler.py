@@ -222,15 +222,19 @@ class MACAOptions:
     scenario: str = ""
     pipeline_load_num: int = -1
     inner_stages: Tuple[int, int] = field(default_factory=lambda: (0, 0))
-    # Load scheduling options for the FlagTree software pipeline.
+    # flagtree load pipeline: per-kernel switches of the two pipelining
+    # options, settable from a launch keyword or a triton.Config like
+    # num_stages. They act on the FlagTree pipeline (pipeline="flagtree").
+    # Same fields and defaults as the NVIDIA (CUDAOptions) and PPU
+    # (HGGCOptions) backends, so operator-side rules that key off them keep
+    # working across backends.
     pipeline_index_prefetch: bool = True
-    pipeline_merge_loads: str = "off"
+    pipeline_merge_loads: str = "all"
 
     def __post_init__(self):
         if self.pipeline_merge_loads not in ("off", "all", "any"):
-            raise ValueError(f"Invalid pipeline_merge_loads: {self.pipeline_merge_loads!r}; expected off, all or any")
-        if self.pipeline != "flagtree" and (not self.pipeline_index_prefetch or self.pipeline_merge_loads != "off"):
-            raise ValueError("pipeline_index_prefetch and pipeline_merge_loads require pipeline='flagtree'")
+            raise ValueError(f"pipeline_merge_loads must be 'off', 'all' or 'any', "
+                             f"got {self.pipeline_merge_loads!r}")
         default_libdir = os.getenv("MACA_PATH") + '/lib'
         ext_default_libdir = Path(__file__).parent / 'lib'
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
@@ -283,8 +287,17 @@ class MACABackend(BaseBackend):
         self.binary_ext = "mcfatbin"
 
     def parse_options(self, opts) -> Any:
+        # FLAGTREE_METAX_PIPELINE selects the pipeline of a kernel that does not
+        # pass one, and the two knobs below give the load-pipeline options their
+        # defaults; a launch keyword or a triton.Config still wins. The options
+        # are ordinary fields of MACAOptions, as on the NVIDIA and PPU backends,
+        # so callers can discover them and put them in an autotune config.
+        pipeline = opts.get("pipeline", knobs.metax.pipeline)
         args = {'arch': knobs.runtime.override_arch or f"sm{self.target.arch}"}
-        args.update({k: opts[k] for k in MACAOptions.__dataclass_fields__.keys() if k in opts})
+        args.update({k: opts[k] for k in MACAOptions.__dataclass_fields__ if k in opts})
+        args["pipeline"] = pipeline
+        args["pipeline_merge_loads"] = opts.get("pipeline_merge_loads", knobs.metax.merge_loads)
+        args["pipeline_index_prefetch"] = opts.get("pipeline_index_prefetch", knobs.metax.index_prefetch)
         args["max_num_imprecise_acc_default"] = 2**30 if self.capability == 90 else 0
         return MACAOptions(**args)
 
