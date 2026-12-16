@@ -144,6 +144,9 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::registerTritonHCUGPUBlockPingpong();
   mlir::registerTritonHCUGPUPipeline();
   mlir::registerTritonHCUGPUScheduleLoops();
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+  mlir::registerTritonHCUGPUMergeDuplicateLoads();
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   mlir::registerTritonHCUGPUCanonicalizePointers();
   mlir::registerTritonHCUGPUConvertToBufferOps();
   mlir::registerTritonHCUGPUInThreadTranspose();

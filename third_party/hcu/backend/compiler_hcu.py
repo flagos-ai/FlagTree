@@ -119,7 +119,19 @@ class HIPOptions:
     wdra_num_mma_regs_main: int = None
     wdra_num_mma_regs_tail: int = None
 
+    # flagtree pipeline enhance: per-kernel pipelining switches (subject to
+    # FLAGTREE_PIPELINE_ENHANCE); settable from launch kwargs or triton.Config.
+    pipeline_index_prefetch: bool = True
+    pipeline_merge_loads: str = "off"
+
     def __post_init__(self):
+        # begin flagtree pipeline enhance
+        if not isinstance(self.pipeline_index_prefetch, bool):
+            raise ValueError(f"pipeline_index_prefetch must be a bool, got {self.pipeline_index_prefetch!r}")
+        if self.pipeline_merge_loads not in ("off", "all", "any"):
+            raise ValueError(f"pipeline_merge_loads must be 'off', 'all' or 'any', "
+                             f"got {self.pipeline_merge_loads!r}")
+        # end flagtree pipeline enhance
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
         object.__setattr__(self, 'warp_size', warp_size)
@@ -493,7 +505,7 @@ class HIPBackend(BaseBackend):
         hcu.passes.ttgpuir.add_mls_stream_pipeline(pm, options.num_stages, global_prefetch, async_copy_single_buffer)
 
         use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy)
-        hcu.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
+        HIPBackend._add_schedule_loops(pm, options)  # flagtree pipeline enhance
 
         if not options.wasp_enabled:
             if hasattr(hcu.passes.ttgpuir, "add_stream_pipeline"):
@@ -550,6 +562,26 @@ class HIPBackend(BaseBackend):
         metadata["tle_remote_buffer_bindings"] = mod.get_operation().get_str_attr("tle.remote_buffer_bindings") or ""
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
+
+    # begin flagtree pipeline enhance
+    @staticmethod
+    def _add_schedule_loops(pm, options):
+        """Schedule loops and optionally merge duplicate loads under FLAGTREE_PIPELINE_ENHANCE."""
+        try:
+            add_merge_duplicate_loads = hcu.passes.ttgpuir.add_merge_duplicate_loads
+        except AttributeError:
+            hcu.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
+            return
+        enhance = knobs.hcu.pipeline_enhance
+        hcu.passes.ttgpuir.add_schedule_loops(
+            pm,
+            options.num_stages,
+            (not enhance) or options.pipeline_index_prefetch,
+        )
+        if enhance and options.pipeline_merge_loads != "off":
+            add_merge_duplicate_loads(pm, options.pipeline_merge_loads)
+
+    # end flagtree pipeline enhance
 
     @staticmethod
     def gluon_to_ttgir(src, metadata, options):

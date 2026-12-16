@@ -113,6 +113,12 @@ struct PipelinePass : impl::TritonHCUGPUPipelineBase<PipelinePass> {
     }
 
     tt::removePipeliningAttributes(moduleOp);
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+    moduleOp.walk([](Operation *op) {
+      op->removeAttr(triton::HCU::AttrPipelinedLoadDist);
+      op->removeAttr(triton::HCU::AttrScheduledLoads);
+    });
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   }
 };
 } // namespace mlir
