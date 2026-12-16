@@ -29,6 +29,7 @@
 #endif
 #include "mlir/Analysis/DataFlowFramework.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "triton/Dialect/Gluon/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
@@ -310,6 +311,17 @@ public:
   }
 };
 
+// Pointer tables have target-dependent element sizes. Avoid inferring byte
+// offsets from them before the target data layout is known.
+static std::optional<int64_t> getAddPtrElementSize(triton::AddPtrOp op) {
+  auto ptr =
+      cast<triton::PointerType>(getElementTypeOrSelf(op.getPtr().getType()));
+  Type elem = getElementTypeOrSelf(ptr.getPointeeType());
+  if (!elem.isIntOrFloat())
+    return std::nullopt;
+  return std::max<int64_t>(1, elem.getIntOrFloatBitWidth() / 8);
+}
+
 template <typename OpTy>
 class AddSubOpAxisInfoVisitor final : public BinaryOpVisitorImpl<OpTy> {
 public:
@@ -346,9 +358,8 @@ private:
       // with element locations:
       // [4, 5, 6, 7]
       // It is "strided contiguous" with a divisibility of 16 bytes
-      auto elemSize = std::max<int64_t>(
-          1, triton::getPointeeBitWidth(op.getPtr().getType()) / 8);
-      rhsDivisibility = multiplyDivisor(rhs.getDivisibility(dim), elemSize);
+      if (auto elemSize = getAddPtrElementSize(op))
+        rhsDivisibility = multiplyDivisor(rhsDivisibility, *elemSize);
     }
     return gcd(lhs.getDivisibility(dim), rhsDivisibility);
   }
@@ -364,10 +375,10 @@ private:
         return {lhs.getConstantValue().value() -
                 rhs.getConstantValue().value()};
       } else if constexpr (std::is_same_v<OpTy, triton::AddPtrOp>) {
-        auto elemSize = std::max<int64_t>(
-            1, triton::getPointeeBitWidth(op.getPtr().getType()) / 8);
-        auto rhsValue = rhs.getConstantValue().value() * elemSize;
-        return {lhs.getConstantValue().value() + rhsValue};
+        if (auto elemSize = getAddPtrElementSize(op)) {
+          auto offset = rhs.getConstantValue().value() * elemSize.value();
+          return lhs.getConstantValue().value() + offset;
+        }
       }
     }
     return {};

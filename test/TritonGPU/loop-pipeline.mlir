@@ -1226,7 +1226,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 // CHECK:   %[[BUFFER_2:.*]] = ttg.local_alloc %[[LOAD_1]]
 // CHECK:   %[[TRANS:.*]] = ttg.memdesc_trans %[[BUFFER_2]]
 // CHECK:   %[[LOCAL_LOAD_1:.*]] = ttg.local_load %[[TRANS]]
-// CHECK:   %[[BUFFER_1:.*]] = ttg.local_alloc : ()
+// CHECK:   %[[BUFFER_1:.*]] = ttg.local_alloc {ttg.pipeline_load_buffer} : ()
 // CHECK:   %[[SUBVIEW_1:.*]] = ttg.memdesc_index %[[BUFFER_1]]
 // CHECK:   %[[ASYNC_COPY_1:.*]] = ttg.async_copy_global_to_local %[[NEXT_BUFFER_1]], %[[SUBVIEW_1]]
 // CHECK:   ttg.async_commit_group tokens %[[ASYNC_COPY_1]]

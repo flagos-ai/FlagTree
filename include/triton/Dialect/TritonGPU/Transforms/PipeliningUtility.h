@@ -37,6 +37,8 @@ class DominanceInfo;
 class ImplicitLocOpBuilder;
 namespace triton {
 
+inline constexpr char kPipelineLoadBufferAttrName[] =
+    "ttg.pipeline_load_buffer";
 static const char *kNumStagesAttrName = "tt.num_stages";
 static const char *kDisallowAccMultiBufferAttrName =
     "tt.disallow_acc_multi_buffer";
