@@ -30,8 +30,7 @@ unsigned preserveLdsBarrierOrder(llvm::Module *module,
       }
   return count;
 }
-// Preserve independently proved scalar descriptor indices after LLVM O3.
-// Do not scalarize pointer bits or infer uniformity from a tensor/launch shape.
+
 // DTK DAG selection can discard the x2 byte scale of a prefetched buffer
 // load. Protect its element offset after LLVM optimization: earlier freezes
 // are propagated away by LLVM 22 before the module reaches DTK.
