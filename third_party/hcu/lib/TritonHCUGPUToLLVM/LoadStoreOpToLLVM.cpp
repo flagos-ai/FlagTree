@@ -3,6 +3,7 @@
 #include "BufferOpsEmitter.h"
 #include "Dialect/TritonHCUGPU/IR/Dialect.h"
 #include "DirectToLDSCopy.h"
+#include "LLVMStructFields.h"
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TDMUtility.h"
 #include "TargetInfo.h"
@@ -320,46 +321,23 @@ static llvm::DenseSet<Operation *> collectFullWaveBufferCopies(ModuleOp module,
 }
 
 static Value peelBufferMaskAggregate(Value value) {
-  unsigned steps = 0;
-  while (true) {
-    // Tensor splats currently introduce same-type integer bitcasts. They
-    // are identity edges, not additional uniformity facts.
+  unsigned remaining = 512;
+  while (value) {
+    // Lowered tensor splats can introduce same-type integer bitcasts.
     if (auto cast = value.getDefiningOp<LLVM::BitcastOp>()) {
-      if (cast.getArg().getType() != value.getType() ||
-          !isa<IntegerType>(value.getType()) || ++steps > 512)
+      if (!remaining || !isa<IntegerType>(value.getType()) ||
+          cast.getArg().getType() != value.getType())
         return {};
+      --remaining;
       value = cast.getArg();
       continue;
     }
     auto extract = value.getDefiningOp<LLVM::ExtractValueOp>();
     if (!extract)
       return value;
-    auto position = extract.getPosition();
-    auto type =
-        dyn_cast<LLVM::LLVMStructType>(extract.getContainer().getType());
-    if (position.size() != 1 || !type || type.isOpaque() || position[0] < 0 ||
-        position[0] >= type.getBody().size() ||
-        type.getBody()[position[0]] != value.getType())
-      return {};
-    Value container = extract.getContainer();
-    while (true) {
-      if (++steps > 512)
-        return {};
-      auto insert = container.getDefiningOp<LLVM::InsertValueOp>();
-      if (!insert || insert.getPosition().size() != 1 ||
-          insert.getContainer().getType() != type || insert.getType() != type)
-        return {};
-      int64_t field = insert.getPosition()[0];
-      if (field < 0 || field >= type.getBody().size() ||
-          insert.getValue().getType() != type.getBody()[field])
-        return {};
-      if (field == position[0]) {
-        value = insert.getValue();
-        break;
-      }
-      container = insert.getContainer();
-    }
+    value = triton::HCU::getInsertedStructField(extract, remaining);
   }
+  return {};
 }
 
 static Value findUniformBufferMaskFactor(Value value, unsigned depth = 0) {

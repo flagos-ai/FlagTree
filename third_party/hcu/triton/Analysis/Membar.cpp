@@ -1,4 +1,6 @@
 #include "triton/Analysis/Membar.h"
+
+#include "triton/Analysis/ForwardedValues.h"
 #include "triton/Analysis/PaddedSlotGeometry.h"
 #ifdef __TLE__
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -237,46 +239,6 @@ void MembarAnalysis::insertBarrier(Operation *op, OpBuilder *builder) {
 }
 
 namespace {
-// Use the forwarded-successor interface, as in TensorMemoryAllocation. Only
-// identical SSA values on every edge are accepted; unknown and cyclic paths
-// keep the original whole-allocation dependency.
-static Value resolveIdenticalIncoming(Value value) {
-  SmallVector<Value, 8> seen;
-  for (unsigned depth = 0; depth < 8; ++depth) {
-    auto arg = dyn_cast<BlockArgument>(value);
-    if (!arg)
-      return value;
-    if (llvm::is_contained(seen, value))
-      return {};
-    seen.push_back(value);
-    Block *block = arg.getOwner();
-    Value incoming;
-    for (Block *pred : block->getPredecessors()) {
-      auto branch = dyn_cast<BranchOpInterface>(pred->getTerminator());
-      if (!branch)
-        return {};
-      for (unsigned i = 0; i < branch->getNumSuccessors(); ++i) {
-        if (branch->getSuccessor(i) != block)
-          continue;
-        auto operands = branch.getSuccessorOperands(i);
-        unsigned produced = operands.getProducedOperandCount();
-        unsigned number = arg.getArgNumber();
-        if (number < produced ||
-            number - produced >= operands.getForwardedOperands().size())
-          return {};
-        Value next = operands.getForwardedOperands()[number - produced];
-        if (incoming && incoming != next)
-          return {};
-        incoming = next;
-      }
-    }
-    if (!incoming)
-      return {};
-    value = incoming;
-  }
-  return {};
-}
-
 // Narrow counterpart of common Membar's static-access intervals. The existing
 // MemDescIndex lowering advances by getAllocationShapePerCTA(result) elements.
 // A full swizzled plane stays inside this interval; arbitrary subviews or
@@ -301,7 +263,7 @@ static Interval<size_t> getFullSlotInterval(const Allocation *allocation,
       (localStore && localStore.getDst() == value);
   if (ordinaryAccess && target && target.getValue() == "hip:gfx936" && ctas &&
       ctas.getInt() == 1) {
-    Value plane = resolveIdenticalIncoming(value);
+    Value plane = triton::HCU::resolveIdenticalForwarding(value, 8);
     // Only bijective full-plane transposes may precede the index. Arbitrary
     // slices, reinterpretations and different root lifetimes stay whole.
     for (unsigned depth = 0; plane && depth < 8; ++depth) {
@@ -312,11 +274,11 @@ static Interval<size_t> getFullSlotInterval(const Allocation *allocation,
         plane = {};
         break;
       }
-      plane = resolveIdenticalIncoming(trans.getSrc());
+      plane = triton::HCU::resolveIdenticalForwarding(trans.getSrc(), 8);
     }
     auto index = plane ? plane.getDefiningOp<triton::gpu::MemDescIndexOp>()
                        : triton::gpu::MemDescIndexOp{};
-    Value root = index ? resolveIdenticalIncoming(index.getSrc()) : Value{};
+    Value root = index ? triton::HCU::resolveIdenticalForwarding(index.getSrc(), 8) : Value{};
     auto alloc = root ? root.getDefiningOp<triton::gpu::LocalAllocOp>()
                       : triton::gpu::LocalAllocOp{};
     auto geometry = alloc && alloc.isSharedMemoryAlloc() &&
@@ -342,13 +304,13 @@ static Interval<size_t> getFullSlotInterval(const Allocation *allocation,
                                 static_cast<size_t>(end));
     }
   }
-  value = resolveIdenticalIncoming(value);
+  value = triton::HCU::resolveIdenticalForwarding(value, 8);
   if (!value)
     return whole;
   auto index = value.getDefiningOp<triton::gpu::MemDescIndexOp>();
   if (!index)
     return whole;
-  Value root = resolveIdenticalIncoming(index.getSrc());
+  Value root = triton::HCU::resolveIdenticalForwarding(index.getSrc(), 8);
   if (!root)
     return whole;
   auto alloc = root.getDefiningOp<triton::gpu::LocalAllocOp>();

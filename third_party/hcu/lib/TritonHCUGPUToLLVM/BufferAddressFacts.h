@@ -1,6 +1,8 @@
 #ifndef TRITON_HCU_BUFFER_ADDRESS_FACTS_H
 #define TRITON_HCU_BUFFER_ADDRESS_FACTS_H
 
+#include "LLVMStructFields.h"
+
 // Facts about exact lowered SSA aggregates, shared by address planners. Range,
 // affine cancellation, lane ownership and mask equivalence remain separate
 // proofs. In particular, no predicate grants an offset range fact.
@@ -25,33 +27,9 @@ public:
       auto extract = value.getDefiningOp<LLVM::ExtractValueOp>();
       if (!extract)
         break;
-      auto position = extract.getPosition();
-      auto type =
-          dyn_cast<LLVM::LLVMStructType>(extract.getContainer().getType());
-      if (position.size() != 1 || !type || type.isOpaque() || position[0] < 0 ||
-          uint64_t(position[0]) >= type.getBody().size() ||
-          type.getBody()[position[0]] != value.getType())
+      value = mlir::triton::HCU::getInsertedStructField(extract, budget);
+      if (!value)
         return {};
-      Value container = extract.getContainer(), field;
-      while (budget) {
-        --budget;
-        auto insert = container.getDefiningOp<LLVM::InsertValueOp>();
-        if (!insert || insert.getPosition().size() != 1 ||
-            insert.getContainer().getType() != type || insert.getType() != type)
-          return {};
-        int64_t index = insert.getPosition()[0];
-        if (index < 0 || uint64_t(index) >= type.getBody().size() ||
-            insert.getValue().getType() != type.getBody()[index])
-          return {};
-        if (index == position[0]) {
-          field = insert.getValue();
-          break;
-        }
-        container = insert.getContainer();
-      }
-      if (!field)
-        return {};
-      value = field;
     }
     if (!budget)
       return {};
