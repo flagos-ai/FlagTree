@@ -85,6 +85,6 @@ jobs:
       gpu-env-var: ASCEND_RT_VISIBLE_DEVICES
       gpu-workers-per-device: 1
       flagtree-build-command: |
-        FLAGTREE_BACKEND=ascend PIP_CONSTRAINT=/dev/null MAX_JOBS=32 \
+        FLAGTREE_BACKEND=ascend TRITON_DOWNLOAD_NVIDIA_TOOLS=OFF PIP_CONSTRAINT=/dev/null MAX_JOBS=32 \
           TRITON_APPEND_CMAKE_ARGS="${TRITON_APPEND_CMAKE_ARGS:-} -DASCEND_CUSTOM_OPS_ARCH_FAMILIES=c220" \
           python3 -m pip install . --no-build-isolation -v
