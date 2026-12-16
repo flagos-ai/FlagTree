@@ -217,11 +217,20 @@ LogicalResult buildDSLRegionBodyFromLLVMFunc(TritonOpBuilder &builder,
 
   TypeRange tgts = funcOp.getArgumentTypes();
   SmallVector<Value> callOperands;
-  for (Value src : entryBlock->getArguments()) {
-    SmallVector<Value> rets =
-        tle::protocol::SignaturePattern::apply(builder, tgts, src);
-    callOperands.append(std::move(rets));
+  for (auto [index, src] : llvm::enumerate(entryBlock->getArguments())) {
+    auto fields = protocol::SignatureProtocols::apply(builder, tgts, src);
+    if (failed(fields))
+      return dslRegionOp.emitOpError()
+             << "cannot lower raw argument #" << index << " of type "
+             << src.getType() << " at LLVM parameter #" << callOperands.size()
+             << " of @" << funcOp.getSymName() << " with signature "
+             << funcOp.getFunctionType();
+    llvm::append_range(callOperands, *fields);
   }
+  if (!tgts.empty())
+    return dslRegionOp.emitOpError()
+           << "raw function @" << funcOp.getSymName() << " has " << tgts.size()
+           << " unmatched LLVM parameter(s)";
 
   builder.setInsertionPointToEnd(*entryBlock);
   LLVM::CallOp callOp = builder.create<LLVM::CallOp>(funcOp, callOperands);
@@ -243,15 +252,28 @@ LogicalResult buildDSLRegionBodyFromLLVMFunc(TritonOpBuilder &builder,
     } else if (dslRegionOp.getNumResults() == 1) {
       operands = callOp.getResults();
     } else {
-      operands = flatten(
-          builder, cast<TypedValue<LLVM::LLVMStructType>>(callOp.getResult()));
+      auto result =
+          dyn_cast<TypedValue<LLVM::LLVMStructType>>(callOp.getResult());
+      if (!result || result.getType().isOpaque() ||
+          result.getType().getBody().size() != dslRegionOp.getNumResults())
+        return dslRegionOp.emitOpError()
+               << "expected an LLVM struct with " << dslRegionOp.getNumResults()
+               << " fields for raw return type " << retTy;
+      operands = flatten(builder, result);
     }
     TypeRange outTys = dslRegionOp.getOutputs().getTypes();
-    for (Value operand : operands) {
-      SmallVector<Value> rets =
-          tle::protocol::ReturnPattern::apply(builder, outTys, operand);
-      yields.append(std::move(rets));
+    for (auto [index, operand] : llvm::enumerate(operands)) {
+      auto values = protocol::ReturnProtocols::apply(builder, outTys, operand);
+      if (failed(values))
+        return dslRegionOp.emitOpError()
+               << "cannot lower raw result #" << index << " of type "
+               << operand.getType() << " from @" << funcOp.getSymName();
+      llvm::append_range(yields, *values);
     }
+    if (!outTys.empty())
+      return dslRegionOp.emitOpError()
+             << "raw function @" << funcOp.getSymName() << " has "
+             << outTys.size() << " unmatched result(s)";
   }
 
   builder.setLastLoc(loc);
