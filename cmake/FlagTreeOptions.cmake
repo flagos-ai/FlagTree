@@ -72,8 +72,7 @@ macro(flagtree_configure_options)
     set(FLAGTREE_REORDER_LOOP_LOADS_ENABLED ON)
     add_definitions(-D__FLAGTREE_RLC_ENHANCE__)
     list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_RLC_ENHANCE__)
-    add_definitions(-D__FLAGTREE_PIPELINE_ENHANCE__)
-    list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_PIPELINE_ENHANCE__)
+    set(FLAGTREE_PIPELINE_ENHANCE ON)
     add_definitions(-D__FLAGTREE_SAME_WARP_LAYOUT_SHUFFLE__)
     add_definitions(-D__FLAGTREE_CONCAT_DOT_OPERAND__)
     list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_CONCAT_DOT_OPERAND__)
@@ -145,6 +144,15 @@ macro(flagtree_configure_options)
     find_package(Python3 3.10 REQUIRED COMPONENTS Development.Module Interpreter)
   elseif(FLAGTREE_BACKEND STREQUAL "ppu")
     add_definitions(-D__PPU__)
+    # PPU runs the same three-stage pipeliner, so the TTGIR fixes apply here.
+    set(FLAGTREE_PIPELINE_ENHANCE ON)
+  endif()
+
+  # Backend independent: this variable drives both the define below and the
+  # pass source list of lib/Dialect/TritonGPU/Transforms/CMakeLists.txt.
+  if(FLAGTREE_PIPELINE_ENHANCE)
+    add_definitions(-D__FLAGTREE_PIPELINE_ENHANCE__)
+    list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_PIPELINE_ENHANCE__)
   endif()
 
   set(FLAGTREE_PLUGIN "$ENV{FLAGTREE_PLUGIN}")
@@ -783,6 +791,10 @@ macro(flagtree_added_python_src)
     # its implementation must be part of the triton module.
     target_sources(triton PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ascend/python/triton/extension/buffer/src/buffer_ir.cc)
+  endif()
+
+  if(FLAGTREE_BACKEND STREQUAL "metax" AND FLAGTREE_COMMON_IR_ENABLED)
+    target_sources(triton PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/metax/commonir/python/layout_tune.cc)
   endif()
 
   if(FLAGTREE_BACKEND STREQUAL "xpu")
