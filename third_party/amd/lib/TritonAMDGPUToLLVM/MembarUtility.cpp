@@ -13,7 +13,8 @@
 
 namespace mlir::triton::AMD {
 namespace {
-// Returns true if one of the operands is a LocalLoad synced via AsyncWait.
+// Returns true if op1 is an AsyncLoad and op2 a LocalLoad synced via AsyncWait
+// (RAW) that access the same buffer.
 bool filterAsyncLocalLoadsDependencies(Operation *op1, Operation *op2,
                                        Allocation *allocation) {
   auto isAsyncLoad = [](Operation *op) {
@@ -52,8 +53,14 @@ bool filterAsyncLocalLoadsDependencies(Operation *op1, Operation *op2,
   if (!sameBuffer)
     return false;
 
-  return isLocalLoadWithAsyncWaitToken(op1) ||
-         isLocalLoadWithAsyncWaitToken(op2);
+  // The filter is called as filter(earlier op, later op) and only applies to
+  // the RAW direction: an earlier async copy followed by a LocalLoad synced via
+  // AsyncWait. The wait plus the barrier membar adds right after it already
+  // order the copy before the read. The WAR direction (a synced LocalLoad
+  // followed by an AsyncCopy refilling the same buffer) is not covered by the
+  // wait, which only proves the copy completed, not that every thread has
+  // finished reading; only a barrier orders that.
+  return isAsyncLoad(op1) && isLocalLoadWithAsyncWaitToken(op2);
 }
 
 bool filterLDSMemoryBarriersDependencies(Operation *op1, Operation *op2) {
