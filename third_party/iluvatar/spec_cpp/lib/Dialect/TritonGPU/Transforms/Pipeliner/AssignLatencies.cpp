@@ -9,6 +9,11 @@
 #include "triton/Tools/Sys/GetEnv.hpp"
 #include "llvm/Support/Debug.h"
 
+#ifdef __ILUVATAR__
+#include "Dialect/TritonILUVATARGPU/Utility/PipelinerUtility.h"
+using mlir::triton::gpu::iluvatar::isCorexSmeLoad;
+#endif
+
 #define DEBUG_TYPE "triton-loop-pipeline"
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
 #define LDBG(X) LLVM_DEBUG(DBGS() << X << "\n")
@@ -139,11 +144,10 @@ public:
       auto registerTy = cast<RankedTensorType>(op->getResultTypes()[0]);
       auto vecBytes = getCopyVecBytes(registerTy, localAllocEnc);
 #ifdef __ILUVATAR__
-      auto blockedEnc =
-          dyn_cast<ttg::BlockedEncodingAttr>(registerTy.getEncoding());
       // SME copies global memory directly to shared memory, so cp.async's
-      // per-thread 4-byte vector-width requirement does not apply.
-      if (blockedEnc && blockedEnc.getIsSme())
+      // per-thread 4-byte vector-width requirement does not apply and the load
+      // is worth pipelining whatever vecBytes says.
+      if (isCorexSmeLoad(op))
         return true;
 #endif
       if (filterSmall && vecBytes < 4) {

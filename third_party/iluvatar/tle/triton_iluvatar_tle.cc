@@ -136,8 +136,9 @@ void init_triton_iluvatar_tle_ir(py::module m) {
                  llvm::ArrayRef<unsigned>(sizePerThread),
                  llvm::ArrayRef<unsigned>(threadsPerWarp),
                  llvm::ArrayRef<unsigned>(warpsPerCta),
-                 llvm::ArrayRef<unsigned>(order), ctaLayout, false, false,
-                 llvm::ArrayRef<unsigned>{});
+                 llvm::ArrayRef<unsigned>(order), ctaLayout,
+                 /*smeMask=*/false, llvm::ArrayRef<unsigned>{},
+                 /*loadType=*/0u);
              if (!encoding)
                throw py::value_error("invalid Iluvatar BlockEncoding");
              return encoding;
@@ -293,6 +294,18 @@ void init_triton_iluvatar_tle_ir(py::module m) {
                            self.getBuilder().getBoolAttr(true));
              if (isAsync)
                op->setAttr("tle.async", self.getBuilder().getUnitAttr());
+           })
+      .def("create_masked_tile_copy",
+           [](TritonOpBuilder &self, mlir::Value src, mlir::Value dst,
+              mlir::Value mask, mlir::Value other) {
+             llvm::SmallVector<mlir::Value, 2> predication{mask};
+             if (other)
+               predication.push_back(other);
+             self.create<tile::CopyOp>(
+                 src, dst, predication, tile::EngineAttr(),
+                 tile::LayoutAttr::get(self.getBuilder().getContext(),
+                                       tile::Layout::ND),
+                 tile::NZLayoutAttr(), mlir::UnitAttr(), mlir::StringAttr());
            })
       .def("create_tile_get_memdesc",
            [](TritonOpBuilder &self, mlir::Type resultTy,
@@ -859,13 +872,16 @@ void init_triton_iluvatar_tle_passes(py::module m) {
   ADD_PASS_OPTION_WRAPPER_2(
       "add_optimize_local_pointer_async_stores",
       iluvatar_tle::createTritonIluvatarTleOptimizeLocalPointerAsyncStores,
-      unsigned, int64_t);
+      unsigned, int32_t);
+  ADD_PASS_OPTION_WRAPPER_1(
+      "add_downgrade_invalid_async_copy",
+      iluvatar_tle::createTritonIluvatarTleDowngradeInvalidAsyncCopy, int32_t);
   ADD_PASS_OPTION_WRAPPER_1(
       "add_mark_sme_dot_operands",
       iluvatar_tle::createTritonIluvatarTleMarkSmeDotOperands, unsigned);
   ADD_PASS_OPTION_WRAPPER_1(
       "add_promote_local_store_staging",
-      iluvatar_tle::createTritonIluvatarTlePromoteLocalStoreStaging, int64_t);
+      iluvatar_tle::createTritonIluvatarTlePromoteLocalStoreStaging, int32_t);
   ADD_PASS_WRAPPER_0(
       "add_insert_local_pointer_barriers",
       iluvatar_tle::createTritonIluvatarTleInsertLocalPointerBarriers);

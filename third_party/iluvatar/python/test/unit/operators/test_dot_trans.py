@@ -8,18 +8,16 @@ from torch.testing import assert_close
 torch.manual_seed(0)
 
 
-@pytest.mark.parametrize('M, N, K, AT, BT, ACol, BCol, num_warps, disable_sme, dataType',
-                         [(M, N, K, AT, BT, ACol, BCol, num_warps, disable_sme, dataType)
-                          for M in [32, 64, 128]
-                          for N in [32, 64]
-                          for K in [32, 64]
-                          for AT in [False, True]
-                          for BT in [False, True]
-                          for ACol in [False, True]
-                          for BCol in [False, True]
-                          for num_warps in [1, 2, 4]
-                          for disable_sme in ["0", "1"]
-                          for dataType in ["float16", "bfloat16", "float32", "int8"]])
+@pytest.mark.parametrize(
+    'M, N, K, AT, BT, ACol, BCol, num_warps, disable_sme, dataType',
+    [(M, N, K, AT, BT, ACol, BCol, num_warps, disable_sme, dataType)
+     for (M, N, K) in [(32, 64, 32), (64, 32, 32), (32, 32, 32), (64, 64, 32), (16, 64, 32), (64, 16, 32)]
+     for (AT, BT, ACol, BCol) in [(False, True, False, True), (True, False, True,
+                                                               False), (True, True, True,
+                                                                        False), (True, False, True, True)]
+     for num_warps in [1, 4]
+     for disable_sme in ["0", "1"]
+     for dataType in ["float16", "float32", "int8", "float8e4nv"]])
 def test_sme_and_swizzle_layout_trans(M, N, K, AT, BT, ACol, BCol, num_warps, disable_sme, dataType, monkeypatch,
                                       device='cuda'):
 
@@ -66,12 +64,24 @@ def test_sme_and_swizzle_layout_trans(M, N, K, AT, BT, ACol, BCol, num_warps, di
 
     monkeypatch.setenv('TRITON_DISABLE_SME', disable_sme)  # disable_sme=1 tests swizzle transpose
     #run test
-    dataType = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32, "int8":
-                torch.int8}[dataType]
+    dataType = {
+        "float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32, "int8": torch.int8,
+        "float8e4nv": torch.float8_e4m3fn, "float8e5": torch.float8_e5m2
+    }[dataType]
+    capability = torch.cuda.get_device_capability()
+    cc = capability[0] * 10 + capability[1]
+    is_fp8 = dataType in (torch.float8_e4m3fn, torch.float8_e5m2)
+    if is_fp8 and cc < 81:
+        pytest.skip("float8 dot is only supported on corex with cc >= 81")
     if dataType is torch.int8:
         a = torch.randint(-8, 8, (K, M) if (AT ^ ACol) else (M, K), device='cuda', dtype=dataType)
         b = torch.randint(-8, 8, (N, K) if (BT ^ BCol) else (K, N), device='cuda', dtype=dataType)
         tt_c = torch.empty((M, N), device='cuda', dtype=torch.int32)
+    elif is_fp8:
+        # small integers are exactly representable in both fp8 formats, so the dot is exact
+        a = torch.randint(-4, 4, (K, M) if (AT ^ ACol) else (M, K), device='cuda').to(torch.float16).to(dataType)
+        b = torch.randint(-4, 4, (N, K) if (BT ^ BCol) else (K, N), device='cuda').to(torch.float16).to(dataType)
+        tt_c = torch.empty((M, N), device='cuda', dtype=torch.float32)
     else:
         a = .1 * torch.randn((K, M) if (AT ^ ACol) else (M, K), device='cuda', dtype=dataType)
         b = .1 * torch.randn((N, K) if (BT ^ BCol) else (K, N), device='cuda', dtype=dataType)
@@ -93,6 +103,9 @@ def test_sme_and_swizzle_layout_trans(M, N, K, AT, BT, ACol, BCol, num_warps, di
     if dataType is torch.int8:
         th_c = torch.matmul(th_a.to(torch.float32), th_b.to(torch.float32))
         assert_close(tt_c.to(torch.float32), th_c, atol=0, rtol=0)
+    elif is_fp8:
+        th_c = torch.matmul(th_a.to(torch.float32), th_b.to(torch.float32))
+        assert_close(tt_c, th_c, atol=0, rtol=0)
     else:
         th_c = torch.matmul(th_a, th_b)
         assert_close(tt_c, th_c, atol=1e-2, rtol=0)

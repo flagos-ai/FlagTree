@@ -7,6 +7,9 @@
 #include "mctle/dialect/include/IR/Dialect.h"
 #endif
 #include "triton/Conversion/TritonToTritonGPU/Passes.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "triton/Conversion/CommonIRToTTGIR/CommonIRSetLayout.h"
+#endif
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -306,11 +309,16 @@ struct TritonFp4ToFpScaledPattern
             /*fwdInference=*/true, op.getLoc(), outputTy)))
       return failure();
 
+    Value scale = adaptor.getScale();
+    auto scaleTy = cast<RankedTensorType>(scale.getType());
+    if (scaleTy.getEncoding() != inputEnc)
+      scale = rewriter.create<triton::gpu::ConvertLayoutOp>(
+          op.getLoc(), scaleTy.cloneWithEncoding(inputEnc), scale);
     auto newOutputTy = outputTy.cloneWithEncoding(outputEnc);
-    addNamedAttrs(rewriter.replaceOpWithNewOp<triton::Fp4ToFpScaledOp>(
-                      op, newOutputTy, adaptor.getInput(), adaptor.getScale(),
-                      op.getAxisAttr()),
-                  adaptor.getAttributes());
+    addNamedAttrs(
+        rewriter.replaceOpWithNewOp<triton::Fp4ToFpScaledOp>(
+            op, newOutputTy, adaptor.getInput(), scale, op.getAxisAttr()),
+        adaptor.getAttributes());
     return success();
   }
 };
@@ -642,6 +650,12 @@ void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
       TritonFuncOpPattern
       // clang-format on
       >(typeConverter, context);
+#ifdef __FLAGTREE_COMMON_IR__
+  patterns.add<GenericOpPattern<LocalAllocOp>, GenericOpPattern<LocalStoreOp>,
+               GenericOpPattern<LocalLoadOp>,
+               GenericOpPattern<AsyncCopyGlobalToLocalOp>>(typeConverter,
+                                                           context);
+#endif
 }
 //
 // SCF patterns
@@ -938,24 +952,24 @@ public:
     //    mlir::scf::populateSCFStructurealTypeConversionsAndLegality(...) here?
     populateSCFPatterns(typeConverter, patterns);
     populateCFPatterns(typeConverter, patterns);
+#ifdef __FLAGTREE_COMMON_IR__
+    triton::metax::populateCommonIRTensorPatternsAndLegality(typeConverter,
+                                                             patterns, target);
+#endif
 #ifdef __MCTLE__
     populateTileRawPatterns(typeConverter, patterns);
 #endif
     patterns.insert<GenericOpPattern<ub::PoisonOp>>(typeConverter, context);
-#ifdef __FLAGTREE_COMMON_IR__
-    // [metax+CommonIR] CommonIRToTTGIR emits undecorated ttg.local_load/store
-    // in make_ttir; register GenericOpPatterns so the TypeConverter can attach
-    // blocked encodings (dynamically legal only once encoded).
-    patterns.insert<GenericOpPattern<mlir::triton::gpu::LocalLoadOp>,
-                    GenericOpPattern<mlir::triton::gpu::LocalStoreOp>>(
-        typeConverter, context);
-#endif
-
     Builder b(&getContext());
     mod->setAttr(AttrNumWarpsName, b.getI32IntegerAttr(numWarps));
     mod->setAttr(AttrNumThreadsPerWarp, b.getI32IntegerAttr(threadsPerWarp));
     mod->setAttr(AttrNumCTAsName, b.getI32IntegerAttr(numCTAs));
     mod->setAttr(AttrTargetName, b.getStringAttr(this->target.getValue()));
+
+#ifdef __FLAGTREE_COMMON_IR__
+    if (failed(triton::metax::applyCommonIRLayoutHints(mod)))
+      return signalPassFailure();
+#endif
 
     if (failed(applyPartialConversion(mod, target, std::move(patterns))))
       return signalPassFailure();

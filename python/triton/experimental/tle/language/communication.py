@@ -22,8 +22,10 @@ import importlib
 import os
 
 from triton._flagtree_backend import FLAGTREE_BACKEND
+from triton.experimental._flagcx_config import CudaFlagCXBackendAdapter
 
 device_type = "cuda"
+_is_xpu = FLAGTREE_BACKEND == "xpu"
 _allocator = None
 _allocator_wrapper = None
 _mem_pool = None
@@ -41,11 +43,19 @@ try:
     if _runtime is not None:
         device_type = _runtime.name
     else:
-        backend_adapter = _backend.backend_adapter
+        backend_adapter = getattr(_backend, "backend_adapter", None) or CudaFlagCXBackendAdapter()
         device_type = backend_adapter.device_type
-    enabled = flagcx_rt_conf.is_available
+    # MUSA may expose device bitcode for compilation without a host runtime.
+    enabled = bool(flagcx_rt_conf.is_available and flagcx_rt_conf.shared_lib_path and flagcx_rt_conf.include_path)
 except Exception:
     enabled = False
+    backend_adapter = CudaFlagCXBackendAdapter()
+
+
+def _provider():
+    """Return the runtime or adapter that supplies the active backend's hooks."""
+    return _runtime if _runtime is not None else backend_adapter
+
 
 if enabled:
     from .flagcx_wrapper import (
@@ -77,16 +87,15 @@ if enabled:
     def _libflagcx_path():
         return flagcx_rt_conf.shared_lib_path
 
-    def _mem_allocator_type():
-        if _runtime is not None:
-            return getattr(_runtime, "mem_allocator_type", 0)
-        return getattr(backend_adapter, "mem_allocator_type", 0)
-
-    def _supports_allocator_kwarg(fn):
+    def _window_allocator_kwargs(fn):
+        """Older FlagCX wrappers have no allocator keyword."""
         try:
-            return "allocator" in inspect.signature(fn).parameters
+            parameters = inspect.signature(fn).parameters
         except (TypeError, ValueError):
-            return False
+            return {}
+        if "allocator" not in parameters:
+            return {}
+        return {"allocator": getattr(_provider(), "mem_allocator_type", 0)}
 
     def _cleanup_flagcx_mem_pool():
         global _mem_pool
@@ -112,7 +121,7 @@ if enabled:
 
     void* flagcx_alloc_plug(size_t size, int device, void* stream) {
     void* ptr = nullptr;
-    flagcxResult_t err = flagcxMemAlloc(&ptr, size);
+    flagcxResult_t err = flagcxMemAlloc(&ptr, size%(allocator_arg)s);
     if (err != flagcxSuccess) {
         return nullptr;
     }
@@ -121,35 +130,34 @@ if enabled:
 
     void flagcx_free_plug(void* ptr, size_t size, int device, void* stream) {
     if (ptr != nullptr) {
-        flagcxMemFree(ptr);
+        flagcxMemFree(ptr%(allocator_arg)s);
     }
     }
 
     }
-    """
+    """ % {"allocator_arg": ", flagcxMemSHMEM" if _is_xpu else ""}
 
 
-def _ensure_dev_comm():
-    """Create and cache the shared FlagCX DevComm if it does not exist yet."""
+def _ensure_dev_comm(*, need_device_ptr=True):
+    """Create DevComm once. XPU initializes its heap before it needs a device pointer."""
     global dev_comm, dev_comm_dptr
-    if dev_comm is not None:
-        return dev_comm
-    # All registered buffers share the communicator and its synchronization slots.
-    reqs = flagcxDevCommRequirements()
-    reqs.intraMulticast = False
-    reqs.barrierCount = 8
-    reqs.intraBarrierCount = 8
-    reqs.interBarrierCount = 8
-    reqs.intraLLA2ABlockCount = 0
-    reqs.intraLLA2ASlotCount = 0
-    reqs.interForceEnable = False
-    reqs.interContextCount = 4
-    reqs.interSignalCount = 16
-    reqs.interCounterCount = 8
+    if dev_comm is None:
+        reqs = flagcxDevCommRequirements()
+        reqs.intraMulticast = False
+        reqs.barrierCount = 8
+        reqs.intraBarrierCount = 8
+        reqs.interBarrierCount = 8
+        reqs.intraLLA2ABlockCount = 0
+        reqs.intraLLA2ASlotCount = 0
+        reqs.interForceEnable = False
+        reqs.interContextCount = 4
+        reqs.interSignalCount = 8 if _is_xpu else 16
+        reqs.interCounterCount = 8
+        dev_comm = flagcx.flagcxDevCommCreate(comm, reqs)
+        print(f"[Rank {rank}] DevComm created")
 
-    dev_comm = flagcx.flagcxDevCommCreate(comm, reqs)
-    print(f"[Rank {rank}] DevComm created")
-    dev_comm_dptr = flagcx.flagcxDevCommGetDevicePtr(dev_comm)
+    if need_device_ptr and dev_comm_dptr is None:
+        dev_comm_dptr = flagcx.flagcxDevCommGetDevicePtr(dev_comm)
     return dev_comm
 
 
@@ -159,6 +167,9 @@ def compile_flagcx_allocator():
 
     try:
         out_dir = tempfile.gettempdir()
+        if _is_xpu:
+            out_dir = os.path.join(out_dir, "flagcx_xpu")
+            os.makedirs(out_dir, exist_ok=True)
         # The GCU shim calls a different FlagCX allocation API and links TOPS.
         if _runtime is not None:
             lib_name = f"flagcx_allocator_{_runtime.name}"
@@ -222,17 +233,14 @@ def compile_flagcx_allocator():
         )
 
 
-def get_mem_pool():
-    init_communicator()
+def get_mem_pool(*, backend=None):
     """Return a cached PyTorch MemPool backed by flagcxMemAlloc."""
     global _mem_pool, _flagcx_allocator_failed_to_compile
+    init_communicator(backend=backend)
     if enabled and _mem_pool is None and not _flagcx_allocator_failed_to_compile:
         compile_flagcx_allocator()
         if _allocator is not None:
-            if _runtime is not None:
-                _mem_pool = _runtime.make_mem_pool(_allocator)
-            else:
-                _mem_pool = backend_adapter.make_mem_pool(_allocator)
+            _mem_pool = _provider().make_mem_pool(_allocator)
     return _mem_pool
 
 
@@ -245,9 +253,37 @@ def allocate_dist_tensor(shape, *, dtype, device):
         raise ValueError(f"symmetric tensor shape must be positive, got {shape}")
 
     init_communicator()
-    if _runtime is not None and hasattr(_runtime, "allocate_dist_tensor"):
-        return _runtime.allocate_dist_tensor(shape, dtype=dtype, device=device, get_mem_pool_fn=get_mem_pool)
-    return backend_adapter.allocate_dist_tensor(shape, dtype=dtype, device=device, get_mem_pool_fn=get_mem_pool)
+    allocate = getattr(_provider(), "allocate_dist_tensor", None)
+    if not _is_xpu and allocate is not None:
+        return allocate(shape, dtype=dtype, device=device, get_mem_pool_fn=get_mem_pool)
+
+    # XPU needs XSHMEM. Older runtimes such as GCU provide a pool but no tensor factory.
+    pool = get_mem_pool()
+    if pool is None:
+        raise RuntimeError(f"{FLAGTREE_BACKEND} requires a FlagCX memory pool")
+    device_module = _runtime.device_module() if _runtime is not None else backend_adapter.device_module
+    with device_module.device(device), device_module.use_mem_pool(pool):
+        tensor = torch.empty(shape, dtype=dtype, device=device)
+    tensor._tle_window_pool = pool
+    return tensor
+
+
+def _release_dist_resources():
+    """Drop loop-local tensor references before the caller clears the list and pool."""
+    for _, dev_mem, _ in _dist_resources:
+        flagcx.flagcxDevMemFreeDevicePtr(dev_mem)
+    if dev_comm_dptr is not None:
+        flagcx.flagcxDevCommFreeDevicePtr(dev_comm)
+    for _, dev_mem, _ in _dist_resources:
+        flagcx.flagcxDevMemDestroy(comm, dev_mem)
+
+    if _is_xpu:
+        return
+    deregister = flagcx.flagcxCommWindowDeregister
+    kwargs = _window_allocator_kwargs(deregister)
+    for win, _, _ in _dist_resources:
+        if win is not None or kwargs:
+            deregister(comm, win, **kwargs)
 
 
 def cleanup_communicator():
@@ -259,23 +295,8 @@ def cleanup_communicator():
     device_module.synchronize()
     dist.barrier()
 
-    allocator_type = _mem_allocator_type()
-    deregister_takes_allocator = _supports_allocator_kwarg(flagcx.flagcxCommWindowDeregister)
-
-    for win, dev_mem, buf_tensor in _dist_resources:
-        flagcx.flagcxDevMemFreeDevicePtr(dev_mem)
-    if dev_comm is not None:
-        flagcx.flagcxDevCommFreeDevicePtr(dev_comm)
-    for win, dev_mem, buf_tensor in _dist_resources:
-        flagcx.flagcxDevMemDestroy(comm, dev_mem)
-    for win, dev_mem, buf_tensor in _dist_resources:
-        if win is not None or deregister_takes_allocator:
-            if deregister_takes_allocator:
-                flagcx.flagcxCommWindowDeregister(comm, win, allocator=allocator_type)
-            else:
-                flagcx.flagcxCommWindowDeregister(comm, win)
-    # Release tensor references before destroying DevComm (SHMEM finalize) so
-    # pluggable-allocator frees run while the SHMEM heap is still live.
+    _release_dist_resources()
+    # Drop our references before DevComm destruction can finalize SHMEM.
     _dist_resources.clear()
     _mem_pool = None
     if dev_comm is not None:
@@ -290,7 +311,7 @@ def cleanup_communicator():
     print(f"[Rank {rank}] Done")
 
 
-def init_communicator():
+def init_communicator(*, backend=None):
     global comm, rank, _init_communicator_
     if not enabled or _init_communicator_:
         return
@@ -299,7 +320,7 @@ def init_communicator():
     elif backend_adapter is not None:
         backend_adapter.prepare_init_env()
 
-    dist.init_process_group(backend=_default_torch_dist_backend())
+    dist.init_process_group(backend=backend if backend is not None else _default_torch_dist_backend())
     rank = dist.get_rank()
     world_size = dist.get_world_size()
     local_rank = int(os.environ.get("LOCAL_RANK", rank))
@@ -330,45 +351,29 @@ def init_communicator():
     print(f"[Rank {rank}] FlagCX comm initialized")
     _init_communicator_ = True
 
-    # SHMEM-backed backends (e.g. Ascend aclshmem) initialize the symmetric
-    # heap inside flagcxDevCommCreate, so DevComm must exist before any
-    # flagcxMemAlloc(..., flagcxMemSHMEM) allocation via get_mem_pool().
-    eager = (getattr(_runtime, "eager_dev_comm_create", False)
-             if _runtime is not None else getattr(backend_adapter, "eager_dev_comm_create", False))
-    if eager:
-        _ensure_dev_comm()
+    # Initialize SHMEM before the first allocation. XPU obtains the pointer lazily.
+    if _is_xpu or getattr(_provider(), "eager_dev_comm_create", False):
+        _ensure_dev_comm(need_device_ptr=not _is_xpu)
 
 
 def create_dist_tensor(buf_tensor):
     buf_ptr = buf_tensor.data_ptr()
     buf_size = buf_tensor.numel() * buf_tensor.element_size()
 
-    allocator_type = _mem_allocator_type()
-    # Register buffer with symmetric window (or validate SHMEM heap membership)
-    if _supports_allocator_kwarg(flagcx.flagcxCommWindowRegister):
-        win = flagcx.flagcxCommWindowRegister(
-            comm,
-            buf_ptr,
-            buf_size,
-            flags=FLAGCX_WIN_COLL_SYMMETRIC,
-            allocator=allocator_type,
-        )
-    else:
-        win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=FLAGCX_WIN_COLL_SYMMETRIC)
-    print(f"[Rank {rank}] Window registered (symmetric)")
+    win = None
+    if not _is_xpu:
+        win_flags = getattr(_provider(), "window_registration_flags", FLAGCX_WIN_COLL_SYMMETRIC)
+        register = flagcx.flagcxCommWindowRegister
+        win = register(comm, buf_ptr, buf_size, flags=win_flags, **_window_allocator_kwargs(register))
+        print(f"[Rank {rank}] Window registered (flags=0x{win_flags:x})")
 
-    if dev_comm is None:
-        _ensure_dev_comm()
-    else:
-        print(f"[Rank {rank}] DevComm reused")
-
-    # Create DevMem (with window)
+    _ensure_dev_comm()
     dev_mem = flagcx.flagcxDevMemCreate(comm, buf_ptr, buf_size, win)
     print(f"[Rank {rank}] DevMem created")
 
     # Get the per-buffer device pointer for Triton.
     dev_mem_dptr = flagcx.flagcxDevMemGetDevicePtr(dev_mem)
-    # Keep each allocation alive until its window is deregistered.
+    # Keep each allocation alive until its device memory view and window are released.
     _dist_resources.append((win, dev_mem, buf_tensor))
     print(f"[Rank {rank}] Device pointers: comm={dev_comm_dptr.value:#x}, "
           f"mem={dev_mem_dptr.value:#x}")
@@ -377,5 +382,10 @@ def create_dist_tensor(buf_tensor):
     dist.barrier()
 
     from triton.runtime import DistributedRtContext
+    # Construct as (mem, comm). DistributedRtContext parameter names are
+    # (_comm_ptr, _mem_ptr), so the values land swapped: .comm_ptr is mem and
+    # .mem_ptr is comm. Lite launch therefore injects [comm_ptr, mem_ptr] ==
+    # [mem, comm]; bake paths that index the context see the same order.
+    # Callers pass this whole context as device_dptr under FLAGTREE_LITE_DIST.
     ctx = DistributedRtContext(dev_mem_dptr.value, dev_comm_dptr.value)
     return ctx
