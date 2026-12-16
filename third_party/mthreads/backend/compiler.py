@@ -573,34 +573,6 @@ def _rewrite_llvm_is_fpclass_f32(ir_text: str) -> str:
     return out
 
 
-def _lower_flagcx_atomic_memory_order(ir_text: str) -> str:
-    # Lower FlagCX system-scope volatile atomics to MUSA volatile accesses
-    # with a fence before release stores or after acquire loads.
-    atomic_pattern = re.compile(r'^(\s*)((?:%[-\w.$]+\s*=\s*)?(?:load|store)) atomic volatile '
-                                r'(.+?) syncscope\("musa_system"\) (acquire|release|monotonic),(.*)$')
-    fence = "call void @llvm.musa.fence.acq.rel()"
-    output = []
-    needs_fence = False
-    for line in ir_text.splitlines():
-        match = atomic_pattern.match(line)
-        if match is None:
-            output.append(line)
-            continue
-        indent, instruction, operands, order, suffix = match.groups()
-        if order == "release":
-            output.append(indent + fence)
-            needs_fence = True
-        output.append(f"{indent}{instruction} volatile {operands},{suffix}")
-        if order == "acquire":
-            output.append(indent + fence)
-            needs_fence = True
-
-    declaration = "declare void @llvm.musa.fence.acq.rel()"
-    if needs_fence and declaration not in ir_text:
-        output.append(declaration)
-    return "\n".join(output) + ("\n" if ir_text.endswith("\n") else "")
-
-
 def _rewrite_lifetime_intrinsics_to_two_arg_form(ir_text: str) -> str:
     out = ir_text
 
@@ -1500,7 +1472,8 @@ class MUSABackend(BaseBackend):
 
         ir_text = src
         if metadata.get("uses_flagcx"):
-            ir_text = _lower_flagcx_atomic_memory_order(ir_text)
+            from .distributed import lower_flagcx_atomic_memory_order
+            ir_text = lower_flagcx_atomic_memory_order(ir_text)
         if opt.sqmma_descriptor_abi in ("sdk_scalar", "sdk_scalar_volatile"):
             ir_text = _sdk_sqmma_descriptor_compat(ir_text, volatile=opt.sqmma_descriptor_abi.endswith("_volatile"))
         llc_major = _detect_llvm_major_version(llc_path)

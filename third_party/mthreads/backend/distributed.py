@@ -12,6 +12,7 @@ import functools
 import hashlib
 import json
 import os
+import re
 import sys
 
 
@@ -235,6 +236,34 @@ def link_flagcx(llvm_mod, extern_libs, llvm, arch):
     if unresolved:
         raise RuntimeError(f"FlagCX bitcode {path} is missing device definitions for {', '.join(unresolved)}")
     return True
+
+
+def lower_flagcx_atomic_memory_order(ir_text: str) -> str:
+    # Lower FlagCX system-scope volatile atomics to MUSA volatile accesses
+    # with a fence before release stores or after acquire loads.
+    atomic_pattern = re.compile(r'^(\s*)((?:%[-\w.$]+\s*=\s*)?(?:load|store)) atomic volatile '
+                                r'(.+?) syncscope\("musa_system"\) (acquire|release|monotonic),(.*)$')
+    fence = "call void @llvm.musa.fence.acq.rel()"
+    output = []
+    needs_fence = False
+    for line in ir_text.splitlines():
+        match = atomic_pattern.match(line)
+        if match is None:
+            output.append(line)
+            continue
+        indent, instruction, operands, order, suffix = match.groups()
+        if order == "release":
+            output.append(indent + fence)
+            needs_fence = True
+        output.append(f"{indent}{instruction} volatile {operands},{suffix}")
+        if order == "acquire":
+            output.append(indent + fence)
+            needs_fence = True
+
+    declaration = "declare void @llvm.musa.fence.acq.rel()"
+    if needs_fence and declaration not in ir_text:
+        output.append(declaration)
+    return "\n".join(output) + ("\n" if ir_text.endswith("\n") else "")
 
 
 @functools.lru_cache(maxsize=128)
