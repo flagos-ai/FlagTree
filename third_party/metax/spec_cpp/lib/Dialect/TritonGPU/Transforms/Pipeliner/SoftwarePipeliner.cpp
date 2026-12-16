@@ -176,12 +176,13 @@ struct PipelinePass : public impl::TritonGPUPipelineBase<PipelinePass> {
     ModuleOp moduleOp = getOperation();
     // The MetaX LLVM lowering has no async group/wait implementation. Expand
     // the FlagTree schedule directly to carry the prefetched values in SSA.
-    if (!registerPrefetch)
+    if (!registerPrefetch) {
       lowerLoops(moduleOp);
-    if (dumpIntermediateSteps) {
-      llvm::dbgs()
-          << "// -----// SoftwarePipeliner internal IR Dump After: LowerLoops\n"
-          << moduleOp << "\n\n\n";
+      if (dumpIntermediateSteps) {
+        llvm::dbgs()
+            << "// -----// SoftwarePipeliner internal IR Dump After: LowerLoops\n"
+            << moduleOp << "\n\n\n";
+      }
     }
 
     // Apply the pipeline expansion.
