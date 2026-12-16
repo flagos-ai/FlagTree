@@ -251,4 +251,25 @@ tt.func @non_async_wait_token_from_else(%cond: i1, %a_ptr: tensor<16x16x!tt.ptr<
   tt.return
 }
 
+// Reuse of a deallocated range: the buffer of the next loop aliases the old one,
+// so a LocalLoad of the old buffer may still be in flight (upstream triton #9265).
+// CHECK-LABEL: war_reused_allocation_needs_barrier
+tt.func @war_reused_allocation_needs_barrier(%A: !tt.ptr<f16>) {
+  %index_0 = arith.constant 0 : i32
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  %alloc1 = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %t1 = ttg.memdesc_index %alloc1[%index_0] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %1 = ttg.async_copy_global_to_local %a_ptr, %t1: tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %2 = ttg.async_wait %1 {num = 4 : i32}
+  %4 = ttg.local_load %t1 token %2 : !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> tensor<16x16xf16, #AL>
+  ttg.local_dealloc %alloc1 : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %alloc2 = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %t2 = ttg.memdesc_index %alloc2[%index_0] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  // CHECK: ttg.local_load
+  // CHECK: ttg.local_barrier
+  // CHECK-NEXT: ttg.async_copy_global_to_local
+  %3 = ttg.async_copy_global_to_local %a_ptr, %t2 : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  tt.return
+}
+
 }

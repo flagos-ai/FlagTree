@@ -191,8 +191,8 @@ struct ConvertTritonAMDGPUToLLVM
     ModuleMembarAnalysis membarPass(&allocation,
                                     AMD::makeMembarFilter(users, allocation));
 #else
-    ModuleMembarAnalysis membarPass(&allocation,
-                                    mlir::triton::AMD::membarFilter);
+    ModuleMembarAnalysis membarPass(
+        &allocation, mlir::triton::AMD::makeAllocationMembarFilter(allocation));
 #endif
     membarPass.run();
 

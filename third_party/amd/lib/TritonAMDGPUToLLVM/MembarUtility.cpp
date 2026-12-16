@@ -1,7 +1,9 @@
 #include "TritonAMDGPUToLLVM/MembarUtility.h"
 #include "AsyncUtility.h"
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "llvm/ADT/STLExtras.h"
 #ifdef __TLE__
 #include "mlir/IR/SymbolTable.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -12,7 +14,8 @@
 namespace mlir::triton::AMD {
 namespace {
 // Returns true if one of the operands is a LocalLoad synced via AsyncWait.
-bool filterAsyncLocalLoadsDependencies(Operation *op1, Operation *op2) {
+bool filterAsyncLocalLoadsDependencies(Operation *op1, Operation *op2,
+                                       Allocation *allocation) {
   auto isAsyncLoad = [](Operation *op) {
     return llvm::isa<triton::gpu::AsyncCopyGlobalToLocalOp,
                      triton::amdgpu::BufferLoadToLocalOp>(op);
@@ -27,9 +30,31 @@ bool filterAsyncLocalLoadsDependencies(Operation *op1, Operation *op2) {
     return false;
   }
 
+  // Only filter when both ops are known to access the same buffer. A
+  // LocalLoad of a deallocated buffer can still be in flight when an AsyncCopy
+  // writes into the reused memory, which needs a barrier (upstream #9265).
+  auto getMemdesc = [](Operation *op) -> Value {
+    if (auto copy = llvm::dyn_cast<triton::amdgpu::BufferLoadToLocalOp>(op))
+      return copy.getDest();
+    if (auto copy = llvm::dyn_cast<triton::gpu::AsyncCopyGlobalToLocalOp>(op))
+      return copy.getResult();
+    if (auto load = llvm::dyn_cast<triton::gpu::LocalLoadOp>(op))
+      return load.getSrc();
+    return Value();
+  };
+  Value memdesc1 = getMemdesc(op1);
+  Value memdesc2 = getMemdesc(op2);
+  if (!allocation || !memdesc1 || !memdesc2)
+    return false;
+  auto ids1 = allocation->getBufferIds(memdesc1);
+  auto ids2 = allocation->getBufferIds(memdesc2);
+  bool sameBuffer = llvm::any_of(ids1, [&](auto id) { return ids2.count(id); });
+  if (!sameBuffer)
+    return false;
+
   return isLocalLoadWithAsyncWaitToken(op1) ||
          isLocalLoadWithAsyncWaitToken(op2);
-};
+}
 
 bool filterLDSMemoryBarriersDependencies(Operation *op1, Operation *op2) {
   auto isLDSMemoryBarrierOp = [](Operation *op) {
@@ -144,18 +169,29 @@ bool isSameSlotStore(Operation *lhs, Operation *rhs, triton::FuncOp function,
 #endif
 } // namespace
 
-bool membarFilter(Operation *op1, Operation *op2) {
-  return (filterAsyncLocalLoadsDependencies(op1, op2) ||
+bool membarFilter(Operation *op1, Operation *op2, Allocation *allocation) {
+  return (filterAsyncLocalLoadsDependencies(op1, op2, allocation) ||
           filterLDSMemoryBarriersDependencies(op1, op2));
+}
+
+MembarFilterFn makeAllocationMembarFilter(ModuleAllocation &allocation) {
+  return [&allocation](Operation *lhs, Operation *rhs) {
+    auto function = lhs->getParentOfType<FunctionOpInterface>();
+    Allocation *funcAllocation =
+        function ? allocation.getFuncData(function) : nullptr;
+    return membarFilter(lhs, rhs, funcAllocation);
+  };
 }
 
 #ifdef __TLE__
 MembarFilterFn makeMembarFilter(const SymbolUserMap &users,
                                 ModuleAllocation &allocation) {
   return [&users, &allocation](Operation *lhs, Operation *rhs) {
-    if (membarFilter(lhs, rhs))
-      return true;
     auto function = lhs->getParentOfType<triton::FuncOp>();
+    Allocation *funcAllocation =
+        function ? allocation.getFuncData(function) : nullptr;
+    if (membarFilter(lhs, rhs, funcAllocation))
+      return true;
     if (!function || function != rhs->getParentOfType<triton::FuncOp>())
       return false;
     Value lhsDescriptor = getAccessDescriptor(lhs);

@@ -2,9 +2,10 @@
 #define TRITON_THIRD_PARTY_AMD_INCLUDE_TRITONAMDGPUTOLLVM_MEMBARUTILITY_H_
 
 #include "mlir/IR/Operation.h"
+#include "triton/Analysis/Allocation.h"
+#include "triton/Analysis/Membar.h"
 #ifdef __TLE__
 #include "mlir/IR/SymbolTable.h"
-#include "triton/Analysis/Membar.h"
 #endif
 
 namespace mlir::triton::AMD {
@@ -29,7 +30,15 @@ namespace mlir::triton::AMD {
 //      # Requires gpu.barrier but filter will prevent it
 //     %4 = AsyncCopyGlobalToLocal %ptr_2 %tile_a
 //     scf.yield
-bool membarFilter(Operation *op1, Operation *op2);
+//
+// The filter is only valid when the AsyncCopy and the LocalLoad access the SAME
+// buffer. If an LDS range is deallocated and reused (e.g. by the buffers of the
+// next loop), a LocalLoad of the old allocation can still be in flight when the
+// AsyncCopy overwrites the reused memory, so a barrier is required there. This
+// is why the filter needs the allocation (upstream triton #9265).
+bool membarFilter(Operation *op1, Operation *op2, Allocation *allocation);
+// membarFilter bound to the allocation of the function that contains the ops.
+MembarFilterFn makeAllocationMembarFilter(ModuleAllocation &allocation);
 #ifdef __TLE__
 MembarFilterFn makeMembarFilter(const SymbolUserMap &users,
                                 ModuleAllocation &allocation);
