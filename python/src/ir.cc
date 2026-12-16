@@ -278,6 +278,7 @@ void init_triton_ir(py::module &&m) {
       .value("CS", CacheModifier::CS)
       .value("WT", CacheModifier::WT)
       .value("CV", CacheModifier::CV)
+      .value("L2_DISABLE", CacheModifier::L2_DISABLE)
       .export_values();
 
   py::enum_<MemSemantic>(m, "MEM_SEMANTIC", py::module_local())

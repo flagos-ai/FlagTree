@@ -720,12 +720,41 @@ static LogicalResult lowerViewStore(tile::StoreOp op,
   return success();
 }
 
+// tle.dsa.copy(cache_modifier=".l2_disable") marks its tile.copy with the
+// l2_cache_mode that bishengir-compile encodes in the GM address.
+static constexpr StringLiteral L2CacheModeAttrName = "l2_cache_mode";
+static constexpr int64_t L2CacheModeDisable = 4;
+
+static bool isL2Disable(Operation *op) {
+  auto mode = op->getAttrOfType<IntegerAttr>(L2CacheModeAttrName);
+  return mode && mode.getInt() == L2CacheModeDisable;
+}
+
+// A memref without an explicit space lives in GM, same as in the TLE copy
+// converter.
+static bool hasGmEndpoint(Value srcMem, Value dstMem) {
+  for (Value mem : {srcMem, dstMem}) {
+    auto memrefTy = dyn_cast<MemRefType>(mem.getType());
+    if (!memrefTy)
+      continue;
+    Attribute space = memrefTy.getMemorySpace();
+    if (!space)
+      return true;
+    if (auto addrSpace = dyn_cast<hivm::AddressSpaceAttr>(space))
+      if (addrSpace.getAddressSpace() == hivm::AddressSpace::GM)
+        return true;
+  }
+  return false;
+}
+
 static void lowerScatteredLoad(tile::CopyOp op, Value ptr, Value buf,
                                PatternRewriter &rewriter) {
   Location loc = op.getLoc();
   Value loaded = rewriter.create<triton::LoadOp>(
       loc, ptr, Value(), Value(), ArrayRef<int32_t>{},
-      std::optional<triton::PaddingOption>(), triton::CacheModifier::NONE,
+      std::optional<triton::PaddingOption>(),
+      isL2Disable(op) ? triton::CacheModifier::L2_DISABLE
+                      : triton::CacheModifier::NONE,
       triton::EvictionPolicy::NORMAL, false);
 
   auto ty = cast<RankedTensorType>(loaded.getType());
@@ -753,7 +782,9 @@ static void lowerScatteredStore(tile::CopyOp op, Value buf, Value ptr,
       false);
 
   rewriter.replaceOpWithNewOp<triton::StoreOp>(
-      op, ptr, t, Value(), ArrayRef<int32_t>{}, triton::CacheModifier::NONE,
+      op, ptr, t, Value(), ArrayRef<int32_t>{},
+      isL2Disable(op) ? triton::CacheModifier::L2_DISABLE
+                      : triton::CacheModifier::NONE,
       triton::EvictionPolicy::NORMAL);
 }
 
@@ -913,11 +944,21 @@ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
 
     Value srcMem = getAsMemRef(src, rewriter);
     Value dstMem = getAsMemRef(dst, rewriter);
+    // Forward the L2 cache mode only to a copy that has a GM endpoint.
+    Attribute l2CacheMode;
+    if (hasGmEndpoint(srcMem, dstMem))
+      l2CacheMode = op->getAttr(L2CacheModeAttrName);
     if (isTritonPointerLike(src.getType())) {
-      rewriter.replaceOpWithNewOp<memref::CopyOp>(op, srcMem, dstMem);
+      auto copy =
+          rewriter.replaceOpWithNewOp<memref::CopyOp>(op, srcMem, dstMem);
+      if (l2CacheMode)
+        copy->setAttr(L2CacheModeAttrName, l2CacheMode);
       return success();
     }
-    rewriter.create<hivm::CopyOp>(op.getLoc(), TypeRange{}, srcMem, dstMem);
+    auto copy =
+        rewriter.create<hivm::CopyOp>(op.getLoc(), TypeRange{}, srcMem, dstMem);
+    if (l2CacheMode)
+      copy->setAttr(L2CacheModeAttrName, l2CacheMode);
     rewriter.eraseOp(op);
     return success();
   }
@@ -1268,7 +1309,9 @@ struct FoldStagingCopyPattern : public OpRewritePattern<memref::CopyOp> {
     Value dstCbuf = dst;
 
     // ④ Create the merged copy: memref.copy %src, %dst(#space)
-    rewriter.create<memref::CopyOp>(loc, src, dstCbuf);
+    auto mergedCopy = rewriter.create<memref::CopyOp>(loc, src, dstCbuf);
+    if (auto l2CacheMode = srcCopy->getAttr(L2CacheModeAttrName))
+      mergedCopy->setAttr(L2CacheModeAttrName, l2CacheMode);
 
     // ⑤ If there was an annotation.mark on %stage, move it to %dst.
     if (stageMark) {

@@ -495,7 +495,8 @@ void init_tle_dsa_ir(py::module &&m) {
       // itself takes only src/dst (+ optional engine/layout attrs).
       .def("create_tile_copy",
            [](TritonOpBuilder &self, Value &src, Value &dst,
-              std::vector<Value> & /*shape*/, bool inter_no_alias) -> void {
+              std::vector<Value> & /*shape*/, bool inter_no_alias,
+              bool l2_disable) -> void {
              auto op = self.create<mlir::triton::tile::CopyOp>(
                  src, dst, /*engine=*/mlir::triton::tile::EngineAttr(),
                  /*src_layout=*/mlir::triton::tile::LayoutAttr(),
@@ -505,6 +506,10 @@ void init_tle_dsa_ir(py::module &&m) {
              if (inter_no_alias) {
                op->setAttr("inter_no_alias",
                            self.getBuilder().getBoolAttr(true));
+             }
+             if (l2_disable) {
+               op->setAttr("l2_cache_mode",
+                           self.getBuilder().getI32IntegerAttr(4));
              }
            })
       // tile.subview — result buffer type = sizes + source elt/space

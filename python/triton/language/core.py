@@ -2102,11 +2102,14 @@ def load(pointer, mask=None, other=None, boundary_check=(), padding_option="", c
     :param boundary_check: tuple of integers, indicating the dimensions which should do the boundary check
     :type boundary_check: tuple of ints, optional
     :param padding_option: should be one of {"", "zero", "nan"}, the padding value to use while out of bounds. "" means an undefined value.
-    :param cache_modifier: changes cache option in NVIDIA PTX
-    :type cache_modifier: str, optional, should be one of {"", ".ca", ".cg", ".cv"}, where ".ca" stands for
-        cache at all levels, ".cg" stands for cache at global level (cache in L2 and below, not L1),
-        and ".cv" means don’t cache and fetch again. see
+    :param cache_modifier: changes the target-specific cache behavior. On NVIDIA, this changes the cache option in PTX.
+    :type cache_modifier: str, optional, should be one of {"", ".ca", ".cg", ".cv"} on NVIDIA, where ".ca" stands
+        for cache at all levels, ".cg" stands for cache at global level (cache in L2 and below, not L1), and ".cv"
+        means don't cache and fetch again. See
         `cache operator <https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#cache-operators>`_ for more details.
+        The Ascend backend also accepts ``".l2_disable"`` to request L2 bypass for the selected GM load on Ascend
+        910B and 910C. It does not change the address, mask, value, synchronization, or memory ordering, and it
+        is not a volatile access, cache flush, or cache invalidation operation.
     :param eviction_policy: changes eviction policy in NVIDIA PTX
     :type eviction_policy: str, optional
     :param volatile: changes volatile option in NVIDIA PTX
@@ -2178,10 +2181,14 @@ def store(pointer, value, mask=None, boundary_check=(), cache_modifier="", evict
     :type mask: Block of triton.int1, optional
     :param boundary_check: tuple of integers, indicating the dimensions which should do the boundary check
     :type boundary_check: tuple of ints, optional
-    :param cache_modifier: changes cache option in NVIDIA PTX
-    :type cache_modifier: str, optional, should be one of {"", ".wb", ".cg", ".cs", ".wt"}, where ".wb" stands for
-        cache write-back all coherent levels, ".cg" stands for cache global, ".cs" stands for cache streaming, ".wt"
-        stands for cache write-through, see `cache operator <https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#cache-operators>`_ for more details.
+    :param cache_modifier: changes the target-specific cache behavior. On NVIDIA, this changes the cache option in PTX.
+    :type cache_modifier: str, optional, should be one of {"", ".wb", ".cg", ".cs", ".wt"} on NVIDIA, where ".wb"
+        stands for cache write-back at all coherent levels, ".cg" stands for cache global, ".cs" stands for cache
+        streaming, and ".wt" stands for cache write-through. See
+        `cache operator <https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#cache-operators>`_ for more details.
+        The Ascend backend also accepts ``".l2_disable"`` to request L2 bypass for the selected GM store on Ascend
+        910B and 910C. It does not suppress the store or add cache flush, invalidation, synchronization, or
+        memory ordering.
     :param eviction_policy: changes eviction policy in NVIDIA PTX
     :type eviction_policy: str, optional, should be one of {"", "evict_first", "evict_last"}
     """

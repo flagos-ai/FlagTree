@@ -35,7 +35,8 @@ def _binary_op_type_checking(input: tl.tensor, other: tl.tensor, builder: ir.bui
     return semantic.binary_op_type_checking_impl(input, other, True, True)
 
 
-def copy(src, dst, shape: List[Union[tl.constexpr, int]], inter_no_alias: bool, builder: ir.builder):
+def copy(src, dst, shape: List[Union[tl.constexpr, int]], inter_no_alias: bool, cache_modifier: str,
+         builder: ir.builder):
     """
     Generate a unified CommonIR copy op.
 
@@ -43,7 +44,9 @@ def copy(src, dst, shape: List[Union[tl.constexpr, int]], inter_no_alias: bool, 
     vocabulary. Therefore the public tle.dsa.copy frontend emits tile.copy
     instead of the older TLE-specific dsa_copy op.
     """
-    tile_copy(src, dst, shape, inter_no_alias, builder)
+    if cache_modifier not in ("", ".l2_disable"):
+        raise ValueError(f"Cache modifier {cache_modifier} not supported")
+    tile_copy(src, dst, shape, inter_no_alias, builder, cache_modifier == ".l2_disable")
 
 
 def _tile_buffer_binary_op(input: buffer, other: buffer, result: buffer, op_name: str, builder: ir.builder):
@@ -179,10 +182,11 @@ def tile_alloc(etype: tl.dtype, shape: List[tl.constexpr], address_space: addres
     return buffer(handle, buffer_ty)
 
 
-def tile_copy(src, dst, shape: List[Union[tl.constexpr, int]], inter_no_alias: bool, builder: ir.builder):
+def tile_copy(src, dst, shape: List[Union[tl.constexpr, int]], inter_no_alias: bool, builder: ir.builder,
+              l2_disable: bool = False):
     """Copy data using tile.copy."""
     shape = [scalar_constant(x, tl.int32, builder) for x in shape]
-    builder.create_tile_copy(src.handle, dst.handle, [s.handle for s in shape], inter_no_alias)
+    builder.create_tile_copy(src.handle, dst.handle, [s.handle for s in shape], inter_no_alias, l2_disable)
 
 
 def tile_store_tensor(tensor: tl.tensor, dst: buffer, builder: ir.builder):

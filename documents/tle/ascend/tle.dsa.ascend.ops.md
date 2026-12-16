@@ -44,3 +44,4 @@ tle.dsa.ascend.UB
 | `tle.dsa.ascend.compile_hint` | 向编译器传递优化提示，指导代码生成和性能调优，支持 `bitwise_mask` 等 Hint 类型。 | [tle.dsa.ascend.compile_hint.md](tle.dsa.ascend.compile_hint.md) |
 | `tle.dsa.ascend.raw` | 通用定制算子（custom op）调用入口，按名字调用编译器内置 `__builtin_*` 模板算子或 TLE 随包 bitcode 算子。 | [tle.dsa.ascend.raw_cn.md](tle.dsa.ascend.raw_cn.md) |
 | `tle.dsa.ascend.distribute` | Ascend 后端分布式通信 OP，涵盖通信域初始化、对称内存管理、远端访问、全 rank 同步与 Nz 索引排布。 | [tle.dsa.ascend.distribute.md](tle.dsa.ascend.distribute.md) |
+| `tl.load/store`、`tle.dsa.copy` 的 L2 Cache 控制 | 在 Ascend 910B、910C 上通过 `cache_modifier=".l2_disable"` 为指定 GM 搬运请求禁用或绕过 L2 Cache。 | [中文](tle.dsa.ascend.l2_cache.md) / [English](tle.dsa.ascend.l2_cache_en.md) |

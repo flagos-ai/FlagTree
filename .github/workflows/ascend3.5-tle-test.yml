@@ -99,6 +99,9 @@ jobs:
           python3 test_vec_add_mix.py
           python3 test_vec_mathOps.py
           python3 test_tle_with_hints.py
+          ## flagtree tle l2 cache bypass
+          python3 -m pytest -q test_dsa_copy_l2_cache.py
+          python3 -m pytest -q test_vec_add_l2_cache.py
           popd
           ## flagtree tle tutorial
           pushd python/tutorials/tle/dsa
