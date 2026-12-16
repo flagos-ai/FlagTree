@@ -62,6 +62,9 @@ public:
   virtual Value shuffleIdx(RewriterBase &rewriter, Location loc, Value val,
                            Value i) const = 0;
 
+  Value shuffleIdx(RewriterBase &rewriter, Location loc, Value val, Value i,
+                   Operation *op) const;
+
   virtual Value permute(RewriterBase &rewriter, Location loc, Value a, Value b,
                         Value selector) const = 0;
 

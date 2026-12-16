@@ -352,8 +352,13 @@ void GatherOpConversion::emitWarpLocalGather(
           invertSrcRegMapRest.apply({{kGatherDim, i}}).front().second;
       int32_t srcRegIdx = srcBase ^ rest;
 
+#ifdef USE_MACA
+      Value value = targetInfo.shuffleIdx(rewriter, loc, srcValues[srcRegIdx],
+                                          srcLane, op);
+#else
       Value value =
           targetInfo.shuffleIdx(rewriter, loc, srcValues[srcRegIdx], srcLane);
+#endif
       result = b.select(b.icmp_eq(b.i32_val(srcRegIdx), srcReg), value, result);
     }
 
