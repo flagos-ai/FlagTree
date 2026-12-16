@@ -7,16 +7,12 @@
   in a worker, a ``noinline`` helper, captures, a ``warp_specialize`` in a loop, async and AIU
   loads in a partition.
 * ``buffered_tensor.subslice`` as a dot operand of a swizzled ring slot, and the shared-memory
-  read order around a refilled ring slot (``FLAGTREE_KEEP_SMEM_READ_ORDER``).
+  read order around a refilled ring slot.
 * A sparse-attention block (gathered rows, ``q k^T``, online softmax, ``p v``) split over two
   and over three warp groups, with ``tle.pipe`` rings between them.
 """
 
-import os
 import re
-import subprocess
-import sys
-import textwrap
 
 import pytest
 import torch
@@ -418,37 +414,6 @@ def test_loop_invariant_operand_of_refilled_slot(n_blk):
     torch.cuda.synchronize()
     ref = sum(a.float() @ b[k].float() for k in range(n_blk))
     torch.testing.assert_close(out, ref, atol=1e-2 * n_blk, rtol=1e-2)
-
-
-_READ_ORDER_SCRIPT = textwrap.dedent("""
-    import importlib.util
-    import sys
-    import torch
-
-    spec = importlib.util.spec_from_file_location("ws", sys.argv[1])
-    ws = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ws)
-    bm, bk, bn, n_blk = 64, 64, 128, 3
-    a = torch.randn(bm, bk, device="cuda", dtype=torch.bfloat16)
-    b = torch.randn(n_blk, bk, bn, device="cuda", dtype=torch.bfloat16)
-    out = torch.empty(bm, bn, device="cuda", dtype=torch.float32)
-    ck = ws._staged_operand_kernel[(1, )](a, b, out, n_blk, BM=bm, BN=bn, BK=bk, num_warps=4, num_stages=1)
-    ttgir = ck.asm["ttgir"]
-    print("loads before the loop:", ttgir[:ttgir.index("scf.for")].count("ttg.local_load"))
-""")
-
-
-@pytest.mark.parametrize("keep", ["1", "0"])
-def test_keep_smem_read_order_knob(tmp_path, keep):
-    """FLAGTREE_KEEP_SMEM_READ_ORDER reaches the passes: off, the read of a is re-issued inside the loop, after the
-    refills, as upstream does. A subprocess, since the in-process kernel cache does not key on the knob."""
-    script = tmp_path / "read_order.py"
-    script.write_text(_READ_ORDER_SCRIPT)
-    env = dict(os.environ, FLAGTREE_KEEP_SMEM_READ_ORDER=keep, TRITON_CACHE_DIR=str(tmp_path / "cache"))
-    result = subprocess.run([sys.executable, str(script), __file__], capture_output=True, text=True, timeout=300,
-                            env=env)
-    assert result.returncode == 0, result.stderr
-    assert f"loads before the loop: {keep}" in result.stdout
 
 
 # ---------------------------------------------------------------- a group that moves data, groups that compute
