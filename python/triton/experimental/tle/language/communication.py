@@ -7,8 +7,8 @@
 # copies of the Software, and to permit persons to whom the Software is
 # furnished to do so, subject to the following conditions:
 #
-# The above copyright notice and this permission notice shall be included in all
-# copies or substantial portions of the Software.
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
 #
 # THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 # IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
@@ -30,6 +30,7 @@ _mem_pool = None
 _flagcx_allocator_failed_to_compile = False
 _init_communicator_ = False
 _runtime = None
+backend_adapter = None
 FLAGCX_LIB_PATH = ""
 FLAGCX_INCLUDE_PATH = ""
 
@@ -53,6 +54,7 @@ if enabled:
         flagcxUniqueId,  # noqa: F401
         FLAGCX_WIN_COLL_SYMMETRIC,
     )
+    import inspect
     import tempfile
     import torch
     import torch.distributed as dist
@@ -74,6 +76,17 @@ if enabled:
 
     def _libflagcx_path():
         return flagcx_rt_conf.shared_lib_path
+
+    def _mem_allocator_type():
+        if _runtime is not None:
+            return getattr(_runtime, "mem_allocator_type", 0)
+        return getattr(backend_adapter, "mem_allocator_type", 0)
+
+    def _supports_allocator_kwarg(fn):
+        try:
+            return "allocator" in inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
 
     def _cleanup_flagcx_mem_pool():
         global _mem_pool
@@ -116,6 +129,30 @@ if enabled:
     """
 
 
+def _ensure_dev_comm():
+    """Create and cache the shared FlagCX DevComm if it does not exist yet."""
+    global dev_comm, dev_comm_dptr
+    if dev_comm is not None:
+        return dev_comm
+    # All registered buffers share the communicator and its synchronization slots.
+    reqs = flagcxDevCommRequirements()
+    reqs.intraMulticast = False
+    reqs.barrierCount = 8
+    reqs.intraBarrierCount = 8
+    reqs.interBarrierCount = 8
+    reqs.intraLLA2ABlockCount = 0
+    reqs.intraLLA2ASlotCount = 0
+    reqs.interForceEnable = False
+    reqs.interContextCount = 4
+    reqs.interSignalCount = 16
+    reqs.interCounterCount = 8
+
+    dev_comm = flagcx.flagcxDevCommCreate(comm, reqs)
+    print(f"[Rank {rank}] DevComm created")
+    dev_comm_dptr = flagcx.flagcxDevCommGetDevicePtr(dev_comm)
+    return dev_comm
+
+
 def compile_flagcx_allocator():
     # pylint: disable=possibly-used-before-assignment
     global _allocator, _allocator_wrapper, _flagcx_allocator_failed_to_compile
@@ -123,7 +160,12 @@ def compile_flagcx_allocator():
     try:
         out_dir = tempfile.gettempdir()
         # The GCU shim calls a different FlagCX allocation API and links TOPS.
-        lib_name = f"flagcx_allocator_{_runtime.name}" if _runtime is not None else "flagcx_allocator"
+        if _runtime is not None:
+            lib_name = f"flagcx_allocator_{_runtime.name}"
+        elif backend_adapter is not None and backend_adapter.allocator_lib_suffix:
+            lib_name = f"flagcx_allocator_{backend_adapter.allocator_lib_suffix}"
+        else:
+            lib_name = "flagcx_allocator"
         lib_path = os.path.join(out_dir, f"{lib_name}.so")
 
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -135,7 +177,7 @@ def compile_flagcx_allocator():
 
             if _runtime is not None:
                 _runtime.compile_allocator(lib_path, FLAGCX_INCLUDE_PATH, FLAGCX_LIB_PATH)
-            else:
+            elif not backend_adapter.compile_allocator(lib_path, FLAGCX_INCLUDE_PATH, FLAGCX_LIB_PATH):
                 from torch.utils.cpp_extension import load_inline
 
                 with backend_adapter.compile_allocator_guard():
@@ -190,51 +232,55 @@ def get_mem_pool():
             if _runtime is not None:
                 _mem_pool = _runtime.make_mem_pool(_allocator)
             else:
-                _mem_pool = backend_adapter.device_module.MemPool(_allocator)
+                _mem_pool = backend_adapter.make_mem_pool(_allocator)
     return _mem_pool
 
 
 def allocate_dist_tensor(shape, *, dtype, device):
-    """Allocate a tensor at the base of a CUDA allocation for FlagCX IPC."""
+    """Allocate a tensor backed by FlagCX-compatible device memory."""
     if not enabled:
         raise RuntimeError("FlagCX/TLE is unavailable")
     shape = (shape, ) if isinstance(shape, int) else tuple(shape)
     if not shape or any(size <= 0 for size in shape):
         raise ValueError(f"symmetric tensor shape must be positive, got {shape}")
 
-    import torch
-
     init_communicator()
-    # CUDA IPC maps the allocation base. An exclusive pool keeps the tensor
-    # at offset zero, even when the default allocator has partially used blocks.
-    with torch.cuda.device(device):
-        pool = torch.cuda.MemPool()
-        with torch.cuda.use_mem_pool(pool):
-            tensor = torch.empty(shape, dtype=dtype, device=device)
-    tensor._tle_window_pool = pool
-    return tensor
+    if _runtime is not None and hasattr(_runtime, "allocate_dist_tensor"):
+        return _runtime.allocate_dist_tensor(shape, dtype=dtype, device=device, get_mem_pool_fn=get_mem_pool)
+    return backend_adapter.allocate_dist_tensor(shape, dtype=dtype, device=device, get_mem_pool_fn=get_mem_pool)
 
 
 def cleanup_communicator():
-    global comm, dev_comm, dev_comm_dptr, _init_communicator_
+    global comm, dev_comm, dev_comm_dptr, _init_communicator_, _mem_pool
     if not enabled or not _init_communicator_:
         return
 
     device_module = _runtime.device_module() if _runtime is not None else backend_adapter.device_module
     device_module.synchronize()
     dist.barrier()
+
+    allocator_type = _mem_allocator_type()
+    deregister_takes_allocator = _supports_allocator_kwarg(flagcx.flagcxCommWindowDeregister)
+
     for win, dev_mem, buf_tensor in _dist_resources:
         flagcx.flagcxDevMemFreeDevicePtr(dev_mem)
     if dev_comm is not None:
         flagcx.flagcxDevCommFreeDevicePtr(dev_comm)
     for win, dev_mem, buf_tensor in _dist_resources:
         flagcx.flagcxDevMemDestroy(comm, dev_mem)
+    for win, dev_mem, buf_tensor in _dist_resources:
+        if win is not None or deregister_takes_allocator:
+            if deregister_takes_allocator:
+                flagcx.flagcxCommWindowDeregister(comm, win, allocator=allocator_type)
+            else:
+                flagcx.flagcxCommWindowDeregister(comm, win)
+    # Release tensor references before destroying DevComm (SHMEM finalize) so
+    # pluggable-allocator frees run while the SHMEM heap is still live.
+    _dist_resources.clear()
+    _mem_pool = None
     if dev_comm is not None:
         flagcx.flagcxDevCommDestroy(comm, dev_comm)
-    for win, dev_mem, buf_tensor in _dist_resources:
-        flagcx.flagcxCommWindowDeregister(comm, win)
     flagcx.flagcxCommDestroy(comm)
-    _dist_resources.clear()
     comm = None
     dev_comm = None
     dev_comm_dptr = None
@@ -248,6 +294,11 @@ def init_communicator():
     global comm, rank, _init_communicator_
     if not enabled or _init_communicator_:
         return
+    if _runtime is not None and hasattr(_runtime, "prepare_init_env"):
+        _runtime.prepare_init_env()
+    elif backend_adapter is not None:
+        backend_adapter.prepare_init_env()
+
     dist.init_process_group(backend=_default_torch_dist_backend())
     rank = dist.get_rank()
     world_size = dist.get_world_size()
@@ -256,8 +307,7 @@ def init_communicator():
 
     print(f"[Rank {rank}] Starting (world_size={world_size}, device={device_index})")
 
-    # Create unique ID on rank 0 and broadcast. GCU keeps this on the host:
-    # the composite cpu:gloo backend carries the 256-byte payload.
+    # Create unique ID on rank 0 and broadcast.
     if rank == 0:
         unique_id = flagcx.flagcxGetUniqueId()
         id_bytes = bytes(unique_id.internal)
@@ -268,7 +318,7 @@ def init_communicator():
     if _runtime is not None:
         id_tensor = _runtime.prepare_uid_tensor(id_bytes)
     else:
-        id_tensor = torch.frombuffer(bytearray(id_bytes), dtype=torch.uint8).to(device=f"{device_type}:{device_index}")
+        id_tensor = backend_adapter.prepare_uid_tensor(id_bytes, device_index)
     dist.broadcast(id_tensor, src=0)
     id_bytes = id_tensor.cpu().numpy().tobytes()
 
@@ -280,33 +330,35 @@ def init_communicator():
     print(f"[Rank {rank}] FlagCX comm initialized")
     _init_communicator_ = True
 
+    # SHMEM-backed backends (e.g. Ascend aclshmem) initialize the symmetric
+    # heap inside flagcxDevCommCreate, so DevComm must exist before any
+    # flagcxMemAlloc(..., flagcxMemSHMEM) allocation via get_mem_pool().
+    eager = (getattr(_runtime, "eager_dev_comm_create", False)
+             if _runtime is not None else getattr(backend_adapter, "eager_dev_comm_create", False))
+    if eager:
+        _ensure_dev_comm()
+
 
 def create_dist_tensor(buf_tensor):
-    global dev_comm, dev_comm_dptr
     buf_ptr = buf_tensor.data_ptr()
     buf_size = buf_tensor.numel() * buf_tensor.element_size()
 
-    # Register buffer with symmetric window for LSA
-    win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=FLAGCX_WIN_COLL_SYMMETRIC)
+    allocator_type = _mem_allocator_type()
+    # Register buffer with symmetric window (or validate SHMEM heap membership)
+    if _supports_allocator_kwarg(flagcx.flagcxCommWindowRegister):
+        win = flagcx.flagcxCommWindowRegister(
+            comm,
+            buf_ptr,
+            buf_size,
+            flags=FLAGCX_WIN_COLL_SYMMETRIC,
+            allocator=allocator_type,
+        )
+    else:
+        win = flagcx.flagcxCommWindowRegister(comm, buf_ptr, buf_size, flags=FLAGCX_WIN_COLL_SYMMETRIC)
     print(f"[Rank {rank}] Window registered (symmetric)")
 
     if dev_comm is None:
-        # All registered buffers share the communicator and its synchronization slots.
-        reqs = flagcxDevCommRequirements()
-        reqs.intraMulticast = False
-        reqs.barrierCount = 8
-        reqs.intraBarrierCount = 8
-        reqs.interBarrierCount = 8
-        reqs.intraLLA2ABlockCount = 0
-        reqs.intraLLA2ASlotCount = 0
-        reqs.interForceEnable = False
-        reqs.interContextCount = 4
-        reqs.interSignalCount = 16
-        reqs.interCounterCount = 8
-
-        dev_comm = flagcx.flagcxDevCommCreate(comm, reqs)
-        print(f"[Rank {rank}] DevComm created")
-        dev_comm_dptr = flagcx.flagcxDevCommGetDevicePtr(dev_comm)
+        _ensure_dev_comm()
     else:
         print(f"[Rank {rank}] DevComm reused")
 
