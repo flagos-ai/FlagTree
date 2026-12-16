@@ -96,6 +96,11 @@ tt.func @pipelined_async_copy_local_to_global_3(%A: !tt.ptr<f16>, %B: !tt.ptr<f1
 
 // Check that we do not get a barrier for LocalLoad if the token comes from a previous loop iteration.
 // The refill of the same buffer that follows the LocalLoad still needs one.
+// Provenance: the NOT/NEXT barrier check lines below follow upstream Triton
+// a772561da4d7eceee97b737fe072be45fd08f51a (#11719) "[AMD] Make the membar
+// async-load filter direction-aware" [main, 2026-09-22, Triton 3.9.0; first in
+// release v3.9.0]; upstream spells the barrier "ttg.barrier local", here it is
+// "ttg.local_barrier".
 // CHECK-LABEL: async_wait_in_previous_loop_iteration
 tt.func @async_wait_in_previous_loop_iteration(%a_ptr: tensor<16x16x!tt.ptr<f16>, #AL>, %loopIterCount: i32) {
   %c0_i32 = arith.constant 0 : i32
@@ -170,6 +175,7 @@ tt.func @loop_carried_token_not_from_async_wait(%a_ptr: tensor<16x16x!tt.ptr<f16
 
 // Check that we do not get a barrier for an if where both branches yield an AsyncToken from AsyncWait.
 // The refill of the same buffer that follows the LocalLoad still needs one.
+// Provenance: see async_wait_in_previous_loop_iteration (upstream #11719).
 // CHECK-LABEL: async_wait_inside_if
 tt.func @async_wait_inside_if(%cond: i1, %a_ptr: tensor<16x16x!tt.ptr<f16>, #AL>, %loopIterCount: i32) {
   %c0_i32 = arith.constant 0 : i32
@@ -259,6 +265,9 @@ tt.func @non_async_wait_token_from_else(%cond: i1, %a_ptr: tensor<16x16x!tt.ptr<
   tt.return
 }
 
+// Adapted from upstream Triton 0d6a0508d431 (#9265) test
+// missing_barrier_reused_allocation [main, 2026-01-22, Triton 3.6.0; first in
+// release v3.7.0]; rewritten for this tree's ttg.local_barrier output.
 // Reuse of a deallocated range: the buffer of the next loop aliases the old one,
 // so a LocalLoad of the old buffer may still be in flight (upstream triton #9265).
 // CHECK-LABEL: war_reused_allocation_needs_barrier
@@ -361,6 +370,10 @@ tt.func @war_dynamic_slot_needs_barrier(%A: !tt.ptr<f16>, %idx: i32) {
 #smem = #ttg.shared_memory
 
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
+// Adapted from upstream Triton a772561da4d7eceee97b737fe072be45fd08f51a (#11719)
+// test pipelined_loop_refill_after_synced_local_load [main, 2026-09-22, Triton
+// 3.9.0; first in release v3.9.0]; upstream's TDM variant
+// (tdm_refill_after_synced_local_load) is not ported.
 // Three-buffer pipelined loop whose local_load is synced through async_wait, as a
 // pipelined kernel's is. The sync covers the read, not the refill of the same buffer that follows
 // it, so the barrier before the refill must stay.

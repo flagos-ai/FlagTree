@@ -26,6 +26,8 @@ struct TestAMDGPUMembarPass
     // Print all ops after membar pass
     ModuleAllocation allocation(moduleOp);
     ModuleMembarAnalysis membarPass(
+        // Call site adapted from upstream Triton 0d6a0508d431 (#9265): membar
+        // filter bound to the allocation (see MembarUtility.h).
         &allocation, triton::AMD::makeAllocationMembarFilter(allocation));
     membarPass.run();
   }

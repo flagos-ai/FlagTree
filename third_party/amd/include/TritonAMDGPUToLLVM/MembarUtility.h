@@ -10,6 +10,17 @@
 
 namespace mlir::triton::AMD {
 
+// Provenance:
+// Adapted from upstream Triton 0d6a0508d431ddb09dca76e1a2b97566d5bf9058 (#9265)
+// "[Backend][AMD] Change membarFilter to take bufferIDs into account"
+// [triton-lang/triton main, 2026-01-22, Triton 3.6.0; first in release v3.7.0].
+// Adapted: the allocation is bound by makeAllocationMembarFilter (a callback
+// binding) instead of changing the shared MembarFilterFn type.
+// Also:
+// Ported from upstream Triton a772561da4d7eceee97b737fe072be45fd08f51a (#11719)
+// "[AMD] Make the membar async-load filter direction-aware"
+// [triton-lang/triton main, 2026-09-22, Triton 3.9.0; first in release v3.9.0].
+//
 // Filter function used in the AMDGPU backend to filter unnecessary barriers
 // during Membar Analysis. Membar calls the filter with the pending (earlier)
 // access as op1 and the current access as op2; the filter relies on that

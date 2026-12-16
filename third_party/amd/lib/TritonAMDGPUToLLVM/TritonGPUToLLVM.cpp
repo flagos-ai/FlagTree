@@ -192,6 +192,8 @@ struct ConvertTritonAMDGPUToLLVM
                                     AMD::makeMembarFilter(users, allocation));
 #else
     ModuleMembarAnalysis membarPass(
+        // Call site adapted from upstream Triton 0d6a0508d431 (#9265): membar
+        // filter bound to the allocation (see MembarUtility.h).
         &allocation, mlir::triton::AMD::makeAllocationMembarFilter(allocation));
 #endif
     membarPass.run();

@@ -13,6 +13,16 @@
 
 namespace mlir::triton::AMD {
 namespace {
+// Provenance:
+// Adapted from upstream Triton 0d6a0508d431ddb09dca76e1a2b97566d5bf9058 (#9265)
+// "[Backend][AMD] Change membarFilter to take bufferIDs into account"
+// [triton-lang/triton main, 2026-01-22, Triton 3.6.0; first in release v3.7.0].
+// Adapted: the allocation is bound by makeAllocationMembarFilter (a callback
+// binding) instead of changing the shared MembarFilterFn type.
+// Also:
+// Ported from upstream Triton a772561da4d7eceee97b737fe072be45fd08f51a (#11719)
+// "[AMD] Make the membar async-load filter direction-aware"
+// [triton-lang/triton main, 2026-09-22, Triton 3.9.0; first in release v3.9.0].
 // Returns true if op1 is an AsyncLoad and op2 a LocalLoad synced via AsyncWait
 // (RAW) that access the same buffer.
 bool filterAsyncLocalLoadsDependencies(Operation *op1, Operation *op2,
@@ -181,6 +191,7 @@ bool membarFilter(Operation *op1, Operation *op2, Allocation *allocation) {
           filterLDSMemoryBarriersDependencies(op1, op2));
 }
 
+// Not upstream: the callback binding of #9265 (see membarFilter above).
 MembarFilterFn makeAllocationMembarFilter(ModuleAllocation &allocation) {
   return [&allocation](Operation *lhs, Operation *rhs) {
     auto function = lhs->getParentOfType<FunctionOpInterface>();
