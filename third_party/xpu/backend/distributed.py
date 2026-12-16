@@ -15,6 +15,19 @@ from triton.experimental._flagcx_config import CudaFlagCXBackendAdapter
 class XpuFlagCXBackendAdapter(CudaFlagCXBackendAdapter):
     distributed_backend_name = "kccl"
 
+    def allocate_dist_tensor(self, shape, *, dtype, device, get_mem_pool_fn):
+        """Allocate from the FlagCX pool backed by the XSHMEM symmetric heap."""
+        import torch
+
+        pool = get_mem_pool_fn()
+        if pool is None:
+            raise RuntimeError("xpu requires a FlagCX memory pool")
+        device_module = self.device_module
+        with device_module.device(device), device_module.use_mem_pool(pool):
+            tensor = torch.empty(shape, dtype=dtype, device=device)
+        tensor._tle_window_pool = pool
+        return tensor
+
 
 backend_adapter = XpuFlagCXBackendAdapter()
 

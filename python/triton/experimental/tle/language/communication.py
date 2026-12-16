@@ -46,7 +46,7 @@ try:
         backend_adapter = getattr(_backend, "backend_adapter", None) or CudaFlagCXBackendAdapter()
         device_type = backend_adapter.device_type
     # MUSA may expose device bitcode for compilation without a host runtime.
-    enabled = bool(flagcx_rt_conf.is_available and flagcx_rt_conf.shared_lib_path and flagcx_rt_conf.include_path)
+    enabled = flagcx_rt_conf.is_available
 except Exception:
     enabled = False
     backend_adapter = CudaFlagCXBackendAdapter()
@@ -151,7 +151,7 @@ def _ensure_dev_comm(*, need_device_ptr=True):
         reqs.intraLLA2ASlotCount = 0
         reqs.interForceEnable = False
         reqs.interContextCount = 4
-        reqs.interSignalCount = 8 if _is_xpu else 16
+        reqs.interSignalCount = 16
         reqs.interCounterCount = 8
         dev_comm = flagcx.flagcxDevCommCreate(comm, reqs)
         print(f"[Rank {rank}] DevComm created")
@@ -254,10 +254,10 @@ def allocate_dist_tensor(shape, *, dtype, device):
 
     init_communicator()
     allocate = getattr(_provider(), "allocate_dist_tensor", None)
-    if not _is_xpu and allocate is not None:
+    if allocate is not None:
         return allocate(shape, dtype=dtype, device=device, get_mem_pool_fn=get_mem_pool)
 
-    # XPU needs XSHMEM. Older runtimes such as GCU provide a pool but no tensor factory.
+    # Older runtimes such as GCU provide a pool but no tensor factory.
     pool = get_mem_pool()
     if pool is None:
         raise RuntimeError(f"{FLAGTREE_BACKEND} requires a FlagCX memory pool")
@@ -282,7 +282,7 @@ def _release_dist_resources():
     deregister = flagcx.flagcxCommWindowDeregister
     kwargs = _window_allocator_kwargs(deregister)
     for win, _, _ in _dist_resources:
-        if win is not None or kwargs:
+        if win:
             deregister(comm, win, **kwargs)
 
 
