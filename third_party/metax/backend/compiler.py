@@ -287,17 +287,8 @@ class MACABackend(BaseBackend):
         self.binary_ext = "mcfatbin"
 
     def parse_options(self, opts) -> Any:
-        # FLAGTREE_METAX_PIPELINE selects the pipeline of a kernel that does not
-        # pass one, and the two knobs below give the load-pipeline options their
-        # defaults; a launch keyword or a triton.Config still wins. The options
-        # are ordinary fields of MACAOptions, as on the NVIDIA and PPU backends,
-        # so callers can discover them and put them in an autotune config.
-        pipeline = opts.get("pipeline", knobs.metax.pipeline)
         args = {'arch': knobs.runtime.override_arch or f"sm{self.target.arch}"}
-        args.update({k: opts[k] for k in MACAOptions.__dataclass_fields__ if k in opts})
-        args["pipeline"] = pipeline
-        args["pipeline_merge_loads"] = opts.get("pipeline_merge_loads", knobs.metax.merge_loads)
-        args["pipeline_index_prefetch"] = opts.get("pipeline_index_prefetch", knobs.metax.index_prefetch)
+        args.update({k: opts[k] for k in MACAOptions.__dataclass_fields__.keys() if k in opts})
         args["max_num_imprecise_acc_default"] = 2**30 if self.capability == 90 else 0
         return MACAOptions(**args)
 

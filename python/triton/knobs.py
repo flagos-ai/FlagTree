@@ -651,13 +651,6 @@ class hcu_knobs(base_knobs):
 # flagtree metax
 class metax_knobs(base_knobs):
     pipeline_enhance: env_bool = env_bool("FLAGTREE_PIPELINE_ENHANCE", True)
-    # flagtree metax: pipeline of a kernel that does not pass one itself;
-    # "flagtree" is the shared TTGIR pipeliner with the two options below.
-    pipeline: env_str = env_str("FLAGTREE_METAX_PIPELINE", "basic")
-    # flagtree metax: defaults of the two load options, the same as the NVIDIA
-    # and PPU backends.
-    merge_loads: env_str = env_str("FLAGTREE_METAX_MERGE_LOADS", "all")
-    index_prefetch: env_bool = env_bool("FLAGTREE_METAX_INDEX_PREFETCH", True)
     maca_path = env_str("MACA_PATH", "/opt/maca/").get()
     use_maca: bool = maca_path is not None and os.path.exists(maca_path)
     # compiler related path
