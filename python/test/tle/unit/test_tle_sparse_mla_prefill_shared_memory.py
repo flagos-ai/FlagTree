@@ -95,16 +95,12 @@ def test_tle_flashmla_prefill_does_not_stage_the_k_operand(keep_smem_read_order)
         pytest.skip("requires cuda backend")
     if is_ppu():
         pytest.skip("sm_90 shared memory of the NVIDIA build")
-    try:
-        from triton.experimental.tle.compiler_knobs import compilation as tle_knobs
-    except ImportError:
-        pytest.skip("this build has no TLE compilation knobs")
     if not hasattr(triton._C.libtriton.passes.ttgpuir, "add_reorder_instructions_keep_smem_read_order"):
         pytest.skip("this build has no keep-smem-read-order option")
 
     module = _load_sparse_mla_module()
-    with knobs.cache.scope(), knobs.runtime.scope(), tle_knobs.scope():
-        tle_knobs.keep_smem_read_order = keep_smem_read_order
+    with knobs.cache.scope(), knobs.runtime.scope(), knobs.compilation.scope():
+        knobs.compilation.keep_smem_read_order = keep_smem_read_order
         compiled = _compile_prefill_for_sm90(module)
 
     knob = f"keep_smem_read_order={keep_smem_read_order}"

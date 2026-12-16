@@ -231,14 +231,8 @@ class HIPBackend(BaseBackend):
         passes.ttgpuir.add_remove_layout_conversions(pm)
         passes.ttgpuir.add_optimize_thread_locality(pm)
         if tle is not None:
-            # flagtree keep smem read order: imported here, the tle package needs triton.language, which
-            # is not yet loaded when the backends are discovered. Without the TLE knobs the original
-            # pass runs.
-            try:
-                from triton.experimental.tle.compiler_knobs import compilation as tle_knobs
-                keep_smem_read_order = tle_knobs.keep_smem_read_order
-            except ImportError:
-                keep_smem_read_order = False
+            # flagtree keep smem read order
+            keep_smem_read_order = knobs.compilation.keep_smem_read_order
 
             # Assigns the shared encodings and inserts the barriers that
             # tle.local_pointers lowering relies on. The order is load-bearing.

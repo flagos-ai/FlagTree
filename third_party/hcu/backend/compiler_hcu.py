@@ -430,14 +430,8 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def make_ttgir(mod, metadata, options):
-        # flagtree keep smem read order: imported here, the tle package needs triton.language, which
-        # is not yet loaded when the backends are discovered. Without the TLE knobs the original
-        # passes run.
-        try:
-            from triton.experimental.tle.compiler_knobs import compilation as tle_knobs
-            keep_smem_read_order = tle_knobs.keep_smem_read_order
-        except ImportError:
-            keep_smem_read_order = False
+        # flagtree keep smem read order
+        keep_smem_read_order = knobs.compilation.keep_smem_read_order
 
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
