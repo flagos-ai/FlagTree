@@ -1,4 +1,8 @@
 // RUN: triton-opt %s -split-input-file -tritonamdgpu-pipeline="use_async_copy=1" | FileCheck %s
+// Ported from upstream Triton 1725224a65ebc2dc7ca2ee1d84458344d93ee797 (#11890)
+// "[AMD] Do not stagger CDNA4 padded layouts over rows that do not exist"
+// [triton-lang/triton main, 2026-09-29, Triton 3.9.0; first in release v3.9.0].
+// The file is identical to upstream's.
 
 // Each row of A holds 1024 f16 elements, 128 vectors of 8 against a warp of 64
 // lanes, so one warp covers only part of a row. The padded layout must not be

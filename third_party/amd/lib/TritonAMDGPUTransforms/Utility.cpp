@@ -115,6 +115,24 @@ int deduceMinCountOnDefChain(Value defValue, Operation *consumerOp,
                                   std::numeric_limits<int>::max());
 }
 
+// Provenance of composePaddedLayoutForAsyncCopyCDNA4 and of the
+// warpSize plumbing in composePaddedLayout below (identical to upstream
+// 1725224a65eb apart from the CTA/CGA layout rename of this tree). Ported
+// from upstream Triton (triton-lang/triton main; first-release tags as given):
+// - 8b032cd9ec93acea92ac708dbc88fbac71601145 (#9074) "[AMD] relax padded
+//   layout heuristics to smaller block size" [2026-01-13, Triton 3.6.0;
+//   first in release v3.7.0]: the rewrite of the row-staggering heuristic.
+// - fc26a7c98c263e6c0da71279efe5a52523186490 (#9442) "[AMD] Fix OOM in
+//   pipelining with padded layout async copy on GFX950" [2026-02-18,
+//   Triton 3.6.0; first in release v3.8.0]: the `wrap == 0` bail-out.
+// - 4a89477a857f2d9685a8ee01f3f132014a1467f8 (#9544) "[AMD][BACKEND] Extend
+//   padded layout selection for AsyncCopy on GFX9" [2026-03-09, Triton
+//   3.6.0; first in release v3.8.0]: 8-bit types, kWidth 16, ds_read_b128 /
+//   ds_read_b64_tr bank-conflict handling.
+// - 1725224a65ebc2dc7ca2ee1d84458344d93ee797 (#11890) "[AMD] Do not stagger
+//   CDNA4 padded layouts over rows that do not exist" [2026-09-29, Triton
+//   3.9.0; first in release v3.9.0]: the contigLanes clamp.
+//
 // On GFX9, lanes in a warp have to write contiguously to shared memory which
 // means we can only add padding at warp boundaries. With 64 lanes, this means:
 // - Padding intervals must be multiples of 256 bytes for 4-byte loads.
@@ -229,10 +247,12 @@ ttg::PaddedSharedEncodingAttr composePaddedLayoutForAsyncCopyCDNA4(
     padding = elemsPer8Bytes;
   }
 
+  // (upstream Triton 1725224a65eb #11890: this clamp)
   // Clamped to [1, warpSize]: a row wider than a warp still counts as one row
   // per warp below, and a row narrower than a vector cannot make it zero.
   unsigned contigLanes = std::clamp(contigDim / vecSize, 1u, warpSize);
   unsigned wrap = std::min(contigDim, elemPerBankRow) / padding;
+  // (upstream Triton fc26a7c98c26 #9442: this bail-out)
   // wrap == 0 means padding > contigDim, which is not a valid configuration
   if (wrap == 0) {
     return {};

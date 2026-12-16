@@ -1028,6 +1028,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 16], warpsPerCTA = [1, 4], order = [1, 0]}>
 #mma = #ttg.amd_mfma<{version = 4, warpsPerCTA = [4, 1], instrShape = [32, 32, 16], isTransposed = true}>
 
+// Upstream Triton 8b032cd9ec93acea92ac708dbc88fbac71601145 (#9074) "[AMD] relax
+// padded layout heuristics to smaller block size" [main, 2026-01-13, Triton
+// 3.6.0; first in release v3.7.0]: the expected padded offset bases below
+// (the [16, 0], [32, 0] order) follow that change.
 // ASYNC-NOT: ttg.swizzled_shared
 // ASYNC: [[PADDED_ENC:#.*]] = #ttg.padded_shared
 // ASYNC-SAME{LITERAL}: {offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [16, 0], [32, 0], [1, 0], [2, 0], [4, 0], [8, 0], [64, 0]], block = []}
@@ -1185,6 +1189,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
+// Ported from upstream Triton 8b032cd9ec93acea92ac708dbc88fbac71601145 (#9074)
+// "[AMD] relax padded layout heuristics to smaller block size" [main,
+// 2026-01-13, Triton 3.6.0; first in release v3.7.0]: this test case
+// (loop_padding_block_size_small). The tests after it are not upstream.
 // small Block size 32x64
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>

@@ -1,4 +1,8 @@
 // RUN: triton-opt %s -split-input-file -tritonamdgpu-pipeline="use_async_copy=1" | FileCheck %s
+// Ported from upstream Triton fc26a7c98c263e6c0da71279efe5a52523186490 (#9442)
+// "[AMD] Fix OOM in pipelining with padded layout async copy on GFX950"
+// [triton-lang/triton main, 2026-02-18, Triton 3.6.0; first in release v3.8.0].
+// The file is identical to upstream's.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [16, 4], warpsPerCTA = [1, 1], order = [1, 0]}>
 #mma = #ttg.amd_mfma<{version = 4, warpsPerCTA = [1, 1], instrShape = [32, 32, 16], isTransposed = true}>
