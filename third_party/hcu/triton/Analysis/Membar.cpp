@@ -278,7 +278,9 @@ static Interval<size_t> getFullSlotInterval(const Allocation *allocation,
     }
     auto index = plane ? plane.getDefiningOp<triton::gpu::MemDescIndexOp>()
                        : triton::gpu::MemDescIndexOp{};
-    Value root = index ? triton::HCU::resolveIdenticalForwarding(index.getSrc(), 8) : Value{};
+    Value root =
+        index ? triton::HCU::resolveIdenticalForwarding(index.getSrc(), 8)
+              : Value{};
     auto alloc = root ? root.getDefiningOp<triton::gpu::LocalAllocOp>()
                       : triton::gpu::LocalAllocOp{};
     auto geometry = alloc && alloc.isSharedMemoryAlloc() &&
