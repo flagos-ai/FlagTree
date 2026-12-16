@@ -644,13 +644,28 @@ def triton_enable_libdevice_simt():
     return enable_libdevice_simt
 
 
-def get_cann_version_file_hash():
+def _get_cann_version_file():
     ascend_path = _get_ascend_path()
     arch = get_machine_arch()
     cann_version_file_path = os.path.join(ascend_path, arch + "-linux", "ascend_toolkit_install.info")
     if not os.path.exists(cann_version_file_path):
         cann_version_file_path = os.path.join(ascend_path, arch + "-linux", "ascend_all_cann_install.info")
-    return get_file_hash256(cann_version_file_path)
+    return cann_version_file_path
+
+
+def get_cann_version_file_hash():
+    return get_file_hash256(_get_cann_version_file())
+
+
+def get_cann_version():
+    try:
+        with open(_get_cann_version_file(), encoding="utf-8") as info:
+            for line in info:
+                if line.startswith("version="):
+                    return line.partition("=")[2].strip()
+    except OSError:
+        return ""
+    return ""
 
 
 def get_file_hash256(file_path):

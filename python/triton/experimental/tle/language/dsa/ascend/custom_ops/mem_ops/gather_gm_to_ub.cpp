@@ -68,6 +68,14 @@ _mlir_ciface_custom_gather_gm_to_ub_i8(memref_t<__gm__ int8_t, 2> *src,
 }
 
 __aiv__ __attribute__((always_inline)) void
+_mlir_ciface_custom_gather_gm_to_ub_u8(memref_t<__gm__ uint8_t, 2> *src,
+                                       memref_t<__gm__ int32_t, 2> *index,
+                                       int64_t tile_size, int64_t cols,
+                                       memref_t<__ubuf__ uint8_t, 2> *dst) {
+  gather_gm_to_ub_impl<uint8_t>(src, index, tile_size, cols, dst);
+}
+
+__aiv__ __attribute__((always_inline)) void
 _mlir_ciface_custom_gather_gm_to_ub_half(memref_t<__gm__ half, 2> *src,
                                          memref_t<__gm__ int32_t, 2> *index,
                                          int64_t tile_size, int64_t cols,

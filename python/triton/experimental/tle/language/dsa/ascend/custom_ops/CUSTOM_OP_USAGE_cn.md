@@ -87,7 +87,7 @@ custom op 入口，与旧写法 `tle.dsa.ascend.raw("<op_name>", ...)` 生成的
 | --- | --- | --- | --- | --- |
 | `duplicate_bitwise_mask` | VECTOR / V | 将一个变量或立即数复制多次并填充到向量中 | 需要填充数据的向量，对应 Ascend C `const LocalTensor<T>& dst` | `mem_ops/ duplicate.cpp` |
 | `gather_gm_to_l1` | CUBE / MTE2 | 按索引将 GM 连续张量中的 int8/half/bf16 数据行收集到 L1/CBUF，并完成 ND2NZ 搬运 | L1/CBUF int8/half/bf16 目标张量，对应 C++ `dst` | `mem_ops/gather_gm_to_l1.cpp` |
-| `gather_gm_to_ub` | VECTOR / MTE2 | 按索引将 GM 连续张量中的 int8/half/bf16 数据行收集到 UB | UB int8/half/bf16 目标张量，对应 C++ `dst` | `mem_ops/gather_gm_to_ub.cpp` |
+| `gather_gm_to_ub` | VECTOR / MTE2 | 按索引将 GM 连续张量中的 int8/uint8/half/bf16 数据行收集到 UB | UB int8/uint8/half/bf16 目标张量，对应 C++ `dst` | `mem_ops/gather_gm_to_ub.cpp` |
 | `gather_mask_builtin_pattern` | VECTOR / V | 以内置固定模式对应的二进制对应的二进制为 gather mask, 从源操作数中选取元素写入目的操作数中 | 目的操作数，`out[0]` 对应 Ascend C `const LocalTensor<T>& dst`, `out[1]` 对应 Ascend C `uint64_t& rsvdCnt` | `mem_ops/gather_mask.cpp` |
 | `gather_mask_custom_pattern` | VECTOR / V | 以用户自定义输入的 Tensor 数值对应的二进制为 gather mask, 从源操作数中选取元素写入目的操作数中 | 目的操作数，`out[0]`对应 Ascend C `const LocalTensor<T>& dst`, `out[1]`对应 Ascend C `uint64_t& rsvdCnt` | `mem_ops/gather_mask.cpp` |
 | `pair_reduce_sum_continuous_mask` | VECTOR / V | 以 mask 连续模式进行相邻两个（奇偶）元素的求和 | 规约操作结果，对应 Ascend C `const LocalTensor<T>& dst` | `reduction_ops/pair_reduce_sum.cpp` |
@@ -167,7 +167,7 @@ tile_v = tle_raw.call(
 )
 ```
 
-参数含义与 `gather_gm_to_l1` 相同，区别是结果写入二维 UB int8/half/bf16 张量。输出第一维 stride 不得小于 `D`。INT8 多行输出由编译器自动将 UB 物理行步长对齐到 32 字节。每行收集 16 个 INT8 元素时，传入 `D=16` 和形状为 `(tile_size, 16)` 的输出即可。原有显式填充到 32 列的写法仍可使用。
+参数含义与 `gather_gm_to_l1` 相同，区别是结果写入二维 UB int8/uint8/half/bf16 张量。输出第一维 stride 不得小于 `D`。INT8 和 UINT8 多行输出由编译器自动将 UB 物理行步长对齐到 32 字节。每行收集 16 个 INT8/UINT8 元素时，传入 `D=16` 和形状为 `(tile_size, 16)` 的输出即可。原有显式填充到 32 列的写法仍可使用。
 
 > **重要**：与 `gather_gm_to_l1` 相同，调用本算子的 kernel 必须传 `enable_legacy_insert_load_store_for_mix_cv=True`（PIPE_MTE2 + `__ubuf__` ABI，原因同上）。
 >

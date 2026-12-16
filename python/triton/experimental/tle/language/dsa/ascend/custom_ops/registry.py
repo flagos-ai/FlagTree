@@ -7,6 +7,7 @@ import triton.language.extra.cann.extension as al
 CUSTOM_OPS_BITCODE = str(Path(__file__).with_name("custom_ops.bc").resolve())
 
 _GATHER_SUFFIX_BY_DTYPE = {tl.int8: "i8", tl.float16: "half", tl.bfloat16: "bf16"}
+_GATHER_UB_SUFFIX_BY_DTYPE = {**_GATHER_SUFFIX_BY_DTYPE, tl.uint8: "u8"}
 
 
 def _element_dtype(value):
@@ -22,14 +23,16 @@ def _gather_dtype_suffix(src, index, tile_size, cols, out, op_name):
     if out is None:
         raise ValueError(f"{op_name} requires an output buffer")
     dtype = _element_dtype(src)
-    suffix = _GATHER_SUFFIX_BY_DTYPE.get(dtype)
+    suffix_table = _GATHER_UB_SUFFIX_BY_DTYPE if op_name == "gather_gm_to_ub" else _GATHER_SUFFIX_BY_DTYPE
+    suffix = suffix_table.get(dtype)
     if suffix is None:
-        raise TypeError(f"{op_name} only supports int8/fp16/bf16, got {dtype}")
+        supported = "/".join(str(d) for d in suffix_table)
+        raise TypeError(f"{op_name} only supports {supported}, got {dtype}")
     if _element_dtype(out) != dtype:
         raise TypeError(f"{op_name} requires out dtype ({_element_dtype(out)}) to match src dtype ({dtype})")
     if _element_dtype(index) != tl.int32:
         raise TypeError(f"{op_name} requires int32 index, got {_element_dtype(index)}")
-    if dtype == tl.int8:
+    if dtype in (tl.int8, tl.uint8):
         for name, ptr in (("src", src), ("index", index)):
             if not ptr.dtype.is_ptr() or not ptr.dtype.element_ty.is_block() or len(ptr.dtype.element_ty.shape) != 2:
                 raise TypeError(f"{op_name} requires a 2D block pointer for {name}")
@@ -43,7 +46,7 @@ def _gather_dtype_suffix(src, index, tile_size, cols, out, op_name):
                 raise ValueError("INT8 L1 gather requires NZ inner dimensions [16, 32]")
             rows, width = row_blocks * inner_rows, blocks * c0
         else:
-            raise ValueError(f"{op_name} received an invalid INT8 output shape {out.type.shape}")
+            raise ValueError(f"{op_name} received an invalid byte output shape {out.type.shape}")
         max_rows = min(rows, index.dtype.element_ty.shape[0])
         max_cols = min(width, src.dtype.element_ty.shape[1])
         if op_name == "gather_gm_to_l1":
@@ -162,25 +165,25 @@ class gather_gm_to_ub:
     """
     /*
      * Function:
-     *   On the VECTOR core, gather int8/fp16/bf16 rows from a row-contiguous 2D
+     *   On the VECTOR core, gather int8/uint8/fp16/bf16 rows from a row-contiguous 2D
      *   GM tensor by index and write them into a UB tensor. Output row i
      *   comes from source row index[i]; adjacent indices
      *   (index[i + 1] == index[i] + 1) are merged into a single two-row DMA
      *   copy.
      *
      * Inputs:
-     *   src: row-contiguous 2D int8/fp16/bf16 source tensor in GM.
+     *   src: row-contiguous 2D int8/uint8/fp16/bf16 source tensor in GM.
      *   index: 2D int32 index tensor in GM (shape (N, 1), stride (1, 1));
      *     output row i takes its data from source row index[i] (0-based row
      *     number); the starting offset of the indices is expressed through
      *     the block ptr offsets, so no extra parameter is needed.
      *   tile_size: number of data rows to gather.
-     *   D: number of int8/fp16/bf16 elements copied from each source row.
+     *   D: number of int8/uint8/fp16/bf16 elements copied from each source row.
      *
      * Outputs:
-     *   out: required 2D UB int8/fp16/bf16 destination tensor (same dtype as
+     *   out: required 2D UB int8/uint8/fp16/bf16 destination tensor (same dtype as
      *     src), corresponding to dst in the C++ ABI; the stride of the first
-     *     dimension must be no smaller than D. For multi-row INT8 outputs,
+     *     dimension must be no smaller than D. For multi-row INT8/UINT8 outputs,
      *     the compiler aligns the physical row stride to 32 bytes. The gathered result is
      *     written into this tensor directly and it is returned on the
      *     Python side.
@@ -194,7 +197,7 @@ class gather_gm_to_ub:
     def __init__(self, src, index, tile_size, D, out=None):
         suffix = _gather_dtype_suffix(src, index, tile_size, D, out, "gather_gm_to_ub")
         # Align the physical UB row stride while retaining the logical tile width.
-        if suffix == "i8" and out.type.shape[0] > 1 and out.type.shape[1] % 32:
+        if suffix in ("i8", "u8") and out.type.shape[0] > 1 and out.type.shape[1] % 32:
             self.align_dim = {"out": 0}
         self.symbol = "custom_gather_gm_to_ub_" + suffix
         self.bitcode = CUSTOM_OPS_BITCODE

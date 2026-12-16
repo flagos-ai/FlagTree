@@ -5,6 +5,7 @@ from unittest.mock import patch, mock_open
 import unittest
 import pytest
 from triton.backends.ascend.utils import (
+    get_cann_version,
     get_cann_version_file_hash,
     get_machine_arch,
 )
@@ -46,6 +47,13 @@ def test_get_cann_version_file_hash_file_not_find_case():
         mock_open_file.side_effect = FileNotFoundError
         with pytest.raises(FileNotFoundError):
             get_cann_version_file_hash()
+
+
+def test_get_cann_version_reads_version_or_empty():
+    with patch("builtins.open", mock_open(read_data="version=9.2.1\ninnerversion=v100\n")):
+        assert get_cann_version() == "9.2.1"
+    with patch("builtins.open", side_effect=FileNotFoundError):
+        assert get_cann_version() == ""
 
 
 @pytest.mark.parametrize(

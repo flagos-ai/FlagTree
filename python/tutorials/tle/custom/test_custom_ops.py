@@ -8,7 +8,7 @@ Minimal standalone correctness checks for every op registered in
 custom_ops.bc, one group per op:
 
   - gather_gm_to_l1      (int8 / fp16 / bf16): verified through a following tl.dot
-  - gather_gm_to_ub      (int8 / fp16 / bf16): verified by storing the result to GM
+  - gather_gm_to_ub      (int8 / uint8 / fp16 / bf16): verified by storing the result to GM
   - sort_1d_pack         (all three sort paths BASE / S4096_K129_512 /
                           S4096_K1_128_K2048, plus an index_offset case)
   - merge_exhaust_sort4  (4-way / 2-way / 3-way with a hole way)
@@ -449,17 +449,18 @@ def test_int8_gather():
     expected = src[indices.long()]
     # Use both compile-time and run-time extents. A 16-byte row needs
     # physical alignment in UB, even when the logical width stays at 16.
-    for cols, pad_cols, src_pad in ((width, 0, 0), (width, 64, 0), (16, 16, 0), (16, 0, 0), (32, 0, 32)):
-        src_rows = src[:, :cols + src_pad].contiguous().npu()
-        guarded = torch.full((TILE_SIZE + 2, cols + pad_cols), 85, dtype=torch.int8, device=DEVICE)
-        extents = (TILE_SIZE, cols) if cols == 16 and not pad_cols else (None, None)
-        kernel = gather_gm_to_ub_store_kernel[(1, )](src_rows, index_device, guarded[1:-1], NUM_ROWS, TILE_SIZE, cols,
-                                                     tl.int8, pad_cols, src_pad, *extents,
-                                                     enable_legacy_insert_load_store_for_mix_cv=True)
-        assert "custom_gather_gm_to_ub_i8" in kernel.asm["ttadapter"]
-        result = guarded.cpu()
-        assert torch.equal(result[1:-1, :cols], expected[:, :cols])
-        assert torch.all(result[[0, -1]] == 85)
+    for dtype, tl_dtype, suffix in ((torch.int8, tl.int8, "i8"), (torch.uint8, tl.uint8, "u8")):
+        for cols, pad_cols, src_pad in ((width, 0, 0), (width, 64, 0), (16, 16, 0), (16, 0, 0), (32, 0, 32)):
+            src_rows = src[:, :cols + src_pad].contiguous().view(dtype).npu()
+            guarded = torch.full((TILE_SIZE + 2, cols + pad_cols), 85, dtype=dtype, device=DEVICE)
+            extents = (TILE_SIZE, cols) if cols == 16 and not pad_cols else (None, None)
+            kernel = gather_gm_to_ub_store_kernel[(1, )](src_rows, index_device, guarded[1:-1], NUM_ROWS, TILE_SIZE,
+                                                         cols, tl_dtype, pad_cols, src_pad, *extents,
+                                                         enable_legacy_insert_load_store_for_mix_cv=True)
+            assert f"custom_gather_gm_to_ub_{suffix}" in kernel.asm["ttadapter"]
+            result = guarded.cpu()
+            assert torch.equal(result[1:-1, :cols], expected[:, :cols].view(dtype))
+            assert torch.all(result[[0, -1]] == 85)
 
     for cols in (16, 32, width):
         dot = torch.empty((TILE_SIZE, TILE_SIZE), dtype=torch.int32, device=DEVICE)
