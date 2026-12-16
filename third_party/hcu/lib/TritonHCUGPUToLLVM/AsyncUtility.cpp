@@ -1,11 +1,11 @@
 #include "AsyncUtility.h"
 
 #include "Dialect/TritonHCUGPU/IR/Dialect.h"
-#include "MemDescProvenance.h"
 #include "TargetInfo.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/IR/Dominance.h"
+#include "triton/Analysis/ForwardedValues.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -24,7 +24,7 @@ bool comesFromAsyncWait(Value token, llvm::DenseMap<Value, bool> &proven,
   // An in-progress entry is false, so cycles keep the conservative behavior.
   if (!proven.try_emplace(token, false).second)
     return proven.lookup(token);
-  auto values = shared_view::branchIncoming(token);
+  auto values = getForwardedValues(cast<BlockArgument>(token));
   bool completed = values && llvm::all_of(*values, [&](Value incoming) {
                      return comesFromAsyncWait(incoming, proven, depth + 1);
                    });
