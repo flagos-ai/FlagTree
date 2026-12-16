@@ -50,6 +50,7 @@ CUSTOM_OPS=(
   "mem_ops/fixpipe_l0c2gm.cpp:dav-c220-cube"
   "mem_ops/load_data_l12l0.cpp:dav-c220-cube"
   "mma_ops/mmad.cpp:dav-c220-cube"
+  "cast_ops/dequant_e4m3_ue8m0_rows.cpp:dav-c220-vec"
 )
 
 if [[ ! -d "${TEMPLATE_INCLUDE}" ]]; then

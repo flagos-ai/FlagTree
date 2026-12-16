@@ -8,6 +8,7 @@ from .common import (
     QuantMode,
     QUANT_MODE_NO_QUANT,
     QUANT_MODE_DEQF16,
+    QUANT_MODE_F322BF16,
 )
 # 面向用户的 custom op
 from .registry import (
@@ -32,6 +33,7 @@ from .registry import (
     mmad_s8,
     mmad_bf16,
     fixpipe_l0c2gm,
+    dequant_e4m3_ue8m0_rows,
 )
 
 __all__ = [
@@ -41,6 +43,7 @@ __all__ = [
     "QuantMode",
     "QUANT_MODE_NO_QUANT",
     "QUANT_MODE_DEQF16",
+    "QUANT_MODE_F322BF16",
     "duplicate_bitwise_mask",
     "gather_gm_to_l1",
     "gather_gm_to_ub",
@@ -62,4 +65,5 @@ __all__ = [
     "mmad_s8",
     "mmad_bf16",
     "fixpipe_l0c2gm",
+    "dequant_e4m3_ue8m0_rows",
 ]

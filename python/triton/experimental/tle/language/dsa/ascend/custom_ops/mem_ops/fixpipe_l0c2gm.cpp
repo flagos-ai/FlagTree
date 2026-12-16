@@ -56,7 +56,8 @@ __aicore__ __attribute__((always_inline)) void fixpipe_l0c2gm_impl(
 #define DEFINE_FIXPIPE_SRC_RANKS(SUFFIX, DST_T, SRC_T, QMODE, DST_RANK)        \
   DEFINE_FIXPIPE_OP(SUFFIX, DST_T, SRC_T, QMODE, DST_RANK, 1)                  \
   DEFINE_FIXPIPE_OP(SUFFIX, DST_T, SRC_T, QMODE, DST_RANK, 2)                  \
-  DEFINE_FIXPIPE_OP(SUFFIX, DST_T, SRC_T, QMODE, DST_RANK, 3)
+  DEFINE_FIXPIPE_OP(SUFFIX, DST_T, SRC_T, QMODE, DST_RANK, 3)                  \
+  DEFINE_FIXPIPE_OP(SUFFIX, DST_T, SRC_T, QMODE, DST_RANK, 4)
 
 #define DEFINE_FIXPIPE_ALL_RANKS(SUFFIX, DST_T, SRC_T, QMODE)                  \
   DEFINE_FIXPIPE_SRC_RANKS(SUFFIX, DST_T, SRC_T, QMODE, 1)                     \
@@ -65,6 +66,7 @@ __aicore__ __attribute__((always_inline)) void fixpipe_l0c2gm_impl(
 DEFINE_FIXPIPE_ALL_RANKS(s32_noquant, int32_t, int32_t, QuantMode_t::NoQuant)
 DEFINE_FIXPIPE_ALL_RANKS(s32_deqf16, half, int32_t, QuantMode_t::DEQF16)
 DEFINE_FIXPIPE_ALL_RANKS(f32_noquant, float, float, QuantMode_t::NoQuant)
+DEFINE_FIXPIPE_ALL_RANKS(f32_to_bf16, bfloat16_t, float, QuantMode_t::F322BF16)
 
 #undef DEFINE_FIXPIPE_ALL_RANKS
 #undef DEFINE_FIXPIPE_SRC_RANKS

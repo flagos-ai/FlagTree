@@ -1,6 +1,6 @@
 # Copyright 2026- FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests and micro-benchmark for CANN 9.1 dav-c220 native Cube custom ops."""
+"""Unit tests and micro-benchmark for dav-c220 native Cube and FP8 decode custom ops."""
 
 import struct
 import sys
@@ -15,6 +15,7 @@ import triton.language as tl
 import triton.language.extra.cann.extension as al
 from triton.experimental.tle.language.dsa.ascend.custom_ops import (
     QUANT_MODE_DEQF16,
+    QUANT_MODE_F322BF16,
     QUANT_MODE_NO_QUANT,
 )
 
@@ -258,6 +259,19 @@ def test_cube_bf16_gemm_and_fixpipe():
                              num_warps=1, enable_legacy_insert_load_store_for_mix_cv=True)
     torch.testing.assert_close(out.cpu(), a.float() @ b.float().T, rtol=1e-2, atol=1e-4)
 
+    # Dyadic inputs make FP32 sums exact so Fixpipe F322BF16 rounding matches PyTorch.
+    a_exact = (torch.randint(-31, 32, (64, 64), generator=gen) / 32).bfloat16()
+    b_exact = (torch.randint(-31, 32, (128, 64), generator=gen) / 32).bfloat16()
+    out_bf16 = torch.full((64, 144), 7.5, dtype=torch.bfloat16, device=DEVICE)
+    kernel = _cube_gemm_kernel[(1, )](a_exact.to(DEVICE), b_exact.to(DEVICE), out_bf16, 0, 64, 128, 64, 64, 144,
+                                      QUANT_MODE_F322BF16, False, True, num_warps=1,
+                                      enable_legacy_insert_load_store_for_mix_cv=True)
+    assert "custom_fixpipe_l0c2gm_f32_to_bf16_" in kernel.asm["ttadapter"]
+    actual_bf16 = out_bf16.cpu()
+    expected_bf16 = (a_exact.float() @ b_exact.float().T).bfloat16()
+    torch.testing.assert_close(actual_bf16[:, :128], expected_bf16, rtol=0, atol=0)
+    assert torch.all(actual_bf16[:, 128:] == torch.tensor(7.5, dtype=torch.bfloat16))
+
 
 def test_cube_paged_pv_transpose():
     gen = torch.Generator().manual_seed(202614)
@@ -330,10 +344,13 @@ def _assert_raises(match, fn, *args, **kwargs):
 
 
 def test_cube_custom_op_validation():
+    import pytest
     from triton.experimental.tle.language.dsa.ascend.custom_ops.registry import (
         data_copy_gm2l1_nd2nz,
+        dequant_e4m3_ue8m0_rows,
         fixpipe_l0c2gm,
         load_data_l12l0a,
+        mmad_bf16,
         mmad_s8,
     )
 
@@ -365,6 +382,29 @@ def test_cube_custom_op_validation():
     op_fp2 = _init(fixpipe_l0c2gm, _FakePtr(tl.int32, (16, 32)), _FakeTensor((16, 32), tl.int32), 32, 16, 16, 32,
                    int(QUANT_MODE_NO_QUANT.value), 0, 1, 0, 0, False, 0, False)
     assert op_fp2.symbol == "custom_fixpipe_l0c2gm_s32_noquant_d2_s2"
+    op_fp3 = _init(fixpipe_l0c2gm, _FakePtr(tl.bfloat16, (64, 128)), _FakeTensor((8, 4, 16, 16), tl.float32), 128, 64,
+                   64, 128, int(QUANT_MODE_F322BF16.value), 0, 1, 0, 0, False, 0, False)
+    assert op_fp3.symbol == "custom_fixpipe_l0c2gm_f32_to_bf16_d2_s4"
+    op_mm4 = _init(mmad_bf16, 0, 0, 64, 128, 64, False, 0, False, False, False, 0, False, False, True, out=_FakeTensor(
+        (8, 4, 16, 16), tl.float32))
+    assert op_mm4.symbol == "custom_mmad_bf16_r4"
+
+    pool = _FakePtr(tl.int64, (64, 1))
+    table = _FakePtr(tl.int32, (1, 1))
+    dst_bf16 = _FakePtr(tl.bfloat16, (64, 512))
+    scratch = _FakeTensor((64, 832), tl.bfloat16)
+    op_dq = _init(dequant_e4m3_ue8m0_rows, pool, pool, table, table, table, 0, 0, 128, 128, 4, 4, 512, 0, 74752, 576,
+                  73728, 128, dst_bf16, scratch)
+    assert op_dq.symbol == "custom_dequant_e4m3_ue8m0_rows_bf16"
+    with pytest.raises(ValueError, match="scale_offset"):
+        _init(dequant_e4m3_ue8m0_rows, pool, pool, table, table, table, 0, 0, 128, 128, 4, 4, 512, 0, 74752, 576, 1024,
+              128, dst_bf16, scratch)
+    with pytest.raises(ValueError, match="576 bytes"):
+        _init(dequant_e4m3_ue8m0_rows, pool, pool, table, table, table, 0, 0, 128, 128, 4, 4, 512, 0, 74752, 512, 73728,
+              128, dst_bf16, scratch)
+    with pytest.raises(ValueError, match="192 KiB"):
+        _init(dequant_e4m3_ue8m0_rows, pool, pool, table, table, table, 0, 0, 128, 128, 4, 4, 512, 0, 74752, 576, 73728,
+              128, _FakePtr(tl.bfloat16, (128, 512)), _FakeTensor((128, 832), tl.bfloat16))
 
     neg_cases = [
         ("requires an L1 out buffer", data_copy_gm2l1_nd2nz, (_FakePtr(tl.int8), 1, 16, 32, 0, 32, 16, 1, 0),
@@ -394,6 +434,8 @@ def test_cube_custom_op_validation():
          (_FakePtr(tl.int32), t_i32, 16, 16, 16, 16, int(QUANT_MODE_DEQF16.value), 0, 1, 0, 0, False, 0, False), {}),
         ("compile-time isChannelSplit=False", fixpipe_l0c2gm, (_FakePtr(tl.float32), _FakeTensor(
             (16, 16), tl.float32), 16, 16, 16, 16, int(QUANT_MODE_NO_QUANT.value), 0, 1, 0, 0, False, 0, True), {}),
+        ("requires bf16 GM dst pointer", fixpipe_l0c2gm, (_FakePtr(tl.float32), _FakeTensor(
+            (16, 16), tl.float32), 16, 16, 16, 16, int(QUANT_MODE_F322BF16.value), 0, 1, 0, 0, False, 0, False), {}),
     ]
     for msg, cls, args, kwargs in neg_cases:
         _assert_raises(msg, _init, cls, *args, **kwargs)
@@ -485,8 +527,247 @@ def bench_cube_s8_gemm():
           f"speedup={triton_ms / cube_ms:.2f}x")
 
 
+@triton.jit
+def _dequant_rows_kernel(WinPool, CmpPool, OriTable, CmpTable, CmpIndices, Out, FIRST_ROW, WIN_START, WIN_COUNT, COUNT,
+                         ORI_COLS, CMP_COLS, MAX_CMP, HAS_INDICES, ROWS: tl.constexpr, COLS: tl.constexpr,
+                         PAGE_STRIDE: tl.constexpr, SCALE_OFFSET: tl.constexpr, PAGE_SLOTS: tl.constexpr,
+                         POOL_BLK: tl.constexpr):
+    win_pool = tl.make_block_ptr(WinPool, (1 << 40, 1), (1, 1), (0, 0), (POOL_BLK, 1), (1, 0))
+    cmp_pool = tl.make_block_ptr(CmpPool, (1 << 40, 1), (1, 1), (0, 0), (POOL_BLK, 1), (1, 0))
+    ori_table = tl.make_block_ptr(OriTable, (1 << 30, 1), (1, 1), (0, 0), (1, 1), (1, 0))
+    cmp_table = tl.make_block_ptr(CmpTable, (1 << 30, 1), (1, 1), (0, 0), (1, 1), (1, 0))
+    cmp_indices = tl.make_block_ptr(CmpIndices, (1 << 30, 1), (1, 1), (0, 0), (1, 1), (1, 0))
+    dst = tl.make_block_ptr(Out, (ROWS, 512), (512, 1), (0, 0), (ROWS, 512), (1, 0))
+    scratch = tl.full((ROWS, COLS), 0, tl.bfloat16)
+    tle_raw.call("ascend_dequant_e4m3_ue8m0_rows", win_pool, cmp_pool, ori_table, cmp_table, cmp_indices, FIRST_ROW,
+                 WIN_START, WIN_COUNT, COUNT, ORI_COLS, CMP_COLS, MAX_CMP, HAS_INDICES, PAGE_STRIDE, 576, SCALE_OFFSET,
+                 PAGE_SLOTS, dst, scratch)
+
+
+def _dequant_e4m3_ref(codes_u8, scales_u8, rope_bf16):
+    # Independent FP32 reference matching IEEE E4M3FN and UE8M0 semantics.
+    vals = codes_u8.view(torch.float8_e4m3fn).float().reshape(-1, 7, 64)
+    scale = torch.exp2(scales_u8[:, :7].float() - 127).masked_fill(scales_u8[:, :7] == 255, torch.nan)
+    scaled = (vals * scale[:, :, None]).reshape(-1, 448).bfloat16()
+    return torch.cat((scaled, rope_bf16), dim=1)
+
+
+def test_dequant_e4m3_rows():
+    # Case 1: all 256 E4M3FN encodings (including +/-0, subnormals, NaNs), extreme
+    # UE8M0 scales (0 = 2^-127, 254 = 2^127 overflow/finite, 255 = NaN), and a
+    # contiguous window burst truncated by valid row count.
+    rows = 64
+    raw = torch.zeros(rows * 584, dtype=torch.uint8)
+    body = raw[:rows * 576].view(rows, 576)
+    codes = torch.arange(448).to(torch.uint8).repeat(rows, 1)
+    codes[1, :64] = 126  # Max finite E4M3FN with smallest UE8M0 scale (2^-127).
+    codes[1, 64:128] = 1  # Smallest subnormal E4M3FN with scale 0 -> underflow to +0.
+    codes[2, :64] = 126  # Max finite E4M3FN with scale 254 (2^127) -> overflow to +inf.
+    body[:, :448] = codes
+    rope = torch.arange(rows * 64).reshape(rows, 64).bfloat16()
+    body[:, 448:] = rope.view(torch.uint8)
+    scales = raw[rows * 576:].view(rows, 8)
+    scales[:, :7] = torch.arange(124, 131, dtype=torch.uint8)
+    scales[0, 0] = 255
+    scales[1, 0] = 0
+    scales[1, 1] = 0
+    scales[2, 0] = 254
+    expected = _dequant_e4m3_ref(codes, scales, rope)
+    expected[-1].zero_()
+
+    out = torch.full((rows, 512), -99, device=DEVICE, dtype=torch.bfloat16)
+    ori_table = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+    pool_dev = raw.view(torch.int64).npu()
+    kernel = _dequant_rows_kernel[(1, )](pool_dev, pool_dev, ori_table, ori_table, ori_table, out, 0, 0, rows, rows - 1,
+                                         1, 1, 0, 0, rows, 832, rows * 584, rows * 576, rows, rows,
+                                         enable_legacy_insert_load_store_for_mix_cv=True,
+                                         enable_auto_bind_sub_block=False, disable_auto_cv_work_space_manage=True,
+                                         disable_auto_inject_block_sync=True)
+    assert "custom_dequant_e4m3_ue8m0_rows_bf16" in kernel.asm["ttadapter"]
+    actual = out.cpu()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    assert torch.equal(actual.signbit()[expected == 0], expected.signbit()[expected == 0])
+
+    # Case 2: direct block-table + sparse SCFA indices (`has_indices=1`):
+    # win_start > 0 crossing page boundary, invalid page (-1) in ori_table,
+    # window -> compressed pool switch, contiguous sparse runs coalesced inside
+    # a page and split at page boundary, non-contiguous hops, invalid (-1) and
+    # OOB (>= max_cmp) sparse indices (must emit exact 0.0, never NaN), and
+    # partial tile tail zeroing.
+    page_slots = 4
+    num_pages = 3
+    page_stride = page_slots * 584
+    scale_offset = page_slots * 576
+    gen = torch.Generator().manual_seed(202618)
+
+    def _make_pool(seed_offset):
+        buf = torch.zeros((num_pages, page_stride), dtype=torch.uint8)
+        all_codes = torch.randint(0, 256, (num_pages, page_slots, 448), dtype=torch.uint8, generator=gen)
+        # Keep finite non-NaN codes for clear mismatch detection across pages/pools.
+        all_codes = torch.where((all_codes & 0x7F) == 0x7F, torch.zeros_like(all_codes), all_codes)
+        all_rope = (torch.arange(num_pages * page_slots * 64, dtype=torch.float32) * 0.01 + seed_offset).reshape(
+            num_pages, page_slots, 64).bfloat16()
+        all_scales = torch.randint(120, 134, (num_pages, page_slots, 8), dtype=torch.uint8, generator=gen)
+        for pg in range(num_pages):
+            rec = buf[pg, :scale_offset].view(page_slots, 576)
+            rec[:, :448] = all_codes[pg]
+            rec[:, 448:] = all_rope[pg].view(torch.uint8)
+            buf[pg, scale_offset:scale_offset + page_slots * 8] = all_scales[pg].reshape(-1)
+        return buf, all_codes, all_scales, all_rope
+
+    win_buf, win_c, win_s, win_r = _make_pool(1.0)
+    cmp_buf, cmp_c, cmp_s, cmp_r = _make_pool(100.0)
+    # Poison page 0 slot 0 of cmp_pool with NaN scale (255) to verify invalid
+    # sparse indices (-1 / >= max_cmp) never alias page 0 slot 0 or leak NaNs.
+    cmp_buf[0, scale_offset:scale_offset + 8] = 255
+    cmp_s[0, 0, :] = 255
+
+    tile_rows = 16
+    win_start = 3  # Page-last slot (page_idx=0 slot=3), crosses into page_idx=1 and page_idx=2 (-1).
+    win_count = 6
+    valid_count = 14  # Rows 14..15 are tail zeros.
+    ori_tbl_h = torch.tensor([1, 0, -1], dtype=torch.int32)
+    cmp_tbl_h = torch.tensor([2, 1, 0], dtype=torch.int32)
+    max_cmp = 11  # Logical positions 0..10 valid; 11 is OOB.
+    # 8 sparse indices for rows 6..13:
+    #  2, 3 -> contiguous run inside cmp_tbl[0]=page 2, slots 2..3
+    #  4    -> crosses page boundary to cmp_tbl[1]=page 1, slot 0
+    #  -1   -> invalid negative index -> exact 0.0
+    #  11   -> OOB (>= max_cmp) -> exact 0.0
+    #  9, 10 -> contiguous run in cmp_tbl[2]=page 0, slots 1..2 (avoiding poisoned slot 0)
+    #  1    -> non-contiguous hop back to cmp_tbl[0]=page 2, slot 1
+    cmp_idx_h = torch.tensor([2, 3, 4, -1, 11, 9, 10, 1], dtype=torch.int32)
+
+    exp_rows = []
+    for r in range(tile_rows):
+        if r >= valid_count:
+            exp_rows.append(torch.zeros((1, 512), dtype=torch.bfloat16))
+        elif r < win_count:
+            pos = win_start + r
+            pg_idx, sl = divmod(pos, page_slots)
+            pg = int(ori_tbl_h[pg_idx]) if pg_idx < len(ori_tbl_h) else -1
+            if pg < 0:
+                exp_rows.append(torch.zeros((1, 512), dtype=torch.bfloat16))
+            else:
+                exp_rows.append(_dequant_e4m3_ref(win_c[pg, sl:sl + 1], win_s[pg, sl:sl + 1], win_r[pg, sl:sl + 1]))
+        else:
+            picked = int(cmp_idx_h[r - win_count])
+            if picked < 0 or picked >= max_cmp:
+                exp_rows.append(torch.zeros((1, 512), dtype=torch.bfloat16))
+            else:
+                pg_idx, sl = divmod(picked, page_slots)
+                pg = int(cmp_tbl_h[pg_idx]) if pg_idx < len(cmp_tbl_h) else -1
+                if pg < 0:
+                    exp_rows.append(torch.zeros((1, 512), dtype=torch.bfloat16))
+                else:
+                    exp_rows.append(_dequant_e4m3_ref(cmp_c[pg, sl:sl + 1], cmp_s[pg, sl:sl + 1], cmp_r[pg, sl:sl + 1]))
+    expected_scfa = torch.cat(exp_rows, dim=0)
+
+    win_dev = win_buf.reshape(-1).view(torch.int64).npu()
+    cmp_dev = cmp_buf.reshape(-1).view(torch.int64).npu()
+    out_scfa = torch.full((tile_rows, 512), -77, device=DEVICE, dtype=torch.bfloat16)
+    _dequant_rows_kernel[(1, )](win_dev, cmp_dev, ori_tbl_h.npu(), cmp_tbl_h.npu(),
+                                cmp_idx_h.npu(), out_scfa, 0, win_start, win_count, valid_count, len(ori_tbl_h),
+                                len(cmp_tbl_h), max_cmp, 1, tile_rows, 832, page_stride, scale_offset, page_slots, 64,
+                                enable_legacy_insert_load_store_for_mix_cv=True, enable_auto_bind_sub_block=False,
+                                disable_auto_cv_work_space_manage=True, disable_auto_inject_block_sync=True)
+    torch.testing.assert_close(out_scfa.cpu(), expected_scfa, rtol=0, atol=0, equal_nan=True)
+
+    # Case 3: contiguous CFA mode (`has_indices=0`) with cross-page bursts and
+    # `max_cmp` clamp smaller than `count - win_count` (must zero rows >= max_cmp).
+    cfa_win_count = 3
+    cfa_max_cmp = 6
+    cfa_count = 13  # Requests 10 cmp rows, only 6 valid (rows 9..15 must be zero).
+    cfa_cmp_tbl = torch.tensor([1, 2], dtype=torch.int32)
+    exp_cfa = []
+    for r in range(tile_rows):
+        if r >= cfa_count:
+            exp_cfa.append(torch.zeros((1, 512), dtype=torch.bfloat16))
+        elif r < cfa_win_count:
+            pg = int(ori_tbl_h[0])
+            exp_cfa.append(_dequant_e4m3_ref(win_c[pg, r:r + 1], win_s[pg, r:r + 1], win_r[pg, r:r + 1]))
+        else:
+            pos = r - cfa_win_count
+            if pos >= cfa_max_cmp:
+                exp_cfa.append(torch.zeros((1, 512), dtype=torch.bfloat16))
+            else:
+                pg_idx, sl = divmod(pos, page_slots)
+                pg = int(cfa_cmp_tbl[pg_idx])
+                exp_cfa.append(_dequant_e4m3_ref(cmp_c[pg, sl:sl + 1], cmp_s[pg, sl:sl + 1], cmp_r[pg, sl:sl + 1]))
+    expected_cfa = torch.cat(exp_cfa, dim=0)
+
+    out_cfa = torch.full((tile_rows, 512), -55, device=DEVICE, dtype=torch.bfloat16)
+    _dequant_rows_kernel[(1, )](win_dev, cmp_dev, ori_tbl_h.npu(), cfa_cmp_tbl.npu(),
+                                ori_tbl_h.npu(), out_cfa, 0, 0, cfa_win_count, cfa_count, len(ori_tbl_h),
+                                len(cfa_cmp_tbl), cfa_max_cmp, 0, tile_rows, 832, page_stride, scale_offset, page_slots,
+                                64, enable_legacy_insert_load_store_for_mix_cv=True, enable_auto_bind_sub_block=False,
+                                disable_auto_cv_work_space_manage=True, disable_auto_inject_block_sync=True)
+    torch.testing.assert_close(out_cfa.cpu(), expected_cfa, rtol=0, atol=0, equal_nan=True)
+
+
+@triton.jit
+def _mmad_l1_nz_kernel(A_ptr, B_ptr, Out_ptr, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+                       TRANSPOSE_B: tl.constexpr, IS_BF16: tl.constexpr):
+    IN_TY: tl.constexpr = tl.bfloat16 if IS_BF16 else tl.int8
+    ACC_TY: tl.constexpr = tl.float32 if IS_BF16 else tl.int32
+    C0: tl.constexpr = 16 if IS_BF16 else 32
+    with al.scope(core_mode="cube"):
+        a_l1 = tle.dsa.alloc([K // C0, M // 16, 16, C0], IN_TY, tle.dsa.ascend.L1)
+        if TRANSPOSE_B:
+            b_l1 = tle.dsa.alloc([K // C0, N // 16, 16, C0], IN_TY, tle.dsa.ascend.L1)
+        else:
+            b_l1 = tle.dsa.alloc([N // C0, K // 16, 16, C0], IN_TY, tle.dsa.ascend.L1)
+        c_l0 = tle.dsa.alloc([N // 16, M // 16, 16, 16], ACC_TY, tle.dsa.ascend.L0C)
+        _nd2nz(A_ptr, a_l1, M, K, K, M)
+        if TRANSPOSE_B:
+            _nd2nz(B_ptr, b_l1, N, K, K, N)
+        else:
+            _nd2nz(B_ptr, b_l1, K, N, N, K)
+        tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
+        tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
+        res = tle.dsa.ascend.mmad_l1(tle.dsa.to_tensor(a_l1, writable=False), tle.dsa.to_tensor(b_l1, writable=False),
+                                     tle.dsa.to_tensor(c_l0, writable=True), init=True, transpose_b=TRANSPOSE_B,
+                                     keep_l0c=True)
+        tle.dsa.to_buffer(res, bind_buffer=c_l0)
+        if IS_BF16:
+            tle_raw.call("ascend_fixpipe_l0c2gm", Out_ptr, tle.dsa.to_tensor(c_l0, writable=False), N, M, M, N,
+                         QUANT_MODE_F322BF16, 0, 1, 0, 0, False, 0, False)
+        else:
+            tle_raw.call("ascend_fixpipe_l0c2gm", Out_ptr, tle.dsa.to_tensor(c_l0, writable=False), N, M, M, N,
+                         QUANT_MODE_NO_QUANT, 0, 1, 0, 0, False, 0, False)
+        tle.dsa.tile_pipe_barrier(TILE_PIPE_FIX)
+
+
+def test_mmad_l1_nz_double_buffered():
+    if not hasattr(tle.dsa.ascend, "mmad_l1"):
+        return
+    gen = torch.Generator().manual_seed(202619)
+    # INT8 K=512 exercises 2-step L0A/L0B ping-pong in lower_mmad_l1_nz on CANN >= 9.2.
+    a_i8 = torch.randint(-32, 32, (64, 512), dtype=torch.int8, generator=gen)
+    b_t = torch.randint(-32, 32, (128, 512), dtype=torch.int8, generator=gen)
+    out_t = torch.empty((64, 128), dtype=torch.int32, device=DEVICE)
+    _mmad_l1_nz_kernel[(1, )](a_i8.to(DEVICE), b_t.to(DEVICE), out_t, 64, 128, 512, True, False, num_warps=1,
+                              enable_legacy_insert_load_store_for_mix_cv=True, multibuffer=False)
+    np.testing.assert_array_equal(out_t.cpu().numpy(), a_i8.numpy().astype(np.int32) @ b_t.numpy().astype(np.int32).T)
+
+    b_nt = torch.randint(-32, 32, (512, 128), dtype=torch.int8, generator=gen)
+    out_nt = torch.empty((64, 128), dtype=torch.int32, device=DEVICE)
+    _mmad_l1_nz_kernel[(1, )](a_i8.to(DEVICE), b_nt.to(DEVICE), out_nt, 64, 128, 512, False, False, num_warps=1,
+                              enable_legacy_insert_load_store_for_mix_cv=True, multibuffer=False)
+    np.testing.assert_array_equal(out_nt.cpu().numpy(), a_i8.numpy().astype(np.int32) @ b_nt.numpy().astype(np.int32))
+
+    # BF16 K=64 + 4D L0C F322BF16 Fixpipe writeback.
+    a_bf = (torch.randint(-31, 32, (64, 64), generator=gen) / 32).bfloat16()
+    b_bf = (torch.randint(-31, 32, (128, 64), generator=gen) / 32).bfloat16()
+    out_bf = torch.empty((64, 128), dtype=torch.bfloat16, device=DEVICE)
+    _mmad_l1_nz_kernel[(1, )](a_bf.to(DEVICE), b_bf.to(DEVICE), out_bf, 64, 128, 64, True, True, num_warps=1,
+                              enable_legacy_insert_load_store_for_mix_cv=True, multibuffer=False)
+    torch.testing.assert_close(out_bf.cpu(), (a_bf.float() @ b_bf.float().T).bfloat16(), rtol=0, atol=0)
+
+
 def main():
     test_cube_custom_op_validation()
+    test_dequant_e4m3_rows()
     test_parse_linalg_metadata_deduplicates_bitcodes()
     test_cube_s8_gemm_and_fixpipe_modes()
     test_cube_block_ptr_gm_abi()
@@ -494,6 +775,7 @@ def main():
     test_cube_paged_pv_transpose()
     test_mix_cv_cube_and_vector()
     test_fixpipe_back_to_back_pipelined()
+    test_mmad_l1_nz_double_buffered()
     print("[PASS] cube_native_ops correctness")
     if "--bench" in sys.argv:
         bench_cube_s8_gemm()

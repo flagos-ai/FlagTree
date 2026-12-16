@@ -702,6 +702,7 @@ _FIXPIPE_SPEC_BY_SRC_AND_QUANT = {
     (tl.int32, 0): ("s32_noquant", tl.int32),
     (tl.int32, 11): ("s32_deqf16", tl.float16),
     (tl.float32, 0): ("f32_noquant", tl.float32),
+    (tl.float32, 16): ("f32_to_bf16", tl.bfloat16),
 }
 
 _ND2NZ_ARG_TYPES = {
@@ -799,7 +800,7 @@ def _validate_mmad(op_name, expected_out_dtype, isBias, fmOffset, enSsparse, enW
                    cmatrixSource, cmatrixInitVal, out):
     assert out is not None, f"{op_name} requires an L0C out buffer"
     rank = len(out.shape)
-    assert 1 <= rank <= 3, f"{op_name} supports 1D..3D L0C tensors, got {rank}D"
+    assert 1 <= rank <= 4, f"{op_name} supports 1D..4D L0C tensors, got {rank}D"
     out_dtype = _element_dtype(out)
     assert out_dtype == expected_out_dtype, f"{op_name} requires {expected_out_dtype} L0C out, got {out_dtype}"
     for val, name in ((isBias, "isBias"), (kDirectionAlign, "kDirectionAlign"), (cmatrixSource, "cmatrixSource"),
@@ -928,7 +929,7 @@ class fixpipe_l0c2gm:
                  dstNdStride, reluEn, unitFlag, isChannelSplit):
         dst_rank = _gm_ptr_rank(dst, "dst", "fixpipe_l0c2gm")
         src_rank = len(src.shape)
-        assert 1 <= src_rank <= 3, f"fixpipe_l0c2gm supports 1D..3D L0C sources, got {src_rank}D"
+        assert 1 <= src_rank <= 4, f"fixpipe_l0c2gm supports 1D..4D L0C sources, got {src_rank}D"
         src_dtype = _element_dtype(src)
         assert isinstance(quantPre, int) and not isinstance(quantPre, bool), (
             f"fixpipe_l0c2gm requires compile-time QuantMode integer quantPre, got {quantPre!r}")
@@ -945,3 +946,113 @@ class fixpipe_l0c2gm:
         self.arg_type.update(_FIXPIPE_ARG_TYPES)
         self.symbol = f"custom_fixpipe_l0c2gm_{suffix}_d{dst_rank}_s{src_rank}"
         self.bitcode = CUSTOM_OPS_BITCODE
+
+
+def _check_gm_tile(value, dtype, shape, name):
+    ty = value.dtype
+    if not ty.is_ptr() or not ty.element_ty.is_block() or _element_dtype(value) != dtype:
+        raise TypeError(f"{name} requires a {dtype} block pointer, got {ty}")
+    actual = ty.element_ty.shape
+    if len(actual) != 2 or any(want is not None and got != want for got, want in zip(actual, shape)):
+        raise ValueError(f"{name} requires a {shape} block, got {actual}")
+
+
+@al.register_custom_op
+class dequant_e4m3_ue8m0_rows:
+    """Gather and dequantize a paged E4M3FN+UE8M0 KV cache tile into GM BF16.
+
+    Resolves `(page, slot, run)` directly from live read-only block tables and
+    optional sparse indices (`has_indices != 0`). The caller supplies the 2D UB
+    BF16 scratch tile of shape [rows, 832] fitting in 192 KiB, where rows is a
+    positive multiple of 8.
+    """
+
+    core = al.CORE.VECTOR
+    pipe = al.PIPE.PIPE_MTE3
+    mode = al.MODE.SIMD
+
+    def __init__(self, win_pool, cmp_pool, ori_table, cmp_table, cmp_indices, first_row: tl.int64, win_start: tl.int64,
+                 win_count: tl.int64, count: tl.int64, ori_cols: tl.int64, cmp_cols: tl.int64, max_cmp: tl.int64,
+                 has_indices: tl.int64, page_stride: tl.int64, record_bytes: tl.int64, scale_offset: tl.int64,
+                 page_slots: tl.int64, dst, scratch):
+        for name, pool in (("win_pool", win_pool), ("cmp_pool", cmp_pool)):
+            _check_gm_tile(pool, tl.int64, (None, 1), name)
+        for name, tbl in (("ori_table", ori_table), ("cmp_table", cmp_table), ("cmp_indices", cmp_indices)):
+            _check_gm_tile(tbl, tl.int32, (None, 1), name)
+        if _element_dtype(scratch) != tl.bfloat16 or len(scratch.shape) != 2:
+            raise TypeError("dequant_e4m3_ue8m0_rows requires a 2D BF16 scratch tile")
+        rows, cols = scratch.type.shape
+        if cols != 832 or rows <= 0 or rows % 8 or rows * cols * 2 > 192 * 1024:
+            raise ValueError(f"expected [8*k, 832] BF16 scratch fitting in 192 KiB, got [{rows}, {cols}]")
+        _check_gm_tile(dst, tl.bfloat16, (rows, 512), "dst")
+        # The vector repeat stride is fixed at 18 DMA blocks per 576-byte record.
+        if not all(type(v) is int for v in (record_bytes, page_slots, scale_offset, page_stride)):
+            raise ValueError("dequant_e4m3_ue8m0_rows requires constant page geometry")
+        if record_bytes != 576 or page_slots <= 0:
+            raise ValueError(f"expected 576 bytes per record and positive page_slots, got {record_bytes}, {page_slots}")
+        if scale_offset < page_slots * record_bytes or page_stride < scale_offset + page_slots * 8:
+            raise ValueError(f"invalid scale_offset={scale_offset} or page_stride={page_stride} for {page_slots} slots")
+        self.symbol = "custom_dequant_e4m3_ue8m0_rows_bf16"
+        self.bitcode = CUSTOM_OPS_BITCODE
+
+
+def lower_mmad_l1_nz(a, b, acc, clear, m, k, n, transpose_b, semantic):
+    """Lower packed 4D NZ mmad_l1(keep_l0c=True) via native LoadData + MMAD.
+
+    Used on Ascend 910B with CANN >= 9.2 where BiShengIR NormalizeMatmul rejects
+    hivm.hir.mmadL1 on reused, subviewed L1 allocations. Uses L0A/L0B ping-pong
+    double buffering (32 KiB halves, events 4 and 5) whenever k_blocks exceeds
+    one 32 KiB half, and single-bank staging (offset 0, event 4) otherwise.
+    """
+    builder = semantic.builder
+    is_int8 = a.dtype == tl.int8
+    if is_int8 and not transpose_b and n % 32 != 0:
+        raise ValueError(f"lower_mmad_l1_nz requires n divisible by 32 for non-transposed INT8 B, got n={n}")
+    c0 = 32 if is_int8 else 16
+    m_blocks, n_blocks = m // 16, n // 16
+    k_blocks = k // c0
+    half_chunk = 32 * 1024 // (512 * max(m_blocks, n_blocks))
+    if half_chunk <= 0:
+        raise ValueError(f"lower_mmad_l1_nz tile ({m}x{n}) exceeds 32 KiB L0 operand bank")
+    chunk = min(k_blocks, half_chunk)
+    steps = (k_blocks + chunk - 1) // chunk
+    pipe_m, pipe_mte1, pipe_fix = 0, 2, 5
+    # Reserve events 4 and 5 (CommonIR EventID supports 0..5) only between M,
+    # MTE1, and FIX. Callers schedule GM-to-L1 transfers independently on MTE2.
+    base_event = 4
+
+    def sync(src, dst, event=base_event):
+        builder.create_tile_set_flag(src, dst, event)
+        builder.create_tile_wait_flag(src, dst, event)
+
+    sync(pipe_fix, pipe_m)
+    sync(pipe_m, pipe_mte1)
+    for step, start in enumerate(range(0, k_blocks, chunk)):
+        count = min(chunk, k_blocks - start)
+        bank = step & 1 if steps >= 2 else 0
+        ev = base_event + bank
+        l0_off = bank * (32 * 1024)
+        if step >= 2:
+            builder.create_tile_wait_flag(pipe_m, pipe_mte1, ev)
+        for row in range(m_blocks):
+            al.custom("load_data_l12l0a", l0_off + row * count * 512, a, start * m_blocks + row, 0, m_blocks, False,
+                      count, 0, 0, _semantic=semantic)
+        if transpose_b:
+            al.custom("load_data_l12l0b", l0_off, b, start * n_blocks, 0, 1, False, n_blocks * count, 0, 0,
+                      _semantic=semantic)
+        else:
+            for col in range(count):
+                al.custom("load_data_l12l0b_transpose", l0_off + col * n_blocks * 512, b, start + col, n // 32,
+                          k_blocks, 1, 0, 0, _semantic=semantic)
+        sync(pipe_mte1, pipe_m, ev)
+        acc = al.custom("mmad_s8" if is_int8 else "mmad_bf16", l0_off, l0_off, m, n, count * c0, False, 0, False, False,
+                        False, 0, False, False, clear if step == 0 else False, out=acc, _semantic=semantic)
+        if steps >= 2:
+            builder.create_tile_set_flag(pipe_m, pipe_mte1, ev)
+    if steps >= 2:
+        builder.create_tile_wait_flag(pipe_m, pipe_mte1, base_event)
+        builder.create_tile_wait_flag(pipe_m, pipe_mte1, base_event + 1)
+    else:
+        sync(pipe_m, pipe_mte1)
+    sync(pipe_m, pipe_fix)
+    return acc

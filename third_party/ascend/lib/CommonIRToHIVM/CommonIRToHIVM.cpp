@@ -1369,6 +1369,127 @@ static bool areEquivalentMemRefs(Value a, Value b) {
          svA.getMixedStrides() == svB.getMixedStrides();
 }
 
+// BiShengIR >= 2.0 (CANN 9.2.1) lowers materialize_in_destination back to a
+// copy, which cannot target L0C. Keep an explicit CC allocation on both sides
+// of MMAD and Fixpipe when the tensor views refer to a private, non-aliased
+// buffer.
+static bool isPrivateL0C(Value buffer) {
+  // Before TritonToLinalg, custom operands still require ranked tensors.
+  auto alloc = buffer.getDefiningOp<memref::AllocOp>();
+  if (!alloc || !alloc->getParentOfType<func::FuncOp>())
+    return false;
+  auto space = dyn_cast_or_null<hivm::AddressSpaceAttr>(
+      alloc.getType().getMemorySpace());
+  if (!space || space.getAddressSpace() != hivm::AddressSpace::L0C)
+    return false;
+  return llvm::all_of(buffer.getUsers(), [](Operation *user) {
+    return isa<bufferization::ToTensorOp,
+               bufferization::MaterializeInDestinationOp, hivm::CustomOp,
+               memref::DeallocOp>(user);
+  });
+}
+
+static bool touchesBetween(Value buffer, Operation *first, Operation *last) {
+  if (first->getBlock() != last->getBlock())
+    return true;
+  for (Operation *user : buffer.getUsers()) {
+    auto *op = first->getBlock()->findAncestorOpInBlock(*user);
+    if (op && op != first && op != last && first->isBeforeInBlock(op) &&
+        op->isBeforeInBlock(last))
+      return true;
+  }
+  return false;
+}
+
+struct BindMmadToL0C
+    : public OpRewritePattern<bufferization::MaterializeInDestinationOp> {
+  using OpRewritePattern<
+      bufferization::MaterializeInDestinationOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(bufferization::MaterializeInDestinationOp store,
+                                PatternRewriter &rewriter) const override {
+    Value dst = store.getDest();
+    if (store->getNumResults() || !isPrivateL0C(dst))
+      return failure();
+    SmallVector<hivm::CustomOp> chain;
+    Value value = store.getSource();
+    while (auto op = value.getDefiningOp<hivm::CustomOp>()) {
+      auto symbol = op->getAttrOfType<StringAttr>("symbol");
+      if (!symbol ||
+          !(symbol.getValue().starts_with("custom_mmad_s8_r") ||
+            symbol.getValue().starts_with("custom_mmad_bf16_r")) ||
+          !value.hasOneUse() || op->getNumResults() != 1 ||
+          op->getBlock() != store->getBlock())
+        return failure();
+      auto dps = cast<DestinationStyleOpInterface>(op.getOperation());
+      if (dps.getNumDpsInits() != 1 ||
+          dps.getDpsInitOperand(0)->getOperandNumber() + 1 !=
+              op->getNumOperands())
+        return failure();
+      value = dps.getDpsInitOperand(0)->get();
+      chain.push_back(op);
+    }
+    auto init = value.getDefiningOp<bufferization::ToTensorOp>();
+    if (chain.empty() || !init || !value.hasOneUse() ||
+        getToTensorBuffer(init) != dst || !init.getWritable() ||
+        touchesBetween(dst, init, store))
+      return failure();
+    for (auto op : llvm::reverse(chain)) {
+      rewriter.setInsertionPoint(op);
+      SmallVector<Value> operands(op->getOperands());
+      operands.back() = dst;
+      OperationState state(op.getLoc(), op->getName(), operands, TypeRange{},
+                           op->getAttrs());
+      rewriter.create(state);
+    }
+    rewriter.eraseOp(store);
+    for (auto op : chain)
+      rewriter.eraseOp(op);
+    if (init->use_empty())
+      rewriter.eraseOp(init);
+    return success();
+  }
+};
+
+struct ReadFixpipeFromL0C : public OpRewritePattern<hivm::CustomOp> {
+  using OpRewritePattern<hivm::CustomOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(hivm::CustomOp op,
+                                PatternRewriter &rewriter) const override {
+    auto symbol = op->getAttrOfType<StringAttr>("symbol");
+    if (!symbol || !symbol.getValue().starts_with("custom_fixpipe_l0c2gm_") ||
+        op->getNumOperands() < 2 || op->getNumResults())
+      return failure();
+    auto view = op->getOperand(1).getDefiningOp<bufferization::ToTensorOp>();
+    if (!view)
+      return failure();
+    Value src = getToTensorBuffer(view);
+    if (!isPrivateL0C(src))
+      return failure();
+    // A tile may feed multiple Fixpipes in nested loops. A read-only
+    // sequence after the last writer keeps the same allocation throughout.
+    auto *scope = view->getBlock()->findAncestorOpInBlock(*op);
+    if (!scope)
+      return failure();
+    for (auto *user : src.getUsers()) {
+      auto *other = view->getBlock()->findAncestorOpInBlock(*user);
+      if (!other || other == view || other->isBeforeInBlock(view) ||
+          scope->isBeforeInBlock(other))
+        continue;
+      auto read = dyn_cast<hivm::CustomOp>(user);
+      if (!read || read->getNumOperands() < 2 || read->getOperand(1) != src ||
+          !read->getAttrOfType<StringAttr>("symbol") ||
+          !read->getAttrOfType<StringAttr>("symbol").getValue().starts_with(
+              "custom_fixpipe_l0c2gm_"))
+        return failure();
+    }
+    rewriter.modifyOpInPlace(op, [&] { op->setOperand(1, src); });
+    if (view->use_empty())
+      rewriter.eraseOp(view);
+    return success();
+  }
+};
+
 /// Fold self-copies where a DPS op (e.g. `hivm.hir.custom`) already takes
 /// `bufferization.to_tensor %dst` as its DPS init operand and the caller
 /// writes its tensor result back to `%dst` via `tle.dsa.to_buffer`:
@@ -1403,9 +1524,20 @@ struct FoldInPlaceSelfCopyPattern : public OpRewritePattern<hivm::CopyOp> {
     if (resIdx >= dpsOp.getNumDpsInits())
       return failure();
 
-    auto toTensorOp = dpsOp.getDpsInitOperand(resIdx)
-                          ->get()
-                          .getDefiningOp<bufferization::ToTensorOp>();
+    // A sequence of MMADs can accumulate into a single L0C tile before
+    // the caller binds the last result. Follow only single-use MMAD edges.
+    Value initial = dpsOp.getDpsInitOperand(resIdx)->get();
+    while (auto prev = initial.getDefiningOp<hivm::CustomOp>()) {
+      auto symbol = prev->getAttrOfType<StringAttr>("symbol");
+      if (!symbol || !symbol.getValue().starts_with("custom_mmad_") ||
+          !initial.hasOneUse() || prev->getBlock() != copyOp->getBlock())
+        return failure();
+      auto producer = cast<DestinationStyleOpInterface>(prev.getOperation());
+      if (producer.getNumDpsInits() != 1)
+        return failure();
+      initial = producer.getDpsInitOperand(0)->get();
+    }
+    auto toTensorOp = initial.getDefiningOp<bufferization::ToTensorOp>();
     if (!toTensorOp ||
         !areEquivalentMemRefs(getToTensorBuffer(toTensorOp), dst))
       return failure();
@@ -1657,8 +1789,8 @@ void CommonIRToHIVMPass::runOnOperation() {
   module->walk([&](UnrealizedConversionCastOp c) { casts.push_back(c); });
   reconcileUnrealizedCasts(casts);
 
-  APPLY_REWRITE_PATTERN(FoldStagingCopyPattern);
   APPLY_REWRITE_PATTERN(FoldInPlaceSelfCopyPattern);
+  APPLY_REWRITE_PATTERN(BindMmadToL0C, ReadFixpipeFromL0C);
 
   // Infer mix_mode when TritonToLinalg defaulted to "aiv" (e.g. kernels using
   // explicit CUBE scopes, CUBE custom ops, or L1/L0C allocations without
@@ -1708,6 +1840,8 @@ void CommonIRToHIVMPass::runOnOperation() {
                                                   hasVector ? "mix" : "aic"));
     }
   });
+
+  APPLY_REWRITE_PATTERN(FoldStagingCopyPattern);
 }
 
 std::unique_ptr<OperationPass<ModuleOp>>
