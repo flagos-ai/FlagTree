@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-# FlagMega GPU tests against this FlagTree revision, on NVIDIA and AMD.
+# FlagMega device tests against this FlagTree revision, on NVIDIA, AMD and Ascend.
 # The build fetches the pinned FlagMega source into third_party/flagmega.
 
 name: FlagMega-Test
@@ -73,4 +73,18 @@ jobs:
       flagtree-build-command: |
         source ~/env-3.6.sh
         FLAGTREE_BACKEND=amd PIP_CONSTRAINT=/dev/null MAX_JOBS=32 \
+          python3 -m pip install . --no-build-isolation -v
+
+  ascend:
+    if: ${{ github.repository == 'flagos-ai/flagtree' &&
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    uses: ./.github/workflows/template-flagmega-test.yml
+    with:
+      runner: ascend3.5-910c-py312
+      backend: ascend
+      gpu-env-var: ASCEND_RT_VISIBLE_DEVICES
+      gpu-workers-per-device: 1
+      flagtree-build-command: |
+        FLAGTREE_BACKEND=ascend PIP_CONSTRAINT=/dev/null MAX_JOBS=32 \
+          TRITON_APPEND_CMAKE_ARGS="${TRITON_APPEND_CMAKE_ARGS:-} -DASCEND_CUSTOM_OPS_ARCH_FAMILIES=c220" \
           python3 -m pip install . --no-build-isolation -v

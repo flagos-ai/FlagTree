@@ -812,13 +812,13 @@ def get_common_bishengir_compile_options(metadata):
 
 
 @functools.lru_cache()
-def _supports_full_row_copy_inlining(compiler_path):
+def _supports_bishengir_option(compiler_path, option):
     try:
         result = subprocess.run([compiler_path, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                 timeout=10, check=False)
     except (OSError, subprocess.SubprocessError):
         return False
-    return result.returncode == 0 and "--enable-lib-call-no-inline" in result.stdout
+    return result.returncode == 0 and option in result.stdout
 
 
 def _full_row_copy_compile_options(metadata, compiler_path):
@@ -827,7 +827,7 @@ def _full_row_copy_compile_options(metadata, compiler_path):
     # loads; other kernels retain the NPU compiler's default inlining policy.
     if (metadata.get("has_full_row_copy", False) and metadata["target"].arch.startswith("Ascend950")
             and metadata.get("mix_mode") == "aiv" and metadata.get("parallel_mode") == "simd"
-            and _supports_full_row_copy_inlining(compiler_path)):
+            and _supports_bishengir_option(compiler_path, "--enable-lib-call-no-inline")):
         return ["--enable-lib-call-no-inline=false"]
     return []
 
@@ -1194,8 +1194,6 @@ def linalg_to_bin_enable_npu_compile_A2_A3(linalg: str, metadata, opt):
             f"--enable-auto-bind-sub-block={get_auto_bind_sub_block_option(metadata)}",
         ]
 
-        _compile_option_list += [f"--enable-optimized-metaop=false"]
-
         if _is_ascend_sanitizer_enabled():
             _compile_option_list += ["--enable-sanitizer=true"]
         if not _is_debug_line_info_disabled():
@@ -1296,6 +1294,8 @@ def linalg_to_bin_enable_npu_compile_A2_A3(linalg: str, metadata, opt):
                 bishengir_hivm_opt,
                 "--enable-triton-kernel-compile=true",
             ]
+            if _supports_bishengir_option(npu_compiler_path, "--enable-optimized-metaop"):
+                _compile_option_list.append("--enable-optimized-metaop=false")
 
         if opt.debug:
             _compile_option_list += ["--mlir-print-ir-after-failure"]

@@ -15,24 +15,25 @@ from triton.backends.ascend import compiler
     (True, "Ascend950PR_9579", "aiv", "simt", False),
 ])
 def test_full_row_copy_inlining_scope(monkeypatch, marked, arch, mode, parallel, expected):
-    monkeypatch.setattr(compiler, "_supports_full_row_copy_inlining", lambda _path: True)
+    monkeypatch.setattr(compiler, "_supports_bishengir_option", lambda _path, _option: True)
     metadata = dict(has_full_row_copy=marked, target=SimpleNamespace(arch=arch), mix_mode=mode, parallel_mode=parallel)
     assert compiler._full_row_copy_compile_options(
         metadata, "/compiler") == (["--enable-lib-call-no-inline=false"] if expected else [])
 
 
-@pytest.mark.parametrize("status,output,supported", [(0, "--enable-lib-call-no-inline", True), (0, "", False),
-                                                     (1, "--enable-lib-call-no-inline", False)])
-def test_compiler_option_probe(monkeypatch, status, output, supported):
-    compiler._supports_full_row_copy_inlining.cache_clear()
+@pytest.mark.parametrize("option", ["--enable-lib-call-no-inline", "--enable-optimized-metaop"])
+@pytest.mark.parametrize("status,advertised,supported", [(0, True, True), (0, False, False), (1, True, False)])
+def test_compiler_option_probe(monkeypatch, option, status, advertised, supported):
+    compiler._supports_bishengir_option.cache_clear()
+    output = option if advertised else ""
     monkeypatch.setattr(compiler.subprocess, "run",
                         lambda *_args, **_kwargs: SimpleNamespace(returncode=status, stdout=output))
-    assert compiler._supports_full_row_copy_inlining("/compiler") == supported
-    compiler._supports_full_row_copy_inlining.cache_clear()
+    assert compiler._supports_bishengir_option("/compiler", option) == supported
+    compiler._supports_bishengir_option.cache_clear()
 
 
 def test_probe_failure_keeps_default(monkeypatch):
-    compiler._supports_full_row_copy_inlining.cache_clear()
+    compiler._supports_bishengir_option.cache_clear()
 
     def fail(*_args, **_kwargs):
         raise subprocess.TimeoutExpired("/compiler", 10)
@@ -41,7 +42,7 @@ def test_probe_failure_keeps_default(monkeypatch):
     metadata = dict(has_full_row_copy=True, target=SimpleNamespace(arch="Ascend950PR"), mix_mode="aiv",
                     parallel_mode="simd")
     assert compiler._full_row_copy_compile_options(metadata, "/compiler") == []
-    compiler._supports_full_row_copy_inlining.cache_clear()
+    compiler._supports_bishengir_option.cache_clear()
 
 
 @pytest.mark.parametrize("attrs,expected", [("tt.full_row_copy", True), ("tt.full_row_copy_extra", False), ("", False)])
