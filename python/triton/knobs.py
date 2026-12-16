@@ -684,6 +684,10 @@ class musa_knobs(base_knobs):
 class ppu_knobs(base_knobs):
     disable_ppu_llc_opt: env_bool = env_bool("DISABLE_PPU_LLC_OPT")
     ppu_llc_options: env_opt_str = env_opt_str("PPU_LLC_OPTIONS")
+    # flagtree pipeline enhance: the TTGIR pipelining fixes (PPUBackend._add_assign_latencies).
+    # 0 restores this backend's upstream passes; the HGGCOptions fields stay,
+    # so operator num_stages rules that key off them are unaffected.
+    pipeline_enhance: env_bool = env_bool("FLAGTREE_PIPELINE_ENHANCE", True)  # flagtree pipeline enhance
     dump_compile_log: env_bool = env_bool("TRITON_DUMP_COMPILE_LOG")
     libdevice_path: env_opt_str = env_opt_str("TRITON_LIBDEVICE_PATH")
 

@@ -35,6 +35,7 @@ from .mthreads import warp_specialize as mthreads_warp_specialize
 from .mthreads import wgmma as mthreads_wgmma
 from .iluvatar import copy as iluvatar_copy
 from .iluvatar import layout as iluvatar_layout
+from .metax import layout as metax_layout
 from triton.compiler.code_generator import flatten_values_to_ir, unflatten_ir_values
 
 from triton.language.core import (
@@ -94,6 +95,8 @@ def set_layout(value, layout, _semantic=None):
         int(getattr(options, "num_ctas", 1)),
     )
     target_encoding = layout.to_ir(_semantic.builder)
+    if tle_semantic.COMMON_IR_ENABLED and hasattr(_semantic.builder, "create_tile_set_layout"):
+        return tl.tensor(_semantic.builder.create_tile_set_layout(value.handle, target_encoding), value.type)
     return tl.tensor(
         _semantic.builder.create_tle_gpu_set_layout(value.handle, target_encoding),
         value.type,
@@ -564,6 +567,7 @@ def alloc(
             raise ValueError("GPU CommonIR alloc does not yet support alias buffers")
     mthreads_auto_sqmma_shared_layout = (mthreads_common.enabled() and storage == tle.smem
                                          and mthreads_wgmma.use_auto_shared_layout(layout, nv_mma_shared_layout))
+    metax_auto_shared_layout = storage == tle.smem and metax_layout.use_auto_shared_layout(layout)
 
     try:
         unwrapped_shape = [tl._unwrap_if_constexpr(dim) for dim in shape]
@@ -634,6 +638,8 @@ def alloc(
                 if iluvatar_copy.enabled():
                     layout, layout_handle = iluvatar_layout.select_default_smem_layout(
                         _semantic.builder, unwrapped_shape, dtype, nv_mma_shared_layout)
+                elif metax_auto_shared_layout:
+                    layout, layout_handle = metax_layout.select_default_smem_layout(_semantic.builder, unwrapped_shape)
                 elif mthreads_auto_sqmma_shared_layout or not nv_mma_shared_layout:
                     layout = tle.swizzled_shared_layout.make_default(rank=len(unwrapped_shape))
                     layout_handle = _semantic.builder.make_swizzled_shared_encoding_attr(
@@ -689,6 +695,8 @@ def alloc(
             )
             if alignment_attr is not None:
                 buffer.handle.set_attr("tle.gpu_alignment", alignment_attr)
+            if metax_auto_shared_layout:
+                buffer.handle.set_attr("metax.auto_shared_layout", _semantic.builder.get_unit_attr())
             if mthreads_auto_sqmma_shared_layout:
                 buffer.handle.set_attr("musa_tle.auto_shared_layout", _semantic.builder.get_unit_attr())
             if init_value is not None and mthreads_common.enabled():
@@ -1604,9 +1612,12 @@ def copy(
     if cache_policy is not None and (is_normcopy or direction != CopyDirection.GM_TO_LOCAL):
         raise ValueError("copy cache_policy is only supported for descriptor-to-shared copies")
     if is_async:
+        backend = getattr(getattr(_semantic.builder, "options", None), "backend_name", None)
+        if backend == "maca" and not tle_semantic.COMMON_IR_ENABLED:
+            raise ValueError("MetaX copy(is_async=True) requires CommonIR")
         if mthreads_enabled:
-            raise ValueError("copy(is_async=True) is currently supported only by the NVIDIA "
-                             "and Iluvatar TLE backends")
+            raise ValueError("copy(is_async=True) is currently supported only by the NVIDIA, Iluvatar, "
+                             "and MetaX (with CommonIR enabled) TLE backends")
         if not is_normcopy or direction != CopyDirection.GM_TO_LOCAL:
             raise ValueError(
                 "copy(is_async=True) supports only a tl.tensor of global pointers copied to a shared-memory "
@@ -1670,8 +1681,12 @@ def copy(
 
         backend = getattr(getattr(_semantic.builder, "options", None), "backend_name", None)
         if is_async:
-            # Only backends with an async global-to-shared lowering support
-            # is_async through CommonIR tile.copy (CUDA and PPU cp.async, Iluvatar SME G2S).
+            if backend == "maca":
+                if other is not None or eviction_policy:
+                    raise ValueError("MetaX async copy supports zero fill and the default eviction policy only")
+                _semantic.builder.create_tile_copy(src.handle, dst.handle, False, is_async,
+                                                   mask=mask.handle if mask is not None else None)
+                return
             if backend not in ("cuda", "corex", "ppu"):
                 raise ValueError("GPU CommonIR copy does not support explicit async transport")
         # Iluvatar and PPU support masked tile.copy for synchronous transfers.
