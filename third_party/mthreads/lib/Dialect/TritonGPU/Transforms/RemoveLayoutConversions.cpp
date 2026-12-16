@@ -296,9 +296,11 @@ class LayoutRematerialization {
 public:
   LayoutRematerialization(FuncOp F, bool duplicableLoadRemat = false,
                           ModuleAxisInfoAnalysis *axisInfo = nullptr,
-                          bool storeLayoutRemat = false)
+                          bool storeLayoutRemat = false,
+                          bool enableEnhance = false)
       : funcOp(F), enableDuplicableLoadRemat(duplicableLoadRemat),
-        enableStoreLayoutRemat(storeLayoutRemat), axisInfoAnalysis(axisInfo) {}
+        enableStoreLayoutRemat(storeLayoutRemat), enableEnhance(enableEnhance),
+        axisInfoAnalysis(axisInfo) {}
 
   // Map the original value to the remat'ed one.
   void addRematValue(Value old, Attribute encoding, Value newV);
@@ -361,6 +363,9 @@ private:
   // rewrites can leave a still-used op in opToDelete. Enables the cleanup()
   // live-use guard; false on the other paths.
   bool enableStoreLayoutRemat;
+  // Gate enhanced rematerialization rules (such as volatile-load guards) behind
+  // FLAGTREE_MUSA_RLC_ENHANCE so the default-OFF path matches upstream main.
+  bool enableEnhance;
   // Address-pattern analysis for the duplicable-load gate (null when the
   // phase is disabled).
   ModuleAxisInfoAnalysis *axisInfoAnalysis;
@@ -393,20 +398,38 @@ void LayoutRematerialization::cleanup() {
 static int64_t getByteCount(Value result, int64_t minElementCount,
                             int64_t minBitWidth);
 
+static bool isMmaDotLayoutAnchor(Operation *op) {
+  auto dotOp = dyn_cast<mlir::triton::DotOpInterface>(op);
+  if (!dotOp)
+    return false;
+  auto resultType = dyn_cast<RankedTensorType>(dotOp.getD().getType());
+  return resultType && resultType.getEncoding() &&
+         isa<MmaEncodingTrait>(resultType.getEncoding());
+}
+
 // Return true if the op is an op with a layout we don't want to change. We will
 // propagate the layout starting from anchor ops.
-bool isLayoutAnchor(Operation *op) {
+bool isLayoutAnchor(Operation *op, bool enableEnhance = true) {
   if (isExplicitLayoutConversion(op))
     return true;
-  if (auto load = dyn_cast<LoadOp>(op); load && load.getIsVolatile())
-    return true;
+  if (enableEnhance)
+    if (auto load = dyn_cast<LoadOp>(op); load && load.getIsVolatile())
+      return true;
   if (isa<DescriptorOpInterface>(op))
     return true;
   if (isa<LoadOp, StoreOp>(op))
     return isExpensiveLoadOrStore(op);
-  if (isa<mlir::triton::DotOpInterface, AtomicRMWOp, AtomicCASOp,
-          triton::nvidia_gpu::TMEMLoadOp>(op))
-    return true;
+  if (enableEnhance) {
+    if (isa<mlir::triton::DotOpInterface, AtomicRMWOp, AtomicCASOp,
+            triton::nvidia_gpu::TMEMLoadOp>(op))
+      return true;
+  } else {
+    if (isMmaDotLayoutAnchor(op))
+      return true;
+    if (isa<DotOp, DotScaledOp, nvidia_gpu::WarpGroupDotOp, AtomicRMWOp,
+            AtomicCASOp, triton::nvidia_gpu::TMEMLoadOp>(op))
+      return true;
+  }
   if (auto gatherOp = dyn_cast<GatherOp>(op))
     return gatherOp.getEfficientLayout();
 
@@ -519,7 +542,7 @@ void LayoutPropagation::initAnchorLayout() {
       if (auto ext = dyn_cast<arith::ExtFOp>(op))
         if (Attribute encoding = getWidenedLoopComputeLayout(ext))
           addAnchor(ext.getResult(), encoding, /*hard=*/true);
-    if (isLayoutAnchor(op)) {
+    if (isLayoutAnchor(op, enableEnhance)) {
       for (auto result : op->getResults()) {
 #ifdef __TLE__
         bool hard = isExplicitLayoutConversion(op);
@@ -3853,11 +3876,12 @@ bool isExpensiveLoadWithAxisInfo(LoadOp loadOp,
   return false;
 }
 
-bool canBeRemat(Operation *op, ModuleAxisInfoAnalysis *axisInfo) {
+bool canBeRemat(Operation *op, ModuleAxisInfoAnalysis *axisInfo,
+                bool enableEnhance = false) {
   if (isExplicitLayoutConversion(op))
     return false;
   if (auto load = dyn_cast<LoadOp>(op))
-    return !load.getIsVolatile() &&
+    return (!enableEnhance || !load.getIsVolatile()) &&
            !(axisInfo ? isExpensiveLoadWithAxisInfo(load, *axisInfo)
                       : isExpensiveLoadOrStore(load));
   if (isa<StoreOp>(op))
@@ -4239,7 +4263,7 @@ LogicalResult LayoutRematerialization::getRematerializableSlice(
     Operation *op = v.getDefiningOp();
     if (!op)
       continue;
-    bool rematerializable = canBeRemat(op, axisInfoAnalysis);
+    bool rematerializable = canBeRemat(op, axisInfoAnalysis, enableEnhance);
     rematerializable |=
         allowDuplicableLoads &&
         isDuplicableLoadInEncoding(op, layout.lookup(v), axisInfoAnalysis);
@@ -5039,7 +5063,9 @@ bool backwardRematerialization(ModuleOp module, bool duplicableLoadRemat) {
   ModuleAxisInfoAnalysis *axisInfo =
       axisInfoAnalysis ? &*axisInfoAnalysis : nullptr;
   module.walk([&](FuncOp funcOp) {
-    LayoutRematerialization layoutRemat(funcOp, duplicableLoadRemat, axisInfo);
+    LayoutRematerialization layoutRemat(funcOp, duplicableLoadRemat, axisInfo,
+                                        /*storeLayoutRemat=*/false,
+                                        /*enableEnhance=*/duplicableLoadRemat);
     changed |= layoutRemat.backwardRematerialization();
     layoutRemat.cleanup();
   });
@@ -5058,7 +5084,8 @@ bool rematerializeStoreLayout(ModuleOp module) {
   module.walk([&](FuncOp funcOp) {
     LayoutRematerialization layoutRemat(funcOp, /*duplicableLoadRemat=*/false,
                                         &axisInfoAnalysis,
-                                        /*storeLayoutRemat=*/true);
+                                        /*storeLayoutRemat=*/true,
+                                        /*enableEnhance=*/true);
     changed |= layoutRemat.rematerializeStoreLayout();
     layoutRemat.cleanup();
   });
@@ -5116,18 +5143,25 @@ bool retargetTleSqmmaStores(ModuleOp module) {
 }
 #endif
 
-void hoistConvert(ModuleOp module) {
+void hoistConvert(ModuleOp module, bool enableEnhance) {
   SmallVector<ConvertLayoutOp> convertOps;
-  module.walk([](FuncOp funcOp) {
-    LayoutRematerialization layoutRemat(funcOp);
+  module.walk([enableEnhance](FuncOp funcOp) {
+    LayoutRematerialization layoutRemat(funcOp, /*duplicableLoadRemat=*/false,
+                                        /*axisInfo=*/nullptr,
+                                        /*storeLayoutRemat=*/false,
+                                        enableEnhance);
     layoutRemat.hoistConvertOnTopOfExtOrBroadcast();
     layoutRemat.cleanup();
 
-    layoutRemat = LayoutRematerialization(funcOp);
+    layoutRemat = LayoutRematerialization(
+        funcOp, /*duplicableLoadRemat=*/false, /*axisInfo=*/nullptr,
+        /*storeLayoutRemat=*/false, enableEnhance);
     layoutRemat.hoistConvertIntoConditionals();
     layoutRemat.cleanup();
 
-    layoutRemat = LayoutRematerialization(funcOp);
+    layoutRemat = LayoutRematerialization(
+        funcOp, /*duplicableLoadRemat=*/false, /*axisInfo=*/nullptr,
+        /*storeLayoutRemat=*/false, enableEnhance);
     layoutRemat.hoistConvertDotOperand();
     layoutRemat.cleanup();
   });
@@ -5956,8 +5990,8 @@ public:
       signalPassFailure();
       return;
     }
-    // Address reuse also applied to layouts selected by baseline RLC.
-    factorContiguousStoreAddresses(m);
+    if (enableRlcEnhance)
+      factorContiguousStoreAddresses(m);
   }
 
   bool trySingleWriteback(ModuleOp module) {
@@ -6078,7 +6112,7 @@ public:
     } while (changed);
     // 4. For remaining converts, try to hoist them above cast generating larger
     // size types in order to reduce the cost of the convert op.
-    hoistConvert(m);
+    hoistConvert(m, enhance);
     LLVM_DEBUG({
       DBGS() << "Module after hoisting converts:\n";
       m.dump();
