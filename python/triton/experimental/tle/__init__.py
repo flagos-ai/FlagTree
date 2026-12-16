@@ -16,13 +16,15 @@ except ModuleNotFoundError:
 
 import ast
 import importlib
-from typing import Dict, Optional
+from collections.abc import Callable, Iterable
+from typing import Any, Dict, Optional, Union
 
 from triton._C.libtriton import ir
 from triton.runtime import JITFunction
 from typing_extensions import override
 
 from .language.builder import setup_unified_builder_with_tle_builder
+from .language.primitives import TLE_PRIMITIVES
 
 try:
     from triton._C.libtriton import tle as tle_ir
@@ -30,6 +32,117 @@ except ImportError:
     raise RuntimeError("tle is not available")
 
 triton_compiler = importlib.import_module("triton.compiler", package=__package__)
+
+_TLE_LANGUAGE_PREFIX = "triton.experimental.tle.language."
+_TLE_PRIMITIVE_PREFIXES = (
+    "triton.experimental.tle.",
+    "tle.",
+    "language.",
+)
+
+
+class TLEUnsupportedPrimitiveError(RuntimeError):
+    """Raised when a backend does not declare support for a TLE primitive."""
+
+
+def _callable_primitive_name(primitive: Callable[..., Any]) -> str:
+    if primitive is scope:
+        return "scope"
+
+    module = getattr(primitive, "__module__", "")
+    qualname = getattr(primitive, "__qualname__", "")
+    if module.startswith(_TLE_LANGUAGE_PREFIX):
+        if module.endswith(".dsa.ascend.pipe"):
+            name = primitive_name(f"{module}.{qualname}")
+            if name in TLE_PRIMITIVES:
+                return name
+        module_parts = set(module[len(_TLE_LANGUAGE_PREFIX):].split("."))
+        candidates = {name for name in TLE_PRIMITIVES if name == qualname or name.endswith(f".{qualname}")}
+        scoped = {name for name in candidates if "." in name and name.split(".", 1)[0] in module_parts}
+        if len(scoped) == 1:
+            return scoped.pop()
+        if qualname in candidates:
+            return qualname
+        raise ValueError(f"{primitive!r} is not listed in TLE_PRIMITIVES")
+
+    name = getattr(primitive, "__name__", "")
+    if name not in TLE_PRIMITIVES:
+        raise ValueError(f"{primitive!r} is not listed in TLE_PRIMITIVES")
+
+    import triton.language as tl
+
+    language_extensions = getattr(tl, "ext", None)
+    try:
+        extension = getattr(language_extensions, name) if language_extensions is not None else None
+    except (AttributeError, RuntimeError):
+        extension = None
+    if extension is primitive:
+        return name
+    raise ValueError(f"{primitive!r} is not a registered backend language extension")
+
+
+def primitive_name(primitive: str | Callable[..., Any]) -> str:
+    """Return the stable public whitelist name for a TLE primitive."""
+    if isinstance(primitive, str):
+        name = primitive
+        for prefix in _TLE_PRIMITIVE_PREFIXES:
+            if name.startswith(prefix):
+                name = name[len(prefix):]
+                break
+        if name.startswith("language."):
+            name = name[len("language."):]
+    else:  # callable(primitive)
+        return _callable_primitive_name(primitive)
+
+    aliases = (
+        ("core.", ""),
+        ("dsa.core.", "dsa."),
+        ("dsa.ascend.pipe.pipe_value.", "pipe."),
+        ("dsa.ascend.pipe.pipe_reader.", "pipe.reader."),
+        ("dsa.ascend.pipe.pipe_writer.", "pipe.writer."),
+    )
+    for prefix, replacement in aliases:
+        if name.startswith(prefix):
+            name = replacement + name[len(prefix):]
+            break
+    if name == "pipe.pipe":
+        return "pipe"
+    if not name or name.startswith(".") or name.endswith("."):
+        raise ValueError(f"invalid TLE primitive name: {primitive!r}")
+    return name
+
+
+def get_supported_primitives() -> frozenset[str]:
+    """Return the TLE primitives declared by the active backend."""
+    if backends.BACKEND != "ascend":
+        return frozenset()
+
+    from triton.backends.ascend.tle_supported import TLE_SUPPORTED_PRIMITIVES
+
+    return TLE_PRIMITIVES.intersection(TLE_SUPPORTED_PRIMITIVES)
+
+
+_PrimitiveArg = Union[str, Callable[..., Any]]
+
+
+def _unsupported_primitives(primitives: _PrimitiveArg | Iterable[_PrimitiveArg]) -> list[str]:
+    if isinstance(primitives, str) or callable(primitives):
+        primitives = [primitives]
+    supported = get_supported_primitives()
+    return [name for name in map(primitive_name, primitives) if name not in supported]
+
+
+def is_tle_supported(primitives: _PrimitiveArg | Iterable[_PrimitiveArg]) -> bool:
+    """Return whether the backend explicitly declares every requested primitive."""
+    return not _unsupported_primitives(primitives)
+
+
+def require_tle(primitives: _PrimitiveArg | Iterable[_PrimitiveArg]) -> None:
+    """Raise if any requested TLE primitive is unsupported."""
+    unsupported = _unsupported_primitives(primitives)
+    if unsupported:
+        names = ", ".join(map(repr, unsupported))
+        raise TLEUnsupportedPrimitiveError(f"backend {backends.BACKEND!r} does not support TLE primitive(s) {names}")
 
 
 class scope:
@@ -204,6 +317,12 @@ def __getattr__(name):
 
 __all__ = [
     "language",
+    "TLE_PRIMITIVES",
+    "TLEUnsupportedPrimitiveError",
+    "get_supported_primitives",
+    "is_tle_supported",
+    "primitive_name",
+    "require_tle",
     "dsa",
     "pipe",
     "scope",
