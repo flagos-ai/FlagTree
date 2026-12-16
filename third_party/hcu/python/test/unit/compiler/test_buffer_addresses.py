@@ -93,6 +93,28 @@ def _uniform_resource_indices_lower(tmp_path, mode='uniform', bits=64, arch='gfx
     return changed, before, after
 
 
+@pytest.mark.parametrize('bits', [1, 16, 32, 64])
+def test_preserves_defined_scalar_indices_and_is_idempotent(tmp_path, bits):
+    changed, before, after = _uniform_resource_indices_lower(tmp_path, bits=bits)
+    assert changed == 1
+    assert 'getelementptr i8' in after and 'llvm.amdgcn.readfirstlane' in after
+    assert 'hcu.uniform.resource.indices.done' in after
+    assert 'ptrtoint' not in after and 'inttoptr' not in after
+
+
+@pytest.mark.parametrize('mode',
+                         ['varying', 'undef', 'freeze', 'arg', 'wide_count', 'varying_count', 'arg_count', 'constant'])
+def test_unproved_or_unnecessary_stays_unchanged(tmp_path, mode):
+    changed, before, after = _uniform_resource_indices_lower(tmp_path, mode)
+    assert changed == 0 and before == after
+
+
+@pytest.mark.parametrize('arch,kernel', [('gfx942', True), ('gfx936', False)])
+def test_requires_the_proved_target_kernel_domain(tmp_path, arch, kernel):
+    changed, before, after = _uniform_resource_indices_lower(tmp_path, arch=arch, kernel=kernel)
+    assert changed == 0 and before == after
+
+
 from ._helpers import load_fixture
 from triton._C.libtriton import hcu
 
