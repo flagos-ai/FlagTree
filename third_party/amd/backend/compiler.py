@@ -231,6 +231,15 @@ class HIPBackend(BaseBackend):
         passes.ttgpuir.add_remove_layout_conversions(pm)
         passes.ttgpuir.add_optimize_thread_locality(pm)
         if tle is not None:
+            # flagtree keep smem read order: imported here, the tle package needs triton.language, which
+            # is not yet loaded when the backends are discovered. Without the TLE knobs the original
+            # pass runs.
+            try:
+                from triton.experimental.tle.compiler_knobs import compilation as tle_knobs
+                keep_smem_read_order = tle_knobs.keep_smem_read_order
+            except ImportError:
+                keep_smem_read_order = False
+
             # Assigns the shared encodings and inserts the barriers that
             # tle.local_pointers lowering relies on. The order is load-bearing.
             tle.passes.add_early_assign_memory_space(pm)
@@ -242,7 +251,11 @@ class HIPBackend(BaseBackend):
             # local_allocs get LDS offsets.
             tle.passes.add_lower_pipe_to_rdna(pm)
             tle.passes.add_restore_pipe_function_calls(pm)
-            tle.passes.add_optimize_local_pointer_loads(pm)
+            # flagtree keep smem read order
+            if keep_smem_read_order:
+                tle.passes.add_optimize_local_pointer_loads(pm, keep_smem_read_order)
+            else:
+                tle.passes.add_optimize_local_pointer_loads(pm)
             tle.passes.add_optimize_local_pointer_stores(pm)
             # Lower partitions after their TLE pipes have LDS mbarriers.
             amd.passes.ttgpuir.add_convert_warp_specialize(pm)
@@ -250,7 +263,11 @@ class HIPBackend(BaseBackend):
         if tle is not None:
             # Rematerialize local-pointer loads after WMMA/matmul layout
             # selection so tiled TLE matmul does not stage shared operands twice.
-            tle.passes.add_optimize_local_pointer_loads(pm)
+            # flagtree keep smem read order
+            if keep_smem_read_order:
+                tle.passes.add_optimize_local_pointer_loads(pm, keep_smem_read_order)
+            else:
+                tle.passes.add_optimize_local_pointer_loads(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)
         amd.passes.ttgpuir.add_optimize_epilogue(pm)
         amd.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
