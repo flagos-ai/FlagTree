@@ -16,7 +16,9 @@ SHAPES accepts one MxN pair (default: 2048x4096); DTYPE defaults to bf16.
 NPROC_PER_NODE defaults to gpu (one process per visible GPU).
 Set CUDA_VISIBLE_DEVICES externally to select GPUs.
 FLAGCX_IB_HCA is configured in the launch script.
-Requires SM90 or newer and matching FlagTree/FlagCX runtime and device bitcode.
+Uses TMA on SM90+; devices without TMA (e.g., PPU) automatically fall back to a
+regular load/store ring reduce (TLE_USE_TMA=0/1 overrides the choice).
+Requires a matching FlagTree/FlagCX runtime and device bitcode.
 """
 
 from __future__ import annotations
@@ -35,6 +37,30 @@ import triton
 from triton.runtime import DistributedRtContext
 import triton.language as tl
 import triton.experimental.tle.language as tle
+
+
+def tma_available() -> bool:
+    """Return whether the TMA reduce path can be used on this device.
+
+    PPU reports an Ampere-class compute capability but has no TMA, so the
+    regular load/store ring reduce is selected there.  Set TLE_USE_TMA=0/1 to
+    force a path for experiments.
+    """
+    override = os.environ.get("TLE_USE_TMA", "").strip().lower()
+    if override:
+        return override in ("1", "true", "yes", "on")
+    try:
+        from triton._flagtree_backend import FLAGTREE_BACKEND
+        if (FLAGTREE_BACKEND or "").lower() == "ppu":
+            return False
+    except Exception:
+        pass
+    if torch.version.hip:
+        return False
+    try:
+        return torch.cuda.get_device_capability()[0] >= 9
+    except Exception:
+        return False
 
 
 def validate_node_transfer_shape(M: int, N: int, world_size: int, local_world_size: int) -> None:
@@ -174,6 +200,7 @@ def _scatter_kernel(
     WORLD_SIZE: tl.constexpr,
     SCATTER_NODE_SLICE_OFFSET_ELEMS: tl.constexpr,
     WAIT_FOR_READY: tl.constexpr,
+    VECTORIZE_REMOTE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -188,40 +215,49 @@ def _scatter_kernel(
     col_offs = tl.arange(0, BLOCK_N)
 
     source_slot_offset_elems = LOCAL_RANK * M_per_rank * N
+    # Assign CTAs round-robin to destination ranks so different CTAs drive
+    # different peer links concurrently instead of serializing all targets.
+    my_step = pid % WORLD_SIZE
     # Resolve local/remote pointer selection at compile time for the HCU backend.
     for step in tl.static_range(WORLD_SIZE):
         target_rank = (LOCAL_RANK + step + 1) % WORLD_SIZE
+        if my_step == step:
+            # Wait for this GPU to finish the destination GEMM shard.
+            if WAIT_FOR_READY:
+                while tl.load(ready_ptr + target_rank, volatile=True) == 0:
+                    pass
 
-        # Wait for this GPU to finish the destination GEMM shard.
-        if WAIT_FOR_READY:
-            while tl.atomic_add(ready_ptr + target_rank, 0, sem="acquire", scope="gpu") == 0:
-                pass
+            if target_rank == LOCAL_RANK:
+                remote_base = local_scatter_ptr + source_slot_offset_elems
+            else:
+                remote_base = tle.remote(
+                    dist_ctx,
+                    space="device",
+                    dtype=input_ptr.dtype.element_ty,
+                    shard_id=target_rank,
+                    offset=SCATTER_NODE_SLICE_OFFSET_ELEMS + source_slot_offset_elems,
+                )
 
-        if target_rank == LOCAL_RANK:
-            remote_base = local_scatter_ptr + source_slot_offset_elems
-        else:
-            remote_base = tle.remote(
-                dist_ctx,
-                space="device",
-                dtype=input_ptr.dtype.element_ty,
-                shard_id=target_rank,
-                offset=SCATTER_NODE_SLICE_OFFSET_ELEMS + source_slot_offset_elems,
-            )
+            group_size = (num_pid + WORLD_SIZE - 1 - step) // WORLD_SIZE
+            local_pid = (pid - step) // WORLD_SIZE
+            for local_tile in range(local_pid, tiles_per_peer, group_size):
+                tile_m = local_tile // num_tiles_n
+                tile_n = local_tile % num_tiles_n
+                input_row = target_rank * M_per_rank + tile_m * BLOCK_M
+                input_col = tile_n * BLOCK_N
+                input_ptrs = (input_ptr + (input_row + row_offs[:, None]) * N + input_col + col_offs[None, :])
+                row_mask = (input_row + row_offs[:, None]) < (target_rank + 1) * M_per_rank
+                col_mask = (input_col + col_offs[None, :]) < N
+                values = tl.load(input_ptrs, mask=row_mask & col_mask, other=0.0, cache_modifier=".cg")
 
-        for local_tile in range(pid, tiles_per_peer, num_pid):
-            tile_m = local_tile // num_tiles_n
-            tile_n = local_tile % num_tiles_n
-            input_row = target_rank * M_per_rank + tile_m * BLOCK_M
-            input_col = tile_n * BLOCK_N
-            input_ptrs = (input_ptr + (input_row + row_offs[:, None]) * N + input_col + col_offs[None, :])
-            row_mask = (input_row + row_offs[:, None]) < (target_rank + 1) * M_per_rank
-            col_mask = (input_col + col_offs[None, :]) < N
-            values = tl.load(input_ptrs, mask=row_mask & col_mask, other=0.0)
-
-            scatter_row = tile_m * BLOCK_M
-            scatter_ptrs = (remote_base + (scatter_row + row_offs[:, None]) * N + input_col + col_offs[None, :])
-            scatter_row_mask = (scatter_row + row_offs[:, None]) < M_per_rank
-            tl.store(scatter_ptrs, values, mask=scatter_row_mask & col_mask)
+                scatter_row = tile_m * BLOCK_M
+                scatter_ptrs = (remote_base + (scatter_row + row_offs[:, None]) * N + input_col + col_offs[None, :])
+                if VECTORIZE_REMOTE:
+                    # remote_base comes from tle.remote with unknown alignment;
+                    # rows, tile columns, and buffer offsets are 16-byte aligned.
+                    scatter_ptrs = tl.multiple_of(scatter_ptrs, [1, 16])
+                scatter_row_mask = (scatter_row + row_offs[:, None]) < M_per_rank
+                tl.store(scatter_ptrs, values, mask=scatter_row_mask & col_mask)
 
 
 @triton.jit
@@ -311,6 +347,7 @@ def _tl_dtype(dtype: torch.dtype) -> tl.dtype:
 
 # All ranks evaluate the same candidates and select from aggregated timings.
 KERNEL_CONFIGS = [
+    {"BLOCK_M": 256, "BLOCK_N": 64, "scatter_num_warps": 8, "reduce_num_warps": 8, "final_num_warps": 8},
     {"BLOCK_M": 128, "BLOCK_N": 64, "scatter_num_warps": 4, "reduce_num_warps": 4, "final_num_warps": 4},
     {"BLOCK_M": 128, "BLOCK_N": 128, "scatter_num_warps": 4, "reduce_num_warps": 4, "final_num_warps": 4},
     {"BLOCK_M": 256, "BLOCK_N": 64, "scatter_num_warps": 4, "reduce_num_warps": 4, "final_num_warps": 4},
@@ -514,6 +551,45 @@ def _ring_reduce_tma_kernel(
         output_desc.store([row, col], accum)
 
 
+@triton.jit
+def _ring_reduce_lds_kernel(
+    local_scatter_ptr,
+    output_ptr,
+    M_per_rank,
+    N,
+    LOCAL_RANK: tl.constexpr,
+    WORLD_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Sum shard contributions with regular global loads/stores (no TMA)."""
+
+    pid = tl.program_id(0)
+    num_pid = tl.num_programs(0)
+    num_tiles_m = tl.cdiv(M_per_rank, BLOCK_M)
+    num_tiles_n = tl.cdiv(N, BLOCK_N)
+    total_tiles = num_tiles_m * num_tiles_n
+    row_offs = tl.arange(0, BLOCK_M)
+    col_offs = tl.arange(0, BLOCK_N)
+
+    for tile_id in range(pid, total_tiles, num_pid):
+        tile_m = tile_id // num_tiles_n
+        tile_n = tile_id % num_tiles_n
+        row = tile_m * BLOCK_M
+        col = tile_n * BLOCK_N
+        mask = (row + row_offs[:, None] < M_per_rank) & (col + col_offs[None, :] < N)
+
+        accum = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for i in range(WORLD_SIZE):
+            source_rank = (LOCAL_RANK + i + 1) % WORLD_SIZE
+            src_ptrs = (local_scatter_ptr + (row + source_rank * M_per_rank + row_offs[:, None]) * N + col +
+                        col_offs[None, :])
+            accum += tl.load(src_ptrs, mask=mask, other=0.0).to(tl.float32)
+
+        out_ptrs = output_ptr + (row + row_offs[:, None]) * N + col + col_offs[None, :]
+        tl.store(out_ptrs, accum.to(output_ptr.dtype.element_ty), mask=mask)
+
+
 def create_tle_reduce_scatter_2d_ctx(max_M: int, N: int, rank: int, world_size: int, local_world_size: int,
                                      dtype: torch.dtype, with_gemm_output: bool = False,
                                      reduction_stream: Optional[torch.cuda.Stream] = None, num_reduction_sms: int = 15,
@@ -571,8 +647,8 @@ def _set_tma_allocator():
 
 
 def reduce_scatter_for_each_node(input_tensor: torch.Tensor, stream: torch.cuda.Stream, ctx: TleReduceScatter2DContext,
-                                 ready_flags: Optional[torch.Tensor] = None,
-                                 config: Optional[dict] = None) -> torch.Tensor:
+                                 ready_flags: Optional[torch.Tensor] = None, config: Optional[dict] = None,
+                                 output_override: Optional[torch.Tensor] = None) -> torch.Tensor:
     """Reduce locally for each destination node and launch transfers."""
 
     if config is None:
@@ -596,11 +672,15 @@ def reduce_scatter_for_each_node(input_tensor: torch.Tensor, stream: torch.cuda.
     BLOCK_N = config["BLOCK_N"]
     scatter_num_warps = config["scatter_num_warps"]
     reduce_num_warps = config["reduce_num_warps"]
+    vector_elems = max(1, 16 // input_tensor.element_size())
+    vectorize_remote = (N % vector_elems == 0 and BLOCK_N % vector_elems == 0)
+    if scatter_buf.data_ptr() % 16:
+        vectorize_remote = False
 
-    scatter_grid = lambda META: (min(
-        triton.cdiv(M_per_rank, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
-        ctx.num_scatter_sms,
-    ), )
+    def scatter_grid(META):
+        tiles_per_peer = triton.cdiv(M_per_rank, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"])
+        # Interleaved targets need at least one CTA per local rank.
+        return (max(local_world_size, min(ctx.num_scatter_sms, tiles_per_peer * local_world_size)), )
 
     def reduce_launch_config(num_sms: int):
         if num_sms == -1:
@@ -609,6 +689,8 @@ def reduce_scatter_for_each_node(input_tensor: torch.Tensor, stream: torch.cuda.
         return (lambda META:
                 (min(triton.cdiv(M_per_rank, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]), num_sms), )
                 ), BLOCK_N, reduce_num_warps
+
+    reduce_kernel = _ring_reduce_tma_kernel if tma_available() else _ring_reduce_lds_kernel
 
     # Only fused GEMM waits for per-rank ready flags.
 
@@ -621,7 +703,10 @@ def reduce_scatter_for_each_node(input_tensor: torch.Tensor, stream: torch.cuda.
 
             scatter_for_node = scatter_buf[cur_node_id * M_per_node:(cur_node_id + 1) * M_per_node]
 
-            rs_per_node_output = rs_per_node_buf[cur_node_id * M_per_rank:(cur_node_id + 1) * M_per_rank]
+            if nnodes == 1 and output_override is not None:
+                rs_per_node_output = output_override
+            else:
+                rs_per_node_output = rs_per_node_buf[cur_node_id * M_per_rank:(cur_node_id + 1) * M_per_rank]
 
             # Ready flags use global-rank order.
 
@@ -646,6 +731,7 @@ def reduce_scatter_for_each_node(input_tensor: torch.Tensor, stream: torch.cuda.
                 WORLD_SIZE=local_world_size,
                 SCATTER_NODE_SLICE_OFFSET_ELEMS=scatter_node_slice_offset_elems,
                 WAIT_FOR_READY=ready_flags is not None,
+                VECTORIZE_REMOTE=vectorize_remote,
                 BLOCK_M=BLOCK_M,
                 BLOCK_N=BLOCK_N,
                 num_warps=scatter_num_warps,
@@ -662,7 +748,7 @@ def reduce_scatter_for_each_node(input_tensor: torch.Tensor, stream: torch.cuda.
             reduction_stream.wait_stream(stream)
 
             with torch.cuda.stream(reduction_stream):
-                _ring_reduce_tma_kernel[reduce_grid](
+                reduce_kernel[reduce_grid](
                     scatter_for_node,
                     rs_per_node_output,
                     M_per_rank,
@@ -697,6 +783,8 @@ def reduce_scatter_for_each_node(input_tensor: torch.Tensor, stream: torch.cuda.
 
     stream.wait_stream(reduction_stream)
     if nnodes == 1:
+        if output_override is not None:
+            return output_override
         return rs_per_node_buf[:M_per_rank * nnodes]
     return p2p_buf[:M_per_rank * nnodes]
 
@@ -712,16 +800,20 @@ def reduce_scatter_multi_node(input_tensor: torch.Tensor, stream: torch.cuda.Str
     M, N = input_tensor.shape
     M_per_rank = M // ctx.world_size
 
+    if ctx.nnodes == 1:
+        return reduce_scatter_for_each_node(input_tensor, stream, ctx, ready_flags, config=config,
+                                            output_override=output)
     rs_result_per_node = reduce_scatter_for_each_node(input_tensor, stream, ctx, ready_flags, config=config)
 
     final_grid = lambda META: (triton.cdiv(M_per_rank, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]), )
+    reduce_kernel = _ring_reduce_tma_kernel if tma_available() else _ring_reduce_lds_kernel
 
     # With one node, the final reduction copies the local result.
     with torch.cuda.stream(stream):
         if ctx.nnodes > 1:
             # Local reduction/P2P precede this barrier; one CTA owns index 0.
             _world_barrier_kernel[(1, )](dist_ctx=ctx.dist_ctx, mesh=ctx.world_mesh)
-        _ring_reduce_tma_kernel[final_grid](
+        reduce_kernel[final_grid](
             rs_result_per_node,
             output,
             M_per_rank,
@@ -750,7 +842,7 @@ def reduce_scatter_2d_op(input_tensor: torch.Tensor, ctx: TleReduceScatter2DCont
     if M > ctx.max_M:
         raise ValueError("M exceeds reduce-scatter context capacity")
     M_per_rank = M // ctx.world_size
-    if M_per_rank < 256:
+    if tma_available() and M_per_rank < 256:
         raise ValueError("M_per_rank must be >= 256 for the TMA reduce kernel")
     if M_per_rank < config["BLOCK_M"]:
         raise ValueError(f"M_per_rank ({M_per_rank}) must be >= BLOCK_M ({config['BLOCK_M']})")
@@ -763,7 +855,8 @@ def reduce_scatter_2d_op(input_tensor: torch.Tensor, ctx: TleReduceScatter2DCont
     if ready_flags is not None and ready_flags.numel() != ctx.world_size:
         raise ValueError("ready_flags must contain one entry per target rank")
 
-    _set_tma_allocator()
+    if tma_available():
+        _set_tma_allocator()
     reduction_stream = ctx.reduction_stream
     scatter_stream = torch.cuda.current_stream()
     if scatter_stream is reduction_stream:
@@ -903,15 +996,14 @@ def main():
     if world_size < 2:
         print("This example needs at least two GPUs", file=sys.stderr)
         return
-    if torch.cuda.get_device_capability()[0] < 9:
-        print("Skip: the TMA reduce kernel requires sm90 or newer")
-        tle.cleanup_communicator()
-        return
+    use_tma = tma_available()
+    if not use_tma and rank == 0:
+        print("TMA unavailable; using regular load/store ring reduce", flush=True)
 
     validate_node_transfer_shape(M, N, world_size, local_world_size)
-    if N % 8:
+    if use_tma and N % 8:
         raise ValueError(f"N={N} must be divisible by 8 for {dtype} TMA row alignment")
-    if M // world_size < 256:
+    if use_tma and M // world_size < 256:
         if rank == 0:
             print(f"Skipping shape ({M}, {N}): M_per_rank must be >= 256")
         tle.cleanup_communicator()
