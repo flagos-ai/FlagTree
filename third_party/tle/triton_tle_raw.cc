@@ -26,6 +26,7 @@
 #include "IR/Dialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/AsmState.h"
+#include "mlir/IR/Diagnostics.h"
 #include "tle/dialect/include/IR/Dialect.h"
 #include "tle/utils/include/AnalyzeReturnType.h"
 #include "tle/utils/include/TleRawMaterialize.h"
@@ -35,6 +36,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 using namespace mlir;
@@ -51,6 +53,20 @@ std::optional<llvm::StringRef> getOptionalFuncName(std::string_view value) {
   if (value.empty())
     return std::nullopt;
   return llvm::StringRef(value.data(), value.size());
+}
+
+LLVM::LLVMFuncOp resolveRawFunction(TritonOpBuilder &self,
+                                    std::string_view text,
+                                    std::string_view funcName,
+                                    OwningOpRef<ModuleOp> &module) {
+  module = tle::raw::parseLLVMModule(self.getContext(), text);
+  if (!module)
+    throw std::runtime_error("Failed to parse raw LLVM IR");
+  LLVM::LLVMFuncOp func = tle::raw::findExternalLLVMFunc(
+      module.get(), getOptionalFuncName(funcName));
+  if (!func || func.isExternal())
+    throw std::runtime_error("Cannot resolve raw LLVM function definition");
+  return func;
 }
 
 void setDeferredMetadataAttrs(tle::DSLRegionOp op, OpBuilder &builder,
@@ -83,12 +99,8 @@ std::vector<int64_t> computeAliasOperandIndices(TritonOpBuilder &self,
                                                 std::string_view text,
                                                 const std::vector<Value> &args,
                                                 std::string_view funcName) {
-  OwningOpRef<ModuleOp> module =
-      tle::raw::parseLLVMModule(self.getContext(), text);
-  assert(module && "Failed to parse LLVM IR text");
-  LLVM::LLVMFuncOp func = tle::raw::findExternalLLVMFunc(
-      module.get(), getOptionalFuncName(funcName));
-  assert(func && "No function found in LLVM IR text");
+  OwningOpRef<ModuleOp> module;
+  auto func = resolveRawFunction(self, text, funcName, module);
 
   SmallVector<int64_t> funcArgToDslArg =
       tle::data_analyze::computeFuncArgToDslArg(args);
@@ -100,7 +112,8 @@ std::vector<int64_t> computeAliasOperandIndices(TritonOpBuilder &self,
 
   auto aliasesOrFailure =
       tle::data_analyze::analyzeFuncReturnAliases(func, funcArgToDslArg);
-  assert(succeeded(aliasesOrFailure));
+  if (failed(aliasesOrFailure))
+    throw std::runtime_error("Cannot infer raw return aliases");
   SmallVector<int64_t> result = *aliasesOrFailure;
   return std::vector<int64_t>(result.begin(), result.end());
 }
@@ -112,12 +125,12 @@ createTLERawRegionByLLVMFunc(TritonOpBuilder &self, std::string_view text,
                              const std::vector<Value> &args,
                              const std::vector<int64_t> &aliasOperandIndices,
                              std::string_view hint, std::string_view funcName) {
-  OwningOpRef<ModuleOp> module =
-      tle::raw::parseLLVMModule(self.getContext(), text);
-  assert(module && "Failed to parse LLVM IR text");
-  LLVM::LLVMFuncOp func = tle::raw::findExternalLLVMFunc(
-      module.get(), getOptionalFuncName(funcName));
-  assert(func && "No function found in LLVM IR text");
+  OwningOpRef<ModuleOp> module;
+  auto func = resolveRawFunction(self, text, funcName, module);
+
+  for (int64_t idx : aliasOperandIndices)
+    if (idx < 0 || static_cast<size_t>(idx) >= args.size())
+      throw std::runtime_error("Raw output operand index out of range");
 
   llvm::SHA256 hasher;
   hasher.update(text);
@@ -135,7 +148,8 @@ createTLERawRegionByLLVMFunc(TritonOpBuilder &self, std::string_view text,
         }
         return StringAttr::get(module->getContext(), name);
       });
-  assert(succeeded(name_mapping));
+  if (failed(name_mapping))
+    throw std::runtime_error("Cannot rename raw LLVM symbols");
 
   OpBuilder &builder = self.getBuilder();
   Operation *curOp = builder.getInsertionBlock()->getParentOp();
@@ -155,7 +169,8 @@ createTLERawRegionByLLVMFunc(TritonOpBuilder &self, std::string_view text,
 
   auto funcOpOrErr = tle::raw::cloneLLVMSymbolsAndLookupFunc(
       curModule, module.get(), getOptionalFuncName(func.getSymName()));
-  assert(succeeded(funcOpOrErr));
+  if (failed(funcOpOrErr))
+    throw std::runtime_error("Cannot import raw LLVM function");
   LLVM::LLVMFuncOp funcOp = *funcOpOrErr;
 
   Type retTy = funcOp.getFunctionType().getReturnType();
@@ -170,8 +185,20 @@ createTLERawRegionByLLVMFunc(TritonOpBuilder &self, std::string_view text,
   tle::DSLRegionOp dslRegionOp =
       createDSLRegionOp(self, outputTys, operands, regionDialect, argDialect,
                         aliasOperandIndices, hint);
-  assert(succeeded(
-      tle::raw::buildDSLRegionBodyFromLLVMFunc(self, dslRegionOp, funcOp)));
+
+  // Forward the MLIR diagnostic to the Python caller even in release builds.
+  std::string diagnostic;
+  ScopedDiagnosticHandler handler(self.getContext(), [&](Diagnostic &diag) {
+    if (diag.getSeverity() != DiagnosticSeverity::Error)
+      return failure();
+    diagnostic = diag.str();
+    return success();
+  });
+  if (failed(tle::raw::buildDSLRegionBodyFromLLVMFunc(self, dslRegionOp,
+                                                      funcOp))) {
+    dslRegionOp.erase();
+    throw std::runtime_error(diagnostic);
+  }
   return dslRegionOp;
 }
 
