@@ -377,32 +377,6 @@ public:
         accesses[op] = value;
     });
   }
-  // Producer eligibility needs each possible view to be a contiguous actual
-  // byte interval, rather than treating the union of ring slots as one view.
-  bool contiguousAligned(Value source, unsigned alignment) const {
-    auto type = dyn_cast<MD>(source.getType());
-    if (!ordinary(type) || !alignment)
-      return false;
-    uint64_t budget = PointBudget;
-    auto states = views(source, 0, budget);
-    auto count = logicalElements(type);
-    if (!states || !count || states->empty())
-      return false;
-    for (auto view : *states) {
-      auto bytes = footprint(type, view, budget);
-      auto rootOffset =
-          view.root->getAttrOfType<IntegerAttr>("allocation.offset");
-      if (!bytes || bytes->none() || !rootOffset ||
-          view.root.getAlignmentOrDefault() < alignment ||
-          view.root.getAlignmentOrDefault() % alignment ||
-          (uint64_t(bytes->find_first()) + rootOffset.getInt()) % alignment ||
-          bytes->count() != *count * *elementBytes(type) ||
-          uint64_t(bytes->find_last() - bytes->find_first()) + 1 !=
-              bytes->count())
-        return false;
-    }
-    return true;
-  }
   bool disjoint(Operation *before, Operation *after) const {
     auto a = accesses.find(before), b = accesses.find(after);
     if (a == accesses.end() || b == accesses.end() || a->second == b->second)

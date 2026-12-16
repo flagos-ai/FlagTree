@@ -810,7 +810,6 @@ class HIPBackend(BaseBackend):
         # because inlining of these function could slow down compilation significantly
         hcu.disable_print_inline(llvm_mod)
         hcu.preserve_buffer_load_byte_offsets(llvm_mod, options.arch)
-        metadata["hcu_uniform_resource_index_sites"] = hcu.preserve_uniform_resource_indices(llvm_mod, options.arch)
         if options.arch == "gfx936":
             native_version = _hcu_clang_version()
             if re.search(r"\bversion\s+18\.", native_version):

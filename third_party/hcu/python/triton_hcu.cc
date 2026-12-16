@@ -63,7 +63,6 @@ namespace py = pybind11;
 
 using mlir::triton::HCU::preserveBufferLoadByteOffsets;
 using mlir::triton::HCU::preserveLdsBarrierOrder;
-using mlir::triton::HCU::preserveUniformResourceIndices;
 
 namespace {
 const char *const hcuTargetTriple = "amdgcn-amd-amdhsa";
@@ -396,7 +395,6 @@ static std::optional<std::string> lldInvoke(const char *inPath,
 // workaround (PRs 9624 and 11096; LLVM issue 181708). This emits no ISA.
 void init_triton_hcu(py::module &&m) {
   m.def("preserve_buffer_load_byte_offsets", &preserveBufferLoadByteOffsets);
-  m.def("preserve_uniform_resource_indices", &preserveUniformResourceIndices);
   m.def("preserve_lds_barrier_order", &preserveLdsBarrierOrder);
   m.doc() = "Python bindings to the HCU Triton backend";
 
