@@ -1212,3 +1212,39 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 
 // End of negative tests for padding on gfx950
+
+// -----
+// fp8 operands get padded layouts as well (the direct-to-LDS copy needs one, or every iteration pays for a
+// ds_bpermute to realign the lanes), also when a single load feeds several dots.
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#mma = #ttg.amd_mfma<{version = 4, warpsPerCTA = [4, 1], instrShape = [32, 32, 64], isTransposed = true}>
+
+// ASYNC-NOT: ttg.swizzled_shared
+// ASYNC: [[PADDED_FP8:#.*]] = #ttg.padded_shared
+// ASYNC-NOT: ttg.swizzled_shared
+// SYNC-NOT: ttg.padded_shared
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // COMMON-LABEL: loop_fp8_padded_two_users
+  tt.func public @loop_fp8_padded_two_users(%arg0: i32, %arg1: tensor<128x128x!tt.ptr<f8E4M3FN>, #blocked> {tt.constancy = dense<1> : tensor<2xi32>, tt.contiguity = dense<[1, 16]> : tensor<2xi32>, tt.divisibility = dense<[1, 16]> : tensor<2xi32>}, %arg2: tensor<128x128x!tt.ptr<f32>, #mma>) {
+    %c1_i32 = arith.constant 1 : i32
+    %c0_i32 = arith.constant 0 : i32
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #mma>
+    %cst_b = arith.constant dense<0.000000e+00> : tensor<128x128xf8E4M3FN, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 16}>>
+    // ASYNC: scf.for
+    // ASYNC: ttg.async_copy_global_to_local
+    // ASYNC-NOT: ttg.async_copy_global_to_local
+    %0:2 = scf.for %arg3 = %c0_i32 to %arg0 step %c1_i32 iter_args(%arg4 = %cst, %arg5 = %cst) -> (tensor<128x128xf32, #mma>, tensor<128x128xf32, #mma>)  : i32 {
+      %1 = tt.load %arg1 : tensor<128x128x!tt.ptr<f8E4M3FN>, #blocked>
+      %2 = ttg.convert_layout %1 : tensor<128x128xf8E4M3FN, #blocked> -> tensor<128x128xf8E4M3FN, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 16}>>
+      %3 = ttg.convert_layout %1 : tensor<128x128xf8E4M3FN, #blocked> -> tensor<128x128xf8E4M3FN, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 16}>>
+      %4 = tt.dot %2, %cst_b, %arg4 : tensor<128x128xf8E4M3FN, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 16}>> * tensor<128x128xf8E4M3FN, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 16}>> -> tensor<128x128xf32, #mma>
+      %5 = tt.dot %3, %cst_b, %arg5 : tensor<128x128xf8E4M3FN, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 16}>> * tensor<128x128xf8E4M3FN, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 16}>> -> tensor<128x128xf32, #mma>
+      scf.yield %4, %5 : tensor<128x128xf32, #mma>, tensor<128x128xf32, #mma>
+    }
+    tt.store %arg2, %0#0 : tensor<128x128x!tt.ptr<f32>, #mma>
+    tt.store %arg2, %0#1 : tensor<128x128x!tt.ptr<f32>, #mma>
+    tt.return
+  }
+}
