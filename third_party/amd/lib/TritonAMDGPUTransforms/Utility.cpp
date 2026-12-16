@@ -330,9 +330,47 @@ ttg::PaddedSharedEncodingAttr composePaddedLayoutForAsyncCopyCDNA4(
     std::swap(bases[baseIdxGroup0], bases[baseIdxGroup1]);
   }
 
-  // Fixup for KContig and mfma32 when reordered rows can not fit in 64banks
-  if (useDsReadB128 && mfmaNonKDim == 32 && useBestWrap &&
-      kDim < (256 / elemByteWidth)) {
+  // Fixup for KContig and mfma32 when reordered rows can not fit in 64banks.
+  //
+  // FlagTree-original, not upstream: before upstream #9074, this swap ran
+  // unconditionally whenever isKContig && mfmaNonKDim == 32 (no
+  // `useBestWrap`/`kDim` gate existed). #9074 added both gates when it
+  // introduced the dynamic `wrap`/`useBestWrap` machinery, but for a tensor
+  // that already qualified for a padded layout under the thresholds this
+  // function used to gate on before #9074 (16-bit element type, >= 16KB load,
+  // >= 16 rows on both dimensions), the two codepaths can still disagree at the
+  // boundary: `wrap` can already equal `bestWrap` without the override firing
+  // (`useBestWrap` stays false even though the final wrap is 16), and `kDim`
+  // can sit exactly at the new `kDim < 256/elemByteWidth` threshold (false for
+  // `kDim == 256/elemByteWidth`, e.g. a 128-element bf16 K dimension). hpc-ops'
+  // attention prefill K tile (BM=128, BN=64, D=128, bf16, kWidth=8,
+  // mfmaNonKDim=32, contigDim=128 > nonContigDim=64) hits exactly this
+  // boundary: #9074 silently drops the swap old upstream always did for it,
+  // reordering two padding bases and regressing S=2048 by ~2% versus both
+  // vanilla upstream and versus this same tile's un-regressed S>=8192 behavior
+  // (see the commit message this is attached to for the measurement).
+  //
+  // `useBestWrap` and `kDim < 256/elemByteWidth` alone cannot separate this
+  // tile from a square one (contigDim == nonContigDim) that upstream #9074
+  // *did* mean to change: both evaluate identically for any tile sharing the
+  // same (contigDim, kDim, mfmaNonKDim, kWidth) regardless of nonContigDim,
+  // since neither inspects nonContigDim. One upstream test
+  // (test/TritonGPU/loop-pipeline-hip.mlir, ASYNC block, 128x128 f16) is
+  // exactly such a square case with an upstream-updated golden layout for the
+  // no-swap order; only the *non-square* (contigDim > nonContigDim) tiles this
+  // old threshold used to cover are restored here, so that test's
+  // upstream-accepted expectation is left untouched. Only nonContigDim <
+  // contigDim, old-threshold-qualifying tiles get the swap back; every
+  // genuinely new case (1-byte/fp8 operands, 16-bit blocks under the old
+  // 16KB/16-row thresholds, and square 16-bit blocks already accepted under the
+  // new heuristic) stays on the dynamic gate #9074/#9544 added.
+  bool qualifiesUnderPreRelaxationThresholds =
+      elemByteWidth == 2 &&
+      static_cast<uint64_t>(shape[0]) * shape[1] * elemByteWidth >= 16384 &&
+      std::min(shape[0], shape[1]) >= 16 && nonContigDim < contigDim;
+  if (useDsReadB128 && mfmaNonKDim == 32 &&
+      (qualifiesUnderPreRelaxationThresholds ||
+       (useBestWrap && kDim < (256 / elemByteWidth)))) {
     bool useWideLayout = kWidth == (16 / elemByteWidth);
 
     // For narrow layouts we need to shift every 16th row to the other half of
