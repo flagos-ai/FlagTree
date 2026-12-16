@@ -576,10 +576,8 @@ def _rewrite_llvm_is_fpclass_f32(ir_text: str) -> str:
 def _lower_flagcx_atomic_memory_order(ir_text: str) -> str:
     # Lower FlagCX system-scope volatile atomics to MUSA volatile accesses
     # with a fence before release stores or after acquire loads.
-    atomic_pattern = re.compile(
-        r'^(\s*)((?:%[-\w.$]+\s*=\s*)?(?:load|store)) atomic volatile '
-        r'(.+?) syncscope\("musa_system"\) (acquire|release|monotonic),(.*)$'
-    )
+    atomic_pattern = re.compile(r'^(\s*)((?:%[-\w.$]+\s*=\s*)?(?:load|store)) atomic volatile '
+                                r'(.+?) syncscope\("musa_system"\) (acquire|release|monotonic),(.*)$')
     fence = "call void @llvm.musa.fence.acq.rel()"
     output = []
     needs_fence = False

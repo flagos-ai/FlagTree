@@ -168,8 +168,8 @@ def main():
     dist.barrier()
     device_module.synchronize()
 
-    expected = (torch.arange(n_elements, dtype=torch.float32, device=tle.device_type) +
-                peer_world_rank * 10000 + get_bias)
+    expected = (torch.arange(n_elements, dtype=torch.float32, device=tle.device_type) + peer_world_rank * 10000 +
+                get_bias)
     received = get_buffer[n_elements:]
     get_validation_result = torch.all(received == expected)
     if bool(get_validation_result.item()):
