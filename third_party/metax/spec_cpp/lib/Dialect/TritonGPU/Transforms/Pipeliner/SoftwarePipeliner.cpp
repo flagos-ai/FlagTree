@@ -179,9 +179,9 @@ struct PipelinePass : public impl::TritonGPUPipelineBase<PipelinePass> {
     if (!registerPrefetch) {
       lowerLoops(moduleOp);
       if (dumpIntermediateSteps) {
-        llvm::dbgs()
-            << "// -----// SoftwarePipeliner internal IR Dump After: LowerLoops\n"
-            << moduleOp << "\n\n\n";
+        llvm::dbgs() << "// -----// SoftwarePipeliner internal IR Dump After: "
+                        "LowerLoops\n"
+                     << moduleOp << "\n\n\n";
       }
     }
 
