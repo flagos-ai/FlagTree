@@ -883,8 +883,8 @@ def get_flagtree_version():
             return flagtree_ver + get_git_commit_hash().replace("+", ".")
     backend = os.environ.get("FLAGTREE_BACKEND", "")
     if backend:
-        return "0.7.0+" + backend + get_git_commit_hash().replace("+", ".")
-    return "0.7.0" + get_git_commit_hash()
+        return "0.8.0+" + backend + get_git_commit_hash().replace("+", ".")
+    return "0.8.0" + get_git_commit_hash()
 
 
 # Dynamically define supported Python versions and classifiers
@@ -958,6 +958,12 @@ setup(
             "cmake>=3.20,<4.0",
             "GitPython",
             "lit",
+        ],
+        "flagtune": [
+            "numpy>=1.26.4",
+            "PyYAML>=6.0",
+            "scikit-learn>=1.4,<2.0",
+            "xgboost==3.3.0",
         ],
         "tests": [
             "autopep8",
