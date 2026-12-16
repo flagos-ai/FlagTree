@@ -114,18 +114,18 @@ static Value stripMemDescViews(Value value) {
 
 static bool isBackedByLocalAlloc(Value value, llvm::DenseSet<Value> &active);
 
-#if defined(__PPU__) && defined(__TLE__)
-// PPU only: whether a shared buffer read transposed as a dot operand keeps its
-// encoding instead of being retagged for that read. The PPU backend reads a
-// transposed operand from any swizzled layout, so a retag is only worth it for
-// a buffer nothing else shares: a local_alloc with the plain default layout
-// (max phase 1) and no views. A non-trivial swizzle (max phase > 1) was chosen
-// by the kernel for its stores or async copies and is kept, unless the
-// allocation is initialized from a value, which retags it. A view, a captured
-// or loop-carried value, or an allocation with views is kept too: retagging
-// would leave the other users on the old encoding for the same bytes. A PPU
-// build still compiles kernels for other targets, so the answer is keyed on
-// the module's target, not on the build.
+#ifdef __TLE__
+// Whether a shared buffer read transposed as a dot operand keeps its encoding
+// instead of being retagged for that read. The PPU backend reads a transposed
+// operand from any swizzled layout, so a retag is only worth it for a buffer
+// nothing else shares: a local_alloc with the plain default layout (max phase
+// 1) and no views. A non-trivial swizzle (max phase > 1) was chosen by the
+// kernel for its stores or async copies and is kept, unless the allocation is
+// initialized from a value, which retags it. A view, a captured or loop-carried
+// value, or an allocation with views is kept too: retagging would leave the
+// other users on the old encoding for the same bytes. A PPU build still
+// compiles kernels for other targets, so the answer is keyed on the module's
+// target, not on the build.
 static bool keepsStoredSwizzledLayout(Value memDesc) {
   auto *region = memDesc.getParentRegion();
   auto module = region ? region->getParentOfType<ModuleOp>() : nullptr;
@@ -145,11 +145,6 @@ static bool keepsStoredSwizzledLayout(Value memDesc) {
       cast<MemDescType>(memDesc.getType()).getEncoding());
   return swizzled && swizzled.getMaxPhase() > 1;
 }
-#elif defined(__TLE__)
-// A build without the PPU backend never generates code for a PPU target, so
-// the buffer is always retagged. The PPU answer is covered by the lit suite of
-// the PPU backend, which is the build that has this function.
-static bool keepsStoredSwizzledLayout(Value) { return false; }
 #endif
 
 static bool isForIterArgBackedByLocalAlloc(BlockArgument arg,

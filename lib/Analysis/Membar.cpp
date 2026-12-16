@@ -28,9 +28,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "tle/dialect/include/IR/Dialect.h"
 #include "tle/dialect/include/IR/ExactSMEM.h"
-#ifdef __PPU__
 #include "tle/dialect/include/Transforms/TransformAttrs.h"
-#endif // __PPU__
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #endif
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -836,7 +834,7 @@ void MembarAnalysis::update(Operation *op, BlockInfo *blockInfo,
     return;
   }
 
-#if defined(__PPU__) && defined(__TLE__)
+#ifdef __TLE__
   auto target =
       op->getParentOfType<ModuleOp>()->getAttrOfType<StringAttr>("ttg.target");
   if (auto wait = dyn_cast<triton::nvidia_gpu::NamedBarrierWaitOp>(op);
@@ -867,7 +865,7 @@ void MembarAnalysis::update(Operation *op, BlockInfo *blockInfo,
       op->hasAttr(triton::tle::kTlePipeWaitAttr) && target &&
       target.getValue().starts_with("ppu:"))
     return;
-#endif // __PPU__ && __TLE__
+#endif // __TLE__
 
   if (isa<triton::gpu::AsyncWaitOp, triton::nvidia_gpu::TMAStoreWaitOp>(op) &&
       !isa<gpu::BarrierOp, triton::gpu::LocalBarrierOp>(op->getNextNode())) {
