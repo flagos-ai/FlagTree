@@ -1,45 +1,31 @@
 #include "TritonHCUGPUToLLVM/MembarUtility.h"
 #include "AsyncUtility.h"
-#include "Dialect/TritonHCUGPU/IR/Dialect.h"
-#include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "PhysicalSharedRegions.h"
+#include "triton/Analysis/Membar.h"
 
 namespace mlir::triton::HCU {
 namespace {
-// Returns true if one of the operands is a LocalLoad synced via AsyncWait.
-bool filterAsyncLocalLoadsDependencies(Operation *op1, Operation *op2) {
-  auto isAsyncLoad = [](Operation *op) {
-    return llvm::isa<triton::gpu::AsyncCopyGlobalToLocalOp,
-                     triton::hcugpu::MatrixLoadToLocalOp,
-                     triton::hcugpu::BufferLoadToLocalOp>(op);
-  };
-  auto isLocalLoadWithAsyncWaitToken = [](Operation *op) {
-    auto localLoad = llvm::dyn_cast<triton::gpu::LocalLoadOp>(op);
-    return localLoad && isSyncedViaAsyncWait(localLoad);
-  };
-
-  // Early return if neither or both operands are an AsyncLoad
-  if (isAsyncLoad(op1) == isAsyncLoad(op2)) {
-    return false;
-  }
-
-  return isLocalLoadWithAsyncWaitToken(op1) ||
-         isLocalLoadWithAsyncWaitToken(op2);
-};
-
-bool filterLDSMemoryBarriersDependencies(Operation *op1, Operation *op2) {
-  auto isLDSMemoryBarrierOp = [](Operation *op) {
-    return llvm::isa<triton::hcugpu::InitBarrierOp,
-                     triton::hcugpu::ArriveBarrierOp,
-                     triton::hcugpu::AsyncCopyMbarrierArriveOp,
-                     triton::hcugpu::WaitBarrierOp>(op);
-  };
-
-  return (isLDSMemoryBarrierOp(op1) && isLDSMemoryBarrierOp(op2));
+bool isLDSBarrierOp(Operation *op) {
+  return isa<hcugpu::InitBarrierOp, hcugpu::ArriveBarrierOp,
+             hcugpu::AsyncCopyMbarrierArriveOp, hcugpu::WaitBarrierOp>(op);
 }
 } // namespace
 
-bool membarFilter(Operation *op1, Operation *op2) {
-  return (filterAsyncLocalLoadsDependencies(op1, op2) ||
-          filterLDSMemoryBarriersDependencies(op1, op2));
+void prepareMembarAnalysis(ModuleOp mod, bool annotateAsyncLoads) {
+  if (annotateAsyncLoads)
+    annotateLocalLoadsSyncedViaAsyncWait(mod);
+  addLocalBarrierAfterAmdGpuAsyncWait(mod);
+}
+
+void runMembarAnalysis(ModuleAllocation &allocation) {
+  PhysicalSharedRegions sharedRegions(allocation.getModuleOp(), allocation);
+  auto filter = [&](Operation *before, Operation *after) {
+    // Waits publish their copies via barriers in the IR. A token alone cannot
+    // prove that this particular copy has completed or that its slot is free.
+    return (isLDSBarrierOp(before) && isLDSBarrierOp(after)) ||
+           sharedRegions.disjoint(before, after);
+  };
+  ModuleMembarAnalysis analysis(&allocation, filter);
+  analysis.run();
 }
 } // namespace mlir::triton::HCU
