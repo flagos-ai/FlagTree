@@ -120,6 +120,18 @@ LogicalResult SharedMemoryAliasAnalysis::visitOperation(
     return success();
   }
 
+#ifdef __TLE__
+  // A raw result aliases its declared output operand, which need not be
+  // operand zero. Keep that allocation live through the output snapshot.
+  if (op->getName().getStringRef() == "tle.dsl_region") {
+    auto indices =
+        op->getAttrOfType<DenseI32ArrayAttr>("output_operand_indices");
+    for (auto [result, idx] : llvm::zip(results, indices.asArrayRef()))
+      propagateIfChanged(result, result->join(operands[idx]->getValue()));
+    return success();
+  }
+#endif
+
   if (op->hasTrait<OpTrait::MemDescViewTrait>()) {
     assert(!operands.empty() && "memdesc view op must have a source operand");
     AliasInfo aliasInfo = operands[0]->getValue();
