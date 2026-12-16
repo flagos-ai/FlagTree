@@ -116,6 +116,14 @@ def TritonTleOptimizeLocalPointerLoads
   let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
                            "mlir::triton::TritonDialect",
                            "mlir::triton::tle::TleDialect"];
+
+  let options = [
+    Option<"keepSmemReadOrder", "keep-smem-read-order",
+           "bool", /*default*/"false",
+           "Re-issue a load within its block and with no write in between: at "
+           "the layout conversion that uses it, or just before the shared "
+           "barrier that stops it (FLAGTREE_KEEP_SMEM_READ_ORDER)">
+  ];
 }
 
 def TritonTleOptimizeLocalPointerStores

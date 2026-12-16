@@ -76,6 +76,12 @@ inline constexpr llvm::StringLiteral kTleEnableEncodingRematerializationAttr(
 // frontend attribute set in code_generator.py.
 inline constexpr llvm::StringLiteral kTleReorderLoopLoadsAttr("tt.reorder");
 
+// Marks a gpu.barrier that TleInsertLocalPointerBarriers emitted to order the
+// shared-memory accesses of tle.gpu.local_ptr. A backend whose plain barrier
+// also drains global memory can lower it to a shared-memory-only barrier.
+inline constexpr llvm::StringLiteral
+    kTleSharedOnlyBarrierAttr("tle.shared_only");
+
 // Transient tag the reorder-loop-loads hook puts on every top-level op that
 // loopUnrollByFactor clones, holding the unrolled iteration it belongs to. It
 // is removed before the LoopUnroll pass moves on to the next loop.
