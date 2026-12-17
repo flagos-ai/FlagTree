@@ -31,7 +31,7 @@ def test_remote_buffer_binding_on_cached_launch(monkeypatch, role):
     monkeypatch.setattr(DistributedRtContext, "_init_count", 0)
     ctx = DistributedRtContext(0x2000, 0x1000)
     ctx.register_buffer(SimpleNamespace(data_ptr=lambda: 0x3000))
-    metadata = SimpleNamespace(tle_remote_buffer_bindings=f"{role}:0:{ctx[0]}")
+    metadata = SimpleNamespace(tle_remote_buffer_bindings=f"{role}:0:{ctx[0]}", flagcx_handles=[ctx[0], ctx[1]])
     compiled = SimpleNamespace(name="kernel", metadata=metadata, launch_metadata=Mock(), function=None,
                                packed_metadata=None, run=Mock())
     compile_mock = Mock(return_value=compiled)
@@ -43,6 +43,7 @@ def test_remote_buffer_binding_on_cached_launch(monkeypatch, role):
     compile_mock.assert_called_once()
     compiled.launch_metadata.assert_called_once()
     compiled.run.assert_called_once()
+    assert compiled.run.call_args.args[9:] == (ctx[0], ctx[1], 0x3000, ctx)
 
 
 def test_metadata() -> None:

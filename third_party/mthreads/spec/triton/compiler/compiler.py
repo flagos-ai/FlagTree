@@ -10,6 +10,8 @@ from flagtree import _flagprism  # FlagPrism
 from ..runtime.autotuner import OutOfResources
 from ..runtime.cache import get_cache_manager, get_dump_manager, get_override_manager, get_cache_key, triton_key  # flagtree mthreads3.2: Add triton_key
 from ..runtime.driver import driver
+from ..runtime._distributed import DistributedRtContext
+from triton.backends.mthreads.distributed import flagcx_context_key, flagcx_launch_args
 from ..tools.disasm import get_sass
 from pathlib import Path
 import re
@@ -71,7 +73,12 @@ class ASTSource:
 
     def hash(self):
         sorted_sig = [v for k, v in sorted(self.signature.items())]
-        get_key = lambda x: x.cache_key if hasattr(x, 'cache_key') else str(x)
+
+        def get_key(x):
+            if isinstance(x, DistributedRtContext):
+                return flagcx_context_key(x)
+            return x.cache_key if hasattr(x, 'cache_key') else str(x)
+
         constants_key = '-'.join([get_key(v) for k, v in sorted(self.constants.items())])
         key = f"{self.fn.cache_key}-{str(self.attrs)}-{sorted_sig}-{constants_key}"
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -529,8 +536,20 @@ class CompiledKernel:
             if stream is None:
                 device = driver.active.get_current_device()
                 stream = driver.active.get_current_stream(device)
+            dist_args = ()
+            if getattr(self.metadata, "flagcx_handles", ()):
+                # Direct CompiledKernel launches bypass JIT specialization. A
+                # permutation of the same contexts would pass handle-set checks.
+                for path, ctx in self.src.constants.items():
+                    if len(path) == 1 and isinstance(ctx, DistributedRtContext):
+                        live = args[path[0]]
+                        if not isinstance(live, DistributedRtContext) or (live[0], live[1]) != (ctx[0], ctx[1]):
+                            raise ValueError("FlagCX context changed. Relaunch through the JIT to specialize again.")
+                bound_args = dict(zip(self.src.fn.arg_names, args))
+                specialization = [(self.src.signature.get(name, "constexpr"), ) for name in bound_args]
+                dist_args = flagcx_launch_args(self, bound_args, specialization)
             launch_metadata = self.launch_metadata(grid, stream, *args)
             self.run(grid[0], grid[1], grid[2], stream, self.function, self.packed_metadata, launch_metadata,
-                     knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *args)
+                     knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *dist_args, *args)
 
         return runner

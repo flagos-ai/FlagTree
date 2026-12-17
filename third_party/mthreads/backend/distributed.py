@@ -15,6 +15,48 @@ import os
 import sys
 
 
+def flagcx_context_key(ctx):
+    # Both cache levels must specialize on the same handles that fusion records.
+    return f"flagcx({ctx[0]},{ctx[1]},lite={ctx.is_lite_mode})"
+
+
+def flagcx_launch_args(kernel, bound_args, specialization):
+    """Resolve the compiled [mem0, comm, mem1, ...] layout against live contexts."""
+    layout = getattr(kernel.metadata, "flagcx_handles", ())
+    if not layout and not getattr(kernel.metadata, "tle_remote_buffer_bindings", None) and not getattr(
+            kernel.metadata, "tle_node_buffer_bindings", None):
+        return ()
+
+    from triton.runtime._distributed import _collect_distributed_contexts, validate_remote_launch_bindings
+
+    validate_remote_launch_bindings(kernel, bound_args, specialization)
+    if not layout:
+        raise RuntimeError(f"kernel {kernel.name!r} has no FlagCX handle layout. Clear the kernel cache and recompile.")
+    contexts = _collect_distributed_contexts(bound_args.values())
+    first, expected_comm, *rest = layout
+    # A rank query or barrier alone consumes only the communicator. Direct
+    # device pointers alone carry no communicator operand in the IR.
+    if not first:
+        for ctx in contexts:
+            if ctx[1] == expected_comm:
+                return (0, ctx[1])
+        raise RuntimeError(f"kernel {kernel.name!r} requires a matching FlagCX communicator")
+
+    by_mem = {ctx[0]: ctx for ctx in contexts}
+    handles = []
+    for mem in (first, *rest):
+        ctx = by_mem.get(mem)
+        if ctx is None:
+            raise RuntimeError(f"kernel {kernel.name!r} did not receive the context for DevMem 0x{mem:x}")
+        if not expected_comm:
+            expected_comm = ctx[1]
+        if not expected_comm or ctx[1] != expected_comm:
+            raise ValueError(f"kernel {kernel.name!r} requires a shared FlagCX communicator")
+        handles.append(ctx[0])
+    handles.insert(1, by_mem[first][1])
+    return handles
+
+
 def flagcx_packages_detector() -> bool:
     from .flagcx_wrapper import (  # noqa: F401
         FLAGCXLibrary, flagcxDevCommRequirements, flagcxUniqueId, FLAGCX_WIN_COLL_SYMMETRIC,

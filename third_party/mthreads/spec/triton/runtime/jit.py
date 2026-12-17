@@ -17,7 +17,8 @@ from types import ModuleType
 from .. import knobs
 from flagtree import _flagprism  # FlagPrism
 from triton.backends.mthreads._musa_arch import musa_capability_from_arch
-from ._distributed import DistributedRtContext, validate_remote_launch_bindings
+from triton.backends.mthreads.distributed import flagcx_context_key, flagcx_launch_args
+from ._distributed import DistributedRtContext
 from .driver import driver
 from . import _async_compile
 from .._utils import find_paths_if, get_iterable_path, type_canonicalisation_dict, is_namedtuple
@@ -775,6 +776,12 @@ class JITFunction(JITCallable, KernelInterface[T]):
                 options = {**options, "inplace_alias_pairs": inplace_alias_pairs}
                 kwargs = {**kwargs, "inplace_alias_pairs": inplace_alias_pairs}
 
+        # Preserve live constexprs in bound_args for AST generation and launch.
+        for i in self.constexprs:
+            value = specialization[i][1]
+            if isinstance(value, DistributedRtContext):
+                specialization[i] = ("constexpr", flagcx_context_key(value))
+
         key = compute_cache_key(kernel_key_cache, specialization, options)
         kernel = kernel_cache.get(key, None)
 
@@ -805,20 +812,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
             grid_2 = grid[2] if grid_size > 2 else 1
             if hasattr(kernel, "result"):
                 kernel = kernel.result()
-            validate_remote_launch_bindings(kernel, bound_args, specialization)
-            # launch kernel
+            dist_param = flagcx_launch_args(kernel, bound_args, specialization)
             launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
-            # flagtree tle distributed: prepend lite [comm_ptr, mem_ptr] to launch.
-            dist_param = []
-            ctx = DistributedRtContext()
-            if ctx.is_lite_mode:
-                # Prefer the live context from bound constexpr args; a fresh
-                # DistributedRtContext() only reflects the class-level lite flag.
-                live = next((v for v in bound_args.values() if isinstance(v, DistributedRtContext)), None)
-                if live is not None:
-                    dist_param += [live.comm_ptr, live.mem_ptr]
-                else:
-                    dist_param += [ctx.comm_ptr, ctx.mem_ptr]
             kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata,
                        launch_metadata, knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *dist_param,
                        *bound_args.values())
