@@ -6,6 +6,7 @@ TLE_SUPPORTED_PRIMITIVES = [
     ## TLE-Lite
     "range",
     "load",
+    "range",
     "extract_tile",
     "insert_tile",
     "distributed_barrier",  # listed, but rejected at compile time by reject_unsupported_tle

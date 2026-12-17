@@ -140,8 +140,8 @@ def _binary_schedule(reorder):
 @pytest.mark.skip_if_tle_unsupported("range")
 @pytest.mark.parametrize("order", [(True, 1), (1, True)])
 def test_true_and_one_are_compiled_separately(order):
-    if FLAGTREE_BACKEND == "hcu":
-        pytest.skip("requires a CUDA target")
+    if FLAGTREE_BACKEND in ("hcu", "ppu"):
+        pytest.skip("requires a PTX target")
     if not knobs.language.reorder_loop_loads:
         pytest.skip("FLAGTREE_REORDER_LOOP_LOADS=0 drops the hint")
     # A list, not a dict: True and 1 are the same dict key.
@@ -192,3 +192,31 @@ def test_true_and_one_compile_separately_on_hcu():
     hashes = [hashlib.sha256(kernel.asm["llir"].encode()).hexdigest() for kernel in kernels]
     assert hashes[0] != hashes[1]
     assert all("tt.reorder" not in kernel.asm["ttgir"] for kernel in kernels)
+
+
+def _compile_ppu_reorder(reorder):
+    x = torch.arange(16, dtype=torch.int32, device="cuda")
+    y = torch.empty_like(x)
+    kernel = _copy_loop_binary[(1, )](x, y, REORDER=reorder)
+    torch.cuda.synchronize()
+    assert torch.equal(y, x)
+    return kernel
+
+
+@pytest.mark.skipif(FLAGTREE_BACKEND != "ppu", reason="requires a PPU build")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a PPU device")
+@pytest.mark.skipif(not hasattr(ir.builder, "ensure_ttg_layout_attrs"), reason="requires __TLE__ build")
+@pytest.mark.skip_if_tle_unsupported("range")
+def test_true_and_one_compile_separately_on_ppu():
+    if not knobs.language.reorder_loop_loads:
+        pytest.skip("FLAGTREE_REORDER_LOOP_LOADS=0 drops the hint")
+    kernels = [_compile_ppu_reorder(value) for value in (True, 1)]
+    hashes = [hashlib.sha256(kernel.asm["llir"].encode()).hexdigest() for kernel in kernels]
+    assert hashes[0] != hashes[1]
+    assert all("tt.reorder" not in kernel.asm["ttgir"] for kernel in kernels)
+    schedules = [
+        "".join("L" if "tt.load" in line else "S"
+                for line in kernel.asm["ttir"].splitlines() if "tt.load" in line or "tt.store" in line)
+        for kernel in kernels
+    ]
+    assert schedules == ["LLLLSSSS", "LLSLSLSS"]
