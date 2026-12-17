@@ -1209,6 +1209,12 @@ static int64_t getReplicationCost(Value value, Attribute encoding) {
 bool LayoutPropagation::shouldAcceptProposal(const Proposal &proposal) const {
   int64_t beforeCost = 0;
   int64_t afterCost = 0;
+  // Also count how many convert sites the proposal would keep/create. The byte
+  // cost above can prefer replacing one large convert with several small ones
+  // (slow_conv_transpose2d: 1 -> 10 converts, 9 of them i1 masks), which is a
+  // net loss in practice. Never accept a proposal that increases convert count.
+  int beforeSites = 0;
+  int afterSites = 0;
 
   auto getOriginalEncoding = [&](Value value) -> Attribute {
     auto tensorType = dyn_cast<RankedTensorType>(value.getType());
@@ -1262,15 +1268,19 @@ bool LayoutPropagation::shouldAcceptProposal(const Proposal &proposal) const {
             continue;
         }
         auto useType = dyn_cast<RankedTensorType>(value.getType());
-        if (useType && useType.getEncoding() != encoding)
+        if (useType && useType.getEncoding() != encoding) {
           cost += getCvtCost(value);
+          (useProposal ? afterSites : beforeSites) += 1;
+        }
         continue;
       }
       for (auto &[targetVal, dstEnc] : targets) {
         Attribute targetEncoding = useProposal ? getSelectedEncoding(targetVal)
                                                : getCurrentEncoding(targetVal);
-        if (!targetEncoding || targetEncoding != dstEnc)
+        if (!targetEncoding || targetEncoding != dstEnc) {
           cost += getCvtCost(value);
+          (useProposal ? afterSites : beforeSites) += 1;
+        }
       }
     }
     return cost;
@@ -1285,8 +1295,10 @@ bool LayoutPropagation::shouldAcceptProposal(const Proposal &proposal) const {
       Value src = defOp->getOperand(0);
       Attribute srcEncoding =
           useProposal ? getSelectedEncoding(src) : getCurrentEncoding(src);
-      if (!srcEncoding || srcEncoding != encoding)
+      if (!srcEncoding || srcEncoding != encoding) {
+        (useProposal ? afterSites : beforeSites) += 1;
         return getCvtCost(src);
+      }
       return int64_t(0);
     }
     if (!isa<ReduceOp, scf::ForOp, scf::WhileOp, scf::IfOp>(defOp))
@@ -1301,8 +1313,10 @@ bool LayoutPropagation::shouldAcceptProposal(const Proposal &proposal) const {
         continue;
       Attribute operandEncoding = useProposal ? getSelectedEncoding(operand)
                                               : getCurrentEncoding(operand);
-      if (!operandEncoding || operandEncoding != srcEncoding)
+      if (!operandEncoding || operandEncoding != srcEncoding) {
         cost += getCvtCost(operand);
+        (useProposal ? afterSites : beforeSites) += 1;
+      }
     }
     return cost;
   };
@@ -1324,6 +1338,8 @@ bool LayoutPropagation::shouldAcceptProposal(const Proposal &proposal) const {
     afterCost += getReplicationCost(value, encoding);
   }
 
+  if (afterSites > beforeSites)
+    return false;
   return afterCost < beforeCost;
 }
 
@@ -2026,6 +2042,16 @@ SmallVector<Value> LayoutPropagation::propagateToOperands(Value value,
     for (OpOperand &operand : defOp->getOpOperands()) {
       Value operandVal = operand.get();
       if (!isa<RankedTensorType>(operandVal.getType()))
+        continue;
+      // Do not push the backward preference into a multi-use operand: the
+      // backward chain is a single-use path to the writeback convert, and
+      // retagging a shared producer strands converts on its other users
+      // (topk radix: make_range/addi chain; scatter_reduce: shared address
+      // chain). A multi-use convert result is the boundary this phase exists
+      // to remove, so keep propagating through it (kron).
+      if (!backwardCreatedValues.contains(operandVal) &&
+          !hasSingleUse(operandVal) &&
+          !isa_and_nonnull<ConvertLayoutOp>(operandVal.getDefiningOp()))
         continue;
       if (addBackwardEncoding(operandVal, srcEncoding))
         changed.push_back(operandVal);
@@ -2843,6 +2869,22 @@ bool LayoutPropagation::solveSmallComponents() {
     };
     if (proposalHitsOneShotMatmulStore(proposal))
       return false;
+    // Do not retag a boolean mask/compare chain off an MMA layout: the MMA
+    // consumer then needs a convert for every mask use (slow_conv_transpose2d:
+    // 9 x 256x32xi1 #blocked->#mma converts, cvt 1 -> 10).
+    for (auto &it : proposal) {
+      auto valueType = dyn_cast<RankedTensorType>(it.first.getType());
+      if (!valueType || !valueType.getEncoding() || !it.second)
+        continue;
+      if (!valueType.getElementType().isInteger(1))
+        continue;
+      Attribute cur = valueType.getEncoding();
+      bool curMma = isa<MmaEncodingTrait>(cur) || isMmaSliceEncoding(cur);
+      bool dstMma =
+          isa<MmaEncodingTrait>(it.second) || isMmaSliceEncoding(it.second);
+      if (curMma && !dstMma)
+        return false;
+    }
 #endif // __PPU__
     // In a pure data-movement kernel, amplifying a scatter store to remove a
     // convert is a loss when the stored value is only a copy of a coalesced
