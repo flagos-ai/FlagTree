@@ -86,7 +86,7 @@ void lowerFlagCXAtomics(Module &lib) {
 
     // Fence after an acquire load or before a release store.
     IRBuilder<> builder(order == AtomicOrdering::Acquire ? op->getNextNode()
-                                                        : op);
+                                                         : op);
     builder.CreateCall(lib.getOrInsertFunction("llvm.musa.fence.acq.rel",
                                                builder.getVoidTy()));
   };
