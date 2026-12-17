@@ -22,8 +22,10 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import os
 from dataclasses import dataclass, asdict
+from functools import cached_property
 from itertools import product
 from typing import Any, Iterable, Mapping, Sequence, List, Tuple, Union, Optional, Dict, TYPE_CHECKING
 from enum import Enum
@@ -397,6 +399,7 @@ class device_mesh:
         _launch_shape: Sequence[int] | None = None,
         _launch_dim_names: Sequence[str] | None = None,
         _physical_shape: Sequence[int] | None = None,
+        _device_layout: tuple[int, int] | None = None,
         _physical_dim_names: Sequence[str] | None = None,
         _grid_group_axes: Sequence[int] | None = None,
         _grid_group_shape: Sequence[int] | None = None,
@@ -407,6 +410,7 @@ class device_mesh:
             self._shape = tuple(_shape)
             self._dim_names = tuple(_dim_names)
             self._physical_ids = tuple(_physical_ids)
+            self._device_layout = _device_layout
             self._launch_shape = tuple(_launch_shape if _launch_shape is not None else _shape)
             self._launch_dim_names = tuple(_launch_dim_names if _launch_dim_names is not None else _dim_names)
             self._physical_shape = tuple(_physical_shape if _physical_shape is not None else self._launch_shape)
@@ -426,12 +430,16 @@ class device_mesh:
         dim_names = []
         launch_shape = []
         launch_dim_names = []
+        device_end = device_count = 0
         for level_name, level_desc in topology.items():
             if not isinstance(level_name, str) or not level_name:
                 raise ValueError(f"invalid topology level name: {level_name!r}")
             level_shape, level_names = self._parse_level(level_name, level_desc)
             shape.extend(level_shape)
             dim_names.extend(level_names)
+            if level_name == "device":
+                device_end = len(shape)
+                device_count = _prod(level_shape)
             # Device and node coordinates identify the owning rank; they are
             # supplied by FlagCX and therefore are not dimensions of the
             # per-rank Triton launch grid.  Cluster and block coordinates are
@@ -446,6 +454,9 @@ class device_mesh:
         self._shape = tuple(shape)
         self._dim_names = tuple(dim_names)
         self._physical_ids = tuple(range(_prod(shape)))
+        # Preserve the device stride and extent in the original row-major
+        # topology, even when slicing or reshaping removes the device axes.
+        self._device_layout = (_prod(shape[device_end:]), device_count) if device_count else None
         self._physical_shape = self._shape
         self._physical_dim_names = self._dim_names
         self._launch_shape = tuple(launch_shape)
@@ -560,6 +571,7 @@ class device_mesh:
             _launch_shape=self._launch_shape,
             _launch_dim_names=self._launch_dim_names,
             _physical_shape=self._physical_shape,
+            _device_layout=self._device_layout,
             _physical_dim_names=self._physical_dim_names,
             _grid_group_axes=axis_indices,
             _grid_group_shape=extents,
@@ -592,6 +604,7 @@ class device_mesh:
             _launch_shape=self._launch_shape,
             _launch_dim_names=self._launch_dim_names,
             _physical_shape=self._physical_shape,
+            _device_layout=self._device_layout,
             _physical_dim_names=self._physical_dim_names,
         )
 
@@ -655,49 +668,40 @@ class device_mesh:
             _launch_shape=self._launch_shape,
             _launch_dim_names=self._launch_dim_names,
             _physical_shape=self._physical_shape,
+            _device_layout=self._device_layout,
             _physical_dim_names=self._physical_dim_names,
         )
 
-    def __repr__(self):
-        return f"DeviceMesh(shape={self._shape}, names={self._dim_names})"
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, device_mesh):
-            return NotImplemented
+    def _identity(self):
         return (
             self._shape,
             self._dim_names,
             self._physical_ids,
             self._physical_shape,
             self._physical_dim_names,
+            self._device_layout,
             self._launch_shape,
             self._launch_dim_names,
             self._grid_group_axes,
             self._grid_group_shape,
-        ) == (
-            other._shape,
-            other._dim_names,
-            other._physical_ids,
-            other._physical_shape,
-            other._physical_dim_names,
-            other._launch_shape,
-            other._launch_dim_names,
-            other._grid_group_axes,
-            other._grid_group_shape,
         )
 
+    @cached_property
+    def _topology_key(self):
+        # Both JIT and ASTSource stringify constexpr meshes. Equal-shaped slices
+        # can bake different peer ranks into the kernel.
+        return hashlib.sha256(repr(self._identity()).encode()).hexdigest()
+
+    def __repr__(self):
+        return f"DeviceMesh(shape={self._shape}, names={self._dim_names}, topology={self._topology_key})"
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, device_mesh):
+            return NotImplemented
+        return self._identity() == other._identity()
+
     def __hash__(self) -> int:
-        return hash((
-            self._shape,
-            self._dim_names,
-            self._physical_ids,
-            self._physical_shape,
-            self._physical_dim_names,
-            self._launch_shape,
-            self._launch_dim_names,
-            self._grid_group_axes,
-            self._grid_group_shape,
-        ))
+        return hash(self._identity())
 
 
 class _BroadcastSpec:
@@ -1191,7 +1195,7 @@ def _parse_barrier_enum_arg(arg) -> str:
     return str(arg).lower()
 
 
-def _normalize_barrier_order(order) -> attr.MemoryOrder:
+def _normalize_memory_order(order) -> attr.MemoryOrder:
     # Normalize MemoryOrder enum / raw string to the builder-side enum attr.
     order = tl._unwrap_if_constexpr(order)
     if isinstance(order, attr.MemoryOrder):
@@ -1201,8 +1205,8 @@ def _normalize_barrier_order(order) -> attr.MemoryOrder:
     return attr.MemoryOrder.from_str(str(order).lower())
 
 
-def _require_barrier_order(order) -> attr.MemoryOrder:
-    normalized = _normalize_barrier_order(order)
+def _require_memory_order(order) -> attr.MemoryOrder:
+    normalized = _normalize_memory_order(order)
     if normalized is None:
         raise ValueError(f"order must be 'relaxed', 'acquire', 'release', or 'acqrel', got {order!r}")
     return normalized
@@ -1240,7 +1244,7 @@ def _handle_explicit_space_barrier(mesh: device_mesh | None, space: str | attr.F
             barrier_index=index or 0,
             space="chiplet",
             group_kind=_parse_barrier_enum_arg(group_kind),
-            order=_require_barrier_order(order),
+            order=_require_memory_order(order),
             barrier_kind=_parse_barrier_enum_arg(barrier_kind),
             context_id=tl._unwrap_if_constexpr(context_id),
             memory_scope=attr.SyncScope.from_str("system"),
@@ -1266,7 +1270,7 @@ def _handle_explicit_space_barrier(mesh: device_mesh | None, space: str | attr.F
     else:
         group_kind = str(group_kind).lower()
 
-    order = _require_barrier_order(order)
+    order = _require_memory_order(order)
 
     barrier_kind = tl._unwrap_if_constexpr(barrier_kind)
     if isinstance(barrier_kind, BarrierKind):
@@ -1483,8 +1487,16 @@ def _is_buffered_tensor_like(value: Any) -> bool:
 def _normalize_compile_time_remote_shard_id(
     shard_id: int | tuple[int, ...] | list[int],
     scope: device_mesh | None,
+    space: str = "cluster",
 ) -> int:
     linear_shard_id = _normalize_remote_shard_id(shard_id, scope)
+    # Integers already name a rank. Only coordinates are relative to the view.
+    if isinstance(shard_id, (tuple, list)) and scope is not None:
+        if space == "node":
+            linear_shard_id = scope.physical_ids[linear_shard_id]
+        elif space == "device" and scope._device_layout is not None:
+            stride, count = scope._device_layout
+            linear_shard_id = (scope.physical_ids[linear_shard_id] // stride) % count
     if linear_shard_id > 0x7FFFFFFF:
         raise ValueError(f"linearized shard_id {linear_shard_id} exceeds int32 range")
     return linear_shard_id
@@ -1616,7 +1628,7 @@ def _remote_pointer(
         return res
     # Compile-time constant shard id path.
     if isinstance(shard_id, (int, tuple, list)):
-        linear_shard_id = _normalize_compile_time_remote_shard_id(shard_id, scope)
+        linear_shard_id = _normalize_compile_time_remote_shard_id(shard_id, scope, space)
         shard_id_tensor = _semantic.to_tensor(int(linear_shard_id))
         shard_id_tensor = _normalize_runtime_remote_shard_id_tensor(shard_id_tensor)
         return _create_remote_pointers_tensor(tensor, shard_id_tensor, _semantic, dtype=dtype, space=space,
@@ -1630,82 +1642,79 @@ def _remote_pointer(
     return _create_remote_pointers_tensor(tensor, shard_id_tensor, _semantic, dtype=dtype, space=space, offset=offset)
 
 
-def _normalize_node_elem_bytes(dtype) -> int:
+def _normalize_transfer_elem_bytes(dtype) -> int:
     dtype = tl._unwrap_if_constexpr(dtype)
     if not isinstance(dtype, tl.dtype):
-        raise TypeError(f"node space dtype must be a scalar Triton dtype, got {type(dtype).__name__}")
+        raise TypeError(f"remote transfer dtype must be a scalar Triton dtype, got {type(dtype).__name__}")
     elem_bytes = dtype.itemsize
     if elem_bytes <= 0:
-        raise ValueError(f"node space dtype must be byte-addressable, got {dtype}")
+        raise ValueError(f"remote transfer dtype must be byte-addressable, got {dtype}")
     return elem_bytes
 
 
-def _normalize_node_peer(shard_id, scope, _semantic) -> tl.tensor:
+def _normalize_transfer_peer(shard_id, scope, space, _semantic) -> tl.tensor:
     shard_id = _unwrap_remote_shard_id(shard_id)
     scope = tl._unwrap_if_constexpr(scope)
     if scope is not None and not isinstance(scope, device_mesh):
-        raise TypeError(f"node space scope must be device_mesh or None, got {type(scope).__name__}")
+        raise TypeError(f"{space} space scope must be device_mesh or None, got {type(scope).__name__}")
 
     if isinstance(shard_id, (int, tuple, list)):
-        is_coordinate = isinstance(shard_id, (tuple, list))
-        peer = _normalize_compile_time_remote_shard_id(shard_id, scope)
-        if is_coordinate:
-            # Coordinates are relative to the selected mesh. Resolve through
-            # physical_ids so coordinates on a sliced submesh still produce
-            # the corresponding world rank rather than a submesh-local rank.
-            peer = scope.physical_ids[peer]
-            if peer > 0x7FFFFFFF:
-                raise ValueError(f"node space world rank {peer} exceeds int32 range")
+        peer = _normalize_compile_time_remote_shard_id(shard_id, scope, space)
         shard_id = _semantic.to_tensor(peer)
     elif not isinstance(shard_id, tl.tensor):
         shard_id = _semantic.to_tensor(shard_id)
     return _normalize_runtime_remote_shard_id_tensor(shard_id)
 
 
-def _normalize_node_context_id(context_id) -> int:
+def _normalize_transfer_context_id(context_id) -> int:
     context_id = tl._unwrap_if_constexpr(context_id)
     if isinstance(context_id, bool):
-        raise TypeError("node space context_id must be an integer, not bool")
+        raise TypeError("remote transfer context_id must be an integer, not bool")
     if not isinstance(context_id, int):
-        raise TypeError(f"node space context_id must be a compile-time int, got {type(context_id).__name__}")
+        raise TypeError(f"remote transfer context_id must be a compile-time int, got {type(context_id).__name__}")
     if context_id < 0 or context_id > 0x7FFFFFFF:
-        raise ValueError(f"node space context_id must be in int32 range, got {context_id}")
+        raise ValueError(f"remote transfer context_id must be in int32 range, got {context_id}")
     return context_id
 
 
-def _parse_node_context(builder, value, index: int):
+def _create_transfer_remote_pointer(ctx, shard_id, scope, space, dtype, coopkind, context_id, order, signal_slot,
+                                    local_mem, _semantic) -> tl.tensor:
     from triton.runtime import DistributedRtContext
-    value = tl._unwrap_if_constexpr(value)
-    if not isinstance(value, (DistributedRtContext, tl.tuple)):
-        raise TypeError("node space requires DistributedRtContext or a (memory, communicator) handle pair")
-    return _parse_src_arg(builder, value, index)
-
-
-def _create_node_remote_pointer(ctx, shard_id, scope, dtype, coopkind, context_id, signal_slot, local_mem,
-                                _semantic) -> tl.tensor:
     if dtype is None:
-        raise TypeError('tle.remote(..., space="node") requires dtype')
+        raise TypeError(f'tle.remote(..., space="{space}") in copy mode requires dtype')
+
+    ctx = tl._unwrap_if_constexpr(ctx)
+    if not isinstance(ctx, (DistributedRtContext, tl.tuple)):
+        raise TypeError(f"{space} space requires DistributedRtContext or a (memory, communicator) handle pair")
 
     builder = _semantic.builder
     if not hasattr(builder, "create_remote_pointers"):
-        raise RuntimeError("node remote pointer requires TLE remote_pointers support in the active Triton build")
+        raise RuntimeError("remote transfer requires TLE remote_pointers support in the active Triton build")
 
-    peer = _normalize_node_peer(shard_id, scope, _semantic)
+    peer = _normalize_transfer_peer(shard_id, scope, space, _semantic)
     dtype = tl._unwrap_if_constexpr(dtype)
-    _normalize_node_elem_bytes(dtype)
-    context_id = _normalize_node_context_id(context_id)
+    _normalize_transfer_elem_bytes(dtype)
+    context_id = _normalize_transfer_context_id(context_id)
+    order = _require_memory_order(order) if order is not None else None
     coop_kind = tl._unwrap_if_constexpr(coopkind)
+    if coop_kind is None:
+        coop_kind = GroupKind.BLOCK
     coop_kind = coop_kind.value if isinstance(coop_kind, GroupKind) else str(coop_kind).lower()
     coop_kind = attr.FlagCXCoopKind.from_str(coop_kind)
     if coop_kind is None:
         expected = "thread, warp, or block"
         raise ValueError(f"coopkind must be {expected}, got {coop_kind!r}")
 
-    src_mem = _parse_node_context(builder, ctx, 0)
-    comm = _parse_node_context(builder, ctx, 1)
+    src_mem = _parse_src_arg(builder, ctx, 0)
+    comm = _parse_src_arg(builder, ctx, 1)
     options = {}
     if signal_slot is not None:
-        options["signal_slot"] = signal_slot.handle
+        if order is not None and order != _require_memory_order("relaxed"):
+            raise ValueError("a signaled network PUT requires relaxed order")
+        if isinstance(signal_slot,
+                      tl.tensor) and signal_slot.dtype.is_int() and signal_slot.dtype.primitive_bitwidth > 32:
+            raise TypeError("signal_slot must fit in i32 without truncation")
+        options["signal_slot"] = _normalize_signal_scalar(signal_slot, "signal_slot", tl.int32, _semantic).handle
     if local_mem is not None:
         if not isinstance(local_mem, tl.tensor) or local_mem.shape or local_mem.dtype not in (tl.int64, tl.uint64):
             raise TypeError("local_mem must be a scalar 64-bit device memory handle")
@@ -1715,11 +1724,13 @@ def _create_node_remote_pointer(ctx, shard_id, scope, dtype, coopkind, context_i
         remote_ptr_dtype.to_ir(builder),
         src_mem,
         peer.handle,
-        "node",
+        space,
         None,
         comm,
         context_id,
         coop_kind,
+        transfer=space == "device",
+        order=order,
         **options,
     )
     return tl.tensor(remote_op.get_result(0), remote_ptr_dtype)
@@ -1735,6 +1746,8 @@ def remote(
     offset: int | tl.tensor | None = None,
     coopkind: GroupKind | str | None = None,
     context_id: int = 0,
+    mode: str | None = None,
+    order: MemoryOrder | attr.MemoryOrder | str | None = None,
     signal_slot: int | tl.tensor | None = None,
     local_mem: tl.tensor | None = None,
     _semantic: TLESemantic | None = None,
@@ -1747,28 +1760,32 @@ def remote(
       should then use `tle.gpu.local_ptr(...)` to materialize remote pointers.
     - tl.tensor shared-memory pointer (scalar or tensor): returns remote
       pointer directly.
-    - DistributedRtContext with `space="node"`: returns a global pointer
-      marker consumed by a direct `tl.load`/`tl.store` copy pattern.
+    - DistributedRtContext or a runtime (memory, communicator) pair in
+      copy mode produces a marker for a contiguous load/store copy.
 
-    `shard_id` is the target block id inside the current thread block cluster.
+    In cluster space, `shard_id` is the target block id within the cluster.
+    In device space, an integer names a node-local rank. Tuple coordinates
+    are relative to `scope` and resolve to the original node-local rank even
+    when the device mesh has been sliced or reshaped.
     For cluster/device pointer paths, when `scope` is provided, launch cluster
     dimensions are inferred from that mesh and this mode requires `num_ctas=1`
     (one program maps to one block).
 
-    For `space="node"`, `tensor` is a registered-memory `DistributedRtContext`
-    or a pair of scalar 64-bit device handles `(memory, communicator)`.
-    A load from the local buffer followed by a store through the returned
-    pointer performs a put; the reverse performs a get. The local buffer
-    root must be the kernel argument for the registered allocation.
-    Pass a scalar device handle as `local_mem` when that allocation is
-    registered separately from the peer's allocation in `tensor`.
+    Copy mode is selected by `space="node"`. For `space="device"`, use
+    `mode="copy"` or set `FLAGCX_LOAD=ON` on the NVIDIA backend.
+    In copy mode, pass a registered-memory `DistributedRtContext` or a pair
+    of scalar 64-bit device handles `(memory, communicator)`. A local load
+    and a store through the marker perform a put. Reversing the copy
+    performs a get. The local buffer must be a kernel pointer argument.
+    For `space="node"`, use `local_mem` to supply a separate local
+    registration handle for that buffer. The caller is responsible for
+    matching runtime handles to registered allocations.
 
-    Set `signal_slot` on a node put to increment that remote FlagCX signal
-    slot by one after the data is visible on the peer. It uses the same
-    peer and network context as the put. The caller must allocate the slot
-    and supply an in-range scalar index. The put is asynchronous and the
-    receiver still needs its acquire wait before accessing the data.
-    `signal_slot` is only accepted for node puts.
+    A node put with `signal_slot` uses one network PUT that increments
+    the peer's signal after payload delivery. It requires a network context
+    and relaxed order. The caller provides an allocated, in-range slot
+    (a nonnegative scalar i32), waits with acquire semantics on the
+    receiver, and manages send-buffer completion before reuse.
 
     Scalar copies transfer one element and default source/destination offsets
     to zero. Tensor copies require the same contiguous range
@@ -1782,10 +1799,19 @@ def remote(
 
     `dtype` is required. `coopkind` defaults to `GroupKind.BLOCK`, and
     `context_id` defaults to zero and must be a compile-time integer in
-    `[0, INT32_MAX]`, selecting an existing network context. `shard_id` may be a world rank
-    or, with `scope=device_mesh`, a compile-time mesh coordinate.
+    `[0, INT32_MAX]`, selecting an existing context if FlagCX uses the network
+    path. `shard_id` is a world rank for node space and a node-local rank for
+    device space. A compile-time mesh coordinate requires `scope=device_mesh`.
 
-    For `space="device"`, `offset` is the remote-memory element offset and
+    In copy mode, `order` sets the FlagCX put/get memory order. It accepts
+    a compile-time `MemoryOrder` or a string (`"relaxed"`, `"acquire"`,
+    `"release"`, `"acq_rel"` or `"acqrel"`). The default is `"relaxed"`.
+    On the FlagCX peer-to-peer path, `"release"` and `"acq_rel"` fence before
+    a put, and `"acquire"` and `"acq_rel"` fence after a get. The network path
+    uses FlagCX's transport ordering.
+
+    Use pointer arithmetic for offsets in copy mode. For direct device
+    pointer access, `offset` is the required remote-memory element offset and
     may be a Python `int` or scalar integer `tl.tensor`.
     """
     space = tl._unwrap_if_constexpr(space)
@@ -1793,34 +1819,39 @@ def remote(
         raise TypeError(f"space must be str, got {type(space).__name__}")
     if space not in ("cluster", "chiplet", "device", "node"):
         raise ValueError(f"space must be 'cluster', 'chiplet', 'device', or 'node', got {space!r}")
+    mode = tl._unwrap_if_constexpr(mode)
+    if mode is not None:
+        if not isinstance(mode, str) or mode != "copy":
+            raise ValueError('mode must be None or "copy"')
+        if space not in ("device", "node"):
+            raise ValueError(f'{space} space does not support mode="copy"')
     shard_id = _unwrap_remote_shard_id(shard_id)
     scope = tl._unwrap_if_constexpr(scope)
+    offset = tl._unwrap_if_constexpr(offset)
+    order = tl._unwrap_if_constexpr(order)
     signal_slot = tl._unwrap_if_constexpr(signal_slot)
     local_mem = tl._unwrap_if_constexpr(local_mem)
-    if space == "node":
+    if space != "node" and (signal_slot is not None or local_mem is not None):
+        raise TypeError("signal_slot and local_mem require node space")
+    if (space == "node" or mode == "copy"
+            or (space == "device" and getattr(_semantic.builder.options, "flagcx_load", False))):
         if offset is not None:
-            raise TypeError('tle.remote(..., space="node") does not accept offset; '
+            raise TypeError(f'tle.remote(..., space="{space}") in copy mode does not accept offset; '
                             'add element offsets to the returned pointer')
-        # Keep None as an internal sentinel so cluster/device can still reject
-        # an explicitly supplied node-only coopkind. Node behavior defaults to
-        # BLOCK as documented.
-        if coopkind is None:
-            coopkind = GroupKind.BLOCK
-        if signal_slot is not None:
-            signal_slot = _normalize_signal_scalar(signal_slot, "signal_slot", tl.int32, _semantic)
-        return _create_node_remote_pointer(tensor, shard_id, scope, dtype, coopkind, context_id, signal_slot, local_mem,
-                                           _semantic)
-    node_only_args = ["coopkind"] if coopkind is not None else []
-    if signal_slot is not None:
-        node_only_args.append("signal_slot")
-    if local_mem is not None:
-        node_only_args.append("local_mem")
+        remote_ptr = _create_transfer_remote_pointer(tensor, shard_id, scope, space, dtype, coopkind, context_id, order,
+                                                     signal_slot, local_mem, _semantic)
+        if space == "device" and scope is not None:
+            _apply_mesh_cluster_launch(scope, _semantic)
+        return remote_ptr
+    transfer_only_args = ["coopkind"] if coopkind is not None else []
     unwrapped_context_id = tl._unwrap_if_constexpr(context_id)
     if not isinstance(unwrapped_context_id, int) or unwrapped_context_id != 0:
-        node_only_args.append("context_id")
-    if node_only_args:
-        raise TypeError(f'{space} space does not accept node-only argument(s): '
-                        f'{", ".join(node_only_args)}')
+        transfer_only_args.append("context_id")
+    if order is not None:
+        transfer_only_args.append("order")
+    if transfer_only_args:
+        raise TypeError(f'{space} space does not accept copy-only argument(s): '
+                        f'{", ".join(transfer_only_args)}')
     if scope is not None and not isinstance(scope, device_mesh):
         raise TypeError(f"scope must be device_mesh or None, got {type(scope).__name__}")
     if scope is not None and space != "chiplet":

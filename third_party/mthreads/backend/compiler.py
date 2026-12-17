@@ -839,6 +839,16 @@ def _llc_extra_options(metadata: Dict[str, object], options: "MUSAOptions", capa
     return opts
 
 
+def _codegen_opt_level(options, metadata, capability, llc_major):
+    # MP31 llc 14 fails to select a system-scope atomic i64 load at -O0.
+    # Use normal optimized lowering for that operation. Other FlagCX kernels
+    # keep the existing workaround for optimized codegen crashes.
+    if metadata.get("uses_flagcx") and not (capability == 31 and llc_major == 14
+                                            and metadata.get("flagcx_system_i64_load")):
+        return "-O0"
+    return _llc_opt_level(options)
+
+
 def _llc_opt_level(options: "MUSAOptions") -> str:
     """Return the effective llc pass-manager optimization level."""
     level = "-O2"
@@ -1243,14 +1253,14 @@ class MUSABackend(BaseBackend):
         emu_tf32 = capability >= 31
 
         # Keep the source pointer DAG visible in TTIR, just like the device
-        # remote path. Fuse node transfers only at the TTIR -> TTGIR boundary,
+        # remote path. Fuse remote transfers only at the TTIR -> TTGIR boundary,
         # while pointer provenance and original argument ordinals are intact.
         # mthreads builds expose this under mthreads.tle (no standalone tle plugin).
         tle_mod = getattr(mthreads, "tle", None)
         if tle_mod is not None and hasattr(tle_mod, "passes"):
-            tle_mod.passes.add_fuse_node_remote_transfers(pm)
+            tle_mod.passes.add_fuse_remote_transfers(pm)
             # flagtree tle distributed: after fuse, prepend lite device_comm/mem
-            # params while node-transfer bindings still use pre-shift arg indices.
+            # params while remote transfer bindings still use pre-shift arg indices.
             if (DistributedRtContext().is_lite_mode and hasattr(tle_mod.passes, "add_params_for_distribution")):
                 tle_mod.passes.add_params_for_distribution(pm)
 
@@ -1333,7 +1343,7 @@ class MUSABackend(BaseBackend):
             mthreads.passes.ttgpuir.add_tle_finalize_explicit_layouts(pm)
         pm.run(mod, "make_ttgir")
         metadata["uses_sqmma"] = _module_uses_sqmma(mod)
-        metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
+        metadata["tle_remote_buffer_bindings"] = mod.get_operation().get_str_attr("tle.remote_buffer_bindings") or ""
         # launch_cooperative_grid may be toggled during frontend mesh/barrier
         # lowering; refresh metadata like nvidia so the launcher sees False on
         # MUSA (supports_cooperative_grid=False).
@@ -1421,6 +1431,8 @@ class MUSABackend(BaseBackend):
         maxntidx = max(1, int(launch_num_warps) * int(options.warp_size))
         kernel_name_hint = src.get_entry_func_name() if hasattr(src, "get_entry_func_name") else ""
         mthreads.decorate_kernel_abi(llvm_mod, kernel_name_hint, maxntidx)
+        if capability == 31 and metadata.get("uses_flagcx"):
+            metadata["flagcx_system_i64_load"] = mthreads.has_musa_system_i64_load(llvm_mod)
         metadata["uses_mulhi_helper"] = mthreads.module_uses_mulhi_helper(llvm_mod)
 
         metadata["shared"] = src.get_int_attr("ttg.shared")
@@ -1488,9 +1500,7 @@ class MUSABackend(BaseBackend):
             print(ir_text)
 
         capability = _capability_from_arch(arch)
-        # FlagCX-linked kernels: bundled llc crashes in MachineDominatorTree / ISel
-        # at -O1/-O2; -O0 is a known-good workaround until the bitcode/llc gap closes.
-        llc_opt_level = "-O0" if metadata.get("uses_flagcx") else _llc_opt_level(opt)
+        llc_opt_level = _codegen_opt_level(opt, metadata, capability, llc_major)
         llc_opts = [
             "-march=mtgpu",
             f"-mcpu=mp_{capability}",

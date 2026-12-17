@@ -50,7 +50,7 @@ std::optional<int64_t> getConstantIntValue(Value value) {
   return integer.getInt();
 }
 
-LogicalResult verifyNodeContextId(Operation *op, IntegerAttr contextId) {
+LogicalResult verifyTransferContextId(Operation *op, IntegerAttr contextId) {
   if (!contextId)
     return op->emitOpError() << "requires context_id";
   if (contextId.getInt() < 0)
@@ -74,13 +74,14 @@ llvm::LogicalResult verifyDeviceSpace(mlir::Value src, mlir::Value result) {
   return success();
 }
 
-llvm::LogicalResult verifyNodeSpace(RemotePointersOp op) {
+llvm::LogicalResult verifyTransferMarker(RemotePointersOp op) {
+  StringRef space = op.getSpace();
   if (Value result = op.getResult()) {
     auto requireMarkerOperand = [&](Value value,
                                     StringRef name) -> LogicalResult {
       if (!value)
-        return op.emitOpError()
-               << "node remote pointer marker requires " << name << " operand";
+        return op.emitOpError() << space << " remote pointer marker requires "
+                                << name << " operand";
       return success();
     };
     if (failed(requireMarkerOperand(op.getSrc(), "src")) ||
@@ -88,19 +89,21 @@ llvm::LogicalResult verifyNodeSpace(RemotePointersOp op) {
       return failure();
     if (op.getOffset())
       return op.emitOpError()
-             << "node remote pointer marker does not accept an offset operand";
+             << space
+             << " remote pointer marker does not accept an offset operand";
     if (!op.getSrc().getType().isSignlessInteger(64) ||
         !op.getComm().getType().isSignlessInteger(64))
       return op.emitOpError()
-             << "expects node marker src and comm to be i64 handles";
-    if (failed(verifyNodeContextId(op, op.getContextIdAttr())))
+             << "expects " << space << " marker src and comm to be i64 handles";
+    if (failed(verifyTransferContextId(op, op.getContextIdAttr())))
       return failure();
     if (!op.getCoopKindAttr())
-      return op.emitOpError() << "node marker requires coop_kind";
+      return op.emitOpError() << space << " marker requires coop_kind";
     auto ptrTy = dyn_cast<triton::PointerType>(result.getType());
     if (!ptrTy || ptrTy.getAddressSpace() != 1)
       return op.emitOpError()
-             << "node remote pointer marker must produce a scalar global "
+             << space
+             << " remote pointer marker must produce a scalar global "
                 "pointer to an integer or floating-point element";
     Type pointeeTy = ptrTy.getPointeeType();
     unsigned bitWidth = 0;
@@ -109,30 +112,33 @@ llvm::LogicalResult verifyNodeSpace(RemotePointersOp op) {
     else if (auto floatTy = dyn_cast<FloatType>(pointeeTy))
       bitWidth = floatTy.getWidth();
     if (bitWidth < 8 || bitWidth % 8 != 0)
-      return op.emitOpError()
-             << "node remote pointer marker element type must be "
-                "byte-addressable";
-    if (std::optional<int64_t> peer = getConstantIntValue(op.getShardId());
-        peer && *peer < 0)
-      return op.emitOpError() << "expects constant peer to be >= 0";
+      return op.emitOpError() << space
+                              << " remote pointer marker element type must be "
+                                 "byte-addressable";
     if (Value slot = op.getSignalSlot()) {
       if (auto value = getConstantIntValue(slot); value && *value < 0)
         return op.emitOpError("expects constant signal_slot to be >= 0");
+      if (op.getOrderAttr() &&
+          op.getOrderAttr().getValue() != MemoryOrder::RELAXED)
+        return op.emitOpError("a signaled network PUT requires relaxed order");
     }
+    if (std::optional<int64_t> peer = getConstantIntValue(op.getShardId());
+        peer && *peer < 0)
+      return op.emitOpError() << "expects constant peer to be >= 0";
     return success();
   }
 
   return op.emitOpError()
-         << "node remote pointer marker must produce a pointer result";
+         << space << " remote pointer marker must produce a pointer result";
 }
 
 } // namespace RemotePointers
 
-LogicalResult verifyNodeTransfer(Operation *op, Value src, Value dstMem,
-                                 Value comm, Value peer, Value srcOffset,
-                                 Value dstOffset, Value nelems,
-                                 IntegerAttr contextId, IntegerAttr elemBytes,
-                                 FlagCXCoopKind coopKind) {
+LogicalResult verifyRemoteTransfer(Operation *op, Value src, Value dstMem,
+                                   Value comm, Value peer, Value srcOffset,
+                                   Value dstOffset, Value nelems,
+                                   IntegerAttr contextId, IntegerAttr elemBytes,
+                                   FlagCXCoopKind coopKind) {
   auto emitError = [&]() { return op->emitOpError(); };
 
   if (!src.getType().isSignlessInteger(64))
@@ -150,7 +156,7 @@ LogicalResult verifyNodeTransfer(Operation *op, Value src, Value dstMem,
     return emitError() << "expects source and destination offsets to be i64";
   if (!nelems.getType().isSignlessInteger(64))
     return emitError() << "expects nelems to be i64";
-  if (failed(verifyNodeContextId(op, contextId)))
+  if (failed(verifyTransferContextId(op, contextId)))
     return failure();
   if (!elemBytes || elemBytes.getInt() <= 0)
     return emitError() << "expects elem_bytes to be > 0";
@@ -170,6 +176,9 @@ LogicalResult verifyNodeTransfer(Operation *op, Value src, Value dstMem,
       constant && *constant <= 0)
     return emitError() << "expects constant nelems to be > 0";
 
+  if (auto put = dyn_cast<RemotePutOp>(op); put && put.getSignalSlot())
+    if (failed(verifyNonNegativeConstant(put.getSignalSlot(), "signal_slot")))
+      return failure();
   if (failed(verifyNonNegativeConstant(peer, "peer")) ||
       failed(verifyNonNegativeConstant(srcOffset, "src_offset")) ||
       failed(verifyNonNegativeConstant(dstOffset, "dst_offset")))

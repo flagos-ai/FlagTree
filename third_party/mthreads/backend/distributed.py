@@ -15,13 +15,6 @@ import os
 import sys
 
 
-def flagcx_packages_detector() -> bool:
-    from .flagcx_wrapper import (  # noqa: F401
-        FLAGCXLibrary, flagcxDevCommRequirements, flagcxUniqueId, FLAGCX_WIN_COLL_SYMMETRIC,
-    )
-    return True
-
-
 @dataclass
 class FlagcxRuntimeConfig:
     bt_name: str = "libflagcx_device.bc"
@@ -36,21 +29,15 @@ class FlagcxRuntimeConfig:
         spec = PathFinder.find_spec("flagcx", sys.path)
         return Path(spec.origin).parent if spec is not None else None
 
-    def _is_available(self):
+    def _host_bindings_available(self):
         for key in ("USE_FLAGCX", "USE_DIST", "USE_DISTRIBUTED", "USE_TLE_DIST", "USE_TLE_DISTRIBUTED"):
             if os.environ.get(key) in ("OFF", "0", "false"):
                 return False
-        # Do not import flagcx_wrapper/torch at module import time: the mthreads
-        # compiler imports this module during triton backend discovery, and
-        # torch_musa autoload would re-enter a partially initialized triton.
-        # Path probes are enough for compile-time linking; the wrapper is used
-        # later from communication.py once torch is fully loaded.
-        if self._probe_bitcode():
-            return True
-        try:
-            return flagcx_packages_detector()
-        except Exception:
-            return False
+        # Device code can use handles owned by the caller without the Python
+        # communication runtime. Importing the wrappers here would also pull
+        # torch into backend discovery while Triton is only partly initialized.
+        return ((Path(__file__).parent / "flagcx_wrapper.py").is_file()
+                and (self.triton_path / "experimental/tle/language/flagcx_wrapper.py").is_file())
 
     def _probe_bitcode(self):
         for path in (
@@ -66,13 +53,13 @@ class FlagcxRuntimeConfig:
 
     def __init__(self, path_order=0):
         self.flagcx_whl_path = self._get_flagcx_wheel_path()
-        self.is_available = self._is_available()
+        self._find_flagcx_module_path()
+        self.is_available = self._host_bindings_available()
         if not self.is_available and not self._probe_bitcode():
             self.bitcode_path = None
             self.shared_lib_path = None
             self.include_path = None
             return
-        self._find_flagcx_module_path()
         try:
             self.bitcode_path = self._get_bitcode_paths()[path_order]
         except RuntimeError:
@@ -85,9 +72,9 @@ class FlagcxRuntimeConfig:
             self.include_path = self._get_include_paths()[path_order]
         except RuntimeError:
             self.include_path = None
-        # Available for host runtime if so+include exist; bitcode alone is OK
-        # for compile-only linking.
-        self.is_available = bool(self.bitcode_path) or bool(self.shared_lib_path and self.include_path)
+        # Device linking only uses bitcode_path. The host helper imports the
+        # two wrappers and needs both a shared library and headers.
+        self.is_available = self.is_available and bool(self.shared_lib_path and self.include_path)
 
     def _check_path_available(self, paths, name):
         available_paths = [Path(p) for p in paths if p and Path(p).exists()]
@@ -198,7 +185,7 @@ class Distributed:
 
     @property
     def is_available(self):
-        return bool(flagcx_rt_conf.shared_lib_path and flagcx_rt_conf.include_path)
+        return flagcx_rt_conf.is_available
 
 
 def _normalize_musa_arch(arch):

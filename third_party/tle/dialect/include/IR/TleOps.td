@@ -507,11 +507,16 @@ def Tle_RemotePointersOp : Tle_Op<"remote_pointers", [
     Optional<I32>:$signal_slot,
     Optional<I64>:$local_mem,
     OptionalAttr<I32Attr>:$context_id,
-    OptionalAttr<Tle_FlagCXCoopKindAttr>:$coop_kind
+    OptionalAttr<Tle_FlagCXCoopKindAttr>:$coop_kind,
+    UnitAttr:$transfer,
+    OptionalAttr<Tle_MemoryOrderAttr>:$order
   );
 
   let results = (outs Tle_LocalPointerResultType:$result);
   let hasVerifier = 1;
+  let extraClassDeclaration = [{
+    bool isTransferMarker() { return getSpace() == "node" || getTransfer(); }
+  }];
 }
 
 def Tle_GetNumPesOp : Tle_Op<"get_num_pes"> {
@@ -523,17 +528,20 @@ def Tle_GetNumPesOp : Tle_Op<"get_num_pes"> {
   let hasVerifier = 1;
 }
 
-class Tle_NodeTransferOp<string mnemonic, dag extraArgs = (ins)> : Tle_Op<mnemonic, [
+class Tle_RemoteTransferOp<string mnemonic, dag extraArgs = (ins)> : Tle_Op<mnemonic, [
     MemoryEffects<[MemRead, MemWrite]>
 ]> {
-  let summary = "execute a fused inter-node memory transfer";
+  let summary = "execute a fused FlagCX memory transfer";
   let description = [{
-    Represents an explicit inter-node transfer after a node-space
-    tle.remote_pointers marker and its load/store users have been fused.
+    Represents a transfer after a tle.remote_pointers marker and its
+    load/store users have been fused. team_kind selects the rank domain.
+    INTRA interprets peer as a node-local rank. WORLD interprets peer as
+    a global rank and is the default.
     Offsets and nelems are expressed in elements; elem_bytes is applied during
     lowering to form byte offsets and the byte count passed to FlagCX. Nelems
     must be greater than zero. context_id must be an i32 attribute in
-    [0, INT32_MAX] selecting an existing network context.
+    [0, INT32_MAX] selecting a context when FlagCX uses the network path.
+    order selects the FlagCX memory order and defaults to relaxed.
   }];
 
   let arguments = !con((ins
@@ -546,22 +554,25 @@ class Tle_NodeTransferOp<string mnemonic, dag extraArgs = (ins)> : Tle_Op<mnemon
     I64:$nelems,
     I32Attr:$context_id,
     I64Attr:$elem_bytes,
-    Tle_FlagCXCoopKindAttr:$coop_kind
+    Tle_FlagCXCoopKindAttr:$coop_kind,
+    DefaultValuedAttr<Tle_FlagCXTeamKindAttr, "::mlir::triton::tle::FlagCXTeamKind::WORLD">:$team_kind,
+    DefaultValuedAttr<Tle_MemoryOrderAttr, "::mlir::triton::tle::MemoryOrder::RELAXED">:$order
   ), extraArgs);
 
   let hasVerifier = 1;
 }
 
-def Tle_NodePutOp : Tle_NodeTransferOp<"node_put", (ins Optional<I32>:$signal_slot)> {
-  let summary = "put data from local registered memory to a remote node";
+def Tle_RemotePutOp : Tle_RemoteTransferOp<"remote_put", (ins Optional<I32>:$signal_slot)> {
+  let summary = "put data from local registered memory to a peer";
   let description = [{
-    When signal_slot is present, the put increments that signal slot on the
-    destination after the transferred data is visible there.
+    A signal_slot selects a network PUT with one receiver-side increment after
+    payload delivery. This form requires a WORLD peer, a network context and
+    the default order. The receiver owns the matching acquire wait.
   }];
 }
 
-def Tle_NodeGetOp : Tle_NodeTransferOp<"node_get"> {
-  let summary = "get data from a remote node into local registered memory";
+def Tle_RemoteGetOp : Tle_RemoteTransferOp<"remote_get"> {
+  let summary = "get data from a peer into local registered memory";
 }
 
 def Tle_GetDeviceIdOp : Tle_Op<"get_device_id"> {

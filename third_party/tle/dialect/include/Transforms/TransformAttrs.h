@@ -53,6 +53,10 @@ inline constexpr llvm::StringLiteral
 inline constexpr llvm::StringLiteral
     kTlePipeCommitCpAsyncAttr("tle.pipe_commit_cp_async");
 
+// A reusable TLE pipe acquires the empty phase collectively in its writer role.
+inline constexpr llvm::StringLiteral
+    kTlePipeCollectiveAcquireAttr("tle.pipe_collective_acquire");
+
 // Marks TMA store ops whose commit-group boundary is represented explicitly by
 // a following tle.tma_store.commit_group op.
 inline constexpr llvm::StringLiteral
@@ -71,6 +75,12 @@ inline constexpr llvm::StringLiteral kTleEnableEncodingRematerializationAttr(
 // reorder-loop-loads hook in the upstream LoopUnroll pass. The name matches the
 // frontend attribute set in code_generator.py.
 inline constexpr llvm::StringLiteral kTleReorderLoopLoadsAttr("tt.reorder");
+
+// Marks a gpu.barrier that TleInsertLocalPointerBarriers emitted to order the
+// shared-memory accesses of tle.gpu.local_ptr. A backend whose plain barrier
+// also drains global memory can lower it to a shared-memory-only barrier.
+inline constexpr llvm::StringLiteral
+    kTleSharedOnlyBarrierAttr("tle.shared_only");
 
 // Transient tag the reorder-loop-loads hook puts on every top-level op that
 // loopUnrollByFactor clones, holding the unrolled iteration it belongs to. It
