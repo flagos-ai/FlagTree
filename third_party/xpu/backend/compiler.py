@@ -319,6 +319,9 @@ class XPUBackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         passes.common.add_inliner(pm)
+        if opt.arch == 3 and not XPUBackend.is_tle_kernel(mod) and xpu.mark_kl3_descriptors(mod):
+            passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
+            metadata["expanded_descriptors"] = True
         passes.ttir.add_rewrite_tensor_pointer(pm)
         passes.ttir.add_combine(pm)
         passes.common.add_canonicalizer(pm)
@@ -390,6 +393,10 @@ class XPUBackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         passes.ttir.add_loop_aware_cse(pm)
+        if metadata.get("expanded_descriptors"):
+            if xpu.prepare_kl3_storage(mod, metadata["is_sdnn"]):
+                metadata["kl3_storage"] = True
+                passes.common.add_canonicalizer(pm)
         if metadata["is_tle"]:
             if metadata["flagcx_implicit_args"]:
                 xpu.passes.ttxpuir.add_params_for_distribution(pm)
@@ -547,7 +554,7 @@ class XPUBackend(BaseBackend):
             xpu.passes.ttxpuir.add_tritonxpu_legalize_pass(pm, XPUBackend.buffer_len, core_num, groups_per_cluster,
                                                            is_use_mask_zero)
             passes.common.add_canonicalizer(pm)
-            if not TTXPU_F_OHTER_VALUE_SIM:
+            if not TTXPU_F_OHTER_VALUE_SIM and not metadata.get("expanded_descriptors"):
                 xpu.passes.ttxpuir.add_tritonxpu_mask_pass(pm, opt.isClusterOneCoreActOnly, is_use_mask_zero)
             passes.common.add_canonicalizer(pm)
             passes.common.add_cse(pm)
