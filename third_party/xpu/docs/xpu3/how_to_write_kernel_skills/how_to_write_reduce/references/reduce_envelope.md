@@ -27,11 +27,13 @@ transposing GM -> LM copy, which `tle.gpu.copy` cannot express.
 | `tl.load(local_ptr, mask=..., other=0)` | does not compile: `'tt.load' op failed to verify that mask type matches ptr type` — the pointer is `!tt.ptr<T, 0>` from `tle_local_ptr` and the verifier has no mask rule for that address space |
 | descriptor `padding="zero"` | not honoured on this path |
 
-**Use zero-fill instead**, and only where the overhang leaves the tensor. See SKILL.md;
-the short version is that a clamped `tle.gpu.copy` leaves stale LM bytes, and clearing
-the buffer before the one short step makes an arbitrary extent exact (verified on
-f32/f16/bf16/int8/16/32/64 over 64x100, 64x513, 256x1000, 8192x8191, 600x40999 at
-YBLOCK 128, 64x3).
+For a descriptor copy into private LM, use the descriptor's `padding="zero"`
+when invalid lanes should contribute zero to the reduction. When the tile
+extends past the descriptor shape, the cluster backend fills the uncovered
+slots after the clamped DMA completes. Floating-point descriptors also accept
+`padding="nan"`. An asynchronous copy still requires its normal wait before
+reading the tile. Older cluster backends need the explicit pre-clear for short
+copies.
 
 Where the overhang stays *inside* the tensor — a `(B * N, K)` descriptor, where a K
 block runs into the next row and an N block into the next batch — zero-fill cannot

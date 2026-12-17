@@ -4140,6 +4140,7 @@ struct XPUTLELocalStoreOpConversion
 struct TileDmaSeg {
   Value gmElemOffset;
   unsigned lmElemOffset;
+  unsigned capacity;
   Value validCount;
 };
 
@@ -4282,7 +4283,7 @@ coalesceRuns(ConversionPatternRewriter &rewriter, Location loc,
             select(icmp_slt(gCoord, realShapes[d]), validCount, zeroI32);
       }
     }
-    segs.push_back({gmRun, runStart, validCount});
+    segs.push_back({gmRun, runStart, runLen, validCount});
     n += runLen;
   }
   return segs;
@@ -4315,7 +4316,7 @@ static SmallVector<TileDmaSeg> planLargeNOutputSegments(
       validCount = select(icmp_slt(rowIdx, realShapes[0]), validCount, zeroI32);
     }
     validCount = select(writeGate, validCount, zeroI32);
-    segs.push_back({gmElemOffset, k, validCount});
+    segs.push_back({gmElemOffset, k, 1, validCount});
   }
   return segs;
 }
@@ -4451,7 +4452,7 @@ planTileSegmentsLegacy(ConversionPatternRewriter &rewriter, Location loc,
       validCount = select(inBound, validCount, zeroI32);
     }
   }
-  segs.push_back({gmElemOffset, 0, validCount});
+  segs.push_back({gmElemOffset, 0, elemsPerCore, validCount});
   return segs;
 }
 
@@ -4646,6 +4647,42 @@ struct XPUTLECopyG2LOpConversion
       else
         createGuardedGM2LMOp(rewriter, ctx, loc, srcPtr, dstPtrSeg, zeroI32,
                              copyBytes);
+      // DMA only initializes the valid prefix. Initialize the remaining
+      // slots with the descriptor's padding value when this run is short.
+      // KL3 can update a whole word for an odd halfword transfer. Drain that
+      // DMA before touching the other half of its last word.
+      if (!toShared && !shapesG2L.empty()) {
+        Value limit = i32_val(seg.capacity);
+        Block *entry = rewriter.getInsertionBlock();
+        Block *done = rewriter.splitBlock(entry, rewriter.getInsertionPoint());
+        Block *start = rewriter.createBlock(done);
+        Block *fill = rewriter.createBlock(done, {i32_ty}, {loc});
+        rewriter.setInsertionPointToEnd(entry);
+        rewriter.create<LLVM::CondBrOp>(loc, icmp_slt(seg.validCount, limit),
+                                        start, done);
+        rewriter.setInsertionPointToStart(start);
+        createMfenceOp(rewriter, loc, 1);
+        rewriter.create<LLVM::BrOp>(loc, ValueRange{seg.validCount}, fill);
+        rewriter.setInsertionPointToStart(fill);
+        Value pos = fill->getArgument(0);
+        Value slot = gep(ptr_ty(ctx, dstSpace), elemTy, dstPtrSeg, pos);
+        Type storageTy = IntegerType::get(ctx, elemBytes * 8);
+        APInt bits(elemBytes * 8, 0);
+        if (op->hasAttr("xpu.pad_nan")) {
+          auto fpTy = dyn_cast<FloatType>(elemTy);
+          if (!fpTy)
+            return op.emitOpError("NaN padding requires floating-point elements");
+          bits = APFloat::getQNaN(fpTy.getFloatSemantics()).bitcastToAPInt();
+        }
+        Value value = rewriter.create<LLVM::ConstantOp>(
+            loc, storageTy, rewriter.getIntegerAttr(storageTy, bits));
+        rewriter.create<LLVM::StoreOp>(loc, value, slot);
+        Value next = add(pos, i32_val(1));
+        rewriter.create<LLVM::CondBrOp>(loc, icmp_slt(next, limit), fill,
+                                        ValueRange{next}, done, ValueRange{});
+        rewriter.setInsertionPointToStart(done);
+      }
+
     }
 
     bool isSync = op.getIsSync();

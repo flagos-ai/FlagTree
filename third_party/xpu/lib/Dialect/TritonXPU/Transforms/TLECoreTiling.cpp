@@ -734,6 +734,21 @@ struct TritonXPUTLECoreTilingPass
     mlir::MLIRContext *context = &getContext();
     mlir::ModuleOp mod = getOperation();
 
+    // Preserve descriptor padding before the cluster type converter replaces
+    // the descriptor with its global base pointer.
+    mod.walk([](TLECopyGlobalToLocalOp op) {
+      bool padNan = false;
+      Value desc = op.getDesc();
+      if (auto arg = dyn_cast<BlockArgument>(desc)) {
+        if (auto fn = dyn_cast<triton::FuncOp>(arg.getOwner()->getParentOp()))
+          padNan = fn.getArgAttr(arg.getArgNumber(), "tt.xpu_padding_nan") != nullptr;
+      } else if (auto make = desc.getDefiningOp<triton::MakeTensorDescOp>()) {
+        padNan = make.getPadding() == triton::PaddingOption::PAD_NAN;
+      }
+      if (padNan)
+        op->setAttr("xpu.pad_nan", UnitAttr::get(op.getContext()));
+    });
+
     if (!decideTiling(mod)) {
       LLVM_DEBUG(llvm::dbgs() << "[TLECoreTiling] disabled (no-op fallback)\n");
       return;
