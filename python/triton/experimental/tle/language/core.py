@@ -5,12 +5,45 @@ import triton.language.core as tl
 
 
 class range(tl.range):
-    """
-    FlagTree/TLE extension of :func:`triton.language.range`.
+    """TLE extension of :func:`triton.language.range` for Ascend loops.
 
     Behaves exactly like ``tl.range`` but adds the ``reorder`` hint, a
     TLE-specific extension that is intentionally kept out of the upstream
     Triton primitive.
+
+    Loop vectorization
+    ------------------
+
+    :param loop_vectorize_factor: Number of independent iterations to vectorize
+        together. Must be a compile-time integer and a positive power of two.
+        Defaults to ``None``, which disables loop vectorization.
+
+    Choose the factor so that the vectorized tile footprint
+    (``loop_vectorize_factor * tile size per iteration``, measured in bytes),
+    together with other live buffers, fits in the Ascend Unified Buffer (UB).
+    The vectorization pass does not account for UB capacity; the user must
+    choose a suitable factor. A large factor can cause compilation to fail
+    with a UB overflow even when the scalar kernel compiles successfully.
+
+    When vectorization is enabled, cross-iteration memory dependencies are not
+    allowed, including dependencies through aliased pointers. The compiler does
+    not check this requirement, and violating it can silently produce incorrect
+    results. For example, a recurrence such as
+    ``tl.store(Y + i + 1, tl.load(Y + i) + 1.0)`` must not be vectorized.
+
+    Supported loop-carried values are limited to overwrite assignments whose
+    previous value is not read (``value = expression``) and integer or
+    floating-point ``+`` accumulation (``total += expression``).
+    Intermediate accumulator values cannot otherwise be used inside the loop.
+    Other loop-carried forms fall back to the original loop with a diagnostic
+    message on stderr.
+
+    Floating-point accumulation is reassociated, so rounding and results can
+    differ from the scalar loop. Use ``loop_vectorize_factor=None`` when the
+    original sequential floating-point evaluation order is required.
+
+    Loop load reordering
+    --------------------
 
     ``reorder`` only takes effect together with ``loop_unroll_factor``. It
     instructs the FlagTree ``reorder-loop-loads`` optimization to issue the
@@ -39,17 +72,24 @@ class range(tl.range):
     ``__FLAGTREE_REORDER_LOOP_LOADS__`` enabled.
     ``FLAGTREE_REORDER_LOOP_LOADS=0``
     (``knobs.language.reorder_loop_loads``) drops the hint at run time.
+
+    :param reorder: Whether and how far to move loads from later unrolled
+        iterations ahead of earlier compute. ``True`` issues all unrolled
+        loads first; an integer ``k >= 1`` keeps them at most ``k`` iterations
+        ahead. Requires ``loop_unroll_factor``.
+    :type reorder: bool or int
     """
 
     def __init__(self, arg1, arg2=None, step=None, num_stages=None, loop_unroll_factor=None,
                  disallow_acc_multi_buffer=False, flatten=False, warp_specialize=False, disable_licm=False,
-                 reorder=False):
+                 loop_vectorize_factor=None, reorder=False):
         super().__init__(arg1, arg2, step, num_stages, loop_unroll_factor, disallow_acc_multi_buffer, flatten,
                          warp_specialize, disable_licm)
         reorder = tl._unwrap_if_constexpr(reorder)
         if not (isinstance(reorder, builtins.bool) or (isinstance(reorder, builtins.int) and reorder >= 1)):
             raise ValueError(f"tle.range: reorder must be a bool or an int >= 1, got {reorder!r}")
         self.reorder = reorder
+        self.loop_vectorize_factor = loop_vectorize_factor
 
 
 # -----------------------

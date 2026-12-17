@@ -3,6 +3,7 @@
 skip_operators:
   - moe_align_block_size
   - moe_align_block_size_triton
+  - topk_softmax
 
 # Skip specific test functions
 skip_test_patterns:

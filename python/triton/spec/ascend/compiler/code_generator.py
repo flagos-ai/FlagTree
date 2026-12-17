@@ -1207,6 +1207,7 @@ class CodeGenerator(ast.NodeVisitor):
             return
         num_stages = None
         loop_unroll_factor = None
+        loop_vectorize_factor = None
         disallow_acc_multi_buffer = False
         flatten = False
         warp_specialize = False
@@ -1229,6 +1230,7 @@ class CodeGenerator(ast.NodeVisitor):
                 raise AssertionError('Only `range` iterator supports num_stages <= 2')
 
             loop_unroll_factor = iterator.loop_unroll_factor
+            loop_vectorize_factor = getattr(iterator, 'loop_vectorize_factor', None)
             disallow_acc_multi_buffer = iterator.disallow_acc_multi_buffer
             flatten = iterator.flatten
             warp_specialize = iterator.warp_specialize
@@ -1293,6 +1295,8 @@ class CodeGenerator(ast.NodeVisitor):
                         "tt.reorder",
                         self.builder.get_bool_attr(True) if reorder is True else self.builder.get_int32_attr(reorder),
                     )
+            if _unwrap_if_constexpr(loop_vectorize_factor) is not None:
+                for_op.set_attr("tt.loop_vectorize_factor", self.builder.get_int32_attr(loop_vectorize_factor))
             if disallow_acc_multi_buffer:
                 for_op.set_attr("tt.disallow_acc_multi_buffer", self.builder.get_unit_attr())
             if flatten:

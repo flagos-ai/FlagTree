@@ -15,6 +15,7 @@ from .tile import (
 from . import gpu, raw
 
 __all__ = [
+    "range",
     "load",
     "range",
     "dsa",
