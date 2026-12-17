@@ -1507,6 +1507,29 @@ __device__ inline float eval_as_float(float x) {
 }
 
 __device__ inline float exp2f(float x) {
+#ifdef __arch_xpu3__
+  if (x >= 128.0f)
+    return __builtin_inff();
+  if (x >= -126.0f && x < 127.0f) {
+    // Reduce to |r| <= 0.5. The scale 2^k is exactly representable here.
+    int k = static_cast<int>(x);
+    float r = x - static_cast<float>(k);
+    int adjust = static_cast<int>(r > 0.5f) - static_cast<int>(r < -0.5f);
+    k += adjust;
+    r -= static_cast<float>(adjust);
+    float scale = __builtin_bit_cast(float, static_cast<uint32_t>(k + 127) << 23);
+    // Degree-eight Taylor expansion of 2^r, evaluated with FP32 FMAs.
+    float p = 1.32154868e-6f;
+    p = __builtin_fmaf(p, r, 1.52527338e-5f);
+    p = __builtin_fmaf(p, r, 1.54035304e-4f);
+    p = __builtin_fmaf(p, r, 1.33335581e-3f);
+    p = __builtin_fmaf(p, r, 9.61812911e-3f);
+    p = __builtin_fmaf(p, r, 5.55041087e-2f);
+    p = __builtin_fmaf(p, r, 2.40226507e-1f);
+    p = __builtin_fmaf(p, r, 6.93147181e-1f);
+    return scale * __builtin_fmaf(p, r, 1.0f);
+  }
+#endif
   int N = 32;
   uint32_t abstop;
   uint64_t ki, t;
