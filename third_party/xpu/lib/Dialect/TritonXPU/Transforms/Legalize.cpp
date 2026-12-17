@@ -2,6 +2,7 @@
 // TODO[dyq]: Pass Description
 //===----------------------------------------------------------------------===//
 
+#include "PredicateDMALayout.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
@@ -5541,6 +5542,8 @@ struct TritonXPULegalizePass
 
     // Hoist loop-invariant GM2LM[Mask] chains to FuncOp entry block.
     hoistGm2lmCacheChains(m);
+    // The offset analysis may be disabled for this pipeline.
+    m.walk([](GM2LMOp transfer) { applyDensePredicateLayout(transfer); });
   }
 };
 

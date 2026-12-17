@@ -29,76 +29,43 @@ public:
   }
 
   void memoryCse(ModuleOp &m) {
-    // 1. Get Op Line
-    DenseMap<Operation *, unsigned> op2Line;
-    getOpLine(m, op2Line);
-
-    // 2. Get Common LoadOps
-    DenseMap<Operation *, SetVector<Operation *>> memoryMap;
-    m.walk([&](triton::xpu::GM2LMOp gm2lmOp) {
-      auto parentOp = gm2lmOp->getParentOp();
-      memoryMap[parentOp].insert(gm2lmOp);
-    });
-    m.walk([&](triton::xpu::GM2LMMaskOp gm2lmOp) {
-      auto parentOp = gm2lmOp->getParentOp();
-      memoryMap[parentOp].insert(gm2lmOp);
-    });
-
-    // 3. Eliminate Common LoadOps, But Excluding Inplace Case
-    SetVector<Operation *> erasedOps;
-    for (const auto &pair : memoryMap) {
-      auto op = pair.first;
-      auto loadOps = pair.second;
-      if (loadOps.size() > 1) {
-        for (int i = 0; i < loadOps.size() - 1; ++i) {
-          for (int j = i + 1; j < loadOps.size(); ++j) {
-            if (!erasedOps.count(loadOps[i]) && !erasedOps.count(loadOps[j])) {
-              if (auto load0 = dyn_cast<triton::xpu::GM2LMOp>(loadOps[i])) {
-                auto ptr1 = load0.getPtr();
-                auto ptr2 = cast<triton::xpu::GM2LMOp>(loadOps[j]).getPtr();
-                bool noInplace = true;
-                for (auto user : ptr1.getUsers()) {
-                  if (auto storeOp = dyn_cast<triton::xpu::LM2GMOp>(user)) {
-                    if (op2Line[loadOps[i]] < op2Line[storeOp] &&
-                        op2Line[storeOp] < op2Line[loadOps[j]]) {
-                      noInplace &= false;
-                    }
-                  }
-                }
-                if (noInplace && ptr1 == ptr2) {
-                  loadOps[j]->getResults().replaceAllUsesWith(
-                      loadOps[i]->getResults());
-                  erasedOps.insert(loadOps[j]);
-                }
-              } else if (auto load0 =
-                             dyn_cast<triton::xpu::GM2LMMaskOp>(loadOps[i])) {
-                auto ptr1 = load0.getPtr();
-                auto ptr2 = cast<triton::xpu::GM2LMMaskOp>(loadOps[j]).getPtr();
-                bool noInplace = true;
-                for (auto user : ptr1.getUsers()) {
-                  if (auto storeOp = dyn_cast<triton::xpu::LM2GMMaskOp>(user)) {
-                    if (op2Line[loadOps[i]] < op2Line[storeOp] &&
-                        op2Line[storeOp] < op2Line[loadOps[j]]) {
-                      noInplace &= false;
-                    }
-                  }
-                }
-                if (noInplace && ptr1 == ptr2) {
-                  loadOps[j]->getResults().replaceAllUsesWith(
-                      loadOps[i]->getResults());
-                  erasedOps.insert(loadOps[j]);
-                }
-              }
-            }
-          }
+    // Only share a read within one block and one uninterrupted read epoch.
+    // Distinct SSA addresses can alias, so checking users of just the first
+    // pointer cannot prove there was no intervening write.
+    m.walk([&](Block *block) {
+      SmallVector<Operation *> reads;
+      for (Operation &op : llvm::make_early_inc_range(*block)) {
+        if (op.getNumRegions() ||
+            mightHaveEffect<MemoryEffects::Write, MemoryEffects::Free>(&op)) {
+          reads.clear();
+          continue;
         }
-      }
-      for (auto op : erasedOps) {
-        if (op->use_empty()) {
-          op->erase();
+        auto load = dyn_cast<GM2LMOp>(&op);
+        auto masked = dyn_cast<GM2LMMaskOp>(&op);
+        if (!load && !masked)
+          continue;
+        if ((load && (load.getAtomicSim() || load.getBufPtr())) ||
+            (masked && (masked.getAtomicSim() || masked.getBufPtr()))) {
+          reads.clear();
+          continue;
         }
+
+        // Include the opcode, exact SSA operands (mask, length and fill),
+        // result type, layout and transfer properties. A source location is
+        // not part of the read. Keep the earlier result, which dominates.
+        auto found = llvm::find_if(reads, [&](Operation *prior) {
+          return OperationEquivalence::isEquivalentTo(
+              prior, &op, OperationEquivalence::exactValueMatch, nullptr,
+              OperationEquivalence::Flags::IgnoreLocations);
+        });
+        if (found == reads.end()) {
+          reads.push_back(&op);
+          continue;
+        }
+        op.replaceAllUsesWith((*found)->getResults());
+        op.erase();
       }
-    }
+    });
   }
 
   void lmCache(ModuleOp &m) {
