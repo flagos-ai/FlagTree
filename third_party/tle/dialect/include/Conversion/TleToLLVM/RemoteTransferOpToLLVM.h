@@ -2,12 +2,12 @@
  * Copyright 2025-     FlagOS Contributors
  *
  * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files
- * (the "Software"), to deal in the Software without restriction,
- * including without limitation the rights to use, copy, modify, merge,
- * publish, distribute, sublicense, and/or sell copies of the Software,
- * and to permit persons to whom the Software is furnished to do so,
- * subject to the following conditions:
+ * a copy of this software and associated documentation files (the
+ * "Software"), to deal in the Software without restriction, including
+ * without limitation the rights to use, copy, modify, merge, publish,
+ * distribute, sublicense, and/or sell copies of the Software, and to
+ * permit persons to whom the Software is furnished to do so, subject to
+ * the following conditions:
  *
  * The above copyright notice and this permission notice shall be
  * included in all copies or substantial portions of the Software.
@@ -21,13 +21,15 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
-#ifndef TRITON_TLE_CONVERTARGTOMEMDESC_H
-#define TRITON_TLE_CONVERTARGTOMEMDESC_H
+#ifndef TLE_RAW_CONVERSION_TLETOLLVM_REMOTETRANSFEROPTOLLVM_H
+#define TLE_RAW_CONVERSION_TLETOLLVM_REMOTETRANSFEROPTOLLVM_H
 
-#include "mlir/IR/PatternMatch.h"
+#include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 
 namespace mlir::triton::tle {
-void populateConvertArgToMemDescPatterns(RewritePatternSet &patterns);
-}
+void populateRemoteTransferOpToLLVMPatterns(
+    mlir::LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
+    PatternBenefit benefit);
+} // namespace mlir::triton::tle
 
 #endif

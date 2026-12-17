@@ -432,9 +432,9 @@ class HIPBackend(BaseBackend):
     def make_ttgir(mod, metadata, options):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
-        # Fuse node transfers before inserting the implicit runtime arguments,
+        # Fuse remote transfers before inserting the implicit runtime arguments,
         # while pointer bindings still refer to the original argument indices.
-        tle.passes.add_fuse_node_remote_transfers(pm)
+        tle.passes.add_fuse_remote_transfers(pm)
         if DistributedRtContext().is_lite_mode:
             tle.passes.add_params_for_distribution(pm)
         passes.ttir.add_convert_to_ttgpuir(pm, f"hip:{options.arch}", options.num_warps, options.warp_size,
@@ -547,7 +547,7 @@ class HIPBackend(BaseBackend):
         if 1:  #use_async_copy:
             hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
         pm.run(mod, 'make_ttgir')
-        metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
+        metadata["tle_remote_buffer_bindings"] = mod.get_operation().get_str_attr("tle.remote_buffer_bindings") or ""
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 
@@ -588,8 +588,13 @@ class HIPBackend(BaseBackend):
 
         hcu.passes.ttgpuir.add_allocate_shared_memory(pm)
         passes.ttgpuir.add_allocate_global_scratch_memory(pm)
-        from .deferred_raw import (deferred_raw_materialize, finish_deferred_raw_materialize)
-        deferred_raw_materialize(mod, pm)
+
+        pm.run(mod, 'make_llir.before_tle_passes')
+        pm = ir.pass_manager(mod.context)
+        pm.enable_debug()
+
+        from .deferred_raw import deferred_raw_materialize
+        deferred_raw_materialize(pm, mod)
         # Before inline: remember tle.raw so make_amdgcn can opt into dcc.
         metadata["hcu_tle_raw"] = "tle.dsl_region" in str(mod)
         tle.raw_passes.add_tle_dsl_region_inline(pm)
@@ -643,8 +648,6 @@ class HIPBackend(BaseBackend):
         # TritonDistributed Extension: libdevice -> llvm
         distributed.passes.ttgpuir.hcu.add_lib_device_to_llvmir(pm, __HIP_FTZ)
         pm.run(mod, 'make_llir')
-
-        finish_deferred_raw_materialize()
 
         if knobs.compilation.dump_ir_extract_di_local_variables:
             # comments below on why separate it
