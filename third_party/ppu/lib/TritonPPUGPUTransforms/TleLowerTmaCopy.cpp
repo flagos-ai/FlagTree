@@ -54,6 +54,9 @@
 #include "tle/dialect/include/IR/Dialect.h"
 #endif
 
+#include <algorithm>
+#include <optional>
+
 namespace mlir {
 #define GEN_PASS_DEF_TRITONPPUTLELOWERTMACOPY
 #define GEN_PASS_DEF_TRITONPPUTLEZEROPADDESCRIPTORCOPIES

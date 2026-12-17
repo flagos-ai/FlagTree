@@ -63,7 +63,10 @@
 #include "tle/dialect/include/Transforms/TransformAttrs.h"
 #endif
 
+#include <algorithm>
 #include <map>
+#include <optional>
+#include <string>
 
 namespace mlir {
 #define GEN_PASS_DEF_TRITONPPUTLELOWERPIPE

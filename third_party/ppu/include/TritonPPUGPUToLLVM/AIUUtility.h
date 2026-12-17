@@ -28,6 +28,10 @@
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <optional>
+
 namespace mlir {
 namespace LLVM {
 namespace PPU {

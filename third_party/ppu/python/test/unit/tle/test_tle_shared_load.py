@@ -8,6 +8,7 @@ import triton
 import triton.language as tl
 from triton._internal_testing import is_ppu
 
+tle_backend = pytest.importorskip("triton._C.libtriton.tle", reason="libtriton built without FLAGTREE_TLE")
 tle = pytest.importorskip("triton.experimental.tle.language", reason="tle language unavailable")
 
 pytestmark = pytest.mark.skipif(not is_ppu(), reason="requires the PPU backend")

@@ -31,6 +31,8 @@
 #include "tle/dialect/include/Transforms/TransformAttrs.h"
 #endif // __TLE__
 
+#include <optional>
+
 using namespace mlir;
 using namespace mlir::triton;
 

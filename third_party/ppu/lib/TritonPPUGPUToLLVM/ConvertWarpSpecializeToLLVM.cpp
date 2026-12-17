@@ -38,6 +38,9 @@
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
+#include <limits>
+#include <string>
+
 namespace mlir::triton {
 #define GEN_PASS_DEF_CONVERTWARPSPECIALIZETOLLVMPPU
 #include "TritonPPUGPUToLLVM/Passes.h.inc"
