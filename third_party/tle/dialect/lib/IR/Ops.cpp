@@ -37,10 +37,10 @@
 #include <limits>
 #include <optional>
 
+#include "tle/dialect/include/IR/NamedBarrierIds.h"
 #include "tle/dialect/include/IR/VerifyUtils.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
-#include "triton/Tools/NamedBarrierIds.h"
 
 namespace mlir::triton::tle {
 

@@ -54,12 +54,12 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
-#include "triton/Tools/NamedBarrierIds.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/Support/MathExtras.h"
 #ifdef __TLE__
 #include "tle/dialect/include/IR/Dialect.h"
+#include "tle/dialect/include/IR/NamedBarrierIds.h"
 #include "tle/dialect/include/Transforms/TransformAttrs.h"
 #endif
 
@@ -77,13 +77,13 @@ namespace ttng = triton::nvidia_gpu;
 #ifdef __TLE__
 namespace tle = triton::tle;
 
-// The named barrier id space is defined in triton/Tools/NamedBarrierIds.h: the
-// TLE named barrier allocator treats ids at or above
-// tt::kFirstVirtualNamedBarrierId as virtual and maps them to physical ids 0 to
-// tt::kNumNamedBarriers - 1 at the end of the TTGIR pipeline; the warp
-// specialization lowering (BarrierIndex) takes the physical ids of the default
-// warp group's barrier, the switch loop, then one per partition. The budget of
-// a kernel is the physical ids left after them.
+// The named barrier id space is defined in TLE's NamedBarrierIds.h: the TLE
+// named barrier allocator treats ids at or above
+// tle::kFirstVirtualNamedBarrierId as virtual and maps them to physical ids 0
+// to tle::kNumPhysicalNamedBarriers - 1 at the end of the TTGIR pipeline; the
+// warp specialization lowering (BarrierIndex) takes the physical ids of the
+// default warp group's barrier, the switch loop, then one per partition. The
+// budget of a kernel is the physical ids left after them.
 
 // The threads that execute an op: a ttg.warp_specialize worker partition, or
 // the default warps (the default region and everything outside the op).
@@ -684,13 +684,13 @@ static int64_t countFreeHardwareBarriers(ModuleOp module) {
   module.walk([&](ttg::WarpSpecializeOp ws) {
     partitions = std::max<int64_t>(partitions, ws.getPartitionRegions().size());
   });
-  llvm::SmallBitVector physical(tt::kNumNamedBarriers);
+  llvm::SmallBitVector physical(tle::kNumPhysicalNamedBarriers);
   llvm::DenseSet<int64_t> virtualIds;
   auto visit = [&](Value id) {
     std::optional<int64_t> constant = getConstantIntValue(id);
     if (!constant)
       return;
-    if (*constant >= tt::kFirstVirtualNamedBarrierId)
+    if (*constant >= tle::kFirstVirtualNamedBarrierId)
       virtualIds.insert(*constant);
     else if (*constant >= 0)
       physical.set(*constant);
@@ -705,13 +705,13 @@ static int64_t countFreeHardwareBarriers(ModuleOp module) {
   // are not reserved by it (its allocation starts at 1).
   if (partitions > 0)
     for (int64_t id = 0;
-         id < tt::kNumWarpSpecializeReservedBarriers + partitions; ++id)
+         id < tle::kNumWarpSpecializeReservedBarriers + partitions; ++id)
       physical.set(id);
-  return tt::kNumNamedBarriers - physical.count() - virtualIds.size();
+  return tle::kNumPhysicalNamedBarriers - physical.count() - virtualIds.size();
 }
 
 static int64_t findNextVirtualBarrierId(ModuleOp module) {
-  int64_t next = tt::kFirstVirtualNamedBarrierId;
+  int64_t next = tle::kFirstVirtualNamedBarrierId;
   auto visit = [&](Value id) {
     if (std::optional<int64_t> constant = getConstantIntValue(id))
       next = std::max(next, *constant + 1);

@@ -21,19 +21,19 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
-#ifndef TRITON_TOOLS_NAMED_BARRIER_IDS_H
-#define TRITON_TOOLS_NAMED_BARRIER_IDS_H
+#ifndef TRITON_TLE_NAMED_BARRIER_IDS_H
+#define TRITON_TLE_NAMED_BARRIER_IDS_H
 
 #include <cstdint>
 
-namespace mlir::triton {
+namespace mlir::triton::tle {
 
 // The named barrier id space shared by the TLE named barrier allocator and the
-// backend lowerings that reserve or budget physical ids. Ids at or above
+// backend lowerings that budget physical ids. Ids at or above
 // kFirstVirtualNamedBarrierId are virtual and are mapped to physical ids
-// [0, kNumNamedBarriers) at the end of the TTGIR pipeline.
+// [0, kNumPhysicalNamedBarriers) at the end of the TTGIR pipeline.
 inline constexpr int64_t kFirstVirtualNamedBarrierId = 16;
-inline constexpr int64_t kNumNamedBarriers = 16;
+inline constexpr int64_t kNumPhysicalNamedBarriers = 16;
 
 // Physical ids reserved by warp specialization: the default warp group's
 // barrier and the switch loop's barrier. Partition barriers follow.
@@ -41,6 +41,6 @@ inline constexpr int64_t kDefaultWarpGroupBarrierIdx = 0;
 inline constexpr int64_t kSwitchLoopBarrierIdx = 1;
 inline constexpr int64_t kNumWarpSpecializeReservedBarriers = 2;
 
-} // namespace mlir::triton
+} // namespace mlir::triton::tle
 
-#endif // TRITON_TOOLS_NAMED_BARRIER_IDS_H
+#endif // TRITON_TLE_NAMED_BARRIER_IDS_H
