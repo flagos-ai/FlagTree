@@ -1321,22 +1321,28 @@ LogicalResult DistributedBarrierOp::verify() {
   return success();
 }
 
-LogicalResult NodePutOp::verify() {
-  return verifyNodeTransfer(getOperation(), getSrc(), getDstMem(), getComm(),
-                            getPeer(), getSrcOffset(), getDstOffset(),
-                            getNelems(), getContextIdAttr(), getElemBytesAttr(),
-                            getCoopKind());
+LogicalResult RemotePutOp::verify() {
+  return verifyRemoteTransfer(getOperation(), getSrc(), getDstMem(), getComm(),
+                              getPeer(), getSrcOffset(), getDstOffset(),
+                              getNelems(), getContextIdAttr(),
+                              getElemBytesAttr(), getCoopKind());
 }
 
-LogicalResult NodeGetOp::verify() {
-  return verifyNodeTransfer(getOperation(), getSrc(), getDstMem(), getComm(),
-                            getPeer(), getSrcOffset(), getDstOffset(),
-                            getNelems(), getContextIdAttr(), getElemBytesAttr(),
-                            getCoopKind());
+LogicalResult RemoteGetOp::verify() {
+  return verifyRemoteTransfer(getOperation(), getSrc(), getDstMem(), getComm(),
+                              getPeer(), getSrcOffset(), getDstOffset(),
+                              getNelems(), getContextIdAttr(),
+                              getElemBytesAttr(), getCoopKind());
 }
 
 LogicalResult RemotePointersOp::verify() {
   StringRef spaceAttr = getSpace();
+
+  if (getTransfer() && spaceAttr != "device")
+    return emitOpError() << "transfer marker attribute requires device space";
+
+  if (getOrderAttr() && !isTransferMarker())
+    return emitOpError() << "order requires a remote transfer marker";
 
   if (spaceAttr == "chiplet") {
     if (!getShardId().getType().isInteger(32))
@@ -1351,13 +1357,13 @@ LogicalResult RemotePointersOp::verify() {
   if (!getShardId().getType().isInteger(32))
     return emitOpError() << "expects shard_id to be i32";
 
-  if (spaceAttr == "node")
-    return RemotePointers::verifyNodeSpace(*this);
+  if (isTransferMarker())
+    return RemotePointers::verifyTransferMarker(*this);
 
   auto coopKindAttr = getCoopKindAttr();
   if (getComm() || getContextIdAttr() || coopKindAttr)
     return emitOpError()
-           << "cluster/device space does not accept node-only operands or "
+           << "cluster/device space does not accept transfer-only operands or "
               "attributes";
   if (!getResult())
     return emitOpError()
