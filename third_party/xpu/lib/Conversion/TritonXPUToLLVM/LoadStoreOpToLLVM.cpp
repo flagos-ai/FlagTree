@@ -1801,6 +1801,28 @@ protected:
   bool isBf16Fast = false;
 };
 
+// The pointer describes the full LM tile. The indexed value describes a
+// column window in each row. A single column already uses the normal stride.
+static unsigned getRowWindowCols(Type ty, int32_t rowSize, unsigned capacity,
+                                 unsigned elements) {
+  auto tensor = dyn_cast<RankedTensorType>(ty);
+  if (!tensor || tensor.getRank() != 2 || rowSize <= 0)
+    return 0;
+  auto layout =
+      dyn_cast_or_null<triton::xpu::ClusterLayoutAttr>(tensor.getEncoding());
+  if (!layout || layout.getSizePerCore().size() != 2)
+    return 0;
+  unsigned cols = layout.getSizePerCore()[1];
+  if (cols <= 1 || cols > static_cast<unsigned>(rowSize) || rowSize % cols ||
+      capacity % rowSize || elements != cols * (capacity / rowSize))
+    return 0;
+  return cols;
+}
+
+static unsigned rowWindowSlot(unsigned lane, unsigned cols, unsigned rowSize) {
+  return (lane / cols) * rowSize + lane % cols;
+}
+
 struct XPULoadOpConversion : public ConvertOpToLLVMPattern<triton::xpu::LoadOp>,
                              public LoadStoreConversionBase {
   XPULoadOpConversion(LLVMTypeConverter &converter,
@@ -1964,23 +1986,10 @@ struct XPULoadOpConversion : public ConvertOpToLLVMPattern<triton::xpu::LoadOp>,
     // here as a load carrying `index = k` and need the same remap, or they
     // read the wrong LM slots.  windowCols comes from the result tile, whose
     // sizePerCore UnrollControl partitioned per window.
-    int64_t windowCols = 0;
-    if (auto resTensorTy = dyn_cast<RankedTensorType>(resTy)) {
-      if (resTensorTy.getRank() == 2) {
-        if (auto layout = dyn_cast_or_null<triton::xpu::ClusterLayoutAttr>(
-                resTensorTy.getEncoding())) {
-          if (layout.getSizePerCore().size() > 1)
-            windowCols = layout.getSizePerCore()[1];
-        }
-      }
-    }
-    bool rowMajorWindow = coreDealMultiRows && index && !op.getSVOpt() &&
-                          !op.getIsDiscrete() && !isVectorized && colSize > 0 &&
-                          windowCols > 1 && windowCols <= colSize &&
-                          colSize % windowCols == 0 &&
-                          ptrNumElems % colSize == 0 &&
-                          resNumElems == static_cast<unsigned>(windowCols) *
-                                             (ptrNumElems / colSize);
+    unsigned windowCols = 0;
+    if (index && !op.getSVOpt() && !op.getIsDiscrete() && !isVectorized)
+      windowCols = getRowWindowCols(resTy, colSize, ptrNumElems, resNumElems);
+    bool rowMajorWindow = windowCols != 0;
     if (index && !op.getIsDiscrete()) {
       ptrNumElems = resNumElems;
       unsigned _stride =
@@ -2114,8 +2123,7 @@ struct XPULoadOpConversion : public ConvertOpToLLVMPattern<triton::xpu::LoadOp>,
       // same remap to window 0, so consecutive windows read disjoint slots
       // and every DMA-written slot is read exactly once.
       for (unsigned e = 0; e < resNumElems; ++e) {
-        int64_t slot =
-            static_cast<int64_t>(e / windowCols) * colSize + (e % windowCols);
+        unsigned slot = rowWindowSlot(e, windowCols, colSize);
         Value elemPtr = gep(ptr_ty(ctx, 0), ptrElemScalarTy, lmBasePtr,
                             i32_val(static_cast<int32_t>(slot)));
         Value loaded = load(ptrElemScalarTy, elemPtr);
@@ -2415,12 +2423,18 @@ struct XPUStoreOpConversion
 
     Value lmBasePtr = bitcast(llPtrs[0], ptr_ty(ctx, 0));
     unsigned stride = 1;
+    unsigned windowCols = 0;
+    if (index && !isVectorized && valueVecSize == 1)
+      windowCols =
+          getRowWindowCols(valueTy, colSize, ptrNumElems, valueNumElems);
     if (index) {
       ptrNumElems = valueNumElems;
       unsigned _stride = (fp32Tobf16 && isVectorized)
                              ? std::ceil(static_cast<double>(ptrNumElems) / 2)
                              : ptrNumElems;
-      _stride = coreDealMultiRows ? 1 : _stride;
+      // Match the indexed load. Advance by a window, not a single slot.
+      if (coreDealMultiRows)
+        _stride = windowCols ? windowCols : 1;
       if (valueElemScalarTy.isInteger(32) && ptrElemScalarTy.isInteger(8)) {
         Value idx = mul(llIndex, i32_val(valueNumElems * valueVecSize));
         lmBasePtr = gep(ptr_ty(ctx, 0), ptrElemScalarTy, lmBasePtr, idx);
@@ -2496,8 +2510,11 @@ struct XPUStoreOpConversion
           if (fp32Tobf16) {
             elem = rewriter.create<LLVM::FPTruncOp>(loc, ptrElemScalarTy, elem);
           }
-          Value elemPtr = gep(ptr_ty(ctx, 0), ptrElemScalarTy, lmBasePtr,
-                              i32_val(elemIdx * stride));
+          unsigned slot = windowCols
+                              ? rowWindowSlot(elemIdx, windowCols, colSize)
+                              : elemIdx * stride;
+          Value elemPtr =
+              gep(ptr_ty(ctx, 0), ptrElemScalarTy, lmBasePtr, i32_val(slot));
           store(elem, elemPtr);
         }
       }
@@ -2946,7 +2963,9 @@ struct XPUGM2LMOpConversion
         readBytes = mul(i32_val(tensorColSize), elemBytes);
         for (int i = 0; i < tensorRowSize; ++i) {
           Value dstPtr = bitcast(llLMPtrs[i * shape[1]], ptr_ty(ctx, 0));
-          Value srcPtr = bitcast(llGMPtrs[i * tensorColSize], ptr_ty(ctx, 1));
+          // Each pointer row includes the masked columns. Only the DMA
+          // byte count uses the active width. Row pitch in GM may differ.
+          Value srcPtr = bitcast(llGMPtrs[i * shape[1]], ptr_ty(ctx, 1));
           createGuardedGM2LMOp(rewriter, ctx, loc, srcPtr, dstPtr, offsetBytes,
                                readBytes);
         }
