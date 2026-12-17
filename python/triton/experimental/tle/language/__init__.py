@@ -17,7 +17,6 @@ from . import gpu, raw
 __all__ = [
     "range",
     "load",
-    "range",
     "dsa",
     "tensor_view_type",
     "tensor_view",

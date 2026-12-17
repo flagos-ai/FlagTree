@@ -57,7 +57,7 @@ inline constexpr llvm::StringLiteral kTleEnableEncodingRematerializationAttr(
 // iteration; an IntegerAttr k >= 1 (reorder=k) keeps the loads at most k
 // iterations ahead of the compute that consumes them. Consumed by the TLE
 // reorder-loop-loads hook in the upstream LoopUnroll pass. The name matches the
-// frontend attribute set in code_generator.py.
+// frontend attribute emitted by the Ascend TLE code generator.
 inline constexpr llvm::StringLiteral kTleReorderLoopLoadsAttr("tt.reorder");
 
 // Transient tag the reorder-loop-loads hook puts on every top-level op that
