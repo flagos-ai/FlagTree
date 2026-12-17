@@ -274,23 +274,15 @@ jobs:
           export "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP"
           candidate_revision=$(git rev-parse HEAD)
           cd third_party/flagmega
-          candidate_flagmega=$(git rev-parse HEAD)
           case "$BACKEND" in
             nvidia)
-              target=nvidia-sm90
-              build='NVIDIA CI (COMPILE_KERNEL=1, DIST_DEV=1, FLAGCX_RECOMPILE=ON)'
+              models=(qwen3 qwen4)
               export DIST_DEV=1
               ;;
-            ascend)
-              target=ascend-910
-              build='Ascend CI (FLAGTREE_BACKEND=ascend, ASCEND_CUSTOM_OPS_ARCH_FAMILIES=c220)'
-              ;;
-            amd)
-              python3 ci/run-performance-gates.py --model qwen3 \
-                --candidate-revision "$candidate_revision" --candidate-flagmega "$candidate_flagmega"
-              exit
-              ;;
+            amd) models=(qwen3) ;;
+            ascend) models=(qwen4-ascend) ;;
+            *) echo "::error::Unsupported FlagMega performance backend $BACKEND"; exit 1 ;;
           esac
-          python3 -m tests.qwen4.performance_gate --target "$target" \
-            --record-baseline "$RUNNER_TEMP/qwen4-$BACKEND-baseline.json" --flagtree-build "$build" \
-            --candidate-revision "$candidate_revision" --candidate-flagmega "$candidate_flagmega"
+          python3 ci/run-performance-gates.py --model "${models[@]}" \
+            --candidate-revision "$candidate_revision" \
+            --candidate-flagmega "$(git rev-parse HEAD)"
