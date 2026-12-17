@@ -1209,6 +1209,12 @@ __device__ inline float coshf(float input) {
 }
 
 __device__ inline float tanhf(float input) {
+  float magnitude = __builtin_fabsf(input);
+  // For tiny x, tanh(x) rounds to x, including signed zeros and subnormals.
+  if (magnitude <= 0x1p-12f)
+    return input;
+  if (magnitude >= 16.0f)
+    return __builtin_copysignf(1.0f, input);
   float tmp = exp(input);
   float result = (tmp - 1.0f / tmp) / (tmp + 1.0f / tmp);
   return result;
@@ -1259,7 +1265,13 @@ __device__ inline float32x16_t vtanhf(float32x16_t input) {
   mfence_lm();
   float32x16_t _div = vload_lm_float32x16(div_lm);
   float32x16_t res = svadd_float32x16(1.0, _div);
-  return res;
+  // The exponential quotient loses significant bits near zero. The first
+  // omitted Taylor term is smaller than 2.1e-10 at |x| = 1/16.
+  float32x16_t square = input * input;
+  float32x16_t small = input * (1.0f + square * (-1.0f / 3.0f + square * (2.0f / 15.0f)));
+  float32x16_t magnitude = vabs_float32x16(input);
+  res = (magnitude <= 0x1p-4f) ? small : res;
+  return (magnitude <= 0x1p-12f) ? input : res;
 }
 
 // vsigmoidf: sigmoid(x) = 1/(1+exp2(x))
