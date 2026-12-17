@@ -10,6 +10,8 @@
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/IR/DebugInfo.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
@@ -66,6 +68,36 @@ void initializeTritonLLVMTargets() {
   LLVMInitializeAMDGPUAsmParser();
   LLVMInitializeAMDGPUAsmPrinter();
 #endif
+}
+
+// Apply the MUSA llc workaround to the FlagCX device library before linking.
+// After inlining, identical atomics from the kernel cannot be distinguished.
+void lowerFlagCXAtomics(Module &lib) {
+  auto system = lib.getContext().getOrInsertSyncScopeID("musa_system");
+  auto lower = [&](auto *op, AtomicOrdering ordered) {
+    if (!op->isVolatile() || op->getSyncScopeID() != system)
+      return;
+    auto order = op->getOrdering();
+    if (order != ordered && order != AtomicOrdering::Monotonic)
+      return;
+    op->setAtomic(AtomicOrdering::NotAtomic);
+    if (order == AtomicOrdering::Monotonic)
+      return;
+
+    // Fence after an acquire load or before a release store.
+    IRBuilder<> builder(order == AtomicOrdering::Acquire ? op->getNextNode()
+                                                        : op);
+    builder.CreateCall(lib.getOrInsertFunction("llvm.musa.fence.acq.rel",
+                                               builder.getVoidTy()));
+  };
+  for (Function &fn : lib) {
+    for (Instruction &inst : instructions(fn)) {
+      if (auto *load = dyn_cast<LoadInst>(&inst))
+        lower(load, AtomicOrdering::Acquire);
+      else if (auto *store = dyn_cast<StoreInst>(&inst))
+        lower(store, AtomicOrdering::Release);
+    }
+  }
 }
 } // namespace
 
@@ -920,7 +952,7 @@ void init_triton_llvm(py::module &&m) {
   m.def(
       "link_extern_libs",
       [](llvm::Module *dstMod, const std::vector<std::string> &paths,
-         bool forceInline) {
+         bool forceInline, bool lowerFlagCX) {
         if (paths.empty())
           return;
 
@@ -934,6 +966,8 @@ void init_triton_llvm(py::module &&m) {
             std::string message = "Failed to parse library at " + path;
             throw std::invalid_argument(message);
           }
+          if (lowerFlagCX)
+            lowerFlagCXAtomics(*libMod);
           libMod->setTargetTriple(Triple(dstMod->getTargetTriple()));
           libMod->setDataLayout(dstMod->getDataLayout());
 
@@ -963,7 +997,8 @@ void init_triton_llvm(py::module &&m) {
           }
         }
       },
-      py::arg("dst_mod"), py::arg("paths"), py::arg("force_inline") = true);
+      py::arg("dst_mod"), py::arg("paths"), py::arg("force_inline") = true,
+      py::arg("lower_flagcx_atomics") = false);
 }
 
 void triton_stacktrace_signal_handler(void *) {

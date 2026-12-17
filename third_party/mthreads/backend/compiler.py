@@ -1471,9 +1471,6 @@ class MUSABackend(BaseBackend):
                                f"(default {_DEFAULT_MUSA_PREFIX}).")
 
         ir_text = src
-        if metadata.get("uses_flagcx"):
-            from .distributed import lower_flagcx_atomic_memory_order
-            ir_text = lower_flagcx_atomic_memory_order(ir_text)
         if opt.sqmma_descriptor_abi in ("sdk_scalar", "sdk_scalar_volatile"):
             ir_text = _sdk_sqmma_descriptor_compat(ir_text, volatile=opt.sqmma_descriptor_abi.endswith("_volatile"))
         llc_major = _detect_llvm_major_version(llc_path)
