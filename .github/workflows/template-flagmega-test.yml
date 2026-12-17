@@ -253,45 +253,44 @@ jobs:
           (( cpu_status == 0 && gpu_status == 0 && exclusive_status == 0 ))
 
       - name: Gate FlagMega example decode performance
-        if: ${{ steps.gate.outputs.run == 'true' && inputs.backend != 'ascend' && github.event_name == 'pull_request' && github.base_ref == 'main' }}
-        timeout-minutes: 45
+        if: ${{ steps.gate.outputs.run == 'true' && github.event_name == 'pull_request' && github.base_ref == 'main' }}
+        timeout-minutes: 60
         env:
+          BACKEND: ${{ inputs.backend }}
           GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
-          DIST_DEV: '1'
           OMP_NUM_THREADS: '1'
           MKL_NUM_THREADS: '1'
           OPENBLAS_NUM_THREADS: '1'
         shell: bash
         run: |
+          if [[ "$BACKEND" == "ascend" ]]; then
+            source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          fi
           source ~/env.sh
           set -euo pipefail
           source "$FLAGMEGA_VENV/bin/activate"
-          # Run after the parallel suite and use only the first assigned GPU.
+          # Run after the parallel suite and use only the first assigned device.
           visible_devices=${!GPU_ENV_VAR:-0}
-          env "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP" python3 \
-            third_party/flagmega/examples/02-qwen3-1.7b/benchmark/performance_gate.py \
-            --candidate-revision "$(git rev-parse HEAD)" \
-            --candidate-flagmega "$(git -C third_party/flagmega rev-parse HEAD)"
-
-      - name: Gate FlagMega Qwen4 decode performance
-        if: ${{ steps.gate.outputs.run == 'true' && inputs.backend == 'nvidia' && github.event_name == 'pull_request' && github.base_ref == 'main' }}
-        timeout-minutes: 45
-        env:
-          GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
-          DIST_DEV: '1'
-          OMP_NUM_THREADS: '1'
-          MKL_NUM_THREADS: '1'
-          OPENBLAS_NUM_THREADS: '1'
-        shell: bash
-        run: |
-          source ~/env.sh
-          set -euo pipefail
-          source "$FLAGMEGA_VENV/bin/activate"
-          visible_devices=${!GPU_ENV_VAR:-0}
+          export "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP"
           candidate_revision=$(git rev-parse HEAD)
           cd third_party/flagmega
-          env "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP" \
-            python3 -m tests.qwen4.performance_gate \
-            --baseline tests/qwen4/performance_baseline.json \
-            --candidate-revision "$candidate_revision" \
-            --candidate-flagmega "$(git rev-parse HEAD)"
+          candidate_flagmega=$(git rev-parse HEAD)
+          case "$BACKEND" in
+            nvidia)
+              target=nvidia-sm90
+              build='NVIDIA CI (COMPILE_KERNEL=1, DIST_DEV=1, FLAGCX_RECOMPILE=ON)'
+              export DIST_DEV=1
+              ;;
+            ascend)
+              target=ascend-910
+              build='Ascend CI (FLAGTREE_BACKEND=ascend, ASCEND_CUSTOM_OPS_ARCH_FAMILIES=c220)'
+              ;;
+            amd)
+              python3 ci/run-performance-gates.py --model qwen3 \
+                --candidate-revision "$candidate_revision" --candidate-flagmega "$candidate_flagmega"
+              exit
+              ;;
+          esac
+          python3 -m tests.qwen4.performance_gate --target "$target" \
+            --record-baseline "$RUNNER_TEMP/qwen4-$BACKEND-baseline.json" --flagtree-build "$build" \
+            --candidate-revision "$candidate_revision" --candidate-flagmega "$candidate_flagmega"
