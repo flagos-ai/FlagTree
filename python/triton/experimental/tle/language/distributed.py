@@ -1559,29 +1559,11 @@ def _create_remote_pointers_tensor(
         # automatic injection (e.g. inside this helper).
         if offset_tensor.dtype != tl.int64:
             offset_tensor = tl.cast(offset_tensor, tl.int64, _semantic=_semantic)
+        # create_dist_tensor exposes registered memory at index 0 and the
+        # communicator at index 1.
         ptr = _parse_src_arg(builder, tensor, 0)
-
-        args = (
-            remote_type,
-            ptr,
-            shard_id_tensor.handle,
-            space,
-            offset_tensor.handle,
-        )
-
-        if FLAGTREE_BACKEND == "ascend":
-            # Ascend requires the communicator handle for lowering
-            # device-space remote accesses to FlagCX one-sided transfers.
-            from triton.runtime import DistributedRtContext
-
-            unwrapped_src = tl._unwrap_if_constexpr(tensor)
-            comm = None
-            if isinstance(unwrapped_src, (tl.tuple, DistributedRtContext)):
-                comm = _parse_src_arg(builder, unwrapped_src, 1)
-
-            args += (comm, )
-
-        remote_op = builder.create_remote_pointers(*args)
+        remote_op = builder.create_remote_pointers(remote_type, ptr, shard_id_tensor.handle, space,
+                                                   offset_tensor.handle)
     else:
         remote_op = builder.create_remote_pointers(remote_type, tensor.handle, shard_id_tensor.handle, space)
     if space == "cluster" and tensor and tensor.type.is_block():

@@ -1361,13 +1361,10 @@ LogicalResult RemotePointersOp::verify() {
     return RemotePointers::verifyTransferMarker(*this);
 
   auto coopKindAttr = getCoopKindAttr();
-  if (getContextIdAttr() || coopKindAttr)
+  if (getComm() || getContextIdAttr() || coopKindAttr)
     return emitOpError()
-           << "cluster/device space does not accept transfer-only attributes";
-
-  if (spaceAttr == "cluster" && getComm())
-    return emitOpError() << "cluster space does not accept comm operand";
-
+           << "cluster/device space does not accept transfer-only operands or "
+              "attributes";
   if (!getResult())
     return emitOpError()
            << "cluster/device space must produce a remote pointer result";
@@ -1375,8 +1372,6 @@ LogicalResult RemotePointersOp::verify() {
   if (spaceAttr == "device") {
     if (failed(RemotePointers::verifyDeviceSpace(getSrc(), getResult())))
       return failure();
-    if (getComm() && !getComm().getType().isSignlessInteger(64))
-      return emitOpError() << "device space expects comm to be i64";
   } else {
     if (!getSrc())
       return emitOpError() << "cluster space requires a source pointer";
