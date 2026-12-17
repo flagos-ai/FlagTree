@@ -26,6 +26,38 @@ namespace mlir {
 
 namespace {
 
+// Ported from upstream Triton 0d347c42317fb75142ca2c4fec6faeb8aaed09bb (#10585)
+// "[AMD] Restrict BlockPingPong scheduling for loop-variant masked loads"
+// [triton-lang/triton main, 2026-06-15, Triton 3.8.0; first in release v3.8.0].
+// (isLoopVariant and its use in getDotPingponged.)
+// Returns true if `val` is not loop-invariant with respect to `forOp`.
+// Traversal stops at values defined outside the loop, which are invariant
+// roots.
+static bool isLoopVariant(Value val, scf::ForOp forOp) {
+  SmallVector<Value> worklist{val};
+  llvm::DenseSet<Value> visited;
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    if (!visited.insert(v).second)
+      continue;
+    if (auto blockArg = dyn_cast<BlockArgument>(v)) {
+      // The induction variable, iter_args, and any nested-region argument
+      // inside the loop are loop-variant. Block arguments owned outside the
+      // loop are invariant roots.
+      if (forOp->isAncestor(blockArg.getOwner()->getParentOp()))
+        return true;
+      continue;
+    }
+    Operation *def = v.getDefiningOp();
+    // Values defined outside the loop are loop-invariant; stop traversing.
+    if (!forOp->isAncestor(def))
+      continue;
+    for (Value operand : def->getOperands())
+      worklist.push_back(operand);
+  }
+  return false;
+}
+
 // This pass transforms a for-loop calculating a GEMM. Main purpose of the
 // transform is improve the efficiency of the GPU dot instruction (mfma)
 // by interleaving the execution of two warps on each SIMD. Especially it groups
@@ -602,13 +634,16 @@ LogicalResult Pingponger::transformTwoPPClusters(OpBuilder &builder,
   appendOp(ROCDL::SchedBarrier::create(builder, loc, 0));
   appendSlicedLoadAB(/*slice=*/1);
   appendOp(ROCDL::SchedBarrier::create(builder, loc, 0));
+  // Ported from upstream Triton fe56d08b694285ad4ff923feaa2fdd2792ecb94d
+  // (#11765)
+  // "[AMD] Fix two-cluster BlockPingpong LDS race"
+  // [triton-lang/triton main, 2026-09-14, Triton 3.8.0; first in release
+  // v3.9.0]. (the appendClusterBarrier call below, in transformTwoPPClusters;
+  // the test CHECK lines follow it.)
   appendOp(gLoadOps[1]);
-  // The first cluster just fits into the two cluster pingpong and cannot
-  // include wait of the local_load inserted by the gpu.barrier, using s.barrier
-  // instead. backend will schedule the local memory fences later in the dot0
-  // cluster.
-  appendOp(ROCDL::SBarrierOp::create(builder, loc));
-  appendOp(ROCDL::SchedBarrier::create(builder, loc, 0));
+  // Ensure all local loads complete before the other warp group can overwrite
+  // the shared-memory buffer for the next iteration.
+  appendClusterBarrier(builder, loc);
 
   // dot0 (1/2)
   appendOpWithPrio(builder, dotSliceOps[0], loc);
@@ -897,7 +932,12 @@ Pingponger::transformTwoClusterWithLocalLoadAndAll(OpBuilder &builder,
 
   appendOp(asyncCopyOps[1]);
   appendOp(asyncCommitOps[1]);
-  appendOp(dotOps[0]);
+  // Ported from upstream Triton 3de87a53536c12a81f6c5707d0c3c3bd20ad85c9
+  // (#9027)
+  // "[AMD] Make sure `tt.dot` dominates predecessors when pingpong"
+  // [triton-lang/triton main, 2025-12-17, Triton 3.6.0; first in release
+  // v3.7.0].
+  moveOpAndPredecessorsUpSameBlock(dotOps[0]);
 
   appendOp(ROCDL::SchedBarrier::create(builder, loc, 0));
   appendOp(ROCDL::SBarrierOp::create(builder, loc));
@@ -994,7 +1034,12 @@ void Pingponger::getDotPingponged() {
   }
 
   if (numOfDotLikeOps == 2) {
-    if (numStages != 4)
+    // Ported from upstream Triton 867957ed204083a428aab626cad43e2d9e79a2b0
+    // (#11208)
+    // "[AMD] Guard chained-dot pingpong against scaled dots"
+    // [triton-lang/triton main, 2026-11-03, Triton 3.9.0; in no upstream
+    // release tag/branch known locally]. (the `dotOps.size() != 2` condition.)
+    if (numStages != 4 || dotOps.size() != 2)
       return;
 
     if (transformChainedDotSchedule(builder, loc).failed()) {
@@ -1082,7 +1127,12 @@ void Pingponger::getDotPingponged() {
       LDBG("Currently only support num_warp=8 for async PP");
       return;
     }
-    if (numStages > 2 && dotOps.size() == 1 && dotShape[0] > 64 &&
+    // Ported from upstream Triton febf1172777059ceefcb3383a03d3fde80bdf922
+    // (#8906)
+    // "[AMD] Restrict TwoClusterWithLocalLoadAndAll for num_stages=3"
+    // [triton-lang/triton main, 2025-12-04, Triton 3.6.0; first in release
+    // v3.7.0]. (the `numStages == 3` condition.)
+    if (numStages == 3 && dotOps.size() == 1 && dotShape[0] > 64 &&
         dotShape[1] > 64 && (elemWidth == 16 || elemWidth == 8)) {
       if (transformTwoClusterWithLocalLoadAndAll(builder, loc).failed()) {
         LDBG("Encountered failure when trying to execute the "
@@ -1156,6 +1206,22 @@ void Pingponger::getDotPingponged() {
             << lLoadOps.size() << " local loads in dot computation";
     LDBG(message.str());
     return;
+  }
+
+  // Upstream #10585 (see isLoopVariant): loop-variant mask check.
+  // A global load whose mask depends on the loop induction variable (e.g. the
+  // K-bound or im2col spatial-padding predicate of a convolution) is
+  // non-uniform along K, so the reordered schedule corrupts the boundary tiles.
+  // Output-only boundary masks (M/N bounds) are loop-invariant and remain on
+  // the fast path.
+  for (auto load : gLoadOps) {
+    Value mask = load.getMask();
+    if (mask && isLoopVariant(mask, forOp)) {
+      LDBG("Unable to apply ping pong scheduling. Details: a global load has "
+           "a loop-variant mask: "
+           << load);
+      return;
+    }
   }
 
   // Pingpong scheduling tries to form two different types of the instruction
