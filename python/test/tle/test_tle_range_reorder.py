@@ -14,12 +14,11 @@ from triton.compiler.compiler import ASTSource
 from triton.runtime import driver
 from triton.runtime.jit import create_function_from_signature
 
+pytestmark = pytest.mark.skip_if_tle_unsupported("range")
+
 
 class Options:
-    num_warps = 4
     num_stages = 3
-    num_ctas = 1
-    cluster_dims = (1, 1, 1)
     enable_fp_fusion = True
     debug = False
 
