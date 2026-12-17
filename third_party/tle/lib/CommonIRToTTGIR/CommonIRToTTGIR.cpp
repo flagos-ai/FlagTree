@@ -16,6 +16,10 @@
 #include "triton/Dialect/TritonGPU/IR/AsyncGroup.h"
 #endif
 
+#ifdef __PPU__
+#include "Transforms/TransformAttrs.h"
+#endif
+
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
@@ -319,6 +323,8 @@ convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
             ? builder.create<ttg::LocalAllocOp>(op.getLoc(), *memDescType,
                                                 initialValue)
             : builder.create<ttg::LocalAllocOp>(op.getLoc(), *memDescType);
+    if (auto alignment = op->getAttrOfType<IntegerAttr>("tle.gpu_alignment"))
+      alloc.setAlignmentAttr(alignment);
     constexpr char autoSharedLayoutAttr[] = "musa_tle.auto_shared_layout";
     if (Attribute layout = op->getAttr(autoSharedLayoutAttr))
       alloc->setAttr(autoSharedLayoutAttr, layout);
@@ -553,6 +559,14 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
   bool failedConversion = false;
   OpBuilder builder(module.getContext());
 
+#ifdef __PPU__
+  llvm::SmallPtrSet<Operation *, 4> manualAsyncFunctions;
+  module.walk([&](tile::CopyOp copy) {
+    if (copy->hasAttr("tle.async"))
+      manualAsyncFunctions.insert(copy->getParentOfType<triton::FuncOp>());
+  });
+#endif
+
   module.walk([&](Operation *operation) {
     if (failedConversion)
       return;
@@ -681,11 +695,36 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
           failedConversion = true;
           return;
         }
-        if (!mask && (enableAsyncCopy || op->hasAttr("tle.async"))) {
+        bool useAsyncCopy =
+            !mask && (enableAsyncCopy || op->hasAttr("tle.async"));
+#ifdef __PPU__
+        const bool explicitAsync = op->hasAttr("tle.async");
+        if (explicitAsync && !enableAsyncCopy) {
+          op.emitError(
+              "explicit async tile.copy requires a PPU target with cp.async");
+          failedConversion = true;
+          return;
+        }
+        // PPU commit and wait operate on a shared transport queue. Keep
+        // ordinary copies synchronous in functions that explicitly manage that
+        // queue.
+        if (!explicitAsync && manualAsyncFunctions.contains(
+                                  op->getParentOfType<triton::FuncOp>()))
+          useAsyncCopy = false;
+#endif
+        if (useAsyncCopy) {
           auto copy = builder.create<ttg::AsyncCopyGlobalToLocalOp>(
               op.getLoc(), src, dst, Value(), Value(),
               triton::CacheModifier::NONE, triton::EvictionPolicy::NORMAL,
               false);
+#ifdef __PPU__
+          if (explicitAsync) {
+            copy->setAttr(tle::kTleRequiredAsyncCopyAttr,
+                          builder.getUnitAttr());
+            eraseOps.push_back(op);
+            return;
+          }
+#endif
           auto commit = builder.create<ttg::AsyncCommitGroupOp>(
               op.getLoc(), ValueRange{copy.getToken()});
           copies.push_back(copy);

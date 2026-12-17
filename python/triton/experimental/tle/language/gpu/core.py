@@ -677,6 +677,12 @@ def alloc(
             # Use provided layout
             layout_handle = layout.to_ir(_semantic.builder)
 
+        alignment_attr = None
+        if alignment_bytes is not None:
+            # An explicit arena requirement cannot weaken the layout alignment.
+            layout_alignment = 1024 if isinstance(layout, tle.nv_mma_shared_layout) else 16
+            alignment_attr = _semantic.builder.get_int32_attr(max(alignment_bytes, layout_alignment))
+
         if tle_semantic.COMMON_IR_ENABLED and alias is None:
             buffer = tle_semantic.alloc(
                 unwrapped_shape,
@@ -687,6 +693,8 @@ def alloc(
                 init_value,
                 _semantic,
             )
+            if alignment_attr is not None:
+                buffer.handle.set_attr("tle.gpu_alignment", alignment_attr)
             if metax_auto_shared_layout:
                 buffer.handle.set_attr("metax.auto_shared_layout", _semantic.builder.get_unit_attr())
             if mthreads_auto_sqmma_shared_layout:
@@ -731,13 +739,8 @@ def alloc(
                             value = _semantic.reshape(value, storage_shape[1:], False)
                         slot = buffer.slot(stage, _semantic=_semantic)
                         _semantic.builder.create_local_store(slot.handle, value.handle)
-            if alignment_bytes is not None:
-                # NVMMA's largest swizzle period is 1024 B; ordinary Swizzled
-                # layouts require 16 B. An explicit arena requirement is a
-                # lower bound, never an override that weakens either layout.
-                layout_alignment = 1024 if isinstance(layout, tle.nv_mma_shared_layout) else 16
-                tensor_handle.set_attr("alignment",
-                                       _semantic.builder.get_int32_attr(max(alignment_bytes, layout_alignment)))
+            if alignment_attr is not None:
+                tensor_handle.set_attr("alignment", alignment_attr)
             if mthreads_auto_sqmma_shared_layout and alias is None:
                 mthreads_wgmma.mark_auto_shared_layout(_semantic.builder, tensor_handle)
             if logical_candidate:
@@ -1684,11 +1687,11 @@ def copy(
                 _semantic.builder.create_tile_copy(src.handle, dst.handle, False, is_async,
                                                    mask=mask.handle if mask is not None else None)
                 return
-            if backend not in ("cuda", "corex"):
+            if backend not in ("cuda", "corex", "ppu"):
                 raise ValueError("GPU CommonIR copy does not support explicit async transport")
-        # Iluvatar's masked tile.copy supports only synchronous transfers.
+        # Iluvatar and PPU support masked tile.copy for synchronous transfers.
         supports_masked_copy = (backend == "cuda" or mthreads_enabled or FLAGTREE_BACKEND in ("enflame", "hcu", "metax")
-                                or (iluvatar_enabled and not is_async))
+                                or ((iluvatar_enabled or backend == "ppu") and not is_async))
         if other is not None and not supports_masked_copy:
             raise ValueError("GPU CommonIR copy does not yet support other")
         if mask is not None and not supports_masked_copy:
