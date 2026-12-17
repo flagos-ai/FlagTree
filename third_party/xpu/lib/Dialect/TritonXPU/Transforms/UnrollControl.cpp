@@ -3326,6 +3326,11 @@ public:
     SetVector<Operation *> excludeChainOps;
     getExcludeChainOps(m, excludeChainOps);
     m.walk([&](triton::xpu::ReduceOp reduceOp) {
+      // This rewrite folds corresponding lanes from successive last-dimension
+      // slices. On any other reduction axis those lanes belong to different
+      // output elements and must remain independent.
+      if (!isReduceOnLastAxis(reduceOp))
+        return;
       ReduceOpHelper helper(reduceOp);
       OpBuilder builder(reduceOp);
       auto loc = reduceOp->getLoc();

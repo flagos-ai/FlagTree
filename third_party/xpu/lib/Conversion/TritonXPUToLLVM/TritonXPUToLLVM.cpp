@@ -9,6 +9,7 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Conversion/TritonXPUToLLVM/FlagCxOpToLLVM/FlagCxOpToLLVM.h"
 #include "PatternTritonXPUOpToLLVM.h"
+#include "RematerializeIndex.h"
 
 // #include "triton/Conversion/TritonGPUToLLVM/TypeConverter.h"
 
@@ -64,6 +65,19 @@ struct ConvertTritonXPUToLLVM
   void runOnOperation() override {
     MLIRContext *context = &getContext();
     ModuleOp mod = getOperation();
+    // A non-last-axis TLE reduction uses the default column distribution.
+    // Reconstruct pure integer indices at layout changes in its kernel.
+    mod.walk([&](triton::FuncOp func) {
+      bool localTile = false, columnReduce = false;
+      func.walk([&](triton::xpu::TLELocalPtrOp) { localTile = true; });
+      func.walk([&](triton::xpu::ReduceOp op) {
+        auto tensor = dyn_cast<RankedTensorType>(op.getSrcs()[0].getType());
+        if (tensor && tensor.getRank() == 2 && op.getAxis() == 0)
+          columnReduce = true;
+      });
+      if (localTile && columnReduce)
+        rematerializeIndexConversions(func);
+    });
 
     // XPU has no warp concept, but upstream conversion patterns
     // (e.g. for llvm.mlir.addressof / shared memory base) call

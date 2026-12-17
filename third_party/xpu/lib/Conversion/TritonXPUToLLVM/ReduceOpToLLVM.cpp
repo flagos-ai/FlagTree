@@ -13,35 +13,6 @@ namespace {
 
 using ::mlir::triton::gpu::getTotalElemsPerThread;
 
-// Number of output elements one group slot holds in the reduce scratch area.
-//
-// Why: getXPUScratchConfig() replaces the reduction axis with the group size,
-// so the scratch layout is [groupSlot][element]. The core-synchronous loop
-// cache below used to address one slot per core, which collapses a rank-1
-// result with several elements per core into one value (R03 numeric).
-static unsigned scratchElemsPerSlot(ArrayRef<unsigned> smemShape,
-                                    unsigned axis) {
-  unsigned elems = 1;
-  for (unsigned d = 0; d < smemShape.size(); ++d)
-    if (d != axis)
-      elems *= smemShape[d];
-  return elems;
-}
-
-// Linear index of a full-rank index over shape, skipping the reduction axis.
-// The index must have one entry per shape dimension (the reduction axis entry
-// is ignored).
-static unsigned linearizeSkippingAxis(ArrayRef<unsigned> index,
-                                      ArrayRef<unsigned> shape, unsigned axis) {
-  unsigned linear = 0;
-  for (unsigned d = 0; d < shape.size(); ++d) {
-    if (d == axis)
-      continue;
-    linear = linear * shape[d] + index[d];
-  }
-  return linear;
-}
-
 struct XPUReduceOpConversion
     : public ConvertOpToLLVMPattern<triton::xpu::ReduceOp> {
 
@@ -1417,7 +1388,6 @@ private:
 
     Value coreId = mlir::LLVM::XPU::getThreadId(rewriter, loc);
     Value notFirst = icmp_ne(op.getLoopIndex(), i32_val(0));
-    unsigned numElems = scratchElemsPerSlot(smemShape, axis);
 
     SmallVector<Value> results(op.getNumOperands() - 1);
     for (unsigned i = 0; i < op.getNumOperands() - 1; ++i) {
@@ -1429,16 +1399,15 @@ private:
           mlir::LLVM::XPU::emitOffsetForLayoutXPU(resultLayout, resultTy);
       Type elemTy = getElementType(op, i);
       SmallVector<Value> resultVals;
-      for (auto offset : resultOffsets) {
+      for (auto [lane, offset] : llvm::enumerate(resultOffsets)) {
         auto key = offset;
         key.insert(key.begin() + axis, 0);
         SmallVector<Value> acc(accs[key]);
-        // One cache entry per (core, element), the same layout
-        // storeCoreReduceToSharedMemory uses. A core can own several output
-        // elements ([1x128] on 64 cores is two per core); keying the entry by
-        // the core id alone made those elements overwrite one another.
-        unsigned elem = linearizeSkippingAxis(key, smemShape, axis);
-        Value slot = add(mul(coreId, i32_val(numElems)), i32_val(elem));
+        // Both the load and the store use the packed lane's ordinal. The
+        // full logical offset selects the source accumulator above and can
+        // have gaps when its layout is distributed across cores.
+        Value slot = add(mul(coreId, i32_val(resultOffsets.size())),
+                         i32_val(lane));
         Value cachePtr =
             gep(ptr_ty(rewriter.getContext(), 2), elemTy, smemBases[i], slot);
         Value cached = load_sm(elemTy, cachePtr);

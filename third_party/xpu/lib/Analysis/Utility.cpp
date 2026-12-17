@@ -1,3 +1,4 @@
+#include "triton/Analysis/ReductionScratch.h"
 #include "triton/Analysis/Utility.h"
 
 #include <deque>
@@ -961,12 +962,7 @@ unsigned ReduceOpHelper::getIntraGroupSizeWithUniqueData() {
 }
 
 SmallVector<unsigned> ReduceOpHelper::getXPUScratchConfig() {
-  SmallVector<unsigned> smemShape;
-
-  smemShape = convertType<unsigned>(getSrcShape());
-  smemShape[axis] = 64; // max_group_size = core_num
-
-  return smemShape;
+  return triton::xpu::getReductionScratchShape(xpu_op);
 }
 
 unsigned ReduceOpHelper::getXPUScratchSizeInBytes() {
