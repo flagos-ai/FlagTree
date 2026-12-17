@@ -119,6 +119,14 @@ if _detect_backend() == "ascend":
             backend, _, name = op.partition("_")
             if backend != "ascend":
                 raise ValueError(f"unknown raw backend prefix in {op!r}")
+            # Only forward an `out` the caller actually gave. An operator that
+            # writes GM through a trailing block-pointer operand has no `out`
+            # parameter at all -- hivm.custom takes only a tensor or a memref
+            # as an output operand -- and an injected empty one would both
+            # miss its signature and lengthen the per-argument attribute list
+            # past the operand count.
+            if out is None or (isinstance(out, (list, tuple)) and len(out) == 0):
+                return _ascend_raw(name, *args, _semantic=_semantic)
             return _ascend_raw(name, *args, out=out, _semantic=_semantic)
         from triton.experimental.tle.raw.cann import CANNJITFunction
         if isinstance(op, CANNJITFunction):
