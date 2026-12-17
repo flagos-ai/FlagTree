@@ -5,6 +5,7 @@ TLE_SUPPORTED_PRIMITIVES = [
 
     ## TLE-Lite
     "load",
+    "range",
     "extract_tile",
     "insert_tile",
     "distributed_barrier",
