@@ -980,6 +980,215 @@ void populateCFPatterns(TritonXPUTypeConverter &typeConverter,
 }
 //
 
+// A reshape that removes one unit axis from a pure index expression can
+// be evaluated at its destination rank before layout selection. Other users
+// still need the original rank (for example a two-dimensional load mask).
+// Do not move loads, reductions, or arithmetic across a region boundary.
+static void foldIndexSqueezes(ModuleOp mod) {
+  mod.walk([](triton::ReshapeOp reshape) {
+    auto src = cast<RankedTensorType>(reshape.getSrc().getType());
+    auto dst = cast<RankedTensorType>(reshape.getType());
+    if (src.getEncoding() || dst.getEncoding() || dst.getRank() == 0 ||
+        src.getRank() != dst.getRank() + 1)
+      return;
+    auto removeAxis = [](RankedTensorType type, unsigned dim) {
+      auto shape = llvm::to_vector(type.getShape());
+      shape.erase(shape.begin() + dim);
+      return RankedTensorType::get(shape, type.getElementType());
+    };
+    for (unsigned axis = 0; axis < src.getRank(); ++axis) {
+      if (src.getDimSize(axis) != 1 || removeAxis(src, axis) != dst)
+        continue;
+      IRMapping mapping;
+      SetVector<Operation *> order;
+      auto collect = [&](auto &&self, Value v) -> bool {
+        auto ty = dyn_cast<RankedTensorType>(v.getType());
+        if (!ty)
+          return !isa<ShapedType>(v.getType());
+        auto *op = v.getDefiningOp();
+        if (!op || op->getBlock() != reshape->getBlock() || ty.getEncoding() ||
+            ty.getRank() != src.getRank() || ty.getDimSize(axis) != 1 ||
+            op->getNumResults() != 1 || op->getNumRegions() != 0)
+          return false;
+        if (mapping.contains(v) || order.contains(op))
+          return true;
+        for (auto hint : {"tt.contiguity", "tt.divisibility", "tt.constancy"})
+          if (op->hasAttr(hint))
+            return false;
+        if (auto expand = dyn_cast<triton::ExpandDimsOp>(op)) {
+          if (expand.getSrc().getType() != removeAxis(ty, axis))
+            return false;
+          mapping.map(v, expand.getSrc());
+          return true;
+        }
+        if (auto c = dyn_cast<arith::ConstantOp>(op)) {
+          if (!isa<DenseElementsAttr>(c.getValue()))
+            return false;
+        } else if (!isa<triton::SplatOp, triton::BroadcastOp, triton::AddPtrOp>(
+                       op) &&
+                   !(isa<arith::ArithDialect>(op->getDialect()) &&
+                     op->hasTrait<OpTrait::Elementwise>())) {
+          return false;
+        }
+        for (Value arg : op->getOperands())
+          if (!self(self, arg))
+            return false;
+        order.insert(op);
+        return true;
+      };
+      if (!collect(collect, reshape.getSrc()))
+        continue;
+      OpBuilder builder(reshape);
+      for (Operation *op : order) {
+        auto *copy = builder.clone(*op, mapping);
+        auto ty = removeAxis(cast<RankedTensorType>(op->getResult(0).getType()),
+                             axis);
+        copy->getResult(0).setType(ty);
+        if (auto c = dyn_cast<arith::ConstantOp>(copy))
+          c.setValueAttr(cast<DenseElementsAttr>(c.getValue()).reshape(ty));
+      }
+      reshape.replaceAllUsesWith(mapping.lookup(reshape.getSrc()));
+      reshape.erase();
+      return;
+    }
+  });
+}
+
+// Plan a rank change across the entire use-def component before touching IR.
+// A singleton broadcast source alone is not proof: the result must have a
+// singleton at the same position too. Reductions keep their original extent.
+class SingletonAxis {
+  DenseMap<Value, unsigned> drop;
+  SmallVector<Value> pending;
+  DenseMap<Operation *, unsigned> axes;
+  SmallVector<triton::ExpandDimsOp> redundant;
+
+  bool include(Value v, unsigned axis) {
+    auto ty = dyn_cast<RankedTensorType>(v.getType());
+    if (!ty)
+      return !isa<ShapedType>(v.getType());
+    if (ty.getEncoding() || ty.getRank() < 2 || axis >= ty.getRank() ||
+        ty.getDimSize(axis) != 1 || isa<BlockArgument>(v))
+      return false;
+    auto [it, inserted] = drop.try_emplace(v, axis);
+    if (inserted)
+      pending.push_back(v);
+    return it->second == axis;
+  }
+
+  bool visit(Operation *op, Value current, unsigned axis) {
+    // Per-axis hints need their own mapping. Do not leave stale attributes.
+    for (auto attr : {"tt.contiguity", "tt.divisibility", "tt.constancy"})
+      if (op->hasAttr(attr))
+        return false;
+    if (auto expand = dyn_cast<triton::ExpandDimsOp>(op)) {
+      Value src = expand.getSrc(), dst = expand.getResult();
+      unsigned added = expand.getAxis();
+      if (current == src)
+        return include(dst, axis + (axis >= added));
+      auto shape =
+          llvm::to_vector(cast<RankedTensorType>(dst.getType()).getShape());
+      shape.erase(shape.begin() + axis);
+      // If several consecutive dimensions have length one, remove the
+      // appropriate expand in the chain. A reduced value shared by another
+      // path still needs its own remaining singleton projected.
+      if (axis == added ||
+          (cast<RankedTensorType>(src.getType()).getRank() == 1 &&
+           ArrayRef<int64_t>(shape) ==
+               cast<RankedTensorType>(src.getType()).getShape())) {
+        redundant.push_back(expand);
+        return true;
+      }
+      axes[op] = added - (axis < added);
+      return include(src, axis - (axis > added));
+    }
+    if (auto reduce = dyn_cast<triton::ReduceOp>(op)) {
+      unsigned reduced = reduce.getAxis();
+      bool result = current.getDefiningOp() == op;
+      unsigned in = axis + (result && axis >= reduced);
+      if (in == reduced)
+        return false;
+      axes[op] = reduced - (in < reduced);
+      for (Value v : op->getOperands())
+        if (!include(v, in))
+          return false;
+      for (Value v : op->getResults())
+        if (!include(v, in - (in > reduced)))
+          return false;
+      return true;
+    }
+    if (auto constant = dyn_cast<arith::ConstantOp>(op))
+      return isa<DenseElementsAttr>(constant.getValue());
+    if (!op->hasTrait<OpTrait::Elementwise>() &&
+        !isa<triton::SplatOp, triton::BroadcastOp, triton::AddPtrOp,
+             triton::LoadOp, triton::StoreOp>(op))
+      return false;
+    for (Value v : op->getOperands())
+      if (!include(v, axis))
+        return false;
+    for (Value v : op->getResults())
+      if (!include(v, axis))
+        return false;
+    return true;
+  }
+
+public:
+  bool fold(Value root, unsigned axis) {
+    if (!include(root, axis))
+      return false;
+    while (!pending.empty()) {
+      Value v = pending.pop_back_val();
+      unsigned dim = drop.lookup(v);
+      if (!visit(v.getDefiningOp(), v, dim))
+        return false;
+      for (Operation *user : v.getUsers())
+        if (!visit(user, v, dim))
+          return false;
+    }
+    for (auto op : redundant)
+      if (drop.count(op.getSrc()))
+        return false;
+    for (auto [v, dim] : drop) {
+      auto ty = cast<RankedTensorType>(v.getType());
+      auto shape = llvm::to_vector(ty.getShape());
+      shape.erase(shape.begin() + dim);
+      auto narrowed = RankedTensorType::get(shape, ty.getElementType());
+      v.setType(narrowed);
+      if (auto c = v.getDefiningOp<arith::ConstantOp>())
+        c.setValueAttr(cast<DenseElementsAttr>(c.getValue()).reshape(narrowed));
+    }
+    for (auto [op, dim] : axes) {
+      if (auto expand = dyn_cast<triton::ExpandDimsOp>(op))
+        expand.setAxis(dim);
+      else
+        cast<triton::ReduceOp>(op).setAxis(dim);
+    }
+    for (auto op : redundant) {
+      op.replaceAllUsesWith(op.getSrc());
+      op.erase();
+    }
+    return true;
+  }
+};
+
+static void foldSingletonAxes(ModuleOp mod) {
+  foldIndexSqueezes(mod);
+  // Retry from live operations after a fold may have erased expand_dims.
+  while (mod.walk([&](Operation *op) {
+              for (Value v : op->getResults()) {
+                auto ty = dyn_cast<RankedTensorType>(v.getType());
+                if (!ty || ty.getRank() < 3)
+                  continue;
+                for (unsigned d = 0; d < ty.getRank(); ++d)
+                  if (ty.getDimSize(d) == 1 && SingletonAxis().fold(v, d))
+                    return WalkResult::interrupt();
+              }
+              return WalkResult::advance();
+            })
+             .wasInterrupted()) {
+  }
+}
+
 class ConvertTritonToTritonXPU
     : public ConvertTritonToTritonXPUBase<ConvertTritonToTritonXPU> {
 public:
@@ -998,6 +1207,8 @@ public:
     ModuleOp mod = getOperation();
     // type converter. the reason that we cant use TT2TTGPass directly
     bool tle = this->isTLE;
+    if (!tle && xpu_arch.getValue() == 3)
+      foldSingletonAxes(mod);
     TritonXPUTypeConverter typeConverter(context, buffer_size, core_num, tle);
     TritonXPUConversionTarget target(*context, typeConverter, tle);
     // rewrite patterns

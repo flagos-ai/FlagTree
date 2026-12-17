@@ -1587,6 +1587,24 @@ public:
   decideIterNum(const char *site, Operation *insertPt,
                 const SetVector<Operation *> &unrollOpTree, Type valTy,
                 int64_t numCol, int64_t numUnroll, int64_t loopResults = 0) {
+    // Only split a tree if its region boundaries also support splitting.
+    // A while carries two sets of block arguments and a condition, none of
+    // which is sliced by createLoopBody. Nested DMA still transfers its
+    // original buffer even if a cloned branch narrows the pointer tensor.
+    for (Operation *op : unrollOpTree) {
+      if (op->getParentOfType<scf::WhileOp>())
+        return {1, "while-region", {}};
+      if (!op->getNumRegions())
+        continue;
+      auto incompatible = op->walk([](Operation *nested) {
+        if (isa<scf::WhileOp, triton::xpu::GM2LMOp, triton::xpu::GM2LMMaskOp,
+                triton::xpu::LM2GMOp, triton::xpu::LM2GMMaskOp>(nested))
+          return WalkResult::interrupt();
+        return WalkResult::advance();
+      });
+      if (incompatible.wasInterrupted())
+        return {1, "whole-region-transfer", {}};
+    }
     int64_t legacyIterNum = ceil<int64_t>(numCol, numUnroll);
     // Counts every decision this pass makes, in walk order, so one point can be
     // named even after the hatch has changed the pressure the later ones see.
@@ -1868,6 +1886,16 @@ public:
               shape, tensorTy.getElementType(), newClusterEncoding);
         }
         op->getResult(i).setType(controledTensorTy);
+        // nested region operations use this same type rewrite. A
+        // dense splat carries its own tensor type in the value attribute.
+        // Rebuild it here, not only in the top-level createLoopBody switch.
+        if (auto constant = dyn_cast<arith::ConstantOp>(op)) {
+          if (auto value = dyn_cast<DenseElementsAttr>(constant.getValue())) {
+            if (value.isSplat())
+              constant.setValueAttr(DenseElementsAttr::get(
+                  controledTensorTy, value.getSplatValue<Attribute>()));
+          }
+        }
       }
     }
   }
@@ -2274,7 +2302,10 @@ public:
         auto result = expandDimOp.getResult();
         if (auto srcTy = dyn_cast<RankedTensorType>(src.getType())) {
           if (auto resTy = dyn_cast<RankedTensorType>(result.getType())) {
-            if (expandDimOp.getAxis() == 1) {
+            // Only inserting the innermost dimension makes the source
+            // invariant across column tiles. Axis 1 is a middle axis for
+            // rank-three tensors (M141).
+            if (expandDimOp.getAxis() == resTy.getRank() - 1) {
               if (postReduce) {
                 getOpChainBwdPostReduce(outerChain, expandDimOp);
               } else {
@@ -2774,11 +2805,13 @@ public:
       // Insert ExtractSliceOp for TensorType
       SmallVector<Value> newIterArgs(iterArgs.size());
       for (int i = 0; i < iterArgs.size(); ++i) {
-        auto iterArgDefOp = iterArgs[i].getDefiningOp();
-        bool isOuter = inOpChain(outerChain, iterArgDefOp);
+        // every carried accumulator belongs to the reduction tile.
+        // Its producer may also feed another reduction or a broadcast, but
+        // that does not make this consumer's count/variance state unsliced.
+        // Keep the shared producer intact; slice only this loop's initial use.
         auto extractSliceOp = builder.create<triton::xpu::ExtractSliceOp>(
             loc, iterArgs[i].getType(), iterArgs[i]);
-        setTensorType(context, extractSliceOp, iterNum, isOuter);
+        setTensorType(context, extractSliceOp, iterNum, /*isOuter=*/false);
         auto inUnrollOpTree = [&](OpOperand &operand) {
           return unrollOpTree.count(operand.getOwner());
         };
@@ -3128,12 +3161,47 @@ public:
     createDiscreteOffset(m);
   }
 
-  void createLoadStore(scf::ForOp &forOp, scf::YieldOp &yieldOp, Value &yield,
-                       int i, Block &block,
+  // A bounds check may guard a whole block transfer. Keep that guard
+  // outside the per-slice loop: slicing a nested DMA's result type does not
+  // slice its memory access. Move the state updates inside a branch only if
+  // the opposite exit forwards *each* corresponding incoming value unchanged.
+  // Follow the result numbers used by the loop, including permutations.
+  static scf::YieldOp getStateUpdate(scf::ForOp loop, scf::YieldOp exit) {
+    if (!exit.getNumOperands())
+      return exit;
+    auto cond = exit.getOperand(0).getDefiningOp<scf::IfOp>();
+    if (!cond || cond.getNumResults() != exit.getNumOperands())
+      return exit;
+    for (Value v : exit.getOperands())
+      if (v.getDefiningOp() != cond.getOperation() || !v.hasOneUse())
+        return exit;
+    for (auto skip : {cond.thenYield(), cond.elseYield()}) {
+      auto update =
+          skip == cond.thenYield() ? cond.elseYield() : cond.thenYield();
+      auto forwards = [&](unsigned i) {
+        auto arg = loop.getRegionIterArgs()[i];
+        auto index = cast<OpResult>(exit.getOperand(i)).getResultNumber();
+        if (skip.getOperand(index) != arg)
+          return false;
+        for (auto *user : arg.getUsers())
+          if (user != skip.getOperation() &&
+              !update->getParentRegion()->isAncestor(user->getParentRegion()))
+            return false;
+        return true;
+      };
+      if (llvm::all_of(llvm::seq<unsigned>(0, exit.getNumOperands()), forwards))
+        return update;
+    }
+    return exit;
+  }
+
+  void createLoadStore(scf::ForOp &forOp, scf::YieldOp yieldOp,
+                       unsigned resultNo, int i,
                        SmallVector<Operation *> &storeOps) {
     OpBuilder builder(yieldOp);
+
     auto loc = yieldOp->getLoc();
-    Type yieldType = yield.getType();
+    Type yieldType = yieldOp.getOperand(resultNo).getType();
     Type yieldElemType = getElementTypeOrSelf(yieldType);
     int64_t vecSize = getNumInVector(yieldElemType);
     Type ptrTy = createPointerType(yieldType, vecSize);
@@ -3169,12 +3237,17 @@ public:
       auto inputLoadOp = builder.create<triton::xpu::LoadOp>(
           loc, yieldType, newAllocaOp, Value(), Value(), Value(), 1,
           tensorColSize, false, false, false, MemorySyncMode::SYNC);
-      auto notUsedForYield = [&](OpOperand &operand) {
-        return !isa<scf::YieldOp>(operand.getOwner());
-      };
+      // The load must dominate all consumers in the updating region.
+      // The unchanged sibling, if any, still forwards its own iter_args.
+      Block *block = yieldOp->getBlock();
+      if (&block->front() != inputLoadOp.getOperation())
+        inputLoadOp->moveBefore(&block->front());
       auto forArg = forOp.getRegionIterArgs()[i];
-      forArg.replaceUsesWithIf(inputLoadOp, notUsedForYield);
-      inputLoadOp->moveBefore(&block.front());
+      forArg.replaceUsesWithIf(inputLoadOp, [&](OpOperand &operand) {
+        return block->getParent()->isAncestor(
+            operand.getOwner()->getParentRegion());
+      });
+      Value yield = yieldOp.getOperand(resultNo);
       // Create Store for Output
       auto outputStoreOp = builder.create<triton::xpu::StoreOp>(
           loc, newAllocaOp, yield, Value(), Value(), tensorColSize, false,
@@ -3211,7 +3284,7 @@ public:
       }
 
       // Discard Yield by setting initForArg to operand
-      yieldOp->setOperand(i, initForArg);
+      yieldOp->setOperand(resultNo, initForArg);
     }
   }
 
@@ -3252,42 +3325,16 @@ public:
                          << "[Unroll Control] Hit Unroll Control For\n");
               vistedForOps.insert(forOp);
               auto &forBlock = forOp.getRegion().front();
-              bool hasIf = false;
               SetVector<Operation *> visitedOps;
-              for (auto &inForBlockOp : forBlock) {
-                if (auto ifOp = dyn_cast<scf::IfOp>(inForBlockOp)) {
-                  SmallVector<Operation *> storeOps;
-                  auto &ifBlock = ifOp.getThenRegion().front();
-                  auto yieldOp = cast<scf::YieldOp>(ifBlock.getTerminator());
-                  for (auto [i, yield] :
-                       llvm::enumerate(yieldOp.getOperands())) {
-                    createLoadStore(forOp, yieldOp, yield, i, ifBlock,
-                                    storeOps);
-                  }
-                  // Unroll control
-                  for (auto storeOp : storeOps) {
-                    if (visitedOps.count(storeOp))
-                      continue;
-                    SmallVector<SetVector<Operation *>> unrollOpTrees;
-                    getDAG(storeOp, visitedOps, unrollOpTrees, excludeChainOps,
-                           true, true);
-                    // Find ptr chain of discrete for moving to loop body
-                    SmallVector<int64_t> plan =
-                        planIterNums(unrollOpTrees, "reduce-for");
-                    SmallVector<SetVector<Operation *>> newUnrollOpTrees(
-                        unrollOpTrees);
-                    findDiscretePtrChains(unrollOpTrees, newUnrollOpTrees,
-                                          plan);
-                    unrollControl(context, newUnrollOpTrees, plan);
-                  }
-                  hasIf = true;
-                }
-              }
-              if (!hasIf) {
+              {
                 SmallVector<Operation *> storeOps;
-                auto yieldOp = cast<scf::YieldOp>(forBlock.getTerminator());
-                for (auto [i, yield] : llvm::enumerate(yieldOp.getOperands())) {
-                  createLoadStore(forOp, yieldOp, yield, i, forBlock, storeOps);
+                auto exit = cast<scf::YieldOp>(forBlock.getTerminator());
+                auto update = getStateUpdate(forOp, exit);
+                for (auto [i, value] : llvm::enumerate(exit.getOperands())) {
+                  unsigned index =
+                      update == exit ? i
+                                     : cast<OpResult>(value).getResultNumber();
+                  createLoadStore(forOp, update, index, i, storeOps);
                 }
                 // Unroll control
                 for (auto storeOp : storeOps) {
@@ -3326,6 +3373,11 @@ public:
     SetVector<Operation *> excludeChainOps;
     getExcludeChainOps(m, excludeChainOps);
     m.walk([&](triton::xpu::ReduceOp reduceOp) {
+      // This rewrite folds corresponding lanes from successive last-dimension
+      // slices. On any other reduction axis those lanes belong to different
+      // output elements and must remain independent.
+      if (!isReduceOnLastAxis(reduceOp))
+        return;
       ReduceOpHelper helper(reduceOp);
       OpBuilder builder(reduceOp);
       auto loc = reduceOp->getLoc();

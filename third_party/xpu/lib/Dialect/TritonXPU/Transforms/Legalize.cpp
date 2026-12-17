@@ -5333,6 +5333,21 @@ struct TritonXPULegalizePass
   void runOnOperation() override {
     mlir::ModuleOp m = getOperation();
 
+    // a length-one range is a constant, not a varying axis. Folding
+    // before chain classification prevents a shared singleton index from being
+    // assigned the width of an unrelated broadcast/reduction axis. Preserve
+    // its declared shape, encoding and (possibly nonzero) start value.
+    m.walk([&](triton::MakeRangeOp range) {
+      if (range.getEnd() - range.getStart() != 1)
+        return;
+      OpBuilder builder(range);
+      auto value = DenseElementsAttr::get(
+          range.getType(), builder.getI32IntegerAttr(range.getStart()));
+      auto constant = builder.create<arith::ConstantOp>(range.getLoc(), value);
+      range.replaceAllUsesWith(constant.getResult());
+      range.erase();
+    });
+
     // Collect the SM2GM pointer/length def-chain. SM2GM (shared-memory to
     // global-memory) writes are single-core (core 0 only), so their address
     // computation must be excluded from the multi-core slicing loop and hoisted
