@@ -1181,7 +1181,13 @@ class CodeGenerator(ast.NodeVisitor):
         flatten = False
         warp_specialize = False
         disable_licm = False
-        if IteratorClass is language.range:
+        reorder = False
+        try:
+            from ..experimental.tle import language as tle
+            tle_range = tle.range
+        except (ImportError, AttributeError):
+            tle_range = None
+        if IteratorClass is language.range or (tle_range is not None and IteratorClass is tle_range):
             iterator = IteratorClass(*iter_args, **iter_kwargs)
             # visit iterator arguments
             # note: only `range` iterator is supported now
@@ -1195,6 +1201,7 @@ class CodeGenerator(ast.NodeVisitor):
             flatten = iterator.flatten
             warp_specialize = iterator.warp_specialize
             disable_licm = iterator.disable_licm
+            reorder = _unwrap_if_constexpr(getattr(iterator, "reorder", False))
         elif IteratorClass is range:
             # visit iterator arguments
             # note: only `range` iterator is supported now
@@ -1259,6 +1266,10 @@ class CodeGenerator(ast.NodeVisitor):
                 for_op.set_attr("tt.warp_specialize", self.builder.get_unit_attr())
             if disable_licm:
                 for_op.set_attr("llvm.loop_annotation", self.builder.get_disable_loop_licm_attr())
+            if reorder and knobs.language.reorder_loop_loads and _unwrap_if_constexpr(loop_unroll_factor) is not None:
+                for_op.set_attr(
+                    "tt.reorder",
+                    self.builder.get_bool_attr(True) if reorder is True else self.builder.get_int32_attr(int(reorder)))
 
             self.scf_stack.append(node)
             for_op_body = for_op.get_body(0)
