@@ -757,21 +757,18 @@ class XPUBackend(BaseBackend):
         llvm_mod = llvm.to_module(mod, context)
 
         if opt.extern_libs:
-            if metadata["is_sdnn"]:
-                paths = [
-                    path for (name, path) in opt.extern_libs
-                    if "sdnn" in name and name != "libflagcx" and xpu.llvm.need_extern_lib(mod)
-                ]
-            else:
-                paths = [
-                    path for (name, path) in opt.extern_libs
-                    if "sdnn" not in name and name != "libflagcx" and xpu.llvm.need_extern_lib(mod)
-                ]
+            # Raw calls can introduce references after LLVM lowering. Only
+            # pass libraries for this kernel's target to the late linker.
+            target_libs = [
+                path for name, path in opt.extern_libs
+                if name != "libflagcx" and ("sdnn" in name) == bool(metadata["is_sdnn"])
+            ]
+            paths = target_libs if target_libs and xpu.llvm.need_extern_lib(mod) else []
             assert (len(paths) <= 1), f"Expected 0/1 extern_lib path, but found {len(paths)}"
             llvm.link_extern_libs(llvm_mod, paths)
             # A payload merged in at the LLVM 19 stage resolves its device
             # library calls against the same library the kernel linked here.
-            record_raw_extern_libs(metadata, paths, [path for (_name, path) in opt.extern_libs])
+            record_raw_extern_libs(metadata, paths, target_libs)
 
         # The XPU LLVM target triple/datalayout must be attached before
         # optimize_module. attach_datalayout sets the full
