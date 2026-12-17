@@ -67,6 +67,8 @@ void addDistributedParams(MLIRContext *ctx, mlir::triton::FuncOp func) {
 
   if (auto oldAttrs = func.getArgAttrsAttr())
     llvm::append_range(argAttrs, oldAttrs);
+  else
+    argAttrs.append(oldType.getNumInputs(), DictionaryAttr::get(ctx));
 
   func.setArgAttrsAttr(ArrayAttr::get(ctx, argAttrs));
 
@@ -77,17 +79,19 @@ void addDistributedParams(MLIRContext *ctx, mlir::triton::FuncOp func) {
   entry.insertArgument(static_cast<unsigned>(0), i64Ty, func.getLoc());
   entry.insertArgument(static_cast<unsigned>(1), i64Ty, func.getLoc());
 
+#ifdef TRITON_MTHREADS_BACKEND
   // create_dist_tensor supplies memory first, then the communicator.
   // Fusion has already recorded the original handles for buffer validation.
   Value memHandle = entry.getArgument(0);
   Value commHandle = entry.getArgument(1);
   func.walk([&](Operation *op) {
-    if (isa<NodePutOp, NodeGetOp>(op)) {
+    if (isa<RemotePutOp, RemoteGetOp>(op)) {
       op->setOperand(0, memHandle);
       op->setOperand(1, memHandle);
       op->setOperand(2, commHandle);
     }
   });
+#endif
 }
 
 struct TritonTleAddDistributedParams
