@@ -23,6 +23,8 @@ TLE_SUPPORTED_PRIMITIVES = [
     "gpu.buffered_tensor.subslice",
     "gpu.alloc",
     "gpu.copy",
+    "gpu.async_commit_group",
+    "gpu.async_wait_group",
     "gpu.local_ptr",
     "gpu.set_layout",
     "gpu.warp_specialize",
