@@ -687,28 +687,23 @@ class cast_int4_to_fp16:
         self.bitcode = CUSTOM_OPS_BITCODE
 
 
-_ND2NZ_SUFFIX_BY_DTYPE = {
-    tl.int8: "b8",
-    tl.uint8: "b8",
-    tl.float16: "b16",
-    tl.bfloat16: "b16",
-    tl.int16: "b16",
-    tl.uint16: "b16",
+_LOAD_DATA_SUFFIX = {tl.int8: "s8", tl.bfloat16: "bf16"}
+
+_MMAD_SPEC_BY_IN_DTYPE = {
+    tl.int8: ("s8", tl.int32),
+    tl.bfloat16: ("bf16", tl.float32),
 }
 
-_LOAD_DATA_SUFFIX = {tl.int8: "s8", tl.bfloat16: "bf16"}
+_MMAD_IN_DTYPE_BY_OUT_DTYPE = {
+    tl.int32: tl.int8,
+    tl.float32: tl.bfloat16,
+}
 
 _FIXPIPE_SPEC_BY_SRC_AND_QUANT = {
     (tl.int32, 0): ("s32_noquant", tl.int32),
     (tl.int32, 11): ("s32_deqf16", tl.float16),
     (tl.float32, 0): ("f32_noquant", tl.float32),
     (tl.float32, 16): ("f32_to_bf16", tl.bfloat16),
-}
-
-_ND2NZ_ARG_TYPES = {
-    k: tl.uint16
-    for k in ("ndNum", "nValue", "dValue", "srcNdMatrixStride", "srcDValue", "dstNzC0Stride", "dstNzNStride",
-              "dstNzMatrixStride")
 }
 
 _LOAD_DATA_2D_ARG_TYPES = {
@@ -783,11 +778,11 @@ def _gm_ptr_rank(value, arg_name, op_name):
     return 1
 
 
-def _validate_load_data(op_name, src, addrMode, ifTranspose=None):
+def _validate_load_data(op_name, src, addrMode, ifTranspose=None, allowed_dtypes=_LOAD_DATA_SUFFIX):
     rank = len(src.shape)
     assert 1 <= rank <= 4, f"{op_name} supports 1D..4D L1 sources, got {rank}D"
     dtype = _element_dtype(src)
-    suffix = _LOAD_DATA_SUFFIX.get(dtype)
+    suffix = allowed_dtypes.get(dtype)
     assert suffix is not None, f"{op_name} does not support dtype {dtype}"
     if ifTranspose is not None:
         _check_bool_arg(ifTranspose, "ifTranspose", op_name)
@@ -796,13 +791,21 @@ def _validate_load_data(op_name, src, addrMode, ifTranspose=None):
     return suffix, rank
 
 
-def _validate_mmad(op_name, expected_out_dtype, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB, kDirectionAlign,
+def _validate_mmad(op_name, in_dtype, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB, kDirectionAlign,
                    cmatrixSource, cmatrixInitVal, out):
     assert out is not None, f"{op_name} requires an L0C out buffer"
     rank = len(out.shape)
     assert 1 <= rank <= 4, f"{op_name} supports 1D..4D L0C tensors, got {rank}D"
     out_dtype = _element_dtype(out)
-    assert out_dtype == expected_out_dtype, f"{op_name} requires {expected_out_dtype} L0C out, got {out_dtype}"
+    in_dtype = getattr(in_dtype, "value", in_dtype)
+    if in_dtype is None:
+        in_dtype = _MMAD_IN_DTYPE_BY_OUT_DTYPE.get(out_dtype)
+        assert in_dtype is not None, f"{op_name} requires int32 or fp32 L0C out, got {out_dtype}"
+    spec = _MMAD_SPEC_BY_IN_DTYPE.get(in_dtype)
+    assert spec is not None, f"{op_name} does not support in_dtype {in_dtype}"
+    suffix, expected_out_dtype = spec
+    assert out_dtype == expected_out_dtype, (
+        f"{op_name} with in_dtype={in_dtype} requires {expected_out_dtype} L0C out, got {out_dtype}")
     for val, name in ((isBias, "isBias"), (kDirectionAlign, "kDirectionAlign"), (cmatrixSource, "cmatrixSource"),
                       (cmatrixInitVal, "cmatrixInitVal")):
         _check_bool_arg(val, name, op_name)
@@ -811,31 +814,7 @@ def _validate_mmad(op_name, expected_out_dtype, isBias, fmOffset, enSsparse, enW
     assert isinstance(enSsparse, bool) and not enSsparse, f"{op_name} does not support structured sparsity"
     assert isinstance(enWinogradA, bool) and not enWinogradA, f"{op_name} requires compile-time enWinogradA=False"
     assert isinstance(enWinogradB, bool) and not enWinogradB, f"{op_name} requires compile-time enWinogradB=False"
-    return rank
-
-
-@al.register_custom_op
-class data_copy_gm2l1_nd2nz:
-    """AscendC DataCopy GM ND -> L1 NZ (Nd2NzParams, dav_c220/kernel_operator_data_copy_impl.h)."""
-
-    core = al.CORE.CUBE
-    pipe = al.PIPE.PIPE_MTE2
-    mode = al.MODE.SIMD
-
-    def __init__(self, src, ndNum, nValue, dValue, srcNdMatrixStride, srcDValue, dstNzC0Stride, dstNzNStride,
-                 dstNzMatrixStride, out=None):
-        assert out is not None, "data_copy_gm2l1_nd2nz requires an L1 out buffer"
-        src_rank = _gm_ptr_rank(src, "src", "data_copy_gm2l1_nd2nz")
-        dst_rank = len(out.shape)
-        assert 1 <= dst_rank <= 4, f"data_copy_gm2l1_nd2nz supports 1D..4D L1 tensors, got {dst_rank}D"
-        src_dtype, dst_dtype = _element_dtype(src), _element_dtype(out)
-        assert src_dtype == dst_dtype, (
-            f"data_copy_gm2l1_nd2nz requires src dtype ({src_dtype}) to match out dtype ({dst_dtype})")
-        suffix = _ND2NZ_SUFFIX_BY_DTYPE.get(dst_dtype)
-        assert suffix is not None, f"data_copy_gm2l1_nd2nz does not support dtype {dst_dtype}"
-        self.arg_type.update(_ND2NZ_ARG_TYPES)
-        self.symbol = f"custom_data_copy_gm2l1_nd2nz_{suffix}_s{src_rank}_d{dst_rank}"
-        self.bitcode = CUSTOM_OPS_BITCODE
+    return suffix, rank
 
 
 @al.register_custom_op
@@ -870,50 +849,38 @@ class load_data_l12l0b:
 
 @al.register_custom_op
 class load_data_l12l0b_transpose:
-    """AscendC LoadDataWithTranspose L1 -> L0B (LoadData2dTransposeParams, dav_c220/kernel_operator_mm_impl.h)."""
+    """AscendC LoadDataWithTranspose INT8 L1 -> L0B (LoadData2dTransposeParams, dav_c220/kernel_operator_mm_impl.h)."""
 
     core = al.CORE.CUBE
     pipe = al.PIPE.PIPE_MTE1
     mode = al.MODE.SIMD
 
     def __init__(self, dst, src, startIndex, repeatTimes, srcStride, dstGap, dstFracGap, addrMode):
-        suffix, rank = _validate_load_data("load_data_l12l0b_transpose", src, addrMode)
+        suffix, rank = _validate_load_data("load_data_l12l0b_transpose", src, addrMode, allowed_dtypes={tl.int8: "s8"})
         self.arg_type.update(_LOAD_DATA_TRANSPOSE_ARG_TYPES)
         self.symbol = f"custom_load_data_l12l0b_transpose_{suffix}_r{rank}"
         self.bitcode = CUSTOM_OPS_BITCODE
 
 
 @al.register_custom_op
-class mmad_s8:
-    """AscendC Mmad<int32, int8, int8> L0A x L0B -> L0C (MmadParams, dav_c220/kernel_operator_mm_impl.h)."""
+class mmad:
+    """AscendC Mmad L0A x L0B -> L0C (MmadParams, dav_c220/kernel_operator_mm_impl.h).
+
+    Dispatches INT8->INT32 or BF16->FP32 via optional compile-time `in_dtype`
+    (tl.int8 or tl.bfloat16); when omitted, infers from `out` dtype.
+    """
 
     core = al.CORE.CUBE
     pipe = al.PIPE.PIPE_M
     mode = al.MODE.SIMD
+    non_operand_args = ("in_dtype", )
 
     def __init__(self, fm, filter, m, n, k, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB, unitFlag,
-                 kDirectionAlign, cmatrixSource, cmatrixInitVal, out=None):
-        rank = _validate_mmad("mmad_s8", tl.int32, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB,
-                              kDirectionAlign, cmatrixSource, cmatrixInitVal, out)
+                 kDirectionAlign, cmatrixSource, cmatrixInitVal, in_dtype=None, out=None):
+        suffix, rank = _validate_mmad("mmad", in_dtype, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB,
+                                      kDirectionAlign, cmatrixSource, cmatrixInitVal, out)
         self.arg_type.update(_MMAD_ARG_TYPES)
-        self.symbol = f"custom_mmad_s8_r{rank}"
-        self.bitcode = CUSTOM_OPS_BITCODE
-
-
-@al.register_custom_op
-class mmad_bf16:
-    """AscendC Mmad<float, bfloat16, bfloat16> L0A x L0B -> L0C (MmadParams, dav_c220/kernel_operator_mm_impl.h)."""
-
-    core = al.CORE.CUBE
-    pipe = al.PIPE.PIPE_M
-    mode = al.MODE.SIMD
-
-    def __init__(self, fm, filter, m, n, k, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB, unitFlag,
-                 kDirectionAlign, cmatrixSource, cmatrixInitVal, out=None):
-        rank = _validate_mmad("mmad_bf16", tl.float32, isBias, fmOffset, enSsparse, enWinogradA, enWinogradB,
-                              kDirectionAlign, cmatrixSource, cmatrixInitVal, out)
-        self.arg_type.update(_MMAD_ARG_TYPES)
-        self.symbol = f"custom_mmad_bf16_r{rank}"
+        self.symbol = f"custom_mmad_{suffix}_r{rank}"
         self.bitcode = CUSTOM_OPS_BITCODE
 
 
@@ -994,65 +961,3 @@ class dequant_e4m3_ue8m0_rows:
             raise ValueError(f"invalid scale_offset={scale_offset} or page_stride={page_stride} for {page_slots} slots")
         self.symbol = "custom_dequant_e4m3_ue8m0_rows_bf16"
         self.bitcode = CUSTOM_OPS_BITCODE
-
-
-def lower_mmad_l1_nz(a, b, acc, clear, m, k, n, transpose_b, semantic):
-    """Lower packed 4D NZ mmad_l1(keep_l0c=True) via native LoadData + MMAD.
-
-    Used on Ascend 910B with CANN >= 9.2 where BiShengIR NormalizeMatmul rejects
-    hivm.hir.mmadL1 on reused, subviewed L1 allocations. Uses L0A/L0B ping-pong
-    double buffering (32 KiB halves, events 4 and 5) whenever k_blocks exceeds
-    one 32 KiB half, and single-bank staging (offset 0, event 4) otherwise.
-    """
-    builder = semantic.builder
-    is_int8 = a.dtype == tl.int8
-    if is_int8 and not transpose_b and n % 32 != 0:
-        raise ValueError(f"lower_mmad_l1_nz requires n divisible by 32 for non-transposed INT8 B, got n={n}")
-    c0 = 32 if is_int8 else 16
-    m_blocks, n_blocks = m // 16, n // 16
-    k_blocks = k // c0
-    half_chunk = 32 * 1024 // (512 * max(m_blocks, n_blocks))
-    if half_chunk <= 0:
-        raise ValueError(f"lower_mmad_l1_nz tile ({m}x{n}) exceeds 32 KiB L0 operand bank")
-    chunk = min(k_blocks, half_chunk)
-    steps = (k_blocks + chunk - 1) // chunk
-    pipe_m, pipe_mte1, pipe_fix = 0, 2, 5
-    # Reserve events 4 and 5 (CommonIR EventID supports 0..5) only between M,
-    # MTE1, and FIX. Callers schedule GM-to-L1 transfers independently on MTE2.
-    base_event = 4
-
-    def sync(src, dst, event=base_event):
-        builder.create_tile_set_flag(src, dst, event)
-        builder.create_tile_wait_flag(src, dst, event)
-
-    sync(pipe_fix, pipe_m)
-    sync(pipe_m, pipe_mte1)
-    for step, start in enumerate(range(0, k_blocks, chunk)):
-        count = min(chunk, k_blocks - start)
-        bank = step & 1 if steps >= 2 else 0
-        ev = base_event + bank
-        l0_off = bank * (32 * 1024)
-        if step >= 2:
-            builder.create_tile_wait_flag(pipe_m, pipe_mte1, ev)
-        for row in range(m_blocks):
-            al.custom("load_data_l12l0a", l0_off + row * count * 512, a, start * m_blocks + row, 0, m_blocks, False,
-                      count, 0, 0, _semantic=semantic)
-        if transpose_b:
-            al.custom("load_data_l12l0b", l0_off, b, start * n_blocks, 0, 1, False, n_blocks * count, 0, 0,
-                      _semantic=semantic)
-        else:
-            for col in range(count):
-                al.custom("load_data_l12l0b_transpose", l0_off + col * n_blocks * 512, b, start + col, n // 32,
-                          k_blocks, 1, 0, 0, _semantic=semantic)
-        sync(pipe_mte1, pipe_m, ev)
-        acc = al.custom("mmad_s8" if is_int8 else "mmad_bf16", l0_off, l0_off, m, n, count * c0, False, 0, False, False,
-                        False, 0, False, False, clear if step == 0 else False, out=acc, _semantic=semantic)
-        if steps >= 2:
-            builder.create_tile_set_flag(pipe_m, pipe_mte1, ev)
-    if steps >= 2:
-        builder.create_tile_wait_flag(pipe_m, pipe_mte1, base_event)
-        builder.create_tile_wait_flag(pipe_m, pipe_mte1, base_event + 1)
-    else:
-        sync(pipe_m, pipe_mte1)
-    sync(pipe_m, pipe_fix)
-    return acc

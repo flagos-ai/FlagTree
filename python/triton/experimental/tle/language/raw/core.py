@@ -113,17 +113,19 @@ if _detect_backend() == "ascend":
     from triton.language.extra.cann.extension import builtin as _ascend_builtin
 
     @_ascend_builtin
-    def call(op, *args, output_indices=None, out=(), _semantic=None):
+    def call(op, *args, output_indices=None, out=(), _semantic=None, **kwargs):
         op = getattr(op, "value", op)
         if isinstance(op, str):
             backend, _, name = op.partition("_")
             if backend != "ascend":
                 raise ValueError(f"unknown raw backend prefix in {op!r}")
             if out is None or (isinstance(out, (list, tuple)) and len(out) == 0):
-                return _ascend_raw(name, *args, _semantic=_semantic)
-            return _ascend_raw(name, *args, out=out, _semantic=_semantic)
+                return _ascend_raw(name, *args, _semantic=_semantic, **kwargs)
+            return _ascend_raw(name, *args, out=out, _semantic=_semantic, **kwargs)
         from triton.experimental.tle.raw.cann import CANNJITFunction
         if isinstance(op, CANNJITFunction):
+            if kwargs:
+                raise ValueError(f"unexpected keyword arguments for dialect target {op!r}: {sorted(kwargs)}")
             if len(args) == 1 and isinstance(args[0], (list, tuple, tl.tuple)):
                 args = tuple(args[0])
             from triton.language.extra.cann.extension import custom_object_semantic

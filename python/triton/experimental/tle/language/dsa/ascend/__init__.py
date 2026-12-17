@@ -1,8 +1,8 @@
 # Copyright 2026- FlagOS Contributors
 # Copyright 2026- Xcoresigma Technology Co., Ltd
 
-from .core import (UB, L1, L0A, L0B, L0C, PIPE, SyncSpec, sub_vec_id, sub_vec_num, sync_block_set, sync_block_wait,
-                   sync_block_all, compile_hint, raw, multibuffer)
+from .core import (UB, L1, L0A, L0B, L0C, PIPE, SyncSpec, nd2nz, sub_vec_id, sub_vec_num, sync_block_set,
+                   sync_block_wait, sync_block_all, compile_hint, raw, multibuffer)
 from .pipe import (PipeScheduler, pipe_reader, pipe_slot, pipe_value, pipe_wait_result, pipe_writer, pipe_scheduler,
                    run_pipe, reset_pipe_event_allocator)
 from .distributed import (
@@ -22,6 +22,7 @@ __all__ = [
     "L0C",
     "PIPE",
     "SyncSpec",
+    "nd2nz",
     "sub_vec_id",
     "sub_vec_num",
     "sync_block_set",

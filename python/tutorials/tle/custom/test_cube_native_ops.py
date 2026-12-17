@@ -35,16 +35,10 @@ def _eff_scale(bits: int) -> float:
 
 
 @triton.jit
-def _nd2nz(src, dst_l1, N_VAL: tl.constexpr, D_VAL: tl.constexpr, SRC_D: tl.constexpr, DST_C0: tl.constexpr):
-    t = tle_raw.call("ascend_data_copy_gm2l1_nd2nz", src, 1, N_VAL, D_VAL, 0, SRC_D, DST_C0, 1, 0,
-                     out=tle.dsa.to_tensor(dst_l1, writable=True))
-    tle.dsa.to_buffer(t, bind_buffer=dst_l1)
-
-
-@triton.jit
 def _stage_and_mmad(a_l1, b_l1, c_l0, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, K_CHUNK: tl.constexpr,
                     IS_BF16: tl.constexpr):
     K_ELEMS: tl.constexpr = 16 if IS_BF16 else 32
+    IN_DTYPE: tl.constexpr = tl.bfloat16 if IS_BF16 else tl.int8
     K_STEPS: tl.constexpr = K // K_CHUNK
     K_FRACTS: tl.constexpr = K_CHUNK // K_ELEMS
     a_r = tle.dsa.to_tensor(a_l1, writable=False)
@@ -63,12 +57,8 @@ def _stage_and_mmad(a_l1, b_l1, c_l0, M: tl.constexpr, N: tl.constexpr, K: tl.co
         tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, step & 1)
         tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, step & 1)
         c_in = tle.dsa.to_tensor(c_l0, writable=True)
-        if IS_BF16:
-            c_t = tle_raw.call("ascend_mmad_bf16", l0_off, l0_off, M, N, K_CHUNK, False, 0, False, False, False, 0,
-                               False, False, step == 0, out=c_in)
-        else:
-            c_t = tle_raw.call("ascend_mmad_s8", l0_off, l0_off, M, N, K_CHUNK, False, 0, False, False, False, 0, False,
-                               False, step == 0, out=c_in)
+        c_t = tle_raw.call("ascend_mmad", l0_off, l0_off, M, N, K_CHUNK, False, 0, False, False, False, 0, False, False,
+                           step == 0, in_dtype=IN_DTYPE, out=c_in)
         tle.dsa.to_buffer(c_t, bind_buffer=c_l0)
         if K_STEPS >= 2:
             tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, step & 1)
@@ -83,11 +73,12 @@ def _cube_gemm_kernel(A_ptr, B_ptr, C_ptr, DEQ_BITS: tl.uint64, M: tl.constexpr,
                       IS_BF16: tl.constexpr):
     IN_TY: tl.constexpr = tl.bfloat16 if IS_BF16 else tl.int8
     ACC_TY: tl.constexpr = tl.float32 if IS_BF16 else tl.int32
-    a_l1 = tle.dsa.alloc([M, K], IN_TY, tle.dsa.ascend.L1)
-    b_l1 = tle.dsa.alloc([N, K], IN_TY, tle.dsa.ascend.L1)
+    C0: tl.constexpr = 16 if IS_BF16 else 32
+    a_l1 = tle.dsa.alloc([K // C0, M, C0], IN_TY, tle.dsa.ascend.L1)
+    b_l1 = tle.dsa.alloc([K // C0, N, C0], IN_TY, tle.dsa.ascend.L1)
     c_l0 = tle.dsa.alloc([M, N], ACC_TY, tle.dsa.ascend.L0C)
-    _nd2nz(A_ptr, a_l1, M, K, K, M)
-    _nd2nz(B_ptr, b_l1, N, K, K, N)
+    tle.dsa.ascend.nd2nz(A_ptr, a_l1, M, K)
+    tle.dsa.ascend.nd2nz(B_ptr, b_l1, N, K)
     tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
     tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
     _stage_and_mmad(a_l1, b_l1, c_l0, M, N, K, K_CHUNK, IS_BF16)
@@ -104,11 +95,11 @@ def _cube_block_ptr_gemm_kernel(A_ptr, B_ptr, C_ptr, A_ROWS: tl.constexpr, B_ROW
     a_bp = tl.make_block_ptr(A_ptr, (A_ROWS, TOTAL_K), (TOTAL_K, 1), (A_OFF_M, K_OFF), (M, K), (1, 0))
     b_bp = tl.make_block_ptr(B_ptr, (B_ROWS, TOTAL_K), (TOTAL_K, 1), (B_OFF_N, K_OFF), (N, K), (1, 0))
     c_bp = tl.make_block_ptr(C_ptr, (C_ROWS, C_STRIDE), (C_STRIDE, 1), (C_OFF_M, C_OFF_N), (M, N), (1, 0))
-    a_l1 = tle.dsa.alloc([M, K], tl.int8, tle.dsa.ascend.L1)
-    b_l1 = tle.dsa.alloc([N, K], tl.int8, tle.dsa.ascend.L1)
+    a_l1 = tle.dsa.alloc([K // 32, M // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
+    b_l1 = tle.dsa.alloc([K // 32, N // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
     c_l0 = tle.dsa.alloc([M, N], tl.int32, tle.dsa.ascend.L0C)
-    _nd2nz(a_bp, a_l1, M, K, TOTAL_K, M)
-    _nd2nz(b_bp, b_l1, N, K, TOTAL_K, N)
+    tle.dsa.ascend.nd2nz(a_bp, a_l1, M, K, src_stride=TOTAL_K)
+    tle.dsa.ascend.nd2nz(b_bp, b_l1, N, K, src_stride=TOTAL_K)
     tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
     tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
     _stage_and_mmad(a_l1, b_l1, c_l0, M, N, K, K, False)
@@ -118,20 +109,36 @@ def _cube_block_ptr_gemm_kernel(A_ptr, B_ptr, C_ptr, A_ROWS: tl.constexpr, B_ROW
 
 
 @triton.jit
+def _cube_dynamic_nd2nz_gemm_kernel(A_ptr, B_ptr, C_ptr, ACTUAL_M, A_STRIDE, M: tl.constexpr, N: tl.constexpr,
+                                    K: tl.constexpr):
+    a_l1 = tle.dsa.alloc([K // 32, M // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
+    b_l1 = tle.dsa.alloc([K // 32, N // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
+    c_l0 = tle.dsa.alloc([M, N], tl.int32, tle.dsa.ascend.L0C)
+    tle.dsa.ascend.nd2nz(A_ptr, a_l1, ACTUAL_M, K, src_stride=A_STRIDE)
+    tle.dsa.ascend.nd2nz(B_ptr, b_l1, N, K)
+    tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
+    _stage_and_mmad(a_l1, b_l1, c_l0, M, N, K, K, False)
+    tle_raw.call("ascend_fixpipe_l0c2gm", C_ptr, tle.dsa.to_tensor(c_l0, writable=False), N, ACTUAL_M, M, N,
+                 QUANT_MODE_NO_QUANT, 0, 1, 0, 0, False, 0, False)
+    tle.dsa.tile_pipe_barrier(TILE_PIPE_FIX)
+
+
+@triton.jit
 def _copy_paged_v_into_l1(V_pages_ptr, PageIds_ptr, v_l1, K: tl.constexpr, N: tl.constexpr, PAGE_SIZE: tl.constexpr):
     for pg in range(0, K // PAGE_SIZE):
         pid = tl.load(PageIds_ptr + pg).to(tl.int64)
         v_sub = tle.dsa.subview(v_l1, [0, pg * PAGE_SIZE, 0], [N // 32, PAGE_SIZE, 32], [1, 1, 1])
-        _nd2nz(V_pages_ptr + pid * (PAGE_SIZE * N), v_sub, PAGE_SIZE, N, N, K)
+        tle.dsa.ascend.nd2nz(V_pages_ptr + pid * (PAGE_SIZE * N), v_sub, PAGE_SIZE, N)
 
 
 @triton.jit
 def _cube_paged_pv_transpose_kernel(P_ptr, V_pages_ptr, PageIds_ptr, Out_ptr, DEQ_BITS: tl.uint64, M: tl.constexpr,
                                     K: tl.constexpr, N: tl.constexpr, PAGE_SIZE: tl.constexpr):
-    p_l1 = tle.dsa.alloc([M, K], tl.int8, tle.dsa.ascend.L1)
+    p_l1 = tle.dsa.alloc([K // 32, M, 32], tl.int8, tle.dsa.ascend.L1)
     v_l1 = tle.dsa.alloc([N // 32, K, 32], tl.int8, tle.dsa.ascend.L1)
     c_l0 = tle.dsa.alloc([M, 128], tl.int32, tle.dsa.ascend.L0C)
-    _nd2nz(P_ptr, p_l1, M, K, K, M)
+    tle.dsa.ascend.nd2nz(P_ptr, p_l1, M, K)
     _copy_paged_v_into_l1(V_pages_ptr, PageIds_ptr, v_l1, K, N, PAGE_SIZE)
     tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
     tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
@@ -149,7 +156,8 @@ def _cube_paged_pv_transpose_kernel(P_ptr, V_pages_ptr, PageIds_ptr, Out_ptr, DE
                          4, k_blks, 1, 0, 0)
         tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 0)
         tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, 0)
-        c_t = tle_raw.call("ascend_mmad_s8", 0, 0, M, 128, K, False, 0, False, False, False, 0, False, False, True,
+        # Omit in_dtype here to also exercise out-dtype inference (int32 -> int8).
+        c_t = tle_raw.call("ascend_mmad", 0, 0, M, 128, K, False, 0, False, False, False, 0, False, False, True,
                            out=tle.dsa.to_tensor(c_l0, writable=True))
         tle.dsa.to_buffer(c_t, bind_buffer=c_l0)
         tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
@@ -165,11 +173,11 @@ def _cube_paged_pv_transpose_kernel(P_ptr, V_pages_ptr, PageIds_ptr, Out_ptr, DE
 def _mix_cv_cube_and_vector_kernel(A_ptr, B_ptr, Workspace_ptr, Out_ptr, DEQ_BITS: tl.uint64, M: tl.constexpr,
                                    N: tl.constexpr, K: tl.constexpr):
     with al.scope(core_mode="cube"):
-        a_l1 = tle.dsa.alloc([M, K], tl.int8, tle.dsa.ascend.L1)
-        b_l1 = tle.dsa.alloc([N, K], tl.int8, tle.dsa.ascend.L1)
+        a_l1 = tle.dsa.alloc([K // 32, M, 32], tl.int8, tle.dsa.ascend.L1)
+        b_l1 = tle.dsa.alloc([K // 32, N, 32], tl.int8, tle.dsa.ascend.L1)
         c_l0 = tle.dsa.alloc([M, N], tl.int32, tle.dsa.ascend.L0C)
-        _nd2nz(A_ptr, a_l1, M, K, K, M)
-        _nd2nz(B_ptr, b_l1, N, K, K, N)
+        tle.dsa.ascend.nd2nz(A_ptr, a_l1, M, K)
+        tle.dsa.ascend.nd2nz(B_ptr, b_l1, N, K)
         tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
         tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
         _stage_and_mmad(a_l1, b_l1, c_l0, M, N, K, K, False)
@@ -187,11 +195,11 @@ def _mix_cv_cube_and_vector_kernel(A_ptr, B_ptr, Workspace_ptr, Out_ptr, DEQ_BIT
 
 @triton.jit
 def _fixpipe_pipelined_nd_and_deq_kernel(A_ptr, B_ptr, Scales_ptr, Out_nd_ptr, Out_deq_ptr):
-    a_l1 = tle.dsa.alloc([16, 128, 32], tl.int8, tle.dsa.ascend.L1)
-    b_l1 = tle.dsa.alloc([16, 64, 32], tl.int8, tle.dsa.ascend.L1)
+    a_l1 = tle.dsa.alloc([4, 128, 32], tl.int8, tle.dsa.ascend.L1)
+    b_l1 = tle.dsa.alloc([4, 64, 32], tl.int8, tle.dsa.ascend.L1)
     c0 = tle.dsa.alloc([128, 64], tl.int32, tle.dsa.ascend.L0C)
-    _nd2nz(A_ptr, a_l1, 128, 128, 128, 128)
-    _nd2nz(B_ptr, b_l1, 64, 128, 128, 64)
+    tle.dsa.ascend.nd2nz(A_ptr, a_l1, 128, 128)
+    tle.dsa.ascend.nd2nz(B_ptr, b_l1, 64, 128)
     tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
     tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
     _stage_and_mmad(a_l1, b_l1, c0, 128, 64, 128, 128, False)
@@ -248,6 +256,23 @@ def test_cube_block_ptr_gm_abi():
     mask = np.ones_like(actual, dtype=bool)
     mask[16:80, 32:160] = False
     np.testing.assert_array_equal(actual[mask], -555)
+
+
+def test_cube_dynamic_nd2nz_rows_and_stride():
+    gen = torch.Generator().manual_seed(202620)
+    actual_m, stride_a = 37, 192
+    a = torch.randint(-64, 64, (actual_m, stride_a), dtype=torch.int8, generator=gen)
+    b = torch.randint(-64, 64, (128, 128), dtype=torch.int8, generator=gen)
+    ref = a[:, :128].numpy().astype(np.int32) @ b.numpy().astype(np.int32).T
+    out = torch.full((64, 128), -999, dtype=torch.int32, device=DEVICE)
+    kernel = _cube_dynamic_nd2nz_gemm_kernel[(1, )](a.to(DEVICE), b.to(DEVICE), out, actual_m, stride_a, 64, 128, 128,
+                                                    num_warps=1, enable_legacy_insert_load_store_for_mix_cv=True)
+    ir = kernel.asm["ttadapter"]
+    assert "hivm.hir.nd2nz" in ir
+    assert "data_copy_gm2l1_nd2nz" not in ir
+    actual = out.cpu().numpy()
+    np.testing.assert_array_equal(actual[:actual_m], ref)
+    np.testing.assert_array_equal(actual[actual_m:], -999)
 
 
 def test_cube_bf16_gemm_and_fixpipe():
@@ -346,13 +371,13 @@ def _assert_raises(match, fn, *args, **kwargs):
 def test_cube_custom_op_validation():
     import pytest
     from triton.experimental.tle.language.dsa.ascend.custom_ops.registry import (
-        data_copy_gm2l1_nd2nz,
         dequant_e4m3_ue8m0_rows,
         fixpipe_l0c2gm,
         load_data_l12l0a,
-        mmad_bf16,
-        mmad_s8,
+        load_data_l12l0b_transpose,
+        mmad,
     )
+    from triton.experimental.tle.language.dsa.types import buffer as tle_buffer, buffer_type as tle_buffer_type
 
     class _FakeTensor:
 
@@ -367,15 +392,12 @@ def test_cube_custom_op_validation():
             self.type = tl.pointer_type(pointee)
             self.dtype, self.shape = self.type, ()
 
-    assert data_copy_gm2l1_nd2nz.pipe == al.PIPE.PIPE_MTE2
     assert fixpipe_l0c2gm.pipe == al.PIPE.PIPE_FIX
+    assert mmad.pipe == al.PIPE.PIPE_M
+    assert mmad.non_operand_args == ("in_dtype", )
 
     t_i8, t_i32 = _FakeTensor((16, 32), tl.int8), _FakeTensor((16, 16), tl.int32)
-    op_nd1 = _init(data_copy_gm2l1_nd2nz, _FakePtr(tl.int8), 1, 16, 32, 0, 32, 16, 1, 0, out=t_i8)
-    assert op_nd1.symbol == "custom_data_copy_gm2l1_nd2nz_b8_s1_d2" and op_nd1.arg_type["nValue"] == tl.uint16
-    op_nd2 = _init(data_copy_gm2l1_nd2nz, _FakePtr(tl.bfloat16, (16, 32)), 1, 16, 32, 0, 32, 16, 1, 0, out=_FakeTensor(
-        (1, 2, 16, 16), tl.bfloat16))
-    assert op_nd2.symbol == "custom_data_copy_gm2l1_nd2nz_b16_s2_d4"
+    t_bf16 = _FakeTensor((16, 16), tl.bfloat16)
     op_fp1 = _init(fixpipe_l0c2gm, _FakePtr(tl.float16), _FakeTensor((2, 16, 16), tl.int32), 32, 16, 16, 32,
                    int(QUANT_MODE_DEQF16.value), 0, 1, 0, 0, False, 0, False)
     assert op_fp1.symbol == "custom_fixpipe_l0c2gm_s32_deqf16_d1_s3" and op_fp1.arg_type["deqScalar"] == tl.uint64
@@ -385,9 +407,14 @@ def test_cube_custom_op_validation():
     op_fp3 = _init(fixpipe_l0c2gm, _FakePtr(tl.bfloat16, (64, 128)), _FakeTensor((8, 4, 16, 16), tl.float32), 128, 64,
                    64, 128, int(QUANT_MODE_F322BF16.value), 0, 1, 0, 0, False, 0, False)
     assert op_fp3.symbol == "custom_fixpipe_l0c2gm_f32_to_bf16_d2_s4"
-    op_mm4 = _init(mmad_bf16, 0, 0, 64, 128, 64, False, 0, False, False, False, 0, False, False, True, out=_FakeTensor(
-        (8, 4, 16, 16), tl.float32))
-    assert op_mm4.symbol == "custom_mmad_bf16_r4"
+    op_mm_bf = _init(mmad, 0, 0, 64, 128, 64, False, 0, False, False, False, 0, False, False, True,
+                     in_dtype=tl.bfloat16, out=_FakeTensor((8, 4, 16, 16), tl.float32))
+    assert op_mm_bf.symbol == "custom_mmad_bf16_r4"
+    op_mm_s8 = _init(mmad, 0, 0, 16, 16, 32, False, 0, False, False, False, 0, False, False, True, in_dtype=tl.int8,
+                     out=t_i32)
+    assert op_mm_s8.symbol == "custom_mmad_s8_r2"
+    op_mm_inferred = _init(mmad, 0, 0, 16, 16, 32, False, 0, False, False, False, 0, False, False, True, out=t_i32)
+    assert op_mm_inferred.symbol == "custom_mmad_s8_r2"
 
     pool = _FakePtr(tl.int64, (64, 1))
     table = _FakePtr(tl.int32, (1, 1))
@@ -406,26 +433,38 @@ def test_cube_custom_op_validation():
         _init(dequant_e4m3_ue8m0_rows, pool, pool, table, table, table, 0, 0, 128, 128, 4, 4, 512, 0, 74752, 576, 73728,
               128, _FakePtr(tl.bfloat16, (128, 512)), _FakeTensor((128, 832), tl.bfloat16))
 
+    # Validate native `tle.dsa.ascend.nd2nz` argument checks without needing a full compile.
+    l1_3d = tle_buffer(None, tle_buffer_type(tl.int8, [4, 64, 32], tle.dsa.ascend.L1))
+    ub_3d = tle_buffer(None, tle_buffer_type(tl.int8, [4, 64, 32], tle.dsa.ascend.UB))
+    l1_2d = tle_buffer(None, tle_buffer_type(tl.int8, [64, 128], tle.dsa.ascend.L1))
+    l1_bad_m = tle_buffer(None, tle_buffer_type(tl.int8, [4, 24, 32], tle.dsa.ascend.L1))
+    with pytest.raises(TypeError, match="GM pointer"):
+        tle.dsa.ascend.nd2nz(0, l1_3d, 64, 128, _semantic=object())
+    with pytest.raises(ValueError, match="L1 address space"):
+        tle.dsa.ascend.nd2nz(_FakePtr(tl.int8), ub_3d, 64, 128, _semantic=object())
+    with pytest.raises(ValueError, match="3D or 4D"):
+        tle.dsa.ascend.nd2nz(_FakePtr(tl.int8), l1_2d, 64, 128, _semantic=object())
+    with pytest.raises(ValueError, match="m_alloc % 16"):
+        tle.dsa.ascend.nd2nz(_FakePtr(tl.int8), l1_bad_m, 16, 128, _semantic=object())
+    with pytest.raises(ValueError, match="to match dst dtype"):
+        tle.dsa.ascend.nd2nz(_FakePtr(tl.bfloat16), l1_3d, 64, 128, _semantic=object())
+    with pytest.raises(ValueError, match="exceeds dst capacity"):
+        tle.dsa.ascend.nd2nz(_FakePtr(tl.int8), l1_3d, 80, 128, _semantic=object())
+
     neg_cases = [
-        ("requires an L1 out buffer", data_copy_gm2l1_nd2nz, (_FakePtr(tl.int8), 1, 16, 32, 0, 32, 16, 1, 0),
-         {"out": None}),
-        ("GM pointer or 1D/2D block pointer", data_copy_gm2l1_nd2nz, (0, 1, 16, 32, 0, 32, 16, 1, 0), {"out": t_i8}),
-        ("GM pointer or 1D/2D block pointer", data_copy_gm2l1_nd2nz, (_FakeTensor(
-            (16, ), tl.pointer_type(tl.int8)), 1, 16, 32, 0, 32, 16, 1, 0), {"out": t_i8}),
-        ("1D/2D GM block pointers", data_copy_gm2l1_nd2nz, (_FakePtr(tl.int8, (2, 16, 32)), 1, 16, 32, 0, 32, 16, 1, 0),
-         {"out": t_i8}),
-        ("to match out dtype", data_copy_gm2l1_nd2nz, (_FakePtr(tl.bfloat16), 1, 16, 32, 0, 32, 16, 1, 0),
-         {"out": t_i8}),
-        ("does not support dtype", data_copy_gm2l1_nd2nz, (_FakePtr(tl.float32), 1, 16, 32, 0, 32, 16, 1, 0),
-         {"out": _FakeTensor((16, 32), tl.float32)}),
         ("compile-time addrMode=0", load_data_l12l0a, (0, t_i8, 0, 0, 1, False, 1, 0, 1), {}),
         ("compile-time addrMode=0", load_data_l12l0a, (0, t_i8, 0, 0, 1, False, 1, 0, _FakeTensor((), tl.uint8)), {}),
         ("does not support dtype", load_data_l12l0a, (0, _FakeTensor((16, 32),
                                                                      tl.float16), 0, 0, 1, False, 1, 0, 0), {}),
-        ("structured sparsity", mmad_s8, (0, 0, 16, 16, 32, False, 0, True, False, False, 0, False, False, True),
-         {"out": t_i32}),
-        ("compile-time fmOffset=0", mmad_s8, (0, 0, 16, 16, 32, False, _FakeTensor(
-            (), tl.int32), False, False, False, 0, False, False, True), {"out": t_i32}),
+        ("does not support dtype", load_data_l12l0b_transpose, (0, t_bf16, 0, 1, 1, 0, 0, 0), {}),
+        ("structured sparsity", mmad, (0, 0, 16, 16, 32, False, 0, True, False, False, 0, False, False, True),
+         {"in_dtype": tl.int8, "out": t_i32}),
+        ("compile-time fmOffset=0", mmad, (0, 0, 16, 16, 32, False, _FakeTensor(
+            (), tl.int32), False, False, False, 0, False, False, True), {"in_dtype": tl.int8, "out": t_i32}),
+        ("does not support in_dtype", mmad, (0, 0, 16, 16, 32, False, 0, False, False, False, 0, False, False, True),
+         {"in_dtype": tl.float16, "out": t_i32}),
+        ("requires int32 L0C out", mmad, (0, 0, 16, 16, 32, False, 0, False, False, False, 0, False, False, True),
+         {"in_dtype": tl.int8, "out": _FakeTensor((16, 16), tl.float32)}),
         ("GM pointer or 1D/2D block pointer", fixpipe_l0c2gm, (0, t_i32, 16, 16, 16, 16, int(QUANT_MODE_NO_QUANT.value),
                                                                0, 1, 0, 0, False, 0, False), {}),
         ("unsupported", fixpipe_l0c2gm, (_FakePtr(tl.int32), t_i32, 16, 16, 16, 16, 1, 0, 1, 0, 0, False, 0, False),
@@ -475,8 +514,8 @@ def _cube_s8_batched_gemm_kernel(A_ptr, B_ptr, C_ptr, TILES, M: tl.constexpr, N:
         b_l1 = tle.dsa.alloc([K // 32, N, 32], tl.int8, tle.dsa.ascend.L1)
         c_l0 = tle.dsa.alloc([M, N], tl.int32, tle.dsa.ascend.L0C)
         for tile in range(tl.program_id(0), TILES, tl.num_programs(0)):
-            _nd2nz(A_ptr + tile.to(tl.int64) * M * K, a_l1, M, K, K, M)
-            _nd2nz(B_ptr + tile.to(tl.int64) * N * K, b_l1, N, K, K, N)
+            tle.dsa.ascend.nd2nz(A_ptr + tile.to(tl.int64) * M * K, a_l1, M, K)
+            tle.dsa.ascend.nd2nz(B_ptr + tile.to(tl.int64) * N * K, b_l1, N, K)
             a_r, b_r = tle.dsa.to_tensor(a_l1, writable=False), tle.dsa.to_tensor(b_l1, writable=False)
             for part in tl.static_range(0, 2):
                 l0_off = (part & 1) * 32768
@@ -487,8 +526,8 @@ def _cube_s8_batched_gemm_kernel(A_ptr, B_ptr, C_ptr, TILES, M: tl.constexpr, N:
                              HALF_BLKS * N_FRACTS, 0, 0)
                 tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, part & 1)
                 tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, part & 1)
-                c_t = tle_raw.call("ascend_mmad_s8", l0_off, l0_off, M, N, HALF_K, False, 0, False, False, False, 0,
-                                   False, False, part == 0, out=tle.dsa.to_tensor(c_l0, writable=True))
+                c_t = tle_raw.call("ascend_mmad", l0_off, l0_off, M, N, HALF_K, False, 0, False, False, False, 0, False,
+                                   False, part == 0, in_dtype=tl.int8, out=tle.dsa.to_tensor(c_l0, writable=True))
                 tle.dsa.to_buffer(c_t, bind_buffer=c_l0)
                 tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, part & 1)
             tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
@@ -718,11 +757,11 @@ def _mmad_l1_nz_kernel(A_ptr, B_ptr, Out_ptr, M: tl.constexpr, N: tl.constexpr, 
         else:
             b_l1 = tle.dsa.alloc([N // C0, K // 16, 16, C0], IN_TY, tle.dsa.ascend.L1)
         c_l0 = tle.dsa.alloc([N // 16, M // 16, 16, 16], ACC_TY, tle.dsa.ascend.L0C)
-        _nd2nz(A_ptr, a_l1, M, K, K, M)
+        tle.dsa.ascend.nd2nz(A_ptr, a_l1, M, K)
         if TRANSPOSE_B:
-            _nd2nz(B_ptr, b_l1, N, K, K, N)
+            tle.dsa.ascend.nd2nz(B_ptr, b_l1, N, K)
         else:
-            _nd2nz(B_ptr, b_l1, K, N, N, K)
+            tle.dsa.ascend.nd2nz(B_ptr, b_l1, K, N)
         tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
         tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
         res = tle.dsa.ascend.mmad_l1(tle.dsa.to_tensor(a_l1, writable=False), tle.dsa.to_tensor(b_l1, writable=False),
@@ -738,30 +777,33 @@ def _mmad_l1_nz_kernel(A_ptr, B_ptr, Out_ptr, M: tl.constexpr, N: tl.constexpr, 
         tle.dsa.tile_pipe_barrier(TILE_PIPE_FIX)
 
 
-def test_mmad_l1_nz_double_buffered():
+def test_mmad_l1_nz_native_fixpipe():
     if not hasattr(tle.dsa.ascend, "mmad_l1"):
         return
     gen = torch.Generator().manual_seed(202619)
-    # INT8 K=512 exercises 2-step L0A/L0B ping-pong in lower_mmad_l1_nz on CANN >= 9.2.
+    opts = dict(num_warps=1, enable_legacy_insert_load_store_for_mix_cv=True, disable_auto_cv_work_space_manage=True,
+                multibuffer=False)
+    # Native hivm.hir.nd2nz + hivm.hir.mmadL1 + ForwardMmadL1OnL0C + fixpipe_l0c2gm.
     a_i8 = torch.randint(-32, 32, (64, 512), dtype=torch.int8, generator=gen)
     b_t = torch.randint(-32, 32, (128, 512), dtype=torch.int8, generator=gen)
     out_t = torch.empty((64, 128), dtype=torch.int32, device=DEVICE)
-    _mmad_l1_nz_kernel[(1, )](a_i8.to(DEVICE), b_t.to(DEVICE), out_t, 64, 128, 512, True, False, num_warps=1,
-                              enable_legacy_insert_load_store_for_mix_cv=True, multibuffer=False)
+    kernel = _mmad_l1_nz_kernel[(1, )](a_i8.to(DEVICE), b_t.to(DEVICE), out_t, 64, 128, 512, True, False, **opts)
+    ir = kernel.asm["ttadapter"]
+    assert "hivm.hir.nd2nz" in ir
+    assert "hivm.hir.mmadL1" in ir
+    assert "bufferization.materialize_in_destination" not in ir
     np.testing.assert_array_equal(out_t.cpu().numpy(), a_i8.numpy().astype(np.int32) @ b_t.numpy().astype(np.int32).T)
 
     b_nt = torch.randint(-32, 32, (512, 128), dtype=torch.int8, generator=gen)
     out_nt = torch.empty((64, 128), dtype=torch.int32, device=DEVICE)
-    _mmad_l1_nz_kernel[(1, )](a_i8.to(DEVICE), b_nt.to(DEVICE), out_nt, 64, 128, 512, False, False, num_warps=1,
-                              enable_legacy_insert_load_store_for_mix_cv=True, multibuffer=False)
+    _mmad_l1_nz_kernel[(1, )](a_i8.to(DEVICE), b_nt.to(DEVICE), out_nt, 64, 128, 512, False, False, **opts)
     np.testing.assert_array_equal(out_nt.cpu().numpy(), a_i8.numpy().astype(np.int32) @ b_nt.numpy().astype(np.int32))
 
     # BF16 K=64 + 4D L0C F322BF16 Fixpipe writeback.
     a_bf = (torch.randint(-31, 32, (64, 64), generator=gen) / 32).bfloat16()
     b_bf = (torch.randint(-31, 32, (128, 64), generator=gen) / 32).bfloat16()
     out_bf = torch.empty((64, 128), dtype=torch.bfloat16, device=DEVICE)
-    _mmad_l1_nz_kernel[(1, )](a_bf.to(DEVICE), b_bf.to(DEVICE), out_bf, 64, 128, 64, True, True, num_warps=1,
-                              enable_legacy_insert_load_store_for_mix_cv=True, multibuffer=False)
+    _mmad_l1_nz_kernel[(1, )](a_bf.to(DEVICE), b_bf.to(DEVICE), out_bf, 64, 128, 64, True, True, **opts)
     torch.testing.assert_close(out_bf.cpu(), (a_bf.float() @ b_bf.float().T).bfloat16(), rtol=0, atol=0)
 
 
@@ -771,11 +813,12 @@ def main():
     test_parse_linalg_metadata_deduplicates_bitcodes()
     test_cube_s8_gemm_and_fixpipe_modes()
     test_cube_block_ptr_gm_abi()
+    test_cube_dynamic_nd2nz_rows_and_stride()
     test_cube_bf16_gemm_and_fixpipe()
     test_cube_paged_pv_transpose()
     test_mix_cv_cube_and_vector()
     test_fixpipe_back_to_back_pipelined()
-    test_mmad_l1_nz_double_buffered()
+    test_mmad_l1_nz_native_fixpipe()
     print("[PASS] cube_native_ops correctness")
     if "--bench" in sys.argv:
         bench_cube_s8_gemm()

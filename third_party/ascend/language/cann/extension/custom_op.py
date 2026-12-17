@@ -137,8 +137,11 @@ def _args_to_operands(op, _semantic, args, kwargs):
 
     # Convert arguments to operands according the signature.
     operands = []
+    non_operand = set(getattr(op, "non_operand_args", ()))
     bind = op.signature.bind(*args, **kwargs)
     for param in op.signature.parameters.values():
+        if param.name in non_operand:
+            continue
         value = bind.arguments.get(param.name)
         if value is None:
             continue
@@ -169,7 +172,8 @@ def _make_align_dim_attrs(op, builder, arg_attrs):
     # and map align_dim key (argument name) to its index position.
     align_arg_indices = {}
     if hasattr(op, "signature"):
-        param_names = list(op.signature.parameters.keys())
+        non_operand = set(getattr(op, "non_operand_args", ()))
+        param_names = [name for name in op.signature.parameters.keys() if name not in non_operand]
         for arg_name in op.align_dim.keys():
             if arg_name in param_names:
                 align_arg_indices[arg_name] = param_names.index(arg_name)
@@ -186,7 +190,8 @@ def _make_align_dim_attrs(op, builder, arg_attrs):
 
 
 def _make_arg_attrs(op, builder):
-    num_args = len(op.signature.parameters) if hasattr(op, "signature") else 0
+    non_operand = set(getattr(op, "non_operand_args", ()))
+    num_args = sum(1 for name in op.signature.parameters if name not in non_operand) if hasattr(op, "signature") else 0
     arg_attrs = [{} for _ in range(num_args)]
 
     _make_align_dim_attrs(op, builder, arg_attrs)

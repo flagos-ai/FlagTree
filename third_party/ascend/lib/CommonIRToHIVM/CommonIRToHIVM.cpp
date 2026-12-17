@@ -56,6 +56,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/DialectConversion.h"
@@ -1401,6 +1402,309 @@ static bool touchesBetween(Value buffer, Operation *first, Operation *last) {
   return false;
 }
 
+static bool isOverwritingMmadInit(Operation *op, Value dst) {
+  auto tt = dyn_cast<bufferization::ToTensorOp>(op);
+  if (!tt || getToTensorBuffer(tt) != dst || !tt.getWritable() ||
+      !tt.getResult().hasOneUse())
+    return false;
+  auto mmad = dyn_cast<hivm::MmadL1Op>(*tt.getResult().getUsers().begin());
+  if (!mmad || mmad.getC() != tt.getResult())
+    return false;
+  auto initConst = getConstantIntValue(mmad.getInitCondition());
+  return initConst && *initConst != 0;
+}
+
+static bool opOrNestedUses(Operation *op, Value v) {
+  bool found = false;
+  op->walk([&](Operation *nested) {
+    if (llvm::is_contained(nested->getOperands(), v)) {
+      found = true;
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  return found;
+}
+
+static std::optional<int64_t> tryGetConstIntValue(Value v) {
+  if (auto c = getConstantIntValue(v))
+    return c;
+  if (auto ext = v.getDefiningOp<arith::ExtSIOp>())
+    return getConstantIntValue(ext.getIn());
+  if (auto ext = v.getDefiningOp<arith::ExtUIOp>()) {
+    if (auto c = getConstantIntValue(ext.getIn())) {
+      unsigned width = cast<IntegerType>(ext.getIn().getType()).getWidth();
+      if (width < 64)
+        return *c & ((int64_t{1} << width) - 1);
+      return c;
+    }
+  }
+  return std::nullopt;
+}
+
+// Lower `__builtin_nd2nz` (emitted by `tle.dsa.ascend.nd2nz`) to native
+// `hivm.hir.nd2nz {dst_continuous}` after TritonToLinalg lowers the GM pointer
+// operand to a memref.
+struct LowerBuiltinND2NZ : public OpRewritePattern<hivm::CustomOp> {
+  using OpRewritePattern<hivm::CustomOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(hivm::CustomOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getName() != "__builtin_nd2nz")
+      return failure();
+    if (op.getInputs().size() != 4 || op.getOutputs().size() != 1 ||
+        op->getNumResults() != 1)
+      return failure();
+
+    Value src = op.getInputs()[0];
+    auto srcTy = dyn_cast<MemRefType>(src.getType());
+    if (!srcTy)
+      return failure();
+
+    auto toTensor =
+        op.getOutputs()[0].getDefiningOp<bufferization::ToTensorOp>();
+    if (!toTensor)
+      return failure();
+    Value dst = getToTensorBuffer(toTensor);
+    auto dstTy = dyn_cast<MemRefType>(dst.getType());
+    if (!dstTy || !dstTy.hasStaticShape())
+      return failure();
+    auto dstSpace =
+        dyn_cast_or_null<hivm::AddressSpaceAttr>(dstTy.getMemorySpace());
+    if (!dstSpace || dstSpace.getAddressSpace() != hivm::AddressSpace::L1)
+      return failure();
+    if (dstTy.getElementType() != srcTy.getElementType())
+      return failure();
+
+    Value res = op->getResult(0);
+    if (!res.hasOneUse())
+      return failure();
+    auto matOp = dyn_cast<bufferization::MaterializeInDestinationOp>(
+        *res.getUsers().begin());
+    if (!matOp || matOp->getNumResults() != 0 ||
+        !areEquivalentMemRefs(matOp.getDest(), dst))
+      return failure();
+
+    Location loc = op.getLoc();
+    Value dst4D = dst;
+    if (dstTy.getRank() == 3) {
+      int64_t c1 = dstTy.getDimSize(0);
+      int64_t mAlloc = dstTy.getDimSize(1);
+      int64_t c0 = dstTy.getDimSize(2);
+      if (mAlloc <= 0 || mAlloc % 16 != 0)
+        return failure();
+      SmallVector<int64_t> dstStrides;
+      int64_t dstOffset = 0;
+      if (failed(dstTy.getStridesAndOffset(dstStrides, dstOffset)) ||
+          ShapedType::isDynamic(dstStrides[1]))
+        return failure();
+      SmallVector<int64_t> expShape = {c1, mAlloc / 16, 16, c0};
+      SmallVector<int64_t> expStrides = {dstStrides[0], dstStrides[1] * 16,
+                                         dstStrides[1], dstStrides[2]};
+      MemRefLayoutAttrInterface expLayout;
+      if (!dstTy.getLayout().isIdentity()) {
+        expLayout = StridedLayoutAttr::get(rewriter.getContext(), dstOffset,
+                                           expStrides);
+      }
+      auto expTy = MemRefType::get(expShape, dstTy.getElementType(), expLayout,
+                                   dstTy.getMemorySpace());
+      SmallVector<ReassociationIndices> reassoc = {{0}, {1, 2}, {3}};
+      dst4D = rewriter.create<memref::ExpandShapeOp>(loc, expTy, dst, reassoc);
+    } else if (dstTy.getRank() != 4) {
+      return failure();
+    }
+
+    auto asIndexFoldResult = [&](Value val,
+                                 int64_t &staticVal) -> OpFoldResult {
+      if (auto c = tryGetConstIntValue(val)) {
+        staticVal = *c;
+        return rewriter.getIndexAttr(*c);
+      }
+      staticVal = ShapedType::kDynamic;
+      return rewriter
+          .create<arith::IndexCastOp>(loc, rewriter.getIndexType(), val)
+          .getResult();
+    };
+
+    int64_t rowsStatic = ShapedType::kDynamic;
+    int64_t colsStatic = ShapedType::kDynamic;
+    int64_t strideStatic = ShapedType::kDynamic;
+    OpFoldResult rowsOfr = asIndexFoldResult(op.getInputs()[1], rowsStatic);
+    OpFoldResult colsOfr = asIndexFoldResult(op.getInputs()[2], colsStatic);
+    OpFoldResult strideOfr = asIndexFoldResult(op.getInputs()[3], strideStatic);
+
+    Value base = src;
+    if (auto msCast = base.getDefiningOp<memref::MemorySpaceCastOp>())
+      base = msCast.getSource();
+    memref::ReinterpretCastOp srcReinterpret;
+    OpFoldResult baseOffset;
+    int64_t offsetStatic = 0;
+    if (auto rc = base.getDefiningOp<memref::ReinterpretCastOp>()) {
+      srcReinterpret = rc;
+      base = rc.getSource();
+      baseOffset = rc.getMixedOffsets()[0];
+      if (auto c = getConstantIntValue(baseOffset)) {
+        offsetStatic = *c;
+        baseOffset = rewriter.getIndexAttr(*c);
+      } else {
+        offsetStatic = ShapedType::kDynamic;
+      }
+    } else {
+      auto baseTy = cast<MemRefType>(base.getType());
+      SmallVector<int64_t> baseStrides;
+      int64_t staticOff = 0;
+      if (succeeded(baseTy.getStridesAndOffset(baseStrides, staticOff)) &&
+          !ShapedType::isDynamic(staticOff)) {
+        offsetStatic = staticOff;
+        baseOffset = rewriter.getIndexAttr(staticOff);
+      } else {
+        auto meta =
+            rewriter.create<memref::ExtractStridedMetadataOp>(loc, base);
+        base = meta.getBaseBuffer();
+        baseOffset = meta.getOffset();
+        offsetStatic = ShapedType::kDynamic;
+      }
+    }
+
+    auto baseTy = cast<MemRefType>(base.getType());
+    auto gmLayout = StridedLayoutAttr::get(rewriter.getContext(), offsetStatic,
+                                           {strideStatic, 1});
+    auto gmTy =
+        MemRefType::get({rowsStatic, colsStatic}, srcTy.getElementType(),
+                        gmLayout, baseTy.getMemorySpace());
+    Value gmView = rewriter.create<memref::ReinterpretCastOp>(
+        loc, gmTy, base, baseOffset, ArrayRef<OpFoldResult>{rowsOfr, colsOfr},
+        ArrayRef<OpFoldResult>{strideOfr, rewriter.getIndexAttr(1)});
+
+    rewriter.create<hivm::ND2NZOp>(loc, TypeRange{}, gmView, dst4D,
+                                   rewriter.getUnitAttr());
+
+    rewriter.eraseOp(matOp);
+    rewriter.eraseOp(op);
+    if (toTensor->use_empty())
+      rewriter.eraseOp(toTensor);
+    if (srcReinterpret && srcReinterpret->use_empty())
+      rewriter.eraseOp(srcReinterpret);
+    return success();
+  }
+};
+
+// Native `hivm.hir.mmadL1` keeps tensor semantics through BiShengIR
+// bufferization (pre-bufferizing it to memref crashes NormalizeMatmul), while
+// BiShengIR >= 2.0 rejects `materialize_in_destination` targeting L0C (`#cc`).
+// Forward an `mmadL1` result bound back to a private L0C buffer directly to
+// subsequent `bufferization.to_tensor` readers up to the next overwrite, then
+// drop the redundant `materialize_in_destination`.
+struct ForwardMmadL1OnL0C
+    : public OpRewritePattern<bufferization::MaterializeInDestinationOp> {
+  using OpRewritePattern<
+      bufferization::MaterializeInDestinationOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(bufferization::MaterializeInDestinationOp store,
+                                PatternRewriter &rewriter) const override {
+    Value dst = store.getDest();
+    if (store->getNumResults() != 0 || !isPrivateL0C(dst))
+      return failure();
+
+    Value res = store.getSource();
+    auto mmadOp = res.getDefiningOp<hivm::MmadL1Op>();
+    if (!mmadOp || mmadOp->getBlock() != store->getBlock())
+      return failure();
+
+    Value root = res;
+    while (auto prev = root.getDefiningOp<hivm::MmadL1Op>()) {
+      if (prev->getBlock() != store->getBlock())
+        return failure();
+      root = prev.getC();
+    }
+    auto init = root.getDefiningOp<bufferization::ToTensorOp>();
+    if (!init || getToTensorBuffer(init) != dst ||
+        touchesBetween(dst, init, store))
+      return failure();
+
+    SmallVector<bufferization::ToTensorOp> readersToForward;
+    bool killedInBlock = false;
+    for (Operation *cur = store->getNextNode(); cur; cur = cur->getNextNode()) {
+      if (auto mat = dyn_cast<bufferization::MaterializeInDestinationOp>(cur)) {
+        if (mat.getDest() == dst) {
+          killedInBlock = true;
+          break;
+        }
+      }
+      if (isOverwritingMmadInit(cur, dst)) {
+        killedInBlock = true;
+        break;
+      }
+      if (auto tt = dyn_cast<bufferization::ToTensorOp>(cur)) {
+        if (getToTensorBuffer(tt) == dst) {
+          if (!tt.getWritable()) {
+            readersToForward.push_back(tt);
+            continue;
+          }
+          if (readersToForward.empty() && tt.getResult().hasOneUse()) {
+            if (auto nextMmad = dyn_cast<hivm::MmadL1Op>(
+                    *tt.getResult().getUsers().begin());
+                nextMmad && nextMmad.getC() == tt.getResult()) {
+              readersToForward.push_back(tt);
+              killedInBlock = true;
+              break;
+            }
+          }
+          return failure();
+        }
+      }
+      if (isa<memref::DeallocOp>(cur))
+        continue;
+      if (opOrNestedUses(cur, dst))
+        return failure();
+    }
+
+    if (!killedInBlock) {
+      Block *dstBlock = dst.getParentBlock();
+      Block *curBlock = store->getBlock();
+      while (curBlock != dstBlock) {
+        Operation *parent = curBlock->getParentOp();
+        if (!parent)
+          return failure();
+        if (isa<LoopLikeOpInterface>(parent)) {
+          // Next loop iteration must overwrite `dst` before any read.
+          bool overwrittenFirst = false;
+          for (Operation &op : *curBlock) {
+            if (isa<memref::DeallocOp>(&op))
+              continue;
+            if (!opOrNestedUses(&op, dst))
+              continue;
+            overwrittenFirst = isOverwritingMmadInit(&op, dst);
+            break;
+          }
+          if (!overwrittenFirst)
+            return failure();
+        }
+        for (Operation *after = parent->getNextNode(); after;
+             after = after->getNextNode()) {
+          if (isa<memref::DeallocOp>(after))
+            continue;
+          if (!opOrNestedUses(after, dst))
+            continue;
+          if (isOverwritingMmadInit(after, dst))
+            break;
+          if (auto mat =
+                  dyn_cast<bufferization::MaterializeInDestinationOp>(after);
+              mat && mat.getDest() == dst)
+            break;
+          return failure();
+        }
+        curBlock = parent->getBlock();
+      }
+    }
+
+    for (auto reader : readersToForward)
+      rewriter.replaceOp(reader, res);
+    rewriter.eraseOp(store);
+    return success();
+  }
+};
+
 struct BindMmadToL0C
     : public OpRewritePattern<bufferization::MaterializeInDestinationOp> {
   using OpRewritePattern<
@@ -1466,6 +1770,23 @@ struct ReadFixpipeFromL0C : public OpRewritePattern<hivm::CustomOp> {
     Value src = getToTensorBuffer(view);
     if (!isPrivateL0C(src))
       return failure();
+    // Defer to ForwardMmadL1OnL0C whenever `src` has any pending native
+    // hivm::MmadL1Op writer (either before or after FoldInPlaceSelfCopyPattern)
+    // so ReadFixpipeFromL0C does not steal the to_tensor view before forwarding
+    // eliminates the L0C materialize_in_destination.
+    for (auto *user : src.getUsers()) {
+      if (auto mat = dyn_cast<bufferization::MaterializeInDestinationOp>(user);
+          mat && mat.getDest() == src &&
+          mat.getSource().getDefiningOp<hivm::MmadL1Op>())
+        return failure();
+      if (auto copy = dyn_cast<hivm::CopyOp>(user);
+          copy && copy.getDst() == src) {
+        if (Value srcTensor =
+                getToBufferSourceTensor(copy.getSrc().getDefiningOp());
+            srcTensor && srcTensor.getDefiningOp<hivm::MmadL1Op>())
+          return failure();
+      }
+    }
     // A tile may feed multiple Fixpipes in nested loops. A read-only
     // sequence after the last writer keeps the same allocation throughout.
     auto *scope = view->getBlock()->findAncestorOpInBlock(*op);
@@ -1527,15 +1848,25 @@ struct FoldInPlaceSelfCopyPattern : public OpRewritePattern<hivm::CopyOp> {
     // A sequence of MMADs can accumulate into a single L0C tile before
     // the caller binds the last result. Follow only single-use MMAD edges.
     Value initial = dpsOp.getDpsInitOperand(resIdx)->get();
-    while (auto prev = initial.getDefiningOp<hivm::CustomOp>()) {
-      auto symbol = prev->getAttrOfType<StringAttr>("symbol");
-      if (!symbol || !symbol.getValue().starts_with("custom_mmad_") ||
-          !initial.hasOneUse() || prev->getBlock() != copyOp->getBlock())
-        return failure();
-      auto producer = cast<DestinationStyleOpInterface>(prev.getOperation());
-      if (producer.getNumDpsInits() != 1)
-        return failure();
-      initial = producer.getDpsInitOperand(0)->get();
+    while (true) {
+      if (auto prev = initial.getDefiningOp<hivm::CustomOp>()) {
+        auto symbol = prev->getAttrOfType<StringAttr>("symbol");
+        if (!symbol || !symbol.getValue().starts_with("custom_mmad_") ||
+            !initial.hasOneUse() || prev->getBlock() != copyOp->getBlock())
+          return failure();
+        auto producer = cast<DestinationStyleOpInterface>(prev.getOperation());
+        if (producer.getNumDpsInits() != 1)
+          return failure();
+        initial = producer.getDpsInitOperand(0)->get();
+        continue;
+      }
+      if (auto prevMmad = initial.getDefiningOp<hivm::MmadL1Op>()) {
+        if (!initial.hasOneUse() || prevMmad->getBlock() != copyOp->getBlock())
+          return failure();
+        initial = prevMmad.getC();
+        continue;
+      }
+      break;
     }
     auto toTensorOp = initial.getDefiningOp<bufferization::ToTensorOp>();
     if (!toTensorOp ||
@@ -1790,6 +2121,8 @@ void CommonIRToHIVMPass::runOnOperation() {
   reconcileUnrealizedCasts(casts);
 
   APPLY_REWRITE_PATTERN(FoldInPlaceSelfCopyPattern);
+  APPLY_REWRITE_PATTERN(LowerBuiltinND2NZ);
+  APPLY_REWRITE_PATTERN(ForwardMmadL1OnL0C);
   APPLY_REWRITE_PATTERN(BindMmadToL0C, ReadFixpipeFromL0C);
 
   // Infer mix_mode when TritonToLinalg defaulted to "aiv" (e.g. kernels using
@@ -1818,6 +2151,8 @@ void CommonIRToHIVMPass::runOnOperation() {
           else if (ct.getTcoretype() == hivm::TCoreType::VECTOR)
             hasVector = true;
         }
+      } else if (isa<hivm::ND2NZOp, hivm::MmadL1Op>(op)) {
+        hasCube = true;
       } else if (auto allocOp = dyn_cast<memref::AllocOp>(op)) {
         if (auto space = dyn_cast_or_null<hivm::AddressSpaceAttr>(
                 allocOp.getType().getMemorySpace())) {

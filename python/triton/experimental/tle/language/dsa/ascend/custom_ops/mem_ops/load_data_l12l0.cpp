@@ -91,7 +91,9 @@ load_data_l12l0b_transpose_impl(uint32_t dst, memref_t<__cbuf__ T, Rank> *src,
     load_data_l12l0b_impl<CTYPE, RANK>(dst, src, startIndex, dstGap,           \
                                        srcStride, ifTranspose, repeatTimes,    \
                                        sid, addrMode);                         \
-  }                                                                            \
+  }
+
+#define DEFINE_LOAD_DATA_TRANSPOSE_OP(SUFFIX, CTYPE, RANK)                     \
   extern "C" __aicore__ __attribute__((always_inline)) void                    \
       _mlir_ciface_custom_load_data_l12l0b_transpose_##SUFFIX##_r##RANK(       \
           uint32_t dst, memref_t<__cbuf__ CTYPE, RANK> *src,                   \
@@ -108,8 +110,17 @@ load_data_l12l0b_transpose_impl(uint32_t dst, memref_t<__cbuf__ T, Rank> *src,
   DEFINE_LOAD_DATA_OPS(SUFFIX, CTYPE, 3)                                       \
   DEFINE_LOAD_DATA_OPS(SUFFIX, CTYPE, 4)
 
+#define DEFINE_LOAD_DATA_TRANSPOSE_ALL_RANKS(SUFFIX, CTYPE)                    \
+  DEFINE_LOAD_DATA_TRANSPOSE_OP(SUFFIX, CTYPE, 1)                              \
+  DEFINE_LOAD_DATA_TRANSPOSE_OP(SUFFIX, CTYPE, 2)                              \
+  DEFINE_LOAD_DATA_TRANSPOSE_OP(SUFFIX, CTYPE, 3)                              \
+  DEFINE_LOAD_DATA_TRANSPOSE_OP(SUFFIX, CTYPE, 4)
+
 DEFINE_LOAD_DATA_ALL_RANKS(s8, int8_t)
 DEFINE_LOAD_DATA_ALL_RANKS(bf16, bfloat16_t)
+DEFINE_LOAD_DATA_TRANSPOSE_ALL_RANKS(s8, int8_t)
 
+#undef DEFINE_LOAD_DATA_TRANSPOSE_ALL_RANKS
+#undef DEFINE_LOAD_DATA_TRANSPOSE_OP
 #undef DEFINE_LOAD_DATA_ALL_RANKS
 #undef DEFINE_LOAD_DATA_OPS
