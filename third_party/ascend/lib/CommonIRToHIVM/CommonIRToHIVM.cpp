@@ -55,6 +55,8 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/DestinationStyleOpInterface.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/DialectConversion.h"
@@ -1655,10 +1657,21 @@ static bool hasInterveningMemoryEffects(Operation *from, Operation *to) {
   return false;
 }
 
+static bool isPreWriteSnapshot(bufferization::ToTensorOp tt,
+                               Operation *anchor) {
+  Block *anchorBlock = anchor->getBlock();
+  if (Operation *anc = anchorBlock->findAncestorOpInBlock(*tt))
+    return anc->isBeforeInBlock(anchor);
+  return true;
+}
+
 static bool hasAliasReadAfter(Value dst, Operation *afterOp) {
   Value dstRoot = getMemRefRoot(dst);
-  // Check whether any `bufferization.to_tensor` on the same root memref has a
-  // use strictly after `afterOp` in its block (or after an enclosing `scf.if`).
+  // Check whether any pre-write `bufferization.to_tensor` snapshot on the same
+  // root memref has a use strictly after `afterOp` in its block (or after
+  // enclosing `scf.if` / loop ops), or a loop-invariant snapshot read on a
+  // loop back-edge. Fresh `to_tensor` ops created at or after `anchor` observe
+  // the post-write buffer state and are not aliases of the pre-write value.
   Operation *anchor = afterOp;
   while (anchor) {
     bool aliasRead = false;
@@ -1667,7 +1680,8 @@ static bool hasAliasReadAfter(Value dst, Operation *afterOp) {
       cur->walk([&](Operation *nested) {
         for (Value operand : nested->getOperands()) {
           if (auto tt = operand.getDefiningOp<bufferization::ToTensorOp>()) {
-            if (getMemRefRoot(getToTensorBuffer(tt)) == dstRoot) {
+            if (getMemRefRoot(getToTensorBuffer(tt)) == dstRoot &&
+                isPreWriteSnapshot(tt, anchor)) {
               aliasRead = true;
               return WalkResult::interrupt();
             }
@@ -1678,8 +1692,44 @@ static bool hasAliasReadAfter(Value dst, Operation *afterOp) {
       if (aliasRead)
         return true;
     }
-    anchor = dyn_cast_or_null<scf::IfOp>(anchor->getParentOp());
+    Operation *parent = anchor->getParentOp();
+    if (isa_and_nonnull<LoopLikeOpInterface>(parent)) {
+      Block *loopBlock = anchor->getBlock();
+      for (Operation *cur = &loopBlock->front(); cur && cur != anchor;
+           cur = cur->getNextNode()) {
+        bool backEdgeAlias = false;
+        cur->walk([&](Operation *nested) {
+          for (Value operand : nested->getOperands()) {
+            if (auto tt = operand.getDefiningOp<bufferization::ToTensorOp>()) {
+              if (getMemRefRoot(getToTensorBuffer(tt)) == dstRoot &&
+                  !parent->isAncestor(tt)) {
+                backEdgeAlias = true;
+                return WalkResult::interrupt();
+              }
+            }
+          }
+          return WalkResult::advance();
+        });
+        if (backEdgeAlias)
+          return true;
+      }
+      anchor = parent;
+    } else if (isa_and_nonnull<scf::IfOp>(parent)) {
+      anchor = parent;
+    } else {
+      anchor = nullptr;
+    }
   }
+  return false;
+}
+
+static bool isMutatingTensorUse(OpOperand &use) {
+  Operation *owner = use.getOwner();
+  if (auto insertSlice = dyn_cast<tensor::InsertSliceOp>(owner))
+    return use.getOperandNumber() ==
+           insertSlice.getDestMutable().getOperandNumber();
+  if (auto dps = dyn_cast<DestinationStyleOpInterface>(owner))
+    return dps.isDpsInit(&use);
   return false;
 }
 
@@ -1721,12 +1771,19 @@ struct SinkColdConstantFillPattern : public OpRewritePattern<linalg::FillOp> {
     SmallVector<Block *> uniqueBlocks;
     DenseMap<Block *, SmallVector<OpOperand *>> blockToUses;
 
+    bool hasMutatingUse =
+        llvm::any_of(fillOp.getResult(0).getUses(), isMutatingTensorUse);
     for (OpOperand &use : fillOp.getResult(0).getUses()) {
       Operation *cur = use.getOwner();
       Block *targetBranchBlock = nullptr;
       while (cur && cur->getParentRegion() != fillRegion) {
         Operation *parent = cur->getParentOp();
-        if (auto ifOp = dyn_cast_or_null<scf::IfOp>(parent)) {
+        if (hasMutatingUse && isa_and_nonnull<LoopLikeOpInterface>(parent)) {
+          // Never sink a constant fill whose result is updated in-place (e.g.,
+          // tensor.insert_slice dest or DPS init) across a loop boundary into
+          // a branch inside the loop body.
+          targetBranchBlock = nullptr;
+        } else if (isa_and_nonnull<scf::IfOp>(parent)) {
           targetBranchBlock = cur->getBlock();
         }
         cur = parent;

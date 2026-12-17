@@ -115,3 +115,116 @@ func.func @test_no_fuse_fill_operand_or_alias_read_after(
       : (tensor<16x64xf32>, memref<16x64xf32, #hivm.address_space<gm>>) -> ()
   return
 }
+
+// CHECK-LABEL: func.func @test_no_sink_fill_across_loop
+// CHECK-NOT: tensor.empty() : tensor<32x32xf32>
+// CHECK: scf.if %arg0 {
+// CHECK: } else {
+// CHECK:   %[[E:.*]] = tensor.empty() : tensor<32x32xf32>
+// CHECK:   %[[F:.*]] = linalg.fill ins({{.*}}) outs(%[[E]] : tensor<32x32xf32>)
+// CHECK:   scf.for
+// CHECK:     scf.if %arg1 -> (tensor<32x32xf32>) {
+// CHECK:     } else {
+// CHECK-NOT:   linalg.fill
+// CHECK:       tensor.insert_slice %{{.*}} into %[[F]]
+// CHECK:     }
+// CHECK:   }
+// CHECK: }
+func.func @test_no_sink_fill_across_loop(
+    %outer: i1, %inner: i1, %n: index, %k: index, %s: tensor<32x32xf32>,
+    %out: memref<32x32xf32, #hivm.address_space<gm>>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %ninf = arith.constant 0xFF800000 : f32
+  %e = tensor.empty() : tensor<32x32xf32>
+  %f = linalg.fill ins(%ninf : f32) outs(%e : tensor<32x32xf32>) -> tensor<32x32xf32>
+  scf.if %outer {
+    scf.yield
+  } else {
+    scf.for %iv = %c0 to %n step %c1 {
+      %m = scf.if %inner -> (tensor<32x32xf32>) {
+        scf.yield %s : tensor<32x32xf32>
+      } else {
+        %sl = tensor.extract_slice %s[0, 0] [32, %k] [1, 1]
+            : tensor<32x32xf32> to tensor<32x?xf32>
+        %ins = tensor.insert_slice %sl into %f[0, 0] [32, %k] [1, 1]
+            : tensor<32x?xf32> into tensor<32x32xf32>
+        scf.yield %ins : tensor<32x32xf32>
+      }
+      bufferization.materialize_in_destination %m in restrict writable %out
+          : (tensor<32x32xf32>, memref<32x32xf32, #hivm.address_space<gm>>) -> ()
+    }
+  }
+  return
+}
+
+// CHECK-LABEL: func.func @test_no_fuse_alias_read_after_loop
+// CHECK: scf.for
+// CHECK:   arith.addf
+// CHECK-NOT: hivm.hir.vadd
+func.func @test_no_fuse_alias_read_after_loop(
+    %n: index, %x: tensor<16x64xf32>, %y: tensor<16x64xf32>,
+    %out: memref<16x64xf32, #hivm.address_space<gm>>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %ub = memref.alloc() : memref<16x64xf32, #hivm.address_space<ub>>
+  %snap = bufferization.to_tensor %ub restrict : memref<16x64xf32, #hivm.address_space<ub>> to tensor<16x64xf32>
+  scf.for %iv = %c0 to %n step %c1 {
+    %a = arith.addf %x, %y : tensor<16x64xf32>
+    bufferization.materialize_in_destination %a in restrict writable %ub
+        : (tensor<16x64xf32>, memref<16x64xf32, #hivm.address_space<ub>>) -> ()
+  }
+  bufferization.materialize_in_destination %snap in restrict writable %out
+      : (tensor<16x64xf32>, memref<16x64xf32, #hivm.address_space<gm>>) -> ()
+  return
+}
+
+// CHECK-LABEL: func.func @test_sink_readonly_fill_inside_persistent_loop
+// CHECK-NOT: tensor.empty() : tensor<16x256xbf16>
+// CHECK: scf.for
+// CHECK:   scf.if %arg1 {
+// CHECK:     %[[E:.*]] = tensor.empty() : tensor<16x256xbf16>
+// CHECK:     %[[F:.*]] = linalg.fill ins({{.*}}) outs(%[[E]] : tensor<16x256xbf16>)
+// CHECK:     bufferization.materialize_in_destination %[[F]]
+// CHECK:   }
+func.func @test_sink_readonly_fill_inside_persistent_loop(
+    %n: index, %empty_cond: i1,
+    %out: memref<16x256xbf16, #hivm.address_space<gm>>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %zero = arith.constant 0.0 : bf16
+  %e = tensor.empty() : tensor<16x256xbf16>
+  %f = linalg.fill ins(%zero : bf16) outs(%e : tensor<16x256xbf16>) -> tensor<16x256xbf16>
+  scf.for %iv = %c0 to %n step %c1 {
+    scf.if %empty_cond {
+      bufferization.materialize_in_destination %f in restrict writable %out
+          : (tensor<16x256xbf16>, memref<16x256xbf16, #hivm.address_space<gm>>) -> ()
+    }
+  }
+  return
+}
+
+// CHECK-LABEL: func.func @test_fuse_with_fresh_post_loop_read
+// CHECK: scf.for
+// CHECK:   %[[DT:.*]] = bufferization.to_tensor %[[UB:.*]] restrict writable
+// CHECK:   %[[ADD:.*]] = hivm.hir.vadd ins(%arg1, %arg2 : tensor<16x64xf32>, tensor<16x64xf32>) outs(%[[DT]] : tensor<16x64xf32>) -> tensor<16x64xf32>
+// CHECK:   bufferization.materialize_in_destination %[[ADD]] in restrict writable %[[UB]]
+// CHECK: }
+// CHECK: %[[FRESH:.*]] = bufferization.to_tensor %[[UB]] restrict
+// CHECK: bufferization.materialize_in_destination %[[FRESH]] in restrict writable %arg3
+func.func @test_fuse_with_fresh_post_loop_read(
+    %n: index, %x: tensor<16x64xf32>, %y: tensor<16x64xf32>,
+    %out: memref<16x64xf32, #hivm.address_space<gm>>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %ub = memref.alloc() : memref<16x64xf32, #hivm.address_space<ub>>
+  scf.for %iv = %c0 to %n step %c1 {
+    %a = arith.addf %x, %y : tensor<16x64xf32>
+    bufferization.materialize_in_destination %a in restrict writable %ub
+        : (tensor<16x64xf32>, memref<16x64xf32, #hivm.address_space<ub>>) -> ()
+  }
+  %fresh = bufferization.to_tensor %ub restrict : memref<16x64xf32, #hivm.address_space<ub>> to tensor<16x64xf32>
+  bufferization.materialize_in_destination %fresh in restrict writable %out
+      : (tensor<16x64xf32>, memref<16x64xf32, #hivm.address_space<gm>>) -> ()
+  return
+}
