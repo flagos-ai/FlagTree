@@ -51,7 +51,8 @@ def TritonGPUPipeline : Pass<"tritongpu-pipeline", "mlir::ModuleOp"> {
 #ifdef USE_MACA
     , Option<"registerPrefetch", "register-prefetch",
              "bool", /*default*/"false",
-             "Expand the scheduled loop with prefetched values in registers">
+             "Expand the scheduled loop with prefetched values in registers "
+             "instead of async copies (MetaX has no async group/wait lowering)">
 #endif // USE_MACA
 #ifdef __FLAGTREE_PIPELINE_ENHANCE__
     , Option<"enablePipelineEnhance", "enable-pipeline-enhance",
@@ -83,17 +84,17 @@ def TritonGPUAssignLatencies : Pass<"tritongpu-assign-latencies", "mlir::ModuleO
   let options = [
     Option<"numStages", "num-stages", "int32_t", /*default*/"3",
            "number of pipeline stages">
-#ifdef __FLAGTREE_LOAD_PIPELINE__
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
     , Option<"prefetchIndexLoads", "prefetch-index-loads",
              "bool", /*default*/"true",
              "Prefetch the index loads of indirect loads too (the upstream "
              "rule). When false the index loads stay synchronous and the "
              "data loads get the whole prefetch depth (num-stages - 1)">
-#endif // __FLAGTREE_LOAD_PIPELINE__
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   ];
 }
 
-#ifdef __FLAGTREE_LOAD_PIPELINE__
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
 def TritonGPUMergeDuplicateLoads : Pass<"tritongpu-merge-duplicate-loads", "mlir::ModuleOp"> {
   let summary = "merge loads of a loop that differ only in their layout";
 
@@ -116,7 +117,7 @@ def TritonGPUMergeDuplicateLoads : Pass<"tritongpu-merge-duplicate-loads", "mlir
            "any: also merge groups that mix pipelined and synchronous copies">
   ];
 }
-#endif // __FLAGTREE_LOAD_PIPELINE__
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 
 def TritonGPUScheduleLoops : Pass<"tritongpu-schedule-loops", "mlir::ModuleOp"> {
   let summary = "software pipeline loop scheduling";

@@ -183,14 +183,9 @@ static bool mayWriteGlobalMemory(Operation *op) {
       continue;
     SideEffects::Resource *resource = effect.getResource();
     // Writes to shared memory do not change what a global load returns.
-    if (resource == ttg::SharedMemory::get())
+    if (resource == ttg::SharedMemory::get() ||
+        resource == tt::SharedMemory::get())
       continue;
-#if !defined(USE_MACA) || defined(__MCTLE__)
-    // A MetaX build without MCTLE does not declare this resource, and no op
-    // it compiles writes to it.
-    if (resource == tt::SharedMemory::get())
-      continue;
-#endif
     return true;
   }
   return false;

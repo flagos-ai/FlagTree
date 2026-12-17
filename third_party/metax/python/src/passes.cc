@@ -72,6 +72,7 @@ void init_triton_passes_ttgpuir(py::module &&m) {
                      createTritonGPUOptimizeThreadLocality);
   ADD_PASS_OPTION_WRAPPER_1("add_hoist_tmem_alloc",
                             createTritonGPUHoistTMEMAlloc, bool);
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
   m.def(
       "add_assign_latencies",
       [](PassManager &pm, int numStages, bool prefetchIndexLoads) {
@@ -90,17 +91,22 @@ void init_triton_passes_ttgpuir(py::module &&m) {
         pm.addPass(createTritonGPUMergeDuplicateLoads(options));
       },
       py::arg("pm"), py::arg("mode") = "all");
+#else  // __FLAGTREE_PIPELINE_ENHANCE__
+  ADD_PASS_OPTION_WRAPPER_1("add_assign_latencies",
+                            createTritonGPUAssignLatencies, int);
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   ADD_PASS_WRAPPER_0("add_schedule_loops", createTritonGPUScheduleLoops);
   m.def(
       "add_pipeline",
-      [](PassManager &pm, int numStages, bool dump, bool registerPrefetch) {
+      [](PassManager &pm, int numStages, bool dumpEnabled,
+         bool registerPrefetch) {
         TritonGPUPipelineOptions options;
         options.numStages = numStages;
-        options.dumpIntermediateSteps = dump;
+        options.dumpIntermediateSteps = dumpEnabled;
         options.registerPrefetch = registerPrefetch;
         pm.addPass(createTritonGPUPipeline(options));
       },
-      py::arg("pm"), py::arg("num_stages"), py::arg("dump"),
+      py::arg("pm"), py::arg("num_stages"), py::arg("dump_enabled"),
       py::arg("register_prefetch") = false);
   ADD_PASS_OPTION_WRAPPER_1("add_warp_specialize",
                             createTritonGPUAutomaticWarpSpecialization, int);

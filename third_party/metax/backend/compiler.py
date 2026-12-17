@@ -218,6 +218,8 @@ class MACAOptions:
     arch: str = None
     instrumentation_mode: str = ""
     # MACA: new args
+    # pipeline="flagtree" selects the FlagTree TTGIR pipeliner; other values
+    # keep the MACA pipelines ("basic" by default).
     pipeline: str = "basic"
     scenario: str = ""
     pipeline_load_num: int = -1
@@ -404,10 +406,8 @@ class MACABackend(BaseBackend):
         if capability // 10 >= 8:
             passes.ttgpuir.add_combine_tensor_select_and_if(pm)
             if use_flagtree_pipeline:
-                enhance = knobs.metax.pipeline_enhance
-                passes.ttgpuir.add_assign_latencies(pm, opt.num_stages, not enhance or opt.pipeline_index_prefetch)
-                if enhance and opt.pipeline_merge_loads != "off":
-                    passes.ttgpuir.add_merge_duplicate_loads(pm, opt.pipeline_merge_loads)
+                # flagtree pipeline enhance
+                MACABackend._add_assign_latencies(pm, opt)
                 passes.ttgpuir.add_schedule_loops(pm)
                 passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled, register_prefetch=True)
             elif use_opt_maca_mma:
@@ -436,6 +436,34 @@ class MACABackend(BaseBackend):
             passes.commonir.add_clear_layout_hints(pm)
         pm.run(mod, 'make_ttgir')
         return mod
+
+    # begin flagtree pipeline enhance
+    @staticmethod
+    def _add_assign_latencies(pm, opt):
+        """assign_latencies, then the merge of the duplicate loads, with the FlagTree switches.
+
+        FLAGTREE_PIPELINE_ENHANCE=0 keeps the upstream index-prefetch rule and
+        skips the load merge whatever a kernel passes; the register prefetch
+        of pipeline="flagtree" is not affected. The knob does not reach the
+        operator side: the fields stay on MACAOptions, so a launch rule that
+        keys off them keeps applying. The two fields keep the defaults of the
+        NVIDIA and PPU backends, so the index prefetch stays the upstream one
+        unless a kernel asks for False, while the merge runs by default.
+
+        A build without __FLAGTREE_PIPELINE_ENHANCE__ only has the upstream
+        passes, so the merge is skipped and the per-kernel fields have no
+        effect there. add_pipeline() needs no such branch: it takes the same
+        arguments with and without the macro.
+        """
+        if not hasattr(passes.ttgpuir, "add_merge_duplicate_loads"):
+            passes.ttgpuir.add_assign_latencies(pm, opt.num_stages)
+            return
+        enhance = knobs.metax.pipeline_enhance
+        passes.ttgpuir.add_assign_latencies(pm, opt.num_stages, (not enhance) or opt.pipeline_index_prefetch)
+        if enhance and opt.pipeline_merge_loads != "off":
+            passes.ttgpuir.add_merge_duplicate_loads(pm, opt.pipeline_merge_loads)
+
+    # end flagtree pipeline enhance
 
     def gluon_to_ttgir(self, src, metadata, options, capability):
         mod = src
