@@ -11,6 +11,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK: ttng.init_barrier {{.*}}, 16
   // CHECK: ttng.arrive_barrier {{.*}}, 16
   // CHECK-SAME: participant_arrive = true
+  // CHECK: ttng.wait_barrier {{.*}} {async_task_id = array<i32: 0>}
+  // CHECK-NEXT: ttg.local_barrier {async_task_id = array<i32: 0>}
   // CHECK: ttng.arrive_barrier {{.*}}, 16
   // CHECK-SAME: release_fence = true
   // CHECK-NOT: participant_arrive = true
