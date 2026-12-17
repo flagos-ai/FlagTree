@@ -126,7 +126,7 @@ static bool isBackedByLocalAlloc(Value value, llvm::DenseSet<Value> &active);
 // other users on the old encoding for the same bytes. A PPU build still
 // compiles kernels for other targets, so the answer is keyed on the module's
 // target, not on the build.
-static bool keepsStoredSwizzledLayout(Value memDesc) {
+static bool keepsSwizzledLayoutForDotOperand(Value memDesc) {
   auto *region = memDesc.getParentRegion();
   auto module = region ? region->getParentOfType<ModuleOp>() : nullptr;
   auto target =
@@ -141,8 +141,10 @@ static bool keepsStoredSwizzledLayout(Value memDesc) {
       return true;
   if (alloc.getSrc())
     return false;
-  auto swizzled = dyn_cast<SwizzledSharedEncodingAttr>(
-      cast<MemDescType>(memDesc.getType()).getEncoding());
+  auto memDescTy = dyn_cast<MemDescType>(memDesc.getType());
+  if (!memDescTy)
+    return false;
+  auto swizzled = dyn_cast<SwizzledSharedEncodingAttr>(memDescTy.getEncoding());
   return swizzled && swizzled.getMaxPhase() > 1;
 }
 #endif
@@ -323,7 +325,7 @@ public:
         // keeps its encoding: retagging it for this read would move the cost
         // to every store (e.g. a row-major tile becoming column-major), and
         // the transposed view below can be read from the existing encoding.
-        if (!keepsStoredSwizzledLayout(srcMemDesc)) {
+        if (!keepsSwizzledLayoutForDotOperand(srcMemDesc)) {
           auto updatedMemDescTy = MemDescType::get(
               srcMemDescTy.getShape(), srcMemDescTy.getElementType(),
               newInnerCvtEnc, srcMemDescTy.getMemorySpace(),

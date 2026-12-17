@@ -332,15 +332,17 @@ static void hintDescriptorAlignment(tt::LoadOp load, int64_t bits) {
 
 static LogicalResult zeroPadCopyLoad(tt::LoadOp load,
                                      llvm::DenseSet<Value> &asserted) {
+  // The alignment hints and the dropped innermost stride help vectorize every
+  // descriptor copy load, whether or not it has a padding select.
+  dropInnermostStride(load);
+  if (auto bits = load->getAttrOfType<IntegerAttr>(kDescriptorDivisibilityAttr))
+    hintDescriptorAlignment(load, bits.getInt());
   if (!load.getOther())
     return success();
   std::optional<PaddingSelect> padding = matchPaddingSelect(load.getOther());
   if (!padding)
     return success();
   load.getOtherMutable().assign(padding->zero);
-  dropInnermostStride(load);
-  if (auto bits = load->getAttrOfType<IntegerAttr>(kDescriptorDivisibilityAttr))
-    hintDescriptorAlignment(load, bits.getInt());
   if (!padding->padding)
     return success();
   // A descriptor made in the kernel has a constant flag: reject NaN padding

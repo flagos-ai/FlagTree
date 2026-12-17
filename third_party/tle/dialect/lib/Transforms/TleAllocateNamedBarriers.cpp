@@ -29,6 +29,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "triton/Tools/NamedBarrierIds.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
@@ -56,18 +57,9 @@ struct TritonTleAllocateNamedBarriers
 #else
 namespace {
 
-// The named barrier id space. The warp specialization lowering (BarrierIndex)
-// owns the reserved physical ids; the PPU pipe lowering repeats the virtual id
-// boundary, the physical id count (kPPUNumBarriers) and the reservation to
-// budget the ids left for pipes.
-constexpr int64_t kFirstVirtualNamedBarrierId = 16;
-constexpr int64_t kNumPhysicalNamedBarriers = 16;
 // Keep virtual TLE allocations in the historical user-visible range. Existing
 // physical id 0 ops are preserved and still block future virtual allocations.
 constexpr int64_t kFirstTleAllocatedPhysicalNamedBarrierId = 1;
-constexpr int64_t kDefaultWarpGroupBarrierIdx = 0;
-constexpr int64_t kSwitchLoopBarrierIdx = 1;
-constexpr int64_t kNumWarpSpecializeReservedBarriers = 2;
 
 static std::optional<int64_t> getConstantI32(Value value) {
   if (auto op = value.getDefiningOp<arith::ConstantIntOp>())
@@ -94,7 +86,7 @@ static void reserveWarpSpecializeBarrierIds(ModuleOp module,
   reserved.set(kSwitchLoopBarrierIdx);
   for (int64_t i = 0; i < maxPartitions; ++i) {
     int64_t id = kNumWarpSpecializeReservedBarriers + i;
-    if (id < kNumPhysicalNamedBarriers)
+    if (id < kNumNamedBarriers)
       reserved.set(id);
   }
 }
@@ -112,7 +104,7 @@ collectNamedBarrierId(Operation *op, Value idValue, llvm::SmallBitVector &used,
     return success();
   }
 
-  if (*id < 0 || *id >= kNumPhysicalNamedBarriers)
+  if (*id < 0 || *id >= kNumNamedBarriers)
     return op->emitOpError("has invalid physical named barrier id ")
            << *id << "; expected 0..15 or a TLE virtual id >= "
            << kFirstVirtualNamedBarrierId;
@@ -127,7 +119,7 @@ static LogicalResult
 allocateVirtualIds(ModuleOp module, llvm::SmallBitVector &reserved,
                    llvm::SmallBitVector &used,
                    llvm::MapVector<int64_t, int64_t> &virtualToPhysical) {
-  for (int64_t i = 0; i < kNumPhysicalNamedBarriers; ++i)
+  for (int64_t i = 0; i < kNumNamedBarriers; ++i)
     if (reserved.test(i))
       used.set(i);
 
@@ -140,7 +132,7 @@ allocateVirtualIds(ModuleOp module, llvm::SmallBitVector &reserved,
   for (int64_t virtualId : virtualIds) {
     int64_t physicalId = -1;
     for (int64_t candidate = kFirstTleAllocatedPhysicalNamedBarrierId;
-         candidate < kNumPhysicalNamedBarriers; ++candidate) {
+         candidate < kNumNamedBarriers; ++candidate) {
       if (!used.test(candidate)) {
         physicalId = candidate;
         break;
@@ -152,8 +144,7 @@ allocateVirtualIds(ModuleOp module, llvm::SmallBitVector &reserved,
                               "id for virtual TLE named barrier ")
              << virtualId << "; all ids in allocatable range ["
              << kFirstTleAllocatedPhysicalNamedBarrierId << ", "
-             << (kNumPhysicalNamedBarriers - 1)
-             << "] are already reserved or used";
+             << (kNumNamedBarriers - 1) << "] are already reserved or used";
 
     virtualToPhysical.find(virtualId)->second = physicalId;
     used.set(physicalId);
@@ -179,8 +170,8 @@ static void rewriteNamedBarrierId(
 }
 
 static LogicalResult allocateForModule(ModuleOp module) {
-  llvm::SmallBitVector reserved(kNumPhysicalNamedBarriers, false);
-  llvm::SmallBitVector used(kNumPhysicalNamedBarriers, false);
+  llvm::SmallBitVector reserved(kNumNamedBarriers, false);
+  llvm::SmallBitVector used(kNumNamedBarriers, false);
   llvm::MapVector<int64_t, int64_t> virtualToPhysical;
 
   // NVIDIA named barrier ids are CTA-wide resources. A virtual barrier can be

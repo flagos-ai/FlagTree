@@ -28,6 +28,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/Value.h"
+#include "triton/Tools/NamedBarrierIds.h"
 
 namespace mlir::triton::ppu {
 
@@ -67,11 +68,10 @@ enum PPUBarrierFence : unsigned {
   kPPUBarrierFenceAll = 31,
 };
 
-// Number of hardware barriers per CTA; id 0 is __syncthreads. This is the
-// single definition of the physical id count: the pipe lowering and the TLE
-// named barrier allocator, which budget the ids at the TTGIR level, repeat it
-// (kNumHardwareBarriers, kNumPhysicalNamedBarriers) and have to agree.
-constexpr unsigned kPPUNumBarriers = 16;
+// Number of hardware barriers per CTA; id 0 is __syncthreads. The shared id
+// space is defined in triton/Tools/NamedBarrierIds.h so that the pipe lowering
+// and the TLE named barrier allocator budget the same ids.
+constexpr unsigned kPPUNumBarriers = mlir::triton::kNumNamedBarriers;
 
 void createPPUBarrierSync(OpBuilder &b, Location loc, Value id,
                           unsigned numThreads, unsigned fence);

@@ -91,6 +91,14 @@ def test_descriptor_copy_to_global():
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
+def test_descriptor_stride_alignment_matches_lowering():
+    """The PPU lowering's kVectorBytes (TleLowerTmaCopy.cpp) relies on the host
+    checking outer descriptor strides against this many bytes."""
+    from triton.backends.ppu.driver import PPUDriver
+
+    assert PPUDriver.get_tensor_descriptor_stride_alignment(None) == 16
+
+
 def test_descriptor_copy_with_barrier_is_rejected():
 
     @triton.jit
