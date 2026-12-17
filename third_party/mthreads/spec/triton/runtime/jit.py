@@ -17,6 +17,7 @@ from types import ModuleType
 from .. import knobs
 from flagtree import _flagprism  # FlagPrism
 from triton.backends.mthreads._musa_arch import musa_capability_from_arch
+from ._distributed import DistributedRtContext, validate_remote_launch_bindings
 from .driver import driver
 from . import _async_compile
 from .._utils import find_paths_if, get_iterable_path, type_canonicalisation_dict, is_namedtuple
@@ -802,10 +803,12 @@ class JITFunction(JITCallable, KernelInterface[T]):
             grid_0 = grid[0]
             grid_1 = grid[1] if grid_size > 1 else 1
             grid_2 = grid[2] if grid_size > 2 else 1
+            if hasattr(kernel, "result"):
+                kernel = kernel.result()
+            validate_remote_launch_bindings(kernel, bound_args, specialization)
             # launch kernel
             launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
             # flagtree tle distributed: prepend lite [comm_ptr, mem_ptr] to launch.
-            from triton.runtime._distributed import DistributedRtContext
             dist_param = []
             ctx = DistributedRtContext()
             if ctx.is_lite_mode:
