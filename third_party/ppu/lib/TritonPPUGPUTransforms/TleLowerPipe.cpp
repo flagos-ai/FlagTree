@@ -728,16 +728,17 @@ static int64_t findNextVirtualBarrierId(ModuleOp module) {
   return next;
 }
 
-// A mixed pipe can complete its copies when its local reader reaches a slot,
-// leaving the younger groups in flight. Keep the queue in SSA registers, and
-// drain it before blocking on another endpoint or reusing a pending slot. Limit
-// this to one pipe and structured control flow: unrelated copy groups and
-// arbitrary region control flow need a joint copy-group analysis. `reason`
-// says why a pipe completes its copies at the commit instead.
+// A pipe with a reader in its writer's warp group can complete its copies when
+// that reader reaches a slot, leaving the younger groups in flight. Keep the
+// queue in SSA registers, and drain it before blocking on another endpoint or
+// reusing a pending slot. Limit this to one pipe and structured control flow:
+// unrelated copy groups and arbitrary region control flow need a joint
+// copy-group analysis. `reason` says why a pipe completes its copies at the
+// commit instead.
 static Region *getDeferredWriterRegion(Pipe &pipe, size_t numPipes,
                                        std::string &reason) {
-  if (!pipe.hasCpAsyncCommit || !pipe.crossGroupReaders) {
-    reason = "no commit publishes cp.async copies to another warp group";
+  if (!pipe.hasCpAsyncCommit) {
+    reason = "the pipe commits do not publish cp.async copies";
     return nullptr;
   }
   if (numPipes != 1) {
@@ -880,9 +881,13 @@ public:
   }
 
   void lowerDeferred(Region &region) {
+    bool savedDeferred = deferredWait;
+    deferredWait = true;
     std::string reason;
-    if (lowerRegularSchedule(region, reason))
+    if (lowerRegularSchedule(region, reason)) {
+      deferredWait = savedDeferred;
       return;
+    }
     pipe.create.emitRemark()
         << "pipe '" << getPipeName(pipe)
         << "' tracks its pending stages in a queue: " << reason;
@@ -893,6 +898,7 @@ public:
     Operation *end = region.front().getTerminator();
     builder.setInsertionPoint(end);
     drainIfPending(builder, end, pending);
+    deferredWait = savedDeferred;
   }
 
 private:
@@ -1405,7 +1411,7 @@ private:
   void waitFull(OpBuilder &builder, Location loc, Value stage,
                 const Endpoint &reader) {
     if (reader.inWriterGroup) {
-      if (pipe.hasCpAsyncCommit && !pipe.crossGroupReaders)
+      if (pipe.hasCpAsyncCommit && !pipe.crossGroupReaders && !deferredWait)
         ttg::AsyncWaitOp::create(builder, loc,
                                  ttg::AsyncTokenType::get(builder.getContext()),
                                  ValueRange{}, builder.getI32IntegerAttr(0));
@@ -1550,6 +1556,10 @@ private:
   // The op being lowered and its phase operand (acquire, close, wait).
   Operation *currentOp = nullptr;
   Value currentPhase;
+  // While lowering a deferred writer region the pending queue owns the
+  // cp.async waits, so an in-writer-group reader wait only synchronizes the
+  // group and must not emit a second wait for all groups.
+  bool deferredWait = false;
 };
 #endif // __TLE__
 
