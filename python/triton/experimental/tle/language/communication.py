@@ -289,7 +289,8 @@ def cleanup_communicator():
         for win, dev_mem, buf_tensor in _dist_resources:
             deregister(comm, win, **kwargs)
 
-    buf_tensor = None
+    if _dist_resources:
+        del buf_tensor
     _dist_resources.clear()
     _mem_pool = None
     if dev_comm is not None:
