@@ -4762,16 +4762,32 @@ static bool isDuplicableLoadInEncoding(Operation *op, Attribute encoding,
 // roots so the downstream convert absorbs the chain. An op combining the value
 // with other tensors genuinely consumes the encoding and ends the walk.
 static bool convertResultReachesAnotherConvert(ConvertLayoutOp convertOp) {
-  constexpr int kMaxForwardDepth = 4;
+  constexpr int kMaxForwardDepth = 8;
   auto isLayoutTransparentUser = [](Operation *op) {
     if (isa<ExpandDimsOp, BroadcastOp, ReshapeOp, TransOp>(op))
       return true;
-    if (!op->hasTrait<OpTrait::Elementwise>() || op->getNumRegions() != 0)
-      return false;
-    int tensorOperands = llvm::count_if(op->getOperands(), [](Value operand) {
-      return isa<RankedTensorType>(operand.getType());
-    });
-    return tensorOperands == 1;
+    // Encoding-uniform producers (arith.addptr, ...) carry the result's
+    // encoding to their results; follow them too so a boundary convert further
+    // down the address/index chain is not missed.
+    if (op->hasTrait<OpTrait::SameOperandsAndResultEncoding>() &&
+        op->getNumRegions() == 0)
+      return true;
+    if (op->hasTrait<OpTrait::Elementwise>() && op->getNumRegions() == 0) {
+      // Follow arithmetic/index math (integer tensors) but not float compute:
+      // retagging a data chain can be the intended producer-side win (kron),
+      // while retagging an index/address chain that later meets another
+      // convert strands converts on address consumers (conv2d/flash_mla).
+      for (Value result : op->getResults()) {
+        auto resultType = dyn_cast<RankedTensorType>(result.getType());
+        if (!resultType)
+          continue;
+        Type elem = resultType.getElementType();
+        if (isa<FloatType>(elem))
+          return false;
+      }
+      return true;
+    }
+    return false;
   };
 
   SmallVector<std::pair<Value, int>> queue{{convertOp.getResult(), 0}};
