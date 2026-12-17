@@ -216,7 +216,8 @@ def test_true_and_one_compile_separately_on_ppu():
     assert all("tt.reorder" not in kernel.asm["ttgir"] for kernel in kernels)
     schedules = [
         "".join("L" if "tt.load" in line else "S"
-                for line in kernel.asm["ttir"].splitlines() if "tt.load" in line or "tt.store" in line)
+                for line in kernel.asm["ttir"].splitlines()
+                if "tt.load" in line or "tt.store" in line)
         for kernel in kernels
     ]
     assert schedules == ["LLLLSSSS", "LLSLSLSS"]
