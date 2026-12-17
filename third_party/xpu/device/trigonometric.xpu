@@ -1288,6 +1288,32 @@ __device__ inline float32x16_t vsigmoidf(float32x16_t input) {
   return vload_lm_float32x16(out_lm);
 }
 
+// The scalar KL3 intrinsic lowers to exp.f.rn, just as in the vector ABI.
+// Keep the original input until the final multiply for SiLU. Each block is in
+// LM already. The grid loop owns the DMA fences, never the 16-lane group.
+extern "C" __device__ inline void __xpu_vsigmoidf_lm(float *data, int count,
+                                                     int multiplyInput) {
+  constexpr int lanes = 16;
+#pragma clang loop unroll(disable)
+  for (int i = 0; i < count; i += lanes) {
+    float t[lanes];
+#pragma unroll
+    for (int j = 0; j < lanes; ++j)
+      t[j] = -data[i + j];
+#pragma unroll
+    for (int j = 0; j < lanes; ++j)
+      t[j] = __builtin_xpu_exp2f(t[j]);
+#pragma unroll
+    for (int j = 0; j < lanes; ++j)
+      t[j] = 1.0f + t[j];
+#pragma unroll
+    for (int j = 0; j < lanes; ++j) {
+      float result = 1.0f / t[j];
+      data[i + j] = multiplyInput ? data[i + j] * result : result;
+    }
+  }
+}
+
 __device__ inline float16x32_t vsigmoidf(float16x32_t input) {
   float32x16_t vl_input = vfp162float_l(input);
   float32x16_t vh_input = vfp162float_h(input);

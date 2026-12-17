@@ -221,6 +221,8 @@ class XPUOptions:
     num_warps: int = (-1)  # TODO: invalid value, just to keep num_warps function signature
     num_ctas: int = -1  # TODO: invalid value, just to keep num_ctas function signature
     num_stages: int = 1
+    # The option participates in both the JIT and the persistent cache key.
+    dense_activation: bool = bool(int(os.environ.get("TRITONXPU_DENSE_ACTIVATION", 1)))
 
     # use_int4_w4a8
     use_int4_w4a8: bool = False
@@ -379,6 +381,19 @@ class XPUBackend(BaseBackend):
         TTXPU_O_ATOMIC_SIM = 0 if metadata["isCLOSE_TTXPU_O_ATOMIC_SIM"] else int(
             os.environ.get("TRITONXPU_ATOMIC_SIM", 1))
         TTXPU_O_CLOSE_OPT = int(os.environ.get("TRITONXPU_CLOSE_OPTIMIZE", 0))
+        # A retune must not reuse the previous attempt's plan. The ordinary
+        # grid remains the fallback for aliases, small grids and masked tails.
+        metadata["dense_block"] = 0
+        if (opt.dense_activation and opt.arch == 3 and not TTXPU_O_CLOSE_OPT and not metadata["is_sdnn"]
+                and not metadata["is_tle"] and not opt.isCloseCoreTiling and not opt.isCloseClusterLoopGrid
+                and not opt.isCloseVectorization and not opt.isCloseMemoryAsync and not opt.isClusterOneCoreActOnly
+                and core_num == 64 and groups_per_cluster == 1 and max_buffer_size == 512 and not elem_bytes
+                and not opt.enable_fp_fusion and not opt.instrumentation_mode
+                and dict(opt.extern_libs).get("libdevice") == str(Path(__file__).parent / "xpu3/lib/libdevice-xpu3.bc")):
+            block, reversed_io, silu = xpu.llvm.plan_dense_activation(mod)
+            if block:
+                metadata.update(dense_block=block, dense_reversed=reversed_io, dense_silu=silu)
+
         TTXPU_D_OFFSET_STATE = int(os.environ.get("TRITONXPU_DUMP_OFFSET_STATE", 0))
         TTSDNN_F_MATMUL_FAST_MODE = int(os.environ.get("XMLIR_MATMUL_FAST_MODE", 0))
         TTSDNN_F_DMA_MODE = int(os.environ.get("XMLIR_DMA_FAST_MODE", 0))
@@ -755,6 +770,10 @@ class XPUBackend(BaseBackend):
         llvm.init_targets()
         context = llvm.context()
         llvm_mod = llvm.to_module(mod, context)
+        if metadata.get("dense_block", 0):
+            if not xpu.llvm.emit_dense_activation(llvm_mod, metadata["dense_block"], metadata["dense_reversed"],
+                                                  metadata["dense_silu"]):
+                metadata["dense_block"] = 0
 
         if opt.extern_libs:
             if metadata["is_sdnn"]:
@@ -968,6 +987,10 @@ class XPUBackend(BaseBackend):
     def parse_options(self, options: dict) -> object:
         args = {"arch": self.target.arch}
         args.update({k: options[k] for k in XPUOptions.__dataclass_fields__.keys() if k in options})
+        # Respect an explicit per-core buffer override, including the
+        # default numeric value. The second parse sees a normalized options dict.
+        if "dense_activation" not in options and ("buffer_size_limit" in options or "TRITONXPU_BUFFER_SIZE" in os.environ):
+            args["dense_activation"] = False
         return XPUOptions(**args)
 
     def add_stages(self, stages: dict, options: object, language=None) -> None:

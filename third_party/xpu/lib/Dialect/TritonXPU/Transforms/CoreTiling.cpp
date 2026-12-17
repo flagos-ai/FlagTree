@@ -5,6 +5,9 @@
 #include "triton/Dialect/TritonXPU/IR/Dialect.h"
 #include "triton/Dialect/TritonXPU/Transforms/Passes.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "llvm/Support/MathExtras.h"
+#include <tuple>
 
 #define DEBUG_TYPE "tritonxpu-core-tiling"
 
@@ -15,6 +18,127 @@ namespace xpu {
 
 #define GEN_PASS_DEF_TRITONXPUCORETILING
 #include "triton/Dialect/TritonXPU/Transforms/Passes.h.inc"
+
+// Recognize the load, expression and store before per-core offsets are split.
+// Return (logical block, output comes first, multiply by the input). The grid
+// pass uses the number of arguments to distinguish the bounded form.
+std::tuple<int, bool, bool> planDenseActivation(ModuleOp mod) {
+  auto funcs = mod.getOps<triton::FuncOp>();
+  if (!llvm::hasSingleElement(funcs))
+    return {};
+  auto fn = *funcs.begin();
+  const bool bounded = fn.getNumArguments() == 3;
+  if ((!bounded && fn.getNumArguments() != 2) ||
+      !llvm::hasSingleElement(fn.getBody()) ||
+      fn.getFunctionType().getNumResults() ||
+      (bounded && !fn.getArgument(2).getType().isInteger(32)))
+    return {};
+  for (unsigned i = 0; i < 2; ++i) {
+    auto p = dyn_cast<triton::PointerType>(fn.getArgument(i).getType());
+    if (!p || p.getAddressSpace() != 1 || !p.getPointeeType().isF32())
+      return {};
+  }
+  triton::StoreOp store;
+  triton::LoadOp load;
+  for (Operation &op : fn.getBody().front()) {
+    if (auto s = dyn_cast<triton::StoreOp>(op)) {
+      if (store || s.getCache() != triton::CacheModifier::NONE ||
+          s.getEvict() != triton::EvictionPolicy::NORMAL)
+        return {};
+      store = s;
+    } else if (auto l = dyn_cast<triton::LoadOp>(op)) {
+      if (load || l.getIsVolatile() ||
+          l.getCache() != triton::CacheModifier::NONE ||
+          l.getEvict() != triton::EvictionPolicy::NORMAL)
+        return {};
+      load = l;
+    } else if (!isa<triton::ReturnOp, triton::MakeRangeOp, triton::SplatOp,
+                    triton::GetProgramIdOp, triton::AddPtrOp, arith::ConstantOp,
+                    arith::MulIOp, arith::AddIOp, arith::CmpIOp, arith::AddFOp,
+                    arith::DivFOp, arith::SubFOp, arith::MulFOp, math::ExpOp>(op)) {
+      return {};
+    }
+  }
+  if (!store || !load || load.getMask() != store.getMask() ||
+      static_cast<bool>(load.getMask()) != bounded)
+    return {};
+  auto in = load.getPtr().getDefiningOp<triton::AddPtrOp>();
+  auto out = store.getPtr().getDefiningOp<triton::AddPtrOp>();
+  if (!in || !out || in.getOffset() != out.getOffset())
+    return {};
+  auto splatOf = [](Value v, Value arg) {
+    auto s = v.getDefiningOp<triton::SplatOp>();
+    return s && s->getOperand(0) == arg;
+  };
+  bool reversed = splatOf(in.getPtr(), fn.getArgument(1));
+  if (!splatOf(in.getPtr(), fn.getArgument(reversed ? 1 : 0)) ||
+      !splatOf(out.getPtr(), fn.getArgument(reversed ? 0 : 1)))
+    return {};
+  if (bounded) {
+    auto cmp = load.getMask().getDefiningOp<arith::CmpIOp>();
+    if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt ||
+        cmp.getLhs() != in.getOffset() ||
+        !splatOf(cmp.getRhs(), fn.getArgument(2)))
+      return {};
+  }
+  // Accept sigmoid and SiLU, including commuted addition and multiplication.
+  // Never reassociate x / (1 + exp(-x)) into x * (1 / (1 + exp(-x))).
+  Value value = store.getValue();
+  auto mul = value.getDefiningOp<arith::MulFOp>();
+  if (mul) {
+    if (mul.getLhs() == load.getResult())
+      value = mul.getRhs();
+    else if (mul.getRhs() == load.getResult())
+      value = mul.getLhs();
+    else
+      return {};
+  }
+  auto fp = [](Value v, double expected) {
+    auto c = v.getDefiningOp<arith::ConstantOp>();
+    if (!c)
+      return false;
+    auto a = dyn_cast<DenseFPElementsAttr>(c.getValue());
+    return a && a.isSplat() &&
+           a.getSplatValue<APFloat>().isExactlyValue(expected);
+  };
+  auto div = value.getDefiningOp<arith::DivFOp>();
+  if (!div || !fp(div.getLhs(), 1.0))
+    return {};
+  auto sum = div.getRhs().getDefiningOp<arith::AddFOp>();
+  if (!sum)
+    return {};
+  auto lhs = sum.getLhs(), rhs = sum.getRhs();
+  if (!fp(lhs, 1.0))
+    std::swap(lhs, rhs);
+  auto exp = rhs.getDefiningOp<math::ExpOp>();
+  if (!fp(lhs, 1.0) || !exp)
+    return {};
+  auto sub = exp->getOperand(0).getDefiningOp<arith::SubFOp>();
+  if (!sub || !fp(sub.getLhs(), 0.0) || sub.getRhs() != load.getResult())
+    return {};
+  auto at = in.getOffset().getDefiningOp<arith::AddIOp>();
+  if (!at)
+    return {};
+  for (unsigned i : {0u, 1u}) {
+    auto range = at->getOperand(i).getDefiningOp<triton::MakeRangeOp>();
+    auto splat = at->getOperand(1 - i).getDefiningOp<triton::SplatOp>();
+    if (!range || !splat || range.getStart() != 0)
+      continue;
+    int block = range.getEnd();
+    if (block < 1024 || block > 65536 || !llvm::isPowerOf2_32(block))
+      continue;
+    auto scale = splat->getOperand(0).getDefiningOp<arith::MulIOp>();
+    if (!scale || !scale.getType().isInteger(32))
+      continue;
+    for (unsigned j : {0u, 1u}) {
+      auto id = scale->getOperand(j).getDefiningOp<triton::GetProgramIdOp>();
+      auto c = scale->getOperand(1 - j).getDefiningOp<arith::ConstantIntOp>();
+      if (id && id.getAxisAsInt() == 0 && c && c.value() == block)
+        return {block, reversed, static_cast<bool>(mul)};
+    }
+  }
+  return {};
+}
 
 struct TritonXPUCoreTilingPass
     : public impl::TritonXPUCoreTilingBase<TritonXPUCoreTilingPass> {
