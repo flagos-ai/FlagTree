@@ -23,6 +23,7 @@ import tempfile
 from dataclasses import dataclass
 import os
 import os.path
+import operator
 import re
 import subprocess
 import sysconfig
@@ -74,27 +75,54 @@ class NPUUtils(object):
     def load_binary(self, name, kernel, shared, device, mix_mode):
         return self.npu_utils_mod.load_kernel_binary(name, kernel, shared, device, mix_mode)
 
-    @functools.lru_cache()
     def get_device_properties(self, device):
-        # temperoarily added "max_shared_mem" properties to avoid triton-compiler complain
-        # fetch available memory at runtime
-        num_aic = self.get_aicore_num()
+        # The compiler expects max_shared_mem even though Ascend does not use it.
+        num_aic = self.get_aicore_num(device)
         num_aiv = num_aic * 2
         return {"max_shared_mem": 1, "num_aicore": num_aic, "num_vectorcore": num_aiv}
 
-    @functools.lru_cache()
     def get_arch(self):
-        # temporarily return empty arch descriptor
+        device = self.npu_utils_mod.get_current_device()
+        if device is None:
+            # CANN can resolve an offline SoC without a device context.
+            return self.npu_utils_mod.get_arch()
+        return self._get_arch(device)
+
+    @functools.lru_cache()
+    def _get_arch(self, current_device):
+        # The native query reads the current context. The ordinal keys the cache.
         return self.npu_utils_mod.get_arch()
 
-    @functools.lru_cache()
-    def get_aicore_num(self):
-        # temporarily return empty arch descriptor
-        return self.npu_utils_mod.get_aicore_num()
+    def get_aicore_num(self, device=None):
+        if isinstance(device, str):
+            _, separator, index = device.partition(":")
+            device = int(index) if separator else None
+        else:
+            device = getattr(device, "index", device)
+        if device is None:
+            device = self.npu_utils_mod.get_current_device()
+            if device is None:
+                return self.npu_utils_mod.get_aicore_num()
+        index = operator.index(device)
+        if index < 0:
+            raise ValueError(f"Ascend device index must be non-negative, got {index}")
+        return self._get_aicore_num(index)
 
     @functools.lru_cache()
+    def _get_aicore_num(self, device):
+        current = self.npu_utils_mod.get_current_device()
+        if current is None:
+            current = get_backend_func("get_current_device")
+        if current == device:
+            return self.npu_utils_mod.get_aicore_num()
+        try:
+            get_backend_func("set_current_device", device)
+            return self.npu_utils_mod.get_aicore_num()
+        finally:
+            get_backend_func("set_current_device", current)
+
     def get_aivector_core_num(self):
-        return self.get_device_properties("npu")["num_vectorcore"]
+        return self.get_aicore_num() * 2
 
 
 @dataclass(frozen=True)
