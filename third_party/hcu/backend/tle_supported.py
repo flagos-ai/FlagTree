@@ -6,6 +6,7 @@ TLE_SUPPORTED_PRIMITIVES = [
     ## TLE-Lite
     "extract_tile",
     "cumsum",
+    "range",
 
     ## TLE-Struct GPU
     "gpu.alloc",
