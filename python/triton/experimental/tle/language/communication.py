@@ -45,7 +45,6 @@ try:
     else:
         backend_adapter = getattr(_backend, "backend_adapter", None) or CudaFlagCXBackendAdapter()
         device_type = backend_adapter.device_type
-    # MUSA may expose device bitcode for compilation without a host runtime.
     enabled = flagcx_rt_conf.is_available
 except Exception:
     enabled = False
@@ -268,24 +267,6 @@ def allocate_dist_tensor(shape, *, dtype, device):
     return tensor
 
 
-def _release_dist_resources():
-    """Drop loop-local tensor references before the caller clears the list and pool."""
-    for _, dev_mem, _ in _dist_resources:
-        flagcx.flagcxDevMemFreeDevicePtr(dev_mem)
-    if dev_comm_dptr is not None:
-        flagcx.flagcxDevCommFreeDevicePtr(dev_comm)
-    for _, dev_mem, _ in _dist_resources:
-        flagcx.flagcxDevMemDestroy(comm, dev_mem)
-
-    if _is_xpu:
-        return
-    deregister = flagcx.flagcxCommWindowDeregister
-    kwargs = _window_allocator_kwargs(deregister)
-    for win, _, _ in _dist_resources:
-        if win:
-            deregister(comm, win, **kwargs)
-
-
 def cleanup_communicator():
     global comm, dev_comm, dev_comm_dptr, _init_communicator_, _mem_pool
     if not enabled or not _init_communicator_:
@@ -295,8 +276,20 @@ def cleanup_communicator():
     device_module.synchronize()
     dist.barrier()
 
-    _release_dist_resources()
-    # Drop our references before DevComm destruction can finalize SHMEM.
+    for win, dev_mem, buf_tensor in _dist_resources:
+        flagcx.flagcxDevMemFreeDevicePtr(dev_mem)
+    if dev_comm_dptr is not None:
+        flagcx.flagcxDevCommFreeDevicePtr(dev_comm)
+    for win, dev_mem, buf_tensor in _dist_resources:
+        flagcx.flagcxDevMemDestroy(comm, dev_mem)
+
+    if not _is_xpu:
+        deregister = flagcx.flagcxCommWindowDeregister
+        kwargs = _window_allocator_kwargs(deregister)
+        for win, dev_mem, buf_tensor in _dist_resources:
+            deregister(comm, win, **kwargs)
+
+    buf_tensor = None
     _dist_resources.clear()
     _mem_pool = None
     if dev_comm is not None:
