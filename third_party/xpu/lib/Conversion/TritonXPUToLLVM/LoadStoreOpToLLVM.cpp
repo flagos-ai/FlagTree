@@ -4028,7 +4028,8 @@ struct XPUTLELocalAllocOpConversion
     }
 
     auto lmPtrTy = LLVM::LLVMPointerType::get(ctx, 0);
-    auto lmBuf = allocate(lmPtrTy, llvmElemTy, i32_val(allocNumElems));
+    auto lmBuf = allocate(lmPtrTy, llvmElemTy, i32_val(allocNumElems),
+                          /*alignment=*/64);
 
     // For TLE, we store the base pointer as the lowered result.
     // The memdesc type will be converted to a struct containing the base ptr.
@@ -4616,6 +4617,10 @@ struct XPUTLECopyG2LOpConversion
     Value zeroI32 = i32_val(0);
     Value dstPtr = bitcast(dstBuf, ptr_ty(ctx, dstSpace));
     auto shapesG2L = adaptor.getShapes();
+
+    // Drain earlier private LM writes before DMA reuses the same slots.
+    if (!toShared && op.getIsSync())
+      createMfenceOp(rewriter, loc, tleFenceMask(false));
 
     // Plan the per-core DMA segments. When tritonxpu-tle-core-tiling stamped a
     // ClusterLayout on this op ("xpu.tile_layout"), the partition is fully
@@ -5612,6 +5617,26 @@ struct XPUTLETritonStoreOpConversion
 
     auto llPtrs = unpackLLElements(loc, adaptor.getPtr(), rewriter);
     auto llVals = unpackLLElements(loc, adaptor.getValue(), rewriter);
+
+    // For a predicated LM store, false lanes must not write the slot.
+    auto local = tleLocalPtrThroughLayout(op.getPtr());
+    if (adaptor.getMask() && local && !isTLESmemBuffer(local.getBuffer())) {
+      auto masks = unpackLLElements(loc, adaptor.getMask(), rewriter);
+      if (masks.size() != llPtrs.size() || llVals.size() != llPtrs.size())
+        return op.emitOpError("inconsistent masked LM store lane counts");
+      for (unsigned i = 0; i < llPtrs.size(); ++i) {
+        if (!masks[i].getType().isInteger(1) || isa<VectorType>(llVals[i].getType()))
+          return op.emitOpError("masked LM stores require scalar lanes");
+        emitGuardedDma(rewriter, loc, masks[i], [&]() {
+          Value v = llVals[i];
+          if (op->hasAttr("xpu.lm_bf16"))
+            v = rewriter.create<LLVM::FPTruncOp>(loc, bf16_ty, v);
+          store(v, llPtrs[i]);
+        });
+      }
+      rewriter.eraseOp(op);
+      return success();
+    }
 
     // NOTE on bf16 into cluster-shared SM (addrspace 2): XPU3 cannot select a
     // 16-bit float store there ("Cannot select: store (s16) ... addrspace 2"),
