@@ -1579,7 +1579,7 @@ def _create_remote_pointers_tensor(
             if isinstance(unwrapped_src, (tl.tuple, DistributedRtContext)):
                 comm = _parse_src_arg(builder, unwrapped_src, 1)
 
-            args += (comm,)
+            args += (comm, )
 
         remote_op = builder.create_remote_pointers(*args)
     else:
