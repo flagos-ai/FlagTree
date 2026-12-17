@@ -602,6 +602,11 @@ void init_ascend_ir(py::module &&m) {
                  acc, Value(), UnitAttr(),
                  transposeB ? self.getBuilder().getUnitAttr() : UnitAttr(),
                  UnitAttr(), UnitAttr());
+             // Real M/K/N dimensions are already provided explicitly above;
+             // mark the op so BiShengIR NormalizeMatmul does not re-infer them
+             // from subviewed or reused L1 allocations.
+             op->setAttr("already_set_real_mkn",
+                         self.getBuilder().getUnitAttr());
              return op.getResult(0);
            })
       .def("create_fixpipe",

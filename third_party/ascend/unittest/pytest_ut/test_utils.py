@@ -8,6 +8,7 @@ from triton.backends.ascend.utils import (
     get_cann_version,
     get_cann_version_file_hash,
     get_machine_arch,
+    is_ascend_910b_arch,
 )
 
 
@@ -54,6 +55,16 @@ def test_get_cann_version_reads_version_or_empty():
         assert get_cann_version() == "9.2.1"
     with patch("builtins.open", side_effect=FileNotFoundError):
         assert get_cann_version() == ""
+
+
+def test_is_ascend_910b_arch_covers_910b_and_910c():
+    assert is_ascend_910b_arch("Ascend910B4") is True
+    assert is_ascend_910b_arch("Ascend910_9391") is True
+    assert is_ascend_910b_arch("Ascend910_9382") is True
+    assert is_ascend_910b_arch("Ascend910_9589") is False
+    assert is_ascend_910b_arch("Ascend310B4") is False
+    assert is_ascend_910b_arch("") is False
+    assert is_ascend_910b_arch(None) is False
 
 
 @pytest.mark.parametrize(

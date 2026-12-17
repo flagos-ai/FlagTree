@@ -25,12 +25,7 @@ template <typename T> struct nd2nz_intrin_args {
 template <typename T>
 __aicore__ __attribute__((always_inline)) void
 copy_gm_to_cbuf_intrin_core(nd2nz_intrin_args<T> args) {
-  if constexpr (sizeof(T) == 1) {
-    INTRINSIC(copy_gm_to_cbuf_multi_nd2nz_b8, args.dst_ptr, args.src_ptr,
-              args.sid, args.ndNum, args.nValue, args.dValue,
-              args.srcNdMatrixStride, args.srcDValue, args.dstNzC0Stride,
-              args.dstNzNStride, args.dstNzMatrixStride);
-  } else if constexpr (sizeof(T) == 2) {
+  if constexpr (sizeof(T) == 2) {
     INTRINSIC(copy_gm_to_cbuf_multi_nd2nz_b16, args.dst_ptr, args.src_ptr,
               args.sid, args.ndNum, args.nValue, args.dValue,
               args.srcNdMatrixStride, args.srcDValue, args.dstNzC0Stride,
@@ -57,17 +52,16 @@ gather_gm_to_l1_impl(memref_t<__gm__ T, 2> *src,
   auto gm_idx = index->aligned + index->offset;
   auto l1_ptr = dst->aligned + dst->offset;
   int64_t n_tile_ceil = dst->strides[0] / dst->strides[2];
-  int64_t src_stride = src->strides[0];
   int64_t idx_stride = index->strides[0];
   int64_t c0_size = INTR_BYTES_PER_BLOCK / sizeof(T);
 
   for (int64_t i = 0; i < tile_size;) {
     int64_t row = static_cast<int64_t>(gm_idx[i * idx_stride]);
 
-    __gm__ T *src_row = gm_src + row * src_stride;
+    __gm__ T *src_row = gm_src + row * cols;
     __cbuf__ T *dst_row = l1_ptr + i * c0_size;
 
-    if (src_stride == cols && i + 1 < tile_size &&
+    if (i + 1 < tile_size &&
         static_cast<int64_t>(gm_idx[(i + 1) * idx_stride]) == row + 1) {
       copy_gm_to_cbuf_intrin_core(nd2nz_intrin_args<T>{
           dst_row, src_row, 0, 1, 2, static_cast<uint16_t>(cols), 0,
@@ -87,14 +81,6 @@ gather_gm_to_l1_impl(memref_t<__gm__ T, 2> *src,
 }
 
 extern "C" {
-
-__aicore__ __attribute__((always_inline)) void
-_mlir_ciface_custom_gather_gm_to_l1_i8(memref_t<__gm__ int8_t, 2> *src,
-                                       memref_t<__gm__ int32_t, 2> *index,
-                                       int64_t tile_size, int64_t cols,
-                                       memref_t<__cbuf__ int8_t, 4> *dst) {
-  gather_gm_to_l1_impl<int8_t>(src, index, tile_size, cols, dst);
-}
 
 __aicore__ __attribute__((always_inline)) void
 _mlir_ciface_custom_gather_gm_to_l1_half(memref_t<__gm__ half, 2> *src,

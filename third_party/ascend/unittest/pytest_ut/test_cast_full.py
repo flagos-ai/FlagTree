@@ -27,6 +27,7 @@ import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
+from triton.backends.ascend.utils import is_ascend_910b_arch
 from triton.language.extra.cann import libdevice
 
 
@@ -171,7 +172,7 @@ def _rint_int8_kernel(src, quantized, rounded, wrapped, BLOCK: tl.constexpr, SCA
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("scalar", [False, True])
 def test_910b_rint_int8(dtype, scalar):
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B nearest-even rounding")
     if scalar:
         x = torch.tensor(
@@ -214,7 +215,7 @@ def _clamped_rint_int8(src, dst, BLOCK: tl.constexpr, CLAMP_FIRST: tl.constexpr)
 
 @pytest.mark.parametrize("dtype,clamp_first", [(torch.float16, True), (torch.bfloat16, True), (torch.float16, False)])
 def test_910b_clamped_rint_int8_fusion(dtype, clamp_first):
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B clamped rounding fusion")
     values = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(dtype)
     src = values.npu()
@@ -261,7 +262,7 @@ def _int32_to_bf16(src, dst, n, BLOCK: tl.constexpr, MODE: tl.constexpr):
 
 @pytest.mark.parametrize("mode", ["tensor", "extension", "scalar"])
 def test_int32_to_bf16_rtne(mode):
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B signed INT32 conversion")
     # Every integral BF16 midpoint and both neighbors, including binade boundaries.
     values = {0, 1, -1, -(2**31), 2**31 - 1}

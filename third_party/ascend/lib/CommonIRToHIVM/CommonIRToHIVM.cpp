@@ -1454,36 +1454,15 @@ struct CommonIRToHIVMPass
 void CommonIRToHIVMPass::runOnOperation() {
   auto module = getOperation();
 
-  // A logical 2D gather needs the backend's ND2NZ layout conversion. A
-  // reshape to a packed tile bypasses it and leaves only two strides for
-  // the four-dimensional L1 descriptor consumed by the gather bitcode.
-  WalkResult result = module.walk([](hivm::MmadL1Op op) {
-    for (Value operand : {op.getA(), op.getB()}) {
-      auto reshape = operand.getDefiningOp<triton::ReshapeOp>();
-      if (!reshape || reshape.getType().getRank() != 4 ||
-          reshape.getSrc().getType().getRank() != 2)
-        continue;
-      auto gather = reshape.getSrc().getDefiningOp<hivm::CustomOp>();
-      if (gather &&
-          gather->getAttrOfType<StringAttr>("symbol") ==
-              StringAttr::get(op.getContext(), "custom_gather_gm_to_l1_i8")) {
-        op.emitOpError("pass a packed 4D L1 buffer to gather_gm_to_l1 "
-                       "instead of reshaping its 2D result");
-        return WalkResult::interrupt();
-      }
-    }
-
-    // TritonToLinalg picks AIV for kernels without tt.dot. Native L1 MMAD
-    // also needs the Cube-capable ELF loader, including Cube-only kernels.
+  // TritonToLinalg picks AIV for kernels without tt.dot. Native L1 MMAD
+  // also needs the Cube-capable ELF loader, including Cube-only kernels.
+  module.walk([](hivm::MmadL1Op op) {
     if (auto func = op->getParentOfType<FunctionOpInterface>()) {
       auto mode = func->getAttrOfType<StringAttr>("mix_mode");
       if (mode && mode.getValue() == "aiv")
         func->setAttr("mix_mode", StringAttr::get(op.getContext(), "mix"));
     }
-    return WalkResult::advance();
   });
-  if (result.wasInterrupted())
-    return signalPassFailure();
 
   // Use greedy rewrite to iteratively apply patterns to fixed point.
   // This avoids the type-conversion complexity of the dialect conversion

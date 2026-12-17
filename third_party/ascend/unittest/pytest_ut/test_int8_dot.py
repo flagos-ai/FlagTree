@@ -5,6 +5,7 @@ import torch
 import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
+from triton.backends.ascend.utils import is_ascend_910b_arch
 
 
 @triton.jit(do_not_specialize=["runtime_stride"])
@@ -48,7 +49,7 @@ def _int8_dot(A, B, Init, Y, runtime_stride, M: tl.constexpr, N: tl.constexpr, K
     (1, False, False, False),
 ])
 def test_int8_dot_store(step, static, block_ptr, load_acc):
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B INT8 dot lowering")
     # Adjacent programs update disjoint words of shared GM cache lines.
     m, n, k = 129, 257, 129
@@ -86,7 +87,7 @@ def test_int8_dot_invalid_accumulator(acc_dtype, acc_n, diagnostic):
 
 
 def test_int8_dot_bf16_output():
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B signed INT32 conversion")
     # 1044 * 127**2 + 32 * 127 + 13 is one above a BF16 midpoint.
     m, n, k = 16, 32, 1088
@@ -102,7 +103,7 @@ def test_int8_dot_bf16_output():
 
 
 def test_int8_dot_accumulation_boundary():
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B INT32 accumulation boundary")
     # Even columns sum to 2**31. Odd columns are 128 below that limit.
     # Observe the Cube loop and a reloaded accumulator separately.

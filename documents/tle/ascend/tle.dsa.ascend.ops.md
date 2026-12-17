@@ -73,7 +73,7 @@ acc = tle.dsa.ascend.mmad_l1(a0, b0, acc, transpose_b=True)
 acc = tle.dsa.ascend.mmad_l1(a1, b1, acc, init=False, transpose_b=True)
 ```
 
-在 910B 上使用 `gather_gm_to_l1` 为四维 INT8 输入提供数据时，直接将四维 L1 缓冲区作为 `out`。对二维结果调用 `reshape` 不会生成 NZ 所需的物理步长。独立的四维加载、两次乘加和 Fixpipe 写回用例见 `third_party/ascend/unittest/pytest_ut/test_mmad_l1.py`。
+独立的四维加载、两次乘加和 Fixpipe 写回用例见 `third_party/ascend/unittest/pytest_ut/test_mmad_l1.py`。
 
 ### INT8 求和、累加与输出转换
 

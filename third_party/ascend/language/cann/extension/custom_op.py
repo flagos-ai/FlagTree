@@ -177,8 +177,10 @@ def _make_align_dim_attrs(op, builder, arg_attrs):
     for arg, align_val in op.align_dim.items():
         if isinstance(arg, str) and arg in align_arg_indices:
             arg_attrs[align_arg_indices[arg]] = {name: builder.get_int_attr(align_val)}
+            print(arg_attrs[align_arg_indices[arg]])
         elif isinstance(arg, int):
             arg_attrs[arg] = {name: builder.get_int_attr(align_val)}
+            print(arg_attrs[arg])
         else:
             assert False, f"{name}'s keys should be string or int"
 
@@ -297,10 +299,6 @@ def custom_semantic(name: str, *args, _semantic=None, **kwargs):
     kwargs = _unwrap_constexpr(kwargs)
     # Create op instance from op class with the arguments.
     op = _init_op(op_class, *args, **kwargs)
-    # A registered operation can reuse an existing device specialization
-    # after converting its operands and restore the requested result types.
-    if hasattr(op, "lower_custom_op"):
-        return op.lower_custom_op(name, _semantic, *args, **kwargs)
     # Prepare inputs and outputs operands.
     out = kwargs.pop('out', [])
     outs = out if isinstance(out, (list, tuple, tl.tuple)) else [out]

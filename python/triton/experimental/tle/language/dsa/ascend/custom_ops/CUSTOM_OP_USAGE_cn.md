@@ -86,8 +86,8 @@ custom op 入口，与旧写法 `tle.dsa.ascend.raw("<op_name>", ...)` 生成的
 | 算子 | Core / Pipe | 功能 | `out=` 含义 | C++ 实现 |
 | --- | --- | --- | --- | --- |
 | `duplicate_bitwise_mask` | VECTOR / V | 将一个变量或立即数复制多次并填充到向量中 | 需要填充数据的向量，对应 Ascend C `const LocalTensor<T>& dst` | `mem_ops/ duplicate.cpp` |
-| `gather_gm_to_l1` | CUBE / MTE2 | 按索引将 GM 连续张量中的 int8/half/bf16 数据行收集到 L1/CBUF，并完成 ND2NZ 搬运 | L1/CBUF int8/half/bf16 目标张量，对应 C++ `dst` | `mem_ops/gather_gm_to_l1.cpp` |
-| `gather_gm_to_ub` | VECTOR / MTE2 | 按索引将 GM 连续张量中的 int8/uint8/half/bf16 数据行收集到 UB | UB int8/uint8/half/bf16 目标张量，对应 C++ `dst` | `mem_ops/gather_gm_to_ub.cpp` |
+| `gather_gm_to_l1` | CUBE / MTE2 | 按索引将 GM 连续张量中的 half/bf16 数据行收集到 L1/CBUF，并完成 ND2NZ 搬运 | L1/CBUF half/bf16 目标张量，对应 C++ `dst` | `mem_ops/gather_gm_to_l1.cpp` |
+| `gather_gm_to_ub` | VECTOR / MTE2 | 按索引将 GM 连续张量中的 half/bf16 数据行收集到 UB | UB half/bf16 目标张量，对应 C++ `dst` | `mem_ops/gather_gm_to_ub.cpp` |
 | `gather_mask_builtin_pattern` | VECTOR / V | 以内置固定模式对应的二进制对应的二进制为 gather mask, 从源操作数中选取元素写入目的操作数中 | 目的操作数，`out[0]` 对应 Ascend C `const LocalTensor<T>& dst`, `out[1]` 对应 Ascend C `uint64_t& rsvdCnt` | `mem_ops/gather_mask.cpp` |
 | `gather_mask_custom_pattern` | VECTOR / V | 以用户自定义输入的 Tensor 数值对应的二进制为 gather mask, 从源操作数中选取元素写入目的操作数中 | 目的操作数，`out[0]`对应 Ascend C `const LocalTensor<T>& dst`, `out[1]`对应 Ascend C `uint64_t& rsvdCnt` | `mem_ops/gather_mask.cpp` |
 | `pair_reduce_sum_continuous_mask` | VECTOR / V | 以 mask 连续模式进行相邻两个（奇偶）元素的求和 | 规约操作结果，对应 Ascend C `const LocalTensor<T>& dst` | `reduction_ops/pair_reduce_sum.cpp` |
@@ -114,16 +114,14 @@ dst = tle_raw.call(
 )
 ```
 
-- `scalar_value`：UB 一维 int8/half/bf16/fp32，tensor 的第一个数据为被复制的源操作数，类型与dst中元素的数据类型保持一致
+- `scalar_value`：UB 一维 half/bf16/fp32，tensor 的第一个数据为被复制的源操作数，类型与dst中元素的数据类型保持一致
 - `mask`：UB 一维 uint64, tensor 的前两个数据用作 mask，按位控制哪些元素参与计算
 - `repeat_times`：表示迭代的次数，每次迭代处理8个 datablock (每个 block 32 Bytes, 共256 Bytes)
 - `dst_block_stride`：单次迭代内，目的操作数不同 datablock 间地址步长
 - `dst_repeat_stride`：单次迭代内，目的操作数相同 datablock 地址步长
-- `dst`：UB 一维 int8/half/bf16/fp32 输出
+- `dst`：UB 一维 half/bf16/fp32 输出
 
-910B 对 INT8 使用 FP16 临时张量执行掩码填充，再将结果转回 INT8。FP16 可以精确表示全部 256 个有符号字节。掩码为两个 64 位整数，每次重复对应 128 个元素。步长按 FP16 临时张量的 32 字节块计算。未选中的元素保留原值。
-
-完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_duplicate` 和 `test_int8_masks`）。
+完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_duplicate`）。
 
 ### `gather_gm_to_l1`
 
@@ -138,21 +136,19 @@ tile_k = tle_raw.call(
 )
 ```
 
-- `src`：GM 二维 int8/half/bf16 源张量，行连续；
+- `src`：GM 二维 half/bf16 源张量，行连续；
 - `src_index`：GM 二维 int32 索引张量（形状 `(N, 1)`、stride `(1, 1)`），输出第 i 行的数据取自源张量第 `index[i]` 行（0-based 行号）；索引起始偏移通过 block ptr 的 `offsets` 表达；
 - `tile_size`：本次收集的行数；
 - `D`：每行元素数；
-- `out`：普通 `tl.dot` 可传二维逻辑张量，由编译器转换为四维 NZ 布局。为四维 INT8 `mmad_l1` 提供数据时，直接传入形状为 `[列块, 行块, 16, 32]` 的 L1 缓冲区张量视图。不能将二维收集结果直接改形状作为四维物理输入。
+- `out`：四维 L1/CBUF half/bf16 输出。
 
-INT8 的 `tile_size` 和 `D` 可使用编译期常量或运行时整数标量。两者必须为正数且不能超过输出张量对应的维度。调用者须保证运行时的 `tile_size` 不超过索引行数，`D` 不超过源块列数。L1 的 ND2NZ 指令使用 16 位的 `D`。源张量最后一维的步长须为 1，行间可有填充。调用者须保证每个索引均指向有效行。
-
-当源行步长等于 `D` 且相邻索引满足 `index[i + 1] == index[i] + 1` 时，合并为一次两行搬运。其他情况按源行步长逐行读取。
+相邻索引（`index[i + 1] == index[i] + 1`）会合并为一次两行搬运。
 
 > **重要**：调用本算子的 kernel 必须传编译选项 `enable_legacy_insert_load_store_for_mix_cv=True`（kernel launch kwarg，后端转发为 bishengir-compile 的 `--enable-legacy-insert-load-store-for-mix-cv`，把 `InsertLoadStoreForMixCV` 整个 pass 回退到重构前的老版本）。CANN 9.1.0（bishengir 1.2.0 正式版）重构了 `InsertLoadStoreForMixCV`，重构版对 custom op 的 memscope / coreType 推断仍有 bug：PIPE_MTE2 custom op 的 out 会被规划到 GM workspace（并误插 cbuf→cbuf load），与本算子 `__cbuf__` 的 C++ ABI 冲突；回退到老版本 pass 即可绕开。
 >
 > **TODO**：用 `enable_legacy_insert_load_store_for_mix_cv=True`，目前用该option规避。等 bishengir 修复重构版 `InsertLoadStoreForMixCV` 对 custom op 的推断 bug 后，可去掉该 kwarg。
 
-完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_gather_gm_to_l1` 和 `test_int8_gather`）。
+完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_gather_gm_to_l1`）。
 
 ### `gather_gm_to_ub`
 
@@ -167,17 +163,15 @@ tile_v = tle_raw.call(
 )
 ```
 
-参数含义与 `gather_gm_to_l1` 相同，区别是结果写入二维 UB int8/uint8/half/bf16 张量。输出第一维 stride 不得小于 `D`。INT8 和 UINT8 多行输出由编译器自动将 UB 物理行步长对齐到 32 字节。每行收集 16 个 INT8/UINT8 元素时，传入 `D=16` 和形状为 `(tile_size, 16)` 的输出即可。原有显式填充到 32 列的写法仍可使用。
+参数含义与 `gather_gm_to_l1` 相同，区别是结果写入二维 UB half/bf16 张量。输出第一维 stride 不得小于 `D`。
 
 > **重要**：与 `gather_gm_to_l1` 相同，调用本算子的 kernel 必须传 `enable_legacy_insert_load_store_for_mix_cv=True`（PIPE_MTE2 + `__ubuf__` ABI，原因同上）。
 >
 > **TODO**：去掉条件同 `gather_gm_to_l1`——等 `InsertLoadStoreForMixCV` 重构版对 custom op 的推断 bug 修复后，该 kwarg 可去掉。
 
-完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_gather_gm_to_ub` 和 `test_int8_gather`）。
+完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_gather_gm_to_ub`）。
 
 ### `gather_mask_builtin_pattern`
-
-910B 上的两种 `gather_mask` 接口将 INT8 输入符号扩展到 INT16，使用 16 位筛选指令后转回 INT8，`rsvd_cnt` 仍为 INT64。每次完整重复处理 128 个元素。步长按 16 位临时张量的 32 字节块计算。与直接按字节搬运相比，额外的转换和临时张量会增加 UB 占用。
 
 ```python
 [dst, rsvd_cnt] = tle_raw.call(
@@ -194,7 +188,7 @@ tile_v = tle_raw.call(
 )
 ```
 
-- `src0`：UB 一维 int8/half/bf16/uint16/int16/uint32/int32/fp32，源操作数
+- `src0`：UB 一维 half/bf16/uint16/int16/uint32/int32/fp32，源操作数
 - `src1_pattern`：立即数，取值范围为[1,7]。1: 每个 repeat 取偶数索引元素；2. 每个 repeat 取奇数索引元素，其他各个值对应的 gather 模式参见 https://www.hiascend.com/document/detail/zh/canncommercial/latest/API/ascendcopapi/atlasascendc_api_07_0071.html
 - `reduce_mode`：false, Normal 模式，每次 repeat 操作256 Byts 数据；ture, Counter模式，每次repeat操作 mask 个元素
 - `mask`：用于控制每次迭代内参与计算的元素，Normal 模式下建议设为0
@@ -202,10 +196,10 @@ tile_v = tle_raw.call(
 - `repeat_times`：迭代的次数
 - `src0_repeat_stride`：src0 迭代间的地址步长
 - `src1_repeat_stride`：src1 迭代间的地址步长
-- `dst`：UB 一维 int8/half/bf16/uint16/int16/uint32/int32/fp32，目的操作数
+- `dst`：UB 一维 half/bf16/uint16/int16/uint32/int32/fp32，目的操作数
 - `rsvd_cnt`：dst 中有效元素个数
 
-完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_gather_mask` 和 `test_int8_masks`）。
+完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_gather_mask`）。
 
 ### `gather_mask_custom_pattern`
 
@@ -224,18 +218,18 @@ tile_v = tle_raw.call(
 )
 ```
 
-- `src0`：UB 一维 int8/half/bf16/uint16/int16/uint32/int32/fp32，源操作数
-- `src1_pattern`：UB 一维 uint16/uint32，存储用于 gather 的索引，INT8 和 16 位输入均使用 uint16 掩码，32 位输入使用 uint32 掩码，迭代间间隔由 src1RepeatStride 决定， 迭代内 src1Pattern 连续消耗
+- `src0`：UB 一维 half/bf16/uint16/int16/uint32/int32/fp32，源操作数
+- `src1_pattern`：UB 一维 uint16/uint32，存储用于 gather 的索引，元素类型的数据长度与 src0 的元素类型的数据长度一致，迭代间间隔由 src1RepeatStride 决定， 迭代内 src1Pattern 连续消耗
 - `reduce_mode`：false, Normal 模式，每次 repeat 操作256 Byts 数据；ture, Counter模式，每次repeat操作 mask 个元素
 - `mask`：用于控制每次迭代内参与计算的元素，Normal 模式下建议设为0
 - `src0_block_stride`：单次迭代内，src0 不同 datablock 间地址步长
 - `repeat_times`：迭代的次数
 - `src0_repeat_stride`：src0 迭代间的地址步长
 - `src1_repeat_stride`：src1 迭代间的地址步长
-- `dst`：UB 一维 int8/half/bf16/uint16/int16/uint32/int32/fp32，目的操作数
+- `dst`：UB 一维 half/bf16/uint16/int16/uint32/int32/fp32，目的操作数
 - `rsvd_cnt`：dst 中有效元素个数
 
-完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_gather_mask` 和 `test_int8_masks`）。
+完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_gather_mask`）。
 
 ### `pair_reduce_sum_continuous_mask`
 

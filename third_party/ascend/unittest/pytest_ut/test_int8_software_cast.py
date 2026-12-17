@@ -7,6 +7,7 @@ import torch
 import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
+from triton.backends.ascend.utils import is_ascend_910b_arch
 from triton.language.extra.cann import libdevice
 
 
@@ -31,7 +32,7 @@ def _convert(src, dst, n, MODE: tl.constexpr, BLOCK: tl.constexpr, SCALAR: tl.co
 
 
 def _check(values, expected, mode, src_format=None, dst_format=None, scalar=False):
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B INT8 cast lowering")
     # One repeated element makes the last block partial. Write one padded
     # element, leaving two destination guards untouched.
@@ -148,7 +149,7 @@ def _block_copy(src, dst, N: tl.constexpr, B: tl.constexpr, PAD: tl.constexpr, R
 
 @pytest.mark.parametrize("fmt", [tl.float8e4nv, tl.float64], ids=str)
 def test_block_pointer_cast(fmt):
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B INT8 cast lowering")
     src = torch.arange(257, dtype=torch.int32).to(torch.int8)
     encoded = torch.zeros(260, dtype=torch.float64 if fmt == tl.float64 else torch.uint8, device="npu")
@@ -194,7 +195,7 @@ def _uniform_fp64(src, dst, BLOCK: tl.constexpr):
 
 
 def test_uniform_int8_to_fp64():
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B INT8 cast lowering")
     x = torch.arange(-128, 128, dtype=torch.int32).to(torch.int8)
     result = torch.empty((256, 32), dtype=torch.float64, device="npu")
@@ -211,7 +212,7 @@ def _mixed_fp8_fp16(src, native, dst, BLOCK: tl.constexpr):
 
 
 def test_mixed_fp8_fp16_block_pointers():
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B software FP8 storage")
     raw = torch.arange(256, dtype=torch.uint8)
     native = torch.arange(256, dtype=torch.float16)
@@ -232,7 +233,7 @@ def _fp8_literal(src, dst, OTHER: tl.constexpr):
                                         (tl.float8e4b8, (56, 128, 128, 128)), (tl.float8e5b16, (60, 128, 128, 128)),
                                         (tl.float8e4b15, (112, 126, 254, None))], ids=lambda x: str(x))
 def test_fp8_memory_literals(fmt, codes):
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B software FP8 storage")
     raw = torch.ones(32, dtype=torch.uint8, device="npu")
     out = torch.empty_like(raw)
@@ -257,7 +258,7 @@ def _masked_fp8_literals(src, out, VALUES: tl.constexpr):
 
 @pytest.mark.parametrize("fmt", list(FP8_FORMATS), ids=str)
 def test_masked_fp8_literals(fmt):
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B FP8 storage")
     values = (1., 1.5, -1.5, 128., 1.0625, 1.1875, 2.**-16, -2.**-30, -0.)
     finite = [(i, _fp8_value(i, fmt)) for i in range(128) if math.isfinite(_fp8_value(i, fmt))]

@@ -492,7 +492,7 @@ def _build_npu_ext(obj_name: str, header_path, src_path, *, kernel_launcher="tor
 
 
 def is_ascend_910b_arch(arch: Optional[str]) -> bool:
-    return bool(arch and arch.startswith("Ascend910B"))
+    return bool(arch and (arch.startswith("Ascend910B") or arch.startswith("Ascend910_93")))
 
 
 def _get_kernel_target(metadata: dict):

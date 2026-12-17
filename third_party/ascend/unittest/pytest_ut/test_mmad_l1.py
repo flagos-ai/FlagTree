@@ -8,6 +8,7 @@ import torch_npu  # noqa: F401
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+from triton.backends.ascend.utils import is_ascend_910b_arch
 from triton.experimental.tle.language import raw
 from triton.experimental.tle.raw import dialect
 
@@ -60,8 +61,15 @@ def test_mmad_l1_invalid_types(dtype, acc_type, error):
         _two_tiles.warmup(dtype, dtype, torch.float32, False, 64, 128, acc_type, grid=(1, ), num_warps=1)
 
 
-# Test the native multiply against a caller-managed store. The store fixture
-# uses the CANN source-JIT entry, with no extra installed Cube primitives.
+# Test the native multiply against caller-managed load/store fixtures using
+# the CANN source-JIT entry, with no extra installed Cube primitives.
+@dialect(name="cann", file="./mmad_l1_store.cpp", extern_func_name="load_int8_nz_tile",
+         pipeline={"core": "cube", "pipe": "PIPE_MTE2"},
+         includes=[Path(__file__).resolve().parents[2] / "AscendNPU-IR/bishengir/lib/Template/include"])
+def _load_nz(*args, **kwargs):
+    ...
+
+
 @dialect(name="cann", file="./mmad_l1_store.cpp", extern_func_name="store_int32_tile",
          pipeline={"core": "cube", "pipe": "PIPE_FIX"},
          includes=[Path(__file__).resolve().parents[2] / "AscendNPU-IR/bishengir/lib/Template/include"])
@@ -70,17 +78,14 @@ def _store_nz(*args, **kwargs):
 
 
 @triton.jit
-def _packed_mmad(A, B, Rows, C):
+def _packed_mmad(A, B, C):
     src_a = tl.make_block_ptr(A, (32, 64), (64, 1), (0, 0), (32, 64), (1, 0))
     src_b = tl.make_block_ptr(B, (32, 64), (64, 1), (0, 0), (32, 64), (1, 0))
-    indices = tl.make_block_ptr(Rows, (32, 1), (1, 1), (0, 0), (32, 1), (1, 0))
     dst = tl.make_block_ptr(C, (32, 32), (32, 1), (0, 0), (32, 32), (1, 0))
-    # The gather writes NZ directly. Keep the four physical strides on
-    # the output descriptors, including the stride between column blocks.
     a_buf = tle.dsa.alloc([2, 2, 16, 32], tl.int8, tle.dsa.ascend.L1)
     b_buf = tle.dsa.alloc([2, 2, 16, 32], tl.int8, tle.dsa.ascend.L1)
-    a = raw.call("ascend_gather_gm_to_l1", src_a, indices, 32, 64, out=tle.dsa.to_tensor(a_buf, writable=True))
-    b = raw.call("ascend_gather_gm_to_l1", src_b, indices, 32, 64, out=tle.dsa.to_tensor(b_buf, writable=True))
+    a = raw.call(_load_nz, [src_a, tle.dsa.to_tensor(a_buf, writable=True)], output_indices=[1])
+    b = raw.call(_load_nz, [src_b, tle.dsa.to_tensor(b_buf, writable=True)], output_indices=[1])
     buf = tle.dsa.alloc([2, 2, 16, 16], tl.int32, tle.dsa.ascend.L0C)
     acc = tle.dsa.to_tensor(buf, writable=True)
     acc = tle.dsa.ascend.mmad_l1(a, b, acc, transpose_b=True, keep_l0c=True)
@@ -89,23 +94,23 @@ def _packed_mmad(A, B, Rows, C):
 
 
 def test_mmad_l1_packed_int8_keep_l0c():
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
-        pytest.skip("910B caller-managed L0C writeback")
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
+        pytest.skip("910B/910C caller-managed L0C writeback")
     gen = torch.Generator().manual_seed(1805)
     a = torch.randint(-128, 128, (32, 64), dtype=torch.int8, generator=gen)
     b = torch.randint(-128, 128, (32, 64), dtype=torch.int8, generator=gen)
-    rows = torch.randperm(32, generator=gen, dtype=torch.int32)
     guard = torch.full((32 * 32 + 32, ), -123456789, device="npu", dtype=torch.int32)
-    args = (a.npu(), b.npu(), rows.npu(), guard[16:-16])
+    args = (a.npu(), b.npu(), guard[16:-16])
     options = dict(enable_legacy_insert_load_store_for_mix_cv=True, num_warps=1)
     kernel = _packed_mmad.warmup(*args, grid=(1, ), **options)
     assert kernel.metadata.mix_mode in ("mix", "aic")
     ir = kernel.asm["ttadapter"]
     assert ir.count("hivm.hir.mmadL1") == 2
+    assert ir.count("already_set_real_mkn") == 2
     assert ir.count("fixpipe_for_result_already_inserted = true") == 2
     assert "store_int32_tile" in ir
     _packed_mmad[(1, )](*args, **options)
-    expected = 2 * (a[rows.long()].long() @ b[rows.long()].long().T)
+    expected = 2 * (a.long() @ b.long().T)
     result = guard.cpu()
     assert torch.equal(result[16:-16].view(32, 32), expected.int())
     assert torch.all(result[:16] == -123456789) and torch.all(result[-16:] == -123456789)

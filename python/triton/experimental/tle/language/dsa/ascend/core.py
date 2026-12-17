@@ -25,16 +25,6 @@ multibuffer = multibuffer
 PIPE = ascend_langugage_cann_extension.PIPE
 
 
-def _is_cann_92_or_newer(version: str) -> bool:
-    parts = version.split(".")
-    if len(parts) < 2:
-        return False
-    try:
-        return (int(parts[0]), int(parts[1])) >= (9, 2)
-    except ValueError:
-        return False
-
-
 @ascend_langugage_cann_extension.builtin
 def mmad_l1(a, b, acc, init=True, transpose_b=False, keep_l0c=False, _semantic=None):
     """Multiply two Ascend tiles using native HIVM L1 MMAD, returning the accumulator.
@@ -46,12 +36,7 @@ def mmad_l1(a, b, acc, init=True, transpose_b=False, keep_l0c=False, _semantic=N
     For signed INT8, every partial sum must fit in INT32. Overflow can
     saturate on Cube or wrap when the initial value is added separately.
     Set keep_l0c=True only when the caller keeps the result in an L0C buffer
-    and handles its eventual Fixpipe writeback. On 910B with CANN >= 9.2,
-    when the Cube primitives are installed, supported packed tiles lower
-    directly to LoadData and MMAD. This path uses L0A/L0B from offset zero
-    and reserves events 4 and 5 between the M, MTE1 and FIX pipelines. Do not
-    keep other L0 operands live across a call. The NZ views must have
-    contiguous physical strides.
+    and handles its eventual Fixpipe writeback.
     """
     transpose_b = tl._unwrap_if_constexpr(transpose_b)
     if not isinstance(transpose_b, bool):
@@ -87,17 +72,6 @@ def mmad_l1(a, b, acc, init=True, transpose_b=False, keep_l0c=False, _semantic=N
     clear = _semantic.to_tensor(init)
     if clear.type != tl.int1:
         raise TypeError("mmad_l1 init must be a scalar boolean")
-    if keep_l0c and len(sa) == 4:
-        from triton.backends.ascend.utils import get_cann_version, is_ascend_910b_arch
-        from .custom_ops import registry
-        # BiShengIR >= 2.0 (CANN >= 9.2) NormalizeMatmul rejects hivm.hir.mmadL1
-        # on reused, subviewed 4D NZ L1 allocations.
-        lower_nz = getattr(registry, "lower_mmad_l1_nz", None)
-        if (lower_nz is not None and is_ascend_910b_arch(_semantic.builder.options.arch)
-                and _is_cann_92_or_newer(get_cann_version()) and max(m, n) <= 256
-                and ((a.dtype == tl.int8 and k % 128 == 0 and (transpose_b or n % 32 == 0)) or
-                     (a.dtype == tl.bfloat16 and transpose_b and k == 64))):
-            return lower_nz(a, b, acc, clear, m, k, n, transpose_b, _semantic)
     value = _semantic.builder.create_mmad_l1(a.handle, b.handle, acc.handle, clear.handle, m, k, n, transpose_b)
     if keep_l0c:
         value.set_attr("fixpipe_for_result_already_inserted", _semantic.builder.get_bool_attr(True))
