@@ -66,3 +66,15 @@ module {
     tt.return %value : tensor<8xf32>
   }
 }
+
+// CHECK-LABEL: tt.func public @aligned_alloc
+// CHECK: %[[BUF:.*]] = ttg.local_alloc {alignment = 1024 : i32} : () -> !ttg.memdesc<16xf32, #shared1, #smem, mutable>
+// CHECK: ttg.local_load %[[BUF]]
+module {
+  tt.func public @aligned_alloc() -> tensor<16xf32> {
+    %buf = tile.alloc {layout = 0 : i64, space = 7 : i64, tle.gpu_layout = #shared1, alignment = 1024 : i32}
+      : <[16], f32, shared>
+    %value = tile.to_tensor %buf : <[16], f32, shared> -> tensor<16xf32>
+    tt.return %value : tensor<16xf32>
+  }
+}
