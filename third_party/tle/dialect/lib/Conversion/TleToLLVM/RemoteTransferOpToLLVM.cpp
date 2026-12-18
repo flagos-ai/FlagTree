@@ -40,6 +40,12 @@ using namespace mlir::triton;
 
 enum class RemoteTransferKind { Put, Get };
 
+// AcqRel is the conservative order for the completion wait. The PPU proxy
+// flush ignores the order argument and spins on an acquire load of the FIFO
+// completed counter, but keeping AcqRel documents the required semantics if a
+// future provider consumes it.
+static constexpr int64_t kCompletionMemoryOrder = 4; // ACQ_REL
+
 static LLVM::LLVMFuncOp getOrInsertTransfer(ModuleOp module, MLIRContext *ctx,
                                             RemoteTransferKind kind) {
   const char *funcName =
@@ -61,6 +67,23 @@ static LLVM::LLVMFuncOp getOrInsertTransfer(ModuleOp module, MLIRContext *ctx,
   return func;
 }
 
+static LLVM::LLVMFuncOp getOrInsertFlush(ModuleOp module, MLIRContext *ctx) {
+  const char *funcName = "flagcxDevFlush";
+  if (auto func = module.lookupSymbol<LLVM::LLVMFuncOp>(funcName))
+    return func;
+
+  auto voidTy = LLVM::LLVMVoidType::get(ctx);
+  auto ptrTy = LLVM::LLVMPointerType::get(ctx);
+  auto i32Ty = IntegerType::get(ctx, 32);
+  auto funcTy =
+      LLVM::LLVMFunctionType::get(voidTy, {ptrTy, i32Ty, i32Ty, i32Ty}, false);
+  OpBuilder builder(module.getBodyRegion());
+  auto func =
+      builder.create<LLVM::LLVMFuncOp>(module.getLoc(), funcName, funcTy);
+  func.setLinkage(LLVM::Linkage::External);
+  return func;
+}
+
 static std::optional<int64_t> getConstantInt(Value value) {
   auto constant = value.getDefiningOp<arith::ConstantOp>();
   if (!constant)
@@ -71,15 +94,14 @@ static std::optional<int64_t> getConstantInt(Value value) {
   return integer.getInt();
 }
 
-static LogicalResult
-lowerRemoteTransfer(Location loc, Operation *op, Value srcHandle,
-                    Value dstHandle, Value commHandle, Value peer,
-                    Value srcOffset, Value dstOffset, Value nelems,
-                    int32_t contextId, int64_t elemBytes,
-                    tle::FlagCXTeamKind teamKind, tle::FlagCXCoopKind coopKind,
-                    tle::MemoryOrder order, RemoteTransferKind kind,
-                    std::optional<int64_t> constantNelems,
-                    ConversionPatternRewriter &rewriter) {
+static LogicalResult lowerRemoteTransfer(
+    Location loc, Operation *op, Value srcHandle, Value dstHandle,
+    Value commHandle, Value peer, Value srcOffset, Value dstOffset,
+    Value nelems, int32_t contextId, int64_t elemBytes,
+    tle::FlagCXTeamKind teamKind, tle::FlagCXCoopKind coopKind,
+    tle::MemoryOrder order, RemoteTransferKind kind,
+    std::optional<int64_t> constantNelems, bool waitForCompletion,
+    ConversionPatternRewriter &rewriter) {
   ModuleOp module = op->getParentOfType<ModuleOp>();
   if (!module)
     return rewriter.notifyMatchFailure(op, "expected a parent module");
@@ -136,13 +158,28 @@ lowerRemoteTransfer(Location loc, Operation *op, Value srcHandle,
                  isPut ? srcByteOffset : dstByteOffset, byteCount,
                  teamKindValue, peer, contextIdValue, coopKindValue, scope,
                  orderValue});
+
+  if (waitForCompletion) {
+    // The FlagCX proxy only enqueues the transfer; a flush drains the FIFO
+    // and spins until the completion counter covers this operation. For GET
+    // that makes the local destination readable; for PUT it retires the
+    // source buffer. Providers whose put/get are synchronous pay only an
+    // already-satisfied counter check.
+    LLVM::LLVMFuncOp flush = getOrInsertFlush(module, ctx);
+    Value completionOrder =
+        makeI32(static_cast<int32_t>(kCompletionMemoryOrder));
+    rewriter.create<LLVM::CallOp>(
+        loc, TypeRange{}, FlatSymbolRefAttr::get(flush),
+        ValueRange{comm, contextIdValue, coopKindValue, completionOrder});
+  }
   return success();
 }
 
 struct RemotePutOpConversion : public ConvertOpToLLVMPattern<tle::RemotePutOp> {
   RemotePutOpConversion(LLVMTypeConverter &typeConverter,
-                        PatternBenefit benefit)
-      : ConvertOpToLLVMPattern(typeConverter, benefit) {}
+                        PatternBenefit benefit, bool waitForCompletion)
+      : ConvertOpToLLVMPattern(typeConverter, benefit),
+        waitForCompletion(waitForCompletion) {}
 
   LogicalResult
   matchAndRewrite(tle::RemotePutOp op, OpAdaptor adaptor,
@@ -154,17 +191,21 @@ struct RemotePutOpConversion : public ConvertOpToLLVMPattern<tle::RemotePutOp> {
             static_cast<int32_t>(op.getContextIdAttr().getInt()),
             op.getElemBytesAttr().getInt(), op.getTeamKind(), op.getCoopKind(),
             op.getOrder(), RemoteTransferKind::Put,
-            getConstantInt(op.getNelems()), rewriter)))
+            getConstantInt(op.getNelems()), waitForCompletion, rewriter)))
       return failure();
     rewriter.eraseOp(op);
     return success();
   }
+
+private:
+  bool waitForCompletion;
 };
 
 struct RemoteGetOpConversion : public ConvertOpToLLVMPattern<tle::RemoteGetOp> {
   RemoteGetOpConversion(LLVMTypeConverter &typeConverter,
-                        PatternBenefit benefit)
-      : ConvertOpToLLVMPattern(typeConverter, benefit) {}
+                        PatternBenefit benefit, bool waitForCompletion)
+      : ConvertOpToLLVMPattern(typeConverter, benefit),
+        waitForCompletion(waitForCompletion) {}
 
   LogicalResult
   matchAndRewrite(tle::RemoteGetOp op, OpAdaptor adaptor,
@@ -176,18 +217,21 @@ struct RemoteGetOpConversion : public ConvertOpToLLVMPattern<tle::RemoteGetOp> {
             static_cast<int32_t>(op.getContextIdAttr().getInt()),
             op.getElemBytesAttr().getInt(), op.getTeamKind(), op.getCoopKind(),
             op.getOrder(), RemoteTransferKind::Get,
-            getConstantInt(op.getNelems()), rewriter)))
+            getConstantInt(op.getNelems()), waitForCompletion, rewriter)))
       return failure();
     rewriter.eraseOp(op);
     return success();
   }
+
+private:
+  bool waitForCompletion;
 };
 
 } // namespace
 
 void mlir::triton::tle::populateRemoteTransferOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
-    PatternBenefit benefit) {
-  patterns.add<RemotePutOpConversion, RemoteGetOpConversion>(typeConverter,
-                                                             benefit);
+    PatternBenefit benefit, bool waitForCompletion) {
+  patterns.add<RemotePutOpConversion, RemoteGetOpConversion>(
+      typeConverter, benefit, waitForCompletion);
 }

@@ -4,10 +4,14 @@ TLE_SUPPORTED_PRIMITIVES = [
     "raw.call_smem",
 
     ## TLE-Lite
+    "shard_id",
+    "remote",
+    "signal",
+    "signal_wait",
+    "distributed_barrier",
     "load",
     "extract_tile",
     "insert_tile",
-    "distributed_barrier",  # listed, but rejected at compile time by reject_unsupported_tle
     "cumsum",
     "pipe",
     "pipe.reader",
