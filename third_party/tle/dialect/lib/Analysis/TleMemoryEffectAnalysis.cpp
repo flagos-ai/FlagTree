@@ -169,6 +169,8 @@ static bool hasDirectSharedRead(Operation *op) {
 }
 
 static bool hasDirectSharedWrite(Operation *op) {
+  if (isa<ExtractTileStoreOp>(op))
+    return true;
   if (auto store = dyn_cast<tt::StoreOp>(op))
     return isSharedPointerValue(store.getPtr());
   if (auto tmaCopy = dyn_cast<ttg::TMACopyOp>(op))
@@ -178,6 +180,8 @@ static bool hasDirectSharedWrite(Operation *op) {
 }
 
 static std::optional<Value> getDirectSharedWriteMemDesc(Operation *op) {
+  if (auto extractStore = dyn_cast<ExtractTileStoreOp>(op))
+    return extractStore.getDst();
   if (auto localStore = dyn_cast<ttg::LocalStoreOp>(op))
     return localStore.getDst();
   if (auto asyncCopy = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(op))
