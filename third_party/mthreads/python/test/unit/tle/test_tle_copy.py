@@ -7,6 +7,7 @@ import triton.language as tl
 import triton.experimental.tle.language as tle
 from triton._C import libtriton
 from triton._C.libtriton import ir
+from triton._common_ir import ENABLED as COMMON_IR_ENABLED
 from triton.backends.compiler import Language
 from triton.compiler import ASTSource
 from triton.compiler.errors import CompilationError
@@ -38,6 +39,15 @@ def _normal_copy_roundtrip_kernel(src, dst, BLOCK: tl.constexpr):
     smem = tle.gpu.alloc((BLOCK, ), dtype=tl.float32, nv_mma_shared_layout=False)
     tle.gpu.copy(src + offsets, smem, (BLOCK, ))
     tle.gpu.copy(smem, dst + offsets, (BLOCK, ))
+
+
+@triton.jit
+def _masked_copy_roundtrip_kernel(src, dst, masked_dst, BLOCK: tl.constexpr, OTHER: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    smem = tle.gpu.alloc((BLOCK, ), dtype=tl.float32, nv_mma_shared_layout=False)
+    tle.gpu.copy(src + offsets, smem, (BLOCK, ), mask=offsets < 37, other=OTHER)
+    tle.gpu.copy(smem, dst + offsets, (BLOCK, ))
+    tle.gpu.copy(smem, masked_dst + offsets, (BLOCK, ), mask=offsets < 53)
 
 
 @triton.jit
@@ -361,6 +371,31 @@ def test_tle_copy_normal_roundtrip_runtime():
     _normal_copy_roundtrip_kernel[(1, )](src, dst, BLOCK=block, num_warps=1)
 
     torch.testing.assert_close(dst.cpu(), src.cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.musa.is_available(), reason="MUSA device is not available")
+@pytest.mark.parametrize(
+    "other",
+    [
+        None,
+        pytest.param(
+            -7.0,
+            marks=pytest.mark.skipif(not COMMON_IR_ENABLED, reason="Native MUSA async copy only supports zero fill"),
+        ),
+    ],
+)
+def test_tle_copy_masked_roundtrip_runtime(other):
+    block = 64
+    src = torch.arange(1, block + 1, device="musa", dtype=torch.float32)
+    dst = torch.empty_like(src)
+    masked_dst = torch.full_like(src, 99.0)
+    _masked_copy_roundtrip_kernel[(1, )](src, dst, masked_dst, BLOCK=block, OTHER=other, num_warps=1)
+
+    expected = src.cpu()
+    expected[37:] = 0.0 if other is None else other
+    torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
+    expected[53:] = 99.0
+    torch.testing.assert_close(masked_dst.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.musa.is_available(), reason="MUSA device is not available")

@@ -14,11 +14,11 @@ namespace OpTrait {
 // corresponding trait classes. This avoids them being template
 // instantiated/duplicated.
 namespace impl {
-// IR construction limit, including temporary tensors describing node transfers.
-// MUSA/TLE node transfer fusion (when enabled) should retain the 2^20 limit for
-// surviving tensors before GPU lowering to guard register pressure and compile
-// time; this higher ceiling only covers transient IR used to describe
-// transfers.
+// IR construction limit, including temporary tensors describing remote
+// transfers. MUSA/TLE remote transfer fusion (when enabled) should retain the
+// 2^20 limit for surviving tensors before GPU lowering to guard register
+// pressure and compile time; this higher ceiling only covers transient IR used
+// to describe transfers.
 int constexpr maxTensorNumElements = 33554432;
 
 LogicalResult verifyTensorSize(Operation *op);
