@@ -5625,7 +5625,8 @@ struct XPUTLETritonStoreOpConversion
       if (masks.size() != llPtrs.size() || llVals.size() != llPtrs.size())
         return op.emitOpError("inconsistent masked LM store lane counts");
       for (unsigned i = 0; i < llPtrs.size(); ++i) {
-        if (!masks[i].getType().isInteger(1) || isa<VectorType>(llVals[i].getType()))
+        if (!masks[i].getType().isInteger(1) ||
+            isa<VectorType>(llVals[i].getType()))
           return op.emitOpError("masked LM stores require scalar lanes");
         emitGuardedDma(rewriter, loc, masks[i], [&]() {
           Value v = llVals[i];

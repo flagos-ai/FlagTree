@@ -956,7 +956,8 @@ struct TritonXPUTLECoreTilingPass
         if (!ty || ty.getEncoding() == layout)
           continue;
         OpBuilder builder(st);
-        auto dst = RankedTensorType::get(ty.getShape(), ty.getElementType(), layout);
+        auto dst =
+            RankedTensorType::get(ty.getShape(), ty.getElementType(), layout);
         auto pred = builder.create<triton::xpu::ConvertLayoutOp>(
             st.getLoc(), dst, st.getMask());
         st.getMaskMutable().assign(pred.getResult());
