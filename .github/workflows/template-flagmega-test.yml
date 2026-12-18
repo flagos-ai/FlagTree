@@ -274,10 +274,13 @@ jobs:
           export "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP"
           candidate_revision=$(git rev-parse HEAD)
           cd third_party/flagmega
+          llama_status=0
           case "$BACKEND" in
             nvidia)
               models=(qwen3 qwen4)
               export DIST_DEV=1
+              FLAGTREE_TLE=1 python3 \
+                examples/01-llama3.2-1b/nvidia-h800-bf16/benchmark/random_weights_gate.py || llama_status=$?
               ;;
             amd) models=(qwen3) ;;
             ascend) models=(qwen4-ascend) ;;
@@ -286,3 +289,4 @@ jobs:
           python3 ci/run-performance-gates.py --model "${models[@]}" \
             --candidate-revision "$candidate_revision" \
             --candidate-flagmega "$(git rev-parse HEAD)"
+          exit "$llama_status"
