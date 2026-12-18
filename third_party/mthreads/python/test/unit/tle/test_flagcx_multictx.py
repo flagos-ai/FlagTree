@@ -154,7 +154,7 @@ def test_direct_device_handles():
     meta, ttgir, llir = _compile(_direct, {"dst": "*fp32", "peer": "i32"}, ctx_a=a, ctx_b=b)
     assert meta["flagcx_handles"] == [8192, 0, 12288]
     kernel = SimpleNamespace(name="direct", metadata=SimpleNamespace(**meta))
-    assert flagcx_launch_args(kernel, {"b": b, "a": a}, []) == [8192, 4096, 12288]
+    assert flagcx_launch_args(kernel, {"b": b, "a": a}, []) == (8192, 4096, 12288)
     with pytest.raises(ValueError, match="shared FlagCX communicator"):
         flagcx_launch_args(kernel, {"b": DistributedRtContext(12288, 2048), "a": a}, [])
     for slot in (0, 2):

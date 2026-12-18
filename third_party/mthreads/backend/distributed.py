@@ -29,10 +29,10 @@ def flagcx_launch_args(kernel, bound_args, specialization):
 
     from triton.runtime._distributed import _collect_distributed_contexts, validate_remote_launch_bindings
 
-    validate_remote_launch_bindings(kernel, bound_args, specialization)
+    contexts = _collect_distributed_contexts(bound_args.values())
+    validate_remote_launch_bindings(kernel, bound_args, specialization, contexts=contexts)
     if not layout:
         raise RuntimeError(f"kernel {kernel.name!r} has no FlagCX handle layout. Clear the kernel cache and recompile.")
-    contexts = _collect_distributed_contexts(bound_args.values())
     first, expected_comm, *rest = layout
     # A rank query or barrier alone consumes only the communicator. Direct
     # device pointers alone carry no communicator operand in the IR.
@@ -43,7 +43,6 @@ def flagcx_launch_args(kernel, bound_args, specialization):
         raise RuntimeError(f"kernel {kernel.name!r} requires a matching FlagCX communicator")
 
     by_mem = {ctx[0]: ctx for ctx in contexts}
-    handles = []
     for mem in (first, *rest):
         ctx = by_mem.get(mem)
         if ctx is None:
@@ -52,9 +51,7 @@ def flagcx_launch_args(kernel, bound_args, specialization):
             expected_comm = ctx[1]
         if not expected_comm or ctx[1] != expected_comm:
             raise ValueError(f"kernel {kernel.name!r} requires a shared FlagCX communicator")
-        handles.append(ctx[0])
-    handles.insert(1, by_mem[first][1])
-    return handles
+    return (first, expected_comm, *rest)
 
 
 def flagcx_packages_detector() -> bool:
