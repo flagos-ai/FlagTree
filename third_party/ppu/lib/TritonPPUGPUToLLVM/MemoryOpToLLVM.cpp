@@ -165,6 +165,15 @@ bool hasProvenPackedI8AlignmentImpl(Value val, uint64_t requiredAlign,
     return hasProvenPackedI8AlignmentImpl(indexOp.getSrc(), requiredAlign,
                                           visited, sawAlloc);
   }
+  if (auto reshapeOp = val.getDefiningOp<MemDescReshapeOp>()) {
+    auto srcTy = reshapeOp.getSrc().getType();
+    auto dstTy = reshapeOp.getType();
+    if (srcTy.getAllocShape().take_back(srcTy.getRank()) != srcTy.getShape() ||
+        dstTy.getAllocShape().take_back(dstTy.getRank()) != dstTy.getShape())
+      return false;
+    return hasProvenPackedI8AlignmentImpl(reshapeOp.getSrc(), requiredAlign,
+                                          visited, sawAlloc);
+  }
   if (auto arg = dyn_cast<BlockArgument>(val)) {
     Block *owner = arg.getOwner();
     if (!owner || owner->hasNoPredecessors())
@@ -192,6 +201,15 @@ bool hasProvenPackedI8Alignment(Value memDescVal, MemDescType memDescType,
       memDescType.getAllocShape().size() < memDescType.getShape().size() ||
       memDescType.getAllocShape().size() - memDescType.getShape().size() > 1)
     return false;
+  if (auto paddedEnc =
+          dyn_cast<PaddedSharedEncodingAttr>(memDescType.getEncoding())) {
+    auto isAligned = [requiredAlign](unsigned v) {
+      return (v % requiredAlign) == 0;
+    };
+    if (!llvm::all_of(paddedEnc.getIntervals(), isAligned) ||
+        !llvm::all_of(paddedEnc.getPaddings(), isAligned))
+      return false;
+  }
   if ((SharedMemoryObject::getMaskSpanOffsets(memDescType) &
        (requiredAlign - 1)) != 0)
     return false;
@@ -202,15 +220,19 @@ bool hasProvenPackedI8Alignment(Value memDescVal, MemDescType memDescType,
          sawAlloc;
 }
 
-// Both matrix loads and ordinary vectorized shared accesses can issue
-// word transactions. Use the same alignment proof before selecting either.
-bool requiresByteAccess(Value memDescVal, MemDescType memDescType,
-                        const ppu::TargetInfo &targetInfo) {
-  return targetInfo.getComputeCapability() == 80 &&
-         memDescType.getRank() == 2 &&
-         memDescType.getElementType().isInteger(8) &&
-         isa<SwizzledSharedEncodingAttr>(memDescType.getEncoding()) &&
-         !hasProvenPackedI8Alignment(memDescVal, memDescType);
+// Return the largest power-of-two byte alignment in {1, 2, 4, 8, 16} provably
+// guaranteed for an i8 shared-memory descriptor across all ranks and non-AIU
+// shared layouts, or std::nullopt when no i8 alignment cap applies.
+std::optional<uint64_t> getProvenI8SharedAlignment(Value memDescVal,
+                                                   MemDescType memDescType) {
+  if (!memDescType.getElementType().isInteger(8) ||
+      isa<PPUAIUSharedEncodingAttr>(memDescType.getEncoding()))
+    return std::nullopt;
+  for (uint64_t align : {16u, 8u, 4u, 2u}) {
+    if (hasProvenPackedI8Alignment(memDescVal, memDescType, align))
+      return align;
+  }
+  return 1u;
 }
 
 std::optional<PackedI8TransposePlan> matchPackedI8TransposeLayout(
@@ -340,8 +362,8 @@ LogicalResult lowerPackedI8SharedStore(
 }
 
 LogicalResult lowerLdStMatrix(
-    Location loc, const LinearLayout &regLayout, bool byteAccess,
-    MemDescType memDescType,
+    Location loc, const LinearLayout &regLayout,
+    std::optional<uint64_t> provenI8Align, MemDescType memDescType,
     SmallVector<Value> &vals, // Input for stmatrix, output for ldmatrix
     SharedMemoryObject smemObj, ConversionPatternRewriter &rewriter,
     const ppu::TargetInfo &targetInfo, const LLVMTypeConverter *typeConverter) {
@@ -353,12 +375,13 @@ LogicalResult lowerLdStMatrix(
     if (isStore) {
       auto newRegLayout = removeBroadcast.apply(regLayout);
       vals = removeBroadcast.apply(vals);
-      return lowerLdStMatrix(loc, newRegLayout, byteAccess, memDescType, vals,
-                             smemObj, rewriter, targetInfo, typeConverter);
+      return lowerLdStMatrix(loc, newRegLayout, provenI8Align, memDescType,
+                             vals, smemObj, rewriter, targetInfo,
+                             typeConverter);
     } else {
       auto newRegLayout = removeBroadcast.apply(regLayout);
       auto result =
-          lowerLdStMatrix(loc, newRegLayout, byteAccess, memDescType, vals,
+          lowerLdStMatrix(loc, newRegLayout, provenI8Align, memDescType, vals,
                           smemObj, rewriter, targetInfo, typeConverter);
       if (succeeded(result)) {
         vals = broadcastAs(vals, regLayout);
@@ -366,10 +389,14 @@ LogicalResult lowerLdStMatrix(
       return result;
     }
   }
-  if (isa<PaddedSharedEncodingAttr>(memDescType.getEncoding())) {
+  auto paddedEnc =
+      dyn_cast<PaddedSharedEncodingAttr>(memDescType.getEncoding());
+  bool capI8Vec = provenI8Align && *provenI8Align < 16;
+  if (paddedEnc && !capI8Vec) {
     return failure();
   }
-  auto memLayout = toLinearLayout(memDescType);
+  auto memLayout =
+      paddedEnc ? paddedEnc.getLinearComponent() : toLinearLayout(memDescType);
   auto cvt = regLayout.invertAndCompose(memLayout);
   auto kBlock = StringAttr::get(loc.getContext(), "block");
   auto maybeSublayout = cvt.quotient({kBlock});
@@ -381,28 +408,43 @@ LogicalResult lowerLdStMatrix(
   auto affineOffset = smemObj.getShmemOffset(loc, rewriter, memDescType);
   auto maskSpanAffineOffset = smemObj.getMaskSpanOffsets(memDescType);
   auto llvmElemTy = typeConverter->convertType(memDescType.getElementType());
-  if (byteAccess) {
+  if (isStore && (!provenI8Align || *provenI8Align >= 4) &&
+      succeeded(lowerPackedI8SharedStore(loc, regLayout, memDescType, vals,
+                                         smemBase, affineOffset, rewriter,
+                                         targetInfo)))
+    return success();
+  if (!paddedEnc && (!provenI8Align || *provenI8Align >= 16)) {
+    for (bool transpose : {false, true}) {
+      auto result = LLVM::PPU::lowerLdStMatrix(
+          loc, cvt, transpose, vals, smemBase, affineOffset,
+          maskSpanAffineOffset, llvmElemTy, rewriter, targetInfo);
+      if (succeeded(result)) {
+        return result;
+      }
+    }
+  }
+  if (capI8Vec) {
     // Generic lowering would infer vector width from the layout alone.
-    // Cap it at one byte even when registers hold adjacent elements.
-    auto loaded = lowerLdStShared(
-        loc, loc.getContext(), cvt, vals, llvmElemTy, smemBase,
-        [](Value offset) { return offset; }, affineOffset, maskSpanAffineOffset,
-        rewriter, targetInfo, /*maybeMaxVecElems=*/1);
+    // Cap it at the proven shared-memory alignment so wider misaligned
+    // transactions are never emitted.
+    int maxVecElems = static_cast<int>(*provenI8Align);
+    if (paddedEnc)
+      maxVecElems = std::min<int>(maxVecElems, paddedEnc.getMinInterval());
+    auto calcPaddedOffset = [&](Value smemOffset) -> Value {
+      if (!paddedEnc)
+        return smemOffset;
+      TritonLLVMOpBuilder b(loc, rewriter);
+      Value padOffset = emitPadding(loc, rewriter, paddedEnc, /*bitwidth=*/8,
+                                    smemOffset, /*offsetInBytes=*/true);
+      return b.add(smemOffset, padOffset).getResult();
+    };
+    auto loaded =
+        lowerLdStShared(loc, loc.getContext(), cvt, vals, llvmElemTy, smemBase,
+                        calcPaddedOffset, affineOffset, maskSpanAffineOffset,
+                        rewriter, targetInfo, /*maybeMaxVecElems=*/maxVecElems);
     if (!isStore)
       vals = std::move(loaded);
     return success();
-  }
-  if (isStore && succeeded(lowerPackedI8SharedStore(
-                     loc, regLayout, memDescType, vals, smemBase, affineOffset,
-                     rewriter, targetInfo)))
-    return success();
-  for (bool transpose : {false, true}) {
-    auto result = LLVM::PPU::lowerLdStMatrix(
-        loc, cvt, transpose, vals, smemBase, affineOffset, maskSpanAffineOffset,
-        llvmElemTy, rewriter, targetInfo);
-    if (succeeded(result)) {
-      return result;
-    }
   }
   return failure();
 }
@@ -456,13 +498,15 @@ LogicalResult lowerPackedI8Transpose(Location loc, RankedTensorType tensorTy,
 
 LogicalResult lowerPPULdMatrix(
     Location loc, RankedTensorType tensorTy, MemDescType memDescType,
-    bool transpose, Value &src, // Output for ldmatrix
+    std::optional<uint64_t> provenI8Align, bool transpose,
+    Value &src, // Output for ldmatrix
     Value smemBase, Value affineOffset, Type llvmElemTy,
     ConversionPatternRewriter &rewriter, const ppu::TargetInfo &targetInfo,
     const LLVMTypeConverter *typeConverter,
     std::pair<size_t, Type> *const llvmOpCount = nullptr) {
   // Lower load via ppu.ldmatrix
-  if (!targetInfo.supportLdMatrix())
+  if (!targetInfo.supportLdMatrix() ||
+      isa<PaddedSharedEncodingAttr>(memDescType.getEncoding()))
     return failure();
 
   bool isPPU0010 = false;
@@ -496,6 +540,7 @@ LogicalResult lowerPPULdMatrix(
   // shuffles, pipelines TSM loads, and also supports Operand A and subslices.
   bool packedInt8Transpose = isPPU0010 && transpose && rank == 2 &&
                              tensorTy.getElementType().isInteger(8) &&
+                             (!provenI8Align || *provenI8Align >= 4) &&
                              shape[kOrder] >= 32 && shape[nonKOrder] >= 16;
   if (packedInt8Transpose &&
       succeeded(lowerPackedI8Transpose(loc, tensorTy, memDescType, src,
@@ -542,6 +587,11 @@ LogicalResult lowerPPULdMatrix(
 
   bool Opb8bLdmatrix =
       isPPU0010 && bitwidth == 8 && dotEnc.getOpIdx() == 1 && transpose;
+
+  // Legacy ppu.ldmatrix issues 8-byte (b32x2) loads for Opb8bLdmatrix and
+  // 16-byte (b32x4) loads for non-transposed i8 operands.
+  if (provenI8Align && *provenI8Align < (Opb8bLdmatrix ? 8u : 16u))
+    return failure();
 
   // Inter block stmatrix is not supported
   if (cvt.hasInDim(kBlock))
@@ -745,17 +795,18 @@ public:
       }
     }
 
-    // The legacy operand-B ldmatrix path also requires an aligned base.
-    bool byteAccess = requiresByteAccess(op.getSrc(), memDescType, targetInfo);
-    if (!byteAccess) {
+    // Prove i8 shared-memory alignment before selecting matrix or wide loads.
+    std::optional<uint64_t> provenI8Align =
+        getProvenI8SharedAlignment(op.getSrc(), memDescType);
+    if (!provenI8Align || *provenI8Align >= 4) {
       Value affineOffset =
           smemObj.getShmemOffset(op.getLoc(), rewriter, memDescType);
       for (bool transpose : {false, true}) {
         Value val;
         if (succeeded(lowerPPULdMatrix(op.getLoc(), dstTy, memDescType,
-                                       transpose, val, smemBase, affineOffset,
-                                       llvmElemTy, rewriter, targetInfo,
-                                       getTypeConverter()))) {
+                                       provenI8Align, transpose, val, smemBase,
+                                       affineOffset, llvmElemTy, rewriter,
+                                       targetInfo, getTypeConverter()))) {
           rewriter.replaceOp(op, val);
           return success();
         }
@@ -765,9 +816,9 @@ public:
     auto *typeConverter = getTypeConverter();
     llvm::SmallVector<Value> values;
     auto regLayout = toLinearLayout(dstTy);
-    auto result =
-        lowerLdStMatrix(op.getLoc(), regLayout, byteAccess, memDescType, values,
-                        smemObj, rewriter, targetInfo, getTypeConverter());
+    auto result = lowerLdStMatrix(op.getLoc(), regLayout, provenI8Align,
+                                  memDescType, values, smemObj, rewriter,
+                                  targetInfo, getTypeConverter());
     if (failed(result)) {
       return failure();
     }
@@ -924,11 +975,11 @@ struct LocalAllocOpConversion
 
     auto regLayout = toLinearLayout(regTy);
     auto values = unpackLLElements(op.getLoc(), adaptor.getSrc(), rewriter);
-    bool byteAccess =
-        requiresByteAccess(op.getResult(), memDescType, targetInfo);
-    auto result =
-        lowerLdStMatrix(op.getLoc(), regLayout, byteAccess, memDescType, values,
-                        smemObj, rewriter, targetInfo, getTypeConverter());
+    std::optional<uint64_t> provenI8Align =
+        getProvenI8SharedAlignment(op.getResult(), memDescType);
+    auto result = lowerLdStMatrix(op.getLoc(), regLayout, provenI8Align,
+                                  memDescType, values, smemObj, rewriter,
+                                  targetInfo, getTypeConverter());
     if (failed(result)) {
       return failure();
     }
@@ -962,10 +1013,11 @@ struct LocalStoreOpConversion
 
     auto regLayout = toLinearLayout(srcTy);
     auto values = unpackLLElements(op.getLoc(), adaptor.getSrc(), rewriter);
-    bool byteAccess = requiresByteAccess(op.getDst(), memDescType, targetInfo);
-    auto result =
-        lowerLdStMatrix(op.getLoc(), regLayout, byteAccess, memDescType, values,
-                        smemObj, rewriter, targetInfo, getTypeConverter());
+    std::optional<uint64_t> provenI8Align =
+        getProvenI8SharedAlignment(op.getDst(), memDescType);
+    auto result = lowerLdStMatrix(op.getLoc(), regLayout, provenI8Align,
+                                  memDescType, values, smemObj, rewriter,
+                                  targetInfo, getTypeConverter());
     if (failed(result)) {
       return failure();
     }

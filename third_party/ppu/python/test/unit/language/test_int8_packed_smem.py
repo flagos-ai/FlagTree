@@ -28,7 +28,13 @@ def _ppu_sdk_available():
     return bool(os.environ.get("PPU_SDK") or os.environ.get("PPU_HOME") or shutil.which("ppu-llc"))
 
 
-def _lower_ttgir_to_llvm(ttgir_src: str, capability: int = 80, *, check_odd_base: bool = False) -> str:
+def _lower_ttgir_to_llvm(
+    ttgir_src: str,
+    capability: int = 80,
+    *,
+    check_odd_base: bool = False,
+    check_alloc_offset_mod: tuple[int, int] | None = None,
+) -> str:
     ctx = ir.context()
     ir.load_dialects(ctx)
     ppu.load_dialects(ctx)
@@ -42,12 +48,24 @@ def _lower_ttgir_to_llvm(ttgir_src: str, capability: int = 80, *, check_odd_base
         pm.enable_debug()
         passes.convert.add_scf_to_cf(pm)
         ppu.passes.ttgpuir.add_allocate_shared_memory_ppu(pm, capability)
-        if check_odd_base:
-            pm.run(mod, "check_odd_shared_base")
-            allocs = [line for line in str(mod).splitlines() if "ttg.local_alloc" in line and "alignment = 1 :" in line]
-            assert len(allocs) == 1, str(mod)
-            offset = re.search(r"allocation.offset = (\d+)", allocs[0])
-            assert offset and int(offset.group(1)) % 2 == 1, allocs[0]
+        if check_odd_base or check_alloc_offset_mod is not None:
+            pm.run(mod, "check_shared_base_offset")
+            if check_odd_base:
+                allocs = [
+                    line for line in str(mod).splitlines() if "ttg.local_alloc" in line and "alignment = 1 :" in line
+                ]
+                assert len(allocs) == 1, str(mod)
+                offset = re.search(r"allocation.offset = (\d+)", allocs[0])
+                assert offset and int(offset.group(1)) % 2 == 1, allocs[0]
+            if check_alloc_offset_mod is not None:
+                mod_base, expected_rem = check_alloc_offset_mod
+                allocs = [
+                    line for line in str(mod).splitlines()
+                    if "ttg.local_alloc" in line and "alignment =" in line and "#pad_shared" not in line
+                ]
+                assert len(allocs) == 1, str(mod)
+                offset = re.search(r"allocation.offset = (\d+)", allocs[0])
+                assert offset and int(offset.group(1)) % mod_base == expected_rem, allocs[0]
             pm = ir.pass_manager(ctx)
             pm.enable_debug()
         passes.ttgpuir.add_allocate_global_scratch_memory(pm)
@@ -99,35 +117,33 @@ def _make_store_ttgir(
     use_reinterpret: bool = False,
     target_cc: int = 80,
 ) -> str:
-    # Build a 32x64 tile with 4 warps (threadsPerWarp=[4, 8] or [8, 4]) where
-    # register bits 0..1 span rows (stride 64 -> >= 4) and lane bits
-    # [lane_start, lane_start+1] span contiguous bytes along order[0].
+    # Build a 32x64 tile with 4 warps where register bits 0..1 span the outer
+    # shared-memory dimension (byte stride >= 4) and lane bits
+    # [lane_start, lane_start+1] span contiguous bytes along shared order[0].
     if order == [1, 0]:
+        # Row-major shared memory (order=[1, 0]): contiguous bytes along dim 1.
         if lane_start == 2:
-            # lane[0..1] -> rows 0..3, lane[2..3] -> cols 0..3, lane[4] -> row 4
-            # reg[0..1] -> rows 8, 16 (stride >= 4)
+            # Blocked order=[0, 1] places dim 0 in reg[0..1]=([1,0],[2,0]) and
+            # lane[0..1]=([4,0],[8,0]), leaving lane[2..4]=([0,1],[0,2],[0,4])
+            # so lane[2..3] map to contiguous column bytes 1 and 2.
             store_enc = "#ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [4, 8], warpsPerCTA = [2, 2], order = [0, 1]}>"
-            # Wait: let's express exact lane bits with #ttg.blocked where:
-            # order=[0, 1], sizePerThread=[4, 1], threadsPerWarp=[4, 8] ->
-            #   reg[0..1] = [1,0],[2,0]
-            #   lane[0..1] = [4,0],[8,0], lane[2..4] = [0,1],[0,2],[0,4]  <-- lane[2..3] map to bytes 1,2!
         else:
-            # order=[1, 0], sizePerThread=[4, 1], threadsPerWarp=[4, 8] ->
-            #   reg[0..1] = [1,0],[2,0]
-            #   lane[0..2] = [0,1],[0,2],[0,4] <-- lane[0..1] map to bytes 1,2!
+            # Blocked order=[1, 0] places dim 1 in lane[0..2]=([0,1],[0,2],[0,4])
+            # with reg[0..1]=([1,0],[2,0]) along dim 0, so lane[0..1] map to
+            # contiguous column bytes 1 and 2.
             store_enc = "#ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [4, 8], warpsPerCTA = [2, 2], order = [1, 0]}>"
         load_enc = "#ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [2, 2], order = [1, 0]}>"
     else:
         # Col-major shared memory (order=[0, 1]): contiguous bytes along dim 0.
         if lane_start == 2:
-            # order=[1, 0], sizePerThread=[1, 4], threadsPerWarp=[8, 4] ->
-            #   reg[0..1] = [0,1],[0,2]
-            #   lane[0..1] = [0,4],[0,8], lane[2..4] = [1,0],[2,0],[4,0] <-- lane[2..3] map to bytes 1,2!
+            # Blocked order=[1, 0] places dim 1 in reg[0..1]=([0,1],[0,2]) and
+            # lane[0..1]=([0,4],[0,8]), leaving lane[2..4]=([1,0],[2,0],[4,0])
+            # so lane[2..3] map to contiguous row bytes 1 and 2.
             store_enc = "#ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [8, 4], warpsPerCTA = [2, 2], order = [1, 0]}>"
         else:
-            # order=[0, 1], sizePerThread=[1, 4], threadsPerWarp=[8, 4] ->
-            #   reg[0..1] = [0,1],[0,2]
-            #   lane[0..2] = [1,0],[2,0],[4,0] <-- lane[0..1] map to bytes 1,2!
+            # Blocked order=[0, 1] places dim 0 in lane[0..2]=([1,0],[2,0],[4,0])
+            # with reg[0..1]=([0,1],[0,2]) along dim 1, so lane[0..1] map to
+            # contiguous row bytes 1 and 2.
             store_enc = "#ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [8, 4], warpsPerCTA = [2, 2], order = [0, 1]}>"
         load_enc = "#ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [8, 4], warpsPerCTA = [2, 2], order = [0, 1]}>"
 
@@ -865,3 +881,205 @@ def test_hw_staged_bf16_gemm_keeps_ppu_ldmatrix():
     assert "ppu.ldmatrix.sync.aligned." in kernel.asm["llir"]
     ref = a.cpu().float() @ b.cpu().float()
     torch.testing.assert_close(c.cpu(), ref, rtol=1e-2, atol=1e-2)
+
+
+# ============================================================================
+# Part 4: Rank-3 and PaddedShared INT8 shared-memory alignment fallback tests
+# ============================================================================
+
+
+def _ptr_block_3d_ir(prefix: str, ptr_arg: str, d0: int, d1: int, d2: int) -> str:
+    return f"""
+    %{prefix}_i0 = tt.make_range {{start = 0 : i32, end = {d0} : i32}} : tensor<{d0}xi32, #sl0>
+    %{prefix}_e0 = tt.expand_dims %{prefix}_i0 {{axis = 1 : i32}} : tensor<{d0}xi32, #sl0> -> tensor<{d0}x1xi32, #sl01>
+    %{prefix}_e00 = tt.expand_dims %{prefix}_e0 {{axis = 2 : i32}} : tensor<{d0}x1xi32, #sl01> -> tensor<{d0}x1x1xi32, #blk3d>
+    %{prefix}_s0 = arith.constant dense<{d1 * d2}> : tensor<{d0}x1x1xi32, #blk3d>
+    %{prefix}_m0 = arith.muli %{prefix}_e00, %{prefix}_s0 : tensor<{d0}x1x1xi32, #blk3d>
+    %{prefix}_b0 = tt.broadcast %{prefix}_m0 : tensor<{d0}x1x1xi32, #blk3d> -> tensor<{d0}x{d1}x{d2}xi32, #blk3d>
+    %{prefix}_i1 = tt.make_range {{start = 0 : i32, end = {d1} : i32}} : tensor<{d1}xi32, #sl1>
+    %{prefix}_e1 = tt.expand_dims %{prefix}_i1 {{axis = 0 : i32}} : tensor<{d1}xi32, #sl1> -> tensor<1x{d1}xi32, #sl10>
+    %{prefix}_e11 = tt.expand_dims %{prefix}_e1 {{axis = 2 : i32}} : tensor<1x{d1}xi32, #sl10> -> tensor<1x{d1}x1xi32, #blk3d>
+    %{prefix}_s1 = arith.constant dense<{d2}> : tensor<1x{d1}x1xi32, #blk3d>
+    %{prefix}_m1 = arith.muli %{prefix}_e11, %{prefix}_s1 : tensor<1x{d1}x1xi32, #blk3d>
+    %{prefix}_b1 = tt.broadcast %{prefix}_m1 : tensor<1x{d1}x1xi32, #blk3d> -> tensor<{d0}x{d1}x{d2}xi32, #blk3d>
+    %{prefix}_i2 = tt.make_range {{start = 0 : i32, end = {d2} : i32}} : tensor<{d2}xi32, #sl2>
+    %{prefix}_e2 = tt.expand_dims %{prefix}_i2 {{axis = 0 : i32}} : tensor<{d2}xi32, #sl2> -> tensor<1x{d2}xi32, #sl20>
+    %{prefix}_e22 = tt.expand_dims %{prefix}_e2 {{axis = 0 : i32}} : tensor<1x{d2}xi32, #sl20> -> tensor<1x1x{d2}xi32, #blk3d>
+    %{prefix}_b2 = tt.broadcast %{prefix}_e22 : tensor<1x1x{d2}xi32, #blk3d> -> tensor<{d0}x{d1}x{d2}xi32, #blk3d>
+    %{prefix}_a01 = arith.addi %{prefix}_b0, %{prefix}_b1 : tensor<{d0}x{d1}x{d2}xi32, #blk3d>
+    %{prefix}_off = arith.addi %{prefix}_a01, %{prefix}_b2 : tensor<{d0}x{d1}x{d2}xi32, #blk3d>
+    %{prefix}_spl = tt.splat {ptr_arg} : !tt.ptr<i8> -> tensor<{d0}x{d1}x{d2}x!tt.ptr<i8>, #blk3d>
+    %{prefix}_ptr = tt.addptr %{prefix}_spl, %{prefix}_off : tensor<{d0}x{d1}x{d2}x!tt.ptr<i8>, #blk3d>, tensor<{d0}x{d1}x{d2}xi32, #blk3d>
+    """
+
+
+def _make_rank3_i8_smem_ttgir(
+    alignment: int,
+    odd_prefix_alloc: bool,
+    target_cc: int = 80,
+) -> str:
+    pad_defs, prefix_ir, keep_pad_ir = _odd_base_reservation(odd_prefix_alloc)
+    return f"""
+    #blk3d = #ttg.blocked<{{sizePerThread = [1, 2, 8], threadsPerWarp = [1, 4, 8], warpsPerCTA = [2, 2, 1], order = [2, 1, 0]}}>
+    #sl01 = #ttg.slice<{{dim = 2, parent = #blk3d}}>
+    #sl0 = #ttg.slice<{{dim = 1, parent = #sl01}}>
+    #sl10 = #ttg.slice<{{dim = 2, parent = #blk3d}}>
+    #sl1 = #ttg.slice<{{dim = 0, parent = #sl10}}>
+    #sl20 = #ttg.slice<{{dim = 0, parent = #blk3d}}>
+    #sl2 = #ttg.slice<{{dim = 0, parent = #sl20}}>
+    #shared3d = #ttg.swizzled_shared<{{vec = 16, perPhase = 1, maxPhase = 4, order = [2, 1, 0]}}>
+    {pad_defs}
+    module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:{target_cc}", "ttg.threads-per-warp" = 32 : i32}} {{
+      tt.func public @rank3_i8_roundtrip(%x: !tt.ptr<i8>, %y: !tt.ptr<i8>) {{
+        {_ptr_block_3d_ir("x", "%x", 2, 16, 64)}
+        %val = tt.load %x_ptr : tensor<2x16x64x!tt.ptr<i8>, #blk3d>
+        {prefix_ir}
+        %buf = ttg.local_alloc %val {{alignment = {alignment} : i32}} : (tensor<2x16x64xi8, #blk3d>) -> !ttg.memdesc<2x16x64xi8, #shared3d, #ttg.shared_memory>
+        %out = ttg.local_load %buf : !ttg.memdesc<2x16x64xi8, #shared3d, #ttg.shared_memory> -> tensor<2x16x64xi8, #blk3d>
+        {_ptr_block_3d_ir("y", "%y", 2, 16, 64)}
+        tt.store %y_ptr, %out : tensor<2x16x64x!tt.ptr<i8>, #blk3d>
+        {keep_pad_ir}
+        tt.return
+      }}
+    }}
+    """
+
+
+def _make_padded_i8_smem_ttgir(pad: int, target_cc: int = 80) -> str:
+    return f"""
+    #blk = #ttg.blocked<{{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [2, 2], order = [1, 0]}}>
+    #sr = #ttg.slice<{{dim = 1, parent = #blk}}>
+    #sc = #ttg.slice<{{dim = 0, parent = #blk}}>
+    #padded = #ttg.padded_shared<[1024:+{pad}] {{order = [1, 0], shape = [32, 64]}}>
+    module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:{target_cc}", "ttg.threads-per-warp" = 32 : i32}} {{
+      tt.func public @padded_i8_roundtrip(%x: !tt.ptr<i8>, %y: !tt.ptr<i8>) {{
+        {_ptr_block_ir("x", "%x", 32, 64, "i8", "#blk", "#sr", "#sc")}
+        %val = tt.load %x_ptr : tensor<32x64x!tt.ptr<i8>, #blk>
+        %buf = ttg.local_alloc %val {{alignment = 16 : i32}} : (tensor<32x64xi8, #blk>) -> !ttg.memdesc<32x64xi8, #padded, #ttg.shared_memory>
+        %out = ttg.local_load %buf : !ttg.memdesc<32x64xi8, #padded, #ttg.shared_memory> -> tensor<32x64xi8, #blk>
+        {_ptr_block_ir("y", "%y", 32, 64, "i8", "#blk", "#sr", "#sc")}
+        tt.store %y_ptr, %out : tensor<32x64x!tt.ptr<i8>, #blk>
+        tt.return
+      }}
+    }}
+    """
+
+
+@pytest.mark.parametrize("target_cc", [80, 89])
+@pytest.mark.parametrize("alignment,odd_prefix,expected_align", [
+    (1, True, 1),
+    (4, True, 4),
+    (16, False, 8),
+])
+def test_ir_rank3_i8_shared_alignment_cap(target_cc, alignment, odd_prefix, expected_align):
+    ttgir = _make_rank3_i8_smem_ttgir(alignment, odd_prefix, target_cc=target_cc)
+    mod_check = (2, 1) if alignment == 1 else ((8, 4) if alignment == 4 else None)
+    llvm_ir = _lower_ttgir_to_llvm(ttgir, capability=target_cc, check_alloc_offset_mod=mod_check)
+    if expected_align == 1:
+        checks = """
+        CHECK-LABEL: llvm.func @rank3_i8_roundtrip
+        CHECK: llvm.store {{.*}} {alignment = 1 : i64} : vector<1xi8>, !llvm.ptr<3>
+        CHECK: llvm.load {{.*}} {alignment = 1 : i64} : !llvm.ptr<3> -> i8
+        CHECK-NOT: alignment = 8 : i64
+        CHECK-NOT: alignment = 4 : i64
+        """
+    elif expected_align == 4:
+        checks = """
+        CHECK-LABEL: llvm.func @rank3_i8_roundtrip
+        CHECK: llvm.store {{.*}} {alignment = 4 : i64} : vector<4xi8>, !llvm.ptr<3>
+        CHECK: llvm.load {{.*}} {alignment = 4 : i64} : !llvm.ptr<3> -> vector<4xi8>
+        CHECK-NOT: alignment = 8 : i64
+        """
+    else:
+        checks = """
+        CHECK-LABEL: llvm.func @rank3_i8_roundtrip
+        CHECK: llvm.store {{.*}} {alignment = 8 : i64} : vector<2xi32>, !llvm.ptr<3>
+        CHECK: llvm.load {{.*}} {alignment = 8 : i64} : !llvm.ptr<3> -> vector<2xi32>
+        """
+    run_filecheck("test_ir_rank3_i8_shared_alignment_cap", llvm_ir, checks)
+
+
+@pytest.mark.parametrize("target_cc", [80, 89])
+@pytest.mark.parametrize("pad,expected_align", [(1, 1), (16, 8)])
+def test_ir_padded_i8_shared_alignment_cap(target_cc, pad, expected_align):
+    ttgir = _make_padded_i8_smem_ttgir(pad, target_cc=target_cc)
+    llvm_ir = _lower_ttgir_to_llvm(ttgir, capability=target_cc)
+    if expected_align == 1:
+        checks = """
+        CHECK-LABEL: llvm.func @padded_i8_roundtrip
+        CHECK: llvm.store {{.*}} {alignment = 1 : i64} : vector<1xi8>, !llvm.ptr<3>
+        CHECK: llvm.load {{.*}} {alignment = 1 : i64} : !llvm.ptr<3> -> i8
+        CHECK-NOT: alignment = 8 : i64
+        CHECK-NOT: alignment = 4 : i64
+        """
+    else:
+        checks = """
+        CHECK-LABEL: llvm.func @padded_i8_roundtrip
+        CHECK: llvm.store {{.*}} {alignment = 8 : i64} : vector<2xi32>, !llvm.ptr<3>
+        CHECK: llvm.load {{.*}} {alignment = 8 : i64} : !llvm.ptr<3> -> vector<2xi32>
+        """
+    run_filecheck("test_ir_padded_i8_shared_alignment_cap", llvm_ir, checks)
+
+
+def _assert_llir_smem_access_width(llir: str, expected_align: int) -> None:
+    store_types = []
+    load_types = []
+    for line in llir.splitlines():
+        if "ptr addrspace(3)" not in line:
+            continue
+        m = re.search(r"\bstore\s+(?:volatile\s+)?(<[^>]+>|[a-z]\w*)\s+.*,\s*ptr addrspace\(3\)", line)
+        if m:
+            store_types.append(m.group(1))
+        m = re.search(r"\bload\s+(?:volatile\s+)?(<[^>]+>|[a-z]\w*),\s*ptr addrspace\(3\)", line)
+        if m:
+            load_types.append(m.group(1))
+    assert store_types and load_types, llir
+
+    def _type_bytes(ty: str) -> int:
+        m = re.fullmatch(r"<(\d+)\s+x\s+i(\d+)>", ty)
+        if m:
+            return int(m.group(1)) * int(m.group(2)) // 8
+        m = re.fullmatch(r"i(\d+)", ty)
+        if m:
+            return int(m.group(1)) // 8
+        raise AssertionError(f"Unexpected shared-memory LLVM type: {ty}")
+
+    store_widths = {_type_bytes(ty) for ty in store_types}
+    load_widths = {_type_bytes(ty) for ty in load_types}
+    assert max(store_widths) <= expected_align, f"store widths {store_widths} exceed {expected_align}"
+    assert max(load_widths) <= expected_align, f"load widths {load_widths} exceed {expected_align}"
+    assert expected_align in store_widths, f"expected {expected_align}-byte store in {store_widths}"
+    assert re.search(rf"store .*, ptr addrspace\(3\).*align {expected_align}\b", llir)
+    assert re.search(rf"load .*, ptr addrspace\(3\).*align {expected_align}\b", llir)
+
+
+@pytest.mark.skipif(not (_ppu_sdk_available() and _is_ppu_target()), reason="requires PPU hardware and SDK")
+@pytest.mark.parametrize("alignment,odd_prefix,expected_align", [(1, True, 1), (4, True, 4), (16, False, 8)])
+def test_hw_rank3_i8_shared_alignment_bit_exact(tmp_path, alignment, odd_prefix, expected_align):
+    ttgir = _make_rank3_i8_smem_ttgir(alignment, odd_prefix, target_cc=80)
+    mod_check = (2, 1) if alignment == 1 else ((8, 4) if alignment == 4 else None)
+    _lower_ttgir_to_llvm(ttgir, capability=80, check_alloc_offset_mod=mod_check)
+    path = tmp_path / "rank3_i8.ttgir"
+    path.write_text(ttgir)
+    src = _all_byte_pattern_i8((2, 16, 64), "cuda")
+    dst = torch.empty_like(src)
+    kernel = triton.compile(str(path))
+    _assert_llir_smem_access_width(kernel.asm["llir"], expected_align)
+    kernel[(1, 1, 1)](src, dst)
+    torch.cuda.synchronize()
+    assert torch.equal(src.cpu(), dst.cpu())
+
+
+@pytest.mark.skipif(not (_ppu_sdk_available() and _is_ppu_target()), reason="requires PPU hardware and SDK")
+@pytest.mark.parametrize("pad,expected_align", [(1, 1), (16, 8)])
+def test_hw_padded_i8_shared_alignment_bit_exact(tmp_path, pad, expected_align):
+    ttgir = _make_padded_i8_smem_ttgir(pad, target_cc=80)
+    path = tmp_path / "padded_i8.ttgir"
+    path.write_text(ttgir)
+    src = _all_byte_pattern_i8((32, 64), "cuda")
+    dst = torch.empty_like(src)
+    kernel = triton.compile(str(path))
+    _assert_llir_smem_access_width(kernel.asm["llir"], expected_align)
+    kernel[(1, 1, 1)](src, dst)
+    torch.cuda.synchronize()
+    assert torch.equal(src.cpu(), dst.cpu())
