@@ -4,6 +4,20 @@ import tempfile
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "interpreter: indicate whether interpreter supports the test")
+    try:
+        import pytest_forked
+    except ImportError:
+        return
+    original = pytest_forked.serialize_report
+
+    def serialize_report(rep):
+        data = original(rep)
+        node = data.pop("_id", None)
+        if node is not None:
+            data["nodeid"] = str(node)
+        return data
+
+    pytest_forked.serialize_report = serialize_report
 
 
 def pytest_addoption(parser):

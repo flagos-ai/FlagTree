@@ -1,4 +1,5 @@
 import itertools
+import os
 
 import pytest
 import torch
@@ -116,19 +117,17 @@ def is_hip():
 )
 def test_op(BLOCK_M, BLOCK_N, BLOCK_K, SPLIT_K, NWARP, NSTAGE, M, N, K, AT, BT, ADTYPE, BDTYPE, INPUT_PRECISION,
             F8_FASTACCUM, ACC_DTYPE, OUTPUT_DTYPE):
-    if (AT or BT):
-        pytest.skip("skip col-major for now")
     capability = torch.cuda.get_device_capability()
+    cc = capability[0] * 10 + capability[1]
     if is_corex():
-        if "float8e4b8" in ADTYPE or "float8e4b8" in BDTYPE or "float8e5b16" in ADTYPE or "float8e5b16" in BDTYPE:
-            pytest.skip("FNUZ float8 dtypes are not enabled on ivcore11 yet")
-        if "float8e4b15" in ADTYPE or "float8e4b15" in BDTYPE:
-            pytest.skip("float8e4b15 is not supported on Iluvatar")
-        # Iluvatar TCU requires both operands to share the same dtype; mixed
-        # precision (e.g. int8/bfloat16, float16/int8, bfloat16/float32) is not
-        # supported. This subsumes the specific pairs skipped by the v3.2 pick.
-        if ADTYPE != BDTYPE:
-            pytest.skip("Iluvatar devices do not support mixed-precision matmul for now")
+        if (ADTYPE == "int8" and BDTYPE == "bfloat16") or (ADTYPE == "float16" and BDTYPE == "int8"):
+            pytest.skip("Iluvatar devices do not support this for now")
+        if "float8e4b15" in (ADTYPE, BDTYPE):
+            pytest.skip("Iluvatar backend skips float8e4b15 until PyTorch exposes the dtype.")
+        if cc == 80:
+            os.environ["TRITON_STORE_STP"] = "off"
+            if "float16" in ADTYPE + BDTYPE and "float32" in ADTYPE + BDTYPE:
+                pytest.skip("Do not support fp16/bf16 and fp32 mixed-precision on QS for now")
     else:
         if capability[0] < 7:
             pytest.skip("Only test tl.dot() on devices with sm >= 70")

@@ -45,7 +45,8 @@ from __future__ import annotations
 
 import os
 import math
-from typing import Any, Dict, List, Optional, Tuple
+from collections import deque
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
 
 from triton.flagtune._dependencies import require_optional_dependency
 from triton.flagtune.core.interfaces import BenchmarkFn, ConfigProposer
@@ -59,6 +60,9 @@ from triton.flagtune.runtime.errors import (
     flagtune_error_boundary,
     flagtune_errors,
 )
+
+if TYPE_CHECKING:
+    from triton.runtime.autotuner import Config
 
 np = require_optional_dependency(
     "numpy",
@@ -282,6 +286,41 @@ def make_config_proposer(
         return _best_from_history(history, fields, top_k)
 
     return propose
+
+
+def rank_runtime_configs(
+    proposer: ConfigProposer,
+    variant: VariantInfo,
+    shape: Dict[str, Any],
+    configs: Iterable[Config],
+    meta: Dict[str, Any],
+) -> List[Config]:
+    """Select at most FLAGTUNE_TOP_K original configs for Triton to benchmark.
+
+    Visit model parameter groups in rank order, taking one original config
+    per group each round. Within a group, preserve the caller's input order.
+    """
+    fields = variant.param_names
+    originals = {}
+    records = []
+    for config in configs:
+        record = _strip_config(config.all_kwargs(), fields)
+        key = variant.param_space.config_key(record)
+        if key not in originals:
+            originals[key] = deque()
+            records.append(record)
+        originals[key].append(config)
+
+    ranked = proposer(None, shape, records, meta)
+    groups = deque(originals[variant.param_space.config_key(record)] for record in ranked)
+    selected = []
+    limit = _top_k()
+    while groups and len(selected) < limit:
+        group = groups.popleft()
+        selected.append(group.popleft())
+        if group:
+            groups.append(group)
+    return selected
 
 
 def _benchmark_candidate(fn, config):

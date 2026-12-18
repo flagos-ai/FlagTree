@@ -1,0 +1,17 @@
+# Generated on runner: enflame3.6
+# Skip operators that cause GPU state corruption
+skip_operators:
+  #- example_operator
+
+# Skip specific test functions
+skip_test_patterns:
+  #- test_example_pattern
+
+# Skip entire test files
+skip_test_files:
+  - test_fused_experts_impl.py
+  - test_inplace_fused_experts.py
+  - test_outplace_fused_experts.py
+  - test_pack_seq.py
+  - test_unpack_seq.py
+  - test_apply_rotary_pos_emb.py

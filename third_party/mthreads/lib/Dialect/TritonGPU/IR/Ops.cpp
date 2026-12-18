@@ -285,8 +285,7 @@ struct CanonicalizeConvertFromLocalStore
     if (!convert)
       return failure();
 #endif // __TLE__
-    rewriter.replaceOpWithNewOp<triton::gpu::LocalStoreOp>(op, convert.getSrc(),
-                                                           op.getDst());
+    rewriter.modifyOpInPlace(op, [&] { op->setOperand(0, convert.getSrc()); });
     return mlir::success();
   }
 };
