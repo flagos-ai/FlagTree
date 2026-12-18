@@ -165,6 +165,12 @@ createTLERawRegionByLLVMFunc(TritonOpBuilder &self, std::string_view text,
   module->walk([callLoc](Operation *op) {
     if (isa<UnknownLoc>(op->getLoc()))
       op->setLoc(callLoc);
+    auto fn = dyn_cast<LLVM::LLVMFuncOp>(op);
+    if (!fn || fn.isExternal())
+      return;
+    fn.setLinkage(LLVM::Linkage::Internal);
+    fn.setVisibility_(LLVM::Visibility::Default);
+    SymbolTable::setSymbolVisibility(fn, SymbolTable::Visibility::Private);
   });
 
   auto funcOpOrErr = tle::raw::cloneLLVMSymbolsAndLookupFunc(

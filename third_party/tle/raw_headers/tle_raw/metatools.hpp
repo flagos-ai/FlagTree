@@ -42,7 +42,7 @@ struct PrependImpl<T, L<U...>, V...> {
   using type = L<V..., U...>;
 };
 
-template <typename T, template <typename, T...> typename L, T... U, T... V>
+template <typename T, template <typename X, X...> typename L, T... U, T... V>
 struct PrependImpl<T, L<T, U...>, V...> {
   using type = L<T, V..., U...>;
 };
