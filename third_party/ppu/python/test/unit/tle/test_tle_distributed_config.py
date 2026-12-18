@@ -1,4 +1,4 @@
-"""Runtime configuration and FlagCX bundle consistency tests for PPU."""
+"""PPU FlagCX runtime/bundle configuration and shared dev_comm contract tests."""
 
 import hashlib
 import json
@@ -67,32 +67,30 @@ def clean_flagcx_env(monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
 
-def _config(monkeypatch, tmp_path, root):
+def _config(monkeypatch, root):
     monkeypatch.setenv("FLAGCX_MODULE_PATH", str(root))
-    return FlagcxRuntimeConfig(tmp_path / "backend")
+    return FlagcxRuntimeConfig()
 
 
-def test_import_does_not_set_vmm(monkeypatch):
+def test_import_does_not_set_vmm():
     env = {k: v for k, v in os.environ.items() if k != "FLAGCX_VMM_ENABLE"}
     result = subprocess.run([
-        sys.executable, "-c", "import os; import triton.backends.ppu.distributed; "
-        "print(os.environ.get('FLAGCX_VMM_ENABLE', '<unset>'))"
+        sys.executable, "-c",
+        "import os; import triton.backends.ppu.distributed; print(os.environ.get('FLAGCX_VMM_ENABLE', '<unset>'))"
     ], env=env, capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "<unset>"
 
 
 def test_apply_runtime_env_sets_ppu_default(monkeypatch, tmp_path):
-    root = _make_bundle(tmp_path / "bundle")
-    conf = _config(monkeypatch, tmp_path, root)
+    conf = _config(monkeypatch, _make_bundle(tmp_path / "bundle"))
     assert "FLAGCX_VMM_ENABLE" not in os.environ
     conf.apply_runtime_env()
     assert os.environ["FLAGCX_VMM_ENABLE"] == "0"
 
 
 def test_explicit_vmm_is_preserved(monkeypatch, tmp_path):
-    root = _make_bundle(tmp_path / "bundle")
-    conf = _config(monkeypatch, tmp_path, root)
+    conf = _config(monkeypatch, _make_bundle(tmp_path / "bundle"))
     monkeypatch.setenv("FLAGCX_VMM_ENABLE", "1")
     with pytest.warns(RuntimeWarning, match="FLAGCX_VMM_ENABLE=1"):
         conf.apply_runtime_env()
@@ -102,31 +100,33 @@ def test_explicit_vmm_is_preserved(monkeypatch, tmp_path):
 def test_symmetric_window_is_rejected(monkeypatch, tmp_path):
     root = _make_bundle(tmp_path / "bundle")
     monkeypatch.setenv("FLAGCX_PPU_WINDOW_FLAGS", "1")
-    conf = _config(monkeypatch, tmp_path, root)
     with pytest.raises(RuntimeError, match="symmetric FlagCX window"):
-        conf.apply_runtime_env()
+        _config(monkeypatch, root).apply_runtime_env()
 
 
-def test_bitcode_hash_mismatch_is_rejected(monkeypatch, tmp_path):
+def test_bundle_metadata_errors(monkeypatch, tmp_path):
     root = _make_bundle(tmp_path / "bundle")
-    conf = _config(monkeypatch, tmp_path, root)
+    conf = _config(monkeypatch, root)
     (root / "libflagcx_device.bc").write_bytes(b"replaced")
     with pytest.raises(RuntimeError, match="device_bitcode_sha256"):
         conf.validate_bundle()
 
-
-def test_unsupported_target_triple_is_rejected(monkeypatch, tmp_path):
-    root = _make_bundle(tmp_path / "bundle", target_triple="alippu")
-    conf = _config(monkeypatch, tmp_path, root)
+    root = _make_bundle(tmp_path / "triple", target_triple="alippu")
     with pytest.raises(RuntimeError, match="target triple"):
-        conf.validate_bundle()
+        _config(monkeypatch, root).validate_bundle()
 
-
-def test_missing_metadata_warns(monkeypatch, tmp_path):
-    root = _make_bundle(tmp_path / "bundle", write_metadata=False)
-    conf = _config(monkeypatch, tmp_path, root)
+    root = _make_bundle(tmp_path / "nometa", write_metadata=False)
     with pytest.warns(RuntimeWarning, match="no metadata.json"):
-        conf.validate_bundle()
+        _config(monkeypatch, root).validate_bundle()
+
+    first = _make_bundle(tmp_path / "first", commit="aaaa", bitcode=b"first-bitcode")
+    second = _make_bundle(tmp_path / "second", commit="bbbb", shared=b"second-shared")
+    monkeypatch.delenv("FLAGCX_MODULE_PATH")
+    monkeypatch.setenv("FLAGCX_BITCODE_PATH", str(first / "libflagcx_device.bc"))
+    monkeypatch.setenv("FLAGCX_LIB_PATH", str(second / "libflagcx.so"))
+    monkeypatch.setenv("FLAGCX_INCLUDE_PATH", str(_REAL_INCLUDE))
+    with pytest.raises(RuntimeError, match="bundle mismatch"):
+        FlagcxRuntimeConfig().validate_bundle()
 
 
 def test_extern_lib_content_is_part_of_the_cache_key(tmp_path):
@@ -138,12 +138,41 @@ def test_extern_lib_content_is_part_of_the_cache_key(tmp_path):
     assert first != second
 
 
-def test_mixed_bundle_roots_are_rejected(monkeypatch, tmp_path):
-    first = _make_bundle(tmp_path / "first", commit="aaaa", bitcode=b"first-bitcode")
-    second = _make_bundle(tmp_path / "second", commit="bbbb", shared=b"second-shared")
-    monkeypatch.setenv("FLAGCX_BITCODE_PATH", str(first / "libflagcx_device.bc"))
-    monkeypatch.setenv("FLAGCX_LIB_PATH", str(second / "libflagcx.so"))
-    monkeypatch.setenv("FLAGCX_INCLUDE_PATH", str(_REAL_INCLUDE))
-    conf = FlagcxRuntimeConfig(tmp_path / "backend")
-    with pytest.raises(RuntimeError, match="bundle mismatch"):
-        conf.validate_bundle()
+# --- shared dev_comm configuration contract --------------------------------
+
+_DEFAULTS = {
+    "barrier_count": 8,
+    "intra_barrier_count": 8,
+    "inter_barrier_count": 8,
+    "inter_signal_count": 16,
+    "inter_counter_count": 8,
+}
+_NODE_TRANSFER_ONLY = {
+    "barrier_count": 0,
+    "intra_barrier_count": 0,
+    "inter_barrier_count": 0,
+    "inter_signal_count": 0,
+    "inter_counter_count": 1,
+}
+
+
+def test_dev_comm_config_contract(monkeypatch):
+    from triton.experimental.tle.language import communication as comm
+
+    monkeypatch.setattr(comm, "_dev_comm_config", None)
+    requested = {name: None for name in _DEFAULTS}
+    assert comm._resolve_dev_comm_config(**requested) == _DEFAULTS
+
+    monkeypatch.setattr(comm, "_dev_comm_config", dict(_NODE_TRANSFER_ONLY))
+    # Omitted options reuse the layout fixed by the first buffer.
+    assert comm._resolve_dev_comm_config(**requested) == _NODE_TRANSFER_ONLY
+    explicit = {
+        "barrier_count": 0,
+        "intra_barrier_count": 0,
+        "inter_barrier_count": 0,
+        "inter_signal_count": 0,
+        "inter_counter_count": 1,
+    }
+    assert comm._resolve_dev_comm_config(**explicit) == _NODE_TRANSFER_ONLY
+    with pytest.raises(ValueError, match=r"inter_signal_count=16.*effective value 0"):
+        comm._resolve_dev_comm_config(**{**requested, "inter_signal_count": 16})

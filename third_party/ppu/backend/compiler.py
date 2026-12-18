@@ -26,7 +26,6 @@ try:
 except ImportError:
     tle = None
 from triton import knobs
-from triton.runtime._distributed import DistributedRtContext
 from .distributed import Distributed
 
 from dataclasses import dataclass
@@ -52,17 +51,17 @@ PPU_UNSUPPORTED_TLE_OPS = {
     "ttg.tma_copy": "tle.gpu.copy.tensor_descriptor",
 }
 
-# Remote pointers are lowered for intra-node device space (Phase 3) and, for
-# plain GET/PUT only, inter-node node space (Phase 6).  Node transfers use the
-# FlagCX proxy/FIFO transport plus an explicit completion flush; the BAREX
-# adaptor has no remote atomic, so node-space signal/notification stays gated.
+# Remote pointers are lowered for intra-node device space and, for plain
+# GET/PUT only, inter-node node space.  Node transfers use the FlagCX
+# proxy/FIFO transport plus an explicit completion flush; the BAREX adaptor
+# has no remote atomic, so node-space signal/notification stays gated.
 # Cluster and chiplet spaces have no PPU semantics.
 PPU_SUPPORTED_REMOTE_SPACES = {"device", "node"}
 PPU_FLAGCX_COOP_BLOCK = 2
 
-# Phase 5.1 supports the FlagCX team barrier for device and single-node world
-# spaces.  Phase 5.2 adds the global-scratch grid/grid_axis barrier.  Cluster
-# and submesh barriers stay gated.
+# FlagCX team barriers are supported for device and single-node world spaces;
+# grid/grid_axis use the global-scratch barrier.  Cluster and submesh barriers
+# stay gated.
 PPU_SUPPORTED_BARRIER_SPACES = {"device", "world"}
 PPU_GRID_BARRIER_KINDS = {"grid", "grid_axis"}
 # Mirrors create_dist_tensor(): 8 intra/inter barriers and 4 network contexts.
@@ -90,7 +89,7 @@ def _runtime_is_multi_node() -> bool:
     return world != local
 
 
-def reject_unsupported_tle(mod, multi_node=None, num_warps=None, num_ctas=1, cooperative_grid=False, lite_dist=False):
+def reject_unsupported_tle(mod, multi_node=None, num_warps=None, num_ctas=1, cooperative_grid=False):
     if multi_node is None:
         multi_node = _runtime_is_multi_node()
     features = set()
@@ -105,25 +104,27 @@ def reject_unsupported_tle(mod, multi_node=None, num_warps=None, num_ctas=1, coo
             space = op.get_str_attr("space")
             if space not in PPU_SUPPORTED_REMOTE_SPACES:
                 features.add(f"tle.remote(space={space!r})")
-            elif space == "node":
-                # Phase 6 opens plain GET/PUT only.  BAREX has no remote
-                # atomic (iputSignal is NULL), so a fused put+signal or a
-                # device-side remote notification has no completion path here.
+                return
+            # Node space and device-space copy mode are transfer markers that
+            # lower to fused remote_put/remote_get; direct device pointers do
+            # not carry context_id/coop_kind.
+            context_id = op.get_int_attr("context_id")
+            is_transfer = space == "node" or (space == "device" and context_id is not None)
+            if is_transfer:
+                # BAREX has no remote atomic (iputSignal is NULL), so only
+                # plain GET/PUT are available.
                 if not Distributed().is_available:
-                    features.add("tle.remote(space='node') (FlagCX disabled)")
-                context_id = op.get_int_attr("context_id")
+                    features.add(f"tle.remote(space={space!r}) (FlagCX disabled)")
                 if context_id is None or not 0 <= context_id < PPU_FLAGCX_CONTEXT_COUNT:
-                    features.add(f"tle.remote(space='node', context_id={context_id})")
+                    features.add(f"tle.remote(space={space!r}, context_id={context_id})")
                 # The fused copy is one contiguous range per call, which is
                 # what the BLOCK-cooperative FlagCX put/get implements.  Thread
                 # or warp cooperation would enqueue the same range once per
                 # thread/warp and duplicate the transfer.
                 coop_kind = op.get_int_attr("coop_kind")
                 if coop_kind != PPU_FLAGCX_COOP_BLOCK:
-                    features.add(f"tle.remote(space='node', coop_kind={coop_kind}) "
+                    features.add(f"tle.remote(space={space!r}, coop_kind={coop_kind}) "
                                  "(only 'block' is supported)")
-                if lite_dist:
-                    features.add("tle.remote(space='node') in lite mode")
             return
         if name == "tle.distributed_barrier":
             space = op.get_str_attr("space")
@@ -377,7 +378,6 @@ class HGGCOptions:
     sanitize_overflow: bool = True
     arch: str = None
     instrumentation_mode: str = ""
-    lite_dist: bool = False
     # Runtime topology participates in the cache key so a world-space kernel
     # compiled on a single node is never reused on a multi-node launch.
     dist_multi_node: bool = False
@@ -410,10 +410,6 @@ class HGGCOptions:
         extern_libs.update(Distributed().get_extern_libs())
 
         object.__setattr__(self, 'extern_libs', tuple(extern_libs.items()))
-        # Lite mode changes the kernel ABI (two implicit runtime pointers), so
-        # it must participate in the compile-cache key.  The JIT only enables
-        # it when FLAGTREE_LITE_DIST is set and a context has been created.
-        object.__setattr__(self, 'lite_dist', DistributedRtContext().is_lite_mode)
         object.__setattr__(self, 'dist_multi_node', _runtime_is_multi_node())
         object.__setattr__(self, 'tle_gate_version', PPU_TLE_GATE_VERSION)
         assert self.num_warps > 0 and (self.num_warps & (self.num_warps - 1)) == 0, \
@@ -532,7 +528,7 @@ class PPUBackend(BaseBackend):
     @staticmethod
     def make_ttir(mod, metadata, opt, capability):
         uses_grid_barrier = reject_unsupported_tle(mod, opt.dist_multi_node, opt.num_warps, opt.num_ctas,
-                                                   opt.launch_cooperative_grid, lite_dist=opt.lite_dist)
+                                                   opt.launch_cooperative_grid)
         # The TLE frontend sets launch_cooperative_grid while building TTIR,
         # after compile() snapshots options into metadata.  Re-publish it here
         # so the launcher actually uses HG_LAUNCH_ATTRIBUTE_COOPERATIVE.
@@ -572,8 +568,6 @@ class PPUBackend(BaseBackend):
             # Fuse remote transfer copies before conversion so pointer
             # provenance still refers to the original argument ordinals.
             tle.passes.add_fuse_remote_transfers(pm)
-            if opt.lite_dist:
-                tle.passes.add_params_for_distribution(pm)
         passes.ttir.add_convert_to_ttgpuir(pm, f"ppu:{capability}", opt.num_warps, 32, opt.num_ctas)
         if tle is not None:
             tle.raw_passes.add_tle_convert_arg_to_memdesc(pm)

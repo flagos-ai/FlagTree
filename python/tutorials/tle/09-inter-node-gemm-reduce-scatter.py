@@ -17,11 +17,7 @@ MASTER_ADDR must be reachable from all nodes; MASTER_PORT defaults to 29501.
 NPROC_PER_NODE defaults to gpu (one process per visible GPU).
 Set CUDA_VISIBLE_DEVICES externally to select GPUs.
 FLAGCX_IB_HCA is configured in the launch script.
-On devices without TMA (e.g., PPU) the GEMM and reduce-scatter automatically
-use the PPU AIU bulk tensor-load path (falling back to regular load/store when
-TLE_USE_AIU=0); TLE_USE_TMA=0/1 forces the choice. Single-node runs use
-NNODES=1 (the hierarchical node-transfer stage is skipped).
-Requires a matching FlagTree/FlagCX runtime and device bitcode.
+Requires SM90 or newer and matching FlagTree/FlagCX runtime and device bitcode.
 """
 
 from __future__ import annotations
@@ -53,37 +49,6 @@ validate_node_transfer_shape = _rs.validate_node_transfer_shape
 get_test_dtype = _rs.get_test_dtype
 _assert_close_on_all_ranks = _rs._assert_close_on_all_ranks
 RS_KERNEL_CONFIGS = _rs.KERNEL_CONFIGS
-tma_available = _rs.tma_available
-
-
-def aiu_available() -> bool:
-    """Return whether the PPU AIU async tile-load GEMM path can be used.
-
-    The PPU backend promotes ``tle.load(block_ptr, is_async=True)`` to the AIU
-    bulk tensor copy, which streams GEMM tiles without per-thread cp.async.
-    Set TLE_USE_AIU=0/1 to override the automatic choice.
-    """
-    override = os.environ.get("TLE_USE_AIU", "").strip().lower()
-    if override:
-        return override in ("1", "true", "yes", "on")
-    try:
-        from triton._flagtree_backend import FLAGTREE_BACKEND
-        if (FLAGTREE_BACKEND or "").lower() == "ppu":
-            return True
-    except Exception:
-        pass
-    try:
-        return "ppu" in type(triton.runtime.driver.active).__module__.lower()
-    except Exception:
-        return False
-
-
-def gemm_kernel_kind() -> str:
-    if tma_available():
-        return "tma"
-    if aiu_available():
-        return "aiu"
-    return "lds"
 
 
 @dataclasses.dataclass
@@ -284,219 +249,6 @@ def kernel_gemm_rs_producer_persistent(
             accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
 
-@triton.jit
-def _kernel_gemm_rs_producer_persistent_lds(
-    a_ptr,
-    b_ptr,
-    c_ptr,
-    M,
-    N,
-    K,
-    ready_ptr,
-    counter_ptr,
-    RANK: tl.constexpr,
-    LOCAL_WORLD_SIZE: tl.constexpr,
-    WORLD_SIZE: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    GROUP_M: tl.constexpr,
-    EPILOGUE_SUBTILE: tl.constexpr,
-    NUM_SMS: tl.constexpr,
-):
-    """Persistent GEMM producer using regular global loads/stores (no TMA).
-
-    Shape validation (``_validate_problem_size`` and the autotune filter)
-    guarantees that every tile is fully in bounds, so the loads and stores
-    below are deliberately unmasked.
-    """
-
-    start_pid = tl.program_id(0)
-    # Row strides are aligned to the validated tile sizes; help the compiler
-    # prove 16-byte vector alignment for the global loads and stores.
-    tl.assume(K % 8 == 0)
-    tl.assume(N % 8 == 0)
-    num_pid_m = tl.cdiv(M, BLOCK_M)
-    num_pid_n = tl.cdiv(N, BLOCK_N)
-    num_tiles = num_pid_m * num_pid_n
-    node_id = RANK // LOCAL_WORLD_SIZE
-    nnodes = WORLD_SIZE // LOCAL_WORLD_SIZE
-    M_per_rank = M // WORLD_SIZE
-    tiles_m_per_rank = M_per_rank // BLOCK_M
-    tiles_per_group = GROUP_M * num_pid_n
-    offs_m = tl.arange(0, BLOCK_M)
-    offs_n = tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, BLOCK_K)
-    offs_n_half = tl.arange(0, BLOCK_N // 2)
-
-    for tile_id in tl.range(start_pid, num_tiles, NUM_SMS, flatten=True):
-        group_id = tile_id // tiles_per_group
-        first_pid_m = group_id * GROUP_M
-        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
-        logical_pid_m = first_pid_m + tile_id % group_size_m
-        pid_n = (tile_id % tiles_per_group) // group_size_m
-        m_rank = logical_pid_m // tiles_m_per_rank
-        pid_m_intra_rank = logical_pid_m - m_rank * tiles_m_per_rank
-        m_node_id = m_rank // LOCAL_WORLD_SIZE
-        m_local_rank = m_rank % LOCAL_WORLD_SIZE
-        swizzle_m_node_id = (m_node_id + node_id + 1) % nnodes
-        swizzle_m_local_rank = (m_local_rank + RANK + 1) % LOCAL_WORLD_SIZE
-        swizzle_m_rank = (swizzle_m_node_id * LOCAL_WORLD_SIZE + swizzle_m_local_rank)
-        pid_m = swizzle_m_rank * tiles_m_per_rank + pid_m_intra_rank
-        offs_am = pid_m * BLOCK_M
-        offs_bn = pid_n * BLOCK_N
-
-        accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        a_ptrs = a_ptr + (offs_am + offs_m[:, None]) * K + offs_k[None, :]
-        b_ptrs = b_ptr + (offs_bn + offs_n[:, None]) * K + offs_k[None, :]
-        for k in range(0, K, BLOCK_K):
-            a = tl.load(a_ptrs + k)
-            b = tl.load(b_ptrs + k)
-            accumulator = tl.dot(a, b.T, accumulator)
-
-        if EPILOGUE_SUBTILE:
-            acc = tl.reshape(accumulator, (BLOCK_M, 2, BLOCK_N // 2))
-            acc = tl.permute(acc, (0, 2, 1))
-            acc0, acc1 = tl.split(acc)
-            c0 = acc0.to(c_ptr.dtype.element_ty)
-            c1 = acc1.to(c_ptr.dtype.element_ty)
-            c_base = c_ptr + (offs_am + offs_m[:, None]) * N + offs_bn
-            tl.store(c_base + offs_n_half[None, :], c0)
-            tl.store(c_base + BLOCK_N // 2 + offs_n_half[None, :], c1)
-        else:
-            c_ptrs = c_ptr + (offs_am + offs_m[:, None]) * N + offs_bn + offs_n[None, :]
-            tl.store(c_ptrs, accumulator.to(c_ptr.dtype.element_ty))
-
-        counter_start = offs_am // M_per_rank
-        counter_end = (offs_am + BLOCK_M - 1) // M_per_rank
-        counter_end = min(counter_end, WORLD_SIZE - 1)
-        tiled_n = tl.cdiv(N, BLOCK_N)
-
-        for counter_id in range(counter_start, counter_end + 1):
-            m_start = M_per_rank * counter_id
-            m_end = M_per_rank * (counter_id + 1) - 1
-            tiled_m_start = m_start // BLOCK_M
-            tiled_m_end = m_end // BLOCK_M
-            tiled_m_size = tiled_m_end - tiled_m_start + 1
-
-            # Ordering: the regular stores above precede this release.
-            prior = tl.atomic_add(counter_ptr + counter_id, 1, sem="acq_rel", scope="gpu")
-
-            if prior == tiled_m_size * tiled_n - 1:
-                tl.atomic_xchg(ready_ptr + counter_id, 1, sem="release", scope="gpu")
-
-
-@triton.jit
-def _kernel_gemm_rs_producer_aiu(
-    a_ptr,
-    b_ptr,
-    c_ptr,
-    M,
-    N,
-    K,
-    ready_ptr,
-    counter_ptr,
-    RANK: tl.constexpr,
-    LOCAL_WORLD_SIZE: tl.constexpr,
-    WORLD_SIZE: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    GROUP_M: tl.constexpr,
-    EPILOGUE_SUBTILE: tl.constexpr,
-):
-    """GEMM producer using PPU AIU bulk tensor loads (one CTA per output tile).
-
-    ``tle.load(block_ptr, is_async=True)`` lowers to
-    ``ppu.cp.async.aiu.bulk.tensor`` on PPU, which streams 2D tiles directly
-    into shared memory.  A non-persistent grid lets the hardware scheduler
-    keep several CTAs resident per SM, exposing enough warps to hide the
-    copy and MMA latencies.  Shape validation guarantees the tiles fit.
-    """
-
-    pid = tl.program_id(0)
-    num_pid_m = tl.cdiv(M, BLOCK_M)
-    num_pid_n = tl.cdiv(N, BLOCK_N)
-    tiles_per_group = GROUP_M * num_pid_n
-    group_id = pid // tiles_per_group
-    first_pid_m = group_id * GROUP_M
-    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
-    logical_pid_m = first_pid_m + pid % group_size_m
-    pid_n = (pid % tiles_per_group) // group_size_m
-
-    node_id = RANK // LOCAL_WORLD_SIZE
-    nnodes = WORLD_SIZE // LOCAL_WORLD_SIZE
-    M_per_rank = M // WORLD_SIZE
-    tiles_m_per_rank = M_per_rank // BLOCK_M
-    m_rank = logical_pid_m // tiles_m_per_rank
-    pid_m_intra_rank = logical_pid_m - m_rank * tiles_m_per_rank
-    m_node_id = m_rank // LOCAL_WORLD_SIZE
-    m_local_rank = m_rank % LOCAL_WORLD_SIZE
-    swizzle_m_node_id = (m_node_id + node_id + 1) % nnodes
-    swizzle_m_local_rank = (m_local_rank + RANK + 1) % LOCAL_WORLD_SIZE
-    swizzle_m_rank = swizzle_m_node_id * LOCAL_WORLD_SIZE + swizzle_m_local_rank
-    pid_m = swizzle_m_rank * tiles_m_per_rank + pid_m_intra_rank
-    offs_am = pid_m * BLOCK_M
-    offs_bn = pid_n * BLOCK_N
-
-    a_bp = tl.make_block_ptr(
-        a_ptr,
-        shape=(M, K),
-        strides=(K, 1),
-        offsets=(offs_am, 0),
-        block_shape=(BLOCK_M, BLOCK_K),
-        order=(1, 0),
-    )
-    # b is stored row-major [N, K]; view it as logical [K, N] with dim 0
-    # contiguous so the bulk copy transposes the tile for the dot operand.
-    b_bp = tl.make_block_ptr(
-        b_ptr,
-        shape=(K, N),
-        strides=(1, K),
-        offsets=(0, offs_bn),
-        block_shape=(BLOCK_K, BLOCK_N),
-        order=(0, 1),
-    )
-
-    accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for _ in range(0, K, BLOCK_K):
-        a = tle.load(a_bp, is_async=True)
-        b = tle.load(b_bp, is_async=True)
-        accumulator = tl.dot(a, b, accumulator)
-        a_bp = tl.advance(a_bp, (0, BLOCK_K))
-        b_bp = tl.advance(b_bp, (BLOCK_K, 0))
-
-    offs_m = tl.arange(0, BLOCK_M)
-    offs_n = tl.arange(0, BLOCK_N)
-    if EPILOGUE_SUBTILE:
-        acc = tl.reshape(accumulator, (BLOCK_M, 2, BLOCK_N // 2))
-        acc = tl.permute(acc, (0, 2, 1))
-        acc0, acc1 = tl.split(acc)
-        c0 = acc0.to(c_ptr.dtype.element_ty)
-        c1 = acc1.to(c_ptr.dtype.element_ty)
-        c_base = c_ptr + (offs_am + offs_m[:, None]) * N + offs_bn
-        offs_n_half = tl.arange(0, BLOCK_N // 2)
-        tl.store(c_base + offs_n_half[None, :], c0, cache_modifier=".cg")
-        tl.store(c_base + BLOCK_N // 2 + offs_n_half[None, :], c1, cache_modifier=".cg")
-    else:
-        c_ptrs = c_ptr + (offs_am + offs_m[:, None]) * N + offs_bn + offs_n[None, :]
-        tl.store(c_ptrs, accumulator.to(c_ptr.dtype.element_ty), cache_modifier=".cg")
-
-    counter_start = offs_am // M_per_rank
-    counter_end = min((offs_am + BLOCK_M - 1) // M_per_rank, WORLD_SIZE - 1)
-    tiled_n = tl.cdiv(N, BLOCK_N)
-    for counter_id in range(counter_start, counter_end + 1):
-        m_start = M_per_rank * counter_id
-        m_end = M_per_rank * (counter_id + 1) - 1
-        tiled_m_start = m_start // BLOCK_M
-        tiled_m_end = m_end // BLOCK_M
-        tiled_m_size = tiled_m_end - tiled_m_start + 1
-
-        prior = tl.atomic_add(counter_ptr + counter_id, 1, sem="acq_rel", scope="gpu")
-        if prior == tiled_m_size * tiled_n - 1:
-            tl.atomic_xchg(ready_ptr + counter_id, 1, sem="release", scope="gpu")
-
-
 def gemm_rs_producer_persistent(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, barrier: torch.Tensor,
                                 workspace: torch.Tensor, world_size: int, local_world_size: int, rank: int,
                                 num_gemm_sms: int, BLOCK_SIZE_M: int = 128, BLOCK_SIZE_N: int = 256,
@@ -518,23 +270,21 @@ def gemm_rs_producer_persistent(a: torch.Tensor, b: torch.Tensor, c: torch.Tenso
     def alloc_fn(size: int, alignment: int, stream: Optional[int]):
         return torch.empty(size, device="cuda", dtype=torch.int8)
 
-    kind = gemm_kernel_kind()
-    if kind == "tma":
-        triton.set_allocator(alloc_fn)
-    kernel = {
-        "tma": kernel_gemm_rs_producer_persistent,
-        "aiu": _kernel_gemm_rs_producer_aiu,
-        "lds": _kernel_gemm_rs_producer_persistent_lds,
-    }[kind]
-    if kind == "aiu":
-        grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]), )
-    else:
-        grid = lambda META: (min(
-            num_gemm_sms,
-            triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
-        ), )
+    triton.set_allocator(alloc_fn)
+    grid = lambda META: (min(
+        num_gemm_sms,
+        triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
+    ), )
 
-    kwargs = dict(
+    return kernel_gemm_rs_producer_persistent[grid](
+        a,
+        b,
+        c,
+        M,
+        N,
+        local_K,
+        barrier,
+        workspace,
         RANK=rank,
         LOCAL_WORLD_SIZE=local_world_size,
         WORLD_SIZE=world_size,
@@ -543,12 +293,10 @@ def gemm_rs_producer_persistent(a: torch.Tensor, b: torch.Tensor, c: torch.Tenso
         BLOCK_K=BLOCK_SIZE_K,
         GROUP_M=GROUP_SIZE_M,
         EPILOGUE_SUBTILE=EPILOGUE_SUBTILE,
+        NUM_SMS=num_gemm_sms,
         num_warps=NUM_WARPS,
         num_stages=STAGES,
     )
-    if kind != "aiu":
-        kwargs["NUM_SMS"] = num_gemm_sms
-    return kernel[grid](a, b, c, M, N, local_K, barrier, workspace, **kwargs)
 
 
 def _pad_to_block_m(input_tensor: torch.Tensor, world_size: int, block_m: int) -> torch.Tensor:
@@ -712,20 +460,13 @@ def _get_epilogue_subtile_setting() -> Optional[bool]:
 def _get_gemm_config() -> TleGemmConfig:
     """Parse and validate the base GEMM configuration."""
     epilogue_setting = _get_epilogue_subtile_setting()
-    kind = gemm_kernel_kind()
-    defaults = {
-        "tma": (128, 256, 64, 8, 4),
-        "aiu": (64, 256, 64, 8, 3),
-        "lds": (64, 128, 32, 4, 5),
-    }[kind]
-    default_m, default_n, default_k, default_warps, default_stages = defaults
     config = TleGemmConfig(
-        block_m=_env_positive_int("TLE_BLOCK_SIZE_M", default_m),
-        block_n=_env_positive_int("TLE_BLOCK_SIZE_N", default_n),
-        block_k=_env_positive_int("TLE_BLOCK_SIZE_K", default_k),
+        block_m=_env_positive_int("TLE_BLOCK_SIZE_M", 128),
+        block_n=_env_positive_int("TLE_BLOCK_SIZE_N", 256),
+        block_k=_env_positive_int("TLE_BLOCK_SIZE_K", 64),
         group_m=_env_positive_int("TLE_GROUP_SIZE_M", 8),
-        num_warps=_env_positive_int("TLE_NUM_WARPS", default_warps),
-        num_stages=_env_positive_int("TLE_NUM_STAGES", default_stages),
+        num_warps=_env_positive_int("TLE_NUM_WARPS", 8),
+        num_stages=_env_positive_int("TLE_NUM_STAGES", 4),
         persistent=_env_bool("TLE_PERSISTENT", True),
         fuse_scatter=_env_bool("TLE_FUSE_SCATTER", False),
         # Auto mode tests both epilogue variants.
@@ -749,7 +490,7 @@ def _validate_problem_size(M: int, N: int, K: int, world_size: int, block_m: int
     local_K = K // world_size
 
     # Require aligned shards so padding fits the allocated context.
-    if tma_available() and M_per_rank < 256:
+    if M_per_rank < 256:
         raise ValueError(f"M/world_size={M_per_rank} must be >= 256 for the TMA reduce kernel")
     if M_per_rank % block_m:
         raise ValueError(f"M/world_size={M_per_rank} must be divisible by BLOCK_M={block_m}")
@@ -804,36 +545,6 @@ _GEMM_AUTOTUNE_CONFIGS = [(*core_config, epilogue_subtile)
                           for core_config in _GEMM_AUTOTUNE_CORE_CONFIGS
                           for epilogue_subtile in (False, True)]
 
-# Configs measured on PPU (LDS path) in addition to validation in the filter.
-_GEMM_AUTOTUNE_LDS_CORE_CONFIGS = [
-    # BLOCK_M, BLOCK_N, BLOCK_K, GROUP_M, num_warps, num_stages
-    (64, 128, 32, 8, 4, 4),
-    (64, 128, 32, 4, 4, 4),
-    (64, 128, 32, 8, 4, 5),
-    (64, 128, 32, 8, 4, 6),
-    (64, 128, 64, 8, 4, 4),
-    (64, 128, 64, 4, 4, 4),
-    (128, 256, 64, 8, 8, 3),
-    (128, 256, 128, 8, 8, 2),
-    (64, 256, 64, 8, 4, 3),
-    (128, 128, 64, 8, 8, 4),
-]
-_GEMM_AUTOTUNE_LDS_CONFIGS = [(*core_config, False) for core_config in _GEMM_AUTOTUNE_LDS_CORE_CONFIGS]
-
-# Configs measured on PPU with the AIU bulk tensor-load path.
-_GEMM_AUTOTUNE_AIU_CORE_CONFIGS = [
-    # BLOCK_M, BLOCK_N, BLOCK_K, GROUP_M, num_warps, num_stages
-    (64, 256, 64, 8, 8, 3),
-    (64, 256, 64, 4, 8, 3),
-    (64, 256, 64, 8, 8, 4),
-    (64, 128, 64, 8, 4, 3),
-    (64, 128, 64, 8, 8, 3),
-    (64, 128, 128, 8, 4, 2),
-    (128, 128, 64, 8, 8, 3),
-    (128, 256, 64, 8, 8, 3),
-]
-_GEMM_AUTOTUNE_AIU_CONFIGS = [(*core_config, False) for core_config in _GEMM_AUTOTUNE_AIU_CORE_CONFIGS]
-
 
 def _gemm_config_key(config: TleGemmConfig) -> tuple:
     return (
@@ -868,10 +579,6 @@ def _estimated_gemm_shared_memory_bytes(
     """Estimate staged inputs, output tiles, and shared-memory overhead."""
     staged_inputs = (config.num_stages * (config.block_m * config.block_k + config.block_n * config.block_k) *
                      element_size)
-    if gemm_kernel_kind() != "tma":
-        # The AIU and regular load/store paths keep the output tile in
-        # registers; only the pipelined A/B stages occupy shared memory.
-        return staged_inputs + 512
     output_block_n = (config.block_n // 2 if config.epilogue_subtile else config.block_n)
     output_tile = config.block_m * output_block_n * element_size
     # Reserve additional shared memory for compiler-generated state.
@@ -944,13 +651,8 @@ def _get_joint_gemm_candidates(
                         raise ValueError(f"invalid candidate EPILOGUE value {fields[6]!r}")
                 tuples.append((*values, candidate_epilogue))
         else:
-            # Built-in candidates per kernel path.
-            kind = gemm_kernel_kind()
-            tuples = {
-                "tma": _GEMM_AUTOTUNE_CONFIGS,
-                "aiu": _GEMM_AUTOTUNE_AIU_CONFIGS,
-                "lds": _GEMM_AUTOTUNE_LDS_CONFIGS,
-            }[kind]
+            # Built-in candidates include both epilogue variants.
+            tuples = _GEMM_AUTOTUNE_CONFIGS
 
         for block_m, block_n, block_k, group_m, warps, stages, override in tuples:
             if epilogue_setting is not None:
@@ -1004,11 +706,7 @@ def _get_joint_gemm_candidates(
 
 def _get_min_gemm_sms(total_sms: int) -> tuple[int, float]:
     """Compute the minimum GEMM SM budget."""
-    raw_fraction = os.environ.get("TLE_MIN_GEMM_SM_FRACTION", {
-        "tma": "0.80",
-        "aiu": "0.50",
-        "lds": "0.75",
-    }[gemm_kernel_kind()])
+    raw_fraction = os.environ.get("TLE_MIN_GEMM_SM_FRACTION", "0.80")
     try:
         fraction = float(raw_fraction)
     except ValueError as exc:
@@ -1043,11 +741,8 @@ def _get_joint_sms_candidates(
                 raise ValueError("scatter and reduction SMS counts must be positive")
             candidates.append(pair)
     else:
-        # Search the remaining communication budget densely.  The AIU path
-        # launches a full tile grid for the GEMM, so larger scatter budgets
-        # are useful there; the smaller budgets still apply to reserved-SM
-        # paths.
-        axis = [1, 2, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32]
+        # Search the remaining communication budget densely.
+        axis = [1, 2, 4, 6, 8, 10, 12, 16]
         candidates = [(scatter_sms, reduction_sms) for scatter_sms in axis for reduction_sms in axis]
 
     valid = sorted(
@@ -1259,10 +954,10 @@ def main():
     if world_size < 2:
         print("This example needs at least two GPUs", file=sys.stderr)
         return
-    use_tma = tma_available()
-    kind = gemm_kernel_kind()
-    if not use_tma and rank == 0:
-        print(f"TMA unavailable; using {kind} GEMM+RS path", flush=True)
+    if torch.cuda.get_device_capability()[0] < 9:
+        print("Skip: persistent TMA GEMM requires sm90 or newer")
+        tle.cleanup_communicator()
+        return
 
     validate_node_transfer_shape(M, N, world_size, local_world_size)
     base_gemm_config = _get_gemm_config()

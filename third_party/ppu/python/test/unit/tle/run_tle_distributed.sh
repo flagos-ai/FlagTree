@@ -1,13 +1,11 @@
 #!/bin/bash
-# Shared torchrun launcher for single-node PPU TLE tests.
+# Shared torchrun launcher for single-node PPU TLE distributed tests.
 #
 #   run_tle_distributed.sh <test.py>
 #
-# Environment knobs shared by every caller:
-#   PYTHON_BIN, NPROC_PER_NODE (2), NNODES (1), NODE_RANK (0),
-#   MASTER_ADDR (127.0.0.1), MASTER_PORT (29640), LOCAL_WORLD_SIZE.
-#   RUN_TIMEOUT (seconds) adds a wall-clock guard when set.
-#   FLAGCX_* / NCCL_SOCKET_IFNAME override the validated PPU defaults.
+# Environment knobs: PYTHON_BIN, NPROC_PER_NODE (2), NNODES (1), NODE_RANK (0),
+# MASTER_ADDR (127.0.0.1), MASTER_PORT (29640), LOCAL_WORLD_SIZE,
+# RUN_TIMEOUT (seconds, default 1800), FLAGCX_* / NCCL_SOCKET_IFNAME.
 set -euo pipefail
 
 if [ "$#" -ne 1 ]; then
@@ -23,28 +21,7 @@ nnodes="${NNODES:-1}"
 node_rank="${NODE_RANK:-0}"
 master_addr="${MASTER_ADDR:-127.0.0.1}"
 port="${MASTER_PORT:-29640}"
-
-# Preserve the per-test wall-clock guards that used to live in the thin
-# wrappers. RUN_TIMEOUT overrides the default. Tests without a deadlock-prone
-# device loop (shard_id, intra-node remote) keep the old no-timeout behavior.
-case "$(basename "${test_py}")" in
-    test_tle_shard_id_distributed.py | test_tle_remote_intra_node.py)
-        default_timeout=""
-        ;;
-    test_tle_signal_wait.py)
-        default_timeout=600
-        ;;
-    test_tle_signal_pingpong.py)
-        default_timeout=900
-        ;;
-    test_tle_barrier_space.py)
-        default_timeout=1800
-        ;;
-    *)
-        default_timeout=1800
-        ;;
-esac
-run_timeout="${RUN_TIMEOUT:-${default_timeout}}"
+run_timeout="${RUN_TIMEOUT:-1800}"
 
 export LOCAL_WORLD_SIZE="${LOCAL_WORLD_SIZE:-${nproc_per_node}}"
 export FLAGCX_ADAPTOR="${FLAGCX_ADAPTOR:-ppu}"
@@ -64,20 +41,6 @@ if [ "${nnodes}" -eq 1 ]; then
     done
 fi
 
-if [ -n "${run_timeout}" ]; then
-    exec timeout "${run_timeout}" "${python_bin}" -m torch.distributed.run \
-        --nproc_per_node="${nproc_per_node}" \
-        --nnodes="${nnodes}" \
-        --node_rank="${node_rank}" \
-        --master_addr="${master_addr}" \
-        --master_port="${port}" \
-        "${test_py}"
-fi
-
-exec "${python_bin}" -m torch.distributed.run \
-    --nproc_per_node="${nproc_per_node}" \
-    --nnodes="${nnodes}" \
-    --node_rank="${node_rank}" \
-    --master_addr="${master_addr}" \
-    --master_port="${port}" \
-    "${test_py}"
+exec timeout "${run_timeout}" "${python_bin}" -m torch.distributed.run \
+    --nproc_per_node="${nproc_per_node}" --nnodes="${nnodes}" --node_rank="${node_rank}" \
+    --master_addr="${master_addr}" --master_port="${port}" "${test_py}"

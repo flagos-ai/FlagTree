@@ -55,13 +55,6 @@ class _CudaFlagCXBackendAdapter:
         import torch
         return torch.cuda
 
-    @property
-    def window_registration_flags(self):
-        # PPU exports window_flags to select its asymmetric IPC window.
-        # Other backends keep the symmetric default.
-        from .flagcx_wrapper import FLAGCX_WIN_COLL_SYMMETRIC
-        return getattr(flagcx_rt_conf, "window_flags", FLAGCX_WIN_COLL_SYMMETRIC)
-
     @contextmanager
     def compile_allocator_guard(self):
         yield

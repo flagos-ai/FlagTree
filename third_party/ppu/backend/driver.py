@@ -22,11 +22,11 @@
 import functools
 import os
 import subprocess
+import triton
 import re
 from pathlib import Path
 from triton.runtime.build import compile_module_from_src
 from triton.runtime import _allocation
-from triton.runtime._distributed import DistributedRtContext
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import GPUDriver
 
@@ -221,20 +221,13 @@ def make_launcher(constants, signature, tensordesc_meta):
     expand_signature = _expand_signature(signature.values())
     signature = {i: s for i, s in enumerate(expand_signature)}
 
+    args_format = ''.join([format_of(ty) for ty in signature.values()])
+    format = _BASE_ARGS_FORMAT + args_format
+
     flat_signature = []
     for sig in signature.values():
         _flatten_signature(sig, flat_signature)
-    # flagtree tle distributed: the JIT prepends the two lite-mode runtime
-    # pointers when FLAGTREE_LITE_DIST is active.  Keep the launcher signature
-    # in sync with that call order.
-    if DistributedRtContext().is_lite_mode:
-        flat_signature.insert(0, "*i64")  # device_comm_ptr
-        flat_signature.insert(1, "*i64")  # device_mem_ptr
     signature = {i: s for i, s in enumerate(flat_signature)}
-    # Build the PyArg format after the lite-mode prefixes are inserted;
-    # otherwise PyArg_ParseTuple rejects the two extra JIT arguments.
-    args_format = ''.join([format_of(ty) for ty in signature.values()])
-    format = _BASE_ARGS_FORMAT + args_format
     args_list = ', ' + ', '.join(f"&_arg{i}" for i, ty in signature.items()) if len(signature) > 0 else ''
     # Record the end of regular arguments;
     # subsequent arguments are architecture-specific descriptors, such as tensor descriptors for HGGC.
@@ -613,43 +606,23 @@ def make_tensordesc_arg(arg, metadata):
 
 
 def wrap_handle_tensordesc(launcher, signature, tensordesc_meta):
-    signature_values = list(signature.values())
-    has_tensor_desc_arg = any(isinstance(sig, str) and sig.startswith("tensordesc") for sig in signature_values)
-    # make_launcher flattens tuple signatures into individual launcher
-    # parameters, so the wrapper must flatten the matching Python tuple values
-    # as well.  This path is exercised on PPU because tensor descriptors with
-    # explicit shape/strides are rewritten to pointer + shape/strides tuples,
-    # leaving no "tensordesc" argument in the final signature.
-    has_tuple_arg = any(isinstance(sig, tuple) for sig in signature_values)
-    if not has_tensor_desc_arg and not has_tuple_arg:
+    has_tensor_desc_arg = any(isinstance(sig, str) and sig.startswith("tensordesc") for sig in signature.values())
+    if not has_tensor_desc_arg:
         return launcher
 
     tensordesc_indices = set(
-        [i for i, sig in enumerate(signature_values) if isinstance(sig, str) and sig.startswith("tensordesc")])
+        [i for i, sig in enumerate(signature.values()) if isinstance(sig, str) and sig.startswith("tensordesc")])
     assert not tensordesc_meta or len(tensordesc_meta) == len(tensordesc_indices)
     if not tensordesc_meta:
         tensordesc_meta = [None] * len(tensordesc_indices)
-
-    def flatten_value(sig, arg, output):
-        # Follow the same recursive structure as make_launcher's
-        # _flatten_signature so nested tuples/namedtuples expand to the exact
-        # number of scalar launcher parameters.
-        if isinstance(sig, tuple):
-            for sub_sig, sub_arg in zip(sig, arg):
-                flatten_value(sub_sig, sub_arg, output)
-        else:
-            output.append(arg)
 
     def inner(*args):
         final_args = list(args[:_BASE_ARGS_FORMAT_LEN])
         tensordesc_idx = 0
         for i, arg in enumerate(args[_BASE_ARGS_FORMAT_LEN:]):
-            sig = signature_values[i]
             if i in tensordesc_indices:
                 final_args.extend(make_tensordesc_arg(arg, tensordesc_meta[tensordesc_idx]))
                 tensordesc_idx += 1
-            elif isinstance(sig, tuple):
-                flatten_value(sig, arg, final_args)
             else:
                 final_args.append(arg)
         return launcher(*final_args)
