@@ -10,6 +10,11 @@ import triton.language as tl
 from triton._C.libtriton import ir, passes, ppu
 from triton._filecheck import run_filecheck
 
+try:
+    import triton.experimental.tle.language as tle
+except ImportError:
+    tle = None
+
 
 def _is_ppu_target():
     try:
@@ -545,3 +550,318 @@ def test_hw_chained_int8_dot_bit_exact():
     scores = ((q.cpu().int() @ k.cpu().int().T) >> 7).to(torch.int8)
     ref = scores.int() @ v.cpu().int()
     assert torch.equal(out.cpu(), ref)
+
+
+# ============================================================================
+# Part 3: Non-INT8 (BF16 / FP16 / TF32) subslice codegen and accuracy tests
+# ============================================================================
+
+
+def _make_fp16_subslice_dot_ttgir(
+    mlir_dtype: str,
+    op_idx: int,
+    transposed: bool,
+    subslice_kind: str,
+    target_cc: int = 80,
+):
+    BM, BN, BK = 32, 32, 32
+    ver_major = 1 if target_cc == 80 else 2
+    mma_attr = (
+        f"#ttg.ppu_mma<{{versionMajor = {ver_major}, versionMinor = 0, warpsPerCTA = [2, 2], instrShape = [16, 16], vecSize = 1}}>"
+    )
+    a_ord = [0, 1] if (op_idx == 0 and transposed) else [1, 0]
+    b_ord = [1, 0] if (op_idx == 1 and transposed) else [0, 1]
+    target_ord = a_ord if op_idx == 0 else b_ord
+    inner_axis = "col" if target_ord == [1, 0] else "row"
+
+    if subslice_kind == "full":
+        sub = None
+    elif subslice_kind == "inner_zero":
+        sub = (0, 0, inner_axis)
+    elif subslice_kind == "row_offset":
+        sub = (32, 0, "row")
+    else:
+        sub = (0, 32, "col")
+
+    a_store = ("#ttg.blocked<{sizePerThread = [2, 1], threadsPerWarp = [8, 4], warpsPerCTA = [2, 2], order = [0, 1]}>"
+               if a_ord == [0, 1] else
+               "#ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [4, 8], warpsPerCTA = [2, 2], order = [1, 0]}>")
+    b_store = ("#ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [4, 8], warpsPerCTA = [2, 2], order = [1, 0]}>"
+               if b_ord == [1, 0] else
+               "#ttg.blocked<{sizePerThread = [2, 1], threadsPerWarp = [8, 4], warpsPerCTA = [2, 2], order = [0, 1]}>")
+    a_shared = f"#ttg.swizzled_shared<{{vec = 8, perPhase = 1, maxPhase = 4, order = [{a_ord[0]}, {a_ord[1]}]}}>"
+    b_shared = f"#ttg.swizzled_shared<{{vec = 8, perPhase = 1, maxPhase = 4, order = [{b_ord[0]}, {b_ord[1]}]}}>"
+
+    a_rows = BM * 2 if (op_idx == 0 and sub and sub[2] == "row") else BM
+    a_cols = BK * 2 if (op_idx == 0 and sub and sub[2] == "col") else BK
+    b_rows = BK * 2 if (op_idx == 1 and sub and sub[2] == "row") else BK
+    b_cols = BN * 2 if (op_idx == 1 and sub and sub[2] == "col") else BN
+    r0, c0 = (sub[0], sub[1]) if sub else (0, 0)
+
+    a_mem_ty = f"!ttg.memdesc<{a_rows}x{a_cols}x{mlir_dtype}, #shared_a, #ttg.shared_memory>"
+    b_mem_ty = f"!ttg.memdesc<{b_rows}x{b_cols}x{mlir_dtype}, #shared_b, #ttg.shared_memory>"
+    if op_idx == 0 and sub is not None:
+        a_view_ty = f"!ttg.memdesc<{BM}x{BK}x{mlir_dtype}, #shared_a, #ttg.shared_memory, {a_rows}x{a_cols}>"
+        a_sub = f"%a_view = ttg.memdesc_subslice %a_buf[{r0}, {c0}] : {a_mem_ty} -> {a_view_ty}"
+        a_src, a_ty = "%a_view", a_view_ty
+    else:
+        a_sub, a_src, a_ty = "", "%a_buf", a_mem_ty
+    if op_idx == 1 and sub is not None:
+        b_view_ty = f"!ttg.memdesc<{BK}x{BN}x{mlir_dtype}, #shared_b, #ttg.shared_memory, {b_rows}x{b_cols}>"
+        b_sub = f"%b_view = ttg.memdesc_subslice %b_buf[{r0}, {c0}] : {b_mem_ty} -> {b_view_ty}"
+        b_src, b_ty = "%b_view", b_view_ty
+    else:
+        b_sub, b_src, b_ty = "", "%b_buf", b_mem_ty
+
+    ttgir = f"""
+    #a_store = {a_store}
+    #b_store = {b_store}
+    #c_store = #ttg.blocked<{{sizePerThread = [1, 2], threadsPerWarp = [4, 8], warpsPerCTA = [2, 2], order = [1, 0]}}>
+    #ar = #ttg.slice<{{dim = 1, parent = #a_store}}>
+    #ac = #ttg.slice<{{dim = 0, parent = #a_store}}>
+    #br = #ttg.slice<{{dim = 1, parent = #b_store}}>
+    #bc = #ttg.slice<{{dim = 0, parent = #b_store}}>
+    #cr = #ttg.slice<{{dim = 1, parent = #c_store}}>
+    #cc = #ttg.slice<{{dim = 0, parent = #c_store}}>
+    #shared_a = {a_shared}
+    #shared_b = {b_shared}
+    #mma = {mma_attr}
+    #a_dot = #ttg.dot_op<{{opIdx = 0, parent = #mma, kWidth = 2}}>
+    #b_dot = #ttg.dot_op<{{opIdx = 1, parent = #mma, kWidth = 2}}>
+    module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:{target_cc}", "ttg.threads-per-warp" = 32 : i32}} {{
+      tt.func public @non_i8_subslice_dot(%a_ptr: !tt.ptr<{mlir_dtype}>, %b_ptr: !tt.ptr<{mlir_dtype}>, %c_ptr: !tt.ptr<f32>) {{
+        {_ptr_block_ir("ap", "%a_ptr", a_rows, a_cols, mlir_dtype, "#a_store", "#ar", "#ac")}
+        %a_val = tt.load %ap_ptr : tensor<{a_rows}x{a_cols}x!tt.ptr<{mlir_dtype}>, #a_store>
+        %a_buf = ttg.local_alloc %a_val : (tensor<{a_rows}x{a_cols}x{mlir_dtype}, #a_store>) -> {a_mem_ty}
+        {a_sub}
+        %a_op = ttg.local_load {a_src} : {a_ty} -> tensor<{BM}x{BK}x{mlir_dtype}, #a_dot>
+        {_ptr_block_ir("bp", "%b_ptr", b_rows, b_cols, mlir_dtype, "#b_store", "#br", "#bc")}
+        %b_val = tt.load %bp_ptr : tensor<{b_rows}x{b_cols}x!tt.ptr<{mlir_dtype}>, #b_store>
+        %b_buf = ttg.local_alloc %b_val : (tensor<{b_rows}x{b_cols}x{mlir_dtype}, #b_store>) -> {b_mem_ty}
+        {b_sub}
+        %b_op = ttg.local_load {b_src} : {b_ty} -> tensor<{BK}x{BN}x{mlir_dtype}, #b_dot>
+        %zero = arith.constant dense<0.0> : tensor<{BM}x{BN}xf32, #mma>
+        %acc = tt.dot %a_op, %b_op, %zero : tensor<{BM}x{BK}x{mlir_dtype}, #a_dot> * tensor<{BK}x{BN}x{mlir_dtype}, #b_dot> -> tensor<{BM}x{BN}xf32, #mma>
+        %res = ttg.convert_layout %acc : tensor<{BM}x{BN}xf32, #mma> -> tensor<{BM}x{BN}xf32, #c_store>
+        {_ptr_block_ir("cp", "%c_ptr", BM, BN, "f32", "#c_store", "#cr", "#cc")}
+        tt.store %cp_ptr, %res : tensor<{BM}x{BN}x!tt.ptr<f32>, #c_store>
+        tt.return
+      }}
+    }}
+    """
+    alloc_shape = (a_rows, a_cols) if op_idx == 0 else (b_rows, b_cols)
+    return ttgir, alloc_shape, (r0, c0)
+
+
+def _make_bf16_staged_index_ttgir(target_cc: int = 80) -> str:
+    ver_major = 1 if target_cc == 80 else 2
+    return f"""
+    #a_store = #ttg.blocked<{{sizePerThread = [1, 2], threadsPerWarp = [4, 8], warpsPerCTA = [2, 2], order = [1, 0]}}>
+    #b_store = #ttg.blocked<{{sizePerThread = [2, 1], threadsPerWarp = [8, 4], warpsPerCTA = [2, 2], order = [0, 1]}}>
+    #c_store = #ttg.blocked<{{sizePerThread = [1, 2], threadsPerWarp = [4, 8], warpsPerCTA = [2, 2], order = [1, 0]}}>
+    #ar = #ttg.slice<{{dim = 1, parent = #a_store}}>
+    #ac = #ttg.slice<{{dim = 0, parent = #a_store}}>
+    #br = #ttg.slice<{{dim = 1, parent = #b_store}}>
+    #bc = #ttg.slice<{{dim = 0, parent = #b_store}}>
+    #cr = #ttg.slice<{{dim = 1, parent = #c_store}}>
+    #cc = #ttg.slice<{{dim = 0, parent = #c_store}}>
+    #shared_a = #ttg.swizzled_shared<{{vec = 8, perPhase = 1, maxPhase = 4, order = [1, 0]}}>
+    #shared_b = #ttg.swizzled_shared<{{vec = 8, perPhase = 1, maxPhase = 4, order = [0, 1]}}>
+    #mma = #ttg.ppu_mma<{{versionMajor = {ver_major}, versionMinor = 0, warpsPerCTA = [2, 2], instrShape = [16, 16], vecSize = 1}}>
+    #a_dot = #ttg.dot_op<{{opIdx = 0, parent = #mma, kWidth = 2}}>
+    #b_dot = #ttg.dot_op<{{opIdx = 1, parent = #mma, kWidth = 2}}>
+    module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:{target_cc}", "ttg.threads-per-warp" = 32 : i32}} {{
+      tt.func public @staged_bf16_dot(%a_ptr: !tt.ptr<bf16>, %b_ptr: !tt.ptr<bf16>, %c_ptr: !tt.ptr<f32>) {{
+        %c1 = arith.constant 1 : i32
+        {_ptr_block_ir("ap", "%a_ptr", 32, 32, "bf16", "#a_store", "#ar", "#ac")}
+        %a_val = tt.load %ap_ptr : tensor<32x32x!tt.ptr<bf16>, #a_store>
+        %a_ring = ttg.local_alloc : () -> !ttg.memdesc<2x32x32xbf16, #shared_a, #ttg.shared_memory, mutable>
+        %a_slot = ttg.memdesc_index %a_ring[%c1] : !ttg.memdesc<2x32x32xbf16, #shared_a, #ttg.shared_memory, mutable> -> !ttg.memdesc<32x32xbf16, #shared_a, #ttg.shared_memory, mutable>
+        ttg.local_store %a_val, %a_slot : tensor<32x32xbf16, #a_store> -> !ttg.memdesc<32x32xbf16, #shared_a, #ttg.shared_memory, mutable>
+        %a_op = ttg.local_load %a_slot : !ttg.memdesc<32x32xbf16, #shared_a, #ttg.shared_memory, mutable> -> tensor<32x32xbf16, #a_dot>
+        {_ptr_block_ir("bp", "%b_ptr", 32, 32, "bf16", "#b_store", "#br", "#bc")}
+        %b_val = tt.load %bp_ptr : tensor<32x32x!tt.ptr<bf16>, #b_store>
+        %b_buf = ttg.local_alloc %b_val : (tensor<32x32xbf16, #b_store>) -> !ttg.memdesc<32x32xbf16, #shared_b, #ttg.shared_memory>
+        %b_op = ttg.local_load %b_buf : !ttg.memdesc<32x32xbf16, #shared_b, #ttg.shared_memory> -> tensor<32x32xbf16, #b_dot>
+        %zero = arith.constant dense<0.0> : tensor<32x32xf32, #mma>
+        %acc = tt.dot %a_op, %b_op, %zero : tensor<32x32xbf16, #a_dot> * tensor<32x32xbf16, #b_dot> -> tensor<32x32xf32, #mma>
+        %res = ttg.convert_layout %acc : tensor<32x32xf32, #mma> -> tensor<32x32xf32, #c_store>
+        {_ptr_block_ir("cp", "%c_ptr", 32, 32, "f32", "#c_store", "#cr", "#cc")}
+        tt.store %cp_ptr, %res : tensor<32x32x!tt.ptr<f32>, #c_store>
+        tt.return
+      }}
+    }}
+    """
+
+
+@pytest.mark.parametrize("target_cc", [80, 89])
+@pytest.mark.parametrize("mlir_dtype", ["bf16", "f16"])
+@pytest.mark.parametrize("op_idx", [0, 1])
+@pytest.mark.parametrize("transposed", [False, True])
+@pytest.mark.parametrize("subslice_kind", ["full", "inner_zero", "row_offset", "col_offset"])
+def test_ir_non_i8_subslice_ldmatrix_codegen(target_cc, mlir_dtype, op_idx, transposed, subslice_kind):
+    ttgir, _, _ = _make_fp16_subslice_dot_ttgir(mlir_dtype, op_idx, transposed, subslice_kind, target_cc=target_cc)
+    llvm_ir = _lower_ttgir_to_llvm(ttgir, capability=target_cc)
+    if subslice_kind == "full":
+        expected_ppu = ("ppu.ldmatrix.sync.aligned.m16n16.x1.trans.shared.b16"
+                        if transposed else "ppu.ldmatrix.sync.aligned.m8n8.x4.shared.b16")
+        checks = f"""
+        CHECK-LABEL: llvm.func @non_i8_subslice_dot
+        CHECK: {expected_ppu}
+        CHECK-NOT: nvvm.ldmatrix
+        """
+    else:
+        nvvm_layout = "col" if transposed else "row"
+        checks = f"""
+        CHECK-LABEL: llvm.func @non_i8_subslice_dot
+        CHECK-DAG: ppu.ldmatrix.sync.aligned.m8n8.x4.shared.b16
+        CHECK-DAG: nvvm.ldmatrix {{{{.*}}}}eltType = #nvvm.ld_st_matrix_elt_type<b16>, layout = #nvvm.mma_layout<{nvvm_layout}>, num = 4 : i32
+        """
+    run_filecheck("test_ir_non_i8_subslice_ldmatrix_codegen", llvm_ir, checks)
+
+
+@pytest.mark.parametrize("target_cc", [80, 89])
+def test_ir_non_i8_staged_index_keeps_ppu_ldmatrix(target_cc):
+    llvm_ir = _lower_ttgir_to_llvm(_make_bf16_staged_index_ttgir(target_cc), capability=target_cc)
+    checks = """
+    CHECK-LABEL: llvm.func @staged_bf16_dot
+    CHECK: ppu.ldmatrix.sync.aligned.m8n8.x4.shared.b16
+    CHECK-NOT: nvvm.ldmatrix
+    """
+    run_filecheck("test_ir_non_i8_staged_index_keeps_ppu_ldmatrix", llvm_ir, checks)
+
+
+@pytest.mark.skipif(not (_ppu_sdk_available() and _is_ppu_target()), reason="requires PPU hardware and SDK")
+@pytest.mark.parametrize("mlir_dtype,torch_dtype", [("bf16", torch.bfloat16), ("f16", torch.float16)])
+@pytest.mark.parametrize("op_idx", [0, 1])
+@pytest.mark.parametrize("transposed", [False, True])
+@pytest.mark.parametrize("subslice_kind", ["full", "inner_zero", "row_offset", "col_offset"])
+def test_hw_non_i8_subslice_dot_accuracy(tmp_path, mlir_dtype, torch_dtype, op_idx, transposed, subslice_kind):
+    ttgir, (alloc_rows, alloc_cols), (r0, c0) = _make_fp16_subslice_dot_ttgir(mlir_dtype, op_idx, transposed,
+                                                                              subslice_kind, target_cc=80)
+    path = tmp_path / "non_i8_subslice.ttgir"
+    path.write_text(ttgir)
+    gen = torch.Generator().manual_seed(1782)
+    if op_idx == 0:
+        a = torch.randn((alloc_rows, alloc_cols), generator=gen, dtype=torch.float32).to(torch_dtype).cuda()
+        b = torch.randn((32, 32), generator=gen, dtype=torch.float32).to(torch_dtype).cuda()
+        ref = a[r0:r0 + 32, c0:c0 + 32].cpu().float() @ b.cpu().float()
+    else:
+        a = torch.randn((32, 32), generator=gen, dtype=torch.float32).to(torch_dtype).cuda()
+        b = torch.randn((alloc_rows, alloc_cols), generator=gen, dtype=torch.float32).to(torch_dtype).cuda()
+        ref = a.cpu().float() @ b[r0:r0 + 32, c0:c0 + 32].cpu().float()
+    c = torch.empty((32, 32), dtype=torch.float32, device="cuda")
+    kernel = triton.compile(str(path))
+    kernel[(1, 1, 1)](a, b, c)
+    torch.cuda.synchronize()
+    llir = kernel.asm["llir"]
+    if subslice_kind == "full":
+        assert "ppu.ldmatrix.sync.aligned." in llir
+        assert "@llvm.nvvm.ldmatrix." not in llir
+    else:
+        expected_nvvm = ("@llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4.trans.b16"
+                         if transposed else "@llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4.b16")
+        assert expected_nvvm in llir
+        assert "ppu.ldmatrix.sync.aligned.m8n8.x4.shared.b16" in llir
+    torch.testing.assert_close(c.cpu(), ref, rtol=1e-3, atol=1e-3)
+
+
+@triton.jit
+def _tle_fp16_subslice_dot_kernel(A, B, C, DTYPE: tl.constexpr):
+    m = tl.arange(0, 32)
+    k = tl.arange(0, 32)
+    n = tl.arange(0, 32)
+    cols = tl.arange(0, 64)
+    layout: tl.constexpr = tle.gpu.swizzled_shared_layout(8, 1, 4, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0])
+    buf = tle.gpu.alloc([32, 64], dtype=DTYPE, scope=tle.gpu.smem, layout=layout)
+    tile = tl.load(B + k[:, None] * 64 + cols[None, :])
+    tl.store(tle.gpu.local_ptr(buf), tile)
+    tl.debug_barrier()
+    rhs = tl.load(tle.gpu.local_ptr(buf, indices=(k[:, None], (32 + n)[None, :]), shape=(32, 32)))
+    lhs = tl.load(A + m[:, None] * 32 + k[None, :])
+    out = tl.dot(lhs, rhs)
+    tl.store(C + m[:, None] * 32 + n[None, :], out)
+
+
+@pytest.mark.skipif(not (_ppu_sdk_available() and _is_ppu_target()), reason="requires PPU hardware and SDK")
+@pytest.mark.parametrize("dtype_name,torch_dtype,tl_dtype", [
+    ("bf16", torch.bfloat16, tl.bfloat16),
+    ("f16", torch.float16, tl.float16),
+])
+def test_hw_tle_fp16_subslice_dot_accuracy(dtype_name, torch_dtype, tl_dtype):
+    if tle is None:
+        pytest.skip("tle language unavailable")
+    gen = torch.Generator().manual_seed(1782)
+    a = torch.randn((32, 32), generator=gen, dtype=torch.float32).to(torch_dtype).cuda()
+    b = torch.randn((32, 64), generator=gen, dtype=torch.float32).to(torch_dtype).cuda()
+    c = torch.empty((32, 32), dtype=torch.float32, device="cuda")
+    kernel = _tle_fp16_subslice_dot_kernel[(1, )](a, b, c, DTYPE=tl_dtype, num_warps=4, num_stages=1)
+    torch.cuda.synchronize()
+    assert "ttg.memdesc_subslice" in kernel.asm["ttgir"]
+    assert "@llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4.trans.b16" in kernel.asm["llir"]
+    ref = a.cpu().float() @ b[:, 32:].cpu().float()
+    torch.testing.assert_close(c.cpu(), ref, rtol=1e-3, atol=1e-3)
+
+
+@triton.jit
+def _tle_tf32_subslice_dot_kernel(A, B, C, ROW_OFF: tl.constexpr, COL_OFF: tl.constexpr, A_ROWS: tl.constexpr,
+                                  A_COLS: tl.constexpr):
+    m = tl.arange(0, 32)
+    k = tl.arange(0, 16)
+    n = tl.arange(0, 32)
+    ar = tl.arange(0, A_ROWS)
+    ac = tl.arange(0, A_COLS)
+    layout: tl.constexpr = tle.gpu.swizzled_shared_layout(4, 1, 4, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0])
+    buf = tle.gpu.alloc([A_ROWS, A_COLS], dtype=tl.float32, scope=tle.gpu.smem, layout=layout)
+    tile = tl.load(A + ar[:, None] * A_COLS + ac[None, :])
+    tl.store(tle.gpu.local_ptr(buf), tile)
+    tl.debug_barrier()
+    lhs = tl.load(tle.gpu.local_ptr(buf, indices=((ROW_OFF + m)[:, None], (COL_OFF + k)[None, :]), shape=(32, 16)))
+    rhs = tl.load(B + k[:, None] * 32 + n[None, :])
+    out = tl.dot(lhs, rhs, input_precision="tf32")
+    tl.store(C + m[:, None] * 32 + n[None, :], out)
+
+
+@pytest.mark.skipif(not (_ppu_sdk_available() and _is_ppu_target()), reason="requires PPU hardware and SDK")
+@pytest.mark.parametrize("row_off,col_off,a_rows,a_cols", [(32, 0, 64, 16), (0, 16, 32, 32), (0, 0, 32, 32)])
+def test_hw_tle_tf32_subslice_dot_accuracy(row_off, col_off, a_rows, a_cols):
+    if tle is None:
+        pytest.skip("tle language unavailable")
+    gen = torch.Generator().manual_seed(1782)
+    a = torch.randint(-4, 5, (a_rows, a_cols), generator=gen).float().cuda()
+    b = torch.randint(-4, 5, (16, 32), generator=gen).float().cuda()
+    c = torch.empty((32, 32), dtype=torch.float32, device="cuda")
+    kernel = _tle_tf32_subslice_dot_kernel[(1, )](a, b, c, ROW_OFF=row_off, COL_OFF=col_off, A_ROWS=a_rows,
+                                                  A_COLS=a_cols, num_warps=4, num_stages=1)
+    torch.cuda.synchronize()
+    assert "ttg.memdesc_subslice" in kernel.asm["ttgir"]
+    assert "@llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4.b16" in kernel.asm["llir"]
+    ref = a[row_off:row_off + 32, col_off:col_off + 16].cpu() @ b.cpu()
+    torch.testing.assert_close(c.cpu(), ref, rtol=1e-3, atol=1e-3)
+
+
+@triton.jit
+def _staged_bf16_gemm_kernel(a_ptr, b_ptr, c_ptr, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    m = tl.arange(0, BM)
+    n = tl.arange(0, BN)
+    ks = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in tl.range(0, K, BK, num_stages=3):
+        a = tl.load(a_ptr + m[:, None] * K + (k + ks)[None, :], mask=(k + ks)[None, :] < K, other=0.0)
+        b = tl.load(b_ptr + (k + ks)[:, None] * BN + n[None, :], mask=(k + ks)[:, None] < K, other=0.0)
+        acc = tl.dot(a, b, acc)
+    tl.store(c_ptr + m[:, None] * BN + n[None, :], acc)
+
+
+@pytest.mark.skipif(not (_ppu_sdk_available() and _is_ppu_target()), reason="requires PPU hardware and SDK")
+def test_hw_staged_bf16_gemm_keeps_ppu_ldmatrix():
+    gen = torch.Generator().manual_seed(1782)
+    a = torch.randn((64, 256), generator=gen, dtype=torch.float32).to(torch.bfloat16).cuda()
+    b = torch.randn((256, 64), generator=gen, dtype=torch.float32).to(torch.bfloat16).cuda()
+    c = torch.empty((64, 64), dtype=torch.float32, device="cuda")
+    kernel = _staged_bf16_gemm_kernel[(1, )](a, b, c, 256, BM=64, BN=64, BK=32, num_stages=3, num_warps=4)
+    torch.cuda.synchronize()
+    assert "ttg.memdesc_index" in kernel.asm["ttgir"]
+    assert "ppu.ldmatrix.sync.aligned." in kernel.asm["llir"]
+    ref = a.cpu().float() @ b.cpu().float()
+    torch.testing.assert_close(c.cpu(), ref, rtol=1e-2, atol=1e-2)

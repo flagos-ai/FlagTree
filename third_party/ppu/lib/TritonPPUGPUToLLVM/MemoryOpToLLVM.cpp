@@ -547,15 +547,15 @@ LogicalResult lowerPPULdMatrix(
   if (cvt.hasInDim(kBlock))
     return failure();
 
-  // The legacy tile-shape ldmatrix path cannot address subslices.
+  // Legacy lowerPPULdMatrix builds sharedLayout from tile shape rather than
+  // allocShape and does not apply affineOffset, so subslice views must fall
+  // back to lowerLdStMatrix (nvvm.ldmatrix) or generic shared loads across
+  // all dtypes and PPU architectures.
   if (memDescType.getAllocShape().take_back(rank) != memDescType.getShape())
     return failure();
 
   // The legacy byte-transpose ldmatrix path only supports operand B.
   if (bitwidth == 8 && transpose && !Opb8bLdmatrix)
-    return failure();
-
-  if (SharedMemoryObject::getMaskSpanOffsets(memDescType))
     return failure();
 
   auto srcVals = SmallVector<Value>{};
