@@ -9,6 +9,9 @@ from triton.backends import backends
 def test_final_layout_cleanup_preserves_real_conversions(tmp_path):
     from triton._C.libtriton import nvidia
 
+    if not hasattr(nvidia.passes, "tle_raw"):
+        pytest.skip("requires a TLE-enabled NVIDIA backend")
+
     backend = backends["nvidia"].compiler(GPUTarget("cuda", 90, 32))
     context = ir.context()
     ir.load_dialects(context)
