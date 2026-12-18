@@ -31,6 +31,28 @@ def _compile(dtype, block=128, cols=16, width=12, scalar=True):
                                                           buffer_size_limit=512, isCloseVectorization=scalar))
 
 
+def _check_row_stores(asm, store, size, cols, width):
+    # Input padding also stores two lanes. Only inspect the computed values
+    # between the final input DMA and the first output DMA.
+    loads = list(re.finditer(r'^\s*l_gm2lm\b', asm, re.M))
+    copies = list(re.finditer(r'^\s*s_lm2gm\b', asm, re.M))
+    # A masked tile can run in two passes of one row per core, or transfer
+    # two rows together. Derive the row count independently of scalar stores.
+    rows = len(copies)
+    assert rows in (1, 2)
+    # A masked row may load each valid column separately while still
+    # writing the result in a single DMA. Exclude padded columns.
+    assert len(loads) == rows or (rows == 1 and len(loads) == width)
+    assert loads[-1].end() < copies[0].start()
+    body = asm[loads[-1].end():copies[0].start()]
+    pattern = r'^\s*' + re.escape(store) + r'\s+r\d+,\s*(-?\d+)\((r\d+)\)\s*$'
+    stores = re.findall(pattern, body, re.M)
+    assert len(stores) == 2 * rows
+    assert len({reg for _, reg in stores}) == 1
+    expected = [(r * cols + c) * size for r in range(rows) for c in range(2)]
+    assert sorted(int(delta) for delta, _ in stores) == expected
+
+
 @pytest.mark.parametrize('cols,width', [(16, 12), (32, 28)])
 @pytest.mark.parametrize('dtype,store,size', [('fp32', 'storeli.w', 4), ('fp16', 'store.h', 2), ('bf16', 'store.h', 2)])
 def test_row_slice_store(dtype, store, size, cols, width, tmp_path, monkeypatch):
@@ -46,10 +68,5 @@ def test_row_slice_store(dtype, store, size, cols, width, tmp_path, monkeypatch)
     monkeypatch.setattr(triton.knobs.cache, "dir", str(tmp_path))
     monkeypatch.setattr(llvm19_toolchain, "llir_to_asm", capture)
     _compile(dtype, 128, cols, width, True)
-    # Two adjacent columns per row, independent of register allocation.
-    pattern = r'^\s*' + re.escape(store) + r'\s+r\d+,\s*(-?\d+)\((r\d+)\)\s*$'
-    stores = re.findall(pattern, assembly[-1], re.M)[-4:]
-    assert len(stores) == 4
-    assert len({reg for _, reg in stores}) == 1
-    offsets = sorted(int(delta) for delta, _ in stores)
-    assert [offset - offsets[0] for offset in offsets] == [0, size, cols * size, (cols + 1) * size]
+    assert len(assembly) == 1
+    _check_row_stores(assembly[0], store, size, cols, width)
