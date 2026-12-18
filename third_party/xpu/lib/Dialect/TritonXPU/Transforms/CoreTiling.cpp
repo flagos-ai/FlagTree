@@ -975,9 +975,10 @@ struct TritonXPUCoreTilingPass
 
   // A short pointwise row must not be assigned one logical column to each
   // of 64 cores: columns beyond its arange extent would still execute memory
-  // operations. For rectangular floating-point computation with enough rows, use one
-  // row per core via the existing grouping transformation. Do not change
-  // explicit groups, reductions, scans, matrix operations or mixed widths.
+  // operations. For rectangular floating-point computation with enough rows,
+  // use one row per core via the existing grouping transformation. Do not
+  // change explicit groups, reductions, scans, matrix operations or mixed
+  // widths.
   void groupShortPointwiseRows(ModuleOp &mod) {
     if (this->groupsPerCluster != 1 || this->tritonAutoCoreTiling)
       return;
