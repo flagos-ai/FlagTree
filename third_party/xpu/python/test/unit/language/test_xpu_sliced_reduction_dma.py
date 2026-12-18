@@ -44,10 +44,9 @@ def test_sliced_reduction_dma(dtype, rows, active):
     capacity = grid * rows + 128
     x = torch.randn((capacity, width), generator=torch.Generator().manual_seed(463)).to(dtype)
     y = torch.full((capacity, width), -331., device="cuda", dtype=torch.float32)
-    count = torch.full((capacity,), -447., device="cuda", dtype=torch.float32)
-    _sliced_moments[(grid,)](x.cuda(), y, count, active, width, rows, 512, is_sdnn=False,
-                             num_warps=4, num_stages=1)
-    target = torch.nn.functional.layer_norm(x[:active].double(), (width,), eps=0.001)
+    count = torch.full((capacity, ), -447., device="cuda", dtype=torch.float32)
+    _sliced_moments[(grid, )](x.cuda(), y, count, active, width, rows, 512, is_sdnn=False, num_warps=4, num_stages=1)
+    target = torch.nn.functional.layer_norm(x[:active].double(), (width, ), eps=0.001)
     actual = y.cpu()
     sizes = count.cpu()
     assert sizes[:active].tolist() == [width] * active
