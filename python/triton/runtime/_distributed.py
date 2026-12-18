@@ -64,7 +64,7 @@ class DistributedRtContext:
             "ON",
             "TRUE",
         }
-        inner_action = self._init_count == 1
+        inner_action = self._init_count >= 1
         return inner_action and user_action
 
     def __getitem__(self, index=0):
@@ -195,7 +195,7 @@ def validate_remote_buffer_bindings(
                          "pair; a ctx created for a different buffer cannot be used")
 
 
-def validate_remote_launch_bindings(kernel, bound_args, specialization):
+def validate_remote_launch_bindings(kernel, bound_args, specialization, *, contexts=None):
     """Validate remote buffer bindings for one kernel launch."""
     encoded_bindings = getattr(kernel.metadata, "tle_remote_buffer_bindings", None)
     if encoded_bindings is None:
@@ -204,7 +204,8 @@ def validate_remote_launch_bindings(kernel, bound_args, specialization):
     if not encoded_bindings:
         return
 
-    contexts = _collect_distributed_contexts(bound_args.values())
+    if contexts is None:
+        contexts = _collect_distributed_contexts(bound_args.values())
     runtime_items = _collect_runtime_items(bound_args, specialization)
     validate_remote_buffer_bindings(
         contexts,

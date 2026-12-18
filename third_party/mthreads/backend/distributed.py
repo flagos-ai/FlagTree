@@ -15,6 +15,45 @@ import os
 import sys
 
 
+def flagcx_context_key(ctx):
+    # Both cache levels must specialize on the same handles that fusion records.
+    return f"flagcx({ctx[0]},{ctx[1]},lite={ctx.is_lite_mode})"
+
+
+def flagcx_launch_args(kernel, bound_args, specialization):
+    """Resolve the compiled [mem0, comm, mem1, ...] layout against live contexts."""
+    layout = getattr(kernel.metadata, "flagcx_handles", ())
+    if not layout and not getattr(kernel.metadata, "tle_remote_buffer_bindings", None) and not getattr(
+            kernel.metadata, "tle_node_buffer_bindings", None):
+        return ()
+
+    from triton.runtime._distributed import _collect_distributed_contexts, validate_remote_launch_bindings
+
+    contexts = _collect_distributed_contexts(bound_args.values())
+    validate_remote_launch_bindings(kernel, bound_args, specialization, contexts=contexts)
+    if not layout:
+        raise RuntimeError(f"kernel {kernel.name!r} has no FlagCX handle layout. Clear the kernel cache and recompile.")
+    first, expected_comm, *rest = layout
+    # A rank query or barrier alone consumes only the communicator. Direct
+    # device pointers alone carry no communicator operand in the IR.
+    if not first:
+        for ctx in contexts:
+            if ctx[1] == expected_comm:
+                return (0, ctx[1])
+        raise RuntimeError(f"kernel {kernel.name!r} requires a matching FlagCX communicator")
+
+    by_mem = {ctx[0]: ctx for ctx in contexts}
+    for mem in (first, *rest):
+        ctx = by_mem.get(mem)
+        if ctx is None:
+            raise RuntimeError(f"kernel {kernel.name!r} did not receive the context for DevMem 0x{mem:x}")
+        if not expected_comm:
+            expected_comm = ctx[1]
+        if not expected_comm or ctx[1] != expected_comm:
+            raise ValueError(f"kernel {kernel.name!r} requires a shared FlagCX communicator")
+    return (first, expected_comm, *rest)
+
+
 def flagcx_packages_detector() -> bool:
     from .flagcx_wrapper import (  # noqa: F401
         FLAGCXLibrary, flagcxDevCommRequirements, flagcxUniqueId, FLAGCX_WIN_COLL_SYMMETRIC,
@@ -230,7 +269,7 @@ def link_flagcx(llvm_mod, extern_libs, llvm, arch):
         if expected and _normalize_musa_arch(arch) != _normalize_musa_arch(expected):
             raise RuntimeError(f"FlagCX bitcode targets {expected}, but this kernel targets {arch}. "
                                "Rebuild FlagTree with DEVICE_BITCODE_ARCH set to the kernel GPU architecture.")
-    llvm.link_extern_libs(llvm_mod, [path])
+    llvm.link_extern_libs(llvm_mod, [path], lower_flagcx_atomics=True)
     unresolved = sorted(fn.name for fn in llvm_mod.get_functions() if fn.is_declaration() and fn.name in references)
     if unresolved:
         raise RuntimeError(f"FlagCX bitcode {path} is missing device definitions for {', '.join(unresolved)}")

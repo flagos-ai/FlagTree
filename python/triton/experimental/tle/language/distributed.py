@@ -78,9 +78,7 @@ def _parse_src_arg(builder, src, index=0):
         return handle.handle
     try:
         from triton.runtime import DistributedRtContext
-        # Runtime (mem, comm) tensor pair — required on MUSA where constexpr
-        # absolute device addresses illegally fault inside kernels.
-        # tl.tuple is handled above; also accept Python tuple/list (and ints).
+        # Also accept explicit (mem, comm) pairs in a Python tuple or list.
         is_pair = isinstance(src, (tuple, list))
         if is_pair and len(src) >= 2:
             el = tl._unwrap_if_constexpr(src[index])
@@ -89,16 +87,11 @@ def _parse_src_arg(builder, src, index=0):
             if isinstance(el, int):
                 return builder.get_int64(el)
         if isinstance(src, DistributedRtContext):
-            # MUSA rejects baking absolute device VAs as inttoptr immediates.
-            # With FLAGTREE_LITE_DIST, omit the operand so FlagCX lowering reads
-            # the lite-injected leading i64 args instead. Other backends still bake.
-            from triton._flagtree_backend import FLAGTREE_BACKEND
-            if FLAGTREE_BACKEND in ("mthreads", "musa", "mtgpu"):
-                if DistributedRtContext().is_lite_mode:
-                    return None
-                raise TypeError("On MUSA/mthreads, pass DistributedRtContext as "
-                                "tl.constexpr device_dptr only with FLAGTREE_LITE_DIST=1 "
-                                "so runtime injects device_comm/mem instead of baking VA.")
+            # MUSA uses these constants only to identify contexts through fusion.
+            # The Lite pass replaces every FlagCX handle operand before LLVM.
+            if FLAGTREE_BACKEND in ("mthreads", "musa", "mtgpu") and not src.is_lite_mode:
+                raise TypeError("On MUSA/mthreads, passing a constexpr DistributedRtContext requires "
+                                "FLAGTREE_LITE_DIST=1 for runtime handle injection.")
             return builder.get_int64(src[index])
         elif src:
             return src.handle
