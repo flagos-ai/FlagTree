@@ -741,7 +741,8 @@ struct TritonXPUTLECoreTilingPass
       Value desc = op.getDesc();
       if (auto arg = dyn_cast<BlockArgument>(desc)) {
         if (auto fn = dyn_cast<triton::FuncOp>(arg.getOwner()->getParentOp()))
-          padNan = fn.getArgAttr(arg.getArgNumber(), "tt.xpu_padding_nan") != nullptr;
+          padNan = fn.getArgAttr(arg.getArgNumber(), "tt.xpu_padding_nan") !=
+                   nullptr;
       } else if (auto make = desc.getDefiningOp<triton::MakeTensorDescOp>()) {
         padNan = make.getPadding() == triton::PaddingOption::PAD_NAN;
       }

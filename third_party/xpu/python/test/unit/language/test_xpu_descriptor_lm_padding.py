@@ -8,8 +8,8 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 
 @triton.jit
-def _copy_tail(src, dst, start: tl.constexpr, rows: tl.constexpr, cols: tl.constexpr,
-               dtype: tl.constexpr, sync: tl.constexpr):
+def _copy_tail(src, dst, start: tl.constexpr, rows: tl.constexpr, cols: tl.constexpr, dtype: tl.constexpr,
+               sync: tl.constexpr):
     tile = tle.gpu.alloc([rows, cols], dtype=dtype, scope=tle.gpu.lmem)
     row = tl.broadcast_to(tl.arange(0, rows)[:, None], (rows, cols))
     col = tl.broadcast_to(tl.arange(0, cols)[None, :], (rows, cols))
@@ -33,8 +33,9 @@ def _check_tile(dtype, padding, start, width, logical_rows, sync):
     out = torch.full((rows, cols + 32), -31, dtype=dtype).cuda()
     inp_desc = TensorDescriptor.from_tensor(src[:logical_rows, :width], [rows, cols], padding=padding)
     out_desc = TensorDescriptor.from_tensor(out[:, :cols], [rows, cols])
-    _copy_tail[(1,)](inp_desc, out_desc, start, rows, cols, getattr(tl, str(dtype).split(".")[-1]),
-                     sync, num_warps=8, num_stages=1, is_sdnn=False)
+    _copy_tail[(1, )](inp_desc, out_desc, start, rows, cols, getattr(tl,
+                                                                     str(dtype).split(".")[-1]), sync, num_warps=8,
+                      num_stages=1, is_sdnn=False)
     ref = torch.full((rows, cols + 32), -31, dtype=dtype)
     ref[:, :cols] = float("nan") if padding == "nan" else 0
     valid_cols = max(0, min(cols, width - start))
@@ -43,11 +44,9 @@ def _check_tile(dtype, padding, start, width, logical_rows, sync):
     torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0, equal_nan=True)
 
 
-@pytest.mark.parametrize("dtype,padding", [
-    (dtype, padding)
-    for dtype in (torch.bfloat16, torch.float16, torch.float32, torch.int32)
-    for padding in (("zero", "nan") if dtype.is_floating_point else ("zero",))
-])
+@pytest.mark.parametrize("dtype,padding", [(dtype, padding)
+                                           for dtype in (torch.bfloat16, torch.float16, torch.float32, torch.int32)
+                                           for padding in (("zero", "nan") if dtype.is_floating_point else ("zero", ))])
 @pytest.mark.parametrize("start,width", [(0, 128), (128, 167), (128, 128)])
 def test_lm_descriptor_padding(dtype, padding, start, width):
     _check_tile(dtype, padding, start, width, 64, True)

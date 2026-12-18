@@ -25,7 +25,7 @@ transposing GM -> LM copy, which `tle.gpu.copy` cannot express.
 | `tl.where(coff + col_ids < N, aval, 0.0)` inside the reduction | bf16 silently wrong on (600, 40999); f16 fails to compile at every tile size ("TLE kernel stack is over the local-memory budget", pipeline pass off as well) |
 | `tl.where(...)` elementwise, not in a reduction | still wrong: (3, 33, 512) f32 off by 398, (3, 32, 1000) off by 13.6, (3, 33, 1000) returned nan / 2e38 |
 | `tl.load(local_ptr, mask=..., other=0)` | does not compile: `'tt.load' op failed to verify that mask type matches ptr type` — the pointer is `!tt.ptr<T, 0>` from `tle_local_ptr` and the verifier has no mask rule for that address space |
-| descriptor `padding="zero"` | not honoured on this path |
+| descriptor `padding="zero"` | For a short cluster copy to private LM, the backend fills slots outside the descriptor shape with zero after DMA completes. |
 
 For a descriptor copy into private LM, use the descriptor's `padding="zero"`
 when invalid lanes should contribute zero to the reduction. When the tile

@@ -4671,7 +4671,8 @@ struct XPUTLECopyG2LOpConversion
         if (op->hasAttr("xpu.pad_nan")) {
           auto fpTy = dyn_cast<FloatType>(elemTy);
           if (!fpTy)
-            return op.emitOpError("NaN padding requires floating-point elements");
+            return op.emitOpError(
+                "NaN padding requires floating-point elements");
           bits = APFloat::getQNaN(fpTy.getFloatSemantics()).bitcastToAPInt();
         }
         Value value = rewriter.create<LLVM::ConstantOp>(
@@ -4682,7 +4683,6 @@ struct XPUTLECopyG2LOpConversion
                                         ValueRange{next}, done, ValueRange{});
         rewriter.setInsertionPointToStart(done);
       }
-
     }
 
     bool isSync = op.getIsSync();
