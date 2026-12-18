@@ -5,7 +5,7 @@ from triton import knobs
 from triton.runtime.errors import HSACOError
 from triton.runtime._distributed import DistributedRtContext
 from dataclasses import dataclass
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 from types import ModuleType
 import hashlib
 import tempfile
@@ -24,13 +24,25 @@ def get_min_dot_size(target: GPUTarget):
     return lambda lhs_type, rhs_type: (1, 1, 1)
 
 
-def is_pingpong_schedule_enabled(arch, use_async_copy):
-    return (arch == "gfx942" or (arch == "gfx950" and use_async_copy is True)
-            ) if knobs.hcu.use_block_pingpong is None else knobs.hcu.use_block_pingpong
+def is_pingpong_schedule_enabled(arch, use_async_copy, option=None):
+    if option is not None and not isinstance(option, bool):
+        raise ValueError(f"use_block_pingpong must be a bool or None, got {option!r}")
+    if knobs.hcu.use_block_pingpong is not None:
+        return bool(knobs.hcu.use_block_pingpong)
+    if option is not None:
+        return option
+    return (arch == "gfx942" or (arch == "gfx936" and not use_async_copy)
+            or (arch == "gfx950" and use_async_copy is True))
 
 
-def is_in_thread_transpose_enabled(arch):
-    return (arch == "gfx942") if knobs.hcu.use_in_thread_transpose is None else knobs.hcu.use_in_thread_transpose
+def is_in_thread_transpose_enabled(arch, option=None):
+    if option is not None and not isinstance(option, bool):
+        raise ValueError(f"use_in_thread_transpose must be a bool or None, got {option!r}")
+    if knobs.hcu.use_in_thread_transpose is not None:
+        return bool(knobs.hcu.use_in_thread_transpose)
+    if option is not None:
+        return option
+    return arch in ("gfx936", "gfx942")
 
 
 _AMDGCN_TARGET_RE = re.compile(r'\.amdgcn_target\s+"amdgcn-amd-amdhsa-[^-"]*-(gfx[0-9a-z]+(?::[a-z0-9]+[+-])*)"')
@@ -78,6 +90,8 @@ class HIPOptions:
     mmac_layout_force: int = -1
 
     async_copy_use_single_buffer: bool = True
+    use_block_pingpong: Optional[bool] = None
+    use_in_thread_transpose: Optional[bool] = None
 
     # The following option provides hints to the HCUGPU backend regarding instruction scheduling
     # for all `tt.dot` operations in a kernel. The "none" variant preserves the default
@@ -137,6 +151,10 @@ class HIPOptions:
         object.__setattr__(self, 'warp_size', warp_size)
         assert self.num_warps > 0 and (self.num_warps & (self.num_warps - 1)) == 0, \
             "num_warps must be a power of 2"
+        if self.use_block_pingpong is not None and not isinstance(self.use_block_pingpong, bool):
+            raise ValueError(f"use_block_pingpong must be a bool or None, got {self.use_block_pingpong!r}")
+        if self.use_in_thread_transpose is not None and not isinstance(self.use_in_thread_transpose, bool):
+            raise ValueError(f"use_in_thread_transpose must be a bool or None, got {self.use_in_thread_transpose!r}")
 
         if (self.arch == 'gfx950') and (self.kpack != 1):
             warnings.warn(
@@ -181,6 +199,31 @@ class HIPBackend(BaseBackend):
     def get_target_name(self, options) -> str:
         return f"hip:{options.arch}"
 
+    def set_env_option_defaults(self, options: dict) -> None:
+        arch = options.get("arch") or knobs.runtime.override_arch or self.target.arch
+        use_async_copy = knobs.hcu.use_async_copy
+        options["use_block_pingpong"] = is_pingpong_schedule_enabled(arch, use_async_copy,
+                                                                     options.get("use_block_pingpong"))
+        options["use_in_thread_transpose"] = is_in_thread_transpose_enabled(arch,
+                                                                            options.get("use_in_thread_transpose"))
+        # begin flagtree pipeline enhance
+        pip = options.get("pipeline_index_prefetch")
+        if pip is None:
+            pip = HIPOptions.pipeline_index_prefetch
+        elif not isinstance(pip, bool):
+            raise ValueError(f"pipeline_index_prefetch must be a bool, got {pip!r}")
+        pml = options.get("pipeline_merge_loads")
+        if pml is None:
+            pml = HIPOptions.pipeline_merge_loads
+        elif pml not in ("off", "all", "any"):
+            raise ValueError(f"pipeline_merge_loads must be 'off', 'all' or 'any', got {pml!r}")
+        if not knobs.hcu.pipeline_enhance:
+            pip = True
+            pml = "off"
+        options["pipeline_index_prefetch"] = pip
+        options["pipeline_merge_loads"] = pml
+        # end flagtree pipeline enhance
+
     def parse_options(self, opts) -> Any:
         legacy_sched_variant = opts.pop("instruction_sched_variant", None)
         args = {'arch': knobs.runtime.override_arch or self.target.arch}
@@ -215,6 +258,7 @@ class HIPBackend(BaseBackend):
 
         args.update({k: opts[k] for k in HIPOptions.__dataclass_fields__.keys() \
                      if k in opts and opts[k] is not None})
+        self.set_env_option_defaults(args)
 
         # Consume the legacy `instruction_sched_variant` option and map it to
         # `schedule_hint`. If both are present, keep the explicit schedule_hint.
@@ -504,7 +548,7 @@ class HIPBackend(BaseBackend):
                                                                              and not global_prefetch)
         hcu.passes.ttgpuir.add_mls_stream_pipeline(pm, options.num_stages, global_prefetch, async_copy_single_buffer)
 
-        use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy)
+        use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy, options.use_block_pingpong)
         HIPBackend._add_schedule_loops(pm, options)  # flagtree pipeline enhance
 
         if not options.wasp_enabled:
@@ -524,7 +568,7 @@ class HIPBackend(BaseBackend):
         hcu.passes.ttgpuir.add_mls_lowering_pass(pm)
 
         passes.ttgpuir.add_reduce_data_duplication(pm)
-        if is_in_thread_transpose_enabled(options.arch):
+        if is_in_thread_transpose_enabled(options.arch, options.use_in_thread_transpose):
             hcu.passes.ttgpuir.add_in_thread_transpose(pm)
             passes.ttgpuir.add_remove_layout_conversions(pm)
         hcu.passes.ttgpuir.add_reorder_instructions(pm)
