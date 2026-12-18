@@ -432,9 +432,9 @@ class HIPBackend(BaseBackend):
     def make_ttgir(mod, metadata, options):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
-        # Fuse node transfers before inserting the implicit runtime arguments,
+        # Fuse remote transfers before inserting the implicit runtime arguments,
         # while pointer bindings still refer to the original argument indices.
-        tle.passes.add_fuse_node_remote_transfers(pm)
+        tle.passes.add_fuse_remote_transfers(pm)
         if DistributedRtContext().is_lite_mode:
             tle.passes.add_params_for_distribution(pm)
         passes.ttir.add_convert_to_ttgpuir(pm, f"hip:{options.arch}", options.num_warps, options.warp_size,
@@ -547,7 +547,7 @@ class HIPBackend(BaseBackend):
         if 1:  #use_async_copy:
             hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
         pm.run(mod, 'make_ttgir')
-        metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
+        metadata["tle_remote_buffer_bindings"] = mod.get_operation().get_str_attr("tle.remote_buffer_bindings") or ""
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 
@@ -588,8 +588,13 @@ class HIPBackend(BaseBackend):
 
         hcu.passes.ttgpuir.add_allocate_shared_memory(pm)
         passes.ttgpuir.add_allocate_global_scratch_memory(pm)
-        from .deferred_raw import (deferred_raw_materialize, finish_deferred_raw_materialize)
-        deferred_raw_materialize(mod, pm)
+
+        pm.run(mod, 'make_llir.before_tle_passes')
+        pm = ir.pass_manager(mod.context)
+        pm.enable_debug()
+
+        from .deferred_raw import deferred_raw_materialize
+        deferred_raw_materialize(pm, mod)
         # Before inline: remember tle.raw so make_amdgcn can opt into dcc.
         metadata["hcu_tle_raw"] = "tle.dsl_region" in str(mod)
         tle.raw_passes.add_tle_dsl_region_inline(pm)
@@ -643,8 +648,6 @@ class HIPBackend(BaseBackend):
         # TritonDistributed Extension: libdevice -> llvm
         distributed.passes.ttgpuir.hcu.add_lib_device_to_llvmir(pm, __HIP_FTZ)
         pm.run(mod, 'make_llir')
-
-        finish_deferred_raw_materialize()
 
         if knobs.compilation.dump_ir_extract_di_local_variables:
             # comments below on why separate it
@@ -808,11 +811,16 @@ class HIPBackend(BaseBackend):
         # amdgcn = llvm.translate_to_asm(src, hcu.TARGET_TRIPLE, options.arch, features, flags, options.enable_fp_fusion,
         #                                False)
         kernel_ir = str(src)
+        # DTK's clang-18 does not parse the `errnomem` argument attribute that
+        # a newer LLVM emits on memory intrinsics.
+        kernel_ir = re.sub(r",\s*errnomem:\s*\w+", "", kernel_ir)
         # Prefer dcc for tle.raw when IR has no buffer.rsrc (dcc rejects that intrinsic).
+        # dcc also cannot assemble the HCU-specific intrinsics (`llvm.hcu.*`) a raw
+        # region emits, so those go to clang.
         # Path follows FlagTree/DTK layout: {ROCM_PATH|/opt/dtk}/dcc/bin/dcc
         dcc = Path(HIPBackend.path_to_rocm()) / "dcc" / "bin" / "dcc"
         use_dcc = (bool(metadata.get("hcu_tle_raw")) and dcc.is_file()
-                   and "llvm.amdgcn.make.buffer.rsrc" not in kernel_ir)
+                   and "llvm.amdgcn.make.buffer.rsrc" not in kernel_ir and "llvm.hcu." not in kernel_ir)
         metadata["hcu_raw_dcc"] = use_dcc
         try:
             with tempfile.NamedTemporaryFile(mode='w', suffix=".ll", delete=False) as f:
@@ -824,6 +832,10 @@ class HIPBackend(BaseBackend):
             asm_compiler = str(dcc) if use_dcc else HIPBackend.path_to_rocm_clang()
             asm_args = (["-target", hcu.TARGET_TRIPLE, f"-mcpu={options.arch}", "-O3"]
                         if use_dcc else HIPBackend._get_clang_args(metadata, options) + flags)
+            if metadata.get("hcu_tle_raw"):
+                # The cluster-lds pass regroups the LDS reads a raw region
+                # places by hand, moving `lgkmcnt` waits onto the critical path.
+                asm_args = [a for a in asm_args if "disable-cluster-lds-memops" not in a]
 
             # Fixme: link it before run llvm.optimize_module()
             if metadata['use_dushmem']:
