@@ -5,7 +5,7 @@ from triton import knobs
 from triton.runtime.errors import HSACOError
 from triton.runtime._distributed import DistributedRtContext
 from dataclasses import dataclass
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 from types import ModuleType
 import hashlib
 import inspect
@@ -178,6 +178,9 @@ class HIPOptions:
     wdra_num_load_regs: int = None
     wdra_num_mma_regs_main: int = None
     wdra_num_mma_regs_tail: int = None
+
+    # Explicit per-kernel pass option (hashed into cache key)
+    use_in_thread_transpose: Optional[bool] = None
 
     def __post_init__(self):
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
@@ -594,7 +597,9 @@ class HIPBackend(BaseBackend):
         hcu.passes.ttgpuir.add_mls_lowering_pass(pm)
 
         passes.ttgpuir.add_reduce_data_duplication(pm)
-        if is_in_thread_transpose_enabled(options.arch):
+        use_in_thread_transpose = (is_in_thread_transpose_enabled(options.arch)
+                                   if options.use_in_thread_transpose is None else options.use_in_thread_transpose)
+        if use_in_thread_transpose:
             hcu.passes.ttgpuir.add_in_thread_transpose(pm)
             passes.ttgpuir.add_remove_layout_conversions(pm)
         hcu.passes.ttgpuir.add_reorder_instructions(pm)
@@ -891,7 +896,7 @@ class HIPBackend(BaseBackend):
         # can also lead to regression in some cases. But from current observation,
         # the regression is not significant. It would be better to have some heuristics.
         if options.schedule_hint == 'attention':
-            flags.append('sink-insts-to-avoid-spills')
+            flags.extend(['-mllvm', '-sink-insts-to-avoid-spills'])
         # features = '-real-true16' if 'gfx11' in options.arch else ''
         # amdgcn = llvm.translate_to_asm(src, hcu.TARGET_TRIPLE, options.arch, features, flags, options.enable_fp_fusion,
         #                                False)

@@ -9,5 +9,6 @@ void populateTritonHCUGPUToLLVMPatterns(LLVMTypeConverter &typeConverter,
   populateInThreadTransposeOpToTTGPatterns(patterns, benefit);
   populateConcatOpToLLVMPatterns(typeConverter, patterns, benefit);
   populateScaledUpcastOpToLLVMPatterns(typeConverter, patterns, benefit);
+  populateLaneAnyOpToLLVMPatterns(typeConverter, patterns, benefit);
 }
 } // namespace mlir::triton::HCU

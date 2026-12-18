@@ -264,6 +264,16 @@ bool cvtNeedsWarpShuffle(RankedTensorType srcTy, RankedTensorType dstTy);
 // warps, and possibly blocks.
 bool cvtNeedsSharedMemory(RankedTensorType srcTy, RankedTensorType dstTy);
 
+// Returns true iff an `hcug.p_nocvt` conversion is provably a zero-cost
+// register identity on [64, 16] bf16/f16 AMDMfma -> DotOperand(opIdx=0,
+// kWidth=4) with identical linear layout.
+bool isValidHCUNoCvt(RankedTensorType srcTy, RankedTensorType dstTy);
+
+// Returns true iff ConvertLayoutOp lowering is guaranteed not to allocate
+// shared-memory scratch because of validated `hcug.p_nocvt` or intra-warp
+// `hcug.p_in_regs`.
+bool cvtLayoutBypassedInRegs(triton::gpu::ConvertLayoutOp op);
+
 // TODO: Move utility functions that belong to ConvertLayoutOp to class
 // ConvertLayoutOpHelper in the future
 bool shouldUseDistSmem(Attribute srcLayout, Attribute dstLayout);

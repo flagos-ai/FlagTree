@@ -1076,9 +1076,26 @@ public:
                                mfmaInstr->aElementType, compatibleAEncoding);
       b = convertAndCastTensor(rewriter, b, newBEncoding,
                                mfmaInstr->bElementType, compatibleBEncoding);
-      newDot = rewriter.create<tt::DotOp>(dotOp.getLoc(), newAcc.getType(), a,
-                                          b, newAcc, dotOp.getInputPrecision(),
-                                          dotOp.getMaxNumImpreciseAcc());
+      auto mfmaDot = rewriter.create<tt::DotOp>(
+          dotOp.getLoc(), newAcc.getType(), a, b, newAcc,
+          dotOp.getInputPrecision(), dotOp.getMaxNumImpreciseAcc());
+      for (const char *attrName :
+           {"hcug.p_in_regs", "hcug.p_nocvt", "hcug.pv_fast",
+            "hcug.pv_fast_layout", "hcug.pv_fast_barrier"}) {
+        if (auto attr = dotOp->getAttr(attrName))
+          mfmaDot->setAttr(attrName, attr);
+      }
+      if (auto cvtA = a.getDefiningOp<ttg::ConvertLayoutOp>()) {
+        Operation *srcDef = cvtA.getSrc().getDefiningOp();
+        for (const char *attrName : {"hcug.p_in_regs", "hcug.p_nocvt"}) {
+          if (auto attr = dotOp->getAttr(attrName))
+            cvtA->setAttr(attrName, attr);
+          else if (srcDef)
+            if (auto attr = srcDef->getAttr(attrName))
+              cvtA->setAttr(attrName, attr);
+        }
+      }
+      newDot = mfmaDot;
     }
 
     Value dotOutput =

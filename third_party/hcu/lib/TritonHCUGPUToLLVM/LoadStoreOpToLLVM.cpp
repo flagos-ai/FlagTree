@@ -283,6 +283,14 @@ protected:
 };
 
 // Contains some helper functions for direct to lds loads.
+static bool allowScopedDirectLds128(Operation *op, int vecBits) {
+  if (vecBits != 128 && vecBits != 64)
+    return false;
+  if (auto bufLoad = dyn_cast<triton::hcugpu::BufferLoadToLocalOp>(op))
+    return bufLoad.getAllowWideDirectLds();
+  return false;
+}
+
 struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
   explicit DirectToLdsLoadConversionBase(
       const HCU::TargetInfo &targetInfo,
@@ -310,7 +318,8 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
     }
 
     int vecBits = vectorSize * dstTy.getElementTypeBitWidth();
-    if (!targetInfo.supportsDirectToLdsLoadBitWidth(vecBits)) {
+    if (!targetInfo.supportsDirectToLdsLoadBitWidth(vecBits) &&
+        !allowScopedDirectLds128(op, vecBits)) {
       LDBG(*op << " results in unsupported load bitwidth: " << vecBits);
       return failure();
     }
@@ -917,7 +926,8 @@ struct BufferLoadToLocalOpConversion
           unzipLoadValues(rewriter, loc, startIdx, loadVals, offsetTy, otherTy,
                           hasOther, vecTy.getNumElements());
       int vecBits = vecTy.getNumElements() * vecTy.getElementTypeBitWidth();
-      assert(targetInfo.supportsDirectToLdsLoadBitWidth(vecBits));
+      assert(targetInfo.supportsDirectToLdsLoadBitWidth(vecBits) ||
+             allowScopedDirectLds128(op.getOperation(), vecBits));
       Value vecBytesVal = b.i32_val(vecBits / 8);
 
       Value maybeSwizzledMaskElem = maskElem;

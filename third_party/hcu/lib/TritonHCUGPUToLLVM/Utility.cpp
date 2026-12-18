@@ -211,8 +211,14 @@ static Value shuffleCommon(Location loc, RewriterBase &rewriter,
 Value shuffleXor(Location loc, RewriterBase &rewriter, Value val, int i,
                  ISAFamily isaFamily) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  return shuffleCommon(loc, rewriter, isaFamily, val, b.i32_val(i), i,
-                       ShflKind::bfly, b.i32_val(0x1f));
+  Value cur = val;
+  for (int bit = 1; bit <= 32; bit <<= 1) {
+    if ((i & bit) == 0)
+      continue;
+    cur = shuffleCommon(loc, rewriter, isaFamily, cur, b.i32_val(bit), bit,
+                        ShflKind::bfly, b.i32_val(0x1f));
+  }
+  return cur;
 }
 
 Value shuffleUp(Location loc, RewriterBase &rewriter, Value val, int i,

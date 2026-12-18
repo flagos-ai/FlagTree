@@ -669,6 +669,10 @@ matchInThreadTransposePattern(ttg::LocalLoadOp lLoad) {
   }
 
   for (auto load : pattern.globalLoads) {
+    if (load->hasAttr("hcug.direct_lds")) {
+      LDBG("Skip in-thread transpose for explicit direct-LDS load");
+      return failure();
+    }
     if (load->getResult(0).getType() != expectedLoadType) {
       LDBG("Mismatch between global loads result types");
       return failure();

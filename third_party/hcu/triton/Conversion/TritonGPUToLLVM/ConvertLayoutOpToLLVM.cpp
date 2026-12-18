@@ -37,9 +37,18 @@ struct ConvertLayoutOpConversion
                   ConversionPatternRewriter &rewriter) const override {
     MLIRContext *ctx = op.getContext();
 
-    const auto &shape = op.getType().getShape();
     auto srcTy = op.getSrc().getType();
     auto dstTy = op.getType();
+
+    if (op->hasAttr("hcug.p_nocvt")) {
+      if (!isValidHCUNoCvt(srcTy, dstTy)) {
+        return rewriter.notifyMatchFailure(
+            op, "hcug.p_nocvt requires [64, 16] bf16/f16 AMDMfma -> "
+                "DotOperand(opIdx=0, kWidth=4) with matching linear layout");
+      }
+      rewriter.replaceOp(op, adaptor.getSrc());
+      return success();
+    }
 
     LinearLayout conversion = minimalCvtLayout(srcTy, dstTy);
     LinearLayout srcLayout = toLinearLayout(srcTy);
@@ -67,7 +76,7 @@ struct ConvertLayoutOpConversion
       // Case 3. Transfer between values in the same warp, in which case we try
       //         to move values using warp shuffles, though if the pattern is
       //         expensive enough we fall back to using shared memory
-      if (cvtNeedsWarpShuffle(srcTy, dstTy))
+      if (op->hasAttr("hcug.p_in_regs") || cvtNeedsWarpShuffle(srcTy, dstTy))
         return transferWithinWarp(op, adaptor, rewriter);
 
       transferWithinBlockSwizzling(op, adaptor.getSrc(), rewriter);

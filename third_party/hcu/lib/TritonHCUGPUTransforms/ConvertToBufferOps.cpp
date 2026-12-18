@@ -1,3 +1,5 @@
+#include <functional>
+
 #include "TritonHCUGPUTransforms/Passes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -5,6 +7,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -571,6 +574,11 @@ struct ConvertTritonLoadToBufferLoad : public mlir::OpRewritePattern<SourceOp> {
   mlir::LogicalResult
   matchAndRewrite(SourceOp op, PatternRewriter &rewriter) const override {
     LDBG("Try to convert: " << op);
+    if constexpr (std::is_same_v<SourceOp, triton::LoadOp>) {
+      if (op->hasAttr("hcug.direct_lds"))
+        return rewriter.notifyMatchFailure(
+            op, "explicit direct-LDS load handled by ConvertDirectLDSLoad");
+    }
     // Temporarily skip buffer conversion to preserve volatile semantics.
     if (op.getIsVolatile())
       return rewriter.notifyMatchFailure(
@@ -756,6 +764,391 @@ private:
   bool enableLdsStore;
 };
 
+// Explicit direct-to-LDS for FlashMLA QK/KPE/PV tiles: lowers tt.load tagged
+// with `hcug.direct_lds` into local_alloc(shared) +
+// hcug.buffer_load_to_local {allowWideDirectLds = true}, then rewires QK uses
+// via shared-linear memdesc_reinterpret + local_load and PV LocalAlloc/Dot
+// consumers via HCUMlsSharedEncodingAttr memdesc_reinterpret (+ #hcug.pv_fast).
+static Value findScalarBase(Value ptr) {
+  while (ptr) {
+    if (mlir::isa<triton::PointerType>(ptr.getType()))
+      return ptr;
+    if (auto add = ptr.getDefiningOp<tt::AddPtrOp>()) {
+      ptr = add.getPtr();
+      continue;
+    }
+    if (auto bc = ptr.getDefiningOp<tt::BroadcastOp>()) {
+      ptr = bc.getSrc();
+      continue;
+    }
+    if (auto sp = ptr.getDefiningOp<tt::SplatOp>()) {
+      ptr = sp.getSrc();
+      continue;
+    }
+    break;
+  }
+  return Value();
+}
+
+static FailureOr<Value> buildI32Offset(PatternRewriter &rewriter, Location loc,
+                                       Value ptr, RankedTensorType targetTy) {
+  if (mlir::isa<triton::PointerType>(ptr.getType()))
+    return arith::ConstantOp::create(rewriter, loc, targetTy,
+                                     rewriter.getZeroAttr(targetTy))
+        .getResult();
+  if (auto add = ptr.getDefiningOp<tt::AddPtrOp>()) {
+    auto base = buildI32Offset(rewriter, loc, add.getPtr(), targetTy);
+    if (failed(base))
+      return failure();
+    Value off = add.getOffset();
+    if (off.getType() != targetTy) {
+      auto offTy = dyn_cast<RankedTensorType>(off.getType());
+      if (!offTy || offTy.getElementType() != targetTy.getElementType() ||
+          offTy.getShape() == targetTy.getShape())
+        return failure();
+      off = tt::BroadcastOp::create(rewriter, loc, targetTy, off);
+    }
+    return arith::AddIOp::create(rewriter, loc, *base, off).getResult();
+  }
+  if (auto bc = ptr.getDefiningOp<tt::BroadcastOp>()) {
+    auto off = buildI32Offset(rewriter, loc, bc.getSrc(), targetTy);
+    if (failed(off))
+      return failure();
+    if (off->getType() != targetTy)
+      off = tt::BroadcastOp::create(rewriter, loc, targetTy, *off).getResult();
+    return *off;
+  }
+  if (ptr.getDefiningOp<tt::SplatOp>())
+    return arith::ConstantOp::create(rewriter, loc, targetTy,
+                                     rewriter.getZeroAttr(targetTy))
+        .getResult();
+  return failure();
+}
+
+static void groupDirectLdsLoads(mlir::ModuleOp mod) {
+  mod.walk([&](mlir::scf::ForOp forOp) {
+    SmallVector<triton::hcugpu::BufferLoadToLocalOp> directs;
+    for (mlir::Operation &op : *forOp.getBody()) {
+      if (auto bl = mlir::dyn_cast<triton::hcugpu::BufferLoadToLocalOp>(&op))
+        if (bl.getAllowWideDirectLds())
+          directs.push_back(bl);
+    }
+    if (directs.size() < 2)
+      return;
+    Operation *anchor = directs.front().getOperation();
+    SmallVector<Operation *> bodyOps;
+    for (mlir::Operation &op : *forOp.getBody())
+      bodyOps.push_back(&op);
+    for (unsigned i = 1; i < directs.size(); ++i)
+      if (!anchor->isBeforeInBlock(directs[i].getOperation()))
+        anchor = directs[i].getOperation();
+    auto isMemDescView = [](Operation *op) {
+      return isa<ttg::MemDescReinterpretOp, ttg::MemDescTransOp,
+                 ttg::MemDescSubsliceOp, ttg::MemDescIndexOp,
+                 ttg::MemDescReshapeOp>(op);
+    };
+    auto collectAliasValues = [&](Value root, DenseSet<Value> &aliases) {
+      SmallVector<Value> worklist{root};
+      while (!worklist.empty()) {
+        Value cur = worklist.pop_back_val();
+        if (!aliases.insert(cur).second)
+          continue;
+        for (Operation *user : cur.getUsers()) {
+          if (isMemDescView(user)) {
+            for (Value res : user->getResults())
+              worklist.push_back(res);
+          }
+        }
+      }
+    };
+    for (triton::hcugpu::BufferLoadToLocalOp bl : directs) {
+      Operation *dop = bl.getOperation();
+      if (dop == anchor)
+        continue;
+      DenseSet<Value> destAliases;
+      collectAliasValues(bl.getDest(), destAliases);
+      for (Operation *it = anchor->getNextNode(); it && it != dop;
+           it = it->getNextNode()) {
+        bool hasAliasUse = false;
+        it->walk([&](Operation *nested) {
+          if (isMemDescView(nested))
+            return WalkResult::advance();
+          for (Value operand : nested->getOperands()) {
+            if (destAliases.contains(operand)) {
+              hasAliasUse = true;
+              return WalkResult::interrupt();
+            }
+          }
+          return WalkResult::advance();
+        });
+        if (hasAliasUse)
+          return;
+      }
+    }
+    llvm::SmallPtrSet<Operation *, 32> visited;
+    std::function<void(Operation *)> collect = [&](Operation *op) {
+      for (Value operand : op->getOperands()) {
+        Operation *def = operand.getDefiningOp();
+        if (!def || def->getBlock() != forOp.getBody() || visited.contains(def))
+          continue;
+        if (!anchor->isBeforeInBlock(def))
+          continue;
+        if (!isMemoryEffectFree(def) && !isa<ttg::LocalAllocOp>(def))
+          continue;
+        visited.insert(def);
+        collect(def);
+      }
+    };
+    for (unsigned i = 0; i < directs.size(); ++i) {
+      Operation *dop = directs[i].getOperation();
+      visited.insert(dop);
+      if (dop != anchor)
+        collect(dop);
+    }
+    for (Operation *op : bodyOps)
+      if (visited.contains(op) && op != anchor)
+        op->moveBefore(anchor);
+  });
+}
+
+static FailureOr<std::vector<std::vector<int32_t>>>
+selectDirectLdsOffBases(Operation *diagOp, int64_t cols, StringRef layoutMode) {
+  if (layoutMode == "kpe" && cols == 64) {
+    return std::vector<std::vector<int32_t>>{{0, 1},  {0, 2},  {0, 4}, {0, 8},
+                                             {0, 16}, {0, 32}, {1, 8}, {2, 0},
+                                             {4, 0},  {8, 0}};
+  }
+  if (layoutMode == "sw3" && cols == 256) {
+    return std::vector<std::vector<int32_t>>{
+        {0, 1}, {0, 2}, {0, 4},  {0, 8},  {0, 16}, {4, 0},
+        {8, 0}, {1, 8}, {2, 16}, {0, 32}, {0, 64}, {0, 128}};
+  }
+  diagOp->emitOpError("unsupported hcug.direct_lds_layout '")
+      << layoutMode << "' for column count " << cols
+      << "; expected ('kpe', 64) or ('sw3', 256)";
+  return failure();
+}
+
+static triton::hcugpu::PvFastAttr
+findPvFastAttrForLocalLoad(ttg::LocalLoadOp pv, StringRef directLdsLayout,
+                           bool &contractInvalid) {
+  contractInvalid = false;
+  MLIRContext *ctx = pv.getContext();
+  for (Operation *user : pv->getUsers()) {
+    auto dot = dyn_cast<tt::DotOp>(user);
+    if (!dot || !dot->hasAttr("hcug.pv_fast"))
+      continue;
+    StringAttr pvLayoutAttr =
+        dot->getAttrOfType<StringAttr>("hcug.pv_fast_layout");
+    if (!pvLayoutAttr)
+      pvLayoutAttr = StringAttr::get(ctx, directLdsLayout);
+    if (pvLayoutAttr.getValue() != directLdsLayout) {
+      dot->emitOpError("hcug.pv_fast layout '")
+          << pvLayoutAttr.getValue()
+          << "' does not match direct-LDS load layout '" << directLdsLayout
+          << "'";
+      contractInvalid = true;
+      return {};
+    }
+    auto barrierAttr = dot->getAttrOfType<IntegerAttr>("hcug.pv_fast_barrier");
+    int32_t barrier =
+        barrierAttr ? static_cast<int32_t>(barrierAttr.getInt()) : 0;
+    return triton::hcugpu::PvFastAttr::get(ctx, pvLayoutAttr, barrier);
+  }
+  return {};
+}
+
+struct ConvertDirectLDSLoad : public OpRewritePattern<tt::LoadOp> {
+  bool *hadError;
+
+  ConvertDirectLDSLoad(MLIRContext *context, bool *hadError)
+      : OpRewritePattern<tt::LoadOp>(context, /*benefit=*/10),
+        hadError(hadError) {}
+
+  LogicalResult matchAndRewrite(tt::LoadOp load,
+                                PatternRewriter &rewriter) const override {
+    if (!load->hasAttr("hcug.direct_lds"))
+      return failure();
+    if (*hadError)
+      return failure();
+    auto failDirectLds = [&]() {
+      *hadError = true;
+      return failure();
+    };
+    if (load.getMask() || load.getOther() || load.getIsVolatile()) {
+      load.emitOpError("hcug.direct_lds does not support masked/volatile "
+                       "loads");
+      return failDirectLds();
+    }
+    auto srcTy = dyn_cast<RankedTensorType>(load.getType());
+    if (!srcTy || srcTy.getRank() != 2 || srcTy.getShape()[0] != 16 ||
+        (srcTy.getShape()[1] != 256 && srcTy.getShape()[1] != 64)) {
+      load.emitOpError(
+          "hcug.direct_lds expects rank-2 tensor with shape [16, 64] or "
+          "[16, 256]");
+      return failDirectLds();
+    }
+    auto srcEnc = dyn_cast<ttg::BlockedEncodingAttr>(srcTy.getEncoding());
+    if (!srcEnc) {
+      load.emitOpError("hcug.direct_lds expects BlockedEncodingAttr");
+      return failDirectLds();
+    }
+    auto elemTy = srcTy.getElementType();
+    if (!elemTy.isBF16() && !elemTy.isF16()) {
+      load.emitOpError("hcug.direct_lds expects bf16 or f16 elements");
+      return failDirectLds();
+    }
+    Value base = findScalarBase(load.getPtr());
+    auto ptrTy =
+        dyn_cast_or_null<triton::PointerType>(base ? base.getType() : Type());
+    if (!ptrTy || ptrTy.getAddressSpace() != 1) {
+      load.emitOpError("hcug.direct_lds expects scalar global base pointer");
+      return failDirectLds();
+    }
+
+    StringRef layoutMode;
+    if (auto layoutAttr =
+            load->getAttrOfType<StringAttr>("hcug.direct_lds_layout"))
+      layoutMode = layoutAttr.getValue();
+    auto maybeOffBases = selectDirectLdsOffBases(
+        load.getOperation(), srcTy.getShape()[1], layoutMode);
+    if (failed(maybeOffBases))
+      return failDirectLds();
+
+    unsigned vecWidth = srcTy.getShape()[1] == 64 ? 4u : 8u;
+
+    // Validate PV swizzle contracts before mutating any IR.
+    SmallVector<ttg::LocalAllocOp> pvAllocs;
+    SmallVector<ttg::ConvertLayoutOp> qkConverts;
+    for (Operation *user : load.getResult().getUsers()) {
+      if (auto allocOp = dyn_cast<ttg::LocalAllocOp>(user)) {
+        pvAllocs.push_back(allocOp);
+        continue;
+      }
+      if (auto cvt = dyn_cast<ttg::ConvertLayoutOp>(user)) {
+        if (cvt->hasOneUse()) {
+          if (auto allocOp =
+                  dyn_cast<ttg::LocalAllocOp>(*cvt->getUsers().begin())) {
+            pvAllocs.push_back(allocOp);
+            continue;
+          }
+        }
+        qkConverts.push_back(cvt);
+      }
+    }
+    DenseMap<Operation *, triton::hcugpu::PvFastAttr> pvFastByLoad;
+    for (ttg::LocalAllocOp allocOp : pvAllocs) {
+      for (Operation *allocUser : allocOp->getUsers()) {
+        auto pv = dyn_cast<ttg::LocalLoadOp>(allocUser);
+        if (!pv)
+          continue;
+        bool contractInvalid = false;
+        auto pvFast =
+            findPvFastAttrForLocalLoad(pv, layoutMode, contractInvalid);
+        if (contractInvalid)
+          return failDirectLds();
+        if (pvFast)
+          pvFastByLoad[pv.getOperation()] = pvFast;
+      }
+    }
+
+    auto offTy =
+        RankedTensorType::get(srcTy.getShape(), rewriter.getI32Type(), srcEnc);
+    auto offset = buildI32Offset(rewriter, load.getLoc(), load.getPtr(), offTy);
+    if (failed(offset))
+      return failure();
+
+    auto ctx = load.getContext();
+    auto smemSpace = ttg::SharedMemorySpaceAttr::get(ctx);
+    auto order = ttg::getOrderForMemory(srcTy);
+    auto cta = ttg::getCTALayout(srcEnc);
+    auto sharedEnc = ttg::SwizzledSharedEncodingAttr::get(
+        ctx, vecWidth, /*perPhase=*/1, /*maxPhase=*/1, order, cta);
+    auto memdescTy = ttg::MemDescType::get(srcTy.getShape(), elemTy, sharedEnc,
+                                           smemSpace, /*mutableMemory=*/true);
+    rewriter.setInsertionPoint(load);
+    auto alloc = ttg::LocalAllocOp::create(rewriter, load.getLoc(), memdescTy);
+    auto tokenTy = ttg::AsyncTokenType::get(ctx);
+    triton::hcugpu::BufferLoadToLocalOp::create(
+        rewriter, load.getLoc(), tokenTy, alloc.getResult(), base, *offset,
+        Value(), Value(), Value(), load.getCache(), /*contiguity=*/vecWidth,
+        /*allowWideDirectLds=*/true);
+
+    tt::LinearLayout::BasesT bases;
+    bases[StringAttr::get(ctx, "offset")] = *maybeOffBases;
+    bases[StringAttr::get(ctx, "block")] = {};
+    SmallVector<StringAttr> outDims = {StringAttr::get(ctx, "dim0"),
+                                       StringAttr::get(ctx, "dim1")};
+    tt::LinearLayout tiledLL(std::move(bases), outDims);
+    auto tiledEnc = ttg::SharedLinearEncodingAttr::get(ctx, tiledLL,
+                                                       /*alignment=*/16);
+    auto tiledTy = ttg::MemDescType::get(srcTy.getShape(), elemTy, tiledEnc,
+                                         smemSpace, /*mutableMemory=*/true);
+    auto qkView = ttg::MemDescReinterpretOp::create(rewriter, load.getLoc(),
+                                                    tiledTy, alloc.getResult());
+
+    // Rewire PV LocalLoadOp users to alias the direct-LDS buffer via
+    // HCUMlsSharedEncodingAttr.
+    for (ttg::LocalAllocOp srcAlloc : pvAllocs) {
+      Value allocSrc = srcAlloc.getSrc();
+      auto maybeDeadCvt = allocSrc.getDefiningOp<ttg::ConvertLayoutOp>();
+      for (Operation *allocUser :
+           llvm::make_early_inc_range(srcAlloc->getUsers())) {
+        auto pv = dyn_cast<ttg::LocalLoadOp>(allocUser);
+        if (!pv)
+          continue;
+        auto dstTy = dyn_cast<RankedTensorType>(pv.getType());
+        auto dot =
+            dstTy ? dyn_cast<ttg::DotOperandEncodingAttr>(dstTy.getEncoding())
+                  : ttg::DotOperandEncodingAttr();
+        if (!dot || dot.getOpIdx() != 1 || dot.getKWidth() != 4 ||
+            dstTy.getShape().size() != 2 || dstTy.getShape()[1] != 256)
+          continue;
+        auto pvCta = ttg::getCTALayout(dstTy.getEncoding());
+        SmallVector<unsigned> tile = {16, 32};
+        SmallVector<unsigned> mlsOrder = {1, 0};
+        auto mlsEnc = ttg::HCUMlsSharedEncodingAttr::get(
+            ctx, /*opIdx=*/1, tile, /*elemBitWidth=*/16, /*alt2Kind=*/0,
+            /*version=*/1, mlsOrder, pvCta);
+        auto mdTy =
+            ttg::MemDescType::get(dstTy.getShape(), dstTy.getElementType(),
+                                  mlsEnc, smemSpace, /*mutableMemory=*/true);
+        rewriter.setInsertionPoint(pv);
+        auto pvView = ttg::MemDescReinterpretOp::create(
+            rewriter, pv.getLoc(), mdTy, alloc.getResult());
+        rewriter.modifyOpInPlace(pv, [&]() {
+          pv.getSrcMutable().assign(pvView.getResult());
+          if (auto pvFast = pvFastByLoad.lookup(pv.getOperation()))
+            pv->setAttr("hcug.pv_fast", pvFast);
+        });
+      }
+      if (srcAlloc.use_empty()) {
+        rewriter.eraseOp(srcAlloc);
+        if (maybeDeadCvt && maybeDeadCvt.use_empty())
+          rewriter.eraseOp(maybeDeadCvt);
+      }
+    }
+
+    for (ttg::ConvertLayoutOp cvt : qkConverts) {
+      rewriter.setInsertionPoint(cvt);
+      auto localLoad = ttg::LocalLoadOp::create(
+          rewriter, cvt.getLoc(), cvt.getType(), qkView.getResult());
+      rewriter.replaceOp(cvt, localLoad.getResult());
+    }
+
+    if (!load.use_empty()) {
+      rewriter.setInsertionPointAfter(qkView);
+      auto localLoad = ttg::LocalLoadOp::create(
+          rewriter, load.getLoc(), load.getType(), qkView.getResult());
+      rewriter.replaceAllUsesWith(load.getResult(), localLoad.getResult());
+    }
+    if (qkView.use_empty())
+      rewriter.eraseOp(qkView);
+    rewriter.eraseOp(load);
+    return success();
+  }
+};
+
 } // anonymous namespace
 
 struct TritonHCUGPUConvertToBufferOpsPass
@@ -791,9 +1184,11 @@ struct TritonHCUGPUConvertToBufferOpsPass
     patterns.add<ConvertTritonStoreToBufferStore>(
         context, assumptions, solver, this->analyzeSmallTensorOfst,
         axisInfoAnalysis, archGenerationName == "gfx936");
+    bool hadDirectLdsError = false;
     // BufferLoadToLds is only supported on CDNA3 and CDNA4
     if (llvm::is_contained({ISAFamily::CDNA3, ISAFamily::CDNA4},
                            targetInfo.getISAFamily())) {
+      patterns.add<ConvertDirectLDSLoad>(context, &hadDirectLdsError);
       patterns
           .add<ConvertTritonLoadToBufferLoad<ttg::AsyncCopyGlobalToLocalOp>>(
               context, assumptions, solver, this->analyzeSmallTensorOfst);
@@ -813,8 +1208,10 @@ struct TritonHCUGPUConvertToBufferOpsPass
         context, assumptions, axisInfoAnalysis, solver,
         this->analyzeSmallTensorOfst);
 
-    if (applyPatternsGreedily(mod, std::move(patterns)).failed())
-      signalPassFailure();
+    if (applyPatternsGreedily(mod, std::move(patterns)).failed() ||
+        hadDirectLdsError)
+      return signalPassFailure();
+    groupDirectLdsLoads(mod);
   }
 };
 

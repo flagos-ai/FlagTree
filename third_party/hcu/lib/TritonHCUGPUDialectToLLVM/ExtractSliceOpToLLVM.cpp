@@ -95,3 +95,48 @@ void populateExtractSliceOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
   patterns.add<ExtractSliceOpConversion>(typeConverter, benefit);
 }
 } // namespace mlir::triton::HCU
+
+namespace {
+
+// hcug.lane_any: per-lane OR -> i1, register-only.
+// Replaces `cmpf(ogt, tt.reduce(max, %x), 0.0)` for row-wise rescale gates:
+// max(x) > 0 <=> any_owned(x > 0), emitting an fcmp+or chain over owned
+// elements with zero LDS and zero barriers.
+struct LaneAnyOpConversion : public ConvertOpToLLVMPattern<hcugpu::LaneAnyOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(hcugpu::LaneAnyOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op->getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto srcTy = cast<RankedTensorType>(op.getSource().getType());
+    if (!srcTy.getElementType().isF32())
+      return rewriter.notifyMatchFailure(op, "f32 only");
+    auto elems = unpackLLElements(loc, adaptor.getSource(), rewriter);
+    if (elems.empty())
+      return rewriter.notifyMatchFailure(op, "empty source");
+    Value zero = b.f32_val(0.0f);
+    Value acc = rewriter.create<LLVM::FCmpOp>(loc, LLVM::FCmpPredicate::ogt,
+                                              elems[0], zero);
+    for (size_t i = 1; i < elems.size(); ++i) {
+      Value c = rewriter.create<LLVM::FCmpOp>(loc, LLVM::FCmpPredicate::ogt,
+                                              elems[i], zero);
+      acc = rewriter.create<LLVM::OrOp>(loc, acc, c);
+    }
+    rewriter.replaceOp(op, acc);
+    return success();
+  }
+};
+
+} // namespace
+
+namespace mlir::triton::HCU {
+
+void populateLaneAnyOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
+                                     RewritePatternSet &patterns,
+                                     PatternBenefit benefit) {
+  patterns.add<LaneAnyOpConversion>(typeConverter, benefit);
+}
+
+} // namespace mlir::triton::HCU

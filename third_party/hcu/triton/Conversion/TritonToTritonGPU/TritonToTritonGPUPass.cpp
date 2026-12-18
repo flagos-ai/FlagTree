@@ -532,8 +532,19 @@ struct TritonDotPattern : public OpConversionPattern<triton::DotOp> {
       Attribute encoding = triton::gpu::DotOperandEncodingAttr::get(
           getContext(), 0, dEncoding, aEltType);
       auto dstType = aType.cloneWithEncoding(encoding);
-      a = triton::gpu::ConvertLayoutOp::create(rewriter, a.getLoc(), dstType,
-                                               a);
+      auto cvtA = triton::gpu::ConvertLayoutOp::create(rewriter, a.getLoc(),
+                                                       dstType, a);
+      if (auto attr = op->getAttr("hcug.p_in_regs"))
+        cvtA->setAttr("hcug.p_in_regs", attr);
+      else if (Operation *aDef = a.getDefiningOp())
+        if (auto attr = aDef->getAttr("hcug.p_in_regs"))
+          cvtA->setAttr("hcug.p_in_regs", attr);
+      if (auto attr = op->getAttr("hcug.p_nocvt"))
+        cvtA->setAttr("hcug.p_nocvt", attr);
+      else if (Operation *aDef = a.getDefiningOp())
+        if (auto attr = aDef->getAttr("hcug.p_nocvt"))
+          cvtA->setAttr("hcug.p_nocvt", attr);
+      a = cvtA;
     }
     if (!mlir::isa<triton::gpu::DotOperandEncodingAttr>(bEncoding)) {
       Attribute encoding = triton::gpu::DotOperandEncodingAttr::get(

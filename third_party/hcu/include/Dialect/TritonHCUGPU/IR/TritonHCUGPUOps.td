@@ -353,7 +353,8 @@ def BufferLoadToLocalOp : TT_HCUGPU_Op<"buffer_load_to_local", [
       Optional<TT_Tensor>:$other,
       Optional<I32>:$stride,
       DefaultValuedAttr<TT_CacheModifierAttr, "::mlir::triton::CacheModifier::NONE">:$cache,
-      DefaultValuedAttr<I32Attr, "1">:$contiguity
+      DefaultValuedAttr<I32Attr, "1">:$contiguity,
+      DefaultValuedAttr<BoolAttr, "false">:$allowWideDirectLds
     );
     let results = (outs TTG_AsyncToken:$token);
 
@@ -986,6 +987,31 @@ def AsyncCopyMbarrierArriveOp : TT_HCUGPU_Op<"async_copy_mbarrier_arrive"> {
   );
   let assemblyFormat = "$barrier attr-dict `:` qualified(type($barrier))";
   let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
+// LaneAnyOp
+//===----------------------------------------------------------------------===//
+
+def LaneAnyOp : TT_HCUGPU_Op<"lane_any", [Pure]> {
+  let summary = "per-lane OR over the thread's own elements -> i1";
+  let description = [{
+    `lane_any` reduces a tensor to an i1 **per thread**, combining only the
+    elements that this thread owns (register-level OR/compare; no cross-lane,
+    no LDS, no barriers). The result may differ between waves/lanes, which
+    makes it suitable as a divergent `scf.if` condition (each lane skips or
+    executes independently).
+
+    Semantics used by the flash-mla rescale gate: for
+    `%m = tt.reduce(max, %x)` + `cmpf ogt, %m, 0.0`, the pair is equivalent to
+    `lane_any(%x)` with an `fcmp ogt, elem, 0.0` per owned element, because
+    `max(x) > 0` iff some element of `x` is `> 0`.
+  }];
+  let arguments = (ins AnyRankedTensor:$source);
+  let results = (outs AnyTypeOf<[I1]>:$result);
+  let assemblyFormat = [{
+    $source attr-dict `:` type($source) `->` type($result)
+  }];
 }
 
 #endif
