@@ -860,14 +860,15 @@ def test_mxfp8_dot_scaled_scales_and_acc(scale_mode):
 
 
 @pytest.mark.parametrize("k", [128, 256])
-def test_mxfp8_dot_scaled_multigroup_ub_guardrail(k):
+@pytest.mark.parametrize("as_typed_fp8", [False, True])
+def test_mxfp8_dot_scaled_multigroup_ub_guardrail(k, as_typed_fp8):
     """Verify large multi-group 64x64xK width=32 stays within 192 KiB UB via runtime scf.for."""
     _require_910b()
     rng = torch.Generator().manual_seed(910)
     m, n = 64, 64
     scale_k = k // 32
-    a_arg, a_ref = _make_scaled_operand((m, k), "e4m3", False, rng)
-    b_arg, b_ref = _make_scaled_operand((k, n), "e5m2", False, rng)
+    a_arg, a_ref = _make_scaled_operand((m, k), "e4m3", as_typed_fp8, rng)
+    b_arg, b_ref = _make_scaled_operand((k, n), "e5m2", as_typed_fp8, rng)
     sa = torch.randint(125, 130, (m, scale_k), dtype=torch.int32, generator=rng).to(torch.uint8)
     sb = torch.randint(125, 130, (n, scale_k), dtype=torch.int32, generator=rng).to(torch.uint8)
     out = torch.empty((m, n), dtype=torch.float32, device="npu")

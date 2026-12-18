@@ -9,6 +9,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -137,6 +138,74 @@ void specializeUnitColumnStride(
   b.setInsertionPoint(branch.elseYield());
 }
 
+bool isSoftwareStorageFloat(Type ty) {
+  return ty.isF64() || isa<Float8E4M3FNType, Float8E4M3FNUZType, Float8E5M2Type,
+                           Float8E5M2FNUZType>(ty);
+}
+
+// Rewrites top-level func.func memref<?xf8*/f64> arguments whose only uses are
+// builtin.unrealized_conversion_cast to width-matched integer memref<?xi8/i64>
+// directly to integer memref arguments. Removing the cast lets BiShengIR's
+// hivm-bind-sub-block split 2:1 AIV sub-blocks on typed FP8/FP64 kernels
+// without spilling UB, while keeping GM pointer ABI and arg attrs unchanged.
+void legalizeSoftwareStorageMemRefArgs(ModuleOp module) {
+  MLIRContext *ctx = module.getContext();
+  for (auto func : module.getOps<func::FuncOp>()) {
+    if (func.empty() || !SymbolTable::symbolKnownUseEmpty(func, module))
+      continue;
+    Block &entry = func.front();
+    SmallVector<Type> newInputs(func.getFunctionType().getInputs().begin(),
+                                func.getFunctionType().getInputs().end());
+    bool changed = false;
+    for (BlockArgument arg : entry.getArguments()) {
+      auto srcTy = dyn_cast<MemRefType>(arg.getType());
+      if (!srcTy || !isSoftwareStorageFloat(srcTy.getElementType()) ||
+          arg.use_empty())
+        continue;
+      Type rawElem =
+          IntegerType::get(ctx, srcTy.getElementType().getIntOrFloatBitWidth());
+      MemRefType expectedDstTy;
+      SmallVector<UnrealizedConversionCastOp> casts;
+      bool allRawCasts = true;
+      for (Operation *user : arg.getUsers()) {
+        auto castOp = dyn_cast<UnrealizedConversionCastOp>(user);
+        if (!castOp || castOp.getNumOperands() != 1 ||
+            castOp.getNumResults() != 1) {
+          allRawCasts = false;
+          break;
+        }
+        auto dstTy = dyn_cast<MemRefType>(castOp.getResult(0).getType());
+        if (!dstTy || dstTy.getElementType() != rawElem ||
+            dstTy.getShape() != srcTy.getShape() ||
+            dstTy.getLayout() != srcTy.getLayout() ||
+            dstTy.getMemorySpace() != srcTy.getMemorySpace()) {
+          allRawCasts = false;
+          break;
+        }
+        if (!expectedDstTy)
+          expectedDstTy = dstTy;
+        else if (expectedDstTy != dstTy) {
+          allRawCasts = false;
+          break;
+        }
+        casts.push_back(castOp);
+      }
+      if (!allRawCasts || !expectedDstTy)
+        continue;
+      newInputs[arg.getArgNumber()] = expectedDstTy;
+      arg.setType(expectedDstTy);
+      for (UnrealizedConversionCastOp castOp : casts) {
+        castOp.getResult(0).replaceAllUsesWith(arg);
+        castOp.erase();
+      }
+      changed = true;
+    }
+    if (changed)
+      func.setFunctionType(FunctionType::get(
+          ctx, newInputs, func.getFunctionType().getResults()));
+  }
+}
+
 struct LegalizeStridedDotStores
     : triton::impl::LegalizeStridedDotStoresBase<LegalizeStridedDotStores> {
   void runOnOperation() override {
@@ -153,6 +222,7 @@ struct LegalizeStridedDotStores
             bitcast, TypeRange{bitcast.getType()}, ValueRange{bitcast.getIn()});
       }
     });
+    legalizeSoftwareStorageMemRefArgs(getOperation());
 
     getOperation().walk([](bufferization::MaterializeInDestinationOp store) {
       auto dst = dyn_cast<MemRefType>(store.getDest().getType());

@@ -94,3 +94,19 @@ func.func @strided_3d(%a: tensor<2x16x64xi8>, %b: tensor<2x64x32xi8>, %init: ten
   bufferization.materialize_in_destination %dot in writable %dst : (tensor<2x16x32xi32>, memref<2x16x32xi32, strided<[2048, 64, 2]>>) -> ()
   return
 }
+
+// CHECK-LABEL: func.func @fp8_storage_args(
+// CHECK-SAME: %arg0: memref<?xi8> {tt.tensor_kind = 0 : i32}
+// CHECK-SAME: %arg1: memref<?xi64>
+// CHECK-SAME: %arg2: memref<?xf16>
+// CHECK-NOT: unrealized_conversion_cast
+// CHECK: memref.reinterpret_cast %arg0 {{.*}} : memref<?xi8> to memref<16xi8, strided<[1]>>
+// CHECK: memref.reinterpret_cast %arg1 {{.*}} : memref<?xi64> to memref<16xi64, strided<[1]>>
+func.func @fp8_storage_args(%a: memref<?xf8E4M3FN> {tt.tensor_kind = 0 : i32}, %b: memref<?xf64>, %c: memref<?xf16>) {
+  %a_i8 = builtin.unrealized_conversion_cast %a : memref<?xf8E4M3FN> to memref<?xi8>
+  %b_i64 = builtin.unrealized_conversion_cast %b : memref<?xf64> to memref<?xi64>
+  %va = memref.reinterpret_cast %a_i8 to offset: [0], sizes: [16], strides: [1] : memref<?xi8> to memref<16xi8, strided<[1]>>
+  %vb = memref.reinterpret_cast %b_i64 to offset: [0], sizes: [16], strides: [1] : memref<?xi64> to memref<16xi64, strided<[1]>>
+  %vc = memref.reinterpret_cast %c to offset: [0], sizes: [16], strides: [1] : memref<?xf16> to memref<16xf16, strided<[1]>>
+  return
+}
