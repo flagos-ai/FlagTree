@@ -37,7 +37,7 @@ def _masked_update(src, dst, REVERSE: tl.constexpr, HOLES: tl.constexpr):
         total = tl.where(mask, t, total)
         weight = tl.where(mask, n, weight)
     out = tl.sum(total, 1) / tl.sum(weight, 1)
-    tl.store(dst + tl.reshape(row, (16,)), out, tl.reshape(row < 17, (16,)))
+    tl.store(dst + tl.reshape(row, (16, )), out, tl.reshape(row < 17, (16, )))
 
 
 @triton.jit

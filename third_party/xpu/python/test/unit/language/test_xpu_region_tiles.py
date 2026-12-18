@@ -32,8 +32,8 @@ def test_while_tensor_state(dtype, block):
     x = ((torch.arange(4544) % 141) - 71).to(dtype)
     edges = (torch.arange(31) * 3 - 41).to(dtype)
     ref = torch.bucketize(x, edges, right=True)
-    out = torch.full((4608,), -91, dtype=torch.int64, device="cuda")
-    _bucket[(triton.cdiv(x.numel(), block),)](x.cuda(), edges.cuda(), out, x.numel(), block, num_stages=1)
+    out = torch.full((4608, ), -91, dtype=torch.int64, device="cuda")
+    _bucket[(triton.cdiv(x.numel(), block), )](x.cuda(), edges.cuda(), out, x.numel(), block, num_stages=1)
     cpu = out.cpu()
     assert torch.equal(cpu[:x.numel()], ref)
     assert torch.all(cpu[x.numel():] == -91)
@@ -65,9 +65,9 @@ def test_guarded_whole_buffer_transfer(dtype, block):
     x[-1] = float("inf")
     expected = torch.zeros(43, dtype=torch.bool)
     expected[[0, 1, 42]] = True
-    out = torch.full((128,), 165, dtype=torch.uint8, device="cuda")
-    _guarded_any[(43,)](x.cuda(), y.cuda(), out.view(torch.bool), n, width, block, num_warps=16, num_stages=1,
-                        debug=True, sanitize_overflow=False)
+    out = torch.full((128, ), 165, dtype=torch.uint8, device="cuda")
+    _guarded_any[(43, )](x.cuda(), y.cuda(), out.view(torch.bool), n, width, block, num_warps=16, num_stages=1,
+                         debug=True, sanitize_overflow=False)
     cpu = out.cpu()
     assert torch.equal(cpu[:43].view(torch.bool), expected)
     assert torch.all(cpu[43:] == 165)
