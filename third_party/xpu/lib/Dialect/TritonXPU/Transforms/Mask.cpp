@@ -1001,8 +1001,7 @@ public:
     if (!this->isUseMaskZero) {
       SmallVector<Operation *> keep;
       for (Operation *cmp : cmpiOps) {
-        for (Operation *op = cmp->getNextNode(); op;
-             op = op->getNextNode()) {
+        for (Operation *op = cmp->getNextNode(); op; op = op->getNextNode()) {
           WalkResult result = op->walk([&](triton::xpu::ReduceOp r) {
             if (r.getNumResults() < 2)
               return WalkResult::advance();

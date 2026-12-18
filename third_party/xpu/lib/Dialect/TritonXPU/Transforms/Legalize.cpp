@@ -1828,10 +1828,11 @@ struct SliceLoopCtx {
       mapping.map(combine.getArgument(1), input);
       Operation *next = b.clone(combine.front(), mapping);
       next->getResult(0).setType(input.getType());
-      Value first = b.create<arith::CmpIOp>(scanOp.getLoc(), arith::CmpIPredicate::eq,
-                                          loop.getInductionVar(), loop.getLowerBound());
+      Value first =
+          b.create<arith::CmpIOp>(scanOp.getLoc(), arith::CmpIPredicate::eq,
+                                  loop.getInductionVar(), loop.getLowerBound());
       Value prefix = b.create<arith::SelectOp>(scanOp.getLoc(), first, input,
-                                              next->getResult(0));
+                                               next->getResult(0));
       loop.getBody()->getTerminator()->setOperand(it->second, prefix);
       scanOp->getResult(0).replaceAllUsesWith(prefix);
       toErase.insert(scanOp);
@@ -4105,8 +4106,9 @@ static RankedTensorType singleRowScanType(triton::ScanOp scan,
     return {};
   Operation &op = body.front();
   if (!op.hasTrait<OpTrait::Elementwise>() ||
-      op.getName().getDialectNamespace() != "arith" || op.getNumResults() != 1 ||
-      op.getNumOperands() != 2 || op.getResult(0).getType() != ty.getElementType() ||
+      op.getName().getDialectNamespace() != "arith" ||
+      op.getNumResults() != 1 || op.getNumOperands() != 2 ||
+      op.getResult(0).getType() != ty.getElementType() ||
       op.getOperand(0) != body.getArgument(0) ||
       op.getOperand(1) != body.getArgument(1) ||
       body.getTerminator()->getOperand(0) != op.getResult(0))
@@ -4195,7 +4197,8 @@ void OpTree::lowerSlicingLoop() {
   }
   llvm::DenseMap<Operation *, unsigned> columnPrefixes;
   for (Operation *candidate : slicingOps_) {
-    auto ty = singleRowScanType(dyn_cast<triton::ScanOp>(candidate), iterCount_);
+    auto ty =
+        singleRowScanType(dyn_cast<triton::ScanOp>(candidate), iterCount_);
     if (!ty)
       continue;
     auto zero = builder.getZeroAttr(ty.getElementType());
