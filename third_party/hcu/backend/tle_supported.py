@@ -4,9 +4,9 @@ TLE_SUPPORTED_PRIMITIVES = [
     "raw.call_smem",
 
     ## TLE-Lite
+    "range",
     "extract_tile",
     "cumsum",
-    "range",
 
     ## TLE-Struct GPU
     "gpu.alloc",

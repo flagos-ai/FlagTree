@@ -4,8 +4,8 @@ TLE_SUPPORTED_PRIMITIVES = [
     "raw.call_smem",
 
     ## TLE-Lite
-    "load",
     "range",
+    "load",
     "extract_tile",
     "insert_tile",
     "distributed_barrier",
