@@ -104,30 +104,6 @@ static tile::MemorySpace attrToCommonIRMemorySpace(Attribute attr) {
 }
 #endif // __FLAGTREE_COMMON_IR__
 
-#ifndef __HCU__
-static ttg::TMACopyOp createTmaCopy(TritonOpBuilder &self, Value src, Value dst,
-                                    ArrayRef<Value> indices, Value barrier = {},
-                                    IntegerAttr expectBytes = {}) {
-#if defined(__FLAGTREE_COMMON_IR__) && defined(__NVIDIA__)
-  // Direct builder calls bypass the Python get_memdesc bridge.
-  auto bridge = [&](Value value) -> Value {
-    if (!isa<tile::BufType>(value.getType()))
-      return value;
-    Type type = tt::inferTileMemDescType(value);
-    if (!type)
-      throw py::value_error(
-          "cannot infer shared memory descriptor for TMA copy");
-    return self
-        .create<UnrealizedConversionCastOp>(TypeRange{type}, ValueRange{value})
-        .getResult(0);
-  };
-  src = bridge(src);
-  dst = bridge(dst);
-#endif
-  return self.create<ttg::TMACopyOp>(src, dst, indices, barrier, expectBytes);
-}
-#endif
-
 extern std::vector<int64_t>
 computeAliasOperandIndices(TritonOpBuilder &self, std::string_view text,
                            const std::vector<Value> &args,
@@ -408,7 +384,8 @@ void init_triton_tle_ir(py::module &&m) {
 #ifdef __HCU__
              self.create<ttg::TMACopyOp>(src, dst, indices);
 #else
-             createTmaCopy(self, src, dst, indices);
+             self.create<ttg::TMACopyOp>(src, dst, indices, Value(),
+                                         IntegerAttr());
 #endif
              return;
            })
@@ -432,8 +409,8 @@ void init_triton_tle_ir(py::module &&m) {
             IntegerAttr expectBytesAttr;
             if (expectBytes > 0)
               expectBytesAttr = builder.getI32IntegerAttr(expectBytes);
-            auto copy = createTmaCopy(self, src, dst, indices,
-                                      barrierValue, expectBytesAttr);
+            auto copy = self.create<ttg::TMACopyOp>(
+                src, dst, indices, barrierValue, expectBytesAttr);
             copy.setEvict(evictionPolicy);
 #endif
           },
@@ -460,8 +437,8 @@ void init_triton_tle_ir(py::module &&m) {
              IntegerAttr expectBytesAttr;
              if (expectBytes > 0)
                expectBytesAttr = self.getBuilder().getI32IntegerAttr(expectBytes);
-             auto op = createTmaCopy(self, src, dst, indices,
-                                      barrierValue, expectBytesAttr);
+             auto op = self.create<ttg::TMACopyOp>(
+                 src, dst, indices, barrierValue, expectBytesAttr);
 #endif
 #ifndef __HCU__
             op.setEvict(evictionPolicy);

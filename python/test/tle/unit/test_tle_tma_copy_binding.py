@@ -6,6 +6,7 @@ import pytest
 import triton
 import triton.language as tl
 import triton.experimental.tle.language as tle
+from triton.experimental.tle.language.gpu import semantic as tle_semantic
 from triton._filecheck import run_parser
 from triton.backends.compiler import GPUTarget
 from triton.language.core import builtin, _unwrap_if_constexpr
@@ -14,7 +15,8 @@ from triton.language.core import builtin, _unwrap_if_constexpr
 @builtin
 def _copy_with_binding(descriptor, destination, logical_shape, policy, _semantic=None):
     offsets = [_semantic.to_tensor(0).handle for _ in destination.shape]
-    arguments = [descriptor.handle, destination.handle, offsets, None, -1]
+    memdesc = tle_semantic.get_memdesc(destination, _semantic)
+    arguments = [descriptor.handle, memdesc, offsets, None, -1]
     if _unwrap_if_constexpr(logical_shape):
         arguments.append(list(destination.shape))
     if _unwrap_if_constexpr(policy):
@@ -52,9 +54,10 @@ def test_tma_copy_binding_preserves_call_forms(logical_shape, policy):
 @builtin
 def _round_trip_with_binding(descriptor, shared, _semantic=None):
     offsets = [_semantic.to_tensor(0).handle for _ in shared.shape]
+    memdesc = tle_semantic.get_memdesc(shared, _semantic)
     copy = _semantic.builder.create_tma_copy
-    copy(descriptor.handle, shared.handle, offsets, barrier=None, expect_bytes=-1, copy_shape=list(shared.shape))
-    copy(shared.handle, descriptor.handle, offsets)
+    copy(descriptor.handle, memdesc, offsets, barrier=None, expect_bytes=-1, copy_shape=list(shared.shape))
+    copy(memdesc, descriptor.handle, offsets)
 
 
 @triton.jit
