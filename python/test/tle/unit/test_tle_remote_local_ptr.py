@@ -88,14 +88,14 @@ def _requires_flagcx(text):
 
 @pytest.mark.skipif(not _is_gcu(), reason="Enflame backend heuristic")
 def test_cluster_remote_pointer_does_not_require_flagcx():
-    ttir = ('"tle.remote_pointers"(%p, %id) <{operandSegmentSizes = array<i32: 1, 0, 1, 0>, '
+    ttir = ('"tle.remote_pointers"(%p, %id) <{operandSegmentSizes = array<i32: 1, 0, 1, 0, 0, 0>, '
             'space = "cluster"}>')
     assert _requires_flagcx(ttir) is False
 
 
 @pytest.mark.skipif(not _is_gcu(), reason="Enflame backend heuristic")
 def test_node_remote_pointer_requires_flagcx():
-    ttir = ('"tle.remote_pointers"(%p, %id) <{operandSegmentSizes = array<i32: 1, 0, 1, 0>, '
+    ttir = ('"tle.remote_pointers"(%p, %id) <{operandSegmentSizes = array<i32: 1, 0, 1, 0, 0, 0>, '
             'space = "node"}>')
     assert _requires_flagcx(ttir) is True
 

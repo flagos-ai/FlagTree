@@ -504,6 +504,8 @@ def Tle_RemotePointersOp : Tle_Op<"remote_pointers", [
     TT_Int:$shard_id,
     StrAttr:$space,
     Optional<TT_IntLike>:$offset,
+    Optional<I32>:$signal_slot,
+    Optional<I64>:$local_mem,
     OptionalAttr<I32Attr>:$context_id,
     OptionalAttr<Tle_FlagCXCoopKindAttr>:$coop_kind,
     UnitAttr:$transfer,
@@ -526,7 +528,7 @@ def Tle_GetNumPesOp : Tle_Op<"get_num_pes"> {
   let hasVerifier = 1;
 }
 
-class Tle_RemoteTransferOp<string mnemonic> : Tle_Op<mnemonic, [
+class Tle_RemoteTransferOp<string mnemonic, dag extraArgs = (ins)> : Tle_Op<mnemonic, [
     MemoryEffects<[MemRead, MemWrite]>
 ]> {
   let summary = "execute a fused FlagCX memory transfer";
@@ -542,7 +544,7 @@ class Tle_RemoteTransferOp<string mnemonic> : Tle_Op<mnemonic, [
     order selects the FlagCX memory order and defaults to relaxed.
   }];
 
-  let arguments = (ins
+  let arguments = !con((ins
     I64:$src,
     I64:$dst_mem,
     I64:$comm,
@@ -555,13 +557,18 @@ class Tle_RemoteTransferOp<string mnemonic> : Tle_Op<mnemonic, [
     Tle_FlagCXCoopKindAttr:$coop_kind,
     DefaultValuedAttr<Tle_FlagCXTeamKindAttr, "::mlir::triton::tle::FlagCXTeamKind::WORLD">:$team_kind,
     DefaultValuedAttr<Tle_MemoryOrderAttr, "::mlir::triton::tle::MemoryOrder::RELAXED">:$order
-  );
+  ), extraArgs);
 
   let hasVerifier = 1;
 }
 
-def Tle_RemotePutOp : Tle_RemoteTransferOp<"remote_put"> {
+def Tle_RemotePutOp : Tle_RemoteTransferOp<"remote_put", (ins Optional<I32>:$signal_slot)> {
   let summary = "put data from local registered memory to a peer";
+  let description = [{
+    A signal_slot selects a network PUT with one receiver-side increment after
+    payload delivery. This form requires a WORLD peer, a network context and
+    the default order. The receiver owns the matching acquire wait.
+  }];
 }
 
 def Tle_RemoteGetOp : Tle_RemoteTransferOp<"remote_get"> {

@@ -690,6 +690,11 @@ struct TritonTleFuseRemoteTransfers
 
       PointerExpr &localExpr = isPut ? srcExpr : dstExpr;
       PointerExpr &remoteExpr = isPut ? dstExpr : srcExpr;
+      auto marker = remoteExpr.remote;
+      if (isGet && marker.getSignalSlot()) {
+        recordFailure(marker, "signal_slot is only supported on node puts");
+        continue;
+      }
       auto func = store->getParentOfType<tt::FuncOp>();
       if (!func || !localExpr.localArg ||
           localExpr.localArg.getOwner() != &func.getBody().front()) {
@@ -751,7 +756,8 @@ struct TritonTleFuseRemoteTransfers
                       "valid_n on tl.load and tl.store");
         continue;
       }
-      auto marker = remoteExpr.remote;
+      Value localMem =
+          marker.getLocalMem() ? marker.getLocalMem() : marker.getSrc();
       auto teamKind = tle::FlagCXTeamKindAttr::get(
           builder.getContext(), marker.getSpace() == "device"
                                     ? tle::FlagCXTeamKind::INTRA
@@ -759,20 +765,21 @@ struct TritonTleFuseRemoteTransfers
 
       if (isPut) {
         builder.create<tle::RemotePutOp>(
-            loc, marker.getSrc(), marker.getSrc(), marker.getComm(),
+            loc, localMem, marker.getSrc(), marker.getComm(),
             marker.getShardId(), srcOffset, dstOffset, nelems,
             marker.getContextIdAttr(), builder.getI64IntegerAttr(elemBytes),
-            marker.getCoopKindAttr(), teamKind, marker.getOrderAttr());
+            marker.getCoopKindAttr(), teamKind, marker.getOrderAttr(),
+            marker.getSignalSlot());
       } else {
         builder.create<tle::RemoteGetOp>(
-            loc, marker.getSrc(), marker.getSrc(), marker.getComm(),
+            loc, marker.getSrc(), localMem, marker.getComm(),
             marker.getShardId(), srcOffset, dstOffset, nelems,
             marker.getContextIdAttr(), builder.getI64IntegerAttr(elemBytes),
             marker.getCoopKindAttr(), teamKind, marker.getOrderAttr());
       }
 
       unsigned localArgNumber = localExpr.localArg.getArgNumber();
-      if (std::optional<int64_t> memHandle = getConstantI64(marker.getSrc()))
+      if (std::optional<int64_t> memHandle = getConstantI64(localMem))
         localBindings.emplace_back(isPut ? 's' : 'd', localArgNumber,
                                    *memHandle);
       store.erase();

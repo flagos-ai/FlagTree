@@ -40,23 +40,13 @@ using namespace mlir::triton;
 
 enum class RemoteTransferKind { Put, Get };
 
-static LLVM::LLVMFuncOp getOrInsertTransfer(ModuleOp module, MLIRContext *ctx,
-                                            RemoteTransferKind kind) {
-  const char *funcName =
-      kind == RemoteTransferKind::Put ? "flagcxDevPut" : "flagcxDevGet";
-  if (auto func = module.lookupSymbol<LLVM::LLVMFuncOp>(funcName))
+static LLVM::LLVMFuncOp getOrInsertCallee(ModuleOp module, StringRef name,
+                                          Type result, ArrayRef<Type> args) {
+  if (auto func = module.lookupSymbol<LLVM::LLVMFuncOp>(name))
     return func;
-
-  auto voidTy = LLVM::LLVMVoidType::get(ctx);
-  auto ptrTy = LLVM::LLVMPointerType::get(ctx);
-  auto i32Ty = IntegerType::get(ctx, 32);
-  auto i64Ty = IntegerType::get(ctx, 64);
-  SmallVector<Type> argTypes{ptrTy, ptrTy, i64Ty, ptrTy, i64Ty, i64Ty,
-                             i32Ty, i32Ty, i32Ty, i32Ty, i32Ty, i32Ty};
-  auto funcTy = LLVM::LLVMFunctionType::get(voidTy, argTypes, false);
+  auto funcTy = LLVM::LLVMFunctionType::get(result, args, false);
   OpBuilder builder(module.getBodyRegion());
-  auto func =
-      builder.create<LLVM::LLVMFuncOp>(module.getLoc(), funcName, funcTy);
+  auto func = builder.create<LLVM::LLVMFuncOp>(module.getLoc(), name, funcTy);
   func.setLinkage(LLVM::Linkage::External);
   return func;
 }
@@ -78,7 +68,7 @@ lowerRemoteTransfer(Location loc, Operation *op, Value srcHandle,
                     int32_t contextId, int64_t elemBytes,
                     tle::FlagCXTeamKind teamKind, tle::FlagCXCoopKind coopKind,
                     tle::MemoryOrder order, RemoteTransferKind kind,
-                    std::optional<int64_t> constantNelems,
+                    Value signalSlot, std::optional<int64_t> constantNelems,
                     ConversionPatternRewriter &rewriter) {
   ModuleOp module = op->getParentOfType<ModuleOp>();
   if (!module)
@@ -127,8 +117,31 @@ lowerRemoteTransfer(Location loc, Operation *op, Value srcHandle,
   Value scope = makeI32(static_cast<int32_t>(tle::SyncScope::SYSTEM));
   Value orderValue = makeI32(static_cast<int32_t>(order));
 
-  LLVM::LLVMFuncOp transfer = getOrInsertTransfer(module, ctx, kind);
+  auto voidTy = LLVM::LLVMVoidType::get(ctx);
+  auto i64Ty = rewriter.getI64Type();
+  // A network PUT with one receiver-side increment is a single transport
+  // operation. A separate signal would not guarantee payload visibility.
+  if (signalSlot) {
+    auto getNet = getOrInsertCallee(module, "flagcxDevNetGetFromCommS", ptrTy,
+                                    {ptrTy, i32Ty});
+    auto net = rewriter.create<LLVM::CallOp>(loc, TypeRange{ptrTy},
+                                             FlatSymbolRefAttr::get(getNet),
+                                             ValueRange{comm, contextIdValue});
+    auto put = getOrInsertCallee(module, "flagcxDevNetPutS_RSigInc", voidTy,
+                                 {ptrTy, ptrTy, i32Ty, i32Ty, ptrTy, i64Ty,
+                                  ptrTy, i64Ty, i64Ty, i32Ty, i32Ty});
+    rewriter.create<LLVM::CallOp>(
+        loc, TypeRange{}, FlatSymbolRefAttr::get(put),
+        ValueRange{net.getResult(), comm, teamKindValue, peer, dstMem,
+                   dstByteOffset, srcMem, srcByteOffset, byteCount,
+                   coopKindValue, signalSlot});
+    return success();
+  }
   bool isPut = kind == RemoteTransferKind::Put;
+  auto transfer =
+      getOrInsertCallee(module, isPut ? "flagcxDevPut" : "flagcxDevGet", voidTy,
+                        {ptrTy, ptrTy, i64Ty, ptrTy, i64Ty, i64Ty, i32Ty, i32Ty,
+                         i32Ty, i32Ty, i32Ty, i32Ty});
   rewriter.create<LLVM::CallOp>(
       loc, TypeRange{}, FlatSymbolRefAttr::get(transfer),
       ValueRange{comm, isPut ? dstMem : srcMem,
@@ -153,7 +166,7 @@ struct RemotePutOpConversion : public ConvertOpToLLVMPattern<tle::RemotePutOp> {
             adaptor.getSrcOffset(), adaptor.getDstOffset(), adaptor.getNelems(),
             static_cast<int32_t>(op.getContextIdAttr().getInt()),
             op.getElemBytesAttr().getInt(), op.getTeamKind(), op.getCoopKind(),
-            op.getOrder(), RemoteTransferKind::Put,
+            op.getOrder(), RemoteTransferKind::Put, adaptor.getSignalSlot(),
             getConstantInt(op.getNelems()), rewriter)))
       return failure();
     rewriter.eraseOp(op);
@@ -175,7 +188,7 @@ struct RemoteGetOpConversion : public ConvertOpToLLVMPattern<tle::RemoteGetOp> {
             adaptor.getSrcOffset(), adaptor.getDstOffset(), adaptor.getNelems(),
             static_cast<int32_t>(op.getContextIdAttr().getInt()),
             op.getElemBytesAttr().getInt(), op.getTeamKind(), op.getCoopKind(),
-            op.getOrder(), RemoteTransferKind::Get,
+            op.getOrder(), RemoteTransferKind::Get, Value(),
             getConstantInt(op.getNelems()), rewriter)))
       return failure();
     rewriter.eraseOp(op);

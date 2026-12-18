@@ -1688,15 +1688,15 @@ def _normalize_transfer_context_id(context_id) -> int:
     return context_id
 
 
-def _create_transfer_remote_pointer(ctx, shard_id, scope, space, dtype, coopkind, context_id, order,
-                                    _semantic) -> tl.tensor:
+def _create_transfer_remote_pointer(ctx, shard_id, scope, space, dtype, coopkind, context_id, order, signal_slot,
+                                    local_mem, _semantic) -> tl.tensor:
     from triton.runtime import DistributedRtContext
     if dtype is None:
         raise TypeError(f'tle.remote(..., space="{space}") in copy mode requires dtype')
 
     ctx = tl._unwrap_if_constexpr(ctx)
-    if not isinstance(ctx, DistributedRtContext):
-        raise TypeError(f"{space} space ctx must be DistributedRtContext, got {type(ctx).__name__}")
+    if not isinstance(ctx, (DistributedRtContext, tl.tuple)):
+        raise TypeError(f"{space} space requires DistributedRtContext or a (memory, communicator) handle pair")
 
     builder = _semantic.builder
     if not hasattr(builder, "create_remote_pointers"):
@@ -1718,6 +1718,18 @@ def _create_transfer_remote_pointer(ctx, shard_id, scope, space, dtype, coopkind
 
     src_mem = _parse_src_arg(builder, ctx, 0)
     comm = _parse_src_arg(builder, ctx, 1)
+    options = {}
+    if signal_slot is not None:
+        if order is not None and order != _require_memory_order("relaxed"):
+            raise ValueError("a signaled network PUT requires relaxed order")
+        if isinstance(signal_slot,
+                      tl.tensor) and signal_slot.dtype.is_int() and signal_slot.dtype.primitive_bitwidth > 32:
+            raise TypeError("signal_slot must fit in i32 without truncation")
+        options["signal_slot"] = _normalize_signal_scalar(signal_slot, "signal_slot", tl.int32, _semantic).handle
+    if local_mem is not None:
+        if not isinstance(local_mem, tl.tensor) or local_mem.shape or local_mem.dtype not in (tl.int64, tl.uint64):
+            raise TypeError("local_mem must be a scalar 64-bit device memory handle")
+        options["local_mem"] = local_mem.handle
     remote_ptr_dtype = tl.pointer_type(dtype, 1)
     remote_op = builder.create_remote_pointers(
         remote_ptr_dtype.to_ir(builder),
@@ -1730,6 +1742,7 @@ def _create_transfer_remote_pointer(ctx, shard_id, scope, space, dtype, coopkind
         coop_kind,
         transfer=space == "device",
         order=order,
+        **options,
     )
     return tl.tensor(remote_op.get_result(0), remote_ptr_dtype)
 
@@ -1749,6 +1762,8 @@ def remote(
     context_id: int = 0,
     mode: str | None = None,
     order: MemoryOrder | attr.MemoryOrder | str | None = None,
+    signal_slot: int | tl.tensor | None = None,
+    local_mem: tl.tensor | None = None,
     _semantic: TLESemantic | None = None,
 ):
     """
@@ -1759,8 +1774,8 @@ def remote(
       should then use `tle.gpu.local_ptr(...)` to materialize remote pointers.
     - tl.tensor shared-memory pointer (scalar or tensor): returns remote
       pointer directly.
-    - DistributedRtContext in copy mode: returns a global pointer marker
-      consumed by a direct `tl.load`/`tl.store` copy pattern.
+    - DistributedRtContext or a runtime (memory, communicator) pair in
+      copy mode produces a marker for a contiguous load/store copy.
 
     In cluster space, `shard_id` is the target block id within the cluster.
     In device space, an integer names a node-local rank. Tuple coordinates
@@ -1772,11 +1787,19 @@ def remote(
 
     Copy mode is selected by `space="node"`. For `space="device"`, use
     `mode="copy"` or set `FLAGCX_LOAD=ON` on the NVIDIA backend.
-    In copy mode, `tensor` must be the registered-memory
-    `DistributedRtContext` created by `create_dist_tensor`. A load from the local
-    buffer followed by a store through the returned pointer performs a put.
-    Loading through the returned pointer and storing to the local buffer performs
-    a get. The local buffer root must be the entry pointer for that buffer.
+    In copy mode, pass a registered-memory `DistributedRtContext` or a pair
+    of scalar 64-bit device handles `(memory, communicator)`. A local load
+    and a store through the marker perform a put. Reversing the copy
+    performs a get. The local buffer must be a kernel pointer argument.
+    For `space="node"`, use `local_mem` to supply a separate local
+    registration handle for that buffer. The caller is responsible for
+    matching runtime handles to registered allocations.
+
+    A node put with `signal_slot` uses one network PUT that increments
+    the peer's signal after payload delivery. It requires a network context
+    and relaxed order. The caller provides an allocated, in-range slot
+    (a nonnegative scalar i32), waits with acquire semantics on the
+    receiver, and manages send-buffer completion before reuse.
 
     Scalar copies transfer one element and default source/destination offsets
     to zero. Tensor copies require the same contiguous range
@@ -1829,13 +1852,17 @@ def remote(
     scope = tl._unwrap_if_constexpr(scope)
     offset = tl._unwrap_if_constexpr(offset)
     order = tl._unwrap_if_constexpr(order)
+    signal_slot = tl._unwrap_if_constexpr(signal_slot)
+    local_mem = tl._unwrap_if_constexpr(local_mem)
+    if space != "node" and (signal_slot is not None or local_mem is not None):
+        raise TypeError("signal_slot and local_mem require node space")
     if (space == "node" or mode == "copy"
             or (space == "device" and getattr(_semantic.builder.options, "flagcx_load", False))):
         if offset is not None:
             raise TypeError(f'tle.remote(..., space="{space}") in copy mode does not accept offset; '
                             'add element offsets to the returned pointer')
         remote_ptr = _create_transfer_remote_pointer(tensor, shard_id, scope, space, dtype, coopkind, context_id, order,
-                                                     _semantic)
+                                                     signal_slot, local_mem, _semantic)
         if space == "device" and scope is not None:
             _apply_mesh_cluster_launch(scope, _semantic)
         return remote_ptr
