@@ -386,7 +386,7 @@ code stays untouched.
 6. Order is `[comm, mem]`; the binder's dict follows signature order, so
    `bound_args.values()` already starts with the two values.
 7. Audit `launch_metadata` (`jit.py:566-575` zips `src.fn.arg_names` with the
-   args) and `validate_node_launch_bindings` for the two extra leading values;
+   args) and `validate_remote_launch_bindings` for the two extra leading values;
    they matter only for kernels that define `launch_metadata`.
 
 Calibration: passing a Python int to a `*i64` slot does NOT fail parsing;

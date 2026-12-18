@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     IterableType = Union[list[Any], tuple[Any, ...], core.tuple, core.tuple_type]
     ObjPath = tuple[int, ...]
 
-# Construction limit: NVIDIA/HCU/MUSA node transfers may use large tensors that
+# Construction limit: NVIDIA/HCU/MUSA remote transfers may use large tensors that
 # are eliminated by fusion. Those pipelines separately limit surviving tensors
 # to 2^20. Keep this in sync with maxTensorNumElements in Traits.h (incl. the
 # mthreads Traits.h overlay).
