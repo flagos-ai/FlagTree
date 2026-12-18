@@ -41,7 +41,7 @@ from .utils import DIST_DEV_MODE
 downloader = utils.tools.DownloadManager()
 configs = configs
 flagtree_backend = configs.flagtree_backend
-FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "hcu", "enflame", "mthreads", "xpu"}
+FLAGCX_SUPPORT_BACKENDS = {"nvidia", "iluvatar", "hcu", "enflame", "mthreads", "xpu", "metax"}
 
 
 def get_console_colors() -> Tuple[str, str]:
@@ -829,7 +829,17 @@ def handle_flagtree_backend():
 
 def handle_plugin_backend(editable):
     plugin_mode = os.getenv("FLAGTREE_PLUGIN")
-    if (plugin_mode and plugin_mode.upper() not in ["0", "OFF"]) or not flagtree_backend:
+    if plugin_mode and plugin_mode.upper() not in ["0", "OFF"]:
+        # The plugin is built from source in this mode. A backend that also
+        # ships a prebuilt plugin may have left a copy behind from an earlier
+        # non-plugin build, and packaging would ship that stale binary instead
+        # of the one just built. Only the backend knows which artifact that is
+        # and where it lands, so it gets to decide.
+        hook = get_hook_instance("prepare_plugin_mode")
+        if hook:
+            hook(backend=flagtree_backend, cache=cache)
+        return
+    if not flagtree_backend:
         return
     flagtree_backend_dir = cache.sub_dirs[flagtree_backend]
     flagtree_plugin_so = flagtree_backend + "TritonPlugin.so"

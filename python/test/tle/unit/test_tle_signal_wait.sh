@@ -10,7 +10,14 @@ export FLAGCX_IB_HCA=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_6,mlx5_7,mlx5_8,mlx5_9
 export FLAGCX_USE_HETERO_COMM=1
 export FLAGCX_MEM_ENABLE=1
 export FLAGCX_VMM_ENABLE=0
-export FLAGCX_P2P_DISABLE=1
+# Backends whose windows only have a node-local data path (MUSA, HCU, MetaX)
+# need P2P enabled; the rest keep the historical default of forcing the network.
+if [ -z "${FLAGCX_P2P_DISABLE+x}" ]; then
+    case "${FLAGTREE_BACKEND:-}" in
+        mthreads | hcu | metax) export FLAGCX_P2P_DISABLE=0 ;;
+        *) export FLAGCX_P2P_DISABLE=1 ;;
+    esac
+fi
 
 
 nproc_per_node="${NPROC_PER_NODE:-2}"

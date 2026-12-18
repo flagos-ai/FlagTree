@@ -1,10 +1,22 @@
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/lib)
 include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)
 add_subdirectory(include)
 add_subdirectory(lib)
 if(TRITON_BUILD_PYTHON_MODULE)
+  # FlagCx lowering patterns only; the frontend bindings live in libtriton
+  # (see third_party/metax/CMakeLists.txt) so they share ir::getBuilderClass().
+  set(_METAX_PLUGIN_EXTRA_LIBS "")
+  if(FLAGCX_ENABLED AND TARGET FlagCxToLLVM)
+    list(APPEND _METAX_PLUGIN_EXTRA_LIBS FlagCxToLLVM TleIR TleTools)
+  endif()
+
+  # Compile the MetaX passes straight into libtriton (object form). The MACA
+  # dialect is a static library hidden behind --exclude-libs, so a separately
+  # linked metaxTritonPlugin.so cannot satisfy libtriton's MACA references.
   add_triton_plugin(TritonMETAX ${CMAKE_CURRENT_SOURCE_DIR}/triton_metax.cc
     LINK_LIBS TritonMETAXGPUToLLVM MLIRMACADialect MLIRGPUToMACATransforms
+              ${_METAX_PLUGIN_EXTRA_LIBS}
   )
   add_library(metaxTritonPlugin SHARED
     ${CMAKE_CURRENT_SOURCE_DIR}/triton_metax.cc
@@ -28,6 +40,7 @@ if(TRITON_BUILD_PYTHON_MODULE)
     $<TARGET_OBJECTS:TritonMETAXGPUTransforms>
   )
   target_link_libraries(metaxTritonPlugin PRIVATE
+    ${_METAX_PLUGIN_EXTRA_LIBS}
     $<TARGET_FILE:MLIRMACADialect>
     $<TARGET_FILE:MLIRGPUToMACATransforms>
     Python3::Module
