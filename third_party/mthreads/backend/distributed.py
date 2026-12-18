@@ -1,8 +1,4 @@
-"""MThreads FlagCX runtime discovery and device-library linking.
-
-Self-contained for main (does not require the shared `_flagcx_config` from
-HCU FlagCX PR #1441).
-"""
+"""MThreads FlagCX runtime discovery and device-library linking."""
 
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -13,6 +9,8 @@ import hashlib
 import json
 import os
 import sys
+
+from triton.experimental._flagcx_config import FlagCXBackendAdapter
 
 
 def flagcx_packages_detector() -> bool:
@@ -148,7 +146,7 @@ class FlagcxRuntimeConfig:
 flagcx_rt_conf = FlagcxRuntimeConfig()
 
 
-class MusaFlagCXBackendAdapter:
+class MusaFlagCXBackendAdapter(FlagCXBackendAdapter):
     """MUSA/torch_musa APIs used by FlagCX TLE communication."""
 
     device_type = "musa"

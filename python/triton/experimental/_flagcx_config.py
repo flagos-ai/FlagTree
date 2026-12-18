@@ -121,6 +121,12 @@ class FlagcxRuntimeConfig:
 class FlagCXBackendAdapter:
     """Runtime operations supplied by a backend, imported only when needed."""
 
+    # flagcxMemAllocator_t value (flagcxMemCCL=0, flagcxMemSHMEM=1).
+    mem_allocator_type = 0
+    # When True, create DevComm right after flagcxCommInitRank (e.g. SHMEM
+    # backends whose symmetric heap initializes inside flagcxDevCommCreate).
+    eager_dev_comm_create = False
+
     @property
     def device_type(self):
         raise NotImplementedError
@@ -138,10 +144,45 @@ class FlagCXBackendAdapter:
         import torch
         return torch.get_device_module(self.device_type)
 
+    @property
+    def allocator_lib_suffix(self):
+        return ""
+
     @contextmanager
     def compile_allocator_guard(self):
         """Override for temporary backend build setup, restoring it on exit."""
         yield
+
+    def prepare_init_env(self):
+        """Optional environment hook executed before initializing FlagCX."""
+        return None
+
+    def compile_allocator(self, lib_path, include_path, lib_dir):
+        """Optional custom compiler for the PyTorch PluggableAllocator shim.
+
+        Returning False/None delegates to the default torch.utils.cpp_extension
+        load_inline path.
+        """
+        return False
+
+    def make_mem_pool(self, allocator):
+        return self.device_module.MemPool(allocator)
+
+    def prepare_uid_tensor(self, id_bytes, device_index):
+        import torch
+        return torch.frombuffer(bytearray(id_bytes), dtype=torch.uint8).to(device=f"{self.device_type}:{device_index}")
+
+    def allocate_dist_tensor(self, shape, *, dtype, device, get_mem_pool_fn):
+        import torch
+        device_module = self.device_module
+        # CUDA IPC maps the allocation base. An exclusive pool keeps the tensor
+        # at offset zero, even when the default allocator has partially used blocks.
+        with device_module.device(device):
+            pool = device_module.MemPool()
+            with device_module.use_mem_pool(pool):
+                tensor = torch.empty(shape, dtype=dtype, device=device)
+        tensor._tle_window_pool = pool
+        return tensor
 
 
 class CudaFlagCXBackendAdapter(FlagCXBackendAdapter):
