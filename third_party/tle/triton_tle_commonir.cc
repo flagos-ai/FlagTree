@@ -168,6 +168,24 @@ void init_triton_tle(py::module &&m) {
              op->setAttr("tle.gpu_layout", targetLayout);
              return op.getResult();
            })
+      .def(
+          "create_tile_reshape",
+          [](TritonOpBuilder &self, Value source,
+             const std::vector<int64_t> &shape,
+             Attribute targetLayout) -> Value {
+            auto srcBuf = dyn_cast<tile::BufType>(source.getType());
+            if (!srcBuf)
+              throw py::value_error("tile.reshape requires a tile buffer");
+            auto resTy = tile::BufType::get(srcBuf.getContext(), shape,
+                                            srcBuf.getElementType(),
+                                            srcBuf.getMemorySpace());
+            auto op = self.create<tile::ReshapeOp>(resTy, source);
+            if (targetLayout)
+              op->setAttr("tle.gpu_layout", targetLayout);
+            return op.getResult();
+          },
+          py::arg("source"), py::arg("shape"),
+          py::arg("target_layout") = Attribute())
       .def("create_tile_to_tensor",
            [](TritonOpBuilder &self, Value &src, bool /*writable*/) -> Value {
              auto srcBuf = mlir::cast<tile::BufType>(src.getType());

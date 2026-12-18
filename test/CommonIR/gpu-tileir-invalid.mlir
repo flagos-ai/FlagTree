@@ -241,3 +241,47 @@ tt.func @bad_other(%ptr: tensor<8x!tt.ptr<f32>>, %buf: !tile.buf<[8], f32, share
   tile.copy %ptr -> %buf mask %mask : tensor<8xi1> other %other : tensor<8xf16> : tensor<8x!tt.ptr<f32>>, !tile.buf<[8], f32, shared>
   tt.return
 }
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+tt.func @reshape_invalid_layout() {
+  %buf = tile.alloc {space = 7 : i64, tle.gpu_layout = #shared} : <[16], f32, shared>
+  // expected-error@+1 {{GPU tile.reshape requires a shared-memory layout}}
+  %view = tile.reshape %buf {tle.gpu_layout = 1 : i64} : <[16], f32, shared> -> <[2, 8], f32, shared>
+  tt.return
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#other = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0, 1]}>
+tt.func @reshape_layout_mismatch() {
+  %buf = tile.alloc {space = 7 : i64, tle.gpu_layout = #shared} : <[16], f32, shared>
+  // expected-error@+1 {{tile.reshape layout does not match the inferred shared-memory layout}}
+  %view = tile.reshape %buf {tle.gpu_layout = #other} : <[16], f32, shared> -> <[2, 8], f32, shared>
+  tt.return
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+tt.func @reshape_subslice() {
+  %buf = tile.alloc {space = 7 : i64, tle.gpu_layout = #shared} : <[16], f32, shared>
+  %c8 = arith.constant 8 : index
+  %slice = tile.subview %buf[%c8] [[8]] [[1]] {tle.gpu_layout = #shared}
+    : <[16], f32, shared> -> <[8], f32, shared>
+  // expected-error@+1 {{GPU tile.reshape does not support reshaping a subslice}}
+  %view = tile.reshape %slice : <[8], f32, shared> -> <[2, 4], f32, shared>
+  tt.return
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+tt.func @reshape_non_power_of_two() {
+  %buf = tile.alloc {space = 7 : i64, tle.gpu_layout = #shared} : <[3, 16], f32, shared>
+  // expected-error@+1 {{GPU tile.reshape requires power-of-two dimensions and a 32-bit element count}}
+  %view = tile.reshape %buf : <[3, 16], f32, shared> -> <[6, 8], f32, shared>
+  tt.return
+}
