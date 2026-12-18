@@ -177,6 +177,8 @@ void init_triton_passes_ttgpuir(py::module &&m) {
 #endif // __FLAGTREE_RLC_ENHANCE__
       },
       py::arg("pm"), py::arg("enable_rlc_enhance") = false);
+  ADD_PASS_WRAPPER_0("add_fold_identity_layout_conversions",
+                     createTritonGPUFoldIdentityLayoutConversions);
   ADD_PASS_WRAPPER_0("add_reduce_data_duplication",
                      createTritonGPUReduceDataDuplication);
   ADD_PASS_WRAPPER_0("add_allocate_warp_groups",

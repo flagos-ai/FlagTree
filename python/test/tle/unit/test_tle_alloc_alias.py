@@ -123,6 +123,9 @@ class TestAllocAlias:
         from triton.experimental.tle.language.gpu import core
 
         monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", False)
+        monkeypatch.setattr(core.iluvatar_copy, "enabled", lambda: False)
+        monkeypatch.setattr(core.metax_layout, "use_auto_shared_layout", lambda _: False)
+        monkeypatch.setattr(core.mthreads_common, "enabled", lambda: False)
         buffer, semantic = self._make_buffer([24576])
         shape = [3, 32, 2, 2, 64]
         alias = tle.gpu.alloc(shape, tl.float16, alias=buffer, nv_mma_shared_layout=True, _semantic=semantic)
