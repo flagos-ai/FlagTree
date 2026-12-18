@@ -1166,6 +1166,7 @@ class CodeGenerator(ast.NodeVisitor):
         IteratorClass = self.visit(node.iter.func)
         iter_args = [self.visit(arg) for arg in node.iter.args]
         iter_kwargs = dict(self.visit(keyword) for keyword in node.iter.keywords)
+        reorder = False
         if IteratorClass == language.static_range:
             iterator = IteratorClass(*iter_args, **iter_kwargs)
             static_range = range(iterator.start.value, iterator.end.value, iterator.step.value)
@@ -1182,7 +1183,6 @@ class CodeGenerator(ast.NodeVisitor):
         flatten = False
         warp_specialize = False
         disable_licm = False
-        reorder = False
         try:
             from triton.experimental.tle import language as tle
             tle_range = tle.range
