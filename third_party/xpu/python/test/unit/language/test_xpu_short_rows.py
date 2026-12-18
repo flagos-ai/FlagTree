@@ -22,10 +22,10 @@ def _masked_rows(x, flags, out, rows, WIDTH: tl.constexpr, COLS: tl.constexpr, B
 
 
 def _compile(fn, signature, constants):
-    src = ASTSource(fn, signature=signature, constexprs=constants,
-                    attrs={(i,): [('tt.divisibility', 16)] for i in range(3)})
-    binary = triton.compile(src, target=GPUTarget('cuda', 3, 1),
-                            options=dict(is_sdnn=False, num_warps=4, num_stages=1, buffer_size_limit=256))
+    src = ASTSource(fn, signature=signature, constexprs=constants, attrs={(i, ): [('tt.divisibility', 16)]
+                                                                          for i in range(3)})
+    binary = triton.compile(src, target=GPUTarget('cuda', 3, 1), options=dict(is_sdnn=False, num_warps=4, num_stages=1,
+                                                                              buffer_size_limit=256))
     assert bytes(binary.asm['elf'])[:4] == b'\x7fELF'
 
 
@@ -56,7 +56,7 @@ def test_short_row_values(dtype, rows, width, block):
     src = torch.cat((x, x.new_zeros(block, width))).cuda()
     keys = torch.cat((flags, flags.new_zeros(block, width))).cuda()
     result = torch.full((rows + block, cols), -7., dtype=dtype, device='cuda')
-    _masked_rows[(triton.cdiv(rows, block),)](src, keys, result, rows, width, cols, block)
+    _masked_rows[(triton.cdiv(rows, block), )](src, keys, result, rows, width, cols, block)
     actual = result.cpu()
     assert torch.all(actual[:rows, width:] == -7.)
     assert torch.all(actual[rows:] == -7.)
