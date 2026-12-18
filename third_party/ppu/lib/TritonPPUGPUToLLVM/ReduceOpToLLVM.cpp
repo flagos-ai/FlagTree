@@ -21,6 +21,7 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include "BarrierUtility.h"
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TargetInfo.h"
 #include "lib/Conversion/TritonGPUToLLVM/ReduceOpToLLVMBase.h"
@@ -210,7 +211,7 @@ getDisjointReduceSubgroupSig(triton::ReduceOp op, ReduceOpHelper &helper,
     return std::nullopt;
 
   unsigned numSubgroups = numWarps / sizeInterWarps;
-  if (1 + numSubgroups > 16)
+  if (1 + numSubgroups > kPPUNumBarriers)
     return std::nullopt;
 
   if (!isa<RankedTensorType>(op.getResult()[0].getType()))
@@ -311,11 +312,13 @@ public:
     reduceWithinThreads(helper, srcValues, accs, indices, rewriter);
     reduceWithinWarps(helper, accs, rewriter);
 
-    SmallVector<Value> smemBases =
-        getSmemBases(op, product<unsigned>(smemShape), rewriter, targetInfo);
+    SmallVector<unsigned> opBaseAligns;
+    SmallVector<Value> smemBases = getSmemBases(
+        op, product<unsigned>(smemShape), rewriter, targetInfo, &opBaseAligns);
     storeWarpReduceToSharedMemory(helper, accs, indices, smemBases, rewriter);
     syncInterWarp(rewriter, loc, op);
-    directGatherAndPackResult(helper, smemShape, smemBases, rewriter);
+    directGatherAndPackResult(helper, smemShape, smemBases, opBaseAligns,
+                              rewriter);
     return success();
   }
 
@@ -347,6 +350,7 @@ private:
   void directGatherAndPackResult(ReduceOpHelper &helper,
                                  SmallVector<unsigned> smemShape,
                                  SmallVector<Value> &smemBases,
+                                 ArrayRef<unsigned> opBaseAligns,
                                  ConversionPatternRewriter &rewriter) const {
     triton::ReduceOp op = helper.getOperation();
     Location loc = op.getLoc();
@@ -355,25 +359,6 @@ private:
     unsigned sizeInterWarps = helper.getInterWarpSizeWithUniqueData();
     auto smemOrder = helper.getOrderWithAxisAtBeginning();
     unsigned numOps = op.getNumOperands();
-    unsigned smemElems = product<unsigned>(smemShape);
-
-    // Compute provable base alignment of each operand's scratch slice matching
-    // getSmemBases's descending-bitwidth layout (global_smem is 16-byte
-    // aligned and Allocation aligns scratch buffers to 128 bytes).
-    SmallVector<unsigned> sortedIdx(numOps);
-    std::iota(sortedIdx.begin(), sortedIdx.end(), 0);
-    std::sort(sortedIdx.begin(), sortedIdx.end(), [&](unsigned i, unsigned j) {
-      return op.getElementTypes()[i].getIntOrFloatBitWidth() >
-             op.getElementTypes()[j].getIntOrFloatBitWidth();
-    });
-    SmallVector<unsigned> opBaseAlign(numOps, 16);
-    unsigned curAlign = 16;
-    for (unsigned k = 0; k < numOps; ++k) {
-      unsigned idx = sortedIdx[k];
-      opBaseAlign[idx] = curAlign;
-      unsigned elemBytes = getElementType(op, idx).getIntOrFloatBitWidth() / 8;
-      curAlign = std::gcd(curAlign, smemElems * elemBytes);
-    }
 
     auto gatherAtOffset = [&](Value readOffset) -> SmallVector<Value> {
       SmallVector<SmallVector<Value>> laneAccs(sizeInterWarps);
@@ -388,7 +373,7 @@ private:
         unsigned numVecs = sizeInterWarps / vecWidth;
         unsigned vecBytes = vecWidth * elemBytes;
         unsigned loadAlign = std::min<unsigned>(
-            vecBytes, std::gcd(opBaseAlign[i], sizeInterWarps * elemBytes));
+            vecBytes, std::gcd(opBaseAligns[i], sizeInterWarps * elemBytes));
         for (unsigned v = 0; v < numVecs; ++v) {
           Value off = (v == 0) ? readOffset
                                : b.add(readOffset, b.i32_val(v * vecWidth));

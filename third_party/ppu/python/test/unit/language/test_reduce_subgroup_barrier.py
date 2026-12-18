@@ -245,7 +245,7 @@ def test_transitive_three_reduce_chain_uses_only_subgroup_barriers():
 
 
 # ============================================================================
-# TTGIR CFG & SMEM Soundness Tests (Comments 1 & 2)
+# TTGIR CFG & SMEM Soundness Tests
 # ============================================================================
 
 
