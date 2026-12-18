@@ -8,6 +8,9 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# auto: use SDK bulk on PPU 810E only; set 0 to compare ordinary vector I/O.
+export RS_MHC_PPU_BULK="${RS_MHC_PPU_BULK:-auto}"
+
 exec torchrun \
     --nproc-per-node="${NPROC_PER_NODE:-8}" \
     --nnodes=1 \

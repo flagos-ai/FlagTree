@@ -51,10 +51,17 @@ TLE needs matching FlagTree/FlagCX runtime and device bitcode (FLAGCX_MODULE_PAT
 """
 
 import ctypes
+import hashlib
 import importlib.util
 import json
 import os
+import re
+import shlex
 import statistics
+import subprocess
+import sys
+import tempfile
+import textwrap
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
@@ -63,6 +70,7 @@ import torch.distributed as dist
 
 import triton
 import triton.language as tl
+from triton.language import core
 
 try:
     import triton.experimental.tle.language as tle
@@ -881,6 +889,174 @@ class PpuPlatform(_Platform):
         if "810E" in self.api.get_device_name():
             return ppu810e_rings(_phys_ids(world)), "ppu810e"
         return super().default_rings(world)
+
+    # Opt-in warp I/O for the mHC tutorial, adapted from FlagGems fused_rs_norm_ag.py.
+    # Full warps share a 512B-aligned base. Each lane supplies 16B as lo/hi.
+    _BULK_SRC = textwrap.dedent(r"""
+    #include <cuda_runtime.h>
+    #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ < 150
+    #define RMT_ST(p, v) __ppu_remote_store_bulk_ncp_b32x4((void*)(p), v)
+    #else
+    #define RMT_ST(p, v) __ppu_remote_store_bulk_ncp_b32x4((void*)(p), v, 0)
+    #endif
+    typedef unsigned long long u64;
+    #define U4(lo, hi) make_uint4((unsigned)(lo), (unsigned)((u64)(lo) >> 32), (unsigned)(hi), (unsigned)((u64)(hi) >> 32))
+    #define LO(v) (long long)(((u64)(v).y << 32) | (v).x)
+    #define HI(v) (long long)(((u64)(v).w << 32) | (v).z)
+    #define API extern "C" __device__ __attribute__((used))
+    API int ppu_rbulk_st(long long p, long long lo, long long hi) { RMT_ST(p, U4(lo, hi)); return 0; }
+    API int ppu_bulk_st(long long p, long long lo, long long hi) { __ppu_global_stcg_bulk_b32x4((void*)p, U4(lo, hi)); return 0; }
+    API long long ppu_bulk_ld_lo(long long p) { return LO(__ppu_global_ldcg_bulk_b32x4((const void*)p)); }
+    API long long ppu_bulk_ld_hi(long long p) { return HI(__ppu_global_ldcg_bulk_b32x4((const void*)p)); }
+    // written by peers: bypass L1
+    API long long ppu_bulk_ldv_lo(long long p) { return LO(__ppu_global_ldcv_bulk_b32x4((const void*)p)); }
+    API long long ppu_bulk_ldv_hi(long long p) { return HI(__ppu_global_ldcv_bulk_b32x4((const void*)p)); }
+    """)
+
+    _BULK_IR_FIX = textwrap.dedent(r'''
+    import re, sys
+    p = sys.argv[1]
+    s = open(p).read()
+    NAME = re.compile(r"@llvm\.ppu\.[\w.]*bulk[\w.]*?(b32x4|v4i32|b32x2|v2i32)[\w.]*\(")
+    P8 = "i8 addrspace(1)*"
+    out, n = [], 0
+    for line in s.split("\n"):
+        m = NAME.search(line)
+        if P8 in line and m:
+            P = "<%s x i32> addrspace(1)*" % ("4" if m.group(1) in ("b32x4", "v4i32") else "2")
+            if line.lstrip().startswith("declare"):
+                line = line.replace(P8, P)
+            else:
+                ind = line[: len(line) - len(line.lstrip())]
+                for v in re.findall(re.escape(P8) + r" (%[\w.]+)", line):
+                    c = "%%bulkc%d" % n
+                    n += 1
+                    out.append("%s%s = bitcast %s %s to %s" % (ind, c, P8, v, P))
+                    line = line.replace("%s %s" % (P8, v), "%s %s" % (P, c), 1)
+        out.append(line)
+    open(p, "w").write("\n".join(out))
+    ''')
+
+    @staticmethod
+    def _bulk_cache_dir() -> str:
+        return os.environ.get("FLAGTREE_PPU_BULK_CACHE") or os.path.join(
+            os.path.expanduser("~"), ".cache", "flagtree", "ppu_bulk"
+        )
+
+    @classmethod
+    def build_bulk_lib(cls) -> str:
+        """Bitcode of the bulk wrappers (nvcc, cached by source hash). Returns its path."""
+        d = os.path.abspath(os.path.expanduser(cls._bulk_cache_dir()))
+        version = subprocess.check_output(["nvcc", "--version"], text=True)
+        key = hashlib.sha256((cls._BULK_SRC + "alwaysinline-v4" + version).encode()).hexdigest()[:16]
+        out = os.path.join(d, f"ppu_bulk_{key}.bc")
+        if os.path.exists(out):
+            return out
+        os.makedirs(d, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=d) as tmp:
+            src = os.path.join(tmp, "ppu_bulk.cu")
+            with open(src, "w") as f:
+                f.write(cls._BULK_SRC)
+            cmd = ["nvcc", "-arch=sm_80", "-rdc=true", "-c", src, "-o", os.path.join(tmp, "ppu_bulk.o")]
+            subprocess.run(cmd + ["-keep", "-keep-dir", tmp], check=True, capture_output=True, cwd=tmp)
+            bcs = [f for f in os.listdir(tmp) if f.endswith("-ppu001-opt.bc")]
+            if not bcs:
+                raise RuntimeError(f"nvcc left no ppu001 bitcode in {tmp}: {os.listdir(tmp)}")
+            # the wrappers carry target-cpu/target-features, the Triton kernel does not, and
+            # LLVM refuses to inline across that: every access stayed a function call
+            sdk = "/usr/local/PPU_SDK/bin"
+            ll = os.path.join(tmp, "ppu_bulk.ll")
+            subprocess.run([f"{sdk}/llvm-dis", os.path.join(tmp, bcs[0]), "-o", ll], check=True)
+            text = open(ll).read()
+            text = re.sub(r' "target-(cpu|features)"="[^"]*"', "", text)
+            # the O3 inliner still keeps them as calls: force it
+            for g in set(re.findall(r"^define \S+ @ppu_\w+\([^)]*\) #(\d+)", text, re.M)):
+                text = text.replace(f"attributes #{g} = {{ ", f"attributes #{g} = {{ alwaysinline ", 1)
+            open(ll, "w").write(text)
+            subprocess.run([f"{sdk}/llvm-as", ll, "-o", out + f".{os.getpid()}"], check=True)
+            os.replace(out + f".{os.getpid()}", out)
+        return out
+
+    @classmethod
+    def install_bulk_ir_fix(cls):
+        """Wrap the PPU backend's irformatter so its output gets the bulk pointer types back.
+        Only lines calling or declaring b32x4 bulk intrinsics change."""
+        import triton.backends.ppu.compiler as ppu_compiler
+
+        # Tutorials can load this class under different module names in one process.
+        if getattr(ppu_compiler.get_irformatter, "_ppu_bulk_fix", False):
+            return
+
+        real = shlex.quote(str(ppu_compiler.get_irformatter()))
+        d = os.path.abspath(os.path.expanduser(cls._bulk_cache_dir()))
+        os.makedirs(d, exist_ok=True)
+        fix = os.path.join(d, "bulk_ir_fix.py")
+        wrap = os.path.join(d, f"irformatter_bulk_{os.getpid()}.sh")
+        with open(fix + f".{os.getpid()}", "w") as f:
+            f.write(cls._BULK_IR_FIX)
+        os.replace(fix + f".{os.getpid()}", fix)
+        with open(wrap, "w") as f:
+            f.write(
+                "#!/bin/bash\n"
+                f'{real} "$@" || exit $?\n'
+                'out=""; prev=""\n'
+                'for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done\n'
+                f'exec {shlex.quote(sys.executable)} {shlex.quote(fix)} "$out"\n'
+            )
+        os.chmod(wrap, 0o755)
+
+        def get_irformatter():
+            return shlex.quote(wrap)
+
+        get_irformatter._ppu_bulk_fix = True
+        ppu_compiler.get_irformatter = get_irformatter
+
+    def bulk_library(self, device, mode="auto"):
+        if mode == "0":
+            return None
+        if "810E" not in self.api.get_device_name(device):
+            if mode == "1":
+                raise RuntimeError("PPU bulk requires an 810E target")
+            return None
+        path = self.build_bulk_lib()
+        self.install_bulk_ir_fix()
+        return path
+
+    @staticmethod
+    def _ext(name, args, ret, _semantic):
+        # is_pure=False: stores have no used result, peer-slot loads must stay after the wait
+        sig = (core.int64,) * len(args)
+        return core.extern_elementwise("", "", args, {sig: (name, ret)}, is_pure=False, _semantic=_semantic)
+
+    @staticmethod
+    @core.extern
+    def _rbulk_st(p, lo, hi, _semantic=None):
+        return PpuPlatform._ext("ppu_rbulk_st", [p, lo, hi], core.int32, _semantic)
+
+    @staticmethod
+    @core.extern
+    def _bulk_st(p, lo, hi, _semantic=None):
+        return PpuPlatform._ext("ppu_bulk_st", [p, lo, hi], core.int32, _semantic)
+
+    @staticmethod
+    @core.extern
+    def _ld_lo(p, _semantic=None):
+        return PpuPlatform._ext("ppu_bulk_ld_lo", [p], core.int64, _semantic)
+
+    @staticmethod
+    @core.extern
+    def _ld_hi(p, _semantic=None):
+        return PpuPlatform._ext("ppu_bulk_ld_hi", [p], core.int64, _semantic)
+
+    @staticmethod
+    @core.extern
+    def _ldv_lo(p, _semantic=None):
+        return PpuPlatform._ext("ppu_bulk_ldv_lo", [p], core.int64, _semantic)
+
+    @staticmethod
+    @core.extern
+    def _ldv_hi(p, _semantic=None):
+        return PpuPlatform._ext("ppu_bulk_ldv_hi", [p], core.int64, _semantic)
 
 
 class HcuPlatform(_Platform):
