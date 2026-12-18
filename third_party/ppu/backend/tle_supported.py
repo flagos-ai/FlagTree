@@ -20,6 +20,8 @@ TLE_SUPPORTED_PRIMITIVES = [
 
     ## TLE-Struct GPU
     "gpu.buffered_tensor.slot",
+    "gpu.buffered_tensor.load",
+    "gpu.buffered_tensor.store",
     "gpu.buffered_tensor.subslice",
     "gpu.alloc",
     "gpu.copy",
@@ -27,6 +29,7 @@ TLE_SUPPORTED_PRIMITIVES = [
     "gpu.async_wait_group",
     "gpu.local_ptr",
     "gpu.set_layout",
+    "gpu.dot",
     "gpu.warp_specialize",
     "gpu.alloc_barrier",
     "gpu.alloc_barriers",

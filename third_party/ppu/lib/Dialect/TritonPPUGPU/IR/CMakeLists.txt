@@ -1,5 +1,6 @@
 add_triton_library(TritonPPUGPUIR
   Dialect.cpp
+  AIULayout.cpp
 
   DEPENDS
   TritonPPUGPUTableGen

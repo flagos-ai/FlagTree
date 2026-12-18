@@ -25,6 +25,7 @@ from . import mthreads
 from .core import (
     range,
     alloc,
+    dot,
     alloc_barrier,
     alloc_barriers,
     barrier_arrive,
@@ -43,8 +44,8 @@ from .core import (
 )
 from .types import (layout, distributed_encoding, BlockEncoding, MmaEncoding, DotOperandEncoding, SlicedEncoding,
                     distributed_linear_layout, shared_linear_layout, shared_layout, swizzled_shared_layout,
-                    tensor_memory_layout, nv_mma_shared_layout, scope, buffered_tensor, buffered_tensor_type, barrier,
-                    barrier_type, smem, tmem, PENDING, READY)
+                    tensor_memory_layout, nv_mma_shared_layout, aiu_shared_layout, scope, buffered_tensor,
+                    buffered_tensor_type, barrier, barrier_type, smem, tmem, PENDING, READY)
 
 # Backward-compat alias expected by existing tests/tutorials.
 storage_kind = memory_space
@@ -53,6 +54,7 @@ __all__ = [
     "mthreads",
     "range",
     "alloc",
+    "dot",
     "alloc_barrier",
     "alloc_barriers",
     "barrier_arrive",
@@ -81,6 +83,7 @@ __all__ = [
     "swizzled_shared_layout",
     "tensor_memory_layout",
     "nv_mma_shared_layout",
+    "aiu_shared_layout",
     "scope",
     "buffered_tensor",
     "buffered_tensor_type",

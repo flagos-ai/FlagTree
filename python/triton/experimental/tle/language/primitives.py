@@ -72,6 +72,7 @@ TLE_PRIMITIVES = frozenset({
     "gpu.barrier_arrive",
     "gpu.wgmma",
     "gpu.wgmma_wait",
+    "gpu.dot",
 
     ## TLE-Struct GPU (metax)
     "gpu.metax.barrier",

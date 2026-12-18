@@ -267,6 +267,207 @@ static bool isLegalWGMMAOperandDescriptorLayout(MemDescType type,
 //   dot(convert(local_load(trans(alloc(src)))))
 // change the encoding of the inner convert to a special, swizzled shared
 // encoding.
+#if defined(__PPU__) && defined(__TLE__)
+// True when any dot reachable through ConvertLayoutOp chains requests
+// `tt.ppu.aiu_trans_view`.
+static bool dotWantsAIUTransView(Operation *op) {
+  SmallVector<Operation *, 8> worklist{op};
+  llvm::DenseSet<Operation *> seen;
+  for (unsigned guard = 0; !worklist.empty() && guard < 64; ++guard) {
+    Operation *cur = worklist.pop_back_val();
+    if (!seen.insert(cur).second)
+      continue;
+    for (Operation *user : cur->getUsers()) {
+      if (auto want =
+              user->getAttrOfType<mlir::BoolAttr>("tt.ppu.aiu_trans_view"))
+        if (want.getValue())
+          return true;
+      if (isa<ConvertLayoutOp>(user))
+        worklist.push_back(user);
+    }
+  }
+  return false;
+}
+
+// `convert_layout(local_load(memdesc_aiu) -> #blocked/#linear)` where the only
+// user is a dot asking for `tt.ppu.aiu_trans_view`: read the same memdesc
+// directly in the dot-operand layout so an untransposed user of the same AIU
+// tile avoids SMEM re-staging.
+class AIUDirectDotOperand : public OpRewritePattern<ConvertLayoutOp> {
+public:
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ConvertLayoutOp cvtOp,
+                                PatternRewriter &rewriter) const override {
+    if (!cvtOp->hasOneUse())
+      return failure();
+    if (!isa<triton::DotOp>(cvtOp->use_begin()->getOwner()))
+      return failure();
+    if (cvtOp.getType() == cvtOp.getSrc().getType())
+      return failure();
+    auto load = cvtOp.getSrc().getDefiningOp<LocalLoadOp>();
+    if (!load)
+      return failure();
+    auto memTy = dyn_cast<MemDescType>(load.getSrc().getType());
+    if (!memTy)
+      return failure();
+    if (!isa<triton::gpu::PPUAIUSharedEncodingAttr>(memTy.getEncoding()))
+      return failure();
+    // Only apply to dots that opt into `tt.ppu.aiu_trans_view`.
+    {
+      auto dotUser = dyn_cast<triton::DotOp>(*cvtOp->getUsers().begin());
+      auto want =
+          dotUser
+              ? dotUser->getAttrOfType<mlir::BoolAttr>("tt.ppu.aiu_trans_view")
+              : mlir::BoolAttr{};
+      if (!want || !want.getValue())
+        return failure();
+    }
+    auto dstEnc =
+        dyn_cast<DotOperandEncodingAttr>(cvtOp.getType().getEncoding());
+    if (!dstEnc)
+      return failure();
+    if (!isa<triton::gpu::PPUMmaEncodingAttr>(dstEnc.getParent()))
+      return failure();
+    auto newLoad = LocalLoadOp::create(rewriter, cvtOp.getLoc(),
+                                       cast<RankedTensorType>(cvtOp.getType()),
+                                       load.getSrc(), load.getToken());
+    rewriter.replaceOp(cvtOp, newLoad.getResult());
+    return success();
+  }
+};
+
+// Split wide AIU dots (`tt.ppu.dot_k_chunk = C`) into K/C sub-dots so loads
+// interleave with MMAs.
+class SplitDotKChunk : public OpRewritePattern<triton::DotOp> {
+public:
+  using OpRewritePattern::matchAndRewrite;
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(triton::DotOp dot,
+                                PatternRewriter &rewriter) const override {
+    auto chunkAttr = dot->getAttrOfType<IntegerAttr>("tt.ppu.dot_k_chunk");
+    if (!chunkAttr)
+      return failure();
+    auto aTy = dyn_cast<RankedTensorType>(dot.getA().getType());
+    auto bTy = dyn_cast<RankedTensorType>(dot.getB().getType());
+    auto dTy = dyn_cast<RankedTensorType>(dot.getType());
+    if (!aTy || !bTy || !dTy || aTy.getRank() != 2 || bTy.getRank() != 2)
+      return failure();
+    const int64_t K = aTy.getShape()[1];
+    const int64_t C = chunkAttr.getInt();
+    const int64_t minK =
+        aTy.getElementType().getIntOrFloatBitWidth() == 8 ? 32 : 16;
+    if (C <= 0 || C >= K || K % C != 0 || C % minK != 0)
+      return failure();
+
+    auto aLoad = dot.getA().getDefiningOp<triton::gpu::LocalLoadOp>();
+    auto bLoad = dot.getB().getDefiningOp<triton::gpu::LocalLoadOp>();
+    if (!aLoad || !bLoad)
+      return failure();
+    auto aMemTy = dyn_cast<MemDescType>(aLoad.getSrc().getType());
+    if (!aMemTy)
+      return failure();
+    // B is either `local_load(trans(mem))` or `local_load(mem)`; either way the
+    // slice has to happen on the *untransposed* tile (verified pattern: MODE
+    // 2).
+    Value bPre = bLoad.getSrc();
+    bool bTransposed = false;
+    if (auto tr = bPre.getDefiningOp<triton::gpu::MemDescTransOp>()) {
+      bPre = tr.getSrc();
+      bTransposed = true;
+    }
+    auto bMemTy = dyn_cast<MemDescType>(bPre.getType());
+    if (!bMemTy)
+      return failure();
+    // Only after AIU lowering: that is when the tile is #ppu_aiu_shared, and it
+    // is also the only case where sub-slicing is validated end to end.
+    if (!isa<triton::gpu::PPUAIUSharedEncodingAttr>(aMemTy.getEncoding()) ||
+        !isa<triton::gpu::PPUAIUSharedEncodingAttr>(bMemTy.getEncoding()))
+      return failure();
+    const int64_t M = aTy.getShape()[0];
+    const int64_t N = bTy.getShape()[1];
+    // `bPre` is the tile *before* the transpose view: [N, K] when the dot's B
+    // is `local_load(trans(bPre))`, and [K, N] when it is read directly.
+    if (bTransposed) {
+      if (bMemTy.getShape()[0] != N || bMemTy.getShape()[1] != K)
+        return failure();
+    } else if (bMemTy.getShape()[0] != K || bMemTy.getShape()[1] != N) {
+      return failure();
+    }
+    // Keep the slices contiguous in the parent extent.
+    if (aMemTy.getRank() != 2 || bMemTy.getRank() != 2 ||
+        aMemTy.getShape()[0] != M || aMemTy.getShape()[1] != K)
+      return failure();
+
+    auto subslice = [&](Value src, ArrayRef<int32_t> offs,
+                        ArrayRef<int64_t> shape) -> Value {
+      auto srcTy = cast<MemDescType>(src.getType());
+      auto resTy =
+          MemDescType::get(shape, srcTy.getElementType(), srcTy.getEncoding(),
+                           srcTy.getMemorySpace(), srcTy.getMutableMemory(),
+                           srcTy.getAllocShape());
+      SmallVector<int32_t> offsetsVec(offs.begin(), offs.end());
+      return triton::gpu::MemDescSubsliceOp::create(rewriter, dot.getLoc(),
+                                                    resTy, src, offsetsVec);
+    };
+
+    // Preserve the per-dot scheduling attributes on every chunk.
+    SmallVector<NamedAttribute> keep;
+    for (StringRef name :
+         {"tt.ppu.mma_warps", "tt.ppu.aiu_trans_view", "tt.ppu.dot_b_inline"})
+      if (auto a = dot->getAttr(name))
+        keep.push_back({rewriter.getStringAttr(name), a});
+
+    Value acc = dot.getC();
+    const int64_t nChunks = K / C;
+    for (int64_t i = 0; i < nChunks; ++i) {
+      Value aPiece =
+          subslice(aLoad.getSrc(), {0, static_cast<int32_t>(i * C)}, {M, C});
+      auto aPieceTy = RankedTensorType::get({M, C}, aTy.getElementType(),
+                                            aTy.getEncoding());
+      Value aLL = triton::gpu::LocalLoadOp::create(
+          rewriter, dot.getLoc(), aPieceTy, aPiece, aLoad.getToken());
+
+      Value bPiece;
+      if (bTransposed) {
+        // Pre-trans tile is [N, K]: slice the K axis, then transpose the piece.
+        // The transposed piece carries the encoding of the *original* trans
+        // result (that is the layout the dot operand was built against), and
+        // keeps the parent allocation shape.
+        bPiece = subslice(bPre, {0, static_cast<int32_t>(i * C)}, {N, C});
+        auto origTransEnc =
+            cast<MemDescType>(bLoad.getSrc().getType()).getEncoding();
+        // A transposed view permutes the allocation extent too, otherwise the
+        // verifier rejects the result ("shape must be <= allocShape").
+        SmallVector<int64_t> pieceAlloc = getPermutedAllocShape(bMemTy, {1, 0});
+        auto bPieceTyMd = MemDescType::get(
+            {C, N}, bMemTy.getElementType(), origTransEnc,
+            bMemTy.getMemorySpace(), bMemTy.getMutableMemory(), pieceAlloc);
+        bPiece = triton::gpu::MemDescTransOp::create(rewriter, dot.getLoc(),
+                                                     bPieceTyMd, bPiece,
+                                                     ArrayRef<int32_t>{1, 0});
+      } else {
+        bPiece = subslice(bPre, {static_cast<int32_t>(i * C), 0}, {C, N});
+      }
+      auto bPieceTy = RankedTensorType::get({C, N}, bTy.getElementType(),
+                                            bTy.getEncoding());
+      Value bLL = triton::gpu::LocalLoadOp::create(
+          rewriter, dot.getLoc(), bPieceTy, bPiece, bLoad.getToken());
+
+      auto newDot = triton::DotOp::create(rewriter, dot.getLoc(), dTy, aLL, bLL,
+                                          acc, dot.getInputPrecision(),
+                                          dot.getMaxNumImpreciseAcc());
+      for (auto &na : keep)
+        newDot->setAttr(na.getName(), na.getValue());
+      acc = newDot.getResult();
+    }
+    rewriter.replaceOp(dot, acc);
+    return success();
+  }
+};
+#endif
+
 class SwizzleShmemConvert : public OpRewritePattern<ConvertLayoutOp> {
 public:
   using OpRewritePattern::OpRewritePattern;
@@ -315,7 +516,15 @@ public:
     // If the source is already loaded from a shared memdesc allocated in this
     // function, directly retag that memdesc encoding and avoid inserting an
     // additional local_alloc staging buffer.
-    if (auto srcLocalLoad = trans.getSrc().getDefiningOp<LocalLoadOp>()) {
+    Value transSrcValue = trans.getSrc();
+#ifdef __PPU__
+    // Look through inner ConvertLayoutOp for AIU trans_view so AIU tiles fuse
+    // without staging.
+    if (dotWantsAIUTransView(cvtOp))
+      if (auto srcCvtOp = transSrcValue.getDefiningOp<ConvertLayoutOp>())
+        transSrcValue = srcCvtOp.getSrc();
+#endif
+    if (auto srcLocalLoad = transSrcValue.getDefiningOp<LocalLoadOp>()) {
       Value srcMemDesc = srcLocalLoad.getSrc();
       auto srcMemDescTy = dyn_cast<MemDescType>(srcMemDesc.getType());
       if (srcMemDescTy && srcMemDescTy.getShape() == srcTy.getShape() &&
@@ -325,7 +534,17 @@ public:
         // keeps its encoding: retagging it for this read would move the cost
         // to every store (e.g. a row-major tile becoming column-major), and
         // the transposed view below can be read from the existing encoding.
+#ifdef __PPU__
+        // Keep the AIU encoding intact so bulk copies remain lowerable;
+        // `inferTransOpEncoding` derives the transposed AIU view.
+        bool isAIU = isa<triton::gpu::PPUAIUSharedEncodingAttr>(
+            srcMemDescTy.getEncoding());
+        if (isAIU && srcMemDescTy.getElementTypeBitWidth() == 8)
+          return failure();
+        if (!keepsSwizzledLayoutForDotOperand(srcMemDesc) && !isAIU) {
+#else
         if (!keepsSwizzledLayoutForDotOperand(srcMemDesc)) {
+#endif
           auto updatedMemDescTy = MemDescType::get(
               srcMemDescTy.getShape(), srcMemDescTy.getElementType(),
               newInnerCvtEnc, srcMemDescTy.getMemorySpace(),
@@ -340,6 +559,19 @@ public:
           cvtOp.getSrcMutable().assign(localLoadOp.getResult());
         });
         return success();
+      }
+    }
+#endif
+#if defined(__PPU__) && defined(__TLE__)
+    // Defer unlowered `tt.aiu_load` transposes until after `add_aiu_lowering`
+    // when trans_view is requested.
+    if (dotWantsAIUTransView(cvtOp)) {
+      Value rawSrc = trans.getSrc();
+      if (auto srcCvtOp = rawSrc.getDefiningOp<ConvertLayoutOp>())
+        rawSrc = srcCvtOp.getSrc();
+      if (Operation *defOp = rawSrc.getDefiningOp()) {
+        if (defOp->getName().getStringRef() == "tt.aiu_load")
+          return failure();
       }
     }
 #endif
@@ -1134,6 +1366,15 @@ public:
 
     mlir::RewritePatternSet patterns(context);
     patterns.add<SwizzleShmemConvert>(context);
+#if defined(__PPU__) && defined(__TLE__)
+    {
+      // [FLAGTREE-PPU-DOT-ATTR] Registered unconditionally on PPU+TLE; the
+      // pattern only matches a cvt/dot carrying explicit PPU dot attrs, so it
+      // is inert for every kernel that does not ask for it.
+      patterns.add<AIUDirectDotOperand>(context);
+      patterns.add<SplitDotKChunk>(context);
+    }
+#endif
     patterns.add<FuseTransMMAV3Plus, ReshapeMemDesc>(context);
 #ifdef __TLE__
     patterns.add<FuseCanonicalizedTransMMAV3Plus,

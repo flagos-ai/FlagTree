@@ -24,7 +24,10 @@
 #include "TritonPPUGPUToLLVM/AIUUtility.h"
 #include "TritonPPUGPUToLLVM/TIXAsmFormat.h"
 #include "Utility.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Support/LLVM.h"
+#include <functional>
+#include <memory>
 
 using namespace mlir;
 
@@ -156,6 +159,19 @@ std::function<void(int, int, int)> getLoadMatrixFn(
   const int elemBytes = descTy.getElementTypeBitWidth() / 8;
   auto order = sharedLayout.getOrder();
 
+  // [FLAGTREE-PPU-AIU-SUBSLICE] A `memdesc_subslice` of an AIU tile shifts the
+  // *logical* origin of the tile; the physical placement is a 2D cube tiling
+  // (cubeC x cubeW), so the shift must enter the cube coordinate math below
+  // (`tileCOff` / `tileWOff`) and must NOT be added as a linear byte offset.
+  // `smemObj` here is the rank-3 expansion, hence indexing by the expanded
+  // `order`.  With all-zero offsets (every kernel that does not slice) both
+  // values are constant zero and the generated IR is unchanged.
+  auto smemOffsetsForSlice = smemObj.getOffsets();
+  Value sliceOffC =
+      smemOffsetsForSlice.size() == 3 ? smemOffsetsForSlice[order[0]] : Value();
+  Value sliceOffW =
+      smemOffsetsForSlice.size() == 3 ? smemOffsetsForSlice[order[1]] : Value();
+
   int nPerWarp =
       std::max<int>(shapePerCTA[2] / mmaLayout.getWarpsPerCTA()[2], 16);
 
@@ -206,9 +222,18 @@ std::function<void(int, int, int)> getLoadMatrixFn(
     if (elemBytes == 1) {
       assert(!needTrans && "needTrans should be false for fp8/int8 aiu");
     }
+    bool hasSliceOffset = false;
+    for (Value off : smemObj.getOffsets()) {
+      if (!mlir::matchPattern(off, mlir::m_Zero())) {
+        hasSliceOffset = true;
+        break;
+      }
+    }
     if (!needTrans) {
       // w/x offset of the origin aiu load tile
       Value tileWOff = builder.add(builder.i32_val(replicaMNOff), warpOff);
+      if (hasSliceOffset && sliceOffW)
+        tileWOff = builder.add(tileWOff, sliceOffW);
       // operandA has no aiu instruciton copy split in W/X, only warpM split
       // aiuWarpCopyIdxW is the orginal tile split
       Value aiuWarpCopyIdxW = builder.udiv(tileWOff, cube_w);
@@ -221,6 +246,8 @@ std::function<void(int, int, int)> getLoadMatrixFn(
       // c/z offset of the origin aiu load tile
       // operandA may have slice split in K
       Value tileCOff = builder.add(sliceKOffset, builder.i32_val(replicaKOff));
+      if (hasSliceOffset && sliceOffC)
+        tileCOff = builder.add(tileCOff, sliceOffC);
       // the instruction copy index for channel
       Value copyIdx =
           builder.udiv(tileCOff, builder.i32_val(cubeCElemsPerCopy));
@@ -241,13 +268,23 @@ std::function<void(int, int, int)> getLoadMatrixFn(
       Value shMemOffset =
           builder.add(shMemOffsetCopy,
                       builder.add(shMemOffsetAIUWarpW, shMemOffsetAIUWarpC));
-      smemBase = smemObj.getBaseBeforeSlice(order[0], loc, rewriter);
+      // For a non-zero memdesc_subslice, getBaseBeforeSlice would subtract the
+      // linear slice offset already accounted for in tileCOff/tileWOff.
+      smemBase = hasSliceOffset
+                     ? smemObj.getBase()
+                     : smemObj.getBaseBeforeSlice(order[0], loc, rewriter);
       smemBase = builder.gep(smemObj.getBase().getType(),
                              smemObj.getBaseElemType(), smemBase, shMemOffset);
 
     } else {
-      // operandB may have slice split in W/X
+      // operandB may have slice split in W/X.  In this (transposed) orientation
+      // the reduction axis lives in the *W* cube coordinate, so the logical
+      // slice offset that must ride along with `sliceKOffset`/`replicaKOff` is
+      // `sliceOffW` (taken at `order[1]`, the W/row dim), not `sliceOffC`
+      // (`order[0]`).
       Value tileWOff = builder.add(sliceKOffset, builder.i32_val(replicaKOff));
+      if (hasSliceOffset && sliceOffW)
+        tileWOff = builder.add(tileWOff, sliceOffW);
       Value aiuWarpCopyIdxW = builder.udiv(tileWOff, cube_w);
       // Value numCubeWIdx = builder.udiv(x_off, cube_w);
       //  W/X offset inside of cube
@@ -256,6 +293,8 @@ std::function<void(int, int, int)> getLoadMatrixFn(
       Value shMemOffsetAIUWarpW = builder.mul(
           aiuWarpCopyIdxW, builder.i32_val(cubeElems * aiuWarpCopyC));
       Value tileCOff = builder.add(builder.i32_val(replicaMNOff), warpOff);
+      if (hasSliceOffset && sliceOffC)
+        tileCOff = builder.add(tileCOff, sliceOffC);
       // Value copyIdx = builder.udiv(tileCOff, builder.i32_val(cubeC));
       Value copyIdx =
           builder.udiv(tileCOff, builder.i32_val(cubeCElemsPerCopy));
@@ -372,6 +411,92 @@ Value loadArg(ConversionPatternRewriter &rewriter, Location loc,
   // Format the values to LLVM::Struct to passing to mma codegen.
   return composeValuesToDotOperandLayoutStruct(
       vals, numRepBatch, numRepOuter, numRepK, typeConverter, loc, rewriter);
+}
+
+// [FLAGTREE-PPU-DOT-INLINE] Lazy per-tile B operand loads.  `loadArg` above
+// emits *every* B fragment at once; this exposes the same loader per tile so
+// the dot lowering interleaves the reads with the MMAs.
+//
+// IMPORTANT: `loadArg` requires the **rank-3 expanded** descriptor / encoding /
+// smem object (it indexes shapePerCTA[2], warpsPerCTA[2], multiDimWarpId[2]);
+// passing the rank-2 forms asserts in SmallVector::operator[].
+//
+// The four returned i32 are in the producer order of
+// `composeValuesToDotOperandLayoutStruct`
+//   {(b,2m,2k), (b,2m,2k+1), (b,2m+1,2k), (b,2m+1,2k+1)}
+// while the consumer assigns them to
+//   {(b,2n,2k), (b,2n+1,2k), (b,2n,2k+1), (b,2n+1,2k+1)}
+// i.e. the two middle slots are swapped for B; the caller applies that swap.
+struct LazyBTile {
+  int repBatch = 0;
+  int repOuter = 0;
+  int repK = 0;
+  std::function<SmallVector<Value>(int b, int m2, int k2)> load;
+};
+
+LazyBTile makeLazyBTile(ConversionPatternRewriter &rewriter, Location loc,
+                        Value mdValue, triton::gpu::MemDescType descTy,
+                        DotOperandEncodingAttr encoding,
+                        const SharedMemoryObject &smemObj,
+                        const LLVMTypeConverter *typeConverter, Value thread,
+                        ArrayRef<unsigned> aiuLoad) {
+  // Expand to 3D exactly like convertLayout below.
+  auto expandedDescTy = mlir::LLVM::PPU::getExpandedDesc(descTy);
+  auto expandedEncoding = cast<DotOperandEncodingAttr>(
+      mlir::LLVM::PPU::getExpandedEncoding(encoding));
+  auto expandedSmemObj = mlir::LLVM::PPU::getExpandedSharedMemoryObject(
+      rewriter, loc, smemObj, descTy.getShape());
+  Value sliceKOffset =
+      mlir::LLVM::PPU::getSliceKOffset(rewriter, loc, mdValue, /*opIdx=*/1);
+
+  auto shapePerCTA = getShapePerCTA(expandedDescTy);
+  int bitwidth = expandedDescTy.getElementTypeBitWidth();
+  auto mmaLayout = mlir::cast<mlir::triton::gpu::PPUMmaEncodingAttr>(
+      expandedEncoding.getParent());
+  auto builder = TritonLLVMOpBuilder(loc, rewriter);
+
+  int mmaInstrN = 16, mmaInstrK = 4 * 64 / bitwidth;
+  int matShapeN = 8, matShapeK = 2 * 64 / bitwidth;
+
+  int kWidth = expandedEncoding.getKWidth();
+  auto numRep = mmaLayout.getRepForOperand(shapePerCTA, bitwidth, kWidth,
+                                           expandedEncoding.getOpIdx());
+  auto rank = shapePerCTA.size();
+  auto warpsPerCTA = mmaLayout.getWarpsPerCTA();
+  auto order = mlir::triton::gpu::getMatrixOrder(rank, /*rowMajor*/ true);
+
+  Value warp = builder.udiv(thread, builder.i32_val(32));
+  warp = LLVM::PPU::toUniformB32(loc, rewriter, warp);
+  Value lane = builder.urem(thread, builder.i32_val(32));
+  SmallVector<Value> multiDimWarpId =
+      delinearize(rewriter, loc, warp, warpsPerCTA, order);
+  Value warpB =
+      builder.urem(multiDimWarpId[0], builder.i32_val(shapePerCTA[0]));
+  Value warpM =
+      builder.urem(multiDimWarpId[1], builder.i32_val(shapePerCTA[1] / 16));
+  Value warpN =
+      builder.urem(multiDimWarpId[2], builder.i32_val(shapePerCTA[2] / 16));
+  int warpsPerTile = std::min<int>(warpsPerCTA[2], shapePerCTA[2] / 16);
+
+  auto vals = std::make_shared<ValueTable>();
+  auto loadFn = getLoadMatrixFn(
+      expandedDescTy, expandedSmemObj, mmaLayout, warpsPerTile /*warpsPerTile*/,
+      1 /*kOrder*/, kWidth, {1, mmaInstrK, mmaInstrN} /*instrShape*/,
+      {1, matShapeK, matShapeN} /*matShape*/,
+      {warpB, warpM, warpN} /*multiDimWarpId*/, lane /*laneId*/, *vals /*vals*/,
+      /*isA=*/false, typeConverter, rewriter, loc, sliceKOffset, aiuLoad);
+
+  LazyBTile out;
+  out.repBatch = numRep[0];
+  out.repOuter = std::max<int>(numRep[2], 1);
+  out.repK = numRep[1];
+  out.load = [loadFn, vals](int b, int m2, int k2) {
+    loadFn(b, m2, k2);
+    return SmallVector<Value>{(*vals)[{b, m2, k2}], (*vals)[{b, m2, k2 + 1}],
+                              (*vals)[{b, m2 + 1, k2}],
+                              (*vals)[{b, m2 + 1, k2 + 1}]};
+  };
+  return out;
 }
 
 Value convertLayout(int opIdx, ConversionPatternRewriter &rewriter,

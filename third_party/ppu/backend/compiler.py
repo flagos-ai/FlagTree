@@ -428,6 +428,7 @@ class PPUBackend(BaseBackend):
         # Set maxnreg on all kernels, if it was provided.
         if opt.maxnreg is not None:
             mod.set_attr("ttg.maxnreg", ir.builder(mod.context).get_int32_attr(opt.maxnreg))
+        aiu_dot_opt = bool(mod.get_operation().get_bool_attr("ppu.aiu_dot_opt"))
 
         pm = ir.pass_manager(mod.context)
         dump_enabled = pm.enable_debug()
@@ -485,6 +486,8 @@ class PPUBackend(BaseBackend):
         if tle is not None:
             tle.passes.add_downgrade_invalid_async_copy(pm)
         ppu.passes.ttppugpuir.add_aiu_lowering(pm)
+        if aiu_dot_opt:
+            passes.ttgpuir.add_optimize_dot_operands(pm, capability >= 80)
         passes.ttgpuir.add_remove_layout_conversions(pm)
         passes.ttgpuir.add_reduce_data_duplication(pm)
         # flagtree keep smem read order: the option has its own binding, which
@@ -494,6 +497,8 @@ class PPUBackend(BaseBackend):
             passes.ttgpuir.add_reorder_instructions_keep_smem_read_order(pm)
         else:
             passes.ttgpuir.add_reorder_instructions(pm)
+        if aiu_dot_opt:
+            passes.ttgpuir.add_optimize_dot_operands(pm, capability >= 80)
         if tle is not None:
             tle.passes.add_lower_async_load(pm)
         passes.ttir.add_loop_aware_cse(pm)

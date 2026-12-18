@@ -138,8 +138,17 @@ triton::gpu::MemDescType getExpandedDesc(triton::gpu::MemDescType descTy) {
   expandedShape[2] = shape[1];
   auto encoding = descTy.getEncoding();
   auto expandedEncoding = getExpandedEncoding(encoding);
+  // [FLAGTREE-PPU-AIU-SUBSLICE] Keep the parent allocation extent: a
+  // `memdesc_subslice` has shape [1, M, N'] but a backing tile of [1, M, N],
+  // and the linear-layout / offset math needs the allocation extent to address
+  // it.
+  SmallVector<int64_t> expandedAllocShape(descTy.getAllocShape().begin(),
+                                          descTy.getAllocShape().end());
+  if (expandedAllocShape.size() + 1 == expandedShape.size())
+    expandedAllocShape.insert(expandedAllocShape.begin(), 1);
   auto expandedDesc = triton::gpu::MemDescType::get(
-      expandedShape, elTy, expandedEncoding, descTy.getMemorySpace());
+      expandedShape, elTy, expandedEncoding, descTy.getMemorySpace(),
+      descTy.getMutableMemory(), expandedAllocShape);
   return expandedDesc;
 }
 
