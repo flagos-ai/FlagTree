@@ -14,6 +14,7 @@
 #include "nvidia/tle_raw/include/CompiledRaw.h"
 #include "nvidia/tle_raw/include/Passes.h"
 #include "tle/dialect/include/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #endif
 #include "passes.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
@@ -58,6 +59,18 @@ createTritonGPUProxyFenceInsertionWrapper(int32_t capability) {
 }
 
 void init_triton_nvidia_passes_ttnvgpuir(py::module &&m) {
+#ifdef __TLE__
+  m.def("fold_identity_layout_conversions", [](mlir::ModuleOp mod) {
+    // Explicit identity converts anchor propagation until layout selection has
+    // finished. Once layouts are fixed they have no effect on the tensor.
+    mod.walk([](mlir::triton::gpu::ConvertLayoutOp op) {
+      if (op.getSrc().getType() == op.getType()) {
+        op.getResult().replaceAllUsesWith(op.getSrc());
+        op.erase();
+      }
+    });
+  });
+#endif
   ADD_PASS_WRAPPER_0("add_plan_cta", ttng::createTritonNvidiaGPUPlanCTAPass);
   ADD_PASS_WRAPPER_1("add_fence_insertion",
                      createTritonGPUFenceInsertionWrapper, int32_t);
