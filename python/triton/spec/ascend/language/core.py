@@ -2062,13 +2062,15 @@ def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None,
     lhs and rhs use microscaling formats described here:
     https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf
 
-    On Ascend 910B, each uint8 E8M0 scale defaults to 32 consecutive K
-    elements of an FP16 or BF16 operand. For each K group, the backend
-    adds the two scale exponents and scales the FP32 partial dot product.
-    Code 127 means one, code 0 means 2**-127, and code 255 is NaN.
-    Either scale may be None for unit scaling. An int8 scale retains the
-    Ascend signed-exponent convention (zero means one, and -1 is the NaN
-    sentinel when fast_math is disabled).
+    On Ascend 910B/910C, each uint8 E8M0 scale defaults to 32 consecutive K
+    elements of an FP16, BF16, or MXFP8 (`"e4m3"` / `"e5m2"`) operand. For each
+    K group, the backend decodes FP8 operands to FP16/BF16 in software, adds the
+    two scale exponents, and scales the FP32 partial dot product (emitting a
+    compile-time `UserWarning` with `native=false`). Code 127 means one, code 0
+    means 2**-127, and code 255 is NaN. Either scale may be None for unit
+    scaling. An int8 scale retains the Ascend signed-exponent convention (zero
+    means one, and -1 is the NaN sentinel when fast_math is disabled). Floating
+    scales (FP16, BF16, FP32) are also supported for 910B/910C MXFP8 and W8A8.
 
     For W8A8 on 910B, use signed INT8 tensors and the format string
     `"int8"` for both operands. Each K group produces an INT32 dot.
@@ -2113,6 +2115,8 @@ def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None,
     if out_dtype == int32:
         if lhs_format_val != "int8" or rhs_format_val != "int8":
             raise ValueError("out_dtype=int32 in dot_scaled is only supported for unscaled int8 x int8")
+    elif out_dtype == float16 and (lhs_format_val in ("e4m3", "e5m2") or rhs_format_val in ("e4m3", "e5m2")):
+        pass
     elif out_dtype != float32:
         raise ValueError("Only float32 is supported for out_dtype at the moment")
     acc = _unwrap_if_constexpr(acc)

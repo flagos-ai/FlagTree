@@ -297,14 +297,15 @@ def sort(ptr, dim=-1, descending=False, _semantic=None):
     """
 
     def sort_impl(ptr: tensor, dim: int, descending, builder: ir.builder):
-        allowed_types = {
-            tl.int8, tl.int16, tl.bfloat16, tl.float16, tl.float32, tl.int32, tl.int64, tl.float8e4nv, tl.float8e5
-        }
+        on_910b = is_ascend_910b_arch(builder.options.arch)
+        allowed_types = {tl.int8, tl.int16, tl.bfloat16, tl.float16, tl.float32, tl.int32, tl.int64}
+        if not on_910b:
+            allowed_types.update({tl.float8e4nv, tl.float8e5})
         base_ty = ptr.type.scalar if hasattr(ptr.type, "scalar") else ptr.type
         if base_ty not in allowed_types:
-            raise TypeError(
-                f"ascend.sort only supports int8, int16, bfloat16, float16, float32, int32, int64, float8e4nv, float8e5"
-                f"but got {ptr.type}")
+            supported_str = ("int8, int16, bfloat16, float16, float32, int32, int64" if on_910b else
+                             "int8, int16, bfloat16, float16, float32, int32, int64, float8e4nv, float8e5")
+            raise TypeError(f"ascend.sort only supports {supported_str}, but got {ptr.type}")
 
         shape = getattr(ptr, "shape", None)
         if shape is None or shape == ():
@@ -399,7 +400,7 @@ def ascend_cast_impl(input: tensor, dst_ty: dtype, _semantic=None, fp_downcast_r
         if fp_downcast_rounding is not None:
             raise ValueError("fp_downcast_rounding should be set only for truncating fp conversions. "
                              "Source scalar type is " + str(src_sca_ty) + " and destination type is " + str(dst_sca_ty))
-    if not is_compile_on_910_95:
+    if is_ascend_910b_arch(_semantic.builder.options.arch):
         if (src_sca_ty.is_fp8() or dst_sca_ty.is_fp8()) or (src_sca_ty.is_fp64() or dst_sca_ty.is_fp64()):
             raise ValueError("[fp8, fp64] is unsupported on Ascend for now."
                              "Source scalar type is " + str(src_sca_ty) + " and destination type is " + str(dst_sca_ty))

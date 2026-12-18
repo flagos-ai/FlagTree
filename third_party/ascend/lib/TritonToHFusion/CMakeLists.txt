@@ -13,6 +13,7 @@ add_triton_library(TritonToHFusion
     MLIRMathDialect
     MLIRSCFTransforms
     MLIRSCFDialect
+    MLIRTensorDialect
     MLIRIR
     MLIRPass
     MLIRTransforms

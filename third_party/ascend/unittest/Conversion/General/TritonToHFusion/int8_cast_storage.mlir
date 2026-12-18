@@ -32,7 +32,7 @@ tt.func @native_f16(%src: !tt.ptr<f16>) -> f16 {
 // CHECK-NOT: tt.make_tensor_ptr %arg0
 // CHECK: tt.make_tensor_ptr %arg1, [%arg3], [%arg4], [%arg5] {order = array<i32: 0>} : <tensor<16xf16>>
 // CHECK-NOT: tt.broadcast
-// CHECK: arith.constant dense<0x7E> : tensor<16xf8E5M2>
+// CHECK: arith.constant dense<126> : tensor<16xi8>
 // CHECK: tt.load {{.*}}cacheModifier = cg evictionPolicy = evict_first {isVolatile = true} : tensor<16x!tt.ptr<i8>>
 // CHECK: tt.store {{.*}} : !tt.ptr<tensor<16xf16>>
 // CHECK: tt.load %arg2 {{.*}} : !tt.ptr<tensor<16xf16>>
@@ -49,7 +49,7 @@ tt.func @mixed_f8E5M2(%soft: !tt.ptr<f8E5M2>, %native: !tt.ptr<f16>, %incoming: 
 // CHECK-LABEL: tt.func @mixed_f64
 // CHECK-NOT: tt.make_tensor_ptr %arg0
 // CHECK: tt.make_tensor_ptr %arg1, [%arg3], [%arg4], [%arg5] {order = array<i32: 0>} : <tensor<16xi8>>
-// CHECK: arith.constant dense<0x7FF8000000000000> : tensor<16xf64>
+// CHECK: arith.constant dense<9221120237041090560> : tensor<16xi64>
 // CHECK: tt.load {{.*}}cacheModifier = cg evictionPolicy = evict_first {isVolatile = true} : tensor<16x!tt.ptr<i64>>
 // CHECK: tt.store {{.*}} : !tt.ptr<tensor<16xi8>>
 // CHECK: tt.load %arg2 {{.*}} : !tt.ptr<tensor<16xi8>>

@@ -19,13 +19,23 @@ from triton.backends.ascend.utils import is_ascend_910b_arch
 from ._utils import _assert_int_like_tuple, _convert_elem_to_ir_value
 
 
-def _int8_indexed_ptrs(semantic, ptr, index, bound, dim, strides, start, end, shape, *, index_put=False):
-    # On 910B the SIMT indexed-memory calls have no lowering for signed bytes.
-    # Form the same tile with masked Triton memory operations. Indices are
-    # relative to start for gather/scatter, but absolute for index_put.
+def _is_910b_byte_indexed(semantic, elem_ty) -> bool:
+    if elem_ty == tl.int8:
+        return True
+    if elem_ty.is_fp8():
+        from triton.runtime.interpreter import InterpreterBuilder
+        return (is_ascend_910b_arch(semantic.builder.options.arch) or isinstance(semantic.builder, InterpreterBuilder))
+    return False
+
+
+def _byte_indexed_ptrs(semantic, ptr, index, bound, dim, strides, start, end, shape, *, index_put=False):
+    # On 910B the SIMT indexed-memory calls have no lowering for signed bytes
+    # or software-storage FP8. Form the same tile with masked Triton memory
+    # operations. Indices are relative to start for gather/scatter, but
+    # absolute for index_put.
     from triton.runtime.interpreter import InterpreterBuilder
     if not is_ascend_910b_arch(semantic.builder.options.arch) and not isinstance(semantic.builder, InterpreterBuilder):
-        raise ValueError("INT8 indexed memory operations require Ascend 910B")
+        raise ValueError("Byte indexed memory operations require Ascend 910B")
     if not isinstance(bound, int) or bound < 0:
         raise ValueError("index_boundary must be a non-negative compile-time integer")
     rank = len(shape)
@@ -153,10 +163,13 @@ def index_put(ptr: tensor, index: tensor, value: tensor, dim: int, index_boundar
             raise ValueError(f"index.numel must equal value.shape[dim], "
                              f"but got index.numel={index.numel.value}, value.shape[dim]={value.shape[dim].value}")
 
-        if ptr.dtype.element_ty == tl.int8:
-            if value.dtype != tl.int8:
-                raise TypeError(f"INT8 index_put requires INT8 values, got {value.dtype}")
-            dst, mask = _int8_indexed_ptrs(_semantic, ptr, index, index_boundary, dim, dst_stride, start_offset,
+        elem_ty = ptr.dtype.element_ty
+        if _is_910b_byte_indexed(_semantic, elem_ty):
+            if value.dtype != elem_ty:
+                if elem_ty == tl.int8:
+                    raise TypeError(f"INT8 index_put requires INT8 values, got {value.dtype}")
+                raise TypeError(f"FP8 index_put requires {elem_ty} values, got {value.dtype}")
+            dst, mask = _byte_indexed_ptrs(_semantic, ptr, index, index_boundary, dim, dst_stride, start_offset,
                                            end_offset, value.type.shape, index_put=True)
             return _semantic.store(dst, value, mask, (), "", "")
 
@@ -287,13 +300,15 @@ def gather_out_to_ub(src: tensor, index: tensor, index_boundary: int, dim: int, 
         if dim < 0 or dim >= idx_rank:
             raise ValueError(f"dim must satisfy 0<=dim<index.rank ({idx_rank}), got dim={dim}")
 
-        if src.dtype.element_ty == tl.int8:
-            source, mask = _int8_indexed_ptrs(_semantic, src, index, index_boundary, dim, src_stride, start_offset,
+        elem_ty = src.dtype.element_ty
+        if _is_910b_byte_indexed(_semantic, elem_ty):
+            source, mask = _byte_indexed_ptrs(_semantic, src, index, index_boundary, dim, src_stride, start_offset,
                                               end_offset, index.type.shape)
             other = _unwrap_if_constexpr(other)
-            fill = _semantic.to_tensor(0 if other is None else other)
+            default_fill = 0.0 if elem_ty.is_fp8() else 0
+            fill = _semantic.memory_value_to_tensor(default_fill if other is None else other, src)
             if fill.type.is_block():
-                raise ValueError("INT8 gather_out_to_ub requires a scalar other")
+                raise ValueError(f"{elem_ty} gather_out_to_ub requires a scalar other")
             return _semantic.load(source, mask, fill, (), "", "", "", False, True)
 
         if other is not None:
@@ -419,11 +434,13 @@ def scatter_ub_to_out(ptr: tensor, value: tensor, index: tensor, index_boundary:
         if dim < 0 or dim >= idx_rank:
             raise ValueError(f"dim must satisfy 0<=dim<index.rank (index.rank={idx_rank}), got dim={dim}")
 
-        if ptr.dtype.element_ty == tl.int8:
-            if value.dtype != tl.int8 or value.type.shape != index.type.shape:
+        elem_ty = ptr.dtype.element_ty
+        if _is_910b_byte_indexed(_semantic, elem_ty):
+            if value.dtype != elem_ty or value.type.shape != index.type.shape:
                 raise ValueError(
-                    f"INT8 scatter_ub_to_out expects INT8 values of shape {index.type.shape}, got {value.type}")
-            dst, mask = _int8_indexed_ptrs(_semantic, ptr, index, index_boundary, dim, dst_stride, start_offset,
+                    f"{elem_ty} scatter_ub_to_out expects {elem_ty} values of shape {index.type.shape}, got {value.type}"
+                )
+            dst, mask = _byte_indexed_ptrs(_semantic, ptr, index, index_boundary, dim, dst_stride, start_offset,
                                            end_offset, index.type.shape)
             return _semantic.store(dst, value, mask, (), "", "")
 

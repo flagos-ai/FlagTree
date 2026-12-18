@@ -13,6 +13,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
@@ -139,6 +140,20 @@ void specializeUnitColumnStride(
 struct LegalizeStridedDotStores
     : triton::impl::LegalizeStridedDotStoresBase<LegalizeStridedDotStores> {
   void runOnOperation() override {
+    // TritonToUnstructured can lower tt.bitcast on software-storage base
+    // pointers (!tt.ptr<f8*/f64> -> !tt.ptr<i8/i64>) into arith.bitcast on
+    // memref, which BiShengIR rejects during GM scope propagation. Rewrite to
+    // builtin.unrealized_conversion_cast to match structured pointer lowering.
+    IRRewriter rewriter(&getContext());
+    getOperation().walk([&](arith::BitcastOp bitcast) {
+      if (isa<MemRefType>(bitcast.getIn().getType()) &&
+          isa<MemRefType>(bitcast.getType())) {
+        rewriter.setInsertionPoint(bitcast);
+        rewriter.replaceOpWithNewOp<UnrealizedConversionCastOp>(
+            bitcast, TypeRange{bitcast.getType()}, ValueRange{bitcast.getIn()});
+      }
+    });
+
     getOperation().walk([](bufferization::MaterializeInDestinationOp store) {
       auto dst = dyn_cast<MemRefType>(store.getDest().getType());
       if (!dst || (dst.getRank() != 2 && dst.getRank() != 3) ||

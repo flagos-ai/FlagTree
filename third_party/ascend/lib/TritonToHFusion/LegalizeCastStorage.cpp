@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: MIT
 #include "TritonToHFusion/Passes.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Transforms/Patterns.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Transforms/DialectConversion.h"
@@ -28,12 +31,243 @@ Type withElementType(Type ty, Type element) {
   return element;
 }
 
+bool hasStorageValueType(Type ty) {
+  if (auto tensorTy = dyn_cast<RankedTensorType>(ty))
+    return hasIntegerStorage(tensorTy.getElementType());
+  return hasIntegerStorage(ty);
+}
+
+Type toRawStorageType(Type ty) {
+  if (!hasStorageValueType(ty))
+    return ty;
+  Type elem = getElementTypeOrSelf(ty);
+  Type rawElem =
+      IntegerType::get(ty.getContext(), elem.getIntOrFloatBitWidth());
+  return withElementType(ty, rawElem);
+}
+
+TypedAttr bitcastFloatAttrToInt(TypedAttr attr, Type rawTy) {
+  if (auto floatAttr = dyn_cast<FloatAttr>(attr))
+    return IntegerAttr::get(rawTy, floatAttr.getValue().bitcastToAPInt());
+  if (auto denseAttr = dyn_cast<DenseFPElementsAttr>(attr)) {
+    auto shapedTy = cast<ShapedType>(rawTy);
+    if (denseAttr.isSplat())
+      return DenseElementsAttr::get(
+          shapedTy,
+          ArrayRef<APInt>(denseAttr.getSplatValue<APFloat>().bitcastToAPInt()));
+    SmallVector<APInt> values;
+    values.reserve(denseAttr.getNumElements());
+    for (APFloat v : denseAttr.getValues<APFloat>())
+      values.push_back(v.bitcastToAPInt());
+    return DenseElementsAttr::get(shapedTy, values);
+  }
+  return {};
+}
+
 RankedTensorType storageTile(Type type) {
   auto ptr = dyn_cast<triton::PointerType>(type);
   auto tile = ptr ? dyn_cast<RankedTensorType>(ptr.getPointeeType())
                   : RankedTensorType{};
   return tile && hasIntegerStorage(tile.getElementType()) ? tile
                                                           : RankedTensorType{};
+}
+
+RankedTensorType storageDescTile(Type type) {
+  auto desc = dyn_cast<triton::TensorDescType>(type);
+  if (!desc)
+    return {};
+  auto block = desc.getBlockType();
+  return block && hasIntegerStorage(block.getElementType())
+             ? block
+             : RankedTensorType{};
+}
+
+// Phase 0: Legalize software-storage tensor descriptors before pointer
+// expansion. PAD_NAN descriptors expand to MakeTensorPtrOp + LoadOp(PAD_NAN)
+// so Phase 1 materializes the exact bit-level NaN pad; PAD_ZERO descriptors
+// rewrite to integer element types for FLIR's descriptor lowering.
+struct LegalizeMakeTensorDesc : OpConversionPattern<triton::MakeTensorDescOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(triton::MakeTensorDescOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto rawDescTy = dyn_cast_or_null<triton::TensorDescType>(
+        getTypeConverter()->convertType(op.getType()));
+    if (!rawDescTy || rawDescTy == op.getType())
+      return failure();
+    Location loc = op.getLoc();
+    auto basePtrTy = cast<triton::PointerType>(adaptor.getBase().getType());
+    Type rawElem = rawDescTy.getSignlessBlockType().getElementType();
+    auto rawPtrTy =
+        triton::PointerType::get(rawElem, basePtrTy.getAddressSpace());
+    Value rawBase =
+        rewriter.create<triton::BitcastOp>(loc, rawPtrTy, adaptor.getBase());
+    rewriter.replaceOpWithNewOp<triton::MakeTensorDescOp>(
+        op, rawDescTy, rawBase, adaptor.getShape(), adaptor.getStrides(),
+        op.getPaddingAttr());
+    return success();
+  }
+};
+
+struct LegalizeDescriptorLoad : OpConversionPattern<triton::DescriptorLoadOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(triton::DescriptorLoadOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (adaptor.getDesc().getType() == op.getDesc().getType())
+      return failure();
+    Location loc = op.getLoc();
+    Type rawResultTy = toRawStorageType(op.getType());
+    Value rawLoad = rewriter.create<triton::DescriptorLoadOp>(
+        loc, rawResultTy, adaptor.getDesc(), adaptor.getIndices(),
+        op.getCache(), op.getEvict());
+    rewriter.replaceOpWithNewOp<triton::BitcastOp>(op, op.getType(), rawLoad);
+    return success();
+  }
+};
+
+struct LegalizeDescriptorStore
+    : OpConversionPattern<triton::DescriptorStoreOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(triton::DescriptorStoreOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (adaptor.getDesc().getType() == op.getDesc().getType())
+      return failure();
+    Location loc = op.getLoc();
+    Type rawSrcTy = toRawStorageType(adaptor.getSrc().getType());
+    Value rawSrc =
+        rewriter.create<triton::BitcastOp>(loc, rawSrcTy, adaptor.getSrc());
+    rewriter.replaceOpWithNewOp<triton::DescriptorStoreOp>(
+        op, adaptor.getDesc(), rawSrc, adaptor.getIndices());
+    return success();
+  }
+};
+
+LogicalResult legalizeStorageDescriptors(triton::FuncOp func) {
+  auto *ctx = func.getContext();
+  IRRewriter rewriter(ctx);
+
+  // Step 0a: Expand PAD_NAN software-storage descriptors into MakeTensorPtrOp
+  // + LoadOp(boundaryCheck=all dims, padding=PAD_NAN) so expandStoragePointers
+  // emits masked integer loads with exact format-specific NaN payloads.
+  SmallVector<triton::MakeTensorDescOp> nanDescs;
+  func.walk([&](triton::MakeTensorDescOp make) {
+    if (storageDescTile(make.getType()) &&
+        make.getPadding() == triton::PaddingOption::PAD_NAN)
+      nanDescs.push_back(make);
+  });
+  for (triton::MakeTensorDescOp make : nanDescs) {
+    bool allLoadStore = llvm::all_of(make->getUsers(), [](Operation *user) {
+      return isa<triton::DescriptorLoadOp, triton::DescriptorStoreOp>(user);
+    });
+    if (!allLoadStore)
+      continue;
+    RankedTensorType blockTy = make.getType().getBlockType();
+    unsigned rank = blockTy.getRank();
+    SmallVector<int32_t> tensorShape(blockTy.getShape().begin(),
+                                     blockTy.getShape().end());
+    SmallVector<int32_t> order(rank);
+    SmallVector<int32_t> allDims(rank);
+    for (unsigned d = 0; d < rank; ++d) {
+      order[d] = static_cast<int32_t>(rank - 1 - d);
+      allDims[d] = static_cast<int32_t>(d);
+    }
+
+    SmallVector<Operation *> users(make->getUsers().begin(),
+                                   make->getUsers().end());
+    for (Operation *user : users) {
+      Location loc = user->getLoc();
+      rewriter.setInsertionPoint(user);
+      SmallVector<Value> shape64;
+      shape64.reserve(rank);
+      for (Value dim : make.getShape())
+        shape64.push_back(
+            rewriter.create<arith::ExtSIOp>(loc, rewriter.getI64Type(), dim));
+      if (auto load = dyn_cast<triton::DescriptorLoadOp>(user)) {
+        Value ptr = rewriter.create<triton::MakeTensorPtrOp>(
+            loc, make.getBase(), shape64, make.getStrides(), load.getIndices(),
+            tensorShape, order);
+        Value loaded = rewriter.create<triton::LoadOp>(
+            loc, ptr, allDims,
+            std::optional<triton::PaddingOption>(
+                triton::PaddingOption::PAD_NAN),
+            load.getCache(), load.getEvict(), /*isVolatile=*/false);
+        if (loaded.getType() != load.getType()) {
+          auto resShape = cast<RankedTensorType>(load.getType()).getShape();
+          loaded = rewriter.create<triton::ReshapeOp>(loc, resShape, loaded,
+                                                      /*allow_reorder=*/false);
+        }
+        rewriter.replaceOp(load, loaded);
+      } else if (auto store = dyn_cast<triton::DescriptorStoreOp>(user)) {
+        Value ptr = rewriter.create<triton::MakeTensorPtrOp>(
+            loc, make.getBase(), shape64, make.getStrides(), store.getIndices(),
+            tensorShape, order);
+        Value val = store.getSrc();
+        if (val.getType() != blockTy)
+          val = rewriter.create<triton::ReshapeOp>(loc, blockTy.getShape(), val,
+                                                   /*allow_reorder=*/false);
+        rewriter.create<triton::StoreOp>(loc, ptr, val, allDims,
+                                         triton::CacheModifier::NONE,
+                                         triton::EvictionPolicy::NORMAL);
+        rewriter.eraseOp(store);
+      }
+    }
+    if (make.use_empty())
+      rewriter.eraseOp(make);
+  }
+
+  // Step 0b: Rewrite PAD_ZERO software-storage descriptors to integer storage
+  // descriptors across loads, stores, and SCF control flow.
+  DenseSet<Type> convertible;
+  func.walk([&](triton::MakeTensorDescOp make) {
+    if (storageDescTile(make.getType()) &&
+        make.getPadding() == triton::PaddingOption::PAD_ZERO)
+      convertible.insert(make.getType());
+  });
+  if (convertible.empty())
+    return success();
+
+  for (Type type : func.getFunctionType().getInputs())
+    convertible.erase(type);
+  func.walk([&](Operation *op) {
+    if (isa<triton::MakeTensorDescOp, triton::DescriptorLoadOp,
+            triton::DescriptorStoreOp, scf::ForOp, scf::IfOp, scf::WhileOp,
+            scf::ConditionOp, scf::YieldOp>(op))
+      return;
+    for (Type type : op->getOperandTypes())
+      convertible.erase(type);
+    for (Type type : op->getResultTypes())
+      convertible.erase(type);
+  });
+  if (convertible.empty())
+    return success();
+
+  TypeConverter converter;
+  converter.addConversion([&](Type type) -> Type {
+    if (!convertible.contains(type))
+      return type;
+    auto block = storageDescTile(type);
+    Type rawElem =
+        IntegerType::get(ctx, block.getElementType().getIntOrFloatBitWidth());
+    return triton::TensorDescType::get(ctx, block.clone(rawElem),
+                                       /*isSignedInteger=*/false);
+  });
+  RewritePatternSet patterns(ctx);
+  ConversionTarget target(*ctx);
+  target.markUnknownOpDynamicallyLegal([](Operation *) { return true; });
+  scf::populateSCFStructuralTypeConversionsAndLegality(converter, patterns,
+                                                       target);
+  patterns.add<LegalizeMakeTensorDesc, LegalizeDescriptorLoad,
+               LegalizeDescriptorStore>(converter, ctx);
+  target
+      .addDynamicallyLegalOp<triton::MakeTensorDescOp, triton::DescriptorLoadOp,
+                             triton::DescriptorStoreOp>(
+          [&](Operation *op) { return converter.isLegal(op); });
+  return applyPartialConversion(func, target, std::move(patterns));
 }
 
 // SCF carries the base and all descriptor fields, including when a loop
@@ -117,8 +351,12 @@ struct ExpandStoragePointer : ConversionPattern {
         APFloat pad = *load.getPadding() == triton::PaddingOption::PAD_NAN
                           ? APFloat::getNaN(elem.getFloatSemantics())
                           : APFloat::getZero(elem.getFloatSemantics());
-        other =
-            b.create<arith::ConstantOp>(loc, DenseElementsAttr::get(tile, pad));
+        Type rawElem = b.getIntegerType(elem.getIntOrFloatBitWidth());
+        auto rawTile = tile.clone(rawElem);
+        Value rawOther = b.create<arith::ConstantOp>(
+            loc, DenseElementsAttr::get(rawTile,
+                                        ArrayRef<APInt>(pad.bitcastToAPInt())));
+        other = b.create<triton::BitcastOp>(loc, tile, rawOther);
       }
       b.replaceOpWithNewOp<triton::LoadOp>(
           load, ptr, mask, other, load.getCache(), load.getEvict(),
@@ -146,7 +384,8 @@ LogicalResult expandStoragePointers(triton::FuncOp func) {
     expandable.erase(type);
   func.walk([&](Operation *op) {
     if (isa<triton::MakeTensorPtrOp, triton::AdvanceOp, triton::LoadOp,
-            triton::StoreOp, scf::ForOp, scf::IfOp, scf::YieldOp>(op))
+            triton::StoreOp, scf::ForOp, scf::IfOp, scf::WhileOp,
+            scf::ConditionOp, scf::YieldOp>(op))
       return;
     for (Type type : op->getOperandTypes())
       expandable.erase(type);
@@ -188,15 +427,244 @@ LogicalResult expandStoragePointers(triton::FuncOp func) {
   return applyPartialConversion(func, target, std::move(patterns));
 }
 
-// Keep logical value types for arithmetic and calls. Rewrite only the actual
-// memory access, preserving byte width, address space, masks and cache flags.
+// Phase 2 patterns: convert bit-preserving constants, structural ops, bitcasts,
+// and SCF control flow carrying software-storage values to raw integer storage.
+struct LegalizeStorageConstant : OpConversionPattern<arith::ConstantOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(arith::ConstantOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type rawTy = getTypeConverter()->convertType(op.getType());
+    if (!rawTy || rawTy == op.getType())
+      return failure();
+    TypedAttr intAttr = bitcastFloatAttrToInt(op.getValue(), rawTy);
+    if (!intAttr)
+      return failure();
+    rewriter.replaceOpWithNewOp<arith::ConstantOp>(op, rawTy, intAttr);
+    return success();
+  }
+};
+
+struct LegalizeTritonBitcast : OpConversionPattern<triton::BitcastOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(triton::BitcastOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type dstTy = getTypeConverter()->convertType(op.getType());
+    if (!dstTy)
+      return failure();
+    Value src = adaptor.getSrc();
+    if (src.getType() == dstTy) {
+      rewriter.replaceOp(op, src);
+      return success();
+    }
+    rewriter.replaceOpWithNewOp<triton::BitcastOp>(op, dstTy, src);
+    return success();
+  }
+};
+
+struct LegalizeArithBitcast : OpConversionPattern<arith::BitcastOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(arith::BitcastOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Type dstTy = getTypeConverter()->convertType(op.getType());
+    if (!dstTy)
+      return failure();
+    Value src = adaptor.getIn();
+    if (src.getType() == dstTy) {
+      rewriter.replaceOp(op, src);
+      return success();
+    }
+    rewriter.replaceOpWithNewOp<arith::BitcastOp>(op, dstTy, src);
+    return success();
+  }
+};
+
+template <typename Op>
+struct LegalizeBitPreservingOp : OpConversionPattern<Op> {
+  using OpConversionPattern<Op>::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(Op op, typename Op::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    SmallVector<Type> retTypes;
+    if (failed(this->getTypeConverter()->convertTypes(op->getResultTypes(),
+                                                      retTypes)))
+      return failure();
+    rewriter.replaceOpWithNewOp<Op>(op, retTypes, adaptor.getOperands(),
+                                    op->getAttrs());
+    return success();
+  }
+};
+
+struct LegalizeExtractSlice : OpConversionPattern<tensor::ExtractSliceOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(tensor::ExtractSliceOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto rawTy = dyn_cast_or_null<RankedTensorType>(
+        getTypeConverter()->convertType(op.getType()));
+    if (!rawTy)
+      return failure();
+    rewriter.replaceOpWithNewOp<tensor::ExtractSliceOp>(
+        op, rawTy, adaptor.getSource(), adaptor.getOffsets(),
+        adaptor.getSizes(), adaptor.getStrides(), op.getStaticOffsets(),
+        op.getStaticSizes(), op.getStaticStrides());
+    return success();
+  }
+};
+
+struct LegalizeInsertSlice : OpConversionPattern<tensor::InsertSliceOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(tensor::InsertSliceOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<tensor::InsertSliceOp>(
+        op, adaptor.getSource(), adaptor.getDest(), adaptor.getOffsets(),
+        adaptor.getSizes(), adaptor.getStrides(), op.getStaticOffsets(),
+        op.getStaticSizes(), op.getStaticStrides());
+    return success();
+  }
+};
+
+struct LegalizeTensorExtract : OpConversionPattern<tensor::ExtractOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(tensor::ExtractOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<tensor::ExtractOp>(op, adaptor.getTensor(),
+                                                   adaptor.getIndices());
+    return success();
+  }
+};
+
+LogicalResult legalizeStorageValues(triton::FuncOp func) {
+  bool hasStorageValue = false;
+  func.walk([&](Operation *op) {
+    if (op == func.getOperation())
+      return;
+    for (Type t : op->getOperandTypes())
+      if (hasStorageValueType(t))
+        hasStorageValue = true;
+    for (Type t : op->getResultTypes())
+      if (hasStorageValueType(t))
+        hasStorageValue = true;
+  });
+  if (!hasStorageValue)
+    return success();
+
+  auto *ctx = func.getContext();
+  TypeConverter converter;
+  converter.addConversion([](Type type) { return toRawStorageType(type); });
+  auto materializeCast = [](OpBuilder &b, Type resultType, ValueRange inputs,
+                            Location loc) -> Value {
+    if (inputs.size() != 1)
+      return {};
+    return b.create<UnrealizedConversionCastOp>(loc, resultType, inputs)
+        .getResult(0);
+  };
+  converter.addTargetMaterialization(materializeCast);
+  converter.addSourceMaterialization(materializeCast);
+
+  RewritePatternSet patterns(ctx);
+  ConversionTarget target(*ctx);
+  target.markUnknownOpDynamicallyLegal([](Operation *) { return true; });
+  target.addLegalOp<UnrealizedConversionCastOp>();
+  scf::populateSCFStructuralTypeConversionsAndLegality(converter, patterns,
+                                                       target);
+
+  patterns.add<LegalizeStorageConstant, LegalizeTritonBitcast,
+               LegalizeArithBitcast, LegalizeBitPreservingOp<arith::SelectOp>,
+               LegalizeBitPreservingOp<triton::TransOp>,
+               LegalizeBitPreservingOp<triton::ReshapeOp>,
+               LegalizeBitPreservingOp<triton::BroadcastOp>,
+               LegalizeBitPreservingOp<triton::ExpandDimsOp>,
+               LegalizeBitPreservingOp<triton::SplatOp>,
+               LegalizeBitPreservingOp<triton::UnsplatOp>,
+               LegalizeBitPreservingOp<triton::CatOp>,
+               LegalizeBitPreservingOp<triton::JoinOp>,
+               LegalizeBitPreservingOp<triton::SplitOp>,
+               LegalizeBitPreservingOp<triton::GatherOp>, LegalizeExtractSlice,
+               LegalizeInsertSlice, LegalizeTensorExtract>(converter, ctx);
+
+  target.addDynamicallyLegalOp<arith::ConstantOp>([](arith::ConstantOp op) {
+    return !hasStorageValueType(op.getType()) ||
+           (!isa<FloatAttr>(op.getValue()) &&
+            !isa<DenseFPElementsAttr>(op.getValue()));
+  });
+  Block *entryBlock = func.empty() ? nullptr : &func.getBody().front();
+  target.addDynamicallyLegalOp<triton::BitcastOp>([&](triton::BitcastOp op) {
+    if (converter.isLegal(op))
+      return true;
+    // Keep function-argument boundary bitcasts (e.g., f8E5M2 -> i8) in place
+    // so DialectConversion does not hoist a materialization above pointer
+    // bitcasts.
+    if (auto arg = dyn_cast<BlockArgument>(op.getSrc());
+        arg && arg.getOwner() == entryBlock &&
+        op.getType() == toRawStorageType(arg.getType()))
+      return true;
+    return false;
+  });
+  target.addDynamicallyLegalOp<
+      arith::BitcastOp, arith::SelectOp, triton::TransOp, triton::ReshapeOp,
+      triton::BroadcastOp, triton::ExpandDimsOp, triton::SplatOp,
+      triton::UnsplatOp, triton::CatOp, triton::JoinOp, triton::SplitOp,
+      triton::GatherOp, tensor::ExtractSliceOp, tensor::InsertSliceOp,
+      tensor::ExtractOp>([&](Operation *op) { return converter.isLegal(op); });
+
+  if (failed(applyPartialConversion(func, target, std::move(patterns))))
+    return failure();
+
+  // Replace remaining storage unrealized casts at unconverted boundaries
+  // (e.g., function args/returns) with tt.bitcast and cancel inverse pairs.
+  IRRewriter rewriter(ctx);
+  SmallVector<UnrealizedConversionCastOp> casts;
+  func.walk([&](UnrealizedConversionCastOp castOp) {
+    if (castOp.getNumOperands() == 1 && castOp.getNumResults() == 1 &&
+        (hasStorageValueType(castOp.getOperand(0).getType()) ||
+         hasStorageValueType(castOp.getResult(0).getType())))
+      casts.push_back(castOp);
+  });
+  for (UnrealizedConversionCastOp castOp : casts) {
+    Value in = castOp.getOperand(0);
+    Type outTy = castOp.getResult(0).getType();
+    if (in.getType() == outTy) {
+      rewriter.replaceOp(castOp, in);
+      continue;
+    }
+    if (auto prev = in.getDefiningOp<triton::BitcastOp>();
+        prev && prev.getSrc().getType() == outTy) {
+      rewriter.replaceOp(castOp, prev.getSrc());
+      if (prev.use_empty())
+        rewriter.eraseOp(prev);
+      continue;
+    }
+    rewriter.setInsertionPoint(castOp);
+    rewriter.replaceOpWithNewOp<triton::BitcastOp>(castOp, outTy, in);
+  }
+  return success();
+}
+
+// Keep logical value types at function boundaries while lowering software
+// FP8/FP64 memory, descriptor, constant, structural, and SCF operations to
+// width-matched integer storage.
 struct LegalizeCastStorage
     : triton::impl::LegalizeCastStorageBase<LegalizeCastStorage> {
   void runOnOperation() override {
     ModuleOp module = getOperation();
-    for (auto func : module.getOps<triton::FuncOp>())
+    for (auto func : module.getOps<triton::FuncOp>()) {
+      if (failed(legalizeStorageDescriptors(func)))
+        return signalPassFailure();
       if (failed(expandStoragePointers(func)))
         return signalPassFailure();
+    }
 
     IRRewriter rewriter(&getContext());
     module.walk([&](Operation *op) {
@@ -242,6 +710,11 @@ struct LegalizeCastStorage
       rewriter.replaceOpWithNewOp<triton::BitcastOp>(load, logicalTy,
                                                      rawLoad->getResult(0));
     });
+
+    for (auto func : module.getOps<triton::FuncOp>()) {
+      if (failed(legalizeStorageValues(func)))
+        return signalPassFailure();
+    }
   }
 };
 } // namespace
