@@ -104,7 +104,7 @@ class TensorDescHandle:
         self.block_shape = block_shape
         self.padding = padding
         elem_ty = base.dtype.element_ty
-        self.alignment = 8 if (elem_ty in (tl.int8, tl.uint8) or elem_ty.is_fp8()) and block_shape[-1] < 16 else 16
+        self.alignment = 8 if (elem_ty in (tl.int8, tl.uint8) or elem_ty.is_fp8()) else 16
 
     def validate(self):
         assert self.base.data.item() % self.alignment == 0, f"base must be {self.alignment}-byte aligned"

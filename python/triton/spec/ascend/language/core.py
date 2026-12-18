@@ -2063,14 +2063,19 @@ def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None,
     https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf
 
     On Ascend 910B/910C, each uint8 E8M0 scale defaults to 32 consecutive K
-    elements of an FP16, BF16, or MXFP8 (`"e4m3"` / `"e5m2"`) operand. For each
-    K group, the backend decodes FP8 operands to FP16/BF16 in software, adds the
-    two scale exponents, and scales the FP32 partial dot product (emitting a
-    compile-time `UserWarning` with `native=false`). Code 127 means one, code 0
-    means 2**-127, and code 255 is NaN. Either scale may be None for unit
-    scaling. An int8 scale retains the Ascend signed-exponent convention (zero
-    means one, and -1 is the NaN sentinel when fast_math is disabled). Floating
-    scales (FP16, BF16, FP32) are also supported for 910B/910C MXFP8 and W8A8.
+    elements of an FP16, BF16, MXFP8 (`"e4m3"` / `"e5m2"`), or MXFP4 (`"e2m1"`)
+    operand. Packed MXFP4 (`"e2m1"`) inputs are stored as `uint8` with two
+    4-bit values per byte (low nibble = first logical element, high nibble =
+    second logical element; odd logical tails are zero-padded) along the K axis
+    (`lhs_k_pack=True` / `rhs_k_pack=True`) or along M/N (`lhs_k_pack=False` /
+    `rhs_k_pack=False`). For each K group, the backend decodes FP4/FP8 operands
+    to FP16/BF16 in software, adds the two scale exponents, and scales the FP32
+    partial dot product (emitting a compile-time `UserWarning` with
+    `native=false`). Code 127 means one, code 0 means 2**-127, and code 255 is
+    NaN. Either scale may be None for unit scaling. An int8 scale retains the
+    Ascend signed-exponent convention (zero means one, and -1 is the NaN
+    sentinel when fast_math is disabled). Floating scales (FP16, BF16, FP32)
+    are also supported for 910B/910C MXFP4, MXFP8, and W8A8.
 
     For W8A8 on 910B, use signed INT8 tensors and the format string
     `"int8"` for both operands. Each K group produces an INT32 dot.
@@ -2088,9 +2093,10 @@ def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None,
         acc = tl.dot_scaled(a, sx, "int8", b, sy, "int8", acc=acc, group_size=128)
 
     :param group_size: Ascend 910B compile-time K elements per scale, e.g. 128.
-        Must divide the K tile. When omitted, floating and signed-exponent
-        scales imply the width via their last dimension; E8M0 defaults to 32.
-        With both scales omitted, the default W8A8 group covers the whole K tile.
+        Must divide the logical K tile. When omitted, floating and
+        signed-exponent scales imply the width via their last dimension; E8M0
+        defaults to 32. With both scales omitted, the default W8A8 group covers
+        the whole K tile.
     :param lhs: The first tensor to be multiplied.
     :type lhs: 2D tensor of signed INT8 for 910B W8A8, or a floating-point block. Fp4 elements are packed into uint8 inputs with the first element in lower bits. Fp8 are stored as uint8 or the corresponding fp8 type.
     :param lhs_scale: Scale factor for lhs tensor.
@@ -2115,7 +2121,8 @@ def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None,
     if out_dtype == int32:
         if lhs_format_val != "int8" or rhs_format_val != "int8":
             raise ValueError("out_dtype=int32 in dot_scaled is only supported for unscaled int8 x int8")
-    elif out_dtype == float16 and (lhs_format_val in ("e4m3", "e5m2") or rhs_format_val in ("e4m3", "e5m2")):
+    elif (out_dtype == float16 and "e2m1" not in (lhs_format_val, rhs_format_val)
+          and (lhs_format_val in ("e4m3", "e5m2") or rhs_format_val in ("e4m3", "e5m2"))):
         pass
     elif out_dtype != float32:
         raise ValueError("Only float32 is supported for out_dtype at the moment")
@@ -2126,6 +2133,42 @@ def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None,
     group_size = _unwrap_if_constexpr(group_size)
     return _semantic.dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc, fast_math, lhs_k_pack,
                                 rhs_k_pack, out_dtype, group_size)
+
+
+@builtin
+def fp_to_fp4(src, axis=-1, fp_downcast_rounding="rtne", _semantic=None):
+    """
+    Encode FP16, BF16, or FP32 values into packed E2M1 ``uint8`` bytes.
+
+    Two values along the even-sized packing ``axis`` are packed into each
+    ``uint8`` byte with the first element in the low nibble (bits 3:0) and the
+    second element in the high nibble (bits 7:4). Supports ``"rtne"`` (default)
+    and ``"rtz"`` rounding. Values beyond ``+-6.0``, Inf, and NaN saturate to
+    signed magnitude ``6.0``; signed zeros (``+0.0`` and ``-0.0``) are
+    preserved. Uses software E2M1 encoding on Ascend 910B/910C (``native=false``).
+    """
+    return _semantic.fp_to_fp4(src, _unwrap_if_constexpr(axis), _unwrap_if_constexpr(fp_downcast_rounding))
+
+
+@builtin
+def fp4_to_fp_scaled(src, scale, elem_type, axis=-1, _semantic=None):
+    """
+    Decode packed E2M1 (FP4) ``uint8`` values and optionally apply E8M0 scales.
+
+    Each element of ``src`` holds two E2M1 values along ``axis`` with the first
+    value in the low nibble (bits 3:0) and the second value in the high nibble
+    (bits 7:4). When ``scale`` is ``None``, values are decoded directly to
+    ``elem_type`` (``tl.float16``, ``tl.bfloat16``, or ``tl.float32``). When
+    ``scale`` is provided, it must be a ``uint8`` E8M0 tensor with either the
+    same shape as ``src`` (one scale per pair) or ``src.shape[axis] // 16``
+    along ``axis`` (one scale per 32 logical values; code 0 is ``2**-127``,
+    code 127 is ``1.0``, and code 255 produces ``NaN``). Uses software E2M1
+    decoding on Ascend 910B/910C (``native=false``).
+    """
+    scale = _unwrap_if_constexpr(scale)
+    elem_type = _unwrap_if_constexpr(elem_type)
+    axis = _unwrap_if_constexpr(axis)
+    return _semantic.fp4_to_fp_scaled(src, scale, elem_type, axis)
 
 
 # -----------------------

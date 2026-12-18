@@ -90,7 +90,7 @@ _ASCEND_910B_DEPRECATED_FP8_DOT_DTYPES = ("fp8e4b8", "fp8e5b16", "fp8e4b15")
 _ASCEND_BASE_MOVEMENT_DTYPES = ("int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "fp16",
                                 "bf16", "fp32", "fp64")
 _ASCEND_INT_DTYPES = ("int1", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64")
-_ASCEND_910B_SCALED_FORMATS = ("bf16", "fp16", "e4m3", "e5m2")
+_ASCEND_910B_SCALED_FORMATS = ("bf16", "fp16", "e4m3", "e5m2", "e2m1")
 _ASCEND_950_SCALED_FORMATS = ("bf16", "fp16", "e4m3", "e5m2", "e2m1")
 
 
@@ -173,6 +173,12 @@ def _make_resolve_dot_scaled(arch: str):
                 "(native=false)",
             )
         if lhs_format in _ASCEND_910B_SCALED_FORMATS and rhs_format in _ASCEND_910B_SCALED_FORMATS:
+            if "e2m1" in (lhs_format, rhs_format):
+                return DotCap(
+                    DotSupport.NON_NATIVE,
+                    diag=f"tl.dot_scaled: {lhs_format} x {rhs_format} on {target_name} uses software E2M1 decode + "
+                    "grouped Cube dot (native=false)",
+                )
             if "e4m3" in (lhs_format, rhs_format) or "e5m2" in (lhs_format, rhs_format):
                 return DotCap(
                     DotSupport.NON_NATIVE,
