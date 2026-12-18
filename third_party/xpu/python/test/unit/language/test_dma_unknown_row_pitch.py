@@ -6,8 +6,8 @@ import triton.language as tl
 
 
 @triton.jit
-def _read_rows(src, indices, out, WIDTH: tl.constexpr, PITCH: tl.constexpr, GATHER: tl.constexpr,
-               MASKED: tl.constexpr, BLOCK: tl.constexpr):
+def _read_rows(src, indices, out, WIDTH: tl.constexpr, PITCH: tl.constexpr, GATHER: tl.constexpr, MASKED: tl.constexpr,
+               BLOCK: tl.constexpr):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = i < 104 * WIDTH
     row = i // WIDTH
@@ -40,8 +40,8 @@ def test_unknown_row_pitch(width, pitch, gather, masked, block, dtype):
     index = (torch.arange(512, dtype=torch.int32) * 7 + 2) % 107
     n = 104 * width
     src, table = x.cuda(), index.cuda()
-    out = torch.full((n + 128,), -99., dtype=dtype, device='cuda')
-    _read_rows[(triton.cdiv(n, block),)](src, table, out, width, pitch, gather, masked, block)
+    out = torch.full((n + 128, ), -99., dtype=dtype, device='cuda')
+    _read_rows[(triton.cdiv(n, block), )](src, table, out, width, pitch, gather, masked, block)
     if gather:
         ref = x.reshape(-1, pitch)[index[:104].long(), :width]
     else:
