@@ -1,3 +1,4 @@
+#include "Analysis/HCUGPUAllocation.h"
 #include "TritonHCUGPUTransforms/Passes.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
@@ -8,7 +9,9 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "third_party/hcu/include/Dialect/TritonHCUGPU/IR/Dialect.h"
+#include "triton/Analysis/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "llvm/ADT/TypeSwitch.h"
 
@@ -25,6 +28,61 @@ namespace mlir {
 #include "TritonHCUGPUTransforms/Passes.h.inc"
 
 namespace {
+
+// Returns true if forOp contains an op that lowers to a workgroup-wide barrier.
+// Staggering half the CTA with asymmetric sync around such an op would mismatch
+// barriers across warp halves and corrupt cross-warp shared state.
+bool hasCrossWarpSyncOp(scf::ForOp forOp) {
+  bool found = false;
+  forOp.getBody()->walk([&](Operation *op) -> WalkResult {
+    if (isa<gpu::BarrierOp, ttg::LocalBarrierOp, ROCDL::SBarrierOp,
+            ROCDL::BarrierOp, tt::ScanOp, tt::HistogramOp, tt::GatherOp,
+            tt::CallOp>(op)) {
+      found = true;
+      return WalkResult::interrupt();
+    }
+    if (auto reduceOp = dyn_cast<tt::ReduceOp>(op)) {
+      if (!ReduceOpHelper(reduceOp).isWarpSynchronous()) {
+        found = true;
+        return WalkResult::interrupt();
+      }
+    }
+    if (auto cvtOp = dyn_cast<ttg::ConvertLayoutOp>(op)) {
+      auto srcTy = cast<RankedTensorType>(cvtOp.getSrc().getType());
+      auto dstTy = cast<RankedTensorType>(cvtOp.getType());
+      if (cvtNeedsSharedMemory(srcTy, dstTy)) {
+        if (cvtOp->hasAttr(triton::HCU::AttrSharedMemPadded) ||
+            !isCvtWarpSync(ttg::toLinearLayout(srcTy),
+                           ttg::toLinearLayout(dstTy))) {
+          found = true;
+          return WalkResult::interrupt();
+        }
+      }
+    }
+    if (auto allocOp = dyn_cast<ttg::LocalAllocOp>(op)) {
+      if (Value src = allocOp.getSrc()) {
+        auto srcTy = cast<RankedTensorType>(src.getType());
+        auto srcLayout = ttg::toLinearLayout(srcTy);
+        for (Operation *user : allocOp->getUsers()) {
+          if (isa<ttg::LocalDeallocOp>(user))
+            continue;
+          auto loadOp = dyn_cast<ttg::LocalLoadOp>(user);
+          if (!loadOp) {
+            found = true;
+            return WalkResult::interrupt();
+          }
+          auto dstTy = cast<RankedTensorType>(loadOp.getType());
+          if (!isCvtWarpSync(srcLayout, ttg::toLinearLayout(dstTy))) {
+            found = true;
+            return WalkResult::interrupt();
+          }
+        }
+      }
+    }
+    return WalkResult::advance();
+  });
+  return found;
+}
 
 // This pass transforms a for-loop calculating a GEMM. Main purpose of the
 // transform is improve the efficiency of the GPU dot instruction (mfma)
@@ -62,12 +120,16 @@ class Pingponger {
   int highPriority = 1;
   int32_t kWidth;
   int32_t numWarps;
+  int32_t threadsPerWarp;
   int32_t numStages;
+  bool skipSingleDotNw8PP;
   bool useAsyncCopy;
 
 public:
-  Pingponger(scf::ForOp forOp, int32_t numWarps, int32_t numStages)
-      : forOp(forOp), numWarps(numWarps), numStages(numStages) {}
+  Pingponger(scf::ForOp forOp, int32_t numWarps, int32_t threadsPerWarp,
+             int32_t numStages, bool skipSingleDotNw8PP)
+      : forOp(forOp), numWarps(numWarps), threadsPerWarp(threadsPerWarp),
+        numStages(numStages), skipSingleDotNw8PP(skipSingleDotNw8PP) {}
   void getDotPingponged();
 
 private:
@@ -920,11 +982,16 @@ void Pingponger::addAsymmetricSyncToLoop(OpBuilder &builder, Location loc) {
   builder.setInsertionPointAfter(preBarrier);
 
   // Insert condbarrier::second_half before starting the loop
+  assert(numWarps >= 2 && (numWarps % 2 == 0) &&
+         "asymmetric sync requires an even number of warps >= 2");
+  int32_t halfThreads = (numWarps * threadsPerWarp) / 2;
   auto i32ty = builder.getIntegerType(32);
   auto workIDX = ROCDL::ThreadIdXOp::create(builder, loc, i32ty);
   auto constZero = arith::ConstantIntOp::create(builder, loc, 0, 32);
-  auto constWarpSize = arith::ConstantIntOp::create(builder, loc, 256, 32);
-  auto warpIDX = arith::DivSIOp::create(builder, loc, workIDX, constWarpSize);
+  auto constHalfThreads =
+      arith::ConstantIntOp::create(builder, loc, halfThreads, 32);
+  auto warpIDX =
+      arith::DivSIOp::create(builder, loc, workIDX, constHalfThreads);
   auto warpLow = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::eq,
                                        warpIDX, constZero);
   auto warpHigh = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::ne,
@@ -994,15 +1061,23 @@ void Pingponger::getDotPingponged() {
   }
 
   if (numOfDotLikeOps == 2) {
-    if (numStages != 4)
+    if (numStages != 4 || dotOps.size() != 2)
+      return;
+    if (dotOps[0]->getBlock() != forOp.getBody() ||
+        dotOps[1]->getBlock() != forOp.getBody())
       return;
 
+    // Must check before transformChainedDotSchedule inserts cluster barriers.
+    bool canAddAsymmetricSync =
+        numWarps >= 2 && (numWarps % 2 == 0) && !hasCrossWarpSyncOp(forOp);
     if (transformChainedDotSchedule(builder, loc).failed()) {
       LDBG("Encountered failure when trying the ChainedDot ping pong "
            "cluster transformation");
       return;
     }
-    addAsymmetricSyncToLoop(builder, loc);
+    if (canAddAsymmetricSync)
+      addAsymmetricSyncToLoop(builder, loc);
+    return;
   }
 
   useAsyncCopy = (asyncCopyOps.size() > 0);
@@ -1062,9 +1137,19 @@ void Pingponger::getDotPingponged() {
   const int64_t largeTile = 67108864;  // e.g. 256x256x64x16bit
 
   auto encoding = cast<RankedTensorType>(aType).getEncoding();
-  auto srcEncoding = cast<ttg::DotOperandEncodingAttr>(encoding);
+  auto srcEncoding = dyn_cast<ttg::DotOperandEncodingAttr>(encoding);
+  if (!srcEncoding) {
+    LDBG("Encountered non-DotOperand layout");
+    return;
+  }
   kWidth = srcEncoding.getKWidth();
-  auto mfmaEncoding = cast<ttg::AMDMfmaEncodingAttr>(srcEncoding.getParent());
+  // A dot not lowered to MFMA (e.g., FMA fallback) has no MFMA parent layout.
+  auto mfmaEncoding =
+      dyn_cast<ttg::AMDMfmaEncodingAttr>(srcEncoding.getParent());
+  if (!mfmaEncoding) {
+    LDBG("Encountered non-MFMA layout");
+    return;
+  }
   SmallVector<int64_t> intShape;
   auto mnkDim = mfmaEncoding.getInstrShape();
   intShape.push_back(mnkDim[0]);
@@ -1190,6 +1275,13 @@ void Pingponger::getDotPingponged() {
     // numWarps=4 doesn't need asymmetric sync, return.
     return;
   } else if (numWarps == 8 && numStages == 2) {
+    // On gfx936 (64 KB LDS, 1 CTA/CU), sliced nw=8 single-dot ping-pong
+    // (2-cluster bar=4 on 256x128x64 and 4-cluster bar=8 on 256x256x64)
+    // regresses -9%..-13% without hiding latency.
+    if (skipSingleDotNw8PP) {
+      LDBG("Skipping nw=8 single-dot ping pong transformation on target arch");
+      return;
+    }
     // Pingpong between warps from the same block
     if (lStoreOps.size() != 2) {
       std::stringstream message;
@@ -1237,9 +1329,13 @@ struct TritonHCUGPUBlockPingpongPass
 
   void runOnOperation() override {
     ModuleOp m = getOperation();
+    int32_t threadsPerWarp = ttg::TritonGPUDialect::getThreadsPerWarp(m);
+    auto arch = getHCUArch(m);
+    bool skipSingleDotNw8PP = arch && *arch == "gfx936";
     for (auto funcOp : m.getOps<tt::FuncOp>()) {
       funcOp.walk([&](scf::ForOp forOp) {
-        Pingponger pingponger(forOp, ttg::lookupNumWarps(forOp), numStages);
+        Pingponger pingponger(forOp, ttg::lookupNumWarps(forOp), threadsPerWarp,
+                              numStages, skipSingleDotNw8PP);
         pingponger.getDotPingponged();
       });
     }

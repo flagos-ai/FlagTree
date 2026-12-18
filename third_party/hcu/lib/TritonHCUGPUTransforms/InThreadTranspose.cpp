@@ -154,6 +154,8 @@ struct GlobalToSharedMemoryOpChain {
   SetVector<tt::LoadOp> globalLoads;
   // list of localAllocOp and localStoreOp operations
   SetVector<Operation *> localAllocStores;
+  // list of all localLoadOp readers sharing this LDS allocation
+  SetVector<ttg::LocalLoadOp> localLoads;
   // list of MemDescIndexOp, control flow results and block operands
   SmallVector<Value> sharedMemVals;
 };
@@ -444,25 +446,27 @@ traverseCFForValueUses(Value val, SetVector<Value> &visitedVals) {
   return result;
 }
 
-/// Look for defining operation, hopping over control flow.
+/// Look for defining tt.load operations, hopping over control flow.
 ///
-/// Gather all operations of type T within one def-use hop from val,
-/// control flow constructions are not considered as an operations.
-/// \returns true on success, false if analysis failed
-template <typename Op>
-FailureOr<SmallVector<Op>> findAllDefiningOps(Value val) {
+/// Fails unless every non-CF leaf producer along all paths is a tt.load so
+/// rewriting global load layouts never leaves unmatched arithmetic producers.
+FailureOr<SmallVector<tt::LoadOp>> findAllStrictDefiningLoads(Value val) {
   SetVector<Value> visitedVals;
   auto candidates = traverseCFForValueDefs(val, visitedVals);
   if (failed(candidates))
     return failure();
-  SmallVector<Op> result;
+  SmallVector<tt::LoadOp> result;
   for (auto candidateValue : candidates.value()) {
-    auto op = candidateValue.getDefiningOp();
-    if (!op)
+    if (isa<BlockArgument>(candidateValue) ||
+        candidateValue.getDefiningOp<RegionBranchOpInterface>())
       continue;
-    if (auto typedOp = dyn_cast<Op>(op))
-      result.push_back(typedOp);
+    auto loadOp = candidateValue.getDefiningOp<tt::LoadOp>();
+    if (!loadOp)
+      return failure();
+    result.push_back(loadOp);
   }
+  if (result.empty())
+    return failure();
   return result;
 }
 
@@ -511,7 +515,10 @@ findReachableSMemOps(ttg::LocalLoadOp root) {
       } else if (isa<ttg::MemDescIndexOp>(candidate)) {
         smemOutput = candidate->getResult(0);
         smemOperand = candidate->getOperand(0);
-      } else if (isa<ttg::LocalLoadOp, ttg::LocalDeallocOp>(candidate)) {
+      } else if (auto localLoad = dyn_cast<ttg::LocalLoadOp>(candidate)) {
+        foundNetwork.localLoads.insert(localLoad);
+        smemOperand = candidate->getOperand(0);
+      } else if (isa<ttg::LocalDeallocOp>(candidate)) {
         smemOperand = candidate->getOperand(0);
       } else if (isa<ttg::AsyncCopyGlobalToLocalOp,
                      tt::hcugpu::BufferLoadToLocalOp>(candidate)) {
@@ -519,11 +526,9 @@ findReachableSMemOps(ttg::LocalLoadOp root) {
         LDBG(" skip because of direct-to-lds load");
         return failure();
       } else {
-        // this operation is not part of shared memory def-use network,
-        // algorithm should not reach this point
-        LDBG("  catched operation unrelated to shared memory" << *candidate);
-        // this is critical error, assert in debug mode.
-        assert(false && "  catched operation unrelated to shared memory");
+        // Bail out cleanly on unsupported shared-memory users (e.g.
+        // memdesc_subslice, memdesc_trans, or TLE ops).
+        LDBG(" skip because of unsupported shared memory op: " << *candidate);
         return failure();
       }
 
@@ -570,6 +575,52 @@ unsigned getMaxSizePerThread(RankedTensorType type, int dimIdx) {
   return std::max(1, maxSize);
 }
 
+unsigned estimateTensorVGPRs(Type type) {
+  auto tensorTy = dyn_cast<RankedTensorType>(type);
+  if (!tensorTy)
+    return 0;
+  unsigned elems = ttg::getTotalElemsPerThread(tensorTy);
+  unsigned bitWidth = tensorTy.getElementType().getIntOrFloatBitWidth();
+  return (elems * bitWidth + 31) / 32;
+}
+
+bool exceedsGfx936DotRegBudget(const GlobalToSharedMemoryOpChain &pattern,
+                               ttg::LocalLoadOp root) {
+  auto mod = root->getParentOfType<ModuleOp>();
+  auto arch = mod ? getHCUArch(mod) : std::nullopt;
+  if (!arch || *arch != "gfx936")
+    return false;
+
+  // gfx936 has a unified 256-VGPR file (no separate AccVGPR file) and skips
+  // 4-cluster dot slicing. When a consuming dot already needs >192 VGPRs per
+  // thread for accumulator + operands (e.g. 256x256x64 nw=8 -> 128+32+64=224),
+  // adding in-thread transpose temporaries pushes peak live VGPRs past 256 and
+  // triggers heavy scratch spilling.
+  constexpr unsigned kMaxDotVGPRsForITT = 192;
+  auto exceeds = [&](tt::DotOp dotOp) {
+    unsigned dotVGPRs = estimateTensorVGPRs(dotOp.getType()) +
+                        estimateTensorVGPRs(dotOp.getA().getType()) +
+                        estimateTensorVGPRs(dotOp.getB().getType());
+    return dotVGPRs > kMaxDotVGPRsForITT;
+  };
+  for (auto load : pattern.localLoads) {
+    for (Operation *user : load->getUsers()) {
+      if (auto dotOp = dyn_cast<tt::DotOp>(user)) {
+        if (exceeds(dotOp))
+          return true;
+      } else if (user->getNumResults() == 1) {
+        for (Operation *nextUser : user->getUsers()) {
+          if (auto dotOp = dyn_cast<tt::DotOp>(nextUser)) {
+            if (exceeds(dotOp))
+              return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 // Looking for def-use network of following kind:
 // ttg.local_alloc ---x
 //                    |
@@ -611,6 +662,34 @@ matchInThreadTransposePattern(ttg::LocalLoadOp lLoad) {
     return failure();
   }
 
+  // Flipping shared-memory order only helps when every local_load reading this
+  // allocation wants the same K-contiguous dot operand order; otherwise (e.g.
+  // shared KV buffer read as both #linear and #dot_op<1>) the other reader
+  // degrades to scalar ds_read_u16.
+  for (auto otherLoad : pattern.localLoads) {
+    auto otherTy = dyn_cast<RankedTensorType>(otherLoad.getType());
+    if (!otherTy)
+      return failure();
+    auto otherDotEnc =
+        dyn_cast<ttg::DotOperandEncodingAttr>(otherTy.getEncoding());
+    if (!otherDotEnc ||
+        !isa<ttg::AMDMfmaEncodingAttr, ttg::AMDWmmaEncodingAttr>(
+            otherDotEnc.getParent())) {
+      LDBG("Shared buffer has non-dot-operand local_load consumer");
+      return failure();
+    }
+    int otherKDim = otherDotEnc.getOpIdx() == 0 ? 1 : 0;
+    if (otherKDim != kDimNum) {
+      LDBG("Shared buffer has conflicting dot operand K-dim consumers");
+      return failure();
+    }
+  }
+
+  if (exceedsGfx936DotRegBudget(pattern, lLoad)) {
+    LDBG("Skip in-thread transpose: consuming dot exceeds gfx936 VGPR budget");
+    return failure();
+  }
+
   for (auto localMemStore : pattern.localAllocStores) {
     LDBG("processing local mem store operation: " << *localMemStore);
     // check if it is a local alloc with no predecessor
@@ -626,7 +705,7 @@ matchInThreadTransposePattern(ttg::LocalLoadOp lLoad) {
     if (order[0] == kDimNum) {
       return failure();
     }
-    auto globalLoadSearch = findAllDefiningOps<tt::LoadOp>(loadCandidate);
+    auto globalLoadSearch = findAllStrictDefiningLoads(loadCandidate);
     if (failed(globalLoadSearch)) {
       LDBG("Failed to traverse path to global loads");
       return failure();
@@ -659,12 +738,16 @@ matchInThreadTransposePattern(ttg::LocalLoadOp lLoad) {
   if (expectedLoadType.getRank() != 2)
     return failure();
 
+  // Only sub-32-bit dtypes suffer scalar ds_read_u16/u8 without transpose, and
+  // the transposed per-thread K tile must reach at least 32 bits (ds_write_b32)
+  // to avoid degrading ds_write_b128 into sub-dword ds_write_b16 stores.
+  const unsigned elemBitwidth =
+      expectedLoadType.getElementType().getIntOrFloatBitWidth();
+  const unsigned minTransposedStoreBits = 32;
   auto kDimMaxSizePerThread = getMaxSizePerThread(expectedLoadType, kDimNum);
-  // kDimRepeats == 0 means loadType has unexpected layout
-  // kDimRepeats == 1 means there are no room in k dimension in layout to
-  // transpose in registers
-  if (kDimMaxSizePerThread < 2) {
-    LDBG("Can not extend load layout");
+  if (elemBitwidth > 16 || kDimMaxSizePerThread < 2 ||
+      kDimMaxSizePerThread * elemBitwidth < minTransposedStoreBits) {
+    LDBG("Skip in-thread transpose: insufficient sub-dword store width");
     return failure();
   }
 

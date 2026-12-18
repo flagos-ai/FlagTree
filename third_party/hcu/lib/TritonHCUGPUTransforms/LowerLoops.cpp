@@ -22,6 +22,10 @@ namespace ttg = mlir::triton::gpu;
 //===----------------------------------------------------------------------===//
 
 using mlir::triton::HCU::AttrBypassLDS;
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+using mlir::triton::HCU::AttrPipelinedLoadDist;
+using mlir::triton::HCU::AttrScheduledLoads;
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 
 namespace mlir {
 struct StreamCopyChainOps {
@@ -221,6 +225,12 @@ std::optional<ttg::SharedEncodingTrait> getSharedEncIfAllUsersAreDotEnc(
           sharedEncs.push_back(tempAttr);
         }
       }
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+      // All users must consume a dot-operand layout; otherwise staging to LDS
+      // would push non-dot users behind a lastStage local_load.
+      if (!tempAttr)
+        return std::nullopt;
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
     }
   }
 
@@ -428,7 +438,12 @@ LogicalResult initSchedule(int maxDist, Stages &stages, int numStages,
   stages[SCHED_ASYNC_WAIT] = stages[SCHED_LOCAL_LOAD];
 
   bool pairedGlobalLoadLocalStore = stages[SCHED_LOCAL_STORE] == 0;
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+  stages[SCHED_LOCAL_STORE] +=
+      maxDist * computeLoadStageStep(numStages, maxDist);
+#else  // __FLAGTREE_PIPELINE_ENHANCE__
   stages[SCHED_LOCAL_STORE] += maxDist;
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   if (waitAtTail) {
     stages[SCHED_ASYNC_WAIT] = std::max(0, stages[SCHED_LOCAL_LOAD] - 1);
   }
@@ -606,6 +621,14 @@ void updateSchedule(scf::ForOp &forOp, const LoadToInfoMap &loadToInfo,
                                          useAsyncCopy, axisInfoAnalysis);
 
   scheduleStreamOps(loadToStreamOps, schedule, stages, clusters);
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+  // Erase loads replaced by createStreamOps so dead tt.load ops are not
+  // carried through scheduleDependencies and PipelineExpander.
+  for (auto &[l, _] : loadToStreamOps) {
+    schedule.erase(l);
+    l->erase();
+  }
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   dumpSchedule(schedule, "Coarse schedule stream ops:");
 
   scheduleDependencies(forOp, schedule);
@@ -718,10 +741,19 @@ void updateSchedule(scf::ForOp &forOp, const LoadToInfoMap &loadToInfo,
                                          useAsyncCopy, axisInfoAnalysis);
   scheduleStreamOps(loadToStreamOps, schedule, clusters);
 
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+  // Only erase loads replaced by createStreamOps; register-pipelined loads
+  // (sharedEncoding == nullptr) still have live uses.
+  for (auto &[l, _] : loadToStreamOps) {
+    schedule.erase(l);
+    l->erase();
+  }
+#else  // __FLAGTREE_PIPELINE_ENHANCE__
   for (auto [l, _] : loadToInfo) {
     schedule.erase(l);
     l->erase();
   }
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 
   scheduleDependencies(forOp, schedule);
   dumpSchedule(schedule, "Coarse schedule with dependencies:");
@@ -751,15 +783,11 @@ void lowerLoop(scf::ForOp forOp,
   // pingpong, which is the only use case of this scheduling variant.
   bool waitAtTail = usePingpong && (numStages == 3) && useAsyncCopy;
 
-  llvm::MapVector<Operation *, std::pair<int, Operation *>> loadOpToIndLevel =
-      getIndirectLevel(axisInfoAnalysis, forOp, numStages);
-
   auto arch = getHCUArch(forOp->getParentOfType<ModuleOp>());
   triton::HCU::TargetInfo targetInfo(arch ? arch->str() : "");
 
   LoadToInfoMap loadToInfo;
-  for (const auto &[load, info] : loadOpToIndLevel) {
-    auto [distance, use] = info;
+  auto populateLoadInfo = [&](Operation *load, int distance, Operation *use) {
     if (load->hasAttrOfType<BoolAttr>(AttrBypassLDS)) {
       load->removeAttr(AttrBypassLDS);
       loadToInfo[load] = {nullptr, distance, use};
@@ -772,7 +800,34 @@ void lowerLoop(scf::ForOp forOp,
       loadToInfo[load] = {sharedEncoding, distance, use};
       LDBG("Populate loadInfo with shared encoding: " << sharedEncoding);
     }
+  };
+
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+  if (forOp->hasAttr(AttrScheduledLoads)) {
+    forOp->removeAttr(AttrScheduledLoads);
+    // Scan only immediate body ops (never nested loops) so LowerLoops stays
+    // consistent with ScheduleLoops and MergeDuplicateLoads without re-running
+    // loadOpsToIndirectionLevel().
+    for (Operation &op : forOp.getBody()->without_terminator()) {
+      auto distAttr = op.getAttrOfType<IntegerAttr>(AttrPipelinedLoadDist);
+      if (!distAttr)
+        continue;
+      op.removeAttr(AttrPipelinedLoadDist);
+      // LowerLoops never reads LoadInfo::use.
+      populateLoadInfo(&op, distAttr.getInt(), /*use=*/nullptr);
+    }
+  } else {
+    llvm::MapVector<Operation *, std::pair<int, Operation *>> loadOpToIndLevel =
+        getIndirectLevel(axisInfoAnalysis, forOp, numStages);
+    for (const auto &[load, info] : loadOpToIndLevel)
+      populateLoadInfo(load, info.first, info.second);
   }
+#else  // __FLAGTREE_PIPELINE_ENHANCE__
+  llvm::MapVector<Operation *, std::pair<int, Operation *>> loadOpToIndLevel =
+      getIndirectLevel(axisInfoAnalysis, forOp, numStages);
+  for (const auto &[load, info] : loadOpToIndLevel)
+    populateLoadInfo(load, info.first, info.second);
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 
   if (succeeded(mlir::ChainedDotSchedule::checkPreconditions(forOp, numStages,
                                                              loadToInfo))) {
