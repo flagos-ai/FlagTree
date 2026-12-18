@@ -237,9 +237,19 @@ std::optional<ttg::SharedEncodingTrait> getSharedEncIfAllUsersAreDotEnc(
     return std::nullopt;
   auto maxVecSharedEnc = sharedEncs.front();
 
-  // TODO add support for padded layouts. Right now they will use a separate
-  // allocation
+  // Padded layouts are only compatible with an identical padded layout: all
+  // users of the load deduced the same attribute (e.g. one B tile feeding
+  // several dots), so one allocation serves them all. Different padded
+  // layouts, or a mix with swizzled ones, would need separate allocations.
   for (auto sharedEnc : llvm::drop_begin(sharedEncs, 1)) {
+    if (isa<ttg::PaddedSharedEncodingAttr>(sharedEnc) ||
+        isa<ttg::PaddedSharedEncodingAttr>(maxVecSharedEnc)) {
+      if (sharedEnc != maxVecSharedEnc) {
+        LDBG("Incompatible padded shared encodings");
+        return std::nullopt;
+      }
+      continue;
+    }
     auto maybeSwizzShared =
         dyn_cast<ttg::SwizzledSharedEncodingAttr>(sharedEnc);
     auto maybeSwizzMaxVec =
