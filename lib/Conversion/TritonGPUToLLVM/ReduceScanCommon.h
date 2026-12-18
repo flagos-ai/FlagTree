@@ -34,9 +34,14 @@
 #include "mlir/Transforms/DialectConversion.h"
 
 //
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/TypeUtilities.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
+#include <algorithm>
 #include <iterator>
+#include <numeric>
 #include <type_traits>
 
 #define DEBUG_TYPE "ttgpu_to_llvm"
@@ -151,35 +156,86 @@ public:
     return getTypeConverter()->convertType(ty);
   }
 
-  // Helper to compute the smem bases in both reductions and scans
-  SmallVector<Value> getSmemBases(SourceOp op, unsigned elems,
-                                  ConversionPatternRewriter &rewriter,
-                                  const TargetInfoBase &targetInfo) const {
+  // Return operand indices sorted by descending element bitwidth, breaking ties
+  // deterministically by original operand index.
+  SmallVector<unsigned> getSmemOperandOrder(SourceOp op) const {
+    SmallVector<unsigned> indices(op.getNumOperands());
+    std::iota(indices.begin(), indices.end(), 0);
+    auto elemTypes = op.getElementTypes();
+    std::sort(indices.begin(), indices.end(), [&](unsigned i, unsigned j) {
+      unsigned bwI = elemTypes[i].getIntOrFloatBitWidth();
+      unsigned bwJ = elemTypes[j].getIntOrFloatBitWidth();
+      if (bwI != bwJ)
+        return bwI > bwJ;
+      return i < j;
+    });
+    return indices;
+  }
+
+  // Helper to compute the smem bases in both reductions and scans.
+  // When `opBaseAligns` is non-null, also records the provable byte alignment
+  // of each operand's base pointer from the exact same scratch layout.
+  SmallVector<Value>
+  getSmemBases(SourceOp op, unsigned elems, ConversionPatternRewriter &rewriter,
+               const TargetInfoBase &targetInfo,
+               SmallVectorImpl<unsigned> *opBaseAligns = nullptr) const {
+    unsigned numOps = op.getNumOperands();
+    if (numOps == 0) {
+      if (opBaseAligns)
+        opBaseAligns->clear();
+      return {};
+    }
+
     auto loc = op.getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-    // indices will store the index of the op operands in descending order
-    // of their bitwidths
-    std::vector<unsigned> indices(op.getNumOperands());
-    std::iota(indices.begin(), indices.end(), 0);
-
-    std::sort(indices.begin(), indices.end(), [&](unsigned i, unsigned j) {
-      return op.getElementTypes()[i].getIntOrFloatBitWidth() >
-             op.getElementTypes()[j].getIntOrFloatBitWidth();
-    });
-    // Assign base index to each operand in their order in indices
-    std::map<unsigned, Value> indexToBase;
+    SmallVector<unsigned> indices = getSmemOperandOrder(op);
     auto basePtr =
         LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op.getOperation());
-    indexToBase[indices[0]] = basePtr;
-    for (unsigned i = 1; i < op.getNumOperands(); ++i) {
-      indexToBase[indices[i]] =
-          b.gep(basePtr.getType(), getElementType(op, indices[i - 1]),
-                indexToBase[indices[i - 1]], b.i32_val(elems));
+
+    unsigned curAlign = 1;
+    if (opBaseAligns) {
+      // Base alignment comes from `global_smem` (created with 16-byte alignment
+      // in TritonGPUToLLVM.cpp::initSharedMemory) intersected with this op's
+      // `allocation.offset` (128-byte aligned in Allocation.cpp, including
+      // device-function call-site frames).
+      if (auto mod = op->template getParentOfType<ModuleOp>()) {
+        if (auto globalBase =
+                mod.template lookupSymbol<LLVM::GlobalOp>("global_smem")) {
+          if (auto align = globalBase.getAlignment())
+            curAlign = static_cast<unsigned>(*align);
+        }
+      }
+      if (auto func = op->template getParentOfType<FunctionOpInterface>();
+          func && !triton::isKernel(func)) {
+        curAlign = std::gcd(curAlign, 128u);
+      }
+      if (auto offsetAttr =
+              op->template getAttrOfType<IntegerAttr>("allocation.offset")) {
+        uint64_t offset = offsetAttr.getValue().getZExtValue();
+        if (offset != 0)
+          curAlign =
+              static_cast<unsigned>(std::gcd<uint64_t>(curAlign, offset));
+      }
+      opBaseAligns->assign(numOps, 1);
     }
-    // smemBases[k] is the base pointer for the k-th operand
-    SmallVector<Value> smemBases(op.getNumOperands());
-    for (unsigned i = 0; i < op.getNumOperands(); ++i) {
-      smemBases[i] = indexToBase[i];
+
+    // smemBases[k] is the base pointer for the k-th operand.
+    SmallVector<Value> smemBases(numOps);
+    for (unsigned i = 0; i < numOps; ++i) {
+      unsigned idx = indices[i];
+      if (i == 0) {
+        smemBases[idx] = basePtr;
+      } else {
+        unsigned prevIdx = indices[i - 1];
+        smemBases[idx] = b.gep(basePtr.getType(), getElementType(op, prevIdx),
+                               smemBases[prevIdx], b.i32_val(elems));
+      }
+      if (opBaseAligns) {
+        (*opBaseAligns)[idx] = curAlign;
+        unsigned elemBytes =
+            (getElementType(op, idx).getIntOrFloatBitWidth() + 7) / 8;
+        curAlign = std::gcd(curAlign, elems * elemBytes);
+      }
     }
     return smemBases;
   }

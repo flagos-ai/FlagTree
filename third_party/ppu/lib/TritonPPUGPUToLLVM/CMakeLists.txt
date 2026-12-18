@@ -18,6 +18,7 @@ add_triton_library(TritonPPUGPUToLLVM
     DotOpToLLVM.cpp
     ElementwiseOpToLLVM.cpp
     LoadStoreOpToLLVM.cpp
+    ReduceOpToLLVM.cpp
     TritonGPUToLLVM.cpp
     SPMDOpToLLVM.cpp
     TensorPtrOpsToLLVM.cpp
