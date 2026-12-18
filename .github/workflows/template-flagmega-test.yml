@@ -147,7 +147,6 @@ jobs:
           backend: ${{ inputs.backend }}
 
       - name: Run FlagMega tests
-        id: flagmega-tests
         if: ${{ steps.gate.outputs.run == 'true' }}
         env:
           BACKEND: ${{ inputs.backend }}
@@ -254,8 +253,7 @@ jobs:
           (( cpu_status == 0 && gpu_status == 0 && exclusive_status == 0 ))
 
       - name: Gate FlagMega example decode performance
-        if: ${{ !cancelled() && steps.gate.outputs.run == 'true' && github.event_name == 'pull_request' &&
-          github.base_ref == 'main' && (success() || (inputs.backend == 'nvidia' && steps.flagmega-tests.outcome == 'failure')) }}
+        if: ${{ steps.gate.outputs.run == 'true' && github.event_name == 'pull_request' && github.base_ref == 'main' }}
         timeout-minutes: 60
         env:
           BACKEND: ${{ inputs.backend }}
