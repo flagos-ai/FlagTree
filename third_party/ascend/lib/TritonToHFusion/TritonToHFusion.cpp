@@ -85,6 +85,63 @@ struct TritonHistogramToHFusionConversion
   }
 };
 
+static Value lowerScalarFp32Rtz(Location loc, Value input, Type dstType,
+                                PatternRewriter &rewriter) {
+  Type i32Ty = rewriter.getI32Type();
+  Type i16Ty = rewriter.getI16Type();
+  auto c32 = [&](int32_t v) -> Value {
+    return rewriter.create<arith::ConstantOp>(loc,
+                                              rewriter.getI32IntegerAttr(v));
+  };
+  Value bits = rewriter.create<arith::BitcastOp>(loc, i32Ty, input);
+  Value absBits = rewriter.create<arith::AndIOp>(loc, bits, c32(0x7fffffff));
+  Value isNaN = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ugt,
+                                               absBits, c32(0x7f800000));
+  if (dstType.isBF16()) {
+    Value hi = rewriter.create<arith::ShRUIOp>(loc, bits, c32(16));
+    Value trunc16 = rewriter.create<arith::TruncIOp>(loc, i16Ty, hi);
+    Value qnanMask = rewriter.create<arith::ConstantOp>(
+        loc, rewriter.getI16IntegerAttr(0x0040));
+    Value qnan = rewriter.create<arith::OrIOp>(loc, trunc16, qnanMask);
+    Value resBits = rewriter.create<arith::SelectOp>(loc, isNaN, qnan, trunc16);
+    return rewriter.create<arith::BitcastOp>(loc, dstType, resBits);
+  }
+  if (!dstType.isF16())
+    return {};
+  Value sign16 = rewriter.create<arith::AndIOp>(
+      loc, rewriter.create<arith::ShRUIOp>(loc, bits, c32(16)), c32(0x8000));
+  // Match hardware vcast<trunc>: values >= 65536 overflow to signed infinity,
+  // while finite values in [65504, 65536) truncate to +-65504.
+  Value isOverflow = rewriter.create<arith::CmpIOp>(
+      loc, arith::CmpIPredicate::uge, absBits, c32(0x47800000));
+  Value isSub = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult,
+                                               absBits, c32(0x38800000));
+  Value isUnder = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult,
+                                                 absBits, c32(0x33800000));
+  Value norm = rewriter.create<arith::ShRUIOp>(
+      loc, rewriter.create<arith::SubIOp>(loc, absBits, c32(0x38000000)),
+      c32(13));
+  Value exp = rewriter.create<arith::ShRUIOp>(loc, absBits, c32(23));
+  Value rawShift = rewriter.create<arith::SubIOp>(loc, c32(126), exp);
+  Value shift = rewriter.create<arith::MinSIOp>(
+      loc, rewriter.create<arith::MaxSIOp>(loc, rawShift, c32(14)), c32(23));
+  Value sig = rewriter.create<arith::OrIOp>(
+      loc, rewriter.create<arith::AndIOp>(loc, absBits, c32(0x007fffff)),
+      c32(0x00800000));
+  Value subShifted = rewriter.create<arith::ShRUIOp>(loc, sig, shift);
+  Value sub =
+      rewriter.create<arith::SelectOp>(loc, isUnder, c32(0), subShifted);
+  Value mag = rewriter.create<arith::SelectOp>(loc, isSub, sub, norm);
+  mag = rewriter.create<arith::SelectOp>(loc, isOverflow, c32(0x7c00), mag);
+  Value nanPayload = rewriter.create<arith::AndIOp>(
+      loc, rewriter.create<arith::ShRUIOp>(loc, bits, c32(13)), c32(0x01ff));
+  Value nanMag = rewriter.create<arith::OrIOp>(loc, c32(0x7e00), nanPayload);
+  mag = rewriter.create<arith::SelectOp>(loc, isNaN, nanMag, mag);
+  Value res32 = rewriter.create<arith::OrIOp>(loc, sign16, mag);
+  Value res16 = rewriter.create<arith::TruncIOp>(loc, i16Ty, res32);
+  return rewriter.create<arith::BitcastOp>(loc, dstType, res16);
+}
+
 struct TritonFpToFpToHFusionConversion : OpRewritePattern<triton::FpToFpOp> {
   using OpRewritePattern<triton::FpToFpOp>::OpRewritePattern;
 
@@ -94,25 +151,15 @@ struct TritonFpToFpToHFusionConversion : OpRewritePattern<triton::FpToFpOp> {
     Value input = op.getSrc();
     auto resultType = op.getResult().getType();
 
-    // Only handle float-to-float conversions with non-RTNE rounding modes
+    // Only handle float-to-float conversions with non-RTNE rounding modes.
     // RTNE (default) rounding is handled by TritonToLinalg pass using
-    // arith.truncf/extf
-    auto srcType = cast<TensorType>(input.getType());
-    auto dstType = cast<TensorType>(resultType);
-    if (!srcType.getElementType().isIntOrFloat() ||
-        !dstType.getElementType().isIntOrFloat()) {
-      return failure();
-    }
-
-    // Check if this has a non-RTNE rounding mode
+    // arith.truncf/extf.
     auto roundingMode = op.getRounding();
     if (!roundingMode.has_value() ||
         roundingMode.value() == triton::RoundingMode::RTNE) {
-      // RTNE or no rounding mode specified: let TritonToLinalg handle it
       return failure();
     }
 
-    // Map non-RTNE rounding modes to HFusion rounding mode
     hfusion::RoundMode hfusionRoundMode;
     switch (roundingMode.value()) {
     case triton::RoundingMode::RTZ:
@@ -121,22 +168,37 @@ struct TritonFpToFpToHFusionConversion : OpRewritePattern<triton::FpToFpOp> {
     default:
       return op.emitError("Unsupported rounding mode for HFusion conversion");
     }
-    // Note: Only RTZ (and potential future non-RTNE modes) reach here
 
-    // Get or create destination tensor (destination-style)
-    SmallVector<Value> dsts;
-    if (failed(tensor::getOrCreateDestinations(rewriter, loc, op, dsts)))
-      return failure();
+    auto srcType = dyn_cast<TensorType>(input.getType());
+    auto dstType = dyn_cast<TensorType>(resultType);
+    if (srcType && dstType) {
+      if (!srcType.getElementType().isIntOrFloat() ||
+          !dstType.getElementType().isIntOrFloat()) {
+        return failure();
+      }
 
-    // Create the HFusion cast operation with round_mode attribute
-    auto roundModeAttr =
-        hfusion::RoundModeAttr::get(rewriter.getContext(), hfusionRoundMode);
-    auto modeAttr = rewriter.getNamedAttr("mode", roundModeAttr);
+      SmallVector<Value> dsts;
+      if (failed(tensor::getOrCreateDestinations(rewriter, loc, op, dsts)))
+        return failure();
 
-    rewriter.replaceOpWithNewOp<hfusion::CastOp>(
-        op, ValueRange{input}, ValueRange{dsts}, ArrayRef{modeAttr});
+      auto *ctx = rewriter.getContext();
+      rewriter.replaceOpWithNewOp<hfusion::CastOp>(
+          op, TypeRange{resultType}, ValueRange{input}, ValueRange{dsts},
+          hfusion::RoundModeAttr::get(ctx, hfusionRoundMode),
+          rewriter.getBoolAttr(true),
+          hfusion::TypeFnAttr::get(ctx, hfusion::TypeFn::cast_signed));
+      return success();
+    }
 
-    return success();
+    if (roundingMode.value() == triton::RoundingMode::RTZ &&
+        input.getType().isF32() &&
+        (resultType.isF16() || resultType.isBF16())) {
+      Value lowered = lowerScalarFp32Rtz(loc, input, resultType, rewriter);
+      rewriter.replaceOp(op, lowered);
+      return success();
+    }
+
+    return failure();
   }
 };
 

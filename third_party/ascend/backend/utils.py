@@ -526,7 +526,6 @@ def convert_sigtype_to_int(sigty: str, arch: Optional[str] = None):
         # Boolean
         "i1": 12,  # BOOL
         # Integer types
-        "i4": 29,  # INT4
         "i8": 2,  # INT8
         "i16": 6,  # INT16
         "i32": 3,  # INT32

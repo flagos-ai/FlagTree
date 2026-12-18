@@ -388,6 +388,7 @@ def ascend_cast_impl(input: tensor, dst_ty: dtype, _semantic=None, fp_downcast_r
 
     # For fp downcasting default rounding mode should be RTNE, for all other conversions it should
     # not be set
+    fp_downcast_rounding_str = fp_downcast_rounding
     fp_downcast_rounding = _semantic._str_to_rounding_mode(fp_downcast_rounding)
     use_custom_rounding = False
     if dst_sca_ty.is_floating() and src_sca_ty.is_floating(
@@ -419,7 +420,8 @@ def ascend_cast_impl(input: tensor, dst_ty: dtype, _semantic=None, fp_downcast_r
     # bf16 <=> (not fp32)
     if (src_sca_ty.is_fp16() and not dst_sca_ty.is_fp32()) or \
        (src_sca_ty.is_bf16() and not dst_sca_ty.is_fp32()):
-        return ascend_cast_impl(ascend_cast_impl(input, tl.float32, _semantic), dst_sca_ty, _semantic)
+        return ascend_cast_impl(ascend_cast_impl(input, tl.float32, _semantic), dst_sca_ty, _semantic,
+                                fp_downcast_rounding_str, overflow_mode)
 
     # Standard floating types' casting: truncation
     #   fp64 => fp32, fp16, bf16
@@ -523,12 +525,7 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
     if bitcast:
         return _semantic.bitcast(input, dtype)
     overflow_mode = _unwrap_if_constexpr(overflow_mode)
-    dst = _unwrap_if_constexpr(dtype).scalar
-    if (input.dtype == tl.int32 and dst == tl.bfloat16 or input.dtype.is_floating() and dst.is_int()
-            and overflow_mode == "saturate" and not _use_910_95_hw_saturate(_semantic)
-            or dst.is_int8() and (input.dtype in (tl.float16, tl.bfloat16, tl.float32)
-                                  or _semantic._software_storage_type(input.dtype) is not None)
-            or input.dtype.is_int8() and _semantic._software_storage_type(dst) is not None):
+    if not _use_910_95_hw_saturate(_semantic):
         return core.cast(input, dtype, fp_downcast_rounding, overflow_mode=overflow_mode, _semantic=_semantic)
     ret = ascend_cast_impl(input, dtype, _semantic, fp_downcast_rounding, overflow_mode)
     if overflow_mode is not None:

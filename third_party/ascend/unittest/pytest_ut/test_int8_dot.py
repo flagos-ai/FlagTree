@@ -170,15 +170,19 @@ def test_int8_dot_native_ir(m, n, k, trans_b):
 @pytest.mark.parametrize("lhs_dtype,rhs_dtype", [
     (torch.uint8, torch.uint8),
     (torch.int16, torch.int16),
+    (torch.uint16, torch.uint16),
     (torch.int32, torch.int32),
+    (torch.uint32, torch.uint32),
+    (torch.int64, torch.int64),
+    (torch.uint64, torch.uint64),
     (torch.int32, torch.int8),
     (torch.int8, torch.int32),
     (torch.int8, torch.uint8),
 ])
 def test_int8_dot_invalid_operands(lhs_dtype, rhs_dtype):
-    a = torch.empty((16, 32), dtype=lhs_dtype, device="npu")
-    b = torch.empty((32, 16), dtype=rhs_dtype, device="npu")
-    c = torch.empty((16, 16), dtype=torch.int32, device="npu")
+    a = torch.empty((16, 32), dtype=lhs_dtype).npu()
+    b = torch.empty((32, 16), dtype=rhs_dtype).npu()
+    c = torch.empty((16, 16), dtype=torch.int32).npu()
     with pytest.raises(triton.CompilationError) as exc:
         _int8_dot_simple.warmup(a, b, c, 16, 16, 32, False, grid=(1, ), num_warps=1)
     assert "integer dot requires signed int8 x int8 -> int32" in str(exc.value.__cause__)

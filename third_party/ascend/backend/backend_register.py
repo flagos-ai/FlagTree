@@ -116,6 +116,14 @@ def type_convert():
         mindspore.complex64: np.complex64,
         mindspore.complex128: np.complex128,
     }
+    for ms_name, np_dtype in (
+        ("uint16", np.uint16),
+        ("uint32", np.uint32),
+        ("uint64", np.uint64),
+    ):
+        ms_dtype = getattr(mindspore, ms_name, None)
+        if ms_dtype is not None:
+            MINDSPORE_TO_NUMPY_DTYPE[ms_dtype] = np_dtype
     return MINDSPORE_TO_NUMPY_DTYPE
 
 
@@ -136,6 +144,14 @@ def type_convert():
         torch.complex64: np.complex64,
         torch.complex128: np.complex128,
     }
+    for torch_name, np_dtype in (
+        ("uint16", np.uint16),
+        ("uint32", np.uint32),
+        ("uint64", np.uint64),
+    ):
+        torch_dtype = getattr(torch, torch_name, None)
+        if torch_dtype is not None:
+            TORCH_TO_NUMPY_DTYPE[torch_dtype] = np_dtype
     return TORCH_TO_NUMPY_DTYPE
 
 

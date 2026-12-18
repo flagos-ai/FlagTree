@@ -164,9 +164,9 @@ def index_put(ptr: tensor, index: tensor, value: tensor, dim: int, index_boundar
             index = _semantic.reshape(index, [index.numel.value], False)
 
         require_i64 = index.dtype.is_int64()
-        end_offset = [_convert_elem_to_ir_value(_builder, elem, require_i64) for elem in end_offset]
-        start_offset = [_convert_elem_to_ir_value(_builder, elem, require_i64) for elem in start_offset]
-        dst_stride = [_convert_elem_to_ir_value(_builder, elem, require_i64) for elem in dst_stride]
+        end_offset = [_convert_elem_to_ir_value(_builder, elem, require_i64, _semantic) for elem in end_offset]
+        start_offset = [_convert_elem_to_ir_value(_builder, elem, require_i64, _semantic) for elem in start_offset]
+        dst_stride = [_convert_elem_to_ir_value(_builder, elem, require_i64, _semantic) for elem in dst_stride]
 
         if len(end_offset) != v_rank or len(start_offset) != v_rank or len(dst_stride) != v_rank:
             raise ValueError(f"len(end_offset)==len(start_offset)==len(dst_stride)==value.rank required, "
@@ -300,10 +300,10 @@ def gather_out_to_ub(src: tensor, index: tensor, index_boundary: int, dim: int, 
             other = _semantic.cast(other, src.dtype.element_ty)
 
         # src stride need to be i64
-        src_stride = [_convert_elem_to_ir_value(_builder, elem, True) for elem in src_stride]
+        src_stride = [_convert_elem_to_ir_value(_builder, elem, True, _semantic) for elem in src_stride]
         # end offset and start offset need to be i32
-        end_offset = [_convert_elem_to_ir_value(_builder, elem, False) for elem in end_offset]
-        start_offset = [_convert_elem_to_ir_value(_builder, elem, False) for elem in start_offset]
+        end_offset = [_convert_elem_to_ir_value(_builder, elem, False, _semantic) for elem in end_offset]
+        start_offset = [_convert_elem_to_ir_value(_builder, elem, False, _semantic) for elem in start_offset]
 
         if len(src_stride) != idx_rank or len(end_offset) != idx_rank or len(start_offset) != idx_rank:
             raise ValueError(f"len(src_stride)==len(end_offset)==len(start_offset)==index.rank required, "
@@ -428,10 +428,10 @@ def scatter_ub_to_out(ptr: tensor, value: tensor, index: tensor, index_boundary:
             return _semantic.store(dst, value, mask, (), "", "")
 
         # dst stride are always i64
-        dst_stride = [_convert_elem_to_ir_value(_builder, elem, True) for elem in dst_stride]
+        dst_stride = [_convert_elem_to_ir_value(_builder, elem, True, _semantic) for elem in dst_stride]
         # end offset and start offset need to be i32
-        end_offset = [_convert_elem_to_ir_value(_builder, elem, False) for elem in end_offset]
-        start_offset = [_convert_elem_to_ir_value(_builder, elem, False) for elem in start_offset]
+        end_offset = [_convert_elem_to_ir_value(_builder, elem, False, _semantic) for elem in end_offset]
+        start_offset = [_convert_elem_to_ir_value(_builder, elem, False, _semantic) for elem in start_offset]
 
         if len(dst_stride) != idx_rank or len(end_offset) != idx_rank or len(start_offset) != idx_rank:
             raise ValueError(f"len(dst_stride)==len(end_offset)==len(start_offset)==index.rank required, "

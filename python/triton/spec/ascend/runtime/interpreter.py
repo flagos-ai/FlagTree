@@ -103,7 +103,7 @@ class TensorDescHandle:
         self.strides = strides
         self.block_shape = block_shape
         self.padding = padding
-        self.alignment = 8 if base.dtype.element_ty == tl.int8 and block_shape[-1] < 16 else 16
+        self.alignment = 8 if base.dtype.element_ty in (tl.int8, tl.uint8) and block_shape[-1] < 16 else 16
 
     def validate(self):
         assert self.base.data.item() % self.alignment == 0, f"base must be {self.alignment}-byte aligned"
@@ -164,6 +164,18 @@ def _get_signed_np_dtype(dtype):
         return np.int32
     if dtype == np.uint64:
         return np.int64
+    return dtype
+
+
+def _get_unsigned_np_dtype(dtype):
+    if dtype == np.int8:
+        return np.uint8
+    if dtype == np.int16:
+        return np.uint16
+    if dtype == np.int32:
+        return np.uint32
+    if dtype == np.int64:
+        return np.uint64
     return dtype
 
 
@@ -515,7 +527,6 @@ class InterpreterBuilder:
     create_add = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.add)
     create_sub = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.subtract)
     create_shl = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.left_shift)
-    create_lshr = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.right_shift)
     create_minsi = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.minimum)
     create_minui = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.minimum)
     create_minimumf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.minimum)
@@ -557,6 +568,12 @@ class InterpreterBuilder:
         # through to //, so we have to use a nonstandard expression to get a
         # reference result for //.
         return TensorHandle((lhs.data - np.fmod(lhs.data, rhs.data)) // rhs.data, lhs.dtype.scalar)
+
+    def create_lshr(self, lhs, rhs):
+        orig_dtype = lhs.data.dtype
+        unsigned_dtype = _get_unsigned_np_dtype(orig_dtype)
+        shifted = np.right_shift(lhs.data.view(unsigned_dtype), rhs.data.view(_get_unsigned_np_dtype(rhs.data.dtype)))
+        return TensorHandle(shifted.view(orig_dtype), lhs.dtype.scalar)
 
     def create_ashr(self, lhs, rhs):
         # Triton's rshift operator depends on the signedness of the left operand

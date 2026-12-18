@@ -87,7 +87,16 @@ byte_per_numel = {
     torch.complex128: 16,  # torch.complex128
 }
 
-# Some PyTorch versions expose extra fp8 dtypes. Register them when available.
+# Some PyTorch versions expose extra unsigned integer or fp8 dtypes. Register them when available.
+for unsigned_dtype_name, size in (
+    ("uint16", 2),
+    ("uint32", 4),
+    ("uint64", 8),
+):
+    unsigned_dtype = getattr(torch, unsigned_dtype_name, None)
+    if unsigned_dtype is not None:
+        byte_per_numel[unsigned_dtype] = size
+
 for fp8_dtype_name in (
         "float8_e4m3fn",
         "float8_e4m3fnuz",
