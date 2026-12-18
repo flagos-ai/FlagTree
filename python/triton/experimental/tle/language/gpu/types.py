@@ -848,12 +848,17 @@ class buffered_tensor(tl.base_value):
             raise ValueError(f"buffered_tensor.reshape dimensions must be positive, got {shape}")
         if math.prod(shape) != math.prod(self.shape):
             raise ValueError(f"buffered_tensor.reshape total elements mismatch: {self.shape} -> {shape}")
-        handle = _semantic.builder.create_memdesc_reshape(self.handle, shape)
+        from . import semantic as tle_semantic
+        bridge_common_ir = (tle_semantic.COMMON_IR_ENABLED
+                            and hasattr(_semantic.builder, "create_tile_buffer_from_memdesc"))
+        src_handle = (tle_semantic.get_memdesc(self, _semantic, storage_view_backends=("cuda", "musa"))
+                      if bridge_common_ir else self.handle)
+        handle = _semantic.builder.create_memdesc_reshape(src_handle, shape)
         reshaped_layout = _layout_from_reshaped_memdesc(handle, shape, self.dtype, _semantic.builder)
         alloc_shape = self.type.alloc_shape
         prefix_len = len(alloc_shape) - len(self.shape)
         reshaped_alloc_shape = alloc_shape[:prefix_len] + shape
-        return buffered_tensor(
+        result = buffered_tensor(
             handle,
             self.dtype,
             shape,
@@ -862,6 +867,10 @@ class buffered_tensor(tl.base_value):
             _semantic,
             alloc_shape=reshaped_alloc_shape,
         )
+        if bridge_common_ir:
+            result.handle = _semantic.builder.create_tile_buffer_from_memdesc(result.type.to_ir(_semantic.builder),
+                                                                              handle)
+        return result
 
     @tl.builtin
     def subslice(self, start, length, dim=-1, _semantic: TLESemantic | None = None):

@@ -1466,6 +1466,16 @@ void ModuleAxisInfoAnalysis::update(CallOpInterface callOp,
   for (auto entry : llvm::enumerate(callOp->getOperands())) {
     auto index = entry.index();
     auto value = entry.value();
+    // Descriptors also get a rank-one pessimistic state. Only propagate
+    // integer and pointer facts for scalars and one-dimensional tensors.
+    Type type = value.getType();
+    if (auto tensor = dyn_cast<RankedTensorType>(type)) {
+      if (tensor.getRank() != 1)
+        continue;
+      type = tensor.getElementType();
+    }
+    if (!isa<IntegerType, PointerType>(type))
+      continue;
     auto setAttrFn = [&](StringRef attrName, int64_t prevValue) {
 #ifdef __TLE__
       // Explicit callee promises are not weakened by caller inference. Their
@@ -1488,8 +1498,6 @@ void ModuleAxisInfoAnalysis::update(CallOpInterface callOp,
       callee.setArgAttr(index, attrName, attr);
     };
     auto axisInfo = axisInfoMap->lookup(value);
-    // Only scalar arguments are supported. Do not forward multi-dimensional
-    // AxisInfo to the callee.
     if (axisInfo.getRank() != 1)
       continue;
     setAttrFn("tt.contiguity", axisInfo.getContiguity(0));

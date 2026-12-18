@@ -627,6 +627,10 @@ static Value getSharedAllocation(Value value) {
       value = index.getSrc();
     else if (auto slice = value.getDefiningOp<ttg::MemDescSubsliceOp>())
       value = slice.getSrc();
+    else if (auto reshape = value.getDefiningOp<ttg::MemDescReshapeOp>())
+      value = reshape.getSrc();
+    else if (auto trans = value.getDefiningOp<ttg::MemDescTransOp>())
+      value = trans.getSrc();
     else
       return {};
   }
