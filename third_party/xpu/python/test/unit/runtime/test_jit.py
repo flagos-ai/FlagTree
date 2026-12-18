@@ -50,14 +50,14 @@ def test_callable_grid_reuses_resolved_dimensions():
         i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         tl.store(out + i, i)
 
-    out = torch.full((64,), -1, dtype=torch.int32, device="cuda")
-    static = kernel.warmup(out, grid=(2,))
-    assert tuple(static.metadata.grid) == (2,)
+    out = torch.full((64, ), -1, dtype=torch.int32, device="cuda")
+    static = kernel.warmup(out, grid=(2, ))
+    assert tuple(static.metadata.grid) == (2, )
     for _ in range(2):
         grid = lambda meta: [64 // meta["BLOCK"]]
         ref = weakref.ref(grid)
         assert kernel[grid](out) is static
         del grid
         assert ref() is None
-    assert kernel.warmup(out, grid=lambda meta: (1,)) is not static
+    assert kernel.warmup(out, grid=lambda meta: (1, )) is not static
     torch.testing.assert_close(out.cpu(), torch.arange(64, dtype=torch.int32))
