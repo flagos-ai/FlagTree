@@ -638,8 +638,9 @@ void TritonToHFusionPass::runOnOperation() {
   patterns.add<TritonConv1dToHFusionConversion>(patterns.getContext());
 
   auto target = module->getAttrOfType<hacc::TargetAttr>(hacc::TargetAttr::name);
+  StringRef arch = target ? target.getTarget().getValue() : StringRef();
   bool on910B =
-      target && target.getTarget().getValue().starts_with("Ascend910B");
+      arch.starts_with("Ascend910B") || arch.starts_with("Ascend910_93");
   if (on910B)
     patterns
         .add<PackExactHighWord, FuseSaturatingByteRound, FuseClampedByteRound>(
@@ -662,7 +663,8 @@ void TritonToHFusionPass::runOnOperation() {
       if (!mode || mode.getValue() != "saturate" || mark->getNumOperands() != 1)
         return;
       Value value = mark->getOperand(0);
-      if (!value.getDefiningOp<arith::FPToSIOp>() ||
+      if (!isa_and_nonnull<arith::FPToSIOp, arith::FPToUIOp>(
+              value.getDefiningOp()) ||
           !getElementTypeOrSelf(value).isInteger(8))
         return;
       for (Operation *user : value.getUsers())

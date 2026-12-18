@@ -68,7 +68,8 @@ void specializeUnitColumnStride(
     OpBuilder &b, bufferization::MaterializeInDestinationOp store) {
   Value dest = store.getDest();
   auto view = dest.getDefiningOp<memref::SubViewOp>();
-  if (view && (view.getSourceType().getRank() != 2 ||
+  if (view && (view.getSourceType().getRank() !=
+                   cast<MemRefType>(dest.getType()).getRank() ||
                view.getStaticStrides().back() != 1))
     return;
   auto castOp = (view ? Value(view.getSource()) : dest)
@@ -140,7 +141,8 @@ struct LegalizeStridedDotStores
   void runOnOperation() override {
     getOperation().walk([](bufferization::MaterializeInDestinationOp store) {
       auto dst = dyn_cast<MemRefType>(store.getDest().getType());
-      if (!dst || dst.getRank() != 2 || !dst.getElementType().isInteger(32))
+      if (!dst || (dst.getRank() != 2 && dst.getRank() != 3) ||
+          !dst.getElementType().isInteger(32))
         return;
       if (auto space =
               dyn_cast_if_present<hivm::AddressSpaceAttr>(dst.getMemorySpace()))
@@ -191,12 +193,16 @@ struct LegalizeStridedDotStores
       Value scratch = b.create<memref::AllocOp>(loc, scratchTy);
       Value chunk = b.create<arith::ConstantIndexOp>(loc, chunkSize);
       Value pitch = b.create<arith::ConstantIndexOp>(loc, wordsPerBlock);
-      Value rows = b.createOrFold<memref::DimOp>(loc, store.getDest(), 0);
-      Value cols = b.createOrFold<memref::DimOp>(loc, store.getDest(), 1);
+      unsigned rank = dst.getRank();
+      SmallVector<Value> lbs(rank, zero), ubs, loopSteps(rank, one);
+      for (unsigned d = 0; d < rank; ++d)
+        ubs.push_back(b.createOrFold<memref::DimOp>(loc, store.getDest(), d));
+      Value cols = ubs.back();
+      loopSteps.back() = chunk;
       scf::buildLoopNest(
-          b, loc, {zero, zero}, {rows, cols}, {one, chunk},
+          b, loc, lbs, ubs, loopSteps,
           [&](OpBuilder &rowBuilder, Location loc, ValueRange iv) {
-            Value row = iv[0], start = iv[1];
+            Value start = iv.back();
             Value remaining =
                 rowBuilder.create<arith::SubIOp>(loc, cols, start);
             Value count =
@@ -206,8 +212,10 @@ struct LegalizeStridedDotStores
                 [&](OpBuilder &pack, Location loc, ValueRange lanes) {
                   Value lane = lanes.front();
                   Value col = pack.create<arith::AddIOp>(loc, start, lane);
-                  Value value = extractTileElement(pack, loc, store.getSource(),
-                                                   {row, col});
+                  SmallVector<Value> coords(iv.drop_back());
+                  coords.push_back(col);
+                  Value value =
+                      extractTileElement(pack, loc, store.getSource(), coords);
                   Value slot = pack.create<arith::MulIOp>(loc, lane, pitch);
                   pack.create<memref::StoreOp>(loc, value, scratch, slot);
                 });
@@ -217,13 +225,15 @@ struct LegalizeStridedDotStores
                 ArrayRef<OpFoldResult>{rowBuilder.getIndexAttr(0)},
                 ArrayRef<OpFoldResult>{count},
                 ArrayRef<OpFoldResult>{rowBuilder.getIndexAttr(wordsPerBlock)});
-            SmallVector<OpFoldResult> offsets{row, start},
-                sizes{oneAttr, count}, steps{oneAttr, oneAttr};
+            SmallVector<OpFoldResult> offsets(iv.begin(), iv.end());
+            SmallVector<OpFoldResult> sizes(rank - 1, oneAttr);
+            sizes.push_back(count);
+            SmallVector<OpFoldResult> subSteps(rank, oneAttr);
             auto rowTy = memref::SubViewOp::inferRankReducedResultType(
-                {ShapedType::kDynamic}, dst, offsets, sizes, steps);
+                {ShapedType::kDynamic}, dst, offsets, sizes, subSteps);
             auto to = rowBuilder.create<memref::SubViewOp>(
                 loc, cast<MemRefType>(rowTy), store.getDest(), offsets, sizes,
-                steps);
+                subSteps);
             rowBuilder.create<hivm::StoreOp>(loc, TypeRange{}, from, to);
           });
       store.erase();

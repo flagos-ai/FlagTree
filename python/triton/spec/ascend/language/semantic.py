@@ -1749,11 +1749,14 @@ class TritonSemantic(Generic[TensorTy]):
         if lhs.dtype.is_fp8() and rhs.dtype.is_fp8():
             # All combinations of supported fp8 x fp8 are permitted
             pass
+        elif lhs.dtype.is_int() or rhs.dtype.is_int():
+            if lhs.dtype != tl.int8 or rhs.dtype != tl.int8:
+                arch = self.builder.options.arch or "Ascend"
+                raise ValueError(f"tl.dot: {lhs.dtype} x {rhs.dtype} is not supported on {arch}; "
+                                 "integer dot requires signed int8 x int8 -> int32")
         else:
-            assert lhs.dtype in (tl.int1, tl.int8, tl.uint8, tl.float16, tl.bfloat16, tl.float32,
-                                 tl.float64), f"Unsupported lhs dtype {lhs.dtype}"
-            assert rhs.dtype in (tl.int1, tl.int8, tl.uint8, tl.float16, tl.bfloat16, tl.float32,
-                                 tl.float64), f"Unsupported rhs dtype {rhs.dtype}"
+            assert lhs.dtype in (tl.float16, tl.bfloat16, tl.float32, tl.float64), f"Unsupported lhs dtype {lhs.dtype}"
+            assert rhs.dtype in (tl.float16, tl.bfloat16, tl.float32, tl.float64), f"Unsupported rhs dtype {rhs.dtype}"
             assert lhs.dtype == rhs.dtype, f"Both operands must be same dtype. Got {lhs.dtype} and {rhs.dtype}"
 
         if lhs.dtype.is_fp8e4b15() or rhs.dtype.is_fp8e4b15():
@@ -1968,7 +1971,12 @@ class TritonSemantic(Generic[TensorTy]):
             value = self.mul(value, power_of_two(middle), False)
             return self.mul(value, power_of_two(last), False)
 
+        arch = self.builder.options.arch or "Ascend"
         if lhs.dtype.is_int8():
+            warnings.warn(
+                f"tl.dot_scaled: int8 x int8 on {arch} uses grouped integer dot with FP32 scaling (native=false)",
+                UserWarning,
+            )
 
             def multiplier(column, rhs):
                 if column is None:
@@ -2013,6 +2021,11 @@ class TritonSemantic(Generic[TensorTy]):
                     scaled = self.mul(partial, factor, False)
                 result = self.add(result, scaled, False)
             return result
+
+        warnings.warn(
+            f"tl.dot_scaled: {lhs.dtype} x {rhs.dtype} on {arch} uses software-decomposed scaling (native=false)",
+            UserWarning,
+        )
 
         def parts(x):
             # BF16 mantissas and their products are exactly representable in FP32.
@@ -2140,6 +2153,8 @@ class TritonSemantic(Generic[TensorTy]):
         assert lhs.type.is_block() and rhs.type.is_block()
         on_910b = is_ascend_910b_arch(self.builder.options.arch)
         lhs_format, rhs_format = tl._unwrap_if_constexpr(lhs_format), tl._unwrap_if_constexpr(rhs_format)
+        if "int32" in (lhs_format, rhs_format):
+            raise ValueError('dot_scaled does not support "int32" operands; INT32 is for accumulation/output only')
         int8_format = "int8" in (lhs_format, rhs_format)
         from triton.runtime.interpreter import InterpreterBuilder
         interpreter = isinstance(self.builder, InterpreterBuilder)
@@ -2177,8 +2192,15 @@ class TritonSemantic(Generic[TensorTy]):
                     return self.expand_dims(scale, 0)
                 return scale
 
-            return self._scaled_dot_910b(lhs, w8a8_scale(lhs_scale), rhs, w8a8_scale(rhs_scale), acc, fast_math,
-                                         out_dtype, group_size)
+            lhs_scale_val = w8a8_scale(lhs_scale)
+            rhs_scale_val = w8a8_scale(rhs_scale)
+            if out_dtype == tl.int32:
+                if lhs_scale_val is not None or rhs_scale_val is not None:
+                    raise ValueError("INT32 output requires both integer scales to be None")
+                if group_size is not None and group_size != lshape[-1]:
+                    raise ValueError("INT32 output in dot_scaled does not support multi-group scaling")
+                return self.dot(lhs, rhs, acc, None, None, tl.int32)
+            return self._scaled_dot_910b(lhs, lhs_scale_val, rhs, rhs_scale_val, acc, fast_math, out_dtype, group_size)
         allow_fp8_fp4 = is_compile_on_910_95 and not on_910b
         if allow_fp8_fp4:
             assert lhs.dtype in [tl.float16, tl.bfloat16, tl.uint8, tl.float8e5,

@@ -5,6 +5,7 @@ import torch_npu  # noqa
 import triton
 import triton.language as tl
 import triton.experimental.tle as tle
+from triton.backends.ascend.utils import is_ascend_910b_arch
 
 
 @triton.jit
@@ -52,7 +53,7 @@ def _quantize(src, out, BLOCK: tl.constexpr, FROM_UB: tl.constexpr):
 
 @pytest.mark.parametrize("from_ub", [False, True])
 def test_910b_rint_tensor(from_ub):
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B BF16 vector rounding")
     src = torch.tensor([-2.5, -0.5, 0.5, 2.5, 127.5, -129., torch.inf, torch.nan], dtype=torch.bfloat16).repeat(4)
     actual = torch.empty(src.shape, dtype=torch.int8, device="npu")
@@ -109,6 +110,6 @@ def test_binary_op(size: int = 1024, dtype=torch.float32):
 
 if __name__ == "__main__":
     test_binary_op(size=1024, dtype=torch.float32)
-    if triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         test_910b_rint_tensor(False)
         test_910b_rint_tensor(True)

@@ -23,6 +23,7 @@ import pytest
 import torch
 import triton
 import triton.language as tl
+from triton.backends.ascend.utils import is_ascend_910b_arch
 import test_common
 
 
@@ -201,7 +202,7 @@ def _copy_descriptor(in_ptr, out_ptr, IM, IN, YM, YN, M_BLOCK: tl.constexpr, N_B
 
 @pytest.mark.parametrize("cols", [8, 32])
 def test_tensor_descriptor_int8_partial_rows(cols):
-    if cols == 8 and not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if cols == 8 and not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("Eight-byte INT8 descriptor rows require 910B")
     rows, tile_rows = 256 // cols + 1, 8
     grid = (triton.cdiv(rows, tile_rows), 1)

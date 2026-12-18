@@ -83,3 +83,14 @@ func.func @dynamic_dest_shape(%a: tensor<16x64xi8>, %b: tensor<64x32xi8>, %init:
   bufferization.materialize_in_destination %dot in writable %dst : (tensor<16x32xi32>, memref<16x?xi32, strided<[64, ?]>>) -> ()
   return
 }
+
+// CHECK-LABEL: func.func @strided_3d(
+// CHECK: scope.scope
+// CHECK: hivm.hir.store
+// CHECK: #hivm.tcore_type<VECTOR>
+// CHECK: return
+func.func @strided_3d(%a: tensor<2x16x64xi8>, %b: tensor<2x64x32xi8>, %init: tensor<2x16x32xi32>, %dst: memref<2x16x32xi32, strided<[2048, 64, 2]>>) {
+  %dot = linalg.batch_matmul ins(%a, %b : tensor<2x16x64xi8>, tensor<2x64x32xi8>) outs(%init : tensor<2x16x32xi32>) -> tensor<2x16x32xi32>
+  bufferization.materialize_in_destination %dot in writable %dst : (tensor<2x16x32xi32>, memref<2x16x32xi32, strided<[2048, 64, 2]>>) -> ()
+  return
+}

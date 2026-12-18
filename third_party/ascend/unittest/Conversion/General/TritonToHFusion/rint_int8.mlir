@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // RUN: triton-opt %s -triton-to-hfusion | FileCheck %s
+// RUN: sed 's/Ascend910B4/Ascend910_9391/' %s | triton-opt -triton-to-hfusion | FileCheck %s
 
 // RUN: triton-opt %s -triton-to-hfusion --bubble-up-operation | FileCheck %s --check-prefix=STORE
+// RUN: sed 's/Ascend910B4/Ascend910_9391/' %s | triton-opt -triton-to-hfusion --bubble-up-operation | FileCheck %s --check-prefix=STORE
 
 module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
   // STORE-LABEL: tt.func @saturating_extract
@@ -12,6 +14,19 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
   // STORE: tt.return
   tt.func @saturating_extract(%x: tensor<32xf32>, %i: index) -> i8 {
     %s = arith.fptosi %x : tensor<32xf32> to tensor<32xi8>
+    annotation.mark %s {overflow_mode = "saturate"} : tensor<32xi8>
+    %v = tensor.extract %s[%i] : tensor<32xi8>
+    tt.return %v : i8
+  }
+
+  // STORE-LABEL: tt.func @saturating_extract_unsigned
+  // STORE: %[[UBYTES:.*]] = arith.fptoui {{.*}} : tensor<32xf16> to tensor<32xi8>
+  // STORE: annotation.mark %[[UBYTES]] {overflow_mode = "saturate"}
+  // STORE: tensor.extract %[[UBYTES]]
+  // STORE-NOT: arith.fptoui
+  // STORE: tt.return
+  tt.func @saturating_extract_unsigned(%x: tensor<32xf16>, %i: index) -> i8 {
+    %s = arith.fptoui %x : tensor<32xf16> to tensor<32xi8>
     annotation.mark %s {overflow_mode = "saturate"} : tensor<32xi8>
     %v = tensor.extract %s[%i] : tensor<32xi8>
     tt.return %v : i8

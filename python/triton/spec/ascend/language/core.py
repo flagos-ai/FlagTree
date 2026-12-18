@@ -2108,7 +2108,13 @@ def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None,
     :type rhs_k_pack: bool, optional
     """
     out_dtype = _unwrap_if_constexpr(out_dtype)
-    assert out_dtype == float32, "Only float32 is supported for out_dtype at the moment"
+    lhs_format_val = _unwrap_if_constexpr(lhs_format)
+    rhs_format_val = _unwrap_if_constexpr(rhs_format)
+    if out_dtype == int32:
+        if lhs_format_val != "int8" or rhs_format_val != "int8":
+            raise ValueError("out_dtype=int32 in dot_scaled is only supported for unscaled int8 x int8")
+    elif out_dtype != float32:
+        raise ValueError("Only float32 is supported for out_dtype at the moment")
     acc = _unwrap_if_constexpr(acc)
     fast_math = _unwrap_if_constexpr(fast_math)
     lhs_k_pack = _unwrap_if_constexpr(lhs_k_pack)

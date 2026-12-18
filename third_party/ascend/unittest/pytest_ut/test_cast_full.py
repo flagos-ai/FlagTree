@@ -51,6 +51,7 @@ def _cast_modes(src, saturated, truncated, BLOCK: tl.constexpr, USE_EXTENSION: t
 
 @pytest.mark.parametrize("use_extension", [False, True])
 @pytest.mark.parametrize("src_dtype, dst_dtype, values", [
+    (torch.int16, torch.int8, [-32768, -129, -128, -1, 0, 127, 128, 32767]),
     (torch.int32, torch.int8, [-2**31, -129, -128, -1, 0, 127, 128, 2**31 - 1]),
     (torch.int8, torch.uint8, [-128, -127, -1, 0, 1, 64, 126, 127]),
     (torch.int8, torch.uint64, [-128, -127, -1, 0, 1, 64, 126, 127]),
@@ -289,3 +290,25 @@ def test_int32_to_bf16_rtne(mode):
     actual = dst.cpu()
     assert torch.equal(actual[16:-16].double(), expected.double())
     assert torch.all(actual[:16] == 85) and torch.all(actual[-16:] == 85)
+
+
+@pytest.mark.parametrize("dst_dtype",
+                         [torch.int16, torch.int32, torch.int64, torch.float16, torch.bfloat16, torch.float32])
+def test_int8_all_encodings_widening(dst_dtype):
+    src = torch.arange(-128, 128, dtype=torch.int32).to(torch.int8)
+    sat = torch.empty(src.shape, dtype=dst_dtype, device="npu")
+    trunc = torch.empty_like(sat)
+    _cast_modes[(1, )](src.npu(), sat, trunc, src.numel(), False)
+    expected = src.to(dst_dtype)
+    assert torch.equal(sat.cpu(), expected)
+    assert torch.equal(trunc.cpu(), expected)
+
+
+def test_int8_to_uint8_3d_saturate():
+    shape = (8, 32, 32)
+    src = (torch.arange(int(np.prod(shape)), dtype=torch.int32) - 128).to(torch.int8).reshape(shape)
+    sat = torch.empty(shape, dtype=torch.uint8, device="npu")
+    trunc = torch.empty_like(sat)
+    _cast_modes[(1, )](src.npu(), sat, trunc, src.numel(), False, shape)
+    assert torch.equal(sat.cpu(), src.int().clamp(0, 255).to(torch.uint8))
+    assert torch.equal(trunc.cpu(), src.to(torch.uint8))

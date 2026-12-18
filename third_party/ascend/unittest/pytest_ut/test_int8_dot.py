@@ -1,5 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
+import re
+
 import pytest
 import torch
 import torch_npu  # noqa: F401
@@ -125,3 +127,137 @@ def test_int8_dot_accumulation_boundary():
     assert torch.equal(partial.cpu().long(), exact - 64 * 128 * 128)
     assert torch.equal(single.long(), exact.clamp(max=2**31 - 1))
     assert torch.equal(split, exact.int())
+
+
+@triton.jit
+def _int8_dot_simple(A, B, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, TRANS_B: tl.constexpr = False):
+    i, j, k = tl.arange(0, M), tl.arange(0, N), tl.arange(0, K)
+    a = tl.load(A + i[:, None] * K + k[None, :])
+    if TRANS_B:
+        b = tl.trans(tl.load(B + j[:, None] * K + k[None, :]))
+    else:
+        b = tl.load(B + k[:, None] * N + j[None, :])
+    c = tl.dot(a, b)
+    tl.store(C + i[:, None] * N + j[None, :], c)
+
+
+@pytest.mark.parametrize("m,n,k,trans_b", [
+    (16, 32, 64, False),
+    (16, 32, 64, True),
+    (16, 16, 32, False),
+    (16, 16, 16, False),
+    (8, 16, 32, False),
+])
+def test_int8_dot_native_ir(m, n, k, trans_b):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
+        pytest.skip("910B/910C native INT8 dot IR verification")
+    rng = torch.Generator().manual_seed(1805)
+    a = torch.randint(-128, 128, (m, k), dtype=torch.int8, generator=rng)
+    b = torch.randint(-128, 128, (k, n), dtype=torch.int8, generator=rng)
+    b_in = b.T.contiguous() if trans_b else b
+    guard = torch.full((m * n + 32, ), -123456, dtype=torch.int32, device="npu")
+    compiled = _int8_dot_simple[(1, )](a.npu(), b_in.npu(), guard[16:-16], m, n, k, trans_b, num_warps=1)
+    assert compiled.metadata.mix_mode in ("mix", "aic")
+    ir = compiled.asm["ttadapter"]
+    assert re.search(rf"linalg\.matmul\b.*tensor<{m}x{k}xi8>,\s*tensor<{k}x{n}xi8>.*tensor<{m}x{n}xi32>", ir), ir
+    for forbidden in ("arith.sitofp", "arith.uitofp", "hfusion.cast"):
+        assert forbidden not in ir, ir
+    result = guard.cpu()
+    assert torch.equal(result[16:-16].reshape(m, n).long(), a.long() @ b.long())
+    assert torch.all(result[:16] == -123456) and torch.all(result[-16:] == -123456)
+
+
+@pytest.mark.parametrize("lhs_dtype,rhs_dtype", [
+    (torch.uint8, torch.uint8),
+    (torch.int16, torch.int16),
+    (torch.int32, torch.int32),
+    (torch.int32, torch.int8),
+    (torch.int8, torch.int32),
+    (torch.int8, torch.uint8),
+])
+def test_int8_dot_invalid_operands(lhs_dtype, rhs_dtype):
+    a = torch.empty((16, 32), dtype=lhs_dtype, device="npu")
+    b = torch.empty((32, 16), dtype=rhs_dtype, device="npu")
+    c = torch.empty((16, 16), dtype=torch.int32, device="npu")
+    with pytest.raises(triton.CompilationError) as exc:
+        _int8_dot_simple.warmup(a, b, c, 16, 16, 32, False, grid=(1, ), num_warps=1)
+    assert "integer dot requires signed int8 x int8 -> int32" in str(exc.value.__cause__)
+
+
+@triton.jit
+def _int8_dot_3d(A, B, C, BS: tl.constexpr, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+                 COL_STRIDE: tl.constexpr):
+    bi, i, j, k = tl.arange(0, BS), tl.arange(0, M), tl.arange(0, N), tl.arange(0, K)
+    a = tl.load(A + bi[:, None, None] * (M * K) + i[None, :, None] * K + k[None, None, :])
+    b = tl.load(B + bi[:, None, None] * (K * N) + k[None, :, None] * N + j[None, None, :])
+    c = tl.dot(a, b)
+    tl.store(
+        C + bi[:, None, None] * (M * N * COL_STRIDE) + i[None, :, None] * (N * COL_STRIDE) +
+        j[None, None, :] * COL_STRIDE, c)
+
+
+@pytest.mark.parametrize("col_stride", [1, 2])
+def test_int8_dot_3d(col_stride):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
+        pytest.skip("910B/910C 3D INT8 dot lowering")
+    bs, m, n, k = 2, 16, 32, 64
+    rng = torch.Generator().manual_seed(1805)
+    a = torch.randint(-128, 128, (bs, m, k), dtype=torch.int8, generator=rng)
+    b = torch.randint(-128, 128, (bs, k, n), dtype=torch.int8, generator=rng)
+    expected = torch.full((bs, m, n * col_stride), -987654, dtype=torch.int32)
+    actual = expected.npu()
+    expected[:, :, ::col_stride] = torch.bmm(a.long(), b.long()).to(torch.int32)
+    compiled = _int8_dot_3d[(1, )](a.npu(), b.npu(), actual, bs, m, n, k, col_stride, num_warps=1)
+    assert compiled.metadata.mix_mode in ("mix", "aic")
+    ir = compiled.asm["ttadapter"]
+    assert re.search(
+        rf"linalg\.batch_matmul\b.*tensor<{bs}x{m}x{k}xi8>,\s*tensor<{bs}x{k}x{n}xi8>.*tensor<{bs}x{m}x{n}xi32>",
+        ir), ir
+    assert torch.equal(actual.cpu(), expected)
+
+
+@triton.jit
+def _int4_roundtrip_and_dot(A, WP, UNPACKED, REPACKED, C, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    offs_m = tl.arange(0, BM)
+    offs_k = tl.arange(0, BK)
+    offs_n2 = tl.arange(0, BN // 2)
+    a = tl.load(A + offs_m[:, None] * BK + offs_k[None, :])
+    packed = tl.load(WP + offs_k[:, None] * (BN // 2) + offs_n2[None, :])
+    lo = (packed << 4).to(tl.int8, bitcast=True) >> 4
+    hi = packed.to(tl.int8, bitcast=True) >> 4
+    w = tl.interleave(lo, hi)
+    tl.store(UNPACKED + offs_k[:, None] * BN + tl.arange(0, BN)[None, :], w)
+    even, odd = tl.split(tl.reshape(w, (BK, BN // 2, 2)))
+    repacked = (((odd & 0xF) << 4) | (even & 0xF)).to(tl.uint8)
+    tl.store(REPACKED + offs_k[:, None] * (BN // 2) + offs_n2[None, :], repacked)
+    c = tl.dot(a, w)
+    tl.store(C + offs_m[:, None] * BN + tl.arange(0, BN)[None, :], c)
+
+
+def test_int4_unpack_and_native_int8_dot():
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
+        pytest.skip("910B/910C INT4 unpack into native INT8 dot")
+    bm, bn, bk = 32, 32, 64
+    rng = torch.Generator().manual_seed(1805)
+    a = torch.randint(-128, 128, (bm, bk), dtype=torch.int8, generator=rng)
+    # Include all 256 packed byte encodings in the first 16 rows (16 * 16 = 256 bytes).
+    wp = torch.randint(0, 256, (bk, bn // 2), generator=rng).to(torch.uint8)
+    wp[:16, :] = torch.arange(256, dtype=torch.int32).to(torch.uint8).reshape(16, 16)
+    lo = (wp.to(torch.int8) << 4) >> 4
+    hi = wp.to(torch.int8) >> 4
+    expected_w = torch.stack((lo, hi), dim=-1).reshape(bk, bn)
+    unpacked = torch.full((bk * bn + 32, ), 42, dtype=torch.int8, device="npu")
+    repacked = torch.full((bk * (bn // 2) + 32, ), 165, dtype=torch.uint8, device="npu")
+    out = torch.full((bm * bn + 32, ), -77777, dtype=torch.int32, device="npu")
+    compiled = _int4_roundtrip_and_dot[(1, )](a.npu(), wp.npu(), unpacked[16:-16], repacked[16:-16], out[16:-16], bm,
+                                              bn, bk, num_warps=1)
+    assert compiled.metadata.mix_mode in ("mix", "aic")
+    ir = compiled.asm["ttadapter"]
+    assert re.search(rf"linalg\.matmul\b.*tensor<{bm}x{bk}xi8>,\s*tensor<{bk}x{bn}xi8>.*tensor<{bm}x{bn}xi32>", ir), ir
+    assert "arith.sitofp" not in ir and "arith.uitofp" not in ir
+    assert torch.equal(unpacked[16:-16].cpu().reshape(bk, bn), expected_w)
+    assert torch.all(unpacked[:16].cpu() == 42) and torch.all(unpacked[-16:].cpu() == 42)
+    assert torch.equal(repacked[16:-16].cpu().reshape(bk, bn // 2), wp)
+    assert torch.all(repacked[:16].cpu() == 165) and torch.all(repacked[-16:].cpu() == 165)
+    assert torch.equal(out[16:-16].cpu().reshape(bm, bn).long(), a.long() @ expected_w.long())
+    assert torch.all(out[:16].cpu() == -77777) and torch.all(out[-16:].cpu() == -77777)

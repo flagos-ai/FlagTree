@@ -23,6 +23,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
 import triton.experimental.tle as tle
+from triton.backends.ascend.utils import is_ascend_910b_arch
 import torch
 import torch_npu
 import test_common
@@ -163,7 +164,7 @@ def _indexed_byte_copy(src, idx, dst, OP: tl.constexpr, PITCH: tl.constexpr):
 
 @pytest.mark.parametrize("op", ["gather", "scatter", "put", "select", "scatter_scalar"])
 def test_load_store_int8_indexed(op):
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B INT8 indexed memory operations")
     pitch, guard = 83, 32
     packed = torch.arange(-128, 128, dtype=torch.int32).to(torch.int8).reshape(8, 32)
@@ -207,7 +208,7 @@ def test_load_store_int8_indexed(op):
 
 
 def test_load_store_int8_index_put_3d():
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B INT8 indexed memory operations")
 
     @triton.jit

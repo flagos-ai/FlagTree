@@ -26,6 +26,7 @@ import textwrap
 import os
 import inspect
 import pathlib
+import warnings
 
 import numpy as np
 import pytest
@@ -35,6 +36,7 @@ import triton
 import triton.language as tl
 
 from numpy.random import RandomState
+from triton.backends.ascend.utils import is_ascend_910b_arch
 from triton.language.extra import libdevice
 
 
@@ -157,7 +159,7 @@ def test_scaled_dot(M, N, K, rhs_scale, normal_type, num_warps, acc_num):
     z = x.new_empty((M, N), dtype=x.dtype)
     pgm = dot_scale_kernel[(1, )](x, *x.stride(), scale_x, y, *y.stride(), scale_y, z, M, N, K, type_a, type_b, acc_num,
                                   **kernel_kwargs)
-    if triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         ref = _scaled_reference(x, y, scale_x, scale_y, fast=True)
         z_ref = (ref * (1 + (acc_num or 0))).to(z)
     else:
@@ -275,7 +277,7 @@ def _dot_scaled_910b(a_ptr, b_ptr, s_ptr, t_ptr, init_ptr, out_ptr, M: tl.conste
 
 
 def _check_910b_scaled(a, b, left, right, init=None, fast=False):
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("Ascend 910B scale decoding")
     m, k = a.shape
     n = b.shape[1]
@@ -385,7 +387,7 @@ def test_dot_scaled_fp16_four_k_groups():
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_dot_scaled_k_group_accumulation_order(dtype):
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B K-group accumulation")
     m, n, k = 16, 32, 128
     a = torch.zeros((m, k), dtype=dtype)
@@ -446,7 +448,7 @@ def test_dot_scaled_bf16_wide_exponent_group(m, n, k):
     (256, 128, 128, None, None, False, True, False),
 ])
 def test_w8a8_dot_scaled(k, width, group_size, left_dtype, right_dtype, shared, init, fast):
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B W8A8")
     batches, m, n = 2, 32, 64
     gen = torch.Generator().manual_seed(1805)
@@ -483,30 +485,43 @@ def test_w8a8_dot_scaled(k, width, group_size, left_dtype, right_dtype, shared, 
     torch.testing.assert_close(out.cpu(), expected, atol=0., rtol=0., equal_nan=True)
 
 
-@pytest.mark.parametrize("group_size,format_name,scale_type,diagnostic", [
-    (96, "int8", torch.float32, "positive compile-time divisor"),
-    (0, "int8", torch.float32, "positive compile-time divisor"),
-    (32, "int8", torch.float32, "requires 4 scales"),
-    (None, "int8", torch.uint8, "one scale per 32"),
-    (128, "bf16", torch.float32, "signed INT8 operands"),
-    (128, "int8", torch.int32, "W8A8 scales"),
+@pytest.mark.parametrize("group_size,format_name,scale_type,operand_dtype,out_dtype,diagnostic", [
+    (96, "int8", torch.float32, torch.int8, tl.float32, "positive compile-time divisor"),
+    (0, "int8", torch.float32, torch.int8, tl.float32, "positive compile-time divisor"),
+    (32, "int8", torch.float32, torch.int8, tl.float32, "requires 4 scales"),
+    (None, "int8", torch.uint8, torch.int8, tl.float32, "one scale per 32"),
+    (128, "bf16", torch.float32, torch.int8, tl.float32, "signed INT8 operands"),
+    (128, "int8", torch.int32, torch.int8, tl.float32, "W8A8 scales"),
+    (128, "int8", torch.float32, torch.uint8, tl.float32, "signed INT8 operands"),
+    (128, "int32", torch.float32, torch.int32, tl.float32, 'does not support "int32" operands'),
+    (128, "int8", torch.float32, torch.int8, tl.int32, "INT32 output requires both integer scales to be None"),
 ])
-def test_w8a8_diagnostics(group_size, format_name, scale_type, diagnostic):
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+def test_w8a8_diagnostics(group_size, format_name, scale_type, operand_dtype, out_dtype, diagnostic):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B W8A8")
-    a = torch.empty((16, 128), dtype=torch.int8, device="npu")
-    b = torch.empty((128, 32), dtype=torch.int8, device="npu")
+
+    @triton.jit
+    def _diag_kernel(a_ptr, b_ptr, s_ptr, out_ptr, FMT: tl.constexpr, GROUP_SIZE: tl.constexpr,
+                     OUT_DTYPE: tl.constexpr):
+        i, j, k = tl.arange(0, 16), tl.arange(0, 32), tl.arange(0, 128)
+        a = tl.load(a_ptr + i[:, None] * 128 + k[None, :])
+        b = tl.load(b_ptr + k[:, None] * 32 + j[None, :])
+        s = tl.load(s_ptr + i[:, None] + tl.arange(0, 1)[None, :])
+        y = tl.dot_scaled(a, s, FMT, b, None, FMT, out_dtype=OUT_DTYPE, group_size=GROUP_SIZE)
+        tl.store(out_ptr + i[:, None] * 32 + j[None, :], y)
+
+    a = torch.empty((16, 128), dtype=operand_dtype, device="npu")
+    b = torch.empty((128, 32), dtype=operand_dtype, device="npu")
     s = torch.ones((16, 1), dtype=scale_type, device="npu")
-    out = torch.empty((16, 32), device="npu")
+    out = torch.empty((16, 32), dtype=torch.int32 if out_dtype == tl.int32 else torch.float32, device="npu")
     with pytest.raises(triton.CompilationError) as error:
-        _dot_scaled_910b.warmup(a, b, s, None, None, out, 16, 32, 128, format_name, True, False, False, False, 128,
-                                group_size, grid=(1, ), num_warps=1)
+        _diag_kernel.warmup(a, b, s, out, format_name, group_size, out_dtype, grid=(1, ), num_warps=1)
     assert diagnostic in str(error.value.__cause__)
 
 
 @pytest.mark.parametrize("dtype,fmt", [(torch.bfloat16, "bf16"), (torch.float16, "fp16")])
 def test_dot_scaled_e8m0_group_size_128(dtype, fmt):
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B E8M0")
     m, n, k = 16, 32, 256
     a, b = torch.ones((m, k), dtype=dtype), torch.ones((k, n), dtype=dtype)
@@ -537,7 +552,7 @@ def _w8a8_einsum(X, W, SX, SW, Y, M: tl.constexpr, N: tl.constexpr, K: tl.conste
 
 
 def test_w8a8_einsum_k128():
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B W8A8")
     m, h, n, k = 19, 2, 151, 385
     width, bn = 128, 128
@@ -570,7 +585,7 @@ def _w8a8_shared_scales(A, B, S, T, Y):
 
 
 def test_w8a8_encoded_shared_scales():
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B W8A8")
     a = torch.ones((16, 128), dtype=torch.int8, device="npu")
     b = torch.ones((128, 16), dtype=torch.int8, device="npu")
@@ -583,7 +598,7 @@ def test_w8a8_encoded_shared_scales():
 
 
 def test_w8a8_accumulates_from_initial_value():
-    if not triton.runtime.driver.active.get_current_target().arch.startswith("Ascend910B"):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
         pytest.skip("910B W8A8")
     m, n, k = 16, 32, 256
     a = torch.zeros((m, k), dtype=torch.int8)
@@ -596,3 +611,46 @@ def test_w8a8_accumulates_from_initial_value():
                             128, num_warps=1)
     # In FP32, (1 + 2**25) - 2**25 is zero; adding the accumulator last gives one.
     assert torch.equal(out.cpu(), torch.zeros((m, n)))
+
+
+@triton.jit
+def _w8a8_unscaled_int32(A, B, ACC, Y, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr):
+    i, j, k = tl.arange(0, M), tl.arange(0, N), tl.arange(0, K)
+    a = tl.load(A + i[:, None] * K + k[None, :])
+    b = tl.load(B + k[:, None] * N + j[None, :])
+    acc = tl.load(ACC + i[:, None] * N + j[None, :])
+    y = tl.dot_scaled(a, None, "int8", b, None, "int8", acc=acc, out_dtype=tl.int32)
+    tl.store(Y + i[:, None] * N + j[None, :], y)
+
+
+def test_w8a8_warning_native_ir_and_unscaled_int32(tmp_path, monkeypatch):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
+        pytest.skip("910B/910C W8A8")
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+    m, n, k = 16, 32, 128
+    gen = torch.Generator().manual_seed(1805)
+    a = torch.randint(-128, 128, (m, k), dtype=torch.int8, generator=gen)
+    b = torch.randint(-128, 128, (k, n), dtype=torch.int8, generator=gen)
+    s = torch.ones((m, 1), dtype=torch.float32)
+    out_f32 = torch.empty((m, n), dtype=torch.float32, device="npu")
+    _dot_scaled_910b.device_caches.clear()
+    with pytest.warns(UserWarning, match=r"tl\.dot_scaled: int8 x int8.*native=false"):
+        compiled_scaled = _dot_scaled_910b[(1, )](a.npu(), b.npu(), s.npu(), None, None, out_f32, m, n, k, "int8", True,
+                                                  False, False, False, 128, 128, num_warps=1)
+    assert compiled_scaled.metadata.mix_mode in ("mix", "aic")
+    assert re.search(rf"linalg\.matmul\b.*tensor<{m}x{k}xi8>,\s*tensor<{k}x{n}xi8>.*tensor<{m}x{n}xi32>",
+                     compiled_scaled.asm["ttadapter"])
+    assert torch.equal(out_f32.cpu(), (a.long() @ b.long()).float())
+
+    acc = torch.randint(-100, 100, (m, n), dtype=torch.int32, generator=gen)
+    out_i32 = torch.empty((m, n), dtype=torch.int32, device="npu")
+    _w8a8_unscaled_int32.device_caches.clear()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        compiled_i32 = _w8a8_unscaled_int32[(1, )](a.npu(), b.npu(), acc.npu(), out_i32, m, n, k, num_warps=1)
+    assert not any("native=false" in str(w.message) for w in caught)
+    assert compiled_i32.metadata.mix_mode in ("mix", "aic")
+    ir_i32 = compiled_i32.asm["ttadapter"]
+    assert re.search(rf"linalg\.matmul\b.*tensor<{m}x{k}xi8>,\s*tensor<{k}x{n}xi8>.*tensor<{m}x{n}xi32>", ir_i32)
+    assert "arith.sitofp" not in ir_i32 and "arith.uitofp" not in ir_i32
+    assert torch.equal(out_i32.cpu().long(), a.long() @ b.long() + acc.long())
