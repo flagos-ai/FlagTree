@@ -57,16 +57,19 @@ static bool uniformIndexScalar(Value value, DenseSet<Value> &seen) {
     for (Block *pred : block->getPredecessors()) {
       Operation *term = pred->getTerminator();
       if (auto branch = dyn_cast<cf::BranchOp>(term)) {
-        if (!uniformIndexScalar(branch.getDestOperands()[arg.getArgNumber()], seen))
+        if (!uniformIndexScalar(branch.getDestOperands()[arg.getArgNumber()],
+                                seen))
           return false;
       } else if (auto branch = dyn_cast<cf::CondBranchOp>(term)) {
         if (!uniformIndexScalar(branch.getCondition(), seen))
           return false;
         if (branch.getTrueDest() == block &&
-            !uniformIndexScalar(branch.getTrueDestOperands()[arg.getArgNumber()], seen))
+            !uniformIndexScalar(
+                branch.getTrueDestOperands()[arg.getArgNumber()], seen))
           return false;
         if (branch.getFalseDest() == block &&
-            !uniformIndexScalar(branch.getFalseDestOperands()[arg.getArgNumber()], seen))
+            !uniformIndexScalar(
+                branch.getFalseDestOperands()[arg.getArgNumber()], seen))
           return false;
       } else {
         return false;
@@ -96,7 +99,8 @@ static bool uniformIndexScalar(Value value, DenseSet<Value> &seen) {
            });
   }
   if ((def->getName().getDialectNamespace() != "arith" &&
-       !isa<triton::AddPtrOp>(def)) || !isMemoryEffectFree(def))
+       !isa<triton::AddPtrOp>(def)) ||
+      !isMemoryEffectFree(def))
     return false;
   return llvm::all_of(def->getOperands(), [&](Value operand) {
     return uniformIndexScalar(operand, seen);
@@ -116,7 +120,8 @@ class IndexRematerializer {
     copy->getResult(0).setType(want);
     if (auto constant = dyn_cast<arith::ConstantOp>(copy)) {
       auto attr = cast<DenseElementsAttr>(constant.getValue());
-      constant.setValueAttr(DenseElementsAttr::get(want, attr.getSplatValue<Attribute>()));
+      constant.setValueAttr(
+          DenseElementsAttr::get(want, attr.getSplatValue<Attribute>()));
     }
     created.push_back(copy);
     return copy->getResult(0);
@@ -154,20 +159,24 @@ class IndexRematerializer {
         return {};
       operands.push_back(splat.getSrc());
     } else if (auto expand = dyn_cast<triton::ExpandDimsOp>(def)) {
-      auto parent = dyn_cast_or_null<triton::xpu::ClusterLayoutAttr>(want.getEncoding());
+      auto parent =
+          dyn_cast_or_null<triton::xpu::ClusterLayoutAttr>(want.getEncoding());
       if (!parent)
         return {};
       auto source = cast<RankedTensorType>(expand.getSrc().getType());
       auto slice = triton::gpu::SliceEncodingAttr::get(
           builder.getContext(), expand.getAxis(),
           cast<triton::gpu::DistributedEncodingTrait>(Attribute(parent)));
-      Value input = build(expand.getSrc(), RankedTensorType::get(
-          source.getShape(), source.getElementType(), slice));
+      Value input =
+          build(expand.getSrc(),
+                RankedTensorType::get(source.getShape(),
+                                      source.getElementType(), slice));
       if (!input)
         return {};
       operands.push_back(input);
     } else if (isa<triton::BroadcastOp, triton::xpu::BroadcastOp>(def)) {
-      auto parent = dyn_cast_or_null<triton::xpu::ClusterLayoutAttr>(want.getEncoding());
+      auto parent =
+          dyn_cast_or_null<triton::xpu::ClusterLayoutAttr>(want.getEncoding());
       if (!parent)
         return {};
       auto source = cast<RankedTensorType>(def->getOperand(0).getType());
@@ -176,10 +185,13 @@ class IndexRematerializer {
       auto spc = llvm::to_vector(parent.getSizePerCore());
       for (unsigned dim = 0; dim < spc.size(); ++dim)
         spc[dim] = std::min<int64_t>(spc[dim], source.getShape()[dim]);
-      auto layout = triton::xpu::ClusterLayoutAttr::get(builder.getContext(), spc,
-          parent.getCoresPerGroup(), parent.getGroupsPerCluster(), parent.getOrder());
-      Value input = build(def->getOperand(0), RankedTensorType::get(
-          source.getShape(), source.getElementType(), layout));
+      auto layout = triton::xpu::ClusterLayoutAttr::get(
+          builder.getContext(), spc, parent.getCoresPerGroup(),
+          parent.getGroupsPerCluster(), parent.getOrder());
+      Value input =
+          build(def->getOperand(0),
+                RankedTensorType::get(source.getShape(),
+                                      source.getElementType(), layout));
       if (!input)
         return {};
       operands.push_back(input);
@@ -190,7 +202,8 @@ class IndexRematerializer {
           if (inputType.getShape() != want.getShape())
             return {};
           input = build(input, RankedTensorType::get(inputType.getShape(),
-              inputType.getElementType(), want.getEncoding()));
+                                                     inputType.getElementType(),
+                                                     want.getEncoding()));
           if (!input)
             return {};
         } else {
@@ -222,7 +235,8 @@ public:
 
 static void rematerializeIndexConversions(triton::FuncOp function) {
   SmallVector<triton::xpu::ConvertLayoutOp> conversions;
-  function.walk([&](triton::xpu::ConvertLayoutOp op) { conversions.push_back(op); });
+  function.walk(
+      [&](triton::xpu::ConvertLayoutOp op) { conversions.push_back(op); });
   for (auto op : conversions) {
     auto want = dyn_cast<RankedTensorType>(op.getType());
     if (!want || !isa<IntegerType>(want.getElementType()) ||

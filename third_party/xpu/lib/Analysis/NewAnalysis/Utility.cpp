@@ -1,5 +1,5 @@
-#include "triton/Analysis/ReductionScratch.h"
 #include "triton/Analysis/NewAnalysis/Utility.h"
+#include "triton/Analysis/ReductionScratch.h"
 #include "llvm/Support/raw_ostream.h"
 
 namespace mlir {

@@ -234,8 +234,9 @@ bool vectorFitsRoot(Type rootOpTy) {
         return false;
       // Vectors pack the last dimension. Additional rows do not supply
       // contiguous columns, even if the total per-core count fits a vector.
-      columns = getElemsPerThread(layout, tensor.getShape(),
-                                  tensor.getElementType()).back();
+      columns =
+          getElemsPerThread(layout, tensor.getShape(), tensor.getElementType())
+              .back();
       unsigned span = layout.getSizePerCore().back();
       if (span < width || span % width != 0)
         return false;

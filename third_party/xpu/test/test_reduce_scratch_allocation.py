@@ -53,5 +53,5 @@ module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32,
 def test_reduction_scratch_bytes(tmp_path, cols, cross_core, loop_cache, operands, expected):
     from triton._C import libtriton
 
-    assert scratch_bytes(libtriton, tmp_path / "tile.mlir", cols,
-                         cross_core=cross_core, loop_cache=loop_cache, operands=operands) == expected
+    assert scratch_bytes(libtriton, tmp_path / "tile.mlir", cols, cross_core=cross_core, loop_cache=loop_cache,
+                         operands=operands) == expected

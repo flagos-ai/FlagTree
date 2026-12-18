@@ -8,8 +8,7 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 
 @triton.jit
-def _reduce_tile(desc, output, ROWS: tl.constexpr, COLS: tl.constexpr,
-                 AXIS: tl.constexpr, USE_MAX: tl.constexpr):
+def _reduce_tile(desc, output, ROWS: tl.constexpr, COLS: tl.constexpr, AXIS: tl.constexpr, USE_MAX: tl.constexpr):
     pid = tl.program_id(0)
     buf = tle.gpu.alloc([ROWS, COLS], desc.dtype, scope=tle.gpu.lmem)
     rows = tl.broadcast_to(tl.arange(0, ROWS)[:, None], (ROWS, COLS))
@@ -38,14 +37,15 @@ def check_tile(rows, cols, axis, dtype, use_max):
     inp = host.cuda()
     desc = TensorDescriptor.from_tensor(inp, [rows, cols])
     guard = 128
-    output = torch.full((ref.numel() + 2 * guard,), -12345., device="cuda")
-    _reduce_tile[(blocks,)](desc, output[guard:], rows, cols, axis, use_max,
-                            num_warps=4, num_stages=1)
+    output = torch.full((ref.numel() + 2 * guard, ), -12345., device="cuda")
+    _reduce_tile[(blocks, )](desc, output[guard:], rows, cols, axis, use_max, num_warps=4, num_stages=1)
     got = output.cpu()
-    return {"errors": int((got[guard:-guard] != ref).sum()),
-            "guards": int((got[:guard] != -12345).sum() + (got[-guard:] != -12345).sum()),
-            "input_errors": int((inp.cpu() != host).sum()),
-            "numel": ref.numel(), "first": got[guard].item(), "expected_first": ref[0].item()}
+    return {
+        "errors": int((got[guard:-guard] != ref).sum()), "guards":
+        int((got[:guard] != -12345).sum() + (got[-guard:] != -12345).sum()), "input_errors": int(
+            (inp.cpu()
+             != host).sum()), "numel": ref.numel(), "first": got[guard].item(), "expected_first": ref[0].item()
+    }
 
 
 @pytest.mark.parametrize("shape", [(8, 32), (8, 64), (8, 128), (32, 128), (8, 1024), (32, 1024)])
@@ -61,8 +61,8 @@ def test_tle_axis_reduction(shape, axis, dtype, use_max):
 
 
 @triton.jit
-def _copy_and_reduce(src, dst, output, ROWS: tl.constexpr, COLS: tl.constexpr,
-                     OFFSET: tl.constexpr, INDEX_ONLY: tl.constexpr):
+def _copy_and_reduce(src, dst, output, ROWS: tl.constexpr, COLS: tl.constexpr, OFFSET: tl.constexpr,
+                     INDEX_ONLY: tl.constexpr):
     pid = tl.program_id(0)
     buf = tle.gpu.alloc([ROWS, COLS], src.dtype, scope=tle.gpu.lmem)
     r = tl.broadcast_to(tl.arange(0, ROWS)[:, None], (ROWS, COLS))
@@ -89,9 +89,8 @@ def check_copy(rows, cols, dtype, indexed):
     zeros = torch.full_like(host, -412)
     dst = zeros.cuda()
     descs = [TensorDescriptor.from_tensor(buf, [rows, cols]) for buf in (inp, dst)]
-    out = torch.full((blocks * cols + 2 * cols,), -12345., device="cuda")
-    _copy_and_reduce[(blocks,)](*descs, out[cols:], rows, cols, offset, indexed,
-                                num_warps=4, num_stages=1)
+    out = torch.full((blocks * cols + 2 * cols, ), -12345., device="cuda")
+    _copy_and_reduce[(blocks, )](*descs, out[cols:], rows, cols, offset, indexed, num_warps=4, num_stages=1)
     ref = host[:, offset:offset + cols].float().reshape(blocks, rows, cols)
     if indexed:
         p = torch.arange(blocks)[:, None, None]
@@ -102,10 +101,11 @@ def check_copy(rows, cols, dtype, indexed):
     want_dst = zeros.clone()
     want_dst[:, offset:offset + cols] = ref.reshape(-1, cols).to(dtype)
     got = out.cpu()
-    return {"errors": int((got[cols:-cols] != ref.sum(1).flatten()).sum()),
-            "copy_errors": int((dst.cpu() != want_dst).sum()),
-            "guards": int((got[:cols] != -12345).sum() + (got[-cols:] != -12345).sum()),
-            "input_errors": int((inp.cpu() != host).sum())}
+    return {
+        "errors": int((got[cols:-cols] != ref.sum(1).flatten()).sum()), "copy_errors": int(
+            (dst.cpu() != want_dst).sum()), "guards": int((got[:cols] != -12345).sum() + (got[-cols:] != -12345).sum()),
+        "input_errors": int((inp.cpu() != host).sum())
+    }
 
 
 @pytest.mark.parametrize("shape", [(8, 32), (8, 128), (32, 128)])

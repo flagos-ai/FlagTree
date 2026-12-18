@@ -1,5 +1,5 @@
-#include "triton/Analysis/ReductionScratch.h"
 #include "triton/Analysis/Utility.h"
+#include "triton/Analysis/ReductionScratch.h"
 
 #include <deque>
 

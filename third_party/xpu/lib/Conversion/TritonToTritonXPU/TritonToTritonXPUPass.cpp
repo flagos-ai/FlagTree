@@ -1059,24 +1059,26 @@ public:
       return signalPassFailure();
 
     if (tle) {
-      auto stampDefaultLayout = [&](Operation *op, triton::gpu::MemDescType ty) {
+      auto stampDefaultLayout = [&](Operation *op,
+                                    triton::gpu::MemDescType ty) {
         if (ty.getShape().size() != 2 || op->hasAttr("xpu.tile_layout"))
           return;
         // Fallback compute is distributed by column. Use the same ownership
         // for DMA and memory sizing. A later tiling pass can replace the stamp.
-        op->setAttr("xpu.tile_layout", triton::xpu::getDefaultClusterEncoding(
-            context, ty.getShape(), buffer_size, core_num));
+        op->setAttr("xpu.tile_layout",
+                    triton::xpu::getDefaultClusterEncoding(
+                        context, ty.getShape(), buffer_size, core_num));
       };
       mod.walk([&](triton::gpu::LocalAllocOp op) {
         stampDefaultLayout(op, op.getType());
       });
       mod.walk([&](triton::xpu::TLECopyGlobalToLocalOp op) {
-        stampDefaultLayout(op, cast<triton::gpu::MemDescType>(
-                                   op.getDstBuffer().getType()));
+        stampDefaultLayout(
+            op, cast<triton::gpu::MemDescType>(op.getDstBuffer().getType()));
       });
       mod.walk([&](triton::xpu::TLECopyLocalToGlobalOp op) {
-        stampDefaultLayout(op, cast<triton::gpu::MemDescType>(
-                                   op.getSrcBuffer().getType()));
+        stampDefaultLayout(
+            op, cast<triton::gpu::MemDescType>(op.getSrcBuffer().getType()));
       });
     }
 

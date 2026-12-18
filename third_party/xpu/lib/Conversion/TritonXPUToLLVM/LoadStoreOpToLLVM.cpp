@@ -4415,9 +4415,9 @@ planTileSegmentsFromLayout(ConversionPatternRewriter &rewriter, Location loc,
       enumerateSlotCoords(layout, bufShape);
   if (coords.empty())
     return {};
-  auto segments = coalesceRuns(rewriter, loc, coords, rank, tileOriginElem64,
-                               threadBase64, coordRT, descStrides, offsets,
-                               realShapes, hasRealShape);
+  auto segments =
+      coalesceRuns(rewriter, loc, coords, rank, tileOriginElem64, threadBase64,
+                   coordRT, descStrides, offsets, realShapes, hasRealShape);
   if (ownsTile)
     for (auto &seg : segments)
       seg.validCount = select(ownsTile, seg.validCount, i32_val(0));

@@ -1406,8 +1406,8 @@ private:
         // Both the load and the store use the packed lane's ordinal. The
         // full logical offset selects the source accumulator above and can
         // have gaps when its layout is distributed across cores.
-        Value slot = add(mul(coreId, i32_val(resultOffsets.size())),
-                         i32_val(lane));
+        Value slot =
+            add(mul(coreId, i32_val(resultOffsets.size())), i32_val(lane));
         Value cachePtr =
             gep(ptr_ty(rewriter.getContext(), 2), elemTy, smemBases[i], slot);
         Value cached = load_sm(elemTy, cachePtr);

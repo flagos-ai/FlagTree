@@ -461,7 +461,8 @@ struct XPUTLETritonMakeRangeOpConversion
         return {};
       unsigned axis = 1 - slice.getDim();
       unsigned extent = type.getShape()[0];
-      unsigned block = std::min<unsigned>(parent.getSizePerCore()[axis], extent);
+      unsigned block =
+          std::min<unsigned>(parent.getSizePerCore()[axis], extent);
       unsigned tile = block * parent.getCoresPerGroup()[axis] *
                       parent.getGroupsPerCluster()[axis];
       unsigned count = triton::gpu::getTotalElemsPerThread(type);

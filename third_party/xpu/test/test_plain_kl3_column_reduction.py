@@ -5,8 +5,7 @@ import triton.language as tl
 
 
 @triton.jit
-def _column_reduce(source, result, ROWS: tl.constexpr, COLS: tl.constexpr,
-                   STRIDE: tl.constexpr, MAX: tl.constexpr):
+def _column_reduce(source, result, ROWS: tl.constexpr, COLS: tl.constexpr, STRIDE: tl.constexpr, MAX: tl.constexpr):
     pid = tl.program_id(0)
     rows = pid * ROWS + tl.arange(0, ROWS)
     cols = tl.arange(0, COLS)
@@ -32,24 +31,24 @@ def _inputs(rows, cols, dtype, pitched, programs):
 def check_column_reduce(rows, cols, dtype, pitched, use_max, programs=3):
     host, pitch = _inputs(rows, cols, dtype, pitched, programs)
     device = host.cuda()
-    result = torch.full((programs * cols + 64,), -12345., device="cuda")
+    result = torch.full((programs * cols + 64, ), -12345., device="cuda")
     block = host[:, :cols].float().reshape(programs, rows, cols)
     ref = (block.amax(1) if use_max else block.sum(1)).flatten()
-    compiled = _column_reduce[(programs,)](
-        device, result[32:], rows, cols, pitch, use_max,
-        num_warps=4, num_stages=1, is_sdnn=False)
+    compiled = _column_reduce[(programs, )](device, result[32:], rows, cols, pitch, use_max, num_warps=4, num_stages=1,
+                                            is_sdnn=False)
     got = result.cpu()
     return compiled, {
         "wrong": int((got[32:-32] != ref).sum()),
         "max_abs": float((got[32:-32] - ref).abs().max()),
         "guards": int((got[:32] != -12345).sum() + (got[-32:] != -12345).sum()),
-        "input_changes": int((device.cpu() != host).sum()), "outputs": ref.numel(),
-        "first": got[32].item(), "expected_first": ref[0].item(),
+        "input_changes": int((device.cpu() != host).sum()),
+        "outputs": ref.numel(),
+        "first": got[32].item(),
+        "expected_first": ref[0].item(),
     }
 
 
-@pytest.mark.parametrize("shape", [(8, 128), (8, 256), (8, 512), (8, 1024),
-                                    (4, 1024), (16, 256), (16, 512)])
+@pytest.mark.parametrize("shape", [(8, 128), (8, 256), (8, 512), (8, 1024), (4, 1024), (16, 256), (16, 512)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("use_max", [False, True])
 def test_plain_kl3_column_reduction(shape, dtype, use_max):
