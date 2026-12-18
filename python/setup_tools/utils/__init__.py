@@ -72,7 +72,7 @@ submodule_registrar = SubmoduleRegistrar(submodules=(
     },
     {
         "name": "flagmega", "url": "https://github.com/flagos-ai/FlagMega.git", "commit_id":
-        "a93fd09a120deb421e1ed2760a7103ed9fa181d3"
+        "3a9e3f6a168088c9e5e6a507a6d49dc4a7ac555f"
     },
     {"name": "FlagPrism", "url": "https://github.com/flagos-ai/FlagPrism.git"},
     {
