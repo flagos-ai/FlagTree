@@ -28,8 +28,8 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "tle/dialect/include/IR/Dialect.h"
 #include "tle/dialect/include/IR/ExactSMEM.h"
-#include "triton/Dialect/Triton/IR/Dialect.h"
 #endif
+#include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
@@ -39,6 +39,18 @@
 #include <deque>
 
 namespace mlir {
+
+bool isSharedMemoryValue(Value value) {
+  Type type = value.getType();
+  if (auto memDesc = dyn_cast<triton::gpu::MemDescType>(type))
+    return isa_and_nonnull<triton::gpu::SharedMemorySpaceAttr>(
+        memDesc.getMemorySpace());
+  if (auto tensor = dyn_cast<RankedTensorType>(type))
+    type = tensor.getElementType();
+  if (auto pointer = dyn_cast<triton::PointerType>(type))
+    return pointer.getAddressSpace() == 3;
+  return false;
+}
 
 #ifdef __TLE__
 namespace {
@@ -556,17 +568,6 @@ getStaticAccessIntervals(const Allocation *allocation, Value value,
                            base + endElem * *elemBytes);
   }
   return intervals;
-}
-
-static bool isSharedMemoryValue(Value value) {
-  Type type = value.getType();
-  if (auto memDesc = dyn_cast<ttg::MemDescType>(type))
-    return isa<ttg::SharedMemorySpaceAttr>(memDesc.getMemorySpace());
-  if (auto tensor = dyn_cast<RankedTensorType>(type))
-    type = tensor.getElementType();
-  if (auto pointer = dyn_cast<tt::PointerType>(type))
-    return pointer.getAddressSpace() == 3;
-  return false;
 }
 
 static void addEffectIntervals(const Allocation *allocation, Value value,

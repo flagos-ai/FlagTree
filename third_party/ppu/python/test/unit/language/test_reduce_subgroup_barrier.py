@@ -414,6 +414,185 @@ module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.tar
         torch.testing.assert_close(r_out.cpu(), x_in.cpu().sum(dim=1), atol=1e-4, rtol=1e-4)
 
 
+@pytest.mark.parametrize("ptr_kind", ["scalar", "tensor"])
+def test_shared_pointer_raw_hazard_keeps_cta_barrier(tmp_path, ptr_kind):
+    # LocalAlloc(A) -> Disjoint Reduce(B) -> untracked addrspace(3) tt.load(A).
+    # Round-tripping through ptr_to_int/int_to_ptr clears Allocation buffer IDs
+    # while tt.load reports GlobalMemory effects; collectExplicitMemEffects must
+    # still recognize both scalar and tensor address-space-3 pointers.
+    if ptr_kind == "tensor":
+        ptr_setup = """
+    %sptr0 = "tle.local_pointers"(%abuf) : (!ttg.memdesc<32x32xi32, #shared_a, #smem, mutable>) -> tensor<32x32x!tt.ptr<i32, 3>, #a_r>
+    %sptr_i64 = tt.ptr_to_int %sptr0 : tensor<32x32x!tt.ptr<i32, 3>, #a_r> -> tensor<32x32xi64, #a_r>
+    %sptr = tt.int_to_ptr %sptr_i64 : tensor<32x32xi64, #a_r> -> tensor<32x32x!tt.ptr<i32, 3>, #a_r>
+"""
+        read_ir = f"""
+    %aload = tt.load %sptr : tensor<32x32x!tt.ptr<i32, 3>, #a_r>
+    {_ptr_2d_ir("ar", "%a_out", 32, 32, "i32", "#a_r", "#a_rr", "#a_rc")}
+    tt.store %ar_ptr, %aload : tensor<32x32x!tt.ptr<i32>, #a_r>
+"""
+    else:
+        ptr_setup = """
+    %c31 = arith.constant 31 : i32
+    %sptr0 = "tle.local_pointers"(%abuf, %c31, %c31) : (!ttg.memdesc<32x32xi32, #shared_a, #smem, mutable>, i32, i32) -> !tt.ptr<i32, 3>
+    %sptr_i64 = tt.ptr_to_int %sptr0 : !tt.ptr<i32, 3> -> i64
+    %sptr = tt.int_to_ptr %sptr_i64 : i64 -> !tt.ptr<i32, 3>
+"""
+        read_ir = """
+    %aload = tt.load %sptr : !tt.ptr<i32, 3>
+    tt.store %a_out, %aload : !tt.ptr<i32>
+"""
+    ttgir = f"""
+#a_w = #ttg.blocked<{{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [8, 1], order = [1, 0]}}>
+#a_r = #ttg.blocked<{{sizePerThread = [1, 1], threadsPerWarp = [8, 4], warpsPerCTA = [1, 8], order = [1, 0]}}>
+#a_wr = #ttg.slice<{{dim = 1, parent = #a_w}}>
+#a_wc = #ttg.slice<{{dim = 0, parent = #a_w}}>
+#a_rr = #ttg.slice<{{dim = 1, parent = #a_r}}>
+#a_rc = #ttg.slice<{{dim = 0, parent = #a_r}}>
+#shared_a = #ttg.swizzled_shared<{{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}}>
+#red_in = #ttg.blocked<{{sizePerThread = [1, 1], threadsPerWarp = [2, 16], warpsPerCTA = [4, 2], order = [1, 0]}}>
+#red_r = #ttg.slice<{{dim = 1, parent = #red_in}}>
+#red_c = #ttg.slice<{{dim = 0, parent = #red_in}}>
+#red_out = #ttg.slice<{{dim = 1, parent = #red_in}}>
+#smem = #ttg.shared_memory
+module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "cuda:80", "ttg.threads-per-warp" = 32 : i32}} {{
+  tt.func public @shared_ptr_raw_{ptr_kind}(%a_in: !tt.ptr<i32>, %a_out: !tt.ptr<i32>, %x_in: !tt.ptr<f32>, %r_out: !tt.ptr<f32>) {{
+    {_ptr_2d_ir("aw", "%a_in", 32, 32, "i32", "#a_w", "#a_wr", "#a_wc")}
+    %aval = tt.load %aw_ptr : tensor<32x32x!tt.ptr<i32>, #a_w>
+    %abuf = ttg.local_alloc %aval : (tensor<32x32xi32, #a_w>) -> !ttg.memdesc<32x32xi32, #shared_a, #smem, mutable>
+    {ptr_setup}
+    {_ptr_2d_ir("xi", "%x_in", 8, 32, "f32", "#red_in", "#red_r", "#red_c")}
+    %xval = tt.load %xi_ptr : tensor<8x32x!tt.ptr<f32>, #red_in>
+    %r = "tt.reduce"(%xval) <{{axis = 1 : i32}}> ({{
+    ^bb0(%arg0: f32, %arg1: f32):
+      %s = arith.addf %arg0, %arg1 : f32
+      tt.reduce.return %s : f32
+    }}) : (tensor<8x32xf32, #red_in>) -> tensor<8xf32, #red_out>
+    {read_ir}
+    ttg.local_dealloc %abuf : !ttg.memdesc<32x32xi32, #shared_a, #smem, mutable>
+    %ro = tt.make_range {{start = 0 : i32, end = 8 : i32}} : tensor<8xi32, #red_out>
+    %rspl = tt.splat %r_out : !tt.ptr<f32> -> tensor<8x!tt.ptr<f32>, #red_out>
+    %rptr = tt.addptr %rspl, %ro : tensor<8x!tt.ptr<f32>, #red_out>, tensor<8xi32, #red_out>
+    tt.store %rptr, %r : tensor<8x!tt.ptr<f32>, #red_out>
+    tt.return
+  }}
+}}
+"""
+    mlir_llvm = _compile_ttgir_llir(ttgir)
+    cta, _ = _mlir_barrier_counts(mlir_llvm)
+    assert cta >= 1, mlir_llvm
+
+    if _has_ppu_hw():
+        path = tmp_path / f"shared_ptr_raw_{ptr_kind}.ttgir"
+        path.write_text(ttgir)
+        kernel = triton.compile(str(path))
+        a_in = torch.arange(32 * 32, device="cuda", dtype=torch.int32).view(32, 32)
+        a_out = torch.empty_like(a_in) if ptr_kind == "tensor" else torch.empty((1, ), device="cuda", dtype=torch.int32)
+        torch.manual_seed(1783)
+        x_in = torch.randn((8, 32), device="cuda", dtype=torch.float32)
+        r_out = torch.empty((8, ), device="cuda", dtype=torch.float32)
+        kernel[(1, 1, 1)](a_in, a_out, x_in, r_out)
+        torch.cuda.synchronize()
+        if ptr_kind == "tensor":
+            assert torch.equal(a_out.cpu(), a_in.cpu())
+        else:
+            assert a_out.cpu().item() == a_in.cpu()[31, 31].item()
+        torch.testing.assert_close(r_out.cpu(), x_in.cpu().sum(dim=1), atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("ptr_kind", ["scalar", "tensor"])
+def test_shared_pointer_war_hazard_keeps_cta_barrier(tmp_path, ptr_kind):
+    # LocalLoad(A) -> Disjoint Reduce(B) -> untracked addrspace(3) tt.store(A)
+    # -> LocalLoad(A). Both the WAR barrier before tt.store and the RAW barrier
+    # after tt.store must remain CTA barriers (3 total with the pre-existing one).
+    if ptr_kind == "tensor":
+        ptr_setup = """
+    %sptr0 = "tle.local_pointers"(%abuf) : (!ttg.memdesc<8x32xi32, #shared_a, #smem, mutable>) -> tensor<8x32x!tt.ptr<i32, 3>, #a_w>
+    %sptr_i64 = tt.ptr_to_int %sptr0 : tensor<8x32x!tt.ptr<i32, 3>, #a_w> -> tensor<8x32xi64, #a_w>
+    %sptr = tt.int_to_ptr %sptr_i64 : tensor<8x32xi64, #a_w> -> tensor<8x32x!tt.ptr<i32, 3>, #a_w>
+"""
+        write_ir = """
+    %c1 = arith.constant dense<1> : tensor<8x32xi32, #a_w>
+    %aval2 = arith.addi %aval, %c1 : tensor<8x32xi32, #a_w>
+    tt.store %sptr, %aval2 : tensor<8x32x!tt.ptr<i32, 3>, #a_w>
+"""
+    else:
+        ptr_setup = """
+    %c7 = arith.constant 7 : i32
+    %c31 = arith.constant 31 : i32
+    %sptr0 = "tle.local_pointers"(%abuf, %c7, %c31) : (!ttg.memdesc<8x32xi32, #shared_a, #smem, mutable>, i32, i32) -> !tt.ptr<i32, 3>
+    %sptr_i64 = tt.ptr_to_int %sptr0 : !tt.ptr<i32, 3> -> i64
+    %sptr = tt.int_to_ptr %sptr_i64 : i64 -> !tt.ptr<i32, 3>
+"""
+        write_ir = """
+    %c999 = arith.constant 999 : i32
+    tt.store %sptr, %c999 : !tt.ptr<i32, 3>
+"""
+    ttgir = f"""
+#a_w = #ttg.blocked<{{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [8, 1], order = [1, 0]}}>
+#a_r = #ttg.blocked<{{sizePerThread = [1, 1], threadsPerWarp = [8, 4], warpsPerCTA = [1, 8], order = [1, 0]}}>
+#a_wr = #ttg.slice<{{dim = 1, parent = #a_w}}>
+#a_wc = #ttg.slice<{{dim = 0, parent = #a_w}}>
+#a_rr = #ttg.slice<{{dim = 1, parent = #a_r}}>
+#a_rc = #ttg.slice<{{dim = 0, parent = #a_r}}>
+#shared_a = #ttg.swizzled_shared<{{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}}>
+#red_in = #ttg.blocked<{{sizePerThread = [1, 1], threadsPerWarp = [2, 16], warpsPerCTA = [4, 2], order = [1, 0]}}>
+#red_r = #ttg.slice<{{dim = 1, parent = #red_in}}>
+#red_c = #ttg.slice<{{dim = 0, parent = #red_in}}>
+#red_out = #ttg.slice<{{dim = 1, parent = #red_in}}>
+#smem = #ttg.shared_memory
+module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "cuda:80", "ttg.threads-per-warp" = 32 : i32}} {{
+  tt.func public @shared_ptr_war_{ptr_kind}(%a_in: !tt.ptr<i32>, %a_out: !tt.ptr<i32>, %x_in: !tt.ptr<f32>, %r_out: !tt.ptr<f32>) {{
+    {_ptr_2d_ir("aw", "%a_in", 8, 32, "i32", "#a_w", "#a_wr", "#a_wc")}
+    %aval = tt.load %aw_ptr : tensor<8x32x!tt.ptr<i32>, #a_w>
+    %abuf = ttg.local_alloc %aval : (tensor<8x32xi32, #a_w>) -> !ttg.memdesc<8x32xi32, #shared_a, #smem, mutable>
+    {ptr_setup}
+    ttg.local_barrier
+    %aload1 = ttg.local_load %abuf : !ttg.memdesc<8x32xi32, #shared_a, #smem, mutable> -> tensor<8x32xi32, #a_r>
+    {_ptr_2d_ir("xi", "%x_in", 8, 32, "f32", "#red_in", "#red_r", "#red_c")}
+    %xval = tt.load %xi_ptr : tensor<8x32x!tt.ptr<f32>, #red_in>
+    %r = "tt.reduce"(%xval) <{{axis = 1 : i32}}> ({{
+    ^bb0(%arg0: f32, %arg1: f32):
+      %s = arith.addf %arg0, %arg1 : f32
+      tt.reduce.return %s : f32
+    }}) : (tensor<8x32xf32, #red_in>) -> tensor<8xf32, #red_out>
+    {write_ir}
+    %aload2 = ttg.local_load %abuf : !ttg.memdesc<8x32xi32, #shared_a, #smem, mutable> -> tensor<8x32xi32, #a_r>
+    %sum_a = arith.addi %aload1, %aload2 : tensor<8x32xi32, #a_r>
+    {_ptr_2d_ir("ar", "%a_out", 8, 32, "i32", "#a_r", "#a_rr", "#a_rc")}
+    tt.store %ar_ptr, %sum_a : tensor<8x32x!tt.ptr<i32>, #a_r>
+    %ro = tt.make_range {{start = 0 : i32, end = 8 : i32}} : tensor<8xi32, #red_out>
+    %rspl = tt.splat %r_out : !tt.ptr<f32> -> tensor<8x!tt.ptr<f32>, #red_out>
+    %rptr = tt.addptr %rspl, %ro : tensor<8x!tt.ptr<f32>, #red_out>, tensor<8xi32, #red_out>
+    tt.store %rptr, %r : tensor<8x!tt.ptr<f32>, #red_out>
+    tt.return
+  }}
+}}
+"""
+    mlir_llvm = _compile_ttgir_llir(ttgir)
+    cta, _ = _mlir_barrier_counts(mlir_llvm)
+    assert cta >= 3, mlir_llvm
+
+    if _has_ppu_hw():
+        path = tmp_path / f"shared_ptr_war_{ptr_kind}.ttgir"
+        path.write_text(ttgir)
+        kernel = triton.compile(str(path))
+        a_in = torch.arange(8 * 32, device="cuda", dtype=torch.int32).view(8, 32)
+        a_out = torch.empty_like(a_in)
+        torch.manual_seed(1783)
+        x_in = torch.randn((8, 32), device="cuda", dtype=torch.float32)
+        r_out = torch.empty((8, ), device="cuda", dtype=torch.float32)
+        kernel[(1, 1, 1)](a_in, a_out, x_in, r_out)
+        torch.cuda.synchronize()
+        if ptr_kind == "tensor":
+            ref_a = 2 * a_in + 1
+        else:
+            ref_a = 2 * a_in
+            ref_a[7, 31] = a_in[7, 31] + 999
+        assert torch.equal(a_out.cpu(), ref_a.cpu())
+        torch.testing.assert_close(r_out.cpu(), x_in.cpu().sum(dim=1), atol=1e-4, rtol=1e-4)
+
+
 def test_consecutive_reduces_with_cross_subgroup_raw_and_loop_hazard(tmp_path):
     # LocalAlloc(A) -> scf.for { Reduce1(S) -> bar -> Reduce2(S) -> LocalLoad(A) }
     # Even with two consecutive matching reduces, a CTA barrier MUST survive

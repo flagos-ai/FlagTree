@@ -32,6 +32,7 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Support/LLVM.h"
 #include "triton/Analysis/Allocation.h"
+#include "triton/Analysis/Membar.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -613,8 +614,14 @@ void collectExplicitMemEffects(Operation *op, Allocation *alloc,
       if (!isWrite && !isRead)
         continue;
       Value val = eff.getValue();
-      if (!val)
+      if (!val) {
+        if (isa<triton::gpu::SharedMemory, triton::SharedMemory>(
+                eff.getResource())) {
+          (isWrite ? writes : reads).push_back(allSharedInterval());
+          sawAnyExplicitEffect = true;
+        }
         continue;
+      }
       auto bufferIds = alloc->getBufferIds(val);
       bool addedForVal = false;
       for (auto bufId : bufferIds) {
@@ -625,7 +632,7 @@ void collectExplicitMemEffects(Operation *op, Allocation *alloc,
         addedForVal = true;
         sawAnyExplicitEffect = true;
       }
-      if (!addedForVal && (isa<triton::gpu::MemDescType>(val.getType()) ||
+      if (!addedForVal && (mlir::isSharedMemoryValue(val) ||
                            isa<triton::gpu::SharedMemory>(eff.getResource()))) {
         (isWrite ? writes : reads).push_back(allSharedInterval());
         sawAnyExplicitEffect = true;
@@ -642,35 +649,36 @@ void collectExplicitMemEffects(Operation *op, Allocation *alloc,
     }
     return;
   }
-  // Pure MemDesc view/dealloc ops do not read or write SMEM contents.
-  if (isa<triton::gpu::MemDescSubsliceOp, triton::gpu::MemDescTransOp,
-          triton::gpu::MemDescIndexOp, triton::gpu::MemDescReinterpretOp,
-          triton::gpu::MemDescReshapeOp, triton::gpu::LocalDeallocOp>(op))
+  // Pure ops (e.g. MemDesc views, tle.local_pointers, pointer arithmetic) and
+  // LocalDeallocOp do not read or write SMEM contents.
+  if (isMemoryEffectFree(op) || isa<triton::gpu::LocalDeallocOp>(op))
     return;
-  // Conservatively track any backend/dialect op that touches MemDesc values
-  // without declaring MemoryEffectOpInterface (e.g. async AIU copies).
+  // Conservatively track any backend/dialect op that touches shared-memory
+  // values without declaring matching explicit MemoryEffectOpInterface effects
+  // (e.g. async AIU copies).
   if (!sawAnyExplicitEffect) {
-    auto addMemDescValue = [&](Value v) {
-      if (!isa<triton::gpu::MemDescType>(v.getType()))
+    auto addSharedValue = [&](Value v) {
+      if (!mlir::isSharedMemoryValue(v))
         return;
       auto bufferIds = alloc->getBufferIds(v);
-      if (bufferIds.empty()) {
-        reads.push_back(allSharedInterval());
-        writes.push_back(allSharedInterval());
-        return;
-      }
+      bool added = false;
       for (auto bufId : bufferIds) {
         if (bufId != Allocation::InvalidBufferId) {
           SmemInterval iv = alloc->getAllocatedInterval(bufId);
           reads.push_back(iv);
           writes.push_back(iv);
+          added = true;
         }
+      }
+      if (!added) {
+        reads.push_back(allSharedInterval());
+        writes.push_back(allSharedInterval());
       }
     };
     for (Value v : op->getOperands())
-      addMemDescValue(v);
+      addSharedValue(v);
     for (Value v : op->getResults())
-      addMemDescValue(v);
+      addSharedValue(v);
   }
 }
 
