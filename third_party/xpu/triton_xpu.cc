@@ -411,7 +411,7 @@ using ret = py::return_value_policy;
 namespace mlir::triton::xpu {
 std::tuple<int, bool, bool> planDenseActivation(ModuleOp);
 bool emitDenseActivation(llvm::Module &, int, bool, bool);
-}
+} // namespace mlir::triton::xpu
 
 void init_triton_xpu_llvm(py::module &&m) {
   m.def("plan_dense_activation", &mlir::triton::xpu::planDenseActivation);

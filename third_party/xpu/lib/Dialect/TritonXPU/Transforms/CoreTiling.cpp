@@ -2,10 +2,10 @@
 // TODO: Pass Description
 //===----------------------------------------------------------------------===//
 
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "triton/Dialect/TritonXPU/IR/Dialect.h"
 #include "triton/Dialect/TritonXPU/Transforms/Passes.h"
 #include "llvm/ADT/TypeSwitch.h"
-#include "mlir/Dialect/Math/IR/Math.h"
 #include "llvm/Support/MathExtras.h"
 #include <tuple>
 
@@ -55,7 +55,8 @@ std::tuple<int, bool, bool> planDenseActivation(ModuleOp mod) {
     } else if (!isa<triton::ReturnOp, triton::MakeRangeOp, triton::SplatOp,
                     triton::GetProgramIdOp, triton::AddPtrOp, arith::ConstantOp,
                     arith::MulIOp, arith::AddIOp, arith::CmpIOp, arith::AddFOp,
-                    arith::DivFOp, arith::SubFOp, arith::MulFOp, math::ExpOp>(op)) {
+                    arith::DivFOp, arith::SubFOp, arith::MulFOp, math::ExpOp>(
+                   op)) {
       return {};
     }
   }

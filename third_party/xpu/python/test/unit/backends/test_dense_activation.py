@@ -48,7 +48,7 @@ def test_dense_activation(block, op):
         expected = expected * x
     old = torch.empty_like(x)
     new = torch.empty_like(x)
-    grid = (n // block,)
+    grid = (n // block, )
     ref = _activation[grid](x, old, block, op, dense_activation=False, is_sdnn=False)
     result = _activation[grid](x, new, block, op)
     assert ref.metadata.dense_block == 0 and result.metadata.dense_block == block
@@ -66,9 +66,9 @@ def test_dense_masked_boundaries(n, silu):
     expected = torch.sigmoid(x)
     if silu:
         expected = expected * x
-    dst = torch.full((n + 16384,), 711., device=x.device, dtype=x.dtype)
+    dst = torch.full((n + 16384, ), 711., device=x.device, dtype=x.dtype)
     y = dst[8192:8192 + n]
-    grid = (triton.cdiv(n, block),)
+    grid = (triton.cdiv(n, block), )
     _masked[grid](x, y, n, block, silu, is_sdnn=False)
     assert torch.equal(y.cpu(), expected.cpu())
     assert (dst[:8192].cpu() == 711.).all()
@@ -77,13 +77,13 @@ def test_dense_masked_boundaries(n, silu):
     assert torch.equal(x.cpu(), expected.cpu())
 
 
-@pytest.mark.parametrize("op,kwargs", [(0, {"buffer_size_limit": 512}), (0, {"buffer_size_limit": 2048}),
-                                       (3, {}), (4, {})])
+@pytest.mark.parametrize("op,kwargs", [(0, {"buffer_size_limit": 512}), (0, {"buffer_size_limit": 2048}), (3, {}),
+                                       (4, {})])
 def test_dense_keep_user_options_and_rounding(op, kwargs):
     block = 8192
     x = torch.linspace(-4., 4., 1048576, dtype=torch.float32).cuda()
     y = torch.empty_like(x)
-    result = _activation[(128,)](x, y, block, op, is_sdnn=False, **kwargs)
+    result = _activation[(128, )](x, y, block, op, is_sdnn=False, **kwargs)
     assert result.metadata.dense_block == 0
     expected = torch.sigmoid(x)
     if op == 3:

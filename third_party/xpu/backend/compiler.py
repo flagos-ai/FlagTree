@@ -388,8 +388,8 @@ class XPUBackend(BaseBackend):
                 and not metadata["is_tle"] and not opt.isCloseCoreTiling and not opt.isCloseClusterLoopGrid
                 and not opt.isCloseVectorization and not opt.isCloseMemoryAsync and not opt.isClusterOneCoreActOnly
                 and core_num == 64 and groups_per_cluster == 1 and max_buffer_size == 512 and not elem_bytes
-                and not opt.enable_fp_fusion and not opt.instrumentation_mode
-                and dict(opt.extern_libs).get("libdevice") == str(Path(__file__).parent / "xpu3/lib/libdevice-xpu3.bc")):
+                and not opt.enable_fp_fusion and not opt.instrumentation_mode and dict(
+                    opt.extern_libs).get("libdevice") == str(Path(__file__).parent / "xpu3/lib/libdevice-xpu3.bc")):
             block, reversed_io, silu = xpu.llvm.plan_dense_activation(mod)
             if block:
                 metadata.update(dense_block=block, dense_reversed=reversed_io, dense_silu=silu)
@@ -989,7 +989,8 @@ class XPUBackend(BaseBackend):
         args.update({k: options[k] for k in XPUOptions.__dataclass_fields__.keys() if k in options})
         # Respect an explicit per-core buffer override, including the
         # default numeric value. The second parse sees a normalized options dict.
-        if "dense_activation" not in options and ("buffer_size_limit" in options or "TRITONXPU_BUFFER_SIZE" in os.environ):
+        if "dense_activation" not in options and ("buffer_size_limit" in options
+                                                  or "TRITONXPU_BUFFER_SIZE" in os.environ):
             args["dense_activation"] = False
         return XPUOptions(**args)
 
