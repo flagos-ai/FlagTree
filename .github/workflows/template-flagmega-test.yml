@@ -147,6 +147,7 @@ jobs:
           backend: ${{ inputs.backend }}
 
       - name: Run FlagMega tests
+        id: flagmega-tests
         if: ${{ steps.gate.outputs.run == 'true' }}
         env:
           BACKEND: ${{ inputs.backend }}
@@ -253,7 +254,8 @@ jobs:
           (( cpu_status == 0 && gpu_status == 0 && exclusive_status == 0 ))
 
       - name: Gate FlagMega example decode performance
-        if: ${{ steps.gate.outputs.run == 'true' && github.event_name == 'pull_request' && github.base_ref == 'main' }}
+        if: ${{ !cancelled() && steps.gate.outputs.run == 'true' && github.event_name == 'pull_request' &&
+          github.base_ref == 'main' && (success() || (inputs.backend == 'nvidia' && steps.flagmega-tests.outcome == 'failure')) }}
         timeout-minutes: 60
         env:
           BACKEND: ${{ inputs.backend }}
@@ -274,13 +276,10 @@ jobs:
           export "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP"
           candidate_revision=$(git rev-parse HEAD)
           cd third_party/flagmega
-          llama_status=0
           case "$BACKEND" in
             nvidia)
-              models=(qwen3 qwen4)
+              models=(llama qwen3 qwen4)
               export DIST_DEV=1
-              FLAGTREE_TLE=1 python3 \
-                examples/01-llama3.2-1b/nvidia-h800-bf16/benchmark/random_weights_gate.py || llama_status=$?
               ;;
             amd) models=(qwen3) ;;
             ascend) models=(qwen4-ascend) ;;
@@ -289,4 +288,3 @@ jobs:
           python3 ci/run-performance-gates.py --model "${models[@]}" \
             --candidate-revision "$candidate_revision" \
             --candidate-flagmega "$(git rev-parse HEAD)"
-          exit "$llama_status"
