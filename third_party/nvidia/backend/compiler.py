@@ -491,9 +491,8 @@ class CUDABackend(BaseBackend):
         # everything that can still fold or retag the operand.
         if knobs.nvidia.concat_dot_operand and hasattr(passes.ttgpuir, "add_expand_concat_dot_operand"):
             passes.ttgpuir.add_expand_concat_dot_operand(pm)
-        passes.ttgpuir.add_fold_identity_layout_conversions(pm)
-
         pm.run(mod, 'make_ttgir')
+        nvidia.passes.ttnvgpuir.fold_identity_layout_conversions(mod)
         # flagtree pipeline enhance: whether a loop keeps its wgmma accumulator
         # in flight across the iterations (see _make_cubin_with_carry_guard).
         metadata["pipeline_wgmma_carry_applied"] = bool(

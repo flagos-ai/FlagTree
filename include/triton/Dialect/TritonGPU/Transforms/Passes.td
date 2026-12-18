@@ -431,10 +431,6 @@ def TritonGPURemoveLayoutConversions : Pass<"tritongpu-remove-layout-conversions
 #endif // __FLAGTREE_RLC_ENHANCE__
 }
 
-def TritonGPUFoldIdentityLayoutConversions : Pass<"tritongpu-fold-identity-layout-conversions", "mlir::ModuleOp"> {
-  let summary = "Fold identity conversions after layout selection";
-}
-
 def TritonGPUOptimizeThreadLocality : Pass<"tritongpu-optimize-thread-locality", "mlir::ModuleOp"> {
   let summary = "Reduce the cost of synchronization between threads in an SM";
 

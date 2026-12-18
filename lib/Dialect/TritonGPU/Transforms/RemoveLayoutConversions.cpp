@@ -68,7 +68,6 @@
 
 namespace mlir::triton::gpu {
 
-#define GEN_PASS_DEF_TRITONGPUFOLDIDENTITYLAYOUTCONVERSIONS
 #define GEN_PASS_DEF_TRITONGPUREMOVELAYOUTCONVERSIONS
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h.inc"
 
@@ -5440,21 +5439,6 @@ public:
     LLVM_DEBUG({
       DBGS() << "Module after final cleanups:\n";
       m.dump();
-    });
-  }
-};
-
-struct TritonGPUFoldIdentityLayoutConversionsPass
-    : public impl::TritonGPUFoldIdentityLayoutConversionsBase<
-          TritonGPUFoldIdentityLayoutConversionsPass> {
-  void runOnOperation() override {
-    // Explicit identity converts anchor propagation until layout selection has
-    // finished. Once layouts are fixed they have no effect on the tensor.
-    getOperation().walk([](ConvertLayoutOp op) {
-      if (op.getSrc().getType() == op.getType()) {
-        op.getResult().replaceAllUsesWith(op.getSrc());
-        op.erase();
-      }
     });
   }
 };
