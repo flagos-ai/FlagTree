@@ -32,8 +32,7 @@ def test_raw_tanh_device_library(dtype):
     kind = (torch.float32, torch.float16, torch.bfloat16).index(dtype)
     a = x.to("cuda:0")
     b = torch.full((x.numel() + 32, ), 42., dtype=dtype, device="cuda:0")
-    _raw_tanh_kernel[(8, )](a, b, kind, x.numel() * x.element_size() // 512, num_warps=4, num_stages=1,
-                            is_sdnn=False)
+    _raw_tanh_kernel[(8, )](a, b, kind, x.numel() * x.element_size() // 512, num_warps=4, num_stages=1, is_sdnn=False)
     out = b.cpu()
     assert (out[x.numel():] == 42.).all()
     assert torch.equal(a.cpu().view(bits), x.view(bits))

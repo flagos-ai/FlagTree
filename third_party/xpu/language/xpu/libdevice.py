@@ -1538,9 +1538,8 @@ def tanh(arg0, _semantic=None):
         # KL3 cannot reliably use the half entry. Evaluate in FP32
         # and round once at the original operation's result, before reuse.
         wide = _semantic.cast(value, core.float32)
-        result = core.extern_elementwise(
-            "", "", [wide], {(core.float32, ): ("_ZN3xpu5tanhfEf", core.float32)},
-            is_pure=True, _semantic=_semantic)
+        result = core.extern_elementwise("", "", [wide], {(core.float32, ): ("_ZN3xpu5tanhfEf", core.float32)},
+                                         is_pure=True, _semantic=_semantic)
         return _semantic.cast(result, value.dtype)
     return core.extern_elementwise(
         "", "", [arg0], {
@@ -1939,9 +1938,8 @@ def erf(arg0, _semantic=None):
         # No native overload for this width. Match explicit FP32 evaluation
         # and round once at the original operation's result, before reuse.
         wide = _semantic.cast(value, core.float32)
-        result = core.extern_elementwise(
-            "", "", [wide], {(core.float32, ): ("_ZN3xpu3erfEf", core.float32)},
-            is_pure=True, _semantic=_semantic)
+        result = core.extern_elementwise("", "", [wide], {(core.float32, ): ("_ZN3xpu3erfEf", core.float32)},
+                                         is_pure=True, _semantic=_semantic)
         return _semantic.cast(result, value.dtype)
     return core.extern_elementwise(
         "", "", [arg0], {
