@@ -68,8 +68,17 @@ module {{
 
 
 @pytest.mark.parametrize("variant", [
-    "dense", "permuted", "pitched", "unaligned", "masked", "cache", "evict",
-    "immutable", "column_major", "cluster_shared", "typed_shared",
+    "dense",
+    "permuted",
+    "pitched",
+    "unaligned",
+    "masked",
+    "cache",
+    "evict",
+    "immutable",
+    "column_major",
+    "cluster_shared",
+    "typed_shared",
 ])
 def test_descriptor_staging_scope(tmp_path, variant):
     output = convert_tile(tmp_path, variant)

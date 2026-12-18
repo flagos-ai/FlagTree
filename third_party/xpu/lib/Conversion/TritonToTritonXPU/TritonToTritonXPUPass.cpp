@@ -1076,8 +1076,10 @@ static void stageTleBf16GlobalAccesses(ModuleOp mod) {
     auto pointer = dyn_cast<triton::PointerType>(tensor.getElementType());
     if (!pointer || pointer.getAddressSpace() != 1 ||
         !pointer.getPointeeType().isBF16() ||
-        (load ? load.getCache() : store.getCache()) != triton::CacheModifier::NONE ||
-        (load ? load.getEvict() : store.getEvict()) != triton::EvictionPolicy::NORMAL)
+        (load ? load.getCache() : store.getCache()) !=
+            triton::CacheModifier::NONE ||
+        (load ? load.getEvict() : store.getEvict()) !=
+            triton::EvictionPolicy::NORMAL)
       continue;
 
     Value base, origin;
@@ -1091,7 +1093,7 @@ static void stageTleBf16GlobalAccesses(ModuleOp mod) {
         tensor.getDimSize(1) % 8 != 0)
       continue;
     auto alignment = func.getArgAttrOfType<IntegerAttr>(arg.getArgNumber(),
-                                                       "tt.divisibility");
+                                                        "tt.divisibility");
     if (!alignment || alignment.getInt() < 16 || alignment.getInt() % 16 != 0)
       continue;
     triton::gpu::MemDescType memTy;
@@ -1107,8 +1109,8 @@ static void stageTleBf16GlobalAccesses(ModuleOp mod) {
       if (scope && scope.getValue() == "smem")
         return;
       // The generated local indices describe an unswizzled row-major tile.
-      auto layout = dyn_cast<triton::gpu::SwizzledSharedEncodingAttr>(
-          ty.getEncoding());
+      auto layout =
+          dyn_cast<triton::gpu::SwizzledSharedEncodingAttr>(ty.getEncoding());
       if (layout && layout.getVec() == 1 && layout.getPerPhase() == 1 &&
           layout.getMaxPhase() == 1 &&
           layout.getOrder() == ArrayRef<unsigned>({1, 0}))
@@ -1125,8 +1127,9 @@ static void stageTleBf16GlobalAccesses(ModuleOp mod) {
     Value off = b.create<arith::MulIOp>(loc, origin, c);
     Value gm = b.create<triton::AddPtrOp>(loc, base.getType(), base, off);
     SmallVector<Value> sizes{r, c};
-    SmallVector<Value> strides{b.create<arith::ConstantIntOp>(loc, shape[1], 64),
-                               b.create<arith::ConstantIntOp>(loc, 1, 64)};
+    SmallVector<Value> strides{
+        b.create<arith::ConstantIntOp>(loc, shape[1], 64),
+        b.create<arith::ConstantIntOp>(loc, 1, 64)};
     SmallVector<int32_t> block{static_cast<int32_t>(shape[0]),
                                static_cast<int32_t>(shape[1])};
     Value desc = b.create<triton::MakeTensorDescOp>(
@@ -1141,15 +1144,16 @@ static void stageTleBf16GlobalAccesses(ModuleOp mod) {
       SmallVector<int64_t> expandedShape(2, 1);
       expandedShape[d] = shape[d];
       auto expandTy = RankedTensorType::get(expandedShape, elem);
-      Value expand = b.create<triton::ExpandDimsOp>(loc, expandTy, range, 1 - d);
+      Value expand =
+          b.create<triton::ExpandDimsOp>(loc, expandTy, range, 1 - d);
       Value index = b.create<triton::BroadcastOp>(
           loc, RankedTensorType::get(shape, elem), expand);
       indices.push_back(index);
     }
     auto ptrTy = RankedTensorType::get(
         shape, triton::PointerType::get(pointer.getPointeeType(), 0));
-    Value local = b.create<triton::xpu::TLELocalPtrOp>(
-        loc, ptrTy, buffer, indices, Value());
+    Value local = b.create<triton::xpu::TLELocalPtrOp>(loc, ptrTy, buffer,
+                                                       indices, Value());
     if (load) {
       b.create<triton::xpu::TLECopyGlobalToLocalOp>(loc, desc, zeros, buffer,
                                                     strides, sizes, true);

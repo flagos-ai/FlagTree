@@ -24,5 +24,5 @@ def test_pitched_in_kernel_descriptor():
     out = torch.full((16, 160), -17, dtype=torch.bfloat16, device="cuda")
     expected = out.cpu()
     expected[:15, 16:144] = src.cpu()[1:, 8:136]
-    _copy_tile[(15,)](src, out, num_warps=4, num_stages=1)
+    _copy_tile[(15, )](src, out, num_warps=4, num_stages=1)
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)

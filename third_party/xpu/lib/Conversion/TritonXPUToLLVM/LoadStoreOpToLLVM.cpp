@@ -4469,9 +4469,11 @@ struct XPUMakeTensorDescOpConversion
     : public ConvertOpToLLVMPattern<triton::MakeTensorDescOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
-  LogicalResult matchAndRewrite(triton::MakeTensorDescOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
-    if (adaptor.getBase().getType() != getTypeConverter()->convertType(op.getType()))
+  LogicalResult
+  matchAndRewrite(triton::MakeTensorDescOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (adaptor.getBase().getType() !=
+        getTypeConverter()->convertType(op.getType()))
       return rewriter.notifyMatchFailure(op, "expected a global memory base");
     rewriter.replaceOp(op, adaptor.getBase());
     return success();
