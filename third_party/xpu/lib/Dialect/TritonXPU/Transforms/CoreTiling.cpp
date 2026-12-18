@@ -391,7 +391,8 @@ struct TritonXPUCoreTilingPass
                     findDefOpBwd<triton::MakeRangeOp>(lm2gmOp.getValue());
                 // A loop-carried reduction can hide the value's range. For a
                 // rank-one write, use its actual offset as a secondary anchor.
-                auto ty = dyn_cast<RankedTensorType>(lm2gmOp.getValue().getType());
+                auto ty =
+                    dyn_cast<RankedTensorType>(lm2gmOp.getValue().getType());
                 if (!rangeOp && ty && ty.getRank() == 1)
                   rangeOp = findDefOpBwd<triton::MakeRangeOp>(lm2gmOp.getPtr());
                 if (!rangeOp)
