@@ -47,7 +47,6 @@ BACKEND_ROOT = "third_party/xpu/backend"
 _TABLE_TAGS = ("l19", "l22")
 
 FLAGTREE_PYTHON_ROOT = "python"
-XPU_SPEC_ROOT = "third_party/xpu/spec"
 # TLE/RAW are excluded from ordinary Python specialization. Keep their
 # original XPU package root and build-time packaging behavior unchanged.
 XPU_TLE_ROOT = "third_party/xpu/python/triton/experimental/tle"
@@ -344,9 +343,8 @@ def _iter_package_tree(source_root, package_root, require_init):
 
 
 def _xpu_python_package_sources():
-    # XPU spec modules are package-routed at build time; no source-tree symlink
-    # under python/triton/spec is required.
-    yield from _iter_package_tree(XPU_SPEC_ROOT, "triton.spec.xpu", require_init=False)
+    # Ordinary spec packages use the tracked python/triton/spec/xpu symlink
+    # and the shared SpecPackageHelper discovery and package_dir routing.
 
     # TLE/RAW and the legacy operators are XPU-owned packages, not spec modules.
     yield from _iter_package_tree(XPU_TLE_ROOT, "triton.experimental.tle", require_init=True)
@@ -354,8 +352,7 @@ def _xpu_python_package_sources():
 
 
 def _is_xpu_owned_package(package):
-    return (package == "triton.spec.xpu" or package.startswith("triton.spec.xpu.")
-            or package == "triton.experimental.tle" or package.startswith("triton.experimental.tle.")
+    return (package == "triton.experimental.tle" or package.startswith("triton.experimental.tle.")
             or package == "triton.ops" or package.startswith("triton.ops."))
 
 
