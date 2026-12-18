@@ -23,10 +23,10 @@ def _copy(a, b):
     b.store([row, 0], a.load([row, 0]))
 
 
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype,pad", [(dt, pad)
+                                       for dt in (torch.float32, torch.float16, torch.bfloat16)
+                                       for pad in ("zero", "nan")] + [(torch.int32, "zero")])
 @pytest.mark.parametrize("sdnn", [False, True])
-@pytest.mark.parametrize("pad", ["zero", "nan"])
 def test_descriptor_independent_bounds(dtype, sdnn, pad):
     # Reuse the specialization with new widths, values, base offsets and pitches.
     for j, (width, pitch, out_width) in enumerate([(109, 151, 128), (128, 162, 103), (1, 135, 128)]):
@@ -40,10 +40,9 @@ def test_descriptor_independent_bounds(dtype, sdnn, pad):
         b = TensorDescriptor.from_tensor(dst[:16, 2:2 + out_width], [1, 128])
         with knobs.runtime.scope():
             knobs.runtime.disable_launch_fast_path = j == 1
-            k = _copy[(16,)](a, b, is_sdnn=sdnn)
+            k = _copy[(16, )](a, b, is_sdnn=sdnn)
         assert k.metadata.is_sdnn == sdnn and k.metadata.expanded_descriptors
         torch.testing.assert_close(dst.cpu(), ref, atol=0, rtol=0, equal_nan=True)
-
 
 
 @triton.jit
@@ -68,14 +67,13 @@ def test_descriptor_single_row_copy(sdnn, dtype, read):
         arg = TensorDescriptor.from_tensor(x[:16, 1:110], [1, 128])
         ref.flatten()[:2048].view(16, 128)[:, :109] = src[:16, 1:110]
         ref.flatten()[:2048].view(16, 128)[:, 109:] = 0
-        k = _row_to_vector[(16,)](arg, dst, True, is_sdnn=sdnn)
+        k = _row_to_vector[(16, )](arg, dst, True, is_sdnn=sdnn)
     else:
         arg = TensorDescriptor.from_tensor(dst[:16, 1:110], [1, 128])
         ref[:16, 1:110] = src.flatten()[:2048].view(16, 128)[:, :109]
-        k = _row_to_vector[(16,)](x, arg, False, is_sdnn=sdnn)
+        k = _row_to_vector[(16, )](x, arg, False, is_sdnn=sdnn)
     assert k.metadata.is_sdnn == sdnn and k.metadata.expanded_descriptors
     assert torch.equal(dst.cpu(), ref)
-
 
 
 @triton.jit
@@ -88,9 +86,14 @@ def _nested(inputs, dst):
 
 @pytest.mark.parametrize("sdnn", [False, True])
 @pytest.mark.parametrize("left,right", [
-    (torch.float32, torch.float32), (torch.float16, torch.float16), (torch.bfloat16, torch.bfloat16),
-    (torch.float32, torch.float16), (torch.float16, torch.float32),
-    (torch.float32, torch.bfloat16), (torch.bfloat16, torch.float32), (torch.int32, torch.int32),
+    (torch.float32, torch.float32),
+    (torch.float16, torch.float16),
+    (torch.bfloat16, torch.bfloat16),
+    (torch.float32, torch.float16),
+    (torch.float16, torch.float32),
+    (torch.float32, torch.bfloat16),
+    (torch.bfloat16, torch.float32),
+    (torch.int32, torch.int32),
 ])
 def test_nested_runtime_args(sdnn, left, right):
     for j in range(3):
@@ -100,6 +103,6 @@ def test_nested_runtime_args(sdnn, left, right):
         y = torch.full_like(a, -80, dtype=torch.promote_types(left, right))
         with knobs.runtime.scope():
             knobs.runtime.disable_launch_fast_path = j == 1
-            k = _nested[(2,)]((a, (b, 1)), y, is_sdnn=sdnn)
+            k = _nested[(2, )]((a, (b, 1)), y, is_sdnn=sdnn)
         assert k.metadata.is_sdnn == sdnn and getattr(k.run, "_bound_operands", None) is None
         assert torch.equal(y.cpu(), (2 * x + 2).to(y.dtype))

@@ -713,8 +713,8 @@ def make_launcher(signature, metadata):
     if (xpu_arch == 3 and 1 <= len(signature) <= 23
             and all(ty.startswith("*") or ty in word_types for ty in signature.values())):
         types = "".join("p" if ty.startswith("*") else word_types[ty] for ty in signature.values())
-        args = ", ".join(f"(void *)(uintptr_t)v[{i}], sizes[{i}]" if ty.startswith("*")
-                         else f"({ty_to_cpp(ty)})v[{i}]" for i, ty in signature.items())
+        args = ", ".join(f"(void *)(uintptr_t)v[{i}], sizes[{i}]" if ty.startswith("*") else f"({ty_to_cpp(ty)})v[{i}]"
+                         for i, ty in signature.items())
         packet_code = f"""
 struct DenseLaunchABI {{
   const char *types;
@@ -1052,9 +1052,9 @@ class XPULauncher(object):
         # their live values by name, preserving order and dropping constexprs.
         from operator import itemgetter
         self._bound_operands = None
-        if (not getattr(self, "_implicit_dist", False) and
-                all(isinstance(k, str) and isinstance(t, str) and not t.startswith(("tensordesc", "*tensordesc"))
-                    for k, t in self._signature.items())):
+        if (not getattr(self, "_implicit_dist", False) and all(
+                isinstance(k, str) and isinstance(t, str) and not t.startswith(("tensordesc", "*tensordesc"))
+                for k, t in self._signature.items())):
             names = tuple(k for k, t in self._signature.items() if t != "constexpr")
             if len(names) > 1:
                 self._bound_operands = itemgetter(*names)

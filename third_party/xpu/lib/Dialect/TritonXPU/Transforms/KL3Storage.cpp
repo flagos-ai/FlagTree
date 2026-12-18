@@ -1,6 +1,7 @@
 // Keep the KL3 storage ABI independent of compute-type promotion.
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/STLExtras.h"
 
@@ -27,11 +28,14 @@ bool keepDescriptorRow(StoreOp store) {
   if (from.getRank() == 2 && from.getDimSize(0) == 1 && to.getRank() == 1 &&
       load->hasAttr(kDescRead) && !store.getMask()) {
     OpBuilder b(store);
-    store.getPtrMutable().set(ExpandDimsOp::create(b, store.getLoc(), store.getPtr(), 0));
-  } else if (from.getRank() == 1 && to.getRank() == 2 && to.getDimSize(0) == 1 &&
-             store->hasAttr(kDescWrite) && !load.getMask()) {
+    store.getPtrMutable().set(
+        ExpandDimsOp::create(b, store.getLoc(), store.getPtr(), 0));
+  } else if (from.getRank() == 1 && to.getRank() == 2 &&
+             to.getDimSize(0) == 1 && store->hasAttr(kDescWrite) &&
+             !load.getMask()) {
     OpBuilder b(load);
-    load.getPtrMutable().set(ExpandDimsOp::create(b, load.getLoc(), load.getPtr(), 0));
+    load.getPtrMutable().set(
+        ExpandDimsOp::create(b, load.getLoc(), load.getPtr(), 0));
     load.getResult().setType(to);
   } else {
     return false;
@@ -55,7 +59,9 @@ DenseFPElementsAttr splat(Value v) {
   if (!c)
     return {};
   auto attr = dyn_cast<DenseFPElementsAttr>(c.getValue());
-  return attr && attr.isSplat() && attr.getElementType().isBF16() ? attr : DenseFPElementsAttr();
+  return attr && attr.isSplat() && attr.getElementType().isBF16()
+             ? attr
+             : DenseFPElementsAttr();
 }
 
 bool isPadding(Value v) {
@@ -70,7 +76,8 @@ Value payload(OpBuilder &b, Value v) {
     auto type = cast<RankedTensorType>(v.getType()).clone(b.getF16Type());
     auto bits = c.getSplatValue<APFloat>().bitcastToAPInt();
     APFloat raw(APFloat::IEEEhalf(), bits);
-    return arith::ConstantOp::create(b, v.getLoc(), DenseElementsAttr::get(type, raw));
+    return arith::ConstantOp::create(b, v.getLoc(),
+                                     DenseElementsAttr::get(type, raw));
   }
   auto sel = v.getDefiningOp<arith::SelectOp>();
   auto yes = payload(b, sel.getTrueValue());
@@ -105,7 +112,8 @@ bool lowerStorageGroup(FuncOp fn, SmallVector<Value> pointers) {
     return false;
   for (auto ld : loads)
     for (auto *user : ld->getUsers())
-      if (!isa<StoreOp>(user) || !llvm::is_contained(stores, cast<StoreOp>(user)))
+      if (!isa<StoreOp>(user) ||
+          !llvm::is_contained(stores, cast<StoreOp>(user)))
         return false;
   for (auto st : stores) {
     auto v = st.getValue();
@@ -162,8 +170,8 @@ bool lowerStorage(FuncOp fn) {
 bool markKL3Descriptors(ModuleOp mod) {
   bool host = llvm::any_of(mod.getOps<FuncOp>(), [](FuncOp fn) {
     return fn.isPublic() && llvm::any_of(fn.getArgumentTypes(), [](Type t) {
-      return isa<TensorDescType>(t);
-    });
+             return isa<TensorDescType>(t);
+           });
   });
   if (!host)
     return false;
@@ -189,7 +197,11 @@ bool prepareKL3Storage(ModuleOp mod, bool sdnn) {
       changed |= lowerStorage(fn);
   }
   mod.walk([&](LoadOp ld) {
-    if (!ld->removeAttr(kDescRead) || sdnn || !ld.getMask() || !ld.getOther())
+    if (!ld->removeAttr(kDescRead) || !ld.getMask() || !ld.getOther())
+      return;
+    // SDNN short DMA leaves the tail untouched for i32 descriptor loads
+    // with constant zero padding. Keep the native fill for other types.
+    if (sdnn && !getElementTypeOrSelf(ld.getType()).isInteger(32))
       return;
     // A descriptor can read a short row and write a full one. Use the
     // predicate to guard memory and select the actual padding independently.
@@ -197,7 +209,8 @@ bool prepareKL3Storage(ModuleOp mod, bool sdnn) {
     ld.getOtherMutable().clear();
     OpBuilder b(ld);
     b.setInsertionPointAfter(ld);
-    auto value = arith::SelectOp::create(b, ld.getLoc(), ld.getMask(), ld.getResult(), fill);
+    auto value = arith::SelectOp::create(b, ld.getLoc(), ld.getMask(),
+                                         ld.getResult(), fill);
     ld.getResult().replaceAllUsesExcept(value.getResult(), value);
     changed = true;
   });
