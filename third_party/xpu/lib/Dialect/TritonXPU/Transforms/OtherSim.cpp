@@ -72,6 +72,21 @@ public:
       auto loc = gm2lmOp.getLoc();
       OpBuilder builder(gm2lmOp);
       if (auto other = gm2lmOp.getOther()) {
+        // Repeating the first slice only preserves a uniform fill. When
+        // other varies by lane, store the entire local value once. Index
+        // zero limits writes to the value extent in a reused allocation.
+        if (isa<RankedTensorType>(other.getType())) {
+          auto c = other.getDefiningOp<arith::ConstantOp>();
+          auto dense = c ? dyn_cast<DenseElementsAttr>(c.getValue())
+                         : DenseElementsAttr();
+          if (!dense || !dense.isSplat()) {
+            auto zero = builder.create<arith::ConstantIntOp>(loc, 0, 32);
+            builder.create<triton::xpu::StoreOp>(
+                loc, gm2lmOp.getBufPtr(), other, Value(), zero, -1, false,
+                Dtype::UNKNOWN, MemorySyncMode::SYNC);
+            return;
+          }
+        }
         Value extractOther = other;
         unsigned iterNum = 1;
         if (auto otherTy = dyn_cast<RankedTensorType>(other.getType())) {

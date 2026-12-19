@@ -2,6 +2,7 @@
 // TODO: Pass Description
 //===----------------------------------------------------------------------===//
 
+#include "PredicateDMALayout.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "triton/Analysis/NewAnalysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -1506,6 +1507,9 @@ public:
                    << *gm2lmOp << "\n");
         ++gm2lmNoLoadConsumer;
       }
+      // The exact i1 transfer stores a dense LM view even if the
+      // source GM addresses have a non-unit or zero stride.
+      applyDensePredicateLayout(gm2lmOp);
       if (!handwritten) {
         fixedStride = INT32_MIN;
         rowLen = -1;
