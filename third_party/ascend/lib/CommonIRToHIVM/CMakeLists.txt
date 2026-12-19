@@ -1,5 +1,6 @@
 add_triton_library(CommonIRToHIVM
   CommonIRToHIVM.cpp
+  SimdScope.cpp
   ReduceSumStrengthPass.cpp
 
   DEPENDS
@@ -8,6 +9,8 @@ add_triton_library(CommonIRToHIVM
   LINK_LIBS
   CommonIRIR
   BiShengIRHIVMDialect
+  MLIRAVEDialect
+  BiShengIRScopeDialect
   MLIRIR
   MLIRPass
   MLIRTransforms

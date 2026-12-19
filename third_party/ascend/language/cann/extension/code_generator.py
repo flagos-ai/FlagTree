@@ -150,6 +150,31 @@ def handle_scope_with(generator, node):
     from triton.compiler.code_generator import enter_sub_region, _is_triton_value, _is_triton_tensor
 
     context_expr = node.items[0].context_expr
+    if (len(context_expr.args) == 1 and isinstance(context_expr.args[0], ast.Constant)
+            and context_expr.args[0].value == "simd"):
+        if context_expr.keywords or node.items[0].optional_vars:
+            raise ValueError("tle.scope('simd') takes one mode and has no result")
+        options = generator.builder.options
+        if not options.compile_on_910_95 or options.compile_mode == "simt_only":
+            raise ValueError("tle.scope('simd') requires the Ascend 950 SIMD pipeline")
+        if getattr(generator, "_tle_simd_scope", False):
+            raise ValueError("cannot nest SIMD scopes")
+        if any(isinstance(stmt, ast.Return) for stmt in ast.walk(node)):
+            raise ValueError("return inside SIMD scope is unsupported")
+        scope_op = generator.builder.create_tile_simd_scope()
+        with enter_sub_region(generator) as (liveins, _):
+            generator.lscope = liveins.copy()
+            block = generator.builder.create_block_with_parent(scope_op.get_region(0), [])
+            generator.builder.set_insertion_point_to_start(block)
+            generator._tle_simd_scope = True
+            try:
+                generator.visit_compound_statement(node.body)
+                generator.builder.create_tile_simd_yield()
+                if liveins.keys() & generator.local_defs.keys():
+                    raise ValueError("SIMD local values cannot rebind outer names; use vstore")
+            finally:
+                generator._tle_simd_scope = False
+        return None
     scope_attrs = _extract_scope_attributes(context_expr)
 
     with enter_sub_region(generator) as sr:
