@@ -45,6 +45,10 @@ on:
       BACKEND:
         required: true
         default: 'tileir'
+      TRITON_SHIM:
+        description: 'Publish a metadata-only triton shim and make flagtree pin it'
+        type: boolean
+        default: true
       FLAGTREE_PYPI_KEY:
         required: false
   workflow_call:
@@ -73,6 +77,10 @@ on:
         type: string
         required: true
         default: 'tileir'
+      TRITON_SHIM:
+        type: boolean
+        required: false
+        default: true
       FLAGTREE_PYPI_KEY:
         type: string
         required: false
@@ -122,23 +130,46 @@ jobs:
           export TRITON_PTXAS_BLACKWELL_PATH="$PWD/third_party/nvidia/backend/bin/ptxas-blackwell"  # tileir3.6
           WHL_VER=${{ inputs.WHL_VER }}
           PYTHON_VER=${{ inputs.PYTHON_VER }}
-          export FLAGTREE_WHEEL_VERSION="${WHL_VER}+${FLAGTREE_BACKEND}${CHIP}${TRITON_VER}"
+          { export FLAGTREE_PYPI_KEY=${{ inputs.FLAGTREE_PYPI_KEY }}; } 2>/dev/null
+          # Names and versions come from the same code setup.py uses. The release
+          # key must be set first: it decides whether the commit hash is stamped.
+          export FLAGTREE_RELEASE_VERSION="${WHL_VER}"
+          export FLAGTREE_CHIP="${CHIP}"
+          # One switch for the shim: the pin in flagtree, the shim build and its upload.
+          export FLAGTREE_TRITON_SHIMS="${{ inputs.TRITON_SHIM }}"
+          FLAGTREE_WHEEL_NAME=$(python${PYTHON_VER} python/setup_tools/version.py --name)
+          FLAGTREE_WHEEL_VERSION=$(python${PYTHON_VER} python/setup_tools/version.py --version)
+          FLAGTREE_SHIM_VERSION=$(python${PYTHON_VER} python/setup_tools/version.py --shim-version)
+          export FLAGTREE_WHEEL_NAME FLAGTREE_WHEEL_VERSION FLAGTREE_SHIM_VERSION
 
           unset https_proxy http_proxy all_proxy
           RES="--index-url=https://resource.flagos.net/repository/flagos-pypi-hosted/simple"
-          if python${PYTHON_VER} -m pip download --no-deps "flagtree===${FLAGTREE_WHEEL_VERSION}" -d . $RES >/dev/null 2>&1; then
-            echo "❌ flagtree===${FLAGTREE_WHEEL_VERSION} already exists!"
+          if python${PYTHON_VER} -m pip download --no-deps "${FLAGTREE_WHEEL_NAME}===${FLAGTREE_WHEEL_VERSION}" -d . $RES >/dev/null 2>&1; then
+            echo "❌ ${FLAGTREE_WHEEL_NAME}===${FLAGTREE_WHEEL_VERSION} already exists!"
             exit 1
           else
-            echo "✅ flagtree===${FLAGTREE_WHEEL_VERSION} does not exist, proceed to build"
+            echo "✅ ${FLAGTREE_WHEEL_NAME}===${FLAGTREE_WHEEL_VERSION} does not exist, proceed to build"
           fi
+          # One shim serves every backend and release, so it is published by
+          # CD-Triton-Shim, not here. flagtree pins it exactly: uploading
+          # flagtree before the shim exists would put an unresolvable package on
+          # the index, so require it up front.
+          for REQ in $(python${PYTHON_VER} python/setup_tools/version.py --shim-requirements); do
+            if python${PYTHON_VER} -m pip download --no-deps "${REQ/==/===}" -d . $RES >/dev/null 2>&1; then
+              echo "✅ ${REQ} is published, flagtree may pin it"
+            else
+              echo "❌ ${REQ} is not on the index."
+              echo "   Run the CD-Triton-Shim workflow for this Triton version first,"
+              echo "   or dispatch this one with TRITON_SHIM=false."
+              exit 1
+            fi
+          done
           source ~/env.sh
 
           rm -rf ./build ./*.egg-info
-          { export FLAGTREE_PYPI_KEY=${{ inputs.FLAGTREE_PYPI_KEY }}; } 2>/dev/null
           # export TRITON_APPEND_CMAKE_ARGS="-DCMAKE_BUILD_TYPE=Release"
           MAX_JOBS=32 python${PYTHON_VER} setup.py bdist_wheel -d ~/dist-flagtree
-          env | grep -E '^(FLAGTREE_WHEEL_VERSION)=' >> $GITHUB_ENV || true
+          env | grep -E '^(FLAGTREE_WHEEL_NAME|FLAGTREE_WHEEL_VERSION|FLAGTREE_SHIM_VERSION|FLAGTREE_TRITON_SHIMS)=' >> $GITHUB_ENV || true
 
       - name: FlagTree push tag
         shell: bash
@@ -177,12 +208,20 @@ jobs:
         shell: bash
         run: |
           set -x
-          PLATFORM=${{ inputs.PLATFORM }}
           PYTHON_VER=${{ inputs.PYTHON_VER }}
           CP_VER=$(printf '%s' "$PYTHON_VER" | tr -d '.')
-          FLAGTREE_WHL="flagtree-${FLAGTREE_WHEEL_VERSION}-cp${CP_VER}-cp${CP_VER}-linux_${PLATFORM}.whl"
           pushd ~/dist-flagtree
-          twine check ${FLAGTREE_WHL}
+          shopt -s nullglob
+
+          # Match the wheel setuptools actually wrote instead of re-deriving its
+          # name: the abi/platform tags are not the same for every backend.
+          CANDIDATES=("${FLAGTREE_WHEEL_NAME}-${FLAGTREE_WHEEL_VERSION}-cp${CP_VER}-"*.whl)
+          if [ ${#CANDIDATES[@]} -ne 1 ]; then
+            echo "❌ expected one ${FLAGTREE_WHEEL_NAME}-${FLAGTREE_WHEEL_VERSION} cp${CP_VER} wheel, got: ${CANDIDATES[*]:-none}"
+            exit 1
+          fi
+          FLAGTREE_WHL="${CANDIDATES[0]}"
+          twine check "${FLAGTREE_WHL}"
           echo "Upload ${FLAGTREE_WHL}"
           bash upload_flagtree_whl.sh "${FLAGTREE_WHL}"
           popd
