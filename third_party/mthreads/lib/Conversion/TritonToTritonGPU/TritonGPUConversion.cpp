@@ -167,12 +167,22 @@ TritonGPUTypeConverter::TritonGPUTypeConverter(MLIRContext *context,
 }
 
 #ifdef __TLE__
+void TritonGPUTypeConverter::rememberBlockArgumentWarpCount(
+    BlockArgument argument) const {
+  originalBlockArgumentWarpCounts.try_emplace(argument, getNumWarps(argument));
+}
+
 int TritonGPUTypeConverter::getNumWarps(Value value) const {
   if (auto blockArg = dyn_cast<BlockArgument>(value)) {
     if (Block *owner = blockArg.getOwner()) {
       if (Region *region = owner->getParent())
         return lookupNumWarps(region);
     }
+    // With rollback enabled, dialect conversion may remap uses of arguments
+    // from a detached block. The replacement still belongs to its partition.
+    auto it = originalBlockArgumentWarpCounts.find(blockArg);
+    if (it != originalBlockArgumentWarpCounts.end())
+      return it->second;
   }
   if (Operation *op = value.getDefiningOp()) {
     if (std::optional<int> contextualNumWarps = maybeLookupNumWarps(op))
