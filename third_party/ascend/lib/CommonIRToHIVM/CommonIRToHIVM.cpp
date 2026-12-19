@@ -53,7 +53,6 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/PatternMatch.h"
-#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/DialectConversion.h"
@@ -1453,16 +1452,6 @@ struct CommonIRToHIVMPass
 
 void CommonIRToHIVMPass::runOnOperation() {
   auto module = getOperation();
-
-  // TritonToLinalg picks AIV for kernels without tt.dot. Native L1 MMAD
-  // also needs the Cube-capable ELF loader, including Cube-only kernels.
-  module.walk([](hivm::MmadL1Op op) {
-    if (auto func = op->getParentOfType<FunctionOpInterface>()) {
-      auto mode = func->getAttrOfType<StringAttr>("mix_mode");
-      if (mode && mode.getValue() == "aiv")
-        func->setAttr("mix_mode", StringAttr::get(op.getContext(), "mix"));
-    }
-  });
 
   // Use greedy rewrite to iteratively apply patterns to fixed point.
   // This avoids the type-conversion complexity of the dialect conversion

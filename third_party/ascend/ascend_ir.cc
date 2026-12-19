@@ -591,24 +591,6 @@ void init_ascend_ir(py::module &&m) {
              auto layout = AffineMapAttr::get(affineMap);
              return MemRefType::get(shape, elementType, layout, memorySpace);
            })
-      .def("create_mmad_l1",
-           [](AscendNPUIROpBuilder &self, Value a, Value b, Value acc,
-              Value init, int64_t m, int64_t k, int64_t n, bool transposeB) {
-             auto dim = [&](int64_t size) -> Value {
-               return self.create<arith::ConstantIndexOp>(size);
-             };
-             auto op = self.create<hivm::MmadL1Op>(
-                 TypeRange{acc.getType()}, a, b, init, dim(m), dim(k), dim(n),
-                 acc, Value(), UnitAttr(),
-                 transposeB ? self.getBuilder().getUnitAttr() : UnitAttr(),
-                 UnitAttr(), UnitAttr());
-             // Real M/K/N dimensions are already provided explicitly above;
-             // mark the op so BiShengIR NormalizeMatmul does not re-infer them
-             // from subviewed or reused L1 allocations.
-             op->setAttr("already_set_real_mkn",
-                         self.getBuilder().getUnitAttr());
-             return op.getResult(0);
-           })
       .def("create_fixpipe",
            [](AscendNPUIROpBuilder &self, Value src, py::object dst_obj,
               hivm::FixpipeDMAMode dma_mode,
