@@ -1,4 +1,5 @@
 #include "triton/Analysis/Allocation.h"
+#include "triton/Analysis/ReductionScratch.h"
 #include "triton/Conversion/TritonGPUToLLVM/AllocateSharedMemoryUtility.h"
 #include "triton/Conversion/TritonXPUToLLVM/Passes.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
@@ -15,9 +16,7 @@ namespace {
 
 unsigned getXPUAllocationAnalysisScratchSize(Operation *op) {
   if (auto reduceOp = dyn_cast<triton::xpu::ReduceOp>(op)) {
-    auto srcTy = cast<RankedTensorType>(reduceOp.getOperands()[0].getType());
-    auto smemShape = convertType<unsigned>(srcTy.getShape());
-    smemShape[reduceOp.getAxis()] = 64;
+    auto smemShape = triton::xpu::getReductionScratchShape(reduceOp);
 
     unsigned bytesPerElem = 0;
     for (const auto &ty : reduceOp.getElementTypes()) {

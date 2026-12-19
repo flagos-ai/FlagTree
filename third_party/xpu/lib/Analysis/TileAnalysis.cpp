@@ -223,26 +223,26 @@ void getBlockRegPressure(ModuleOp m, Operation *insertPt, RegPressure &p) {
 //===----------------------------------------------------------------------===//
 
 bool vectorFitsRoot(Type rootOpTy) {
-  // A TLE store root arrives unencoded (see `withTLEDefaultEncoding`); both
-  // questions below -- the per-core count and `sizePerCore[0]` -- need an
-  // encoding to read, and the cast on the next line is unconditional.
   rootOpTy = withTLEDefaultEncoding(rootOpTy);
-  auto rowsPerCore = 1;
-  if (auto rootOpTensorTy = mlir::dyn_cast<RankedTensorType>(rootOpTy)) {
-    auto rank = rootOpTensorTy.getShape().size();
-    if (rank > 1) {
-      rowsPerCore = mlir::cast<triton::xpu::ClusterLayoutAttr>(
-                        rootOpTensorTy.getEncoding())
-                        .getSizePerCore()[0];
+  Type elemTy = getElementTypeOrSelf(getElementTypeOrSelf(rootOpTy));
+  unsigned width = getVectorWidth(elemTy);
+  unsigned columns = getTotalElemsPerThread(rootOpTy);
+  if (auto tensor = dyn_cast<RankedTensorType>(rootOpTy)) {
+    if (tensor.getRank() > 1) {
+      auto layout = dyn_cast<ClusterLayoutAttr>(tensor.getEncoding());
+      if (!layout)
+        return false;
+      // Vectors pack the last dimension. Additional rows do not supply
+      // contiguous columns, even if the total per-core count fits a vector.
+      columns =
+          getElemsPerThread(layout, tensor.getShape(), tensor.getElementType())
+              .back();
+      unsigned span = layout.getSizePerCore().back();
+      if (span < width || span % width != 0)
+        return false;
     }
   }
-
-  unsigned numElems = getTotalElemsPerThread(rootOpTy) / rowsPerCore;
-  Type vecTy = getElementTypeOrSelf(rootOpTy);
-  Type elemTy = getElementTypeOrSelf(vecTy);
-  auto vectorWidth = getVectorWidth(elemTy);
-  return numElems >= vectorWidth && numElems % vectorWidth == 0 &&
-         vectorizedTyValid(elemTy);
+  return vectorizedTyValid(elemTy) && columns >= width && columns % width == 0;
 }
 
 bool vectorFitsScanOperand(triton::xpu::ScanOp scanOp, Type operandTy) {
@@ -271,6 +271,10 @@ bool vectorFitsReduceOperand(triton::xpu::ReduceOp redOp, Type operandTy) {
   auto axis = redOp.getAxis();
 
   if (auto operandTensorTy = dyn_cast<RankedTensorType>(operandTy)) {
+    // The lowering horizontally combines vector lanes. For a reduction on
+    // another axis those lanes are distinct output columns.
+    if (axis != operandTensorTy.getRank() - 1)
+      return false;
     auto operandShape = operandTensorTy.getShape();
     numElems = operandShape[axis];
   }
