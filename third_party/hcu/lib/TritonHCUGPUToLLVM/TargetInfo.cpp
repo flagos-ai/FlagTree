@@ -646,6 +646,9 @@ bool TargetInfo::requiresAliasInfoForAsyncOps() const {
 bool TargetInfo::supportsDirectToLdsLoadBitWidth(int bitWidth) const {
   switch (getISAFamily()) {
   case ISAFamily::CDNA3:
+    // gfx938 supports a dwordx4 direct-to-LDS transfer per lane.
+    if (getArch() == "gfx938" && bitWidth == 128)
+      return true;
     // Disable 8 and 16 bits because they get extended to 32 bit.
     return llvm::is_contained({32, /*16, 8*/}, bitWidth);
   case ISAFamily::CDNA4:
