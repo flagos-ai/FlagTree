@@ -1243,14 +1243,14 @@ class MUSABackend(BaseBackend):
         emu_tf32 = capability >= 31
 
         # Keep the source pointer DAG visible in TTIR, just like the device
-        # remote path. Fuse node transfers only at the TTIR -> TTGIR boundary,
+        # remote path. Fuse remote transfers only at the TTIR -> TTGIR boundary,
         # while pointer provenance and original argument ordinals are intact.
         # mthreads builds expose this under mthreads.tle (no standalone tle plugin).
         tle_mod = getattr(mthreads, "tle", None)
         if tle_mod is not None and hasattr(tle_mod, "passes"):
-            tle_mod.passes.add_fuse_node_remote_transfers(pm)
+            tle_mod.passes.add_fuse_remote_transfers(pm)
             # flagtree tle distributed: after fuse, prepend lite device_comm/mem
-            # params while node-transfer bindings still use pre-shift arg indices.
+            # params while remote transfer bindings still use pre-shift arg indices.
             if (DistributedRtContext().is_lite_mode and hasattr(tle_mod.passes, "add_params_for_distribution")):
                 tle_mod.passes.add_params_for_distribution(pm)
 
@@ -1333,7 +1333,7 @@ class MUSABackend(BaseBackend):
             mthreads.passes.ttgpuir.add_tle_finalize_explicit_layouts(pm)
         pm.run(mod, "make_ttgir")
         metadata["uses_sqmma"] = _module_uses_sqmma(mod)
-        metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
+        metadata["tle_remote_buffer_bindings"] = mod.get_operation().get_str_attr("tle.remote_buffer_bindings") or ""
         # launch_cooperative_grid may be toggled during frontend mesh/barrier
         # lowering; refresh metadata like nvidia so the launcher sees False on
         # MUSA (supports_cooperative_grid=False).
