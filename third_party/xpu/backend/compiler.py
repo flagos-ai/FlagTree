@@ -961,6 +961,8 @@ class XPUBackend(BaseBackend):
         # CodeGenerator turns this attribute into a constant of the argument's
         # own integer type, which is what lets the stride analyses see the 1.
         ret = BaseBackend.parse_attr(desc)
+        if desc == "N":
+            ret += [["tt.xpu_padding_nan", 1]]
         if "E" in desc:
             ret += [["tt.equal_to_1", 1]]
         return ret

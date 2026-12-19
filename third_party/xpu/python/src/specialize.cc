@@ -285,6 +285,16 @@ std::pair<py::object, py::object> specialize_tensordesc(PyObject *arg,
   if (!type_str_result)
     return {};
 
+  // The cluster kernel ABI carries a base pointer for a descriptor. Specialize
+  // on NaN padding so the compiler can select the GM-to-LM tail fill without
+  // adding a runtime argument. SDNN continues to consume its runtime flag.
+  if (!has_layout) {
+    auto padding = from_new_ref(PyObject_GetAttrString(arg, "padding"));
+    if (!padding)
+      return {};
+    if (PyUnicode_CompareWithASCIIString(padding.ptr(), "nan") == 0)
+      return {std::move(type_str_result), py::str("N")};
+  }
   return {std::move(type_str_result), py::none()};
 }
 
