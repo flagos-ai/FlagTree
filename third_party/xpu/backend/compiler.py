@@ -832,6 +832,15 @@ class XPUBackend(BaseBackend):
         # We get the name at the last possible step to accomodate `triton.compile`
         # on user-provided LLVM
         metadata["name"] = xpu.llvm.get_kernel_name(mod)
+        name = metadata["name"]
+        encoded = name.encode("utf-8")
+        if len(encoded) > 128:
+            # Leave room for ELF tool suffixes and keep equal prefixes distinct.
+            digest = hashlib.sha256(encoded).hexdigest()
+            prefix = re.sub(r"[^a-zA-Z0-9_]", "_", name[:128 - len(digest) - 1])
+            compact_name = f"{prefix}_{digest}"
+            xpu.llvm.rename_defined_function(mod, name, compact_name)
+            metadata.update(name=compact_name, original_name=name)
         # print(f'metadata[name] = {metadata["name"]}')
 
         # Must go through the LLVM 22 -> 19 text-downgrade path; do NOT use the
