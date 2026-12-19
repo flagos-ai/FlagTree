@@ -4463,6 +4463,23 @@ planTileSegmentsLegacy(ConversionPatternRewriter &rewriter, Location loc,
 /// mask 6 (SM|GM) needlessly drains the LM channel too.
 static int32_t tleFenceMask(bool isSM) { return isSM ? 2 : 1; }
 
+// KL3 TLE DMA uses a GM base pointer. The descriptor extents and strides
+// are separate operands of each copy, including for in-kernel descriptors.
+struct XPUMakeTensorDescOpConversion
+    : public ConvertOpToLLVMPattern<triton::MakeTensorDescOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(triton::MakeTensorDescOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (adaptor.getBase().getType() !=
+        getTypeConverter()->convertType(op.getType()))
+      return rewriter.notifyMatchFailure(op, "expected a global memory base");
+    rewriter.replaceOp(op, adaptor.getBase());
+    return success();
+  }
+};
+
 /// Lower triton_xpu.tle_copy_g2l to GM2LM DMA instruction.
 struct XPUTLECopyG2LOpConversion
     : public ConvertOpToLLVMPattern<triton::xpu::TLECopyGlobalToLocalOp>,
@@ -5995,6 +6012,7 @@ void mlir::triton::xpu::populateLoadStoreOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, const TargetInfo &targetInfo,
     RewritePatternSet &patterns, ModuleAxisInfoAnalysis &axisInfoAnalysis,
     PatternBenefit benefit) {
+  patterns.add<XPUMakeTensorDescOpConversion>(typeConverter, benefit);
   patterns.add<XPULoadOpConversion, XPUStoreOpConversion, XPUAllocaOpConversion,
                XPULoadScalarIndexedOpConversion, XPUStageSMOpConversion,
                XPUGM2LMMaskOpConversion, XPULM2GMMaskOpConversion,
