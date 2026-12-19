@@ -899,13 +899,14 @@ class HIPBackend(BaseBackend):
         # DTK's clang-18 does not parse the `errnomem` argument attribute that
         # a newer LLVM emits on memory intrinsics.
         kernel_ir = re.sub(r",\s*errnomem:\s*\w+", "", kernel_ir)
-        # Prefer dcc for tle.raw when IR has no buffer.rsrc (dcc rejects that intrinsic).
+        # Keep buffer-resource IR on DTK clang when a kernel also uses tle.raw
+        # (dcc rejects addrspace(8) buffer descriptors).
         # dcc also cannot assemble the HCU-specific intrinsics (`llvm.hcu.*`) a raw
         # region emits, so those go to clang.
         # Path follows FlagTree/DTK layout: {ROCM_PATH|/opt/dtk}/dcc/bin/dcc
         dcc = Path(HIPBackend.path_to_rocm()) / "dcc" / "bin" / "dcc"
-        use_dcc = (bool(metadata.get("hcu_tle_raw")) and dcc.is_file()
-                   and "llvm.amdgcn.make.buffer.rsrc" not in kernel_ir and "llvm.hcu." not in kernel_ir)
+        use_dcc = (bool(metadata.get("hcu_tle_raw")) and dcc.is_file() and "ptr addrspace(8)" not in kernel_ir
+                   and "llvm.hcu." not in kernel_ir)
         metadata["hcu_raw_dcc"] = use_dcc
         try:
             with tempfile.NamedTemporaryFile(mode='w', suffix=".ll", delete=False) as f:
