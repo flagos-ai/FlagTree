@@ -16,6 +16,13 @@ add_mlir_library(TritonXPUAnalysis
   ../VectorizabilityAnalysis.cpp
 
   DEPENDS
+  # Utility and tiling headers also use the core and GPU IR declarations.
+  TritonTableGen
+  TritonGPUTableGen
+  TritonGPUAttrDefsIncGen
+  TritonGPUCTAAttrIncGen
+  TritonGPUTypeInterfacesIncGen
+  TritonGPUOpInterfacesIncGen
   # Dialect.h includes the XPU attribute-interface declarations.
   TritonXPUAttrDefsIncGen
   TritonXPUTableGen
