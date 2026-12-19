@@ -390,6 +390,10 @@ class XPUBackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         passes.ttir.add_loop_aware_cse(pm)
+        if opt.arch == 3 and metadata["is_sdnn"] and not metadata["is_tle"]:
+            if xpu.canonicalize_kl3_activations(mod):
+                passes.common.add_canonicalizer(pm)
+                passes.common.add_cse(pm)
         if metadata["is_tle"]:
             if metadata["flagcx_implicit_args"]:
                 xpu.passes.ttxpuir.add_params_for_distribution(pm)
@@ -635,6 +639,10 @@ class XPUBackend(BaseBackend):
                 "math.log": np.log,
                 "math.rsqrt": lambda x: 1.0 / np.sqrt(x),
                 "tt.gelu": np_gelu,
+                # The KL3 sigmoid evaluates (1 + tanh(x/2)) / 2.
+                "tt.sigmoid": np.tanh,
+                "tt.tanh": np.tanh,
+                "tt.silu": lambda x: x / (1.0 + np.exp(-x)),
             }[fn]
             dtype = {0: np.float32, 1: np.float16}[dtype]
             table = [0.0] * size * 2
@@ -674,7 +682,7 @@ class XPUBackend(BaseBackend):
 
         lut_info_str = ""
         for fn, info in lut_info.items():
-            lut_info_str += f"{fn}-{info.dtype}-{info.mode}-{info.size}-{info.min},"
+            lut_info_str += f"{fn}-{info.dtype}-{info.mode}-{info.size}-{info.min}-{info.interval},"
         key = hashlib.sha256(lut_info_str.encode()).hexdigest()
         name = "ewtable.dat"
         cache = get_cache_manager(key)

@@ -509,7 +509,13 @@ extern void defineGetLutInfo(py::module &m);
 // `undefined symbol: flagtree_private_abi_is_registered`.
 extern "C" bool flagtree_private_abi_is_registered(const char *name);
 
+namespace mlir::triton {
+bool canonicalizeKL3Activations(ModuleOp);
+} // namespace mlir::triton
+
 void init_triton_xpu(py::module &&m) {
+  m.def("canonicalize_kl3_activations",
+        &mlir::triton::canonicalizeKL3Activations);
   m.doc() = "Python bindings to the XPU Triton backend";
 
   auto passes = m.def_submodule("passes");

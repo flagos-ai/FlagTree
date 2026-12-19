@@ -484,6 +484,12 @@ class TritonSemantic(Generic[TensorTy]):
         input_sca_ty = input.type.scalar
         if input_sca_ty.is_ptr():
             raise ValueError("wrong type argument to unary minus (" + input_sca_ty.__repr__() + ")")
+        # Only the KL3 SDNN FP32 activation path needs a signed multiply.
+        # Keep the sign of a shared -x even when exp(-x) is folded into SiLU.
+        opts = self.builder.options
+        if (getattr(opts, "arch", None) == 3 and input_sca_ty == tl.float32
+                and (getattr(opts, "is_sdnn", False) or getattr(opts, "resource_kind", None) == "sdnn")):
+            return self.mul(input, self.scalar_constant(-1., input_sca_ty), True)
         _0 = self.tensor(self.builder.get_null_value(input_sca_ty.to_ir(self.builder)), input_sca_ty)
         return self.sub(_0, input, True)
 
