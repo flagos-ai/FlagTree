@@ -290,6 +290,15 @@ class XPUOptions:
 class XPUBackend(BaseBackend):
 
     def __init__(self, target: GPUTarget) -> None:
+        # The P800 Torch CUDA compatibility layer advertises SM86 to Inductor.
+        # Resolve that facade only when compiling with the active P800 driver.
+        if target == GPUTarget("cuda", 86, 32):
+            from triton.runtime import driver
+            from .driver import XPUDriver, _torch
+            if _torch is not None and _torch.cuda.is_available() and isinstance(driver.active, XPUDriver):
+                actual = driver.active.get_current_target()
+                if actual.arch == 3 and actual.warp_size == 1:
+                    target = actual
         super().__init__(target)
         assert isinstance(target.arch, int)
         self.binary_ext = "xpubin"
