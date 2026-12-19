@@ -218,12 +218,25 @@ class MACAOptions:
     arch: str = None
     instrumentation_mode: str = ""
     # MACA: new args
+    # pipeline="flagtree" selects the FlagTree TTGIR pipeliner; other values
+    # keep the MACA pipelines ("basic" by default).
     pipeline: str = "basic"
     scenario: str = ""
     pipeline_load_num: int = -1
     inner_stages: Tuple[int, int] = field(default_factory=lambda: (0, 0))
+    # flagtree load pipeline: per-kernel switches of the two pipelining
+    # options, settable from a launch keyword or a triton.Config like
+    # num_stages. They act on the FlagTree pipeline (pipeline="flagtree").
+    # Same fields and defaults as the NVIDIA (CUDAOptions) and PPU
+    # (HGGCOptions) backends, so operator-side rules that key off them keep
+    # working across backends.
+    pipeline_index_prefetch: bool = True
+    pipeline_merge_loads: str = "all"
 
     def __post_init__(self):
+        if self.pipeline_merge_loads not in ("off", "all", "any"):
+            raise ValueError(f"pipeline_merge_loads must be 'off', 'all' or 'any', "
+                             f"got {self.pipeline_merge_loads!r}")
         default_libdir = os.getenv("MACA_PATH") + '/lib'
         ext_default_libdir = Path(__file__).parent / 'lib'
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
@@ -346,8 +359,8 @@ class MACABackend(BaseBackend):
         inner_stages = opt.inner_stages
         if len(inner_stages) != 2:
             assert False, "len(inner_stages) must be equal to 2, please check config."
-        use_opt_maca_mma = True
-        use_opt_maca_mma = (opt.pipeline != "" and not os.getenv("TRITON_DISABLE_MACA_OPT_MMA"))
+        use_flagtree_pipeline = opt.pipeline == "flagtree"
+        use_opt_maca_mma = opt.pipeline not in ("", "flagtree") and not os.getenv("TRITON_DISABLE_MACA_OPT_MMA")
         # TTIR -> TTGIR
         pm = ir.pass_manager(mod.context)
         dump_enabled = pm.enable_debug()
@@ -395,7 +408,12 @@ class MACABackend(BaseBackend):
         passes.common.add_canonicalizer(pm)
         if capability // 10 >= 8:
             passes.ttgpuir.add_combine_tensor_select_and_if(pm)
-            if use_opt_maca_mma:
+            if use_flagtree_pipeline:
+                # flagtree pipeline enhance
+                MACABackend._add_assign_latencies(pm, opt)
+                passes.ttgpuir.add_schedule_loops(pm)
+                passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled, register_prefetch=True)
+            elif use_opt_maca_mma:
                 if opt.pipeline == "basic":
                     metax.passes.ttgpuir.add_pipeline_maca(pm, opt.num_stages, opt.pipeline_load_num, fullstage, False)
                 else:
@@ -426,6 +444,34 @@ class MACABackend(BaseBackend):
             passes.commonir.add_clear_layout_hints(pm)
         pm.run(mod, 'make_ttgir')
         return mod
+
+    # begin flagtree pipeline enhance
+    @staticmethod
+    def _add_assign_latencies(pm, opt):
+        """assign_latencies, then the merge of the duplicate loads, with the FlagTree switches.
+
+        FLAGTREE_PIPELINE_ENHANCE=0 keeps the upstream index-prefetch rule and
+        skips the load merge whatever a kernel passes; the register prefetch
+        of pipeline="flagtree" is not affected. The knob does not reach the
+        operator side: the fields stay on MACAOptions, so a launch rule that
+        keys off them keeps applying. The two fields keep the defaults of the
+        NVIDIA and PPU backends, so the index prefetch stays the upstream one
+        unless a kernel asks for False, while the merge runs by default.
+
+        A build without __FLAGTREE_PIPELINE_ENHANCE__ only has the upstream
+        passes, so the merge is skipped and the per-kernel fields have no
+        effect there. add_pipeline() needs no such branch: it takes the same
+        arguments with and without the macro.
+        """
+        if not hasattr(passes.ttgpuir, "add_merge_duplicate_loads"):
+            passes.ttgpuir.add_assign_latencies(pm, opt.num_stages)
+            return
+        enhance = knobs.metax.pipeline_enhance
+        passes.ttgpuir.add_assign_latencies(pm, opt.num_stages, (not enhance) or opt.pipeline_index_prefetch)
+        if enhance and opt.pipeline_merge_loads != "off":
+            passes.ttgpuir.add_merge_duplicate_loads(pm, opt.pipeline_merge_loads)
+
+    # end flagtree pipeline enhance
 
     def gluon_to_ttgir(self, src, metadata, options, capability):
         mod = src

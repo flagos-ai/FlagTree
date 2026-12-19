@@ -72,10 +72,42 @@ void init_triton_passes_ttgpuir(py::module &&m) {
                      createTritonGPUOptimizeThreadLocality);
   ADD_PASS_OPTION_WRAPPER_1("add_hoist_tmem_alloc",
                             createTritonGPUHoistTMEMAlloc, bool);
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+  m.def(
+      "add_assign_latencies",
+      [](PassManager &pm, int numStages, bool prefetchIndexLoads) {
+        TritonGPUAssignLatenciesOptions options;
+        options.numStages = numStages;
+        options.prefetchIndexLoads = prefetchIndexLoads;
+        pm.addPass(createTritonGPUAssignLatencies(options));
+      },
+      py::arg("pm"), py::arg("num_stages"),
+      py::arg("prefetch_index_loads") = true);
+  m.def(
+      "add_merge_duplicate_loads",
+      [](PassManager &pm, const std::string &mode) {
+        TritonGPUMergeDuplicateLoadsOptions options;
+        options.mode = mode;
+        pm.addPass(createTritonGPUMergeDuplicateLoads(options));
+      },
+      py::arg("pm"), py::arg("mode") = "all");
+#else  // __FLAGTREE_PIPELINE_ENHANCE__
   ADD_PASS_OPTION_WRAPPER_1("add_assign_latencies",
                             createTritonGPUAssignLatencies, int);
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   ADD_PASS_WRAPPER_0("add_schedule_loops", createTritonGPUScheduleLoops);
-  ADD_PASS_OPTION_WRAPPER_2("add_pipeline", createTritonGPUPipeline, int, bool);
+  m.def(
+      "add_pipeline",
+      [](PassManager &pm, int numStages, bool dumpEnabled,
+         bool registerPrefetch) {
+        TritonGPUPipelineOptions options;
+        options.numStages = numStages;
+        options.dumpIntermediateSteps = dumpEnabled;
+        options.registerPrefetch = registerPrefetch;
+        pm.addPass(createTritonGPUPipeline(options));
+      },
+      py::arg("pm"), py::arg("num_stages"), py::arg("dump_enabled"),
+      py::arg("register_prefetch") = false);
   ADD_PASS_OPTION_WRAPPER_1("add_warp_specialize",
                             createTritonGPUAutomaticWarpSpecialization, int);
   ADD_PASS_WRAPPER_0("add_prefetch", createTritonGPUPrefetch);
