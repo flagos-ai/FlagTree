@@ -947,6 +947,16 @@ public:
             }
             if (auto andIOp =
                     dyn_cast<mlir::arith::AndIOp>(mask.getDefiningOp())) {
+              // A periodic lane filter can leave holes before the row end.
+              // A single transfer length cannot represent that intersection.
+              auto periodic = [](Value v) {
+                return findDefOpBwd<mlir::arith::RemSIOp>(v) ||
+                       findDefOpBwd<mlir::arith::RemUIOp>(v);
+              };
+              if (!this->isUseMaskZero &&
+                  isa<triton::xpu::GM2LMOp, triton::xpu::LM2GMOp>(user) &&
+                  (periodic(andIOp.getLhs()) || periodic(andIOp.getRhs())))
+                continue;
               if (isFindUserOp(cmpiOp, andIOp.getLhs().getDefiningOp())) {
                 if (auto cmpiOpDef =
                         findDefOpBwd<triton::ExpandDimsOp>(andIOp.getLhs())) {
@@ -981,6 +991,45 @@ public:
         }
       }
     });
+
+    // A tuple reduction must see contributions from every core. Branching
+    // on lane zero of a tail predicate skips the entire combine on a core
+    // with no active input. Keep the original per-lane predicates (including
+    // the tail of a row/column AND) on its DMA operations instead. Do
+    // this before changing the mask to a suffix length, while the load's
+    // other value and the store predicate are still available.
+    if (!this->isUseMaskZero) {
+      SmallVector<Operation *> keep;
+      for (Operation *cmp : cmpiOps) {
+        for (Operation *op = cmp->getNextNode(); op; op = op->getNextNode()) {
+          WalkResult result = op->walk([&](triton::xpu::ReduceOp r) {
+            if (r.getNumResults() < 2)
+              return WalkResult::advance();
+            // A vector row bound guards the output DMA for unassigned
+            // rows. A scalar predicate instead belongs to the whole
+            // program. Keep it in the per-lane mask so an inner tail can
+            // forward all components of its loop-carried state.
+            auto pred = dyn_cast<RankedTensorType>(cmp->getResult(0).getType());
+            auto input = dyn_cast<RankedTensorType>(r.getOperand(0).getType());
+            if (pred && input && pred.hasStaticShape() &&
+                pred.getNumElements() > 1 &&
+                pred.getRank() == input.getRank() &&
+                r.getAxis() < pred.getRank() &&
+                pred.getDimSize(r.getAxis()) == 1)
+              return WalkResult::advance();
+            return WalkResult::interrupt();
+          });
+          if (result.wasInterrupted()) {
+            keep.push_back(cmp);
+            break;
+          }
+        }
+      }
+      for (Operation *cmp : keep) {
+        cmpiOps.remove(cmp);
+        maskUsersMap.erase(cmp);
+      }
+    }
 
     // Step 2 Replace the mask of LoadOp/StoreOp
     for (const auto &pair : maskUsersMap) {

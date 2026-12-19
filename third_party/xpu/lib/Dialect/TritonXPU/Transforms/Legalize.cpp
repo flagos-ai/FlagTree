@@ -893,6 +893,7 @@ struct SliceLoopCtx {
   OpBuilder &builder;
   Value idx;
   Value upper;
+  llvm::DenseMap<Operation *, unsigned> columnPrefixes{};
 
   // The sliced replacements of every tt.make_range this lowering rewrote,
   // grouped by the range's (start, end). splitSharedMakeRanges() clones a
@@ -1814,6 +1815,29 @@ struct SliceLoopCtx {
 
   void handleScanInLoop(triton::ScanOp scanOp, bool isInner,
                         SetVector<Operation *> &toErase) {
+    if (auto it = columnPrefixes.find(scanOp); it != columnPrefixes.end()) {
+      // This slice has one row. The first row is already its own prefix,
+      // including for min/max where zero would be the wrong identity.
+      auto loop = cast<scf::ForOp>(scanOp->getParentOp());
+      Value prior = loop.getRegionIterArg(it->second);
+      Value input = scanOp.getSrcs().front();
+      Block &combine = scanOp.getCombineOp().front();
+      OpBuilder b(scanOp);
+      IRMapping mapping;
+      mapping.map(combine.getArgument(0), prior);
+      mapping.map(combine.getArgument(1), input);
+      Operation *next = b.clone(combine.front(), mapping);
+      next->getResult(0).setType(input.getType());
+      Value first =
+          b.create<arith::CmpIOp>(scanOp.getLoc(), arith::CmpIPredicate::eq,
+                                  loop.getInductionVar(), loop.getLowerBound());
+      Value prefix = b.create<arith::SelectOp>(scanOp.getLoc(), first, input,
+                                               next->getResult(0));
+      loop.getBody()->getTerminator()->setOperand(it->second, prefix);
+      scanOp->getResult(0).replaceAllUsesWith(prefix);
+      toErase.insert(scanOp);
+      return;
+    }
     rewriteScanInRegion(scanOp, isInner, &toErase);
   }
 
@@ -4065,6 +4089,36 @@ mlir::triton::ReduceOp OpTree::findFlipBroadcastReduce() {
   return {};
 }
 
+// A forward scan sliced into complete single rows needs one running
+// prefix per column. Only lift pure binary arithmetic on one tensor.
+static RankedTensorType singleRowScanType(triton::ScanOp scan,
+                                          llvm::SmallVector<size_t> counts) {
+  if (!scan || scan.getAxis() != 0 || scan.getReverse() ||
+      scan.getNumResults() != 1 || counts.size() != 2 || counts[0] <= 1 ||
+      counts[1] != 1)
+    return {};
+  auto ty = dyn_cast<RankedTensorType>(scan->getResult(0).getType());
+  if (!ty || ty.getRank() != 2 || !ty.hasStaticShape() ||
+      ty.getDimSize(0) != static_cast<int64_t>(counts[0]))
+    return {};
+  Block &body = scan.getCombineOp().front();
+  if (!llvm::hasSingleElement(body.without_terminator()))
+    return {};
+  Operation &op = body.front();
+  if (!op.hasTrait<OpTrait::Elementwise>() ||
+      op.getName().getDialectNamespace() != "arith" ||
+      op.getNumResults() != 1 || op.getNumOperands() != 2 ||
+      op.getResult(0).getType() != ty.getElementType() ||
+      op.getOperand(0) != body.getArgument(0) ||
+      op.getOperand(1) != body.getArgument(1) ||
+      body.getTerminator()->getOperand(0) != op.getResult(0))
+    return {};
+  auto sliced = cast<RankedTensorType>(getSlicedType(ty, counts, false));
+  if (sliced.getDimSize(0) != 1 || sliced.getDimSize(1) != ty.getDimSize(1))
+    return {};
+  return sliced;
+}
+
 void OpTree::lowerSlicingLoop() {
   // Flip detection: when the tree's scan -- or a reduce whose total is needed
   // per source iteration -- executes inside a host scf.for that is itself a
@@ -4141,6 +4195,19 @@ void OpTree::lowerSlicingLoop() {
     foldedInits.push_back(builder.create<mlir::arith::ConstantOp>(
         loc, carryTy, cast<mlir::TypedAttr>(builder.getZeroAttr(carryTy))));
   }
+  llvm::DenseMap<Operation *, unsigned> columnPrefixes;
+  for (Operation *candidate : slicingOps_) {
+    auto ty =
+        singleRowScanType(dyn_cast<triton::ScanOp>(candidate), iterCount_);
+    if (!ty)
+      continue;
+    auto zero = builder.getZeroAttr(ty.getElementType());
+    if (!zero)
+      continue;
+    columnPrefixes[candidate] = foldedInits.size();
+    foldedInits.push_back(builder.create<arith::ConstantOp>(
+        loc, ty, DenseElementsAttr::get(ty, cast<TypedAttr>(zero))));
+  }
   auto forLoopOp =
       builder.create<scf::ForOp>(loc, low, upper, step, foldedInits);
   if (!foldedInits.empty()) {
@@ -4167,6 +4234,7 @@ void OpTree::lowerSlicingLoop() {
                    builder,
                    idx,
                    upper};
+  ctx.columnPrefixes = std::move(columnPrefixes);
   ctx.lower(yieldOp);
 
   // Hand the complete reduction back as the loop result. lower() has replaced
