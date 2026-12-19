@@ -56,6 +56,7 @@ def handle_editable_install_mode(is_editable=True):
 # CANN package, so the pin is selected by the CANN version on the build machine.
 ASCEND_NPU_IR_PINS = {
     "9.1.0": ("tle-3.5.x-cann9.1.0-dev", "3545d1cba9b1bdd3cb300724d4626282ad1679ee"),
+    "9.2.1": ("tle-3.5.x-cann9.1.0-dev", "3545d1cba9b1bdd3cb300724d4626282ad1679ee"),
 }
 ASCEND_NPU_IR_DEFAULT_PIN = ("tle-3.5.x-cann9.0.0-dev", "a205c957")
 
@@ -69,7 +70,10 @@ def get_cann_version():
         ascend_roots.append(Path(os.environ["ASCEND_HOME_PATH"]))
     ascend_roots.append(Path("/usr/local/Ascend/ascend-toolkit/latest"))
     for root in ascend_roots:
-        info_path = root / f"{arch}-linux" / "ascend_toolkit_install.info"
+        info_dir = root / f"{arch}-linux"
+        info_path = info_dir / "ascend_toolkit_install.info"
+        if not info_path.exists():
+            info_path = info_dir / "ascend_all_cann_install.info"
         try:
             for line in info_path.read_text().splitlines():
                 if line.startswith("version="):

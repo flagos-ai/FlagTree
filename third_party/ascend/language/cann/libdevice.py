@@ -22,7 +22,7 @@ from math import pi as math_pi
 from triton.language import core, math, semantic
 from triton._C.libtriton import ir
 from triton.runtime.jit import jit
-from triton.backends.ascend.utils import get_ascend_arch_from_env, triton_enable_libdevice_simt
+from triton.backends.ascend.utils import is_ascend_910b_arch, triton_enable_libdevice_simt
 from triton.tools.get_ascend_devices import is_compile_on_910_95
 import triton
 
@@ -962,43 +962,43 @@ def copysign(arg0: core.tensor, arg1: core.tensor, _semantic=None):
         return _semantic.where(is_negative, neg_magnitude, magnitude)
 
 
-if get_ascend_arch_from_env() == "Ascend910_9589":
-    # if we have hardware support
-    @core.extern
-    def rint(arg0, _semantic=None):
-        return core.extern_elementwise(
-            "", "", [arg0], {
-                (core.dtype("fp32"), ): ("__hmf_rint", core.dtype("fp32")),
-                (core.dtype("fp16"), ): ("__hmf_rint", core.dtype("fp16")),
-                (core.dtype("bf16"), ): ("__hmf_rint", core.dtype("bf16")),
-            }, is_pure=True, _semantic=_semantic)
-else:
+@core.builtin
+@math._check_dtype(dtypes=["fp16", "fp32", "bf16"])
+@math._add_math_1arg_docstr("rint")
+def rint(arg0: core.tensor, _semantic=None):
+    from triton.runtime.interpreter import InterpreterBuilder
 
-    @core.builtin
-    @math._check_dtype(dtypes=["fp16", "fp32", "bf16"])
-    @math._add_math_1arg_docstr("rint")
-    def rint(arg0: core.tensor, _semantic=None):
-        arg0 = _semantic.to_tensor(arg0)
+    arg0 = _semantic.to_tensor(arg0)
+    builder = _semantic.builder
+    arch = builder.options.arch
+    if arg0.dtype in (core.float16, core.bfloat16, core.float32) and (
+            isinstance(builder, InterpreterBuilder) or
+        (is_ascend_910b_arch(arch) and not builder.options.force_simt_only and not builder.is_simt_mode())):
+        return core.tensor(builder.create_roundeven(arg0.handle), arg0.type)
+    if arch == "Ascend910_9589":
+        return core.extern_elementwise("", "", [arg0], {
+            (arg0.dtype, ): ("__hmf_rint", arg0.dtype),
+        }, is_pure=True, _semantic=_semantic)
 
-        floor_x = math.floor(arg0, _semantic=_semantic)
-        fractional = _semantic.sub(arg0, floor_x, True)
+    floor_x = math.floor(arg0, _semantic=_semantic)
+    fractional = _semantic.sub(arg0, floor_x, True)
 
-        half = _semantic.full(arg0.shape, 0.5, arg0.type.scalar)
-        eps = _semantic.full(arg0.shape, 1e-8, arg0.type.scalar)
-        is_half = _semantic.less_than(math.abs(_semantic.sub(fractional, half, True), _semantic=_semantic), eps)
+    half = _semantic.full(arg0.shape, 0.5, arg0.type.scalar)
+    eps = _semantic.full(arg0.shape, 1e-8, arg0.type.scalar)
+    is_half = _semantic.less_than(math.abs(_semantic.sub(fractional, half, True), _semantic=_semantic), eps)
 
-        floor_int = floor_x.to(core.int32, _semantic=_semantic) if hasattr(floor_x, "to") else _semantic.cast(
-            floor_x, core.int32)
-        two_i32 = _semantic.full(arg0.shape, 2, core.int32)
-        is_even = _semantic.equal(_semantic.mod(floor_int, two_i32), _semantic.full(arg0.shape, 0, core.int32))
+    floor_int = floor_x.to(core.int32, _semantic=_semantic) if hasattr(floor_x, "to") else _semantic.cast(
+        floor_x, core.int32)
+    two_i32 = _semantic.full(arg0.shape, 2, core.int32)
+    is_even = _semantic.equal(_semantic.mod(floor_int, two_i32), _semantic.full(arg0.shape, 0, core.int32))
 
-        zero = _semantic.full(arg0.shape, 0.0, arg0.type.scalar)
-        is_pos = _semantic.greater_equal(arg0, zero)
+    zero = _semantic.full(arg0.shape, 0.0, arg0.type.scalar)
+    is_pos = _semantic.greater_equal(arg0, zero)
 
-        round_pos = math.floor(_semantic.add(arg0, half, True), _semantic=_semantic)
-        round_neg = math.ceil(_semantic.sub(arg0, half, True), _semantic=_semantic)
-        normal_round = _semantic.where(is_pos, round_pos, round_neg)
+    round_pos = math.floor(_semantic.add(arg0, half, True), _semantic=_semantic)
+    round_neg = math.ceil(_semantic.sub(arg0, half, True), _semantic=_semantic)
+    normal_round = _semantic.where(is_pos, round_pos, round_neg)
 
-        half_round = _semantic.where(is_even, floor_x, _semantic.add(floor_x, 1.0, True))
+    half_round = _semantic.where(is_even, floor_x, _semantic.add(floor_x, 1.0, True))
 
-        return _semantic.where(is_half, half_round, normal_round)
+    return _semantic.where(is_half, half_round, normal_round)

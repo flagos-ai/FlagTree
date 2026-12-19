@@ -33,7 +33,7 @@ def _assert_int_like_tuple(name: str, xs):
     assert all(_is_int_like_elem(x) for x in xs), f"{name} should be integer"
 
 
-def _convert_elem_to_ir_value(builder, elem, require_i64):
+def _convert_elem_to_ir_value(builder, elem, require_i64, _semantic=None):
     if isinstance(elem, int):
         elem = tl.constexpr(elem)
     if isinstance(elem, tl.constexpr):
@@ -46,6 +46,8 @@ def _convert_elem_to_ir_value(builder, elem, require_i64):
                 f"got a value {elem.value} which is out of the range"
             return builder.get_int32(elem.value)
     elif isinstance(elem, tl.tensor):
+        if _semantic is not None:
+            return _semantic.cast(elem, tl.int64 if require_i64 else tl.int32).handle
         if require_i64:
             return builder.create_int_cast(elem.handle, builder.get_int64_ty(), elem.dtype.is_int_signed())
         else:

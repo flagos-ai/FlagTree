@@ -103,22 +103,25 @@ class TensorDescHandle:
         self.strides = strides
         self.block_shape = block_shape
         self.padding = padding
+        elem_ty = base.dtype.element_ty
+        self.alignment = 8 if (elem_ty in (tl.int8, tl.uint8) or elem_ty.is_fp8()) else 16
 
     def validate(self):
-        assert self.base.data.item() % 16 == 0, "base must be 16-byte aligned"
+        assert self.base.data.item() % self.alignment == 0, f"base must be {self.alignment}-byte aligned"
         assert len(self.strides) == self.ndim
         assert len(self.block_shape) == self.ndim
         assert self.ndim >= 1, "descriptor cannot be 0 dimensional"
 
         for stride in self.strides[:-1]:
-            assert stride.data.item() % 16 == 0, "stride must be 16-byte aligned"
+            assert stride.data.item() % self.alignment == 0, f"stride must be {self.alignment}-byte aligned"
         assert self.strides[-1].data.item() == 1, "last dim must be contiguous"
 
     def materialize_pointers(self, offsets: List[TensorHandle]):
         assert len(offsets) == self.ndim
         scalar_ty = self.base.dtype.element_ty
         itemsize = scalar_ty.primitive_bitwidth // 8
-        assert (offsets[-1].data * itemsize) % 16 == 0, "block offset start must be 16-byte aligned"
+        assert (offsets[-1].data *
+                itemsize) % self.alignment == 0, f"block offset start must be {self.alignment}-byte aligned"
 
         ptrs = np.broadcast_to(self.base.data, self.block_shape)
         masks = np.ones(self.block_shape, dtype=bool)
@@ -139,12 +142,41 @@ class InterpreterOptions:
     debug: bool = False
     sanitize_overflow: bool = True
     arch: str = None
-    supported_fp8_dtypes: Tuple[str] = ("fp8e5", "fp8e5b16", "fp8e4nv", "fp8e4b8", "fp8e4b15")
-    deprecated_fp8_dot_operand_dtypes: Tuple[str] = ()
+    supported_fp8_dtypes: Tuple[str, ...] = ("fp8e5", "fp8e5b16", "fp8e4nv", "fp8e4b8", "fp8e4b15")
+    supported_fp8_storage_dtypes: Tuple[str, ...] = ("fp8e5", "fp8e5b16", "fp8e4nv", "fp8e4b8", "fp8e4b15")
+    supported_fp8_cast_dtypes: Tuple[str, ...] = ("fp8e5", "fp8e5b16", "fp8e4nv", "fp8e4b8", "fp8e4b15")
+    custom_cast_fp8_dtypes: Tuple[str, ...] = ("fp8e5", "fp8e5b16", "fp8e4nv", "fp8e4b8", "fp8e4b15")
+    deprecated_fp8_dot_operand_dtypes: Tuple[str, ...] = ()
+    descriptor_dtypes: Tuple[str, ...] = (
+        "int8",
+        "uint8",
+        "int16",
+        "uint16",
+        "int32",
+        "uint32",
+        "int64",
+        "uint64",
+        "fp16",
+        "bf16",
+        "fp32",
+        "fp64",
+        "fp8e5",
+        "fp8e5b16",
+        "fp8e4nv",
+        "fp8e4b8",
+        "fp8e4b15",
+    )
+    async_copy_dtypes: Tuple[str, ...] = ()
     default_dot_input_precision: str = "tf32"
     allowed_dot_input_precisions: Tuple[str] = ("tf32", "tf32x3", "ieee", "hf32")
     max_num_imprecise_acc_default: int = 0
     backend_name: str = "interpreter"
+
+
+def _fp8_nan_payload(dtype):
+    if dtype == tl.float8e4b15:
+        raise ValueError("fp8e4b15 has no NaN encoding for padding")
+    return {tl.float8e4nv: 0x7f, tl.float8e5: 0x7e, tl.float8e4b8: 0x80, tl.float8e5b16: 0x80}[dtype]
 
 
 def _get_signed_np_dtype(dtype):
@@ -191,76 +223,140 @@ def _get_np_dtype(tt_dtype):
     return np_types[tt_dtype]
 
 
+def _float_special_kind(dtype):
+    """Special-value convention of a float format:
+    "ieee": inf at e=max/m=0, nan at e=max/m!=0 (fp16/bf16/fp32/fp64/fp8e5)
+    "fn":   no inf; nan is all-ones exponent + all-ones mantissa (fp8e4nv)
+    "fnuz": no inf; nan is the sign bit only (fp8e4b8 / fp8e5b16)
+    "none": neither inf nor nan; max magnitude 0x7e (fp8e4b15)
+    """
+    return {
+        tl.float8e4nv: "fn",
+        tl.float8e4b8: "fnuz",
+        tl.float8e5b16: "fnuz",
+        tl.float8e4b15: "none",
+    }.get(dtype, "ieee")
+
+
+def _decode_float_to_fp64(bits, dtype):
+    """Decode raw bit patterns of `dtype` into exact float64 values."""
+    if dtype == tl.float64:
+        return bits.view(np.float64).copy()
+    with np.errstate(invalid="ignore"):
+        if dtype == tl.float32:
+            return bits.view(np.float32).astype(np.float64)
+        if dtype == tl.float16:
+            return bits.view(np.float16).astype(np.float64)
+        if dtype == tl.bfloat16:
+            return (bits.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+    mw = dtype.fp_mantissa_width
+    ew = dtype.primitive_bitwidth - mw - 1
+    bias = dtype.exponent_bias
+    kind = _float_special_kind(dtype)
+    b = bits.astype(np.int64)
+    sign_bit = (b >> (mw + ew)) & 1
+    sign = np.where(sign_bit, -1.0, 1.0)
+    mag = b & ((1 << (mw + ew)) - 1)
+    if kind == "none":
+        mag = np.minimum(mag, 0x7E)
+    e = (mag >> mw) & ((1 << ew) - 1)
+    m = mag & ((1 << mw) - 1)
+    normal = np.ldexp(1.0 + m / (1 << mw), (e - bias).astype(np.int32))
+    subnormal = np.ldexp(m / (1 << mw), np.int32(1 - bias))
+    val = np.copysign(np.where(e == 0, subnormal, normal), sign)
+    e_max = (1 << ew) - 1
+    neg_nan = np.uint64(0xFFF8000000000000).view(np.float64)
+    pos_nan = np.uint64(0x7FF8000000000000).view(np.float64)
+    signed_nan = np.where(sign_bit, neg_nan, pos_nan)
+    if kind == "ieee":
+        val = np.where((e == e_max) & (m == 0), sign * np.inf, val)
+        val = np.where((e == e_max) & (m != 0), signed_nan, val)
+    elif kind == "fn":
+        val = np.where((e == e_max) & (m == (1 << mw) - 1), signed_nan, val)
+    elif kind == "fnuz":
+        val = np.where(b == (1 << (mw + ew)), pos_nan, val)
+    return val
+
+
+def _encode_fp64_to_float(val, dtype, rounding_mode):
+    """Encode float64 values into raw bit patterns of `dtype` with strict
+    RTNE/RTZ rounding. FP8 downcasts use satfinite clamping to match the
+    Triton FP8 hardware contract."""
+    if dtype == tl.float64:
+        return np.ascontiguousarray(val, dtype=np.float64).view(np.uint64).copy()
+    mw = dtype.fp_mantissa_width
+    ew = dtype.primitive_bitwidth - mw - 1
+    bias = dtype.exponent_bias
+    kind = _float_special_kind(dtype)
+    e_max = (1 << ew) - 1
+    val = np.ascontiguousarray(val, dtype=np.float64)
+    b64_u = val.view(np.uint64)
+    sign = ((b64_u >> np.uint64(63)) & np.uint64(1)).astype(np.int64)
+    e_in = ((b64_u >> np.uint64(52)) & np.uint64(0x7FF)).astype(np.int64)
+    m_in = (b64_u & np.uint64((1 << 52) - 1)).astype(np.int64)
+    is_nan = np.isnan(val)
+    is_inf = np.isinf(val)
+    denorm_in = e_in == 0
+    sig = np.where(denorm_in, m_in, m_in | (1 << 52))
+    unbiased = np.where(denorm_in, -1022, e_in - 1023)
+    E = unbiased + bias
+    k = np.clip((52 - mw) + np.maximum(0, 1 - E), 0, 62)
+    keep = sig >> k
+    rem = sig & ((np.int64(1) << k) - 1)
+    if rounding_mode is None or rounding_mode == _ir.ROUNDING_MODE.RTNE:
+        half = np.where(k > 0, np.int64(1) << np.maximum(k - 1, 0), np.int64(0))
+        round_up = ((rem > half) | ((rem == half) & ((keep & 1) == 1))) & (k > 0)
+        keep = keep + round_up
+    elif rounding_mode == _ir.ROUNDING_MODE.RTZ:
+        pass
+    else:
+        raise ValueError(f"unsupported rounding mode {rounding_mode}")
+    expmant = np.where(E >= 1, (E << mw) + keep - (1 << mw), keep)
+    if kind == "ieee":
+        inf_code = e_max << mw
+        max_finite = inf_code - 1
+        if dtype.is_fp8():
+            # Triton FP8 downcasts saturate finite overflows and +-Inf (satfinite).
+            expmant = np.minimum(expmant, max_finite)
+            result = (sign << (mw + ew)) | expmant
+            result = np.where(is_inf, (sign << (mw + ew)) | max_finite, result)
+            result = np.where(is_nan, (sign << (mw + ew)) | inf_code | (1 << (mw - 1)), result)
+        else:
+            if rounding_mode == _ir.ROUNDING_MODE.RTZ:
+                expmant = np.minimum(expmant, max_finite)
+            else:
+                expmant = np.where(expmant >= inf_code, inf_code, expmant)
+            result = (sign << (mw + ew)) | expmant
+            result = np.where(is_inf, (sign << (mw + ew)) | inf_code, result)
+            result = np.where(is_nan, (sign << (mw + ew)) | inf_code | (1 << (mw - 1)), result)
+    elif kind == "fn":
+        max_finite = (e_max << mw) | ((1 << mw) - 2)
+        expmant = np.minimum(expmant, max_finite)
+        result = (sign << (mw + ew)) | expmant
+        result = np.where(is_inf, (sign << (mw + ew)) | max_finite, result)
+        result = np.where(is_nan, (sign << (mw + ew)) | (e_max << mw) | ((1 << mw) - 1), result)
+    elif kind == "fnuz":
+        max_finite = (e_max << mw) | ((1 << mw) - 1)
+        expmant = np.minimum(expmant, max_finite)
+        expmant = np.where(is_inf, max_finite, expmant)
+        # FNUZ has no -0 (0x80 is NaN): anything that rounds to zero encodes as +0.
+        result = np.where(expmant == 0, np.int64(0), (sign << (mw + ew)) | expmant)
+        result = np.where(is_nan, np.int64(1) << (mw + ew), result)
+    else:  # "none" (fp8e4b15): max finite code is 0x7e (1.75), no Inf/NaN.
+        max_finite = 0x7E
+        expmant = np.minimum(expmant, max_finite)
+        expmant = np.where(is_inf, max_finite, expmant)
+        result = (sign << (mw + ew)) | expmant
+        result = np.where(is_nan, np.int64(0x7E), result)
+    out_uint_dtype = getattr(np, f"uint{dtype.primitive_bitwidth}")
+    return result.astype(out_uint_dtype)
+
+
 def _convert_float(input, input_dtype, output_dtype, rounding_mode):
     input_uint_dtype = getattr(np, f"uint{input_dtype.primitive_bitwidth}")
-    output_unint_dtype = getattr(np, f"uint{output_dtype.primitive_bitwidth}")
-    input_bin = np.frombuffer(input.tobytes(), dtype=input_uint_dtype)
-    sign = (input_bin >> (input_dtype.primitive_bitwidth - 1)) & 0x01
-    input_exponent_width = input_dtype.primitive_bitwidth - input_dtype.fp_mantissa_width - 1
-    output_exponent_width = output_dtype.primitive_bitwidth - output_dtype.fp_mantissa_width - 1
-    significand = input_bin & ((1 << input_dtype.fp_mantissa_width) - 1)
-    bias_input = input_dtype.exponent_bias
-    bias_output = output_dtype.exponent_bias
-    exponent = ((input_bin >> input_dtype.fp_mantissa_width) & ((1 << input_exponent_width) - 1)).astype(np.int32)
-    # mark NAN value
-    input_nan_index = (exponent == (1 << input_exponent_width) - 1) & (significand != 0)
-    subnormal_index = exponent == 0
-    if np.any(subnormal_index):
-        # Credit to Phil: phil@openai.com
-        # subnormal repr: ((-1.0)**sign) * (2.0**(1 - exp_bias)) * (2^(m0) + 2^(m1) + ... + 2^(mn))
-        # where m0, m1, ..., mn are the 1-bit of the mantissa
-        # convert it to normal repr: ((-1.0)**sign) * (2.0**(1 + m0 - exp_bias)) * (1 + 2^(m1 - m0) + ... + 2^(mn - m0))
-        bit_pos = np.zeros_like(input_bin, dtype=np.int32)
-        # Find the most significant bit of the mantissa in the significand
-        for i in range(input_dtype.fp_mantissa_width):
-            bit_index = ((significand >> i) & 0x01)
-            # pos should be >= 1
-            bit_pos[bit_index == 1] = input_dtype.fp_mantissa_width - i
-        zero_significand_index = significand == 0
-        exponent[subnormal_index] = 1 - bit_pos[subnormal_index]
-        # 0 significand and subnormal should be treated as 0
-        exponent[zero_significand_index & subnormal_index] = bias_input - bias_output
-        significand[subnormal_index] = (significand[subnormal_index] << bit_pos[subnormal_index]) & (
-            (1 << input_dtype.fp_mantissa_width) - 1)
-    # Prevent overflow and underflow
-    exponent_unclamped = exponent - bias_input + bias_output
-    output_max_exponent = (1 << output_exponent_width) - 1
-    exponent_output = np.maximum(0, np.minimum(exponent_unclamped, output_max_exponent))
-    exponent_output = exponent_output.astype(output_unint_dtype)
-    # mark overflow index
-    overflow_index = exponent_unclamped > output_max_exponent - 1
-
-    sign_output = sign.astype(output_unint_dtype)
-    if input_dtype.primitive_bitwidth > output_dtype.primitive_bitwidth:  # Downcast
-        significand_output = (significand >> (input_dtype.fp_mantissa_width - output_dtype.fp_mantissa_width)) & (
-            (1 << output_dtype.fp_mantissa_width) - 1)
-        if rounding_mode == _ir.ROUNDING_MODE.RTNE:  # Round to nearst even
-            # find the cut-off bit
-            cut_off = significand & (1 << (input_dtype.fp_mantissa_width - output_dtype.fp_mantissa_width - 1))
-            significand_output = significand_output + (cut_off > 0)
-        significand_output = significand_output.astype(output_unint_dtype)
-    else:  # Upcast
-        significand_output = (significand.astype(output_unint_dtype) <<
-                              (output_dtype.fp_mantissa_width - input_dtype.fp_mantissa_width)) & (
-                                  (1 << output_dtype.fp_mantissa_width) - 1)
-    subnormal_index = exponent_output == 0
-    if np.any(subnormal_index):  # underflow
-        # normal repr: ((-1.0)**sign) * (2.0**(exp - exp_bias_input)) * (1 + 2^(m0) + 2^(m1) + ... + 2^(mn))
-        # where m0, m1, ..., mn are the 1-bit of the mantissa
-        # shift = (1 - exp_bias_output) - (exp - exp_bias_input)
-        # convert it to subnormal repr: ((-1.0)**sign) * (2.0**(1 - exp_bias_output)) * (2^(-shift) + 2^(m0 - shift) + 2^(m1 - shift) + ... + 2^(mn - shift))
-        exponent = ((input_bin >> input_dtype.fp_mantissa_width) & ((1 << input_exponent_width) - 1)).astype(np.int32)
-        non_zero_exponent_index = exponent != 0
-        # If the original exponent is not zero, we still need to shift the significand and consider the 1.0 part in mantissa
-        subnormal_index = subnormal_index & non_zero_exponent_index
-        shift = np.zeros_like(input_bin, dtype=np.int32)
-        shift[subnormal_index] = (1 - bias_output) - (exponent[subnormal_index] - bias_input)
-        significand_output[subnormal_index] = (significand_output[subnormal_index] >> shift[subnormal_index]) | (
-            1 << (output_dtype.fp_mantissa_width - shift[subnormal_index]))
-    # covert overflow value to inf
-    significand_output[overflow_index & ~input_nan_index] = 0
-    output = (sign_output << (output_dtype.primitive_bitwidth - 1)) | (
-        exponent_output << output_dtype.fp_mantissa_width) | significand_output
+    input_bits = np.frombuffer(input.tobytes(), dtype=input_uint_dtype)
+    val = _decode_float_to_fp64(input_bits, input_dtype)
+    output = _encode_fp64_to_float(val, output_dtype, rounding_mode)
     return output.reshape(input.shape)
 
 
@@ -427,6 +523,26 @@ class InterpreterBuilder:
     def get_fp64(self, value):
         return TensorHandle(np.array([value], dtype=np.float64), tl.float64)
 
+    def get_fp8e4nv(self, value):
+        code = _encode_fp64_to_float(np.array([value], dtype=np.float64), tl.float8e4nv, _ir.ROUNDING_MODE.RTNE)
+        return TensorHandle(code, tl.float8e4nv)
+
+    def get_fp8e5(self, value):
+        code = _encode_fp64_to_float(np.array([value], dtype=np.float64), tl.float8e5, _ir.ROUNDING_MODE.RTNE)
+        return TensorHandle(code, tl.float8e5)
+
+    def get_fp8e4b8(self, value):
+        code = _encode_fp64_to_float(np.array([value], dtype=np.float64), tl.float8e4b8, _ir.ROUNDING_MODE.RTNE)
+        return TensorHandle(code, tl.float8e4b8)
+
+    def get_fp8e5b16(self, value):
+        code = _encode_fp64_to_float(np.array([value], dtype=np.float64), tl.float8e5b16, _ir.ROUNDING_MODE.RTNE)
+        return TensorHandle(code, tl.float8e5b16)
+
+    def get_fp8e4b15(self, value):
+        code = _encode_fp64_to_float(np.array([value], dtype=np.float64), tl.float8e4b15, _ir.ROUNDING_MODE.RTNE)
+        return TensorHandle(code, tl.float8e4b15)
+
     def get_null_value(self, type):
         return TensorHandle(np.array([0], dtype=_get_np_dtype(type)), type)
 
@@ -464,8 +580,10 @@ class InterpreterBuilder:
     def cast_impl(self, src, dst_type):
         src_element_type = src.dtype.scalar
         dst_element_type = dst_type.scalar
-        if (src_element_type == tl.bfloat16 and dst_element_type == tl.float32) or \
-           (src_element_type == tl.float32 and dst_element_type == tl.bfloat16):
+        if src_element_type.is_floating() and dst_element_type.is_floating() and (src_element_type.is_bf16()
+                                                                                  or dst_element_type.is_bf16()
+                                                                                  or src_element_type.is_fp8()
+                                                                                  or dst_element_type.is_fp8()):
             data = _convert_float(src.data, src_element_type, dst_element_type, None).view(_get_np_dtype(dst_type))
             return TensorHandle(data, dst_type.scalar)
         else:
@@ -507,7 +625,12 @@ class InterpreterBuilder:
     create_add = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.add)
     create_sub = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.subtract)
     create_shl = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.left_shift)
-    create_lshr = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.right_shift)
+
+    def create_lshr(self, lhs, rhs):
+        unsigned_dtype = getattr(np, f"uint{lhs.data.dtype.itemsize * 8}")
+        res = np.right_shift(lhs.data.view(unsigned_dtype), rhs.data.astype(unsigned_dtype))
+        return TensorHandle(res.view(lhs.data.dtype), lhs.dtype.scalar)
+
     create_minsi = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.minimum)
     create_minui = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.minimum)
     create_minimumf = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.minimum)
@@ -597,6 +720,13 @@ class InterpreterBuilder:
     create_exp = lambda self, arg: self.unary_op(arg, np.exp)
     create_exp2 = lambda self, arg: self.unary_op(arg, np.exp2)
     create_iabs = lambda self, arg: self.unary_op(arg, np.abs)
+
+    def create_roundeven(self, arg):
+        if arg.dtype.scalar.is_bf16():
+            fp32 = self.cast_impl(arg, tl.float32)
+            return self.cast_impl(self.unary_op(fp32, np.rint), tl.bfloat16)
+        return self.unary_op(arg, np.rint)
+
     create_floor = lambda self, arg: self.unary_op(arg, np.floor)
     create_ceil = lambda self, arg: self.unary_op(arg, np.ceil)
     create_log = lambda self, arg: self.unary_op(arg, np.log)
@@ -621,11 +751,18 @@ class InterpreterBuilder:
     def create_dot(self, a, b, d, input_precision, max_num_imprecise_acc):
         a_data = a.data
         b_data = b.data
-        if (a.dtype.primitive_bitwidth == 8 and a.dtype.is_floating()) or \
-           (b.dtype.primitive_bitwidth == 8 and b.dtype.is_floating()):
-            a_data = _convert_float(a_data, a.dtype, tl.float16, None).view(np.float16)
-            b_data = _convert_float(b_data, b.dtype, tl.float16, None).view(np.float16)
+        if a.dtype.is_fp8() or a.dtype.is_bf16():
+            a_data = _convert_float(a_data, a.dtype, tl.float32, None).view(np.float32)
+        if b.dtype.is_fp8() or b.dtype.is_bf16():
+            b_data = _convert_float(b_data, b.dtype, tl.float32, None).view(np.float32)
         return TensorHandle(np.matmul(a_data, b_data, dtype=d.data.dtype) + d.data, d.dtype.scalar)
+
+    def create_extract_slice(self, full_tensor, offsets, sizes, strides):
+        offset_values = [int(o.data.item()) if isinstance(o, TensorHandle) else int(o) for o in offsets]
+        slices = tuple(
+            slice(off, off + sz * st, st) if st != 1 else slice(off, off + sz)
+            for off, sz, st in zip(offset_values, sizes, strides))
+        return TensorHandle(full_tensor.data[slices].copy(), full_tensor.dtype.scalar)
 
     def create_make_range(self, ret_ty, start, stop):
         return TensorHandle(np.arange(start, stop, dtype=np.int32), tl.int32)
@@ -662,7 +799,8 @@ class InterpreterBuilder:
         elif padding_option == _ir.PADDING_OPTION.PAD_ZERO:
             other = TensorHandle(np.zeros_like(ptrs.data, dtype=dtype_np), dtype_tt)
         elif padding_option == _ir.PADDING_OPTION.PAD_NAN:
-            other = TensorHandle(np.full_like(ptrs.data, float('nan'), dtype=dtype_np), dtype_tt)
+            nan = _fp8_nan_payload(dtype_tt) if dtype_tt.is_fp8() else float("nan")
+            other = TensorHandle(np.full_like(ptrs.data, nan, dtype=dtype_np), dtype_tt)
         else:
             raise ValueError(f"unsupported padding option {padding_option}")
         return self.create_masked_load(ptrs, masks, other, cache_modifier, eviction_policy, is_volatile)
@@ -714,6 +852,13 @@ class InterpreterBuilder:
         return TensorHandle(_interpreter.atomic_rmw(rmwOp, ptr.data, val.data, mask.data, sem), val.dtype.scalar)
 
     def create_extern_elementwise(self, libName, libPath, symbol, argList, retType, isPure):
+        if symbol == "__hmf_roundf" and isPure and not libName and not libPath and len(argList) == 1:
+            x = argList[0].data
+            magnitude = np.abs(x)
+            with np.errstate(invalid="ignore"):
+                whole = np.floor(magnitude)
+                rounded = whole + (magnitude - whole >= 0.5)
+            return TensorHandle(np.copysign(rounded, x), retType.scalar)
         raise NotImplementedError("extern_elementwise not supported in interpreter mode")
 
     def create_inline_asm(self, inlineAsm, constraints, values, type, isPure, pack):
@@ -776,7 +921,8 @@ class InterpreterBuilder:
         if padding == _ir.PADDING_OPTION.PAD_ZERO:
             other = TensorHandle(np.zeros_like(ptrs.data, dtype=dtype_np), dtype_tt)
         elif padding == _ir.PADDING_OPTION.PAD_NAN:
-            other = TensorHandle(np.full_like(ptrs.data, float('nan'), dtype=dtype_np), dtype_tt)
+            nan = _fp8_nan_payload(dtype_tt) if dtype_tt.is_fp8() else float("nan")
+            other = TensorHandle(np.full_like(ptrs.data, nan, dtype=dtype_np), dtype_tt)
         else:
             raise ValueError(f"unsupported padding {padding}")
         return self.create_masked_load(ptrs, mask, other, cache_modifier=cache_modifier,
@@ -1088,6 +1234,10 @@ def _patch_lang_core(lang):
             return builder.get_fp8e5_ty()
         elif self.name == 'fp8e4nv':
             return builder.get_fp8e4nv_ty()
+        elif self.name == 'fp8e4b8':
+            return builder.get_fp8e4b8_ty()
+        elif self.name == 'fp8e5b16':
+            return builder.get_fp8e5b16_ty()
         elif self.name == 'fp8e4b15':
             return builder.get_fp8e4b15_ty()
         elif self.name == 'fp16':

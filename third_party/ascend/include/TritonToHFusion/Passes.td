@@ -14,4 +14,9 @@ def TritonToHFusion : Pass<"triton-to-hfusion", "mlir::ModuleOp"> {
   let dependentDialects = ["hfusion::HFusionDialect"];
 }
 
+def LegalizeCastStorage : Pass<"ascend-legalize-cast-storage", "mlir::ModuleOp"> {
+  let summary = "Use integer memory operations for 910B software floating-point formats";
+  let constructor = "triton::createLegalizeCastStoragePass()";
+}
+
 #endif // TRITON_TO_HFUSION_CONVERSION_PASSES

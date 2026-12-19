@@ -1959,6 +1959,9 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
     """
     Casts a tensor to the given :code:`dtype`.
 
+    On Ascend 910B, converting signed INT32 to BF16 rounds directly
+    to nearest, ties to even, including values outside the exact FP32 range.
+
     :param dtype: The target data type.
     :type dtype: tl.dtype
     :param fp_downcast_rounding: The rounding mode for downcasting
@@ -1970,6 +1973,18 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
     :param bitcast: If true, the tensor is bitcasted to the given
         :code:`dtype`, instead of being numerically casted.
     :type bitcast: bool, optional
+    :param overflow_mode: For integer-to-integer conversions, `"saturate"` clips to the
+        destination range before conversion. The default and `"trunc"` keep the low
+        bits when narrowing. Conversion to bool tests for a nonzero value.
+        For FP16, BF16 or FP32 to INT8, saturation rounds toward zero, clips to
+        [-128, 127], and maps NaN to zero. Truncation keeps the low byte of the integer part
+        for finite values and returns zero for nonfinite values. Other floating-to-integer destinations
+        except bool reject explicit saturation. Ascend 910B also supports direct
+        signed INT8 conversions with FP64 and the five FP8 formats. Converting
+        INT8 to FP8 rounds to nearest, ties to even (E4M3B15 clips to 1.75).
+        FP8/FP64 to INT8 truncates finite values toward zero. The default keeps
+        the low byte and maps nonfinite values to zero; saturation clips to
+        [-128, 127], maps infinities to the limits, and maps NaN to zero.
     """
     input = _semantic.to_tensor(input)
     dtype = _unwrap_if_constexpr(dtype)
@@ -1977,7 +1992,10 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
     bitcast = _unwrap_if_constexpr(bitcast)
     if bitcast:
         return _semantic.bitcast(input, dtype)
-    return _semantic.cast(input, dtype, fp_downcast_rounding)
+    overflow_mode = _unwrap_if_constexpr(overflow_mode)
+    if overflow_mode not in (None, "trunc", "saturate"):
+        raise ValueError(f"Unknown overflow_mode: {overflow_mode}")
+    return _semantic.cast(input, dtype, fp_downcast_rounding, overflow_mode)
 
 
 # -----------------------
@@ -1994,6 +2012,11 @@ def dot(input, other, acc=None, input_precision=None, allow_tf32=None, max_num_i
     The two blocks must both be two-dimensional or three-dimensional and have compatible inner dimensions.
     For three-dimensional blocks, `tl.dot` performs the batched matrix product,
     where the first dimension of each block represents the batch dimension.
+
+    On Ascend 910B, signed INT8 inputs use an INT32 accumulator and
+    result. The initial value and every partial sum must fit in INT32.
+    A Cube accumulation can saturate on overflow while adding a reloaded
+    accumulator can wrap. Do not rely on either behavior outside this range.
 
     :param input: The first tensor to be multiplied.
     :type input: 2D or 3D tensor of scalar-type in {:code:`int8`, :code:`float8_e5m2`, :code:`float16`, :code:`bfloat16`, :code:`float32`}
@@ -2032,31 +2055,59 @@ def dot(input, other, acc=None, input_precision=None, allow_tf32=None, max_num_i
 
 @builtin
 def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None, fast_math=True, lhs_k_pack=True,
-               rhs_k_pack=True, out_dtype=float32, _semantic=None):
+               rhs_k_pack=True, out_dtype=float32, *, group_size=None, _semantic=None):
     """
     Returns the matrix product of two blocks in microscaling format.
 
     lhs and rhs use microscaling formats described here:
     https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf
 
-    Software emulation enables targeting hardware architectures without native microscaling
-    operation support. Right now for such case, microscaled lhs/rhs are upcasted to
-    :code:`bf16` element type beforehand for dot computation, with one exception:
-    for AMD CDNA3 specifically, if one of the inputs is of :code:`fp16` element type,
-    the other input is also upcasted to :code:`fp16` element type instead.
-    This behavior is experimental and may be subject to change in the future.
+    On Ascend 910B/910C, each uint8 E8M0 scale defaults to 32 consecutive K
+    elements of an FP16, BF16, MXFP8 (`"e4m3"` / `"e5m2"`), or MXFP4 (`"e2m1"`)
+    operand. Packed MXFP4 (`"e2m1"`) inputs are stored as `uint8` with two
+    4-bit values per byte (low nibble = first logical element, high nibble =
+    second logical element; odd logical tails are zero-padded) along the K axis
+    (`lhs_k_pack=True` / `rhs_k_pack=True`) or along M/N (`lhs_k_pack=False` /
+    `rhs_k_pack=False`). For each K group, the backend decodes FP4/FP8 operands
+    to FP16/BF16 in software, adds the two scale exponents, and scales the FP32
+    partial dot product (emitting a compile-time `UserWarning` with
+    `native=false`). Code 127 means one, code 0 means 2**-127, and code 255 is
+    NaN. Either scale may be None for unit scaling. An int8 scale retains the
+    Ascend signed-exponent convention (zero means one, and -1 is the NaN
+    sentinel when fast_math is disabled). Floating scales (FP16, BF16, FP32)
+    are also supported for 910B/910C MXFP4, MXFP8, and W8A8.
 
+    For W8A8 on 910B, use signed INT8 tensors and the format string
+    `"int8"` for both operands. Each K group produces an INT32 dot.
+    All integer partial sums within each group must fit in INT32.
+    The partial is converted to FP32 and multiplied by the product of
+    the left and right FP32 scales, accumulating into `acc` in K order.
+    Floating scales (FP16, BF16, FP32) are direct multipliers. Byte
+    scales use the exponent encodings above. If both scales are exponents,
+    their sum scales the FP32 partial directly. None supplies a factor of one.
+    For shapes (M, K) and (K, N), scales have shapes (M, G) and (N, G).
+    A tensor of shape (G,) or (1, G) shares factors across rows or columns.
+    A scalar tensor supplies one multiplier for the tile.
+    Select a batch or head with `program_id` and pass its 2D tiles, for example::
+
+        acc = tl.dot_scaled(a, sx, "int8", b, sy, "int8", acc=acc, group_size=128)
+
+    :param group_size: Ascend 910B compile-time K elements per scale, e.g. 128.
+        Must divide the logical K tile. When omitted, floating and
+        signed-exponent scales imply the width via their last dimension; E8M0
+        defaults to 32. With both scales omitted, the default W8A8 group covers
+        the whole K tile.
     :param lhs: The first tensor to be multiplied.
-    :type lhs: 2D tensor representing fp4, fp8 or bf16 elements. Fp4 elements are packed into uint8 inputs with the first element in lower bits. Fp8 are stored as uint8 or the corresponding fp8 type.
+    :type lhs: 2D tensor of signed INT8 for 910B W8A8, or a floating-point block. Fp4 elements are packed into uint8 inputs with the first element in lower bits. Fp8 are stored as uint8 or the corresponding fp8 type.
     :param lhs_scale: Scale factor for lhs tensor.
-    :type lhs_scale: e8m0 type represented as an uint8 tensor.
-    :param lhs_format: format of the lhs tensor. Available formats: {:code:`e2m1`, :code:`e4m3`, :code:`e5m2`, :code:`bf16`, :code:`fp16`}.
+    :type lhs_scale: E8M0 byte tensor, or a 910B scale as described above.
+    :param lhs_format: format of the lhs tensor. Available formats: {:code:`e2m1`, :code:`e4m3`, :code:`e5m2`, :code:`bf16`, :code:`fp16`, or :code:`int8` for 910B W8A8}.
     :type lhs_format: str
     :param rhs: The second tensor to be multiplied.
-    :type rhs: 2D tensor representing fp4, fp8 or bf16 elements. Fp4 elements are packed into uint8 inputs with the first element in lower bits. Fp8 are stored as uint8 or the corresponding fp8 type.
+    :type rhs: 2D tensor of signed INT8 for 910B W8A8, or a floating-point block. Fp4 elements are packed into uint8 inputs with the first element in lower bits. Fp8 are stored as uint8 or the corresponding fp8 type.
     :param rhs_scale: Scale factor for rhs tensor.
-    :type rhs_scale: e8m0 type represented as an uint8 tensor.
-    :param rhs_format: format of the rhs tensor. Available formats: {:code:`e2m1`, :code:`e4m3`, :code:`e5m2`, :code:`bf16`, :code:`fp16`}.
+    :type rhs_scale: E8M0 byte tensor, or a 910B scale as described above.
+    :param rhs_format: format of the rhs tensor. Available formats: {:code:`e2m1`, :code:`e4m3`, :code:`e5m2`, :code:`bf16`, :code:`fp16`, or :code:`int8` for 910B W8A8}.
     :type rhs_format: str
     :param acc: The accumulator tensor. If not None, the result is added to this tensor.
     :param lhs_k_pack: If false, the lhs tensor is packed into uint8 along M dimension.
@@ -2065,9 +2116,59 @@ def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None,
     :type rhs_k_pack: bool, optional
     """
     out_dtype = _unwrap_if_constexpr(out_dtype)
-    assert out_dtype == float32, "Only float32 is supported for out_dtype at the moment"
+    lhs_format_val = _unwrap_if_constexpr(lhs_format)
+    rhs_format_val = _unwrap_if_constexpr(rhs_format)
+    if out_dtype == int32:
+        if lhs_format_val != "int8" or rhs_format_val != "int8":
+            raise ValueError("out_dtype=int32 in dot_scaled is only supported for unscaled int8 x int8")
+    elif (out_dtype == float16 and "e2m1" not in (lhs_format_val, rhs_format_val)
+          and (lhs_format_val in ("e4m3", "e5m2") or rhs_format_val in ("e4m3", "e5m2"))):
+        pass
+    elif out_dtype != float32:
+        raise ValueError("Only float32 is supported for out_dtype at the moment")
+    acc = _unwrap_if_constexpr(acc)
+    fast_math = _unwrap_if_constexpr(fast_math)
+    lhs_k_pack = _unwrap_if_constexpr(lhs_k_pack)
+    rhs_k_pack = _unwrap_if_constexpr(rhs_k_pack)
+    group_size = _unwrap_if_constexpr(group_size)
     return _semantic.dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc, fast_math, lhs_k_pack,
-                                rhs_k_pack, out_dtype)
+                                rhs_k_pack, out_dtype, group_size)
+
+
+@builtin
+def fp_to_fp4(src, axis=-1, fp_downcast_rounding="rtne", _semantic=None):
+    """
+    Encode FP16, BF16, or FP32 values into packed E2M1 ``uint8`` bytes.
+
+    Two values along the even-sized packing ``axis`` are packed into each
+    ``uint8`` byte with the first element in the low nibble (bits 3:0) and the
+    second element in the high nibble (bits 7:4). Supports ``"rtne"`` (default)
+    and ``"rtz"`` rounding. Values beyond ``+-6.0``, Inf, and NaN saturate to
+    signed magnitude ``6.0``; signed zeros (``+0.0`` and ``-0.0``) are
+    preserved. Uses software E2M1 encoding on Ascend 910B/910C (``native=false``).
+    """
+    return _semantic.fp_to_fp4(src, _unwrap_if_constexpr(axis), _unwrap_if_constexpr(fp_downcast_rounding))
+
+
+@builtin
+def fp4_to_fp_scaled(src, scale, elem_type, axis=-1, _semantic=None):
+    """
+    Decode packed E2M1 (FP4) ``uint8`` values and optionally apply E8M0 scales.
+
+    Each element of ``src`` holds two E2M1 values along ``axis`` with the first
+    value in the low nibble (bits 3:0) and the second value in the high nibble
+    (bits 7:4). When ``scale`` is ``None``, values are decoded directly to
+    ``elem_type`` (``tl.float16``, ``tl.bfloat16``, or ``tl.float32``). When
+    ``scale`` is provided, it must be a ``uint8`` E8M0 tensor with either the
+    same shape as ``src`` (one scale per pair) or ``src.shape[axis] // 16``
+    along ``axis`` (one scale per 32 logical values; code 0 is ``2**-127``,
+    code 127 is ``1.0``, and code 255 produces ``NaN``). Uses software E2M1
+    decoding on Ascend 910B/910C (``native=false``).
+    """
+    scale = _unwrap_if_constexpr(scale)
+    elem_type = _unwrap_if_constexpr(elem_type)
+    axis = _unwrap_if_constexpr(axis)
+    return _semantic.fp4_to_fp_scaled(src, scale, elem_type, axis)
 
 
 # -----------------------
@@ -2132,7 +2233,7 @@ def load(pointer, mask=None, other=None, boundary_check=(), padding_option="", c
     if mask is not None:
         mask = _semantic.to_tensor(mask)
     if other is not None:
-        other = _semantic.to_tensor(other)
+        other = _semantic.memory_value_to_tensor(other, pointer)
     padding_option = _unwrap_if_constexpr(padding_option)
     cache_modifier = _unwrap_if_constexpr(cache_modifier)
     eviction_policy = _unwrap_if_constexpr(eviction_policy)
@@ -2198,7 +2299,7 @@ def store(pointer, value, mask=None, boundary_check=(), cache_modifier="", evict
     :type eviction_policy: str, optional, should be one of {"", "evict_first", "evict_last"}
     """
     # `value` can be constexpr
-    value = _semantic.to_tensor(value)
+    value = _semantic.memory_value_to_tensor(value, pointer)
     mask = _unwrap_if_constexpr(mask)
     if mask is not None:
         mask = _semantic.to_tensor(mask)
@@ -2248,10 +2349,13 @@ def make_tensor_descriptor(
 ) -> tensor_descriptor:
     """Make a tensor descriptor object
 
-    :param base: the base pointer of the tensor, must be 16-byte aligned
+    :param base: the tensor base pointer, normally aligned to 16 bytes
     :param shape: A list of non-negative integers representing the tensor shape
-    :param strides: A list of tensor strides. Leading dimensions must be multiples
-        of 16-byte strides and the last dimension must be contiguous.
+    :param strides: the last dimension must be contiguous. Leading strides
+        are normally aligned to 16 bytes. On Ascend 910B, signed INT8
+        load/store tiles can have eight contiguous columns. For these
+        tiles the base, leading strides and column offsets can be aligned
+        to eight bytes.
     :param block_shape: The shape of block to be loaded/stored from global memory
 
     Notes
@@ -2578,7 +2682,10 @@ def _add_reduction_docstr(name: str, return_indices_arg: str = None, tie_break_a
     :type {tie_break_arg}: bool"""
         if dtype_arg is not None:
             docstr += f"""
-    :param {dtype_arg}: the desired data type of the returned tensor. If specified, the input tensor is casted to :code:`{dtype_arg}` before the operation is performed. This is useful for preventing data overflows. If not specified, integer and bool dtypes are upcasted to :code:`tl.int32` and float dtypes are upcasted to at least :code:`tl.float32`.
+    :param {dtype_arg}: cast the input to this type before reduction.
+        Ascend :code:`sum` preserves the input type by default, except that
+        boolean inputs are counted in :code:`tl.int32`. Use
+        :code:`dtype=tl.int32` to accumulate INT8 values in INT32.
     :type {dtype_arg}: tl.dtype"""
 
         func.__doc__ = docstr.format(name=name)
