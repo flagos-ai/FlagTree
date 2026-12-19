@@ -7,9 +7,59 @@
 
 #include "BufferOpsEmitter.h"
 
+#include <limits>
+
 using namespace triton::HCU;
 
 namespace {
+
+// HCU GFX9 128-bit buffer resource descriptor (V#) layout for supported HCU
+// GFX9 targets (gfx928, gfx92a, gfx936, gfx938, gfx946):
+//   Low 64-bit word (SQ_BUF_RSRC_WORD0..1):
+//     bits [47:0]  (48 bits): base address
+//     bits [63:48] (16 bits): stride and cache-swizzle control
+//   High 64-bit word (SQ_BUF_RSRC_WORD2..3):
+//     bits [31:0]  (32 bits): num_records in bytes
+//     bits [63:32] (32 bits): resource flags (DST_SEL[11:0]=0,
+//                             NUM_FORMAT[14:12]=7 (float),
+//                             DATA_FORMAT[18:15]=4 (32-bit), TYPE[31:30]=0)
+constexpr unsigned kGFX9BufferRsrcAddrSpace = 8;
+constexpr unsigned kGFX9BufferRsrcBitWidth = 128;
+constexpr unsigned kGFX9BaseAddrBitWidth = 48;
+constexpr uint64_t kGFX9BaseAddrMask =
+    (uint64_t{1} << kGFX9BaseAddrBitWidth) - 1;
+constexpr unsigned kGFX9StrideBitWidth = 16;
+constexpr unsigned kGFX9StrideShift = kGFX9BaseAddrBitWidth;
+constexpr unsigned kGFX9NumRecordsBitWidth = 32;
+constexpr unsigned kGFX9FlagsBitWidth = 32;
+constexpr unsigned kGFX9FlagsShift = kGFX9NumRecordsBitWidth;
+constexpr uint32_t kGFX9NumFormatShift = 12;
+constexpr uint32_t kGFX9NumFormatFloat = 7;
+constexpr uint32_t kGFX9DataFormatShift = 15;
+constexpr uint32_t kGFX9DataFormat32Bit = 4;
+constexpr uint32_t kGFX9DefaultBufferFlags =
+    (kGFX9NumFormatFloat << kGFX9NumFormatShift) |
+    (kGFX9DataFormat32Bit << kGFX9DataFormatShift);
+constexpr uint32_t kGFX9DefaultNumRecordsBytes =
+    static_cast<uint32_t>(std::numeric_limits<int32_t>::max() - 1);
+
+static_assert(kGFX9BaseAddrBitWidth + kGFX9StrideBitWidth == 64,
+              "GFX9 buffer descriptor low word must be 64 bits");
+static_assert(kGFX9NumRecordsBitWidth + kGFX9FlagsBitWidth == 64,
+              "GFX9 buffer descriptor high word must be 64 bits");
+
+bool supportsGFX9BufferResourceDescriptor(const TargetInfo &targetInfo) {
+  switch (targetInfo.getGPUKind()) {
+  case llvm::AMDGPU::GK_GFX928: /* ZD */
+  case llvm::AMDGPU::GK_GFX92A: /* YY */
+  case llvm::AMDGPU::GK_GFX936: /* BMZ */
+  case llvm::AMDGPU::GK_GFX938: /* NMZ */
+  case llvm::AMDGPU::GK_GFX946: /* SB */
+    return true;
+  default:
+    return false;
+  }
+}
 
 // Utility function to determine if a scalar/tensor value is zero
 bool isZero(Value v) {
@@ -35,67 +85,53 @@ BufferEmitter::BufferEmitter(RewriterBase &rw, Location loc, TargetInfo ti)
 
 Value BufferEmitter::createResourceDescriptor(Value basePtr,
                                               Value blockStride) {
+  (void)blockStride;
+  if (!supportsGFX9BufferResourceDescriptor(targetInfo)) {
+    emitError(loc)
+        << "native GFX9 addrspace(8) buffer resource descriptor is only "
+           "supported on HCU GFX9 targets (gfx928, gfx92a, gfx936, gfx938, "
+           "gfx946), got '"
+        << targetInfo.getArch() << "'";
+    return Value{};
+  }
+
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  // 1. Create the resource descriptor
-  // bits 0-11: dst sel, ignored by these intrinsics
-  // bits 12-14: data format (ignored, must be nonzero, 7=float)
-  // bits 15-18: data format (ignored, must be nonzero, 4=32bit)
-  // bit 19: In nested heap (0 here)
-  // bit 20: Behavior on unmap (0 means  "return 0 / ignore")
-  // bits 21-22: Index stride for swizzles (N/A)
-  // bit 23: Add thread ID (0)
-  // bit 24: Reserved to 1 (RDNA) or 0 (CDNA)
-  // bits 25-26: Reserved (0)
-  // bit 27: Buffer is non-volatile (CDNA only)
-  // bits 28-29: Out of bounds select (RDNA only)
-  //             (0 = structured,
-  //              1 = check index,
-  //              2 = none,
-  //              3 = either swizzles or testing against offset field)
-  // bits 30-31: Type (must be 0)
-  uint32_t flags = (7 << 12) | (4 << 15);
-  if (llvm::is_contained({ISAFamily::RDNA2, ISAFamily::RDNA3, ISAFamily::RDNA4},
-                         targetInfo.getISAFamily())) {
-    flags |= (1 << 24);
-    uint32_t oob = 3;
-    flags |= (oob << 28);
-  }
-
-  Value stride = b.int_val(16, 0);
-  if (llvm::is_contained({ISAFamily::CDNA3, ISAFamily::CDNA4},
-                         targetInfo.getISAFamily())) {
+  Value stride = b.int_val(kGFX9StrideBitWidth, 0);
 #if 0
-    // Turn off cache-swizzling for the time being while we are figuring out
-    // how to safely use it.
-    if (blockStride) {
-      Value enableSwizzle = b.int_val(16, 16384);
-      Value mask14b = b.int_val(16, 16383);
-      // Cache swizzle supports only upto 8k stride. Also simply swizzling the
-      // largest available stride (8k) doesn't help those unsupported large
-      // stride. Especially better to avoid using the stride which is 2^N when
-      // N>13, e.g. by add padding to the buffer.
-      Value stride16b =
-          LLVM::TruncOp::create(rewriter, loc, i16_ty, blockStride);
-      Value strideSat = LLVM::AndOp::create(rewriter, loc, stride16b, mask14b);
-      // stride[13:0] = swizzling stride
-      // stride[14] = swizzle enabling bit
-      stride = LLVM::OrOp::create(rewriter, loc, enableSwizzle, strideSat);
-    }
-#endif
+  // Turn off cache-swizzling for the time being while we are figuring out
+  // how to safely use it on HCU GFX9 targets.
+  if (blockStride) {
+    Value enableSwizzle = b.int_val(kGFX9StrideBitWidth, 16384);
+    Value mask14b = b.int_val(kGFX9StrideBitWidth, 16383);
+    // Cache swizzle supports only upto 8k stride. Also simply swizzling the
+    // largest available stride (8k) doesn't help those unsupported large
+    // stride. Especially better to avoid using the stride which is 2^N when
+    // N>13, e.g. by add padding to the buffer.
+    Value stride16b =
+        LLVM::TruncOp::create(rewriter, loc, i16_ty, blockStride);
+    Value strideSat = LLVM::AndOp::create(rewriter, loc, stride16b, mask14b);
+    // stride[13:0] = swizzling stride
+    // stride[14] = swizzle enabling bit
+    stride = LLVM::OrOp::create(rewriter, loc, enableSwizzle, strideSat);
   }
+#endif
 
-  // The bundled LLVM and DTK clang disagree on the byte-count type of
-  // make.buffer.rsrc. Both accept the native GFX9 descriptor in address
-  // space 8.
-  Value base = b.and_(b.ptrtoint(i64_ty, basePtr), b.i64_val(0xffffffffffff));
+  // Bundled FlagTree LLVM and DTK clang disagree on the num_records integer
+  // bit-width of llvm.amdgcn.make.buffer.rsrc (i64 vs. i32). Both accept the
+  // native 128-bit GFX9 descriptor in address space 8.
+  Value base =
+      b.and_(b.ptrtoint(i64_ty, basePtr), b.i64_val(kGFX9BaseAddrMask));
   Value baseAndStride =
-      b.or_(base, b.shl(b.zext(i64_ty, stride), b.i64_val(48)));
-  constexpr uint32_t numRecords = std::numeric_limits<int32_t>::max() - 1;
-  uint64_t extentAndFlags = (uint64_t{flags} << 32) | numRecords;
+      b.or_(base, b.shl(b.zext(i64_ty, stride), b.i64_val(kGFX9StrideShift)));
+  constexpr uint64_t extentAndFlags =
+      (uint64_t{kGFX9DefaultBufferFlags} << kGFX9FlagsShift) |
+      uint64_t{kGFX9DefaultNumRecordsBytes};
   Value words =
       packLLVector(loc, {baseAndStride, b.i64_val(extentAndFlags)}, rewriter);
-  Value descriptor = b.bitcast(words, rewriter.getIntegerType(128));
-  Type rsrcType = LLVM::LLVMPointerType::get(rewriter.getContext(), 8);
+  Value descriptor =
+      b.bitcast(words, rewriter.getIntegerType(kGFX9BufferRsrcBitWidth));
+  Type rsrcType = LLVM::LLVMPointerType::get(rewriter.getContext(),
+                                             kGFX9BufferRsrcAddrSpace);
   return b.inttoptr(rsrcType, descriptor);
 }
 

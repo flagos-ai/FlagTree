@@ -771,6 +771,8 @@ struct BufferLoadOpConversion
     // Create the resource descriptor and then emit the buffer_load intrinsic(s)
     // Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr, llStride);
     Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr);
+    if (!rsrcDesc)
+      return failure();
     SmallVector<Value> loadedVals;
     Type vecTy = LLVM::getVectorType(valueElemTy, vec);
     for (size_t vecStart = 0; vecStart < numElems; vecStart += vec) {
@@ -902,6 +904,8 @@ struct BufferLoadToLocalOpConversion
     // based on the collected shared addresses and vector size
     // Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr, llStride);
     Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr);
+    if (!rsrcDesc)
+      return failure();
 
     Value threadPred = emitRedundantThreadPredicate(
         getFreeVariableMasks(ptrType), rewriter, loc, targetInfo);
@@ -1418,6 +1422,8 @@ struct BufferAtomicRMWOpConversion
     //        field particularly) should be considered.
     // Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr, llStride);
     Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr);
+    if (!rsrcDesc)
+      return failure();
     SmallVector<Value> loadedVals;
 
     // We need to manually emit memory fences (LLVM doesn't do this for buffer
@@ -1542,6 +1548,8 @@ struct BufferAtomicCASOpConversion
     //        field particularly) should be considered.
     // Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr, llStride);
     Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr);
+    if (!rsrcDesc)
+      return failure();
     SmallVector<Value> loadedVals;
 
     // We need to manually emit memory fences (LLVM doesn't do this for buffer
@@ -1750,6 +1758,8 @@ struct BufferStoreOpConversion
     //        particularly) should be considered.
     // Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr, llStride);
     Value rsrcDesc = bufferEmitter.createResourceDescriptor(llPtr);
+    if (!rsrcDesc)
+      return failure();
     MLIRContext *ctx = rewriter.getContext();
     auto moduleOp = op->getParentOfType<ModuleOp>();
     auto freeVarMasks = getFreeVariableMasks(valueTy);

@@ -62,8 +62,9 @@ struct BufferEmitter {
   BufferEmitter(RewriterBase &rw, Location loc,
                 mlir::triton::HCU::TargetInfo ti);
 
-  // Create a resource descriptor that points to the area of memory we want to
-  // load from
+  // Create a 128-bit GFX9 addrspace(8) buffer resource descriptor for
+  // supported HCU GFX9 targets (gfx928, gfx92a, gfx936, gfx938, gfx946).
+  // Emits an error and returns a null Value on unsupported targets.
   Value createResourceDescriptor(Value basePtr, Value inferredStride = nullptr);
 
   // Emit a predicated rocdl.raw.ptr.buffer.load
