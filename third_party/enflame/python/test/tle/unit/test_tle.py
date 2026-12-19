@@ -824,8 +824,7 @@ class TestAllocSharding:
             self._alloc(tle.sharding(self.MESH, partial=["cluster_x"]))
 
     def test_split_all_cluster_axes_is_shared_by_whole_cluster(self):
-        for split in (("cluster_x", "cluster_y"), (("cluster_x", "cluster_y"), []),
-                      (("cluster_x", ), ("cluster_y", ))):
+        for split in (("cluster_x", "cluster_y"), (("cluster_x", "cluster_y"), []), (("cluster_x", ), ("cluster_y", ))):
             _, handle = self._alloc(tle.sharding(self.MESH, split=split))
 
             assert handle.attrs["ttg.local_alloc.mesh_share"] == ("bool", True)
@@ -952,9 +951,8 @@ class TestAllocSharding:
     def test_rejects_mesh_with_too_many_cluster_axes(self):
         # Launch inference can only map three hardware cluster axes; a fourth
         # axis would otherwise be flattened and emit an inconsistent mesh_axis.
-        mesh = tle.device_mesh({
-            "block_cluster": [("cluster_x", 2), ("cluster_y", 3), ("cluster_z", 1), ("cluster_w", 1)]
-        })
+        mesh = tle.device_mesh(
+            {"block_cluster": [("cluster_x", 2), ("cluster_y", 3), ("cluster_z", 1), ("cluster_w", 1)]})
 
         with pytest.raises(RuntimeError, match="only 3 are supported"):
             self._alloc(tle.sharding(mesh, split=(("cluster_y", ), [])))

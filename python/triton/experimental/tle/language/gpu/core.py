@@ -446,10 +446,11 @@ def memory_space(input, space, _builder=None, _semantic: TLESemantic | None = No
     return input
 
 
-
 _SHARDING_BACKENDS = ("enflame", )
 _SHARDING_ARCHS = ("gcu400", "gcu410")
 _CLUSTER_AXIS_TOKENS = ("cluster_x", "cluster_y", "cluster_z")
+
+
 def _require_sharding_backend(_semantic=None):
     """Reject cluster placement on backends/archs that ignore the placement attrs."""
     from triton import _flagtree_backend
@@ -504,14 +505,12 @@ def _resolve_sharding_placement(sharding, storage, _semantic, *, split_ranks=Non
         raise ValueError(f"alloc sharding split axes must be cluster dimensions "
                          f"{list(cluster_axes)}, got {invalid}")
 
-    if mesh is not None and (
-            mesh.shape != mesh._physical_shape
-            or mesh.dim_names != mesh._physical_dim_names
-            or tuple(mesh._physical_ids) != tuple(builtins.range(len(mesh._physical_ids)))):
+    if mesh is not None and (mesh.shape != mesh._physical_shape or mesh.dim_names != mesh._physical_dim_names
+                             or tuple(mesh._physical_ids) != tuple(builtins.range(len(mesh._physical_ids)))):
         raise ValueError(f"alloc sharding does not support reshaped or sliced meshes; "
                          f"mesh member mapping does not match the physical topology "
                          f"(shape {mesh.shape}, physical shape {mesh._physical_shape})")
-    
+
     for axis in sorted(axes):
         if axis not in mesh.dim_names:
             raise ValueError(f"alloc sharding split axis {axis!r} is not a mesh dimension; "

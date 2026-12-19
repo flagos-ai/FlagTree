@@ -211,8 +211,8 @@ def _uses_tle_distributed(mod):
         "tle.get_device_id",
         "tle.get_num_pes",
         "tle.get_world_rank",
-        "tle.signal",          # covers tle.signal_wait too
-        "tle.flagcx signal",   # FlagCx layer: signal / signal_wait
+        "tle.signal",  # covers tle.signal_wait too
+        "tle.flagcx signal",  # FlagCx layer: signal / signal_wait
         "tle.flagcx_barrier",
         "tle.node_put",
         "tle.node_get",
@@ -226,6 +226,7 @@ def _uses_tle_distributed(mod):
         return bool(flagcx_rt_conf.is_available)
     except Exception:
         return False
+
 
 def _flagcx_bitcode_hash():
     try:
