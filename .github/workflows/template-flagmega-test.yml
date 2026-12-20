@@ -34,11 +34,11 @@ on:
         required: true
         type: string
       backend:
-        description: 'Backend whose change detection gates the job (nvidia, amd)'
+        description: 'Backend whose change detection gates the job (nvidia, amd, ascend)'
         required: true
         type: string
       gpu-env-var:
-        description: 'Device visibility variable (CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES)'
+        description: 'Device visibility variable (CUDA_VISIBLE_DEVICES, HIP_VISIBLE_DEVICES, ASCEND_RT_VISIBLE_DEVICES)'
         required: true
         type: string
       flagtree-build-command:
@@ -118,9 +118,14 @@ jobs:
         if: ${{ steps.gate.outputs.run == 'true' }}
         shell: bash
         env:
+          BACKEND: ${{ inputs.backend }}
           FLAGTREE_BUILD_COMMAND: ${{ inputs.flagtree-build-command }}
           USE_FLAGMEGA: 'ON'
         run: |
+          if [[ "$BACKEND" == "ascend" ]]; then
+            source /usr/local/Ascend/ascend-toolkit/set_env.sh
+            source ~/env.sh
+          fi
           set -euo pipefail
           # FlagMega's OR-Tools needs protobuf >= 5.26.1, which the runners'
           # pinned protobuf 4.24.4 forbids, so build and test in a job-local
@@ -144,6 +149,7 @@ jobs:
       - name: Run FlagMega tests
         if: ${{ steps.gate.outputs.run == 'true' }}
         env:
+          BACKEND: ${{ inputs.backend }}
           GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
           GPU_WORKERS_PER_DEVICE: ${{ inputs.gpu-workers-per-device }}
           REQUIRE_FLAGCX: ${{ inputs.require-flagcx }}
@@ -153,6 +159,9 @@ jobs:
           OPENBLAS_NUM_THREADS: '1'
         shell: bash
         run: |
+          if [[ "$BACKEND" == "ascend" ]]; then
+            source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          fi
           source ~/env.sh
           source "$FLAGMEGA_VENV/bin/activate"
           if [[ "$REQUIRE_FLAGCX" == "true" ]]; then
@@ -164,13 +173,26 @@ jobs:
           PY
           fi
 
-          # Devices this job may use: the runner's isolation variable when set,
-          # otherwise every device PyTorch sees (CUDA and ROCm builds alike).
+          # Use the runner's assignment when set, or enumerate PyTorch devices.
           gpu_devices=()
           if [[ -n "${!GPU_ENV_VAR:-}" ]]; then
             IFS=, read -ra gpu_devices <<< "${!GPU_ENV_VAR}"
           else
-            mapfile -t gpu_devices < <(python3 -c 'import torch; print("\n".join(map(str, range(torch.cuda.device_count()))))')
+            device_count=$(python3 - <<'PY'
+          import os
+          import torch
+
+          if os.environ["BACKEND"] == "ascend":
+              import torch_npu
+
+              print(torch.npu.device_count())
+          else:
+              print(torch.cuda.device_count())
+          PY
+            )
+            for ((device = 0; device < device_count; device++)); do
+              gpu_devices+=("$device")
+            done
           fi
           if (( ${#gpu_devices[@]} == 0 )); then
             echo "::error::No devices are visible through $GPU_ENV_VAR for the FlagMega GPU tests"
@@ -197,8 +219,22 @@ jobs:
             return "$status"
           }
 
-          cd third_party/flagmega
           tests=(--durations=20 tests)
+          if [[ "$BACKEND" == "ascend" ]]; then
+            python3 - <<'PY'
+          import torch
+          import torch_npu
+          from triton._flagtree_backend import FLAGTREE_BACKEND
+
+          if FLAGTREE_BACKEND != "ascend" or not torch.npu.is_available():
+              raise RuntimeError("FlagMega Ascend CI requires an Ascend FlagTree build and a visible NPU")
+          PY
+            python3 -m pytest -q third_party/ascend/tle_dsa/tests
+            # The common suite includes offline CUDA compilation tests. The
+            # Ascend lane exercises its own compiler, codegen and runtime tests.
+            tests+=(-k ascend)
+          fi
+          cd third_party/flagmega
           env "$GPU_ENV_VAR=" python3 -m pytest "${tests[@]}" \
             -n 32 --dist worksteal -m 'not gpu and not multi_gpu' &
           cpu_pid=$!
@@ -218,21 +254,35 @@ jobs:
 
       - name: Gate FlagMega example decode performance
         if: ${{ steps.gate.outputs.run == 'true' && github.event_name == 'pull_request' && github.base_ref == 'main' }}
-        timeout-minutes: 45
+        timeout-minutes: 60
         env:
+          BACKEND: ${{ inputs.backend }}
           GPU_ENV_VAR: ${{ inputs.gpu-env-var }}
-          DIST_DEV: '1'
           OMP_NUM_THREADS: '1'
           MKL_NUM_THREADS: '1'
           OPENBLAS_NUM_THREADS: '1'
         shell: bash
         run: |
+          if [[ "$BACKEND" == "ascend" ]]; then
+            source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          fi
           source ~/env.sh
           set -euo pipefail
           source "$FLAGMEGA_VENV/bin/activate"
-          # Run after the parallel suite and use only the first assigned GPU.
+          # Run after the parallel suite and use only the first assigned device.
           visible_devices=${!GPU_ENV_VAR:-0}
-          env "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP" python3 \
-            third_party/flagmega/examples/02-qwen3-1.7b-bf16/benchmark/performance_gate.py \
-            --candidate-revision "$(git rev-parse HEAD)" \
-            --candidate-flagmega "$(git -C third_party/flagmega rev-parse HEAD)"
+          export "$GPU_ENV_VAR=${visible_devices%%,*}" TMPDIR="$RUNNER_TEMP"
+          candidate_revision=$(git rev-parse HEAD)
+          cd third_party/flagmega
+          case "$BACKEND" in
+            nvidia)
+              models=(qwen3 qwen4)
+              export DIST_DEV=1
+              ;;
+            amd) models=(qwen3) ;;
+            ascend) models=(qwen4-ascend) ;;
+            *) echo "::error::Unsupported FlagMega performance backend $BACKEND"; exit 1 ;;
+          esac
+          python3 ci/run-performance-gates.py --model "${models[@]}" \
+            --candidate-revision "$candidate_revision" \
+            --candidate-flagmega "$(git rev-parse HEAD)"
