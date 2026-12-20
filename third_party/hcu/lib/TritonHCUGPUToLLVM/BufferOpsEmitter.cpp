@@ -7,9 +7,24 @@
 
 #include "BufferOpsEmitter.h"
 
+#include <limits>
+
 using namespace triton::HCU;
 
 namespace {
+
+bool isHCUGFX9Target(const TargetInfo &targetInfo) {
+  switch (targetInfo.getGPUKind()) {
+  case llvm::AMDGPU::GK_GFX928: // ZD
+  case llvm::AMDGPU::GK_GFX92A: // YY
+  case llvm::AMDGPU::GK_GFX936: // BMZ
+  case llvm::AMDGPU::GK_GFX938: // NMZ
+  case llvm::AMDGPU::GK_GFX946: // SB
+    return true;
+  default:
+    return false;
+  }
+}
 
 // Utility function to determine if a scalar/tensor value is zero
 bool isZero(Value v) {
@@ -84,19 +99,32 @@ Value BufferEmitter::createResourceDescriptor(Value basePtr,
 #endif
   }
 
-  // The bundled LLVM and DTK clang disagree on the byte-count type of
-  // make.buffer.rsrc. Both accept the native GFX9 descriptor in address
-  // space 8.
-  Value base = b.and_(b.ptrtoint(i64_ty, basePtr), b.i64_val(0xffffffffffff));
-  Value baseAndStride =
-      b.or_(base, b.shl(b.zext(i64_ty, stride), b.i64_val(48)));
-  constexpr uint32_t numRecords = std::numeric_limits<int32_t>::max() - 1;
-  uint64_t extentAndFlags = (uint64_t{flags} << 32) | numRecords;
-  Value words =
-      packLLVector(loc, {baseAndStride, b.i64_val(extentAndFlags)}, rewriter);
-  Value descriptor = b.bitcast(words, rewriter.getIntegerType(128));
   Type rsrcType = LLVM::LLVMPointerType::get(rewriter.getContext(), 8);
-  return b.inttoptr(rsrcType, descriptor);
+  if (isHCUGFX9Target(targetInfo)) {
+    // Bundled LLVM and DTK clang disagree on the numRecords width of
+    // llvm.amdgcn.make.buffer.rsrc (i64 vs. i32). For HCU GFX9 targets
+    // (gfx928, gfx92a, gfx936, gfx938, gfx946), encode the 128-bit GFX9
+    // descriptor directly: low64 = base[47:0] | (stride[15:0] << 48),
+    // high64 = numRecords[31:0] | (flags[31:0] << 32).
+    Value base =
+        b.and_(b.ptrtoint(i64_ty, basePtr), b.i64_val(0xffffffffffffULL));
+    Value baseAndStride =
+        b.or_(base, b.shl(b.zext(i64_ty, stride), b.i64_val(48)));
+    constexpr uint32_t numRecords = std::numeric_limits<int32_t>::max() - 1;
+    uint64_t extentAndFlags = (uint64_t{flags} << 32) | numRecords;
+    Value words =
+        packLLVector(loc, {baseAndStride, b.i64_val(extentAndFlags)}, rewriter);
+    Value descriptor = b.bitcast(words, rewriter.getIntegerType(128));
+    return b.inttoptr(rsrcType, descriptor);
+  }
+
+  Value flagsConst = b.int_val(32, flags);
+  // HCU : modify to compatible with HCU llvm.
+  Value numRecordsByte = b.int_val(64, std::numeric_limits<int>::max() - 1);
+
+  Value resource = rewriter.createOrFold<ROCDL::MakeBufferRsrcOp>(
+      loc, rsrcType, basePtr, stride, numRecordsByte, flagsConst);
+  return resource;
 }
 
 Value BufferEmitter::emitLoad(Type type, Value rsrcDesc, Value offset,
