@@ -8,7 +8,7 @@ transactions with compute, also known as "pipelining".
 
 On Iluvatar, async global→shared copies use the Streaming Memory Engine (SME).
 Each SME transfer is a 2D tile (16 rows × 64 bytes). Source pointers need an SME
-``IluvatarBlockedLayout`` (``is_sme=True``), destinations need
+``IluvatarBlockedLayout`` (``load_type=1``), destinations need
 ``IluvatarSwizzledSharedLayout(use_tcu=True)``, and ``stride`` must be 64-byte aligned.
 """
 
@@ -39,7 +39,7 @@ if __name__ == "__main__" and not is_corex():
 @gluon.jit
 def memcpy_2d_sme_kernel(in_ptr, out_ptr, M, N, stride_m, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr):
     pid = gl.program_id(0)
-    sme_layout: gl.constexpr = gil.IluvatarBlockedLayout([1, 4], [16, 4], [2, 2], [1, 0], is_sme=True,
+    sme_layout: gl.constexpr = gil.IluvatarBlockedLayout([1, 4], [16, 4], [2, 2], [1, 0], load_type=1,
                                                          sme_warps_per_cta=[2, 2])
     # Column-contiguous register layout: consecutive threads cover consecutive
     # columns, so the global store is coalesced.
@@ -149,7 +149,7 @@ def elementwise_add_sme_kernel(  #
         smem_layout: gl.constexpr,  #
 ):
     pid = gl.program_id(0)
-    sme_layout: gl.constexpr = gil.IluvatarBlockedLayout([1, 4], [16, 4], [2, 2], [1, 0], is_sme=True,
+    sme_layout: gl.constexpr = gil.IluvatarBlockedLayout([1, 4], [16, 4], [2, 2], [1, 0], load_type=1,
                                                          sme_warps_per_cta=[2, 2])
     # Column-contiguous register layout keeps the global store coalesced.
     layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [4, 1], [1, 0])
@@ -287,7 +287,7 @@ def elementwise_add_pipelined_kernel(  #
         smem_layout: gl.constexpr, num_buffers: gl.constexpr,  #
 ):
     pid = gl.program_id(0)
-    sme_layout: gl.constexpr = gil.IluvatarBlockedLayout([1, 4], [16, 4], [2, 2], [1, 0], is_sme=True,
+    sme_layout: gl.constexpr = gil.IluvatarBlockedLayout([1, 4], [16, 4], [2, 2], [1, 0], load_type=1,
                                                          sme_warps_per_cta=[2, 2])
     layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [4, 1], [1, 0])
     xoffs = pid * XBLOCK + gl.arange(0, XBLOCK, gl.SliceLayout(1, sme_layout))
@@ -378,7 +378,7 @@ if __name__ == "__main__":
 # Main takeaways:
 #
 # - Asynchronous instructions allow overlapping memory operations with compute.
-# - Iluvatar SME async copies are 2D, need ``is_sme`` / ``use_tcu`` layouts and a
+# - Iluvatar SME async copies are 2D, need ``load_type`` / ``use_tcu`` layouts and a
 #   64-byte-aligned stride, and are tracked with commit groups
 #   (``wait_group`` → hardware G2S waitcnt).
 # - Software pipelining overlaps async copies with later iterations; more buffers

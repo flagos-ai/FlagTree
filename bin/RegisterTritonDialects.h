@@ -48,6 +48,9 @@
 #ifdef __FLAGTREE_COMMON_IR__
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "nvidia/include/CommonIRToTTGIR/Passes.h"
+#ifdef USE_MACA
+#include "triton/Conversion/CommonIRToTTGIR/Passes.h"
+#endif
 #endif // __FLAGTREE_COMMON_IR__
 #include "triton/Dialect/Gluon/Transforms/Passes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -62,6 +65,11 @@
 #include "TritonAMDGPUToLLVM/Passes.h"
 #include "TritonAMDGPUTransforms/Passes.h"
 #include "TritonAMDGPUTransforms/TritonGPUConversion.h"
+
+#if defined(__PPU__) && defined(__TLE__)
+#include "TritonPPUGPUToLLVM/Passes.h"
+#include "TritonPPUGPUTransforms/Passes.h"
+#endif // __PPU__ && __TLE__
 
 #include "triton/Dialect/Triton/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
@@ -110,11 +118,19 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::triton::nvidia_gpu::registerTritonNvidiaGPUPasses();
   mlir::triton::instrument::registerTritonInstrumentPasses();
   mlir::triton::gluon::registerGluonPasses();
+#if defined(__PPU__) && defined(__TLE__)
+  mlir::registerTritonPPUGPUPasses();
+  mlir::triton::registerTritonPPUGPUToLLVMPasses();
+#endif // __PPU__ && __TLE__
 #ifdef __TLE__
   mlir::triton::tle::registerPasses(); // flagtree tle
 #endif
 #ifdef __FLAGTREE_COMMON_IR__
   mlir::triton::registerCommonIRToTTGIRPasses();
+#ifdef USE_MACA
+  mlir::triton::metax::registerCommonIROptimizeSharedLayouts();
+  mlir::triton::metax::registerCommonIRLowerAsyncGroups();
+#endif
 #endif // __FLAGTREE_COMMON_IR__
   mlir::test::registerTestAliasPass();
   mlir::test::registerTestAlignmentPass();
@@ -159,6 +175,9 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::registerTritonAMDGPUPipeline();
   mlir::registerTritonAMDGPUScheduleLoops();
   mlir::registerTritonAMDGPUCanonicalizePointers();
+#ifdef __TLE__
+  mlir::registerTritonAMDGPUConvertWarpSpecialize();
+#endif
   mlir::registerTritonAMDGPUConvertToBufferOps();
   mlir::registerTritonAMDGPUInThreadTranspose();
   mlir::registerTritonAMDGPUCoalesceAsyncCopy();

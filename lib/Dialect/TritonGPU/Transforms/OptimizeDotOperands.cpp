@@ -115,29 +115,37 @@ static Value stripMemDescViews(Value value) {
 static bool isBackedByLocalAlloc(Value value, llvm::DenseSet<Value> &active);
 
 #ifdef __TLE__
-// PPU only: true for a memdesc defined directly by a local_alloc with a
-// non-trivial swizzled shared encoding (max phase > 1, i.e. chosen explicitly
-// rather than the plain default) that is written by local_store: that layout
-// was picked for the stores, so it is kept.
-static bool keepsStoredSwizzledLayout(Value memDesc) {
-  auto alloc = memDesc.getDefiningOp<LocalAllocOp>();
-  if (!alloc || alloc.getSrc())
-    return false;
-  auto module = alloc->getParentOfType<ModuleOp>();
+// Whether a shared buffer read transposed as a dot operand keeps its encoding
+// instead of being retagged for that read. The PPU backend reads a transposed
+// operand from any swizzled layout, so a retag is only worth it for a buffer
+// nothing else shares: a local_alloc with the plain default layout (max phase
+// 1) and no views. A non-trivial swizzle (max phase > 1) was chosen by the
+// kernel for its stores or async copies and is kept, unless the allocation is
+// initialized from a value, which retags it. A view, a captured or loop-carried
+// value, or an allocation with views is kept too: retagging would leave the
+// other users on the old encoding for the same bytes. A PPU build still
+// compiles kernels for other targets, so the answer is keyed on the module's
+// target, not on the build.
+static bool keepsSwizzledLayoutForDotOperand(Value memDesc) {
+  auto *region = memDesc.getParentRegion();
+  auto module = region ? region->getParentOfType<ModuleOp>() : nullptr;
   auto target =
       module ? module->getAttrOfType<StringAttr>(AttrTargetName) : nullptr;
   if (!target || !target.strref().starts_with("ppu:"))
+    return false;
+  auto alloc = memDesc.getDefiningOp<LocalAllocOp>();
+  if (!alloc)
+    return true;
+  for (Operation *user : alloc->getUsers())
+    if (user->hasTrait<OpTrait::MemDescViewTrait>())
+      return true;
+  if (alloc.getSrc())
     return false;
   auto memDescTy = dyn_cast<MemDescType>(memDesc.getType());
   if (!memDescTy)
     return false;
   auto swizzled = dyn_cast<SwizzledSharedEncodingAttr>(memDescTy.getEncoding());
-  if (!swizzled || swizzled.getMaxPhase() <= 1)
-    return false;
-  for (Operation *user : memDesc.getUsers())
-    if (isa<LocalStoreOp>(user))
-      return true;
-  return false;
+  return swizzled && swizzled.getMaxPhase() > 1;
 }
 #endif
 
@@ -317,7 +325,7 @@ public:
         // keeps its encoding: retagging it for this read would move the cost
         // to every store (e.g. a row-major tile becoming column-major), and
         // the transposed view below can be read from the existing encoding.
-        if (!keepsStoredSwizzledLayout(srcMemDesc)) {
+        if (!keepsSwizzledLayoutForDotOperand(srcMemDesc)) {
           auto updatedMemDescTy = MemDescType::get(
               srcMemDescTy.getShape(), srcMemDescTy.getElementType(),
               newInnerCvtEnc, srcMemDescTy.getMemorySpace(),

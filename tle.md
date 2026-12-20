@@ -107,23 +107,27 @@ final NVIDIA backend contract. The `CommonIRToTTGIR` pass must eliminate all
 `tile.*`, `!tile.buf`, and temporary buffer-to-memdesc bridges before the
 remaining TTGIR pipeline runs.
 
-The path is selected at build time and is disabled by default. It currently
-supports only the default NVIDIA backend. Place a compatible checkout of the
-official [FLIR](https://github.com/flagos-ai/flir) `main` branch at
-`third_party/flir`, then build FlagTree with:
+By default the `enflame` / `hcu` / `iluvatar` / `metax` / `mthreads` builds
+automatically download [FLIR](https://github.com/flagos-ai/flir) into
+`third_party/flir` and compile CommonIR support. The `ascend` and `tsingmicro` builds also
+use FLIR.
+The NVIDIA and AMD builds do not compile CommonIR by default; to enable it on
+NVIDIA, opt in at install time:
 
 ```bash
-git clone https://github.com/flagos-ai/flir.git third_party/flir
 FLAGTREE_COMMON_IR=1 python -m pip install -e . --no-build-isolation
+python test/CommonIR/native_matmul_gpu.py
 ```
 
-The environment variable `FLAGTREE_COMMON_IR` sets the internal CMake variable
-`FLAGTREE_COMMON_IR_ENABLED`. When enabled, the C++ build defines
-`__FLAGTREE_COMMON_IR__`, exposes one capability query to Python, and registers
-the CommonIR dialect and conversion pass only for this build. Do not set
-`FLAGTREE_BACKEND` at the same time. Rebuild FlagTree when
-switching between the native and CommonIR paths; this is not a per-kernel
-runtime option.
+- **Build time**: `FLAGTREE_COMMON_IR=0` skips compiling CommonIR (already the
+  default for NVIDIA / AMD).
+- **Runtime**: a build that includes CommonIR support uses the **CommonIR path by
+  default**. Set `FLAGTREE_COMMON_IR=0` before starting a process to fall back to
+  the native TTGIR path. A build without CommonIR support always uses the native
+  path and this variable has no effect.
+
+> Note: NVIDIA's CommonIR adaptation is still in progress; it is currently not
+> enabled by default and a follow-up PR will restore it.
 
 Supported GPU buffer forms are:
 
@@ -153,7 +157,7 @@ frontend diagnostic instead of silently bypassing CommonIR:
 
 - aliased `tle.gpu.alloc` buffers;
 - `tle.gpu.copy` with a mask, or a completion barrier outside global-to-shared TMA copy;
-- remote-buffer `tle.gpu.local_ptr`;
+- remote-buffer `tle.gpu.local_ptr` outside CUDA SM90+ thread block clusters;
 - normal pointer copies with offsets (offset the pointer operands instead).
 
 After building, the focused checks are:
@@ -489,12 +493,11 @@ def remote(
                                # defaults to "cluster"
     dtype=None,                # tl.dtype; optional on cluster path, inferred when omitted;
                                # required on device/node paths
-    offset=None,               # Python int or scalar integer tensor; required on device path;
-                               # unsupported on cluster/node paths (omit)
-    coopkind=None,             # optional on node path: "thread" | "warp" | "block" or GroupKind;
-                               # default GroupKind.BLOCK; unsupported on cluster/device paths (omit)
-    context_id=0,              # optional on node path: compile-time int in [0, INT32_MAX], default 0;
-                               # unsupported on cluster/device paths (omit)
+    offset=None,               # Python int or scalar integer tensor, required for direct device access
+    coopkind=None,             # optional for FlagCX put/get, one of "thread" | "warp" | "block" or GroupKind
+                               # defaults to GroupKind.BLOCK
+    context_id=0,              # optional for FlagCX put/get, compile-time int in [0, INT32_MAX], default 0
+    mode=None,                 # "copy" explicitly selects FlagCX put/get for device space
 ):
     """
     For cluster, a pointer input returns a cluster remote pointer and a buffered_tensor
@@ -511,7 +514,7 @@ The cluster path targets shared-memory access across blocks within one thread bl
 - A shared-memory pointer (scalar or tensor): returns a remote pointer in the cluster address space directly, usable in `tl.load` / `tl.store`; a block-tensor input keeps its shape.
 - A tle buffered_tensor: returns a remote-marked buffer; materialize remote pointer views with `tle.gpu.local_ptr(...)`.
 
-`shard_id` is the id of the target block inside the cluster; with `scope`, coordinates are linearized through the mesh, and launch cluster dimensions are inferred from that mesh (requiring `num_ctas=1`, one program per block). For pointers already in cluster-shared space, `shard_id=0` returns the local access as-is. The cluster / device paths do not support the node-only arguments `coopkind` / `context_id`.
+`shard_id` is the id of the target block inside the cluster; with `scope`, coordinates are linearized through the mesh, and launch cluster dimensions are inferred from that mesh (requiring `num_ctas=1`, one program per block). For pointers already in cluster-shared space, `shard_id=0` returns the local access as-is.
 
 Example (read a SMEM tile from a neighbor block):
 
@@ -524,9 +527,9 @@ vals = tl.load(remote_ptr)
 
 ###### Device Path (intra-node cross-GPU communication, NVLink P2P)
 
-The device path targets direct memory access between GPUs within one node through a FlagCX registered window (symmetric memory, NVLink P2P). Like the node path, `tensor` is the `DistributedRtContext` returned by `create_dist_tensor`, but the returned remote pointer lives in the ordinary global address space, and the `offset` argument is **required** — it fixes the element offset inside the remote window (Python int or scalar integer tensor, normalized to i64 internally).
+By default, the device path accesses memory directly between GPUs within one node through a FlagCX registered window (symmetric memory, NVLink P2P). Pass the `DistributedRtContext` returned by `create_dist_tensor` as `tensor`. The returned remote pointer lives in the ordinary global address space. This path requires `offset`, the element offset inside the remote window (Python int or scalar integer tensor, normalized to i64 internally).
 
-Key difference from the node path: the device-path remote pointer is an ordinary global pointer, so subsequent `tl.load` / `tl.store` support arbitrary tiled / multi-dimensional access with **no "contiguous transfer only" restriction**; the offset base is fixed once by `offset`, and further pointer arithmetic behaves like normal global-pointer math.
+Direct pointer access supports tiled and multidimensional `tl.load` and `tl.store`. The `offset` sets the base for subsequent global pointer arithmetic.
 
 Example (scatter a local input shard to a peer GPU in the same node):
 
@@ -540,9 +543,26 @@ scatter_ptrs = (remote_base +
 tl.store(scatter_ptrs, values, mask=scatter_row_mask & col_mask)
 ```
 
+On the NVIDIA backend, set `FLAGCX_LOAD=ON` or pass `mode="copy"` to compile a paired `tl.load` and `tl.store` in `space="device"` into an intra-node FlagCX put/get. Use a node-local rank for `shard_id` and add element offsets to the returned pointer. The copy follows the same contiguous-range and load/store pairing constraints as the node path below.
+
+For both device paths, an integer `shard_id` is a node-local rank. A tuple is a coordinate in `scope`. For example, with `scope=tle.device_mesh({"device": 4})[2:4]` created on the host, `shard_id=(0,)` selects local rank 2, while `shard_id=0` still selects local rank 0.
+
 ###### Node Path (inter-node communication, FlagCX/RDMA)
 
 The node path targets cross-node point-to-point transfers, using FlagCX registered memory (symmetric window) for the data plane.
+
+**HCU backend: communication interface selection and environment connectivity.** When using FlagCX/RDMA on the HCU backend, ensure that the SHCA interfaces selected by each rank provide the network connectivity required by the workload. In deployments with isolated network planes, selecting communication interfaces solely by proximity to each GPU may select SHCAs that cannot reach each other, causing communication failures.
+
+For example, in a local test environment with network isolation configured, `{shca_0, shca_3}` and `{shca_1, shca_2}` each have connectivity within the group, but not between groups. This behavior is specific to the deployment and is not a universal limitation of the HCU backend; other user environments may not exhibit this issue. In the table below, rows are senders and columns are receivers (`PASS`: reachable; `FAIL`: unreachable).
+
+| Sender / Receiver | `shca_0` | `shca_1` | `shca_2` | `shca_3` |
+| --- | --- | --- | --- | --- |
+| `shca_0` | PASS | FAIL | FAIL | PASS |
+| `shca_1` | FAIL | PASS | PASS | FAIL |
+| `shca_2` | FAIL | PASS | PASS | FAIL |
+| `shca_3` | PASS | FAIL | FAIL | PASS |
+
+If a similar issue occurs, verify connectivity between the interfaces actually selected, then adjust interface selection or check the network configuration. Interface numbering and grouping must be determined from the actual environment.
 
 `context_id` has the same user-level meaning as
 `tle.distributed_barrier(..., context_id=...)`: it selects a pre-created

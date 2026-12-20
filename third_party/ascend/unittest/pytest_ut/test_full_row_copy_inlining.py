@@ -50,3 +50,14 @@ def test_marker_is_derived_from_ir(attrs, expected):
               'attributes {mix_mode = "aiv", parallel_mode = "simd"} { return } }')
     _, metadata = compiler._parse_linalg_metadata(linalg, {"has_full_row_copy": not expected})
     assert metadata["has_full_row_copy"] == expected
+
+
+@pytest.mark.parametrize("status,output,supported", [
+    (0, "--enable-optimized-metaop", True),
+    (0, "--enable-lib-call-no-inline", False),
+    (1, "--enable-optimized-metaop", False),
+])
+def test_bishengir_option_probe(monkeypatch, tmp_path, status, output, supported):
+    monkeypatch.setattr(compiler.subprocess, "run",
+                        lambda *_args, **_kwargs: SimpleNamespace(returncode=status, stdout=output))
+    assert compiler._supports_bishengir_option(str(tmp_path / "compiler"), "--enable-optimized-metaop") == supported
