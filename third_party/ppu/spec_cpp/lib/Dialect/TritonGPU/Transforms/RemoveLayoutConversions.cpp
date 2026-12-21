@@ -1008,7 +1008,30 @@ bool LayoutPropagation::collectProducerClosure(Proposal &proposal, Value target,
                                                  numThreads));
 
         if (newPerThread > basePerThread && newPerThread > idealPerThread * 2) {
-          return false;
+          // A broadcast operand (a tensor with a unit dimension) loaded in a
+          // wider vector layout can trade redundant per-warp loads for the
+          // in-loop convert that broadcasts it into the accumulator layout.
+          // Allow that only when the retag widens the fastest-dimension
+          // vector run, keeps the same memory order, and stays within 4x of
+          // the ideal per-thread distribution.
+          auto baseBlocked = dyn_cast_or_null<BlockedEncodingAttr>(
+              resultType.getEncoding());
+          auto targetBlocked = dyn_cast_or_null<BlockedEncodingAttr>(encoding);
+          bool unitDim = false;
+          for (int64_t d : resultType.getShape())
+            unitDim |= (d == 1);
+          bool wideningAllowed = false;
+          if (baseBlocked && targetBlocked && unitDim &&
+              newPerThread <= idealPerThread * 4 &&
+              getOrderForMemory(resultType) == getOrderForMemory(targetType)) {
+            auto baseOrder = getOrderForMemory(resultType);
+            if (!baseOrder.empty() &&
+                getContigAlongMemoryOrder(targetType) >
+                    getContigAlongMemoryOrder(resultType))
+              wideningAllowed = true;
+          }
+          if (!wideningAllowed)
+            return false;
         }
       }
 #endif // __PPU__
@@ -1061,11 +1084,36 @@ bool LayoutPropagation::collectProducerClosure(Proposal &proposal, Value target,
   if (auto cvtOp = dyn_cast<ConvertLayoutOp>(defOp)) {
     if (stopAtConvertSrc)
       return true;
+#ifdef __PPU__
+    // Retagging across a convert moves its source to the same target layout,
+    // making the convert redundant. A multi-use source is only safe when all
+    // of its other users are converts to that same target layout, so they all
+    // disappear together instead of stranding new converts.
+    if (!cvtOp.getSrc().hasOneUse()) {
+      for (Operation *user : cvtOp.getSrc().getUsers()) {
+        if (user == cvtOp)
+          continue;
+        bool ok =
+            (isa<ConvertLayoutOp>(user) &&
+             getTensorEncoding(cast<ConvertLayoutOp>(user).getResult()) ==
+                 encoding) ||
+            user->hasTrait<OpTrait::Elementwise>() ||
+            user->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
+            isa<BroadcastOp, ExpandDimsOp>(user) ||
+            isEncodingUniformPureOp(user);
+        if (!ok)
+          return false;
+      }
+    }
+    return collectProducerClosure(proposal, cvtOp.getSrc(), encoding,
+                                  depth - 1, stopAtConvertSrc, allowBlockArgs);
+#else
     Attribute srcEncoding = inferSrcEncoding(defOp, encoding);
     if (!srcEncoding)
       return false;
     return collectProducerClosure(proposal, cvtOp.getSrc(), srcEncoding,
                                   depth - 1, stopAtConvertSrc, allowBlockArgs);
+#endif // __PPU__
   }
 
   if (auto broadcastOp = dyn_cast<BroadcastOp>(defOp)) {
@@ -2811,7 +2859,8 @@ bool LayoutPropagation::solveSmallComponents() {
 
   auto commitIfProfitable = [&](Proposal &proposal, bool requireBenefit,
                                 bool rejectReachableReductionOrScan = true,
-                                bool restrictWeakStoreProposals = false) {
+                                bool restrictWeakStoreProposals = false,
+                                bool allowPredictedBoundary = false) {
     if (proposal.empty())
       return false;
 #ifdef __TLE__
@@ -2824,7 +2873,7 @@ bool LayoutPropagation::solveSmallComponents() {
         return false;
 #endif // __TLE__
     int removedConverts = countConvertsRemovedByProposal(proposal);
-    if (removedConverts == 0)
+    if (removedConverts == 0 && !allowPredictedBoundary)
       return false;
 #ifdef __PPU__
     // A pure data-movement kernel has no compute to amortize a worse access.
@@ -3441,6 +3490,96 @@ bool LayoutPropagation::solveSmallComponents() {
   changed |= commitMergedProposals(std::move(storeTailProposals),
                                    /*rejectReachableReductionOrScan=*/true,
                                    /*restrictWeakStoreProposals=*/true);
+
+#ifdef __PPU__
+  // Retag a broadcast-branch load chain onto the layout of the other operand
+  // of its elementwise consumer. When layout resolution keeps a loop
+  // accumulator and a broadcast vector on different blocked layouts, it inserts
+  // a convert on the broadcast vector inside the loop. If the broadcast source
+  // has a unit dimension (e.g. addmv's 1x512 vector broadcast to 64x512) and
+  // its load can be retagged to a wider fastest-dimension vector run with the
+  // same memory order and a bounded per-thread footprint, retagging the whole
+  // producer chain removes that convert and keeps the load vectorized.
+  SmallVector<Proposal> broadcastOperandProposals;
+  funcOp.walk([&](Operation *op) {
+    if (!op->hasTrait<OpTrait::Elementwise>() || op->getNumRegions() != 0)
+      return;
+    SmallVector<Value> tensorOperands;
+    for (Value operand : op->getOperands())
+      if (isa<RankedTensorType>(operand.getType()))
+        tensorOperands.push_back(operand);
+    if (tensorOperands.size() < 2)
+      return;
+    for (Value small : tensorOperands) {
+      auto broadcastOp = dyn_cast_or_null<BroadcastOp>(small.getDefiningOp());
+      if (!broadcastOp)
+        continue;
+      auto srcType = dyn_cast<RankedTensorType>(broadcastOp.getSrc().getType());
+      auto smallType = dyn_cast<RankedTensorType>(small.getType());
+      if (!srcType || !smallType || !srcType.getEncoding() ||
+          !smallType.getEncoding())
+        continue;
+      bool hasUnitDim = false;
+      for (int64_t d : srcType.getShape())
+        hasUnitDim |= (d == 1);
+      if (!hasUnitDim)
+        continue;
+      for (Value other : tensorOperands) {
+        if (other == small)
+          continue;
+        auto otherType = dyn_cast<RankedTensorType>(other.getType());
+        if (!otherType || !otherType.getEncoding())
+          continue;
+        auto layoutIt = layouts.find(other);
+        if (layoutIt == layouts.end() ||
+            layoutIt->second.encodings.size() != 1)
+          continue;
+        Attribute target = *layoutIt->second.encodings.begin();
+        if (!isa<BlockedEncodingAttr>(target))
+          continue;
+        if (auto smallIt = layouts.find(small);
+            smallIt != layouts.end() &&
+            smallIt->second.encodings.contains(target))
+          continue;
+        auto targetSmallType = smallType.cloneWithEncoding(target);
+        if (getOrderForMemory(smallType) != getOrderForMemory(targetSmallType))
+          continue;
+        if (getContigAlongMemoryOrder(targetSmallType) <=
+            getContigAlongMemoryOrder(smallType))
+          continue;
+        Proposal proposal;
+        if (!collectProducerClosure(proposal, small, target,
+                                    kMaxProducerClosureDepth,
+                                    /*stopAtConvertSrc=*/false))
+          continue;
+        bool retagsLoopLoad = false;
+        bool changesEncoding = false;
+        for (auto &it : proposal) {
+          auto type = dyn_cast<RankedTensorType>(it.first.getType());
+          if (!type || !type.getEncoding() || type.getEncoding() == it.second)
+            continue;
+          changesEncoding = true;
+          if (auto loadOp =
+                  dyn_cast_or_null<LoadOp>(it.first.getDefiningOp())) {
+            if ((loadOp->getParentOfType<scf::ForOp>() ||
+                 loadOp->getParentOfType<scf::WhileOp>()) &&
+                isExpensiveLoadOrStore(loadOp))
+              retagsLoopLoad = true;
+          }
+        }
+        if (!changesEncoding || !retagsLoopLoad)
+          continue;
+        if (countConvertsRemovedByProposal(proposal) == 0)
+          continue;
+        broadcastOperandProposals.push_back(std::move(proposal));
+      }
+    }
+  });
+  for (Proposal &proposal : broadcastOperandProposals)
+    changed |= commitIfProfitable(proposal, /*requireBenefit=*/false,
+                                  /*rejectReachableReductionOrScan=*/false,
+                                  /*restrictWeakStoreProposals=*/false);
+#endif // __PPU__
 
   // Producer-side local chains ending at a convert_layout.
   SmallVector<Proposal> producerSideProposals;
