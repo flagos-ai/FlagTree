@@ -102,7 +102,8 @@ struct Exp2ToExpScaledPattern : public OpRewritePattern<math::Exp2Op> {
     auto loc = op.getLoc();
     Attribute ln2Attr = DenseElementsAttr::get(
         rt, rewriter.getF32FloatAttr(0.6931471805599453f));
-    auto ln2 = rewriter.create<arith::ConstantOp>(loc, cast<TypedAttr>(ln2Attr));
+    auto ln2 =
+        rewriter.create<arith::ConstantOp>(loc, cast<TypedAttr>(ln2Attr));
     auto scaled = rewriter.create<arith::MulFOp>(loc, rt, x, ln2);
     rewriter.replaceOpWithNewOp<math::ExpOp>(op, scaled);
     return success();

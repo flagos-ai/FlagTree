@@ -13,7 +13,7 @@ def _exp2_kernel(src, dst, BLOCK: tl.constexpr):
 def _run(values, block):
     x = values.cuda()
     y = torch.full_like(x, float("nan"))
-    _exp2_kernel[(x.numel() // block,)](x, y, block, num_warps=8, num_stages=1, is_sdnn=False)
+    _exp2_kernel[(x.numel() // block, )](x, y, block, num_warps=8, num_stages=1, is_sdnn=False)
     return y.cpu()
 
 
