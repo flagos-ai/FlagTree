@@ -2,6 +2,7 @@ import enum
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import pytest
 import stat
@@ -1362,192 +1363,6 @@ def test_rpurc_rejects_unknown_plan_pattern_from_stage_bundle(monkeypatch):
     )
 
 
-def test_rpuinstr_records_compile_debug_metadata(tmp_path, monkeypatch):
-    _install_triton_backend_stubs(monkeypatch)
-    import compiler
-
-    llvm_root = tmp_path / "llvm"
-    clang = llvm_root / "build" / "bin" / "clang"
-    clang.parent.mkdir(parents=True)
-    clang.write_text("#!/bin/sh\n")
-    instr_payload = "0706050403020100\n"
-    bin_payload = bytes.fromhex("0001020304050607")
-    captured = {}
-
-    def fake_run(cmd, cwd, env, text, capture_output):
-        captured["cmd"] = cmd
-        captured["cwd"] = Path(cwd)
-        assert text is True
-        assert capture_output is True
-        assert env["TMPDIR"] == cwd
-        (Path(cwd) / "rpu_debug_kernel.o").write_text(instr_payload)
-        (Path(cwd) / "rpu_debug_kernel-0.bin").write_bytes(bin_payload)
-        return types.SimpleNamespace(returncode=0, stdout="compiled ok\n", stderr="note\n")
-
-    monkeypatch.setattr(compiler.subprocess, "run", fake_run)
-    metadata = {"name": "rpu_debug_kernel"}
-
-    rpuinstr = compiler.RPUBackend.make_rpuinstr(
-        "__rprog__ void rpu_debug_kernel() {}",
-        metadata,
-        compiler.RPUOptions(llvm_root=str(llvm_root), rpu_asm_path="/fake/rpuasm"),
-    )
-
-    assert rpuinstr == instr_payload
-    assert metadata["rpu_clang_command"] == captured["cmd"]
-    assert metadata["rpu_clang_command"][0] == str(clang)
-    assert metadata["rpu_clang_command"][-2] == "-c"
-    assert metadata["rpu_clang_command"][-1].endswith("rpu_debug_kernel.rc")
-    assert metadata["rpu_clang_output"] == {"stdout": "compiled ok", "stderr": "note"}
-    assert metadata["rpu_artifacts"] == {
-        "rpubin": {
-            "bytes": len(bin_payload),
-            "sha256": hashlib.sha256(bin_payload).hexdigest(),
-        },
-        "rpuinstr": {
-            "bytes": len(instr_payload.encode()),
-            "sha256": hashlib.sha256(instr_payload.encode()).hexdigest(),
-        },
-    }
-
-
-def test_rpu_debug_bundle_disabled_by_default(tmp_path, monkeypatch):
-    _install_triton_backend_stubs(monkeypatch)
-    monkeypatch.delenv("RPU_DEBUG_ARTIFACT_DIR", raising=False)
-    import compiler
-
-    llvm_root = tmp_path / "llvm"
-    clang = llvm_root / "build" / "bin" / "clang"
-    clang.parent.mkdir(parents=True)
-    clang.write_text("#!/bin/sh\n")
-
-    def fake_run(cmd, cwd, env, text, capture_output):
-        (Path(cwd) / "rpu_debug_kernel.o").write_text("0706050403020100\n")
-        (Path(cwd) / "rpu_debug_kernel-0.bin").write_bytes(bytes.fromhex("0001020304050607"))
-        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(compiler.subprocess, "run", fake_run)
-    metadata = {"name": "rpu_debug_kernel"}
-
-    compiler.RPUBackend.make_rpuinstr(
-        "__rprog__ void rpu_debug_kernel() {}",
-        metadata,
-        compiler.RPUOptions(llvm_root=str(llvm_root), rpu_asm_path="/fake/rpuasm"),
-    )
-
-    assert "rpu_debug_bundle" not in metadata
-
-
-def test_rpu_debug_bundle_records_success_path(tmp_path, monkeypatch):
-    _install_triton_backend_stubs(monkeypatch)
-    import compiler
-
-    monkeypatch.setenv("RPU_USE_EXECUTABLE_DIALECT", "0")
-    debug_dir = tmp_path / "debug"
-    monkeypatch.setenv("RPU_DEBUG_ARTIFACT_DIR", str(debug_dir))
-    llvm_root = tmp_path / "llvm"
-    clang = llvm_root / "build" / "bin" / "clang"
-    clang.parent.mkdir(parents=True)
-    clang.write_text("#!/bin/sh\n")
-    instr_payload = "0706050403020100\n"
-    bin_payload = bytes.fromhex("0001020304050607")
-    captured = {}
-
-    def fake_run(cmd, cwd, env, text, capture_output):
-        captured["cwd"] = Path(cwd)
-        captured["source"] = Path(cmd[-1])
-        (Path(cwd) / "rpu_add_kernel.o").write_text(instr_payload)
-        (Path(cwd) / "rpu_add_kernel-0.bin").write_bytes(bin_payload)
-        return types.SimpleNamespace(returncode=0, stdout="compiled ok\n", stderr="note\n")
-
-    monkeypatch.setattr(compiler.subprocess, "run", fake_run)
-    metadata = {}
-    module = _FakeMLIRModule(_add_plan_json(), _trace_json())
-
-    compiler.RPUBackend.make_ttir(module, metadata)
-    ttir_mlir = str(module)
-    plan_result = compiler.RPUBackend.make_rpuplan(module, metadata)
-    plan_json = str(plan_result)
-    _bundle_before_rpurc, bundle_dir_before_rpurc, manifest_before_rpurc = _debug_bundle(metadata)
-    assert "rpu.plan.json" in _debug_files(bundle_dir_before_rpurc)
-    assert "rpu.plan.mlir" in _debug_files(bundle_dir_before_rpurc)
-    assert "rpurc.rc" not in _debug_files(bundle_dir_before_rpurc)
-    assert ("rpurc_emit", "rpu_plan_kernel") not in [(event["stage"], event["event"])
-                                                     for event in manifest_before_rpurc["pipeline_events"]]
-    rpurc = _make_rpurc_from_rpuplan_bundle(compiler, plan_result, metadata)
-    rpuinstr = compiler.RPUBackend.make_rpuinstr(
-        rpurc,
-        metadata,
-        compiler.RPUOptions(llvm_root=str(llvm_root), rpu_asm_path="/fake/rpuasm"),
-    )
-    rpubin = compiler.RPUBackend.make_rpubin(rpuinstr, metadata)
-
-    assert rpubin == bin_payload
-    bundle, bundle_dir, manifest = _debug_bundle(metadata)
-    assert Path(bundle["dir"]).is_absolute()
-    assert Path(bundle["manifest"]).is_absolute()
-    assert _debug_files(bundle_dir) == {
-        "ttir.mlir",
-        "rpu.plan.json",
-        "rpu.plan.mlir",
-        "rpu.plan.trace.json",
-        "rpurc.rc",
-        "clang_command.json",
-        "clang_stdout.txt",
-        "clang_stderr.txt",
-        "rpuinstr.txt",
-        "rpubin.bin",
-        "manifest.json",
-    }
-    assert (bundle_dir / "ttir.mlir").read_text() == ttir_mlir
-    assert (bundle_dir / "rpu.plan.json").read_text() == plan_json
-    rpuplan_mlir = (bundle_dir / "rpu.plan.mlir").read_text()
-    assert "rpu_plan.kernel @rpu_add_kernel_plan" in rpuplan_mlir
-    assert "RPUPlanStageBundle" not in rpuplan_mlir
-    assert json.loads((bundle_dir / "rpu.plan.trace.json").read_text())["selected"] == "add"
-    assert (bundle_dir / "rpurc.rc").read_text() == rpurc
-    assert (bundle_dir / "clang_stdout.txt").read_text() == "compiled ok\n"
-    assert (bundle_dir / "clang_stderr.txt").read_text() == "note\n"
-    assert (bundle_dir / "rpuinstr.txt").read_text() == instr_payload
-    assert (bundle_dir / "rpubin.bin").read_bytes() == bin_payload
-    command = json.loads((bundle_dir / "clang_command.json").read_text())
-    assert command["cwd"] == "."
-    assert command["argv"][-2:] == ["-c", "rpurc.rc"]
-    assert "triton_rpu_" not in json.dumps(command)
-    assert str(captured["cwd"]) not in json.dumps(command)
-    assert str(captured["source"]) not in json.dumps(command)
-    assert manifest["version"] == 1
-    assert manifest["kernel_name"] == "rpu_add_kernel"
-    assert manifest["pattern"] == "add"
-    assert manifest["files"] == bundle["files"]
-    assert set(manifest["files"]) == {
-        "ttir",
-        "rpuplan",
-        "rpuplan_mlir",
-        "rpuplan_trace",
-        "rpurc",
-        "clang_command",
-        "clang_stdout",
-        "clang_stderr",
-        "rpuinstr",
-        "rpubin",
-    }
-    rpurc_events = [
-        event for event in manifest["pipeline_events"]
-        if event["stage"] == "rpurc_emit" and event["event"] == "rpu_plan_kernel"
-    ]
-    assert rpurc_events == [{
-        "stage": "rpurc_emit",
-        "event": "rpu_plan_kernel",
-        "detail": {
-            "kernel_name": "rpu_add_kernel",
-            "pattern": "add",
-            "source": "rpu_plan.kernel",
-        },
-    }]
-    assert [event["event"] for event in manifest["pipeline_events"]][-1] == "end"
-
-
 def test_rpu_debug_bundle_records_rpuplan_mlir_after_recognizer(tmp_path, monkeypatch):
     _install_triton_backend_stubs(monkeypatch)
     import compiler
@@ -2123,98 +1938,6 @@ def test_rpu_debug_bundle_records_direct_result_identity_manifest(tmp_path, monk
     assert manifest["pattern"] == "wrong_pattern"
 
 
-def test_rpu_debug_bundle_records_rpuinstr_failure(tmp_path, monkeypatch):
-    _install_triton_backend_stubs(monkeypatch)
-    import compiler
-
-    monkeypatch.setenv("RPU_DEBUG_ARTIFACT_DIR", str(tmp_path / "debug"))
-    llvm_root = tmp_path / "llvm"
-    clang = llvm_root / "build" / "bin" / "clang"
-    clang.parent.mkdir(parents=True)
-    clang.write_text("#!/bin/sh\n")
-    captured = {}
-
-    def fake_run(cmd, cwd, env, text, capture_output):
-        captured["cwd"] = Path(cwd)
-        captured["source"] = Path(cmd[-1])
-        return types.SimpleNamespace(returncode=17, stdout="before fail\n", stderr="bad rc\n")
-
-    monkeypatch.setattr(compiler.subprocess, "run", fake_run)
-    metadata = {"name": "rpu_bad_kernel"}
-
-    with pytest.raises(RuntimeError, match="RPU clang failed"):
-        compiler.RPUBackend.make_rpuinstr(
-            "__rprog__ void rpu_bad_kernel() {}",
-            metadata,
-            compiler.RPUOptions(llvm_root=str(llvm_root), rpu_asm_path="/fake/rpuasm"),
-        )
-
-    _bundle, bundle_dir, manifest = _debug_bundle(metadata)
-    assert {"rpurc.rc", "clang_command.json", "clang_stdout.txt", "clang_stderr.txt",
-            "manifest.json"} <= _debug_files(bundle_dir)
-    assert "rpuinstr.txt" not in _debug_files(bundle_dir)
-    assert "rpubin.bin" not in _debug_files(bundle_dir)
-    assert (bundle_dir / "clang_stdout.txt").read_text() == "before fail\n"
-    assert (bundle_dir / "clang_stderr.txt").read_text() == "bad rc\n"
-    command = json.loads((bundle_dir / "clang_command.json").read_text())
-    assert command["argv"][-2:] == ["-c", "rpurc.rc"]
-    assert "triton_rpu_" not in json.dumps(command)
-    assert str(captured["cwd"]) not in json.dumps(command)
-    assert str(captured["source"]) not in json.dumps(command)
-    assert ("rpuinstr_compile", "fail") in [(event["stage"], event["event"]) for event in manifest["pipeline_events"]]
-
-
-def test_rpu_debug_bundle_records_missing_compiler_outputs(tmp_path, monkeypatch):
-    _install_triton_backend_stubs(monkeypatch)
-    import compiler
-
-    monkeypatch.setenv("RPU_DEBUG_ARTIFACT_DIR", str(tmp_path / "debug"))
-    llvm_root = tmp_path / "llvm"
-    clang = llvm_root / "build" / "bin" / "clang"
-    clang.parent.mkdir(parents=True)
-    clang.write_text("#!/bin/sh\n")
-
-    def fake_run(cmd, cwd, env, text, capture_output):
-        return types.SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
-
-    monkeypatch.setattr(compiler.subprocess, "run", fake_run)
-    metadata = {"name": "rpu_missing_outputs"}
-
-    with pytest.raises(RuntimeError, match="did not emit expected outputs"):
-        compiler.RPUBackend.make_rpuinstr(
-            "__rprog__ void rpu_missing_outputs() {}",
-            metadata,
-            compiler.RPUOptions(llvm_root=str(llvm_root), rpu_asm_path="/fake/rpuasm"),
-        )
-
-    _bundle, bundle_dir, manifest = _debug_bundle(metadata)
-    assert {"rpurc.rc", "clang_command.json", "clang_stdout.txt", "clang_stderr.txt",
-            "manifest.json"} <= _debug_files(bundle_dir)
-    assert "rpuinstr.txt" not in _debug_files(bundle_dir)
-    assert "rpubin.bin" not in _debug_files(bundle_dir)
-    assert ("rpuinstr_compile", "fail") in [(event["stage"], event["event"]) for event in manifest["pipeline_events"]]
-
-
-def test_rpu_debug_bundle_records_clang_command_failure(tmp_path, monkeypatch):
-    _install_triton_backend_stubs(monkeypatch)
-    import compiler
-
-    monkeypatch.setenv("RPU_DEBUG_ARTIFACT_DIR", str(tmp_path / "debug"))
-    metadata = {"name": "rpu_missing_clang"}
-
-    with pytest.raises(RuntimeError, match="RPU clang not found"):
-        compiler.RPUBackend.make_rpuinstr(
-            "__rprog__ void rpu_missing_clang() {}",
-            metadata,
-            compiler.RPUOptions(llvm_root=str(tmp_path / "missing_llvm"), rpu_asm_path="/fake/rpuasm"),
-        )
-
-    _bundle, bundle_dir, manifest = _debug_bundle(metadata)
-    assert "rpurc.rc" in _debug_files(bundle_dir)
-    assert "clang_command.json" not in _debug_files(bundle_dir)
-    assert ("rpuinstr_compile", "fail") in [(event["stage"], event["event"]) for event in manifest["pipeline_events"]]
-
-
 def test_rpu_debug_bundle_reports_filesystem_error(tmp_path, monkeypatch):
     _install_triton_backend_stubs(monkeypatch)
     import compiler
@@ -2226,103 +1949,6 @@ def test_rpu_debug_bundle_reports_filesystem_error(tmp_path, monkeypatch):
 
     with pytest.raises(RuntimeError, match="RPU debug bundle"):
         compiler.RPUBackend.make_ttir(_FakeMLIRModule(_add_plan_json()), metadata)
-
-
-def test_rpu_pipeline_events_record_success_path(tmp_path, monkeypatch):
-    _install_triton_backend_stubs(monkeypatch)
-    import compiler
-
-    monkeypatch.setenv("RPU_USE_EXECUTABLE_DIALECT", "0")
-    llvm_root = tmp_path / "llvm"
-    clang = llvm_root / "build" / "bin" / "clang"
-    clang.parent.mkdir(parents=True)
-    clang.write_text("#!/bin/sh\n")
-
-    def fake_run(cmd, cwd, env, text, capture_output):
-        (Path(cwd) / "rpu_add_kernel.o").write_text("0706050403020100\n")
-        (Path(cwd) / "rpu_add_kernel-0.bin").write_bytes(bytes.fromhex("0001020304050607"))
-        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(compiler.subprocess, "run", fake_run)
-    metadata = {}
-    module = _FakeMLIRModule(_add_plan_json())
-
-    compiler.RPUBackend.make_ttir(module, metadata)
-    plan_result = compiler.RPUBackend.make_rpuplan(module, metadata)
-    rpurc = _make_rpurc_from_rpuplan_bundle(compiler, plan_result, metadata)
-    compiler.RPUBackend.make_rpuinstr(
-        rpurc,
-        metadata,
-        compiler.RPUOptions(llvm_root=str(llvm_root), rpu_asm_path="/fake/rpuasm"),
-    )
-
-    events = metadata["rpu_pipeline_events"]
-    assert [(event["stage"], event["event"]) for event in events] == [
-        ("ttir_cleanup", "start"),
-        ("ttir_cleanup", "end"),
-        ("rpuplan_recognize", "start"),
-        ("rpuplan_recognize", "end"),
-        ("rpuexec_lower", "rpu_plan_kernel"),
-        ("rpurc_emit", "rpu_plan_kernel"),
-        ("rpuinstr_compile", "start"),
-        ("rpuinstr_compile", "end"),
-    ]
-    assert events[1]["detail"]["passes"] == [
-        "common.inliner",
-        "ttir.rewrite_tensor_pointer",
-        "ttir.combine",
-        "common.canonicalizer",
-        "ttir.reorder_broadcast",
-        "common.cse",
-        "common.licm",
-        "common.symbol_dce",
-    ]
-    assert events[3]["detail"] == {"kernel_name": "rpu_add_kernel", "pattern": "add"}
-    assert events[4]["detail"] == {
-        "kernel_name": "rpu_add_kernel",
-        "pattern": "add",
-        "reason": "env_opt_out",
-    }
-    assert events[5]["detail"] == {
-        "kernel_name": "rpu_add_kernel",
-        "pattern": "add",
-        "source": "rpu_plan.kernel",
-    }
-    assert events[6]["detail"]["kernel_name"] == "rpu_add_kernel"
-    assert events[7]["detail"]["artifacts"] == metadata["rpu_artifacts"]
-
-
-def test_rpu_pipeline_events_record_rpuinstr_failure(tmp_path, monkeypatch):
-    _install_triton_backend_stubs(monkeypatch)
-    import compiler
-
-    llvm_root = tmp_path / "llvm"
-    clang = llvm_root / "build" / "bin" / "clang"
-    clang.parent.mkdir(parents=True)
-    clang.write_text("#!/bin/sh\n")
-
-    def fake_run(cmd, cwd, env, text, capture_output):
-        return types.SimpleNamespace(returncode=17, stdout="before fail\n", stderr="bad rc\n")
-
-    monkeypatch.setattr(compiler.subprocess, "run", fake_run)
-    metadata = {"name": "rpu_bad_kernel"}
-
-    with pytest.raises(RuntimeError, match="RPU clang failed"):
-        compiler.RPUBackend.make_rpuinstr(
-            "__rprog__ void rpu_bad_kernel() {}",
-            metadata,
-            compiler.RPUOptions(llvm_root=str(llvm_root), rpu_asm_path="/fake/rpuasm"),
-        )
-
-    assert [(event["stage"], event["event"]) for event in metadata["rpu_pipeline_events"]] == [
-        ("rpuinstr_compile", "start"),
-        ("rpuinstr_compile", "fail"),
-    ]
-    fail_detail = metadata["rpu_pipeline_events"][-1]["detail"]
-    assert fail_detail["kernel_name"] == "rpu_bad_kernel"
-    assert fail_detail["returncode"] == 17
-    assert fail_detail["stdout"] == "before fail"
-    assert fail_detail["stderr"] == "bad rc"
 
 
 def test_rpu_driver_active_and_target(monkeypatch):
@@ -2420,7 +2046,7 @@ def test_rpu_backend_uses_json_artifact_and_direct_source_without_op_traversal()
     make_rpurc_body = _source_between(
         compiler_source,
         "    def make_rpurc(",
-        "    @staticmethod\n    def _clang_command",
+        "    @staticmethod\n    def _compiler_command",
     )
     summary_helper_body = _source_between(
         compiler_source,
@@ -2489,7 +2115,7 @@ def test_rpu_backend_json_usage_is_artifact_or_diagnostic_only():
     make_rpurc_body = _source_between(
         compiler_source,
         "    def make_rpurc(",
-        "    @staticmethod\n    def _clang_command",
+        "    @staticmethod\n    def _compiler_command",
     )
     trace_body = _source_between(
         compiler_source,
@@ -2519,7 +2145,7 @@ def test_rpu_backend_json_usage_is_artifact_or_diagnostic_only():
     assert "trace = json.loads(trace_json)" in trace_body
     assert "metadata[\"rpu_plan_trace\"] = trace" in trace_body
     assert "json.dumps(manifest, indent=2, sort_keys=True)" in compiler_source
-    assert "json.dumps(RPUBackend._repro_clang_invocation(cmd), indent=2, sort_keys=True)" in compiler_source
+    assert 'json.dumps({"cwd": ".", "argv": repro}, indent=2)' in compiler_source
 
 
 def test_rpu_backend_removes_transient_stage_metadata_bridge():
@@ -2562,7 +2188,7 @@ def test_rpu_backend_rpurc_consumes_lowered_stage_bundle():
     make_rpurc_body = _source_between(
         compiler_source,
         "    def make_rpurc(",
-        "    @staticmethod\n    def _clang_command",
+        "    @staticmethod\n    def _compiler_command",
     )
 
     assert "class RPUExecutableStageBundle" in compiler_source
@@ -2587,7 +2213,7 @@ def test_rpu_backend_make_rpurc_uses_executable_rpurc_pass_hook():
     make_rpurc_body = _source_between(
         compiler_source,
         "    def make_rpurc(",
-        "    @staticmethod\n    def _clang_command",
+        "    @staticmethod\n    def _compiler_command",
     )
 
     assert "context = RPUBackend._get_module_context(module)" in helper_body
@@ -3957,3 +3583,181 @@ tt.func public @rpu_unsupported_kernel(%arg0: !tt.ptr<f16>) {
   tt.return
 }
 """
+
+
+@pytest.mark.parametrize("value", [0, -1, 32769, True, 2.5, "2"])
+def test_rpu_block_split_option_rejects_invalid_values(monkeypatch, value):
+    _install_triton_backend_stubs(monkeypatch)
+    import compiler
+    backend = compiler.RPUBackend(compiler.GPUTarget("rpu", "rpu-v1", 1))
+    with pytest.raises(ValueError, match="block_split"):
+        backend.parse_options({"block_split": value})
+
+
+def test_rpu_block_split_is_part_of_cache_key(monkeypatch):
+    _install_triton_backend_stubs(monkeypatch)
+    import compiler
+    backend = compiler.RPUBackend(compiler.GPUTarget("rpu", "rpu-v1", 1))
+    assert backend.parse_options({"block_split": 1}).hash() != backend.parse_options({"block_split": 2}).hash()
+    monkeypatch.setenv("RPU_EMIT_BLOCK_SPLIT", "2")
+    with pytest.raises(ValueError, match="replaced"):
+        backend.parse_options({})
+
+
+@pytest.mark.parametrize("requested,cores", [((4, 1, 1), 8), ((2, 1, 1), 4)])
+def test_rpu_launch_rejects_flags_disagreeing_with_verified_ir(monkeypatch, requested, cores):
+    _install_triton_backend_stubs(monkeypatch)
+    import compiler
+    summary = {"launch_grid": (2, 1, 1), "launch_cores": 8}
+    metadata = {"_rpu_requested_launch_grid": requested, "rpu_launch_cores": cores}
+    with pytest.raises(ValueError, match="disagrees"):
+        compiler.RPUBackend._bind_launch_contract(summary, metadata)
+
+
+def test_rpu_launch_defaults_come_from_verified_ir(monkeypatch):
+    _install_triton_backend_stubs(monkeypatch)
+    import compiler
+    metadata = {}
+    compiler.RPUBackend._bind_launch_contract({"launch_grid": (3, 2, 1), "launch_cores": 8}, metadata)
+    assert metadata["rpu_launch_grid"] == (3, 2, 1)
+    assert metadata["rpu_launch_cores"] == 8
+
+
+def test_rpu_profile_launch_metadata_marks_packed_abi(monkeypatch):
+    _install_triton_backend_stubs(monkeypatch)
+    import compiler
+    metadata = {}
+    compiler.RPUBackend._bind_launch_contract({"launch_grid": (4, 1, 1), "launch_cores": 8, "launch_abi": "profile"},
+                                              metadata)
+    assert metadata["rpu_launch_abi"] == "profile"
+    assert metadata["rpu_launch_cores"] == 8
+
+
+@pytest.mark.parametrize("board", [False, True])
+def test_hxcc_ref_only_command(board, monkeypatch):
+    _install_triton_backend_stubs(monkeypatch)
+    import compiler
+    options = compiler.RPUOptions(compiler_path="/package/bin/hxcc", rpu_board=board)
+    command = compiler.RPUBackend._compiler_command(options)
+    assert command[0] == "/package/bin/hxcc"
+    assert ("-DRPU_BOARD=1" in command) == board
+    assert command[-3:] == ["-O2", "-std=c++17", "-fno-exceptions"]
+    assert not any(flag.startswith(("--rpuas", "-mllvm", "--rpu-elf")) for flag in command)
+    with pytest.raises(ValueError, match="boolean"):
+        compiler.RPUBackend._compiler_command(compiler.RPUOptions(rpu_board="false"))
+
+
+def test_hxcc_package_and_headers_participate_in_cache_key(tmp_path, monkeypatch):
+    _install_triton_backend_stubs(monkeypatch)
+    import compiler
+    root = tmp_path / "hxcc"
+    exe = root / "bin/hxcc"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"compiler-v1")
+    header = root / "lib/clang/17/include/rpu_tile.h"
+    header.parent.mkdir(parents=True)
+    header.write_bytes(b"headers-v1")
+    monkeypatch.setenv("RPU_LLVM_ROOT", str(tmp_path / "unused"))
+    monkeypatch.setenv("HXCC_ROOT", str(root))
+    monkeypatch.delenv("RPU_HXCC", raising=False)
+    backend = compiler.RPUBackend(compiler.GPUTarget("rpu", "rpu-v1", 1))
+    first = backend.parse_options({})
+    assert first.compiler_path == str(exe)
+    assert first.hash() == backend.parse_options({}).hash()
+    original = header.stat()
+    header.write_bytes(b"headers-v2")
+    os.utime(header, ns=(original.st_atime_ns, original.st_mtime_ns))
+    second = backend.parse_options({})
+    assert first.hash() != second.hash()
+    exe.write_bytes(b"compiler-v2-changed")
+    assert second.hash() != backend.parse_options({}).hash()
+
+
+@pytest.mark.parametrize("debug", [False, True])
+@pytest.mark.parametrize("warning", ["warning: nonfatal\n", "warning: quoted Error Str!!!!: text\n"])
+def test_hxcc_ref_records_real_binary_and_provenance(tmp_path, monkeypatch, debug, warning):
+    _install_triton_backend_stubs(monkeypatch)
+    import compiler
+    if debug:
+        monkeypatch.setenv("RPU_DEBUG_ARTIFACT_DIR", str(tmp_path / "debug"))
+    else:
+        monkeypatch.delenv("RPU_DEBUG_ARTIFACT_DIR", raising=False)
+    payload = b"\x7fELF" + bytes(60)
+    commands = []
+
+    def run(command, cwd, env, text, capture_output):
+        commands.append(command)
+        assert Path(command[-3]).read_text() == "generated RPU-C"
+        assert env["TMPDIR"] == cwd
+        Path(command[-1]).write_bytes(payload)
+        return types.SimpleNamespace(returncode=0, stdout="note\n", stderr=warning)
+
+    monkeypatch.setattr(compiler.subprocess, "run", run)
+    metadata = {"name": "ref_kernel"}
+    result = compiler.RPUBackend.make_rpuelf(
+        "generated RPU-C", metadata, compiler.RPUOptions(compiler_path="/package/bin/hxcc",
+                                                         compiler_identity="identity"))
+    assert result == payload
+    assert metadata["rpu_compiler_command"] == commands[0]
+    assert metadata["rpu_compiler_identity"] == "identity"
+    assert metadata["rpu_compiler_output"] == {"stdout": "note\n", "stderr": warning}
+    assert metadata["rpu_artifacts"] == {
+        "rpuelf": {"bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+    }
+    checksum = 14695981039346656037
+    for byte in payload:
+        checksum = ((checksum ^ byte) * 1099511628211) & ((1 << 64) - 1)
+    assert metadata["rpu_launch_elf_fnv1a64"] == f"{checksum:016x}"
+    if not debug:
+        assert "rpu_debug_bundle" not in metadata
+        return
+    bundle, directory, manifest = _debug_bundle(metadata)
+    assert _debug_files(directory) == {
+        "rpurc.rc", "ref_kernel.rc", "rpuelf.ref", "compiler_command.json", "compiler_stdout.txt",
+        "compiler_stderr.txt", "manifest.json"
+    }
+    assert (directory / "rpuelf.ref").read_bytes() == payload
+    invocation = json.loads((directory / "compiler_command.json").read_text())
+    assert invocation["argv"][-4:] == ["-c", "ref_kernel.rc", "-o", "rpuelf.ref"]
+    assert "triton_rpu_" not in json.dumps(invocation)
+    assert [(x["stage"], x["event"]) for x in manifest["pipeline_events"]] == [("rpuelf_compile", "start"),
+                                                                               ("rpuelf_compile", "end")]
+
+
+@pytest.mark.parametrize("failure", ["exit", "missing", "invalid", "oserror", "assembler_stdout", "assembler_stderr"])
+def test_hxcc_failure_cannot_publish_ref(tmp_path, monkeypatch, failure):
+    _install_triton_backend_stubs(monkeypatch)
+    import compiler
+    monkeypatch.setenv("RPU_DEBUG_ARTIFACT_DIR", str(tmp_path / "debug"))
+
+    def run(command, cwd, **kwargs):
+        if failure == "oserror":
+            raise FileNotFoundError("compiler unavailable")
+        if failure != "missing":
+            Path(command[-1]).write_bytes(b"truncated" if failure == "invalid" else b"\x7fELF" + bytes(60))
+        stream = {"stdout": "before failure\n", "stderr": ""}
+        if failure.startswith("assembler_"):
+            stream[failure.removeprefix("assembler_")] = "Error Str!!!!: malformed instruction\n"
+        return types.SimpleNamespace(returncode=1 if failure == "exit" else 0, **stream)
+
+    monkeypatch.setattr(compiler.subprocess, "run", run)
+    metadata = {"name": "rejected"}
+    with pytest.raises(RuntimeError):
+        compiler.RPUBackend.make_rpuelf("source", metadata, compiler.RPUOptions(compiler_path="/fake/hxcc"))
+    assert "rpu_artifacts" not in metadata
+    bundle, directory, manifest = _debug_bundle(metadata)
+    assert "rpuelf.ref" not in _debug_files(directory)
+    assert ("rpuelf_compile", "fail") in [(x["stage"], x["event"]) for x in manifest["pipeline_events"]]
+    if failure != "oserror":
+        assert (directory / "compiler_stdout.txt").is_file()
+        assert (directory / "compiler_stderr.txt").is_file()
+
+
+def test_hxcc_pipeline_has_only_real_ref_binary(monkeypatch):
+    _install_triton_backend_stubs(monkeypatch)
+    import compiler
+    backend = compiler.RPUBackend(compiler.GPUTarget("rpu", "rpu-v1", 1))
+    stages = {}
+    backend.add_stages(stages, compiler.RPUOptions(), compiler.Language.TRITON)
+    assert backend.binary_ext == "rpuelf"
+    assert list(stages) == ["ttir", "rpuplan", "rpuexec", "rpurc", "rpuelf"]

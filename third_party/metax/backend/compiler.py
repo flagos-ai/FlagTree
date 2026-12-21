@@ -335,6 +335,9 @@ class MACABackend(BaseBackend):
 
     @staticmethod
     def make_ttgir(mod, metadata, opt, capability):
+        # flagtree keep smem read order
+        keep_smem_read_order = knobs.compilation.keep_smem_read_order
+
         assert opt.pipeline_load_num >= -1, "invalid pipeline_load_num value!"
         scenarios = parse_option(opt.scenario)
         disable_prefetch = "unprefetch" in scenarios
@@ -357,13 +360,19 @@ class MACABackend(BaseBackend):
         passes.ttir.add_convert_to_ttgpuir(pm, f"cuda:{capability}", opt.num_warps, 64, opt.num_ctas)
         # optimize TTGIR
         passes.ttgpuir.add_coalesce(pm)
+        if COMMON_IR_ENABLED:
+            passes.commonir.add_optimize_shared_layouts(pm)
+            passes.commonir.add_coalesce_async_copy(pm)
         passes.ttgpuir.add_f32_dot_tc(pm, emuTF32)
         passes.ttgpuir.add_remove_layout_conversions(pm)
         passes.ttgpuir.add_optimize_thread_locality(pm)
+        has_layout_hints = COMMON_IR_ENABLED and passes.commonir.has_layout_hints(mod)
         if enable_mctle:
             mctle.passes.add_reject_dot_op(pm)
             mctle.passes.add_early_assign_memory_space(pm)
-            mctle.passes.add_select_encodings(pm)
+            # The prebuilt MCTLE selector does not preserve explicit layouts.
+            if not has_layout_hints:
+                mctle.passes.add_select_encodings(pm)
             mctle.passes.add_insert_local_pointer_barriers(pm)
             mctle.passes.add_optimize_local_pointer_loads(pm)
             mctle.passes.add_optimize_local_pointer_stores(pm)
@@ -404,10 +413,18 @@ class MACABackend(BaseBackend):
         passes.ttgpuir.add_remove_layout_conversions(pm)
         metax.passes.ttgpuir.add_tritonmetaxgpu_optimize_smem_usage(pm, reduce_smem_usage)
         passes.ttgpuir.add_reduce_data_duplication(pm)
-        passes.ttgpuir.add_reorder_instructions(pm)
+        # flagtree keep smem read order: the option has its own binding, which exists only in a build that
+        # defines __FLAGTREE_KEEP_SMEM_READ_ORDER__; any other build runs the original pass
+        if keep_smem_read_order and hasattr(passes.ttgpuir, "add_reorder_instructions_keep_smem_read_order"):
+            passes.ttgpuir.add_reorder_instructions_keep_smem_read_order(pm)
+        else:
+            passes.ttgpuir.add_reorder_instructions(pm)
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
         passes.common.add_canonicalizer(pm)
+        if COMMON_IR_ENABLED:
+            passes.commonir.add_lower_async_groups(pm)
+            passes.commonir.add_clear_layout_hints(pm)
         pm.run(mod, 'make_ttgir')
         return mod
 

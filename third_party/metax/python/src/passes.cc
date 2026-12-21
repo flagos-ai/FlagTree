@@ -7,6 +7,11 @@
 #include "triton/Analysis/Membar.h"
 #include "triton/Conversion/TritonGPUToLLVM/Passes.h"
 #include "triton/Conversion/TritonToTritonGPU/Passes.h"
+#ifdef __FLAGTREE_COMMON_IR__
+#include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
+#include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
+#include "triton/Conversion/CommonIRToTTGIR/Passes.h"
+#endif
 #include "triton/Dialect/Gluon/Transforms/Passes.h"
 #include "triton/Dialect/Triton/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
@@ -78,6 +83,14 @@ void init_triton_passes_ttgpuir(py::module &&m) {
   ADD_PASS_WRAPPER_0("add_accelerate_matmul", createTritonGPUAccelerateMatmul);
   ADD_PASS_WRAPPER_0("add_reorder_instructions",
                      createTritonGPUReorderInstructions);
+#ifdef __FLAGTREE_KEEP_SMEM_READ_ORDER__
+  m.def("add_reorder_instructions_keep_smem_read_order",
+        [](mlir::PassManager &pm) {
+          TritonGPUReorderInstructionsOptions options;
+          options.keepSmemReadOrder = true;
+          pm.addPass(createTritonGPUReorderInstructions(options));
+        });
+#endif // __FLAGTREE_KEEP_SMEM_READ_ORDER__
   ADD_PASS_OPTION_WRAPPER_1("add_f32_dot_tc", createTritonGPUF32DotTC, bool);
   ADD_PASS_OPTION_WRAPPER_1("add_optimize_dot_operands",
                             createTritonGPUOptimizeDotOperands, bool);
@@ -118,6 +131,31 @@ void init_triton_passes_llvmir(py::module &&m) {
   ADD_PASS_WRAPPER_0("add_di_local_variable", mlir::createLLVMDILocalVariable);
 }
 
+#ifdef __FLAGTREE_COMMON_IR__
+void init_triton_passes_commonir(py::module &&m) {
+  m.def("has_layout_hints", [](mlir::ModuleOp module) {
+    bool hasHints = false, needsMctleSelector = false;
+    module.walk([&](mlir::Operation *op) {
+      hasHints |= mlir::isa<mlir::triton::tile::SetLayoutOp>(op);
+      needsMctleSelector |= op->getName().getDialectNamespace() == "mctle";
+    });
+    if (hasHints && needsMctleSelector)
+      throw std::invalid_argument(
+          "CommonIR set_layout cannot yet be combined with MCTLE operations "
+          "that require native encoding selection");
+    return hasHints;
+  });
+  ADD_PASS_WRAPPER_0("add_clear_layout_hints",
+                     mlir::triton::tile::createCommonIRClearLayoutHints);
+  ADD_PASS_WRAPPER_0("add_lower_async_groups",
+                     mlir::triton::metax::createCommonIRLowerAsyncGroups);
+  ADD_PASS_WRAPPER_0("add_coalesce_async_copy",
+                     mlir::triton::metax::createCommonIRCoalesceAsyncCopy);
+  ADD_PASS_WRAPPER_0("add_optimize_shared_layouts",
+                     mlir::triton::metax::createCommonIROptimizeSharedLayouts);
+}
+#endif
+
 void init_gluon_passes(py::module &&m) {
   using namespace mlir;
   namespace gluon = mlir::triton::gluon;
@@ -137,4 +175,7 @@ PLUGIN_EXPORT void init_triton_passes(py::module &&m) {
   init_triton_passes_ttgpuir(m.def_submodule("ttgpuir"));
   init_triton_passes_llvmir(m.def_submodule("llvmir"));
   init_gluon_passes(m.def_submodule("gluon"));
+#ifdef __FLAGTREE_COMMON_IR__
+  init_triton_passes_commonir(m.def_submodule("commonir"));
+#endif
 }

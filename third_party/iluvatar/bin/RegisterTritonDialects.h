@@ -2,6 +2,9 @@
 #ifdef __ILUVATAR_TLE__
 #include "Dialect.h"
 #endif
+#include "Dialect/TritonILUVATARGPU/IR/Dialect.h"
+#include "TritonILUVATARGPUToLLVM/Passes.h"
+#include "TritonILUVATARGPUTransforms/Passes.h"
 #include "amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "amd/include/TritonAMDGPUTransforms/Passes.h"
 #include "nvidia/include/Dialect/NVGPU/IR/Dialect.h"
@@ -13,9 +16,6 @@
 #include "proton/Dialect/include/Dialect/Proton/IR/Dialect.h"
 #include "proton/Dialect/include/Dialect/ProtonGPU/IR/Dialect.h"
 #include "proton/Dialect/include/Dialect/ProtonGPU/Transforms/Passes.h"
-#include "third_party/iluvatar/include/Dialect/TritonILUVATARGPU/IR/Dialect.h"
-#include "third_party/iluvatar/include/TritonILUVATARGPUToLLVM/Passes.h"
-#include "third_party/iluvatar/include/TritonILUVATARGPUTransforms/Passes.h"
 #include "triton/Dialect/Gluon/Transforms/Passes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -58,6 +58,7 @@ void registerTestAlignmentPass();
 void registerAMDTestAlignmentPass();
 void registerTestAllocationPass();
 void registerTestMembarPass();
+void registerTestIluvatarDotChainPass();
 void registerTestAMDGPUMembarPass();
 void registerTestTritonAMDGPURangeAnalysis();
 void registerTestLoopPeelingPass();
@@ -77,14 +78,19 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::triton::instrument::registerTritonInstrumentPasses();
   mlir::triton::gluon::registerGluonPasses();
   mlir::registerTritonILUVATARGPUMMAReduceThreadLocality();
+  mlir::registerTritonILUVATARGPUChainDotKRotate();
   mlir::registerTritonILUVATARGPUOptimizeEpilogue();
   mlir::registerTritonILUVATARGPUSmeLoad();
+  mlir::registerTritonILUVATARGPUAccelerateMatmul();
+  mlir::registerTritonILUVATARGPUHoistLayoutConversions();
+  mlir::registerTritonILUVATARGPUReorderInstructions();
   mlir::registerTritonILUVATARGPUUpdateAsyncWaitCount();
   mlir::test::registerTestAliasPass();
   mlir::test::registerTestAlignmentPass();
   mlir::test::registerAMDTestAlignmentPass();
   mlir::test::registerTestAllocationPass();
   mlir::test::registerTestMembarPass();
+  mlir::test::registerTestIluvatarDotChainPass();
   mlir::test::registerTestLoopPeelingPass();
   mlir::test::registerTestAMDGPUMembarPass();
   mlir::test::registerTestTritonAMDGPURangeAnalysis();

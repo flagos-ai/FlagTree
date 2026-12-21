@@ -48,7 +48,7 @@ macro(flagtree_configure_options)
   endif()
 
   set(FLAGCX_ENABLED OFF)
-  set(FLAGCX_SUPPORT_BACKENDS nvidia iluvatar hcu)
+  set(FLAGCX_SUPPORT_BACKENDS nvidia iluvatar hcu xpu mthreads)
   if(NOT FLAGTREE_BACKEND OR
      "${FLAGTREE_BACKEND}" IN_LIST FLAGCX_SUPPORT_BACKENDS)
     add_compile_definitions(FLAGCX_ENABLED)
@@ -56,7 +56,7 @@ macro(flagtree_configure_options)
   endif()
 
   set(FLAGTREE_TLE ON)
-  if(FLAGTREE_BACKEND STREQUAL "xpu")
+  if(FLAGTREE_BACKEND MATCHES "^(xpu|evas)$")
     set(FLAGTREE_TLE OFF)
   endif()
   if(FLAGTREE_TLE)
@@ -72,11 +72,13 @@ macro(flagtree_configure_options)
     set(FLAGTREE_REORDER_LOOP_LOADS_ENABLED ON)
     add_definitions(-D__FLAGTREE_RLC_ENHANCE__)
     list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_RLC_ENHANCE__)
-    add_definitions(-D__FLAGTREE_PIPELINE_ENHANCE__)
-    list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_PIPELINE_ENHANCE__)
+    set(FLAGTREE_PIPELINE_ENHANCE ON)
     add_definitions(-D__FLAGTREE_SAME_WARP_LAYOUT_SHUFFLE__)
     add_definitions(-D__FLAGTREE_CONCAT_DOT_OPERAND__)
     list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_CONCAT_DOT_OPERAND__)
+    add_definitions(-D__FLAGTREE_KEEP_SMEM_READ_ORDER__)
+    list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_KEEP_SMEM_READ_ORDER__)
+    set(FLAGTREE_KEEP_SMEM_READ_ORDER_ENABLED ON)
   elseif(FLAGTREE_BACKEND STREQUAL "iluvatar")
     add_definitions(-D__ILUVATAR__)
     set(FLAGTREE_TLE OFF)
@@ -141,10 +143,30 @@ macro(flagtree_configure_options)
     if(NOT FLAGTREE_COMMON_IR_ENABLED)
       set(FLAGTREE_TLE OFF)
     endif()
+    # The shared reorder pass judges a write by its memory effects here: the
+    # part of the analysis that needs no TLE dialect (SmemReadOrderCore.h).
+    add_definitions(-D__FLAGTREE_KEEP_SMEM_READ_ORDER__)
+    list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_KEEP_SMEM_READ_ORDER__)
+    set(FLAGTREE_KEEP_SMEM_READ_ORDER_ENABLED ON)
   elseif(FLAGTREE_BACKEND STREQUAL "sunrise")
     find_package(Python3 3.10 REQUIRED COMPONENTS Development.Module Interpreter)
+    add_definitions(-D__FLAGTREE_KEEP_SMEM_READ_ORDER__)
+    list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_KEEP_SMEM_READ_ORDER__)
+    set(FLAGTREE_KEEP_SMEM_READ_ORDER_ENABLED ON)
   elseif(FLAGTREE_BACKEND STREQUAL "ppu")
     add_definitions(-D__PPU__)
+    add_definitions(-D__FLAGTREE_KEEP_SMEM_READ_ORDER__)
+    list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_KEEP_SMEM_READ_ORDER__)
+    set(FLAGTREE_KEEP_SMEM_READ_ORDER_ENABLED ON)
+    # PPU runs the same three-stage pipeliner, so the TTGIR fixes apply here.
+    set(FLAGTREE_PIPELINE_ENHANCE ON)
+  endif()
+
+  # Backend independent: this variable drives both the define below and the
+  # pass source list of lib/Dialect/TritonGPU/Transforms/CMakeLists.txt.
+  if(FLAGTREE_PIPELINE_ENHANCE)
+    add_definitions(-D__FLAGTREE_PIPELINE_ENHANCE__)
+    list(APPEND LLVM_TABLEGEN_FLAGS -D__FLAGTREE_PIPELINE_ENHANCE__)
   endif()
 
   set(FLAGTREE_PLUGIN "$ENV{FLAGTREE_PLUGIN}")
@@ -244,7 +266,7 @@ endmacro()
 
 
 macro(flagtree_configure_backend_cxx_flags)
-  if(FLAGTREE_BACKEND MATCHES "^(enflame|hcu|rpu|thrive|metax|xpu|tileir|ppu|spacemit)$")
+  if(FLAGTREE_BACKEND MATCHES "^(enflame|hcu|rpu|thrive|metax|xpu|tileir|ppu|spacemit|evas)$")
     # Suppress visibility warnings in gluon_ir.cc (GCC 13+ -Wattributes on
     # pybind11 hidden types), and -Wcomment for generated
     # TritonGPUAttrDefs.h.inc (ASCII diagrams in TableGen output).
@@ -270,10 +292,14 @@ macro(flagtree_configure_core_source)
   endif()
 
   if(FLAGTREE_BACKEND MATCHES
-     "^(xpu|cambricon|aipu|tsingmicro|enflame|rpu|thrive|metax|tileir|ppu|spacemit|sunrise|ascend)$")
+     "^(xpu|cambricon|aipu|tsingmicro|enflame|rpu|thrive|metax|tileir|ppu|spacemit|sunrise|ascend|evas)$")
     include_directories(${PROJECT_SOURCE_DIR}/include)
     include_directories(${PROJECT_BINARY_DIR}/include) # Tablegen'd files
-    if(FLAGTREE_BACKEND STREQUAL "xpu")
+    set(_flagtree_minimal_gpu_dialects OFF)
+    if(FLAGTREE_BACKEND MATCHES "^(xpu|evas)$")
+      set(_flagtree_minimal_gpu_dialects ON)
+    endif()
+    if(_flagtree_minimal_gpu_dialects)
       include_directories(${PROJECT_SOURCE_DIR}/third_party/nvidia/include)
       include_directories(${PROJECT_BINARY_DIR}/third_party/nvidia/include) # Tablegen'd files
       add_subdirectory(third_party/nvidia/include)
@@ -283,15 +309,15 @@ macro(flagtree_configure_core_source)
     endif()
     add_subdirectory(include)
     add_subdirectory(lib)
-    if(FLAGTREE_BACKEND STREQUAL "xpu")
+    if(_flagtree_minimal_gpu_dialects)
       add_subdirectory(third_party/nvidia/lib/Dialect/NVGPU/IR)
       add_subdirectory(third_party/nvidia/lib/Dialect/NVWS/IR)
       add_subdirectory(third_party/nvidia/lib/Dialect/NVWS/Transforms)
       add_subdirectory(third_party/amd/lib/Dialect/TritonAMDGPU)
-      foreach(_flagtree_xpu_core_target IN ITEMS
+      foreach(_flagtree_minimal_gpu_core_target IN ITEMS
           TritonGPUTransforms)
-        if(TARGET ${_flagtree_xpu_core_target})
-          add_dependencies(${_flagtree_xpu_core_target}
+        if(TARGET ${_flagtree_minimal_gpu_core_target})
+          add_dependencies(${_flagtree_minimal_gpu_core_target}
             NVGPUTableGen
             NVGPUAttrDefsIncGen
             NVWSTableGen
@@ -781,8 +807,22 @@ macro(flagtree_added_python_src)
       ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ascend/python/triton/extension/buffer/src/buffer_ir.cc)
   endif()
 
+  if(FLAGTREE_BACKEND STREQUAL "metax" AND FLAGTREE_COMMON_IR_ENABLED)
+    target_sources(triton PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/metax/commonir/python/layout_tune.cc)
+  endif()
+
   if(FLAGTREE_BACKEND STREQUAL "xpu")
     target_sources(triton PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xpu/python/src/mlir_pass_abi_shim.cc)
+    add_dependencies(triton TritonAMDGPUTableGen TritonAMDGPUAttrDefsIncGen)
+    target_link_libraries(triton PRIVATE TritonAMDGPUIR TritonAMDUtils)
+  elseif(FLAGTREE_BACKEND STREQUAL "evas")
+    # Core TritonInstrumentToLLVM references PTXBuilder and
+    # createElectPredicateWarp0 from PTXAsmFormat.cpp/Utility.cpp, and
+    # gluon_ir.cc uses TritonAMDGPUDialect; pull only those minimal units
+    # instead of the full NVIDIA/AMD backends.
+    target_sources(triton PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/PTXAsmFormat.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/Utility.cpp)
     add_dependencies(triton TritonAMDGPUTableGen TritonAMDGPUAttrDefsIncGen)
     target_link_libraries(triton PRIVATE TritonAMDGPUIR TritonAMDUtils)
   endif()
@@ -922,7 +962,7 @@ endmacro()
 # linked against TRITON_LIBRARIES: the conceal-IR definition, the GCC 11 static
 # libstdc++ archive, and the repeated public-LLVM archives.
 macro(flagtree_configure_backend_triton_target target)
-  if(FLAGTREE_BACKEND STREQUAL "xpu")
+  if(FLAGTREE_BACKEND STREQUAL "xpu" AND TRITON_XPU_CONCEAL_IR)
     target_compile_definitions(${target} PRIVATE TRITON_CONCEAL_IR=1)
   endif()
   # Link the GCC 11 static libstdc++ archive after all LLVM archives.
