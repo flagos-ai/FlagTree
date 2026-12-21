@@ -323,6 +323,8 @@ convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
     if (Attribute layout = op->getAttr(autoSharedLayoutAttr))
       alloc->setAttr(autoSharedLayoutAttr, layout);
 #ifdef USE_MACA
+    if (auto alignment = op->getAttrOfType<IntegerAttr>("alignment"))
+      alloc.setAlignmentAttr(alignment);
     // Keep explicit layouts fixed during shared layout optimization.
     if (!op->hasAttr("metax.auto_shared_layout"))
       alloc->setAttr("tle.gpu_layout", memDescType->getEncoding());

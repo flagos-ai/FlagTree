@@ -29,6 +29,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinDialect.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Value.h"
@@ -109,6 +110,22 @@ void init_triton_mctle_ir(py::module &&m) {
            [](TritonOpBuilder &self, Type resultTy, Value value) -> Value {
              return self.create<ttg::LocalAllocOp>(resultTy, value);
            })
+      .def("create_memdesc_alias",
+           [](TritonOpBuilder &self, Type resultTy, Value src,
+              int64_t offsetBytes) -> Value {
+             return self.create<tle::MemDescAliasOp>(
+                 resultTy, src,
+                 self.getBuilder().getI64IntegerAttr(offsetBytes));
+           })
+#ifdef __FLAGTREE_COMMON_IR__
+      .def("create_tile_buffer_from_memdesc",
+           [](TritonOpBuilder &self, Type resultTy, Value src) -> Value {
+             return self
+                 .create<UnrealizedConversionCastOp>(TypeRange{resultTy},
+                                                     ValueRange{src})
+                 .getResult(0);
+           })
+#endif
       .def("create_local_load",
            [](TritonOpBuilder &self, Type resultTy, Value memDesc) -> Value {
              return self.create<ttg::LocalLoadOp>(resultTy, memDesc);
