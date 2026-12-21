@@ -18,6 +18,7 @@
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/Pass/Pass.h"
 #ifdef __TLE__
+#include "tle/dialect/include/Conversion/TleToLLVM/DSLRegionOpToLLVM.h"
 #include "tle/dialect/include/Conversion/TleToLLVM/DistributedBarrierOpToLLVM.h"
 #include "tle/dialect/include/Conversion/TleToLLVM/ExclusiveCumsumOpToLLVM.h"
 #include "tle/dialect/include/Conversion/TleToLLVM/ExtractOpToLLVM.h"
@@ -28,7 +29,7 @@
 #include "tle/dialect/include/Conversion/TleToLLVM/FlagCxOpToLLVM/GetLocalRankOpToLLVM.h"
 #include "tle/dialect/include/Conversion/TleToLLVM/FlagCxOpToLLVM/GetWorldRankOpToLLVM.h"
 #include "tle/dialect/include/Conversion/TleToLLVM/GetDeviceIdToFlagCX.h"
-#include "tle/dialect/include/Conversion/TleToLLVM/NodeTransferOpToLLVM.h"
+#include "tle/dialect/include/Conversion/TleToLLVM/RemoteTransferOpToLLVM.h"
 #include "tle/dialect/include/Conversion/TleToLLVM/SignalOpToLLVM.h"
 #endif
 #include "tle/dialect/include/Conversion/TleToLLVM/PackOpToLLVM.h"
@@ -109,8 +110,8 @@ public:
     addLegalOp<mlir::UnrealizedConversionCastOp>();
     // Lower these together with their pointer/tensor producers in the main
     // conversion, rather than materializing temporary casts here.
-    addLegalOp<triton::tle::RemotePointersOp, triton::tle::NodePutOp,
-               triton::tle::NodeGetOp>();
+    addLegalOp<triton::tle::RemotePointersOp, triton::tle::RemotePutOp,
+               triton::tle::RemoteGetOp>();
     markUnknownOpDynamicallyLegal([](Operation *) -> bool { return true; });
   }
 };
@@ -232,6 +233,9 @@ struct ConvertTritonHCUGPUToLLVM
     {
       TleLLVMConversionTarget tleTarget(*context, typeConverter);
       RewritePatternSet tlePatterns(context);
+      mlir::triton::tle::populateDSLRegionOpToLLVMPatterns(
+          typeConverter, tlePatterns,
+          patternBenefitPrioritizeOverLLVMConversions);
       mlir::triton::tle::populateExtractTileOpToLLVMPatterns(
           typeConverter, tlePatterns, targetInfo,
           patternBenefitPrioritizeOverLLVMConversions);
@@ -329,7 +333,7 @@ struct ConvertTritonHCUGPUToLLVM
 #if defined(__TLE__) && defined(FLAGCX_ENABLED)
     mlir::triton::tle::populateRemotePointersOpToLLVMPatterns(
         typeConverter, targetInfo, patterns, HCUBenefit + 1);
-    mlir::triton::tle::populateNodeTransferOpToLLVMPatterns(
+    mlir::triton::tle::populateRemoteTransferOpToLLVMPatterns(
         typeConverter, patterns, HCUBenefit + 1);
 #endif
     HCU::populateMaskedOpsToLLVMPatterns(patterns, targetInfo);

@@ -85,7 +85,11 @@ def main():
         print(f"[Rank {rank}] output[:4] = {output[:4].tolist()}")
         sys.exit(1)
 
-    tle.cleanup_communicator()
+    try:
+        tle.cleanup_communicator()
+    except RuntimeError as err:
+        # FlagCX MUSA currently returns Not supported for CommDestroy.
+        print(f"[Rank {rank}] cleanup ignored: {err}")
     print(f"[Rank {rank}] Done")
 
 

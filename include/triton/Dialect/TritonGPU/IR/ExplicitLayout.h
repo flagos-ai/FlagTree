@@ -27,7 +27,58 @@
 #include "mlir/IR/Operation.h"
 #include "llvm/ADT/Twine.h"
 
+#if defined(__TLE__) || defined(__ILUVATAR_TLE__)
+#include "mlir/IR/BuiltinTypes.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#endif
+
 namespace mlir {
+
+#if defined(__TLE__) || defined(__ILUVATAR_TLE__)
+
+// Keep the origin on the access as layout passes may fold pointer conversions.
+inline constexpr llvm::StringLiteral kTleInferredDotPointerAttr =
+    "tle.inferred_dot_pointer";
+
+inline bool usesCudaLayoutHints(Operation *op) {
+  auto module = op->getParentOfType<ModuleOp>();
+  auto target =
+      module ? module->getAttrOfType<StringAttr>(triton::gpu::AttrTargetName)
+             : nullptr;
+  return target && target.strref().starts_with("cuda:");
+}
+
+inline std::string getTleExplicitResultAttrName(unsigned index) {
+  return (llvm::Twine("tle.explicit_encoding.") + llvm::Twine(index)).str();
+}
+
+inline std::string getTleInferredEncodingAttrName(unsigned index) {
+  return (llvm::Twine("tle.inferred_encoding.") + llvm::Twine(index)).str();
+}
+
+// Inferred layouts follow the tensor type when a pass rewrites the result.
+// A user request records the target encoding independently of the type.
+inline Attribute getTleLayoutHint(Value value) {
+  auto result = dyn_cast<OpResult>(value);
+  if (!result)
+    return {};
+  auto *op = result.getOwner();
+  unsigned index = result.getResultNumber();
+  if (Attribute encoding = op->getAttr(getTleExplicitResultAttrName(index)))
+    return encoding;
+  if (op->hasAttr(getTleInferredEncodingAttrName(index)))
+    if (auto type = dyn_cast<RankedTensorType>(result.getType()))
+      return type.getEncoding();
+  return {};
+}
+
+inline void setTleInferredResultEncoding(OpResult result) {
+  auto *op = result.getOwner();
+  op->setAttr(getTleInferredEncodingAttrName(result.getResultNumber()),
+              UnitAttr::get(op->getContext()));
+}
+
+#endif
 
 // Explicit layout constraints are carried by operation attributes regardless
 // of which backend or TLE frontend produced the IR. Layout-changing rewrites

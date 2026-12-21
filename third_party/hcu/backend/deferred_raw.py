@@ -1,66 +1,62 @@
+# Copyright 2025-     FlagOS Contributors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+"""Compile the current module's deferred raw sources and materialize them."""
+
 from __future__ import annotations
 
-import subprocess
-import tempfile
-from pathlib import Path
 from typing import Any
 
-from triton._C.libtriton import hcu
-from triton.experimental.tle.raw.source_store import (
-    clear_pending_sources,
-    list_pending_sources,
-)
-from triton.backends.hcu.compiler import HIPBackend
+from triton._C.libtriton import hcu, tle
 
 
 def _compile_pending_raw_sources(mod: Any, pending: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Compile pending sources to LLVM IR, dispatching by region_dialect.
+    tle.load_dialects(mod.context)
+    from triton.experimental.tle.raw.hcu.runtime import compile_deferred_pending_source
 
-    HCU/HIP and MLIR compile helpers live in their own runtime modules; this function
-    only routes to them. Both paths use the same make_llvm() as eager mode. Device libraries stay
-    unresolved; the final HCU HSACO stage owns rocSHMEM linking.
-    """
-    from triton._C.libtriton import tle
+    wrappers = {}
+    for metadata in tle.raw_passes.register_raw_wrappers(mod, ["hcu", "hip"]):
+        wrappers.setdefault(metadata["source_id"], []).append(metadata)
 
-    context = mod.context
-    tle.load_dialects(context)
-
-    compiled: dict[str, dict[str, Any]] = {}
+    compiled = {}
     for source_id, entry in pending.items():
-        payload = dict(entry)
-        region_dialect = payload.get("region_dialect")
-        if region_dialect in ["hcu", "hip"]:
-            from triton.experimental.tle.raw.hcu.runtime import compile_deferred_pending_source
-            payload["llvm_ir"] = compile_deferred_pending_source(payload, context=context)
-        elif region_dialect == "mlir":
-            from triton.experimental.tle.raw.mlir.runtime import compile_deferred_pending_source
-            payload["llvm_ir"] = compile_deferred_pending_source(payload, context=context)
-        else:
-            raise RuntimeError(f"deferred raw materialize does not support region_dialect={region_dialect!r}")
-        compiled[source_id] = payload
+        region_dialect = entry.get("region_dialect")
+        if region_dialect not in ("hcu", "hip"):
+            detail = f"unsupported region_dialect={region_dialect!r}"
+            raise RuntimeError(f"deferred raw source {source_id}: {detail}")
+        try:
+            payload = dict(entry, required_wrappers=wrappers.get(source_id, []))
+            llvm_ir = compile_deferred_pending_source(payload, context=mod.context)
+            compiled[source_id] = {
+                "region_dialect": payload["region_dialect"],
+                "extern_func_name": payload["extern_func_name"],
+                "llvm_ir": llvm_ir,
+            }
+        except Exception as exc:
+            raise RuntimeError(f"failed to compile deferred raw source {source_id} "
+                               f"({entry.get('dsl_file_name', '<missing file>')}): {exc}") from exc
     return compiled
 
 
-def deferred_raw_materialize(mod: Any, pm: Any) -> tuple[str, ...]:
-    pending = list_pending_sources()
+def deferred_raw_materialize(pm: Any, mod: Any) -> None:
+    pending = tle.raw_passes.collect_pending_sources(mod)
     if not pending:
         return
-    libraries = tuple(
-        sorted({
-            entry["library"]
-            for entry in pending.values()
-            if entry.get("region_dialect") in {"hcu", "hip"} and entry.get("library")
-        }))
-    try:
-        compiled = _compile_pending_raw_sources(mod, pending)
-        hcu.passes.tle_raw.deferred_raw_materialize(compiled, pm)
-    except Exception:
-        clear_pending_sources()
-        raise
-    return libraries
-
-
-def finish_deferred_raw_materialize() -> None:
-    if not list_pending_sources():
-        return
-    clear_pending_sources()
+    compiled = _compile_pending_raw_sources(mod, pending)
+    hcu.passes.tle_raw.deferred_raw_materialize(compiled, pm)
