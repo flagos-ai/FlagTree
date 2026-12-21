@@ -9,6 +9,7 @@ from triton.backends.ascend.utils import (
     get_cann_version_file_hash,
     get_machine_arch,
     is_ascend_910b_arch,
+    is_ffts_supported,
 )
 
 
@@ -67,22 +68,74 @@ def test_is_ascend_910b_arch_covers_910b_and_910c():
     assert is_ascend_910b_arch(None) is False
 
 
-@pytest.mark.parametrize(
-    "changed",
-    ["core", "semantic", "standard", "libdevice", "mem_ops", "vec_ops", "core.py", "registry.py", "custom_ops.bc"])
+@pytest.mark.parametrize("host_950", [False, True])
+@pytest.mark.parametrize("arch,target_950", [("Ascend910B4", False), ("Ascend910_9391", False),
+                                             ("Ascend910_9579", True), ("Ascend950PR_9579", True)])
+def test_explicit_compile_target(monkeypatch, arch, target_950, host_950):
+    from triton.backends.ascend import compiler, utils
+
+    monkeypatch.setattr(compiler, "is_compile_on_910_95", host_950)
+    monkeypatch.setattr(utils, "is_compile_on_910_95", host_950)
+    options = compiler.NPUOptions(arch=arch)
+    assert options.compile_on_910_95 == target_950
+    assert options.num_stages == (1 if target_950 else 2)
+    assert options.multibuffer != target_950
+    assert is_ffts_supported(arch) != target_950
+    override = compiler.NPUOptions(arch=arch, num_stages=4, multibuffer=target_950)
+    assert override.num_stages == 4 and override.multibuffer == target_950
+
+
+def test_options_hash_effective_flags(monkeypatch):
+    from triton.backends.ascend import compiler
+
+    monkeypatch.setattr(compiler, "get_cann_version_file_hash", lambda: "test")
+    monkeypatch.delenv("TRITON_ALL_BLOCKS_PARALLEL", raising=False)
+    monkeypatch.delenv("TRITON_ENABLE_SANITIZER", raising=False)
+    options = compiler.NPUOptions(arch="Ascend910B4")
+    explicit = compiler.NPUOptions(arch=options.arch, enable_auto_blockify=False)
+    base, fixed = options.hash(), explicit.hash()
+    monkeypatch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "1")
+    parallel = options.hash()
+    assert parallel != base and explicit.hash() == fixed
+    monkeypatch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "TRUE")
+    assert options.hash() == parallel
+    monkeypatch.setenv("TRITON_ENABLE_SANITIZER", "true")
+    assert options.hash() != parallel
+
+
+def test_disable_ffts_cache_keys(monkeypatch):
+    from triton.backends.ascend import compiler
+    from triton.runtime.jit import compute_cache_key
+
+    monkeypatch.setattr(compiler, "get_cann_version_file_hash", lambda: "test")
+    options = compiler.NPUOptions(arch="Ascend910B4")
+    cache = {}
+    monkeypatch.delenv("TRITON_DISABLE_FFTS", raising=False)
+    base, jit_base = options.hash(), compute_cache_key(cache, [], {})
+    monkeypatch.setenv("TRITON_DISABLE_FFTS", "1")
+    disabled, jit_disabled = options.hash(), compute_cache_key(cache, [], {})
+    assert disabled != base and jit_disabled != jit_base
+    monkeypatch.setenv("TRITON_DISABLE_FFTS", "TRUE")
+    assert options.hash() == disabled and compute_cache_key(cache, [], {}) == jit_disabled
+    monkeypatch.delenv("TRITON_DISABLE_FFTS")
+    assert options.hash() == base and compute_cache_key(cache, [], {}) == jit_base
+
+
+@pytest.mark.parametrize("changed",
+                         ["core", "math", "semantic", "standard", "libdevice", "mem_ops", "vec_ops", "core.py"])
 def test_ascend_backend_frontend_hash(changed, tmp_path, monkeypatch):
     import triton
     from triton.backends.compiler import GPUTarget
     from triton.backends.ascend.compiler import AscendBackend
-    from triton.language import core, semantic, standard
+    from triton.language import core, math, semantic, standard
     from triton.language.extra.cann import libdevice
     from triton.language.extra.cann.extension import mem_ops, vec_ops
 
     monkeypatch.setattr(triton, "__file__", str(tmp_path / "__init__.py"))
     tle = tmp_path / "experimental/tle/language/dsa/ascend"
-    (tle / "custom_ops").mkdir(parents=True)
-    sources = [tle / "core.py", tle / "custom_ops/registry.py", tle / "custom_ops/custom_ops.bc"]
-    for module in (core, semantic, standard, libdevice, mem_ops, vec_ops):
+    tle.mkdir(parents=True)
+    sources = [tle / "core.py"]
+    for module in (core, math, semantic, standard, libdevice, mem_ops, vec_ops):
         path = tmp_path / module.__name__.split(".")[-1]
         sources.append(path)
         monkeypatch.setattr(module, "__file__", str(path))

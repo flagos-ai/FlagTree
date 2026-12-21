@@ -143,15 +143,34 @@ bool isSoftwareStorageFloat(Type ty) {
                            Float8E5M2FNUZType>(ty);
 }
 
+bool isRawStoragePair(MemRefType logical, MemRefType raw) {
+  Type elem = logical.getElementType();
+  return isSoftwareStorageFloat(elem) &&
+         raw.getElementType().isInteger(elem.getIntOrFloatBitWidth()) &&
+         logical.getShape() == raw.getShape() &&
+         logical.getLayout() == raw.getLayout() &&
+         logical.getMemorySpace() == raw.getMemorySpace();
+}
+
+bool isKernelEntry(func::FuncOp func) {
+  if (!func.isPublic() || func.getFunctionType().getNumResults() != 0)
+    return false;
+  // ttadapter emits global_kernel and marks the kernel's tensor arguments.
+  return func->hasAttr("global_kernel") || func->hasAttr("hacc.entry") ||
+         llvm::any_of(func.getArguments(), [&](BlockArgument arg) {
+           return bool(func.getArgAttr(arg.getArgNumber(), "tt.tensor_kind"));
+         });
+}
+
 // Rewrites top-level func.func memref<?xf8*/f64> arguments whose only uses are
 // builtin.unrealized_conversion_cast to width-matched integer memref<?xi8/i64>
 // directly to integer memref arguments. Removing the cast lets BiShengIR's
 // hivm-bind-sub-block split 2:1 AIV sub-blocks on typed FP8/FP64 kernels
 // without spilling UB, while keeping GM pointer ABI and arg attrs unchanged.
 void legalizeSoftwareStorageMemRefArgs(ModuleOp module) {
-  MLIRContext *ctx = module.getContext();
   for (auto func : module.getOps<func::FuncOp>()) {
-    if (func.empty() || !SymbolTable::symbolKnownUseEmpty(func, module))
+    if (func.empty() || !isKernelEntry(func) ||
+        !SymbolTable::symbolKnownUseEmpty(func, module))
       continue;
     Block &entry = func.front();
     SmallVector<Type> newInputs(func.getFunctionType().getInputs().begin(),
@@ -162,8 +181,6 @@ void legalizeSoftwareStorageMemRefArgs(ModuleOp module) {
       if (!srcTy || !isSoftwareStorageFloat(srcTy.getElementType()) ||
           arg.use_empty())
         continue;
-      Type rawElem =
-          IntegerType::get(ctx, srcTy.getElementType().getIntOrFloatBitWidth());
       MemRefType expectedDstTy;
       SmallVector<UnrealizedConversionCastOp> casts;
       bool allRawCasts = true;
@@ -175,10 +192,7 @@ void legalizeSoftwareStorageMemRefArgs(ModuleOp module) {
           break;
         }
         auto dstTy = dyn_cast<MemRefType>(castOp.getResult(0).getType());
-        if (!dstTy || dstTy.getElementType() != rawElem ||
-            dstTy.getShape() != srcTy.getShape() ||
-            dstTy.getLayout() != srcTy.getLayout() ||
-            dstTy.getMemorySpace() != srcTy.getMemorySpace()) {
+        if (!dstTy || !isRawStoragePair(srcTy, dstTy)) {
           allRawCasts = false;
           break;
         }
@@ -202,7 +216,7 @@ void legalizeSoftwareStorageMemRefArgs(ModuleOp module) {
     }
     if (changed)
       func.setFunctionType(FunctionType::get(
-          ctx, newInputs, func.getFunctionType().getResults()));
+          module.getContext(), newInputs, func.getFunctionType().getResults()));
   }
 }
 
@@ -215,8 +229,10 @@ struct LegalizeStridedDotStores
     // builtin.unrealized_conversion_cast to match structured pointer lowering.
     IRRewriter rewriter(&getContext());
     getOperation().walk([&](arith::BitcastOp bitcast) {
-      if (isa<MemRefType>(bitcast.getIn().getType()) &&
-          isa<MemRefType>(bitcast.getType())) {
+      auto src = dyn_cast<MemRefType>(bitcast.getIn().getType());
+      auto dst = dyn_cast<MemRefType>(bitcast.getType());
+      if (src && dst &&
+          (isRawStoragePair(src, dst) || isRawStoragePair(dst, src))) {
         rewriter.setInsertionPoint(bitcast);
         rewriter.replaceOpWithNewOp<UnrealizedConversionCastOp>(
             bitcast, TypeRange{bitcast.getType()}, ValueRange{bitcast.getIn()});

@@ -37,6 +37,16 @@
 static std::unordered_map<std::string, size_t> registered_names;
 static std::unordered_map<std::string, std::unique_ptr<size_t>> func_stubs;
 
+// Some runtime headers expose registration without the unregister API.
+template <typename Handle>
+static auto unregisterBinary(Handle binHandle)
+    -> decltype(rtDevBinaryUnRegister(binHandle), void()) {
+  rtDevBinaryUnRegister(binHandle);
+}
+static void unregisterBinary(...) {
+  fprintf(stderr, "rtDevBinaryUnRegister unavailable in runtime headers\n");
+}
+
 static std::tuple<void *, void *> registerKernel(const char *name,
                                                  const void *data,
                                                  size_t data_size, int device,
@@ -61,24 +71,28 @@ static std::tuple<void *, void *> registerKernel(const char *name,
 
   void *devbinHandle = nullptr;
   rtRet = rtDevBinaryRegister(&devbin, &devbinHandle);
-  if (rtRet != RT_ERROR_NONE) {
+  if (rtRet != RT_ERROR_NONE || !devbinHandle) {
     printf("rtDevBinaryRegister failed, 0x%x\n", rtRet);
     return {nullptr, nullptr};
   }
 
-  std::string stubName = name;
-  stubName += "_" + std::to_string(registered_names[name]);
-  registered_names[name]++;
-  auto registered = func_stubs.emplace(stubName, std::make_unique<size_t>(0));
-  void *func_stub_handle = registered.first->second.get();
+  auto [entry, inserted] = registered_names.try_emplace(name, 0);
+  std::string stubName = entry->first + "_" + std::to_string(entry->second);
+  auto stub = std::make_unique<size_t>(0);
+  void *func_stub_handle = stub.get();
   rtRet = rtFunctionRegister(devbinHandle, func_stub_handle, stubName.c_str(),
                              (void *)name, 0);
   if (rtRet != RT_ERROR_NONE) {
     printf("rtFunctionRegister failed(stubName = %s), 0x%x\n", stubName.c_str(),
            rtRet);
+    unregisterBinary(devbinHandle);
+    if (inserted)
+      registered_names.erase(entry);
     return {nullptr, nullptr};
   }
 
+  ++entry->second;
+  func_stubs.emplace(stubName, std::move(stub));
   return std::make_tuple(devbinHandle, func_stub_handle);
 }
 
@@ -98,6 +112,11 @@ static PyObject *loadKernelBinary(PyObject *self, PyObject *args) {
 
   auto [module_handle, func_handle] =
       registerKernel(name, data, data_size, device, kernel_mode);
+  if (!module_handle || !func_handle) {
+    PyErr_SetString(PyExc_RuntimeError,
+                    "Failed to register Ascend kernel binary");
+    return nullptr;
+  }
 
   uint64_t mod = reinterpret_cast<uint64_t>(module_handle);
   uint64_t func = reinterpret_cast<uint64_t>(func_handle);

@@ -2138,7 +2138,7 @@ def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None,
 @builtin
 def fp_to_fp4(src, axis=-1, fp_downcast_rounding="rtne", _semantic=None):
     """
-    Encode FP16, BF16, or FP32 values into packed E2M1 ``uint8`` bytes.
+    Encode FP16, BF16, FP32, or FP64 values into packed E2M1 ``uint8`` bytes.
 
     Two values along the even-sized packing ``axis`` are packed into each
     ``uint8`` byte with the first element in the low nibble (bits 3:0) and the

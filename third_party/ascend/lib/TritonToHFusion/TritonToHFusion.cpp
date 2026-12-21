@@ -13,6 +13,7 @@
 #include "bishengir/Dialect/HFusion/IR/HFusion.h"
 #include "bishengir/Dialect/HFusion/IR/HFusionImpl.h"
 #include "bishengir/Dialect/Tensor/IR/TensorImpl.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Attributes.h"
@@ -85,6 +86,75 @@ struct TritonHistogramToHFusionConversion
   }
 };
 
+// Preserve unsigned scalar casts in TTIR until the target is known. On
+// 910B/910C use signed conversions of exactly representable pieces.
+struct LowerScalarUIntToFp32 : OpRewritePattern<arith::UIToFPOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::UIToFPOp op,
+                                PatternRewriter &rewriter) const override {
+    Value x = op.getIn();
+    auto ty = dyn_cast<IntegerType>(x.getType());
+    if (!op.getType().isF32() || !ty ||
+        (ty.getWidth() != 16 && ty.getWidth() != 32 && ty.getWidth() != 64))
+      return failure();
+
+    Location loc = op.getLoc();
+    auto toFloat = [&](Value v) -> Value {
+      return rewriter.create<arith::SIToFPOp>(loc, op.getType(), v);
+    };
+    auto fp = [&](float v) -> Value {
+      return rewriter.create<arith::ConstantOp>(loc,
+                                                rewriter.getF32FloatAttr(v));
+    };
+    if (ty.getWidth() <= 32) {
+      auto c32 = [&](int32_t v) -> Value {
+        return rewriter.create<arith::ConstantOp>(
+            loc, rewriter.getI32IntegerAttr(v));
+      };
+      if (ty.getWidth() == 16)
+        x = rewriter.create<arith::ExtSIOp>(loc, rewriter.getI32Type(), x);
+      Value mask = c32(0xffff);
+      Value lo = toFloat(rewriter.create<arith::AndIOp>(loc, x, mask));
+      if (ty.getWidth() == 16) {
+        rewriter.replaceOp(op, lo);
+        return success();
+      }
+      Value hi = rewriter.create<arith::ShRUIOp>(loc, x, c32(16));
+      hi = toFloat(rewriter.create<arith::AndIOp>(loc, hi, mask));
+      Value scaled = rewriter.create<arith::MulFOp>(loc, hi, fp(0x1p16f));
+      rewriter.replaceOpWithNewOp<arith::AddFOp>(op, scaled, lo);
+      return success();
+    }
+
+    // In [2^63, 2^64) one FP32 ulp is 2^40. Round the top 24 bits
+    // up iff the guard bit is set and the sticky bits or retained LSB are set.
+    auto masked = [&](int64_t mask) -> Value {
+      Value c = rewriter.create<arith::ConstantOp>(
+          loc, rewriter.getI64IntegerAttr(mask));
+      return rewriter.create<arith::AndIOp>(loc, x, c);
+    };
+    Value zero =
+        rewriter.create<arith::ConstantOp>(loc, rewriter.getI64IntegerAttr(0));
+    auto anySet = [&](int64_t mask) -> Value {
+      return rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne,
+                                            masked(mask), zero);
+    };
+    constexpr int64_t ulp = 1LL << 40;
+    Value high = toFloat(masked(0x7fffff0000000000LL));
+    Value base = rewriter.create<arith::AddFOp>(loc, high, fp(0x1p63f));
+    Value roundUp = rewriter.create<arith::AndIOp>(loc, anySet(ulp / 2),
+                                                   anySet(ulp | (ulp / 2 - 1)));
+    Value next = rewriter.create<arith::AddFOp>(loc, base, fp(0x1p40f));
+    Value rounded = rewriter.create<arith::SelectOp>(loc, roundUp, next, base);
+    Value negative =
+        rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, x, zero);
+    rewriter.replaceOpWithNewOp<arith::SelectOp>(op, negative, rounded,
+                                                 toFloat(x));
+    return success();
+  }
+};
+
 static Value lowerScalarFp32Rtz(Location loc, Value input, Type dstType,
                                 PatternRewriter &rewriter) {
   Type i32Ty = rewriter.getI32Type();
@@ -143,7 +213,10 @@ static Value lowerScalarFp32Rtz(Location loc, Value input, Type dstType,
 }
 
 struct TritonFpToFpToHFusionConversion : OpRewritePattern<triton::FpToFpOp> {
-  using OpRewritePattern<triton::FpToFpOp>::OpRewritePattern;
+  TritonFpToFpToHFusionConversion(MLIRContext *ctx, bool on910B)
+      : OpRewritePattern(ctx), on910B(on910B) {}
+
+  bool on910B;
 
   LogicalResult matchAndRewrite(triton::FpToFpOp op,
                                 PatternRewriter &rewriter) const final {
@@ -172,6 +245,10 @@ struct TritonFpToFpToHFusionConversion : OpRewritePattern<triton::FpToFpOp> {
     auto srcType = dyn_cast<TensorType>(input.getType());
     auto dstType = dyn_cast<TensorType>(resultType);
     if (srcType && dstType) {
+      if (!on910B && srcType.getElementType().isF32() &&
+          (dstType.getElementType().isF16() ||
+           dstType.getElementType().isBF16()))
+        return failure();
       if (!srcType.getElementType().isIntOrFloat() ||
           !dstType.getElementType().isIntOrFloat()) {
         return failure();
@@ -190,7 +267,7 @@ struct TritonFpToFpToHFusionConversion : OpRewritePattern<triton::FpToFpOp> {
       return success();
     }
 
-    if (roundingMode.value() == triton::RoundingMode::RTZ &&
+    if (on910B && roundingMode.value() == triton::RoundingMode::RTZ &&
         input.getType().isF32() &&
         (resultType.isF16() || resultType.isBF16())) {
       Value lowered = lowerScalarFp32Rtz(loc, input, resultType, rewriter);
@@ -464,6 +541,54 @@ struct PackExactHighWord : OpRewritePattern<arith::ShLIOp> {
   }
 };
 
+// A result-less marker cannot identify which unmarked use it describes.
+// Check for ambiguity before creating either the tensor or scalar replacement.
+static bool hasAmbiguousSaturationUses(annotation::MarkOp mark) {
+  Value original = mark->getOperand(0);
+  Attribute mode = mark->getAttr("overflow_mode");
+  unsigned dataUses = 0;
+  bool conflict = false, unmarked = false;
+  for (Operation *user : original.getUsers()) {
+    Attribute other = user->getAttr("overflow_mode");
+    conflict |= other && other != mode;
+    if (isa<annotation::MarkOp, triton::ascend::AnnotationOp>(user))
+      continue;
+    ++dataUses;
+    unmarked |= !other;
+  }
+  if (!unmarked)
+    return false;
+  // Reorder-broadcast keeps the frontend's dedicated-cast tag on the scalar.
+  if (auto splat = original.getDefiningOp<triton::SplatOp>())
+    original = splat.getSrc();
+  Operation *castOp = original.getDefiningOp();
+  return conflict ||
+         (dataUses > 1 && !(castOp && castOp->hasAttr("ascend.saturate")));
+}
+
+static void replaceSaturatedUses(annotation::MarkOp mark, Value saturated,
+                                 PatternRewriter &rewriter) {
+  Value original = mark->getOperand(0);
+  Attribute mode = mark->getAttr("overflow_mode");
+  SmallVector<annotation::MarkOp> marks;
+  rewriter.replaceUsesWithIf(original, saturated, [&](OpOperand &use) {
+    Operation *user = use.getOwner();
+    Attribute other = user->getAttr("overflow_mode");
+    if (other && other != mode)
+      return false;
+    if (auto marker = dyn_cast<annotation::MarkOp>(user);
+        marker && other && marker->getNumOperands() == 1)
+      marks.push_back(marker);
+    return true;
+  });
+  for (auto marker : marks) {
+    rewriter.modifyOpInPlace(marker,
+                             [&] { marker->removeAttr("overflow_mode"); });
+    if (marker->getAttrs().empty())
+      rewriter.eraseOp(marker);
+  }
+}
+
 // Combining a uniform tile moves the conversion before tt.splat, leaving the
 // overflow marker on the tile. Scalar FP-to-int instructions do not saturate.
 static LogicalResult saturateSplat(triton::SplatOp splat,
@@ -492,11 +617,9 @@ static LogicalResult saturateSplat(triton::SplatOp splat,
   IRMapping mapping;
   mapping.map(castOp->getOperand(0), x);
   Value saturated = rewriter.clone(*castOp, mapping)->getResult(0);
-  rewriter.modifyOpInPlace(splat,
-                           [&] { splat.getSrcMutable().assign(saturated); });
-  rewriter.modifyOpInPlace(mark, [&] { mark->removeAttr("overflow_mode"); });
-  if (mark->getAttrs().empty())
-    rewriter.eraseOp(mark);
+  Value tile =
+      rewriter.create<triton::SplatOp>(loc, splat.getType(), saturated);
+  replaceSaturatedUses(mark, tile, rewriter);
   return success();
 }
 
@@ -506,7 +629,8 @@ struct FuseSaturatingByteRound : OpRewritePattern<annotation::MarkOp> {
   LogicalResult matchAndRewrite(annotation::MarkOp mark,
                                 PatternRewriter &rewriter) const override {
     auto mode = mark->getAttrOfType<StringAttr>("overflow_mode");
-    if (!mode || mode.getValue() != "saturate" || mark->getNumOperands() != 1)
+    if (!mode || mode.getValue() != "saturate" || mark->getNumOperands() != 1 ||
+        hasAmbiguousSaturationUses(mark))
       return failure();
     if (auto splat = mark->getOperand(0).getDefiningOp<triton::SplatOp>())
       return saturateSplat(splat, mark, rewriter);
@@ -516,29 +640,13 @@ struct FuseSaturatingByteRound : OpRewritePattern<annotation::MarkOp> {
     auto dst = dyn_cast<RankedTensorType>(castOp.getType());
     if (!dst || !dst.hasStaticShape() || !dst.getElementType().isInteger(8))
       return failure();
-    SmallVector<annotation::MarkOp> marks;
-    for (Operation *user : castOp->getUsers()) {
-      if (auto other = dyn_cast<annotation::MarkOp>(user)) {
-        if (auto otherMode = other->getAttr("overflow_mode")) {
-          if (otherMode != mode)
-            return failure();
-          marks.push_back(other);
-        }
-      }
-    }
     rewriter.setInsertionPoint(castOp);
     hfusion::RoundMode rounding;
     Value src = roundedInt8Source(castOp.getIn(), true, rounding, rewriter);
     if (!src)
       return failure();
     Value result = roundedCast(rewriter, castOp.getLoc(), src, dst, rounding);
-    rewriter.replaceOp(castOp, result);
-    for (auto other : marks) {
-      rewriter.modifyOpInPlace(other,
-                               [&] { other->removeAttr("overflow_mode"); });
-      if (other->getAttrs().empty())
-        rewriter.eraseOp(other);
-    }
+    replaceSaturatedUses(mark, result, rewriter);
     return success();
   }
 };
@@ -695,7 +803,6 @@ void TritonToHFusionPass::runOnOperation() {
   // success/failure)
   RewritePatternSet patterns(&getContext());
   patterns.add<TritonHistogramToHFusionConversion>(patterns.getContext());
-  patterns.add<TritonFpToFpToHFusionConversion>(patterns.getContext());
   patterns.add<TritonModToHFusionConversion>(patterns.getContext());
   patterns.add<TritonConv1dToHFusionConversion>(patterns.getContext());
 
@@ -703,10 +810,10 @@ void TritonToHFusionPass::runOnOperation() {
   StringRef arch = target ? target.getTarget().getValue() : StringRef();
   bool on910B =
       arch.starts_with("Ascend910B") || arch.starts_with("Ascend910_93");
+  patterns.add<TritonFpToFpToHFusionConversion>(&getContext(), on910B);
   if (on910B)
-    patterns
-        .add<PackExactHighWord, FuseSaturatingByteRound, FuseClampedByteRound>(
-            &getContext());
+    patterns.add<LowerScalarUIntToFp32, PackExactHighWord,
+                 FuseSaturatingByteRound, FuseClampedByteRound>(&getContext());
 
   // Apply patterns with greedy rewriting
   // This allows patterns to return failure() without causing pass failure
@@ -714,8 +821,12 @@ void TritonToHFusionPass::runOnOperation() {
     signalPassFailure();
     return;
   }
-  module.walk(
-      [](arith::ShLIOp op) { op->removeAttr("ascend.exact_fp32_high_word"); });
+  module.walk([](Operation *op) {
+    if (isa<arith::ShLIOp>(op))
+      op->removeAttr("ascend.exact_fp32_high_word");
+    if (isa<arith::FPToSIOp, arith::FPToUIOp>(op))
+      op->removeAttr("ascend.saturate");
+  });
   // Lower floating results that survive integer-cast fusion.
   if (on910B) {
     // Discrete stores extract individual lanes. Moving an extract before

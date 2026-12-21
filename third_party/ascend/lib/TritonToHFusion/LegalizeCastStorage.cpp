@@ -11,6 +11,7 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/STLExtras.h"
 
 namespace mlir::triton {
 #define GEN_PASS_DEF_LEGALIZECASTSTORAGE
@@ -234,9 +235,15 @@ LogicalResult legalizeStorageDescriptors(triton::FuncOp func) {
   for (Type type : func.getFunctionType().getInputs())
     convertible.erase(type);
   func.walk([&](Operation *op) {
-    if (isa<triton::MakeTensorDescOp, triton::DescriptorLoadOp,
-            triton::DescriptorStoreOp, scf::ForOp, scf::IfOp, scf::WhileOp,
-            scf::ConditionOp, scf::YieldOp>(op))
+    // Padding is a producer attribute, not part of TensorDescType. A
+    // PAD_NAN producer surviving Step 0a may share its type through SCF.
+    if (auto make = dyn_cast<triton::MakeTensorDescOp>(op)) {
+      if (make.getPadding() != triton::PaddingOption::PAD_ZERO)
+        convertible.erase(make.getType());
+      return;
+    }
+    if (isa<triton::DescriptorLoadOp, triton::DescriptorStoreOp, scf::ForOp,
+            scf::IfOp, scf::WhileOp, scf::ConditionOp, scf::YieldOp>(op))
       return;
     for (Type type : op->getOperandTypes())
       convertible.erase(type);
@@ -427,6 +434,63 @@ LogicalResult expandStoragePointers(triton::FuncOp func) {
   return applyPartialConversion(func, target, std::move(patterns));
 }
 
+// FLIR cannot bitcast the pointer tensor after int_to_ptr + addptr. Change
+// only pointers derived from int_to_ptr, leaving ptr_to_int on arguments alone.
+void legalizeStorageIntToPtr(triton::FuncOp func) {
+  IRRewriter rewriter(func.getContext());
+  SmallVector<Value> worklist;
+  func.walk([&](triton::IntToPtrOp op) { worklist.push_back(op.getResult()); });
+  SmallVector<arith::SelectOp> selects;
+  while (!worklist.empty()) {
+    Value ptr = worklist.pop_back_val();
+    Type logicalTy = ptr.getType();
+    auto ptrTy = cast<triton::PointerType>(getElementTypeOrSelf(logicalTy));
+    Type pointee = ptrTy.getPointeeType();
+    if (!hasIntegerStorage(pointee))
+      continue; // Also skips block pointers and already converted selects.
+    auto rawPtrTy = triton::PointerType::get(toRawStorageType(pointee),
+                                             ptrTy.getAddressSpace());
+    rewriter.modifyOpInPlace(ptr.getDefiningOp(), [&] {
+      ptr.setType(withElementType(logicalTy, rawPtrTy));
+    });
+    if (auto select = ptr.getDefiningOp<arith::SelectOp>())
+      selects.push_back(select);
+
+    Value logicalPtr;
+    for (OpOperand &use : llvm::make_early_inc_range(ptr.getUses())) {
+      Operation *user = use.getOwner();
+      if (isa<triton::SplatOp, triton::AddPtrOp, triton::BroadcastOp,
+              triton::ExpandDimsOp, triton::ReshapeOp, triton::TransOp,
+              arith::SelectOp>(user)) {
+        worklist.push_back(user->getResult(0));
+        continue;
+      }
+      if (isa<triton::PtrToIntOp, triton::BitcastOp>(user) ||
+          (use.getOperandNumber() == 0 &&
+           isa<triton::LoadOp, triton::StoreOp>(user)))
+        continue;
+      if (!logicalPtr) {
+        rewriter.setInsertionPointAfterValue(ptr);
+        logicalPtr =
+            rewriter.create<triton::BitcastOp>(ptr.getLoc(), logicalTy, ptr);
+      }
+      rewriter.modifyOpInPlace(user, [&] { use.set(logicalPtr); });
+    }
+  }
+
+  // Wait for both arms to propagate before casting a remaining logical arm.
+  for (arith::SelectOp select : selects) {
+    rewriter.setInsertionPoint(select);
+    for (OpOperand &arm : select->getOpOperands().drop_front()) {
+      if (arm.get().getType() == select.getType())
+        continue;
+      Value raw = rewriter.create<triton::BitcastOp>(
+          select.getLoc(), select.getType(), arm.get());
+      rewriter.modifyOpInPlace(select, [&] { arm.set(raw); });
+    }
+  }
+}
+
 // Phase 2 patterns: convert bit-preserving constants, structural ops, bitcasts,
 // and SCF control flow carrying software-storage values to raw integer storage.
 struct LegalizeStorageConstant : OpConversionPattern<arith::ConstantOp> {
@@ -546,10 +610,31 @@ struct LegalizeTensorExtract : OpConversionPattern<tensor::ExtractOp> {
 };
 
 LogicalResult legalizeStorageValues(triton::FuncOp func) {
+  IRRewriter rewriter(func.getContext());
   bool hasStorageValue = false;
   func.walk([&](Operation *op) {
     if (op == func.getOperation())
       return;
+    // The value converter treats pointers as legal, even when int_to_ptr
+    // legalization made an existing storage bitcast redundant.
+    if (auto bitcast = dyn_cast<triton::BitcastOp>(op)) {
+      Value src = bitcast.getSrc();
+      if (auto ptrTy =
+              dyn_cast<triton::PointerType>(getElementTypeOrSelf(src))) {
+        Type pointee = ptrTy.getPointeeType();
+        if (src.getType() == bitcast.getType() &&
+            (pointee.isInteger(8) || pointee.isInteger(64))) {
+          rewriter.replaceOp(bitcast, src);
+        } else if (auto prev = src.getDefiningOp<triton::BitcastOp>();
+                   prev && hasIntegerStorage(pointee) &&
+                   prev.getSrc().getType() == bitcast.getType()) {
+          rewriter.replaceOp(bitcast, prev.getSrc());
+          if (prev.use_empty())
+            rewriter.eraseOp(prev);
+        }
+        return;
+      }
+    }
     for (Type t : op->getOperandTypes())
       if (hasStorageValueType(t))
         hasStorageValue = true;
@@ -624,7 +709,6 @@ LogicalResult legalizeStorageValues(triton::FuncOp func) {
 
   // Replace remaining storage unrealized casts at unconverted boundaries
   // (e.g., function args/returns) with tt.bitcast and cancel inverse pairs.
-  IRRewriter rewriter(ctx);
   SmallVector<UnrealizedConversionCastOp> casts;
   func.walk([&](UnrealizedConversionCastOp castOp) {
     if (castOp.getNumOperands() == 1 && castOp.getNumResults() == 1 &&
@@ -639,6 +723,9 @@ LogicalResult legalizeStorageValues(triton::FuncOp func) {
       rewriter.replaceOp(castOp, in);
       continue;
     }
+    if (toRawStorageType(in.getType()) != outTy &&
+        toRawStorageType(outTy) != in.getType())
+      continue;
     if (auto prev = in.getDefiningOp<triton::BitcastOp>();
         prev && prev.getSrc().getType() == outTy) {
       rewriter.replaceOp(castOp, prev.getSrc());
@@ -664,6 +751,7 @@ struct LegalizeCastStorage
         return signalPassFailure();
       if (failed(expandStoragePointers(func)))
         return signalPassFailure();
+      legalizeStorageIntToPtr(func);
     }
 
     IRRewriter rewriter(&getContext());
@@ -683,13 +771,16 @@ struct LegalizeCastStorage
         return; // Leave unexpanded block pointers to the standard structured
                 // pipeline.
       Type integer = rewriter.getIntegerType(element.getIntOrFloatBitWidth());
-      auto rawPtrTy =
-          triton::PointerType::get(integer, ptrTy.getAddressSpace());
       Type rawTy = withElementType(logicalTy, integer);
       Location loc = op->getLoc();
       rewriter.setInsertionPoint(op);
-      Value rawPtr = rewriter.create<triton::BitcastOp>(
-          loc, withElementType(ptr.getType(), rawPtrTy), ptr);
+      Value rawPtr = ptr;
+      if (ptrTy.getPointeeType() != integer) {
+        auto rawPtrTy =
+            triton::PointerType::get(integer, ptrTy.getAddressSpace());
+        rawPtr = rewriter.create<triton::BitcastOp>(
+            loc, withElementType(ptr.getType(), rawPtrTy), ptr);
+      }
       if (store) {
         Value raw =
             rewriter.create<triton::BitcastOp>(loc, rawTy, store.getValue());
@@ -700,7 +791,8 @@ struct LegalizeCastStorage
         return;
       }
       IRMapping mapping;
-      mapping.map(ptr, rawPtr);
+      if (ptr != rawPtr)
+        mapping.map(ptr, rawPtr);
       if (Value other = load.getOther())
         mapping.map(
             other,

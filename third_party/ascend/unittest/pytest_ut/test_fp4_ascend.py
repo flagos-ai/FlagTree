@@ -201,11 +201,12 @@ def test_fp4_capability_contract_910b_910c(arch):
     assert not backend.resolve_dot("uint8", "uint8", "int32", 16, 16, 32).supported
 
 
-def test_fp4_capability_contract_950_untouched():
+def test_fp4_capability_contract_950():
     backend = AscendBackend(GPUTarget("npu", "Ascend910_9579", 0))
     for lf, rf in _E2M1_PAIRS:
         cap = backend.resolve_dot_scaled(lf, rf)
-        assert cap.supported and cap.native and cap.support is DotSupport.NATIVE
+        expected = DotSupport.NATIVE if lf == rf else DotSupport.UNSUPPORTED
+        assert cap.support is expected
 
 
 # ---------------------------------------------------------------------------
@@ -374,7 +375,8 @@ def test_fp4_decode_3d_all_axes(dst_torch, axis):
     out_shape = [b, m, n]
     out_shape[axis] *= 2
     out = torch.empty(out_shape, dtype=dst_torch, device="npu")
-    _fp4_decode_3d_kernel[(1, )](packed.npu(), out, b, m, n, axis)
+    compiled = _fp4_decode_3d_kernel[(1, )](packed.npu(), out, b, m, n, axis)
+    assert "scf.for" not in compiled.asm["ttadapter"]
     ref = _ref_decode_e2m1_packed(packed, axis=axis).to(dst_torch)
     _assert_bit_exact_float(out, ref)
 
@@ -454,22 +456,20 @@ def test_fp_to_fp4_exhaustive_fp16_bf16(tmp_path, monkeypatch, src_torch, roundi
 
 
 @pytest.mark.parametrize("rounding", ["rtne", "rtz"])
-def test_fp_to_fp4_fp32_boundaries_and_specials(rounding):
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_fp_to_fp4_boundaries_and_specials(rounding, dtype):
     _require_910b()
     pts = [0.0, -0.0, math.inf, -math.inf, math.nan, -math.nan, 1e38, -1e38, 2**-126, -2**-126, 2**-149, -2**-149]
+    if dtype == np.float64:
+        pts.extend([2.**-1074, -2.**-1074, 2.**-1022, -2.**-1022, np.finfo(dtype).max, -np.finfo(dtype).max])
     critical = list(_E2M1_TABLE) + [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.5, 7.0]
     for v in critical:
         for sgn in (1.0, -1.0):
-            x = sgn * v
-            f32 = float(np.float32(x))
-            pts.extend([
-                f32,
-                float(np.nextafter(np.float32(f32), np.float32(math.inf))),
-                float(np.nextafter(np.float32(f32), np.float32(-math.inf))),
-            ])
+            x = dtype(sgn * v)
+            pts.extend([x, np.nextafter(x, dtype(math.inf)), np.nextafter(x, dtype(-math.inf))])
     if len(pts) % 2:
         pts.append(0.0)
-    src = torch.tensor(pts, dtype=torch.float32)
+    src = torch.from_numpy(np.array(pts, dtype=dtype))
     out = torch.empty(src.numel() // 2, dtype=torch.uint8, device="npu")
     _fp4_encode_1d_kernel[(triton.cdiv(src.numel(), 256), )](src.npu(), out, src.numel(), 256, rounding)
     expected = _ref_encode_e2m1_packed(src, axis=-1, rounding=rounding)
@@ -763,6 +763,24 @@ def test_dot_scaled_e2m1_scale_modes_and_extremes(mode):
         torch.testing.assert_close(out.cpu(), ref, atol=1e-2, rtol=1e-2, equal_nan=True)
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("packed,exponent,expected", [(0x11, 125, 2.), (0x22, 127, 32.)])
+def test_dot_scaled_e2m1_mixed_exponents(packed, exponent, expected, reverse):
+    _require_910b()
+    # Two identical nibbles per byte, logical K=32. E8M0 code 0 means 2**-127.
+    a = torch.full((16, 16), packed, dtype=torch.uint8, device="npu")
+    sa = torch.zeros((16, 1), dtype=torch.uint8, device="npu")
+    sb = torch.full((16, 1), 2.**exponent, dtype=torch.float32, device="npu")
+    if reverse:
+        sa, sb = sb, sa
+    out = torch.empty((16, 16), dtype=torch.float32, device="npu")
+    compiled = _fp4_dot_scaled_2d[(1, )](a, a, sa, sb, out, out, 16, 16, 16, 16, 16, 16, "e2m1", "e2m1", True, True,
+                                         True, True, 16, 1, 16, 1, False, True, None)
+    for stage in ("ttir", "ttadapter"):
+        assert "scf.for" not in compiled.asm[stage] and "tensor.extract " not in compiled.asm[stage]
+    assert torch.equal(out.cpu(), torch.full((16, 16), expected))
+
+
 @pytest.mark.parametrize("k", [128, 256])
 def test_dot_scaled_e2m1_multigroup_ub_guardrail(k):
     """Verify 64x64x128 (4 groups) and 64x64x256 (8 groups) width=32 fit in 192 KiB UB via runtime scf.for."""
@@ -965,8 +983,7 @@ def test_dot_scaled_e2m1_negative_diagnostics(case, kwargs, substr):
     ("encode_bad_axis", "encode", (torch.float16, 16, 2, "rtne"), "axis 2 must be in"),
     ("encode_bool_axis", "encode", (torch.float16, 16, True, "rtne"), "axis True must be in"),
     ("encode_bad_rounding", "encode", (torch.float16, 16, -1, "rtn"), "rounding must be"),
-    ("encode_fp64", "encode", (torch.float64, 16, -1, "rtne"), "requires float16, bfloat16, or float32"),
-    ("encode_int32", "encode", (torch.int32, 16, -1, "rtne"), "requires float16, bfloat16, or float32"),
+    ("encode_int32", "encode", (torch.int32, 16, -1, "rtne"), "requires float16, bfloat16, float32, or float64"),
     ("decode_int8_src", "decode", (torch.int8, torch.uint8, 16, 16, tl.float16, -1), "requires uint8 packed input"),
     ("decode_fp64_out", "decode", (torch.uint8, torch.uint8, 16, 16, tl.float64, -1), "elem_type must be"),
     ("decode_bad_axis", "decode", (torch.uint8, torch.uint8, 16, 16, tl.float16, 2), "axis 2 must be in"),
@@ -1011,54 +1028,62 @@ def test_fp_to_fp4_and_fp4_to_fp_scaled_negative_diagnostics(case, fn, args, sub
 # ---------------------------------------------------------------------------
 
 
-def test_ascend_910c_cross_compile_fp4():
+@pytest.mark.parametrize("case_name",
+                         ["decode_3d", "decode_3d_axis0", "encode_1d", "dot_k_packed", "dot_non_k_packed", "dot_3d"])
+def test_ascend_910c_cross_compile_fp4(case_name):
     _require_910b()
     target = GPUTarget("npu", "Ascend910_9391", 0)
-    cases = [
-        triton.compiler.ASTSource(
-            fn=_fp4_decode_3d_kernel,
-            signature={"src_ptr": "*u8", "dst_ptr": "*fp16"},
-            constexprs={"B": 2, "M": 16, "N": 32, "AXIS": 1},
-        ),
-        triton.compiler.ASTSource(
-            fn=_fp4_encode_1d_kernel,
-            signature={"src_ptr": "*bf16", "dst_ptr": "*u8", "n_elems": "i32"},
-            constexprs={"BLOCK": 256, "ROUND": "rtz"},
-        ),
-        triton.compiler.ASTSource(
-            fn=_fp4_dot_scaled_2d,
-            signature={
-                "a_ptr": "*u8", "b_ptr": "*u8", "sa_ptr": "*u8", "sb_ptr": "*u8", "acc_ptr": "*fp32", "out_ptr": "*fp32"
-            },
-            constexprs={
-                "MA": 64, "KA": 64, "KB": 64, "NB": 64, "M": 64, "N": 64, "LFMT": "e2m1", "RFMT": "e2m1", "LHS_K_PACK":
-                True, "RHS_K_PACK": True, "HAS_SA": True, "HAS_SB": True, "SA_M": 64, "SA_K": 4, "SB_N": 64, "SB_K": 4,
-                "HAS_ACC": False, "FAST_MATH": True, "GROUP_SIZE": None
-            },
-        ),
-        triton.compiler.ASTSource(
-            fn=_fp4_dot_scaled_2d,
-            signature={
-                "a_ptr": "*u8", "b_ptr": "*u8", "sa_ptr": "*u8", "sb_ptr": "*u8", "acc_ptr": "*fp32", "out_ptr": "*fp32"
-            },
-            constexprs={
-                "MA": 16, "KA": 64, "KB": 32, "NB": 32, "M": 32, "N": 32, "LFMT": "e2m1", "RFMT": "e2m1", "LHS_K_PACK":
-                False, "RHS_K_PACK": True, "HAS_SA": True, "HAS_SB": True, "SA_M": 32, "SA_K": 2, "SB_N": 32, "SB_K": 2,
-                "HAS_ACC": False, "FAST_MATH": True, "GROUP_SIZE": None
-            },
-        ),
-        triton.compiler.ASTSource(
-            fn=_fp4_dot_scaled_3d,
-            signature={"a_ptr": "*u8", "b_ptr": "*u8", "sa_ptr": "*u8", "sb_ptr": "*u8", "out_ptr": "*fp32"},
-            constexprs={
-                "BS": 2, "MA": 16, "KA": 64, "KB": 32, "NB": 32, "M": 32, "N": 32, "LFMT": "e2m1", "RFMT": "e2m1",
-                "LHS_K_PACK": False, "RHS_K_PACK": True, "SCALE_K": 2
-            },
-        ),
-    ]
-    for src in cases:
-        compiled = triton.compile(src, target=target)
-        assert compiled.asm["npubin"]
+    if case_name in ("decode_3d", "decode_3d_axis0"):
+        fn = _fp4_decode_3d_kernel
+        signature = {"src_ptr": "*u8", "dst_ptr": "*fp16"}
+        constants = dict(B=2, M=16, N=32, AXIS=0 if case_name == "decode_3d_axis0" else 1)
+    elif case_name == "encode_1d":
+        fn = _fp4_encode_1d_kernel
+        signature = {"src_ptr": "*bf16", "dst_ptr": "*u8", "n_elems": "i32"}
+        constants = dict(BLOCK=256, ROUND="rtz")
+    else:
+        k_packed = case_name == "dot_k_packed"
+        size, groups = (64, 4) if k_packed else (32, 2)
+        signature = dict(a_ptr="*u8", b_ptr="*u8", sa_ptr="*u8", sb_ptr="*u8")
+        constants = dict(MA=size if k_packed else size // 2, KA=64, KB=size, NB=size, M=size, N=size, LFMT="e2m1",
+                         RFMT="e2m1", LHS_K_PACK=k_packed, RHS_K_PACK=True)
+        if case_name == "dot_3d":
+            fn = _fp4_dot_scaled_3d
+            constants.update(BS=2, SCALE_K=groups)
+        else:
+            fn = _fp4_dot_scaled_2d
+            signature["acc_ptr"] = "*fp32"
+            constants.update(HAS_SA=True, HAS_SB=True, SA_M=size, SA_K=groups, SB_N=size, SB_K=groups, HAS_ACC=False,
+                             FAST_MATH=True, GROUP_SIZE=None)
+        signature["out_ptr"] = "*fp32"
+    src = triton.compiler.ASTSource(fn=fn, signature=signature, constexprs=constants)
+    compiled = triton.compile(src, target=target)
+    assert compiled.asm["npubin"]
+
+
+@pytest.mark.parametrize("fmt,code,packed_k", [("e2m1", 0x22, 16), ("e5m2", 0x3C, 32)])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_interpreter_rebalances_extreme_bf16(fmt, code, packed_k, reverse):
+    from triton.language.semantic import TritonSemantic
+    from triton.runtime.ascend_interpreter import AscendInterpreterBuilder
+    from triton.runtime.interpreter import TensorHandle
+
+    def tile(data, dtype):
+        return tl.tensor(TensorHandle(data, dtype), tl.block_type(dtype, list(data.shape)))
+
+    semantic = TritonSemantic(AscendInterpreterBuilder())
+    # BF16 0x7f00 is 2**127. Each product becomes 1 after scaling by 0.5 * 2**-126.
+    a = np.full((16, 32), 0x7F00, dtype=np.uint16)
+    b = np.full((packed_k, 16), code, dtype=np.uint8)
+    sa = tile(np.full((16, 1), 0.5, dtype=np.float32), tl.float32)
+    sb = tile(np.ones((16, 1), dtype=np.uint8), tl.uint8)
+    lhs = (tile(a.T if reverse else a, tl.bfloat16), sa, "bf16")
+    rhs = (tile(b.T if reverse else b, tl.uint8), sb, fmt)
+    if reverse:
+        lhs, rhs = rhs, lhs
+    with pytest.warns(UserWarning, match="native=false"):
+        out = semantic.dot_scaled(*lhs, *rhs, None, True, True, True, tl.float32)
+    np.testing.assert_array_equal(out.handle.data, np.full((16, 16), 32., dtype=np.float32))
 
 
 def test_interpreter_fp4_smoke():
@@ -1075,6 +1100,12 @@ def _enc_dec_kernel(x_ptr, s_ptr, p_ptr, y_ptr):
     s = tl.load(s_ptr + tl.arange(0, 1))
     y = tl.fp4_to_fp_scaled(p, s, tl.float32, axis=-1)
     tl.store(y_ptr + tl.arange(0, 32), y)
+
+@triton.jit
+def _decode_3d_kernel(src_ptr, dst_ptr, AXIS: tl.constexpr):
+    p = tl.reshape(tl.load(src_ptr + tl.arange(0, 1024)), (2, 16, 32))
+    y = tl.fp4_to_fp_scaled(p, None, tl.float32, axis=AXIS)
+    tl.store(dst_ptr + tl.arange(0, 2048), tl.reshape(y, (2048,)))
 
 @triton.jit
 def _desc_8b_kernel(src_ptr, dst_ptr):
@@ -1107,6 +1138,14 @@ y = torch.empty(32, dtype=torch.float32)
 _enc_dec_kernel[(1, )](x, s, p, y)
 assert torch.equal(y, x.float() * 2.0)
 assert torch.signbit(y[1]).item()
+
+codes = torch.arange(1024).to(torch.uint8).reshape(2, 16, 32)
+lut = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6., -0., -.5, -1., -1.5, -2., -3., -4., -6.])
+for axis in (0, 1):
+    decoded = torch.empty(2048, dtype=torch.float32)
+    _decode_3d_kernel[(1, )](codes, decoded, axis)
+    ref = lut[torch.stack((codes & 15, codes >> 4), dim=axis + 1).long()].flatten()
+    assert torch.equal(decoded.view(torch.int32), ref.view(torch.int32))
 
 src8 = torch.arange(32, dtype=torch.uint8).reshape(4, 8)
 dst8 = torch.full((8, 8), 0x55, dtype=torch.uint8)
@@ -1141,7 +1180,8 @@ assert torch.equal(c4, torch.full((16, 16), 96.0, dtype=torch.float32))
     assert proc.returncode == 0, f"Interpreter smoke failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
-def test_ascend_950_fp4_ir_non_regression():
+@pytest.mark.parametrize("batched", [False, True])
+def test_ascend_950_fp4_ir_non_regression(batched):
 
     @triton.jit
     def _dot_scaled_950_e2m1(a_ptr, b_ptr, sa_ptr, sb_ptr, d_ptr):
@@ -1153,11 +1193,15 @@ def test_ascend_950_fp4_ir_non_regression():
         y = tl.dot_scaled(a, sa, "e2m1", b, sb, "e2m1", out_dtype=tl.float32)
         tl.store(d_ptr + i[:, None] * 16 + j[None, :], y)
 
-    src = triton.compiler.ASTSource(
-        fn=_dot_scaled_950_e2m1,
-        signature={"a_ptr": "*u8", "b_ptr": "*u8", "sa_ptr": "*u8", "sb_ptr": "*u8", "d_ptr": "*fp32"},
-        constexprs={},
-    )
+    signature = dict(a_ptr="*u8", b_ptr="*u8", sa_ptr="*u8", sb_ptr="*u8")
+    if batched:
+        constants = dict(BS=2, MA=8, KA=32, KB=32, NB=8, M=16, N=16, LFMT="e2m1", RFMT="e2m1", LHS_K_PACK=False,
+                         RHS_K_PACK=False, SCALE_K=1)
+        src = triton.compiler.ASTSource(fn=_fp4_dot_scaled_3d, signature=dict(signature, out_ptr="*fp32"),
+                                        constexprs=constants)
+    else:
+        src = triton.compiler.ASTSource(fn=_dot_scaled_950_e2m1, signature=dict(signature, d_ptr="*fp32"),
+                                        constexprs={})
     target = GPUTarget("npu", "Ascend910_9599", 0)
     backend = AscendBackend(target)
     options = backend.parse_options({})
@@ -1171,3 +1215,5 @@ def test_ascend_950_fp4_ir_non_regression():
     module = src.make_ir(target, options, codegen_fns, backend.get_module_map(), context)
     ttir = str(stages["ttir"](module, {"target": target}))
     assert "tt.dot_scaled" in ttir
+    if batched:
+        assert "tensor<2x16x16xf32>" in ttir

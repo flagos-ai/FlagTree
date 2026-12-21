@@ -322,7 +322,8 @@ def _encode_fp64_to_float(val, dtype, rounding_mode):
             result = np.where(is_inf, (sign << (mw + ew)) | max_finite, result)
             result = np.where(is_nan, (sign << (mw + ew)) | inf_code | (1 << (mw - 1)), result)
         else:
-            if rounding_mode == _ir.ROUNDING_MODE.RTZ:
+            # Ascend vcast<trunc> overflows to signed infinity at 65536.
+            if rounding_mode == _ir.ROUNDING_MODE.RTZ and dtype != tl.float16:
                 expmant = np.minimum(expmant, max_finite)
             else:
                 expmant = np.where(expmant >= inf_code, inf_code, expmant)
@@ -580,6 +581,9 @@ class InterpreterBuilder:
     def cast_impl(self, src, dst_type):
         src_element_type = src.dtype.scalar
         dst_element_type = dst_type.scalar
+        if src_element_type.is_int() and dst_element_type.is_bf16():
+            data = _convert_float(src.data.astype(np.float32), tl.float32, tl.bfloat16, None)
+            return TensorHandle(data, tl.bfloat16)
         if src_element_type.is_floating() and dst_element_type.is_floating() and (src_element_type.is_bf16()
                                                                                   or dst_element_type.is_bf16()
                                                                                   or src_element_type.is_fp8()

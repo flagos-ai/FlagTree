@@ -145,6 +145,8 @@ def test_capability_contract_910b_910c(arch):
             assert not cap_bf16.supported and cap_bf16.support is DotSupport.UNSUPPORTED
 
     assert backend.resolve_dot("int8", "int8", "int32", 16, 16, 32).native
+    bad_acc = backend.resolve_dot("int8", "int8", "fp32", 16, 16, 32)
+    assert not bad_acc.supported and "int32" in bad_acc.diag
     assert backend.resolve_dot("fp16", "fp16", "fp32", 16, 16, 32).native
     assert not backend.resolve_dot("fp64", "fp64", "fp64", 16, 16, 32).supported
     assert not backend.resolve_dot("uint8", "uint8", "int32", 16, 16, 32).supported
@@ -162,20 +164,56 @@ def test_capability_contract_910b_910c(arch):
     assert not cap_int4.supported and "unpack packed INT4" in (cap_int4.diag or "")
 
 
-def test_capability_contract_950_untouched():
+def test_capability_contract_950():
     backend = AscendBackend(GPUTarget("npu", "Ascend910_9579", 0))
     opts = backend.parse_options({})
     assert opts.supported_fp8_dtypes == ("fp8e5", "fp8e4nv")
     assert opts.custom_cast_fp8_dtypes == ()
     assert opts.deprecated_fp8_dot_operand_dtypes == ()
+    assert backend.resolve_dot("int8", "int8", "int32", 16, 16, 32).native
     assert backend.resolve_dot("fp8e4nv", "fp8e5", "fp32", 16, 16, 32).native
     assert backend.resolve_dot_scaled("e4m3", "e5m2").native
-    assert backend.resolve_dot_scaled("e2m1", "e4m3").native
+    for lhs, rhs in (("e2m1", "e4m3"), ("e5m2", "fp16"), ("bf16", "fp16")):
+        assert not backend.resolve_dot_scaled(lhs, rhs).supported
+        assert not backend.resolve_dot_scaled(rhs, lhs).supported
+
+
+@pytest.mark.parametrize("arch", ["Ascend310B4", ""])
+def test_unknown_target_rejects_int8_fp8_and_scaled_dot(arch):
+    backend = AscendBackend(GPUTarget("npu", arch, 0))
+    assert not backend.resolve_dot("int8", "int8", "int32", 16, 16, 32).supported
+    assert not backend.resolve_dot("fp8e4nv", "fp8e5", "fp32", 16, 16, 32).supported
+    for fmt in ("e4m3", "e5m2", "e2m1", "fp16", "bf16", "int8"):
+        assert not backend.resolve_dot_scaled(fmt, fmt).supported
+
+
+@pytest.mark.parametrize("arch", ["Ascend910B4", "Ascend910_9391", "Ascend950PR_9579"])
+def test_int8_dot_dimensions(arch):
+    backend = AscendBackend(GPUTarget("npu", arch, 0))
+    assert backend.resolve_dot("int8", "int8", "int32", None, None, None).native
+    for dims in ((0, -1, 0), (0, 16, 32), (16, -1, 32), (16, 16, 0)):
+        assert backend.resolve_dot("int8", "int8", "int32", *dims).support is DotSupport.UNSUPPORTED
 
 
 # ---------------------------------------------------------------------------
 # 2. Storage, Tensor Descriptors & Structural Ops (All 5 FP8 Formats)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fmt", FP8_FORMATS, ids=str)
+def test_fp8_pointer_roundtrip(fmt):
+    _require_910b()
+
+    @triton.jit
+    def copy(src, dst):
+        p = src.to(tl.int64).to(src.dtype)
+        i = tl.arange(0, 256)
+        tl.store(dst + i, tl.load(p + i))
+
+    codes = torch.arange(256).to(torch.uint8)
+    out = torch.empty_like(codes, device="npu")
+    copy[(1, )](triton.reinterpret(codes.npu(), fmt), triton.reinterpret(out, fmt))
+    assert torch.equal(out.cpu(), codes)
 
 
 @triton.jit
@@ -753,7 +791,8 @@ def test_fp8_dot_deprecated_formats_warn(tmp_path, monkeypatch, fmt):
         warnings.simplefilter("always")
         _fp8_dot_2d[(1, )](triton.reinterpret(a_u8.npu(), fmt), triton.reinterpret(b_u8.npu(), fmt), out, 16, 16, 32,
                            tl.float32)
-    assert any("native=false" in str(w.message) for w in caught)
+    messages = [str(w.message) for w in caught if issubclass(w.category, UserWarning)]
+    assert len(messages) == 1 and "native=false" in messages[0]
     ref = _decode_tensor_fp32(a_u8, fmt) @ _decode_tensor_fp32(b_u8, fmt)
     torch.testing.assert_close(out.cpu(), ref, atol=1e-3, rtol=1e-3)
 
@@ -818,6 +857,19 @@ def test_mxfp8_dot_scaled_pairs(tmp_path, monkeypatch, lhs_fmt, rhs_fmt, as_type
     ref = (a_ref * _scale_factors_f64(sa, True).repeat_interleave(32, dim=1)) @ (
         b_ref * _scale_factors_f64(sb, True).T.repeat_interleave(32, dim=0))
     torch.testing.assert_close(out.cpu(), ref.float(), atol=5e-2, rtol=2e-2)
+
+
+def test_mxfp8_fp32_scale_product_underflow():
+    _require_910b()
+    # 0x78 is 2**15 in E5M2. The scale product alone rounds to zero.
+    a = torch.full((32, 32), 0x78, dtype=torch.uint8, device="npu")
+    scale = torch.full((32, 1), 2.**-80, dtype=torch.float32, device="npu")
+    out = torch.empty((32, 32), dtype=torch.float32, device="npu")
+    compiled = _mxfp8_dot_scaled[(1, )](a, a, scale, scale, out, out, 32, 32, 32, "e5m2", "e5m2", True, True, False,
+                                        True, None, 1, tl.float32)
+    for stage in ("ttir", "ttadapter"):
+        assert "scf.for" not in compiled.asm[stage] and "tensor.extract " not in compiled.asm[stage]
+    assert torch.equal(out.cpu(), torch.full((32, 32), 2.**-125))
 
 
 @pytest.mark.parametrize("scale_mode", ["e8m0_nan", "int8_fast", "int8_nan", "fp16", "bf16", "fp32", "none"])
@@ -939,7 +991,8 @@ def test_ascend_910c_cross_compile_smoke():
     assert "tt.fp_to_fp" not in compiled.asm["ttir"]
 
 
-def test_ascend_950_ir_non_regression():
+@pytest.mark.parametrize("out_ty", ["fp16", "fp32"])
+def test_ascend_950_ir_non_regression(out_ty):
 
     @triton.jit
     def _cast_and_dot_950(a_ptr, b_ptr, sa_ptr, sb_ptr, c_ptr, d_ptr):
@@ -949,7 +1002,7 @@ def test_ascend_950_ir_non_regression():
         sa = tl.load(sa_ptr + i[:, None] + tl.arange(0, 1)[None, :])
         sb = tl.load(sb_ptr + j[:, None] + tl.arange(0, 1)[None, :])
         tl.store(c_ptr + i[:, None] * 32 + k[None, :], a.to(tl.float16))
-        y = tl.dot_scaled(a, sa, "e4m3", b, sb, "e4m3", out_dtype=tl.float32)
+        y = tl.dot_scaled(a, sa, "e4m3", b, sb, "e4m3", out_dtype=d_ptr.dtype.element_ty)
         tl.store(d_ptr + i[:, None] * 16 + j[None, :], y)
 
     src = triton.compiler.ASTSource(
@@ -960,7 +1013,7 @@ def test_ascend_950_ir_non_regression():
             "sa_ptr": "*u8",
             "sb_ptr": "*u8",
             "c_ptr": "*fp16",
-            "d_ptr": "*fp32",
+            "d_ptr": "*" + out_ty,
         },
         constexprs={},
     )
@@ -977,7 +1030,33 @@ def test_ascend_950_ir_non_regression():
     module = src.make_ir(target, options, codegen_fns, backend.get_module_map(), context)
     ttir = str(stages["ttir"](module, {"target": target}))
     assert "tt.fp_to_fp" in ttir
-    assert "tt.dot_scaled" in ttir
+    assert any("tt.dot_scaled" in line and f"tensor<16x16x{out_ty.replace('fp', 'f')}>" in line
+               for line in ttir.splitlines())
+
+
+def test_interpreter_uint32_to_fp8_pointer():
+    from triton.language.semantic import TritonSemantic
+    from triton.runtime.interpreter import InterpreterBuilder, TensorHandle
+
+    semantic = TritonSemantic(InterpreterBuilder())
+    addresses = np.array([0, 1, 2**31, 2**32 - 1], dtype=np.uint32)
+    x = tl.tensor(TensorHandle(addresses, tl.uint32), tl.block_type(tl.uint32, [4]))
+    ptr = semantic.cast(x, tl.pointer_type(tl.float8e4nv))
+    np.testing.assert_array_equal(semantic.cast(ptr, tl.int64).handle.data, addresses.astype(np.int64))
+
+
+@pytest.mark.parametrize("op", ["add", "sub", "mul", "truediv"])
+def test_interpreter_rejects_fp8_arithmetic(op):
+    from triton.language.semantic import TritonSemantic
+    from triton.runtime.interpreter import InterpreterBuilder, TensorHandle
+
+    semantic = TritonSemantic(InterpreterBuilder())
+    x = tl.tensor(TensorHandle(np.array([0x38], dtype=np.uint8), tl.float8e4nv), tl.float8e4nv)
+    with pytest.raises(ValueError, match=f"FP8 elementwise {op}"):
+        if op == "truediv":
+            semantic.truediv(x, x)
+        else:
+            getattr(semantic, op)(x, x, sanitize_overflow=False)
 
 
 @pytest.mark.parametrize("fmt", FP8_FORMATS, ids=str)

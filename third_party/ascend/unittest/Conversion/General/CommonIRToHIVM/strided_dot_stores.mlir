@@ -110,3 +110,39 @@ func.func @fp8_storage_args(%a: memref<?xf8E4M3FN> {tt.tensor_kind = 0 : i32}, %
   %vc = memref.reinterpret_cast %c to offset: [0], sizes: [16], strides: [1] : memref<?xf16> to memref<16xf16, strided<[1]>>
   return
 }
+
+// CHECK-LABEL: func.func @ordinary_bitcast(
+// CHECK-SAME: %arg0: memref<?xf32>
+// CHECK: arith.bitcast %arg0 : memref<?xf32> to memref<?xi32>
+// CHECK-NOT: unrealized_conversion_cast
+// CHECK: return
+func.func @ordinary_bitcast(%a: memref<?xf32>) -> memref<?xi32> {
+  %raw = arith.bitcast %a : memref<?xf32> to memref<?xi32>
+  return %raw : memref<?xi32>
+}
+
+// CHECK-LABEL: func.func @helper(
+// CHECK-SAME: %arg0: memref<?xf64>
+// CHECK: builtin.unrealized_conversion_cast %arg0 : memref<?xf64> to memref<?xi64>
+func.func @helper(%a: memref<?xf64>) {
+  %raw = builtin.unrealized_conversion_cast %a : memref<?xf64> to memref<?xi64>
+  return
+}
+
+// CHECK-LABEL: func.func private @private_helper(
+// CHECK-SAME: %arg0: memref<?xf64>
+// CHECK: builtin.unrealized_conversion_cast %arg0 : memref<?xf64> to memref<?xi64>
+func.func private @private_helper(%a: memref<?xf64>) attributes {global_kernel = "local"} {
+  %raw = builtin.unrealized_conversion_cast %a : memref<?xf64> to memref<?xi64>
+  return
+}
+
+// CHECK-LABEL: func.func @global_entry(
+// CHECK-SAME: %arg0: memref<?xi64>
+// CHECK-NOT: bitcast
+// CHECK-NOT: unrealized_conversion_cast
+// CHECK: return
+func.func @global_entry(%a: memref<?xf64>) attributes {global_kernel = "local"} {
+  %raw = arith.bitcast %a : memref<?xf64> to memref<?xi64>
+  return
+}

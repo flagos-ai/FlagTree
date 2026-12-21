@@ -980,25 +980,17 @@ def rint(arg0: core.tensor, _semantic=None):
             (arg0.dtype, ): ("__hmf_rint", arg0.dtype),
         }, is_pure=True, _semantic=_semantic)
 
-    floor_x = math.floor(arg0, _semantic=_semantic)
-    fractional = _semantic.sub(arg0, floor_x, True)
-
+    abs_x = math.abs(arg0, _semantic=_semantic)
+    floor_abs_x = math.floor(abs_x, _semantic=_semantic)
+    fractional = _semantic.sub(abs_x, floor_abs_x, True)
     half = _semantic.full(arg0.shape, 0.5, arg0.type.scalar)
-    eps = _semantic.full(arg0.shape, 1e-8, arg0.type.scalar)
-    is_half = _semantic.less_than(math.abs(_semantic.sub(fractional, half, True), _semantic=_semantic), eps)
-
-    floor_int = floor_x.to(core.int32, _semantic=_semantic) if hasattr(floor_x, "to") else _semantic.cast(
-        floor_x, core.int32)
-    two_i32 = _semantic.full(arg0.shape, 2, core.int32)
-    is_even = _semantic.equal(_semantic.mod(floor_int, two_i32), _semantic.full(arg0.shape, 0, core.int32))
-
-    zero = _semantic.full(arg0.shape, 0.0, arg0.type.scalar)
-    is_pos = _semantic.greater_equal(arg0, zero)
-
-    round_pos = math.floor(_semantic.add(arg0, half, True), _semantic=_semantic)
-    round_neg = math.ceil(_semantic.sub(arg0, half, True), _semantic=_semantic)
-    normal_round = _semantic.where(is_pos, round_pos, round_neg)
-
-    half_round = _semantic.where(is_even, floor_x, _semantic.add(floor_x, 1.0, True))
-
-    return _semantic.where(is_half, half_round, normal_round)
+    is_half = _semantic.equal(fractional, half)
+    # Only halfway cases need parity, and their integer parts fit in int32.
+    tie_floor = _semantic.where(is_half, floor_abs_x, 0.)
+    odd = _semantic.not_equal(_semantic.and_(_semantic.cast(tie_floor, core.int32), 1), 0)
+    round_up = _semantic.or_(_semantic.greater_than(fractional, half), _semantic.and_(is_half, odd))
+    rounded = _semantic.where(round_up, _semantic.add(floor_abs_x, 1.0, False), floor_abs_x)
+    # Preserve the sign of inputs that round to zero, including -0.0.
+    int_ty = core.int32 if arg0.dtype == core.float32 else core.int16
+    sign = _semantic.and_(_semantic.bitcast(arg0, int_ty), int_ty.get_int_min_value())
+    return _semantic.bitcast(_semantic.or_(_semantic.bitcast(rounded, int_ty), sign), arg0.dtype)

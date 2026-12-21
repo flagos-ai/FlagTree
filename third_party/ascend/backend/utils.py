@@ -495,6 +495,10 @@ def is_ascend_910b_arch(arch: Optional[str]) -> bool:
     return bool(arch and (arch.startswith("Ascend910B") or arch.startswith("Ascend910_93")))
 
 
+def is_ascend_950_arch(arch: Optional[str]) -> bool:
+    return bool(arch and arch.startswith(("Ascend910_95", "Ascend950")))
+
+
 def _get_kernel_target(metadata: dict):
     if "target" not in metadata:
         raise Exception("No target provided!")
@@ -609,28 +613,14 @@ def get_ascend_arch_from_env():
     return arch
 
 
-def is_ffts_supported(arch: str):
-    '''
-    Cases:
-    - empty str: User does not specify arch, thus it runs on 910B/910D both of which support ffts. Return True.
-    - Ascend310B4: 310B4 does not support ffts. Return False.
-    - Ascend910_95*: 910_95 does not support ffts. Return False.
-    - Other arch: 910B/910D supports ffts. Return True.
-    '''
-    if is_compile_on_910_95:
-        return False
-    if arch in ["Ascend910A", "Ascend310B4"]:
-        return False
-    return True
+def is_ffts_supported(arch: Optional[str] = None) -> bool:
+    if not arch:
+        return not is_compile_on_910_95
+    return not is_ascend_950_arch(arch) and arch not in ("Ascend910A", "Ascend310B4")
 
 
 def force_disable_ffts():
-    '''
-    '''
-    if is_compile_on_910_95:
-        return True
-    disable_ffts = os.getenv("TRITON_DISABLE_FFTS", "false").lower() in ("true", "1")
-    return disable_ffts
+    return os.getenv("TRITON_DISABLE_FFTS", "false").lower() in ("true", "1")
 
 
 def triton_support_ffts():

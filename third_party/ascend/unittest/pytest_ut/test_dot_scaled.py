@@ -485,6 +485,54 @@ def test_w8a8_dot_scaled(k, width, group_size, left_dtype, right_dtype, shared, 
     torch.testing.assert_close(out.cpu(), expected, atol=0., rtol=0., equal_nan=True)
 
 
+@pytest.mark.parametrize("partial,sx,sy,initial,expected_bits", [
+    (3, 0.1, 1.3, None, 0x3EC7AE14),
+    (3, 0.1, 1.3, -0.39, 0),
+    # Rounding the scale product first would overflow the final multiply.
+    (262143, 1.8111442, 7.167177e32, None, 0x7F7FFFFF),
+])
+def test_interpreter_w8a8_scale_rounding(partial, sx, sy, initial, expected_bits):
+    from triton.language.semantic import TritonSemantic
+    from triton.runtime.interpreter import InterpreterBuilder, TensorHandle
+
+    def tile(data, dtype):
+        return tl.tensor(TensorHandle(data, dtype), tl.block_type(dtype, list(data.shape)))
+
+    semantic = TritonSemantic(InterpreterBuilder())
+    a = np.zeros((16, 32), dtype=np.int8)
+    b = np.ones((32, 16), dtype=np.int8)
+    if partial == 262143:
+        a[:, :16] = b[:16, :] = -128
+        a[:, 16] = -1
+    else:
+        a[:, 0] = partial
+    sa = tile(np.full((16, 1), sx, dtype=np.float32), tl.float32)
+    sb = tile(np.full((16, 1), sy, dtype=np.float32), tl.float32)
+    acc = None if initial is None else tile(np.full((16, 16), initial, dtype=np.float32), tl.float32)
+    with pytest.warns(UserWarning, match="native=false"):
+        out = semantic.dot_scaled(tile(a, tl.int8), sa, "int8", tile(b, tl.int8), sb, "int8", acc, True, True, True,
+                                  tl.float32)
+    np.testing.assert_array_equal(out.handle.data.view(np.uint32), expected_bits)
+
+
+@pytest.mark.parametrize("a_value,sx,sy,sy_type,expected", [
+    (0, 2.**100, 2.**40, torch.float32, 0.),
+    (1, -2.**-149, 127, torch.int8, -2.**-17),
+])
+def test_w8a8_extreme_scales(a_value, sx, sy, sy_type, expected):
+    if not is_ascend_910b_arch(triton.runtime.driver.active.get_current_target().arch):
+        pytest.skip("910B W8A8")
+    a = torch.full((32, 32), a_value, dtype=torch.int8, device="npu")
+    b = torch.ones_like(a)
+    s = torch.full((32, 1), sx, dtype=torch.float32).npu()
+    t = torch.full((32, 1), sy, dtype=sy_type).npu()
+    out = torch.empty((32, 32), dtype=torch.float32, device="npu")
+    compiled = _dot_scaled_910b[(1, )](a, b, s, t, None, out, 32, 32, 32, "int8", True, True, False, True)
+    for stage in ("ttir", "ttadapter"):
+        assert "scf.for" not in compiled.asm[stage] and "tensor.extract " not in compiled.asm[stage]
+    assert torch.equal(out.cpu(), torch.full((32, 32), expected))
+
+
 @pytest.mark.parametrize("group_size,format_name,scale_type,operand_dtype,out_dtype,diagnostic", [
     (96, "int8", torch.float32, torch.int8, tl.float32, "positive compile-time divisor"),
     (0, "int8", torch.float32, torch.int8, tl.float32, "positive compile-time divisor"),

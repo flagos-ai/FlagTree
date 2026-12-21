@@ -71,6 +71,26 @@ def test_interpreter_create_lshr_unsigned():
         assert int(lhs.data[0]) == -1
 
 
+@pytest.mark.parametrize("dtype", [tl.int8, tl.uint8, tl.int16, tl.uint16, tl.int64], ids=str)
+def test_interpreter_integer_to_bf16(dtype):
+    from triton.runtime.interpreter import InterpreterBuilder, TensorHandle
+
+    values = np.array([0, 1, 127, dtype.get_int_max_value(), dtype.get_int_min_value()], dtype=dtype.name)
+    got = InterpreterBuilder().cast_impl(TensorHandle(values, dtype), tl.bfloat16)
+    expected = torch.from_numpy(values.astype(np.float32)).bfloat16().view(torch.uint16).numpy()
+    assert got.data.dtype == np.uint16 and got.data[1] == 0x3f80
+    np.testing.assert_array_equal(got.data, expected)
+
+
+def test_interpreter_fp16_rtz_overflow():
+    from triton._C.libtriton import ir
+    from triton.runtime.interpreter import _convert_float
+
+    values = np.array([65504., 65535., 65536., 70000., -65536., -70000.], dtype=np.float32)
+    bits = _convert_float(values, tl.float32, tl.float16, ir.ROUNDING_MODE.RTZ)
+    np.testing.assert_array_equal(bits, [0x7bff, 0x7bff, 0x7c00, 0x7c00, 0xfc00, 0xfc00])
+
+
 # ---------------------------------------------------------------------------
 # Unsigned integer widening (uint16 / uint32 -> wider int)
 # ---------------------------------------------------------------------------
@@ -105,6 +125,47 @@ def test_unsigned_integer_widening_zero_extends(src_np, dst_np, dst_torch, value
     block = 1 if scalar else 16
     _cast_kernel[(triton.cdiv(src.numel(), block), )](src, dst, src.numel(), block, scalar, use_extension)
     assert np.array_equal(dst.cpu().numpy(), expected)
+
+
+@pytest.mark.parametrize("scalar", [True, False])
+@pytest.mark.parametrize("dtype", [np.uint16, np.uint32])
+def test_pointer_subtract_unsigned_offset(dtype, scalar):
+    _require_910b("910B/910C unsigned pointer subtraction")
+
+    @triton.jit
+    def subtract(end_ptr, offsets, dst, SCALAR: tl.constexpr):
+        i = tl.program_id(0) if SCALAR else tl.arange(0, 4)
+        offset = tl.load(offsets + i)
+        val = tl.load(end_ptr - offset)
+        tl.store(dst + i, val)
+
+    offsets = np.array([1, 100, 32768, 65535], dtype=dtype)
+    buf = torch.arange(70000, dtype=torch.int32).npu()
+    end_ptr = buf[65536:]
+    dst = torch.empty(4, dtype=torch.int32, device="npu")
+    h = subtract[(4 if scalar else 1, )](end_ptr, _npu_from_numpy(offsets), dst, scalar)
+    assert np.array_equal(dst.cpu().numpy(), 65536 - offsets.astype(np.int64))
+
+    ttir = h.asm["ttir"]
+    offset_ty = "i64" if scalar else "tensor<4xi64>"
+    neg = re.search(rf"(%\S+) = arith\.subi .* : {offset_ty}", ttir)
+    assert neg, ttir
+    assert re.search(rf"tt\.addptr %\S+, {re.escape(neg[1])} .*: .*, {offset_ty}", ttir), ttir
+
+
+def test_interpreter_pointer_subtract_uint32_msb():
+    from triton.language.semantic import TritonSemantic
+    from triton.runtime.interpreter import InterpreterBuilder, InterpreterOptions
+
+    builder = InterpreterBuilder()
+    builder.options = InterpreterOptions(arch="Ascend910B")
+    semantic = TritonSemantic(builder)
+    # Use a synthetic byte address so neither offset requires a multi-GiB allocation.
+    base = 1 << 32
+    ptr = semantic.cast(semantic.to_tensor(base), tl.pointer_type(tl.uint8))
+    for offset in (0x80000000, 0xFFFFFFFF):
+        result = semantic.sub(ptr, semantic.scalar_constant(offset, tl.uint32), sanitize_overflow=False)
+        assert result.handle.data.item() == base - offset
 
 
 # ---------------------------------------------------------------------------

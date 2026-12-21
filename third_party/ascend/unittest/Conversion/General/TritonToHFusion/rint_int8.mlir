@@ -75,6 +75,62 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
     tt.return %y : tensor<64xi8>
   }
 
+  // CHECK-LABEL: tt.func @neutral_annotation_store
+  // CHECK: %[[SAT:.*]] = hfusion.cast {{.*}}enable_overflow = false{{.*}}round_mode<rint>{{.*}}tensor<64xi8>
+  // CHECK: annotation.mark %[[SAT]] {hivm.multi_buffer = 2 : i32}
+  // CHECK: tt.store %arg1, %[[SAT]] : tensor<64x!tt.ptr<i8>>
+  tt.func @neutral_annotation_store(%x: tensor<64xf16>, %dst: tensor<64x!tt.ptr<i8>>) {
+    %r = math.roundeven %x : tensor<64xf16>
+    %y = arith.fptosi %r {ascend.saturate} : tensor<64xf16> to tensor<64xi8>
+    annotation.mark %y {overflow_mode = "saturate"} : tensor<64xi8>
+    annotation.mark %y {hivm.multi_buffer = 2 : i32} : tensor<64xi8>
+    tt.store %dst, %y : tensor<64x!tt.ptr<i8>>
+    tt.return
+  }
+
+  // CHECK-LABEL: tt.func @explicit_mixed_stores
+  // CHECK: %[[SAT:.*]] = hfusion.cast {{.*}}enable_overflow = false{{.*}}round_mode<rint>{{.*}}tensor<64xi8>
+  // CHECK: %[[RAW:.*]] = arith.fptosi {{.*}} : tensor<64xf16> to tensor<64xi8>
+  // CHECK: tt.store %arg1, %[[SAT]] {overflow_mode = "saturate"}
+  // CHECK: tt.store %arg2, %[[RAW]] {overflow_mode = "trunc"}
+  tt.func @explicit_mixed_stores(%x: tensor<64xf16>, %a: tensor<64x!tt.ptr<i8>>, %b: tensor<64x!tt.ptr<i8>>) {
+    %r = math.roundeven %x : tensor<64xf16>
+    %y = arith.fptosi %r : tensor<64xf16> to tensor<64xi8>
+    annotation.mark %y {overflow_mode = "saturate"} : tensor<64xi8>
+    tt.store %a, %y {overflow_mode = "saturate"} : tensor<64x!tt.ptr<i8>>
+    tt.store %b, %y {overflow_mode = "trunc"} : tensor<64x!tt.ptr<i8>>
+    tt.return
+  }
+
+  // An unmarked data use cannot be assigned to either conflicting marker.
+  // CHECK-LABEL: tt.func @shared_round
+  // CHECK: %[[RAW:.*]] = arith.fptosi {{.*}} : tensor<64xf16> to tensor<64xi8>
+  // CHECK: annotation.mark %[[RAW]] {overflow_mode = "saturate", tag = "rounded"}
+  // CHECK: annotation.mark %[[RAW]] {overflow_mode = "trunc"}
+  // CHECK: tt.return %[[RAW]]
+  tt.func @shared_round(%x: tensor<64xf16>) -> tensor<64xi8> {
+    %r = math.roundeven %x : tensor<64xf16>
+    %y = arith.fptosi %r : tensor<64xf16> to tensor<64xi8>
+    annotation.mark %y {overflow_mode = "saturate", tag = "rounded"} : tensor<64xi8>
+    annotation.mark %y {overflow_mode = "trunc"} : tensor<64xi8>
+    tt.return %y : tensor<64xi8>
+  }
+
+  // CHECK-LABEL: tt.func @shared_splat
+  // CHECK: %[[BYTE:.*]] = arith.fptosi %arg0 : f32 to i8
+  // CHECK-NOT: arith.minnumf
+  // CHECK: %[[RAWTILE:.*]] = tt.splat %[[BYTE]]
+  // CHECK: annotation.mark %[[RAWTILE]] {overflow_mode = "saturate", tag = "bounded"}
+  // CHECK: annotation.mark %[[RAWTILE]] {overflow_mode = "trunc"}
+  // CHECK: tt.return %[[BYTE]], %[[RAWTILE]]
+  tt.func @shared_splat(%x: f32) -> (i8, tensor<32xi8>) {
+    %byte = arith.fptosi %x : f32 to i8
+    %tile = tt.splat %byte : i8 -> tensor<32xi8>
+    annotation.mark %tile {overflow_mode = "saturate", tag = "bounded"} : tensor<32xi8>
+    annotation.mark %tile {overflow_mode = "trunc"} : tensor<32xi8>
+    tt.return %byte, %tile : i8, tensor<32xi8>
+  }
+
   // CHECK-LABEL: tt.func @explicit_bounds
   // CHECK: arith.maxnumf
   // CHECK: arith.minnumf
