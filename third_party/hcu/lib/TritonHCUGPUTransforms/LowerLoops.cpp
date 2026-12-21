@@ -373,10 +373,11 @@ getFP4OperandConversions(scf::ForOp forOp, const LoadToInfoMap &loads) {
 
 // Convert load ops into shared memory allocation loads and apply
 // multi-buffering based on the required number of buffers.
-LoadToStreamOpMap
-createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
-                const int &numBuffers, bool useAsyncCopy,
-                tt::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+LoadToStreamOpMap createStreamOps(const LoadToInfoMap &loadToInfo,
+                                  scf::ForOp &forOp, const int &numBuffers,
+                                  bool useAsyncCopy,
+                                  tt::ModuleAxisInfoAnalysis &axisInfoAnalysis,
+                                  tt::CoarseSchedule &schedule) {
   // Keep the native direct-to-LDS path when async copy is requested.
   auto operandCvts = useAsyncCopy
                          ? llvm::MapVector<Operation *, ttg::ConvertLayoutOp>{}
@@ -432,6 +433,7 @@ createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
       auto local =
           ttg::LocalLoadOp::create(builder, cvt.getLoc(), cvt.getType(), view);
       cvt.replaceAllUsesWith(local.getResult());
+      schedule.erase(cvt);
       cvt.erase();
       loadToStreamOp[l] = StreamCopyChainOps{loadOp, view, store, local};
       continue;
@@ -448,6 +450,12 @@ createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
     auto arch = getHCUArch(loadOp->getParentOfType<ModuleOp>());
     triton::HCU::TargetInfo targetInfo(arch ? arch->str() : "");
 
+    // Both copy paths erase matching allocations in replaceUsesWithLocalLoad.
+    for (Operation *user : loadOp->getUsers())
+      if (auto local = dyn_cast<ttg::LocalAllocOp>(user);
+          local && local.getType().getEncoding() == info.sharedEncoding)
+        schedule.erase(local);
+
     // Replace the old load with multi-buffered loads
     if (useAsyncCopy &&
         canBeConvertedToAsyncLoad(numBuffers, loadOp, info.sharedEncoding,
@@ -462,6 +470,19 @@ createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
   }
 
   return loadToStreamOp;
+}
+
+static void eraseReplacedLoads(const LoadToStreamOpMap &loadToStreamOps,
+                               tt::CoarseSchedule &schedule) {
+  // FP4 decoding still consumes the original load before the shared store.
+  for (auto &[l, streamOps] : loadToStreamOps) {
+    if (auto *sOps = std::get_if<StreamCopyChainOps>(&streamOps);
+        sOps && sOps->loadOp == l)
+      continue;
+    assert(l->use_empty() && "replaced load still has live uses");
+    schedule.erase(l);
+    l->erase();
+  }
 }
 
 static void dumpSchedule(tt::CoarseSchedule &schedule, llvm::StringRef msg) {
@@ -702,18 +723,11 @@ void updateSchedule(scf::ForOp &forOp, const LoadToInfoMap &loadToInfo,
     return;
 
   // Convert the loads into shared memory allocations and loads from them.
-  auto loadToStreamOps = createStreamOps(loadToInfo, forOp, numBuffers,
-                                         useAsyncCopy, axisInfoAnalysis);
+  auto loadToStreamOps = createStreamOps(
+      loadToInfo, forOp, numBuffers, useAsyncCopy, axisInfoAnalysis, schedule);
 
   scheduleStreamOps(loadToStreamOps, schedule, stages, clusters);
-#ifdef __FLAGTREE_PIPELINE_ENHANCE__
-  // Erase loads replaced by createStreamOps so dead tt.load ops are not
-  // carried through scheduleDependencies and PipelineExpander.
-  for (auto &[l, _] : loadToStreamOps) {
-    schedule.erase(l);
-    l->erase();
-  }
-#endif // __FLAGTREE_PIPELINE_ENHANCE__
+  eraseReplacedLoads(loadToStreamOps, schedule);
   dumpSchedule(schedule, "Coarse schedule stream ops:");
 
   scheduleDependencies(forOp, schedule);
@@ -822,23 +836,10 @@ void updateSchedule(scf::ForOp &forOp, const LoadToInfoMap &loadToInfo,
   // Convert the loads into shared memory allocations and loads from them.
   // TODO support different numBuffers
   int numBuffers = useAsyncCopy ? 2 : 1;
-  auto loadToStreamOps = createStreamOps(loadToInfo, forOp, numBuffers,
-                                         useAsyncCopy, axisInfoAnalysis);
+  auto loadToStreamOps = createStreamOps(
+      loadToInfo, forOp, numBuffers, useAsyncCopy, axisInfoAnalysis, schedule);
   scheduleStreamOps(loadToStreamOps, schedule, clusters);
-
-#ifdef __FLAGTREE_PIPELINE_ENHANCE__
-  // Only erase loads replaced by createStreamOps; register-pipelined loads
-  // (sharedEncoding == nullptr) still have live uses.
-  for (auto &[l, _] : loadToStreamOps) {
-    schedule.erase(l);
-    l->erase();
-  }
-#else  // __FLAGTREE_PIPELINE_ENHANCE__
-  for (auto [l, _] : loadToInfo) {
-    schedule.erase(l);
-    l->erase();
-  }
-#endif // __FLAGTREE_PIPELINE_ENHANCE__
+  eraseReplacedLoads(loadToStreamOps, schedule);
 
   scheduleDependencies(forOp, schedule);
   dumpSchedule(schedule, "Coarse schedule with dependencies:");

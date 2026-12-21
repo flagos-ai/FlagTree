@@ -164,92 +164,40 @@ FailureOr<SmallVector<Value>>
 traverseCFForValueDefs(Value val, SetVector<Value> &visitedVals);
 
 FailureOr<SmallVector<Value>>
-traverseForOpForDefs(scf::ForOp forOp, int argIdx,
+traverseIncomingDefs(ValueRange first, ValueRange second, unsigned argIdx,
                      SetVector<Value> &visitedVals) {
-  int iterArgIdx = argIdx - 1; // Skip induction variable
-  if (iterArgIdx >= 0) {
-    Value yieldVal = forOp.getBody()->getTerminator()->getOperand(iterArgIdx);
-    // look inside of a loop
-    auto inLoop = traverseCFForValueDefs(yieldVal, visitedVals);
-    // look outside of a loop
-    int forOpArgIdx = iterArgIdx + forOp.getNumControlOperands();
-    auto outLoop =
-        traverseCFForValueDefs(forOp.getOperand(forOpArgIdx), visitedVals);
-    if (failed(inLoop) || failed(outLoop))
-      return failure();
-
-    SmallVector<Value> foundDefs = inLoop.value();
-    foundDefs.append(outLoop.value());
-    return foundDefs;
-  } else {
-    // Induction variable
-    auto search = traverseCFForValueDefs(forOp.getOperand(0), visitedVals);
-    if (failed(search))
-      return failure();
-    return search.value();
-  }
-}
-
-FailureOr<SmallVector<Value>>
-traverseIfOpForDefs(scf::IfOp ifOp, int argIdx, SetVector<Value> &visitedVals) {
-  auto thenYield = ifOp.thenYield();
-  auto elseYield = ifOp.elseYield();
-
-  SmallVector<Value> foundDefs;
-  // Track all possible yielded values from then/else blocks
-  if (thenYield) {
-    auto ops =
-        traverseCFForValueDefs(thenYield->getOperand(argIdx), visitedVals);
-    if (failed(ops))
-      return failure();
-    foundDefs.append(ops.value());
-  }
-  if (elseYield) {
-    auto ops =
-        traverseCFForValueDefs(elseYield->getOperand(argIdx), visitedVals);
-    if (failed(ops))
-      return failure();
-    foundDefs.append(ops.value());
-  }
-  return foundDefs;
-}
-
-FailureOr<SmallVector<Value>>
-traverseWhileOpForDefs(scf::WhileOp whileOp, int argIdx,
-                       SetVector<Value> &visitedVals) {
-  auto terminator = whileOp.getYieldOp();
-  auto bodySearch =
-      traverseCFForValueDefs(terminator->getOperand(argIdx), visitedVals);
-  if (failed(bodySearch))
+  if (argIdx >= first.size() || argIdx >= second.size())
     return failure();
-  SmallVector<Value> foundDefs = bodySearch.value();
-  auto initSearch =
-      traverseCFForValueDefs(whileOp.getInits()[argIdx], visitedVals);
-  if (failed(initSearch))
+  auto defs = traverseCFForValueDefs(first[argIdx], visitedVals);
+  auto other = traverseCFForValueDefs(second[argIdx], visitedVals);
+  if (failed(defs) || failed(other))
     return failure();
-  foundDefs.append(initSearch.value());
-  return foundDefs;
+  defs->append(*other);
+  return defs;
 }
 
 FailureOr<SmallVector<Value>>
-traverseRegionBranchOpForDefs(RegionBranchOpInterface regionBranch, int argIdx,
-                              SetVector<Value> &visitedVals) {
-  // Deal with the case that convert_layout intakes from scf.if, etc.
-  llvm::SmallVector<scf::YieldOp> yieldOps;
-  regionBranch->walk([&](scf::YieldOp op) {
-    if (op->getParentOp() == regionBranch) {
-      yieldOps.push_back(op);
-    }
-  });
-
-  SmallVector<Value> foundDefs;
-  for (auto yieldOp : yieldOps) {
-    auto ops = traverseCFForValueDefs(yieldOp->getOperand(argIdx), visitedVals);
-    if (failed(ops))
+traverseRegionBranchOpForDefs(RegionBranchOpInterface regionBranch,
+                              unsigned argIdx, SetVector<Value> &visitedVals) {
+  if (auto ifOp = dyn_cast<scf::IfOp>(regionBranch.getOperation())) {
+    auto thenYield = ifOp.thenYield();
+    auto elseYield = ifOp.elseYield();
+    if (!thenYield || !elseYield)
       return failure();
-    foundDefs.append(ops.value());
+    return traverseIncomingDefs(thenYield->getOperands(),
+                                elseYield->getOperands(), argIdx, visitedVals);
   }
-  return foundDefs;
+  // A zero-trip loop returns the initial values.
+  if (auto forOp = dyn_cast<scf::ForOp>(regionBranch.getOperation()))
+    return traverseIncomingDefs(forOp.getBody()->getTerminator()->getOperands(),
+                                forOp.getInitArgs(), argIdx, visitedVals);
+  if (auto whileOp = dyn_cast<scf::WhileOp>(regionBranch.getOperation())) {
+    auto args = whileOp.getConditionOp().getArgs();
+    if (argIdx >= args.size())
+      return failure();
+    return traverseCFForValueDefs(args[argIdx], visitedVals);
+  }
+  return failure();
 }
 
 /// For a given value, traverse the control flow graph yield structure to find
@@ -302,13 +250,23 @@ traverseCFForValueDefs(Value val, SetVector<Value> &visitedVals) {
   }
 
   // Traverse outside CFG operations
-  int argIdx = blockArg.getArgNumber();
-  if (auto forOp = dyn_cast<scf::ForOp>(parentOp))
-    return attachValue(traverseForOpForDefs(forOp, argIdx, visitedVals));
-  if (auto ifOp = dyn_cast<scf::IfOp>(parentOp))
-    return attachValue(traverseIfOpForDefs(ifOp, argIdx, visitedVals));
-  if (auto whileOp = dyn_cast<scf::WhileOp>(parentOp))
-    return attachValue(traverseWhileOpForDefs(whileOp, argIdx, visitedVals));
+  unsigned argIdx = blockArg.getArgNumber();
+  if (auto forOp = dyn_cast<scf::ForOp>(parentOp)) {
+    if (argIdx < forOp.getNumInductionVars())
+      return attachValue(
+          traverseCFForValueDefs(forOp.getLowerBound(), visitedVals));
+    argIdx -= forOp.getNumInductionVars();
+  }
+  // Only the before region takes initial values and the backedge. The after
+  // region receives the same condition arguments as the while results.
+  if (auto whileOp = dyn_cast<scf::WhileOp>(parentOp);
+      whileOp && blockArg.getParentRegion() == &whileOp.getBefore())
+    return attachValue(traverseIncomingDefs(whileOp.getYieldOp()->getOperands(),
+                                            whileOp.getInits(), argIdx,
+                                            visitedVals));
+  if (auto branch = dyn_cast<RegionBranchOpInterface>(parentOp))
+    return attachValue(
+        traverseRegionBranchOpForDefs(branch, argIdx, visitedVals));
 
   LDBG("    can not traverse def-use chains, unsupported control flow "
        "operation");
@@ -385,15 +343,18 @@ traverseCFForValueUses(Value val, SetVector<Value> &visitedVals) {
       LDBG("      for op body num operands: "
            << forOp.getBody()->getNumArguments());
       assert(use.getOperandNumber() >= forOp.getNumControlOperands());
-      int blockArgIdx = use.getOperandNumber() - forOp.getNumControlOperands() +
-                        forOp.getNumInductionVars();
-      auto blockArg = forOp.getBody()->getArgument(blockArgIdx);
-      auto cfSearch = traverseCFForValueUses(blockArg, visitedVals);
-      if (failed(cfSearch))
-        return failure();
-      result.ops.append(cfSearch.value().ops);
-      result.transitiveCF.push_back(blockArg);
-      result.transitiveCF.append(cfSearch.value().transitiveCF);
+      unsigned iterIdx = use.getOperandNumber() - forOp.getNumControlOperands();
+      Value blockArg = forOp.getRegionIterArg(iterIdx);
+      // A zero-trip loop forwards the init directly to the result.
+      Value forResult = forOp.getResult(iterIdx);
+      for (Value next : {blockArg, forResult}) {
+        auto cfSearch = traverseCFForValueUses(next, visitedVals);
+        if (failed(cfSearch))
+          return failure();
+        result.ops.append(cfSearch->ops);
+        result.transitiveCF.push_back(next);
+        result.transitiveCF.append(cfSearch->transitiveCF);
+      }
       continue;
     }
     if (auto whileOp = dyn_cast<scf::WhileOp>(user)) {
@@ -532,21 +493,26 @@ findReachableSMemOps(ttg::LocalLoadOp root) {
         return failure();
       }
 
-      // Look backward
-      if (smemOperand) {
+      auto collectBackwardDefs = [&](Value val) -> LogicalResult {
         auto backwardSearch =
-            traverseCFForValueDefs(smemOperand, visitedValsBackward);
+            traverseCFForValueDefs(val, visitedValsBackward);
         if (failed(backwardSearch))
           return failure();
         for (auto def : backwardSearch.value()) {
           foundNetwork.sharedMemVals.push_back(def);
           if (Operation *op = def.getDefiningOp()) {
-            // additional check, to ignore control flow operations
             if (isa<ttg::MemDescIndexOp, ttg::LocalAllocOp>(op))
               nextTraversalStep.push_back(op);
+            else if (!isa<RegionBranchOpInterface>(op))
+              return failure();
           }
         }
-      }
+        return success();
+      };
+
+      // Look backward
+      if (smemOperand && failed(collectBackwardDefs(smemOperand)))
+        return failure();
 
       // Look forward
       if (smemOutput) {
@@ -555,6 +521,9 @@ findReachableSMemOps(ttg::LocalLoadOp root) {
         if (failed(forwardSearch))
           return failure();
         foundNetwork.sharedMemVals.append(forwardSearch.value().transitiveCF);
+        for (Value cfVal : forwardSearch.value().transitiveCF)
+          if (failed(collectBackwardDefs(cfVal)))
+            return failure();
         nextTraversalStep.append(forwardSearch.value().ops);
       }
     }
@@ -588,7 +557,7 @@ bool exceedsGfx936DotRegBudget(const GlobalToSharedMemoryOpChain &pattern,
                                ttg::LocalLoadOp root) {
   auto mod = root->getParentOfType<ModuleOp>();
   auto arch = mod ? getHCUArch(mod) : std::nullopt;
-  if (!arch || *arch != "gfx936")
+  if (!arch || arch->split(':').first != "gfx936")
     return false;
 
   // gfx936 has a unified 256-VGPR file (no separate AccVGPR file) and skips

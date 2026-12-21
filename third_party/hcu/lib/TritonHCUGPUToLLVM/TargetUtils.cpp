@@ -5,7 +5,8 @@
 namespace mlir::triton::HCU {
 
 ISAFamily deduceISAFamily(llvm::StringRef arch) {
-  llvm::AMDGPU::GPUKind kind = llvm::AMDGPU::parseArchAMDGCN(arch);
+  llvm::AMDGPU::GPUKind kind =
+      llvm::AMDGPU::parseArchAMDGCN(arch.split(':').first);
 
   // See https://llvm.org/docs/HCUGPUUsage.html#processors for how to categorize
   // the following target gfx architectures.
@@ -114,7 +115,8 @@ HCUISAFeature deduceHCUISAFeature(llvm::StringRef arch) {
                                         HCUISAFeature::MMAC_SCALE},
       };
 
-  llvm::AMDGPU::GPUKind kind = llvm::AMDGPU::parseArchAMDGCN(arch);
+  llvm::AMDGPU::GPUKind kind =
+      llvm::AMDGPU::parseArchAMDGCN(arch.split(':').first);
   auto it = hcuIsaFeatures.find(kind);
   if (it == hcuIsaFeatures.end())
     return HCUISAFeature::NONE;

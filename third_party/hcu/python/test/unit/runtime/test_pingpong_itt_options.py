@@ -1,8 +1,13 @@
+import subprocess
+from pathlib import Path
+from unittest.mock import Mock
+
 import pytest
 
 from triton import knobs
 from triton._C.libtriton import get_cache_invalidating_env_vars
 from triton.backends.compiler import GPUTarget
+from triton.backends.hcu import compiler_hcu
 from triton.backends.hcu.compiler_hcu import (
     HIPBackend,
     HIPOptions,
@@ -27,6 +32,12 @@ def test_arch_defaults(monkeypatch):
         assert is_pingpong_schedule_enabled("gfx936", False) is True
         assert is_pingpong_schedule_enabled("gfx936", True) is False
         assert is_in_thread_transpose_enabled("gfx936") is True
+        suffix = _make_backend("gfx936:xnack-").parse_options({})
+        plain = _make_backend().parse_options({})
+        assert suffix.warp_size == plain.warp_size == 64
+        assert suffix.use_block_pingpong == plain.use_block_pingpong is True
+        assert suffix.use_in_thread_transpose == plain.use_in_thread_transpose is True
+        assert is_pingpong_schedule_enabled(suffix.arch, True) is False
 
         assert is_pingpong_schedule_enabled("gfx942", False) is True
         assert is_pingpong_schedule_enabled("gfx942", True) is True
@@ -104,6 +115,7 @@ def test_set_env_option_defaults_and_direct_hip_options(monkeypatch):
         # jit.py invokes set_env_option_defaults before parse_options, without "arch".
         raw = {}
         backend.set_env_option_defaults(raw)
+        assert raw["use_async_copy"] is False
         assert raw["use_block_pingpong"] is True
         assert raw["use_in_thread_transpose"] is True
 
@@ -124,6 +136,69 @@ def test_set_env_option_defaults_and_direct_hip_options(monkeypatch):
         assert is_in_thread_transpose_enabled(direct.arch, direct.use_in_thread_transpose) is True
 
 
+@pytest.mark.parametrize("arch", ["gfx936", "gfx942", "gfx928"])
+@pytest.mark.parametrize("pingpong", [False, True])
+def test_async_copy_cache_key(monkeypatch, arch, pingpong):
+    monkeypatch.delenv("TRITON_HIP_USE_BLOCK_PINGPONG", raising=False)
+    backend = _make_backend(arch)
+    with knobs.hcu.scope():
+        knobs.hcu.use_block_pingpong = knobs.env
+        hashes = set()
+        for enabled in (False, True):
+            knobs.hcu.use_async_copy = enabled
+            raw = {"use_block_pingpong": pingpong}
+            backend.set_env_option_defaults(raw)
+            assert raw["use_async_copy"] is enabled
+            assert raw["use_block_pingpong"] is pingpong
+            opts = backend.parse_options(raw)
+            assert opts.use_async_copy is enabled
+            hashes.add(opts.hash())
+            explicit = backend.parse_options({"use_async_copy": not enabled})
+            assert explicit.use_async_copy is (not enabled)
+        assert len(hashes) == 2
+
+
+def _check_clang_args(monkeypatch, opts):
+    monkeypatch.setattr(HIPBackend, "path_to_rocm_clang", lambda: "clang")
+    monkeypatch.setattr(subprocess, "check_output", lambda cmd: b"clang version 18.0.1")
+
+    def compile_asm(cmd, **kwargs):
+        assert [arg for arg in cmd if arg.startswith("-mcpu=")] == ["-mcpu=gfx936:xnack-"]
+        assert "-mllvm=-support-768-vgprs=true" in cmd
+        assert "sink-insts-to-avoid-spills" not in cmd
+        assert ("-mllvm=-sink-insts-to-avoid-spills=true" in cmd) == (opts.schedule_hint != "memory-bound-attention")
+        Path(cmd[-1]).write_text("assembly")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", compile_asm)
+    assert HIPBackend.make_amdgcn("define amdgpu_kernel void @test()", {"use_dushmem": False}, opts) == "assembly"
+
+
+@pytest.mark.parametrize("hint", ["attention", "memory-bound-attention, attention", "memory-bound-attention"])
+def test_attention_clang_args(monkeypatch, hint):
+    _check_clang_args(monkeypatch, HIPOptions(arch="gfx936:xnack-", schedule_hint=hint))
+
+
+def test_feature_qualified_target(monkeypatch):
+    opts = HIPOptions(arch="gfx936:xnack-", schedule_hint="attention", use_async_copy=True)
+    for name in ("ir", "passes", "tle", "DistributedRtContext"):
+        monkeypatch.setattr(compiler_hcu, name, Mock())
+    monkeypatch.setattr(compiler_hcu.hcu, "passes", Mock())
+    mod = Mock()
+    mod.get_operation.return_value.get_str_attr.return_value = None
+    with knobs.hcu.scope():
+        knobs.hcu.use_buffer_ops = True
+        HIPBackend.make_ttgir(mod, {}, opts)
+    assert compiler_hcu.passes.ttir.add_convert_to_ttgpuir.call_args.args[1] == "hip:gfx936"
+    gpu = compiler_hcu.hcu.passes.ttgpuir
+    for add_pass in (gpu.add_coalesce_async_copy, gpu.add_accelerate_matmul, gpu.add_optimize_dot_operands,
+                     gpu.add_convert_to_buffer_ops, gpu.add_update_async_wait_count):
+        assert add_pass.called and all(call.args[1] == "gfx936" for call in add_pass.call_args_list)
+    assert _make_backend(opts.arch).get_target_name(opts) == "hip:gfx936"
+    assert opts.hash() != HIPOptions(arch="gfx936:xnack+", schedule_hint="attention", use_async_copy=True).hash()
+    _check_clang_args(monkeypatch, opts)
+
+
 def test_invalid_option_types_raise_value_error(monkeypatch):
     backend = _make_backend("gfx936")
     # Invalid caller option must fail even when env knobs are set.
@@ -137,6 +212,10 @@ def test_invalid_option_types_raise_value_error(monkeypatch):
         HIPOptions(arch="gfx936", use_block_pingpong=0)
     with pytest.raises(ValueError, match="use_in_thread_transpose"):
         HIPOptions(arch="gfx936", use_in_thread_transpose="off")
+    with pytest.raises(ValueError, match="use_async_copy"):
+        backend.set_env_option_defaults({"use_async_copy": 1})
+    with pytest.raises(ValueError, match="use_async_copy"):
+        HIPOptions(arch="gfx936", use_async_copy="off")
 
 
 def test_cache_invalidating_env_vars(monkeypatch):

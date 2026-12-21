@@ -22,6 +22,56 @@ namespace ttg = mlir::triton::gpu;
 namespace ttng = mlir::triton::nvidia_gpu;
 
 namespace mlir::triton::gpu {
+
+// insertDepsOfOp would also move the load's in-loop dependencies into the
+// prologue, including volatile reads used to compute an address or mask.
+bool hasVolatileLoadDependency(Operation *op) {
+  Block *block = op->getBlock();
+  auto forOp =
+      dyn_cast_or_null<scf::ForOp>(block ? block->getParentOp() : nullptr);
+  auto *yield = forOp ? block->getTerminator() : nullptr;
+  SmallVector<Operation *> pendingOps{op};
+  SmallVector<Value> pendingVals;
+  DenseSet<Operation *> visitedOps;
+  DenseSet<Value> visitedVals;
+  while (!pendingOps.empty() || !pendingVals.empty()) {
+    while (!pendingOps.empty()) {
+      Operation *cur = pendingOps.pop_back_val();
+      if (!visitedOps.insert(cur).second)
+        continue;
+      auto hasVolatile = cur->walk([](Operation *nested) {
+        if (auto load = dyn_cast<tt::LoadOp>(nested);
+            load && load.getIsVolatile())
+          return WalkResult::interrupt();
+        if (auto load = dyn_cast<tt::MatrixLoadOp>(nested);
+            load && load.getIsVolatile())
+          return WalkResult::interrupt();
+        return WalkResult::advance();
+      });
+      if (hasVolatile.wasInterrupted())
+        return true;
+      for (Value operand : getNestedOperands(cur))
+        pendingVals.push_back(operand);
+    }
+    while (!pendingVals.empty()) {
+      Value val = pendingVals.pop_back_val();
+      if (!visitedVals.insert(val).second)
+        continue;
+      if (auto *def = val.getDefiningOp()) {
+        if (def->getBlock() == block)
+          pendingOps.push_back(def);
+      } else if (auto arg = dyn_cast<BlockArgument>(val);
+                 forOp && yield && arg && arg.getOwner() == block &&
+                 arg.getArgNumber() >= forOp.getNumInductionVars()) {
+        unsigned idx = arg.getArgNumber() - forOp.getNumInductionVars();
+        if (idx < yield->getNumOperands())
+          pendingVals.push_back(yield->getOperand(idx));
+      }
+    }
+  }
+  return false;
+}
+
 namespace {
 
 //===----------------------------------------------------------------------===//
@@ -104,6 +154,8 @@ public:
   isPipeliningBeneficial(Operation *op, Operation *finalUser,
                          tt::ModuleAxisInfoAnalysis &axisInfoAnalysis,
                          bool filterSmall) {
+    if (hasVolatileLoadDependency(op))
+      return false;
     if (auto loadOp = dyn_cast<tt::LoadOp>(op)) {
 #ifdef __TLE__
       auto ptrTy = loadOp.getPtr().getType();

@@ -1,4 +1,5 @@
-// RUN: triton-opt %s -split-input-file --tritonhcugpu-in-thread-transpose | FileCheck %s
+// RUN: triton-opt %s -split-input-file --tritonhcugpu-in-thread-transpose -verify-each | FileCheck %s
+// RUN: sed 's/hip:gfx936"/hip:gfx936:xnack-"/g' %s | triton-opt -split-input-file --tritonhcugpu-in-thread-transpose -verify-each | FileCheck %s
 
 // 1. bf16 operand B with maxK=4 (64-bit ds_write_b64) and single dot_op<1> reader: transforms.
 // CHECK: [[$ROT:#.*]] = #ttg.amd_rotating_shared<{vec = 4, perPhase = 1, maxPhase = 16, order = [0, 1]}>
@@ -195,5 +196,113 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
     %rhs = ttg.local_load %alloc : !ttg.memdesc<64x256xbf16, #shared, #smem> -> tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>
     %dot = tt.dot %lhs, %rhs, %acc : tensor<256x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>> * tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>> -> tensor<256x256xf32, #mma>
     tt.return
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 1], instrShape = [16, 16, 16], isTransposed = false}>
+!tile = tensor<64x128xbf16, #blocked>
+!buf = !ttg.memdesc<64x128xbf16, #shared, #ttg.shared_memory>
+!rhs = tensor<64x128xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx936", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-NOT: amd_rotating_shared
+  // CHECK-LABEL: tt.func @itt_zero_trip_init
+  // CHECK-NOT: hcug.in_thread_transpose
+  // CHECK: ttg.local_load
+  tt.func @itt_zero_trip_init(%ptr: tensor<64x128x!tt.ptr<bf16>, #blocked>, %n: index) -> !rhs {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %zero = arith.constant dense<0.0> : !tile
+    %v = scf.for %i = %c0 to %n step %c1 iter_args(%prev = %zero) -> (!tile) {
+      %ld = tt.load %ptr : tensor<64x128x!tt.ptr<bf16>, #blocked>
+      scf.yield %ld : !tile
+    }
+    %buf = ttg.local_alloc %v : (!tile) -> !buf
+    %rhs = ttg.local_load %buf : !buf -> !rhs
+    tt.return %rhs : !rhs
+  }
+
+  // The direct reader makes the init a transpose candidate independently of
+  // the result reader. The latter can also see the unsupported subslice.
+  // CHECK-LABEL: tt.func @itt_zero_trip_for_result_memdesc
+  // CHECK-NOT: hcug.in_thread_transpose
+  // CHECK: %[[INIT:.*]] = ttg.local_alloc
+  // CHECK: ttg.local_load %[[INIT]]
+  // CHECK: %[[R:.*]] = scf.for {{.*}} iter_args({{.*}} = %[[INIT]])
+  // CHECK: ttg.memdesc_subslice
+  // CHECK: ttg.local_load %[[R]]
+  tt.func @itt_zero_trip_for_result_memdesc(%ptr: tensor<64x128x!tt.ptr<bf16>, #blocked>, %other: !buf, %n: index) -> (!rhs, !rhs) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %ld = tt.load %ptr : tensor<64x128x!tt.ptr<bf16>, #blocked>
+    %init = ttg.local_alloc %ld : (!tile) -> !buf
+    %direct = ttg.local_load %init : !buf -> !rhs
+    %r = scf.for %i = %c0 to %n step %c1 iter_args(%unused = %init) -> (!buf) {
+      %view = ttg.memdesc_subslice %other[0, 0] : !buf -> !buf
+      scf.yield %view : !buf
+    }
+    %rhs = ttg.local_load %r : !buf -> !rhs
+    tt.return %direct, %rhs : !rhs, !rhs
+  }
+
+  // Even when the loop result has no users, its yielded subslice must still
+  // block rewriting the init allocation's shared layout.
+  // CHECK-LABEL: tt.func @itt_zero_trip_for_unused_result_memdesc
+  // CHECK-NOT: hcug.in_thread_transpose
+  // CHECK: %[[INIT:.*]] = ttg.local_alloc
+  // CHECK: ttg.local_load %[[INIT]]
+  // CHECK: scf.for {{.*}} iter_args({{.*}} = %[[INIT]])
+  // CHECK: ttg.memdesc_subslice
+  tt.func @itt_zero_trip_for_unused_result_memdesc(%ptr: tensor<64x128x!tt.ptr<bf16>, #blocked>, %other: !buf, %n: index) -> !rhs {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %ld = tt.load %ptr : tensor<64x128x!tt.ptr<bf16>, #blocked>
+    %init = ttg.local_alloc %ld : (!tile) -> !buf
+    %direct = ttg.local_load %init : !buf -> !rhs
+    %r = scf.for %i = %c0 to %n step %c1 iter_args(%unused = %init) -> (!buf) {
+      %view = ttg.memdesc_subslice %other[0, 0] : !buf -> !buf
+      scf.yield %view : !buf
+    }
+    tt.return %direct : !rhs
+  }
+
+  // The condition forwards more values than the backedge.
+  // CHECK-LABEL: tt.func @itt_while_condition
+  // CHECK-NOT: hcug.in_thread_transpose
+  // CHECK: ttg.local_load
+  tt.func @itt_while_condition(%cond: i1) -> !rhs {
+    %zero = arith.constant dense<0.0> : !tile
+    %false = arith.constant false
+    %r:2 = scf.while (%again = %cond) : (i1) -> (i1, !tile) {
+      scf.condition(%again) %again, %zero : i1, !tile
+    } do {
+    ^bb0(%run: i1, %v: !tile):
+      scf.yield %false : i1
+    }
+    %buf = ttg.local_alloc %r#1 : (!tile) -> !buf
+    %rhs = ttg.local_load %buf : !buf -> !rhs
+    tt.return %rhs : !rhs
+  }
+
+  // A same-shape subslice keeps the branch types identical before rewriting.
+  // CHECK-LABEL: tt.func @itt_mixed_memdesc_defs
+  // CHECK-NOT: hcug.in_thread_transpose
+  // CHECK: ttg.local_alloc
+  // CHECK: ttg.memdesc_subslice
+  // CHECK: ttg.local_load
+  tt.func @itt_mixed_memdesc_defs(%ptr: tensor<64x128x!tt.ptr<bf16>, #blocked>, %other: !buf, %cond: i1) -> !rhs {
+    %v = scf.if %cond -> (!buf) {
+      %ld = tt.load %ptr : tensor<64x128x!tt.ptr<bf16>, #blocked>
+      %buf = ttg.local_alloc %ld : (!tile) -> !buf
+      scf.yield %buf : !buf
+    } else {
+      %view = ttg.memdesc_subslice %other[0, 0] : !buf -> !buf
+      scf.yield %view : !buf
+    }
+    %rhs = ttg.local_load %v : !buf -> !rhs
+    tt.return %rhs : !rhs
   }
 }

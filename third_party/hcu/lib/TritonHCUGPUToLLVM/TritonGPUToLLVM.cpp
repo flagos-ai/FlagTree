@@ -1,5 +1,6 @@
 #include "TritonHCUGPUToLLVM/Passes.h"
 
+#include "Analysis/HCUGPUAllocation.h"
 #include "AsyncUtility.h"
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TargetInfo.h"
@@ -178,7 +179,8 @@ struct ConvertTritonHCUGPUToLLVM
       return signalPassFailure();
 #endif
 
-    HCU::TargetInfo targetInfo(this->arch.getValue());
+    StringRef archBase = StringRef(this->arch.getValue()).split(':').first;
+    HCU::TargetInfo targetInfo(archBase.str());
     if (targetInfo.getISAFamily() == HCU::ISAFamily::Unknown) {
       mod.emitError("unsupported target: '") << this->arch.getValue() << "'";
       return signalPassFailure();
@@ -194,7 +196,8 @@ struct ConvertTritonHCUGPUToLLVM
     int threadsPerWarp = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
 
     // Allocate shared memory and set barrier
-    ModuleAllocation allocation(mod);
+    ModuleAllocation allocation(
+        mod, triton::HCU::HCUAllocationAnalysisScratchSizeFn);
 
     if (targetInfo.requiresAliasInfoForAsyncOps())
       HCU::annotateLocalLoadsSyncedViaAsyncWait(mod);
@@ -388,10 +391,10 @@ struct ConvertTritonHCUGPUToLLVM
     mlir::populateMathToLLVMConversionPatterns(typeConverter, patterns);
 
     FailureOr<mlir::amdgpu::Chipset> maybeChipset =
-        mlir::amdgpu::Chipset::parse(this->arch);
+        mlir::amdgpu::Chipset::parse(archBase);
     if (failed(maybeChipset)) {
       emitError(UnknownLoc::get(&getContext()),
-                "Invalid HCUGPU chipset name: " + this->arch);
+                "Invalid HCUGPU chipset name: " + archBase.str());
       return signalPassFailure();
     }
     // Native lowering patterns

@@ -237,7 +237,7 @@ static bool isCoalesced(RankedTensorType loadType,
   const unsigned targetContigPerWarp =
       targetLLAttr.getContigPerWarp()[contigDim];
   const unsigned originalContigPerWarp =
-      targetLLAttr.getContigPerWarp()[contigDim];
+      ttg::toLinearEncoding(loadType).getContigPerWarp()[contigDim];
   auto targetLL = targetLLAttr.toLinearLayout(shape);
 
   // 1) Require that the linear layout provides at least as much per-thread and

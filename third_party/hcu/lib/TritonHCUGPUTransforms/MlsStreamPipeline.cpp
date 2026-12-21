@@ -473,6 +473,8 @@ loadOpsToIndirectionLevel(scf::ForOp forOp, bool pipelineWithoutDot,
         if (!seen.insert(op).second || excluded.count(op))
           return;
         if (isa<tt::LoadOp, tt::MatrixLoadOp>(op)) {
+          if (ttg::hasVolatileLoadDependency(op))
+            return;
           if (filterSmall && isa<tt::LoadOp>(op) &&
               !canBeConvertedToAsyncLoad(cast<tt::LoadOp>(op),
                                          axisInfoAnalysis)) {
