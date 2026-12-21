@@ -122,15 +122,24 @@ static ModuloLoadInfo classifyModuloLoad(tts::LoadOp load) {
   int64_t width = resultType.getDimSize(0);
   auto active = load.hasMask() ? getConstantIntValue(load.getMixedMaskDims()[0])
                                : std::optional<int64_t>(width);
+  auto maskOffset = std::optional<int64_t>(0);
+  if (load.hasMask()) {
+    auto maskOffsets = load.getMixedMaskOffsets();
+    if (!maskOffsets.empty())
+      maskOffset = getConstantIntValue(maskOffsets[0]);
+  }
   auto start = getConstantIntValue(ptr.getMixedOffsets()[0]);
   auto stride = getConstantIntValue(ptr.getMixedStrides()[0]);
   if (active && *active == 0)
     return {ModuloLoadKind::Contiguous};
-  if (active && start && stride && *stride == 1 && *start >= 0 &&
-      *start < *period && *active <= *period - *start)
+  if (active && maskOffset && start && stride && *stride == 1 &&
+      *maskOffset >= 0 && *start >= 0 && *start < *period &&
+      *maskOffset < *period - *start &&
+      *active <= *period - *start - *maskOffset)
     return {ModuloLoadKind::Contiguous};
-  if (active && start && stride && *stride == 1 && *start == 0 &&
-      *active > *period && *active <= width && *active % *period == 0)
+  if (active && maskOffset && *maskOffset == 0 && start && stride &&
+      *stride == 1 && *start == 0 && *active > *period && *active <= width &&
+      *active % *period == 0)
     return {ModuloLoadKind::Repeated, *period, *active};
   return {ModuloLoadKind::Unsupported};
 }
