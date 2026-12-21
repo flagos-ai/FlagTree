@@ -477,7 +477,6 @@ class device_mesh:
         self._grid_group_axes = None
         self._grid_group_shape = None
 
-
     @staticmethod
     def _parse_level(level_name: str, level_desc: Any) -> tuple[list[int], list[str]]:
         if isinstance(level_desc, int):

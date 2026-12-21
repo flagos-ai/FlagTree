@@ -121,6 +121,7 @@ def test_flagcx_ops_still_require_bitcode(monkeypatch, op):
     _set_flagcx_available(monkeypatch, True)
     assert _requires_flagcx(f'"tle.{op}"() : () -> ()') is True
 
+
 @pytest.mark.skipif(not _is_gcu(), reason="Enflame backend heuristic")
 def test_flagcx_ops_skip_bitcode_when_flagcx_unavailable(monkeypatch):
     _set_flagcx_available(monkeypatch, False)
