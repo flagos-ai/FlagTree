@@ -43,7 +43,7 @@ from . import _async_compile
 from .._utils import find_paths_if, get_iterable_path, type_canonicalisation_dict, is_namedtuple
 from .cache import get_cache_key
 from triton._C.libtriton import get_cache_invalidating_env_vars, native_specialize_impl
-from ._distributed import DistributedRtContext, validate_node_launch_bindings
+from ._distributed import DistributedRtContext, validate_remote_launch_bindings
 
 TRITON_MODULE = "triton.language"
 GLUON_MODULE = "triton.experimental.gluon.language"
@@ -431,7 +431,14 @@ def create_function_from_signature(sig, kparams, backend):
     # signature
     for name, kp in zip(sig.parameters.keys(), kparams):
         if kp.is_constexpr:
-            specialization.append(f'("constexpr", {name})')
+            # flagtree reorder-loop-loads: True == 1 and hash(True) == hash(1), so the
+            # key of a constexpr launched with True would equal the key of the same
+            # constexpr launched with 1 and the first binary would serve both. That
+            # matters now that `tle.range(reorder=...)` takes both (`True` and `k = 1`
+            # are different schedules). A bool therefore carries its type in the key;
+            # every other constexpr keeps the key it always had.
+            specialization.append(
+                f'("constexpr", {name}, _bool_type) if {name}.__class__ is _bool_type else ("constexpr", {name})')
         else:
             is_const = 'True' if kp.is_const else 'False'
             specialize = 'False' if kp.do_not_specialize else 'True'
@@ -473,6 +480,7 @@ def dynamic_func({", ".join(list(map(arg, sig.parameters.items())) + ["**options
     func_namespace["specialize_impl"] = specialize_impl
     func_namespace["backend"] = backend
     func_namespace["JITCallable"] = JITCallable
+    func_namespace["_bool_type"] = bool  # flagtree reorder-loop-loads: keep True apart from 1
 
     # Execute the function string in func_namespace to create the function
     exec(func_body, func_namespace)
@@ -713,7 +721,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
         return {}, {}, target, backend, binder
 
     def _pack_args(self, backend, kwargs, bound_args, specialization, options):
-        # options
+        # Backends can consume options in place before keyword validation.
+        kwargs = {**kwargs, **options}
         options = backend.parse_options(kwargs)
         # signature
         sigkeys = [x.name for x in self.params]
@@ -754,6 +763,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
         # specialization is list[tuple[str, Any]], where first element of tuple is
         # the type and the second parameter is the 'specialization' value.
         bound_args, specialization, options = binder(*args, **kwargs)
+        backend.set_env_option_defaults(options)
 
         key = compute_cache_key(kernel_key_cache, specialization, options)
         kernel = kernel_cache.get(key, None)
@@ -785,7 +795,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
             grid_2 = grid[2] if grid_size > 2 else 1
             if hasattr(kernel, "result"):
                 kernel = kernel.result()
-            validate_node_launch_bindings(kernel, bound_args, specialization)
+            validate_remote_launch_bindings(kernel, bound_args, specialization)
             # launch kernel
             launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
             # flagtree tle distributed: Add dist_param to kernel.run
