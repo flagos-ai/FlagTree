@@ -443,6 +443,9 @@ class compilation_knobs(base_knobs):
     common_ir: env_bool = env_bool("FLAGTREE_COMMON_IR", True)  # flagtree CommonIR (tile.* -> ttg.local_*) runtime gate
     # flagtree same warp layout shuffle; read by the layout analysis (Analysis/Utility.cpp)
     same_warp_layout_shuffle: env_bool = env_bool("FLAGTREE_SAME_WARP_LAYOUT_SHUFFLE", True)
+    # flagtree keep smem read order; read by tritongpu-reorder-instructions and
+    # triton-tle-optimize-local-pointer-loads
+    keep_smem_read_order: env_bool = env_bool("FLAGTREE_KEEP_SMEM_READ_ORDER", True)
     # Instrumentation mode is checked on every run, which is expensive.
     # We cache the value here to avoid the expensive check on every run.
     instrumentation_mode: str = env_str("TRITON_INSTRUMENTATION_MODE", "").get()
@@ -587,6 +590,8 @@ class nvidia_knobs(base_knobs):
 
     libdevice_path: env_opt_str = env_opt_str("TRITON_LIBDEVICE_PATH")
     libcuda_path: env_opt_str = env_opt_str("TRITON_LIBCUDA_PATH")
+
+    flagcx_load: env_bool = env_bool("FLAGCX_LOAD")
 
     # flagtree tle-raw cuda nvshmem
     nvshmem_home: env_opt_str = env_opt_str("NVSHMEM_HOME")
