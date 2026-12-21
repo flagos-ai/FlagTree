@@ -8,8 +8,10 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/InliningUtils.h"
+#include "tle/dialect/include/Transforms/TransformAttrs.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #ifdef USE_MACA
@@ -81,105 +83,6 @@ getSubviewMemDescType(tile::SubViewOp op, ttg::MemDescType sourceType) {
   return *resultType;
 }
 
-static FailureOr<ttg::MemDescType>
-inferCallOperandMemDescType(Value operand,
-                            const llvm::DenseMap<Value, Value> &mapped) {
-  if (auto it = mapped.find(operand); it != mapped.end())
-    return dyn_cast<ttg::MemDescType>(it->second.getType());
-  if (auto type = dyn_cast<ttg::MemDescType>(operand.getType()))
-    return type;
-
-  // Calls can pass a view before the pass has lowered tile.subview.
-  auto subview = operand.getDefiningOp<tile::SubViewOp>();
-  if (!subview)
-    return ttg::MemDescType{};
-  auto sourceType = inferCallOperandMemDescType(subview.getSource(), mapped);
-  if (failed(sourceType) || !*sourceType)
-    return sourceType;
-  return getSubviewMemDescType(subview, *sourceType);
-}
-
-static FailureOr<Value>
-lookupBuffer(Operation *op, Value buffer,
-             const llvm::DenseMap<Value, Value> &mapped) {
-  auto it = mapped.find(buffer);
-  if (it == mapped.end()) {
-    op->emitError("uses a TileIR buffer without a converted allocation");
-    return failure();
-  }
-  return it->second;
-}
-
-static FailureOr<ttg::MemDescType>
-inferMemDescType(ModuleOp module, triton::FuncOp func, BlockArgument argument,
-                 const llvm::DenseMap<Value, Value> &mapped) {
-  ttg::MemDescType inferred;
-  for (Operation *user : argument.getUsers()) {
-    auto bridge = dyn_cast<UnrealizedConversionCastOp>(user);
-    if (!bridge || bridge.getInputs().size() != 1 ||
-        bridge.getInputs().front() != argument || bridge->getNumResults() != 1)
-      continue;
-    auto type = dyn_cast<ttg::MemDescType>(bridge.getResult(0).getType());
-    if (!type)
-      continue;
-    if (inferred && inferred != type) {
-      bridge.emitError(
-          "conflicting descriptor types for the same TileIR buffer");
-      return failure();
-    }
-    inferred = type;
-  }
-  if (!inferred) {
-    unsigned argumentNumber = argument.getArgNumber();
-    WalkResult result = module.walk([&](triton::CallOp call) {
-      if (inferred ||
-          module.lookupSymbol<triton::FuncOp>(call.getCallee()) != func ||
-          argumentNumber >= call.getNumOperands())
-        return WalkResult::advance();
-      auto type =
-          inferCallOperandMemDescType(call.getOperand(argumentNumber), mapped);
-      if (failed(type))
-        return WalkResult::interrupt();
-      inferred = *type;
-      return WalkResult::advance();
-    });
-    if (result.wasInterrupted())
-      return failure();
-  }
-  if (!inferred) {
-    emitError(argument.getLoc())
-        << "cannot infer a TritonGPU descriptor type for TileIR block argument";
-    return failure();
-  }
-  return inferred;
-}
-
-static LogicalResult convertFunctionArguments(
-    ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
-    llvm::DenseMap<Value, Type> &convertedArgumentTypes,
-    SmallVectorImpl<UnrealizedConversionCastOp> &argumentCasts) {
-  for (auto func : module.getOps<triton::FuncOp>()) {
-    if (func.getBody().empty())
-      continue;
-    Block &entry = func.getBody().front();
-    for (BlockArgument argument : entry.getArguments()) {
-      if (!isa<tile::BufType>(argument.getType()))
-        continue;
-      auto type = inferMemDescType(module, func, argument, mapped);
-      if (failed(type))
-        return failure();
-      OpBuilder builder(func.getContext());
-      builder.setInsertionPointToStart(&entry);
-      auto cast = builder.create<UnrealizedConversionCastOp>(
-          argument.getLoc(), TypeRange{*type}, ValueRange{argument});
-      mapped[argument] = cast.getResult(0);
-      convertedArgumentTypes[argument] = *type;
-      argumentCasts.push_back(cast);
-    }
-  }
-  return success();
-}
-
 // [CommonIR] The TritonGPU dialect exposes a warp_specialize op's explicit
 // captures directly on the op in most backends (upstream/metax/enflame/hcu),
 // but on the nested partitions op in others (mthreads). Pick whichever
@@ -197,30 +100,167 @@ auto getWarpSpecializeExplicitCaptures(Op op, long)
 }
 } // namespace
 
-static WalkResult convertWarpSpecializeCaptures(
-    ttg::WarpSpecializeOp op, llvm::DenseMap<Value, Value> &mapped,
-    llvm::DenseMap<Value, Type> &convertedValueTypes,
-    SmallVectorImpl<UnrealizedConversionCastOp> &temporaryCasts) {
-  auto captures = getWarpSpecializeExplicitCaptures(op, 0);
-  for (Region *region : op.getPartitionRegions()) {
-    for (auto [index, capture] : llvm::enumerate(captures)) {
-      BlockArgument argument = region->getArgument(index);
-      if (!isa<tile::BufType>(argument.getType()))
-        continue;
-      auto converted = lookupBuffer(op, capture, mapped);
-      if (failed(converted))
-        return WalkResult::interrupt();
-      OpBuilder builder(op.getContext());
-      builder.setInsertionPointToStart(&region->front());
-      Type type = (*converted).getType();
-      auto cast = builder.create<UnrealizedConversionCastOp>(
-          argument.getLoc(), TypeRange{type}, ValueRange{argument});
-      mapped[argument] = cast.getResult(0);
-      convertedValueTypes[argument] = type;
-      temporaryCasts.push_back(cast);
+static FailureOr<Value>
+lookupBuffer(Operation *op, Value buffer,
+             const llvm::DenseMap<Value, Value> &mapped) {
+  auto it = mapped.find(buffer);
+  if (it == mapped.end()) {
+    op->emitError("uses a TileIR buffer without a converted allocation");
+    return failure();
+  }
+  return it->second;
+}
+
+// Descriptor types flow across SSA edges independently of storage identity.
+// Bidirectional equality edges cover joins and call signatures. A view needs
+// its source's backing shape, so its edge is directed.
+static LogicalResult
+inferBufferTypes(ModuleOp module, const llvm::DenseMap<Value, Value> &mapped,
+                 llvm::DenseMap<Value, ttg::MemDescType> &types) {
+  llvm::DenseMap<Value, SmallVector<Value>> equal;
+  llvm::DenseMap<Value, SmallVector<tile::SubViewOp>> views;
+  llvm::DenseMap<Operation *, SmallVector<Value>> returns;
+  SmallVector<Value> pending;
+  auto setType = [&](Value value, ttg::MemDescType type) -> LogicalResult {
+    auto &previous = types[value];
+    if (previous == type)
+      return success();
+    if (previous) {
+      emitError(value.getLoc())
+          << "incompatible descriptors for TileIR buffer: " << previous
+          << " and " << type;
+      return failure();
+    }
+    previous = type;
+    pending.push_back(value);
+    return success();
+  };
+  auto connect = [&](Value a, Value b) {
+    if (!isa<tile::BufType>(a.getType()) || !isa<tile::BufType>(b.getType()) ||
+        a == b)
+      return;
+    types.try_emplace(a);
+    types.try_emplace(b);
+    equal[a].push_back(b);
+    equal[b].push_back(a);
+  };
+  auto connectRanges = [&](ValueRange a, ValueRange b) {
+    for (auto [lhs, rhs] : llvm::zip(a, b))
+      connect(lhs, rhs);
+  };
+
+  // Index all return sites before connecting call results.
+  module.walk([&](triton::ReturnOp ret) {
+    auto func = ret->getParentOfType<triton::FuncOp>();
+    auto [it, inserted] = returns.try_emplace(
+        func.getOperation(), llvm::to_vector(ret.getOperands()));
+    if (!inserted)
+      connectRanges(it->second, ret.getOperands());
+  });
+
+  for (auto [value, converted] : mapped)
+    if (auto type = dyn_cast<ttg::MemDescType>(converted.getType()))
+      if (failed(setType(value, type)))
+        return failure();
+
+  WalkResult collected = module.walk([&](Operation *op) {
+    for (auto result : op->getResults())
+      if (isa<tile::BufType>(result.getType()))
+        types.try_emplace(result);
+    for (Region &region : op->getRegions())
+      for (Block &block : region)
+        for (BlockArgument arg : block.getArguments())
+          if (isa<tile::BufType>(arg.getType()))
+            types.try_emplace(arg);
+
+    if (auto call = dyn_cast<triton::CallOp>(op)) {
+      auto func = module.lookupSymbol<triton::FuncOp>(call.getCallee());
+      if (func && !func.getBody().empty()) {
+        connectRanges(call.getOperands(),
+                      func.getBody().front().getArguments());
+        if (auto it = returns.find(func.getOperation()); it != returns.end())
+          connectRanges(call.getResults(), it->second);
+      }
+    } else if (auto loop = dyn_cast<scf::ForOp>(op)) {
+      auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
+      connectRanges(loop.getInitArgs(), loop.getRegionIterArgs());
+      connectRanges(loop.getRegionIterArgs(), yield.getOperands());
+      connectRanges(loop.getRegionIterArgs(), loop.getResults());
+    } else if (auto branch = dyn_cast<scf::IfOp>(op)) {
+      if (!branch.getResults().empty()) {
+        connectRanges(branch.getResults(), branch.thenYield().getOperands());
+        connectRanges(branch.getResults(), branch.elseYield().getOperands());
+      }
+    } else if (auto branch = dyn_cast<BranchOpInterface>(op)) {
+      for (auto [index, successor] : llvm::enumerate(op->getSuccessors())) {
+        auto operands = branch.getSuccessorOperands(index);
+        connectRanges(operands.getForwardedOperands(),
+                      successor->getArguments().drop_front(
+                          operands.getProducedOperandCount()));
+      }
+    } else if (auto warp = dyn_cast<ttg::WarpSpecializeOp>(op)) {
+      auto captures = getWarpSpecializeExplicitCaptures(warp, 0);
+      for (Region *region : warp.getPartitionRegions())
+        connectRanges(captures, region->front().getArguments());
+    } else if (auto view = dyn_cast<tile::SubViewOp>(op)) {
+      views[view.getSource()].push_back(view);
+    } else if (auto view = dyn_cast<tile::ToTensorOp>(op)) {
+      if (auto type = dyn_cast<ttg::MemDescType>(view.getResult().getType()))
+        if (failed(setType(view.getSrc(), type)))
+          return WalkResult::interrupt();
+    } else if (auto cast = dyn_cast<UnrealizedConversionCastOp>(op)) {
+      if (cast.getInputs().size() == 1 && cast->getNumResults() == 1 &&
+          isa<tile::BufType>(cast.getInputs().front().getType()))
+        if (auto type = dyn_cast<ttg::MemDescType>(cast.getResult(0).getType()))
+          if (failed(setType(cast.getInputs().front(), type)))
+            return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  if (collected.wasInterrupted())
+    return failure();
+
+  while (!pending.empty()) {
+    Value value = pending.pop_back_val();
+    auto type = types.lookup(value);
+    for (Value peer : equal.lookup(value))
+      if (failed(setType(peer, type)))
+        return failure();
+    for (tile::SubViewOp view : views.lookup(value)) {
+      auto viewType = getSubviewMemDescType(view, type);
+      if (failed(viewType) || failed(setType(view.getResult(), *viewType)))
+        return failure();
     }
   }
-  return WalkResult::advance();
+
+  for (auto [value, type] : types)
+    if (!type) {
+      emitError(value.getLoc())
+          << "cannot infer a TritonGPU descriptor type for TileIR buffer";
+      return failure();
+    }
+  return success();
+}
+
+static void bridgeForwardedBuffers(
+    const llvm::DenseMap<Value, ttg::MemDescType> &types,
+    llvm::DenseMap<Value, Value> &mapped,
+    llvm::DenseMap<Value, Type> &convertedValueTypes,
+    SmallVectorImpl<UnrealizedConversionCastOp> &temporaryCasts) {
+  for (auto [value, type] : types) {
+    if (mapped.contains(value) || value.getDefiningOp<tile::SubViewOp>())
+      continue;
+    OpBuilder builder(value.getContext());
+    if (auto arg = dyn_cast<BlockArgument>(value))
+      builder.setInsertionPointToStart(arg.getOwner());
+    else
+      builder.setInsertionPointAfter(value.getDefiningOp());
+    auto cast = builder.create<UnrealizedConversionCastOp>(
+        value.getLoc(), TypeRange{type}, ValueRange{value});
+    mapped[value] = cast.getResult(0);
+    convertedValueTypes[value] = type;
+    temporaryCasts.push_back(cast);
+  }
 }
 
 static bool isPointerLike(Type type) {
@@ -319,9 +359,10 @@ convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
             ? builder.create<ttg::LocalAllocOp>(op.getLoc(), *memDescType,
                                                 initialValue)
             : builder.create<ttg::LocalAllocOp>(op.getLoc(), *memDescType);
-    constexpr char autoSharedLayoutAttr[] = "musa_tle.auto_shared_layout";
-    if (Attribute layout = op->getAttr(autoSharedLayoutAttr))
-      alloc->setAttr(autoSharedLayoutAttr, layout);
+    for (StringRef attr :
+         {"musa_tle.auto_shared_layout", "hcu.auto_shared_layout"})
+      if (Attribute layout = op->getAttr(attr))
+        alloc->setAttr(attr, layout);
 #ifdef USE_MACA
     // Keep explicit layouts fixed during shared layout optimization.
     if (!op->hasAttr("metax.auto_shared_layout"))
@@ -354,6 +395,11 @@ rewriteConvertedOperands(ModuleOp module,
     if (isa<tile::AllocOp, tile::SubViewOp, tile::CopyOp, tile::ToTensorOp,
             tile::StoreTensorOp, UnrealizedConversionCastOp>(op))
       return;
+    if (auto store = dyn_cast<ttg::LocalStoreOp>(op)) {
+      if (mapped.contains(store.getDst()))
+        store->setAttr(tle::kTleCommonIRDescriptorStoreAttr,
+                       UnitAttr::get(op->getContext()));
+    }
     for (OpOperand &operand : op->getOpOperands()) {
       auto it = mapped.find(operand.get());
       if (it != mapped.end())
@@ -405,54 +451,20 @@ finalizeConvertedValues(ModuleOp module,
       continue;
     SmallVector<Type> inputTypes(func.getBody().front().getArgumentTypes());
     SmallVector<Type> resultTypes(func.getResultTypes());
+    func.walk([&](triton::ReturnOp ret) {
+      llvm::copy(ret.getOperandTypes(), resultTypes.begin());
+      return WalkResult::interrupt();
+    });
     func.setFunctionType(
         FunctionType::get(func.getContext(), inputTypes, resultTypes));
   }
 }
 
-static WalkResult convertLoopBuffers(
-    scf::ForOp loop, llvm::DenseMap<Value, Value> &mapped,
-    llvm::DenseMap<Value, Type> &convertedValueTypes,
-    SmallVectorImpl<UnrealizedConversionCastOp> &temporaryCasts) {
-  OpBuilder builder(loop);
-  // Keep the original SCF types until all TileIR users have been rewritten.
-  auto bridgeValue = [&](Value value, Type type) {
-    auto cast = builder.create<UnrealizedConversionCastOp>(
-        value.getLoc(), TypeRange{type}, ValueRange{value});
-    mapped[value] = cast.getResult(0);
-    convertedValueTypes[value] = type;
-    temporaryCasts.push_back(cast);
-  };
-  for (auto [init, argument, result] : llvm::zip(
-           loop.getInitArgs(), loop.getRegionIterArgs(), loop.getResults())) {
-    if (!isa<tile::BufType>(init.getType()))
-      continue;
-    auto converted = lookupBuffer(loop, init, mapped);
-    if (failed(converted))
-      return WalkResult::interrupt();
-    Type type = (*converted).getType();
-    builder.setInsertionPointToStart(loop.getBody());
-    bridgeValue(argument, type);
-    builder.setInsertionPointAfter(loop);
-    bridgeValue(result, type);
-  }
-  return WalkResult::advance();
-}
-
-static LogicalResult convertBufferViewsAndRegions(
-    ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
-    llvm::DenseMap<Value, Type> &convertedValueTypes,
-    SmallVectorImpl<UnrealizedConversionCastOp> &temporaryCasts,
-    SmallVectorImpl<Operation *> &eraseOps) {
-  // Map outer buffer views before converting loop and warp region arguments.
+static LogicalResult
+convertBufferViews(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
+                   SmallVectorImpl<Operation *> &eraseOps) {
   WalkResult result =
       module.walk<WalkOrder::PreOrder>([&](Operation *operation) {
-        if (auto loop = dyn_cast<scf::ForOp>(operation))
-          return convertLoopBuffers(loop, mapped, convertedValueTypes,
-                                    temporaryCasts);
-        if (auto warp = dyn_cast<ttg::WarpSpecializeOp>(operation))
-          return convertWarpSpecializeCaptures(
-              warp, mapped, convertedValueTypes, temporaryCasts);
         auto op = dyn_cast<tile::SubViewOp>(operation);
         if (!op)
           return WalkResult::advance();
@@ -570,6 +582,11 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
           failedConversion = true;
           return;
         }
+        for (Operation *user : op.getResult().getUsers())
+          if (auto store = dyn_cast<ttg::LocalStoreOp>(user);
+              store && store.getDst() == op.getResult())
+            store->setAttr(tle::kTleCommonIRDescriptorStoreAttr,
+                           builder.getUnitAttr());
         op.getResult().replaceAllUsesWith(*source);
         eraseOps.push_back(op);
         return;
@@ -605,7 +622,9 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
         return;
       }
       builder.setInsertionPoint(op);
-      builder.create<ttg::LocalStoreOp>(op.getLoc(), op.getSrc(), *destination);
+      builder.create<ttg::LocalStoreOp>(op.getLoc(), op.getSrc(), *destination)
+          ->setAttr(tle::kTleCommonIRDescriptorStoreAttr,
+                    builder.getUnitAttr());
       eraseOps.push_back(op);
       return;
     }
@@ -704,6 +723,8 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
               triton::EvictionPolicy::NORMAL, false);
           [[maybe_unused]] auto store =
               builder.create<ttg::LocalStoreOp>(op.getLoc(), value, dst);
+          store->setAttr(tle::kTleCommonIRDescriptorStoreAttr,
+                         builder.getUnitAttr());
 #ifdef FLAGTREE_COMMON_IR_MTHREADS
           // MUSA async copies fill masked lanes with zero bits.
           if (!op.getOther() || matchPattern(other, m_Zero()) ||
@@ -834,12 +855,16 @@ public:
 
     recordNativeBufferBridges(module, mapped, eraseOps);
 
+    llvm::DenseMap<Value, ttg::MemDescType> types;
     if (failed(
             convertAllocations(module, mapped, foldedInitializers, eraseOps)) ||
-        failed(convertFunctionArguments(module, mapped, convertedValueTypes,
-                                        temporaryCasts)) ||
-        failed(convertBufferViewsAndRegions(module, mapped, convertedValueTypes,
-                                            temporaryCasts, eraseOps)) ||
+        failed(inferBufferTypes(module, mapped, types))) {
+      signalPassFailure();
+      return;
+    }
+    bridgeForwardedBuffers(types, mapped, convertedValueTypes, temporaryCasts);
+
+    if (failed(convertBufferViews(module, mapped, eraseOps)) ||
         failed(
             convertBufferBridges(module, mapped, temporaryCasts, eraseOps)) ||
         failed(convertTileUsers(module, mapped, foldedInitializers, eraseOps,
