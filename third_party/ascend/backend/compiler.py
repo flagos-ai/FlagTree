@@ -410,6 +410,10 @@ def _serialize_module(mod, opt):
     return mod.str_nodebug()
 
 
+def _flagcx_symbol_suffix():
+    return os.environ.get("FLAGCX_ASCEND_SYMBOL_SUFFIX", "")
+
+
 def make_ttir(mod, metadata, opt):
     if "hash" not in metadata:
         metadata["hash"] = hashlib.sha256(f"{mod}-{metadata}".encode()).hexdigest()
@@ -419,12 +423,12 @@ def make_ttir(mod, metadata, opt):
     passes.common.add_inliner(pm)
     # passes.ttir.add_rewrite_tensor_pointer(pm)
     passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
-    if tle is not None and hasattr(tle, "passes"):
-        # Fuse node-space remote transfers before inserting implicit distributed
-        # context parameters so recorded local argument indices match launch args.
-        if hasattr(tle.passes, "add_fuse_node_remote_transfers"):
-            tle.passes.add_fuse_node_remote_transfers(pm)
-        if DistributedRtContext().is_lite_mode and hasattr(tle.passes, "add_params_for_distribution"):
+    metadata["tle_lite_mode"] = tle is not None and DistributedRtContext().is_lite_mode
+    if tle is not None:
+        # Capture the original local buffer argument ordinals for device and
+        # node copies before lite mode prepends the two runtime handles.
+        tle.passes.add_fuse_remote_transfers(pm)
+        if metadata["tle_lite_mode"]:
             tle.passes.add_params_for_distribution(pm)
     passes.ttir.add_combine(pm)
     passes.common.add_canonicalizer(pm)
@@ -439,7 +443,11 @@ def make_ttir(mod, metadata, opt):
     if opt.enable_graph_optimize:
         ascend.passes.ttir.add_graph_optimize(pm, **_graph_optimize_kwargs(opt))
     pm.run(mod, 'make_ttir')
-    metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
+    bindings = mod.get_operation().get_str_attr("tle.remote_buffer_bindings")
+    metadata["tle_remote_buffer_bindings"] = bindings or ""
+    if bindings is not None:
+        # This is host-side launch metadata and must not reach BiShengIR.
+        ascend.ir.remove_attr(mod, "tle.remote_buffer_bindings")
     if opt.debug:
         dump_manager = get_dump_manager(metadata["hash"])
         print(f"Dumping intermediate results to {dump_manager.cache_dir}")
@@ -493,10 +501,9 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         pm.enable_debug()
         if distributed is not None:
             distributed.ascend_passes.ttgpuir.add_convert_triton_distributed_to_hivm(pm)
-        if hasattr(ascend.passes.ttir, "add_tle_distributed_to_hivm"):
-            flagcx_bc = get_flagcx_bitcode_path(opt.target_arch) or ""
-            symbol_suffix = os.environ.get("FLAGCX_ASCEND_SYMBOL_SUFFIX", "")
-            ascend.passes.ttir.add_tle_distributed_to_hivm(pm, flagcx_bc, symbol_suffix)
+        if tle is not None:
+            flagcx_bc = get_flagcx_bitcode_path() or ""
+            ascend.passes.ttir.add_tle_distributed_to_hivm(pm, flagcx_bc, _flagcx_symbol_suffix())
 
         ascend.passes.ttir.add_triton_control_flow_opt(pm)
         ascend.passes.ttir.add_triton_to_structure(pm, False, False)
@@ -590,7 +597,11 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
             dump_manager = get_dump_manager(metadata["hash"])
             dump_manager.put(str(mod), "kernel.ttadapter.mlir", binary=False)
 
-        return _serialize_module(mod, opt)
+        adapter_ir = _serialize_module(mod, opt)
+        if 'symbol = "flagcxDev' in adapter_ir and not get_flagcx_bitcode_path(opt.target_arch):
+            raise RuntimeError("Ascend TLE distributed operations require libflagcx_device.bc. "
+                               "Build with USE_FLAGCX=ON or set FLAGCX_BITCODE_PATH.")
+        return adapter_ir
 
 
 def linalg_to_bc_by_triton_mlir_opt(linalg: str, metadata, opt):
@@ -1620,6 +1631,10 @@ class NPUOptions:
     def hash(self):
         key = "_".join([f"{name}-{val}" for name, val in self.__dict__.items()])
         key = "_".join([key, get_cann_version_file_hash()])
+        if tle is not None:
+            flagcx_bc = get_flagcx_bitcode_path()
+            key += f"_flagcx_{bitcode_content_hash(flagcx_bc)}_{_flagcx_symbol_suffix()}"
+            key += f"_lite_{DistributedRtContext().is_lite_mode}"
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
