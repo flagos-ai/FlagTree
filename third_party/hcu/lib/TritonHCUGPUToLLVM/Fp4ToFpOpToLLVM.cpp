@@ -38,18 +38,18 @@ public:
 
     SmallVector<Value> results;
     results.reserve(xVals.size() * 2);
-    assert(xVals.size() % 4 == 0);
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     for (int i = 0; i < xVals.size(); i += 4) {
+      unsigned count = std::min<size_t>(4, xVals.size() - i);
       Value packedVec = b.undef(vec_ty(i8_ty, 4));
       for (int j : llvm::seq(4)) {
-        Value v = xVals[i + j];
+        Value v = j < count ? xVals[i + j] : b.i8_val(0);
         packedVec = b.insert_element(packedVec, v, b.i32_val(j));
       }
       auto isa = targetInfo.getISAFamily();
       SmallVector<Value> upcast =
           upcast8xMxfp4_SW(rewriter, op, toFp16, packedVec, isa);
-      results.append(upcast.begin(), upcast.end());
+      results.append(upcast.begin(), upcast.begin() + 2 * count);
     }
 
     Value result = packLLElements(loc, getTypeConverter(), results, rewriter,
