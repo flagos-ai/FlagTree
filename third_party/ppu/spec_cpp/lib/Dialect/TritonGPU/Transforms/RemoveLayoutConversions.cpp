@@ -2964,6 +2964,94 @@ bool LayoutPropagation::solveSmallComponents() {
     };
     if (proposalHitsOneShotMatmulStore(proposal))
       return false;
+    // Retagging a loop-carried accumulator/mask component into the main data
+    // layout removes an out-of-loop convert, but when the target layout
+    // changes the warp/thread decomposition it can raise inner-loop register
+    // pressure or code churn. Two generic cases:
+    //  * A high-pressure loop-carried tile (>= 64 elems/thread) that widens
+    //    the fastest-dimension vector run to >= 8 while spreading the slow
+    //    dimension across more warps/threads and spanning a >1024-element
+    //    fastest-dimension tile tends to spill in the loop (batch_norm Welford
+    //    accumulators at BLOCK_N=2048). Keep the scalarized layout + convert.
+    //  * A tiny loop-carried tile (<= 4 elems/thread) whose threadsPerWarp
+    //    decomposition changes buys almost nothing from removing one convert
+    //    and perturbs codegen/unrolling; keep the existing layout.
+    auto proposalRetagsLoopCarriedToWiderLayout =
+        [&](const Proposal &proposal) {
+          for (auto &it : proposal) {
+            Value value = it.first;
+            auto srcType = dyn_cast<RankedTensorType>(value.getType());
+            if (!srcType || !srcType.getEncoding() || !it.second)
+              continue;
+            auto srcBlocked =
+                dyn_cast_or_null<BlockedEncodingAttr>(srcType.getEncoding());
+            auto dstBlocked =
+                dyn_cast_or_null<BlockedEncodingAttr>(it.second);
+            if (!srcBlocked || !dstBlocked)
+              continue;
+            bool loopCarried = false;
+            if (auto arg = dyn_cast<BlockArgument>(value)) {
+              if (auto forOp =
+                      dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp()))
+                loopCarried =
+                    arg.getOwner() == &forOp.getRegion().front() &&
+                    arg.getArgNumber() >= forOp.getNumInductionVars();
+            } else if (auto res = dyn_cast<OpResult>(value)) {
+              loopCarried = isa<scf::ForOp>(res.getOwner());
+            }
+            if (!loopCarried)
+              continue;
+            auto targetType = srcType.cloneWithEncoding(it.second);
+            auto srcOrder = getOrderForMemory(srcType);
+            auto dstOrder = getOrderForMemory(targetType);
+            if (srcOrder.empty() || dstOrder.empty() ||
+                srcOrder.front() != dstOrder.front())
+              continue;
+            unsigned fastest = srcOrder.front();
+            if (fastest >= srcBlocked.getSizePerThread().size() ||
+                fastest >= dstBlocked.getSizePerThread().size())
+              continue;
+            unsigned long srcSPT = srcBlocked.getSizePerThread()[fastest];
+            unsigned long dstSPT = dstBlocked.getSizePerThread()[fastest];
+            if (dstSPT <= srcSPT)
+              continue;
+            auto srcTPW = srcBlocked.getThreadsPerWarp();
+            auto dstTPW = dstBlocked.getThreadsPerWarp();
+            auto srcWarps = srcBlocked.getWarpsPerCTA();
+            auto dstWarps = dstBlocked.getWarpsPerCTA();
+            bool warpChanged =
+                srcWarps.size() == dstWarps.size() &&
+                srcWarps != dstWarps;
+            bool tpwChanged =
+                srcTPW.size() == dstTPW.size() &&
+                srcTPW != dstTPW;
+            bool decompositionChanged = warpChanged || tpwChanged;
+            if (!decompositionChanged)
+              continue;
+            int64_t elemsPerThread = getTotalElemsPerThread(srcType);
+            if (elemsPerThread <= 4 && tpwChanged && dstSPT <= 4 &&
+                srcTPW[fastest] == 32)
+              return true;
+            if (elemsPerThread >= 64 && dstSPT >= 8 && srcType.getRank() >= 2) {
+              unsigned slow = fastest == 0 ? 1 : 0;
+              if (slow < srcTPW.size() && slow < dstTPW.size() &&
+                  slow < srcWarps.size() && slow < dstWarps.size()) {
+                int64_t srcSlow = int64_t(srcTPW[slow]) * srcWarps[slow];
+                int64_t dstSlow = int64_t(dstTPW[slow]) * dstWarps[slow];
+                int64_t srcFastSpan = int64_t(srcSPT) * srcTPW[fastest] *
+                                      srcWarps[fastest];
+                int64_t dstFastSpan = int64_t(dstSPT) * dstTPW[fastest] *
+                                      dstWarps[fastest];
+                if (dstSlow > srcSlow && dstFastSpan > srcFastSpan &&
+                    dstFastSpan > 1024)
+                  return true;
+              }
+            }
+          }
+          return false;
+        };
+    if (proposalRetagsLoopCarriedToWiderLayout(proposal))
+      return false;
     // Do not retag a boolean mask/compare chain off an MMA layout: the MMA
     // consumer then needs a convert for every mask use (slow_conv_transpose2d:
     // 9 x 256x32xi1 #blocked->#mma converts, cvt 1 -> 10).
