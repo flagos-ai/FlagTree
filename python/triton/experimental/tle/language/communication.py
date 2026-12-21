@@ -137,9 +137,9 @@ if enabled:
     """ % {"allocator_arg": ", flagcxMemSHMEM" if _is_xpu else ""}
 
 
-def _ensure_dev_comm(*, need_device_ptr=True):
-    """Create DevComm once. XPU initializes its heap before it needs a device pointer."""
-    global dev_comm, dev_comm_dptr
+def _ensure_dev_comm():
+    """Create the shared DevComm once, initializing SHMEM on backends that use it."""
+    global dev_comm
     if dev_comm is None:
         reqs = flagcxDevCommRequirements()
         reqs.intraMulticast = False
@@ -155,8 +155,6 @@ def _ensure_dev_comm(*, need_device_ptr=True):
         dev_comm = flagcx.flagcxDevCommCreate(comm, reqs)
         print(f"[Rank {rank}] DevComm created")
 
-    if need_device_ptr and dev_comm_dptr is None:
-        dev_comm_dptr = flagcx.flagcxDevCommGetDevicePtr(dev_comm)
     return dev_comm
 
 
@@ -345,12 +343,13 @@ def init_communicator(*, backend=None):
     print(f"[Rank {rank}] FlagCX comm initialized")
     _init_communicator_ = True
 
-    # Initialize SHMEM before the first allocation. XPU obtains the pointer lazily.
+    # Initialize the symmetric heap before the first SHMEM allocation.
     if _is_xpu or getattr(_provider(), "eager_dev_comm_create", False):
-        _ensure_dev_comm(need_device_ptr=not _is_xpu)
+        _ensure_dev_comm()
 
 
 def create_dist_tensor(buf_tensor):
+    global dev_comm_dptr
     buf_ptr = buf_tensor.data_ptr()
     buf_size = buf_tensor.numel() * buf_tensor.element_size()
 
@@ -362,6 +361,9 @@ def create_dist_tensor(buf_tensor):
         print(f"[Rank {rank}] Window registered (flags=0x{win_flags:x})")
 
     _ensure_dev_comm()
+    if dev_comm_dptr is None:
+        dev_comm_dptr = flagcx.flagcxDevCommGetDevicePtr(dev_comm)
+
     dev_mem = flagcx.flagcxDevMemCreate(comm, buf_ptr, buf_size, win)
     print(f"[Rank {rank}] DevMem created")
 
