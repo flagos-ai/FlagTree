@@ -21,10 +21,13 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include "tle/dialect/include/Analysis/SmemReadOrder.h"
 #include "tle/dialect/include/IR/Dialect.h"
 #include "tle/dialect/include/Transforms/Passes.h"
+#include "tle/dialect/include/Transforms/TransformAttrs.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -44,6 +47,8 @@ namespace {
 
 namespace ttg = mlir::triton::gpu;
 
+// Address space of a tt.ptr of shared memory, for the pointers of
+// tle.local_pointers.
 constexpr int kSharedMemoryAddressSpace = 3;
 
 struct RematerializedValue {
@@ -55,6 +60,15 @@ struct RematerializationCacheEntry {
   Value source;
   Type targetType;
   RematerializedValue rematerialized;
+};
+
+struct RematerializationState {
+  SmallVector<RematerializationCacheEntry> cache;
+  // Re-issue a local pointer load only within its block and with nothing in
+  // between that may write its buffer (keep-smem-read-order). The analysis
+  // that tells which ops may write it is made for the module the pass runs on.
+  bool keepSmemReadOrder = false;
+  SmemReadOrderAnalysis *smemReadOrder = nullptr;
 };
 
 static Value stripConvertLayouts(Value value) {
@@ -232,6 +246,10 @@ matchStaticSubviewMemDesc(triton::LoadOp load) {
       return std::nullopt;
     if (offset < 0 || offset + loadTy.getShape()[axis] > memDescShape[axis])
       return std::nullopt;
+    // memdesc_subslice can split only at a result-tile boundary. Arbitrary
+    // valid local_ptr offsets must retain the elementwise load instead.
+    if (offset & (loadTy.getShape()[axis] - 1))
+      return std::nullopt;
     offsets[axis] = static_cast<int32_t>(offset);
   }
 
@@ -277,10 +295,10 @@ static void cacheRematerialization(
   cache.push_back({source, targetType, rematerialized});
 }
 
-static std::optional<RematerializedValue> rematerializeForLayout(
-    Value value, RankedTensorType targetTy, OpBuilder &builder,
-    llvm::SmallVectorImpl<RematerializationCacheEntry> &cache,
-    unsigned depth = 0);
+static std::optional<RematerializedValue>
+rematerializeForLayout(Value value, RankedTensorType targetTy,
+                       OpBuilder &builder, RematerializationState &state,
+                       unsigned depth = 0);
 
 static std::optional<RematerializedValue>
 rematerializeConstant(arith::ConstantOp constant, RankedTensorType targetTy,
@@ -333,10 +351,10 @@ rematerializeSplat(triton::SplatOp splat, RankedTensorType targetTy,
   return RematerializedValue{newSplat, false};
 }
 
-static std::optional<RematerializedValue> rematerializeBroadcast(
-    triton::BroadcastOp broadcast, RankedTensorType targetTy,
-    OpBuilder &builder,
-    llvm::SmallVectorImpl<RematerializationCacheEntry> &cache, unsigned depth) {
+static std::optional<RematerializedValue>
+rematerializeBroadcast(triton::BroadcastOp broadcast, RankedTensorType targetTy,
+                       OpBuilder &builder, RematerializationState &state,
+                       unsigned depth) {
   auto sourceResultTy = dyn_cast<RankedTensorType>(broadcast.getType());
   auto sourceInputTy = dyn_cast<RankedTensorType>(broadcast.getSrc().getType());
   if (!sourceResultTy || !sourceInputTy ||
@@ -348,7 +366,7 @@ static std::optional<RematerializedValue> rematerializeBroadcast(
                                              sourceInputTy.getElementType(),
                                              targetTy.getEncoding());
   auto input = rematerializeForLayout(broadcast.getSrc(), targetInputTy,
-                                      builder, cache, depth + 1);
+                                      builder, state, depth + 1);
   if (!input)
     return std::nullopt;
 
@@ -359,9 +377,10 @@ static std::optional<RematerializedValue> rematerializeBroadcast(
   return RematerializedValue{newBroadcast, input->usesLocalPointerLoad};
 }
 
-static std::optional<RematerializedValue> rematerializeExpandDims(
-    triton::ExpandDimsOp expand, RankedTensorType targetTy, OpBuilder &builder,
-    llvm::SmallVectorImpl<RematerializationCacheEntry> &cache, unsigned depth) {
+static std::optional<RematerializedValue>
+rematerializeExpandDims(triton::ExpandDimsOp expand, RankedTensorType targetTy,
+                        OpBuilder &builder, RematerializationState &state,
+                        unsigned depth) {
   auto sourceResultTy = dyn_cast<RankedTensorType>(expand.getType());
   auto sourceInputTy = dyn_cast<RankedTensorType>(expand.getSrc().getType());
   if (!sourceResultTy || !sourceInputTy ||
@@ -381,7 +400,7 @@ static std::optional<RematerializedValue> rematerializeExpandDims(
   auto targetInputTy = RankedTensorType::get(
       sourceInputTy.getShape(), sourceInputTy.getElementType(), inputEncoding);
   auto input = rematerializeForLayout(expand.getSrc(), targetInputTy, builder,
-                                      cache, depth + 1);
+                                      state, depth + 1);
   if (!input)
     return std::nullopt;
 
@@ -393,9 +412,10 @@ static std::optional<RematerializedValue> rematerializeExpandDims(
   return RematerializedValue{newExpand, input->usesLocalPointerLoad};
 }
 
-static std::optional<RematerializedValue> rematerializeLocalPointerLoad(
-    triton::LoadOp load, RankedTensorType targetTy, OpBuilder &builder,
-    llvm::SmallVectorImpl<RematerializationCacheEntry> &cache, unsigned depth) {
+static std::optional<RematerializedValue>
+rematerializeLocalPointerLoad(triton::LoadOp load, RankedTensorType targetTy,
+                              OpBuilder &builder, RematerializationState &state,
+                              unsigned depth) {
   if (load.getMask() || load.getOther())
     return std::nullopt;
   if (!load.getBoundaryCheck().empty() || load.getPadding())
@@ -420,6 +440,26 @@ static std::optional<RematerializedValue> rematerializeLocalPointerLoad(
   if (!memDescTy || memDescTy.getElementType() != targetTy.getElementType())
     return std::nullopt;
 
+  // The load is re-issued at the conversion: it stays in its block, with
+  // nothing in between that may write the buffer it reads (an op whose
+  // effects are unknown counts as a write).
+  if (state.keepSmemReadOrder) {
+    Block *insertBlock = builder.getInsertionBlock();
+    if (!insertBlock || insertBlock != load->getBlock())
+      return std::nullopt;
+    SmemRead read = getSmemRead(localPointers.getSrc());
+    // The load reads the part of its descriptor that its indices name, when
+    // they are a static window of it; otherwise all of it.
+    if (read.window)
+      if (auto match = matchStaticSubviewMemDesc(load))
+        narrowSmemWindow(*read.window, match->offsets,
+                         match->valueType.getShape());
+    for (Operation *op = load->getNextNode();
+         op && op != &*builder.getInsertionPoint(); op = op->getNextNode())
+      if (state.smemReadOrder->mayWriteReadBuffer(op, read))
+        return std::nullopt;
+  }
+
   SmallVector<Value> indices;
   indices.reserve(localPointers.getIndices().size());
   for (Value index : localPointers.getIndices()) {
@@ -431,7 +471,7 @@ static std::optional<RematerializedValue> rematerializeLocalPointerLoad(
     auto targetIndexTy = RankedTensorType::get(
         targetTy.getShape(), indexTy.getElementType(), targetTy.getEncoding());
     auto rematerializedIndex =
-        rematerializeForLayout(index, targetIndexTy, builder, cache, depth + 1);
+        rematerializeForLayout(index, targetIndexTy, builder, state, depth + 1);
     if (!rematerializedIndex || rematerializedIndex->usesLocalPointerLoad)
       return std::nullopt;
     indices.push_back(rematerializedIndex->value);
@@ -456,18 +496,19 @@ static std::optional<RematerializedValue> rematerializeLocalPointerLoad(
 }
 
 template <typename OpTy>
-static std::optional<RematerializedValue> rematerializeSameTypeBinary(
-    OpTy op, RankedTensorType targetTy, OpBuilder &builder,
-    llvm::SmallVectorImpl<RematerializationCacheEntry> &cache, unsigned depth) {
+static std::optional<RematerializedValue>
+rematerializeSameTypeBinary(OpTy op, RankedTensorType targetTy,
+                            OpBuilder &builder, RematerializationState &state,
+                            unsigned depth) {
   auto sourceTy = dyn_cast<RankedTensorType>(op.getType());
   if (!sourceTy || sourceTy.getShape() != targetTy.getShape() ||
       sourceTy.getElementType() != targetTy.getElementType())
     return std::nullopt;
 
   auto lhs =
-      rematerializeForLayout(op.getLhs(), targetTy, builder, cache, depth + 1);
+      rematerializeForLayout(op.getLhs(), targetTy, builder, state, depth + 1);
   auto rhs =
-      rematerializeForLayout(op.getRhs(), targetTy, builder, cache, depth + 1);
+      rematerializeForLayout(op.getRhs(), targetTy, builder, state, depth + 1);
   if (!lhs || !rhs)
     return std::nullopt;
 
@@ -478,16 +519,17 @@ static std::optional<RematerializedValue> rematerializeSameTypeBinary(
                                          rhs->usesLocalPointerLoad};
 }
 
-static std::optional<RematerializedValue> rematerializeForLayout(
-    Value value, RankedTensorType targetTy, OpBuilder &builder,
-    llvm::SmallVectorImpl<RematerializationCacheEntry> &cache, unsigned depth) {
+static std::optional<RematerializedValue>
+rematerializeForLayout(Value value, RankedTensorType targetTy,
+                       OpBuilder &builder, RematerializationState &state,
+                       unsigned depth) {
   if (depth > 32)
     return std::nullopt;
 
   if (value.getType() == targetTy)
     return RematerializedValue{value, false};
 
-  if (auto cached = findCachedRematerialization(value, targetTy, cache))
+  if (auto cached = findCachedRematerialization(value, targetTy, state.cache))
     return cached;
 
   auto sourceTy = dyn_cast<RankedTensorType>(value.getType());
@@ -503,20 +545,20 @@ static std::optional<RematerializedValue> rematerializeForLayout(
     rematerialized = rematerializeConstant(constant, targetTy, builder);
   } else if (auto convert = dyn_cast<ttg::ConvertLayoutOp>(def)) {
     rematerialized = rematerializeForLayout(convert.getSrc(), targetTy, builder,
-                                            cache, depth + 1);
+                                            state, depth + 1);
   } else if (auto range = dyn_cast<triton::MakeRangeOp>(def)) {
     rematerialized = rematerializeMakeRange(range, targetTy, builder);
   } else if (auto splat = dyn_cast<triton::SplatOp>(def)) {
     rematerialized = rematerializeSplat(splat, targetTy, builder);
   } else if (auto broadcast = dyn_cast<triton::BroadcastOp>(def)) {
     rematerialized =
-        rematerializeBroadcast(broadcast, targetTy, builder, cache, depth);
+        rematerializeBroadcast(broadcast, targetTy, builder, state, depth);
   } else if (auto expand = dyn_cast<triton::ExpandDimsOp>(def)) {
     rematerialized =
-        rematerializeExpandDims(expand, targetTy, builder, cache, depth);
+        rematerializeExpandDims(expand, targetTy, builder, state, depth);
   } else if (auto load = dyn_cast<triton::LoadOp>(def)) {
     rematerialized =
-        rematerializeLocalPointerLoad(load, targetTy, builder, cache, depth);
+        rematerializeLocalPointerLoad(load, targetTy, builder, state, depth);
   } else if (auto addPtr = dyn_cast<triton::AddPtrOp>(def)) {
     auto offsetTy = dyn_cast<RankedTensorType>(addPtr.getOffset().getType());
     auto sourceResultTy = dyn_cast<RankedTensorType>(addPtr.getType());
@@ -527,9 +569,9 @@ static std::optional<RematerializedValue> rematerializeForLayout(
           RankedTensorType::get(targetTy.getShape(), offsetTy.getElementType(),
                                 targetTy.getEncoding());
       auto ptr = rematerializeForLayout(addPtr.getPtr(), targetTy, builder,
-                                        cache, depth + 1);
+                                        state, depth + 1);
       auto offset = rematerializeForLayout(addPtr.getOffset(), targetOffsetTy,
-                                           builder, cache, depth + 1);
+                                           builder, state, depth + 1);
       if (ptr && offset) {
         Value result = builder
                            .create<triton::AddPtrOp>(addPtr.getLoc(), targetTy,
@@ -549,9 +591,9 @@ static std::optional<RematerializedValue> rematerializeForLayout(
           targetTy,
           cast<RankedTensorType>(cmp.getRhs().getType()).getElementType(),
           targetTy.getEncoding());
-      auto lhs = rematerializeForLayout(cmp.getLhs(), lhsTy, builder, cache,
+      auto lhs = rematerializeForLayout(cmp.getLhs(), lhsTy, builder, state,
                                         depth + 1);
-      auto rhs = rematerializeForLayout(cmp.getRhs(), rhsTy, builder, cache,
+      auto rhs = rematerializeForLayout(cmp.getRhs(), rhsTy, builder, state,
                                         depth + 1);
       if (lhs && rhs) {
         Value result =
@@ -568,11 +610,11 @@ static std::optional<RematerializedValue> rematerializeForLayout(
       auto condTy = cloneWithElementAndEncoding(targetTy, builder.getI1Type(),
                                                 targetTy.getEncoding());
       auto cond = rematerializeForLayout(select.getCondition(), condTy, builder,
-                                         cache, depth + 1);
+                                         state, depth + 1);
       auto trueValue = rematerializeForLayout(select.getTrueValue(), targetTy,
-                                              builder, cache, depth + 1);
+                                              builder, state, depth + 1);
       auto falseValue = rematerializeForLayout(select.getFalseValue(), targetTy,
-                                               builder, cache, depth + 1);
+                                               builder, state, depth + 1);
       if (cond && trueValue && falseValue) {
         Value result =
             builder
@@ -591,7 +633,7 @@ static std::optional<RematerializedValue> rematerializeForLayout(
         cast<RankedTensorType>(ext.getIn().getType()).getElementType(),
         targetTy.getEncoding());
     auto in =
-        rematerializeForLayout(ext.getIn(), inTy, builder, cache, depth + 1);
+        rematerializeForLayout(ext.getIn(), inTy, builder, state, depth + 1);
     if (in) {
       Value result =
           builder.create<arith::ExtSIOp>(ext.getLoc(), targetTy, in->value)
@@ -604,7 +646,7 @@ static std::optional<RematerializedValue> rematerializeForLayout(
         cast<RankedTensorType>(ext.getIn().getType()).getElementType(),
         targetTy.getEncoding());
     auto in =
-        rematerializeForLayout(ext.getIn(), inTy, builder, cache, depth + 1);
+        rematerializeForLayout(ext.getIn(), inTy, builder, state, depth + 1);
     if (in) {
       Value result =
           builder.create<arith::ExtUIOp>(ext.getLoc(), targetTy, in->value)
@@ -617,7 +659,7 @@ static std::optional<RematerializedValue> rematerializeForLayout(
         cast<RankedTensorType>(trunc.getIn().getType()).getElementType(),
         targetTy.getEncoding());
     auto in =
-        rematerializeForLayout(trunc.getIn(), inTy, builder, cache, depth + 1);
+        rematerializeForLayout(trunc.getIn(), inTy, builder, state, depth + 1);
     if (in) {
       Value result =
           builder.create<arith::TruncIOp>(trunc.getLoc(), targetTy, in->value)
@@ -626,28 +668,62 @@ static std::optional<RematerializedValue> rematerializeForLayout(
     }
   } else if (auto add = dyn_cast<arith::AddIOp>(def)) {
     rematerialized =
-        rematerializeSameTypeBinary(add, targetTy, builder, cache, depth);
+        rematerializeSameTypeBinary(add, targetTy, builder, state, depth);
   } else if (auto sub = dyn_cast<arith::SubIOp>(def)) {
     rematerialized =
-        rematerializeSameTypeBinary(sub, targetTy, builder, cache, depth);
+        rematerializeSameTypeBinary(sub, targetTy, builder, state, depth);
   } else if (auto mul = dyn_cast<arith::MulIOp>(def)) {
     rematerialized =
-        rematerializeSameTypeBinary(mul, targetTy, builder, cache, depth);
+        rematerializeSameTypeBinary(mul, targetTy, builder, state, depth);
   } else if (auto andOp = dyn_cast<arith::AndIOp>(def)) {
     rematerialized =
-        rematerializeSameTypeBinary(andOp, targetTy, builder, cache, depth);
+        rematerializeSameTypeBinary(andOp, targetTy, builder, state, depth);
   } else if (auto orOp = dyn_cast<arith::OrIOp>(def)) {
     rematerialized =
-        rematerializeSameTypeBinary(orOp, targetTy, builder, cache, depth);
+        rematerializeSameTypeBinary(orOp, targetTy, builder, state, depth);
   } else if (auto xorOp = dyn_cast<arith::XOrIOp>(def)) {
     rematerialized =
-        rematerializeSameTypeBinary(xorOp, targetTy, builder, cache, depth);
+        rematerializeSameTypeBinary(xorOp, targetTy, builder, state, depth);
   }
 
   if (!rematerialized)
     return std::nullopt;
-  cacheRematerialization(value, targetTy, *rematerialized, cache);
+  cacheRematerialization(value, targetTy, *rematerialized, state.cache);
   return rematerialized;
+}
+
+// A conversion the rematerialization cannot reach from the conversion itself
+// because a shared-memory barrier stands between the load it rebuilds and the
+// conversion: the barrier may write anything, so the write test stops there.
+// Such a barrier only orders the buffers of the local pointers, and the ops the
+// load would move past write none of the buffer it reads. Re-issue the load
+// just before the first such barrier and check the shortened interval as the
+// first attempt does, so that the value is not held in registers from the load
+// up to the conversion. The barrier stays where it is: the load does not cross
+// it.
+static std::optional<RematerializedValue>
+rematerializeBeforeSharedBarrier(ttg::ConvertLayoutOp convert,
+                                 RankedTensorType targetTy,
+                                 SmemReadOrderAnalysis &smemReadOrder) {
+  auto load =
+      stripConvertLayouts(convert.getSrc()).getDefiningOp<triton::LoadOp>();
+  if (!load || load->getBlock() != convert->getBlock())
+    return std::nullopt;
+
+  for (Operation *op = load->getNextNode(); op && op != convert;
+       op = op->getNextNode()) {
+    if (!isa<mlir::gpu::BarrierOp>(op) ||
+        !op->hasAttr(kTleSharedOnlyBarrierAttr))
+      continue;
+    // No barrier after this one can succeed where this one fails: its
+    // interval holds everything this one holds, the barrier itself included.
+    OpBuilder builder(op);
+    RematerializationState state;
+    state.keepSmemReadOrder = true;
+    state.smemReadOrder = &smemReadOrder;
+    return rematerializeLocalPointerLoad(load, targetTy, builder, state, 0);
+  }
+  return std::nullopt;
 }
 
 static bool isLocalPointerLoad(triton::LoadOp load) {
@@ -687,6 +763,10 @@ static void eraseDeadRematerializableOps(ModuleOp module) {
 class OptimizeLocalPointerLoadsPass
     : public impl::TritonTleOptimizeLocalPointerLoadsBase<
           OptimizeLocalPointerLoadsPass> {
+public:
+  using impl::TritonTleOptimizeLocalPointerLoadsBase<
+      OptimizeLocalPointerLoadsPass>::TritonTleOptimizeLocalPointerLoadsBase;
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
 
@@ -701,6 +781,7 @@ class OptimizeLocalPointerLoadsPass
     };
     SmallVector<ConvertRewriteItem> convertRewrites;
     SmallVector<RewriteItem> rewrites;
+    SmemReadOrderAnalysis smemReadOrder(module);
 
     module.walk([&](ttg::ConvertLayoutOp convert) {
       auto targetTy = dyn_cast<RankedTensorType>(convert.getType());
@@ -709,9 +790,14 @@ class OptimizeLocalPointerLoadsPass
         return;
 
       OpBuilder builder(convert);
-      SmallVector<RematerializationCacheEntry> rematerializationCache;
-      auto rematerialized = rematerializeForLayout(
-          convert.getSrc(), targetTy, builder, rematerializationCache);
+      RematerializationState state;
+      state.keepSmemReadOrder = keepSmemReadOrder;
+      state.smemReadOrder = &smemReadOrder;
+      auto rematerialized =
+          rematerializeForLayout(convert.getSrc(), targetTy, builder, state);
+      if (!rematerialized && state.keepSmemReadOrder)
+        rematerialized =
+            rematerializeBeforeSharedBarrier(convert, targetTy, smemReadOrder);
       if (!rematerialized || !rematerialized->usesLocalPointerLoad)
         return;
       convertRewrites.push_back(
