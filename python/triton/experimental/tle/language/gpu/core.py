@@ -602,10 +602,13 @@ def alloc(
             _semantic.builder, unwrapped_shape))
         if use_mthreads_buffer:
             mthreads_buffer.validate_shape(unwrapped_shape)
-        # A plain linear MemDesc describes a physical arena, not a logical
-        # matrix. Its byte extent need not fit a ranked register tensor.
-        physical_buffer = (len(unwrapped_shape) == 1 and not nv_mma_shared_layout) or (isinstance(
-            layout, tle.shared_layout) and all(dim & (dim - 1) == 0 for dim in unwrapped_shape[1:]))
+        # Linear arenas and higher-rank staging buffers use physical MemDescs.
+        # Preserve their leading extent under both automatic and explicit shared layouts.
+        automatic_staging_layout = storage is tle.smem and layout is None and len(unwrapped_shape) > 3
+        physical_layout = isinstance(layout, tle.shared_layout) or automatic_staging_layout
+        power_of_two_payload = all(dim & (dim - 1) == 0 for dim in unwrapped_shape[1:])
+        physical_buffer = ((len(unwrapped_shape) == 1 and not nv_mma_shared_layout)
+                           or (physical_layout and power_of_two_payload))
         non_power_payload_axes = ([] if use_mthreads_buffer or physical_buffer else
                                   [axis for axis, dim in enumerate(payload_shape, payload_offset) if dim & (dim - 1)])
         if len(non_power_payload_axes) > 1:
