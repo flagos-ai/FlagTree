@@ -1471,9 +1471,9 @@ static Value getToBufferSourceTensor(Operation *op) {
   return Value();
 }
 
-static bool isOnChipMemSpace(Attribute space) {
+static bool isUBMemSpace(Attribute space) {
   auto addr = dyn_cast_or_null<hivm::AddressSpaceAttr>(space);
-  return addr && addr.getAddressSpace() != hivm::AddressSpace::GM;
+  return addr && addr.getAddressSpace() == hivm::AddressSpace::UB;
 }
 
 static bool areEquivalentMemRefs(Value a, Value b) {
@@ -1490,17 +1490,14 @@ static bool areEquivalentMemRefs(Value a, Value b) {
          svA.getMixedStrides() == svB.getMixedStrides();
 }
 
-/// Rewrite `to_buffer + hivm.hir.copy` targeting an on-chip buffer (`#ub`,
-/// `#cbuf`, `#cc`) to `bufferization.materialize_in_destination %res in
-/// restrict writable %dst` so downstream one-shot bufferization can update
-/// `%dst` in-place without buffer cloning, double UB copies, or illegal
-/// on-chip self-copies (e.g. cbuf->cbuf, cc->cc).
+/// Fold `to_buffer + hivm.hir.copy` targeting a UB buffer into
+/// `bufferization.materialize_in_destination` so one-shot bufferization can
+/// write directly to the UB destination without an extra copy.
 ///
-/// When `res` is produced by a DPS op that already takes
-/// `bufferization.to_tensor %dst` as its init operand, also mark that
-/// `to_tensor` `restrict` and `writable` to guarantee in-place bufferization.
-struct FoldOnChipCopyToMaterializePattern
-    : public OpRewritePattern<hivm::CopyOp> {
+/// If the producer uses `bufferization.to_tensor` of the same UB buffer as
+/// its DPS init, mark that `to_tensor` as `restrict` and `writable` to allow
+/// in-place bufferization.
+struct FoldUBCopyToMaterializePattern : public OpRewritePattern<hivm::CopyOp> {
   using OpRewritePattern<hivm::CopyOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(hivm::CopyOp copyOp,
@@ -1508,7 +1505,7 @@ struct FoldOnChipCopyToMaterializePattern
     Value dst = copyOp.getDst();
     auto dstMemRefTy = dyn_cast<MemRefType>(dst.getType());
     if (!dstMemRefTy || !dstMemRefTy.hasStaticShape() ||
-        !isOnChipMemSpace(dstMemRefTy.getMemorySpace()))
+        !isUBMemSpace(dstMemRefTy.getMemorySpace()))
       return failure();
 
     Operation *toBufOp = copyOp.getSrc().getDefiningOp();
@@ -1542,7 +1539,7 @@ struct FoldOnChipCopyToMaterializePattern
 
     // Before TritonToLinalg runs (inside tt.func), only fold confirmed DPS
     // self-copies so TritonToLinalg lowering is unaffected. After
-    // TritonToLinalg (inside func.func), fold all on-chip to_buffer copies.
+    // TritonToLinalg (inside func.func), fold all matching copies to UB.
     if (!isSelfCopy && !copyOp->getParentOfType<func::FuncOp>())
       return failure();
 
@@ -2091,7 +2088,7 @@ void CommonIRToHIVMPass::runOnOperation() {
   reconcileUnrealizedCasts(casts);
 
   APPLY_REWRITE_PATTERN(FoldStagingCopyPattern);
-  APPLY_REWRITE_PATTERN(ub_opt::FoldOnChipCopyToMaterializePattern);
+  APPLY_REWRITE_PATTERN(ub_opt::FoldUBCopyToMaterializePattern);
   APPLY_REWRITE_PATTERN(ub_opt::SinkColdConstantFillPattern,
                         ub_opt::SinkMaterializeIntoIfPattern,
                         ub_opt::FuseElementwiseIntoMaterializePattern);

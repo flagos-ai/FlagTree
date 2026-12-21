@@ -1,10 +1,10 @@
 // RUN: triton-opt %s --commonir-to-hivm | FileCheck %s
 
-// CHECK-LABEL: func.func @test_fold_onchip_copy_to_materialize
+// CHECK-LABEL: func.func @test_fold_ub_copy_to_materialize
 // CHECK-NOT: bufferization.to_buffer
 // CHECK-NOT: hivm.hir.copy
 // CHECK: bufferization.materialize_in_destination %arg0 in restrict writable %[[SV:.*]] : (tensor<16x64xf16>, memref<16x64xf16, strided<[64, 1], offset: ?>, #hivm.address_space<ub>>)
-func.func @test_fold_onchip_copy_to_materialize(
+func.func @test_fold_ub_copy_to_materialize(
     %t: tensor<16x64xf16>, %off: index) {
   %buf = memref.alloc() : memref<64x64xf16, #hivm.address_space<ub>>
   %sv = memref.subview %buf[%off, 0] [16, 64] [1, 1]
@@ -13,6 +13,32 @@ func.func @test_fold_onchip_copy_to_materialize(
   %m = bufferization.to_buffer %t : tensor<16x64xf16> to memref<16x64xf16>
   hivm.hir.copy ins(%m : memref<16x64xf16>)
                 outs(%sv : memref<16x64xf16, strided<[64, 1], offset: ?>, #hivm.address_space<ub>>)
+  return
+}
+
+// CHECK-LABEL: func.func @test_no_fold_cc_copy
+// CHECK-NOT: bufferization.materialize_in_destination
+// CHECK: %[[CC_SRC:.*]] = bufferization.to_buffer %arg0 : tensor<16x64xf16> to memref<16x64xf16>
+// CHECK-NEXT: hivm.hir.copy ins(%[[CC_SRC]] : memref<16x64xf16>) outs(%arg1 : memref<16x64xf16, #hivm.address_space<cc>>)
+// CHECK-NOT: bufferization.materialize_in_destination
+func.func @test_no_fold_cc_copy(
+    %t: tensor<16x64xf16>, %dst: memref<16x64xf16, #hivm.address_space<cc>>) {
+  %m = bufferization.to_buffer %t : tensor<16x64xf16> to memref<16x64xf16>
+  hivm.hir.copy ins(%m : memref<16x64xf16>)
+                outs(%dst : memref<16x64xf16, #hivm.address_space<cc>>)
+  return
+}
+
+// CHECK-LABEL: func.func @test_no_fold_cbuf_copy
+// CHECK-NOT: bufferization.materialize_in_destination
+// CHECK: %[[CBUF_SRC:.*]] = bufferization.to_buffer %arg0 : tensor<16x64xf16> to memref<16x64xf16>
+// CHECK-NEXT: hivm.hir.copy ins(%[[CBUF_SRC]] : memref<16x64xf16>) outs(%arg1 : memref<16x64xf16, #hivm.address_space<cbuf>>)
+// CHECK-NOT: bufferization.materialize_in_destination
+func.func @test_no_fold_cbuf_copy(
+    %t: tensor<16x64xf16>, %dst: memref<16x64xf16, #hivm.address_space<cbuf>>) {
+  %m = bufferization.to_buffer %t : tensor<16x64xf16> to memref<16x64xf16>
+  hivm.hir.copy ins(%m : memref<16x64xf16>)
+                outs(%dst : memref<16x64xf16, #hivm.address_space<cbuf>>)
   return
 }
 
