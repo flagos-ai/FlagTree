@@ -4798,6 +4798,28 @@ static bool isDuplicableLoadInEncoding(Operation *op, Attribute encoding,
   if (elemsPerThread * elementType.getIntOrFloatBitWidth() > 128)
     return false;
 
+#ifdef __PPU__
+  // A coalesced load retagged into an MMA (slice) encoding can replicate the
+  // value across lanes/warps. For a row vector of length N this can turn one
+  // coalesced load per lane into many scalar loads per thread (conv_tbc bias:
+  // 1x vmem.ld.b16 -> 16x vmem.ld.b16 plus vldcnt waits). Keep the load's own
+  // layout and the cheap convert instead. Only reject when the target actually
+  // inflates the per-thread footprint above both the source and the ideal
+  // distribution; layouts that merely redistribute the same elements are left
+  // alone.
+  bool targetMma = isa<MmaEncodingTrait>(encoding) || isMmaSliceEncoding(encoding);
+  if (targetMma) {
+    auto targetType = resultType.cloneWithEncoding(encoding);
+    int64_t basePerThread = getTotalElemsPerThread(resultType);
+    int64_t newPerThread = getTotalElemsPerThread(targetType);
+    int64_t idealPerThread =
+        std::max<int64_t>(1, llvm::divideCeil(resultType.getNumElements(),
+                                             numThreads));
+    if (newPerThread > basePerThread && newPerThread > idealPerThread * 2)
+      return false;
+  }
+#endif // __PPU__
+
   // The consumer encoding may replicate the value across warps with many
   // elements per thread. A loop-resident load pays that footprint every
   // iteration (where the convert's smem broadcast is cheaper), so cap it.
