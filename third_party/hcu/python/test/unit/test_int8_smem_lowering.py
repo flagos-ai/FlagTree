@@ -452,7 +452,7 @@ module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.tar
     compiled = _compile_and_run_ttgir(ttgir, (pad_in, pad_out, inp, out))
     assert torch.equal(pad_out.cpu(), pad_in.cpu())
     assert torch.equal(out.cpu(), inp.cpu()), f"mismatches={(out != inp).sum().item()}"
-    assert ("llvm.amdgcn.perm" in compiled.asm["llir"]) == expect_packed
+    assert ("llvm.amdgcn.perm" in compiled.asm["llir"]) == (expect_packed and arch.split(":")[0] == "gfx936")
 
 
 def test_int8_mls_shared_local_load_skips_matrix_matcher():
@@ -778,6 +778,7 @@ module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.tar
 @pytest.mark.parametrize("target_arch,expect_packed", [
     ("gfx936", True),
     ("gfx928", False),
+    ("gfx938", False),
     ("gfx92a", False),
     ("gfx908", False),
 ])
