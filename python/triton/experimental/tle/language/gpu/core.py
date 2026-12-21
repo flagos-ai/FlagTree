@@ -148,8 +148,9 @@ class range(_tl_range):
     """
     FlagTree/TLE extension of :func:`triton.language.range`.
 
-    Behaves exactly like ``tl.range`` but adds the ``reorder`` hint, a TLE-specific
-    extension that is intentionally kept out of the upstream Triton primitive.
+    Behaves exactly like ``tl.range`` but adds the ``reorder`` and
+    ``loop_vectorize_factor`` hints, TLE-specific extensions that are intentionally
+    kept out of the upstream Triton primitive.
 
     :param reorder: Only takes effect together with ``loop_unroll_factor``; instructs the
         FlagTree ``reorder-loop-loads`` optimization to issue the loads of later unrolled
@@ -171,14 +172,30 @@ class range(_tl_range):
         Requires a FlagTree build with ``__FLAGTREE_REORDER_LOOP_LOADS__`` enabled;
         ``FLAGTREE_REORDER_LOOP_LOADS=0`` (``knobs.language.reorder_loop_loads``)
         drops the hint at run time.
-    :type reorder: bool or int
+    :type reorder: bool
+
+    :param loop_vectorize_factor: Number of independent iterations to vectorize
+        together. Must be a compile-time integer and a positive power of two.
+
+        When vectorization produces a vector loop and a scalar tail, both inherit
+        ``loop_unroll_factor`` and ``reorder``. With ``loop_unroll_factor=k`` and
+        ``reorder=True``, load reordering in the vector loop covers ``k`` vector
+        groups, corresponding to ``k * loop_vectorize_factor`` original iterations.
+        In the scalar tail, ``k`` still counts original iterations.
     """
 
     def __init__(self, arg1, arg2=None, step=None, num_stages=None, loop_unroll_factor=None,
                  disallow_acc_multi_buffer=False, flatten=False, warp_specialize=False, disable_licm=False,
-                 reorder=False):
+                 reorder=False, loop_vectorize_factor=None):
+        factor = tl._unwrap_if_constexpr(loop_vectorize_factor)
+        if factor is not None:
+            if isinstance(factor, bool) or not isinstance(factor, int):
+                raise ValueError("loop_vectorize_factor must be a compile-time integer")
+            if factor <= 0 or factor & (factor - 1):
+                raise ValueError("loop_vectorize_factor must be a positive power of two")
         super().__init__(arg1, arg2, step, num_stages, loop_unroll_factor, disallow_acc_multi_buffer, flatten,
                          warp_specialize, disable_licm)
+        self.loop_vectorize_factor = loop_vectorize_factor
         reorder = tl._unwrap_if_constexpr(reorder)
         if not (isinstance(reorder, builtins.bool) or (isinstance(reorder, builtins.int) and reorder >= 1)):
             raise ValueError(f"tle.range: reorder must be a bool or an int >= 1, got {reorder!r}")
@@ -588,10 +605,13 @@ def alloc(
             _semantic.builder, unwrapped_shape))
         if use_mthreads_buffer:
             mthreads_buffer.validate_shape(unwrapped_shape)
-        # A plain linear MemDesc describes a physical arena, not a logical
-        # matrix. Its byte extent need not fit a ranked register tensor.
-        physical_buffer = (len(unwrapped_shape) == 1 and not nv_mma_shared_layout) or (isinstance(
-            layout, tle.shared_layout) and all(dim & (dim - 1) == 0 for dim in unwrapped_shape[1:]))
+        # Linear arenas and higher-rank staging buffers use physical MemDescs.
+        # Preserve their leading extent under both automatic and explicit shared layouts.
+        automatic_staging_layout = storage is tle.smem and layout is None and len(unwrapped_shape) > 3
+        physical_layout = isinstance(layout, tle.shared_layout) or automatic_staging_layout
+        power_of_two_payload = all(dim & (dim - 1) == 0 for dim in unwrapped_shape[1:])
+        physical_buffer = ((len(unwrapped_shape) == 1 and not nv_mma_shared_layout)
+                           or (physical_layout and power_of_two_payload))
         non_power_payload_axes = ([] if use_mthreads_buffer or physical_buffer else
                                   [axis for axis, dim in enumerate(payload_shape, payload_offset) if dim & (dim - 1)])
         if len(non_power_payload_axes) > 1:
@@ -680,6 +700,14 @@ def alloc(
             # Use provided layout
             layout_handle = layout.to_ir(_semantic.builder)
 
+        alignment_attr = None
+        if alignment_bytes is not None:
+            # NVMMA's largest swizzle period is 1024 B; ordinary Swizzled
+            # layouts require 16 B. An explicit arena requirement is a
+            # lower bound, never an override that weakens either layout.
+            layout_alignment = 1024 if isinstance(layout, tle.nv_mma_shared_layout) else 16
+            alignment_attr = _semantic.builder.get_int32_attr(max(alignment_bytes, layout_alignment))
+
         if tle_semantic.COMMON_IR_ENABLED and alias is None:
             buffer = tle_semantic.alloc(
                 unwrapped_shape,
@@ -690,6 +718,8 @@ def alloc(
                 init_value,
                 _semantic,
             )
+            if alignment_attr is not None:
+                buffer.handle.set_attr("alignment", alignment_attr)
             if metax_auto_shared_layout:
                 buffer.handle.set_attr("metax.auto_shared_layout", _semantic.builder.get_unit_attr())
             if mthreads_auto_sqmma_shared_layout:
@@ -734,13 +764,8 @@ def alloc(
                             value = _semantic.reshape(value, storage_shape[1:], False)
                         slot = buffer.slot(stage, _semantic=_semantic)
                         _semantic.builder.create_local_store(slot.handle, value.handle)
-            if alignment_bytes is not None:
-                # NVMMA's largest swizzle period is 1024 B; ordinary Swizzled
-                # layouts require 16 B. An explicit arena requirement is a
-                # lower bound, never an override that weakens either layout.
-                layout_alignment = 1024 if isinstance(layout, tle.nv_mma_shared_layout) else 16
-                tensor_handle.set_attr("alignment",
-                                       _semantic.builder.get_int32_attr(max(alignment_bytes, layout_alignment)))
+            if alignment_attr is not None:
+                tensor_handle.set_attr("alignment", alignment_attr)
             if mthreads_auto_sqmma_shared_layout and alias is None:
                 mthreads_wgmma.mark_auto_shared_layout(_semantic.builder, tensor_handle)
             if hcu_auto_shared_layout and alias is None:
@@ -914,7 +939,18 @@ def alloc_barriers(
     _semantic: TLESemantic | None = None,
     _generator=None,
 ) -> tle.barrier:
-    """Allocate a TLE GPU barrier array."""
+    """Allocate a TLE GPU barrier array.
+
+    A barrier with ``init=PENDING`` and no ``expect_bytes`` can be used as a
+    hardware named barrier (``barrier_wait``/``barrier_arrive`` without
+    ``phaseIdx``); ``init=READY`` or ``expect_bytes`` select the mbarrier
+    forms.
+
+    PPU: only the named form exists. The compiler rejects a phased
+    ``barrier_wait``/``barrier_arrive``, and a barrier allocated with
+    ``init=READY`` or ``expect_bytes`` cannot be used as a named one. See
+    ``barrier_wait`` for what a named barrier orders on PPU.
+    """
     _mark_wgmma_user_promise(_semantic, _generator)
 
     num_barriers = _require_barrier_int(num_barriers, "num_barriers")
@@ -963,7 +999,7 @@ def alloc_barrier(
     _semantic: TLESemantic | None = None,
     _generator=None,
 ) -> tle.barrier:
-    """Allocate a single TLE GPU barrier."""
+    """Allocate a single TLE GPU barrier; see ``alloc_barriers``."""
     return alloc_barriers(
         1,
         arrive_count,
@@ -976,7 +1012,19 @@ def alloc_barrier(
 
 @tl.builtin
 def barrier_wait(barr, phaseIdx=None, _semantic: TLESemantic | None = None, _generator=None) -> None:
-    """Wait on a TLE GPU barrier slot."""
+    """Wait on a TLE GPU barrier slot.
+
+    Without ``phaseIdx`` the slot is a hardware named barrier (``bar.sync`` on
+    NVIDIA); with ``phaseIdx`` it is an mbarrier.
+
+    PPU: only the named form exists, and it orders shared memory between the
+    warp groups, not global memory (``bar.sync`` orders both): the arriving
+    warps drain their shared-memory accesses before signalling, their global
+    stores may still be in flight when the wait returns. Data handed to
+    another group through global memory must be ordered by the kernel, for
+    example with ``tl.debug_barrier()`` in the writing group before it
+    arrives, which drains that group's global accesses.
+    """
     slot = _barrier_slot(barr, _semantic)
     if phaseIdx is None:
         if slot.expect_bytes is not None:
@@ -998,7 +1046,15 @@ def barrier_wait(barr, phaseIdx=None, _semantic: TLESemantic | None = None, _gen
 
 @tl.builtin
 def barrier_arrive(barr, arrive_count=1, phaseIdx=None, _semantic: TLESemantic | None = None, _generator=None) -> None:
-    """Arrive on a TLE GPU barrier slot."""
+    """Arrive on a TLE GPU barrier slot.
+
+    Without ``phaseIdx`` the slot is a hardware named barrier (``bar.arrive``
+    on NVIDIA); with ``phaseIdx`` it is an mbarrier.
+
+    PPU: only the named form exists, and it publishes the arriving warps'
+    shared-memory accesses only, not their global stores; see
+    ``barrier_wait`` for how to order data handed over through global memory.
+    """
     slot = _barrier_slot(barr, _semantic)
     arrive_count = _require_barrier_int(arrive_count, "arrive_count")
     if arrive_count <= 0:

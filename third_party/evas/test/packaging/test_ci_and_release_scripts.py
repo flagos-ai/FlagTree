@@ -302,3 +302,47 @@ def test_verify_release_rejects_unstripped_real_compiled_so(tmp_path):
     )
     assert result.returncode != 0
     assert "was not stripped" in result.stdout
+
+
+def test_verify_release_accepts_stripped_so_with_rodata_debug_strings(tmp_path):
+    compiler = shutil.which("cc")
+    strip_bin = shutil.which("strip")
+    if not compiler or not strip_bin:
+        pytest.skip("Requires host C compiler and strip")
+    src = tmp_path / "llvm_like.c"
+    # Mirrors statically linked LLVM DWARF diagnostic literals inside .rodata.
+    src.write_text('const char *probe_msg(void) { return "Verifying .debug_info .debug_line .debug_abbrev"; }\n')
+    so = tmp_path / "libllvm_like.so"
+    subprocess.run([compiler, "-g", "-shared", "-fPIC", str(src), "-o", str(so)], check=True)
+    unstripped_dir = tmp_path / "unstripped"
+    unstripped_dir.mkdir()
+    unstripped_wheel = _build_synthetic_evas_wheel(unstripped_dir, so_payload=so.read_bytes())
+    res_unstripped = run(
+        "bash",
+        str(RELEASE_SCRIPT),
+        "--wheel",
+        str(unstripped_wheel),
+        "--python",
+        sys.executable,
+        "--skip-frontend-smoke",
+    )
+    assert res_unstripped.returncode != 0
+    assert "was not stripped" in res_unstripped.stdout
+
+    subprocess.run([strip_bin, "--strip-debug", str(so)], check=True)
+    stripped_bytes = so.read_bytes()
+    assert b".debug_info" in stripped_bytes
+    stripped_dir = tmp_path / "stripped"
+    stripped_dir.mkdir()
+    stripped_wheel = _build_synthetic_evas_wheel(stripped_dir, so_payload=stripped_bytes)
+    res_stripped = run(
+        "bash",
+        str(RELEASE_SCRIPT),
+        "--wheel",
+        str(stripped_wheel),
+        "--python",
+        sys.executable,
+        "--skip-frontend-smoke",
+    )
+    assert res_stripped.returncode == 0, res_stripped.stdout
+    assert "Stage 1 passed" in res_stripped.stdout

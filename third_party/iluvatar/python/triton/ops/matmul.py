@@ -337,6 +337,13 @@ class _matmul(torch.autograd.Function):
             a = _pad_operand_for_sme(a)
             b = _pad_operand_for_sme(b)
 
+        if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor) and \
+                a.dtype == torch.float8_e4m3fn and b.dtype == torch.float8_e4m3fn:
+            from .fp8_matmul import gluon_fp8_mm
+            out = gluon_fp8_mm(a, b, acc_dtype, input_precision, fp8_fast_accum, output_dtype)
+            if out is not None:
+                return out
+
         # common type between a and b
         ab_dtype = get_higher_dtype(a.dtype, b.dtype)
 
