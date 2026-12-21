@@ -22,6 +22,7 @@
  */
 
 #include "tle/utils/include/Protocol.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "tle/dialect/include/IR/Dialect.h"
@@ -80,10 +81,31 @@ Protocol::Result Pointer::apply(TritonOpBuilder &builder, TypeRange &tgts,
 
 } // namespace signature
 
+static LogicalResult
+collectStructFields(LLVM::LLVMStructType type,
+                    SmallVectorImpl<int64_t> &curPath,
+                    SmallVectorImpl<Type> &fields,
+                    SmallVectorImpl<SmallVector<int64_t>> &paths) {
+  if (type.isOpaque())
+    return failure();
+  for (auto [index, field] : llvm::enumerate(type.getBody())) {
+    curPath.push_back(index);
+    if (auto nested = dyn_cast<LLVM::LLVMStructType>(field)) {
+      if (failed(collectStructFields(nested, curPath, fields, paths)))
+        return failure();
+    } else {
+      fields.push_back(field);
+      paths.emplace_back(curPath.begin(), curPath.end());
+    }
+    curPath.pop_back();
+  }
+  return success();
+}
+
 Protocol::Result ret::LLVMStructure::apply(TritonOpBuilder &builder,
                                            TypeRange &tgts,
                                            TypedValue<Source> src) {
-  if (tgts.empty() || src.getType().isOpaque())
+  if (tgts.empty())
     return failure();
 
   Type tgt = tgts.front();
@@ -95,19 +117,36 @@ Protocol::Result ret::LLVMStructure::apply(TritonOpBuilder &builder,
   else
     return failure();
 
-  ArrayRef<Type> fields = src.getType().getBody();
+  SmallVector<Type, 5> fields;
+  SmallVector<SmallVector<int64_t>, 5> paths;
+  SmallVector<int64_t> path;
+  if (failed(collectStructFields(src.getType(), path, fields, paths)))
+    return failure();
+
   if (fields.size() != 5 || !isa<LLVM::LLVMPointerType>(fields[0]) ||
       !isa<LLVM::LLVMPointerType>(fields[1]) || !fields[2].isInteger(64))
     return failure();
-  for (Type field : fields.take_back(2)) {
+  for (Type field : ArrayRef<Type>(fields).take_back(2)) {
     auto array = dyn_cast<LLVM::LLVMArrayType>(field);
     if (!array || !array.getElementType().isInteger(64) ||
         array.getNumElements() != rank)
       return failure();
   }
 
+  Value descriptor = src;
+  if (src.getType().getBody() != ArrayRef<Type>(fields)) {
+    auto flatType = LLVM::LLVMStructType::getLiteral(src.getContext(), fields);
+    descriptor = builder.create<LLVM::PoisonOp>(flatType);
+    int64_t index = 0;
+    for (const auto &indices : paths) {
+      Value field = builder.create<LLVM::ExtractValueOp>(src, indices);
+      descriptor = builder.create<LLVM::InsertValueOp>(
+          flatType, descriptor, field, ArrayRef<int64_t>{index++});
+    }
+  }
+
   tgts = tgts.drop_front();
-  return SmallVector<Value>{builder.create<PackOp>(tgt, src)};
+  return SmallVector<Value>{builder.create<PackOp>(tgt, descriptor)};
 }
 
 } // namespace mlir::triton::tle::protocol
