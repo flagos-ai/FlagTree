@@ -37,6 +37,7 @@
 #include <limits>
 #include <optional>
 
+#include "tle/dialect/include/IR/NamedBarrierIds.h"
 #include "tle/dialect/include/IR/VerifyUtils.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
@@ -524,7 +525,6 @@ verifyBarrierMemDesc(Operation *op, triton::gpu::MemDescType type, bool array) {
 static LogicalResult verifyBarrierBackend(Operation *op, StringRef backend,
                                           bool hasPhase, int64_t namedId,
                                           int64_t namedNumThreads) {
-  static constexpr int64_t kFirstVirtualNamedBarrierId = 16;
   if (backend == "mbarrier") {
     if (!hasPhase)
       return op->emitOpError("mbarrier backend requires phase");
