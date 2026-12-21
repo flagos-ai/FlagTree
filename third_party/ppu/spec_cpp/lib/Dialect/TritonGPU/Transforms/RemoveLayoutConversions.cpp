@@ -2691,27 +2691,120 @@ bool LayoutPropagation::solveSmallComponents() {
   // load without going through that path. Reuse the existing real-contiguity
   // and memory-order logic instead of inventing a second load guard.
   auto proposalWidensLoadAccess = [&](const Proposal &proposal) {
+    auto narrowsAccess = [](RankedTensorType currentType,
+                            RankedTensorType targetType) {
+      if (!isBlockedOrBlockedSliceEncoding(currentType.getEncoding()) ||
+          !isBlockedOrBlockedSliceEncoding(targetType.getEncoding()))
+        return false;
+      SmallVector<unsigned> currentOrder = getOrderForMemory(currentType);
+      SmallVector<unsigned> targetOrder = getOrderForMemory(targetType);
+      int64_t currentContig = getContigAlongMemoryOrder(currentType);
+      int64_t targetContig = getContigAlongMemoryOrder(targetType);
+      return !currentOrder.empty() && !targetOrder.empty() &&
+             currentOrder.front() == targetOrder.front() &&
+             targetContig == 1 && targetContig < currentContig;
+    };
     for (auto &it : proposal) {
+      auto ptrType = dyn_cast<RankedTensorType>(it.first.getType());
+      if (!ptrType || !ptrType.getEncoding())
+        continue;
+      Attribute target = getProposalEncoding(proposal, it.first);
+      if (!target || target == ptrType.getEncoding())
+        continue;
+      RankedTensorType targetType = ptrType.cloneWithEncoding(target);
+      // Retagging a pointer/address tensor along the same fastest memory
+      // dimension so its per-thread vector run collapses to a scalar makes
+      // every load using that address chain scalarized. This can happen
+      // through loop-carried pointer args or async-copy address chains (packed
+      // int4 scales: f32 [1,4] -> [1,1], -9..-19%), so check the pointer
+      // layout itself in addition to direct load operands.
+      if (isa<triton::PointerType>(ptrType.getElementType()) &&
+          narrowsAccess(ptrType, targetType))
+        return true;
       for (Operation *user : it.first.getUsers()) {
-        auto loadOp = dyn_cast<LoadOp>(user);
-        if (!loadOp || loadOp.getPtr() != it.first)
+        if (auto loadOp = dyn_cast<LoadOp>(user);
+            loadOp && loadOp.getPtr() == it.first) {
+          SmallVector<unsigned> currentOrder = getOrderForMemory(ptrType);
+          SmallVector<unsigned> targetOrder = getOrderForMemory(targetType);
+          if (!currentOrder.empty() && !targetOrder.empty() &&
+              currentOrder.front() != targetOrder.front())
+            return true;
+          if (widensPastRealContiguity(axisInfoAnalysis, it.first,
+                                       ptrType.getElementType(), target))
+            return true;
+          if (narrowsAccess(ptrType, targetType))
+            return true;
           continue;
-        auto ptrType = dyn_cast<RankedTensorType>(it.first.getType());
-        if (!ptrType || !ptrType.getEncoding())
-          continue;
-        Attribute target = getProposalEncoding(proposal, it.first);
-        if (!target || target == ptrType.getEncoding())
-          continue;
-        SmallVector<unsigned> currentOrder = getOrderForMemory(ptrType);
-        SmallVector<unsigned> targetOrder =
-            getOrderForMemory(ptrType.cloneWithEncoding(target));
-        if (!currentOrder.empty() && !targetOrder.empty() &&
-            currentOrder.front() != targetOrder.front())
-          return true;
-        if (widensPastRealContiguity(axisInfoAnalysis, it.first,
-                                     ptrType.getElementType(), target))
+        }
+        // A small-component proposal can retag the address/mask chain of a
+        // coalesced async copy without touching the copy itself (the copy is a
+        // shared-memory consumer, not a LoadOp). Reject the same narrowing
+        // along the fastest memory dimension.
+        if (auto copyOp = dyn_cast<AsyncCopyGlobalToLocalOp>(user);
+            copyOp && copyOp.getSrc() == it.first &&
+            narrowsAccess(ptrType, targetType))
           return true;
       }
+    }
+    return false;
+  };
+
+  // A Phase 2 producer-side proposal can retag a convert result (and the
+  // broadcast/pointer chain above it) while stopping at the convert's source.
+  // If the source is a degenerate (size-1 dimension) blocked tensor and the
+  // target keeps the same fastest memory dimension but replicates per-thread
+  // elements beyond a full warp while dropping effective thread parallelism,
+  // the inner boundary convert stays in a different distributed layout and the
+  // rewrite creates fresh boundary converts at every broadcast on the chain
+  // (paged attention: four 1x64xi64 converts inside the masking loops, 2 -> 6
+  // total). Reject such a proposal; retagging the source as well or keeping
+  // the boundary convert is the safe choice.
+  auto proposalRetagsNestedDegenerateConvert = [&](const Proposal &proposal) {
+    for (auto &it : proposal) {
+      auto cvt = dyn_cast_or_null<ConvertLayoutOp>(it.first.getDefiningOp());
+      if (!cvt || proposal.count(cvt.getSrc()))
+        continue;
+      auto srcType = dyn_cast<RankedTensorType>(cvt.getSrc().getType());
+      if (!srcType || srcType.getRank() != 2)
+        continue;
+      bool hasUnitDim = false;
+      for (int64_t dim : srcType.getShape())
+        hasUnitDim |= (dim == 1);
+      if (!hasUnitDim)
+        continue;
+      Attribute srcEnc = srcType.getEncoding();
+      Attribute dstEnc = it.second;
+      auto srcBlocked = dyn_cast_or_null<BlockedEncodingAttr>(srcEnc);
+      auto dstBlocked = dyn_cast_or_null<BlockedEncodingAttr>(dstEnc);
+      if (!srcBlocked || !dstBlocked ||
+          srcBlocked.getOrder() != dstBlocked.getOrder())
+        continue;
+      // Increasing the per-thread tile on a size-1 dimension replicates the
+      // same value in registers (e.g. a 1x64 page-index vector retagged to a
+      // 2D layout with sizePerThread = [8, 1]). Combined with fewer threads on
+      // the non-unit dimension this turns the boundary convert into copies
+      // along every broadcast. Only reject the severe case where the retag
+      // multiplies the per-thread element count beyond a whole warp; smaller
+      // redistributions stay within the register tile and are benign (e.g.
+      // packed-int4/chunk-gated offset chains).
+      ArrayRef<unsigned> srcSPT = srcBlocked.getSizePerThread();
+      ArrayRef<unsigned> dstSPT = dstBlocked.getSizePerThread();
+      bool replicatesUnitDim = llvm::any_of(
+          llvm::seq<int64_t>(0, srcType.getRank()), [&](int64_t dim) {
+            return srcType.getShape()[dim] == 1 && dstSPT[dim] > srcSPT[dim];
+          });
+      if (!replicatesUnitDim)
+        continue;
+      RankedTensorType dstType = srcType.cloneWithEncoding(dstEnc);
+      int64_t warpThreads = 1;
+      for (unsigned threads : srcBlocked.getThreadsPerWarp())
+        warpThreads *= threads;
+      if (int64_t(getTotalElemsPerThread(dstType)) <=
+          warpThreads * int64_t(getTotalElemsPerThread(srcType)))
+        continue;
+      if (getStoreThreadParallelism(dstType) <
+          getStoreThreadParallelism(srcType))
+        return true;
     }
     return false;
   };
@@ -2816,6 +2909,8 @@ bool LayoutPropagation::solveSmallComponents() {
     if (proposalDecoalescesContiguousStore(proposal))
       return false;
     if (proposalWidensLoadAccess(proposal))
+      return false;
+    if (proposalRetagsNestedDegenerateConvert(proposal))
       return false;
 
 #ifdef __PPU__
@@ -6180,6 +6275,52 @@ void hoistConvert(ModuleOp module) {
 }
 } // namespace
 
+#ifdef __FLAGTREE_RLC_ENHANCE__
+// A loop that advances pointer iter args, updates a multi-dimensional state
+// tensor, and reduces it inside the loop (recurrent-style elementwise kernels)
+// is sensitive to layout splits: cost-based resolution can pick
+// reduce-friendly and update-friendly layouts for the same loop-carried state,
+// and backward remat then duplicates the loop-carried value per layout
+// (small-T recurrent: 7 -> 9 loop args, duplicated state arithmetic,
+// -62%/-80%). If such a loop exists in a dot-free function, keep the function
+// on the legacy resolution (identical to enabling no Phase 1a extensions)
+// instead of splitting state.
+static bool functionHasLoopCarriedStateReduce(FuncOp func) {
+  bool hasDot = false;
+  func.walk([&](Operation *op) {
+    if (isa<DotOp, DotScaledOp, nvidia_gpu::WarpGroupDotOp>(op))
+      hasDot = true;
+  });
+  if (hasDot)
+    return false;
+  bool found = false;
+  func.walk([&](scf::ForOp forOp) {
+    if (found)
+      return;
+    bool hasNonPtr2D = false;
+    bool hasPtr = false;
+    for (Value arg : forOp.getRegionIterArgs()) {
+      auto ty = dyn_cast<RankedTensorType>(arg.getType());
+      if (!ty)
+        continue;
+      if (isa<triton::PointerType>(ty.getElementType())) {
+        hasPtr = true;
+      } else if (ty.getRank() == 2 && ty.getDimSize(0) > 1 &&
+                 ty.getDimSize(1) > 1) {
+        hasNonPtr2D = true;
+      }
+    }
+    if (!hasNonPtr2D || !hasPtr)
+      return;
+    bool hasReduce = false;
+    forOp.getBody()->walk([&](ReduceOp) { hasReduce = true; });
+    if (hasReduce)
+      found = true;
+  });
+  return found;
+}
+#endif // __FLAGTREE_RLC_ENHANCE__
+
 class TritonGPURemoveLayoutConversionsPass
     : public impl::TritonGPURemoveLayoutConversionsBase<
           TritonGPURemoveLayoutConversionsPass> {
@@ -6239,8 +6380,12 @@ public:
         axisInfoAnalysis ? &*axisInfoAnalysis : nullptr;
     m.walk([costBased, backwardProp, smallComponentSolving,
             axisInfo](FuncOp funcOp) {
-      LayoutPropagation layoutPropagation(funcOp, costBased, backwardProp,
-                                          smallComponentSolving, axisInfo);
+      bool fallback = functionHasLoopCarriedStateReduce(funcOp);
+      bool useCost = costBased && !fallback;
+      bool useBwd = backwardProp && !fallback;
+      bool useSmall = smallComponentSolving && !fallback;
+      LayoutPropagation layoutPropagation(funcOp, useCost, useBwd, useSmall,
+                                          axisInfo);
 #else  // __FLAGTREE_RLC_ENHANCE__
     // 1. Propagate layout forward starting from "anchor" ops.
     m.walk([](FuncOp funcOp) {
@@ -6249,10 +6394,12 @@ public:
       layoutPropagation.initAnchorLayout();
       layoutPropagation.propagateLayout();
 #ifdef __FLAGTREE_RLC_ENHANCE__
-      if (layoutPropagation.propagateLayoutBackward())
-        layoutPropagation.propagateLayout();
-      if (layoutPropagation.solveSmallComponents())
-        layoutPropagation.propagateLayout();
+      if (!fallback) {
+        if (layoutPropagation.propagateLayoutBackward())
+          layoutPropagation.propagateLayout();
+        if (layoutPropagation.solveSmallComponents())
+          layoutPropagation.propagateLayout();
+      }
 #endif // __FLAGTREE_RLC_ENHANCE__
       layoutPropagation.resolveConflicts();
       layoutPropagation.rewrite();
