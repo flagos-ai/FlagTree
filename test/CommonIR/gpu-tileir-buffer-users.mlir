@@ -53,6 +53,37 @@ module {
     tt.return
   }
 
+  // CHECK-LABEL: tt.func private @forward_descriptor
+  // CHECK-SAME: -> !ttg.memdesc<16xf32, #shared, #smem, mutable>
+  // CHECK: tt.return %{{[^ ]+}} : !ttg.memdesc<16xf32,
+  tt.func private @forward_descriptor(%buf: !tile.buf<[16], f32, shared>) -> !tile.buf<[16], f32, shared> attributes {noinline = true} {
+    tt.return %buf : !tile.buf<[16], f32, shared>
+  }
+
+  // CHECK-LABEL: tt.func public @branch_and_iterate
+  // CHECK: tt.call @forward_descriptor
+  // CHECK: scf.if {{.*}} -> (!ttg.memdesc<16xf32,
+  // CHECK: scf.for {{.*}} -> (!ttg.memdesc<16xf32,
+  // CHECK: tt.call @consume_slot
+  tt.func public @branch_and_iterate(%cond: i1, %trips: index) {
+    %a = tile.alloc {space = 7 : i64, tle.gpu_layout = #shared} : <[16], f32, shared>
+    %b = tile.alloc {space = 7 : i64, tle.gpu_layout = #shared} : <[16], f32, shared>
+    %returned = tt.call @forward_descriptor(%a) : (!tile.buf<[16], f32, shared>) -> !tile.buf<[16], f32, shared>
+    %choice = scf.if %cond -> (!tile.buf<[16], f32, shared>) {
+      scf.yield %returned : !tile.buf<[16], f32, shared>
+    } else {
+      scf.yield %b : !tile.buf<[16], f32, shared>
+    }
+    %zero = arith.constant 0 : index
+    %one = arith.constant 1 : index
+    %result = scf.for %i = %zero to %trips step %one iter_args(%slot = %choice) -> (!tile.buf<[16], f32, shared>) {
+      tt.call @consume_slot(%slot) : (!tile.buf<[16], f32, shared>) -> ()
+      scf.yield %a : !tile.buf<[16], f32, shared>
+    }
+    tt.call @consume_slot(%result) : (!tile.buf<[16], f32, shared>) -> ()
+    tt.return
+  }
+
   // CHECK-LABEL: tt.func public @alias_view
   // CHECK: %[[BASE:.*]] = ttg.local_alloc
   // CHECK-NOT: ttg.local_alloc

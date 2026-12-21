@@ -35,6 +35,11 @@ namespace mlir::triton::tle {
 inline constexpr llvm::StringLiteral
     kTleLocalPointerAsyncStoreAttr("tle.local_ptr_async_store");
 
+// An ordinary descriptor store created from a CommonIR buffer. Native TTGIR
+// stores are outside the CommonIR direct-copy policy.
+inline constexpr llvm::StringLiteral
+    kTleCommonIRDescriptorStoreAttr("tle.commonir_descriptor_store");
+
 // Marks async copies requested explicitly through tle.gpu.copy(...,
 // is_async=True). These copies are a compiler/user schedule contract, so the
 // invalid-copy legalization pass must reject them instead of silently
