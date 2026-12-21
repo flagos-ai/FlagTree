@@ -1,8 +1,9 @@
 #include <stdint.h>
+#include <tle_raw.hpp>
 
 __attribute__((device, always_inline)) void
-add_fragment(float *x, int64_t x_size, float *y, int64_t y_size) {
-  for (int64_t i = 0; i < x_size; i++) {
+add_fragment(tle_raw::Fragment<float> x, tle_raw::Fragment<const float> y) {
+  for (int64_t i = 0; i < x.size; i++) {
     x[i] += y[i];
   }
 }

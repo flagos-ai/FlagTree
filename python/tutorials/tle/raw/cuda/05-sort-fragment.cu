@@ -1,11 +1,10 @@
 #include <cub/block/block_radix_sort.cuh>
 #include <stdint.h>
 
-namespace {
+#include <tle_raw.hpp>
 
-__attribute__((device, always_inline)) void radix_rank_8x2048_precomputed(
-    uint16_t (&digits_fragment)[8],
-
+__attribute__((device, always_inline)) void RadixRank8x2048Precomputed(
+    tle_raw::Fragment<const uint16_t> digits,
     __attribute__((address_space(1))) const uint16_t *input,
     __attribute__((address_space(1))) const int32_t *input_indices,
 
@@ -27,19 +26,21 @@ __attribute__((device, always_inline)) void radix_rank_8x2048_precomputed(
   __shared__ uint32_t bin_starts[radix_bins];
   __shared__ uint32_t global_bin_starts[radix_bins];
   __shared__ uint16_t thread_last_digit[block_threads];
+  uint16_t thread_digits[items_per_thread];
   int source_cols[items_per_thread];
 
 #pragma unroll
   for (int item = 0; item < items_per_thread; ++item) {
     const int local = static_cast<int>(threadIdx.x) * items_per_thread + item;
+    thread_digits[item] = digits[item];
     source_cols[item] = local;
   }
 
-  BlockSort(temp_storage).Sort(digits_fragment, source_cols, 0, radix_bits);
+  BlockSort(temp_storage).Sort(thread_digits, source_cols, 0, radix_bits);
   __syncthreads();
 
   bin_starts[threadIdx.x] = static_cast<uint32_t>(valid_count);
-  thread_last_digit[threadIdx.x] = digits_fragment[items_per_thread - 1];
+  thread_last_digit[threadIdx.x] = thread_digits[items_per_thread - 1];
   const int64_t offset =
       (static_cast<int64_t>(row) * tiles + tile) * radix_bins +
       static_cast<int>(threadIdx.x);
@@ -50,12 +51,12 @@ __attribute__((device, always_inline)) void radix_rank_8x2048_precomputed(
   for (int item = 0; item < items_per_thread; ++item) {
     const int local = static_cast<int>(threadIdx.x) * items_per_thread + item;
     if (local < valid_count) {
-      const uint16_t digit = digits_fragment[item];
+      const uint16_t digit = thread_digits[item];
       bool starts_bin = local == 0;
       if (!starts_bin) {
         const uint16_t previous_digit =
             item == 0 ? thread_last_digit[static_cast<int>(threadIdx.x) - 1]
-                      : digits_fragment[item - 1];
+                      : thread_digits[item - 1];
         starts_bin = digit != previous_digit;
       }
       if (starts_bin) {
@@ -69,7 +70,7 @@ __attribute__((device, always_inline)) void radix_rank_8x2048_precomputed(
   for (int item = 0; item < items_per_thread; ++item) {
     const int local = static_cast<int>(threadIdx.x) * items_per_thread + item;
     if (local < valid_count) {
-      const int digit = static_cast<int>(digits_fragment[item]);
+      const int digit = static_cast<int>(thread_digits[item]);
       const uint32_t local_rank =
           static_cast<uint32_t>(local) - bin_starts[digit];
       const int output_col =
@@ -91,49 +92,15 @@ __attribute__((device, always_inline)) void radix_rank_8x2048_precomputed(
   __syncthreads();
 }
 
-__attribute__((device, always_inline)) void radix_histogram_digits_8x2048(
-    uint16_t *digits_fragment, bool *mask_fragment, int64_t fragment_size,
-    __attribute__((address_space(3))) uint32_t *counts, int64_t counts_stride) {
-  counts[static_cast<int64_t>(threadIdx.x) * counts_stride] = 0;
+__attribute__((device, always_inline)) void
+RadixHistogramDigits8x2048(tle_raw::Fragment<const uint16_t> digits,
+                           tle_raw::Fragment<const bool> mask,
+                           tle_raw::StridedBuffer<1, uint32_t> counts) {
+  counts.at(threadIdx.x) = 0;
   __syncthreads();
-  for (unsigned i = 0; i < fragment_size; i++) {
-    if (mask_fragment[i]) {
-      atomicAdd((uint32_t *)(counts + counts_stride * digits_fragment[i]), 1u);
-    }
+  for (int64_t i = 0; i < mask.size; ++i) {
+    if (mask[i])
+      atomicAdd((uint32_t *)&counts.at(digits[i]), 1u);
   }
   __syncthreads();
-}
-
-} // namespace
-
-__attribute__((device, always_inline)) void RadixHistogramDigits8x2048(
-    uint16_t *digits_fragment, int64_t digits_fragment_size,
-    bool *mask_fragment, int64_t mask_fragment_size,
-    __attribute__((address_space(3))) uint32_t *counts_allocated,
-    __attribute__((address_space(3))) uint32_t *counts_aligned,
-    int64_t counts_offset, int64_t counts_size, int64_t counts_stride) {
-  (void)counts_allocated;
-  (void)counts_size;
-  (void)digits_fragment_size;
-  radix_histogram_digits_8x2048(digits_fragment, mask_fragment,
-                                mask_fragment_size,
-                                counts_aligned + counts_offset, counts_stride);
-}
-
-__attribute__((device, always_inline)) void RadixRank8x2048Precomputed(
-    uint16_t *digits_fragment, int64_t digits_fragment_size,
-    __attribute__((address_space(1))) const uint16_t *input,
-    __attribute__((address_space(1))) const int32_t *input_indices,
-    __attribute__((address_space(1))) uint16_t *output,
-    __attribute__((address_space(1))) int32_t *output_indices32,
-    __attribute__((address_space(1))) int64_t *output_indices64,
-    __attribute__((address_space(1))) const int32_t *tile_offsets, int row,
-    int tile, int n, int tiles, int valid_count, int first_pass,
-    int final_pass) {
-  // The 2048-element blocked layout gives each of the 256 threads eight items.
-  (void)digits_fragment_size;
-  radix_rank_8x2048_precomputed(
-      *reinterpret_cast<uint16_t(*)[8]>(digits_fragment), input, input_indices,
-      output, output_indices32, output_indices64, tile_offsets, row, tile, n,
-      tiles, valid_count, first_pass, final_pass);
 }

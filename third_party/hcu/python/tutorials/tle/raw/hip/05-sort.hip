@@ -1,11 +1,10 @@
 #include <hipcub/block/block_radix_sort.hpp>
 #include <stdint.h>
 
-namespace {
+#include <tle_raw.hpp>
 
-__device__ void radix_rank_8x2048_precomputed(
-    __attribute__((address_space(3))) uint16_t *digits, int64_t digits_offset,
-    int64_t digits_stride,
+__device__ void RadixRank8x2048Precomputed(
+    tle_raw::StridedBuffer<1, uint16_t> digits,
     __attribute__((address_space(1))) const uint16_t *input,
     __attribute__((address_space(1))) const int32_t *input_indices,
     __attribute__((address_space(1))) uint16_t *output,
@@ -31,7 +30,7 @@ __device__ void radix_rank_8x2048_precomputed(
 #pragma unroll
   for (int item = 0; item < items_per_thread; ++item) {
     const int local = static_cast<int>(threadIdx.x) * items_per_thread + item;
-    thread_digits[item] = digits[digits_offset + local * digits_stride];
+    thread_digits[item] = digits.at(local);
     source_cols[item] = local;
   }
 
@@ -91,22 +90,12 @@ __device__ void radix_rank_8x2048_precomputed(
   __syncthreads();
 }
 
-} // namespace
-
 // Fine-grained replacement for Triton's tl.histogram. Loading, ordered-key
 // conversion, digit extraction, and the final global store stay in Triton.
-__device__ void RadixHistogramDigits8x2048(
-    __attribute__((address_space(3))) const uint16_t *digits_allocated,
-    __attribute__((address_space(3))) const uint16_t *digits_aligned,
-    int64_t digits_offset, int64_t digits_size, int64_t digits_stride,
-    __attribute__((address_space(3))) int32_t *counts_allocated,
-    __attribute__((address_space(3))) int32_t *counts_aligned,
-    int64_t counts_offset, int64_t counts_size, int64_t counts_stride,
-    int valid_count) {
-  (void)digits_allocated;
-  (void)digits_size;
-  (void)counts_allocated;
-  (void)counts_size;
+__device__ void
+RadixHistogramDigits8x2048(tle_raw::StridedBuffer<1, const uint16_t> digits,
+                           tle_raw::StridedBuffer<1, int32_t> counts,
+                           int valid_count) {
   constexpr int items_per_thread = 8;
   constexpr int radix_bins = 256;
 
@@ -118,35 +107,12 @@ __device__ void RadixHistogramDigits8x2048(
   for (int item = 0; item < items_per_thread; ++item) {
     const int local = static_cast<int>(threadIdx.x) * items_per_thread + item;
     if (local < valid_count) {
-      const uint16_t digit =
-          digits_aligned[digits_offset + local * digits_stride];
+      const uint16_t digit = digits.at(local);
       atomicAdd(histogram + static_cast<int>(digit), 1u);
     }
   }
   __syncthreads();
 
-  counts_aligned[counts_offset +
-                 static_cast<int64_t>(threadIdx.x) * counts_stride] =
-      static_cast<int32_t>(histogram[threadIdx.x]);
+  counts.at(threadIdx.x) = static_cast<int32_t>(histogram[threadIdx.x]);
   __syncthreads();
-}
-
-__device__ void RadixRank8x2048Precomputed(
-    __attribute__((address_space(3))) uint16_t *digits_allocated,
-    __attribute__((address_space(3))) uint16_t *digits_aligned,
-    int64_t digits_offset, int64_t digits_size, int64_t digits_stride,
-    __attribute__((address_space(1))) const uint16_t *input,
-    __attribute__((address_space(1))) const int32_t *input_indices,
-    __attribute__((address_space(1))) uint16_t *output,
-    __attribute__((address_space(1))) int32_t *output_indices32,
-    __attribute__((address_space(1))) int64_t *output_indices64,
-    __attribute__((address_space(1))) const int32_t *tile_offsets, int row,
-    int tile, int n, int tiles, int valid_count, int first_pass,
-    int final_pass) {
-  (void)digits_allocated;
-  (void)digits_size;
-  radix_rank_8x2048_precomputed(digits_aligned, digits_offset, digits_stride,
-                                input, input_indices, output, output_indices32,
-                                output_indices64, tile_offsets, row, tile, n,
-                                tiles, valid_count, first_pass, final_pass);
 }
