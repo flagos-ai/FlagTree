@@ -130,6 +130,20 @@ TritonGPUConversionTarget::TritonGPUConversionTarget(
 #ifdef __TLE__
   // flagtree tle raw
   addIllegalOp<triton::tle::SetLayoutOp>();
+  // Encoded types alone do not make an access legal. Its selected layout
+  // must agree with the entire pointer, mask, and data tuple.
+  addDynamicallyLegalOp<triton::LoadOp, triton::StoreOp>([&](Operation *op) {
+    if (op->hasAttr(kTleSelectedLoadEncoding) ||
+        !isDynamicallyLegal(op, typeConverter))
+      return false;
+    if (Attribute encoding = getTleExplicitMemoryEncoding(op))
+      for (Type type :
+           llvm::concat<Type>(op->getOperandTypes(), op->getResultTypes()))
+        if (auto tensor = dyn_cast<RankedTensorType>(type))
+          if (tensor.getEncoding() != encoding)
+            return false;
+    return true;
+  });
   // An explicit consumer layout can pre-encode a transpose result during
   // propagation. Encoded types alone do not make this view operation legal:
   // its result must still be inferred from the source and permutation.
@@ -138,6 +152,16 @@ TritonGPUConversionTarget::TritonGPUConversionTarget(
     Attribute resultEncoding = op.getType().getEncoding();
     return sourceEncoding && resultEncoding &&
            inferDstEncoding(op, sourceEncoding) == resultEncoding;
+  });
+  // A hinted reshape also has an intrinsic view layout. In particular,
+  // removing size-one dimensions need not preserve a SliceEncodingAttr.
+  addDynamicallyLegalOp<triton::ReshapeOp>([&](triton::ReshapeOp op) {
+    if (!isDynamicallyLegal(op, typeConverter))
+      return false;
+    if (op.getAllowReorder() || !getTleLayoutHint(op.getResult()))
+      return true;
+    return inferDstEncoding(op, op.getSrc().getType().getEncoding()) ==
+           op.getType().getEncoding();
   });
   // A shared computed index may require different slices at different uses.
   // Keep mismatched views illegal so conversion materializes each edge.
