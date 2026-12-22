@@ -25,7 +25,6 @@ from . import mthreads
 from .core import (
     range,
     alloc,
-    dot,
     alloc_barrier,
     alloc_barriers,
     barrier_arrive,
@@ -54,7 +53,6 @@ __all__ = [
     "mthreads",
     "range",
     "alloc",
-    "dot",
     "alloc_barrier",
     "alloc_barriers",
     "barrier_arrive",

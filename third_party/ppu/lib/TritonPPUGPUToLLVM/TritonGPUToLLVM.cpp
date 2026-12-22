@@ -292,17 +292,22 @@ struct ConvertTritonGPUToLLVMPPU
     // function
     initSharedMemory(typeConverter);
 #ifdef __TLE__
-    // [FLAGTREE-PPU-DOT-INLINE] `tt.dot` + `tt.ppu.dot_b_inline = W`: hand the
-    // B operand over as the memdesc and drop the `ttg.local_load` here, before
+    // [FLAGTREE-PPU-DOT-INLINE] `tt.dot` under the HGGCOptions.dot_b_inline
+    // module switch (window = kW): hand the B operand over as the memdesc and
+    // drop the `ttg.local_load` here, before
     // `applyPartialConversion` starts.  Doing it here is what makes the lazy B
     // reads possible: leaving the load alive as a "dynamically legal" op makes
     // the conversion driver materialise an orphan unrealized cast.
     {
       IRRewriter rewriter(context);
       SmallVector<triton::DotOp> inlineDots;
+      // The switch is module-level (HGGCOptions.dot_b_inline, default off);
+      // kW is the fixed conservative window flash_mla was validated with.
+      constexpr int kW = 4;
+      auto inlineOn = mod->getAttrOfType<BoolAttr>("ppu.dot_b_inline");
+      const bool inlineEnabled = inlineOn && inlineOn.getValue();
       mod.walk([&](triton::DotOp d) {
-        auto attr = d->getAttrOfType<IntegerAttr>("tt.ppu.dot_b_inline");
-        if (!attr || attr.getInt() <= 0 || !d.getB().hasOneUse())
+        if (!inlineEnabled || !d.getB().hasOneUse())
           return;
         auto load = d.getB().getDefiningOp<triton::gpu::LocalLoadOp>();
         if (!load)
@@ -316,6 +321,12 @@ struct ConvertTritonGPUToLLVMPPU
         auto bTy = dyn_cast<RankedTensorType>(load.getType());
         auto dTy = dyn_cast<RankedTensorType>(d.getType());
         if (!aTy || !bTy || !dTy)
+          return;
+        // Conservative scope guard: only WIDE B operands get the lazy window
+        // reads (the spill-prone P@V dots); narrow chained dots (e.g. the
+        // K==64 rope dot of flash_mla) keep their eager local_load, exactly
+        // matching the scope the original per-dot opt-in was validated with.
+        if (bTy.getShape()[1] < 128)
           return;
         bool supportedF32 =
             dTy.getElementType().isF32() &&
@@ -344,11 +355,10 @@ struct ConvertTritonGPUToLLVMPPU
       });
       for (auto d : inlineDots) {
         auto load = d.getB().getDefiningOp<triton::gpu::LocalLoadOp>();
-        auto attr = d->getAttrOfType<IntegerAttr>("tt.ppu.dot_b_inline");
         rewriter.setInsertionPoint(d);
         auto inlineDot = rewriter.create<mlir::triton::ppu_gpu::InlineDotOp>(
             d.getLoc(), d.getType(), d.getA(), load.getSrc(), d.getC(),
-            rewriter.getI32IntegerAttr(attr.getInt()),
+            rewriter.getI32IntegerAttr(kW),
             mlir::TypeAttr::get(load.getType()));
         rewriter.replaceOp(d, inlineDot.getResult());
         if (load->use_empty())

@@ -251,6 +251,17 @@ class HGGCOptions:
     # only when every copy is prefetched, "any" also when some copies are
     # synchronous, "off" disables the merge.
     pipeline_merge_loads: str = "all"
+    # AIU dot scheduling for flash_mla-style kernels (default off: a kernel
+    # only pays for these when it asks). dot_k_chunk splits wide rank-2 dots
+    # into K/C sub-dots so the staged AIU tile is read just-in-time between
+    # MMAs (SplitDotKChunk); dot_b_inline hands the PV B operand to the MMA
+    # loop as lazy per-window reads (InlineDotOp). Both patterns keep their
+    # conservative predicates, so non-AIU dots are never rewritten.
+    dot_k_chunk: int = 0   # 0 = off; otherwise the chunk width C (K % C == 0)
+    dot_b_inline: bool = False  # False = off
+    # Per-kernel override for the MMA warp tile, "" = off (heuristic), else a
+    # comma pair "M,N" applied to every eligible dot (flash_mla uses "4,4").
+    dot_mma_warps: str = ""
 
     def __post_init__(self):
         # begin flagtree pipeline enhance
@@ -258,6 +269,15 @@ class HGGCOptions:
             raise ValueError(f"pipeline_merge_loads must be 'off', 'all' or 'any', "
                              f"got {self.pipeline_merge_loads!r}")
         # end flagtree pipeline enhance
+        if self.dot_k_chunk < 0:
+            raise ValueError(f"dot_k_chunk must be >= 0 (0 = off), "
+                             f"got {self.dot_k_chunk!r}")
+        if self.dot_mma_warps:
+            parts = self.dot_mma_warps.split(",")
+            if (len(parts) != 2 or any(not p.strip().isdigit() or int(p) <= 0
+                                       for p in parts)):
+                raise ValueError(f"dot_mma_warps must be '' or 'M,N' with "
+                                 f"positive ints, got {self.dot_mma_warps!r}")
         default_libdir = Path(__file__).parent / 'lib'
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
         if not extern_libs.get('libdevice', None):
@@ -428,7 +448,19 @@ class PPUBackend(BaseBackend):
         # Set maxnreg on all kernels, if it was provided.
         if opt.maxnreg is not None:
             mod.set_attr("ttg.maxnreg", ir.builder(mod.context).get_int32_attr(opt.maxnreg))
-        aiu_dot_opt = bool(mod.get_operation().get_bool_attr("ppu.aiu_dot_opt"))
+        # Per-kernel AIU dot switches (HGGCOptions, default off): publish them
+        # as module attrs the C++ passes read. Both patterns no-op unless the
+        # dots' operands are PPUAIUSharedEncoding tiles, so a kernel without
+        # the switches is compiled exactly as before.
+        if opt.dot_k_chunk > 0:
+            mod.set_attr("ppu.dot_k_chunk",
+                         ir.builder(mod.context).get_int32_attr(opt.dot_k_chunk))
+        if opt.dot_b_inline:
+            mod.set_attr("ppu.dot_b_inline", ir.builder(mod.context).get_bool_attr(True))
+        if opt.dot_mma_warps:
+            mod.set_attr("ppu.mma_warps",
+                         ir.builder(mod.context).get_string_attr(opt.dot_mma_warps))
+        split_dot_k = opt.dot_k_chunk > 0
 
         pm = ir.pass_manager(mod.context)
         dump_enabled = pm.enable_debug()
@@ -486,7 +518,7 @@ class PPUBackend(BaseBackend):
         if tle is not None:
             tle.passes.add_downgrade_invalid_async_copy(pm)
         ppu.passes.ttppugpuir.add_aiu_lowering(pm)
-        if aiu_dot_opt:
+        if split_dot_k:
             passes.ttgpuir.add_optimize_dot_operands(pm, capability >= 80)
         passes.ttgpuir.add_remove_layout_conversions(pm)
         passes.ttgpuir.add_reduce_data_duplication(pm)
@@ -497,7 +529,7 @@ class PPUBackend(BaseBackend):
             passes.ttgpuir.add_reorder_instructions_keep_smem_read_order(pm)
         else:
             passes.ttgpuir.add_reorder_instructions(pm)
-        if aiu_dot_opt:
+        if split_dot_k:
             passes.ttgpuir.add_optimize_dot_operands(pm, capability >= 80)
         if tle is not None:
             tle.passes.add_lower_async_load(pm)

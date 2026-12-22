@@ -268,77 +268,6 @@ static bool isLegalWGMMAOperandDescriptorLayout(MemDescType type,
 // change the encoding of the inner convert to a special, swizzled shared
 // encoding.
 #if defined(__PPU__) && defined(__TLE__)
-// True when any dot reachable through ConvertLayoutOp chains requests
-// `tt.ppu.aiu_trans_view`.
-static bool dotWantsAIUTransView(Operation *op) {
-  SmallVector<Operation *, 8> worklist{op};
-  llvm::DenseSet<Operation *> seen;
-  for (unsigned guard = 0; !worklist.empty() && guard < 64; ++guard) {
-    Operation *cur = worklist.pop_back_val();
-    if (!seen.insert(cur).second)
-      continue;
-    for (Operation *user : cur->getUsers()) {
-      if (auto want =
-              user->getAttrOfType<mlir::BoolAttr>("tt.ppu.aiu_trans_view"))
-        if (want.getValue())
-          return true;
-      if (isa<ConvertLayoutOp>(user))
-        worklist.push_back(user);
-    }
-  }
-  return false;
-}
-
-// `convert_layout(local_load(memdesc_aiu) -> #blocked/#linear)` where the only
-// user is a dot asking for `tt.ppu.aiu_trans_view`: read the same memdesc
-// directly in the dot-operand layout so an untransposed user of the same AIU
-// tile avoids SMEM re-staging.
-class AIUDirectDotOperand : public OpRewritePattern<ConvertLayoutOp> {
-public:
-  using OpRewritePattern::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(ConvertLayoutOp cvtOp,
-                                PatternRewriter &rewriter) const override {
-    if (!cvtOp->hasOneUse())
-      return failure();
-    if (!isa<triton::DotOp>(cvtOp->use_begin()->getOwner()))
-      return failure();
-    if (cvtOp.getType() == cvtOp.getSrc().getType())
-      return failure();
-    auto load = cvtOp.getSrc().getDefiningOp<LocalLoadOp>();
-    if (!load)
-      return failure();
-    auto memTy = dyn_cast<MemDescType>(load.getSrc().getType());
-    if (!memTy)
-      return failure();
-    if (!isa<triton::gpu::PPUAIUSharedEncodingAttr>(memTy.getEncoding()))
-      return failure();
-    // Only apply to dots that opt into `tt.ppu.aiu_trans_view`.
-    {
-      auto dotUser = dyn_cast<triton::DotOp>(*cvtOp->getUsers().begin());
-      auto want =
-          dotUser
-              ? dotUser->getAttrOfType<mlir::BoolAttr>("tt.ppu.aiu_trans_view")
-              : mlir::BoolAttr{};
-      if (!want || !want.getValue())
-        return failure();
-    }
-    auto dstEnc =
-        dyn_cast<DotOperandEncodingAttr>(cvtOp.getType().getEncoding());
-    if (!dstEnc)
-      return failure();
-    if (!isa<triton::gpu::PPUMmaEncodingAttr>(dstEnc.getParent()))
-      return failure();
-    auto newLoad = LocalLoadOp::create(rewriter, cvtOp.getLoc(),
-                                       cast<RankedTensorType>(cvtOp.getType()),
-                                       load.getSrc(), load.getToken());
-    rewriter.replaceOp(cvtOp, newLoad.getResult());
-    return success();
-  }
-};
-
-// Split wide AIU dots (`tt.ppu.dot_k_chunk = C`) into K/C sub-dots so loads
-// interleave with MMAs.
 class SplitDotKChunk : public OpRewritePattern<triton::DotOp> {
 public:
   using OpRewritePattern::matchAndRewrite;
@@ -346,8 +275,12 @@ public:
 
   LogicalResult matchAndRewrite(triton::DotOp dot,
                                 PatternRewriter &rewriter) const override {
-    auto chunkAttr = dot->getAttrOfType<IntegerAttr>("tt.ppu.dot_k_chunk");
-    if (!chunkAttr)
+    // HGGCOptions.dot_k_chunk is published as a module-level switch; the
+    // predicates below (rank/K/width/AIU-layout) keep every other dot inert.
+    auto modOp = dot->getParentOfType<mlir::ModuleOp>();
+    auto chunkAttr = modOp ? modOp->getAttrOfType<IntegerAttr>("ppu.dot_k_chunk")
+                           : IntegerAttr{};
+    if (!chunkAttr || chunkAttr.getInt() <= 0)
       return failure();
     auto aTy = dyn_cast<RankedTensorType>(dot.getA().getType());
     auto bTy = dyn_cast<RankedTensorType>(dot.getB().getType());
@@ -358,7 +291,13 @@ public:
     const int64_t C = chunkAttr.getInt();
     const int64_t minK =
         aTy.getElementType().getIntOrFloatBitWidth() == 8 ? 32 : 16;
-    if (C <= 0 || C >= K || K % C != 0 || C % minK != 0)
+    if (C <= 0 || C >= K || K % C != 0 || K % minK != 0 || C % minK != 0)
+      return failure();
+    // Conservative scope guard: only genuinely wide dots (>= 3 chunks) are
+    // split.  Narrow chained dots (e.g. the K == 64 rope and accumulation
+    // dots of flash_mla) keep their single-dot form, exactly matching the
+    // scope the original per-dot opt-in was validated with.
+    if (K <= 2 * C)
       return failure();
 
     auto aLoad = dot.getA().getDefiningOp<triton::gpu::LocalLoadOp>();
@@ -412,13 +351,6 @@ public:
                                                     resTy, src, offsetsVec);
     };
 
-    // Preserve the per-dot scheduling attributes on every chunk.
-    SmallVector<NamedAttribute> keep;
-    for (StringRef name :
-         {"tt.ppu.mma_warps", "tt.ppu.aiu_trans_view", "tt.ppu.dot_b_inline"})
-      if (auto a = dot->getAttr(name))
-        keep.push_back({rewriter.getStringAttr(name), a});
-
     Value acc = dot.getC();
     const int64_t nChunks = K / C;
     for (int64_t i = 0; i < nChunks; ++i) {
@@ -458,8 +390,6 @@ public:
       auto newDot = triton::DotOp::create(rewriter, dot.getLoc(), dTy, aLL, bLL,
                                           acc, dot.getInputPrecision(),
                                           dot.getMaxNumImpreciseAcc());
-      for (auto &na : keep)
-        newDot->setAttr(na.getName(), na.getValue());
       acc = newDot.getResult();
     }
     rewriter.replaceOp(dot, acc);
@@ -517,13 +447,6 @@ public:
     // function, directly retag that memdesc encoding and avoid inserting an
     // additional local_alloc staging buffer.
     Value transSrcValue = trans.getSrc();
-#ifdef __PPU__
-    // Look through inner ConvertLayoutOp for AIU trans_view so AIU tiles fuse
-    // without staging.
-    if (dotWantsAIUTransView(cvtOp))
-      if (auto srcCvtOp = transSrcValue.getDefiningOp<ConvertLayoutOp>())
-        transSrcValue = srcCvtOp.getSrc();
-#endif
     if (auto srcLocalLoad = transSrcValue.getDefiningOp<LocalLoadOp>()) {
       Value srcMemDesc = srcLocalLoad.getSrc();
       auto srcMemDescTy = dyn_cast<MemDescType>(srcMemDesc.getType());
@@ -559,19 +482,6 @@ public:
           cvtOp.getSrcMutable().assign(localLoadOp.getResult());
         });
         return success();
-      }
-    }
-#endif
-#if defined(__PPU__) && defined(__TLE__)
-    // Defer unlowered `tt.aiu_load` transposes until after `add_aiu_lowering`
-    // when trans_view is requested.
-    if (dotWantsAIUTransView(cvtOp)) {
-      Value rawSrc = trans.getSrc();
-      if (auto srcCvtOp = rawSrc.getDefiningOp<ConvertLayoutOp>())
-        rawSrc = srcCvtOp.getSrc();
-      if (Operation *defOp = rawSrc.getDefiningOp()) {
-        if (defOp->getName().getStringRef() == "tt.aiu_load")
-          return failure();
       }
     }
 #endif
@@ -1369,9 +1279,9 @@ public:
 #if defined(__PPU__) && defined(__TLE__)
     {
       // [FLAGTREE-PPU-DOT-ATTR] Registered unconditionally on PPU+TLE; the
-      // pattern only matches a cvt/dot carrying explicit PPU dot attrs, so it
-      // is inert for every kernel that does not ask for it.
-      patterns.add<AIUDirectDotOperand>(context);
+      // pattern only fires for dots selected by the HGGCOptions.dot_k_chunk
+      // module switch (see its predicates), so it is inert for every kernel
+      // that does not ask for it.
       patterns.add<SplitDotKChunk>(context);
     }
 #endif

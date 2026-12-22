@@ -29,7 +29,6 @@ TLE_SUPPORTED_PRIMITIVES = [
     "gpu.async_wait_group",
     "gpu.local_ptr",
     "gpu.set_layout",
-    "gpu.dot",
     "gpu.warp_specialize",
     "gpu.alloc_barrier",
     "gpu.alloc_barriers",

@@ -495,53 +495,6 @@ def _copy_to_aiu_shared(
 
 
 @tl.builtin
-def dot(
-    a,
-    b,
-    acc=None,
-    *,
-    mma_warps=None,
-    trans_view=None,
-    k_chunk=None,
-    b_inline=None,
-    input_precision=None,
-    out_dtype=tl.float32,
-    _semantic=None,
-    _generator=None,
-):
-    """``tl.dot`` with opt-in per-dot PPU AIU scheduling attributes."""
-    res = tl.dot(a, b, acc, input_precision=input_precision, out_dtype=out_dtype, _semantic=_semantic)
-    builder = _semantic.builder
-    handle = res.handle
-    if mma_warps is not None:
-        spec_in = tl._unwrap_if_constexpr(mma_warps)
-        if isinstance(spec_in, tl.tuple):
-            spec_in = spec_in.values
-        vals = [int(tl._unwrap_if_constexpr(v)) for v in spec_in]
-        if len(vals) != 2 or any(v <= 0 for v in vals):
-            raise ValueError(f"tle.gpu.dot mma_warps must be 2 positive ints, got {vals}")
-        handle.set_attr("tt.ppu.mma_warps", builder.get_string_attr(",".join(str(v) for v in vals)))
-    if trans_view is not None:
-        tv = bool(tl._unwrap_if_constexpr(trans_view))
-        handle.set_attr("tt.ppu.aiu_trans_view", builder.get_bool_attr(tv))
-        if tv and _generator is not None:
-            _generator.module.set_attr("ppu.aiu_dot_opt", builder.get_bool_attr(True))
-    if k_chunk is not None:
-        kc = int(tl._unwrap_if_constexpr(k_chunk))
-        if kc <= 0:
-            raise ValueError(f"tle.gpu.dot k_chunk must be positive, got {kc}")
-        handle.set_attr("tt.ppu.dot_k_chunk", builder.get_int32_attr(kc))
-        if _generator is not None:
-            _generator.module.set_attr("ppu.aiu_dot_opt", builder.get_bool_attr(True))
-    if b_inline is not None:
-        bi = int(tl._unwrap_if_constexpr(b_inline))
-        if bi <= 0:
-            raise ValueError(f"tle.gpu.dot b_inline must be positive, got {bi}")
-        handle.set_attr("tt.ppu.dot_b_inline", builder.get_int32_attr(bi))
-    return res
-
-
-@tl.builtin
 def alloc(
     shape: tuple,
     dtype: tl.dtype,

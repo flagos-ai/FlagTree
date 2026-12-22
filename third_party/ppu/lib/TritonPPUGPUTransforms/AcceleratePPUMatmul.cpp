@@ -42,11 +42,11 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/StrUtil.h"
+#include "llvm/ADT/StringRef.h"
+#include <optional>
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Casting.h"
-#include <optional>
 
 namespace mlir {
 namespace triton {
@@ -294,10 +294,9 @@ getSharedMemoryScale(Value arg, mlir::PatternRewriter &rewriter, Location loc) {
   return LocalAllocOp::create(rewriter, loc, newType, arg);
 }
 
-// [FLAGTREE-PPU-DOT-ATTR] Per-dot override, set by `tle.gpu.dot(...,
-// mma_warps=)`. Attribute form: `tt.ppu.mma_warps = "M,N"` on the tt.dot
-// itself, so one kernel can give different layouts to dots of different
-// geometry.
+// [FLAGTREE-PPU-DOT-ATTR] Per-kernel override published by HGGCOptions.
+// dot_mma_warps (module attr `ppu.mma_warps = "M,N"`), default off: every
+// eligible dot in the kernel gets the same warp tile instead of the heuristic.
 static std::optional<SmallVector<unsigned, 3>>
 parseWarpsSpec(llvm::StringRef spec) {
   SmallVector<unsigned, 3> out;
@@ -321,7 +320,10 @@ getWarpsPerTileAttr(DotOpInterface dotOp) {
   Operation *op = dotOp.getOperation();
   if (!op)
     return std::nullopt;
-  if (auto attr = op->getAttrOfType<mlir::StringAttr>("tt.ppu.mma_warps"))
+  auto modOp = op->getParentOfType<mlir::ModuleOp>();
+  if (!modOp)
+    return std::nullopt;
+  if (auto attr = modOp->getAttrOfType<mlir::StringAttr>("ppu.mma_warps"))
     return parseWarpsSpec(attr.getValue());
   return std::nullopt;
 }
@@ -528,14 +530,6 @@ public:
     newDot = DotOp::create(rewriter, dotOp.getLoc(), mmaResult.newRetType, a, b,
                            mmaResult.newAcc, dotOp.getInputPrecision(),
                            dotOp.getMaxNumImpreciseAcc());
-    // [FLAGTREE-PPU-DOT-ATTR] Carry per-dot scheduling attributes (`tt.ppu.*`)
-    // onto the rebuilt dot (`tt.ppu.aiu_trans_view`, `tt.ppu.dot_k_chunk`,
-    // `tt.ppu.dot_b_inline`) so downstream passes observe them.
-    for (const NamedAttribute &attr : dotOp->getAttrs()) {
-      llvm::StringRef attrName = attr.getName().strref();
-      if (attrName.starts_with("tt.ppu."))
-        newDot->setAttr(attr.getName(), attr.getValue());
-    }
 
     rewriter.replaceOpWithNewOp<ConvertLayoutOp>(dotOp, dotOp.getType(),
                                                  newDot->getResult(0));
