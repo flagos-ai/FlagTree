@@ -178,12 +178,16 @@ def alloc(shape, dtype, storage, layout, layout_handle, init_value, _semantic):
     return result
 
 
-def validate_common_ir_pointer_copy(src, dst, shape):
+def validate_common_ir_pointer_copy(src, dst, shape, *, allow_logical=False):
     buffer = dst if isinstance(dst, tle.buffered_tensor) else src
     pointers = src if buffer is dst else dst
     requested_shape = tuple(int(tl._unwrap_if_constexpr(dim)) for dim in shape)
     buffer_shape = tuple(buffer.type.shape)
-    if requested_shape != buffer_shape or tuple(pointers.shape) != buffer_shape:
+    logical = (allow_logical and len(requested_shape) == 2 and all(dim > 0 for dim in requested_shape)
+               and sum(bool(dim & (dim - 1)) for dim in requested_shape) == 1
+               and all(dim % 16 == 0 for dim in requested_shape if dim & (dim - 1))
+               and tuple(1 << (dim - 1).bit_length() for dim in requested_shape) == buffer_shape)
+    if (requested_shape != buffer_shape and not logical) or tuple(pointers.shape) != buffer_shape:
         raise ValueError("GPU CommonIR copy requires shape and pointer tensor shape to match the full buffer")
     if not pointers.dtype.is_ptr() or pointers.dtype.element_ty != buffer.dtype:
         raise ValueError("GPU CommonIR copy requires pointers with the buffer element type")
