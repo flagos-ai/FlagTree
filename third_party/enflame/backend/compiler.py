@@ -29,6 +29,11 @@ from typing import Any, Tuple
 import hashlib
 from triton.runtime.cache import get_cache_manager
 from triton._C.libtriton import ir, passes, llvm
+try:
+    from triton._C.libtriton import tle
+except ImportError:  # builds without the TLE dialect
+    tle = None
+from triton._common_ir import ENABLED as COMMON_IR_ENABLED
 from triton.backends.enflame import passes as gcu_passes
 from typing import Dict
 from types import ModuleType
@@ -169,6 +174,72 @@ def _enable_i64_pass_option(options):
     return ' enable_i64=true'
 
 
+def _distributed_lite_mode():
+    """True when the TLE distributed parameter injection is active."""
+    try:
+        from triton.runtime._distributed import DistributedRtContext
+        return DistributedRtContext().is_lite_mode
+    except Exception:
+        return False
+
+
+def _uses_flagcx_remote_ops(text):
+    """Whether remote/barrier ops target a FlagCX team.
+
+    ``tle.remote_pointers(space="cluster")`` and cluster barriers go through the
+    DSM/cluster path, not FlagCX, so they must not pull the FlagCX bitcode in.
+    """
+    for op in ("tle.remote_pointers", "tle.distributed_barrier"):
+        for line in text.splitlines():
+            if op not in line:
+                continue
+            m = re.search(r'space\s*=\s*"([^"]*)"', line)
+            if m is None or m.group(1) != "cluster":
+                return True
+    return False
+
+
+def _uses_tle_distributed(mod):
+    """Whether this TTIR needs FlagCX-backed TLE lowering for this build.
+
+    True only when the kernel uses a FlagCX-backed TLE op *and* FlagCX is
+    selected for the build (USE_FLAGCX and the artifacts are available); a
+    kernel whose only remote/barrier ops are cluster-space does not need it.
+    """
+    text = str(mod)
+    uses_flagcx = _uses_flagcx_remote_ops(text) or any(op in text for op in (
+        "tle.get_device_id",
+        "tle.get_num_pes",
+        "tle.get_world_rank",
+        "tle.signal",  # covers tle.signal_wait too
+        "tle.flagcx signal",  # FlagCx layer: signal / signal_wait
+        "tle.flagcx_barrier",
+        "tle.node_put",
+        "tle.node_get",
+        "tle.remote_put",
+        "tle.remote_get",
+    ))
+    if not uses_flagcx:
+        return False
+    try:
+        from triton.backends.enflame.distributed import flagcx_rt_conf
+        return bool(flagcx_rt_conf.is_available)
+    except Exception:
+        return False
+
+
+def _flagcx_bitcode_hash():
+    try:
+        from triton.backends.enflame.distributed import flagcx_rt_conf
+        if flagcx_rt_conf.is_available:
+            path = str(flagcx_rt_conf.bitcode_path)
+            if os.path.isfile(path):
+                return file_hash(path)
+    except Exception:
+        pass
+    return ""
+
+
 def make_ttir(mod, metadata, options):
     # flagtree tle raw: post-compile kernel init hooks (e.g. efshmem cumodule
     # init), stamped by the TOPS EDSL via tle.raw.kernel_init_hooks. Without
@@ -178,6 +249,10 @@ def make_ttir(mod, metadata, options):
     # flagtree tle raw: efshmem device bitcode is a per-kernel decision, stamped
     # by the TOPS EDSL as `tle.raw.efshmem_device_bc`; make_llir attaches it.
     metadata['tle_raw_efshmem'] = bool(mod.get_operation().get_str_attr("tle.raw.efshmem_device_bc"))
+    # flagtree tle distributed: kernels that use FlagCX-backed TLE ops need
+    # libflagcx_device.bc for the flagcxDev* calls they lower to. The two
+    # leading i64 parameters are added by add_params_for_distribution below.
+    metadata['tle_flagcx'] = _uses_tle_distributed(mod)
     metadata['ptr_int_args'] = sorted(collect_ptr_int_args(str(mod)))
     # Validate num_warps constraints
     if options.arch in ("gcu400", "gcu410") and options.num_warps > 4:
@@ -190,6 +265,18 @@ def make_ttir(mod, metadata, options):
     pm.enable_debug()
 
     passes.common.add_inliner(pm)
+    if COMMON_IR_ENABLED:
+        tle.passes.commonir.add_to_ttgir(pm, False)
+    # flagtree tle distributed: prepend the two device-pointer parameters to
+    # every kernel, following the nvidia/iluvatar route. The GCU launcher
+    # (GcuLauncher) adds the matching "*i64" slots; jit.run supplies the two
+    # values in front of the bound arguments.
+    if _distributed_lite_mode():
+        add_params = getattr(getattr(tle, "passes", None), "add_params_for_distribution", None)
+        if add_params is None:
+            raise RuntimeError("TLE distributed parameters require add_params_for_distribution "
+                               "in this libtriton build")
+        add_params(pm)
     # Triton 3.8 removed this pass; use it only when available.
     if options.arch == "gcu500":
         rewrite_pass = getattr(passes.ttir, "add_rewrite_tensor_pointer", None)
@@ -213,6 +300,10 @@ def make_ttir(mod, metadata, options):
 def make_ttgir(mod, metadata, options):
     pm = ir.pass_manager(mod.context)
     pm.enable_debug()
+    # Fuse device and node copies before GPU lowering obscures pointer provenance.
+    fuse_remote = getattr(getattr(tle, "passes", None), "add_fuse_remote_transfers", None)
+    if fuse_remote is not None:
+        fuse_remote(pm)
     # TritonToTritonGPU -- add GPU encoding (BlockedEncodingAttr).
     # GCU300/400 handle this later in make_gcuir; GCU500 does it here (like NV/AMD).
     if options.arch == "gcu500":
@@ -234,6 +325,7 @@ def make_ttgir(mod, metadata, options):
         pm.run(mod)
     else:
         pm.run(mod, "ttgir")
+    metadata["tle_remote_buffer_bindings"] = mod.get_operation().get_str_attr("tle.remote_buffer_bindings") or ""
     metadata["launch_cooperative_grid"] = getattr(options, "launch_cooperative_grid", False)
     metadata["cluster_dims"] = tuple(getattr(options, "cluster_dims", (1, 1, 1)))
     return mod
@@ -358,6 +450,13 @@ def make_llir(mod, metadata, options):
             raise RuntimeError("efshmem kernel requires libefshmem_device.bc: set EFSHMEM_HOME "
                                "(or EFSHMEM_LIBDEVICE_PATH) to the efshmem install")
         extern_libs += list(efshmem_libs.items())
+    if metadata.get('tle_flagcx'):
+        from triton.backends.enflame.distributed import Distributed
+        flagcx_libs = Distributed().get_extern_libs()
+        if not flagcx_libs:
+            raise RuntimeError("FlagCX kernel requires libflagcx_device.bc: install FlagCX or set "
+                               "FLAGCX_BITCODE_PATH / FLAGCX_MODULE_PATH")
+        extern_libs += list(flagcx_libs.items())
     passes = []
     if toolkit.get_bool_env("MLIR_ENABLE_DUMP"):
         passes.append('-mlir-print-ir-after-all')
@@ -639,6 +738,19 @@ class GCUOptions:
             self.supported_fp8_dtypes: Tuple[str] = ("fp8e4nv", "fp8e5")
             self.deprecated_fp8_dot_operand_dtypes: Tuple[str] = ()
             self.max_dsm = 896 * 1024
+            # Explicit option combinations: validate here so IR-file inputs
+            # (.ttir/.ttgir) that skip make_ttir are covered too. Dimensions
+            # inferred from a TLE mesh are validated by the frontend helpers.
+            cluster_dims = tuple(self.cluster_dims)
+            if cluster_dims != (1, 1, 1) and self.launch_cooperative_grid:
+                raise ValueError("grid distributed_barrier requires cluster_dims=(1, 1, 1); "
+                                 f"got {cluster_dims}")
+            if self.redundant_sip:
+                if cluster_dims != (1, 1, 1):
+                    raise ValueError("redundant_sip launch requires cluster_dims=(1, 1, 1); "
+                                     f"got {cluster_dims}")
+                if self.launch_cooperative_grid:
+                    raise ValueError("redundant_sip launch does not support cooperative grid launch")
             # Handle exceptions for the num_warps parameter
             if self.num_warps > 4:
                 self.num_warps = 4
@@ -704,6 +816,7 @@ class GCUOptions:
             nvshmem_libdevice_path = os.getenv("NVSHMEM_LIBDEVICE_PATH", None)
             if nvshmem_libdevice_path and os.path.isfile(nvshmem_libdevice_path):
                 extern_libs['libnvshmem_device'] = nvshmem_libdevice_path
+
         object.__setattr__(self, 'extern_libs', tuple(extern_libs.items()))
 
         pass
@@ -713,7 +826,10 @@ class GCUOptions:
         #hash_dict = dict(self.__dict__)
         #hash_dict["extern_libs"] = tuple((k, file_hash(v)) for k, v in sorted(hash_dict["extern_libs"]))
         version_key = _version_key()
-        key = version_key + '_' + '_'.join([f'{name}-{val}' for name, val in self.__dict__.items()])
+        # The FlagCX device bitcode changes the generated kernel, so it has to
+        # participate in the cache key (swapping bc must not reuse kernels).
+        key = (version_key + '_' + '_'.join([f'{name}-{val}' for name, val in self.__dict__.items()]) + '_flagcx-' +
+               _flagcx_bitcode_hash())
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
@@ -751,6 +867,8 @@ class _GCUBackend(BaseBackend):
 
     def load_dialects(self, ctx):
         self._backend.load_dialects(ctx)
+        if COMMON_IR_ENABLED:
+            tle.load_tile_dialects(ctx)
 
     @functools.lru_cache()
     def hash(self):

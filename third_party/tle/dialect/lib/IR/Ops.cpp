@@ -37,6 +37,7 @@
 #include <limits>
 #include <optional>
 
+#include "tle/dialect/include/IR/NamedBarrierIds.h"
 #include "tle/dialect/include/IR/VerifyUtils.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
@@ -524,7 +525,6 @@ verifyBarrierMemDesc(Operation *op, triton::gpu::MemDescType type, bool array) {
 static LogicalResult verifyBarrierBackend(Operation *op, StringRef backend,
                                           bool hasPhase, int64_t namedId,
                                           int64_t namedNumThreads) {
-  static constexpr int64_t kFirstVirtualNamedBarrierId = 16;
   if (backend == "mbarrier") {
     if (!hasPhase)
       return op->emitOpError("mbarrier backend requires phase");
@@ -639,8 +639,8 @@ static LogicalResult verifyPipeAttrs(Operation *op, OperandRange fields) {
   auto scopeAttr = op->getAttrOfType<StringAttr>("scope");
   if (!scopeAttr)
     return op->emitOpError("requires scope attribute");
-  if (scopeAttr.getValue() != "cta")
-    return op->emitOpError("MVP supports only scope = \"cta\"");
+  if (scopeAttr.getValue() != "cta" && scopeAttr.getValue() != "cluster")
+    return op->emitOpError("MVP supports only scope 'cta' or 'cluster'");
 
   auto fieldNamesAttr = op->getAttrOfType<ArrayAttr>("field_names");
   if (!fieldNamesAttr)
@@ -729,6 +729,16 @@ LogicalResult PipeCallBeginOp::verify() {
       return emitOpError("expects call argument and alias result ")
              << index << " to have the same type";
   }
+  return success();
+}
+
+LogicalResult PipeCallReturnOp::verify() {
+  if (getValues().size() != getAliases().size())
+    return emitOpError("expects one alias result for every returned value");
+  for (auto [value, alias] : llvm::zip(getValues(), getAliases()))
+    if (value.getType() != alias.getType())
+      return emitOpError(
+          "expects returned value and alias to have the same type");
   return success();
 }
 
@@ -934,22 +944,73 @@ void DSLRegionOp::getEffects(
   // alias operands or deferred-only once materialize is implemented.
   effects.emplace_back(MemoryEffects::Read::get());
   effects.emplace_back(MemoryEffects::Write::get());
+  for (OpOperand &operand : getOperation()->getOpOperands()) {
+    if (isa<triton::gpu::MemDescType>(operand.get().getType())) {
+      effects.emplace_back(MemoryEffects::Read::get(), &operand);
+      effects.emplace_back(MemoryEffects::Write::get(), &operand);
+    }
+  }
 }
 
 LogicalResult DSLRegionOp::verify() {
   Region &body = getBody();
-  const uint32_t numArguments = body.getNumArguments(),
-                 numOperands = getNumOperands();
-  if (numArguments != numOperands) {
-    return emitOpError() << "expects number of operands (" << numArguments
-                         << ") to match number of region arguments ("
-                         << numOperands << ")";
+  const unsigned numOperands = getNumOperands();
+  auto indices = getOutputOperandIndices();
+
+  auto sourceAttr = (*this)->getAttr("tle_raw.source_id");
+  auto sourceId = dyn_cast_if_present<StringAttr>(sourceAttr);
+  if (sourceAttr && (!sourceId || sourceId.getValue().empty()))
+    return emitOpError("tle_raw.source_id must be a non-empty string");
+
+  auto wrapperAttr = (*this)->getAttr("tle_raw.wrapper_symbol");
+  auto wrapper = dyn_cast_if_present<FlatSymbolRefAttr>(wrapperAttr);
+  if (wrapperAttr && (!wrapper || wrapper.getValue().empty()))
+    return emitOpError(
+        "tle_raw.wrapper_symbol must be a non-empty flat symbol reference");
+
+  auto infosAttr = (*this)->getAttr("tle_raw.arg_info_list");
+  auto infos = dyn_cast_if_present<ArrayAttr>(infosAttr);
+  if (infosAttr && !infos)
+    return emitOpError("tle_raw.arg_info_list must be an array");
+  if (wrapper && !infos)
+    return emitOpError("wrapper calls require argument metadata");
+
+  if (indices.size() != getNumResults())
+    return emitOpError("output indices must match the number of results");
+  for (auto [i, idx] : llvm::enumerate(indices)) {
+    if (idx < 0 || static_cast<unsigned>(idx) >= numOperands)
+      return emitOpError("output operand index is out of range for result ")
+             << i << ": " << idx;
   }
-  for (auto [arg, operand] : llvm::zip(body.getArguments(), getOperands())) {
+
+  if (infos) {
+    if (infos.size() != numOperands)
+      return emitOpError("arg_info_list must match the number of operands");
+    for (auto [i, attr] : llvm::enumerate(infos)) {
+      if (!isa<StringAttr>(attr))
+        return emitOpError("arg_info_list must contain only strings");
+    }
+  }
+
+  if (body.empty()) {
+    if (!sourceId && !wrapper)
+      return emitOpError("empty body requires a deferred source or wrapper");
+    return success();
+  }
+
+  unsigned numArguments = body.front().getNumArguments();
+  if (numArguments != numOperands) {
+    return emitOpError() << "expects number of operands (" << numOperands
+                         << ") to match number of region arguments ("
+                         << numArguments << ")";
+  }
+  for (auto [arg, operand] :
+       llvm::zip(body.front().getArguments(), getOperands())) {
     if (arg.getType() != operand.getType()) {
-      return emitOpError() << "expects region argument type (" << arg.getType()
-                           << ") to match operand type (" << operand.getType()
-                           << ")";
+      return emitOpError() << "expects the type of region argument "
+                           << arg.getArgNumber() << " (" << arg.getType()
+                           << ") to match the corresponding operand type ("
+                           << operand.getType() << ")";
     }
   }
   return success();
@@ -1260,22 +1321,28 @@ LogicalResult DistributedBarrierOp::verify() {
   return success();
 }
 
-LogicalResult NodePutOp::verify() {
-  return verifyNodeTransfer(getOperation(), getSrc(), getDstMem(), getComm(),
-                            getPeer(), getSrcOffset(), getDstOffset(),
-                            getNelems(), getContextIdAttr(), getElemBytesAttr(),
-                            getCoopKind());
+LogicalResult RemotePutOp::verify() {
+  return verifyRemoteTransfer(getOperation(), getSrc(), getDstMem(), getComm(),
+                              getPeer(), getSrcOffset(), getDstOffset(),
+                              getNelems(), getContextIdAttr(),
+                              getElemBytesAttr(), getCoopKind());
 }
 
-LogicalResult NodeGetOp::verify() {
-  return verifyNodeTransfer(getOperation(), getSrc(), getDstMem(), getComm(),
-                            getPeer(), getSrcOffset(), getDstOffset(),
-                            getNelems(), getContextIdAttr(), getElemBytesAttr(),
-                            getCoopKind());
+LogicalResult RemoteGetOp::verify() {
+  return verifyRemoteTransfer(getOperation(), getSrc(), getDstMem(), getComm(),
+                              getPeer(), getSrcOffset(), getDstOffset(),
+                              getNelems(), getContextIdAttr(),
+                              getElemBytesAttr(), getCoopKind());
 }
 
 LogicalResult RemotePointersOp::verify() {
   StringRef spaceAttr = getSpace();
+
+  if (getTransfer() && spaceAttr != "device")
+    return emitOpError() << "transfer marker attribute requires device space";
+
+  if (getOrderAttr() && !isTransferMarker())
+    return emitOpError() << "order requires a remote transfer marker";
 
   if (spaceAttr == "chiplet") {
     if (!getShardId().getType().isInteger(32))
@@ -1290,13 +1357,13 @@ LogicalResult RemotePointersOp::verify() {
   if (!getShardId().getType().isInteger(32))
     return emitOpError() << "expects shard_id to be i32";
 
-  if (spaceAttr == "node")
-    return RemotePointers::verifyNodeSpace(*this);
+  if (isTransferMarker())
+    return RemotePointers::verifyTransferMarker(*this);
 
   auto coopKindAttr = getCoopKindAttr();
   if (getComm() || getContextIdAttr() || coopKindAttr)
     return emitOpError()
-           << "cluster/device space does not accept node-only operands or "
+           << "cluster/device space does not accept transfer-only operands or "
               "attributes";
   if (!getResult())
     return emitOpError()

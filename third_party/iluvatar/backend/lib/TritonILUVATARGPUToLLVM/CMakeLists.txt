@@ -13,8 +13,12 @@ add_triton_library(TritonILUVATARGPUToLLVM
     DotOpToLLVM/TCU.cpp
     DotOpToLLVM.cpp
     ElementwiseOpToLLVM.cpp
+    Fp4ToFpOpToLLVM.cpp
     LoadStoreOpToLLVM.cpp
+    MemoryOpToLLVM.cpp
+    MakeRangeOpToLLVM.cpp
     MembarUtility.cpp
+    SmeUtility.cpp
     TritonGPUToLLVM.cpp
     Utility.cpp
     TargetInfo.cpp

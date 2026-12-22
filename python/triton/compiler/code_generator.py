@@ -758,6 +758,18 @@ class CodeGenerator(ast.NodeVisitor):
             if isinstance(value, language.tuple):
                 return _apply_to_tuple_values(value, _sanitize_value)
             native_nontensor_types = (language.dtype, language.tuple)
+            # begin flagtree tle
+            # A ``constexpr`` leaf wrapping a compile-time-only TLE object (e.g. a
+            # ``tle.device_mesh`` threaded through a warp_specialize partition
+            # tuple) has no tensor form; unwrapping it would hand the host object
+            # to ``to_tensor``, which fails when a mixed tuple such as
+            # ``(constexpr(mesh), program_id(0))`` is unpacked (``mesh, offset =
+            # ctx``). The preservation policy is owned by the TLE semantic, so
+            # native Triton keeps its original unwrap/to_tensor behavior.
+            preserve_leaf = getattr(self.semantic, "preserve_constexpr_assignment_leaf", None)
+            if preserve_leaf is not None and isinstance(value, constexpr) and preserve_leaf(value.value):
+                return value
+            # end flagtree tle
             value = _unwrap_if_constexpr(value)
             if value is not None and \
                 not _is_triton_value(value) and \
@@ -1270,6 +1282,7 @@ class CodeGenerator(ast.NodeVisitor):
             return
         num_stages = None
         loop_unroll_factor = None
+        loop_vectorize_factor = None
         disallow_acc_multi_buffer = False
         flatten = False
         warp_specialize = False
@@ -1301,11 +1314,12 @@ class CodeGenerator(ast.NodeVisitor):
             step = iterator.step
             num_stages = iterator.num_stages
             loop_unroll_factor = iterator.loop_unroll_factor
+            loop_vectorize_factor = getattr(iterator, 'loop_vectorize_factor', None)
             disallow_acc_multi_buffer = iterator.disallow_acc_multi_buffer
             flatten = iterator.flatten
             warp_specialize = iterator.warp_specialize
             disable_licm = iterator.disable_licm
-            reorder = getattr(iterator, 'reorder', False)  # flagtree reorder-loop-loads
+            reorder = _unwrap_if_constexpr(getattr(iterator, 'reorder', False))  # flagtree reorder-loop-loads
         elif IteratorClass is range:
             # visit iterator arguments
             # note: only `range` iterator is supported now
@@ -1362,6 +1376,8 @@ class CodeGenerator(ast.NodeVisitor):
                 for_op.set_attr("tt.num_stages", self.builder.get_int32_attr(num_stages))
             if _unwrap_if_constexpr(loop_unroll_factor) is not None:
                 for_op.set_attr("tt.loop_unroll_factor", self.builder.get_int32_attr(loop_unroll_factor))
+            if _unwrap_if_constexpr(loop_vectorize_factor) is not None:
+                for_op.set_attr("tt.loop_vectorize_factor", self.builder.get_int32_attr(loop_vectorize_factor))
             if disallow_acc_multi_buffer:
                 for_op.set_attr("tt.disallow_acc_multi_buffer", self.builder.get_unit_attr())
             if flatten:
@@ -1370,9 +1386,12 @@ class CodeGenerator(ast.NodeVisitor):
                 for_op.set_attr("tt.warp_specialize", self.builder.get_unit_attr())
             if disable_licm:
                 for_op.set_attr("llvm.loop_annotation", self.builder.get_disable_loop_licm_attr())
-            # flagtree reorder-loop-loads
+            # flagtree reorder-loop-loads: True moves every unrolled iteration's loads first, an int k >= 1 keeps
+            # them at most k iterations ahead
             if reorder and knobs.language.reorder_loop_loads and _unwrap_if_constexpr(loop_unroll_factor) is not None:
-                for_op.set_attr("tt.reorder", self.builder.get_bool_attr(True))
+                for_op.set_attr(
+                    "tt.reorder",
+                    self.builder.get_bool_attr(True) if reorder is True else self.builder.get_int32_attr(int(reorder)))
 
             self.scf_stack.append(node)
             for_op_body = for_op.get_body(0)
@@ -1467,7 +1486,8 @@ class CodeGenerator(ast.NodeVisitor):
                 # Wrap the error in the callee with the location of the call.
                 if knobs.compilation.front_end_debugging:
                     raise
-                raise CompilationError(self.jit_fn.src, self.cur_node, None) from e
+                reason = e.error_message if isinstance(e, CompilationError) else str(e)
+                raise CompilationError(self.jit_fn.src, self.cur_node, reason) from e
 
             callee_ret_type = generator.ret_type
             self.function_ret_types[fn_name] = callee_ret_type

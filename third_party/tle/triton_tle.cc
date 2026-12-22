@@ -27,6 +27,7 @@
 #ifdef __FLAGTREE_COMMON_IR__
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "tle/include/CommonIRToTTGIR/Passes.h"
 #endif // __FLAGTREE_COMMON_IR__
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
@@ -57,15 +58,22 @@
 #include "triton/Tools/LinearLayout.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVectorExtras.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/IR/Module.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/SHA256.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <map>
+#include <stdexcept>
+#include <unordered_set>
 
 namespace py = pybind11;
 using namespace mlir;
@@ -117,11 +125,12 @@ createTLERawRegionByLLVMFunc(TritonOpBuilder &self, std::string_view text,
                              std::string_view hint, std::string_view funcName);
 
 extern tle::DSLRegionOp createTLERawRegionDeferred(
-    TritonOpBuilder &self, std::string_view sourceId,
-    std::string_view regionDialect, std::string_view argDialect,
-    const std::vector<Value> &args,
+    TritonOpBuilder &self, std::string_view regionDialect,
+    std::string_view argDialect, const std::vector<Value> &args,
     const std::vector<int64_t> &aliasOperandIndices, std::string_view hint,
-    std::string_view dsl_file_name, std::string_view extern_func_name);
+    std::string_view dsl_file_name, std::string_view extern_func_name,
+    std::optional<std::map<std::string, std::string>> compile_options,
+    std::optional<std::vector<std::string>> arg_info_list);
 
 static Value resolveWarpSpecializeCapture(Value value) {
   while (auto blockArg = dyn_cast<BlockArgument>(value)) {
@@ -565,8 +574,8 @@ void init_triton_tle_ir(py::module &&m) {
              return op.getResult();
            })
       .def("create_tile_copy",
-           [](TritonOpBuilder &self, Value &src, Value &dst,
-              bool interNoAlias) -> void {
+           [](TritonOpBuilder &self, Value &src, Value &dst, bool interNoAlias,
+              bool isAsync) -> void {
              auto op = self.create<tile::CopyOp>(
                  src, dst, /*engine=*/tile::EngineAttr(),
                  /*src_layout=*/
@@ -578,8 +587,29 @@ void init_triton_tle_ir(py::module &&m) {
              if (interNoAlias)
                op->setAttr("inter_no_alias",
                            self.getBuilder().getBoolAttr(true));
+             if (isAsync)
+               op->setAttr("tle.async", self.getBuilder().getUnitAttr());
+           })
+      .def("create_masked_tile_copy",
+           [](TritonOpBuilder &self, Value src, Value dst, Value mask,
+              Value other) {
+             SmallVector<Value, 2> predication{mask};
+             if (other)
+               predication.push_back(other);
+             self.create<tile::CopyOp>(
+                 src, dst, predication, tile::EngineAttr(),
+                 tile::LayoutAttr::get(self.getBuilder().getContext(),
+                                       tile::Layout::ND),
+                 tile::NZLayoutAttr(), UnitAttr(), StringAttr());
            })
       .def("create_tile_get_memdesc",
+           [](TritonOpBuilder &self, Type resultTy, Value source) -> Value {
+             return self
+                 .create<UnrealizedConversionCastOp>(TypeRange{resultTy},
+                                                     ValueRange{source})
+                 .getResult(0);
+           })
+      .def("create_tile_buffer_from_memdesc",
            [](TritonOpBuilder &self, Type resultTy, Value source) -> Value {
              return self
                  .create<UnrealizedConversionCastOp>(TypeRange{resultTy},
@@ -608,6 +638,10 @@ void init_triton_tle_ir(py::module &&m) {
                  builder.getI64ArrayAttr(strides));
              op->setAttr("tle.gpu_layout", targetLayout);
              return op.getResult();
+           })
+      .def("create_tile_storage_view",
+           [](TritonOpBuilder &self, Type resultTy, Value src) -> Value {
+             return self.create<tile::ToTensorOp>(resultTy, src).getResult();
            })
       .def("create_tile_to_tensor",
            [](TritonOpBuilder &self, Value &src, bool /*writable*/) -> Value {
@@ -995,7 +1029,7 @@ void init_triton_tle_ir(py::module &&m) {
           [](TritonOpBuilder &self, Value comm, Value peer, Value slotId,
              std::optional<Value> value, tle::SignalOpKind signalOp,
              tle::FlagCXTeamKind teamKind, tle::FlagCXCoopKind coopKind,
-             int32_t contextId, tle::SyncScope scope) -> void {
+             int32_t contextIdx, tle::SyncScope scope) -> void {
             auto &builder = self.getBuilder();
             if (auto err = tle::Signal::verifySignalOp(
                     signalOp, value.value_or(Value()), scope))
@@ -1005,18 +1039,18 @@ void init_triton_tle_ir(py::module &&m) {
                 builder.getAttr<tle::SignalOpKindAttr>(signalOp),
                 builder.getAttr<tle::FlagCXTeamKindAttr>(teamKind),
                 builder.getAttr<tle::FlagCXCoopKindAttr>(coopKind),
-                builder.getI32IntegerAttr(contextId),
+                builder.getI32IntegerAttr(contextIdx),
                 builder.getAttr<tle::SyncScopeAttr>(scope));
           },
           py::arg("comm"), py::arg("peer"), py::arg("slot_id"),
           py::arg("value"), py::arg("signal_op"), py::arg("team_kind"),
-          py::arg("coop_kind"), py::arg("context_id"), py::arg("scope"),
+          py::arg("coop_kind"), py::arg("context_idx"), py::arg("scope"),
           "Create a standalone remote signal operation")
       .def(
           "create_signal_wait",
           [](TritonOpBuilder &self, Value comm_dev_ptr, Value slot_id,
              tle::SignalWaitKind wait_kind, std::optional<Value> target,
-             tle::FlagCXCoopKind coop_kind, int32_t contextId,
+             tle::FlagCXCoopKind coop_kind, int32_t context_idx,
              tle::MemoryOrder order) -> void {
             auto &builder = self.getBuilder();
             if (auto err = tle::Signal::verifySignalWaitOp(
@@ -1026,14 +1060,14 @@ void init_triton_tle_ir(py::module &&m) {
                 builder.getAttr<tle::SignalWaitKindAttr>(wait_kind);
             auto coop_kind_attr =
                 builder.getAttr<tle::FlagCXCoopKindAttr>(coop_kind);
-            auto contextIdAttr = builder.getI32IntegerAttr(contextId);
+            auto context_idx_attr = builder.getI32IntegerAttr(context_idx);
             auto order_attr = builder.getAttr<tle::MemoryOrderAttr>(order);
             self.create<tle::SignalWaitOp>(
                 comm_dev_ptr, slot_id, wait_kind_attr, target.value_or(Value()),
-                coop_kind_attr, contextIdAttr, order_attr);
+                coop_kind_attr, context_idx_attr, order_attr);
           },
           py::arg("comm"), py::arg("slot_id"), py::arg("wait_kind"),
-          py::arg("target"), py::arg("coop_kind"), py::arg("context_id"),
+          py::arg("target"), py::arg("coop_kind"), py::arg("context_idx"),
           py::arg("order"), "Create a standalone remote signal_wait operation")
       .def(
           "create_distributed_barrier",
@@ -1087,8 +1121,9 @@ void init_triton_tle_ir(py::module &&m) {
           [](TritonOpBuilder &self, Type resultTy, std::optional<Value> src,
              Value shardId, const std::string &space,
              std::optional<Value> offset, std::optional<Value> comm,
-             std::optional<int32_t> contextId,
-             std::optional<tle::FlagCXCoopKind> coopKind) -> OpState {
+             std::optional<int64_t> contextId,
+             std::optional<tle::FlagCXCoopKind> coopKind, bool transfer,
+             std::optional<tle::MemoryOrder> order) -> OpState {
             auto &builder = self.getBuilder();
             static const std::unordered_set<std::string> valid = {
                 "cluster", "chiplet", "device", "node"};
@@ -1100,20 +1135,26 @@ void init_triton_tle_ir(py::module &&m) {
 
             auto spaceAttr = builder.getStringAttr(space);
             IntegerAttr contextIdAttr =
-                contextId ? builder.getI32IntegerAttr(*contextId)
+                contextId ? builder.getI32IntegerAttr(
+                                static_cast<int32_t>(*contextId))
                           : IntegerAttr();
             tle::FlagCXCoopKindAttr coopKindAttr =
                 coopKind ? builder.getAttr<tle::FlagCXCoopKindAttr>(*coopKind)
                          : tle::FlagCXCoopKindAttr();
+            tle::MemoryOrderAttr orderAttr =
+                order ? builder.getAttr<tle::MemoryOrderAttr>(*order)
+                      : tle::MemoryOrderAttr();
             return self.create<tle::RemotePointersOp>(
                 resultTy, src.value_or(Value()), comm.value_or(Value()),
                 shardId, spaceAttr, offset.value_or(Value()), contextIdAttr,
-                coopKindAttr);
+                coopKindAttr, transfer ? builder.getUnitAttr() : UnitAttr(),
+                orderAttr);
           },
           py::arg("resultTy"), py::arg("src") = py::none(), py::arg("shardId"),
           py::arg("space"), py::arg("offset") = py::none(),
           py::arg("comm") = py::none(), py::arg("context_id") = py::none(),
-          py::arg("coop_kind") = py::none())
+          py::arg("coop_kind") = py::none(), py::arg("transfer") = false,
+          py::arg("order") = py::none())
       .def("get_device_id",
            [](TritonOpBuilder &self, Type resultTy,
               std::optional<Value> src) -> Value {
@@ -1263,8 +1304,8 @@ void init_triton_tle_utils(py::module &&m) {
 }
 
 void init_triton_tle_passes(py::module &&m) {
-  ADD_PASS_WRAPPER_0("add_fuse_node_remote_transfers",
-                     tle::createTritonTleFuseNodeRemoteTransfers);
+  ADD_PASS_WRAPPER_0("add_fuse_remote_transfers",
+                     tle::createTritonTleFuseRemoteTransfers);
   ADD_PASS_WRAPPER_0("add_params_for_distribution",
                      tle::createTritonTleAddDistributedParams);
   ADD_PASS_WRAPPER_0("add_early_assign_memory_space",
@@ -1276,8 +1317,14 @@ void init_triton_tle_passes(py::module &&m) {
                      tle::createTritonTleSelectEncodings);
   ADD_PASS_WRAPPER_0("add_insert_local_pointer_barriers",
                      tle::createTritonTleInsertLocalPointerBarriers);
-  ADD_PASS_WRAPPER_0("add_optimize_local_pointer_loads",
-                     tle::createTritonTleOptimizeLocalPointerLoads);
+  m.def(
+      "add_optimize_local_pointer_loads",
+      [](mlir::PassManager &pm, bool keep_smem_read_order) {
+        tle::TritonTleOptimizeLocalPointerLoadsOptions options;
+        options.keepSmemReadOrder = keep_smem_read_order;
+        pm.addPass(tle::createTritonTleOptimizeLocalPointerLoads(options));
+      },
+      py::arg("pm"), py::arg("keep_smem_read_order") = false);
   ADD_PASS_WRAPPER_0("add_optimize_local_pointer_stores",
                      tle::createTritonTleOptimizeLocalPointerStores);
   ADD_PASS_WRAPPER_0("add_optimize_local_pointer_async_stores",
@@ -1303,6 +1350,12 @@ void init_triton_tle_passes(py::module &&m) {
 #endif // __TLE_TILED_SMEM__
   ADD_PASS_WRAPPER_0("add_lower_pipe_to_nvws",
                      tle::createTritonTleLowerPipeToNvws);
+  ADD_PASS_WRAPPER_0("add_lower_pipe_to_rdna",
+                     tle::createTritonTleLowerPipeToRDNA);
+  ADD_PASS_WRAPPER_0("add_restore_pipe_function_calls",
+                     tle::createTritonTleRestorePipeFunctionCalls);
+  ADD_PASS_WRAPPER_0("add_shared_offset_function_abi",
+                     tle::createTritonTleSharedOffsetFunctionABI);
   ADD_PASS_WRAPPER_0("add_lower_barriers", tle::createTritonTleLowerBarriers);
   ADD_PASS_WRAPPER_0("add_allocate_named_barriers",
                      tle::createTritonTleAllocateNamedBarriers);
@@ -1316,6 +1369,13 @@ void init_triton_tle_passes(py::module &&m) {
   ADD_PASS_WRAPPER_0("add_lower_insert_tile",
                      tle::createTritonTleLowerInsertTile);
 }
+
+#ifdef __FLAGTREE_COMMON_IR__
+void init_triton_tle_passes_commonir(py::module &&m) {
+  ADD_PASS_OPTION_WRAPPER_1("add_to_ttgir",
+                            mlir::triton::createTleCommonIRToTTGIR, bool);
+}
+#endif
 
 void init_tle_raw_ir(py::module &&m) {
   using ret = py::return_value_policy;
@@ -1345,13 +1405,168 @@ void init_tle_raw_ir(py::module &&m) {
                    py::arg("hint") = "", py::arg("func_name") = "");
   builder_cls->def(
       "create_tle_raw_region_deferred", &createTLERawRegionDeferred,
-      py::arg("source_id"), py::arg("region_dialect"), py::arg("arg_dialect"),
-      py::arg("args"), py::arg("output_operand_indices"), py::arg("hint") = "",
-      py::arg("dsl_file_name") = "", py::arg("extern_func_name") = "");
+      py::arg("region_dialect"), py::arg("arg_dialect"), py::arg("args"),
+      py::arg("output_operand_indices"), py::arg("hint") = "",
+      py::arg("dsl_file_name") = "", py::arg("extern_func_name") = "",
+      py::arg("compile_options") = py::none(),
+      py::arg("arg_info_list") = py::none());
   builder_cls->def("get_context", &TritonOpBuilder::getContext);
 }
 
 void init_tle_raw_passes(py::module &&m) {
+  m.def("collect_pending_sources", [](mlir::ModuleOp &module) {
+    py::dict sources;
+    module.walk([&](mlir::triton::tle::DSLRegionOp op) {
+      if (!op.getBody().empty())
+        return;
+      auto sourceAttr = op->getAttr("tle_raw.source_id");
+      if (!sourceAttr)
+        return;
+      auto sourceId = mlir::dyn_cast<mlir::StringAttr>(sourceAttr);
+      if (!sourceId)
+        throw py::type_error("tle_raw.source_id must be a string");
+      py::str key(sourceId.getValue().str());
+      py::dict sourceInfo;
+
+      // Preserve attribute presence; the collector does not supply
+      // defaults.
+      for (llvm::StringRef name : {"region_dialect", "tle_raw.dsl_file_name",
+                                   "tle_raw.extern_func_name"}) {
+        auto attr = op->getAttr(name);
+        if (!attr)
+          continue;
+        auto value = mlir::dyn_cast<mlir::StringAttr>(attr);
+        if (!value)
+          throw py::type_error("raw source " + sourceId.getValue().str() +
+                               ": " + name.str() + " must be a string");
+        name.consume_front("tle_raw.");
+        sourceInfo[py::str(name.str())] = value.getValue().str();
+      }
+      if (auto attr = op->getAttr("tle_raw.compile_options")) {
+        auto options = mlir::dyn_cast<mlir::DictionaryAttr>(attr);
+        if (!options)
+          throw py::type_error(
+              "raw source " + sourceId.getValue().str() +
+              ": tle_raw.compile_options must be a dictionary");
+        py::dict values;
+        for (auto option : options) {
+          auto value = mlir::dyn_cast<mlir::StringAttr>(option.getValue());
+          if (!value)
+            throw py::type_error("raw source " + sourceId.getValue().str() +
+                                 ": tle_raw.compile_options." +
+                                 option.getName().str() + " must be a string");
+          values[py::str(option.getName().str())] = value.getValue().str();
+        }
+        sourceInfo["compile_options"] = values;
+      }
+
+      if (sources.contains(key)) {
+        py::dict existing = sources[key].cast<py::dict>();
+        if (!existing.equal(sourceInfo))
+          throw std::runtime_error("raw source " + sourceId.getValue().str() +
+                                   " has inconsistent compilation attributes");
+      } else {
+        sources[key] = sourceInfo;
+      }
+    });
+    return sources;
+  });
+
+  m.def("register_raw_wrappers", [](mlir::ModuleOp &module,
+                                    const std::vector<std::string>
+                                        &regionDialects) {
+    using namespace mlir;
+    py::object dumps = py::module_::import("json").attr("dumps");
+
+    py::list wrappers;
+    std::unordered_set<std::string> registeredSymbols;
+    module.walk([&](triton::tle::DSLRegionOp op) {
+      if (!op.getBody().empty())
+        return;
+      auto source = op->getAttrOfType<StringAttr>("tle_raw.source_id");
+      auto infos = op->getAttrOfType<ArrayAttr>("tle_raw.arg_info_list");
+      if (!source || !infos ||
+          !llvm::is_contained(regionDialects, op.getRegionDialect().str())) {
+        return;
+      }
+
+      py::list outputMarks;
+      for (unsigned i = 0; i < op.getNumOperands(); ++i)
+        outputMarks.append(llvm::is_contained(op.getOutputOperandIndices(), i));
+
+      py::list arguments;
+      for (auto [i, operand] : llvm::enumerate(op.getOperands())) {
+        py::dict argument;
+        StringRef kind = cast<StringAttr>(infos[i]).getValue();
+        argument["kind"] = kind.str();
+
+        if (kind == "tensor_fragment") {
+          auto type = dyn_cast<RankedTensorType>(operand.getType());
+          if (!type || !type.getEncoding())
+            throw std::runtime_error(
+                "fragment arguments require distributed tensor layouts");
+          std::string element;
+          llvm::raw_string_ostream os(element);
+          type.getElementType().print(os);
+          argument["element_type"] = element;
+          argument["count"] = triton::gpu::getTotalElemsPerThread(type);
+        } else if (auto type = dyn_cast<RankedTensorType>(operand.getType())) {
+          if (kind != "tensor")
+            throw std::runtime_error(
+                "non-fragment ranked tensors require tensor kind");
+          std::string element;
+          llvm::raw_string_ostream elementStream(element);
+          type.getElementType().print(elementStream);
+          argument["rank"] = type.getRank();
+          argument["element_type"] = element;
+        } else if (auto type =
+                       dyn_cast<triton::gpu::MemDescType>(operand.getType())) {
+          std::string element;
+          llvm::raw_string_ostream elementStream(element);
+          type.getElementType().print(elementStream);
+          std::string memorySpace;
+          llvm::raw_string_ostream memorySpaceStream(memorySpace);
+          type.getMemorySpace().print(memorySpaceStream);
+          argument["rank"] = type.getRank();
+          argument["element_type"] = element;
+          argument["memory_space"] = memorySpace;
+        } else {
+          std::string valueType;
+          llvm::raw_string_ostream os(valueType);
+          Type vtype = operand.getType();
+          vtype.print(os);
+          argument["value_type"] = valueType;
+          if (auto pointerType = dyn_cast<triton::PointerType>(vtype)) {
+            argument["address_space"] = pointerType.getAddressSpace();
+          }
+        }
+        arguments.append(argument);
+      }
+
+      auto dumped =
+          dumps(py::make_tuple(source.getValue().str(), arguments, outputMarks),
+                py::arg("sort_keys") = true,
+                py::arg("separators") = py::make_tuple(",", ":"));
+      llvm::SHA256 hasher;
+      hasher.update(dumped.cast<std::string>());
+      auto digest = hasher.final();
+      std::string hash = llvm::toHex(digest);
+
+      std::string symbol = "__tle_raw_wrapper_" + hash;
+      if (registeredSymbols.insert(symbol).second) {
+        py::dict wrapper;
+        wrapper["source_id"] = source.getValue().str();
+        wrapper["symbol"] = symbol;
+        wrapper["arguments"] = arguments;
+        wrapper["output_marks"] = outputMarks;
+        wrappers.append(wrapper);
+      }
+      op->setAttr("tle_raw.wrapper_symbol",
+                  FlatSymbolRefAttr::get(module.getContext(), symbol));
+    });
+    return wrappers;
+  });
+
   ADD_PASS_WRAPPER_0("add_tle_convert_arg_to_memdesc",
                      mlir::triton::tle::createTleConvertArgToMemDesc);
   ADD_PASS_WRAPPER_0("add_tle_remove_redundant_copy",
@@ -1361,23 +1576,41 @@ void init_tle_raw_passes(py::module &&m) {
 }
 
 void init_llvm(py::module &&m) {
-  m.def("parse_llvm_ir",
-        [](std::string_view text, llvm::LLVMContext &llvmContext,
-           mlir::MLIRContext &mlirContext) -> mlir::ModuleOp {
-          std::unique_ptr<llvm::MemoryBuffer> buffer =
-              llvm::MemoryBuffer::getMemBuffer(text);
-          llvm::SMDiagnostic error;
-          std::unique_ptr<llvm::Module> llvmModule =
-              llvm::parseIR(buffer->getMemBufferRef(), error, llvmContext);
-          if (!llvmModule) {
-            llvm::report_fatal_error(
-                "failed to parse IR: " + error.getMessage() +
-                "lineno: " + std::to_string(error.getLineNo()));
+  m.def(
+      "parse_llvm_ir",
+      [](std::string_view text, llvm::LLVMContext &llvmContext,
+         mlir::MLIRContext &mlirContext) -> mlir::ModuleOp {
+        std::unique_ptr<llvm::MemoryBuffer> buffer =
+            llvm::MemoryBuffer::getMemBuffer(text);
+        llvm::SMDiagnostic error;
+        std::unique_ptr<llvm::Module> llvmModule =
+            llvm::parseIR(buffer->getMemBufferRef(), error, llvmContext);
+        if (!llvmModule) {
+          llvm::report_fatal_error(
+              "failed to parse IR: " + error.getMessage() +
+              "lineno: " + std::to_string(error.getLineNo()));
+        }
+        llvm::SmallVector<llvm::GlobalVariable *> temporary_globals;
+        for (auto &global : llvmModule->globals())
+          if (global.getName().starts_with("__tle_raw_remove_after_ir_parse__"))
+            temporary_globals.push_back(&global);
+        if (!temporary_globals.empty()) {
+          llvm::removeFromUsedLists(*llvmModule, [&](llvm::Constant *entry) {
+            return llvm::is_contained(temporary_globals,
+                                      entry->stripPointerCasts());
+          });
+          for (auto *temporary_global : temporary_globals) {
+            temporary_global->removeDeadConstantUsers();
+            if (!temporary_global->use_empty())
+              throw std::runtime_error("raw temporary global still in use: " +
+                                       temporary_global->getName().str());
+            temporary_global->eraseFromParent();
           }
-          return mlir::translateLLVMIRToModule(std::move(llvmModule),
-                                               &mlirContext)
-              ->clone();
-        });
+        }
+        return mlir::translateLLVMIRToModule(std::move(llvmModule),
+                                             &mlirContext)
+            ->clone();
+      });
 }
 
 void init_triton_tle_dsa(py::module m);
@@ -1412,6 +1645,10 @@ void init_triton_tle(py::module &&m) {
   init_triton_tle_utils(m.def_submodule("utils"));
   init_triton_tle_ir(m.def_submodule("ir"));
   init_triton_tle_passes(m.def_submodule("passes"));
+#ifdef __FLAGTREE_COMMON_IR__
+  init_triton_tle_passes_commonir(
+      m.def_submodule("passes").def_submodule("commonir"));
+#endif
   init_tle_raw_ir(m.def_submodule("raw_ir"));
   init_tle_raw_passes(m.def_submodule("raw_passes"));
   init_llvm(m.def_submodule("llvm"));

@@ -119,3 +119,5 @@ jobs:
             --initial-rep 1 \
             --cache-dir /tmp/flagtree_tileir_ci_03_cache \
             --clear-cache
+          python3 -m pytest -s python/test/tle/unit/test_custom_types.py
+          python3 python/tutorials/tle/11-struct-types.py

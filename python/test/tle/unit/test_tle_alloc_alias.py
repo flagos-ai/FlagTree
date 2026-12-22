@@ -38,6 +38,9 @@ class TestAllocAlias:
             )
             return "fake_layout"
 
+        def make_nv_mma_shared_encoding_attr(self, *args):
+            return "fake_nv_mma_layout"
+
         def get_memdesc_type(self, shape, element_ty, layout, space, alloc_shape=None):
             self.memdesc_type_args = (list(shape), element_ty, layout, space, alloc_shape)
             return ("memdesc", tuple(shape), element_ty, layout, space,
@@ -49,6 +52,18 @@ class TestAllocAlias:
         def create_memdesc_alias(self, result_ty, src, offset_bytes):
             self.memdesc_alias_args = (result_ty, src, offset_bytes)
             return "alias_handle"
+
+        def tile_get_string_attr(self, name):
+            return f"tile_attr_{name}"
+
+        def tile_get_buffer_type(self, shape, element_ty, memory_space):
+            return ("tile_buf", tuple(shape), element_ty, memory_space)
+
+        def create_tile_get_memdesc(self, result_ty, src):
+            return src
+
+        def create_tile_buffer_from_memdesc(self, result_ty, src):
+            return src
 
         def mark_musa_tle_auto_shared_layout(self, handle):
             if handle != "alloc_handle":
@@ -78,8 +93,10 @@ class TestAllocAlias:
         )
 
     @pytest.mark.skip_if_tle_unsupported("gpu.alloc")
-    def test_alloc_alias_creates_typed_memdesc_alias_view(self):
+    def test_alloc_alias_creates_typed_memdesc_alias_view(self, monkeypatch):
         """alloc(alias=...) returns a typed view without creating a new allocation."""
+        from triton.experimental.tle.language.gpu import core
+        monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", True)
         buffer, semantic = self._make_buffer([4, 16, 32])
         alias = tle.gpu.alloc(
             (2, 16, 16),
@@ -102,11 +119,31 @@ class TestAllocAlias:
         )
 
     @pytest.mark.skip_if_tle_unsupported("gpu.alloc")
+    def test_alloc_alias_preserves_three_slots_in_rank_five_workspace(self, monkeypatch):
+        from triton.experimental.tle.language.gpu import core
+
+        monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", False)
+        monkeypatch.setattr(core.iluvatar_copy, "enabled", lambda: False)
+        monkeypatch.setattr(core.metax_layout, "use_auto_shared_layout", lambda _: False)
+        monkeypatch.setattr(core.mthreads_common, "enabled", lambda: False)
+        buffer, semantic = self._make_buffer([24576])
+        shape = [3, 32, 2, 2, 64]
+        alias = tle.gpu.alloc(shape, tl.float16, alias=buffer, nv_mma_shared_layout=True, _semantic=semantic)
+
+        assert alias.shape == shape
+        assert semantic.builder.memdesc_alias_args == (
+            ("memdesc", tuple(shape), "fp16", "fake_nv_mma_layout", "smem", None),
+            "base",
+            0,
+        )
+
+    @pytest.mark.skip_if_tle_unsupported("gpu.alloc")
     def test_alloc_alias_skips_mthreads_auto_layout_marker(self, monkeypatch):
         """The mthreads auto-layout marker only accepts local allocations."""
         from triton.experimental.tle.language.gpu import core as gpu_core
 
         monkeypatch.setattr(gpu_core.mthreads_common, "enabled", lambda: True)
+        monkeypatch.setattr(gpu_core.tle_semantic, "COMMON_IR_ENABLED", True)
         buffer, semantic = self._make_buffer([4, 16, 32])
 
         alias = tle.gpu.alloc(

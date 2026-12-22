@@ -135,6 +135,7 @@ class CUDAOptions:
     sanitize_overflow: bool = True
     arch: str = None
     instrumentation_mode: str = ""
+    flagcx_load: bool = False
     # flagtree pipeline enhance: per-kernel switches of the pipelining fixes
     # (all subject to FLAGTREE_PIPELINE_ENHANCE); they can be set from a
     # triton.Config like num_stages.
@@ -213,6 +214,10 @@ class CUDABackend(BaseBackend):
         super().__init__(target)
         self.binary_ext = "cubin"
 
+    def set_env_option_defaults(self, options: dict) -> None:
+        if options.get("flagcx_load") is None:
+            options["flagcx_load"] = knobs.nvidia.flagcx_load
+
     def parse_options(self, opts) -> Any:
         # Enable debug mode for ConSan, so device-side assertions are not optimized out
         if "instrumentation_mode" in opts and opts["instrumentation_mode"] == "consan":
@@ -220,6 +225,7 @@ class CUDABackend(BaseBackend):
 
         args = {'arch': knobs.runtime.override_arch or f"sm{self.target.arch}"}
         args.update({k: opts[k] for k in CUDAOptions.__dataclass_fields__.keys() if k in opts if opts[k] is not None})
+        self.set_env_option_defaults(args)
         capability = int(self._parse_arch(args["arch"]))
 
         # begin flagtree tle
@@ -313,6 +319,7 @@ class CUDABackend(BaseBackend):
         passes.ttir.add_reorder_broadcast(pm)
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
+        passes.ttir.add_loop_vectorize(pm)
         passes.ttir.add_loop_unroll(pm)
         # flagtree: Plan logical roots after TTIR cleanup and before assigning register layouts.
         if hasattr(tle.passes, "add_plan_logical_domains"):
@@ -324,6 +331,9 @@ class CUDABackend(BaseBackend):
 
     @staticmethod
     def make_ttgir(mod, metadata, opt, capability):
+        # flagtree keep smem read order
+        keep_smem_read_order = knobs.compilation.keep_smem_read_order
+
         # Set maxnreg on all kernels, if it was provided.
         if opt.maxnreg is not None:
             mod.set_attr("ttg.maxnreg", ir.builder(mod.context).get_int32_attr(opt.maxnreg))
@@ -332,9 +342,9 @@ class CUDABackend(BaseBackend):
         dump_enabled = pm.enable_debug()
         emuTF32 = (capability // 10 >= 8)
         # Keep the source pointer DAG visible in TTIR, just like the device
-        # remote path. Fuse node transfers only at the TTIR -> TTGIR boundary,
+        # remote path. Fuse remote transfers only at the TTIR -> TTGIR boundary,
         # while pointer provenance and original argument ordinals are intact.
-        tle.passes.add_fuse_node_remote_transfers(pm)
+        tle.passes.add_fuse_remote_transfers(pm)
         # flagtree tle distributed
         if DistributedRtContext().is_lite_mode:
             tle.passes.add_params_for_distribution(pm)
@@ -372,7 +382,11 @@ class CUDABackend(BaseBackend):
         # begin flagtree tle
         tle.passes.add_select_encodings(pm)
         tle.passes.add_insert_local_pointer_barriers(pm)
-        tle.passes.add_optimize_local_pointer_loads(pm)
+        # flagtree keep smem read order
+        if keep_smem_read_order:
+            tle.passes.add_optimize_local_pointer_loads(pm, keep_smem_read_order)
+        else:
+            tle.passes.add_optimize_local_pointer_loads(pm)
         tle.passes.add_optimize_local_pointer_stores(pm)
         # end flagtree tle
         passes.ttgpuir.add_accelerate_matmul(pm)
@@ -401,7 +415,12 @@ class CUDABackend(BaseBackend):
             passes.common.add_canonicalizer(pm)
             passes.ttgpuir.add_combine_tensor_select_and_if(pm)
             tle.passes.add_lower_pipe_to_nvws(pm)
+            if tle is not None:
+                tle.passes.add_restore_pipe_function_calls(pm)
             nvidia.passes.hopper.add_hopper_warpspec(pm, opt.num_stages, dump_enabled)
+            if tle is not None:
+                # Pipe calls also exist in kernels without warp-specialized regions.
+                nvidia.passes.hopper.add_lower_ws_tokens(pm)
             tle.passes.add_downgrade_invalid_async_copy(pm)
             CUDABackend._add_assign_latencies(pm, opt)  # flagtree pipeline enhance
             passes.ttgpuir.add_schedule_loops(pm)
@@ -413,6 +432,11 @@ class CUDABackend(BaseBackend):
             passes.ttgpuir.add_fuse_nested_loops(pm)
             passes.common.add_canonicalizer(pm)
             passes.ttir.add_triton_licm(pm)
+            if tle is not None:
+                # Explicit pipes do not need Hopper's automatic warp partitioning.
+                tle.passes.add_lower_pipe_to_nvws(pm)
+                tle.passes.add_restore_pipe_function_calls(pm)
+                nvidia.passes.hopper.add_lower_ws_tokens(pm)
             passes.ttgpuir.add_optimize_accumulator_init(pm)
             passes.ttgpuir.add_hoist_tmem_alloc(pm, False)
             nvidia.passes.ttnvgpuir.add_promote_lhs_to_tmem(pm)
@@ -445,7 +469,12 @@ class CUDABackend(BaseBackend):
         passes.ttgpuir.add_remove_layout_conversions(pm, knobs.nvidia.rlc_enhance)
         nvidia.passes.ttnvgpuir.add_interleave_tmem(pm)
         passes.ttgpuir.add_reduce_data_duplication(pm)
-        passes.ttgpuir.add_reorder_instructions(pm)
+        # flagtree keep smem read order: the option has its own binding, which exists only in a build that
+        # defines __FLAGTREE_KEEP_SMEM_READ_ORDER__; any other build runs the original pass
+        if keep_smem_read_order and hasattr(passes.ttgpuir, "add_reorder_instructions_keep_smem_read_order"):
+            passes.ttgpuir.add_reorder_instructions_keep_smem_read_order(pm)
+        else:
+            passes.ttgpuir.add_reorder_instructions(pm)
         # flagtree tle: Lowering load with tt.load.async attribute
         tle.passes.add_lower_async_load(pm)
         passes.ttir.add_loop_aware_cse(pm)
@@ -465,11 +494,13 @@ class CUDABackend(BaseBackend):
             passes.ttgpuir.add_expand_concat_dot_operand(pm)
 
         pm.run(mod, 'make_ttgir')
+        if hasattr(nvidia.passes.ttnvgpuir, "fold_identity_layout_conversions"):
+            nvidia.passes.ttnvgpuir.fold_identity_layout_conversions(mod)
         # flagtree pipeline enhance: whether a loop keeps its wgmma accumulator
         # in flight across the iterations (see _make_cubin_with_carry_guard).
         metadata["pipeline_wgmma_carry_applied"] = bool(
             mod.get_operation().get_bool_attr("flagtree.pipeline_wgmma_carry"))
-        metadata["tle_node_buffer_bindings"] = mod.get_operation().get_str_attr("tle.node_buffer_bindings") or ""
+        metadata["tle_remote_buffer_bindings"] = mod.get_operation().get_str_attr("tle.remote_buffer_bindings") or ""
         # begin flagtree tle
         # launch_cooperative_grid may be toggled during frontend semantic lowering
         # (e.g. device_mesh + distributed_barrier grid mode), so refresh it here.
@@ -554,17 +585,18 @@ class CUDABackend(BaseBackend):
             passes.ttgpuir.add_concurrency_sanitizer(pm)
         passes.ttgpuir.add_allocate_global_scratch_memory(pm)
         nvidia.passes.ttnvgpuir.add_proxy_fence_insertion(pm, capability)
+
+        pm.run(mod, 'make_llir.before_tle_passes')
+        pm = ir.pass_manager(mod.context)
+        pm.enable_debug()
         # flagtree tle raw: Materialize deferred tle_raw sources before inlining DSL regions.
-        from .deferred_raw import (
-            finish_deferred_raw_materialize,
-            deferred_raw_materialize,
-        )
+        from .deferred_raw import deferred_raw_materialize
         deferred_raw_materialize(pm, mod)
-        # Inline TLE DSL regions before TritonGPU->LLVM lowering so no
-        # `tle.dsl_region` op survives into the conversion pipeline.
+        # Inline non-deferred TLE DSL regions before TritonGPU->LLVM lowering.
         tle.raw_passes.add_tle_dsl_region_inline(pm)
         # Keep this as an idempotent guard for externally provided TTGIR.
         tle.passes.add_allocate_named_barriers(pm)
+
         # instrumentation point here so we can override IRs above (e.g., ttir and ttgir)
         if CUDABackend.instrumentation:
             CUDABackend.instrumentation.patch("ttgpuir_to_llvmir", pm, mod.context)
@@ -573,6 +605,8 @@ class CUDABackend(BaseBackend):
         passes.common.add_cse(pm)
         nvidia.passes.ttnvgpuir.add_nvgpu_to_llvm(pm)
         nvidia.passes.ttnvgpuir.add_warp_specialize_to_llvm(pm)
+        if hasattr(tle, "passes"):
+            tle.passes.add_shared_offset_function_abi(pm)
         passes.common.add_canonicalizer(pm)
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
@@ -585,7 +619,6 @@ class CUDABackend(BaseBackend):
             CUDABackend.instrumentation.patch("llvmir_to_llvm", pm, mod.context)
 
         pm.run(mod, 'make_llir')
-        finish_deferred_raw_materialize()
 
         if knobs.compilation.dump_ir_extract_di_local_variables:
             # comments below on why separate it

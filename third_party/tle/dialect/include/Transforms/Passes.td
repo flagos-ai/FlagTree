@@ -27,26 +27,26 @@
 
 include "mlir/Pass/PassBase.td"
 
-def TritonTleFuseNodeRemoteTransfers
-    : Pass<"triton-tle-fuse-node-remote-transfers", "mlir::ModuleOp"> {
-  let summary = "fuse node remote pointer copies into TLE transfers";
+def TritonTleFuseRemoteTransfers
+    : Pass<"triton-tle-fuse-remote-transfers", "mlir::ModuleOp"> {
+  let summary = "fuse remote pointer copies into TLE transfers";
 
   let description = [{
     At the TTIR-to-TTGIR boundary, matches direct one-dimensional contiguous
     copies between an entry-function global pointer argument and a
-    pointer-valued node ``tle.remote_pointers`` marker. Tensor accesses must
+    device or node ``tle.remote_pointers`` transfer marker. Tensor accesses must
     reuse the same ``tt.make_range(0, N)`` and may be unmasked or use the same
     contiguous prefix mask on both sides. Prefix lengths must satisfy
     ``1 <= valid_n <= N``; constant violations are rejected during compilation
     and dynamic violations trigger a device assertion. Without a range, the copy
     transfers one element; scalar masks are rejected. The
     load/store/address chain
-    is replaced with the existing result-less node transfer form, and local
+    is replaced with ``tle.remote_put`` or ``tle.remote_get``, and local
     pointer argument ordinals are recorded as module metadata for host-side
     registered-buffer validation.
     After fusion and dead-address cleanup, all surviving ranked tensors,
-    including those in functions without node transfers, are limited to 2^20
-    elements. Larger node transfer descriptions (up to the IR construction
+    including those in functions without remote transfers, are limited to 2^20
+    elements. Larger remote transfer descriptions (up to the IR construction
     limit of 2^25) are legal only if they are eliminated before this check.
   }];
 
@@ -116,6 +116,14 @@ def TritonTleOptimizeLocalPointerLoads
   let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
                            "mlir::triton::TritonDialect",
                            "mlir::triton::tle::TleDialect"];
+
+  let options = [
+    Option<"keepSmemReadOrder", "keep-smem-read-order",
+           "bool", /*default*/"false",
+           "Re-issue a load within its block and with no write in between: at "
+           "the layout conversion that uses it, or just before the shared "
+           "barrier that stops it (FLAGTREE_KEEP_SMEM_READ_ORDER)">
+  ];
 }
 
 def TritonTleOptimizeLocalPointerStores
@@ -349,13 +357,15 @@ def TritonTleLowerBarriers
   let description = [{
     This pass lowers the public ``tle.gpu`` barrier API IR.  Mbarrier-backed
     barriers become region-owned shared i64 allocations plus ttng init/wait/arrive
-    ops. Initialization is published to the participating threads. At the end of
-    the defining region, owned barriers are invalidated between rendezvous before
-    their shared storage can be reused. Caller-provided barriers remain borrowed.
+    ops. Initialization is published to the participating threads. When control
+    leaves the initialized scope, owned barriers are invalidated between
+    rendezvous before their shared storage can be reused. Caller-provided
+    barriers remain borrowed.
     Named barriers become statically numbered ttng named barrier ops.
   }];
 
   let dependentDialects = ["mlir::arith::ArithDialect",
+                           "mlir::cf::ControlFlowDialect",
                            "mlir::gpu::GPUDialect",
                            "mlir::triton::gpu::TritonGPUDialect",
                            "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect",
@@ -443,6 +453,58 @@ def TritonTlePlanLogicalDomains
                            "mlir::triton::tle::TleDialect"];
 }
 #endif // __TLE_TILED_SMEM__
+def TritonTleLowerPipeToRDNA
+    : Pass<"triton-tle-lower-pipe-to-rdna", "mlir::ModuleOp"> {
+  let summary = "lower CTA SMEM TLE pipe operations to AMD/RDNA mbarrier ops";
+
+  let description = [{
+    RDNA analogue of triton-tle-lower-pipe-to-nvws. Lowers the CTA-scoped SMEM
+    pipe IR produced by tle.pipe to the AMD hardware mbarrier ops
+    (triton::amdgpu::{Init,Arrive,Wait}BarrierOp): a per-stage full/empty
+    mbarrier pair with whole-CTA participant counts, correctness-first (no warp
+    specialization or async transport). The amd dialect is loaded at run time, so
+    it is not declared as a dependent dialect here (the pass is a no-op on builds
+    without the amd backend).
+  }];
+
+  let dependentDialects = ["mlir::arith::ArithDialect",
+                           "mlir::gpu::GPUDialect",
+                           "mlir::triton::TritonDialect",
+                           "mlir::triton::gpu::TritonGPUDialect"];
+}
+
+def TritonTleRestorePipeFunctionCalls
+    : Pass<"triton-tle-restore-pipe-function-calls", "mlir::ModuleOp"> {
+  let summary = "restore noinline pipe helper calls after NVWS state materialization";
+
+  let description = [{
+    Pipe analysis temporarily inlines private helpers so each pipe lifecycle
+    operation can be associated with its concrete NVWS control state. After
+    NVWS token lowering has materialized barriers and task metadata, this pass
+    outlines the marked call scopes again. Repeated calls to one specialized
+    helper share one private function and pass the concrete control state as
+    ordinary TTGIR operands.
+  }];
+
+  let dependentDialects = ["mlir::triton::tle::TleDialect",
+                           "mlir::triton::TritonDialect",
+                           "mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect"];
+}
+
+def TritonTleSharedOffsetFunctionABI
+    : Pass<"triton-tle-shared-offset-function-abi", "mlir::ModuleOp"> {
+  let summary = "Pass Shared device-function arguments as arena-relative offsets";
+  let description = [{
+    After NVIDIA LLVM lowering, convert Shared pointer leaves of internal
+    device-function arguments to 32-bit offsets from global_smem. Callers
+    encode and callees decode, including nested memdesc structures. Constant
+    call-site offsets no longer keep absolute Shared addresses live from pipe
+    initialization through an entire persistent entry. Returns and external
+    function interfaces retain their existing representation.
+  }];
+  let dependentDialects = ["mlir::LLVM::LLVMDialect"];
+}
 
 def TritonTleLowerExtractTile
     : Pass<"triton-tle-lower-extract-tile", "mlir::ModuleOp"> {

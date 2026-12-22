@@ -33,6 +33,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/ExplicitLayout.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -464,7 +465,7 @@ collectConsumerEncodingVotes(Value root,
       }
       if (auto remote = dyn_cast<triton::tle::RemotePointersOp>(owner)) {
         // Node mode reuses src but has no pointer result to propagate.
-        if (remote.getSpace() != "node")
+        if (!remote.isTransferMarker())
           enqueue(remote.getResult());
         continue;
       }
@@ -557,8 +558,13 @@ static bool tryFoldPointerConvertLayout(triton::gpu::ConvertLayoutOp convert,
       return false;
     // Moving the conversion across an access changes its execution layout.
     // Do not replace an explicit memory contract with the pointer's layout.
-    if (Attribute required = getTleExplicitMemoryEncoding(owner);
-        required && required != srcEncoding)
+    Attribute required = getTleExplicitMemoryEncoding(owner);
+#if (defined(__TLE__) || defined(__ILUVATAR_TLE__)) && !defined(__HCU__)
+    if (auto load = dyn_cast<triton::LoadOp>(owner);
+        !required && load && usesCudaLayoutHints(load))
+      required = getTleLayoutHint(load.getResult());
+#endif
+    if (required && required != srcEncoding)
       return false;
     uses.push_back(&use);
   }
@@ -856,7 +862,7 @@ class SelectEncodingsPass
             }
             if (auto remote = dyn_cast<triton::tle::RemotePointersOp>(owner)) {
               // Node mode reuses src but has no result encoding to update.
-              if (remote.getSpace() == "node")
+              if (remote.isTransferMarker())
                 continue;
               auto remoteResultTy =
                   dyn_cast<RankedTensorType>(remote.getResult().getType());
@@ -916,7 +922,7 @@ class SelectEncodingsPass
     module.walk([&](triton::tle::RemotePointersOp op) {
       // Node mode also has src now, but it has no pointer result whose axis
       // properties could be propagated.
-      if (op.getSpace() == "node")
+      if (op.isTransferMarker())
         return;
       module->setAttr(kTleEnableEncodingRematerializationAttr,
                       UnitAttr::get(module.getContext()));
