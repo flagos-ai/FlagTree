@@ -38,6 +38,9 @@ class TestAllocAlias:
             )
             return "fake_layout"
 
+        def make_nv_mma_shared_encoding_attr(self, *args):
+            return "fake_nv_mma_layout"
+
         def get_memdesc_type(self, shape, element_ty, layout, space, alloc_shape=None):
             self.memdesc_type_args = (list(shape), element_ty, layout, space, alloc_shape)
             return ("memdesc", tuple(shape), element_ty, layout, space,
@@ -113,6 +116,25 @@ class TestAllocAlias:
             ("memdesc", (2, 16, 16), "fp16", "fake_layout", "smem", None),
             "base",
             64,
+        )
+
+    @pytest.mark.skip_if_tle_unsupported("gpu.alloc")
+    def test_alloc_alias_preserves_three_slots_in_rank_five_workspace(self, monkeypatch):
+        from triton.experimental.tle.language.gpu import core
+
+        monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", False)
+        monkeypatch.setattr(core.iluvatar_copy, "enabled", lambda: False)
+        monkeypatch.setattr(core.metax_layout, "use_auto_shared_layout", lambda _: False)
+        monkeypatch.setattr(core.mthreads_common, "enabled", lambda: False)
+        buffer, semantic = self._make_buffer([24576])
+        shape = [3, 32, 2, 2, 64]
+        alias = tle.gpu.alloc(shape, tl.float16, alias=buffer, nv_mma_shared_layout=True, _semantic=semantic)
+
+        assert alias.shape == shape
+        assert semantic.builder.memdesc_alias_args == (
+            ("memdesc", tuple(shape), "fp16", "fake_nv_mma_layout", "smem", None),
+            "base",
+            0,
         )
 
     @pytest.mark.skip_if_tle_unsupported("gpu.alloc")

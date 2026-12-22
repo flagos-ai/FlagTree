@@ -282,7 +282,7 @@ convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
       return WalkResult::interrupt();
     OpBuilder builder(op);
     auto alloc = builder.create<ttg::LocalAllocOp>(op.getLoc(), *memDescType);
-    if (auto alignment = op->getAttrOfType<IntegerAttr>("tle.gpu_alignment"))
+    if (auto alignment = op->getAttrOfType<IntegerAttr>("alignment"))
       alloc.setAlignmentAttr(alignment);
     mapped[op.getResult()] = alloc;
     eraseOps.push_back(op);

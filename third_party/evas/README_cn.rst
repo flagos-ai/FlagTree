@@ -39,7 +39,7 @@ FlagTree 不执行自动 GCC 探测。
      - ``f6ded0be897e2878612dd903f7e8bb85448269e5``
      - 原生前端编译，记录于 ``cmake/llvm-hash.txt``
    * - FLIR
-     - ``4ad96efad2f890c2b1d6135674775787d6c7f363``
+     - ``e64025a314eb1ef5549f1de21190d15e972cb504``
      - 指针分析与可复用降级，在构建钩子中为 EVAS 固定版本
    * - EVAS SDK
      - 配套打包发布的 EVAS SDK

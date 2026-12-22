@@ -148,8 +148,9 @@ class range(_tl_range):
     """
     FlagTree/TLE extension of :func:`triton.language.range`.
 
-    Behaves exactly like ``tl.range`` but adds the ``reorder`` hint, a TLE-specific
-    extension that is intentionally kept out of the upstream Triton primitive.
+    Behaves exactly like ``tl.range`` but adds the ``reorder`` and
+    ``loop_vectorize_factor`` hints, TLE-specific extensions that are intentionally
+    kept out of the upstream Triton primitive.
 
     :param reorder: Only takes effect together with ``loop_unroll_factor``; instructs the
         FlagTree ``reorder-loop-loads`` optimization to issue the loads of later unrolled
@@ -171,14 +172,30 @@ class range(_tl_range):
         Requires a FlagTree build with ``__FLAGTREE_REORDER_LOOP_LOADS__`` enabled;
         ``FLAGTREE_REORDER_LOOP_LOADS=0`` (``knobs.language.reorder_loop_loads``)
         drops the hint at run time.
-    :type reorder: bool or int
+    :type reorder: bool
+
+    :param loop_vectorize_factor: Number of independent iterations to vectorize
+        together. Must be a compile-time integer and a positive power of two.
+
+        When vectorization produces a vector loop and a scalar tail, both inherit
+        ``loop_unroll_factor`` and ``reorder``. With ``loop_unroll_factor=k`` and
+        ``reorder=True``, load reordering in the vector loop covers ``k`` vector
+        groups, corresponding to ``k * loop_vectorize_factor`` original iterations.
+        In the scalar tail, ``k`` still counts original iterations.
     """
 
     def __init__(self, arg1, arg2=None, step=None, num_stages=None, loop_unroll_factor=None,
                  disallow_acc_multi_buffer=False, flatten=False, warp_specialize=False, disable_licm=False,
-                 reorder=False):
+                 reorder=False, loop_vectorize_factor=None):
+        factor = tl._unwrap_if_constexpr(loop_vectorize_factor)
+        if factor is not None:
+            if isinstance(factor, bool) or not isinstance(factor, int):
+                raise ValueError("loop_vectorize_factor must be a compile-time integer")
+            if factor <= 0 or factor & (factor - 1):
+                raise ValueError("loop_vectorize_factor must be a positive power of two")
         super().__init__(arg1, arg2, step, num_stages, loop_unroll_factor, disallow_acc_multi_buffer, flatten,
                          warp_specialize, disable_licm)
+        self.loop_vectorize_factor = loop_vectorize_factor
         reorder = tl._unwrap_if_constexpr(reorder)
         if not (isinstance(reorder, builtins.bool) or (isinstance(reorder, builtins.int) and reorder >= 1)):
             raise ValueError(f"tle.range: reorder must be a bool or an int >= 1, got {reorder!r}")
@@ -446,6 +463,97 @@ def memory_space(input, space, _builder=None, _semantic: TLESemantic | None = No
     return input
 
 
+_SHARDING_BACKENDS = ("enflame", )
+_SHARDING_ARCHS = ("gcu400", "gcu410")
+_CLUSTER_AXIS_TOKENS = ("cluster_x", "cluster_y", "cluster_z")
+
+
+def _require_sharding_backend(_semantic=None):
+    """Reject cluster placement on backends/archs that ignore the placement attrs."""
+    from triton import _flagtree_backend
+    backend = getattr(_flagtree_backend, "FLAGTREE_BACKEND", "")
+    options = getattr(getattr(_semantic, "builder", None), "options", None)
+    arch = getattr(options, "arch", None)
+    enflame_sharding_arch = arch is None or arch in _SHARDING_ARCHS
+    if backend not in _SHARDING_BACKENDS or not enflame_sharding_arch:
+        raise ValueError("tle.gpu.alloc sharding is only supported on the Enflame (GCU400/410) placement pipeline; "
+                         f"current FLAGTREE_BACKEND is {backend!r}, target arch is {arch!r}")
+
+
+def _resolve_sharding_placement(sharding, storage, _semantic, *, split_ranks=None):
+    if storage is not tle.smem:
+        raise ValueError("sharding is only supported for tle.gpu.smem allocations")
+
+    split = getattr(sharding, "split", None)
+    partial = getattr(sharding, "partial", None)
+    if split is None or partial is None:
+        raise TypeError(f"sharding must be a tle.sharding(...) spec, got {type(sharding).__name__}")
+    if partial:
+        raise ValueError(f"alloc sharding cannot be partial, got {list(partial)}")
+
+    if split and split_ranks is not None and len(split) > max(split_ranks):
+        raise ValueError(f"alloc sharding splits {len(split)} tensor dims, "
+                         f"but the buffer contract accepts at most {max(split_ranks)}")
+
+    mesh = getattr(sharding, "mesh", None)
+    axes = {axis for dim_axes in split for axis in dim_axes}
+    cluster_axes = tuple(mesh._physical_cluster_dim_names) if mesh is not None else ()
+    if mesh is None:
+        if axes:
+            raise TypeError("alloc sharding requires a mesh to resolve the split axis")
+    elif not cluster_axes:
+        raise ValueError(f"alloc sharding requires a block_cluster mesh; "
+                         f"mesh axes are {list(mesh.dim_names)}")
+
+    if mesh is not None:
+        invalid_names = [name for name in cluster_axes if not name.startswith("cluster_")]
+        if invalid_names:
+            raise ValueError(f"enflame block_cluster axes must be named 'cluster_*', got {invalid_names}")
+        extra_launch_axes = [name for name in mesh.launch_dim_names if name not in cluster_axes]
+        if extra_launch_axes:
+            raise ValueError(f"enflame alloc sharding does not support mixing block_cluster with other "
+                             f"launch axes: {extra_launch_axes}")
+        if len(cluster_axes) > len(_CLUSTER_AXIS_TOKENS):
+            raise ValueError(f"mesh exposes {len(cluster_axes)} cluster axes; only "
+                             f"{len(_CLUSTER_AXIS_TOKENS)} are supported")
+
+    invalid = sorted(axis for axis in axes if axis not in cluster_axes)
+    if invalid:
+        raise ValueError(f"alloc sharding split axes must be cluster dimensions "
+                         f"{list(cluster_axes)}, got {invalid}")
+
+    if mesh is not None and (mesh.shape != mesh._physical_shape or mesh.dim_names != mesh._physical_dim_names
+                             or tuple(mesh._physical_ids) != tuple(builtins.range(len(mesh._physical_ids)))):
+        raise ValueError(f"alloc sharding does not support reshaped or sliced meshes; "
+                         f"mesh member mapping does not match the physical topology "
+                         f"(shape {mesh.shape}, physical shape {mesh._physical_shape})")
+
+    for axis in sorted(axes):
+        if axis not in mesh.dim_names:
+            raise ValueError(f"alloc sharding split axis {axis!r} is not a mesh dimension; "
+                             f"mesh axes are {list(mesh.dim_names)}")
+
+    canonical_axis = None
+    if len(axes) > 1:
+        if len(axes) == len(cluster_axes):
+            # Splitting over every cluster axis leaves no single replica axis:
+            # the buffer is shared by the whole cluster.
+            canonical_axis = None
+        else:
+            raise ValueError(f"alloc sharding supports at most one split axis, got {sorted(axes)}")
+    elif axes:
+        axis = next(iter(axes))
+        index = cluster_axes.index(axis)
+        canonical_axis = _CLUSTER_AXIS_TOKENS[index]
+
+    # Make the launch cluster dimensions available even when the kernel never
+    # calls tle.remote(..., scope=mesh). Imported lazily to avoid a module cycle.
+    if mesh is not None and _semantic is not None:
+        from ..distributed import _apply_mesh_cluster_launch
+        _apply_mesh_cluster_launch(mesh, _semantic)
+    return canonical_axis
+
+
 @tl.builtin
 def alloc(
     shape: tuple,
@@ -457,6 +565,7 @@ def alloc(
     alias_offset_bytes: int = 0,
     nv_mma_shared_layout=True,
     alignment_bytes: Optional[int] = None,
+    sharding=None,
     _semantic: TLESemantic | None = None,
 ) -> tle.buffered_tensor:
     """
@@ -491,6 +600,27 @@ def alloc(
         alignment_bytes: Additional power-of-two alignment for a new Shared
             allocation (for example, a byte arena containing aligned aliases).
             Does not weaken the layout alignment. Not valid for alias views.
+        sharding: Optional ``tle.sharding(...)`` spec declaring the cluster
+            placement of this buffer:
+              * one split axis  -> cluster-shared, one replica per coordinate on
+                that axis (records the low-level ``mesh_axis`` attribute);
+              * no split axis   -> cluster-shared, a single replica reused by the
+                whole cluster;
+              * omitted         -> CTA-private, one replica per CTA.
+            On Enflame the mesh must be a ``block_cluster`` mesh (``node``/
+            ``device``-only and ``block``-only meshes are rejected) and every
+            split axis must be a cluster dimension (``cluster_x``,
+            ``cluster_m``, ...), mapped onto the canonical cluster dimension by
+            position. ``split`` describes the logical payload tile: a rank-3
+            allocation with a leading pipeline-stage dimension accepts either
+            the payload rank or the storage rank, and any other rank is
+            rejected. Partial specs are rejected. Splitting across every cluster
+            axis makes the buffer shared by the whole cluster (no ``mesh_axis``);
+            splitting a proper subset of more than one axis is rejected. Only
+            the Enflame GCU400/410 lowering consumes
+            ``ttg.local_alloc.mesh_share`` / ``mesh_axis``; elsewhere the
+            placement is rejected rather than silently kept CTA-private.
+            ``alias`` and ``init_value`` are not supported with ``sharding``.
         _semantic: Semantic analyzer (internal use)
 
     Returns:
@@ -585,10 +715,35 @@ def alloc(
             _semantic.builder, unwrapped_shape))
         if use_mthreads_buffer:
             mthreads_buffer.validate_shape(unwrapped_shape)
-        # A plain linear MemDesc describes a physical arena, not a logical
-        # matrix. Its byte extent need not fit a ranked register tensor.
-        physical_buffer = (len(unwrapped_shape) == 1 and not nv_mma_shared_layout) or (isinstance(
-            layout, tle.shared_layout) and all(dim & (dim - 1) == 0 for dim in unwrapped_shape[1:]))
+
+        # Normalize and validate the cluster placement before dispatching to a
+        # storage implementation, so every path either honors the spec or
+        # reports that it cannot.
+        sharding = tl._unwrap_if_constexpr(sharding)
+        sharding_axis = None
+        if sharding is not None:
+            _require_sharding_backend(_semantic)
+            if use_mthreads_buffer:
+                raise ValueError("tle.gpu.alloc sharding is not supported with mthreads buffers")
+            if alias is not None:
+                raise ValueError("tle.gpu.alloc sharding is not supported on alias views")
+            if init_value is not None:
+                raise ValueError("tle.gpu.alloc sharding is not supported with init_value")
+            # A rank-3 allocation carries a leading pipeline-stage dimension and
+            # its split spec describes the payload tile, so accept both ranks.
+            split_ranks = {len(unwrapped_shape)}
+            if len(unwrapped_shape) == 3:
+                split_ranks.add(len(unwrapped_shape) - 1)
+            sharding_axis = _resolve_sharding_placement(sharding, storage, _semantic, split_ranks=split_ranks)
+
+        # Linear arenas and higher-rank staging buffers use physical MemDescs.
+        # Preserve their leading extent under both automatic and explicit shared layouts.
+        automatic_staging_layout = storage is tle.smem and layout is None and len(unwrapped_shape) > 3
+        physical_layout = isinstance(layout, tle.shared_layout) or automatic_staging_layout
+        power_of_two_payload = all(dim & (dim - 1) == 0 for dim in unwrapped_shape[1:])
+        physical_buffer = ((len(unwrapped_shape) == 1 and not nv_mma_shared_layout)
+                           or (physical_layout and power_of_two_payload))
+
         non_power_payload_axes = ([] if use_mthreads_buffer or physical_buffer else
                                   [axis for axis, dim in enumerate(payload_shape, payload_offset) if dim & (dim - 1)])
         if len(non_power_payload_axes) > 1:
@@ -679,7 +834,9 @@ def alloc(
 
         alignment_attr = None
         if alignment_bytes is not None:
-            # An explicit arena requirement cannot weaken the layout alignment.
+            # NVMMA's largest swizzle period is 1024 B; ordinary Swizzled
+            # layouts require 16 B. An explicit arena requirement is a
+            # lower bound, never an override that weakens either layout.
             layout_alignment = 1024 if isinstance(layout, tle.nv_mma_shared_layout) else 16
             alignment_attr = _semantic.builder.get_int32_attr(max(alignment_bytes, layout_alignment))
 
@@ -694,13 +851,18 @@ def alloc(
                 _semantic,
             )
             if alignment_attr is not None:
-                buffer.handle.set_attr("tle.gpu_alignment", alignment_attr)
+                buffer.handle.set_attr("alignment", alignment_attr)
             if metax_auto_shared_layout:
                 buffer.handle.set_attr("metax.auto_shared_layout", _semantic.builder.get_unit_attr())
             if mthreads_auto_sqmma_shared_layout:
                 buffer.handle.set_attr("musa_tle.auto_shared_layout", _semantic.builder.get_unit_attr())
             if init_value is not None and mthreads_common.enabled():
                 buffer.handle.set_attr("musa_tle.initialized_alloc", _semantic.builder.get_unit_attr())
+            if sharding is not None:
+                buffer.handle.set_attr("ttg.local_alloc.mesh_share", _semantic.builder.get_bool_attr(True))
+                if sharding_axis is not None:
+                    buffer.handle.set_attr("ttg.local_alloc.mesh_axis",
+                                           _semantic.builder.get_string_attr(sharding_axis))
             return buffer
 
         if storage == tle.smem:
@@ -745,6 +907,18 @@ def alloc(
                 mthreads_wgmma.mark_auto_shared_layout(_semantic.builder, tensor_handle)
             if logical_candidate:
                 _semantic.builder.mark_logical_alloc_candidate(tensor_handle, unwrapped_shape, logical_non_power_axis)
+            # Cluster placement of this buffer. Three states, all expressed through
+            # ttg.local_alloc.mesh_share / mesh_axis:
+            #   sharding with one split axis -> mesh_share, mesh_axis=<that axis>
+            #                                   (one replica per axis coordinate)
+            #   sharding with no split axis  -> mesh_share only
+            #                                   (one replica for the whole cluster)
+            #   no sharding                  -> CTA-private (one replica per CTA)
+            if sharding is not None:
+                tensor_handle.set_attr("ttg.local_alloc.mesh_share", _semantic.builder.get_bool_attr(True))
+                if sharding_axis is not None:
+                    tensor_handle.set_attr("ttg.local_alloc.mesh_axis",
+                                           _semantic.builder.get_string_attr(sharding_axis))
         else:
             raise ValueError(f"Storage type {storage} not yet supported")
 
@@ -910,7 +1084,18 @@ def alloc_barriers(
     _semantic: TLESemantic | None = None,
     _generator=None,
 ) -> tle.barrier:
-    """Allocate a TLE GPU barrier array."""
+    """Allocate a TLE GPU barrier array.
+
+    A barrier with ``init=PENDING`` and no ``expect_bytes`` can be used as a
+    hardware named barrier (``barrier_wait``/``barrier_arrive`` without
+    ``phaseIdx``); ``init=READY`` or ``expect_bytes`` select the mbarrier
+    forms.
+
+    PPU: only the named form exists. The compiler rejects a phased
+    ``barrier_wait``/``barrier_arrive``, and a barrier allocated with
+    ``init=READY`` or ``expect_bytes`` cannot be used as a named one. See
+    ``barrier_wait`` for what a named barrier orders on PPU.
+    """
     _mark_wgmma_user_promise(_semantic, _generator)
 
     num_barriers = _require_barrier_int(num_barriers, "num_barriers")
@@ -959,7 +1144,7 @@ def alloc_barrier(
     _semantic: TLESemantic | None = None,
     _generator=None,
 ) -> tle.barrier:
-    """Allocate a single TLE GPU barrier."""
+    """Allocate a single TLE GPU barrier; see ``alloc_barriers``."""
     return alloc_barriers(
         1,
         arrive_count,
@@ -972,7 +1157,19 @@ def alloc_barrier(
 
 @tl.builtin
 def barrier_wait(barr, phaseIdx=None, _semantic: TLESemantic | None = None, _generator=None) -> None:
-    """Wait on a TLE GPU barrier slot."""
+    """Wait on a TLE GPU barrier slot.
+
+    Without ``phaseIdx`` the slot is a hardware named barrier (``bar.sync`` on
+    NVIDIA); with ``phaseIdx`` it is an mbarrier.
+
+    PPU: only the named form exists, and it orders shared memory between the
+    warp groups, not global memory (``bar.sync`` orders both): the arriving
+    warps drain their shared-memory accesses before signalling, their global
+    stores may still be in flight when the wait returns. Data handed to
+    another group through global memory must be ordered by the kernel, for
+    example with ``tl.debug_barrier()`` in the writing group before it
+    arrives, which drains that group's global accesses.
+    """
     slot = _barrier_slot(barr, _semantic)
     if phaseIdx is None:
         if slot.expect_bytes is not None:
@@ -994,7 +1191,15 @@ def barrier_wait(barr, phaseIdx=None, _semantic: TLESemantic | None = None, _gen
 
 @tl.builtin
 def barrier_arrive(barr, arrive_count=1, phaseIdx=None, _semantic: TLESemantic | None = None, _generator=None) -> None:
-    """Arrive on a TLE GPU barrier slot."""
+    """Arrive on a TLE GPU barrier slot.
+
+    Without ``phaseIdx`` the slot is a hardware named barrier (``bar.arrive``
+    on NVIDIA); with ``phaseIdx`` it is an mbarrier.
+
+    PPU: only the named form exists, and it publishes the arriving warps'
+    shared-memory accesses only, not their global stores; see
+    ``barrier_wait`` for how to order data handed over through global memory.
+    """
     slot = _barrier_slot(barr, _semantic)
     arrive_count = _require_barrier_int(arrive_count, "arrive_count")
     if arrive_count <= 0:
