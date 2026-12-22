@@ -1628,6 +1628,23 @@ def copy(
     if not isinstance(is_async, builtins.bool):
         raise ValueError(f"copy is_async must be a compile-time bool, got {type(is_async).__name__}")
 
+    def static_copy_shape(dims, op):
+        dims = tuple(tl._unwrap_if_constexpr(dim) for dim in dims)
+        if any(isinstance(dim, builtins.bool) or not isinstance(dim, builtins.int) or dim <= 0 for dim in dims):
+            raise ValueError(f"{op} shape must contain only positive static integers")
+        return dims
+
+    def descriptor_offsets(offsets, descriptor):
+        offsets = tl._unwrap_if_constexpr(offsets)
+        if offsets is None:
+            raise ValueError("TMA copy requires offsets")
+        if isinstance(offsets, (str, bytes)) or not hasattr(offsets, "__iter__"):
+            raise ValueError(f"Offsets must be tuple or list, but got {type(offsets)}")
+        offsets = tuple(offsets)
+        if len(offsets) != len(descriptor.shape):
+            raise ValueError("Offsets and descriptor shape must have the same rank")
+        return offsets
+
     def normcopy(
         src: tl.tensor,
         dst: tle.buffered_tensor,
@@ -1750,20 +1767,7 @@ def copy(
                 "One operand must be tl.tensor_descriptor (global memory) and the other must be tle.buffered_tensor (local memory)"
             )
 
-        if not isinstance(shape, (tuple, list)):
-            # Try to handle Triton tuple-like objects
-            if hasattr(shape, '__iter__'):
-                shape = tuple(shape)
-            else:
-                raise ValueError(f"Shape parameter must be tuple or list, but got {type(shape)}")
-
-        if not isinstance(offsets, (tuple, list)):
-            # Try to handle Triton tuple-like objects
-            if hasattr(offsets, '__iter__'):
-                offsets = tuple(offsets)
-            else:
-                raise ValueError(f"Shape parameter must be tuple or list, but got {type(shape)}")
-
+        offsets = descriptor_offsets(offsets, desc)
         barrier_slot = None
         expect_bytes = -1
         if barrier is not None:
@@ -1784,7 +1788,6 @@ def copy(
                                  "declare the full logical block in the descriptor")
             _semantic.builder.mark_logical_tensor_descriptor(desc.handle, shape)
             copy_shape_args = (shape, )
-        assert len(offsets) == len(desc.shape), "Offsets and shape must have the same length"
         offsets = _semantic._convert_to_ir_values(offsets, require_i64=False)
         copy_policy_args = ({} if not eviction_policy else
                             {"eviction_policy": _semantic._str_to_eviction_policy(eviction_policy)})
@@ -1864,9 +1867,7 @@ def copy(
             async_shape = tuple(async_shape.values)
         if not isinstance(async_shape, (tuple, list)):
             raise ValueError("copy(is_async=True) shape must be a tuple/list of positive static integers")
-        async_shape = tuple(tl._unwrap_if_constexpr(dim) for dim in async_shape)
-        if any(isinstance(dim, builtins.bool) or not isinstance(dim, builtins.int) or dim <= 0 for dim in async_shape):
-            raise ValueError("copy(is_async=True) shape must contain only positive static integers")
+        async_shape = static_copy_shape(async_shape, "copy(is_async=True)")
         src_shape = tuple(src.type.shape)
         dst_shape = tuple(int(tl._unwrap_if_constexpr(dim)) for dim in dst.type.shape)
         if async_shape != src_shape or async_shape != dst_shape:
@@ -1933,15 +1934,7 @@ def copy(
                 buffer = dst if src is descriptor else src
                 offsets = mthreads_copy.validate_descriptor_copy(descriptor, buffer, shape, offsets)
         if descriptor is not None:
-            if offsets is None:
-                raise ValueError("TMA copy requires offsets")
-            if not isinstance(offsets, (tuple, list)):
-                if hasattr(offsets, '__iter__'):
-                    offsets = tuple(offsets)
-                else:
-                    raise ValueError(f"Offsets must be tuple or list, but got {type(offsets)}")
-            if len(offsets) != len(descriptor.shape):
-                raise ValueError("Offsets and descriptor shape must have the same rank")
+            offsets = descriptor_offsets(offsets, descriptor)
         else:
             if eviction_policy:
                 raise ValueError("GPU CommonIR copy does not support eviction policies")
@@ -1950,7 +1943,7 @@ def copy(
                     "GPU CommonIR normal copy does not support offsets; offset the global pointers instead")
             if (backend == "cuda" and direction == CopyDirection.GM_TO_LOCAL and not is_async
                     and hasattr(_semantic.builder, "mark_logical_pointer_copy")):
-                requested = tuple(int(tl._unwrap_if_constexpr(dim)) for dim in shape)
+                requested = static_copy_shape(shape, "copy")
                 if requested != tuple(dst.type.shape):
                     # Reuse the load/local_pointers/store pattern expected by
                     # logical planning. It checks the root after inlining.

@@ -5,6 +5,7 @@ import triton
 import triton.language as tl
 import triton.experimental.tle.language as tle
 from triton._common_ir import ENABLED
+from triton._flagtree_backend import FLAGTREE_BACKEND
 
 pytestmark = pytest.mark.skipif(not ENABLED, reason="requires FLAGTREE_COMMON_IR build")
 
@@ -69,3 +70,30 @@ def test_invalid_buffer_semantics(case, message):
     src = torch.empty(16, dtype=torch.float32, device="cuda")
     with pytest.raises(triton.CompilationError, match=message):
         _invalid[(1, )](src, case)
+
+
+@triton.jit
+def _logical_pointer_copy(src, ROWS: tl.constexpr, COPY_ROWS: tl.constexpr):
+    buf = tle.gpu.alloc([ROWS, 256], tl.float16)
+    rows = tl.arange(0, 128)
+    ptrs = src + rows[:, None] * 256 + tl.arange(0, 256)[None, :]
+    tle.gpu.copy(ptrs, buf, [COPY_ROWS, 256], mask=rows[:, None] < 80)
+
+
+@pytest.mark.skipif(FLAGTREE_BACKEND != "", reason="logical shared allocations require NVIDIA")
+@pytest.mark.parametrize("rows, copy_rows, message", [
+    (128, 80, "partial CommonIR pointer copy requires a logical stage"),
+    (96, 80, "logical pointer copy shape must match the logical stage shape"),
+    (80, 96, "logical pointer copy shape must match the logical stage shape"),
+])
+def test_logical_pointer_copy_requires_matching_stage(rows, copy_rows, message, capfd):
+    with pytest.raises(RuntimeError, match="PassManager::run failed"):
+        _logical_pointer_copy.warmup(torch.float16, rows, copy_rows, grid=(1, ))
+    assert message in capfd.readouterr().err
+
+
+@pytest.mark.skipif(FLAGTREE_BACKEND != "", reason="logical shared allocations require NVIDIA")
+@pytest.mark.parametrize("copy_rows", [80.5, "80", True, 0, -1])
+def test_logical_pointer_copy_requires_static_integers(copy_rows):
+    with pytest.raises(triton.CompilationError, match="shape must contain only positive static integers"):
+        _logical_pointer_copy.warmup(torch.float16, 80, copy_rows, grid=(1, ))
