@@ -54,6 +54,98 @@ Operation *GCUDialect::materializeConstant(OpBuilder &builder, Attribute value,
 }
 
 //===----------------------------------------------------------------------===//
+// MatMul epilogue attribute.
+//===----------------------------------------------------------------------===//
+// Textual form (unchanged by the hand-written parser):
+//   #gcu.matmul_epilogue<code = mul, mode = cube, scalar = 5.0e-01 : f32>
+// `code` and `mode` are required enum keywords; `scalar` is optional.
+Attribute MatmulEpilogueAttr::parse(AsmParser &parser, Type odsType) {
+  // Both enum parameters are required, but initialise them anyway: on a
+  // malformed input the early returns above must not leave anything
+  // uninitialised (that is exactly what -Werror=maybe-uninitialized caught in
+  // the tablegen'd `struct(params)` parser).
+  MatmulEpilogueCode code = MatmulEpilogueCode::Add;
+  MatmulEpilogueMode mode = MatmulEpilogueMode::None;
+  FloatAttr scalar;
+  bool sawCode = false;
+  bool sawMode = false;
+  bool sawScalar = false;
+
+  if (parser.parseLess())
+    return {};
+  if (succeeded(parser.parseOptionalGreater())) {
+    parser.emitError(parser.getCurrentLocation(),
+                     "expected 'code' and 'mode' parameters");
+    return {};
+  }
+
+  do {
+    StringRef key;
+    if (parser.parseKeyword(&key) || parser.parseEqual())
+      return {};
+    if (!sawCode && key == "code") {
+      StringRef keyword;
+      if (parser.parseKeyword(&keyword))
+        return {};
+      std::optional<MatmulEpilogueCode> parsed =
+          symbolizeMatmulEpilogueCode(keyword);
+      if (!parsed) {
+        parser.emitError(parser.getCurrentLocation())
+            << "expected one of: add, mul, relu, relu6, leaky_relu, prelu, "
+               "softplus, sigmoid, gelu, tanh, swish, exp, lnx, rec, rsqrt, "
+               "sinx";
+        return {};
+      }
+      code = *parsed;
+      sawCode = true;
+    } else if (!sawMode && key == "mode") {
+      StringRef keyword;
+      if (parser.parseKeyword(&keyword))
+        return {};
+      std::optional<MatmulEpilogueMode> parsed =
+          symbolizeMatmulEpilogueMode(keyword);
+      if (!parsed) {
+        parser.emitError(parser.getCurrentLocation())
+            << "expected one of: none, element, channel, tensor, cube";
+        return {};
+      }
+      mode = *parsed;
+      sawMode = true;
+    } else if (!sawScalar && key == "scalar") {
+      if (parser.parseAttribute(scalar))
+        return {};
+      sawScalar = true;
+    } else {
+      parser.emitError(parser.getCurrentLocation())
+          << "duplicate or unknown struct parameter name: " << key;
+      return {};
+    }
+  } while (succeeded(parser.parseOptionalComma()));
+
+  if (parser.parseGreater())
+    return {};
+  if (!sawCode) {
+    parser.emitError(parser.getCurrentLocation(),
+                     "struct is missing required parameter: code");
+    return {};
+  }
+  if (!sawMode) {
+    parser.emitError(parser.getCurrentLocation(),
+                     "struct is missing required parameter: mode");
+    return {};
+  }
+  return MatmulEpilogueAttr::get(parser.getContext(), code, mode, scalar);
+}
+
+void MatmulEpilogueAttr::print(AsmPrinter &printer) const {
+  printer << "<code = " << stringifyMatmulEpilogueCode(getCode())
+          << ", mode = " << stringifyMatmulEpilogueMode(getMode());
+  if (FloatAttr scalar = getScalar())
+    printer << ", scalar = " << scalar;
+  printer << ">";
+}
+
+//===----------------------------------------------------------------------===//
 // GCU target attribute.
 //===----------------------------------------------------------------------===//
 LogicalResult

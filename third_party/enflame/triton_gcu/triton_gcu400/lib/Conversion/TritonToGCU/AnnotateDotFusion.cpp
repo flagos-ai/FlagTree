@@ -143,69 +143,6 @@ static bool exceedOaccReuseLimit(triton::ExternElementwiseOp extOp) {
          getOaccReuseMaxNum(extOp.getOperation()) / numTensorValues;
 }
 
-// Collect the element types of an elementwise fusion region before conversion
-// (tensor operands/results).  Mirrors FusionRegionInfo::analyze's rules: i1 is
-// only counted when some user is not a broadcast (otherwise it is handled by
-// the alloca path).
-static void collectFusionElementTypes(triton::gcu::ElementwiseFusionRegionOp op,
-                                      unsigned &minBpe, unsigned &maxBpe) {
-  // Keep this set identical to ElementwiseFusionAnalysis (the lowering) so the
-  // admission plan computed here and the plan used by the lowering agree:
-  //   - an i1 input is dropped only when every user is a *last-dim* broadcast;
-  //     dim0 broadcasts and any other i1 use request the vbool data-layout
-  //     conversion, which counts i1 towards the bpe set;
-  //   - i1 results are dropped only while that conversion is not needed.
-  DenseSet<Type> elementTypes;
-  Block *body = op.getBody();
-  bool needCvtVboolDataLayout = false;
-  for (BlockArgument arg : body->getArguments()) {
-    auto ty = dyn_cast<RankedTensorType>(arg.getType());
-    if (!ty)
-      continue;
-    Type elem = ty.getElementType();
-    if (elem.isInteger(1)) {
-      bool lastDimBroadcastOnly =
-          !arg.getUsers().empty() &&
-          llvm::all_of(arg.getUsers(), [](Operation *user) {
-            auto bcast = dyn_cast<triton::BroadcastOp>(user);
-            if (!bcast)
-              return false;
-            auto srcTy = bcast.getSrc().getType();
-            auto resTy = bcast.getType();
-            for (int i = 0; i < srcTy.getRank(); ++i)
-              if (srcTy.getDimSize(i) != resTy.getDimSize(i))
-                return i == srcTy.getRank() - 1;
-            return false;
-          });
-      if (lastDimBroadcastOnly)
-        continue;
-      needCvtVboolDataLayout = true;
-    }
-    elementTypes.insert(elem);
-  }
-  for (Value result : op.getResults()) {
-    if (auto ty = dyn_cast<RankedTensorType>(result.getType())) {
-      if (ty.getElementType().isInteger(1) && !needCvtVboolDataLayout)
-        continue;
-      elementTypes.insert(ty.getElementType());
-    }
-  }
-  for (Operation &o : body->without_terminator()) {
-    for (Value result : o.getResults()) {
-      auto ty = dyn_cast<RankedTensorType>(result.getType());
-      if (ty && !ty.getElementType().isInteger(1))
-        elementTypes.insert(ty.getElementType());
-    }
-  }
-  minBpe = 8;
-  maxBpe = 1;
-  for (Type elem : elementTypes) {
-    unsigned bpe = triton::gcu::getBpe(elem);
-    minBpe = std::min(minBpe, bpe);
-    maxBpe = std::max(maxBpe, bpe);
-  }
-}
-
 // Admission check for the dot -> elementwise-fusion annotation.
 //
 // This pass moves the dot's accumulator from local memory into OACC
@@ -219,7 +156,7 @@ static bool exceedOaccLimit(triton::gcu::ElementwiseFusionRegionOp fusionOp,
                             Value dotResult) {
   unsigned minBpe = 8;
   unsigned maxBpe = 1;
-  collectFusionElementTypes(fusionOp, minBpe, maxBpe);
+  triton::gcu::collectFusionElementTypes(fusionOp, minBpe, maxBpe);
   if (minBpe > maxBpe)
     return false;
 
@@ -229,23 +166,16 @@ static bool exceedOaccLimit(triton::gcu::ElementwiseFusionRegionOp fusionOp,
   unsigned tripCount =
       static_cast<unsigned>(triton::gcu::ceilDiv(totalNumElems, vectorLength));
   auto plan = triton::gcu::computeFusionUnrollPlan(
-      fusionOp, vectorLength, maxBpe, tripCount, dotResult);
+      fusionOp, vectorLength, maxBpe, tripCount, dotResult,
+      /*remap=*/{}, /*excludePublishedFromLive=*/false);
 
-  uint64_t demand = static_cast<uint64_t>(plan.loopCnt) *
-                        static_cast<uint64_t>(std::max(1u, plan.livePerStep)) *
-                        plan.oaccPerValue +
-                    static_cast<uint64_t>(plan.reservedOacc);
-  uint64_t limit = static_cast<uint64_t>(
-      mlir::triton::gcu::getOaccMaxNum(fusionOp.getOperation()));
-  // llvm::errs() << "aaaaaa exceedOaccLimit: "
-  //              << " loopCnt=" << plan.loopCnt
-  //              << " livePerStep=" << plan.livePerStep
-  //              << " oaccPerValue=" << plan.oaccPerValue
-  //              << " publishedAccs=" << plan.publishedAccs
-  //              << " reservedOacc=" << plan.reservedOacc
-  //              << " freeOacc=" << plan.freeOacc << " demand=" << demand
-  //              << " limit=" << limit << " exceeded=" << (demand > limit)
-  //              << "\n";
+  // Same complete demand the lowering uses, against the shared per-warp
+  // budget, so admission and lowering agree.
+  uint64_t demand = static_cast<uint64_t>(plan.reservedOacc) +
+                    static_cast<uint64_t>(plan.enclosingOacc) +
+                    static_cast<uint64_t>(plan.externalLiveOacc) +
+                    static_cast<uint64_t>(plan.unrolledOacc);
+  uint64_t limit = static_cast<uint64_t>(plan.oaccBudget);
   return demand > limit;
 }
 

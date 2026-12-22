@@ -6,6 +6,7 @@ endif()
 
 add_mlir_conversion_library(MLIRTritonToGCU_${arch}
   TritonToGCU.cpp
+  AnnotateGCUMatmulSched.cpp
   ReduceOpToGCU.cpp
   AccelerateMatmul.cpp
   OptimizeDotOperands.cpp
@@ -16,8 +17,10 @@ add_mlir_conversion_library(MLIRTritonToGCU_${arch}
   LoadStoreOpToGCU.cpp
   TritonFuncOpFlatten.cpp
   TritonFusion.cpp
+  GCUNormalizeLocalStore.cpp
   TritonLoadStoreToDma.cpp
   TritonGCURemoveLayoutConversions.cpp
+  TritonGCURemoveLayoutConversions38.cpp
   TritonGCULayoutOptimize.cpp
   TritonConvertTensorPointer.cpp
   Utility.cpp
@@ -26,6 +29,7 @@ add_mlir_conversion_library(MLIRTritonToGCU_${arch}
   TleLowerPipeToGcuws.cpp
   TleToTritonGCU.cpp
   TleOpToGCU.cpp
+  TLEFlagCxDistributeOpToGCU.cpp
   TritonGCULocalMemOptimize.cpp
   TritonGCUInsertProducerFences.cpp
   AllocateWarpGroups.cpp
@@ -34,7 +38,7 @@ add_mlir_conversion_library(MLIRTritonToGCU_${arch}
   AnnotateDotAllocaReuse.cpp
   ReduceScanCommon.cpp
   Vectorize.cpp
-  FusionOpUtils.cpp
+  TritonFusionUtils.cpp
   Constants.h
 
   DEPENDS

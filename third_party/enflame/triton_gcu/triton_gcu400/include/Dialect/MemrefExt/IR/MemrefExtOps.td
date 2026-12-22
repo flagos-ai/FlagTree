@@ -37,7 +37,7 @@ class MemrefExt_Op<string mnemonic, list<Trait> traits = []> :
 //
 // Memset Op (tag version)
 //
-def GCU_MemsetStartOp : MemrefExt_Op<"memset_start", [MemoryEffectsOpInterface]> {
+def GCU_MemsetStartOp : MemrefExt_Op<"memset_start", [AttrSizedOperandSegments, MemoryEffectsOpInterface]> {
   let summary = "Memset";
   let description = [{
     `memref_ext.memset_start` msmet a value to buffer.
@@ -45,11 +45,22 @@ def GCU_MemsetStartOp : MemrefExt_Op<"memset_start", [MemoryEffectsOpInterface]>
   let arguments = (ins AnyMemRef:$dst,
                        AnyTypeOf<[AnySignlessInteger, AnyFloat]>:$value,
                        AnyMemRef:$tag_memref,
-                       Variadic<Index>:$tag_indices);
+                       Variadic<Index>:$tag_indices,
+                       Optional<AnyType>:$pipeline);
 
-  let assemblyFormat = [{$dst `,` $value `,` $tag_memref `[` $tag_indices `]` attr-dict `:`
-    type($dst) `,` type($value) `,` type($tag_memref)}];
+  let assemblyFormat = [{$dst `,` $value `,` $tag_memref `[` $tag_indices `]` (`,` `pipeline_` `=` $pipeline^)? attr-dict `:`
+    type($dst) `,` type($value) `,` type($tag_memref) (`,` type($pipeline)^)?}];
   let hasVerifier = 1;
+  let builders = [
+    // Legacy signature without the optional `pipeline` operand (attached later
+    // when the DTE notifies its pipe).
+    OpBuilder<(ins "::mlir::Value":$dst, "::mlir::Value":$value,
+                   "::mlir::Value":$tag_memref,
+                   "::mlir::ValueRange":$tag_indices), [{
+      build($_builder, $_state, dst, value, tag_memref, tag_indices,
+            /*pipeline=*/::mlir::Value());
+    }]>
+  ];
   let extraClassDeclaration = [{
     void getEffects(
         SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &
@@ -77,11 +88,23 @@ def GCU_SliceStartOp : MemrefExt_Op<"slice_start",
                        Variadic<I32>:$offsets,
                        AnyType:$default_value,
                        AnyMemRef:$tag_memref,
-                       Variadic<Index>:$tag_indices);
+                       Variadic<Index>:$tag_indices,
+                       Optional<AnyType>:$pipeline);
 
-  let assemblyFormat = [{$dst `,` $src `[` $offsets `]` `,` $default_value `,` $tag_memref `[` $tag_indices `]` attr-dict `:`
-    type($dst) `,` type($src) `,` type($default_value) `,` type($tag_memref)}];
+  let assemblyFormat = [{$dst `,` $src `[` $offsets `]` `,` $default_value `,` $tag_memref `[` $tag_indices `]` (`,` `pipeline_` `=` $pipeline^)? attr-dict `:`
+    type($dst) `,` type($src) `,` type($default_value) `,` type($tag_memref) (`,` type($pipeline)^)?}];
   let hasVerifier = 1;
+  let builders = [
+    // Legacy signature without the optional `pipeline` operand (attached later
+    // when the DTE notifies its pipe).
+    OpBuilder<(ins "::mlir::Value":$dst, "::mlir::Value":$src,
+                   "::mlir::ValueRange":$offsets, "::mlir::Value":$default_value,
+                   "::mlir::Value":$tag_memref,
+                   "::mlir::ValueRange":$tag_indices), [{
+      build($_builder, $_state, dst, src, offsets, default_value, tag_memref,
+            tag_indices, /*pipeline=*/::mlir::Value());
+    }]>
+  ];
   let extraClassDeclaration = [{
     void getEffects(
         SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &
@@ -111,10 +134,22 @@ def GCU_SlicePadStartOp : MemrefExt_Op<"slice_pad_start",
                        Variadic<I32>:$slice_shape,
                        AnyType:$pad_value,
                        AnyMemRef:$tag_memref,
-                       Variadic<Index>:$tag_indices);
+                       Variadic<Index>:$tag_indices,
+                       Optional<AnyType>:$pipeline);
 
-  let assemblyFormat = [{$dst `,` $src `[` $offsets `]` `[` $slice_shape `]` `,` $pad_value `,` $tag_memref `[` $tag_indices `]` attr-dict `:`
-    type($dst) `,` type($src) `,` type($pad_value) `,` type($tag_memref)}];
+  let assemblyFormat = [{$dst `,` $src `[` $offsets `]` `[` $slice_shape `]` `,` $pad_value `,` $tag_memref `[` $tag_indices `]` (`,` `pipeline_` `=` $pipeline^)? attr-dict `:`
+    type($dst) `,` type($src) `,` type($pad_value) `,` type($tag_memref) (`,` type($pipeline)^)?}];
+
+  let builders = [
+    OpBuilder<(ins "::mlir::Value":$dst, "::mlir::Value":$src,
+                   "::mlir::ValueRange":$offsets,
+                   "::mlir::ValueRange":$slice_shape, "::mlir::Value":$pad_value,
+                   "::mlir::Value":$tag_memref,
+                   "::mlir::ValueRange":$tag_indices), [{
+      build($_builder, $_state, dst, src, offsets, slice_shape, pad_value,
+            tag_memref, tag_indices, /*pipeline=*/::mlir::Value());
+    }]>
+  ];
 
   let extraClassDeclaration = [{
     void getEffects(
@@ -163,9 +198,19 @@ def GCU_SliceDesliceStartOp : MemrefExt_Op<"slice_deslice_start", [AttrSizedOper
   let description = [{
     `memref_ext.slice_deslice_start` deslice a data from source to dst.
   }];
-  let arguments = (ins AnyMemRef:$dst, AnyMemRef:$src, Variadic<I32>:$offsets, Variadic<I32>:$slice_shape, Variadic<I32>:$dst_offsets, AnyMemRef:$tag_memref, Variadic<Index>:$tag_indices);
-  let assemblyFormat = [{$dst `,` $src `[` $offsets `]` `[` $slice_shape `]` `[` $dst_offsets `]` $tag_memref `[` $tag_indices `]` attr-dict `:`
-    type($dst) `,` type($src) `,` type($tag_memref)}];
+  let arguments = (ins AnyMemRef:$dst, AnyMemRef:$src, Variadic<I32>:$offsets, Variadic<I32>:$slice_shape, Variadic<I32>:$dst_offsets, AnyMemRef:$tag_memref, Variadic<Index>:$tag_indices, Optional<AnyType>:$pipeline);
+  let assemblyFormat = [{$dst `,` $src `[` $offsets `]` `[` $slice_shape `]` `[` $dst_offsets `]` $tag_memref `[` $tag_indices `]` (`,` `pipeline_` `=` $pipeline^)? attr-dict `:`
+    type($dst) `,` type($src) `,` type($tag_memref) (`,` type($pipeline)^)?}];
+  let builders = [
+    OpBuilder<(ins "::mlir::Value":$dst, "::mlir::Value":$src,
+                   "::mlir::ValueRange":$offsets,
+                   "::mlir::ValueRange":$slice_shape,
+                   "::mlir::ValueRange":$dst_offsets, "::mlir::Value":$tag_memref,
+                   "::mlir::ValueRange":$tag_indices), [{
+      build($_builder, $_state, dst, src, offsets, slice_shape, dst_offsets,
+            tag_memref, tag_indices, /*pipeline=*/::mlir::Value());
+    }]>
+  ];
   let extraClassDeclaration = [{
     void getEffects(
         SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &
@@ -249,9 +294,20 @@ def GCU_SliceBroadcastStartOp : MemrefExt_Op<"slice_broadcast_start", [AttrSized
                        Variadic<I32>:$offsets,
                        Variadic<I32>:$slice_shape,
                        AnyMemRef:$tag_memref,
-                       Variadic<Index>:$tag_indices);
-  let assemblyFormat = [{$dst `,` $src `[` $offsets `]` `[` $slice_shape `]` `,` $tag_memref `[` $tag_indices `]` attr-dict `:`
-    type($dst) `,` type($src) `,` type($tag_memref)}];
+                       Variadic<Index>:$tag_indices,
+                       Optional<AnyType>:$pipeline);
+  let assemblyFormat = [{$dst `,` $src `[` $offsets `]` `[` $slice_shape `]` `,` $tag_memref `[` $tag_indices `]` (`,` `pipeline_` `=` $pipeline^)? attr-dict `:`
+    type($dst) `,` type($src) `,` type($tag_memref) (`,` type($pipeline)^)?}];
+  let builders = [
+    OpBuilder<(ins "::mlir::Value":$dst, "::mlir::Value":$src,
+                   "::mlir::ValueRange":$offsets,
+                   "::mlir::ValueRange":$slice_shape,
+                   "::mlir::Value":$tag_memref,
+                   "::mlir::ValueRange":$tag_indices), [{
+      build($_builder, $_state, dst, src, offsets, slice_shape, tag_memref,
+            tag_indices, /*pipeline=*/::mlir::Value());
+    }]>
+  ];
   let extraClassDeclaration = [{
     void getEffects(
         SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &
@@ -280,9 +336,20 @@ def GCU_SliceTransposeStartOp : MemrefExt_Op<"slice_transpose_start", [AttrSized
                        Variadic<I32>:$layout,
                        AnyTypeOf<[AnySignlessInteger, AnyFloat]>:$value,
                        AnyMemRef:$tag_memref,
-                       Variadic<Index>:$tag_indices);
-  let assemblyFormat = [{$dst `,` $src `[` $offsets `]` `[` $layout `]` `,` $value `,` $tag_memref `[` $tag_indices `]` attr-dict `:`
-    type($dst) `,` type($src) `,` type($value) `,` type($tag_memref)}];
+                       Variadic<Index>:$tag_indices,
+                       Optional<AnyType>:$pipeline);
+  let assemblyFormat = [{$dst `,` $src `[` $offsets `]` `[` $layout `]` `,` $value `,` $tag_memref `[` $tag_indices `]` (`,` `pipeline_` `=` $pipeline^)? attr-dict `:`
+    type($dst) `,` type($src) `,` type($value) `,` type($tag_memref) (`,` type($pipeline)^)?}];
+  let builders = [
+    OpBuilder<(ins "::mlir::Value":$dst, "::mlir::Value":$src,
+                   "::mlir::ValueRange":$offsets,
+                   "::mlir::ValueRange":$layout, "::mlir::Value":$value,
+                   "::mlir::Value":$tag_memref,
+                   "::mlir::ValueRange":$tag_indices), [{
+      build($_builder, $_state, dst, src, offsets, layout, value, tag_memref,
+            tag_indices, /*pipeline=*/::mlir::Value());
+    }]>
+  ];
   let extraClassDeclaration = [{
     void getEffects(
         SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &

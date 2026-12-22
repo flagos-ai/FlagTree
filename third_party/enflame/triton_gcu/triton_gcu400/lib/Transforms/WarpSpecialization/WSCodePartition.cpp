@@ -216,7 +216,7 @@ static Operation *getUniqueActualConsumer(Operation *consumerOp) {
 //  - by producer ops. One producer corresponds to multiple channels. This
 //    grouping will be used to create buffers per shared producer.
 //  - by consumer ops. One consumer corresponds to multiple channels. This
-//  grouping will be used to create barriers per shared consumer.
+//  grouping will be used to create pipeline ops per shared consumer.
 // Also compute orderedChannels, which will be keyed by getDstOp() of
 // channels, to enforce deterministic order for map.
 void groupChannels(
@@ -255,15 +255,9 @@ void groupChannels(
     Operation *dst1 = c1->getDstOp(), *dst2 = c2->getDstOp();
     if (dst1 == dst2)
       return true;
-    // We only have one CommChannel for channels in channelsGroupedByConsumers.
-    // A CommChannel can have multiple tokens, one for each consumer taskId.
-    // Consider the case where channel v is between producer task 0 and
-    // consumer task 1, while channel p is between producer task 2 and
-    // consumer task 1, but in AllocBarrier, we only consider the first
-    // channel in the group.
+    // Check taskIds on srcOps and dstOps.
     if (getAsyncTaskIds(c1->getSrcOp()) != getAsyncTaskIds(c2->getSrcOp()))
       return false;
-    // Check taskIds on dstOps.
     if (getAsyncTaskIds(dst1) != getAsyncTaskIds(dst2))
       return false;
     auto dst1User = getUniqueActualConsumer(dst1);
@@ -401,80 +395,6 @@ void collectRegionsWithChannels(const SmallVector<Channel *> &channels,
         regionsWithChannels.insert(pOp);
     }
   }
-}
-
-// Create an allocation to hold the mbarriers.
-static Value createBarrierInit(triton::FuncOp funcOp, unsigned numWarps) {
-  OpBuilder builder(funcOp);
-  builder.setInsertionPointToStart(&(funcOp.getBody().front()));
-  return builder.create<ttgcu::InitBarrierOp>(funcOp->getLoc(), numWarps);
-}
-
-// channelsGroupedByConsumers: channels are grouped together.
-// Go through each group, check the first channel in the group, create a token
-// for each consumer taskId. Return a map that maps each channel + consumer
-// taskId to a token. Also update barrierAllocMap that maps each channel +
-// consumer taskId to a BarrierAlloc.
-void AllocBarrier(const DenseMap<Channel *, SmallVector<Channel *>>
-                      &channelsGroupedByConsumers,
-                  const SmallVector<Channel *> &orderedChannels,
-                  triton::FuncOp funcOp,
-                  DenseMap<Channel *, CommChannel> &barrierMap) {
-  OpBuilder builder(funcOp);
-  builder.setInsertionPointToStart(&(funcOp.getBody().front()));
-  for (auto *key : orderedChannels) {
-    auto it = channelsGroupedByConsumers.find(key);
-    LLVM_DEBUG({
-      LDBG() << "AllocBarrier key: consumer: ";
-      key->getDstOp()->dump();
-
-      LDBG() << "AllocBarrier channelsGroupedByConsumers:";
-      for (auto map_key : make_first_range(channelsGroupedByConsumers)) {
-        LDBG() << "representative consumer: ";
-        map_key->getDstOp()->dump();
-      }
-    });
-    assert(it != channelsGroupedByConsumers.end());
-    Channel *channel = it->second.front();
-
-    CommChannel commChannel;
-    // auto producerOp = it->second.front()->getSrcOp();
-    // auto dstOp = it->second.front()->getDstOp();
-
-    // if (isa<tt::DescriptorLoadOp>(producerOp)) {
-    //   commChannel.producerBarrier =
-    //       createBarrierInit(funcOp, channel->numWarps);
-    // }
-
-    for (auto consumerAsyncTaskId : channel->relation.second) {
-      commChannel.consumerBarriers[consumerAsyncTaskId] =
-          createBarrierInit(funcOp, channel->numWarps);
-    }
-
-    // Channels in the group share the same set of tokens.
-    for (auto &c : it->second) {
-      barrierMap[c] = commChannel;
-    }
-  }
-
-  LLVM_DEBUG({
-    LDBG() << "Communication Channels:";
-    for (auto &item : barrierMap) {
-      llvm::dbgs() << "\ndata channel: \n";
-      llvm::dbgs() << *item.first->getSrcOp() << "\n";
-      llvm::dbgs() << *item.first->getDstOp() << "\n";
-      llvm::dbgs() << "communication channel: \n";
-      for (auto &kv : item.second.tokens) {
-        llvm::dbgs() << "token: " << kv.first << " " << kv.second << "\n";
-      }
-      if (item.second.producerBarrier)
-        llvm::dbgs() << "producer barrier: " << *item.second.producerBarrier
-                     << "\n";
-      for (auto &kv : item.second.consumerBarriers)
-        llvm::dbgs() << "consumer barrier: " << kv.first << " " << kv.second
-                     << "\n";
-    }
-  });
 }
 
 // Create a buffer array for each producer op, if the producer is in a ForOp,
@@ -624,13 +544,11 @@ void collectPipelineChannels(
 }
 
 // Lower producers for channels. Here channels are grouped in
-// "channelsGroupedByConsumers". barrierMap tracks the set of tokens for each
-// channel.
+// "channelsGroupedByConsumers".
 void insertAsyncComm(
     triton::FuncOp funcOp,
     const DenseMap<Channel *, SmallVector<Channel *>>
         &channelsGroupedByConsumers,
-    const DenseMap<Channel *, CommChannel> &barrierMap,
     const DenseMap<Channel *, Value> &bufferMap,
     const DenseMap<Channel *, std::pair<Operation *, Operation *>> &copyOpMap,
     DenseSet<Operation *> &regionsWithChannels, bool innerBarrier) {
@@ -808,6 +726,8 @@ void insertAsyncComm(
     builder.setInsertionPointToStart(&(funcOp.getBody().front()));
     auto pipelineType = ttgcuws::PipelineType::get(
         headProducer->getContext(), numStages, producerCount, consumerCount,
+        ttgcuws::AddressSpaceAttr::get(headProducer->getContext(),
+                                       ttgcuws::AddressSpace::Local),
         /*inner_barrier=*/innerBarrier);
     auto pipeline = builder.createWithAsyncTaskIds<ttgcuws::InitPipelineOp>(
         funcOp->getLoc(), pipelineType);
@@ -843,25 +763,8 @@ void insertAsyncComm(
       auto consumerReleasePoint =
           consumerReleaseHeuristic(tailProducer, tailConsumer, consumerTaskId);
       builder.setInsertionPointAfter(consumerReleasePoint);
-      auto consumerReleaseOp =
-          builder.createWithAsyncTaskIds<ttgcuws::ConsumerReleaseOp>(
-              consumerReleasePoint->getLoc(), pipeline);
-
-      // Insert ArriveBarrierOp/WaitBarrierOp
-      if (!innerBarrier) {
-        auto &commChannel = barrierMap.find(kv.second.front())->second;
-        auto iter = commChannel.consumerBarriers.find(consumerTaskId);
-        if (iter != commChannel.consumerBarriers.end()) {
-          builder.setInsertionPoint(consumerWaitPoint);
-          auto barrier = iter->second;
-          builder.createWithAsyncTaskIds<ttgcu::ArriveBarrierOp>(
-              headConsumer->getLoc(), barrier);
-
-          builder.setInsertionPointAfter(consumerReleaseOp);
-          builder.createWithAsyncTaskIds<ttgcu::WaitBarrierOp>(
-              consumerReleaseOp->getLoc(), barrier);
-        }
-      }
+      builder.createWithAsyncTaskIds<ttgcuws::ConsumerReleaseOp>(
+          consumerReleasePoint->getLoc(), pipeline);
     }
 
     // Optimize load ops.
@@ -954,38 +857,26 @@ void doCodePartition(triton::FuncOp &funcOp, unsigned numBuffers,
     funcOp.dump();
   });
 
-  // Step 6: Alloc barrier for each consumer group.
-  DenseMap<Channel *, CommChannel> barrierMap;
-  if (!innerBarrier) {
-    LDBG() << "=============== Step6. AllocBarrier ===============";
-    AllocBarrier(channelsGroupedByConsumers, orderedChannels, funcOp,
-                 barrierMap);
-    LLVM_DEBUG({
-      LDBG() << "\nafter AllocBarrier";
-      funcOp.dump();
-    });
-  }
-
-  // Step 7: add async communication ops (ProducerAcquire etc).
-  LDBG() << "=============== Step7. insertAsyncComm ===============";
-  insertAsyncComm(funcOp, channelsGroupedByConsumers, barrierMap, bufferMap,
-                  copyOpMap, regionsWithChannels, innerBarrier);
+  // Step 6: add async communication ops (ProducerAcquire etc).
+  LDBG() << "=============== Step6. insertAsyncComm ===============";
+  insertAsyncComm(funcOp, channelsGroupedByConsumers, bufferMap, copyOpMap,
+                  regionsWithChannels, innerBarrier);
   LLVM_DEBUG({
     LDBG() << "\nwith SyncOps";
     funcOp.dump();
   });
 
-  // Step 8: If loadResult has a single use which is LocalAlloc, we can get rid
+  // Step 7: If loadResult has a single use which is LocalAlloc, we can get rid
   // of sharedLoad and replace all uses of LocalAlloc with viewLoad.
-  LDBG() << "=============== Step8. foldLocalLoads ===============";
+  LDBG() << "=============== Step7. foldLocalLoads ===============";
   foldLocalLoads(funcOp);
   LLVM_DEBUG({
     LDBG() << "\nsimplify localLoad + localAlloc";
     funcOp.dump();
   });
 
-  // Step 9: specializeRegion
-  LDBG() << "=============== Step9. specializeRegion ===============";
+  // Step 8: specializeRegion
+  LDBG() << "=============== Step8. specializeRegion ===============";
   specializeRegion(funcOp, numWarps, /*requestedRegisters=*/0);
   LLVM_DEBUG({
     LDBG() << "\nwith specializeRegion";

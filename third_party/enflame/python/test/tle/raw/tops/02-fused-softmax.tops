@@ -12,6 +12,20 @@ SoftmaxKernel(__attribute__((address_space(1))) float *output,
               const int n_cols,
               const int input_row_stride,
               const int output_row_stride) {
+  // Layout contract, checked rather than assumed.  This entry is written for a
+  // whole row held by one sub-thread: it reads `n_cols` contiguous elements
+  // from `input`'s base pointer and keeps `__local__` scratch, so the operand
+  // must be the entire row (dim0 >= n_cols; BLOCK_SIZE is the padded tile, so
+  // dim0 == n_cols only when the row is a power of two) with stride 1.  With
+  // num_warps > 1 each sub-thread only gets its slice, and both the reads and
+  // the scratch would be wrong.  `assert` is dead code in a `.tops` (topscc
+  // always defines NDEBUG), so the check prints and aborts instead.
+  if (A_dim0 < n_cols || A_stride0 != 1) {
+    __builtin_printf("[SoftmaxKernel] needs the whole row in one sub-thread: "
+                     "A_dim0=%d (n_cols=%d), A_stride0=%d\n",
+                     A_dim0, n_cols, A_stride0);
+    tops::abort();
+  }
   const int row_idx = blockIdx.x;
   if (row_idx >= n_rows) return;
   //const float *in_row = input + row_idx * input_row_stride;

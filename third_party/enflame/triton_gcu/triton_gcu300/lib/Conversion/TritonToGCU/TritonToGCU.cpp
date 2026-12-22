@@ -1569,6 +1569,9 @@ struct TTExternElemwiseOpLowering
     } else if (name == "__ef_rsqrtf") {
       rewriter.replaceOpWithNewOp<math::RsqrtOp>(op, adaptor.getOperands());
       return success();
+    } else if (name == "__ef_sqrtf") {
+      rewriter.replaceOpWithNewOp<math::SqrtOp>(op, adaptor.getOperands());
+      return success();
     } else if (name == "__gcu_begin_clock") {
       auto newOp = rewriter.create<gcu::BeginClockOp>(op->getLoc(),
                                                       adaptor.getOperands());
@@ -2925,7 +2928,7 @@ struct GCUMatmulLowering : SharedConversionPattern<triton::gcu::MatmulOp> {
     auto output = syncAllocOp(rewriter, loc, lastUser, userAnalysis,
                               replaced2Origin, resultMemRefType);
     rewriter.create<gcu::MatMulOp>(loc, output, adaptor.getA(), adaptor.getB(),
-                                   Value(), Value());
+                                   Value(), Value(), Value(), Value(), Value());
     leaveTritionOp(rewriter, op.getOperation());
     rewriter.replaceOp(op, output);
     return success();
@@ -2954,7 +2957,8 @@ struct TTDotOpLowering : SharedConversionPattern<triton::DotOp> {
                               replaced2Origin, resultMemRefType);
     if (op.getType().getRank() == 2) {
       rewriter.create<gcu::MatMulOp>(loc, output, adaptor.getA(),
-                                     adaptor.getB(), adaptor.getC(), Value());
+                                     adaptor.getB(), adaptor.getC(), Value(),
+                                     Value(), Value(), Value());
     } else {
       auto zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
       auto one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
@@ -3023,8 +3027,8 @@ struct TTDotOpLowering : SharedConversionPattern<triton::DotOp> {
             Value newOutMemRef =
                 createViewWithOffset(resultMemRefType, outBuffer);
             rewriter.create<gcu::MatMulOp>(loc, newOutMemRef, newLhsMemRef,
-                                           newRhsMemRef, newBiasMemRef,
-                                           Value());
+                                           newRhsMemRef, newBiasMemRef, Value(),
+                                           Value(), Value(), Value());
           });
     }
     leaveTritionOp(rewriter, op.getOperation());

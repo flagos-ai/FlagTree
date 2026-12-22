@@ -1,0 +1,31 @@
+// Copyright 2026 Enflame. All Rights Reserved.
+// TLE-Raw TOPS Backend: efshmem GEMM all-reduce (inter-node variant) -- device side.
+//
+// Design A: every rank pushes its whole partial sum into every peer's
+// `slots[rank]` with a device-side RMA put; each rank then waits for all slots
+// and sums them locally. Nothing here needs `efshmem_ptr`, so it works across
+// nodes -- the `pe` argument of putmem_signal_block does the address
+// translation from our (symmetric) source address.
+
+#include <stddef.h>
+#include <stdint.h>
+
+extern "C" __device__ void
+efshmemx_putmem_signal_block(void *dest, const void *source, size_t bytes,
+                             uint64_t *sig_addr, uint64_t signal, int sig_op,
+                             int pe);
+
+enum { EFSHMEM_SIGNAL_SET = 9 };
+
+// All threads of the calling block participate: put `bytes` from `source`
+// (a symmetric address) into the same address on `peer`, then set
+// `sig_addr` (also symmetric) to `signal` on that peer.
+extern "C" __device__ __attribute__((always_inline)) void
+ar_inter_putmem_signal(__attribute__((address_space(1))) void *dest,
+                       __attribute__((address_space(1))) const void *source,
+                       size_t bytes,
+                       __attribute__((address_space(1))) uint64_t *sig_addr,
+                       uint64_t signal, int peer) {
+  efshmemx_putmem_signal_block(dest, source, bytes, sig_addr, signal,
+                               EFSHMEM_SIGNAL_SET, peer);
+}

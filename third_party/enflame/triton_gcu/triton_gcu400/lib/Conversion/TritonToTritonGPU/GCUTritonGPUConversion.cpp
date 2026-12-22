@@ -103,6 +103,10 @@ mlir::computeDotWarpsPerCTA(const triton::gpu::BlockedEncodingAttr &encoding,
   unsigned remainingNumWarps = numWarps;
   for (unsigned d = 0; d < rank; ++d) {
     unsigned i = order[d];
+    // Dot operands require warpsPerCTA[d] == 1 for d < rank - 2: batch dims
+    // are replicated per warp and must never be split across warps.
+    if (rank > 2 && i < rank - 2)
+      continue;
     warpsPerCTA[i] = std::clamp<unsigned>(
         static_cast<unsigned>(shapePerCTA[i]) / shapePerWarp[i], 1,
         remainingNumWarps);
@@ -112,7 +116,13 @@ mlir::computeDotWarpsPerCTA(const triton::gpu::BlockedEncodingAttr &encoding,
     warpsPerCTA[rank - 1] *= 2;
     remainingNumWarps /= 2;
   }
-  warpsPerCTA[order[rank - 1]] *= remainingNumWarps;
+  if (rank > 2) {
+    // order[rank - 1] is dim 0 for the reverse-iota order used by dot
+    // patterns, i.e. the batch dim; spill leftover warps onto N instead.
+    warpsPerCTA[rank - 1] *= remainingNumWarps;
+  } else {
+    warpsPerCTA[order[rank - 1]] *= remainingNumWarps;
+  }
   return warpsPerCTA;
 }
 
@@ -130,25 +140,7 @@ GCUTritonGPUTypeConverter::GCUTritonGPUTypeConverter(
   addConversion([](Type type) { return type; });
 
   addConversion([this](RankedTensorType tensorType) -> RankedTensorType {
-#ifdef ENABLE_TLE
     return convertRankedTensorType(tensorType, this->numWarps);
-#else
-    if (tensorType.getEncoding())
-      return tensorType;
-    ArrayRef<int64_t> shape = tensorType.getShape();
-    auto encoding = getBlockedEncodingWithOrder(
-        this->context, shape, this->defaultOrder, this->axisFreq,
-        this->numWarps, this->threadsPerWarp, this->numCTAs);
-    if (this->hasDotOp) {
-      SmallVector<unsigned> warpsPerCTA =
-          computeDotWarpsPerCTA(encoding, shape, this->numWarps);
-      encoding = BlockedEncodingAttr::get(
-          this->context, encoding.getSizePerThread(),
-          encoding.getThreadsPerWarp(), warpsPerCTA, encoding.getOrder(),
-          triton_gcu::compat::getCGALayout(encoding));
-    }
-    return tensorType.cloneWithEncoding(encoding);
-#endif
   });
 
   addConversion([this](triton::PointerType ptrType) -> triton::PointerType {
@@ -206,6 +198,7 @@ int GCUTritonGPUTypeConverter::getNumWarps(Value value) const {
   }
   return numWarps;
 }
+#endif
 
 RankedTensorType GCUTritonGPUTypeConverter::convertRankedTensorType(
     RankedTensorType tensorType, int contextualNumWarps) const {
@@ -215,9 +208,16 @@ RankedTensorType GCUTritonGPUTypeConverter::convertRankedTensorType(
   auto encoding =
       getBlockedEncodingWithOrder(context, shape, defaultOrder, axisFreq,
                                   contextualNumWarps, threadsPerWarp, numCTAs);
+  if (this->hasDotOp) {
+    SmallVector<unsigned> warpsPerCTA =
+        computeDotWarpsPerCTA(encoding, shape, contextualNumWarps);
+    encoding = BlockedEncodingAttr::get(
+        this->context, encoding.getSizePerThread(),
+        encoding.getThreadsPerWarp(), warpsPerCTA, encoding.getOrder(),
+        triton_gcu::compat::getCGALayout(encoding));
+  }
   return tensorType.cloneWithEncoding(encoding);
 }
-#endif
 
 //===----------------------------------------------------------------------===//
 // GCUTritonGPUConversionTarget
@@ -227,22 +227,6 @@ GCUTritonGPUConversionTarget::GCUTritonGPUConversionTarget(
     MLIRContext &context, GCUTritonGPUTypeConverter &typeConverter)
     : ConversionTarget(context) {
   addLegalDialect<triton::gpu::TritonGPUDialect>();
-#ifdef __FLAGTREE_COMMON_IR__
-  // FlagTree CommonIR: CommonIRToTTGIR runs in make_ttir and lowers tile.*
-  // buffers to ttg.local_alloc/local_load/local_store while ranked tensors
-  // still carry no encoding. The dialect-wide legality above keeps those
-  // ops untouched, so their bare tensor types survive and the conversion
-  // dies on an unresolved materialization. Mark the two ops that
-  // produce/consume ranked tensors as dynamically legal so the patterns
-  // registered in GCUConvertTritonToTritonGPU attach blocked encodings.
-  addDynamicallyLegalOp<triton::gpu::LocalLoadOp, triton::gpu::LocalStoreOp>(
-      [&](Operation *op) {
-        bool hasLegalRegions = true;
-        for (auto &region : op->getRegions())
-          hasLegalRegions = hasLegalRegions && typeConverter.isLegal(&region);
-        return hasLegalRegions && typeConverter.isLegal(op);
-      });
-#endif
 
   addIllegalOp<scf::ExecuteRegionOp, scf::ParallelOp, scf::ReduceOp,
                scf::ReduceReturnOp>();
@@ -288,6 +272,17 @@ GCUTritonGPUConversionTarget::GCUTritonGPUConversionTarget(
     }
     return hasLegalRegions && typeConverter.isLegal(op);
   });
+
+  // CommonIR lowering (TleCommonIRToTTGIR) runs before layout assignment and
+  // emits TTGIR local-memory ops whose tensor types carry no encoding.
+  // An op-level legality rule takes precedence over the dialect-level
+  // addLegalDialect above, so these ops are revisited after their operands are
+  // converted to the blocked layout instead of leaving an unresolved
+  // blocked -> unencoded materialization behind.
+  addDynamicallyLegalOp<triton::gpu::LocalAllocOp, triton::gpu::LocalStoreOp,
+                        triton::gpu::LocalLoadOp>(
+      [&](Operation *op) { return isDynamicallyLegal(op, typeConverter); });
+
 #endif
 }
 

@@ -37,35 +37,6 @@ using namespace mlir;
 
 namespace {
 
-// Check whether a Value is a splat-zero constant, looking through
-// single-region wrapper ops (e.g. triton_gcu.elementwise_fusion_region).
-static bool isSplatZeroConstant(Value v) {
-  if (auto constOp = v.getDefiningOp<arith::ConstantOp>()) {
-    auto denseAttr = dyn_cast<DenseElementsAttr>(constOp.getValue());
-    if (!denseAttr || !denseAttr.isSplat())
-      return false;
-    auto splatAttr = denseAttr.getSplatValue<Attribute>();
-    if (auto fAttr = dyn_cast<FloatAttr>(splatAttr))
-      return fAttr.getValue().isZero();
-    if (auto iAttr = dyn_cast<IntegerAttr>(splatAttr))
-      return iAttr.getValue().isZero();
-    return false;
-  }
-  // Look through single-region wrapper ops whose terminator yields
-  // the inner value (e.g. triton_gcu.elementwise_fusion_region).
-  Operation *defOp = v.getDefiningOp();
-  if (!defOp || defOp->getNumRegions() != 1)
-    return false;
-  Region &region = defOp->getRegion(0);
-  if (!region.hasOneBlock())
-    return false;
-  Operation *terminator = region.front().getTerminator();
-  auto resultIdx = cast<OpResult>(v).getResultNumber();
-  if (resultIdx >= terminator->getNumOperands())
-    return false;
-  return isSplatZeroConstant(terminator->getOperand(resultIdx));
-}
-
 static bool isFromGcuLoadOp(Value v) {
   if (auto loadOp = v.getDefiningOp<triton::gcu::LoadOp>()) {
     if (auto tType = dyn_cast<RankedTensorType>(v.getType()))
@@ -185,13 +156,13 @@ static StringRef determineAccStoreMode(Value result) {
 //   5. The accumulator init value must be a splat-zero constant (the
 //      downstream conversion re-initializes via memset to zero).  The
 //      constant may be wrapped in fusion regions.
-//   6. Only single or two-level loop nesting is supported; three or more
-//      levels are rejected.
-//   7. If the scf.for is nested inside another scf.for, the accumulator
-//      init arg must NOT be carried through the outer loop (i.e., it must
-//      not be an outer for block arg), and the inner for's result must NOT
-//      be yielded by the outer for.  The downstream conversion inserts a
-//      re-initialization of the accumulator buffer at each outer iteration.
+//   6. Any loop nesting depth is accepted (a tiled kernel nests its K loop in
+//      the (mi, ni) loops; the accumulator is re-created per tile).
+//   7. For EVERY scf.for enclosing that K loop: the accumulator init arg must
+//      NOT be that loop's block argument (i.e. must not be carried through it),
+//      and that loop must NOT yield the inner for's accumulator result.  The
+//      downstream conversion re-initializes the accumulator buffer at each
+//      outer iteration, so either pattern would alias across iterations.
 //
 // Type-compatibility conditions (accMemRefType == resultMemRefType, init-arg
 // is an AllocOp) are deferred to conversion time since they require the
@@ -244,27 +215,25 @@ struct AnnotateDotAccReusePass
       if (!isSplatZeroConstant(initArg) && !isFromGcuLoadOp(initArg))
         return;
 
-      if (auto outerFor = forOp->getParentOfType<scf::ForOp>()) {
-        // Reject if nested three or more levels deep -- only two-level
-        // nesting is supported for accumulator reuse.
-        if (outerFor->getParentOfType<scf::ForOp>())
-          return;
-        // Reject if init comes from outer for's block arg (carried through
-        // the outer loop -- the buffer would not be re-initialized).
+      Value innerResult = forOp->getResult(iterArgIdx);
+      for (auto outerFor = forOp->getParentOfType<scf::ForOp>(); outerFor;
+           outerFor = outerFor->getParentOfType<scf::ForOp>()) {
+        // Reject if init comes from this outer for's block arg (carried through
+        // the loop -- the buffer would not be re-initialized).
         if (auto outerBlockArg = dyn_cast<BlockArgument>(initArg))
           if (outerBlockArg.getOwner()->getParentOp() ==
               outerFor.getOperation())
             return;
-        // Reject if outer for yields the inner for's accumulator result
-        // (double accumulation across both loops).
+        // Reject if this outer for yields the inner for's accumulator result
+        // (double accumulation across the loops).
         if (auto outerYield =
                 dyn_cast<scf::YieldOp>(outerFor.getBody()->getTerminator())) {
-          Value innerResult = forOp->getResult(iterArgIdx);
           for (auto yieldedVal : outerYield.getOperands())
             if (yieldedVal == innerResult)
               return;
         }
       }
+
       for (unsigned i = 0, e = initArgs.size(); i < e; ++i) {
         if (i != iterArgIdx && forOp.getInitArgs()[i] == initArg)
           return;

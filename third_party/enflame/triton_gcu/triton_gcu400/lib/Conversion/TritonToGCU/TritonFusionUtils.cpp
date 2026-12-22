@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "FusionOpUtils.h"
+#include "TritonFusionUtils.h"
 #include "Conversion/TritonToGCU/Utility.h"
 
 namespace mlir {
@@ -146,10 +146,10 @@ hasVboolIncompatibleOperand(triton::gcu::ElementwiseFusionRegionOp op) {
     if (!type || !type.getElementType().isInteger(1))
       return false;
     Operation *producer = operand.getDefiningOp();
-    while (isa<triton::ExpandDimsOp>(producer) &&
+    while (producer && isa<triton::ExpandDimsOp>(producer) &&
            !triton::gcu::isExpensiveView(cast<triton::ExpandDimsOp>(producer)))
       producer = producer->getOperand(0).getDefiningOp();
-    return !isa<triton::gcu::ElementwiseFusionRegionOp>(producer);
+    return !producer || !isa<triton::gcu::ElementwiseFusionRegionOp>(producer);
   });
 }
 
@@ -157,7 +157,8 @@ static bool hasVboolIncompatibleOp(triton::gcu::ElementwiseFusionRegionOp op) {
   return llvm::any_of(*op.getBody(), [&](Operation &innerOp) {
     auto resultTypes = innerOp.getResultTypes();
     if (!llvm::any_of(resultTypes, [&](Type resultType) {
-          return cast<TensorType>(resultType).getElementType().isInteger(1);
+          return isa<TensorType>(resultType) &&
+                 cast<TensorType>(resultType).getElementType().isInteger(1);
         }))
       return false;
     return !isa<arith::AndIOp>(&innerOp) && !isa<arith::OrIOp>(&innerOp) &&
@@ -173,9 +174,16 @@ bool canUseAllocaForVboolValue(Value val) {
   worklist.insert(val);
   for (unsigned idx = 0; idx < worklist.size(); ++idx) {
     Value cur = worklist[idx];
-    for (auto *user : cur.getUsers()) {
+    for (OpOperand &use : cur.getUses()) {
+      Operation *user = use.getOwner();
       if (auto fusionOp =
               dyn_cast<triton::gcu::ElementwiseFusionRegionOp>(user)) {
+        auto blockArg =
+            fusionOp.getRegion().getArgument(use.getOperandNumber());
+        if (llvm::any_of(blockArg.getUsers(), [](Operation *user) {
+              return isa<triton::BroadcastOp>(user);
+            }))
+          continue;
         if (hasVboolIncompatibleOperand(fusionOp) ||
             hasVboolIncompatibleOp(fusionOp))
           return false;
@@ -189,6 +197,18 @@ bool canUseAllocaForVboolValue(Value val) {
     }
   }
   return true;
+}
+
+std::optional<unsigned> inferPreferredVectorLength(Value value) {
+  for (auto user : value.getUsers()) {
+    if (auto storeOp = dyn_cast<vector::StoreOp>(user))
+      return storeOp.getVectorType().getDimSize(0);
+    if (isa<memref::ReinterpretCastOp>(user)) {
+      if (auto vectorLength = inferPreferredVectorLength(user->getResult(0)))
+        return vectorLength;
+    }
+  }
+  return std::nullopt;
 }
 
 } // namespace gcu

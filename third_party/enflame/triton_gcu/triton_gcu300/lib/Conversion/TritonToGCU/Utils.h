@@ -19,6 +19,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/Value.h"
 
 namespace mlir {
 namespace triton {
@@ -36,6 +37,13 @@ inline int64_t ceilDiv(int64_t lhs, int64_t rhs) {
   // C/C++'s integer division rounds towards 0.
   return lhs % rhs > 0 ? lhs / rhs + 1 : lhs / rhs;
 }
+
+Value stripLayoutCasts(Value v);
+Value peelThroughSplat(Value v);
+Value getScalarPtr(Value v);
+Value getMakeRangeOrNull(Value v);
+IntegerAttr getConstInt(Value v);
+
 } // namespace gcu
 } // namespace triton
 } // namespace mlir

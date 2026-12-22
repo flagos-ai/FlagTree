@@ -21,7 +21,7 @@ import tempfile
 from triton.backends.compiler import BaseBackend, GPUTarget
 from triton.backends.enflame.backend import GCUBackend, _version_key, _triton_version, collect_ptr_int_args
 from triton.backends.enflame import toolkit
-from triton.backends.enflame.toolkit import resolve_gcu500_tool, PY_TOOLS_PATH, get_tops_home
+from triton.backends.enflame.toolkit import (resolve_gcu500_tool, resolve_gcu500_libdevice, PY_TOOLS_PATH)
 
 from dataclasses import dataclass
 import functools
@@ -31,9 +31,10 @@ from triton.runtime.cache import get_cache_manager
 from triton._C.libtriton import ir, passes, llvm
 try:
     from triton._C.libtriton import tle
-except ImportError:  # builds without the TLE dialect
+    from triton._common_ir import ENABLED as COMMON_IR_ENABLED
+except ImportError:
     tle = None
-from triton._common_ir import ENABLED as COMMON_IR_ENABLED
+    COMMON_IR_ENABLED = False
 from triton.backends.enflame import passes as gcu_passes
 from typing import Dict
 from types import ModuleType
@@ -214,8 +215,6 @@ def _uses_tle_distributed(mod):
         "tle.signal",  # covers tle.signal_wait too
         "tle.flagcx signal",  # FlagCx layer: signal / signal_wait
         "tle.flagcx_barrier",
-        "tle.node_put",
-        "tle.node_get",
         "tle.remote_put",
         "tle.remote_get",
     ))
@@ -228,6 +227,12 @@ def _uses_tle_distributed(mod):
         return False
 
 
+@functools.lru_cache(None)
+def file_hash(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
 def _flagcx_bitcode_hash():
     try:
         from triton.backends.enflame.distributed import flagcx_rt_conf
@@ -238,6 +243,11 @@ def _flagcx_bitcode_hash():
     except Exception:
         pass
     return ""
+
+
+def _gcu500_split_scalar_dot_enabled(options):
+    return (options.arch == "gcu500" and _triton_version() == (3, 8) and options.num_warps == 4
+            and options.num_ctas == 1 and not _distributed_lite_mode())
 
 
 def make_ttir(mod, metadata, options):
@@ -253,6 +263,7 @@ def make_ttir(mod, metadata, options):
     # libflagcx_device.bc for the flagcxDev* calls they lower to. The two
     # leading i64 parameters are added by add_params_for_distribution below.
     metadata['tle_flagcx'] = _uses_tle_distributed(mod)
+
     metadata['ptr_int_args'] = sorted(collect_ptr_int_args(str(mod)))
     # Validate num_warps constraints
     if options.arch in ("gcu400", "gcu410") and options.num_warps > 4:
@@ -272,7 +283,8 @@ def make_ttir(mod, metadata, options):
     # (GcuLauncher) adds the matching "*i64" slots; jit.run supplies the two
     # values in front of the bound arguments.
     if _distributed_lite_mode():
-        add_params = getattr(getattr(tle, "passes", None), "add_params_for_distribution", None)
+        from triton._C.libtriton import tle as _tle
+        add_params = getattr(_tle.passes, "add_params_for_distribution", None)
         if add_params is None:
             raise RuntimeError("TLE distributed parameters require add_params_for_distribution "
                                "in this libtriton build")
@@ -294,6 +306,21 @@ def make_ttir(mod, metadata, options):
         pm.run(mod)
     else:
         pm.run(mod, "ttir")
+    if _gcu500_split_scalar_dot_enabled(options):
+        text = str(mod)
+        dot_count = len(re.findall(r"\btt\.dot\b", text))
+        if dot_count and re.search(r"tensor<64x64x(?:f16|f8E4M3FN|f8E5M2)>", text):
+            gcu500 = toolkit._load_gcu_opt_module("gcu500")
+            pipeline = gcu500.Pipeline()
+            pipeline.add_split_scalar_dot()
+            rewritten = pipeline.run(text)
+            if len(re.findall(r"\btt\.dot\b", rewritten)) > dot_count:
+                context = mod.context
+                with tempfile.NamedTemporaryFile(mode="w", suffix=".ttir") as source:
+                    source.write(rewritten)
+                    source.flush()
+                    mod = ir.parse_mlir_module(source.name, context)
+                mod.context = context
     return mod
 
 
@@ -309,6 +336,9 @@ def make_ttgir(mod, metadata, options):
     if options.arch == "gcu500":
         passes.ttir.add_convert_to_ttgpuir(pm, f"gcu:{options.arch}", options.num_warps, options.warp_size,
                                            options.num_ctas)
+        # bf16x3/bf16x6: split f32 dots into 3/6 bf16 dots so they hit the
+        # existing bf16 MMA. TF32x3 is not enabled (PTX inline asm path).
+        passes.ttgpuir.add_f32_dot_tc(pm, False)
     if options.arch in ("gcu400", "gcu410", "gcu500"):
         if options.arch == "gcu500":
             try:
@@ -321,6 +351,52 @@ def make_ttgir(mod, metadata, options):
     passes.common.add_cse(pm)
     passes.common.add_symbol_dce(pm)
     passes.common.add_canonicalizer(pm)
+    if options.arch == "gcu500" and (_major, _minor) == (3, 8):
+        import re
+
+        # Retain the existing layout pipeline for batched dots,
+        # where layout removal can expose stack spill issues.
+        dot_lines = [line for line in str(mod).splitlines() if "tt.dot" in line]
+        dot_ranks = [[shape.count("x") for shape in re.findall(r"tensor<((?:[0-9?]+x)+)", line)] for line in dot_lines]
+        has_batched_dot = any(not ranks or max(ranks) > 2 for ranks in dot_ranks)
+
+        # Preserve the original layout pipeline for dot configurations
+        # with observed numerical failures or execution timeouts after
+        # layout removal. Revisit these restrictions once the underlying
+        # correctness and execution issues are resolved.
+        compatibility_guard = False
+
+        if options.num_ctas == 1:
+            for line in dot_lines:
+                if not re.search(r"\btt\.dot\s", line):
+                    continue
+
+                operands = re.findall(
+                    r"tensor<(\d+)x(\d+)x([a-zA-Z0-9]+)>",
+                    line,
+                )
+
+                if len(operands) < 2:
+                    continue
+
+                m, k, dtype_a = operands[0]
+                k_b, n, dtype_b = operands[1]
+
+                if k != k_b or dtype_a != dtype_b:
+                    continue
+
+                shape = (int(m), int(n), int(k))
+
+                if (shape == (128, 256, 32) and options.num_warps == 8 and dtype_a in ("f16", "f32", "i8")):
+                    compatibility_guard = True
+
+                elif (shape == (64, 128, 128) and options.num_warps == 4 and dtype_a == "i8"):
+                    compatibility_guard = True
+
+        if not has_batched_dot and not compatibility_guard:
+            passes.ttgpuir.add_remove_layout_conversions(pm)
+            passes.common.add_canonicalizer(pm)
+            passes.common.add_cse(pm)
     if (_major, _minor) == (3, 5):
         pm.run(mod)
     else:
@@ -354,7 +430,6 @@ def make_gcuir(mod, metadata, options):
     if options.arch == "gcu300":
         if not options.enable_i64:
             gcu_passes.gcu300.add_gcu64_type_verifier(pm)
-        support_stride0 = toolkit.get_bool_env("TRITON_GCU_ENABLE_STRIDE_BROADCAST")
         gcu_passes.gcu300.add_gcu_convert_triton_to_tritongpu(pm, options.num_warps, options.warp_size,
                                                               options.num_ctas, f'gcu:{options.arch}')
         if _triton_version() == (3, 8):
@@ -371,7 +446,7 @@ def make_gcuir(mod, metadata, options):
             gcu_passes.gcu300.add_triton_gcu_remove_layout_conversions(pm)
         else:
             gcu_passes.gcu300.add_tritongpu_remove_layout_conversions(pm)
-        gcu_passes.gcu300.add_convert_triton_load_store_to_gcu_dma(pm, support_stride0, options.enable_i64)
+        gcu_passes.gcu300.add_convert_triton_load_store_to_gcu_dma(pm, options.enable_stride0, options.enable_i64)
         gcu_passes.mlir.add_canonicalize(pm)
         gcu_passes.mlir.add_loop_invariant_code_motion(pm)
         gcu_passes.gcu300.add_gcu_combine_ops(pm)
@@ -390,7 +465,7 @@ def make_gcuir(mod, metadata, options):
         gcu_passes.gcu400.add_gcu_convert_triton_to_tritongpu(pm, options.num_warps, options.warp_size,
                                                               options.num_ctas, f'gcu:{options.arch}')
         if _triton_version() >= (3, 8):
-            gcu_passes.gcu400.add_tritongpu_remove_layout_conversions(pm)
+            gcu_passes.gcu400.add_triton_gcu_remove_layout_conversions38(pm)
         else:
             gcu_passes.gcu400.add_triton_gcu_remove_layout_conversions(pm)
         if metadata['tle_raw']:
@@ -410,12 +485,14 @@ def make_gcuir(mod, metadata, options):
         gcu_passes.mlir.add_canonicalize(pm)
         gcu_passes.gcu400.add_triton_wgdot_to_gcu(pm)
         if _triton_version() >= (3, 8):
-            gcu_passes.gcu400.add_tritongpu_remove_layout_conversions(pm)
+            gcu_passes.gcu400.add_triton_gcu_remove_layout_conversions38(pm)
         else:
             gcu_passes.gcu400.add_triton_gcu_remove_layout_conversions(pm)
         gcu_passes.gcu400.add_triton_gcu_data_layout_optimize(pm)
         gcu_passes.mlir.add_loop_invariant_code_motion(pm)
         gcu_passes.gcu400.add_annotate_dot_acc_reuse(pm)
+        gcu_passes.mlir.add_cse(pm)
+        gcu_passes.mlir.add_canonicalize(pm)
         gcu_passes.gcu400.add_gcu_combine_ops(pm)
         gcu_passes.gcu400.add_gcu_triton_fusion(pm, options.arch)
         gcu_passes.gcu400.add_annotate_dot_fusion(pm)
@@ -423,11 +500,13 @@ def make_gcuir(mod, metadata, options):
         gcu_passes.mlir.add_cse(pm)
         gcu_passes.mlir.add_canonicalize(pm)
         gcu_passes.gcu400.add_flatten_triton_func(pm)
+        gcu_passes.gcu400.add_gcu_normalize_local_store(pm)
         gcu_passes.gcu400.add_gcu_tle_assign_memory_space(pm)
         gcu_passes.gcu400.add_triton_gcu_local_mem_optimize(pm)
         gcu_passes.gcu400.add_gcu_tle_lower_async_load(pm)
         gcu_passes.gcu400.add_triton_gcu_insert_producer_fences(pm)
         gcu_passes.gcu400.add_convert_triton_to_gcu(pm, options.single_kernel_slot)
+        gcu_passes.gcu400.add_annotate_gcu_matmul_sched(pm)
         gcu_passes.mlir.add_cse(pm)
         gcu_passes.mlir.add_canonicalize(pm)
         if metadata['tle_raw']:
@@ -460,7 +539,7 @@ def make_llir(mod, metadata, options):
     passes = []
     if toolkit.get_bool_env("MLIR_ENABLE_DUMP"):
         passes.append('-mlir-print-ir-after-all')
-    if not toolkit.get_bool_env("TRITON_DISABLE_LINE_INFO", True):
+    if (not toolkit.get_bool_env("TRITON_DISABLE_LINE_INFO", True) and toolkit.toolkit_supports_debug_info_scope()):
         passes.append('--ensure-debug-info-scope-on-llvm-func')
     if toolkit.get_bool_env("MLIR_ENABLE_TIMING"):
         passes.append('--mlir-timing')
@@ -475,7 +554,8 @@ def make_llir(mod, metadata, options):
         '--expand-strided-metadata', '-lower-affine', '-canonicalize', '-cse', '--convert-gpu-to-gcu=chipset=' +
         options.arch + ' vector-bit-width=' + str(options.vector_length * 8) + _enable_i64_pass_option(options),
         '--gcu-attach-target=arch=' + options.arch + ''.join([f' l={path}' for name, path in extern_libs if path]),
-        '-convert-index-to-llvm', '-gpu-to-llvm', '-convert-llvm-to-gcu', '-alloca-to-entry', '-canonicalize'
+        '-convert-index-to-llvm', '-gpu-to-llvm', '-convert-llvm-to-gcu', '-alloca-to-entry=arch=' + options.arch,
+        '-canonicalize'
     ]
 
     # Get some metadata
@@ -537,32 +617,99 @@ def make_fatbin(mod, metadata, options):
                 return f.read()
 
 
-def _make_fatbin_gcu500(src_str, metadata, options):
-    """LLVM IR text -> fatbin via EFGCU llc + lld + bundler.
+# The per-kernel attributes this backend encodes in the entry ``define`` (see
+# _apply_kernel_entry_attrs_gcu500).
 
-    Pipeline (pure EFGCU, no gcu-compiler):
-    1. Patch LLIR for TOPS LLVM18 compatibility
-    2. Call toolkit.compile_llir_to_fatbin_gcu500 (llc + lld + bundler)
-    Saves .ll and .s alongside fatbin in the cache directory.
 
-    Note: metadata["shared"] should have been set by _make_llir_gcu500 already.
-    All f32 intrinsics (maxnumf/minnumf/exp/exp2) are handled by C++ MLIR
-    patterns in ConvertTritonGPUToEFGCU for both scalar and tensor types.
-    Vector scalarization is unnecessary because the MLIR type converter
-    produces struct-of-scalars, not LLVM vectors.
+def _apply_kernel_entry_attrs_gcu500(src_str, kernel_name, options):
+    """Attach the per-kernel launch attributes to the entry ``define``.
+
+    Two groups, both read by the EFGCU backend *from the define* (there is no
+    llc command-line option for either), and both spelled exactly the way the
+    TOPS GCU500 C++ frontend spells them:
+
+    * ``maxnreg``      -> ``"efgcu-max-registers"="N"``
+      The CUDA PTX ``.maxnreg`` equivalent: ``__maxnreg__(N)`` in
+      ``<tops.h>`` (``trt/__tops_defines.h``) compiles to precisely this
+      attribute, and ``EFGCUMachineFunction`` clamps the register allocator
+      with it.  As on CUDA it applies to the entry kernel only, never to
+      ``noinline`` callees.
+
+    * ``num_ctas``/``cluster_dims`` -> ``"cluster_dimx/y/z"="N"``
+      ``__cluster_dims__(x, y, z)`` compiles to these three attributes, which
+      is what makes llc emit ``cluster_dimx/y/z`` into
+      ``.efgcu_kernel_code_t``.  The launch side alone is not enough: a CGA
+      launched with clusterDim=(2,1,1) against a descriptor that says
+      ``cluster_dimx 1`` is an inconsistent kernel, so the descriptor has to
+      match what backend._launch() requests.
+
+    Kept as a text edit because the IR reaches llc as text, and it is applied
+    twice: once in the llir stage (so that CompiledKernel.asm["llir"] shows
+    what will be compiled) and once after ``gcu500.patch_llir()``, which
+    re-prints the module and may move function attributes into an attribute
+    group.  The second call is a no-op when the attributes are already present
+    -- they must never be stripped and re-added, because removing the only
+    member of an attribute group leaves ``attributes #N = { }`` behind and llc
+    rejects that ("attribute group has no attributes").
     """
+    attrs = []
+    maxnreg = getattr(options, "maxnreg", 0) or 0
+    if maxnreg:
+        attrs.append(f'"efgcu-max-registers"="{maxnreg}"')
+    cluster_dims = tuple(getattr(options, "cluster_dims", (1, 1, 1)) or (1, 1, 1))
+    if cluster_dims != (1, 1, 1):
+        attrs.extend(f'"cluster_dim{axis}"="{size}"' for axis, size in zip("xyz", cluster_dims))
+    if not attrs:
+        return src_str
+
+    # Already encoded (either inline on the define or in the attribute group
+    # patch_llir() may have moved it to): leave the module byte-identical.
+    if all(attr in src_str for attr in attrs):
+        return src_str
+
+    pattern = re.compile(r'^(define\b[^\n]*?@' + re.escape(kernel_name) + r'\s*\([^\n]*\))([^\n{]*\{)$', re.MULTILINE)
+    match = pattern.search(src_str)
+    if match is None:
+        raise RuntimeError(f"gcu500: cannot attach {', '.join(attrs)} to kernel "
+                           f"'{kernel_name}' (no matching define found)")
+    head, tail = match.group(1), match.group(2)
+    patched = f'{head} {" ".join(attrs)}{tail}'
+    return src_str[:match.start()] + patched + src_str[match.end():]
+
+
+def _prepare_llir_for_llc_gcu500(src_str, metadata, options):
+    """Patch LLIR and re-attach kernel entry attrs for EFGCU llc."""
     kernel_name = metadata.get("name", "kernel") if isinstance(metadata, dict) else "kernel"
     gcu500 = toolkit._load_gcu_opt_module('gcu500')
     patched = gcu500.patch_llir(src_str, kernel_name)
+    patched = _apply_kernel_entry_attrs_gcu500(patched, kernel_name, options)
+    enable_fp_fusion = bool(getattr(options, "enable_fp_fusion", True))
+    return patched, enable_fp_fusion, kernel_name
 
+
+def _make_asm_gcu500(src_str, metadata, options):
+    """GCU500 ``s`` stage: LLIR -> EPX asm for h.asm['s'] (next stage src)."""
+    patched, enable_fp_fusion, kernel_name = _prepare_llir_for_llc_gcu500(src_str, metadata, options)
     cache = get_cache_manager(metadata.get("hash"))
     cache.put(patched, f"{kernel_name}.ll")
+    epx_asm = toolkit.compile_llir_to_asm_gcu500(patched, kernel_name, enable_fp_fusion=enable_fp_fusion)
+    cache.put(epx_asm, f"{kernel_name}.epx")
+    return epx_asm
 
-    result = toolkit.compile_llir_to_fatbin_gcu500(patched, kernel_name)
 
-    if result["asm"]:
-        cache.put(result["asm"], f"{kernel_name}.s")
-
+def _make_fatbin_gcu500(src_str, metadata, options):
+    """EPX asm (from ``s`` / override) or LLIR -> fatbin."""
+    kernel_name = metadata.get("name", "kernel") if isinstance(metadata, dict) else "kernel"
+    cache = get_cache_manager(metadata.get("hash"))
+    if _triton_version() >= (3, 8):
+        # Use stage input directly (honors TRITON_KERNEL_OVERRIDE on fatbin).
+        result = toolkit.compile_llir_to_fatbin_gcu500("", kernel_name, epx_asm=src_str)
+    else:
+        patched, enable_fp_fusion, kernel_name = _prepare_llir_for_llc_gcu500(src_str, metadata, options)
+        cache.put(patched, f"{kernel_name}.ll")
+        result = toolkit.compile_llir_to_fatbin_gcu500(patched, kernel_name, enable_fp_fusion=enable_fp_fusion)
+        if result["asm"]:
+            cache.put(result["asm"], f"{kernel_name}.epx")
     return result["fatbin"]
 
 
@@ -580,13 +727,20 @@ def _make_llir_gcu500(mod, metadata, options):
         metadata['name'] = m.group(1).strip()
 
     pipeline = gcu500.Pipeline()
-    # accelerate_matmul must run BEFORE allocate_shared_memory: it rewrites a
-    # single-atom tt.dot into SIMT128 fragment convert_layouts (which need shared
-    # memory) plus triton_gcu500.mma, and the allocation has to see those
-    # convert_layouts.  add_allocate_shared_memory maps to the upstream Triton
-    # AllocateSharedMemory pass (createAllocateSharedMemory); the former Enflame
-    # copy (AllocateGCUSharedMemory) was identical and is removed.
-    pipeline.add_accelerate_matmul()
+    # gcu500-accelerate-matmul is NOT part of the pipeline: it marks a dot for
+    # the 2D GEMM family.  The Draco toolchain previously aborted every such
+    # kernel with
+    #     LLVM ERROR: Cannot select: intrinsic %llvm.efvm.gemm.lva.async.f16
+    # so tl.dot takes the scalar SIMT FMA lowering, which is numerically
+    # equivalent and always compiles.  The EFVM dialect now emits the ISA 5.10
+    # interface the current topscc selects
+    # (llvm.efvm.gemm.{lva,rva,mem,bva}.v<i32-words>, see
+    # lib/Dialect/EFVM/IR/EFVMDialect.cpp); the pass and its MLIR tests stay in
+    # the tree.
+    #
+    # add_allocate_shared_memory maps to the upstream Triton AllocateSharedMemory
+    # pass (createAllocateSharedMemory); the former Enflame copy
+    # (AllocateGCUSharedMemory) was identical and is removed.
     pipeline.add_allocate_shared_memory()
     pipeline.add_convert_scf_to_cf()
     pipeline.add_convert_index_to_llvm()
@@ -597,6 +751,16 @@ def _make_llir_gcu500(mod, metadata, options):
     pipeline.add_convert_arith_to_llvm()
     pipeline.add_canonicalizer()
     pipeline.add_cse()
+    # Keeps the f32 clamp to [0, 1] printable: `llc` folds the
+    # `llvm.efvm.fmax.f(x, 0.0)` + `llvm.efvm.fmin.f(that, 1.0)` pair -- what
+    # every tl.clamp / tl.minimum(tl.maximum(x, 0), 1) lowers to -- into one
+    # `cvt.sat.f32.f32`, which caps 4.3's `epxas` refuses to assemble
+    # ("'cvt.f32_f32' carries a flush or saturation modifier").  The pass makes
+    # the outer leg the NaN-propagating `min`, which llc does not fold, so the
+    # kernel keeps the max.f32 + min.NaN.f32 pair.  It runs after the
+    # canonicalizer because that is what folds the insertvalue/extractvalue
+    # packing around the operands into the plain form the pass matches.
+    pipeline.add_expand_saturating_clamp()
     pipeline.add_symbol_dce()
 
     result_mlir = pipeline.run(ttgir_str)
@@ -613,7 +777,17 @@ def _make_llir_gcu500(mod, metadata, options):
         gcu_shared = int(gcu_shared_match.group(1))
         metadata['shared'] = max(metadata.get('shared', 0), gcu_shared)
 
-    llir = pipeline.translate_to_llvmir(result_mlir)
+    # Triton >= 3.8: fusion tagging inside translate (in-memory Module) before
+    # print, so user-kernel contract FMF is set prior to libdevice link.
+    # Triton 3.7 keeps IR FMF unchanged (no enable_fp_fusion arg).
+    if _triton_version() >= (3, 8):
+        llir = pipeline.translate_to_llvmir(result_mlir,
+                                            enable_fp_fusion=bool(getattr(options, "enable_fp_fusion", True)))
+    else:
+        llir = pipeline.translate_to_llvmir(result_mlir)
+
+    # Printer emits f0x<hex> immediates; normalize before llvm-link / llc parse.
+    llir = toolkit.normalize_float_literals(llir)
 
     if options.extern_libs:
         libdevice_path = None
@@ -623,10 +797,10 @@ def _make_llir_gcu500(mod, metadata, options):
                 break
         if libdevice_path and ('@__ef_' in llir or '@__efvm_reflect' in llir):
             llvm_link = resolve_gcu500_tool('llvm-link')
-            reflect_stub = str(PY_TOOLS_PATH / 'lib' / 'efvm_reflect.ll')
+            # Do not link python/triton/lib/efvm_reflect.ll (always returns 1).
+            # Fold __efvm_reflect after link using enable_reflect_ftz instead
+            # (NVIDIA nvvm-reflect-ftz parity).
             link_inputs = [libdevice_path]
-            if os.path.isfile(reflect_stub):
-                link_inputs.append(reflect_stub)
             with tempfile.NamedTemporaryFile(suffix='.ll', mode='w', delete=False) as f:
                 f.write(llir)
                 linked_input_ll = f.name
@@ -635,47 +809,73 @@ def _make_llir_gcu500(mod, metadata, options):
                 cp = subprocess.run([llvm_link, linked_input_ll] + link_inputs +
                                     ['-S', '--only-needed', '-o', linked_ll], capture_output=True, text=True,
                                     timeout=30)
-                if cp.returncode == 0 and os.path.isfile(linked_ll):
-                    with open(linked_ll, 'r') as f:
-                        llir = f.read()
-                    # Mirror the NVIDIA backend's llvm.optimize_module(mod,
-                    # OPTIMIZE_O3): internalize every function except the kernel
-                    # and run the default O3 pipeline, with IR loop/SLP
-                    # vectorization disabled as before.  llc never runs IR-level
-                    # passes for EFGCU, so this step is what folds the linked
-                    # libdevice helpers (e.g. __ef_exp2f) into the kernel before
-                    # lld resolves relocations.  Fall back to the linked
-                    # (un-optimized) IR if the in-process pass fails, matching
-                    # the former subprocess opt fallback.
-                    try:
-                        llir = gcu500.optimize_llvmir(llir, kernel_name)
-                    except Exception as e:
-                        logging.warning(
-                            "gcu500: in-process O3 optimization failed for kernel "
-                            "'%s', falling back to linked IR: %s", kernel_name, e)
-                    # llc does not run the always-inliner for EFGCU either, so
-                    # force-inline whatever the O3 pipeline deliberately kept:
-                    # mark every non-noinline definition (and its call sites)
-                    # alwaysinline, then run the AlwaysInlinerPass.  Mirrors the
-                    # NVIDIA backend's translate_to_asm() force-inline step and
-                    # the former `opt -passes=always-inline,default<O3>` run.
-                    # Both steps stay scoped to the post-link module: the linked
-                    # libdevice helpers are the only definitions that reach llc
-                    # here, and this must run before patch_llir() injects the
-                    # efgcu_kernel calling convention, which the in-process
-                    # parser does not accept.  On failure keep the O3-optimized
-                    # IR rather than failing the compile.
-                    try:
-                        llir = gcu500.inline_llvmir(llir)
-                    except Exception as e:
-                        logging.warning(
-                            "gcu500: in-process always-inline failed for kernel "
-                            "'%s', continuing with the O3-optimized IR: %s", kernel_name, e)
+                # A silent failure here leaves the __ef_* helpers undefined.
+                # lld then drops the resulting R_EFGCU_ADDR_LO32_ICALL (see
+                # the --noinhibit-exec retry) and the kernel branches to
+                # address 0, i.e. the test hangs with no diagnostic at all.
+                # Fail loudly instead of compiling such a kernel.
+                if cp.returncode != 0 or not os.path.isfile(linked_ll):
+                    raise RuntimeError("gcu500: linking the libdevice failed for kernel '%s' "
+                                       "(%s): %s" % (kernel_name, llvm_link, (cp.stderr or "").strip()[:800]))
+                with open(linked_ll, 'r') as f:
+                    llir = f.read()
+                # Fold reflect *before* O3 so FTZ vs non-FTZ libdevice arms DCE.
+                if "@__efvm_reflect" in llir:
+                    llir = _resolve_efvm_reflect_llir(llir, bool(getattr(options, "enable_reflect_ftz", True)))
+                # Mirror the NVIDIA backend's llvm.optimize_module(mod,
+                # OPTIMIZE_O3): internalize every function except the kernel
+                # and run the default O3 pipeline, with IR loop/SLP
+                # vectorization disabled as before.  llc never runs IR-level
+                # passes for EFGCU, so this step is what folds the linked
+                # libdevice helpers (e.g. __ef_exp2f) into the kernel before
+                # lld resolves relocations.  Fall back to the linked
+                # (un-optimized) IR if the in-process pass fails, matching
+                # the former subprocess opt fallback.
+                try:
+                    llir = gcu500.optimize_llvmir(llir, kernel_name)
+                except Exception as e:
+                    logging.warning(
+                        "gcu500: in-process O3 optimization failed for kernel "
+                        "'%s', falling back to linked IR: %s", kernel_name, e)
+                # llc does not run the always-inliner for EFGCU either, so
+                # force-inline whatever the O3 pipeline deliberately kept:
+                # mark every non-noinline definition (and its call sites)
+                # alwaysinline, then run the AlwaysInlinerPass.  Mirrors the
+                # NVIDIA backend's translate_to_asm() force-inline step and
+                # the former `opt -passes=always-inline,default<O3>` run.
+                # Both steps stay scoped to the post-link module: the linked
+                # libdevice helpers are the only definitions that reach llc
+                # here, and this must run before patch_llir() injects the
+                # epx_kernel calling convention, which the in-process
+                # parser does not accept.  On failure keep the O3-optimized
+                # IR rather than failing the compile.
+                try:
+                    llir = gcu500.inline_llvmir(llir)
+                except Exception as e:
+                    logging.warning(
+                        "gcu500: in-process always-inline failed for kernel "
+                        "'%s', continuing with the O3-optimized IR: %s", kernel_name, e)
             finally:
                 for p in [linked_input_ll, linked_ll]:
                     if os.path.isfile(p):
                         os.remove(p)
 
+    # Honor enable_reflect_ftz (NVIDIA parity): fold __efvm_reflect("__EF_FTZ")
+    # before a final simplify so libdevice FTZ/non-FTZ arms DCE correctly.
+    # Without this, patch_llir() forces every reflect to 1 and llc keeps both
+    # msf.exp2.ftz and msf.exp2 arms behind a constant branch.
+    if "@__efvm_reflect" in llir:
+        llir = _resolve_efvm_reflect_llir(llir, bool(getattr(options, "enable_reflect_ftz", True)))
+        try:
+            gcu500_opt = toolkit._load_gcu_opt_module('gcu500')
+            llir = gcu500_opt.optimize_llvmir(llir, kernel_name)
+        except Exception as e:
+            logging.warning("gcu500: post-reflect O3 failed for kernel '%s': %s", kernel_name, e)
+
+    # Keep the IR exposed through CompiledKernel.asm["llir"] in agreement with
+    # what llc consumes: _make_fatbin_gcu500 re-applies the same attributes
+    # after patch_llir(), which is the copy llc actually reads.
+    llir = _apply_kernel_entry_attrs_gcu500(llir, kernel_name, options)
     return llir
 
 
@@ -687,6 +887,62 @@ def file_hash(path):
 
 def min_dot_size(target: GPUTarget):
     return lambda lhsType, rhsType: (1, 1, 1)
+
+
+def _resolve_efvm_reflect_llir(llir: str, enable_reflect_ftz: bool) -> str:
+    """Fold ``@__efvm_reflect`` calls the way EFVMTarget does.
+
+    ``__EF_FTZ`` / ``__CUDA_FTZ`` become ``1`` iff ``enable_reflect_ftz``,
+    matching NVIDIA ``enable_reflect_ftz`` / ``nvvm-reflect-ftz``.  Other
+    reflect keys keep returning ``1`` (historical Triton-GCU stub behavior).
+
+    Must run after libdevice link and before the final simplify/O3 so FTZ vs
+    non-FTZ libdevice paths (e.g. ``ex2.approx.ftz.f`` vs ``ex2.approx.f``)
+    can be DCE'd.  Also makes later ``patch_llir``'s always-1 reflect patch a
+    no-op when no calls remain.
+    """
+    if "@__efvm_reflect" not in llir:
+        return llir
+
+    # Map private string globals that hold the reflect key.
+    str_globals = {}
+    for m in re.finditer(
+            r'@([\w.]+)\s*=\s*(?:private\s+)?(?:unnamed_addr\s+)?'
+            r'(?:addrspace\(\d+\)\s+)?constant\s+\[[^\]]*x\s+i8\]\s+'
+            r'c"([^"]*)"', llir):
+        # c"..." uses LLVM escaped bytes; keys we care about are plain ASCII.
+        raw = m.group(2).encode("utf-8").decode("unicode_escape")
+        key = raw.rstrip("\x00")
+        str_globals[m.group(1)] = key
+
+    ftz_val = 1 if enable_reflect_ftz else 0
+    call_re = re.compile(r'^(\s*)(%[\w.]+)\s*=\s*(?:(?:tail|musttail|notail)\s+)?'
+                         r'call\s+i32\s+@__efvm_reflect\b(.*)$')
+
+    out_lines = []
+    for line in llir.splitlines(keepends=True):
+        call_match = call_re.match(line.rstrip("\n"))
+        if not call_match:
+            # Drop leftover declare/define of the reflect intrinsic.
+            if "@__efvm_reflect" in line and (line.lstrip().startswith("declare")
+                                              or line.lstrip().startswith("define")):
+                continue
+            out_lines.append(line)
+            continue
+
+        indent, res, rest = call_match.group(1), call_match.group(2), call_match.group(3)
+        key = None
+        gm = re.search(r'@([\w.]+)', rest)
+        if gm:
+            key = str_globals.get(gm.group(1))
+        if key in ("__EF_FTZ", "__CUDA_FTZ"):
+            val = ftz_val
+        else:
+            # Unknown / non-FTZ reflect: keep prior Triton stub (= feature on).
+            val = 1
+        out_lines.append(f"{indent}{res} = add i32 0, {val}\n")
+
+    return "".join(out_lines)
 
 
 @dataclass()
@@ -707,6 +963,9 @@ class GCUOptions:
     backend_name: str = 'gcu'
     max_num_imprecise_acc_default: int = 0
     enable_fp_fusion: bool = True
+    # Mirror NVIDIA CUDAOptions.enable_reflect_ftz: drives __efvm_reflect("__EF_FTZ")
+    # for libdevice FTZ paths (exp2 -> ex2.approx.ftz.f vs ex2.approx.f).
+    enable_reflect_ftz: bool = True
     enable_stride0: bool = False
     redundant_sip: bool = False
     single_kernel_slot: bool = False
@@ -719,6 +978,7 @@ class GCUOptions:
     reg_dec_producer: int = 0
     reg_inc_consumer: int = 0
     arch: str = None
+    maxnreg: int = 0
     max_shared: int = 0
     max_local: int = 0
     max_dsm: int = 0
@@ -727,9 +987,21 @@ class GCUOptions:
 
     def __post_init__(self):
         architecture = GCUBackend().get_architecture_descriptor()
-        self.arch = "gcu" + str(architecture['version'])
+        # Do not clobber an arch passed via warmup(..., arch=...) or override_arch.
+        if not self.arch:
+            self.arch = "gcu" + str(architecture['version'])
         assert self.num_warps > 0 and (self.num_warps & (self.num_warps - 1)) == 0, \
                "num_warps must be a power of 2"
+        # num_ctas > 1 means a CGA / thread-block cluster launch.  CUDA derives
+        # the cluster from num_ctas at launch time and the AMD driver sets
+        # cluster_dims = (num_ctas, 1, 1); do the same here when the caller did
+        # not ask for explicit cluster_dims, so that num_ctas is not silently
+        # dropped by the launch path (backend._launch passes cluster_dims and
+        # _apply_kernel_entry_attrs_gcu500 turns them into the kernel
+        # descriptor's cluster_dimx/y/z).
+        if self.arch == "gcu500" and self.num_ctas > 1 \
+                and tuple(getattr(self, "cluster_dims", (1, 1, 1))) == (1, 1, 1):
+            self.cluster_dims = (self.num_ctas, 1, 1)
         if self.arch == "gcu400" or self.arch == "gcu410":
             self.vector_length = 2048
             self.allow_fp8e4nv = True
@@ -738,19 +1010,6 @@ class GCUOptions:
             self.supported_fp8_dtypes: Tuple[str] = ("fp8e4nv", "fp8e5")
             self.deprecated_fp8_dot_operand_dtypes: Tuple[str] = ()
             self.max_dsm = 896 * 1024
-            # Explicit option combinations: validate here so IR-file inputs
-            # (.ttir/.ttgir) that skip make_ttir are covered too. Dimensions
-            # inferred from a TLE mesh are validated by the frontend helpers.
-            cluster_dims = tuple(self.cluster_dims)
-            if cluster_dims != (1, 1, 1) and self.launch_cooperative_grid:
-                raise ValueError("grid distributed_barrier requires cluster_dims=(1, 1, 1); "
-                                 f"got {cluster_dims}")
-            if self.redundant_sip:
-                if cluster_dims != (1, 1, 1):
-                    raise ValueError("redundant_sip launch requires cluster_dims=(1, 1, 1); "
-                                     f"got {cluster_dims}")
-                if self.launch_cooperative_grid:
-                    raise ValueError("redundant_sip launch does not support cooperative grid launch")
             # Handle exceptions for the num_warps parameter
             if self.num_warps > 4:
                 self.num_warps = 4
@@ -761,9 +1020,10 @@ class GCUOptions:
         elif self.arch == "gcu500":
             self.vector_length = 2048
             self.allow_fp8e4nv = True
-            self.allowed_dot_input_precisions: Tuple[str] = ("tf32", "tf32x3", "ieee")
+            self.allow_fp8e4b15 = True
+            self.allowed_dot_input_precisions: Tuple[str] = ("tf32", "tf32x3", "ieee", "bf16x3", "bf16x6")
             self.max_num_imprecise_acc_default = 2**30
-            self.supported_fp8_dtypes: Tuple[str] = ("fp8e4nv", "fp8e5")
+            self.supported_fp8_dtypes: Tuple[str] = ("fp8e4b15", "fp8e4b8", "fp8e4nv", "fp8e5", "fp8e5b16")
             self.deprecated_fp8_dot_operand_dtypes: Tuple[str] = ()
             self.max_dsm = 312 * 1024  # Increased DSM for SIMT
             # GCU500 (5.0): 1 warp = 128 threads (equivalent to 128 CUDA threads per warp)
@@ -789,47 +1049,35 @@ class GCUOptions:
                           f"Triton-gcu automatically resets num_warps to 8!")
 
         ## register the libdevice
-        default_libdir = os.path.join(get_tops_home(), 'lib', 'gcu')
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
-        if not extern_libs.get('libdevice', None):
+        if self.arch == "gcu500" and not extern_libs.get('libdevice', None):
+            # TRITON_LIBDEVICE_PATH overrides the bitcode, otherwise take the one
+            # shipped with the same LLVM 22 tree as llc/lld below.  Register the
+            # override too: setting the variable without registering it used to
+            # leave __ef_* unlinked and lld then failed.
             libdevice_path = os.getenv("TRITON_LIBDEVICE_PATH", "")
-            if self.arch == "gcu500":
-                if not libdevice_path or not os.path.isfile(libdevice_path):
-                    # Prefer the libdevice bundled with this wheel.  The one
-                    # shipped by TOPS implements __ef_rintf / __ef_nearbyintf
-                    # as llvm.round (round-half-away-from-zero), but rint must
-                    # round half TO EVEN - the bundled copy fixes those two
-                    # functions to llvm.rint and leaves every other entry (e.g.
-                    # __ef_roundf, which must stay llvm.round) untouched.
-                    candidates = [
-                        os.path.join(os.path.dirname(os.path.abspath(__file__)), 'libdevice',
-                                     'gculibdevice.efgcu_tops.bc'),
-                        f'{default_libdir}/gculibdevice.efgcu_tops.bc',
-                    ]
-                    libdevice_path = next((p for p in candidates if os.path.isfile(p)), candidates[-1])
-                # Outside the branch on purpose: TRITON_LIBDEVICE_PATH used to
-                # set the path without registering it, so the override silently
-                # produced an unlinked __ef_* call and lld failed.
-                extern_libs['libdevice'] = libdevice_path
+            if not libdevice_path or not os.path.isfile(libdevice_path):
+                libdevice_path = resolve_gcu500_libdevice()
+            extern_libs['libdevice'] = libdevice_path
 
         if not extern_libs.get('libnvshmem_device', None):
             nvshmem_libdevice_path = os.getenv("NVSHMEM_LIBDEVICE_PATH", None)
             if nvshmem_libdevice_path and os.path.isfile(nvshmem_libdevice_path):
                 extern_libs['libnvshmem_device'] = nvshmem_libdevice_path
-
         object.__setattr__(self, 'extern_libs', tuple(extern_libs.items()))
 
         pass
 
     def hash(self):
-        ## Restore the code below, when we have libdevice.bc
-        #hash_dict = dict(self.__dict__)
-        #hash_dict["extern_libs"] = tuple((k, file_hash(v)) for k, v in sorted(hash_dict["extern_libs"]))
+        # The prebuilt extern bitcodes were previously left out of the key, so
+        # swapping libdevice/efshmem/flagcx bitcode could reuse stale kernels.
+        extern_libs = getattr(self, 'extern_libs', ()) or ()
+        lib_key = tuple((name, file_hash(path) if path and os.path.isfile(path) else "") for name, path in extern_libs)
         version_key = _version_key()
-        # The FlagCX device bitcode changes the generated kernel, so it has to
-        # participate in the cache key (swapping bc must not reuse kernels).
-        key = (version_key + '_' + '_'.join([f'{name}-{val}' for name, val in self.__dict__.items()]) + '_flagcx-' +
-               _flagcx_bitcode_hash())
+        key = (version_key + '_' + '_'.join([f'{name}-{val}' for name, val in self.__dict__.items()]) +
+               '_extern_libs-' + repr(lib_key) + '_flagcx-' + _flagcx_bitcode_hash())
+        if _gcu500_split_scalar_dot_enabled(self):
+            key += "_gcu500_scalar_dot_split_fp8_k16"
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
@@ -849,9 +1097,28 @@ class _GCUBackend(BaseBackend):
 
     def parse_options(self, opts) -> Any:
         args = {k: opts[k] for k in GCUOptions.__dataclass_fields__.keys() if k in opts}
+        # Honor TRITON_OVERRIDE_ARCH / knobs.runtime.override_arch (CUDA/HIP already do).
+        from triton import knobs
+        if knobs.runtime.override_arch:
+            args["arch"] = knobs.runtime.override_arch
 
         if "enable_fp_fusion" not in opts:
-            args["enable_fp_fusion"] = toolkit.get_bool_env("TRITON_DEFAULT_FP_FUSION")
+            # knobs.language.default_fp_fusion is GCU500 + Triton >= 3.8 only.
+            # Triton 3.7: env default only — no arch lookup.
+            if _triton_version() >= (3, 8):
+                arch = args.get("arch") or knobs.runtime.override_arch
+                if not arch:
+                    arch = getattr(self.target, "arch", None)
+                if isinstance(arch, int):
+                    arch = f"gcu{arch}"
+                if not arch:
+                    arch = "gcu" + str(self.get_architecture_descriptor()['version'])
+                if arch == "gcu500":
+                    args["enable_fp_fusion"] = knobs.language.default_fp_fusion
+                else:
+                    args["enable_fp_fusion"] = toolkit.get_bool_env("TRITON_DEFAULT_FP_FUSION")
+            else:
+                args["enable_fp_fusion"] = toolkit.get_bool_env("TRITON_DEFAULT_FP_FUSION")
 
         if "ENABLE_STRIDE_GATHER" in opts:
             args["enable_stride0"] = opts["ENABLE_STRIDE_GATHER"]
@@ -879,6 +1146,11 @@ class _GCUBackend(BaseBackend):
 
     def get_codegen_implementation(self, options):
         codegen_fns = {"min_dot_size": min_dot_size(self.target)}
+        if getattr(options, "arch", None) == "gcu500":
+            # Triton's fp8e4b15 is carried as i8 (no MLIR type); the GCU500
+            # backend has no native conversion, so provide the bit-level one.
+            from triton_gcu.triton.language.extra.efgcu import convert_custom_float8
+            codegen_fns["convert_custom_types"] = convert_custom_float8
         return codegen_fns
 
     def pack_metadata(self, metadata):
@@ -897,6 +1169,10 @@ class _GCUBackend(BaseBackend):
         stages["ttgir"] = lambda src, metadata: make_ttgir(src, metadata, options)
         if options.arch == "gcu500":
             stages["llir"] = lambda src, metadata: _make_llir_gcu500(src, metadata, options)
+            # Triton >= 3.8: dedicated assembly stage so CompiledKernel.asm["s"]
+            # is populated (same role as NVIDIA's PTX stage for opcode assertions).
+            if _triton_version() >= (3, 8):
+                stages["s"] = lambda src, metadata: _make_asm_gcu500(src, metadata, options)
         else:
             stages["gcuir"] = lambda src, metadata: make_gcuir(src, metadata, options)
             stages["llir"] = lambda src, metadata: make_llir(src, metadata, options)

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from importlib.machinery import PathFinder
 from pathlib import Path
 
-from .gcu_communication import GcuCommunicationRuntime
+from triton.backends.enflame.gcu_communication import GcuCommunicationRuntime
 '''
 FlagCX distributed runtime configuration module (Enflame GCU backend).
 
@@ -27,11 +27,11 @@ Expected directory layout:
 
 
 def flagcx_packages_detector() -> bool:
-    from .flagcx_wrapper import (FLAGCXLibrary,  # noqa: F401
-                                 flagcxDevCommRequirements,  # noqa: F401
-                                 flagcxUniqueId,  # noqa: F401
-                                 FLAGCX_WIN_COLL_SYMMETRIC,  # noqa: F401
-                                 )
+    from triton.backends.enflame.flagcx_wrapper import (FLAGCXLibrary,  # noqa: F401
+                                                        flagcxDevCommRequirements,  # noqa: F401
+                                                        flagcxUniqueId,  # noqa: F401
+                                                        FLAGCX_WIN_COLL_SYMMETRIC,  # noqa: F401
+                                                        )
     return True
 
 

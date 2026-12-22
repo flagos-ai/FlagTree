@@ -109,7 +109,85 @@ def _monkey_cuda_patch():
         cuda_mod.init = _wrapped_init
 
 
-_monkey_cuda_patch()
+def _install_deferred_monkey_cuda_patch():
+    """Defer ``_monkey_cuda_patch`` until ``torch`` has been imported.
+
+    Triton's Python runtime eagerly imports this backend driver, which can
+    happen before torch (for example a pytest conftest that does
+    ``import triton`` ahead of any test module).  At that point
+    ``torch.cuda`` does not exist yet, so the one-shot wrappers below cannot
+    be installed and GCU-transparent ``device="cuda"`` silently falls back
+    to the CPU-only torch build.  Wrap torch's loader so the patch is applied
+    as soon as ``import torch`` finishes.
+    """
+    import importlib.abc
+    import importlib.util
+
+    class _TorchLoader(importlib.abc.Loader):
+
+        def __init__(self, finder, loader):
+            self._finder = finder
+            self._loader = loader
+
+        def create_module(self, spec):
+            create = getattr(self._loader, "create_module", None)
+            return create(spec) if create is not None else None
+
+        def exec_module(self, module):
+            self._loader.exec_module(module)
+            # Restore the real loader metadata: leaving the wrapper visible
+            # would break introspection (inspect.getsource, coverage, ...)
+            # and importlib.reload.
+            module.__loader__ = self._loader
+            spec = getattr(module, "__spec__", None)
+            if spec is not None:
+                spec.loader = self._loader
+            self._finder._retire()
+            try:
+                _monkey_cuda_patch()
+                _ensure_transfer_to_gcu()
+            except Exception:
+                # The GCU shim must never make `import torch` fail.
+                pass
+
+    class _TorchFinder(importlib.abc.MetaPathFinder):
+
+        def __init__(self):
+            self._busy = False
+
+        def _retire(self):
+            try:
+                sys.meta_path.remove(self)
+            except ValueError:
+                pass
+
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname != "torch" or self._busy:
+                return None
+            # Ask the remaining finders for the real spec (PathFinder alone
+            # is not enough if torch comes from a custom loader), with a
+            # reentrancy guard because find_spec() walks sys.meta_path again.
+            self._busy = True
+            try:
+                spec = importlib.util.find_spec(fullname)
+            except Exception:
+                spec = None
+            finally:
+                self._busy = False
+            if spec is None or spec.loader is None:
+                # Keep the finder installed: a find_spec() probe that never
+                # imports torch must not disable the deferred patch.
+                return None
+            spec.loader = _TorchLoader(self, spec.loader)
+            return spec
+
+    sys.meta_path.insert(0, _TorchFinder())
+
+
+if sys.modules.get("torch") is None:
+    _install_deferred_monkey_cuda_patch()
+else:
+    _monkey_cuda_patch()
 
 
 class _GCUDriver(DriverBase):

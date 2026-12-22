@@ -218,8 +218,10 @@ bool isZeroStride(OpBuilder &builder, Location loc, const OpFoldResult ofr) {
       assert(argIndex < forOp.getInitArgs().size());
 
       auto initArg = forOp.getInitArgs()[argIndex];
-      if (auto constOp =
-              dyn_cast<arith::ConstantIndexOp>(initArg.getDefiningOp())) {
+      // The init arg can be a block argument (e.g. a kernel argument), which
+      // has no defining op; treat that as a non-constant stride.
+      if (auto constOp = dyn_cast_or_null<arith::ConstantIndexOp>(
+              initArg.getDefiningOp())) {
         return constOp.value() == 0;
       }
     }
@@ -423,8 +425,13 @@ void PtrAnalysis::visitBlockArgument(
     PtrState &state, llvm::SmallDenseMap<Value, PtrState> & /*knownPtrs*/) {
   assert(state.isEmpty());
 
-  assert(!isa<scf::ForOp>(blockArg.getOwner()->getParentOp()));
-  assert(!isa<scf::WhileOp>(blockArg.getOwner()->getParentOp()));
+  // A scalar pointer carried by a loop is a valid opaque base: the DMA access
+  // is materialised inside the loop body, where the block argument already
+  // holds this iteration's pointer.  Pointer tiles (tensors) must be folded
+  // before reaching this point.
+  assert((!isa<scf::ForOp, scf::WhileOp>(blockArg.getOwner()->getParentOp()) ||
+          isa<triton::PointerType>(blockArg.getType())) &&
+         "unexpected pointer tile as a loop block argument");
   state.source = blockArg;
 }
 
