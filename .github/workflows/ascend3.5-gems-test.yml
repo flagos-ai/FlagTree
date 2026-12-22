@@ -54,11 +54,14 @@ jobs:
       variant: ${{ matrix.runner }}
       gpu-env-var: ASCEND_RT_VISIBLE_DEVICES
       flaggems-tag: 'v5.5.0.dev1'
+      flaggems-vllm-tag: 'v0.2.1.dev2'
       flagtree-build-command: |-
         set -x
         export FLAGTREE_BACKEND=ascend
         MAX_JOBS=32 python3 -m pip install . --no-build-isolation -v
       flaggems-pre-command: |-
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
+      flaggems-vllm-pre-command: |-
         source /usr/local/Ascend/ascend-toolkit/set_env.sh
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}

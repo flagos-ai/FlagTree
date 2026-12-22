@@ -1,7 +1,7 @@
 # flagtree tle
 from importlib import import_module
 
-from .core import load
+from .core import load, range
 from .tile import (
     tensor_view_type,
     tensor_view,
@@ -15,6 +15,7 @@ from .tile import (
 from . import gpu, raw
 
 __all__ = [
+    "range",
     "load",
     "dsa",
     "tensor_view_type",
