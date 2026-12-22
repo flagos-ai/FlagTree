@@ -87,3 +87,97 @@ def test_mask_stride(gfx938, stride, valid):
         f = _check(128, 32, 128, 4, 2, valid=valid)
         if valid == 128:
             assert f.metadata.shared <= 8192
+
+
+@triton.jit
+def _read(A, B, C):
+    m = tl.arange(0, 64)
+    k = tl.arange(0, 128)
+    a = tl.load(A + m[:, None] * 128 + k[None, :])
+    b = tl.load(B + k[:, None] * 64 + m[None, :])
+    tl.store(C + m[:, None] * 64 + m[None, :], tl.dot(a, b))
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_matrix_read(gfx938, enabled):
+    a = torch.randn((64, 128), device="cuda").to(torch.float8_e4m3fn)
+    b = torch.randn((128, 64), device="cuda").to(torch.float8_e4m3fn)
+    c = torch.empty((64, 64), device="cuda", dtype=torch.float32)
+    f = _read[(1, )](a, b, c, num_warps=4, num_stages=1, kpack=1, lds_dot_operands=enabled)
+    torch.testing.assert_close(c.cpu(), a.cpu().float() @ b.cpu().float(), atol=.01, rtol=.01)
+    assert ("ds_read_m32x32_b8" in f.asm["amdgcn"]) == enabled
+    assert f.n_spills == 0
+
+
+def test_buffer_offset_gate(monkeypatch):
+    backend = make_backend(GPUTarget("hip", "gfx938", 64))
+    if not hasattr(backend.parse_options({}), "fold_buffer_offsets"):
+        pytest.skip("HCU compiler required")
+    baseline = backend.parse_options({})
+    assert not baseline.fold_buffer_offsets and not baseline.fp8_warp_epilogue
+    monkeypatch.setattr(backend, "path_to_rocm_clang", lambda: "test-clang")
+    monkeypatch.setattr(backend, "_supports_buffer_offsets", lambda _: False)
+    assert backend.parse_options({"fold_buffer_offsets": True}).hash() == baseline.hash()
+    monkeypatch.setattr(backend, "_supports_buffer_offsets", lambda _: True)
+    enabled = backend.parse_options({"fold_buffer_offsets": True})
+    assert enabled.fold_buffer_offsets and enabled.hash() != baseline.hash()
+    for arch in ("gfx936", "gfx942"):
+        other = make_backend(GPUTarget("hip", arch, 64))
+        opts = other.parse_options({"fold_buffer_offsets": True, "fp8_warp_epilogue": True})
+        assert not opts.fold_buffer_offsets and not opts.fp8_warp_epilogue
+
+
+@pytest.mark.parametrize("m,n,wm,stride,valid", [(128, 32, 4, 1, 0), (32, 128, 1, 1, 0), (128, 32, 4, 1, 127),
+                                                 (32, 128, 1, 2, 0)])
+def test_buffer_offsets(gfx938, m, n, wm, stride, valid):
+    backend = make_backend(GPUTarget("hip", "gfx938", 64))
+    if not getattr(backend.parse_options({"fold_buffer_offsets": True}), "fold_buffer_offsets", False):
+        pytest.skip("DTK buffer offset selection unavailable")
+    f = _check(m, n, 128, wm, 2, stride=stride, valid=valid, fold_offsets=True)
+    if stride == 1 and not valid:
+        # The small loop is unrolled. The folded displacement can span several K tiles.
+        assert re.search(r"buffer_load_dwordx4 (?!.* lds).*offen offset:[1-9]\d*", f.asm["amdgcn"])
+
+
+@triton.jit
+def _scaled_grid(A, B, C, SA, SB, N: tl.constexpr, MASK: tl.constexpr):
+    i = tl.program_id(0) * 128
+    j = tl.program_id(1) * 256
+    m = tl.arange(0, 128)
+    n = tl.arange(0, 256)
+    acc = tl.full((128, 256), 0., tl.float32)
+    for t in range(10):
+        k = t * 128 + tl.arange(0, 128)
+        a = tl.load(A + i * 1280 + m[:, None] * 1280 + k[None, :])
+        b = tl.load(B + j * 1280 + n[None, :] * 1280 + k[:, None])
+        acc = tl.dot(a, b, acc)
+    out = acc * (tl.load(SA + i + m)[:, None] * tl.load(SB + j + n)[None, :])
+    ptr = C + (i + m[:, None]) * N + n[None, :] + j
+    if MASK:
+        tl.store(ptr, out.to(tl.bfloat16), mask=n[None, :] < 243)
+    else:
+        tl.store(ptr, out.to(tl.bfloat16))
+
+
+@pytest.mark.parametrize("masked,fold,warp", [(False, True, False), (False, False, True), (False, True, True),
+                                              (True, True, True)])
+def test_scaled_grid(gfx938, masked, fold, warp):
+    m, n = 128, 512
+    a, b = [torch.randn((d, 1280), device="cuda").to(torch.float8_e4m3fn) for d in (m, n)]
+    sa, sb = [torch.rand(d, device="cuda") * .06 for d in (m, n)]
+    c = torch.full((m, n), -7., dtype=torch.bfloat16, device="cuda")
+    f = _scaled_grid[(1, 2)](a, b, c, sa, sb, n, masked, num_warps=4, num_stages=2, kpack=2, gemm_buffer_mode="double",
+                             fp8_warps_m=4, fold_load_to_dot_operand=True, fold_buffer_offsets=fold,
+                             fp8_warp_epilogue=warp, optimize_epilogue=False)
+    ref = ((a.float() @ b.float().T) * (sa[:, None] * sb[None, :])).bfloat16()
+    if masked:
+        ref.view(m, 2, 256)[:, :, 243:] = -7.
+    torch.testing.assert_close(c, ref, rtol=.01, atol=.01)
+    isa = f.asm["amdgcn"]
+    if fold and f.metadata.fold_buffer_offsets and not masked:
+        assert re.search(r"buffer_load_dwordx4 (?!.* lds).*offen offset:64\b", isa)
+    if warp and not masked:
+        assert "ds_write" not in isa and "buffer_store_dwordx4" in isa
+        assert f.n_spills == 0
+    if masked:
+        assert "ds_write" in isa

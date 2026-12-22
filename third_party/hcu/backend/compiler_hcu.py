@@ -150,10 +150,13 @@ class HIPOptions:
     # Let DTK select MUBUF immediate offsets for non-scratch buffers.
     # Kernel-wide and opt-in: the resulting register allocation can change.
     fold_buffer_offsets: bool = False
+    # Wave-local BF16 stores and direct channel scales for scaled FP8 GEMM.
+    fp8_warp_epilogue: bool = False
     # Read a natural-order LDS tile back as a dot operand without a staging copy:
     # runs the generic dot-operand pass (which retags the buffer for the
     # transposed read) ahead of HCU's own, and lets the read go through
-    # ds_read_m32x16. Only a kernel that keeps the tile in LDS benefits; for the
+    # ds_read_m32x16 or, for an aligned gfx938 FP8 operand, ds_read_m32x32_b8.
+    # Only a kernel that keeps the tile in LDS benefits; for the
     # rest the generic pass is a no-op or a loss.
     lds_dot_operands: bool = False
     # Use the gfx938 scheduling model. Helps a peeled single-block attention
@@ -318,6 +321,7 @@ class HIPBackend(BaseBackend):
             args["gemm_buffer_mode"] = "default"
             args["fp8_warps_m"] = 0
             args["fold_buffer_offsets"] = False
+            args["fp8_warp_epilogue"] = False
         if args.get("fold_buffer_offsets") and not self._supports_buffer_offsets(self.path_to_rocm_clang()):
             args["fold_buffer_offsets"] = False
 
@@ -622,11 +626,16 @@ class HIPBackend(BaseBackend):
             mod.set_attr("hcug.fp8_warps_m", ir.builder(mod.context).get_int32_attr(options.fp8_warps_m))
         if fp8_layouts and options.fold_load_to_dot_operand:
             mod.set_attr("hcug.fp8_direct", ir.builder(mod.context).get_unit_attr())
+        if fp8_layouts and options.lds_dot_operands:
+            mod.set_attr("hcug.fp8_matrix_read", ir.builder(mod.context).get_unit_attr())
         if fp8_layouts and options.gemm_buffer_mode in ("double", "single", "auto"):
             mod.set_attr("hcug.fp8_affine", ir.builder(mod.context).get_unit_attr())
         hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack,
                                                  options.mmac_layout_force)
         passes.ttgpuir.add_remove_layout_conversions(pm)
+        if fp8_layouts and options.fp8_warp_epilogue:
+            mod.set_attr("hcug.fp8_warp_epilogue", ir.builder(mod.context).get_unit_attr())
+            hcu.passes.ttgpuir.add_optimize_epilogue(pm)
         if options.optimize_epilogue:
             hcu.passes.ttgpuir.add_optimize_epilogue(pm)
         if options.lds_dot_operands:
