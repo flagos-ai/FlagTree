@@ -1,4 +1,4 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: MIT
 
 import sys
