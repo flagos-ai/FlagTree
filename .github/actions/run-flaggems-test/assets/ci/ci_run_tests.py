@@ -427,6 +427,8 @@ def build_pytest_command(ops: List[str], args, output_name: str = "accuracy_all.
     cmd += " --continue-on-collection-errors"
     cmd += " --tb=short"
     cmd += " -ra"
+    # Record per-test durations.
+    cmd += " --durations=0 --durations-min=0"
     cmd += " --maxfail=1000"
 
     return cmd
