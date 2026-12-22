@@ -93,14 +93,16 @@ def _slot_jit_return_helper(buffer, stage):
 @triton.jit
 def _slot_jit_return_kernel(out_ptr, BLOCK: tl.constexpr, STAGES: tl.constexpr, RESHAPE: tl.constexpr):
     # Write through the original allocation, then read through the returned view.
-    offsets = tl.arange(0, STAGES * BLOCK)
     if RESHAPE:
+        offsets = tl.arange(0, STAGES * BLOCK)
         flat = tle.gpu.alloc([STAGES * BLOCK], dtype=tl.int32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
         tl.store(tle.gpu.local_ptr(flat, (offsets, )), offsets + 7)
         buffer = flat.reshape([STAGES, BLOCK])
     else:
+        rows = tl.arange(0, STAGES)[:, None]
+        cols = tl.arange(0, BLOCK)[None, :]
         buffer = tle.gpu.alloc([STAGES, BLOCK], dtype=tl.int32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
-        tl.store(tle.gpu.local_ptr(buffer, (offsets // BLOCK, offsets % BLOCK)), offsets + 7)
+        tl.store(tle.gpu.local_ptr(buffer), rows * BLOCK + cols + 7)
     tl.debug_barrier()
 
     stage = tl.program_id(0)
