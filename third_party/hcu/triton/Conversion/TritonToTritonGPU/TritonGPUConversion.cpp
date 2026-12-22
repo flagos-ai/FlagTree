@@ -133,8 +133,7 @@ TritonGPUConversionTarget::TritonGPUConversionTarget(
   // Encoded types alone do not make an access legal. Its selected layout
   // must agree with the entire pointer, mask, and data tuple.
   addDynamicallyLegalOp<triton::LoadOp, triton::StoreOp>([&](Operation *op) {
-    if (op->hasAttr(kTleSelectedLoadEncoding) ||
-        !isDynamicallyLegal(op, typeConverter))
+    if (!isDynamicallyLegal(op, typeConverter))
       return false;
     if (Attribute encoding = getTleExplicitMemoryEncoding(op))
       for (Type type :
@@ -158,7 +157,7 @@ TritonGPUConversionTarget::TritonGPUConversionTarget(
   addDynamicallyLegalOp<triton::ReshapeOp>([&](triton::ReshapeOp op) {
     if (!isDynamicallyLegal(op, typeConverter))
       return false;
-    if (op.getAllowReorder() || !getTleLayoutHint(op.getResult()))
+    if (op.getAllowReorder() || !getTleExplicitValueEncoding(op.getResult()))
       return true;
     return inferDstEncoding(op, op.getSrc().getType().getEncoding()) ==
            op.getType().getEncoding();
