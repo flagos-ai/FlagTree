@@ -763,6 +763,61 @@ private:
     auto smemObj = getSharedMemoryObjectFromStruct(loc, adaptor.getSrc(),
                                                    llvmElemTy, rewriter);
 
+    if (auto pvFast =
+            op->getAttrOfType<triton::hcugpu::PvFastAttr>("hcug.pv_fast")) {
+      if (!(dstTensorTy.getRank() == 2 && dstTensorTy.getShape()[0] == 16 &&
+            dstTensorTy.getShape()[1] == 256 &&
+            dotOperandLayout.getOpIdx() == 1 &&
+            dotOperandLayout.getKWidth() == 4 &&
+            (llvmElemTy.isBF16() || llvmElemTy.isF16()))) {
+        return rewriter.notifyMatchFailure(
+            op, "hcug.pv_fast requires [16, 256] bf16/f16 dot operand B "
+                "(opIdx=1, kWidth=4)");
+      }
+      auto *ctx = rewriter.getContext();
+      TritonLLVMOpBuilder b(loc, rewriter);
+      Value threadId = getThreadId(rewriter, loc);
+      Value lane = b.urem(threadId, b.i32_val(64));
+      Value laneOff = b.mul(lane, b.i32_val(8));
+      int sliceStride = 512;
+      StringRef layoutMode = pvFast.getLayout().getValue();
+      if (layoutMode != "sw3") {
+        return rewriter.notifyMatchFailure(
+            op, "unsupported hcug.pv_fast layout mode");
+      }
+      Value a4 = b.and_(b.lshr(lane, b.i32_val(4)), b.i32_val(1));
+      Value a5 = b.and_(b.lshr(lane, b.i32_val(5)), b.i32_val(1));
+      Value flip = b.add(b.mul(a4, b.i32_val(8)), b.mul(a5, b.i32_val(16)));
+      laneOff = b.xor_(laneOff, flip);
+      Type smemPtrTy = ptr_ty(ctx, 3);
+      auto resVecTy = VectorType::get({8}, llvmElemTy);
+      SmallVector<Value> vals;
+      SmallVector<Value> loads(8);
+      int barrierAt = pvFast.getSchedBarrier();
+      Value baseAddr = b.gep(smemPtrTy, llvmElemTy, smemObj.getBase(), laneOff);
+      for (int t = 0; t < 8; ++t) {
+        Value immOff = b.i32_val(t * sliceStride * 2);
+        Value args[] = {baseAddr, immOff};
+        loads[t] =
+            LLVM::createLLVMIntrinsicCallOp(
+                rewriter, loc, "llvm.hcu.ds.read.m32x16.b16", resVecTy, args)
+                ->getResult(0);
+        if (barrierAt == t + 1)
+          ROCDL::SchedBarrier::create(rewriter, loc,
+                                      rewriter.getI32IntegerAttr(0));
+      }
+      for (int t = 0; t < 8; ++t) {
+        for (int j = 0; j < 8; ++j)
+          vals.push_back(b.extract_element(llvmElemTy, loads[t], b.i32_val(j)));
+      }
+      Type structTy = LLVM::LLVMStructType::getLiteral(
+          ctx, SmallVector<Type>(vals.size(), llvmElemTy));
+      Value packed =
+          packLLElements(loc, typeConverter, vals, rewriter, structTy);
+      rewriter.replaceOp(op, packed);
+      return success();
+    }
+
     Value res;
     auto opIdx = dotOperandLayout.getOpIdx();
     auto mfmaLayout = cast<AMDMfmaEncodingAttr>(dotOperandLayout.getParent());

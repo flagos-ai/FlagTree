@@ -373,8 +373,14 @@ struct CanonicalizeConvertFromConvert
 
     // cvt(cvt(x, type1), type2) -> cvt(x, type2)
     if (auto cvt = dyn_cast<ConvertLayoutOp>(arg)) {
-      rewriter.replaceOpWithNewOp<triton::gpu::ConvertLayoutOp>(
+      auto newCvt = rewriter.replaceOpWithNewOp<triton::gpu::ConvertLayoutOp>(
           op, op->getResultTypes().front(), cvt.getSrc());
+      for (const char *attrName : {"hcug.p_in_regs", "hcug.p_nocvt"}) {
+        if (auto attr = op->getAttr(attrName))
+          newCvt->setAttr(attrName, attr);
+        else if (auto attr = cvt->getAttr(attrName))
+          newCvt->setAttr(attrName, attr);
+      }
       return success();
     }
 

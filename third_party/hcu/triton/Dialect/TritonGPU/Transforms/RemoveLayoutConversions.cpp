@@ -807,6 +807,10 @@ Operation *LayoutPropagation::rewriteOp(Operation *op) {
     if (Attribute explicitEncoding = getTleExplicitResultEncoding(op, 0))
       cvt->setAttr(getTleExplicitEncodingAttrName(0), explicitEncoding);
 #endif
+    for (const char *attrName : {"hcug.p_in_regs", "hcug.p_nocvt"}) {
+      if (auto attr = op->getAttr(attrName))
+        cvt->setAttr(attrName, attr);
+    }
     map(op->getResult(0), cvt.getResult());
     return cvt.getOperation();
   }

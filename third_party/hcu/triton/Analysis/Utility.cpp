@@ -1005,6 +1005,50 @@ bool cvtNeedsSharedMemory(RankedTensorType srcTy, RankedTensorType dstTy) {
          !cvtNeedsWarpShuffle(srcTy, dstTy);
 }
 
+bool isValidHCUNoCvt(RankedTensorType srcTy, RankedTensorType dstTy) {
+  auto shape = dstTy.getShape();
+  if (shape.size() != 2 || shape[0] != 64 || shape[1] != 16)
+    return false;
+  if (srcTy.getShape() != shape)
+    return false;
+  auto elemTy = srcTy.getElementType();
+  if (dstTy.getElementType() != elemTy || (!elemTy.isBF16() && !elemTy.isF16()))
+    return false;
+  auto srcMma = dyn_cast<AMDMfmaEncodingAttr>(srcTy.getEncoding());
+  auto dstDot = dyn_cast<DotOperandEncodingAttr>(dstTy.getEncoding());
+  if (!srcMma || !dstDot || dstDot.getOpIdx() != 0 || dstDot.getKWidth() != 4 ||
+      dstDot.getParent() != srcMma)
+    return false;
+  if (!srcMma.isHCUMmac() || srcMma.getIsTransposed())
+    return false;
+  auto instrShape = srcMma.getInstrShape();
+  if (instrShape.size() < 2 || instrShape[0] != 16 || instrShape[1] != 16)
+    return false;
+  auto warpsPerCTA = srcMma.getWarpsPerCTA();
+  if (warpsPerCTA.size() != 2 || warpsPerCTA[0] != 4 || warpsPerCTA[1] != 1)
+    return false;
+  auto mmacLayout = srcMma.getMmacLayout();
+  return mmacLayout == MmacLayout::LEGACY ||
+         mmacLayout == MmacLayout::INTERLEAVE;
+}
+
+bool cvtLayoutBypassedInRegs(triton::gpu::ConvertLayoutOp op) {
+  auto srcTy = op.getSrc().getType();
+  auto dstTy = op.getType();
+  if (op->hasAttr("hcug.p_nocvt") && isValidHCUNoCvt(srcTy, dstTy))
+    return true;
+  if (op->hasAttr("hcug.p_in_regs")) {
+    LinearLayout conversion = minimalCvtLayout(srcTy, dstTy);
+    auto dims = conversion.getInDimNames();
+    MLIRContext *ctx = op.getContext();
+    StringAttr kBlock = StringAttr::get(ctx, "block");
+    StringAttr kWarp = StringAttr::get(ctx, "warp");
+    if (!llvm::is_contained(dims, kBlock) && !llvm::is_contained(dims, kWarp))
+      return true;
+  }
+  return false;
+}
+
 namespace {
 
 /// A data structure similar to SetVector but maintains

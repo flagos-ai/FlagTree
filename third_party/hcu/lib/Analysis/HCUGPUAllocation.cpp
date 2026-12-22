@@ -159,6 +159,8 @@ static unsigned getBufferAtomicScratchSizeInBytes(Operation *op) {
 unsigned HCUAllocationAnalysisScratchSizeFn(Operation *op) {
 
   if (auto cvtLayout = dyn_cast<mlir::triton::gpu::ConvertLayoutOp>(op)) {
+    if (cvtLayoutBypassedInRegs(cvtLayout))
+      return 0;
     auto srcTy = cvtLayout.getSrc().getType();
     auto dstTy = cvtLayout.getType();
     return getConvertLayoutScratchInBytes(srcTy, dstTy,

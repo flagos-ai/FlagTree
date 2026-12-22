@@ -117,6 +117,24 @@ public:
 #endif
       if (!cvtNeedsSharedMemory(srcType, dstType))
         return;
+      auto isMarkedPInRegs = [&]() {
+        if (cvtOp->hasAttr("hcug.p_in_regs"))
+          return true;
+        if (auto *def = cvtOp.getSrc().getDefiningOp())
+          if (def->hasAttr("hcug.p_in_regs"))
+            return true;
+        for (Operation *user : cvtOp->getUsers())
+          if (isa<triton::DotOp>(user) && user->hasAttr("hcug.p_in_regs"))
+            return true;
+        return false;
+      };
+      if (isMarkedPInRegs()) {
+        auto srcEnc = srcType.getEncoding();
+        if (isa<AMDMfmaEncodingAttr>(srcEnc) && dstDotOp.getOpIdx() == 0 &&
+            dstDotOp.getKWidth() == 4 && srcType.getShape().size() == 2 &&
+            srcType.getShape()[1] == 16)
+          return;
+      }
       auto order = getOrderForMemory(srcType);
       auto sharedMemorySpace =
           triton::gpu::SharedMemorySpaceAttr::get(srcType.getContext());

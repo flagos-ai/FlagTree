@@ -1,5 +1,7 @@
+#include "Dialect/TritonHCUGPU/IR/Dialect.h"
 #include "TritonHCUGPUTransforms/Passes.h"
 #include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Dominance.h"
@@ -12,6 +14,8 @@
 #include "llvm/ADT/STLExtras.h"
 
 namespace ttg = mlir::triton::gpu;
+namespace tt = mlir::triton;
+namespace hcug = mlir::triton::hcugpu;
 
 namespace mlir {
 
@@ -302,12 +306,87 @@ static void sinkSecondLoad(scf::ForOp forOp) {
 // Pass definition
 //===----------------------------------------------------------------------===//
 
+static LogicalResult applyExplicitLaneAnyGates(triton::FuncOp funcOp) {
+  MLIRContext *ctx = funcOp.getContext();
+  SmallVector<std::pair<arith::CmpFOp, triton::ReduceOp>> targets;
+  bool invalid = false;
+  funcOp.walk([&](arith::CmpFOp cmp) {
+    if (!cmp->hasAttr("hcug.lane_any"))
+      return;
+    if (cmp.getPredicate() != arith::CmpFPredicate::OGT) {
+      cmp.emitOpError("hcug.lane_any requires cmpf ogt against 0.0");
+      invalid = true;
+      return;
+    }
+    auto rhs =
+        dyn_cast_or_null<arith::ConstantOp>(cmp.getRhs().getDefiningOp());
+    auto fv = rhs ? dyn_cast<FloatAttr>(rhs.getValue()) : FloatAttr();
+    if (!fv || fv.getValue().convertToDouble() != 0.0) {
+      cmp.emitOpError("hcug.lane_any requires RHS constant 0.0");
+      invalid = true;
+      return;
+    }
+    auto red = dyn_cast_or_null<triton::ReduceOp>(cmp.getLhs().getDefiningOp());
+    if (!red || red->getNumResults() != 1 || red.getAxis() != 0) {
+      cmp.emitOpError("hcug.lane_any requires LHS tt.reduce(axis=0)");
+      invalid = true;
+      return;
+    }
+    bool isMax = false;
+    red->getRegion(0).walk([&](arith::MaxNumFOp) { isMax = true; });
+    if (!isMax) {
+      cmp.emitOpError("hcug.lane_any requires max reduction combiner");
+      invalid = true;
+      return;
+    }
+    targets.push_back({cmp, red});
+  });
+  if (invalid)
+    return failure();
+
+  for (auto &t : targets) {
+    arith::CmpFOp cmp = t.first;
+    triton::ReduceOp red = t.second;
+    Value x = red->getOperand(0);
+    while (true) {
+      Operation *d = x.getDefiningOp();
+      if (d && isa<triton::ReshapeOp, ttg::ConvertLayoutOp>(d)) {
+        x = d->getOperand(0);
+        continue;
+      }
+      break;
+    }
+    auto xTy = dyn_cast<RankedTensorType>(x.getType());
+    if (!xTy || !isa<ttg::SliceEncodingAttr>(xTy.getEncoding())) {
+      cmp.emitOpError(
+          "hcug.lane_any requires slice-encoded per-row tensor operand");
+      return failure();
+    }
+    OpBuilder wb(cmp);
+    auto laneAny =
+        wb.create<hcug::LaneAnyOp>(cmp.getLoc(), IntegerType::get(ctx, 1), x);
+    cmp.getResult().replaceAllUsesWith(laneAny.getResult());
+    cmp.erase();
+    if (red->use_empty()) {
+      Operation *def = red->getOperand(0).getDefiningOp();
+      red.erase();
+      if (def && isa<triton::ReshapeOp>(def) && def->use_empty())
+        def->erase();
+    }
+  }
+  return success();
+}
+
 struct TritonHCUGPUReorderInstructionsPass
     : public impl::TritonHCUGPUReorderInstructionsBase<
           TritonHCUGPUReorderInstructionsPass> {
   void runOnOperation() override {
     ModuleOp m = getOperation();
     for (auto funcOp : m.getOps<triton::FuncOp>()) {
+      if (failed(applyExplicitLaneAnyGates(funcOp))) {
+        signalPassFailure();
+        return;
+      }
       sinkDotConversion(funcOp);
       moveDownCoversion(funcOp);
 

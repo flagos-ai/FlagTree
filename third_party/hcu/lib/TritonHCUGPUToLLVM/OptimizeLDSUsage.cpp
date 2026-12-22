@@ -236,6 +236,8 @@ class OptimizeHCULDSUsage
     auto liveBuffers = funcAnalysis->getLiveBuffers();
 
     func.walk([&](triton::gpu::ConvertLayoutOp cvtOp) -> void {
+      if (cvtLayoutBypassedInRegs(cvtOp))
+        return;
       auto srcTy = cvtOp.getSrc().getType();
       auto dstTy = cvtOp.getResult().getType();
       if (!cvtNeedsSharedMemory(srcTy, dstTy))

@@ -140,7 +140,7 @@ def TritonHCUGPUReorderInstructions: Pass<"tritonhcugpu-reorder-instructions", "
                     "conversions from shared memory before their first use) and (2) promote LLVM instruction "
                     "order more friendly to `ptxas`.";
 
-  let dependentDialects = [];
+  let dependentDialects = ["mlir::triton::hcugpu::TritonHCUGPUDialect"];
 }
 
 def TritonHCUGPUConvertToBufferOps : Pass<"tritonhcugpu-convert-buffer-ops", "mlir::ModuleOp"> {

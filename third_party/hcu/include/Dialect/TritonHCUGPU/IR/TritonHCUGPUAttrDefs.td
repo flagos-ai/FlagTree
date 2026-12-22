@@ -94,4 +94,15 @@ def TritonHCUGPU_MlsEncoding : TritonHCUGPU_Attr<"MlsEncoding"> {
                        "`warpsPerCTA` `=` `[` $warpsPerCTA `]`";
 }
 
+def TritonHCUGPU_PvFastAttr : TritonHCUGPU_Attr<"PvFast"> {
+  let cppNamespace = "::mlir::triton::hcugpu";
+  let mnemonic = "pv_fast";
+  let summary = "Fast ds_read_m32x16_b16 lowering hint for direct-LDS PV local loads";
+  let parameters = (ins
+    "StringAttr":$layout,
+    "int32_t":$schedBarrier
+  );
+  let assemblyFormat = "`<` `layout` `=` $layout `,` `schedBarrier` `=` $schedBarrier `>`";
+}
+
 #endif

@@ -19,6 +19,10 @@ void populateScaledUpcastOpToLLVMPatterns(
     mlir::LLVMTypeConverter &typeConverter, mlir::RewritePatternSet &patterns,
     mlir::PatternBenefit benefit);
 
+void populateLaneAnyOpToLLVMPatterns(mlir::LLVMTypeConverter &typeConverter,
+                                     mlir::RewritePatternSet &patterns,
+                                     mlir::PatternBenefit benefit);
+
 } // namespace mlir::triton::HCU
 
 #endif // TRITON_THIRD_PARTY_HCU_INCLUDE_TRITONHCUGPUTOLLVM_PATTERNTRITONHCUGPUTOLLVM_H_
