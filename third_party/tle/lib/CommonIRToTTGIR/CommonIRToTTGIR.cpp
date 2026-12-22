@@ -322,6 +322,13 @@ convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
     constexpr char autoSharedLayoutAttr[] = "musa_tle.auto_shared_layout";
     if (Attribute layout = op->getAttr(autoSharedLayoutAttr))
       alloc->setAttr(autoSharedLayoutAttr, layout);
+    // Carry the cluster placement attributes onto the native allocation.
+    constexpr char meshShareAttr[] = "ttg.local_alloc.mesh_share";
+    if (Attribute meshShare = op->getAttr(meshShareAttr))
+      alloc->setAttr(meshShareAttr, meshShare);
+    constexpr char meshAxisAttr[] = "ttg.local_alloc.mesh_axis";
+    if (Attribute meshAxis = op->getAttr(meshAxisAttr))
+      alloc->setAttr(meshAxisAttr, meshAxis);
 #ifdef USE_MACA
     // Keep explicit layouts fixed during shared layout optimization.
     if (!op->hasAttr("metax.auto_shared_layout"))
