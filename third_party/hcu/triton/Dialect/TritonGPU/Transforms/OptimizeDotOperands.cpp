@@ -76,10 +76,21 @@ public:
       if (srcMemDescTy && srcMemDescTy.getShape() == srcTy.getShape() &&
           srcMemDescTy.getElementType() == srcTy.getElementType() &&
           srcMemDesc.getDefiningOp<LocalAllocOp>()) {
+        // Keep the order the buffer was allocated with. `srcTy` is the register
+        // layout the load happened to be assigned, which says nothing about how
+        // the buffer is written; retagging it to that order makes a direct
+        // global-to-LDS copy (row-contiguous) disagree with the LDS layout.
+        Attribute retagEnc = newInnerCvtEnc;
+        if (auto memEnc = dyn_cast<SwizzledSharedEncodingAttr>(
+                srcMemDescTy.getEncoding())) {
+          retagEnc = SwizzledSharedEncodingAttr::get(
+              ctx, cvtEncoding, srcTy.getShape(), memEnc.getOrder(),
+              newCTALayout, srcTy.getElementType(), /*needTrans=*/true);
+        }
         auto updatedMemDescTy = MemDescType::get(
-            srcMemDescTy.getShape(), srcMemDescTy.getElementType(),
-            newInnerCvtEnc, srcMemDescTy.getMemorySpace(),
-            srcMemDescTy.getMutableMemory(), srcMemDescTy.getAllocShape());
+            srcMemDescTy.getShape(), srcMemDescTy.getElementType(), retagEnc,
+            srcMemDescTy.getMemorySpace(), srcMemDescTy.getMutableMemory(),
+            srcMemDescTy.getAllocShape());
         srcMemDesc.setType(updatedMemDescTy);
         auto newTrans = rewriter.create<MemDescTransOp>(
             trans.getLoc(), srcMemDesc, ArrayRef<int32_t>({1, 0}));
