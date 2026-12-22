@@ -5,7 +5,7 @@ from triton import knobs
 from triton.runtime.errors import HSACOError
 from triton.runtime._distributed import DistributedRtContext
 from dataclasses import dataclass
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 from types import ModuleType
 import hashlib
 import inspect
@@ -16,7 +16,23 @@ import functools
 import warnings
 import os
 from pathlib import Path
+from .buffer_resource_abi import adapt_buffer_resources
 from .distributed import Distributed, extern_libs_hash, link_flagcx
+
+
+def _schedule_hints(value):
+    return tuple(dict.fromkeys(hint for part in value.split(",") if (hint := part.strip().lower()) and hint != "none"))
+
+
+@functools.lru_cache(maxsize=16)
+def _clang_version(path, file_identity):
+    return subprocess.check_output([path, "--version"], encoding="utf-8")
+
+
+def _hcu_clang_version():
+    path = HIPBackend.path_to_rocm_clang().resolve()
+    info = path.stat()
+    return _clang_version(path, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
 
 
 def get_min_dot_size(target: GPUTarget):
@@ -180,6 +196,7 @@ class HIPOptions:
     wdra_num_mma_regs_tail: int = None
 
     def __post_init__(self):
+        object.__setattr__(self, "schedule_hint", ",".join(_schedule_hints(self.schedule_hint)) or "none")
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
         object.__setattr__(self, 'warp_size', warp_size)
@@ -214,6 +231,8 @@ class HIPOptions:
 
 
 class HIPBackend(BaseBackend):
+    legacy_launch_options = frozenset(
+        {"enable_mmacfuse", "instruction_sched_variant", "num_ldmatrixes", "reorder_instr"})
 
     instrumentation = None
     supports_native_tensor_specialization = False
@@ -231,6 +250,7 @@ class HIPBackend(BaseBackend):
         return f"hip:{options.arch}"
 
     def parse_options(self, opts) -> Any:
+        opts = dict(opts)
         legacy_sched_variant = opts.pop("instruction_sched_variant", None)
         args = {'arch': knobs.runtime.override_arch or self.target.arch}
 
@@ -265,17 +285,20 @@ class HIPBackend(BaseBackend):
         if "optimize_epilogue" not in opts:
             args["optimize_epilogue"] = knobs.hcu.optimize_epilogue
 
-        # dtk triton compatibility: consume legacy compiler.py options and ignore.
-        opts.pop("num_ldmatrixes", None)
-        opts.pop("enable_mmacfuse", None)
-        opts.pop("reorder_instr", None)
-
         args.update({k: opts[k] for k in HIPOptions.__dataclass_fields__.keys() \
                      if k in opts and opts[k] is not None})
 
+        # Persistent Config caches may represent booleans as binary integers.
+        # Canonicalize only declared boolean options; retain strict validation
+        # for other integers/types and keep compiler hashes stable on reload.
+        for name, field in HIPOptions.__dataclass_fields__.items():
+            value = args.get(name)
+            if (field.type in (bool, Optional[bool]) and type(value) is int and value in (0, 1)):
+                args[name] = bool(value)
+
         # Consume the legacy `instruction_sched_variant` option and map it to
         # `schedule_hint`. If both are present, keep the explicit schedule_hint.
-        if args.get("schedule_hint", "none") == "none" and legacy_sched_variant is not None:
+        if "schedule_hint" not in args and legacy_sched_variant is not None:
             args["schedule_hint"] = legacy_sched_variant
 
         if args.get("wasp_enabled"):
@@ -448,10 +471,10 @@ class HIPBackend(BaseBackend):
                 "-mllvm=-hcu-update-wait-by-reverse-search=true",
             ],
         }
-        clang_out = subprocess.check_output([HIPBackend.path_to_rocm_clang(), "--version"])
-        match = re.search(r"version\s*(?P<major>\d+)\.(?P<minor>\d+)([\d.]+)?", clang_out.decode())
+        match = re.search(r"version\s*(?P<major>\d+)\.\d+", _hcu_clang_version())
+        if not match:
+            raise ValueError("Could not determine the HCU clang version")
         clang_major = match.group("major")
-        clang_minor = match.group("minor")
         if clang_major in version_args:
             options_args.extend(version_args[clang_major])
 
@@ -538,7 +561,7 @@ class HIPBackend(BaseBackend):
         # begin flagtree tle
         tle.passes.add_select_encodings(pm)
         tle.passes.add_insert_local_pointer_barriers(pm)
-        tle.passes.add_optimize_local_pointer_loads(pm)
+        tle.passes.add_optimize_local_pointer_loads(pm, True)
         tle.passes.add_optimize_local_pointer_stores(pm)
         # Explicit TLE requests are independent of automatic loop pipelining.
         # Validate vector/mask widths before constructing native LDS copies.
@@ -568,7 +591,7 @@ class HIPBackend(BaseBackend):
         use_async_copy = knobs.hcu.use_async_copy
 
         # The `local-prefetch` scheduling variant requires turning on buffer ops.
-        if options.schedule_hint == "local-prefetch":
+        if "local-prefetch" in _schedule_hints(options.schedule_hint):
             global_prefetch = 1
 
         async_copy_single_buffer = options.async_copy_use_single_buffer and (options.num_stages == 2
@@ -720,7 +743,7 @@ class HIPBackend(BaseBackend):
             passes.common.add_cse(pm)
             passes.common.add_symbol_dce(pm)
 
-        if options.schedule_hint.lower() != "none":
+        if _schedule_hints(options.schedule_hint):
             hcu.passes.ttgpuir.lower_instruction_sched_hints(pm, options.arch, options.num_stages)
 
         # This can not be moved below the di_scope pass
@@ -874,6 +897,11 @@ class HIPBackend(BaseBackend):
         # Disable inlining of print related functions,
         # because inlining of these function could slow down compilation significantly
         hcu.disable_print_inline(llvm_mod)
+        hcu.preserve_buffer_load_byte_offsets(llvm_mod, options.arch)
+        if options.arch == "gfx936":
+            native_version = _hcu_clang_version()
+            if re.search(r"\bversion\s+18\.", native_version):
+                hcu.preserve_lds_barrier_order(llvm_mod, options.arch)
         return str(llvm_mod)
 
     ## TODO: [HCU] integrate with rocshmem
@@ -891,7 +919,7 @@ class HIPBackend(BaseBackend):
         # into loops to avoid register spills in the MachineSinking pass, while it
         # can also lead to regression in some cases. But from current observation,
         # the regression is not significant. It would be better to have some heuristics.
-        if options.schedule_hint == 'attention':
+        if "attention" in _schedule_hints(options.schedule_hint):
             flags.append('sink-insts-to-avoid-spills')
         # features = '-real-true16' if 'gfx11' in options.arch else ''
         # amdgcn = llvm.translate_to_asm(src, hcu.TARGET_TRIPLE, options.arch, features, flags, options.enable_fp_fusion,
@@ -908,6 +936,10 @@ class HIPBackend(BaseBackend):
         use_dcc = (bool(metadata.get("hcu_tle_raw")) and dcc.is_file()
                    and "llvm.amdgcn.make.buffer.rsrc" not in kernel_ir and "llvm.hcu." not in kernel_ir)
         metadata["hcu_raw_dcc"] = use_dcc
+        asm_compiler = str(dcc) if use_dcc else HIPBackend.path_to_rocm_clang()
+        llvm_link = HIPBackend.path_to_rocm_llvm() / "bin" / "llvm-link" if metadata.get("use_dushmem") else None
+        kernel_ir = adapt_buffer_resources(kernel_ir, asm_compiler, options.arch, llvm, llvm_link)
+        llir_file = asm_file = linked_file = None
         try:
             with tempfile.NamedTemporaryFile(mode='w', suffix=".ll", delete=False) as f:
                 llir_file = f.name
@@ -915,7 +947,6 @@ class HIPBackend(BaseBackend):
 
             asm_file = tempfile.mktemp(suffix=".amdgcn")
             # dcc or aillvm clang: both drive llir -> .s
-            asm_compiler = str(dcc) if use_dcc else HIPBackend.path_to_rocm_clang()
             asm_args = (["-target", hcu.TARGET_TRIPLE, f"-mcpu={options.arch}", "-O3"]
                         if use_dcc else HIPBackend._get_clang_args(metadata, options) + flags)
             if metadata.get("hcu_tle_raw"):
@@ -924,11 +955,10 @@ class HIPBackend(BaseBackend):
                 asm_args = [a for a in asm_args if "disable-cluster-lds-memops" not in a]
 
             # Fixme: link it before run llvm.optimize_module()
-            if metadata['use_dushmem']:
+            if llvm_link is not None:
                 from triton.experimental.tle.raw.hcu.dushmem import resolve_dushmem_device_bitcode
                 linked_file = tempfile.mktemp(suffix="_linked.bc")
                 bitcode = resolve_dushmem_device_bitcode(arch=options.arch)
-                llvm_link = str(HIPBackend.path_to_rocm_llvm() / "bin" / "llvm-link")
                 link_command = [
                     llvm_link,
                     llir_file,
@@ -937,16 +967,16 @@ class HIPBackend(BaseBackend):
                     linked_file,
                 ]
                 subprocess.run(link_command, check=True, capture_output=True, text=True)
-                llir_file = linked_file
 
             # Compile to ASM; if dcc fails, retry with aillvm.
-            asm_command = [asm_compiler] + asm_args + [llir_file, "-S", "-o", asm_file]
+            asm_input = linked_file or llir_file
+            asm_command = [asm_compiler] + asm_args + [asm_input, "-S", "-o", asm_file]
             result = subprocess.run(asm_command, capture_output=True, text=True)
             if result.returncode != 0 and use_dcc:
                 print(f"[hcu_raw_dcc] dcc failed; falling back to aillvm\n{result.stderr}", flush=True)
                 metadata["hcu_raw_dcc"] = False
                 asm_command = ([HIPBackend.path_to_rocm_clang()] + HIPBackend._get_clang_args(metadata, options) +
-                               flags + [llir_file, "-S", "-o", asm_file])
+                               flags + [asm_input, "-S", "-o", asm_file])
                 result = subprocess.run(asm_command, check=True, capture_output=True, text=True)
             elif result.returncode != 0:
                 raise subprocess.CalledProcessError(result.returncode, asm_command, result.stdout, result.stderr)
@@ -964,8 +994,8 @@ class HIPBackend(BaseBackend):
             raise HSACOError(f"File operation failed: {str(e)}") from e
         finally:
             # Clean up temporary files
-            for file in [llir_file, asm_file]:
-                if os.path.exists(file):
+            for file in (llir_file, linked_file, asm_file):
+                if file is not None and os.path.exists(file):
                     os.remove(file)
         if knobs.hcu.dump_amdgcn:
             print("// -----// HCUGCN Dump //----- //")
@@ -979,45 +1009,38 @@ class HIPBackend(BaseBackend):
         #     target_features = '+xnack'
         # hsaco = hcu.assemble_amdgcn(src, options.arch, target_features)
         try:
-            with tempfile.NamedTemporaryFile(mode='w', suffix=".s", delete=False) as f:
-                asm_file = f.name
-                f.write(str(src))
+            with tempfile.TemporaryDirectory(prefix="hcu-assemble-") as tmp:
+                asm_file = Path(tmp) / "kernel.s"
+                hsaco_file = Path(tmp) / "kernel.hsaco"
+                asm_file.write_text(str(src))
 
-            hsaco_file = tempfile.mktemp(suffix=".hsaco")
+                clang_path = HIPBackend.path_to_rocm_clang()
+                clang_args = HIPBackend._get_clang_args(metadata, options)
+                clang_args = _retarget_clang_args(clang_args, str(src))
 
-            clang_path = HIPBackend.path_to_rocm_clang()
-            clang_args = HIPBackend._get_clang_args(metadata, options)
-            clang_args = _retarget_clang_args(clang_args, str(src))
+                # Linked device libraries can make the emitted assembly require
+                # explicit target-ID features (for example sramecc+). Assemble with
+                # that exact ID, rather than dropping features from the directive.
+                target = re.search(r'^\s*\.amdgcn_target\s+"([^"]+)"', src, re.MULTILINE)
+                if target is not None:
+                    prefix = hcu.TARGET_TRIPLE + "--"
+                    target_id = target.group(1)
+                    if not target_id.startswith(prefix):
+                        raise HSACOError(f"Unexpected assembly target: {target_id}")
+                    target_id = target_id[len(prefix):]
+                    if target_id.split(":", 1)[0] != options.arch.split(":", 1)[0]:
+                        raise HSACOError(f"Assembly targets {target_id}, but the kernel targets {options.arch}")
+                    clang_args = [f"-mcpu={target_id}" if arg.startswith("-mcpu=") else arg for arg in clang_args]
 
-            # Linked device libraries can make the emitted assembly require
-            # explicit target-ID features (for example sramecc+). Assemble with
-            # that exact ID, rather than dropping features from the directive.
-            target = re.search(r'^\s*\.amdgcn_target\s+"([^"]+)"', src, re.MULTILINE)
-            if target is not None:
-                prefix = hcu.TARGET_TRIPLE + "--"
-                target_id = target.group(1)
-                if not target_id.startswith(prefix):
-                    raise HSACOError(f"Unexpected assembly target: {target_id}")
-                target_id = target_id[len(prefix):]
-                if target_id.split(":", 1)[0] != options.arch.split(":", 1)[0]:
-                    raise HSACOError(f"Assembly targets {target_id}, but the kernel targets {options.arch}")
-                clang_args = [f"-mcpu={target_id}" if arg.startswith("-mcpu=") else arg for arg in clang_args]
-
-            # Compile to HSACO
-            hsaco_command = [clang_path] + clang_args + ["-x", "assembler", asm_file, "-o", hsaco_file]
-            subprocess.run(hsaco_command, check=True, capture_output=True, text=True)
-
-            with open(hsaco_file, "rb") as fd_out:
-                ret = fd_out.read()
-
+                hsaco_command = [clang_path] + clang_args + [str(asm_file), "-x", "assembler", "-o", str(hsaco_file)]
+                subprocess.run(hsaco_command, check=True, capture_output=True, text=True)
+                return hsaco_file.read_bytes()
         except subprocess.CalledProcessError as e:
             print(f"Compilation failed: {e.stderr}")
             raise HSACOError(f"Compilation failed: {e.stderr}") from e
         except IOError as e:
-            print(f"File operation failed: {str(e)}")
-            raise HSACOError(f"File operation failed: {str(e)}") from e
-
-        return ret
+            print(f"File operation failed: {e.strerror}")
+            raise HSACOError(f"File operation failed: {e.strerror}") from e
 
     def add_stages(self, stages, options, language):
         if language == Language.TRITON:
@@ -1033,7 +1056,7 @@ class HIPBackend(BaseBackend):
 
     @functools.lru_cache()
     def hash(self):
-        version = subprocess.check_output([HIPBackend.path_to_rocm_clang(), "--version"], encoding='utf-8')
+        version = _hcu_clang_version()
         from triton.experimental.tle.language import core as tle_core
         from triton.language import core, standard
         from triton.language.semantic import TritonSemantic

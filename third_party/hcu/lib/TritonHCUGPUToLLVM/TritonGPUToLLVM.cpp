@@ -1,6 +1,5 @@
 #include "TritonHCUGPUToLLVM/Passes.h"
 
-#include "AsyncUtility.h"
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TargetInfo.h"
 #include "TritonHCUGPUToLLVM/MembarUtility.h"
@@ -40,7 +39,6 @@
 #include "third_party/hcu/include/Analysis/AxisInfoExt.h"
 #include "third_party/hcu/include/Dialect/TritonHCUGPU/IR/Dialect.h"
 #include "triton/Analysis/Allocation.h"
-#include "triton/Analysis/Membar.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/TypeConverter.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
@@ -88,6 +86,7 @@ public:
     addIllegalDialect<triton::tle::TleDialect>();
 #endif
     addIllegalDialect<mlir::gpu::GPUDialect>();
+    addIllegalOp<triton::hcugpu::BufferLoadToLocalOp>();
     addLegalOp<mlir::UnrealizedConversionCastOp>();
     addLegalOp<triton::hcugpu::InstructionSchedHint>();
 
@@ -196,13 +195,8 @@ struct ConvertTritonHCUGPUToLLVM
     // Allocate shared memory and set barrier
     ModuleAllocation allocation(mod);
 
-    if (targetInfo.requiresAliasInfoForAsyncOps())
-      HCU::annotateLocalLoadsSyncedViaAsyncWait(mod);
-
-    HCU::addLocalBarrierAfterAmdGpuAsyncWait(mod);
-    ModuleMembarAnalysis membarPass(&allocation,
-                                    mlir::triton::HCU::membarFilter);
-    membarPass.run();
+    HCU::prepareMembarAnalysis(mod, targetInfo.requiresAliasInfoForAsyncOps());
+    HCU::runMembarAnalysis(allocation);
 
     AMD::addWaitCntHCU(mod);
 

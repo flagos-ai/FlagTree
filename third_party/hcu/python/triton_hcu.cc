@@ -1,4 +1,5 @@
 #include "Dialect/TritonHCUGPU/IR/Dialect.h"
+#include "TritonHCUGPUToLLVM/LLVMModuleTransforms.h"
 #include "TritonHCUGPUToLLVM/Passes.h"
 #include "TritonHCUGPUToLLVM/TargetUtils.h"
 #include "TritonHCUGPUTransforms/Passes.h"
@@ -6,15 +7,25 @@
 #include "hcu/include/hipblas_types.h"
 #include "lib/TritonHCUGPUToLLVM/TargetInfo.h"
 #include "lld/Common/Driver.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.h"
 #include "passes.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/IntrinsicsAMDGPU.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAsmInfo.h"
@@ -34,6 +45,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/TargetParser/TargetParser.h"
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <pybind11/pybind11.h>
@@ -48,6 +60,9 @@
 #endif
 
 namespace py = pybind11;
+
+using mlir::triton::HCU::preserveBufferLoadByteOffsets;
+using mlir::triton::HCU::preserveLdsBarrierOrder;
 
 namespace {
 const char *const hcuTargetTriple = "amdgcn-amd-amdhsa";
@@ -372,7 +387,12 @@ static std::optional<std::string> lldInvoke(const char *inPath,
   return {};
 }
 
+// DTK LLVM 18 MachineSink can move an LDS read past s.barrier into a
+// successor block. Reuse the empty memory-clobber fence from Triton's AMD
+// workaround (PRs 9624 and 11096; LLVM issue 181708). This emits no ISA.
 void init_triton_hcu(py::module &&m) {
+  m.def("preserve_buffer_load_byte_offsets", &preserveBufferLoadByteOffsets);
+  m.def("preserve_lds_barrier_order", &preserveLdsBarrierOrder);
   m.doc() = "Python bindings to the HCU Triton backend";
 
   auto passes = m.def_submodule("passes");
