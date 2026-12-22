@@ -8,6 +8,7 @@
 #include "tle/dialect/include/IR/Dialect.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/PriorityWorklist.h"
+#include "llvm/ADT/STLExtras.h"
 #endif
 #include "triton/Conversion/TritonToTritonGPU/Passes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -51,7 +52,8 @@ static bool tleEncodingsMayVary(Operation *op) {
 static LogicalResult mergeTleEncodingInfo(TleEncodingInfo oldInfo,
                                           TleEncodingInfo newInfo,
                                           Operation *op,
-                                          TleEncodingInfo &merged) {
+                                          TleEncodingInfo &merged,
+                                          Value diagnosticValue = {}) {
   if (!oldInfo) {
     merged = newInfo;
     return success();
@@ -78,8 +80,11 @@ static LogicalResult mergeTleEncodingInfo(TleEncodingInfo oldInfo,
     return success();
   }
 
-  op->emitOpError("found conflicting TLE encoding hints for value:\n  ")
-      << oldInfo.encoding << "\nand\n  " << newInfo.encoding;
+  InFlightDiagnostic diagnostic =
+      op->emitOpError("found conflicting TLE encoding hints");
+  if (diagnosticValue)
+    diagnostic << " for SSA value " << diagnosticValue;
+  diagnostic << ":\n  " << oldInfo.encoding << "\nand\n  " << newInfo.encoding;
   return failure();
 }
 
@@ -93,10 +98,14 @@ updateTleEncoding(ArrayRef<Value> values, TleEncodingInfo info, FuncOp func,
 
     auto [it, inserted] = valueToEncoding.insert({value, info});
     if (!inserted) {
-      Operation *defOp = value.getDefiningOp();
-      Operation *diagOp = defOp ? defOp : func.getOperation();
+      Operation *diagOp = value.getDefiningOp();
+      if (!diagOp)
+        if (auto blockArg = dyn_cast<BlockArgument>(value))
+          diagOp = blockArg.getOwner()->getParentOp();
+      if (!diagOp)
+        diagOp = func.getOperation();
       TleEncodingInfo merged;
-      if (failed(mergeTleEncodingInfo(it->second, info, diagOp, merged)))
+      if (failed(mergeTleEncodingInfo(it->second, info, diagOp, merged, value)))
         return failure();
       if (merged.encoding == it->second.encoding &&
           merged.mayVary == it->second.mayVary)
@@ -108,16 +117,57 @@ updateTleEncoding(ArrayRef<Value> values, TleEncodingInfo info, FuncOp func,
   return success();
 }
 
+// Pure tensor sources are layout-polymorphic. CSE may share them across
+// explicit layout domains, so each use needs its own source before hints are
+// propagated. Later CSE can merge copies that receive the same encoding.
+static void rematerializeSharedTleLayoutSources(FuncOp func) {
+  SmallVector<Operation *> sources;
+  func.walk([&](Operation *op) {
+    if (!isa<arith::ConstantOp, triton::MakeRangeOp, triton::SplatOp>(op) ||
+        op->getNumResults() != 1 ||
+        !isa<RankedTensorType>(op->getResult(0).getType()) ||
+        !op->getResult(0).hasNUsesOrMore(2))
+      return;
+    sources.push_back(op);
+  });
+  for (Operation *source : sources) {
+    SmallVector<OpOperand *> uses;
+    for (OpOperand &use : source->getResult(0).getUses())
+      uses.push_back(&use);
+    for (OpOperand *use : llvm::drop_begin(uses)) {
+      OpBuilder builder(use->getOwner());
+      use->set(builder.clone(*source)->getResult(0));
+    }
+  }
+}
+
+// A while has two independent signatures. Initial operands and after-region
+// yields feed the before arguments; condition operands feed the after arguments
+// and results. They need not have the same arity, type, or encoding.
+static SmallVector<Value> getTleWhileTiedArgs(scf::WhileOp op, unsigned index,
+                                              bool before) {
+  if (before)
+    return {op.getOperand(index), op.getBeforeArguments()[index],
+            op.getYieldOp().getOperand(index)};
+  return {op.getResult(index), op.getAfterArguments()[index],
+          op.getConditionOp().getArgs()[index]};
+}
+
 static LogicalResult propagateTleEncodingHints(FuncOp func) {
+  SmallVector<tle::SetLayoutOp> hints;
+  func.walk([&](tle::SetLayoutOp op) { hints.push_back(op); });
+  if (hints.empty())
+    return success();
+
+  rematerializeSharedTleLayoutSources(func);
+
   llvm::SmallVector<std::pair<Value, TleEncodingInfo>> seedEncodings;
-  func.walk([&](tle::SetLayoutOp op) {
+  for (tle::SetLayoutOp op : hints) {
     seedEncodings.push_back(
         {op.getSrc(), TleEncodingInfo{op.getTargetEncoding(), true}});
     seedEncodings.push_back(
         {op.getResult(), TleEncodingInfo{op.getTargetEncoding(), false}});
-  });
-  if (seedEncodings.empty())
-    return success();
+  }
 
   llvm::MapVector<Value, TleEncodingInfo> valueToEncoding;
   llvm::PriorityWorklist<Value> worklist;
@@ -145,12 +195,17 @@ static LogicalResult propagateTleEncodingHints(FuncOp func) {
         }
         continue;
       }
+      if (isa<triton::LoadOp, triton::StoreOp>(op))
+        continue;
       if (isa<scf::ForOp, scf::WhileOp>(op)) {
         int offset = 3 * isa<scf::ForOp>(op);
         int tiedIndex = static_cast<int>(use.getOperandNumber()) - offset;
         if (tiedIndex < 0)
           continue;
-        auto tiedArgs = getTiedArgs(op, tiedIndex);
+        auto tiedArgs =
+            isa<scf::WhileOp>(op)
+                ? getTleWhileTiedArgs(cast<scf::WhileOp>(op), tiedIndex, true)
+                : getTiedArgs(op, tiedIndex);
         if (failed(updateTleEncoding(tiedArgs, info, func, valueToEncoding,
                                      worklist)))
           return failure();
@@ -164,7 +219,11 @@ static LogicalResult propagateTleEncodingHints(FuncOp func) {
         int tiedIndex = static_cast<int>(use.getOperandNumber()) - offset;
         if (tiedIndex < 0)
           continue;
-        auto tiedArgs = getTiedArgs(parentOp, tiedIndex);
+        auto tiedArgs =
+            isa<scf::WhileOp>(parentOp)
+                ? getTleWhileTiedArgs(cast<scf::WhileOp>(parentOp), tiedIndex,
+                                      isa<scf::YieldOp>(op))
+                : getTiedArgs(parentOp, tiedIndex);
         if (failed(updateTleEncoding(tiedArgs, info, func, valueToEncoding,
                                      worklist)))
           return failure();
@@ -190,6 +249,17 @@ static LogicalResult propagateTleEncodingHints(FuncOp func) {
         continue;
       }
 
+      // Scalar results (e.g. rank-1 reductions) carry no tensor layout.
+      if (llvm::none_of(op->getResultTypes(),
+                        [](Type type) { return isa<RankedTensorType>(type); }))
+        continue;
+
+      if (auto expand = dyn_cast<triton::ExpandDimsOp>(op)) {
+        if (auto slice = dyn_cast<SliceEncodingAttr>(info.encoding))
+          if (slice.getDim() != expand.getAxis())
+            continue;
+      }
+
       Attribute dstEncoding = inferDstEncoding(op, info.encoding);
       if (!dstEncoding)
         continue;
@@ -211,7 +281,11 @@ static LogicalResult propagateTleEncodingHints(FuncOp func) {
             return failure();
         }
       } else if (isa<scf::ForOp, scf::WhileOp, scf::IfOp>(definingOp)) {
-        auto tiedArgs = getTiedArgs(definingOp, opResult.getResultNumber());
+        auto tiedArgs =
+            isa<scf::WhileOp>(definingOp)
+                ? getTleWhileTiedArgs(cast<scf::WhileOp>(definingOp),
+                                      opResult.getResultNumber(), false)
+                : getTiedArgs(definingOp, opResult.getResultNumber());
         if (failed(updateTleEncoding(tiedArgs, info, func, valueToEncoding,
                                      worklist)))
           return failure();
@@ -228,8 +302,19 @@ static LogicalResult propagateTleEncodingHints(FuncOp func) {
         if (failed(updateTleEncoding(tensorIndices, info, func, valueToEncoding,
                                      worklist)))
           return failure();
-      } else if (!isa<tle::SetLayoutOp>(definingOp)) {
+      } else if (!isa<tle::SetLayoutOp, triton::LoadOp>(definingOp)) {
         Attribute srcEncoding = inferSrcEncoding(definingOp, info.encoding);
+        if (auto expand = dyn_cast<triton::ExpandDimsOp>(definingOp)) {
+          if (auto slice = dyn_cast<SliceEncodingAttr>(srcEncoding)) {
+            if (auto existing = valueToEncoding.lookup(expand.getSrc())) {
+              if (auto existingSlice =
+                      dyn_cast<SliceEncodingAttr>(existing.encoding)) {
+                if (existingSlice.getDim() != slice.getDim())
+                  srcEncoding = {};
+              }
+            }
+          }
+        }
         if (srcEncoding) {
           TleEncodingInfo srcInfo{
               srcEncoding, info.mayVary || tleEncodingsMayVary(definingOp)};
@@ -249,7 +334,13 @@ static LogicalResult propagateTleEncodingHints(FuncOp func) {
         int tiedIndex = static_cast<int>(blockArg.getArgNumber()) - offset;
         if (tiedIndex < 0)
           continue;
-        auto tiedArgs = getTiedArgs(parentOp, tiedIndex);
+        SmallVector<Value> tiedArgs;
+        if (auto whileOp = dyn_cast<scf::WhileOp>(parentOp))
+          tiedArgs = getTleWhileTiedArgs(whileOp, tiedIndex,
+                                         blockArg.getOwner() ==
+                                             &whileOp.getBefore().front());
+        else
+          tiedArgs = getTiedArgs(parentOp, tiedIndex);
         if (failed(updateTleEncoding(tiedArgs, info, func, valueToEncoding,
                                      worklist)))
           return failure();
@@ -312,6 +403,31 @@ template <class Op> struct GenericOpPattern : public OpConversionPattern<Op> {
     if (failed(this->getTypeConverter()->convertTypes(op->getResultTypes(),
                                                       retTypes)))
       return failure();
+#ifdef __TLE__
+    Operation *operation = op;
+    if (operation->hasTrait<OpTrait::Elementwise>()) {
+      Attribute encoding;
+      for (Type type : retTypes)
+        if (auto tensor = dyn_cast<RankedTensorType>(type)) {
+          if (encoding && encoding != tensor.getEncoding())
+            return rewriter.notifyMatchFailure(
+                op, "elementwise results require one encoding");
+          encoding = tensor.getEncoding();
+        }
+      SmallVector<Value> operands(adaptor.getOperands());
+      for (Value &operand : operands) {
+        auto tensor = dyn_cast<RankedTensorType>(operand.getType());
+        if (!tensor || !encoding || tensor.getEncoding() == encoding)
+          continue;
+        // Preserve each SSA producer's layout and convert this use to the
+        // elementwise result layout; shared index domains remain independent.
+        operand = triton::gpu::ConvertLayoutOp::create(
+            rewriter, op.getLoc(), tensor.cloneWithEncoding(encoding), operand);
+      }
+      rewriter.replaceOpWithNewOp<Op>(op, retTypes, operands, op->getAttrs());
+      return success();
+    }
+#endif
     rewriter.replaceOpWithNewOp<Op>(op, retTypes, adaptor.getOperands(),
                                     op->getAttrs());
 
