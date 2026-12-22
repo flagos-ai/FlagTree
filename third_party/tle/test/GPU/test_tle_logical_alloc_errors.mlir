@@ -63,3 +63,13 @@ tt.func @stage_axis_is_not_the_payload_axis() {
   %buf = ttg.local_alloc {tle.logical_alloc_shape = array<i64: 3, 80, 256>, tle.logical_non_power_axis = 0 : i32, tle.storage_plan = "candidate"} : () -> !ttg.memdesc<3x128x256xf16, #shared, #ttg.shared_memory, mutable>
   tt.return
 }
+
+// -----
+
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+tt.func @partial_copy_requires_logical_stage(%i: tensor<128x256xi32>, %j: tensor<128x256xi32>) {
+  %buf = ttg.local_alloc : () -> !ttg.memdesc<128x256xf16, #shared, #ttg.shared_memory, mutable>
+  // expected-error @+1 {{partial CommonIR pointer copy requires a logical stage}}
+  %ptrs = "tle.local_pointers"(%buf, %i, %j) {tle.logical_copy_shape = array<i64: 80, 256>, tle.require_logical_stage} : (!ttg.memdesc<128x256xf16, #shared, #ttg.shared_memory, mutable>, tensor<128x256xi32>, tensor<128x256xi32>) -> tensor<128x256x!tt.ptr<f16, 3>>
+  tt.return
+}

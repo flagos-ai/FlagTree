@@ -852,8 +852,8 @@ def alloc(
                 value = init_value
                 if per_stage:
                     stage_shape = [1, *storage_shape[1:]]
-                    handle = _semantic.builder.create_extract_tile(value.handle, _semantic.to_tensor(stage).handle,
-                                                                   stage_shape)
+                    handle = _semantic.builder.create_extract_tile(value.handle,
+                                                                   _semantic.to_tensor(stage).handle, stage_shape)
                     value = tl.tensor(handle, tl.block_type(dtype, stage_shape))
                     value = _semantic.reshape(value, storage_shape[1:], False)
                 slot = buffer.slot(stage, _semantic=_semantic)
