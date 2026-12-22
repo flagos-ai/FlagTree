@@ -619,41 +619,30 @@ def test_hooks(device, fresh_triton_cache) -> None:
 
 
 @pytest.mark.skipif(reason="within_2g is a HIP specific optimization", condition=not is_hip())
-def test_within_2gb(device, fresh_triton_cache) -> None:
-    default_buffer_ops = os.environ.get("AMDGCN_USE_BUFFER_OPS", "0")
-    try:
-        use_buffer_ops_opts = ["1", "0"]
-        # The ranges should only be available when buffer ops are enabled
-        pointer_ranges = [[(0, )], []]
-        for use_buffer_ops, pointer_range in zip(use_buffer_ops_opts, pointer_ranges):
-            # Set AMDGCN_USE_BUFFER_OPS
-            os.environ["AMDGCN_USE_BUFFER_OPS"] = use_buffer_ops
+@pytest.mark.parametrize("use_buffer_ops", [False, True])
+def test_within_2gb(device, fresh_triton_cache, monkeypatch, use_buffer_ops) -> None:
+    # Exercise the effective backend setting even when another test has
+    # already assigned the knob in this process.
+    monkeypatch.setattr(triton.knobs.hcu, "use_buffer_ops", use_buffer_ops)
+    pointer_range = [(0, )] if use_buffer_ops else []
+    pointer_range_32 = None
 
-            @triton.jit
-            def kernel_add(a):
-                tl.load(a)
+    @triton.jit
+    def kernel_add(a):
+        tl.load(a)
 
-            # This is the attribute we want to test
-            pointer_range_32 = None
+    def cache_hook(*args, **kwargs):
+        nonlocal pointer_range_32
+        pointer_range_32 = [k for k, v in kwargs["compile"]["configs"][0].items() if ["tt.pointer_range", 32] in v]
 
-            def cache_hook(*args, **kwargs):
-                nonlocal pointer_range_32
-                pointer_range_32 = [
-                    k for k, v in kwargs["compile"]["configs"][0].items() if ["tt.pointer_range", 32] in v
-                ]
-
-            triton.knobs.runtime.jit_cache_hook = cache_hook
-            # In warmup we assume that the pointer range is 32 bits
-            kernel_add.warmup(torch.float32, grid=(1, ))
-            assert pointer_range_32 == pointer_range
-            # Torch tensor > 2GB
-            kernel_add[(1, 0)](torch.empty(2**31, dtype=torch.int8, device=device))
-            assert len(pointer_range_32) == 0
-            # Torch tensor <= 2GB
-            kernel_add[(1, 0)](torch.empty(2**31 - 1, dtype=torch.int8, device=device))
-            assert pointer_range_32 == pointer_range
-    finally:
-        os.environ["AMDGCN_USE_BUFFER_OPS"] = default_buffer_ops
+    monkeypatch.setattr(triton.knobs.runtime, "jit_cache_hook", cache_hook)
+    # Warmup assumes that the pointer range fits in 32 bits.
+    kernel_add.warmup(torch.float32, grid=(1, ))
+    assert pointer_range_32 == pointer_range
+    kernel_add[(1, 0)](torch.empty(2**31, dtype=torch.int8, device=device))
+    assert pointer_range_32 == []
+    kernel_add[(1, 0)](torch.empty(2**31 - 1, dtype=torch.int8, device=device))
+    assert pointer_range_32 == pointer_range
 
 
 def test_function_arguments(device):

@@ -1,11 +1,13 @@
 #include "Dialect/TritonHCUGPU/IR/Dialect.h"
 #include "TritonHCUGPUTransforms/Passes.h"
+#include "hcu/lib/TritonHCUGPUToLLVM/DirectToLDSCopy.h"
 #include "hcu/lib/TritonHCUGPUToLLVM/Utility.h"
 #include "hcu/lib/TritonHCUGPUTransforms/Utility.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Tools/LayoutUtils.h"
 #include <limits>
 
 // This pass computes, for each AsyncWait, the number of outstanding async
@@ -54,9 +56,41 @@ namespace {
 // copying data from |srcTy| to |dstTy|, accounting for data contiguity, mask
 // alignment, and the layout mapping from global to shared memory addresses.
 int getNumberOfLoadInstructions(RankedTensorType srcTy, ttg::MemDescType dstTy,
-                                Value mask, int contig,
-                                ModuleAxisInfoAnalysis &axisInfo) {
+                                Value mask, unsigned contig, unsigned hint,
+                                ModuleAxisInfoAnalysis &axisInfo,
+                                const HCU::TargetInfo &targetInfo,
+                                bool isBuffer) {
   LinearLayout srcLayout = tt::gpu::toLinearLayout(srcTy);
+  if (targetInfo.getArch() == "gfx936") {
+    // Direct-to-LDS lowering predicates out redundant threads. A free warp
+    // or CTA bit can make an entire wave skip the instruction. A free lane bit
+    // alone leaves at least one active lane in every otherwise active wave.
+    auto freeMasks = srcLayout.getFreeVariableMasks();
+    auto *ctx = srcTy.getContext();
+    if (freeMasks.lookup(StringAttr::get(ctx, "warp")) ||
+        freeMasks.lookup(StringAttr::get(ctx, "block")))
+      return 0;
+    auto swizzled =
+        dyn_cast<ttg::SwizzledSharedEncodingAttr>(dstTy.getEncoding());
+    bool swizzleSource = !targetInfo.supportsDirectToLDSScattering() &&
+                         swizzled && swizzled.getMaxPhase() != 1;
+    unsigned limit =
+        HCU::directToLDSVectorLimit(dstTy, mask, contig, hint, axisInfo);
+    unsigned bitWidth = dstTy.getElementTypeBitWidth();
+    if (!targetInfo.supportsDirectToLdsLoadBitWidth(limit * bitWidth, isBuffer))
+      return 0;
+    auto src = triton::actionRemoveBroadcastedRegs(srcLayout).apply(srcLayout);
+    auto cvt = HCU::directToLDSLayout(
+        src, HCU::directToLDSAddressType(dstTy, swizzleSource));
+    auto reg = StringAttr::get(ctx, "register");
+    auto lane = StringAttr::get(ctx, "lane");
+    auto warp = StringAttr::get(ctx, "warp");
+    if (!cvt.isTrivialOver({StringAttr::get(ctx, "block")}))
+      return 0;
+    cvt = cvt.sublayout({reg, lane, warp}, {StringAttr::get(ctx, "offset")});
+    int vec = triton::largestVectorisation(ctx, cvt, bitWidth, limit).first;
+    return cvt.getInDimSize(reg) / vec;
+  }
   LinearLayout sharedLayout;
   if (auto paddedEnc = dyn_cast<triton::gpu::PaddedSharedEncodingAttr>(
           dstTy.getEncoding())) {
@@ -65,15 +99,17 @@ int getNumberOfLoadInstructions(RankedTensorType srcTy, ttg::MemDescType dstTy,
     sharedLayout = triton::gpu::toLinearLayout(dstTy);
   }
   LinearLayout srcToSharedLayout = srcLayout.invertAndCompose(sharedLayout);
-  contig = std::min(contig, srcToSharedLayout.getNumConsecutiveInOut());
+  contig =
+      std::min<unsigned>(contig, srcToSharedLayout.getNumConsecutiveInOut());
 
   if (mask)
-    contig = std::min<int>(contig, axisInfo.getMaskAlignment(mask));
+    contig = std::min(contig, axisInfo.getMaskAlignment(mask));
 
   // Divide number of registers by contig to get the number of async intrinsics
   int numberOfRegisters = srcToSharedLayout.getInDimSize(
       StringAttr::get(srcTy.getContext(), "register"));
-  int loadInstructionCount = std::max(1, numberOfRegisters / contig);
+  int loadInstructionCount =
+      contig ? std::max(1, numberOfRegisters / int(contig)) : 0;
   return loadInstructionCount;
 }
 
@@ -84,18 +120,35 @@ int getOpNumberOfAsyncLoadInstructions(Operation *op,
                                        HCU::TargetInfo targetInfo,
                                        ModuleAxisInfoAnalysis &axisInfo,
                                        bool emitRemarkOnNonAsyncOp) {
+  if (auto matrixOp = dyn_cast<hcugpu::MatrixLoadToLocalOp>(op)) {
+    auto type = matrixOp.getDest().getType();
+    if (targetInfo.getArch() == "gfx936" &&
+        isa<ttg::SharedLinearEncodingAttr>(type.getEncoding()) &&
+        type.getRank() == 2 && type.getElementTypeBitWidth() == 16) {
+      unsigned waves = ttg::lookupNumWarps(matrixOp);
+      uint64_t elements = uint64_t(type.getShape()[0]) * type.getShape()[1];
+      // Lowering independently validates complete wave payloads and emits this
+      // many 16B intrinsics in every wave. Unsupported charts fail compilation.
+      if (waves && elements <= (uint64_t(1) << 20) &&
+          elements % (512 * waves) == 0)
+        return elements / (512 * waves);
+      return 0; // Never overestimate an unproven per-wave instruction count.
+    }
+  }
   if (auto copyOp = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(op)) {
     int contig = LLVM::HCU::getVectorSize(copyOp.getSrc(), axisInfo);
-    return getNumberOfLoadInstructions(copyOp.getSrc().getType(),
-                                       copyOp.getResult().getType(),
-                                       copyOp.getMask(), contig, axisInfo);
+    return getNumberOfLoadInstructions(
+        copyOp.getSrc().getType(), copyOp.getResult().getType(),
+        copyOp.getMask(), contig, copyOp.getContiguity(), axisInfo, targetInfo,
+        /*isBuffer=*/false);
   } else if (auto bufferOp = dyn_cast<hcugpu::BufferLoadToLocalOp>(op)) {
     auto ptrType = cast<RankedTensorType>(LLVM::HCU::getPointerTypeWithShape(
         bufferOp.getPtr(), bufferOp.getOffsets()));
     int contig = LLVM::HCU::getVectorSize(bufferOp.getPtr(),
                                           bufferOp.getOffsets(), axisInfo);
-    return getNumberOfLoadInstructions(ptrType, bufferOp.getDest().getType(),
-                                       bufferOp.getMask(), contig, axisInfo);
+    return getNumberOfLoadInstructions(
+        ptrType, bufferOp.getDest().getType(), bufferOp.getMask(), contig,
+        bufferOp.getContiguity(), axisInfo, targetInfo, /*isBuffer=*/true);
   } else if (emitRemarkOnNonAsyncOp) {
     SmallVector<mlir::MemoryEffects::EffectInstance> effects;
     if (auto memEffectIface = dyn_cast<MemoryEffectOpInterface>(op))
