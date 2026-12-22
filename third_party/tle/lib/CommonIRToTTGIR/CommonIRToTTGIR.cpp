@@ -744,7 +744,11 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
           copies.push_back(copy);
           // tile.copy is synchronous to its users. Keep the completion token
           // explicit so later GPU passes can reason about shared-memory reads.
-          builder.create<ttg::AsyncWaitOp>(op.getLoc(), commit.getResult(), 0);
+          [[maybe_unused]] auto wait = builder.create<ttg::AsyncWaitOp>(
+              op.getLoc(), commit.getResult(), 0);
+#ifdef __PPU__
+          wait->setAttr(tle::kPPUCommonIRCopyWaitAttr, builder.getUnitAttr());
+#endif
         } else {
           if (mask && !other) {
             Type valueType = getPointeeValueType(src.getType());
