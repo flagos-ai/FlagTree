@@ -55,8 +55,8 @@ inline constexpr llvm::StringLiteral
 
 // Marks a PPU wait inserted by CommonIR for an ordinary synchronous copy.
 // The PPU pipe lowering may hand off completion of a stage copy to its commit.
-inline constexpr llvm::StringLiteral kPPUCommonIRCopyWaitAttr(
-    "ppu.commonir_copy_wait");
+inline constexpr llvm::StringLiteral
+    kPPUCommonIRCopyWaitAttr("ppu.commonir_copy_wait");
 
 // A reusable TLE pipe acquires the empty phase collectively in its writer role.
 inline constexpr llvm::StringLiteral
