@@ -5,6 +5,7 @@ from collections import namedtuple
 from triton._C.libtriton import native_specialize_impl
 from triton.runtime.jit import MockTensor, JITCallable
 from triton._utils import canonicalize_dtype
+from triton.backends.compiler import GPUTarget
 from triton.backends.iluvatar.compiler import CorexBackend
 from triton.language import constexpr
 from triton.tools.tensor_descriptor import TensorDescriptor
@@ -153,6 +154,14 @@ def mock_tensors_to_specialize():
     return [mock_tensor_from_tensor(tensor) for tensor in tensors_to_specialize()]
 
 
+def corex_backend():
+    """A backend instance in the mode that routes specialization through the
+    backend's own methods instead of the native fast path."""
+    backend = CorexBackend(GPUTarget("corex", 71, 64))
+    backend.corex_sme_specialize = True
+    return backend
+
+
 @pytest.mark.parametrize("input_generator", [
     native_inputs_to_specialize,
     tuples_to_specialize,
@@ -161,7 +170,7 @@ def mock_tensors_to_specialize():
     gluon_tensordescriptors_to_specialize,
     mock_tensors_to_specialize,
 ])
-@pytest.mark.parametrize("backend", [CorexBackend])
+@pytest.mark.parametrize("backend", [corex_backend()])
 @pytest.mark.parametrize("is_const", [True, False])
 @pytest.mark.parametrize("specialize_value", [True, False])
 @pytest.mark.parametrize("align", [True, False])

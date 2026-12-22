@@ -32,8 +32,10 @@ if TYPE_CHECKING:
     IterableType = Union[list[Any], tuple[Any, ...], core.tuple, core.tuple_type]
     ObjPath = tuple[int, ...]
 
-# Construction limit: NVIDIA and HCU node transfers may use large tensors that
-# are eliminated by fusion. Those pipelines limit surviving tensors to 2^20.
+# Construction limit: NVIDIA/HCU/MUSA remote transfers may use large tensors that
+# are eliminated by fusion. Those pipelines separately limit surviving tensors
+# to 2^20. Keep this in sync with maxTensorNumElements in Traits.h (incl. the
+# mthreads Traits.h overlay).
 TRITON_MAX_TENSOR_NUMEL = 33554432
 
 
@@ -171,3 +173,26 @@ def is_namedtuple(val):
 # flagtree backend func specialization
 apply_with_path = spec_func("apply_with_path")
 _tuple_create = spec_func("_tuple_create")
+
+
+class TypedConst:
+    """An annotated (non-constexpr) int argument specialized to a constant.
+
+    Bound to the kernel body as a tensor scalar of the annotated type instead
+    of a raw Python int: keeps the equal-to-1 specialization (and the constant
+    folding it enables) while preserving the usual tl.tensor API (``.to``,
+    ``.dtype``, arithmetic).
+    """
+    __slots__ = ("value", "dtype")
+
+    def __init__(self, value, dtype):
+        self.value = value
+        self.dtype = dtype
+
+    def __str__(self):
+        # Same string as the raw value so ASTSource.hash() (and hence the
+        # on-disk cache key) is unchanged by the wrapping.
+        return str(self.value)
+
+    def __repr__(self):
+        return f"TypedConst({self.value!r}, {self.dtype!r})"

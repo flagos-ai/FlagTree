@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import socket
 import tarfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -199,6 +201,7 @@ def _configure_platform_download(
     monkeypatch.setenv("FLAGTUNE_LOCAL_MANIFEST", str(manifest))
     monkeypatch.setattr(model_loader, "_open_https", urlopen)
     if skip_runtime_validation:
+        monkeypatch.setattr(model_loader, "require_xgboost", lambda _feature: None)
         monkeypatch.setattr(
             FlagTuneModelManager,
             "_validate_bundle_members",
@@ -258,6 +261,7 @@ def _configure_platform_manifest(monkeypatch, manifest, packages):
         return Response(payloads[request.full_url])
 
     monkeypatch.setattr(model_loader, "_open_https", urlopen)
+    monkeypatch.setattr(model_loader, "require_xgboost", lambda _feature: None)
     monkeypatch.setattr(
         FlagTuneModelManager,
         "_validate_bundle_members",
@@ -1199,6 +1203,40 @@ def test_one_remote_platform_download_serves_all_variants(tmp_path, monkeypatch)
     assert not list(cache_root.rglob("*.tmp"))
 
 
+def test_package_transfer_deadline_closes_connection_and_allows_retry(tmp_path, monkeypatch):
+    remote = _install_platform_package(tmp_path / "remote", "1.0.0")
+    payload = remote.read_bytes()
+    requests = _configure_platform_download(monkeypatch, tmp_path / "manifest.json", "1.0.0", payload)
+    cache_root = tmp_path / "cache"
+    monkeypatch.setenv("FLAGTUNE_MODEL_CACHE", str(cache_root))
+    manager = FlagTuneModelManager()
+    identity = ModelIdentity("nvidia-h20", "flaggems/mm", "gemv", "bf16-bf16-bf16")
+    load_args = {"platform_key": identity.platform_key, "dtype_key": identity.dtype_key}
+
+    client, peer = socket.socketpair()
+    with client, peer, monkeypatch.context() as stalled:
+        peer.settimeout(2)
+        peer.sendall(payload[:16])
+
+        @contextmanager
+        def open_stalled(_request, *, timeout, handlers):
+            handler, = handlers
+            with handler._connect(None, timeout, None) as connection, connection.makefile("rb") as response:
+                yield response
+
+        stalled.setattr(model_loader, "_PACKAGE_DOWNLOAD_TIMEOUT_SECONDS", 0.2)
+        stalled.setattr(socket, "create_connection", lambda *_args: client)
+        stalled.setattr(model_loader, "_open_https", open_stalled)
+        with pytest.raises(ModelUnavailableError, match="package download timed out"):
+            manager.resolve(identity.op_id, identity.variant, **load_args)
+        assert peer.recv(1) == b""
+        assert not cache_root.exists()
+
+    selected = manager.resolve(identity.op_id, identity.variant, **load_args)
+    assert selected.read_bytes() == payload
+    assert len(requests) == 1
+
+
 def test_default_cache_manifest_downloads_package_without_being_modified(tmp_path, monkeypatch):
     remote = _install_platform_package(tmp_path / "remote", "1.0.0")
     remote_payload = remote.read_bytes()
@@ -1246,6 +1284,7 @@ def test_default_cache_manifest_downloads_package_without_being_modified(tmp_pat
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("FLAGTUNE_MODEL_CACHE", str(cache_root))
     monkeypatch.setattr(model_loader, "_open_https", open_https)
+    monkeypatch.setattr(model_loader, "require_xgboost", lambda _feature: None)
     monkeypatch.setattr(FlagTuneModelManager, "_validate_bundle_members", lambda *_args, **_kwargs: None)
 
     selected = FlagTuneModelManager().resolve(
@@ -1384,6 +1423,7 @@ def test_remote_package_rejects_malformed_training_summary_before_cache(tmp_path
         remote.read_bytes(),
         skip_runtime_validation=False,
     )
+    monkeypatch.setattr(model_loader, "require_xgboost", lambda _feature: None)
     monkeypatch.setattr(model_loader, "_XGBoostPredictorCompat", lambda *_args: object())
     monkeypatch.setenv("FLAGTUNE_MODEL_CACHE", str(tmp_path / "cache"))
 
@@ -1476,6 +1516,7 @@ def test_three_model_loads_reuse_one_parsed_platform_package(tmp_path, monkeypat
         )
 
     monkeypatch.setattr(model_loader, "read_platform_package", counted_read, raising=False)
+    monkeypatch.setattr(model_loader, "require_xgboost", lambda _feature: None)
     monkeypatch.setattr(FlagTuneModelManager, "_load_bundle_members", load_members)
     manager = FlagTuneModelManager()
 
@@ -1505,6 +1546,7 @@ def test_missing_bundle_raises_its_own_error_but_stays_an_incompatible_model_err
     _install_platform_package(tmp_path / "models", "1.0.0")
     monkeypatch.setenv("FLAGTUNE_MODEL_DIR", str(tmp_path / "models"))
     monkeypatch.delenv("FLAGTUNE_MODEL_VERSION", raising=False)
+    monkeypatch.setattr(model_loader, "require_xgboost", lambda _feature: None)
 
     with pytest.raises(ModelBundleMissingError) as excinfo:
         FlagTuneModelManager().load(
@@ -1573,6 +1615,7 @@ def test_mixed_versions_download_load_and_cache_by_package(tmp_path, monkeypatch
         packages.append(path)
     # Exercise config/summary validation while keeping this test CPU-only and
     # independent of XGBoost; the predictor bytes are test markers.
+    monkeypatch.setattr(model_loader, "require_xgboost", lambda _feature: None)
     monkeypatch.setattr(model_loader, "_XGBoostPredictorCompat", lambda *_args: object())
     monkeypatch.setenv("FLAGTUNE_MODEL_CACHE", str(tmp_path / "cache"))
     requests = _configure_platform_download(monkeypatch, tmp_path / "manifest.json", "2.0.0", packages[0].read_bytes(),

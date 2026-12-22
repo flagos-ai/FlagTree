@@ -131,6 +131,10 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
 
 std::optional<TargetInfo::LDSTransLoadParams>
 TargetInfo::queryLDSTransLoadParams(int bitWidth) const {
+  // DTK does not lower llvm.amdgcn.ds.read.tr8.b64 on gfx946. Use the
+  // ordinary LDS load while keeping native FP8 MMAC.
+  if (bitWidth == 8 && getGPUKind() == llvm::AMDGPU::GK_GFX946)
+    return std::nullopt;
   auto isaFamily = getISAFamily();
   bool isGFX1250 = isaFamily == HCU::ISAFamily::GFX1250;
   bool isCDNA4 = isaFamily == HCU::ISAFamily::CDNA4;
@@ -634,6 +638,10 @@ bool TargetInfo::requiresAliasInfoForAsyncOps() const {
 bool TargetInfo::supportsDirectToLdsLoadBitWidth(int bitWidth) const {
   switch (getISAFamily()) {
   case ISAFamily::CDNA3:
+    // The gfx938 buffer-descriptor path issues dwordx2/dwordx4 to LDS too.
+    // Other CDNA3 parts keep the 32-bit limit.
+    if (getArch().starts_with("gfx938"))
+      return llvm::is_contained({128, 64, 32}, bitWidth);
     // Disable 8 and 16 bits because they get extended to 32 bit.
     return llvm::is_contained({32, /*16, 8*/}, bitWidth);
   case ISAFamily::CDNA4:

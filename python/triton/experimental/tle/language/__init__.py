@@ -65,14 +65,18 @@ from .distributed import (
     sharding,
 )
 from . import communication
-from .communication import allocate_dist_tensor, get_mem_pool, init_communicator, cleanup_communicator, device_type
+from .communication import (
+    allocate_dist_tensor,
+    get_mem_pool,
+    init_communicator,
+    cleanup_communicator,
+    device_type,
+)
 from triton._flagtree_backend import FLAGTREE_BACKEND
 
 if FLAGTREE_BACKEND == "ascend":
-    # The 3.5 Ascend tutorials use the SHMEM/HCCL communicator and the
-    # symm_at/get_rank distributed primitives, not the FlagCX path above.
-    from .dsa.ascend.distributed import (MeshConfig, device_mesh, remote, shard_id, distributed_barrier, swizzle2d_Nz,
-                                         gemm_swizzle2d_Nz)
+    # The Ascend tutorials use a device-first mesh config and SHMEM/HCCL.
+    from .dsa.ascend.distributed import MeshConfig, device_mesh, swizzle2d_Nz, gemm_swizzle2d_Nz
 
     def _ascend_communication():
         from .dsa.ascend import communication
@@ -192,10 +196,35 @@ if hasattr(_language, "tensor_view_type"):
 
 from . import distributed, dsa, gpu, raw
 
-# TLE-specific loop iterator: tl.range plus the `reorder` extension hint.
+# TLE-specific loop iterator: tl.range plus the `loop_vectorize_factor` and `reorder` extension hint.
 from .gpu import range
 
 if TYPE_CHECKING:
     from triton.experimental.tle.language.gpu.semantic import TLESemantic as TLESemantic
+
+# Custom C-interoperable struct/array types.
+from .custom_types import (
+    StructView,
+    array_pointer,
+    from_device,
+    parse_signature,
+    struct_pointer,
+    struct_ptr,
+    struct_signature,
+    struct_type,
+    to_device,
+)
+
+__all__.extend([
+    "StructView",
+    "array_pointer",
+    "from_device",
+    "parse_signature",
+    "struct_pointer",
+    "struct_ptr",
+    "struct_signature",
+    "struct_type",
+    "to_device",
+])
 
 __all__.append("range")

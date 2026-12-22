@@ -41,6 +41,7 @@
 #ifdef __TLE__
 #include "tle/dialect/include/IR/Dialect.h"
 #include "tle/dialect/include/IR/ExactSMEM.h"
+#include "triton/Dialect/TritonGPU/IR/ExplicitLayout.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Twine.h"
 #endif
@@ -58,15 +59,11 @@ namespace mlir {
 using namespace triton;
 
 #ifdef __TLE__
-static constexpr const char *kTleExplicitEncodingAttrPrefix =
-    "tle.explicit_encoding.";
 static constexpr const char *kTleExplicitMemoryEncodingAttrName =
     "tle.explicit_memory_encoding";
 
 std::string getTleExplicitEncodingAttrName(unsigned resultNumber) {
-  return (llvm::Twine(kTleExplicitEncodingAttrPrefix) +
-          llvm::Twine(resultNumber))
-      .str();
+  return getTleExplicitResultAttrName(resultNumber);
 }
 
 const char *getTleExplicitMemoryEncodingAttrName() {
@@ -79,6 +76,7 @@ Attribute getTleExplicitResultEncoding(Operation *op, unsigned resultNumber) {
 
 void setTleExplicitResultEncoding(Operation *op, unsigned resultNumber,
                                   Attribute encoding) {
+  op->removeAttr(getTleInferredEncodingAttrName(resultNumber));
   op->setAttr(getTleExplicitEncodingAttrName(resultNumber), encoding);
 }
 
@@ -133,16 +131,13 @@ LogicalResult inferTleExplicitMemoryEncoding(Operation *op,
 
   for (OpResult result : op->getResults()) {
     if (failed(mergeTleExplicitMemoryEncoding(
-            op, result,
-            getTleExplicitResultEncoding(op, result.getResultNumber()),
-            encoding)))
+            op, result, getTleLayoutHint(result), encoding)))
       return failure();
   }
 
   for (OpOperand &operand : op->getOpOperands()) {
     if (failed(mergeTleExplicitMemoryEncoding(
-            op, operand.get(), getTleExplicitValueEncoding(operand.get()),
-            encoding)))
+            op, operand.get(), getTleLayoutHint(operand.get()), encoding)))
       return failure();
   }
 

@@ -1,13 +1,14 @@
 #include "Utility.h"
+#include "Dialect/TritonILUVATARGPU/IR/CorexCapabilities.h"
 #include "Dialect/TritonILUVATARGPU/IR/Dialect.h"
+#include "TritonILUVATARGPUToLLVM/Utility.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
-#include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/IR/PatternMatch.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
-namespace tt = mlir::triton;
+#include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 using mlir::triton::ModuleAxisInfoAnalysis;
 using mlir::triton::gpu::appendOrGetExternFuncOp;
 
@@ -21,6 +22,50 @@ enum class ShflKind : uint32_t {
 } // namespace
 
 namespace mlir::LLVM::ILUVATAR {
+static Region *getWarpIdScope(Block *block) {
+  Region *scope = block->getParent();
+  assert(scope->getParentOfType<LLVM::LLVMFuncOp>() &&
+         "expected SME lowering inside an LLVM function");
+  // Hoist through regions that can capture outer values, stopping at the
+  // nearest SSA isolation boundary (including functions and warp partitions).
+  while (!scope->getParentOp()->hasTrait<OpTrait::IsIsolatedFromAbove>())
+    scope = scope->getParentRegion();
+  return scope;
+}
+
+Value getOrCreateUniformWarpId(RewriterBase &rewriter) {
+  constexpr llvm::StringLiteral marker = "iluvatar.uniform_warp_id";
+  Region *scope = getWarpIdScope(rewriter.getInsertionBlock());
+  Block &entry = scope->front();
+  // Keep the reuse information in IR rather than an external Value cache:
+  // failed conversion patterns remove both the definition and its marker.
+  for (Operation &op : entry) {
+    if (op.hasAttr(marker)) {
+      assert((isa<LLVM::UDivOp, LLVM::ConstantOp>(op) &&
+              "unexpected uniform warp ID definition"));
+      return op.getResult(0);
+    }
+  }
+
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPointToStart(&entry);
+  Location loc = scope->getParentOp()->getLoc();
+  TritonLLVMOpBuilder b(loc, rewriter);
+  Value warpId;
+  if (triton::gpu::lookupNumWarps(scope) == 1) {
+    warpId = b.i32_val(0);
+  } else {
+    // Preserve group-relative numbering and known bits. The representative
+    // lane can change with the active mask, but its warp quotient cannot.
+    Value tid = getThreadId(rewriter, loc);
+    Value warpBase = genReadFirstLane(rewriter, tid);
+    warpId = b.udiv(warpBase,
+                    b.i32_val(triton::gpu::lookupThreadsPerWarp(rewriter)));
+  }
+  warpId.getDefiningOp()->setAttr(marker, rewriter.getUnitAttr());
+  return warpId;
+}
+
 static Value shuffleCommonImpl(Location loc, RewriterBase &rewriter, Value val,
                                Value i, int strideInt, ShflKind mode,
                                Value clamp) {
@@ -57,22 +102,55 @@ static Value shuffleCommonImpl(Location loc, RewriterBase &rewriter, Value val,
   }
 
   auto mod = rewriter.getBlock()->getParent()->getParentOfType<ModuleOp>();
-  Value threadId = getThreadId(rewriter, loc);
 
-  unsigned iWarpSize = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
-  Value warpSize = b.i32_val(iWarpSize);
-  Value laneId = b.urem(threadId, warpSize);
+  Value laneId = getLaneId(loc, rewriter);
 
   auto index = b.i32_val(0);
+  // shuffle.i32 immediate mode requires QS (ivcore20) or above.
+  auto gen = triton::gpu::corexGenerationFromCapability(
+      getNVIDIAComputeCapability(mod));
+  bool hasShuffleI32 = gen >= triton::gpu::CorexGeneration::QS;
+
   switch (mode) {
   case ShflKind::up:
+    if (hasShuffleI32) {
+      // Pattern = {3b shuffle=001(up), 3b subWidth=100(64 threads), 4b
+      // wrap=0000, 6b offset}
+      int pattern = (0b001 << 13) | (0b100 << 10) | (0 << 6) | strideInt;
+      return LLVM::createLLVMIntrinsicCallOp(rewriter, loc,
+                                             "llvm.bi.shuffle.i32", {i32_ty},
+                                             {val, b.i32_val(pattern)})
+          .getResult(0);
+    }
     index = b.sub(laneId, i);
+    break;
+  case ShflKind::down:
+    if (hasShuffleI32) {
+      // Pattern = {3b shuffle=010(down), 3b subWidth=100(64 threads), 4b
+      // wrap=0000, 6b offset}
+      int pattern = (0b010 << 13) | (0b100 << 10) | (0 << 6) | strideInt;
+      return LLVM::createLLVMIntrinsicCallOp(rewriter, loc,
+                                             "llvm.bi.shuffle.i32", {i32_ty},
+                                             {val, b.i32_val(pattern)})
+          .getResult(0);
+    }
+    index = b.add(laneId, i);
     break;
   case ShflKind::idx:
     index = i;
     break;
   case ShflKind::bfly:
-    index = b.xor_(laneId, i);
+    if (hasShuffleI32) {
+      // Pattern = {3b shuffle=011(xor), 3b subWidth=100(64 threads), 4b
+      // wrap=0000, 6b mask}
+      int pattern = (0b011 << 13) | (0b100 << 10) | (0 << 6) | strideInt;
+      return LLVM::createLLVMIntrinsicCallOp(rewriter, loc,
+                                             "llvm.bi.shuffle.i32", {i32_ty},
+                                             {val, b.i32_val(pattern)})
+          .getResult(0);
+    }
+    // MR fallback (gen < QS): emulate bfly via shfl.idx with laneId ^ stride
+    index = b.xor_(laneId, b.i32_val(strideInt));
     break;
   default:
     assert(false && "Unsupported ShflKind");
@@ -172,6 +250,12 @@ Value llGetPid(Location loc, RewriterBase &rewriter, ModuleOp moduleOp,
     }
   }
   llvm_unreachable("invalid axis");
+}
+
+Value getLaneId(Location loc, RewriterBase &rewriter) {
+  return LLVM::createLLVMIntrinsicCallOp(rewriter, loc, "llvm.bi.lane.id",
+                                         {i32_ty}, {})
+      .getResult(0);
 }
 
 // For multicast memory operations (e.g., cluster.load.async.to.lds), we need a
@@ -319,11 +403,9 @@ unsigned getVectorSize(Value ptr, ModuleAxisInfoAnalysis &axisAnalysisPass) {
     return 1;
   auto contiguity = getContiguity(ptr, axisAnalysisPass);
   auto pointeeBitWidth = triton::getPointeeBitWidth(tensorTy);
-#ifdef __ILUVATAR__
   // Global memory ld/st with 32 bit
   if (pointeeBitWidth <= 32)
     return std::min<unsigned>(32 / pointeeBitWidth, contiguity);
-#endif
   return std::min<unsigned>(128 / pointeeBitWidth, contiguity);
 }
 
@@ -331,11 +413,9 @@ unsigned getVectorSize(Value ptr, Value offset,
                        ModuleAxisInfoAnalysis &axisAnalysisPass) {
   auto contiguity = getContiguity(ptr, offset, axisAnalysisPass);
   auto pointeeBitWidth = triton::getPointeeBitWidth(ptr.getType());
-#ifdef __ILUVATAR__
   // Global memory ld/st with 32 bit
   if (pointeeBitWidth <= 32)
     return std::min<unsigned>(32 / pointeeBitWidth, contiguity);
-#endif
   return std::min<unsigned>(128 / pointeeBitWidth, contiguity);
 }
 

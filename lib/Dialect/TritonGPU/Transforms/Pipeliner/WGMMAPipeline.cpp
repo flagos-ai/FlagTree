@@ -74,6 +74,9 @@ static constexpr llvm::StringLiteral
 static bool shouldPreserveAsyncWaitNum(ttg::AsyncWaitOp waitOp) {
   if (waitOp->hasAttr(triton::tle::kTleExplicitAsyncWaitGroupAttr))
     return true;
+  // The pipe lowering sets the wait distance of its own copies.
+  if (waitOp->hasAttr(triton::tle::kTlePipeWaitAttr))
+    return true;
   Operation *parent = waitOp->getParentOp();
   while (parent) {
     if (auto forOp = dyn_cast<scf::ForOp>(parent))
