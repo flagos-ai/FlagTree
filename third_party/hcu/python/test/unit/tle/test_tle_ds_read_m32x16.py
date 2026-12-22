@@ -9,7 +9,19 @@ import triton.language as tl
 import triton.experimental.tle.language as tle
 from triton._flagtree_backend import FLAGTREE_BACKEND
 
-pytestmark = pytest.mark.skipif(FLAGTREE_BACKEND != "hcu", reason="requires the FlagTree HCU backend")
+
+def _is_gfx938():
+    try:
+        target = triton.runtime.driver.active.get_current_target()
+    except Exception:
+        return False
+    return target.arch.split(":")[0] == "gfx938"
+
+
+pytestmark = [
+    pytest.mark.skipif(FLAGTREE_BACKEND != "hcu", reason="requires the FlagTree HCU backend"),
+    pytest.mark.skipif(not _is_gfx938(), reason="ds_read_m32x16 lowering is gfx938-only"),
+]
 
 
 @triton.jit
