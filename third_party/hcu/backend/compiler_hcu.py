@@ -147,6 +147,9 @@ class HIPOptions:
     optimize_epilogue: bool = True
     # See the option's description in Passes.td.
     fold_load_to_dot_operand: bool = False
+    # Let DTK select MUBUF immediate offsets for non-scratch buffers.
+    # Kernel-wide and opt-in: the resulting register allocation can change.
+    fold_buffer_offsets: bool = False
     # Read a natural-order LDS tile back as a dot operand without a staging copy:
     # runs the generic dot-operand pass (which retags the buffer for the
     # transposed read) ahead of HCU's own, and lets the read go through
@@ -166,6 +169,8 @@ class HIPOptions:
     async_copy_use_single_buffer: bool = True
     # Ordinary GEMM, independent of the MLS-specific option above.
     gemm_buffer_mode: str = "default"
+    # Number of compute waves along M. Zero keeps the automatic MMA layout.
+    fp8_warps_m: int = 0
 
     # The following option provides hints to the HCUGPU backend regarding instruction scheduling
     # for all `tt.dot` operations in a kernel. The "none" variant preserves the default
@@ -304,10 +309,17 @@ class HIPBackend(BaseBackend):
         mode = args.get("gemm_buffer_mode", "default")
         if mode not in ("default", "sync", "double", "single", "auto"):
             raise ValueError(f"Invalid gemm_buffer_mode: {mode}")
+        wm = args.get("fp8_warps_m", 0)
+        if wm and (wm < 1 or wm & (wm - 1) or args.get("num_warps", 4) % wm):
+            raise ValueError("fp8_warps_m must be zero or a power-of-two divisor of num_warps")
         # The staging rewrite assumes a uniform, non-specialized gfx938 CTA.
         if (self.target.arch != "gfx938" or args["arch"] != "gfx938" or args.get("wasp_enabled")
                 or args.get("num_ctas", 1) != 1):
             args["gemm_buffer_mode"] = "default"
+            args["fp8_warps_m"] = 0
+            args["fold_buffer_offsets"] = False
+        if args.get("fold_buffer_offsets") and not self._supports_buffer_offsets(self.path_to_rocm_clang()):
+            args["fold_buffer_offsets"] = False
 
         # Consume the legacy `instruction_sched_variant` option and map it to
         # `schedule_hint`. If both are present, keep the explicit schedule_hint.
@@ -455,6 +467,17 @@ class HIPBackend(BaseBackend):
                         "Set 'TRITON_HIP_CLANG_PATH' to its path.")
 
     @staticmethod
+    @functools.lru_cache(None)
+    def _supports_buffer_offsets(clang):
+        # DTK-specific option. Probe once for the selected toolchain, before
+        # hashing HIPOptions, so unsupported compilers use the original key.
+        result = subprocess.run([
+            clang, "-target", hcu.TARGET_TRIPLE, "-mcpu=gfx938", "-nogpulib",
+            "-mllvm=-disable-buffer-with-offset=scratch", "-x", "ir", "-S", "-", "-o", os.devnull
+        ], input=b'target triple = "amdgcn-amd-amdhsa"\n', capture_output=True)
+        return result.returncode == 0
+
+    @staticmethod
     def _get_clang_args(metadata, options):
         arch_args = {
             "gfx928": [
@@ -477,6 +500,11 @@ class HIPBackend(BaseBackend):
             options_args = arch_args[options.arch]
         else:
             raise ValueError(f"Unknown arch: {options.arch}")
+
+        if options.arch == "gfx938" and options.fold_buffer_offsets:
+            # Preserve the scratch restriction. LLVM still decides whether a
+            # byte displacement fits the instruction and may be folded.
+            options_args.append("-mllvm=-disable-buffer-with-offset=scratch")
 
         version_args = {
             "18": [
@@ -588,6 +616,14 @@ class HIPBackend(BaseBackend):
         tle.passes.add_lower_async_load(pm)
         hcu.passes.ttgpuir.add_coalesce_async_copy(pm, options.arch)
         # end flagtree tle
+        fp8_layouts = (options.arch == "gfx938" and not options.wasp_enabled and options.warp_size == 64
+                       and options.num_ctas == 1)
+        if fp8_layouts and options.fp8_warps_m:
+            mod.set_attr("hcug.fp8_warps_m", ir.builder(mod.context).get_int32_attr(options.fp8_warps_m))
+        if fp8_layouts and options.fold_load_to_dot_operand:
+            mod.set_attr("hcug.fp8_direct", ir.builder(mod.context).get_unit_attr())
+        if fp8_layouts and options.gemm_buffer_mode in ("double", "single", "auto"):
+            mod.set_attr("hcug.fp8_affine", ir.builder(mod.context).get_unit_attr())
         hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack,
                                                  options.mmac_layout_force)
         passes.ttgpuir.add_remove_layout_conversions(pm)

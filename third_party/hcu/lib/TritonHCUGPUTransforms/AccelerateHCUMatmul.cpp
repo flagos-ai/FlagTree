@@ -947,6 +947,20 @@ public:
           warpsPerTileMFMA(dotOp, retShape, numWarps, {tileM, tileN});
     }
 
+    // The consumer grid is a layout hint, never a producer count.
+    if (auto hint =
+            dotOp->template getParentOfType<ModuleOp>()
+                ->template getAttrOfType<IntegerAttr>("hcug.fp8_warps_m")) {
+      unsigned wm = hint.getInt();
+      if (rank == 2 && !useMatrixLoad && wm && numWarps % wm == 0 &&
+          isa<Float8E4M3FNType>(aElemType) &&
+          isa<Float8E4M3FNType>(bElemType) && mDim == 16 && nDim == 16 &&
+          kDim == 32 && !isChainDotHead(dotOp) && !isChainDotTail(dotOp) &&
+          retShape[0] % (16 * wm) == 0 &&
+          retShape[1] % (16 * (numWarps / wm)) == 0)
+        warpsPerTile = {wm, static_cast<unsigned>(numWarps / wm)};
+    }
+
     Type mfmaAccType;
     if (oldRetType.getElementType().isIntOrIndex())
       mfmaAccType = rewriter.getIntegerType(32);

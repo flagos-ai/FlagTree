@@ -8,6 +8,8 @@
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Tools/GenericSwizzling.h"
+#include <cstdlib>
 #include <limits>
 
 // This pass computes, for each AsyncWait, the number of outstanding async
@@ -307,38 +309,64 @@ void updateWaitCount(WaitType waitOp,
 }
 
 // Prove offset(row,k) = uniform + row_term(row) + k. The hardware
-// permutation stays within each eight-lane row for this encoding.
-static bool hasLinearRow(hcugpu::BufferLoadToLocalOp copy) {
+// permutation must stay within a single row of the blocked encoding.
+static bool hasLinearRow(hcugpu::BufferLoadToLocalOp copy, bool extended) {
   auto ty = cast<RankedTensorType>(copy.getOffsets().getType());
   auto blocked = dyn_cast<ttg::BlockedEncodingAttr>(ty.getEncoding());
   auto shared = dyn_cast<ttg::SwizzledSharedEncodingAttr>(
       copy.getDest().getType().getEncoding());
   if (!blocked || !shared || ty.getRank() != 2 || copy.getMask() ||
-      !ty.getElementType().isInteger(32) || shared.getVec() != 16 ||
-      shared.getMaxPhase() != 8 || shared.getPerPhase() != 1 ||
+      !ty.getElementType().isInteger(32) ||
+      (shared.getVec() != 16 && (!extended || shared.getVec() != 8)) ||
       blocked.getOrder() != shared.getOrder())
     return false;
   unsigned k = blocked.getOrder()[0];
-  if (ty.getDimSize(k) != 128 || blocked.getSizePerThread()[k] != 16 ||
+  int64_t width = ty.getDimSize(k);
+  if (width != 128 && (!extended || (width != 64 && width != 256)))
+    return false;
+  unsigned vec = copy.getContiguity();
+  if (vec != 16 && (!extended || (vec != 4 && vec != 8)))
+    return false;
+  // One full K row per lane group. XOR only permutes vector
+  // fragments within that group, so the source row base is invariant.
+  unsigned lanes = width / vec;
+  if (vec > shared.getVec() ||
+      // A subgroup XOR (e.g. 16 of 32 lane positions) also stays
+      // within a row. Both the row and phase counts are powers of two.
+      shared.getMaxPhase() > width / shared.getVec() ||
+      shared.getPerPhase() != (width == 64 ? 2u : 1u) ||
+      blocked.getSizePerThread()[k] != vec ||
       blocked.getSizePerThread()[1 - k] != 1 ||
-      blocked.getThreadsPerWarp()[k] != 8 ||
-      blocked.getThreadsPerWarp()[1 - k] != 8)
+      blocked.getThreadsPerWarp()[k] != lanes ||
+      blocked.getThreadsPerWarp()[1 - k] != 64 / lanes ||
+      blocked.getWarpsPerCTA()[k] != 1 ||
+      ty.getDimSize(1 - k) % ((64 / lanes) * blocked.getWarpsPerCTA()[1 - k]))
     return false;
   auto sum = copy.getOffsets().getDefiningOp<arith::AddIOp>();
   if (!sum)
     return false;
-  // For a zero CTA base the prologue has no uniform add.
+  // Strip CTA and K-step offsets. Either operand may be a uniform
+  // splat after canonicalization, including nested sums on the B side.
   auto inner = sum;
-  if (sum.getLhs().getDefiningOp<tt::SplatOp>())
-    inner = sum.getRhs().getDefiningOp<arith::AddIOp>();
+  while (inner) {
+    if (inner.getLhs().getDefiningOp<tt::SplatOp>())
+      inner = inner.getRhs().getDefiningOp<arith::AddIOp>();
+    else if (inner.getRhs().getDefiningOp<tt::SplatOp>())
+      inner = inner.getLhs().getDefiningOp<arith::AddIOp>();
+    else
+      break;
+  }
   if (!inner)
     return false;
   auto row = inner.getLhs().getDefiningOp<tt::BroadcastOp>();
   auto col = inner.getRhs().getDefiningOp<tt::BroadcastOp>();
+  if (row && col && col.getSrc().getType().getDimSize(k) == 1)
+    std::swap(row, col);
   if (!row || !col || row.getSrc().getType().getDimSize(k) != 1)
     return false;
   auto expand = col.getSrc().getDefiningOp<tt::ExpandDimsOp>();
   return expand && expand.getAxis() == 1 - k &&
+         col.getSrc().getType().getDimSize(k) == width &&
          expand.getSrc().getDefiningOp<tt::MakeRangeOp>();
 }
 
@@ -422,7 +450,7 @@ static void trySingleSlot(scf::ForOp loop, bool automatic) {
   for (auto view : views)
     for (Operation *op : view->getUsers())
       if (auto copy = dyn_cast<hcugpu::BufferLoadToLocalOp>(op))
-        if (hasLinearRow(copy))
+        if (hasLinearRow(copy, false))
           copy->setAttr("hcug.linear_row", UnitAttr::get(loop.getContext()));
   for (auto alloc : allocs) {
     Value buffer = alloc->getResult(0);
@@ -520,6 +548,37 @@ struct TritonHCUGPUUpdateAsyncWaitCountPass
       IRRewriter builder(waitOp->getContext());
       updateWaitCount(waitOp, countAsyncLoadInstructions, builder);
     }
+    // Model the actual allocated layout after scheduling. This estimates
+    // conflicts for ordinary vector reads only, not matrix instructions.
+    const char *dump = std::getenv("HCU_DUMP_GEMM_PLAN");
+    if (archGenerationName == "gfx938" && dump && StringRef(dump) == "1")
+      m.walk([&](ttg::LocalLoadOp read) {
+        auto src = read.getSrc().getType();
+        auto dst = read.getType();
+        auto enc =
+            dyn_cast_or_null<ttg::DotOperandEncodingAttr>(dst.getEncoding());
+        auto sw = dyn_cast_or_null<ttg::SwizzledSharedEncodingAttr>(
+            src.getEncoding());
+        if (!enc || !sw || dst.getRank() != 2 || src.getRank() != 2 ||
+            ttg::getNumCTAs(sw) != 1 ||
+            !isa<Float8E4M3FNType>(dst.getElementType()))
+          return;
+        auto reg = ttg::toLinearLayout(dst);
+        auto shared = ttg::toLinearLayout(src);
+        int cost = ttg::bankConflictsMemDesc(reg, shared, 8);
+        llvm::errs() << "HCU_GEMM_LDS operand=" << enc.getOpIdx()
+                     << " vector_bank_conflicts=" << cost << " encoding=" << sw
+                     << "\n";
+      });
+    // Address formation is independent of slot count and scheduling.
+    if (archGenerationName == "gfx938" && m->removeAttr("hcug.fp8_affine"))
+      m.walk([&](hcugpu::BufferLoadToLocalOp copy) {
+        if (copy.getOther() ||
+            !isa<Float8E4M3FNType>(copy.getDest().getType().getElementType()))
+          return;
+        if (hasLinearRow(copy, true))
+          copy->setAttr("hcug.linear_row", UnitAttr::get(m.getContext()));
+      });
     if (auto mode = m->getAttrOfType<IntegerAttr>("hcug.gemm_slots")) {
       m->removeAttr("hcug.gemm_slots");
       if (archGenerationName == "gfx938")

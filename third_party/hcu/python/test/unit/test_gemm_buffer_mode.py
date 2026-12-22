@@ -61,5 +61,15 @@ def test_staging(m, n, k, stride, monkeypatch):
             assert fn.metadata.shared == 32768 and fn.n_spills == 0
             assert "ds_bpermute" not in fn.asm["amdgcn"]
             assert any("buffer_load_dwordx4" in x and " lds" in x for x in fn.asm["amdgcn"].splitlines())
+        elif (m, n, k) == (128, 128, 1280) and mode != "default":
+            # Address folding is independent of the number of LDS slots.
+            # Strided B cannot use the proof, but contiguous A still can.
+            copies = [line for line in ir.splitlines() if "hcug.linear_row" in line]
+            assert copies and all("hcug.buffer_load_to_local" in line for line in copies)
+            if stride == 2:
+                assert all("buffer_load_to_local %A[" in line for line in copies)
+            else:
+                assert fn.metadata.shared == 65536 and fn.n_spills == 0
+                assert "ds_bpermute" not in fn.asm["amdgcn"]
         else:
             assert "hcug.linear_row" not in ir
