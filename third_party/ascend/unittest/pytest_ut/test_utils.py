@@ -103,22 +103,35 @@ def test_options_hash_effective_flags(monkeypatch):
     assert options.hash() != parallel
 
 
-def test_disable_ffts_cache_keys(monkeypatch):
+@pytest.mark.parametrize("flag", ["TRITON_DISABLE_FFTS", "TRITON_ALL_BLOCKS_PARALLEL", "TRITON_ENABLE_SANITIZER"])
+def test_effective_compile_flag_cache_keys(monkeypatch, flag):
     from triton.backends.ascend import compiler
     from triton.runtime.jit import compute_cache_key
 
     monkeypatch.setattr(compiler, "get_cann_version_file_hash", lambda: "test")
     options = compiler.NPUOptions(arch="Ascend910B4")
     cache = {}
-    monkeypatch.delenv("TRITON_DISABLE_FFTS", raising=False)
+    monkeypatch.delenv(flag, raising=False)
     base, jit_base = options.hash(), compute_cache_key(cache, [], {})
-    monkeypatch.setenv("TRITON_DISABLE_FFTS", "1")
-    disabled, jit_disabled = options.hash(), compute_cache_key(cache, [], {})
-    assert disabled != base and jit_disabled != jit_base
-    monkeypatch.setenv("TRITON_DISABLE_FFTS", "TRUE")
-    assert options.hash() == disabled and compute_cache_key(cache, [], {}) == jit_disabled
-    monkeypatch.delenv("TRITON_DISABLE_FFTS")
+    monkeypatch.setenv(flag, "1")
+    changed, jit_changed = options.hash(), compute_cache_key(cache, [], {})
+    assert changed != base and jit_changed != jit_base
+    monkeypatch.setenv(flag, "TRUE")
+    assert options.hash() == changed and compute_cache_key(cache, [], {}) == jit_changed
+    monkeypatch.delenv(flag)
     assert options.hash() == base and compute_cache_key(cache, [], {}) == jit_base
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_jit_auto_blockify_override(monkeypatch, override):
+    from triton.runtime.jit import compute_cache_key
+
+    cache = {}
+    options = {"enable_auto_blockify": override}
+    monkeypatch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "0")
+    key = compute_cache_key(cache, [], options)
+    monkeypatch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "1")
+    assert compute_cache_key(cache, [], options) == key
 
 
 @pytest.mark.parametrize("changed",

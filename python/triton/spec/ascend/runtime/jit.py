@@ -21,7 +21,7 @@ from . import _async_compile
 from .._utils import find_paths_if, get_iterable_path, type_canonicalisation_dict, canonicalize_dtype
 from .cache import get_cache_key
 from triton._C.libtriton import get_cache_invalidating_env_vars
-from triton.backends.ascend.utils import force_disable_ffts
+from triton.backends.ascend.utils import get_compile_flags_key
 
 TRITON_MODULE = "triton.language"
 GLUON_MODULE = "triton.experimental.gluon.language"
@@ -603,7 +603,7 @@ class JitFunctionInfo:
 
 def compute_cache_key(kernel_key_cache, specialization, options):
     # This in-memory lookup precedes NPUOptions.hash() and launcher generation.
-    options_key = str(options) + ("_disable_ffts" if force_disable_ffts() else "")
+    options_key = str(options) + get_compile_flags_key(options.get("enable_auto_blockify"))
     key = (tuple(specialization), options_key)
     cache_key = kernel_key_cache.get(key, None)
     if cache_key is not None:

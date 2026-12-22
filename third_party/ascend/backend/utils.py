@@ -623,6 +623,12 @@ def force_disable_ffts():
     return os.getenv("TRITON_DISABLE_FFTS", "false").lower() in ("true", "1")
 
 
+def get_compile_flags_key(enable_auto_blockify: Optional[bool]) -> str:
+    # The in-memory JIT lookup and the on-disk binary cache must agree.
+    parallel = _is_auto_map_parallel_blocks_enabled(enable_auto_blockify)
+    return f"_parallel-{parallel}_sanitizer-{_is_ascend_sanitizer_enabled()}_disable_ffts-{force_disable_ffts()}"
+
+
 def triton_support_ffts():
     arch = get_ascend_arch_from_env()
     return is_ffts_supported(arch) and (not force_disable_ffts())
