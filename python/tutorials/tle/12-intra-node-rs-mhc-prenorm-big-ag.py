@@ -23,10 +23,11 @@ DeepSeek-V4 attention indexer/compressors and the MoE router consume the origina
 W8A8 consumers quantize their inputs downstream.
 
 Ring protocol, slots and flags are the ones of ``10-intra-node-rs-norm-ag``; only the row mapping
-and the owner step differ. Each platform class specializes its own ``rs_mhc_ag_ring_kernel``
-(PPU 810E, HCU BW1101). RS/AG use BM-row stripes. SPLITS neighboring pids exchange
-local post and prenorm results in a cooperative grid. Each computes one K slice for
-all BM*SPLITS rows, then each reduces and sends its own BM rows. Owner, per tile:
+and the owner step differ. RS/AG use BM-row stripes. On PPU 810E, SPLITS neighboring
+pids exchange local post and prenorm results in a cooperative grid. On HCU BW1101,
+stream order separates RS + post, AITER split-K projection + square sum, and
+mHC pre + RMSNorm + AG. The AITER block selector sets the projection split count.
+Owner, per tile:
   A  d = bf16(slot + x); read the 4 old streams, new_j = post_j d + sum_i comb[i, j] res_i,
      write the 4 new streams back
   G  mix[BM, 24] = new[BM, 4H] @ fn^T (tf32/ieee dot), sq = sum(new^2)
@@ -37,7 +38,7 @@ mode "d" stops after d (owner writes d instead of y): the ring alone, for tests 
 
 Run with torchrun --standalone --nproc-per-node=8 python/tutorials/tle/12-intra-node-rs-mhc-prenorm-big-ag.py
 Set CUDA_VISIBLE_DEVICES to the physical ranks in order. TOKENS, ITERS, NCHANNELS and
-RS_NORM_AG_PLATFORM override the defaults. This tutorial always uses an IPC ring.
+RS_NORM_AG_PLATFORM override the defaults. HCU requires H=4096 and AITER TileLang.
 RS_MHC_PPU_BULK=1 selects the PPU 810E SDK bitcode path (default on 810E); 0 uses vector I/O.
 """
 
@@ -333,13 +334,28 @@ def ppu810e_8gpu_rings(phys_ids: Sequence[int]) -> List[List[int]]:
 
 
 class _MhcBase:
-    """Shared mHC ring policy and defaults. Subclasses specialize ``rs_mhc_ag_ring_kernel``."""
+    """IPC policy shared by the mHC platforms."""
 
+    def ipc_align(self, comm) -> int:
+        return 16
+
+    def ipc_meta(self, comm) -> tuple:
+        return ()
+
+    def default_nchannels(self, rings) -> int:
+        nr = len(rings) if rings else 1
+        return max(nr, (28 // nr) * nr)
+
+
+class CudaPlatform(_MhcBase, _rs._Platform):
+    """Placeholder: CUDA fused kernel is not implemented yet."""
+
+
+class PpuPlatform(_MhcBase, _rs.PpuPlatform):
     warp_size = 32
     dot_precision = "tf32"
     default_block_k = 32
     default_gemm_stages = 4
-    rs_mhc_ag_ring_kernel = None
 
     @triton.jit
     def _group_ready(flags, tile, SPLITS: tl.constexpr):
@@ -354,28 +370,6 @@ class _MhcBase:
         while (seen - goal) < 0:
             seen = tl.atomic_cas(f, -1, -1, sem="acquire", scope="gpu")
         tl.debug_barrier()
-
-    def prepare_runtime(self, device):
-        return None
-
-    def ipc_align(self, comm) -> int:
-        return 16
-
-    def ipc_meta(self, comm) -> tuple:
-        return ()
-
-    def tensor_align(self, comm) -> int:
-        return 16
-
-    def max_flags(self, max_programs: int) -> int:
-        return max_programs
-
-    def default_nchannels(self, rings) -> int:
-        nr = len(rings) if rings else 1
-        return max(nr, (28 // nr) * nr)
-
-    def is_auto_tile(self, H, block_m, splits, num_warps, max_groups) -> bool:
-        return False
 
     def default_tile_config(self, H, block_m, splits, num_warps, max_groups):
         nv = H // 8
@@ -396,14 +390,6 @@ class _MhcBase:
                 or 4 * H % (splits * block_k) or splits * block_m < 16):
             raise ValueError(f"invalid owner tile splits={splits} bm={block_m} bk={block_k}")
 
-    def ready_plan(self, max_chunk, auto_tile, splits, block_m):
-        tiles = triton.cdiv(max_chunk, block_m * splits)
-        part_elems = tiles * splits * (block_m * splits) * MIX_PAD if splits > 1 else 1
-        return part_elems, ((splits, block_m * splits),), splits
-
-    def tile_config(self, comm, num_tokens) -> Tuple[int, int, int, int]:
-        return comm.splits, comm.block_m, comm.num_warps, comm.max_groups
-
     def launch_shape(self, comm, num_tokens) -> Tuple[int, int]:
         chunk = (num_tokens + comm.world_size - 1) // comm.world_size
         splits, block_m, _, max_groups = self.tile_config(comm, num_tokens)
@@ -421,15 +407,6 @@ class _MhcBase:
         per_chan = max(1, min(comm.max_programs // nchan, triton.cdiv(tiles, nchan)))
         return nchan, nchan * per_chan
 
-    def launch_kwargs(self, comm, splits, num_warps) -> dict:
-        return {"DOT_PRECISION": self.dot_precision}
-
-
-class CudaPlatform(_MhcBase, _rs._Platform):
-    """Placeholder: CUDA fused kernel is not implemented yet."""
-
-
-class PpuPlatform(_MhcBase, _rs.PpuPlatform):
     def default_rings(self, world):
         if world == 8 and "810E" in self.api.get_device_name():
             phys = _rs._phys_ids(world)
@@ -460,13 +437,15 @@ class PpuPlatform(_MhcBase, _rs.PpuPlatform):
 
     def ready_plan(self, max_chunk, auto_tile, splits, block_m):
         if not auto_tile:
-            return super().ready_plan(max_chunk, auto_tile, splits, block_m)
+            tiles = triton.cdiv(max_chunk, block_m * splits)
+            part_elems = tiles * splits * (block_m * splits) * MIX_PAD if splits > 1 else 1
+            return part_elems, ((splits, block_m * splits),)
         # Auto tiers: (splits, bm, warps) in {(16,2,8), (16,4,8), (16,8,8), (16,8,4), (8,16,4)}.
         max_part = max(
             triton.cdiv(max_chunk, sp * bm) * sp * (sp * bm) * MIX_PAD
             for sp, bm in ((16, 2), (16, 4), (16, 8), (8, 16))
         )
-        return max_part, ((16, 32), (8, 128)), 16
+        return max_part, ((16, 32), (8, 128))
 
     def tile_config(self, comm, num_tokens) -> Tuple[int, int, int, int]:
         """5 measured 810E tiers in auto mode (H=4096, no explicit tile overrides):
@@ -722,116 +701,65 @@ class PpuPlatform(_MhcBase, _rs.PpuPlatform):
                 _signal(succ_flag, fbase + WORLD + t)
 
 
+# Triton resolves JIT helpers in module globals, not the enclosing class.
+_group_ready = PpuPlatform._group_ready
+
+
+@triton.jit
+def _hcu_ag(out_addr, mine, nxt, my_flag, succ_flag, ring, p, err_ptr, num_tokens, chunk, sb,
+            fbase, max_spin, pid, G, lane, WORLD: tl.constexpr, H: tl.constexpr, V: tl.constexpr,
+            NT: tl.constexpr, BM: tl.constexpr):
+    rb: tl.constexpr = H * 2
+    step: tl.constexpr = V * 16
+    _signal(succ_flag, fbase + WORLD)
+
+    # AG steps: chunk order[p - t] arrives in slot W - 2 + t; keep it, pass it on
+    for t in range(1, WORLD):
+        _wait(my_flag, fbase + WORLD - 1 + t, err_ptr, max_spin)
+        k = tl.load(ring + (p + WORLD - t) % WORLD)
+        b = tl.minimum(k * chunk, num_tokens)
+        n = tl.minimum((k + 1) * chunk, num_tokens) - b
+        for tt in range(pid, tl.cdiv(n, BM), G):
+            for lr in range(tt * BM, tl.minimum(tt * BM + BM, n)):
+                g = (b + lr).to(tl.int64) * rb
+                row = lr.to(tl.int64) * rb
+                for j in tl.static_range(NT):
+                    seg = j * step + lane
+                    o = row + seg
+                    lo, hi = _ld(mine + (WORLD - 2 + t) * sb + o, False, RECV=True)
+                    _st(out_addr + g + seg, lo, hi, False)
+                    if t < WORLD - 1:
+                        _st(nxt + (WORLD - 1 + t) * sb + o, lo, hi, False, REMOTE=True)
+        if t < WORLD - 1:
+            _signal(succ_flag, fbase + WORLD + t)
+
+
 class HcuPlatform(_MhcBase, _rs.HcuPlatform):
     """Hygon BW1101 (gfx938, 64 CUs, wave64) specialization."""
 
     warp_size = 64
-    dot_precision = "ieee"
-    default_block_k = 32
-    default_gemm_stages = 1
-
-    @triton.jit
-    def _group_ready(flags, tile, SPLITS: tl.constexpr):
-        # Device-scope monotonic counter barrier for one split-K group on Hygon BW1101 (gfx938).
-        # Overrides _MhcBase._group_ready so HCU can tune cache/fence behavior independently.
-        f = flags + tile
-        tl.debug_barrier()
-        old = tl.atomic_add(f, 1, sem="acq_rel", scope="gpu")
-        goal = (old & (-SPLITS)) + SPLITS
-        seen = old + 1
-        while (seen - goal) < 0:
-            seen = tl.atomic_cas(f, -1, -1, sem="acquire", scope="gpu")
-        tl.debug_barrier()
-
-    def max_flags(self, max_programs: int) -> int:
-        # Reserve space for up to 2 CTAs/CU (e.g. grid=128 benchmark on 64-CU BW1101).
-        return max_programs * 2
 
     def default_nchannels(self, rings) -> int:
         nr = len(rings) if rings else 1
         return max(nr, (64 // nr) * nr)
 
-    def default_tile_config(self, H, block_m, splits, num_warps, max_groups):
-        # BW1101 starting point for H=4096: 64 CTAs, 4 waves/CTA (256 threads),
-        # SPLITS=4 (one 4096-col residual stream per split), BM=16 -> GM=64, 16 groups.
-        nv = H // 8
-        splits = (4 if block_m is None and H == 4096 else 1) if splits is None else splits
-        block_m = block_m or 16
-        default_warps = 4 if nv >= 4 * self.warp_size else max(1, (nv & -nv) // self.warp_size)
-        num_warps = default_warps if num_warps is None else num_warps
-        max_groups = 16 if max_groups is None else max_groups
-        return splits, block_m, num_warps, max_groups
+    def tile_config(self, comm, num_tokens) -> Tuple[int, int, int, int]:
+        # One CTA per communication stripe, independent of AITER's K partitioning.
+        return 1, comm.block_m, comm.num_warps, comm.max_programs
 
     def launch_shape(self, comm, num_tokens) -> Tuple[int, int]:
-        chunk = (num_tokens + comm.world_size - 1) // comm.world_size
-        splits, block_m, _, max_groups = self.tile_config(comm, num_tokens)
-        flag_cap = self.max_flags(comm.max_programs)
-        if splits > 1:
-            # Default stays <= 1 CTA/CU; explicit max_groups may test up to 2 CTAs/CU (flag_cap).
-            cta_cap = flag_cap if comm._explicit_max_groups else comm.max_programs
-            groups = min(
-                max_groups, cta_cap // splits,
-                max(1, triton.cdiv(chunk, block_m * splits)),
-            )
-            if not groups:
-                raise RuntimeError(f"split-K needs at least {splits} resident blocks")
-            grid = groups * splits
-            return min(grid, comm.nchannels), grid
-        tiles = triton.cdiv(chunk, block_m)
-        cta_cap = flag_cap if comm._explicit_max_groups else comm.max_programs
-        nchan = max(1, min(comm.nchannels, tiles))
-        per_chan = max(1, min(cta_cap // nchan, triton.cdiv(tiles, nchan)))
-        return nchan, nchan * per_chan
+        tiles = triton.cdiv(triton.cdiv(num_tokens, comm.world_size), comm.block_m)
+        grid = min(comm.max_programs, max(1, tiles))
+        return min(grid, comm.nchannels), grid
 
-    def launch_kwargs(self, comm, splits, num_warps) -> dict:
-        return {"DOT_PRECISION": self.dot_precision, "K_SWIZZLE": comm.k_swizzle}
-
-    @triton.jit(do_not_specialize=_KERNEL_DO_NOT_SPECIALIZE)
-    def rs_mhc_ag_ring_kernel(
-        x_addr,  # int64 byte addresses, all 16B aligned: [T, H] partial sums
-        res_addr,  # [Tl, 4, H] my rows, updated in place
-        w_addr,  # [H] norm weight
-        out_addr,  # [T, H] y (mode d: d)
-        res_ptr,  # the residual again as a tensor, for the GEMM loads
-        post_ptr,  # [Tl, 4] fp32, in / out
-        comb_ptr,  # [Tl, 4, 4] fp32, in / out
-        fn_ptr,  # [32, 4H] fp32, rows in _FN_ORDER then zeros
-        scale_ptr,  # [3] fp32
-        base_ptr,  # [24] fp32
-        dump_ptr,  # [Tl, 25] fp32: raw mix (24) and sq, when DUMP
-        pre_ptr,  # [max_chunk, 4] fp32 scratch for Step B -> Step C scalar loads
-        partial, post_ready, mix_ready,
-        data_addrs,  # int64 [W], every rank's IPC data buffer
-        flag_ptrs,  # int64 [W], every rank's IPC flag buffer (one int32 per program)
-        order_ptr,  # int32 [C, W], ring of every channel
-        pos_ptr,  # int32 [C], my position in every ring
-        err_ptr,  # int32 [1], wait timeouts
-        num_tokens,
-        chunk,
-        slot_bytes,
-        par_off,  # parity * (2W - 2) * slot_bytes
-        rank,
-        nchan,
-        rms_eps,
-        pre_eps,
-        sk_eps,
-        post_mult,
-        norm_eps,
-        fbase,  # flag value at the start of this call (int32, wraps)
-        max_spin,
-        WORLD: tl.constexpr,
-        H: tl.constexpr,
-        V: tl.constexpr,  # num_warps * 64 threads; each lane transfers 16B per step
-        NT: tl.constexpr,
-        BM: tl.constexpr,
-        BK: tl.constexpr,
-        REPEAT: tl.constexpr,
-        D_ONLY: tl.constexpr,
-        DUMP: tl.constexpr,
-        SPLITS: tl.constexpr,
-        GEMM_STAGES: tl.constexpr,
-        DOT_PRECISION: tl.constexpr = "ieee",
-        K_SWIZZLE: tl.constexpr = False,
+    @triton.jit(do_not_specialize=[
+        "x_addr", "res_addr", "num_tokens", "chunk", "slot_bytes", "par_off", "rank", "nchan", "fbase", "max_spin",
+    ])
+    def rs_mhc_post_ring_kernel(
+        x_addr, res_addr, post_ptr, comb_ptr, data_addrs, flag_ptrs, order_ptr, pos_ptr, err_ptr,
+        num_tokens, chunk, slot_bytes, par_off, rank, nchan, fbase, max_spin,
+        WORLD: tl.constexpr, H: tl.constexpr, V: tl.constexpr, NT: tl.constexpr, BM: tl.constexpr,
+        D_ONLY: tl.constexpr = False,
     ):
         pid = tl.program_id(0)
         G = tl.num_programs(0)
@@ -885,127 +813,107 @@ class HcuPlatform(_MhcBase, _rs.HcuPlatform):
         mb = tl.minimum(rank * chunk, num_tokens)
         mn = tl.minimum((rank + 1) * chunk, num_tokens) - mb
         last = mine + (WORLD - 2) * sb
+        for tile in range(pid, tl.cdiv(mn, BM), G):
+            for lr in range(tile * BM, tl.minimum((tile + 1) * BM, mn)):
+                xp = x_addr + (mb + lr).to(tl.int64) * rb
+                if D_ONLY:
+                    # In communication-only mode res_addr is the full output, not a residual shard.
+                    row = lr.to(tl.int64) * rb
+                    dst = res_addr + (mb + lr).to(tl.int64) * rb
+                    for j in tl.static_range(NT):
+                        seg = j * step + lane
+                        lo, hi = _add_pair(_ld(last + row + seg, False, RECV=True), _ld(xp + seg, False))
+                        _st(dst + seg, lo, hi, False)
+                        _st(nxt + (WORLD - 1) * sb + row + seg, lo, hi, False, REMOTE=True)
+                else:
+                    rp = res_addr + lr.to(tl.int64) * 4 * rb
+                    _post_row(last + lr.to(tl.int64) * rb, xp, rp, post_ptr, comb_ptr, lr, rb, lane, V, NT, False)
+        if D_ONLY:
+            _hcu_ag(res_addr, mine, nxt, my_flag, succ_flag, ring, p, err_ptr, num_tokens, chunk, sb,
+                    fbase, max_spin, pid, G, lane, WORLD, H, V, NT, BM)
+
+    @triton.jit(do_not_specialize=[
+        "res_addr", "w_addr", "out_addr", "num_tokens", "chunk", "slot_bytes", "par_off", "rank", "nchan",
+        "rms_eps", "pre_eps", "sk_eps", "post_mult", "norm_eps", "fbase", "max_spin",
+    ])
+    def mhc_pre_norm_ag_ring_kernel(
+        res_addr, w_addr, out_addr, post_ptr, comb_ptr, mix_ptr, sq_ptr, scale_ptr, base_ptr, dump_ptr, pre_ptr,
+        data_addrs, flag_ptrs, order_ptr, pos_ptr, err_ptr, num_tokens, chunk, slot_bytes, par_off, rank, nchan,
+        rms_eps, pre_eps, sk_eps, post_mult, norm_eps, fbase, max_spin,
+        WORLD: tl.constexpr, H: tl.constexpr, V: tl.constexpr, NT: tl.constexpr, BM: tl.constexpr,
+        SPLITS: tl.constexpr, REPEAT: tl.constexpr, DUMP: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        G = tl.num_programs(0)
+        lane = (tl.arange(0, V) * 16).to(tl.int64)
+        rb: tl.constexpr = H * 2
+        sb = slot_bytes.to(tl.int64)
+
+        c = pid % nchan
+        p = tl.load(pos_ptr + c)
+        ring = order_ptr + c * WORLD
+        next = tl.load(ring + (p + 1) % WORLD)
+        my_flag = tl.load(flag_ptrs + rank).to(tl.pointer_type(tl.int32)) + pid
+        succ_flag = tl.load(flag_ptrs + next).to(tl.pointer_type(tl.int32)) + pid
+        mine = tl.load(data_addrs + rank) + par_off.to(tl.int64)
+        nxt = tl.load(data_addrs + next) + par_off.to(tl.int64)
+        mb = tl.minimum(rank * chunk, num_tokens)
+        mn = tl.minimum((rank + 1) * chunk, num_tokens) - mb
         ag = nxt + (WORLD - 1) * sb
         rr = tl.arange(0, BM)
         i4 = tl.arange(0, 4)
         col = tl.arange(0, 32)
         orig = tl.where(col < 16, col + 8, tl.where(col < 24, col - 16, 0))
-        GM: tl.constexpr = BM * SPLITS
-        split = pid % SPLITS
-        for tile in range(pid // SPLITS, tl.cdiv(mn, GM), G // SPLITS):
-            r0 = tile * GM + split * BM
+        for tile in range(pid, tl.cdiv(mn, BM), G):
+            r0 = tile * BM
             r1 = tl.minimum(r0 + BM, mn)
-            if D_ONLY:
-                for lr in range(r0, r1):
-                    g = (mb + lr).to(tl.int64) * rb
-                    row = lr.to(tl.int64) * rb
-                    for j in tl.static_range(NT):
-                        seg = j * step + lane
-                        o = row + seg
-                        lo, hi = _add_pair(_ld(last + o, False, RECV=True), _ld(x_addr + g + seg, False))
-                        _st(out_addr + g + seg, lo, hi, False)
-                        _st(ag + o, lo, hi, False, REMOTE=True)
-            else:
-                # A: mhc_post, update the 4 local residual streams in place
-                for lr in range(r0, r1):
-                    rp = res_addr + lr.to(tl.int64) * 4 * rb
-                    xp = x_addr + (mb + lr).to(tl.int64) * rb
-                    _post_row(last + lr.to(tl.int64) * rb, xp, rp, post_ptr, comb_ptr, lr, rb, lane, V, NT, False)
-                if SPLITS > 1:
-                    _hcu_group_ready(post_ready, tile, SPLITS)
-                else:
-                    tl.debug_barrier()
+            rows = r0 + rr
+            rmask = rows < mn
+            # AITER stage 0 stores [split, local token, 24] in pre, post, comb order.
+            acc = tl.full((BM, 32), 0, tl.float32)
+            sq = tl.full((BM,), 0, tl.float32)
+            for j in range(SPLITS):
+                off = j * mn + rows
+                acc += tl.load(mix_ptr + off[:, None] * 24 + orig[None, :],
+                               mask=rmask[:, None] & (col[None, :] < 24), other=0.0)
+                sq += tl.load(sq_ptr + off, mask=rmask, other=0.0)
+            if DUMP:
+                tl.store(dump_ptr + rows[:, None] * 25 + orig[None, :], acc,
+                         mask=rmask[:, None] & (col[None, :] < 24))
+                tl.store(dump_ptr + rows * 25 + 24, sq, mask=rmask)
 
-                # G: split-K pre-norm GEMM + sqrsum across all GM rows in the group
-                # With SPLITS=4 and H=4096, each slice spans one 4096-col residual stream.
-                rows = r0 + rr
-                rmask = rows < r1
-                grows = tile * GM + tl.arange(0, GM)
-                if K_SWIZZLE:
-                    k_part = (split + tile) % SPLITS
-                else:
-                    k_part = split
-                part_mix = tl.full((GM, 32), 0, tl.float32)
-                part_sq = tl.full((GM,), 0, tl.float32)
-                for k0 in tl.range(0, 4 * H // SPLITS, BK, num_stages=GEMM_STAGES):
-                    ks = k_part * (4 * H // SPLITS) + k0 + tl.arange(0, BK)
-                    a = tl.load(
-                        res_ptr + grows[:, None].to(tl.int64) * (4 * H) + ks[None, :],
-                        mask=grows[:, None] < mn, other=0.0, cache_modifier=".cg",
-                    ).to(tl.float32)
-                    w = tl.load(fn_ptr + col[None, :] * (4 * H) + ks[:, None])
-                    part_mix += tl.dot(a, w, input_precision=DOT_PRECISION)
-                    part_sq += tl.sum(a * a, 1)
-                if SPLITS > 1:
-                    storage = partial + tile.to(tl.int64) * SPLITS * GM * 32
-                    dst = storage + split * GM * 32 + tl.arange(0, GM) * 32
-                    packed = tl.where(col[None, :] == 24, part_sq[:, None], part_mix)
-                    tl.store(dst[:, None] + col[None, :], packed)
-                    _hcu_group_ready(mix_ready, tile, SPLITS)
-                    acc = tl.full((BM, 32), 0, tl.float32)
-                    for j in range(SPLITS):
-                        src = storage + j * GM * 32 + (split * BM + rr) * 32
-                        acc += tl.load(src[:, None] + col[None, :], cache_modifier=".cg")
-                    sq = tl.sum(tl.where(col[None, :] == 24, acc, 0.0), 1)
-                else:
-                    acc = part_mix
-                    sq = part_sq
-                if DUMP:
-                    tl.store(dump_ptr + rows[:, None] * 25 + orig[None, :], acc,
-                             mask=rmask[:, None] & (col[None, :] < 24))
-                    tl.store(dump_ptr + rows * 25 + 24, sq, mask=rmask)
+            # B: sigmoid + Sinkhorn coefficients
+            s0 = tl.load(scale_ptr)
+            s1 = tl.load(scale_ptr + 1)
+            s2 = tl.load(scale_ptr + 2)
+            scl = tl.where(orig < 4, s0, tl.where(orig < 8, s1, s2))
+            bse = tl.load(base_ptr + orig, mask=col < 24, other=0.0)
+            rms = tl.rsqrt(sq / (4 * H) + rms_eps)
+            m = (acc * rms[:, None]) * scl[None, :] + bse[None, :]
+            cm, pp = tl.split(tl.permute(tl.reshape(m, (BM, 2, 16)), (0, 2, 1)))
+            cm = _sinkhorn(tl.reshape(cm, (BM, 4, 4)), sk_eps, REPEAT)
+            pp = tl.reshape(pp, (BM, 4, 4))
+            pre = tl.sigmoid(tl.sum(tl.where(i4[None, :, None] == 0, pp, 0.0), 1)) + pre_eps
+            post = tl.sigmoid(tl.sum(tl.where(i4[None, :, None] == 1, pp, 0.0), 1)) * post_mult
+            tl.store(post_ptr + rows[:, None] * 4 + i4[None, :], post, mask=rmask[:, None])
+            cidx = rows[:, None, None] * 16 + i4[None, :, None] * 4 + i4[None, None, :]
+            tl.store(comb_ptr + cidx, cm, mask=rmask[:, None, None])
+            tl.store(pre_ptr + rows[:, None] * 4 + i4[None, :], pre, mask=rmask[:, None])
+            tl.debug_barrier()
 
-                # B: sigmoid + Sinkhorn coefficients
-                s0 = tl.load(scale_ptr)
-                s1 = tl.load(scale_ptr + 1)
-                s2 = tl.load(scale_ptr + 2)
-                scl = tl.where(orig < 4, s0, tl.where(orig < 8, s1, s2))
-                bse = tl.load(base_ptr + orig, mask=col < 24, other=0.0)
-                rms = tl.rsqrt(sq / (4 * H) + rms_eps)
-                m = (acc * rms[:, None]) * scl[None, :] + bse[None, :]
-                cm, pp = tl.split(tl.permute(tl.reshape(m, (BM, 2, 16)), (0, 2, 1)))
-                cm = _sinkhorn(tl.reshape(cm, (BM, 4, 4)), sk_eps, REPEAT)
-                pp = tl.reshape(pp, (BM, 4, 4))
-                pre = tl.sigmoid(tl.sum(tl.where(i4[None, :, None] == 0, pp, 0.0), 1)) + pre_eps
-                post = tl.sigmoid(tl.sum(tl.where(i4[None, :, None] == 1, pp, 0.0), 1)) * post_mult
-                tl.store(post_ptr + rows[:, None] * 4 + i4[None, :], post, mask=rmask[:, None])
-                cidx = rows[:, None, None] * 16 + i4[None, :, None] * 4 + i4[None, None, :]
-                tl.store(comb_ptr + cidx, cm, mask=rmask[:, None, None])
-                tl.store(pre_ptr + rows[:, None] * 4 + i4[None, :], pre, mask=rmask[:, None])
-                tl.debug_barrier()
-
-                # C: weighted sum + RMSNorm, written to local out and successor AG slot
-                for lr in range(r0, r1):
-                    pb = pre_ptr + lr * 4
-                    p0 = tl.load(pb, cache_modifier=".cg")
-                    p1 = tl.load(pb + 1, cache_modifier=".cg")
-                    p2 = tl.load(pb + 2, cache_modifier=".cg")
-                    p3 = tl.load(pb + 3, cache_modifier=".cg")
-                    row = lr.to(tl.int64) * rb
-                    rp = res_addr + row * 4
-                    out_row = out_addr + (mb + lr).to(tl.int64) * rb
-                    _y_row(rp, w_addr, out_row, ag + row, rb, lane, p0, p1, p2, p3, H, V, NT, norm_eps, False)
-        _signal(succ_flag, fbase + WORLD)
-
-        # AG steps: chunk order[p - t] arrives in slot W - 2 + t; keep it, pass it on
-        for t in range(1, WORLD):
-            _wait(my_flag, fbase + WORLD - 1 + t, err_ptr, max_spin)
-            k = tl.load(ring + (p + WORLD - t) % WORLD)
-            b = tl.minimum(k * chunk, num_tokens)
-            n = tl.minimum((k + 1) * chunk, num_tokens) - b
-            for tt in range(pid, tl.cdiv(n, BM), G):
-                for lr in range(tt * BM, tl.minimum(tt * BM + BM, n)):
-                    g = (b + lr).to(tl.int64) * rb
-                    row = lr.to(tl.int64) * rb
-                    for j in tl.static_range(NT):
-                        seg = j * step + lane
-                        o = row + seg
-                        lo, hi = _ld(mine + (WORLD - 2 + t) * sb + o, False, RECV=True)
-                        _st(out_addr + g + seg, lo, hi, False)
-                        if t < WORLD - 1:
-                            _st(nxt + (WORLD - 1 + t) * sb + o, lo, hi, False, REMOTE=True)
-            if t < WORLD - 1:
-                _signal(succ_flag, fbase + WORLD + t)
+            # C: weighted sum + RMSNorm, written to local out and successor AG slot
+            for lr in range(r0, r1):
+                pb = pre_ptr + lr * 4
+                p0 = tl.load(pb)
+                p1 = tl.load(pb + 1)
+                p2 = tl.load(pb + 2)
+                p3 = tl.load(pb + 3)
+                row = lr.to(tl.int64) * rb
+                rp = res_addr + row * 4
+                out_row = out_addr + (mb + lr).to(tl.int64) * rb
+                _y_row(rp, w_addr, out_row, ag + row, rb, lane, p0, p1, p2, p3, H, V, NT, norm_eps, False)
+        _hcu_ag(out_addr, mine, nxt, my_flag, succ_flag, ring, p, err_ptr, num_tokens, chunk, sb,
+                fbase, max_spin, pid, G, lane, WORLD, H, V, NT, BM)
 
 
 class MetaxPlatform(_MhcBase, _rs.MetaxPlatform):
@@ -1022,11 +930,6 @@ class MthreadsPlatform(_MhcBase, _rs.MthreadsPlatform):
 
 _PLATFORMS = {cls.name: cls for cls in (CudaPlatform, PpuPlatform, HcuPlatform, MetaxPlatform, KunlunPlatform,
                                         MthreadsPlatform)}
-
-# Triton jit bodies resolve helpers only from module globals (class namespaces are not
-# searched), so bind the class-scoped group_ready helpers here for the kernels to call.
-_group_ready = _MhcBase._group_ready
-_hcu_group_ready = HcuPlatform._group_ready
 
 
 def _platform(name="auto"):
@@ -1063,10 +966,9 @@ class _RingComm:
 
         # Both parities followed by one flag per pid, in a single IPC allocation.
         rt = self.platform
-        self.flag_count = rt.max_flags(self.max_programs)
         rt.load_runtime()
         with rt.api.device(self.device):
-            self._data = rt.malloc(data_bytes + self.flag_count * 4)
+            self._data = rt.malloc(data_bytes + self.max_programs * 4)
             self._opened = []
             try:
                 rt.api.synchronize(self.device)
@@ -1126,7 +1028,7 @@ def pad_fn(fn: torch.Tensor) -> torch.Tensor:
 
 
 class fused_rs_mhc_prenorm_big_ag(_RingComm):
-    """IPC buffers + launcher of ``platform.rs_mhc_ag_ring_kernel`` for one TP group.
+    """IPC buffers and platform-specific mHC launcher for one TP group.
 
     max_tokens: largest T of a call, sizes the data buffer: 2 parities x (2W - 2) slots of
     ceil(max_tokens / W) rows of H bf16. For a subgroup pass rings in TP rank order.
@@ -1149,7 +1051,6 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
         max_groups: Optional[int] = None,
         num_warps: Optional[int] = None,
         splits: Optional[int] = None,
-        k_swizzle: bool = False,
         platform="auto",
     ):
         H, W = hidden_size, dist.get_world_size(group)
@@ -1164,26 +1065,40 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
             self.platform = _platform(platform)
         if not self.platform.ipc_supported:
             raise NotImplementedError(f"{self.platform.name}: host IPC is unavailable")
-        if self.platform.rs_mhc_ag_ring_kernel is None:
-            raise NotImplementedError(f"{self.platform.name}: fused rs+mhc+ag kernel is not implemented")
-        self.kernel = self.platform.kernel(self.platform.rs_mhc_ag_ring_kernel)
         self.hidden_size = H
         self.max_tokens = max_tokens
-        self.block_k = self.platform.default_block_k if block_k is None else block_k
-        self.gemm_stages = self.platform.default_gemm_stages if gemm_stages is None else gemm_stages
-        self.k_swizzle = k_swizzle
-        if self.gemm_stages < 1:
-            raise ValueError("gemm_stages must be positive")
-        self._explicit_max_groups = max_groups is not None
-        self._auto_tile = self.platform.is_auto_tile(H, block_m, splits, num_warps, max_groups)
-        self.splits, self.block_m, self.num_warps, self.max_groups = self.platform.default_tile_config(
-            H, block_m, splits, num_warps, max_groups
-        )
-        if self.max_groups < 1:
-            raise ValueError("max_groups must be positive")
-        self.platform.validate_tile(H, self.splits, self.block_m, self.block_k, self.num_warps)
-        self.nt = nv // (self.num_warps * self.platform.warp_size)
-        self.bulk_lib = self.platform.prepare_runtime(device)
+        if isinstance(self.platform, HcuPlatform):
+            if any(v is not None for v in (block_k, gemm_stages, splits, max_groups)):
+                raise ValueError("block_k, gemm_stages, splits and max_groups are PPU-only; AITER selects HCU splits")
+            if H != 4096:
+                raise ValueError("HCU mHC requires H=4096 for the AITER projection")
+            self.block_m = 16 if block_m is None else block_m
+            self.num_warps = 4 if num_warps is None else num_warps
+            if self.block_m < 1 or self.block_m & (self.block_m - 1):
+                raise ValueError("block_m must be a positive power of two")
+            v = self.num_warps * self.platform.warp_size
+            if v < 1 or nv % v:
+                raise ValueError(f"num_warps={self.num_warps} does not tile H={H}")
+            self.nt = nv // v
+            self.rs_post = self.platform.kernel(self.platform.rs_mhc_post_ring_kernel)
+            self.norm_ag = self.platform.kernel(self.platform.mhc_pre_norm_ag_ring_kernel)
+            self._projection = None
+        elif isinstance(self.platform, PpuPlatform):
+            self.kernel = self.platform.kernel(self.platform.rs_mhc_ag_ring_kernel)
+            self.block_k = self.platform.default_block_k if block_k is None else block_k
+            self.gemm_stages = self.platform.default_gemm_stages if gemm_stages is None else gemm_stages
+            if self.gemm_stages < 1:
+                raise ValueError("gemm_stages must be positive")
+            self._auto_tile = self.platform.is_auto_tile(H, block_m, splits, num_warps, max_groups)
+            self.splits, self.block_m, self.num_warps, self.max_groups = self.platform.default_tile_config(
+                H, block_m, splits, num_warps, max_groups
+            )
+            if self.max_groups < 1:
+                raise ValueError("max_groups must be positive")
+            self.platform.validate_tile(H, self.splits, self.block_m, self.block_k, self.num_warps)
+            self.bulk_lib = self.platform.prepare_runtime(device)
+        else:
+            raise NotImplementedError(f"{self.platform.name}: fused rs+mhc+ag kernel is not implemented")
         if rings is None:
             if W == dist.get_world_size():
                 with self.platform.api.device(device):
@@ -1197,19 +1112,19 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
         self._setup(group, device, data_bytes, cpu_group, rings, nchannels, max_spin)
         max_chunk = self.slot_elems // H
         self.pre_buf = torch.empty((max_chunk, HC), dtype=torch.float32, device=self.device)
-        max_part, ready_specs, default_sp = self.platform.ready_plan(
-            max_chunk, self._auto_tile, self.splits, self.block_m
-        )
-        self.partial = torch.empty(max_part, dtype=torch.float32, device=self.device)
-        self._ready_by_splits = {}
-        for sp, min_gm in ready_specs:
-            ntiles = max(1, triton.cdiv(max_chunk, min_gm))
-            self._ready_by_splits[sp] = (
-                torch.zeros(ntiles, dtype=torch.int32, device=self.device),
-                torch.zeros(ntiles, dtype=torch.int32, device=self.device),
+        if isinstance(self.platform, PpuPlatform):
+            max_part, ready_specs = self.platform.ready_plan(
+                max_chunk, self._auto_tile, self.splits, self.block_m
             )
-        self.post_ready, self.mix_ready = self._ready_by_splits[default_sp]
-        self._fn_cache = {}
+            self.partial = torch.empty(max_part, dtype=torch.float32, device=self.device)
+            self._ready_by_splits = {}
+            for sp, min_gm in ready_specs:
+                ntiles = max(1, triton.cdiv(max_chunk, min_gm))
+                self._ready_by_splits[sp] = (
+                    torch.zeros(ntiles, dtype=torch.int32, device=self.device),
+                    torch.zeros(ntiles, dtype=torch.int32, device=self.device),
+                )
+            self._fn_cache = {}
 
     def tile_config(self, num_tokens: int) -> Tuple[int, int, int, int]:
         """(splits, block_m, num_warps, max_groups) selected for ``num_tokens``."""
@@ -1226,13 +1141,70 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
             self._fn_cache = {key: pad_fn(fn)}
         return self._fn_cache[key]
 
-    def _launch(self, x, out, res, post, comb, fn, scale, base, w, dump, eps, repeat, d_only):
+    def _prepare_three_stage(self, rows):
+        if self._projection is not None and self._projection[1].shape[1] == rows:
+            return self._projection
+        from aiter.ops.tilelang.mhc.pre_big_fuse import get_block_info
+        from aiter.ops.tilelang.mhc.pre_norm_fn_splitk_kernel import mhc_pre_gemm_sqrsum_splitk_kernel
+
+        block = get_block_info(triton.cdiv(rows, 32) * 32, 16384, self.max_programs)
+        splits = block.n_splits_pre
+        gemm, _ = mhc_pre_gemm_sqrsum_splitk_kernel(
+            24, 16384, split_k=splits, token_block=block.token_block,
+            hidden_block=block.hidden_block, round_fn_to_tf32=True,
+        )
+        mix = torch.empty((splits, rows, MIX), device=self.device, dtype=torch.float32)
+        sq = torch.empty((splits, rows), device=self.device, dtype=torch.float32)
+        self._projection = gemm, mix, sq
+        return self._projection
+
+    def _launch_three_stage(self, x, out, res, post, comb, fn, scale, base, w, dump, eps, repeat):
+        T, H = x.shape
+        if (fn.shape != (MIX, HC * H) or fn.dtype != torch.float32 or not fn.is_contiguous()
+                or scale.numel() != 3 or base.numel() != MIX or w.numel() != H):
+            raise ValueError("invalid HCU three-stage projection weights")
+        if any(t.device != x.device or not t.is_contiguous() for t in (fn, scale, base, w, post, comb, res, dump)):
+            raise ValueError("HCU three-stage operands must be contiguous and on the input device")
+        if any(t.data_ptr() % 16 for t in (x, res, w, out)):
+            raise ValueError("x, residual, weight and output require 16-byte alignment")
+        with self.platform.api.device(x.device):
+            if self.platform.api.is_current_stream_capturing():
+                raise RuntimeError("IPC ring flags and parity require eager execution")
+            b, e = self.row_range(T)
+            rows = e - b
+            gemm, mix, sq = self._prepare_three_stage(max(1, rows))
+            grid, ipc, tile, fbase = self._hcu_launch_args(T)
+            self.last_rs_kernel = self.rs_post[(grid,)](
+                x.data_ptr(), res.data_ptr(), post, comb, *ipc, fbase, self.max_spin, **tile,
+            )
+            if rows:
+                gemm(res.view(rows, HC * H), fn, mix, sq)
+            self.last_kernel = self.norm_ag[(grid,)](
+                res.data_ptr(), w.data_ptr(), out.data_ptr(), post, comb, mix, sq, scale, base, dump,
+                self.pre_buf, *ipc, *eps, fbase, self.max_spin,
+                SPLITS=mix.shape[0], REPEAT=repeat, DUMP=dump.numel() > 1, **tile,
+            )
+        return out
+
+    def _hcu_launch_args(self, T):
+        W, H = self.world_size, self.hidden_size
+        nchan, grid = self.launch_shape(T)
+        # RS and AG share one epoch and one stripe-to-peer map, including empty stripes.
+        parity, fbase = self._next_call(2 * W - 2)
+        slot = self.slot_elems * 2
+        ipc = (self.data_addrs, self.flag_ptrs, self.order, self.pos, self.err,
+               T, triton.cdiv(T, W), slot, parity * (2 * W - 2) * slot, self.rank, nchan)
+        tile = dict(WORLD=W, H=H, V=self.num_warps * self.platform.warp_size,
+                    NT=self.nt, BM=self.block_m, num_warps=self.num_warps)
+        return grid, ipc, tile, fbase
+
+    def _launch_ppu(self, x, out, res, post, comb, fn, scale, base, w, dump, eps, repeat, d_only):
         T, H = x.shape
         W = self.world_size
         splits, block_m, num_warps, _ = self.tile_config(T)
         nchan, grid = self.launch_shape(T)
-        if grid > self.flag_count:
-            raise ValueError(f"grid={grid} exceeds allocated IPC flags ({self.flag_count})")
+        if grid > self.max_programs:
+            raise ValueError(f"grid={grid} exceeds allocated IPC flags ({self.max_programs})")
         alignment = self.platform.tensor_align(self)
         for t in (x, out, res, w):
             if t.numel() and t.data_ptr() % alignment:
@@ -1281,8 +1253,19 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
         out = self._check(x, out)
         if x.shape[0] == 0:
             return out
+        if isinstance(self.platform, HcuPlatform):
+            if x.data_ptr() % 16 or out.data_ptr() % 16:
+                raise ValueError("x and output require 16-byte alignment")
+            with self.platform.api.device(x.device):
+                if self.platform.api.is_current_stream_capturing():
+                    raise RuntimeError("IPC ring flags and parity require eager execution")
+                grid, ipc, tile, fbase = self._hcu_launch_args(x.shape[0])
+                self.last_kernel = self.rs_post[(grid,)](
+                    x.data_ptr(), out.data_ptr(), None, None, *ipc, fbase, self.max_spin, D_ONLY=True, **tile,
+                )
+            return out
         z = torch.zeros(1, device=x.device, dtype=torch.float32)
-        return self._launch(x, out, x, z, z, z, z, z, x, z, (0.0,) * 5, 1, True)
+        return self._launch_ppu(x, out, x, z, z, z, z, z, x, z, (0.0,) * 5, 1, True)
 
     def __call__(
         self,
@@ -1326,7 +1309,12 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
         if Tl == 0:  # zero-row owner: any valid addresses, never touched
             residual, post, comb = x, dump, dump
         eps = (rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult_value, norm_eps)
-        return self._launch(
+        if isinstance(self.platform, HcuPlatform):
+            return self._launch_three_stage(
+                x, out, residual, post, comb, fn, hc_scale.float(), hc_base.float(), norm_weight.bfloat16(),
+                dump, eps, sinkhorn_repeat,
+            )
+        return self._launch_ppu(
             x, out, residual, post, comb, self._fn(fn), hc_scale.float(), hc_base.float(),
             norm_weight.bfloat16(), dump, eps, sinkhorn_repeat, False,
         )
@@ -1335,7 +1323,7 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
 def _ref_ring_d(comm, xs):
     # Each row starts at its owner's successor, rounding to BF16 at every hop.
     W, T, _ = xs.shape
-    _, bm, _, _ = comm.tile_config(T)
+    bm = comm.tile_config(T)[1] if isinstance(comm.platform, PpuPlatform) else comm.block_m
     nchan, grid = comm.launch_shape(T)
     rows = torch.arange(T, device=xs.device)
     chunk = triton.cdiv(T, W)
@@ -1388,7 +1376,7 @@ def _time(comm, fn, iters, reset=None):
     return statistics.median(times.tolist())
 
 
-def _run(comm, T, iters):
+def _run(comm, T, iters, baseline=False):
     W, H, device = comm.world_size, comm.hidden_size, comm.device
     b, e = comm.row_range(T)
     eps, repeat = 1e-6, 20
@@ -1434,12 +1422,38 @@ def _run(comm, T, iters):
         raise AssertionError(f"T={T} failed [ring_d, residual, post, comb, y, mix, sq, timeout]: {failures.tolist()}")
     ring_us = _time(comm, lambda: comm.ring_d(x, out=d), iters)
     fused_us = _time(comm, fused, iters, reset)
+    native_us = None
+    if baseline:
+        # Native pipeline: all_reduce the full [T, H] partial sum, then every rank runs
+        # mhc_post + pre-norm GEMM + mhc_pre (Sinkhorn) + RMSNorm over all T rows
+        # (W times the rows owned by the fused kernel), as in the original un-fused path.
+        nat_x = torch.empty_like(x)
+        nat_res = torch.empty_like(residual)
+        nat_post = torch.empty_like(post)
+        nat_comb = torch.empty_like(comb)
+
+        def nat_reset():
+            nat_x.copy_(x)
+            nat_res.copy_(residual)
+            nat_post.copy_(post)
+            nat_comb.copy_(comb)
+
+        def native():
+            dist.all_reduce(nat_x)
+            _ref_mhc(nat_x, nat_res, nat_post, nat_comb, fn, scale, base, w, eps, repeat)
+
+        native_us = _time(comm, native, iters, nat_reset)
     dist.all_reduce(comm.err)
     if comm.errors():
         raise RuntimeError(f"T={T} ring timeouts: {comm.errors()}")
     if comm.rank == 0:
-        print(f"T={T} PASS tile={comm.tile_config(T)} channels/grid={comm.launch_shape(T)} "
-              f"ring_d={ring_us:.1f} us fused={fused_us:.1f} us", flush=True)
+        extra = f" native={native_us:.1f} us" if native_us is not None else ""
+        if isinstance(comm.platform, HcuPlatform):
+            tile = f"three_stage BM={comm.block_m} AITER_splits={comm._projection[1].shape[0]}"
+        else:
+            tile = f"tile={comm.tile_config(T)}"
+        print(f"T={T} PASS {tile} channels/grid={comm.launch_shape(T)} "
+              f"ring_d={ring_us:.1f} us fused={fused_us:.1f} us{extra}", flush=True)
 
 
 def main():
@@ -1455,17 +1469,32 @@ def main():
     iters = int(os.environ.get("ITERS", "20"))
     if min(tokens) < 1 or iters < 1:
         raise ValueError("TOKENS and ITERS must be positive")
+
+    def env_int(name):
+        return int(os.environ[name]) if name in os.environ else None
+
     dist.init_process_group("nccl", device_id=device)
     try:
+        ppu_options = {}
+        if isinstance(platform, PpuPlatform):
+            ppu_options = dict(splits=env_int("SPLITS"), block_k=env_int("BLOCK_K"),
+                               gemm_stages=env_int("GEMM_STAGES"), max_groups=env_int("MAX_GROUPS"))
         comm = fused_rs_mhc_prenorm_big_ag(
             dist.group.WORLD, device, max(tokens), cpu_group=dist.new_group(backend="gloo"), platform=platform,
-            nchannels=int(os.environ["NCHANNELS"]) if "NCHANNELS" in os.environ else None,
+            nchannels=env_int("NCHANNELS"),
+            block_m=env_int("BLOCK_M"),
+            num_warps=env_int("NUM_WARPS"),
+            **ppu_options,
         )
         try:
             if comm.rank == 0:
-                print(f"{platform.name} W={comm.world_size} mode=ring peer=ipc bulk={bool(comm.bulk_lib)} rings={comm.rings}", flush=True)
+                detail = ("AITER" if isinstance(platform, HcuPlatform)
+                          else f"bulk={bool(comm.bulk_lib)} bk={comm.block_k} stages={comm.gemm_stages}")
+                print(f"{platform.name} W={comm.world_size} mode=ring peer=ipc {detail} rings={comm.rings}",
+                      flush=True)
+            baseline = os.environ.get("NATIVE_BASELINE", "0").lower() in ("1", "true", "yes")
             for T in tokens:
-                _run(comm, T, iters)
+                _run(comm, T, iters, baseline)
         finally:
             comm.close()
     finally:
