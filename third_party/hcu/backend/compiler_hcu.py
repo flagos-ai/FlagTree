@@ -152,6 +152,8 @@ class HIPOptions:
     fold_buffer_offsets: bool = False
     # Wave-local BF16 stores and direct channel scales for scaled FP8 GEMM.
     fp8_warp_epilogue: bool = False
+    # gfx938 cache hint on unmasked, contiguous FP8 register loads.
+    fp8_a_cache_swizzle: bool = False
     # Read a natural-order LDS tile back as a dot operand without a staging copy:
     # runs the generic dot-operand pass (which retags the buffer for the
     # transposed read) ahead of HCU's own, and lets the read go through
@@ -322,6 +324,7 @@ class HIPBackend(BaseBackend):
             args["fp8_warps_m"] = 0
             args["fold_buffer_offsets"] = False
             args["fp8_warp_epilogue"] = False
+            args["fp8_a_cache_swizzle"] = False
         if args.get("fold_buffer_offsets") and not self._supports_buffer_offsets(self.path_to_rocm_clang()):
             args["fold_buffer_offsets"] = False
 
@@ -710,6 +713,8 @@ class HIPBackend(BaseBackend):
         if knobs.hcu.use_buffer_ops:
             hcu.passes.ttgpuir.add_canonicalize_pointers(pm)
             passes.common.add_canonicalizer(pm)
+            if fp8_layouts and options.fp8_a_cache_swizzle:
+                mod.set_attr("hcug.fp8_a_cache_swizzle", ir.builder(mod.context).get_unit_attr())
             hcu.passes.ttgpuir.add_convert_to_buffer_ops(
                 pm,
                 options.arch,

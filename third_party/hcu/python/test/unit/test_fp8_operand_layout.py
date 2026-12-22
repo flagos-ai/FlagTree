@@ -181,3 +181,52 @@ def test_scaled_grid(gfx938, masked, fold, warp):
         assert f.n_spills == 0
     if masked:
         assert "ds_write" in isa
+
+
+def test_fp8_a_cache_swizzle_gate():
+    for arch in ("gfx938", "gfx936", "gfx942"):
+        backend = make_backend(GPUTarget("hip", arch, 64))
+        default = backend.parse_options({})
+        if not hasattr(default, "fp8_a_cache_swizzle"):
+            pytest.skip("HCU compiler required")
+        assert not default.fp8_a_cache_swizzle
+        enabled = backend.parse_options({"fp8_a_cache_swizzle": True})
+        assert enabled.fp8_a_cache_swizzle == (arch == "gfx938")
+        assert (enabled.hash() != default.hash()) == (arch == "gfx938")
+
+
+@triton.jit
+def _a_cache_grid(A, B, C, K: tl.constexpr, STEP: tl.constexpr, MASK: tl.constexpr):
+    m = tl.program_id(0) * 128 + tl.arange(0, 128)
+    n = tl.arange(0, 128)
+    acc = tl.full((128, 128), 0., tl.float32)
+    for t in range(K // 128):
+        k = t * 128 + tl.arange(0, 128)
+        ptrs = A + m[:, None] * (K * STEP) + k[None, :] * STEP
+        if MASK:
+            a = tl.load(ptrs, mask=m[:, None] < 253, other=0.)
+        else:
+            a = tl.load(ptrs)
+        b = tl.load(B + n[None, :] * K + k[:, None])
+        acc = tl.dot(a, b, acc)
+    tl.store(C + m[:, None] * 128 + n[None, :], acc)
+
+
+@pytest.mark.parametrize("k,step,masked,expected", [(1280, 1, False, True), (1280, 2, False, False),
+                                                    (1280, 1, True, False), (8320, 1, False, False)])
+def test_fp8_a_cache_swizzle(gfx938, k, step, masked, expected):
+    a = torch.randn((256, k * step), device="cuda").to(torch.float8_e4m3fn)
+    b = torch.randn((128, k), device="cuda").to(torch.float8_e4m3fn)
+    c = torch.full((256, 128), float("nan"), device="cuda")
+    f = _a_cache_grid[(2, )](a, b, c, k, step, masked, num_warps=4, num_stages=2, kpack=2, gemm_buffer_mode="double",
+                             fp8_warps_m=4, fold_load_to_dot_operand=True, fp8_a_cache_swizzle=True)
+    ref = a.float()[:, ::step] @ b.float().T
+    if masked:
+        ref[253:] = 0
+    torch.testing.assert_close(c, ref, atol=.01, rtol=.01)
+    assert ("hcug.fp8_cache_stride" in f.asm["ttgir"]) == expected
+    if expected:
+        assert f"i16 {0x4000 | k}," in f.asm["llir"]
+        assert f"0x{(0x4000 | k) << 16:x}" in f.asm["amdgcn"]
+        assert re.search(r"buffer_load_dwordx4 (?!.* lds).*offen", f.asm["amdgcn"])
+        assert f.n_spills == 0
