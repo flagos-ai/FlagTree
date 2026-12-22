@@ -19,6 +19,7 @@
 # THE SOFTWARE.
 
 import os
+from contextlib import suppress
 from typing import Callable, Dict
 
 
@@ -99,6 +100,19 @@ def get_torch_cxx_abi():
     return 1 if torch._C._GLIBCXX_USE_CXX11_ABI else 0
 
 
+def unsigned_dtype_sizes(framework):
+    # Probe each dtype separately. Older framework versions may only expose a subset.
+    sizes = {}
+    with suppress(AttributeError):
+        sizes[framework.uint16] = 2
+    with suppress(AttributeError):
+        sizes[framework.uint32] = 4
+    with suppress(AttributeError):
+        sizes[framework.uint64] = 8
+    sizes.pop(None, None)
+    return sizes
+
+
 @backend_strategy_registry.register("mindspore", "type_convert")
 def type_convert():
     import mindspore
@@ -116,14 +130,8 @@ def type_convert():
         mindspore.complex64: np.complex64,
         mindspore.complex128: np.complex128,
     }
-    for ms_name, np_dtype in (
-        ("uint16", np.uint16),
-        ("uint32", np.uint32),
-        ("uint64", np.uint64),
-    ):
-        ms_dtype = getattr(mindspore, ms_name, None)
-        if ms_dtype is not None:
-            MINDSPORE_TO_NUMPY_DTYPE[ms_dtype] = np_dtype
+    for dtype, size in unsigned_dtype_sizes(mindspore).items():
+        MINDSPORE_TO_NUMPY_DTYPE[dtype] = np.dtype(f"u{size}").type
     return MINDSPORE_TO_NUMPY_DTYPE
 
 
@@ -144,14 +152,8 @@ def type_convert():
         torch.complex64: np.complex64,
         torch.complex128: np.complex128,
     }
-    for torch_name, np_dtype in (
-        ("uint16", np.uint16),
-        ("uint32", np.uint32),
-        ("uint64", np.uint64),
-    ):
-        torch_dtype = getattr(torch, torch_name, None)
-        if torch_dtype is not None:
-            TORCH_TO_NUMPY_DTYPE[torch_dtype] = np_dtype
+    for dtype, size in unsigned_dtype_sizes(torch).items():
+        TORCH_TO_NUMPY_DTYPE[dtype] = np.dtype(f"u{size}").type
     return TORCH_TO_NUMPY_DTYPE
 
 

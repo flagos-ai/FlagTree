@@ -21,9 +21,13 @@ def _check_dtype(dtypes: List[str]) -> T:
         def check(*args, **kwargs):
             semantic = kwargs.get("_semantic")
             on_910b = False
-            if semantic is not None and getattr(semantic, "builder", None) is not None:
+            try:
+                builder = semantic.builder
+            except AttributeError:
+                builder = None
+            if builder is not None:
                 from triton.backends.ascend.utils import is_ascend_910b_arch
-                on_910b = is_ascend_910b_arch(semantic.builder.options.arch)
+                on_910b = is_ascend_910b_arch(builder.options.arch)
             # concatenate args and kwargs
             all_args = list(args) + list(kwargs.values())
             for arg in [a for a in all_args if isinstance(a, core.tensor)]:

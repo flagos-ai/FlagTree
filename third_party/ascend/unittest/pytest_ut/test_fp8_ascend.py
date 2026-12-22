@@ -1056,7 +1056,8 @@ def test_interpreter_rejects_fp8_arithmetic(op):
         if op == "truediv":
             semantic.truediv(x, x)
         else:
-            getattr(semantic, op)(x, x, sanitize_overflow=False)
+            ops = {"add": semantic.add, "sub": semantic.sub, "mul": semantic.mul}
+            ops[op](x, x, sanitize_overflow=False)
 
 
 @pytest.mark.parametrize("fmt", FP8_FORMATS, ids=str)

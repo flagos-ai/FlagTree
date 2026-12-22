@@ -496,7 +496,11 @@ class CompiledKernel:
             raise err
 
         launcher = driver.active.launcher_cls(self.src, self.metadata)
-        if getattr(launcher, "compile_only", False):
+        try:
+            compile_only = launcher.compile_only
+        except AttributeError:
+            compile_only = False
+        if compile_only:
             return launcher
         device = driver.active.get_current_device()
         # not enough shared memory to run the kernel

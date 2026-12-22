@@ -189,19 +189,16 @@ def max(input, axis=None, return_indices=False, return_indices_tie_break_left=Tr
         if core.constexpr(input.dtype.primitive_bitwidth) < core.constexpr(32):
             if core.constexpr(input.dtype.is_floating()):
                 input = input.to(core.float32)
+            elif core.constexpr(input.dtype == core.uint16):
+                # BiShengIR lacks uint16 maxui reductions; bias into signed int16
+                # to preserve unsigned ordering without widening UB footprint.
+                bias = core.cast(-32768, core.int16)
+                biased = input.to(core.int16, bitcast=True) ^ bias
+                reduced = core.reduce(biased, axis, _elementwise_max, keep_dims=keep_dims)
+                return (reduced ^ bias).to(core.uint16, bitcast=True)
             else:
+                # Keep narrow integers in their original width to reduce UB pressure.
                 assert input.dtype.is_int(), "Expecting input to be integer type"
-                # FIXME: Skip int8/int16 -> int32 promotion on Ascend.
-                # Converting small integer types (e.g., int8) to int32 consumes excessive UB (Unified Buffer) memory,
-                # which can lead to "UB overflow" errors during kernel execution.
-                # Therefore, we keep the original narrow integer type and rely on backend support.
-                if core.constexpr(input.dtype == core.uint16):
-                    # BiShengIR lacks uint16 maxui reductions; bias into signed int16
-                    # to preserve unsigned ordering without widening UB footprint.
-                    bias = core.cast(-32768, core.int16)
-                    biased = input.to(core.int16, bitcast=True) ^ bias
-                    reduced = core.reduce(biased, axis, _elementwise_max, keep_dims=keep_dims)
-                    return (reduced ^ bias).to(core.uint16, bitcast=True)
         if not propagate_nan:
             return core.reduce(input, axis, _elementwise_max, keep_dims=keep_dims)
         else:
@@ -261,19 +258,16 @@ def min(input, axis=None, return_indices=False, return_indices_tie_break_left=Tr
         if core.constexpr(input.dtype.primitive_bitwidth) < 32:
             if core.constexpr(input.dtype.is_floating()):
                 input = input.to(core.float32)
+            elif core.constexpr(input.dtype == core.uint16):
+                # BiShengIR lacks uint16 minui reductions; bias into signed int16
+                # to preserve unsigned ordering without widening UB footprint.
+                bias = core.cast(-32768, core.int16)
+                biased = input.to(core.int16, bitcast=True) ^ bias
+                reduced = core.reduce(biased, axis, _elementwise_min, keep_dims=keep_dims)
+                return (reduced ^ bias).to(core.uint16, bitcast=True)
             else:
+                # Keep narrow integers in their original width to reduce UB pressure.
                 assert input.dtype.is_int(), "Expecting input to be integer type"
-                # FIXME: Skip int8/int16 -> int32 promotion on Ascend.
-                # Converting small integer types (e.g., int8) to int32 consumes excessive UB (Unified Buffer) memory,
-                # which can lead to "UB overflow" errors during kernel execution.
-                # Therefore, we keep the original narrow integer type and rely on backend support.
-                if core.constexpr(input.dtype == core.uint16):
-                    # BiShengIR lacks uint16 minui reductions; bias into signed int16
-                    # to preserve unsigned ordering without widening UB footprint.
-                    bias = core.cast(-32768, core.int16)
-                    biased = input.to(core.int16, bitcast=True) ^ bias
-                    reduced = core.reduce(biased, axis, _elementwise_min, keep_dims=keep_dims)
-                    return (reduced ^ bias).to(core.uint16, bitcast=True)
         return core.reduce(input, axis, _elementwise_min, keep_dims=keep_dims)
 
 

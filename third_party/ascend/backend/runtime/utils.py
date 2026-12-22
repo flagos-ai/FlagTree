@@ -22,6 +22,8 @@
 
 import torch
 
+from triton.backends.ascend.backend_register import unsigned_dtype_sizes
+
 _cached_params = None
 
 
@@ -88,14 +90,7 @@ byte_per_numel = {
 }
 
 # Some PyTorch versions expose extra unsigned integer or fp8 dtypes. Register them when available.
-for unsigned_dtype_name, size in (
-    ("uint16", 2),
-    ("uint32", 4),
-    ("uint64", 8),
-):
-    unsigned_dtype = getattr(torch, unsigned_dtype_name, None)
-    if unsigned_dtype is not None:
-        byte_per_numel[unsigned_dtype] = size
+byte_per_numel.update(unsigned_dtype_sizes(torch))
 
 for fp8_dtype_name in (
         "float8_e4m3fn",

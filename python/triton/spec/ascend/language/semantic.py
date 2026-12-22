@@ -1514,9 +1514,9 @@ class TritonSemantic(Generic[TensorTy]):
                 return self.not_equal(input, _0)
             if overflow_mode == "saturate":
                 lo, hi = dst_sca_ty.get_int_min_value(), dst_sca_ty.get_int_max_value()
+                if int8_on_910b and src_ty.is_block() and src_sca_ty.is_int8() and dst_sca_ty.is_uint8():
+                    return self._saturate_to_byte_910b(input, dst_sca_ty)
                 if src_sca_ty.is_int8() and dst_sca_ty.is_int_unsigned():
-                    if int8_on_910b and src_ty.is_block() and dst_sca_ty.is_uint8():
-                        return self._saturate_to_byte_910b(input, dst_sca_ty)
                     # Perform the max in I16; a byte max is legalized through floating-point arithmetic on 910B.
                     wide = self.cast(input, tl.int16)
                     clipped = self.maximum(wide, self.scalar_constant(0, tl.int16), tl.PropagateNan.NONE)
@@ -1528,8 +1528,8 @@ class TritonSemantic(Generic[TensorTy]):
                     signed = self.bitcast(input, signed_ty)
                     biased = self.xor_(signed, self.scalar_constant(bias, signed_ty))
                     bounded = self.minimum(biased, self.scalar_constant(hi + bias, signed_ty), tl.PropagateNan.NONE)
-                    if src_sca_ty.int_bitwidth == dst_sca_ty.int_bitwidth:
-                        bounded = self.xor_(bounded, self.scalar_constant(bias, signed_ty))
+                    same_width = src_sca_ty.int_bitwidth == dst_sca_ty.int_bitwidth
+                    bounded = self.xor_(bounded, self.scalar_constant(bias, signed_ty)) if same_width else bounded
                     return self.cast(bounded, dst_sca_ty)
                 if src_sca_ty.get_int_min_value() < lo:
                     input = self.maximum(input, self.scalar_constant(lo, src_sca_ty), tl.PropagateNan.NONE)
@@ -1539,22 +1539,22 @@ class TritonSemantic(Generic[TensorTy]):
                     and src_sca_ty in (tl.uint16, tl.uint32) and dst_sca_ty.int_bitwidth > src_sca_ty.int_bitwidth):
                 # BiShengIR on 910B/910C lowers arith.extui for u16/u32 widening
                 # as sign-extension. Sign-extend explicitly and mask off upper bits.
-                if src_sca_ty == tl.uint16:
-                    i32_ty = src_ty.with_element_ty(tl.int32) if src_ty.is_block() else tl.int32
-                    signed = self.bitcast(input, tl.int16)
-                    wide32 = self.tensor(self.builder.create_int_cast(signed.handle, i32_ty.to_ir(self.builder), True),
-                                         i32_ty)
-                    zext32 = self.and_(wide32, self.scalar_constant(0xffff, tl.int32))
-                    if dst_sca_ty == tl.int32:
-                        return zext32
-                    if dst_sca_ty == tl.uint32:
-                        return self.bitcast(zext32, tl.uint32)
-                    return self.tensor(self.builder.create_int_cast(zext32.handle, dst_ty.to_ir(self.builder), True),
-                                       dst_ty)
-                signed = self.bitcast(input, tl.int32)
-                wide64 = self.tensor(self.builder.create_int_cast(signed.handle, dst_ty.to_ir(self.builder), True),
-                                     dst_ty)
-                return self.and_(wide64, self.scalar_constant(0xffffffff, dst_sca_ty))
+                if src_sca_ty == tl.uint32:
+                    signed = self.bitcast(input, tl.int32)
+                    wide64 = self.tensor(self.builder.create_int_cast(signed.handle, dst_ty.to_ir(self.builder), True),
+                                         dst_ty)
+                    return self.and_(wide64, self.scalar_constant(0xffffffff, dst_sca_ty))
+                i32_ty = src_ty.with_element_ty(tl.int32) if src_ty.is_block() else tl.int32
+                signed = self.bitcast(input, tl.int16)
+                wide32 = self.tensor(self.builder.create_int_cast(signed.handle, i32_ty.to_ir(self.builder), True),
+                                     i32_ty)
+                zext32 = self.and_(wide32, self.scalar_constant(0xffff, tl.int32))
+                if dst_sca_ty == tl.int32:
+                    return zext32
+                if dst_sca_ty == tl.uint32:
+                    return self.bitcast(zext32, tl.uint32)
+                return self.tensor(self.builder.create_int_cast(zext32.handle, dst_ty.to_ir(self.builder), True),
+                                   dst_ty)
             return self.tensor(self.builder.create_int_cast(input.handle, dst_ty.to_ir(self.builder), sign_extend),
                                dst_ty)
 
@@ -2748,8 +2748,10 @@ class TritonSemantic(Generic[TensorTy]):
 
             shape = lhs.type.shape[:-1] + [rhs.type.shape[-1]]
             result_ty = tl.block_type(tl.float32, shape)
-            if acc is not None and getattr(acc, "type", None) != result_ty:
-                raise ValueError(f"expected accumulator type {result_ty}, got {getattr(acc, 'type', type(acc))}")
+            if acc is not None:
+                acc_ty = acc.type if isinstance(acc, tl.tensor) else type(acc)
+                if acc_ty != result_ty:
+                    raise ValueError(f"expected accumulator type {result_ty}, got {acc_ty}")
             result = acc if acc is not None else self.full(shape, 0., tl.float32)
             groups, m, n = k // width, lhs.type.shape[-2], rhs.type.shape[-1]
             if groups > 1:
@@ -2777,8 +2779,8 @@ class TritonSemantic(Generic[TensorTy]):
             fp4_out_shape = lhs.type.shape[:-2] + [m, n]
             if acc is not None:
                 if not isinstance(acc, tl.tensor) or not acc.type.is_block() or acc.type.shape != fp4_out_shape:
-                    raise ValueError(
-                        f"expected accumulator shape {fp4_out_shape}, got {getattr(acc, 'shape', type(acc))}")
+                    shape = acc.shape if isinstance(acc, tl.tensor) else type(acc)
+                    raise ValueError(f"expected accumulator shape {fp4_out_shape}, got {shape}")
                 if acc.type.element_ty != tl.float32:
                     raise ValueError(f"expected accumulator dtype {tl.float32}, got {acc.type.element_ty}")
             warn_scaled(f"tl.dot_scaled: {lhs_format} x {rhs_format} on {arch} uses "

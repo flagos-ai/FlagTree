@@ -599,7 +599,11 @@ def make_launcher(constants, signature, metadata):
     grid_info = {'X': 'i32', 'Y': 'i32', 'Z': 'i32'}
     # TODO: automatically check if gather load ops are used.
 
-    arch = getattr(metadata, "arch", None) or get_ascend_arch_from_env()
+    try:
+        arch = metadata.arch
+    except AttributeError:
+        arch = None
+    arch = arch or get_ascend_arch_from_env()
     target_support_ffts = is_ffts_supported(arch) and (not force_disable_ffts())
     enable_device_print = os.getenv("TRITON_DEVICE_PRINT", 'false').lower() in ('true', '1')
     enable_taskqueue = os.getenv("TRITON_ENABLE_TASKQUEUE", 'true').lower() in ('true', '1')
@@ -787,7 +791,7 @@ extern "C" {
       int dataTypes[MSPROF_GE_TENSOR_DATA_NUM];
       if (tensorShapes.size() > 0) {{
         {LINE_CHANGE_CHAR.join(
-          f'dataTypes[{i}] = {convert_sigtype_to_int(ty[1:], metadata.arch)};'
+          f'dataTypes[{i}] = {convert_sigtype_to_int(ty[1:], arch)};'
           for i, ty in signature.items()
           if ty.startswith("*") and i < 5
         )}

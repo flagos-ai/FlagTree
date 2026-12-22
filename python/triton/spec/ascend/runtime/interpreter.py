@@ -349,8 +349,7 @@ def _encode_fp64_to_float(val, dtype, rounding_mode):
         expmant = np.where(is_inf, max_finite, expmant)
         result = (sign << (mw + ew)) | expmant
         result = np.where(is_nan, np.int64(0x7E), result)
-    out_uint_dtype = getattr(np, f"uint{dtype.primitive_bitwidth}")
-    return result.astype(out_uint_dtype)
+    return result.astype(np.dtype(f"uint{dtype.primitive_bitwidth}"))
 
 
 def _convert_float(input, input_dtype, output_dtype, rounding_mode):
@@ -631,7 +630,7 @@ class InterpreterBuilder:
     create_shl = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.left_shift)
 
     def create_lshr(self, lhs, rhs):
-        unsigned_dtype = getattr(np, f"uint{lhs.data.dtype.itemsize * 8}")
+        unsigned_dtype = np.dtype(f"u{lhs.data.dtype.itemsize}")
         res = np.right_shift(lhs.data.view(unsigned_dtype), rhs.data.astype(unsigned_dtype))
         return TensorHandle(res.view(lhs.data.dtype), lhs.dtype.scalar)
 

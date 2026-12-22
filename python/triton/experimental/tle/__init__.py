@@ -16,7 +16,6 @@ except ModuleNotFoundError:
 
 import ast
 import importlib
-import sys
 from collections.abc import Callable, Iterable
 from typing import Any, Dict, Optional, Union
 
@@ -46,32 +45,37 @@ class TLEUnsupportedPrimitiveError(RuntimeError):
 
 
 def _callable_primitive_name(primitive: Callable[..., Any]) -> str:
-    tle = sys.modules[__name__]
-    attr = getattr(primitive, "__name__", "")
-    root = language if attr in ("load", "range") else tle
-    if attr == "pipe" and "pipe" not in globals():
-        # Avoid importing the Ascend backend for an unrelated function named pipe.
-        root = getattr(language, "pipe", None)
+    try:
+        attr = primitive.__name__
+    except AttributeError as error:
+        raise ValueError(f"{primitive!r} is not listed in TLE_PRIMITIVES") from error
 
-    owners = [("", root), ("raw.", language.raw)]
+    # Inspect only published names. An unrelated callable named "pipe" must
+    # not trigger the lazy import of the Ascend backend.
+    root = vars(language) if attr in ("load", "range") else globals()
+    if attr == "pipe" and "pipe" not in root:
+        pipe_module = vars(language).get("pipe")
+        root = vars(pipe_module) if pipe_module is not None else {}
+
+    owners = [("", root), ("", backends.IMPL), ("raw.", vars(language.raw))]
     if f"gpu.{attr}" in TLE_PRIMITIVES:
-        owners.append(("gpu.", getattr(tle, "gpu", language.gpu)))
+        owners.append(("gpu.", vars(globals().get("gpu", language.gpu))))
     dsa = vars(language).get("dsa")
     if dsa is not None:
         ascend = dsa.ascend
         if primitive is ascend.raw:
             attr = "raw"  # TLE exports CANN's custom as dsa.ascend.raw.
         owners.extend((
-            ("dsa.", dsa),
-            ("dsa.ascend.", ascend),
-            ("pipe.", ascend.pipe_value),
-            ("pipe.reader.", ascend.pipe_reader),
-            ("pipe.writer.", ascend.pipe_writer),
+            ("dsa.", vars(dsa)),
+            ("dsa.ascend.", vars(ascend)),
+            ("pipe.", vars(ascend.pipe_value)),
+            ("pipe.reader.", vars(ascend.pipe_reader)),
+            ("pipe.writer.", vars(ascend.pipe_writer)),
         ))
 
     for prefix, owner in owners:
         name = prefix + attr
-        if name in TLE_PRIMITIVES and getattr(owner, attr, None) is primitive:
+        if name in TLE_PRIMITIVES and owner.get(attr) is primitive:
             return name
     raise ValueError(f"{primitive!r} is not listed in TLE_PRIMITIVES")
 
