@@ -1,4 +1,4 @@
-# Generated on runner: metax3.6
+# Generated on runner: iluvatar3.6
 # Skip operators that cause GPU state corruption
 skip_operators:
   #- example_operator

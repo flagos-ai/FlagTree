@@ -14,8 +14,11 @@
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
-#include "llvm/ADT/Twine.h"
 #include "llvm/Support/Debug.h"
+
+#ifdef __ILUVATAR__
+#include "Dialect/TritonILUVATARGPU/IR/CorexCapabilities.h"
+#endif
 
 #define DEBUG_TYPE "ttg-utility"
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
@@ -28,105 +31,21 @@ namespace mlir {
 
 using namespace triton;
 
-static constexpr const char *kTleExplicitEncodingAttrPrefix =
-    "tle.explicit_encoding.";
-static constexpr const char *kTleExplicitMemoryEncodingAttrName =
-    "tle.explicit_memory_encoding";
-
-std::string getTleExplicitEncodingAttrName(unsigned resultNumber) {
-  return (llvm::Twine(kTleExplicitEncodingAttrPrefix) +
-          llvm::Twine(resultNumber))
-      .str();
-}
-
-Attribute getTleExplicitResultEncoding(Operation *op, unsigned resultNumber) {
-  return op->getAttr(getTleExplicitEncodingAttrName(resultNumber));
-}
-
-void setTleExplicitResultEncoding(Operation *op, unsigned resultNumber,
-                                  Attribute encoding) {
-  op->setAttr(getTleExplicitEncodingAttrName(resultNumber), encoding);
-}
-
-void setTleExplicitResultEncoding(OpResult result, Attribute encoding) {
-  setTleExplicitResultEncoding(result.getOwner(), result.getResultNumber(),
-                               encoding);
-}
-
-Attribute getTleExplicitMemoryEncoding(Operation *op) {
-  return op->getAttr(kTleExplicitMemoryEncodingAttrName);
-}
-
-void setTleExplicitMemoryEncoding(Operation *op, Attribute encoding) {
-  op->setAttr(kTleExplicitMemoryEncodingAttrName, encoding);
-}
-
-Attribute getTleExplicitValueEncoding(Value value) {
-  if (auto result = dyn_cast<OpResult>(value))
-    return getTleExplicitResultEncoding(result.getOwner(),
-                                        result.getResultNumber());
-  return nullptr;
-}
-
-static LogicalResult mergeTleExplicitMemoryEncoding(Operation *op, Value value,
-                                                    Attribute candidate,
-                                                    Attribute &encoding) {
-  if (!candidate)
-    return success();
-
-  if (auto tensorType = dyn_cast<RankedTensorType>(value.getType())) {
-    if (tensorType.getEncoding() != candidate)
-      return op->emitOpError("has explicit TLE encoding that does not match "
-                             "the tensor type encoding");
-  }
-
-  if (!encoding) {
-    encoding = candidate;
-    return success();
-  }
-
-  if (encoding == candidate)
-    return success();
-
-  op->emitOpError("has conflicting explicit TLE memory encodings:\n  ")
-      << encoding << "\nand\n  " << candidate;
-  return failure();
-}
-
-LogicalResult inferTleExplicitMemoryEncoding(Operation *op,
-                                             Attribute &encoding) {
-  encoding = getTleExplicitMemoryEncoding(op);
-
-  for (OpResult result : op->getResults()) {
-    if (failed(mergeTleExplicitMemoryEncoding(
-            op, result,
-            getTleExplicitResultEncoding(op, result.getResultNumber()),
-            encoding)))
-      return failure();
-  }
-
-  for (OpOperand &operand : op->getOpOperands()) {
-    if (failed(mergeTleExplicitMemoryEncoding(
-            op, operand.get(), getTleExplicitValueEncoding(operand.get()),
-            encoding)))
-      return failure();
-  }
-
-  return success();
-}
-
-bool isTleExplicitConvertLayoutOp(Operation *op) {
-  return isa<ttg::ConvertLayoutOp>(op) && getTleExplicitResultEncoding(op, 0);
-}
-
 SmallVector<unsigned, 3> mmaVersionToInstrShape(int version,
                                                 const ArrayRef<int64_t> &shape,
                                                 Type eltType, int numWarps) {
-  if (version == 1)
 #ifdef __ILUVATAR__
-    return eltType.isInteger(8) ? SmallVector<unsigned, 3>{16, 16, 32}
-                                : SmallVector<unsigned, 3>{16, 16, 16};
+  auto generation = static_cast<ttg::CorexGeneration>(version);
+  if (ttg::isMR(generation)) {
+    bool narrow8 = eltType.isInteger(8);
+    return narrow8 ? SmallVector<unsigned, 3>{16, 16, 32}
+                   : SmallVector<unsigned, 3>{16, 16, 16};
+  }
+  assert(false && "unsupported Corex MMA version");
+  return {0, 0, 0};
 #endif
+  if (version == 1)
+    return {16, 16};
   else if (version == 2) {
     auto rank = shape.size();
     SmallVector<unsigned, 3> ret(rank, 1);
@@ -725,8 +644,6 @@ bool isExpensiveToRemat(Operation *op, Attribute &targetEncoding) {
 }
 
 bool canFoldIntoConversion(Operation *op, Attribute targetEncoding) {
-  if (hasTleExplicitEncoding(op))
-    return false;
   if (isa<triton::CatOp>(op))
     return !triton::gpu::isExpensiveCat(cast<triton::CatOp>(op),
                                         targetEncoding);
@@ -1002,10 +919,14 @@ LogicalResult getConvertBackwardSlice(
     if (currentValue.getDefiningOp<scf::ForOp>() ||
         currentValue.getDefiningOp<scf::WhileOp>())
       return failure();
-    // A backward rewrite must never retag an explicitly encoded producer.
+#ifdef __ILUVATAR_TLE__
+    // A backward rewrite must never retag an explicitly encoded producer. The
+    // rematerialization entry points only skip an explicitly encoded convert,
+    // so a plain convert whose slice reaches one still has to stop here.
     if (auto *def = currentValue.getDefiningOp();
         def && hasTleExplicitEncoding(def))
       return failure();
+#endif
     if (failed(updateLayout(currentValue, encoding)))
       return failure();
 
@@ -1331,11 +1252,16 @@ Operation *convertDistributedOpEncoding(Attribute encoding, Operation *op) {
       auto convert = triton::gpu::ConvertLayoutOp::create(
           builder, op->getLoc(), op->getResult(i).getType(), newResult);
       newResult = convert.getResult();
+#ifdef __ILUVATAR_TLE__
       if (Attribute explicitEncoding = getTleExplicitResultEncoding(op, i)) {
+        // isLayoutAnchor treats any op carrying the attribute as an anchor, so
+        // the clone has to give it up: its type now holds the new encoding and
+        // a leftover attribute would anchor it to the old one.
         newOp->removeAttr(getTleExplicitEncodingAttrName(i));
         setTleExplicitResultEncoding(convert.getOperation(), 0,
                                      explicitEncoding);
       }
+#endif
     }
     op->getResult(i).replaceAllUsesWith(newResult);
   }
@@ -1570,6 +1496,14 @@ void replaceUsesAndPropagateType(
       auto shape = reshape.getType().getShape();
       newVal =
           ttg::MemDescReshapeOp::create(builder, reshape.getLoc(), val, shape);
+    } else if (auto reinterpret = dyn_cast<ttg::MemDescReinterpretOp>(user)) {
+      ttg::MemDescType oldType = reinterpret.getType();
+      bool isMutable = cast<ttg::MemDescType>(val.getType()).getMutableMemory();
+      Type newDstType = ttg::MemDescType::get(
+          oldType.getShape(), oldType.getElementType(), oldType.getEncoding(),
+          oldType.getMemorySpace(), isMutable, oldType.getAllocShape());
+      newVal = ttg::MemDescReinterpretOp::create(builder, reinterpret.getLoc(),
+                                                 newDstType, val);
     }
     assert(newVal && "unhandled memdesc view");
     newVal.getDefiningOp()->setAttrs(user->getAttrs());

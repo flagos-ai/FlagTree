@@ -53,21 +53,35 @@ class SubmoduleRegistrar:
         self._registered[name] = module
 
 
+_flagcx_backend = flagtree_configs.flagtree_backend or "nvidia"
+_flagcx_commit = ("a53e18eaf22446216e1b3528526a9fce6f853a8a"
+                  if _flagcx_backend == "mthreads" else "36bf2c56a1de599d4fd09ad134f0593babd0ae16")
+
 global submodule_registrar
 submodule_registrar = SubmoduleRegistrar(submodules=(
     {
         "name": "triton_shared", "url": "https://github.com/microsoft/triton-shared.git", "commit_id":
         "5842469a16b261e45a2c67fbfc308057622b03ee"
     },
-    {"name": "flir", "url": "https://github.com/flagos-ai/flir.git"},
+    {
+        "name":
+        "flir", "url":
+        "https://github.com/flagos-ai/flir.git", "commit_id":
+        "e64025a314eb1ef5549f1de21190d15e972cb504" if flagtree_configs.flagtree_backend ==
+        "evas" else "d5645bfd747c85d2cd177922940494304f200e8f"
+    },
+    {
+        "name": "flagmega", "url": "https://github.com/flagos-ai/FlagMega.git", "commit_id":
+        "d663a6ae433eb4b39774f3fbd28a43547b30bbd9"
+    },
     {"name": "FlagPrism", "url": "https://github.com/flagos-ai/FlagPrism.git"},
     {
         "name": "AscendNPU-IR", "url": "https://gitcode.com/Ascend/AscendNPU-IR.git", "relative_path":
         "ascend/AscendNPU-IR", "commit_id": "efb7141581c009bbd1d676b18941ed15ede62a68"
     },
     {
-        "name": "flagcx", "url": "https://github.com/flagos-ai/FlagCX.git", "relative_path": "tle/third_party/flagcx",
-        "commit_id": "36bf2c56a1de599d4fd09ad134f0593babd0ae16"
+        "name": "flagcx", "url": "https://github.com/flagos-ai/FlagCX.git", "relative_path":
+        f"tle/third_party/flagcx-{_flagcx_backend}-{_flagcx_commit[:8]}", "commit_id": _flagcx_commit
     },
     {
         "name": "cuda-tile", "url": "https://github.com/NVIDIA/cuda-tile.git", "relative_path":
