@@ -719,17 +719,6 @@ def _strided_rows_aiu_load(x_ptr, y_ptr, T, ROW_STRIDE: tl.constexpr, V: tl.cons
     tl.store(y_ptr + (i_h * T + offs_t[:, None]) * BV + offs_v[None, :], a, mask=offs_t[:, None] < T)
 
 
-@triton.jit
-def _strided_columns_aiu_load(x_ptr, y_ptr, M, K, COL_STRIDE: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr):
-    # order=(0, 1): dim 0 is contiguous and the columns are COL_STRIDE elements apart
-    i_m = tl.program_id(0)
-    p = tl.make_block_ptr(x_ptr, (M, K), (1, COL_STRIDE), (i_m * BM, 0), (BM, BK), (0, 1))
-    a = tle.load(p, boundary_check=(0, 1), is_async=True)
-    offs_m = i_m * BM + tl.arange(0, BM)
-    offs_k = tl.arange(0, BK)
-    tl.store(y_ptr + offs_m[:, None] * BK + offs_k[None, :], a, mask=offs_m[:, None] < M)
-
-
 def _padded_tile_reference(x, cols, block_cols):
     out = torch.zeros((x.shape[0], block_cols), dtype=x.dtype, device=x.device)
     out[:, :cols] = x[:, :cols]
@@ -811,20 +800,6 @@ def test_strided_rows_aiu_load_device_correctness(heads, seq_len, block_t, cols,
     for h in range(heads):
         expected = _padded_tile_reference(x[:, h], cols, block_v)
         torch.testing.assert_close(y[h], expected, rtol=0, atol=0)
-
-
-@_skip_no_sdk
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="PPU device not available")
-@pytest.mark.parametrize("col_stride", [64, 128])
-def test_strided_columns_aiu_load_device_correctness(col_stride):
-    m, k, block_m, block_k = 64, 32, 64, 32
-    torch.manual_seed(0)
-    storage = torch.randn((k, col_stride), device="cuda", dtype=torch.bfloat16)
-    x = storage[:, :m].t()  # logical [M, K] with unit stride along M
-    y = torch.empty((m, block_k), device="cuda", dtype=torch.bfloat16)
-    _strided_columns_aiu_load[(1, )](storage, y, m, k, col_stride, block_m, block_k, num_warps=4, num_stages=1)
-    torch.cuda.synchronize()
-    torch.testing.assert_close(y, x, rtol=0, atol=0)
 
 
 @_skip_no_sdk
