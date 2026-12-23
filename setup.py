@@ -506,7 +506,12 @@ class CMakeBuild(build_ext):
         # with an actionable message otherwise. Done here (build_ext) rather than at
         # import so non-build commands don't run the check.
         helper.check_pybind11_abi()
-        if active_backend not in ("ascend", "xpu", "spacemit", "evas"):
+        # enflame: the backend builds against its own LLVM toolchain and links no
+        # NVIDIA/AMD runtime component, so the CUDA toolkit archives (the only
+        # nvidia/amd artifacts this build fetches) are unused. Skip them instead of
+        # writing them into the shared ~/.triton cache, where concurrent builds on
+        # one host race on the same files.
+        if active_backend not in ("ascend", "xpu", "spacemit", "evas", "enflame"):
             download_and_copy_dependencies()
 
         try:
