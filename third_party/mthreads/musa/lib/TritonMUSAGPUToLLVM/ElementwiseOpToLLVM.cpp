@@ -10,7 +10,7 @@
 #include <algorithm>
 #ifdef __FLAGTREE_RLC_ENHANCE__
 #include <optional>
-#endif
+#endif // __FLAGTREE_RLC_ENHANCE__
 #include <type_traits>
 
 using namespace mlir;
@@ -596,7 +596,6 @@ lowerIntToFpVector(SourceOp op, const LLVMTypeConverter *typeConverter,
     outputs.push_back(b.extract_element(elemTy, outputVector, b.i32_val(i)));
   return outputs;
 }
-
 #endif // __FLAGTREE_RLC_ENHANCE__
 
 struct SIToFPOpConversion
@@ -624,7 +623,6 @@ struct SIToFPOpConversion
             op, this->getTypeConverter(), rewriter, elemTy, operands, loc))
       return *vector;
 #endif // __FLAGTREE_RLC_ENHANCE__
-
     // Pre-PH1 cannot select a bare bf16 cvt; detour through f32 explicitly.
     Type outElemTy = getElementType(op.getOut());
     if (enableVectorArithmetic && operands.size() >= 4 && outElemTy.isF32() &&
@@ -667,7 +665,6 @@ struct UIToFPOpConversion
     return {};
   }
 };
-
 #endif // __FLAGTREE_RLC_ENHANCE__
 
 struct FPToSIOpConversion

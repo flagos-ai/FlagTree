@@ -1,6 +1,28 @@
-// MThreads RLC pass. The enhanced implementation is guarded by
-// __FLAGTREE_RLC_ENHANCE__; fallback branches preserve the pre-FlagTree
-// MThreads implementation.
+/*
+ * Copyright 2018-2020 Philippe Tillet
+ * Copyright 2020-2022 OpenAI
+ * Copyright 2025-     FlagOS Contributors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining
+ * a copy of this software and associated documentation files
+ * (the "Software"), to deal in the Software without restriction,
+ * including without limitation the rights to use, copy, modify, merge,
+ * publish, distribute, sublicense, and/or sell copies of the Software,
+ * and to permit persons to whom the Software is furnished to do so,
+ * subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be
+ * included in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+ * IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ * CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+ * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+
 #ifdef __FLAGTREE_RLC_ENHANCE__
 #include "mlir/Analysis/DataFlow/IntegerRangeAnalysis.h"
 #endif // __FLAGTREE_RLC_ENHANCE__
@@ -353,7 +375,7 @@ private:
   Attribute getProposalEncoding(const Proposal &proposal, Value value) const;
   bool shouldAcceptProposal(const Proposal &proposal) const;
   int countConvertsRemovedByProposal(const Proposal &proposal) const;
-  int countAmplifiedScatterStores(const Proposal &proposal) const;
+  int countAmplifiedScatterAccesses(const Proposal &proposal) const;
   bool proposalCollapsesFastAxisParallelism(const Proposal &proposal) const;
   bool proposalDecoalescesContiguousStore(const Proposal &proposal) const;
   bool proposalTouchesReductionOrScan(const Proposal &proposal) const;
@@ -1657,16 +1679,18 @@ bool LayoutPropagation::proposalCollapsesFastAxisParallelism(
   return false;
 }
 
-// Count distinct stores whose retag raises per-thread contiguity beyond what
-// the real address pattern supports, turning each thread's single scattered
-// access into sizePerThread scattered ones.
-int LayoutPropagation::countAmplifiedScatterStores(
+// Count the extra per-thread scattered accesses added by retagging stores
+// whose addresses are not contiguous enough for the wider layout. A store
+// contributes its target per-thread contiguity: an spt=4 scatter retag turns
+// one scattered access per thread into four warp-strided scattered stores.
+int LayoutPropagation::countAmplifiedScatterAccesses(
     const Proposal &proposal) const {
-  llvm::SmallDenseSet<Operation *, 4> amplifiedStores;
+  llvm::SmallDenseSet<Operation *, 4> countedStores;
+  int amplifiedAccesses = 0;
   for (auto &it : proposal) {
     for (Operation *user : it.first.getUsers()) {
       auto storeOp = dyn_cast<StoreOp>(user);
-      if (!storeOp || amplifiedStores.contains(storeOp))
+      if (!storeOp || countedStores.contains(storeOp))
         continue;
       auto ptrType = dyn_cast<RankedTensorType>(storeOp.getPtr().getType());
       if (!ptrType || !ptrType.getEncoding())
@@ -1691,11 +1715,12 @@ int LayoutPropagation::countAmplifiedScatterStores(
                                            ptrType.getDimSize(order.front()));
         }
       }
-      if (int64_t(targetContig) > realContig)
-        amplifiedStores.insert(storeOp);
+      if (int64_t(targetContig) > realContig &&
+          countedStores.insert(storeOp).second)
+        amplifiedAccesses += static_cast<int>(targetContig);
     }
   }
-  return static_cast<int>(amplifiedStores.size());
+  return amplifiedAccesses;
 }
 
 // Complement of proposalAmplifiesScatterStore: reject a retag that widens a
@@ -2740,26 +2765,27 @@ bool LayoutPropagation::solveSmallComponents() {
       return false;
     if (proposalCollapsesFastAxisParallelism(proposal))
       return false;
-    int amplifiedScatterStores = countAmplifiedScatterStores(proposal);
+    int amplifiedScatterAccesses = countAmplifiedScatterAccesses(proposal);
     bool hasLoopResident = proposalHasLoopResidentValue(proposal);
     // A "weak" proposal removes a single one-shot convert outside any loop; its
     // layout ripple can cost more than it saves, so only loop-resident or
     // multi-convert components are admitted.
     bool isWeakProposal = removedConverts < 2 && !hasLoopResident;
     if (isWeakProposal &&
-        (restrictWeakStoreProposals || amplifiedScatterStores > 0))
+        (restrictWeakStoreProposals || amplifiedScatterAccesses > 0))
       return false;
-    // Outside loops, amplifying K scatter stores to remove <= K converts (e.g.
-    // two interleaved complex stores merged on a shared mask) is never
-    // amortized: every store pays global scatter amplification for one convert.
-    if (amplifiedScatterStores > 0 && !hasLoopResident &&
-        removedConverts <= amplifiedScatterStores)
+    // Outside loops, removing <= K converts while amplifying K scattered
+    // accesses (or even fewer converts than the widened per-thread width) is
+    // never amortized: the store pays the wider warp-strided access pattern on
+    // every element, while the convert is removed only once.
+    if (amplifiedScatterAccesses > 0 && !hasLoopResident &&
+        removedConverts <= amplifiedScatterAccesses)
       return false;
     // In a pure data-movement / elementwise kernel (no reduction/scan/atomic/
     // matmul), global memory traffic dominates even with SFU ops like cos/sin,
     // so amplifying a scatter store on a writeback tail is always a net loss.
     if (restrictWeakStoreProposals && memoryMovementOnly &&
-        amplifiedScatterStores > 0)
+        amplifiedScatterAccesses > 0)
       return false;
     // In a pure data-movement kernel a tt.join/tt.split radix butterfly has no
     // compute anchor to amortize a relayout; collapsing its bridging convert
