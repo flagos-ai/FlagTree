@@ -848,8 +848,8 @@ void init_triton_ir(py::module &&m) {
              self.walk(fn);
            });
 
-  py::class_<OwningModuleOp, ModuleOp>(
-      m, "_owning_module", py::module_local(), py::dynamic_attr());
+  py::class_<OwningModuleOp, ModuleOp>(m, "_owning_module", py::module_local(),
+                                       py::dynamic_attr());
 
   m.def("make_attr", [](const std::vector<int> &values, MLIRContext &context) {
     return mlir::cast<Attribute>(DenseIntElementsAttr::get(
@@ -866,7 +866,8 @@ void init_triton_ir(py::module &&m) {
             parseSourceFile<ModuleOp>(inputFilename, &context);
         if (!module)
           throw std::runtime_error("Parse MLIR file failed.");
-        return OwningModuleOp(module.release(), py::cast(&context, ret::reference));
+        return OwningModuleOp(module.release(),
+                              py::cast(&context, ret::reference));
       },
       ret::move);
 
