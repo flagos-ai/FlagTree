@@ -1723,8 +1723,8 @@ int LayoutPropagation::countAmplifiedScatterAccesses(
   return amplifiedAccesses;
 }
 
-// Complement of proposalAmplifiesScatterStore: reject a retag that widens a
-// contiguous (coalesced) store past what its alignment can vectorize, so the
+// Complement of the amplified-scatter check above: reject a retag that widens
+// a contiguous (coalesced) store past what its alignment can vectorize, so the
 // extra per-thread elements stay scalar and stride the warp apart. A genuine
 // scatter has no coalescing to lose and is left alone.
 bool LayoutPropagation::proposalDecoalescesContiguousStore(
@@ -2774,10 +2774,9 @@ bool LayoutPropagation::solveSmallComponents() {
     if (isWeakProposal &&
         (restrictWeakStoreProposals || amplifiedScatterAccesses > 0))
       return false;
-    // Outside loops, removing <= K converts while amplifying K scattered
-    // accesses (or even fewer converts than the widened per-thread width) is
-    // never amortized: the store pays the wider warp-strided access pattern on
-    // every element, while the convert is removed only once.
+    // Outside loops, a widened scatter store pays one warp-strided access per
+    // target element, while each convert is removed only once. Reject when the
+    // removed converts do not exceed the amplified scatter accesses.
     if (amplifiedScatterAccesses > 0 && !hasLoopResident &&
         removedConverts <= amplifiedScatterAccesses)
       return false;
