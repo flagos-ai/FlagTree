@@ -244,6 +244,7 @@ public:
 
 private:
   bool conflictsWithHardEncoding(Value value, Attribute encoding) const;
+  bool narrowsScanAxis(Value value, Attribute encoding) const;
   LayoutInfo *getOrCreateBackwardLayout(Value value);
   bool addBackwardEncoding(Value target, Attribute encoding);
   bool isCompatibleWithEncoding(Value value, Attribute encoding) const;
@@ -266,7 +267,8 @@ private:
   Attribute getProposalEncoding(const Proposal &proposal, Value value) const;
   bool shouldAcceptProposal(const Proposal &proposal) const;
   int countConvertsRemovedByProposal(const Proposal &proposal) const;
-  bool proposalAmplifiesScatterStore(const Proposal &proposal) const;
+  int countAmplifiedScatterStores(const Proposal &proposal) const;
+  bool proposalCollapsesFastAxisParallelism(const Proposal &proposal) const;
   bool proposalDecoalescesContiguousStore(const Proposal &proposal) const;
   bool proposalTouchesReductionOrScan(const Proposal &proposal) const;
   bool proposalDirectlyTouchesReductionOrScan(const Proposal &proposal) const;
@@ -585,6 +587,8 @@ void LayoutPropagation::setEncoding(ValueRange values, LayoutInfo &info,
         }
       }
       if (dstEncoding) {
+        if (enableEnhance && narrowsScanAxis(value, dstEncoding))
+          continue;
         auto &layoutInfo = layouts[value];
         // An encoding is derived only while every path to it is derived.
         if (layoutInfo.encodings.insert(dstEncoding)) {
@@ -773,8 +777,63 @@ static bool widensScalarLog(Value value, Attribute encoding) {
          dst.getSizePerThread()[0] == 2;
 }
 
+// Reject choosing or proposing a layout for a tt.scan that narrows
+// sizePerThread along the scan axis relative to the widest blocked candidate
+// already propagated to the scan (e.g. spt=[4] -> [1]). Shrinking
+// sizePerThread[axis] multiplies inter-thread warp-scan / shared-memory passes
+// and scalarizes upstream loads feeding the scan.
+bool LayoutPropagation::narrowsScanAxis(Value value, Attribute encoding) const {
+  auto scanOp = value.getDefiningOp<ScanOp>();
+  if (!scanOp)
+    return false;
+  auto dst = dyn_cast_or_null<BlockedEncodingAttr>(encoding);
+  if (!dst)
+    return false;
+  unsigned axis = scanOp.getAxis();
+  auto dstSpt = dst.getSizePerThread();
+  if (axis >= dstSpt.size())
+    return false;
+  unsigned maxSpt = 0;
+  if (auto src =
+          dyn_cast_or_null<BlockedEncodingAttr>(getTensorEncoding(value)))
+    if (axis < src.getSizePerThread().size())
+      maxSpt = std::max(maxSpt, src.getSizePerThread()[axis]);
+  if (auto it = layouts.find(value); it != layouts.end()) {
+    for (Attribute cand : it->second.encodings) {
+      if (auto blk = dyn_cast_or_null<BlockedEncodingAttr>(cand))
+        if (axis < blk.getSizePerThread().size())
+          maxSpt = std::max(maxSpt, blk.getSizePerThread()[axis]);
+    }
+  }
+  return dstSpt[axis] < maxSpt;
+}
+
+// MUSA LLVM lowers tensor-valued 64-bit integer div/rem inside scf.for into
+// inline bit-by-bit software division loops (udiv-do-while). Widening
+// sizePerThread across such a loop multiplies the intra-warp lane value span
+// (e.g. 32 -> 256), increasing software-division trip counts and warp
+// divergence even when a single post-loop convert_layout is removed.
+static bool loopContainsTensorI64DivRem(scf::ForOp forOp) {
+  bool found = false;
+  forOp.getBody()->walk([&](Operation *op) {
+    if (!isa<arith::DivSIOp, arith::DivUIOp, arith::RemSIOp, arith::RemUIOp>(
+            op))
+      return WalkResult::advance();
+    if (auto tensorTy =
+            dyn_cast<RankedTensorType>(op->getResult(0).getType())) {
+      if (tensorTy.getElementType().isInteger(64)) {
+        found = true;
+        return WalkResult::interrupt();
+      }
+    }
+    return WalkResult::advance();
+  });
+  return found;
+}
+
 bool LayoutPropagation::addBackwardEncoding(Value target, Attribute encoding) {
-  if (!encoding || conflictsWithHardEncoding(target, encoding))
+  if (!encoding || conflictsWithHardEncoding(target, encoding) ||
+      narrowsScanAxis(target, encoding))
     return false;
   LayoutInfo *entry = getOrCreateBackwardLayout(target);
   if (!entry)
@@ -802,7 +861,7 @@ bool LayoutPropagation::addSmallComponentEncoding(Value target,
 bool LayoutPropagation::addProposalValue(Proposal &proposal, Value target,
                                          Attribute encoding) const {
   if (conflictsWithHardEncoding(target, encoding) ||
-      widensScalarLog(target, encoding))
+      widensScalarLog(target, encoding) || narrowsScanAxis(target, encoding))
     return false;
   if (!encoding || !getTensorEncoding(target))
     return false;
@@ -884,6 +943,12 @@ bool LayoutPropagation::collectProducerClosure(Proposal &proposal, Value target,
   auto collectLoopCarried = [&](scf::ForOp forOp, unsigned resultNumber) {
     Value regionArg = forOp.getRegionIterArg(resultNumber);
     Value result = forOp.getResult(resultNumber);
+    if (auto resTy = dyn_cast<RankedTensorType>(result.getType())) {
+      if (getContigAlongMemoryOrder(resTy.cloneWithEncoding(encoding)) >
+              getContigAlongMemoryOrder(resTy) &&
+          loopContainsTensorI64DivRem(forOp))
+        return false;
+    }
     if (!addProposalValue(proposal, regionArg, encoding) ||
         !addProposalValue(proposal, result, encoding))
       return false;
@@ -943,15 +1008,23 @@ bool LayoutPropagation::collectProducerClosure(Proposal &proposal, Value target,
   }
 
   if (auto loadOp = dyn_cast<LoadOp>(defOp)) {
+    auto ptrType = dyn_cast<RankedTensorType>(loadOp.getPtr().getType());
+    auto resultType = dyn_cast<RankedTensorType>(loadOp.getType());
+    bool inLoop = defOp->getParentOfType<scf::ForOp>() != nullptr ||
+                  defOp->getParentOfType<scf::WhileOp>() != nullptr;
+    // On MUSA LLVM, widening a loop-resident scalar bf16 load (contig 1 -> >1)
+    // does not vectorize to v2bf16 when feeding bfloat162float; it emits serial
+    // 16-bit scalar loads while halving warp coalescing lanes. Reject such
+    // loop-resident bf16 widening while preserving fp16 vectorization.
+    if (inLoop && resultType && resultType.getElementType().isBF16() &&
+        getContigAlongMemoryOrder(resultType) == 1 &&
+        getContigAlongMemoryOrder(resultType.cloneWithEncoding(encoding)) > 1)
+      return false;
     // Retag an expensive (coalesced) load only when the new layout keeps its
     // global access pattern (same fastest dimension, no lost contiguity). An
     // access with no contiguity to preserve may reorder freely, but only
     // outside loops: reshaping a loop-resident scatter stream degrades it.
     if (isExpensiveLoadOrStore(defOp)) {
-      auto ptrType = dyn_cast<RankedTensorType>(loadOp.getPtr().getType());
-      auto resultType = dyn_cast<RankedTensorType>(loadOp.getType());
-      bool inLoop = defOp->getParentOfType<scf::ForOp>() != nullptr ||
-                    defOp->getParentOfType<scf::WhileOp>() != nullptr;
       if (!preservesWritebackMemoryAccess(ptrType, resultType, encoding,
                                           /*allowNarrowerContiguity=*/false) &&
           (inLoop ||
@@ -1258,44 +1331,11 @@ int LayoutPropagation::countConvertsRemovedByProposal(
   return removed;
 }
 
-// True if `value` is, within `depth` producer steps, just a copy of a coalesced
-// ("expensive") load: only converts, casts and cheap layout-preserving
-// elementwise ops ending at such a load, with no compute-bound work
-// (transcendental math or lane-mixing ops). Constants/splats/make_range are
-// neutral fan-in. The depth bound excludes deep reduction/scan networks.
-static bool isCoalescedLoadCopyValue(Value value, int depth) {
-  if (depth <= 0 || !isa<RankedTensorType>(value.getType()))
-    return false;
-  Operation *def = value.getDefiningOp();
-  if (!def)
-    return false;
-  if (isa<LoadOp>(def))
-    return isExpensiveLoadOrStore(def);
-  if (isa<ConvertLayoutOp>(def))
-    return isCoalescedLoadCopyValue(def->getOperand(0), depth - 1);
-  bool isCheapCopyOp =
-      (def->hasTrait<OpTrait::Elementwise>() || isa<BitcastOp>(def)) &&
-      def->getNumRegions() == 0 && !isExpensiveMathOp(def);
-  if (!isCheapCopyOp)
-    return false;
-  bool reachedLoad = false;
-  for (Value operand : def->getOperands()) {
-    if (!isa<RankedTensorType>(operand.getType()))
-      continue; // Scalar fan-in (e.g. a subtraction constant) is neutral.
-    Operation *operandDef = operand.getDefiningOp();
-    if (operandDef && isa<arith::ConstantOp, SplatOp, MakeRangeOp>(operandDef))
-      continue; // Broadcast of a scalar/iota is neutral, not real compute.
-    if (!isCoalescedLoadCopyValue(operand, depth - 1))
-      return false;
-    reachedLoad = true;
-  }
-  return reachedLoad;
-}
-
 // True if the function performs heavy on-chip compute (reduction, scan, atomic
 // or matmul). Such kernels are compute-bound, so collapsing converts on a
 // scatter store still pays off even when the store widens; a pure data-movement
-// kernel has no compute to amortize an amplified store against.
+// or elementwise kernel has no compute anchor to amortize an amplified store
+// against.
 static bool functionHasComputeAnchors(FuncOp funcOp) {
   bool hasCompute = false;
   funcOp.walk([&](Operation *op) {
@@ -1306,37 +1346,90 @@ static bool functionHasComputeAnchors(FuncOp funcOp) {
   return hasCompute;
 }
 
-// True if the proposal reaches at least one global store and every such store
-// writes only a coalesced-load copy (see isCoalescedLoadCopyValue). This marks
-// the memory-bound Load/Store passthrough, where amplifying a scatter store to
-// remove its bridging convert is a net loss.
-static bool proposalStoresOnlyLoadCopies(
-    const llvm::MapVector<Value, Attribute> &proposal) {
-  constexpr int kMaxLoadCopyDepth = 4;
-  bool sawStore = false;
-  for (auto &it : proposal) {
-    for (Operation *user : it.first.getUsers()) {
-      auto storeOp = dyn_cast<StoreOp>(user);
-      if (!storeOp)
-        continue;
-      sawStore = true;
-      if (!isCoalescedLoadCopyValue(storeOp.getValue(), kMaxLoadCopyDepth))
-        return false;
-    }
-  }
-  return sawStore;
+// Unwrap a blocked encoding directly or through a SliceEncodingAttr parent.
+static BlockedEncodingAttr unwrapBlockedEncoding(Attribute enc) {
+  if (auto blocked = dyn_cast_or_null<BlockedEncodingAttr>(enc))
+    return blocked;
+  if (auto slice = dyn_cast_or_null<SliceEncodingAttr>(enc))
+    return dyn_cast_or_null<BlockedEncodingAttr>(slice.getParent());
+  return {};
 }
 
-// A store retag that raises per-thread contiguity beyond what the real address
-// pattern supports does not widen the store; it turns each thread's single
-// scattered access into sizePerThread scattered ones. Only worth committing
-// when it collapses more than one convert (enforced by the caller).
-bool LayoutPropagation::proposalAmplifiesScatterStore(
+// True if switching a 2D+ blocked tensor (or a slice of one) from `baseEnc` to
+// `candEnc` either collapses warp/CTA thread distribution on the original
+// fastest axis down to a single thread (serializing the whole inner row/column
+// into registers, e.g. [2, 16] or [4, 8] or [1, 32] -> [32, 1]) or, on a true
+// multi-dimensional tile (>= 2 non-unit dims), strictly increases per-thread
+// register footprint by reducing active parallel threads.
+static bool collapsesFastAxisParallelism(RankedTensorType type,
+                                         Attribute baseEnc, Attribute candEnc) {
+  if (!type || !baseEnc || !candEnc || baseEnc == candEnc)
+    return false;
+  BlockedEncodingAttr base = unwrapBlockedEncoding(baseEnc);
+  BlockedEncodingAttr cand = unwrapBlockedEncoding(candEnc);
+  if (!base || !cand)
+    return false;
+  ArrayRef<unsigned> baseOrder = base.getOrder();
+  if (baseOrder.size() < 2 || cand.getThreadsPerWarp().size() < 2)
+    return false;
+  unsigned fastDim = baseOrder.front();
+  if (fastDim >= base.getThreadsPerWarp().size() ||
+      fastDim >= cand.getThreadsPerWarp().size())
+    return false;
+  int64_t baseThreads = int64_t(base.getThreadsPerWarp()[fastDim]) *
+                        base.getWarpsPerCTA()[fastDim];
+  int64_t candThreads = int64_t(cand.getThreadsPerWarp()[fastDim]) *
+                        cand.getWarpsPerCTA()[fastDim];
+  if (baseThreads > 1 && candThreads == 1)
+    return true;
+  // For genuine 2D+ tiles (at least two non-unit dimensions; excluding 1xN
+  // broadcast vectors such as addmv's 1x128 operand), reject increasing
+  // per-thread register footprint.
+  unsigned nonUnitDims = 0;
+  for (int64_t dim : type.getShape())
+    if (dim > 1)
+      ++nonUnitDims;
+  if (nonUnitDims >= 2 && isa<BlockedEncodingAttr>(baseEnc) &&
+      isa<BlockedEncodingAttr>(candEnc) &&
+      getTotalElemsPerThread(type.cloneWithEncoding(candEnc)) >
+          getTotalElemsPerThread(type.cloneWithEncoding(baseEnc)))
+    return true;
+  return false;
+}
+
+bool LayoutPropagation::proposalCollapsesFastAxisParallelism(
     const Proposal &proposal) const {
+  for (auto &it : proposal) {
+    auto tensorType = dyn_cast<RankedTensorType>(it.first.getType());
+    if (!tensorType)
+      continue;
+    Attribute candEnc = it.second;
+    if (collapsesFastAxisParallelism(tensorType, tensorType.getEncoding(),
+                                     candEnc))
+      return true;
+    if (auto layoutIt = layouts.find(it.first); layoutIt != layouts.end()) {
+      for (Attribute baseEnc : layoutIt->second.encodings) {
+        if (layoutIt->second.derivedEncodings.contains(baseEnc))
+          continue;
+        if (collapsesFastAxisParallelism(tensorType, baseEnc, candEnc))
+          return true;
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+// Count distinct stores whose retag raises per-thread contiguity beyond what
+// the real address pattern supports, turning each thread's single scattered
+// access into sizePerThread scattered ones.
+int LayoutPropagation::countAmplifiedScatterStores(
+    const Proposal &proposal) const {
+  llvm::SmallDenseSet<Operation *, 4> amplifiedStores;
   for (auto &it : proposal) {
     for (Operation *user : it.first.getUsers()) {
       auto storeOp = dyn_cast<StoreOp>(user);
-      if (!storeOp)
+      if (!storeOp || amplifiedStores.contains(storeOp))
         continue;
       auto ptrType = dyn_cast<RankedTensorType>(storeOp.getPtr().getType());
       if (!ptrType || !ptrType.getEncoding())
@@ -1362,10 +1455,10 @@ bool LayoutPropagation::proposalAmplifiesScatterStore(
         }
       }
       if (int64_t(targetContig) > realContig)
-        return true;
+        amplifiedStores.insert(storeOp);
     }
   }
-  return false;
+  return static_cast<int>(amplifiedStores.size());
 }
 
 // Complement of proposalAmplifiesScatterStore: reject a retag that widens a
@@ -1857,14 +1950,42 @@ static bool producerConeWidensScalarLog(Value value, Attribute encoding,
   return false;
 }
 
-static bool isBackwardPropagationSeedCandidate(ConvertLayoutOp cvtOp) {
+// Reject widening a 1D scalar producer chain (sizePerThread 1->N) for a masked
+// bf16 store whose pointer/mask alignment prevents MUSA vectorization (leaving
+// scalar align-2 bfloat stores with uncoalesced stride-N writes across lanes,
+// e.g. unaligned exponential_). Vectorizable bf16 RNG stores (width >= N, such
+// as alpha_dropout/bernoulli_/rand) are unaffected.
+static bool
+isScalarizedBf16WideningStore(StoreOp store, Attribute srcEnc, Attribute dstEnc,
+                              ModuleAxisInfoAnalysis *axisInfoAnalysis) {
+  if (!axisInfoAnalysis || !store || !store.getMask())
+    return false;
+  auto srcBlocked = dyn_cast_or_null<BlockedEncodingAttr>(srcEnc);
+  auto dstBlocked = dyn_cast_or_null<BlockedEncodingAttr>(dstEnc);
+  if (!srcBlocked || !dstBlocked || srcBlocked.getSizePerThread().size() != 1 ||
+      dstBlocked.getSizePerThread().size() != 1 ||
+      srcBlocked.getSizePerThread()[0] != 1 ||
+      dstBlocked.getSizePerThread()[0] <= 1)
+    return false;
+  auto storedTy = dyn_cast<RankedTensorType>(store.getValue().getType());
+  if (!storedTy || !storedTy.getElementType().isBF16())
+    return false;
+  unsigned targetVec = static_cast<unsigned>(dstBlocked.getSizePerThread()[0]);
+  unsigned width = axisInfoAnalysis->getAlignment(store.getPtr());
+  width = std::min(width, axisInfoAnalysis->getMaskAlignment(store.getMask()));
+  return width < targetVec;
+}
+
+static bool isBackwardPropagationSeedCandidate(
+    ConvertLayoutOp cvtOp, ModuleAxisInfoAnalysis *axisInfoAnalysis = nullptr) {
   if (isInsideStructuredControlFlow(cvtOp))
     return false;
 
   Attribute srcEncoding = getTensorEncoding(cvtOp.getSrc());
   Attribute dstEncoding = getTensorEncoding(cvtOp.getResult());
-  if (!isa_and_nonnull<BlockedEncodingAttr>(srcEncoding) ||
-      !isa_and_nonnull<BlockedEncodingAttr>(dstEncoding))
+  auto srcBlocked = dyn_cast_or_null<BlockedEncodingAttr>(srcEncoding);
+  auto dstBlocked = dyn_cast_or_null<BlockedEncodingAttr>(dstEncoding);
+  if (!srcBlocked || !dstBlocked)
     return false;
   if (isSliceEncoding(srcEncoding) || isSliceEncoding(dstEncoding))
     return false;
@@ -1882,6 +2003,9 @@ static bool isBackwardPropagationSeedCandidate(ConvertLayoutOp cvtOp) {
       if (auto cvt = stored.getDefiningOp<ConvertLayoutOp>())
         stored = cvt.getSrc();
       if (producerConeWidensScalarLog(stored, dstEncoding))
+        return false;
+      if (isScalarizedBf16WideningStore(store, srcEncoding, dstEncoding,
+                                        axisInfoAnalysis))
         return false;
       break;
     }
@@ -1942,10 +2066,12 @@ bool LayoutPropagation::propagateLayoutBackward() {
     return false;
 
   SmallVector<Value> queue;
+  const bool memoryMovementOnly = !functionHasComputeAnchors(funcOp);
   funcOp.walk([&](ConvertLayoutOp cvtOp) {
     if (isExplicitLayoutConversion(cvtOp))
       return;
-    if (!isBackwardPropagationSeedCandidate(cvtOp))
+    if (!isBackwardPropagationSeedCandidate(
+            cvtOp, memoryMovementOnly ? axisInfoAnalysis : nullptr))
       return;
 
     Attribute srcEnc = getTensorEncoding(cvtOp.getSrc());
@@ -2244,13 +2370,17 @@ static int64_t getStoreThreadParallelism(RankedTensorType type) {
 }
 
 // A store retag only helps when the target layout still coalesces the write.
-// Two failure modes are rejected:
+// Three failure modes are rejected:
 //   1. The fastest memory dimension collapses to a single element (e.g. a
 //      reduction result written as an Nx1 tensor gains no coalescing).
 //   2. A store with a degenerate (size-1) dimension whose target spreads it
 //      across fewer cooperating threads than the address's own layout (a
-//      per-row scalar side output). Non-degenerate stores are real
-//      vectors/matrices and left to the cost model.
+//      per-row scalar side output).
+//   3. Any store whose target reduces active thread parallelism without
+//      increasing per-thread contiguity along the fastest memory dimension
+//      (e.g. a 1D vector store retagged from a full blocked layout onto a
+//      replicated SliceEncodingAttr, serializing N× more scalar stores per
+//      active lane while leaving sibling lanes masked off).
 static bool storeRetagCoalesces(RankedTensorType ptrType,
                                 Attribute targetEncoding) {
   if (!ptrType || !targetEncoding)
@@ -2261,12 +2391,11 @@ static bool storeRetagCoalesces(RankedTensorType ptrType,
     return false;
   if (ptrType.getDimSize(order.front()) <= 1)
     return false;
-  // Failure mode 2 (see above): the parallelism check only guards stores with a
-  // size-1 degenerate dimension; real vector/matrix stores are left to the cost
-  // model.
   bool hasDegenerateDim = llvm::is_contained(ptrType.getShape(), 1);
-  if (hasDegenerateDim && getStoreThreadParallelism(targetType) <
-                              getStoreThreadParallelism(ptrType))
+  if (getStoreThreadParallelism(targetType) <
+          getStoreThreadParallelism(ptrType) &&
+      (hasDegenerateDim || getContigAlongMemoryOrder(targetType) <=
+                               getContigAlongMemoryOrder(ptrType)))
     return false;
   return true;
 }
@@ -2355,6 +2484,30 @@ bool LayoutPropagation::solveSmallComponents() {
         return false;
       };
 
+  auto proposalWidensScalarizedBf16Store = [&](const Proposal &proposal) {
+    if (!memoryMovementOnly || !axisInfoAnalysis)
+      return false;
+    for (auto &it : proposal) {
+      Attribute srcEnc = getTensorEncoding(it.first);
+      for (Operation *user : it.first.getUsers()) {
+        if (auto store = dyn_cast<StoreOp>(user)) {
+          if (isScalarizedBf16WideningStore(store, srcEnc, it.second,
+                                            axisInfoAnalysis))
+            return true;
+        } else if (auto cvt = dyn_cast<ConvertLayoutOp>(user)) {
+          for (Operation *cvtUser : cvt.getResult().getUsers()) {
+            if (auto store = dyn_cast<StoreOp>(cvtUser)) {
+              if (isScalarizedBf16WideningStore(store, srcEnc, it.second,
+                                                axisInfoAnalysis))
+                return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  };
+
   auto commitIfProfitable = [&](Proposal &proposal, bool requireBenefit,
                                 bool rejectReachableReductionOrScan = true,
                                 bool restrictWeakStoreProposals = false) {
@@ -2362,25 +2515,33 @@ bool LayoutPropagation::solveSmallComponents() {
       return false;
     if (proposalChangesUnsupportedIntToFpContiguity(proposal))
       return false;
+    if (proposalWidensScalarizedBf16Store(proposal))
+      return false;
     int removedConverts = countConvertsRemovedByProposal(proposal);
     if (removedConverts == 0)
       return false;
+    if (proposalCollapsesFastAxisParallelism(proposal))
+      return false;
+    int amplifiedScatterStores = countAmplifiedScatterStores(proposal);
+    bool hasLoopResident = proposalHasLoopResidentValue(proposal);
     // A "weak" proposal removes a single one-shot convert outside any loop; its
     // layout ripple can cost more than it saves, so only loop-resident or
     // multi-convert components are admitted.
-    bool isWeakProposal =
-        removedConverts < 2 && !proposalHasLoopResidentValue(proposal);
+    bool isWeakProposal = removedConverts < 2 && !hasLoopResident;
     if (isWeakProposal &&
-        (restrictWeakStoreProposals || proposalAmplifiesScatterStore(proposal)))
+        (restrictWeakStoreProposals || amplifiedScatterStores > 0))
       return false;
-    // In a pure data-movement kernel, amplifying a scatter store to remove a
-    // convert is a loss when the stored value is only a copy of a coalesced
-    // load (the bridging convert is an on-chip reshuffle cheaper than the
-    // amplified global store). Compute kernels are excluded by the two
-    // predicates.
+    // Outside loops, amplifying K scatter stores to remove <= K converts (e.g.
+    // two interleaved complex stores merged on a shared mask) is never
+    // amortized: every store pays global scatter amplification for one convert.
+    if (amplifiedScatterStores > 0 && !hasLoopResident &&
+        removedConverts <= amplifiedScatterStores)
+      return false;
+    // In a pure data-movement / elementwise kernel (no reduction/scan/atomic/
+    // matmul), global memory traffic dominates even with SFU ops like cos/sin,
+    // so amplifying a scatter store on a writeback tail is always a net loss.
     if (restrictWeakStoreProposals && memoryMovementOnly &&
-        proposalAmplifiesScatterStore(proposal) &&
-        proposalStoresOnlyLoadCopies(proposal))
+        amplifiedScatterStores > 0)
       return false;
     // In a pure data-movement kernel a tt.join/tt.split radix butterfly has no
     // compute anchor to amortize a relayout; collapsing its bridging convert
@@ -2602,12 +2763,12 @@ bool LayoutPropagation::solveSmallComponents() {
     if (!hasSingleUse(src))
       return false;
     // An MMA-derived slice may replicate the value across warps with many
-    // elements per thread. Committing a loop-resident chain onto it trades the
-    // convert's smem broadcast for a far larger per-iteration register/load
-    // footprint; bound it like the duplicable-load path does.
-    if (isMmaSliceEncoding(targetEncoding) &&
-        (cvtOp->getParentOfType<scf::ForOp>() ||
-         cvtOp->getParentOfType<scf::WhileOp>())) {
+    // elements per thread (e.g. a 128-element epilogue bias replicated to 16
+    // scalar loads/thread on a 256-register SQMMA kernel). Cap the replicated
+    // per-thread footprint (256 bits inside loops, 128 bits outside loops).
+    if (isMmaSliceEncoding(targetEncoding)) {
+      bool inLoop = cvtOp->getParentOfType<scf::ForOp>() != nullptr ||
+                    cvtOp->getParentOfType<scf::WhileOp>() != nullptr;
       auto resultType = cast<RankedTensorType>(result.getType());
       Type elementType = resultType.getElementType();
       int64_t elementBits =
@@ -2615,7 +2776,7 @@ bool LayoutPropagation::solveSmallComponents() {
       if (int64_t(getTotalElemsPerThread(
               resultType.cloneWithEncoding(targetEncoding))) *
               elementBits >
-          256)
+          (inLoop ? 256 : 128))
         return false;
     }
     // Only solve for final layout boundaries: if the result flows into another
@@ -3197,6 +3358,12 @@ void LayoutPropagation::resolveConflictsByComponent(
           priceAssignment([&](Value v) { return resolved.lookup(v); });
       Attribute best;
       for (Attribute enc : shared) {
+        bool collapsesAxis = llvm::any_of(members, [&](Value m) {
+          return collapsesFastAxisParallelism(
+              dyn_cast<RankedTensorType>(m.getType()), resolved.lookup(m), enc);
+        });
+        if (collapsesAxis)
+          continue;
         auto cost = priceAssignment([&](Value) { return enc; });
         bool better = adjacentToMoved ? cost.total < bestCost.total
                                       : cost.inLoop < bestCost.inLoop &&
@@ -3302,6 +3469,8 @@ void LayoutPropagation::resolveConflicts() {
 
     SmallVector<std::pair<Attribute, int64_t>> candidateCosts;
     for (Attribute enc : info.encodings) {
+      if (narrowsScanAxis(value, enc))
+        continue;
       int64_t cost = getDefiningOpConversionCost(value, enc);
 
       for (OpOperand &use : value.getUses())
@@ -3319,25 +3488,36 @@ void LayoutPropagation::resolveConflicts() {
       if (cost == minCost)
         tied.push_back(enc);
 
-    // On a cost tie there is no concrete benefit in changing the layout, so
-    // prefer the value's current encoding to keep the rewritten IR identical
-    // to the original. Only fall back to the legacy preference when the
-    // current encoding is not among the tied candidates.
+    // On a cost tie there is no concrete benefit in deviating from the OFF
+    // baseline: backward-created values keep their original IR encoding, while
+    // forward-propagated values keep the legacy forward-pass preference so a
+    // 0-vs-0 tie cannot revert forward propagation back to an uncoalesced
+    // default layout (e.g. bitonic sort sizePerThread=[8] -> [1]).
     Attribute bestEncoding = tied[0];
     if (tied.size() > 1) {
-      if (Attribute currentEncoding = getTensorEncoding(value);
-          currentEncoding && llvm::is_contained(tied, currentEncoding)) {
-        bestEncoding = currentEncoding;
+      if (backwardCreatedValues.contains(value)) {
+        if (Attribute currentEncoding = getTensorEncoding(value);
+            currentEncoding && llvm::is_contained(tied, currentEncoding))
+          bestEncoding = currentEncoding;
       } else {
+        SmallVector<Attribute> legacy;
+        for (Attribute e : info.encodings)
+          if (!info.derivedEncodings.contains(e))
+            legacy.push_back(e);
+        if (legacy.empty())
+          legacy.assign(info.encodings.begin(), info.encodings.end());
+        Attribute legacyEncoding = legacy.front();
         bool isLoadOrStore =
             defOp && isa<LoadOp, StoreOp, AtomicRMWOp, AtomicCASOp>(defOp);
-        for (Attribute e : tied) {
+        for (Attribute e : legacy) {
           if ((isLoadOrStore && isa<BlockedEncodingAttr>(e)) ||
               (!isLoadOrStore && isa<MmaEncodingTrait>(e))) {
-            bestEncoding = e;
+            legacyEncoding = e;
             break;
           }
         }
+        if (llvm::is_contained(tied, legacyEncoding))
+          bestEncoding = legacyEncoding;
       }
     }
     info.encodings.clear();
@@ -3931,15 +4111,16 @@ static bool isDuplicableLoadInEncoding(Operation *op, Attribute encoding,
     return false;
 
   // The consumer encoding may replicate the value across warps with many
-  // elements per thread. A loop-resident load pays that footprint every
-  // iteration (where the convert's smem broadcast is cheaper), so cap it.
+  // elements per thread. Cap that replicated footprint inside loops (256 bits)
+  // and for straight-line MMA-slice targets (128 bits, avoiding 16x scalar
+  // bias-load replication on register-bound SQMMA epilogues).
   bool inLoop = op->getParentOfType<scf::ForOp>() != nullptr ||
                 op->getParentOfType<scf::WhileOp>() != nullptr;
-  if (inLoop) {
+  if (inLoop || isMmaSliceEncoding(encoding)) {
     auto targetType = resultType.cloneWithEncoding(encoding);
     if (int64_t(getTotalElemsPerThread(targetType)) *
             elementType.getIntOrFloatBitWidth() >
-        256)
+        (inLoop ? 256 : 128))
       return false;
   }
 
@@ -4681,6 +4862,51 @@ bool LayoutRematerialization::rematerializeWritebackLayout(
   if (maskOperand &&
       !collectWritebackOperandSlice(*maskOperand, maskSlice, maskLayout))
     return false;
+
+  // Outside loops, reject rematerializing a writeback address/mask chain when
+  // it would duplicate shared expensive integer div/rem coordinate arithmetic
+  // that must remain alive for other users (e.g. conv2d spatial index math
+  // shared with the input-loop load). Replacing a single-use chain in place is
+  // still admitted.
+  bool writebackInLoop =
+      writebackOp->getParentOfType<scf::ForOp>() != nullptr ||
+      writebackOp->getParentOfType<scf::WhileOp>() != nullptr;
+  if (!writebackInLoop) {
+    SetVector<Operation *> sliceOps;
+    for (Value v : ptrSlice)
+      if (Operation *def = v.getDefiningOp())
+        sliceOps.insert(def);
+    for (Value v : maskSlice)
+      if (Operation *def = v.getDefiningOp())
+        sliceOps.insert(def);
+    DenseMap<Operation *, bool> isSingleUseMemo;
+    std::function<bool(Operation *)> isSliceExclusive =
+        [&](Operation *op) -> bool {
+      if (auto it = isSingleUseMemo.find(op); it != isSingleUseMemo.end())
+        return it->second;
+      bool exclusive = true;
+      for (Value res : op->getResults()) {
+        for (Operation *user : res.getUsers()) {
+          if (user == writebackOp)
+            continue;
+          if (!sliceOps.contains(user) || !isSliceExclusive(user)) {
+            exclusive = false;
+            break;
+          }
+        }
+        if (!exclusive)
+          break;
+      }
+      isSingleUseMemo[op] = exclusive;
+      return exclusive;
+    };
+    for (Operation *op : sliceOps) {
+      if (isa<arith::DivSIOp, arith::DivUIOp, arith::RemSIOp, arith::RemUIOp>(
+              op) &&
+          !isSliceExclusive(op))
+        return false;
+    }
+  }
 
   // All checks passed: commit. Insert a temporary convert on each address/mask
   // operand, then reuse the existing slice-rewrite machinery to push the
@@ -5985,13 +6211,152 @@ public:
 
   void runOnOperation() override {
     ModuleOp m = getOperation();
-    if (!(enableRlcEnhance && trySingleWriteback(m)) &&
-        failed(runRlc(m, enableRlcEnhance))) {
+    if (!enableRlcEnhance) {
+      if (failed(runRlc(m, /*enhance=*/false)))
+        signalPassFailure();
+      return;
+    }
+    if (trySingleWriteback(m)) {
+      factorContiguousStoreAddresses(m);
+      return;
+    }
+    OwningOpRef<ModuleOp> preSnapshot(cast<ModuleOp>(m->clone()));
+    if (failed(runRlc(m, /*enhance=*/true))) {
       signalPassFailure();
       return;
     }
-    if (enableRlcEnhance)
-      factorContiguousStoreAddresses(m);
+    struct ConvertStats {
+      int64_t count = 0;
+      int64_t totalBytes = 0;
+      int64_t maxBytes = 0;
+    };
+    // Measure effective converts after accounting for single-use StoreOp and
+    // unused-result AtomicRMWOp pointer bridges whose ptr/value/mask all
+    // convert from the same source encoding (directly or through a single-use
+    // unary elementwise op such as arith.extf); MUSA SelectEncodingsPass folds
+    // the entire memory op back to that source encoding, canceling all
+    // participating converts to zero.
+    auto measureEffectiveConverts = [](ModuleOp mod) {
+      DenseSet<Operation *> foldedBySelectEncodings;
+      auto checkPointerBridgeSink = [&](Operation *memOp, Value ptr,
+                                        Value value, Value mask) {
+        if (memOp->hasAttr("tle.memory_encoding") ||
+            memOp->hasAttr("tle.result_encoding"))
+          return;
+        auto ptrCvt = ptr.getDefiningOp<ConvertLayoutOp>();
+        if (!ptrCvt || ptrCvt->hasAttr("tle.explicit_encoding") ||
+            !ptrCvt.getResult().hasOneUse())
+          return;
+        auto srcPtrTy = dyn_cast<RankedTensorType>(ptrCvt.getSrc().getType());
+        auto dstPtrTy = dyn_cast<RankedTensorType>(ptrCvt.getType());
+        if (!srcPtrTy || !dstPtrTy ||
+            !isa<PointerType>(srcPtrTy.getElementType()) ||
+            !isa<PointerType>(dstPtrTy.getElementType()))
+          return;
+        Attribute srcEnc = srcPtrTy.getEncoding();
+        Attribute dstEnc = dstPtrTy.getEncoding();
+        SmallVector<Operation *, 3> group = {ptrCvt};
+        auto checkOperand = [&](Value v) -> bool {
+          if (!v)
+            return true;
+          auto ty = dyn_cast<RankedTensorType>(v.getType());
+          if (!ty)
+            return true;
+          if (ty.getEncoding() == srcEnc)
+            return true;
+          if (ty.getEncoding() != dstEnc)
+            return false;
+          if (Operation *def = v.getDefiningOp();
+              def &&
+              (def->hasTrait<OpTrait::ConstantLike>() || isa<SplatOp>(def)))
+            return true;
+          Value cur = v;
+          if (Operation *def = cur.getDefiningOp();
+              def && !isa<ConvertLayoutOp>(def) && def->getNumOperands() == 1 &&
+              def->getNumResults() == 1 &&
+              def->hasTrait<OpTrait::Elementwise>() &&
+              isMemoryEffectFree(def) && cur.hasOneUse()) {
+            cur = def->getOperand(0);
+          }
+          auto cvt = cur.getDefiningOp<ConvertLayoutOp>();
+          if (!cvt || cvt->hasAttr("tle.explicit_encoding") ||
+              !cvt.getResult().hasOneUse())
+            return false;
+          auto cSrcTy = dyn_cast<RankedTensorType>(cvt.getSrc().getType());
+          auto cDstTy = dyn_cast<RankedTensorType>(cvt.getType());
+          if (!cSrcTy || !cDstTy || cSrcTy.getEncoding() != srcEnc ||
+              cDstTy.getEncoding() != dstEnc)
+            return false;
+          group.push_back(cvt);
+          return true;
+        };
+        if (checkOperand(value) && checkOperand(mask)) {
+          for (Operation *op : group)
+            foldedBySelectEncodings.insert(op);
+        }
+      };
+      mod.walk([&](StoreOp store) {
+        checkPointerBridgeSink(store, store.getPtr(), store.getValue(),
+                               store.getMask());
+      });
+      mod.walk([&](AtomicRMWOp atomic) {
+        if (!atomic.getResult().use_empty())
+          return;
+        checkPointerBridgeSink(atomic, atomic.getPtr(), atomic.getVal(),
+                               atomic.getMask());
+      });
+
+      ConvertStats stats;
+      mod.walk([&](ConvertLayoutOp cvt) {
+        if (foldedBySelectEncodings.contains(cvt))
+          return;
+        ++stats.count;
+        if (auto ty = dyn_cast<RankedTensorType>(cvt.getType())) {
+          Type elemTy = ty.getElementType();
+          int64_t elemBytes =
+              elemTy.isIntOrFloat()
+                  ? std::max<int64_t>(1,
+                                      (elemTy.getIntOrFloatBitWidth() + 7) / 8)
+                  : 8;
+          int64_t bytes = ty.getNumElements() * elemBytes;
+          stats.totalBytes += bytes;
+          stats.maxBytes = std::max(stats.maxBytes, bytes);
+        }
+      });
+      return stats;
+    };
+
+    auto restoreModule = [](ModuleOp dst, ModuleOp src) {
+      dst.getBodyRegion().takeBody(src.getBodyRegion());
+      dst->setAttrs(src->getAttrDictionary());
+    };
+
+    ConvertStats preStats = measureEffectiveConverts(*preSnapshot);
+    ConvertStats onStats = measureEffectiveConverts(m);
+    if (onStats.count > 0) {
+      // Keep an unmodified clone of the pass input to enforce strict
+      // self-monotonicity: an invocation of RemoveLayoutConversions must never
+      // emit more effective converts than its own input IR.
+      OwningOpRef<ModuleOp> origInput(cast<ModuleOp>((*preSnapshot)->clone()));
+      bool offOk = succeeded(runRlc(*preSnapshot, /*enhance=*/false));
+      ConvertStats offStats =
+          offOk ? measureEffectiveConverts(*preSnapshot) : preStats;
+      // Revert if effective convert count increased over baseline OFF or over
+      // the pass's own input, or if pushing converts across a broadcast
+      // inflated total/peak scratch volume (>2x total bytes and larger peak).
+      bool smemVolumeBlowup = offOk &&
+                              onStats.totalBytes > offStats.totalBytes * 2 &&
+                              onStats.maxBytes > offStats.maxBytes;
+      if ((offOk && (onStats.count > offStats.count || smemVolumeBlowup)) ||
+          onStats.count > preStats.count) {
+        if (offOk && offStats.count <= preStats.count)
+          restoreModule(m, *preSnapshot);
+        else
+          restoreModule(m, *origInput);
+        return;
+      }
+    }
+    factorContiguousStoreAddresses(m);
   }
 
   bool trySingleWriteback(ModuleOp module) {
