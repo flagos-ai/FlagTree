@@ -167,4 +167,22 @@ def TritonPPUTleZeroPadDescriptorCopies : Pass<"tritonppu-tle-zero-pad-descripto
                            "mlir::triton::TritonDialect"];
 }
 
+def TritonPPUAIURowStrideDispatchPass : Pass<"tritonppu-aiu-row-stride-dispatch", "mlir::ModuleOp"> {
+  let summary = "Duplicate kernels for dense and generic run-time AIU row strides";
+
+  let description = [{
+    For kernel functions whose AIU copies have a run-time row stride compared
+    with a kernel argument, keeps the original kernel as the dense fast path
+    (the stride operand is replaced by the row length) and clones the original
+    as a generic kernel that keeps the run-time checks and thread fallback.
+    The dispatch metadata records the generic symbol and the argument
+    equality checks for the host launcher.
+  }];
+
+  let dependentDialects = ["mlir::arith::ArithDialect",
+                           "mlir::triton::TritonDialect",
+                           "mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::ppu_gpu::TritonPPUGPUDialect"];
+}
+
 #endif

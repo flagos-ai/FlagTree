@@ -29,6 +29,7 @@ from triton import knobs
 
 from dataclasses import dataclass
 import functools
+import json
 from typing import Any, Dict, Tuple, Optional
 from types import ModuleType
 import hashlib
@@ -574,6 +575,8 @@ class PPUBackend(BaseBackend):
             # Call ConcurrencySanitizerPass here, before allocating global scratch memory but after allocating tensor and shared
             passes.ttgpuir.add_concurrency_sanitizer(pm)
         passes.ttgpuir.add_allocate_global_scratch_memory(pm)
+        # Run after global scratch allocation, which expects a single kernel.
+        ppu.passes.ttppugpuir.add_aiu_row_stride_dispatch(pm)
         if tle is not None:
             # Inline TLE DSL regions before TritonGPU->LLVM lowering so no
             # tle.dsl_region op survives into the conversion pipeline.
@@ -601,6 +604,10 @@ class PPUBackend(BaseBackend):
             PPUBackend.instrumentation.patch("llvmir_to_llvm", pm, mod.context)
 
         pm.run(mod, 'make_llir')
+        dispatch_json = mod.get_str_attr("ppu.aiu.dispatch")
+        if dispatch_json:
+            dispatch_map = json.loads(dispatch_json)
+            metadata["ppu_aiu_dispatch_map"] = dispatch_map
 
         if knobs.compilation.dump_ir_extract_di_local_variables:
             # comments below on why separate it
@@ -655,6 +662,9 @@ class PPUBackend(BaseBackend):
         metadata["profile_scratch_align"] = src.get_int_attr("ttg.profile_scratch_memory_alignment") or 1
         ret = str(llvm_mod)
         metadata["name"] = llir_get_kernel_name(ret)
+        dispatch_map = metadata.pop("ppu_aiu_dispatch_map", None)
+        if dispatch_map and metadata["name"] in dispatch_map:
+            metadata["ppu_aiu_dispatch"] = dispatch_map[metadata["name"]]
         del llvm_mod
         del context
         return ret

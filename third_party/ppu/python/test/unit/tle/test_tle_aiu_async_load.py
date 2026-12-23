@@ -780,6 +780,20 @@ def test_runtime_row_stride_selects_aiu_form_at_run_time():
 
 
 @_skip_no_sdk
+def test_runtime_row_stride_dispatches_dense_fast_kernel():
+    compiled = _compile_through_llir(_runtime_stride_aiu_load,
+                                     {"x_ptr": "*bf16", "y_ptr": "*bf16", "T": "i32", "V": "i32", "stride_t": "i32"},
+                                     {"BT": 64, "BV": 128})
+    assert getattr(compiled.metadata, "ppu_aiu_dispatch", None) == {
+        "generic": "_runtime_stride_aiu_load__generic",
+        "checks": [[4, 3]],
+    }
+    llir = compiled.asm["llir"]
+    assert "define ptx_kernel void @_runtime_stride_aiu_load(" in llir
+    assert "define ptx_kernel void @_runtime_stride_aiu_load__generic(" in llir
+
+
+@_skip_no_sdk
 @pytest.mark.parametrize("row_stride,row_length,check_columns,promoted", [
     (192, 128, True, False),  # zero filling past column 128 needs a stride that is a multiple of 128
     (192, 128, False, True),
