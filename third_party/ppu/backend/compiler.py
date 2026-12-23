@@ -259,9 +259,16 @@ class HGGCOptions:
     # conservative predicates, so non-AIU dots are never rewritten.
     dot_k_chunk: int = 0   # 0 = off; otherwise the chunk width C (K % C == 0)
     dot_b_inline: bool = False  # False = off
-    # Per-kernel override for the MMA warp tile, "" = off (heuristic), else a
-    # comma pair "M,N" applied to every eligible dot (flash_mla uses "4,4").
-    dot_mma_warps: str = ""
+    # Opt-in promotion of the standard TLE shared copy to an AIU bulk copy
+    # (default off: a kernel only pays for it when it asks).
+    # tritonppu-auto-aiu-shared rewrites the
+    #   tle.gpu.alloc(scope = smem) / tle.gpu.copy(..., is_async = True) /
+    #   buf.load()
+    # trio into a #ppu_aiu_shared tile filled by a vmem.aiu transfer, so a
+    # kernel written with nothing but standard TLE reaches the AIU dot-operand
+    # path the SplitDotKChunk / InlineDotOp switches build on. Copies the AIU
+    # cannot legally serve are left untouched.
+    auto_aiu_shared: bool = False  # False = off
 
     def __post_init__(self):
         # begin flagtree pipeline enhance
@@ -272,12 +279,9 @@ class HGGCOptions:
         if self.dot_k_chunk < 0:
             raise ValueError(f"dot_k_chunk must be >= 0 (0 = off), "
                              f"got {self.dot_k_chunk!r}")
-        if self.dot_mma_warps:
-            parts = self.dot_mma_warps.split(",")
-            if (len(parts) != 2 or any(not p.strip().isdigit() or int(p) <= 0
-                                       for p in parts)):
-                raise ValueError(f"dot_mma_warps must be '' or 'M,N' with "
-                                 f"positive ints, got {self.dot_mma_warps!r}")
+        if not isinstance(self.auto_aiu_shared, bool):
+            raise ValueError(f"auto_aiu_shared must be a bool "
+                             f"(False = off), got {self.auto_aiu_shared!r}")
         default_libdir = Path(__file__).parent / 'lib'
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
         if not extern_libs.get('libdevice', None):
@@ -448,18 +452,18 @@ class PPUBackend(BaseBackend):
         # Set maxnreg on all kernels, if it was provided.
         if opt.maxnreg is not None:
             mod.set_attr("ttg.maxnreg", ir.builder(mod.context).get_int32_attr(opt.maxnreg))
-        # Per-kernel AIU dot switches (HGGCOptions, default off): publish them
-        # as module attrs the C++ passes read. Both patterns no-op unless the
-        # dots' operands are PPUAIUSharedEncoding tiles, so a kernel without
-        # the switches is compiled exactly as before.
+        # Per-kernel AIU switches (HGGCOptions, default off): publish them as
+        # module attrs the C++ passes read. Every one of them no-ops unless the
+        # dots' operands / the copies it looks at are AIU tiles, so a kernel
+        # without the switches is compiled exactly as before.
+        if opt.auto_aiu_shared:
+            mod.set_attr("ppu.auto_aiu_shared",
+                         ir.builder(mod.context).get_bool_attr(True))
         if opt.dot_k_chunk > 0:
             mod.set_attr("ppu.dot_k_chunk",
                          ir.builder(mod.context).get_int32_attr(opt.dot_k_chunk))
         if opt.dot_b_inline:
             mod.set_attr("ppu.dot_b_inline", ir.builder(mod.context).get_bool_attr(True))
-        if opt.dot_mma_warps:
-            mod.set_attr("ppu.mma_warps",
-                         ir.builder(mod.context).get_string_attr(opt.dot_mma_warps))
         split_dot_k = opt.dot_k_chunk > 0
 
         pm = ir.pass_manager(mod.context)
@@ -515,11 +519,16 @@ class PPUBackend(BaseBackend):
         passes.ttgpuir.add_prefetch(pm)
         passes.ttgpuir.add_optimize_dot_operands(pm, capability >= 80)
         passes.ttgpuir.add_coalesce_async_copy(pm)
+        # Before the cp.async width check: the AIU descriptor has no vector
+        # width constraint, and once the copy is an AIU transfer it is no
+        # longer a ttg.async_copy_global_to_local for that pass to look at.
+        if opt.auto_aiu_shared:
+            ppu.passes.ttppugpuir.add_auto_aiu_shared(pm)
         if tle is not None:
             tle.passes.add_downgrade_invalid_async_copy(pm)
         ppu.passes.ttppugpuir.add_aiu_lowering(pm)
         if split_dot_k:
-            passes.ttgpuir.add_optimize_dot_operands(pm, capability >= 80)
+            ppu.passes.ttppugpuir.add_split_dot_k_chunk(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)
         passes.ttgpuir.add_reduce_data_duplication(pm)
         # flagtree keep smem read order: the option has its own binding, which
@@ -530,7 +539,7 @@ class PPUBackend(BaseBackend):
         else:
             passes.ttgpuir.add_reorder_instructions(pm)
         if split_dot_k:
-            passes.ttgpuir.add_optimize_dot_operands(pm, capability >= 80)
+            ppu.passes.ttppugpuir.add_split_dot_k_chunk(pm)
         if tle is not None:
             tle.passes.add_lower_async_load(pm)
         passes.ttir.add_loop_aware_cse(pm)

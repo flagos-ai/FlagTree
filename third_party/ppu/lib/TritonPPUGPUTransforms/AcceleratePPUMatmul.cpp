@@ -42,8 +42,6 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/StrUtil.h"
-#include "llvm/ADT/StringRef.h"
-#include <optional>
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
@@ -294,60 +292,19 @@ getSharedMemoryScale(Value arg, mlir::PatternRewriter &rewriter, Location loc) {
   return LocalAllocOp::create(rewriter, loc, newType, arg);
 }
 
-// [FLAGTREE-PPU-DOT-ATTR] Per-kernel override published by HGGCOptions.
-// dot_mma_warps (module attr `ppu.mma_warps = "M,N"`), default off: every
-// eligible dot in the kernel gets the same warp tile instead of the heuristic.
-static std::optional<SmallVector<unsigned, 3>>
-parseWarpsSpec(llvm::StringRef spec) {
-  SmallVector<unsigned, 3> out;
-  SmallVector<llvm::StringRef> parts;
-  spec.split(parts, ',');
-  for (llvm::StringRef part : parts) {
-    unsigned value = 0;
-    if (part.trim().getAsInteger(10, value)) {
-      out.clear();
-      break;
-    }
-    out.push_back(value);
-  }
-  if (out.empty())
-    return std::optional<SmallVector<unsigned, 3>>();
-  return std::optional<SmallVector<unsigned, 3>>(out);
-}
-
-static std::optional<SmallVector<unsigned, 3>>
-getWarpsPerTileAttr(DotOpInterface dotOp) {
-  Operation *op = dotOp.getOperation();
-  if (!op)
-    return std::nullopt;
-  auto modOp = op->getParentOfType<mlir::ModuleOp>();
-  if (!modOp)
-    return std::nullopt;
-  if (auto attr = modOp->getAttrOfType<mlir::StringAttr>("ppu.mma_warps"))
-    return parseWarpsSpec(attr.getValue());
-  return std::nullopt;
-}
-
 SmallVector<unsigned, 3>
 getWarpsPerTile(DotOpInterface dotOp, const ArrayRef<int64_t> shape,
                 int version, int numWarps,
                 const SmallVector<unsigned, 3> &instrShape) {
-  SmallVector<unsigned, 3> warpsPerTile;
   switch (version) {
   case 1:
-    warpsPerTile = warpsPerTileMmaV1(dotOp, shape, numWarps);
-    break;
+    return warpsPerTileMmaV1(dotOp, shape, numWarps);
   case 2:
-    warpsPerTile = warpsPerTileMmaV2(dotOp, shape, numWarps);
-    break;
+    return warpsPerTileMmaV2(dotOp, shape, numWarps);
   default:
     assert(false && "not supported version");
     return {0, 0};
   }
-  if (auto attrOverride = getWarpsPerTileAttr(dotOp))
-    if (attrOverride->size() == warpsPerTile.size())
-      return *attrOverride;
-  return warpsPerTile;
 }
 
 static bool bwdFilter(Operation *op) {
