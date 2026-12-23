@@ -1,30 +1,11 @@
-/*
- * Copyright 2018-2020 Philippe Tillet
- * Copyright 2020-2022 OpenAI
- * Copyright 2025-     FlagOS Contributors
- *
- * Permission is hereby granted, free of charge, to any person obtaining
- * a copy of this software and associated documentation files
- * (the "Software"), to deal in the Software without restriction,
- * including without limitation the rights to use, copy, modify, merge,
- * publish, distribute, sublicense, and/or sell copies of the Software,
- * and to permit persons to whom the Software is furnished to do so,
- * subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be
- * included in all copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
- * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
- * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
- * IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
- * CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
- * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
- * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
- */
-
+// MThreads RLC pass. The enhanced implementation and the pre-FlagTree
+// baseline are fully compile-time separated; __FLAGTREE_RLC_ENHANCE__ selects
+// the enhanced path.
+#ifdef __FLAGTREE_RLC_ENHANCE__
+#include "mlir/Analysis/DataFlow/IntegerRangeAnalysis.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Analysis/TopologicalSortUtils.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Dominance.h"
@@ -37,33 +18,24 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LogicalResult.h"
+#include "mlir/Transforms/FoldUtils.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Passes.h"
 #include "mlir/Transforms/RegionUtils.h"
-#ifdef __FLAGTREE_RLC_ENHANCE__
 #include "triton/Analysis/AxisInfo.h"
-#endif // __FLAGTREE_RLC_ENHANCE__
 #include "triton/Analysis/Utility.h"
-#ifdef __TLE__
-#include "tle/dialect/include/Analysis/CompatibleProposalMerge.h"
-#include "tle/dialect/include/IR/Dialect.h"
-#include "tle/dialect/include/Transforms/TransformAttrs.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
-#endif // __TLE__
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/TritonGPUInterfaces.h"
-#ifdef __TLE__
-#include "tle/dialect/include/Transforms/EncodingRematerialization.h"
-#endif // __TLE__
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
-#include <deque>
-
-#ifdef __FLAGTREE_RLC_ENHANCE__
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/EquivalenceClasses.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include <deque>
 #include <optional>
-#endif // __FLAGTREE_RLC_ENHANCE__
 
 namespace mlir::triton::gpu {
 
@@ -76,85 +48,35 @@ namespace mlir::triton::gpu {
 
 namespace {
 
+// Keep backend wait, slice, SQMMA and numeric-lowering contracts local.
+
+// MThreads exposes its wait operations through a backend-local trait.
+static bool isPassthroughWaitLike(Operation *op) {
+  return op->hasTrait<OpTrait::PassthroughWaitLike>();
+}
+
+// Large rematerialization slices can lead to steep compile-time blowups.
+// Bail out once the backward slice exceeds this cap and keep the conversion.
+constexpr unsigned kMaxRematSliceSize = 256;
+
+// Fixed relative cost weights inherited from shared RLC, not measured MUSA
+// cycles. Byte estimates use the element-count and bit-width floors below.
+constexpr int kConvertMinimumElements = 32;
+constexpr int kConvertMinimumElementBits = 32;
+constexpr int kConvertCostPerByte = 32;
+constexpr int kCachedLoadCostPerByte = 8;
+constexpr int kCheapMathCostPerByte = 1;
+constexpr int kExpensiveMathCostPerByte = 8;
+constexpr int kInterWarpReduceCost = 8;
+
+static bool isExplicitLayoutConversion(Operation *op) {
 #ifdef __TLE__
-// mthreads TLE compatibility helpers: the shared ExplicitLayout.h is not
-// available in this backend include tree. MUSA has no CUDA layout hints and
-// records explicit result layouts directly.
-static bool usesCudaLayoutHints(Operation *) { return false; }
-static Attribute getTleLayoutHint(Value value) {
-  auto result = dyn_cast<OpResult>(value);
-  if (!result)
-    return {};
-  return getTleExplicitResultEncoding(result.getOwner(),
-                                      result.getResultNumber());
-}
-static void setTleInferredResultEncoding(OpResult result) {
-  auto *op = result.getOwner();
-  std::string name =
-      "tle.inferred_encoding." + std::to_string(result.getResultNumber());
-  op->setAttr(name, UnitAttr::get(op->getContext()));
-}
-inline constexpr llvm::StringLiteral kTleInferredDotPointerAttr =
-    "tle.inferred_dot_pointer";
+  return isTleExplicitConvertLayoutOp(op);
+#else
+  return false;
 #endif
-
-#ifdef __TLE__
-static bool touchesTleRemotePointerPath(Value value, DenseSet<Value> &visited) {
-  if (!visited.insert(value).second)
-    return false;
-  Operation *def = value.getDefiningOp();
-  if (!def)
-    return false;
-  StringRef opName = def->getName().getStringRef();
-  if (opName == "tle.remote_pointers")
-    return true;
-  if (auto ifOp = dyn_cast<scf::IfOp>(def)) {
-    auto result = dyn_cast<OpResult>(value);
-    if (!result)
-      return false;
-    unsigned idx = result.getResultNumber();
-    return touchesTleRemotePointerPath(ifOp.thenYield().getOperand(idx),
-                                       visited) ||
-           touchesTleRemotePointerPath(ifOp.elseYield().getOperand(idx),
-                                       visited);
-  }
-  for (Value operand : def->getOperands()) {
-    if (touchesTleRemotePointerPath(operand, visited))
-      return true;
-  }
-  return false;
 }
 
-#ifdef __FLAGTREE_RLC_ENHANCE__
-// True if `value` sits on a TLE cluster remote-address chain, where cross-CTA
-// addresses are built as tle.local_pointers -> tle.remote_pointers. The
-// pointer/index tensors on that chain carry distributed-addressing semantics
-// the cost model cannot see, so retagging them corrupts the remote access.
-// Checks both the producer chain reaching a tle.remote_pointers and a use
-// feeding one (a plain tle.local_pointers with no remote consumer is fine).
-static bool valueOnTleRemotePointerPath(Value value) {
-  DenseSet<Value> visited;
-  if (touchesTleRemotePointerPath(value, visited))
-    return true;
-  if (Operation *def = value.getDefiningOp())
-    if (def->getName().getStringRef() == "tle.remote_pointers")
-      return true;
-  for (Operation *user : value.getUsers()) {
-    StringRef name = user->getName().getStringRef();
-    if (name == "tle.remote_pointers")
-      return true;
-    if (name == "tle.local_pointers")
-      for (Value result : user->getResults())
-        for (Operation *ptrUser : result.getUsers())
-          if (ptrUser->getName().getStringRef() == "tle.remote_pointers")
-            return true;
-  }
-  return false;
-}
-#endif // __FLAGTREE_RLC_ENHANCE__
-#endif // __TLE__
-
-#ifdef __FLAGTREE_RLC_ENHANCE__
 static Attribute getTensorEncoding(Value value) {
   auto tensorType = dyn_cast<RankedTensorType>(value.getType());
   return tensorType ? tensorType.getEncoding() : Attribute();
@@ -163,80 +85,6 @@ static Attribute getTensorEncoding(Value value) {
 static bool allResultsHaveNoUses(Operation *op) {
   return llvm::all_of(op->getResults(),
                       [](Value result) { return result.use_empty(); });
-}
-
-// MThreads lowering policy guards. These only decide whether a layout
-// proposal may cross a value; they do not alter the propagation algorithm.
-static bool narrowsScanAxis(Value value, Attribute encoding) {
-  auto scanOp = value.getDefiningOp<ScanOp>();
-  if (!scanOp)
-    return false;
-  auto dst = dyn_cast_or_null<BlockedEncodingAttr>(encoding);
-  auto src = dyn_cast_or_null<BlockedEncodingAttr>(getTensorEncoding(value));
-  if (!dst || !src ||
-      dst.getSizePerThread().size() != src.getSizePerThread().size())
-    return false;
-  unsigned axis = scanOp.getAxis();
-  if (axis >= dst.getSizePerThread().size())
-    return false;
-  return dst.getSizePerThread()[axis] < src.getSizePerThread()[axis];
-}
-
-// MUSA LLVM lowers tensor-valued 64-bit integer div/rem inside scf.for into
-// inline software division loops; widening sizePerThread multiplies the lane
-// value span and the division trip count.
-static bool loopContainsTensorI64DivRem(scf::ForOp forOp) {
-  bool found = false;
-  forOp.getBody()->walk([&](Operation *op) {
-    if (!isa<arith::DivSIOp, arith::DivUIOp, arith::RemSIOp, arith::RemUIOp>(
-            op))
-      return WalkResult::advance();
-    auto type = dyn_cast<RankedTensorType>(op->getResult(0).getType());
-    if (type && type.getElementType().isInteger(64)) {
-      found = true;
-      return WalkResult::interrupt();
-    }
-    return WalkResult::advance();
-  });
-  return found;
-}
-
-static unsigned getContigAlongMemoryOrder(RankedTensorType type);
-
-// Widening a loop-resident scalar bf16 load makes MUSA LLVM fall back to
-// serial 16-bit loads while halving the number of active coalescing lanes.
-static bool widensLoopScalarBf16Load(LoadOp loadOp, Attribute encoding) {
-  Operation *def = loadOp.getOperation();
-  bool inLoop = def->getParentOfType<scf::ForOp>() != nullptr ||
-                def->getParentOfType<scf::WhileOp>() != nullptr;
-  auto type = dyn_cast<RankedTensorType>(loadOp.getType());
-  return inLoop && type && type.getElementType().isBF16() &&
-         getContigAlongMemoryOrder(type) == 1 &&
-         getContigAlongMemoryOrder(type.cloneWithEncoding(encoding)) > 1;
-}
-
-// Changing the contiguous width of an inexact integer-to-float conversion can
-// change the lowering chosen for that conversion. Keep such values as proposal
-// boundaries instead of carrying a lowering hint through the IR.
-static bool isInexactIntToFpContiguityBoundary(Value value,
-                                               Attribute encoding) {
-  Operation *defOp = value.getDefiningOp();
-  if (!defOp || !isa<arith::SIToFPOp, arith::UIToFPOp>(defOp) ||
-      defOp->getNumOperands() != 1 || defOp->getNumResults() != 1)
-    return false;
-  auto srcType = dyn_cast<RankedTensorType>(defOp->getOperand(0).getType());
-  auto dstType = dyn_cast<RankedTensorType>(value.getType());
-  if (!srcType || !dstType)
-    return false;
-  auto intType = dyn_cast<IntegerType>(srcType.getElementType());
-  auto floatType = dyn_cast<FloatType>(dstType.getElementType());
-  if (!intType || !floatType ||
-      intType.getWidth() <= floatType.getFPMantissaWidth())
-    return false;
-  if (!encoding || dstType.getEncoding() == encoding)
-    return false;
-  return getContigAlongMemoryOrder(dstType) !=
-         getContigAlongMemoryOrder(dstType.cloneWithEncoding(encoding));
 }
 
 // The blocked parent whose slice along the expand_dims axis distributes the
@@ -285,7 +133,6 @@ static bool isEquivalentEncoding(Value value, Attribute a, Attribute b) {
   return toLinearLayout(type.cloneWithEncoding(a)) ==
          toLinearLayout(type.cloneWithEncoding(b));
 }
-#endif // __FLAGTREE_RLC_ENHANCE__
 
 // -----------------------------------------------------------------------------
 //
@@ -309,43 +156,35 @@ static bool isEquivalentEncoding(Value value, Attribute a, Attribute b) {
 //    assume the IR is structured we just need to process the regions in the
 //    correct order. For each op, rewrite it using the layout decided by the
 //    analysis phase.
-#ifdef __FLAGTREE_RLC_ENHANCE__
 //
-// On top of this baseline we add four optional phases, each guarded by a pass
-// option that only takes effect under the master option enable-rlc-enhance;
-// with enable-rlc-enhance off the pass is identical to the original.
+// The enable-rlc-enhance option enables all four enhancement phases together;
+// with it off the pass retains the original pipeline.
 //
-//   Phase 1a (enable-cost-based-resolution): resolve conflicts by estimated
+//   Phase 1a: resolve conflicts by estimated
 //     convert cost instead of the fixed "blocked for load/store, mma
 //     otherwise" heuristic, and move whole components of tied blocked values
 //     (e.g. a loop accumulator) onto a shared encoding when that removes
 //     loop-resident converts (see resolveConflictsByComponent).
 //
-//   Phase 1b (enable-backward-propagation): push an encoding preference
+//   Phase 1b: push an encoding preference
 //     backward from single-use writeback converts into their producer chains.
 //
-//   Phase 2 (enable-small-component-solving): retag a small closed component to
+//   Phase 2: retag a small closed component to
 //     one encoding when a loop-depth-weighted cost model shows it removes a
 //     convert without degrading memory access.
 //
-//   Phase 3 (enable-store-layout-rematerialization): drop a writeback convert
+//   Phase 3: drop a writeback convert
 //     from an MMA value by rematerializing its address/mask chains in the
 //     value's layout (see LayoutRematerialization).
 //
-// Phase 1b and Phase 2 require Phase 1a.
-#endif // __FLAGTREE_RLC_ENHANCE__
+// Phase 1b and Phase 2 use the cost-based resolution from Phase 1a.
 class LayoutPropagation {
 public:
   // Structure to keep track of the layout associated to a value.
   struct LayoutInfo {
     LayoutInfo(Attribute encoding) { encodings.insert(encoding); }
-#ifdef __TLE__
-    LayoutInfo(Attribute encoding, bool hard) { add(encoding, hard); }
-#endif // __TLE__
     LayoutInfo() {}
-    void add(Attribute encoding) { encodings.insert(encoding); }
-#ifdef __TLE__
-    void add(Attribute encoding, bool hard) {
+    void add(Attribute encoding, bool hard = false) {
       encodings.insert(encoding);
       if (hard)
         hardEncodings.insert(encoding);
@@ -353,28 +192,15 @@ public:
     bool isHard(Attribute encoding) const {
       return hardEncodings.contains(encoding);
     }
-#endif // __TLE__
-    llvm::SmallSetVector<Attribute, 8> encodings;
-#ifdef __TLE__
     llvm::SmallSetVector<Attribute, 8> hardEncodings;
-#endif // __TLE__
-#ifdef __FLAGTREE_RLC_ENHANCE__
+    llvm::SmallSetVector<Attribute, 8> encodings;
     // Encodings that only reach the value through a synthesized expand_dims
     // parent; only the cost-based resolution may pick them.
     llvm::SmallSetVector<Attribute, 2> derivedEncodings;
-#endif // __FLAGTREE_RLC_ENHANCE__
   };
-#ifdef __FLAGTREE_RLC_ENHANCE__
-  LayoutPropagation(FuncOp F, bool costBased = true, bool backwardProp = true,
-                    bool smallComponentSolving = true,
+  LayoutPropagation(FuncOp F, bool enhance,
                     ModuleAxisInfoAnalysis *axisInfo = nullptr)
-      : funcOp(F), enableCostBasedResolution(costBased),
-        enableBackwardPropagation(backwardProp),
-        enableSmallComponentSolving(smallComponentSolving),
-        axisInfoAnalysis(axisInfo) {}
-#else  // __FLAGTREE_RLC_ENHANCE__
-  LayoutPropagation(FuncOp F) : funcOp(F) {}
-#endif // __FLAGTREE_RLC_ENHANCE__
+      : funcOp(F), enableEnhance(enhance), axisInfoAnalysis(axisInfo) {}
   // Find the anchor ops and set their layout in the data structure.
   void initAnchorLayout();
   // Recursively Propagate the layout to all the users of the anchor ops until
@@ -382,13 +208,11 @@ public:
   void propagateLayout();
   // Add layouts given in `Info` to the uses of `value`.
   SmallVector<Value> propagateToUsers(Value value, LayoutInfo &info);
-#ifdef __FLAGTREE_RLC_ENHANCE__
   // Propagate layout preferences from convert_layout users to producers.
   bool propagateLayoutBackward();
   SmallVector<Value> propagateToOperands(Value value, LayoutInfo &info);
   // Add candidates for closed local components.
   bool solveSmallComponents();
-#endif // __FLAGTREE_RLC_ENHANCE__
   // Set the encoding to all the values and fill out the values with new layout
   // in `changed`.
   void setEncoding(ValueRange values, LayoutInfo &info,
@@ -422,9 +246,8 @@ public:
   void dump();
 
 private:
-#ifdef __FLAGTREE_RLC_ENHANCE__
-  bool hasLayoutPropagationExtensions() const;
   bool conflictsWithHardEncoding(Value value, Attribute encoding) const;
+  bool narrowsScanAxis(Value value, Attribute encoding) const;
   LayoutInfo *getOrCreateBackwardLayout(Value value);
   bool addBackwardEncoding(Value target, Attribute encoding);
   bool isCompatibleWithEncoding(Value value, Attribute encoding) const;
@@ -447,7 +270,8 @@ private:
   Attribute getProposalEncoding(const Proposal &proposal, Value value) const;
   bool shouldAcceptProposal(const Proposal &proposal) const;
   int countConvertsRemovedByProposal(const Proposal &proposal) const;
-  bool proposalAmplifiesScatterStore(const Proposal &proposal) const;
+  int countAmplifiedScatterStores(const Proposal &proposal) const;
+  bool proposalCollapsesFastAxisParallelism(const Proposal &proposal) const;
   bool proposalDecoalescesContiguousStore(const Proposal &proposal) const;
   bool proposalTouchesReductionOrScan(const Proposal &proposal) const;
   bool proposalDirectlyTouchesReductionOrScan(const Proposal &proposal) const;
@@ -455,17 +279,13 @@ private:
   bool proposalHasRiskyScalarSideOutput(const Proposal &proposal) const;
   bool proposalHasRankChangingLayoutBridge(const Proposal &proposal) const;
   bool commitProposal(const Proposal &proposal);
-#endif // __FLAGTREE_RLC_ENHANCE__
   // map from value to layout information.
   llvm::MapVector<Value, LayoutInfo> layouts;
   // map of the values rewrite based on their encoding.
   DenseMap<std::pair<Value, Attribute>, Value> rewriteMapping;
   SetVector<Operation *> opToDelete;
   FuncOp funcOp;
-#ifdef __FLAGTREE_RLC_ENHANCE__
-  bool enableCostBasedResolution;
-  bool enableBackwardPropagation;
-  bool enableSmallComponentSolving;
+  bool enableEnhance;
   // Address-pattern analysis for the phase extensions (null when disabled).
   ModuleAxisInfoAnalysis *axisInfoAnalysis;
   // Values first tracked by backward propagation.
@@ -475,20 +295,17 @@ private:
   DenseSet<Value> backwardTouchedValues;
   // Encoding selected by a closed component proposal.
   DenseMap<Value, Attribute> smallComponentPreferredEncoding;
-#endif // __FLAGTREE_RLC_ENHANCE__
 };
 
 class LayoutRematerialization {
 public:
-#ifdef __FLAGTREE_RLC_ENHANCE__
   LayoutRematerialization(FuncOp F, bool duplicableLoadRemat = false,
                           ModuleAxisInfoAnalysis *axisInfo = nullptr,
-                          bool storeLayoutRemat = false)
+                          bool storeLayoutRemat = false,
+                          bool enableEnhance = false)
       : funcOp(F), enableDuplicableLoadRemat(duplicableLoadRemat),
-        enableStoreLayoutRemat(storeLayoutRemat), axisInfoAnalysis(axisInfo) {}
-#else  // __FLAGTREE_RLC_ENHANCE__
-  LayoutRematerialization(FuncOp F) : funcOp(F) {}
-#endif // __FLAGTREE_RLC_ENHANCE__
+        enableStoreLayoutRemat(storeLayoutRemat), enableEnhance(enableEnhance),
+        axisInfoAnalysis(axisInfo) {}
 
   // Map the original value to the remat'ed one.
   void addRematValue(Value old, Attribute encoding, Value newV);
@@ -501,14 +318,12 @@ public:
   void cleanup();
   bool backwardRematerialization();
   void backwardRematerialization(ConvertLayoutOp convertOp);
-#ifdef __FLAGTREE_RLC_ENHANCE__
   // Phase 3: eliminate writeback convert_layout ops by rematerializing the
   // writeback's address/mask chains in the written value's layout. A writeback
   // is a tt.store or a tt.atomic_rmw whose result is unused. Returns true if
   // any writeback was rewritten.
   bool rematerializeStoreLayout();
   bool rematerializeWritebackLayout(Operation *writebackOp);
-#endif // __FLAGTREE_RLC_ENHANCE__
   // TODO: Merge the three hoistConvert*(); functions as they are duplicate code
   void hoistConvertDotOperand();
   void hoistConvertDotOperand(ConvertLayoutOp convertOp);
@@ -525,17 +340,14 @@ public:
   getConvertBackwardSlice(OpOperand &root, Attribute rootEncoding,
                           SetVector<Value> &slice,
                           DenseMap<Value, Attribute> &layout,
-                          std::function<bool(Operation *)> stopPropagation);
+                          std::function<bool(Operation *)> stopPropagation,
+                          unsigned maxSliceSize = 0);
 
   LogicalResult getRematerializableSlice(
       OpOperand &root, Attribute rootEncoding, SetVector<Value> &slice,
       DenseMap<Value, Attribute> &layout,
-#ifdef __FLAGTREE_RLC_ENHANCE__
       std::function<bool(Operation *)> stopPropagation = nullptr,
-      bool allowDuplicableLoads = false);
-#else  // __FLAGTREE_RLC_ENHANCE__
-      std::function<bool(Operation *)> stopPropagation = nullptr);
-#endif // __FLAGTREE_RLC_ENHANCE__
+      unsigned maxSliceSize = 0, bool allowDuplicableLoads = false);
 
 private:
   void updateRematMapping(SmallVector<std::tuple<Value, Value>> &values);
@@ -548,19 +360,20 @@ private:
   // DenseMap<std::pair<Operation*, Attribute>, Operation*>
   SetVector<Operation *> opToDelete;
   FuncOp funcOp;
-#ifdef __FLAGTREE_RLC_ENHANCE__
   // Phase 3: allow rematerialization slices to duplicate small vector loads
   // whose access pattern is preserved in the target encoding (see
   // isDuplicableLoadInEncoding).
   bool enableDuplicableLoadRemat;
   // Phase 3: this instance runs writeback-store rematerialization, whose
   // rewrites can leave a still-used op in opToDelete. Enables the cleanup()
-  // live-use guard; false on the baseline (and duplicable-load-only) paths.
+  // live-use guard; false on the other paths.
   bool enableStoreLayoutRemat;
+  // Gate enhanced rematerialization rules (such as volatile-load guards) behind
+  // FLAGTREE_RLC_ENHANCE; the disabled path preserves upstream main behavior.
+  bool enableEnhance;
   // Address-pattern analysis for the duplicable-load gate (null when the
   // phase is disabled).
   ModuleAxisInfoAnalysis *axisInfoAnalysis;
-#endif // __FLAGTREE_RLC_ENHANCE__
   DominanceInfo domInfo;
   PostDominanceInfo postDomInfo;
 };
@@ -574,73 +387,54 @@ void LayoutRematerialization::addRematValue(Value old, Attribute encoding,
 
 // Remove unneeded values now that we are done with the rematMapping.
 void LayoutRematerialization::cleanup() {
-#ifdef __FLAGTREE_RLC_ENHANCE__
   // Phase 3 writeback rematerialization can queue an op that still has live
   // uses (e.g. a convert shared with another writeback), which must not be
   // erased. Without Phase 3 the queue only holds fully-replaced ops, so we keep
-  // the original unconditional erase to stay byte-for-byte identical.
+  // the original unconditional erase.
   bool guardLiveUses = enableDuplicableLoadRemat || enableStoreLayoutRemat;
   for (Operation *op : llvm::reverse(opToDelete)) {
     if (guardLiveUses && !allResultsHaveNoUses(op))
       continue;
     op->erase();
   }
-#else  // __FLAGTREE_RLC_ENHANCE__
-  for (Operation *op : llvm::reverse(opToDelete))
-    op->erase();
-#endif // __FLAGTREE_RLC_ENHANCE__
 }
 
-#ifdef __FLAGTREE_RLC_ENHANCE__
 // Forward declaration (defined further below in the rematerialization section).
 static int64_t getByteCount(Value result, int64_t minElementCount,
                             int64_t minBitWidth);
-#endif // __FLAGTREE_RLC_ENHANCE__
 
-#ifdef __TLE__
-static Attribute getPinnedTleLayout(Value value) {
-  if (auto load = value.getDefiningOp<LoadOp>()) {
-    if (Attribute encoding = getTleExplicitMemoryEncoding(load);
-        encoding && usesCudaLayoutHints(load))
-      return encoding;
-  }
-  return getTleExplicitValueEncoding(value);
+static bool isMmaDotLayoutAnchor(Operation *op) {
+  auto dotOp = dyn_cast<mlir::triton::DotOpInterface>(op);
+  if (!dotOp)
+    return false;
+  auto resultType = dyn_cast<RankedTensorType>(dotOp.getD().getType());
+  return resultType && resultType.getEncoding() &&
+         isa<MmaEncodingTrait>(resultType.getEncoding());
 }
-
-static Attribute getTleAnchorEncoding(OpResult result) {
-  // Seed a conversion from its requested target. An inferred conversion can
-  // subsequently be eliminated by rematerializing the source in that layout.
-  if (isa<ConvertLayoutOp>(result.getOwner()))
-    return getTleLayoutHint(result);
-  return getPinnedTleLayout(result);
-}
-
-static bool hasPinnedTleResultEncoding(Operation *op) {
-  return llvm::any_of(op->getResults(), getPinnedTleLayout);
-}
-#endif
 
 // Return true if the op is an op with a layout we don't want to change. We will
 // propagate the layout starting from anchor ops.
-bool isLayoutAnchor(Operation *op) {
-#ifdef __TLE__
-  if (isa<triton::tle::ExtractTileOp, triton::tle::InsertTileOp>(op))
+bool isLayoutAnchor(Operation *op, bool enableEnhance = true) {
+  if (isExplicitLayoutConversion(op))
     return true;
-  if (llvm::any_of(op->getResults(), getTleAnchorEncoding))
-    return true;
-  // TLE WGMMA is lowered to the native WarpGroupDot anchor later in the
-  // NVIDIA pipeline. Treat it identically before that lowering so layout
-  // propagation never attempts to clone or retag the asynchronous dot.
-  if (isa<tle::WGMMAOp>(op))
-    return true;
-#endif // __TLE__
+  if (enableEnhance)
+    if (auto load = dyn_cast<LoadOp>(op); load && load.getIsVolatile())
+      return true;
   if (isa<DescriptorOpInterface>(op))
     return true;
   if (isa<LoadOp, StoreOp>(op))
     return isExpensiveLoadOrStore(op);
-  if (isa<DotOp, DotScaledOp, nvidia_gpu::WarpGroupDotOp, AtomicRMWOp,
-          AtomicCASOp, triton::nvidia_gpu::TMEMLoadOp>(op))
-    return true;
+  if (enableEnhance) {
+    if (isa<mlir::triton::DotOpInterface, AtomicRMWOp, AtomicCASOp,
+            triton::nvidia_gpu::TMEMLoadOp>(op))
+      return true;
+  } else {
+    if (isMmaDotLayoutAnchor(op))
+      return true;
+    if (isa<DotOp, DotScaledOp, nvidia_gpu::WarpGroupDotOp, AtomicRMWOp,
+            AtomicCASOp, triton::nvidia_gpu::TMEMLoadOp>(op))
+      return true;
+  }
   if (auto gatherOp = dyn_cast<GatherOp>(op))
     return gatherOp.getEfficientLayout();
 
@@ -655,25 +449,78 @@ bool isLayoutAnchor(Operation *op) {
   return false;
 }
 
-#ifdef __FLAGTREE_RLC_ENHANCE__
-bool LayoutPropagation::hasLayoutPropagationExtensions() const {
-  return enableCostBasedResolution || enableBackwardPropagation ||
-         enableSmallComponentSolving;
-}
-
 // True if `value` carries an explicit (tle.gpu.set_layout) encoding other than
 // `encoding`; resolveConflicts always keeps the explicit one.
 bool LayoutPropagation::conflictsWithHardEncoding(Value value,
                                                   Attribute encoding) const {
-#ifdef __TLE__
   auto it = layouts.find(value);
   return it != layouts.end() && !it->second.hardEncodings.empty() &&
          !it->second.hardEncodings.contains(encoding);
-#else  // __TLE__
-  return false;
-#endif // __TLE__
 }
-#endif // __FLAGTREE_RLC_ENHANCE__
+
+// Keep the compute layout of a large, widened loop accumulator. Replacing its
+// narrow input conversion with the load layout can widen each FP32 fragment
+// beyond 128 bits and fragment masked loads or spill loop addresses on MUSA.
+// The 256-byte state budget is a conservative profitability heuristic, not a
+// hardware register limit. Small states and FP32 input paths remain eligible.
+static Attribute getWidenedLoopComputeLayout(arith::ExtFOp ext) {
+  constexpr int kMaxWidenedLoopStateBytes = 256;
+  constexpr int kMaxWidenedFragmentBits = 128;
+  auto type = dyn_cast<RankedTensorType>(ext.getType());
+  auto inputType = dyn_cast<RankedTensorType>(ext.getIn().getType());
+  auto loop = ext->getParentOfType<scf::ForOp>();
+  if (!type || !inputType || !loop || !type.getElementType().isF32() ||
+      inputType.getElementTypeBitWidth() != 16 ||
+      !isa<BlockedEncodingAttr>(type.getEncoding()) ||
+      int64_t(getTotalElemsPerThread(type)) * 4 <= kMaxWidenedLoopStateBytes)
+    return {};
+  auto cvt = ext.getIn().getDefiningOp<ConvertLayoutOp>();
+  if (!cvt || !cvt.getSrc().getDefiningOp<LoadOp>())
+    return {};
+  auto loadEncoding = dyn_cast<BlockedEncodingAttr>(
+      cast<RankedTensorType>(cvt.getSrc().getType()).getEncoding());
+  if (!loadEncoding)
+    return {};
+  unsigned dim = loadEncoding.getOrder()[0];
+  if (getContigPerThread(type)[dim] * 32 > kMaxWidenedFragmentBits ||
+      getContigPerThread(type.cloneWithEncoding(loadEncoding))[dim] * 32 <=
+          kMaxWidenedFragmentBits)
+    return {};
+  for (Operation *user : ext->getUsers()) {
+    auto mul = dyn_cast<arith::MulFOp>(user);
+    if (!mul)
+      continue;
+    Value vector =
+        mul.getLhs() == ext.getResult() ? mul.getRhs() : mul.getLhs();
+    auto broadcast = vector.getDefiningOp<BroadcastOp>();
+    if (!broadcast)
+      continue;
+    vector = broadcast.getSrc();
+    // The vector load may have been retiled by OptimizeThreadLocality after
+    // an earlier RLC invocation. Follow it rather than pinning the accumulator
+    // to the stale pre-locality layout, which would add another loop convert.
+    while (Operation *def = vector.getDefiningOp()) {
+      if (!isa<arith::ExtFOp, ConvertLayoutOp>(def))
+        break;
+      vector = def->getOperand(0);
+    }
+    auto vectorType = dyn_cast<RankedTensorType>(vector.getType());
+    if (!vector.getDefiningOp<LoadOp>() || !vectorType ||
+        !isa<BlockedEncodingAttr>(vectorType.getEncoding()))
+      continue;
+    for (Operation *consumer : mul->getUsers()) {
+      auto add = dyn_cast<arith::AddFOp>(consumer);
+      if (!add || add->getParentOp() != loop)
+        continue;
+      for (BlockArgument carry : loop.getRegionIterArgs())
+        if ((add.getLhs() == carry || add.getRhs() == carry) &&
+            loop.getYieldedValues()[carry.getArgNumber() - 1] ==
+                add.getResult())
+          return vectorType.getEncoding();
+    }
+  }
+  return {};
+}
 
 void LayoutPropagation::initAnchorLayout() {
 
@@ -681,16 +528,10 @@ void LayoutPropagation::initAnchorLayout() {
                        bool hard = false) {
     if (auto tensorType = dyn_cast<RankedTensorType>(v.getType())) {
       Attribute anchorEncoding = encoding ? encoding : tensorType.getEncoding();
-#ifdef __FLAGTREE_RLC_ENHANCE__
-      if (hasLayoutPropagationExtensions() && !anchorEncoding)
+      if (enableEnhance && !anchorEncoding)
         return;
-#endif // __FLAGTREE_RLC_ENHANCE__
       auto &info = layouts[v];
-#ifdef __TLE__
       info.add(anchorEncoding, hard);
-#else  // __TLE__
-      info.add(anchorEncoding);
-#endif // __TLE__
     }
   };
 
@@ -702,14 +543,21 @@ void LayoutPropagation::initAnchorLayout() {
   }
 
   funcOp.walk([&](Operation *op) {
-    if (isLayoutAnchor(op)) {
+    if (enableEnhance)
+      if (auto ext = dyn_cast<arith::ExtFOp>(op))
+        if (Attribute encoding = getWidenedLoopComputeLayout(ext))
+          addAnchor(ext.getResult(), encoding, /*hard=*/true);
+    if (isLayoutAnchor(op, enableEnhance)) {
       for (auto result : op->getResults()) {
 #ifdef __TLE__
-        Attribute explicitEncoding = getTleAnchorEncoding(result);
-        addAnchor(result, explicitEncoding, bool(explicitEncoding));
-#else  // __TLE__
+        bool hard = isExplicitLayoutConversion(op);
+        Attribute encoding =
+            hard ? getTleExplicitResultEncoding(op, result.getResultNumber())
+                 : nullptr;
+        addAnchor(result, encoding, hard);
+#else
         addAnchor(result);
-#endif // __TLE__
+#endif
       }
     }
   });
@@ -724,34 +572,27 @@ void LayoutPropagation::setEncoding(ValueRange values, LayoutInfo &info,
     bool hasChanged = false;
     for (auto encoding : info.encodings) {
       Attribute dstEncoding;
-#ifdef __FLAGTREE_RLC_ENHANCE__
       bool derived = info.derivedEncodings.contains(encoding);
-#endif // __FLAGTREE_RLC_ENHANCE__
       if (isa<ConvertLayoutOp>(op)) {
         // Try to remove the convert by making the dst encoding match the source
         // encoding.
         dstEncoding = encoding;
       } else {
         dstEncoding = inferDstEncoding(op, encoding);
-#ifdef __FLAGTREE_RLC_ENHANCE__
         // inferDstEncoding cannot expand a blocked (non-slice) source. Directly
         // inside a loop body, where the convert this avoids would run every
         // iteration, synthesize the parent the source is a slice of.
         if (auto expandOp = dyn_cast<ExpandDimsOp>(op);
-            expandOp && !dstEncoding && enableCostBasedResolution &&
+            expandOp && !dstEncoding && enableEnhance &&
             isa<scf::ForOp, scf::WhileOp>(op->getParentOp())) {
           dstEncoding = getExpandDimsParentEncoding(expandOp, encoding);
           derived = true;
         }
-#endif // __FLAGTREE_RLC_ENHANCE__
       }
       if (dstEncoding) {
-#ifdef __FLAGTREE_RLC_ENHANCE__
-        if (narrowsScanAxis(value, dstEncoding))
+        if (enableEnhance && narrowsScanAxis(value, dstEncoding))
           continue;
-#endif // __FLAGTREE_RLC_ENHANCE__
         auto &layoutInfo = layouts[value];
-#ifdef __FLAGTREE_RLC_ENHANCE__
         // An encoding is derived only while every path to it is derived.
         if (layoutInfo.encodings.insert(dstEncoding)) {
           hasChanged = true;
@@ -760,18 +601,8 @@ void LayoutPropagation::setEncoding(ValueRange values, LayoutInfo &info,
         } else if (!derived) {
           hasChanged |= layoutInfo.derivedEncodings.remove(dstEncoding);
         }
-#else  // __FLAGTREE_RLC_ENHANCE__
-        hasChanged |= layoutInfo.encodings.insert(dstEncoding);
-#endif // __FLAGTREE_RLC_ENHANCE__
-#ifdef __TLE__
-#ifdef __FLAGTREE_RLC_ENHANCE__
-        // A synthesized parent is only a candidate, never an explicit layout.
         if (info.isHard(encoding) && !derived)
-#else  // __FLAGTREE_RLC_ENHANCE__
-        if (info.isHard(encoding))
-#endif // __FLAGTREE_RLC_ENHANCE__
           hasChanged |= layoutInfo.hardEncodings.insert(dstEncoding);
-#endif // __TLE__
       }
     }
     if (hasChanged)
@@ -779,25 +610,19 @@ void LayoutPropagation::setEncoding(ValueRange values, LayoutInfo &info,
   }
 }
 
-#ifdef __FLAGTREE_RLC_ENHANCE__
 static bool isBackwardPropagationForwardUser(Operation *op);
 static void
 collectUseTargets(OpOperand &use, Attribute enc,
                   SmallVectorImpl<std::pair<Value, Attribute>> &targets);
-#endif // __FLAGTREE_RLC_ENHANCE__
 
 SmallVector<Value> LayoutPropagation::propagateToUsers(Value value,
                                                        LayoutInfo &info) {
   SmallVector<Value> changed;
-#ifdef __FLAGTREE_RLC_ENHANCE__
   bool restrictToBackwardLocalChain = backwardTouchedValues.contains(value);
-#endif // __FLAGTREE_RLC_ENHANCE__
   for (OpOperand &use : value.getUses()) {
     Operation *user = use.getOwner();
-#ifdef __FLAGTREE_RLC_ENHANCE__
     if (restrictToBackwardLocalChain && !isBackwardPropagationForwardUser(user))
       continue;
-#endif // __FLAGTREE_RLC_ENHANCE__
     if (auto forOp = dyn_cast<scf::ForOp>(user)) {
       Value arg = forOp.getTiedLoopRegionIterArg(&use);
       Value result = forOp.getTiedLoopResult(&use);
@@ -811,16 +636,6 @@ SmallVector<Value> LayoutPropagation::propagateToUsers(Value value,
     }
     if (auto yieldOp = dyn_cast<scf::YieldOp>(user)) {
       auto parent = yieldOp->getParentOp();
-#ifdef __TLE__
-      // A while yield feeds the before arguments, whose signature is
-      // independent of the condition-forwarded values that define the while
-      // results.
-      if (auto whileOp = dyn_cast<scf::WhileOp>(parent)) {
-        setEncoding({whileOp.getBeforeArguments()[use.getOperandNumber()]},
-                    info, changed, user);
-        continue;
-      }
-#endif // __TLE__
       SmallVector<Value> valuesToPropagate;
       if (isa<scf::ForOp, scf::IfOp, scf::WhileOp>(parent))
         valuesToPropagate.push_back(parent->getResult(use.getOperandNumber()));
@@ -843,9 +658,9 @@ SmallVector<Value> LayoutPropagation::propagateToUsers(Value value,
       setEncoding({afterArg, result}, info, changed, user);
       continue;
     }
-    if (auto dotWaitOp = dyn_cast<nvidia_gpu::WarpGroupDotWaitOp>(user)) {
+    if (isPassthroughWaitLike(user)) {
       unsigned opIndex = use.getOperandNumber();
-      Value result = dotWaitOp->getResult(opIndex);
+      Value result = user->getResult(opIndex);
       setEncoding(result, info, changed, user);
       continue;
     }
@@ -866,10 +681,8 @@ SmallVector<Value> LayoutPropagation::propagateToUsers(Value value,
       continue;
     }
   }
-#ifdef __FLAGTREE_RLC_ENHANCE__
   if (restrictToBackwardLocalChain)
     backwardTouchedValues.insert(changed.begin(), changed.end());
-#endif // __FLAGTREE_RLC_ENHANCE__
   return changed;
 }
 
@@ -896,7 +709,6 @@ void LayoutPropagation::propagateLayout() {
   }
 }
 
-#ifdef __FLAGTREE_RLC_ENHANCE__
 static bool hasSingleUse(Value value) {
   unsigned numUses = 0;
   for (OpOperand &use : value.getUses()) {
@@ -955,6 +767,73 @@ LayoutPropagation::getOrCreateBackwardLayout(Value value) {
   return &entry;
 }
 
+// The conversion-only model does not price the changed lowering of a scalar
+// logarithm. Preserve its scalar lane grouping on MUSA when a writeback layout
+// would widen it to two lanes, in both backward and component proposals.
+static bool widensScalarLog(Value value, Attribute encoding) {
+  if (!value.getDefiningOp<math::LogOp>())
+    return false;
+  auto src = dyn_cast_or_null<BlockedEncodingAttr>(getTensorEncoding(value));
+  auto dst = dyn_cast_or_null<BlockedEncodingAttr>(encoding);
+  return src && dst && src.getSizePerThread().size() == 1 &&
+         dst.getSizePerThread().size() == 1 && src.getSizePerThread()[0] == 1 &&
+         dst.getSizePerThread()[0] == 2;
+}
+
+// Reject choosing or proposing a layout for a tt.scan that narrows
+// sizePerThread along the scan axis relative to the widest blocked candidate
+// already propagated to the scan (e.g. spt=[4] -> [1]). Shrinking
+// sizePerThread[axis] multiplies inter-thread warp-scan / shared-memory passes
+// and scalarizes upstream loads feeding the scan.
+bool LayoutPropagation::narrowsScanAxis(Value value, Attribute encoding) const {
+  auto scanOp = value.getDefiningOp<ScanOp>();
+  if (!scanOp)
+    return false;
+  auto dst = dyn_cast_or_null<BlockedEncodingAttr>(encoding);
+  if (!dst)
+    return false;
+  unsigned axis = scanOp.getAxis();
+  auto dstSpt = dst.getSizePerThread();
+  if (axis >= dstSpt.size())
+    return false;
+  unsigned maxSpt = 0;
+  if (auto src =
+          dyn_cast_or_null<BlockedEncodingAttr>(getTensorEncoding(value)))
+    if (axis < src.getSizePerThread().size())
+      maxSpt = std::max(maxSpt, src.getSizePerThread()[axis]);
+  if (auto it = layouts.find(value); it != layouts.end()) {
+    for (Attribute cand : it->second.encodings) {
+      if (auto blk = dyn_cast_or_null<BlockedEncodingAttr>(cand))
+        if (axis < blk.getSizePerThread().size())
+          maxSpt = std::max(maxSpt, blk.getSizePerThread()[axis]);
+    }
+  }
+  return dstSpt[axis] < maxSpt;
+}
+
+// MUSA LLVM lowers tensor-valued 64-bit integer div/rem inside scf.for into
+// inline bit-by-bit software division loops (udiv-do-while). Widening
+// sizePerThread across such a loop multiplies the intra-warp lane value span
+// (e.g. 32 -> 256), increasing software-division trip counts and warp
+// divergence even when a single post-loop convert_layout is removed.
+static bool loopContainsTensorI64DivRem(scf::ForOp forOp) {
+  bool found = false;
+  forOp.getBody()->walk([&](Operation *op) {
+    if (!isa<arith::DivSIOp, arith::DivUIOp, arith::RemSIOp, arith::RemUIOp>(
+            op))
+      return WalkResult::advance();
+    if (auto tensorTy =
+            dyn_cast<RankedTensorType>(op->getResult(0).getType())) {
+      if (tensorTy.getElementType().isInteger(64)) {
+        found = true;
+        return WalkResult::interrupt();
+      }
+    }
+    return WalkResult::advance();
+  });
+  return found;
+}
+
 bool LayoutPropagation::addBackwardEncoding(Value target, Attribute encoding) {
   if (!encoding || conflictsWithHardEncoding(target, encoding) ||
       narrowsScanAxis(target, encoding))
@@ -971,7 +850,8 @@ bool LayoutPropagation::addBackwardEncoding(Value target, Attribute encoding) {
 bool LayoutPropagation::addSmallComponentEncoding(Value target,
                                                   Attribute encoding) {
   Attribute originalEncoding = getTensorEncoding(target);
-  if (!encoding || !originalEncoding)
+  if (!encoding || !originalEncoding ||
+      conflictsWithHardEncoding(target, encoding))
     return false;
   auto &entry = layouts[target];
   if (entry.encodings.empty())
@@ -983,15 +863,21 @@ bool LayoutPropagation::addSmallComponentEncoding(Value target,
 
 bool LayoutPropagation::addProposalValue(Proposal &proposal, Value target,
                                          Attribute encoding) const {
-  if (!encoding || !getTensorEncoding(target) ||
-      isInexactIntToFpContiguityBoundary(target, encoding) ||
-      narrowsScanAxis(target, encoding))
+  if (conflictsWithHardEncoding(target, encoding) ||
+      widensScalarLog(target, encoding) || narrowsScanAxis(target, encoding))
+    return false;
+  if (!encoding || !getTensorEncoding(target))
     return false;
   auto [it, inserted] = proposal.insert({target, encoding});
   if (!inserted)
     return it->second == encoding;
   return true;
 }
+
+// Defined next to getContigAlongMemoryOrder. Producer-closure collection is
+// earlier in the file, so keep the declaration here with the proposal helpers.
+static bool isInexactIntToFpContiguityBoundary(Value value,
+                                               Attribute candidateEncoding);
 
 Attribute LayoutPropagation::getProposalEncoding(const Proposal &proposal,
                                                  Value value) const {
@@ -1037,8 +923,15 @@ bool LayoutPropagation::collectProducerClosure(Proposal &proposal, Value target,
   // and terminates loop-carried cycles (iter arg -> yield -> iter arg).
   if (auto it = proposal.find(target); it != proposal.end())
     return it->second == encoding;
-  // Keep an inexact integer-to-float conversion whose contiguous width would
-  // change as a boundary; the lowering of that conversion is width-sensitive.
+
+  // A backend may observe different rounding when an inexact integer-to-float
+  // conversion changes its per-thread contiguous width. If the old and proposed
+  // layouts own the same supported number of elements per thread, the backend
+  // can preserve that conversion width explicitly during lowering; keep
+  // collecting the producer chain and mark the conversion only after the
+  // proposal commits. Otherwise treat the result as a proposal boundary.
+  // Integer domains that fit exactly in the destination significand (for
+  // example i1 -> f32) are layout-independent and need neither path.
   if (isInexactIntToFpContiguityBoundary(target, encoding))
     return true;
   if (!addProposalValue(proposal, target, encoding))
@@ -1049,11 +942,12 @@ bool LayoutPropagation::collectProducerClosure(Proposal &proposal, Value target,
   auto collectLoopCarried = [&](scf::ForOp forOp, unsigned resultNumber) {
     Value regionArg = forOp.getRegionIterArg(resultNumber);
     Value result = forOp.getResult(resultNumber);
-    if (auto resultType = dyn_cast<RankedTensorType>(result.getType());
-        resultType && loopContainsTensorI64DivRem(forOp) &&
-        getContigAlongMemoryOrder(resultType.cloneWithEncoding(encoding)) >
-            getContigAlongMemoryOrder(resultType))
-      return false;
+    if (auto resTy = dyn_cast<RankedTensorType>(result.getType())) {
+      if (getContigAlongMemoryOrder(resTy.cloneWithEncoding(encoding)) >
+              getContigAlongMemoryOrder(resTy) &&
+          loopContainsTensorI64DivRem(forOp))
+        return false;
+    }
     if (!addProposalValue(proposal, regionArg, encoding) ||
         !addProposalValue(proposal, result, encoding))
       return false;
@@ -1083,12 +977,7 @@ bool LayoutPropagation::collectProducerClosure(Proposal &proposal, Value target,
   if (auto scanOp = dyn_cast<ScanOp>(defOp)) {
     if (scanOp.getSrcs().size() != 1)
       return false;
-    // Scan lowering supports blocked layouts only; inferSrcEncoding rejects
-    // any other target.
-    Attribute srcEncoding = inferSrcEncoding(defOp, encoding);
-    if (!srcEncoding)
-      return false;
-    return collectProducerClosure(proposal, scanOp.getSrcs()[0], srcEncoding,
+    return collectProducerClosure(proposal, scanOp.getSrcs()[0], encoding,
                                   depth - 1, stopAtConvertSrc, allowBlockArgs);
   }
   if (isSmallComponentForbiddenOp(defOp))
@@ -1118,17 +1007,23 @@ bool LayoutPropagation::collectProducerClosure(Proposal &proposal, Value target,
   }
 
   if (auto loadOp = dyn_cast<LoadOp>(defOp)) {
+    auto ptrType = dyn_cast<RankedTensorType>(loadOp.getPtr().getType());
     auto resultType = dyn_cast<RankedTensorType>(loadOp.getType());
-    if (resultType && widensLoopScalarBf16Load(loadOp, encoding))
+    bool inLoop = defOp->getParentOfType<scf::ForOp>() != nullptr ||
+                  defOp->getParentOfType<scf::WhileOp>() != nullptr;
+    // On MUSA LLVM, widening a loop-resident scalar bf16 load (contig 1 -> >1)
+    // does not vectorize to v2bf16 when feeding bfloat162float; it emits serial
+    // 16-bit scalar loads while halving warp coalescing lanes. Reject such
+    // loop-resident bf16 widening while preserving fp16 vectorization.
+    if (inLoop && resultType && resultType.getElementType().isBF16() &&
+        getContigAlongMemoryOrder(resultType) == 1 &&
+        getContigAlongMemoryOrder(resultType.cloneWithEncoding(encoding)) > 1)
       return false;
     // Retag an expensive (coalesced) load only when the new layout keeps its
     // global access pattern (same fastest dimension, no lost contiguity). An
     // access with no contiguity to preserve may reorder freely, but only
     // outside loops: reshaping a loop-resident scatter stream degrades it.
     if (isExpensiveLoadOrStore(defOp)) {
-      auto ptrType = dyn_cast<RankedTensorType>(loadOp.getPtr().getType());
-      bool inLoop = defOp->getParentOfType<scf::ForOp>() != nullptr ||
-                    defOp->getParentOfType<scf::WhileOp>() != nullptr;
       if (!preservesWritebackMemoryAccess(ptrType, resultType, encoding,
                                           /*allowNarrowerContiguity=*/false) &&
           (inLoop ||
@@ -1277,7 +1172,9 @@ static int64_t getOpLoopFrequencyWeight(Operation *op) {
 
 // Cost of one convert of `value`: its smem round-trip byte estimate (>= 1).
 static int64_t getConvertUnitCost(Value value) {
-  int64_t cost = 32 * getByteCount(value, 32, 32);
+  int64_t cost =
+      kConvertCostPerByte *
+      getByteCount(value, kConvertMinimumElements, kConvertMinimumElementBits);
   return cost == 0 ? 1 : cost;
 }
 
@@ -1433,85 +1330,105 @@ int LayoutPropagation::countConvertsRemovedByProposal(
   return removed;
 }
 
-// True if `value` is, within `depth` producer steps, just a copy of a coalesced
-// ("expensive") load: only converts, casts and cheap layout-preserving
-// elementwise ops ending at such a load, with no compute-bound work
-// (transcendental math or lane-mixing ops). Constants/splats/make_range are
-// neutral fan-in. The depth bound excludes deep reduction/scan networks.
-static bool isCoalescedLoadCopyValue(Value value, int depth) {
-  if (depth <= 0 || !isa<RankedTensorType>(value.getType()))
-    return false;
-  Operation *def = value.getDefiningOp();
-  if (!def)
-    return false;
-  if (isa<LoadOp>(def))
-    return isExpensiveLoadOrStore(def);
-  if (isa<ConvertLayoutOp>(def))
-    return isCoalescedLoadCopyValue(def->getOperand(0), depth - 1);
-  bool isCheapCopyOp =
-      (def->hasTrait<OpTrait::Elementwise>() || isa<BitcastOp>(def)) &&
-      def->getNumRegions() == 0 && !isExpensiveMathOp(def);
-  if (!isCheapCopyOp)
-    return false;
-  bool reachedLoad = false;
-  for (Value operand : def->getOperands()) {
-    if (!isa<RankedTensorType>(operand.getType()))
-      continue; // Scalar fan-in (e.g. a subtraction constant) is neutral.
-    Operation *operandDef = operand.getDefiningOp();
-    if (operandDef && isa<arith::ConstantOp, SplatOp, MakeRangeOp>(operandDef))
-      continue; // Broadcast of a scalar/iota is neutral, not real compute.
-    if (!isCoalescedLoadCopyValue(operand, depth - 1))
-      return false;
-    reachedLoad = true;
-  }
-  return reachedLoad;
-}
-
 // True if the function performs heavy on-chip compute (reduction, scan, atomic
 // or matmul). Such kernels are compute-bound, so collapsing converts on a
 // scatter store still pays off even when the store widens; a pure data-movement
-// kernel has no compute to amortize an amplified store against.
+// or elementwise kernel has no compute anchor to amortize an amplified store
+// against.
 static bool functionHasComputeAnchors(FuncOp funcOp) {
   bool hasCompute = false;
   funcOp.walk([&](Operation *op) {
-    if (isa<ReduceOp, ScanOp, AtomicRMWOp, AtomicCASOp, DotOp, DotScaledOp,
-            nvidia_gpu::WarpGroupDotOp>(op))
+    if (isa<ReduceOp, ScanOp, AtomicRMWOp, AtomicCASOp,
+            mlir::triton::DotOpInterface>(op))
       hasCompute = true;
   });
   return hasCompute;
 }
 
-// True if the proposal reaches at least one global store and every such store
-// writes only a coalesced-load copy (see isCoalescedLoadCopyValue). This marks
-// the memory-bound Load/Store passthrough, where amplifying a scatter store to
-// remove its bridging convert is a net loss.
-static bool proposalStoresOnlyLoadCopies(
-    const llvm::MapVector<Value, Attribute> &proposal) {
-  constexpr int kMaxLoadCopyDepth = 4;
-  bool sawStore = false;
-  for (auto &it : proposal) {
-    for (Operation *user : it.first.getUsers()) {
-      auto storeOp = dyn_cast<StoreOp>(user);
-      if (!storeOp)
-        continue;
-      sawStore = true;
-      if (!isCoalescedLoadCopyValue(storeOp.getValue(), kMaxLoadCopyDepth))
-        return false;
-    }
-  }
-  return sawStore;
+// Unwrap a blocked encoding directly or through a SliceEncodingAttr parent.
+static BlockedEncodingAttr unwrapBlockedEncoding(Attribute enc) {
+  if (auto blocked = dyn_cast_or_null<BlockedEncodingAttr>(enc))
+    return blocked;
+  if (auto slice = dyn_cast_or_null<SliceEncodingAttr>(enc))
+    return dyn_cast_or_null<BlockedEncodingAttr>(slice.getParent());
+  return {};
 }
 
-// A store retag that raises per-thread contiguity beyond what the real address
-// pattern supports does not widen the store; it turns each thread's single
-// scattered access into sizePerThread scattered ones. Only worth committing
-// when it collapses more than one convert (enforced by the caller).
-bool LayoutPropagation::proposalAmplifiesScatterStore(
+// True if switching a 2D+ blocked tensor (or a slice of one) from `baseEnc` to
+// `candEnc` either collapses warp/CTA thread distribution on the original
+// fastest axis down to a single thread (serializing the whole inner row/column
+// into registers, e.g. [2, 16] or [4, 8] or [1, 32] -> [32, 1]) or, on a true
+// multi-dimensional tile (>= 2 non-unit dims), strictly increases per-thread
+// register footprint by reducing active parallel threads.
+static bool collapsesFastAxisParallelism(RankedTensorType type,
+                                         Attribute baseEnc, Attribute candEnc) {
+  if (!type || !baseEnc || !candEnc || baseEnc == candEnc)
+    return false;
+  BlockedEncodingAttr base = unwrapBlockedEncoding(baseEnc);
+  BlockedEncodingAttr cand = unwrapBlockedEncoding(candEnc);
+  if (!base || !cand)
+    return false;
+  ArrayRef<unsigned> baseOrder = base.getOrder();
+  if (baseOrder.size() < 2 || cand.getThreadsPerWarp().size() < 2)
+    return false;
+  unsigned fastDim = baseOrder.front();
+  if (fastDim >= base.getThreadsPerWarp().size() ||
+      fastDim >= cand.getThreadsPerWarp().size())
+    return false;
+  int64_t baseThreads = int64_t(base.getThreadsPerWarp()[fastDim]) *
+                        base.getWarpsPerCTA()[fastDim];
+  int64_t candThreads = int64_t(cand.getThreadsPerWarp()[fastDim]) *
+                        cand.getWarpsPerCTA()[fastDim];
+  if (baseThreads > 1 && candThreads == 1)
+    return true;
+  // For genuine 2D+ tiles (at least two non-unit dimensions; excluding 1xN
+  // broadcast vectors such as addmv's 1x128 operand), reject increasing
+  // per-thread register footprint.
+  unsigned nonUnitDims = 0;
+  for (int64_t dim : type.getShape())
+    if (dim > 1)
+      ++nonUnitDims;
+  if (nonUnitDims >= 2 && isa<BlockedEncodingAttr>(baseEnc) &&
+      isa<BlockedEncodingAttr>(candEnc) &&
+      getTotalElemsPerThread(type.cloneWithEncoding(candEnc)) >
+          getTotalElemsPerThread(type.cloneWithEncoding(baseEnc)))
+    return true;
+  return false;
+}
+
+bool LayoutPropagation::proposalCollapsesFastAxisParallelism(
     const Proposal &proposal) const {
+  for (auto &it : proposal) {
+    auto tensorType = dyn_cast<RankedTensorType>(it.first.getType());
+    if (!tensorType)
+      continue;
+    Attribute candEnc = it.second;
+    if (collapsesFastAxisParallelism(tensorType, tensorType.getEncoding(),
+                                     candEnc))
+      return true;
+    if (auto layoutIt = layouts.find(it.first); layoutIt != layouts.end()) {
+      for (Attribute baseEnc : layoutIt->second.encodings) {
+        if (layoutIt->second.derivedEncodings.contains(baseEnc))
+          continue;
+        if (collapsesFastAxisParallelism(tensorType, baseEnc, candEnc))
+          return true;
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+// Count distinct stores whose retag raises per-thread contiguity beyond what
+// the real address pattern supports, turning each thread's single scattered
+// access into sizePerThread scattered ones.
+int LayoutPropagation::countAmplifiedScatterStores(
+    const Proposal &proposal) const {
+  llvm::SmallDenseSet<Operation *, 4> amplifiedStores;
   for (auto &it : proposal) {
     for (Operation *user : it.first.getUsers()) {
       auto storeOp = dyn_cast<StoreOp>(user);
-      if (!storeOp)
+      if (!storeOp || amplifiedStores.contains(storeOp))
         continue;
       auto ptrType = dyn_cast<RankedTensorType>(storeOp.getPtr().getType());
       if (!ptrType || !ptrType.getEncoding())
@@ -1537,10 +1454,10 @@ bool LayoutPropagation::proposalAmplifiesScatterStore(
         }
       }
       if (int64_t(targetContig) > realContig)
-        return true;
+        amplifiedStores.insert(storeOp);
     }
   }
-  return false;
+  return static_cast<int>(amplifiedStores.size());
 }
 
 // Complement of proposalAmplifiesScatterStore: reject a retag that widens a
@@ -1580,10 +1497,13 @@ bool LayoutPropagation::proposalDecoalescesContiguousStore(
                                             ptrType.getDimSize(order.front()));
       if (rawContig <= currentContig)
         continue;
-      // If the alignment backs the wider width the store still vectorizes; only
-      // a width past the alignment decoalesces it.
-      unsigned align = axisInfoAnalysis->getAlignment(storeOp.getPtr());
-      if (int64_t(targetContig) > int64_t(align))
+      // The store lowering needs both aligned addresses and a uniform
+      // predicate across the vector. A wider register run cannot bypass
+      // either limit.
+      unsigned width = axisInfoAnalysis->getAlignment(storeOp.getPtr());
+      if (Value mask = storeOp.getMask())
+        width = std::min(width, axisInfoAnalysis->getMaskAlignment(mask));
+      if (targetContig > width)
         return true;
     }
   }
@@ -1694,7 +1614,7 @@ bool LayoutPropagation::proposalHasOnlyPairedForBlockArgs(
 
 // Conservatively skip a rank-1 loop-carried accumulator chain that writes a
 // 16-bit-float scalar side output. Its retag payoff hinges on backend
-// scheduling that the cost model cannot see, so it is left on the baseline
+// scheduling that the cost model cannot see, so it is left on its current
 // layout; full-tensor and f32 side outputs are not affected.
 bool LayoutPropagation::proposalHasRiskyScalarSideOutput(
     const Proposal &proposal) const {
@@ -1806,15 +1726,15 @@ bool LayoutPropagation::proposalHasRankChangingLayoutBridge(
 
 bool LayoutPropagation::commitProposal(const Proposal &proposal) {
   bool changed = false;
-  for (auto &it : proposal)
+  for (auto &it : proposal) {
     changed |= addSmallComponentEncoding(it.first, it.second);
+  }
   return changed;
 }
 
 static bool isBackwardPropagationBoundaryOp(Operation *op) {
-  return isLayoutAnchor(op) ||
-         isa<LoadOp, LocalLoadOp, DotOp, DotScaledOp, AtomicRMWOp, AtomicCASOp,
-             nvidia_gpu::WarpGroupDotOp, nvidia_gpu::WarpGroupDotWaitOp,
+  return isLayoutAnchor(op) || isPassthroughWaitLike(op) ||
+         isa<LoadOp, LocalLoadOp, AtomicRMWOp, AtomicCASOp,
              nvidia_gpu::TMEMLoadOp, DescriptorLoadOp, DescriptorGatherOp,
              ReduceOp, scf::ForOp, scf::WhileOp, scf::IfOp, ReshapeOp, TransOp,
              JoinOp, SplitOp, GatherOp>(op);
@@ -2007,28 +1927,86 @@ static bool producerConeReachesReduce(Value value, int depth) {
 // producer and whose result reaches a store/atomic through a short, single-use
 // local chain. This covers cheap cast/index tails without changing reductions,
 // scans, anchors, or control-flow-carried values.
-static bool isBackwardPropagationSeedCandidate(ConvertLayoutOp cvtOp) {
+static bool producerConeWidensScalarLog(Value value, Attribute encoding,
+                                        unsigned depth = 6) {
+  if (widensScalarLog(value, encoding))
+    return true;
+  Operation *op = value.getDefiningOp();
+  if (!op || !depth ||
+      !(isRegionFreeElementwise(op) || isRegionFreeSameEncoding(op)))
+    return false;
+  for (Value operand : op->getOperands())
+    if (producerConeWidensScalarLog(operand, encoding, depth - 1))
+      return true;
+  return false;
+}
+
+// Reject widening a 1D scalar producer chain (sizePerThread 1->N) for a masked
+// bf16 store whose pointer/mask alignment prevents MUSA vectorization (leaving
+// scalar align-2 bfloat stores with uncoalesced stride-N writes across lanes,
+// e.g. unaligned exponential_). Vectorizable bf16 RNG stores (width >= N, such
+// as alpha_dropout/bernoulli_/rand) are unaffected.
+static bool
+isScalarizedBf16WideningStore(StoreOp store, Attribute srcEnc, Attribute dstEnc,
+                              ModuleAxisInfoAnalysis *axisInfoAnalysis) {
+  if (!axisInfoAnalysis || !store || !store.getMask())
+    return false;
+  auto srcBlocked = dyn_cast_or_null<BlockedEncodingAttr>(srcEnc);
+  auto dstBlocked = dyn_cast_or_null<BlockedEncodingAttr>(dstEnc);
+  if (!srcBlocked || !dstBlocked || srcBlocked.getSizePerThread().size() != 1 ||
+      dstBlocked.getSizePerThread().size() != 1 ||
+      srcBlocked.getSizePerThread()[0] != 1 ||
+      dstBlocked.getSizePerThread()[0] <= 1)
+    return false;
+  auto storedTy = dyn_cast<RankedTensorType>(store.getValue().getType());
+  if (!storedTy || !storedTy.getElementType().isBF16())
+    return false;
+  unsigned targetVec = static_cast<unsigned>(dstBlocked.getSizePerThread()[0]);
+  unsigned width = axisInfoAnalysis->getAlignment(store.getPtr());
+  width = std::min(width, axisInfoAnalysis->getMaskAlignment(store.getMask()));
+  return width < targetVec;
+}
+
+static bool isBackwardPropagationSeedCandidate(
+    ConvertLayoutOp cvtOp, ModuleAxisInfoAnalysis *axisInfoAnalysis = nullptr) {
   if (isInsideStructuredControlFlow(cvtOp))
     return false;
 
   Attribute srcEncoding = getTensorEncoding(cvtOp.getSrc());
   Attribute dstEncoding = getTensorEncoding(cvtOp.getResult());
-  if (!isa_and_nonnull<BlockedEncodingAttr>(srcEncoding) ||
-      !isa_and_nonnull<BlockedEncodingAttr>(dstEncoding))
+  auto srcBlocked = dyn_cast_or_null<BlockedEncodingAttr>(srcEncoding);
+  auto dstBlocked = dyn_cast_or_null<BlockedEncodingAttr>(dstEncoding);
+  if (!srcBlocked || !dstBlocked)
     return false;
   if (isSliceEncoding(srcEncoding) || isSliceEncoding(dstEncoding))
     return false;
 
   Value src = cvtOp.getSrc();
+  // Value, address and mask seeds of the same store must agree: an index seed
+  // can otherwise pull the shared RNG producer chain around the value guard.
+  if (producerConeWidensScalarLog(src, dstEncoding))
+    return false;
+  Value tail = cvtOp.getResult();
+  for (unsigned depth = 0; depth <= 4 && hasSingleUse(tail); ++depth) {
+    Operation *user = *tail.getUsers().begin();
+    if (auto store = dyn_cast<StoreOp>(user)) {
+      Value stored = store.getValue();
+      if (auto cvt = stored.getDefiningOp<ConvertLayoutOp>())
+        stored = cvt.getSrc();
+      if (producerConeWidensScalarLog(stored, dstEncoding))
+        return false;
+      if (isScalarizedBf16WideningStore(store, srcEncoding, dstEncoding,
+                                        axisInfoAnalysis))
+        return false;
+      break;
+    }
+    if (!isBackwardPropagationTailUser(user, tail) ||
+        user->getNumResults() != 1)
+      break;
+    tail = user->getResult(0);
+  }
   if (isFrozenLayoutValue(src))
     return false;
-#ifdef __TLE__
-  // Do not seed backward propagation on a TLE cluster remote-address chain (see
-  // valueOnTleRemotePointerPath); retagging it corrupts the distributed access.
-  if (valueOnTleRemotePointerPath(src) ||
-      valueOnTleRemotePointerPath(cvtOp.getResult()))
-    return false;
-#endif // __TLE__
   if (!isBackwardPropagationSourceCandidate(src.getDefiningOp()))
     return false;
   if (!hasSingleUse(src) || !hasSingleUse(cvtOp.getResult()))
@@ -2075,12 +2053,16 @@ SmallVector<Value> LayoutPropagation::propagateToOperands(Value value,
 }
 
 bool LayoutPropagation::propagateLayoutBackward() {
-  if (!enableBackwardPropagation)
+  if (!enableEnhance)
     return false;
 
   SmallVector<Value> queue;
+  const bool memoryMovementOnly = !functionHasComputeAnchors(funcOp);
   funcOp.walk([&](ConvertLayoutOp cvtOp) {
-    if (!isBackwardPropagationSeedCandidate(cvtOp))
+    if (isExplicitLayoutConversion(cvtOp))
+      return;
+    if (!isBackwardPropagationSeedCandidate(
+            cvtOp, memoryMovementOnly ? axisInfoAnalysis : nullptr))
       return;
 
     Attribute srcEnc = getTensorEncoding(cvtOp.getSrc());
@@ -2115,8 +2097,12 @@ bool LayoutPropagation::propagateLayoutBackward() {
 }
 
 static bool isSmallComponentForbiddenOp(Operation *op) {
-  return isa<DotOp, DotScaledOp, AtomicRMWOp, AtomicCASOp,
-             nvidia_gpu::WarpGroupDotOp, nvidia_gpu::WarpGroupDotWaitOp,
+  if (isExplicitLayoutConversion(op))
+    return true;
+  if (auto load = dyn_cast<LoadOp>(op); load && load.getIsVolatile())
+    return true;
+  return isPassthroughWaitLike(op) ||
+         isa<mlir::triton::DotOpInterface, AtomicRMWOp, AtomicCASOp,
              nvidia_gpu::TMEMLoadOp, DescriptorLoadOp, DescriptorGatherOp,
              DescriptorOpInterface, ReduceOp, ScanOp>(op);
 }
@@ -2172,6 +2158,56 @@ static unsigned getContigAlongMemoryOrder(RankedTensorType type) {
   return dim < contigPerThread.size() ? contigPerThread[dim] : 1;
 }
 
+// True when every integer value admitted by the source type has an exact
+// representation in the destination floating-point type. In that case scalar
+// and vector lowering cannot differ by rounding, so changing layout width is
+// safe even on backends that otherwise request the int-to-fp guard.
+static bool isExactlyRepresentableIntToFp(Operation *op) {
+  if (!op || !isa<arith::SIToFPOp, arith::UIToFPOp>(op) ||
+      op->getNumOperands() != 1 || op->getNumResults() != 1)
+    return false;
+  auto srcType = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+  auto dstType = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+  if (!srcType || !dstType)
+    return false;
+  auto intType = dyn_cast<IntegerType>(srcType.getElementType());
+  auto floatType = dyn_cast<FloatType>(dstType.getElementType());
+  if (!intType || !floatType)
+    return false;
+  return intType.getWidth() <= floatType.getFPMantissaWidth();
+}
+
+// True when a proposal changes the contiguous width of an inexact
+// integer-to-float conversion in a way the backend lowering cannot preserve.
+// i32 -> f32 conversions whose per-thread element count stays at 2 or 4 are
+// handled by the MUSA lowering's vector cast path and are not boundaries.
+static bool isInexactIntToFpContiguityBoundary(Value value,
+                                               Attribute candidateEncoding) {
+  Operation *defOp = value.getDefiningOp();
+  if (!defOp || !isa<arith::SIToFPOp, arith::UIToFPOp>(defOp) ||
+      isExactlyRepresentableIntToFp(defOp))
+    return false;
+  auto currentType = dyn_cast<RankedTensorType>(value.getType());
+  if (!currentType || !candidateEncoding ||
+      currentType.getEncoding() == candidateEncoding)
+    return false;
+  RankedTensorType candidateType =
+      currentType.cloneWithEncoding(candidateEncoding);
+  if (getContigAlongMemoryOrder(currentType) ==
+      getContigAlongMemoryOrder(candidateType))
+    return false;
+  auto srcType = dyn_cast<RankedTensorType>(defOp->getOperand(0).getType());
+  if (srcType && srcType.getElementType().isInteger(32) &&
+      currentType.getElementType().isF32() &&
+      getTotalElemsPerThread(currentType) ==
+          getTotalElemsPerThread(candidateType)) {
+    unsigned elems = getTotalElemsPerThread(currentType);
+    if (elems == 2 || elems == 4)
+      return false;
+  }
+  return true;
+}
+
 // A writeback retag (ptr/value/mask onto the value's layout) is profitable only
 // when the layout still writes along the same fastest memory dimension with a
 // reasonable per-thread width; otherwise it trades a convert for a worse global
@@ -2182,6 +2218,7 @@ static bool preservesWritebackMemoryAccess(RankedTensorType ptrType,
                                            RankedTensorType valueType,
                                            Attribute targetEncoding,
                                            bool allowNarrowerContiguity) {
+  constexpr int kMinimumWritebackBits = 32;
   if (!ptrType || !valueType || !targetEncoding ||
       !isa<DistributedEncodingTrait>(targetEncoding))
     return false;
@@ -2206,7 +2243,7 @@ static bool preservesWritebackMemoryAccess(RankedTensorType ptrType,
   Type elementType = valueType.getElementType();
   unsigned elementBits =
       elementType.isIntOrFloat() ? elementType.getIntOrFloatBitWidth() : 0;
-  return targetContig * elementBits >= 32;
+  return int64_t(targetContig) * elementBits >= kMinimumWritebackBits;
 }
 
 // True if retagging the coalesced access at `ptr` to `targetEncoding` widens
@@ -2245,6 +2282,44 @@ static bool widensPastVectorAccess(ModuleAxisInfoAnalysis *axisInfo, Value ptr,
   return contiguity > current;
 }
 
+// Packing a pair into each lane reduces consecutive lane coverage if
+// alignment or the predicate still forces two separate stores.
+static bool losesCoalescedScalarStorePairs(StoreOp store, Attribute encoding,
+                                           ModuleAxisInfoAnalysis &axisInfo) {
+  auto module = store->getParentOfType<ModuleOp>();
+  auto target = module->getAttrOfType<StringAttr>("ttg.target");
+  if (!target || target.getValue() != "musa:31")
+    return false;
+
+  Value ptr = store.getPtr();
+  auto type = dyn_cast<RankedTensorType>(ptr.getType());
+  if (!type || !isa_and_nonnull<BlockedEncodingAttr>(type.getEncoding()) ||
+      !isa_and_nonnull<BlockedEncodingAttr>(encoding))
+    return false;
+  auto proposed = type.cloneWithEncoding(encoding);
+  auto order = getOrderForMemory(type);
+  auto proposedOrder = getOrderForMemory(proposed);
+  if (order.empty() || proposedOrder.empty() ||
+      order.front() != proposedOrder.front() ||
+      getContigAlongMemoryOrder(type) != 1 ||
+      getContigAlongMemoryOrder(proposed) != 2)
+    return false;
+
+  unsigned axis = order.front();
+  const auto *pointerFacts = axisInfo.getAxisInfo(ptr);
+  if (!pointerFacts || pointerFacts->getContiguity(axis) < 2 ||
+      getThreadsPerWarp(proposed)[axis] >= getThreadsPerWarp(type)[axis])
+    return false;
+
+  // The memory axis stays the same, so reuse the logical alignment and
+  // predicate facts. The old layout's per-thread contiguity would cap the
+  // projected vector at one even for a fully aligned pair.
+  unsigned width = axisInfo.getAlignment(ptr);
+  if (Value mask = store.getMask())
+    width = std::min(width, axisInfo.getMaskAlignment(mask));
+  return width < 2;
+}
+
 static bool preservesStoreMemoryAccess(StoreOp storeOp,
                                        Attribute targetEncoding) {
   return preservesWritebackMemoryAccess(
@@ -2277,13 +2352,17 @@ static int64_t getStoreThreadParallelism(RankedTensorType type) {
 }
 
 // A store retag only helps when the target layout still coalesces the write.
-// Two failure modes are rejected:
+// Three failure modes are rejected:
 //   1. The fastest memory dimension collapses to a single element (e.g. a
 //      reduction result written as an Nx1 tensor gains no coalescing).
 //   2. A store with a degenerate (size-1) dimension whose target spreads it
 //      across fewer cooperating threads than the address's own layout (a
-//      per-row scalar side output). Non-degenerate stores are real
-//      vectors/matrices and left to the cost model.
+//      per-row scalar side output).
+//   3. Any store whose target reduces active thread parallelism without
+//      increasing per-thread contiguity along the fastest memory dimension
+//      (e.g. a 1D vector store retagged from a full blocked layout onto a
+//      replicated SliceEncodingAttr, serializing N× more scalar stores per
+//      active lane while leaving sibling lanes masked off).
 static bool storeRetagCoalesces(RankedTensorType ptrType,
                                 Attribute targetEncoding) {
   if (!ptrType || !targetEncoding)
@@ -2294,12 +2373,11 @@ static bool storeRetagCoalesces(RankedTensorType ptrType,
     return false;
   if (ptrType.getDimSize(order.front()) <= 1)
     return false;
-  // Failure mode 2 (see above): the parallelism check only guards stores with a
-  // size-1 degenerate dimension; real vector/matrix stores are left to the cost
-  // model.
   bool hasDegenerateDim = llvm::is_contained(ptrType.getShape(), 1);
-  if (hasDegenerateDim && getStoreThreadParallelism(targetType) <
-                              getStoreThreadParallelism(ptrType))
+  if (getStoreThreadParallelism(targetType) <
+          getStoreThreadParallelism(ptrType) &&
+      (hasDegenerateDim || getContigAlongMemoryOrder(targetType) <=
+                               getContigAlongMemoryOrder(ptrType)))
     return false;
   return true;
 }
@@ -2331,7 +2409,7 @@ static bool isOrderIndifferentAccess(ModuleAxisInfoAnalysis *axisInfo,
 }
 
 bool LayoutPropagation::solveSmallComponents() {
-  if (!enableSmallComponentSolving)
+  if (!enableEnhance)
     return false;
 
   constexpr int kMaxStoreTailDepth = 8;
@@ -2373,42 +2451,78 @@ bool LayoutPropagation::solveSmallComponents() {
     return false;
   };
 
+  // MUSA device evidence shows that changing a Philox chain from
+  // sizePerThread=1 to sizePerThread=2 can change LLVM lowering and move one
+  // FP16 result by one ULP. Producer closures isolate those inexact int-to-fp
+  // results as boundaries. Keep this final guard for proposal kinds that add
+  // values directly rather than through collectProducerClosure.
+  auto proposalChangesUnsupportedIntToFpContiguity =
+      [](const Proposal &proposal) {
+        for (auto &it : proposal) {
+          if (isInexactIntToFpContiguityBoundary(it.first, it.second))
+            return true;
+        }
+        return false;
+      };
+
+  auto proposalWidensScalarizedBf16Store = [&](const Proposal &proposal) {
+    if (!memoryMovementOnly || !axisInfoAnalysis)
+      return false;
+    for (auto &it : proposal) {
+      Attribute srcEnc = getTensorEncoding(it.first);
+      for (Operation *user : it.first.getUsers()) {
+        if (auto store = dyn_cast<StoreOp>(user)) {
+          if (isScalarizedBf16WideningStore(store, srcEnc, it.second,
+                                            axisInfoAnalysis))
+            return true;
+        } else if (auto cvt = dyn_cast<ConvertLayoutOp>(user)) {
+          for (Operation *cvtUser : cvt.getResult().getUsers()) {
+            if (auto store = dyn_cast<StoreOp>(cvtUser)) {
+              if (isScalarizedBf16WideningStore(store, srcEnc, it.second,
+                                                axisInfoAnalysis))
+                return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  };
+
   auto commitIfProfitable = [&](Proposal &proposal, bool requireBenefit,
                                 bool rejectReachableReductionOrScan = true,
                                 bool restrictWeakStoreProposals = false) {
     if (proposal.empty())
       return false;
-#ifdef __TLE__
-    // Skip any component on a TLE cluster remote-address chain; retagging it
-    // corrupts the remote access (see valueOnTleRemotePointerPath). Nor retag
-    // an explicit (tle.gpu.set_layout) value away from its encoding.
-    for (auto &it : proposal)
-      if (valueOnTleRemotePointerPath(it.first) ||
-          conflictsWithHardEncoding(it.first, it.second))
-        return false;
-#endif // __TLE__
-    for (auto &it : proposal)
-      if (isInexactIntToFpContiguityBoundary(it.first, it.second))
-        return false;
+    if (proposalChangesUnsupportedIntToFpContiguity(proposal))
+      return false;
+    if (proposalWidensScalarizedBf16Store(proposal))
+      return false;
     int removedConverts = countConvertsRemovedByProposal(proposal);
     if (removedConverts == 0)
       return false;
+    if (proposalCollapsesFastAxisParallelism(proposal))
+      return false;
+    int amplifiedScatterStores = countAmplifiedScatterStores(proposal);
+    bool hasLoopResident = proposalHasLoopResidentValue(proposal);
     // A "weak" proposal removes a single one-shot convert outside any loop; its
     // layout ripple can cost more than it saves, so only loop-resident or
     // multi-convert components are admitted.
-    bool isWeakProposal =
-        removedConverts < 2 && !proposalHasLoopResidentValue(proposal);
+    bool isWeakProposal = removedConverts < 2 && !hasLoopResident;
     if (isWeakProposal &&
-        (restrictWeakStoreProposals || proposalAmplifiesScatterStore(proposal)))
+        (restrictWeakStoreProposals || amplifiedScatterStores > 0))
       return false;
-    // In a pure data-movement kernel, amplifying a scatter store to remove a
-    // convert is a loss when the stored value is only a copy of a coalesced
-    // load (the bridging convert is an on-chip reshuffle cheaper than the
-    // amplified global store). Compute kernels are excluded by the two
-    // predicates.
+    // Outside loops, amplifying K scatter stores to remove <= K converts (e.g.
+    // two interleaved complex stores merged on a shared mask) is never
+    // amortized: every store pays global scatter amplification for one convert.
+    if (amplifiedScatterStores > 0 && !hasLoopResident &&
+        removedConverts <= amplifiedScatterStores)
+      return false;
+    // In a pure data-movement / elementwise kernel (no reduction/scan/atomic/
+    // matmul), global memory traffic dominates even with SFU ops like cos/sin,
+    // so amplifying a scatter store on a writeback tail is always a net loss.
     if (restrictWeakStoreProposals && memoryMovementOnly &&
-        proposalAmplifiesScatterStore(proposal) &&
-        proposalStoresOnlyLoadCopies(proposal))
+        amplifiedScatterStores > 0)
       return false;
     // In a pure data-movement kernel a tt.join/tt.split radix butterfly has no
     // compute anchor to amortize a relayout; collapsing its bridging convert
@@ -2485,7 +2599,10 @@ bool LayoutPropagation::solveSmallComponents() {
       return collectStoreAddressOperand(proposal, operand, encoding);
     };
     if (auto storeOp = dyn_cast<StoreOp>(user)) {
-      if (!preservesStoreMemoryAccess(storeOp, encoding) ||
+      if (!preservesStoreMemoryAccess(storeOp, encoding))
+        return false;
+      if ((axisInfoAnalysis && losesCoalescedScalarStorePairs(
+                                   storeOp, encoding, *axisInfoAnalysis)) ||
           widensPastVectorAccess(
               axisInfoAnalysis, storeOp.getPtr(), storeOp.getMask(),
               getElementTypeOrSelf(storeOp.getValue().getType()), encoding))
@@ -2507,9 +2624,12 @@ bool LayoutPropagation::solveSmallComponents() {
     auto valType = dyn_cast<RankedTensorType>(atomicOp.getVal().getType());
     if (!ptrType || !valType)
       return false;
-    // MUSA scalarizes atomics per thread; do not increase per-thread work.
-    if (getTotalElemsPerThread(valType.cloneWithEncoding(encoding)) >
-        getTotalElemsPerThread(valType))
+    // MUSA scalarizes atomics per thread. Removing a conversion must not
+    // increase that serial work or reduce the number of active atomic lanes.
+    int64_t currentElements = getTotalElemsPerThread(valType);
+    int64_t candidateElements =
+        getTotalElemsPerThread(valType.cloneWithEncoding(encoding));
+    if (candidateElements > currentElements)
       return false;
     if (!preservesWritebackMemoryAccess(ptrType, valType, encoding,
                                         /*allowNarrowerContiguity=*/false) ||
@@ -2624,12 +2744,12 @@ bool LayoutPropagation::solveSmallComponents() {
     if (!hasSingleUse(src))
       return false;
     // An MMA-derived slice may replicate the value across warps with many
-    // elements per thread. Committing a loop-resident chain onto it trades the
-    // convert's smem broadcast for a far larger per-iteration register/load
-    // footprint; bound it like the duplicable-load path does.
-    if (isMmaSliceEncoding(targetEncoding) &&
-        (cvtOp->getParentOfType<scf::ForOp>() ||
-         cvtOp->getParentOfType<scf::WhileOp>())) {
+    // elements per thread (e.g. a 128-element epilogue bias replicated to 16
+    // scalar loads/thread on a 256-register SQMMA kernel). Cap the replicated
+    // per-thread footprint (256 bits inside loops, 128 bits outside loops).
+    if (isMmaSliceEncoding(targetEncoding)) {
+      bool inLoop = cvtOp->getParentOfType<scf::ForOp>() != nullptr ||
+                    cvtOp->getParentOfType<scf::WhileOp>() != nullptr;
       auto resultType = cast<RankedTensorType>(result.getType());
       Type elementType = resultType.getElementType();
       int64_t elementBits =
@@ -2637,7 +2757,7 @@ bool LayoutPropagation::solveSmallComponents() {
       if (int64_t(getTotalElemsPerThread(
               resultType.cloneWithEncoding(targetEncoding))) *
               elementBits >
-          256)
+          (inLoop ? 256 : 128))
         return false;
     }
     // Only solve for final layout boundaries: if the result flows into another
@@ -2689,10 +2809,6 @@ bool LayoutPropagation::solveSmallComponents() {
                                    bool rejectReachableReductionOrScan = true,
                                    bool restrictWeakStoreProposals = false) {
     bool localChanged = false;
-#ifdef __TLE__
-    proposals = triton::tle::mergeCompatibleProposals(
-        std::move(proposals), proposalsOverlapAndCompatible, mergeProposalInto);
-#else
     bool merged = true;
     while (merged) {
       merged = false;
@@ -2707,7 +2823,6 @@ bool LayoutPropagation::solveSmallComponents() {
         }
       }
     }
-#endif
     for (Proposal &proposal : proposals)
       localChanged |= commitIfProfitable(proposal, /*requireBenefit=*/true,
                                          rejectReachableReductionOrScan,
@@ -2762,6 +2877,8 @@ bool LayoutPropagation::solveSmallComponents() {
   // Direct cheap store tails.
   SmallVector<Proposal> storeTailProposals;
   funcOp.walk([&](ConvertLayoutOp cvtOp) {
+    if (isExplicitLayoutConversion(cvtOp))
+      return;
     Value src = cvtOp.getSrc();
     Value result = cvtOp.getResult();
     if (!getTensorEncoding(src) || !getTensorEncoding(result) ||
@@ -2780,6 +2897,8 @@ bool LayoutPropagation::solveSmallComponents() {
   // Producer-side local chains ending at a convert_layout.
   SmallVector<Proposal> producerSideProposals;
   funcOp.walk([&](ConvertLayoutOp cvtOp) {
+    if (isExplicitLayoutConversion(cvtOp))
+      return;
     Proposal proposal;
     if (collectProducerSideConvert(proposal, cvtOp))
       producerSideProposals.push_back(std::move(proposal));
@@ -2811,14 +2930,6 @@ collectUseTargets(OpOperand &use, Attribute enc,
   }
   if (auto yieldOp = dyn_cast<scf::YieldOp>(user)) {
     auto parent = yieldOp->getParentOp();
-#ifdef __TLE__
-    // Keep the cost model on the same region edge as forward propagation.
-    if (auto whileOp = dyn_cast<scf::WhileOp>(parent)) {
-      targets.push_back(
-          {whileOp.getBeforeArguments()[use.getOperandNumber()], enc});
-      return;
-    }
-#endif // __TLE__
     if (isa<scf::ForOp, scf::IfOp, scf::WhileOp>(parent))
       targets.push_back({parent->getResult(use.getOperandNumber()), enc});
     if (auto forOp = dyn_cast<scf::ForOp>(parent))
@@ -2835,7 +2946,7 @@ collectUseTargets(OpOperand &use, Attribute enc,
     targets.push_back({whileOp->getResult(argIndex), enc});
     return;
   }
-  if (isa<nvidia_gpu::WarpGroupDotWaitOp>(user)) {
+  if (isPassthroughWaitLike(user)) {
     Value result = user->getResult(use.getOperandNumber());
     if (getTensorEncoding(result))
       targets.push_back({result, enc});
@@ -2908,8 +3019,9 @@ LayoutPropagation::getDefiningOpConversionCost(Value value,
 
   if (!(defOp->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
         defOp->hasTrait<OpTrait::Elementwise>() ||
+        isPassthroughWaitLike(defOp) ||
         isa<LoadOp, ReduceOp, ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp,
-            GatherOp, nvidia_gpu::WarpGroupDotWaitOp>(defOp)))
+            GatherOp>(defOp)))
     return 0;
 
   Attribute srcEncoding = inferSrcEncoding(defOp, encoding);
@@ -3098,7 +3210,8 @@ void LayoutPropagation::resolveConflictsByComponent(
   constexpr int kNumPasses = 2;
   DenseSet<Value> moved;
   for (int pass = 0; pass < kNumPasses; ++pass) {
-    for (auto &[root, members] : components) {
+    for (auto &component : components) {
+      auto &members = component.second;
       DenseSet<Value> inComponent(members.begin(), members.end());
       SmallVector<Attribute> shared(candidates.lookup(members.front()));
       bool skip = false;
@@ -3226,6 +3339,12 @@ void LayoutPropagation::resolveConflictsByComponent(
           priceAssignment([&](Value v) { return resolved.lookup(v); });
       Attribute best;
       for (Attribute enc : shared) {
+        bool collapsesAxis = llvm::any_of(members, [&](Value m) {
+          return collapsesFastAxisParallelism(
+              dyn_cast<RankedTensorType>(m.getType()), resolved.lookup(m), enc);
+        });
+        if (collapsesAxis)
+          continue;
         auto cost = priceAssignment([&](Value) { return enc; });
         bool better = adjacentToMoved ? cost.total < bestCost.total
                                       : cost.inLoop < bestCost.inLoop &&
@@ -3248,10 +3367,8 @@ void LayoutPropagation::resolveConflictsByComponent(
     }
   }
 }
-#endif // __FLAGTREE_RLC_ENHANCE__
 
 void LayoutPropagation::resolveConflicts() {
-#ifdef __FLAGTREE_RLC_ENHANCE__
   // A value reached only through synthesized parents keeps its own encoding
   // as an option, so it stays as it is unless a component finds a synthesized
   // parent cheaper.
@@ -3268,17 +3385,13 @@ void LayoutPropagation::resolveConflicts() {
   // Candidate sets for component-level resolution, captured before the
   // per-value rules below collapse them.
   llvm::MapVector<Value, SmallVector<Attribute>> componentCandidates;
-  if (enableCostBasedResolution) {
+  if (enableEnhance) {
     for (auto &it : layouts) {
       const LayoutInfo &info = it.second;
-      if (info.encodings.size() <= 1 ||
+      if (!info.hardEncodings.empty() || info.encodings.size() <= 1 ||
           smallComponentPreferredEncoding.contains(it.first) ||
           !isa<RankedTensorType>(it.first.getType()))
         continue;
-#ifdef __TLE__
-      if (!info.hardEncodings.empty())
-        continue;
-#endif // __TLE__
       bool blockedOnly = llvm::all_of(info.encodings, [](Attribute enc) {
         return isBlockedOrBlockedSliceEncoding(enc);
       });
@@ -3287,24 +3400,12 @@ void LayoutPropagation::resolveConflicts() {
             info.encodings.begin(), info.encodings.end());
     }
   }
-#endif // __FLAGTREE_RLC_ENHANCE__
   for (auto &it : layouts) {
     LayoutInfo &info = it.second;
-#ifdef __TLE__
-    // A directly requested layout is stronger than layouts propagated from
-    // other values, including another explicit layout across a conversion.
-    if (Attribute explicitEncoding = getPinnedTleLayout(it.first)) {
-      info.encodings.clear();
-      info.encodings.insert(explicitEncoding);
-      info.hardEncodings.clear();
-      info.hardEncodings.insert(explicitEncoding);
-      continue;
-    }
-#endif
     if (info.encodings.size() <= 1)
       continue;
-#ifdef __TLE__
-    // An explicit (tle.gpu.set_layout) encoding wins over every rule below.
+    Value value = it.first;
+    Operation *defOp = value.getDefiningOp();
     if (!info.hardEncodings.empty()) {
       Attribute encoding = *info.hardEncodings.begin();
       info.encodings.clear();
@@ -3313,10 +3414,6 @@ void LayoutPropagation::resolveConflicts() {
       info.hardEncodings.insert(encoding);
       continue;
     }
-#endif // __TLE__
-#ifdef __FLAGTREE_RLC_ENHANCE__
-    Value value = it.first;
-    Operation *defOp = value.getDefiningOp();
     if (auto preferred = smallComponentPreferredEncoding.lookup(value)) {
       if (info.encodings.contains(preferred)) {
         info.encodings.clear();
@@ -3324,7 +3421,7 @@ void LayoutPropagation::resolveConflicts() {
         continue;
       }
     }
-    if (!enableCostBasedResolution || !isExtensionTouchedValue(value) ||
+    if (!enableEnhance || !isExtensionTouchedValue(value) ||
         !shouldUseCostBasedResolution(info)) {
       // Derived (synthesized-parent) encodings are left to the cost-based
       // component resolution below.
@@ -3353,6 +3450,8 @@ void LayoutPropagation::resolveConflicts() {
 
     SmallVector<std::pair<Attribute, int64_t>> candidateCosts;
     for (Attribute enc : info.encodings) {
+      if (narrowsScanAxis(value, enc))
+        continue;
       int64_t cost = getDefiningOpConversionCost(value, enc);
 
       for (OpOperand &use : value.getUses())
@@ -3370,51 +3469,43 @@ void LayoutPropagation::resolveConflicts() {
       if (cost == minCost)
         tied.push_back(enc);
 
-    // On a cost tie there is no concrete benefit in changing the layout, so
-    // prefer the value's current encoding to keep the rewritten IR identical
-    // to the baseline. Only fall back to the legacy preference when the
-    // current encoding is not among the tied candidates.
+    // On a cost tie there is no concrete benefit in deviating from the OFF
+    // baseline: backward-created values keep their original IR encoding, while
+    // forward-propagated values keep the legacy forward-pass preference so a
+    // 0-vs-0 tie cannot revert forward propagation back to an uncoalesced
+    // default layout (e.g. bitonic sort sizePerThread=[8] -> [1]).
     Attribute bestEncoding = tied[0];
     if (tied.size() > 1) {
-      if (Attribute currentEncoding = getTensorEncoding(value);
-          currentEncoding && llvm::is_contained(tied, currentEncoding)) {
-        bestEncoding = currentEncoding;
+      if (backwardCreatedValues.contains(value)) {
+        if (Attribute currentEncoding = getTensorEncoding(value);
+            currentEncoding && llvm::is_contained(tied, currentEncoding))
+          bestEncoding = currentEncoding;
       } else {
+        SmallVector<Attribute> legacy;
+        for (Attribute e : info.encodings)
+          if (!info.derivedEncodings.contains(e))
+            legacy.push_back(e);
+        if (legacy.empty())
+          legacy.assign(info.encodings.begin(), info.encodings.end());
+        Attribute legacyEncoding = legacy.front();
         bool isLoadOrStore =
             defOp && isa<LoadOp, StoreOp, AtomicRMWOp, AtomicCASOp>(defOp);
-        for (Attribute e : tied) {
+        for (Attribute e : legacy) {
           if ((isLoadOrStore && isa<BlockedEncodingAttr>(e)) ||
               (!isLoadOrStore && isa<MmaEncodingTrait>(e))) {
-            bestEncoding = e;
+            legacyEncoding = e;
             break;
           }
         }
+        if (llvm::is_contained(tied, legacyEncoding))
+          bestEncoding = legacyEncoding;
       }
     }
     info.encodings.clear();
     info.encodings.insert(bestEncoding);
-#else  // __FLAGTREE_RLC_ENHANCE__
-    Operation *op = it.first.getDefiningOp();
-    // Hacky resolve, prefer block encoding.
-    // TODO: add a proper heuristic.
-    Attribute encoding = *info.encodings.begin();
-    bool isLoadOrStore =
-        op && isa<LoadOp, StoreOp, AtomicRMWOp, AtomicCASOp>(op);
-    for (Attribute e : info.encodings) {
-      if ((isLoadOrStore && isa<BlockedEncodingAttr>(e)) ||
-          (!isLoadOrStore && isa<MmaEncodingTrait>(e))) {
-        encoding = e;
-        break;
-      }
-    }
-    info.encodings.clear();
-    info.encodings.insert(encoding);
-#endif // __FLAGTREE_RLC_ENHANCE__
   }
-#ifdef __FLAGTREE_RLC_ENHANCE__
   if (!componentCandidates.empty())
     resolveConflictsByComponent(componentCandidates);
-#endif // __FLAGTREE_RLC_ENHANCE__
 }
 
 void LayoutPropagation::dump() {
@@ -3426,10 +3517,6 @@ void LayoutPropagation::dump() {
     llvm::errs() << " \n encoding:\n";
     for (auto encoding : it.second.encodings) {
       encoding.print(llvm::errs());
-#ifdef __TLE__
-      if (it.second.hardEncodings.contains(encoding))
-        llvm::errs() << " [hard]";
-#endif // __TLE__
       llvm::errs() << "\n";
     }
     llvm::errs() << "--\n";
@@ -3481,14 +3568,13 @@ void LayoutPropagation::rewriteRegion(Region &region) {
       } else {
         // If we don't need to rewrite the op we still need to remap the
         // operands.
-#ifdef __FLAGTREE_RLC_ENHANCE__
         //
         // Phase 2 may have retagged a store's value. A store needs ptr/value/
         // mask on one encoding, so move the whole store onto that layout only
         // when every tensor operand already resolves to it; otherwise keep the
-        // baseline per-operand remap (which converts the value back).
+        // per-operand remap (which converts the value back).
         Attribute storeEncoding;
-        if (enableSmallComponentSolving) {
+        if (enableEnhance) {
           if (auto storeOp = dyn_cast<StoreOp>(&op)) {
             if (smallComponentPreferredEncoding.contains(storeOp.getValue())) {
               if (auto it = layouts.find(storeOp.getValue());
@@ -3508,15 +3594,12 @@ void LayoutPropagation::rewriteRegion(Region &region) {
             }
           }
         }
-#endif // __FLAGTREE_RLC_ENHANCE__
         for (OpOperand &operand : op.getOpOperands()) {
-#ifdef __FLAGTREE_RLC_ENHANCE__
           if (storeEncoding && isa<RankedTensorType>(operand.get().getType())) {
             Value newOperand = getValueAs(operand.get(), storeEncoding);
             op.setOperand(operand.getOperandNumber(), newOperand);
             continue;
           }
-#endif // __FLAGTREE_RLC_ENHANCE__
           auto it = layouts.find(operand.get());
           if (it == layouts.end())
             continue;
@@ -3530,19 +3613,14 @@ void LayoutPropagation::rewriteRegion(Region &region) {
       }
     }
   }
-#ifdef __FLAGTREE_RLC_ENHANCE__
   // A phase extension can retag a value so that an op queued for deletion still
   // has a live use; skip erasing those. With all extensions off the queue only
   // holds fully-replaced ops, so this matches the original unconditional erase.
   for (Operation *op : llvm::reverse(opToDelete)) {
-    if (hasLayoutPropagationExtensions() && !allResultsHaveNoUses(op))
+    if (enableEnhance && !allResultsHaveNoUses(op))
       continue;
     op->erase();
   }
-#else  // __FLAGTREE_RLC_ENHANCE__
-  for (Operation *op : llvm::reverse(opToDelete))
-    op->erase();
-#endif // __FLAGTREE_RLC_ENHANCE__
 }
 
 void LayoutPropagation::map(Value old, Value newV) {
@@ -3590,19 +3668,14 @@ Operation *LayoutPropagation::cloneElementwise(OpBuilder &rewriter,
 
   Attribute operandEnc;
   if (op->getNumOperands() > 0) {
-#ifdef __FLAGTREE_RLC_ENHANCE__
     // Encoding-uniform pure ops transfer the layout as an identity function;
     // they have no transfer function for inferSrcEncoding to consult. Only the
-    // phase extensions retag such ops, so the check is gated to keep the
-    // all-disabled path byte-identical to the original pass.
-    if (hasLayoutPropagationExtensions() && isEncodingUniformPureOp(op))
+    // phase extensions retag such ops, so the check is gated on enhance.
+    if (enableEnhance && isEncodingUniformPureOp(op))
       operandEnc = encoding;
-#endif // __FLAGTREE_RLC_ENHANCE__
     for (auto operand : op->getOperands()) {
-#ifdef __FLAGTREE_RLC_ENHANCE__
       if (operandEnc)
         break;
-#endif // __FLAGTREE_RLC_ENHANCE__
       auto ty =
           dyn_cast<RankedTensorType>(getRewrittenValue(operand).getType());
       if (!ty)
@@ -3629,6 +3702,14 @@ Operation *LayoutPropagation::cloneElementwise(OpBuilder &rewriter,
       continue;
     auto newType = origType.cloneWithEncoding(encoding);
     newOp->getResult(i).setType(newType);
+#ifdef __TLE__
+    // Layout propagation may clone a soft producer in another representation.
+    // Do not retain the old result's layout marker on this clone. Explicit
+    // convert_layout anchors keep their hard encoding in resolveConflicts.
+    if (Attribute requested = getTleExplicitResultEncoding(newOp, i))
+      if (requested != newType.getEncoding())
+        newOp->removeAttr(getTleExplicitEncodingAttrName(i));
+#endif
   }
   return newOp;
 }
@@ -3648,6 +3729,18 @@ Operation *LayoutPropagation::rewriteForOp(scf::ForOp forOp) {
       scf::ForOp::create(rewriter, forOp.getLoc(), forOp.getLowerBound(),
                          forOp.getUpperBound(), forOp.getStep(), operands);
   newForOp->setAttrs(forOp->getAttrs());
+#ifdef __TLE__
+  // The rebuilt loop signature comes from the converted init operands.
+  // Result markers copied from the old signature are soft propagation data,
+  // not an instruction to reinterpret the new loop-carried representation.
+  for (auto result : newForOp->getResults()) {
+    auto type = dyn_cast<RankedTensorType>(result.getType());
+    unsigned i = result.getResultNumber();
+    if (Attribute requested = getTleExplicitResultEncoding(newForOp, i))
+      if (type && requested != type.getEncoding())
+        newForOp->removeAttr(getTleExplicitEncodingAttrName(i));
+  }
+#endif
   newForOp.getBody()->getOperations().splice(
       newForOp.getBody()->getOperations().begin(),
       forOp.getBody()->getOperations());
@@ -3828,9 +3921,8 @@ Operation *LayoutPropagation::rewriteOp(Operation *op) {
   if (auto ifOp = dyn_cast<scf::IfOp>(op))
     return rewriteIfOp(ifOp);
   OpBuilder rewriter(op);
-#ifdef __FLAGTREE_RLC_ENHANCE__
   Attribute encoding = [&]() {
-    if (!hasLayoutPropagationExtensions())
+    if (!enableEnhance)
       return *layouts[op->getResult(0)].encodings.begin();
 
     // Pick the resolved encoding from the first tracked result: result 0 may
@@ -3844,9 +3936,6 @@ Operation *LayoutPropagation::rewriteOp(Operation *op) {
     return Attribute();
   }();
   assert(encoding && "rewriteOp called on op with no tracked result encoding");
-#else  // __FLAGTREE_RLC_ENHANCE__
-  Attribute encoding = *layouts[op->getResult(0)].encodings.begin();
-#endif // __FLAGTREE_RLC_ENHANCE__
   if (auto convertOp = dyn_cast<ConvertLayoutOp>(op)) {
     Attribute srcEncoding = convertOp.getSrc().getType().getEncoding();
     auto it = layouts.find(convertOp.getSrc());
@@ -3854,20 +3943,15 @@ Operation *LayoutPropagation::rewriteOp(Operation *op) {
       srcEncoding = *(it->second.encodings.begin());
     Value src = getValueAs(convertOp.getSrc(), srcEncoding);
     auto tensorType = cast<RankedTensorType>(op->getResult(0).getType());
-#ifdef __FLAGTREE_RLC_ENHANCE__
     // When a phase retagged the source onto the result encoding this becomes
     // an identity convert; keep emitting it here (at the original position)
-    // and let the canonicalizer fold it, so the surrounding IR stays
-    // byte-identical to the baseline whenever no convert is actually removed.
-#endif // __FLAGTREE_RLC_ENHANCE__
+    // and let the canonicalizer fold it.
     auto newType = tensorType.cloneWithEncoding(encoding);
     auto cvt = ConvertLayoutOp::create(rewriter, op->getLoc(), newType, src);
 #ifdef __TLE__
-    if (Attribute explicitEncoding = getTleExplicitResultEncoding(op, 0))
-      cvt->setAttr(getTleExplicitEncodingAttrName(0), explicitEncoding);
-    else if (getTleLayoutHint(convertOp.getResult()))
-      setTleInferredResultEncoding(cast<OpResult>(cvt.getResult()));
-#endif // __TLE__
+    if (Attribute encoding = getTleExplicitResultEncoding(op, 0))
+      setTleExplicitResultEncoding(cvt.getOperation(), 0, encoding);
+#endif
     map(op->getResult(0), cvt.getResult());
     return cvt.getOperation();
   }
@@ -3880,13 +3964,12 @@ Operation *LayoutPropagation::rewriteOp(Operation *op) {
     map(op->getResult(0), cvt.getResult());
     return cvt.getOperation();
   }
-#ifdef __FLAGTREE_RLC_ENHANCE__
   // The phase extensions can assign a non-anchor (cheap) load a new result
   // encoding, e.g. backward propagation pulling a store's layout up to the
   // load. Rewrite it in place by retagging its tensor operands; the elementwise
   // path below has no transfer function for a load and would hit the fatal
   // error.
-  if (enableCostBasedResolution) {
+  if (enableEnhance) {
     if (auto loadOp = dyn_cast<LoadOp>(op)) {
       Operation *newOp = rewriter.clone(*op);
       for (OpOperand &operand : op->getOpOperands()) {
@@ -3902,16 +3985,11 @@ Operation *LayoutPropagation::rewriteOp(Operation *op) {
       return newOp;
     }
   }
-#endif // __FLAGTREE_RLC_ENHANCE__
   if (op->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
-      op->hasTrait<OpTrait::Elementwise>() ||
+      op->hasTrait<OpTrait::Elementwise>() || isPassthroughWaitLike(op) ||
       isa<ReduceOp, ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp, GatherOp,
-#ifdef __FLAGTREE_RLC_ENHANCE__
-          ConvertLayoutOp, nvidia_gpu::WarpGroupDotWaitOp>(op) ||
-      (hasLayoutPropagationExtensions() && isEncodingUniformPureOp(op))) {
-#else  // __FLAGTREE_RLC_ENHANCE__
-          ConvertLayoutOp, nvidia_gpu::WarpGroupDotWaitOp>(op)) {
-#endif // __FLAGTREE_RLC_ENHANCE__
+          ConvertLayoutOp>(op) ||
+      (enableEnhance && isEncodingUniformPureOp(op))) {
     Operation *newOp = cloneElementwise(rewriter, op, encoding);
     for (auto [oldResult, newResult] :
          llvm::zip(op->getResults(), newOp->getResults())) {
@@ -3927,15 +4005,47 @@ Operation *LayoutPropagation::rewriteOp(Operation *op) {
   return nullptr;
 }
 
-bool canBeRemat(Operation *op) {
-  // flagtree: backport from Triton main: triton/pull/11001, triton/pull/12268
-  if (hasEffect<MemoryEffects::Write>(op))
+bool isExpensiveLoadWithAxisInfo(LoadOp loadOp,
+                                 ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+  if (loadOp.getIsVolatile())
+    return true;
+  if (!isExpensiveLoadOrStore(loadOp))
     return false;
-#ifdef __TLE__
-  if (hasPinnedTleResultEncoding(op))
+
+  auto ptrType = dyn_cast<RankedTensorType>(loadOp.getPtr().getType());
+  if (!ptrType)
+    return true;
+  AxisInfo *axisInfo = axisInfoAnalysis.getAxisInfo(loadOp.getPtr());
+  if (!axisInfo ||
+      axisInfo->getConstancy().size() != static_cast<size_t>(ptrType.getRank()))
+    return true;
+
+  auto mod = loadOp->getParentOfType<ModuleOp>();
+  int numWarps = triton::gpu::lookupNumWarps(loadOp);
+  int threadsPerWarp = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
+  int64_t expensiveThreshold = numWarps * threadsPerWarp;
+
+  int64_t uniqueElements = 1;
+  for (auto [dim, constancy] :
+       llvm::zip(ptrType.getShape(), axisInfo->getConstancy())) {
+    int64_t uniqueAlongDim =
+        llvm::divideCeil(dim, std::max<int64_t>(constancy, 1));
+    if (uniqueAlongDim >= llvm::divideCeil(expensiveThreshold, uniqueElements))
+      return true;
+    uniqueElements *= uniqueAlongDim;
+  }
+  return false;
+}
+
+bool canBeRemat(Operation *op, ModuleAxisInfoAnalysis *axisInfo,
+                bool enableEnhance = false) {
+  if (isExplicitLayoutConversion(op))
     return false;
-#endif
-  if (isa<LoadOp, StoreOp>(op))
+  if (auto load = dyn_cast<LoadOp>(op))
+    return (!enableEnhance || !load.getIsVolatile()) &&
+           !(axisInfo ? isExpensiveLoadWithAxisInfo(load, *axisInfo)
+                      : isExpensiveLoadOrStore(load));
+  if (isa<StoreOp>(op))
     return !isExpensiveLoadOrStore(op);
   if (isa<AtomicRMWOp, AtomicCASOp, DotOp>(op))
     return false;
@@ -3948,7 +4058,6 @@ bool canBeRemat(Operation *op) {
   return true;
 }
 
-#ifdef __FLAGTREE_RLC_ENHANCE__
 // A coalesced ("expensive") load normally blocks rematerialization, except a
 // vector-sized load (<= one 128-bit fragment per thread): the duplicate is one
 // extra L1-resident load, cheaper than the convert's smem round trip. This is
@@ -3957,20 +4066,8 @@ bool canBeRemat(Operation *op) {
 static bool isDuplicableLoadInEncoding(Operation *op, Attribute encoding,
                                        ModuleAxisInfoAnalysis *axisInfo) {
   auto loadOp = dyn_cast<LoadOp>(op);
-  if (!loadOp || !encoding)
+  if (!loadOp || loadOp.getIsVolatile() || !encoding)
     return false;
-  // A volatile load must not be duplicated either (see canBeRemat).
-  if (loadOp.getIsVolatile())
-    return false;
-#ifdef __TLE__
-  if (hasPinnedTleResultEncoding(op) || getTleExplicitMemoryEncoding(op))
-    return false;
-  // A load from a TLE cluster remote pointer lowers to a vectorized
-  // shared::cluster load; duplicating or retagging it corrupts that access, so
-  // it is never duplicable (see valueOnTleRemotePointerPath).
-  if (valueOnTleRemotePointerPath(loadOp.getPtr()))
-    return false;
-#endif // __TLE__
   auto ptrType = dyn_cast<RankedTensorType>(loadOp.getPtr().getType());
   auto resultType = dyn_cast<RankedTensorType>(loadOp.getType());
   if (!ptrType || !resultType)
@@ -3995,15 +4092,16 @@ static bool isDuplicableLoadInEncoding(Operation *op, Attribute encoding,
     return false;
 
   // The consumer encoding may replicate the value across warps with many
-  // elements per thread. A loop-resident load pays that footprint every
-  // iteration (where the convert's smem broadcast is cheaper), so cap it.
+  // elements per thread. Cap that replicated footprint inside loops (256 bits)
+  // and for straight-line MMA-slice targets (128 bits, avoiding 16x scalar
+  // bias-load replication on register-bound SQMMA epilogues).
   bool inLoop = op->getParentOfType<scf::ForOp>() != nullptr ||
                 op->getParentOfType<scf::WhileOp>() != nullptr;
-  if (inLoop) {
+  if (inLoop || isMmaSliceEncoding(encoding)) {
     auto targetType = resultType.cloneWithEncoding(encoding);
     if (int64_t(getTotalElemsPerThread(targetType)) *
             elementType.getIntOrFloatBitWidth() >
-        256)
+        (inLoop ? 256 : 128))
       return false;
   }
 
@@ -4052,7 +4150,6 @@ static bool convertResultReachesAnotherConvert(ConvertLayoutOp convertOp) {
   }
   return false;
 }
-#endif // __FLAGTREE_RLC_ENHANCE__
 
 void LayoutRematerialization::updateRematMapping(
     SmallVector<std::tuple<Value, Value>> &values) {
@@ -4229,8 +4326,28 @@ void LayoutRematerialization::rewriteSlice(SetVector<Value> &slice,
       auto newType =
           cast<RankedTensorType>(old.getType()).cloneWithEncoding(it->second);
       newV.setType(newType);
+#ifdef __TLE__
+      // This is an additional materialization for a conversion's consumers.
+      // The original producer retains its explicit contract; a clone in a
+      // different layout must not inherit the original result's marker.
+      auto resultNumber = cast<OpResult>(old).getResultNumber();
+      if (Attribute explicitEncoding =
+              getTleExplicitResultEncoding(newOp, resultNumber)) {
+        if (explicitEncoding != newType.getEncoding())
+          newOp->removeAttr(getTleExplicitEncodingAttrName(resultNumber));
+      }
+#endif // __TLE__
       addRematValue(old, it->second, newV);
     }
+#ifdef __TLE__
+    if (Attribute memoryEncoding = getTleExplicitMemoryEncoding(newOp)) {
+      Value pointer = getMemAccessPtr(newOp);
+      auto pointerType =
+          pointer ? dyn_cast<RankedTensorType>(pointer.getType()) : nullptr;
+      if (pointerType && pointerType.getEncoding() != memoryEncoding)
+        newOp->removeAttr(getTleExplicitMemoryEncodingAttrName());
+    }
+#endif // __TLE__
   }
   // Check mapping and see if there are existing convertOps on the old Argument
   convertOp.replaceAllUsesWith(mapping.lookup(convertOp.getSrc()));
@@ -4255,7 +4372,7 @@ void LayoutRematerialization::rewriteSlice(SetVector<Value> &slice,
 LogicalResult LayoutRematerialization::getConvertBackwardSlice(
     OpOperand &root, Attribute rootEncoding, SetVector<Value> &slice,
     DenseMap<Value, Attribute> &layout,
-    std::function<bool(Operation *)> stopPropagation) {
+    std::function<bool(Operation *)> stopPropagation, unsigned maxSliceSize) {
   // Allow re-using existing conversions for a value. Check dominance of any
   // reusable materializations against the root value. This is sufficient
   // because the conversions are processed in post-order.
@@ -4284,34 +4401,36 @@ LogicalResult LayoutRematerialization::getConvertBackwardSlice(
   };
 
   return mlir::getConvertBackwardSlice(root, slice, rootEncoding, layout,
-                                       stopPropagation, getExistingConversion);
+                                       stopPropagation, getExistingConversion,
+                                       maxSliceSize);
 }
 
 LogicalResult LayoutRematerialization::getRematerializableSlice(
-    OpOperand &root, Attribute rootEncoding, SetVector<Value> &slice,
-    DenseMap<Value, Attribute> &layout,
-#ifdef __FLAGTREE_RLC_ENHANCE__
-    std::function<bool(Operation *)> stopPropagation,
+    OpOperand &root, Attribute rootEncoding, SetVector<Value> &sliceArg,
+    DenseMap<Value, Attribute> &layoutArg,
+    std::function<bool(Operation *)> stopPropagation, unsigned maxSliceSize,
     bool allowDuplicableLoads) {
-#else  // __FLAGTREE_RLC_ENHANCE__
-    std::function<bool(Operation *)> stopPropagation) {
-#endif // __FLAGTREE_RLC_ENHANCE__
-  LogicalResult result = getConvertBackwardSlice(root, rootEncoding, slice,
-                                                 layout, stopPropagation);
+  // A failed attempt must not leak a partial slice/layout into a later branch
+  // or hoist decision. This is required when both sides of a conditional
+  // share the same candidate state.
+  auto slice = sliceArg;
+  auto layout = layoutArg;
+  LogicalResult result = getConvertBackwardSlice(
+      root, rootEncoding, slice, layout, stopPropagation, maxSliceSize);
   if (result.failed() || slice.empty())
     return failure();
 
   // Check if all the operations in the slice can be rematerialized.
   for (Value v : slice) {
-    if (Operation *op = v.getDefiningOp()) {
-#ifdef __FLAGTREE_RLC_ENHANCE__
-      if (canBeRemat(op))
-        continue;
-      if (allowDuplicableLoads &&
-          isDuplicableLoadInEncoding(op, layout.lookup(v), axisInfoAnalysis))
-        continue;
+    Operation *op = v.getDefiningOp();
+    if (!op)
+      continue;
+    bool rematerializable = canBeRemat(op, axisInfoAnalysis, enableEnhance);
+    rematerializable |=
+        allowDuplicableLoads &&
+        isDuplicableLoadInEncoding(op, layout.lookup(v), axisInfoAnalysis);
+    if (!rematerializable)
       return failure();
-    }
   }
 
   // A duplicable-load remat must not cross a tt.dot that downgrades the
@@ -4331,12 +4450,11 @@ LogicalResult LayoutRematerialization::getRematerializableSlice(
       ArrayRef<int64_t> shape = resultType.getShape();
       if (getTotalElemsPerThread(newEncoding, shape) <
           getTotalElemsPerThread(resultType.getEncoding(), shape))
-#else  // __FLAGTREE_RLC_ENHANCE__
-      if (!canBeRemat(op))
-#endif // __FLAGTREE_RLC_ENHANCE__
         return failure();
     }
   }
+  sliceArg = std::move(slice);
+  layoutArg = std::move(layout);
   return success();
 }
 
@@ -4428,34 +4546,11 @@ static int64_t getByteCount(Value result, int64_t minElementCount = 0,
 
 void LayoutRematerialization::backwardRematerialization(
     ConvertLayoutOp convertOp) {
-  RankedTensorType targetType = convertOp.getType();
-#ifdef __TLE__
-  if (Attribute requested =
-          getTleExplicitValueEncoding(convertOp.getResult())) {
-    // Older CUDA TTGIR marked conversions introduced for memory operands as
-    // explicit. Each access still pins its pointer if we rebuild the address
-    // directly in the requested layout.
-    if (!usesCudaLayoutHints(convertOp) ||
-        requested != targetType.getEncoding() ||
-        !isa<DotOperandEncodingAttr>(requested) ||
-        !isa<triton::PointerType>(targetType.getElementType()) ||
-        !llvm::all_of(convertOp->getUses(), [&](OpOperand &use) {
-          return isa<LoadOp, StoreOp>(use.getOwner()) &&
-                 use.getOperandNumber() == 0 &&
-                 getTleExplicitMemoryEncoding(use.getOwner()) == requested;
-        }))
-      return;
-  }
-#endif
+  if (isExplicitLayoutConversion(convertOp))
+    return;
   // DotOperand is hoisted by hoistDotOperand
-#ifdef __TLE__
-  // Address/mask DAGs use generic rematerialization, not matrix-data hoisting.
-  if (isa<DotOperandEncodingAttr>(targetType.getEncoding()) &&
-      !isa<triton::PointerType>(targetType.getElementType()) &&
-      !targetType.getElementType().isInteger(1))
-#else
+  RankedTensorType targetType = convertOp.getType();
   if (isa<DotOperandEncodingAttr>(targetType.getEncoding()))
-#endif
     return;
   Value oldV = convertOp.getSrc();
   LDBG("check backward remat with source " << oldV << " encoding "
@@ -4471,26 +4566,3245 @@ void LayoutRematerialization::backwardRematerialization(
     return;
   }
 
-#ifdef __FLAGTREE_RLC_ENHANCE__
   // 1. Take a backward slice of all rematerializable tensor dependencies. Small
   // access-preserving vector loads may be duplicated (Phase 3), but only when
   // this convert is a final layout boundary; otherwise the duplication would
   // merely move the boundary, so the chain is left for the downstream convert.
   bool allowDuplicableLoads = enableDuplicableLoadRemat &&
                               !convertResultReachesAnotherConvert(convertOp);
-#else  // __FLAGTREE_RLC_ENHANCE__
-  // 1. Take a backward slice of all the tensor dependencies that can be
-  // rematerialized.
-#endif // __FLAGTREE_RLC_ENHANCE__
   SetVector<Value> slice;
   DenseMap<Value, Attribute> layout;
   LogicalResult result = getRematerializableSlice(
-#ifdef __FLAGTREE_RLC_ENHANCE__
       convertOp.getSrcMutable(), targetType.getEncoding(), slice, layout,
-      /*stopPropagation=*/nullptr, allowDuplicableLoads);
+      /*stopPropagation=*/nullptr, kMaxRematSliceSize, allowDuplicableLoads);
+  if (result.failed()) {
+    LDBG("  getRematerializableSlice failed");
+    return;
+  }
+
+  // 2. Determine whether rematerialisation is beneficial.
+
+  // Identify all operations in the slice
+  SetVector<Operation *> sliceOps;
+  for (Value v : slice) {
+    if (Operation *op = v.getDefiningOp()) {
+      sliceOps.insert(op);
+    }
+  }
+
+  // Compute single-use operations
+  DenseMap<Operation *, bool> isSingleUse;
+  std::function<bool(Operation *)> isOpSingleUse;
+  isOpSingleUse = [&](Operation *op) -> bool {
+    // lookup in memoization array:
+    auto it = isSingleUse.find(op);
+    if (it != isSingleUse.end()) {
+      return it->second;
+    }
+
+    bool singleUse = true;
+
+    for (Value result : op->getResults()) {
+      for (Operation *user : result.getUsers()) {
+        if (user == convertOp) {
+          continue;
+        }
+        if (sliceOps.contains(user)) {
+          if (!isOpSingleUse(user)) {
+            singleUse = false;
+            break;
+          }
+        } else {
+          singleUse = false;
+          break;
+        }
+      }
+      if (!singleUse) {
+        break;
+      }
+    }
+
+    // insert into memoization array:
+    isSingleUse[op] = singleUse;
+    return singleUse;
+  };
+
+  // Share the fixed conversion estimate with layout conflict resolution.
+  int64_t convertLayoutCost = getConvertUnitCost(convertOp.getSrc());
+  int64_t rematerialisationCost = 0;
+
+  // Evaluate single-use status for every operation in slice
+  for (Operation *op : sliceOps) {
+    auto dialect = op->getDialect();
+    if (isOpSingleUse(op)) {
+      // when we rematerialise, this operation does not get duplicated
+      // so it does not contribute to our cost model:
+      continue;
+    } else if (isa<arith::ConstantOp>(op)) {
+      // special-case: arith.constant has zero cost
+      continue;
+    } else if (isa<LoadOp>(op) || isa<LocalLoadOp>(op)) {
+      // optimistically assume L1-cached:
+      for (Value result : op->getResults()) {
+        rematerialisationCost += kCachedLoadCostPerByte * getByteCount(result);
+      }
+    } else if (isa<arith::ArithDialect, math::MathDialect>(dialect)) {
+      // this is an arithmetic operation; we distinguish between cheap
+      // operations (such as floating point add/mul which can be fused
+      // as halves of a single-cycle FMA instruction) and expensive
+      // operations which use the special function unit and/or involve
+      // multiple instructions.
+      int64_t multiplier = isExpensiveMathOp(op) ? kExpensiveMathCostPerByte
+                                                 : kCheapMathCostPerByte;
+      for (Value result : op->getResults()) {
+        rematerialisationCost += multiplier * getByteCount(result);
+      }
+    } else if (isa<ReduceOp>(op)) {
+      // Reduce op introduce much cost.
+      auto reduceOp = dyn_cast<ReduceOp>(op);
+      ReduceOpHelper helper(reduceOp);
+      if (!helper.isAssociative()) {
+        // We shouldn't rematerize a no associative reduce op if it has multiple
+        // use chain.
+        LDBG("  skipped rematerialization due to non-associative reduce in the "
+             "slice");
+        return;
+      }
+      rematerialisationCost += helper.getIntraWarpSizeWithUniqueData();
+      rematerialisationCost +=
+          kInterWarpReduceCost * helper.getInterWarpSizeWithUniqueData();
+    }
+  }
+
+  LLVM_DEBUG({
+    DBGS() << "  convert layout cost: " << convertLayoutCost << "\n";
+    DBGS() << "  rematerialisation cost: " << rematerialisationCost << "\n";
+  });
+
+  if (rematerialisationCost > convertLayoutCost) {
+    LDBG("  skipped rematerialization due to higher cost");
+    return;
+  }
+
+  LLVM_DEBUG({
+    DBGS() << "  remat convert op " << convertOp << '\n';
+    for (Value v : slice)
+      DBGS() << "    " << v << '\n';
+  });
+
+  // 3. Rewrite the slice.
+  rewriteSlice(slice, layout, convertOp);
+}
+
+// -----------------------------------------------------------------------------
+// Phase 3: store-layout rematerialization
+// -----------------------------------------------------------------------------
+//
+// A global writeback whose value comes from a convert_layout forces a
+// conversion right before the write, e.g. the matmul writeback
+//
+//   %acc  = tt.dot ...                 : tensor<...x#mma>
+//   %cvt  = ttg.convert_layout %acc    : #mma -> #blocked   (round-trips smem)
+//   tt.store %ptr, %cvt, %mask         : #blocked
+//
+// Backward remat cannot remove it because the source (the dot accumulator) is a
+// frozen anchor. Instead we rematerialize the cheap address/mask chains in the
+// value's layout and write the value as-is:
+//
+//   %ptr2  = <addr chain in #mma>
+//   %mask2 = <mask chain in #mma>
+//   tt.store %ptr2, %acc, %mask2       : #mma
+//
+// The same applies to a tt.atomic_rmw with unused result (e.g. a split-k
+// epilogue). Only attempted when the target layout preserves the memory access
+// pattern and the address/mask chains are pure index/mask math (no loads,
+// reductions, anchors or block arguments).
+
+// A global writeback shares the (ptr, value, mask?) operand layout between
+// tt.store and tt.atomic_rmw, and requires all its tensor operands to use one
+// encoding. An atomic qualifies only when its result is unused, so changing
+// the result encoding has no consumers to disturb.
+static bool isGlobalWritebackOp(Operation *op) {
+  if (isa<StoreOp>(op))
+    return true;
+  if (auto atomicOp = dyn_cast<AtomicRMWOp>(op))
+    return atomicOp.getResult().use_empty();
+  return false;
+}
+
+// True if the atomic lowers to vector (.v2/.v4/.v8) instructions, i.e. an fadd
+// on f16/bf16/f32 on sm90+ (see AtomicRMWOpConversion::supportsVectorized).
+// Such an atomic loses width like a store when its per-thread contiguity
+// narrows; any other atomic is element-granular. The target is parsed here
+// rather than via getNVIDIAComputeCapability, which asserts on non-CUDA
+// modules.
+static bool lowersToVectorAtomic(AtomicRMWOp atomicOp) {
+  if (atomicOp.getAtomicRmwOp() != RMWOp::FADD)
+    return false;
+  Type elementType = getElementTypeOrSelf(atomicOp.getVal().getType());
+  if (!elementType.isF16() && !elementType.isBF16() && !elementType.isF32())
+    return false;
+  auto moduleOp = atomicOp->getParentOfType<ModuleOp>();
+  auto target = moduleOp ? moduleOp->getAttrOfType<StringAttr>(AttrTargetName)
+                         : StringAttr();
+  if (!target)
+    return false;
+  StringRef ref = target.strref();
+  unsigned capability = 0;
+  return ref.consume_front("cuda:") && !ref.getAsInteger(10, capability) &&
+         capability >= 90;
+}
+
+bool LayoutRematerialization::rematerializeWritebackLayout(
+    Operation *writebackOp) {
+  // The written value must be produced by a convert_layout, otherwise there is
+  // no writeback conversion to eliminate.
+  OpOperand &ptrOperand = writebackOp->getOpOperand(0);
+  OpOperand &valueOperand = writebackOp->getOpOperand(1);
+  auto valueConvert = valueOperand.get().getDefiningOp<ConvertLayoutOp>();
+  if (!valueConvert || isExplicitLayoutConversion(valueConvert))
+    return false;
+  // The conversion must feed this writeback exclusively; otherwise it stays
+  // live for its other users and we gain nothing.
+  if (!hasSingleUse(valueConvert.getResult()))
+    return false;
+
+  auto ptrType = dyn_cast<RankedTensorType>(ptrOperand.get().getType());
+  auto valueType = dyn_cast<RankedTensorType>(valueOperand.get().getType());
+  auto targetType = dyn_cast<RankedTensorType>(valueConvert.getSrc().getType());
+  if (!ptrType || !valueType || !targetType)
+    return false;
+  Attribute targetEncoding = targetType.getEncoding();
+  if (!targetEncoding || targetEncoding == valueType.getEncoding())
+    return false;
+
+  // Only target tensor-core (MMA) value layouts. These are the layouts whose
+  // conversion is expensive (it round-trips through shared memory) and that
+  // the earlier blocked-to-blocked phases intentionally leave untouched.
+  if (!isa<MmaEncodingTrait>(targetEncoding))
+    return false;
+  // Trading per-thread store width for the removed convert only pays off on a
+  // hot path: a writeback inside a loop (the convert serializes every
+  // iteration) or an element-granular atomic. One-shot epilogues must keep the
+  // store's contiguity, else the decoalesced write costs more.
+  auto atomicOp = dyn_cast<AtomicRMWOp>(writebackOp);
+  bool allowNarrowerContiguity =
+      (atomicOp && !lowersToVectorAtomic(atomicOp)) ||
+      writebackOp->getParentOfType<scf::ForOp>() ||
+      writebackOp->getParentOfType<scf::WhileOp>();
+  if (!preservesWritebackMemoryAccess(ptrType, valueType, targetEncoding,
+                                      allowNarrowerContiguity))
+    return false;
+
+  // A contiguous (coalesced) store moves consecutive addresses across a warp
+  // even at sizePerThread=1, so the contiguity comparison above understates its
+  // bandwidth; retagging it onto the fragmented MMA layout breaks that warp
+  // coalescing. Only pays off with no coalescing to lose (a scatter store, or
+  // an atomic). Guards a fully-coalesced persistent-matmul C store the loop
+  // exemption above would otherwise admit.
+  if (!isa<AtomicRMWOp>(writebackOp) && axisInfoAnalysis &&
+      !isOrderIndifferentAccess(axisInfoAnalysis, ptrOperand.get()))
+    return false;
+
+  // The address (and optional mask) chains must be cheaply rematerializable in
+  // the value's layout. Requiring pure index/mask math guarantees that moving
+  // the writeback into the value's layout does not duplicate loads/reductions
+  // or disturb a layout anchor.
+  auto collectWritebackOperandSlice =
+      [&](OpOperand &operand, SetVector<Value> &slice,
+          DenseMap<Value, Attribute> &layout) -> bool {
+    if (!isa<RankedTensorType>(operand.get().getType()))
+      return true; // Scalar operand: nothing to rematerialize.
+    if (failed(getRematerializableSlice(operand, targetEncoding, slice, layout,
+                                        /*stopPropagation=*/nullptr,
+                                        kMaxRematSliceSize)))
+      return false;
+    for (Value v : slice) {
+      if (isa<BlockArgument>(v))
+        return false;
+      Operation *def = v.getDefiningOp();
+      if (!def || !isMemoryEffectFree(def) || def->getNumRegions() != 0 ||
+          isLayoutAnchor(def) ||
+          isa<LoadOp, LocalLoadOp, ReduceOp, ConvertLayoutOp>(def))
+        return false;
+    }
+    return true;
+  };
+
+  // The writeback operands are [ptr, value, mask?]; the mask is optional.
+  OpOperand *maskOperand = writebackOp->getNumOperands() > 2
+                               ? &writebackOp->getOpOperand(2)
+                               : nullptr;
+
+  SetVector<Value> ptrSlice, maskSlice;
+  DenseMap<Value, Attribute> ptrLayout, maskLayout;
+  if (!collectWritebackOperandSlice(ptrOperand, ptrSlice, ptrLayout))
+    return false;
+  if (maskOperand &&
+      !collectWritebackOperandSlice(*maskOperand, maskSlice, maskLayout))
+    return false;
+
+  // Outside loops, reject rematerializing a writeback address/mask chain when
+  // it would duplicate shared expensive integer div/rem coordinate arithmetic
+  // that must remain alive for other users (e.g. conv2d spatial index math
+  // shared with the input-loop load). Replacing a single-use chain in place is
+  // still admitted.
+  bool writebackInLoop =
+      writebackOp->getParentOfType<scf::ForOp>() != nullptr ||
+      writebackOp->getParentOfType<scf::WhileOp>() != nullptr;
+  if (!writebackInLoop) {
+    SetVector<Operation *> sliceOps;
+    for (Value v : ptrSlice)
+      if (Operation *def = v.getDefiningOp())
+        sliceOps.insert(def);
+    for (Value v : maskSlice)
+      if (Operation *def = v.getDefiningOp())
+        sliceOps.insert(def);
+    DenseMap<Operation *, bool> isSingleUseMemo;
+    std::function<bool(Operation *)> isSliceExclusive =
+        [&](Operation *op) -> bool {
+      if (auto it = isSingleUseMemo.find(op); it != isSingleUseMemo.end())
+        return it->second;
+      bool exclusive = true;
+      for (Value res : op->getResults()) {
+        for (Operation *user : res.getUsers()) {
+          if (user == writebackOp)
+            continue;
+          if (!sliceOps.contains(user) || !isSliceExclusive(user)) {
+            exclusive = false;
+            break;
+          }
+        }
+        if (!exclusive)
+          break;
+      }
+      isSingleUseMemo[op] = exclusive;
+      return exclusive;
+    };
+    for (Operation *op : sliceOps) {
+      if (isa<arith::DivSIOp, arith::DivUIOp, arith::RemSIOp, arith::RemUIOp>(
+              op) &&
+          !isSliceExclusive(op))
+        return false;
+    }
+  }
+
+  // All checks passed: commit. Insert a temporary convert on each address/mask
+  // operand, then reuse the existing slice-rewrite machinery to push the
+  // conversion up into the (cheap) producer chain and drop it.
+  OpBuilder builder(writebackOp);
+  auto rematerializeOperand = [&](OpOperand &operand, SetVector<Value> &slice,
+                                  DenseMap<Value, Attribute> &layout) {
+    if (slice.empty())
+      return;
+    auto operandType = cast<RankedTensorType>(operand.get().getType());
+    auto newType = operandType.cloneWithEncoding(targetEncoding);
+    auto tmpConvert = ConvertLayoutOp::create(builder, writebackOp->getLoc(),
+                                              newType, operand.get());
+    operand.set(tmpConvert.getResult());
+    rewriteSlice(slice, layout, tmpConvert);
+  };
+  rematerializeOperand(ptrOperand, ptrSlice, ptrLayout);
+  if (maskOperand)
+    rematerializeOperand(*maskOperand, maskSlice, maskLayout);
+
+  // The value can now be written directly in its own layout. An atomic's
+  // (unused) result must follow the value encoding.
+  valueOperand.set(valueConvert.getSrc());
+  if (auto atomicOp = dyn_cast<AtomicRMWOp>(writebackOp))
+    atomicOp.getResult().setType(targetType);
+  if (valueConvert.getResult().use_empty())
+    opToDelete.insert(valueConvert);
+  return true;
+}
+
+bool LayoutRematerialization::rematerializeStoreLayout() {
+  bool changed = false;
+  SmallVector<Operation *> writebacks;
+  funcOp.walk([&](Operation *op) {
+    if (isGlobalWritebackOp(op))
+      writebacks.push_back(op);
+  });
+  for (Operation *op : writebacks)
+    changed |= rematerializeWritebackLayout(op);
+  return changed;
+}
+
+void LayoutRematerialization::hoistConvertDotOperand() {
+  // Go through each ConvertLayoutOp.
+  SmallVector<ConvertLayoutOp> convertOps;
+  funcOp.walk(
+      [&](ConvertLayoutOp convertOp) { convertOps.push_back(convertOp); });
+  for (ConvertLayoutOp convertOp : convertOps) {
+    hoistConvertDotOperand(convertOp);
+    if (!opToDelete.contains(convertOp)) {
+      // If the conversion didn't get removed, consider it for reuse in future
+      // backward slices.
+      addRematValue(convertOp.getSrc(), convertOp.getType().getEncoding(),
+                    convertOp.getResult());
+    }
+  }
+}
+
+void LayoutRematerialization::hoistConvertDotOperand(
+    ConvertLayoutOp convertOp) {
+  if (isExplicitLayoutConversion(convertOp))
+    return;
+  auto targetType = convertOp.getType();
+  // The pass is targeted to MMA dot operands
+
+  auto canBePipelined = [&](ConvertLayoutOp convertOp) {
+    // FIXME: Check that the parent is a for loop
+    auto parent = convertOp->getParentOp();
+    if (!parent)
+      return false;
+
+    // Find all the dot-like ops in the for loop that have a dot operand
+    // encoding on the lhs and check if any of them post-dominates the load +
+    // cvt
+    SmallVector<Operation *> dotLikeOps;
+    parent->walk([&](Operation *op) {
+      if (!isa<mlir::triton::DotOpInterface>(op))
+        return;
+      auto opType = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+      if (!opType)
+        return;
+      auto dotEnc = dyn_cast<DotOperandEncodingAttr>(opType.getEncoding());
+      if (!dotEnc)
+        return;
+      if (isa<MmaEncodingTrait>(dotEnc.getParent()))
+        dotLikeOps.push_back(op);
+    });
+    if (dotLikeOps.empty())
+      return false;
+    return llvm::any_of(dotLikeOps, [&](Operation *dot) {
+      return postDomInfo.postDominates(dot, convertOp);
+    });
+  };
+
+  // We move convert #dot_operand next to their loads. This is done
+  // so that it's then easy to pipeline these loads
+  if (!canBePipelined(convertOp))
+    return;
+
+  // We hoist over any operation that can be done without data movement between
+  // threads We do views and elementwise pure ops for now
+  auto noDataMovement = [](Operation *op) {
+    if (isExplicitLayoutConversion(op))
+      return false;
+    return (op->hasTrait<OpTrait::Elementwise>() && isMemoryEffectFree(op)) ||
+           isa<BroadcastOp, Fp4ToFpOp, ConvertLayoutOp, UpcastFpOpInterface>(
+               op) ||
+           isView(op);
+  };
+  // Stop the slice as soon as we find an operation that cannot be done without
+  // data movement between threads
+  auto stop = std::not_fn(noDataMovement);
+
+  SetVector<Value> slice;
+  DenseMap<Value, Attribute> layout;
+  // Set-up the conversion "cache"
+  LogicalResult result = getConvertBackwardSlice(
+      convertOp.getSrcMutable(), targetType.getEncoding(), slice, layout, stop);
+  if (result.failed())
+    return;
+
+  IRMapping mapping;
+  OpBuilder builder(convertOp.getContext());
+  SetVector<Value> innerSlice;
+  for (Value v : slice) {
+    if (!v.getDefiningOp()) {
+      LLVM_DEBUG(
+          { DBGS() << "  Block arguments not supported. Got " << v << "\n"; });
+      return;
+    }
+
+    // We expect the leaves of the slice to be Load, DescriptorLoad or
+    // arith::Constant This could be generalised if necessary
+    if (!isa<LoadOp, DescriptorLoadOp>(v.getDefiningOp())) {
+      auto op = v.getDefiningOp();
+      if (isa<arith::ConstantOp>(op) || noDataMovement(op)) {
+        innerSlice.insert(v);
+        continue;
+      } else {
+        LLVM_DEBUG({
+          DBGS() << "  Leaves must be Load, DescriptorLoad or Constant. Got "
+                 << v << "\n";
+        });
+        return;
+      }
+    }
+    Operation *loadOp = v.getDefiningOp();
+    builder.setInsertionPointAfter(loadOp);
+    auto type = dyn_cast<RankedTensorType>(loadOp->getResult(0).getType());
+    if (!type)
+      continue;
+    auto newType = type.cloneWithEncoding(layout[loadOp->getResult(0)]);
+    auto newConvertOp = ConvertLayoutOp::create(builder, convertOp.getLoc(),
+                                                newType, loadOp->getResult(0));
+    mapping.map(loadOp->getResult(0), newConvertOp.getResult());
+  }
+
+  if (innerSlice.empty()) {
+    return;
+  }
+
+  LLVM_DEBUG({
+    DBGS() << "  Hoisting " << convertOp << '\n';
+    for (Value v : innerSlice)
+      DBGS() << "    " << v << '\n';
+  });
+
+  rewriteSlice(innerSlice, layout, convertOp, mapping);
+}
+
+// For convert left we try to hoist them above type extension to reduce the cost
+// of the convert.
+void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
+    ConvertLayoutOp convertOp) {
+  if (isExplicitLayoutConversion(convertOp))
+    return;
+  // DotOperand is hoisted by hoistDotOperand
+  RankedTensorType targetType = convertOp.getType();
+  if (isa<DotOperandEncodingAttr>(targetType.getEncoding()))
+    return;
+
+  auto isExtOrBroadcastOp = [](Operation *op) {
+    if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::ExtFOp, BroadcastOp,
+            ExpandDimsOp>(op)) {
+      return true;
+    }
+    if (auto fpToFpOp = dyn_cast<FpToFpOp>(op)) {
+      auto srcType = cast<RankedTensorType>(fpToFpOp.getOperand().getType());
+      return getElementBitWidth(srcType) <
+             getElementBitWidth(cast<RankedTensorType>(fpToFpOp.getType()));
+    }
+    return false;
+  };
+  // 1. Take a backward slice of all the tensor dependencies.
+  SetVector<Value> slice;
+  DenseMap<Value, Attribute> layout;
+  LogicalResult result = getRematerializableSlice(
+      convertOp.getSrcMutable(), targetType.getEncoding(), slice, layout,
+      isExtOrBroadcastOp, kMaxRematSliceSize);
+  if (result.failed())
+    return;
+
+  Operation *extOrBroadcastOp = nullptr;
+  unsigned sliceSize = slice.size();
+  for (unsigned i = 0; i < sliceSize; i++) {
+    Value v = slice[i];
+    Operation *op = v.getDefiningOp();
+    if (!op || !isExtOrBroadcastOp(op))
+      continue;
+
+    Attribute srcEncoding = inferSrcEncoding(op, layout[v]);
+    if (!srcEncoding)
+      return;
+
+    // If we can rematerialize the rest of the ext slice we can ignore this ext
+    // as it won't need a convert. getRematerializableSlice commits to the
+    // existing slice/layout only when the whole attempt succeeds.
+    if (succeeded(getRematerializableSlice(
+            op->getOpOperand(0), srcEncoding, slice, layout,
+            /*stopPropagation=*/nullptr, kMaxRematSliceSize)))
+      continue;
+
+    // Only apply it if there is a single ext op otherwise we would have to
+    // duplicate the convert.
+    if (extOrBroadcastOp != nullptr)
+      return;
+    extOrBroadcastOp = op;
+  }
+
+  if (extOrBroadcastOp == nullptr)
+    return;
+  Attribute dstEncoding = layout[extOrBroadcastOp->getResult(0)];
+  Attribute srcEncoding = inferSrcEncoding(extOrBroadcastOp, dstEncoding);
+  if (!srcEncoding)
+    return;
+  // Move the convert before the ext op and rewrite the slice.
+  OpBuilder builder(extOrBroadcastOp);
+  auto tensorType =
+      cast<RankedTensorType>(extOrBroadcastOp->getOperand(0).getType());
+  auto newType = tensorType.cloneWithEncoding(srcEncoding);
+  auto newConvertOp = ConvertLayoutOp::create(
+      builder, convertOp.getLoc(), newType, extOrBroadcastOp->getOperand(0));
+  Operation *newExtOrBroadcast = builder.clone(*extOrBroadcastOp);
+  newExtOrBroadcast->setOperand(0, newConvertOp.getResult());
+  auto oldExtOrBroadcastType =
+      cast<RankedTensorType>(extOrBroadcastOp->getResult(0).getType());
+  Type newExtOrBroadcastType =
+      oldExtOrBroadcastType.cloneWithEncoding(dstEncoding);
+  newExtOrBroadcast->getResult(0).setType(newExtOrBroadcastType);
+  IRMapping mapping;
+  mapping.map(extOrBroadcastOp->getResult(0), newExtOrBroadcast->getResult(0));
+  slice.remove(extOrBroadcastOp->getResult(0));
+  // 3. Rewrite the slice.
+  rewriteSlice(slice, layout, convertOp, mapping);
+}
+
+void LayoutRematerialization::hoistConvertIntoConditionals(
+    ConvertLayoutOp convertOp) {
+  if (isExplicitLayoutConversion(convertOp))
+    return;
+  // Take the backward slice of tensor dependencies rooted at the conversion,
+  // stopping at conditionals. This subslice is used to initialize the analysis.
+  SetVector<Value> slice;
+  DenseMap<Value, Attribute> layout;
+  auto isIfOp = [](Operation *op) { return isa<scf::IfOp>(op); };
+  if (failed(getRematerializableSlice(convertOp.getSrcMutable(),
+                                      convertOp.getType().getEncoding(), slice,
+                                      layout, isIfOp, kMaxRematSliceSize)))
+    return;
+
+  // These are the conditional edges above which conversions should be hoisted.
+  // The value represents the `scf.if` op result and the operand represents the
+  // edge into one of the branches.
+  SmallVector<std::pair<Value, OpOperand *>> hoistAbove;
+
+  // The list of `scf.if` op results in the slice that are not rematerializable.
+  // Hoisting is terminated at these values.
+  SmallVector<OpResult> terminals;
+
+  // This loop recurses through the subslices of the backwards dependencies, so
+  // re-query the size of `slice`.
+  for (unsigned i = 0; i != slice.size(); ++i) {
+    Value v = slice[i];
+    auto ifOp = v.getDefiningOp<scf::IfOp>();
+    if (!ifOp)
+      continue;
+
+    Attribute rootLayout = layout.at(v);
+    unsigned resIdx = cast<OpResult>(v).getResultNumber();
+
+    // Take the backward slice along each branch.
+    auto thenYield =
+        cast<scf::YieldOp>(ifOp.getThenRegion().front().getTerminator());
+    auto elseYield =
+        cast<scf::YieldOp>(ifOp.getElseRegion().front().getTerminator());
+
+    OpOperand &thenRes = thenYield.getResultsMutable()[resIdx];
+    OpOperand &elseRes = elseYield.getResultsMutable()[resIdx];
+
+    auto newSlice = slice;
+    auto newLayout = layout;
+
+    LogicalResult thenResult = getRematerializableSlice(
+        thenRes, rootLayout, newSlice, newLayout, isIfOp, kMaxRematSliceSize);
+    LogicalResult elseResult = getRematerializableSlice(
+        elseRes, rootLayout, newSlice, newLayout, isIfOp, kMaxRematSliceSize);
+
+    // If propagation across both edges of this conditional succeeded, then we
+    // don't need to hoist across it. Merge into the current slice.
+    if (succeeded(thenResult) && succeeded(elseResult)) {
+      slice = std::move(newSlice);
+      layout = std::move(newLayout);
+      continue;
+    }
+
+    // If propagation across both edges failed, then this conditional
+    // terminates backwards rematerialization.
+    if (failed(thenResult) && failed(elseResult)) {
+      terminals.push_back(cast<OpResult>(v));
+      continue;
+    }
+
+    // Only hoist into conditionals inside loops. The assumption is that an if
+    // inside a loop executes fewer than the total number of loop iterations,
+    // making this hoist profitable.
+    if (!isa<scf::ForOp>(ifOp->getParentOp())) {
+      terminals.push_back(cast<OpResult>(v));
+      continue;
+    }
+
+    slice = std::move(newSlice);
+    layout = std::move(newLayout);
+
+    // The layout conversion can be rematerialized along one edge but not the
+    // other. We can hoist the conversion into the other branch. Push this
+    // into the subslice list for analysis.
+    if (succeeded(thenResult)) {
+      hoistAbove.emplace_back(v, &elseRes);
+    } else {
+      hoistAbove.emplace_back(v, &thenRes);
+    }
+  }
+
+  // Exit early if there is nothing to do.
+  if (hoistAbove.empty())
+    return;
+
+  // Rematerialize failed hoists right before the condtional, and hoist those
+  // that succeeded into the branch and then rewrite the slice.
+  IRMapping mapping;
+  auto hoistRemat = [&](OpBuilder &b, Value v, Attribute encoding) {
+    auto tensorType = cast<RankedTensorType>(v.getType());
+    auto newType = tensorType.cloneWithEncoding(encoding);
+    Value newCvt = ConvertLayoutOp::create(b, convertOp.getLoc(), newType, v);
+
+    mapping.map(v, newCvt);
+    slice.remove(v);
+  };
+  for (Value v : terminals) {
+    OpBuilder b(v.getContext());
+    b.setInsertionPointAfter(v.getDefiningOp());
+    hoistRemat(b, v, layout.at(v));
+  }
+  for (auto [result, edge] : hoistAbove) {
+    OpBuilder b(edge->getOwner());
+    hoistRemat(b, edge->get(), layout.at(result));
+  }
+  rewriteSlice(slice, layout, convertOp, mapping);
+}
+
+bool backwardRematerialization(ModuleOp module, bool duplicableLoadRemat) {
+  bool changed = false;
+  // The duplicable-load gate consults real address contiguity. Values created
+  // by earlier rewrites are simply absent from the analysis and resolve
+  // conservatively.
+  std::optional<ModuleAxisInfoAnalysis> axisInfoAnalysis;
+  auto target = module->getAttrOfType<StringAttr>("ttg.target");
+  if (duplicableLoadRemat || (target && target.getValue().starts_with("musa:")))
+    axisInfoAnalysis.emplace(module);
+  ModuleAxisInfoAnalysis *axisInfo =
+      axisInfoAnalysis ? &*axisInfoAnalysis : nullptr;
+  module.walk([&](FuncOp funcOp) {
+    LayoutRematerialization layoutRemat(funcOp, duplicableLoadRemat, axisInfo,
+                                        /*storeLayoutRemat=*/false,
+                                        /*enableEnhance=*/duplicableLoadRemat);
+    changed |= layoutRemat.backwardRematerialization();
+    layoutRemat.cleanup();
+  });
+  return changed;
+}
+
+// Phase 3 driver: rematerialize writeback address/mask chains in the written
+// value's layout to drop writeback conversions (see
+// rematerializeWritebackLayout).
+bool rematerializeStoreLayout(ModuleOp module) {
+  bool changed = false;
+  // Writeback rematerialization consults the store's real address contiguity to
+  // keep coalesced (non-scatter) stores on their own layout; see
+  // rematerializeWritebackLayout.
+  ModuleAxisInfoAnalysis axisInfoAnalysis(module);
+  module.walk([&](FuncOp funcOp) {
+    LayoutRematerialization layoutRemat(funcOp, /*duplicableLoadRemat=*/false,
+                                        &axisInfoAnalysis,
+                                        /*storeLayoutRemat=*/true,
+                                        /*enableEnhance=*/true);
+    changed |= layoutRemat.rematerializeStoreLayout();
+    layoutRemat.cleanup();
+  });
+  return changed;
+}
+
+#ifdef __TLE__
+// Preserve the MThreads TLE adapter's established contract: once LowerSqmma
+// has selected a native MUSASqmmaEncodingAttr accumulator, retarget the final
+// store operands to that encoding and remove the accumulator writeback
+// conversion. This remains gated by the existing TLE module attribute and is
+// independent of the opt-in phased RLC switch.
+bool retargetTleSqmmaStores(ModuleOp module) {
+  bool changed = false;
+  SmallVector<StoreOp> stores;
+  module.walk([&](StoreOp store) { stores.push_back(store); });
+  for (StoreOp store : stores) {
+    if (!store || !store->getBlock())
+      continue;
+    if (getTleExplicitMemoryEncoding(store))
+      continue;
+    auto valueConvert = store.getValue().getDefiningOp<ConvertLayoutOp>();
+    if (!valueConvert)
+      continue;
+    if (isTleExplicitConvertLayoutOp(valueConvert))
+      continue;
+    auto targetTy = dyn_cast<RankedTensorType>(valueConvert.getSrc().getType());
+    if (!targetTy || !targetTy.getEncoding())
+      continue;
+    if (!isa<MUSASqmmaEncodingAttr>(targetTy.getEncoding()))
+      continue;
+
+    auto ptrTy = dyn_cast<RankedTensorType>(store.getPtr().getType());
+    if (!ptrTy || ptrTy.getShape() != targetTy.getShape())
+      continue;
+    OpBuilder builder(store);
+    auto nativePtrTy = ptrTy.cloneWithEncoding(targetTy.getEncoding());
+    Value nativePtr = ConvertLayoutOp::create(builder, store.getLoc(),
+                                              nativePtrTy, store.getPtr());
+    store.getPtrMutable().assign(nativePtr);
+    store.getValueMutable().assign(valueConvert.getSrc());
+    if (Value oldMask = store.getMask()) {
+      auto maskTy = cast<RankedTensorType>(oldMask.getType());
+      auto nativeMaskTy = maskTy.cloneWithEncoding(targetTy.getEncoding());
+      Value nativeMask = ConvertLayoutOp::create(builder, store.getLoc(),
+                                                 nativeMaskTy, oldMask);
+      store.getMaskMutable().assign(nativeMask);
+    }
+    if (valueConvert->use_empty())
+      valueConvert.erase();
+    changed = true;
+  }
+
+  return changed;
+}
+#endif
+
+void hoistConvert(ModuleOp module, bool enableEnhance) {
+  SmallVector<ConvertLayoutOp> convertOps;
+  module.walk([enableEnhance](FuncOp funcOp) {
+    LayoutRematerialization layoutRemat(funcOp, /*duplicableLoadRemat=*/false,
+                                        /*axisInfo=*/nullptr,
+                                        /*storeLayoutRemat=*/false,
+                                        enableEnhance);
+    layoutRemat.hoistConvertOnTopOfExtOrBroadcast();
+    layoutRemat.cleanup();
+
+    layoutRemat = LayoutRematerialization(
+        funcOp, /*duplicableLoadRemat=*/false, /*axisInfo=*/nullptr,
+        /*storeLayoutRemat=*/false, enableEnhance);
+    layoutRemat.hoistConvertIntoConditionals();
+    layoutRemat.cleanup();
+
+    layoutRemat = LayoutRematerialization(
+        funcOp, /*duplicableLoadRemat=*/false, /*axisInfo=*/nullptr,
+        /*storeLayoutRemat=*/false, enableEnhance);
+    layoutRemat.hoistConvertDotOperand();
+    layoutRemat.cleanup();
+  });
+}
+
+// Row packing may move row bits between register slots, but must not change
+// the ordered column bits or the lane/warp ownership of reduction columns.
+// Check the actual shape-dependent maps, including broadcasts and replication.
+static bool preservesReductionColumnMapping(RankedTensorType type,
+                                            Attribute replacement) {
+  if (type.getRank() != 2)
+    return false;
+  auto before = toLinearLayout(type);
+  auto after = toLinearLayout(type.cloneWithEncoding(replacement));
+  if (!before.isSurjective() || !after.isSurjective() ||
+      before.getOutDims() != after.getOutDims())
+    return false;
+  for (auto [dim, bases] : before.getBases()) {
+    auto it = after.getBases().find(dim);
+    if (it == after.getBases().end())
+      return false;
+    bool registerDim = dim.getValue() == "register";
+    auto columns = [&](const auto &vectors, SmallVectorImpl<int32_t> &result) {
+      for (const auto &v : vectors) {
+        if (v.size() != 2 || (v[0] && v[1]))
+          return false;
+        // Only row-only register bits may move. Keep zero lane/warp slots:
+        // dropping them would hide a change in the reduction participants.
+        if (!registerDim || v[1])
+          result.push_back(v[1]);
+      }
+      return true;
+    };
+    SmallVector<int32_t> oldColumns, newColumns;
+    if (!columns(bases, oldColumns) || !columns(it->second, newColumns) ||
+        oldColumns != newColumns)
+      return false;
+  }
+  return before.getBases().size() == after.getBases().size();
+}
+
+// Follow only pointer-preserving operations. Unknown provenance must not be
+// mistaken for a new allocation; different arguments are still allowed to
+// alias.
+static Value getWritebackPointerRoot(Value ptr) {
+  for (unsigned depth = 0; depth < 64; ++depth) {
+    if (isa<BlockArgument>(ptr))
+      return ptr;
+    Operation *op = ptr.getDefiningOp();
+    if (!op ||
+        !isa<AddPtrOp, SplatOp, BroadcastOp, ExpandDimsOp, BitcastOp>(op))
+      return {};
+    ptr = op->getOperand(0);
+  }
+  return {};
+}
+
+// Reject statically shared pointer roots before changing thread ownership.
+// This is a conservative structural guard, not a runtime no-alias proof for
+// distinct function arguments. No disjointness attribute is inferred from it.
+static bool hasDistinctWritebackRoots(ArrayRef<LoadOp> loads,
+                                      ArrayRef<StoreOp> stores) {
+  llvm::SmallDenseSet<Value, 4> outputs;
+  for (StoreOp store : stores) {
+    Value root = getWritebackPointerRoot(store.getPtr());
+    if (!root || !outputs.insert(root).second)
+      return false;
+  }
+  for (LoadOp load : loads) {
+    Value root = getWritebackPointerRoot(load.getPtr());
+    if (!root || outputs.contains(root))
+      return false;
+  }
+  return true;
+}
+
+// A single varying axis lets us compare the load and store predicate groups
+// without extrapolating an AxisInfo fact across a tile boundary.
+static std::optional<unsigned> getSingleVaryingAxis(RankedTensorType type) {
+  if (!type || !type.hasStaticShape() ||
+      !isa<BlockedEncodingAttr>(type.getEncoding()))
+    return std::nullopt;
+  std::optional<unsigned> axis;
+  for (auto [dim, extent] : llvm::enumerate(type.getShape())) {
+    if (extent == 1)
+      continue;
+    if (axis || extent < 2)
+      return std::nullopt;
+    axis = dim;
+  }
+  return axis;
+}
+
+// Limit the alternative to straight-line pointwise kernels. In particular,
+// do not change which threads execute a loop, reduction or explicit layout.
+static bool collectPointwiseWritebacks(FuncOp func,
+                                       SmallVectorImpl<LoadOp> &loads,
+                                       SmallVectorImpl<StoreOp> &stores) {
+  if (!llvm::hasSingleElement(func.getBody()))
+    return false;
+  for (Operation &op : func.getBody().front()) {
+    if (auto load = dyn_cast<LoadOp>(op)) {
+      if (!stores.empty() || load.getIsVolatile() || !load.getMask())
+        return false;
+      loads.push_back(load);
+    } else if (auto store = dyn_cast<StoreOp>(op)) {
+      if (!store.getMask() || stores.size() == 2)
+        return false;
+      stores.push_back(store);
+    } else if (!isa<triton::ReturnOp>(op) &&
+               (op.getNumRegions() != 0 || !isMemoryEffectFree(&op) ||
+                isExplicitLayoutConversion(&op) ||
+                !(isRegionFreeElementwise(&op) ||
+                  isa<arith::ConstantOp, SplatOp, MakeRangeOp, ExpandDimsOp,
+                      ConvertLayoutOp, GetProgramIdOp, GetNumProgramsOp>(op))))
+      return false;
+  }
+  return loads.size() >= 2 && stores.size() == 2;
+}
+
+// Compare address and mask computations in different layouts. Layout-only
+// conversions preserve coordinates. Only inspect the pure index operations in
+// these slices and require identical scalar SSA inputs.
+static bool samePointwiseIndex(Value a, Value b, unsigned depth = 12) {
+  auto strip = [](Value v) {
+    while (auto cvt = v.getDefiningOp<ConvertLayoutOp>())
+      v = cvt.getSrc();
+    return v;
+  };
+  a = strip(a);
+  b = strip(b);
+  if (a == b)
+    return true;
+  if (!depth)
+    return false;
+  auto aType = dyn_cast<RankedTensorType>(a.getType());
+  auto bType = dyn_cast<RankedTensorType>(b.getType());
+  Operation *lhs = a.getDefiningOp(), *rhs = b.getDefiningOp();
+  if (!aType || !bType || aType.getShape() != bType.getShape() ||
+      aType.getElementType() != bType.getElementType() || !lhs || !rhs ||
+      lhs->getName() != rhs->getName() ||
+      lhs->getNumOperands() != rhs->getNumOperands())
+    return false;
+  if (auto c = dyn_cast<arith::ConstantOp>(lhs)) {
+    auto first = dyn_cast<DenseElementsAttr>(c.getValue());
+    auto second =
+        dyn_cast<DenseElementsAttr>(cast<arith::ConstantOp>(rhs).getValue());
+    return first && second && first.reshape(second.getType()) == second;
+  }
+  if (!isa<SplatOp, MakeRangeOp, ExpandDimsOp, arith::AddIOp, arith::MulIOp,
+           arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::CmpIOp,
+           arith::AndIOp>(lhs) ||
+      lhs->getAttrDictionary() != rhs->getAttrDictionary())
+    return false;
+  for (auto [x, y] : llvm::zip(lhs->getOperands(), rhs->getOperands()))
+    if (!samePointwiseIndex(x, y, depth - 1))
+      return false;
+  return true;
+}
+
+// Require a unique address per logical coordinate. A scalar tile origin
+// plus a unit-step range, multiplied by a positive fixed stride, cannot
+// collide inside the tile when its maximum byte span fits in the offset.
+static bool hasInjectiveWritebackOffset(Value offset, unsigned axis,
+                                        RankedTensorType type) {
+  auto mul = offset.getDefiningOp<arith::MulIOp>();
+  if (!mul || !type.getElementType().isIntOrFloat())
+    return false;
+  auto strideOp = mul.getRhs().getDefiningOp<arith::ConstantOp>();
+  auto strideAttr = strideOp
+                        ? dyn_cast<DenseIntElementsAttr>(strideOp.getValue())
+                        : DenseIntElementsAttr();
+  if (!strideAttr || !strideAttr.isSplat())
+    return false;
+  APInt factor = strideAttr.getSplatValue<APInt>();
+  auto extent = type.getDimSize(axis);
+  unsigned bytes = llvm::divideCeil(type.getElementTypeBitWidth(), 8);
+  if (!factor.isStrictlyPositive() ||
+      factor.getLimitedValue() > INT64_MAX / bytes / extent ||
+      factor.getBitWidth() != 64)
+    return false;
+
+  Value coord = mul.getLhs();
+  // Strip dimensions of extent one, retaining the varying range.
+  while (auto expand = coord.getDefiningOp<ExpandDimsOp>())
+    coord = expand.getSrc();
+  auto add = coord.getDefiningOp<arith::AddIOp>();
+  if (!add || !add.getLhs().getDefiningOp<SplatOp>())
+    return false;
+  Value range = add.getRhs();
+  if (auto ext = range.getDefiningOp<arith::ExtSIOp>())
+    range = ext.getIn();
+  auto iota = range.getDefiningOp<MakeRangeOp>();
+  return iota && int64_t(iota.getEnd()) - iota.getStart() == extent;
+}
+
+// Consume one of two terminal conversions. Reuse the actual load mask and
+// coordinate expression so the producer cone and its memory accesses stay in
+// their original encoding. The remaining store still uses its own encoding.
+static bool retagFirstPointwiseWriteback(ModuleOp module, FuncOp func) {
+  SmallVector<LoadOp> loads;
+  SmallVector<StoreOp> stores;
+  if (!collectPointwiseWritebacks(func, loads, stores) ||
+      !hasDistinctWritebackRoots(loads, stores))
+    return false;
+
+  StoreOp first = stores[0], second = stores[1];
+  auto cvt = first.getValue().getDefiningOp<ConvertLayoutOp>();
+  auto peer = second.getValue().getDefiningOp<ConvertLayoutOp>();
+  if (!cvt || !peer || !cvt.getResult().hasOneUse() ||
+      !peer.getResult().hasOneUse() || cvt == peer)
+    return false;
+  auto source = dyn_cast<RankedTensorType>(cvt.getSrc().getType());
+  auto dest = dyn_cast<RankedTensorType>(cvt.getType());
+  std::optional<unsigned> axis = getSingleVaryingAxis(source);
+  if (!axis || !dest || !getSingleVaryingAxis(dest) ||
+      source.getEncoding() != getTensorEncoding(peer.getSrc()) ||
+      dest.getEncoding() != getTensorEncoding(peer.getResult()) ||
+      !cvtNeedsSharedMemory(source, dest))
+    return false;
+  unsigned group = getContigPerThread(source)[*axis];
+  if (group <= getContigPerThread(dest)[*axis] ||
+      !toLinearLayout(source).isInjective() ||
+      !toLinearLayout(dest).isInjective())
+    return false;
+
+  auto ptr = first.getPtr().getDefiningOp<AddPtrOp>();
+  auto peerPtr = second.getPtr().getDefiningOp<AddPtrOp>();
+  auto base = ptr ? ptr.getPtr().getDefiningOp<SplatOp>() : SplatOp();
+  if (!base || !peerPtr || ptr.getOffset() != peerPtr.getOffset() ||
+      !hasInjectiveWritebackOffset(ptr.getOffset(), *axis, source) ||
+      first.getMask() != second.getMask())
+    return false;
+
+  ModuleAxisInfoAnalysis axisInfo(module);
+  AxisInfo *storeInfo = axisInfo.getAxisInfo(first.getPtr());
+  if (!storeInfo || storeInfo->getContiguity(*axis) != 1)
+    return false;
+
+  Value offset, mask;
+  for (LoadOp load : loads) {
+    auto loadType = dyn_cast<RankedTensorType>(load.getType());
+    if (!loadType || loadType.getShape() != source.getShape() ||
+        loadType.getEncoding() != source.getEncoding() ||
+        !samePointwiseIndex(first.getMask(), load.getMask()) ||
+        axisInfo.getMaskAlignment(load.getMask()) < group)
+      return false;
+    auto loadPtr = load.getPtr().getDefiningOp<AddPtrOp>();
+    if (loadPtr && samePointwiseIndex(ptr.getOffset(), loadPtr.getOffset())) {
+      offset = loadPtr.getOffset();
+      mask = load.getMask();
+    }
+  }
+  if (!offset)
+    return false;
+
+  // Different pointer arguments may share storage. Keep CTA-wide ordering
+  // from the reads to the first store and from the first store to its peer.
+  OpBuilder b(first);
+  auto ptrType = cast<RankedTensorType>(first.getPtr().getType());
+  auto newPtrType = ptrType.cloneWithEncoding(source.getEncoding());
+  Value splat = SplatOp::create(b, base.getLoc(), newPtrType, base.getSrc());
+  Value address = AddPtrOp::create(b, ptr.getLoc(), newPtrType, splat, offset);
+  auto before = BarrierOp::create(b, first.getLoc(), AddrSpace::GlobalRead);
+  before->setAttr("musa.rlc.single_writeback", b.getUnitAttr());
+  first.getPtrMutable().assign(address);
+  first.getValueMutable().assign(cvt.getSrc());
+  first.getMaskMutable().assign(mask);
+  cvt.erase();
+  b.setInsertionPointAfter(first);
+  BarrierOp::create(b, first.getLoc(), AddrSpace::GlobalWrite);
+  return true;
+}
+
+// Retag a closed two-output reduction and its writeback together to group rows
+// per thread. Keep the column layout and warp decomposition unchanged; reject
+// mixed or explicit TLE layouts.
+static bool packReductionWritebackRows(FuncOp funcOp) {
+  auto module = funcOp->getParentOfType<ModuleOp>();
+  auto target = module->getAttrOfType<StringAttr>("ttg.target");
+  auto ctas = module->getAttrOfType<IntegerAttr>("ttg.num-ctas");
+  if (!target || target.getValue() != "musa:31" || !ctas ||
+      ctas.getInt() != 1 || !funcOp.getResultTypes().empty() ||
+      llvm::any_of(funcOp.getArgumentTypes(),
+                   [](Type t) { return isa<RankedTensorType>(t); }))
+    return false;
+  SmallVector<StoreOp> stores;
+  SmallVector<LoadOp> loads;
+  SmallVector<ReduceOp> reductions;
+  SmallVector<scf::ForOp> loops;
+  bool closed = true;
+  funcOp.walk([&](Operation *op) {
+    if (auto store = dyn_cast<StoreOp>(op))
+      stores.push_back(store);
+    else if (auto load = dyn_cast<LoadOp>(op))
+      loads.push_back(load);
+    else if (auto reduce = dyn_cast<ReduceOp>(op))
+      reductions.push_back(reduce);
+    else if (auto loop = dyn_cast<scf::ForOp>(op))
+      loops.push_back(loop);
+    else if (!isa<FuncOp, scf::YieldOp, ReduceReturnOp, ReturnOp, MakeRangeOp,
+                  SplatOp, ExpandDimsOp, BroadcastOp, AddPtrOp, GetProgramIdOp,
+                  arith::ConstantOp>(op) &&
+             !(op->hasTrait<OpTrait::Elementwise>() && isMemoryEffectFree(op) &&
+               op->getNumRegions() == 0))
+      closed = false;
+    if (isa<arith::SIToFPOp, arith::UIToFPOp>(op))
+      closed = false;
+#ifdef __TLE__
+    for (unsigned i = 0; i < op->getNumResults(); ++i)
+      if (getTleExplicitResultEncoding(op, i))
+        closed = false;
+#endif
+  });
+  if (!closed || stores.size() != 2 || loads.size() != 1 ||
+      reductions.size() != 1 || loops.size() != 1)
+    return false;
+  auto loop = loops.front();
+  auto reduce = reductions.front();
+  auto loadType = dyn_cast<RankedTensorType>(loads.front().getType());
+  if (loop->getNumResults() != 2 || reduce.getAxis() != 1 ||
+      reduce->getNumResults() != 2 || reduce->getNumOperands() != 2 ||
+      reduce->getParentOfType<scf::ForOp>() != loop ||
+      loads.front()->getParentOfType<scf::ForOp>() != loop ||
+      loads.front().getIsVolatile() || !loadType)
+    return false;
+  auto parent = dyn_cast<BlockedEncodingAttr>(loadType.getEncoding());
+  if (!parent || parent.getOrder() != ArrayRef<unsigned>({1, 0}))
+    return false;
+  Type elementType = loadType.getElementType();
+  bool fp32 = elementType.isF32() &&
+              loadType.getShape() == ArrayRef<int64_t>({32, 128}) &&
+              parent.getSizePerThread() == ArrayRef<unsigned>({1, 4}) &&
+              parent.getThreadsPerWarp() == ArrayRef<unsigned>({1, 32}) &&
+              (parent.getWarpsPerCTA() == ArrayRef<unsigned>({16, 1}) ||
+               parent.getWarpsPerCTA() == ArrayRef<unsigned>({8, 1}));
+  bool fp16 = elementType.isF16() &&
+              loadType.getShape() == ArrayRef<int64_t>({16, 256}) &&
+              parent.getSizePerThread() == ArrayRef<unsigned>({1, 8}) &&
+              parent.getThreadsPerWarp() == ArrayRef<unsigned>({1, 32}) &&
+              parent.getWarpsPerCTA() == ArrayRef<unsigned>({4, 1});
+  bool bf16 = elementType.isBF16() &&
+              loadType.getShape() == ArrayRef<int64_t>({32, 128}) &&
+              parent.getSizePerThread() == ArrayRef<unsigned>({1, 8}) &&
+              parent.getThreadsPerWarp() == ArrayRef<unsigned>({2, 16}) &&
+              parent.getWarpsPerCTA() == ArrayRef<unsigned>({8, 1});
+  // For a reduction spanning multiple warps, require complete groups of row
+  // owners. The closed-use, mask and alignment checks below also apply.
+  auto tile = loadType.getShape();
+  auto perThread = parent.getSizePerThread();
+  auto lanes = parent.getThreadsPerWarp();
+  auto warps = parent.getWarpsPerCTA();
+  bool fp32CrossWarp =
+      elementType.isF32() && tile.size() == 2 && perThread.size() == 2 &&
+      lanes.size() == 2 && warps.size() == 2 && perThread[0] == 1 &&
+      lanes[0] == 1 && lanes[1] == 32 && warps[1] > 1 && warps[0] >= warps[1] &&
+      // Require an integral number of complete packed row ownership groups.
+      // This bound is not an occupancy or memory-transaction cost model.
+      tile[0] >= 4 * int64_t(warps[0]) * warps[1] &&
+      tile[0] % (4 * int64_t(warps[0]) * warps[1]) == 0 &&
+      tile[1] >= int64_t(lanes[1]) * warps[1] * perThread[1];
+  // For narrow inputs, retain the warp decomposition while grouping rows.
+  // Require complete groups and the widening/truncation chain checked below.
+  bool fp16CrossWarp = elementType.isF16() && tile.size() == 2 &&
+                       perThread.size() == 2 && lanes.size() == 2 &&
+                       warps.size() == 2 && perThread[0] == 1 &&
+                       lanes[0] == 1 && lanes[1] == 32 && warps[1] > 1 &&
+                       tile[0] >= 2 * int64_t(warps[0]) * warps[1] &&
+                       tile[0] % (2 * int64_t(warps[0]) * warps[1]) == 0 &&
+                       tile[1] >= int64_t(lanes[1]) * warps[1] * perThread[1];
+  if (!fp32 && !fp16 && !bf16 && !fp32CrossWarp && !fp16CrossWarp)
+    return false;
+  auto valueType = dyn_cast<RankedTensorType>(reduce.getSrcs()[0].getType());
+  auto indexType = dyn_cast<RankedTensorType>(reduce.getSrcs()[1].getType());
+  if (!valueType || !valueType.getElementType().isF32() ||
+      valueType.getShape() != loadType.getShape() ||
+      valueType.getEncoding() != parent || !indexType ||
+      !indexType.getElementType().isInteger(32) ||
+      indexType.getShape() != loadType.getShape() ||
+      indexType.getEncoding() != parent)
+    return false;
+  // Narrow inputs must retain their exact widening/reduction/truncation chain.
+  // Retarget both casts together with the value and index writeback region.
+  if (!fp32 && !fp32CrossWarp) {
+    auto ext = reduce.getSrcs()[0].getDefiningOp<arith::ExtFOp>();
+    if (!ext || ext.getIn() != loads.front().getResult())
+      return false;
+  }
+  bool hasValue = false, hasIndex = false;
+  for (StoreOp store : stores) {
+    auto type = dyn_cast<RankedTensorType>(store.getValue().getType());
+    if (!type)
+      return false;
+    auto slice = dyn_cast<SliceEncodingAttr>(type.getEncoding());
+    if (store->getParentOfType<scf::ForOp>() ||
+        type.getShape() != ArrayRef<int64_t>({loadType.getShape()[0]}) ||
+        !slice || slice.getDim() != 1 || slice.getParent() != parent)
+      return false;
+    if (fp32 || fp32CrossWarp) {
+      if (store.getValue().getDefiningOp() != loop.getOperation())
+        return false;
+      hasValue |= type.getElementType().isF32();
+      hasIndex |= type.getElementType().isInteger(32);
+    } else if (type.getElementType() == elementType) {
+      auto trunc = store.getValue().getDefiningOp<arith::TruncFOp>();
+      if (!trunc || trunc.getIn() != loop.getResult(0))
+        return false;
+      hasValue = true;
+    } else if (type.getElementType().isInteger(32) &&
+               store.getValue() == loop.getResult(1)) {
+      hasIndex = true;
+    } else {
+      return false;
+    }
+  }
+  if (!hasValue || !hasIndex)
+    return false;
+  if (!hasDistinctWritebackRoots(loads, stores))
+    return false;
+  ModuleAxisInfoAnalysis axisInfo(module);
+  // Allow eight logical rows with four-element-aligned stores. MUSA StoreOp
+  // lowering caps FP32 vectors at 128 bits and also considers contiguity and
+  // mask alignment.
+  // Cross-warp row groups contain a multiple of 8 * warps[0] rows:
+  // warps[1] is a power of two greater than one. The common store guard
+  // below rejects unaligned pack8 candidates without changing their layout.
+  bool packEightRows = fp32CrossWarp;
+  const unsigned rowsPerThread =
+      packEightRows   ? 8
+      : fp16CrossWarp ? 2
+      : (fp32CrossWarp || fp16 ||
+         (fp32 && parent.getWarpsPerCTA() == ArrayRef<unsigned>({8, 1})))
+          ? 4
+          : 2;
+  const unsigned columnsPerThread = parent.getSizePerThread()[1];
+  // Keep the original warp decomposition; only the per-thread row grouping
+  // may change. Reduction combiners can be sensitive to ordering and NaNs.
+  SmallVector<unsigned> packedWarps(parent.getWarpsPerCTA().begin(),
+                                    parent.getWarpsPerCTA().end());
+  auto packed = BlockedEncodingAttr::get(
+      funcOp.getContext(), {rowsPerThread, columnsPerThread},
+      parent.getThreadsPerWarp(), packedWarps, parent.getOrder(),
+      parent.getCGALayout());
+  if (!preservesReductionColumnMapping(loadType, packed))
+    return false;
+  auto newType = [&](RankedTensorType type) -> RankedTensorType {
+    Attribute encoding = type.getEncoding();
+    if (encoding == parent)
+      return type.cloneWithEncoding(packed);
+    if (auto slice = dyn_cast<SliceEncodingAttr>(encoding);
+        slice && slice.getParent() == parent)
+      return type.cloneWithEncoding(
+          SliceEncodingAttr::get(funcOp.getContext(), slice.getDim(), packed));
+    return {};
+  };
+  SmallVector<std::pair<Value, RankedTensorType>> values;
+  funcOp.walk([&](Operation *op) {
+    auto collect = [&](Value value) {
+      if (auto type = dyn_cast<RankedTensorType>(value.getType())) {
+        auto replacement = newType(type);
+        if (!replacement)
+          closed = false;
+        else
+          values.emplace_back(value, replacement);
+      }
+    };
+    for (Value result : op->getResults())
+      collect(result);
+    for (Region &region : op->getRegions())
+      for (Block &block : region)
+        for (BlockArgument arg : block.getArguments())
+          collect(arg);
+    if (auto constant = dyn_cast<arith::ConstantOp>(op);
+        constant && isa<RankedTensorType>(constant.getType()) &&
+        !isa<DenseElementsAttr>(constant.getValue()))
+      closed = false;
+  });
+  if (!closed)
+    return false;
+  const unsigned requiredStoreAlignment = packEightRows ? 4 : rowsPerThread;
+  for (StoreOp store : stores)
+    if (axisInfo.getAlignment(store.getPtr()) < requiredStoreAlignment ||
+        (store.getMask() &&
+         axisInfo.getMaskAlignment(store.getMask()) < requiredStoreAlignment))
+      return false;
+  if (axisInfo.getContiguity(loads.front().getPtr()) < columnsPerThread)
+    return false;
+  for (auto [value, type] : values) {
+    if (auto constant = value.getDefiningOp<arith::ConstantOp>())
+      constant.setValueAttr(
+          cast<DenseElementsAttr>(constant.getValue()).reshape(type));
+    value.setType(type);
+  }
+  return true;
+}
+
+static DenseSet<Operation *> collectWritebackAddressDefs(FuncOp func) {
+  SmallVector<Value> pending;
+  func.walk([&](StoreOp store) {
+    if (!isBlockedOrBlockedSliceEncoding(getTensorEncoding(store.getPtr())))
+      return;
+    pending.push_back(store.getPtr());
+    if (Value mask = store.getMask())
+      pending.push_back(mask);
+  });
+  DenseSet<Operation *> defs;
+  while (!pending.empty()) {
+    Operation *def = pending.pop_back_val().getDefiningOp();
+    if (!def || def->getNumRegions() || !isMemoryEffectFree(def) ||
+        isExplicitLayoutConversion(def) || !defs.insert(def).second)
+      continue;
+    pending.append(def->operand_begin(), def->operand_end());
+  }
+  return defs;
+}
+
+struct SingleTileDivision {
+  Operation *op;
+  Value width;
+  int64_t maxWidth;
+};
+
+static SmallVector<SingleTileDivision> findSingleTileDivisions(FuncOp func) {
+  SmallVector<SingleTileDivision> divisions;
+  func.walk([&](Operation *op) {
+    auto signedDiv = dyn_cast<arith::DivSIOp>(op);
+    auto ceilDiv = dyn_cast<arith::CeilDivSIOp>(op);
+    if ((!signedDiv && !ceilDiv) || !op->getResult(0).getType().isInteger(32))
+      return;
+    auto tile = getConstantIntValue(getAsOpFoldResult(op->getOperand(1)));
+    if (!tile || *tile <= 1)
+      return;
+    Value numerator = op->getOperand(0);
+    if (ceilDiv) {
+      divisions.push_back({op, numerator, *tile});
+      return;
+    }
+    // Triton also emits the expanded form of ceiling division. Its add
+    // must stay within the signed type before the identity holds.
+    auto add = numerator.getDefiningOp<arith::AddIOp>();
+    if (!add)
+      return;
+    int64_t bias = *tile - 1;
+    int64_t maxWidth = std::min(*tile, int64_t{INT32_MAX} - bias);
+    if (getConstantIntValue(getAsOpFoldResult(add.getRhs())) == bias)
+      divisions.push_back({op, add.getLhs(), maxWidth});
+    else if (getConstantIntValue(getAsOpFoldResult(add.getLhs())) == bias)
+      divisions.push_back({op, add.getRhs(), maxWidth});
+  });
+  return divisions;
+}
+
+// Find tile counts for scalar launch parameters that feed store addresses or
+// masks.
+static SmallVector<SingleTileDivision> findWritebackTileCounts(FuncOp func) {
+  auto divisions = findSingleTileDivisions(func);
+  if (divisions.empty() || !triton::isKernel(func))
+    return {};
+  auto defs = collectWritebackAddressDefs(func);
+  llvm::erase_if(divisions, [&](const SingleTileDivision &division) {
+    auto arg = dyn_cast<BlockArgument>(division.width);
+    return !arg || arg.getOwner() != &func.getBody().front() ||
+           !llvm::any_of(
+               division.op->getResult(0).getUses(), [&](OpOperand &use) {
+                 return use.getOperandNumber() == 1 &&
+                        defs.contains(use.getOwner()) &&
+                        isa<arith::DivSIOp, arith::RemSIOp>(use.getOwner());
+               });
+  });
+  return divisions;
+}
+
+static Value buildSingleTilePredicate(OpBuilder &b, Location loc, Value width,
+                                      int64_t maxWidth) {
+  Value one = arith::ConstantIntOp::create(b, loc, 1, 32);
+  Value upper = arith::ConstantIntOp::create(b, loc, maxWidth, 32);
+  Value above =
+      arith::CmpIOp::create(b, loc, arith::CmpIPredicate::sge, width, one);
+  Value below =
+      arith::CmpIOp::create(b, loc, arith::CmpIPredicate::sle, width, upper);
+  return arith::AndIOp::create(b, loc, above, below);
+}
+
+static void versionWritebackCoordinateArithmetic(FuncOp func) {
+  auto candidates = findWritebackTileCounts(func);
+  if (candidates.size() != 1)
+    return;
+  auto &division = candidates.front();
+  Operation *count = division.op;
+  if (count->getBlock() != &func.getBody().front())
+    return;
+  Operation *first = nullptr;
+  Value dividend;
+  SmallVector<Operation *> users;
+  bool hasQuotient = false, hasRemainder = false;
+  for (OpOperand &use : count->getResult(0).getUses()) {
+    Operation *op = use.getOwner();
+    if (use.getOperandNumber() != 1 || op->getBlock() != count->getBlock() ||
+        !isa<arith::DivSIOp, arith::RemSIOp>(op) ||
+        (dividend && dividend != op->getOperand(0)))
+      return;
+    dividend = op->getOperand(0);
+    if (!first || op->isBeforeInBlock(first))
+      first = op;
+    users.push_back(op);
+    hasQuotient |= isa<arith::DivSIOp>(op);
+    hasRemainder |= isa<arith::RemSIOp>(op);
+  }
+  if (!hasQuotient || !hasRemainder)
+    return;
+  OpBuilder b(first);
+  auto loc = first->getLoc();
+  Value cond =
+      buildSingleTilePredicate(b, loc, division.width, division.maxWidth);
+  auto branch =
+      scf::IfOp::create(b, loc, TypeRange{b.getI32Type(), b.getI32Type()}, cond,
+                        /*withElseRegion=*/true);
+  b.setInsertionPointToStart(&branch.getThenRegion().front());
+  Value zero = arith::ConstantIntOp::create(b, loc, 0, 32);
+  scf::YieldOp::create(b, loc, ValueRange{dividend, zero});
+  b.setInsertionPointToStart(&branch.getElseRegion().front());
+  Value slowCount = b.clone(*count)->getResult(0);
+  Value quotient = arith::DivSIOp::create(b, loc, dividend, slowCount);
+  Value remainder = arith::RemSIOp::create(b, loc, dividend, slowCount);
+  scf::YieldOp::create(b, loc, ValueRange{quotient, remainder});
+  for (Operation *op : users) {
+    op->getResult(0).replaceAllUsesWith(
+        branch.getResult(isa<arith::DivSIOp>(op) ? 0 : 1));
+    op->erase();
+  }
+  count->erase();
+}
+
+// A bound from llvm.assume applies only where the assume executes first.
+static void foldProvenSingleTileCounts(FuncOp func, bool writebackOnly) {
+  auto divisions = findSingleTileDivisions(func);
+  if (divisions.empty())
+    return;
+  DenseSet<Operation *> writebackDefs;
+  if (writebackOnly) {
+    writebackDefs = collectWritebackAddressDefs(func);
+    llvm::erase_if(divisions, [&](const SingleTileDivision &division) {
+      return !writebackDefs.contains(division.op);
+    });
+    if (divisions.empty())
+      return;
+  }
+
+  auto solver = createDataFlowSolver();
+  solver->load<dataflow::IntegerRangeAnalysis>();
+  if (failed(solver->initializeAndRun(func)))
+    return;
+
+  struct AssumedRange {
+    Operation *assume;
+    ConstantIntRanges bounds;
+  };
+  DenseMap<Value, SmallVector<AssumedRange>> assumedRanges;
+  func.walk([&](LLVM::AssumeOp assume) {
+    SmallVector<Value> pending{assume.getCond()};
+    DenseSet<Value> visited;
+    while (!pending.empty()) {
+      Value cond = pending.pop_back_val();
+      if (!visited.insert(cond).second)
+        continue;
+      if (auto conjunction = cond.getDefiningOp<arith::AndIOp>()) {
+        pending.append({conjunction.getLhs(), conjunction.getRhs()});
+        continue;
+      }
+      auto cmp = cond.getDefiningOp<arith::CmpIOp>();
+      if (!cmp || !cmp.getLhs().getType().isInteger(32))
+        continue;
+      auto lhs = getConstantIntValue(getAsOpFoldResult(cmp.getLhs()));
+      auto rhs = getConstantIntValue(getAsOpFoldResult(cmp.getRhs()));
+      if (lhs.has_value() == rhs.has_value())
+        continue;
+      Value value = lhs ? cmp.getRhs() : cmp.getLhs();
+      if (auto bounds = getBoundFromCmpOp(cmp, value))
+        assumedRanges[value].push_back({assume, *bounds});
+    }
+  });
+
+  DominanceInfo dominance(func);
+  SmallVector<Operation *> folded;
+  for (const SingleTileDivision &division : divisions) {
+    auto bounds = ConstantIntRanges::maxRange(32);
+    auto *lattice =
+        solver->lookupState<dataflow::IntegerValueRangeLattice>(division.width);
+    if (lattice && !lattice->getValue().isUninitialized())
+      bounds = lattice->getValue().getValue();
+    if (auto it = assumedRanges.find(division.width); it != assumedRanges.end())
+      for (const AssumedRange &fact : it->second)
+        if (dominance.properlyDominates(fact.assume, division.op))
+          bounds = bounds.intersection(fact.bounds);
+    int64_t min = bounds.smin().getSExtValue();
+    int64_t max = bounds.smax().getSExtValue();
+    if (min >= 1 && min <= max && max <= division.maxWidth)
+      folded.push_back(division.op);
+  }
+  // Fold the coordinate users as well, so AxisInfo sees the original
+  // program id or a constant zero instead of a division or remainder by one.
+  llvm::SetVector<Operation *> coordinateUsers;
+  for (Operation *division : folded) {
+    if (writebackOnly) {
+      for (OpOperand &use : division->getResult(0).getUses()) {
+        Operation *user = use.getOwner();
+        if (use.getOperandNumber() == 1 && writebackDefs.contains(user) &&
+            isa<arith::DivSIOp, arith::RemSIOp>(user))
+          coordinateUsers.insert(user);
+      }
+    }
+    OpBuilder b(division);
+    Value one = arith::ConstantIntOp::create(b, division->getLoc(), 1, 32);
+    division->getResult(0).replaceAllUsesWith(one);
+    division->erase();
+  }
+  if (!coordinateUsers.empty()) {
+    OperationFolder folder(func.getContext());
+    for (Operation *user : coordinateUsers)
+      (void)folder.tryToFold(user);
+  }
+}
+
+// Express a contiguous register group's address once, ahead of store lowering.
+// For each iota element, keep the group base and add its register-local offset.
+static void factorContiguousStoreAddresses(ModuleOp module) {
+  auto target = module->getAttrOfType<StringAttr>(AttrTargetName);
+  if (!target || target.getValue() != "musa:31")
+    return;
+
+  std::optional<ModuleAxisInfoAnalysis> analysis;
+  module.walk([&](StoreOp store) {
+    auto addr = store.getPtr().getDefiningOp<AddPtrOp>();
+    if (!addr || !addr.getPtr().getDefiningOp<SplatOp>())
+      return;
+    auto type = dyn_cast<RankedTensorType>(addr.getType());
+    if (!type || type.getRank() != 1 ||
+        !isBlockedOrBlockedSliceEncoding(type.getEncoding()) ||
+        cast<PointerType>(type.getElementType()).getAddressSpace() != 1)
+      return;
+
+    // Split the iota before widening it. Splitting the final sum obscures
+    // the common base. Restrict the sum to the target's pointer index width.
+    auto add = addr.getOffset().getDefiningOp<arith::AddIOp>();
+    if (!add || !getElementTypeOrSelf(add.getType()).isInteger(64))
+      return;
+    Value origin = add.getLhs(), varying = add.getRhs();
+    if (!origin.getDefiningOp<SplatOp>())
+      std::swap(origin, varying);
+    auto ext = varying.getDefiningOp<arith::ExtSIOp>();
+    auto range = ext ? ext.getIn().getDefiningOp<MakeRangeOp>() : MakeRangeOp();
+    if (!origin.getDefiningOp<SplatOp>() || !range || range.getStart() != 0 ||
+        range.getEnd() > INT32_MAX)
+      return;
+
+    unsigned group = getTotalElemsPerThread(type);
+    if (group < 2 || !llvm::isPowerOf2_32(group) || group > range.getEnd() ||
+        toLinearEncoding(type).getContigPerThread()[0] < group)
+      return;
+    if (!analysis)
+      analysis.emplace(module);
+    auto *facts = analysis->getAxisInfo(store.getPtr());
+    if (!facts || facts->getContiguity(0) < group)
+      return;
+    unsigned bits = triton::getPointeeBitWidth(type);
+    if (!bits)
+      return;
+    unsigned vec =
+        std::min(128u / bits, analysis->getContiguity(store.getPtr()));
+    if (store.getMask())
+      vec = std::min(vec, analysis->getMaskAlignment(store.getMask()));
+    if (vec <= 1 || vec >= group)
+      return;
+
+    OpBuilder b(addr);
+    Location loc = addr.getLoc();
+    auto maskBits = [&](int32_t mask) {
+      auto attr =
+          DenseElementsAttr::get(range.getType(), b.getI32IntegerAttr(mask));
+      Value c = arith::ConstantOp::create(b, loc, attr);
+      return arith::AndIOp::create(b, loc, range, c).getResult();
+    };
+    Value high = maskBits(-static_cast<int32_t>(group));
+    Value low = maskBits(static_cast<int32_t>(group - 1));
+    Value wide = arith::ExtSIOp::create(b, loc, varying.getType(), high);
+    Value start = arith::AddIOp::create(b, loc, origin, wide);
+    Value base = AddPtrOp::create(b, loc, type, addr.getPtr(), start);
+    auto ptr = AddPtrOp::create(b, loc, type, base, low);
+    // Both expressions denote the same pointer for every logical element.
+    // Preserve the proved vector width across the factored pointer arithmetic.
+    ptr->setAttr("tt.contiguity", b.getI64IntegerAttr(facts->getContiguity(0)));
+    ptr->setAttr("tt.divisibility",
+                 b.getI64IntegerAttr(facts->getDivisibility(0)));
+    store.getPtrMutable().assign(ptr);
+  });
+}
+
+} // namespace
+
+class TritonGPURemoveLayoutConversionsPass
+    : public impl::TritonGPURemoveLayoutConversionsBase<
+          TritonGPURemoveLayoutConversionsPass> {
+public:
+  using impl::TritonGPURemoveLayoutConversionsBase<
+      TritonGPURemoveLayoutConversionsPass>::
+      TritonGPURemoveLayoutConversionsBase;
+  // Cleanup convert ops.
+  LogicalResult cleanupConvertOps(ModuleOp m) {
+    MLIRContext *context = &getContext();
+    RewritePatternSet cleanUpPatterns(context);
+    ConvertLayoutOp::getCanonicalizationPatterns(cleanUpPatterns, context);
+    if (failed(applyPatternsGreedily(m, std::move(cleanUpPatterns))))
+      return failure();
+
+    LLVM_DEBUG({
+      DBGS() << "Module after canonicalizing:\n";
+      m.dump();
+    });
+    return success();
+  }
+
+  void runOnOperation() override {
+    ModuleOp m = getOperation();
+    if (!enableRlcEnhance) {
+      if (failed(runRlc(m, /*enhance=*/false)))
+        signalPassFailure();
+      return;
+    }
+    if (trySingleWriteback(m)) {
+      factorContiguousStoreAddresses(m);
+      return;
+    }
+    OwningOpRef<ModuleOp> preSnapshot(cast<ModuleOp>(m->clone()));
+    if (failed(runRlc(m, /*enhance=*/true))) {
+      signalPassFailure();
+      return;
+    }
+    struct ConvertStats {
+      int64_t count = 0;
+      int64_t totalBytes = 0;
+      int64_t maxBytes = 0;
+    };
+    // Measure effective converts after accounting for single-use StoreOp and
+    // unused-result AtomicRMWOp pointer bridges whose ptr/value/mask all
+    // convert from the same source encoding (directly or through a single-use
+    // unary elementwise op such as arith.extf); MUSA SelectEncodingsPass folds
+    // the entire memory op back to that source encoding, canceling all
+    // participating converts to zero.
+    auto measureEffectiveConverts = [](ModuleOp mod) {
+      DenseSet<Operation *> foldedBySelectEncodings;
+      auto checkPointerBridgeSink = [&](Operation *memOp, Value ptr,
+                                        Value value, Value mask) {
+        if (memOp->hasAttr("tle.memory_encoding") ||
+            memOp->hasAttr("tle.result_encoding"))
+          return;
+        auto ptrCvt = ptr.getDefiningOp<ConvertLayoutOp>();
+        if (!ptrCvt || ptrCvt->hasAttr("tle.explicit_encoding") ||
+            !ptrCvt.getResult().hasOneUse())
+          return;
+        auto srcPtrTy = dyn_cast<RankedTensorType>(ptrCvt.getSrc().getType());
+        auto dstPtrTy = dyn_cast<RankedTensorType>(ptrCvt.getType());
+        if (!srcPtrTy || !dstPtrTy ||
+            !isa<PointerType>(srcPtrTy.getElementType()) ||
+            !isa<PointerType>(dstPtrTy.getElementType()))
+          return;
+        Attribute srcEnc = srcPtrTy.getEncoding();
+        Attribute dstEnc = dstPtrTy.getEncoding();
+        SmallVector<Operation *, 3> group = {ptrCvt};
+        auto checkOperand = [&](Value v) -> bool {
+          if (!v)
+            return true;
+          auto ty = dyn_cast<RankedTensorType>(v.getType());
+          if (!ty)
+            return true;
+          if (ty.getEncoding() == srcEnc)
+            return true;
+          if (ty.getEncoding() != dstEnc)
+            return false;
+          if (Operation *def = v.getDefiningOp();
+              def &&
+              (def->hasTrait<OpTrait::ConstantLike>() || isa<SplatOp>(def)))
+            return true;
+          Value cur = v;
+          if (Operation *def = cur.getDefiningOp();
+              def && !isa<ConvertLayoutOp>(def) && def->getNumOperands() == 1 &&
+              def->getNumResults() == 1 &&
+              def->hasTrait<OpTrait::Elementwise>() &&
+              isMemoryEffectFree(def) && cur.hasOneUse()) {
+            cur = def->getOperand(0);
+          }
+          auto cvt = cur.getDefiningOp<ConvertLayoutOp>();
+          if (!cvt || cvt->hasAttr("tle.explicit_encoding") ||
+              !cvt.getResult().hasOneUse())
+            return false;
+          auto cSrcTy = dyn_cast<RankedTensorType>(cvt.getSrc().getType());
+          auto cDstTy = dyn_cast<RankedTensorType>(cvt.getType());
+          if (!cSrcTy || !cDstTy || cSrcTy.getEncoding() != srcEnc ||
+              cDstTy.getEncoding() != dstEnc)
+            return false;
+          group.push_back(cvt);
+          return true;
+        };
+        if (checkOperand(value) && checkOperand(mask)) {
+          for (Operation *op : group)
+            foldedBySelectEncodings.insert(op);
+        }
+      };
+      mod.walk([&](StoreOp store) {
+        checkPointerBridgeSink(store, store.getPtr(), store.getValue(),
+                               store.getMask());
+      });
+      mod.walk([&](AtomicRMWOp atomic) {
+        if (!atomic.getResult().use_empty())
+          return;
+        checkPointerBridgeSink(atomic, atomic.getPtr(), atomic.getVal(),
+                               atomic.getMask());
+      });
+
+      ConvertStats stats;
+      mod.walk([&](ConvertLayoutOp cvt) {
+        if (foldedBySelectEncodings.contains(cvt))
+          return;
+        ++stats.count;
+        if (auto ty = dyn_cast<RankedTensorType>(cvt.getType())) {
+          Type elemTy = ty.getElementType();
+          int64_t elemBytes =
+              elemTy.isIntOrFloat()
+                  ? std::max<int64_t>(1,
+                                      (elemTy.getIntOrFloatBitWidth() + 7) / 8)
+                  : 8;
+          int64_t bytes = ty.getNumElements() * elemBytes;
+          stats.totalBytes += bytes;
+          stats.maxBytes = std::max(stats.maxBytes, bytes);
+        }
+      });
+      return stats;
+    };
+
+    auto restoreModule = [](ModuleOp dst, ModuleOp src) {
+      dst.getBodyRegion().takeBody(src.getBodyRegion());
+      dst->setAttrs(src->getAttrDictionary());
+    };
+
+    ConvertStats preStats = measureEffectiveConverts(*preSnapshot);
+    ConvertStats onStats = measureEffectiveConverts(m);
+    if (onStats.count > 0) {
+      // Keep an unmodified clone of the pass input to enforce strict
+      // self-monotonicity: an invocation of RemoveLayoutConversions must never
+      // emit more effective converts than its own input IR.
+      OwningOpRef<ModuleOp> origInput(cast<ModuleOp>((*preSnapshot)->clone()));
+      bool offOk = succeeded(runRlc(*preSnapshot, /*enhance=*/false));
+      ConvertStats offStats =
+          offOk ? measureEffectiveConverts(*preSnapshot) : preStats;
+      // Revert if effective convert count increased over baseline OFF or over
+      // the pass's own input, or if pushing converts across a broadcast
+      // inflated total/peak scratch volume (>2x total bytes and larger peak).
+      bool smemVolumeBlowup = offOk &&
+                              onStats.totalBytes > offStats.totalBytes * 2 &&
+                              onStats.maxBytes > offStats.maxBytes;
+      if ((offOk && (onStats.count > offStats.count || smemVolumeBlowup)) ||
+          onStats.count > preStats.count) {
+        if (offOk && offStats.count <= preStats.count)
+          restoreModule(m, *preSnapshot);
+        else
+          restoreModule(m, *origInput);
+        return;
+      }
+    }
+    factorContiguousStoreAddresses(m);
+  }
+
+  bool trySingleWriteback(ModuleOp module) {
+    auto target = module->getAttrOfType<StringAttr>(AttrTargetName);
+    if (!target || target.getValue() != "musa:31" ||
+        TritonGPUDialect::getNumCTAs(module) != 1 ||
+        !llvm::hasSingleElement(module.getBody()->getOperations()))
+      return false;
+    auto func = dyn_cast<FuncOp>(module.getBody()->front());
+    if (!func)
+      return false;
+    // The MUSA pipeline invokes RLC more than once. Keep the already selected
+    // pair intact on later invocations of this pass.
+    if (func.walk([](BarrierOp op) {
+              return op->hasAttr("musa.rlc.single_writeback")
+                         ? WalkResult::interrupt()
+                         : WalkResult::advance();
+            })
+            .wasInterrupted())
+      return true;
+    SmallVector<LoadOp> loads;
+    SmallVector<StoreOp> stores;
+    if (!collectPointwiseWritebacks(func, loads, stores))
+      return false;
+    auto loadType = dyn_cast<RankedTensorType>(loads[0].getType());
+    if (!getSingleVaryingAxis(loadType) ||
+        getTensorEncoding(loads[0].getResult()) ==
+            getTensorEncoding(stores[0].getValue()))
+      return false;
+
+    // Resolve the pointwise computation from the existing load anchors on a
+    // clone. If either store fails its proof, leave the usual RLC path intact.
+    OwningOpRef<ModuleOp> candidate(cast<ModuleOp>(module->clone()));
+    if (failed(runRlc(*candidate, /*enhance=*/false)))
+      return false;
+    auto candidateFunc = cast<FuncOp>(candidate->getBody()->front());
+    if (!retagFirstPointwiseWriteback(*candidate, candidateFunc) ||
+        failed(cleanupConvertOps(*candidate)) || failed(verify(*candidate)))
+      return false;
+    func.getBody().takeBody(candidateFunc.getBody());
+    return true;
+  }
+
+  LogicalResult runRlc(ModuleOp m, bool enhance) {
+    MLIRContext *context = &getContext();
+    if (enhance)
+      m.walk([](FuncOp func) {
+        foldProvenSingleTileCounts(func, /*writebackOnly=*/true);
+        versionWritebackCoordinateArithmetic(func);
+      });
+    // The phase extensions consult the real address pattern of loads (see
+    // isOrderIndifferentAccess); the analysis is only built when they
+    // are enabled.
+    std::optional<ModuleAxisInfoAnalysis> axisInfoAnalysis;
+    if (enhance)
+      axisInfoAnalysis.emplace(m);
+    ModuleAxisInfoAnalysis *axisInfo =
+        axisInfoAnalysis ? &*axisInfoAnalysis : nullptr;
+    m.walk([enhance, axisInfo](FuncOp funcOp) {
+      LayoutPropagation layoutPropagation(funcOp, enhance, axisInfo);
+      layoutPropagation.initAnchorLayout();
+      layoutPropagation.propagateLayout();
+      if (layoutPropagation.propagateLayoutBackward())
+        layoutPropagation.propagateLayout();
+      if (layoutPropagation.solveSmallComponents())
+        layoutPropagation.propagateLayout();
+      layoutPropagation.resolveConflicts();
+      layoutPropagation.rewrite();
+    });
+
+    LLVM_DEBUG({
+      DBGS() << "Module after layout propagation:\n";
+      m.dump();
+    });
+
+    if (failed(cleanupConvertOps(m)))
+      return failure();
+
+    bool changed = false;
+    do {
+      changed = false;
+      // 2. For remaining convert ops, try to rematerialize the slice of
+      // producer operation to avoid having to convert. Under Phase 3 the
+      // slices may additionally duplicate small access-preserving vector
+      // loads (a per-row vector consumed in two layouts).
+      changed = backwardRematerialization(m, enhance);
+      LLVM_DEBUG({
+        DBGS() << "Module after backward remat:\n";
+        m.dump();
+      });
+
+      // Cleanup dummy converts created during backward remat.
+      if (failed(cleanupConvertOps(m)))
+        return failure();
+      // 3. Phase 3: drop store writeback conversions by rematerializing the
+      // address/mask chains in the stored value's layout (e.g. MMA matmul
+      // writeback). Run inside the fixed-point loop so the new layouts feed
+      // back into backward remat / cleanup.
+      if (enhance) {
+        bool storeChanged = rematerializeStoreLayout(m);
+        if (storeChanged) {
+          changed = true;
+          if (failed(cleanupConvertOps(m)))
+            return failure();
+        }
+        LLVM_DEBUG({
+          DBGS() << "Module after store layout remat:\n";
+          m.dump();
+        });
+      }
+#ifdef __TLE__
+      if (m->hasAttr("tle.enable_encoding_rematerialization")) {
+        changed |= retargetTleSqmmaStores(m);
+        if (failed(cleanupConvertOps(m)))
+          return failure();
+      }
+#endif
+    } while (changed);
+    // 4. For remaining converts, try to hoist them above cast generating larger
+    // size types in order to reduce the cost of the convert op.
+    hoistConvert(m, enhance);
+    LLVM_DEBUG({
+      DBGS() << "Module after hoisting converts:\n";
+      m.dump();
+    });
+
+    // 5. Apply clean up patterns to remove remove dead convert and dead code
+    // generated by the previous transformations.
+    RewritePatternSet cleanUpPatterns2(context);
+    populateForOpDeadArgumentElimination(cleanUpPatterns2);
+    scf::ForOp::getCanonicalizationPatterns(cleanUpPatterns2, context);
+    scf::IfOp::getCanonicalizationPatterns(cleanUpPatterns2, context);
+    ConvertLayoutOp::getCanonicalizationPatterns(cleanUpPatterns2, context);
+    if (failed(applyPatternsGreedily(m, std::move(cleanUpPatterns2))))
+      return failure();
+    if (enhance)
+      m.walk([](FuncOp funcOp) {
+        packReductionWritebackRows(funcOp);
+        foldProvenSingleTileCounts(funcOp, /*writebackOnly=*/false);
+      });
+    LLVM_DEBUG({
+      DBGS() << "Module after final cleanups:\n";
+      m.dump();
+    });
+    return success();
+  }
+};
+
+} // namespace mlir::triton::gpu
+
 #else  // __FLAGTREE_RLC_ENHANCE__
-      convertOp.getSrcMutable(), targetType.getEncoding(), slice, layout);
-#endif // __FLAGTREE_RLC_ENHANCE__
+// Pre-FlagTree MThreads RLC baseline, kept verbatim for builds where the
+// enhancement is disabled at compile time.
+#include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Analysis/TopologicalSortUtils.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/Dominance.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/Verifier.h"
+#include "mlir/Interfaces/InferTypeOpInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Pass/Pass.h"
+#include "mlir/Pass/PassManager.h"
+#include "mlir/Support/LogicalResult.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "mlir/Transforms/Passes.h"
+#include "mlir/Transforms/RegionUtils.h"
+#include "triton/Analysis/AxisInfo.h"
+#include "triton/Analysis/Utility.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/TritonGPUInterfaces.h"
+#include "triton/Dialect/TritonGPU/Transforms/Passes.h"
+#include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
+#include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#include <deque>
+#include <memory>
+
+namespace mlir::triton::gpu {
+
+#define GEN_PASS_DEF_TRITONGPUREMOVELAYOUTCONVERSIONS
+#include "triton/Dialect/TritonGPU/Transforms/Passes.h.inc"
+
+#define DEBUG_TYPE "tritongpu-remove-layout-conversions"
+#define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
+#define LDBG(X) LLVM_DEBUG(DBGS() << X << "\n")
+
+namespace {
+
+// Large rematerialization slices can lead to steep compile-time blowups.
+// Bail out once the backward slice exceeds this cap and keep the conversion.
+constexpr unsigned kMaxRematSliceSize = 256;
+
+// -----------------------------------------------------------------------------
+//
+// -----------------------------------------------------------------------------
+
+// The current algorithm works by analyzing the IR and doing a one-shot rewrite
+// based on the analysis. The algorithm is as follows.
+//
+// 1. Find all the anchor ops. These are ops that have a layout we want to
+//    preserve.
+//
+// 2. For each anchor, propagate its layout to all its descendants.
+//    An op can have multiple ancestors that are anchors, so at this stage an op
+//    may have multiple layouts associated with it.
+//
+// 3. Resolve conflicts by deciding which of the multiple layouts the op should
+//    keep, inserting convert-layout ops to resolve conflicts.  After this
+//    stage, each value has only one layout associated with it.
+//
+// 4. Rewrite the IR by walking the function in dominance order. Since we
+//    assume the IR is structured we just need to process the regions in the
+//    correct order. For each op, rewrite it using the layout decided by the
+//    analysis phase.
+class LayoutPropagation {
+public:
+  // Structure to keep track of the layout associated to a value.
+  struct LayoutInfo {
+    LayoutInfo(Attribute encoding) { encodings.insert(encoding); }
+#ifdef __TLE__
+    LayoutInfo(Attribute encoding, bool hard) { add(encoding, hard); }
+#endif
+    LayoutInfo() {}
+    void add(Attribute encoding) { encodings.insert(encoding); }
+#ifdef __TLE__
+    void add(Attribute encoding, bool hard) {
+      encodings.insert(encoding);
+      if (hard)
+        hardEncodings.insert(encoding);
+    }
+    bool isHard(Attribute encoding) const {
+      return hardEncodings.contains(encoding);
+    }
+#endif
+    llvm::SmallSetVector<Attribute, 8> encodings;
+#ifdef __TLE__
+    llvm::SmallSetVector<Attribute, 8> hardEncodings;
+#endif
+  };
+  LayoutPropagation(FuncOp F) : funcOp(F) {}
+  // Find the anchor ops and set their layout in the data structure.
+  void initAnchorLayout();
+  // Recursively Propagate the layout to all the users of the anchor ops until
+  // we reach a fix point.
+  void propagateLayout();
+  // Add layouts given in `Info` to the uses of `value`.
+  SmallVector<Value> propagateToUsers(Value value, LayoutInfo &info);
+  // Set the encoding to all the values and fill out the values with new layout
+  // in `changed`.
+  void setEncoding(ValueRange values, LayoutInfo &info,
+                   SmallVector<Value> &changed, Operation *op);
+  // Resolve cases where a value has multiple layouts associated to it.
+  void resolveConflicts();
+  // Rewrite the IR for the full module.
+  void rewrite();
+  // Rewrite the IR for a region.
+  void rewriteRegion(Region &R);
+  // Rewrite an op based on the layout picked by the analysis.
+  Operation *rewriteOp(Operation *op);
+  // Rewrite a for op based on the layout picked by the analysis.
+  Operation *rewriteForOp(scf::ForOp forOp);
+  Operation *rewriteWhileOp(scf::WhileOp whileOp);
+  Operation *rewriteIfOp(scf::IfOp ifOp);
+  void rewriteYieldOp(scf::YieldOp yieldOp);
+  void rewriteConditionOp(scf::ConditionOp conditionOp);
+  void rewriteReduceToScalar(Operation *reduceOp);
+  void rewriteAssertOp(AssertOp assertOp);
+  Operation *cloneElementwise(OpBuilder &rewriter, Operation *op,
+                              Attribute encoding);
+  // Map the original value to the rewritten one.
+  void map(Value old, Value newV);
+  // Return the mapped value in the given encoding. This will insert a convert
+  // if the encoding is different than the encoding decided at resolve time.
+  Value getValueAs(Value value, Attribute encoding);
+  // Return the original value mapped to the new desired encoding.
+  Value getRewrittenValue(Value value);
+  // Dump the current stage of layout information.
+  void dump();
+
+private:
+  // map from value to layout information.
+  llvm::MapVector<Value, LayoutInfo> layouts;
+  // map of the values rewrite based on their encoding.
+  DenseMap<std::pair<Value, Attribute>, Value> rewriteMapping;
+  SetVector<Operation *> opToDelete;
+  FuncOp funcOp;
+};
+
+class LayoutRematerialization {
+public:
+  LayoutRematerialization(FuncOp F,
+                          ModuleAxisInfoAnalysis *axisInfoAnalysis = nullptr)
+      : funcOp(F), axisInfoAnalysis(axisInfoAnalysis) {}
+
+  // Map the original value to the remat'ed one.
+  void addRematValue(Value old, Attribute encoding, Value newV);
+  // Get the remat'ed value in the given encoding, if one already exists and
+  // is different then the layout conversion root.
+  Value getRematValue(Value value, Attribute encoding) const {
+    return rematMapping.lookup({value, encoding});
+  }
+
+  void cleanup();
+  bool backwardRematerialization();
+  void backwardRematerialization(ConvertLayoutOp convertOp);
+  // TODO: Merge the three hoistConvert*(); functions as they are duplicate code
+  void hoistConvertDotOperand();
+  void hoistConvertDotOperand(ConvertLayoutOp convertOp);
+  void hoistConvertOnTopOfExtOrBroadcast();
+  void hoistConvertOnTopOfExtOrBroadcast(ConvertLayoutOp convertOp);
+  void hoistConvertIntoConditionals();
+  void hoistConvertIntoConditionals(ConvertLayoutOp convertOp);
+  void rewriteSlice(SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
+                    ConvertLayoutOp convertOp, IRMapping &mapping);
+  void rewriteSlice(SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
+                    ConvertLayoutOp convertOp);
+
+  LogicalResult
+  getConvertBackwardSlice(OpOperand &root, Attribute rootEncoding,
+                          SetVector<Value> &slice,
+                          DenseMap<Value, Attribute> &layout,
+                          std::function<bool(Operation *)> stopPropagation,
+                          unsigned maxSliceSize = 0);
+
+  LogicalResult getRematerializableSlice(
+      OpOperand &root, Attribute rootEncoding, SetVector<Value> &slice,
+      DenseMap<Value, Attribute> &layout,
+      std::function<bool(Operation *)> stopPropagation = nullptr,
+      unsigned maxSliceSize = 0);
+
+private:
+  void updateRematMapping(SmallVector<std::tuple<Value, Value>> &values);
+  // Existing tuples of (value, layout) that needs to be updated when recreating
+  // scf ops. This prevents keeping track of Values that have been delete when
+  // rewriting slices.
+  DenseMap<Value, Attribute> mappedValues;
+  // map of the values remat based on encoding.
+  DenseMap<std::pair<Value, Attribute>, Value> rematMapping;
+  // DenseMap<std::pair<Operation*, Attribute>, Operation*>
+  SetVector<Operation *> opToDelete;
+  FuncOp funcOp;
+  DominanceInfo domInfo;
+  PostDominanceInfo postDomInfo;
+  ModuleAxisInfoAnalysis *axisInfoAnalysis;
+};
+
+void LayoutRematerialization::addRematValue(Value old, Attribute encoding,
+                                            Value newV) {
+  LDBG("addRematValue " << old << " encoding " << encoding << " " << newV);
+  rematMapping[{old, encoding}] = newV;
+  mappedValues[old] = encoding;
+}
+
+// Remove unneeded values now that we are done with the rematMapping.
+void LayoutRematerialization::cleanup() {
+  for (Operation *op : llvm::reverse(opToDelete))
+    op->erase();
+}
+
+static bool isMmaDotLayoutAnchor(Operation *op) {
+  auto dotOp = dyn_cast<mlir::triton::DotOpInterface>(op);
+  if (!dotOp)
+    return false;
+  auto resultType = dyn_cast<RankedTensorType>(dotOp.getD().getType());
+  return resultType && resultType.getEncoding() &&
+         isa<MmaEncodingTrait>(resultType.getEncoding());
+}
+
+// Return true if the op is an op with a layout we don't want to change. We will
+// propagate the layout starting from anchor ops.
+bool isExpensiveLoadWithAxisInfo(LoadOp loadOp,
+                                 ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+  if (loadOp.getIsVolatile())
+    return true;
+  if (!isExpensiveLoadOrStore(loadOp))
+    return false;
+
+  auto ptrType = dyn_cast<RankedTensorType>(loadOp.getPtr().getType());
+  if (!ptrType)
+    return true;
+  AxisInfo *axisInfo = axisInfoAnalysis.getAxisInfo(loadOp.getPtr());
+  if (!axisInfo ||
+      axisInfo->getConstancy().size() != static_cast<size_t>(ptrType.getRank()))
+    return true;
+
+  auto mod = loadOp->getParentOfType<ModuleOp>();
+  int numWarps = triton::gpu::lookupNumWarps(loadOp);
+  int threadsPerWarp = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
+  int64_t expensiveThreshold = numWarps * threadsPerWarp;
+
+  int64_t uniqueElements = 1;
+  for (auto [dim, constancy] :
+       llvm::zip(ptrType.getShape(), axisInfo->getConstancy())) {
+    int64_t uniqueAlongDim =
+        llvm::divideCeil(dim, std::max<int64_t>(constancy, 1));
+    if (uniqueAlongDim >= llvm::divideCeil(expensiveThreshold, uniqueElements))
+      return true;
+    uniqueElements *= uniqueAlongDim;
+  }
+  return false;
+}
+
+bool isLayoutAnchor(Operation *op) {
+#ifdef __TLE__
+  if (isTleExplicitConvertLayoutOp(op))
+    return true;
+#endif // __TLE__
+  if (isa<DescriptorOpInterface>(op))
+    return true;
+  if (isa<LoadOp, StoreOp>(op))
+    return isExpensiveLoadOrStore(op);
+  if (isMmaDotLayoutAnchor(op))
+    return true;
+  if (isa<DotOp, DotScaledOp, nvidia_gpu::WarpGroupDotOp, AtomicRMWOp,
+          AtomicCASOp, triton::nvidia_gpu::TMEMLoadOp>(op))
+    return true;
+  if (auto gatherOp = dyn_cast<GatherOp>(op))
+    return gatherOp.getEfficientLayout();
+
+  // Heuristic: Mark permuting reshape as a layout anchor.  Its dst can be
+  // anything, so it stops forward-propagation of layouts.  We rely on the
+  // backwards pass to fix it up if necessary.  (If we didn't do this, then
+  // anything following the reshape won't be covered by the forward pass at
+  // all.)
+  if (auto reshape = dyn_cast<ReshapeOp>(op))
+    return reshape.getAllowReorder();
+
+  return false;
+}
+
+void LayoutPropagation::initAnchorLayout() {
+#ifdef __TLE__
+  auto addAnchor = [&](Value v, Attribute encoding = nullptr,
+                       bool hard = false) {
+    if (auto tensorType = dyn_cast<RankedTensorType>(v.getType())) {
+      Attribute anchorEncoding = encoding ? encoding : tensorType.getEncoding();
+      layouts[v].add(anchorEncoding, hard);
+    }
+  };
+#else
+  auto addAnchor = [&](Value v) {
+    if (auto tensorType = dyn_cast<RankedTensorType>(v.getType())) {
+      layouts.insert({v, LayoutInfo(tensorType.getEncoding())});
+    }
+  };
+#endif // __TLE__
+
+  // Consider function args as anchors.  This makes it easier to write tests --
+  // you can pass a tensor with an encoding as an arg, instead of explicitly
+  // calling tt.load.
+  for (auto arg : funcOp.getArguments()) {
+    addAnchor(arg);
+  }
+
+  funcOp.walk([&](Operation *op) {
+    if (isLayoutAnchor(op)) {
+      for (auto result : op->getResults()) {
+#ifdef __TLE__
+        bool hard = isTleExplicitConvertLayoutOp(op);
+        Attribute explicitEncoding =
+            hard ? getTleExplicitResultEncoding(op, result.getResultNumber())
+                 : nullptr;
+        addAnchor(result, explicitEncoding, hard);
+#else
+        addAnchor(result);
+#endif // __TLE__
+      }
+    }
+  });
+}
+
+void LayoutPropagation::setEncoding(ValueRange values, LayoutInfo &info,
+                                    SmallVector<Value> &changed,
+                                    Operation *op) {
+  for (Value value : values) {
+    if (!isa<RankedTensorType>(value.getType()))
+      continue;
+    bool hasChanged = false;
+    for (auto encoding : info.encodings) {
+      Attribute dstEncoding;
+      if (isa<ConvertLayoutOp>(op)) {
+        // Try to remove the convert by making the dst encoding match the source
+        // encoding.
+        dstEncoding = encoding;
+      } else {
+        dstEncoding = inferDstEncoding(op, encoding);
+      }
+#ifdef __TLE__
+      if (dstEncoding) {
+        auto &layoutInfo = layouts[value];
+        hasChanged |= layoutInfo.encodings.insert(dstEncoding);
+        if (info.isHard(encoding))
+          hasChanged |= layoutInfo.hardEncodings.insert(dstEncoding);
+      }
+#else
+      if (dstEncoding)
+        hasChanged |= layouts[value].encodings.insert(dstEncoding);
+#endif // __TLE__
+    }
+    if (hasChanged)
+      changed.push_back(value);
+  }
+}
+
+SmallVector<Value> LayoutPropagation::propagateToUsers(Value value,
+                                                       LayoutInfo &info) {
+  SmallVector<Value> changed;
+  for (OpOperand &use : value.getUses()) {
+    Operation *user = use.getOwner();
+    if (auto forOp = dyn_cast<scf::ForOp>(user)) {
+      Value arg = forOp.getTiedLoopRegionIterArg(&use);
+      Value result = forOp.getTiedLoopResult(&use);
+      setEncoding({arg, result}, info, changed, user);
+      continue;
+    }
+    if (auto whileOp = dyn_cast<scf::WhileOp>(user)) {
+      Value arg = whileOp.getBeforeArguments()[use.getOperandNumber()];
+      setEncoding({arg}, info, changed, user);
+      continue;
+    }
+    if (auto yieldOp = dyn_cast<scf::YieldOp>(user)) {
+      auto parent = yieldOp->getParentOp();
+      SmallVector<Value> valuesToPropagate;
+      if (isa<scf::ForOp, scf::IfOp, scf::WhileOp>(parent))
+        valuesToPropagate.push_back(parent->getResult(use.getOperandNumber()));
+      if (auto forOp = dyn_cast<scf::ForOp>(parent))
+        valuesToPropagate.push_back(
+            forOp.getRegionIterArg(use.getOperandNumber()));
+      if (auto whileOp = dyn_cast<scf::WhileOp>(parent))
+        valuesToPropagate.push_back(
+            whileOp.getBeforeArguments()[use.getOperandNumber()]);
+      if (isa<scf::ForOp, scf::IfOp, scf::WhileOp>(parent))
+        setEncoding(valuesToPropagate, info, changed, user);
+      continue;
+    }
+    if (auto conditionOp = dyn_cast<scf::ConditionOp>(user)) {
+      auto whileOp = cast<scf::WhileOp>(conditionOp->getParentOp());
+      // Skip arg 0 as it is the condition.
+      unsigned argIndex = use.getOperandNumber() - 1;
+      Value afterArg = whileOp.getAfterArguments()[argIndex];
+      Value result = whileOp->getResult(argIndex);
+      setEncoding({afterArg, result}, info, changed, user);
+      continue;
+    }
+    if (user->hasTrait<OpTrait::PassthroughWaitLike>()) {
+      unsigned opIndex = use.getOperandNumber();
+      Value result = user->getResult(opIndex);
+      setEncoding(result, info, changed, user);
+      continue;
+    }
+    if (auto gatherOp = dyn_cast<GatherOp>(user)) {
+      // Propagate the layout through the indices only, and if the layout does
+      // not have an efficient layout set.
+      if (!gatherOp.getEfficientLayout() &&
+          &use == &gatherOp.getIndicesMutable()) {
+        setEncoding(gatherOp.getResult(), info, changed, user);
+        continue;
+      }
+    }
+    if (user->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
+        user->hasTrait<OpTrait::Elementwise>() ||
+        isa<ReduceOp, ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp,
+            ConvertLayoutOp>(user)) {
+      setEncoding(user->getResults(), info, changed, user);
+      continue;
+    }
+  }
+  return changed;
+}
+
+void LayoutPropagation::propagateLayout() {
+  SmallVector<Value> queue;
+  for (auto it : layouts) {
+    queue.push_back(it.first);
+  }
+  while (!queue.empty()) {
+    Value currentValue = queue.back();
+    LayoutInfo info = layouts[currentValue];
+    queue.pop_back();
+    SmallVector<Value> changed = propagateToUsers(currentValue, info);
+
+    LLVM_DEBUG({
+      DBGS() << "propagateLayout considering " << currentValue << ", which has "
+             << info.encodings.size() << " candidate encoding(s):\n";
+      for (Attribute encoding : info.encodings)
+        DBGS() << "  " << encoding << "\n";
+      DBGS() << "changed: " << changed.size() << "\n";
+    });
+
+    queue.insert(queue.end(), changed.begin(), changed.end());
+  }
+}
+
+void LayoutPropagation::resolveConflicts() {
+  for (auto &it : layouts) {
+    Operation *op = it.first.getDefiningOp();
+    LayoutInfo &info = it.second;
+    if (info.encodings.size() <= 1)
+      continue;
+#ifdef __TLE__
+    if (!info.hardEncodings.empty()) {
+      Attribute encoding = *info.hardEncodings.begin();
+      info.encodings.clear();
+      info.encodings.insert(encoding);
+      info.hardEncodings.clear();
+      info.hardEncodings.insert(encoding);
+      continue;
+    }
+#endif // __TLE__
+    // Hacky resolve, prefer block encoding.
+    // TODO: add a proper heuristic.
+    Attribute encoding = *info.encodings.begin();
+    bool isLoadOrStore =
+        op && isa<LoadOp, StoreOp, AtomicRMWOp, AtomicCASOp>(op);
+    for (Attribute e : info.encodings) {
+      if ((isLoadOrStore && isa<BlockedEncodingAttr>(e)) ||
+          (!isLoadOrStore && isa<MmaEncodingTrait>(e))) {
+        encoding = e;
+        break;
+      }
+    }
+    info.encodings.clear();
+    info.encodings.insert(encoding);
+  }
+}
+
+void LayoutPropagation::dump() {
+  for (auto it : layouts) {
+    llvm::errs() << "Value: ";
+    OpPrintingFlags flags;
+    flags.skipRegions();
+    it.first.print(llvm::errs(), flags);
+    llvm::errs() << " \n encoding:\n";
+    for (auto encoding : it.second.encodings) {
+      encoding.print(llvm::errs());
+#ifdef __TLE__
+      if (it.second.hardEncodings.contains(encoding))
+        llvm::errs() << " [hard]";
+#endif // __TLE__
+      llvm::errs() << "\n";
+    }
+    llvm::errs() << "--\n";
+  }
+}
+
+void LayoutPropagation::rewrite() { rewriteRegion(funcOp->getRegion(0)); }
+
+bool reduceToScalar(Operation *op) {
+  // For reductions returning a scalar we can change the src encoding without
+  // affecting the output.
+  return isa<ReduceOp>(op) && !isa<RankedTensorType>(op->getResultTypes()[0]);
+}
+
+void LayoutPropagation::rewriteRegion(Region &region) {
+  std::deque<Region *> queue = {&region};
+  while (!queue.empty()) {
+    Region *currentRegion = queue.front();
+    queue.pop_front();
+    for (Operation &op : currentRegion->getOps()) {
+      bool needRewrite = false;
+      SmallVector<Value> results = op.getResults();
+      for (Value result : results) {
+        auto it = layouts.find(result);
+        // If we haven't mapped this value skip.
+        if (it == layouts.end())
+          continue;
+        LayoutInfo &info = it->second;
+        assert(info.encodings.size() == 1 &&
+               "we should have resolved to a single encoding");
+        auto encoding = cast<RankedTensorType>(result.getType()).getEncoding();
+        // If the encoding is already what we want skip.
+        if (encoding == *info.encodings.begin())
+          continue;
+        needRewrite = true;
+      }
+      if (needRewrite) {
+        Operation *newOp = rewriteOp(&op);
+        for (Region &R : newOp->getRegions())
+          queue.push_back(&R);
+      } else if (auto yieldOp = dyn_cast<scf::YieldOp>(&op)) {
+        rewriteYieldOp(yieldOp);
+      } else if (auto conditionOp = dyn_cast<scf::ConditionOp>(&op)) {
+        rewriteConditionOp(conditionOp);
+      } else if (reduceToScalar(&op)) {
+        rewriteReduceToScalar(&op);
+      } else if (auto assertOp = dyn_cast<AssertOp>(&op)) {
+        rewriteAssertOp(assertOp);
+      } else {
+        // If we don't need to rewrite the op we still need to remap the
+        // operands.
+        for (OpOperand &operand : op.getOpOperands()) {
+          auto it = layouts.find(operand.get());
+          if (it == layouts.end())
+            continue;
+          Attribute encoding =
+              cast<RankedTensorType>(operand.get().getType()).getEncoding();
+          Value newOperand = getValueAs(operand.get(), encoding);
+          op.setOperand(operand.getOperandNumber(), newOperand);
+        }
+        for (Region &R : op.getRegions())
+          queue.push_back(&R);
+      }
+    }
+  }
+  for (Operation *op : llvm::reverse(opToDelete))
+    op->erase();
+}
+
+void LayoutPropagation::map(Value old, Value newV) {
+  rewriteMapping[{old, cast<RankedTensorType>(newV.getType()).getEncoding()}] =
+      newV;
+}
+
+Value LayoutPropagation::getRewrittenValue(Value value) {
+  auto tensorType = dyn_cast<RankedTensorType>(value.getType());
+  if (!tensorType)
+    return value;
+  auto layoutIt = layouts.find(value);
+  if (layoutIt == layouts.end()) {
+    return value;
+  }
+  assert(layoutIt->second.encodings.size() == 1 &&
+         "we should have resolved to a single encoding");
+  Attribute encodingPicked = *(layoutIt->second.encodings.begin());
+  if (encodingPicked == tensorType.getEncoding())
+    return value;
+  return rewriteMapping.at({value, encodingPicked});
+}
+
+Value LayoutPropagation::getValueAs(Value value, Attribute encoding) {
+  if (auto tensorType = dyn_cast<RankedTensorType>(value.getType())) {
+    Value rewrittenValue = getRewrittenValue(value);
+    if (cast<RankedTensorType>(rewrittenValue.getType()).getEncoding() ==
+        encoding)
+      return rewrittenValue;
+    OpBuilder rewriter(value.getContext());
+    rewriter.setInsertionPointAfterValue(rewrittenValue);
+    auto tmpType = tensorType.cloneWithEncoding(encoding);
+    Value converted = ConvertLayoutOp::create(rewriter, value.getLoc(), tmpType,
+                                              rewrittenValue);
+    // TODO: we could cache the conversion.
+    return converted;
+  }
+  return value;
+}
+
+Operation *LayoutPropagation::cloneElementwise(OpBuilder &rewriter,
+                                               Operation *op,
+                                               Attribute encoding) {
+  Operation *newOp = rewriter.clone(*op);
+
+  Attribute operandEnc;
+  if (op->getNumOperands() > 0) {
+    for (auto operand : op->getOperands()) {
+      auto ty =
+          dyn_cast<RankedTensorType>(getRewrittenValue(operand).getType());
+      if (!ty)
+        continue;
+      auto enc = ty.getEncoding();
+      if (inferDstEncoding(op, enc) == encoding) {
+        operandEnc = enc;
+        break;
+      }
+    }
+    if (!operandEnc)
+      operandEnc = inferSrcEncoding(op, encoding);
+    assert(operandEnc);
+  }
+
+  for (OpOperand &operand : op->getOpOperands()) {
+    newOp->setOperand(operand.getOperandNumber(),
+                      getValueAs(operand.get(), operandEnc));
+  }
+
+  for (unsigned i = 0, e = op->getNumResults(); i < e; ++i) {
+    auto origType = dyn_cast<RankedTensorType>(op->getResult(i).getType());
+    if (!origType)
+      continue;
+    auto newType = origType.cloneWithEncoding(encoding);
+    newOp->getResult(i).setType(newType);
+#ifdef __TLE__
+    // Layout propagation may clone a soft producer in another representation.
+    // Do not retain the old result's layout marker on this clone. Explicit
+    // convert_layout anchors keep their hard encoding in resolveConflicts.
+    if (Attribute requested = getTleExplicitResultEncoding(newOp, i))
+      if (requested != newType.getEncoding())
+        newOp->removeAttr(getTleExplicitEncodingAttrName(i));
+#endif
+  }
+  return newOp;
+}
+
+Operation *LayoutPropagation::rewriteForOp(scf::ForOp forOp) {
+  SmallVector<Value> operands;
+  OpBuilder rewriter(forOp);
+  for (auto [operand, result] :
+       llvm::zip(forOp.getInitArgs(), forOp.getResults())) {
+    Value convertedOperand = operand;
+    if (layouts.count(result))
+      convertedOperand =
+          getValueAs(operand, *layouts[result].encodings.begin());
+    operands.push_back(convertedOperand);
+  }
+  auto newForOp =
+      scf::ForOp::create(rewriter, forOp.getLoc(), forOp.getLowerBound(),
+                         forOp.getUpperBound(), forOp.getStep(), operands);
+  newForOp->setAttrs(forOp->getAttrs());
+#ifdef __TLE__
+  // The rebuilt loop signature comes from the converted init operands.
+  // Result markers copied from the old signature are soft propagation data,
+  // not an instruction to reinterpret the new loop-carried representation.
+  for (auto result : newForOp->getResults()) {
+    auto type = dyn_cast<RankedTensorType>(result.getType());
+    unsigned i = result.getResultNumber();
+    if (Attribute requested = getTleExplicitResultEncoding(newForOp, i))
+      if (type && requested != type.getEncoding())
+        newForOp->removeAttr(getTleExplicitEncodingAttrName(i));
+  }
+#endif
+  newForOp.getBody()->getOperations().splice(
+      newForOp.getBody()->getOperations().begin(),
+      forOp.getBody()->getOperations());
+
+  for (auto [oldResult, newResult] :
+       llvm::zip(forOp.getResults(), newForOp.getResults())) {
+    if (oldResult.getType() == newResult.getType()) {
+      oldResult.replaceAllUsesWith(newResult);
+      continue;
+    }
+    map(oldResult, newResult);
+  }
+
+  for (auto [oldArg, newArg] : llvm::zip(forOp.getBody()->getArguments(),
+                                         newForOp.getBody()->getArguments())) {
+    if (oldArg.getType() == newArg.getType()) {
+      oldArg.replaceAllUsesWith(newArg);
+      continue;
+    }
+    map(oldArg, newArg);
+  }
+  return newForOp.getOperation();
+}
+
+Operation *LayoutPropagation::rewriteWhileOp(scf::WhileOp whileOp) {
+  SmallVector<Value> operands;
+  SmallVector<Type> returnTypes;
+  OpBuilder rewriter(whileOp);
+  for (auto [operand, arg] :
+       llvm::zip(whileOp->getOperands(), whileOp.getBeforeArguments())) {
+    Value convertedOperand = operand;
+    if (layouts.count(arg))
+      convertedOperand = getValueAs(operand, *layouts[arg].encodings.begin());
+    operands.push_back(convertedOperand);
+  }
+  for (Value ret : whileOp.getResults()) {
+    auto it = layouts.find(ret);
+    if (it == layouts.end()) {
+      returnTypes.push_back(ret.getType());
+      continue;
+    }
+    auto origType = dyn_cast<RankedTensorType>(ret.getType());
+    auto newType = origType.cloneWithEncoding(it->second.encodings[0]);
+    returnTypes.push_back(newType);
+  }
+
+  auto newWhileOp =
+      scf::WhileOp::create(rewriter, whileOp.getLoc(), returnTypes, operands);
+  SmallVector<Type> argsTypesBefore;
+  for (Value operand : operands)
+    argsTypesBefore.push_back(operand.getType());
+  SmallVector<Location> bbArgLocsBefore(argsTypesBefore.size(),
+                                        whileOp.getLoc());
+  SmallVector<Location> bbArgLocsAfter(returnTypes.size(), whileOp.getLoc());
+  rewriter.createBlock(&newWhileOp.getBefore(), {}, argsTypesBefore,
+                       bbArgLocsBefore);
+  rewriter.createBlock(&newWhileOp.getAfter(), {}, returnTypes, bbArgLocsAfter);
+
+  for (int i = 0; i < whileOp.getNumRegions(); ++i) {
+    newWhileOp->getRegion(i).front().getOperations().splice(
+        newWhileOp->getRegion(i).front().getOperations().begin(),
+        whileOp->getRegion(i).front().getOperations());
+  }
+
+  auto remapArg = [&](Value oldVal, Value newVal) {
+    if (oldVal.getType() == newVal.getType())
+      oldVal.replaceAllUsesWith(newVal);
+    else
+      map(oldVal, newVal);
+  };
+  for (auto [oldResult, newResult] :
+       llvm::zip(whileOp.getResults(), newWhileOp.getResults()))
+    remapArg(oldResult, newResult);
+  for (auto [oldArg, newArg] :
+       llvm::zip(whileOp.getBeforeArguments(), newWhileOp.getBeforeArguments()))
+    remapArg(oldArg, newArg);
+  for (auto [oldArg, newArg] :
+       llvm::zip(whileOp.getAfterArguments(), newWhileOp.getAfterArguments()))
+    remapArg(oldArg, newArg);
+  return newWhileOp.getOperation();
+}
+
+Operation *LayoutPropagation::rewriteIfOp(scf::IfOp ifOp) {
+  SmallVector<Value> operands;
+  OpBuilder rewriter(ifOp);
+  SmallVector<Type> newResultTypes(ifOp->getResultTypes());
+  for (unsigned i = 0, e = ifOp->getNumResults(); i < e; ++i) {
+    auto it = layouts.find(ifOp->getResult(i));
+    if (it == layouts.end())
+      continue;
+    auto origType = cast<RankedTensorType>(ifOp->getResult(i).getType());
+    Attribute encoding = *(it->second.encodings.begin());
+    newResultTypes[i] = origType.cloneWithEncoding(encoding);
+  }
+  auto newIfOp = scf::IfOp::create(rewriter, ifOp.getLoc(), newResultTypes,
+                                   ifOp.getCondition(), true, true);
+  newIfOp.getThenRegion().takeBody(ifOp.getThenRegion());
+  newIfOp.getElseRegion().takeBody(ifOp.getElseRegion());
+  for (auto [oldResult, newResult] :
+       llvm::zip(ifOp.getResults(), newIfOp.getResults())) {
+    if (oldResult.getType() == newResult.getType()) {
+      oldResult.replaceAllUsesWith(newResult);
+      continue;
+    }
+    map(oldResult, newResult);
+  }
+  return newIfOp.getOperation();
+}
+
+void LayoutPropagation::rewriteYieldOp(scf::YieldOp yieldOp) {
+  Operation *parentOp = yieldOp->getParentOp();
+  for (OpOperand &operand : yieldOp->getOpOperands()) {
+    Type yieldType = operand.get().getType();
+    if (isa<scf::ForOp, scf::IfOp>(parentOp))
+      yieldType = parentOp->getResult(operand.getOperandNumber()).getType();
+    if (auto whileOp = dyn_cast<scf::WhileOp>(parentOp))
+      yieldType =
+          whileOp.getBeforeArguments()[operand.getOperandNumber()].getType();
+    auto tensorType = dyn_cast<RankedTensorType>(yieldType);
+    if (!tensorType)
+      continue;
+    Value newOperand = getValueAs(operand.get(), tensorType.getEncoding());
+    yieldOp->setOperand(operand.getOperandNumber(), newOperand);
+  }
+}
+
+void LayoutPropagation::rewriteConditionOp(scf::ConditionOp conditionOp) {
+  scf::WhileOp whileOp = cast<scf::WhileOp>(conditionOp->getParentOp());
+  for (unsigned i = 1; i < conditionOp->getNumOperands(); ++i) {
+    OpOperand &operand = conditionOp->getOpOperand(i);
+    Type argType = whileOp->getResult(operand.getOperandNumber() - 1).getType();
+    auto tensorType = dyn_cast<RankedTensorType>(argType);
+    if (!tensorType)
+      continue;
+    Value newOperand = getValueAs(operand.get(), tensorType.getEncoding());
+    conditionOp->setOperand(operand.getOperandNumber(), newOperand);
+  }
+}
+
+void LayoutPropagation::rewriteReduceToScalar(Operation *reduceOp) {
+  OpBuilder rewriter(reduceOp);
+  Attribute srcEncoding;
+  // Since all the operands need to have the same encoding pick the first one
+  // and use it for all the operands.
+  for (Value operand : reduceOp->getOperands()) {
+    auto it = layouts.find(operand);
+    if (it != layouts.end()) {
+      srcEncoding = it->second.encodings[0];
+      break;
+    }
+  }
+  if (!srcEncoding)
+    return;
+  for (OpOperand &operand : reduceOp->getOpOperands()) {
+    Value newOperand = getValueAs(operand.get(), srcEncoding);
+    reduceOp->setOperand(operand.getOperandNumber(), newOperand);
+  }
+}
+
+void LayoutPropagation::rewriteAssertOp(AssertOp assertOp) {
+  Attribute srcEncoding;
+  // Only need to deal with the first operand which is the condition tensor.
+  Value operand = assertOp->getOperand(0);
+  auto it = layouts.find(operand);
+  if (it == layouts.end())
+    return;
+  srcEncoding = it->second.encodings[0];
+  Value newOperand = getValueAs(operand, srcEncoding);
+  assertOp->setOperand(0, newOperand);
+}
+
+Operation *LayoutPropagation::rewriteOp(Operation *op) {
+  opToDelete.insert(op);
+  if (auto forOp = dyn_cast<scf::ForOp>(op))
+    return rewriteForOp(forOp);
+  if (auto whileOp = dyn_cast<scf::WhileOp>(op))
+    return rewriteWhileOp(whileOp);
+  if (auto ifOp = dyn_cast<scf::IfOp>(op))
+    return rewriteIfOp(ifOp);
+  OpBuilder rewriter(op);
+  Attribute encoding = *layouts[op->getResult(0)].encodings.begin();
+  if (auto convertOp = dyn_cast<ConvertLayoutOp>(op)) {
+    Attribute srcEncoding = convertOp.getSrc().getType().getEncoding();
+    auto it = layouts.find(convertOp.getSrc());
+    if (it != layouts.end())
+      srcEncoding = *(it->second.encodings.begin());
+    Value src = getValueAs(convertOp.getSrc(), srcEncoding);
+    auto tensorType = cast<RankedTensorType>(op->getResult(0).getType());
+    auto newType = tensorType.cloneWithEncoding(encoding);
+    auto cvt = ConvertLayoutOp::create(rewriter, op->getLoc(), newType, src);
+#ifdef __TLE__
+    if (Attribute explicitEncoding = getTleExplicitResultEncoding(op, 0))
+      setTleExplicitResultEncoding(cvt.getOperation(), 0, explicitEncoding);
+#endif // __TLE__
+    map(op->getResult(0), cvt.getResult());
+    return cvt.getOperation();
+  }
+  if (canFoldIntoConversion(op, encoding)) {
+    Operation *newOp = rewriter.clone(*op);
+    auto tensorType = cast<RankedTensorType>(op->getResult(0).getType());
+    auto newType = tensorType.cloneWithEncoding(encoding);
+    auto cvt = ConvertLayoutOp::create(rewriter, op->getLoc(), newType,
+                                       newOp->getResult(0));
+    map(op->getResult(0), cvt.getResult());
+    return cvt.getOperation();
+  }
+  if (op->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
+      op->hasTrait<OpTrait::Elementwise>() ||
+      isa<ReduceOp, ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp, GatherOp,
+          ConvertLayoutOp>(op) ||
+      op->hasTrait<OpTrait::PassthroughWaitLike>()) {
+    Operation *newOp = cloneElementwise(rewriter, op, encoding);
+    for (auto [oldResult, newResult] :
+         llvm::zip(op->getResults(), newOp->getResults())) {
+      if (oldResult.getType() == newResult.getType()) {
+        oldResult.replaceAllUsesWith(newResult);
+        continue;
+      }
+      map(oldResult, newResult);
+    }
+    return newOp;
+  }
+  llvm::report_fatal_error("unexpected op in rewrite");
+  return nullptr;
+}
+
+bool canBeRemat(Operation *op, ModuleAxisInfoAnalysis *axisInfoAnalysis) {
+#ifdef __TLE__
+  if (isTleExplicitConvertLayoutOp(op))
+    return false;
+#endif // __TLE__
+  if (auto loadOp = dyn_cast<LoadOp>(op))
+    return axisInfoAnalysis
+               ? !isExpensiveLoadWithAxisInfo(loadOp, *axisInfoAnalysis)
+               : !isExpensiveLoadOrStore(op);
+  if (isa<StoreOp>(op))
+    return !isExpensiveLoadOrStore(op);
+  if (isa<AtomicRMWOp, AtomicCASOp, DotOp>(op))
+    return false;
+  if (auto gather = dyn_cast<GatherOp>(op))
+    return !gather.getEfficientLayout();
+
+  if (isa<scf::WhileOp, scf::ConditionOp>(op))
+    return false;
+
+  return true;
+}
+
+void LayoutRematerialization::updateRematMapping(
+    SmallVector<std::tuple<Value, Value>> &values) {
+  for (auto [old, newV] : values) {
+    auto it = mappedValues.find(old);
+    if (it != mappedValues.end()) {
+      Attribute encoding = it->second;
+      auto rematIt = rematMapping.find({old, it->second});
+      assert(rematIt != rematMapping.end());
+      Value replacedValue = rematIt->second;
+      rematMapping.erase(rematIt);
+      mappedValues.erase(it);
+      // Loop through the replacement value to find the new version of remat
+      // value. This should be okay as the number of values should be small.
+      for (auto [before, after] : values) {
+        if (before == replacedValue) {
+          replacedValue = after;
+          break;
+        }
+      }
+      rematMapping[{newV, encoding}] = replacedValue;
+      mappedValues[newV] = encoding;
+    }
+  }
+}
+
+void LayoutRematerialization::rewriteSlice(SetVector<Value> &slice,
+                                           DenseMap<Value, Attribute> &layout,
+                                           ConvertLayoutOp convertOp,
+                                           IRMapping &mapping) {
+  SetVector<Operation *> opsToRewrite;
+  // Keep track of yield operands that need to be duplicated.
+  DenseMap<Operation *, SmallVector<int>> yieldOperandsMap;
+  // Keep these around to remove them from the slice after our collection pass
+  // This ensures we don't duplicate them during an for rewrite or causing the
+  // for/yield to fall out of sync
+  SetVector<Value> valuesWithExistingRemat;
+  for (Value v : slice) {
+    auto layoutIt = layout.find(v);
+    assert(layoutIt != layout.end());
+    // If we already have a remat value for this value, use it.
+    if (Value remat = getRematValue(v, layoutIt->second)) {
+      mapping.map(v, remat);
+      valuesWithExistingRemat.insert(v);
+      continue;
+    }
+    if (v.getDefiningOp()) {
+      opsToRewrite.insert(v.getDefiningOp());
+      if (auto ifOp = v.getDefiningOp<scf::IfOp>()) {
+        unsigned operandIdx = cast<OpResult>(v).getResultNumber();
+        opsToRewrite.insert(ifOp.thenYield().getOperation());
+        yieldOperandsMap[ifOp.thenYield()].push_back(operandIdx);
+        opsToRewrite.insert(ifOp.elseYield().getOperation());
+        yieldOperandsMap[ifOp.elseYield()].push_back(operandIdx);
+      }
+    } else {
+      BlockArgument blockArg = cast<BlockArgument>(v);
+      Operation *parentOp = blockArg.getOwner()->getParentOp();
+      if (auto loopOp = cast<LoopLikeOpInterface>(parentOp)) {
+        opsToRewrite.insert(loopOp.getOperation());
+        OpOperand *operand = loopOp.getTiedLoopYieldedValue(blockArg);
+        auto yieldOp = blockArg.getOwner()->getTerminator();
+        yieldOperandsMap[yieldOp].push_back(operand->getOperandNumber());
+        opsToRewrite.insert(yieldOp);
+      }
+    }
+  }
+  slice.set_subtract(valuesWithExistingRemat);
+  opsToRewrite = mlir::topologicalSort(opsToRewrite);
+
+  // replaceAllUsesWith calls delayed until after initial rewrite.
+  // This is required for slice.count(value) to work mid rewrite.
+  SmallVector<std::tuple<Value, Value>> replacements;
+
+  SmallVector<Operation *> deadOps;
+  IRRewriter builder(slice.begin()->getContext());
+  for (Operation *op : opsToRewrite) {
+    if (auto forOp = dyn_cast<scf::ForOp>(op)) {
+      // Keep a mapping of the operands index to the new operands index.
+      SmallVector<std::pair<size_t, size_t>> argMapping;
+      SmallVector<Value> newOperands;
+      for (auto arg : forOp.getRegionIterArgs()) {
+        if (slice.count(arg)) {
+          OpOperand &initVal = *forOp.getTiedLoopInit(arg);
+          argMapping.push_back(std::make_pair(
+              forOp.getTiedLoopResult(&initVal).getResultNumber(),
+              forOp.getInitArgs().size() + newOperands.size()));
+          newOperands.push_back(mapping.lookup(initVal.get()));
+        }
+      }
+      // Create a new for loop with the new operands.
+      scf::ForOp newForOp = replaceForOpWithNewSignature(
+          builder, forOp, newOperands, replacements);
+      deadOps.push_back(forOp.getOperation());
+      Block &loopBody = *newForOp.getBody();
+      for (auto m : argMapping) {
+        mapping.map(forOp.getResult(m.first), newForOp.getResult(m.second));
+        int numIndVars = newForOp.getNumInductionVars();
+        mapping.map(loopBody.getArgument(m.first + numIndVars),
+                    loopBody.getArgument(m.second + numIndVars));
+        LLVM_DEBUG({
+          DBGS() << "mapping forOp "
+                 << loopBody.getArgument(m.first + numIndVars) << " to "
+                 << loopBody.getArgument(m.second + numIndVars) << '\n';
+        });
+        // The result is not in the layout/slice, the argument is.
+        Value oldArg = loopBody.getArgument(m.first + numIndVars);
+        addRematValue(newForOp.getResult(m.first), layout[oldArg],
+                      newForOp.getResult(m.second));
+        addRematValue(oldArg, layout[oldArg],
+                      loopBody.getArgument(m.second + numIndVars));
+      }
+      continue;
+    }
+    if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
+      SmallVector<Type> newTypes;
+      for (auto res : ifOp.getResults()) {
+        if (slice.count(res)) {
+          auto it = layout.find(res);
+          assert(it != layout.end());
+
+          auto oldType = cast<RankedTensorType>(res.getType());
+          auto newType = oldType.cloneWithEncoding(it->second);
+          newTypes.push_back(newType);
+        }
+      }
+      scf::IfOp newIfOp =
+          replaceIfOpWithNewSignature(builder, ifOp, newTypes, replacements);
+      unsigned oldIdx = 0;
+      unsigned newIdx = ifOp.getNumResults();
+      for (auto res : ifOp.getResults()) {
+        if (slice.count(res)) {
+          // Why can't we use res instead of ifOp.getResult(oldIdx)?
+          mapping.map(ifOp.getResult(oldIdx), newIfOp.getResult(newIdx));
+          addRematValue(ifOp.getResult(oldIdx), layout[res],
+                        newIfOp.getResult(newIdx));
+          ++newIdx;
+        }
+        ++oldIdx;
+      }
+      deadOps.push_back(ifOp.getOperation());
+      continue;
+    }
+    builder.setInsertionPoint(op);
+    if (auto yieldOp = dyn_cast<scf::YieldOp>(op)) {
+      auto yieldOperands = llvm::to_vector(yieldOp.getOperands());
+      SmallVector<int> operandsToRewrite = yieldOperandsMap[op];
+      // Sort so that operands are added in the same order as the new scf
+      // results/arguments.
+      std::sort(operandsToRewrite.begin(), operandsToRewrite.end());
+      for (int operandIdx : operandsToRewrite) {
+        yieldOperands.push_back(mapping.lookup(yieldOp.getOperand(operandIdx)));
+      }
+      scf::YieldOp::create(builder, op->getLoc(), yieldOperands);
+      op->erase();
+      continue;
+    }
+    if (isa<arith::ConstantOp>(op)) {
+      Operation *newOp = builder.clone(*op);
+      auto tensorType = cast<RankedTensorType>(op->getResult(0).getType());
+      auto newType = tensorType.cloneWithEncoding(layout[op->getResult(0)]);
+      auto cvt = ConvertLayoutOp::create(builder, op->getLoc(), newType,
+                                         newOp->getResult(0));
+      mapping.map(op->getResult(0), cvt.getResult());
+      addRematValue(op->getResult(0), layout[op->getResult(0)],
+                    cvt.getResult());
+      continue;
+    }
+    Operation *newOp = builder.clone(*op, mapping);
+    for (auto [old, newV] : llvm::zip(op->getResults(), newOp->getResults())) {
+      auto it = layout.find(old);
+      if (it == layout.end())
+        continue;
+      auto newType =
+          cast<RankedTensorType>(old.getType()).cloneWithEncoding(it->second);
+      newV.setType(newType);
+#ifdef __TLE__
+      // This is an additional materialization for a conversion's consumers.
+      // The original producer retains its explicit contract; a clone in a
+      // different layout must not inherit the original result's marker.
+      auto resultNumber = cast<OpResult>(old).getResultNumber();
+      if (Attribute explicitEncoding =
+              getTleExplicitResultEncoding(newOp, resultNumber)) {
+        if (explicitEncoding != newType.getEncoding())
+          newOp->removeAttr(getTleExplicitEncodingAttrName(resultNumber));
+      }
+#endif // __TLE__
+      addRematValue(old, it->second, newV);
+    }
+#ifdef __TLE__
+    if (Attribute memoryEncoding = getTleExplicitMemoryEncoding(newOp)) {
+      Value pointer = getMemAccessPtr(newOp);
+      auto pointerType =
+          pointer ? dyn_cast<RankedTensorType>(pointer.getType()) : nullptr;
+      if (pointerType && pointerType.getEncoding() != memoryEncoding)
+        newOp->removeAttr(getTleExplicitMemoryEncodingAttrName());
+    }
+#endif // __TLE__
+  }
+  // Check mapping and see if there are existing convertOps on the old Argument
+  convertOp.replaceAllUsesWith(mapping.lookup(convertOp.getSrc()));
+  opToDelete.insert(convertOp);
+
+  updateRematMapping(replacements);
+  for (auto &kv : replacements) {
+    builder.replaceAllUsesWith(std::get<0>(kv), std::get<1>(kv));
+  }
+
+  for (Operation *op : deadOps)
+    opToDelete.insert(op);
+}
+
+void LayoutRematerialization::rewriteSlice(SetVector<Value> &slice,
+                                           DenseMap<Value, Attribute> &layout,
+                                           ConvertLayoutOp convertOp) {
+  IRMapping mapping;
+  rewriteSlice(slice, layout, convertOp, mapping);
+}
+
+LogicalResult LayoutRematerialization::getConvertBackwardSlice(
+    OpOperand &root, Attribute rootEncoding, SetVector<Value> &slice,
+    DenseMap<Value, Attribute> &layout,
+    std::function<bool(Operation *)> stopPropagation, unsigned maxSliceSize) {
+  // Allow re-using existing conversions for a value. Check dominance of any
+  // reusable materializations against the root value. This is sufficient
+  // because the conversions are processed in post-order.
+  auto getExistingConversion = [&](OpOperand &value, Attribute encoding) {
+    Value remat = getRematValue(value.get(), encoding);
+    if (!remat)
+      return Value();
+    // `value` can be replaced with an existing rematerialization if it
+    // dominates the current use of value.
+    Operation *user = value.getOwner();
+    if (domInfo.properlyDominates(remat, user)) {
+      return remat;
+    }
+    // FIXME: If the current user is a conversion, then we know it will become
+    // a no-op when its operand is replaced with `remat`, but we need to check
+    // that its users are all dominated by `remat` so the IR is valid.
+    // if (isa<ConvertLayoutOp>(user) && remat.getDefiningOp() &&
+    //     domInfo.properlyDominates(user, remat.getDefiningOp())) {
+    //   for (Operation *op : user->getUsers()) {
+    //     if (!domInfo.dominates(remat, op))
+    //       return Value();
+    //   }
+    //   return remat;
+    // }
+    return Value();
+  };
+
+  return mlir::getConvertBackwardSlice(root, slice, rootEncoding, layout,
+                                       stopPropagation, getExistingConversion,
+                                       maxSliceSize);
+}
+
+LogicalResult LayoutRematerialization::getRematerializableSlice(
+    OpOperand &root, Attribute rootEncoding, SetVector<Value> &sliceArg,
+    DenseMap<Value, Attribute> &layoutArg,
+    std::function<bool(Operation *)> stopPropagation, unsigned maxSliceSize) {
+  // Operate on copies of the input, we do not want to modify them unless we
+  // have succeeded.
+  auto slice = sliceArg;
+  auto layout = layoutArg;
+  LogicalResult result = getConvertBackwardSlice(
+      root, rootEncoding, slice, layout, stopPropagation, maxSliceSize);
+  if (result.failed() || slice.empty())
+    return failure();
+
+  // Check if all the operations in the slice can be rematerialized.
+  for (Value v : slice) {
+    if (Operation *op = v.getDefiningOp()) {
+      if (!canBeRemat(op, axisInfoAnalysis))
+        return failure();
+    }
+  }
+  sliceArg = std::move(slice);
+  layoutArg = std::move(layout);
+  return success();
+}
+
+bool LayoutRematerialization::backwardRematerialization() {
+  bool changed = false;
+  // Go through each ConvertLayoutOp.
+  SmallVector<ConvertLayoutOp> convertOps;
+  funcOp.walk(
+      [&](ConvertLayoutOp convertOp) { convertOps.push_back(convertOp); });
+  for (ConvertLayoutOp convertOp : convertOps) {
+    backwardRematerialization(convertOp);
+    if (!opToDelete.contains(convertOp)) {
+      // If the conversion didn't get removed, consider it for reuse in future
+      // backward slices.
+      addRematValue(convertOp.getSrc(), convertOp.getType().getEncoding(),
+                    convertOp.getResult());
+    } else {
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast() {
+  // Go through each ConvertLayoutOp.
+  SmallVector<ConvertLayoutOp> convertOps;
+  funcOp.walk(
+      [&](ConvertLayoutOp convertOp) { convertOps.push_back(convertOp); });
+  for (ConvertLayoutOp convertOp : convertOps) {
+    hoistConvertOnTopOfExtOrBroadcast(convertOp);
+    if (!opToDelete.contains(convertOp)) {
+      // If the conversion didn't get removed, consider it for reuse in future
+      // backward slices.
+      addRematValue(convertOp.getSrc(), convertOp.getType().getEncoding(),
+                    convertOp.getResult());
+    }
+  }
+}
+
+void LayoutRematerialization::hoistConvertIntoConditionals() {
+  // Go through each ConvertLayoutOp.
+  SmallVector<ConvertLayoutOp> convertOps;
+  funcOp.walk(
+      [&](ConvertLayoutOp convertOp) { convertOps.push_back(convertOp); });
+  for (ConvertLayoutOp convertOp : convertOps) {
+    hoistConvertIntoConditionals(convertOp);
+    if (!opToDelete.contains(convertOp)) {
+      // If the conversion didn't get removed, consider it for reuse in future
+      // backward slices.
+      addRematValue(convertOp.getSrc(), convertOp.getType().getEncoding(),
+                    convertOp.getResult());
+    }
+  }
+}
+
+static bool isExpensiveMathOp(Operation *op) {
+  // These operations are either multiple instructions or have throughput
+  // lower than 16 according to the arithmetic instructions table in:
+  // https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#arithmetic-instructions
+  return isa<arith::DivFOp, math::ErfcOp, math::SinhOp, math::CoshOp,
+             math::TanhOp, math::AsinhOp, math::AcoshOp, math::AtanhOp,
+             math::CtPopOp, math::CountLeadingZerosOp,
+             math::CountTrailingZerosOp, math::ExpOp, math::Exp2Op,
+             math::ExpM1Op, math::LogOp, math::Log2Op, math::Log10Op,
+             math::Log1pOp, math::SinOp, math::CosOp, math::TanOp, math::AsinOp,
+             math::AcosOp, math::AtanOp, math::Atan2Op, math::PowFOp,
+             math::SqrtOp, math::RsqrtOp, math::ErfOp, math::CbrtOp>(op);
+}
+
+static int64_t getByteCount(Value result, int64_t minElementCount = 0,
+                            int64_t minBitWidth = 0) {
+  int64_t elementCount = 0;
+  int64_t dtypeBitWidth = 0;
+  if (auto tensorTy = dyn_cast<RankedTensorType>(result.getType())) {
+    elementCount = tensorTy.getNumElements();
+    auto elemType = tensorTy.getElementType();
+    if (elemType.isIntOrFloat()) {
+      dtypeBitWidth = elemType.getIntOrFloatBitWidth();
+    }
+  }
+  if (elementCount < minElementCount) {
+    elementCount = minElementCount;
+  }
+  if (dtypeBitWidth < minBitWidth) {
+    dtypeBitWidth = minBitWidth;
+  }
+  return (elementCount * dtypeBitWidth) >> 3;
+}
+
+void LayoutRematerialization::backwardRematerialization(
+    ConvertLayoutOp convertOp) {
+#ifdef __TLE__
+  if (isTleExplicitConvertLayoutOp(convertOp))
+    return;
+#endif // __TLE__
+  // DotOperand is hoisted by hoistDotOperand
+  RankedTensorType targetType = convertOp.getType();
+  if (isa<DotOperandEncodingAttr>(targetType.getEncoding()))
+    return;
+  Value oldV = convertOp.getSrc();
+  LDBG("check backward remat with source " << oldV << " encoding "
+                                           << targetType.getEncoding());
+  // Check to see if there are existing remat'ed values for the pair of oldValue
+  // and encoding. Make sure it dominates the current conversion.
+  Value newV = getRematValue(oldV, targetType.getEncoding());
+  if (newV && domInfo.properlyDominates(newV, convertOp)) {
+    // Replace it with the remat'ed value.
+    convertOp.replaceAllUsesWith(newV);
+    opToDelete.insert(convertOp);
+    LDBG("found remat'ed value" << newV);
+    return;
+  }
+
+  // 1. Take a backward slice of all the tensor dependencies that can be
+  // rematerialized.
+  SetVector<Value> slice;
+  DenseMap<Value, Attribute> layout;
+  LogicalResult result = getRematerializableSlice(
+      convertOp.getSrcMutable(), targetType.getEncoding(), slice, layout,
+      nullptr, kMaxRematSliceSize);
   if (result.failed()) {
     LDBG("  getRematerializableSlice failed");
     return;
@@ -4618,195 +7932,6 @@ void LayoutRematerialization::backwardRematerialization(
   rewriteSlice(slice, layout, convertOp);
 }
 
-#ifdef __FLAGTREE_RLC_ENHANCE__
-// -----------------------------------------------------------------------------
-// Phase 3: store-layout rematerialization
-// -----------------------------------------------------------------------------
-//
-// A global writeback whose value comes from a convert_layout forces a
-// conversion right before the write, e.g. the matmul writeback
-//
-//   %acc  = tt.dot ...                 : tensor<...x#mma>
-//   %cvt  = ttg.convert_layout %acc    : #mma -> #blocked   (round-trips smem)
-//   tt.store %ptr, %cvt, %mask         : #blocked
-//
-// Backward remat cannot remove it because the source (the dot accumulator) is a
-// frozen anchor. Instead we rematerialize the cheap address/mask chains in the
-// value's layout and write the value as-is:
-//
-//   %ptr2  = <addr chain in #mma>
-//   %mask2 = <mask chain in #mma>
-//   tt.store %ptr2, %acc, %mask2       : #mma
-//
-// The same applies to a tt.atomic_rmw with unused result (e.g. a split-k
-// epilogue). Only attempted when the target layout preserves the memory access
-// pattern and the address/mask chains are pure index/mask math (no loads,
-// reductions, anchors or block arguments).
-
-// A global writeback shares the (ptr, value, mask?) operand layout between
-// tt.store and tt.atomic_rmw, and requires all its tensor operands to use one
-// encoding. An atomic qualifies only when its result is unused, so changing
-// the result encoding has no consumers to disturb.
-static bool isGlobalWritebackOp(Operation *op) {
-  if (isa<StoreOp>(op))
-    return true;
-  if (auto atomicOp = dyn_cast<AtomicRMWOp>(op))
-    return atomicOp.getResult().use_empty();
-  return false;
-}
-
-// True if the atomic lowers to vector (.v2/.v4/.v8) instructions, i.e. an fadd
-// on f16/bf16/f32 on sm90+ (see AtomicRMWOpConversion::supportsVectorized).
-// Such an atomic loses width like a store when its per-thread contiguity
-// narrows; any other atomic is element-granular. The target is parsed here
-// rather than via getNVIDIAComputeCapability, which asserts on non-CUDA
-// modules.
-static bool lowersToVectorAtomic(AtomicRMWOp atomicOp) {
-  if (atomicOp.getAtomicRmwOp() != RMWOp::FADD)
-    return false;
-  Type elementType = getElementTypeOrSelf(atomicOp.getVal().getType());
-  if (!elementType.isF16() && !elementType.isBF16() && !elementType.isF32())
-    return false;
-  auto moduleOp = atomicOp->getParentOfType<ModuleOp>();
-  auto target = moduleOp ? moduleOp->getAttrOfType<StringAttr>(AttrTargetName)
-                         : StringAttr();
-  if (!target)
-    return false;
-  StringRef ref = target.strref();
-  unsigned capability = 0;
-  return ref.consume_front("cuda:") && !ref.getAsInteger(10, capability) &&
-         capability >= 90;
-}
-
-bool LayoutRematerialization::rematerializeWritebackLayout(
-    Operation *writebackOp) {
-  // The written value must be produced by a convert_layout, otherwise there is
-  // no writeback conversion to eliminate.
-  OpOperand &ptrOperand = writebackOp->getOpOperand(0);
-  OpOperand &valueOperand = writebackOp->getOpOperand(1);
-  auto valueConvert = valueOperand.get().getDefiningOp<ConvertLayoutOp>();
-  if (!valueConvert)
-    return false;
-  // The conversion must feed this writeback exclusively; otherwise it stays
-  // live for its other users and we gain nothing.
-  if (!hasSingleUse(valueConvert.getResult()))
-    return false;
-
-  auto ptrType = dyn_cast<RankedTensorType>(ptrOperand.get().getType());
-  auto valueType = dyn_cast<RankedTensorType>(valueOperand.get().getType());
-  auto targetType = dyn_cast<RankedTensorType>(valueConvert.getSrc().getType());
-  if (!ptrType || !valueType || !targetType)
-    return false;
-  Attribute targetEncoding = targetType.getEncoding();
-  if (!targetEncoding || targetEncoding == valueType.getEncoding())
-    return false;
-
-  // Only target tensor-core (MMA) value layouts. These are the layouts whose
-  // conversion is expensive (it round-trips through shared memory) and that
-  // the earlier blocked-to-blocked phases intentionally leave untouched.
-  if (!isa<MmaEncodingTrait>(targetEncoding))
-    return false;
-  // Trading per-thread store width for the removed convert only pays off on a
-  // hot path: a writeback inside a loop (the convert serializes every
-  // iteration) or an element-granular atomic. One-shot epilogues must keep the
-  // store's contiguity, else the decoalesced write costs more.
-  auto atomicOp = dyn_cast<AtomicRMWOp>(writebackOp);
-  bool allowNarrowerContiguity =
-      (atomicOp && !lowersToVectorAtomic(atomicOp)) ||
-      writebackOp->getParentOfType<scf::ForOp>() ||
-      writebackOp->getParentOfType<scf::WhileOp>();
-  if (!preservesWritebackMemoryAccess(ptrType, valueType, targetEncoding,
-                                      allowNarrowerContiguity))
-    return false;
-
-  // A contiguous (coalesced) store moves consecutive addresses across a warp
-  // even at sizePerThread=1, so the contiguity comparison above understates its
-  // bandwidth; retagging it onto the fragmented MMA layout breaks that warp
-  // coalescing. Only pays off with no coalescing to lose (a scatter store, or
-  // an atomic). Guards a fully-coalesced persistent-matmul C store the loop
-  // exemption above would otherwise admit.
-  if (!isa<AtomicRMWOp>(writebackOp) && axisInfoAnalysis &&
-      !isOrderIndifferentAccess(axisInfoAnalysis, ptrOperand.get()))
-    return false;
-
-  // The address (and optional mask) chains must be cheaply rematerializable in
-  // the value's layout. Requiring pure index/mask math guarantees that moving
-  // the writeback into the value's layout does not duplicate loads/reductions
-  // or disturb a layout anchor.
-  auto collectWritebackOperandSlice =
-      [&](OpOperand &operand, SetVector<Value> &slice,
-          DenseMap<Value, Attribute> &layout) -> bool {
-    if (!isa<RankedTensorType>(operand.get().getType()))
-      return true; // Scalar operand: nothing to rematerialize.
-    if (failed(
-            getRematerializableSlice(operand, targetEncoding, slice, layout)))
-      return false;
-    for (Value v : slice) {
-      if (isa<BlockArgument>(v))
-        return false;
-      Operation *def = v.getDefiningOp();
-      if (!def || def->getNumRegions() != 0 || isLayoutAnchor(def) ||
-          isa<LoadOp, LocalLoadOp, ReduceOp, ConvertLayoutOp>(def))
-        return false;
-    }
-    return true;
-  };
-
-  // The writeback operands are [ptr, value, mask?]; the mask is optional.
-  OpOperand *maskOperand = writebackOp->getNumOperands() > 2
-                               ? &writebackOp->getOpOperand(2)
-                               : nullptr;
-
-  SetVector<Value> ptrSlice, maskSlice;
-  DenseMap<Value, Attribute> ptrLayout, maskLayout;
-  if (!collectWritebackOperandSlice(ptrOperand, ptrSlice, ptrLayout))
-    return false;
-  if (maskOperand &&
-      !collectWritebackOperandSlice(*maskOperand, maskSlice, maskLayout))
-    return false;
-
-  // All checks passed: commit. Insert a temporary convert on each address/mask
-  // operand, then reuse the existing slice-rewrite machinery to push the
-  // conversion up into the (cheap) producer chain and drop it.
-  OpBuilder builder(writebackOp);
-  auto rematerializeOperand = [&](OpOperand &operand, SetVector<Value> &slice,
-                                  DenseMap<Value, Attribute> &layout) {
-    if (slice.empty())
-      return;
-    auto operandType = cast<RankedTensorType>(operand.get().getType());
-    auto newType = operandType.cloneWithEncoding(targetEncoding);
-    auto tmpConvert = ConvertLayoutOp::create(builder, writebackOp->getLoc(),
-                                              newType, operand.get());
-    operand.set(tmpConvert.getResult());
-    rewriteSlice(slice, layout, tmpConvert);
-  };
-  rematerializeOperand(ptrOperand, ptrSlice, ptrLayout);
-  if (maskOperand)
-    rematerializeOperand(*maskOperand, maskSlice, maskLayout);
-
-  // The value can now be written directly in its own layout. An atomic's
-  // (unused) result must follow the value encoding.
-  valueOperand.set(valueConvert.getSrc());
-  if (auto atomicOp = dyn_cast<AtomicRMWOp>(writebackOp))
-    atomicOp.getResult().setType(targetType);
-  if (valueConvert.getResult().use_empty())
-    opToDelete.insert(valueConvert);
-  return true;
-}
-
-bool LayoutRematerialization::rematerializeStoreLayout() {
-  bool changed = false;
-  SmallVector<Operation *> writebacks;
-  funcOp.walk([&](Operation *op) {
-    if (isGlobalWritebackOp(op))
-      writebacks.push_back(op);
-  });
-  for (Operation *op : writebacks)
-    changed |= rematerializeWritebackLayout(op);
-  return changed;
-}
-#endif // __FLAGTREE_RLC_ENHANCE__
-
 void LayoutRematerialization::hoistConvertDotOperand() {
   // Go through each ConvertLayoutOp.
   SmallVector<ConvertLayoutOp> convertOps;
@@ -4826,19 +7951,11 @@ void LayoutRematerialization::hoistConvertDotOperand() {
 void LayoutRematerialization::hoistConvertDotOperand(
     ConvertLayoutOp convertOp) {
 #ifdef __TLE__
-  if (getTleExplicitValueEncoding(convertOp.getResult()))
+  if (isTleExplicitConvertLayoutOp(convertOp))
     return;
-#endif
+#endif // __TLE__
   auto targetType = convertOp.getType();
   // The pass is targeted to MMA dot operands
-
-#ifdef __TLE__
-  {
-    DenseSet<Value> visited;
-    if (touchesTleRemotePointerPath(convertOp.getSrc(), visited))
-      return;
-  }
-#endif // __TLE__
 
   auto canBePipelined = [&](ConvertLayoutOp convertOp) {
     // FIXME: Check that the parent is a for loop
@@ -4878,22 +7995,13 @@ void LayoutRematerialization::hoistConvertDotOperand(
   // threads We do views and elementwise pure ops for now
   auto noDataMovement = [](Operation *op) {
 #ifdef __TLE__
-    if (hasPinnedTleResultEncoding(op))
+    if (isTleExplicitConvertLayoutOp(op))
       return false;
-#endif
-#ifdef __FLAGTREE_CONCAT_DOT_OPERAND__
-    // ConcatDotOperandOp is defined on logical indices, i.e. which fragment
-    // element each result element is, so it commutes with a layout convert.
-    return (op->hasTrait<OpTrait::Elementwise>() && isMemoryEffectFree(op)) ||
-           isa<BroadcastOp, Fp4ToFpOp, ConvertLayoutOp, UpcastFpOpInterface,
-               ConcatDotOperandOp>(op) ||
-           isView(op);
-#else  // __FLAGTREE_CONCAT_DOT_OPERAND__
+#endif // __TLE__
     return (op->hasTrait<OpTrait::Elementwise>() && isMemoryEffectFree(op)) ||
            isa<BroadcastOp, Fp4ToFpOp, ConvertLayoutOp, UpcastFpOpInterface>(
                op) ||
            isView(op);
-#endif // __FLAGTREE_CONCAT_DOT_OPERAND__
   };
   // Stop the slice as soon as we find an operation that cannot be done without
   // data movement between threads
@@ -4961,9 +8069,9 @@ void LayoutRematerialization::hoistConvertDotOperand(
 void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
     ConvertLayoutOp convertOp) {
 #ifdef __TLE__
-  if (getTleExplicitValueEncoding(convertOp.getResult()))
+  if (isTleExplicitConvertLayoutOp(convertOp))
     return;
-#endif
+#endif // __TLE__
   // DotOperand is hoisted by hoistDotOperand
   RankedTensorType targetType = convertOp.getType();
   if (isa<DotOperandEncodingAttr>(targetType.getEncoding()))
@@ -4986,7 +8094,7 @@ void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
   DenseMap<Value, Attribute> layout;
   LogicalResult result = getRematerializableSlice(
       convertOp.getSrcMutable(), targetType.getEncoding(), slice, layout,
-      isExtOrBroadcastOp);
+      isExtOrBroadcastOp, kMaxRematSliceSize);
   if (result.failed())
     return;
 
@@ -4995,42 +8103,25 @@ void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
   for (unsigned i = 0; i < sliceSize; i++) {
     Value v = slice[i];
     Operation *op = v.getDefiningOp();
-    if (!op)
+    if (!op || !isExtOrBroadcastOp(op))
       continue;
-    if (isExtOrBroadcastOp(op)) {
-      SetVector<Value> tempSlice;
-      DenseMap<Value, Attribute> tempLayout;
-      Attribute srcEncoding = inferSrcEncoding(op, layout[v]);
-      if (!srcEncoding)
-        return;
-      LogicalResult result = getRematerializableSlice(
-          op->getOpOperand(0), srcEncoding, tempSlice, tempLayout);
 
-      // If a value is already assigned to a _different_ layout,
-      // we cannot propagate past this op (as it would conflict with
-      // an already-assigned layout).
-      for (auto [val, enc] : tempLayout) {
-        auto preexistingLayout = layout.find(val);
-        if (preexistingLayout != layout.end() &&
-            preexistingLayout->second != enc) {
-          result = failure();
-          break;
-        }
-      }
+    Attribute srcEncoding = inferSrcEncoding(op, layout[v]);
+    if (!srcEncoding)
+      return;
 
-      // If we can rematerialize the rest of the ext slice we can ignore this
-      // ext as it won't need a convert.
-      if (result.succeeded()) {
-        slice.insert(tempSlice.begin(), tempSlice.end());
-        layout.insert(tempLayout.begin(), tempLayout.end());
-        continue;
-      }
-      // Only apply it if there is a single ext op otherwise we would have to
-      // duplicate the convert.
-      if (extOrBroadcastOp != nullptr)
-        return;
-      extOrBroadcastOp = op;
-    }
+    // If we can rematerialize the rest of the ext slice we can ignore this ext
+    // as it won't need a convert.
+    if (succeeded(getRematerializableSlice(op->getOpOperand(0), srcEncoding,
+                                           slice, layout, nullptr,
+                                           kMaxRematSliceSize)))
+      continue;
+
+    // Only apply it if there is a single ext op otherwise we would have to
+    // duplicate the convert.
+    if (extOrBroadcastOp != nullptr)
+      return;
+    extOrBroadcastOp = op;
   }
 
   if (extOrBroadcastOp == nullptr)
@@ -5063,9 +8154,9 @@ void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
 void LayoutRematerialization::hoistConvertIntoConditionals(
     ConvertLayoutOp convertOp) {
 #ifdef __TLE__
-  if (getTleExplicitValueEncoding(convertOp.getResult()))
+  if (isTleExplicitConvertLayoutOp(convertOp))
     return;
-#endif
+#endif // __TLE__
   // Take the backward slice of tensor dependencies rooted at the conversion,
   // stopping at conditionals. This subslice is used to initialize the analysis.
   SetVector<Value> slice;
@@ -5073,7 +8164,7 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
   auto isIfOp = [](Operation *op) { return isa<scf::IfOp>(op); };
   if (failed(getRematerializableSlice(convertOp.getSrcMutable(),
                                       convertOp.getType().getEncoding(), slice,
-                                      layout, isIfOp)))
+                                      layout, isIfOp, kMaxRematSliceSize)))
     return;
 
   // These are the conditional edges above which conversions should be hoisted.
@@ -5105,21 +8196,19 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
     OpOperand &thenRes = thenYield.getResultsMutable()[resIdx];
     OpOperand &elseRes = elseYield.getResultsMutable()[resIdx];
 
-    SetVector<Value> thenSlice, elseSlice;
-    DenseMap<Value, Attribute> thenLayout, elseLayout;
+    auto newSlice = slice;
+    auto newLayout = layout;
 
     LogicalResult thenResult = getRematerializableSlice(
-        thenRes, rootLayout, thenSlice, thenLayout, isIfOp);
+        thenRes, rootLayout, newSlice, newLayout, isIfOp, kMaxRematSliceSize);
     LogicalResult elseResult = getRematerializableSlice(
-        elseRes, rootLayout, elseSlice, elseLayout, isIfOp);
+        elseRes, rootLayout, newSlice, newLayout, isIfOp, kMaxRematSliceSize);
 
     // If propagation across both edges of this conditional succeeded, then we
     // don't need to hoist across it. Merge into the current slice.
     if (succeeded(thenResult) && succeeded(elseResult)) {
-      slice.insert(thenSlice.begin(), thenSlice.end());
-      slice.insert(elseSlice.begin(), elseSlice.end());
-      layout.insert(thenLayout.begin(), thenLayout.end());
-      layout.insert(elseLayout.begin(), elseLayout.end());
+      slice = std::move(newSlice);
+      layout = std::move(newLayout);
       continue;
     }
 
@@ -5138,17 +8227,15 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
       continue;
     }
 
+    slice = std::move(newSlice);
+    layout = std::move(newLayout);
     // The layout conversion can be rematerialized along one edge but not the
     // other. We can hoist the conversion into the other branch. Push this
     // into the subslice list for analysis.
     if (succeeded(thenResult)) {
       hoistAbove.emplace_back(v, &elseRes);
-      slice.insert(thenSlice.begin(), thenSlice.end());
-      layout.insert(thenLayout.begin(), thenLayout.end());
     } else {
       hoistAbove.emplace_back(v, &thenRes);
-      slice.insert(elseSlice.begin(), elseSlice.end());
-      layout.insert(elseLayout.begin(), elseLayout.end());
     }
   }
 
@@ -5179,223 +8266,48 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
   rewriteSlice(slice, layout, convertOp, mapping);
 }
 
-#ifdef __FLAGTREE_RLC_ENHANCE__
-bool backwardRematerialization(ModuleOp module, bool duplicableLoadRemat) {
-#else  // __FLAGTREE_RLC_ENHANCE__
+bool supportsAxisInfoAnalysis(ModuleOp module) {
+  auto target = module->getAttrOfType<StringAttr>("ttg.target");
+  return target && target.getValue().starts_with("musa:");
+}
+
 bool backwardRematerialization(ModuleOp module) {
-#endif // __FLAGTREE_RLC_ENHANCE__
   bool changed = false;
-#ifdef __FLAGTREE_RLC_ENHANCE__
-  // The duplicable-load gate consults real address contiguity. Values created
-  // by earlier rewrites are simply absent from the analysis and resolve
-  // conservatively.
-  std::optional<ModuleAxisInfoAnalysis> axisInfoAnalysis;
-  if (duplicableLoadRemat)
-    axisInfoAnalysis.emplace(module);
-  ModuleAxisInfoAnalysis *axisInfo =
-      axisInfoAnalysis ? &*axisInfoAnalysis : nullptr;
-#endif // __FLAGTREE_RLC_ENHANCE__
+  std::unique_ptr<ModuleAxisInfoAnalysis> axisInfoAnalysis;
+  if (supportsAxisInfoAnalysis(module))
+    axisInfoAnalysis = std::make_unique<ModuleAxisInfoAnalysis>(module);
   module.walk([&](FuncOp funcOp) {
-#ifdef __FLAGTREE_RLC_ENHANCE__
-    LayoutRematerialization layoutRemat(funcOp, duplicableLoadRemat, axisInfo);
-#else  // __FLAGTREE_RLC_ENHANCE__
-    LayoutRematerialization layoutRemat(funcOp);
-#endif // __FLAGTREE_RLC_ENHANCE__
+    LayoutRematerialization layoutRemat(funcOp, axisInfoAnalysis.get());
     changed |= layoutRemat.backwardRematerialization();
     layoutRemat.cleanup();
   });
   return changed;
 }
 
-#ifdef __FLAGTREE_RLC_ENHANCE__
-// Phase 3 driver: rematerialize writeback address/mask chains in the written
-// value's layout to drop writeback conversions (see
-// rematerializeWritebackLayout).
-bool rematerializeStoreLayout(ModuleOp module) {
-  bool changed = false;
-  // Writeback rematerialization consults the store's real address contiguity to
-  // keep coalesced (non-scatter) stores on their own layout; see
-  // rematerializeWritebackLayout.
-  ModuleAxisInfoAnalysis axisInfoAnalysis(module);
-  module.walk([&](FuncOp funcOp) {
-    LayoutRematerialization layoutRemat(funcOp, /*duplicableLoadRemat=*/false,
-                                        &axisInfoAnalysis,
-                                        /*storeLayoutRemat=*/true);
-    changed |= layoutRemat.rematerializeStoreLayout();
-    layoutRemat.cleanup();
-  });
-  return changed;
-}
-#endif // __FLAGTREE_RLC_ENHANCE__
-
 #ifdef __TLE__
-static void eraseOpsCreatedAfter(Operation *previous, Operation *insertBefore) {
-  Operation *cur =
-      previous ? previous->getNextNode() : &insertBefore->getBlock()->front();
-  while (cur && cur != insertBefore) {
-    Operation *next = cur->getNextNode();
-    cur->erase();
-    cur = next;
-  }
-}
-
-bool rematerializeStoreLayoutDemands(ModuleOp module) {
+bool retargetTleSqmmaStores(ModuleOp module) {
   bool changed = false;
-  EncodingRematerializationPolicy policy;
-  IRRewriter rewriter(module.getContext());
-  DominanceInfo dominance(module);
-
   SmallVector<StoreOp> stores;
   module.walk([&](StoreOp store) { stores.push_back(store); });
-
   for (StoreOp store : stores) {
     if (!store || !store->getBlock())
+      continue;
+    if (getTleExplicitMemoryEncoding(store))
       continue;
     auto valueConvert = store.getValue().getDefiningOp<ConvertLayoutOp>();
     if (!valueConvert)
       continue;
+    if (isTleExplicitConvertLayoutOp(valueConvert))
+      continue;
     auto targetTy = dyn_cast<RankedTensorType>(valueConvert.getSrc().getType());
     if (!targetTy || !targetTy.getEncoding())
       continue;
-    if (!isa<NvidiaMmaEncodingAttr>(targetTy.getEncoding()))
+    if (!isa<MUSASqmmaEncodingAttr>(targetTy.getEncoding()))
       continue;
 
-    Operation *rollbackPrevious = store->getPrevNode();
-    EncodingRematerializationCache cache;
-    auto ptr = rematerializeWithEncoding(rewriter, store, store.getPtr(),
-                                         targetTy.getEncoding(), cache,
-                                         dominance, policy);
-    if (failed(ptr))
-      continue;
-
-    Value mask;
-    if (Value oldMask = store.getMask()) {
-      auto rematMask = rematerializeWithEncoding(rewriter, store, oldMask,
-                                                 targetTy.getEncoding(), cache,
-                                                 dominance, policy);
-      if (failed(rematMask)) {
-        eraseOpsCreatedAfter(rollbackPrevious, store);
-        continue;
-      }
-      mask = *rematMask;
-    }
-
-    store.getPtrMutable().assign(*ptr);
-    store.getValueMutable().assign(valueConvert.getSrc());
-    if (mask)
-      store.getMaskMutable().assign(mask);
-    if (valueConvert->use_empty())
-      valueConvert.erase();
-    changed = true;
-  }
-
-  return changed;
-}
-
-FailureOr<Attribute>
-inferLocalStoreSourceTargetEncoding(LocalStoreOp store,
-                                    DominanceInfo &dominance,
-                                    EncodingRematerializationPolicy &policy) {
-  auto sourceTy = dyn_cast<RankedTensorType>(store.getSrc().getType());
-  if (!sourceTy || !sourceTy.getEncoding())
-    return failure();
-
-  if (auto convert = store.getSrc().getDefiningOp<ConvertLayoutOp>()) {
-    auto convertSrcTy = dyn_cast<RankedTensorType>(convert.getSrc().getType());
-    if (convertSrcTy && convertSrcTy.getEncoding() &&
-        isa<NvidiaMmaEncodingAttr>(convertSrcTy.getEncoding()) &&
-        convertSrcTy.getEncoding() != sourceTy.getEncoding())
-      return convertSrcTy.getEncoding();
-  }
-
-  SmallVector<Attribute, 4> equivalentMmaEncodings;
-  collectAvailableEquivalentNvidiaMmaEncodings(store.getSrc(),
-                                               store.getOperation(), dominance,
-                                               policy, equivalentMmaEncodings);
-  if (equivalentMmaEncodings.empty())
-    return failure();
-  if (equivalentMmaEncodings.front() == sourceTy.getEncoding())
-    return failure();
-  return equivalentMmaEncodings.front();
-}
-
-bool rematerializeLocalStoreLayoutDemands(ModuleOp module) {
-  bool changed = false;
-  EncodingRematerializationPolicy policy;
-  IRRewriter rewriter(module.getContext());
-  DominanceInfo dominance(module);
-
-  SmallVector<LocalStoreOp> stores;
-  module.walk([&](LocalStoreOp store) { stores.push_back(store); });
-
-  for (LocalStoreOp store : stores) {
-    if (!store || !store->getBlock())
-      continue;
-
-    auto targetEncoding =
-        inferLocalStoreSourceTargetEncoding(store, dominance, policy);
-    if (failed(targetEncoding))
-      continue;
-
-    EncodingRematerializationCache cache;
-    auto source =
-        rematerializeWithEncoding(rewriter, store, store.getSrc(),
-                                  *targetEncoding, cache, dominance, policy);
-    if (failed(source))
-      continue;
-
-    store.getSrcMutable().assign(*source);
-    changed = true;
-  }
-
-  return changed;
-}
-
-// If rematerialization could not rebuild a CUDA address in the dot layout,
-// move the inferred conversion across the access so that shared-memory dot
-// operand staging operates on the payload.
-void moveDotPointerConversionsToData(ModuleOp module) {
-  module.walk([](Operation *op) {
-    if (!isa<LoadOp, StoreOp>(op) || !op->hasAttr(kTleInferredDotPointerAttr))
-      return;
-    op->removeAttr(kTleInferredDotPointerAttr);
-    auto ptr = op->getOperand(0).getDefiningOp<ConvertLayoutOp>();
-    if (!ptr || !isa<DotOperandEncodingAttr>(ptr.getType().getEncoding()) ||
-        getTleExplicitValueEncoding(ptr.getResult()))
-      return;
-    Value address = ptr.getSrc();
-    Operation *access = convertDistributedOpEncoding(
-        cast<RankedTensorType>(address.getType()).getEncoding(), op);
-    access->setOperand(0, address);
-    access->removeAttr(getTleExplicitMemoryEncodingAttrName());
-    // convertDistributedOpEncoding transferred the user's result encoding to
-    // the data conversion replacing this load.
-    if (isa<LoadOp>(access))
-      access->removeAttr(getTleExplicitEncodingAttrName(0));
-  });
-}
-#endif // __TLE__
-
-#ifdef __FLAGTREE_RLC_ENHANCE__
-#ifdef __TLE__
-// Preserve the MThreads TLE adapter's contract: once LowerSqmma has selected a
-// native MUSASqmmaEncodingAttr accumulator, retarget the final store operands
-// to that encoding and drop the accumulator writeback conversion.
-bool retargetTleSqmmaStores(ModuleOp module) {
-  bool changed = false;
-  module.walk([&](StoreOp store) {
-    if (!store || !store->getBlock() || getTleExplicitMemoryEncoding(store))
-      return;
-    auto valueConvert = store.getValue().getDefiningOp<ConvertLayoutOp>();
-    if (!valueConvert || isTleExplicitConvertLayoutOp(valueConvert))
-      return;
-    auto targetTy = dyn_cast<RankedTensorType>(valueConvert.getSrc().getType());
-    if (!targetTy || !targetTy.getEncoding() ||
-        !isa<MUSASqmmaEncodingAttr>(targetTy.getEncoding()))
-      return;
     auto ptrTy = dyn_cast<RankedTensorType>(store.getPtr().getType());
     if (!ptrTy || ptrTy.getShape() != targetTy.getShape())
-      return;
+      continue;
     OpBuilder builder(store);
     auto nativePtrTy = ptrTy.cloneWithEncoding(targetTy.getEncoding());
     Value nativePtr = ConvertLayoutOp::create(builder, store.getLoc(),
@@ -5412,11 +8324,11 @@ bool retargetTleSqmmaStores(ModuleOp module) {
     if (valueConvert->use_empty())
       valueConvert.erase();
     changed = true;
-  });
+  }
+
   return changed;
 }
 #endif // __TLE__
-#endif // __FLAGTREE_RLC_ENHANCE__
 
 void hoistConvert(ModuleOp module) {
   SmallVector<ConvertLayoutOp> convertOps;
@@ -5440,11 +8352,6 @@ class TritonGPURemoveLayoutConversionsPass
     : public impl::TritonGPURemoveLayoutConversionsBase<
           TritonGPURemoveLayoutConversionsPass> {
 public:
-#ifdef __FLAGTREE_RLC_ENHANCE__
-  using impl::TritonGPURemoveLayoutConversionsBase<
-      TritonGPURemoveLayoutConversionsPass>::
-      TritonGPURemoveLayoutConversionsBase;
-#endif // __FLAGTREE_RLC_ENHANCE__
   // Cleanup convert ops.
   void cleanupConvertOps() {
     MLIRContext *context = &getContext();
@@ -5465,57 +8372,17 @@ public:
     MLIRContext *context = &getContext();
     ModuleOp m = getOperation();
 
-#ifdef __FLAGTREE_RLC_ENHANCE__
-    // Per-phase options are AND-ed with the master option. Backward-propagation
-    // and small-component solving depend on cost-based resolution (disabling it
-    // forces both off); store-layout remat is independent.
-    bool costBased = enableRlcEnhance && enableCostBasedResolution;
-    bool backwardProp = enableRlcEnhance && enableBackwardPropagation;
-    bool smallComponentSolving =
-        enableRlcEnhance && enableSmallComponentSolving;
-    bool storeLayoutRemat =
-        enableRlcEnhance && enableStoreLayoutRematerialization;
-
-    if (!costBased) {
-      backwardProp = false;
-      smallComponentSolving = false;
-    }
-    // The phase extensions consult the real address pattern of loads (see
-    // isOrderIndifferentAccess); the analysis is only built when they
-    // are enabled so the all-disabled path stays identical to the original
-    // pass.
-    std::optional<ModuleAxisInfoAnalysis> axisInfoAnalysis;
-    if (smallComponentSolving)
-      axisInfoAnalysis.emplace(m);
-    ModuleAxisInfoAnalysis *axisInfo =
-        axisInfoAnalysis ? &*axisInfoAnalysis : nullptr;
-    m.walk([costBased, backwardProp, smallComponentSolving,
-            axisInfo](FuncOp funcOp) {
-      LayoutPropagation layoutPropagation(funcOp, costBased, backwardProp,
-                                          smallComponentSolving, axisInfo);
-#else  // __FLAGTREE_RLC_ENHANCE__
     // 1. Propagate layout forward starting from "anchor" ops.
     m.walk([](FuncOp funcOp) {
       LayoutPropagation layoutPropagation(funcOp);
-#endif // __FLAGTREE_RLC_ENHANCE__
       layoutPropagation.initAnchorLayout();
       layoutPropagation.propagateLayout();
-#ifdef __FLAGTREE_RLC_ENHANCE__
-      if (layoutPropagation.propagateLayoutBackward())
-        layoutPropagation.propagateLayout();
-      if (layoutPropagation.solveSmallComponents())
-        layoutPropagation.propagateLayout();
-#endif // __FLAGTREE_RLC_ENHANCE__
       layoutPropagation.resolveConflicts();
       layoutPropagation.rewrite();
     });
 
     LLVM_DEBUG({
-#ifdef __FLAGTREE_RLC_ENHANCE__
-      DBGS() << "Module after layout propagation:\n";
-#else  // __FLAGTREE_RLC_ENHANCE__
       DBGS() << "Module after propagating layouts forward:\n";
-#endif // __FLAGTREE_RLC_ENHANCE__
       m.dump();
     });
 
@@ -5525,15 +8392,8 @@ public:
     do {
       changed = false;
       // 2. For remaining convert ops, try to rematerialize the slice of
-#ifdef __FLAGTREE_RLC_ENHANCE__
-      // producer operation to avoid having to convert. Under Phase 3 the
-      // slices may additionally duplicate small access-preserving vector
-      // loads (a per-row vector consumed in two layouts).
-      changed = backwardRematerialization(m, storeLayoutRemat);
-#else  // __FLAGTREE_RLC_ENHANCE__
       // producer operation to avoid having to convert.
       changed = backwardRematerialization(m);
-#endif // __FLAGTREE_RLC_ENHANCE__
       LLVM_DEBUG({
         DBGS() << "Module after backward remat:\n";
         m.dump();
@@ -5541,45 +8401,14 @@ public:
 
       // Cleanup dummy converts created during backward remat.
       cleanupConvertOps();
-#ifdef __FLAGTREE_RLC_ENHANCE__
-      // 3. Phase 3: drop store writeback conversions by rematerializing the
-      // address/mask chains in the stored value's layout (e.g. MMA matmul
-      // writeback). Run inside the fixed-point loop so the new layouts feed
-      // back into backward remat / cleanup.
-      if (storeLayoutRemat) {
-        bool storeChanged = rematerializeStoreLayout(m);
-        if (storeChanged) {
-          changed = true;
-          cleanupConvertOps();
-        }
-        LLVM_DEBUG({
-          DBGS() << "Module after store layout remat:\n";
-          m.dump();
-        });
-      }
-#endif // __FLAGTREE_RLC_ENHANCE__
 #ifdef __TLE__
-      if (m->hasAttr(
-              ::mlir::triton::tle::kTleEnableEncodingRematerializationAttr)) {
-#ifdef __FLAGTREE_RLC_ENHANCE__
+      if (m->hasAttr("tle.enable_encoding_rematerialization")) {
         changed |= retargetTleSqmmaStores(m);
-#endif // __FLAGTREE_RLC_ENHANCE__
-        changed |= rematerializeStoreLayoutDemands(m);
-        changed |= rematerializeLocalStoreLayoutDemands(m);
         cleanupConvertOps();
       }
 #endif // __TLE__
     } while (changed);
-#ifdef __TLE__
-    // Resolve remaining inferred address conversions at the access before
-    // conditional hoisting can move one into an scf.yield.
-    moveDotPointerConversionsToData(m);
-#endif
-#ifdef __FLAGTREE_RLC_ENHANCE__
-    // 4. For remaining converts, try to hoist them above cast generating larger
-#else  // __FLAGTREE_RLC_ENHANCE__
     // 3. For remaining converts, try to hoist them above cast generating larger
-#endif // __FLAGTREE_RLC_ENHANCE__
     // size types in order to reduce the cost of the convert op.
     hoistConvert(m);
     LLVM_DEBUG({
@@ -5587,11 +8416,7 @@ public:
       m.dump();
     });
 
-#ifdef __FLAGTREE_RLC_ENHANCE__
-    // 5. Apply clean up patterns to remove remove dead convert and dead code
-#else  // __FLAGTREE_RLC_ENHANCE__
     // 4. Apply clean up patterns to remove remove dead convert and dead code
-#endif // __FLAGTREE_RLC_ENHANCE__
     // generated by the previous transformations.
     RewritePatternSet cleanUpPatterns2(context);
     populateForOpDeadArgumentElimination(cleanUpPatterns2);
@@ -5609,3 +8434,4 @@ public:
 };
 
 } // namespace mlir::triton::gpu
+#endif // __FLAGTREE_RLC_ENHANCE__

@@ -1,12 +1,4 @@
-set(TritonGPUTransformsTleSources)
-if(FLAGTREE_MTHREADS_TLE)
-  list(APPEND TritonGPUTransformsTleSources
-    ${CMAKE_SOURCE_DIR}/third_party/tle/dialect/lib/Transforms/EncodingRematerialization.cpp
-  )
-endif()
-
 add_triton_library(TritonGPUTransforms
-  ${TritonGPUTransformsTleSources}
   AccelerateMatmul.cpp
   Coalesce.cpp
   F32DotTC.cpp
