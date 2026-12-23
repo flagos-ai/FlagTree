@@ -256,11 +256,9 @@ public:
   // Structure to keep track of the layout associated to a value.
   struct LayoutInfo {
     LayoutInfo(Attribute encoding) { encodings.insert(encoding); }
-#ifndef __FLAGTREE_RLC_ENHANCE__
 #ifdef __TLE__
     LayoutInfo(Attribute encoding, bool hard) { add(encoding, hard); }
-#endif
-#endif // __FLAGTREE_RLC_ENHANCE__
+#endif // __TLE__
     LayoutInfo() {}
 #ifdef __FLAGTREE_RLC_ENHANCE__
     void add(Attribute encoding, bool hard = false) {
@@ -492,15 +490,12 @@ private:
   // Gate enhanced rematerialization rules (such as volatile-load guards) behind
   // FLAGTREE_RLC_ENHANCE; the disabled path preserves upstream main behavior.
   bool enableEnhance;
-  // Address-pattern analysis for the duplicable-load gate (null when the
-  // phase is disabled).
-  ModuleAxisInfoAnalysis *axisInfoAnalysis;
 #endif // __FLAGTREE_RLC_ENHANCE__
   DominanceInfo domInfo;
   PostDominanceInfo postDomInfo;
-#ifndef __FLAGTREE_RLC_ENHANCE__
+  // Address-pattern analysis for the duplicable-load gate (null when the
+  // phase is disabled).
   ModuleAxisInfoAnalysis *axisInfoAnalysis;
-#endif // __FLAGTREE_RLC_ENHANCE__
 };
 
 void LayoutRematerialization::addRematValue(Value old, Attribute encoding,
@@ -550,16 +545,15 @@ static bool isMmaDotLayoutAnchor(Operation *op) {
 #ifdef __FLAGTREE_RLC_ENHANCE__
 bool isLayoutAnchor(Operation *op, bool enableEnhance = true) {
   if (isExplicitLayoutConversion(op))
+    return true;
+  if (enableEnhance)
+    if (auto load = dyn_cast<LoadOp>(op); load && load.getIsVolatile())
+      return true;
 #else  // __FLAGTREE_RLC_ENHANCE__
 bool isExpensiveLoadWithAxisInfo(LoadOp loadOp,
                                  ModuleAxisInfoAnalysis &axisInfoAnalysis) {
   if (loadOp.getIsVolatile())
-#endif // __FLAGTREE_RLC_ENHANCE__
     return true;
-#ifdef __FLAGTREE_RLC_ENHANCE__
-  if (enableEnhance)
-    if (auto load = dyn_cast<LoadOp>(op); load && load.getIsVolatile())
-#else  // __FLAGTREE_RLC_ENHANCE__
   if (!isExpensiveLoadOrStore(loadOp))
     return false;
 
@@ -582,9 +576,7 @@ bool isExpensiveLoadWithAxisInfo(LoadOp loadOp,
     int64_t uniqueAlongDim =
         llvm::divideCeil(dim, std::max<int64_t>(constancy, 1));
     if (uniqueAlongDim >= llvm::divideCeil(expensiveThreshold, uniqueElements))
-#endif // __FLAGTREE_RLC_ENHANCE__
       return true;
-#ifndef __FLAGTREE_RLC_ENHANCE__
     uniqueElements *= uniqueAlongDim;
   }
   return false;
@@ -3815,12 +3807,10 @@ void LayoutPropagation::dump() {
     llvm::errs() << " \n encoding:\n";
     for (auto encoding : it.second.encodings) {
       encoding.print(llvm::errs());
-#ifndef __FLAGTREE_RLC_ENHANCE__
 #ifdef __TLE__
       if (it.second.hardEncodings.contains(encoding))
         llvm::errs() << " [hard]";
 #endif // __TLE__
-#endif // __FLAGTREE_RLC_ENHANCE__
       llvm::errs() << "\n";
     }
     llvm::errs() << "--\n";
