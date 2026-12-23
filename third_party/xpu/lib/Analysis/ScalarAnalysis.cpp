@@ -1,4 +1,5 @@
 #include "triton/Analysis/ScalarAnalysis.h"
+#include "triton/Analysis/NewAnalysis/Utility.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -105,7 +106,7 @@ static State combineAdd(const State &a, const State &b, bool isSub) {
       bs = -bs;
     if (b.isBlockScalar())
       return State::blockScalar(b.rowLen, ba, bs, b.blockStrideKnown,
-                                b.blockFromLoad);
+                                b.blockFromLoad, b.constancy, b.rowLenTrusted);
     if (isSub)
       return State::other();
     return State::blockContig(b.rowLen, ba, bs, b.blockStrideKnown,
@@ -114,7 +115,7 @@ static State combineAdd(const State &a, const State &b, bool isSub) {
   if (b.isScalar() && (a.isBlockScalar() || a.isBlockContig())) {
     if (a.isBlockScalar())
       return State::blockScalar(a.rowLen, ba, a.blockStride, a.blockStrideKnown,
-                                a.blockFromLoad);
+                                a.blockFromLoad, a.constancy, a.rowLenTrusted);
     return State::blockContig(a.rowLen, ba, a.blockStride, a.blockStrideKnown,
                               a.blockFromLoad);
   }
@@ -125,7 +126,11 @@ static State combineAdd(const State &a, const State &b, bool isSub) {
   // `(arange / R) * S`.
   // When subtracting a BlockContig, the intra-block stride flips sign
   // (e.g. `S - (idx%R)` has stride=-1 within each R-block).
-  if (a.isBlockScalar() && b.isBlockContig() && a.rowLen == b.rowLen) {
+  // The BlockScalar has to be uniform on every run of the BlockContig for
+  // these two rules: its rowLen must be trusted, or it was loaded through a
+  // pointer that is (see the rule for different rowLens below).
+  if (a.isBlockScalar() && b.isBlockContig() && a.rowLen == b.rowLen &&
+      (a.rowLenTrusted || a.blockFromLoad)) {
     if (isSub)
       return State::other();
     bool bsk = a.blockStrideKnown && b.blockStrideKnown;
@@ -133,7 +138,8 @@ static State combineAdd(const State &a, const State &b, bool isSub) {
     return State::blockContig(a.rowLen, ba, bs, bsk,
                               a.blockFromLoad || b.blockFromLoad);
   }
-  if (b.isBlockScalar() && a.isBlockContig() && a.rowLen == b.rowLen) {
+  if (b.isBlockScalar() && a.isBlockContig() && a.rowLen == b.rowLen &&
+      (b.rowLenTrusted || b.blockFromLoad)) {
     if (isSub)
       return State::other();
     bool bsk = a.blockStrideKnown && b.blockStrideKnown;
@@ -145,14 +151,21 @@ static State combineAdd(const State &a, const State &b, bool isSub) {
   // within each R1-block (since R1 divides R2), so contig pattern preserved.
   if (a.isBlockContig() && b.isBlockScalar() && a.rowLen != b.rowLen) {
     int64_t R1 = a.rowLen, R2 = b.rowLen;
-    if (R1 > 0 && R2 > 0 && (R2 % R1) == 0) {
+    // The BlockScalar has to be uniform on R1-lane blocks for that. A
+    // BlockScalar whose rowLen is not trusted is uniform on its constancy
+    // groups only, unless it was loaded through a pointer that is uniform on
+    // R2-lane blocks: what it holds is then constant on the R2-lane rows of
+    // the index the pointer is computed from, wherever those rows start.
+    if (R1 > 0 && R2 > 0 && (R2 % R1) == 0 &&
+        (b.rowLenTrusted || b.blockFromLoad)) {
       return State::blockContig(R1, ba, 0, false,
                                 a.blockFromLoad || b.blockFromLoad);
     }
   }
   if (b.isBlockContig() && a.isBlockScalar() && a.rowLen != b.rowLen) {
     int64_t R1 = b.rowLen, R2 = a.rowLen;
-    if (R1 > 0 && R2 > 0 && (R2 % R1) == 0) {
+    if (R1 > 0 && R2 > 0 && (R2 % R1) == 0 &&
+        (a.rowLenTrusted || a.blockFromLoad)) {
       if (isSub)
         return State::other();
       return State::blockContig(R1, ba, 0, false,
@@ -165,8 +178,9 @@ static State combineAdd(const State &a, const State &b, bool isSub) {
     int64_t bs = bsk ? (isSub ? a.blockStride - b.blockStride
                               : a.blockStride + b.blockStride)
                      : 0;
-    return State::blockScalar(a.rowLen, ba, bs, bsk,
-                              a.blockFromLoad || b.blockFromLoad);
+    return State::blockScalar(
+        a.rowLen, ba, bs, bsk, a.blockFromLoad || b.blockFromLoad,
+        State::mergeConstancy(a, b), a.rowLenTrusted && b.rowLenTrusted);
   }
   // BlockScalar(R1) + BlockScalar(R2) where R1 | R2 or R2 | R1:
   // uniform within the smaller block is preserved.
@@ -176,8 +190,9 @@ static State combineAdd(const State &a, const State &b, bool isSub) {
       int64_t Rmin = std::min(R1, R2);
       int64_t Rmax = std::max(R1, R2);
       if ((Rmax % Rmin) == 0) {
-        return State::blockScalar(Rmin, ba, 0, false,
-                                  a.blockFromLoad || b.blockFromLoad);
+        return State::blockScalar(
+            Rmin, ba, 0, false, a.blockFromLoad || b.blockFromLoad,
+            State::mergeConstancy(a, b), a.rowLenTrusted && b.rowLenTrusted);
       }
     }
   }
@@ -229,18 +244,20 @@ static State combineMul(Value lhs, Value rhs, const State &a, const State &b,
                      : mulAlign(a.baseAlign, b.baseAlign);
     if (cr && a.blockStrideKnown) {
       return State::blockScalar(a.rowLen, ba, a.blockStride * (*cr), true,
-                                a.blockFromLoad);
+                                a.blockFromLoad, a.constancy, a.rowLenTrusted);
     }
-    return State::blockScalar(a.rowLen, ba, 0, false, a.blockFromLoad);
+    return State::blockScalar(a.rowLen, ba, 0, false, a.blockFromLoad,
+                              a.constancy, a.rowLenTrusted);
   }
   if (b.isBlockScalar() && a.isScalar()) {
     uint64_t ba = cl ? mulAlign(b.baseAlign, alignOfConst(*cl))
                      : mulAlign(b.baseAlign, a.baseAlign);
     if (cl && b.blockStrideKnown) {
       return State::blockScalar(b.rowLen, ba, b.blockStride * (*cl), true,
-                                b.blockFromLoad);
+                                b.blockFromLoad, b.constancy, b.rowLenTrusted);
     }
-    return State::blockScalar(b.rowLen, ba, 0, false, b.blockFromLoad);
+    return State::blockScalar(b.rowLen, ba, 0, false, b.blockFromLoad,
+                              b.constancy, b.rowLenTrusted);
   }
   // BlockContig * const: stride changes from 1 to c -> no longer contig-1.
   // Degrade unless c == 1.
@@ -313,7 +330,8 @@ static State remsiByConst(const State &lhs, int64_t c, int64_t lanes,
   // BlockScalar % c -> BlockScalar (uniform within block stays uniform).
   if (lhs.isBlockScalar()) {
     uint64_t ba = State::mergeAlign(lhs.baseAlign, cu);
-    return State::blockScalar(lhs.rowLen, ba, 0, false, lhs.blockFromLoad);
+    return State::blockScalar(lhs.rowLen, ba, 0, false, lhs.blockFromLoad,
+                              lhs.constancy, lhs.rowLenTrusted);
   }
   return resultIsTensor ? State::other() : State::scalar(1);
 }
@@ -384,14 +402,39 @@ static State divsiByConst(const State &lhs, int64_t c, int64_t lanes,
     // Wraps: VC(1, ba) / c with span >= c. Across c-lane chunks the
     // quotient increases by 1; within each c-lane chunk it's uniform.
     // -> BlockScalar(rowLen=c) with blockStride = 1.
+    //
+    // The quotient changes where the index crosses a multiple of c. When the
+    // base of the index is a multiple of c, every change is at a multiple of c
+    // lanes and rowLen says how many lanes share a value. Otherwise a core
+    // may start between two multiples of c and its first change of quotient
+    // is at any lane, so rowLen is more than a core can rely on. The quotient
+    // is still constant on every group of g = gcd(c, B) lanes, B the
+    // alignment of the index base, because the multiples of c and the base
+    // are multiples of g. That is recorded as the constancy, the same fact
+    // Triton's AxisInfo computes for a quotient; with g == 1 the quotient
+    // varies from lane to lane.
+    //
+    // Example: `xindex // 528` with `xindex = pid*8192 + arange(8192)` gives
+    // g = gcd(528, 8192) = 16: the quotient takes one value per 16 lanes,
+    // so a load indexed by it can be issued as one scalar DMA per group
+    // instead of one wide DMA plus per-lane re-indexing. This is the same
+    // fact the factored form `(xindex // 16) // 33` exposes, without
+    // requiring the frontend to write it that way.
     if (lhs.stride == 1) {
       uint64_t ba = baseIsZero ? 0 : 1;
-      return State::blockScalar(c < 0 ? -c : c, ba, 1, true);
+      State result = State::blockScalar(c < 0 ? -c : c, ba, 1, true);
+      uint64_t g = std::gcd(cu, lhs.baseAlign);
+      if (g != cu) {
+        result.constancy = static_cast<int64_t>(g);
+        result.rowLenTrusted = false;
+      }
+      return result;
     }
   }
   // BlockScalar / c: uniform within block stays uniform -> BlockScalar.
   if (lhs.isBlockScalar()) {
-    return State::blockScalar(lhs.rowLen, 1, 0, false, lhs.blockFromLoad);
+    return State::blockScalar(lhs.rowLen, 1, 0, false, lhs.blockFromLoad,
+                              lhs.constancy, lhs.rowLenTrusted);
   }
   // BlockContig(rowLen=R, stride=1) / c with c | R -> BlockScalar(rowLen=c).
   // Within each R-block lanes are 0..R-1; dividing by c gives (R/c) groups of
@@ -590,8 +633,16 @@ LogicalResult ScalarAnalysis::visitOperation(
         setResult(0, State::blockContig(s.rowLen, s.baseAlign, s.blockStride,
                                         s.blockStrideKnown, s.blockFromLoad));
       } else if (s.isBlockScalar()) {
+        // Each row repeats the source, so what the source guarantees holds
+        // unless a group of lanes that share a value would straddle two rows.
+        // A quotient whose rowLen is not trusted stays untrusted: its rows do
+        // not start at lane 0 of a row.
+        int64_t group = s.constancy ? s.constancy : s.rowLen;
+        bool keepsGroup = innerR % group == 0;
         setResult(0, State::blockScalar(s.rowLen, s.baseAlign, s.blockStride,
-                                        s.blockStrideKnown, s.blockFromLoad));
+                                        s.blockStrideKnown, s.blockFromLoad,
+                                        keepsGroup ? s.constancy : 0,
+                                        keepsGroup && s.rowLenTrusted));
       } else {
         setResult(0, State::other());
       }
@@ -627,8 +678,8 @@ LogicalResult ScalarAnalysis::visitOperation(
       // (uniform within each rowLen-lane block stays uniform). All other
       // kinds degrade conservatively.
       if (a.isBlockScalar()) {
-        setResult(0,
-                  State::blockScalar(a.rowLen, 1, 0, false, a.blockFromLoad));
+        setResult(0, State::blockScalar(a.rowLen, 1, 0, false, a.blockFromLoad,
+                                        a.constancy, a.rowLenTrusted));
       } else {
         setResult(0, defaultFor(op->getResult(0)));
       }
@@ -646,8 +697,8 @@ LogicalResult ScalarAnalysis::visitOperation(
     if (!rhs) {
       // Non-constant divisor: BlockScalar / anything is still BlockScalar.
       if (a.isBlockScalar()) {
-        setResult(0,
-                  State::blockScalar(a.rowLen, 1, 0, false, a.blockFromLoad));
+        setResult(0, State::blockScalar(a.rowLen, 1, 0, false, a.blockFromLoad,
+                                        a.constancy, a.rowLenTrusted));
       } else {
         setResult(0, defaultFor(op->getResult(0)));
       }
@@ -670,6 +721,11 @@ LogicalResult ScalarAnalysis::visitOperation(
   // `offsetState = Continuous` and the DMA copied one straight window per
   // core, silently ignoring the wrap. The same hole let a select between two
   // different Scalars stay Scalar.
+  //
+  // The wrap of an advanced index is different: `v` there is a row loaded
+  // from memory, so it is constant on the rows of its index and the
+  // comparison of `v` is too. Joining the arms gives back the row pattern of
+  // the load, which is what lets a gather indexed by `v` be read per row.
   if (auto sel = dyn_cast<arith::SelectOp>(op)) {
     State cond = operands[0]->getValue();
     State t = operands[1]->getValue();
@@ -678,8 +734,19 @@ LogicalResult ScalarAnalysis::visitOperation(
     // solver revisit once the condition is classified.
     bool laneUniformPick = cond.isScalar() || cond.isUnknown() ||
                            sel.getTrueValue() == sel.getFalseValue();
-    setResult(0, laneUniformPick ? State::join(t, f)
-                                 : defaultFor(op->getResult(0)));
+    // Unknown arms stay optimistic for the same reason. The arms are joined
+    // only when both are uniform on rows. The load behind the wrap is
+    // unmasked, so it is uniform on rows or lane-varying, never a run; a
+    // value that varies inside a row would have a condition that flips
+    // inside the row, and the lanes of the row would interleave the two
+    // arms.
+    bool sameRows = t.isBlockScalar() && f.isBlockScalar() && t.rowLen > 0 &&
+                    t.rowLen == f.rowLen;
+    bool rowUniformPick =
+        isLoadedRowWrap(sel) && (t.isUnknown() || f.isUnknown() || sameRows);
+    setResult(0, (laneUniformPick || rowUniformPick)
+                     ? State::join(t, f)
+                     : defaultFor(op->getResult(0)));
     return success();
   }
 
@@ -729,8 +796,13 @@ LogicalResult ScalarAnalysis::visitOperation(
       // Mark `blockFromLoad`: the per-block value is produced by a runtime
       // gather. This is the genuine k89 embedding-gather case that the
       // LocallyContinuous(rowStride=-1) row-by-row DMA path was designed for.
+      // Lanes that share an address load the same value, so what the pointer
+      // guarantees about its lanes holds for the loaded value too. A group
+      // the mask cuts in the middle is not uniform, as it never was for
+      // rowLen.
       setResult(0, State::blockScalar(ptr.rowLen, 1, 0, false,
-                                      /*fromLoad=*/true));
+                                      /*fromLoad=*/true, ptr.constancy,
+                                      ptr.rowLenTrusted));
       return success();
     }
     setResult(0, defaultFor(op->getResult(0)));

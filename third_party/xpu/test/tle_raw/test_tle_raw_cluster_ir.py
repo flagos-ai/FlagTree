@@ -59,7 +59,7 @@ def _parse(ctx, tmp_path, src):
 def _lower(ctx, tmp_path, src):
     mod = _parse(ctx, tmp_path, src)
     pm = ir.pass_manager(ctx)
-    xpu.passes.ttxpuir.add_convert_tritonxpu_to_llvm_pass(pm, XPU_ARCH, BUFFER_LEN, False)
+    xpu.passes.ttxpuir.add_convert_tritonxpu_to_llvm_pass(pm, XPU_ARCH, BUFFER_LEN, False, False)
     pm.run(mod, "to-llvm")
     return _ir_text(mod, tmp_path, "lowered.mlir")
 
@@ -149,7 +149,7 @@ module attributes {{"ttg.num-warps" = 1 : i32, "ttg.num-ctas" = 1 : i32, "ttg.th
         assert metadata["tle_raw_payloads"] == [("my_scale", source_id)]
 
         pm = ir.pass_manager(ctx)
-        xpu.passes.ttxpuir.add_convert_tritonxpu_to_llvm_pass(pm, XPU_ARCH, BUFFER_LEN, False)
+        xpu.passes.ttxpuir.add_convert_tritonxpu_to_llvm_pass(pm, XPU_ARCH, BUFFER_LEN, False, False)
         pm.run(mod, "to-llvm")
 
         out = _ir_text(mod, tmp_path)
