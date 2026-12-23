@@ -77,7 +77,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   tt.func @reject_non_cta_scope(%a: !ttg.memdesc<4x16xf16, #shared, #smem, mutable>) {
-    // expected-error @+1 {{MVP supports only scope = "cta"}}
+    // expected-error @+1 {{MVP supports only scope 'cta' or 'cluster'}}
     %pipe_identity_2 = tle.pipe.create %a {capacity = 4 : i32, field_names = ["a"], scope = "device"} : !ttg.memdesc<4x16xf16, #shared, #smem, mutable>
     tt.return
   }

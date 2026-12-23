@@ -39,7 +39,7 @@ from ..language import constexpr, str_to_ty, tensor, tuple as tl_tuple
 from ..language.core import _unwrap_if_constexpr, base_value, base_type
 # ideally we wouldn't need any runtime component
 from ..runtime.jit import get_jit_fn_file_line, get_full_name, JITCallable, BoundConstexprFunction, ConstexprFunction, JITFunction
-from .._utils import find_paths_if, get_iterable_path, set_iterable_path, is_namedtuple
+from .._utils import find_paths_if, get_iterable_path, set_iterable_path, is_namedtuple, TypedConst
 from .hint_manager import hint_trigger
 
 from .errors import (CompilationError, CompileTimeAssertionFailure, UnsupportedLanguageConstruct)
@@ -680,12 +680,23 @@ class CodeGenerator(ast.NodeVisitor):
         arg_values = self.prototype.deserialize(self.fn)
         if self.caller_context is not None:
             self.caller_context.initialize_callee(self.fn, self.builder)
+        insert_pt = self.builder.get_insertion_block()
+        self.builder.set_insertion_point_to_start(entry)
+        # Materialise annotated-int specializations bound as TypedConst in the
+        # entry block as typed scalar constants (see JITFunction._pack_args).
+        for path, val in self.prototype.constants.items():
+            if not isinstance(val, TypedConst):
+                continue
+            if self.is_gluon:
+                set_iterable_path(arg_values, path, language.constexpr(val.value))
+            else:
+                set_iterable_path(
+                    arg_values, path,
+                    language.core.full([], val.value, str_to_ty(val.dtype, None), _semantic=self.semantic))
         # bind arguments to symbols
         for arg_name, arg_value in zip(arg_names, arg_values):
             self._maybe_set_loc_to_name(arg_value, arg_name)
             self.set_value(arg_name, arg_value)
-        insert_pt = self.builder.get_insertion_block()
-        self.builder.set_insertion_point_to_start(entry)
         # visit function body
         self.visit_compound_statement(node.body)
 
@@ -758,6 +769,18 @@ class CodeGenerator(ast.NodeVisitor):
             if isinstance(value, language.tuple):
                 return _apply_to_tuple_values(value, _sanitize_value)
             native_nontensor_types = (language.dtype, language.tuple)
+            # begin flagtree tle
+            # A ``constexpr`` leaf wrapping a compile-time-only TLE object (e.g. a
+            # ``tle.device_mesh`` threaded through a warp_specialize partition
+            # tuple) has no tensor form; unwrapping it would hand the host object
+            # to ``to_tensor``, which fails when a mixed tuple such as
+            # ``(constexpr(mesh), program_id(0))`` is unpacked (``mesh, offset =
+            # ctx``). The preservation policy is owned by the TLE semantic, so
+            # native Triton keeps its original unwrap/to_tensor behavior.
+            preserve_leaf = getattr(self.semantic, "preserve_constexpr_assignment_leaf", None)
+            if preserve_leaf is not None and isinstance(value, constexpr) and preserve_leaf(value.value):
+                return value
+            # end flagtree tle
             value = _unwrap_if_constexpr(value)
             if value is not None and \
                 not _is_triton_value(value) and \
@@ -1270,6 +1293,7 @@ class CodeGenerator(ast.NodeVisitor):
             return
         num_stages = None
         loop_unroll_factor = None
+        loop_vectorize_factor = None
         disallow_acc_multi_buffer = False
         flatten = False
         warp_specialize = False
@@ -1301,6 +1325,7 @@ class CodeGenerator(ast.NodeVisitor):
             step = iterator.step
             num_stages = iterator.num_stages
             loop_unroll_factor = iterator.loop_unroll_factor
+            loop_vectorize_factor = getattr(iterator, 'loop_vectorize_factor', None)
             disallow_acc_multi_buffer = iterator.disallow_acc_multi_buffer
             flatten = iterator.flatten
             warp_specialize = iterator.warp_specialize
@@ -1362,6 +1387,8 @@ class CodeGenerator(ast.NodeVisitor):
                 for_op.set_attr("tt.num_stages", self.builder.get_int32_attr(num_stages))
             if _unwrap_if_constexpr(loop_unroll_factor) is not None:
                 for_op.set_attr("tt.loop_unroll_factor", self.builder.get_int32_attr(loop_unroll_factor))
+            if _unwrap_if_constexpr(loop_vectorize_factor) is not None:
+                for_op.set_attr("tt.loop_vectorize_factor", self.builder.get_int32_attr(loop_vectorize_factor))
             if disallow_acc_multi_buffer:
                 for_op.set_attr("tt.disallow_acc_multi_buffer", self.builder.get_unit_attr())
             if flatten:
@@ -1470,7 +1497,8 @@ class CodeGenerator(ast.NodeVisitor):
                 # Wrap the error in the callee with the location of the call.
                 if knobs.compilation.front_end_debugging:
                     raise
-                raise CompilationError(self.jit_fn.src, self.cur_node, None) from e
+                reason = e.error_message if isinstance(e, CompilationError) else str(e)
+                raise CompilationError(self.jit_fn.src, self.cur_node, reason) from e
 
             callee_ret_type = generator.ret_type
             self.function_ret_types[fn_name] = callee_ret_type
@@ -1861,10 +1889,13 @@ def ast_to_ttir(fn, src, context, options, codegen_fns, module_map, module=None)
     def apply_constexpr_types(argument, indices, value):
         index = indices.pop()
         if len(indices) == 0:
+            # TypedConst records the annotated scalar type (i32/i64/...), not a
+            # constexpr_type wrapping the wrapper object.
+            ty = (str_to_ty(value.dtype, None) if isinstance(value, TypedConst) else constexpr(value).type)
             if isinstance(argument, list):
-                argument[index] = constexpr(value).type
+                argument[index] = ty
             else:
-                argument.types[index] = constexpr(value).type
+                argument.types[index] = ty
         else:
             apply_constexpr_types(argument[index], indices, value)
 

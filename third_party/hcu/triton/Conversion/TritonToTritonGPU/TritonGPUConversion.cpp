@@ -93,7 +93,8 @@ TritonGPUConversionTarget::TritonGPUConversionTarget(
 #ifdef __TLE__
   // flagtree tle raw
   addDynamicallyLegalOp<triton::gpu::LocalAllocOp, triton::gpu::LocalStoreOp,
-                        triton::gpu::LocalLoadOp>(
+                        triton::gpu::LocalLoadOp,
+                        triton::gpu::AsyncCopyGlobalToLocalOp>(
       [&](Operation *op) { return isDynamicallyLegal(op, typeConverter); });
 #endif
   addDynamicallyLegalDialect<arith::ArithDialect, math::MathDialect,

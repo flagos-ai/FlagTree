@@ -43,7 +43,7 @@ non-default GCC installation; FlagTree performs no automatic GCC detection.
      - ``f6ded0be897e2878612dd903f7e8bb85448269e5``
      - Native frontend build; recorded in ``cmake/llvm-hash.txt``
    * - FLIR
-     - ``4ad96efad2f890c2b1d6135674775787d6c7f363``
+     - ``e64025a314eb1ef5549f1de21190d15e972cb504``
      - Pointer analysis and reusable lowering; pinned for EVAS in setup tools
    * - EVAS SDK
      - Bundled EVAS SDK release
