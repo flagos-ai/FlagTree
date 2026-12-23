@@ -31,10 +31,15 @@
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#ifdef __TLE__
+#include "tle/dialect/include/Transforms/TransformAttrs.h"
+#endif // __TLE__
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/EquivalenceClasses.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include <algorithm>
 #include <deque>
+#include <functional>
 #include <optional>
 
 namespace mlir::triton::gpu {
@@ -48,10 +53,37 @@ namespace mlir::triton::gpu {
 
 namespace {
 
-// Keep backend wait, slice, SQMMA and numeric-lowering contracts local.
+// Backend target markers and private attributes shared by the MThreads RLC
+// policies below.
+constexpr llvm::StringLiteral kMusaTargetPrefix = "musa:";
+constexpr llvm::StringLiteral kMusaArch31Target = "musa:31";
+constexpr llvm::StringLiteral kSingleWritebackMarker =
+    "musa.rlc.single_writeback";
+constexpr llvm::StringLiteral kTtContiguityAttrName = "tt.contiguity";
+constexpr llvm::StringLiteral kTtDivisibilityAttrName = "tt.divisibility";
+constexpr llvm::StringLiteral kTleMemoryEncodingAttrName =
+    "tle.memory_encoding";
+constexpr llvm::StringLiteral kTleResultEncodingAttrName =
+    "tle.result_encoding";
+constexpr llvm::StringLiteral kTleExplicitEncodingAttrName =
+    "tle.explicit_encoding";
+
+static bool hasMusaTarget(ModuleOp module) {
+  if (!module)
+    return false;
+  auto target = module->getAttrOfType<StringAttr>(AttrTargetName);
+  return target && target.getValue().starts_with(kMusaTargetPrefix);
+}
+
+static bool isMusaArch31Target(ModuleOp module) {
+  if (!module)
+    return false;
+  auto target = module->getAttrOfType<StringAttr>(AttrTargetName);
+  return target && target.getValue() == kMusaArch31Target;
+}
 
 // MThreads exposes its wait operations through a backend-local trait.
-static bool isPassthroughWaitLike(Operation *op) {
+static bool isPassthroughWaitLikeOp(Operation *op) {
   return op->hasTrait<OpTrait::PassthroughWaitLike>();
 }
 
@@ -482,9 +514,13 @@ static Attribute getWidenedLoopComputeLayout(arith::ExtFOp ext) {
   if (!loadEncoding)
     return {};
   unsigned dim = loadEncoding.getOrder()[0];
-  if (getContigPerThread(type)[dim] * 32 > kMaxWidenedFragmentBits ||
-      getContigPerThread(type.cloneWithEncoding(loadEncoding))[dim] * 32 <=
-          kMaxWidenedFragmentBits)
+  SmallVector<unsigned> resultContig = getContigPerThread(type);
+  SmallVector<unsigned> candidateContig =
+      getContigPerThread(type.cloneWithEncoding(loadEncoding));
+  if (dim >= resultContig.size() || dim >= candidateContig.size())
+    return {};
+  if (resultContig[dim] * 32 > kMaxWidenedFragmentBits ||
+      candidateContig[dim] * 32 <= kMaxWidenedFragmentBits)
     return {};
   for (Operation *user : ext->getUsers()) {
     auto mul = dyn_cast<arith::MulFOp>(user);
@@ -658,7 +694,7 @@ SmallVector<Value> LayoutPropagation::propagateToUsers(Value value,
       setEncoding({afterArg, result}, info, changed, user);
       continue;
     }
-    if (isPassthroughWaitLike(user)) {
+    if (isPassthroughWaitLikeOp(user)) {
       unsigned opIndex = use.getOperandNumber();
       Value result = user->getResult(opIndex);
       setEncoding(result, info, changed, user);
@@ -1733,7 +1769,7 @@ bool LayoutPropagation::commitProposal(const Proposal &proposal) {
 }
 
 static bool isBackwardPropagationBoundaryOp(Operation *op) {
-  return isLayoutAnchor(op) || isPassthroughWaitLike(op) ||
+  return isLayoutAnchor(op) || isPassthroughWaitLikeOp(op) ||
          isa<LoadOp, LocalLoadOp, AtomicRMWOp, AtomicCASOp,
              nvidia_gpu::TMEMLoadOp, DescriptorLoadOp, DescriptorGatherOp,
              ReduceOp, scf::ForOp, scf::WhileOp, scf::IfOp, ReshapeOp, TransOp,
@@ -2101,7 +2137,7 @@ static bool isSmallComponentForbiddenOp(Operation *op) {
     return true;
   if (auto load = dyn_cast<LoadOp>(op); load && load.getIsVolatile())
     return true;
-  return isPassthroughWaitLike(op) ||
+  return isPassthroughWaitLikeOp(op) ||
          isa<mlir::triton::DotOpInterface, AtomicRMWOp, AtomicCASOp,
              nvidia_gpu::TMEMLoadOp, DescriptorLoadOp, DescriptorGatherOp,
              DescriptorOpInterface, ReduceOp, ScanOp>(op);
@@ -2287,8 +2323,7 @@ static bool widensPastVectorAccess(ModuleAxisInfoAnalysis *axisInfo, Value ptr,
 static bool losesCoalescedScalarStorePairs(StoreOp store, Attribute encoding,
                                            ModuleAxisInfoAnalysis &axisInfo) {
   auto module = store->getParentOfType<ModuleOp>();
-  auto target = module->getAttrOfType<StringAttr>("ttg.target");
-  if (!target || target.getValue() != "musa:31")
+  if (!isMusaArch31Target(module))
     return false;
 
   Value ptr = store.getPtr();
@@ -2946,7 +2981,7 @@ collectUseTargets(OpOperand &use, Attribute enc,
     targets.push_back({whileOp->getResult(argIndex), enc});
     return;
   }
-  if (isPassthroughWaitLike(user)) {
+  if (isPassthroughWaitLikeOp(user)) {
     Value result = user->getResult(use.getOperandNumber());
     if (getTensorEncoding(result))
       targets.push_back({result, enc});
@@ -3019,7 +3054,7 @@ LayoutPropagation::getDefiningOpConversionCost(Value value,
 
   if (!(defOp->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
         defOp->hasTrait<OpTrait::Elementwise>() ||
-        isPassthroughWaitLike(defOp) ||
+        isPassthroughWaitLikeOp(defOp) ||
         isa<LoadOp, ReduceOp, ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp,
             GatherOp>(defOp)))
     return 0;
@@ -3986,7 +4021,7 @@ Operation *LayoutPropagation::rewriteOp(Operation *op) {
     }
   }
   if (op->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
-      op->hasTrait<OpTrait::Elementwise>() || isPassthroughWaitLike(op) ||
+      op->hasTrait<OpTrait::Elementwise>() || isPassthroughWaitLikeOp(op) ||
       isa<ReduceOp, ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp, GatherOp,
           ConvertLayoutOp>(op) ||
       (enableEnhance && isEncodingUniformPureOp(op))) {
@@ -5264,8 +5299,7 @@ bool backwardRematerialization(ModuleOp module, bool duplicableLoadRemat) {
   // by earlier rewrites are simply absent from the analysis and resolve
   // conservatively.
   std::optional<ModuleAxisInfoAnalysis> axisInfoAnalysis;
-  auto target = module->getAttrOfType<StringAttr>("ttg.target");
-  if (duplicableLoadRemat || (target && target.getValue().starts_with("musa:")))
+  if (duplicableLoadRemat || hasMusaTarget(module))
     axisInfoAnalysis.emplace(module);
   ModuleAxisInfoAnalysis *axisInfo =
       axisInfoAnalysis ? &*axisInfoAnalysis : nullptr;
@@ -5633,7 +5667,7 @@ static bool retagFirstPointwiseWriteback(ModuleOp module, FuncOp func) {
   Value splat = SplatOp::create(b, base.getLoc(), newPtrType, base.getSrc());
   Value address = AddPtrOp::create(b, ptr.getLoc(), newPtrType, splat, offset);
   auto before = BarrierOp::create(b, first.getLoc(), AddrSpace::GlobalRead);
-  before->setAttr("musa.rlc.single_writeback", b.getUnitAttr());
+  before->setAttr(kSingleWritebackMarker, b.getUnitAttr());
   first.getPtrMutable().assign(address);
   first.getValueMutable().assign(cvt.getSrc());
   first.getMaskMutable().assign(mask);
@@ -5648,10 +5682,9 @@ static bool retagFirstPointwiseWriteback(ModuleOp module, FuncOp func) {
 // mixed or explicit TLE layouts.
 static bool packReductionWritebackRows(FuncOp funcOp) {
   auto module = funcOp->getParentOfType<ModuleOp>();
-  auto target = module->getAttrOfType<StringAttr>("ttg.target");
   auto ctas = module->getAttrOfType<IntegerAttr>("ttg.num-ctas");
-  if (!target || target.getValue() != "musa:31" || !ctas ||
-      ctas.getInt() != 1 || !funcOp.getResultTypes().empty() ||
+  if (!isMusaArch31Target(module) || !ctas || ctas.getInt() != 1 ||
+      !funcOp.getResultTypes().empty() ||
       llvm::any_of(funcOp.getArgumentTypes(),
                    [](Type t) { return isa<RankedTensorType>(t); }))
     return false;
@@ -6095,8 +6128,7 @@ static void foldProvenSingleTileCounts(FuncOp func, bool writebackOnly) {
 // Express a contiguous register group's address once, ahead of store lowering.
 // For each iota element, keep the group base and add its register-local offset.
 static void factorContiguousStoreAddresses(ModuleOp module) {
-  auto target = module->getAttrOfType<StringAttr>(AttrTargetName);
-  if (!target || target.getValue() != "musa:31")
+  if (!isMusaArch31Target(module))
     return;
 
   std::optional<ModuleAxisInfoAnalysis> analysis;
@@ -6159,8 +6191,9 @@ static void factorContiguousStoreAddresses(ModuleOp module) {
     auto ptr = AddPtrOp::create(b, loc, type, base, low);
     // Both expressions denote the same pointer for every logical element.
     // Preserve the proved vector width across the factored pointer arithmetic.
-    ptr->setAttr("tt.contiguity", b.getI64IntegerAttr(facts->getContiguity(0)));
-    ptr->setAttr("tt.divisibility",
+    ptr->setAttr(kTtContiguityAttrName,
+                 b.getI64IntegerAttr(facts->getContiguity(0)));
+    ptr->setAttr(kTtDivisibilityAttrName,
                  b.getI64IntegerAttr(facts->getDivisibility(0)));
     store.getPtrMutable().assign(ptr);
   });
@@ -6221,11 +6254,11 @@ public:
       DenseSet<Operation *> foldedBySelectEncodings;
       auto checkPointerBridgeSink = [&](Operation *memOp, Value ptr,
                                         Value value, Value mask) {
-        if (memOp->hasAttr("tle.memory_encoding") ||
-            memOp->hasAttr("tle.result_encoding"))
+        if (memOp->hasAttr(kTleMemoryEncodingAttrName) ||
+            memOp->hasAttr(kTleResultEncodingAttrName))
           return;
         auto ptrCvt = ptr.getDefiningOp<ConvertLayoutOp>();
-        if (!ptrCvt || ptrCvt->hasAttr("tle.explicit_encoding") ||
+        if (!ptrCvt || ptrCvt->hasAttr(kTleExplicitEncodingAttrName) ||
             !ptrCvt.getResult().hasOneUse())
           return;
         auto srcPtrTy = dyn_cast<RankedTensorType>(ptrCvt.getSrc().getType());
@@ -6260,7 +6293,7 @@ public:
             cur = def->getOperand(0);
           }
           auto cvt = cur.getDefiningOp<ConvertLayoutOp>();
-          if (!cvt || cvt->hasAttr("tle.explicit_encoding") ||
+          if (!cvt || cvt->hasAttr(kTleExplicitEncodingAttrName) ||
               !cvt.getResult().hasOneUse())
             return false;
           auto cSrcTy = dyn_cast<RankedTensorType>(cvt.getSrc().getType());
@@ -6312,28 +6345,33 @@ public:
       dst->setAttrs(src->getAttrDictionary());
     };
 
-    ConvertStats preStats = measureEffectiveConverts(*preSnapshot);
-    ConvertStats onStats = measureEffectiveConverts(m);
-    if (onStats.count > 0) {
+    ConvertStats inputStats = measureEffectiveConverts(*preSnapshot);
+    ConvertStats enhancedStats = measureEffectiveConverts(m);
+    if (enhancedStats.count > 0) {
       // Keep an unmodified clone of the pass input to enforce strict
       // self-monotonicity: an invocation of RemoveLayoutConversions must never
       // emit more effective converts than its own input IR.
-      OwningOpRef<ModuleOp> origInput(cast<ModuleOp>((*preSnapshot)->clone()));
-      bool offOk = succeeded(runRlc(*preSnapshot, /*enhance=*/false));
-      ConvertStats offStats =
-          offOk ? measureEffectiveConverts(*preSnapshot) : preStats;
+      OwningOpRef<ModuleOp> originalInput(
+          cast<ModuleOp>((*preSnapshot)->clone()));
+      bool baselineSucceeded =
+          succeeded(runRlc(*preSnapshot, /*enhance=*/false));
+      ConvertStats baselineStats = baselineSucceeded
+                                       ? measureEffectiveConverts(*preSnapshot)
+                                       : inputStats;
       // Revert if effective convert count increased over baseline OFF or over
       // the pass's own input, or if pushing converts across a broadcast
       // inflated total/peak scratch volume (>2x total bytes and larger peak).
-      bool smemVolumeBlowup = offOk &&
-                              onStats.totalBytes > offStats.totalBytes * 2 &&
-                              onStats.maxBytes > offStats.maxBytes;
-      if ((offOk && (onStats.count > offStats.count || smemVolumeBlowup)) ||
-          onStats.count > preStats.count) {
-        if (offOk && offStats.count <= preStats.count)
+      bool scratchVolumeBlowup =
+          baselineSucceeded &&
+          enhancedStats.totalBytes > baselineStats.totalBytes * 2 &&
+          enhancedStats.maxBytes > baselineStats.maxBytes;
+      if ((baselineSucceeded && (enhancedStats.count > baselineStats.count ||
+                                 scratchVolumeBlowup)) ||
+          enhancedStats.count > inputStats.count) {
+        if (baselineSucceeded && baselineStats.count <= inputStats.count)
           restoreModule(m, *preSnapshot);
         else
-          restoreModule(m, *origInput);
+          restoreModule(m, *originalInput);
         return;
       }
     }
@@ -6341,8 +6379,7 @@ public:
   }
 
   bool trySingleWriteback(ModuleOp module) {
-    auto target = module->getAttrOfType<StringAttr>(AttrTargetName);
-    if (!target || target.getValue() != "musa:31" ||
+    if (!isMusaArch31Target(module) ||
         TritonGPUDialect::getNumCTAs(module) != 1 ||
         !llvm::hasSingleElement(module.getBody()->getOperations()))
       return false;
@@ -6352,7 +6389,7 @@ public:
     // The MUSA pipeline invokes RLC more than once. Keep the already selected
     // pair intact on later invocations of this pass.
     if (func.walk([](BarrierOp op) {
-              return op->hasAttr("musa.rlc.single_writeback")
+              return op->hasAttr(kSingleWritebackMarker)
                          ? WalkResult::interrupt()
                          : WalkResult::advance();
             })
@@ -6449,7 +6486,8 @@ public:
         });
       }
 #ifdef __TLE__
-      if (m->hasAttr("tle.enable_encoding_rematerialization")) {
+      if (m->hasAttr(
+              ::mlir::triton::tle::kTleEnableEncodingRematerializationAttr)) {
         changed |= retargetTleSqmmaStores(m);
         if (failed(cleanupConvertOps(m)))
           return failure();
