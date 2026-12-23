@@ -753,11 +753,11 @@ class HcuPlatform(_MhcBase, _rs.HcuPlatform):
         return min(grid, comm.nchannels), grid
 
     @triton.jit(do_not_specialize=[
-        "x_addr", "res_addr", "num_tokens", "chunk", "slot_bytes", "par_off", "rank", "nchan", "fbase", "max_spin",
+        "x_addr", "res_addr", "num_tokens", "chunk", "slot_bytes", "rank", "nchan", "fbase", "max_spin",
     ])
     def rs_mhc_post_ring_kernel(
         x_addr, res_addr, post_ptr, comb_ptr, data_addrs, flag_ptrs, order_ptr, pos_ptr, err_ptr,
-        num_tokens, chunk, slot_bytes, par_off, rank, nchan, fbase, max_spin,
+        num_tokens, chunk, slot_bytes, rank, nchan, fbase, max_spin,
         WORLD: tl.constexpr, H: tl.constexpr, V: tl.constexpr, NT: tl.constexpr, BM: tl.constexpr,
         D_ONLY: tl.constexpr = False,
     ):
@@ -774,8 +774,8 @@ class HcuPlatform(_MhcBase, _rs.HcuPlatform):
         next = tl.load(ring + (p + 1) % WORLD)
         my_flag = tl.load(flag_ptrs + rank).to(tl.pointer_type(tl.int32)) + pid
         succ_flag = tl.load(flag_ptrs + next).to(tl.pointer_type(tl.int32)) + pid
-        mine = tl.load(data_addrs + rank) + par_off.to(tl.int64)
-        nxt = tl.load(data_addrs + next) + par_off.to(tl.int64)
+        mine = tl.load(data_addrs + rank)
+        nxt = tl.load(data_addrs + next)
 
         # RS step 0: my partial sums of chunk order[p - 1] -> succ slot 0
         k = tl.load(ring + (p + WORLD - 1) % WORLD)
@@ -833,12 +833,12 @@ class HcuPlatform(_MhcBase, _rs.HcuPlatform):
                     fbase, max_spin, pid, G, lane, WORLD, H, V, NT, BM)
 
     @triton.jit(do_not_specialize=[
-        "res_addr", "w_addr", "out_addr", "num_tokens", "chunk", "slot_bytes", "par_off", "rank", "nchan",
+        "res_addr", "w_addr", "out_addr", "num_tokens", "chunk", "slot_bytes", "rank", "nchan",
         "rms_eps", "pre_eps", "sk_eps", "post_mult", "norm_eps", "fbase", "max_spin",
     ])
     def mhc_pre_norm_ag_ring_kernel(
         res_addr, w_addr, out_addr, post_ptr, comb_ptr, mix_ptr, sq_ptr, scale_ptr, base_ptr, dump_ptr, pre_ptr,
-        data_addrs, flag_ptrs, order_ptr, pos_ptr, err_ptr, num_tokens, chunk, slot_bytes, par_off, rank, nchan,
+        data_addrs, flag_ptrs, order_ptr, pos_ptr, err_ptr, num_tokens, chunk, slot_bytes, rank, nchan,
         rms_eps, pre_eps, sk_eps, post_mult, norm_eps, fbase, max_spin,
         WORLD: tl.constexpr, H: tl.constexpr, V: tl.constexpr, NT: tl.constexpr, BM: tl.constexpr,
         SPLITS: tl.constexpr, REPEAT: tl.constexpr, DUMP: tl.constexpr,
@@ -855,8 +855,8 @@ class HcuPlatform(_MhcBase, _rs.HcuPlatform):
         next = tl.load(ring + (p + 1) % WORLD)
         my_flag = tl.load(flag_ptrs + rank).to(tl.pointer_type(tl.int32)) + pid
         succ_flag = tl.load(flag_ptrs + next).to(tl.pointer_type(tl.int32)) + pid
-        mine = tl.load(data_addrs + rank) + par_off.to(tl.int64)
-        nxt = tl.load(data_addrs + next) + par_off.to(tl.int64)
+        mine = tl.load(data_addrs + rank)
+        nxt = tl.load(data_addrs + next)
         mb = tl.minimum(rank * chunk, num_tokens)
         mn = tl.minimum((rank + 1) * chunk, num_tokens) - mb
         ag = nxt + (WORLD - 1) * sb
@@ -964,7 +964,7 @@ class _RingComm:
         self.pos = torch.tensor([r.index(self.rank) for r in order], dtype=torch.int32, device=self.device)
         self.err = torch.zeros(1, dtype=torch.int32, device=self.device)
 
-        # Both parities followed by one flag per pid, in a single IPC allocation.
+        # One flag per pid follows the data slots in the same IPC allocation.
         rt = self.platform
         rt.load_runtime()
         with rt.api.device(self.device):
@@ -994,10 +994,10 @@ class _RingComm:
         self.closed = False
 
     def _next_call(self, signals):
-        parity, base = self._seq & 1, _rs._wrap_i32(self._signals)
+        base = _rs._wrap_i32(self._signals)
         self._seq += 1
         self._signals += signals
-        return parity, base
+        return base
 
     def row_range(self, num_tokens):
         return row_range(num_tokens, self.world_size, self.rank)
@@ -1030,8 +1030,8 @@ def pad_fn(fn: torch.Tensor) -> torch.Tensor:
 class fused_rs_mhc_prenorm_big_ag(_RingComm):
     """IPC buffers and platform-specific mHC launcher for one TP group.
 
-    max_tokens: largest T of a call, sizes the data buffer: 2 parities x (2W - 2) slots of
-    ceil(max_tokens / W) rows of H bf16. For a subgroup pass rings in TP rank order.
+    max_tokens: largest T of a call. Each slot holds ceil(max_tokens / W) rows of H bf16.
+    Use one stream and the same collective order on all ranks. For a subgroup pass rings in TP rank order.
     """
 
     def __init__(
@@ -1106,7 +1106,11 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
             else:
                 rings = [list(range(W))]
         self.slot_elems = (max_tokens + W - 1) // W * H
-        data_bytes = 2 * (2 * W - 2) * self.slot_elems * 2
+        # With full RS then AG, completing either phase implies every peer entered it
+        # and consumed the previous phase. Keep RS and AG slots disjoint.
+        data_bytes = (2 * W - 2) * self.slot_elems * 2
+        if isinstance(self.platform, PpuPlatform):
+            data_bytes *= 2
         if nchannels is None:
             nchannels = self.platform.default_nchannels(rings)
         self._setup(group, device, data_bytes, cpu_group, rings, nchannels, max_spin)
@@ -1169,7 +1173,7 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
             raise ValueError("x, residual, weight and output require 16-byte alignment")
         with self.platform.api.device(x.device):
             if self.platform.api.is_current_stream_capturing():
-                raise RuntimeError("IPC ring flags and parity require eager execution")
+                raise RuntimeError("IPC ring signals require eager execution")
             b, e = self.row_range(T)
             rows = e - b
             gemm, mix, sq = self._prepare_three_stage(max(1, rows))
@@ -1190,10 +1194,10 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
         W, H = self.world_size, self.hidden_size
         nchan, grid = self.launch_shape(T)
         # RS and AG share one epoch and one stripe-to-peer map, including empty stripes.
-        parity, fbase = self._next_call(2 * W - 2)
+        fbase = self._next_call(2 * W - 2)
         slot = self.slot_elems * 2
         ipc = (self.data_addrs, self.flag_ptrs, self.order, self.pos, self.err,
-               T, triton.cdiv(T, W), slot, parity * (2 * W - 2) * slot, self.rank, nchan)
+               T, triton.cdiv(T, W), slot, self.rank, nchan)
         tile = dict(WORLD=W, H=H, V=self.num_warps * self.platform.warp_size,
                     NT=self.nt, BM=self.block_m, num_warps=self.num_warps)
         return grid, ipc, tile, fbase
@@ -1217,8 +1221,9 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
         with self.platform.api.device(x.device):
             capturing = getattr(self.platform.api, "is_current_stream_capturing", None)
             if capturing is not None and capturing():
-                raise RuntimeError("IPC ring flags and parity require eager execution")
-            parity, fbase = self._next_call(2 * W - 2)
+                raise RuntimeError("IPC ring signals require eager execution")
+            parity = self._seq & 1
+            fbase = self._next_call(2 * W - 2)
             self.last_kernel = self.kernel[(grid,)](
                 x.data_ptr(), res.data_ptr(), w.data_ptr(), out.data_ptr(),
                 res, post, comb, fn, scale, base, dump, self.pre_buf,
@@ -1258,7 +1263,7 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
                 raise ValueError("x and output require 16-byte alignment")
             with self.platform.api.device(x.device):
                 if self.platform.api.is_current_stream_capturing():
-                    raise RuntimeError("IPC ring flags and parity require eager execution")
+                    raise RuntimeError("IPC ring signals require eager execution")
                 grid, ipc, tile, fbase = self._hcu_launch_args(x.shape[0])
                 self.last_kernel = self.rs_post[(grid,)](
                     x.data_ptr(), out.data_ptr(), None, None, *ipc, fbase, self.max_spin, D_ONLY=True, **tile,
