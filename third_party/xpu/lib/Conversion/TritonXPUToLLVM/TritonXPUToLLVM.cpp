@@ -6,6 +6,7 @@
 // DLTI: pulled in by the `triton_xpu.raw` payload import (see Passes.td).
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
+#include "triton/Conversion/TritonXPUToLLVM/AssertOpToLLVM.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Conversion/TritonXPUToLLVM/FlagCxOpToLLVM/FlagCxOpToLLVM.h"
 #include "PatternTritonXPUOpToLLVM.h"
@@ -58,8 +59,9 @@ struct ConvertTritonXPUToLLVM
   using ConvertTritonXPUToLLVMBase::ConvertTritonXPUToLLVMBase;
 
   ConvertTritonXPUToLLVM(uint32_t xpu_arch, uint32_t buffer_size,
-                         bool isUseMaskZero)
-      : ConvertTritonXPUToLLVMBase({xpu_arch, buffer_size, isUseMaskZero}) {}
+                         bool isUseMaskZero, bool assertBarrier)
+      : ConvertTritonXPUToLLVMBase(
+            {xpu_arch, buffer_size, isUseMaskZero, assertBarrier}) {}
 
   void runOnOperation() override {
     MLIRContext *context = &getContext();
@@ -227,8 +229,8 @@ struct ConvertTritonXPUToLLVM
                                                     xpuBenefit);
     mlir::triton::populateViewOpToLLVMPatterns(typeConverter, patterns,
                                                benefit);
-    mlir::triton::populateAssertOpToLLVMPattern(typeConverter, patterns,
-                                                targetInfo, benefit);
+    mlir::triton::xpu::populateAssertOpToLLVMPattern(
+        typeConverter, patterns, targetInfo, benefit, assertBarrier);
     // mlir::triton::populateMemoryOpToLLVMPattern(typeConverter, targetInfo,
     //                                             patterns, benefit);
     mlir::triton::xpu::populateMakeRangeOpToLLVMPattern(
@@ -361,9 +363,9 @@ std::unique_ptr<OperationPass<ModuleOp>> createConvertTritonXPUToLLVMPass() {
 
 std::unique_ptr<OperationPass<ModuleOp>>
 createConvertTritonXPUToLLVMPass(uint32_t xpu_arch, uint32_t buffer_size,
-                                 bool isUseMaskZero) {
+                                 bool isUseMaskZero, bool assertBarrier) {
   return std::make_unique<ConvertTritonXPUToLLVM>(xpu_arch, buffer_size,
-                                                  isUseMaskZero);
+                                                  isUseMaskZero, assertBarrier);
 }
 
 } // namespace triton

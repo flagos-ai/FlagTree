@@ -1,9 +1,13 @@
 #include "PatternTritonXPUOpToLLVM.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Conversion/TritonXPUToLLVM/LegacyLLVMHelpers.h" // LLVM22 dragon-style macros for XPU only
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Tools/Sys/GetEnv.hpp"
+#include <algorithm>
+#include <climits>
 #include <cstdlib>
+#include <numeric>
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -372,8 +376,8 @@ struct LoadStoreConversionBase {
   //     fence still race and HW-fault with "sm rdwr conflict").
   void emitPartitionedGM2SM(Location loc, ConversionPatternRewriter &rewriter,
                             MLIRContext *ctx, Operation *op, Value gmBase,
-                            Value smBase, Value elemCount,
-                            Value elemBytes) const {
+                            Value smBase, Value elemCount, Value elemBytes,
+                            bool emitSync = true) const {
     unsigned physCores = getPhysCoresPerCluster(op);
     assert(physCores > 0 && "cluster core count must be positive");
     Value chunk = sdiv(add(elemCount, i32_val((int32_t)(physCores - 1))),
@@ -386,8 +390,10 @@ struct LoadStoreConversionBase {
     Value srcPtrC = gep(ptr_ty(ctx, 1), i8_ty, gmBase, startBytes64);
     Value smDstC = gep(ptr_ty(ctx, 2), i8_ty, smBase, startBytes);
 
-    createMfenceOp(rewriter, loc, 7);
-    xpu_barrier();
+    if (emitSync) {
+      createMfenceOp(rewriter, loc, 7);
+      xpu_barrier();
+    }
 
     Block *currentBlock = rewriter.getInsertionBlock();
     Block *afterBlock =
@@ -401,8 +407,10 @@ struct LoadStoreConversionBase {
     rewriter.create<LLVM::BrOp>(loc, afterBlock);
 
     rewriter.setInsertionPointToStart(afterBlock);
-    createMfenceOp(rewriter, loc, 7);
-    xpu_barrier();
+    if (emitSync) {
+      createMfenceOp(rewriter, loc, 7);
+      xpu_barrier();
+    }
   }
 
   // One SM->GM writeback, cut into CACHE-LINE-SIZED chunks: worker core `w`
@@ -1045,63 +1053,110 @@ struct LoadStoreConversionBase {
     }
   }
 
+  /* ******* LocallyContinuous, every run read from its first lane
+   * *****************************************/
+  // The copy of a LocallyContinuous gm2lm that carries the attribute
+  // restartAlign (ScalarAnalysis): a gather whose row number is read through
+  // a mask that leaves masked-off lanes without their row number. Like
+  // lowerLocallyContinuousUnfixedStride it copies run by run, but every run
+  // is located from its first lane. With a suffix length the first lane of a
+  // run is live whenever the run has a live lane, and a live lane carries its
+  // own address, so no live lane is read from the address of a masked-off
+  // lane. A run without a live lane sends no DMA. Without a suffix length
+  // every lane is read and each run is copied whole.
+  //
+  // The first run of a core ends at lane `tailLen`. `restartAlign` is the
+  // distance in lanes between the points where a run can restart inside a
+  // core, so `tailLen` is one of restartAlign, 2 * restartAlign, ..., up to
+  // the run length, or up to the lanes of a core when the core holds only
+  // part of the run. The first lane of the run after the first is `tailLen`,
+  // of the one after that `tailLen + rowLen`, and so on. Its address is
+  // selected from the lanes that can be it.
+  void lowerLocallyContinuousLiveRuns(Operation *op, Location loc,
+                                      ConversionPatternRewriter &rewriter,
+                                      int64_t _rowLen, int64_t _bufLen,
+                                      int64_t _elemBytes, Value llGMPtr,
+                                      Value llLMPtr, Value llLen,
+                                      Value offsetBytes,
+                                      int64_t restartAlign) const {
+    MLIRContext *ctx = rewriter.getContext();
+    auto llGMPtrs = unpackLLElements(loc, llGMPtr, rewriter);
+    auto llLMPtrs = unpackLLElements(loc, llLMPtr, rewriter);
+    Value gmFrontPtr = llGMPtrs.front();
+    Value lmPtr = llLMPtrs.front();
+
+    auto zeroOp = findDefOpBwd<LLVM::GEPOp>(gmFrontPtr);
+    Value zeroPtr = cast<LLVM::GEPOp>(zeroOp).getBase();
+    Value zeroPtrInt = ptrtoint(i64_ty, zeroPtr);
+    Value gmFrontPtrInt = ptrtoint(i64_ty, gmFrontPtr);
+
+    Value rowLen = i64_val(_rowLen);
+    Value bufLen = i64_val(_bufLen);
+    Value elemBytes = i64_val(_elemBytes);
+    Value zero = i64_val(0);
+    // The suffix length, or an empty value when every lane is read.
+    Value len;
+    if (llLen)
+      len = llLen.getType().isInteger(64) ? llLen : sext(i64_ty, llLen);
+
+    // Number of lanes of the first run of the core, with the floor modulo
+    // the file uses for negative offsets.
+    Value gmFrontOffset = sdiv(sub(gmFrontPtrInt, zeroPtrInt), elemBytes);
+    Value rem = srem(gmFrontOffset, rowLen);
+    Value floorMod = select(icmp_slt(rem, zero), add(rem, rowLen), rem);
+    Value tailLen = smin(sub(rowLen, floorMod), bufLen);
+
+    auto emitRun = [&](Value gmStart, Value start, Value count) {
+      Value live = smax(count, zero);
+      if (len)
+        live = smin(smax(sub(len, start), zero), live);
+      Value bytes = trunc(i32_ty, mul(live, elemBytes));
+      Value lmOffsetBytes = mul(start, elemBytes);
+      Value lmStart = gep(ptr_ty(ctx, 0), i8_ty, lmPtr, lmOffsetBytes);
+      createGuardedGM2LMOp(rewriter, ctx, loc, gmStart, lmStart, offsetBytes,
+                           bytes);
+    };
+
+    emitRun(gmFrontPtr, zero, tailLen);
+
+    // The lanes that can be the first lane of the run after the first one.
+    // `tailLen` is at most the shorter of the run length and the lanes of a
+    // core, so the lanes farther than that cannot be the first lane of a run.
+    int64_t _rowNum = _bufLen / _rowLen;
+    int64_t numCandidates = std::min(_rowLen, _bufLen) / restartAlign;
+    SmallVector<Value> isCandidate;
+    for (int64_t j = 1; j <= numCandidates; ++j)
+      isCandidate.push_back(icmp_eq(tailLen, i64_val(j * restartAlign)));
+
+    // The address of the first lane of the run `k` places after the first
+    // one, `k` counted from 0.
+    auto firstLane = [&](int64_t k) -> Value {
+      Value result = gmFrontPtr;
+      for (int64_t j = numCandidates; j >= 1; --j) {
+        int64_t lane = j * restartAlign + k * _rowLen;
+        if (lane >= _bufLen)
+          continue; // the run does not reach into this core
+        result = select(isCandidate[j - 1], llGMPtrs[lane], result);
+      }
+      return result;
+    };
+
+    for (int64_t k = 0; k <= _rowNum; ++k) {
+      Value start = add(tailLen, i64_val(k * _rowLen));
+      // A run is rowLen lanes long, or as long as the core holds of it.
+      Value count = smin(rowLen, sub(bufLen, start));
+      emitRun(firstLane(k), start, count);
+    }
+  }
+
   /* ******************************** with mask zero
    * *****************************************/
   void lowerLocallyContinuousUnfixedStrideMask(
       Operation *op, Location loc, ConversionPatternRewriter &rewriter,
       int64_t _rowLen, int64_t _bufLen, int64_t _elemBytes, Value llGMPtr,
       Value llLMPtr, Value llMask, Value llLen, Value offsetBytes,
-      MemCpyType memCpyType, Block *oldBlock, Block *newBlock) const {
-    // clang-format off
-    /* *****************************************************************************
-    def getStartPtr(gmPtr, zeroPtr, rowLen, elemBytes):
-        offset = (gmPtr - zeroPtr) / elemBytes
-        startOffsetBytes = (offset / rowLen) * rowLen * elemBytes
-        return zeroPtr + startOffsetBytes
-
-    _rowMaxTail = _bufLen % _rowLen
-    _rowNum = _bufLen / _rowLen
-    rowBytes = rowLen * elemBytes
-    tailLen = min(rowLen - (gmPtr.front() - zeroPtr) / elemBytes % rowLen, bufLen)
-    if _rowMaxTail == 0:
-      for i in range(_rowNum):
-        gmStartPtr = llGMPtrs[i * _rowLen]
-        lmOffsetBytes = (i * _rowLen) * elemBytes
-        lmStartPtr = lmPtr + lmOffsetBytes;
-        gm2lm(gmStartPtr, lmStartPtr, remainBytes)
-    else:
-      if 0 < tailLen < rowMaxTail:
-        gm2lm(gmPtr.front(), lmPtr, tailBytes)
-        for i in range(_rowNum):
-          gmStartPtr = getStartPtr(gmPtr[_rowMaxTail+i*_rowLen], zeroPtr, rowLen, elemBytes)
-          lmOffsetBytes = (tailLen + i * rowLen) * elemBytes
-          lmStartPtr = lmPtr + lmOffsetBytes
-          gm2lm(gmStartPtr, lmStartPtr, rowBytes)
-        gmStartPtr = getStartPtr(gmPtr.back(), zeroPtr, rowLen, elemBytes)
-        offset = tailLen + rowNum * rowLen
-        lmOffsetBytes = offset * elemBytes
-        lmStartPtr = lmPtr + lmOffsetBytes
-        remainBytes = (bufLen - offset) * elemBytes
-        gm2lm(gmStartPtr, lmStartPtr, remainBytes)
-      else:
-          gm2lm(gmPtr.front(), lmPtr, tailBytes)
-          if _rowNum >= 1:
-            for i in range(_rowNum-1):
-              gmPtr1 = gmPtr[_rowMaxTail+i*_rowLen]
-              gmPtr2 = gmPtr[_rowMaxTail+(i+1)*_rowLen]
-              gmPtr = select(tailLen == rowMaxTail, gmPtr1, gmPtr2)
-              gmStartPtr = getStartPtr(gmPtr[_rowMaxTail+(i+1)*_rowLen], zeroPtr, rowLen, elemBytes)
-              lmOffsetBytes = (tailLen + i * rowLen) * elemBytes
-              lmStartPtr = lmPtr + lmOffsetBytes
-              gm2lm(gmStartPtr, lmStartPtr, rowBytes)
-            gmStartPtr = getStartPtr(gmPtr.back(), zeroPtr, rowLen, elemBytes)
-            offset = tailLen + (rowNum - 1) * rowLen
-            lmOffsetBytes = offset * elemBytes
-            lmStartPtr = lmPtr + lmOffsetBytes
-            remainBytes = (bufLen - offset) * elemBytes
-            gm2lm(gmStartPtr, lmStartPtr, remainBytes)
-    ********************************************************************************/
-    // clang-format on
+      MemCpyType memCpyType, Block *oldBlock, Block *newBlock,
+      int64_t _rowStride = -1) const {
     MLIRContext *ctx = rewriter.getContext();
 
     auto llGMPtrs = unpackLLElements(loc, llGMPtr, rewriter);
@@ -1120,152 +1175,119 @@ struct LoadStoreConversionBase {
     Value lmPtr = llLMPtrs.front();
 
     auto zeroOp = findDefOpBwd<LLVM::GEPOp>(gmFrontPtr);
-    Value zeroPtr = cast<LLVM::GEPOp>(zeroOp).getBase();
-    Value zeroPtrInt = ptrtoint(i64_ty, zeroPtr);
-    Value gmFrontPtrInt = ptrtoint(i64_ty, gmFrontPtr);
+    bool canSegment = zeroOp && (_rowStride == -1 || _rowStride >= _rowLen);
 
-    int64_t _rowNum = _bufLen / _rowLen;
-    int64_t _rowMaxTail = _rowNum > 0 ? _bufLen % _rowLen : _bufLen - 1;
-    Value rowMaxTail = i64_val(_rowMaxTail);
-    Value rowNum = i64_val(_rowNum);
+    rewriter.setInsertionPointToEnd(oldBlock);
     Value rowLen = i64_val(_rowLen);
     Value bufLen = i64_val(_bufLen);
     Value elemBytes = i64_val(_elemBytes);
+    Value zero = i64_val(0);
 
-    if (_rowMaxTail == 0) {
-      // GM2LM/LM2GM Row Data
-      for (int64_t i = 0; i < _rowNum; ++i) {
-        Value gmStartPtr = llGMPtrs[i * _rowLen];
-        Value lmOffsetBytes = mul(i64_val(i * _rowLen), elemBytes);
-        Value lmStartPtr = gep(ptr_ty(ctx, 0), i8_ty, lmPtr, lmOffsetBytes);
-        Value mask = llMask ? llMasks[i * _rowLen] : Value();
-        Value len = llLen ? llLens[i * _rowLen] : Value();
-        Value readBytes = getReadBytes(rewriter, ctx, loc, rowLen, llMask,
-                                       llLen, mask, len, elemBytes);
-        createMemOp(rewriter, ctx, loc, gmStartPtr, lmStartPtr, offsetBytes,
-                    readBytes, memCpyType);
+    // Check the actual predicate: address geometry does not prove that masks
+    // are a prefix or that lengths decrease by one per logical lane.
+    Value baseLen = bufLen;
+    Value prefix;
+    if (llLen) {
+      baseLen = llLens.front();
+      unsigned bits = baseLen.getType().getIntOrFloatBitWidth();
+      prefix = icmp_sge(baseLen, int_val(bits, 0));
+      for (int64_t i = 0; i < _bufLen; ++i) {
+        Value expected = sub(baseLen, int_val(bits, i));
+        prefix = and_(prefix, icmp_eq(llLens[i], expected));
+        if (llMask)
+          prefix = and_(prefix, icmp_eq(llMasks[i],
+                                        icmp_sgt(expected, int_val(bits, 0))));
       }
-    } else {
-      Value gmFrontOffset = sdiv(sub(gmFrontPtrInt, zeroPtrInt), elemBytes);
-      Value rawRem = srem(gmFrontOffset, rowLen);
-      Value floorMod =
-          select(icmp_slt(rawRem, i64_val(0)), add(rawRem, rowLen), rawRem);
-      Value tailLen = smin(sub(rowLen, floorMod), bufLen);
-
-      Block *thenBB = rewriter.createBlock(newBlock);
-      Block *elseBB = rewriter.createBlock(newBlock);
-      Block *mfenceBB = rewriter.createBlock(newBlock);
-      rewriter.setInsertionPointToEnd(oldBlock);
-
-      Value condTailSgt = icmp_sgt(tailLen, i64_val(0));
-      Value condTailSlt = icmp_slt(tailLen, rowMaxTail);
-      Value condTailDiff = and_(condTailSgt, condTailSlt);
-      rewriter.create<LLVM::CondBrOp>(loc, condTailDiff, thenBB, elseBB);
-      // 1. ThenBB
-      {
-        rewriter.setInsertionPointToEnd(thenBB);
-        // 1.1 GM2LM/LM2GM Tail Data
-        Value mask = llMask ? llMasks[0] : Value();
-        Value len = llLen ? llLens[0] : Value();
-        Value readBytes = getReadBytes(rewriter, ctx, loc, tailLen, llMask,
-                                       llLen, mask, len, elemBytes);
-        createMemOp(rewriter, ctx, loc, gmFrontPtr, lmPtr, offsetBytes,
-                    readBytes, memCpyType);
-        // 1.2 GM2LM/LM2GM Row Data
-        for (int64_t i = 0; i < _rowNum; ++i) {
-          Value gmPtr = llGMPtrs[_rowMaxTail + i * _rowLen];
-          Value gmStartPtr = getStartPtr(rewriter, ctx, loc, gmPtr, zeroPtr,
-                                         rowLen, elemBytes);
-          Value lmOffsetBytes =
-              mul(add(tailLen, i64_val(i * _rowLen)), elemBytes);
-          Value lmStartPtr = gep(ptr_ty(ctx, 0), i8_ty, lmPtr, lmOffsetBytes);
-          mask = llMask ? llMasks[_rowMaxTail + i * _rowLen] : Value();
-          len = llLen ? llLens[_rowMaxTail + i * _rowLen] : Value();
-          readBytes = getReadBytes(rewriter, ctx, loc, rowLen, llMask, llLen,
-                                   mask, len, elemBytes);
-          createMemOp(rewriter, ctx, loc, gmStartPtr, lmStartPtr, offsetBytes,
-                      readBytes, memCpyType);
-        }
-        // 1.3 GM2LM/LM2GM Remain Data
-        Value gmPtr = llGMPtrs.back();
-        Value gmStartPtr =
-            getStartPtr(rewriter, ctx, loc, gmPtr, zeroPtr, rowLen, elemBytes);
-        Value offset = add(tailLen, i64_val(_rowNum * _rowLen));
-        Value lmOffsetBytes = mul(offset, elemBytes);
-        Value lmStartPtr = gep(ptr_ty(ctx, 0), i8_ty, lmPtr, lmOffsetBytes);
-        Value remainLen = sub(bufLen, offset);
-        mask = llMask ? llMasks[_rowMaxTail + _rowNum * _rowLen] : Value();
-        len = llLen ? llLens[_rowMaxTail + _rowNum * _rowLen] : Value();
-        readBytes = getReadBytes(rewriter, ctx, loc, remainLen, llMask, llLen,
-                                 mask, len, elemBytes);
-        createMemOp(rewriter, ctx, loc, gmStartPtr, lmStartPtr, offsetBytes,
-                    readBytes, memCpyType);
-
-        rewriter.create<LLVM::BrOp>(loc, ValueRange{},
-                                    mfenceBB); // Jump to mfenceBB
-      }
-
-      // 2. elseBB
-      {
-        rewriter.setInsertionPointToEnd(elseBB);
-        // 1.1 GM2LM/LM2GM Tail Data
-        Value tailLen = mul(tailLen, elemBytes);
-        Value mask = llMask ? llMasks[0] : Value();
-        Value len = llLen ? llLens[0] : Value();
-        Value readBytes = getReadBytes(rewriter, ctx, loc, tailLen, llMask,
-                                       llLen, mask, len, elemBytes);
-        createMemOp(rewriter, ctx, loc, gmFrontPtr, lmPtr, offsetBytes,
-                    readBytes, memCpyType);
-        if (_rowNum >= 1) {
-          // 1.2 GM2LM/LM2GM Row Data
-          Value gmCond = icmp_eq(tailLen, rowMaxTail);
-          for (int64_t i = 0; i < _rowNum - 1; ++i) {
-            Value gmPtr1 = llGMPtrs[_rowMaxTail + i * _rowLen];
-            Value gmPtr2 = llGMPtrs[_rowMaxTail + (i + 1) * _rowLen];
-            Value gmPtr = select(gmCond, gmPtr1, gmPtr2);
-            Value gmStartPtr = getStartPtr(rewriter, ctx, loc, gmPtr, zeroPtr,
-                                           rowLen, elemBytes);
-            Value lmOffsetBytes =
-                mul(add(tailLen, i64_val(i * _rowLen)), elemBytes);
-            Value lmStartPtr = gep(ptr_ty(ctx, 0), i8_ty, lmPtr, lmOffsetBytes);
-
-            Value mask1 = llMask ? llMasks[_rowMaxTail + i * _rowLen] : Value();
-            Value mask2 =
-                llMask ? llMasks[_rowMaxTail + (i + 1) * _rowLen] : Value();
-            mask = llMask ? select(gmCond, mask1, mask2) : Value();
-
-            Value len1 = llLen ? llLens[_rowMaxTail + i * _rowLen] : Value();
-            Value len2 =
-                llLen ? llLens[_rowMaxTail + (i + 1) * _rowLen] : Value();
-            len = llLen ? select(gmCond, len1, len2) : Value();
-            readBytes = getReadBytes(rewriter, ctx, loc, rowLen, llMask, llLen,
-                                     mask, len, elemBytes);
-            createMemOp(rewriter, ctx, loc, gmStartPtr, lmStartPtr, offsetBytes,
-                        readBytes, memCpyType);
-          }
-          // 1.3 GM2LM/LM2GM Remain Data
-          Value gmPtr = llGMPtrs.back();
-          Value gmStartPtr = getStartPtr(rewriter, ctx, loc, gmPtr, zeroPtr,
-                                         rowLen, elemBytes);
-          Value offset = add(tailLen, i64_val((_rowNum - 1) * _rowLen));
-          Value lmOffsetBytes = mul(offset, elemBytes);
-          Value lmStartPtr = gep(ptr_ty(ctx, 0), i8_ty, lmPtr, lmOffsetBytes);
-          Value remainLen = sub(bufLen, offset);
-          mask = llMask ? llMasks[(_rowNum - 1) * _rowLen] : Value();
-          len = llLen ? llLens[(_rowNum - 1) * _rowLen] : Value();
-          readBytes = getReadBytes(rewriter, ctx, loc, remainLen, llMask, llLen,
-                                   mask, len, elemBytes);
-          createMemOp(rewriter, ctx, loc, gmStartPtr, lmStartPtr, offsetBytes,
-                      readBytes, memCpyType);
-        }
-
-        rewriter.create<LLVM::BrOp>(loc, ValueRange{},
-                                    mfenceBB); // Jump to mfenceBB
-      }
-
-      // 3. mefenceBB
-      rewriter.setInsertionPointToEnd(mfenceBB);
+      if (bits < 64)
+        baseLen = sext(i64_ty, baseLen);
     }
+
+    Block *exitBB = rewriter.createBlock(newBlock);
+    Block *fastBB = nullptr;
+    Block *laneBB = nullptr;
+    if (llLen && canSegment) {
+      fastBB = rewriter.createBlock(exitBB);
+      laneBB = rewriter.createBlock(exitBB);
+      rewriter.setInsertionPointToEnd(oldBlock);
+      rewriter.create<LLVM::CondBrOp>(loc, prefix, fastBB, laneBB);
+    } else if (llMask || llLen || !canSegment) {
+      laneBB = oldBlock;
+    } else {
+      fastBB = oldBlock;
+    }
+
+    auto emitDma = [&](Value gmStart, Value lmStart, Value bytes) {
+      // This helper owns its continuation blocks, so guards can chain here.
+      emitGuardedDma(rewriter, loc,
+                     getNonZeroBytesCondOrNull(rewriter, loc, bytes), [&] {
+                       createMemOp(rewriter, ctx, loc, gmStart, lmStart,
+                                   offsetBytes, bytes, memCpyType);
+                     });
+    };
+
+    if (fastBB) {
+      rewriter.setInsertionPointToEnd(fastBB);
+      Value zeroPtr = zeroOp.getBase();
+      Value zeroPtrInt = ptrtoint(i64_ty, zeroPtr);
+      Value period = i64_val(_rowStride == -1 ? _rowLen : _rowStride);
+      auto floorMod = [&](Value offset) -> Value {
+        Value rem = srem(offset, period);
+        return select(icmp_slt(rem, zero), add(rem, period), rem);
+      };
+      auto getRowStart = [&](Value gmPtr) -> Value {
+        Value gmPtrInt = ptrtoint(i64_ty, gmPtr);
+        Value offset = sdiv(sub(gmPtrInt, zeroPtrInt), elemBytes);
+        Value rowStart = sub(offset, floorMod(offset));
+        Value byteOffset = mul(rowStart, elemBytes);
+        return gep(ptr_ty(ctx, 1), i8_ty, zeroPtr, byteOffset);
+      };
+      Value gmFrontPtrInt = ptrtoint(i64_ty, gmFrontPtr);
+      Value gmFrontOffset = sdiv(sub(gmFrontPtrInt, zeroPtrInt), elemBytes);
+      Value tailLen = smin(sub(rowLen, floorMod(gmFrontOffset)), bufLen);
+
+      auto emitSegment = [&](Value gmStart, Value start, Value capacity) {
+        Value available = smax(sub(bufLen, start), zero);
+        Value segmentLen = smin(capacity, available);
+        Value validLen = smin(smax(sub(baseLen, start), zero), segmentLen);
+        Value bytes = trunc(i32_ty, mul(validLen, elemBytes));
+        Value lmOffsetBytes = mul(start, elemBytes);
+        Value lmStart = gep(ptr_ty(ctx, 0), i8_ty, lmPtr, lmOffsetBytes);
+        emitDma(gmStart, lmStart, bytes);
+      };
+
+      emitSegment(gmFrontPtr, zero, tailLen);
+      int64_t rowNum = _bufLen / _rowLen;
+      for (int64_t i = 0; i < rowNum; ++i) {
+        // (i+1)*R is inside row i for every head length in [1,R].
+        int64_t sample = std::min((i + 1) * _rowLen, _bufLen - 1);
+        Value gmStart = getRowStart(llGMPtrs[sample]);
+        Value start = add(tailLen, i64_val(i * _rowLen));
+        emitSegment(gmStart, start, rowLen);
+      }
+      if (_bufLen % _rowLen != 0) {
+        Value gmStart = getRowStart(gmBackPtr);
+        Value start = add(tailLen, i64_val(rowNum * _rowLen));
+        emitSegment(gmStart, start, bufLen);
+      }
+      rewriter.create<LLVM::BrOp>(loc, ValueRange{}, exitBB);
+    }
+
+    if (laneBB) {
+      rewriter.setInsertionPointToEnd(laneBB);
+      for (int64_t i = 0; i < _bufLen; ++i) {
+        Value active = llMask ? llMasks[i] : int_val(1, 1);
+        if (llLen) {
+          unsigned bits = llLens[i].getType().getIntOrFloatBitWidth();
+          active = and_(active, icmp_sgt(llLens[i], int_val(bits, 0)));
+        }
+        Value bytes = select(active, i32_val(_elemBytes), i32_val(0));
+        Value lmStart =
+            gep(ptr_ty(ctx, 0), i8_ty, lmPtr, i64_val(i * _elemBytes));
+        emitDma(llGMPtrs[i], lmStart, bytes);
+      }
+      rewriter.create<LLVM::BrOp>(loc, ValueRange{}, exitBB);
+    }
+    rewriter.setInsertionPointToEnd(exitBB);
   }
 
   void lowerLocallyContinuousUnfixedStrideMask(
@@ -1801,6 +1823,18 @@ protected:
   bool isBf16Fast = false;
 };
 
+// Whether the mask carrier of a gm2lm is a raw per-element predicate (a 1-bit
+// tensor). Such a gm2lm is lowered per lane whatever its offsetState says
+// (see XPUGM2LMOpConversion): a masked-off lane keeps `other` in its own LM
+// slot, so the lanes do not share slots and must be read one by one.
+static bool hasElementPredicate(triton::xpu::GM2LMOp gm2lm) {
+  Value len = gm2lm.getLen();
+  if (!len)
+    return false;
+  auto lenTy = dyn_cast<IntegerType>(getElementTypeOrSelf(len.getType()));
+  return lenTy && lenTy.getWidth() == 1;
+}
+
 struct XPULoadOpConversion : public ConvertOpToLLVMPattern<triton::xpu::LoadOp>,
                              public LoadStoreConversionBase {
   XPULoadOpConversion(LLVMTypeConverter &converter,
@@ -2029,55 +2063,128 @@ struct XPULoadOpConversion : public ConvertOpToLLVMPattern<triton::xpu::LoadOp>,
             isVectorized ? resNumElems * vecSize : resNumElems;
         unsigned iterNum = ptrNumElems / elemsPerIter;
         Block *currentBlock = rewriter.getInsertionBlock();
-        Block *mergeBlock =
-            rewriter.splitBlock(currentBlock, rewriter.getInsertionPoint());
-        for (size_t i = 0; i < resNumElems; ++i)
-          mergeBlock->addArgument(resElemTy, loc);
-        SmallVector<Block *> cases;
-        for (unsigned i = 0; i < iterNum; ++i)
-          cases.push_back(rewriter.createBlock(mergeBlock));
-        rewriter.setInsertionPointToEnd(currentBlock);
-        Block *check = currentBlock;
-        for (unsigned i = 0; i < iterNum; ++i) {
-          if (i + 1 == iterNum) {
-            rewriter.create<LLVM::BrOp>(loc, ValueRange{}, cases[i]);
-          } else {
-            Block *next = rewriter.createBlock(cases[i + 1]);
-            auto cond = icmp_eq(llIndex, i32_val(i));
-            rewriter.create<LLVM::CondBrOp>(loc, cond, cases[i], next);
-            check = next;
-            rewriter.setInsertionPointToEnd(check);
+        auto insertPt = rewriter.getInsertionPoint();
+        Block *mergeBlock = rewriter.splitBlock(currentBlock, insertPt);
+
+        // A LocallyScalar load points every lane of a group at one LM slot,
+        // and the group size is gcd(rowLen, lanes). When the group size is a
+        // multiple of elemsPerIter, each iteration reads a single slot. The
+        // case blocks then only hand that slot to the merge block, which
+        // loads it once and broadcasts it. Loading per lane inside the case
+        // blocks instead gives a phi over splatted loads; with two iterations
+        // LLVM folds it into a vector select with a scalar condition, which
+        // the XPU backend cannot select (llc: "Cannot select: v16f32 =
+        // select i1 ...").
+        int64_t groupLen = 0;
+        if (auto gm2lm = op.getPtr().getDefiningOp<triton::xpu::GM2LMOp>()) {
+          if (static_cast<OffsetState>(gm2lm.getOffsetState()) ==
+                  OffsetState::LocallyScalar &&
+              !hasElementPredicate(gm2lm)) {
+            int64_t rowLen = gm2lm.getRowLen();
+            if (rowLen <= 0)
+              rowLen = static_cast<int64_t>(ptrNumElems);
+            groupLen = std::gcd(rowLen, static_cast<int64_t>(ptrNumElems));
           }
         }
+        bool uniformPerIter =
+            groupLen > 0 && groupLen % static_cast<int64_t>(elemsPerIter) == 0;
+
+        // Add block arguments to mergeBlock: the loaded values, or for a
+        // uniform iteration the one LM slot they are loaded from.
+        if (uniformPerIter) {
+          mergeBlock->addArgument(ptr_ty(ctx, 0), loc);
+        } else {
+          for (size_t i = 0; i < resNumElems; ++i)
+            mergeBlock->addArgument(resElemTy, loc);
+        }
+
+        // Create case blocks (one per iteration)
+        SmallVector<Block *> caseBlocks;
+        for (unsigned iter = 0; iter < iterNum; ++iter)
+          caseBlocks.push_back(rewriter.createBlock(mergeBlock));
+
+        // Build if-else chain from currentBlock
+        rewriter.setInsertionPointToEnd(currentBlock);
+        Block *checkBlock = currentBlock;
         for (unsigned iter = 0; iter < iterNum; ++iter) {
-          rewriter.setInsertionPointToEnd(cases[iter]);
-          SmallVector<Value> vals;
-          unsigned base = iter * elemsPerIter;
-          for (size_t e = 0; e < resNumElems; ++e) {
-            if (isVectorized) {
-              Value vec = rewriter.create<LLVM::UndefOp>(loc, resElemTy);
-              for (unsigned lane = 0; lane < vecSize; ++lane) {
-                Value ptr =
-                    bitcast(llPtrs[base + e * vecSize + lane], ptr_ty(ctx, 0));
-                Value v = load(ptrElemScalarTy, ptr);
+          if (iter == iterNum - 1) {
+            // Last: unconditional branch
+            rewriter.create<LLVM::BrOp>(loc, ValueRange{}, caseBlocks[iter]);
+          } else {
+            Value cond = icmp_eq(llIndex, i32_val(iter));
+            Block *nextCheck = rewriter.createBlock(caseBlocks[iter + 1]);
+            rewriter.setInsertionPointToEnd(checkBlock);
+            rewriter.create<LLVM::CondBrOp>(loc, cond, caseBlocks[iter],
+                                            nextCheck);
+            checkBlock = nextCheck;
+            rewriter.setInsertionPointToEnd(checkBlock);
+          }
+        }
+
+        // Fill each case block with loads from its ptr slice, or with the
+        // branch that passes the iteration's LM slot to the merge block.
+        for (unsigned iter = 0; iter < iterNum; ++iter) {
+          rewriter.setInsertionPointToEnd(caseBlocks[iter]);
+          SmallVector<Value> iterVals;
+          unsigned baseIdx = iter * elemsPerIter;
+          if (uniformPerIter) {
+            Value elemPtr = bitcast(llPtrs[baseIdx], ptr_ty(ctx, 0));
+            rewriter.create<LLVM::BrOp>(loc, ValueRange{elemPtr}, mergeBlock);
+            continue;
+          }
+          if (isVectorized) {
+            for (size_t vecIdx = 0; vecIdx < resNumElems; ++vecIdx) {
+              Value newVector = rewriter.create<LLVM::UndefOp>(loc, resElemTy);
+              for (size_t elemIdx = 0; elemIdx < vecSize; ++elemIdx) {
+                unsigned idx = baseIdx + vecIdx * vecSize + elemIdx;
+                Value elemPtr = bitcast(llPtrs[idx], ptr_ty(ctx, 0));
+                Value loaded = load(ptrElemScalarTy, elemPtr);
                 if (bf16Tofp32)
-                  v = rewriter.create<LLVM::FPExtOp>(loc, resElemScalarTy, v);
-                vec = insert_element(resElemTy, vec, v, i32_val(lane));
+                  loaded = rewriter.create<LLVM::FPExtOp>(loc, resElemScalarTy,
+                                                          loaded);
+                newVector = insert_element(resElemTy, newVector, loaded,
+                                           i32_val(elemIdx));
               }
-              vals.push_back(vec);
-            } else {
-              Value ptr = bitcast(llPtrs[base + e], ptr_ty(ctx, 0));
-              Value v = load(ptrElemScalarTy, ptr);
+              iterVals.push_back(newVector);
+            }
+          } else {
+            for (size_t elemIdx = 0; elemIdx < resNumElems; ++elemIdx) {
+              unsigned idx = baseIdx + elemIdx;
+              Value elemPtr = bitcast(llPtrs[idx], ptr_ty(ctx, 0));
+              Value loaded = load(ptrElemScalarTy, elemPtr);
               if (bf16Tofp32)
-                v = rewriter.create<LLVM::FPExtOp>(loc, resElemScalarTy, v);
-              vals.push_back(v);
+                loaded = rewriter.create<LLVM::FPExtOp>(loc, resElemScalarTy,
+                                                        loaded);
+              iterVals.push_back(loaded);
             }
           }
-          rewriter.create<LLVM::BrOp>(loc, vals, mergeBlock);
+          rewriter.create<LLVM::BrOp>(loc, iterVals, mergeBlock);
         }
+
+        // Collect results from mergeBlock arguments. A uniform iteration
+        // loads its slot once here and broadcasts the value to every lane.
         rewriter.setInsertionPointToStart(mergeBlock);
-        for (size_t i = 0; i < resNumElems; ++i)
-          loadedVals.push_back(mergeBlock->getArgument(i));
+        if (uniformPerIter) {
+          Value elemPtr = mergeBlock->getArgument(0);
+          Value loaded = load(ptrElemScalarTy, elemPtr);
+          if (bf16Tofp32)
+            loaded =
+                rewriter.create<LLVM::FPExtOp>(loc, resElemScalarTy, loaded);
+          for (size_t i = 0; i < resNumElems; ++i) {
+            if (isVectorized) {
+              Value newVector = rewriter.create<LLVM::UndefOp>(loc, resElemTy);
+              for (size_t elemIdx = 0; elemIdx < vecSize; ++elemIdx)
+                newVector = insert_element(resElemTy, newVector, loaded,
+                                           i32_val(elemIdx));
+              loadedVals.push_back(newVector);
+            } else {
+              loadedVals.push_back(loaded);
+            }
+          }
+        } else {
+          for (size_t i = 0; i < resNumElems; ++i)
+            loadedVals.push_back(mergeBlock->getArgument(i));
+        }
       } else if (isVectorized) {
         for (size_t vecIdx = 0; vecIdx < resNumElems; ++vecIdx) {
           Value newVector = rewriter.create<LLVM::UndefOp>(loc, resElemTy);
@@ -2307,6 +2414,128 @@ struct XPULoadScalarIndexedOpConversion
         loadedVals.push_back(newVector);
       } else {
         loadedVals.push_back(loaded);
+      }
+    }
+
+    Type llvmResultStructTy = typeConverter->convertType(resTy);
+    Value resultStruct = packLLElements(loc, typeConverter, loadedVals,
+                                        rewriter, llvmResultStructTy);
+    rewriter.replaceOp(op, {resultStruct});
+    return success();
+  }
+};
+
+struct XPULoadPeriodicSMOpConversion
+    : public ConvertOpToLLVMPattern<triton::xpu::LoadPeriodicSMOp>,
+      public LoadStoreConversionBase {
+  XPULoadPeriodicSMOpConversion(LLVMTypeConverter &converter,
+                                const xpu::TargetInfo &targetInfo,
+                                ModuleAxisInfoAnalysis &axisAnalysisPass,
+                                PatternBenefit benefit)
+      : ConvertOpToLLVMPattern<triton::xpu::LoadPeriodicSMOp>(converter,
+                                                              benefit),
+        LoadStoreConversionBase(targetInfo, axisAnalysisPass) {}
+
+  LogicalResult
+  matchAndRewrite(triton::xpu::LoadPeriodicSMOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto loc = op->getLoc();
+    MLIRContext *ctx = rewriter.getContext();
+    auto typeConverter = getTypeConverter();
+
+    Value res = op.getResult();
+    Type resTy = res.getType();
+    Type resElemTy = typeConverter->convertType(getElementTypeOrSelf(resTy));
+    Type resElemScalarTy =
+        typeConverter->convertType(getElementTypeOrSelf(resElemTy));
+    Type ptrElemScalarTy = typeConverter->convertType(
+        mlir::cast<triton::PointerType>(op.getPtr().getType())
+            .getPointeeType());
+
+    unsigned resNumElems = getTotalElemsPerThread(resTy);
+    bool isVectorized = mlir::isa<mlir::VectorType>(resElemTy);
+    unsigned vecSize = 1u;
+    if (isVectorized) {
+      unsigned elemNbits = 0u;
+      getVectorInfo(resElemTy, vecSize, elemNbits);
+    }
+
+    Value smBase = bitcast(adaptor.getPtr(), ptr_ty(ctx, 2));
+    Value llIndex = adaptor.getIndex();
+    if (llIndex && llIndex.getType().isInteger(64))
+      llIndex = trunc(i32_ty, llIndex);
+
+    int64_t period = op.getPeriod();
+    int64_t srcElemsPerCore = op.getSrcElemsPerCore();
+    int64_t coresPerGroup = op.getCoresPerGroup();
+
+    Value coreId = mlir::LLVM::XPU::getThreadId(rewriter, loc);
+    Value idInsideGroup =
+        srem(coreId, i32_val(static_cast<int32_t>(coresPerGroup)));
+
+    SmallVector<Value> loadedVals;
+    if (isVectorized && ptrElemScalarTy == resElemScalarTy &&
+        (period % static_cast<int64_t>(vecSize)) == 0 &&
+        (srcElemsPerCore % static_cast<int64_t>(vecSize)) == 0) {
+      int32_t periodVecs = static_cast<int32_t>(period / vecSize);
+      int32_t srcVecsPerCore = static_cast<int32_t>(srcElemsPerCore / vecSize);
+      bool coreAligned = (srcVecsPerCore % periodVecs) == 0;
+      Value coreVecBase =
+          coreAligned ? i32_val(0)
+                      : urem(mul(idInsideGroup, i32_val(srcVecsPerCore)),
+                             i32_val(periodVecs));
+      Value iterVecBase;
+      if (llIndex) {
+        Value step = mul(llIndex, i32_val(static_cast<int32_t>(resNumElems)));
+        iterVecBase = coreAligned ? step : add(coreVecBase, step);
+      } else {
+        iterVecBase = coreVecBase;
+      }
+      for (unsigned v = 0; v < resNumElems; ++v) {
+        Value rawIdx = (v == 0) ? iterVecBase : add(iterVecBase, i32_val(v));
+        Value vecIdx = urem(rawIdx, i32_val(periodVecs));
+        Value vecPtr = gep(ptr_ty(ctx, 2), resElemTy, smBase, vecIdx);
+        loadedVals.push_back(load(resElemTy, vecPtr));
+      }
+    } else {
+      int32_t periodI32 = static_cast<int32_t>(period);
+      int32_t srcElemsI32 = static_cast<int32_t>(srcElemsPerCore);
+      bool coreAligned = (srcElemsI32 % periodI32) == 0;
+      Value coreElemBase = coreAligned
+                               ? i32_val(0)
+                               : urem(mul(idInsideGroup, i32_val(srcElemsI32)),
+                                      i32_val(periodI32));
+      int32_t iterElems = static_cast<int32_t>(resNumElems * vecSize);
+      Value iterElemBase;
+      if (llIndex) {
+        Value step = mul(llIndex, i32_val(iterElems));
+        iterElemBase = coreAligned ? step : add(coreElemBase, step);
+      } else {
+        iterElemBase = coreElemBase;
+      }
+      if (isVectorized) {
+        for (unsigned v = 0; v < resNumElems; ++v) {
+          Value vec = rewriter.create<LLVM::UndefOp>(loc, resElemTy);
+          for (unsigned e = 0; e < vecSize; ++e) {
+            int32_t off = static_cast<int32_t>(v * vecSize + e);
+            Value rawIdx =
+                (off == 0) ? iterElemBase : add(iterElemBase, i32_val(off));
+            Value elemIdx = urem(rawIdx, i32_val(periodI32));
+            Value elemPtr =
+                gep(ptr_ty(ctx, 2), ptrElemScalarTy, smBase, elemIdx);
+            Value scalar = load(ptrElemScalarTy, elemPtr);
+            vec = insert_element(resElemTy, vec, scalar, i32_val(e));
+          }
+          loadedVals.push_back(vec);
+        }
+      } else {
+        for (unsigned e = 0; e < resNumElems; ++e) {
+          Value rawIdx =
+              (e == 0) ? iterElemBase : add(iterElemBase, i32_val(e));
+          Value elemIdx = urem(rawIdx, i32_val(periodI32));
+          Value elemPtr = gep(ptr_ty(ctx, 2), ptrElemScalarTy, smBase, elemIdx);
+          loadedVals.push_back(load(ptrElemScalarTy, elemPtr));
+        }
       }
     }
 
@@ -2559,21 +2788,23 @@ struct XPUAllocaOpConversion
       // double space to accommodate 32*fp32
       allocNumElems *= 2;
     }
+
+    unsigned strideFactor = 1;
     for (auto user : op->getUsers()) {
-      if (auto gm2lmOp = dyn_cast<triton::xpu::GM2LMOp>(user)) {
-        auto fixedStride = gm2lmOp.getFixedStride();
-        if (fixedStride != INT32_MIN && fixedStride != 0 &&
-            std::abs(fixedStride) * numElems <= targetInfo.getXPUBufferSize()) {
-          allocNumElems *= std::abs(fixedStride);
-        }
-      } else if (auto gm2lmOp = dyn_cast<triton::xpu::GM2LMMaskOp>(user)) {
-        auto fixedStride = gm2lmOp.getFixedStride();
-        if (fixedStride != INT32_MIN && fixedStride != 0 &&
-            std::abs(fixedStride) * numElems <= targetInfo.getXPUBufferSize()) {
-          allocNumElems *= std::abs(fixedStride);
-        }
-      }
+      int32_t fixedStride;
+      if (auto gm2lmOp = dyn_cast<triton::xpu::GM2LMOp>(user))
+        fixedStride = gm2lmOp.getFixedStride();
+      else if (auto gm2lmOp = dyn_cast<triton::xpu::GM2LMMaskOp>(user))
+        fixedStride = gm2lmOp.getFixedStride();
+      else
+        continue;
+      if (fixedStride == INT32_MIN || fixedStride == 0)
+        continue;
+      unsigned absStride = std::abs(fixedStride);
+      if (absStride * numElems <= targetInfo.getXPUBufferSize())
+        strideFactor = std::max(strideFactor, absStride);
     }
+    allocNumElems *= strideFactor;
 
     allocNumElems =
         align(allocNumElems, valueElemTy, 64); // 64 bytes aligned for LM
@@ -2716,21 +2947,16 @@ struct XPUGM2LMOpConversion
       */
       SmallVector<bool> maskLists;
       if (predMask) {
-        // Per-element masked load. Each lane gets its own DMA whose address is
-        // clamped to llGMPtrs[0] for masked-off lanes and whose length stays
-        // the full element size: a zero-length descriptor is only safe when
-        // the DMA engine ignores its address field (dma_excp_mask=1), which
-        // not all runtime stacks guarantee. The clamped full-length copy may
-        // overwrite a masked-off lane's LM slot with GM[0] data; consumers
-        // that need the `other` prefill must re-apply the mask downstream.
-        readBytes = elemBytes;
+        // Skip inactive lanes to preserve the `other` prefill even when this
+        // load supplies indices to a gather. A zero-byte DMA can fault.
         for (size_t i = 0; i < llGMPtrs.size(); ++i) {
           Value laneMask = i < llMasks.size() ? llMasks[i] : llMasks[0];
-          Value base = select(laneMask, llGMPtrs[i], llGMPtrs[0]);
           Value dstPtr = bitcast(llLMPtrs[i], ptr_ty(ctx, 0));
-          Value srcPtr = bitcast(base, ptr_ty(ctx, 1));
-          createGM2LMOp(rewriter, ctx, loc, srcPtr, dstPtr, offsetBytes,
-                        readBytes);
+          Value srcPtr = bitcast(llGMPtrs[i], ptr_ty(ctx, 1));
+          emitGuardedDma(rewriter, loc, laneMask, [&] {
+            createGM2LMOp(rewriter, ctx, loc, srcPtr, dstPtr, offsetBytes,
+                          elemBytes);
+          });
         }
         if (!async)
           createMfenceLMOp(rewriter, loc);
@@ -2776,21 +3002,32 @@ struct XPUGM2LMOpConversion
         for (size_t i = 0; i < llGMPtrs.size(); ++i) {
           //  Protect Ptr Boundary Condition
           Value base;
+          // A masked-off lane must keep its `other` prefill, not copy lane 0's
+          // value. Redirecting `base` to llGMPtrs[0] alone still DMAs readBytes
+          // from lane 0 into this lane's LM slot, so the masked lane ends up
+          // holding lane 0's data instead of `other`. Clamp the per-lane byte
+          // count to 0 for masked lanes so the guarded DMA is skipped and the
+          // prefill survives -- matching the per-element predMask path. This is
+          // what a 2-D mask folded to a suffix length under
+          // OffsetState::Unknown needs: e.g. trapz's `n < N-1` was dropped and
+          // the extra column read lane 0's value into the reduction.
+          Value laneBytes = readBytes;
           if (coreDealMultiRows) {
             base = mask ? select(int_val(1, maskLists[i]), llGMPtrs[i],
                                  llGMPtrs[0])
                         : llGMPtrs[i];
           } else {
             if (mask) { // Has Mask
+              Value kept;
               if (llLens[0].getType().isInteger(32)) {
-                base = select(icmp_slt(i32_val(i), llLens[0]), llGMPtrs[i],
-                              llGMPtrs[0]);
+                kept = icmp_slt(i32_val(i), llLens[0]);
               } else if (llLens[0].getType().isInteger(64)) {
-                base = select(icmp_slt(i64_val(i), llLens[0]), llGMPtrs[i],
-                              llGMPtrs[0]);
+                kept = icmp_slt(i64_val(i), llLens[0]);
               } else {
                 llvm_unreachable("Unsupported Mask Int Type");
               }
+              base = select(kept, llGMPtrs[i], llGMPtrs[0]);
+              laneBytes = select(kept, readBytes, i32_val(0));
             } else {
               base = llGMPtrs[i];
             }
@@ -2798,7 +3035,7 @@ struct XPUGM2LMOpConversion
           Value dstPtr = bitcast(llLMPtrs[i], ptr_ty(ctx, 0));
           Value srcPtr = bitcast(base, ptr_ty(ctx, 1));
           createGuardedGM2LMOp(rewriter, ctx, loc, srcPtr, dstPtr, offsetBytes,
-                               readBytes);
+                               laneBytes);
         }
         // Fence once after issuing all per-element DMAs. A per-iteration fence
         // would serialize every element's DMA; a single trailing fence still
@@ -2827,6 +3064,12 @@ struct XPUGM2LMOpConversion
                                     llvmResultStructTy);
     } else if (offsetState == OffsetState::DiscreteSame) {
       readBytes = elemBytes;
+      // Every lane of the core reads lane 0's address. When the suffix leaves
+      // none of them live, skip the DMA: the slot keeps the `other` fill and
+      // the address is not read.
+      if (mask)
+        readBytes = select(icmp_sgt(llLens[0], int_val(lenElemBit, 0)),
+                           readBytes, i32_val(0));
       SmallVector<Value> newLmBufPtrs(llLMPtrs.size(), llLMPtrs[0]);
       resultStruct = packLLElements(loc, typeConverter, newLmBufPtrs, rewriter,
                                     llLMPtr.getType());
@@ -2864,19 +3107,17 @@ struct XPUGM2LMOpConversion
       readBytes = elemBytes; // one element per group
       SmallVector<Value> newLmBufPtrs(lanes);
       for (size_t start = 0; start < lanes; start += group) {
-        // A group head can sit past the mask tail (xnumel not a multiple of the
-        // block size, or a fully-masked tail core), so clamp it to lane 0's
-        // address like the Unknown path does. The clamped value is only
-        // consumed by masked-off lanes and never stored; the OOB-address DMA
-        // itself is pre-existing behavior shared with the Unknown path.
+        // A group whose head is past the tail must keep the prefilled value.
         Value base = llGMPtrs[start];
-        if (mask && start > 0)
-          base = select(icmp_slt(int_val(lenElemBit, start), llLens[0]),
-                        llGMPtrs[start], llGMPtrs[0]);
+        Value bytes = readBytes;
+        if (mask) {
+          Value headLive = icmp_slt(int_val(lenElemBit, start), llLens[0]);
+          bytes = select(headLive, readBytes, i32_val(0));
+        }
         Value dstPtr = bitcast(llLMPtrs[start], ptr_ty(ctx, 0));
         Value srcPtr = bitcast(base, ptr_ty(ctx, 1));
         createGuardedGM2LMOp(rewriter, ctx, loc, srcPtr, dstPtr, offsetBytes,
-                             readBytes);
+                             bytes);
         size_t end = start + group;
         if (end > lanes)
           end = lanes;
@@ -2904,6 +3145,27 @@ struct XPUGM2LMOpConversion
         LLVM_DEBUG(llvm::dbgs() << "[GM2LM LocallyContinuous]: rowLen is "
                                 << _rowLen << ", rowStride is " << _rowStride
                                 << ", bufLen is " << _bufLen << "\n");
+        // A gather with restartAlign is copied from the first lane of each run
+        // (lowerLocallyContinuousLiveRuns). A core with more than one row has
+        // a suffix length per row, which that copy does not read; such a
+        // gather does not get the attribute.
+        if (auto align = op->getAttrOfType<IntegerAttr>("restartAlign");
+            align && align.getValue().getSExtValue() > 0 && _rowStride == -1 &&
+            !coreDealMultiRows) {
+          // A later pass may have changed the number of lanes of this gm2lm.
+          int64_t restartAlign =
+              std::gcd(align.getValue().getSExtValue(), _bufLen);
+          lowerLocallyContinuousLiveRuns(
+              op, loc, rewriter, _rowLen, _bufLen, _elemBytes, llGMPtr, llLMPtr,
+              mask ? llLens[0] : Value(), offsetBytes, restartAlign);
+          if (!async)
+            createMfenceLMOp(rewriter, loc);
+          resultStruct = packLLElements(loc, typeConverter, llLMPtrs, rewriter,
+                                        llvmResultStructTy);
+          rewriter.replaceOp(op, {resultStruct});
+          rewriter.create<LLVM::BrOp>(loc, ValueRange{}, newBlock);
+          return success();
+        }
         if (_rowStride == -1) {
           lowerLocallyContinuousUnfixedStride(
               op, loc, rewriter, _rowLen, _bufLen, _elemBytes, llGMPtr, llLMPtr,
@@ -3013,8 +3275,9 @@ struct XPUStageSMOpConversion
       readLen = smin(reqLen, bufElems);
     }
 
+    bool async = op.getSyncMode() == mlir::triton::MemorySyncMode::ASYNC;
     emitPartitionedGM2SM(loc, rewriter, ctx, op, srcPtr, smDst, readLen,
-                         elemBytes);
+                         elemBytes, /*emitSync=*/!async);
 
     // The result is the scalar SM base pointer (opaque ptr<2>).
     rewriter.replaceOp(op, {smDst});
@@ -3358,6 +3621,21 @@ struct XPUGM2LMMaskOpConversion
           llvm::dbgs()
           << "[OffsetState]: GM2LM Update LocallyContinuous to Continuous\n");
     }
+    if (offsetState == OffsetState::Continuous && mask && !coreDealMultiRows) {
+      auto oldBlock = op->getBlock();
+      auto newBlock = oldBlock->splitBlock(op->getNextNode());
+      lowerLocallyContinuousUnfixedStrideMask(
+          op, loc, rewriter, numElems, numElems, elemNbits / 8u, llGMPtr,
+          llLMPtr, llMask, llLen, offsetBytes, MemCpyType::GM2LM, oldBlock,
+          newBlock);
+      resultStruct = packLLElements(loc, typeConverter, llLMPtrs, rewriter,
+                                    llvmResultStructTy);
+      if (!async)
+        createMfenceLMOp(rewriter, loc);
+      rewriter.replaceOp(op, {resultStruct});
+      rewriter.create<LLVM::BrOp>(loc, ValueRange{}, newBlock);
+      return success();
+    }
     if (offsetState == OffsetState::Unknown) {
       /*  Small Col Size Opt Mask(14 < 16)
 
@@ -3466,26 +3744,17 @@ struct XPUGM2LMMaskOpConversion
       LLVM_DEBUG(llvm::dbgs() << "[GM2LM LocallyContinuous]: rowLen is "
                               << _rowLen << ", rowStride is " << _rowStride
                               << ", bufLen is " << _bufLen << "\n");
-      if (_rowStride == -1) {
-        lowerLocallyContinuousUnfixedStrideMask(
-            op, loc, rewriter, _rowLen, _bufLen, _elemBytes, llGMPtr, llLMPtr,
-            llMask, llLen, offsetBytes, MemCpyType::GM2LM, oldBlock, newBlock);
-      } else {
-        if (_rowLen > _bufLen) {
-          lowerLocallyContinuousUnfixedStrideMask(
-              op, loc, rewriter, _rowLen, _rowStride, llGMPtr, llLMPtr, llMask,
-              llLen, bufLen, elemBytes, offsetBytes, MemCpyType::GM2LM,
-              oldBlock, newBlock);
-        } else {
-          lowerLocallyContinuousSmallRowMask(
-              op, loc, rewriter, _rowLen, _rowStride, llGMPtr, llLMPtr, llMask,
-              llLen, bufLen, elemBytes, offsetBytes, MemCpyType::GM2LM,
-              oldBlock, newBlock);
-        }
-      }
+      lowerLocallyContinuousUnfixedStrideMask(
+          op, loc, rewriter, _rowLen, _bufLen, _elemBytes, llGMPtr, llLMPtr,
+          llMask, llLen, offsetBytes, MemCpyType::GM2LM, oldBlock, newBlock,
+          _rowStride);
       resultStruct = packLLElements(loc, typeConverter, llLMPtrs, rewriter,
                                     llvmResultStructTy);
+      if (!async)
+        createMfenceLMOp(rewriter, loc);
+      rewriter.replaceOp(op, {resultStruct});
       rewriter.create<LLVM::BrOp>(loc, ValueRange{}, newBlock);
+      return success();
     } else if (offsetState == OffsetState::Continuous) {
       if (coreDealMultiRows) {
         auto shape = cast<RankedTensorType>(ptrTy).getShape();
@@ -3625,6 +3894,19 @@ struct XPULM2GMMaskOpConversion
           llvm::dbgs()
           << "[OffsetState]: LM2GM Update LocallyContinuous to Continuous\n");
     }
+    if (offsetState == OffsetState::Continuous && mask && !coreDealMultiRows) {
+      auto oldBlock = op->getBlock();
+      auto newBlock = oldBlock->splitBlock(op->getNextNode());
+      lowerLocallyContinuousUnfixedStrideMask(
+          op, loc, rewriter, numElems, numElems, elemNbits / 8u, llPtr,
+          llBufPtr, llMask, llLen, offsetBytes, MemCpyType::LM2GM, oldBlock,
+          newBlock);
+      if (!async)
+        createMfenceLMOp(rewriter, loc);
+      rewriter.eraseOp(op);
+      rewriter.create<LLVM::BrOp>(loc, ValueRange{}, newBlock);
+      return success();
+    }
     switch (offsetState) {
     case OffsetState::Continuous: {
       if (coreDealMultiRows) {
@@ -3670,31 +3952,15 @@ struct XPULM2GMMaskOpConversion
                               << _rowLen << ", rowStride is " << _rowStride
                               << ", bufLen is " << _bufLen << "\n");
 
-      if (_rowStride == -1) {
-        lowerLocallyContinuousUnfixedStrideMask(
-            op, loc, rewriter, _rowLen, _bufLen, _elemBytes, llPtr, llBufPtr,
-            llMask, llLen, offsetBytes, MemCpyType::LM2GM, oldBlock, newBlock);
-      } else {
-        if (_rowLen > _bufLen) {
-          lowerLocallyContinuousUnfixedStrideMask(
-              op, loc, rewriter, _rowLen, _rowStride, llPtr, llBufPtr, llMask,
-              llLen, bufLen, elemBytes, offsetBytes, MemCpyType::LM2GM,
-              oldBlock, newBlock);
-        } else {
-          lowerLocallyContinuousSmallRowMask(
-              op, loc, rewriter, _rowLen, _rowStride, llPtr, llBufPtr, llMask,
-              llLen, bufLen, elemBytes, offsetBytes, MemCpyType::LM2GM,
-              oldBlock, newBlock);
-        }
-        if (!async)
-          createMfenceLMOp(rewriter, loc);
-        rewriter.eraseOp(op);
-        rewriter.create<LLVM::BrOp>(loc, ValueRange{}, newBlock);
-        return success();
-      }
-      createMfenceLMOp(rewriter, loc);
+      lowerLocallyContinuousUnfixedStrideMask(
+          op, loc, rewriter, _rowLen, _bufLen, _elemBytes, llPtr, llBufPtr,
+          llMask, llLen, offsetBytes, MemCpyType::LM2GM, oldBlock, newBlock,
+          _rowStride);
+      if (!async)
+        createMfenceLMOp(rewriter, loc);
+      rewriter.eraseOp(op);
       rewriter.create<LLVM::BrOp>(loc, ValueRange{}, newBlock);
-      break;
+      return success();
     }
     case OffsetState::Unknown: {
       size_t ngroup = 1;
@@ -5995,19 +6261,20 @@ void mlir::triton::xpu::populateLoadStoreOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, const TargetInfo &targetInfo,
     RewritePatternSet &patterns, ModuleAxisInfoAnalysis &axisInfoAnalysis,
     PatternBenefit benefit) {
-  patterns.add<XPULoadOpConversion, XPUStoreOpConversion, XPUAllocaOpConversion,
-               XPULoadScalarIndexedOpConversion, XPUStageSMOpConversion,
-               XPUGM2LMMaskOpConversion, XPULM2GMMaskOpConversion,
-               XPUAtomicRMWOpConversion, XPUAtomicCASOpConversion,
-               XPUGM2LMOpConversion, XPULM2GMOpConversion,
-               // TLE patterns
-               XPUTLELocalAllocOpConversion, XPUTLECopyG2LOpConversion,
-               XPUTLECopyL2GOpConversion, XPUTLEDmaWaitOpConversion,
-               XPUTLENormCopyG2LOpConversion, XPUTLENormCopyL2GOpConversion,
-               XPUTLEWaitOpConversion, XPUTLELocalPtrOpConversion,
-               XPUTLETritonLoadOpConversion, XPUTLETritonStoreOpConversion,
-               XPUTLEVLoadOpConversion, XPUTLEVStoreOpConversion,
-               // vector<->scalar boundary
-               XPUPackOpConversion, XPUUnpackOpConversion>(
-      typeConverter, targetInfo, axisInfoAnalysis, benefit);
+  patterns
+      .add<XPULoadOpConversion, XPUStoreOpConversion, XPUAllocaOpConversion,
+           XPULoadScalarIndexedOpConversion, XPULoadPeriodicSMOpConversion,
+           XPUStageSMOpConversion, XPUGM2LMMaskOpConversion,
+           XPULM2GMMaskOpConversion, XPUAtomicRMWOpConversion,
+           XPUAtomicCASOpConversion, XPUGM2LMOpConversion, XPULM2GMOpConversion,
+           // TLE patterns
+           XPUTLELocalAllocOpConversion, XPUTLECopyG2LOpConversion,
+           XPUTLECopyL2GOpConversion, XPUTLEDmaWaitOpConversion,
+           XPUTLENormCopyG2LOpConversion, XPUTLENormCopyL2GOpConversion,
+           XPUTLEWaitOpConversion, XPUTLELocalPtrOpConversion,
+           XPUTLETritonLoadOpConversion, XPUTLETritonStoreOpConversion,
+           XPUTLEVLoadOpConversion, XPUTLEVStoreOpConversion,
+           // vector<->scalar boundary
+           XPUPackOpConversion, XPUUnpackOpConversion>(
+          typeConverter, targetInfo, axisInfoAnalysis, benefit);
 }

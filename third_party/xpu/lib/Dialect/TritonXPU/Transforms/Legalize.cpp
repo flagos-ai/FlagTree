@@ -66,19 +66,390 @@ static DenseElementsAttr reshapeDenseAttrTo(DenseElementsAttr attr,
   return DenseElementsAttr::get(targetTy, prefix);
 }
 
+// Whether `value` (through any convert_layout) is produced by a range op.
+//
+// Why: splitSharedMakeRanges() clones a shared index range per axis at
+// deliberately different widths, so re-deriving an expand_dims from such a
+// source would drag one axis to the other axis width. Skip those.
+static bool definesARange(Value value) {
+  while (auto cvt = value.getDefiningOp<triton::xpu::ConvertLayoutOp>())
+    value = cvt.getSrc();
+  return value.getDefiningOp<triton::MakeRangeOp>() ||
+         value.getDefiningOp<triton::xpu::MakeRangeOp>() ||
+         value.getDefiningOp<triton::xpu::OutRangeOp>();
+}
+
+/// Reuse a matching init or rebuild a dense constant at the yield type.
+///
+/// A mismatched non-constant init needs the slicing context. Return null
+/// so the caller leaves this carried value unchanged.
+static Value tryRemakeInitAtType(mlir::scf::ForOp forOp, Value init,
+                                 Type targetTy) {
+  if (init.getType() == targetTy)
+    return init;
+  auto constOp = init.getDefiningOp<mlir::arith::ConstantOp>();
+  auto targetTensorTy = mlir::dyn_cast<RankedTensorType>(targetTy);
+  if (!constOp || !targetTensorTy)
+    return Value();
+  auto attr = mlir::dyn_cast<DenseElementsAttr>(constOp.getValue());
+  if (!attr)
+    return Value();
+  DenseElementsAttr newValue =
+      attr.isSplat() ? DenseElementsAttr::get(targetTensorTy,
+                                              attr.getSplatValue<Attribute>())
+                     : reshapeDenseAttrTo(attr, targetTensorTy);
+  if (!newValue)
+    return Value();
+  OpBuilder b(forOp);
+  return b.create<mlir::arith::ConstantOp>(constOp.getLoc(), targetTy,
+                                           newValue);
+}
+
+/// Whether a width mismatch at `user` is silent, or is caught only one step
+/// later by another rule.
+///
+/// Why: arith verifies operand and result shapes, so a stale width there is a
+/// loud error, but it is caught at the verifier, after the carried slot has
+/// already been retyped. The memory ops only constrain the operand class
+/// (TT_PtrLike / TTX_UIVectorType), so a narrowed address or value beside a
+/// full-width one lowers silently. triton_xpu.extract_slice is created by this
+/// pass, has no verifier, and its rank-1 lowering indexes the source register
+/// array by the result element count -- a result wider than the narrowed
+/// source reads past the array. All of them count as consumers.
+static bool isWidthMixingSensitiveConsumer(mlir::Operation *user) {
+  return mlir::isa<mlir::arith::ArithDialect>(user->getDialect()) ||
+         mlir::isa<mlir::triton::StoreOp, mlir::triton::LoadOp,
+                   mlir::triton::xpu::StoreOp, mlir::triton::xpu::LoadOp,
+                   mlir::triton::xpu::LM2GMOp, mlir::triton::xpu::LM2GMMaskOp,
+                   mlir::triton::xpu::GM2LMOp, mlir::triton::xpu::GM2LMMaskOp,
+                   mlir::triton::xpu::SM2GMOp, mlir::triton::xpu::SM2GMMaskOp,
+                   mlir::triton::xpu::ExtractSliceOp>(user);
+}
+
+/// The type `value` carries once `forOp`'s carried results are final.
+static mlir::Type settledCarryType(mlir::scf::ForOp forOp,
+                                   mlir::scf::YieldOp yieldOp,
+                                   mlir::Value value) {
+  if (auto res = mlir::dyn_cast<mlir::OpResult>(value))
+    if (res.getOwner() == forOp.getOperation())
+      return yieldOp.getOperand(res.getResultNumber()).getType();
+  return value.getType();
+}
+
+/// Whether `type` is a ranked tensor whose shape or encoding differs from
+/// `targetTy`.
+///
+/// Why not the whole type: arith.cmpi yields i1 and arith.extsi yields i64,
+/// and a memory op's pointer / value / mask operands carry different element
+/// types. Comparing full types would report every such consumer as a width
+/// mix and refuse a slot that is safe to settle. Shape and encoding are the
+/// part that must agree: the slot is written back as the yield's full type,
+/// so a same-width operand in another encoding is still a layout mix.
+static bool hasDifferentTensorShapeOrEncoding(mlir::Type type,
+                                              RankedTensorType targetTy) {
+  auto tensorTy = mlir::dyn_cast<RankedTensorType>(type);
+  return tensorTy && (tensorTy.getShape() != targetTy.getShape() ||
+                      tensorTy.getEncoding() != targetTy.getEncoding());
+}
+
+/// Whether narrowing the source to `targetTy` leaves `sliceOp` wider than it.
+///
+/// Why: the rank-1 ExtractSliceOp lowering copies result-element-count entries
+/// out of the source register array with no bounds check; the rank-2 path has
+/// one. A slot narrowed under a wider slice would read past the array silently.
+///
+/// TODO(@yanxin11): no reduced witness yet -- the existing fixtures never feed
+/// a carried result to an ExtractSliceOp created after the tree walk. Add one
+/// when a repro is available, or drop this guard once the rank-1 lowering
+/// bounds-checks the source itself.
+static bool wouldOverrunExtractSliceSource(triton::xpu::ExtractSliceOp sliceOp,
+                                           RankedTensorType targetTy) {
+  auto resTy = mlir::dyn_cast<RankedTensorType>(sliceOp.getType());
+  if (!resTy)
+    return false;
+  if (resTy.getEncoding() != targetTy.getEncoding())
+    return true;
+  return resTy.getNumElements() > targetTy.getNumElements();
+}
+
+/// Whether narrowing carried result `i` would leave a consumer mixing widths.
+static bool hasWidthMixingCarryConsumer(mlir::scf::ForOp forOp,
+                                        mlir::scf::YieldOp yieldOp,
+                                        unsigned i) {
+  auto targetTy =
+      mlir::dyn_cast<mlir::RankedTensorType>(yieldOp.getOperand(i).getType());
+  if (!targetTy)
+    return false;
+  for (mlir::Operation *user : forOp.getResult(i).getUsers()) {
+    if (!isWidthMixingSensitiveConsumer(user))
+      continue;
+    for (mlir::Value operand : user->getOperands()) {
+      if (hasDifferentTensorShapeOrEncoding(
+              settledCarryType(forOp, yieldOp, operand), targetTy))
+        return true;
+    }
+    // arith ops are shape-preserving and verify their result, so a result
+    // left at the old width is the same mismatch one step later.
+    if (mlir::isa<mlir::arith::ArithDialect>(user->getDialect()))
+      for (mlir::Value result : user->getResults()) {
+        if (hasDifferentTensorShapeOrEncoding(result.getType(), targetTy))
+          return true;
+      }
+    if (auto sliceOp = mlir::dyn_cast<triton::xpu::ExtractSliceOp>(user))
+      if (wouldOverrunExtractSliceSource(sliceOp, targetTy))
+        return true;
+  }
+  return false;
+}
+
+/// Whether one carried slot may take its type from the yield.
+///
+/// Why: narrowing is only sound when the body never reads the carried value,
+/// the yield states the sliced width, and no consumer keeps reading the
+/// result at the old width. A slot already at the yield type needs no
+/// narrowing; reporting it as allowed lets the caller repair an init that
+/// disagrees with an otherwise consistent slot.
+static bool canNarrowCarriedSlot(mlir::scf::ForOp forOp,
+                                 mlir::scf::YieldOp yieldOp, unsigned i) {
+  if (forOp.getRegionIterArg(i).getType() == yieldOp.getOperand(i).getType())
+    return true;
+  if (!forOp.getRegionIterArg(i).use_empty())
+    return false;
+  // An outside-defined value or a constant carries the pre-slice width.
+  mlir::Operation *defOp = yieldOp.getOperand(i).getDefiningOp();
+  if (!defOp || !forOp->isProperAncestor(defOp) ||
+      mlir::isa<mlir::arith::ConstantOp>(defOp))
+    return false;
+  return !hasWidthMixingCarryConsumer(forOp, yieldOp, i);
+}
+
+/// Align each scf.for init, iter_arg and result with its final yield type.
+///
+/// Why the yield is the authority: the body walk that narrows the yielded
+/// value runs after the pre-walk alignment, so the pre-walk types are stale;
+/// only what the body finally yields states the width the loop computes.
+///
+/// How:
+///   - let canNarrowCarriedSlot() reject a live carried value, an
+///     outside-defined or constant yield, and a width-mixing consumer;
+///   - retype the result and iter_arg, then re-materialise the init;
+///   - return whether a type changed, so the caller can run to a fixpoint.
+///
+/// A non-constant init that cannot follow is left at its own type: its only
+/// consumer is the loop, so the verifier reports the mismatch loudly.
+static bool alignForCarriedWidthsFromYield(mlir::scf::ForOp forOp) {
+  auto yieldOp =
+      mlir::dyn_cast<mlir::scf::YieldOp>(forOp.getBody()->getTerminator());
+  if (!yieldOp)
+    return false;
+  bool changed = false;
+  for (unsigned i = 0; i < forOp.getNumRegionIterArgs(); ++i) {
+    Type targetTy = yieldOp.getOperand(i).getType();
+    // canNarrowCarriedSlot() alone owns the policy, including the slot that
+    // already agrees: retyping it is a no-op, but its init may still disagree.
+    if (!canNarrowCarriedSlot(forOp, yieldOp, i)) {
+      LLVM_DEBUG(llvm::dbgs()
+                 << "carried slot " << i
+                 << " keeps its width: a live iter_arg or a width-mixing "
+                    "consumer refuses the yield type\n");
+      continue;
+    }
+    // Settle the init first and leave the whole slot alone when it cannot
+    // follow. Retyping the result and iter_arg first would move the failure
+    // from "iter_arg and yielded value differ" to "init and iter_arg differ",
+    // which hides the defect the verifier was reporting. A nested loop whose
+    // init is this loop result retries on the next fixpoint round, when the
+    // result already carries the final type.
+    Value init = forOp.getInitArgs()[i];
+    Value newInit = tryRemakeInitAtType(forOp, init, targetTy);
+    if (!newInit) {
+      LLVM_DEBUG(llvm::dbgs()
+                 << "carried slot " << i
+                 << " keeps its width: the init cannot follow the yield "
+                    "type\n");
+      continue;
+    }
+    if (forOp.getResult(i).getType() != targetTy) {
+      forOp.getResult(i).setType(targetTy);
+      changed = true;
+    }
+    if (forOp.getRegionIterArg(i).getType() != targetTy) {
+      forOp.getRegionIterArg(i).setType(targetTy);
+      changed = true;
+    }
+    if (newInit != init) {
+      forOp.getInitArgsMutable().slice(i, 1).assign(ValueRange(newInit));
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+// Make a tt.expand_dims result follow its (final) source shape.
+//
+// Why: expand_dims states its axis outright, so the result is a function of
+// the source; once a top-level value is narrowed by the main slicer the
+// result must follow, or it fails: tt.expand_dims op inferred type(s)
+// tensor<1x1xf32> are incompatible with tensor<1x4xf32>.
+static bool alignExpandDimsResult(triton::ExpandDimsOp expandOp) {
+  if (definesARange(expandOp.getSrc()))
+    return false;
+  auto srcType = mlir::dyn_cast<RankedTensorType>(expandOp.getSrc().getType());
+  auto resType = mlir::dyn_cast<RankedTensorType>(expandOp.getType());
+  if (!srcType || !resType)
+    return false;
+  llvm::SmallVector<int64_t> shape(srcType.getShape());
+  shape.insert(shape.begin() + expandOp.getAxis(), 1);
+  if (llvm::ArrayRef<int64_t>(shape) == resType.getShape())
+    return false;
+  expandOp.getResult().setType(RankedTensorType::get(
+      shape, resType.getElementType(), resType.getEncoding()));
+  return true;
+}
+
 // Make a triton_xpu.convert_layout result carry its source shape.
 //
 // Why: convert_layout only changes the encoding, so once a region-body slice
 // narrows its source the result shape has to follow, or the op fails its own
 // verifier ("convert_layout op requires the same shape for all operands and
 // results"). sparse_broadcast_to's `combo` select is the case this hits.
-static void alignConvertLayoutShape(triton::xpu::ConvertLayoutOp cvtOp) {
+static bool alignConvertLayoutShape(triton::xpu::ConvertLayoutOp cvtOp) {
   auto srcType = mlir::dyn_cast<RankedTensorType>(cvtOp.getSrc().getType());
   auto resType = mlir::dyn_cast<RankedTensorType>(cvtOp.getType());
   if (!srcType || !resType || srcType.getShape() == resType.getShape())
-    return;
+    return false;
   cvtOp.getResult().setType(RankedTensorType::get(
       srcType.getShape(), resType.getElementType(), resType.getEncoding()));
+  return true;
+}
+
+/// Clamp a tensor's cluster encoding so no core claims more of an axis than
+/// the tensor has.
+///
+/// Why: a settle rule that narrows a shape without touching its encoding
+/// leaves sizePerCore describing a tile the shape can no longer hold, and
+/// emitOffsetForClusterLayout then enumerates only the rows that fit in
+/// product(sizePerCore). A 32x128 value still carrying sizePerCore=[1,1024]
+/// covers rows 0..3 and repeats every column 8 times; reduce groups results by
+/// those offsets, so 32 rows collapse into 4 distinct answers. Nothing checks
+/// the pair -- ClusterLayoutAttr::verify only looks at rank and order -- so
+/// the wrong answer is silent.
+///
+/// How: clamp each sizePerCore axis to the tensor's extent and keep
+/// coresPerGroup / groupsPerCluster / order as they were, so only the claim
+/// that no longer fits changes.
+static Attribute clampClusterSizePerCore(RankedTensorType type) {
+  auto encoding =
+      mlir::dyn_cast<triton::xpu::ClusterLayoutAttr>(type.getEncoding());
+  if (!encoding)
+    return type.getEncoding();
+  llvm::ArrayRef<int64_t> shape = type.getShape();
+  llvm::ArrayRef<unsigned> sizePerCore = encoding.getSizePerCore();
+  if (sizePerCore.size() != shape.size())
+    return type.getEncoding();
+  llvm::SmallVector<unsigned> clamped(sizePerCore);
+  bool changed = false;
+  for (size_t dim = 0; dim < shape.size(); ++dim) {
+    if (static_cast<int64_t>(clamped[dim]) <= shape[dim])
+      continue;
+    clamped[dim] = static_cast<unsigned>(std::max<int64_t>(shape[dim], 1));
+    changed = true;
+  }
+  if (!changed)
+    return type.getEncoding();
+  return triton::xpu::ClusterLayoutAttr::get(
+      type.getContext(), clamped, encoding.getCoresPerGroup(),
+      encoding.getGroupsPerCluster(), encoding.getOrder());
+}
+
+// Make a triton_xpu.broadcast result keep following its source's non-unit
+// dims.
+//
+// Why: broadcast may only stretch dims whose source is 1 (TritonXPUOps.td:
+// "You cannot change the size of a non-1 dimension"). The main slicer and
+// alignExpandDimsResult narrow a staged tile -- histogramdd_from_bin_tensors
+// takes the edge slab 1x1024 -> 1x128 -- but they leave the broadcast result
+// at the pre-slice width, producing e.g. 1x128 -> 32x1024: a non-unit source
+// dim widened under the verifier's nose (BroadcastOp has no verifier for it),
+// which TritonXPUUnrollControl's getOuterChain later catches with
+// `Assertion srcShape.front() == resShape.front() && "Invalid BroadCast"`
+// and aborts. Restate each result dim the source pins down at the source's
+// value; dims whose source is 1 stay free (the leftover width there is owned
+// by narrowArithOperandUses, which narrows the mixed-width consumer).
+//
+// Forms (edge slab of histogramdd_from_bin_tensors, sliced 1024 -> 128):
+//
+//   before (TTXIR, IR Dump Before Canonicalizer after TritonXPULegalize)
+//     %e = tt.expand_dims %edges {axis = 0} : tensor<128xf32, #slice0>
+//          -> tensor<1x128xf32, #cluster3>              // <-- narrowed here
+//     %b = triton_xpu.broadcast %e : tensor<1x128xf32, #cluster3>
+//          -> tensor<32x1024xf32, #cluster3>            // <-- stale width
+//   after
+//     %b = triton_xpu.broadcast %e : tensor<1x128xf32, #cluster3>
+//          -> tensor<32x128xf32, #cluster3>             // <-- dim1 follows src
+//
+// The repair only ever narrows: a dim is followed when the source pins it and
+// the result is still wider, so no value another rule narrowed is widened back
+// and the fixpoint's monotonicity (and termination) argument holds. The
+// encoding is clamped with the shape, or the narrowed value would keep a
+// per-core tile its extent can no longer hold (see
+// clampClusterSizePerCore).
+static bool alignBroadcastResultShape(triton::xpu::BroadcastOp bcOp) {
+  auto srcType = mlir::dyn_cast<RankedTensorType>(bcOp.getSrc().getType());
+  auto resType = mlir::dyn_cast<RankedTensorType>(bcOp.getType());
+  // TODO(@yanxin11): a vector-typed or rank-mismatched broadcast is left as
+  // it is, so an illegal one still reaches TritonXPUUnrollControl's assert.
+  // Legalize runs before Vectorize, so the main pipeline does not produce
+  // that shape today; add a verifier-backed rejection if it ever does.
+  if (!srcType || !resType ||
+      srcType.getShape().size() != resType.getShape().size())
+    return false;
+  llvm::SmallVector<int64_t> shape(resType.getShape());
+  bool changed = false;
+  for (auto [dim, srcDim] : llvm::enumerate(srcType.getShape())) {
+    // Narrow only: a src dim wider than the result means the slicer cut the
+    // result on purpose, and following src would widen it back.
+    if (srcDim == 1 || shape[dim] <= srcDim)
+      continue;
+    shape[dim] = srcDim;
+    changed = true;
+  }
+  if (!changed)
+    return false;
+  auto narrowed = RankedTensorType::get(shape, resType.getElementType(),
+                                        resType.getEncoding());
+  bcOp.getResult().setType(RankedTensorType::get(
+      shape, resType.getElementType(), clampClusterSizePerCore(narrowed)));
+  return true;
+}
+
+// Re-infer the result types of `op` from its operands via InferTypeOpInterface.
+//
+// Why: a triton_xpu.reduce result follows its operand with the reduced axis
+// dropped -- getSlicedType() cannot express that, so once a region-body slice
+// narrows the operand the result is left stale and the op fails its verifier
+// ("reduce op inferred type(s) ... incompatible with return type(s)"). Called
+// in-region at the settle tails and the scf.if branches, not pass-end.
+static bool reinferResultTypes(mlir::Operation *op) {
+  auto inferOp = mlir::dyn_cast<mlir::InferTypeOpInterface>(op);
+  if (!inferOp)
+    return false;
+  llvm::SmallVector<Type> inferred;
+  if (failed(inferOp.inferReturnTypes(
+          op->getContext(), op->getLoc(), op->getOperands(),
+          op->getAttrDictionary(), op->getPropertiesStorage(), op->getRegions(),
+          inferred)))
+    return false;
+  if (inferred.size() != op->getNumResults())
+    return false;
+  bool changed = false;
+  for (auto [result, type] : llvm::zip(op->getResults(), inferred)) {
+    if (result.getType() == type)
+      continue;
+    result.setType(type);
+    changed = true;
+  }
+  return changed;
 }
 
 Type getSlicedType(const Type &type, llvm::SmallVector<size_t> iterCount,
@@ -448,6 +819,8 @@ static Value buildNarrowView(OpBuilder &builder, Location loc, Value wide,
   auto wideTy = mlir::cast<RankedTensorType>(wide.getType());
   auto narrowTy = RankedTensorType::get(shape, wideTy.getElementType(),
                                         wideTy.getEncoding());
+  narrowTy = RankedTensorType::get(shape, wideTy.getElementType(),
+                                   clampClusterSizePerCore(narrowTy));
   auto constOp = wide.getDefiningOp<mlir::arith::ConstantOp>();
   auto dense = constOp ? mlir::dyn_cast<DenseElementsAttr>(constOp.getValue())
                        : DenseElementsAttr();
@@ -472,8 +845,10 @@ static void retypeTensorResultsTo(mlir::Operation *op,
     auto tensorTy = mlir::dyn_cast<RankedTensorType>(result.getType());
     if (!tensorTy || tensorTy.getShape() == shape)
       continue;
+    auto narrowed = RankedTensorType::get(shape, tensorTy.getElementType(),
+                                          tensorTy.getEncoding());
     result.setType(RankedTensorType::get(shape, tensorTy.getElementType(),
-                                         tensorTy.getEncoding()));
+                                         clampClusterSizePerCore(narrowed)));
   }
 }
 
@@ -903,6 +1278,8 @@ struct SliceLoopCtx {
   llvm::DenseMap<std::pair<uint32_t, uint32_t>, llvm::SmallVector<Value>>
       rangeFamilyByBounds{};
 
+  llvm::SmallPtrSet<Operation *, 32> slicedOps{};
+
   // The rank-1 values this lowering already settled from a dim-stated operand.
   // Why they are kept: the width a reduce result states has to survive the
   // chain below it, and only the first consumer reads the reduce itself.
@@ -926,8 +1303,13 @@ struct SliceLoopCtx {
     return isInnerForRank1Result(rank1Dims, iterCount, op, resIdx, isInner);
   }
 
+  /// Slice each result once per slicing context.
+  ///
+  /// Revisiting an op in a while body would divide its width twice.
   void setSlicedResTy(Operation *op, bool isInner = false,
                       bool needNewEncoding = false) {
+    if (!slicedOps.insert(op).second)
+      return;
     for (auto [i, resTy] : llvm::enumerate(op->getResultTypes())) {
       auto slicedResTy =
           getSlicedType(resTy, iterCount, isInnerForResult(op, i, isInner),
@@ -1885,47 +2267,14 @@ struct SliceLoopCtx {
       forOp.getResult(i).setType(targetTy);
       forOp.getRegionIterArg(i).setType(targetTy);
 
-      // Compare the INIT OPERAND, not the block argument. A block argument
-      // starts out carrying the loop's original type, which is also what the
-      // result type is when the loop needs no slicing -- so testing the
-      // argument skipped the re-creation in exactly the case that needs it.
-      // _col_sum_kernel's accumulator is that case: the for's result is already
-      // tensor<32xf32>, but handleConstantInLoop() had already sliced the
-      // init constant %acc to tensor<1xf32> because the constant is not in
-      // innerChain_ (the closure reaches it from the loop's body, and a loop is
-      // not walked from its own body).
-      if (forOp.getInitArgs()[i].getType() == targetTy)
-        continue;
-
-      auto constOp =
-          forOp.getInitArgs()[i].getDefiningOp<mlir::arith::ConstantOp>();
-      auto targetTensorTy = mlir::dyn_cast<RankedTensorType>(targetTy);
-      if (!constOp || !targetTensorTy)
-        continue;
-      auto attr = mlir::dyn_cast<mlir::DenseElementsAttr>(constOp.getValue());
-      if (!attr)
-        continue;
-      // A splat works at any shape, and both directions occur here: the
-      // histogramdd seed shrank (64 -> 1) and _col_sum_kernel's accumulator
-      // grows (1 -> 32) because handleConstantInLoop() had already sliced it
-      // down. Re-materialise the splat at the target shape rather than reusing
-      // a raw buffer, whose length is the OLD element count.
-      mlir::DenseElementsAttr newValue;
-      if (attr.isSplat()) {
-        newValue = mlir::DenseElementsAttr::get(
-            mlir::cast<ShapedType>(targetTy), attr.getSplatValue<Attribute>());
-      } else {
-        // Otherwise the raw buffer must cover the smaller sliced shape; the
-        // extra elements are the ones the other slices would have used, and
-        // taking the prefix is what the other handlers do too.
-        newValue = reshapeDenseAttrTo(attr, mlir::cast<ShapedType>(targetTy));
-        if (!newValue)
-          continue;
-      }
-      OpBuilder constBuilder(forOp);
-      auto newConstOp = constBuilder.create<mlir::arith::ConstantOp>(
-          constOp.getLoc(), targetTy, newValue);
-      forOp.getInitArgsMutable().slice(i, 1).assign(ValueRange(newConstOp));
+      // Every caller of this function either re-aligns to the yield or to the
+      // result, and both must rebuild a constant init at the same type rule.
+      // tryRemakeInitAtType() owns that rule, so a non-splat buffer prefix and
+      // a splat are handled in exactly one place.
+      Value init = forOp.getInitArgs()[i];
+      Value newInit = tryRemakeInitAtType(forOp, init, targetTy);
+      if (newInit && newInit != init)
+        forOp.getInitArgsMutable().slice(i, 1).assign(ValueRange(newInit));
     }
   }
 
@@ -1956,32 +2305,19 @@ struct SliceLoopCtx {
       } else if (auto ifOp = mlir::dyn_cast<mlir::scf::IfOp>(inBlockOp)) {
         // Set IfOp's childOp Arg Type(Then)
         auto &thenBlock = ifOp.getThenRegion().front();
-        for (auto &thenOp : thenBlock) {
-          bool isInnerOp = inOpChain(innerChain, &thenOp);
-          if (handleShapeContractOp(&thenOp))
-            continue;
-          for (auto thenRes : thenOp.getResults()) {
-            auto slicedOpType =
-                getSlicedType(thenRes.getType(), iterCount, isInnerOp);
-            thenRes.setType(slicedOpType);
-          }
-          if (auto xpuPrintOp = dyn_cast<XPUPrintOp>(thenOp))
-            handleXpuPrintOp(xpuPrintOp);
-        }
+        // Walk the branch the way this function walks any region body, not by
+        // setting each result through getSlicedType(): a reduce cannot be sized
+        // that way (its result follows the operand with the reduced axis
+        // dropped), which left an in-branch reduce stale. Recursing also gives
+        // the branch the settle steps and the nested for/while handling.
+        retypeRegionBodyOps(thenBlock);
         // Set IfOp's childOp Arg Type(Else)
         auto &elseRegion = ifOp.getElseRegion();
         if (!elseRegion.empty()) {
-          for (auto &elseOp : elseRegion.front()) {
-            bool isInnerOp = inOpChain(innerChain, &elseOp);
-            if (handleShapeContractOp(&elseOp))
-              continue;
-            if (auto xpuPrintOp = dyn_cast<XPUPrintOp>(elseOp))
-              handleXpuPrintOp(xpuPrintOp);
-          }
-          for (auto ifRes : ifOp->getResults()) {
-            auto slicedOpType = getSlicedType(ifRes.getType(), iterCount, true);
-            ifRes.setType(slicedOpType);
-          }
+          retypeRegionBodyOps(elseRegion.front());
+          if (slicedOps.insert(ifOp).second)
+            for (auto ifRes : ifOp->getResults())
+              ifRes.setType(getSlicedType(ifRes.getType(), iterCount, true));
         }
         // After if/else body and result types are sliced, constant operands
         // referenced inside the regions may still carry the pre-slice shape.
@@ -2010,6 +2346,12 @@ struct SliceLoopCtx {
             reshapeConstYieldOperandsToMatchResults(elseYield,
                                                     ifOp.getResultTypes());
         }
+        // The recursion sizes tt.reduce; the triton_xpu.reduce form follows its
+        // operand, which a settle step above may have narrowed. Re-derive both
+        // branches from their operands.
+        rederiveXpuReduceResults(thenBlock);
+        if (!elseRegion.empty())
+          rederiveXpuReduceResults(elseRegion.front());
       } else if (auto nestedWhile = dyn_cast<mlir::scf::WhileOp>(inBlockOp)) {
         setSlicedResTy(&inBlockOp, inBlockIsInner);
         handleWhileInLoop(nestedWhile);
@@ -2039,6 +2381,7 @@ struct SliceLoopCtx {
       }
     }
     for (auto op : erasedOps) {
+      slicedOps.erase(op);
       if (op->use_empty())
         op->erase();
     }
@@ -2047,6 +2390,9 @@ struct SliceLoopCtx {
     propagateBlockReduceWidths(block);
     // ... and the consumers that hold the wrong copy of a shared range.
     alignRank1OperandsToKnownDim(block);
+    // ... and the expand_dims / reduce whose source one of those narrowed.
+    rederiveExpandDimsResults(block);
+    rederiveXpuReduceResults(block);
   }
 
   void handleForInLoop(mlir::scf::ForOp forOp, bool isInner) {
@@ -2068,25 +2414,19 @@ struct SliceLoopCtx {
     alignForIterArgsWithResults(forOp);
 
     retypeRegionBodyOps(forOp.getRegion().front());
+
+    // Take the carried types from the yield once the body is final. The walk
+    // above can still narrow what the body yields, and the alignment before it
+    // could only see the pre-walk width -- gru's `for k_block` carries
+    // offs_k / mask_k, its body recomputes both from the already-sliced outer
+    // values, and only the yielded copies came out at the sliced width.
+    // alignForCarriedWidthsFromYield() owns the slot policy: it retypes only a
+    // slot whose init can follow, so a refused slot keeps the mismatch the
+    // verifier reports instead of a rewritten one.
+    alignForCarriedWidthsFromYield(forOp);
   }
 
-  /// Settle the rank-1 widths inside an scf.while the slicing loop carries.
-  ///
-  /// Why: the body walk knows scf.for and scf.if; `scf.while` has no handler at
-  /// all (grep for WhileOp in this file came back empty), so the ops in its two
-  /// regions keep whatever width they were given while the tile around them is
-  /// sliced. linalg_eig's Gauss/QR iteration is one long `while k < N - 2`, and
-  /// its `support = (idx >= k + 1) & (idx < N)` ends up comparing a 1-wide copy
-  /// of the shared arange with an 8-wide one:
-  ///   'arith.cmpi' op failed to verify that result type has i1 element type
-  ///   and same shape as operands
-  ///
-  /// How: run the same three settling steps the for body gets -- stale
-  /// constants against their siblings, the reduce widths down their consumer
-  /// chains, and the operands that hold the wrong copy of a shared range -- on
-  /// both regions. The op types themselves are already sliced by the tree walk;
-  /// what is missing is the agreement between the chains.
-  ///
+  /// Retype both scf.while regions using their incoming argument types.
   void handleWhileInLoop(mlir::scf::WhileOp whileOp) {
     if (whileOp.getBefore().empty() || whileOp.getAfter().empty())
       return;
@@ -2094,26 +2434,111 @@ struct SliceLoopCtx {
     retypeRegionBodyOps(whileOp.getBefore().front());
     retypeRegionBodyOps(whileOp.getAfter().front());
     // The walk can retype what scf.condition forwards, so take the arguments
-    // and the results from it once more -- and then settle the ops that read
-    // those arguments, which the walk sized before they changed. Re-walking
-    // instead would double-slice: setSlicedResTy() divides the type it finds.
+    // and the results from it once more, then settle the ops that read them.
     alignWhileArgsWithOperands(whileOp);
     settleRegionBodyWidths(whileOp.getBefore().front());
     settleRegionBodyWidths(whileOp.getAfter().front());
   }
 
-  /// Re-settle a region body whose block arguments changed after the walk.
-  ///
-  /// How: the three steps that only ever copy a width from one value to
-  /// another -- stale constants against their siblings, the reduce widths down
-  /// their consumer chains, and the operands holding the wrong copy of a
-  /// shared range. None of them re-slices a type, so this is safe to run
-  /// after the walk.
+  /// Propagate final operand widths through the region and its nested blocks.
   void settleRegionBodyWidths(mlir::Block &block) {
     for (mlir::Operation &op : block)
       reshapeConstOperandsToMatchSiblings(&op, /*skipIfInTree=*/false);
     propagateBlockReduceWidths(block);
     alignRank1OperandsToKnownDim(block);
+    rederiveExpandDimsResults(block);
+    rederiveXpuReduceResults(block);
+    for (mlir::Operation &op : block)
+      for (mlir::Region &region : op.getRegions())
+        for (mlir::Block &nested : region.getBlocks())
+          settleRegionBodyWidths(nested);
+    if (alignBlockYieldToParent(block))
+      LLVM_DEBUG(
+          llvm::dbgs()
+          << "rebuilt a yield operand to the type its parent requires\n");
+  }
+
+  /// Rebuild rank-1 yield operands at the width required by the parent.
+  ///
+  /// One branch may use a narrow range while its sibling forwards all lanes.
+  /// TTXIR in TritonXPULegalize, before rebuilding the scf.if yield
+  ///   scf.yield %sum : tensor<1xi32, #cluster1>  // <-- parent expects 2 lanes
+  /// After rebuilding the increment with the 2-wide range
+  ///   %sum2 = arith.addi %blk, %inc2 : tensor<2xi32, #cluster1>
+  ///   scf.yield %sum2 : tensor<2xi32, #cluster1> // <-- matches the sibling
+  bool alignBlockYieldToParent(mlir::Block &block) {
+    if (block.empty())
+      return false;
+    auto yieldOp = mlir::dyn_cast<mlir::scf::YieldOp>(&block.back());
+    if (!yieldOp)
+      return false;
+    llvm::SmallVector<Type> required = getYieldRequiredTypes(yieldOp);
+    if (required.size() != yieldOp.getNumOperands())
+      return false;
+    bool changed = false;
+    for (mlir::OpOperand &use : yieldOp->getOpOperands())
+      changed |=
+          rebuildYieldOperandToType(use, required[use.getOperandNumber()]);
+    return changed;
+  }
+
+  /// The types the parent op requires of a yield it owns.
+  ///
+  /// Why scf.for is absent: the yield of a for is the authority, not its
+  /// result. The body walk narrows what the loop yields after the pre-walk
+  /// alignment has fixed the result type; rebuilding the yield from that
+  /// stale result here would write the pre-slice width back.
+  /// alignForCarriedWidthsFromYield() owns the for direction instead. An if has
+  /// no carried body of its own, so its result types are what both branches
+  /// must reach.
+  llvm::SmallVector<Type> getYieldRequiredTypes(mlir::scf::YieldOp yieldOp) {
+    mlir::Operation *parent = yieldOp->getParentOp();
+    if (!parent)
+      return {};
+    if (mlir::isa<mlir::scf::IfOp>(parent))
+      return llvm::SmallVector<Type>(parent->getResultTypes());
+    if (auto whileOp = mlir::dyn_cast<mlir::scf::WhileOp>(parent))
+      return llvm::SmallVector<Type>(
+          whileOp.getBefore().front().getArgumentTypes());
+    return {};
+  }
+
+  /// Rebuild a yield operand if its required type is rank-1.
+  ///
+  /// TODO(@yanxin11): a same-width operand whose encoding differs from
+  /// `required` is left alone -- the rebuild matches width only and keeps the
+  /// operand's own encoding. No witness has been reduced yet, so the verifier
+  /// still reports that shape.
+  bool rebuildYieldOperandToType(mlir::OpOperand &use, Type required) {
+    auto requiredTy = mlir::dyn_cast<RankedTensorType>(required);
+    if (!requiredTy || requiredTy.getShape().size() != 1)
+      return false;
+    bool rebuilt = false;
+    rebuildMismatchedRank1Operand(use, requiredTy.getShape()[0], rebuilt);
+    return rebuilt;
+  }
+
+  // Re-derive every expand_dims result in `block` from its final source by
+  // re-running handleExpandDimsInLoop(); idempotent, index ranges excluded.
+  //
+  // Why definesARange() and not a bounds lookup: the canonical shape is
+  // make_range -> convert_layout -> expand_dims, so a guard that only reads the
+  // direct defining op misses every cvt-wrapped shared range and lets it be
+  // re-derived at the other axis width. The pass-end sweep already uses this
+  // one, and OutRangeOp only appears there.
+  void rederiveExpandDimsResults(mlir::Block &block) {
+    for (mlir::Operation &op : block)
+      if (auto expandOp = mlir::dyn_cast<triton::ExpandDimsOp>(&op))
+        if (!definesARange(expandOp.getSrc()))
+          handleExpandDimsInLoop(expandOp);
+  }
+
+  // Re-derive every triton_xpu.reduce result in `block` from its operands;
+  // ReduceOp carries InferTypeOpInterface, so its own rule is the authority.
+  void rederiveXpuReduceResults(mlir::Block &block) {
+    for (mlir::Operation &op : block)
+      if (mlir::isa<triton::xpu::ReduceOp>(&op))
+        reinferResultTypes(&op);
   }
 
   /// Make an scf.while's region arguments and results agree with the values
@@ -2193,9 +2618,12 @@ struct SliceLoopCtx {
       }
     }
     for (auto op : erasedOps) {
+      slicedOps.erase(op);
       if (op->use_empty())
         op->erase();
     }
+
+    handleWhileInLoop(whileOp);
   }
 
   void handleIfInLoop(mlir::scf::IfOp ifOp, bool isInner) {
@@ -2215,11 +2643,10 @@ struct SliceLoopCtx {
     SetVector<Operation *> thenToErase;
     for (auto &thenOp : thenBlock) {
       bool isInnerOp = inOpChain(innerChain, &thenOp);
-      for (auto thenRes : thenOp.getResults()) {
-        auto slicedOpType =
-            getSlicedType(thenRes.getType(), iterCount, isInnerOp);
-        thenRes.setType(slicedOpType);
-      }
+      if (slicedOps.insert(&thenOp).second)
+        for (auto thenRes : thenOp.getResults())
+          thenRes.setType(
+              getSlicedType(thenRes.getType(), iterCount, isInnerOp));
       if (auto xpuPrintOp = dyn_cast<XPUPrintOp>(thenOp)) {
         handleXpuPrintOp(xpuPrintOp);
       } else if (auto reduceOpInIf = mlir::dyn_cast<triton::ReduceOp>(thenOp)) {
@@ -2242,19 +2669,20 @@ struct SliceLoopCtx {
     if (auto thenYield =
             dyn_cast<mlir::scf::YieldOp>(thenBlock.getTerminator()))
       reshapeConstYieldOperandsToMatchResults(thenYield, ifOp.getResultTypes());
-    for (auto *op : thenToErase)
+    for (auto *op : thenToErase) {
+      slicedOps.erase(op);
       op->erase();
+    }
 
     // Set IfOp's childOp Arg Type(Else)
     auto &elseRegion = ifOp.getElseRegion();
     if (!elseRegion.empty()) {
       for (auto &elseOp : elseRegion.front()) {
         bool isInnerOp = inOpChain(innerChain, &elseOp);
-        for (auto elseRes : elseOp.getResults()) {
-          auto slicedOpType =
-              getSlicedType(elseRes.getType(), iterCount, isInnerOp);
-          elseRes.setType(slicedOpType);
-        }
+        if (slicedOps.insert(&elseOp).second)
+          for (auto elseRes : elseOp.getResults())
+            elseRes.setType(
+                getSlicedType(elseRes.getType(), iterCount, isInnerOp));
         if (auto xpuPrintOp = dyn_cast<XPUPrintOp>(elseOp))
           handleXpuPrintOp(xpuPrintOp);
       }
@@ -2370,11 +2798,29 @@ struct SliceLoopCtx {
     reshapeConstOperandsToMatchSiblings(op, /*skipIfInTree=*/true);
   }
 
+  // Following a mask into a sibling branch can collect its offset without
+  // collecting the branch itself. Keep scalar constants with outside users
+  // in the enclosing block. They need no slicing, and pulling an atomic
+  // branch into the loop would repeat its update once per slice.
+  //
+  //   before: %c = arith.constant ...; store %c; scf.if %p { use %c }
+  //   after:  %c = arith.constant ...; scf.for { store %c }; scf.if %p { use %c
+  //   }
+  bool hasExternalScalarConstantUse(Operation *op) {
+    auto constant = dyn_cast<arith::ConstantOp>(op);
+    if (!constant || isa<ShapedType>(constant.getType()))
+      return false;
+    return llvm::any_of(constant->getUsers(),
+                        [&](Operation *user) { return !isInTree(user); });
+  }
+
   // Iterate over the sorted op tree in reverse, hoisting each op into the
   // outer for-loop body and dispatching to the per-op handler above.
   void lower(Operation *yieldOp) {
     SetVector<Operation *> toErase;
     for (auto op : llvm::reverse(sortedOpTree)) {
+      if (hasExternalScalarConstantUse(op))
+        continue;
       bool isInner = inOpChain(innerChain, op);
       if (!isa<scf::YieldOp>(op))
         op->moveBefore(yieldOp);
@@ -2393,9 +2839,6 @@ struct SliceLoopCtx {
         handleWhileInLoop(whileOp, isInner);
       } else if (auto ifOp = dyn_cast<mlir::scf::IfOp>(op)) {
         handleIfInLoop(ifOp, isInner);
-      } else if (auto whileOp = dyn_cast<mlir::scf::WhileOp>(op)) {
-        handleDefaultInLoop(op, isInner);
-        handleWhileInLoop(whileOp);
       } else if (auto reshapeOp = dyn_cast<mlir::triton::ReshapeOp>(op)) {
         handleReshapeInLoop(reshapeOp);
       } else if (auto xpuPrintOp = dyn_cast<XPUPrintOp>(op)) {
@@ -2477,8 +2920,11 @@ struct SliceLoopCtx {
         continue;
       reshapeConstOperandsToMatchSiblings(op, /*skipIfInTree=*/false);
     }
-    // Erase replaced ops after all passes over sortedOpTree are done.
+    // Erase replaced ops after all passes over sortedOpTree are done. Drop
+    // each pointer from slicedOps as well: an address reused by a later op
+    // would otherwise look already-sliced and skip its retyping.
     for (auto *op : toErase) {
+      slicedOps.erase(op);
       op->erase();
     }
     // Last: the consumers that hold the wrong copy of a CSE-shared arange.
@@ -3611,16 +4057,33 @@ static mlir::triton::ReduceOp findReduceBehindUpdate(mlir::Operation *update,
   return {};
 }
 
-/// Match iter_arg `argIdx` of `forOp` as `acc = acc + tl.sum(tile, axis=0)`.
+/// Match iter_arg `argIdx` of `forOp` as `acc = acc <op> tl.<reduce>(tile,
+/// axis=0)`.
 static std::optional<OpTree::FoldedAccumulator>
 matchFoldedAccumulator(mlir::scf::ForOp forOp, mlir::scf::YieldOp yield,
                        unsigned argIdx) {
+  // The folding itself is update-agnostic -- it rewires the carry and keeps
+  // the update op's `acc <op> reduce` form -- so an associative carry with a
+  // matching reduce combine folds. Only add was admitted, which left
+  // `acc = tl.maximum(acc, tl.max(..., axis=0))` unfolded: the slicing loop
+  // dropped every slice's partial but the last (measured on the smm gather
+  // pattern). hasMatchingCombine() below still pins the reduce's combine to
+  // the update op, so a max carry can only pair with a max reduce. Max/min
+  // ride the axis-0 slicing loop only: an axis-1 max carry (flag_gems amax
+  // dim=1) folded wrong on 24% of the result, so it stays unfolded.
   mlir::Operation *update = yield.getOperand(argIdx).getDefiningOp();
-  if (!update || !isa<mlir::arith::AddFOp, mlir::arith::AddIOp>(update))
+  if (!update)
     return std::nullopt;
   auto reduceOp =
       findReduceBehindUpdate(update, forOp.getRegionIterArg(argIdx));
   if (!reduceOp)
+    return std::nullopt;
+  if (!isa<mlir::arith::AddFOp, mlir::arith::AddIOp>(update) &&
+      !(isa<mlir::arith::MaxNumFOp, mlir::arith::MaxSIOp, mlir::arith::MaxUIOp,
+            mlir::arith::MaximumFOp, mlir::arith::MinNumFOp,
+            mlir::arith::MinSIOp, mlir::arith::MinUIOp,
+            mlir::arith::MinimumFOp>(update) &&
+        reduceOp.getAxis() == 0))
     return std::nullopt;
   if (!isReproducibleInit(forOp.getInitArgs()[argIdx]))
     return std::nullopt;
@@ -4065,6 +4528,148 @@ mlir::triton::ReduceOp OpTree::findFlipBroadcastReduce() {
   return {};
 }
 
+/// Whether `op`, or anything nested in it, reads a value defined in `region`.
+///
+/// Why: lower() moves every tree op into the slicing loop, so a consumer left
+/// behind reads a value the loop region now owns. MLIR calls that a dominance
+/// violation, and the width repair makes it worse: the consumer chain is
+/// dragged to the sliced width while the loop it feeds keeps the full tile.
+static bool hasOperandDefinedInRegion(mlir::Operation *op,
+                                      mlir::Region &region) {
+  bool found = false;
+  op->walk([&](mlir::Operation *inner) {
+    for (mlir::Value operand : inner->getOperands()) {
+      mlir::Region *owner = operand.getParentRegion();
+      if (owner && region.isAncestor(owner))
+        found = true;
+    }
+  });
+  return found;
+}
+
+/// Whether `op` may run once per slice instead of once.
+///
+/// Why: pulling an op into the slicing loop multiplies its executions by the
+/// slice count. A sliced store writes a different lane each round, so that is
+/// the point; an atomic accumulates, so the repeat would change the result.
+///
+/// WARNING: a store whose value and pointer were never sliced writes the same
+/// bytes once per slice. That is wasted bandwidth, not a wrong result, so it
+/// is allowed here.
+static bool isSafeToRunPerSlice(mlir::Operation *op) {
+  bool safe = true;
+  op->walk([&](mlir::Operation *inner) {
+    auto atomicSim = inner->getAttrOfType<mlir::BoolAttr>("atomicSim");
+    if (atomicSim && atomicSim.getValue())
+      safe = false;
+    if (mlir::isa<mlir::triton::AtomicRMWOp, mlir::triton::AtomicCASOp>(inner))
+      safe = false;
+  });
+  return safe;
+}
+
+/// Whether `op` has to move into the slicing loop `loopOp` built from `region`.
+static bool isPullableTrailingConsumer(mlir::Operation *op,
+                                       mlir::Region &region) {
+  if (op->hasTrait<mlir::OpTrait::IsTerminator>())
+    return false;
+  if (!hasOperandDefinedInRegion(op, region))
+    return false;
+  return isSafeToRunPerSlice(op);
+}
+
+/// A branch may follow a sliced address into the loop while its independent
+/// width check stays behind. Hoist only a pure integer comparison whose
+/// operands are already available at the loop. Earlier placement also keeps
+/// the comparison in scope for users that stay outside.
+///   before: scf.for {...}; %ok = cmpi %width, %two; scf.if %ok {...}
+///   after:  %ok = cmpi %width, %two; scf.for {...; scf.if %ok {...}}
+static void hoistBranchComparison(mlir::Operation &op, mlir::scf::ForOp loop) {
+  auto branch = dyn_cast<scf::IfOp>(op);
+  if (!branch)
+    return;
+  auto cmp = branch.getCondition().getDefiningOp<arith::CmpIOp>();
+  if (!cmp || cmp->getBlock() != loop->getBlock() ||
+      !loop->isBeforeInBlock(cmp))
+    return;
+  DominanceInfo dom;
+  if (llvm::all_of(cmp->getOperands(), [&](Value value) {
+        return dom.dominates(value, loop.getOperation());
+      }))
+    cmp->moveBefore(loop);
+}
+
+/// Move the ops that read the slicing loop's own values into it.
+///
+/// Why: lower() hoists every tree op into the slicing loop, and a consumer
+/// that stayed in the enclosing block then reads a value defined inside it.
+/// linalg_qr's `put_Q` branch is that consumer: it reads the sliced `A` and
+/// `tau_arr` loop results, so the module fails with `operand #N does not
+/// dominate this use`, and on the shapes that get past that the width repair
+/// narrows the branch chain while the scf.for inside it keeps the full tile
+/// (`0-th init and 0-th region iter_arg have different type`).
+///
+/// How:
+///   - only look at the ops after the loop in the same block;
+///   - move each consumer before the loop's yield, keeping program order;
+///   - repeat until nothing moves, so a chain of consumers follows the first;
+///   - record what moved, so the caller can slice the region bodies that came
+///     with it.
+///
+/// TTXIR, IR Dump After TritonXPULegalize (linalg_qr, shape (8,8)):
+///
+///   before
+///     scf.for %i = 0 to 8 {                       // the slicing loop
+///       %41:2 = scf.for ... -> (tensor<1x8xf32>, tensor<8xf32>)
+///     }
+///     scf.if %put_Q {                             // <-- 起点: left outside
+///       %20 = arith.select ... : tensor<1x8xf32>
+///       %22 = scf.for ... iter_args(%20) -> tensor<8x8xf32>  // <-- 1x8 init
+///       %36 = arith.select %35, %41#1, %cst       // <-- %41 is out of scope
+///     }
+///   after
+///     scf.for %i = 0 to 8 {
+///       %41:2 = scf.for ... -> (tensor<1x8xf32>, tensor<8xf32>)
+///       scf.if %put_Q {                           // <-- moved in, %41 in
+///       scope
+///         %69 = scf.for ... iter_args(%67) -> tensor<1x8xf32>  // <-- sliced
+///       }
+///     }
+static void
+pullTrailingConsumersIntoLoop(mlir::scf::ForOp loopOp, mlir::Operation *yieldOp,
+                              llvm::SmallVector<mlir::Operation *> &pulled) {
+  mlir::Block *block = loopOp->getBlock();
+  bool hasMovedAny = true;
+  while (hasMovedAny) {
+    hasMovedAny = false;
+    for (mlir::Operation &op : llvm::make_early_inc_range(*block)) {
+      if (!loopOp->isBeforeInBlock(&op))
+        continue;
+      if (!isPullableTrailingConsumer(&op, loopOp.getRegion()))
+        continue;
+      hoistBranchComparison(op, loopOp);
+      op.moveBefore(yieldOp);
+      pulled.push_back(&op);
+      hasMovedAny = true;
+    }
+  }
+}
+
+/// Give the region bodies that came in with `pulled` the slice treatment.
+///
+/// Why: those bodies were never in the op tree, so lower() never sized them.
+/// Inside the slicing loop they now sit beside sliced values, and the same two
+/// steps a loop body gets are what makes them agree.
+static void settlePulledRegionBodies(SliceLoopCtx &ctx,
+                                     llvm::ArrayRef<mlir::Operation *> pulled) {
+  for (mlir::Operation *op : pulled)
+    for (mlir::Region &region : op->getRegions())
+      for (mlir::Block &nested : region.getBlocks()) {
+        ctx.retypeRegionBodyOps(nested);
+        ctx.settleRegionBodyWidths(nested);
+      }
+}
+
 void OpTree::lowerSlicingLoop() {
   // Flip detection: when the tree's scan -- or a reduce whose total is needed
   // per source iteration -- executes inside a host scf.for that is itself a
@@ -4168,6 +4773,12 @@ void OpTree::lowerSlicingLoop() {
                    idx,
                    upper};
   ctx.lower(yieldOp);
+
+  // The consumers left behind read values this loop now owns; bring them in
+  // and size the region bodies that come with them.
+  llvm::SmallVector<mlir::Operation *> pulled;
+  pullTrailingConsumersIntoLoop(forLoopOp, yieldOp, pulled);
+  settlePulledRegionBodies(ctx, pulled);
 
   // Hand the complete reduction back as the loop result. lower() has replaced
   // the tt.reduce with the XPU op and sliced its type, so read both off the op
@@ -5166,12 +5777,59 @@ struct TritonXPULegalizePass
   /// on the `pre - mean` of `norm = (pre - mean) * rsqrt(var + eps)`, where
   /// `pre` is the sliced 2-D tile and `mean` the reduce result broadcast back.
   ///
-  /// How: run to a fixpoint; the single rule only copies a shape from one
-  /// value to another, so it cannot oscillate -- loop until a pass narrows
-  /// nothing, with no round cap.
+  /// How: run the five shape-copying rules -- arith narrowing, reduce
+  /// re-inference, carried-width alignment, and the convert_layout /
+  /// expand_dims / broadcast follow-ups -- in one loop until none of them
+  /// changes a type.
+  /// Each rule copies a shape from one value to another, and a copy can expose
+  /// a mismatch another rule owns: an aligned carried slot leaves an arith use
+  /// at the old width, and a re-inferred reduce result feeds a carried yield.
+  /// That is why they share one fixpoint instead of a fixed order. No rule
+  /// widens a value another rule narrowed, so the loop terminates without a
+  /// round cap.
   void settleModuleWidths(mlir::ModuleOp m) {
-    while (narrowArithOperandUses(m)) {
+    bool changed = true;
+    while (changed) {
+      changed = narrowArithOperandUses(m);
+      changed |= applyModuleWide<mlir::triton::xpu::ReduceOp>(
+          m, [&](mlir::triton::xpu::ReduceOp op) {
+            return reinferResultTypes(op);
+          });
+      // The walk is post-order, so an inner loop is settled before the parent
+      // yield that forwards its result.
+      changed |= applyModuleWide<mlir::scf::ForOp>(m, [&](mlir::scf::ForOp op) {
+        return alignForCarriedWidthsFromYield(op);
+      });
+      changed |= applyModuleWide<triton::xpu::ConvertLayoutOp>(
+          m, [&](triton::xpu::ConvertLayoutOp op) {
+            return alignConvertLayoutShape(op);
+          });
+      changed |= applyModuleWide<triton::ExpandDimsOp>(
+          m,
+          [&](triton::ExpandDimsOp op) { return alignExpandDimsResult(op); });
+      changed |= applyModuleWide<triton::xpu::BroadcastOp>(
+          m, [&](triton::xpu::BroadcastOp op) {
+            return alignBroadcastResultShape(op);
+          });
     }
+  }
+
+  /// Apply `fix` to every op of type `OpTy` and report whether any rule
+  /// reported a change.
+  ///
+  /// Why one template instead of one wrapper per op: the fixpoint rules share
+  /// this body exactly (walk and OR the rule's report into changed), so
+  /// separate wrappers would be one copy per rule.
+  ///
+  /// NOTE: the report comes from the rule, not from a result-type diff. A
+  /// carried slot can change only its iter_arg or its init while the result
+  /// type already agrees; a type diff would hide that change and stop the
+  /// fixpoint one round early.
+  template <typename OpTy, typename Fn>
+  bool applyModuleWide(mlir::ModuleOp m, Fn &&fix) {
+    bool changed = false;
+    m.walk([&](OpTy op) { changed |= fix(op); });
+    return changed;
   }
 
   /// Give every arith op that mixes two widths a narrow VIEW of the wide
@@ -5191,9 +5849,10 @@ struct TritonXPULegalizePass
           isFailingVerifier(op) && hasMixedTensorWidths(op))
         work.push_back(op);
     });
+    bool changed = false;
     for (mlir::Operation *op : work)
-      narrowOneArithOp(op);
-    return !work.empty();
+      changed |= narrowOneArithOp(op);
+    return changed;
   }
 
   /// Whether `op` currently fails its own verifier.
@@ -5242,15 +5901,16 @@ struct TritonXPULegalizePass
   /// every slice now reads the same leading elements. This repair is here to
   /// turn a hard compile failure into a kernel that builds and runs; the
   /// numeric gap is tracked separately.
-  void narrowOneArithOp(mlir::Operation *op) {
+  bool narrowOneArithOp(mlir::Operation *op) {
     auto shape = tryGetNarrowestOperandShape(op);
     if (!shape)
-      return;
+      return false;
     OpBuilder builder(op);
     for (mlir::OpOperand &use : op->getOpOperands())
       if (isWiderThan(use.get(), *shape))
         use.set(buildNarrowView(builder, op->getLoc(), use.get(), *shape));
     retypeTensorResultsTo(op, *shape);
+    return true;
   }
 
   void lowerRemainingMakeRanges(mlir::ModuleOp m) {
@@ -5527,16 +6187,6 @@ struct TritonXPULegalizePass
     // the last mismatch only exists once every tree is done. This is the only
     // point that sees the whole module.
     settleModuleWidths(m);
-
-    // A region-body slice may narrow a convert_layout's source after the op's
-    // own result was set; realign result shape to source (encoding-only op).
-    // Runs after settleModuleWidths so every tree-driven narrowing is in; it
-    // does not catch a source narrowed by a later step (the expand_dims / splat
-    // class, which needs in-region handling and is tracked separately).
-    m.walk([&](triton::xpu::ConvertLayoutOp cvtOp) {
-      alignConvertLayoutShape(cvtOp);
-    });
-    // Lower any tt.make_range that wasn't consumed by the slicing loop.
     lowerRemainingMakeRanges(m);
 
     // Hoist loop-invariant GM2LM[Mask] chains to FuncOp entry block.

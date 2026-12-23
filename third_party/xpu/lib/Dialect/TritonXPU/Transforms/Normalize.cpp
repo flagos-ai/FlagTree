@@ -100,6 +100,32 @@ struct BypassCmpIExtUI : public OpRewritePattern<arith::ExtUIOp> {
   }
 };
 
+/// Whether a compare can reach the vector form the fused op assumes.
+///
+/// Why: doCompareExtUI8Fusion replaces cmpf + extui with triton_xpu.cmpf on the
+/// assumption that Vectorize later rewrites it into VCmpFOp, the only form
+/// ConvertTritonXPUToLLVM has a pattern for. Vectorize walks an operand only
+/// when its definition has a vector form. arith.uitofp has none --
+/// TTX_SCALAR_TO_VECTOR_OPS lists arith::SIToFPOp and not its unsigned twin --
+/// so a uint8 compare fused here was left as a scalar triton_xpu.cmpf and
+/// failed to legalize.
+///
+/// How:
+///   - accept an operand with no defining op in this region;
+///   - accept a definition that has a vector form or is retyped in place;
+///   - reject anything else, which leaves cmpf + extui + store unfused.
+static bool canReachVectorForm(mlir::arith::CmpFOp cmpFOp) {
+  auto isVectorizableOperand = [](mlir::Value operand) {
+    mlir::Operation *definition = operand.getDefiningOp();
+    if (!definition)
+      return true;
+    return hasVectorForm(definition) ||
+           mlir::isa<TTX_VECTORIZE_RETYPE_OPS>(definition);
+  };
+  return isVectorizableOperand(cmpFOp.getLhs()) &&
+         isVectorizableOperand(cmpFOp.getRhs());
+}
+
 struct TritonXPUNormalize
     : public impl::TritonXPUNormalizeBase<TritonXPUNormalize> {
   using impl::TritonXPUNormalizeBase<
@@ -181,6 +207,10 @@ struct TritonXPUNormalize
       return;
     // Fuse CmpFOp(i1) + ExtUIOp(i8) + StoreOp = CmpFOp(i32) + StoreOp
     if (auto cmpFOp = extUIOp.getIn().getDefiningOp<arith::CmpFOp>()) {
+      // Fusing a compare Vectorize cannot reach leaves a scalar
+      // triton_xpu.cmpf behind, which has no lowering.
+      if (!canReachVectorForm(cmpFOp))
+        return;
       if (inElemTy.isInteger(1) && outElemTy.isInteger(8)) {
         for (auto user : extUIOp.getOut().getUsers()) {
           if (auto storeOp = dyn_cast<triton::xpu::StoreOp>(user)) {

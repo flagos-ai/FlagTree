@@ -1,4 +1,5 @@
 #include "triton/Analysis/Allocation.h"
+#include "triton/Analysis/NewAnalysis/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/AllocateSharedMemoryUtility.h"
 #include "triton/Conversion/TritonXPUToLLVM/Passes.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
@@ -15,20 +16,20 @@ namespace {
 
 unsigned getXPUAllocationAnalysisScratchSize(Operation *op) {
   if (auto reduceOp = dyn_cast<triton::xpu::ReduceOp>(op)) {
-    auto srcTy = cast<RankedTensorType>(reduceOp.getOperands()[0].getType());
-    auto smemShape = convertType<unsigned>(srcTy.getShape());
-    smemShape[reduceOp.getAxis()] = 64;
-
-    unsigned bytesPerElem = 0;
-    for (const auto &ty : reduceOp.getElementTypes()) {
-      bytesPerElem +=
-          ceil<unsigned>(getElementTypeOrSelf(ty).getIntOrFloatBitWidth(), 8);
-    }
-    return bytesPerElem * product<unsigned>(smemShape);
+    return ReduceOpHelper(reduceOp).getXPUScratchSizeInBytes();
   }
 
-  if (isa<triton::xpu::ScanOp>(op))
-    return 128 * 4;
+  if (auto scanOp = dyn_cast<triton::xpu::ScanOp>(op)) {
+    ScanLoweringHelper helper(scanOp);
+    unsigned elems = helper.getScratchSizeInElemsXPU();
+    unsigned bytesPerElem = 0;
+    for (const auto &ty : scanOp.getElementTypes()) {
+      bytesPerElem +=
+          (getElementTypeOrSelf(ty).getIntOrFloatBitWidth() + 7u) / 8u;
+    }
+    unsigned carrySlots = scanOp.getLoopIndex() ? 1 : 0;
+    return bytesPerElem * (2 * elems + carrySlots);
+  }
 
   return triton::defaultAllocationAnalysisScratchSizeFn(op);
 }

@@ -27,22 +27,28 @@ def set_iterable_path(iterable: IterableType, path: tuple[int, ...], val: Any):
     prev._setitem(path[-1], val)
 
 
-def find_paths_if(iterable: Union[IterableType, Any], pred: Callable[[ObjPath, Any], bool]) -> list[ObjPath]:
+def is_iterable(x: Any) -> bool:
     from .language import core
-    is_iterable: Callable[[Any], bool] = lambda x: isinstance(x, (list, tuple, core.tuple, core.tuple_type))
-    # We need to use dict so that ordering is maintained, while set doesn't guarantee order
-    ret: dict[ObjPath, None] = {}
+    return isinstance(x, (list, tuple, core.tuple, core.tuple_type))
 
-    def _impl(path: tuple[int, ...], current: Any):
-        if is_iterable(current):
-            for idx, item in enumerate(current):
-                _impl((*path, idx), item)
-        elif pred(path, current):
-            ret[path] = None
 
-    _impl((), iterable)
+def apply_with_path(value: Any, fn: Callable[[ObjPath, Any], None], _path: ObjPath = ()) -> None:
+    if is_iterable(value):
+        for idx, item in enumerate(value):
+            apply_with_path(item, fn, (*_path, idx))
+    else:
+        fn(_path, value)
 
-    return list(ret.keys())
+
+def find_paths_if(iterable: Union[IterableType, Any], pred: Callable[[ObjPath, Any], bool]) -> list[ObjPath]:
+    paths = []
+
+    def collect(path, value):
+        if pred(path, value):
+            paths.append(path)
+
+    apply_with_path(iterable, collect)
+    return paths
 
 
 def is_power_of_two(x):

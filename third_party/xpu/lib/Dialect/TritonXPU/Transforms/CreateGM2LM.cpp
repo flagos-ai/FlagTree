@@ -54,6 +54,36 @@ static mlir::triton::MemorySyncMode getXPUMemSyncMode(Operation *op) {
   return mlir::triton::MemorySyncMode::SYNC;
 }
 
+// Entry arguments are common to every program, unlike loop iter_args.
+static bool isKernelArgument(Value value) {
+  auto arg = dyn_cast<BlockArgument>(value);
+  return arg && isa<triton::FuncOp>(arg.getOwner()->getParentOp()) &&
+         arg.getOwner()->isEntryBlock();
+}
+
+// A pointer argument plus a constant or another argument names the same
+// cell in every program. Record it before simulation loses the RMW op.
+static bool isGridInvariantAddress(Value ptr) {
+  if (auto add = ptr.getDefiningOp<triton::AddPtrOp>()) {
+    if (!add.getOffset().getDefiningOp<arith::ConstantOp>() &&
+        !isKernelArgument(add.getOffset()))
+      return false;
+    ptr = add.getPtr();
+  }
+  return isKernelArgument(ptr);
+}
+
+static bool isSharedExtremum(triton::AtomicRMWOp op) {
+  // StoreControl assigns a scalar reduction's write to one core. Serializing
+  // clusters alone cannot make a general scalar RMW return the old value.
+  if (!op->use_empty() || !op.getVal().getDefiningOp<triton::ReduceOp>())
+    return false;
+  auto kind = op.getAtomicRmwOp();
+  return (kind == RMWOp::MIN || kind == RMWOp::MAX) &&
+         op.getVal().getType().isInteger(64) &&
+         isGridInvariantAddress(op.getPtr());
+}
+
 bool replaceAtomicOp(mlir::ModuleOp m) {
   bool getAtomicRMWOp = false;
 
@@ -536,6 +566,15 @@ struct TritonXPUCreateGM2LMPass
     if (oneCoreActOnly)
       oneCoreCalculationEncodingSet(m);
 
+    // KL3 lowers i64 min/max to load + compare + store. One active core per
+    // cluster still lets two clusters overwrite the same accumulated value.
+    if (atomicSim && xpuArch == 3)
+      m.walk([](triton::AtomicRMWOp op) {
+        auto func = op->getParentOfType<triton::FuncOp>();
+        if (func && isSharedExtremum(op))
+          func->setAttr("triton_xpu.serial_grid",
+                        UnitAttr::get(op.getContext()));
+      });
     if (atomicSim)
       hasAtomicSim = atomicSimulation(m);
 
@@ -609,7 +648,7 @@ struct TritonXPUCreateGM2LMPass
                   loc, lmPtrType, loadOp.getPtr(), loadOp.getMask(),
                   loadOp.getOther(), emptyBufPtr, offsetState, INT32_MIN, -1,
                   -1, -1, -1, false, loadOp.getSyncMode(), hasAtomicSim, false,
-                  handwrittenOffsetState);
+                  handwrittenOffsetState, ::mlir::IntegerAttr());
               loadOp.setOperand(0, gm2lmOp.getResult());
               loadOp.getResult().setType(extFOp.getType());
               extFOp.getResult().replaceAllUsesWith(loadOp.getResult());
@@ -642,7 +681,7 @@ struct TritonXPUCreateGM2LMPass
             loc, lmPtrType, loadOp.getPtr(), loadOp.getMask(),
             loadOp.getOther(), emptyBufPtr, offsetState, INT32_MIN, -1, -1, -1,
             -1, false, loadOp.getSyncMode(), hasAtomicSim, false,
-            handwrittenOffsetState);
+            handwrittenOffsetState, ::mlir::IntegerAttr());
         loadOp.setOperand(0, gm2lmOp.getResult());
       }
     });

@@ -16,7 +16,7 @@ from ..language import constexpr, str_to_ty, tensor, tuple as tl_tuple
 from ..language.core import _unwrap_if_constexpr, base_value, base_type
 # ideally we wouldn't need any runtime component
 from ..runtime.jit import get_jit_fn_file_line, get_full_name, JITCallable, BoundConstexprFunction, ConstexprFunction, JITFunction
-from .._utils import find_paths_if, get_iterable_path, set_iterable_path, is_namedtuple
+from .._utils import apply_with_path, find_paths_if, get_iterable_path, set_iterable_path, is_namedtuple
 from .hint_manager import hint_trigger
 
 from .errors import (CompilationError, CompileTimeAssertionFailure, UnsupportedLanguageConstruct)
@@ -76,6 +76,8 @@ def _check_fn_args(node, fn, args):
 def _apply_to_tuple_values(value, fn):
     if is_namedtuple(type(value)):
         fields = value._fields
+    elif isinstance(value, builtins.tuple):
+        fields = None
     elif isinstance(value, language.tuple):
         fields = value.type.fields
     else:
@@ -85,6 +87,14 @@ def _apply_to_tuple_values(value, fn):
     vals = [constexpr(v) if v is None else v for v in vals]
     types = [v.type for v in vals]
     return language.tuple(vals, language.tuple_type(types, fields))
+
+
+def normalize_value(value):
+    if isinstance(value, (builtins.tuple, language.tuple)):
+        return _apply_to_tuple_values(value, normalize_value)
+    if _is_triton_value(value):
+        return value
+    return constexpr(value)
 
 
 def flatten_values_to_ir(values: Iterable[base_value]):
@@ -143,6 +153,7 @@ class enter_sub_region:
         # record lscope & local_defs in the parent scope
         self.liveins = _clone_scope(self.generator.lscope)
         self.prev_defs = _clone_scope(self.generator.local_defs)
+        self.prev_pending_annotations = self.generator.pending_annotations.copy()
         self.generator.local_defs = {}
         self.insert_block = self.generator.builder.get_insertion_block()
         self.insert_point = self.generator.builder.get_insertion_point()
@@ -152,6 +163,7 @@ class enter_sub_region:
         self.generator.builder.restore_insertion_point(self.insert_point)
         self.generator.lscope = self.liveins
         self.generator.local_defs = self.prev_defs
+        self.generator.pending_annotations = self.prev_pending_annotations
 
 
 # Check if the given syntax node has an "early" return
@@ -262,12 +274,7 @@ class ASTFunction:
         return self.flatten_ir_types(builder, self.ret_types)
 
     def serialize(self, builder: ir.builder):
-        # fill up IR values in template
-        # > build function
-        is_val = lambda path, _: path not in self.constants and _ is not None
-        val_paths = list(find_paths_if(self.arg_types, is_val))
-        arg_types = [get_iterable_path(self.arg_types, path) for path in val_paths]
-        arg_types_ir = self.flatten_ir_types(builder, arg_types)
+        arg_types_ir = self.flatten_ir_types(builder, self.arg_types)
         ret_types_ir = self.return_types_ir(builder)
         return builder.get_function_ty(arg_types_ir, ret_types_ir)
 
@@ -279,13 +286,13 @@ class ASTFunction:
             return language.constexpr(None)
 
         vals = make_template(self.arg_types)
-        is_val = lambda path, _: path not in self.constants and _ is not None
-        val_paths = list(find_paths_if(self.arg_types, is_val))
-        # > add IR values to the template
-        cursor = 0
         handles = [fn.args(i) for i in range(fn.get_num_args())]
-        for path in val_paths:
-            ty = get_iterable_path(self.arg_types, path)
+        cursor = 0
+
+        def build_value(path, ty):
+            nonlocal cursor
+            if ty is None:
+                return
             # > set attributes
             attr_specs = self.attrs.get(path, [])
             for attr_name, attr_val in attr_specs:
@@ -293,10 +300,8 @@ class ASTFunction:
             # > build frontend value
             val, cursor = ty._unflatten_ir(handles, cursor)
             set_iterable_path(vals, path, val)
-        # > add constexpr values to the template
-        constants = self.constants
-        for path, val in constants.items():
-            set_iterable_path(vals, path, language.constexpr(val))
+
+        apply_with_path(self.arg_types, build_value)
         return vals
 
 
@@ -396,6 +401,7 @@ class CodeGenerator(ast.NodeVisitor):
         # SSA-construction
         # name => language.tensor
         self.local_defs: Dict[str, tensor] = {}
+        self.pending_annotations: Dict[str, Any] = {}
         self.dereference_name: Callable[[str], Any] = self._define_name_lookup()
         self.fn = None
         # Are we currently visiting an ast.arg's default value?  These have some
@@ -518,6 +524,7 @@ class CodeGenerator(ast.NodeVisitor):
         self.builder.set_loc(loc)
 
     def _find_carries(self, node, liveins, ignore: set[str] = set()):
+        pending_annotations = self.pending_annotations.copy()
         # create loop body block
         block = self.builder.create_block()
         self.builder.set_insertion_point_to_start(block)
@@ -554,6 +561,7 @@ class CodeGenerator(ast.NodeVisitor):
         # reset local scope to not pick up local defs from the dry run.
         self.lscope = liveins.copy()
         self.local_defs = {}
+        self.pending_annotations = pending_annotations
 
         return names, init_handles, init_tys
 
@@ -591,8 +599,11 @@ class CodeGenerator(ast.NodeVisitor):
 
         results = []
         for item in iter:
-            self.set_value(comp.target.id, item)
-            results.append(self.visit(node.elt))
+            if isinstance(comp.target, ast.Tuple):
+                item = self._sanitize_target_value(comp.target, item, sanitize_leaf=False)
+            self.assignTarget(comp.target, item)
+            if all(self.visit(cond) for cond in comp.ifs):
+                results.append(self.visit(node.elt))
         return tl_tuple(results)
 
     # By design, only non-kernel functions can return
@@ -625,6 +636,22 @@ class CodeGenerator(ast.NodeVisitor):
         # basic block in case there are any ops after the return.
         post_ret_block = self.builder.create_block()
         self.builder.set_insertion_point_to_end(post_ret_block)
+
+    def _materialize_equal_to_one_args(self, arg_names):
+        # Keep the argument in the launcher ABI. Only replace its uses, with
+        # the annotated width (a Python constexpr 1 would narrow i64 to i32).
+        if not getattr(self.builder.options, "fold_equal_to_one", False):
+            return
+        make_const = {32: self.builder.get_int32, 64: self.builder.get_int64}
+        for path, attrs in self.prototype.attrs.items():
+            if len(path) != 1 or not any(name == "tt.equal_to_1" and value == 1 for name, value in attrs):
+                continue
+            ty = self.prototype.arg_types[path[0]]
+            if not isinstance(ty, language.core.dtype) or not ty.is_int() or ty.is_bool():
+                continue
+            build = make_const.get(ty.int_bitwidth)
+            if build is not None:
+                self.set_value(arg_names[path[0]], self.semantic.tensor(build(1), ty))
 
     def visit_FunctionDef(self, node):
         arg_names, kwarg_names = self.visit(node.args)
@@ -662,6 +689,7 @@ class CodeGenerator(ast.NodeVisitor):
             self.set_value(arg_name, arg_value)
         insert_pt = self.builder.get_insertion_block()
         self.builder.set_insertion_point_to_start(entry)
+        self._materialize_equal_to_one_args(arg_names)
         # visit function body
         self.visit_compound_statement(node.body)
 
@@ -708,13 +736,15 @@ class CodeGenerator(ast.NodeVisitor):
         # extract attributes
         annotation = self.visit(node.annotation)
         target = self.visit(node.target)
-        value = self.visit(node.value)
+        if node.value is None:
+            self.pending_annotations[target] = annotation
+            return None
         # constexpr
         if annotation == constexpr:
             if target in self.lscope:
                 raise ValueError(f'{target} is already defined.'
                                  f' constexpr cannot be reassigned.')
-            value = constexpr(value)
+            value = normalize_value(self.visit(node.value))
             self.lscope[target] = value
             return self.lscope[target]
         # default: call visit_Assign
@@ -733,8 +763,8 @@ class CodeGenerator(ast.NodeVisitor):
         assert isinstance(target, ast.Name)
         self.set_value(self.visit(target), value)
 
-    def visit_Assign(self, node):
-        # construct values to assign
+    def _sanitize_target_value(self, target, value, sanitize_leaf=True):
+
         def _sanitize_value(value):
             if isinstance(value, language.tuple):
                 return _apply_to_tuple_values(value, _sanitize_value)
@@ -746,14 +776,32 @@ class CodeGenerator(ast.NodeVisitor):
                 value = self.semantic.to_tensor(value)
             return value
 
+        if isinstance(target, ast.Tuple):
+            if not isinstance(value, language.tuple):
+                raise TypeError("cannot unpack non-iterable value")
+            if any(isinstance(elt, ast.Starred) for elt in target.elts):
+                raise NotImplementedError("starred assignment targets are not supported")
+            num_targets, num_values = len(target.elts), len(value.values)
+            if num_values > num_targets:
+                raise ValueError(f"too many values to unpack (expected {num_targets})")
+            if num_values < num_targets:
+                raise ValueError(f"not enough values to unpack (expected {num_targets}, got {num_values})")
+            vals = [self._sanitize_target_value(elt, val, sanitize_leaf) for elt, val in zip(target.elts, value.values)]
+            vals = [constexpr(val) if val is None else val for val in vals]
+            return language.tuple(vals, language.tuple_type([val.type for val in vals], value.type.fields))
+        if isinstance(target, ast.Name) and self.pending_annotations.pop(target.id, None) == constexpr:
+            return normalize_value(value)
+        return _sanitize_value(value) if sanitize_leaf else value
+
+    def visit_Assign(self, node):
         targets = [node.target] if isinstance(node, ast.AnnAssign) else node.targets
         assert len(targets) == 1
         target = targets[0]
         if isinstance(target, ast.Name):
             with self._name_loc_prefix(target.id):
-                values = _sanitize_value(self.visit(node.value))
+                values = self._sanitize_target_value(target, self.visit(node.value))
         else:
-            values = _sanitize_value(self.visit(node.value))
+            values = self._sanitize_target_value(target, self.visit(node.value))
         self.assignTarget(target, values)
 
     def visit_AugAssign(self, node):
@@ -768,6 +816,10 @@ class CodeGenerator(ast.NodeVisitor):
                 setattr(assign, x, y)
         self.visit(assign)
         return self.visit(lhs)
+
+    def visit_NamedExpr(self, node: ast.NamedExpr):
+        self.visit_Assign(ast.Assign(targets=[node.target], value=node.value))
+        return self.dereference_name(node.target.id)
 
     # begin flagtree tle
     def _evaluate_lambda_default(self, node):
@@ -870,6 +922,7 @@ class CodeGenerator(ast.NodeVisitor):
     }
 
     def visit_then_else_blocks(self, node, liveins, then_block, else_block):
+        pending_annotations = self.pending_annotations.copy()
         # then block
         self.builder.set_insertion_point_to_start(then_block)
         self.visit_compound_statement(node.body)
@@ -883,6 +936,7 @@ class CodeGenerator(ast.NodeVisitor):
             self.builder.set_insertion_point_to_start(else_block)
             self.lscope = liveins.copy()
             self.local_defs = {}
+            self.pending_annotations = pending_annotations
             self.visit_compound_statement(node.orelse)
             else_defs = self.local_defs.copy()
             else_block = self.builder.get_insertion_block()
@@ -1389,10 +1443,7 @@ class CodeGenerator(ast.NodeVisitor):
 
     def call_JitFunction(self, fn: JITFunction, args, kwargs, caller_context=None):
         args = inspect.getcallargs(fn.fn, *args, **kwargs)
-        args = [args[name] for name in fn.arg_names]
-        for i, arg in enumerate(args):
-            if isinstance(arg, (language.dtype, float, int, bool, JITFunction)):
-                args[i] = language.core.constexpr(arg)
+        args = [normalize_value(args[name]) for name in fn.arg_names]
         args_cst = find_paths_if(args, lambda _, x: _is_constexpr(x))
         args_cst = {path: get_iterable_path(args, path) for path in args_cst}
         args_path = find_paths_if(args, lambda _, x: not _is_constexpr(x))
@@ -1404,11 +1455,7 @@ class CodeGenerator(ast.NodeVisitor):
         if not self.module.has_function(fn_name):
             # If the callee is not set, we use the same debug setting as the caller
             file_name, begin_line = get_jit_fn_file_line(fn)
-            arg_types = [
-                language.core.constexpr if arg is None or isinstance(arg,
-                                                                     (bool, int, language.core.dtype)) else arg.type
-                for arg in args
-            ]
+            arg_types = [arg.type for arg in args]
             prototype = ASTFunction([], arg_types, args_cst, dict())
             generator = CodeGenerator(self.context, prototype, fn.get_capture_scope(), module=self.module, jit_fn=fn,
                                       function_name=fn_name, function_types=self.function_ret_types,
@@ -1488,15 +1535,7 @@ class CodeGenerator(ast.NodeVisitor):
         if fn in self.builtin_namespace.values() or (hasattr(fn, '__self__') and not _is_triton_value(fn.__self__)):
             args = map(_unwrap_if_constexpr, args)
         ret = fn(*args, **kws)
-
-        def wrap_constexpr(x):
-            if _is_triton_value(x):
-                return x
-            return constexpr(x)
-
-        if isinstance(ret, (builtins.tuple, language.tuple)):
-            return _apply_to_tuple_values(ret, wrap_constexpr)
-        return wrap_constexpr(ret)
+        return normalize_value(ret)
 
     def call_Method(self, node, fn, fn_self, args, kws):
         if isinstance(fn, JITFunction):
@@ -1525,6 +1564,10 @@ class CodeGenerator(ast.NodeVisitor):
         for arg in node.args:
             if isinstance(arg, ast.Starred):
                 arg = self.visit(arg.value)
+                if isinstance(arg, constexpr):
+                    arg = arg.value
+                if isinstance(arg, builtins.tuple):
+                    arg = normalize_value(arg)
                 assert isinstance(arg, language.core.tuple)
                 args.extend(arg.values)
             else:
@@ -1722,13 +1765,19 @@ def ast_to_ttir(fn, src, context, options, codegen_fns, module_map, module=None)
         idx = fn.arg_names.index(k)
         arg_types[idx] = str_to_ty(v, None)
 
+    def constexpr_type(value):
+        if isinstance(value, builtins.tuple):
+            fields = value._fields if is_namedtuple(type(value)) else None
+            return language.tuple_type([constexpr_type(v) for v in value], fields)
+        return constexpr(value).type
+
     def apply_constexpr_types(argument, indices, value):
         index = indices.pop()
         if len(indices) == 0:
             if isinstance(argument, list):
-                argument[index] = constexpr(value).type
+                argument[index] = constexpr_type(value)
             else:
-                argument.types[index] = constexpr(value).type
+                argument.types[index] = constexpr_type(value)
         else:
             apply_constexpr_types(argument[index], indices, value)
 

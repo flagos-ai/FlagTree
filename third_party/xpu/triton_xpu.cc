@@ -73,12 +73,15 @@ void init_triton_xpu_passes_conversion(py::module &&m) {
       py::arg("self"), py::arg("xpu_arch"), py::arg("buffer_size"),
       py::arg("core_num"), py::arg("isTLE") = false);
 
-  m.def("add_convert_tritonxpu_to_llvm_pass",
-        [](mlir::PassManager &self, uint32_t xpu_arch, uint32_t buffer_size,
-           bool isUseMaskZero) {
-          self.addPass(mlir::triton::createConvertTritonXPUToLLVMPass(
-              xpu_arch, buffer_size, isUseMaskZero));
-        });
+  m.def(
+      "add_convert_tritonxpu_to_llvm_pass",
+      [](mlir::PassManager &self, uint32_t xpu_arch, uint32_t buffer_size,
+         bool isUseMaskZero, bool assertBarrier) {
+        self.addPass(mlir::triton::createConvertTritonXPUToLLVMPass(
+            xpu_arch, buffer_size, isUseMaskZero, assertBarrier));
+      },
+      py::arg("pm"), py::arg("xpu_arch"), py::arg("buffer_size"),
+      py::arg("is_use_mask_zero"), py::arg("assert_barrier") = false);
 
   m.def("add_allocate_xpu_shared_memory", [](mlir::PassManager &self) {
     self.addPass(mlir::triton::createAllocateXPUSharedMemoryPass());
@@ -163,9 +166,15 @@ void init_triton_xpu_passes_transform(py::module &&m) {
   });
 
   m.def(
-      "add_tritonxpu_loop_invariant_staging_pass", [](mlir::PassManager &self) {
-        self.addPass(mlir::triton::xpu::createTritonXPULoopInvariantStaging());
-      });
+      "add_tritonxpu_loop_invariant_staging_pass",
+      [](mlir::PassManager &self, bool enable_div_staging,
+         bool enable_smallc_licm, uint32_t lm_budget, bool force_sm) {
+        self.addPass(mlir::triton::xpu::createTritonXPULoopInvariantStaging(
+            {enable_div_staging, enable_smallc_licm, lm_budget, force_sm}));
+      },
+      py::arg("pm"), py::arg("enable_div_staging") = true,
+      py::arg("enable_smallc_licm") = false, py::arg("lm_budget") = 7200,
+      py::arg("force_sm") = false);
 
   m.def("add_tritonxpu_print_pass", [](mlir::PassManager &self) {
     self.addPass(mlir::triton::xpu::createTritonXPUPrint());

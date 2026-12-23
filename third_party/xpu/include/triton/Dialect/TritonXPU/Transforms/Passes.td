@@ -258,14 +258,31 @@ def TritonXPUDtypeConvert : Pass<"tritonxpu-dtype-convert", "mlir::ModuleOp"> {
 
 def TritonXPULoopInvariantStaging
     : Pass<"tritonxpu-loop-invariant-staging", "mlir::ModuleOp"> {
-  let summary =
-      "Stage a loop-invariant small-packet gm2lm out of the grid loop.";
+  let summary = "Stage loop-invariant gm2lm ops (divsi / small-C periodic) out of the grid loop.";
 
   let description = [{
-    Hoists a loop-invariant, read-only `gm2lm` out of the grid `scf.for`.
+    Hoists loop-invariant, read-only `gm2lm` ops out of the grid `scf.for`:
+    1) DiscreteSame / scalar small-packet `divsi` loads staged into cluster SM.
+    2) Small-C periodic modulo loads (`remsi(xindex, dense<C>)` where
+       `XBLOCK % C == 0`): hoisted into per-core LM when total LM stays within
+       `lmBudget`, or staged once into cluster-shared SM via a bump allocator
+       and read with `triton_xpu.load_periodic_sm` when LM headroom is exceeded.
   }];
 
-  let dependentDialects = ["mlir::triton::xpu::TritonXPUDialect"];
+  let dependentDialects = [
+    "mlir::triton::xpu::TritonXPUDialect",
+    "mlir::LLVM::XPU::LLVMXPUDialect"
+  ];
+  let options = [
+    Option<"enableDivStaging", "enable-div-staging", "bool", /*default*/"true",
+           "enable DiscreteSame divsi staging">,
+    Option<"enableSmallCLicm", "enable-smallc-licm", "bool", /*default*/"false",
+           "enable small-C periodic modulo LICM">,
+    Option<"lmBudget", "lm-budget", "uint32_t", /*default*/"7200",
+           "per-core LM byte budget for LM hoisting before SM staging fallback">,
+    Option<"forceSM", "force-sm", "bool", /*default*/"false",
+           "force SM staging even when LM budget fits">,
+  ];
 }
 
 def TritonXPULoopGrid : Pass<"tritonxpu-loop-grid", "mlir::ModuleOp"> {

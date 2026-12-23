@@ -24,7 +24,8 @@ namespace xpu {
 std::unique_ptr<OperationPass<ModuleOp>> createConvertTritonXPUToLLVMPass();
 std::unique_ptr<OperationPass<ModuleOp>>
 createConvertTritonXPUToLLVMPass(uint32_t xpu_arch, uint32_t buffer_size,
-                                 bool isUseMaskZero);
+                                 bool isUseMaskZero,
+                                 bool assertBarrier = false);
 std::unique_ptr<OperationPass<ModuleOp>> createAllocateXPUSharedMemoryPass();
 
 #define GEN_PASS_REGISTRATION

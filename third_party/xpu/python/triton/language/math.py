@@ -201,8 +201,18 @@ def abs(x, _semantic=None):
 
 
 @core.builtin
-@_add_math_2arg_docstr("fast division")
 def fdiv(x, y, ieee_rounding=False, _semantic=None):
+    """
+    Computes the element-wise fast division of :code:`x` and :code:`y`.
+
+    :param x: the dividend
+    :type x: Block
+    :param y: the divisor
+    :type y: Block
+    :param ieee_rounding: Request IEEE round-to-nearest-even division for fp32
+        operands after type promotion.
+    :type ieee_rounding: bool
+    """
     ieee_rounding = core._unwrap_if_constexpr(ieee_rounding)
     x = _semantic.to_tensor(x)
     y = _semantic.to_tensor(y)

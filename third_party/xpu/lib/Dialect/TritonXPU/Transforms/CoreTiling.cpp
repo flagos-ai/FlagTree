@@ -267,9 +267,55 @@ struct TritonXPUCoreTilingPass
       return;
     }
 
+    // A loop-carried value is produced by the body's yield, not by the
+    // scf.for's own operands. Cross that edge so a reduce feeding an
+    // accumulator is still collected onto this chain; otherwise its 1-D store
+    // chain is misclassified and gets the wrong (group-split) layout.
+    if (auto forOp = dyn_cast<scf::ForOp>(op)) {
+      if (Operation *yieldOp = forOp.getBody()->getTerminator()) {
+        for (auto operand : yieldOp->getOperands()) {
+          getOpDefChainBwd(opChain, operand.getDefiningOp(), curentOp);
+        }
+      }
+    }
+
     for (auto operand : op->getOperands()) {
       getOpDefChainBwd(opChain, operand.getDefiningOp(), curentOp);
     }
+  }
+
+  // findDefOpBwd, but crossing scf.for region edges: a loop-carried value is
+  // produced by the body's yield, not by the for's operands. The accumulator
+  // also passes through more arithmetic before the store (trapz does
+  // `acc * dx`), so resolving only direct scf.for results is not enough.
+  template <typename OpTy>
+  static OpTy findDefOpBwdThruLoop(Value val,
+                                   llvm::SmallPtrSetImpl<Operation *> &seen) {
+    if (!val)
+      return nullptr;
+    Operation *op = val.getDefiningOp();
+    if (!op || !seen.insert(op).second)
+      return nullptr;
+    if (auto found = dyn_cast<OpTy>(op))
+      return found;
+    if (auto forOp = dyn_cast<scf::ForOp>(op)) {
+      if (Operation *yieldOp = forOp.getBody()->getTerminator()) {
+        for (auto operand : yieldOp->getOperands()) {
+          if (auto found = findDefOpBwdThruLoop<OpTy>(operand, seen))
+            return found;
+        }
+      }
+    }
+    for (auto operand : op->getOperands()) {
+      if (auto found = findDefOpBwdThruLoop<OpTy>(operand, seen))
+        return found;
+    }
+    return nullptr;
+  }
+
+  template <typename OpTy> static OpTy findDefOpBwdThruLoop(Value val) {
+    llvm::SmallPtrSet<Operation *, 16> seen;
+    return findDefOpBwdThruLoop<OpTy>(val, seen);
   }
 
   void dumpOpChain(bool dumpFlag, Operation *op,
@@ -365,7 +411,7 @@ struct TritonXPUCoreTilingPass
           .Case<triton::xpu::LM2GMOp, triton::xpu::LM2GMMaskOp>(
               [&](auto lm2gmOp) {
                 auto reduceOp =
-                    findDefOpBwd<triton::ReduceOp>(lm2gmOp.getValue());
+                    findDefOpBwdThruLoop<triton::ReduceOp>(lm2gmOp.getValue());
                 if (!reduceOp)
                   return;
                 if (reduceOp.getAxis() == 0) {
@@ -387,8 +433,8 @@ struct TritonXPUCoreTilingPass
                 if (innerChain.contains(lm2gmOp) ||
                     outerChain.contains(lm2gmOp))
                   return;
-                auto rangeOp =
-                    findDefOpBwd<triton::MakeRangeOp>(lm2gmOp.getValue());
+                auto rangeOp = findDefOpBwdThruLoop<triton::MakeRangeOp>(
+                    lm2gmOp.getValue());
                 if (!rangeOp)
                   return;
                 if (innerChain.contains(rangeOp)) {
@@ -885,6 +931,14 @@ struct TritonXPUCoreTilingPass
   // from the target, so operands that already agree are left untouched.
   // ---------------------------------------------------------------------
   bool requiresUniformEncoding(Operation *op) {
+    // Ops whose verifier enforces operand==result encoding must be reconciled:
+    // CoreTiling assigns encodings per axis-chain, so an operand can reach such
+    // an op on a different chain than its result. tt.addptr is the trigger (a
+    // 1-D store offset reusing a row index routed onto the 2-D address chain);
+    // shape-changing ops (splat/broadcast/expand_dims) carry the trait too but
+    // are skipped by Pass A's same-shape guard, so including them is a no-op.
+    if (op->hasTrait<mlir::OpTrait::SameOperandsAndResultEncoding>())
+      return true;
     // Elementwise arith/math ops require all tensor operands and the result to
     // share one encoding; those are the ops this routine unifies. Structural
     // ops (expand_dims/broadcast/reduce/reshape/convert_layout/for/yield) carry

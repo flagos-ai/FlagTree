@@ -45,9 +45,8 @@ public:
     });
 
     // 3. Eliminate Common LoadOps, But Excluding Inplace Case
-    SetVector<Operation *> erasedOps;
     for (const auto &pair : memoryMap) {
-      auto op = pair.first;
+      SetVector<Operation *> erasedOps;
       auto loadOps = pair.second;
       if (loadOps.size() > 1) {
         for (int i = 0; i < loadOps.size() - 1; ++i) {
@@ -93,7 +92,7 @@ public:
           }
         }
       }
-      for (auto op : erasedOps) {
+      for (Operation *op : erasedOps) {
         if (op->use_empty()) {
           op->erase();
         }

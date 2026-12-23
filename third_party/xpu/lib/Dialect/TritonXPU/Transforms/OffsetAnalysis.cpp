@@ -10,6 +10,7 @@
 
 #include <climits>
 #include <limits>
+#include <optional>
 
 #define DEBUG_TYPE "tritonxpu-offset-analysis"
 
@@ -593,7 +594,9 @@ public:
     return op2OffsetVal[operandOp];
   }
 
-  SmallVector<int>
+  // std::nullopt means "this broadcast shape cannot be expanded here", which is
+  // an analysis gap on valid IR, not a malformed module.
+  std::optional<SmallVector<int>>
   broadcastOpCalFunc(triton::xpu::BroadcastOp op,
                      DenseMap<Operation *, SmallVector<int>> &op2OffsetVal) {
 
@@ -625,7 +628,9 @@ public:
     for (size_t i = 0; i < srcShape.size(); ++i) {
       if (srcShape[i] != resShape[i]) {
         if (++broadNum > 1) { // [1x1xf32 -> NxNxf32]
-          llvm_unreachable("[broadcastOpCalFunc] Unsupported broadcast 2 dims");
+          // TTX_BroadcastOp allows widening several size-1 dims at once, so
+          // this is valid IR the mock just cannot expand.
+          return std::nullopt;
         }
       }
     }
@@ -643,7 +648,9 @@ public:
             return op2OffsetVal[operandOp];
           }
         } else { // [1x2xf32 -> 1xNxf32]
-          llvm_unreachable("[broadcastOpCalFunc] Only support broadcast 1->N");
+          // Widening a non-1 dim breaks TTX_BroadcastOp's own contract; the op
+          // verifier is the right place to reject it, so only bail out here.
+          return std::nullopt;
         }
       }
     }
@@ -712,9 +719,10 @@ public:
     if (lhs.size() != rhs.size()) {
       LLVM_DEBUG(llvm::dbgs() << "lhs.size(): " << lhs.size()
                               << "/ rhs.size(): " << rhs.size() << "\n");
+      // TODO: Define consistent sample domains for uniform offset expressions.
+      findUnsupportedOp = true;
+      return {};
     }
-    assert(lhs.size() == rhs.size() &&
-           "Two operands size must be equal"); // TODO: splat for binOp
 
     SmallVector<int> res;
     if constexpr (std::is_same_v<T, arith::AddIOp>) {
@@ -877,8 +885,12 @@ public:
                 findUnsupportedOp = true;
                 return;
               }
-              op2OffsetVal[broadcastOp] =
-                  broadcastOpCalFunc(broadcastOp, op2OffsetVal);
+              auto offsetVal = broadcastOpCalFunc(broadcastOp, op2OffsetVal);
+              if (!offsetVal) {
+                findUnsupportedOp = true;
+                return;
+              }
+              op2OffsetVal[broadcastOp] = *offsetVal;
             })
             .Case<triton::xpu::ConvertLayoutOp>([&](auto convertLayoutOp) {
               op2OffsetVal[convertLayoutOp] =
@@ -1275,10 +1287,22 @@ public:
     getAllOffset(allOffsetResults, sortedTokens, mockDataItems, 0, "",
                  offsetDefineOp, opChain);
     if (findUnsupportedOp) {
-      LLVM_DEBUG(llvm::dbgs()
-                 << "Operands Must Be Defined By operations. "
-                    "Check If Operand Is an Input Argument.\n"
-                    "Return OffsetState::Unknown for Protection.\n");
+      // Returning here keeps Step 3/4 from consuming the empty samples and from
+      // leaving the shared members holding the previous access's stride. lrie
+      // is memoized by analysisFlag, so dropping one without the other would
+      // deny later supported accesses both the cached value and a
+      // recomputation.
+      fixedStride = INT32_MIN;
+      rowLen = -1;
+      rowStride = -1;
+      lrie = -1;
+      analysisFlag = false;
+      if (dumpFlag)
+        llvm::errs()
+            << "\n[OffsetState]: offset chain not analyzable, rejected "
+               "to Unknown: "
+            << memoryOp << "\n";
+      return OffsetState::Unknown;
     }
 
     // Step 3. Get OffsetState by Offset
