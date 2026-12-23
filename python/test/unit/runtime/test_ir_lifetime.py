@@ -3,7 +3,7 @@ import gc
 import weakref
 
 import pytest
-from triton._C.libtriton import ir, llvm, tle
+from triton._C.libtriton import ir, llvm
 
 
 @pytest.mark.parametrize("entrypoint", ["builder", "parser"])
@@ -61,6 +61,11 @@ def test_owned_module_lifetime(tmp_path, entrypoint):
 
 
 def test_llvm_import_failure_raises():
+    try:
+        from triton._C.libtriton import tle
+    except ImportError:
+        pytest.skip("Common TLE plugin is unavailable")
+
     context = ir.context()
     ir.load_dialects(context)
     llvm_context = llvm.context()
