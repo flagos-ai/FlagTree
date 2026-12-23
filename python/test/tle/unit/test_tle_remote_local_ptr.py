@@ -86,28 +86,43 @@ def _requires_flagcx(text):
     return detect(_FakeModule(text))
 
 
+def _set_flagcx_available(monkeypatch, available):
+    from triton.backends.enflame.distributed import flagcx_rt_conf
+    monkeypatch.setattr(flagcx_rt_conf, "is_available", available)
+
+
 @pytest.mark.skipif(not _is_gcu(), reason="Enflame backend heuristic")
-def test_cluster_remote_pointer_does_not_require_flagcx():
+def test_cluster_remote_pointer_does_not_require_flagcx(monkeypatch):
+    _set_flagcx_available(monkeypatch, True)
     ttir = ('"tle.remote_pointers"(%p, %id) <{operandSegmentSizes = array<i32: 1, 0, 1, 0>, '
             'space = "cluster"}>')
     assert _requires_flagcx(ttir) is False
 
 
 @pytest.mark.skipif(not _is_gcu(), reason="Enflame backend heuristic")
-def test_node_remote_pointer_requires_flagcx():
+def test_node_remote_pointer_requires_flagcx(monkeypatch):
+    _set_flagcx_available(monkeypatch, True)
     ttir = ('"tle.remote_pointers"(%p, %id) <{operandSegmentSizes = array<i32: 1, 0, 1, 0>, '
             'space = "node"}>')
     assert _requires_flagcx(ttir) is True
 
 
 @pytest.mark.skipif(not _is_gcu(), reason="Enflame backend heuristic")
-def test_remote_pointer_without_space_requires_flagcx():
+def test_remote_pointer_without_space_requires_flagcx(monkeypatch):
+    _set_flagcx_available(monkeypatch, True)
     # Fail safe: an unknown form keeps pulling in libflagcx_device.bc.
     ttir = '"tle.remote_pointers"(%p, %id) : (!ttg.memdesc<64xf32>, i32) -> tensor<64x!tt.ptr<f32, 3>>'
     assert _requires_flagcx(ttir) is True
 
 
 @pytest.mark.skipif(not _is_gcu(), reason="Enflame backend heuristic")
-def test_flagcx_ops_still_require_bitcode():
-    assert _requires_flagcx('"tle.node_put"(%a, %b) : (tensor<64x!tt.ptr<f32>>, i32) -> ()') is True
-    assert _requires_flagcx('"tle.distributed_barrier"() : () -> ()') is True
+@pytest.mark.parametrize("op", ["remote_put", "remote_get", "distributed_barrier"])
+def test_flagcx_ops_still_require_bitcode(monkeypatch, op):
+    _set_flagcx_available(monkeypatch, True)
+    assert _requires_flagcx(f'"tle.{op}"() : () -> ()') is True
+
+
+@pytest.mark.skipif(not _is_gcu(), reason="Enflame backend heuristic")
+def test_flagcx_ops_skip_bitcode_when_flagcx_unavailable(monkeypatch):
+    _set_flagcx_available(monkeypatch, False)
+    assert _requires_flagcx('"tle.node_put"(%a, %b) : (tensor<64x!tt.ptr<f32>>, i32) -> ()') is False

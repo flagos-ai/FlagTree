@@ -144,7 +144,7 @@ TLE_PRIMITIVES = frozenset({
 if _EXPORT_BUFFER_ACCESS_ALIASES:
     TLE_PRIMITIVES |= {"gpu.to_tensor", "gpu.store_tensor"}
 
-if FLAGTREE_BACKEND == "metax":
+if FLAGTREE_BACKEND in ("metax", "ppu"):
     TLE_PRIMITIVES |= {"gpu.async_commit_group", "gpu.async_wait_group"}
 
 __all__ = ["TLE_PRIMITIVES"]

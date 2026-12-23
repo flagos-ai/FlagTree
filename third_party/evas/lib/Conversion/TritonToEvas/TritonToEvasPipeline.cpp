@@ -70,7 +70,7 @@ struct VerifyEvasFLIRInputPass
 
 static PassRegistration<VerifyEvasFLIRInputPass> verifyFLIRInput;
 
-// FLIR 4ad96efa rewrites ptr_to_int's operand while iterating its source's
+// FLIR e64025a rewrites ptr_to_int's operand while iterating its source's
 // use-list. Give each such cast an equivalent, private zero-offset pointer so
 // that rewriting that use cannot skip other users of the original pointer.
 // This must immediately precede TritonToUnstructured: CSE/canonicalization

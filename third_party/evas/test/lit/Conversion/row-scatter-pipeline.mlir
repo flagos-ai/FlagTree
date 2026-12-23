@@ -23,7 +23,7 @@ module {
     %mask = arith.cmpi sge, %indices, %zero : tensor<4xi32>
     %offsets = arith.muli %indices, %eight : tensor<4xi32>
     %ptr = tts.make_gather_scatter_tptr %out to sizes: [4, 8] gather_scatter_dim: 0 gather_scatter_offset: %offsets gather_scatter_mask: %mask, shape: [0, 0], strides: [8, 1], offsets: [0, 0] : tensor<4xi32> tensor<4xi1> <f32> to tensor<4x8x!tt.ptr<f32>>
-    "tts.store"(%ptr, %values) <{static_mask_dims = array<i64>}> : (tensor<4x8x!tt.ptr<f32>>, tensor<4x8xf32>) -> ()
+    "tts.store"(%ptr, %values) <{operandSegmentSizes = array<i32: 1, 1, 0, 0>, static_mask_dims = array<i64>, static_mask_offsets = array<i64>}> : (tensor<4x8x!tt.ptr<f32>>, tensor<4x8xf32>) -> ()
     tt.return
   }
 }
