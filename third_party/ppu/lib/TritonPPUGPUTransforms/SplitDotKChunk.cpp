@@ -56,8 +56,9 @@ public:
   LogicalResult matchAndRewrite(triton::DotOp dot,
                                 PatternRewriter &rewriter) const override {
     auto modOp = dot->getParentOfType<mlir::ModuleOp>();
-    auto chunkAttr = modOp ? modOp->getAttrOfType<IntegerAttr>("ppu.dot_k_chunk")
-                           : IntegerAttr{};
+    auto chunkAttr = modOp
+                         ? modOp->getAttrOfType<IntegerAttr>("ppu.dot_k_chunk")
+                         : IntegerAttr{};
     if (!chunkAttr || chunkAttr.getInt() <= 0)
       return failure();
     auto aTy = dyn_cast<RankedTensorType>(dot.getA().getType());
@@ -91,16 +92,23 @@ public:
     Value bPre = bLoad.getSrc();
     bool bTransposed = false;
     if (auto tr = bPre.getDefiningOp<triton::gpu::MemDescTransOp>()) {
+      ArrayRef<int32_t> order = tr.getOrder();
+      if (order.size() != 2 || order[0] != 1 || order[1] != 0)
+        return failure();
       bPre = tr.getSrc();
       bTransposed = true;
     }
     auto bMemTy = dyn_cast<MemDescType>(bPre.getType());
     if (!bMemTy)
       return failure();
-    // Only after AIU lowering: that is when the tile is #ppu_aiu_shared, and it
-    // is also the only case where sub-slicing is validated end to end.
-    if (!isa<triton::gpu::PPUAIUSharedEncodingAttr>(aMemTy.getEncoding()) ||
-        !isa<triton::gpu::PPUAIUSharedEncodingAttr>(bMemTy.getEncoding()))
+    // Only after AIU lowering on PPU0010 (v1): that is when the tile is
+    // #ppu_aiu_shared, and SharedToDotOperandPPUAIUV1 is the only lowering
+    // updated for memdesc_subslice cube offsets.
+    auto aAiuEnc =
+        dyn_cast<triton::gpu::PPUAIUSharedEncodingAttr>(aMemTy.getEncoding());
+    auto bAiuEnc =
+        dyn_cast<triton::gpu::PPUAIUSharedEncodingAttr>(bMemTy.getEncoding());
+    if (!aAiuEnc || !bAiuEnc || !aAiuEnc.isPPU0010() || !bAiuEnc.isPPU0010())
       return failure();
     const int64_t M = aTy.getShape()[0];
     const int64_t N = bTy.getShape()[1];

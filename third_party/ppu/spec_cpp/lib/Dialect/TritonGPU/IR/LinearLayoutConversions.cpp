@@ -1540,7 +1540,7 @@ static uint64_t aiuSharedOffset(uint64_t row, uint64_t col, unsigned cubeC,
                                 unsigned cubeW, unsigned warpCopyC,
                                 unsigned warpCopyW, unsigned swizzledBytes,
                                 unsigned elemBytes) {
-  const unsigned outVec = 8;
+  const unsigned outVec = 16 / elemBytes;
   const unsigned swizzledElems = swizzledBytes / elemBytes;
   const unsigned aiuFactor = swizzledElems / cubeC;
   unsigned perPhase = 1;

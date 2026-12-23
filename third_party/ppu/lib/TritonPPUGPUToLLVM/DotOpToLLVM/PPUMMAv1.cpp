@@ -584,7 +584,16 @@ LogicalResult convertInlineDot(ppu_gpu::InlineDotOp op,
   auto repB =
       cast<PPUMmaEncodingAttr>(dotOpB.getParent())
           .getRepForOperand(bShapePerCTA, bitwidth, kWidth, dotOpB.getOpIdx());
+  assert(repA[2] == repB[1]);
+  assert(repA[0] == repB[0]);
   int repM = repA[1], repN = repB[2], repK = repA[2], repBatch = repA[0];
+
+  assert(dotOpA.getRepOrder() == getOrderForDotOperand(dotOpA.getOpIdx(),
+                                                       aShapePerCTA.size(),
+                                                       /*kContig=*/true));
+  assert(dotOpB.getRepOrder() == getOrderForDotOperand(dotOpB.getOpIdx(),
+                                                       bShapePerCTA.size(),
+                                                       /*kContig=*/true));
 
   auto llvmElemTy = typeConverter->convertType(srcTy.getElementType());
   auto smemObj = ::mlir::LLVM::getSharedMemoryObjectFromStruct(

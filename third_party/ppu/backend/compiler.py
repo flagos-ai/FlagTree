@@ -257,7 +257,7 @@ class HGGCOptions:
     # MMAs (SplitDotKChunk); dot_b_inline hands the PV B operand to the MMA
     # loop as lazy per-window reads (InlineDotOp). Both patterns keep their
     # conservative predicates, so non-AIU dots are never rewritten.
-    dot_k_chunk: int = 0   # 0 = off; otherwise the chunk width C (K % C == 0)
+    dot_k_chunk: int = 0  # 0 = off; otherwise the chunk width C (K % C == 0)
     dot_b_inline: bool = False  # False = off
     # Opt-in promotion of the standard TLE shared copy to an AIU bulk copy
     # (default off: a kernel only pays for it when it asks).
@@ -276,9 +276,12 @@ class HGGCOptions:
             raise ValueError(f"pipeline_merge_loads must be 'off', 'all' or 'any', "
                              f"got {self.pipeline_merge_loads!r}")
         # end flagtree pipeline enhance
-        if self.dot_k_chunk < 0:
-            raise ValueError(f"dot_k_chunk must be >= 0 (0 = off), "
+        if (isinstance(self.dot_k_chunk, bool) or not isinstance(self.dot_k_chunk, int) or self.dot_k_chunk < 0):
+            raise ValueError(f"dot_k_chunk must be an int >= 0 (0 = off), "
                              f"got {self.dot_k_chunk!r}")
+        if not isinstance(self.dot_b_inline, bool):
+            raise ValueError(f"dot_b_inline must be a bool "
+                             f"(False = off), got {self.dot_b_inline!r}")
         if not isinstance(self.auto_aiu_shared, bool):
             raise ValueError(f"auto_aiu_shared must be a bool "
                              f"(False = off), got {self.auto_aiu_shared!r}")
@@ -457,11 +460,9 @@ class PPUBackend(BaseBackend):
         # dots' operands / the copies it looks at are AIU tiles, so a kernel
         # without the switches is compiled exactly as before.
         if opt.auto_aiu_shared:
-            mod.set_attr("ppu.auto_aiu_shared",
-                         ir.builder(mod.context).get_bool_attr(True))
+            mod.set_attr("ppu.auto_aiu_shared", ir.builder(mod.context).get_bool_attr(True))
         if opt.dot_k_chunk > 0:
-            mod.set_attr("ppu.dot_k_chunk",
-                         ir.builder(mod.context).get_int32_attr(opt.dot_k_chunk))
+            mod.set_attr("ppu.dot_k_chunk", ir.builder(mod.context).get_int32_attr(opt.dot_k_chunk))
         if opt.dot_b_inline:
             mod.set_attr("ppu.dot_b_inline", ir.builder(mod.context).get_bool_attr(True))
         split_dot_k = opt.dot_k_chunk > 0

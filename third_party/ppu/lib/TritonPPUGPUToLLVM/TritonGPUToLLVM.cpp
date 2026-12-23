@@ -306,53 +306,59 @@ struct ConvertTritonGPUToLLVMPPU
       constexpr int kW = 4;
       auto inlineOn = mod->getAttrOfType<BoolAttr>("ppu.dot_b_inline");
       const bool inlineEnabled = inlineOn && inlineOn.getValue();
-      mod.walk([&](triton::DotOp d) {
-        if (!inlineEnabled || !d.getB().hasOneUse())
-          return;
-        auto load = d.getB().getDefiningOp<triton::gpu::LocalLoadOp>();
-        if (!load)
-          return;
-        auto srcTy =
-            dyn_cast<triton::gpu::MemDescType>(load.getSrc().getType());
-        if (!srcTy ||
-            !isa<triton::gpu::PPUAIUSharedEncodingAttr>(srcTy.getEncoding()))
-          return;
-        auto aTy = dyn_cast<RankedTensorType>(d.getA().getType());
-        auto bTy = dyn_cast<RankedTensorType>(load.getType());
-        auto dTy = dyn_cast<RankedTensorType>(d.getType());
-        if (!aTy || !bTy || !dTy)
-          return;
-        // Conservative scope guard: only WIDE B operands get the lazy window
-        // reads (the spill-prone P@V dots); narrow chained dots (e.g. the
-        // K==64 rope dot of flash_mla) keep their eager local_load, exactly
-        // matching the scope the original per-dot opt-in was validated with.
-        if (bTy.getShape()[1] < 128)
-          return;
-        bool supportedF32 =
-            dTy.getElementType().isF32() &&
-            ((aTy.getElementType().isF16() && bTy.getElementType().isF16()) ||
-             (aTy.getElementType().isBF16() && bTy.getElementType().isBF16()));
-        bool supportedF16 = dTy.getElementType().isF16() &&
-                            aTy.getElementType().isF16() &&
-                            bTy.getElementType().isF16();
-        if (!supportedF32 && !supportedF16)
-          return;
-        auto aEnc =
-            dyn_cast<triton::gpu::DotOperandEncodingAttr>(aTy.getEncoding());
-        auto bEnc =
-            dyn_cast<triton::gpu::DotOperandEncodingAttr>(bTy.getEncoding());
-        if (!aEnc || !bEnc || aEnc.getOpIdx() != 0 || bEnc.getOpIdx() != 1 ||
-            aEnc.getKWidth() != 2 || bEnc.getKWidth() != 2)
-          return;
-        auto aParent =
-            dyn_cast<triton::gpu::PPUMmaEncodingAttr>(aEnc.getParent());
-        auto bParent =
-            dyn_cast<triton::gpu::PPUMmaEncodingAttr>(bEnc.getParent());
-        if (!aParent || !bParent || !aParent.isPPU0010() ||
-            !bParent.isPPU0010())
-          return;
-        inlineDots.push_back(d);
-      });
+      if (inlineEnabled) {
+        mod.walk([&](triton::DotOp d) {
+          if (!d.getB().hasOneUse())
+            return;
+          auto load = d.getB().getDefiningOp<triton::gpu::LocalLoadOp>();
+          if (!load)
+            return;
+          auto srcTy =
+              dyn_cast<triton::gpu::MemDescType>(load.getSrc().getType());
+          auto srcAiuEnc =
+              srcTy ? dyn_cast<triton::gpu::PPUAIUSharedEncodingAttr>(
+                          srcTy.getEncoding())
+                    : triton::gpu::PPUAIUSharedEncodingAttr{};
+          if (!srcAiuEnc || !srcAiuEnc.isPPU0010())
+            return;
+          auto aTy = dyn_cast<RankedTensorType>(d.getA().getType());
+          auto bTy = dyn_cast<RankedTensorType>(load.getType());
+          auto dTy = dyn_cast<RankedTensorType>(d.getType());
+          if (!aTy || !bTy || !dTy || aTy.getRank() != 2 || bTy.getRank() != 2)
+            return;
+          // Conservative scope guard: only WIDE B operands get the lazy window
+          // reads (the spill-prone P@V dots); narrow chained dots (e.g. the
+          // K==64 rope dot of flash_mla) keep their eager local_load, exactly
+          // matching the scope the original per-dot opt-in was validated with.
+          if (bTy.getShape()[1] < 128)
+            return;
+          bool supportedF32 =
+              dTy.getElementType().isF32() &&
+              ((aTy.getElementType().isF16() && bTy.getElementType().isF16()) ||
+               (aTy.getElementType().isBF16() &&
+                bTy.getElementType().isBF16()));
+          bool supportedF16 = dTy.getElementType().isF16() &&
+                              aTy.getElementType().isF16() &&
+                              bTy.getElementType().isF16();
+          if (!supportedF32 && !supportedF16)
+            return;
+          auto aEnc =
+              dyn_cast<triton::gpu::DotOperandEncodingAttr>(aTy.getEncoding());
+          auto bEnc =
+              dyn_cast<triton::gpu::DotOperandEncodingAttr>(bTy.getEncoding());
+          if (!aEnc || !bEnc || aEnc.getOpIdx() != 0 || bEnc.getOpIdx() != 1 ||
+              aEnc.getKWidth() != 2 || bEnc.getKWidth() != 2)
+            return;
+          auto aParent =
+              dyn_cast<triton::gpu::PPUMmaEncodingAttr>(aEnc.getParent());
+          auto bParent =
+              dyn_cast<triton::gpu::PPUMmaEncodingAttr>(bEnc.getParent());
+          if (!aParent || !bParent || !aParent.isPPU0010() ||
+              !bParent.isPPU0010())
+            return;
+          inlineDots.push_back(d);
+        });
+      }
       for (auto d : inlineDots) {
         auto load = d.getB().getDefiningOp<triton::gpu::LocalLoadOp>();
         rewriter.setInsertionPoint(d);
