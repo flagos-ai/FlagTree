@@ -448,7 +448,18 @@ private:
     Value coordRow = constant(i32, src.rowOff);
     Value coordCol = constant(i32, src.colOff);
     Value shapeRow = constant(i64, memTy.getShape()[0]);
-    Value shapeCol = constant(i64, memTy.getShape()[1]);
+    // The descriptor's `shape` describes the *source* tensor, like the operands
+    // of `tt.make_tensor_ptr`; the destination tile extent already lives in the
+    // memdesc type.  A matched pointer tile `base + i * stride + (j + colOff)`
+    // is a window into a row-major tensor whose rows are `stride` elements
+    // apart, so the source row length is the row stride.  Reporting the
+    // destination tile width instead made `getAIURowLayout` compare the row
+    // stride with a constant tile width, which classifies every promoted copy
+    // with a run-time stride as `AIURowLayout::Runtime`: the lowering then also
+    // emits a per-thread fallback copy next to the bulk transfer, and those
+    // extra live values in the loop body overflow the register file (a 60B
+    // private stack spill on flash_mla, +358 ISA instructions).
+    Value shapeCol = stride;
     Value strideCol = constant(i64, 1);
 
     auto aiuCopy = triton::ppu_gpu::AsyncAIUCopyGlobalToLocalOp::create(
