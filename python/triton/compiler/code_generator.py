@@ -654,23 +654,6 @@ class CodeGenerator(ast.NodeVisitor):
         arg_names, kwarg_names = self.visit(node.args)
         if self.fn:
             raise self._unsupported(node, "nested function definition is not supported.")
-        # initialize defaults
-        for i, default_value in enumerate(node.args.defaults[::-1]):
-            arg_node = node.args.args[-i - 1]
-            annotation = arg_node.annotation
-            name = arg_node.arg
-            st_target = ast.Name(id=name, ctx=ast.Store())
-            if annotation is None:
-                init_node = ast.Assign(targets=[st_target], value=default_value)
-            else:
-                init_node = ast.AnnAssign(target=st_target, value=default_value, annotation=annotation)
-            try:
-                assert not self.visiting_arg_default_value
-                self.visiting_arg_default_value = True
-                self.visit(init_node)
-            finally:
-                self.visiting_arg_default_value = False
-
         # initialize function
         visibility = "public" if self.is_kernel else "private"
         fn_ty = self.prototype.serialize(self.builder)
@@ -1889,7 +1872,6 @@ def ast_to_ttir(fn, src, context, options, codegen_fns, module_map, module=None)
     # flagtree tle: Validate logical tensor descriptors before verifying the module.
     if hasattr(generator.builder, "validate_logical_tensor_descriptors"):
         generator.builder.validate_logical_tensor_descriptors(module)
-    # module takes ownership of the context
     module.context = context
     if not module.verify():
         if not fn.is_gluon():
