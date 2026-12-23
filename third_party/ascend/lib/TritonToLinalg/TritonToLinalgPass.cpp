@@ -1828,31 +1828,33 @@ void TritonToLinalgPass::runOnOperation() {
   // unit. Without any of them the kernel would be tagged as a pure AIV kernel;
   // with them it must be tagged mix mode, otherwise the cube tile-and-slice
   // fails (cbuf overflow).
-  bool existDot = false;
-  moduleOp.walk([&](hivm::CustomOp customOp) {
-    if (customOp.getCoreType() == hivm::TCoreType::CUBE_AND_VECTOR ||
-        customOp.getCoreType() == hivm::TCoreType::CUBE) {
-      existDot = true;
-      return WalkResult::interrupt();
-    }
-    return WalkResult::advance();
-  });
-  moduleOp.walk([&](hivm::CustomMacroOp customMacroOp) {
-    if (customMacroOp.getCoreType() == hivm::TCoreType::CUBE_AND_VECTOR ||
-        customMacroOp.getCoreType() == hivm::TCoreType::CUBE) {
-      existDot = true;
-      return WalkResult::interrupt();
-    }
-    return WalkResult::advance();
-  });
-  moduleOp.walk([&](Operation *op) {
+  auto findCubeOp = [](Operation *op) {
     if (isa<triton::DotOp, triton::DotScaledOp, triton::ascend::DotOp,
-            hfusion::Conv1DOp, hfusion::Conv2DOp>(op)) {
-      existDot = true;
+            hfusion::Conv1DOp, hfusion::Conv2DOp>(op))
       return WalkResult::interrupt();
+
+    if (isa<hivm::CustomOp, hivm::CustomMacroOp>(op)) {
+      auto core =
+          op->getAttrOfType<hivm::TCoreTypeAttr>(hivm::TCoreTypeAttr::name);
+      if (core && (core.getTcoretype() == hivm::TCoreType::CUBE ||
+                   core.getTcoretype() == hivm::TCoreType::CUBE_AND_VECTOR))
+        return WalkResult::interrupt();
     }
     return WalkResult::advance();
-  });
+  };
+
+  bool existDot = false;
+  for (auto func : moduleOp.getOps<triton::FuncOp>()) {
+    if (!func.walk(findCubeOp).wasInterrupted())
+      continue;
+    existDot = true;
+    // TLE communication can precede the first dot in this function.
+    func.walk([](hivm::CustomOp op) {
+      if (op->hasAttr("hivm.is_distributed") &&
+          op.getName().starts_with("dist."))
+        op.setCoreType(hivm::TCoreType::CUBE_AND_VECTOR);
+    });
+  }
   existDotFlag = existDot;
 
   // NOTE: existSIMTOp is intentionally computed AFTER

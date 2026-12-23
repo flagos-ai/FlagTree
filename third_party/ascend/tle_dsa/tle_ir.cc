@@ -151,17 +151,8 @@ static OpState createDistributedCustomOp(TritonOpBuilder &self,
   Operation *customOp = op.getOperation();
   auto funcOp = customOp->getParentOfType<triton::FuncOp>();
 
-  bool hasDot = false;
-  if (funcOp) {
-    funcOp.walk([&](Operation *nested) {
-      if (isa<triton::DotOp>(nested))
-        hasDot = true;
-    });
-  }
-  auto coreType =
-      hasDot ? hivm::TCoreType::CUBE_AND_VECTOR : hivm::TCoreType::VECTOR;
-  op->setAttr(hivm::TCoreTypeAttr::name,
-              hivm::TCoreTypeAttr::get(ctx, coreType));
+  // TritonToLinalg resolves the core type after the function is built.
+  op.setCoreType(hivm::TCoreType::VECTOR);
   op->setAttr("hivm.is_distributed", builder.getUnitAttr());
   op.setPipe(hivm::PIPE::PIPE_S);
   op.setVFMode(hivm::VFMode::SIMD);
