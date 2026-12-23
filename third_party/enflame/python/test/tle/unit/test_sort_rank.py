@@ -79,19 +79,16 @@ MODE_SCATTER = tl.constexpr(1)
 MODE_SCATTER_IOTA = tl.constexpr(2)
 
 
-@dialect(name="tops", file=_SORT_TOPS, extern_func_name="stable_rank",
-         extra_flags=_TOPS_FLAGS, extra_source_files=[_SHARED_INC],
-         deferred=True)
+@dialect(name="tops", file=_SORT_TOPS, extern_func_name="stable_rank", extra_flags=_TOPS_FLAGS,
+         extra_source_files=[_SHARED_INC], deferred=True)
 def _stable_rank(*args, **kwargs):
     """``stable_rank(out_row, label_row, bases, nvec, shift, radix_bits)``
     with ``output_indices=[0]``: element offsets only."""
     ...
 
 
-@dialect(name="tops", file=_SORT_TOPS,
-         extern_func_name="stable_rank_scatter",
-         extra_flags=_TOPS_FLAGS, extra_source_files=[_SHARED_INC],
-         deferred=True)
+@dialect(name="tops", file=_SORT_TOPS, extern_func_name="stable_rank_scatter", extra_flags=_TOPS_FLAGS,
+         extra_source_files=[_SHARED_INC], deferred=True)
 def _stable_rank_scatter(*args, **kwargs):
     """``stable_rank_scatter(dst0, dst1, src0, src1, bases, nvec, shift,
     radix_bits, tid)`` with ``output_indices=[0, 1]``: ``tid`` is the sub-thread
@@ -99,10 +96,8 @@ def _stable_rank_scatter(*args, **kwargs):
     ...
 
 
-@dialect(name="tops", file=_SORT_TOPS,
-         extern_func_name="stable_rank_scatter_iota",
-         extra_flags=_TOPS_FLAGS, extra_source_files=[_SHARED_INC],
-         deferred=True)
+@dialect(name="tops", file=_SORT_TOPS, extern_func_name="stable_rank_scatter_iota", extra_flags=_TOPS_FLAGS,
+         extra_source_files=[_SHARED_INC], deferred=True)
 def _stable_rank_scatter_iota(*args, **kwargs):
     """``stable_rank_scatter_iota(dst0, dst1, src0, bases, nvec, idx_base,
     shift, radix_bits, tid)`` with ``output_indices=[0, 1]``: pass 0's scatter,
@@ -124,8 +119,7 @@ def _barrier(mesh, USE_CLUSTER: tl.constexpr):
 
 
 @triton.jit
-def _rank_kernel(labels_ptr, bases_ptr, out_ptr,
-                 N: tl.constexpr, SHIFT: tl.constexpr, MODE: tl.constexpr,
+def _rank_kernel(labels_ptr, bases_ptr, out_ptr, N: tl.constexpr, SHIFT: tl.constexpr, MODE: tl.constexpr,
                  NW: tl.constexpr, IDX_BASE: tl.constexpr):
     """One row of labels -> rank offsets (``MODE_RANK``) or scattered payload.
 
@@ -145,18 +139,15 @@ def _rank_kernel(labels_ptr, bases_ptr, out_ptr,
     # either way.  Annotate the load itself, not the cast: a cast between
     # same-width ints emits no op, so an attribute set on the cast is dropped
     # with it.
-    prefix = tle.gpu.memory_space(
-        tl.load(bases_ptr + bins, mask=bins < BINS, other=0), "register"
-    ).to(tl.uint32)
+    prefix = tle.gpu.memory_space(tl.load(bases_ptr + bins, mask=bins < BINS, other=0), "register").to(tl.uint32)
     # One whole copy per sub-thread (`_whole_prefix` in 05-sort.py): without
     # this, `num_warps > 1` hands the entry one slice of the 32 bins and the
     # entry's `bases_dim0 >= BINS` check aborts.
-    bases = tl.reshape(tl.broadcast_to(tl.reshape(prefix, (1, BINS)), (NW, BINS)),
-                       (NW * BINS,))
+    bases = tl.reshape(tl.broadcast_to(tl.reshape(prefix, (1, BINS)), (NW, BINS)), (NW * BINS, ))
 
     lab_row = tle.gpu.alloc([N], dtype=tl.uint32, scope=tle.gpu.smem)  # type: ignore[arg-type]
     out_row = tle.gpu.alloc([N], dtype=tl.uint32, scope=tle.gpu.smem)  # type: ignore[arg-type]
-    tl.store(tle.gpu.local_ptr(lab_row, (off,)), labels.to(tl.uint32))
+    tl.store(tle.gpu.local_ptr(lab_row, (off, )), labels.to(tl.uint32))
     # The entries add no barrier of their own, so the caller brackets the call:
     # once so the unit can see the row staged above, once (below) so this
     # sub-thread sees what it scattered.  `USE_CLUSTER=False` is the plain
@@ -165,47 +156,40 @@ def _rank_kernel(labels_ptr, bases_ptr, out_ptr,
     _barrier(None, USE_CLUSTER=False)
 
     if MODE == MODE_RANK:
-        tle_raw.call(
-            _stable_rank,
-            [tle.gpu.local_ptr(out_row, (0,)),
-             tle.gpu.local_ptr(lab_row, (0,)),
-             bases, N // VEC_LEN, SHIFT, RADIX_BITS],
-            output_indices=[0])
+        tle_raw.call(_stable_rank, [
+            tle.gpu.local_ptr(out_row, (0, )),
+            tle.gpu.local_ptr(lab_row, (0, )), bases, N // VEC_LEN, SHIFT, RADIX_BITS
+        ], output_indices=[0])
         _barrier(None, USE_CLUSTER=False)
-        res = tl.load(tle.gpu.local_ptr(out_row, (off,)))
+        res = tl.load(tle.gpu.local_ptr(out_row, (off, )))
     elif MODE == MODE_SCATTER:
         # src1 -> dst1 rides the offsets computed for src0, so ranking the label
         # row into itself would alias; use a second row for the payload.
         pay_row = tle.gpu.alloc([N], dtype=tl.uint32, scope=tle.gpu.smem)  # type: ignore[arg-type]
         dst_row = tle.gpu.alloc([N], dtype=tl.uint32, scope=tle.gpu.smem)  # type: ignore[arg-type]
-        tl.store(tle.gpu.local_ptr(pay_row, (off,)),
-                 tl.load(labels_ptr + off).to(tl.uint32))
+        tl.store(tle.gpu.local_ptr(pay_row, (off, )), tl.load(labels_ptr + off).to(tl.uint32))
         _barrier(None, USE_CLUSTER=False)
-        tle_raw.call(
-            _stable_rank_scatter,
-            [tle.gpu.local_ptr(out_row, (0,)),
-             tle.gpu.local_ptr(dst_row, (0,)),
-             tle.gpu.local_ptr(lab_row, (0,)),
-             tle.gpu.local_ptr(pay_row, (0,)),
-             bases, N // VEC_LEN, SHIFT, RADIX_BITS, 0],
-            output_indices=[0, 1])
+        tle_raw.call(_stable_rank_scatter, [
+            tle.gpu.local_ptr(out_row, (0, )),
+            tle.gpu.local_ptr(dst_row, (0, )),
+            tle.gpu.local_ptr(lab_row, (0, )),
+            tle.gpu.local_ptr(pay_row, (0, )), bases, N // VEC_LEN, SHIFT, RADIX_BITS, 0
+        ], output_indices=[0, 1])
         _barrier(None, USE_CLUSTER=False)
         # dst1 is the payload row, i.e. the labels in rank order.
-        res = tl.load(tle.gpu.local_ptr(dst_row, (off,)))
+        res = tl.load(tle.gpu.local_ptr(dst_row, (off, )))
     else:
         # Pass-0 form: dst1 is the identity row generated by the entry, with
         # `IDX_BASE` as the global index of lane 0 of `src0`.
         dst_row = tle.gpu.alloc([N], dtype=tl.uint32, scope=tle.gpu.smem)  # type: ignore[arg-type]
         _barrier(None, USE_CLUSTER=False)
-        tle_raw.call(
-            _stable_rank_scatter_iota,
-            [tle.gpu.local_ptr(out_row, (0,)),
-             tle.gpu.local_ptr(dst_row, (0,)),
-             tle.gpu.local_ptr(lab_row, (0,)),
-             bases, N // VEC_LEN, IDX_BASE, SHIFT, RADIX_BITS, 0],
-            output_indices=[0, 1])
+        tle_raw.call(_stable_rank_scatter_iota, [
+            tle.gpu.local_ptr(out_row, (0, )),
+            tle.gpu.local_ptr(dst_row, (0, )),
+            tle.gpu.local_ptr(lab_row, (0, )), bases, N // VEC_LEN, IDX_BASE, SHIFT, RADIX_BITS, 0
+        ], output_indices=[0, 1])
         _barrier(None, USE_CLUSTER=False)
-        res = tl.load(tle.gpu.local_ptr(dst_row, (off,)))
+        res = tl.load(tle.gpu.local_ptr(dst_row, (off, )))
     tl.store(out_ptr + off, res.to(tl.int32))
 
 
@@ -238,16 +222,15 @@ def _bases_row(labels: torch.Tensor, shift: int) -> torch.Tensor:
     return row.to(torch.int32)
 
 
-@pytest.mark.parametrize("mode", [0, 1, 2],
-                         ids=["rank", "scatter", "scatter_iota"])
+@pytest.mark.parametrize("mode", [0, 1, 2], ids=["rank", "scatter", "scatter_iota"])
 @pytest.mark.parametrize("num_warps", [1, 4])
 @pytest.mark.parametrize("n,shift", [(128, 0), (1024, 0), (1024, 5)])
 def test_stable_rank_entries(mode, num_warps, n, shift):
     torch.manual_seed(0)
     # Two 5-bit planes exist in every row, so the shift=5 case ranks the second
     # one instead of a plane that is uniformly zero.
-    lo = torch.randint(0, int(BINS), (n,), dtype=torch.int32)
-    hi = torch.randint(0, int(BINS), (n,), dtype=torch.int32)
+    lo = torch.randint(0, int(BINS), (n, ), dtype=torch.int32)
+    hi = torch.randint(0, int(BINS), (n, ), dtype=torch.int32)
     labels = lo | (hi << int(RADIX_BITS))
     bases = _bases_row(labels, shift)
 
@@ -256,10 +239,8 @@ def test_stable_rank_entries(mode, num_warps, n, shift):
 
     out = torch.zeros(n, dtype=torch.int32).to(DEVICE)
     idx_base = n + 3
-    _rank_kernel[(1,)](to_dev(labels), to_dev(bases), out,
-                       N=n, SHIFT=shift, MODE=mode,
-                       NW=num_warps, IDX_BASE=idx_base,
-                       num_warps=num_warps, num_stages=1)
+    _rank_kernel[(1, )](to_dev(labels), to_dev(bases), out, N=n, SHIFT=shift, MODE=mode, NW=num_warps,
+                        IDX_BASE=idx_base, num_warps=num_warps, num_stages=1)
 
     rank, scattered = _reference(labels, shift)
     if mode == MODE_RANK:
@@ -269,15 +250,13 @@ def test_stable_rank_entries(mode, num_warps, n, shift):
     else:
         want = torch.zeros(n, dtype=torch.long)
         want[rank] = torch.arange(n, dtype=torch.long) + idx_base
-    torch.testing.assert_close(out.cpu(), want.to(torch.int32),
-                               msg=f"mode={mode} num_warps={num_warps} "
-                                   f"n={n} shift={shift}")
+    torch.testing.assert_close(out.cpu(), want.to(torch.int32), msg=f"mode={mode} num_warps={num_warps} "
+                               f"n={n} shift={shift}")
 
 
 def _load_05_sort():
     """Import the ``raw/tops/05-sort.py`` tutorial as a module (not a script)."""
-    spec = importlib.util.spec_from_file_location("gcu_tle_05_sort",
-                                                  _TOPS_DIR / "05-sort.py")
+    spec = importlib.util.spec_from_file_location("gcu_tle_05_sort", _TOPS_DIR / "05-sort.py")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)

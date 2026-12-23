@@ -43,8 +43,7 @@ def main():
     peer = (local_rank + 1) % dist.get_world_size()
     out = torch.zeros(1, dtype=torch.float32, device=DEVICE)
     dist.barrier()
-    read_remote_kernel[(1,)](out, device_dptr=device_dptr, mesh=MESH, peer=peer,
-                             num_ctas=1, num_warps=4)
+    read_remote_kernel[(1, )](out, device_dptr=device_dptr, mesh=MESH, peer=peer, num_ctas=1, num_warps=4)
     synchronize()
     expected = peer * 1000
     print(f"[Rank {rank}] peer={peer} loaded={out.item()} expected={expected}", flush=True)

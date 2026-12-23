@@ -49,30 +49,24 @@ def _dsm_bytes(compiled):
 
 @triton.jit
 def _copy_kernel(src_ptr, dst_ptr, N: tl.constexpr, CT: tl.constexpr):
-    arena = tle.gpu.alloc([N], tl.float32, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False)
+    arena = tle.gpu.alloc([N], tl.float32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     offs = tl.arange(0, CT)
     n_chunks: tl.constexpr = (N + CT - 1) // CT
     for c in tl.range(0, n_chunks):
         idx = c * CT + offs
         m = idx < N
-        tl.store(tle.gpu.local_ptr(arena, (idx,)),
-                 tl.load(src_ptr + idx, mask=m, other=0.0), mask=m)
+        tl.store(tle.gpu.local_ptr(arena, (idx, )), tl.load(src_ptr + idx, mask=m, other=0.0), mask=m)
     tl.debug_barrier()
     for c in tl.range(0, n_chunks):
         idx = c * CT + offs
         m = idx < N
-        tl.store(dst_ptr + idx,
-                 tl.load(tle.gpu.local_ptr(arena, (idx,)), mask=m, other=0.0),
-                 mask=m)
+        tl.store(dst_ptr + idx, tl.load(tle.gpu.local_ptr(arena, (idx, )), mask=m, other=0.0), mask=m)
 
 
 @triton.jit
-def _gemm_kernel(a_ptr, b_ptr, c_ptr,
-                 M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
-                 BM: tl.constexpr, BN: tl.constexpr):
-    arena_a = tle.gpu.alloc([M, K], tl.float32, layout=L2,
-                            scope=tle.gpu.smem, nv_mma_shared_layout=False)
+def _gemm_kernel(a_ptr, b_ptr, c_ptr, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, BM: tl.constexpr,
+                 BN: tl.constexpr):
+    arena_a = tle.gpu.alloc([M, K], tl.float32, layout=L2, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     mi = tl.arange(0, BM)
     ni = tl.arange(0, BN)
     ki = tl.arange(0, K)
@@ -82,8 +76,7 @@ def _gemm_kernel(a_ptr, b_ptr, c_ptr,
     for mchunk in tl.range(0, n_m_chunks):
         rows = mchunk * BM + ar
         m = rows < M
-        tl.store(tle.gpu.local_ptr(arena_a, (rows, ac)),
-                 tl.load(a_ptr + rows * K + ac, mask=m, other=0.0), mask=m)
+        tl.store(tle.gpu.local_ptr(arena_a, (rows, ac)), tl.load(a_ptr + rows * K + ac, mask=m, other=0.0), mask=m)
     tl.debug_barrier()
     br = ki[:, None] + ni[None, :] * 0
     bc = ni[None, :] + ki[:, None] * 0
@@ -107,33 +100,36 @@ def bench_case(kind, shape, name):
         n = shape[0]
         src = torch.randn(n, device="cuda", dtype=torch.float32)
         dst = torch.empty_like(src)
-        compiled = _copy_kernel[(1,)](src, dst, N=n, CT=2048, num_warps=1)
+        compiled = _copy_kernel[(1, )](src, dst, N=n, CT=2048, num_warps=1)
         torch.testing.assert_close(dst, src)
 
         def run_copy():
-            _copy_kernel[(1,)](src, dst, N=n, CT=2048, num_warps=1)
+            _copy_kernel[(1, )](src, dst, N=n, CT=2048, num_warps=1)
+
         ms = triton.testing.do_bench(run_copy, warmup=5, rep=20)
         # 2 * N * 4 bytes (read + write)
         gbps = (2.0 * n * 4 / 1e9) / (ms / 1e3)
-        return {"case": name, "kind": kind, "shape": "x".join(map(str, shape)),
-                "dsm_bytes": _dsm_bytes(compiled), "latency_ms": round(ms, 4),
-                "bandwidth_gbps": round(gbps, 1)}
+        return {
+            "case": name, "kind": kind, "shape": "x".join(map(str, shape)), "dsm_bytes": _dsm_bytes(compiled),
+            "latency_ms": round(ms, 4), "bandwidth_gbps": round(gbps, 1)
+        }
     m, n, k, bm, bn = shape
     assert n % bn == 0, "GEMM benchmark requires N divisible by BN"
     a = torch.randn(m, k, device="cuda", dtype=torch.float32)
     b = torch.randn(k, n, device="cuda", dtype=torch.float32)
     c = torch.empty(m, n, device="cuda", dtype=torch.float32)
-    compiled = _gemm_kernel[(1,)](a, b, c, M=m, N=n, K=k, BM=bm, BN=bn,
-                                  num_warps=4)
+    compiled = _gemm_kernel[(1, )](a, b, c, M=m, N=n, K=k, BM=bm, BN=bn, num_warps=4)
     expected = a.cpu() @ b.cpu()
     torch.testing.assert_close(c.cpu(), expected, rtol=1e-3, atol=1e-3)
 
     def run_gemm():
-        _gemm_kernel[(1,)](a, b, c, M=m, N=n, K=k, BM=bm, BN=bn, num_warps=4)
+        _gemm_kernel[(1, )](a, b, c, M=m, N=n, K=k, BM=bm, BN=bn, num_warps=4)
+
     ms = triton.testing.do_bench(run_gemm, warmup=5, rep=20)
-    return {"case": name, "kind": "gemm", "shape": "x".join(map(str, shape)),
-            "dsm_bytes": _dsm_bytes(compiled), "latency_ms": round(ms, 4),
-            "bandwidth_gbps": ""}
+    return {
+        "case": name, "kind": "gemm", "shape": "x".join(map(str, shape)), "dsm_bytes": _dsm_bytes(compiled),
+        "latency_ms": round(ms, 4), "bandwidth_gbps": ""
+    }
 
 
 def main():
@@ -142,9 +138,9 @@ def main():
     args = parser.parse_args()
 
     rows = [
-        bench_case("copy", (40960,), "copy_nonpow2_N40960"),
-        bench_case("copy", (65536,), "copy_pow2_N65536"),
-        bench_case("copy", (135168,), "copy_nonpow2_N135168"),
+        bench_case("copy", (40960, ), "copy_nonpow2_N40960"),
+        bench_case("copy", (65536, ), "copy_pow2_N65536"),
+        bench_case("copy", (135168, ), "copy_nonpow2_N135168"),
         bench_case("gemm", (100, 80, 32, 16, 16), "gemm_nonpow2_M100_N80_K32"),
         bench_case("gemm", (128, 128, 32, 16, 16), "gemm_pow2_M128_N128_K32"),
     ]
@@ -154,8 +150,7 @@ def main():
     writer.writeheader()
     writer.writerows(rows)
     if args.write:
-        path = os.path.join(os.path.dirname(__file__), "..", "data",
-                            "baseline_non_pow2_physical.csv")
+        path = os.path.join(os.path.dirname(__file__), "..", "data", "baseline_non_pow2_physical.csv")
         path = os.path.normpath(path)
         with open(path, "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=fields)

@@ -158,7 +158,7 @@ NUM_WARPS = 1
 # SIC (SIPs per cluster, i.e. the cluster mesh width).  `main()` prints them so a
 # CI log shows the reduced-board numbers.
 _PROPS = torch.gcu.get_device_properties(DEVICE.index)
-GCU400_CLUSTERS = _PROPS.multi_processor_count          # SIC: cluster count
+GCU400_CLUSTERS = _PROPS.multi_processor_count  # SIC: cluster count
 GCU400_SIPS_PER_CLUSTER = _PROPS.max_threads_per_multi_processor  # SIPs / SIC
 
 # One CTA per SIP: MRADIX's state (mradix_w_base/offset, cntbase) is SIP-shared
@@ -173,8 +173,8 @@ GRID_SIZE = _PROPS.sip_count
 # (`GCU_VDMEM_SIZE` / `GCU_CSB_SIZE` in
 # topsop/lib/kernel/cc_kernel/sort/sort_host_gcu400.tops): one SIP's L1 (VDMEM)
 # and one cluster's shared buffer (CSB).
-GCU400_VDMEM_BYTES = 896 * 1024      # 0xE0000
-GCU400_CSB_BYTES = 6 * 1024 * 1024   # 0x600000
+GCU400_VDMEM_BYTES = 896 * 1024  # 0xE0000
+GCU400_CSB_BYTES = 6 * 1024 * 1024  # 0x600000
 
 # Live 32-bit rows per sorted row: two key rows and two index rows, ping-ponged
 # across the radix passes.  This is topsop's `space_nums` (4 for a 32-bit key);
@@ -210,6 +210,7 @@ DEFAULT_MAX_BLOCK_N = L1_NONPOW2_MAX
 # Key transform: value bits -> order preserving unsigned key
 # ---------------------------------------------------------------------------
 
+
 @triton.jit
 def _to_key(x):
     """Monotone ascending unsigned key of ``x`` (bit-exact, dtype generic)."""
@@ -221,11 +222,10 @@ def _to_key(x):
     if x_ty.is_floating():
         hi: tl.constexpr = 1 << (nbits - 1)
         s = u >> (nbits - 1)
-        m = tl.where(s != 0, tl.full((1,), 0xFFFFFFFF, utype),
-                     tl.full((1,), hi, utype))
+        m = tl.where(s != 0, tl.full((1, ), 0xFFFFFFFF, utype), tl.full((1, ), hi, utype))
         u = u ^ m
     elif x_ty.is_int_signed():
-        u = u ^ tl.full((1,), 1 << (nbits - 1), utype)
+        u = u ^ tl.full((1, ), 1 << (nbits - 1), utype)
     return u
 
 
@@ -237,11 +237,10 @@ def _from_key(k, out_dtype):
     if out_dtype.is_floating():
         hi: tl.constexpr = 1 << (nbits - 1)
         s = k >> (nbits - 1)
-        m = tl.where(s != 0, tl.full((1,), hi, utype),
-                     tl.full((1,), 0xFFFFFFFF, utype))
+        m = tl.where(s != 0, tl.full((1, ), hi, utype), tl.full((1, ), 0xFFFFFFFF, utype))
         k = k ^ m
     elif out_dtype.is_int_signed():
-        k = k ^ tl.full((1,), 1 << (nbits - 1), utype)
+        k = k ^ tl.full((1, ), 1 << (nbits - 1), utype)
     return k.to(out_dtype, bitcast=True)
 
 
@@ -262,10 +261,8 @@ L2_VEC_LEN = 128
 VEC_LEN = tl.constexpr(L2_VEC_LEN)
 
 
-@dialect(name="tops", file=_SORT_TOPS,
-         extern_func_name="stable_rank_scatter",
-         extra_flags=_TOPS_FLAGS, extra_source_files=[_SHARED_TOPS],
-         deferred=True)
+@dialect(name="tops", file=_SORT_TOPS, extern_func_name="stable_rank_scatter", extra_flags=_TOPS_FLAGS,
+         extra_source_files=[_SHARED_TOPS], deferred=True)
 def _edsl_stable_rank_scatter(*args, **kwargs):
     """``stable_rank_scatter(dst0, dst1, src0, src1, bases, nvec, shift,
     radix_bits, tid)`` with ``output_indices=[0, 1]``: rank and scatter in one
@@ -275,10 +272,8 @@ def _edsl_stable_rank_scatter(*args, **kwargs):
     ...
 
 
-@dialect(name="tops", file=_SORT_TOPS,
-         extern_func_name="stable_rank_scatter_iota",
-         extra_flags=_TOPS_FLAGS, extra_source_files=[_SHARED_TOPS],
-         deferred=True)
+@dialect(name="tops", file=_SORT_TOPS, extern_func_name="stable_rank_scatter_iota", extra_flags=_TOPS_FLAGS,
+         extra_source_files=[_SHARED_TOPS], deferred=True)
 def _edsl_stable_rank_scatter_iota(*args, **kwargs):
     """``stable_rank_scatter_iota(dst0, dst1, src0, bases, nvec, idx_base,
     shift, radix_bits, tid)`` with ``output_indices=[0, 1]``: pass 0's scatter,
@@ -287,10 +282,8 @@ def _edsl_stable_rank_scatter_iota(*args, **kwargs):
     ...
 
 
-@dialect(name="tops", file=_SORT_TOPS,
-         extern_func_name="stable_rank_hist",
-         extra_flags=_TOPS_FLAGS, extra_source_files=[_SHARED_TOPS],
-         deferred=True)
+@dialect(name="tops", file=_SORT_TOPS, extern_func_name="stable_rank_hist", extra_flags=_TOPS_FLAGS,
+         extra_source_files=[_SHARED_TOPS], deferred=True)
 def _edsl_stable_rank_hist(*args, **kwargs):
     """``stable_rank_hist(cnt_row, keys, nvec, shift, radix_bits, tid)`` with
     ``output_indices=[0]``: the 32-bin digit histogram of ``nvec`` 128-lane
@@ -316,8 +309,7 @@ def _whole_prefix(prefix, NW: tl.constexpr, BINS: tl.constexpr):
     is still cheaper than staging the prefix in a shared row (a store plus a
     barrier).
     """
-    return tl.reshape(tl.broadcast_to(tl.reshape(prefix, (1, BINS)), (NW, BINS)),
-                      (NW * BINS,))
+    return tl.reshape(tl.broadcast_to(tl.reshape(prefix, (1, BINS)), (NW, BINS)), (NW * BINS, ))
 
 
 @triton.jit
@@ -362,8 +354,7 @@ def _l2_ws_noop():
 
 
 @triton.jit
-def _l2_s2a_ws_worker(mbox, ksrc, mcell, src_head, nvec, shift,
-                      TID: tl.constexpr, RADIX: tl.constexpr):
+def _l2_s2a_ws_worker(mbox, ksrc, mcell, src_head, nvec, shift, TID: tl.constexpr, RADIX: tl.constexpr):
     """S2a on the reuse worker partition's single sub-thread: raw MRADIX count.
 
     The in-place reuse worker is the first worker partition, so its start id
@@ -374,19 +365,14 @@ def _l2_s2a_ws_worker(mbox, ksrc, mcell, src_head, nvec, shift,
     count and the scatter must walk the same ``[sip*LPS, ...)`` window (see
     ``_l2_lps``).
     """
-    tle_raw.call(
-        _edsl_stable_rank_hist,
-        [tle.gpu.local_ptr(mbox, (mcell,)),
-         tle.gpu.local_ptr(ksrc, (src_head,)),
-         nvec, shift, RADIX, TID],
-        output_indices=[0])
+    tle_raw.call(_edsl_stable_rank_hist,
+                 [tle.gpu.local_ptr(mbox, (mcell, )),
+                  tle.gpu.local_ptr(ksrc, (src_head, )), nvec, shift, RADIX, TID], output_indices=[0])
 
 
 @triton.jit
-def _l2_s2c_ws_worker(mbox, vsrc, isrc, vdst, idst, sip, src_head, nvec,
-                      TID: tl.constexpr, VEC_LEN: tl.constexpr,
-                      SIPS: tl.constexpr, BINS: tl.constexpr,
-                      SHIFT: tl.constexpr, RADIX: tl.constexpr,
+def _l2_s2c_ws_worker(mbox, vsrc, isrc, vdst, idst, sip, src_head, nvec, TID: tl.constexpr, VEC_LEN: tl.constexpr,
+                      SIPS: tl.constexpr, BINS: tl.constexpr, SHIFT: tl.constexpr, RADIX: tl.constexpr,
                       IOTA: tl.constexpr):
     """S2b + S2c on the reuse worker partition's single sub-thread, in Triton.
 
@@ -413,8 +399,8 @@ def _l2_s2c_ws_worker(mbox, vsrc, isrc, vdst, idst, sip, src_head, nvec,
     before it and reads the scattered row after it.
     """
     blane = tl.arange(0, BINS)
-    total = tl.zeros((BINS,), tl.int32)
-    earlier = tl.zeros((BINS,), tl.int32)
+    total = tl.zeros((BINS, ), tl.int32)
+    earlier = tl.zeros((BINS, ), tl.int32)
     # Unrolled on purpose: a runtime `range` carries `total`/`earlier` through
     # loop TAR spill buffers (memref<32xi32> alloc + tar_load/tar_store per
     # iteration); `tl.static_range` turns the six cells into constant offsets
@@ -422,7 +408,7 @@ def _l2_s2c_ws_worker(mbox, vsrc, isrc, vdst, idst, sip, src_head, nvec,
     # sums in registers.  Measured: 128x65536 f32 2.720 -> 2.600 ms (-4.4%),
     # int8 0.976 -> 0.944 ms, 64x131072 f32 -2.6%, 32x262144 f32 -1.3%.
     for j in tl.static_range(0, SIPS):
-        cj = tl.load(tle.gpu.local_ptr(mbox, (j * VEC_LEN + blane,)))
+        cj = tl.load(tle.gpu.local_ptr(mbox, (j * VEC_LEN + blane, )))
         total += cj
         earlier += tl.where(j < sip, cj, 0)
     pre, _ = tle.cumsum(total, axis=0)
@@ -430,22 +416,18 @@ def _l2_s2c_ws_worker(mbox, vsrc, isrc, vdst, idst, sip, src_head, nvec,
     if IOTA:
         # Pass 0: the index row is the identity over the whole row, so this
         # SIP's window generates `src_head + iota` instead of loading `isrc`.
-        tle_raw.call(
-            _edsl_stable_rank_scatter_iota,
-            [tle.gpu.local_ptr(vdst, (0,)),
-             tle.gpu.local_ptr(idst, (0,)),
-             tle.gpu.local_ptr(vsrc, (src_head,)),
-             bases, nvec, src_head, SHIFT, RADIX, TID],
-            output_indices=[0, 1])
+        tle_raw.call(_edsl_stable_rank_scatter_iota, [
+            tle.gpu.local_ptr(vdst, (0, )),
+            tle.gpu.local_ptr(idst, (0, )),
+            tle.gpu.local_ptr(vsrc, (src_head, )), bases, nvec, src_head, SHIFT, RADIX, TID
+        ], output_indices=[0, 1])
     else:
-        tle_raw.call(
-            _edsl_stable_rank_scatter,
-            [tle.gpu.local_ptr(vdst, (0,)),
-             tle.gpu.local_ptr(idst, (0,)),
-             tle.gpu.local_ptr(vsrc, (src_head,)),
-             tle.gpu.local_ptr(isrc, (src_head,)),
-             bases, nvec, SHIFT, RADIX, TID],
-            output_indices=[0, 1])
+        tle_raw.call(_edsl_stable_rank_scatter, [
+            tle.gpu.local_ptr(vdst, (0, )),
+            tle.gpu.local_ptr(idst, (0, )),
+            tle.gpu.local_ptr(vsrc, (src_head, )),
+            tle.gpu.local_ptr(isrc, (src_head, )), bases, nvec, SHIFT, RADIX, TID
+        ], output_indices=[0, 1])
 
 
 # ---------------------------------------------------------------------------
@@ -486,8 +468,7 @@ def _l2_s2c_ws_worker(mbox, vsrc, isrc, vdst, idst, sip, src_head, nvec,
 # a shared allocation with a power-of-two shape, so the widest row is 262144
 # elements (~4 MiB); the row is rounded up to whole 512 B key vectors, so the
 # lanes in [N, N_ALIGN) are pads that sort behind every real element.
-_L2_MESH = tle.device_mesh(
-    {"block_cluster": [("cluster_x", GCU400_SIPS_PER_CLUSTER)]})
+_L2_MESH = tle.device_mesh({"block_cluster": [("cluster_x", GCU400_SIPS_PER_CLUSTER)]})
 # One program is one cluster, so the launch geometry is the two GCU400
 # constants above: GCU400_SIPS_PER_CLUSTER SIPs of one cluster cooperate, and
 # GCU400_CLUSTERS programs cover the whole card; more programs only queue
@@ -527,6 +508,8 @@ L2_NUM_WARPS = 4
 # vector, so a tighter split is directly cheaper: at 64K it is 86 vectors
 # instead of the 88 a 1024-lane quantum gives.
 L2_SPAN_QUANTUM = 128
+
+
 # The count and the scatter must share one partition of each row, because S2b
 # adds up the counts of the SIPs *before* this one: the ranks are only right
 # when this SIP's elements really do follow the elements of SIPs 0..sip-1.  The
@@ -574,8 +557,7 @@ def _mesh_share(buf, _semantic=None):
     shared allocation inside a cluster launch is replicated per SIP, which is
     exactly what a cross-SIP scatter cannot use.
     """
-    buf.handle.set_attr("ttg.local_alloc.mesh_share",
-                        _semantic.builder.get_bool_attr(True))
+    buf.handle.set_attr("ttg.local_alloc.mesh_share", _semantic.builder.get_bool_attr(True))
     return buf
 
 
@@ -603,12 +585,16 @@ def l2_plan(n, vec_elems=128):
 
 @triton.jit(do_not_specialize=["N", "N_ALIGN", "n_seg"])
 def _sort_l2_radix(
-    in_ptr, out_val_ptr, out_idx_ptr,
-    N, N_ALIGN, n_seg,
+    in_ptr,
+    out_val_ptr,
+    out_idx_ptr,
+    N,
+    N_ALIGN,
+    n_seg,
     DESC: tl.constexpr,
-    BLOCK_N: tl.constexpr,       # power-of-two buffer extent, >= N_ALIGN
-    SPAN: tl.constexpr,          # lanes per SIP slice, a multiple of 128
-    LPS: tl.constexpr,           # key vectors per SIP in count/scatter (see _l2_lps)
+    BLOCK_N: tl.constexpr,  # power-of-two buffer extent, >= N_ALIGN
+    SPAN: tl.constexpr,  # lanes per SIP slice, a multiple of 128
+    LPS: tl.constexpr,  # key vectors per SIP in count/scatter (see _l2_lps)
     RADIX_BITS: tl.constexpr,
     mesh: tl.constexpr,
     # Warps per CTA as a constexpr, the launch's `L2_NUM_WARPS`.  The WS
@@ -730,8 +716,8 @@ def _sort_l2_radix(
             slane = t * S1_TILE + tl.arange(0, S1_TILE)
             skey = _to_key(tl.load(in_ptr + base + head + slane)).to(KEY_DTYPE)
             if DESC:
-                skey = skey ^ tl.full((1,), 0xFFFFFFFF, KEY_DTYPE)
-            tl.store(tle.gpu.local_ptr(vbuf.slot(0), (head + slane,)), skey)
+                skey = skey ^ tl.full((1, ), 0xFFFFFFFF, KEY_DTYPE)
+            tl.store(tle.gpu.local_ptr(vbuf.slot(0), (head + slane, )), skey)
         for t in range(nt_full, S1_NT):
             slane = t * S1_TILE + tl.arange(0, S1_TILE)
             svalid = slane < nlive
@@ -739,10 +725,9 @@ def _sort_l2_radix(
             sraw = tl.load(in_ptr + base + head + slane, mask=svalid, other=0)
             skey = _to_key(sraw).to(KEY_DTYPE)
             if DESC:
-                skey = skey ^ tl.full((1,), 0xFFFFFFFF, KEY_DTYPE)
-            skey = tl.where(svalid, skey, tl.full((1,), 0xFFFFFFFF, KEY_DTYPE))
-            tl.store(tle.gpu.local_ptr(vbuf.slot(0), (head + slane,)), skey,
-                     mask=swrite)
+                skey = skey ^ tl.full((1, ), 0xFFFFFFFF, KEY_DTYPE)
+            skey = tl.where(svalid, skey, tl.full((1, ), 0xFFFFFFFF, KEY_DTYPE))
+            tl.store(tle.gpu.local_ptr(vbuf.slot(0), (head + slane, )), skey, mask=swrite)
         _barrier(mesh, USE_CLUSTER=True)
 
         # S2: the per-digit radix loop (topsop's shift loop).
@@ -769,9 +754,7 @@ def _sort_l2_radix(
             # row: the entry addresses key vectors directly (see `_l2_lps`).
             tle.gpu.warp_specialize(
                 [(_l2_ws_noop, ()),
-                 (_l2_s2a_ws_worker,
-                  (mbox, vbuf.slot(src), mcell, src_head, nvec, shift,
-                   0, RADIX_BITS))],
+                 (_l2_s2a_ws_worker, (mbox, vbuf.slot(src), mcell, src_head, nvec, shift, 0, RADIX_BITS))],
                 [1],
                 [8],
             )
@@ -806,11 +789,8 @@ def _sort_l2_radix(
             # after, so no SIP overwrites it until every scatter is done.
             tle.gpu.warp_specialize(
                 [(_l2_ws_noop, ()),
-                 (_l2_s2c_ws_worker,
-                  (mbox, vbuf.slot(src), ibuf.slot(src),
-                   vbuf.slot(dst), ibuf.slot(dst), sip, src_head, nvec,
-                   0, VEC_LEN, SIPS, BINS_C, shift, RADIX_BITS,
-                   p == 0))],
+                 (_l2_s2c_ws_worker, (mbox, vbuf.slot(src), ibuf.slot(src), vbuf.slot(dst), ibuf.slot(dst), sip,
+                                      src_head, nvec, 0, VEC_LEN, SIPS, BINS_C, shift, RADIX_BITS, p == 0))],
                 [1],
                 [8],
             )
@@ -828,24 +808,21 @@ def _sort_l2_radix(
         _kty: tl.constexpr = tl.dtype(f"uint{nbits}")
         for t in range(0, nt_full):
             slane = t * S1_TILE + tl.arange(0, S1_TILE)
-            okey = tl.load(tle.gpu.local_ptr(vbuf.slot(cur), (head + slane,)))
-            oidx = tl.load(tle.gpu.local_ptr(ibuf.slot(cur), (head + slane,)))
+            okey = tl.load(tle.gpu.local_ptr(vbuf.slot(cur), (head + slane, )))
+            oidx = tl.load(tle.gpu.local_ptr(ibuf.slot(cur), (head + slane, )))
             ukey = okey
             if DESC:
-                ukey = ukey ^ tl.full((1,), 0xFFFFFFFF, KEY_DTYPE)
-            tl.store(out_val_ptr + base + head + slane,
-                     _from_key(ukey.to(_kty), x_ty))
+                ukey = ukey ^ tl.full((1, ), 0xFFFFFFFF, KEY_DTYPE)
+            tl.store(out_val_ptr + base + head + slane, _from_key(ukey.to(_kty), x_ty))
             tl.store(out_idx_ptr + base + head + slane, oidx)
         for t in range(nt_full, S1_NT):
             slane = t * S1_TILE + tl.arange(0, S1_TILE)
             svalid = slane < nlive
-            okey = tl.load(tle.gpu.local_ptr(vbuf.slot(cur), (head + slane,)),
-                           mask=svalid, other=0)
-            oidx = tl.load(tle.gpu.local_ptr(ibuf.slot(cur), (head + slane,)),
-                           mask=svalid, other=0)
+            okey = tl.load(tle.gpu.local_ptr(vbuf.slot(cur), (head + slane, )), mask=svalid, other=0)
+            oidx = tl.load(tle.gpu.local_ptr(ibuf.slot(cur), (head + slane, )), mask=svalid, other=0)
             ukey = okey
             if DESC:
-                ukey = ukey ^ tl.full((1,), 0xFFFFFFFF, KEY_DTYPE)
+                ukey = ukey ^ tl.full((1, ), 0xFFFFFFFF, KEY_DTYPE)
             oval = _from_key(ukey.to(_kty), x_ty)
             tl.store(out_val_ptr + base + head + slane, oval, mask=svalid)
             tl.store(out_idx_ptr + base + head + slane, oidx, mask=svalid)
@@ -856,18 +833,14 @@ def _sort_l2_radix(
 # The five-step kernel
 # ---------------------------------------------------------------------------
 
+
 @triton.jit(do_not_specialize=["N", "N_ALIGN", "n_seg"])
-def _sort_l1_radix(
-    in_ptr, out_val_ptr, out_idx_ptr,
-    N, N_ALIGN, n_seg,
-    BLOCK_N: tl.constexpr,       # padded row width, >= N and >= VLEN
-    DESC: tl.constexpr,
-    EXPORT_VALUE: tl.constexpr,
-    PAD_VALUE: tl.constexpr,
-    TRIM: tl.constexpr,          # the pad covers whole 128-lane rows (see S2a)
-    RADIX_BITS: tl.constexpr,
-    NW: tl.constexpr,            # == the launch num_warps; sizes the prefix copy
-):
+def _sort_l1_radix(in_ptr, out_val_ptr, out_idx_ptr, N, N_ALIGN, n_seg,
+                   BLOCK_N: tl.constexpr,  # padded row width, >= N and >= VLEN
+                   DESC: tl.constexpr, EXPORT_VALUE: tl.constexpr, PAD_VALUE: tl.constexpr,
+                   TRIM: tl.constexpr,  # the pad covers whole 128-lane rows (see S2a)
+                   RADIX_BITS: tl.constexpr, NW: tl.constexpr,  # == the launch num_warps; sizes the prefix copy
+                   ):
     """One CTA per row segment; S2 is the per-digit radix loop.
 
     S2a is ``tl.histogram``, S2b is ``tle.cumsum`` and S2c is the shared
@@ -922,10 +895,10 @@ def _sort_l1_radix(
         raw = tl.load(in_ptr + base + lane, mask=valid, other=PAD_VALUE)
         skey = _to_key(raw).to(KEY_DTYPE)
         if DESC:
-            skey = skey ^ tl.full((1,), full, KEY_DTYPE)
-        skey = tl.where(valid, skey, tl.full((1,), full, KEY_DTYPE))
+            skey = skey ^ tl.full((1, ), full, KEY_DTYPE)
+        skey = tl.where(valid, skey, tl.full((1, ), full, KEY_DTYPE))
 
-        tl.store(tle.gpu.local_ptr(vbuf.slot(0), (lane,)), skey)
+        tl.store(tle.gpu.local_ptr(vbuf.slot(0), (lane, )), skey)
 
         # S2: the per-digit radix loop (topsop's shift loop).
         for p in tl.static_range(0, NPASS):
@@ -944,7 +917,7 @@ def _sort_l1_radix(
             #
             # This whole-row 32-bin pattern is the one the GCU lowering
             # fuses into `mradix_cntbase` + `mradix_r_base`.
-            key = tl.load(tle.gpu.local_ptr(vbuf.slot(src), (lane,)))
+            key = tl.load(tle.gpu.local_ptr(vbuf.slot(src), (lane, )))
             digit = ((key >> shift) & (BINS - 1)).to(tl.int32)
             if TRIM:
                 cnt = tl.histogram(digit, BINS, mask=trim)
@@ -973,8 +946,7 @@ def _sort_l1_radix(
             # `_whole_prefix` gives every sub-thread a whole 32-bin copy, which
             # is what the entry's `bases_dim0 >= 32` contract needs at any
             # `num_warps`; see the `NUM_WARPS` note above.
-            bases = tle.gpu.memory_space(
-                _whole_prefix(block_sum.to(tl.uint32), NW, BINS), "register")
+            bases = tle.gpu.memory_space(_whole_prefix(block_sum.to(tl.uint32), NW, BINS), "register")
             # Only sub-thread 0 drives MRADIX, so with more than one warp the
             # rows are read and written by one sub-thread while the others are
             # still in S1 or already in S3.  Two fences keep that ordered: one
@@ -988,39 +960,34 @@ def _sort_l1_radix(
             # (`stable_rank_scatter_iota`) instead of reading a staged index
             # row: S1 does not write `ibuf.slot(0)` at all, and pass 0 does not
             # load `src1`.  Every later pass reads the index row pass 0 wrote.
-            nvec = (BLOCK_N // VEC_LEN if p == 0 or not TRIM
-                    else N_ALIGN // VEC_LEN)
+            nvec = (BLOCK_N // VEC_LEN if p == 0 or not TRIM else N_ALIGN // VEC_LEN)
             _barrier(None, USE_CLUSTER=False)
             if p == 0:
-                tle_raw.call(
-                    _edsl_stable_rank_scatter_iota,
-                    [tle.gpu.local_ptr(vbuf.slot(dst), (0,)),
-                     tle.gpu.local_ptr(ibuf.slot(dst), (0,)),
-                     tle.gpu.local_ptr(vbuf.slot(src), (0,)),
-                     bases, nvec, 0, shift, RADIX_BITS, 0],
-                    output_indices=[0, 1])
+                tle_raw.call(_edsl_stable_rank_scatter_iota, [
+                    tle.gpu.local_ptr(vbuf.slot(dst), (0, )),
+                    tle.gpu.local_ptr(ibuf.slot(dst), (0, )),
+                    tle.gpu.local_ptr(vbuf.slot(src), (0, )), bases, nvec, 0, shift, RADIX_BITS, 0
+                ], output_indices=[0, 1])
             else:
-                tle_raw.call(
-                    _edsl_stable_rank_scatter,
-                    [tle.gpu.local_ptr(vbuf.slot(dst), (0,)),
-                     tle.gpu.local_ptr(ibuf.slot(dst), (0,)),
-                     tle.gpu.local_ptr(vbuf.slot(src), (0,)),
-                     tle.gpu.local_ptr(ibuf.slot(src), (0,)),
-                     bases, nvec, shift, RADIX_BITS, 0],
-                    output_indices=[0, 1])
+                tle_raw.call(_edsl_stable_rank_scatter, [
+                    tle.gpu.local_ptr(vbuf.slot(dst), (0, )),
+                    tle.gpu.local_ptr(ibuf.slot(dst), (0, )),
+                    tle.gpu.local_ptr(vbuf.slot(src), (0, )),
+                    tle.gpu.local_ptr(ibuf.slot(src), (0, )), bases, nvec, shift, RADIX_BITS, 0
+                ], output_indices=[0, 1])
             _barrier(None, USE_CLUSTER=False)
 
         # S3: L1 -> registers -> L3, with the inverse transform inline (topsop
         # cvtToDst).
         cur = NPASS % 2
         if EXPORT_VALUE:
-            key = tl.load(tle.gpu.local_ptr(vbuf.slot(cur), (lane,)))
+            key = tl.load(tle.gpu.local_ptr(vbuf.slot(cur), (lane, )))
             if DESC:
-                key = key ^ tl.full((1,), full, KEY_DTYPE)
+                key = key ^ tl.full((1, ), full, KEY_DTYPE)
             val = _from_key(key.to(kty), x_ty)
             tl.store(out_val_ptr + base + lane, val, mask=valid)
 
-        idx = tl.load(tle.gpu.local_ptr(ibuf.slot(cur), (lane,)))
+        idx = tl.load(tle.gpu.local_ptr(ibuf.slot(cur), (lane, )))
         tl.store(out_idx_ptr + base + lane, idx, mask=valid)
 
 
@@ -1028,11 +995,15 @@ def _sort_l1_radix(
 # Level 1 non-power-of-two rows (physical arenas + tiled S1/S3)
 # ---------------------------------------------------------------------------
 
+
 @triton.jit(do_not_specialize=["N", "n_seg"])
 def _sort_l1_nonpow2(
-    in_ptr, out_val_ptr, out_idx_ptr,
-    N, n_seg,
-    NA: tl.constexpr,            # row extent in lanes: ceil(N/128)*128
+    in_ptr,
+    out_val_ptr,
+    out_idx_ptr,
+    N,
+    n_seg,
+    NA: tl.constexpr,  # row extent in lanes: ceil(N/128)*128
     DESC: tl.constexpr,
     EXPORT_VALUE: tl.constexpr,
     PAD_VALUE: tl.constexpr,
@@ -1068,14 +1039,10 @@ def _sort_l1_nonpow2(
     kty = tl.dtype(f"uint{nbits}")
     full: tl.constexpr = (1 << nbits) - 1  # type: ignore[assignment, operator]
 
-    kv = tle.gpu.alloc([NA], dtype=KEY_DTYPE, scope=tle.gpu.smem,
-                       nv_mma_shared_layout=False)  # type: ignore[arg-type]
-    ki = tle.gpu.alloc([NA], dtype=IDX_DTYPE, scope=tle.gpu.smem,
-                       nv_mma_shared_layout=False)  # type: ignore[arg-type]
-    kv2 = tle.gpu.alloc([NA], dtype=KEY_DTYPE, scope=tle.gpu.smem,
-                        nv_mma_shared_layout=False)  # type: ignore[arg-type]
-    ki2 = tle.gpu.alloc([NA], dtype=IDX_DTYPE, scope=tle.gpu.smem,
-                        nv_mma_shared_layout=False)  # type: ignore[arg-type]
+    kv = tle.gpu.alloc([NA], dtype=KEY_DTYPE, scope=tle.gpu.smem, nv_mma_shared_layout=False)  # type: ignore[arg-type]
+    ki = tle.gpu.alloc([NA], dtype=IDX_DTYPE, scope=tle.gpu.smem, nv_mma_shared_layout=False)  # type: ignore[arg-type]
+    kv2 = tle.gpu.alloc([NA], dtype=KEY_DTYPE, scope=tle.gpu.smem, nv_mma_shared_layout=False)  # type: ignore[arg-type]
+    ki2 = tle.gpu.alloc([NA], dtype=IDX_DTYPE, scope=tle.gpu.smem, nv_mma_shared_layout=False)  # type: ignore[arg-type]
     cnt_cell = tle.gpu.alloc([VLEN], dtype=tl.int32, scope=tle.gpu.smem)  # type: ignore[arg-type]
 
     i13 = tl.arange(0, S13)
@@ -1099,9 +1066,9 @@ def _sort_l1_nonpow2(
             raw = tl.load(in_ptr + base + o, mask=live, other=PAD_VALUE)
             skey = _to_key(raw).to(KEY_DTYPE)
             if DESC:
-                skey = skey ^ tl.full((1,), full, KEY_DTYPE)
-            skey = tl.where(live, skey, tl.full((1,), full, KEY_DTYPE))
-            tl.store(tle.gpu.local_ptr(kv, (o,)), skey, mask=inb)
+                skey = skey ^ tl.full((1, ), full, KEY_DTYPE)
+            skey = tl.where(live, skey, tl.full((1, ), full, KEY_DTYPE))
+            tl.store(tle.gpu.local_ptr(kv, (o, )), skey, mask=inb)
 
         # S2: per-digit radix passes.  `kv`/`ki` and `kv2`/`ki2` are the two
         # ping-pong stages; the pass parity is compile time.
@@ -1122,38 +1089,31 @@ def _sort_l1_nonpow2(
             _barrier(None, USE_CLUSTER=False)
             tle_raw.call(
                 _edsl_stable_rank_hist,
-                [tle.gpu.local_ptr(cnt_cell, (0,)),
-                 tle.gpu.local_ptr(vsrc, (0,)),
-                 NVEC, shift, RADIX_BITS, 0],
-                output_indices=[0])
+                [tle.gpu.local_ptr(cnt_cell, (0, )),
+                 tle.gpu.local_ptr(vsrc, (0, )), NVEC, shift, RADIX_BITS, 0], output_indices=[0])
             _barrier(None, USE_CLUSTER=False)
-            cnt = tl.load(tle.gpu.local_ptr(cnt_cell, (ib,)))
+            cnt = tl.load(tle.gpu.local_ptr(cnt_cell, (ib, )))
             cnt = tle.gpu.memory_space(cnt, "register")
             block_sum, _total = tle.cumsum(cnt, axis=0)
             block_sum = tle.gpu.memory_space(block_sum, "register")
-            bases = tle.gpu.memory_space(
-                _whole_prefix(block_sum.to(tl.uint32), NW, BINS), "register")
+            bases = tle.gpu.memory_space(_whole_prefix(block_sum.to(tl.uint32), NW, BINS), "register")
 
             # S2c: pass 0 generates the index row in the entry; later passes
             # scatter the index row pass 0 wrote.
             _barrier(None, USE_CLUSTER=False)
             if p == 0:
-                tle_raw.call(
-                    _edsl_stable_rank_scatter_iota,
-                    [tle.gpu.local_ptr(vdst, (0,)),
-                     tle.gpu.local_ptr(idst, (0,)),
-                     tle.gpu.local_ptr(vsrc, (0,)),
-                     bases, NVEC, 0, shift, RADIX_BITS, 0],
-                    output_indices=[0, 1])
+                tle_raw.call(_edsl_stable_rank_scatter_iota, [
+                    tle.gpu.local_ptr(vdst, (0, )),
+                    tle.gpu.local_ptr(idst, (0, )),
+                    tle.gpu.local_ptr(vsrc, (0, )), bases, NVEC, 0, shift, RADIX_BITS, 0
+                ], output_indices=[0, 1])
             else:
-                tle_raw.call(
-                    _edsl_stable_rank_scatter,
-                    [tle.gpu.local_ptr(vdst, (0,)),
-                     tle.gpu.local_ptr(idst, (0,)),
-                     tle.gpu.local_ptr(vsrc, (0,)),
-                     tle.gpu.local_ptr(isrc, (0,)),
-                     bases, NVEC, shift, RADIX_BITS, 0],
-                    output_indices=[0, 1])
+                tle_raw.call(_edsl_stable_rank_scatter, [
+                    tle.gpu.local_ptr(vdst, (0, )),
+                    tle.gpu.local_ptr(idst, (0, )),
+                    tle.gpu.local_ptr(vsrc, (0, )),
+                    tle.gpu.local_ptr(isrc, (0, )), bases, NVEC, shift, RADIX_BITS, 0
+                ], output_indices=[0, 1])
             _barrier(None, USE_CLUSTER=False)
 
         # S3: final arena -> L3, same S13-lane tile loop.
@@ -1170,18 +1130,19 @@ def _sort_l1_nonpow2(
             o = t * S13 + i13
             live = o < N
             if EXPORT_VALUE:
-                key = tl.load(tle.gpu.local_ptr(vfin, (o,)), mask=live, other=0)
+                key = tl.load(tle.gpu.local_ptr(vfin, (o, )), mask=live, other=0)
                 if DESC:
-                    key = key ^ tl.full((1,), full, KEY_DTYPE)
+                    key = key ^ tl.full((1, ), full, KEY_DTYPE)
                 val = _from_key(key.to(kty), x_ty)
                 tl.store(out_val_ptr + base + o, val, mask=live)
-            idx = tl.load(tle.gpu.local_ptr(ifin, (o,)), mask=live, other=0)
+            idx = tl.load(tle.gpu.local_ptr(ifin, (o, )), mask=live, other=0)
             tl.store(out_idx_ptr + base + o, idx, mask=live)
 
 
 # ---------------------------------------------------------------------------
 # Host wrapper
 # ---------------------------------------------------------------------------
+
 
 def pad_value_for(dtype: torch.dtype, descending: bool):
     """Padding value: the extreme that sorts last in the chosen order."""
@@ -1205,10 +1166,8 @@ def _row_shape(x: torch.Tensor):
     return n, x.numel() // n
 
 
-def sort_last_dim(x: torch.Tensor, descending: bool = False,
-                  out_vals: torch.Tensor | None = None,
-                  out_idx: torch.Tensor | None = None,
-                  max_block_n: int = DEFAULT_MAX_BLOCK_N,
+def sort_last_dim(x: torch.Tensor, descending: bool = False, out_vals: torch.Tensor | None = None,
+                  out_idx: torch.Tensor | None = None, max_block_n: int = DEFAULT_MAX_BLOCK_N,
                   level: int | None = None):
     """Stable sort along the last dim. Returns ``(values, indices)``.
 
@@ -1234,9 +1193,8 @@ def sort_last_dim(x: torch.Tensor, descending: bool = False,
     if is_bool:
         x = x.view(torch.uint8)
     if orig_dtype in (torch.int64, torch.uint64, torch.float64):
-        raise ValueError(
-            f"{orig_dtype} values are not supported: the radix rank is a "
-            f"32-bit operation (float64/int64 would need two digit planes)")
+        raise ValueError(f"{orig_dtype} values are not supported: the radix rank is a "
+                         f"32-bit operation (float64/int64 would need two digit planes)")
 
     if level not in (None, 1, 2):
         raise ValueError(f"level must be 1, 2 or None, got {level!r}")
@@ -1268,31 +1226,28 @@ def sort_last_dim(x: torch.Tensor, descending: bool = False,
 
     if use_l2:
         if block_n > L2_MAX_N:
-            raise ValueError(
-                f"N={n} (BLOCK_N={block_n}) exceeds the level-2 cluster buffer: "
-                f"one cluster of {L2_SIPS} SIPs holds {L2_MAX_N} 32-bit lanes "
-                f"per row ({GCU400_CSB_BYTES // 1024} KiB CSB / "
-                f"{SORT_ROWS_PER_ROW} live rows / 4 bytes).  Wider rows are not "
-                f"supported by this kernel; split the dimension and sort the "
-                f"pieces, or use the topsop level-3 workspace path.")
+            raise ValueError(f"N={n} (BLOCK_N={block_n}) exceeds the level-2 cluster buffer: "
+                             f"one cluster of {L2_SIPS} SIPs holds {L2_MAX_N} 32-bit lanes "
+                             f"per row ({GCU400_CSB_BYTES // 1024} KiB CSB / "
+                             f"{SORT_ROWS_PER_ROW} live rows / 4 bytes).  Wider rows are not "
+                             f"supported by this kernel; split the dimension and sort the "
+                             f"pieces, or use the topsop level-3 workspace path.")
     elif n <= L1_POW2_MAX:
         if block_n > max_block_n:
-            raise ValueError(
-                f"N={n} needs BLOCK_N={block_n} > max_block_n={max_block_n}: "
-                f"the level-1 power-of-two kernel keeps the row in one SIP's "
-                f"L1 ({GCU400_VDMEM_BYTES // 1024} KiB VDMEM / "
-                f"{SORT_ROWS_PER_ROW} live rows / 4 bytes covers "
-                f"{GCU400_VDMEM_BYTES // (SORT_ROWS_PER_ROW * 4)} elements, and "
-                f"a power-of-two extent caps it at {L1_POW2_MAX}).  Pass "
-                f"level=2 (up to {L2_MAX_N}) or use the automatic routing.")
+            raise ValueError(f"N={n} needs BLOCK_N={block_n} > max_block_n={max_block_n}: "
+                             f"the level-1 power-of-two kernel keeps the row in one SIP's "
+                             f"L1 ({GCU400_VDMEM_BYTES // 1024} KiB VDMEM / "
+                             f"{SORT_ROWS_PER_ROW} live rows / 4 bytes covers "
+                             f"{GCU400_VDMEM_BYTES // (SORT_ROWS_PER_ROW * 4)} elements, and "
+                             f"a power-of-two extent caps it at {L1_POW2_MAX}).  Pass "
+                             f"level=2 (up to {L2_MAX_N}) or use the automatic routing.")
     else:
         if n > l1_limit:
-            raise ValueError(
-                f"N={n} exceeds the level-1 non-power-of-two row budget "
-                f"max_block_n={max_block_n} (kernel cap {L1_NONPOW2_MAX} "
-                f"lanes in one SIP's {GCU400_VDMEM_BYTES // 1024} KiB VDMEM: "
-                f"4 rows x 4 B + compiler fixed scratch).  Pass level=2 "
-                f"(up to {L2_MAX_N}) or use the automatic routing.")
+            raise ValueError(f"N={n} exceeds the level-1 non-power-of-two row budget "
+                             f"max_block_n={max_block_n} (kernel cap {L1_NONPOW2_MAX} "
+                             f"lanes in one SIP's {GCU400_VDMEM_BYTES // 1024} KiB VDMEM: "
+                             f"4 rows x 4 B + compiler fixed scratch).  Pass level=2 "
+                             f"(up to {L2_MAX_N}) or use the automatic routing.")
 
     if out_vals is None:
         out_vals = torch.empty_like(x)
@@ -1326,14 +1281,17 @@ def sort_last_dim(x: torch.Tensor, descending: bool = False,
         # is far below `max_block_n` and takes level 1); only a forced `level=2`
         # can, so tell the caller to drop the override.
         if (L2_SIPS - 1) * l2_span >= l2_n_align:
-            raise ValueError(
-                f"N={n} is too small for the level-2 layout: the row is spread "
-                f"over {L2_SIPS} SIPs of {l2_span}-lane slices, and a row this "
-                f"narrow leaves the tail SIPs with no lanes.  Automatic routing "
-                f"would pick level 1 here; drop level=2 (or pass level=1).")
-        _sort_l2_radix[(min(L2_BLOCKS, n_seg),)](
-            x, out_vals, idx32,
-            n, l2_n_align, n_seg,
+            raise ValueError(f"N={n} is too small for the level-2 layout: the row is spread "
+                             f"over {L2_SIPS} SIPs of {l2_span}-lane slices, and a row this "
+                             f"narrow leaves the tail SIPs with no lanes.  Automatic routing "
+                             f"would pick level 1 here; drop level=2 (or pass level=1).")
+        _sort_l2_radix[(min(L2_BLOCKS, n_seg), )](
+            x,
+            out_vals,
+            idx32,
+            n,
+            l2_n_align,
+            n_seg,
             DESC=descending,
             BLOCK_N=l2_block_n,
             SPAN=l2_span,
@@ -1341,12 +1299,17 @@ def sort_last_dim(x: torch.Tensor, descending: bool = False,
             RADIX_BITS=RADIX_BITS,
             mesh=_L2_MESH,
             NW=L2_NUM_WARPS,
-            num_warps=L2_NUM_WARPS, num_ctas=1,
+            num_warps=L2_NUM_WARPS,
+            num_ctas=1,
         )
     elif n <= L1_POW2_MAX:
-        _sort_l1_radix[(min(GRID_SIZE, n_seg),)](
-            x, out_vals, idx32,
-            n, n_align, n_seg,
+        _sort_l1_radix[(min(GRID_SIZE, n_seg), )](
+            x,
+            out_vals,
+            idx32,
+            n,
+            n_align,
+            n_seg,
             BLOCK_N=block_n,
             DESC=descending,
             EXPORT_VALUE=True,
@@ -1354,19 +1317,24 @@ def sort_last_dim(x: torch.Tensor, descending: bool = False,
             TRIM=trim,
             RADIX_BITS=RADIX_BITS,
             NW=NUM_WARPS,
-            num_warps=NUM_WARPS, num_stages=1,
+            num_warps=NUM_WARPS,
+            num_stages=1,
         )
     else:
-        _sort_l1_nonpow2[(min(GRID_SIZE, n_seg),)](
-            x, out_vals, idx32,
-            n, n_seg,
+        _sort_l1_nonpow2[(min(GRID_SIZE, n_seg), )](
+            x,
+            out_vals,
+            idx32,
+            n,
+            n_seg,
             NA=n_align,
             DESC=descending,
             EXPORT_VALUE=True,
             PAD_VALUE=pad_value_for(orig_dtype, descending),
             RADIX_BITS=RADIX_BITS,
             NW=NUM_WARPS,
-            num_warps=NUM_WARPS, num_stages=1,
+            num_warps=NUM_WARPS,
+            num_stages=1,
         )
 
     if is_bool:
@@ -1394,23 +1362,14 @@ def _finish_idx(out_idx, idx32):
 # four are above `L1_POW2_MAX` and take the physical-arena non-power-of-two
 # kernel (`n_align` 32896/40960/49152/56832); `2x56832` is the measured L1
 # capacity ceiling.
-VALIDATE_SHAPES = [
-    (1024, 1),
-    (16, 128),
-    (16, 512),
-    (16, 1000),
-    (16, 1537),
-    (8, 1024),
-    (4, 4096),
-    (64, 12345),
-    (16, 20000),
-    (2, 16384),
-    # --- non-power-of-two L1 (physical arenas) ---------------------------
-    (16, 32769),   # 32768 + 1, one pad lane in the last key vector
-    (16, 40960),   # 5 x 8192, whole 128-lane vectors, no pad lane
-    (16, 49152),   # 6 x 8192, exactly 384 key vectors (no rounding)
-    (2, 56832),    # capacity ceiling (444 key vectors, 4 arenas fit VDMEM)
-]
+VALIDATE_SHAPES = [(1024, 1), (16, 128), (16, 512), (16, 1000), (16, 1537), (8, 1024), (4, 4096), (64, 12345),
+                   (16, 20000), (2, 16384),
+                   # --- non-power-of-two L1 (physical arenas) ---------------------------
+                   (16, 32769),  # 32768 + 1, one pad lane in the last key vector
+                   (16, 40960),  # 5 x 8192, whole 128-lane vectors, no pad lane
+                   (16, 49152),  # 6 x 8192, exactly 384 key vectors (no rounding)
+                   (2, 56832),  # capacity ceiling (444 key vectors, 4 arenas fit VDMEM)
+                   ]
 
 VALIDATE_DTYPES = [
     torch.float32,
@@ -1430,26 +1389,24 @@ VALIDATE_MODES = ["random", "dups", "special"]
 # paths, the non-power-of-two physical-arena path, and all three value modes;
 # every remaining shape runs once on float32, plus int8 for the widest
 # non-power-of-two geometry.
-VALIDATE_CASES = (
-    [(dtype, 16, 128, "random") for dtype in VALIDATE_DTYPES]
-    + [(dtype, 16, 512, mode) for dtype in VALIDATE_DTYPES
-       for mode in ("dups", "special")]
-    + [(dtype, 16, 1537, "random") for dtype in VALIDATE_DTYPES]
-    + [(dtype, 16, 32769, "random") for dtype in VALIDATE_DTYPES]
-    + [(torch.float32, rows, cols, "random") for rows, cols in (
-        (1024, 1),
-        (16, 1000),
-        (8, 1024),
-        (4, 4096),
-        (64, 12345),
-        (16, 20000),
-        (2, 16384),
-        (16, 40960),
-        (16, 49152),
-        (2, 56832),
-    )]
-    + [(torch.int8, 16, 49152, "random")]
-)
+VALIDATE_CASES = ([(dtype, 16, 128, "random")
+                   for dtype in VALIDATE_DTYPES] + [(dtype, 16, 512, mode)
+                                                    for dtype in VALIDATE_DTYPES
+                                                    for mode in ("dups", "special")] + [(dtype, 16, 1537, "random")
+                                                                                        for dtype in VALIDATE_DTYPES] +
+                  [(dtype, 16, 32769, "random")
+                   for dtype in VALIDATE_DTYPES] + [(torch.float32, rows, cols, "random") for rows, cols in (
+                       (1024, 1),
+                       (16, 1000),
+                       (8, 1024),
+                       (4, 4096),
+                       (64, 12345),
+                       (16, 20000),
+                       (2, 16384),
+                       (16, 40960),
+                       (16, 49152),
+                       (2, 56832),
+                   )] + [(torch.int8, 16, 49152, "random")])
 # Small smoke set for the aggregate raw/tops runner.
 QUICK_CASES = [
     (torch.float32, 16, 128, "random"),
@@ -1499,25 +1456,21 @@ L2_VALIDATE_DTYPES = VALIDATE_DTYPES
 # mode and the masked-tail shape on random; the remaining shapes run once on
 # float32, while the 65408 unaligned-row case keeps the 2-byte and 1-byte
 # widths that expose a wide index store misalignment.
-L2_VALIDATE_CASES = (
-    [(dtype, 4, 65536, mode) for dtype in L2_VALIDATE_DTYPES
-     for mode in VALIDATE_MODES]
-    + [(dtype, 5, 65537, "random") for dtype in L2_VALIDATE_DTYPES]
-    + [
-        (torch.int16, 4, 65408, "random"),
-        (torch.int8, 4, 65408, "random"),
-        (torch.int8, 4, 65409, "random"),
-    ]
-    + [(torch.float32, rows, cols, "random") for rows, cols in (
-        (8, 65536),
-        (4, 131072),
-        (2, 262144),
-        (3, 70001),
-        (16, 49153),
-        (3, 200001),
-        (4, 65409),
-    )]
-)
+L2_VALIDATE_CASES = ([(dtype, 4, 65536, mode)
+                      for dtype in L2_VALIDATE_DTYPES
+                      for mode in VALIDATE_MODES] + [(dtype, 5, 65537, "random") for dtype in L2_VALIDATE_DTYPES] + [
+                          (torch.int16, 4, 65408, "random"),
+                          (torch.int8, 4, 65408, "random"),
+                          (torch.int8, 4, 65409, "random"),
+                      ] + [(torch.float32, rows, cols, "random") for rows, cols in (
+                          (8, 65536),
+                          (4, 131072),
+                          (2, 262144),
+                          (3, 70001),
+                          (16, 49153),
+                          (3, 200001),
+                          (4, 65409),
+                      )])
 # One case per element size plus the unaligned-row regression for the smoke
 # runner.
 L2_QUICK_CASES = [
@@ -1539,8 +1492,7 @@ def _make_input(rows, cols, dtype, mode):
         if dtype.is_floating_point:
             return torch.randn((rows, cols), device=DEVICE, dtype=dtype)
         info = torch.iinfo(dtype)
-        return torch.randint(info.min, info.max, (rows, cols),
-                             device=DEVICE, dtype=dtype)
+        return torch.randint(info.min, info.max, (rows, cols), device=DEVICE, dtype=dtype)
     if mode == "dups":
         # heavy duplicates + boundary values: exercises stability and the
         # per-bucket scatter under many equal digits
@@ -1552,13 +1504,11 @@ def _make_input(rows, cols, dtype, mode):
         # NaN / +-inf / +-0 for floats, min/max for ints
         if dtype.is_floating_point:
             x = torch.randn((rows, cols), device=DEVICE, dtype=dtype)
-            for i, v in enumerate([float("nan"), float("inf"),
-                                   float("-inf"), 0.0, -0.0]):
+            for i, v in enumerate([float("nan"), float("inf"), float("-inf"), 0.0, -0.0]):
                 x[i % rows, i % cols] = v
             return x
         info = torch.iinfo(dtype)
-        x = torch.randint(info.min, info.max, (rows, cols),
-                          device=DEVICE, dtype=dtype)
+        x = torch.randint(info.min, info.max, (rows, cols), device=DEVICE, dtype=dtype)
         x[0, 0] = info.min
         if cols > 1:
             x[0, 1] = info.max
@@ -1569,44 +1519,34 @@ def _make_input(rows, cols, dtype, mode):
 def _assert_same(got, ref, what):
     if not torch.equal(got, ref):
         bad = (got != ref).nonzero()
-        raise AssertionError(
-            f"{what} mismatch ({bad.shape[0]}/{got.numel()} elements), "
-            f"first at {bad[0].tolist() if bad.numel() else '?'}")
+        raise AssertionError(f"{what} mismatch ({bad.shape[0]}/{got.numel()} elements), "
+                             f"first at {bad[0].tolist() if bad.numel() else '?'}")
 
 
-def validate(descending=False, max_block_n=DEFAULT_MAX_BLOCK_N, quick=False,
-             level=None, shapes=None, dtypes=None, cases=None):
+def validate(descending=False, max_block_n=DEFAULT_MAX_BLOCK_N, quick=False, level=None, shapes=None, dtypes=None,
+             cases=None):
     if cases is not None:
         selected = cases
     elif shapes is not None or dtypes is not None:
         shapes = VALIDATE_SHAPES if shapes is None else shapes
         dtypes = VALIDATE_DTYPES if dtypes is None else dtypes
-        selected = [(dtype, rows, cols, mode)
-                    for dtype in dtypes
-                    for rows, cols in shapes
-                    for mode in VALIDATE_MODES]
+        selected = [(dtype, rows, cols, mode) for dtype in dtypes for rows, cols in shapes for mode in VALIDATE_MODES]
     else:
         selected = QUICK_CASES if quick else VALIDATE_CASES
     total = 0
     for dtype, rows, cols, mode in selected:
         x = _make_input(rows, cols, dtype, mode)
-        tv, ti = torch.sort(x, dim=-1, descending=descending,
-                            stable=True)
-        gv, gi = sort_last_dim(x, descending=descending,
-                               max_block_n=max_block_n, level=level)
+        tv, ti = torch.sort(x, dim=-1, descending=descending, stable=True)
+        gv, gi = sort_last_dim(x, descending=descending, max_block_n=max_block_n, level=level)
         if dtype.is_floating_point:
             # NaN positions are defined by the stable order, so the bit
             # pattern must match exactly; compare bitwise.
-            xb = gv.view(torch.int32 if gv.element_size() == 4
-                         else torch.int16)
-            rb = tv.view(torch.int32 if tv.element_size() == 4
-                         else torch.int16)
-            _assert_same(xb, rb,
-                         f"values bits {dtype} {rows}x{cols}/{mode}")
+            xb = gv.view(torch.int32 if gv.element_size() == 4 else torch.int16)
+            rb = tv.view(torch.int32 if tv.element_size() == 4 else torch.int16)
+            _assert_same(xb, rb, f"values bits {dtype} {rows}x{cols}/{mode}")
         else:
             _assert_same(gv, tv, f"values {dtype} {rows}x{cols}/{mode}")
-        _assert_same(gi, ti.long(),
-                     f"indices {dtype} {rows}x{cols}/{mode}")
+        _assert_same(gi, ti.long(), f"indices {dtype} {rows}x{cols}/{mode}")
         total += 1
         print(f"  PASS  {str(dtype):>16}  {rows:5d}x{cols:<6d} "
               f"{mode:<8} desc={descending}")
@@ -1616,8 +1556,8 @@ def validate(descending=False, max_block_n=DEFAULT_MAX_BLOCK_N, quick=False,
 
 def validate_l2(descending=False, quick=False):
     """Level-2 matrix: rows past the L1 limit, one row per cluster."""
-    validate(descending=descending, level=2,
-             cases=L2_QUICK_CASES if quick else L2_VALIDATE_CASES)
+    validate(descending=descending, level=2, cases=L2_QUICK_CASES if quick else L2_VALIDATE_CASES)
+
 
 # ---------------------------------------------------------------------------
 # Benchmark (same table shape as tutorials/03-topk.py)
@@ -1667,14 +1607,15 @@ def benchmark(rows, cols, provider, dtype):
     out_vals = torch.empty_like(x)
     out_idx = torch.empty(x.shape, device=x.device, dtype=torch.int32)
     if provider == "tle":
+
         def run():
             sort_last_dim(x, out_vals=out_vals, out_idx=out_idx)
     else:
+
         def run():
             torch.sort(x, dim=-1, stable=True)
 
-    ms, min_ms, max_ms = triton.testing.do_bench(
-        run, quantiles=[0.5, 0.2, 0.8], warmup=25, rep=100)
+    ms, min_ms, max_ms = triton.testing.do_bench(run, quantiles=[0.5, 0.2, 0.8], warmup=25, rep=100)
     return ms, max_ms, min_ms
 
 
@@ -1723,22 +1664,22 @@ def benchmark_l2(rows, cols, provider, dtype):
     out_vals = torch.empty_like(x)
     out_idx = torch.empty(x.shape, device=x.device, dtype=torch.int32)
     if provider == "tle":
+
         def run():
             sort_last_dim(x, out_vals=out_vals, out_idx=out_idx, level=2)
     else:
+
         def run():
             torch.sort(x, dim=-1, stable=True)
 
-    ms, min_ms, max_ms = triton.testing.do_bench(
-        run, quantiles=[0.5, 0.2, 0.8], warmup=25, rep=100)
+    ms, min_ms, max_ms = triton.testing.do_bench(run, quantiles=[0.5, 0.2, 0.8], warmup=25, rep=100)
     return ms, max_ms, min_ms
 
 
 def _parse_dtypes(text):
     if not text:
         return BENCH_DTYPES
-    return [getattr(torch, name.strip()) for name in text.split(",")
-            if name.strip()]
+    return [getattr(torch, name.strip()) for name in text.split(",") if name.strip()]
 
 
 def _dtype_name(dtype):
@@ -1833,31 +1774,26 @@ def run_benchmark_l2(dtypes=None, update_baseline=False):
 # Entry point
 # ---------------------------------------------------------------------------
 
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--validate", action="store_true",
-                        help="run the level-1 correctness matrix plus the "
-                             "reduced level-2 matrix (used by CI)")
-    parser.add_argument("--validate-l2", action="store_true",
-                        help="run the full level-2 correctness matrix")
-    parser.add_argument("--benchmark", action="store_true",
-                        help="run both timing tables and gate them")
-    parser.add_argument("--benchmark-l2", action="store_true",
-                        help="run only the level-2 timing table (with "
-                             "--update-baseline: rewrite only the level-2 "
-                             "baseline)")
-    parser.add_argument("--update-baseline", action="store_true",
-                        help="with --benchmark / --benchmark-l2: write the "
-                             "measured CSV as the new baseline instead of "
-                             "comparing")
-    parser.add_argument("--quick", action="store_true",
-                        help="reduced correctness matrix")
+    parser.add_argument("--validate", action="store_true", help="run the level-1 correctness matrix plus the "
+                        "reduced level-2 matrix (used by CI)")
+    parser.add_argument("--validate-l2", action="store_true", help="run the full level-2 correctness matrix")
+    parser.add_argument("--benchmark", action="store_true", help="run both timing tables and gate them")
+    parser.add_argument(
+        "--benchmark-l2", action="store_true", help="run only the level-2 timing table (with "
+        "--update-baseline: rewrite only the level-2 "
+        "baseline)")
+    parser.add_argument(
+        "--update-baseline", action="store_true", help="with --benchmark / --benchmark-l2: write the "
+        "measured CSV as the new baseline instead of "
+        "comparing")
+    parser.add_argument("--quick", action="store_true", help="reduced correctness matrix")
     parser.add_argument("--descending", action="store_true")
-    parser.add_argument("--max-block-n", type=int,
-                        default=DEFAULT_MAX_BLOCK_N)
-    parser.add_argument("--dtype", default=None,
-                        help="comma-separated torch dtypes for the benchmark, "
-                             "e.g. float16,bfloat16,float32")
+    parser.add_argument("--max-block-n", type=int, default=DEFAULT_MAX_BLOCK_N)
+    parser.add_argument("--dtype", default=None, help="comma-separated torch dtypes for the benchmark, "
+                        "e.g. float16,bfloat16,float32")
     args = parser.parse_args(argv)
 
     # Always print the launch geometry.  The CI runner is a VM on a reduced
@@ -1870,8 +1806,7 @@ def main(argv=None):
           f"(L2: {L2_BLOCKS} programs x {L2_SIPS} SIPs, "
           f"L2_NUM_WARPS={L2_NUM_WARPS}, S2a and S2b+S2c in 1-warp WS workers) ==")
 
-    if (not args.validate and not args.validate_l2 and not args.benchmark
-            and not args.benchmark_l2):
+    if (not args.validate and not args.validate_l2 and not args.benchmark and not args.benchmark_l2):
         # Bare ``python 05-sort.py`` is the raw/tops smoke case driven by
         # ``test_tops_scripts.py``; keep it on the reduced matrix so the
         # aggregate runner stays inside its per-script timeout.
@@ -1880,8 +1815,7 @@ def main(argv=None):
 
     if args.validate:
         print(f"== validate (descending={args.descending}) ==")
-        validate(descending=args.descending, max_block_n=args.max_block_n,
-                 quick=args.quick)
+        validate(descending=args.descending, max_block_n=args.max_block_n, quick=args.quick)
         # Level 2 is cheaper per case (one row per cluster) but compiles its own
         # three entries, so the full matrix is its own case (`--validate-l2`).
         print(f"== validate level 2 (descending={args.descending}) ==")
@@ -1892,8 +1826,7 @@ def main(argv=None):
         validate_l2(descending=args.descending, quick=args.quick)
     if args.benchmark:
         print("== benchmark, level 1 ==")
-        ok = run_benchmark(_parse_dtypes(args.dtype),
-                           update_baseline=args.update_baseline)
+        ok = run_benchmark(_parse_dtypes(args.dtype), update_baseline=args.update_baseline)
         print("== benchmark, level 2 ==")
         ok = run_benchmark_l2(update_baseline=args.update_baseline) and ok
         if not ok:

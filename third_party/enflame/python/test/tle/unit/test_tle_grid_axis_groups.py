@@ -78,7 +78,8 @@ def test_grid_axis_groups_through_helper_calls(shape, axis, width):
         compiled = _group_exchange_kernel[(count, )](values, output, group, width, stride, shape[axis], num_warps=4)
         expected = [[
             sum(pid - (pid // stride % shape[axis]) % width * stride + member * stride + epoch
-                for member in range(width)) for pid in range(count)
+                for member in range(width))
+            for pid in range(count)
         ]
                     for epoch in range(16)]
         torch.testing.assert_close(output.cpu(), torch.tensor(expected, dtype=torch.int32), rtol=0, atol=0)

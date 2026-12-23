@@ -41,15 +41,9 @@ import triton.experimental.tle.language as tle
 os.environ.setdefault("TRITON_ALWAYS_COMPILE", "1")
 
 from _non_pow2_helpers import (  # noqa: E402
-    L2,
-    L3,
-    _device_guard,
-    assert_exact as _assert_exact,
-    exception_text as _exception_text,
-    run_kernel_script as _run_kernel_script,
-    shared_alloc_count as _shared_alloc_count,
-    shared_dsm_bytes as _shared_dsm_bytes,
-    stage_ir as _stage_ir,
+    L2, L3, _device_guard, assert_exact as _assert_exact, exception_text as _exception_text, run_kernel_script as
+    _run_kernel_script, shared_alloc_count as _shared_alloc_count, shared_dsm_bytes as _shared_dsm_bytes, stage_ir as
+    _stage_ir,
 )
 
 
@@ -76,23 +70,21 @@ def _format_process_failure(result):
 # Working slot kernels (non-power-of-two leading / stage dimension).
 # ---------------------------------------------------------------------------
 
+
 @triton.jit
 def _slot_leading_kernel(inp, out, STAGE: tl.constexpr, M: tl.constexpr, K: tl.constexpr):
-    buf = tle.gpu.alloc([M, K], dtype=tl.float32, layout=L2,
-                        scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    buf = tle.gpu.alloc([M, K], dtype=tl.float32, layout=L2, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     slot = buf.slot(STAGE)
     ki = tl.arange(0, K)
-    ptr = tle.gpu.local_ptr(slot, (ki,), shape=(K,))
+    ptr = tle.gpu.local_ptr(slot, (ki, ), shape=(K, ))
     tl.store(ptr, tl.load(inp + ki))
     tl.debug_barrier()
     tl.store(out + ki, tl.load(ptr))
 
 
 @triton.jit
-def _slot_runtime_stages_kernel(inp, out, STAGES: tl.constexpr, M: tl.constexpr,
-                                K: tl.constexpr, MT: tl.constexpr):
-    buf = tle.gpu.alloc([STAGES, M, K], dtype=tl.float32, layout=L3,
-                        scope=tle.gpu.smem, nv_mma_shared_layout=False)
+def _slot_runtime_stages_kernel(inp, out, STAGES: tl.constexpr, M: tl.constexpr, K: tl.constexpr, MT: tl.constexpr):
+    buf = tle.gpu.alloc([STAGES, M, K], dtype=tl.float32, layout=L3, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     mi = tl.arange(0, MT)
     ki = tl.arange(0, K)
     row = mi[:, None] + ki[None, :] * 0
@@ -118,12 +110,11 @@ def _slot_runtime_stages_kernel(inp, out, STAGES: tl.constexpr, M: tl.constexpr,
 # Validation-error kernels (all fail before any memdesc view is created).
 # ---------------------------------------------------------------------------
 
+
 @triton.jit
 def _invalid_slot_kernel(out, MODE: tl.constexpr):
-    buf2 = tle.gpu.alloc([96, 64], dtype=tl.float32, layout=L2,
-                         scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    buf1 = tle.gpu.alloc([96], dtype=tl.float32, scope=tle.gpu.smem,
-                         nv_mma_shared_layout=False)
+    buf2 = tle.gpu.alloc([96, 64], dtype=tl.float32, layout=L2, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    buf1 = tle.gpu.alloc([96], dtype=tl.float32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     # out is a dummy tensor argument; invalid forms fail in the frontend.
     if MODE == 0:
         buf1.slot(0)
@@ -143,21 +134,19 @@ def _invalid_slot_kernel(out, MODE: tl.constexpr):
 
 @triton.jit
 def _slot_oob_kernel(out):
-    buf = tle.gpu.alloc([96, 64], dtype=tl.float32, layout=L2,
-                        scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    buf = tle.gpu.alloc([96, 64], dtype=tl.float32, layout=L2, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     slot = buf.slot(100)
     ki = tl.arange(0, 64)
-    ptr = tle.gpu.local_ptr(slot, (ki,), shape=(64,))
-    tl.store(ptr, tl.zeros((64,), tl.float32))
+    ptr = tle.gpu.local_ptr(slot, (ki, ), shape=(64, ))
+    tl.store(ptr, tl.zeros((64, ), tl.float32))
     tl.store(out, tl.full((), 0, tl.int32))
 
 
 @triton.jit
 def _invalid_subslice_kernel(out, MODE: tl.constexpr):
-    buf = tle.gpu.alloc([96, 64], dtype=tl.float32, layout=L2,
-                        scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    buf = tle.gpu.alloc([96, 64], dtype=tl.float32, layout=L2, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     if MODE == 0:
-        buf.subslice((0,), (32, 64))
+        buf.subslice((0, ), (32, 64))
     elif MODE == 1:
         buf.subslice((80, 0), (32, 64))
     elif MODE == 2:
@@ -183,8 +172,7 @@ def _invalid_subslice_kernel(out, MODE: tl.constexpr):
 
 @triton.jit
 def _invalid_reshape_kernel(out, MODE: tl.constexpr):
-    buf = tle.gpu.alloc([96, 64], dtype=tl.float32, layout=L2,
-                        scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    buf = tle.gpu.alloc([96, 64], dtype=tl.float32, layout=L2, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     if MODE == 0:
         buf.reshape([64, 64])
     elif MODE == 1:
@@ -200,16 +188,14 @@ def _invalid_reshape_kernel(out, MODE: tl.constexpr):
 
 @triton.jit
 def _whole_load_kernel(out):
-    buf = tle.gpu.alloc([1000], dtype=tl.float32, scope=tle.gpu.smem,
-                        nv_mma_shared_layout=False)
+    buf = tle.gpu.alloc([1000], dtype=tl.float32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     value = buf.load()
     tl.store(out, tl.sum(value))
 
 
 @triton.jit
 def _target_shape_load_kernel(out):
-    buf = tle.gpu.alloc([1000], dtype=tl.float32, scope=tle.gpu.smem,
-                        nv_mma_shared_layout=False)
+    buf = tle.gpu.alloc([1000], dtype=tl.float32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     value = buf.load(target_shape=[16, 32])
     offs = tl.arange(0, 512)
     tl.store(out + offs, tl.reshape(value, [512]))
@@ -219,14 +205,13 @@ def _target_shape_load_kernel(out):
 # Slot tests.
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.parametrize("stage", [0, 1], ids=["stage0", "stage1"])
 def test_slot_leading_nonpow2(stage):
     m, k = 96, 64
     src = torch.arange(k, device="cuda", dtype=torch.float32) + 100 * (stage + 1)
     dst = torch.zeros_like(src)
-    compiled = _slot_leading_kernel[(1,)](
-        src, dst, STAGE=stage, M=m, K=k, num_warps=1
-    )
+    compiled = _slot_leading_kernel[(1, )](src, dst, STAGE=stage, M=m, K=k, num_warps=1)
     _assert_exact(dst, src)
     ttgir = _stage_ir(compiled, "ttgir")
     assert "memdesc<96x64xf32" in ttgir
@@ -239,9 +224,7 @@ def test_slot_stage_nonpow2_runtime():
     stages, m, k, mt = 5, 64, 64, 32
     src = torch.arange(stages * m * k, device="cuda", dtype=torch.float32).reshape(stages, m, k)
     dst = torch.zeros_like(src)
-    compiled = _slot_runtime_stages_kernel[(1,)](
-        src, dst, STAGES=stages, M=m, K=k, MT=mt, num_warps=1
-    )
+    compiled = _slot_runtime_stages_kernel[(1, )](src, dst, STAGES=stages, M=m, K=k, MT=mt, num_warps=1)
     _assert_exact(dst, src)
     ttgir = _stage_ir(compiled, "ttgir")
     assert "memdesc<5x64x64xf32" in ttgir
@@ -263,7 +246,7 @@ def test_slot_stage_nonpow2_runtime():
 def test_slot_errors(mode, expected):
     out = torch.zeros(1, device="cuda", dtype=torch.int32)
     with pytest.raises(Exception) as excinfo:
-        _invalid_slot_kernel[(1,)](out, MODE=mode, num_warps=1)
+        _invalid_slot_kernel[(1, )](out, MODE=mode, num_warps=1)
     assert expected in _exception_text(excinfo.value)
 
 
@@ -276,13 +259,14 @@ def test_slot_constant_oob_rejected():
     out = torch.zeros(1, device="cuda", dtype=torch.int32)
     with pytest.raises(ValueError) as excinfo:
         # Compile only: never launch an out-of-bounds slot.
-        _slot_oob_kernel.warmup(out, grid=(1,), num_warps=1)
+        _slot_oob_kernel.warmup(out, grid=(1, ), num_warps=1)
     assert "out of bounds" in str(_root_exception(excinfo.value)).lower()
 
 
 # ---------------------------------------------------------------------------
 # Subslice / reshape validation errors.
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.parametrize(
     "mode, expected",
@@ -298,14 +282,15 @@ def test_slot_constant_oob_rejected():
         (8, "buffered_tensor.subslice offsets must be compile-time integers"),
         (9, "buffered_tensor.subslice length must be a compile-time int"),
     ],
-    ids=["tuple-rank", "outside-extent", "nonpow2-tile", "unaligned-offset",
-         "dim-range", "dim-extent", "start-type", "neg-dim-range",
-         "tuple-offset-type", "length-type"],
+    ids=[
+        "tuple-rank", "outside-extent", "nonpow2-tile", "unaligned-offset", "dim-range", "dim-extent", "start-type",
+        "neg-dim-range", "tuple-offset-type", "length-type"
+    ],
 )
 def test_subslice_errors(mode, expected):
     out = torch.zeros(1, device="cuda", dtype=torch.int32)
     with pytest.raises(Exception) as excinfo:
-        _invalid_subslice_kernel[(1,)](out, MODE=mode, num_warps=1)
+        _invalid_subslice_kernel[(1, )](out, MODE=mode, num_warps=1)
     assert expected in _exception_text(excinfo.value)
 
 
@@ -322,7 +307,7 @@ def test_subslice_errors(mode, expected):
 def test_reshape_errors(mode, expected):
     out = torch.zeros(1, device="cuda", dtype=torch.int32)
     with pytest.raises(Exception) as excinfo:
-        _invalid_reshape_kernel[(1,)](out, MODE=mode, num_warps=1)
+        _invalid_reshape_kernel[(1, )](out, MODE=mode, num_warps=1)
     assert expected in _exception_text(excinfo.value)
 
 
@@ -373,7 +358,6 @@ if not torch.equal(y, expected):
 print("SUBSLICE_LOCALPTR_OK")
 """
 
-
 _SUBSLICE_COPY_SCRIPT = _SCRIPT_PREAMBLE + """
 L2 = tl.constexpr(tle.gpu.swizzled_shared_layout.make_default(rank=2))
 
@@ -405,7 +389,6 @@ if "memref_ext.slice_start" not in ir or "memref_ext.deslice_start" in ir:
 print("SUBSLICE_COPY_OK")
 """
 
-
 _SUBSLICE_LOAD_SCRIPT = _SCRIPT_PREAMBLE + """
 L2 = tl.constexpr(tle.gpu.swizzled_shared_layout.make_default(rank=2))
 
@@ -432,7 +415,6 @@ if not torch.equal(x, y):
     raise SystemExit("wrong data")
 print("SUBSLICE_LOAD_STORE_OK")
 """
-
 
 _RESHAPE_SCRIPT = _SCRIPT_PREAMBLE + """
 
@@ -535,7 +517,7 @@ def test_reshape_nonpow2_commonir_abort(tmp_path):
 def test_whole_load_nonpow2_clear_error():
     out = torch.zeros(1, device="cuda", dtype=torch.float32)
     with pytest.raises(Exception) as excinfo:
-        _whole_load_kernel[(1,)](out, num_warps=1)
+        _whole_load_kernel[(1, )](out, num_warps=1)
     message = str(_root_exception(excinfo.value))
     assert "power of 2" in message or "power-of-two" in message, message
     assert any(word in message.lower() for word in ("tle", "buffered_tensor", "not supported", "unsupported")), message
@@ -550,7 +532,7 @@ def test_whole_load_nonpow2_clear_error():
 def test_target_shape_load_nonpow2_clear_error():
     out = torch.zeros(512, device="cuda", dtype=torch.float32)
     with pytest.raises(Exception) as excinfo:
-        _target_shape_load_kernel[(1,)](out, num_warps=1)
+        _target_shape_load_kernel[(1, )](out, num_warps=1)
     message = str(_root_exception(excinfo.value))
     assert any(word in message.lower() for word in ("tle", "buffered_tensor", "not supported", "unsupported")), message
 

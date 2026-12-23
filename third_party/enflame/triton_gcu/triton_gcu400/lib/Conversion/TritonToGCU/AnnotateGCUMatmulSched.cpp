@@ -130,11 +130,11 @@ static bool matchesDtype(SchedDtype d, Type lhsET, Type rhsET, Type outET) {
 }
 
 /// Catalog of the atoms the scheduled builtin is instantiated for.  One row
-/// per MATMUL_OACC_SCHED_IMPL_WRAPPER instantiation in builtins_gcu4xx_2d.h.inc:
-/// that macro asserts atom ShapeM/N/K == GEMM_M/N/K and encodes them in the
-/// symbol name (_m<M>_n<N>_k<K>), so a row here and a wrapper instantiation are
-/// the two ends of the same decision.  mliN is not listed: it follows from the
-/// mli_n rule in getMliN.
+/// per MATMUL_OACC_SCHED_IMPL_WRAPPER instantiation in
+/// builtins_gcu4xx_2d.h.inc: that macro asserts atom ShapeM/N/K == GEMM_M/N/K
+/// and encodes them in the symbol name (_m<M>_n<N>_k<K>), so a row here and a
+/// wrapper instantiation are the two ends of the same decision.  mliN is not
+/// listed: it follows from the mli_n rule in getMliN.
 struct SchedAtomEntry {
   SchedDtype dtype;
   int64_t atomM;
@@ -220,8 +220,8 @@ static Operation *findSharedInitAnchor(func::FuncOp funcOp) {
     for (Operation &o : blk) {
       if (!seenSharedInit) {
         o.walk([&](gcu::InitPipelineOp init) {
-          if (auto pty = dyn_cast<gcu::PipelineType>(
-                  init.getPipeline().getType()))
+          if (auto pty =
+                  dyn_cast<gcu::PipelineType>(init.getPipeline().getType()))
             if (pty.getAddressSpace().getValue() ==
                 gcu::AddressSpace::Workgroup)
               seenSharedInit = true;
@@ -248,8 +248,7 @@ static bool isInComputeWarpGroup(Operation *op) {
   return false;
 }
 
-static bool isSchedMatmul(gcu::MatMulOp m,
-                          std::optional<SchedAtom> &atom) {
+static bool isSchedMatmul(gcu::MatMulOp m, std::optional<SchedAtom> &atom) {
   if (m.getRhsColumnMajorAttr())
     return false;
   // An acc-reuse GEMM materializes its in-place accumulator as the bias
@@ -438,7 +437,8 @@ static void annotateHwSched(gpu::GPUModuleOp moduleOp) {
     Value base = b.create<arith::MulIOp>(loc, t, cst(numWarps));
     base = b.create<arith::AddIOp>(loc, base, tid);
 
-    // Per-K-stage L0.5 invalidation, then the matmul consuming the new operands.
+    // Per-K-stage L0.5 invalidation, then the matmul consuming the new
+    // operands.
     b.create<gcu::L0P5InvOp>(loc, aId, cst(numWarps));
     b.create<gcu::L0P5InvOp>(loc, bId, cst(numWarps));
 
@@ -492,10 +492,11 @@ static void annotateHwSched(gpu::GPUModuleOp moduleOp) {
 }
 
 struct AnnotateGCUMatmulSchedPass
-    : public mlir::impl::AnnotateGCUMatmulSchedPassBase<AnnotateGCUMatmulSchedPass> {
+    : public mlir::impl::AnnotateGCUMatmulSchedPassBase<
+          AnnotateGCUMatmulSchedPass> {
   using Base::Base;
 
   void runOnOperation() override { annotateHwSched(getOperation()); }
 };
 
-}  // namespace
+} // namespace

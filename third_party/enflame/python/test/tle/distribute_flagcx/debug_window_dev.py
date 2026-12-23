@@ -46,7 +46,7 @@ def main():
     mem_ptr = int(device_dptr[0])
     out = torch.zeros(8, dtype=torch.int32, device=DEVICE)
     dist.barrier()
-    window_probe[(1,)](out, mem_ptr, num_ctas=1, num_warps=1)
+    window_probe[(1, )](out, mem_ptr, num_ctas=1, num_warps=1)
     synchronize()
     vals = [int(v) & 0xFFFFFFFF for v in out.cpu().tolist()]
     flat = (vals[1] << 32) | vals[0]
@@ -54,10 +54,10 @@ def main():
     peer = (local_rank + 1) % dist.get_world_size()
     self_alias = ((flat >> 32) << 32) | (flat & 0xFFFFFFFF)
     peer_alias = (((flat >> 32) + peer * stride) << 32) | (flat & 0xFFFFFFFF)
-    print(f"[Rank {rank}] mem=0x{mem_ptr:x} local=0x{buf.data_ptr():x} "
-          f"lsaFlatBase=0x{flat:x} lsaRank={vals[2]} worldRank={vals[3]} "
-          f"stride4G=0x{vals[4]:x} self_alias=0x{self_alias:x} peer_alias=0x{peer_alias:x}",
-          flush=True)
+    print(
+        f"[Rank {rank}] mem=0x{mem_ptr:x} local=0x{buf.data_ptr():x} "
+        f"lsaFlatBase=0x{flat:x} lsaRank={vals[2]} worldRank={vals[3]} "
+        f"stride4G=0x{vals[4]:x} self_alias=0x{self_alias:x} peer_alias=0x{peer_alias:x}", flush=True)
 
     import ctypes
     tops = ctypes.CDLL("/opt/tops/lib/libtopsrt.so.1")
@@ -68,8 +68,9 @@ def main():
         dp = ctypes.c_uint64(0)
         st_mt = tops.topsPointerGetAttribute(ctypes.byref(mt), 2, ctypes.c_void_p(addr))
         st_dp = tops.topsPointerGetAttribute(ctypes.byref(dp), 3, ctypes.c_void_p(addr))
-        print(f"[Rank {rank}] {label}=0x{addr:x} memtype_status={st_mt} type={mt.value} "
-              f"devptr_status={st_dp} devptr=0x{dp.value:x}", flush=True)
+        print(
+            f"[Rank {rank}] {label}=0x{addr:x} memtype_status={st_mt} type={mt.value} "
+            f"devptr_status={st_dp} devptr=0x{dp.value:x}", flush=True)
     tle.cleanup_communicator()
 
 

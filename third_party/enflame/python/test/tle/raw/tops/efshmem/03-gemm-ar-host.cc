@@ -35,8 +35,7 @@ extern "C" int gemm_ar_workspace_create(int elements_per_rank, int element_size,
                            static_cast<size_t>(element_size);
   *workspace = efshmem_malloc(workspace_bytes);
   *ready = static_cast<uint64_t *>(
-      efshmem_calloc(static_cast<size_t>(npes) * num_tiles,
-                     sizeof(uint64_t)));
+      efshmem_calloc(static_cast<size_t>(npes) * num_tiles, sizeof(uint64_t)));
 
   if (*workspace == nullptr || *ready == nullptr) {
     if (*ready != nullptr) {

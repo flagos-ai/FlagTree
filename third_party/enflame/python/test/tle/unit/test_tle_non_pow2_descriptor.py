@@ -28,20 +28,16 @@ import triton.experimental.tle.language as tle
 os.environ.setdefault("TRITON_ALWAYS_COMPILE", "1")
 
 from _non_pow2_helpers import (  # noqa: E402
-    L2,
-    _device_guard,
-    exception_text as _exception_text,
+    L2, _device_guard, exception_text as _exception_text,
 )
 
 
 @triton.jit
 def _descriptor_nonpow2_kernel(x_ptr, BM: tl.constexpr, BN: tl.constexpr, N: tl.constexpr):
-    desc = tl.make_tensor_descriptor(
-        x_ptr, shape=[BM, N], strides=[N, 1], block_shape=[BM, BN])
+    desc = tl.make_tensor_descriptor(x_ptr, shape=[BM, N], strides=[N, 1], block_shape=[BM, BN])
     # Reached once the frontend gate is relaxed: copy into an explicit-layout
     # non-power-of-two-leading-dimension SMEM buffer.
-    buf = tle.gpu.alloc((16, 64), dtype=tl.float32, layout=L2,
-                        scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    buf = tle.gpu.alloc((16, 64), dtype=tl.float32, layout=L2, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     tle.gpu.copy(desc, buf, [16, 64], [0, 0])
 
 
@@ -53,7 +49,7 @@ def _descriptor_nonpow2_kernel(x_ptr, BM: tl.constexpr, BN: tl.constexpr, N: tl.
 def test_logical_descriptor_nonpow2_rejected_on_enflame(bm, bn):
     x = torch.zeros((64, 64), device="cuda", dtype=torch.float32)
     with pytest.raises(Exception) as excinfo:
-        _descriptor_nonpow2_kernel[(1,)](x, BM=bm, BN=bn, N=64, num_warps=1)
+        _descriptor_nonpow2_kernel[(1, )](x, BM=bm, BN=bn, N=64, num_warps=1)
     text = _exception_text(excinfo.value)
     assert "TLE logical descriptors with non-power-of-two block shapes require the NVIDIA backend" in text
     assert "enflame" in text

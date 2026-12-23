@@ -44,13 +44,13 @@
 #include <optional>
 
 #include "Analysis/FirstLastUserAnalysis.h"
-#include "PatternTritonGPUOpToGCU.h"
-#include "Utility.h"
-#include "TritonGCUToGCU/TritionToGCUBase.h"
 #include "Dialect/GCU/IR/Dialect.h"
 #include "Dialect/GCU/IR/Types.h"
 #include "Dialect/TritonGCU/IR/TritonGCUDialect.h"
 #include "Dialect/TritonGCU/IR/TritonGCUTypes.h"
+#include "PatternTritonGPUOpToGCU.h"
+#include "TritonGCUToGCU/TritionToGCUBase.h"
+#include "Utility.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -70,8 +70,16 @@ namespace {
 constexpr StringLiteral kFlagCxLib = "libflagcx";
 
 // FlagCX enum values (bindings/ir/flagcx_device_*.h)
-enum FlagCxTeamKind : int32_t { kTeamIntra = 0, kTeamInter = 1, kTeamWorld = 2 };
-enum FlagCxCoopKind : int32_t { kCoopThread = 0, kCoopWarp = 1, kCoopBlock = 2 };
+enum FlagCxTeamKind : int32_t {
+  kTeamIntra = 0,
+  kTeamInter = 1,
+  kTeamWorld = 2
+};
+enum FlagCxCoopKind : int32_t {
+  kCoopThread = 0,
+  kCoopWarp = 1,
+  kCoopBlock = 2
+};
 enum FlagCxSignalOp : int32_t { kSignalInc = 0, kSignalAdd = 1 };
 enum FlagCxWaitKind : int32_t {
   kWaitSignal = 0,
@@ -104,7 +112,8 @@ static Value toFlagCxPtr(Location loc, Value value,
                          ConversionPatternRewriter &rewriter) {
   if (!value)
     return Value();
-  auto ptrTy = ::mlir::gcu::PtrType::get(rewriter.getContext(), rewriter.getI8Type());
+  auto ptrTy =
+      ::mlir::gcu::PtrType::get(rewriter.getContext(), rewriter.getI8Type());
   if (value.getType() == ptrTy)
     return value;
   if (isa<::mlir::gcu::PtrType>(value.getType()))
@@ -112,11 +121,11 @@ static Value toFlagCxPtr(Location loc, Value value,
   if (auto intTy = dyn_cast<IntegerType>(value.getType())) {
     Value asI64 = value;
     if (intTy.getWidth() < 64)
-      asI64 = rewriter.create<arith::ExtUIOp>(loc, rewriter.getI64Type(),
-                                              value);
+      asI64 =
+          rewriter.create<arith::ExtUIOp>(loc, rewriter.getI64Type(), value);
     else if (intTy.getWidth() > 64)
-      asI64 = rewriter.create<arith::TruncIOp>(loc, rewriter.getI64Type(),
-                                               value);
+      asI64 =
+          rewriter.create<arith::TruncIOp>(loc, rewriter.getI64Type(), value);
     return rewriter.create<::mlir::gcu::IntToPtrOp>(loc, ptrTy, asI64);
   }
   return Value();
@@ -208,10 +217,9 @@ static Value createCall(Location loc, Type resultTy, ValueRange args,
                         StringRef symbol, ConversionPatternRewriter &rewriter,
                         bool pure = false) {
   return rewriter
-      .create<::mlir::gcu::ExternDeviceCallOp>(loc, resultTy, args,
-                                       rewriter.getStringAttr(kFlagCxLib),
-                                       rewriter.getStringAttr(symbol),
-                                       rewriter.getBoolAttr(pure))
+      .create<::mlir::gcu::ExternDeviceCallOp>(
+          loc, resultTy, args, rewriter.getStringAttr(kFlagCxLib),
+          rewriter.getStringAttr(symbol), rewriter.getBoolAttr(pure))
       .getResult();
 }
 
@@ -243,7 +251,8 @@ public:
                        MLIRContext *ctx,
                        triton::gcu::FirstLastUserAnalysis &userAnalysis,
                        std::map<Operation *, Operation *> &replaced2Origin,
-                       triton::gcu::DTETagPool &pTagPool, PatternBenefit benefit)
+                       triton::gcu::DTETagPool &pTagPool,
+                       PatternBenefit benefit)
       : ConversionPattern(converter, opName, benefit, ctx),
         userAnalysis(userAnalysis), replaced2Origin(replaced2Origin),
         pTagPool(pTagPool) {}
@@ -273,7 +282,8 @@ struct TleFlagCxGetDeviceIdLowering : FlagCxGenericPattern {
     Value comm = getCommValue(op, operands, /*index=*/0, rewriter);
     Value commPtr = toFlagCxPtr(loc, comm, rewriter);
     if (!commPtr)
-      return op->emitError("tle.get_device_id: cannot materialize communicator");
+      return op->emitError(
+          "tle.get_device_id: cannot materialize communicator");
     Value rank = createCall(loc, rewriter.getI32Type(), {commPtr},
                             "flagcxDevCommGetIntraRank", rewriter);
     rewriter.replaceOp(op, rank);
@@ -383,7 +393,8 @@ struct TleFlagCxRemotePointersLowering : FlagCxGenericPattern {
 
     // Operand segments: Optional src, Optional comm, shard_id, Optional offset.
     bool hasSrc = false, hasComm = false, hasOffset = false;
-    if (auto seg = op->getAttrOfType<DenseI32ArrayAttr>("operandSegmentSizes")) {
+    if (auto seg =
+            op->getAttrOfType<DenseI32ArrayAttr>("operandSegmentSizes")) {
       ArrayRef<int32_t> sizes = seg.asArrayRef();
       if (sizes.size() >= 4) {
         hasSrc = sizes[0] > 0;
@@ -431,14 +442,16 @@ struct TleFlagCxRemotePointersLowering : FlagCxGenericPattern {
 
     // The FlagCX ABI returns a generic pointer; restore the kernel's pointer
     // type (the GCU type converter maps every gcu.ptr to llvm.ptr).
-    Type convertedTy = getTypeConverter()->convertType(op->getResult(0).getType());
+    Type convertedTy =
+        getTypeConverter()->convertType(op->getResult(0).getType());
     if (!convertedTy || !isa<::mlir::gcu::PtrType>(convertedTy))
       return op->emitError(
           "tle.remote_pointers: unsupported result type (expect a scalar "
           "pointer)");
-    Value asInt = rewriter.create<::mlir::gcu::PtrToIntOp>(loc, rewriter.getI64Type(),
-                                                   remotePtr);
-    Value typed = rewriter.create<::mlir::gcu::IntToPtrOp>(loc, convertedTy, asInt);
+    Value asInt = rewriter.create<::mlir::gcu::PtrToIntOp>(
+        loc, rewriter.getI64Type(), remotePtr);
+    Value typed =
+        rewriter.create<::mlir::gcu::IntToPtrOp>(loc, convertedTy, asInt);
     rewriter.replaceOp(op, typed);
     return success();
   }
@@ -448,8 +461,9 @@ struct TleFlagCxRemotePointersLowering : FlagCxGenericPattern {
 // tle.node_put / tle.node_get
 //
 // net = flagcxDevNetGetFromCommS(comm, contextId)
-// flagcxDevNetPutS(net, comm, WORLD, peer, dst, dstOff, src, srcOff, bytes, coop)
-// flagcxDevNetGetS(net, comm, WORLD, peer, src, srcOff, dst, dstOff, bytes, coop)
+// flagcxDevNetPutS(net, comm, WORLD, peer, dst, dstOff, src, srcOff, bytes,
+// coop) flagcxDevNetGetS(net, comm, WORLD, peer, src, srcOff, dst, dstOff,
+// bytes, coop)
 // ---------------------------------------------------------------------------
 struct TleFlagCxNodeTransferLowering : FlagCxGenericPattern {
   bool isPut;
@@ -493,22 +507,22 @@ struct TleFlagCxNodeTransferLowering : FlagCxGenericPattern {
 
     Type i8PtrTy =
         ::mlir::gcu::PtrType::get(rewriter.getContext(), rewriter.getI8Type());
-    Value net = createCall(loc, i8PtrTy,
-                           {comm, constI32(loc, contextId, rewriter)},
-                           "flagcxDevNetGetFromCommS", rewriter);
+    Value net =
+        createCall(loc, i8PtrTy, {comm, constI32(loc, contextId, rewriter)},
+                   "flagcxDevNetGetFromCommS", rewriter);
 
     Value teamKind = constI32(loc, kTeamWorld, rewriter);
     Value coop = constI32(loc, coopKind, rewriter);
     if (isPut) {
-      createVoidCall(loc,
-                     {net, comm, teamKind, peer, dst, dstOff, src, srcOff,
-                      nelems, coop},
-                     "flagcxDevNetPutS", rewriter);
+      createVoidCall(
+          loc,
+          {net, comm, teamKind, peer, dst, dstOff, src, srcOff, nelems, coop},
+          "flagcxDevNetPutS", rewriter);
     } else {
-      createVoidCall(loc,
-                     {net, comm, teamKind, peer, src, srcOff, dst, dstOff,
-                      nelems, coop},
-                     "flagcxDevNetGetS", rewriter);
+      createVoidCall(
+          loc,
+          {net, comm, teamKind, peer, src, srcOff, dst, dstOff, nelems, coop},
+          "flagcxDevNetGetS", rewriter);
     }
     rewriter.eraseOp(op);
     return success();
@@ -539,24 +553,22 @@ static void emitBarrierCall(Location loc, Value commPtr, int32_t teamKind,
   else if (barrierType == "wait")
     symbol = "flagcxDevBarrierWait";
 
-  createVoidCall(loc,
-                 {commPtr, constI32(loc, teamKind, rewriter),
-                  constI32(loc, index, rewriter),
-                  constI32(loc, contextId, rewriter),
-                  constI32(loc, coopKind, rewriter),
-                  constI32(loc, order, rewriter),
-                  constI32(loc, scope, rewriter)},
-                 symbol, rewriter);
+  createVoidCall(
+      loc,
+      {commPtr, constI32(loc, teamKind, rewriter),
+       constI32(loc, index, rewriter), constI32(loc, contextId, rewriter),
+       constI32(loc, coopKind, rewriter), constI32(loc, order, rewriter),
+       constI32(loc, scope, rewriter)},
+      symbol, rewriter);
 }
 
 struct TleFlagCxBarrierLowering : FlagCxGenericPattern {
-  TleFlagCxBarrierLowering(
-      const TypeConverter &converter, MLIRContext *ctx,
-      triton::gcu::FirstLastUserAnalysis &userAnalysis,
-      std::map<Operation *, Operation *> &replaced2Origin,
-      triton::gcu::DTETagPool &pTagPool)
-      : FlagCxGenericPattern("tle.flagcx_barrier", converter, ctx,
-                             userAnalysis, replaced2Origin, pTagPool,
+  TleFlagCxBarrierLowering(const TypeConverter &converter, MLIRContext *ctx,
+                           triton::gcu::FirstLastUserAnalysis &userAnalysis,
+                           std::map<Operation *, Operation *> &replaced2Origin,
+                           triton::gcu::DTETagPool &pTagPool)
+      : FlagCxGenericPattern("tle.flagcx_barrier", converter, ctx, userAnalysis,
+                             replaced2Origin, pTagPool,
                              /*benefit=*/2) {}
 
   LogicalResult
@@ -643,11 +655,11 @@ struct TleDistributedBarrierFlagCxLowering : FlagCxGenericPattern {
 //   add: flagcxDevSignalAdd(comm, team, peer, slot, value, ctx, coop, scope)
 // ---------------------------------------------------------------------------
 struct TleFlagCxSignalLowering : FlagCxGenericPattern {
-  TleFlagCxSignalLowering(
-      StringRef opName, const TypeConverter &converter, MLIRContext *ctx,
-      triton::gcu::FirstLastUserAnalysis &userAnalysis,
-      std::map<Operation *, Operation *> &replaced2Origin,
-      triton::gcu::DTETagPool &pTagPool)
+  TleFlagCxSignalLowering(StringRef opName, const TypeConverter &converter,
+                          MLIRContext *ctx,
+                          triton::gcu::FirstLastUserAnalysis &userAnalysis,
+                          std::map<Operation *, Operation *> &replaced2Origin,
+                          triton::gcu::DTETagPool &pTagPool)
       : FlagCxGenericPattern(opName, converter, ctx, userAnalysis,
                              replaced2Origin, pTagPool, /*benefit=*/1) {}
 
@@ -670,8 +682,11 @@ struct TleFlagCxSignalLowering : FlagCxGenericPattern {
     int64_t contextId = intAttrOr(op, "context_id", 0);
     int64_t scope = enumAttr(op, "scope").value_or(0 /* system */);
 
-    SmallVector<Value> args{commPtr, constI32(loc, teamKind, rewriter), peer,
-                            slot,    constI32(loc, contextId, rewriter),
+    SmallVector<Value> args{commPtr,
+                            constI32(loc, teamKind, rewriter),
+                            peer,
+                            slot,
+                            constI32(loc, contextId, rewriter),
                             constI32(loc, coopKind, rewriter),
                             constI32(loc, scope, rewriter)};
     StringRef symbol = "flagcxDevSignalInc";
@@ -725,10 +740,10 @@ struct TleFlagCxSignalWaitLowering : FlagCxGenericPattern {
     Value orderVal = constI32(loc, order, rewriter);
 
     if (waitKind == kWaitShadow) {
-      createVoidCall(loc,
-                     {commPtr, context, slot, constI32(loc, 64, rewriter), coop,
-                      orderVal},
-                     "flagcxDevWaitSignalMeetShadow", rewriter);
+      createVoidCall(
+          loc,
+          {commPtr, context, slot, constI32(loc, 64, rewriter), coop, orderVal},
+          "flagcxDevWaitSignalMeetShadow", rewriter);
       rewriter.eraseOp(op);
       return success();
     }
@@ -787,12 +802,13 @@ void mlir::triton::populateTLEFlagCxDistributeOpToGCUPatterns(
                                               replaced2Origin, pTagPool);
   patterns.add<TleFlagCxBarrierLowering>(converter, ctx, userAnalysis,
                                          replaced2Origin, pTagPool);
-  patterns.add<TleDistributedBarrierFlagCxLowering>(converter, ctx, userAnalysis,
-                                                    replaced2Origin, pTagPool);
-  patterns.add<TleFlagCxSignalLowering>("tle.signal", converter, ctx,
-                                        userAnalysis, replaced2Origin, pTagPool);
+  patterns.add<TleDistributedBarrierFlagCxLowering>(
+      converter, ctx, userAnalysis, replaced2Origin, pTagPool);
+  patterns.add<TleFlagCxSignalLowering>(
+      "tle.signal", converter, ctx, userAnalysis, replaced2Origin, pTagPool);
   patterns.add<TleFlagCxSignalLowering>("tle.flagcx signal", converter, ctx,
-                                        userAnalysis, replaced2Origin, pTagPool);
+                                        userAnalysis, replaced2Origin,
+                                        pTagPool);
   patterns.add<TleFlagCxSignalWaitLowering>("tle.signal_wait", converter, ctx,
                                             userAnalysis, replaced2Origin,
                                             pTagPool);

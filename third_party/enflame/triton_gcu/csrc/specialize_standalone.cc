@@ -101,7 +101,8 @@ static const char LTJ_NATIVE_PREBOUND_CAPSULE[] = "ltj.native_prebound.v3";
 
 typedef struct {
   uint32_t abi_version;
-  int (*pack)(void *, PyObject *const *, Py_ssize_t, int, int, int, uint64_t, PyObject *);
+  int (*pack)(void *, PyObject *const *, Py_ssize_t, int, int, int, uint64_t,
+              PyObject *);
   void (*fast_launch)(void *, uint64_t);
   void (*destroy)(void *);
   int (*repack)(void *, const uint64_t *, const unsigned char *, Py_ssize_t);
@@ -152,7 +153,6 @@ typedef struct {
 } JITCacheProxy;
 
 static PyTypeObject JITCacheProxyType = {PyVarObject_HEAD_INIT(nullptr, 0)};
-
 
 // Wrappers to make steal and borrow slightly simpler. We use raw CPython API
 // with py::object to handle decref, as using the pybind11 APIs adds exception
@@ -355,9 +355,9 @@ static inline PyObject *tensor_type_str(PyObject *dtype, bool is_const) {
   auto it = dtype_ptr2str.find(dsk);
   if (it != dtype_ptr2str.end())
     return it->second;
-  auto canon_res = from_new_ref(PyObject_CallFunctionObjArgs(
-      canonicalize_ptr_dtype_fn, dtype, is_const ? Py_True : Py_False,
-      nullptr));
+  auto canon_res = from_new_ref(
+      PyObject_CallFunctionObjArgs(canonicalize_ptr_dtype_fn, dtype,
+                                   is_const ? Py_True : Py_False, nullptr));
   if (!canon_res)
     return nullptr;
   PyObject *raw = canon_res.release().ptr();
@@ -479,7 +479,7 @@ std::pair<py::object, py::object> handle_tuple(PyObject *backend, PyObject *arg,
     return {};
 
   for (Py_ssize_t i = 0; i < size; ++i) {
-    PyObject *item = PyTuple_GET_ITEM(arg, i);  // Borrowed reference
+    PyObject *item = PyTuple_GET_ITEM(arg, i); // Borrowed reference
     // python reference calls specialize recursively with default arguments set
     // currently this is is_const=False, specialize_value=True, align=True
     auto [type, key] = specialize_arg(backend, item, false, true, true);
@@ -491,12 +491,12 @@ std::pair<py::object, py::object> handle_tuple(PyObject *backend, PyObject *arg,
   }
 
   if (is_namedtuple) {
-    tys_tuple = from_new_ref(
-        PyObject_CallObject(reinterpret_cast<PyObject *>(tuple_type), tys_tuple.ptr()));
+    tys_tuple = from_new_ref(PyObject_CallObject(
+        reinterpret_cast<PyObject *>(tuple_type), tys_tuple.ptr()));
     if (!tys_tuple)
       return {};
-    keys_tuple = from_new_ref(
-        PyObject_CallObject(reinterpret_cast<PyObject *>(tuple_type), keys_tuple.ptr()));
+    keys_tuple = from_new_ref(PyObject_CallObject(
+        reinterpret_cast<PyObject *>(tuple_type), keys_tuple.ptr()));
     if (!keys_tuple)
       return {};
   }
@@ -515,20 +515,23 @@ void init_type_handler_cache() {
 
   // torch.Tensor
   if (torch_tensor_cls && PyType_Check(torch_tensor_cls)) {
-    type_handler_cache[reinterpret_cast<PyTypeObject *>(torch_tensor_cls)] = handle_tensor;
+    type_handler_cache[reinterpret_cast<PyTypeObject *>(torch_tensor_cls)] =
+        handle_tensor;
   }
   // TensorDescriptor
   if (tensor_descriptor_cls && PyType_Check(tensor_descriptor_cls)) {
-    type_handler_cache[reinterpret_cast<PyTypeObject *>(tensor_descriptor_cls)] =
-        handle_tensor_descriptor;
+    type_handler_cache[reinterpret_cast<PyTypeObject *>(
+        tensor_descriptor_cls)] = handle_tensor_descriptor;
   }
   // constexpr
   if (constexpr_cls && PyType_Check(constexpr_cls)) {
-    type_handler_cache[reinterpret_cast<PyTypeObject *>(constexpr_cls)] = handle_constexpr_type;
+    type_handler_cache[reinterpret_cast<PyTypeObject *>(constexpr_cls)] =
+        handle_constexpr_type;
   }
   // JITCallable
   if (jit_callable_cls && PyType_Check(jit_callable_cls)) {
-    type_handler_cache[reinterpret_cast<PyTypeObject *>(jit_callable_cls)] = handle_jit_callable;
+    type_handler_cache[reinterpret_cast<PyTypeObject *>(jit_callable_cls)] =
+        handle_jit_callable;
   }
 }
 
@@ -642,7 +645,8 @@ py::object build_specialization(JITCacheProxy *proxy, PyObject *const *args) {
       item = from_new_ref(PyTuple_Pack(2, constexpr_str, arg));
     } else if (meta.annotation_type && !meta.specialize) {
       item = from_new_ref(PyTuple_Pack(2, meta.annotation_type, Py_None));
-    } else if (Py_TYPE(arg) == reinterpret_cast<PyTypeObject *>(torch_tensor_cls) &&
+    } else if (Py_TYPE(arg) ==
+                   reinterpret_cast<PyTypeObject *>(torch_tensor_cls) &&
                (!meta.specialize || proxy->native_tensor_spec)) {
       // Fast tensor path: replicates handle_tensor() via the shared
       // tensor_type_str()/tensor_alignment_key() helpers, while skipping the
@@ -692,7 +696,8 @@ py::object build_specialization(JITCacheProxy *proxy, PyObject *const *args) {
   return specialization;
 }
 
-static inline bool fp_extract(PyObject *arg, PyTypeObject *expect_type, uint64_t *out) {
+static inline bool fp_extract(PyObject *arg, PyTypeObject *expect_type,
+                              uint64_t *out) {
   PyTypeObject *tp = Py_TYPE(arg);
   if (expect_type != nullptr && tp != expect_type)
     return false;
@@ -762,14 +767,14 @@ static inline bool fp_extract(PyObject *arg, PyTypeObject *expect_type, uint64_t
 // carry FP_CLS_IGNORE_VAL and may be refreshed by the native repack op.
 #define FP_CLS_IGNORE_VAL (1ULL << 63)
 enum {
-  FP_CLS_OPAQUE = 0,     // value/identity sensitive (constexpr-like)
-  FP_CLS_CONSTEXPR = 1,  // meta.is_constexpr: exact value/identity required
-  FP_CLS_ANNOT = 2,      // annotation_type && !specialize: value-insensitive
-  FP_CLS_TENSOR = 3,     // dtype + (specialize && align ? div16 : 0)
-  FP_CLS_LONG = 4,       // type width + (specialize ? div16 : 0) + meta flags
-  FP_CLS_FLOAT = 5,      // always (fp32, None)
-  FP_CLS_BOOL = 6,       // always (u1, None)
-  FP_CLS_NONE = 7,       // always (constexpr, None)
+  FP_CLS_OPAQUE = 0,    // value/identity sensitive (constexpr-like)
+  FP_CLS_CONSTEXPR = 1, // meta.is_constexpr: exact value/identity required
+  FP_CLS_ANNOT = 2,     // annotation_type && !specialize: value-insensitive
+  FP_CLS_TENSOR = 3,    // dtype + (specialize && align ? div16 : 0)
+  FP_CLS_LONG = 4,      // type width + (specialize ? div16 : 0) + meta flags
+  FP_CLS_FLOAT = 5,     // always (fp32, None)
+  FP_CLS_BOOL = 6,      // always (u1, None)
+  FP_CLS_NONE = 7,      // always (constexpr, None)
 };
 
 // Extract the value written into the native arg buffer. Consistent with
@@ -887,9 +892,8 @@ static inline uint64_t fp_arg_class(const JITParamMeta &m, PyObject *arg,
       if (m.specialize && v == 1)
         return FP_CLS_LONG | (3ULL << 8);
       uint64_t width =
-          (v >= INT32_MIN && v <= INT32_MAX) ? 0ULL : 1ULL;  // i32 or i64
-      uint64_t div =
-          (m.specialize && m.align && ((v & 15) == 0)) ? 1ULL : 0ULL;
+          (v >= INT32_MIN && v <= INT32_MAX) ? 0ULL : 1ULL; // i32 or i64
+      uint64_t div = (m.specialize && m.align && ((v & 15) == 0)) ? 1ULL : 0ULL;
       uint64_t sp = m.specialize ? 1ULL : 0ULL;
       return FP_CLS_LONG | (width << 8) | (div << 12) | (sp << 13);
     }
@@ -950,12 +954,12 @@ static bool JITCacheProxy_build_ugv(JITCacheProxy *proxy) {
     proxy->ugv_n = 0;
     return true;
   }
-  PyObject **names = static_cast<PyObject **>(
-      PyMem_Calloc(src_n, sizeof(PyObject *)));
-  PyObject **dicts = static_cast<PyObject **>(
-      PyMem_Calloc(src_n, sizeof(PyObject *)));
-  PyObject **vals = static_cast<PyObject **>(
-      PyMem_Calloc(src_n, sizeof(PyObject *)));
+  PyObject **names =
+      static_cast<PyObject **>(PyMem_Calloc(src_n, sizeof(PyObject *)));
+  PyObject **dicts =
+      static_cast<PyObject **>(PyMem_Calloc(src_n, sizeof(PyObject *)));
+  PyObject **vals =
+      static_cast<PyObject **>(PyMem_Calloc(src_n, sizeof(PyObject *)));
   if (!names || !dicts || !vals) {
     PyMem_Free(names);
     PyMem_Free(dicts);
@@ -1048,7 +1052,6 @@ static bool JITCacheProxy_check_used_globals(JITCacheProxy *proxy) {
   }
   return true;
 }
-
 
 PyObject *JITCacheProxy_vectorcall(PyObject *callable, PyObject *const *args,
                                    size_t nargsf, PyObject *kwnames) {
@@ -1145,15 +1148,15 @@ PyObject *JITCacheProxy_vectorcall(PyObject *callable, PyObject *const *args,
     // Level 1: exact values -> fast_launch (no repack).
     // Level 2: same specialization class, runtime values changed -> native
     //          repack into the already-bound arg slots + fast_launch.
-    bool fp_base = (proxy->fp_kernel != nullptr &&
-                    proxy->fp_n == effective_nargs &&
-                    proxy->fp_had_opts == (extra_opts ? 1 : 0) &&
-                    proxy->fp_opt_n == opt_n);
+    bool fp_base =
+        (proxy->fp_kernel != nullptr && proxy->fp_n == effective_nargs &&
+         proxy->fp_had_opts == (extra_opts ? 1 : 0) &&
+         proxy->fp_opt_n == opt_n);
     bool exact_match = fp_base;
-    bool struct_match = fp_base && proxy->fp_dtypes != nullptr &&
-                        proxy->fp_class != nullptr && proxy->native_tensor_spec &&
-                        proxy->fp_native_ops != nullptr &&
-                        proxy->fp_native_ctx != nullptr;
+    bool struct_match =
+        fp_base && proxy->fp_dtypes != nullptr && proxy->fp_class != nullptr &&
+        proxy->native_tensor_spec && proxy->fp_native_ops != nullptr &&
+        proxy->fp_native_ctx != nullptr;
     if (fp_base && opt_n > 0) {
       for (Py_ssize_t j = 0; j < opt_n; ++j) {
         PyObject *cn = proxy->fp_opt_names[j];
@@ -1233,8 +1236,8 @@ PyObject *JITCacheProxy_vectorcall(PyObject *callable, PyObject *const *args,
         if (rv != proxy->fp_vals[i])
           exact_match = false;
         if (struct_match) {
-          uint64_t cls =
-              fp_arg_class(proxy->params[i], arg, rv, proxy->native_tensor_spec);
+          uint64_t cls = fp_arg_class(proxy->params[i], arg, rv,
+                                      proxy->native_tensor_spec);
           if (cls != proxy->fp_class[i] ||
               (!(cls & FP_CLS_IGNORE_VAL) && rv != proxy->fp_vals[i])) {
             struct_match = false;
@@ -1249,7 +1252,8 @@ PyObject *JITCacheProxy_vectorcall(PyObject *callable, PyObject *const *args,
       // in-place, then launch (skips key build / dict lookups / Python parse).
       if (!exact_match && struct_match) {
         const LtjNativePreboundOps *ops =
-            reinterpret_cast<const LtjNativePreboundOps *>(proxy->fp_native_ops);
+            reinterpret_cast<const LtjNativePreboundOps *>(
+                proxy->fp_native_ops);
         int rc = (ops && ops->repack)
                      ? ops->repack(proxy->fp_native_ctx, repack_vals,
                                    repack_tags, effective_nargs)
@@ -1300,7 +1304,8 @@ PyObject *JITCacheProxy_vectorcall(PyObject *callable, PyObject *const *args,
             goto fallback;
           }
           const LtjNativePreboundOps *ops =
-              reinterpret_cast<const LtjNativePreboundOps *>(proxy->fp_native_ops);
+              reinterpret_cast<const LtjNativePreboundOps *>(
+                  proxy->fp_native_ops);
           ops->fast_launch(proxy->fp_native_ctx, static_cast<uint64_t>(sv));
           if (PyErr_Occurred()) {
             return nullptr;
@@ -1376,7 +1381,7 @@ PyObject *JITCacheProxy_vectorcall(PyObject *callable, PyObject *const *args,
     // that share a CompiledKernel from clobbering each other's grid/args.
     void *nb_ops = nullptr;
     void *nb_ctx = nullptr;
-    PyObject *nb_cap_new = nullptr;  // owned; installed into proxy on success
+    PyObject *nb_cap_new = nullptr; // owned; installed into proxy on success
     bool nb_cap_reused = false;
     PyObject *cap = nullptr;
     if (proxy->fp_kernel == kernel && proxy->fp_native_capsule != nullptr &&
@@ -1419,8 +1424,9 @@ PyObject *JITCacheProxy_vectorcall(PyObject *callable, PyObject *const *args,
             long g2 = PyLong_AsLong(proxy->grid[2]);
             if (!PyErr_Occurred()) {
               int rc = nops->pack(ctx, effective_args, effective_nargs,
-                                  static_cast<int>(g0), static_cast<int>(g1), static_cast<int>(g2), static_cast<uint64_t>(fnv),
-                                  kmobj.ptr());
+                                  static_cast<int>(g0), static_cast<int>(g1),
+                                  static_cast<int>(g2),
+                                  static_cast<uint64_t>(fnv), kmobj.ptr());
               if (rc == 0) {
                 nb_ops = ops_p;
                 nb_ctx = ctx;
@@ -1458,9 +1464,10 @@ PyObject *JITCacheProxy_vectorcall(PyObject *callable, PyObject *const *args,
       goto fallback;
 
     // ---- store fingerprint arrays ----
-    if (proxy->fp_kernel != nullptr || (proxy->fp_vals && proxy->fp_types &&
-        proxy->fp_dtypes && proxy->fp_class && proxy->fp_opt_names &&
-        proxy->fp_opt_vals && proxy->fp_opt_types)) {
+    if (proxy->fp_kernel != nullptr ||
+        (proxy->fp_vals && proxy->fp_types && proxy->fp_dtypes &&
+         proxy->fp_class && proxy->fp_opt_names && proxy->fp_opt_vals &&
+         proxy->fp_opt_types)) {
       bool fp_store_ok = true;
       for (Py_ssize_t j = 0; j < opt_n; ++j) {
         uint64_t ov = 0;
@@ -1500,7 +1507,7 @@ PyObject *JITCacheProxy_vectorcall(PyObject *callable, PyObject *const *args,
             }
           }
           Py_XDECREF(proxy->fp_dtypes[i]);
-          proxy->fp_dtypes[i] = dt;  // steals the new reference (or nullptr)
+          proxy->fp_dtypes[i] = dt; // steals the new reference (or nullptr)
           proxy->fp_class[i] =
               fp_arg_class(proxy->params[i], arg, v, proxy->native_tensor_spec);
         }
@@ -1534,7 +1541,8 @@ PyObject *JITCacheProxy_vectorcall(PyObject *callable, PyObject *const *args,
         PyErr_Clear();
         goto fallback;
       }
-      const LtjNativePreboundOps *nops = reinterpret_cast<const LtjNativePreboundOps *>(nb_ops);
+      const LtjNativePreboundOps *nops =
+          reinterpret_cast<const LtjNativePreboundOps *>(nb_ops);
       nops->fast_launch(nb_ctx, static_cast<uint64_t>(sv));
       if (PyErr_Occurred()) {
         return nullptr;
@@ -1787,8 +1795,8 @@ PyObject *create_jit_cache_proxy(PyObject *, PyObject *const *args,
       goto error;
     proxy->vectorcall = JITCacheProxy_vectorcall;
     {
-      auto nts = from_new_ref(
-          PyObject_GetAttr(args[1], has_native_tensor_spec_attr));
+      auto nts =
+          from_new_ref(PyObject_GetAttr(args[1], has_native_tensor_spec_attr));
       if (nts) {
         proxy->native_tensor_spec = PyObject_IsTrue(nts.ptr());
         if (proxy->native_tensor_spec < 0) {
@@ -1802,13 +1810,20 @@ PyObject *create_jit_cache_proxy(PyObject *, PyObject *const *args,
     }
     proxy->fp_kernel = nullptr;
     proxy->num_params = num_params;
-    proxy->fp_vals = reinterpret_cast<uint64_t *>(PyMem_Calloc(num_params ? num_params : 1, sizeof(uint64_t)));
-    proxy->fp_types = reinterpret_cast<PyTypeObject **>(PyMem_Calloc(num_params ? num_params : 1, sizeof(PyTypeObject *)));
-    proxy->fp_dtypes = reinterpret_cast<PyObject **>(PyMem_Calloc(num_params ? num_params : 1, sizeof(PyObject *)));
-    proxy->fp_class = reinterpret_cast<uint64_t *>(PyMem_Calloc(num_params ? num_params : 1, sizeof(uint64_t)));
-    proxy->fp_opt_names = reinterpret_cast<PyObject **>(PyMem_Calloc(LTJ_OPT_MAX, sizeof(PyObject *)));
-    proxy->fp_opt_vals = reinterpret_cast<uint64_t *>(PyMem_Calloc(LTJ_OPT_MAX, sizeof(uint64_t)));
-    proxy->fp_opt_types = reinterpret_cast<PyTypeObject **>(PyMem_Calloc(LTJ_OPT_MAX, sizeof(PyTypeObject *)));
+    proxy->fp_vals = reinterpret_cast<uint64_t *>(
+        PyMem_Calloc(num_params ? num_params : 1, sizeof(uint64_t)));
+    proxy->fp_types = reinterpret_cast<PyTypeObject **>(
+        PyMem_Calloc(num_params ? num_params : 1, sizeof(PyTypeObject *)));
+    proxy->fp_dtypes = reinterpret_cast<PyObject **>(
+        PyMem_Calloc(num_params ? num_params : 1, sizeof(PyObject *)));
+    proxy->fp_class = reinterpret_cast<uint64_t *>(
+        PyMem_Calloc(num_params ? num_params : 1, sizeof(uint64_t)));
+    proxy->fp_opt_names = reinterpret_cast<PyObject **>(
+        PyMem_Calloc(LTJ_OPT_MAX, sizeof(PyObject *)));
+    proxy->fp_opt_vals = reinterpret_cast<uint64_t *>(
+        PyMem_Calloc(LTJ_OPT_MAX, sizeof(uint64_t)));
+    proxy->fp_opt_types = reinterpret_cast<PyTypeObject **>(
+        PyMem_Calloc(LTJ_OPT_MAX, sizeof(PyTypeObject *)));
     proxy->fp_n = 0;
     proxy->fp_opt_n = 0;
     proxy->fp_had_opts = 0;
@@ -1822,8 +1837,8 @@ PyObject *create_jit_cache_proxy(PyObject *, PyObject *const *args,
     proxy->ugv_dicts = nullptr;
     proxy->ugv_vals = nullptr;
     if (!proxy->fp_vals || !proxy->fp_types || !proxy->fp_dtypes ||
-        !proxy->fp_class || !proxy->fp_opt_names ||
-        !proxy->fp_opt_vals || !proxy->fp_opt_types) {
+        !proxy->fp_class || !proxy->fp_opt_names || !proxy->fp_opt_vals ||
+        !proxy->fp_opt_types) {
       JITCacheProxy_release_fp(proxy);
       PyObject_GC_Del(reinterpret_cast<PyObject *>(proxy));
       goto error;
@@ -1886,13 +1901,10 @@ void init_jit_cache_proxy_type() {
   JITCacheProxyType.tp_clear = JITCacheProxy_clear;
 }
 
-
 PyObject *native_jit_cache_stats(PyObject *, PyObject *) {
-  return Py_BuildValue("{s:K,s:K,s:K,s:K}",
-                       "exact_hits", g_exact_hits,
-                       "structural_hits", g_structural_hits,
-                       "miss_packs", g_miss_packs,
-                       "fallback_calls", g_fallback_calls);
+  return Py_BuildValue("{s:K,s:K,s:K,s:K}", "exact_hits", g_exact_hits,
+                       "structural_hits", g_structural_hits, "miss_packs",
+                       g_miss_packs, "fallback_calls", g_fallback_calls);
 }
 
 PyObject *native_jit_cache_reset_stats(PyObject *, PyObject *) {
@@ -1912,10 +1924,10 @@ static PyMethodDef module_methods[] = {
      "Return native JIT-cache dispatch hit counters"},
     {"native_jit_cache_reset_stats", (PyCFunction)native_jit_cache_reset_stats,
      METH_NOARGS, "Reset native JIT-cache dispatch hit counters"},
-    {nullptr, nullptr, 0, nullptr}  // sentinel
+    {nullptr, nullptr, 0, nullptr} // sentinel
 };
 
-}  // anonymous namespace
+} // anonymous namespace
 
 void init_native_specialize(pybind11::module &m) {
   init_jit_cache_proxy_type();

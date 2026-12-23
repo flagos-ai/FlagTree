@@ -27,11 +27,9 @@ from pathlib import Path
 # Use the platform temp dir rather than a hardcoded one, so per-user TMPDIR
 # setups and the sandbox scanner are both happy.
 _TMP_ROOT = tempfile.gettempdir()
-os.environ.setdefault("TRITON_CACHE_DIR",
-                      f"{_TMP_ROOT}/triton_cache_rank{os.environ.get('RANK', '0')}")
+os.environ.setdefault("TRITON_CACHE_DIR", f"{_TMP_ROOT}/triton_cache_rank{os.environ.get('RANK', '0')}")
 # DUMP_ASM_DIR is read once per process; keep the two ranks' dumps apart.
-os.environ.setdefault("DUMP_ASM_DIR",
-                      f"{_TMP_ROOT}/adump_rank{os.environ.get('RANK', '0')}")
+os.environ.setdefault("DUMP_ASM_DIR", f"{_TMP_ROOT}/adump_rank{os.environ.get('RANK', '0')}")
 
 import torch
 import triton
@@ -316,8 +314,8 @@ def main():
     a = torch.randn((M, K_per_rank), dtype=dtype, device=device) * 0.1
     b = torch.randn((K_per_rank, N), dtype=dtype, device=device) * 0.1
 
-    workspace_ptr, ready_ptr, workspace, ready, num_tiles = create_workspace(
-        host, M, N, BLOCK_M, BLOCK_N, world_size, dtype, device)
+    workspace_ptr, ready_ptr, workspace, ready, num_tiles = create_workspace(host, M, N, BLOCK_M, BLOCK_N, world_size,
+                                                                             dtype, device)
     peer_workspace_ptrs = create_peer_pointer_table(host, workspace_ptr, world_size, device)
     # The consumer waits on each *peer's* ready flags, so it needs a table of
     # peer ready addresses -- the flag buffer itself is only what the producer
@@ -398,21 +396,16 @@ def main():
     epoch = 1
 
     def warmup_kernels():
-        gemm_ar_producer.warmup(
-            a, b, workspace, ready, epoch, M, N, K_per_rank,
-            a.stride(0), a.stride(1), b.stride(0), b.stride(1),
-            workspace.stride(0), workspace.stride(1),
-            RANK=rank, GROUP_SIZE_M=8, NUM_GEMM_SMS=num_gemm_sms,
-            BLOCK_SIZE_M=BLOCK_M, BLOCK_SIZE_N=BLOCK_N, BLOCK_SIZE_K=BLOCK_K,
-            num_warps=4, num_stages=3, grid=(num_gemm_sms,))
-        consumer_all_reduce_kernel.warmup(
-            peer_workspace_ptrs, peer_ready_ptrs, ar_out, epoch, M, N, BLOCK_M, BLOCK_N,
-            NUM_COMM_SMS=num_comm_sms, RANK=rank, WORLD_SIZE=world_size,
-            num_warps=4, grid=(num_comm_sms,))
+        gemm_ar_producer.warmup(a, b, workspace, ready, epoch, M, N, K_per_rank, a.stride(0), a.stride(1), b.stride(0),
+                                b.stride(1), workspace.stride(0), workspace.stride(1), RANK=rank, GROUP_SIZE_M=8,
+                                NUM_GEMM_SMS=num_gemm_sms, BLOCK_SIZE_M=BLOCK_M, BLOCK_SIZE_N=BLOCK_N,
+                                BLOCK_SIZE_K=BLOCK_K, num_warps=4, num_stages=3, grid=(num_gemm_sms, ))
+        consumer_all_reduce_kernel.warmup(peer_workspace_ptrs, peer_ready_ptrs, ar_out, epoch, M, N, BLOCK_M, BLOCK_N,
+                                          NUM_COMM_SMS=num_comm_sms, RANK=rank, WORLD_SIZE=world_size, num_warps=4,
+                                          grid=(num_comm_sms, ))
 
     if args.case == "check":
-        print(f"[dbg] rank={rank} run_once start (comm={num_comm_sms} gemm={num_gemm_sms})",
-              flush=True)
+        print(f"[dbg] rank={rank} run_once start (comm={num_comm_sms} gemm={num_gemm_sms})", flush=True)
         if os.environ.get("SERIALIZE_COMPILE", "0") == "1":
             # Diagnostic: serialize only the compilation (warmup, no launch),
             # then let both ranks launch together so the two grids can share

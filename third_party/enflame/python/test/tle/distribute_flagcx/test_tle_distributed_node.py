@@ -94,8 +94,9 @@ def main():
     peer_world_rank = (rank + local_world_size) % world_size
     sender_world_rank = (rank - local_world_size) % world_size
 
-    print(f"[Rank {rank}] Starting node test (world_size={world_size}, "
-          f"local_world_size={local_world_size}, peer={peer_world_rank})", flush=True)
+    print(
+        f"[Rank {rank}] Starting node test (world_size={world_size}, "
+        f"local_world_size={local_world_size}, peer={peer_world_rank})", flush=True)
 
     with DEVICE_MODULE.use_mem_pool(mem_pool):
         put_buffer = torch.empty(2 * n_elements, dtype=torch.float32, device=DEVICE)
@@ -137,8 +138,7 @@ def main():
         print(f"[Rank {rank}] node remote put from world rank {sender_world_rank}: PASSED", flush=True)
     else:
         print(f"[Rank {rank}] node remote put from world rank {sender_world_rank}: FAILED", flush=True)
-        print(f"[Rank {rank}] actual[:4]={received[:4].tolist()}, expected[:4]={expected[:4].tolist()}",
-              flush=True)
+        print(f"[Rank {rank}] actual[:4]={received[:4].tolist()}, expected[:4]={expected[:4].tolist()}", flush=True)
 
     put_result = torch.tensor(
         [int(torch.equal(received, expected))],
@@ -154,8 +154,9 @@ def main():
     # remote pointer trips a device SIP assert (the PUT direction works).
     # Enable it explicitly when validating a stack that supports it.
     if os.environ.get("TLE_NODE_TEST_GET", "0") != "1":
-        print(f"[Rank {rank}] node remote get: SKIPPED "
-              "(GCU net get trips a SIP assert; set TLE_NODE_TEST_GET=1 to try)", flush=True)
+        print(
+            f"[Rank {rank}] node remote get: SKIPPED "
+            "(GCU net get trips a SIP assert; set TLE_NODE_TEST_GET=1 to try)", flush=True)
         tle.cleanup_communicator()
         return
 
@@ -182,8 +183,7 @@ def main():
         print(f"[Rank {rank}] node remote get from world rank {peer_world_rank}: PASSED", flush=True)
     else:
         print(f"[Rank {rank}] node remote get from world rank {peer_world_rank}: FAILED", flush=True)
-        print(f"[Rank {rank}] actual[:4]={received[:4].tolist()}, expected[:4]={expected[:4].tolist()}",
-              flush=True)
+        print(f"[Rank {rank}] actual[:4]={received[:4].tolist()}, expected[:4]={expected[:4].tolist()}", flush=True)
 
     get_result = get_validation_result.to(dtype=torch.int32).reshape(1)
     dist.all_reduce(get_result, op=dist.ReduceOp.MIN)

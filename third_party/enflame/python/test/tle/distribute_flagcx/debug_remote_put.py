@@ -21,8 +21,7 @@ MESH = tle.device_mesh(tle.MeshConfig(device=2))
 
 @triton.jit
 def put_kernel(device_dptr: tl.constexpr, mesh: tl.constexpr, peer: tl.constexpr, slot: tl.constexpr):
-    p = tle.remote(device_dptr, space="device", dtype=tl.float32, shard_id=peer,
-                   offset=slot)  # type: ignore[arg-type]
+    p = tle.remote(device_dptr, space="device", dtype=tl.float32, shard_id=peer, offset=slot)  # type: ignore[arg-type]
     tl.store(p, tl.full((), 1.0, tl.float32) * slot)
 
 
@@ -33,12 +32,11 @@ def main():
     world_size = dist.get_world_size()
     DEVICE_MODULE.set_device(local_rank)
     with DEVICE_MODULE.use_mem_pool(pool):
-        buf = torch.full((64,), -1.0, dtype=torch.float32, device=DEVICE).clone()
+        buf = torch.full((64, ), -1.0, dtype=torch.float32, device=DEVICE).clone()
     device_dptr = tle.create_dist_tensor(buf)
     peer = (local_rank + 1) % world_size
     dist.barrier()
-    put_kernel[(1,)](device_dptr=device_dptr, mesh=MESH, peer=peer, slot=local_rank,
-                     num_ctas=1, num_warps=4)
+    put_kernel[(1, )](device_dptr=device_dptr, mesh=MESH, peer=peer, slot=local_rank, num_ctas=1, num_warps=4)
     synchronize()
     dist.barrier()
     values = buf.cpu()

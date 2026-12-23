@@ -23,16 +23,14 @@ N = 64
 
 
 @triton.jit
-def put_kernel(device_dptr: tl.constexpr, mesh: tl.constexpr, peer: tl.constexpr,
-               slot: tl.constexpr, N: tl.constexpr):
-    p = tle.remote(device_dptr, space="device", dtype=tl.float32, shard_id=peer,
-                   offset=slot)  # type: ignore[arg-type]
+def put_kernel(device_dptr: tl.constexpr, mesh: tl.constexpr, peer: tl.constexpr, slot: tl.constexpr, N: tl.constexpr):
+    p = tle.remote(device_dptr, space="device", dtype=tl.float32, shard_id=peer, offset=slot)  # type: ignore[arg-type]
     tl.store(p, tl.full((), 1.0, tl.float32) * slot)
 
 
 def _ir_verify(device_dptr, peer, slot):
-    compiled = put_kernel.warmup(device_dptr=device_dptr, mesh=MESH, peer=peer, slot=slot,
-                                 N=N, grid=(1,), num_ctas=1, num_warps=4)
+    compiled = put_kernel.warmup(device_dptr=device_dptr, mesh=MESH, peer=peer, slot=slot, N=N, grid=(1, ), num_ctas=1,
+                                 num_warps=4)
     assert_ttir(compiled, "remote_pointers")
     assert_asm(compiled, "flagcxGetIntraPointerC")
 
@@ -46,7 +44,7 @@ def main():
 
     print(f"[Rank {rank}] Starting D2D put test (world_size={world_size})", flush=True)
     with DEVICE_MODULE.use_mem_pool(pool):
-        buf = torch.full((N,), -1.0, dtype=torch.float32, device=DEVICE).clone()
+        buf = torch.full((N, ), -1.0, dtype=torch.float32, device=DEVICE).clone()
     print(f"[Rank {rank}] buf data_ptr={buf.data_ptr():#x}", flush=True)
 
     device_dptr = tle.create_dist_tensor(buf)
@@ -55,8 +53,7 @@ def main():
     _ir_verify(device_dptr, peer, local_rank)
 
     dist.barrier()
-    put_kernel[(1,)](device_dptr=device_dptr, mesh=MESH, peer=peer, slot=local_rank, N=N,
-                     num_ctas=1, num_warps=4)
+    put_kernel[(1, )](device_dptr=device_dptr, mesh=MESH, peer=peer, slot=local_rank, N=N, num_ctas=1, num_warps=4)
     synchronize()
     dist.barrier()
 

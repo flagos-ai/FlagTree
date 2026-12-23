@@ -33,20 +33,14 @@ import triton.experimental.tle.language as tle
 os.environ.setdefault("TRITON_ALWAYS_COMPILE", "1")
 
 from _non_pow2_helpers import (  # noqa: E402
-    ELEMENT_BYTES,
-    L2,
-    _device_guard,
-    assert_exact as _assert_exact,
-    count_local_allocs as _count_local_allocs,
-    run_kernel_script as _run_kernel_script,
-    shared_dsm_bytes as _shared_dsm_bytes,
-    stage_ir as _stage_ir,
+    ELEMENT_BYTES, L2, _device_guard, assert_exact as _assert_exact, count_local_allocs as _count_local_allocs,
+    run_kernel_script as _run_kernel_script, shared_dsm_bytes as _shared_dsm_bytes, stage_ir as _stage_ir,
 )
-
 
 # ---------------------------------------------------------------------------
 # Working baseline kernels.
 # ---------------------------------------------------------------------------
+
 
 @triton.jit
 def _arena_rank1_kernel(src, dst, N: tl.constexpr, CT: tl.constexpr, DTYPE: tl.constexpr):
@@ -116,6 +110,7 @@ def _local_ptr_shape_kw(src, dst, M: tl.constexpr, K: tl.constexpr, MT: tl.const
 # Known-gap kernels (strict xfail).
 # ---------------------------------------------------------------------------
 
+
 @triton.jit
 def _logical_alloc_kernel(src, dst, M: tl.constexpr, K: tl.constexpr, MT: tl.constexpr):
     # layout=None + non-power-of-two rank-2 payload: logical tiled-smem path.
@@ -175,6 +170,7 @@ def _root_exception(exc):
 # Tests.
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.parametrize(
     "n, tl_dtype, torch_dtype, mlir_elem",
     [
@@ -189,9 +185,7 @@ def test_baseline_arena_rank1(n, tl_dtype, torch_dtype, mlir_elem):
     else:
         src = torch.arange(n, device="cuda", dtype=torch_dtype)
     dst = torch.empty_like(src)
-    compiled = _arena_rank1_kernel[(1,)](
-        src, dst, N=n, CT=2048, DTYPE=tl_dtype, num_warps=1
-    )
+    compiled = _arena_rank1_kernel[(1, )](src, dst, N=n, CT=2048, DTYPE=tl_dtype, num_warps=1)
     _assert_exact(dst, src)
     assert _count_local_allocs(compiled) == 1
     assert f"memdesc<{n}x{mlir_elem}" in _stage_ir(compiled, "ttgir")
@@ -202,7 +196,7 @@ def test_baseline_rank2_explicit_swizzled():
     m, k, mt = 160, 64, 32
     src = torch.arange(m * k, device="cuda", dtype=torch.float32)
     dst = torch.empty_like(src)
-    compiled = _rank2_explicit_swizzled[(1,)](src, dst, M=m, K=k, MT=mt, num_warps=1)
+    compiled = _rank2_explicit_swizzled[(1, )](src, dst, M=m, K=k, MT=mt, num_warps=1)
     _assert_exact(dst, src)
     ttgir = _stage_ir(compiled, "ttgir")
     assert "memdesc<160x64xf32" in ttgir
@@ -225,7 +219,7 @@ def test_baseline_dot_nonpow2_m(m, k, n, mt):
     a = torch.randn(m, k, device="cuda", dtype=torch.float32)
     b = torch.randn(k, n, device="cuda", dtype=torch.float32)
     c = torch.empty(m, n, device="cuda", dtype=torch.float32)
-    compiled = _dot_nonpow2_m[(1,)](a, b, c, M=m, K=k, N=n, MT=mt, num_warps=4)
+    compiled = _dot_nonpow2_m[(1, )](a, b, c, M=m, K=k, N=n, MT=mt, num_warps=4)
     max_err = (c - a @ b).abs().max().item()
     assert max_err == 0.0, f"max_err={max_err}"
     assert f"memdesc<{m}x{k}xf32" in _stage_ir(compiled, "ttgir")
@@ -235,7 +229,7 @@ def test_baseline_local_ptr_shape_kw():
     m, k, mt = 160, 64, 32
     src = torch.arange(m * k, device="cuda", dtype=torch.float32)
     dst = torch.empty_like(src)
-    _local_ptr_shape_kw[(1,)](src, dst, M=m, K=k, MT=mt, num_warps=1)
+    _local_ptr_shape_kw[(1, )](src, dst, M=m, K=k, MT=mt, num_warps=1)
     _assert_exact(dst, src)
 
 
@@ -247,7 +241,7 @@ def test_baseline_logical_alloc_rejected():
     m, k, mt = 160, 64, 32
     src = torch.arange(m * k, device="cuda", dtype=torch.float32).to(torch.float16)
     dst = torch.empty_like(src)
-    _logical_alloc_kernel[(1,)](src, dst, M=m, K=k, MT=mt, num_warps=1)
+    _logical_alloc_kernel[(1, )](src, dst, M=m, K=k, MT=mt, num_warps=1)
     _assert_exact(dst, src)
 
 
@@ -258,7 +252,7 @@ def test_baseline_logical_alloc_rejected():
 def test_baseline_slot_nonpow2_rejected():
     stages, m, k, mt = 2, 160, 64, 32
     dst = torch.empty(m * k, device="cuda", dtype=torch.float16)
-    _slot_nonpow2_kernel[(1,)](dst, STAGES=stages, M=m, K=k, MT=mt, num_warps=1)
+    _slot_nonpow2_kernel[(1, )](dst, STAGES=stages, M=m, K=k, MT=mt, num_warps=1)
     _assert_exact(dst, torch.ones_like(dst))
 
 
@@ -270,7 +264,7 @@ def test_baseline_slot_nonpow2_rejected():
 def test_baseline_whole_load_rejected():
     out = torch.empty(1, device="cuda", dtype=torch.float32)
     with pytest.raises(Exception) as excinfo:
-        _whole_load_kernel[(1,)](out, M=160, K=64, num_warps=1)
+        _whole_load_kernel[(1, )](out, M=160, K=64, num_warps=1)
     message = str(_root_exception(excinfo.value))
     assert "power of 2" in message or "power-of-two" in message, message
     # The raw Triton block_type error says nothing about TLE or supported
@@ -312,7 +306,6 @@ out = torch.zeros(256, dtype=torch.float32, device="cuda")
 k_reshape[(1,)](out, num_warps=1)
 print("RESHAPE_OK")
 """
-
 
 _SUBSLICE_SCRIPT = """
 import importlib.util

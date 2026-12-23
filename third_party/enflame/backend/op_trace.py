@@ -229,6 +229,7 @@ def _install_op_trace(trace_config):
 
     _OPTRACE_VERSION = "v0.0.3"
     _start_time = _dt.datetime.now()
+
     def _trace_print(*args, **kwargs):
         """Print install banner to stderr (low frequency, user-visible)."""
         kwargs.setdefault("file", sys.stderr)
@@ -298,8 +299,8 @@ def _install_op_trace(trace_config):
         _torch_tensor = _get_torch_tensor_type()
         if _torch_tensor is not None and isinstance(val, _torch_tensor):
             return True
-        return (hasattr(val, 'data_ptr') and callable(getattr(val, 'data_ptr', None))
-                and hasattr(val, 'shape') and hasattr(val, 'dtype'))
+        return (hasattr(val, 'data_ptr') and callable(getattr(val, 'data_ptr', None)) and hasattr(val, 'shape')
+                and hasattr(val, 'dtype'))
 
     def _ptr_hex(val):
         """Format a pointer or integer as 0x... (ApiTrace style)."""
@@ -468,13 +469,11 @@ def _install_op_trace(trace_config):
     _TRITON_INTERNAL_3 = "triton_gcu/"
 
     def _is_triton_internal(filename):
-        return (_TRITON_INTERNAL_1 in filename
-                or _TRITON_INTERNAL_2 in filename
-                or _TRITON_INTERNAL_3 in filename)
+        return (_TRITON_INTERNAL_1 in filename or _TRITON_INTERNAL_2 in filename or _TRITON_INTERNAL_3 in filename)
 
     # Python code object flags
-    _CO_VARARGS = 0x04       # function uses *args
-    _CO_VARKEYWORDS = 0x08   # function uses **kwargs
+    _CO_VARARGS = 0x04  # function uses *args
+    _CO_VARKEYWORDS = 0x08  # function uses **kwargs
 
     def _is_likely_wrapper(frame):
         """Heuristic: is this frame a decorator / thin wrapper?
@@ -741,6 +740,7 @@ def _install_op_trace(trace_config):
                 return f"grid: {grid_src}"
 
         def _wrap_traced(self, grid, launcher):
+
             def _traced_launcher(*args, **kwargs):
                 # Nested launch from an already-traced call (e.g. the native
                 # cache proxy falling back to the wrapped launcher it captured
@@ -853,7 +853,8 @@ def _install_op_trace(trace_config):
                     ret = launcher(*args, **kwargs)
                 except Exception as e:
                     if enable_triton:
-                        kn = (getattr(jit_fn.fn, '__name__', None) or getattr(jit_fn, '_fn_name', 'unknown')) if jit_fn else "unknown"
+                        kn = (getattr(jit_fn.fn, '__name__', None)
+                              or getattr(jit_fn, '_fn_name', 'unknown')) if jit_fn else "unknown"
                         _fail = [
                             f"I! triton ({_triton_version}) kernel {kn}() FAILED:",
                             f"OpTrace ({_OPTRACE_VERSION})",
@@ -1164,6 +1165,7 @@ def _install_op_trace(trace_config):
             return
 
         class _InductorHookLoader(_importlib_abc.Loader):
+
             def __init__(self, loader, finder):
                 self._loader = loader
                 self._finder = finder

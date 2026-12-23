@@ -108,9 +108,7 @@ extern "C" int tle_ipc_close(void *pointer) {
   return as_int(topsIpcCloseMemHandle(pointer));
 }
 
-extern "C" int tle_ipc_free(void *pointer) {
-  return as_int(topsFree(pointer));
-}
+extern "C" int tle_ipc_free(void *pointer) { return as_int(topsFree(pointer)); }
 
 extern "C" const char *tle_ipc_error_string(int error) {
   return topsGetErrorString(static_cast<topsError_t>(error));

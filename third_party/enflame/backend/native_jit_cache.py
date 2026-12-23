@@ -93,10 +93,8 @@ def _fast_getitem(self, grid):
     eligible = getattr(self, "_ltj_eligible", None)
     if eligible is None:
         try:
-            eligible = all(
-                p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
-                and p.default is inspect.Parameter.empty
-                for p in self.signature.parameters.values())
+            eligible = all(p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD and p.default is inspect.Parameter.empty
+                           for p in self.signature.parameters.values())
         except Exception:
             eligible = False
         self._ltj_eligible = eligible
@@ -116,12 +114,8 @@ def _fast_getitem(self, grid):
     # device cache never reuses a proxy bound to the old state.  Keeping those
     # objects (not just their ids) in the memo also pins them alive.
     memo = getattr(self, "_ltj_last_memo", None)
-    if (memo is not None and memo[0] == device
-            and memo[3] is kernel_cache
-            and memo[4] is kernel_key_cache
-            and memo[5] is target
-            and memo[1] == grid
-            and memo[2] == option_state):
+    if (memo is not None and memo[0] == device and memo[3] is kernel_cache and memo[4] is kernel_key_cache
+            and memo[5] is target and memo[1] == grid and memo[2] == option_state):
         return memo[6]
 
     proxy_key = (device, grid, option_state, id(kernel_cache), id(kernel_key_cache))
@@ -132,28 +126,22 @@ def _fast_getitem(self, grid):
         # checks.  Keep oversized grids on the original path so they raise the
         # same OutOfResources errors instead of reaching the TOPS runtime.
         try:
-            if (grid[0] > 65535
-                    or (len(grid) > 1 and grid[1] > 255)
-                    or (len(grid) > 2 and grid[2] > 255)):
+            if (grid[0] > 65535 or (len(grid) > 1 and grid[1] > 255) or (len(grid) > 2 and grid[2] > 255)):
                 return _ORIG_GETITEM(self, grid)
         except Exception:
             return _ORIG_GETITEM(self, grid)
         try:
-            proxy = fn(
-                _ORIG_GETITEM(self, grid), backend, kernel_cache, kernel_key_cache,
-                str(options), grid, driver.active.get_current_stream,
-                driver.active.get_current_device, device, self.used_global_vals,
-                self.params, self.pre_run_hooks,
-                getattr(knobs.runtime.launch_enter_hook, "calls", []),
-                getattr(knobs.runtime.launch_exit_hook, "calls", []),
-                self, option_state)
+            proxy = fn(_ORIG_GETITEM(self, grid), backend, kernel_cache, kernel_key_cache, str(options), grid,
+                       driver.active.get_current_stream, driver.active.get_current_device, device,
+                       self.used_global_vals, self.params, self.pre_run_hooks,
+                       getattr(knobs.runtime.launch_enter_hook, "calls", []),
+                       getattr(knobs.runtime.launch_exit_hook, "calls", []), self, option_state)
         except Exception:
             return _ORIG_GETITEM(self, grid)
         self._ltj_proxy = proxy
         self._ltj_proxy_key = proxy_key
 
-    self._ltj_last_memo = (device, grid, option_state,
-                           kernel_cache, kernel_key_cache, target, proxy)
+    self._ltj_last_memo = (device, grid, option_state, kernel_cache, kernel_key_cache, target, proxy)
     return proxy
 
 

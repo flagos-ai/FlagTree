@@ -61,14 +61,13 @@ NUM_WARPS = 1
 
 # Everything 05-sort's key transform handles (64-bit types would need a second
 # digit plane).  ``bool`` is viewed as uint8 for the kernel, as 05 does.
-SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16,
-                    torch.int32, torch.int16, torch.int8, torch.uint8,
+SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16, torch.int32, torch.int16, torch.int8, torch.uint8,
                     torch.bool)
-
 
 # ---------------------------------------------------------------------------
 # Device unit: the sibling 05-sort
 # ---------------------------------------------------------------------------
+
 
 def _load_sort05():
     """Import the sibling ``05-sort.py`` (it has a ``__main__`` guard)."""
@@ -86,7 +85,6 @@ _SORT = _load_sort05()
 # non-power-of-two rows use 05-sort's physical-arena kernel up to 56832 lanes
 # (measured VDMEM capacity; see 05-sort's `L1_NONPOW2_MAX`).
 DEFAULT_MAX_BLOCK_N = _SORT.L1_NONPOW2_MAX
-
 
 # ---------------------------------------------------------------------------
 # Index output: which tensor the kernel writes
@@ -152,8 +150,7 @@ def _index_output(x, out_idx):
         return None, out_idx
     if out_idx is None:
         cand = torch.empty(x.shape, device=x.device, dtype=torch.int64)
-    elif (out_idx.dtype == torch.int64 and out_idx.is_contiguous()
-          and out_idx.device == x.device):
+    elif (out_idx.dtype == torch.int64 and out_idx.is_contiguous() and out_idx.device == x.device):
         cand = out_idx
     else:
         return None, torch.empty(x.shape, device=x.device, dtype=torch.int32)
@@ -173,6 +170,7 @@ def _result(out64, out_idx, idx_out):
 # Kernel entry
 # ---------------------------------------------------------------------------
 
+
 def _row_shape(x):
     """``(row width, row count)`` of a contiguous tensor."""
     if x.ndim < 1:
@@ -185,15 +183,13 @@ def _row_shape(x):
     return n, x.numel() // n
 
 
-def argsort_last_dim(x, descending=False, out_idx=None,
-                     max_block_n=DEFAULT_MAX_BLOCK_N, num_warps=NUM_WARPS):
+def argsort_last_dim(x, descending=False, out_idx=None, max_block_n=DEFAULT_MAX_BLOCK_N, num_warps=NUM_WARPS):
     """Stable argsort along the last dim; returns int64 ``indices``."""
     n, n_seg = _row_shape(x)
     orig_dtype = x.dtype
     if orig_dtype not in SUPPORTED_DTYPES:
-        raise ValueError(
-            f"{orig_dtype} is not supported: the radix rank is a 32-bit "
-            f"operation (use {', '.join(str(d) for d in SUPPORTED_DTYPES)})")
+        raise ValueError(f"{orig_dtype} is not supported: the radix rank is a 32-bit "
+                         f"operation (use {', '.join(str(d) for d in SUPPORTED_DTYPES)})")
     if orig_dtype == torch.bool:
         x = x.view(torch.uint8)
     if num_warps not in (1, 2, 4):
@@ -208,15 +204,13 @@ def argsort_last_dim(x, descending=False, out_idx=None,
     l1_limit = min(max_block_n, _SORT.L1_NONPOW2_MAX)
     if n <= _SORT.L1_POW2_MAX:
         if block_n > max_block_n:
-            raise ValueError(
-                f"N={n} needs BLOCK_N={block_n} > max_block_n={max_block_n}; "
-                f"this is the level-1 (L1-resident, power-of-two extent) path "
-                f"only")
+            raise ValueError(f"N={n} needs BLOCK_N={block_n} > max_block_n={max_block_n}; "
+                             f"this is the level-1 (L1-resident, power-of-two extent) path "
+                             f"only")
     elif n > l1_limit:
-        raise ValueError(
-            f"N={n} exceeds the level-1 non-power-of-two row budget "
-            f"max_block_n={max_block_n} (kernel cap {_SORT.L1_NONPOW2_MAX}); "
-            f"this is the level-1 (L1-resident) path only")
+        raise ValueError(f"N={n} exceeds the level-1 non-power-of-two row budget "
+                         f"max_block_n={max_block_n} (kernel cap {_SORT.L1_NONPOW2_MAX}); "
+                         f"this is the level-1 (L1-resident) path only")
 
     out64, idx_out = _index_output(x, out_idx)
     if n == 1:
@@ -225,11 +219,15 @@ def argsort_last_dim(x, descending=False, out_idx=None,
 
     # EXPORT_VALUE=False is a constexpr, so S3's value store and `_from_key`
     # are not compiled; both output arguments name the index row.
-    grid = (min(_SORT.GRID_SIZE, n_seg),)
+    grid = (min(_SORT.GRID_SIZE, n_seg), )
     if n <= _SORT.L1_POW2_MAX:
         _SORT._sort_l1_radix[grid](
-            x, idx_out, idx_out,
-            n, n_align, n_seg,
+            x,
+            idx_out,
+            idx_out,
+            n,
+            n_align,
+            n_seg,
             BLOCK_N=block_n,
             DESC=descending,
             EXPORT_VALUE=False,
@@ -237,19 +235,24 @@ def argsort_last_dim(x, descending=False, out_idx=None,
             TRIM=trim,
             RADIX_BITS=_SORT.RADIX_BITS,
             NW=num_warps,
-            num_warps=num_warps, num_stages=1,
+            num_warps=num_warps,
+            num_stages=1,
         )
     else:
         _SORT._sort_l1_nonpow2[grid](
-            x, idx_out, idx_out,
-            n, n_seg,
+            x,
+            idx_out,
+            idx_out,
+            n,
+            n_seg,
             NA=n_align,
             DESC=descending,
             EXPORT_VALUE=False,
             PAD_VALUE=_SORT.pad_value_for(orig_dtype, descending),
             RADIX_BITS=_SORT.RADIX_BITS,
             NW=num_warps,
-            num_warps=num_warps, num_stages=1,
+            num_warps=num_warps,
+            num_stages=1,
         )
     return _result(out64, out_idx, idx_out)
 
@@ -287,26 +290,24 @@ VALIDATE_MODES = ["random", "dups", "special"]
 # product): every dtype runs the power-of-two trimmed / constant-length paths,
 # the non-power-of-two path and all three value modes; every remaining shape
 # runs once on float32, plus int8 for the widest row geometry.
-VALIDATE_CASES = (
-    [(dtype, 16, 128, "random") for dtype in VALIDATE_DTYPES]
-    + [(dtype, 16, 512, mode) for dtype in VALIDATE_DTYPES
-       for mode in ("dups", "special")]
-    + [(dtype, 16, 1537, "random") for dtype in VALIDATE_DTYPES]
-    + [(dtype, 16, 32769, "random") for dtype in VALIDATE_DTYPES]
-    + [(torch.float32, rows, cols, "random") for rows, cols in (
-        (1024, 1),
-        (16, 1000),
-        (8, 1024),
-        (4, 4096),
-        (64, 12345),
-        (16, 20000),
-        (2, 16384),
-        (1, 32768),
-        (4, 49152),
-        (2, 56832),
-    )]
-    + [(torch.int8, 4, 49152, "random")]
-)
+VALIDATE_CASES = ([(dtype, 16, 128, "random")
+                   for dtype in VALIDATE_DTYPES] + [(dtype, 16, 512, mode)
+                                                    for dtype in VALIDATE_DTYPES
+                                                    for mode in ("dups", "special")] + [(dtype, 16, 1537, "random")
+                                                                                        for dtype in VALIDATE_DTYPES] +
+                  [(dtype, 16, 32769, "random")
+                   for dtype in VALIDATE_DTYPES] + [(torch.float32, rows, cols, "random") for rows, cols in (
+                       (1024, 1),
+                       (16, 1000),
+                       (8, 1024),
+                       (4, 4096),
+                       (64, 12345),
+                       (16, 20000),
+                       (2, 16384),
+                       (1, 32768),
+                       (4, 49152),
+                       (2, 56832),
+                   )] + [(torch.int8, 4, 49152, "random")])
 # Small smoke set for the aggregate raw/tops runner.
 QUICK_CASES = [
     (torch.float32, 16, 128, "random"),
@@ -328,8 +329,7 @@ def _make_input(rows, cols, dtype, mode):
         if dtype.is_floating_point:
             return torch.randn((rows, cols), device=DEVICE, dtype=dtype)
         info = torch.iinfo(dtype)
-        return torch.randint(info.min, info.max, (rows, cols),
-                             device=DEVICE, dtype=dtype)
+        return torch.randint(info.min, info.max, (rows, cols), device=DEVICE, dtype=dtype)
     if mode == "dups":
         base = torch.randint(0, 4, (rows, cols), device=DEVICE)
         x = (base * 0.5).to(dtype) if dtype.is_floating_point else base.to(dtype)
@@ -355,8 +355,7 @@ def _make_input(rows, cols, dtype, mode):
                 x[i % rows, i % cols] = v
             return x
         info = torch.iinfo(dtype)
-        x = torch.randint(info.min, info.max, (rows, cols),
-                          device=DEVICE, dtype=dtype)
+        x = torch.randint(info.min, info.max, (rows, cols), device=DEVICE, dtype=dtype)
         x[0, 0] = info.min
         if cols > 1:
             x[0, 1] = info.max
@@ -374,9 +373,8 @@ def _assert_bits_equal(got, ref, tag):
         raise AssertionError(f"{tag}: shape mismatch {got.shape} vs {ref.shape}")
     if not torch.equal(got, ref):
         bad = (got != ref).nonzero()
-        raise AssertionError(
-            f"{tag}: {bad.shape[0]}/{got.numel()} elements differ, "
-            f"first at {bad[0].tolist() if bad.numel() else '?'}")
+        raise AssertionError(f"{tag}: {bad.shape[0]}/{got.numel()} elements differ, "
+                             f"first at {bad[0].tolist() if bad.numel() else '?'}")
 
 
 def _check_argsort(x, idx, descending, tag):
@@ -392,31 +390,25 @@ def _check_argsort(x, idx, descending, tag):
     ref_v, ref_i = torch.sort(xc, dim=-1, descending=descending, stable=True)
     if not torch.equal(ic, ref_i.long()):
         bad = (ic != ref_i.long()).nonzero()
-        raise AssertionError(
-            f"{tag}: {bad.shape[0]}/{ic.numel()} indices differ, "
-            f"first at {bad[0].tolist() if bad.numel() else '?'}")
+        raise AssertionError(f"{tag}: {bad.shape[0]}/{ic.numel()} indices differ, "
+                             f"first at {bad[0].tolist() if bad.numel() else '?'}")
 
     # The gathered values must be the sorted values, bit-exact (NaN / +-0).
     # Gather the *bit view*: this torch build's CPU bf16 gather canonicalizes
     # NaN payloads (0x7fff -> 0xffff), while an integer gather is a pure copy.
     if xc.dtype.is_floating_point:
-        _assert_bits_equal(_bits(xc).gather(-1, ic), _bits(ref_v),
-                           f"gather {tag}")
+        _assert_bits_equal(_bits(xc).gather(-1, ic), _bits(ref_v), f"gather {tag}")
     else:
         _assert_bits_equal(xc.gather(-1, ic), ref_v, f"gather {tag}")
 
 
-def validate(descending=False, quick=False, num_warps=NUM_WARPS,
-             max_block_n=DEFAULT_MAX_BLOCK_N):
+def validate(descending=False, quick=False, num_warps=NUM_WARPS, max_block_n=DEFAULT_MAX_BLOCK_N):
     selected = QUICK_CASES if quick else VALIDATE_CASES
     total = 0
     for dtype, rows, cols, mode in selected:
         x = _make_input(rows, cols, dtype, mode)
-        idx = argsort_last_dim(x, descending=descending,
-                               max_block_n=max_block_n,
-                               num_warps=num_warps)
-        _check_argsort(x, idx, descending,
-                       f"{dtype} {rows}x{cols}/{mode} "
+        idx = argsort_last_dim(x, descending=descending, max_block_n=max_block_n, num_warps=num_warps)
+        _check_argsort(x, idx, descending, f"{dtype} {rows}x{cols}/{mode} "
                        f"desc={descending} nw={num_warps}")
         total += 1
         print(f"  PASS  {str(dtype):>16}  {rows:5d}x{cols:<6d} "
@@ -429,16 +421,13 @@ def validate(descending=False, quick=False, num_warps=NUM_WARPS,
 # Entry point
 # ---------------------------------------------------------------------------
 
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--validate", action="store_true",
-                        help="run the correctness matrix (used by CI)")
-    parser.add_argument("--quick", action="store_true",
-                        help="reduced correctness matrix")
-    parser.add_argument("--descending", action="store_true",
-                        help="descending order (default ascending)")
-    parser.add_argument("--num-warps", type=int, default=NUM_WARPS,
-                        choices=[1, 2, 4],
+    parser.add_argument("--validate", action="store_true", help="run the correctness matrix (used by CI)")
+    parser.add_argument("--quick", action="store_true", help="reduced correctness matrix")
+    parser.add_argument("--descending", action="store_true", help="descending order (default ascending)")
+    parser.add_argument("--num-warps", type=int, default=NUM_WARPS, choices=[1, 2, 4],
                         help="sub-threads per CTA (default 1)")
     args = parser.parse_args(argv)
 
@@ -449,8 +438,7 @@ def main(argv=None):
         args.quick = True
 
     print(f"== validate (quick={args.quick}, descending={args.descending}) ==")
-    validate(descending=args.descending, quick=args.quick,
-             num_warps=args.num_warps)
+    validate(descending=args.descending, quick=args.quick, num_warps=args.num_warps)
     return 0
 
 

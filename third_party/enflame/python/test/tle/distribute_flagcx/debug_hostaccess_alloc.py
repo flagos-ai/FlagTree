@@ -46,8 +46,7 @@ def main():
 
     nbytes = N * 4
     tops = ctypes.CDLL("/opt/tops/lib/libtopsrt.so.1")
-    tops.topsExtMallocWithFlags.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t,
-                                            ctypes.c_uint]
+    tops.topsExtMallocWithFlags.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint]
     tops.topsExtMallocWithFlags.restype = ctypes.c_int
     buf = ctypes.c_void_p(0)
     status = tops.topsExtMallocWithFlags(ctypes.byref(buf), nbytes, TOPS_MALLOC_HOST_ACCESSIBLE)
@@ -55,11 +54,10 @@ def main():
     if status != 0 or not buf.value:
         raise SystemExit("allocation failed")
 
-    fill_kernel[(1,)](buf.value, float(rank * 1000), n=N, num_ctas=1, num_warps=1)
+    fill_kernel[(1, )](buf.value, float(rank * 1000), n=N, num_ctas=1, num_warps=1)
     synchronize()
 
-    win = comm.flagcx.flagcxCommWindowRegister(comm.comm, buf.value, nbytes,
-                                               comm.FLAGCX_WIN_COLL_SYMMETRIC)
+    win = comm.flagcx.flagcxCommWindowRegister(comm.comm, buf.value, nbytes, comm.FLAGCX_WIN_COLL_SYMMETRIC)
     print(f"[Rank {rank}] window registered", flush=True)
     reqs = comm.flagcxDevCommRequirements()
     dev_comm = comm.flagcx.flagcxDevCommCreate(comm.comm, reqs)
@@ -73,7 +71,7 @@ def main():
     peer = (local_rank + 1) % dist.get_world_size()
     out = torch.zeros(1, dtype=torch.float32, device=DEVICE)
     dist.barrier()
-    read_remote_kernel[(1,)](out, device_dptr=ctx, mesh=MESH, peer=peer, num_ctas=1, num_warps=4)
+    read_remote_kernel[(1, )](out, device_dptr=ctx, mesh=MESH, peer=peer, num_ctas=1, num_warps=4)
     synchronize()
     expected = peer * 1000
     print(f"[Rank {rank}] peer={peer} loaded={out.item()} expected={expected}", flush=True)

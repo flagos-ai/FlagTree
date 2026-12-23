@@ -10,9 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include <tops_runtime.h>
 #include <efshmem.h>
 #include <efshmemx.h>
+#include <tops_runtime.h>
 
 #undef TOPS_CHECK
 #define TOPS_CHECK(stmt)                                                       \
@@ -35,8 +35,8 @@ extern "C" void simple_shift_before_launch(int *mype, int *npes, int **dst,
   // also packs several PEs onto a single GCU, where mype is not a device index
   // (topsSetDevice(1) on a one-GCU box fails with "device index is out of
   // range"). The device is selected by the caller: torch.gcu.set_device() in
-  // Python, topsSetDevice() in the efshmem host shim, and efshmemi_common_init()
-  // does its own mype_node/npes_per_gpu based selection.
+  // Python, topsSetDevice() in the efshmem host shim, and
+  // efshmemi_common_init() does its own mype_node/npes_per_gpu based selection.
 
   // Symmetric allocation: the destination has to live in efshmem memory for
   // efshmem_int_p to reach it from the peer.

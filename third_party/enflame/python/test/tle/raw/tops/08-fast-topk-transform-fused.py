@@ -68,24 +68,24 @@ DEVICE = triton.runtime.driver.active.get_active_torch_device()
 _TOPS = Path(__file__).with_name("08-fast-topk-transform-fused.tops")
 
 # ---- operator constants ---------------------------------------------------
-TOPK = 2048           # k is the compile-time TOK, as in the id3 production op
+TOPK = 2048  # k is the compile-time TOK, as in the id3 production op
 DTYPE = torch.float32
 
 # ---- kernel configuration (production defaults) ---------------------------
-NPROG = 48            # grid: 2 hardware threads per SIP on 24 SIPs
+NPROG = 48  # grid: 2 hardware threads per SIP on 24 SIPs
 # Rows per program per persistent step.  This is an algorithmic row-tile width,
 # not a warp count: the outer loop below only knows "ROW_TILE rows", while
 # TLE-Raw owns the row-ticket -> sub-thread mapping and all per-sub-thread slots.
 # Current form is one row per worker; raw rejects any other split via
 # `nsub == threadDim.x`, so ROW_TILE also has to be the launch worker count.
 ROW_TILE = 4
-BIAS = 300000         # key-space margin of the cross-row pivot pipe; it is the
-                      # fallback for "BIAS_ELEMS (128) candidates" before spacing
-                      # is learned -- raw derives the spacing guess as
-                      # bias / BIAS_ELEMS, so keep the two in sync.
-SAMPLE_S = tl.constexpr(1024)   # cold-start sample window (cap on the sample size)
+BIAS = 300000  # key-space margin of the cross-row pivot pipe; it is the
+# fallback for "BIAS_ELEMS (128) candidates" before spacing
+# is learned -- raw derives the spacing guess as
+# bias / BIAS_ELEMS, so keep the two in sync.
+SAMPLE_S = tl.constexpr(1024)  # cold-start sample window (cap on the sample size)
 CAP = 11 * TOPK // 4  # candidate buffer capacity: tight pivot gives cnt = k + O(100)
-BAND = 2048           # boundary band per sub-thread
+BAND = 2048  # boundary band per sub-thread
 # The sample is keyified into the *key region* as scratch, and each sub-thread
 # owns only CAP slots here. Enforce the real invariant: SAMPLE_S > CAP would run
 # past this sub-thread's slice.
@@ -119,9 +119,11 @@ assert _VDMEM_BYTES <= 448 * 1024, _VDMEM_BYTES
 # prefill cu lookup) lives in TLE-Struct.
 # ---------------------------------------------------------------------------
 def _entry(extern_func_name):
+
     @dialect(name="tops", file=_TOPS, extern_func_name=extern_func_name, deferred=True)
     def _region(*args, **kwargs):
         ...
+
     return _region
 
 
@@ -133,47 +135,38 @@ _E_STAGE2 = _entry("fttf_row_raw_stage2")
 # through it only as the raw-side operand/row-slot self-check.  The kernel body
 # never names a warp count or a sub-thread id.
 @triton.jit
-def _fttf_kernel(score, lengths, row_starts, src, dst, cu,
-                 batch, stride_score, stride_src,
-                 prefill_bs, has_row_starts,
-                 K_: tl.constexpr, CAP_: tl.constexpr, NPROG_: tl.constexpr,
-                 ROW_TILE_: tl.constexpr, BAND_: tl.constexpr, BIAS_: tl.constexpr,
-                 STATE_: tl.constexpr, SEQ_MODE: tl.constexpr,
+def _fttf_kernel(score, lengths, row_starts, src, dst, cu, batch, stride_score, stride_src, prefill_bs, has_row_starts,
+                 K_: tl.constexpr, CAP_: tl.constexpr, NPROG_: tl.constexpr, ROW_TILE_: tl.constexpr,
+                 BAND_: tl.constexpr, BIAS_: tl.constexpr, STATE_: tl.constexpr, SEQ_MODE: tl.constexpr,
                  SEQ_STEPS: tl.constexpr):
     pid = tl.program_id(0)
 
-    key_buf = tle.gpu.alloc((ROW_TILE_ * CAP_,), dtype=tl.int32,
-                            scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    idx_buf = tle.gpu.alloc((ROW_TILE_ * CAP_,), dtype=tl.int32,
-                            scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    band_buf = tle.gpu.alloc((ROW_TILE_ * BAND_,), dtype=tl.int32,
-                             scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    key_ptr = tle.gpu.local_ptr(key_buf, (0,))
-    idx_ptr = tle.gpu.local_ptr(idx_buf, (0,))
-    band_ptr = tle.gpu.local_ptr(band_buf, (0,))
+    key_buf = tle.gpu.alloc((ROW_TILE_ * CAP_, ), dtype=tl.int32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    idx_buf = tle.gpu.alloc((ROW_TILE_ * CAP_, ), dtype=tl.int32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    band_buf = tle.gpu.alloc((ROW_TILE_ * BAND_, ), dtype=tl.int32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    key_ptr = tle.gpu.local_ptr(key_buf, (0, ))
+    idx_ptr = tle.gpu.local_ptr(idx_buf, (0, ))
+    band_ptr = tle.gpu.local_ptr(band_buf, (0, ))
     # Argument order must match FTTF_RAW_SIG in the .tops, literally.  Grid and
     # seq constants are not passed: `cu` / `prefill_bs` are Struct-side
     # knowledge; the final `nsub` operand is only raw's self-check/row-slot
     # count and is fed `ROW_TILE`, not a launch warp property.
-    args = [score, src, dst, key_ptr, idx_ptr, band_ptr,
-            batch, stride_score, stride_src,
-            tl.full([], K_, tl.int32),
-            tl.full([], CAP_, tl.int32),
-            tl.full([], BAND_, tl.int32),
-            tl.full([], BIAS_, tl.int32),
-            tl.full([], SAMPLE_S, tl.int32)]
+    args = [
+        score, src, dst, key_ptr, idx_ptr, band_ptr, batch, stride_score, stride_src,
+        tl.full([], K_, tl.int32),
+        tl.full([], CAP_, tl.int32),
+        tl.full([], BAND_, tl.int32),
+        tl.full([], BIAS_, tl.int32),
+        tl.full([], SAMPLE_S, tl.int32)
+    ]
 
-    state_buf = tle.gpu.alloc((ROW_TILE_ * STATE_,), dtype=tl.int32,
-                              scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    flag_buf = tle.gpu.alloc((ROW_TILE_,), dtype=tl.int32,
-                             scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    u_buf = tle.gpu.alloc((ROW_TILE_,), dtype=tl.int32,
-                          scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    state_buf = tle.gpu.alloc((ROW_TILE_ * STATE_, ), dtype=tl.int32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    flag_buf = tle.gpu.alloc((ROW_TILE_, ), dtype=tl.int32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    u_buf = tle.gpu.alloc((ROW_TILE_, ), dtype=tl.int32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
 
-    state_ptr = tle.gpu.local_ptr(
-        state_buf, (tl.arange(0, ROW_TILE_ * STATE_),))
-    flag_ptr = tle.gpu.local_ptr(flag_buf, (tl.arange(0, ROW_TILE_),))
-    u_ptr = tle.gpu.local_ptr(u_buf, (tl.arange(0, ROW_TILE_),))
+    state_ptr = tle.gpu.local_ptr(state_buf, (tl.arange(0, ROW_TILE_ * STATE_), ))
+    flag_ptr = tle.gpu.local_ptr(flag_buf, (tl.arange(0, ROW_TILE_), ))
+    u_ptr = tle.gpu.local_ptr(u_buf, (tl.arange(0, ROW_TILE_), ))
 
     # One row tile per persistent step.  The (ROW_TILE,) rank-1 tile is a
     # row-level value; TLE-Raw receives its natural per-sub-thread slice and
@@ -186,8 +179,7 @@ def _fttf_kernel(score, lengths, row_starts, src, dst, cu,
         live = b_vec < batch
 
         n_vec = tl.load(lengths + b_vec, mask=live, other=1)
-        row_start_vec = tl.load(
-            row_starts + b_vec, mask=live & (has_row_starts == 1), other=0)
+        row_start_vec = tl.load(row_starts + b_vec, mask=live & (has_row_starts == 1), other=0)
         # ---- row -> src sequence: pure data flow, kept in TLE-Struct ----
         # decode: seq = b; prefill_bs == 1: seq = 0; otherwise the row lives in
         # segment c with cu[c] <= b < cu[c+1] (cu is non-decreasing).
@@ -210,15 +202,20 @@ def _fttf_kernel(score, lengths, row_starts, src, dst, cu,
             seq_vec = tl.where(b_vec < nxt, lo, 0)
         seq_vec = tl.where(live, seq_vec, 0)
         has_state = (t > 0).to(tl.int32)
-        extra = [has_state, state_ptr, b_vec, n_vec, row_start_vec, seq_vec, flag_ptr, u_buf,
-                 tl.full([], ROW_TILE_, tl.int32)]
+        extra = [
+            has_state, state_ptr, b_vec, n_vec, row_start_vec, seq_vec, flag_ptr, u_buf,
+            tl.full([], ROW_TILE_, tl.int32)
+        ]
         tle_raw.call(_E_STAGE1, args + extra, output_indices=[3])
         # Read stage-1's u* back from the real DSM slot as a (ROW_TILE,) row
         # tile.  Measured -0.05% vs the raw->raw pointer channel.
         uval = tl.load(u_ptr)
-        extra2 = [has_state, state_ptr, b_vec, n_vec, row_start_vec, seq_vec, flag_ptr, uval,
-                  tl.full([], ROW_TILE_, tl.int32)]
+        extra2 = [
+            has_state, state_ptr, b_vec, n_vec, row_start_vec, seq_vec, flag_ptr, uval,
+            tl.full([], ROW_TILE_, tl.int32)
+        ]
         tle_raw.call(_E_STAGE2, args + extra2, output_indices=[])
+
 
 # ---------------------------------------------------------------------------
 # host side
@@ -235,13 +232,29 @@ def run(score, lengths, dst, src, cu, row_starts=None):
     seq_mode = 0 if is_decode else (1 if prefill_bs == 1 else 2)
     # trace-time step count for the cu bisection (SEQ_MODE 2 only)
     seq_steps = max(1, (prefill_bs - 1).bit_length())
-    _fttf_kernel[(NPROG,)](
-        score, lengths, rs, src, dst, cu,
-        batch, int(score.stride(0)), int(src.stride(0)),
-        prefill_bs, int(has_row_starts),
-        K_=TOPK, CAP_=CAP, NPROG_=NPROG, ROW_TILE_=ROW_TILE, BAND_=BAND, BIAS_=BIAS,
-        STATE_=STATE, SEQ_MODE=seq_mode, SEQ_STEPS=seq_steps,
-        num_warps=ROW_TILE, num_stages=1,
+    _fttf_kernel[(NPROG, )](
+        score,
+        lengths,
+        rs,
+        src,
+        dst,
+        cu,
+        batch,
+        int(score.stride(0)),
+        int(src.stride(0)),
+        prefill_bs,
+        int(has_row_starts),
+        K_=TOPK,
+        CAP_=CAP,
+        NPROG_=NPROG,
+        ROW_TILE_=ROW_TILE,
+        BAND_=BAND,
+        BIAS_=BIAS,
+        STATE_=STATE,
+        SEQ_MODE=seq_mode,
+        SEQ_STEPS=seq_steps,
+        num_warps=ROW_TILE,
+        num_stages=1,
     )
     return dst
 
@@ -268,42 +281,35 @@ def _make_cu(batch, prefill_bs, g):
     """Uneven split of [0, batch) into ``prefill_bs`` segments."""
     if prefill_bs == batch:
         return torch.arange(0, batch + 1, dtype=torch.int32)
-    seg = torch.full((prefill_bs,), batch // prefill_bs, dtype=torch.int64)
-    seg[: batch % prefill_bs] += 1
-    return torch.cat([torch.zeros(1, dtype=torch.int32),
-                      seg.cumsum(0).to(torch.int32)])
+    seg = torch.full((prefill_bs, ), batch // prefill_bs, dtype=torch.int64)
+    seg[:batch % prefill_bs] += 1
+    return torch.cat([torch.zeros(1, dtype=torch.int32), seg.cumsum(0).to(torch.int32)])
 
 
-def _make_case(batch, cols, prefill_bs, has_row_starts, seed, *,
-               mixed_lengths=False, noncompact_src=False,
+def _make_case(batch, cols, prefill_bs, has_row_starts, seed, *, mixed_lengths=False, noncompact_src=False,
                noncompact_score=False, with_zero_length=False):
     """Same construction as the op_helper builder; dst preset to 777777."""
     g = torch.Generator(device="cpu").manual_seed(seed)
     rs_pad = 2048 if has_row_starts else 0
-    score_alloc = torch.randn(
-        batch, cols + rs_pad + (17 if noncompact_score else 0),
-        generator=g, dtype=torch.float32)
+    score_alloc = torch.randn(batch, cols + rs_pad + (17 if noncompact_score else 0), generator=g, dtype=torch.float32)
     # row stride may exceed cols on purpose
     score = score_alloc[:, :cols]
     if not noncompact_score and not rs_pad:
         score = score.contiguous()
 
     if mixed_lengths:
-        lengths = torch.randint(1, cols - rs_pad + 1, (batch,), generator=g,
-                                dtype=torch.int64)
-        lengths[::2] = torch.randint(1, 2049, ((batch + 1) // 2,), generator=g,
-                                     dtype=torch.int64)
+        lengths = torch.randint(1, cols - rs_pad + 1, (batch, ), generator=g, dtype=torch.int64)
+        lengths[::2] = torch.randint(1, 2049, ((batch + 1) // 2, ), generator=g, dtype=torch.int64)
         if with_zero_length and batch >= 4:
             lengths[0] = 0
             lengths[3] = 0
         lengths = lengths.to(torch.int32)
     else:
-        lengths = torch.full((batch,), cols - rs_pad, dtype=torch.int32)
+        lengths = torch.full((batch, ), cols - rs_pad, dtype=torch.int32)
 
     row_starts = None
     if has_row_starts:
-        row_starts = torch.randint(0, rs_pad + 1, (batch,), generator=g,
-                                   dtype=torch.int32)
+        row_starts = torch.randint(0, rs_pad + 1, (batch, ), generator=g, dtype=torch.int32)
 
     cu_seqlens_q = _make_cu(batch, prefill_bs, g)
 
@@ -312,10 +318,9 @@ def _make_case(batch, cols, prefill_bs, has_row_starts, seed, *,
     pool = W * 4
     perm = torch.randperm(pool, generator=g)[:W].to(torch.int32)
     if noncompact_src:
-        src_alloc = torch.randint(-1, pool, (prefill_bs, W + 33), generator=g,
-                                  dtype=torch.int32)
+        src_alloc = torch.randint(-1, pool, (prefill_bs, W + 33), generator=g, dtype=torch.int32)
         src_alloc[:, :W] = perm.unsqueeze(0)
-        src = src_alloc[:, :W]             # row stride W+33, stride(1) == 1
+        src = src_alloc[:, :W]  # row stride W+33, stride(1) == 1
     else:
         src = perm.unsqueeze(0).expand(prefill_bs, W).contiguous()
 
@@ -332,29 +337,27 @@ def _make_case(batch, cols, prefill_bs, has_row_starts, seed, *,
 def _make_user_case(tag, seed):
     """The five 2026-11-13 user shapes (src width W = max(lengths) < k)."""
     g = torch.Generator(device="cpu").manual_seed(seed)
-    if tag == "A":      # (4, 100)
+    if tag == "A":  # (4, 100)
         score = torch.randn(4, 100, generator=g)
         lengths = torch.tensor([100, 64, 33, 1], dtype=torch.int32)
         src = torch.randint(0, 1000, (4, 100), generator=g, dtype=torch.int32)
         cu = torch.tensor([0, 1, 2, 3, 4], dtype=torch.int32)
-    elif tag == "B":    # (2, 512)
+    elif tag == "B":  # (2, 512)
         score = torch.randn(2, 512, generator=g)
         lengths = torch.tensor([512, 300], dtype=torch.int32)
         src = torch.randint(0, 1000, (2, 512), generator=g, dtype=torch.int32)
         cu = torch.tensor([0, 1, 2], dtype=torch.int32)
-    elif tag == "C":    # (3, 1500)
+    elif tag == "C":  # (3, 1500)
         score = torch.randn(3, 1500, generator=g)
         lengths = torch.tensor([1500, 900, 40], dtype=torch.int32)
-        src = torch.randint(0, 100000, (3, 1500),
-                            generator=g, dtype=torch.int32)
+        src = torch.randint(0, 100000, (3, 1500), generator=g, dtype=torch.int32)
         cu = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
-    elif tag == "D":    # (200, 2048), pb=2 -> prefill (pfn) branch
+    elif tag == "D":  # (200, 2048), pb=2 -> prefill (pfn) branch
         score = torch.randn(200, 2048, generator=g)
-        lengths = torch.randint(1, 101, (200,), generator=g,
-                                dtype=torch.int64).to(torch.int32)
+        lengths = torch.randint(1, 101, (200, ), generator=g, dtype=torch.int64).to(torch.int32)
         src = torch.randint(0, 1000, (2, 100), generator=g, dtype=torch.int32)
         cu = torch.tensor([0, 100, 200], dtype=torch.int32)
-    elif tag == "E":    # (1, 2048), src only (1, 1)
+    elif tag == "E":  # (1, 2048), src only (1, 1)
         score = torch.randn(1, 2048, generator=g)
         lengths = torch.tensor([1], dtype=torch.int32)
         src = torch.randint(0, 1000, (1, 1), generator=g, dtype=torch.int32)
@@ -364,8 +367,7 @@ def _make_user_case(tag, seed):
     return {
         "score": score,
         "lengths": lengths,
-        "dst_page_table": torch.full((score.size(0), TOPK), 777777,
-                                     dtype=torch.int32),
+        "dst_page_table": torch.full((score.size(0), TOPK), 777777, dtype=torch.int32),
         "src_page_table": src,
         "cu_seqlens_q": cu,
         "row_starts": None,
@@ -374,8 +376,7 @@ def _make_user_case(tag, seed):
 
 # 22 OpTrace perf targets (2026-11-18): prefill causal, n covers the naive,
 # cached (<= 32768) and streaming (> 32768) paths.
-_OPTRACE_22 = ([(4096, 4096 + 4096 * i) for i in range(21)]
-               + [(3246, 89262)])
+_OPTRACE_22 = ([(4096, 4096 + 4096 * i) for i in range(21)] + [(3246, 89262)])
 
 
 def _make_optrace_case(rows, cols, seed):
@@ -417,18 +418,13 @@ def _case_builders():
         ("idx7", lambda: _make_case(512, 32768, 64, True, 20261101)),
         ("idx8", lambda: _make_case(512, 32768, 512, False, 20261102)),
         ("idx9", lambda: _make_case(256, 8192, 8, False, 20261103)),
-        ("idx10", lambda: _make_case(64, 16384, 12, True, 20261104,
-                                     mixed_lengths=True,
-                                     with_zero_length=True)),
-        ("idx11", lambda: _make_case(32, 8192, 8, True, 20261105,
-                                     noncompact_src=True,
-                                     noncompact_score=True)),
+        ("idx10", lambda: _make_case(64, 16384, 12, True, 20261104, mixed_lengths=True, with_zero_length=True)),
+        ("idx11", lambda: _make_case(32, 8192, 8, True, 20261105, noncompact_src=True, noncompact_score=True)),
         ("idx12", lambda: _make_case(1, 4096, 1, True, 20261106)),
     ]
     for tag, (rows, cols) in enumerate(_OPTRACE_22, start=1):
-        b.append((f"idx{tag + 12}",
-                  lambda rows=rows, cols=cols, tag=tag:
-                  _make_optrace_case(rows, cols, 20261118 + tag)))
+        b.append(
+            (f"idx{tag + 12}", lambda rows=rows, cols=cols, tag=tag: _make_optrace_case(rows, cols, 20261118 + tag)))
     # Non-perf adversarial case: all-equal scores + n > CAP keep the normal
     # entry on the exact-fallback path (stage-2 and emit_row_direct tie order).
     b.append(("idx35", lambda: _make_tie_case(64, 8192, 20261203)))
@@ -445,10 +441,7 @@ _PERF_CASES = ["idx1"] + [f"idx{i}" for i in range(13, 35)]
 # 4096-wide OpTrace steps repeat the same paths with only a width increment,
 # so they stay available through --cases / --benchmark without lengthening
 # --validate.
-_VALIDATE_CASES = (
-    ["idx1"] + [f"idx{i}" for i in range(2, 13)]
-    + ["idx13", "idx20", "idx21", "idx34", "idx35"]
-)
+_VALIDATE_CASES = (["idx1"] + [f"idx{i}" for i in range(2, 13)] + ["idx13", "idx20", "idx21", "idx34", "idx35"])
 # bare run (aggregate runner: 300 s per script) = small smoke set covering the
 # streaming perf target, a user shape, a small regression case and the
 # adversarial exact-fallback case.
@@ -498,8 +491,7 @@ def reference(case):
         seq_of_row = list(range(batch))
     else:
         rows = torch.arange(batch, dtype=torch.int64)
-        seq_of_row = (torch.searchsorted(cu.to(torch.int64), rows,
-                                         right=True) - 1).tolist()
+        seq_of_row = (torch.searchsorted(cu.to(torch.int64), rows, right=True) - 1).tolist()
 
     out = torch.full((batch, k), -1, dtype=torch.int32)
     for i in range(batch):
@@ -525,15 +517,14 @@ def _to_device(case):
 
 
 def _launch_args(dev):
-    return (dev["score"], dev["lengths"], dev["dst"], dev["src"], dev["cu"],
-            dev["rs"])
+    return (dev["score"], dev["lengths"], dev["dst"], dev["src"], dev["cu"], dev["rs"])
 
 
 def check_case(name):
     case = _CASE_BUILDERS[name]()
     want = reference(case)
     dev = _to_device(case)
-    del case                       # free the host score before the launch
+    del case  # free the host score before the launch
     out = run(*_launch_args(dev))
     _sync()
     got = out.cpu()
@@ -578,7 +569,7 @@ _BASELINE_CSV = _GCU_TLE_DIR / "data" / "baseline_fttf-row-raw.csv"
 # >=1.5x, not a few percent of machine noise.
 _BENCH_REGRESSION = 0.60
 _CSV_FIELDS = ("case", "dtype", "rows", "cols")
-_CSV_COLUMNS = _CSV_FIELDS + ("FTTF-Raw (ms)",)
+_CSV_COLUMNS = _CSV_FIELDS + ("FTTF-Raw (ms)", )
 
 
 def bench_case(name):
@@ -592,8 +583,7 @@ def bench_case(name):
     _sync()
     # `min` (not the default mean): the maxes seen on this box come from host
     # interference, not the kernel, and the gate is an absolute-ms comparison.
-    ms = triton.testing.do_bench(lambda: run(*a),
-                                 warmup=25, rep=100, return_mode="min")
+    ms = triton.testing.do_bench(lambda: run(*a), warmup=25, rep=100, return_mode="min")
     gbs = (rows * cols * 4 + rows * TOPK * 4) / (ms * 1e-3) / 1e9
     print(f"  {name:<6} {rows:5d}x{cols:<6d} {ms * 1e3:9.1f} us "
           f"({gbs:6.0f} GB/s in+out)")
@@ -658,9 +648,10 @@ def run_benchmark(update_baseline=False, cases=None):
     rows = []
     for name in cases:
         ms, (r, c) = bench_case(name)
-        rows.append({"case": name, "dtype": str(DTYPE).replace("torch.", ""),
-                     "rows": r, "cols": c,
-                     "FTTF-Raw (ms)": f"{float(ms):.6f}"})
+        rows.append({
+            "case": name, "dtype": str(DTYPE).replace("torch.", ""), "rows": r, "cols": c, "FTTF-Raw (ms)":
+            f"{float(ms):.6f}"
+        })
     _write_csv(_BENCH_CSV, rows)
     print(f"\nwrote {_BENCH_CSV}")
 
@@ -678,15 +669,13 @@ def run_benchmark(update_baseline=False, cases=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--validate", action="store_true",
-                        help="functional check over the id3 case ledger (CI)")
+    parser.add_argument("--validate", action="store_true", help="functional check over the id3 case ledger (CI)")
     parser.add_argument("--benchmark", action="store_true",
                         help="timing table + CSV gate vs data/baseline_fttf-row-raw.csv")
     parser.add_argument("--update-baseline", action="store_true",
                         help="with --benchmark: write the measured CSV as the new "
-                             "baseline instead of comparing")
-    parser.add_argument("--cases", nargs="+", metavar="NAME",
-                        help=f"restrict to these case names ({_CASE_ORDER[0]}.."
+                        "baseline instead of comparing")
+    parser.add_argument("--cases", nargs="+", metavar="NAME", help=f"restrict to these case names ({_CASE_ORDER[0]}.."
                         f"{_CASE_ORDER[-1]})")
     args = parser.parse_args(argv)
     if args.update_baseline and not args.benchmark:
@@ -700,8 +689,7 @@ def main(argv=None):
             parser.error(f"unknown case(s): {', '.join(unknown)}")
 
     if args.benchmark:
-        cases = [n for n in _PERF_CASES
-                 if args.cases is None or n in args.cases]
+        cases = [n for n in _PERF_CASES if args.cases is None or n in args.cases]
         if not cases:
             parser.error("no performance cases selected; choose from "
                          f"{', '.join(_PERF_CASES)}")

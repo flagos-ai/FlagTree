@@ -54,9 +54,10 @@ def main():
     print(f"[Rank {rank}] ipcDevPeerPtrs=0x{ipc:x} window=0x{window:x}", flush=True)
 
     impl = u64(window)
-    print(f"[Rank {rank}] ecclWindow=0x{impl:x} winHost=0x{u64(impl):x} "
-          f"lsaFlatBase=0x{u64(impl + 8):x} lsaRank={u32(impl + 16)} "
-          f"worldRank={u32(impl + 20)} stride4G=0x{u32(impl + 24):x}", flush=True)
+    print(
+        f"[Rank {rank}] ecclWindow=0x{impl:x} winHost=0x{u64(impl):x} "
+        f"lsaFlatBase=0x{u64(impl + 8):x} lsaRank={u32(impl + 16)} "
+        f"worldRank={u32(impl + 20)} stride4G=0x{u32(impl + 24):x}", flush=True)
 
     tle.cleanup_communicator()
 

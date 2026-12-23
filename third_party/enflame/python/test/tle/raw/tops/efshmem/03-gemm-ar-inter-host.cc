@@ -1,5 +1,6 @@
 // Copyright 2026 Enflame. All Rights Reserved.
-// TLE-Raw TOPS Backend: efshmem GEMM all-reduce (inter-node variant) -- host side.
+// TLE-Raw TOPS Backend: efshmem GEMM all-reduce (inter-node variant) -- host
+// side.
 //
 // Only allocation is needed here: the all-reduce traffic is symmetric-addressed
 // device RMA, so no `efshmem_ptr` peer table is involved (that one is
@@ -13,9 +14,9 @@
 #include <efshmemx.h>
 #include <tops_runtime.h>
 
-extern "C" int ar_inter_workspace_create(int elements_per_rank, int element_size,
-                                         int npes, void **slots,
-                                         uint64_t **signals) {
+extern "C" int ar_inter_workspace_create(int elements_per_rank,
+                                         int element_size, int npes,
+                                         void **slots, uint64_t **signals) {
   if (elements_per_rank <= 0 || element_size <= 0 || npes <= 0 ||
       slots == nullptr || signals == nullptr) {
     return -1;

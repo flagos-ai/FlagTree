@@ -28,23 +28,18 @@ import triton.experimental.tle.language as tle
 os.environ.setdefault("TRITON_ALWAYS_COMPILE", "1")
 
 from _non_pow2_helpers import (  # noqa: E402
-    L2,
-    _device_guard,
-    assert_exact as _assert_exact,
-    stage_ir as _stage_ir,
+    L2, _device_guard, assert_exact as _assert_exact, stage_ir as _stage_ir,
 )
-
 
 # ---------------------------------------------------------------------------
 # GEMM: non-pow2 M/N, masked tail tile, explicit-layout arena.
 # ---------------------------------------------------------------------------
 
+
 @triton.jit
-def _gemm_non_pow2_kernel(a_ptr, b_ptr, c_ptr,
-                          M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
-                          BM: tl.constexpr, BN: tl.constexpr):
-    arena_a = tle.gpu.alloc([M, K], tl.float32, layout=L2,
-                            scope=tle.gpu.smem, nv_mma_shared_layout=False)
+def _gemm_non_pow2_kernel(a_ptr, b_ptr, c_ptr, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, BM: tl.constexpr,
+                          BN: tl.constexpr):
+    arena_a = tle.gpu.alloc([M, K], tl.float32, layout=L2, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     mi = tl.arange(0, BM)
     ni = tl.arange(0, BN)
     ki = tl.arange(0, K)
@@ -53,8 +48,7 @@ def _gemm_non_pow2_kernel(a_ptr, b_ptr, c_ptr,
     for mchunk in tl.range(0, (M + BM - 1) // BM):
         rows = mchunk * BM + ar
         m = rows < M
-        tl.store(tle.gpu.local_ptr(arena_a, (rows, ac)),
-                 tl.load(a_ptr + rows * K + ac, mask=m, other=0.0), mask=m)
+        tl.store(tle.gpu.local_ptr(arena_a, (rows, ac)), tl.load(a_ptr + rows * K + ac, mask=m, other=0.0), mask=m)
     tl.debug_barrier()
     br = ki[:, None] + ni[None, :] * 0
     bc = ni[None, :] + ki[:, None] * 0
@@ -78,8 +72,16 @@ def test_e2e_gemm_non_pow2_mn():
     a = (torch.arange(m * k, device="cuda", dtype=torch.float32) % 7).reshape(m, k)
     b = (torch.arange(k * n, device="cuda", dtype=torch.float32) % 5).reshape(k, n)
     c = torch.empty(m, n, device="cuda", dtype=torch.float32)
-    compiled = _gemm_non_pow2_kernel[(1,)](
-        a, b, c, M=m, N=n, K=k, BM=bm, BN=bn, num_warps=4,
+    compiled = _gemm_non_pow2_kernel[(1, )](
+        a,
+        b,
+        c,
+        M=m,
+        N=n,
+        K=k,
+        BM=bm,
+        BN=bn,
+        num_warps=4,
     )
     expected = a.cpu() @ b.cpu()
     _assert_exact(c.cpu(), expected)
@@ -93,14 +95,12 @@ def test_e2e_gemm_non_pow2_mn():
 # Attention: online softmax over non-pow2 KV sequence in explicit arenas.
 # ---------------------------------------------------------------------------
 
+
 @triton.jit
-def _attention_non_pow2_kernel(q_ptr, k_ptr, v_ptr, out_ptr,
-                               SEQ: tl.constexpr, D: tl.constexpr,
-                               BM: tl.constexpr, BN: tl.constexpr):
-    arena_k = tle.gpu.alloc([SEQ, D], tl.float32, layout=L2,
-                            scope=tle.gpu.smem, nv_mma_shared_layout=False)
-    arena_v = tle.gpu.alloc([SEQ, D], tl.float32, layout=L2,
-                            scope=tle.gpu.smem, nv_mma_shared_layout=False)
+def _attention_non_pow2_kernel(q_ptr, k_ptr, v_ptr, out_ptr, SEQ: tl.constexpr, D: tl.constexpr, BM: tl.constexpr,
+                               BN: tl.constexpr):
+    arena_k = tle.gpu.alloc([SEQ, D], tl.float32, layout=L2, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    arena_v = tle.gpu.alloc([SEQ, D], tl.float32, layout=L2, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     ki = tl.arange(0, BN)
     di = tl.arange(0, D)
     kr = ki[:, None] + di[None, :] * 0
@@ -110,10 +110,8 @@ def _attention_non_pow2_kernel(q_ptr, k_ptr, v_ptr, out_ptr,
         rows = c * BN + kr
         m = rows < SEQ
         kv_off = rows * D + kc
-        tl.store(tle.gpu.local_ptr(arena_k, (rows, kc)),
-                 tl.load(k_ptr + kv_off, mask=m, other=0.0), mask=m)
-        tl.store(tle.gpu.local_ptr(arena_v, (rows, kc)),
-                 tl.load(v_ptr + kv_off, mask=m, other=0.0), mask=m)
+        tl.store(tle.gpu.local_ptr(arena_k, (rows, kc)), tl.load(k_ptr + kv_off, mask=m, other=0.0), mask=m)
+        tl.store(tle.gpu.local_ptr(arena_v, (rows, kc)), tl.load(v_ptr + kv_off, mask=m, other=0.0), mask=m)
     tl.debug_barrier()
 
     mi = tl.arange(0, BM)
@@ -121,8 +119,8 @@ def _attention_non_pow2_kernel(q_ptr, k_ptr, v_ptr, out_ptr,
     qd = di[None, :] + mi[:, None] * 0
     q = tl.load(q_ptr + qi * D + qd)
 
-    m_i = tl.full((BM,), -float("inf"), tl.float32)
-    l_i = tl.zeros((BM,), tl.float32)
+    m_i = tl.full((BM, ), -float("inf"), tl.float32)
+    l_i = tl.zeros((BM, ), tl.float32)
     acc = tl.zeros((BM, D), tl.float32)
     for c in tl.range(0, n_chunks):
         rows = c * BN + kr
@@ -150,8 +148,16 @@ def test_e2e_attention_non_pow2_seq():
     k = torch.randn(seq, d, device="cuda", dtype=torch.float32)
     v = torch.randn(seq, d, device="cuda", dtype=torch.float32)
     out = torch.empty(bm, d, device="cuda", dtype=torch.float32)
-    compiled = _attention_non_pow2_kernel[(1,)](
-        q, k, v, out, SEQ=seq, D=d, BM=bm, BN=bn, num_warps=4,
+    compiled = _attention_non_pow2_kernel[(1, )](
+        q,
+        k,
+        v,
+        out,
+        SEQ=seq,
+        D=d,
+        BM=bm,
+        BN=bn,
+        num_warps=4,
     )
     scores = (q.cpu() @ k.cpu().T) * 0.125
     ref = torch.softmax(scores, dim=-1) @ v.cpu()
@@ -165,18 +171,16 @@ def test_e2e_attention_non_pow2_seq():
 # Top-k: iterative argmax with arena masking (non-pow2 N).
 # ---------------------------------------------------------------------------
 
+
 @triton.jit
-def _topk_non_pow2_kernel(x_ptr, out_val_ptr, out_idx_ptr,
-                          N: tl.constexpr, K: tl.constexpr, CT: tl.constexpr):
-    arena = tle.gpu.alloc([N], tl.float32, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False)
+def _topk_non_pow2_kernel(x_ptr, out_val_ptr, out_idx_ptr, N: tl.constexpr, K: tl.constexpr, CT: tl.constexpr):
+    arena = tle.gpu.alloc([N], tl.float32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     offs = tl.arange(0, CT)
     n_chunks: tl.constexpr = (N + CT - 1) // CT
     for c in tl.range(0, n_chunks):
         idx = c * CT + offs
         m = idx < N
-        tl.store(tle.gpu.local_ptr(arena, (idx,)),
-                 tl.load(x_ptr + idx, mask=m, other=0.0), mask=m)
+        tl.store(tle.gpu.local_ptr(arena, (idx, )), tl.load(x_ptr + idx, mask=m, other=0.0), mask=m)
     tl.debug_barrier()
     for k in tl.range(0, K):
         best_val = tl.full((), -float("inf"), tl.float32)
@@ -184,7 +188,7 @@ def _topk_non_pow2_kernel(x_ptr, out_val_ptr, out_idx_ptr,
         for c in tl.range(0, n_chunks):
             idx = c * CT + offs
             m = idx < N
-            v = tl.load(tle.gpu.local_ptr(arena, (idx,)), mask=m, other=-float("inf"))
+            v = tl.load(tle.gpu.local_ptr(arena, (idx, )), mask=m, other=-float("inf"))
             chunk_max = tl.max(v, axis=0)
             chunk_arg = tl.argmax(v, axis=0)
             better = chunk_max > best_val
@@ -195,9 +199,8 @@ def _topk_non_pow2_kernel(x_ptr, out_val_ptr, out_idx_ptr,
         for c in tl.range(0, n_chunks):
             idx = c * CT + offs
             m = idx < N
-            cur = tl.load(tle.gpu.local_ptr(arena, (idx,)), mask=m, other=-float("inf"))
-            tl.store(tle.gpu.local_ptr(arena, (idx,)),
-                     tl.where(idx == best_idx, -float("inf"), cur), mask=m)
+            cur = tl.load(tle.gpu.local_ptr(arena, (idx, )), mask=m, other=-float("inf"))
+            tl.store(tle.gpu.local_ptr(arena, (idx, )), tl.where(idx == best_idx, -float("inf"), cur), mask=m)
         tl.debug_barrier()
 
 
@@ -207,8 +210,14 @@ def test_e2e_topk_non_pow2(n):
     x = torch.randperm(n, device="cuda", dtype=torch.int32).to(torch.float32)
     vals = torch.empty(topk, device="cuda", dtype=torch.float32)
     idxs = torch.empty(topk, device="cuda", dtype=torch.int32)
-    compiled = _topk_non_pow2_kernel[(1,)](
-        x, vals, idxs, N=n, K=topk, CT=128, num_warps=1,
+    compiled = _topk_non_pow2_kernel[(1, )](
+        x,
+        vals,
+        idxs,
+        N=n,
+        K=topk,
+        CT=128,
+        num_warps=1,
     )
     ref_vals, ref_idx = torch.topk(x.cpu(), topk, largest=True, sorted=True)
     _assert_exact(vals.cpu(), ref_vals)
@@ -220,28 +229,26 @@ def test_e2e_topk_non_pow2(n):
 # Sort: counting-rank scatter (non-pow2 N, distinct keys).
 # ---------------------------------------------------------------------------
 
+
 @triton.jit
-def _sort_non_pow2_kernel(x_ptr, out_ptr,
-                          N: tl.constexpr, CT: tl.constexpr):
-    arena = tle.gpu.alloc([N], tl.float32, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False)
+def _sort_non_pow2_kernel(x_ptr, out_ptr, N: tl.constexpr, CT: tl.constexpr):
+    arena = tle.gpu.alloc([N], tl.float32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     offs = tl.arange(0, CT)
     n_chunks: tl.constexpr = (N + CT - 1) // CT
     for c in tl.range(0, n_chunks):
         idx = c * CT + offs
         m = idx < N
-        tl.store(tle.gpu.local_ptr(arena, (idx,)),
-                 tl.load(x_ptr + idx, mask=m, other=0.0), mask=m)
+        tl.store(tle.gpu.local_ptr(arena, (idx, )), tl.load(x_ptr + idx, mask=m, other=0.0), mask=m)
     tl.debug_barrier()
     for ci in tl.range(0, n_chunks):
         ii = ci * CT + offs
         mi = ii < N
-        vi = tl.load(tle.gpu.local_ptr(arena, (ii,)), mask=mi, other=0.0)
-        rank = tl.zeros((CT,), tl.int32)
+        vi = tl.load(tle.gpu.local_ptr(arena, (ii, )), mask=mi, other=0.0)
+        rank = tl.zeros((CT, ), tl.int32)
         for cj in tl.range(0, n_chunks):
             jj = cj * CT + offs
             mj = jj < N
-            vj = tl.load(tle.gpu.local_ptr(arena, (jj,)), mask=mj, other=0.0)
+            vj = tl.load(tle.gpu.local_ptr(arena, (jj, )), mask=mj, other=0.0)
             less = (vi[:, None] > vj[None, :]) & mi[:, None] & mj[None, :]
             rank += tl.sum(less.to(tl.int32), axis=1)
         tl.store(out_ptr + rank, vi, mask=mi)
@@ -251,8 +258,12 @@ def _sort_non_pow2_kernel(x_ptr, out_ptr,
 def test_e2e_sort_non_pow2(n):
     x = torch.randperm(n, device="cuda", dtype=torch.int32).to(torch.float32)
     out = torch.empty_like(x)
-    compiled = _sort_non_pow2_kernel[(1,)](
-        x, out, N=n, CT=64, num_warps=1,
+    compiled = _sort_non_pow2_kernel[(1, )](
+        x,
+        out,
+        N=n,
+        CT=64,
+        num_warps=1,
     )
     _assert_exact(out.cpu(), torch.sort(x.cpu()).values)
     assert f"memdesc<{n}xf32" in _stage_ir(compiled, "ttgir")

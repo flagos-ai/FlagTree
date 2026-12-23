@@ -53,7 +53,6 @@ def globaltimer(_semantic=None):
 
     ``is_pure=False`` keeps two consecutive calls from being CSE'd into one.
     """
-    return core.extern_elementwise(
-        "", "", [], {
-            (): ("__gcu_begin_clock", core.dtype("int64")),
-        }, is_pure=False, _semantic=_semantic)
+    return core.extern_elementwise("", "", [], {
+        (): ("__gcu_begin_clock", core.dtype("int64")),
+    }, is_pure=False, _semantic=_semantic)

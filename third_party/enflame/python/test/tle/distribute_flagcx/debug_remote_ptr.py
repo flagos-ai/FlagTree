@@ -40,7 +40,7 @@ def main():
     mode = os.environ.get("READ_PEER", "self")
     peer = local_rank if mode == "self" else (local_rank + 1) % dist.get_world_size()
     print(f"[Rank {rank}] mode={mode} peer={peer} local={buf.data_ptr():#x}", flush=True)
-    read_remote_kernel[(1,)](out, device_dptr=device_dptr, mesh=MESH, peer=peer, num_ctas=1, num_warps=4)
+    read_remote_kernel[(1, )](out, device_dptr=device_dptr, mesh=MESH, peer=peer, num_ctas=1, num_warps=4)
     synchronize()
     print(f"[Rank {rank}] loaded={out.item()}", flush=True)
     tle.cleanup_communicator()

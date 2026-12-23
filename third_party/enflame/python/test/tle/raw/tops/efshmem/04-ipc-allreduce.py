@@ -39,6 +39,7 @@ def _pack_pointer_table(pointers, device) -> torch.Tensor:
     cpu = torch.tensor([int(pointer) for pointer in pointers], dtype=torch.int64)
     return cpu.view(torch.int32).to(device)
 
+
 ALGORITHM_AUTO = "auto"
 ALGORITHM_ONESHOT = "oneshot"
 ALGORITHM_TWOSHOT = "twoshot"

@@ -227,8 +227,7 @@ static bool canMoveDownTo(Operation *producer, Operation *store) {
 }
 
 class GCUNormalizeLocalStorePass
-    : public impl::GCUNormalizeLocalStorePassBase<
-          GCUNormalizeLocalStorePass> {
+    : public impl::GCUNormalizeLocalStorePassBase<GCUNormalizeLocalStorePass> {
 public:
   using impl::GCUNormalizeLocalStorePassBase<
       GCUNormalizeLocalStorePass>::GCUNormalizeLocalStorePassBase;

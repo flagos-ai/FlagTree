@@ -20,10 +20,8 @@ MESH = tle.device_mesh(tle.MeshConfig(device=2))
 
 
 @triton.jit
-def signal_kernel(result_ptr, device_dptr: tl.constexpr, peer: tl.constexpr,
-                  space: tl.constexpr):
-    tle.signal(device_dptr, peer, slot_id=0, op="inc", space=space,
-               group_kind="block", context_id=0)
+def signal_kernel(result_ptr, device_dptr: tl.constexpr, peer: tl.constexpr, space: tl.constexpr):
+    tle.signal(device_dptr, peer, slot_id=0, op="inc", space=space, group_kind="block", context_id=0)
     tl.store(result_ptr, 7)
 
 
@@ -63,18 +61,15 @@ def main():
     out = torch.zeros(1, dtype=torch.int32, device=DEVICE)
     space = os.environ.get("SIGNAL_SPACE", "world")
 
-    compiled = signal_kernel.warmup(out, device_dptr=ctx, peer=1, space=space,
-                                    grid=(1,), num_ctas=1, num_warps=4)
+    compiled = signal_kernel.warmup(out, device_dptr=ctx, peer=1, space=space, grid=(1, ), num_ctas=1, num_warps=4)
     print("keys:", sorted(compiled.asm.keys()), flush=True)
     if rank == 0:
-        dump("ttir", compiled.asm.get("ttir", ""),
-             ("tle.signal", "tt.func", "call", "flagcx"))
+        dump("ttir", compiled.asm.get("ttir", ""), ("tle.signal", "tt.func", "call", "flagcx"))
         for stage in ("ttgir", "gcuir", "llir"):
             text = compiled.asm.get(stage)
             if text is None:
                 continue
-            dump(stage, text, ("flagcx", "eccl", "tcle", "llvm.call",
-                               "llvm.atomic", "llvm.load", "llvm.store",
+            dump(stage, text, ("flagcx", "eccl", "tcle", "llvm.call", "llvm.atomic", "llvm.load", "llvm.store",
                                "inttoptr", "getelementptr"))
     dist.barrier()
     comm.flagcx.flagcxDevMemFreeDevicePtr(dev_mem)

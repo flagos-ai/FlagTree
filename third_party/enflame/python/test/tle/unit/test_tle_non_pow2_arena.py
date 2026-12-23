@@ -27,22 +27,15 @@ import triton.experimental.tle.language as tle
 os.environ.setdefault("TRITON_ALWAYS_COMPILE", "1")
 
 from _non_pow2_helpers import (  # noqa: E402
-    COMMON_IR_ENABLED,
-    ELEMENT_BYTES,
-    _device_guard,
-    assert_exact as _assert_exact,
-    count_local_allocs as _count_local_allocs,
-    exception_text as _exception_text,
-    run_kernel_script as _run_kernel_script,
-    shared_alloc_count as _shared_alloc_count,
-    shared_dsm_bytes as _shared_dsm_bytes,
-    stage_ir as _stage_ir,
+    COMMON_IR_ENABLED, ELEMENT_BYTES, _device_guard, assert_exact as _assert_exact, count_local_allocs as
+    _count_local_allocs, exception_text as _exception_text, run_kernel_script as _run_kernel_script, shared_alloc_count
+    as _shared_alloc_count, shared_dsm_bytes as _shared_dsm_bytes, stage_ir as _stage_ir,
 )
-
 
 # ---------------------------------------------------------------------------
 # Kernels.
 # ---------------------------------------------------------------------------
+
 
 @triton.jit
 def _arena_rank1_kernel(inp, out, N: tl.constexpr, BLOCK: tl.constexpr, DTYPE: tl.constexpr):
@@ -51,61 +44,52 @@ def _arena_rank1_kernel(inp, out, N: tl.constexpr, BLOCK: tl.constexpr, DTYPE: t
     for chunk in tl.range(0, (N + BLOCK - 1) // BLOCK):
         idx = chunk * BLOCK + offs
         mask = idx < N
-        ptr = tle.gpu.local_ptr(arena, (idx,), (BLOCK,))
+        ptr = tle.gpu.local_ptr(arena, (idx, ), (BLOCK, ))
         tl.store(ptr, tl.load(inp + idx, mask=mask, other=0), mask=mask)
     tl.debug_barrier()
     for chunk in tl.range(0, (N + BLOCK - 1) // BLOCK):
         idx = chunk * BLOCK + offs
         mask = idx < N
-        ptr = tle.gpu.local_ptr(arena, (idx,), (BLOCK,))
+        ptr = tle.gpu.local_ptr(arena, (idx, ), (BLOCK, ))
         tl.store(out + idx, tl.load(ptr, mask=mask, other=0), mask=mask)
 
 
 @triton.jit
-def _alias_views_kernel(inp_a, inp_b, out_a, out_b,
-                        ARENA_BYTES: tl.constexpr,
-                        OFF_A: tl.constexpr, OFF_B: tl.constexpr,
+def _alias_views_kernel(inp_a, inp_b, out_a, out_b, ARENA_BYTES: tl.constexpr, OFF_A: tl.constexpr, OFF_B: tl.constexpr,
                         N: tl.constexpr, BLOCK: tl.constexpr):
-    arena = tle.gpu.alloc([ARENA_BYTES], dtype=tl.uint8, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False)
-    view_a = tle.gpu.alloc([N], dtype=tl.int32, scope=tle.gpu.smem,
-                           alias=arena, alias_offset_bytes=OFF_A,
+    arena = tle.gpu.alloc([ARENA_BYTES], dtype=tl.uint8, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    view_a = tle.gpu.alloc([N], dtype=tl.int32, scope=tle.gpu.smem, alias=arena, alias_offset_bytes=OFF_A,
                            nv_mma_shared_layout=False)
-    view_b = tle.gpu.alloc([N], dtype=tl.int32, scope=tle.gpu.smem,
-                           alias=arena, alias_offset_bytes=OFF_B,
+    view_b = tle.gpu.alloc([N], dtype=tl.int32, scope=tle.gpu.smem, alias=arena, alias_offset_bytes=OFF_B,
                            nv_mma_shared_layout=False)
     offs = tl.arange(0, BLOCK)
     for chunk in tl.range(0, N // BLOCK):
         idx = chunk * BLOCK + offs
-        pa = tle.gpu.local_ptr(view_a, (idx,), (BLOCK,))
-        pb = tle.gpu.local_ptr(view_b, (idx,), (BLOCK,))
+        pa = tle.gpu.local_ptr(view_a, (idx, ), (BLOCK, ))
+        pb = tle.gpu.local_ptr(view_b, (idx, ), (BLOCK, ))
         tl.store(pa, tl.load(inp_a + idx))
         tl.store(pb, tl.load(inp_b + idx))
     tl.debug_barrier()
     for chunk in tl.range(0, N // BLOCK):
         idx = chunk * BLOCK + offs
-        pa = tle.gpu.local_ptr(view_a, (idx,), (BLOCK,))
-        pb = tle.gpu.local_ptr(view_b, (idx,), (BLOCK,))
+        pa = tle.gpu.local_ptr(view_a, (idx, ), (BLOCK, ))
+        pb = tle.gpu.local_ptr(view_b, (idx, ), (BLOCK, ))
         tl.store(out_a + idx, tl.load(pa))
         tl.store(out_b + idx, tl.load(pb))
 
 
 @triton.jit
 def _alias_chain_kernel(inp, out):
-    arena = tle.gpu.alloc([4096], dtype=tl.uint8, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False)
-    mid = tle.gpu.alloc([256], dtype=tl.int32, scope=tle.gpu.smem,
-                        alias=arena, alias_offset_bytes=512,
+    arena = tle.gpu.alloc([4096], dtype=tl.uint8, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    mid = tle.gpu.alloc([256], dtype=tl.int32, scope=tle.gpu.smem, alias=arena, alias_offset_bytes=512,
                         nv_mma_shared_layout=False)
-    tail = tle.gpu.alloc([128], dtype=tl.int32, scope=tle.gpu.smem,
-                         alias=mid, alias_offset_bytes=512,
+    tail = tle.gpu.alloc([128], dtype=tl.int32, scope=tle.gpu.smem, alias=mid, alias_offset_bytes=512,
                          nv_mma_shared_layout=False)
-    direct = tle.gpu.alloc([128], dtype=tl.int32, scope=tle.gpu.smem,
-                           alias=arena, alias_offset_bytes=1024,
+    direct = tle.gpu.alloc([128], dtype=tl.int32, scope=tle.gpu.smem, alias=arena, alias_offset_bytes=1024,
                            nv_mma_shared_layout=False)
     i = tl.arange(0, 128)
-    p_tail = tle.gpu.local_ptr(tail, (i,), (128,))
-    p_direct = tle.gpu.local_ptr(direct, (i,), (128,))
+    p_tail = tle.gpu.local_ptr(tail, (i, ), (128, ))
+    p_direct = tle.gpu.local_ptr(direct, (i, ), (128, ))
     # mid(512..) + tail(512..) == arena byte 1024 == direct base.
     tl.store(p_tail, tl.load(inp + i))
     tl.debug_barrier()
@@ -117,13 +101,11 @@ def _alias_chain_kernel(inp, out):
 
 @triton.jit
 def _alignment_kernel(inp, out, ALIGN: tl.constexpr):
-    arena = tle.gpu.alloc([4096], dtype=tl.uint8, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False, alignment_bytes=ALIGN)
-    view = tle.gpu.alloc([128], dtype=tl.int32, scope=tle.gpu.smem,
-                         alias=arena, alias_offset_bytes=1024,
+    arena = tle.gpu.alloc([4096], dtype=tl.uint8, scope=tle.gpu.smem, nv_mma_shared_layout=False, alignment_bytes=ALIGN)
+    view = tle.gpu.alloc([128], dtype=tl.int32, scope=tle.gpu.smem, alias=arena, alias_offset_bytes=1024,
                          nv_mma_shared_layout=False)
     i = tl.arange(0, 128)
-    p = tle.gpu.local_ptr(view, (i,), (128,))
+    p = tle.gpu.local_ptr(view, (i, ), (128, ))
     tl.store(p, tl.load(inp + i))
     tl.debug_barrier()
     tl.store(out + i, tl.load(p))
@@ -131,22 +113,17 @@ def _alignment_kernel(inp, out, ALIGN: tl.constexpr):
 
 @triton.jit
 def _invalid_alloc_kernel(out, MODE: tl.constexpr, OFF: tl.constexpr, ALIGN: tl.constexpr):
-    arena = tle.gpu.alloc([1024], dtype=tl.uint8, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False)
+    arena = tle.gpu.alloc([1024], dtype=tl.uint8, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     if MODE == 0:
-        tle.gpu.alloc([64], dtype=tl.int32, scope=tle.gpu.smem,
-                      alias=arena, alias_offset_bytes=0,
-                      init_value=1.0, nv_mma_shared_layout=False)
+        tle.gpu.alloc([64], dtype=tl.int32, scope=tle.gpu.smem, alias=arena, alias_offset_bytes=0, init_value=1.0,
+                      nv_mma_shared_layout=False)
     elif MODE == 1:
-        tle.gpu.alloc([64], dtype=tl.int32, scope=tle.gpu.smem,
-                      alias=arena, alias_offset_bytes=OFF,
+        tle.gpu.alloc([64], dtype=tl.int32, scope=tle.gpu.smem, alias=arena, alias_offset_bytes=OFF,
                       nv_mma_shared_layout=False)
     elif MODE == 2:
-        tle.gpu.alloc([64], dtype=tl.int32, scope=tle.gpu.smem,
-                      nv_mma_shared_layout=False, alignment_bytes=ALIGN)
+        tle.gpu.alloc([64], dtype=tl.int32, scope=tle.gpu.smem, nv_mma_shared_layout=False, alignment_bytes=ALIGN)
     elif MODE == 3:
-        tle.gpu.alloc([64], dtype=tl.int32, scope=tle.gpu.smem,
-                      alias=arena, alignment_bytes=ALIGN,
+        tle.gpu.alloc([64], dtype=tl.int32, scope=tle.gpu.smem, alias=arena, alignment_bytes=ALIGN,
                       nv_mma_shared_layout=False)
     else:
         tl.static_assert(False, "unknown alloc error mode")
@@ -156,6 +133,7 @@ def _invalid_alloc_kernel(out, MODE: tl.constexpr, OFF: tl.constexpr, ALIGN: tl.
 # ---------------------------------------------------------------------------
 # Arena tests.
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.parametrize("n", [17, 1000, 40960, 135168], ids=lambda n: f"N{n}")
 @pytest.mark.parametrize(
@@ -172,9 +150,7 @@ def test_arena_rank1_non_pow2_matrix(n, tl_dtype, torch_dtype, mlir_elem):
     block = 256
     src = (torch.arange(n, device="cuda", dtype=torch.int32) % 100).to(torch_dtype)
     dst = torch.full_like(src, 3)
-    compiled = _arena_rank1_kernel[(1,)](
-        src, dst, N=n, BLOCK=block, DTYPE=tl_dtype, num_warps=1
-    )
+    compiled = _arena_rank1_kernel[(1, )](src, dst, N=n, BLOCK=block, DTYPE=tl_dtype, num_warps=1)
     _assert_exact(dst, src)
     ttgir = _stage_ir(compiled, "ttgir")
     assert f"memdesc<{n}x{mlir_elem}" in ttgir
@@ -193,10 +169,17 @@ def test_alias_views_share_one_arena():
     src_b = torch.arange(n, device="cuda", dtype=torch.int32) + 777
     out_a = torch.zeros_like(src_a)
     out_b = torch.zeros_like(src_b)
-    compiled = _alias_views_kernel[(1,)](
-        src_a, src_b, out_a, out_b,
-        ARENA_BYTES=arena_bytes, OFF_A=off_a, OFF_B=off_b,
-        N=n, BLOCK=block, num_warps=1,
+    compiled = _alias_views_kernel[(1, )](
+        src_a,
+        src_b,
+        out_a,
+        out_b,
+        ARENA_BYTES=arena_bytes,
+        OFF_A=off_a,
+        OFF_B=off_b,
+        N=n,
+        BLOCK=block,
+        num_warps=1,
     )
     _assert_exact(out_a, src_a)
     _assert_exact(out_b, src_b)
@@ -208,7 +191,7 @@ def test_alias_views_share_one_arena():
 def test_alias_chain_absolute_offset():
     x = torch.arange(128, device="cuda", dtype=torch.int32)
     y = torch.zeros(256, device="cuda", dtype=torch.int32)
-    compiled = _alias_chain_kernel[(1,)](x, y, num_warps=1)
+    compiled = _alias_chain_kernel[(1, )](x, y, num_warps=1)
     _assert_exact(y[:128], x)
     _assert_exact(y[128:], x + 7)
     assert _shared_alloc_count(compiled) == 1
@@ -226,15 +209,12 @@ def test_alias_chain_absolute_offset():
         (2, 0, 1 << 31, "alignment_bytes must be a positive power of two fitting signed i32"),
         (3, 0, 1024, "alignment_bytes is valid only for a new Shared allocation, not an alias"),
     ],
-    ids=["alias+init", "neg-offset", "float-offset", "align-nonpow2",
-         "align-zero", "align-too-big", "align-alias"],
+    ids=["alias+init", "neg-offset", "float-offset", "align-nonpow2", "align-zero", "align-too-big", "align-alias"],
 )
 def test_alloc_frontend_errors(mode, off, align, expected):
     out = torch.zeros(1, device="cuda", dtype=torch.int32)
     with pytest.raises(Exception) as excinfo:
-        _invalid_alloc_kernel[(1,)](
-            out, MODE=mode, OFF=off, ALIGN=align, num_warps=1
-        )
+        _invalid_alloc_kernel[(1, )](out, MODE=mode, OFF=off, ALIGN=align, num_warps=1)
     assert expected in _exception_text(excinfo.value)
 
 
@@ -302,7 +282,7 @@ def test_alignment_bytes_valid(align):
     n = 128
     src = torch.arange(n, device="cuda", dtype=torch.int32)
     dst = torch.zeros_like(src)
-    compiled = _alignment_kernel[(1,)](src, dst, ALIGN=align, num_warps=1)
+    compiled = _alignment_kernel[(1, )](src, dst, ALIGN=align, num_warps=1)
     _assert_exact(dst, src)
     ttir = _stage_ir(compiled, "ttir")
     assert f"alignment = {align} : i32" in ttir, ttir

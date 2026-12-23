@@ -182,13 +182,11 @@ def cp_engine_producer_all_gather_inter_node(
         segment = src_rank * elements_per_rank
         src_ptr = peer_workspace + segment * element_size
         dst_ptr = ag_buffer.data_ptr() + segment * element_size
-        rc = host.ag_gemm_copy_on_stream(
-            ctypes.c_void_p(dst_ptr), ctypes.c_void_p(src_ptr),
-            ctypes.c_size_t(nbytes), intranode_handle)
+        rc = host.ag_gemm_copy_on_stream(ctypes.c_void_p(dst_ptr), ctypes.c_void_p(src_ptr), ctypes.c_size_t(nbytes),
+                                         intranode_handle)
         assert rc == 0, f"ag_gemm_copy_on_stream failed: {rc}"
-        rc = host.ag_gemm_set_signal_on_stream(
-            ctypes.c_void_p(signal_buffer.data_ptr() + src_rank * signal_item),
-            ctypes.c_uint64(signal_target), intranode_handle)
+        rc = host.ag_gemm_set_signal_on_stream(ctypes.c_void_p(signal_buffer.data_ptr() + src_rank * signal_item),
+                                               ctypes.c_uint64(signal_target), intranode_handle)
         assert rc == 0, f"ag_gemm_set_signal_on_stream failed: {rc}"
 
     # Fan each inter-node receive out to local peers.
@@ -216,13 +214,11 @@ def cp_engine_producer_all_gather_inter_node(
             assert peer_workspace, f"failed to get peer workspace pointer for PE {dst_rank}"
             assert peer_ready, f"failed to get peer ready pointer for PE {dst_rank}"
             dst_ptr = peer_workspace + segment * element_size
-            rc = host.ag_gemm_copy_on_stream(
-                ctypes.c_void_p(dst_ptr), ctypes.c_void_p(src_ptr),
-                ctypes.c_size_t(nbytes), intranode_handle)
+            rc = host.ag_gemm_copy_on_stream(ctypes.c_void_p(dst_ptr), ctypes.c_void_p(src_ptr),
+                                             ctypes.c_size_t(nbytes), intranode_handle)
             assert rc == 0, f"ag_gemm_copy_on_stream failed: {rc}"
-            rc = host.ag_gemm_set_signal_on_stream(
-                ctypes.c_void_p(peer_ready + recv_rank * signal_item),
-                ctypes.c_uint64(signal_target), intranode_handle)
+            rc = host.ag_gemm_set_signal_on_stream(ctypes.c_void_p(peer_ready + recv_rank * signal_item),
+                                                   ctypes.c_uint64(signal_target), intranode_handle)
             assert rc == 0, f"ag_gemm_set_signal_on_stream failed: {rc}"
 
 
@@ -369,15 +365,12 @@ def consumer_gemm_persistent(
                     (offs_bn + BLOCK_SIZE_N // 2 + tl.arange(0, BLOCK_SIZE_N // 2))[None, :]
                 mask_m = (offs_am + offs_m)[:, None] < M
                 tl.store(c_ptrs0, c0, mask=mask_m & ((offs_bn + tl.arange(0, BLOCK_SIZE_N // 2))[None, :] < N))
-                tl.store(
-                    c_ptrs1, c1,
-                    mask=mask_m & ((offs_bn + BLOCK_SIZE_N // 2 +
-                                    tl.arange(0, BLOCK_SIZE_N // 2))[None, :] < N))
+                tl.store(c_ptrs1, c1,
+                         mask=mask_m & ((offs_bn + BLOCK_SIZE_N // 2 + tl.arange(0, BLOCK_SIZE_N // 2))[None, :] < N))
             else:
                 c = accumulator.to(dtype)
                 c_ptrs = c_ptr + (offs_am + offs_m)[:, None] * N + (offs_bn + offs_n)[None, :]
-                tl.store(c_ptrs, c,
-                         mask=((offs_am + offs_m)[:, None] < M) & ((offs_bn + offs_n)[None, :] < N))
+                tl.store(c_ptrs, c, mask=((offs_am + offs_m)[:, None] < M) & ((offs_bn + offs_n)[None, :] < N))
 
             accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
@@ -639,17 +632,14 @@ def check_topology(mode, world_size, local_world_size):
     if mode == "auto":
         mode = "intra" if num_nodes == 1 else ("inter" if local_world_size == 1 else "mix")
     if mode == "intra":
-        assert num_nodes == 1, (
-            f"intra mode expects all PEs on one node, got world_size={world_size} "
-            f"local_world_size={local_world_size}")
+        assert num_nodes == 1, (f"intra mode expects all PEs on one node, got world_size={world_size} "
+                                f"local_world_size={local_world_size}")
     elif mode == "inter":
         assert num_nodes > 1, f"inter mode expects >1 node, got num_nodes={num_nodes}"
-        assert local_world_size == 1, (
-            f"inter mode expects one PE per node, got local_world_size={local_world_size}")
+        assert local_world_size == 1, (f"inter mode expects one PE per node, got local_world_size={local_world_size}")
     else:  # mix
-        assert num_nodes > 1 and local_world_size > 1, (
-            f"mix mode expects several nodes and several PEs per node, got "
-            f"num_nodes={num_nodes} local_world_size={local_world_size}")
+        assert num_nodes > 1 and local_world_size > 1, (f"mix mode expects several nodes and several PEs per node, got "
+                                                        f"num_nodes={num_nodes} local_world_size={local_world_size}")
     return mode
 
 
@@ -703,8 +693,7 @@ def main():
     assert local_npes.value == local_world_size
 
     ag_intranode_stream = torch.gcu.Stream(device=device, priority=-1)
-    ag_internode_stream = (torch.gcu.Stream(device=device, priority=-1)
-                           if world_size > local_world_size else None)
+    ag_internode_stream = (torch.gcu.Stream(device=device, priority=-1) if world_size > local_world_size else None)
 
     def triton_func():
         local_copy(a_local, workspace, ready, rank)

@@ -22,8 +22,8 @@ def read_remote_kernel(out_ptr, device_dptr: tl.constexpr, mesh: tl.constexpr, p
     tl.store(out_ptr, value)
 
 
-def show(title, text, patterns=("remote_pointers", "flagcxGetIntraPointerC", "int2ptr", "ptr2int",
-                                "inttoptr", "extern_device_call", "gcu.int2ptr", "call")):
+def show(title, text, patterns=("remote_pointers", "flagcxGetIntraPointerC", "int2ptr", "ptr2int", "inttoptr",
+                                "extern_device_call", "gcu.int2ptr", "call")):
     print(f"---- {title} ----", flush=True)
     for line in text.splitlines():
         if any(pat in line for pat in patterns):
@@ -38,11 +38,12 @@ def main():
     with DEVICE_MODULE.use_mem_pool(pool):
         buf = (torch.arange(64, dtype=torch.float32, device=DEVICE) + rank * 1000).clone()
     device_dptr = tle.create_dist_tensor(buf)
-    print(f"[Rank {rank}] ctx packed={[hex(v) for v in device_dptr.get_packed_data()]} "
-          f"local_buf=0x{buf.data_ptr():x}", flush=True)
+    print(
+        f"[Rank {rank}] ctx packed={[hex(v) for v in device_dptr.get_packed_data()]} "
+        f"local_buf=0x{buf.data_ptr():x}", flush=True)
     out = torch.zeros(1, dtype=torch.float32, device=DEVICE)
-    compiled = read_remote_kernel.warmup(out, device_dptr=device_dptr, mesh=MESH, peer=1,
-                                         grid=(1,), num_ctas=1, num_warps=4)
+    compiled = read_remote_kernel.warmup(out, device_dptr=device_dptr, mesh=MESH, peer=1, grid=(1, ), num_ctas=1,
+                                         num_warps=4)
     print("---- ttir full ----", flush=True)
     print(str(compiled.asm["ttir"]), flush=True)
     print("---- llir head ----", flush=True)
