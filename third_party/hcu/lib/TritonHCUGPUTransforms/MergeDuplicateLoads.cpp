@@ -24,6 +24,7 @@
 // flagtree pipeline enhance: merge layout duplicates of scheduled register
 // loads between tritonhcugpu-schedule-loops and tritonhcugpu-pipeline.
 
+#include "Dialect/TritonHCUGPU/Utility/CommonUtils.h"
 #include "TritonHCUGPUTransforms/Passes.h"
 #include "hcu/lib/TritonHCUGPUTransforms/PipelineUtility.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -276,6 +277,37 @@ static bool sameLoadModuloLayout(tt::LoadOp a, tt::LoadOp b,
   return true;
 }
 
+// In mode="any", an unscheduled copy may be an index load intentionally left
+// synchronous (e.g. pipeline_index_prefetch=False) or a value feeding an op
+// scheduled earlier than `kept`. Do not pull such loads into `kept`.
+static bool hasUnsafeUnscheduledMergeUser(tt::LoadOp load, int keptStage) {
+  Block *block = load->getBlock();
+  SmallVector<Operation *> worklist;
+  llvm::SmallDenseSet<Operation *, 16> visited;
+  for (Operation *user : load->getUsers()) {
+    Operation *ancestor = block->findAncestorOpInBlock(*user);
+    if (ancestor && !ancestor->hasTrait<OpTrait::IsTerminator>() &&
+        visited.insert(ancestor).second)
+      worklist.push_back(ancestor);
+  }
+  while (!worklist.empty()) {
+    Operation *cur = worklist.pop_back_val();
+    if (auto stageAttr =
+            cur->getAttrOfType<IntegerAttr>(tt::kLoopStageAttrName)) {
+      if (isa<tt::LoadOp>(cur) || stageAttr.getInt() < keptStage)
+        return true;
+      continue;
+    }
+    for (Operation *user : cur->getUsers()) {
+      Operation *ancestor = block->findAncestorOpInBlock(*user);
+      if (ancestor && !ancestor->hasTrait<OpTrait::IsTerminator>() &&
+          visited.insert(ancestor).second)
+        worklist.push_back(ancestor);
+    }
+  }
+  return false;
+}
+
 static bool mergeGroup(ArrayRef<tt::LoadOp> group, bool mergeAny) {
   unsigned numScheduled =
       llvm::count_if(group, [](tt::LoadOp load) { return isScheduled(load); });
@@ -286,7 +318,7 @@ static bool mergeGroup(ArrayRef<tt::LoadOp> group, bool mergeAny) {
   }
   for (tt::LoadOp load : group) {
     if (load.getIsVolatile() || load->hasAttr(AttrBypassLDS) ||
-        isDotOperandLoad(load))
+        load->hasAttr(triton::HCU::FP4DecodeLoad) || isDotOperandLoad(load))
       return false;
   }
   for (Operation *op = group.front()->getNextNode(); op != group.back();
@@ -307,6 +339,17 @@ static bool mergeGroup(ArrayRef<tt::LoadOp> group, bool mergeAny) {
       continue;
     if (!kept || stageAndCluster(load) < stageAndCluster(kept))
       kept = load;
+  }
+  if (numScheduled < group.size()) {
+    int keptStage = stageAndCluster(kept).first;
+    for (tt::LoadOp load : group) {
+      if (!isScheduled(load) &&
+          hasUnsafeUnscheduledMergeUser(load, keptStage)) {
+        LDBG("skip group: unscheduled copy "
+             << *load << " feeds a scheduled load or earlier stage");
+        return false;
+      }
+    }
   }
   if (kept != group.front() && !moveWithPureSliceBefore(kept, group.front())) {
     LDBG("skip group: scheduled copy " << *kept << " cannot be moved first");

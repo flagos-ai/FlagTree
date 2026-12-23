@@ -262,16 +262,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
 
 // -----
 
-// 6. nw=1 ns=4 ChainedDot: cluster schedule runs, but asymmetric sync is skipped
-// so a single wave64 is never split across cond_barrier.
+// 6. nw=1 ns=4 ChainedDot: asymmetric sync cannot split a single wave64, so
+// transformChainedDotSchedule bails out without inserting extra barriers.
 // NS2-LABEL: tt.func @chained_dots_nw1_no_asym_sync
 // NS4-LABEL: tt.func @chained_dots_nw1_no_asym_sync
 // NS4-NOT: hcug.cond_barrier
 // NS4: scf.for
-// NS4: rocdl.s.barrier
-// NS4: rocdl.s.setprio 1
-// NS4: rocdl.s.setprio 0
+// NS4-NOT: rocdl.s.barrier
+// NS4-NOT: rocdl.s.setprio
 // NS4-NOT: hcug.cond_barrier
+// NS4: tt.return
 #blocked = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 8], warpsPerCTA = [1, 1], order = [0, 1]}>
 #mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 1], instrShape = [16, 16, 16], isTransposed = true}>
 #shared = #ttg.swizzled_shared<{vec = 4, perPhase = 1, maxPhase = 16, order = [0, 1]}>
@@ -302,18 +302,18 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
 // -----
 
 // 7. ChainedDot with cross-warp tt.reduce (warpsPerCTA=[2,2], axis=1):
-// symmetric cluster schedule still runs, while asymmetric sync is skipped.
+// asymmetric sync is unsafe, so transformChainedDotSchedule leaves the loop untouched.
 // NS2-LABEL: tt.func @chained_dots_cross_warp_reduce_no_asym_sync
 // NS4-LABEL: tt.func @chained_dots_cross_warp_reduce_no_asym_sync
 // NS4-NOT: hcug.cond_barrier
 // NS4: scf.for
-// NS4: rocdl.s.barrier
+// NS4-NOT: rocdl.s.barrier
 // NS4: tt.dot
 // NS4: "tt.reduce"
-// NS4: rocdl.s.setprio 1
-// NS4: rocdl.s.setprio 0
+// NS4-NOT: rocdl.s.setprio
 // NS4: tt.dot
 // NS4-NOT: hcug.cond_barrier
+// NS4: tt.return
 #blocked = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 8], warpsPerCTA = [1, 4], order = [0, 1]}>
 #mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [2, 2], instrShape = [16, 16, 16], isTransposed = true}>
 #shared = #ttg.swizzled_shared<{vec = 4, perPhase = 1, maxPhase = 16, order = [0, 1]}>
@@ -397,8 +397,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // Warps keep the same 16x16 tiles, but two register/lane bit exchanges need scratch.
   // NS4-LABEL: tt.func @chained_scratch_convert
   // NS4-NOT: hcug.cond_barrier
+  // NS4-NOT: rocdl.s.barrier
   // NS4: ttg.convert_layout
-  // NS4: rocdl.s.setprio 1
+  // NS4-NOT: rocdl.s.setprio
   // NS4-NOT: hcug.cond_barrier
   // NS4: tt.return
   tt.func @chained_scratch_convert(%lo: index, %hi: index, %step: index, %a: !a, %b: !b, %c: !acc, %v: !tile) {
@@ -416,8 +417,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
   // NS4-LABEL: tt.func @chained_same_slot_raw
   // NS4-NOT: hcug.cond_barrier
-  // NS4: rocdl.s.setprio 1
+  // NS4-NOT: rocdl.s.setprio
   // NS4: ttg.local_load
+  // NS4-NOT: rocdl.s.barrier
   // NS4-NOT: hcug.cond_barrier
   // NS4: tt.return
   tt.func @chained_same_slot_raw(%lo: index, %hi: index, %step: index, %a: !a, %b: !b, %c: !acc, %v: !tile) {
@@ -436,8 +438,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // NS4-LABEL: tt.func @chained_compute_to_mem_war
   // NS4-NOT: hcug.cond_barrier
   // NS4: ttg.local_load
-  // NS4: rocdl.s.setprio 1
+  // NS4-NOT: rocdl.s.setprio
   // NS4: ttg.local_store
+  // NS4-NOT: rocdl.s.barrier
   // NS4-NOT: hcug.cond_barrier
   // NS4: tt.return
   tt.func @chained_compute_to_mem_war(%lo: index, %hi: index, %step: index, %a: !a, %b: !b, %c: !acc, %v: !tile) {
@@ -456,6 +459,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // Both operations introduce local barriers during lowering.
   // NS4-LABEL: tt.func @chained_implicit_barriers
   // NS4-NOT: hcug.cond_barrier
+  // NS4-NOT: rocdl.s.setprio
   // NS4: tt.return
   tt.func @chained_implicit_barriers(%lo: index, %hi: index, %step: index, %a: !a, %b: !b, %c: !acc, %v: !tile) {
     %s0 = ttg.local_alloc : () -> !buf
@@ -479,6 +483,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
   // NS4-LABEL: tt.func @chained_lds_pointers
   // NS4-NOT: hcug.cond_barrier
+  // NS4-NOT: rocdl.s.setprio
   // NS4: tt.return
   tt.func @chained_lds_pointers(%lo: index, %hi: index, %step: index, %a: !a, %b: !b, %c: !acc, %v: !tile,
                                 %p: !tt.ptr<f16, 3>, %ps: tensor<64x16x!tt.ptr<f16, 3>, #src>) {
@@ -505,8 +510,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // The next iteration reads the previous segment's write before its first store.
   // NS4-LABEL: tt.func @chained_backedge_raw
   // NS4-NOT: hcug.cond_barrier
-  // NS4: rocdl.s.setprio 1
-  // NS4-NOT: hcug.cond_barrier
+  // NS4-NOT: rocdl.s.setprio
+  // NS4-NOT: rocdl.s.barrier
   // NS4: tt.return
   tt.func @chained_backedge_raw(%lo: index, %hi: index, %step: index, %a: !a, %b: !b, %c: !acc, %v: !tile) {
     %s0 = ttg.local_alloc : () -> !buf
@@ -523,6 +528,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
   // NS4-LABEL: tt.func @chained_unsafe_writes
   // NS4-NOT: hcug.cond_barrier
+  // NS4-NOT: rocdl.s.setprio
   // NS4: tt.return
   tt.func @chained_unsafe_writes(%lo: index, %hi: index, %step: index, %a: !a, %b: !b, %c: !acc, %v: !tile, %cond: i1, %unknown: !buf) {
     %s0 = ttg.local_alloc : () -> !buf
@@ -556,7 +562,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // NS4-LABEL: tt.func @chained_scalar_atomic
   // NS4-NOT: hcug.cond_barrier
   // NS4: tt.atomic_rmw
-  // NS4: rocdl.s.setprio 1
+  // NS4-NOT: rocdl.s.setprio
+  // NS4-NOT: rocdl.s.barrier
   // NS4-NOT: hcug.cond_barrier
   // NS4: tt.return
   tt.func @chained_scalar_atomic(%lo: index, %hi: index, %step: index, %a: !a, %b: !b, %c: !acc, %v: !tile, %p: !tt.ptr<i32>) {
@@ -696,7 +703,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx942", "ttg.threads-per-warp" = 64 : i32} {
   // ASYNC936-LABEL: tt.func @async_chained_nw4
   // ASYNC936-NOT: hcug.cond_barrier
+  // ASYNC936-NOT: rocdl.s.setprio
   // ASYNC936-COUNT-2: ttg.async_wait %{{[^, ]+}} {num = 0 : i32}
+  // ASYNC936-NOT: rocdl.s.setprio
   // ASYNC936-NOT: hcug.cond_barrier
   // ASYNC936: tt.return
   // NS4-LABEL: tt.func @async_chained_nw4
@@ -754,14 +763,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 
-  // A failure in the second cluster must leave the first wait unchanged.
+  // A failure in the second cluster must leave the first wait and loop unchanged.
   // NS4-LABEL: tt.func @async_chained_preflight
   // NS4-NOT: hcug.cond_barrier
+  // NS4-NOT: rocdl.s.setprio
   // NS4: ttg.async_wait %{{[^, ]+}} {num = 0 : i32}
-  // NS4: rocdl.s.setprio 1
+  // NS4-NOT: rocdl.s.setprio
   // NS4: ttg.async_wait {num = 1 : i32}
   // NS4-NOT: hcug.cond_barrier
   // NS4: scf.for
+  // NS4-NOT: rocdl.s.setprio
   // NS4-COUNT-2: ttg.async_wait %{{[^, ]+}} {num = 0 : i32}
   // NS4-NOT: hcug.cond_barrier
   // NS4: tt.return
@@ -811,7 +822,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx942", "ttg.threads-per-warp" = 64 : i32} {
   // ASYNC936-LABEL: tt.func @async_chained_nw8
   // ASYNC936-NOT: hcug.cond_barrier
+  // ASYNC936-NOT: rocdl.s.setprio
   // ASYNC936-COUNT-2: ttg.async_wait %{{[^, ]+}} {num = 0 : i32}
+  // ASYNC936-NOT: rocdl.s.setprio
   // ASYNC936-NOT: hcug.cond_barrier
   // ASYNC936: tt.return
   // NS4-LABEL: tt.func @async_chained_nw8

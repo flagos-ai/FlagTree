@@ -106,10 +106,6 @@ def is_in_thread_transpose_enabled(arch, option=None):
 _AMDGCN_TARGET_RE = re.compile(r'\.amdgcn_target\s+"amdgcn-amd-amdhsa-[^-"]*-(gfx[0-9a-z]+(?::[a-z0-9]+[+-])*)"')
 
 
-def _target_id(arch):
-    return arch if ":" in arch else f"{arch}:xnack-"
-
-
 def _retarget_clang_args(clang_args, asm_text):
     m = _AMDGCN_TARGET_RE.search(asm_text)
     args = [a for a in clang_args if a != ""]
@@ -213,8 +209,7 @@ class HIPOptions:
             raise ValueError(f"pipeline_merge_loads must be 'off', 'all' or 'any', "
                              f"got {self.pipeline_merge_loads!r}")
         # end flagtree pipeline enhance
-        arch_base = (self.arch or "").split(":")[0]
-        gfx_major = int(arch_base[3:-2])  # Drop "gfx" prefix and minor/patch number
+        gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
         object.__setattr__(self, 'warp_size', warp_size)
         assert self.num_warps > 0 and (self.num_warps & (self.num_warps - 1)) == 0, \
@@ -226,7 +221,7 @@ class HIPOptions:
         if self.use_in_thread_transpose is not None and not isinstance(self.use_in_thread_transpose, bool):
             raise ValueError(f"use_in_thread_transpose must be a bool or None, got {self.use_in_thread_transpose!r}")
 
-        if (arch_base == 'gfx950') and (self.kpack != 1):
+        if (self.arch == 'gfx950') and (self.kpack != 1):
             warnings.warn(
                 f"kpack is deprecated starting from gfx950 and will be removed in later releases. So for now kpack = {self.kpack} will be overwritten to 1 to make transitioning easier."
             )
@@ -268,11 +263,14 @@ class HIPBackend(BaseBackend):
         self.binary_ext = "hsaco"
 
     def get_target_name(self, options) -> str:
-        arch_base = (options.arch or "").split(":")[0]
-        return f"hip:{arch_base}"
+        return f"hip:{options.arch}"
 
     def set_env_option_defaults(self, options: dict) -> None:
         arch = options.get("arch") or knobs.runtime.override_arch or self.target.arch
+        # knobs.hcu.use_async_copy is an env_bool (default False), so an explicit
+        # per-kernel use_async_copy overrides the env default, whereas env_opt_bool
+        # knobs (use_block_pingpong, use_in_thread_transpose) and pipeline_enhance
+        # override per-kernel options.
         use_async_copy = options.get("use_async_copy")
         if use_async_copy is None:
             use_async_copy = bool(knobs.hcu.use_async_copy)
@@ -294,7 +292,7 @@ class HIPBackend(BaseBackend):
             pml = HIPOptions.pipeline_merge_loads
         elif pml not in ("off", "all", "any"):
             raise ValueError(f"pipeline_merge_loads must be 'off', 'all' or 'any', got {pml!r}")
-        if not knobs.hcu.pipeline_enhance:
+        if not knobs.hcu.pipeline_enhance or not self._has_pipeline_enhance_passes():
             pip = True
             pml = "off"
         options["pipeline_index_prefetch"] = pip
@@ -305,12 +303,11 @@ class HIPBackend(BaseBackend):
         legacy_sched_variant = opts.pop("instruction_sched_variant", None)
         args = {'arch': knobs.runtime.override_arch or self.target.arch}
 
-        arch = (opts.get("arch") or args["arch"]).split(":")[0]
-        if opts.get("num_ctas", 1) > 1 and not hcu.supports_multi_cta_launch(arch):
+        if opts.get("num_ctas", 1) > 1 and not hcu.supports_multi_cta_launch(self.target.arch):
             raise ValueError(f"num_ctas > 1 not supported on {self.target.arch}")
 
         # Enable XF32 (TF32) for CDNA3 GPUs
-        if arch == 'gfx942':
+        if self.target.arch == 'gfx942':
             allowed_dot_input_precisions = set(HIPOptions.allowed_dot_input_precisions)
             allowed_dot_input_precisions.update({'tf32'})
             args["allowed_dot_input_precisions"] = tuple(sorted(allowed_dot_input_precisions))
@@ -321,11 +318,12 @@ class HIPBackend(BaseBackend):
         fp8_storage = tuple(opts.get("supported_fp8_dtypes", args.get("supported_fp8_dtypes", _FP8)))
         args["supported_fp8_cast_dtypes"] = tuple(dtype for dtype in fp8_storage if dtype in _FP8)
         args["descriptor_dtypes"] = _BYTE_DTYPES + _WIDE_DTYPES + fp8_storage
+        arch = (opts.get("arch") or args["arch"]).split(":")[0]
         if arch in _HCU_MMAC_ARCHES:
             # gfx946 also supports 128-bit transfers (two coalesced 64-bit elements).
             args["async_copy_dtypes"] = _BYTE_DTYPES + fp8_storage + (_WIDE_DTYPES if arch == "gfx946" else ())
 
-        if arch == 'gfx950':
+        if self.target.arch == 'gfx950':
             deprecated_fp8_dot_operand_dtypes = set(HIPOptions.deprecated_fp8_dot_operand_dtypes)
             deprecated_fp8_dot_operand_dtypes.update({"fp8e5b16", "fp8e4b8"})
             args["deprecated_fp8_dot_operand_dtypes"] = tuple(sorted(deprecated_fp8_dot_operand_dtypes))
@@ -509,9 +507,8 @@ class HIPBackend(BaseBackend):
                 "-mllvm=-support-512-vgprs=true",
             ],
         }
-        arch_base = (options.arch or "").split(":")[0]
-        if arch_base in arch_args:
-            options_args = arch_args[arch_base]
+        if options.arch in arch_args:
+            options_args = arch_args[options.arch]
         else:
             raise ValueError(f"Unknown arch: {options.arch}")
 
@@ -543,7 +540,7 @@ class HIPBackend(BaseBackend):
         clang_args = [
             "-target",
             hcu.TARGET_TRIPLE,
-            f"-mcpu={_target_id(options.arch)}",
+            f"-mcpu={options.arch}:xnack-",
             "-mllvm=-check-valu-data-forward-hazards=0",
             "-mllvm=-disable-cluster-lds-memops=true",
             # Note: when register spill after ds_read_matrix, result is wrong for compiler backend. disable current.
@@ -580,7 +577,6 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def make_ttgir(mod, metadata, options):
-        arch_base = (options.arch or "").split(":")[0]
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         # Fuse remote transfers before inserting the implicit runtime arguments,
@@ -588,7 +584,7 @@ class HIPBackend(BaseBackend):
         tle.passes.add_fuse_remote_transfers(pm)
         if DistributedRtContext().is_lite_mode:
             tle.passes.add_params_for_distribution(pm)
-        passes.ttir.add_convert_to_ttgpuir(pm, f"hip:{arch_base}", options.num_warps, options.warp_size,
+        passes.ttir.add_convert_to_ttgpuir(pm, f"hip:{options.arch}", options.num_warps, options.warp_size,
                                            options.num_ctas)
         tle.raw_passes.add_tle_convert_arg_to_memdesc(pm)
         tle.raw_passes.add_tle_remove_redundant_copy(pm)
@@ -597,7 +593,7 @@ class HIPBackend(BaseBackend):
         # flagtree tle: lower tle.insert_tile
         tle.passes.add_lower_insert_tile(pm)
         # TritonDistributed Extension
-        # distributed.passes.ttir.add_convert_to_ttgpuir_ext(pm, f"hip:{arch_base}", options.num_warps,
+        # distributed.passes.ttir.add_convert_to_ttgpuir_ext(pm, f"hip:{options.arch}", options.num_warps,
         #                                                    options.warp_size, options.num_ctas)
         pm.run(mod, 'make_ttgir_early')
         pm = ir.pass_manager(mod.context)
@@ -615,16 +611,16 @@ class HIPBackend(BaseBackend):
         tle.passes.add_optimize_local_pointer_stores(pm)
         # Explicit TLE requests are independent of automatic loop pipelining.
         # Validate vector/mask widths before constructing native LDS copies.
-        hcu.passes.ttgpuir.add_coalesce_async_copy(pm, arch_base)
+        hcu.passes.ttgpuir.add_coalesce_async_copy(pm, options.arch)
         tle.passes.add_lower_async_load(pm)
-        hcu.passes.ttgpuir.add_coalesce_async_copy(pm, arch_base)
+        hcu.passes.ttgpuir.add_coalesce_async_copy(pm, options.arch)
         # end flagtree tle
-        hcu.passes.ttgpuir.add_accelerate_matmul(pm, arch_base, options.matrix_instr_nonkdim, options.kpack,
+        hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack,
                                                  options.mmac_layout_force)
         passes.ttgpuir.add_remove_layout_conversions(pm)
         if options.optimize_epilogue:
             hcu.passes.ttgpuir.add_optimize_epilogue(pm)
-        hcu.passes.ttgpuir.add_optimize_dot_operands(pm, arch_base)
+        hcu.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
 
         hcu.passes.ttgpuir.add_mls_encoding_insertion(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)
@@ -648,7 +644,7 @@ class HIPBackend(BaseBackend):
                                                                              and not global_prefetch)
         hcu.passes.ttgpuir.add_mls_stream_pipeline(pm, options.num_stages, global_prefetch, async_copy_single_buffer)
 
-        use_block_pingpong = is_pingpong_schedule_enabled(arch_base, use_async_copy, options.use_block_pingpong)
+        use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy, options.use_block_pingpong)
         HIPBackend._add_schedule_loops(pm, options)  # flagtree pipeline enhance
 
         if not options.wasp_enabled:
@@ -658,17 +654,17 @@ class HIPBackend(BaseBackend):
             else:
                 hcu.passes.ttgpuir.add_pipeline(pm, use_async_copy, use_block_pingpong)
         if use_async_copy:
-            hcu.passes.ttgpuir.add_coalesce_async_copy(pm, arch_base)
+            hcu.passes.ttgpuir.add_coalesce_async_copy(pm, options.arch)
         passes.common.add_canonicalizer(pm)
         if options.schedule_hint.lower() != "none":
             for hint in options.schedule_hint.split(","):
-                hcu.passes.ttgpuir.insert_instruction_sched_hints(pm, hint.strip())
+                hcu.passes.ttgpuir.insert_instruction_sched_hints(pm, hint)
         passes.ttgpuir.add_remove_layout_conversions(pm)
 
         hcu.passes.ttgpuir.add_mls_lowering_pass(pm)
 
         passes.ttgpuir.add_reduce_data_duplication(pm)
-        if is_in_thread_transpose_enabled(arch_base, options.use_in_thread_transpose):
+        if is_in_thread_transpose_enabled(options.arch, options.use_in_thread_transpose):
             hcu.passes.ttgpuir.add_in_thread_transpose(pm)
             passes.ttgpuir.add_remove_layout_conversions(pm)
         hcu.passes.ttgpuir.add_reorder_instructions(pm)
@@ -678,7 +674,7 @@ class HIPBackend(BaseBackend):
         if options.wasp_enabled:
             passes.ttgpuir.add_warp_specialize_hcu(pm, 2, options.wdra_enabled, options.wasp_num_load_warps,
                                                    options.wasp_num_mma_warps)
-            hcu.passes.ttgpuir.add_accelerate_matmul(pm, arch_base, options.matrix_instr_nonkdim, options.kpack,
+            hcu.passes.ttgpuir.add_accelerate_matmul(pm, options.arch, options.matrix_instr_nonkdim, options.kpack,
                                                      options.mmac_layout_force)
             passes.ttgpuir.add_remove_layout_conversions(pm)
             if options.optimize_epilogue:
@@ -691,7 +687,7 @@ class HIPBackend(BaseBackend):
             passes.common.add_canonicalizer(pm)
             hcu.passes.ttgpuir.add_convert_to_buffer_ops(
                 pm,
-                arch_base,
+                options.arch,
                 knobs.hcu.use_buffer_atomics,
                 knobs.hcu.buffer_ops_analyze_small_tensor_range,
             )
@@ -701,7 +697,7 @@ class HIPBackend(BaseBackend):
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
         if 1:  #use_async_copy:
-            hcu.passes.ttgpuir.add_update_async_wait_count(pm, arch_base)
+            hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
         pm.run(mod, 'make_ttgir')
         diagnostics = mod.get_operation().get_str_attr("hcug.async_load_diagnostics")
         if diagnostics:
@@ -712,11 +708,17 @@ class HIPBackend(BaseBackend):
 
     # begin flagtree pipeline enhance
     @staticmethod
+    def _has_pipeline_enhance_passes() -> bool:
+        try:
+            _ = hcu.passes.ttgpuir.add_merge_duplicate_loads
+            return True
+        except AttributeError:
+            return False
+
+    @staticmethod
     def _add_schedule_loops(pm, options):
         """Schedule loops and optionally merge duplicate loads under FLAGTREE_PIPELINE_ENHANCE."""
-        try:
-            add_merge_duplicate_loads = hcu.passes.ttgpuir.add_merge_duplicate_loads
-        except AttributeError:
+        if not HIPBackend._has_pipeline_enhance_passes():
             hcu.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
             return
         enhance = knobs.hcu.pipeline_enhance
@@ -726,7 +728,7 @@ class HIPBackend(BaseBackend):
             (not enhance) or options.pipeline_index_prefetch,
         )
         if enhance and options.pipeline_merge_loads != "off":
-            add_merge_duplicate_loads(pm, options.pipeline_merge_loads)
+            hcu.passes.ttgpuir.add_merge_duplicate_loads(pm, options.pipeline_merge_loads)
 
     # end flagtree pipeline enhance
 
@@ -749,19 +751,18 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def make_llir(src, metadata, options):
-        arch_base = (options.arch or "").split(":")[0]
         mod = src
         # TritonGPU -> LLVM-IR (MLIR)
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
-        hcu.passes.ttgpuir.add_update_async_wait_count(pm, arch_base)
+        hcu.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
         # custom_lds_size is an experimental parameter that defines amount of LDS available
         # for one thread block. Measured in bytes.
         #
         # If custom_lds_size = 0, pass will consider all LDS is available for one threads block,
         # LDS size is determined by provided arch name.
         custom_lds_size = 0
-        hcu.passes.ttgpuir.add_optimize_lds_usage(pm, arch_base, custom_lds_size)
+        hcu.passes.ttgpuir.add_optimize_lds_usage(pm, options.arch, custom_lds_size)
         passes.convert.add_scf_to_cf(pm)
         passes.gluon.add_inliner(pm)
         passes.convert.add_index_to_llvmir(pm)
@@ -790,10 +791,10 @@ class HIPBackend(BaseBackend):
         ## 3. __HIP_FTZ is default to 1 and not exposed as a kernel argument.
         ##    For now it is used as a controller for developers only.
         __HIP_FTZ = True
-        hcu.passes.ttgpuir.add_to_llvmir(pm, arch_base, __HIP_FTZ)
-        hcu.passes.ttgpuir.set_func_inline_attrs(pm, arch_base)
+        hcu.passes.ttgpuir.add_to_llvmir(pm, options.arch, __HIP_FTZ)
+        hcu.passes.ttgpuir.set_func_inline_attrs(pm, options.arch)
         # TritonDistributed Extension: distributed -> llvm
-        distributed.passes.ttgpuir.hcu.add_distributed_to_llvm(pm, arch_base, __HIP_FTZ)
+        distributed.passes.ttgpuir.hcu.add_distributed_to_llvm(pm, options.arch, __HIP_FTZ)
         passes.common.add_canonicalizer(pm)
         passes.common.add_cse(pm)
 
@@ -804,7 +805,7 @@ class HIPBackend(BaseBackend):
         passes.common.add_symbol_dce(pm)
 
         if options.wasp_enabled:
-            hcu.passes.ttgpuir.add_warp_specialize_to_llvm(pm, arch_base, options.wasp_num_load_warps,
+            hcu.passes.ttgpuir.add_warp_specialize_to_llvm(pm, options.arch, options.wasp_num_load_warps,
                                                            options.wasp_num_mma_warps, options.wdra_enabled,
                                                            options.wdra_num_load_regs or 0,
                                                            options.wdra_num_mma_regs_main or 0,
@@ -815,7 +816,7 @@ class HIPBackend(BaseBackend):
             passes.common.add_symbol_dce(pm)
 
         if options.schedule_hint.lower() != "none":
-            hcu.passes.ttgpuir.lower_instruction_sched_hints(pm, arch_base, options.num_stages)
+            hcu.passes.ttgpuir.lower_instruction_sched_hints(pm, options.arch, options.num_stages)
 
         # This can not be moved below the di_scope pass
         if HIPBackend.instrumentation:
@@ -855,11 +856,11 @@ class HIPBackend(BaseBackend):
         target_features = ''
         if knobs.compilation.enable_asan:
             target_features = '+xnack'
-        llvm.attach_datalayout(llvm_mod, hcu.TARGET_TRIPLE, arch_base, target_features)
+        llvm.attach_datalayout(llvm_mod, hcu.TARGET_TRIPLE, options.arch, target_features)
 
         # Set various control constants on the LLVM module so that device
         # libraries can resolve references to them.
-        hcu.set_isa_version(llvm_mod, arch_base)
+        hcu.set_isa_version(llvm_mod, options.arch)
         hcu.set_abi_version(llvm_mod, 500)
         hcu.set_bool_control_constant(llvm_mod, "__oclc_finite_only_opt", False)
         hcu.set_bool_control_constant(llvm_mod, "__oclc_correctly_rounded_sqrt32", True)
@@ -879,7 +880,7 @@ class HIPBackend(BaseBackend):
         # The public kernel should be kernel 0.
         fns[0].set_calling_conv(hcu.CALLING_CONV_AMDGPU_KERNEL)
         fns[0].add_fn_attr("amdgpu-flat-work-group-size", f"1,{options.num_warps*options.warp_size}")
-        if "memory-bound-attention" in [h.strip() for h in options.schedule_hint.split(',')]:
+        if "memory-bound-attention" in options.schedule_hint.split(','):
             fns[0].add_fn_attr("amdgpu-sched-strategy", "iterative-ilp")
         fns[0].add_fn_attr("uniform-work-group-size", "true")
         # LLVM HCUGPU backend supports the attribute "hcugpu-waves-per-eu"="<min>[, <max>]".
@@ -916,7 +917,7 @@ class HIPBackend(BaseBackend):
                 metadata['use_dushmem'] = True
                 break
 
-        link_flagcx(llvm_mod, options.extern_libs, llvm, hcu, arch_base)
+        link_flagcx(llvm_mod, options.extern_libs, llvm, hcu, options.arch)
 
         if knobs.compilation.enable_asan:
             default_libdir = Path(__file__).parent / 'lib'
@@ -939,13 +940,13 @@ class HIPBackend(BaseBackend):
             default_libdir = Path(__file__).parent / 'lib'
             llvm.link_extern_libs(llvm_mod, [str(default_libdir / "libnvshmem_device.bc")])
 
-        llvm.optimize_module(llvm_mod, llvm.OPTIMIZE_O3, arch_base, '', [], options.enable_fp_fusion)
+        llvm.optimize_module(llvm_mod, llvm.OPTIMIZE_O3, options.arch, '', [], options.enable_fp_fusion)
 
         # Architectures with architected SGPRs store the workgroup id in ttmp9 (X) and ttmp7 (Y[15:0], Z[31:16]).
         # These attributes are used to determine if Z should be masked out when loading Y. They are inferred during
         # optimize_module from calls to @llvm.amdgcn.workgroup.id.x/y/z(). We cannot rely on this because a
         # dispatch dimensions might be used even if there is no program_id() call for it.
-        if hcu.has_architected_sgprs(arch_base):
+        if hcu.has_architected_sgprs(options.arch):
             fns[0].remove_fn_attr("amdgpu-no-workgroup-id-x")
             fns[0].remove_fn_attr("amdgpu-no-workgroup-id-y")
             fns[0].remove_fn_attr("amdgpu-no-workgroup-id-z")
@@ -985,8 +986,8 @@ class HIPBackend(BaseBackend):
         # into loops to avoid register spills in the MachineSinking pass, while it
         # can also lead to regression in some cases. But from current observation,
         # the regression is not significant. It would be better to have some heuristics.
-        if 'attention' in [h.strip() for h in options.schedule_hint.split(',')]:
-            flags.append('-mllvm=-sink-insts-to-avoid-spills=true')
+        if options.schedule_hint == 'attention':
+            flags.append('sink-insts-to-avoid-spills')
         # features = '-real-true16' if 'gfx11' in options.arch else ''
         # amdgcn = llvm.translate_to_asm(src, hcu.TARGET_TRIPLE, options.arch, features, flags, options.enable_fp_fusion,
         #                                False)
@@ -1010,7 +1011,7 @@ class HIPBackend(BaseBackend):
             asm_file = tempfile.mktemp(suffix=".amdgcn")
             # dcc or aillvm clang: both drive llir -> .s
             asm_compiler = str(dcc) if use_dcc else HIPBackend.path_to_rocm_clang()
-            asm_args = (["-target", hcu.TARGET_TRIPLE, f"-mcpu={_target_id(options.arch)}", "-O3"]
+            asm_args = (["-target", hcu.TARGET_TRIPLE, f"-mcpu={options.arch}", "-O3"]
                         if use_dcc else HIPBackend._get_clang_args(metadata, options) + flags)
             if metadata.get("hcu_tle_raw"):
                 # The cluster-lds pass regroups the LDS reads a raw region
@@ -1021,7 +1022,7 @@ class HIPBackend(BaseBackend):
             if metadata['use_dushmem']:
                 from triton.experimental.tle.raw.hcu.dushmem import resolve_dushmem_device_bitcode
                 linked_file = tempfile.mktemp(suffix="_linked.bc")
-                bitcode = resolve_dushmem_device_bitcode(arch=options.arch.split(":")[0])
+                bitcode = resolve_dushmem_device_bitcode(arch=options.arch)
                 llvm_link = str(HIPBackend.path_to_rocm_llvm() / "bin" / "llvm-link")
                 link_command = [
                     llvm_link,

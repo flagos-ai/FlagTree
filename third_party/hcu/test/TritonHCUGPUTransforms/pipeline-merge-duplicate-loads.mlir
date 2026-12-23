@@ -193,4 +193,103 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     } {hcug.has_scheduled_loads, tt.scheduled_max_stage = 2 : i32}
     tt.return %loop#0, %loop#1 : tensor<64xi32, #S0>, tensor<64xi32, #S1>
   }
+
+  // In mode=any, an unscheduled index load feeding a scheduled tt.load
+  // (e.g. from pipeline_index_prefetch=False) must not be merged into a
+  // scheduled duplicate, nor may an unscheduled copy feeding an earlier stage.
+  // COMMON-LABEL: tt.func @unscheduled_index_and_earlier_stage_not_merged
+  // COMMON: scf.for
+  // COMMON-COUNT-3: tt.load
+  // COMMON-NOT: ttg.convert_layout
+  // COMMON: scf.yield
+  // COMMON: scf.for
+  // COMMON-COUNT-2: tt.load
+  // COMMON-NOT: ttg.convert_layout
+  // COMMON: scf.yield
+  tt.func @unscheduled_index_and_earlier_stage_not_merged(
+      %lb : i32, %ub : i32, %step : i32,
+      %idx_base : !tt.ptr<i32> {tt.divisibility = 16 : i32},
+      %data_base : !tt.ptr<i32> {tt.divisibility = 16 : i32}) -> (tensor<64xi32, #S0>, tensor<64xi32, #S1>) {
+    %c64 = arith.constant 64 : i32
+    %z0 = arith.constant dense<0> : tensor<64xi32, #S0>
+    %z1 = arith.constant dense<0> : tensor<64xi32, #S1>
+    %l0:2 = scf.for %iv = %lb to %ub step %step iter_args(%acc0 = %z0, %acc1 = %z1) -> (tensor<64xi32, #S0>, tensor<64xi32, #S1>) : i32 {
+      %k = arith.muli %iv, %c64 : i32
+      %r0 = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #S0>
+      %k0 = tt.splat %k : i32 -> tensor<64xi32, #S0>
+      %o0 = arith.addi %k0, %r0 : tensor<64xi32, #S0>
+      %b0 = tt.splat %idx_base : !tt.ptr<i32> -> tensor<64x!tt.ptr<i32>, #S0>
+      %p0 = tt.addptr %b0, %o0 : tensor<64x!tt.ptr<i32>, #S0>, tensor<64xi32, #S0>
+      %idx = tt.load %p0 : tensor<64x!tt.ptr<i32>, #S0>
+      %db0 = tt.splat %data_base : !tt.ptr<i32> -> tensor<64x!tt.ptr<i32>, #S0>
+      %dp0 = tt.addptr %db0, %idx : tensor<64x!tt.ptr<i32>, #S0>, tensor<64xi32, #S0>
+      %data = tt.load %dp0 {hcug.pipelined_load_dist = 0 : i32, loop.cluster = 0 : i32, loop.stage = 0 : i32} : tensor<64x!tt.ptr<i32>, #S0>
+      %r1 = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #S1>
+      %k1 = tt.splat %k : i32 -> tensor<64xi32, #S1>
+      %o1 = arith.addi %k1, %r1 : tensor<64xi32, #S1>
+      %b1 = tt.splat %idx_base : !tt.ptr<i32> -> tensor<64x!tt.ptr<i32>, #S1>
+      %p1 = tt.addptr %b1, %o1 : tensor<64x!tt.ptr<i32>, #S1>, tensor<64xi32, #S1>
+      %dup = tt.load %p1 {hcug.pipelined_load_dist = 0 : i32, loop.cluster = 0 : i32, loop.stage = 0 : i32} : tensor<64x!tt.ptr<i32>, #S1>
+      %n0 = arith.addi %acc0, %data {loop.cluster = 1 : i32, loop.stage = 2 : i32} : tensor<64xi32, #S0>
+      %n1 = arith.addi %acc1, %dup {loop.cluster = 1 : i32, loop.stage = 2 : i32} : tensor<64xi32, #S1>
+      scf.yield %n0, %n1 : tensor<64xi32, #S0>, tensor<64xi32, #S1>
+    } {hcug.has_scheduled_loads, tt.scheduled_max_stage = 2 : i32}
+    %l1:2 = scf.for %iv = %lb to %ub step %step iter_args(%acc0 = %l0#0, %acc1 = %l0#1) -> (tensor<64xi32, #S0>, tensor<64xi32, #S1>) : i32 {
+      %k = arith.muli %iv, %c64 : i32
+      %r0 = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #S0>
+      %k0 = tt.splat %k : i32 -> tensor<64xi32, #S0>
+      %o0 = arith.addi %k0, %r0 : tensor<64xi32, #S0>
+      %b0 = tt.splat %idx_base : !tt.ptr<i32> -> tensor<64x!tt.ptr<i32>, #S0>
+      %p0 = tt.addptr %b0, %o0 : tensor<64x!tt.ptr<i32>, #S0>, tensor<64xi32, #S0>
+      %v0 = tt.load %p0 : tensor<64x!tt.ptr<i32>, #S0>
+      %early = arith.addi %v0, %r0 {loop.cluster = 0 : i32, loop.stage = 0 : i32} : tensor<64xi32, #S0>
+      %r1 = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #S1>
+      %k1 = tt.splat %k : i32 -> tensor<64xi32, #S1>
+      %o1 = arith.addi %k1, %r1 : tensor<64xi32, #S1>
+      %b1 = tt.splat %idx_base : !tt.ptr<i32> -> tensor<64x!tt.ptr<i32>, #S1>
+      %p1 = tt.addptr %b1, %o1 : tensor<64x!tt.ptr<i32>, #S1>, tensor<64xi32, #S1>
+      %v1 = tt.load %p1 {hcug.pipelined_load_dist = 0 : i32, loop.cluster = 0 : i32, loop.stage = 1 : i32} : tensor<64x!tt.ptr<i32>, #S1>
+      %n0 = arith.addi %acc0, %early {loop.cluster = 1 : i32, loop.stage = 2 : i32} : tensor<64xi32, #S0>
+      %n1 = arith.addi %acc1, %v1 {loop.cluster = 1 : i32, loop.stage = 2 : i32} : tensor<64xi32, #S1>
+      scf.yield %n0, %n1 : tensor<64xi32, #S0>, tensor<64xi32, #S1>
+    } {hcug.has_scheduled_loads, tt.scheduled_max_stage = 2 : i32}
+    tt.return %l1#0, %l1#1 : tensor<64xi32, #S0>, tensor<64xi32, #S1>
+  }
+}
+
+// -----
+
+#P0 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#P1 = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#DEC0 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#DEC1 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [2, 2], instrShape = [16, 16, 16], isTransposed = true}>
+!a = tensor<64x64xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>>
+!b = tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>
+!acc = tensor<64x64xf32, #mma>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx936", "ttg.threads-per-warp" = 64 : i32} {
+  // FP4 decode loads must not be merged so LowerLoops preserves per-operand decoded LDS staging.
+  // COMMON-LABEL: tt.func @fp4_decode_loads_not_merged
+  // COMMON: scf.for
+  // COMMON-COUNT-2: tt.load {{.*}}hcug.fp4_decode_load
+  // COMMON-NOT: ttg.convert_layout %{{.*}} : tensor<64x32xi8
+  // COMMON: scf.yield
+  tt.func @fp4_decode_loads_not_merged(
+      %lb : index, %ub : index, %step : index,
+      %p0 : tensor<64x32x!tt.ptr<i8>, #P0>,
+      %init : !acc) -> !acc {
+    %p1 = ttg.convert_layout %p0 : tensor<64x32x!tt.ptr<i8>, #P0> -> tensor<64x32x!tt.ptr<i8>, #P1>
+    %res = scf.for %i = %lb to %ub step %step iter_args(%c = %init) -> (!acc) {
+      %x = tt.load %p0 {hcug.fp4_decode_load, hcug.pipelined_load_dist = 0 : i32, loop.cluster = 0 : i32, loop.stage = 0 : i32} : tensor<64x32x!tt.ptr<i8>, #P0>
+      %y = tt.load %p1 {hcug.fp4_decode_load, hcug.pipelined_load_dist = 0 : i32, loop.cluster = 0 : i32, loop.stage = 0 : i32} : tensor<64x32x!tt.ptr<i8>, #P1>
+      %fa = ttg.fp4_to_fp %x {axis = 1 : i32} : tensor<64x32xi8, #P0> -> tensor<64x64xf16, #DEC0>
+      %fb = ttg.fp4_to_fp %y {axis = 1 : i32} : tensor<64x32xi8, #P1> -> tensor<64x64xf16, #DEC1>
+      %a = ttg.convert_layout %fa : tensor<64x64xf16, #DEC0> -> !a
+      %b = ttg.convert_layout %fb : tensor<64x64xf16, #DEC1> -> !b
+      %d = tt.dot %a, %b, %c {loop.cluster = 1 : i32, loop.stage = 1 : i32} : !a * !b -> !acc
+      scf.yield %d : !acc
+    } {hcug.fp4_dot_loop, hcug.has_scheduled_loads, tt.scheduled_max_stage = 1 : i32}
+    tt.return %res : !acc
+  }
 }

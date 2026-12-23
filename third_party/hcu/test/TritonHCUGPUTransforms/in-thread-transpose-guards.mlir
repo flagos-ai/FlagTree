@@ -306,3 +306,58 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %rhs : !rhs
   }
 }
+
+// -----
+
+// 10. Multi-hop dequant chain (local_load -> extf -> mulf -> truncf -> tt.dot)
+// on a large 256x256x64 gfx936 dot must still hit the VGPR budget guard.
+// CHECK-NOT: amd_rotating_shared
+// CHECK-LABEL: tt.func public @itt_large_dot_multihop_dequant_gfx936_skipped
+// CHECK-NOT: hcug.in_thread_transpose
+// CHECK: tt.dot
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 32], warpsPerCTA = [8, 1], order = [1, 0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 2], instrShape = [16, 16, 16], isTransposed = false}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx936", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func public @itt_large_dot_multihop_dequant_gfx936_skipped(
+      %ptr: tensor<64x256x!tt.ptr<bf16>, #blocked>,
+      %lhs: tensor<256x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>>,
+      %scale: tensor<64x256xf32, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>) {
+    %acc = arith.constant dense<0.000000e+00> : tensor<256x256xf32, #mma>
+    %val = tt.load %ptr : tensor<64x256x!tt.ptr<bf16>, #blocked>
+    %alloc = ttg.local_alloc %val : (tensor<64x256xbf16, #blocked>) -> !ttg.memdesc<64x256xbf16, #shared, #smem>
+    %rhs_raw = ttg.local_load %alloc : !ttg.memdesc<64x256xbf16, #shared, #smem> -> tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>
+    %rhs_f32 = arith.extf %rhs_raw : tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>> to tensor<64x256xf32, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>
+    %rhs_scaled = arith.mulf %rhs_f32, %scale : tensor<64x256xf32, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>
+    %rhs = arith.truncf %rhs_scaled : tensor<64x256xf32, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>> to tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>
+    %dot = tt.dot %lhs, %rhs, %acc : tensor<256x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>> * tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>> -> tensor<256x256xf32, #mma>
+    tt.return
+  }
+}
+
+// -----
+
+// 11. Shared buffer read by two dot_op<1> local_loads with incompatible MFMA
+// rotating shared layouts (different instrShape/kWidth): skipped.
+// CHECK-NOT: amd_rotating_shared
+// CHECK-LABEL: tt.func public @itt_shared_buffer_incompatible_mfma_consumers_skipped
+// CHECK-NOT: hcug.in_thread_transpose
+// CHECK: ttg.local_load
+// CHECK: ttg.local_load
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#mma16 = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 1], instrShape = [16, 16, 16], isTransposed = false}>
+#mma32 = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 1], instrShape = [32, 32, 8], isTransposed = false}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx936", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func public @itt_shared_buffer_incompatible_mfma_consumers_skipped(%ptr: tensor<64x128x!tt.ptr<bf16>, #blocked>)
+      -> (tensor<64x128xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma16, kWidth = 4}>>,
+          tensor<64x128xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma32, kWidth = 8}>>) {
+    %val = tt.load %ptr : tensor<64x128x!tt.ptr<bf16>, #blocked>
+    %alloc = ttg.local_alloc %val : (tensor<64x128xbf16, #blocked>) -> !ttg.memdesc<64x128xbf16, #shared, #smem>
+    %r0 = ttg.local_load %alloc : !ttg.memdesc<64x128xbf16, #shared, #smem> -> tensor<64x128xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma16, kWidth = 4}>>
+    %r1 = ttg.local_load %alloc : !ttg.memdesc<64x128xbf16, #shared, #smem> -> tensor<64x128xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma32, kWidth = 8}>>
+    tt.return %r0, %r1 : tensor<64x128xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma16, kWidth = 4}>>, tensor<64x128xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma32, kWidth = 8}>>
+  }
+}

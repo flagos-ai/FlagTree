@@ -349,7 +349,8 @@ bool canCrossLocalLoad(ttg::LocalLoadOp load, Operation *other,
     return arg && arg.getOwner() == forOp.getBody() &&
            arg.getArgNumber() >= forOp.getNumInductionVars();
   }
-  // Hoisting a copy before a read requires proving the target ring cannot alias.
+  // Hoisting a copy before a read requires proving the target ring cannot
+  // alias.
   return slot.getSrc().getDefiningOp<ttg::LocalAllocOp>() &&
          !mayAliasLocalAlloc(load.getSrc(), slot.getSrc());
 }
@@ -1121,15 +1122,18 @@ LogicalResult Pingponger::transformChainedDotSchedule(OpBuilder &builder,
 
   // On gfx936 UpdateAsyncWaitCount may replace non-buffer copies and waits
   // with synchronous stores and extra local barriers.
+  // Bail out before mutating the loop when asymmetric sync cannot be applied
+  // safely so non-pingpongable loops do not pay extra CTA barriers /
+  // lgkmcnt(0).
   bool canAddAsymmetricSync =
       numWarps >= 2 && numWarps % 2 == 0 &&
       !(isGfx936 && !asyncCopyOps.empty()) &&
       !hasCrossWarpSyncOp(
           forOp, {memoryClusterStartOps[0], memoryClusterStartOps[1]}) &&
       hasSafeChainedDotSharedMemSchedule(forOp, dotOps, memoryClusterStartOps);
-  if (canAddAsymmetricSync &&
+  if (!canAddAsymmetricSync ||
       failed(waitForOwnPreviousAsyncGroups(memoryClusterStartOps)))
-    canAddAsymmetricSync = false;
+    return failure();
 
   builder.setInsertionPointToStart(forOp.getBody());
   // ComputeCluster 1
@@ -1207,8 +1211,7 @@ LogicalResult Pingponger::transformChainedDotSchedule(OpBuilder &builder,
                 /* ds= */ dsAttr),
             false);
 
-  if (canAddAsymmetricSync)
-    addAsymmetricSyncToLoop(builder, loc);
+  addAsymmetricSyncToLoop(builder, loc);
   return success();
 }
 
@@ -1402,7 +1405,9 @@ void Pingponger::getDotPingponged() {
     return;
   }
 
-  // gfx936 has only one CTA per CU for these eight-warp tiles.
+  // gfx936 has only one CTA per CU for eight-warp tiles and does not benefit
+  // from intra-CTA single-dot ping-pong (sync sliced clusters regress on 64
+  // KiB LDS and async copies may fall back to sync barriers).
   bool skipSingleDotNw8PP = isGfx936 && numWarps == 8;
   if (skipSingleDotNw8PP)
     return;

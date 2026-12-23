@@ -312,9 +312,7 @@ struct TritonHCUGPUUpdateAsyncWaitCountPass
   using Base::Base;
 
   void runOnOperation() override {
-    StringRef archBase =
-        StringRef(archGenerationName.getValue()).split(':').first;
-    tt::HCU::TargetInfo targetInfo(archBase.str());
+    tt::HCU::TargetInfo targetInfo(archGenerationName);
     if (!isCDNA(targetInfo.getISAFamily()) &&
         targetInfo.getISAFamily() != tt::HCU::ISAFamily::GFX1250) {
       return;
@@ -339,7 +337,7 @@ struct TritonHCUGPUUpdateAsyncWaitCountPass
 
     // Buffer conversion has finished. Any remaining gfx936 async copy would
     // require a global-to-LDS instruction that this DTK cannot lower.
-    if (archBase == "gfx936") {
+    if (archGenerationName == "gfx936") {
       m.walk([&](ttg::AsyncCopyGlobalToLocalOp copy) {
         OpBuilder builder(copy);
         auto loc = copy.getLoc();

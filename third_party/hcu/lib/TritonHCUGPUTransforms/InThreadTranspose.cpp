@@ -494,8 +494,7 @@ findReachableSMemOps(ttg::LocalLoadOp root) {
       }
 
       auto collectBackwardDefs = [&](Value val) -> LogicalResult {
-        auto backwardSearch =
-            traverseCFForValueDefs(val, visitedValsBackward);
+        auto backwardSearch = traverseCFForValueDefs(val, visitedValsBackward);
         if (failed(backwardSearch))
           return failure();
         for (auto def : backwardSearch.value()) {
@@ -566,25 +565,41 @@ bool exceedsGfx936DotRegBudget(const GlobalToSharedMemoryOpChain &pattern,
   // adding in-thread transpose temporaries pushes peak live VGPRs past 256 and
   // triggers heavy scratch spilling.
   constexpr unsigned kMaxDotVGPRsForITT = 192;
-  auto exceeds = [&](tt::DotOp dotOp) {
-    unsigned dotVGPRs = estimateTensorVGPRs(dotOp.getType()) +
-                        estimateTensorVGPRs(dotOp.getA().getType()) +
-                        estimateTensorVGPRs(dotOp.getB().getType());
+  auto exceeds = [&](Operation *dotOp) {
+    unsigned dotVGPRs = 0;
+    if (auto dot = dyn_cast<tt::DotOp>(dotOp)) {
+      dotVGPRs = estimateTensorVGPRs(dot.getType()) +
+                 estimateTensorVGPRs(dot.getA().getType()) +
+                 estimateTensorVGPRs(dot.getB().getType());
+    } else if (auto scaled = dyn_cast<tt::DotScaledOp>(dotOp)) {
+      dotVGPRs = estimateTensorVGPRs(scaled.getType()) +
+                 estimateTensorVGPRs(scaled.getA().getType()) +
+                 estimateTensorVGPRs(scaled.getB().getType());
+    } else {
+      return false;
+    }
     return dotVGPRs > kMaxDotVGPRsForITT;
   };
+  SmallVector<Operation *> worklist;
+  DenseSet<Operation *> visited;
   for (auto load : pattern.localLoads) {
+    Block *loadBlock = load->getBlock();
     for (Operation *user : load->getUsers()) {
-      if (auto dotOp = dyn_cast<tt::DotOp>(user)) {
-        if (exceeds(dotOp))
-          return true;
-      } else if (user->getNumResults() == 1) {
-        for (Operation *nextUser : user->getUsers()) {
-          if (auto dotOp = dyn_cast<tt::DotOp>(nextUser)) {
-            if (exceeds(dotOp))
-              return true;
-          }
-        }
-      }
+      if (user->getBlock() == loadBlock && visited.insert(user).second)
+        worklist.push_back(user);
+    }
+  }
+  while (!worklist.empty()) {
+    Operation *op = worklist.pop_back_val();
+    if (exceeds(op))
+      return true;
+    if (op->getNumRegions() != 0 || op->getNumResults() != 1 ||
+        !isMemoryEffectFree(op))
+      continue;
+    Block *opBlock = op->getBlock();
+    for (Operation *user : op->getUsers()) {
+      if (user->getBlock() == opBlock && visited.insert(user).second)
+        worklist.push_back(user);
     }
   }
   return false;
@@ -632,9 +647,11 @@ matchInThreadTransposePattern(ttg::LocalLoadOp lLoad) {
   }
 
   // Flipping shared-memory order only helps when every local_load reading this
-  // allocation wants the same K-contiguous dot operand order; otherwise (e.g.
-  // shared KV buffer read as both #linear and #dot_op<1>) the other reader
-  // degrades to scalar ds_read_u16.
+  // allocation wants the same K-contiguous dot operand order and compatible
+  // rotating shared layout; otherwise (e.g. shared KV buffer read as both
+  // #linear and #dot_op<1>, or incompatible MFMA shapes/kWidths) other readers
+  // would degrade.
+  Attribute expectedSharedEnc = createNewSharedEncoding(opTensorTy);
   for (auto otherLoad : pattern.localLoads) {
     auto otherTy = dyn_cast<RankedTensorType>(otherLoad.getType());
     if (!otherTy)
@@ -648,8 +665,9 @@ matchInThreadTransposePattern(ttg::LocalLoadOp lLoad) {
       return failure();
     }
     int otherKDim = otherDotEnc.getOpIdx() == 0 ? 1 : 0;
-    if (otherKDim != kDimNum) {
-      LDBG("Shared buffer has conflicting dot operand K-dim consumers");
+    if (otherKDim != kDimNum ||
+        createNewSharedEncoding(otherTy) != expectedSharedEnc) {
+      LDBG("Shared buffer has incompatible dot operand consumers");
       return failure();
     }
   }
