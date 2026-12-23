@@ -20,21 +20,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
+from functools import lru_cache
+
 import torch
 
-_cached_params = None
 
-
-def _init_npu_params():
-    global _cached_params
-    if _cached_params is not None:
-        return _cached_params
-
-    from triton.runtime.driver import driver
-
-    target = driver.active.get_current_target()
-    device = driver.active.get_current_device()
-    prop = driver.active.utils.get_device_properties(device)
+@lru_cache()
+def _get_npu_params(active_driver, device, target):
+    prop = active_driver.utils.get_device_properties(device)
 
     num_cube_core = prop["num_aicore"]
     num_vector_core = prop["num_aicore"]
@@ -49,7 +42,7 @@ def _init_npu_params():
         ub_size_in_kbytes = 256
         rf_size_in_kbytes = 128
 
-    _cached_params = {
+    return {
         'target': target,
         'device': device,
         'prop': prop,
@@ -58,7 +51,13 @@ def _init_npu_params():
         'ub_size_in_kbytes': ub_size_in_kbytes,
         'rf_size_in_kbytes': rf_size_in_kbytes,
     }
-    return _cached_params
+
+
+def _init_npu_params():
+    from triton.runtime.driver import driver
+
+    active = driver.active
+    return _get_npu_params(active, active.get_current_device(), active.get_current_target())
 
 
 def __getattr__(name):
