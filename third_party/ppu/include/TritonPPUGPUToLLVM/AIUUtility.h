@@ -157,7 +157,8 @@ AIULoadStrategy(unsigned numWarps, unsigned xElems, unsigned channelElems,
 // tensor [rows, S] when nothing past the row length V has to be zero filled,
 // and as the 3d tensor [rows, S / V, V] at x = 0 otherwise, which needs S to
 // be a multiple of V. A layout with neither form stays a plain load when S and
-// V are constants, and is copied by the threads when it is found at run time.
+// V are constants. A run-time stride is read with the dense layout, without
+// selecting the strided form.
 //
 // The widths of the size fields are not documented. On a PPU-ZW810E with
 // SDK 2.1.0, a 2d row length (Z) of 40000, a 3d row count (Y) of 32768 (40000
@@ -186,7 +187,6 @@ inline std::optional<int64_t> getAIUConstantInt(Value v) {
 enum class AIURowLayout {
   Dense,   // the row stride is the row length
   Strided, // the row stride and the row length are different constants
-  Runtime, // only known at run time
 };
 
 inline AIURowLayout getAIURowLayout(ValueRange strides, ValueRange shape,
@@ -204,7 +204,7 @@ inline AIURowLayout getAIURowLayout(ValueRange strides, ValueRange shape,
   std::optional<int64_t> stride = getAIUConstantInt(rowStride);
   std::optional<int64_t> length = getAIUConstantInt(rowLength);
   if (!stride || !length)
-    return AIURowLayout::Runtime;
+    return AIURowLayout::Dense;
   return *stride == *length ? AIURowLayout::Dense : AIURowLayout::Strided;
 }
 
