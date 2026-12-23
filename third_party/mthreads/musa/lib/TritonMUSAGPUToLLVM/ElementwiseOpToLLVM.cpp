@@ -567,9 +567,9 @@ struct FDivOpConversion
 };
 
 // RemoveLayoutConversions tags an i32 -> f32 conversion whose per-thread vector
-// width must survive lowering. Emit the whole group as one width-wide vector
-// cast. Return std::nullopt for an untagged op and an empty result (pattern
-// failure) when the tag does not fit the operands.
+// width must survive lowering. Emit each width-wide group as one vector cast.
+// Return std::nullopt for an untagged op or a tag that does not fit the
+// operands, so the regular lowering handles it.
 template <typename CastOp, typename SourceOp>
 static std::optional<SmallVector<Value>>
 lowerWidthPreservingIntToFp(SourceOp op, const LLVMTypeConverter *typeConverter,
@@ -584,8 +584,9 @@ lowerWidthPreservingIntToFp(SourceOp op, const LLVMTypeConverter *typeConverter,
   Type outElemTy = getElementType(op.getOut());
   int64_t width = widthAttr.getInt();
   if ((width != 2 && width != 4) || !inElemTy.isInteger(32) ||
-      !outElemTy.isF32() || operands.size() < width)
-    return SmallVector<Value>{};
+      !outElemTy.isF32() || operands.size() < width ||
+      operands.size() % width != 0)
+    return std::nullopt;
 
   TritonLLVMOpBuilder b(loc, rewriter);
   Type inputVectorType = vec_ty(typeConverter->convertType(inElemTy), width);

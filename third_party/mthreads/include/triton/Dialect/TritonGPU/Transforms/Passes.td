@@ -261,10 +261,12 @@ def TritonGPURemoveLayoutConversions : Pass<"tritongpu-remove-layout-conversions
   let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
                            "mlir::triton::TritonDialect"];
 
+#ifdef __FLAGTREE_RLC_ENHANCE__
   let options = [
     Option<"enableRlcEnhance", "enable-rlc-enhance", "bool", /*default=*/"false",
-           "Enable the complete MThreads RLC enhancement pipeline">
+           "Master switch for the FlagTree phases (FLAGTREE_RLC_ENHANCE)">
   ];
+#endif // __FLAGTREE_RLC_ENHANCE__
 }
 
 def TritonGPUOptimizeThreadLocality : Pass<"tritongpu-optimize-thread-locality", "mlir::ModuleOp"> {

@@ -366,7 +366,7 @@ private:
   // live-use guard; false on the other paths.
   bool enableStoreLayoutRemat;
   // Gate enhanced rematerialization rules (such as volatile-load guards) behind
-  // FLAGTREE_MUSA_RLC_ENHANCE so the default-OFF path matches upstream main.
+  // FLAGTREE_RLC_ENHANCE; the disabled path preserves upstream main behavior.
   bool enableEnhance;
   // Address-pattern analysis for the duplicable-load gate (null when the
   // phase is disabled).
@@ -1733,10 +1733,13 @@ bool LayoutPropagation::commitProposal(const Proposal &proposal) {
     if (!defOp)
       continue;
     unsigned width = getPreservedIntToFpVectorWidth(it.first, it.second);
-    if (width != 0)
+    if (width != 0) {
       defOp->setAttr(
           musa::kRlcPreserveIntToFpVectorWidthAttr,
           IntegerAttr::get(IntegerType::get(defOp->getContext(), 32), width));
+    } else if (defOp->hasAttr(musa::kRlcPreserveIntToFpVectorWidthAttr)) {
+      defOp->removeAttr(musa::kRlcPreserveIntToFpVectorWidthAttr);
+    }
   }
   return changed;
 }
@@ -6211,11 +6214,18 @@ public:
 
   void runOnOperation() override {
     ModuleOp m = getOperation();
+#ifdef __FLAGTREE_RLC_ENHANCE__
     if (!enableRlcEnhance) {
       if (failed(runRlc(m, /*enhance=*/false)))
         signalPassFailure();
       return;
     }
+#else  // __FLAGTREE_RLC_ENHANCE__
+    if (failed(runRlc(m, /*enhance=*/false))) {
+      signalPassFailure();
+    }
+    return;
+#endif // __FLAGTREE_RLC_ENHANCE__
     if (trySingleWriteback(m)) {
       factorContiguousStoreAddresses(m);
       return;

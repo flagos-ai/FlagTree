@@ -81,9 +81,14 @@ void init_triton_passes_ttgpuir(py::module &&m) {
   m.def(
       "add_remove_layout_conversions",
       [](mlir::PassManager &pm, bool enhance) {
+#ifdef __FLAGTREE_RLC_ENHANCE__
         TritonGPURemoveLayoutConversionsOptions options;
         options.enableRlcEnhance = enhance;
         pm.addPass(createTritonGPURemoveLayoutConversions(options));
+#else  // __FLAGTREE_RLC_ENHANCE__
+        (void)enhance;
+        pm.addPass(createTritonGPURemoveLayoutConversions());
+#endif // __FLAGTREE_RLC_ENHANCE__
       },
       py::arg("pm"), py::arg("enable_rlc_enhance") = false);
   ADD_PASS_WRAPPER_0("add_reduce_data_duplication",
