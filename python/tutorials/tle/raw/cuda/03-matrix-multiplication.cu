@@ -16,9 +16,9 @@ MatMul(__attribute__((address_space(3))) float *output_allocated,
        const int64_t b_stride1, const int64_t b_stride2) {
   const int idx = threadIdx.x;
   const int bdimx = blockDim.x;
-  const int64_t m = output_size1;
-  const int64_t n = output_size2;
-  const int64_t k = a_size2;
+  const int m = output_size1;
+  const int n = output_size2;
+  const int k = a_size2;
 
   for (int i = idx; i < m * n; i += bdimx) {
     int row = i / n;
