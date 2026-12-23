@@ -1633,6 +1633,8 @@ void init_llvm(py::module &&m) {
         }
         auto module =
             mlir::translateLLVMIRToModule(std::move(llvmModule), &mlirContext);
+        if (!module)
+          throw std::runtime_error("Failed to import LLVM IR into MLIR.");
         return OwningLLVMModuleOp(
             module.release(),
             py::cast(&mlirContext, py::return_value_policy::reference));
