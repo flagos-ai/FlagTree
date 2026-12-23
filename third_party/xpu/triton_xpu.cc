@@ -544,17 +544,26 @@ void init_triton_xpu(py::module &&m) {
       auto name = op->getName().getStringRef();
       if (name == "ttg.local_alloc" || name == "triton_xpu.tle_copy_g2l" ||
           name == "triton_xpu.tle_copy_l2g" ||
-          name == "triton_xpu.tle_local_ptr" ||
-          name == "triton_xpu.get_device_id" ||
-          name == "triton_xpu.get_num_pes" ||
-          name == "triton_xpu.distributed_barrier" ||
-          name == "triton_xpu.signal" || name == "triton_xpu.signal_wait" ||
-          name == "triton_xpu.device_init" ||
-          name == "triton_xpu.remote_pointer") {
+          name == "triton_xpu.tle_local_ptr") {
         hasTLEOp = true;
       }
     });
     return hasTLEOp;
+  });
+
+  m.def("has_flagcx_device_ops", [](mlir::ModuleOp &mod) {
+    auto result = mod.walk([](mlir::Operation *op) {
+      auto name = op->getName().getStringRef();
+      if (name == "triton_xpu.get_device_id" ||
+          name == "triton_xpu.get_num_pes" ||
+          name == "triton_xpu.distributed_barrier" ||
+          name == "triton_xpu.signal" || name == "triton_xpu.signal_wait" ||
+          name == "triton_xpu.device_init" ||
+          name == "triton_xpu.remote_pointer")
+        return mlir::WalkResult::interrupt();
+      return mlir::WalkResult::advance();
+    });
+    return result.wasInterrupted();
   });
 
   m.def("get_tensor_args", [](mlir::ModuleOp &mod,

@@ -337,8 +337,9 @@ class XPUBackend(BaseBackend):
     def make_ttxir(mod, metadata, opt):
         metadata["xpu_arch"] = opt.arch
         metadata["is_tle"] = XPUBackend.is_tle_kernel(mod)
+        has_dist_ops = xpu.has_flagcx_device_ops(mod)
         from triton.runtime._distributed import DistributedRtContext
-        metadata["flagcx_implicit_args"] = bool(DistributedRtContext().is_lite_mode and metadata["is_tle"])
+        metadata["flagcx_implicit_args"] = has_dist_ops and DistributedRtContext().is_lite_mode
         metadata["is_sdnn"] = opt.is_sdnn or xpu.is_sdnn_kernel(mod)
         # tensor_args drives the launch-time scaled-buffer quantization (findmax +
         # cast_te) in device/xpu3/launch.cpp, which replaces the input pointer with
@@ -390,9 +391,9 @@ class XPUBackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         passes.ttir.add_loop_aware_cse(pm)
+        if metadata["flagcx_implicit_args"]:
+            xpu.passes.ttxpuir.add_params_for_distribution(pm)
         if metadata["is_tle"]:
-            if metadata["flagcx_implicit_args"]:
-                xpu.passes.ttxpuir.add_params_for_distribution(pm)
             # TLE path: independent IR pipeline, skip all normcopy optimization passes.
             # TritonToTritonXPU adds ClusterLayout encoding needed for type conversion.
             # TLE-specific ops (tle_copy_g2l/l2g, tle_local_ptr) + triton.load/store
@@ -452,7 +453,8 @@ class XPUBackend(BaseBackend):
                 # arguments that xpuLaunchKernel passes at the end of kernel_params.
                 xpu.passes.ttxpuir.add_tritonxpu_cf_to_scf_pass(pm)
                 xpu.passes.ttxpuir.add_tritonxpu_loop_grid_pass(pm)
-            xpu.passes.ttxpuir.add_tritonxpu_insert_device_init_pass(pm)
+            if has_dist_ops:
+                xpu.passes.ttxpuir.add_tritonxpu_insert_device_init_pass(pm)
             passes.common.add_canonicalizer(pm)
             passes.common.add_cse(pm)
             passes.common.add_symbol_dce(pm)
@@ -588,6 +590,9 @@ class XPUBackend(BaseBackend):
             passes.common.add_cse(pm)
             passes.common.add_licm(pm)
             passes.common.add_symbol_dce(pm)
+            # FlagCX device ops also occur in kernels using ordinary GM/LM copies.
+            if has_dist_ops:
+                xpu.passes.ttxpuir.add_tritonxpu_insert_device_init_pass(pm)
 
         try:
             pm.run(mod, 'make_ttxir')
