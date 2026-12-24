@@ -23,12 +23,13 @@
 from __future__ import annotations
 
 import builtins
+import math
 import time
 import inspect
 import hashlib
 import json
 from functools import cached_property
-from typing import Dict, Tuple, List, Optional
+from typing import Any, Dict, Tuple, List, Optional
 
 from .. import knobs
 from .jit import KernelInterface, JITFunction
@@ -37,6 +38,30 @@ from .driver import driver
 from .cache import get_cache_manager, triton_key
 from .adjust_kernel_param import auto_adjust_block_sizes
 from triton._C.libtriton import get_cache_invalidating_env_vars
+
+
+def _canonicalize_meta_value(value: Any) -> Any:
+    value_type = type(value)
+    if isinstance(value, float):
+        if value == 0.0:
+            return (value_type, 0.0, math.copysign(1.0, value))
+        return (value_type, value)
+    if isinstance(value, tuple):
+        return (value_type, tuple(_canonicalize_meta_value(item) for item in value))
+    if isinstance(value, frozenset):
+        return (value_type, frozenset(_canonicalize_meta_value(item) for item in value))
+    if value_type.__name__ == "constexpr" and hasattr(value, "value"):
+        return (value_type, _canonicalize_meta_value(value.value))
+    return (value_type, value)
+
+
+def _make_seen_meta_key(current: Dict[str, Any], pre_hook: Any):
+    try:
+        key = (tuple((k, _canonicalize_meta_value(v)) for k, v in sorted(current.items())), pre_hook)
+        hash(key)
+    except (TypeError, ValueError, RuntimeError):
+        return None
+    return key
 
 
 class Autotuner(KernelInterface):
@@ -180,9 +205,13 @@ class Autotuner(KernelInterface):
             jit_fn = _unwrap_to_jitfunction(self.fn)
             if jit_fn is not None:
                 auto_adjust_block_sizes(self.nargs, jit_fn, self.configs, current, config)
-        meta_key = tuple(sorted(current.items()))
-        if meta_key in self.seen_tuned_metas:
-            return self.seen_tuned_metas[meta_key]  # flagtree aabs: deduplicate tuned meta
+        meta_key = _make_seen_meta_key(current, config.pre_hook)
+        if meta_key is not None:
+            try:
+                if meta_key in self.seen_tuned_metas:
+                    return self.seen_tuned_metas[meta_key]  # flagtree aabs: deduplicate tuned meta
+            except (TypeError, ValueError, RuntimeError):
+                meta_key = None
         full_nargs = {**self.nargs, **current}
 
         def kernel_call():
@@ -212,7 +241,11 @@ class Autotuner(KernelInterface):
                 print(f"Autotuning failed with {e}")
             rett = [float("inf"), float("inf"), float("inf")]
 
-        self.seen_tuned_metas[meta_key] = rett  # flagtree aabs: deduplicate tuned meta
+        if meta_key is not None:
+            try:
+                self.seen_tuned_metas[meta_key] = rett  # flagtree aabs: deduplicate tuned meta
+            except (TypeError, ValueError, RuntimeError):
+                pass
         return rett
 
     def check_disk_cache(self, tuning_key, configs, bench_fn):
@@ -282,6 +315,7 @@ class Autotuner(KernelInterface):
                     full_nargs = {**self.nargs, **kwargs, **self.cache[key].all_kwargs()}
                     self.pre_hook(full_nargs, reset_only=True)
                     self.configs_timings = timings
+                    self.seen_tuned_metas = {}  # flagtree aabs: release launch-kwarg references
 
                 if self.cache_results:
                     used_cached_result = self.check_disk_cache(key, pruned_configs, benchmark)
@@ -304,6 +338,7 @@ class Autotuner(KernelInterface):
             **config.all_kwargs(),
         )
         self.nargs = None
+        self.seen_tuned_metas = {}
         return ret
 
     def prune_configs(self, kwargs: Dict) -> List[Config]:
