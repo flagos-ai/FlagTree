@@ -23,6 +23,7 @@ import tempfile
 from dataclasses import dataclass
 import os
 import os.path
+import operator
 import re
 import subprocess
 import sysconfig
@@ -37,7 +38,8 @@ from triton.backends.compiler import GPUTarget
 from triton.backends.ascend.utils import (_precompile_npu_hash, _precompile_npu_ext, _build_npu_ext, _check_cxx11_abi,
                                           convert_sigtype_to_int, _is_auto_map_parallel_blocks_enabled,
                                           get_ascend_arch_from_env, is_ffts_supported, force_disable_ffts,
-                                          get_backend_func, is_ascend_910b_arch, is_ascend_950_arch)
+                                          get_backend_func, get_backend_policy, is_taskqueue_enabled,
+                                          is_ascend_910b_arch, is_ascend_950_arch)
 
 
 class NPUUtils(object):
@@ -74,27 +76,54 @@ class NPUUtils(object):
     def load_binary(self, name, kernel, shared, device, mix_mode):
         return self.npu_utils_mod.load_kernel_binary(name, kernel, shared, device, mix_mode)
 
-    @functools.lru_cache()
     def get_device_properties(self, device):
-        # temperoarily added "max_shared_mem" properties to avoid triton-compiler complain
-        # fetch available memory at runtime
-        num_aic = self.get_aicore_num()
+        # The compiler expects max_shared_mem even though Ascend does not use it.
+        num_aic = self.get_aicore_num(device)
         num_aiv = num_aic * 2
         return {"max_shared_mem": 1, "num_aicore": num_aic, "num_vectorcore": num_aiv}
 
-    @functools.lru_cache()
     def get_arch(self):
-        # temporarily return empty arch descriptor
+        device = self.npu_utils_mod.get_current_device()
+        if device is None:
+            # CANN can resolve an offline SoC without a device context.
+            return self.npu_utils_mod.get_arch()
+        return self._get_arch(device)
+
+    @functools.lru_cache()
+    def _get_arch(self, current_device):
+        # The native query reads the current context. The ordinal keys the cache.
         return self.npu_utils_mod.get_arch()
 
-    @functools.lru_cache()
-    def get_aicore_num(self):
-        # temporarily return empty arch descriptor
-        return self.npu_utils_mod.get_aicore_num()
+    def get_aicore_num(self, device=None):
+        if isinstance(device, str):
+            _, separator, index = device.partition(":")
+            device = int(index) if separator else None
+        else:
+            device = getattr(device, "index", device)
+        if device is None:
+            device = self.npu_utils_mod.get_current_device()
+            if device is None:
+                return self.npu_utils_mod.get_aicore_num()
+        index = operator.index(device)
+        if index < 0:
+            raise ValueError(f"Ascend device index must be non-negative, got {index}")
+        return self._get_aicore_num(index)
 
     @functools.lru_cache()
+    def _get_aicore_num(self, device):
+        current = self.npu_utils_mod.get_current_device()
+        if current is None:
+            current = get_backend_func("get_current_device")
+        if current == device:
+            return self.npu_utils_mod.get_aicore_num()
+        try:
+            get_backend_func("set_current_device", device)
+            return self.npu_utils_mod.get_aicore_num()
+        finally:
+            get_backend_func("set_current_device", current)
+
     def get_aivector_core_num(self):
-        return self.get_device_properties("npu")["num_vectorcore"]
+        return self.get_aicore_num() * 2
 
 
 @dataclass(frozen=True)
@@ -235,6 +264,9 @@ class NPUDriver(DriverBase):
 
     def get_active_torch_device(self):
         import torch
+
+        if get_backend_policy() == "flagos":
+            return torch.device("flagos", self.get_current_device())
         import torch_npu
         return torch.device("npu", self.get_current_device())
 
@@ -248,8 +280,6 @@ class NPUDriver(DriverBase):
         """
         Get stream for current device
         """
-        # According to torch_npu, the content of a torch.npu.Stream is essentilly an rtStream_t
-        # TODO: use CANN API instead of torchnpu
         return get_backend_func("get_current_stream", device)
 
     def get_benchmarker(self):
@@ -419,7 +449,7 @@ def extract_device_print_code_from_cann():
 
 
 def generate_npu_header_src():
-    enable_taskqueue = os.getenv("TRITON_ENABLE_TASKQUEUE", 'true').lower() in ('true', '1')
+    enable_taskqueue = is_taskqueue_enabled()
     return f"""
 /*
  * Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
@@ -606,7 +636,7 @@ def make_launcher(constants, signature, metadata):
     arch = arch or get_ascend_arch_from_env()
     target_support_ffts = is_ffts_supported(arch) and (not force_disable_ffts())
     enable_device_print = os.getenv("TRITON_DEVICE_PRINT", 'false').lower() in ('true', '1')
-    enable_taskqueue = os.getenv("TRITON_ENABLE_TASKQUEUE", 'true').lower() in ('true', '1')
+    enable_taskqueue = is_taskqueue_enabled()
     enable_grid_warn_print = os.getenv("TRITON_GRID_WARN_PRINT", 'false').lower() in ('true', '1')
     enable_auto_map_parallel_blocks = _is_auto_map_parallel_blocks_enabled(
         getattr(metadata, "enable_auto_blockify", None))
