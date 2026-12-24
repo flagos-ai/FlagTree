@@ -117,9 +117,10 @@ updateTleEncoding(ArrayRef<Value> values, TleEncodingInfo info, FuncOp func,
   return success();
 }
 
-// Pure tensor sources are layout-polymorphic. CSE may share them across
-// explicit layout domains, so each use needs its own source before hints are
-// propagated. Later CSE can merge copies that receive the same encoding.
+// Explicit layout propagation tracks lib/Conversion/TritonToTritonGPU/ at
+// 4ae69962d25d42d26ee19cffa85eb793987c04e3. Rematerialize pure sources per
+// use so hints stay independent. CSE in make_ttgir merges equivalent copies
+// once their encodings are known.
 static void rematerializeSharedTleLayoutSources(FuncOp func) {
   SmallVector<Operation *> sources;
   func.walk([&](Operation *op) {
@@ -371,6 +372,11 @@ static LogicalResult propagateTleEncodingHints(FuncOp func) {
     if (!getMemAccessPtr(op))
       return WalkResult::advance();
 
+    // As in core, LoadOp and StoreOp stop hint propagation. Keep an existing
+    // memory encoding or take the first explicit layout, checking the load
+    // result or store value before other operands. TleExplicitMemoryOpPattern
+    // inserts ttg.convert_layout for mismatched operands instead of reporting
+    // a conflict through inferTleExplicitMemoryEncoding.
     Attribute explicitEncoding = getTleExplicitMemoryEncoding(op);
     if (!explicitEncoding) {
       if (auto load = dyn_cast<triton::LoadOp>(op))
@@ -464,8 +470,11 @@ template <class Op> struct GenericOpPattern : public OpConversionPattern<Op> {
           continue;
         // Preserve each SSA producer's layout and convert this use to the
         // elementwise result layout; shared index domains remain independent.
-        operand = triton::gpu::ConvertLayoutOp::create(
+        auto converted = triton::gpu::ConvertLayoutOp::create(
             rewriter, op.getLoc(), tensor.cloneWithEncoding(encoding), operand);
+        setTleExplicitResultEncoding(cast<OpResult>(converted.getResult()),
+                                     encoding);
+        operand = converted;
       }
       rewriter.replaceOpWithNewOp<Op>(op, retTypes, operands, op->getAttrs());
       return success();

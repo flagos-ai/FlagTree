@@ -181,8 +181,10 @@ TritonGPUConversionTarget::TritonGPUConversionTarget(
       if (!resultType)
         continue;
       auto sourceType = cast<RankedTensorType>(operand.getType());
-      auto source =
-          cast<triton::gpu::DistributedEncodingTrait>(sourceType.getEncoding());
+      auto source = dyn_cast_or_null<triton::gpu::DistributedEncodingTrait>(
+          sourceType.getEncoding());
+      if (!source)
+        return false;
       auto expected = triton::gpu::SliceEncodingAttr::get(op.getContext(),
                                                           op.getAxis(), source);
       if (resultType.getEncoding() != expected)

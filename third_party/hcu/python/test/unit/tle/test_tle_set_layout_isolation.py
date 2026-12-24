@@ -1,18 +1,21 @@
 # Copyright 2026 FlagOS Contributors
-"""
-Unit tests for HCU tle.gpu.set_layout propagation isolation and dynamic legality:
-shared sources, Load/Store boundaries, scalar reductions, expand_dims slice
-axes, and tl.dot coexistence on wave64 targets.
+"""HCU CI auto-collects these wave64 (gfx938/gfx936) explicit layout tests.
+
+Cover layout isolation and conversion boundaries, including load/store
+operations and coexistence with tl.dot.
 """
 
 import pytest
 import torch
+
 import triton
 import triton.language as tl
 import triton.experimental.tle.language as tle
-from triton._internal_testing import get_current_target, is_hip
+from triton._flagtree_backend import FLAGTREE_BACKEND
 
-_WARP_SIZE = get_current_target().warp_size if is_hip() else 32
+pytestmark = pytest.mark.skipif(FLAGTREE_BACKEND != "hcu", reason="requires the FlagTree HCU backend")
+
+_WARP_SIZE = 64
 
 _W64_LAYOUT_A = tl.constexpr(tle.gpu.BlockEncoding([1], [_WARP_SIZE], [4], [0]))
 _W64_LAYOUT_B = tl.constexpr(tle.gpu.BlockEncoding([2], [_WARP_SIZE], [4], [0]))
@@ -20,12 +23,6 @@ _W64_MAT_A = tl.constexpr(tle.gpu.BlockEncoding([1, 4], [4, _WARP_SIZE // 4], [4
 _W64_SLICE0 = tl.constexpr(tle.gpu.SlicedEncoding(0, _W64_MAT_A.value))
 _W64_SMALL_MAT = tl.constexpr(tle.gpu.BlockEncoding([1, 1], [4, _WARP_SIZE // 4], [1, 4], [1, 0]))
 _W64_SLICE1 = tl.constexpr(tle.gpu.SlicedEncoding(1, _W64_SMALL_MAT.value))
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _require_gpu():
-    if not torch.cuda.is_available():
-        pytest.skip("requires GPU")
 
 
 @triton.jit
@@ -40,7 +37,7 @@ def _shared_sources_kernel(out_a, out_b, out_c):
     tl.store(out_c + idx_b + 64, idx_b + 64)
 
 
-@pytest.mark.skip_if_tle_unsupported("gpu.set_layout")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an HCU GPU")
 def test_hcu_set_layout_rematerializes_shared_sources():
     out_a = torch.empty((64, ), device="cuda", dtype=torch.int32)
     out_b = torch.empty((64, ), device="cuda", dtype=torch.int32)
@@ -61,7 +58,7 @@ def _load_store_boundary_kernel(src, dst, n: tl.constexpr):
     tl.store(dst + idx, stored, mask=mask)
 
 
-@pytest.mark.skip_if_tle_unsupported("gpu.set_layout")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an HCU GPU")
 def test_hcu_set_layout_load_store_boundary():
     src = torch.arange(256, device="cuda", dtype=torch.int32)
     dst = torch.full((256, ), -1, device="cuda", dtype=torch.int32)
@@ -83,7 +80,7 @@ def _scalar_reduction_kernel(src, dst, n: tl.constexpr, USE_SLICE: tl.constexpr)
     tl.store(dst + offs, res)
 
 
-@pytest.mark.skip_if_tle_unsupported("gpu.set_layout")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an HCU GPU")
 @pytest.mark.parametrize("use_slice", [False, True])
 def test_hcu_set_layout_scalar_reduction(use_slice):
     src = torch.arange(64, device="cuda", dtype=torch.float32)
@@ -100,7 +97,7 @@ def _expand_dims_slice_axis_kernel(dst):
     tl.store(dst + expanded, expanded)
 
 
-@pytest.mark.skip_if_tle_unsupported("gpu.set_layout")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an HCU GPU")
 def test_hcu_set_layout_expand_dims_other_axis():
     dst = torch.empty((1, 4), device="cuda", dtype=torch.int32)
     _expand_dims_slice_axis_kernel[(1, )](dst, num_warps=4)
@@ -121,7 +118,7 @@ def _dot_with_set_layout_kernel(a_ptr, b_ptr, c_ptr, idx_out_ptr):
     tl.store(idx_out_ptr + idx, idx + 3)
 
 
-@pytest.mark.skip_if_tle_unsupported("gpu.set_layout")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an HCU GPU")
 def test_hcu_set_layout_coexists_with_tl_dot():
     a = torch.randn((32, 32), device="cuda", dtype=torch.float16)
     b = torch.randn((32, 32), device="cuda", dtype=torch.float16)
@@ -144,7 +141,7 @@ def _tensor_reduction_to_matrix_kernel(src_ptr, out_ptr):
     tl.store(out_ptr + out_offs, total)
 
 
-@pytest.mark.skip_if_tle_unsupported("gpu.set_layout")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an HCU GPU")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
 def test_hcu_set_layout_tensor_reduction_to_matrix(dtype):
     src = torch.arange(16 * 64, device="cuda", dtype=dtype).reshape(16, 64)
@@ -169,7 +166,7 @@ def _transpose_and_reshape_layout_kernel(src_ptr, trans_out_ptr, reshape_out_ptr
     tl.store(reshape_out_ptr + r * 16 + c, rs)
 
 
-@pytest.mark.skip_if_tle_unsupported("gpu.set_layout")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an HCU GPU")
 def test_hcu_set_layout_transpose_and_reshape():
     src = torch.arange(256, device="cuda", dtype=torch.int32).reshape(16, 16)
     trans_out = torch.empty_like(src)
