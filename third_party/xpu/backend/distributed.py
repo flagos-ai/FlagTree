@@ -137,7 +137,7 @@ def link_flagcx_device_ir(kernel_ir: str, bitcode_path: str) -> str:
                              env=llvm19_toolchain.llvm19_env("xpu"), check=True).stdout
     if not re.search(r"\bversion 19(?:\.|\b)", version):
         raise RuntimeError(f"XPU FlagCX requires llvm-link version 19, got: {version.splitlines()[0]}")
-    from triton.experimental._flagcx_config import expected_signatures, validate_link
+    from triton.experimental._flagcx_config import check_definitions, validate_link
     validate_link("xpu", flagcx_rt_conf, bitcode_path)
     with tempfile.TemporaryDirectory(prefix="xpu_flagcx_") as directory:
         source = Path(directory) / "kernel.ll"
@@ -148,33 +148,9 @@ def link_flagcx_device_ir(kernel_ir: str, bitcode_path: str) -> str:
         if result.returncode:
             raise RuntimeError(f"Failed to link XPU FlagCX device bitcode {bitcode_path}: {result.stderr.strip()}")
         linked_ir = linked.read_text()
-        signatures = {
-            "flagcxDevCommGetIntraRank": ("i32", ("ptr addrspace(1)", )),
-            "flagcxDevCommGetIntraSize": ("i32", ("ptr addrspace(1)", )),
-            "flagcxGetIntraPointerC": ("ptr addrspace(1)", ("ptr addrspace(1)", "i64", "i32")),
-            "flagcxDevInit": ("void", ("ptr addrspace(1)", "ptr")),
-            "flagcxDevSignalAdd": ("void", ("ptr addrspace(1)", "i32", "i32", "i32", "i64", "i32", "i32", "i32")),
-            "flagcxDevWaitSignalMeetShadow": ("void", ("ptr addrspace(1)", "i32", "i32", "i32", "i32", "i32")),
-        }
-        signatures.update((name, (result, args)) for name, result, args in expected_signatures("xpu"))
         symbols = set(re.findall(r"@(flagcx[A-Za-z0-9_.$]+)\s*\(", kernel_ir))
-        for symbol in sorted(signatures.keys() & symbols):
-            expected_return, expected_params = signatures[symbol]
-            definition = re.search(rf"(?m)^define\b([^\n]*)@{re.escape(symbol)}\(", linked_ir)
-            if not definition:
-                raise RuntimeError(f"XPU FlagCX device bitcode {bitcode_path} does not define {symbol}")
-            params = []
-            depth = 0
-            for char in linked_ir[definition.end():].split("\n", 1)[0]:
-                if char == ")" and depth == 0:
-                    break
-                params.append(char)
-                depth += (char == "(") - (char == ")")
-            actual = "".join(params).split(",")
-            if len(actual) != len(expected_params) or any(
-                    not re.match(r"^\s*" + re.escape(ty) + r"(?!\s+addrspace\()(?:\s|$)", param)
-                    for param, ty in zip(actual, expected_params)):
-                raise RuntimeError(f"XPU FlagCX device bitcode {bitcode_path} has an incompatible {symbol} ABI")
-            if not re.search(r"\s" + re.escape(expected_return) + r"\s*$", definition.group(1)):
-                raise RuntimeError(f"XPU FlagCX device bitcode {bitcode_path} has an incompatible {symbol} return type")
+        try:
+            check_definitions(linked_ir, "xpu", symbols)
+        except ValueError as exc:
+            raise RuntimeError(f"Incompatible XPU FlagCX device bitcode {bitcode_path}: {exc}") from exc
         return linked_ir

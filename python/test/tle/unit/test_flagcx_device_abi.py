@@ -6,6 +6,7 @@ FLAGCX_LLVM_DIS for vendor toolchains that need a specific LLVM version.
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -209,15 +210,157 @@ def test_reject_incompatible_enum_values():
             abi["check_enums"](HEADER.replace(key + " = 2", key + " = 1"))
 
 
-@pytest.mark.parametrize("ir", [
-    "define internal void @flagcxDevBarrierSync(ptr, i32, i32, i32, i32, i32, i32) {",
-    "declare void @flagcxDevBarrierSync(ptr, i32, i32, i32, i32, i32, i32)",
-    "define void @flagcxDevBarrierSync(ptr, i32, i32, i32, i32, i32) {",
-    "define void @flagcxDevBarrierSync(ptr addrspace(1), i32, i32, i32, i32, i32, i32) {",
+@pytest.mark.parametrize("kind", ["Arrive", "Wait", "Sync"])
+@pytest.mark.parametrize("template", [
+    "define internal void @{name}(ptr, i32, i32, i32, i32, i32, i32)",
+    "define private void @{name}(ptr, i32, i32, i32, i32, i32, i32)",
+    "define available_externally void @{name}(ptr, i32, i32, i32, i32, i32, i32)",
+    "declare void @{name}(ptr, i32, i32, i32, i32, i32, i32)",
+    "define void @flagcxDevIntraBarrier{kind}(ptr, i32, i32, i32, i32, i32)",
+    "define void @{name}(ptr, i32, i32, i32, i32, i32)",
+    "define void @{name}(ptr addrspace(1), i32, i32, i32, i32, i32, i32)",
 ])
-def test_reject_incompatible_unified_barrier(ir):
-    with pytest.raises(ValueError, match="flagcxDevBarrierSync"):
-        abi["check_definition"](ir, "flagcxDevBarrierSync", "void", ("ptr", ) + ("i32", ) * 6)
+def test_reject_incompatible_unified_barrier(kind, template):
+    name = "flagcxDevBarrier" + kind
+    ir = template.format(name=name, kind=kind) + " {"
+    with pytest.raises(ValueError, match=name):
+        abi["check_definitions"](ir, "nvidia", {name})
+
+
+@pytest.mark.parametrize("pointer", ["i8*", "ptr"])
+def test_musa_disassembly(pointer):
+    ir = f"""
+define protected {pointer} @flagcxGetIntraPointerWithAccessC({pointer} noundef %0, i64 %1, i32 %2, i32 %3) #2 {{
+define protected void @flagcxDevBarrierWait({pointer} %0, i32 %1, i32 %2, i32 %3, i32 %4, i32 %5, i32 %6) #3 {{
+"""
+    abi["check_definitions"](ir, "mthreads", {"flagcxGetIntraPointerWithAccessC", "flagcxDevBarrierWait"})
+
+
+def test_parameter_attributes_do_not_change_signature():
+    name = "flagcxGetIntraPointerWithAccessC"
+    ir = f"define ptr @{name}(ptr %0, i64 %1, i32 %2, i32 range(i32 0, 3) %3) {{"
+    abi["check_definitions"](ir, "nvidia", {name})
+
+
+@pytest.mark.parametrize("backend,ret,first,offset", [
+    ("mthreads", "i8**", "i8*", "i64"),
+    ("mthreads", "i8*", "i8**", "i64"),
+    ("mthreads", "i8*", "i8* addrspace(1)*", "i64"),
+    ("mthreads", "i8*", "i8 addrspace(1)*", "i64"),
+    ("mthreads", "ptr", "ptr addrspace(1)", "i64"),
+    ("mthreads", "i8*", "i8*", "i32"),
+    ("mthreads", "i8*", "i32*", "i64"),
+    ("nvidia", "i8*", "i8*", "i64"),
+    ("iluvatar", "ptr addrspace(1)", "ptr", "i64"),
+])
+def test_reject_wrong_pointer_signature(backend, ret, first, offset):
+    name = "flagcxGetIntraPointerWithAccessC"
+    ir = f"define {ret} @{name}({first} %0, {offset} %1, i32 %2, i32 %3) {{"
+    with pytest.raises(ValueError, match="incompatible.*" + name):
+        abi["check_definitions"](ir, backend, {name})
+
+
+@pytest.mark.parametrize("backend", ["nvidia", "mthreads", "hcu", "xpu", "iluvatar"])
+def test_consumed_interfaces(backend):
+    specialized = backend in ("xpu", "iluvatar")
+    ptr = "ptr addrspace(1)" if specialized else "ptr"
+    signatures = {name: (ret, args) for name, ret, args in abi["expected_signatures"](backend)}
+    for suffix in ("IntraRank", "IntraSize"):
+        assert signatures["flagcxDevCommGet" + suffix] == ("i32", (ptr, ))
+    if specialized:
+        assert "flagcxDevCommGetRank" not in signatures
+        assert "flagcxDevBarrierSync" not in signatures
+    else:
+        assert signatures["flagcxDevCommGetRank"] == ("i32", (ptr, ))
+    if backend == "iluvatar":
+        assert "flagcxDevSignalAdd" not in signatures
+        assert "flagcxDevWaitSignalMeetShadow" not in signatures
+    else:
+        assert signatures["flagcxDevSignalAdd"] == ("void", (ptr, "i32", "i32", "i32", "i64", "i32", "i32", "i32"))
+        assert signatures["flagcxDevWaitSignalMeetShadow"] == ("void", (ptr, "i32", "i32", "i32", "i32", "i32"))
+    if backend == "xpu":
+        assert signatures["flagcxDevInit"] == ("void", (ptr, "ptr"))
+        assert "flagcxGetIntraPointerC" not in signatures
+
+
+def test_xpu_legacy_pointer_is_checked_if_referenced():
+    name = "flagcxGetIntraPointerC"
+    ir = f"define ptr addrspace(1) @{name}(ptr addrspace(1) %0, i64 %1, i32 %2) {{"
+    abi["check_definitions"](ir, "xpu", {name})
+    with pytest.raises(ValueError, match=name):
+        abi["check_definitions"](ir.replace("i64", "i32"), "xpu", {name})
+
+
+@pytest.mark.parametrize("name", [
+    "flagcxDevCommGetRank", "flagcxDevCommGetIntraRank", "flagcxDevCommGetIntraSize", "flagcxDevSignalAdd",
+    "flagcxDevWaitSignalMeetShadow",
+])
+def test_reject_missing_consumed_definition(name):
+    with pytest.raises(ValueError, match="missing.*" + name):
+        abi["check_definitions"]("", "nvidia", {name})
+
+
+def test_signal_add_argument_order():
+    name = "flagcxDevSignalAdd"
+    ir = f"define void @{name}(ptr, i32, i32, i64, i32, i32, i32, i32) {{"
+    with pytest.raises(ValueError, match="incompatible.*" + name):
+        abi["check_definitions"](ir, "nvidia", {name})
+
+
+def test_xpu_link_checks_only_used_definitions(tmp_path, monkeypatch):
+    monkeypatch.setenv("USE_FLAGCX", "OFF")
+    monkeypatch.setitem(sys.modules, "triton.experimental._flagcx_config", SimpleNamespace(**abi))
+    toolchain = SimpleNamespace(get_llvm19_bin_dir=lambda _: tmp_path, llvm19_env=lambda _: {})
+    monkeypatch.setitem(sys.modules, "triton.backends", SimpleNamespace(llvm19_toolchain=toolchain))
+    link = runpy.run_path(str(ROOT / "third_party/xpu/backend/distributed.py"))["link_flagcx_device_ir"]
+    tool = tmp_path / "llvm-link"
+    tool.touch()
+    monkeypatch.setenv("FLAGCX_XPU_LLVM_LINK", str(tool))
+    path = tmp_path / "lib/libflagcx_device.bc"
+    path.parent.mkdir()
+    path.touch()
+    (tmp_path / "include").mkdir()
+    (tmp_path / "include/flagcx_device_enums.h").write_text(HEADER)
+    kernel = "declare void @flagcxDevInit(ptr addrspace(1), ptr)"
+    linked = "define void @flagcxDevInit(ptr addrspace(1) %0, ptr %1) { ret void }"
+
+    def run(cmd, **kwargs):
+        if "--version" in cmd:
+            return SimpleNamespace(stdout="LLVM version 19.1")
+        Path(cmd[-1]).write_text(linked)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert link(kernel, str(path)) == linked
+    linked = linked.replace("ptr %1", "ptr addrspace(1) %1")
+    with pytest.raises(RuntimeError, match="flagcxDevInit"):
+        link(kernel, str(path))
+
+
+def test_musa_linker_types(tmp_path):
+    path = tmp_path / "libflagcx_device.bc"
+    path.touch()
+    (tmp_path / "flagcx_device_enums.h").write_text(HEADER)
+    types = {name: f"{result} ({', '.join(args)})".replace("ptr", "i8*")
+             for name, result, args in abi["expected_signatures"]("mthreads")}
+    abi["validate_bundle"]("mthreads", path, tmp_path, read_types=lambda _: types)
+    types["flagcxDevBarrierWait"] = "void (i8**, i32, i32, i32, i32, i32, i32)"
+    with pytest.raises(RuntimeError, match="flagcxDevBarrierWait"):
+        abi["validate_bundle"]("mthreads", path, tmp_path, read_types=lambda _: types)
+
+
+def test_incompatible_llvm_reader(tmp_path, monkeypatch):
+    path = tmp_path / "libflagcx_device.bc"
+    path.touch()
+    (tmp_path / "flagcx_device_enums.h").write_text(HEADER)
+    monkeypatch.setenv("FLAGCX_LLVM_DIS", "/tools/llvm-dis")
+
+    def fail(cmd, **kwargs):
+        raise subprocess.CalledProcessError(1, cmd, stderr="Unknown attribute (Producer: LLVM22 Reader: LLVM20)")
+
+    monkeypatch.setattr(subprocess, "check_output", fail)
+    with pytest.raises(RuntimeError, match=r"/tools/llvm-dis.*Producer: LLVM22 Reader: LLVM20.*FLAGCX_LLVM_DIS"):
+        abi["validate_bundle"]("iluvatar", path, tmp_path)
 
 
 def test_validate_selected_bitcode_once_per_revision(tmp_path):

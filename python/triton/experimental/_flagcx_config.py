@@ -134,33 +134,71 @@ class FlagcxRuntimeConfig:
         return (self.bt_name, self.shared_name, self.include_name)
 
 
-def expected_signatures(backend):
+def expected_signatures(backend, *, referenced=()):
     ptr = "ptr addrspace(1)" if backend in ("iluvatar", "xpu") else "ptr"
     yield "flagcxGetIntraPointerWithAccessC", ptr, (ptr, "i64", "i32", "i32")
+    for kind in ("IntraRank", "IntraSize"):
+        yield f"flagcxDevCommGet{kind}", "i32", (ptr, )
     for kind in ("Arrive", "Wait", "Sync"):
         if backend in ("iluvatar", "xpu"):
             yield f"flagcxIntraBarrier{kind}S", "void", (ptr, "i32", "i32", "i1", "i32")
         else:
             yield f"flagcxDevBarrier{kind}", "void", (ptr, ) + ("i32", ) * 6
     if backend in ("nvidia", "mthreads", "hcu"):
+        yield "flagcxDevCommGetRank", "i32", (ptr, )
         for kind in ("Put", "Get"):
             yield f"flagcxDev{kind}", "void", (ptr, ptr, "i64", ptr, "i64", "i64") + ("i32", ) * 6
+    if backend == "xpu":
+        # New kernels use WithAccessC. Only legacy callers require the old entry point.
+        if "flagcxGetIntraPointerC" in referenced:
+            yield "flagcxGetIntraPointerC", ptr, (ptr, "i64", "i32")
+        yield "flagcxDevInit", "void", (ptr, "ptr")
     if backend != "iluvatar":
         yield "flagcxDevSignalInc", "void", (ptr, ) + ("i32", ) * 6
+        yield "flagcxDevSignalAdd", "void", (ptr, "i32", "i32", "i32", "i64", "i32", "i32", "i32")
+        yield "flagcxDevWaitSignalMeetShadow", "void", (ptr, ) + ("i32", ) * 5
         for kind in ("Signal", "Counter"):
             yield f"flagcxDevWait{kind}", "void", (ptr, "i32", "i64", "i32", "i32", "i32", "i32")
 
 
-def check_definition(ir, symbol, result, args):
+def _signature(result, args, pointer="ptr"):
+    # MUSA LLVM 14 prints the generic void* ABI as i8*. Only substitute
+    # complete generic pointer types, never address spaces or pointer layers.
+    def spelling(ty):
+        return pointer if ty == "ptr" else ty
+
+    return f"{spelling(result)} ({', '.join(map(spelling, args))})"
+
+
+def _check_signatures(backend, types, symbols=None):
+    for symbol, result, args in expected_signatures(backend, referenced=symbols or ()):
+        if symbols is not None and symbol not in symbols:
+            continue
+        actual = types.get(symbol)
+        if actual is None:
+            raise ValueError(f"missing FlagCX definition for {symbol}")
+        expected = _signature(result, args)
+        if actual == expected or (backend == "mthreads" and actual == _signature(result, args, "i8*")):
+            continue
+        raise ValueError(f"incompatible definition for {symbol}, expected {expected}, got {actual}")
+
+
+def check_definitions(ir, backend, symbols=None):
+    """Read external FlagCX definitions once, using the linker's function type spelling."""
+    scalar = r"(?:ptr|void|i\d+)(?: addrspace\(\d+\)|\*)*"
     params = r"((?:[^()\n]|\([^()\n]*\))*)"
-    external = r"^define\b(?!.*\b(?:internal|private|available_externally)\b)"
-    result_type = r"(ptr(?: addrspace\(\d+\))?|void|i32)"
-    match = re.search(rf"{external}[^\n]*?\b{result_type} @{symbol}\({params}\) [^\n]*\{{", ir, re.M)
-    if not match:
-        raise ValueError(f"missing FlagCX definition for {symbol}")
-    types = [re.match(r"ptr(?: addrspace\(\d+\))?|i\d+\b", p.strip()) for p in match[2].split(",")]
-    if match[1] != result or tuple(m[0] if m else None for m in types) != args:
-        raise ValueError(f"incompatible definition for {symbol}, expected {result}({', '.join(args)})")
+    pattern = rf"^define\b([^@\n]*?) ({scalar}) @(flagcx[\w.$]+)\({params}\) [^\n]*\{{"
+    types = {}
+    for prefix, result, symbol, arguments in re.findall(pattern, ir, re.M):
+        if re.search(r"\b(?:internal|private|available_externally)\b", prefix):
+            continue
+        args = []
+        # Ignore commas inside LLVM parameter attributes such as range(i32 0, 3).
+        for param in re.split(r",(?![^()]*\))", arguments):
+            match = re.match(rf"{scalar}(?=\s|$)", param.strip())
+            args.append(match[0] if match else "?")
+        types[symbol] = _signature(result, args)
+    _check_signatures(backend, types, symbols)
 
 
 def check_enums(header):
@@ -204,17 +242,17 @@ def _validate_bundle(backend, bitcode, header, tool, check_device, read_types):
         # The XPU LLVM 19 linker validates the definitions in its linked IR.
         return
     if read_types:
-        types = read_types(str(bitcode[0]))
-        for symbol, result, args in expected_signatures(backend):
-            expected = f"{result} ({', '.join(args)})"
-            if types.get(symbol) != expected:
-                raise ValueError(f"expected {symbol} {expected}, got {types.get(symbol, 'missing')}")
+        _check_signatures(backend, read_types(str(bitcode[0])))
         return
     if not tool:
         raise ValueError("set FLAGCX_LLVM_DIS to the backend's llvm-dis")
-    ir = subprocess.check_output([tool, str(bitcode[0]), "-o", "-"], text=True)
-    for signature in expected_signatures(backend):
-        check_definition(ir, *signature)
+    try:
+        ir = subprocess.check_output([tool, str(bitcode[0]), "-o", "-"], text=True, stderr=subprocess.PIPE)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        detail = getattr(exc, "stderr", None) or str(exc)
+        raise RuntimeError(f"{tool} failed to read {backend} bitcode {bitcode[0]}: {detail.strip()}. "
+                           "Set FLAGCX_LLVM_DIS to the llvm-dis supplied by the matching SDK.") from exc
+    check_definitions(ir, backend)
 
 
 def validate_bundle(backend, bitcode, include, *, check_device=False, read_types=None):

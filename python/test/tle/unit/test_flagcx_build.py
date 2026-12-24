@@ -1,6 +1,7 @@
 """Exercise FlagCX source builds and packaging without a vendor SDK."""
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -10,6 +11,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[4]
 UTILS = ROOT / "python/setup_tools/utils"
+REVISION = (ROOT / "cmake/flagcx-hash.txt").read_text().strip()
 
 
 @pytest.fixture
@@ -54,12 +56,27 @@ echo enums > "$root/include/flagcx_device_enums.h"
     def registrar(backend, cls):
         module = default if backend == "nvidia" else SimpleNamespace(**runpy.run_path(str(UTILS / f"{backend}.py")))
         return getattr(module, cls)({
-            "backend": SimpleNamespace(dst_path=source, commit_id="test"),
+            "backend": SimpleNamespace(dst_path=source, commit_id=REVISION),
             "cache": SimpleNamespace(dir_path=tmp_path / "cache"),
             "configs": SimpleNamespace(flagtree_backend=backend, flagtree_root_dir=tmp_path / "tree"),
         })
 
     return SimpleNamespace(source=source, log=log, registrar=registrar)
+
+
+def test_flagcx_source_revision(monkeypatch):
+    assert re.fullmatch(r"[0-9a-f]{40}", REVISION)
+    # Load the real registration without running setup_helper's downloads.
+    monkeypatch.setenv("FLAGTREE_BACKEND", "nvidia")
+    subprocess.run([sys.executable, "-B", "-c", """
+import sys
+from pathlib import Path
+sys.path.insert(0, "python/setup_tools")
+from utils import flagtree_submodules
+module = flagtree_submodules["flagcx"]
+assert module.commit_id == sys.argv[1]
+assert Path(module.dst_path).name == "flagcx-nvidia-" + sys.argv[1][:12]
+""", REVISION], cwd=ROOT, check=True)
 
 
 def test_xpu_host_and_bitcode_use_shmem(build, tmp_path, monkeypatch):
@@ -179,10 +196,23 @@ def test_nvidia_build_script(build, tmp_path, monkeypatch):
     monkeypatch.delenv("FLAGCX_SRC_DIR")
     registrar = build.registrar("nvidia", "FlagCXRegistrar")
     registrar.run()
-    (root / "cmake/flagcx-hash.txt").write_text("test")
-    (root / "third_party/tle/third_party/flagcx-nvidia-test").mkdir(parents=True)
     git = tmp_path / "git"
-    git.write_text('#!/bin/sh\ntest "$3" = rev-parse && echo test\n')
+    git.write_text('#!/bin/sh\ntest "$3" = rev-parse && cat "$2/HEAD"\n')
     git.chmod(0o755)
-    subprocess.run(["bash", root / "scripts/build-flagcx-project.sh"], check=True)
+
+    def run_pinned(revision):
+        checkout = root / "third_party/tle/third_party" / f"flagcx-nvidia-{revision[:12]}"
+        checkout.mkdir(parents=True)
+        (checkout / "HEAD").write_text(revision)
+        (checkout / "src/flagcx").mkdir(parents=True)
+        (checkout / "src/flagcx/api.py").write_text(revision)
+        subprocess.run(["bash", root / "scripts/build-flagcx-project.sh"], check=True)
+
+    run_pinned(REVISION)
     assert len(build.log.read_text().splitlines()) == 6
+    # A revision change must build a new pair of libraries and stage its wrapper.
+    updated = ("0" if REVISION[0] != "0" else "1") + REVISION[1:]
+    (root / "cmake/flagcx-hash.txt").write_text(updated + "\n")
+    run_pinned(updated)
+    assert len(build.log.read_text().splitlines()) == 8
+    assert (root / "third_party/nvidia/backend/flagcx_wrapper.py").read_text() == updated
