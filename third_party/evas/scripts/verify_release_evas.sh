@@ -192,6 +192,7 @@ import base64
 import csv
 import io
 from pathlib import Path
+import struct
 import sys
 import zipfile
 
@@ -201,6 +202,47 @@ flir_license_path = Path(sys.argv[3]) if sys.argv[3] else None
 
 def fail(message):
     raise SystemExit(f"[evas-release] ERROR: {message}")
+
+def _elf_section_names(data):
+    """Parse ELF32/ELF64 section names from .shstrtab; return None for minimal test stubs."""
+    if len(data) < 52 or data[4] not in (1, 2) or data[5] not in (1, 2):
+        return None
+    is_64 = data[4] == 2
+    if is_64 and len(data) < 64:
+        return None
+    endian = "<" if data[5] == 1 else ">"
+    if is_64:
+        shoff = struct.unpack_from(endian + "Q", data, 40)[0]
+        shentsize, shnum, shstrndx = struct.unpack_from(endian + "HHH", data, 58)
+        min_sh_size, off_idx, size_idx, link_idx, sz_fmt = 64, 24, 32, 40, "Q"
+    else:
+        shoff = struct.unpack_from(endian + "I", data, 32)[0]
+        shentsize, shnum, shstrndx = struct.unpack_from(endian + "HHH", data, 46)
+        min_sh_size, off_idx, size_idx, link_idx, sz_fmt = 40, 16, 20, 24, "I"
+    if shoff == 0:
+        return []
+    if shentsize < min_sh_size or shoff + shentsize > len(data):
+        return None
+    if shnum == 0:
+        shnum = struct.unpack_from(endian + sz_fmt, data, shoff + size_idx)[0]
+    if shstrndx == 0xFFFF:
+        shstrndx = struct.unpack_from(endian + "I", data, shoff + link_idx)[0]
+    if shnum == 0 or shstrndx >= shnum or shoff + shnum * shentsize > len(data):
+        return None
+    shstr_hdr = shoff + shstrndx * shentsize
+    str_off = struct.unpack_from(endian + sz_fmt, data, shstr_hdr + off_idx)[0]
+    str_size = struct.unpack_from(endian + sz_fmt, data, shstr_hdr + size_idx)[0]
+    if str_off + str_size > len(data):
+        return None
+    shstrtab = data[str_off : str_off + str_size]
+    sec_names = []
+    for idx in range(shnum):
+        name_off = struct.unpack_from(endian + "I", data, shoff + idx * shentsize)[0]
+        if name_off < len(shstrtab):
+            end = shstrtab.find(b"\x00", name_off)
+            raw = shstrtab[name_off:] if end == -1 else shstrtab[name_off:end]
+            sec_names.append(raw.decode("utf-8", errors="replace"))
+    return sec_names
 
 try:
     archive = zipfile.ZipFile(wheel_path, "r")
@@ -308,17 +350,32 @@ with archive:
     if leaked:
         fail(f"Wheel contains forbidden files: {', '.join(leaked[:5])}")
 
-    # Verify packaged shared libraries are ELF and stripped of DWARF debug info.
+    # Verify packaged shared libraries are ELF and stripped of DWARF debug sections.
     so_entries = [n for n in names if n.endswith(".so") or ".so." in Path(n).name]
     if "triton/_C/libtriton.so" not in so_entries:
         fail("triton/_C/libtriton.so missing from shared library list.")
+    debug_section_names = (
+        ".debug_info",
+        ".debug_line",
+        ".debug_abbrev",
+        ".zdebug_info",
+        ".zdebug_line",
+        ".zdebug_abbrev",
+    )
     for entry in so_entries:
         data = archive.read(entry)
         if not data.startswith(b"\x7fELF"):
             fail(f"Packaged shared library is not an ELF file: {entry}")
-        for marker_bytes in (b".debug_info", b".debug_line", b".debug_abbrev"):
-            if marker_bytes in data:
-                fail(f"Packaged shared library was not stripped ({marker_bytes.decode()} found): {entry}")
+        section_names = _elf_section_names(data)
+        if section_names is not None:
+            section_set = set(section_names)
+            for marker in debug_section_names:
+                if marker in section_set:
+                    fail(f"Packaged shared library was not stripped ({marker} section found): {entry}")
+        else:
+            for marker_bytes in (b".debug_info", b".debug_line", b".debug_abbrev"):
+                if marker_bytes in data:
+                    fail(f"Packaged shared library was not stripped ({marker_bytes.decode()} found): {entry}")
 
     print(
         f"[evas-release] Stage 1 passed: {pkg_name}=={pkg_version} "
