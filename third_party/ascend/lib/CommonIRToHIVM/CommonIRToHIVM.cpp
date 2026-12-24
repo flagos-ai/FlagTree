@@ -44,6 +44,8 @@
 #include "ascend/include/CommonIRToHIVM/Passes.h"
 
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/HIVMAVE/IR/HIVMAVE.h"
+#include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
@@ -68,6 +70,7 @@ namespace hivm = mlir::hivm;
 
 namespace mlir {
 namespace triton {
+LogicalResult lowerTileSimdScopes(ModuleOp module);
 #define GEN_PASS_DEF_COMMONIRTOHIVM
 #include "ascend/include/CommonIRToHIVM/Passes.h.inc"
 } // namespace triton
@@ -863,6 +866,9 @@ void CommonIRToHIVMPass::runOnOperation() {
       }
     }
   });
+
+  if (failed(mlir::triton::lowerTileSimdScopes(module)))
+    return signalPassFailure();
 
   APPLY_REWRITE_PATTERN(LowerPtrTensorCastToMemref);
   APPLY_REWRITE_PATTERN(LowerMemrefCastToTensor);

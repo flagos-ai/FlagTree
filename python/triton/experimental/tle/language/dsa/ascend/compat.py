@@ -60,6 +60,25 @@ def builtin(fn: T) -> T:
     return wrapper
 
 
+@tl.builtin
+def vload(src, _semantic=None, _generator=None):
+    """Read one UB tile as a ranked tensor snapshot inside a SIMD scope."""
+    if not getattr(_generator, "_tle_simd_scope", False) or not isinstance(src, buffer):
+        raise ValueError("tle.vload requires a UB buffer inside tle.scope('simd')")
+    ty = tl.block_type(src.dtype, list(src.shape))
+    return tl.tensor(_semantic.builder.create_tile_vload(src.handle), ty)
+
+
+@tl.builtin
+def vstore(dst, value, _semantic=None, _generator=None):
+    """Write every logical lane to the destination UB tile in order."""
+    if not getattr(_generator, "_tle_simd_scope", False) or not isinstance(dst, buffer):
+        raise ValueError("tle.vstore requires a UB buffer inside tle.scope('simd')")
+    if not isinstance(value, tl.tensor) or value.type != tl.block_type(dst.dtype, list(dst.shape)):
+        raise ValueError("tle.vstore destination shape and dtype must match the tensor")
+    _semantic.builder.create_tile_vstore(dst.handle, value.handle)
+
+
 def is_builtin(fn) -> bool:
     """
     Returns whether a function is a builtin function.

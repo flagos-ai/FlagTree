@@ -33,6 +33,8 @@ def CommonIRToHIVM : Pass<"commonir-to-hivm", "mlir::ModuleOp"> {
   let constructor = "triton::createCommonIRToHIVMPass()";
   let dependentDialects = [
     "hivm::HIVMDialect",
+    "hivmave::AVEDialect",
+    "scope::ScopeDialect",
     "triton::tile::CommonIRDialect",
     "mlir::bufferization::BufferizationDialect",
     "mlir::memref::MemRefDialect",
