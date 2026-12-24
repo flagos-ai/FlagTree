@@ -20,10 +20,24 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+from dataclasses import dataclass
 import ast
 import inspect
+import textwrap
 from triton import knobs
 from triton._flagtree_backend import FLAGTREE_BACKEND
+
+
+@dataclass(frozen=True)
+class _TileFlow:
+    """Abstract TMA tile lineage carried by a local SSA/AST expression."""
+    shapes: frozenset[tuple[str, tuple[str, ...]]] = frozenset()
+    opaque: bool = False
+    opaque_descs: frozenset[str] = frozenset()
+
+
+_EMPTY_FLOW = _TileFlow()
+_DOT_OPAQUE_FLOW = _TileFlow(opaque=True)
 
 # ========
 # Analyzer
@@ -91,7 +105,9 @@ class KernelDependencyAnalyzer(ast.NodeVisitor):
         # as tensor-bound evidence for every load in the kernel.
         self.load_records = list[tuple[ast.AST, ast.AST | None]]()
         # for TMA descriptor load dependencies analyze
+        self.fn_node: ast.FunctionDef | None = None
         self.tma_load_assignments = list[dict[str, str | list[ast.AST]]]()
+        self.tma_load_calls = list[dict[str, str | list[ast.AST]]]()
         self.transpose_args_nodes = list[ast.AST]()  # tl.trans args
         # for tl.dot K-dim analyze
         self.dot_calls = list[ast.AST]()  # tl.dot call nodes
@@ -101,6 +117,8 @@ class KernelDependencyAnalyzer(ast.NodeVisitor):
         self.cdiv_calls = list[ast.Call]()  # tl.cdiv call nodes
         # desc var -> {"shape": [...], "block_shape": [...]} from make_tensor_descriptor or hook
         self.tma_device_desc_defs_map = dict[str, dict[str, list[str]]]()
+        self.tma_device_desc_bshapes = dict[str, list[list[str]]]()
+        self.tma_device_unknown_descs = set[str]()
         # all historical definitions per var (in order); used for arange extraction
         # to avoid losing info when later assignments overwrite earlier ones
         self.var_all_definitions = dict[str, list[ast.AST]]()
@@ -114,6 +132,8 @@ class KernelDependencyAnalyzer(ast.NodeVisitor):
 
     # Collect function parameters and mark constexpr ones
     def visit_FunctionDef(self, node):
+        if self.fn_node is None:
+            self.fn_node = node
         for arg in node.args.args:
             arg_name = arg.arg
             self.input_params.add(arg_name)
@@ -154,9 +174,16 @@ class KernelDependencyAnalyzer(ast.NodeVisitor):
                 shape_node = self._resolve_call_arg(node.value, 'shape', self._MAKE_TMA_DESC_PARAM_ORDER)
                 block_shape_node = self._resolve_call_arg(node.value, 'block_shape', self._MAKE_TMA_DESC_PARAM_ORDER)
                 shape_names = self._extract_list_name_ids(shape_node)
-                block_names = self._extract_list_name_ids(block_shape_node)
+                block_names = self._extract_exact_list_name_ids(block_shape_node)
+                if block_names is None:
+                    self.tma_device_unknown_descs.add(var_name)
+                elif block_names:
+                    self.tma_device_desc_bshapes.setdefault(var_name, list[list[str]]()).append(block_names)
                 if shape_names or block_names:
-                    self.tma_device_desc_defs_map[var_name] = {"shape": shape_names, "block_shape": block_names}
+                    self.tma_device_desc_defs_map[var_name] = {
+                        "shape": shape_names,
+                        "block_shape": block_names or list[str](),
+                    }
 
             self.var_all_definitions.setdefault(var_name, list[ast.AST]()) \
                                     .append(node.value)
@@ -203,6 +230,10 @@ class KernelDependencyAnalyzer(ast.NodeVisitor):
     # populates `tma_device_desc_defs_map`; nothing else needs to be collected
     # at the Call level here.)
     def visit_Call(self, node):
+        tma_load_record = self._extract_tma_load(node)
+        if tma_load_record is not None:
+            desc_name, addr_exprs = tma_load_record
+            self.tma_load_calls.append({'desc_name': desc_name, 'addr_exprs': addr_exprs})
         if self._is_tl_load(node) and node.args:
             mask_node = node.args[1] if len(node.args) >= 2 else None
             for kw in node.keywords:
@@ -413,11 +444,11 @@ class KernelDependencyAnalyzer(ast.NodeVisitor):
             return None
         desc_name = None
         offsets_node = None
-        # Method form: <desc>.load([...]) where <desc> must be a bare Name.
-        if self._is_tma_load(node) and node.args:
+        # Method form: <desc>.load([...]) or <desc>.load(offsets=[...]) where <desc> is a bare Name.
+        if self._is_tma_load(node):
             if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
                 desc_name = node.func.value.id
-                offsets_node = node.args[0]
+                offsets_node = self._resolve_call_arg(node, 'offsets', ('offsets', ))
         # Functional form: tl.load_tensor_descriptor(desc, offsets) in any
         # positional / keyword / mixed combination.
         elif self._is_tl_load_tensor_descriptor(node):
@@ -425,9 +456,9 @@ class KernelDependencyAnalyzer(ast.NodeVisitor):
             offsets_node = self._resolve_call_arg(node, 'offsets', self._LOAD_TMA_DESC_PARAM_ORDER)
             if isinstance(desc_arg, ast.Name):
                 desc_name = desc_arg.id
-        if desc_name is None or not isinstance(offsets_node, ast.List):
+        if desc_name is None or not isinstance(offsets_node, (ast.List, ast.Tuple)):
             return None
-        return desc_name, offsets_node.elts
+        return desc_name, list(offsets_node.elts)
 
     def _is_tl_make_tensor_descriptor(self, node) -> bool:
         return self._is_tl_func(node, 'make_tensor_descriptor')
@@ -456,9 +487,23 @@ class KernelDependencyAnalyzer(ast.NodeVisitor):
     # ids (skipping non-Name elements such as BinOps / Constants).
     @staticmethod
     def _extract_list_name_ids(list_node: ast.AST | None) -> list[str]:
-        if not isinstance(list_node, ast.List):
+        if not isinstance(list_node, (ast.List, ast.Tuple)):
             return list[str]()
         return [elt.id for elt in list_node.elts if isinstance(elt, ast.Name)]
+
+    # Strict version for TMA block_shape: returns None if the node is not a
+    # list/tuple of bare Name elements so computed entries like `BLOCK_N // 2`
+    # are never silently truncated into a shorter shape.
+    @staticmethod
+    def _extract_exact_list_name_ids(list_node: ast.AST | None) -> list[str] | None:
+        if not isinstance(list_node, (ast.List, ast.Tuple)) or not list_node.elts:
+            return None
+        names = list[str]()
+        for elt in list_node.elts:
+            if not isinstance(elt, ast.Name):
+                return None
+            names.append(elt.id)
+        return names
 
     # Resolve a symbol (e.g. a local TMA desc var) to its underlying tensor input param
     def _resolve_tensor_param(self, symbol: str | None) -> str | None:
@@ -468,15 +513,19 @@ class KernelDependencyAnalyzer(ast.NodeVisitor):
         if symbol in self.input_params:
             return symbol
 
-        # Local var from make_tensor_descriptor: use 'base' kwarg directly
-        if symbol in self.var_definitions:
-            node = self.var_definitions[symbol]
-            if isinstance(node, ast.Call) and self._is_tl_make_tensor_descriptor(node):
-                for kw in node.keywords:
-                    if getattr(kw, "arg", None) == "base" and isinstance(kw.value, ast.Name):
-                        base_name = kw.value.id
-                        if base_name in self.input_params:
-                            return base_name
+        # Local var from make_tensor_descriptor: resolve 'base' (positional or keyword)
+        def_nodes = self.var_all_definitions.get(symbol)
+        if not def_nodes and symbol in self.var_definitions:
+            def_nodes = [self.var_definitions[symbol]]
+        if def_nodes:
+            base_names = set[str]()
+            for node in def_nodes:
+                if isinstance(node, ast.Call) and self._is_tl_make_tensor_descriptor(node):
+                    base_node = self._resolve_call_arg(node, "base", self._MAKE_TMA_DESC_PARAM_ORDER)
+                    if isinstance(base_node, ast.Name) and base_node.id in self.input_params:
+                        base_names.add(base_node.id)
+            if len(base_names) == 1:
+                return next(iter(base_names))
 
         # Fallback: find the unique input param via dependency analysis
         input_deps, _ = self.get_dependencies(symbol)
@@ -515,6 +564,9 @@ class KernelDependencyAnalyzer(ast.NodeVisitor):
                 if result is not None:
                     return result
         return None
+
+    def _is_any_tl_dot(self, node) -> bool:
+        return self._is_tl_func(node, 'dot') or self._is_tl_func(node, 'dot_scaled')
 
     def _is_tl_dot(self, node) -> bool:
         return self._is_tl_func(node, 'dot')
@@ -616,94 +668,382 @@ class KernelDependencyAnalyzer(ast.NodeVisitor):
             queue = next_queue
         return input_deps, constexpr_deps
 
-    def _get_dependencies_vars(self, var_name: str, visited: set[str] | None = None) -> set[str]:
-        if visited is None:
-            visited = set[str]()
-        if var_name in visited:
-            return set[str]()
-        visited.add(var_name)
+    def _contains_tl_dot(self, node: ast.AST) -> bool:
+        return any(isinstance(sub, ast.Call) and self._is_any_tl_dot(sub) for sub in ast.walk(node))
 
+    def _get_dependencies_vars(self, var_name: str, visited: set[str] | None = None, *,
+                               stop_at_dot: bool = False) -> set[str]:
+        visited_set = set[str]() if visited is None else set(visited)
         var_deps = set[str]()
 
         # Check if it is an input or constexpr parameter
-        if (var_name in self.input_params) or (var_name in self.constexpr_params):
+        if (var_name in visited_set or var_name in self.input_params or var_name in self.constexpr_params):
             return var_deps
 
-        # Recursively analyze the dependencies of the variable definition
-        if var_name in self.var_definitions:
-            definition_node = self.var_definitions[var_name]
-            # Skip runtime value program_id
-            if True:
-                used_vars = VariableCollector.collect(definition_node)
-                for used_var in used_vars:
-                    var_deps.update(self._get_dependencies_vars(used_var, visited.copy()))
+        visited_set.add(var_name)
+        queue = [var_name]
+        while queue:
+            cur = queue.pop()
+            def_nodes = self.var_all_definitions.get(cur)
+            if not def_nodes and cur in self.var_definitions:
+                def_nodes = [self.var_definitions[cur]]
+            if not def_nodes:
+                continue
+            if stop_at_dot and any(self._contains_tl_dot(dn) for dn in def_nodes):
+                continue
+            for def_node in def_nodes:
+                if stop_at_dot and (self._extract_tma_load(def_node) is not None or
+                                    (isinstance(def_node, ast.Call) and self._is_tl_load(def_node))):
+                    continue
+                for used_var in VariableCollector.collect(def_node):
+                    if used_var in self.input_params or used_var in self.constexpr_params:
+                        continue
+                    if used_var != var_name:
+                        var_deps.add(used_var)
+                    if used_var not in visited_set:
+                        visited_set.add(used_var)
+                        queue.append(used_var)
         return var_deps
 
-    # Analyzer 3: tl.dot
-    def analyze_tma_dot_dim(
-            self, tma_map: dict[str, set[tuple[str, ...]]]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
-        # tma_map already stores the canonical block_shape per desc,
-        # representing (M,K) or (K,N) in memory-layout order.
-        # Map each dot operand var back to its desc_name (through desc.load
-        # or tl.trans(desc.load result)), then read block_shape from tma_map.
+    @staticmethod
+    def _merge_tile_flows(f1: _TileFlow, f2: _TileFlow) -> _TileFlow:
+        if f1 == f2:
+            return f1
+        if f1 == _EMPTY_FLOW:
+            return f2
+        if f2 == _EMPTY_FLOW:
+            return f1
+        if f1.opaque or f2.opaque:
+            descs = (f1.opaque_descs | f2.opaque_descs | frozenset(d for d, _ in f1.shapes)
+                     | frozenset(d for d, _ in f2.shapes))
+            return _TileFlow(opaque=True, opaque_descs=descs)
+        merged = f1.shapes | f2.shapes
+        if len(merged) == 1:
+            return _TileFlow(shapes=merged)
+        descs = frozenset(d for d, _ in merged)
+        return _TileFlow(opaque=True, opaque_descs=descs)
 
-        # var -> desc_name: direct desc.load assignments
-        var_to_desc = dict[str, str]()
-        for tma_load_assignment in self.tma_load_assignments:
-            var_to_desc[tma_load_assignment['var_name']] = tma_load_assignment['desc_name']
-        # also trace through tl.trans(src) -> same desc
-        for var_name, def_node in self.var_definitions.items():
-            if isinstance(def_node, ast.Call) and self._is_tl_transpose(def_node) and def_node.args:
-                for src_var in VariableCollector.collect(def_node.args[0]):
-                    if src_var in var_to_desc:
-                        var_to_desc[var_name] = var_to_desc[src_var]
-                        break
+    @staticmethod
+    def _make_opaque_flow(flow: _TileFlow) -> _TileFlow:
+        if flow == _EMPTY_FLOW:
+            return _EMPTY_FLOW
+        descs = flow.opaque_descs | frozenset(d for d, _ in flow.shapes)
+        return _TileFlow(opaque=True, opaque_descs=descs)
 
-        def _get_desc_bs(var_node) -> tuple[str, list[str]] | None:
-            for v in VariableCollector.collect(var_node):
-                if v in var_to_desc:
-                    dn = var_to_desc[v]
-                    bs_set = tma_map.get(dn)
-                    if bs_set:
-                        return (dn, list[str](next(iter(bs_set))))
+    @classmethod
+    def _transpose_tile_flow(cls, flow: _TileFlow, perm: tuple[int, ...] | None = None) -> _TileFlow:
+        if flow == _EMPTY_FLOW or flow.opaque or not flow.shapes:
+            return flow
+        new_shapes = set[tuple[str, tuple[str, ...]]]()
+        for desc_name, shape in flow.shapes:
+            if perm is None:
+                if len(shape) < 2:
+                    return cls._make_opaque_flow(flow)
+                swapped = list[str](shape)
+                swapped[-1], swapped[-2] = swapped[-2], swapped[-1]
+                new_shapes.add((desc_name, tuple(swapped)))
+            else:
+                if len(perm) != len(shape) or sorted(perm) != list(range(len(shape))):
+                    return cls._make_opaque_flow(flow)
+                new_shapes.add((desc_name, tuple(shape[i] for i in perm)))
+        return _TileFlow(shapes=frozenset(new_shapes))
+
+    @staticmethod
+    def _extract_const_perm(call_node: ast.Call, start_idx: int = 1) -> tuple[int, ...] | None:
+        # Handle tl.trans(x, 0, 2, 1), tl.trans(x, (0, 2, 1)), or tl.permute(x, (0, 2, 1)).
+        extra = call_node.args[start_idx:]
+        if not extra:
+            for kw in call_node.keywords:
+                if kw.arg in ('dims', 'order'):
+                    extra = [kw.value]
+                    break
+        if not extra:
             return None
+        if len(extra) == 1 and isinstance(extra[0], (ast.List, ast.Tuple)):
+            elts = extra[0].elts
+        else:
+            elts = extra
+        perm = list[int]()
+        for elt in elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, int) and not isinstance(elt.value, bool):
+                perm.append(elt.value)
+            else:
+                return ()
+        return tuple(perm)
 
-        # tl.dot(a, b): a (M, K), b (K, N).
+    _SHAPE_CHANGING_FUNCS = frozenset(
+        {'reshape', 'view', 'ravel', 'broadcast_to', 'expand_dims', 'split', 'join', 'cat', 'interleave'})
+    _REDUCTION_OR_FRESH_FUNCS = frozenset(
+        {'sum', 'max', 'min', 'argmax', 'argmin', 'reduce', 'xor_sum', 'load', 'zeros', 'full', 'arange'})
+
+    def _resolve_tma_load_flow(self, desc_name: str, addr_exprs: list[ast.AST],
+                               desc_bshapes_map: dict[str, list[list[str]]], unknown_descs: set[str]) -> _TileFlow:
+        if desc_name in unknown_descs:
+            return _TileFlow(opaque=True, opaque_descs=frozenset({desc_name}))
+        raw_candidates = desc_bshapes_map.get(desc_name) or []
+        unique_candidates = [list[str](b) for b in dict.fromkeys(tuple(b) for b in raw_candidates if b)]
+        if not unique_candidates:
+            return _EMPTY_FLOW
+        if len(unique_candidates) == 1:
+            return _TileFlow(shapes=frozenset({(desc_name, tuple(unique_candidates[0]))}))
+        candidate_bs_names = set[str]()
+        for candidate_bshape in unique_candidates:
+            candidate_bs_names.update(candidate_bshape)
+        matched_bshape = self._match_bshape_by_addr(addr_exprs, unique_candidates, candidate_bs_names)
+        if not matched_bshape:
+            return _TileFlow(opaque=True, opaque_descs=frozenset({desc_name}))
+        return _TileFlow(shapes=frozenset({(desc_name, tuple(matched_bshape))}))
+
+    def _analyze_tma_dot_dim_flow(
+        self,
+        desc_bshapes_map: dict[str, list[list[str]]],
+        unknown_descs: set[str],
+    ) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str], set[str], bool]:
+        if self.fn_node is None or not self.dot_calls:
+            return {}, {}, set[str](), set[str](), False
+
+        dot_operands = list[tuple[_TileFlow, _TileFlow]]()
+
+        def eval_expr(node: ast.AST | None, env: dict[str, _TileFlow], record_dots: bool) -> _TileFlow:
+            if node is None:
+                return _EMPTY_FLOW
+            if isinstance(node, ast.Name):
+                return env.get(node.id, _EMPTY_FLOW)
+            if isinstance(node, ast.Constant):
+                return _EMPTY_FLOW
+            if isinstance(node, ast.Attribute):
+                if node.attr == 'T':
+                    return self._transpose_tile_flow(eval_expr(node.value, env, record_dots))
+                eval_expr(node.value, env, record_dots)
+                return _EMPTY_FLOW
+            if isinstance(node, ast.UnaryOp):
+                return eval_expr(node.operand, env, record_dots)
+            if isinstance(node, ast.BinOp):
+                left_flow = eval_expr(node.left, env, record_dots)
+                right_flow = eval_expr(node.right, env, record_dots)
+                return self._merge_tile_flows(left_flow, right_flow)
+            if isinstance(node, ast.IfExp):
+                eval_expr(node.test, env, record_dots)
+                body_flow = eval_expr(node.body, env, record_dots)
+                else_flow = eval_expr(node.orelse, env, record_dots)
+                return self._merge_tile_flows(body_flow, else_flow)
+            if isinstance(node, ast.Subscript):
+                base_flow = eval_expr(node.value, env, record_dots)
+                eval_expr(node.slice, env, record_dots)
+                return self._make_opaque_flow(base_flow)
+            if isinstance(node, ast.Call):
+                tma_load = self._extract_tma_load(node)
+                if tma_load is not None:
+                    desc_name, addr_exprs = tma_load
+                    for addr_expr in addr_exprs:
+                        eval_expr(addr_expr, env, record_dots)
+                    return self._resolve_tma_load_flow(desc_name, addr_exprs, desc_bshapes_map, unknown_descs)
+                if self._is_tl_dot(node):
+                    a_arg = self._resolve_call_arg(node, 'input', ('input', 'other', 'acc'))
+                    b_arg = self._resolve_call_arg(node, 'other', ('input', 'other', 'acc'))
+                    a_flow = eval_expr(a_arg, env, record_dots)
+                    b_flow = eval_expr(b_arg, env, record_dots)
+                    for extra_arg in node.args[2:]:
+                        eval_expr(extra_arg, env, record_dots)
+                    for kw in node.keywords:
+                        if kw.arg not in ('input', 'other'):
+                            eval_expr(kw.value, env, record_dots)
+                    if record_dots and a_arg is not None and b_arg is not None:
+                        dot_operands.append((a_flow, b_flow))
+                    return _DOT_OPAQUE_FLOW
+                if self._is_any_tl_dot(node):
+                    for arg in node.args:
+                        eval_expr(arg, env, record_dots)
+                    for kw in node.keywords:
+                        eval_expr(kw.value, env, record_dots)
+                    return _DOT_OPAQUE_FLOW
+                if self._is_tl_transpose(node) or self._is_tl_func(node, 'permute'):
+                    src_arg = self._resolve_call_arg(node, 'input', ('input', ))
+                    if src_arg is not None:
+                        src_flow = eval_expr(src_arg, env, record_dots)
+                        for extra_arg in node.args[1:]:
+                            eval_expr(extra_arg, env, record_dots)
+                        for kw in node.keywords:
+                            if kw.arg != 'input':
+                                eval_expr(kw.value, env, record_dots)
+                        perm = self._extract_const_perm(node, start_idx=1)
+                        if perm == ():
+                            return self._make_opaque_flow(src_flow)
+                        return self._transpose_tile_flow(src_flow, perm=perm)
+                if (isinstance(node.func, ast.Attribute) and node.func.attr in ('trans', 'permute')
+                        and not (isinstance(node.func.value, ast.Name)
+                                 and node.func.value.id in ('tl', 'triton', 'language'))):
+                    src_flow = eval_expr(node.func.value, env, record_dots)
+                    for arg in node.args:
+                        eval_expr(arg, env, record_dots)
+                    for kw in node.keywords:
+                        eval_expr(kw.value, env, record_dots)
+                    perm = self._extract_const_perm(node, start_idx=0)
+                    if perm == ():
+                        return self._make_opaque_flow(src_flow)
+                    return self._transpose_tile_flow(src_flow, perm=perm)
+
+                # Evaluate receiver (for method calls on tensors/tiles) and all arguments.
+                merged = _EMPTY_FLOW
+                if isinstance(node.func, ast.Attribute):
+                    if not (isinstance(node.func.value, ast.Name)
+                            and node.func.value.id in ('tl', 'triton', 'language', 'np', 'torch')):
+                        merged = self._merge_tile_flows(merged, eval_expr(node.func.value, env, record_dots))
+                for arg in node.args:
+                    merged = self._merge_tile_flows(merged, eval_expr(arg, env, record_dots))
+                for kw in node.keywords:
+                    merged = self._merge_tile_flows(merged, eval_expr(kw.value, env, record_dots))
+
+                callee_name = None
+                if isinstance(node.func, ast.Attribute):
+                    callee_name = node.func.attr
+                elif isinstance(node.func, ast.Name):
+                    callee_name = node.func.id
+
+                if callee_name in self._REDUCTION_OR_FRESH_FUNCS:
+                    return _EMPTY_FLOW
+                if callee_name in self._SHAPE_CHANGING_FUNCS:
+                    return self._make_opaque_flow(merged)
+                return merged
+
+            # Other expression containers (Compare, BoolOp, Tuple, List, etc.):
+            # traverse children so nested tl.dot calls are still observed, but
+            # do not forward tile shapes through boolean/container constructs.
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.expr):
+                    eval_expr(child, env, record_dots)
+            return _EMPTY_FLOW
+
+        def join_envs(e1: dict[str, _TileFlow], e2: dict[str, _TileFlow]) -> dict[str, _TileFlow]:
+            out = dict[str, _TileFlow]()
+            for k in e1.keys() | e2.keys():
+                if k in e1 and k in e2:
+                    out[k] = self._merge_tile_flows(e1[k], e2[k])
+                elif k in e1:
+                    out[k] = e1[k]
+                else:
+                    out[k] = e2[k]
+            return out
+
+        def eval_rhs_tree(node: ast.AST, env: dict[str, _TileFlow], record_dots: bool):
+            if isinstance(node, (ast.Tuple, ast.List)):
+                return tuple(eval_rhs_tree(elt, env, record_dots) for elt in node.elts)
+            return eval_expr(node, env, record_dots)
+
+        def assign_target(target: ast.AST, rhs_val, env: dict[str, _TileFlow]) -> None:
+            if isinstance(target, ast.Name):
+                env[target.id] = rhs_val if isinstance(rhs_val, _TileFlow) else _EMPTY_FLOW
+            elif isinstance(target, (ast.Tuple, ast.List)):
+                if isinstance(rhs_val, tuple) and len(rhs_val) == len(target.elts):
+                    for t_elt, v_elt in zip(target.elts, rhs_val):
+                        assign_target(t_elt, v_elt, env)
+                else:
+                    sub_flow = (self._make_opaque_flow(rhs_val)
+                                if isinstance(rhs_val, _TileFlow) and rhs_val != _EMPTY_FLOW else _EMPTY_FLOW)
+                    for t_elt in target.elts:
+                        assign_target(t_elt, sub_flow, env)
+
+        def exec_stmts(stmts: list[ast.stmt], env: dict[str, _TileFlow], record_dots: bool) -> dict[str, _TileFlow]:
+            cur_env = env
+            for stmt in stmts:
+                if isinstance(stmt, ast.Assign):
+                    # Evaluate the entire RHS once before mutating cur_env so
+                    # simultaneous swaps (`a, b = b.T, a.T`) and chained targets
+                    # never observe half-written LHS state or double-record dots.
+                    rhs_val = eval_rhs_tree(stmt.value, cur_env, record_dots)
+                    for tgt in stmt.targets:
+                        assign_target(tgt, rhs_val, cur_env)
+                elif isinstance(stmt, ast.AnnAssign):
+                    if stmt.value is not None:
+                        rhs_val = eval_rhs_tree(stmt.value, cur_env, record_dots)
+                        assign_target(stmt.target, rhs_val, cur_env)
+                elif isinstance(stmt, ast.AugAssign):
+                    rhs_flow = eval_expr(stmt.value, cur_env, record_dots)
+                    if isinstance(stmt.target, ast.Name):
+                        cur_env[stmt.target.id] = self._merge_tile_flows(cur_env.get(stmt.target.id, _EMPTY_FLOW),
+                                                                         rhs_flow)
+                elif isinstance(stmt, ast.Expr):
+                    eval_expr(stmt.value, cur_env, record_dots)
+                elif isinstance(stmt, ast.Return):
+                    if stmt.value is not None:
+                        eval_expr(stmt.value, cur_env, record_dots)
+                elif isinstance(stmt, ast.If):
+                    eval_expr(stmt.test, cur_env, record_dots)
+                    then_env = exec_stmts(stmt.body, dict(cur_env), record_dots)
+                    else_env = exec_stmts(stmt.orelse, dict(cur_env), record_dots)
+                    cur_env = join_envs(then_env, else_env)
+                elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                    if isinstance(stmt, ast.While):
+                        eval_expr(stmt.test, cur_env, record_dots)
+                    else:
+                        eval_expr(stmt.iter, cur_env, record_dots)
+                    loop_env = dict(cur_env)
+                    max_iters = max(len(loop_env) + 4, 8)
+                    for _ in range(max_iters):
+                        body_out = exec_stmts(stmt.body, dict(loop_env), False)
+                        next_env = join_envs(loop_env, body_out)
+                        if next_env == loop_env:
+                            break
+                        loop_env = next_env
+                    final_body = exec_stmts(stmt.body, dict(loop_env), record_dots)
+                    cur_env = join_envs(loop_env, final_body)
+                    if stmt.orelse:
+                        cur_env = exec_stmts(stmt.orelse, cur_env, record_dots)
+                elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    for item in stmt.items:
+                        eval_expr(item.context_expr, cur_env, record_dots)
+                    cur_env = exec_stmts(stmt.body, cur_env, record_dots)
+                elif isinstance(stmt, ast.Try):
+                    cur_env = exec_stmts(stmt.body, cur_env, record_dots)
+                    if stmt.orelse:
+                        cur_env = exec_stmts(stmt.orelse, cur_env, record_dots)
+                    if stmt.finalbody:
+                        cur_env = exec_stmts(stmt.finalbody, cur_env, record_dots)
+            return cur_env
+
+        exec_stmts(self.fn_node.body, dict[str, _TileFlow](), True)
+
         bs_m_map = dict[str, set[str]]()
         tma_k_map = dict[str, set[str]]()
-        for dot_node in self.dot_calls:
-            args = dot_node.args
-            if len(args) < 2:
-                continue
+        unprotected_lhs_descs = set[str]()
+        unprotected_rhs_descs = set[str]()
+
+        for a_flow, b_flow in dot_operands:
+            if a_flow.opaque:
+                unprotected_lhs_descs.update(a_flow.opaque_descs)
+            if b_flow.opaque:
+                unprotected_rhs_descs.update(b_flow.opaque_descs)
 
             k_from_a = None
             k_from_b = None
             a_desc_name = None
             b_desc_name = None
 
-            # a: shape (M, K) -> block_shape[0]=M, block_shape[-1]=K
-            a_info = _get_desc_bs(args[0])
-            if a_info:
-                a_desc_name, a_bs = a_info
-                if a_bs:
-                    m_from_a = a_bs[0]
+            # a: shape (..., M, K) -> block_shape[-2]=M, block_shape[-1]=K
+            if not a_flow.opaque and len(a_flow.shapes) == 1:
+                a_desc_name, a_bs = next(iter(a_flow.shapes))
+                if len(a_bs) >= 2:
+                    m_from_a = a_bs[-2]
                     a_tensor_param_for_m = self._resolve_tensor_param(a_desc_name)
                     if m_from_a is not None and a_tensor_param_for_m is not None:
                         bs_m_map.setdefault(m_from_a, set[str]()).add(a_tensor_param_for_m)
                     k_from_a = a_bs[-1]
+                else:
+                    unprotected_lhs_descs.add(a_desc_name)
 
-            # b: shape (K, N) -> block_shape[0]=K
-            b_info = _get_desc_bs(args[1])
-            if b_info:
-                b_desc_name, b_bs = b_info
-                if b_bs:
-                    k_from_b = b_bs[0]
+            # b: shape (..., K, N) -> block_shape[-2]=K
+            if not b_flow.opaque and len(b_flow.shapes) == 1:
+                b_desc_name, b_bs = next(iter(b_flow.shapes))
+                if len(b_bs) >= 2:
+                    k_from_b = b_bs[-2]
+                else:
+                    unprotected_rhs_descs.add(b_desc_name)
 
             bs_k_name = k_from_a if k_from_a is not None else k_from_b
-            if (k_from_a is not None and k_from_b is not None and k_from_a != k_from_b):
+            if k_from_a is not None and k_from_b is not None and k_from_a != k_from_b:
                 if knobs.autotuning.print:
                     print(f"[Analyzer] Warning: inconsistent bshape {k_from_a} != {k_from_b}")
-                return {}, {}
+                return {}, {}, unprotected_lhs_descs, unprotected_rhs_descs, True
 
             a_tensor_param = self._resolve_tensor_param(a_desc_name)
             b_tensor_param = self._resolve_tensor_param(b_desc_name)
@@ -714,6 +1054,13 @@ class KernelDependencyAnalyzer(ast.NodeVisitor):
                 if b_tensor_param is not None:
                     tma_k_map.setdefault(bs_k_name, set[str]()).add(b_tensor_param)
 
+        return bs_m_map, tma_k_map, unprotected_lhs_descs, unprotected_rhs_descs, False
+
+    # Analyzer 3: tl.dot
+    def analyze_tma_dot_dim(
+            self, tma_map: dict[str, set[tuple[str, ...]]]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+        desc_bshapes_map = {desc_name: [list[str](bs) for bs in bs_set] for desc_name, bs_set in tma_map.items()}
+        bs_m_map, tma_k_map, _, _, _ = self._analyze_tma_dot_dim_flow(desc_bshapes_map, set[str]())
         return bs_m_map, tma_k_map
 
     # Analyzer 4: tl.dot for general (non-TMA) kernels driven by tl.load.
@@ -952,89 +1299,206 @@ class KernelDependencyAnalyzer(ast.NodeVisitor):
                 return value_node.args[0].value
         return None
 
-    # Parse nargs["a_desc"].block_shape = [BLOCK_M, BLOCK_K] in a pre_hook
-    def _parse_hook_desc_bshapes(self, hook_ast: ast.FunctionDef) -> dict[str, list[list[str]]]:
-        # Hook's first parameter name (typically 'nargs').
-        nargs_param = hook_ast.args.args[0].arg if hook_ast.args.args else None
+    # Parse nargs["a_desc"].block_shape = [BLOCK_M, BLOCK_K] in a pre_hook.
+    # Also returns the set of descriptor names whose block_shape has any
+    # unparseable / computed / tainted assignment so callers never mistake a
+    # multi-branch descriptor for a single-layout one.
+    def _parse_hook_desc_bshapes_with_unknowns(
+            self, hook_ast: ast.FunctionDef) -> tuple[dict[str, list[list[str]]], set[str]]:
+        # Hook's first parameter name (typically 'nargs'); support positional-only args too.
+        pos_args = list(getattr(hook_ast.args, "posonlyargs", ())) + list(hook_ast.args.args)
+        nargs_param = pos_args[0].arg if pos_args else None
 
         # Build local-name -> constexpr-key substitution from hook-local rebinds:
         #   BLOCK_M = nargs["BLOCK_SIZE_M"]            -> {'BLOCK_M': 'BLOCK_SIZE_M'}
         #   BLOCK_M = nargs.get("BLOCK_SIZE_M", ...)   -> {'BLOCK_M': 'BLOCK_SIZE_M'}
-        # Without this, hooks that rename constexprs locally (a common pattern)
-        # leak hook-local names into bs_names, causing KeyError downstream when
-        # `current[bs_name]` is looked up against the kernel's actual constexpr
-        # parameter names.
-        local_to_key = dict[str, str]()
+        # Track all writes to each local name; any conflicting rebind or
+        # non-nargs mutation (e.g. `BLOCK_N = BLOCK_N // 2`, `BLOCK_N //= 2`,
+        # `D0 = nargs["BLOCK_K"]` vs `D0 = nargs["BLOCK_M"]`) taints the local
+        # name to `None` so referencing it marks the descriptor opaque.
+        local_to_key = dict[str, str | None]()
+
+        def _record_local(name: str, key: str | None) -> None:
+            if name in local_to_key:
+                if local_to_key[name] != key:
+                    local_to_key[name] = None
+            else:
+                local_to_key[name] = key
+
+        def _taint_store_names(target_node: ast.AST) -> None:
+            for sub in ast.walk(target_node):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                    _record_local(sub.id, None)
+
         if nargs_param is not None:
             for stmt in ast.walk(hook_ast):
-                if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
-                    continue
-                tgt = stmt.targets[0]
-                if not isinstance(tgt, ast.Name):
-                    continue
-                key = self._extract_nargs_key(stmt.value, nargs_param)
-                if key is not None:
-                    local_to_key[tgt.id] = key
+                if isinstance(stmt, ast.Assign):
+                    if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                        key = self._extract_nargs_key(stmt.value, nargs_param)
+                        _record_local(stmt.targets[0].id, key)
+                    elif (len(stmt.targets) == 1 and isinstance(stmt.targets[0], (ast.Tuple, ast.List))
+                          and isinstance(stmt.value,
+                                         (ast.Tuple, ast.List)) and len(stmt.targets[0].elts) == len(stmt.value.elts)):
+                        for t_elt, v_elt in zip(stmt.targets[0].elts, stmt.value.elts):
+                            if isinstance(t_elt, ast.Name):
+                                _record_local(t_elt.id, self._extract_nargs_key(v_elt, nargs_param))
+                            else:
+                                _taint_store_names(t_elt)
+                    else:
+                        for tgt in stmt.targets:
+                            _taint_store_names(tgt)
+                elif isinstance(stmt, ast.AnnAssign):
+                    if isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                        _record_local(stmt.target.id, self._extract_nargs_key(stmt.value, nargs_param))
+                    else:
+                        _taint_store_names(stmt.target)
+                elif isinstance(stmt, ast.AugAssign):
+                    _taint_store_names(stmt.target)
+                elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    _taint_store_names(stmt.target)
+                elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    for item in stmt.items:
+                        if item.optional_vars is not None:
+                            _taint_store_names(item.optional_vars)
+                elif isinstance(stmt, ast.ExceptHandler):
+                    if stmt.name:
+                        _record_local(stmt.name, None)
+                elif isinstance(stmt, ast.NamedExpr):
+                    _record_local(stmt.target.id, None)
 
         ret = dict[str, list[list[str]]]()
+        unknown_descs = set[str]()
+        invalidate_all = False
+
+        def _resolve_block_shape_owner(owner_node: ast.AST) -> tuple[str | None, bool]:
+            if isinstance(owner_node, ast.Subscript):
+                if isinstance(owner_node.value, ast.Name) and (nargs_param is None
+                                                               or owner_node.value.id == nargs_param):
+                    desc_name = None
+                    if isinstance(owner_node.slice, ast.Constant):
+                        desc_name = owner_node.slice.value
+                    elif getattr(owner_node.slice, "value", None) is not None and isinstance(
+                            owner_node.slice.value, ast.Constant):
+                        desc_name = owner_node.slice.value.value
+                    try:
+                        if desc_name is None:
+                            desc_name = ast.literal_eval(owner_node.slice)
+                    except Exception:
+                        pass
+                    if isinstance(desc_name, str):
+                        return desc_name, False
+                    return None, True
+                return None, True
+            if isinstance(owner_node, ast.Name):
+                if owner_node.id in local_to_key:
+                    key = local_to_key[owner_node.id]
+                    if isinstance(key, str):
+                        return key, False
+                    return None, True
+                return None, True
+            return None, True
+
+        def _mark_mutated_owner(owner_node: ast.AST) -> None:
+            nonlocal invalidate_all
+            desc_name, dynamic = _resolve_block_shape_owner(owner_node)
+            if dynamic:
+                invalidate_all = True
+            elif desc_name is not None:
+                unknown_descs.add(desc_name)
+
+        _LIST_MUTATORS = frozenset({"reverse", "sort", "pop", "append", "extend", "insert", "clear"})
         for node in ast.walk(hook_ast):
-            if not isinstance(node, ast.Assign) or len(node.targets) != 1:
-                continue
-            t = node.targets[0]
-            if not isinstance(t, ast.Attribute) or t.attr != "block_shape":
-                continue
-            if not isinstance(t.value, ast.Subscript):
-                continue
-            sub = t.value  # nargs[desc_name]
-            if not isinstance(sub.value, ast.Name):
-                continue
-            desc_name = None
-            if isinstance(sub.slice, ast.Constant):
-                desc_name = sub.slice.value
-            elif getattr(sub.slice, "value", None) is not None and isinstance(sub.slice.value, ast.Constant):
-                desc_name = sub.slice.value.value
-            try:
-                if desc_name is None:
-                    desc_name = ast.literal_eval(sub.slice)
-            except Exception:
-                pass
-            if not isinstance(desc_name, str):
-                continue
-            if not isinstance(node.value, ast.List):
-                continue
-            desc_bshape = list[str]()
-            for elt in node.value.elts:
-                if isinstance(elt, ast.Name):
-                    # Rewrite hook-local rebinds back to the actual constexpr name.
-                    desc_bshape.append(local_to_key.get(elt.id, elt.id))
-            if desc_bshape:  # ['BLOCK_M', 'BLOCK_K']
-                ret.setdefault(desc_name, list[list[str]]()) \
-                   .append(desc_bshape)
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Attribute) and t.attr == "block_shape":
+                        desc_name, dynamic = _resolve_block_shape_owner(t.value)
+                        if dynamic:
+                            invalidate_all = True
+                            continue
+                        if not isinstance(desc_name, str):
+                            continue
+                        if not isinstance(node.value, (ast.List, ast.Tuple)) or not node.value.elts:
+                            unknown_descs.add(desc_name)
+                            continue
+                        desc_bshape = list[str]()
+                        valid_bshape = True
+                        for elt in node.value.elts:
+                            if isinstance(elt, ast.Name):
+                                if elt.id in local_to_key:
+                                    resolved = local_to_key[elt.id]
+                                    if resolved is None:
+                                        valid_bshape = False
+                                        break
+                                    desc_bshape.append(resolved)
+                                elif elt.id in self.constexpr_params:
+                                    desc_bshape.append(elt.id)
+                                else:
+                                    valid_bshape = False
+                                    break
+                            elif nargs_param is not None:
+                                key = self._extract_nargs_key(elt, nargs_param)
+                                if key is not None:
+                                    desc_bshape.append(key)
+                                else:
+                                    valid_bshape = False
+                                    break
+                            else:
+                                valid_bshape = False
+                                break
+                        if valid_bshape and desc_bshape:  # ['BLOCK_M', 'BLOCK_K']
+                            ret.setdefault(desc_name, list[list[str]]()) \
+                               .append(desc_bshape)
+                        else:
+                            unknown_descs.add(desc_name)
+                    elif (isinstance(t, ast.Subscript) and isinstance(t.value, ast.Attribute)
+                          and t.value.attr == "block_shape"):
+                        _mark_mutated_owner(t.value.value)
+            elif isinstance(node, ast.AugAssign):
+                if isinstance(node.target, ast.Attribute) and node.target.attr == "block_shape":
+                    _mark_mutated_owner(node.target.value)
+                elif (isinstance(node.target, ast.Subscript) and isinstance(node.target.value, ast.Attribute)
+                      and node.target.value.attr == "block_shape"):
+                    _mark_mutated_owner(node.target.value.value)
+            elif isinstance(node, ast.Call):
+                if (isinstance(node.func, ast.Attribute) and node.func.attr in _LIST_MUTATORS
+                        and isinstance(node.func.value, ast.Attribute) and node.func.value.attr == "block_shape"):
+                    _mark_mutated_owner(node.func.value.value)
+
+        if invalidate_all:
+            unknown_descs.update(ret.keys())
+            unknown_descs.update(self.input_params)
+            unknown_descs.update(self.tma_device_desc_bshapes.keys())
+            unknown_descs.update(rec["desc_name"] for rec in self.tma_load_calls)
+
         if knobs.autotuning.print:
             # {'a_desc': [['BLOCK_M', 'BLOCK_K'], ['BLOCK_K', 'BLOCK_M']], ...}
-            print(f"[Analyzer] hook_desc_bshapes_map = {ret}")
-        return ret  # dict[desc_name, list[desc_bshape]]
+            print(f"[Analyzer] hook_desc_bshapes_map = {ret}, unknown_descs = {unknown_descs}")
+        return ret, unknown_descs
 
-    # Analyzer 2: desc.load
-    def analyze_desc_load_bs(self, pre_hook_fn: object | None = None) -> dict[str, set[tuple[str, ...]]]:
-        # 2.0) desc_bshapes_map: dict[desc_name, list[desc_bshape]]
+    def _parse_hook_desc_bshapes(self, hook_ast: ast.FunctionDef) -> dict[str, list[list[str]]]:
+        ret, _ = self._parse_hook_desc_bshapes_with_unknowns(hook_ast)
+        return ret
+
+    def _collect_desc_bshapes(self, pre_hook_fn: object | None = None) -> tuple[dict[str, list[list[str]]], set[str]]:
         desc_bshapes_map = dict[str, list[list[str]]]()
+        unknown_descs = set[str](self.tma_device_unknown_descs)
 
         # 2.1) Build desc_bshapes_map from tma_device
-        for desc_name, defn in self.tma_device_desc_defs_map.items():
-            blist = defn.get("block_shape")
-            if blist:
-                desc_bshapes_map[desc_name] = [list[str](blist)]
+        for desc_name, blists in self.tma_device_desc_bshapes.items():
+            for blist in blists:
+                if blist:
+                    desc_bshapes_map.setdefault(desc_name, list[list[str]]()).append(list[str](blist))
 
         # 2.2) Extend desc_bshapes_map from tma_host pre_hook
         if pre_hook_fn is not None and hasattr(pre_hook_fn, "__code__"):
             try:
-                hook_src = inspect.getsource(pre_hook_fn)
+                hook_src = textwrap.dedent(inspect.getsource(pre_hook_fn))
                 hook_ast = ast.parse(hook_src)
                 for n in ast.walk(hook_ast):
                     if not isinstance(n, ast.FunctionDef):
                         continue
-                    hook_desc_bshapes_map = self._parse_hook_desc_bshapes(n)
+                    hook_desc_bshapes_map, hook_unknown_descs = self._parse_hook_desc_bshapes_with_unknowns(n)
+                    unknown_descs.update(hook_unknown_descs)
                     for desc_name, hook_desc_bshapes in hook_desc_bshapes_map.items():
                         desc_bshapes_map.setdefault(desc_name, list[list[str]]()) \
                                              .extend(hook_desc_bshapes)
@@ -1042,112 +1506,108 @@ class KernelDependencyAnalyzer(ast.NodeVisitor):
             except Exception as e:
                 if knobs.autotuning.print:
                     print(f"[AABS] Warning: Parse tma_host desc_bshapes_map failed: {e}")
-                pass
 
-        # 2.3) Build transpose_used_vars
-        transpose_used_vars = set[str]()  # set[trans_var_name]
-        for arg_node in self.transpose_args_nodes:
-            for v in VariableCollector.collect(arg_node):
-                transpose_used_vars.add(v)
-                transpose_used_vars.update(self._get_dependencies_vars(v))
-        if knobs.autotuning.print:
-            # {'a_t', 'b_t'}
-            print(f"[Analyzer] transpose_used_vars = {transpose_used_vars}")
+        return desc_bshapes_map, unknown_descs
 
-        # 2.4) Build desc_load_info_map: dict[desc_name, list[tuple[is_trans, bshape]]]
-        desc_load_info_map = dict[str, list[tuple[bool, list[str]]]]()
-        if knobs.autotuning.print and self.tma_load_assignments:
-            # [{'var_name': 'a', 'desc_name': 'a_desc', 'addr_exprs': [offset_am, offset_ak]},
-            #  {'var_name': 'a_t', 'desc_name': 'a_desc', 'addr_exprs': [offset_ak, offset_am]}, ...]
-            print(f"[Analyzer] tma_load_assignments = {self.tma_load_assignments}")
-        for tma_load_assignment in self.tma_load_assignments:
-            desc_name = tma_load_assignment["desc_name"]
-            var_name = tma_load_assignment["var_name"]
-            is_trans = var_name in transpose_used_vars
-            candidate_bshapes = desc_bshapes_map.get(desc_name) or []
-            # candidate_bshapes: [['BLOCK_M', 'BLOCK_K'], ['BLOCK_K', 'BLOCK_M']]
-            candidate_bs_names = set[str]()  # {'BLOCK_M', 'BLOCK_K'}
-            for candidate_bshape in candidate_bshapes:
-                candidate_bs_names.update(candidate_bshape)
-            if len(candidate_bshapes) == 1:
-                matched_bshape = list[str](candidate_bshapes[0])
-            elif len(candidate_bshapes) > 1:
-                # var_name='a',   desc_name='a_desc', is_trans=False, matched_bshape=['BLOCK_M', 'BLOCK_K']
-                # var_name='a_t', desc_name='a_desc', is_trans=True,  matched_bshape=['BLOCK_K', 'BLOCK_M']
-                matched_bshape = self._match_bshape_by_addr(
-                    tma_load_assignment.get("addr_exprs") or [], candidate_bshapes, candidate_bs_names)
-            else:
-                matched_bshape = list[str]()
-            if matched_bshape:
-                desc_load_info_map.setdefault(desc_name, list[tuple[bool, list[str]]]()) \
-                                  .append((is_trans, matched_bshape))
-        if knobs.autotuning.print:
-            # {'a_desc': [(False, ['BLOCK_M', 'BLOCK_K']), (True, ['BLOCK_K', 'BLOCK_M'])], ...}
-            print(f"[Analyzer] desc_load_info_map = {desc_load_info_map}")
+    # Analyzer 2: desc.load (physical descriptor layout for TMA shape clamping)
+    def _analyze_desc_load_physical_map(
+        self,
+        desc_bshapes_map: dict[str, list[list[str]]],
+        unknown_descs: set[str],
+    ) -> dict[str, set[tuple[str, ...]]]:
+        tma_physical_map = dict[str, set[tuple[str, ...]]]()
+        if knobs.autotuning.print and self.tma_load_calls:
+            print(f"[Analyzer] tma_load_calls = {self.tma_load_calls}")
+        loaded_descs = {rec["desc_name"] for rec in self.tma_load_calls}
+        for desc_name in loaded_descs:
+            if desc_name in unknown_descs:
+                continue
+            unique_candidates = {tuple(b) for b in (desc_bshapes_map.get(desc_name) or []) if b}
+            if len(unique_candidates) == 1:
+                tma_physical_map[desc_name] = unique_candidates
+        return tma_physical_map
 
-        # 2.5) Build tma_map: prefer canonical shape; if only transposed, swap dims
-        tma_map = dict[str, set[tuple[str, ...]]]()  # dict[desc_name, set[tuple[bshapes]]]
-        for desc_name, load_list in desc_load_info_map.items():
-            canonical_shape = None
-            trans_shape = None
-            for is_trans, shape in load_list:
-                if not is_trans:
-                    canonical_shape = shape
-                else:
-                    trans_shape = shape
-            if canonical_shape is not None:
-                tma_map[desc_name] = {tuple(canonical_shape)}
-            elif trans_shape is not None:
-                swapped = list[str](trans_shape)
-                if len(swapped) >= 2:
-                    swapped[-1], swapped[-2] = swapped[-2], swapped[-1]
-                tma_map[desc_name] = {tuple(swapped)}
-        # {'a_desc', {('BLOCK_M', 'BLOCK_K')}, ...}
-        return tma_map
+    def analyze_desc_load_bs(self, pre_hook_fn: object | None = None) -> dict[str, set[tuple[str, ...]]]:
+        desc_bshapes_map, unknown_descs = self._collect_desc_bshapes(pre_hook_fn)
+        return self._analyze_desc_load_physical_map(desc_bshapes_map, unknown_descs)
+
+    def _collect_expr_candidate_bs(self, expr: ast.AST, candidate_bs_names: set[str]) -> set[str]:
+        # Layered BFS: stop at the first definition layer intersecting
+        # `candidate_bs_names` so offsets like `offs_m = pid_m * BLOCK_M`
+        # (or 2-hop `start_m = pid_m * BLOCK_M; offs_m = start_m + base`)
+        # do not walk past `BLOCK_M` into 2D-swizzle or split-K `pid_m` math.
+        frontier = VariableCollector.collect(expr)
+        matched = frontier & candidate_bs_names
+        if matched:
+            return matched
+
+        visited = set[str](frontier)
+        queue = [v for v in frontier if v not in self.input_params and v not in self.constexpr_params]
+        while queue:
+            next_queue = list[str]()
+            layer_matches = set[str]()
+            for cur in queue:
+                def_nodes = self.var_all_definitions.get(cur)
+                if not def_nodes and cur in self.var_definitions:
+                    def_nodes = [self.var_definitions[cur]]
+                if not def_nodes:
+                    continue
+                for def_node in def_nodes:
+                    if self._contains_tl_dot(def_node):
+                        continue
+                    for v in VariableCollector.collect(def_node):
+                        if v in candidate_bs_names:
+                            layer_matches.add(v)
+                        elif v not in visited and v not in self.input_params and v not in self.constexpr_params:
+                            visited.add(v)
+                            next_queue.append(v)
+            if layer_matches:
+                return layer_matches
+            queue = next_queue
+        return set[str]()
 
     def _match_bshape_by_addr(self, addr_exprs: list, candidate_bshapes: list[list[str]],
                               candidate_bs_names: set[str]) -> list[str]:
-        # candidate_bshapes: [['BLOCK_M', 'BLOCK_K'], ['BLOCK_K', 'BLOCK_M']]
+        # Deduplicate identical candidates while preserving order.
+        unique_candidates = [list[str](b) for b in dict.fromkeys(tuple(b) for b in candidate_bshapes if b)]
+        if len(unique_candidates) == 1:
+            return unique_candidates[0]
+        # unique_candidates: [['BLOCK_M', 'BLOCK_K'], ['BLOCK_K', 'BLOCK_M']]
         # candidate_bs_names: {'BLOCK_K', 'BLOCK_M'}
         matched_bshape = list[str | set[str]]()
         for addr_expr in addr_exprs:
-            var_names = VariableCollector.collect(addr_expr)
-            if isinstance(addr_expr, ast.Name) and addr_expr.id in self.var_definitions:
-                var_names |= VariableCollector.collect(self.var_definitions[addr_expr.id])
-            # var_names: {'pid_m', 'tl', 'BLOCK_M', 'offset_am'} => matched: {'BLOCK_M'}
-            # var_names: {'BLOCK_K', 'tl', 'offset_ak', 'k'} => matched: {'BLOCK_K'}
-            matched_bs_set = var_names & candidate_bs_names
+            matched_bs_set = self._collect_expr_candidate_bs(addr_expr, candidate_bs_names)
             if len(matched_bs_set) == 1:
-                # matched_bs_set: {'BLOCK_M'}
-                # matched_bs_set: {'BLOCK_K'}
                 matched_bshape.append(matched_bs_set.pop())
             else:
                 matched_bshape.append(matched_bs_set)
         # matched_bshape = ['BLOCK_M', 'BLOCK_K']
-        for candidate_bshape in candidate_bshapes:
-            if len(candidate_bshape) == 0:
-                if knobs.autotuning.print:
-                    print(f"[AABS] Warning: candidate_bshape={candidate_bshape}")
-                continue
+        partial_matches = list[list[str]]()
+        has_constraint = any(bool(item) for item in matched_bshape)
+        for candidate_bshape in unique_candidates:
             if candidate_bshape == matched_bshape:
                 return list[str](candidate_bshape)
-            if len(candidate_bshape) == len(matched_bshape):
+            if len(candidate_bshape) == len(matched_bshape) and has_constraint:
                 matched = True
                 for i in range(len(candidate_bshape)):
                     candidate_bs = candidate_bshape[i]
                     matched_bs_or_set = matched_bshape[i]
                     if isinstance(matched_bs_or_set, set):
-                        if candidate_bs not in matched_bs_or_set:
+                        # Empty set means this axis offset had no BLOCK_* evidence
+                        # (e.g. a constant 0 offset); treat as a wildcard.
+                        if matched_bs_or_set and candidate_bs not in matched_bs_or_set:
                             matched = False
                             break
                     elif candidate_bs != matched_bs_or_set:
                         matched = False
                         break
                 if matched:
-                    return list[str](candidate_bshape)
+                    partial_matches.append(list[str](candidate_bshape))
+        if len(partial_matches) == 1:
+            return partial_matches[0]
         if knobs.autotuning.print:
             print("[AABS] Warning: _match_bshape_by_addr failed")
-        return list[str](candidate_bshapes[0]) if candidate_bshapes else list[str]()
+        return list[str]()
 
 
 _analysis_cache = dict[int, tuple]()
@@ -1169,10 +1629,12 @@ def analyze_kernel_dependencies(jit_fn, pre_hook_fn: object | None = None) -> tu
 
         # Analyzer 1: tl.load - tl.arange
         load_map = analyzer.analyze_tl_load_bs()  # BS_M: M
-        # Analyzer 2: desc.load - desc.block_shape
-        tma_map = analyzer.analyze_desc_load_bs(pre_hook_fn)  # a_desc: (BS_M, BS_K)
-        # Analyzer 3: tl.dot M/N/K via tma_map
-        tma_m_map, tma_k_map = analyzer.analyze_tma_dot_dim(tma_map)  # BS_M: {A}, BS_K: {A, B}
+        # Analyzer 2: desc.load - desc.block_shape (physical layout)
+        desc_bshapes_map, unknown_descs = analyzer._collect_desc_bshapes(pre_hook_fn)
+        tma_map = analyzer._analyze_desc_load_physical_map(desc_bshapes_map, unknown_descs)
+        # Analyzer 3: tl.dot M/N/K via flow-sensitive per-operand TMA resolution
+        (tma_m_map, tma_k_map, unprotected_lhs_descs, unprotected_rhs_descs,
+         tma_dot_failed) = analyzer._analyze_tma_dot_dim_flow(desc_bshapes_map, unknown_descs)
         # Analyzer 4: tl.dot M/N/K via load_map
         ge_m_map, ge_k_map, ge_n_map = analyzer.analyze_general_dot_dim(load_map)  # BS_M: {A}, BS_K: {A, B}, BS_N: {B}
         # clear load_map without any adjustment while dot analyzing encounters a special case,
@@ -1180,6 +1642,45 @@ def analyze_kernel_dependencies(jit_fn, pre_hook_fn: object | None = None) -> tu
         # for example: tl.dot(tl.load(A + offset0), tl.load(A + offset1))
         if analyzer.dot_calls and not ge_k_map:
             load_map.clear()
+        # Mirror the same safety guard for TMA: never shrink any block size that
+        # belongs to a TMA descriptor whose tl.dot lower-bound analysis failed
+        # or was ambiguous.
+        if tma_dot_failed or (analyzer.dot_calls and not tma_k_map and not ge_k_map):
+            tma_map.clear()
+        elif unprotected_lhs_descs or unprotected_rhs_descs:
+            all_unprotected = unprotected_lhs_descs | unprotected_rhs_descs
+            if all_unprotected & unknown_descs:
+                tma_map.clear()
+            else:
+                unprotected_bs = set[str]()
+                clear_all = False
+                for dn in unprotected_lhs_descs:
+                    shapes = desc_bshapes_map.get(dn) or []
+                    if not shapes:
+                        clear_all = True
+                        break
+                    for shape in shapes:
+                        for dim in shape:
+                            if dim not in tma_m_map or dim not in tma_k_map:
+                                unprotected_bs.add(dim)
+                if not clear_all:
+                    for dn in unprotected_rhs_descs:
+                        shapes = desc_bshapes_map.get(dn) or []
+                        if not shapes:
+                            clear_all = True
+                            break
+                        for shape in shapes:
+                            for dim in shape:
+                                if dim not in tma_k_map:
+                                    unprotected_bs.add(dim)
+                if clear_all:
+                    tma_map.clear()
+                else:
+                    for dn in list(tma_map.keys()):
+                        if dn in all_unprotected or any(dim in unprotected_bs
+                                                        for bs_tuple in tma_map[dn]
+                                                        for dim in bs_tuple):
+                            tma_map.pop(dn, None)
         # cache
         _analysis_cache[cache_key] = (load_map, tma_map, tma_m_map, tma_k_map, ge_m_map, ge_k_map, ge_n_map)
 
@@ -1228,51 +1729,61 @@ def update_bs(nargs, current, config, bs_name, bs, title, reason):
 
 
 def adjust_block_size_tl_load(nargs, current, config, bs_name, ts_name, min_bs=1):
-    if bs_name not in current or ts_name not in nargs:
+    if bs_name not in current or bs_name not in config.kwargs or ts_name not in nargs:
         return
     bs = current[bs_name]
     ts = nargs[ts_name]
-    if not isinstance(bs, int) or not isinstance(ts, int):
+    if not isinstance(bs, int) or isinstance(bs, bool) or not isinstance(ts, int) or isinstance(ts, bool):
+        return
+    if ts <= 0:
         return
     if bs > ts:  # block_size > tensor_size
         from triton import next_power_of_2
         updated_bs = next_power_of_2(ts)
         if updated_bs < min_bs:
             updated_bs = min_bs
-        update_bs(nargs, current, config, bs_name, updated_bs, "tl.load", f"> {ts}")
+        if updated_bs < bs:
+            update_bs(nargs, current, config, bs_name, updated_bs, "tl.load", f"> {ts}")
 
 
 def adjust_block_size_tma(nargs, current, config, desc_name, bs_names):
-    import torch
     from triton.tools.tensor_descriptor import TensorDescriptor
     from triton import next_power_of_2
     if desc_name not in nargs:
         return
-    if not isinstance(nargs[desc_name], TensorDescriptor):
+    desc = nargs[desc_name]
+    if not isinstance(desc, TensorDescriptor):
         return
-    desc_base: torch.Tensor = nargs[desc_name].base
-    if not isinstance(desc_base, torch.Tensor):
+    desc_shape = getattr(desc, "shape", None)
+    if not isinstance(desc_shape, (list, tuple)):
         return
-    if len(desc_base.shape) != len(bs_names):
+    if len(desc_shape) != len(bs_names):
         if knobs.autotuning.print:
             print(
-                f"[AABS] Warning: len(desc_base.shape)={len(desc_base.shape)} != {len(bs_names)}=len(bs_names), bs_names={bs_names}"
+                f"[AABS] Warning: len(desc.shape)={len(desc_shape)} != {len(bs_names)}=len(bs_names), bs_names={bs_names}"
             )
         return
-    for shape_size, bs_name in zip(desc_base.shape, bs_names):
+    for shape_size, bs_name in zip(desc_shape, bs_names):
+        if bs_name not in current or bs_name not in config.kwargs:
+            continue
         bs = current[bs_name]
-        if not isinstance(shape_size, int) or not isinstance(bs, int):
+        if (not isinstance(shape_size, int) or isinstance(shape_size, bool) or not isinstance(bs, int)
+                or isinstance(bs, bool)):
+            continue
+        if shape_size <= 0:
             continue
         if bs > shape_size:
-            update_bs(nargs, current, config, bs_name, next_power_of_2(shape_size), "TMA", f"> {shape_size}")
+            new_bs = next_power_of_2(shape_size)
+            if new_bs < bs:
+                update_bs(nargs, current, config, bs_name, new_bs, "TMA", f"> {shape_size}")
 
 
 def adjust_block_size_dot_k_dim(nargs, current, config, tma_k_map, limit):
     for bs_name in tma_k_map.keys():
-        if bs_name not in current:
+        if bs_name not in current or bs_name not in config.kwargs:
             continue
         bs = current[bs_name]
-        if not isinstance(bs, int):
+        if not isinstance(bs, int) or isinstance(bs, bool):
             continue
         if bs < limit:
             update_bs(nargs, current, config, bs_name, limit, "tma tl.dot", f"< {limit}=limit_k")
@@ -1282,17 +1793,20 @@ def adjust_block_size_dot_m_dim(nargs, current, config, tma_k_map, tma_m_map, li
     import torch
     from triton.tools.tensor_descriptor import TensorDescriptor
 
-    bs_k = 1
+    bs_k = None
     for bs_k_name in tma_k_map.keys():
-        if bs_k_name in current and isinstance(current[bs_k_name], int):
-            bs_k = current[bs_k_name]
+        val = current.get(bs_k_name) if bs_k_name in current else nargs.get(bs_k_name)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            bs_k = val
             break
+    if bs_k is None:
+        return
 
     for bs_name, param_names in tma_m_map.items():
-        if bs_name not in current:
+        if bs_name not in current or bs_name not in config.kwargs:
             continue
         bs = current[bs_name]
-        if not isinstance(bs, int):
+        if not isinstance(bs, int) or isinstance(bs, bool):
             continue
         elem_type_size = None
         for pname in param_names:
@@ -1318,10 +1832,10 @@ def adjust_block_size_dot_m_dim(nargs, current, config, tma_k_map, tma_m_map, li
 
 def adjust_block_size_dot_m_dim_only(nargs, current, config, tma_m_map, limit):
     for bs_name in tma_m_map.keys():
-        if bs_name not in current:
+        if bs_name not in current or bs_name not in config.kwargs:
             continue
         bs = current[bs_name]
-        if not isinstance(bs, int):
+        if not isinstance(bs, int) or isinstance(bs, bool):
             continue
         if bs < limit:
             update_bs(nargs, current, config, bs_name, limit, "tma tl.dot", f"< {limit}=limit_m only")
@@ -1329,10 +1843,10 @@ def adjust_block_size_dot_m_dim_only(nargs, current, config, tma_m_map, limit):
 
 def adjust_block_size_general_dot_mn_dim(nargs, current, config, ge_mn_map, limit):
     for bs_name in ge_mn_map.keys():
-        if bs_name not in current:
+        if bs_name not in current or bs_name not in config.kwargs:
             continue
         bs = current[bs_name]
-        if not isinstance(bs, int):
+        if not isinstance(bs, int) or isinstance(bs, bool):
             continue
         if bs < limit:
             update_bs(nargs, current, config, bs_name, limit, "general tl.dot", f"< {limit}=limit_m/n")
