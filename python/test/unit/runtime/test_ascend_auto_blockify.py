@@ -47,6 +47,41 @@ def test_auto_blockify_compile_option(monkeypatch, env, option, pipeline):
     assert commands[0].count("--enable-auto-blockify-loop") == int(expected)
 
 
+def test_auto_blockify_options_hash(monkeypatch):
+    """Resolve TRITON_ALL_BLOCKS_PARALLEL into NPUOptions so disk cache keys never collide."""
+    compiler = pytest.importorskip("triton.backends.ascend.compiler")
+    monkeypatch.setattr(compiler, "get_cann_version_file_hash", lambda: "cann-hash")
+
+    monkeypatch.delenv("TRITON_ALL_BLOCKS_PARALLEL", raising=False)
+    opt_unset = compiler.NPUOptions()
+    monkeypatch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "0")
+    opt_env_off = compiler.NPUOptions()
+    monkeypatch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "1")
+    opt_env_on = compiler.NPUOptions()
+    monkeypatch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "TRUE")
+    opt_env_true = compiler.NPUOptions()
+
+    assert opt_unset.enable_auto_blockify is False
+    assert opt_env_off.enable_auto_blockify is False
+    assert opt_env_on.enable_auto_blockify is True
+    assert opt_env_true.enable_auto_blockify is True
+
+    assert opt_unset.hash() == opt_env_off.hash()
+    assert opt_env_on.hash() == opt_env_true.hash()
+    assert opt_env_off.hash() != opt_env_on.hash()
+
+    # Explicit enable_auto_blockify overrides the environment and reuses the matching cache key.
+    monkeypatch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "1")
+    opt_explicit_off = compiler.NPUOptions(enable_auto_blockify=False)
+    assert opt_explicit_off.enable_auto_blockify is False
+    assert opt_explicit_off.hash() == opt_env_off.hash()
+
+    monkeypatch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "0")
+    opt_explicit_on = compiler.NPUOptions(enable_auto_blockify=True)
+    assert opt_explicit_on.enable_auto_blockify is True
+    assert opt_explicit_on.hash() == opt_env_on.hash()
+
+
 @pytest.mark.parametrize("env", [None, "0", "1"])
 @pytest.mark.parametrize("option", [None, False, True])
 def test_each_program_executes_once(device, monkeypatch, fresh_triton_cache, env, option):
