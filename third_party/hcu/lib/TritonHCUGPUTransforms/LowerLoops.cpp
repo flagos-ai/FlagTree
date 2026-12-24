@@ -174,9 +174,8 @@ std::optional<ttg::SharedEncodingTrait> getSharedEncIfAllUsersAreDotEnc(
     const tt::HCU::TargetInfo &targetInfo, bool useAsyncCopy) {
   assert(loadOp);
   Value loadedValue = loadOp->getResult(0);
-  // Reject LDS staging if the loaded value transitively feeds another in-loop
-  // load (including through an immediate ttg.local_alloc -> ttg.local_load
-  // chain), otherwise lowering can pull the local_load ahead of local_store.
+  // Reject LDS staging if loadedValue transitively feeds another in-loop load,
+  // otherwise lowering can pull local_load ahead of local_store.
   if (feedsNonDotLoadInLoop(loadedValue, loadOp->getBlock()))
     return std::nullopt;
   llvm::SmallVector<ttg::SharedEncodingTrait> sharedEncs;
@@ -482,7 +481,6 @@ LoadToStreamOpMap createStreamOps(const LoadToInfoMap &loadToInfo,
     auto arch = getHCUArch(loadOp->getParentOfType<ModuleOp>());
     triton::HCU::TargetInfo targetInfo(arch ? arch->str() : "");
 
-    // Both copy paths erase matching allocations in replaceUsesWithLocalLoad.
     for (Operation *user : loadOp->getUsers())
       if (auto local = dyn_cast<ttg::LocalAllocOp>(user);
           local && local.getType().getEncoding() == info.sharedEncoding)
@@ -919,15 +917,13 @@ void lowerLoop(scf::ForOp forOp,
 #ifdef __FLAGTREE_PIPELINE_ENHANCE__
   if (forOp->hasAttr(AttrScheduledLoads)) {
     forOp->removeAttr(AttrScheduledLoads);
-    // Scan only immediate body ops (never nested loops) so LowerLoops stays
-    // consistent with ScheduleLoops and MergeDuplicateLoads without re-running
-    // loadOpsToIndirectionLevel().
+    // Reconstruct scheduled loads from immediate body ops tagged by
+    // ScheduleLoops.
     for (Operation &op : forOp.getBody()->without_terminator()) {
       auto distAttr = op.getAttrOfType<IntegerAttr>(AttrPipelinedLoadDist);
       if (!distAttr)
         continue;
       op.removeAttr(AttrPipelinedLoadDist);
-      // LowerLoops never reads LoadInfo::use.
       populateLoadInfo(&op, distAttr.getInt(), /*use=*/nullptr);
     }
   } else {

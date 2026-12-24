@@ -72,12 +72,10 @@ def test_per_kernel_options_and_env_override_precedence(monkeypatch):
         knobs.hcu.use_in_thread_transpose = knobs.env
         knobs.hcu.use_async_copy = knobs.env
 
-        # Default on gfx936 (ac=0): both enabled.
         default_opts = backend.parse_options({})
         assert default_opts.use_block_pingpong is True
         assert default_opts.use_in_thread_transpose is True
 
-        # Per-kernel opt-out works when env knobs are unset.
         off_opts = backend.parse_options({
             "use_block_pingpong": False,
             "use_in_thread_transpose": False,
@@ -86,12 +84,10 @@ def test_per_kernel_options_and_env_override_precedence(monkeypatch):
         assert off_opts.use_in_thread_transpose is False
         assert off_opts.hash() != default_opts.hash()
 
-        # Distinct hashes for each toggle independently.
         pp_only_off = backend.parse_options({"use_block_pingpong": False})
         itt_only_off = backend.parse_options({"use_in_thread_transpose": False})
         assert len({default_opts.hash(), off_opts.hash(), pp_only_off.hash(), itt_only_off.hash()}) == 4
 
-        # Env knobs take precedence over per-kernel options.
         monkeypatch.setenv("TRITON_HIP_USE_BLOCK_PINGPONG", "0")
         monkeypatch.setenv("TRITON_HIP_USE_IN_THREAD_TRANSPOSE", "0")
         env_off = backend.parse_options({
@@ -122,14 +118,12 @@ def test_set_env_option_defaults_and_direct_hip_options(monkeypatch):
         knobs.hcu.use_in_thread_transpose = knobs.env
         knobs.hcu.use_async_copy = knobs.env
 
-        # jit.py invokes set_env_option_defaults before parse_options, without "arch".
         raw = {}
         backend.set_env_option_defaults(raw)
         assert raw["use_async_copy"] is False
         assert raw["use_block_pingpong"] is True
         assert raw["use_in_thread_transpose"] is True
 
-        # Programmatic knob change updates JIT cache-key options immediately.
         with knobs.hcu.scope():
             knobs.hcu.use_block_pingpong = False
             knobs.hcu.use_in_thread_transpose = False
@@ -138,7 +132,6 @@ def test_set_env_option_defaults_and_direct_hip_options(monkeypatch):
             assert raw_overridden["use_block_pingpong"] is False
             assert raw_overridden["use_in_thread_transpose"] is False
 
-        # Direct HIPOptions construction leaves None and resolves identically via helpers.
         direct = HIPOptions(arch="gfx936")
         assert direct.use_block_pingpong is None
         assert direct.use_in_thread_transpose is None
@@ -170,7 +163,6 @@ def test_async_copy_cache_key(monkeypatch, arch, pingpong):
 
 def test_invalid_option_types_raise_value_error(monkeypatch):
     backend = _make_backend("gfx936")
-    # Invalid caller option must fail even when env knobs are set.
     monkeypatch.setenv("TRITON_HIP_USE_BLOCK_PINGPONG", "1")
     monkeypatch.setenv("TRITON_HIP_USE_IN_THREAD_TRANSPOSE", "1")
     with pytest.raises(ValueError, match="use_block_pingpong"):
@@ -276,7 +268,6 @@ def test_pipeline_enhance_macro_off_cache_normalization(monkeypatch):
         backend.set_env_option_defaults(raw_default)
         backend.set_env_option_defaults(raw_custom)
         assert raw_custom == raw_default
-        # Canonical key order guarantees identical str(options) JIT cache keys.
         assert list(raw_custom.keys()) == list(raw_default.keys())
         assert str(raw_custom) == str(raw_default)
         default_opts = backend.parse_options(raw_default)
@@ -303,8 +294,6 @@ def test_frozen_options_survive_knob_mutation_during_async_compile(monkeypatch):
             })
             submitted_hash = submitted.hash()
 
-            # Simulate knobs changing before an async worker calls parse_options(submitted.__dict__)
-            # and _add_schedule_loops(pm, reparsed).
             knobs.hcu.use_block_pingpong = False
             knobs.hcu.use_in_thread_transpose = False
             knobs.hcu.pipeline_enhance = False

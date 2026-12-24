@@ -86,8 +86,6 @@ bool hasCrossWarpSyncOp(scf::ForOp forOp,
   return result.wasInterrupted();
 }
 
-// Different views of the same allocation may alias, including across the
-// loop backedge. Follow both sources of each loop-carried descriptor.
 bool getSharedMemoryRoots(Value value, DenseSet<Value> &roots) {
   SmallVector<Value> pending{value};
   DenseSet<Value> visited;
@@ -173,15 +171,9 @@ bool hasSafeChainedDotSharedMemSchedule(scf::ForOp forOp,
   if (result.wasInterrupted())
     return false;
 
-  // Cross-segment async RAW: if segment `s` issues an async copy into an LDS
-  // root that segment `1 - s` reads, asymmetric sync only remains sound when:
-  //   1. `copy` writes a multi-buffered ring slot (`numBuffers >= 2`) whose
-  //      index strictly advances `(prevIdx + 1) % numBuffers` from a
-  //      loop-carried counter initialized in `[0, numBuffers)` and `load`
-  //      reads the previous slot (`prevIdx`), proving readSlot != writeSlot on
-  //      every iteration; and
-  //   2. `copy` feeds an AsyncCommitGroupOp yielded into a loop-carried token
-  //      that `otherWait` explicitly waits on before `load`.
+  // Cross-segment async RAW is safe only when copy advances an N>=2 ring slot
+  // while load reads the previous slot after waiting on its carried commit
+  // token.
   auto *yield = forOp.getBody()->getTerminator();
   auto getConstInt = [](Value v) -> std::optional<int64_t> {
     if (auto cst = v.getDefiningOp<arith::ConstantOp>())
@@ -520,7 +512,6 @@ bool mayAliasLocalAlloc(Value value, Value alloc) {
 
 bool canCrossLocalLoad(ttg::LocalLoadOp load, Operation *other,
                        scf::ForOp forOp, bool movingLoadBeforeOther) {
-  // A commit groups copies and has no LDS access of its own.
   if (isa<ttg::AsyncCommitGroupOp>(other))
     return true;
   auto copy = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(other);
@@ -535,20 +526,15 @@ bool canCrossLocalLoad(ttg::LocalLoadOp load, Operation *other,
   if (!slot || slot.getSrc().getType().getShape().front() < 2)
     return false;
   if (movingLoadBeforeOther) {
-    // Moving a loop-carried read before an async copy already issued earlier
-    // without an intervening wait preserves slot disjointness.
+    // Loop-carried read moved before an earlier unwaited copy stays disjoint.
     auto arg = dyn_cast<BlockArgument>(load.getSrc());
     return arg && arg.getOwner() == forOp.getBody() &&
            arg.getArgNumber() >= forOp.getNumInductionVars();
   }
-  // Hoisting a copy before a read requires proving the target ring cannot
-  // alias.
   return slot.getSrc().getDefiningOp<ttg::LocalAllocOp>() &&
          !mayAliasLocalAlloc(load.getSrc(), slot.getSrc());
 }
 
-// Check the final order before changing any IR. Moving a load down to the
-// cluster can cross a write just as hoisting a store can cross a read.
 LogicalResult Pingponger::planMoves(Operation *anchor,
                                     ArrayRef<Operation *> order,
                                     ArrayRef<Operation *> withPredecessors) {
@@ -582,7 +568,6 @@ LogicalResult Pingponger::planMoves(Operation *anchor,
     positions.try_emplace(op, positions.size() + 1);
   }
 
-  // Unscheduled operations stay on their original side of the anchor.
   auto position = [&](Operation *op) -> unsigned {
     auto it = positions.find(op);
     if (it != positions.end())
@@ -608,8 +593,7 @@ LogicalResult Pingponger::planMoves(Operation *anchor,
       bool wasBefore = op->isBeforeInBlock(&other);
       if (wasBefore == (pos < position(&other)))
         continue;
-      // The SSA checks on every moved def and use preserve transitive token
-      // dependencies. Only a planned token wait may pass an unrelated group.
+      // Planned token waits may cross unrelated async copies/commits.
       Operation *earlier = wasBefore ? op : &other;
       Operation *later = wasBefore ? &other : op;
       if (isa<ttg::AsyncWaitOp>(later) && later->getNumOperands() &&
@@ -972,8 +956,7 @@ bool canSubsliceMemDesc(ttg::MemDescType srcTy, unsigned splitDim,
 // create corresponding local_load slices.
 LogicalResult Pingponger::sliceDot(OpBuilder &builder, Location loc,
                                    tt::DotOp op, unsigned numSlices) {
-  // Both original loads are erased. Neither may feed another user or
-  // depend on a wait token that the sliced loads would drop.
+  // Original loads are erased, so they must be single-use and token-free.
   for (Value v : {op.getA(), op.getB()}) {
     auto load = v.getDefiningOp<ttg::LocalLoadOp>();
     if (!load || !llvm::is_contained(lLoadOps, load) || !v.hasOneUse() ||
@@ -981,9 +964,6 @@ LogicalResult Pingponger::sliceDot(OpBuilder &builder, Location loc,
       return failure();
   }
   if (numSlices == 4) {
-    // transformFourPPClusters emits dotSliceOps[0] (consuming op.getC())
-    // before gLoadOps[1]. Reject if op.getC() is defined at/after gLoadOps[1]
-    // or by one of the erased original local loads.
     if (Operation *cDef = op.getC().getDefiningOp()) {
       if (cDef->getBlock() == forOp.getBody() &&
           (!cDef->isBeforeInBlock(gLoadOps[1]) || cDef == lLoadOps[0] ||
@@ -1000,8 +980,6 @@ LogicalResult Pingponger::sliceDot(OpBuilder &builder, Location loc,
   auto typeB = op.getB().getType();
   auto shapeB = typeB.getShape();
   int64_t sliceWidth = shapeB[0] / numSlices;
-  // Each slice must cover at least the smallest supported MFMA width, and both
-  // shared-memory operand layouts must allow subview splitting along K.
   if (shapeB[0] % numSlices != 0 || sliceWidth < 16)
     return failure();
   auto loadA = op.getA().getDefiningOp<ttg::LocalLoadOp>();
@@ -1216,7 +1194,6 @@ LogicalResult Pingponger::waitForOwnPreviousAsyncGroups(
   for (size_t idx = 0; idx < memoryClusterStarts.size(); ++idx) {
     Operation *start = memoryClusterStarts[idx];
     auto waitOp = dyn_cast_or_null<ttg::AsyncWaitOp>(start);
-    // Tokens override the count. Zero already waits for every group.
     if (waitOp && waitOp->getNumOperands() == 0) {
       if (waitOp.getNum() != 0)
         return failure();
@@ -1229,7 +1206,6 @@ LogicalResult Pingponger::waitForOwnPreviousAsyncGroups(
       if (!waitOp)
         return failure();
       if (prefixBeforeDot0) {
-        // Pre-dot0 commits run in the current iteration before waitOp.
         pending.emplace_back(waitOp, commit.getAsyncToken());
         return success();
       }
@@ -1251,7 +1227,6 @@ LogicalResult Pingponger::waitForOwnPreviousAsyncGroups(
         return failure();
     }
     if (idx == 1) {
-      // Ops before dotOps[0] sit in M1 across the loop backedge.
       for (Operation &op : *forOp.getBody()) {
         if (&op == dotOps[0])
           break;
@@ -1364,11 +1339,8 @@ LogicalResult Pingponger::transformChainedDotSchedule(OpBuilder &builder,
     return failure();
   }
 
-  // On gfx936 UpdateAsyncWaitCount may replace non-buffer copies and waits
-  // with synchronous stores and extra local barriers.
-  // Bail out before mutating the loop when asymmetric sync cannot be applied
-  // safely so non-pingpongable loops do not pay extra CTA barriers /
-  // lgkmcnt(0).
+  // Bail out before mutating IR if asymmetric sync cannot be applied safely
+  // (on gfx936 UpdateAsyncWaitCount may lower async copies to sync barriers).
   bool canAddAsymmetricSync =
       numWarps >= 2 && numWarps % 2 == 0 &&
       !(isGfx936 && !asyncCopyOps.empty()) &&
@@ -1480,7 +1452,6 @@ Pingponger::transformTwoClusterWithLocalLoadAndAll(OpBuilder &builder,
   order.append({asyncCopyOps[1], asyncCommitOps[1], dotOps[0]});
   if (failed(planMoves(gLoadRhs, order, {lLoadOps[0], lLoadOps[1]})))
     return failure();
-  // The op following the second copy can be erased while merging waits.
   builder.setInsertionPoint(forOp.getBody()->getTerminator());
   updateOpInsertion(gLoadRhs);
 
@@ -1649,9 +1620,7 @@ void Pingponger::getDotPingponged() {
     return;
   }
 
-  // gfx936 has only one CTA per CU for eight-warp tiles and does not benefit
-  // from intra-CTA single-dot ping-pong (sync sliced clusters regress on 64
-  // KiB LDS and async copies may fall back to sync barriers).
+  // Skip single-dot 8-warp ping-pong on gfx936 (1 CTA/CU, 64 KiB LDS).
   bool skipSingleDotNw8PP = isGfx936 && numWarps == 8;
   if (skipSingleDotNw8PP)
     return;
@@ -1744,7 +1713,6 @@ void Pingponger::getDotPingponged() {
     return;
   }
   kWidth = srcEncoding.getKWidth();
-  // A dot not lowered to MFMA (e.g., FMA fallback) has no MFMA parent layout.
   auto mfmaEncoding =
       dyn_cast<ttg::AMDMfmaEncodingAttr>(srcEncoding.getParent());
   if (!mfmaEncoding) {
@@ -1862,8 +1830,6 @@ void Pingponger::getDotPingponged() {
   // N.B., Tile size smaller than 128x128x64_FP16 is likely not compute-bound
   // that pingpong scheduling doesn't help much.
 
-  // For any numStages >= 2, four warps use inter-block ping-pong without
-  // asymmetric synchronization.
   if (numWarps == 4) {
     // Transform a loop with small tile size.
     // We've observed that this small tile size spent almost equivalent cycle

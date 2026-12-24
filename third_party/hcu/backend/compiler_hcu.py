@@ -220,8 +220,7 @@ class HIPOptions:
     wdra_num_mma_regs_main: int = None
     wdra_num_mma_regs_tail: int = None
 
-    # flagtree pipeline enhance: per-kernel pipelining switches (subject to
-    # FLAGTREE_PIPELINE_ENHANCE); settable from launch kwargs or triton.Config.
+    # flagtree pipeline enhance: per-kernel pipelining switches.
     pipeline_index_prefetch: bool = True
     pipeline_merge_loads: str = "off"
 
@@ -292,11 +291,9 @@ class HIPBackend(BaseBackend):
 
     def set_env_option_defaults(self, options: dict, *, apply_env_overrides: bool = True) -> None:
         arch = options.get("arch") or knobs.runtime.override_arch or self.target.arch
-        # knobs.hcu.use_async_copy is an env_bool (default False), so an explicit
-        # per-kernel use_async_copy overrides the env default, whereas env_opt_bool
-        # knobs (use_block_pingpong, use_in_thread_transpose) and pipeline_enhance
-        # override per-kernel options. Pop and re-insert in canonical order so
-        # normalized options dicts produce identical JIT cache keys.
+        # Per-kernel use_async_copy overrides env default; env_opt_bool and
+        # pipeline_enhance knobs override per-kernel options. Re-insert in
+        # canonical order so normalized option dicts share JIT cache keys.
         use_async_copy = options.pop("use_async_copy", None)
         use_block_pingpong = options.pop("use_block_pingpong", None)
         use_in_thread_transpose = options.pop("use_in_thread_transpose", None)
@@ -385,9 +382,7 @@ class HIPBackend(BaseBackend):
         opts.pop("enable_mmacfuse", None)
         opts.pop("reorder_instr", None)
 
-        # HIPOptions.__dict__ passed by jit.py async_compile -> compiler.py
-        # carries an explicit env_options_resolved marker set by parse_options;
-        # preserve those frozen values even if knobs.hcu changes later.
+        # Preserve options already resolved by parse_options across async compile.
         frozen = bool(opts.get("env_options_resolved", False))
         args.update({k: opts[k] for k in HIPOptions.__dataclass_fields__.keys() \
                      if k in opts and opts[k] is not None})
@@ -783,7 +778,6 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def _add_schedule_loops(pm, options):
-        """Schedule loops and optionally merge duplicate loads under FLAGTREE_PIPELINE_ENHANCE."""
         if not HIPBackend._has_pipeline_enhance_passes():
             hcu.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
             return

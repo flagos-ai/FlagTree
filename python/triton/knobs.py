@@ -651,9 +651,7 @@ class hcu_knobs(base_knobs):
 
     use_async_copy: env_bool = env_bool("TRITON_HIP_USE_ASYNC_COPY")
     scalarize_packed_fops: env_bool = env_bool("AMDGCN_SCALARIZE_PACKED_FOPS")
-    # 0 disables the pipeline_index_prefetch=False and pipeline_merge_loads overrides
-    # in HIPBackend._add_schedule_loops. HIPOptions fields, pipeliner safety fixes,
-    # TRITON_HIP_USE_BLOCK_PINGPONG and TRITON_HIP_USE_IN_THREAD_TRANSPOSE remain active.
+    # flagtree pipeline enhance: gates pipeline_index_prefetch=False and pipeline_merge_loads.
     pipeline_enhance: env_bool = env_bool("FLAGTREE_PIPELINE_ENHANCE", True)  # flagtree pipeline enhance
 
 

@@ -154,7 +154,6 @@ struct GlobalToSharedMemoryOpChain {
   SetVector<tt::LoadOp> globalLoads;
   // list of localAllocOp and localStoreOp operations
   SetVector<Operation *> localAllocStores;
-  // list of all localLoadOp readers sharing this LDS allocation
   SetVector<ttg::LocalLoadOp> localLoads;
   // list of MemDescIndexOp, control flow results and block operands
   SmallVector<Value> sharedMemVals;
@@ -187,7 +186,6 @@ traverseRegionBranchOpForDefs(RegionBranchOpInterface regionBranch,
     return traverseIncomingDefs(thenYield->getOperands(),
                                 elseYield->getOperands(), argIdx, visitedVals);
   }
-  // A zero-trip loop returns the initial values.
   if (auto forOp = dyn_cast<scf::ForOp>(regionBranch.getOperation()))
     return traverseIncomingDefs(forOp.getBody()->getTerminator()->getOperands(),
                                 forOp.getInitArgs(), argIdx, visitedVals);
@@ -257,8 +255,6 @@ traverseCFForValueDefs(Value val, SetVector<Value> &visitedVals) {
           traverseCFForValueDefs(forOp.getLowerBound(), visitedVals));
     argIdx -= forOp.getNumInductionVars();
   }
-  // Only the before region takes initial values and the backedge. The after
-  // region receives the same condition arguments as the while results.
   if (auto whileOp = dyn_cast<scf::WhileOp>(parentOp);
       whileOp && blockArg.getParentRegion() == &whileOp.getBefore())
     return attachValue(traverseIncomingDefs(whileOp.getYieldOp()->getOperands(),
@@ -345,7 +341,6 @@ traverseCFForValueUses(Value val, SetVector<Value> &visitedVals) {
       assert(use.getOperandNumber() >= forOp.getNumControlOperands());
       unsigned iterIdx = use.getOperandNumber() - forOp.getNumControlOperands();
       Value blockArg = forOp.getRegionIterArg(iterIdx);
-      // A zero-trip loop forwards the init directly to the result.
       Value forResult = forOp.getResult(iterIdx);
       for (Value next : {blockArg, forResult}) {
         auto cfSearch = traverseCFForValueUses(next, visitedVals);
@@ -407,10 +402,7 @@ traverseCFForValueUses(Value val, SetVector<Value> &visitedVals) {
   return result;
 }
 
-/// Look for defining tt.load operations, hopping over control flow.
-///
-/// Fails unless every non-CF leaf producer along all paths is a tt.load so
-/// rewriting global load layouts never leaves unmatched arithmetic producers.
+/// Find defining tt.load ops across CF; fail if any non-CF leaf is not tt.load.
 FailureOr<SmallVector<tt::LoadOp>> findAllStrictDefiningLoads(Value val) {
   SetVector<Value> visitedVals;
   auto candidates = traverseCFForValueDefs(val, visitedVals);
@@ -487,8 +479,6 @@ findReachableSMemOps(ttg::LocalLoadOp root) {
         LDBG(" skip because of direct-to-lds load");
         return failure();
       } else {
-        // Bail out cleanly on unsupported shared-memory users (e.g.
-        // memdesc_subslice, memdesc_trans, or TLE ops).
         LDBG(" skip because of unsupported shared memory op: " << *candidate);
         return failure();
       }
@@ -509,7 +499,6 @@ findReachableSMemOps(ttg::LocalLoadOp root) {
         return success();
       };
 
-      // Look backward
       if (smemOperand && failed(collectBackwardDefs(smemOperand)))
         return failure();
 
@@ -559,11 +548,8 @@ bool exceedsGfx936DotRegBudget(const GlobalToSharedMemoryOpChain &pattern,
   if (!arch || arch->split(':').first != "gfx936")
     return false;
 
-  // gfx936 has a unified 256-VGPR file (no separate AccVGPR file) and skips
-  // 4-cluster dot slicing. When a consuming dot already needs >192 VGPRs per
-  // thread for accumulator + operands (e.g. 256x256x64 nw=8 -> 128+32+64=224),
-  // adding in-thread transpose temporaries pushes peak live VGPRs past 256 and
-  // triggers heavy scratch spilling.
+  // gfx936 has a unified 256-VGPR file and skips 4-cluster dot slicing;
+  // skip transpose when the consuming dot already exceeds 192 VGPRs/thread.
   constexpr unsigned kMaxDotVGPRsForITT = 192;
   auto exceeds = [&](Operation *dotOp) {
     unsigned dotVGPRs = 0;
@@ -712,11 +698,8 @@ matchInThreadTransposePattern(ttg::LocalLoadOp lLoad) {
     return failure();
   }
 
-  // Flipping shared-memory order only helps when every local_load reading this
-  // allocation wants the same K-contiguous dot operand order and compatible
-  // rotating shared layout; otherwise (e.g. shared KV buffer read as both
-  // #linear and #dot_op<1>, or incompatible MFMA shapes/kWidths) other readers
-  // would degrade.
+  // Require every local_load sharing this LDS allocation to want the same
+  // K-contiguous dot operand order and rotating shared layout.
   Attribute expectedSharedEnc = createNewSharedEncoding(opTensorTy);
   for (auto otherLoad : pattern.localLoads) {
     auto otherTy = dyn_cast<RankedTensorType>(otherLoad.getType());
@@ -791,9 +774,8 @@ matchInThreadTransposePattern(ttg::LocalLoadOp lLoad) {
   if (expectedLoadType.getRank() != 2)
     return failure();
 
-  // Only sub-32-bit dtypes suffer scalar ds_read_u16/u8 without transpose, and
-  // the transposed per-thread K tile must reach at least 32 bits (ds_write_b32)
-  // to avoid degrading ds_write_b128 into sub-dword ds_write_b16 stores.
+  // Only sub-32-bit dtypes benefit, and the transposed per-thread K tile
+  // must reach 32 bits to avoid degrading into ds_write_b16.
   const unsigned elemBitwidth =
       expectedLoadType.getElementType().getIntOrFloatBitWidth();
   const unsigned minTransposedStoreBits = 32;

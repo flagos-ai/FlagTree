@@ -146,9 +146,7 @@ private:
       return false;
     if (!isMemoryEffectFree(oa) || !isMemoryEffectFree(ob))
       return false;
-    // Only compare layout-independent ops from arith/math/tt. Ops like tt.cat,
-    // reordering tt.reshape, inline asm, or layout/lane-specific dialect ops
-    // can produce different logical values under different encodings.
+    // Restrict to layout-independent arith/math/tt ops.
     Dialect *dialect = oa->getDialect();
     StringRef ns = dialect ? dialect->getNamespace() : "";
     if (ns != "arith" && ns != "math" && ns != "tt")
@@ -249,9 +247,7 @@ static bool isDotOperandLoad(tt::LoadOp load) {
   return false;
 }
 
-// Move `op` and the pure, unscheduled ops of the same block it depends on
-// before `before`. Returns false without mutating IR if moving would reorder a
-// side-effecting, region-bearing, or already-scheduled predecessor.
+// Hoist op and its pure unscheduled same-block predecessors before target.
 static bool moveWithPureSliceBefore(Operation *op, Operation *before) {
   Block *block = before->getBlock();
   SmallVector<Operation *> toMove;
@@ -298,10 +294,8 @@ static bool sameLoadModuloLayout(tt::LoadOp a, tt::LoadOp b,
   return true;
 }
 
-// In mode="any", an unscheduled copy may be an index load intentionally left
-// synchronous (e.g. pipeline_index_prefetch=False), a value feeding an op
-// scheduled earlier than `kept`, or a value carried across the loop backedge
-// via scf.yield. Do not pull such loads into `kept`.
+// In mode="any", do not fold unscheduled loads feeding another scheduled load,
+// an earlier-stage op, or a loop-carried scf.yield when keptStage > 0.
 static bool hasUnsafeUnscheduledMergeUser(tt::LoadOp load, int keptStage) {
   Block *block = load->getBlock();
   SmallVector<Operation *> worklist;

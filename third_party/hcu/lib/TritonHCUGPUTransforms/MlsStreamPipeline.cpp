@@ -990,9 +990,7 @@ LogicalResult scheduleLoads(const LoadToInfoMap &loadToInfo, int maxDist,
       schedule.insert(info.use, stages[SCHED_COMPUTE], clusters[SCHED_COMPUTE]);
   }
 
-  // Assign stages to the loads using the unified maxAllDist so every dist=0
-  // load starts at maxAllDist * step <= stages[SCHED_LOCAL_STORE] and matches
-  // the buffer count deduced by initSchedule(maxAllDist, ...).
+  // Assign stages using unified maxAllDist to match initSchedule buffer counts.
   for (auto [loadOp, info] : loadToInfo) {
     if (isa<tt::MatrixLoadOp, tt::LoadOp>(loadOp)) {
       int stage = (maxAllDist - info.distToUse) * step;
@@ -1090,9 +1088,8 @@ FailureOr<scf::ForOp> pipelineLoop(scf::ForOp forOp, int numStages,
                                    int globalPrefetch, int localPrefetch,
                                    bool useAsyncCopy, bool waitAtTail,
                                    bool asyncCopySingleBuffer) {
-  // streamPredication does not predicate MatrixLoadOp, so a dynamic 0-trip
-  // loop peeled into an epilogue would execute a volatile MatrixLoadOp
-  // spuriously if another load triggered MLS pipelining.
+  // streamPredication does not predicate volatile MatrixLoadOp in peeled
+  // epilogues.
   auto hasVolatileMatrixLoad = forOp.getBody()->walk([](tt::MatrixLoadOp load) {
     return load.getIsVolatile() ? WalkResult::interrupt()
                                 : WalkResult::advance();

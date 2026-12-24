@@ -192,9 +192,7 @@ mlir::ChainedDotSchedule::checkPreconditions(scf::ForOp forOp, int numStages,
     return failure();
   }
 
-  // ChainedDotSchedule hoists dotOps[0] and its dependencies into an earlier
-  // stage than dotOps[1], which could reorder or speculatively hoist volatile
-  // loads in the loop body even if excluded from loadToInfo.
+  // Avoid reordering or hoisting volatile loads across chained dot stages.
   auto hasVolatile = forOp.getBody()->walk([](Operation *op) {
     if (auto load = dyn_cast<tt::LoadOp>(op); load && load.getIsVolatile())
       return WalkResult::interrupt();
@@ -607,10 +605,7 @@ void pipelineLoop(scf::ForOp forOp, int numStages, bool prefetchIndexLoads) {
 #else  // __FLAGTREE_PIPELINE_ENHANCE__
 void pipelineLoop(scf::ForOp forOp, int numStages) {
 #endif // __FLAGTREE_PIPELINE_ENHANCE__
-  // Pipeline.cpp's streamPredication (wrapInMaskOp) cannot predicate
-  // tt.matrix_load, so skip loops that still contain a MatrixLoadOp (for
-  // example, a volatile MatrixLoadOp intentionally skipped by
-  // MlsStreamPipeline).
+  // streamPredication cannot predicate tt.matrix_load.
   auto hasMatrixLoad = forOp.getBody()->walk(
       [](tt::MatrixLoadOp) { return WalkResult::interrupt(); });
   if (hasMatrixLoad.wasInterrupted())
@@ -624,9 +619,8 @@ void pipelineLoop(scf::ForOp forOp, int numStages) {
 
 #ifdef __FLAGTREE_PIPELINE_ENHANCE__
   if (!prefetchIndexLoads) {
-    // Keep index loads (distance >= 1) synchronous so data loads (distance ==
-    // 0) receive full num_stages - 1 depth and 2-dot loops can use
-    // ChainedDotSchedule.
+    // Keep indirect index loads synchronous so data loads keep full stage
+    // depth.
     llvm::MapVector<Operation *, std::pair<int, Operation *>> directLoads;
     for (const auto &[load, info] : loadOpToIndLevel) {
       if (info.first == 0)
@@ -677,9 +671,7 @@ void pipelineLoop(scf::ForOp forOp, int numStages) {
   }
 
 #ifdef __FLAGTREE_PIPELINE_ENHANCE__
-  // Tag only loads actually placed in schedule so LowerLoops stays consistent
-  // with ScheduleLoops (even after MergeDuplicateLoads or
-  // prefetchIndexLoads=false) without re-running loadOpsToIndirectionLevel().
+  // Tag scheduled loads so LowerLoops stays consistent with ScheduleLoops.
   Builder b(forOp.getContext());
   for (const auto &[load, info] : loadToInfo) {
     if (schedule.count(load) > 0)
