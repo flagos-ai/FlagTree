@@ -158,7 +158,8 @@ def main():
     dist.barrier()
     _check("device_write", buf[WB:WB + BLOCK], arange + sender * 1000, rank)
 
-    # device-space copy mode (fused remote_put / remote_get + completion flush)
+    # device-space copy mode (fused remote_put / remote_get; the P2P copy is
+    # synchronous, completion is not forced by a compiler-inserted flush)
     buf[WB:WB + BLOCK] = -1
     dist.barrier()
     _copy_put[(1, )](buf, ctx, peer, DATA, WB, BLOCK, num_warps=4)

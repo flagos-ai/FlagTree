@@ -29,7 +29,7 @@
 namespace mlir::triton::tle {
 void populateRemoteTransferOpToLLVMPatterns(
     mlir::LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
-    PatternBenefit benefit, bool waitForCompletion = false);
+    PatternBenefit benefit);
 } // namespace mlir::triton::tle
 
 #endif

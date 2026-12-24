@@ -139,7 +139,7 @@ def _remote_copy(buf, ctx: tl.constexpr, peer: tl.constexpr, N: tl.constexpr, SP
 
 
 @pytest.mark.parametrize(("space", "team_symbol"), [("device", "tle.remote_pointers"), ("node", "tle.remote_pointers")])
-def test_remote_copy_fuses_to_put_get_with_completion_flush(space, team_symbol):
+def test_remote_copy_fuses_to_put_get(space, team_symbol):
     _require_sdk()
     compiled = _compile(
         _remote_copy,
@@ -156,7 +156,7 @@ def test_remote_copy_fuses_to_put_get_with_completion_flush(space, team_symbol):
     assert "tle.remote_pointers" not in ttgir
     assert "flagcxDevPut" in llir
     assert "flagcxDevGet" in llir
-    assert "flagcxDevFlush" in llir
+    assert "flagcxDevFlush" not in llir
     assert "inttoptr (i64" in llir
     assert "addrspacecast" not in llir
     assert compiled.metadata.tle_remote_buffer_bindings == f"d:0:{_ctx().comm_ptr}, s:0:{_ctx().comm_ptr}"

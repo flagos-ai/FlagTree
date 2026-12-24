@@ -47,9 +47,10 @@ PPU_UNSUPPORTED_TLE_OPS = {}
 
 # Remote pointers are lowered for intra-node device space and, for plain
 # GET/PUT only, inter-node node space.  Node transfers use the FlagCX
-# proxy/FIFO transport plus an explicit completion flush; the BAREX adaptor
-# has no remote atomic, so node-space signal/notification stays gated.
-# Cluster and chiplet spaces have no PPU semantics.
+# proxy/FIFO transport; the BAREX adaptor has no remote atomic, so node-space
+# signal/notification stays gated and completion follows the TLE caller-side
+# signal/wait or transport synchronization contract.  Cluster and chiplet
+# spaces have no PPU semantics.
 PPU_SUPPORTED_REMOTE_SPACES = {"device", "node"}
 PPU_FLAGCX_COOP_BLOCK = 2
 

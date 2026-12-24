@@ -1,14 +1,16 @@
-"""Inter-node ``tle.remote(space="node")`` GET/PUT test for PPU.
+"""Inter-node ``tle.remote(space="node")`` GET/PUT plumbing test for PPU.
 
-Run through ``test_tle_node_remote.sh``.  The kernel returns only after the
-in-kernel ``flagcxDevFlush`` drains the FlagCX proxy FIFO, so the following
-host barriers only coordinate validation, not transfer completion.  A real
-two-node run requires two physical hosts; single-host forced-net exercises the
-same BAREX proxy path but is not a cross-node result.
+Run through ``test_tle_node_remote.sh``.  The lowering enqueues plain FlagCX
+proxy/FIFO GET/PUT transfers and does not insert a completion flush.  BAREX has
+no remote atomic, so cross-node signal/notification stays gated; this test only
+validates the single-host forced-net plumbing and host-polls for the expected
+data to arrive.  A real two-node run requires two physical hosts and
+caller-side synchronization following the TLE/FlagCX contract.
 """
 
 import os
 import sys
+import time
 
 WORLD_SIZE = int(os.environ.get("WORLD_SIZE", "0"))
 LOCAL_WORLD_SIZE = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
@@ -52,13 +54,19 @@ def _expected(rank, rnd):
     return idx + float(rank * 100000 + rnd * 1000)
 
 
-def _check(name, got, expected, rank, peer, rnd):
-    bad = (got != expected).nonzero()
-    if bad.numel() != 0:
-        first = int(bad[0].item())
-        raise AssertionError(f"[rank {rank}] {name} peer={peer} round={rnd} mismatch at {first}: "
-                             f"got={got[first].item()} expected={expected[first].item()}")
-    print(f"[rank {rank}] {name} peer={peer} round={rnd}: PASS", flush=True)
+def _wait_check(name, buf, start, expected, rank, peer, rnd, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        got = buf[start:start + expected.numel()]
+        if torch.equal(got, expected):
+            print(f"[rank {rank}] {name} peer={peer} round={rnd}: PASS", flush=True)
+            return
+        if time.monotonic() >= deadline:
+            bad = (got != expected).nonzero()
+            first = int(bad[0].item()) if bad.numel() else 0
+            raise AssertionError(f"[rank {rank}] {name} peer={peer} round={rnd} mismatch at {first}: "
+                                 f"got={got[first].item()} expected={expected[first].item()}")
+        time.sleep(0.001)
 
 
 def main():
@@ -102,14 +110,14 @@ def main():
         _node_put_kernel[(1, )](buf, ctx, peer, src, dst, N, num_warps=4)
         torch.cuda.synchronize()
         dist.barrier()
-        _check("PUT", buf[dst:dst + N], _expected(sender, rnd), rank, peer, rnd)
+        _wait_check("PUT", buf, dst, _expected(sender, rnd), rank, peer, rnd)
         dist.barrier()
 
         dst = GET_DST + rnd * N
         _node_get_kernel[(1, )](buf, ctx, peer, src, dst, N, num_warps=4)
         torch.cuda.synchronize()
         dist.barrier()
-        _check("GET", buf[dst:dst + N], _expected(peer, rnd), rank, peer, rnd)
+        _wait_check("GET", buf, dst, _expected(peer, rnd), rank, peer, rnd)
         dist.barrier()
 
     tle.cleanup_communicator()

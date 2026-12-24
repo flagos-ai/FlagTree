@@ -413,11 +413,11 @@ struct ConvertTritonGPUToLLVMPPU
     // they see the converted tt.ptr/tt.load/tt.store operand types.
     mlir::triton::tle::populateRemotePointersOpToLLVMPatterns(
         typeConverter, targetInfo, patterns, benefit);
-    // PPU's FlagCX transport is the asynchronous proxy/FIFO path: put/get
-    // only enqueue work.  Drain the FIFO before returning so the local buffer
-    // is readable after GET and reusable after PUT.
+    // Put/get completion and visibility are established by the caller's
+    // tle.signal/tle.signal_wait (or order fences), matching the other
+    // backends.  The lowering must not insert a synchronous FIFO flush.
     mlir::triton::tle::populateRemoteTransferOpToLLVMPatterns(
-        typeConverter, patterns, benefit, /*waitForCompletion=*/true);
+        typeConverter, patterns, benefit);
 #endif
 
     TritonLLVMConversionTarget convTarget(*context);
