@@ -919,6 +919,20 @@ struct AsyncAIUCopyGlobalToLocalOpConversion
       threadCopy = b.or_(threadCopy, tooLong);
       afterCopy = emitThreadCopy(op, adaptor, threadCopy, llvmElemTy, dstMemObj,
                                  rewriter);
+    } else if (rowLayout == LLVM::PPU::AIURowLayout::Dense &&
+               !LLVM::PPU::getAIUConstantInt(rowStride) &&
+               !op->hasAttr("ppu.stride_checked")) {
+      // A dynamic row stride passed as both shape[colDim] and stride[rowDim]
+      // classifies as Dense, bypassing the Runtime checks above. Guard the
+      // 2d descriptor preconditions at run time so short, overlapping, zero,
+      // negative, or oversized strides fall back to the thread copy instead of
+      // miscompiling.
+      Value badStride =
+          b.or_(b.or_(b.icmp_sle(rowStride, b.i64_val(0)),
+                      b.icmp_sgt(rowStride, b.i64_val(LLVM::PPU::kAIUMaxDim))),
+                b.icmp_sgt(tileEnd, rowStride));
+      afterCopy = emitThreadCopy(op, adaptor, badStride, llvmElemTy, dstMemObj,
+                                 rewriter);
     }
 
     unsigned numCopies = tileC / channelElemsPerCTA;

@@ -1340,7 +1340,7 @@ void PPUMmaEncodingAttr::print(AsmPrinter &printer) const {
   maybePrintCTALayout(getContext(), printer, getCTALayout(),
                       /*rank=*/getRank());
 
-  printer << ", instrShape = [" << getInstrShape() << "]}>"
+  printer << ", instrShape = [" << getInstrShape() << "]"
           << ", vecSize = " << getVecSize() << "}>";
 }
 
@@ -2894,6 +2894,26 @@ struct TritonGPUInferLayoutInterface
       resultEncoding = SwizzledSharedEncodingAttr::get(
           ctx, enc.getVec(), enc.getPerPhase(), enc.getMaxPhase(),
           applyPermutation(invOrderUnsigned, enc.getOrder()), ctaLayout);
+      return success();
+    }
+
+    // Permute order and CTA layout; keep AIU strategy invariant across rank-2
+    // transposes.
+    if (auto enc = dyn_cast<PPUAIUSharedEncodingAttr>(operandEncoding)) {
+      if (failed(checkRank(enc.getCTALayout().getRank())))
+        return failure();
+      auto strat = llvm::to_vector<5>(enc.getAIUStrategy());
+      if (order.size() != 2)
+        return emitOptionalError(
+            loc, "AIU shared encoding: only rank-2 views are supported");
+      if (!(order[0] == 1 && order[1] == 0) && !isIota(order))
+        return emitOptionalError(loc, "AIU shared encoding: unsupported order ",
+                                 order);
+      CTAEncodingAttr ctaLayout = permuteCTALayout(enc.getCTALayout(), order);
+      resultEncoding = PPUAIUSharedEncodingAttr::get(
+          ctx, enc.getVersionMajor(), strat,
+          applyPermutation(invOrderUnsigned, enc.getOrder()), ctaLayout,
+          enc.getKOffset());
       return success();
     }
 

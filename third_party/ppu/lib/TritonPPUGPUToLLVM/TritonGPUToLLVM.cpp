@@ -292,6 +292,87 @@ struct ConvertTritonGPUToLLVMPPU
     // function
     initSharedMemory(typeConverter);
 #ifdef __TLE__
+    // [FLAGTREE-PPU-DOT-INLINE] `tt.dot` under the HGGCOptions.dot_b_inline
+    // module switch (window = kW): hand the B operand over as the memdesc and
+    // drop the `ttg.local_load` here, before
+    // `applyPartialConversion` starts.  Doing it here is what makes the lazy B
+    // reads possible: leaving the load alive as a "dynamically legal" op makes
+    // the conversion driver materialise an orphan unrealized cast.
+    {
+      IRRewriter rewriter(context);
+      SmallVector<triton::DotOp> inlineDots;
+      // The switch is module-level (HGGCOptions.dot_b_inline, default off);
+      // kW is the fixed conservative window flash_mla was validated with.
+      constexpr int kW = 4;
+      auto inlineOn = mod->getAttrOfType<BoolAttr>("ppu.dot_b_inline");
+      const bool inlineEnabled = inlineOn && inlineOn.getValue();
+      if (inlineEnabled) {
+        mod.walk([&](triton::DotOp d) {
+          if (!d.getB().hasOneUse())
+            return;
+          auto load = d.getB().getDefiningOp<triton::gpu::LocalLoadOp>();
+          if (!load)
+            return;
+          auto srcTy =
+              dyn_cast<triton::gpu::MemDescType>(load.getSrc().getType());
+          auto srcAiuEnc =
+              srcTy ? dyn_cast<triton::gpu::PPUAIUSharedEncodingAttr>(
+                          srcTy.getEncoding())
+                    : triton::gpu::PPUAIUSharedEncodingAttr{};
+          if (!srcAiuEnc || !srcAiuEnc.isPPU0010())
+            return;
+          auto aTy = dyn_cast<RankedTensorType>(d.getA().getType());
+          auto bTy = dyn_cast<RankedTensorType>(load.getType());
+          auto dTy = dyn_cast<RankedTensorType>(d.getType());
+          if (!aTy || !bTy || !dTy || aTy.getRank() != 2 || bTy.getRank() != 2)
+            return;
+          // Conservative scope guard: only WIDE B operands get the lazy window
+          // reads (the spill-prone P@V dots); narrow chained dots (e.g. the
+          // K==64 rope dot of flash_mla) keep their eager local_load, exactly
+          // matching the scope the original per-dot opt-in was validated with.
+          if (bTy.getShape()[1] < 128)
+            return;
+          bool supportedF32 =
+              dTy.getElementType().isF32() &&
+              ((aTy.getElementType().isF16() && bTy.getElementType().isF16()) ||
+               (aTy.getElementType().isBF16() &&
+                bTy.getElementType().isBF16()));
+          bool supportedF16 = dTy.getElementType().isF16() &&
+                              aTy.getElementType().isF16() &&
+                              bTy.getElementType().isF16();
+          if (!supportedF32 && !supportedF16)
+            return;
+          auto aEnc =
+              dyn_cast<triton::gpu::DotOperandEncodingAttr>(aTy.getEncoding());
+          auto bEnc =
+              dyn_cast<triton::gpu::DotOperandEncodingAttr>(bTy.getEncoding());
+          if (!aEnc || !bEnc || aEnc.getOpIdx() != 0 || bEnc.getOpIdx() != 1 ||
+              aEnc.getKWidth() != 2 || bEnc.getKWidth() != 2)
+            return;
+          auto aParent =
+              dyn_cast<triton::gpu::PPUMmaEncodingAttr>(aEnc.getParent());
+          auto bParent =
+              dyn_cast<triton::gpu::PPUMmaEncodingAttr>(bEnc.getParent());
+          if (!aParent || !bParent || !aParent.isPPU0010() ||
+              !bParent.isPPU0010())
+            return;
+          inlineDots.push_back(d);
+        });
+      }
+      for (auto d : inlineDots) {
+        auto load = d.getB().getDefiningOp<triton::gpu::LocalLoadOp>();
+        rewriter.setInsertionPoint(d);
+        auto inlineDot = rewriter.create<mlir::triton::ppu_gpu::InlineDotOp>(
+            d.getLoc(), d.getType(), d.getA(), load.getSrc(), d.getC(),
+            rewriter.getI32IntegerAttr(kW),
+            mlir::TypeAttr::get(load.getType()));
+        rewriter.replaceOp(d, inlineDot.getResult());
+        if (load->use_empty())
+          rewriter.eraseOp(load);
+      }
+    }
+#endif
+#ifdef __TLE__
     mlir::triton::tle::ModuleAxisInfoAnalysis axisInfoAnalysis(mod);
 #else
     ModuleAxisInfoAnalysis axisInfoAnalysis(mod);

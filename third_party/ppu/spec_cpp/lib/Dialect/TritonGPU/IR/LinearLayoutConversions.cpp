@@ -1534,6 +1534,90 @@ tensorMemoryScalesToLinearLayout(ArrayRef<int64_t> shape,
   return ensureLayoutNotLargerThan(tile, shapeMap);
 }
 
+// Closed-form PPU AIU shared layout offset matching
+// TritonPPUGPUToLLVM/AIUUtility.cpp.
+static uint64_t aiuSharedOffset(uint64_t row, uint64_t col, unsigned cubeC,
+                                unsigned cubeW, unsigned warpCopyC,
+                                unsigned warpCopyW, unsigned swizzledBytes,
+                                unsigned elemBytes) {
+  const unsigned outVec = 16 / elemBytes;
+  const unsigned swizzledElems = swizzledBytes / elemBytes;
+  const unsigned aiuFactor = swizzledElems / cubeC;
+  unsigned perPhase = 1;
+  unsigned maxPhase = 8;
+  if (swizzledBytes == 64) {
+    perPhase = 2;
+    maxPhase = 4;
+  }
+  const uint64_t elemsPerCube = (uint64_t)cubeC * cubeW * aiuFactor;
+  const uint64_t elemsPerCopy = elemsPerCube * warpCopyC * warpCopyW;
+
+  const uint64_t colCube = col / cubeC;
+  const uint64_t rowCube = row / cubeW;
+  const uint64_t warpCIdx = colCube % warpCopyC;
+  const uint64_t warpWIdx = rowCube % warpCopyW;
+  const uint64_t copyIdx = colCube / warpCopyC;
+
+  const uint64_t cubeStart = copyIdx * elemsPerCopy +
+                             warpWIdx * elemsPerCube * warpCopyC +
+                             warpCIdx * elemsPerCube;
+
+  const uint64_t innerColAll = col % ((uint64_t)cubeC * aiuFactor);
+  uint64_t idxCol = innerColAll % cubeC;
+  uint64_t idxRow = (row % cubeW) + innerColAll / cubeC;
+
+  const uint64_t phase = (idxRow / perPhase) % maxPhase;
+  const uint64_t rowOff = idxRow * ((uint64_t)cubeC * aiuFactor);
+  const uint64_t colSw = ((idxCol / outVec) ^ phase) * outVec;
+  const uint64_t colOrd = idxCol % outVec;
+  return cubeStart + rowOff + colSw + colOrd;
+}
+
+// Invert bit-by-bit offset mapping into LinearLayout (requires elemBytes).
+static LinearLayout aiuSharedToLinearLayout(ArrayRef<int64_t> shape,
+                                            PPUAIUSharedEncodingAttr aiu,
+                                            unsigned elemBytes) {
+  if (!aiu.isPPU0015()) {
+    llvm::report_fatal_error(
+        "PPUAIUSharedEncodingAttr v1 has no linear layout");
+  }
+  assert(shape.size() == 2 && "AIU shared linear layout supports rank 2 only");
+  assert(elemBytes > 0 && "AIU shared linear layout requires >= 1 byte elems");
+  auto strat = aiu.getAIUStrategy();
+  assert(strat.size() >= 5 && "AIU strategy needs 5 entries");
+  const unsigned cubeC = strat[0];
+  const unsigned cubeW = strat[1];
+  const unsigned warpCopyC = strat[2];
+  const unsigned warpCopyW = strat[3];
+  const unsigned swizzledBytes = strat[4];
+  assert(cubeC > 0 && cubeW > 0 && warpCopyC > 0 && warpCopyW > 0 &&
+         "AIU strategy dimensions must be positive");
+
+  MLIRContext *ctx = aiu.getContext();
+  auto shapePerCTA = getShapePerCTA(aiu, shape);
+  int colDim = aiu.getOrder()[0];
+  int rowDim = aiu.getOrder()[1];
+  int numCols = shapePerCTA[colDim];
+  int numRows = shapePerCTA[rowDim];
+  assert(llvm::isPowerOf2_32(numCols) && llvm::isPowerOf2_32(numRows) &&
+         "AIU shared layout requires power-of-two tile dims");
+
+  std::vector<std::vector<int>> colBases, rowBases;
+  for (int c = 1; c < numCols; c *= 2)
+    colBases.push_back({(int)aiuSharedOffset(
+        0, c, cubeC, cubeW, warpCopyC, warpCopyW, swizzledBytes, elemBytes)});
+  for (int r = 1; r < numRows; r *= 2)
+    rowBases.push_back({(int)aiuSharedOffset(
+        r, 0, cubeC, cubeW, warpCopyC, warpCopyW, swizzledBytes, elemBytes)});
+
+  auto outDimNames = standardOutDimNames(ctx, 2);
+  LinearLayout fwd(
+      {{outDimNames[rowDim], rowBases}, {outDimNames[colDim], colBases}},
+      {S("offset")});
+  return combineCtaCgaWithShape(fwd.invert(), aiu.getCTALayout(), shape);
+}
+// ==== end [FLAGTREE-PPU-AIU-LL] ============================================
+
 LinearLayout TritonGPUDialect::toLinearLayout(ArrayRef<int64_t> shape,
                                               Attribute layout) {
   CacheKey key{std::vector<int64_t>(shape.begin(), shape.end()), layout};
@@ -1567,6 +1651,14 @@ LinearLayout TritonGPUDialect::toLinearLayout(ArrayRef<int64_t> shape,
                    dyn_cast<TensorMemoryScalesEncodingAttr>(layout)) {
       result =
           tensorMemoryScalesToLinearLayout(shape, tensorMemoryScalesEncoding);
+    } else if (isa<PPUAIUSharedEncodingAttr>(layout)) {
+      // The AIU mapping needs the element size (swizzledBytes is in bytes) and
+      // the producer vectorization, so it cannot be derived from
+      // (shape, encoding) alone; use
+      // toLinearLayout(MemDescType/RankedTensorType).
+      llvm::report_fatal_error(
+          "PPUAIUSharedEncodingAttr has no shape-only linear layout: use "
+          "toLinearLayout(MemDescType) or toLinearLayout(RankedTensorType)");
     } else {
       assert(0 && "unknown layout");
     }
@@ -1577,6 +1669,9 @@ LinearLayout TritonGPUDialect::toLinearLayout(ArrayRef<int64_t> shape,
 }
 
 LinearLayout toLinearLayout(RankedTensorType type) {
+  if (auto aiu = dyn_cast<PPUAIUSharedEncodingAttr>(type.getEncoding()))
+    return aiuSharedToLinearLayout(type.getShape(), aiu,
+                                   type.getElementTypeBitWidth() / 8);
   return toLinearLayout(type.getShape(), type.getEncoding());
 }
 
@@ -1586,6 +1681,9 @@ LinearLayout toLinearLayout(MemDescType type) {
   // We also remove the first dimension of the allocationShape if there was a
   // call to memdesc_index
   auto shape = type.getAllocShape().take_back(type.getRank());
+  if (auto aiu = dyn_cast<PPUAIUSharedEncodingAttr>(type.getEncoding()))
+    return aiuSharedToLinearLayout(shape, aiu,
+                                   type.getElementTypeBitWidth() / 8);
   return toLinearLayout(shape, type.getEncoding());
 }
 

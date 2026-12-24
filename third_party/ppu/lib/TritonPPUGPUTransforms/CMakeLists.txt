@@ -10,6 +10,8 @@ endif()
 add_triton_library(TritonPPUGPUTransforms
   AcceleratePPUMatmul.cpp
   AIULowering.cpp
+  AutoAIUShared.cpp
+  SplitDotKChunk.cpp
   TlePromoteAsyncLoadToAIU.cpp
   TleLowerPipe.cpp
   TleLowerTmaCopy.cpp
@@ -25,6 +27,7 @@ add_triton_library(TritonPPUGPUTransforms
   LINK_LIBS PUBLIC
   TritonGPUIR
   TritonNvidiaGPUIR
+  TritonPPUGPUIR
   MLIRSCFDialect
 )
 

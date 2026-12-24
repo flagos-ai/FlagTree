@@ -117,10 +117,19 @@ private:
 };
 } // namespace
 
+namespace mlir::triton::ppu {
+void registerInlineDotOpPattern(LLVMTypeConverter &typeConverter,
+                                RewritePatternSet &patterns,
+                                int computeCapability, PatternBenefit benefit);
+} // namespace mlir::triton::ppu
+
 void mlir::triton::ppu::populateDotOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
     int computeCapability, PatternBenefit benefit) {
   patterns.add<DotOpConversion>(typeConverter, computeCapability, benefit);
   patterns.add<ScaledDotOpConversion>(typeConverter, computeCapability,
                                       benefit);
+  // [FLAGTREE-PPU-DOT-INLINE] B read tile by tile.
+  registerInlineDotOpPattern(typeConverter, patterns, computeCapability,
+                             benefit);
 }

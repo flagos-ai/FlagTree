@@ -945,6 +945,12 @@ LogicalResult MemDescSubsliceOp::verify() {
   }
 
   auto ctx = getContext();
+  // AIU tiles describe their physical placement in AIUUtility rather than a
+  // linear swizzle layout, so skip the linear-layout verification for AIU
+  // views; element-type, rank, and offset bounds were already checked above.
+  if (isa<PPUAIUSharedEncodingAttr>(srcEnc))
+    return success();
+
   LinearLayout ll;
   if (auto paddedEncoding = dyn_cast<PaddedSharedEncodingAttr>(srcEnc)) {
     if (paddedEncoding.getRank() < srcTy.getRank()) {

@@ -68,6 +68,56 @@ def TlePromoteAsyncLoadToAIUPass : Pass<"tle-promote-async-load-to-aiu", "mlir::
   let dependentDialects = ["mlir::triton::TritonDialect"];
 }
 
+def TritonPPUAutoAIUSharedPass : Pass<"tritonppu-auto-aiu-shared", "mlir::ModuleOp"> {
+  let summary = "Promote standard TLE shared copies to AIU bulk copies";
+
+  let description = [{
+    Reads the module switch `ppu.auto_aiu_shared` (HGGCOptions.auto_aiu_shared,
+    default off; without it this pass is a no-op) and rewrites the trio a
+    standard
+
+      tle.gpu.alloc(shape, dtype, scope = tle.gpu.smem)
+      tle.gpu.copy(global_ptr_tile, buf, shape, is_async = True)
+      buf.load()
+
+    lowers to - `ttg.local_alloc` + `ttg.async_copy_global_to_local` +
+    `ttg.local_load` - into the AIU tile: the allocation is retagged with
+    `#ppu_aiu_shared` (AIULayout.cpp) and the copy becomes
+    `ppu_gpu.async_aiu_copy_global_to_local`, the `vmem.aiu` bulk transfer,
+    read back by the existing SharedToDotOperandPPUAIUV1 / PPUMMAv1 lowering.
+
+    A copy is promoted only when every hardware-legality check holds: a rank-2
+    tile whose dimensions are positive powers of two, a float element type of
+    8 or 16 bits (bf16 / f16 / fp8), no `mask`, no `other`, not `volatile`,
+    default cache modifier and eviction policy, a source pointer tile rooted at
+    a scalar global pointer (addrspace 1) whose rows are a constant stride
+    apart and whose columns are contiguous, and a buffer only the copies and
+    the `buf.load()` touch.  Anything that fails a check keeps its ordinary
+    lowering, so opting in can never corrupt a kernel the AIU cannot serve.
+  }];
+
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::ppu_gpu::TritonPPUGPUDialect",
+                           "mlir::triton::TritonDialect",
+                           "mlir::arith::ArithDialect"];
+}
+
+def TritonPPUSplitDotKChunkPass : Pass<"tritonppu-split-dot-k-chunk", "mlir::ModuleOp"> {
+  let summary = "Split wide dots into K-chunk sub-dots over AIU tiles";
+
+  let description = [{
+    Reads the module switch `ppu.dot_k_chunk` (HGGCOptions.dot_k_chunk,
+    0 = off) and rewrites a wide rank-2 `tt.dot` whose A and B operands are
+    `local_load`s of `#ppu_aiu_shared` tiles into K/C chained sub-dots, each
+    reading a `memdesc_subslice` of the staged tile just in time between MMAs.
+    Dots that are not selected by the switch, or whose operands are not AIU
+    tiles, are left untouched.
+  }];
+
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::TritonDialect"];
+}
+
 def TritonPPUTleLowerPipe : Pass<"tritonppu-tle-lower-pipe", "mlir::ModuleOp"> {
   let summary = "Lower TLE pipes to PPU hardware named barriers";
 
