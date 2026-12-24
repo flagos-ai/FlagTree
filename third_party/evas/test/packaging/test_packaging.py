@@ -123,3 +123,104 @@ def test_evas_init_backends_excludes_nvidia_and_amd(tmp_path, monkeypatch):
             return []
 
     assert setup_helper.init_backends(DummyInstaller) == ["evas"]
+
+
+def test_wheel_excludes_vendor_spec_packages_registered_by_setup_helper(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[4]
+    hook_path = tmp_path / "python/setup_tools/utils/evas.py"
+    hook_path.parent.mkdir(parents=True)
+    shutil.copy2(root / "python/setup_tools/utils/evas.py", hook_path)
+    flir_license = tmp_path / "third_party/flir/LICENSE"
+    flir_license.parent.mkdir(parents=True)
+    flir_license.write_bytes(b"Synthetic FLIR license.\n")
+    spec = importlib.util.spec_from_file_location("evas_packaging_spec", hook_path)
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+
+    # Mirror the repository's python/triton/spec/<vendor> -> third_party/<vendor>/spec/
+    # layout and SpecPackageHelper.get_spec_packages() registration.
+    source = tmp_path / "python/triton"
+    for rel, contents in {
+            "__init__.py": b"",
+            "backends/__init__.py": b"",
+            "_C/__init__.py": b"",
+            "_C/libtriton.so": b"native compiler payload",
+    }.items():
+        target = source / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(contents)
+
+    ascend_spec = tmp_path / "third_party/ascend/spec"
+    for rel, contents in {
+            "triton/__init__.py": b"# ascend spec\n",
+            "triton/compiler/compiler.py": b"# ascend compiler\n",
+    }.items():
+        target = ascend_spec / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(contents)
+    (source / "spec").mkdir(parents=True, exist_ok=True)
+    (source / "spec/ascend").symlink_to("../../../third_party/ascend/spec")
+
+    backend = tmp_path / "third_party/evas/backend"
+    backend.mkdir(parents=True)
+    (backend / "__init__.py").write_text("")
+    for name in ("LICENSE", "MANIFEST.in"):
+        shutil.copy2(root / name, tmp_path / name)
+    (tmp_path / "setup.py").write_text("# Isolated test of vendor spec exclusion.\n")
+
+    spec_package_dirs = {
+        "triton.spec": "python/triton/spec",
+        "triton.spec.ascend": "python/triton/spec/ascend",
+        "triton.spec.ascend.triton": "python/triton/spec/ascend/triton",
+        "triton.spec.ascend.triton.compiler": "python/triton/spec/ascend/triton/compiler",
+    }
+
+    class EvasBuildPy(build_py):
+
+        def run(self):
+            stale_spec = Path(self.build_lib) / "triton/spec/ascend"
+            stale_spec.mkdir(parents=True, exist_ok=True)
+            (stale_spec / "stale.py").write_text("# stale incremental build output\n")
+            _ = self.data_files
+            hook.overlay_runtime_so(cache=None, build_py_command=self)
+            # Mirror setup_helper.refresh_generated_backend_packages() syncing from distribution.packages.
+            self.packages = list(self.distribution.packages)
+            super().run()
+
+    monkeypatch.chdir(tmp_path)
+    distribution = Distribution({
+        "name":
+        "flagtree-evas-spec-exclusion-test",
+        "version":
+        "0",
+        "packages": [
+            "triton",
+            "triton._C",
+            "triton.backends",
+            "triton.backends.evas",
+            *spec_package_dirs.keys(),
+        ],
+        "package_dir": {
+            "": "python",
+            "triton.backends.evas": "third_party/evas/backend",
+            **spec_package_dirs,
+        },
+        "include_package_data":
+        True,
+        "exclude_package_data": {"triton": ["spec/*"]},
+        "license_files": ["LICENSE"],
+        "cmdclass": {"build_py": EvasBuildPy},
+    })
+    distribution.script_name = "setup.py"
+    distribution.run_command("egg_info")
+    distribution.run_command("bdist_wheel")
+
+    with zipfile.ZipFile(next((tmp_path / "dist").glob("*.whl"))) as wheel:
+        names = wheel.namelist()
+        assert not any(name.startswith("triton/spec/")
+                       for name in names), [n for n in names if n.startswith("triton/spec/")]
+        assert wheel.read("triton/FLAGTREE_BACKEND") == b"evas"
+        assert wheel.read("triton/backends/evas/LICENSE.FLIR") == flir_license.read_bytes()
+        record = next(name for name in names if name.endswith(".dist-info/RECORD"))
+        assert "triton/spec/" not in wheel.read(record).decode()
+    assert (ascend_spec / "triton/compiler/compiler.py").read_bytes() == b"# ascend compiler\n"

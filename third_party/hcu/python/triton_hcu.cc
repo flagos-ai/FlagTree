@@ -80,10 +80,10 @@ void init_triton_hcu_passes_ttgpuir(py::module &&m) {
                             const std::string, int, int, int);
   ADD_PASS_WRAPPER_0("add_optimize_epilogue",
                      mlir::createTritonHCUGPUOptimizeEpilogue);
-  ADD_PASS_OPTION_WRAPPER_1(
+  ADD_PASS_OPTION_WRAPPER_2(
       "add_optimize_dot_operands",
       mlir::triton::hcugpu::createTritonHCUGPUOptimizeDotOperands,
-      const std::string &);
+      const std::string &, bool);
   m.def("add_hoist_layout_conversions", [](mlir::PassManager &pm) {
     pm.addNestedPass<mlir::triton::FuncOp>(
         mlir::createTritonHCUGPUHoistLayoutConversions());

@@ -41,6 +41,24 @@ def test_arch_defaults(monkeypatch):
 
         assert is_pingpong_schedule_enabled("gfx928", False) is False
         assert is_in_thread_transpose_enabled("gfx928") is False
+        assert is_in_thread_transpose_enabled("gfx938") is False
+        assert is_in_thread_transpose_enabled("gfx938", in_thread_transpose=True) is True
+        assert is_in_thread_transpose_enabled("gfx938", option=False, in_thread_transpose=True) is False
+
+
+def test_gfx938_in_thread_transpose_compatibility(monkeypatch):
+    monkeypatch.delenv("TRITON_HIP_USE_IN_THREAD_TRANSPOSE", raising=False)
+    backend = _make_backend("gfx938")
+    with knobs.hcu.scope():
+        knobs.hcu.use_in_thread_transpose = None
+        assert backend.parse_options({}).use_in_thread_transpose is False
+        opt_in = backend.parse_options({"in_thread_transpose": True})
+        assert opt_in.in_thread_transpose is True
+        assert opt_in.use_in_thread_transpose is True
+        explicit_off = backend.parse_options({"in_thread_transpose": True, "use_in_thread_transpose": False})
+        assert explicit_off.use_in_thread_transpose is False
+        knobs.hcu.use_in_thread_transpose = False
+        assert backend.parse_options({"in_thread_transpose": True}).use_in_thread_transpose is False
 
 
 def test_per_kernel_options_and_env_override_precedence(monkeypatch):
