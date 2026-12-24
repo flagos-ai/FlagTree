@@ -285,9 +285,11 @@ bool canUseBufferOps(Value ptr,
   return isByteOffsetSmallerThan2GB(addPtrOp, std::move(solver));
 }
 
-// Recognize A[base + row * stride + k] after pointer canonicalization.
+// Recognize K-contiguous A[m, k] or B[k, n] after pointer canonicalization.
+// The strided dimension is M for A and N for B.
 // This hint is independent of both LDS swizzling and structured indexing.
-static void tagFp8CacheStride(tt::hcugpu::BufferLoadOp load) {
+static void tagFp8CacheStride(tt::hcugpu::BufferLoadOp load, bool enableA,
+                              bool enableB) {
   auto type = dyn_cast<RankedTensorType>(load.getType());
   if (!type || type.getRank() != 2 ||
       !isa<Float8E4M3FNType>(type.getElementType()) || load.getMask() ||
@@ -297,18 +299,27 @@ static void tagFp8CacheStride(tt::hcugpu::BufferLoadOp load) {
   if (!cvt || !cvt->hasOneUse())
     return;
   auto dot = dyn_cast<tt::DotOp>(*cvt->getUsers().begin());
-  if (!dot || dot.getA() != cvt.getResult())
+  if (!dot)
+    return;
+  bool isA = dot.getA() == cvt.getResult();
+  bool isB = dot.getB() == cvt.getResult();
+  if (!(isA && enableA) && !(isB && enableB))
     return;
 
+  // CTA and K-loop offsets can be separate splats. Strip only uniform
+  // addends, leaving the two broadcast terms that establish the stride.
   auto sum = load.getOffsets().getDefiningOp<arith::AddIOp>();
+  while (sum) {
+    if (sum.getLhs().getDefiningOp<tt::SplatOp>())
+      sum = sum.getRhs().getDefiningOp<arith::AddIOp>();
+    else if (sum.getRhs().getDefiningOp<tt::SplatOp>())
+      sum = sum.getLhs().getDefiningOp<arith::AddIOp>();
+    else
+      break;
+  }
   if (!sum)
     return;
-  if (sum.getLhs().getDefiningOp<tt::SplatOp>())
-    sum = sum.getRhs().getDefiningOp<arith::AddIOp>();
-  else if (sum.getRhs().getDefiningOp<tt::SplatOp>())
-    sum = sum.getLhs().getDefiningOp<arith::AddIOp>();
-  if (!sum)
-    return;
+  unsigned kAxis = isA ? 1 : 0;
   auto range = [](Value v, unsigned axis) {
     auto expand = v.getDefiningOp<tt::ExpandDimsOp>();
     return expand && expand.getAxis() == axis &&
@@ -317,10 +328,10 @@ static void tagFp8CacheStride(tt::hcugpu::BufferLoadOp load) {
   for (int side : {0, 1}) {
     auto row = sum->getOperand(side).getDefiningOp<tt::BroadcastOp>();
     auto col = sum->getOperand(1 - side).getDefiningOp<tt::BroadcastOp>();
-    if (!row || !col || !range(col.getSrc(), 0))
+    if (!row || !col || !range(col.getSrc(), 1 - kAxis))
       continue;
     auto mul = row.getSrc().getDefiningOp<arith::MulIOp>();
-    if (!mul || !range(mul.getLhs(), 1))
+    if (!mul || !range(mul.getLhs(), kAxis))
       continue;
     auto constant = mul.getRhs().getDefiningOp<arith::ConstantOp>();
     if (!constant)
@@ -330,7 +341,7 @@ static void tagFp8CacheStride(tt::hcugpu::BufferLoadOp load) {
       continue;
     // FP8 element offsets are bytes. Never truncate a dynamic or large stride.
     int64_t stride = splat.getSplatValue<APInt>().getSExtValue();
-    if (stride >= type.getDimSize(1) && stride <= 8192 && stride % 16 == 0)
+    if (stride >= type.getDimSize(kAxis) && stride <= 8192 && stride % 16 == 0)
       load->setAttr("hcug.fp8_cache_stride",
                     Builder(load.getContext()).getI32IntegerAttr(stride));
     return;
@@ -867,9 +878,12 @@ struct TritonHCUGPUConvertToBufferOpsPass
 
     if (applyPatternsGreedily(mod, std::move(patterns)).failed())
       return signalPassFailure();
-    if (mod->removeAttr("hcug.fp8_a_cache_swizzle") &&
-        archGenerationName == "gfx938")
-      mod.walk(tagFp8CacheStride);
+    bool enableA = !!mod->removeAttr("hcug.fp8_a_cache_swizzle");
+    bool enableB = !!mod->removeAttr("hcug.fp8_b_cache_swizzle");
+    if (archGenerationName == "gfx938" && (enableA || enableB))
+      mod.walk([&](tt::hcugpu::BufferLoadOp load) {
+        tagFp8CacheStride(load, enableA, enableB);
+      });
   }
 };
 
