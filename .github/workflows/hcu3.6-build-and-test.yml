@@ -101,6 +101,9 @@ jobs:
           python3 -m pytest -s python/test/tle/unit/test_tle_masked_copy.py
           python3 -m pytest -s python/test/tle/unit/test_tle_gpu_slot.py
           python3 -m pytest -s python/test/tle/unit/test_tle_cumsum.py
+          python3 -m pytest -s python/test/tle/unit/test_tle_independent_index_layouts.py
+          python3 -m pytest -s python/test/tle/unit/test_tle_scalar_reduction_layout.py
+          python3 -m pytest -s python/test/tle/unit/test_tle_reduce_result_layout.py
           python3 -m pytest -s python/test/tle/unit/test_extract_tile_dynamic_index.py
           python3 -m pytest -s python/test/tle/unit/test_extract_tile_static_index.py
           python3 -m pytest -s python/test/tle/unit/test_insert_tile_dynamic_index.py
