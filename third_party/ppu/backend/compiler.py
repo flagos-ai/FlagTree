@@ -65,7 +65,7 @@ PPU_FLAGCX_CONTEXT_COUNT = 4
 # Bump when the TLE capability policy changes.  The gate runs after Triton's
 # compile-cache lookup, so this token must participate in HGGCOptions.hash()
 # or a kernel cached under an older policy would bypass the new gate.
-PPU_TLE_GATE_VERSION = 3
+PPU_TLE_GATE_VERSION = 4
 
 
 def _runtime_is_multi_node() -> bool:
@@ -100,6 +100,9 @@ def reject_unsupported_tle(mod, multi_node=None, num_warps=None, num_ctas=1, coo
             if space not in PPU_SUPPORTED_REMOTE_SPACES:
                 features.add(f"tle.remote(space={space!r})")
                 return
+            if not Distributed().is_available:
+                features.add(f"tle.remote(space={space!r}) (FlagCX disabled)")
+                return
             # Node space and device-space copy mode are transfer markers that
             # lower to fused remote_put/remote_get; direct device pointers do
             # not carry context_id/coop_kind.
@@ -108,8 +111,6 @@ def reject_unsupported_tle(mod, multi_node=None, num_warps=None, num_ctas=1, coo
             if is_transfer:
                 # BAREX has no remote atomic (iputSignal is NULL), so only
                 # plain GET/PUT are available.
-                if not Distributed().is_available:
-                    features.add(f"tle.remote(space={space!r}) (FlagCX disabled)")
                 if context_id is None or not 0 <= context_id < PPU_FLAGCX_CONTEXT_COUNT:
                     features.add(f"tle.remote(space={space!r}, context_id={context_id})")
                 # The fused copy is one contiguous range per call, which is
@@ -172,6 +173,8 @@ def reject_unsupported_tle(mod, multi_node=None, num_warps=None, num_ctas=1, coo
                     features.add(f"tle.distributed_barrier(context_id={context_id})")
             return
         if name == "tle.signal":
+            if not Distributed().is_available:
+                features.add("tle.signal (FlagCX disabled)")
             team_kind = op.get_int_attr("team_kind")
             if team_kind == 1:  # FlagCXTeamKind::INTER
                 features.add("tle.signal(space='inter')")
@@ -182,6 +185,8 @@ def reject_unsupported_tle(mod, multi_node=None, num_warps=None, num_ctas=1, coo
                 features.add(f"tle.signal(context_id={context_id})")
             return
         if name == "tle.signal_wait":
+            if not Distributed().is_available:
+                features.add("tle.signal_wait (FlagCX disabled)")
             context_id = op.get_int_attr("context_id")
             if context_id is not None and not 0 <= context_id < PPU_FLAGCX_CONTEXT_COUNT:
                 features.add(f"tle.signal_wait(context_id={context_id})")

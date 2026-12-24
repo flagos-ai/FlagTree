@@ -130,9 +130,10 @@ public:
 #ifdef __TLE__
 // Partial conversion target for the TLE lowering pre-pass on PPU.
 // PPU ships local_pointers, extract*, pack, extract_tile, insert_tile,
-// dsl_region and memdesc_alias. FlagCX rank/signal lowering and the
-// remote/node pointer patterns are registered when FLAGCX_ENABLED; WGMMA, TMA
-// and distributed_barrier remain NVIDIA-only until their PPU lowering exists.
+// dsl_region, memdesc_alias and distributed_barrier (grid/grid_axis and,
+// with FlagCX, space barriers). FlagCX rank/signal lowering and the
+// remote/node pointer patterns are registered when FLAGCX_ENABLED; WGMMA and
+// TMA remain NVIDIA-only until their PPU lowering exists.
 // RemotePointers/RemotePut/RemoteGet are kept legal here so the main
 // conversion can lower them together with their pointer producers.
 class TleLLVMConversionTarget : public ConversionTarget {
@@ -313,10 +314,11 @@ struct ConvertTritonGPUToLLVMPPU
       TleLLVMConversionTarget tleTarget(*context, typeConverter);
       RewritePatternSet tlePatterns(context);
       // local_pointers + Extract*/Pack/DSL-region/extract_tile/insert_tile
-      // + memdesc_alias. FlagCX rank/signal/barrier patterns are added when
-      // the build enables FlagCX. distributed_barrier and WGMMA/TMA remain
-      // unregistered: those ops never appear on PPU and a legalization failure
-      // is the right signal if a kernel does emit them.
+      // + memdesc_alias. Grid/grid_axis distributed barrier patterns are
+      // registered below; FlagCX rank/signal/space-barrier patterns are added
+      // when the build enables FlagCX. WGMMA/TMA remain unregistered: those
+      // ops never appear on PPU and a legalization failure is the right signal
+      // if a kernel does emit them.
       mlir::triton::tle::populateDSLRegionOpToLLVMPatterns(
           typeConverter, tlePatterns, benefit);
       mlir::triton::tle::populateExtractOpToLLVMPatterns(typeConverter,

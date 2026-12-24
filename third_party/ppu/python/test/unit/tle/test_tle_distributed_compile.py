@@ -138,8 +138,8 @@ def _remote_copy(buf, ctx: tl.constexpr, peer: tl.constexpr, N: tl.constexpr, SP
     tl.store(buf + 4 * N + offs, tl.load(remote + 3 * N + offs))
 
 
-@pytest.mark.parametrize(("space", "team_symbol"), [("device", "tle.remote_pointers"), ("node", "tle.remote_pointers")])
-def test_remote_copy_fuses_to_put_get(space, team_symbol):
+@pytest.mark.parametrize("space", ["device", "node"])
+def test_remote_copy_fuses_to_put_get(space):
     _require_sdk()
     compiled = _compile(
         _remote_copy,

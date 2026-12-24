@@ -9,7 +9,6 @@ caller-side synchronization following the TLE/FlagCX contract.
 """
 
 import os
-import sys
 import time
 
 WORLD_SIZE = int(os.environ.get("WORLD_SIZE", "0"))
