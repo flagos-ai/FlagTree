@@ -21,6 +21,7 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include "tle/dialect/include/Tools/FlagcxRange.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/IR/Builders.h"
@@ -1462,8 +1463,8 @@ LogicalResult RemotePointersOp::verify() {
     }
     if (!offsetTy.isSignlessInteger(64))
       return emitOpError() << "expects offset to be i64";
+    return flagcx::verifyPointer(*this, getOffset());
   }
-
   return success();
 }
 

@@ -11,8 +11,8 @@ export FLAGCX_P2P_DISABLE="${FLAGCX_P2P_DISABLE:-0}"
 export FLAGCX_VMM_ENABLE="${FLAGCX_VMM_ENABLE:-0}"
 export FLAGCX_IB_DISABLE="${FLAGCX_IB_DISABLE:-1}"
 
-# The kernels select mode="copy" explicitly.
-export FLAGCX_LOAD="${FLAGCX_LOAD:-OFF}"
+# Exercise direct access and explicit mode="copy" in the same process.
+export FLAGCX_LOAD=OFF
 
 exec python -m torch.distributed.run --standalone --nproc-per-node=2 \
-    "$script_dir/test_tle_remote_transfer.py"
+    "$script_dir/test_tle_remote_transfer.py" "$@"

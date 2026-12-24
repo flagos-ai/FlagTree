@@ -94,7 +94,7 @@ def _parse_src_arg(builder, src, index=0):
             # the lite-injected leading i64 args instead. Other backends still bake.
             from triton._flagtree_backend import FLAGTREE_BACKEND
             if FLAGTREE_BACKEND in ("mthreads", "musa", "mtgpu"):
-                if DistributedRtContext().is_lite_mode:
+                if builder.options.flagcx_lite:
                     return None
                 raise TypeError("On MUSA/mthreads, pass DistributedRtContext as "
                                 "tl.constexpr device_dptr only with FLAGTREE_LITE_DIST=1 "
@@ -1612,7 +1612,9 @@ def _create_remote_pointers_tensor(
     if not isinstance(space, str):
         space = tl._unwrap_if_constexpr(space)
     if space == "device":
-        dtype = dtype
+        dtype = tl._unwrap_if_constexpr(dtype)
+        if not isinstance(dtype, tl.dtype) or dtype.primitive_bitwidth < 8 or dtype.primitive_bitwidth % 8:
+            raise TypeError("device remote pointers require a byte-addressable scalar dtype")
     else:
         dtype = tensor.dtype.element_ty if dtype is None else dtype
 
@@ -1632,10 +1634,12 @@ def _create_remote_pointers_tensor(
     if space == "device":
         if offset is None:
             raise ValueError("device space remote pointers require an offset")
+        if isinstance(offset, int) and not 0 <= offset <= min(2**63 - 1, (2**64 - 1) // dtype.itemsize):
+            raise ValueError("device remote pointer offset is outside the FlagCX byte range")
         offset_tensor = offset if isinstance(offset, tl.tensor) else _semantic.to_tensor(offset)
         if not offset_tensor.dtype.is_int():
             raise TypeError(f"offset must be an integer scalar, got {offset_tensor.dtype}")
-        # flagcxGetIntraPointerC accepts a single int64_t offset, so only
+        # flagcxGetIntraPointerWithAccessC takes a single byte offset, so only
         # scalar offsets (shape == ()) are allowed. Non-scalar tensor offsets
         # are rejected here before reaching the C++ builder.
         if offset_tensor.shape != ():
@@ -1879,7 +1883,10 @@ def remote(
 
     Use pointer arithmetic for offsets in copy mode. For direct device
     pointer access, `offset` is the required remote-memory element offset and
-    may be a Python `int` or scalar integer `tl.tensor`.
+    must be a nonnegative Python `int` or scalar integer `tl.tensor`.
+    Direct access infers read/write permissions from pointer uses. The base
+    lookup can return null. Keep all active lanes inside the registered view,
+    including any offsets added after the lookup.
     The default space is cluster for GPU shared memory and device for
     Ascend SHMEM.
     """

@@ -20,7 +20,7 @@ from .driver import driver
 from . import _async_compile
 from .._utils import find_paths_if, get_iterable_path, type_canonicalisation_dict, is_namedtuple
 from .cache import get_cache_key
-from ._distributed import DistributedRtContext
+from ._distributed import lite_cache_key
 from triton._C.libtriton import get_cache_invalidating_env_vars, native_specialize_impl
 
 TRITON_MODULE = "triton.language"
@@ -760,7 +760,8 @@ class JitFunctionInfo:
 
 
 def compute_cache_key(kernel_key_cache, specialization, options, backend):
-    key = (tuple(specialization), str(options))
+    options_key = lite_cache_key(str(options))
+    key = (tuple(specialization), options_key)
     cache_key = kernel_key_cache.get(key, None)
     if cache_key is not None:
         return cache_key
@@ -779,7 +780,7 @@ def compute_cache_key(kernel_key_cache, specialization, options, backend):
         return obj
 
     keyed = backend.cache_key_specialization(specialization)
-    cache_key = str(replace_callables(keyed)) + str(options)
+    cache_key = str(replace_callables(keyed)) + options_key
     kernel_key_cache[key] = cache_key
     return cache_key
 
@@ -954,13 +955,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
                 kernel = kernel.result()
             # launch kernel
             launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
-            # flagtree tle distributed: Add dist_param to kernel.run
-            dist_param = []
-            ctx = DistributedRtContext()
-            if ctx.is_lite_mode:
-                dist_param += [ctx.comm_ptr, ctx.mem_ptr]
             kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata,
-                       launch_metadata, knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *dist_param,
+                       launch_metadata, knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook,
                        *bound_args.values())
         return kernel
 

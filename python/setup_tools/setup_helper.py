@@ -949,7 +949,7 @@ flagcx_wheel = PathFinder.find_spec("flagcx", sys.path)
 flagcx_backend = flagtree_backend or "nvidia"
 flagcx_source = os.environ.get("FLAGCX_SRC_DIR")
 if (flagcx_source and flagcx_backend in FLAGCX_SUPPORT_BACKENDS and enable_flagtree_third_party("flagcx")
-        and (flagcx_backend == "xpu" or (DIST_DEV_MODE and not flagcx_wheel))):
+        and (flagcx_backend != "enflame" or (DIST_DEV_MODE and not flagcx_wheel))):
     source = Path(flagcx_source).expanduser().resolve()
     if not (source / "bindings/ir/public_symbols.txt").is_file():
         raise FileNotFoundError(f"Invalid FLAGCX_SRC_DIR: {source}")

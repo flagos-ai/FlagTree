@@ -68,7 +68,7 @@ class TestDeviceSpaceRemote:
     def test_remote_lowers_to_flagcx_abi(self):
         llir = _compile_remote_read().asm["llir"]
         assert "iluvatar_tle." not in llir, llir
-        assert re.search(r"@flagcxGetIntraPointerC\(|flagcxGetIntraPointerC\.exit", llir), llir
+        assert re.search(r"@flagcxGetIntraPointerWithAccessC\(|flagcxGetIntraPointerWithAccessC\.exit", llir), llir
 
     # Same address space trap as the device barrier: a call whose pointer
     # address space disagrees with the linked definition makes corex

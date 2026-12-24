@@ -1,11 +1,11 @@
 """HCU FlagCX runtime discovery and device-library linking."""
 
-import functools
-import hashlib
 import json
 from pathlib import Path
 from triton.experimental._flagcx_config import (
     CudaFlagCXBackendAdapter,
+    extern_libs_hash as extern_libs_hash,
+    validate_link,
     Distributed as _Distributed,
     FlagcxRuntimeConfig as _FlagcxRuntimeConfig,
 )
@@ -47,25 +47,5 @@ def link_flagcx(llvm_mod, extern_libs, llvm, hcu, arch):
             if arch.split(":")[0] != metadata["arch"]:
                 raise RuntimeError(f"FlagCX bitcode targets {metadata['arch']}, but this kernel targets {arch}. "
                                    "Rebuild FlagTree with DEVICE_BITCODE_ARCH set to the kernel GPU architecture.")
+        validate_link("hcu", flagcx_rt_conf, path, llvm)
         llvm.link_extern_libs(llvm_mod, [path])
-
-
-@functools.lru_cache(maxsize=128)
-def _file_hash(filename, identity):
-    """Cache by file identity/version, so replacing bitcode invalidates it."""
-    digest = hashlib.sha256()
-    with open(filename, "rb") as file:
-        for block in iter(lambda: file.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def extern_libs_hash(extern_libs):
-    """Include bitcode contents in the kernel cache key, not just its path."""
-    result = []
-    for name, filename in sorted(extern_libs):
-        path = Path(filename).resolve()
-        stat = path.stat()
-        identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-        result.append((name, filename, _file_hash(str(path), identity)))
-    return tuple(result)

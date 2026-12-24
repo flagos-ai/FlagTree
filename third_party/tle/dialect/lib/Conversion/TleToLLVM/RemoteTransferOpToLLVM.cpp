@@ -23,7 +23,7 @@
 
 #include "tle/dialect/include/Conversion/TleToLLVM/RemoteTransferOpToLLVM.h"
 
-#include <optional>
+#include "tle/dialect/include/Conversion/TleToLLVM/FlagcxPointerToLLVM.h"
 
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -41,12 +41,12 @@ using namespace mlir::triton;
 
 enum class RemoteTransferKind { Put, Get };
 
-static LLVM::LLVMFuncOp getOrInsertTransfer(ModuleOp module, MLIRContext *ctx,
-                                            RemoteTransferKind kind) {
+static FailureOr<LLVM::LLVMFuncOp>
+getOrInsertTransfer(Operation *op, RemoteTransferKind kind,
+                    ConversionPatternRewriter &r) {
+  auto *ctx = r.getContext();
   const char *funcName =
       kind == RemoteTransferKind::Put ? "flagcxDevPut" : "flagcxDevGet";
-  if (auto func = module.lookupSymbol<LLVM::LLVMFuncOp>(funcName))
-    return func;
 
   auto voidTy = LLVM::LLVMVoidType::get(ctx);
   auto ptrTy = LLVM::LLVMPointerType::get(ctx);
@@ -55,21 +55,7 @@ static LLVM::LLVMFuncOp getOrInsertTransfer(ModuleOp module, MLIRContext *ctx,
   SmallVector<Type> argTypes{ptrTy, ptrTy, i64Ty, ptrTy, i64Ty, i64Ty,
                              i32Ty, i32Ty, i32Ty, i32Ty, i32Ty, i32Ty};
   auto funcTy = LLVM::LLVMFunctionType::get(voidTy, argTypes, false);
-  OpBuilder builder(module.getBodyRegion());
-  auto func =
-      builder.create<LLVM::LLVMFuncOp>(module.getLoc(), funcName, funcTy);
-  func.setLinkage(LLVM::Linkage::External);
-  return func;
-}
-
-static std::optional<int64_t> getConstantInt(Value value) {
-  auto constant = value.getDefiningOp<arith::ConstantOp>();
-  if (!constant)
-    return std::nullopt;
-  auto integer = dyn_cast<IntegerAttr>(constant.getValue());
-  if (!integer)
-    return std::nullopt;
-  return integer.getInt();
+  return flagcx::getOrDeclare(op, funcName, funcTy, r);
 }
 
 static LogicalResult
@@ -79,12 +65,7 @@ lowerRemoteTransfer(Location loc, Operation *op, Value srcHandle,
                     int32_t contextId, int64_t elemBytes,
                     tle::FlagCXTeamKind teamKind, tle::FlagCXCoopKind coopKind,
                     tle::MemoryOrder order, RemoteTransferKind kind,
-                    std::optional<int64_t> constantNelems,
                     ConversionPatternRewriter &rewriter) {
-  ModuleOp module = op->getParentOfType<ModuleOp>();
-  if (!module)
-    return rewriter.notifyMatchFailure(op, "expected a parent module");
-
   MLIRContext *ctx = rewriter.getContext();
   auto ptrTy = LLVM::LLVMPointerType::get(ctx);
   auto i32Ty = rewriter.getI32Type();
@@ -92,31 +73,52 @@ lowerRemoteTransfer(Location loc, Operation *op, Value srcHandle,
   Value srcMem = rewriter.create<LLVM::IntToPtrOp>(loc, ptrTy, srcHandle);
   Value comm = rewriter.create<LLVM::IntToPtrOp>(loc, ptrTy, commHandle);
 
-  Value srcByteOffset = srcOffset;
-  Value dstByteOffset = dstOffset;
-  Value byteCount = nelems;
-  if (elemBytes != 1) {
-    Value elemBytesValue =
-        rewriter.create<arith::ConstantIntOp>(loc, elemBytes, 64);
-    srcByteOffset =
-        rewriter.create<arith::MulIOp>(loc, srcOffset, elemBytesValue);
-    dstByteOffset =
-        rewriter.create<arith::MulIOp>(loc, dstOffset, elemBytesValue);
-    byteCount = rewriter.create<arith::MulIOp>(loc, nelems, elemBytesValue);
-  }
+  auto transfer = getOrInsertTransfer(op, kind, rewriter);
+  if (failed(transfer))
+    return failure();
 
-  if (!constantNelems) {
-    Value zero = rewriter.create<LLVM::ConstantOp>(
-        loc, rewriter.getI64Type(), rewriter.getI64IntegerAttr(0));
-    Value hasElements = rewriter.create<LLVM::ICmpOp>(
-        loc, LLVM::ICmpPredicate::sgt, nelems, zero);
-    rewriter.create<triton::AssertOp>(
-        loc, hasElements,
-        rewriter.getStringAttr(
-            "remote transfer requires nelems > 0; use an unmasked scalar "
-            "transfer, or with offsets = tl.arange(0, N), require 1 <= valid_n "
-            "<= N"));
+  // All participants use the same scalar range. Keep the call off the
+  // failure path even if a target's assertion handler returns.
+  auto i64Ty = rewriter.getI64Type();
+  Value zero = rewriter.create<LLVM::ConstantOp>(loc, i64Ty, 0);
+  Value valid = flagcx::fitsBytes(rewriter, loc, nelems, elemBytes);
+  // Subtract in elements to avoid both a wrapping end and a premature
+  // multiplication. If nelems exceeds capacity, valid is already false.
+  Value capacity = rewriter.create<LLVM::ConstantOp>(
+      loc, i64Ty, rewriter.getI64IntegerAttr(flagcx::transferLimit(elemBytes)));
+  Value remaining = rewriter.create<LLVM::SubOp>(loc, capacity, nelems);
+  for (Value offset : {srcOffset, dstOffset}) {
+    Value fits = rewriter.create<LLVM::ICmpOp>(
+        loc, LLVM::ICmpPredicate::ule, offset, remaining);
+    // At width one a negative i64 can pass the unsigned comparison.
+    if (elemBytes == 1) {
+      Value nonnegative = rewriter.create<LLVM::ICmpOp>(
+          loc, LLVM::ICmpPredicate::sge, offset, zero);
+      fits = rewriter.create<LLVM::AndOp>(loc, fits, nonnegative);
+    }
+    valid = rewriter.create<LLVM::AndOp>(loc, valid, fits);
   }
+  for (Value handle : {commHandle, srcHandle, dstHandle}) {
+    Value present = rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::ne,
+                                                  handle, zero);
+    valid = rewriter.create<LLVM::AndOp>(loc, valid, present);
+  }
+  Value positive = rewriter.create<LLVM::ICmpOp>(loc, LLVM::ICmpPredicate::sgt,
+                                                 nelems, zero);
+  valid = rewriter.create<LLVM::AndOp>(loc, valid, positive);
+  rewriter.create<triton::AssertOp>(
+      loc, valid,
+      rewriter.getStringAttr("remote transfer requires valid handles, nelems > "
+                             "0 and representable byte ranges"));
+  Block *start = rewriter.getInsertionBlock();
+  Block *end = rewriter.splitBlock(start, rewriter.getInsertionPoint());
+  Block *issue = rewriter.createBlock(end);
+  rewriter.setInsertionPointToEnd(start);
+  rewriter.create<LLVM::CondBrOp>(loc, valid, issue, end);
+  rewriter.setInsertionPointToStart(issue);
+  Value srcByteOffset = flagcx::toBytes(rewriter, loc, srcOffset, elemBytes);
+  Value dstByteOffset = flagcx::toBytes(rewriter, loc, dstOffset, elemBytes);
+  Value byteCount = flagcx::toBytes(rewriter, loc, nelems, elemBytes);
 
   auto makeI32 = [&](int32_t value) {
     return rewriter.create<LLVM::ConstantOp>(loc, i32Ty,
@@ -128,15 +130,16 @@ lowerRemoteTransfer(Location loc, Operation *op, Value srcHandle,
   Value scope = makeI32(static_cast<int32_t>(tle::SyncScope::SYSTEM));
   Value orderValue = makeI32(toFlagcxMemoryOrder(static_cast<int32_t>(order)));
 
-  LLVM::LLVMFuncOp transfer = getOrInsertTransfer(module, ctx, kind);
   bool isPut = kind == RemoteTransferKind::Put;
   rewriter.create<LLVM::CallOp>(
-      loc, TypeRange{}, FlatSymbolRefAttr::get(transfer),
+      loc, TypeRange{}, FlatSymbolRefAttr::get(*transfer),
       ValueRange{comm, isPut ? dstMem : srcMem,
                  isPut ? dstByteOffset : srcByteOffset, isPut ? srcMem : dstMem,
                  isPut ? srcByteOffset : dstByteOffset, byteCount,
                  teamKindValue, peer, contextIdValue, coopKindValue, scope,
                  orderValue});
+  rewriter.create<LLVM::BrOp>(loc, ValueRange{}, end);
+  rewriter.setInsertionPointToStart(end);
   return success();
 }
 
@@ -154,8 +157,7 @@ struct RemotePutOpConversion : public ConvertOpToLLVMPattern<tle::RemotePutOp> {
             adaptor.getSrcOffset(), adaptor.getDstOffset(), adaptor.getNelems(),
             static_cast<int32_t>(op.getContextIdAttr().getInt()),
             op.getElemBytesAttr().getInt(), op.getTeamKind(), op.getCoopKind(),
-            op.getOrder(), RemoteTransferKind::Put,
-            getConstantInt(op.getNelems()), rewriter)))
+            op.getOrder(), RemoteTransferKind::Put, rewriter)))
       return failure();
     rewriter.eraseOp(op);
     return success();
@@ -176,8 +178,7 @@ struct RemoteGetOpConversion : public ConvertOpToLLVMPattern<tle::RemoteGetOp> {
             adaptor.getSrcOffset(), adaptor.getDstOffset(), adaptor.getNelems(),
             static_cast<int32_t>(op.getContextIdAttr().getInt()),
             op.getElemBytesAttr().getInt(), op.getTeamKind(), op.getCoopKind(),
-            op.getOrder(), RemoteTransferKind::Get,
-            getConstantInt(op.getNelems()), rewriter)))
+            op.getOrder(), RemoteTransferKind::Get, rewriter)))
       return failure();
     rewriter.eraseOp(op);
     return success();

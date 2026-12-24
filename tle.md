@@ -533,6 +533,17 @@ By default, the device path accesses memory directly between GPUs within one nod
 
 Direct pointer access supports tiled and multidimensional `tl.load` and `tl.store`. The `offset` sets the base for subsequent global pointer arithmetic.
 
+TLE infers the requested access from how a direct pointer is used. On NVIDIA, MUSA and Iluvatar a load requests read-only access, a store requests write-only access, and mixed uses retain read-write access. Atomic operations still require backend support. XPU C2C pointers support stores and null checks only. The compiler rejects loads, atomics and uses it cannot prove are write-only on XPU.
+
+Use a nonnegative element offset. The compiler checks that the byte offset is representable. A missing peer mapping or an invalid dynamic offset can return a null base. Check the base with `tl.cast(ptr, tl.uint64) != 0` before using an optional mapping. An active direct load or store through a null base triggers a device assertion. The caller must keep the full access, including later pointer arithmetic and active vector lanes, inside the peer's registered view.
+
+Read a scalar from a peer on a backend that supports direct loads.
+
+```python
+src = tle.remote(ctx, shard_id=peer, space="device", dtype=tl.float32, offset=0)
+tl.store(out_ptr, tl.load(src))
+```
+
 Example (scatter a local input shard to a peer GPU in the same node):
 
 ```python
@@ -546,6 +557,8 @@ tl.store(scatter_ptrs, values, mask=scatter_row_mask & col_mask)
 ```
 
 On the NVIDIA backend, set `FLAGCX_LOAD=ON` or pass `mode="copy"` to compile a paired `tl.load` and `tl.store` in `space="device"` into an intra-node FlagCX put/get. Use a node-local rank for `shard_id` and add element offsets to the returned pointer. The copy follows the same contiguous-range and load/store pairing constraints as the node path below.
+
+On a pair of P2P-capable NVIDIA GPUs, run `bash python/test/tle/unit/test_tle_remote_transfer.sh` to check direct reads, writes and fused copies. Add `--benchmark` to time 8 KiB writes. For a WORLD Put with a signal and acknowledgement, launch `python/test/tle/unit/test_tle_remote_transfer.py --world` with `torchrun` on two nodes, one rank per node. This requires a FlagCX network backend with signal support.
 
 For both device paths, an integer `shard_id` is a node-local rank. A tuple is a coordinate in `scope`. For example, with `scope=tle.device_mesh({"device": 4})[2:4]` created on the host, `shard_id=(0,)` selects local rank 2, while `shard_id=0` still selects local rank 0.
 

@@ -33,6 +33,7 @@
 #include <cctype>
 
 #include "tle/dialect/include/IR/VerifyUtils.h"
+#include "tle/dialect/include/Tools/FlagcxRange.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include <iostream>
@@ -157,21 +158,27 @@ LogicalResult verifyRemoteTransfer(Operation *op, Value src, Value dstMem,
       coopKind != FlagCXCoopKind::BLOCK)
     return emitError() << "expects coop_kind to be THREAD, WARP, or BLOCK";
 
-  auto verifyNonNegativeConstant = [&](Value value,
-                                       StringRef name) -> LogicalResult {
-    if (std::optional<int64_t> constant = getConstantIntValue(value);
-        constant && *constant < 0)
-      return emitError() << "expects constant " << name << " to be >= 0";
-    return success();
-  };
-
+  if (auto rank = getConstantIntValue(peer); rank && *rank < 0)
+    return emitError() << "expects constant peer to be >= 0";
   if (std::optional<int64_t> constant = getConstantIntValue(nelems);
       constant && *constant <= 0)
     return emitError() << "expects constant nelems to be > 0";
 
-  if (failed(verifyNonNegativeConstant(peer, "peer")) ||
-      failed(verifyNonNegativeConstant(srcOffset, "src_offset")) ||
-      failed(verifyNonNegativeConstant(dstOffset, "dst_offset")))
+  const int64_t width = elemBytes.getInt();
+  if (failed(flagcx::verifyElementRange(op, nelems, "nelems", width)))
+    return failure();
+  auto count = getConstantIntValue(nelems);
+  auto verifyRange = [&](Value offset, StringRef name) -> LogicalResult {
+    if (failed(flagcx::verifyElementRange(op, offset, name, width)))
+      return failure();
+    auto start = getConstantIntValue(offset);
+    if (start && count && static_cast<uint64_t>(*start) >
+                              flagcx::transferLimit(width) - *count)
+      return emitError() << name << " plus nelems exceeds the FlagCX byte range";
+    return success();
+  };
+  if (failed(verifyRange(srcOffset, "src_offset")) ||
+      failed(verifyRange(dstOffset, "dst_offset")))
     return failure();
   return success();
 }

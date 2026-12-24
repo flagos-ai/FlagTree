@@ -25,6 +25,11 @@ compiler backend.
 """
 
 from contextlib import contextmanager
+from functools import lru_cache
+import hashlib
+import re
+import shutil
+import subprocess
 from importlib.machinery import PathFinder
 import os
 from pathlib import Path
@@ -37,8 +42,11 @@ class FlagcxRuntimeConfig:
     include_name = "include"
     flagcx_cache_dir = Path.home() / ".flagtree" / "flagcx"
     require_bitcode = True
+    allow_compile_only = False
     use_wheel = True
     use_cache = True
+    module_path_keys = ("FLAGCX_MODULE_PATH", )
+    override_keys = ("FLAGCX_BITCODE_PATH", "FLAGCX_LIB_PATH", "FLAGCX_INCLUDE_PATH")
 
     def __init__(self, backend_dir, path_order=0, *, require_wheel=False):
         self.backend_dir = Path(backend_dir)
@@ -49,34 +57,74 @@ class FlagcxRuntimeConfig:
         self.include_path = None
         self.flagcx_whl_path = None
         self.is_available = False
+        self.host_files_available = False
         keys = ("USE_FLAGCX", "USE_DIST", "USE_DISTRIBUTED", "USE_TLE_DIST", "USE_TLE_DISTRIBUTED")
         self.enabled = not any(os.environ.get(key, "ON").strip().lower() in ("off", "0", "false") for key in keys)
         if not self.enabled:
             return
 
-        module = os.environ.get("FLAGCX_MODULE_PATH")
+        module = next((os.environ[key] for key in self.module_path_keys if os.environ.get(key)), None)
         self.module_path = Path(module).expanduser() if module else None
-        if self.use_wheel and self.module_path is None:
+        local = bool(os.environ.get("FLAGCX_SRC_DIR"))
+        explicit = any(os.environ.get(key) for key in self.override_keys)
+        if self.use_wheel and not (self.module_path or local or explicit):
             self.flagcx_whl_path = self._get_flagcx_wheel_path()
-        # Release-mode discovery still honors paths explicitly selected by the user.
-        if require_wheel and self.flagcx_whl_path is None and self.module_path is None:
-            override_keys = ("FLAGCX_BITCODE_PATH", "FLAGCX_LIB_PATH", "FLAGCX_INCLUDE_PATH")
-            if not any(os.environ.get(key) for key in override_keys):
-                return
+        if require_wheel and not (self.flagcx_whl_path or self.module_path or local or explicit):
+            return
 
-        bitcode = self._get_bitcode_paths()
-        shared = self._get_shared_lib_paths()
-        includes = self._get_include_paths()
-        self.bitcode_path = bitcode[path_order] if bitcode else None
-        self.shared_lib_path = shared[path_order] if shared else None
-        self.include_path = includes[path_order] if includes else None
-        complete = bool(self.shared_lib_path and self.include_path and (self.bitcode_path or not self.require_bitcode))
-        if self.module_path is not None and not complete:
-            required = f"{self.shared_name} and {self.include_name}/"
-            if self.require_bitcode:
-                required = f"{self.bt_name}, " + required
-            raise RuntimeError(f"Incomplete FlagCX bundle: {self.module_path}. Expected {required}.")
-        self.is_available = complete and (self.backend_dir / "flagcx_wrapper.py").is_file()
+        language = self.triton_path / "experimental" / "tle" / "language"
+        installed = (self.backend_dir / "lib" / self.bt_name, self.triton_path / "_C" / self.shared_name,
+                     language / self.include_name)
+        bundles = [installed]
+        if self.flagcx_whl_path:
+            bundles = [self._bundle_at(self.flagcx_whl_path)]
+        elif self.use_cache and not local:
+            bundles.append(self._bundle_at(self.flagcx_cache_dir))
+        self._select_bundle(bundles, path_order, self.backend_dir / "flagcx_wrapper.py")
+
+    def _bundle_at(self, root):
+        lib = root / "lib" if (root / "lib").is_dir() else root
+        inc = root / self.include_name
+        return lib / self.bt_name, lib / self.shared_name, inc if inc.is_dir() else lib / self.include_name
+
+    def _select_bundle(self, bundles, path_order, wrapper):
+        # Resolve a whole installation. A single override may still use its
+        # siblings, but never borrow missing components from another install.
+        overrides = {}
+        for i, key in enumerate(self.override_keys):
+            if value := os.environ.get(key):
+                path = Path(value).expanduser()
+                if i == 1 and path.is_dir():
+                    path /= self.shared_name
+                if not (path.is_dir() if i == 2 else path.is_file()):
+                    raise FileNotFoundError(f"{key} points to a missing FlagCX artifact: {path}")
+                overrides[i] = path
+        if self.module_path or overrides:
+            root = self.module_path or next(iter(overrides.values())).parent
+            if not self.module_path and root.name == "lib":
+                root = root.parent
+            paths = list(self._bundle_at(root))
+            for idx, path in overrides.items():
+                paths[idx] = path
+            bundles = [paths]
+
+        candidates = [tuple(p.resolve() if (p.is_dir() if i == 2 else p.is_file()) else None
+                            for i, p in enumerate(paths)) for paths in bundles]
+        complete = [paths for paths in candidates if paths[1] and paths[2] and (paths[0] or not self.require_bitcode)]
+        if self.module_path and not complete:
+            # A device-only prefix can provide bitcode and matching headers
+            # without enabling the host runtime or falling back to a wheel.
+            bitcode, _, headers = candidates[0]
+            if not (self.allow_compile_only and bitcode and headers):
+                missing = [str(p) for p, found in zip(bundles[0], candidates[0]) if not found]
+                raise RuntimeError(f"Incomplete FlagCX bundle at {self.module_path}, missing {', '.join(missing)}")
+        selected = complete or [paths for paths in candidates if any(paths)]
+        if not 0 <= path_order < len(selected):
+            return
+        self.bitcode_path, self.shared_lib_path, self.include_path = selected[path_order]
+        self.wrapper_path = wrapper
+        self.host_files_available = bool(self.shared_lib_path and self.include_path and wrapper.is_file())
+        self.is_available = bool(complete) and self.host_files_available
 
     def _get_flagcx_wheel_path(self):
         spec = PathFinder.find_spec("flagcx", sys.path)
@@ -85,37 +133,119 @@ class FlagcxRuntimeConfig:
     def get_needed_package(self):
         return (self.bt_name, self.shared_name, self.include_name)
 
-    def _get_paths(self, key, name, installed, *, directory=False):
-        override = os.environ.get(key)
-        if override:
-            path = Path(override).expanduser()
-            exists = path.is_dir() if directory else path.is_file()
-            if not exists:
-                kind = "directory" if directory else "file"
-                raise RuntimeError(f"{key} does not point to an existing {kind}: {path}")
-            return [path.resolve()]
 
-        if self.module_path is not None:
-            paths = [self.module_path / name]
+def expected_signatures(backend):
+    ptr = "ptr addrspace(1)" if backend in ("iluvatar", "xpu") else "ptr"
+    yield "flagcxGetIntraPointerWithAccessC", ptr, (ptr, "i64", "i32", "i32")
+    for kind in ("Arrive", "Wait", "Sync"):
+        if backend in ("iluvatar", "xpu"):
+            yield f"flagcxIntraBarrier{kind}S", "void", (ptr, "i32", "i32", "i1", "i32")
         else:
-            paths = []
-            if self.flagcx_whl_path is not None:
-                paths.append(self.flagcx_whl_path / "lib" / name)
-            paths.append(installed)
-            if self.use_cache:
-                paths.append(self.flagcx_cache_dir / name)
-        return [path.resolve() for path in paths if (path.is_dir() if directory else path.is_file())]
+            yield f"flagcxDevBarrier{kind}", "void", (ptr, ) + ("i32", ) * 6
+    if backend in ("nvidia", "mthreads", "hcu"):
+        for kind in ("Put", "Get"):
+            yield f"flagcxDev{kind}", "void", (ptr, ptr, "i64", ptr, "i64", "i64") + ("i32", ) * 6
+    if backend != "iluvatar":
+        yield "flagcxDevSignalInc", "void", (ptr, ) + ("i32", ) * 6
+        for kind in ("Signal", "Counter"):
+            yield f"flagcxDevWait{kind}", "void", (ptr, "i32", "i64", "i32", "i32", "i32", "i32")
 
-    def _get_bitcode_paths(self):
-        return self._get_paths("FLAGCX_BITCODE_PATH", self.bt_name, self.backend_dir / "lib" / self.bt_name)
 
-    def _get_shared_lib_paths(self):
-        return self._get_paths("FLAGCX_LIB_PATH", self.shared_name, self.triton_path / "_C" / self.shared_name)
+def check_definition(ir, symbol, result, args):
+    params = r"((?:[^()\n]|\([^()\n]*\))*)"
+    external = r"^define\b(?!.*\b(?:internal|private|available_externally)\b)"
+    result_type = r"(ptr(?: addrspace\(\d+\))?|void|i32)"
+    match = re.search(rf"{external}[^\n]*?\b{result_type} @{symbol}\({params}\) [^\n]*\{{", ir, re.M)
+    if not match:
+        raise ValueError(f"missing FlagCX definition for {symbol}")
+    types = [re.match(r"ptr(?: addrspace\(\d+\))?|i\d+\b", p.strip()) for p in match[2].split(",")]
+    if match[1] != result or tuple(m[0] if m else None for m in types) != args:
+        raise ValueError(f"incompatible definition for {symbol}, expected {result}({', '.join(args)})")
 
-    def _get_include_paths(self):
-        return self._get_paths("FLAGCX_INCLUDE_PATH", self.include_name,
-                               self.triton_path / "experimental" / "tle" / "language" / self.include_name,
-                               directory=True)
+
+def check_enums(header):
+    # Different releases used the same IR ABI number with different values.
+    expected = {f"FLAGCX_MEMORY_ORDER_{name}": i
+                for i, name in enumerate(("WEAK", "RELAXED", "ACQUIRE", "RELEASE", "ACQ_REL"))}
+    expected.update({f"flagcxDevPeerAccess{name}": i for i, name in enumerate(("ReadWrite", "WriteOnly", "ReadOnly"))})
+    values = dict(re.findall(r"^\s*(\w+)\s*=\s*(\d+)\s*,", header, re.M))
+    for name, number in expected.items():
+        if values.get(name) != str(number):
+            raise ValueError(f"expected {name}={number}, got {values.get(name, 'missing')}")
+
+
+def _identity(path):
+    stat = path.stat()
+    return path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=128)
+def _file_hash(identity):
+    digest = hashlib.sha256()
+    with identity[0].open("rb") as file:
+        for block in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def file_hash(path):
+    """Invalidate the digest when bitcode is rebuilt at the same path."""
+    return _file_hash(_identity(Path(path).resolve()))
+
+
+def extern_libs_hash(extern_libs):
+    return tuple((name, filename, file_hash(filename)) for name, filename in sorted(extern_libs))
+
+
+@lru_cache(maxsize=16)
+def _validate_bundle(backend, bitcode, header, tool, check_device, read_types):
+    check_enums(header[0].read_text())
+    if backend == "xpu" and not check_device:
+        # The XPU LLVM 19 linker validates the definitions in its linked IR.
+        return
+    if read_types:
+        types = read_types(str(bitcode[0]))
+        for symbol, result, args in expected_signatures(backend):
+            expected = f"{result} ({', '.join(args)})"
+            if types.get(symbol) != expected:
+                raise ValueError(f"expected {symbol} {expected}, got {types.get(symbol, 'missing')}")
+        return
+    if not tool:
+        raise ValueError("set FLAGCX_LLVM_DIS to the backend's llvm-dis")
+    ir = subprocess.check_output([tool, str(bitcode[0]), "-o", "-"], text=True)
+    for signature in expected_signatures(backend):
+        check_definition(ir, *signature)
+
+
+def validate_bundle(backend, bitcode, include, *, check_device=False, read_types=None):
+    """Validate only on a FlagCX link. Do not load torch or a device at import time."""
+    path = Path(bitcode).resolve()
+    include = Path(include) if include else path.parent.parent / "include"
+    header = include / "flagcx_device_enums.h"
+    tool = os.getenv("FLAGCX_LLVM_DIS")
+    if not tool and os.getenv("LLVM_SYSPATH"):
+        tool = shutil.which(str(Path(os.environ["LLVM_SYSPATH"]) / "bin/llvm-dis"))
+    try:
+        _validate_bundle(backend, _identity(path), _identity(header), tool or shutil.which("llvm-dis"),
+                         check_device, read_types)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(f"Incompatible FlagCX bundle for {backend} ({path}, {header}): {exc}. "
+                           "Rebuild from compatible FLAGCX_SRC_DIR or select a matching FLAGCX_MODULE_PATH.") from exc
+
+
+def validate_link(backend, config, path, llvm=None):
+    selected = config.bitcode_path and Path(path).resolve() == config.bitcode_path
+    include = config.include_path if selected else None
+    if selected and config.is_available:
+        root = config.module_path or getattr(config, "flagcx_whl_path", None)
+        if root:
+            api = root / "api.py"
+            if not api.is_file():
+                api = root / "flagcx_wrapper.py"
+            if api.is_file() and file_hash(api) != file_hash(config.wrapper_path):
+                raise RuntimeError(f"FlagCX Python wrapper {config.wrapper_path} does not match {api}. "
+                                   "Rebuild FlagTree with the selected FlagCX installation.")
+    validate_bundle(backend, path, include, read_types=getattr(llvm, "get_defined_function_types", None))
 
 
 class FlagCXBackendAdapter:

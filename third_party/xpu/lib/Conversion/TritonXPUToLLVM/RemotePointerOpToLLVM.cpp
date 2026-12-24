@@ -1,3 +1,4 @@
+#include "tle/dialect/include/Conversion/TleToLLVM/FlagcxPointerToLLVM.h"
 #include "PatternTritonXPUOpToLLVM.h"
 #include "triton/Conversion/TritonXPUToLLVM/FlagCxOpToLLVM/FlagcxUtils.h"
 
@@ -18,21 +19,16 @@ struct RemotePointerConversion
   LogicalResult
   matchAndRewrite(triton::xpu::RemotePointerOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto loc = op.getLoc();
     if (getTypeConverter()->convertType(op.getType()) !=
         getFlagcxGlobalPtrType(rewriter.getContext()))
       return op.emitOpError(
           "remote pointer must use XPU global address space 1");
-    Value elementBytes = rewriter.create<LLVM::ConstantOp>(
-        loc, rewriter.getI64Type(),
-        rewriter.getI64IntegerAttr(op.getElementBytes()));
-    Value byteOffset =
-        rewriter.create<LLVM::MulOp>(loc, adaptor.getOffset(), elementBytes);
-    auto call = triton::xpu::getIntraPointerFuncCall(
-        op, rewriter, adaptor.getMemory(), byteOffset, adaptor.getPeer());
-    if (failed(call))
+    auto ptr = triton::flagcx::lowerPointer(
+        op, adaptor.getMemory(), adaptor.getOffset(), adaptor.getPeer(),
+        /*abiSpace=*/1, rewriter, /*signedOffset=*/true);
+    if (failed(ptr))
       return failure();
-    rewriter.replaceOp(op, call->getResult());
+    rewriter.replaceOp(op, *ptr);
     return success();
   }
 };

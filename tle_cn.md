@@ -514,6 +514,17 @@ device 路径默认通过 FlagCX 注册窗口（对称内存）直接访问同�
 
 默认的直接指针访问支持 tiled / 多维 `tl.load` 和 `tl.store`。`offset` 固定偏移基准，之后的指针运算按普通全局指针处理。
 
+TLE 根据直接指针的用途推导访问权限。NVIDIA、MUSA 和 Iluvatar 上，仅读取时请求只读权限，仅写入时请求只写权限，混合使用时保留读写权限。原子操作仍需后端支持。XPU C2C 指针仅支持写入和判空。编译器会拒绝读取、原子操作以及无法证明属于只写的用途。
+
+`offset` 是非负元素偏移。编译器会检查换算后的字节偏移能否表示。对端缺少映射或动态偏移无效时，返回的基址可能为空。映射可选时，可以先用 `tl.cast(ptr, tl.uint64) != 0` 判空。有效通道通过空基址读写时会触发设备端断言。调用方需要保证后续指针运算和向量中所有有效通道的访问均位于对端注册视图内。
+
+在支持直接读取的后端上，可以用以下方式读取对端的一个标量。
+
+```python
+src = tle.remote(ctx, shard_id=peer, space="device", dtype=tl.float32, offset=0)
+tl.store(out_ptr, tl.load(src))
+```
+
 示例（把本地输入分片 scatter 到节点内对端 GPU）：
 
 ```python
@@ -527,6 +538,8 @@ tl.store(scatter_ptrs, values, mask=scatter_row_mask & col_mask)
 ```
 
 在 NVIDIA 后端，设置 `FLAGCX_LOAD=ON` 或显式传入 `mode="copy"`，可将 `space="device"` 上配对的 `tl.load` / `tl.store` 编译为节点内 FlagCX put/get。`shard_id` 使用节点内 rank，元素偏移加在返回的指针上。拷贝遵循下文 node 路径的连续区间和 load/store 配对约束。
+
+在两张支持 P2P 的 NVIDIA GPU 上，运行 `bash python/test/tle/unit/test_tle_remote_transfer.sh` 验证直接读写与融合拷贝。加上 `--benchmark` 可对比 8 KiB 写入耗时。跨节点测试需要支持信号的 FlagCX 网络后端。使用 `torchrun` 在两个节点上各启动一个进程，执行 `python/test/tle/unit/test_tle_remote_transfer.py --world`，验证 WORLD Put、信号通知和接收端确认。
 
 两条 device 路径都将整数 `shard_id` 解释为节点内 rank，将元组解释为 `scope` 中的坐标。例如，在主机端创建 `scope = tle.device_mesh({"device": 4})[2:4]` 后，`shard_id=(0,)` 对应节点内 rank 2，`shard_id=0` 仍对应节点内 rank 0。
 

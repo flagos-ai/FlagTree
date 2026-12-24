@@ -11,7 +11,7 @@ from triton.backends.mthreads._musa_arch import musa_capability_from_arch, musa_
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import DriverBase
 from triton.runtime import _allocation
-from triton.runtime._distributed import DistributedRtContext
+from triton.runtime._distributed import lite_launch_args
 from triton.runtime.build import compile_module_from_src
 
 dirname = os.path.dirname(os.path.realpath(__file__))
@@ -827,12 +827,9 @@ class MusaLauncher(object):
         self.metadata = metadata
         self._debug_enabled = bool(getattr(metadata, "debug_launch_hidden_arg", False))
 
-        # flagtree tle distributed: match nvidia/iluvatar/enflame lite injection.
-        # add_params_for_distribution prepends two i64 params; jit.run supplies
-        # [ctx.comm_ptr, ctx.mem_ptr] (create_dist_tensor swap => mem, then comm).
-        # user_arg_count is recorded above, before this prepend, so debugger
-        # slices stay on the bound user args.
-        if DistributedRtContext().is_lite_mode:
+        self._lite_constants = None
+        if getattr(metadata, "flagcx_implicit_args", False):
+            self._lite_constants = tuple(getattr(src, "constants", {}).values())
             ordered_types = [signature[key] for key in sorted(signature.keys())]
             signature = {i: ty for i, ty in enumerate(["*i64", "*i64"] + ordered_types)}
 
@@ -1044,6 +1041,10 @@ class MusaLauncher(object):
 
     # FlagPrism: append the debugger hidden argument through one launch wrapper.
     def __call__(self, *args, **kwargs):
+        # Both JIT and compiled[grid] enter here with the original user args.
+        if self._lite_constants is not None:
+            handles = lite_launch_args(args[9:], self._lite_constants)
+            args = (*args[:9], *handles, *args[9:])
 
         def launch(hidden_args=()):
             if not self._needs_runtime_expansion:

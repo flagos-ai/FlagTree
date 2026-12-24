@@ -21,6 +21,7 @@ from .driver import driver
 from . import _async_compile
 from .._utils import find_paths_if, get_iterable_path, type_canonicalisation_dict, is_namedtuple
 from .cache import get_cache_key
+from ._distributed import lite_cache_key
 from triton._C.libtriton import get_cache_invalidating_env_vars, native_specialize_impl, ir
 
 TRITON_MODULE = "triton.language"
@@ -604,7 +605,8 @@ class JitFunctionInfo:
 
 
 def compute_cache_key(kernel_key_cache, specialization, options):
-    key = (tuple(specialization), str(options))
+    options_key = lite_cache_key(str(options))
+    key = (tuple(specialization), options_key)
     cache_key = kernel_key_cache.get(key, None)
     if cache_key is not None:
         return cache_key
@@ -622,7 +624,7 @@ def compute_cache_key(kernel_key_cache, specialization, options):
             return obj.cache_key
         return obj
 
-    cache_key = str(replace_callables(specialization)) + str(options)
+    cache_key = str(replace_callables(specialization)) + options_key
     kernel_key_cache[key] = cache_key
     return cache_key
 
@@ -804,20 +806,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
             grid_2 = grid[2] if grid_size > 2 else 1
             # launch kernel
             launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
-            # flagtree tle distributed: prepend lite [comm_ptr, mem_ptr] to launch.
-            from triton.runtime._distributed import DistributedRtContext
-            dist_param = []
-            ctx = DistributedRtContext()
-            if ctx.is_lite_mode:
-                # Prefer the live context from bound constexpr args; a fresh
-                # DistributedRtContext() only reflects the class-level lite flag.
-                live = next((v for v in bound_args.values() if isinstance(v, DistributedRtContext)), None)
-                if live is not None:
-                    dist_param += [live.comm_ptr, live.mem_ptr]
-                else:
-                    dist_param += [ctx.comm_ptr, ctx.mem_ptr]
             kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata,
-                       launch_metadata, knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *dist_param,
+                       launch_metadata, knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook,
                        *bound_args.values())
         return kernel
 

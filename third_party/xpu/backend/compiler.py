@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import functools
 from typing import Tuple, Optional
 import hashlib
+from triton.experimental._flagcx_config import file_hash
 from pathlib import Path
 
 # The desensitized LLVM 19 package ships no `opt`; the read-in step is
@@ -82,12 +83,6 @@ def parse_floating_range_string(range_str: str) -> Optional[Tuple[Optional[float
         start_val = None
 
     return start_val, end_val
-
-
-@functools.lru_cache(None)
-def file_hash(path):
-    with open(path, "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()
 
 
 # Flags handed to the staged LLVM 19 llc by this backend.  Single source of

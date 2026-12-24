@@ -10,7 +10,7 @@ from triton.runtime.build import compile_module_from_src
 from triton.runtime import _allocation
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import GPUDriver
-from triton.runtime._distributed import DistributedRtContext
+from triton.runtime._distributed import lite_launch_args
 
 dirname = os.path.dirname(os.path.realpath(__file__))
 include_dirs = [os.path.join(knobs.iluvatar.libcuda_path, "include")]
@@ -217,10 +217,6 @@ def make_launcher(constants, signature, tensordesc_meta):
     flat_signature = []
     for sig in signature.values():
         _flatten_signature(sig, flat_signature)
-    # flagtree tle distributed
-    if DistributedRtContext().is_lite_mode:
-        flat_signature.insert(0, "*i64")  # flagcx_dev_comm_ptr
-        flat_signature.insert(1, "*i64")  # flagcx_dev_comm_ptr
     signature = {i: s for i, s in enumerate(flat_signature)}
     args_list = ', ' + ', '.join(f"&_arg{i}" for i, ty in signature.items()) if len(signature) > 0 else ''
     # Record the end of regular arguments;
@@ -704,6 +700,12 @@ class CorexLauncher(object):
         self.metadata = metadata
         if bool(getattr(metadata, "debug_launch_hidden_arg", False)):
             signature[len(signature)] = "*i8"
+        # Include memory and comm before building both the PyArg format and
+        # the tensor descriptor indices. Neither is a user argument.
+        self._lite_constants = None
+        if getattr(metadata, "flagcx_implicit_args", False):
+            self._lite_constants = tuple(getattr(src, "constants", {}).values())
+            signature = dict(enumerate(("*i64", "*i64", *signature.values())))
         tensordesc_meta = getattr(metadata, "tensordesc_meta", None)
         src = make_launcher(constants, signature, tensordesc_meta)
         mod = compile_module_from_src(
@@ -724,6 +726,10 @@ class CorexLauncher(object):
         self.launch_pdl = metadata.launch_pdl
 
     def __call__(self, gridX, gridY, gridZ, stream, function, *args):
+        # Both JIT and compiled[grid] enter here with the original user args.
+        if self._lite_constants is not None:
+            handles = lite_launch_args(args[4:], self._lite_constants)
+            args = (*args[:4], *handles, *args[4:])
 
         def allocate_scratch(size, align, allocator):
             if size > 0:

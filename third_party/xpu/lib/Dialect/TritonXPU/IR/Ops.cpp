@@ -1,3 +1,4 @@
+#include "tle/dialect/include/Tools/FlagcxRange.h"
 #include "triton/Dialect/TritonXPU/IR/Dialect.h"
 #include "llvm/ADT/STLExtras.h"
 
@@ -388,7 +389,8 @@ LogicalResult RemotePointerOp::verify() {
       getElementBytesAttr().getInt() != bitWidth / 8)
     return emitOpError(
         "elementBytes must match the byte-addressable result pointee");
-  return success();
+  return flagcx::verifyElementRange(*this, getOffset(), "offset", bitWidth / 8,
+                                    /*signedOffset=*/true);
 }
 
 } // namespace xpu

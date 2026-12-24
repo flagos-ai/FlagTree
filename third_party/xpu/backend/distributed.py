@@ -4,12 +4,10 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
-from importlib.machinery import PathFinder
 from pathlib import Path
 
-from triton.experimental._flagcx_config import CudaFlagCXBackendAdapter
+from triton.experimental._flagcx_config import CudaFlagCXBackendAdapter, FlagcxRuntimeConfig as _FlagcxRuntimeConfig
 
 
 class XpuFlagCXBackendAdapter(CudaFlagCXBackendAdapter):
@@ -47,10 +45,7 @@ def find_xshmem_device_lib():
     return archive
 
 
-class FlagcxRuntimeConfig:
-    bt_name = "libflagcx_device.bc"
-    shared_name = "libflagcx.so"
-    include_name = "include"
+class FlagcxRuntimeConfig(_FlagcxRuntimeConfig):
 
     def __init__(self, path_order=0):
         self.bitcode_path = None
@@ -63,8 +58,8 @@ class FlagcxRuntimeConfig:
             return
 
         module_dir = os.environ.get("FLAGCX_MODULE_PATH")
-        module_dir = Path(module_dir).expanduser() if module_dir else None
-        wheel_dir = self._get_flagcx_wheel_path()
+        self.module_path = Path(module_dir).expanduser() if module_dir else None
+        wheel_dir = None if os.getenv("FLAGCX_SRC_DIR") else self._get_flagcx_wheel_path()
         cache_dir = _xpu_cache_dir()
         lib_dir = cache_dir / "lib"
         legacy_cache_dir = cache_dir.parent / "flagcx" / "xpu"
@@ -73,42 +68,14 @@ class FlagcxRuntimeConfig:
         triton_dir = source_triton_dir if source_triton_dir.is_dir() else backend_dir.parent.parent
         language_dir = triton_dir / "experimental" / "tle" / "language"
 
-        def find_artifact(key, name, package_path, *, directory=False):
-            value = os.environ.get(key)
-            override = Path(value).expanduser() if value else None
-            if key == "FLAGCX_LIB_PATH" and override and override.is_dir():
-                override /= name
-            exists = Path.is_dir if directory else Path.is_file
-            if override is not None and not exists(override):
-                raise FileNotFoundError(f"{key} points to a missing XPU FlagCX artifact: {override}")
-            candidates = (
-                override,
-                module_dir / name if module_dir else None,
-                package_path,
-                lib_dir / name,
-                wheel_dir / "lib" / name if wheel_dir else None,
-                legacy_cache_dir / name,
-            )
-            paths = [path for path in candidates if path is not None and exists(path)]
-            return paths[path_order] if path_order < len(paths) else None
-
-        self.bitcode_path = find_artifact("FLAGCX_BITCODE_PATH", self.bt_name, backend_dir / "lib" / self.bt_name)
-        self.shared_lib_path = find_artifact("FLAGCX_LIB_PATH", self.shared_name,
-                                             backend_dir / "lib" / self.shared_name)
-        self.include_path = find_artifact("FLAGCX_INCLUDE_PATH", self.include_name, language_dir / self.include_name,
-                                          directory=True)
-        # Importing the TLE package here would recurse into this runtime config.
-        self.host_files_available = bool(self.shared_lib_path and self.include_path
-                                         and (language_dir / "flagcx_wrapper.py").is_file())
-        self.is_available = bool(self.bitcode_path and self.host_files_available)
-
-    @staticmethod
-    def _get_flagcx_wheel_path():
-        spec = PathFinder.find_spec("flagcx", sys.path)
-        return Path(spec.origin).parent if spec and spec.origin else None
-
-    def get_needed_package(self):
-        return (self.bt_name, self.shared_name, self.include_name)
+        bundles = [(backend_dir / "lib" / self.bt_name, backend_dir / "lib" / self.shared_name,
+                    language_dir / self.include_name)]
+        if not os.getenv("FLAGCX_SRC_DIR"):
+            bundles.append(self._bundle_at(lib_dir))
+            if wheel_dir:
+                bundles.append(self._bundle_at(wheel_dir))
+            bundles.append(self._bundle_at(legacy_cache_dir))
+        self._select_bundle(bundles, path_order, language_dir / "flagcx_wrapper.py")
 
 
 flagcx_rt_conf = FlagcxRuntimeConfig()
@@ -170,6 +137,8 @@ def link_flagcx_device_ir(kernel_ir: str, bitcode_path: str) -> str:
                              env=llvm19_toolchain.llvm19_env("xpu"), check=True).stdout
     if not re.search(r"\bversion 19(?:\.|\b)", version):
         raise RuntimeError(f"XPU FlagCX requires llvm-link version 19, got: {version.splitlines()[0]}")
+    from triton.experimental._flagcx_config import expected_signatures, validate_link
+    validate_link("xpu", flagcx_rt_conf, bitcode_path)
     with tempfile.TemporaryDirectory(prefix="xpu_flagcx_") as directory:
         source = Path(directory) / "kernel.ll"
         linked = Path(directory) / "linked.ll"
@@ -183,17 +152,11 @@ def link_flagcx_device_ir(kernel_ir: str, bitcode_path: str) -> str:
             "flagcxDevCommGetIntraRank": ("i32", ("ptr addrspace(1)", )),
             "flagcxDevCommGetIntraSize": ("i32", ("ptr addrspace(1)", )),
             "flagcxGetIntraPointerC": ("ptr addrspace(1)", ("ptr addrspace(1)", "i64", "i32")),
-            "flagcxGetIntraPointerWithAccessC": ("ptr addrspace(1)", ("ptr addrspace(1)", "i64", "i32", "i32")),
-            "flagcxIntraBarrierArriveS": ("void", ("ptr addrspace(1)", "i32", "i32", "i1", "i32")),
-            "flagcxIntraBarrierWaitS": ("void", ("ptr addrspace(1)", "i32", "i32", "i1", "i32")),
-            "flagcxIntraBarrierSyncS": ("void", ("ptr addrspace(1)", "i32", "i32", "i1", "i32")),
             "flagcxDevInit": ("void", ("ptr addrspace(1)", "ptr")),
-            "flagcxDevSignalInc": ("void", ("ptr addrspace(1)", "i32", "i32", "i32", "i32", "i32", "i32")),
             "flagcxDevSignalAdd": ("void", ("ptr addrspace(1)", "i32", "i32", "i32", "i64", "i32", "i32", "i32")),
-            "flagcxDevWaitSignal": ("void", ("ptr addrspace(1)", "i32", "i64", "i32", "i32", "i32", "i32")),
             "flagcxDevWaitSignalMeetShadow": ("void", ("ptr addrspace(1)", "i32", "i32", "i32", "i32", "i32")),
-            "flagcxDevWaitCounter": ("void", ("ptr addrspace(1)", "i32", "i64", "i32", "i32", "i32", "i32")),
         }
+        signatures.update((name, (result, args)) for name, result, args in expected_signatures("xpu"))
         symbols = set(re.findall(r"@(flagcx[A-Za-z0-9_.$]+)\s*\(", kernel_ir))
         for symbol in sorted(signatures.keys() & symbols):
             expected_return, expected_params = signatures[symbol]

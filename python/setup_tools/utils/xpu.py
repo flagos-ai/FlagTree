@@ -163,7 +163,9 @@ class XPUFlagCXRegistrar(FlagCXRegistrar):
                                        env=self._build_env(sdk_path, ccl_path)).stdout
         if not re.search(r"\bversion 19(?:\.|\b)", clang_version):
             raise RuntimeError(f"XPU FlagCX device IR requires XTDK LLVM 19 clang: {clang_path}")
-        build_args = [f"BUILDDIR={build_dir}", f"DEVICE_HOME={sdk_path}", f"CCL_HOME={ccl_path}"]
+        build_args = [
+            "DEVICE_API_BACKEND=shmem", f"BUILDDIR={build_dir}", f"DEVICE_HOME={sdk_path}", f"CCL_HOME={ccl_path}"
+        ]
         xtdk_home = llvm_bin.parent
         device_cmd = [
             "make", "-C",
@@ -172,7 +174,7 @@ class XPUFlagCXRegistrar(FlagCXRegistrar):
         ]
         sdk_rpath = f"LINKER_FLAGS=-Wl,-rpath,{sdk_path / 'so'}"
         host_cmd = [
-            "make", "USE_KUNLUNXIN=1", "USE_SHMEM=1", "COMPILE_KERNEL=0", f"XTDK_HOME={xtdk_home}", sdk_rpath,
+            "make", "USE_KUNLUNXIN=1", "COMPILE_KERNEL=0", f"XTDK_HOME={xtdk_home}", sdk_rpath,
             *build_args, "-j",
             os.environ.get("MAX_JOBS") or str(os.cpu_count() or 1)
         ]
@@ -209,10 +211,8 @@ class XPUFlagCXRegistrar(FlagCXRegistrar):
         self._compile_and_cache()
 
     def _get_required_src_files_paths(self):
-        return {
-            "wrapper": Path(self.flagcx_src_dir) / "src" / "flagcx" / "api.py",
-            "include": Path(self.flagcx_src_dir) / "flagcx" / "include",
-        }
+        source = Path(self.flagcx_src_dir)
+        return self._source_paths(source / "src/flagcx/api.py", source / "flagcx/include")
 
     def _get_required_dst_files_paths(self):
         root = Path(self.flagtree_dir)

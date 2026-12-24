@@ -64,11 +64,10 @@ static inline LLVM::LLVMFuncOp createFuncInstance(const char *funcName,
   return func;
 }
 
-// Triton tracks FlagCX buffers as global AS1. CUDA FlagCX bitcode matches AS1
-// directly; MUSA bitcode (mcc) exposes a generic/i8* (AS0) C ABI, so MUSA casts
-// AS1→AS0 at the call boundary only.
+// CUDA, HCU and MUSA expose generic pointers at the FlagCX C boundary.
+// Convert the Triton global pointer only when calling into the bitcode.
 constexpr unsigned kTritonFlagcxPtrAddrSpace = 1;
-#ifdef TRITON_MTHREADS_BACKEND
+#if defined(TRITON_MTHREADS_BACKEND) || defined(__NVIDIA__) || defined(__HCU__)
 constexpr unsigned kFlagcxAbiPtrAddrSpace = 0;
 #else
 constexpr unsigned kFlagcxAbiPtrAddrSpace = 1;
