@@ -74,8 +74,7 @@ static triton::MakeTensorPtrOp findMakeTensorPtrOp(Value ptr) {
 // everything out of bounds with zeros. With a constant row stride and a
 // constant row length, a layout the descriptor cannot express (see
 // isAIUStrideExpressible in AIUUtility.h) is not promoted and stays a plain
-// load; when either is a run-time value, the layout is checked on the device
-// where the copy is issued, and the threads copy a tile the descriptor cannot.
+// load; a run-time stride is read with the dense layout.
 static bool isAIULoadLayout(triton::LoadOp loadOp) {
   if (cast<RankedTensorType>(loadOp.getType()).getRank() != 2 ||
       loadOp.getPadding() == triton::PaddingOption::PAD_NAN)

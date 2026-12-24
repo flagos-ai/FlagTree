@@ -20,6 +20,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include <algorithm>
 #include <limits>
 
 namespace mlir::triton {
@@ -322,6 +323,21 @@ convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
     constexpr char autoSharedLayoutAttr[] = "musa_tle.auto_shared_layout";
     if (Attribute layout = op->getAttr(autoSharedLayoutAttr))
       alloc->setAttr(autoSharedLayoutAttr, layout);
+    // Carry the cluster placement attributes onto the native allocation.
+    constexpr char meshShareAttr[] = "ttg.local_alloc.mesh_share";
+    if (Attribute meshShare = op->getAttr(meshShareAttr))
+      alloc->setAttr(meshShareAttr, meshShare);
+    constexpr char meshAxisAttr[] = "ttg.local_alloc.mesh_axis";
+    if (Attribute meshAxis = op->getAttr(meshAxisAttr))
+      alloc->setAttr(meshAxisAttr, meshAxis);
+    if (auto alignment = op->getAttrOfType<IntegerAttr>("alignment")) {
+      // Explicit alignment overrides the layout in getAlignmentOrDefault(), so
+      // preserve the layout's minimum requirement when forwarding the request.
+      auto layout = cast<ttg::SharedEncodingTrait>(memDescType->getEncoding());
+      int32_t effectiveAlignment = std::max(
+          static_cast<int32_t>(alignment.getInt()), layout.getAlignment());
+      alloc.setAlignmentAttr(builder.getI32IntegerAttr(effectiveAlignment));
+    }
 #ifdef USE_MACA
     // Keep explicit layouts fixed during shared layout optimization.
     if (!op->hasAttr("metax.auto_shared_layout"))
