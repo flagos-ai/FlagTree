@@ -93,8 +93,11 @@ class FlagCXRegistrar:
         self.flagcx_src_dir = submodule.dst_path
         self.flagtree_dir = flagtree_config.flagtree_root_dir
         self.src_lib_dir = Path(self.flagcx_src_dir) / "build" / "lib"
-        self.cache_lib_dir = Path(flagtree_cache.dir_path) / "flagcx"
-        flagtree_cache._create_subdir(subdir_name="flagcx")
+        # Host and device artifacts must match the selected backend and revision.
+        self.flagcx_revision = submodule.commit_id
+        revision = self.flagcx_revision[:12] if self.flagcx_revision else "local"
+        self.cache_lib_dir = Path(flagtree_cache.dir_path) / "flagcx" / self.backend_name / revision
+        self.cache_lib_dir.mkdir(parents=True, exist_ok=True)
         for lib_name in (self.bitcode_name, self.shared_lib_name):
             src_path = self.src_lib_dir / lib_name
             cache_path = self.cache_lib_dir / lib_name
@@ -118,7 +121,7 @@ class FlagCXRegistrar:
     def _compile_and_cache(self):
         cmds = self.get_compile_cmds()
         is_unused_cache = self._is_cache_available()
-        is_recompile = self._is_flagcx_recompile_required()
+        is_recompile = not self.flagcx_revision or self._is_flagcx_recompile_required()
         is_unused_cache = is_unused_cache or is_recompile
 
         for lib_name, cmd in cmds.items():

@@ -371,9 +371,8 @@ LogicalResult SignalWaitOp::verify() {
   if (getContextIdAttr().getInt() < 0)
     return emitOpError("contextId must be non-negative");
   auto order = getOrderAttr().getInt();
-  if (order < 0 || order > 3)
-    return emitOpError(
-        "order must be relaxed (0), acquire (1), release (2), or acq_rel (3)");
+  if (order != 0 && order != 1)
+    return emitOpError("signal wait order must be relaxed (0) or acquire (1)");
   return success();
 }
 

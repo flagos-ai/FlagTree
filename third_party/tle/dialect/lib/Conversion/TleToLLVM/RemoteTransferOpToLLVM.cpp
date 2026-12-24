@@ -31,6 +31,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "tle/dialect/include/IR/Dialect.h"
+#include "tle/dialect/include/Tools/FlagcxMemoryOrder.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 namespace {
@@ -125,7 +126,7 @@ lowerRemoteTransfer(Location loc, Operation *op, Value srcHandle,
   Value contextIdValue = makeI32(contextId);
   Value coopKindValue = makeI32(static_cast<int32_t>(coopKind));
   Value scope = makeI32(static_cast<int32_t>(tle::SyncScope::SYSTEM));
-  Value orderValue = makeI32(static_cast<int32_t>(order));
+  Value orderValue = makeI32(toFlagcxMemoryOrder(static_cast<int32_t>(order)));
 
   LLVM::LLVMFuncOp transfer = getOrInsertTransfer(module, ctx, kind);
   bool isPut = kind == RemoteTransferKind::Put;

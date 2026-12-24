@@ -1337,6 +1337,9 @@ def _handle_explicit_space_barrier(mesh: device_mesh | None, space: str | attr.F
     space = _normalize_barrier_space(space)
     if space is None:
         return False
+    barrier_kind = _parse_barrier_enum_arg(barrier_kind)
+    if space != "device" and barrier_kind in ("arrive", "wait"):
+        raise ValueError("FlagCX arrive and wait require an intra-node team. Use sync for inter and world.")
     _validate_barrier_space_mesh(mesh, space, device_dptr=device_dptr)
     context_id = tl._unwrap_if_constexpr(context_id)
     if not isinstance(context_id, int):
@@ -1355,12 +1358,6 @@ def _handle_explicit_space_barrier(mesh: device_mesh | None, space: str | attr.F
         group_kind = str(group_kind).lower()
 
     order = _require_memory_order(order)
-
-    barrier_kind = tl._unwrap_if_constexpr(barrier_kind)
-    if isinstance(barrier_kind, BarrierKind):
-        barrier_kind = barrier_kind.value
-    else:
-        barrier_kind = str(barrier_kind).lower()
 
     memory_scope = tl._unwrap_if_constexpr(memory_scope)
     if isinstance(memory_scope, attr.SyncScope):
@@ -1452,13 +1449,14 @@ def distributed_barrier(mesh: device_mesh | None = None, device_dptr=None,
 
     For an explicit-space FlagCX barrier, ``space`` accepts any alias in
     ``_SPACE_TO_TEAM_KIND`` (``intra``/``intra_node``/``device``,
-    ``inter``/``inter_node``/``node``, ``world``) or an
+    ``inter``/``inter_node``, ``world``) or an
     ``attr.FlagCXTeamKind``, and is canonicalized to
     ``device``/``inter``/``world``. ``group_kind`` accepts
     ``thread``/``warp``/``block`` or an ``attr.FlagCXCoopKind``.
     ``memory_scope`` accepts ``system``/``device``/``block``/``thread`` or a
     ``MemoryScope`` value and controls the FlagCX memory scope. It is used only
     for explicit-space barriers.
+    Only intra-node teams support ``arrive`` and ``wait``. Use ``sync`` for inter and world.
     ``index`` selects the barrier channel and ``context_id`` selects the
     pre-created FlagCX device context.
     Both values must agree across all participants in the barrier.

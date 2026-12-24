@@ -177,6 +177,20 @@ LogicalResult verifyRemoteTransfer(Operation *op, Value src, Value dstMem,
 }
 
 namespace DistributedBarrier {
+llvm::LogicalResult verifyBarrierType(mlir::Operation *op, llvm::StringRef kind,
+                                      bool intra) {
+  if (kind == "sync")
+    return success();
+  if (kind != "arrive" && kind != "wait")
+    return op->emitOpError()
+           << "FlagCX barrier_type must be 'arrive', 'wait', or 'sync', got '"
+           << kind << "'";
+  if (!intra)
+    return op->emitOpError("FlagCX arrive and wait require an INTRA team, "
+                           "use sync for INTER and WORLD");
+  return success();
+}
+
 llvm::LogicalResult verifyFlagCxSpace(tle::DistributedBarrierOp op,
                                       mlir::Value src) {
   if (!src)
@@ -208,11 +222,9 @@ llvm::LogicalResult verifyFlagCxSpace(tle::DistributedBarrierOp op,
            << "FlagCX group_kind must be 'thread', 'warp', or 'block', got '"
            << kind << "'";
 
-  StringRef barrierType = barrierTypeAttr.getValue();
-  if (barrierType != "arrive" && barrierType != "wait" && barrierType != "sync")
-    return op.emitOpError()
-           << "FlagCX barrier_type must be 'arrive', 'wait', or 'sync', got '"
-           << barrierType << "'";
+  if (failed(verifyBarrierType(op, barrierTypeAttr.getValue(),
+                               op.getSpaceAttr().getValue() == "device")))
+    return failure();
 
   if (indexAttr.getInt() < 0)
     return op.emitOpError() << "barrier_index must be non-negative";

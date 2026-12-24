@@ -193,7 +193,7 @@ class IluvatarFlagCXRegistrar(FlagCXRegistrar):
     def _set_path(self, external):
         super()._set_path(external)
         self.iluvatar_arch = self._get_iluvatar_arch()
-        self.cache_lib_dir = Path(external["cache"].dir_path) / "flagcx" / self.iluvatar_arch
+        self.cache_lib_dir = self.cache_lib_dir / self.iluvatar_arch
         self.cache_lib_dir.mkdir(parents=True, exist_ok=True)
         for lib_name in (self.bitcode_name, self.shared_lib_name):
             setattr(self, f"{lib_name.split('.')[0]}_cache_path", self.cache_lib_dir / lib_name)

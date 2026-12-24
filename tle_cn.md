@@ -370,7 +370,7 @@ def distributed_barrier(
     space=None,                   # 可选 FlagCX 通信组；None 表示 mesh/本地 barrier 路径；
                                   # "device" | "inter" | "world"（别名见下文）
     group_kind="block",           # 可选，仅跨设备/跨节点通信组路径生效；"thread" | "warp" | "block"
-    barrier_kind="sync",          # 可选，仅跨设备/跨节点通信组路径生效；"arrive" | "wait" | "sync"
+    barrier_kind="sync",          # 可选，仅节点内通信组支持 "arrive" 和 "wait"
     order="acqrel",               # 可选，仅跨设备/跨节点通信组路径生效；
                                   # "relaxed" | "acquire" | "release" | "acqrel"
     index=0,                      # 可选，仅跨设备/跨节点通信组路径生效；非负 barrier 通道编号
@@ -412,13 +412,15 @@ tle.distributed_barrier(row_mesh, device_dptr=device_dptr, space = "device")
 
 由于 `row_mesh` 是由 cluster mesh 切出的子 mesh，该调用会命中 submesh 分派规则，生成 cluster sub-mesh barrier。`device_dptr` 虽可传入，但不会被这条 barrier 路径使用；即使额外传入 `space=...`，该调用也不会变成 FlagCX 通信组 barrier。
 
-跨设备/跨节点通信组路径（由 FlagCX 实现）的参数含义如下：
+FlagCX 通信组路径使用 `Weak=0`、`Relaxed=1` 的 Device IR ABI v2。Unified 拆分式 Barrier 需要七参数的 `flagcxDevBarrierArrive` 和 `flagcxDevBarrierWait`。请配套使用同一版本的 Host 库和设备 Bitcode。未安装 FlagCX wheel 时，可设置 `DIST_DEV=1` 并将 `FLAGCX_SRC_DIR` 指向兼容的源码目录。默认源码版本记录在 `cmake/flagcx-hash.txt`。
+
+以下参数控制通信组的参与范围和同步行为。
 
 - `mesh`：必填，用于校验所选通信组的拓扑。`"device"` 通信组要求 launch mesh 有 `device` 轴；`"inter"` 和 `"world"` 通信组要求有 `node` 轴。
 - `device_dptr`：`tle.create_dist_tensor(...)` 返回的分布式运行时上下文。
 - `space`：选择参与者；`"device"`/`"intra"`/`"intra_node"` 表示节点内通信组，`"inter"`/`"inter_node"` 表示跨节点通信组，`"world"` 表示 world 通信组。
 - `group_kind`：集合式调用的执行粒度，可为 `"thread"`、`"warp"` 或 `"block"`（默认）。
-- `barrier_kind`：可为 `"arrive"`、`"wait"` 或 `"sync"`（默认）。`"arrive"` 只报告已到达，不等待；`"wait"` 等待匹配的到达；`"sync"` 同时完成到达和等待。
+- 所有 FlagCX 通信组都支持默认的 `barrier_kind="sync"`。仅节点内通信组支持拆分调用 `"arrive"` 和 `"wait"`。跨节点和全局通信组请使用 `"sync"`。
 - `order`：控制 barrier 前后访存的内存序，仅跨设备/跨节点通信组路径生效。各可选值的含义如下：
 
   - `"relaxed"`：只执行 barrier 操作，不额外提供 barrier 前后访存的 acquire/release 排序约束。

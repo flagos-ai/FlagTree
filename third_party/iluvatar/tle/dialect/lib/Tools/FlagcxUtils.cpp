@@ -3,6 +3,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "tle/dialect/include/Tools/FlagcxMemoryOrder.h"
 #include "llvm/ADT/StringMap.h"
 
 namespace mlir::triton::iluvatar_tle {
@@ -124,7 +125,7 @@ LLVM::CallOp getBarrierFuncCall(mlir::Location loc,
   auto coopKindVal = rewriter.create<LLVM::ConstantOp>(
       loc, i32Ty, rewriter.getI32IntegerAttr(static_cast<int32_t>(coopKind)));
   auto orderVal = rewriter.create<LLVM::ConstantOp>(
-      loc, i32Ty, rewriter.getI32IntegerAttr(static_cast<int32_t>(order)));
+      loc, i32Ty, toFlagcxMemoryOrder(static_cast<int32_t>(order)));
   return rewriter.create<LLVM::CallOp>(
       loc, TypeRange{}, FlatSymbolRefAttr::get(func),
       ValueRange{comm_dev_ptr, coopKindVal, barrierIndexVal, falseVal,

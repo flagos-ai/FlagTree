@@ -54,8 +54,8 @@ class SubmoduleRegistrar:
 
 
 _flagcx_backend = flagtree_configs.flagtree_backend or "nvidia"
-_flagcx_commit = ("a53e18eaf22446216e1b3528526a9fce6f853a8a"
-                  if _flagcx_backend == "mthreads" else "36bf2c56a1de599d4fd09ad134f0593babd0ae16")
+_flagcx_commit = (Path(flagtree_configs.flagtree_root_dir) / "cmake" / "flagcx-hash.txt").read_text().strip()
+_flagcx_root = "xpu/tle" if _flagcx_backend == "xpu" else "tle"
 
 global submodule_registrar
 submodule_registrar = SubmoduleRegistrar(submodules=(
@@ -81,7 +81,7 @@ submodule_registrar = SubmoduleRegistrar(submodules=(
     },
     {
         "name": "flagcx", "url": "https://github.com/flagos-ai/FlagCX.git", "relative_path":
-        f"tle/third_party/flagcx-{_flagcx_backend}-{_flagcx_commit[:8]}", "commit_id": _flagcx_commit
+        f"{_flagcx_root}/third_party/flagcx-{_flagcx_backend}-{_flagcx_commit[:12]}", "commit_id": _flagcx_commit
     },
     {
         "name": "cuda-tile", "url": "https://github.com/NVIDIA/cuda-tile.git", "relative_path":

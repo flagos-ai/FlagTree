@@ -28,6 +28,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "tle/dialect/include/Tools/FlagcxMemoryOrder.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -163,7 +164,8 @@ LLVM::CallOp getUnifiedBarrierFuncCall(
       rewriter.create<LLVM::ConstantOp>(loc, i32Ty, barrierIndex);
   auto contextIdVal = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, contextId);
   auto coopKindVal = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, coopKind);
-  auto orderVal = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, order);
+  auto orderVal =
+      rewriter.create<LLVM::ConstantOp>(loc, i32Ty, toFlagcxMemoryOrder(order));
   auto scopeVal = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, scope);
   return rewriter.create<LLVM::CallOp>(
       loc, func,
@@ -260,7 +262,7 @@ LLVM::CallOp getDevNetWaitFuncCallByKind(
   auto contextIdValue = rewriter.create<LLVM::ConstantOp>(
       loc, I32Ty, rewriter.getI32IntegerAttr(static_cast<int32_t>(contextId)));
   auto orderValue = rewriter.create<LLVM::ConstantOp>(
-      loc, I32Ty, rewriter.getI32IntegerAttr(static_cast<int32_t>(order)));
+      loc, I32Ty, toFlagcxMemoryOrder(static_cast<int32_t>(order)));
 
   LLVM::ConstantOp bits;
   LLVM::LLVMFuncOp func;

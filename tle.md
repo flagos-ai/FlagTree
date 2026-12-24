@@ -387,7 +387,7 @@ def distributed_barrier(
     space=None,                   # optional FlagCX team selector; None -> mesh/local barrier path;
                                   # "device" | "inter" | "world" (aliases described below)
     group_kind="block",           # optional; effective only on the cross-device/cross-node communicator path; "thread" | "warp" | "block"
-    barrier_kind="sync",          # optional; effective only on the cross-device/cross-node communicator path; "arrive" | "wait" | "sync"
+    barrier_kind="sync",          # optional; "arrive" and "wait" require an intra-node team
     order="acqrel",               # optional; effective only on the cross-device/cross-node communicator path;
                                   # "relaxed" | "acquire" | "release" | "acqrel"
     index=0,                      # optional; effective only on the cross-device/cross-node communicator path; non-negative barrier channel
@@ -429,13 +429,15 @@ tle.distributed_barrier(row_mesh, device_dptr=device_dptr, space = "device")
 
 Because `row_mesh` is a sliced cluster mesh, this call follows the 'submesh' dispatch rule and emits a cluster sub-mesh barrier. `device_dptr` is accepted but is not consumed by this barrier path; adding `space=...` does not turn this call into a FlagCX communicator barrier.
 
-For the cross-device/cross-node communicator path (implemented with FlagCX):
+The FlagCX communicator path uses Device IR ABI v2 with `Weak=0` and `Relaxed=1`. Unified split barriers require the seven-argument `flagcxDevBarrierArrive` and `flagcxDevBarrierWait` exports. Use matching host libraries and bitcode. For a source build without an installed FlagCX wheel, set `DIST_DEV=1` and `FLAGCX_SRC_DIR` to a compatible checkout. The default source revision is in `cmake/flagcx-hash.txt`.
+
+The following options select the participants and synchronization behavior.
 
 - `mesh` is required and validates the selected communicator topology. The `"device"` team requires a `device` launch axis; the `"inter"` and `"world"` teams require a `node` launch axis.
 - `device_dptr` is the distributed runtime context returned by `tle.create_dist_tensor(...)`.
 - `space` selects the participants: `"device"`/`"intra"`/`"intra_node"` for the intra-node team, `"inter"`/`"inter_node"` for the inter-node team, or `"world"` for the world team.
 - `group_kind` is the collective execution scope: `"thread"`, `"warp"`, or `"block"` (default).
-- `barrier_kind` is `"arrive"`, `"wait"`, or `"sync"` (default). `"arrive"` only reports arrival; `"wait"` waits for the matching arrivals; `"sync"` performs both.
+- All FlagCX teams support `barrier_kind="sync"` (default). Only intra-node teams support separate `"arrive"` and `"wait"` calls. Use `"sync"` for inter-node and world teams.
 - `order` controls the memory ordering of accesses around the barrier and is effective only on the cross-device/cross-node communicator path. Its accepted values are:
 
   - `"relaxed"`: performs the barrier operation without adding acquire/release ordering constraints to memory accesses around it.

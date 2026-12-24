@@ -98,11 +98,11 @@ def _compile(kernel, signature, *, target, emit_llir=False, ctx=None, **constant
 
 
 @pytest.mark.parametrize("space,mode,flagcx_load,context_id,order,order_value", [
-    ("device", "copy", None, None, None, 0),
-    ("device", "copy", "OFF", 2, tle.MemoryOrder.RELEASE, 2),
-    ("device", None, "ON", None, None, 0),
-    ("node", None, "ON", 3, "acquire", 1),
-    ("node", "copy", None, 1, "acq_rel", 3),
+    ("device", "copy", None, None, None, 1),
+    ("device", "copy", "OFF", 2, tle.MemoryOrder.RELEASE, 3),
+    ("device", None, "ON", None, None, 1),
+    ("node", None, "ON", 3, "acquire", 2),
+    ("node", "copy", None, 1, "acq_rel", 4),
 ])
 @pytest.mark.parametrize("is_put", [True, False], ids=["put", "get"])
 def test_transfer_fusion(target, space, mode, flagcx_load, context_id, order, order_value, is_put, monkeypatch):
