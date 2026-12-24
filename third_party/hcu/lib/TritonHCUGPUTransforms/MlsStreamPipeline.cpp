@@ -465,13 +465,18 @@ loadOpsToIndirectionLevel(scf::ForOp forOp, bool pipelineWithoutDot,
                           tt::ModuleAxisInfoAnalysis &axisInfoAnalysis,
                           int numStages, bool filterSmall) {
   llvm::MapVector<Operation *, std::pair<int, Operation *>> loadOpToIndLevel;
-  DenseSet<Operation *> seen;
+  DenseSet<std::pair<Operation *, int>> seen;
+  DenseSet<Operation *> dotVisited;
   DenseSet<Operation *> excluded;
+  bool inDotPass = true;
 
   std::function<void(Operation *, Operation *, int)> dfs =
       [&](Operation *op, Operation *finalUser, int distance) {
-        if (!seen.insert(op).second || excluded.count(op))
+        if ((!inDotPass && dotVisited.contains(op)) ||
+            !seen.insert({op, distance}).second || excluded.count(op))
           return;
+        if (inDotPass)
+          dotVisited.insert(op);
         if (isa<tt::LoadOp, tt::MatrixLoadOp>(op)) {
           if (ttg::hasVolatileLoadDependency(op))
             return;
@@ -528,8 +533,11 @@ loadOpsToIndirectionLevel(scf::ForOp forOp, bool pipelineWithoutDot,
 
   // If the loop has numStages attribute, also consider pipelining other loads
   // that are not directly used by dot ops.
+  inDotPass = false;
   if (pipelineWithoutDot) {
     for (Operation &op : forOp.getBody()->without_terminator()) {
+      if (dotVisited.contains(&op))
+        continue;
       if (!isa<tt::LoadOp>(op))
         dfs(&op, &op, 0);
     }
@@ -720,7 +728,8 @@ LogicalResult initSchedule(int maxDist, Stages &stages, int numStages,
   }
 
   bool pairedGlobalLoadLocalStore = stages[SCHED_LOCAL_STORE] == 0;
-  stages[SCHED_LOCAL_STORE] += maxDist;
+  int step = std::max(1, (numStages - 1) / (maxDist + 1));
+  stages[SCHED_LOCAL_STORE] += maxDist * step;
   if (waitAtTail) {
     stages[SCHED_ASYNC_WAIT] = std::max(0, stages[SCHED_LOCAL_LOAD] - 1);
   }
@@ -970,8 +979,9 @@ LogicalResult scheduleLoads(const LoadToInfoMap &loadToInfo, int maxDist,
   // with a non-one step in case the number of stages given by the user is
   // large.
   assert(numStages >= 2 && "requires num_stages=2 at least");
-  unsigned stagesBetweenLoads = llvm::divideCeil(numStages - 2, maxDist + 1);
-  LDBG("stagesBetweenLoads = " << stagesBetweenLoads);
+  int maxAllDist = std::max(maxDist, maxDistLoad);
+  int step = std::max(1, (numStages - 1) / (maxAllDist + 1));
+  LDBG("stagesBetweenLoads = " << step);
 
   // Put the root uses of the loads in the last stage.
   for (auto &[loadOp, info] : loadToInfo) {
@@ -980,15 +990,13 @@ LogicalResult scheduleLoads(const LoadToInfoMap &loadToInfo, int maxDist,
       schedule.insert(info.use, stages[SCHED_COMPUTE], clusters[SCHED_COMPUTE]);
   }
 
-  bool hasSameIndirectLevel = maxDist == maxDistLoad;
-  // Assign stages to the loads.
+  // Assign stages to the loads using the unified maxAllDist so every dist=0
+  // load starts at maxAllDist * step <= stages[SCHED_LOCAL_STORE] and matches
+  // the buffer count deduced by initSchedule(maxAllDist, ...).
   for (auto [loadOp, info] : loadToInfo) {
-    if (isa<tt::MatrixLoadOp>(loadOp)) {
-      int stage = (maxDist - info.distToUse) * stagesBetweenLoads;
-      schedule.insert(loadOp, stages[stage], clusters[SCHED_GLOBAL_LOAD]);
-    } else if (isa<tt::LoadOp>(loadOp)) {
-      int stage = (maxDistLoad - info.distToUse) * stagesBetweenLoads;
-      schedule.insert(loadOp, stages[stage], clusters[SCHED_GLOBAL_LOAD]);
+    if (isa<tt::MatrixLoadOp, tt::LoadOp>(loadOp)) {
+      int stage = (maxAllDist - info.distToUse) * step;
+      schedule.insert(loadOp, stage, clusters[SCHED_GLOBAL_LOAD]);
     }
   }
 
@@ -1040,9 +1048,10 @@ buildSchedule(scf::ForOp &forOp, int numStages, const LoadToInfoMap &loadToInfo,
       maxDistLoad = std::max(maxDistLoad, info.distToUse);
   }
 
+  int maxAllDist = std::max(maxDist, maxDistLoad);
   int numBuffers = 1;
   bool forceSchedLocalLoad = false;
-  if (failed(initSchedule(maxDist, stages, numStages, numBuffers,
+  if (failed(initSchedule(maxAllDist, stages, numStages, numBuffers,
                           globalPrefetch, localPrefetch, useAsyncCopy,
                           waitAtTail, asyncCopySingleBuffer,
                           forceSchedLocalLoad, clusters, schedule)))
@@ -1081,6 +1090,15 @@ FailureOr<scf::ForOp> pipelineLoop(scf::ForOp forOp, int numStages,
                                    int globalPrefetch, int localPrefetch,
                                    bool useAsyncCopy, bool waitAtTail,
                                    bool asyncCopySingleBuffer) {
+  // streamPredication does not predicate MatrixLoadOp, so a dynamic 0-trip
+  // loop peeled into an epilogue would execute a volatile MatrixLoadOp
+  // spuriously if another load triggered MLS pipelining.
+  auto hasVolatileMatrixLoad = forOp.getBody()->walk([](tt::MatrixLoadOp load) {
+    return load.getIsVolatile() ? WalkResult::interrupt()
+                                : WalkResult::advance();
+  });
+  if (hasVolatileMatrixLoad.wasInterrupted())
+    return failure();
 
   triton::HCU::ModuleAxisInfoAnalysis axisInfoAnalysis(
       forOp->getParentOfType<ModuleOp>());

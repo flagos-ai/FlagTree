@@ -13,8 +13,10 @@
 #include "third_party/hcu/include/Dialect/TritonHCUGPU/IR/Dialect.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -128,6 +130,9 @@ bool hasSafeChainedDotSharedMemSchedule(scf::ForOp forOp,
   auto *memStart0 = segmentStart(starts[0]);
   auto *memStart1 = segmentStart(starts[1]);
   DenseSet<Value> reads[2], writes[2];
+  SmallVector<std::pair<ttg::AsyncCopyGlobalToLocalOp, DenseSet<Value>>>
+      asyncWrites[2];
+  SmallVector<std::pair<ttg::LocalLoadOp, DenseSet<Value>>> localReads[2];
   auto result = forOp.getBody()->walk([&](Operation *op) -> WalkResult {
     auto iface = dyn_cast<MemoryEffectOpInterface>(op);
     if (!iface)
@@ -158,10 +163,197 @@ bool hasSafeChainedDotSharedMemSchedule(scf::ForOp forOp,
           reads[segment].insert(root);
         }
       }
+      if (auto copy = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(op))
+        asyncWrites[segment].emplace_back(copy, std::move(roots));
+      else if (auto load = dyn_cast<ttg::LocalLoadOp>(op))
+        localReads[segment].emplace_back(load, std::move(roots));
     }
     return WalkResult::advance();
   });
-  return !result.wasInterrupted();
+  if (result.wasInterrupted())
+    return false;
+
+  // Cross-segment async RAW: if segment `s` issues an async copy into an LDS
+  // root that segment `1 - s` reads, asymmetric sync only remains sound when:
+  //   1. `copy` writes a multi-buffered ring slot (`numBuffers >= 2`) whose
+  //      index strictly advances `(prevIdx + 1) % numBuffers` from a
+  //      loop-carried counter initialized in `[0, numBuffers)` and `load`
+  //      reads the previous slot (`prevIdx`), proving readSlot != writeSlot on
+  //      every iteration; and
+  //   2. `copy` feeds an AsyncCommitGroupOp yielded into a loop-carried token
+  //      that `otherWait` explicitly waits on before `load`.
+  auto *yield = forOp.getBody()->getTerminator();
+  auto getConstInt = [](Value v) -> std::optional<int64_t> {
+    if (auto cst = v.getDefiningOp<arith::ConstantOp>())
+      if (auto intAttr = dyn_cast<IntegerAttr>(cst.getValue()))
+        return intAttr.getInt();
+    return std::nullopt;
+  };
+  auto matchAddOneOfIterArg = [&](Value v, BlockArgument &arg) -> bool {
+    auto add = v.getDefiningOp<arith::AddIOp>();
+    if (!add || add->getBlock() != forOp.getBody())
+      return false;
+    auto checkPair = [&](Value lhs, Value rhs) {
+      auto ba = dyn_cast<BlockArgument>(lhs);
+      auto c = getConstInt(rhs);
+      if (ba && ba.getOwner() == forOp.getBody() &&
+          ba.getArgNumber() >= forOp.getNumInductionVars() && c && *c == 1) {
+        arg = ba;
+        return true;
+      }
+      return false;
+    };
+    return checkPair(add.getLhs(), add.getRhs()) ||
+           checkPair(add.getRhs(), add.getLhs());
+  };
+  auto matchRotatingRingStep = [&](Value writeIdx, int64_t numBuffers,
+                                   BlockArgument &prevIdxArg) -> bool {
+    if (numBuffers < 2)
+      return false;
+    Operation *def = writeIdx.getDefiningOp();
+    if (!def || def->getBlock() != forOp.getBody())
+      return false;
+    bool matched = false;
+    if (auto sel = dyn_cast<arith::SelectOp>(def)) {
+      auto cmp = sel.getCondition().getDefiningOp<arith::CmpIOp>();
+      if (cmp && cmp->getBlock() == forOp.getBody()) {
+        auto pred = cmp.getPredicate();
+        auto cN = getConstInt(cmp.getRhs());
+        auto cTrue = getConstInt(sel.getTrueValue());
+        auto cFalse = getConstInt(sel.getFalseValue());
+        if (cN && *cN == numBuffers) {
+          if ((pred == arith::CmpIPredicate::slt ||
+               pred == arith::CmpIPredicate::ult ||
+               pred == arith::CmpIPredicate::ne) &&
+              sel.getTrueValue() == cmp.getLhs() && cFalse && *cFalse == 0) {
+            matched = matchAddOneOfIterArg(cmp.getLhs(), prevIdxArg);
+          } else if ((pred == arith::CmpIPredicate::sge ||
+                      pred == arith::CmpIPredicate::uge ||
+                      pred == arith::CmpIPredicate::eq) &&
+                     sel.getFalseValue() == cmp.getLhs() && cTrue &&
+                     *cTrue == 0) {
+            matched = matchAddOneOfIterArg(cmp.getLhs(), prevIdxArg);
+          }
+        }
+      }
+    } else if (auto remS = dyn_cast<arith::RemSIOp>(def)) {
+      auto cN = getConstInt(remS.getRhs());
+      if (cN && *cN == numBuffers)
+        matched = matchAddOneOfIterArg(remS.getLhs(), prevIdxArg);
+    } else if (auto remU = dyn_cast<arith::RemUIOp>(def)) {
+      auto cN = getConstInt(remU.getRhs());
+      if (cN && *cN == numBuffers)
+        matched = matchAddOneOfIterArg(remU.getLhs(), prevIdxArg);
+    } else if (auto xorOp = dyn_cast<arith::XOrIOp>(def);
+               xorOp && numBuffers == 2) {
+      auto checkXor = [&](Value lhs, Value rhs) {
+        auto ba = dyn_cast<BlockArgument>(lhs);
+        auto c = getConstInt(rhs);
+        if (ba && ba.getOwner() == forOp.getBody() &&
+            ba.getArgNumber() >= forOp.getNumInductionVars() && c && *c == 1) {
+          prevIdxArg = ba;
+          return true;
+        }
+        return false;
+      };
+      matched = checkXor(xorOp.getLhs(), xorOp.getRhs()) ||
+                checkXor(xorOp.getRhs(), xorOp.getLhs());
+    }
+    if (!matched)
+      return false;
+    unsigned idxIter = prevIdxArg.getArgNumber() - forOp.getNumInductionVars();
+    if (idxIter >= yield->getNumOperands() ||
+        yield->getOperand(idxIter) != writeIdx)
+      return false;
+    auto initConst = getConstInt(forOp.getInitArgs()[idxIter]);
+    return initConst && *initConst >= 0 && *initConst < numBuffers;
+  };
+
+  for (unsigned s = 0; s < 2; ++s) {
+    unsigned other = 1 - s;
+    auto otherWait = dyn_cast<ttg::AsyncWaitOp>(starts[other]);
+    for (auto &[copy, writeRoots] : asyncWrites[s]) {
+      for (auto &[load, readRoots] : localReads[other]) {
+        bool overlaps = llvm::any_of(
+            readRoots, [&](Value root) { return writeRoots.contains(root); });
+        if (!overlaps)
+          continue;
+        if (load.getSrc() == copy.getResult())
+          return false;
+        auto writeSlot = copy.getResult().getDefiningOp<ttg::MemDescIndexOp>();
+        if (!writeSlot || writeSlot->getBlock() != forOp.getBody() ||
+            !forOp.isDefinedOutsideOfLoop(writeSlot.getSrc()))
+          return false;
+        int64_t numBuffers = writeSlot.getSrc().getType().getShape().front();
+        BlockArgument prevIdxArg;
+        if (!matchRotatingRingStep(writeSlot.getIndex(), numBuffers,
+                                   prevIdxArg))
+          return false;
+        unsigned idxIter =
+            prevIdxArg.getArgNumber() - forOp.getNumInductionVars();
+        int64_t initIdx = *getConstInt(forOp.getInitArgs()[idxIter]);
+
+        bool slotProvenDisjoint = false;
+        if (auto viewArg = dyn_cast<BlockArgument>(load.getSrc())) {
+          if (viewArg.getOwner() == forOp.getBody() &&
+              viewArg.getArgNumber() >= forOp.getNumInductionVars()) {
+            unsigned viewIter =
+                viewArg.getArgNumber() - forOp.getNumInductionVars();
+            if (viewIter < yield->getNumOperands() &&
+                yield->getOperand(viewIter) == writeSlot.getResult()) {
+              if (auto initView = forOp.getInitArgs()[viewIter]
+                                      .getDefiningOp<ttg::MemDescIndexOp>()) {
+                auto initViewIdx = getConstInt(initView.getIndex());
+                if (initView.getSrc() == writeSlot.getSrc() && initViewIdx &&
+                    *initViewIdx == initIdx)
+                  slotProvenDisjoint = true;
+              }
+            }
+          }
+        } else if (auto readSlot =
+                       load.getSrc().getDefiningOp<ttg::MemDescIndexOp>()) {
+          if (readSlot.getSrc() == writeSlot.getSrc() &&
+              readSlot.getIndex() == prevIdxArg)
+            slotProvenDisjoint = true;
+        }
+        if (!slotProvenDisjoint)
+          return false;
+
+        if (!otherWait || otherWait->getNumOperands() == 0 ||
+            !otherWait->isBeforeInBlock(load))
+          return false;
+        if (load.getToken() != otherWait.getResult())
+          return false;
+        for (Value tok : otherWait->getOperands()) {
+          auto tokArg = dyn_cast<BlockArgument>(tok);
+          if (!tokArg || tokArg.getOwner() != forOp.getBody() ||
+              tokArg.getArgNumber() < forOp.getNumInductionVars())
+            return false;
+        }
+        bool tokenProven = false;
+        for (Operation *copyUser : copy->getResult(0).getUsers()) {
+          auto commit = dyn_cast<ttg::AsyncCommitGroupOp>(copyUser);
+          if (!commit || commit->getBlock() != forOp.getBody())
+            continue;
+          for (OpOperand &use : commit.getAsyncToken().getUses()) {
+            if (use.getOwner() != yield)
+              continue;
+            BlockArgument tokArg =
+                forOp.getRegionIterArg(use.getOperandNumber());
+            if (llvm::is_contained(otherWait.getAsyncToken(), tokArg)) {
+              tokenProven = true;
+              break;
+            }
+          }
+          if (tokenProven)
+            break;
+        }
+        if (!tokenProven)
+          return false;
+      }
+    }
+  }
+  return true;
 }
 
 bool hasSafeAsyncSharedMemSchedule(
@@ -742,6 +934,39 @@ void Pingponger::genLocalSlice(OpBuilder &builder, Value v,
   loadSliceOps.push_back(slices);
 }
 
+// Mirror MemDescSubsliceOp::verify() swizzling split checks before mutating IR.
+bool canSubsliceMemDesc(ttg::MemDescType srcTy, unsigned splitDim,
+                        int64_t sliceWidth) {
+  if (srcTy.getRank() != 2 || splitDim >= 2 || sliceWidth <= 0 ||
+      srcTy.getDimSize(splitDim) % sliceWidth != 0)
+    return false;
+  MLIRContext *ctx = srcTy.getContext();
+  tt::LinearLayout ll;
+  if (auto padded =
+          dyn_cast<ttg::PaddedSharedEncodingAttr>(srcTy.getEncoding())) {
+    if (padded.getRank() < srcTy.getRank())
+      return false;
+    ll = padded.getLinearComponent();
+  } else {
+    ll = ttg::toLinearLayout(srcTy);
+  }
+  auto kBlock = StringAttr::get(ctx, "block");
+  if (ll.getInDimSize(kBlock) != 1)
+    return false;
+  auto llInv = ll.invert();
+  auto kDim = StringAttr::get(ctx, "dim" + llvm::Twine(splitDim));
+  SmallVector<std::pair<StringAttr, int32_t>> namedOffsets;
+  for (auto d : tt::standardOutDimNames(ctx, srcTy.getRank()))
+    namedOffsets.push_back({d, 0});
+  for (int64_t dimSize = sliceWidth; dimSize < srcTy.getDimSize(splitDim);
+       dimSize *= 2) {
+    namedOffsets[splitDim] = {kDim, static_cast<int32_t>(dimSize)};
+    if (!llvm::isPowerOf2_32(llInv.apply(namedOffsets)[0].second))
+      return false;
+  }
+  return true;
+}
+
 // Split dot into 'numSlices' pieces. This is required by pingpong scheduling
 // when it needs to schedule multiple dot clusters. Calls genLocalSlice to
 // create corresponding local_load slices.
@@ -755,6 +980,17 @@ LogicalResult Pingponger::sliceDot(OpBuilder &builder, Location loc,
         load->getNumOperands() != 1)
       return failure();
   }
+  if (numSlices == 4) {
+    // transformFourPPClusters emits dotSliceOps[0] (consuming op.getC())
+    // before gLoadOps[1]. Reject if op.getC() is defined at/after gLoadOps[1]
+    // or by one of the erased original local loads.
+    if (Operation *cDef = op.getC().getDefiningOp()) {
+      if (cDef->getBlock() == forOp.getBody() &&
+          (!cDef->isBeforeInBlock(gLoadOps[1]) || cDef == lLoadOps[0] ||
+           cDef == lLoadOps[1]))
+        return failure();
+    }
+  }
   SmallVector<Operation *> order{lLoadOps[0], lLoadOps[1]};
   if (numSlices == 2)
     order.push_back(gLoadOps[0]);
@@ -764,8 +1000,16 @@ LogicalResult Pingponger::sliceDot(OpBuilder &builder, Location loc,
   auto typeB = op.getB().getType();
   auto shapeB = typeB.getShape();
   int64_t sliceWidth = shapeB[0] / numSlices;
-  // Each slice must cover at least the smallest supported MFMA width.
+  // Each slice must cover at least the smallest supported MFMA width, and both
+  // shared-memory operand layouts must allow subview splitting along K.
   if (shapeB[0] % numSlices != 0 || sliceWidth < 16)
+    return failure();
+  auto loadA = op.getA().getDefiningOp<ttg::LocalLoadOp>();
+  auto loadB = op.getB().getDefiningOp<ttg::LocalLoadOp>();
+  if (!canSubsliceMemDesc(cast<ttg::MemDescType>(loadA.getSrc().getType()),
+                          /*splitDim=*/1, sliceWidth) ||
+      !canSubsliceMemDesc(cast<ttg::MemDescType>(loadB.getSrc().getType()),
+                          /*splitDim=*/0, sliceWidth))
     return failure();
   genOffsetConstants(loc, builder, numSlices, sliceWidth);
   builder.setInsertionPointAfter(gLoadOps[0]);

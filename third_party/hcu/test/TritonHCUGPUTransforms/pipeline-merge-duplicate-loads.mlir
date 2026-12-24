@@ -293,3 +293,121 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %res : !acc
   }
 }
+
+// -----
+
+#C0 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+#C1 = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+#R0 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#R1 = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#SH = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#SM = #ttg.shared_memory
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx936", "ttg.threads-per-warp" = 64 : i32} {
+  // Layout-dependent tt.cat and reordering tt.reshape produce different logical
+  // element orders under different encodings and must not be treated as equivalent.
+  // COMMON-LABEL: tt.func @cat_and_reorder_reshape_not_merged
+  // COMMON: scf.for
+  // COMMON-COUNT-2: tt.load
+  // COMMON-NOT: ttg.convert_layout %{{.*}} : tensor<256xi32
+  // COMMON: scf.yield
+  // COMMON: scf.for
+  // COMMON-COUNT-2: tt.load
+  // COMMON-NOT: ttg.convert_layout %{{.*}} : tensor<16x16xi32
+  // COMMON: scf.yield
+  tt.func @cat_and_reorder_reshape_not_merged(
+      %lb : i32, %ub : i32, %step : i32,
+      %base : !tt.ptr<i32>,
+      %x : tensor<128xi32, #C0>,
+      %y : tensor<128xi32, #C0>) -> (tensor<256xi32, #C0>, tensor<256xi32, #C1>, tensor<16x16xi32, #R0>, tensor<16x16xi32, #R1>) {
+    %z0 = arith.constant dense<0> : tensor<256xi32, #C0>
+    %z1 = arith.constant dense<0> : tensor<256xi32, #C1>
+    %zr0 = arith.constant dense<0> : tensor<16x16xi32, #R0>
+    %zr1 = arith.constant dense<0> : tensor<16x16xi32, #R1>
+    %l0:2 = scf.for %iv = %lb to %ub step %step iter_args(%a0 = %z0, %a1 = %z1) -> (tensor<256xi32, #C0>, tensor<256xi32, #C1>) : i32 {
+      %cat0 = tt.cat %x, %y : tensor<128xi32, #C0> -> tensor<256xi32, #C0>
+      %cat1 = tt.cat %x, %y : tensor<128xi32, #C0> -> tensor<256xi32, #C1>
+      %b0 = tt.splat %base : !tt.ptr<i32> -> tensor<256x!tt.ptr<i32>, #C0>
+      %b1 = tt.splat %base : !tt.ptr<i32> -> tensor<256x!tt.ptr<i32>, #C1>
+      %p0 = tt.addptr %b0, %cat0 : tensor<256x!tt.ptr<i32>, #C0>, tensor<256xi32, #C0>
+      %p1 = tt.addptr %b1, %cat1 : tensor<256x!tt.ptr<i32>, #C1>, tensor<256xi32, #C1>
+      %v0 = tt.load %p0 {hcug.pipelined_load_dist = 0 : i32, loop.cluster = 0 : i32, loop.stage = 0 : i32} : tensor<256x!tt.ptr<i32>, #C0>
+      %v1 = tt.load %p1 {hcug.pipelined_load_dist = 0 : i32, loop.cluster = 0 : i32, loop.stage = 0 : i32} : tensor<256x!tt.ptr<i32>, #C1>
+      %n0 = arith.addi %a0, %v0 {loop.cluster = 1 : i32, loop.stage = 1 : i32} : tensor<256xi32, #C0>
+      %n1 = arith.addi %a1, %v1 {loop.cluster = 1 : i32, loop.stage = 1 : i32} : tensor<256xi32, #C1>
+      scf.yield %n0, %n1 : tensor<256xi32, #C0>, tensor<256xi32, #C1>
+    } {hcug.has_scheduled_loads, tt.scheduled_max_stage = 1 : i32}
+    %flat = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32, #C0>
+    %l1:2 = scf.for %iv = %lb to %ub step %step iter_args(%a0 = %zr0, %a1 = %zr1) -> (tensor<16x16xi32, #R0>, tensor<16x16xi32, #R1>) : i32 {
+      %rs0 = tt.reshape %flat allow_reorder : tensor<256xi32, #C0> -> tensor<16x16xi32, #R0>
+      %rs1 = tt.reshape %flat allow_reorder : tensor<256xi32, #C0> -> tensor<16x16xi32, #R1>
+      %b0 = tt.splat %base : !tt.ptr<i32> -> tensor<16x16x!tt.ptr<i32>, #R0>
+      %b1 = tt.splat %base : !tt.ptr<i32> -> tensor<16x16x!tt.ptr<i32>, #R1>
+      %p0 = tt.addptr %b0, %rs0 : tensor<16x16x!tt.ptr<i32>, #R0>, tensor<16x16xi32, #R0>
+      %p1 = tt.addptr %b1, %rs1 : tensor<16x16x!tt.ptr<i32>, #R1>, tensor<16x16xi32, #R1>
+      %v0 = tt.load %p0 {hcug.pipelined_load_dist = 0 : i32, loop.cluster = 0 : i32, loop.stage = 0 : i32} : tensor<16x16x!tt.ptr<i32>, #R0>
+      %v1 = tt.load %p1 {hcug.pipelined_load_dist = 0 : i32, loop.cluster = 0 : i32, loop.stage = 0 : i32} : tensor<16x16x!tt.ptr<i32>, #R1>
+      %n0 = arith.addi %a0, %v0 {loop.cluster = 1 : i32, loop.stage = 1 : i32} : tensor<16x16xi32, #R0>
+      %n1 = arith.addi %a1, %v1 {loop.cluster = 1 : i32, loop.stage = 1 : i32} : tensor<16x16xi32, #R1>
+      scf.yield %n0, %n1 : tensor<16x16xi32, #R0>, tensor<16x16xi32, #R1>
+    } {hcug.has_scheduled_loads, tt.scheduled_max_stage = 1 : i32}
+    tt.return %l0#0, %l0#1, %l1#0, %l1#1 : tensor<256xi32, #C0>, tensor<256xi32, #C1>, tensor<16x16xi32, #R0>, tensor<16x16xi32, #R1>
+  }
+
+  // Non-global (address space 3 / LDS) loads around ttg.local_store must not merge.
+  // COMMON-LABEL: tt.func @lds_as3_loads_around_local_store_not_merged
+  // COMMON: scf.for
+  // COMMON: tt.load %{{.*}} : tensor<256x!tt.ptr<i32, 3>, #{{.*}}>
+  // COMMON: ttg.local_store
+  // COMMON: tt.load %{{.*}} : tensor<256x!tt.ptr<i32, 3>, #{{.*}}>
+  // COMMON: scf.yield
+  tt.func @lds_as3_loads_around_local_store_not_merged(
+      %lb : i32, %ub : i32, %step : i32,
+      %p_lds : tensor<256x!tt.ptr<i32, 3>, #C0>,
+      %new_val : tensor<256xi32, #C0>) -> tensor<256xi32, #C0> {
+    %buf = ttg.local_alloc : () -> !ttg.memdesc<256xi32, #SH, #SM, mutable>
+    %z0 = arith.constant dense<0> : tensor<256xi32, #C0>
+    %res = scf.for %iv = %lb to %ub step %step iter_args(%a0 = %z0) -> (tensor<256xi32, #C0>) : i32 {
+      %x = tt.load %p_lds {loop.cluster = 1 : i32, loop.stage = 1 : i32} : tensor<256x!tt.ptr<i32, 3>, #C0>
+      ttg.local_store %new_val, %buf : tensor<256xi32, #C0> -> !ttg.memdesc<256xi32, #SH, #SM, mutable>
+      %y = tt.load %p_lds {loop.cluster = 1 : i32, loop.stage = 1 : i32} : tensor<256x!tt.ptr<i32, 3>, #C0>
+      %sum = arith.addi %x, %y {loop.cluster = 1 : i32, loop.stage = 1 : i32} : tensor<256xi32, #C0>
+      %n = arith.addi %a0, %sum {loop.cluster = 1 : i32, loop.stage = 1 : i32} : tensor<256xi32, #C0>
+      scf.yield %n : tensor<256xi32, #C0>
+    } {hcug.has_scheduled_loads, tt.scheduled_max_stage = 1 : i32}
+    tt.return %res : tensor<256xi32, #C0>
+  }
+
+  // In mode="any", an unscheduled duplicate escaping via scf.yield must not be
+  // pulled into a later-stage scheduled copy.
+  // COMMON-LABEL: tt.func @unscheduled_yield_backedge_not_merged
+  // COMMON: scf.for
+  // COMMON-COUNT-2: tt.load
+  // COMMON-NOT: ttg.convert_layout %{{.*}} : tensor<256xi32
+  // COMMON: scf.yield
+  tt.func @unscheduled_yield_backedge_not_merged(
+      %lb : i32, %ub : i32, %step : i32,
+      %base : !tt.ptr<i32>) -> (tensor<256xi32, #C0>, tensor<256xi32, #C1>) {
+    %c256 = arith.constant 256 : i32
+    %z0 = arith.constant dense<0> : tensor<256xi32, #C0>
+    %z1 = arith.constant dense<0> : tensor<256xi32, #C1>
+    %res:2 = scf.for %iv = %lb to %ub step %step iter_args(%prev = %z0, %acc = %z1) -> (tensor<256xi32, #C0>, tensor<256xi32, #C1>) : i32 {
+      %k = arith.muli %iv, %c256 : i32
+      %r0 = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32, #C0>
+      %k0 = tt.splat %k : i32 -> tensor<256xi32, #C0>
+      %o0 = arith.addi %k0, %r0 : tensor<256xi32, #C0>
+      %b0 = tt.splat %base : !tt.ptr<i32> -> tensor<256x!tt.ptr<i32>, #C0>
+      %p0 = tt.addptr %b0, %o0 : tensor<256x!tt.ptr<i32>, #C0>, tensor<256xi32, #C0>
+      %sync = tt.load %p0 : tensor<256x!tt.ptr<i32>, #C0>
+      %r1 = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32, #C1>
+      %k1 = tt.splat %k : i32 -> tensor<256xi32, #C1>
+      %o1 = arith.addi %k1, %r1 : tensor<256xi32, #C1>
+      %b1 = tt.splat %base : !tt.ptr<i32> -> tensor<256x!tt.ptr<i32>, #C1>
+      %p1 = tt.addptr %b1, %o1 : tensor<256x!tt.ptr<i32>, #C1>, tensor<256xi32, #C1>
+      %kept = tt.load %p1 {hcug.pipelined_load_dist = 0 : i32, loop.cluster = 0 : i32, loop.stage = 2 : i32} : tensor<256x!tt.ptr<i32>, #C1>
+      %n = arith.addi %acc, %kept {loop.cluster = 1 : i32, loop.stage = 2 : i32} : tensor<256xi32, #C1>
+      scf.yield %sync, %n : tensor<256xi32, #C0>, tensor<256xi32, #C1>
+    } {hcug.has_scheduled_loads, tt.scheduled_max_stage = 2 : i32}
+    tt.return %res#0, %res#1 : tensor<256xi32, #C0>, tensor<256xi32, #C1>
+  }
+}

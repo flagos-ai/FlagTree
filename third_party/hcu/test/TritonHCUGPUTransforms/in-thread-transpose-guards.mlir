@@ -361,3 +361,158 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %r0, %r1 : tensor<64x128xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma16, kWidth = 4}>>, tensor<64x128xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma32, kWidth = 8}>>
   }
 }
+
+// -----
+
+// 12. 3D batched MFMA local_alloc -> local_load must fail the rank==2 guard
+// before constructing any 2D shared encoding (no attribute verifier crash).
+// CHECK-NOT: amd_rotating_shared
+// CHECK-LABEL: tt.func public @itt_3d_batched_mfma_skipped
+// CHECK-NOT: hcug.in_thread_transpose
+// CHECK: ttg.local_load
+#blocked3d = #ttg.blocked<{sizePerThread = [1, 1, 8], threadsPerWarp = [1, 4, 16], warpsPerCTA = [1, 1, 8], order = [2, 1, 0]}>
+#shared3d = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [2, 1, 0]}>
+#mma3d = #ttg.amd_mfma<{version = 3, warpsPerCTA = [1, 1, 8], instrShape = [16, 16, 16], isTransposed = false}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx936", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func public @itt_3d_batched_mfma_skipped(%ptr: tensor<1x128x128x!tt.ptr<f16>, #blocked3d>)
+      -> tensor<1x128x128xf16, #ttg.dot_op<{opIdx = 1, parent = #mma3d, kWidth = 4}>> {
+    %val = tt.load %ptr : tensor<1x128x128x!tt.ptr<f16>, #blocked3d>
+    %alloc = ttg.local_alloc %val : (tensor<1x128x128xf16, #blocked3d>) -> !ttg.memdesc<1x128x128xf16, #shared3d, #smem>
+    %rhs = ttg.local_load %alloc : !ttg.memdesc<1x128x128xf16, #shared3d, #smem> -> tensor<1x128x128xf16, #ttg.dot_op<{opIdx = 1, parent = #mma3d, kWidth = 4}>>
+    tt.return %rhs : tensor<1x128x128xf16, #ttg.dot_op<{opIdx = 1, parent = #mma3d, kWidth = 4}>>
+  }
+}
+
+// -----
+
+// 13. Large gfx936 dot nested inside scf.if consuming an outer local_load must
+// still trigger the VGPR budget guard.
+// CHECK-NOT: amd_rotating_shared
+// CHECK-LABEL: tt.func public @itt_large_dot_in_scf_if_gfx936_skipped
+// CHECK-NOT: hcug.in_thread_transpose
+// CHECK: scf.if
+// CHECK: tt.dot
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 32], warpsPerCTA = [8, 1], order = [1, 0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 2], instrShape = [16, 16, 16], isTransposed = false}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx936", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func public @itt_large_dot_in_scf_if_gfx936_skipped(
+      %cond: i1,
+      %ptr: tensor<64x256x!tt.ptr<bf16>, #blocked>,
+      %lhs: tensor<256x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>>) -> tensor<256x256xf32, #mma> {
+    %acc = arith.constant dense<0.000000e+00> : tensor<256x256xf32, #mma>
+    %val = tt.load %ptr : tensor<64x256x!tt.ptr<bf16>, #blocked>
+    %alloc = ttg.local_alloc %val : (tensor<64x256xbf16, #blocked>) -> !ttg.memdesc<64x256xbf16, #shared, #smem>
+    %rhs = ttg.local_load %alloc : !ttg.memdesc<64x256xbf16, #shared, #smem> -> tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>
+    %res = scf.if %cond -> (tensor<256x256xf32, #mma>) {
+      %dot = tt.dot %lhs, %rhs, %acc : tensor<256x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>> * tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>> -> tensor<256x256xf32, #mma>
+      scf.yield %dot : tensor<256x256xf32, #mma>
+    } else {
+      scf.yield %acc : tensor<256x256xf32, #mma>
+    }
+    tt.return %res : tensor<256x256xf32, #mma>
+  }
+}
+
+// -----
+
+// 14. Large gfx936 dot reached through scf.for iter_args forwarding must still
+// trigger the VGPR budget guard.
+// CHECK-NOT: amd_rotating_shared
+// CHECK-LABEL: tt.func public @itt_large_dot_forwarded_scf_for_gfx936_skipped
+// CHECK-NOT: hcug.in_thread_transpose
+// CHECK: scf.for
+// CHECK: tt.dot
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 32], warpsPerCTA = [8, 1], order = [1, 0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 2], instrShape = [16, 16, 16], isTransposed = false}>
+#smem = #ttg.shared_memory
+!rhs_ty = tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx936", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func public @itt_large_dot_forwarded_scf_for_gfx936_skipped(
+      %ub: i32,
+      %ptr: tensor<64x256x!tt.ptr<bf16>, #blocked>,
+      %lhs: tensor<256x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>>) -> tensor<256x256xf32, #mma> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %acc = arith.constant dense<0.000000e+00> : tensor<256x256xf32, #mma>
+    %val = tt.load %ptr : tensor<64x256x!tt.ptr<bf16>, #blocked>
+    %alloc = ttg.local_alloc %val : (tensor<64x256xbf16, #blocked>) -> !ttg.memdesc<64x256xbf16, #shared, #smem>
+    %rhs = ttg.local_load %alloc : !ttg.memdesc<64x256xbf16, #shared, #smem> -> !rhs_ty
+    %res:2 = scf.for %i = %c0 to %ub step %c1 iter_args(%cur_rhs = %rhs, %cur_acc = %acc) -> (!rhs_ty, tensor<256x256xf32, #mma>) : i32 {
+      %dot = tt.dot %lhs, %cur_rhs, %cur_acc : tensor<256x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>> * !rhs_ty -> tensor<256x256xf32, #mma>
+      scf.yield %cur_rhs, %dot : !rhs_ty, tensor<256x256xf32, #mma>
+    }
+    tt.return %res#1 : tensor<256x256xf32, #mma>
+  }
+}
+
+// -----
+
+// 15. Statically nonempty scf.for that overwrites its iter_arg with an
+// unrelated tensor before a downstream large dot must NOT falsely suppress ITT
+// on the overwritten init value.
+// CHECK: amd_rotating_shared
+// CHECK-LABEL: tt.func public @itt_nonempty_scf_for_replaced_init_gfx936_kept
+// CHECK: scf.for
+// CHECK: tt.dot
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 32], warpsPerCTA = [8, 1], order = [1, 0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 2], instrShape = [16, 16, 16], isTransposed = false}>
+#smem = #ttg.shared_memory
+!rhs_ty = tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx936", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func public @itt_nonempty_scf_for_replaced_init_gfx936_kept(
+      %ptr: tensor<64x256x!tt.ptr<bf16>, #blocked>,
+      %other: !rhs_ty,
+      %lhs: tensor<256x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>>) -> tensor<256x256xf32, #mma> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c4 = arith.constant 4 : i32
+    %acc = arith.constant dense<0.000000e+00> : tensor<256x256xf32, #mma>
+    %val = tt.load %ptr : tensor<64x256x!tt.ptr<bf16>, #blocked>
+    %alloc = ttg.local_alloc %val : (tensor<64x256xbf16, #blocked>) -> !ttg.memdesc<64x256xbf16, #shared, #smem>
+    %rhs = ttg.local_load %alloc : !ttg.memdesc<64x256xbf16, #shared, #smem> -> !rhs_ty
+    %out = scf.for %i = %c0 to %c4 step %c1 iter_args(%unused = %rhs) -> (!rhs_ty) : i32 {
+      scf.yield %other : !rhs_ty
+    }
+    %dot = tt.dot %lhs, %out, %acc : tensor<256x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>> * !rhs_ty -> tensor<256x256xf32, #mma>
+    tt.return %dot : tensor<256x256xf32, #mma>
+  }
+}
+
+// -----
+
+// 16. Large gfx936 dot reached through scf.while condition->after forwarding
+// must still trigger the VGPR budget guard.
+// CHECK-NOT: amd_rotating_shared
+// CHECK-LABEL: tt.func public @itt_large_dot_forwarded_scf_while_gfx936_skipped
+// CHECK-NOT: hcug.in_thread_transpose
+// CHECK: scf.while
+// CHECK: tt.dot
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 32], warpsPerCTA = [8, 1], order = [1, 0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 2], instrShape = [16, 16, 16], isTransposed = false}>
+#smem = #ttg.shared_memory
+!rhs_ty = tensor<64x256xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx936", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func public @itt_large_dot_forwarded_scf_while_gfx936_skipped(
+      %cond: i1,
+      %ptr: tensor<64x256x!tt.ptr<bf16>, #blocked>,
+      %lhs: tensor<256x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>>) -> tensor<256x256xf32, #mma> {
+    %acc = arith.constant dense<0.000000e+00> : tensor<256x256xf32, #mma>
+    %val = tt.load %ptr : tensor<64x256x!tt.ptr<bf16>, #blocked>
+    %alloc = ttg.local_alloc %val : (tensor<64x256xbf16, #blocked>) -> !ttg.memdesc<64x256xbf16, #shared, #smem>
+    %rhs = ttg.local_load %alloc : !ttg.memdesc<64x256xbf16, #shared, #smem> -> !rhs_ty
+    %res:2 = scf.while (%w_rhs = %rhs, %w_acc = %acc) : (!rhs_ty, tensor<256x256xf32, #mma>) -> (!rhs_ty, tensor<256x256xf32, #mma>) {
+      scf.condition(%cond) %w_rhs, %w_acc : !rhs_ty, tensor<256x256xf32, #mma>
+    } do {
+    ^bb0(%a_rhs: !rhs_ty, %a_acc: tensor<256x256xf32, #mma>):
+      %dot = tt.dot %lhs, %a_rhs, %a_acc : tensor<256x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>> * !rhs_ty -> tensor<256x256xf32, #mma>
+      scf.yield %a_rhs, %dot : !rhs_ty, tensor<256x256xf32, #mma>
+    }
+    tt.return %res#1 : tensor<256x256xf32, #mma>
+  }
+}

@@ -717,6 +717,42 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func @async_chained_nw4(%p: !ptrs, %n: i32, %token: !ttg.async.token, %a: !a, %b: !b, %init: !acc) -> !acc {
     %c0 = arith.constant 0 : i32
     %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %k = ttg.local_alloc : () -> !bank
+    %v = ttg.local_alloc : () -> !bank
+    %k0 = ttg.memdesc_index %k[%c0] : !bank -> !buf
+    %v0 = ttg.memdesc_index %v[%c0] : !bank -> !buf
+    %r:7 = scf.for %i = %c0 to %n step %c1 iter_args(%tk = %token, %tv = %token, %sk = %k0, %sv = %v0, %slot = %c0, %c = %init, %prev = %b)
+        -> (!ttg.async.token, !ttg.async.token, !buf, !buf, i32, !acc, !b) : i32 {
+      %d0 = tt.dot %a, %prev, %c : !a * !b -> !acc
+      %wv = ttg.async_wait %tv {num = 0 : i32}
+      %lv = ttg.local_load %sv token %wv : !buf -> !b
+      %inc = arith.addi %slot, %c1 : i32
+      %lt = arith.cmpi slt, %inc, %c2 : i32
+      %next_slot = arith.select %lt, %inc, %c0 : i32
+      %kn = ttg.memdesc_index %k[%next_slot] : !bank -> !buf
+      %ck = ttg.async_copy_global_to_local %p, %kn : !ptrs -> <64x16xf16, #shared, #smem, mutable>
+      %gk = ttg.async_commit_group tokens %ck
+      %d1 = tt.dot %a, %lv, %d0 : !a * !b -> !acc
+      %wk = ttg.async_wait %tk {num = 0 : i32}
+      %lk = ttg.local_load %sk token %wk : !buf -> !b
+      %vn = ttg.memdesc_index %v[%next_slot] : !bank -> !buf
+      %cv = ttg.async_copy_global_to_local %p, %vn : !ptrs -> <64x16xf16, #shared, #smem, mutable>
+      %gv = ttg.async_commit_group tokens %cv
+      scf.yield %gk, %gv, %kn, %vn, %next_slot, %d1, %lk : !ttg.async.token, !ttg.async.token, !buf, !buf, i32, !acc, !b
+    }
+    tt.return %r#5 : !acc
+  }
+
+  // Constant-slot memdesc_index %k[%c1] aliases on iteration 2 when %sk yields %kn.
+  // NS4-LABEL: tt.func @async_chained_const_slot_aliasing_skipped
+  // NS4-NOT: hcug.cond_barrier
+  // NS4-NOT: rocdl.s.setprio
+  // NS4: scf.for
+  // NS4: tt.return
+  tt.func @async_chained_const_slot_aliasing_skipped(%p: !ptrs, %n: i32, %token: !ttg.async.token, %a: !a, %b: !b, %init: !acc) -> !acc {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
     %k = ttg.local_alloc : () -> !bank
     %v = ttg.local_alloc : () -> !bank
     %k0 = ttg.memdesc_index %k[%c0] : !bank -> !buf
@@ -738,6 +774,42 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       scf.yield %gk, %gv, %kn, %vn, %d1, %lk : !ttg.async.token, !ttg.async.token, !buf, !buf, !acc, !b
     }
     tt.return %r#4 : !acc
+  }
+
+  // Rotating ring slots without matching commit->wait token provenance must be skipped.
+  // NS4-LABEL: tt.func @async_chained_unmatched_token_skipped
+  // NS4-NOT: hcug.cond_barrier
+  // NS4-NOT: rocdl.s.setprio
+  // NS4: scf.for
+  // NS4: tt.return
+  tt.func @async_chained_unmatched_token_skipped(%p: !ptrs, %n: i32, %token: !ttg.async.token, %a: !a, %b: !b, %init: !acc) -> !acc {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %k = ttg.local_alloc : () -> !bank
+    %v = ttg.local_alloc : () -> !bank
+    %k0 = ttg.memdesc_index %k[%c0] : !bank -> !buf
+    %v0 = ttg.memdesc_index %v[%c0] : !bank -> !buf
+    %r:7 = scf.for %i = %c0 to %n step %c1 iter_args(%tk = %token, %tv = %token, %sk = %k0, %sv = %v0, %slot = %c0, %c = %init, %prev = %b)
+        -> (!ttg.async.token, !ttg.async.token, !buf, !buf, i32, !acc, !b) : i32 {
+      %d0 = tt.dot %a, %prev, %c : !a * !b -> !acc
+      %wv = ttg.async_wait %tk {num = 0 : i32}
+      %lv = ttg.local_load %sv token %wv : !buf -> !b
+      %inc = arith.addi %slot, %c1 : i32
+      %lt = arith.cmpi slt, %inc, %c2 : i32
+      %next_slot = arith.select %lt, %inc, %c0 : i32
+      %kn = ttg.memdesc_index %k[%next_slot] : !bank -> !buf
+      %ck = ttg.async_copy_global_to_local %p, %kn : !ptrs -> <64x16xf16, #shared, #smem, mutable>
+      %gk = ttg.async_commit_group tokens %ck
+      %d1 = tt.dot %a, %lv, %d0 : !a * !b -> !acc
+      %wk = ttg.async_wait %tv {num = 0 : i32}
+      %lk = ttg.local_load %sk token %wk : !buf -> !b
+      %vn = ttg.memdesc_index %v[%next_slot] : !bank -> !buf
+      %cv = ttg.async_copy_global_to_local %p, %vn : !ptrs -> <64x16xf16, #shared, #smem, mutable>
+      %gv = ttg.async_commit_group tokens %cv
+      scf.yield %gk, %gv, %kn, %vn, %next_slot, %d1, %lk : !ttg.async.token, !ttg.async.token, !buf, !buf, i32, !acc, !b
+    }
+    tt.return %r#5 : !acc
   }
 
   // NS4-LABEL: tt.func @async_chained_wait_all
@@ -836,27 +908,31 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
   tt.func @async_chained_nw8(%p: !ptrs, %n: i32, %token: !ttg.async.token, %a: !a, %b: !b, %init: !acc) -> !acc {
     %c0 = arith.constant 0 : i32
     %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
     %k = ttg.local_alloc : () -> !bank
     %v = ttg.local_alloc : () -> !bank
     %k0 = ttg.memdesc_index %k[%c0] : !bank -> !buf
     %v0 = ttg.memdesc_index %v[%c0] : !bank -> !buf
-    %r:6 = scf.for %i = %c0 to %n step %c1 iter_args(%tk = %token, %tv = %token, %sk = %k0, %sv = %v0, %c = %init, %prev = %b)
-        -> (!ttg.async.token, !ttg.async.token, !buf, !buf, !acc, !b) : i32 {
+    %r:7 = scf.for %i = %c0 to %n step %c1 iter_args(%tk = %token, %tv = %token, %sk = %k0, %sv = %v0, %slot = %c0, %c = %init, %prev = %b)
+        -> (!ttg.async.token, !ttg.async.token, !buf, !buf, i32, !acc, !b) : i32 {
       %d0 = tt.dot %a, %prev, %c : !a * !b -> !acc
       %wv = ttg.async_wait %tv {num = 0 : i32}
       %lv = ttg.local_load %sv token %wv : !buf -> !b
-      %kn = ttg.memdesc_index %k[%c1] : !bank -> !buf
+      %inc = arith.addi %slot, %c1 : i32
+      %lt = arith.cmpi slt, %inc, %c2 : i32
+      %next_slot = arith.select %lt, %inc, %c0 : i32
+      %kn = ttg.memdesc_index %k[%next_slot] : !bank -> !buf
       %ck = ttg.async_copy_global_to_local %p, %kn : !ptrs -> <64x16xf16, #shared, #smem, mutable>
       %gk = ttg.async_commit_group tokens %ck
       %d1 = tt.dot %a, %lv, %d0 : !a * !b -> !acc
       %wk = ttg.async_wait %tk {num = 0 : i32}
       %lk = ttg.local_load %sk token %wk : !buf -> !b
-      %vn = ttg.memdesc_index %v[%c1] : !bank -> !buf
+      %vn = ttg.memdesc_index %v[%next_slot] : !bank -> !buf
       %cv = ttg.async_copy_global_to_local %p, %vn : !ptrs -> <64x16xf16, #shared, #smem, mutable>
       %gv = ttg.async_commit_group tokens %cv
-      scf.yield %gk, %gv, %kn, %vn, %d1, %lk : !ttg.async.token, !ttg.async.token, !buf, !buf, !acc, !b
+      scf.yield %gk, %gv, %kn, %vn, %next_slot, %d1, %lk : !ttg.async.token, !ttg.async.token, !buf, !buf, i32, !acc, !b
     }
-    tt.return %r#4 : !acc
+    tt.return %r#5 : !acc
   }
 }
 
@@ -1086,6 +1162,128 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
       %b = ttg.local_load %sb token %w : !mb -> !b
       %d = tt.dot_scaled %a, %b, %init lhs = e2m1 rhs = e2m1 {fastMath = false} : !a * !b -> !acc
       scf.yield %da, %db, %idx : !ma, !mb, i32
+    }
+    tt.return
+  }
+}
+
+// -----
+
+// Cross-segment async RAW on the same single-buffered LDS allocation with
+// count-only async_wait {num = 0} must not enable asymmetric sync on gfx942.
+#blocked = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 8], warpsPerCTA = [1, 4], order = [0, 1]}>
+#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 1], instrShape = [16, 16, 16], isTransposed = true}>
+#shared = #ttg.swizzled_shared<{vec = 4, perPhase = 1, maxPhase = 16, order = [0, 1]}>
+#smem = #ttg.shared_memory
+!ptrs = tensor<64x16x!tt.ptr<f16>, #blocked>
+!buf = !ttg.memdesc<64x16xf16, #shared, #smem, mutable>
+!a = tensor<64x64xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>>
+!b = tensor<64x16xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>
+!acc = tensor<64x16xf32, #mma>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx942", "ttg.threads-per-warp" = 64 : i32} {
+  // NS4-LABEL: tt.func @async_chained_same_slot_cross_segment_raw_skipped
+  // NS4-NOT: hcug.cond_barrier
+  // NS4-NOT: rocdl.s.setprio
+  // NS4: scf.for
+  // NS4-NOT: rocdl.s.barrier
+  // NS4: tt.return
+  tt.func @async_chained_same_slot_cross_segment_raw_skipped(%p: !ptrs, %n: i32, %a: !a, %b: !b, %init: !acc) -> !acc {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %buf = ttg.local_alloc : () -> !buf
+    %r:2 = scf.for %i = %c0 to %n step %c1 iter_args(%c = %init, %prev = %b) -> (!acc, !b) : i32 {
+      %d0 = tt.dot %a, %prev, %c : !a * !b -> !acc
+      %w0 = ttg.async_wait {num = 0 : i32}
+      %cp = ttg.async_copy_global_to_local %p, %buf : !ptrs -> !buf
+      %g = ttg.async_commit_group tokens %cp
+      %d1 = tt.dot %a, %prev, %d0 : !a * !b -> !acc
+      %w1 = ttg.async_wait {num = 0 : i32}
+      %x = ttg.local_load %buf token %w1 : !buf -> !b
+      scf.yield %d1, %x : !acc, !b
+    }
+    tt.return %r#0 : !acc
+  }
+}
+
+// -----
+
+// 4-slice dot on gfx942 where dot.getC() depends on gLoadOps[1] must bail out
+// cleanly instead of emitting dotSlice[0] before gLoadOps[1].
+#blockedA = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [8, 8], warpsPerCTA = [8, 1], order = [1, 0]}>
+#blockedB = #ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [8, 8], warpsPerCTA = [1, 8], order = [0, 1]}>
+#mma4 = #ttg.amd_mfma<{version = 3, warpsPerCTA = [2, 4], instrShape = [16, 16, 4], isTransposed = true}>
+#sharedA = #ttg.swizzled_shared<{vec = 4, perPhase = 1, maxPhase = 16, order = [1, 0]}>
+#sharedB = #ttg.swizzled_shared<{vec = 4, perPhase = 1, maxPhase = 16, order = [0, 1]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx942", "ttg.threads-per-warp" = 64 : i32} {
+  // NS2-LABEL: tt.func public @pingpong_four_slice_acc_depends_on_gload1_skipped
+  // NS2-NOT: hcug.cond_barrier
+  // NS2-NOT: ttg.memdesc_subslice
+  // NS2-NOT: rocdl.s.setprio
+  // NS2: tt.dot
+  tt.func public @pingpong_four_slice_acc_depends_on_gload1_skipped(
+      %arg0: tensor<128x128x!tt.ptr<f32>, #blockedA>,
+      %arg1: tensor<128x128x!tt.ptr<f32>, #mma4>,
+      %arg2: i32) {
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #mma4>
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %a_ring = ttg.local_alloc : () -> !ttg.memdesc<1x128x128xf32, #sharedA, #smem, mutable>
+    %b_ring = ttg.local_alloc : () -> !ttg.memdesc<1x128x128xf32, #sharedB, #smem, mutable>
+    %a0 = ttg.memdesc_index %a_ring[%c0] : !ttg.memdesc<1x128x128xf32, #sharedA, #smem, mutable> -> !ttg.memdesc<128x128xf32, #sharedA, #smem, mutable>
+    %b0 = ttg.memdesc_index %b_ring[%c0] : !ttg.memdesc<1x128x128xf32, #sharedB, #smem, mutable> -> !ttg.memdesc<128x128xf32, #sharedB, #smem, mutable>
+    %r:4 = scf.for %iv = %c0 to %arg2 step %c1 iter_args(%acc = %cst, %idx = %c0, %sa = %a0, %sb = %b0)
+        -> (tensor<128x128xf32, #mma4>, i32, !ttg.memdesc<128x128xf32, #sharedA, #smem, mutable>, !ttg.memdesc<128x128xf32, #sharedB, #smem, mutable>) : i32 {
+      %ga = tt.load %arg0 : tensor<128x128x!tt.ptr<f32>, #blockedA>
+      %gb = tt.load %arg1 : tensor<128x128x!tt.ptr<f32>, #mma4>
+      %la = ttg.local_load %sa : !ttg.memdesc<128x128xf32, #sharedA, #smem, mutable> -> tensor<128x128xf32, #ttg.dot_op<{opIdx = 0, parent = #mma4, kWidth = 1}>>
+      %lb = ttg.local_load %sb : !ttg.memdesc<128x128xf32, #sharedB, #smem, mutable> -> tensor<128x128xf32, #ttg.dot_op<{opIdx = 1, parent = #mma4, kWidth = 1}>>
+      %dot = tt.dot %la, %lb, %gb : tensor<128x128xf32, #ttg.dot_op<{opIdx = 0, parent = #mma4, kWidth = 1}>> * tensor<128x128xf32, #ttg.dot_op<{opIdx = 1, parent = #mma4, kWidth = 1}>> -> tensor<128x128xf32, #mma4>
+      %nsa = ttg.memdesc_index %a_ring[%idx] : !ttg.memdesc<1x128x128xf32, #sharedA, #smem, mutable> -> !ttg.memdesc<128x128xf32, #sharedA, #smem, mutable>
+      ttg.local_store %ga, %nsa : tensor<128x128xf32, #blockedA> -> !ttg.memdesc<128x128xf32, #sharedA, #smem, mutable>
+      %nsb = ttg.memdesc_index %b_ring[%idx] : !ttg.memdesc<1x128x128xf32, #sharedB, #smem, mutable> -> !ttg.memdesc<128x128xf32, #sharedB, #smem, mutable>
+      ttg.local_store %gb, %nsb : tensor<128x128xf32, #mma4> -> !ttg.memdesc<128x128xf32, #sharedB, #smem, mutable>
+      scf.yield %dot, %idx, %nsa, %nsb : tensor<128x128xf32, #mma4>, i32, !ttg.memdesc<128x128xf32, #sharedA, #smem, mutable>, !ttg.memdesc<128x128xf32, #sharedB, #smem, mutable>
+    }
+    tt.return
+  }
+}
+
+// -----
+
+// 2-slice dot on gfx942 whose A shared layout cannot be split along K without
+// violating MemDescSubsliceOp swizzle rules must bail out cleanly.
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [8, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 8], warpsPerCTA = [1, 8], order = [0, 1]}>
+#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [2, 4], instrShape = [16, 16, 16], isTransposed = true}>
+#shared_nosplit = #ttg.swizzled_shared<{vec = 4, perPhase = 4, maxPhase = 16, order = [0, 1]}>
+#shared1 = #ttg.swizzled_shared<{vec = 4, perPhase = 1, maxPhase = 16, order = [0, 1]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx942", "ttg.threads-per-warp" = 64 : i32} {
+  // NS2-LABEL: tt.func public @pingpong_unsplittable_swizzle_skipped
+  // NS2-NOT: hcug.cond_barrier
+  // NS2-NOT: ttg.memdesc_subslice
+  // NS2-NOT: rocdl.s.setprio
+  // NS2: tt.dot
+  tt.func public @pingpong_unsplittable_swizzle_skipped(%arg0: tensor<256x64x!tt.ptr<f16>, #blocked1>, %arg1: tensor<64x128x!tt.ptr<f16>, #blocked>, %arg2: i32) {
+    %cst = arith.constant dense<0.000000e+00> : tensor<256x128xf32, #mma>
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %21 = ttg.local_alloc : () -> !ttg.memdesc<1x256x64xf16, #shared_nosplit, #smem, mutable>
+    %22 = ttg.local_alloc : () -> !ttg.memdesc<1x64x128xf16, #shared1, #smem, mutable>
+    %23 = ttg.memdesc_index %21[%c0_i32] : !ttg.memdesc<1x256x64xf16, #shared_nosplit, #smem, mutable> -> !ttg.memdesc<256x64xf16, #shared_nosplit, #smem, mutable>
+    %24 = ttg.memdesc_index %22[%c0_i32] : !ttg.memdesc<1x64x128xf16, #shared1, #smem, mutable> -> !ttg.memdesc<64x128xf16, #shared1, #smem, mutable>
+    %25:4 = scf.for %iv = %c0_i32 to %arg2 step %c1_i32 iter_args(%acc = %cst, %idx = %c0_i32, %sa = %23, %sb = %24) -> (tensor<256x128xf32, #mma>, i32, !ttg.memdesc<256x64xf16, #shared_nosplit, #smem, mutable>, !ttg.memdesc<64x128xf16, #shared1, #smem, mutable>) : i32 {
+      %ga = tt.load %arg0 : tensor<256x64x!tt.ptr<f16>, #blocked1>
+      %gb = tt.load %arg1 : tensor<64x128x!tt.ptr<f16>, #blocked>
+      %la = ttg.local_load %sa : !ttg.memdesc<256x64xf16, #shared_nosplit, #smem, mutable> -> tensor<256x64xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>>
+      %lb = ttg.local_load %sb : !ttg.memdesc<64x128xf16, #shared1, #smem, mutable> -> tensor<64x128xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>
+      %dot = tt.dot %la, %lb, %acc : tensor<256x64xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>> * tensor<64x128xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>> -> tensor<256x128xf32, #mma>
+      %nsa = ttg.memdesc_index %21[%idx] : !ttg.memdesc<1x256x64xf16, #shared_nosplit, #smem, mutable> -> !ttg.memdesc<256x64xf16, #shared_nosplit, #smem, mutable>
+      ttg.local_store %ga, %nsa : tensor<256x64xf16, #blocked1> -> !ttg.memdesc<256x64xf16, #shared_nosplit, #smem, mutable>
+      %nsb = ttg.memdesc_index %22[%idx] : !ttg.memdesc<1x64x128xf16, #shared1, #smem, mutable> -> !ttg.memdesc<64x128xf16, #shared1, #smem, mutable>
+      ttg.local_store %gb, %nsb : tensor<64x128xf16, #blocked> -> !ttg.memdesc<64x128xf16, #shared1, #smem, mutable>
+      scf.yield %dot, %idx, %nsa, %nsb : tensor<256x128xf32, #mma>, i32, !ttg.memdesc<256x64xf16, #shared_nosplit, #smem, mutable>, !ttg.memdesc<64x128xf16, #shared1, #smem, mutable>
     }
     tt.return
   }

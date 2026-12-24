@@ -192,6 +192,20 @@ mlir::ChainedDotSchedule::checkPreconditions(scf::ForOp forOp, int numStages,
     return failure();
   }
 
+  // ChainedDotSchedule hoists dotOps[0] and its dependencies into an earlier
+  // stage than dotOps[1], which could reorder or speculatively hoist volatile
+  // loads in the loop body even if excluded from loadToInfo.
+  auto hasVolatile = forOp.getBody()->walk([](Operation *op) {
+    if (auto load = dyn_cast<tt::LoadOp>(op); load && load.getIsVolatile())
+      return WalkResult::interrupt();
+    if (auto load = dyn_cast<tt::MatrixLoadOp>(op);
+        load && load.getIsVolatile())
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  if (hasVolatile.wasInterrupted())
+    return failure();
+
   return success();
 }
 
@@ -378,13 +392,8 @@ LogicalResult scheduleLoads(const LoadToInfoMap &loadToInfo, int maxDist,
   // with a non-one step in case the number of stages given by the user is
   // large.
   assert(numStages >= 2 && "requires num_stages=2 at least");
-#ifdef __FLAGTREE_PIPELINE_ENHANCE__
   int step = computeLoadStageStep(numStages, maxDist);
   LDBG("stagesBetweenLoads = " << step);
-#else  // __FLAGTREE_PIPELINE_ENHANCE__
-  unsigned stagesBetweenLoads = llvm::divideCeil(numStages - 2, maxDist + 1);
-  LDBG("stagesBetweenLoads = " << stagesBetweenLoads);
-#endif // __FLAGTREE_PIPELINE_ENHANCE__
 
   // Put the root uses of the loads in the last stage.
   for (auto &[loadOp, info] : loadToInfo) {
@@ -395,13 +404,8 @@ LogicalResult scheduleLoads(const LoadToInfoMap &loadToInfo, int maxDist,
 
   // Assign stages to the loads.
   for (auto [loadOp, info] : loadToInfo) {
-#ifdef __FLAGTREE_PIPELINE_ENHANCE__
     int stage = (maxDist - info.distToUse) * step;
     schedule.insert(loadOp, stage, clusters[SCHED_GLOBAL_LOAD]);
-#else  // __FLAGTREE_PIPELINE_ENHANCE__
-    int stage = (maxDist - info.distToUse) * stagesBetweenLoads;
-    schedule.insert(loadOp, stages[stage], clusters[SCHED_GLOBAL_LOAD]);
-#endif // __FLAGTREE_PIPELINE_ENHANCE__
   }
 
   return success();
@@ -603,6 +607,15 @@ void pipelineLoop(scf::ForOp forOp, int numStages, bool prefetchIndexLoads) {
 #else  // __FLAGTREE_PIPELINE_ENHANCE__
 void pipelineLoop(scf::ForOp forOp, int numStages) {
 #endif // __FLAGTREE_PIPELINE_ENHANCE__
+  // Pipeline.cpp's streamPredication (wrapInMaskOp) cannot predicate
+  // tt.matrix_load, so skip loops that still contain a MatrixLoadOp (for
+  // example, a volatile MatrixLoadOp intentionally skipped by
+  // MlsStreamPipeline).
+  auto hasMatrixLoad = forOp.getBody()->walk(
+      [](tt::MatrixLoadOp) { return WalkResult::interrupt(); });
+  if (hasMatrixLoad.wasInterrupted())
+    return;
+
   triton::HCU::ModuleAxisInfoAnalysis axisInfoAnalysis(
       forOp->getParentOfType<ModuleOp>());
 

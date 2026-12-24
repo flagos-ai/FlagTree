@@ -208,8 +208,12 @@ def test_pipeline_enhance_interaction_with_pingpong_itt(monkeypatch):
             "use_block_pingpong": True,
             "use_in_thread_transpose": False,
         })
-        assert combo_opts.pipeline_index_prefetch is False
-        assert combo_opts.pipeline_merge_loads == "any"
+        if HIPBackend._has_pipeline_enhance_passes():
+            assert combo_opts.pipeline_index_prefetch is False
+            assert combo_opts.pipeline_merge_loads == "any"
+        else:
+            assert combo_opts.pipeline_index_prefetch is True
+            assert combo_opts.pipeline_merge_loads == "off"
         assert combo_opts.use_block_pingpong is True
         assert combo_opts.use_in_thread_transpose is False
         assert combo_opts.hash() != default_opts.hash()
@@ -233,7 +237,11 @@ def test_pipeline_enhance_interaction_with_pingpong_itt(monkeypatch):
                 backend.set_env_option_defaults({"pipeline_merge_loads": "invalid"})
 
         monkeypatch.setenv("FLAGTREE_PIPELINE_ENHANCE", "0")
-        assert get_cache_invalidating_env_vars().get("FLAGTREE_PIPELINE_ENHANCE") == "false"
+        env_vars = get_cache_invalidating_env_vars()
+        if HIPBackend._has_pipeline_enhance_passes():
+            assert env_vars.get("FLAGTREE_PIPELINE_ENHANCE") == "false"
+        else:
+            assert "FLAGTREE_PIPELINE_ENHANCE" not in env_vars
 
 
 def test_pipeline_enhance_macro_off_cache_normalization(monkeypatch):
@@ -241,11 +249,63 @@ def test_pipeline_enhance_macro_off_cache_normalization(monkeypatch):
     monkeypatch.setattr(HIPBackend, "_has_pipeline_enhance_passes", staticmethod(lambda: False))
     with knobs.hcu.scope():
         knobs.hcu.pipeline_enhance = True
-        default_opts = backend.parse_options({})
-        custom_opts = backend.parse_options({
-            "pipeline_index_prefetch": False,
+        raw_default = {"num_warps": 4}
+        raw_custom = {
             "pipeline_merge_loads": "any",
-        })
+            "num_warps": 4,
+            "pipeline_index_prefetch": False,
+        }
+        backend.set_env_option_defaults(raw_default)
+        backend.set_env_option_defaults(raw_custom)
+        assert raw_custom == raw_default
+        # Canonical key order guarantees identical str(options) JIT cache keys.
+        assert list(raw_custom.keys()) == list(raw_default.keys())
+        assert str(raw_custom) == str(raw_default)
+        default_opts = backend.parse_options(raw_default)
+        custom_opts = backend.parse_options(raw_custom)
         assert custom_opts.pipeline_index_prefetch is True
         assert custom_opts.pipeline_merge_loads == "off"
         assert custom_opts.hash() == default_opts.hash()
+
+
+def test_frozen_options_survive_knob_mutation_during_async_compile(monkeypatch):
+    monkeypatch.delenv("TRITON_HIP_USE_BLOCK_PINGPONG", raising=False)
+    monkeypatch.delenv("TRITON_HIP_USE_IN_THREAD_TRANSPOSE", raising=False)
+    monkeypatch.delenv("FLAGTREE_PIPELINE_ENHANCE", raising=False)
+    backend = _make_backend("gfx936")
+    with knobs.hcu.scope():
+        for extra in ({}, {"descriptor_dtypes": ()}):
+            knobs.hcu.use_block_pingpong = True
+            knobs.hcu.use_in_thread_transpose = True
+            knobs.hcu.pipeline_enhance = True
+            submitted = backend.parse_options({
+                "pipeline_index_prefetch": False,
+                "pipeline_merge_loads": "all",
+                **extra,
+            })
+            submitted_hash = submitted.hash()
+
+            # Simulate knobs changing before an async worker calls parse_options(submitted.__dict__)
+            # and _add_schedule_loops(pm, reparsed).
+            knobs.hcu.use_block_pingpong = False
+            knobs.hcu.use_in_thread_transpose = False
+            knobs.hcu.pipeline_enhance = False
+            reparsed = backend.parse_options(dict(submitted.__dict__))
+            assert reparsed.use_block_pingpong is True
+            assert reparsed.use_in_thread_transpose is True
+            assert reparsed.pipeline_index_prefetch == submitted.pipeline_index_prefetch
+            assert reparsed.pipeline_merge_loads == submitted.pipeline_merge_loads
+            assert reparsed.hash() == submitted_hash
+
+            if HIPBackend._has_pipeline_enhance_passes():
+                calls = []
+                monkeypatch.setattr(
+                    "triton._C.libtriton.hcu.passes.ttgpuir.add_schedule_loops",
+                    lambda pm, ns, pip=True: calls.append(("sched", ns, pip)),
+                )
+                monkeypatch.setattr(
+                    "triton._C.libtriton.hcu.passes.ttgpuir.add_merge_duplicate_loads",
+                    lambda pm, mode: calls.append(("merge", mode)),
+                )
+                HIPBackend._add_schedule_loops(None, reparsed)
+                assert calls == [("sched", reparsed.num_stages, False), ("merge", "all")]

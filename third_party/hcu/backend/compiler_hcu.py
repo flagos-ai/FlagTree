@@ -243,6 +243,7 @@ class HIPOptions:
 
     def hash(self):
         values = dict(self.__dict__)
+        values.pop("env_options_resolved", None)
         values["extern_libs"] = extern_libs_hash(self.extern_libs)
         key = '_'.join([f'{name}-{val}' for name, val in values.items()])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -265,39 +266,55 @@ class HIPBackend(BaseBackend):
     def get_target_name(self, options) -> str:
         return f"hip:{options.arch}"
 
-    def set_env_option_defaults(self, options: dict) -> None:
+    def set_env_option_defaults(self, options: dict, *, apply_env_overrides: bool = True) -> None:
         arch = options.get("arch") or knobs.runtime.override_arch or self.target.arch
         # knobs.hcu.use_async_copy is an env_bool (default False), so an explicit
         # per-kernel use_async_copy overrides the env default, whereas env_opt_bool
         # knobs (use_block_pingpong, use_in_thread_transpose) and pipeline_enhance
-        # override per-kernel options.
-        use_async_copy = options.get("use_async_copy")
+        # override per-kernel options. Pop and re-insert in canonical order so
+        # normalized options dicts produce identical JIT cache keys.
+        use_async_copy = options.pop("use_async_copy", None)
+        use_block_pingpong = options.pop("use_block_pingpong", None)
+        use_in_thread_transpose = options.pop("use_in_thread_transpose", None)
+        pip = options.pop("pipeline_index_prefetch", None)
+        pml = options.pop("pipeline_merge_loads", None)
+
         if use_async_copy is None:
             use_async_copy = bool(knobs.hcu.use_async_copy)
         elif not isinstance(use_async_copy, bool):
             raise ValueError(f"use_async_copy must be a bool or None, got {use_async_copy!r}")
-        options["use_async_copy"] = use_async_copy
-        options["use_block_pingpong"] = is_pingpong_schedule_enabled(arch, use_async_copy,
-                                                                     options.get("use_block_pingpong"))
-        options["use_in_thread_transpose"] = is_in_thread_transpose_enabled(arch,
-                                                                            options.get("use_in_thread_transpose"))
+
+        if not apply_env_overrides and use_block_pingpong is not None:
+            if not isinstance(use_block_pingpong, bool):
+                raise ValueError(f"use_block_pingpong must be a bool or None, got {use_block_pingpong!r}")
+        else:
+            use_block_pingpong = is_pingpong_schedule_enabled(arch, use_async_copy, use_block_pingpong)
+
+        if not apply_env_overrides and use_in_thread_transpose is not None:
+            if not isinstance(use_in_thread_transpose, bool):
+                raise ValueError(f"use_in_thread_transpose must be a bool or None, got {use_in_thread_transpose!r}")
+        else:
+            use_in_thread_transpose = is_in_thread_transpose_enabled(arch, use_in_thread_transpose)
+
         # begin flagtree pipeline enhance
-        pip = options.get("pipeline_index_prefetch")
         if pip is None:
             pip = HIPOptions.pipeline_index_prefetch
         elif not isinstance(pip, bool):
             raise ValueError(f"pipeline_index_prefetch must be a bool, got {pip!r}")
-        pml = options.get("pipeline_merge_loads")
         if pml is None:
             pml = HIPOptions.pipeline_merge_loads
         elif pml not in ("off", "all", "any"):
             raise ValueError(f"pipeline_merge_loads must be 'off', 'all' or 'any', got {pml!r}")
-        if not knobs.hcu.pipeline_enhance or not self._has_pipeline_enhance_passes():
+        if not self._has_pipeline_enhance_passes() or (apply_env_overrides and not knobs.hcu.pipeline_enhance):
             pip = True
             pml = "off"
+        # end flagtree pipeline enhance
+
+        options["use_async_copy"] = use_async_copy
+        options["use_block_pingpong"] = use_block_pingpong
+        options["use_in_thread_transpose"] = use_in_thread_transpose
         options["pipeline_index_prefetch"] = pip
         options["pipeline_merge_loads"] = pml
-        # end flagtree pipeline enhance
 
     def parse_options(self, opts) -> Any:
         legacy_sched_variant = opts.pop("instruction_sched_variant", None)
@@ -339,9 +356,13 @@ class HIPBackend(BaseBackend):
         opts.pop("enable_mmacfuse", None)
         opts.pop("reorder_instr", None)
 
+        # HIPOptions.__dict__ passed by jit.py async_compile -> compiler.py
+        # carries an explicit env_options_resolved marker set by parse_options;
+        # preserve those frozen values even if knobs.hcu changes later.
+        frozen = bool(opts.get("env_options_resolved", False))
         args.update({k: opts[k] for k in HIPOptions.__dataclass_fields__.keys() \
                      if k in opts and opts[k] is not None})
-        self.set_env_option_defaults(args)
+        self.set_env_option_defaults(args, apply_env_overrides=not frozen)
 
         # Consume the legacy `instruction_sched_variant` option and map it to
         # `schedule_hint`. If both are present, keep the explicit schedule_hint.
@@ -364,7 +385,9 @@ class HIPBackend(BaseBackend):
             args.pop("wdra_num_mma_regs_main", None)
             args.pop("wdra_num_mma_regs_tail", None)
 
-        return HIPOptions(**args)
+        options = HIPOptions(**args)
+        object.__setattr__(options, "env_options_resolved", True)
+        return options
 
     def pack_metadata(self, metadata):
         return (
@@ -644,7 +667,8 @@ class HIPBackend(BaseBackend):
                                                                              and not global_prefetch)
         hcu.passes.ttgpuir.add_mls_stream_pipeline(pm, options.num_stages, global_prefetch, async_copy_single_buffer)
 
-        use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy, options.use_block_pingpong)
+        use_block_pingpong = (is_pingpong_schedule_enabled(options.arch, use_async_copy)
+                              if options.use_block_pingpong is None else options.use_block_pingpong)
         HIPBackend._add_schedule_loops(pm, options)  # flagtree pipeline enhance
 
         if not options.wasp_enabled:
@@ -664,7 +688,9 @@ class HIPBackend(BaseBackend):
         hcu.passes.ttgpuir.add_mls_lowering_pass(pm)
 
         passes.ttgpuir.add_reduce_data_duplication(pm)
-        if is_in_thread_transpose_enabled(options.arch, options.use_in_thread_transpose):
+        use_in_thread_transpose = (is_in_thread_transpose_enabled(options.arch)
+                                   if options.use_in_thread_transpose is None else options.use_in_thread_transpose)
+        if use_in_thread_transpose:
             hcu.passes.ttgpuir.add_in_thread_transpose(pm)
             passes.ttgpuir.add_remove_layout_conversions(pm)
         hcu.passes.ttgpuir.add_reorder_instructions(pm)
@@ -721,14 +747,16 @@ class HIPBackend(BaseBackend):
         if not HIPBackend._has_pipeline_enhance_passes():
             hcu.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
             return
-        enhance = knobs.hcu.pipeline_enhance
-        hcu.passes.ttgpuir.add_schedule_loops(
-            pm,
-            options.num_stages,
-            (not enhance) or options.pipeline_index_prefetch,
-        )
-        if enhance and options.pipeline_merge_loads != "off":
-            hcu.passes.ttgpuir.add_merge_duplicate_loads(pm, options.pipeline_merge_loads)
+        if options.__dict__.get("env_options_resolved", False):
+            pip = options.pipeline_index_prefetch
+            pml = options.pipeline_merge_loads
+        else:
+            enhance = knobs.hcu.pipeline_enhance
+            pip = (not enhance) or options.pipeline_index_prefetch
+            pml = options.pipeline_merge_loads if enhance else "off"
+        hcu.passes.ttgpuir.add_schedule_loops(pm, options.num_stages, pip)
+        if pml != "off":
+            hcu.passes.ttgpuir.add_merge_duplicate_loads(pm, pml)
 
     # end flagtree pipeline enhance
 

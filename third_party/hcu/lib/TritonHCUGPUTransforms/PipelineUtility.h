@@ -62,13 +62,11 @@ enum SchedType {
 using Clusters = std::array<triton::CoarseSchedule::Cluster, SCHED_SIZE>;
 using Stages = std::array<int, SCHED_SIZE>;
 
-#ifdef __FLAGTREE_PIPELINE_ENHANCE__
 // Keep ScheduleLoops and LowerLoops aligned on stage stride so
 // maxDist * step < numStages - 1 for every valid (numStages, maxDist).
 inline int computeLoadStageStep(int numStages, int maxDist) {
   return std::max(1, (numStages - 1) / (maxDist + 1));
 }
-#endif // __FLAGTREE_PIPELINE_ENHANCE__
 } // namespace SingleDotSchedule
 
 namespace ChainedDotSchedule {

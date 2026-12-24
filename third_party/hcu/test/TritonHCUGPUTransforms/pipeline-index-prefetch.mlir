@@ -144,3 +144,129 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %res#1 : tensor<64x64xf32, #mma>
   }
 }
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [16, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 1], instrShape = [32, 32, 8], isTransposed = true}>
+#dot_a = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>
+#dot_b = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx936", "ttg.threads-per-warp" = 64 : i32} {
+  // Diamond dependency through dot-layout conversion: %a feeds both dot operand A
+  // (distance 0) and %b's `other` operand (distance 1). Load %a must be excluded
+  // from conflicting-distance pipelining and must not be staged into LDS with a
+  // local_load pulled before its local_store.
+  // SCHED-LABEL: tt.func @single_dot_diamond_through_convert
+  // SCHED: scf.for
+  // SCHED: %{{.*}} = tt.load %{{[^ ]+}} : tensor<64x64x!tt.ptr<f16>, #blocked>
+  // SCHED: tt.load %{{[^,]+}}, %{{[^,]+}}, %{{[^ ]+}} {hcug.pipelined_load_dist = 0 : i32
+  // PIPE-LABEL: tt.func @single_dot_diamond_through_convert
+  // PIPE-COUNT-1: ttg.local_alloc
+  // PIPE-NOT: ttg.local_alloc
+  // PIPE: scf.for
+  // PIPE: tt.dot
+  tt.func @single_dot_diamond_through_convert(
+      %lb : i32, %ub : i32, %step : i32,
+      %pa : tensor<64x64x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 64]> : tensor<2xi32>},
+      %pb : tensor<64x64x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 64]> : tensor<2xi32>},
+      %mask : tensor<64x64xi1, #blocked> {tt.constancy = dense<[1, 64]> : tensor<2xi32>}) -> tensor<64x64xf32, #mma> {
+    %c_init = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #mma>
+    %res = scf.for %iv = %lb to %ub step %step iter_args(%acc = %c_init)
+        -> (tensor<64x64xf32, #mma>) : i32 {
+      %a = tt.load %pa : tensor<64x64x!tt.ptr<f16>, #blocked>
+      %ad = ttg.convert_layout %a : tensor<64x64xf16, #blocked> -> tensor<64x64xf16, #dot_a>
+      %neg = arith.negf %ad : tensor<64x64xf16, #dot_a>
+      %other = ttg.convert_layout %neg : tensor<64x64xf16, #dot_a> -> tensor<64x64xf16, #blocked>
+      %b = tt.load %pb, %mask, %other : tensor<64x64x!tt.ptr<f16>, #blocked>
+      %bd = ttg.convert_layout %b : tensor<64x64xf16, #blocked> -> tensor<64x64xf16, #dot_b>
+      %d = tt.dot %ad, %bd, %acc : tensor<64x64xf16, #dot_a> * tensor<64x64xf16, #dot_b> -> tensor<64x64xf32, #mma>
+      scf.yield %d : tensor<64x64xf32, #mma>
+    }
+    tt.return %res : tensor<64x64xf32, #mma>
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [16, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 1], instrShape = [32, 32, 8], isTransposed = true}>
+#dot_a = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>
+#dot_b = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx936", "ttg.threads-per-warp" = 64 : i32} {
+  // Explicit tt.num_stages on scf.for enables the secondary pipelineWithoutDot
+  // pass; dot-reachable address ops must not be re-walked at distance 0 and
+  // exclude legitimate indirect index loads.
+  // PREF3-LABEL: tt.func @explicit_num_stages_indirect_load_preserved
+  // PREF3: tt.load %{{.*}} {hcug.pipelined_load_dist = 1 : i32, loop.cluster = 0 : i32, loop.stage = 0 : i32}
+  // PREF3: tt.load %{{.*}} {hcug.pipelined_load_dist = 0 : i32, loop.cluster = 0 : i32, loop.stage = 1 : i32}
+  // PIPE-LABEL: tt.func @explicit_num_stages_indirect_load_preserved
+  // PIPE: scf.for
+  // PIPE: tt.dot
+  tt.func @explicit_num_stages_indirect_load_preserved(
+      %lb : i32, %ub : i32, %step : i32,
+      %p_idx : tensor<64x32x!tt.ptr<i32>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 32]> : tensor<2xi32>},
+      %data_base : tensor<64x32x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 32]> : tensor<2xi32>},
+      %b : tensor<32x64xf16, #dot_b>) -> tensor<64x64xf32, #mma> {
+    %c_init = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #mma>
+    %c1 = arith.constant dense<1> : tensor<64x32xi32, #blocked>
+    %res:2 = scf.for %iv = %lb to %ub step %step iter_args(%p = %p_idx, %acc = %c_init)
+        -> (tensor<64x32x!tt.ptr<i32>, #blocked>, tensor<64x64xf32, #mma>) : i32 {
+      %next_p = tt.addptr %p, %c1 : tensor<64x32x!tt.ptr<i32>, #blocked>, tensor<64x32xi32, #blocked>
+      %idx = tt.load %p : tensor<64x32x!tt.ptr<i32>, #blocked>
+      %dptr = tt.addptr %data_base, %idx {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 32]> : tensor<2xi32>, tt.constancy = dense<[1, 1]> : tensor<2xi32>} : tensor<64x32x!tt.ptr<f16>, #blocked>, tensor<64x32xi32, #blocked>
+      %val = tt.load %dptr : tensor<64x32x!tt.ptr<f16>, #blocked>
+      %val_dot = ttg.convert_layout %val : tensor<64x32xf16, #blocked> -> tensor<64x32xf16, #dot_a>
+      %d = tt.dot %val_dot, %b, %acc : tensor<64x32xf16, #dot_a> * tensor<32x64xf16, #dot_b> -> tensor<64x64xf32, #mma>
+      scf.yield %next_p, %d : tensor<64x32x!tt.ptr<i32>, #blocked>, tensor<64x64xf32, #mma>
+    } {tt.num_stages = 4 : i32}
+    tt.return %res#1 : tensor<64x64xf32, #mma>
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [16, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#smem = #ttg.shared_memory
+#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 1], instrShape = [32, 32, 8], isTransposed = true}>
+#dot_a = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>
+#dot_b = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx936", "ttg.threads-per-warp" = 64 : i32} {
+  // Independent LowerLoops test for feedsNonDotLoadInLoop through an immediate
+  // ttg.local_alloc -> ttg.local_load -> tt.addptr -> tt.load -> tt.dot chain:
+  // %idx is scheduled at dist 1 and must stay register-pipelined rather than
+  // being LDS-staged as a dot operand (which would pull local_load before
+  // local_store).
+  // PREF5-LABEL: tt.func @lower_loops_local_alloc_feeds_load_not_staged
+  // PREF5: tt.load %{{.*}} {hcug.pipelined_load_dist = 1 : i32, loop.cluster = 0 : i32, loop.stage = 0 : i32}
+  // PREF5: tt.load %{{.*}} {hcug.pipelined_load_dist = 0 : i32, loop.cluster = 0 : i32, loop.stage = 2 : i32}
+  // PIPE5_PREF-LABEL: tt.func @lower_loops_local_alloc_feeds_load_not_staged
+  // PIPE5_PREF-NOT: ttg.local_alloc : () -> !ttg.memdesc<{{[0-9]+}}x64x32xi32
+  // PIPE5_PREF: ttg.local_alloc : () -> !ttg.memdesc<2x64x32xf16
+  // PIPE5_PREF: scf.for
+  // PIPE5_PREF: tt.dot
+  tt.func @lower_loops_local_alloc_feeds_load_not_staged(
+      %lb : i32, %ub : i32, %step : i32,
+      %p_idx : tensor<64x32x!tt.ptr<i32>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 32]> : tensor<2xi32>},
+      %data_base : tensor<64x32x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 32]> : tensor<2xi32>},
+      %b : tensor<32x64xf16, #dot_b>) -> tensor<64x64xf32, #mma> {
+    %c_init = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #mma>
+    %c1 = arith.constant dense<1> : tensor<64x32xi32, #blocked>
+    %res:2 = scf.for %iv = %lb to %ub step %step iter_args(%p = %p_idx, %acc = %c_init)
+        -> (tensor<64x32x!tt.ptr<i32>, #blocked>, tensor<64x64xf32, #mma>) : i32 {
+      %next_p = tt.addptr %p, %c1 : tensor<64x32x!tt.ptr<i32>, #blocked>, tensor<64x32xi32, #blocked>
+      %idx = tt.load %p : tensor<64x32x!tt.ptr<i32>, #blocked>
+      %idx_smem = ttg.local_alloc %idx : (tensor<64x32xi32, #blocked>) -> !ttg.memdesc<64x32xi32, #shared, #smem>
+      %idx_ld = ttg.local_load %idx_smem : !ttg.memdesc<64x32xi32, #shared, #smem> -> tensor<64x32xi32, #blocked>
+      %dptr = tt.addptr %data_base, %idx_ld {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 32]> : tensor<2xi32>, tt.constancy = dense<[1, 1]> : tensor<2xi32>} : tensor<64x32x!tt.ptr<f16>, #blocked>, tensor<64x32xi32, #blocked>
+      %val = tt.load %dptr : tensor<64x32x!tt.ptr<f16>, #blocked>
+      %val_dot = ttg.convert_layout %val : tensor<64x32xf16, #blocked> -> tensor<64x32xf16, #dot_a>
+      %d = tt.dot %val_dot, %b, %acc : tensor<64x32xf16, #dot_a> * tensor<32x64xf16, #dot_b> -> tensor<64x64xf32, #mma>
+      scf.yield %next_p, %d : tensor<64x32x!tt.ptr<i32>, #blocked>, tensor<64x64xf32, #mma>
+    }
+    tt.return %res#1 : tensor<64x64xf32, #mma>
+  }
+}

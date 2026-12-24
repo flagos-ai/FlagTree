@@ -580,26 +580,90 @@ bool exceedsGfx936DotRegBudget(const GlobalToSharedMemoryOpChain &pattern,
     }
     return dotVGPRs > kMaxDotVGPRsForITT;
   };
-  SmallVector<Operation *> worklist;
-  DenseSet<Operation *> visited;
-  for (auto load : pattern.localLoads) {
-    Block *loadBlock = load->getBlock();
-    for (Operation *user : load->getUsers()) {
-      if (user->getBlock() == loadBlock && visited.insert(user).second)
-        worklist.push_back(user);
-    }
-  }
+  SmallVector<Value> worklist;
+  DenseSet<Value> visited;
+  auto enqueue = [&](Value v) {
+    if (v && visited.insert(v).second)
+      worklist.push_back(v);
+  };
+  for (auto load : pattern.localLoads)
+    enqueue(load.getResult());
+
   while (!worklist.empty()) {
-    Operation *op = worklist.pop_back_val();
-    if (exceeds(op))
-      return true;
-    if (op->getNumRegions() != 0 || op->getNumResults() != 1 ||
-        !isMemoryEffectFree(op))
-      continue;
-    Block *opBlock = op->getBlock();
-    for (Operation *user : op->getUsers()) {
-      if (user->getBlock() == opBlock && visited.insert(user).second)
-        worklist.push_back(user);
+    Value cur = worklist.pop_back_val();
+    for (OpOperand &use : cur.getUses()) {
+      Operation *user = use.getOwner();
+      if (exceeds(user))
+        return true;
+      if (auto yield = dyn_cast<scf::YieldOp>(user)) {
+        unsigned idx = use.getOperandNumber();
+        Operation *parent = yield->getParentOp();
+        if (auto ifOp = dyn_cast<scf::IfOp>(parent)) {
+          if (idx < ifOp.getNumResults())
+            enqueue(ifOp.getResult(idx));
+        } else if (auto forOp = dyn_cast<scf::ForOp>(parent)) {
+          if (idx < forOp.getRegionIterArgs().size())
+            enqueue(forOp.getRegionIterArg(idx));
+          if (idx < forOp.getNumResults())
+            enqueue(forOp.getResult(idx));
+        } else if (auto whileOp = dyn_cast<scf::WhileOp>(parent)) {
+          if (idx < whileOp.getBeforeArguments().size())
+            enqueue(whileOp.getBeforeArguments()[idx]);
+        }
+        continue;
+      }
+      if (auto cond = dyn_cast<scf::ConditionOp>(user)) {
+        unsigned idx = use.getOperandNumber();
+        if (idx > 0) {
+          if (auto whileOp = dyn_cast<scf::WhileOp>(cond->getParentOp())) {
+            unsigned argIdx = idx - 1;
+            if (argIdx < whileOp.getAfterArguments().size())
+              enqueue(whileOp.getAfterArguments()[argIdx]);
+            if (argIdx < whileOp.getNumResults())
+              enqueue(whileOp.getResult(argIdx));
+          }
+        }
+        continue;
+      }
+      if (auto forOp = dyn_cast<scf::ForOp>(user)) {
+        unsigned numControl = forOp.getNumControlOperands();
+        if (use.getOperandNumber() >= numControl) {
+          unsigned idx = use.getOperandNumber() - numControl;
+          if (idx < forOp.getRegionIterArgs().size())
+            enqueue(forOp.getRegionIterArg(idx));
+          auto getConstAPInt = [](Value v) -> std::optional<APInt> {
+            if (auto cst = v.getDefiningOp<arith::ConstantOp>())
+              if (auto intAttr = dyn_cast<IntegerAttr>(cst.getValue()))
+                return intAttr.getValue();
+            return std::nullopt;
+          };
+          auto lb = getConstAPInt(forOp.getLowerBound());
+          auto ub = getConstAPInt(forOp.getUpperBound());
+          auto step = getConstAPInt(forOp.getStep());
+          bool guaranteedNonEmpty = false;
+          if (lb && ub && step) {
+            if (forOp.getUnsignedCmp()) {
+              guaranteedNonEmpty = !step->isZero() && lb->ult(*ub);
+            } else {
+              guaranteedNonEmpty =
+                  (step->isStrictlyPositive() && lb->slt(*ub)) ||
+                  (step->isNegative() && lb->sgt(*ub));
+            }
+          }
+          if (!guaranteedNonEmpty && idx < forOp.getNumResults())
+            enqueue(forOp.getResult(idx));
+        }
+        continue;
+      }
+      if (auto whileOp = dyn_cast<scf::WhileOp>(user)) {
+        unsigned idx = use.getOperandNumber();
+        if (idx < whileOp.getBeforeArguments().size())
+          enqueue(whileOp.getBeforeArguments()[idx]);
+        continue;
+      }
+      if (user->getNumRegions() == 0 && user->getNumResults() == 1 &&
+          isMemoryEffectFree(user))
+        enqueue(user->getResult(0));
     }
   }
   return false;
@@ -619,6 +683,8 @@ bool exceedsGfx936DotRegBudget(const GlobalToSharedMemoryOpChain &pattern,
 llvm::FailureOr<GlobalToSharedMemoryOpChain>
 matchInThreadTransposePattern(ttg::LocalLoadOp lLoad) {
   auto opTensorTy = cast<RankedTensorType>(lLoad.getType());
+  if (opTensorTy.getRank() != 2)
+    return failure();
   auto opEnc = opTensorTy.getEncoding();
   auto opDotOpEnc = dyn_cast<ttg::DotOperandEncodingAttr>(opEnc);
   if (!opDotOpEnc)
@@ -654,7 +720,7 @@ matchInThreadTransposePattern(ttg::LocalLoadOp lLoad) {
   Attribute expectedSharedEnc = createNewSharedEncoding(opTensorTy);
   for (auto otherLoad : pattern.localLoads) {
     auto otherTy = dyn_cast<RankedTensorType>(otherLoad.getType());
-    if (!otherTy)
+    if (!otherTy || otherTy.getRank() != 2)
       return failure();
     auto otherDotEnc =
         dyn_cast<ttg::DotOperandEncodingAttr>(otherTy.getEncoding());

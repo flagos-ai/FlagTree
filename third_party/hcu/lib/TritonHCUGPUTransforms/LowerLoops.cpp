@@ -137,6 +137,35 @@ ttg::AMDMfmaEncodingAttr getDotEncoding(Value inputValue, unsigned *opIdx,
 // to support AMDMfmaEncodingAttr.
 // TODO(max): figure out how to refactor to use upstream
 //
+static bool feedsNonDotLoadInLoop(Value rootVal, Block *loopBlock) {
+  if (!loopBlock)
+    return false;
+  SmallVector<Value> worklist{rootVal};
+  DenseSet<Value> visited;
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    if (!visited.insert(v).second)
+      continue;
+    for (Operation *user : v.getUsers()) {
+      if (isa<tt::DotOpInterface>(user))
+        continue;
+      if (isa<tt::LoadOp, tt::MatrixLoadOp, tt::DescriptorLoadOp,
+              tt::DescriptorGatherOp>(user)) {
+        if (loopBlock->findAncestorOpInBlock(*user))
+          return true;
+        continue;
+      }
+      if (user->hasTrait<OpTrait::IsTerminator>())
+        continue;
+      if (loopBlock->findAncestorOpInBlock(*user)) {
+        for (Value res : user->getResults())
+          worklist.push_back(res);
+      }
+    }
+  }
+  return false;
+}
+
 // If all the transitive uses of the given value have are used by a convert to
 // the same dot operand encoding, return true and get the shared encoding that
 // needs to be used to be compatible with users' layouts.
@@ -145,6 +174,11 @@ std::optional<ttg::SharedEncodingTrait> getSharedEncIfAllUsersAreDotEnc(
     const tt::HCU::TargetInfo &targetInfo, bool useAsyncCopy) {
   assert(loadOp);
   Value loadedValue = loadOp->getResult(0);
+  // Reject LDS staging if the loaded value transitively feeds another in-loop
+  // load (including through an immediate ttg.local_alloc -> ttg.local_load
+  // chain), otherwise lowering can pull the local_load ahead of local_store.
+  if (feedsNonDotLoadInLoop(loadedValue, loadOp->getBlock()))
+    return std::nullopt;
   llvm::SmallVector<ttg::SharedEncodingTrait> sharedEncs;
   for (Operation *user : loadedValue.getUsers()) {
     LDBG(" getSharedEncIfAllUsersAreDotEnc current user: " << *user);
@@ -228,8 +262,6 @@ std::optional<ttg::SharedEncodingTrait> getSharedEncIfAllUsersAreDotEnc(
         }
       }
 #ifdef __FLAGTREE_PIPELINE_ENHANCE__
-      // All users must consume a dot-operand layout; otherwise staging to LDS
-      // would push non-dot users behind a lastStage local_load.
       if (!tempAttr)
         return std::nullopt;
 #endif // __FLAGTREE_PIPELINE_ENHANCE__
@@ -495,28 +527,20 @@ static void dumpSchedule(tt::CoarseSchedule &schedule, llvm::StringRef msg) {
 
 namespace SingleDotSchedule {
 using namespace mlir::SingleDotSchedule;
-using ClusterMap = DenseMap<tt::CoarseSchedule::ClusterHash, int>;
+using ClusterMap = DenseMap<Operation *, int>;
 
 ClusterMap createClusterMap(tt::CoarseSchedule &schedule) {
-  DenseMap<tt::CoarseSchedule::ClusterHash, int> clusterMap;
-  for (auto &[op, stageAndCluster] : schedule.opToStageAndCluster) {
-    auto [stage, cluster] = stageAndCluster;
-    tt::CoarseSchedule::ClusterHash clusterHash =
-        tt::CoarseSchedule::hashCluster(cluster);
-    clusterMap[clusterHash] = *cluster;
-  }
-
+  ClusterMap clusterMap;
+  for (auto &[op, stageAndCluster] : schedule.opToStageAndCluster)
+    clusterMap[op] = *stageAndCluster.second;
   return clusterMap;
 }
 
 // Remap global and compute clusters to the right place
-void remapClusters(tt::CoarseSchedule &schedule, ClusterMap clusterMap,
+void remapClusters(tt::CoarseSchedule &schedule, const ClusterMap &clusterMap,
                    Clusters &clusters) {
   for (auto &[op, stageAndCluster] : schedule.opToStageAndCluster) {
-    auto [stage, cluster] = stageAndCluster;
-    tt::CoarseSchedule::ClusterHash clusterHash =
-        tt::CoarseSchedule::hashCluster(stageAndCluster.second);
-    int oldClusterId = clusterMap[clusterHash];
+    int oldClusterId = clusterMap.lookup(op);
     if (oldClusterId == 0) {
       stageAndCluster.second = clusters[SCHED_GLOBAL_LOAD];
     } else {
@@ -544,12 +568,8 @@ LogicalResult initSchedule(int maxDist, Stages &stages, int numStages,
   stages[SCHED_ASYNC_WAIT] = stages[SCHED_LOCAL_LOAD];
 
   bool pairedGlobalLoadLocalStore = stages[SCHED_LOCAL_STORE] == 0;
-#ifdef __FLAGTREE_PIPELINE_ENHANCE__
   stages[SCHED_LOCAL_STORE] +=
       maxDist * computeLoadStageStep(numStages, maxDist);
-#else  // __FLAGTREE_PIPELINE_ENHANCE__
-  stages[SCHED_LOCAL_STORE] += maxDist;
-#endif // __FLAGTREE_PIPELINE_ENHANCE__
   if (waitAtTail) {
     stages[SCHED_ASYNC_WAIT] = std::max(0, stages[SCHED_LOCAL_LOAD] - 1);
   }

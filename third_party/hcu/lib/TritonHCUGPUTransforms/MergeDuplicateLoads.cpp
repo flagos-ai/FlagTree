@@ -28,6 +28,7 @@
 #include "TritonHCUGPUTransforms/Passes.h"
 #include "hcu/lib/TritonHCUGPUTransforms/PipelineUtility.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/OpInterfaces.h"
@@ -36,6 +37,8 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Debug.h"
+
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
 
 #define DEBUG_TYPE "tritonhcugpu-merge-duplicate-loads"
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
@@ -143,6 +146,18 @@ private:
       return false;
     if (!isMemoryEffectFree(oa) || !isMemoryEffectFree(ob))
       return false;
+    // Only compare layout-independent ops from arith/math/tt. Ops like tt.cat,
+    // reordering tt.reshape, inline asm, or layout/lane-specific dialect ops
+    // can produce different logical values under different encodings.
+    Dialect *dialect = oa->getDialect();
+    StringRef ns = dialect ? dialect->getNamespace() : "";
+    if (ns != "arith" && ns != "math" && ns != "tt")
+      return false;
+    if (isa<tt::CatOp, tt::ElementwiseInlineAsmOp>(oa))
+      return false;
+    if (auto reshape = dyn_cast<tt::ReshapeOp>(oa);
+        reshape && (reshape.getAllowReorder() || reshape.getEfficientLayout()))
+      return false;
     for (auto [ta, tb] : llvm::zip(oa->getResultTypes(), ob->getResultTypes()))
       if (!sameTypeModuloEncoding(ta, tb))
         return false;
@@ -185,6 +200,12 @@ static bool mayWriteGlobalMemory(Operation *op) {
     return true;
   }
   return false;
+}
+
+static bool isGlobalMemoryLoad(tt::LoadOp load) {
+  auto ptrType =
+      dyn_cast<tt::PointerType>(getElementTypeOrSelf(load.getPtr().getType()));
+  return ptrType && ptrType.getAddressSpace() == 1;
 }
 
 static bool isScheduled(Operation *op) {
@@ -278,16 +299,23 @@ static bool sameLoadModuloLayout(tt::LoadOp a, tt::LoadOp b,
 }
 
 // In mode="any", an unscheduled copy may be an index load intentionally left
-// synchronous (e.g. pipeline_index_prefetch=False) or a value feeding an op
-// scheduled earlier than `kept`. Do not pull such loads into `kept`.
+// synchronous (e.g. pipeline_index_prefetch=False), a value feeding an op
+// scheduled earlier than `kept`, or a value carried across the loop backedge
+// via scf.yield. Do not pull such loads into `kept`.
 static bool hasUnsafeUnscheduledMergeUser(tt::LoadOp load, int keptStage) {
   Block *block = load->getBlock();
   SmallVector<Operation *> worklist;
   llvm::SmallDenseSet<Operation *, 16> visited;
   for (Operation *user : load->getUsers()) {
     Operation *ancestor = block->findAncestorOpInBlock(*user);
-    if (ancestor && !ancestor->hasTrait<OpTrait::IsTerminator>() &&
-        visited.insert(ancestor).second)
+    if (!ancestor)
+      continue;
+    if (ancestor->hasTrait<OpTrait::IsTerminator>()) {
+      if (keptStage > 0)
+        return true;
+      continue;
+    }
+    if (visited.insert(ancestor).second)
       worklist.push_back(ancestor);
   }
   while (!worklist.empty()) {
@@ -300,8 +328,14 @@ static bool hasUnsafeUnscheduledMergeUser(tt::LoadOp load, int keptStage) {
     }
     for (Operation *user : cur->getUsers()) {
       Operation *ancestor = block->findAncestorOpInBlock(*user);
-      if (ancestor && !ancestor->hasTrait<OpTrait::IsTerminator>() &&
-          visited.insert(ancestor).second)
+      if (!ancestor)
+        continue;
+      if (ancestor->hasTrait<OpTrait::IsTerminator>()) {
+        if (keptStage > 0)
+          return true;
+        continue;
+      }
+      if (visited.insert(ancestor).second)
         worklist.push_back(ancestor);
     }
   }
@@ -317,7 +351,8 @@ static bool mergeGroup(ArrayRef<tt::LoadOp> group, bool mergeAny) {
     return false;
   }
   for (tt::LoadOp load : group) {
-    if (load.getIsVolatile() || load->hasAttr(AttrBypassLDS) ||
+    if (!isGlobalMemoryLoad(load) || load.getIsVolatile() ||
+        load->hasAttr(AttrBypassLDS) ||
         load->hasAttr(triton::HCU::FP4DecodeLoad) || isDotOperandLoad(load))
       return false;
   }
@@ -436,3 +471,5 @@ struct MergeDuplicateLoadsPass
 
 } // namespace
 } // namespace mlir
+
+#endif // __FLAGTREE_PIPELINE_ENHANCE__

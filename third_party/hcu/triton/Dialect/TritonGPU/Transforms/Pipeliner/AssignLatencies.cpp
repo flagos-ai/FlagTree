@@ -337,13 +337,18 @@ loadOpsToIndirectionLevel(scf::ForOp forOp, bool pipelineWithoutDot,
                           tt::ModuleAxisInfoAnalysis &axisInfoAnalysis,
                           int numStages, bool filterSmall) {
   llvm::MapVector<Operation *, std::pair<int, Operation *>> loadOpToIndLevel;
-  DenseSet<Operation *> seen;
+  DenseSet<std::pair<Operation *, int>> seen;
+  DenseSet<Operation *> dotVisited;
   DenseSet<Operation *> excluded;
+  bool inDotPass = true;
 
   std::function<void(Operation *, Operation *, int)> dfs =
       [&](Operation *op, Operation *finalUser, int distance) {
-        if (!seen.insert(op).second || excluded.count(op))
+        if ((!inDotPass && dotVisited.contains(op)) ||
+            !seen.insert({op, distance}).second || excluded.count(op))
           return;
+        if (inDotPass)
+          dotVisited.insert(op);
         if (isa<tt::LoadOp, tt::DescriptorLoadOp, tt::DescriptorGatherOp>(op)) {
           if (!AssignLoadLatencies::isPipeliningBeneficial(
                   op, finalUser, axisInfoAnalysis, filterSmall))
@@ -395,8 +400,11 @@ loadOpsToIndirectionLevel(scf::ForOp forOp, bool pipelineWithoutDot,
 
   // If the loop has numStages attribute, also consider pipelining other loads
   // that are not directly used by dot ops.
+  inDotPass = false;
   if (pipelineWithoutDot) {
     for (Operation &op : forOp.getBody()->without_terminator()) {
+      if (dotVisited.contains(&op))
+        continue;
       if (!isa<tt::LoadOp, tt::DescriptorLoadOp, tt::DescriptorGatherOp>(op))
         dfs(&op, &op, 0);
     }
