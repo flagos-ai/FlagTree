@@ -55,6 +55,7 @@ get_test_dtype = _rs.get_test_dtype
 _assert_close_on_all_ranks = _rs._assert_close_on_all_ranks
 RS_KERNEL_CONFIGS = _rs.KERNEL_CONFIGS
 tma_available = _rs.tma_available
+_ceil_div = _rs._ceil_div
 
 
 @functools.lru_cache(maxsize=16)
@@ -73,6 +74,9 @@ def _aiu_available_for_override(override: str) -> bool:
         return False
 
 
+_aiu_override_cache: dict = {}
+
+
 def aiu_available() -> bool:
     """Return whether the PPU AIU async tile-load GEMM path can be used.
 
@@ -80,8 +84,13 @@ def aiu_available() -> bool:
     bulk tensor copy, which streams GEMM tiles without per-thread cp.async.
     Set TLE_USE_AIU=0/1 to override the automatic choice.
     """
-    override = os.environ.get("TLE_USE_AIU", "").strip().lower()
-    return _aiu_available_for_override(override)
+    raw_override = os.environ.get("TLE_USE_AIU")
+    try:
+        return _aiu_override_cache[raw_override]
+    except KeyError:
+        result = _aiu_available_for_override((raw_override or "").strip().lower())
+        _aiu_override_cache[raw_override] = result
+        return result
 
 
 def gemm_kernel_kind() -> str:
@@ -129,10 +138,15 @@ class TleGemmReduceScatterContext:
     rs_stream: torch.cuda.Stream
     num_gemm_sms: int
     gemm_config: TleGemmConfig
+    # Kernel path and fused-launch plan are fixed for the lifetime of a
+    # context; cache them to keep the per-call host path short.
+    gemm_kind: str = dataclasses.field(init=False)
+    _fused_launch_cache: dict = dataclasses.field(init=False, default_factory=dict, repr=False)
 
     def __post_init__(self):
         if self.rs_stream is self.rs_ctx.reduction_stream:
             raise ValueError("rs_stream and reduction_stream must be distinct")
+        self.gemm_kind = gemm_kernel_kind()
 
     def finalize(self):
         self.rs_ctx.finalize()
@@ -540,13 +554,21 @@ def _kernel_gemm_rs_producer_aiu_fused(
     nnodes = WORLD_SIZE // LOCAL_WORLD_SIZE
     M_per_rank = M // WORLD_SIZE
     tiles_m_per_rank = M_per_rank // BLOCK_M
-    m_rank = logical_pid_m // tiles_m_per_rank
-    pid_m_intra_rank = logical_pid_m - m_rank * tiles_m_per_rank
-    m_node_id = m_rank // LOCAL_WORLD_SIZE
-    m_local_rank = m_rank % LOCAL_WORLD_SIZE
-    swizzle_m_node_id = (m_node_id + node_id + 1) % nnodes
-    swizzle_m_local_rank = (m_local_rank + RANK + 1) % LOCAL_WORLD_SIZE
-    swizzle_m_rank = swizzle_m_node_id * LOCAL_WORLD_SIZE + swizzle_m_local_rank
+    if nnodes == 1:
+        # Interleave destination shards across adjacent M tiles so CTAs from
+        # the same wave write to different peers concurrently instead of
+        # serializing all remote stores onto one P2P link at a time.
+        dest_rank = logical_pid_m % LOCAL_WORLD_SIZE
+        pid_m_intra_rank = logical_pid_m // LOCAL_WORLD_SIZE
+        swizzle_m_rank = (dest_rank + RANK + 1) % LOCAL_WORLD_SIZE
+    else:
+        m_rank = logical_pid_m // tiles_m_per_rank
+        pid_m_intra_rank = logical_pid_m - m_rank * tiles_m_per_rank
+        m_node_id = m_rank // LOCAL_WORLD_SIZE
+        m_local_rank = m_rank % LOCAL_WORLD_SIZE
+        swizzle_m_node_id = (m_node_id + node_id + 1) % nnodes
+        swizzle_m_local_rank = (m_local_rank + RANK + 1) % LOCAL_WORLD_SIZE
+        swizzle_m_rank = swizzle_m_node_id * LOCAL_WORLD_SIZE + swizzle_m_local_rank
     pid_m = swizzle_m_rank * tiles_m_per_rank + pid_m_intra_rank
     offs_am = pid_m * BLOCK_M
     offs_bn = pid_n * BLOCK_N
@@ -646,11 +668,11 @@ def gemm_rs_producer_persistent(a: torch.Tensor, b: torch.Tensor, c: torch.Tenso
         "lds": _kernel_gemm_rs_producer_persistent_lds,
     }[kind]
     if kind == "aiu":
-        grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]), )
+        grid = lambda META: (_ceil_div(M, META["BLOCK_M"]) * _ceil_div(N, META["BLOCK_N"]), )
     else:
         grid = lambda META: (min(
             num_gemm_sms,
-            triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
+            _ceil_div(M, META["BLOCK_M"]) * _ceil_div(N, META["BLOCK_N"]),
         ), )
 
     kwargs = dict(
@@ -674,7 +696,7 @@ def _pad_to_block_m(input_tensor: torch.Tensor, world_size: int, block_m: int) -
     """Pad rows to align each rank shard with GEMM tiles."""
     M, K = input_tensor.shape
     M_per_rank = M // world_size
-    padded_M_per_rank = triton.cdiv(M_per_rank, block_m) * block_m
+    padded_M_per_rank = _ceil_div(M_per_rank, block_m) * block_m
     if padded_M_per_rank == M_per_rank:
         return input_tensor
     reshaped = input_tensor.reshape(world_size, M_per_rank, K)
@@ -692,48 +714,93 @@ def _gemm_rs_fused_single_node(input_tensor: torch.Tensor, weight: torch.Tensor,
     N = weight.shape[0]
     M_per_rank = M // world_size
     cfg = ctx.gemm_config
+    parity = ctx.rs_ctx._scatter_parity
+    input_aligned = input_tensor.data_ptr() % 16 == 0
+    weight_aligned = weight.data_ptr() % 16 == 0
+    plan_key = (M, N, K, parity, ctx.rs_ctx.rank, ctx.rs_ctx.local_world_size, world_size, cfg.block_m, cfg.block_n,
+                cfg.block_k, cfg.group_m, cfg.epilogue_subtile, cfg.num_warps, cfg.num_stages, input_tensor.dtype,
+                weight.dtype, input_aligned, weight_aligned)
     scatter_buf = ctx.rs_ctx.scatter_view(M, N)
-    scatter_offset = ctx.rs_ctx._scatter_parity * ctx.rs_ctx.max_M * ctx.rs_ctx.N
-    vector_elems = max(1, 16 // input_tensor.element_size())
-    store_n = cfg.block_n // 2 if cfg.epilogue_subtile else cfg.block_n
-    vectorize_store = (N % vector_elems == 0 and cfg.block_n % vector_elems == 0 and store_n % vector_elems == 0
-                       and scatter_buf.data_ptr() % 16 == 0)
-    grid = (triton.cdiv(M, cfg.block_m) * triton.cdiv(N, cfg.block_n), )
-    _kernel_gemm_rs_producer_aiu_fused[grid](
-        input_tensor,
-        weight,
-        scatter_buf,
-        ctx.rs_ctx.dist_ctx,
-        M,
-        N,
-        K,
-        scatter_offset,
-        RANK=ctx.rs_ctx.rank,
-        LOCAL_WORLD_SIZE=ctx.rs_ctx.local_world_size,
-        WORLD_SIZE=world_size,
-        BLOCK_M=cfg.block_m,
-        BLOCK_N=cfg.block_n,
-        BLOCK_K=cfg.block_k,
-        GROUP_M=cfg.group_m,
-        EPILOGUE_SUBTILE=cfg.epilogue_subtile,
-        VECTORIZE_STORE=vectorize_store,
-        num_warps=cfg.num_warps,
-        num_stages=cfg.num_stages,
-    )
+    cache = ctx.rs_ctx._launch_cache
+    # Cache the bound fused GEMM launch per shape/config/parity to avoid
+    # recomputing launch-plan metadata on every call.
+    launch_fused = ctx._fused_launch_cache.get(plan_key)
+    if launch_fused is None:
+        scatter_offset = parity * ctx.rs_ctx.max_M * ctx.rs_ctx.N
+        vector_elems = max(1, 16 // input_tensor.element_size())
+        store_n = cfg.block_n // 2 if cfg.epilogue_subtile else cfg.block_n
+        vectorize_store = (N % vector_elems == 0 and cfg.block_n % vector_elems == 0 and store_n % vector_elems == 0
+                           and scatter_buf.data_ptr() % 16 == 0)
+        scatter_aligned = scatter_buf.data_ptr() % 16 == 0
+        grid = (_ceil_div(M, cfg.block_m) * _ceil_div(N, cfg.block_n), )
+        key = ("fused_gemm", grid[0], M, N, K, scatter_offset, ctx.rs_ctx.rank, ctx.rs_ctx.local_world_size,
+               world_size, cfg.block_m, cfg.block_n, cfg.block_k, cfg.group_m, cfg.epilogue_subtile, vectorize_store,
+               input_aligned, weight_aligned, scatter_aligned, cfg.num_warps, cfg.num_stages)
+        runner = cache.get(key)
+        if runner is None:
+            compiled = _kernel_gemm_rs_producer_aiu_fused[grid](
+                input_tensor,
+                weight,
+                scatter_buf,
+                ctx.rs_ctx.dist_ctx,
+                M,
+                N,
+                K,
+                scatter_offset,
+                RANK=ctx.rs_ctx.rank,
+                LOCAL_WORLD_SIZE=ctx.rs_ctx.local_world_size,
+                WORLD_SIZE=world_size,
+                BLOCK_M=cfg.block_m,
+                BLOCK_N=cfg.block_n,
+                BLOCK_K=cfg.block_k,
+                GROUP_M=cfg.group_m,
+                EPILOGUE_SUBTILE=cfg.epilogue_subtile,
+                VECTORIZE_STORE=vectorize_store,
+                num_warps=cfg.num_warps,
+                num_stages=cfg.num_stages,
+            )
+            runner = _rs._make_cached_runner(compiled, grid)
+            cache[key] = runner
+            launched = True
+        else:
+            launched = False
+        fused_args = (scatter_buf, ctx.rs_ctx.dist_ctx, M, N, K, scatter_offset, ctx.rs_ctx.rank,
+                      ctx.rs_ctx.local_world_size, world_size, cfg.block_m, cfg.block_n, cfg.block_k, cfg.group_m,
+                      cfg.epilogue_subtile, vectorize_store)
+        raw_launch = getattr(runner, "_raw_launch", None)
+
+        def launch_fused(inp, wt, _runner=runner, _raw=raw_launch, _args=fused_args):
+            if _raw is not None and not _rs._launch_hooks_active():
+                launch, function, metadata, gx, gy, gz, coop, pdl = _raw
+                active = triton.runtime.driver.active
+                stream = active.get_current_stream(active.get_current_device())
+                launch(gx, gy, gz, stream, function, coop, pdl, None, None, metadata, None, None, None, inp, wt, *_args)
+            else:
+                _runner(inp, wt, *_args)
+
+        ctx._fused_launch_cache[plan_key] = launch_fused
+        if not launched:
+            launch_fused(input_tensor, weight)
+    else:
+        launch_fused(input_tensor, weight)
+
     output = torch.empty((M_per_rank, N), dtype=ctx.output_dtype, device="cuda")
-    _rs._device_barrier_kernel[(1, )](dist_ctx=ctx.rs_ctx.dist_ctx, mesh=ctx.rs_ctx.device_mesh)
+    _rs._launch_barrier(ctx.rs_ctx, _rs._device_barrier_kernel, ctx.rs_ctx.device_mesh)
     reduce_block_n = rs_config["BLOCK_N"]
-    reduce_grid = (triton.cdiv(M_per_rank, 256) * triton.cdiv(N, reduce_block_n), )
-    _rs._ring_reduce_lds_kernel[reduce_grid](
+    reduce_grid = (_ceil_div(M_per_rank, 256) * _ceil_div(N, reduce_block_n), )
+    _rs._launch_ring_reduce(
+        _rs._ring_reduce_lds_kernel,
+        reduce_grid,
         scatter_buf,
         output,
         M_per_rank,
         N,
-        LOCAL_RANK=ctx.rs_ctx.rank,
-        WORLD_SIZE=world_size,
+        local_rank=ctx.rs_ctx.rank,
+        world_size=world_size,
         BLOCK_M=256,
         BLOCK_N=reduce_block_n,
         num_warps=rs_config["reduce_num_warps"],
+        cache=cache,
     )
     ctx.rs_ctx._scatter_parity ^= 1
     return output[:original_M_per_rank]
@@ -761,7 +828,7 @@ def gemm_rs_multi_node_persistent_op(input_tensor: torch.Tensor, weight: torch.T
         raise ValueError("padded M exceeds context capacity")
 
     cfg = ctx.gemm_config
-    if (ctx.rs_ctx.nnodes == 1 and gemm_kernel_kind() == "aiu" and M % world_size == 0
+    if (ctx.rs_ctx.nnodes == 1 and ctx.gemm_kind == "aiu" and M % world_size == 0
             and (M // world_size) % cfg.block_m == 0 and N % cfg.block_n == 0):
         return _gemm_rs_fused_single_node(input_tensor, weight, ctx, rs_config, original_M_per_rank)
 

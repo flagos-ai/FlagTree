@@ -35,6 +35,8 @@ from typing import Optional
 import torch
 import torch.distributed as dist
 import triton
+import triton.runtime
+from triton import knobs
 from triton.runtime import DistributedRtContext
 import triton.language as tl
 import triton.experimental.tle.language as tle
@@ -58,6 +60,9 @@ def _tma_available_for_override(override: str) -> bool:
         return False
 
 
+_tma_override_cache: dict = {}
+
+
 def tma_available() -> bool:
     """Return whether the TMA reduce path can be used on this device.
 
@@ -65,8 +70,17 @@ def tma_available() -> bool:
     regular load/store ring reduce is selected there.  Set TLE_USE_TMA=0/1 to
     force a path for experiments.
     """
-    override = os.environ.get("TLE_USE_TMA", "").strip().lower()
-    return _tma_available_for_override(override)
+    raw_override = os.environ.get("TLE_USE_TMA")
+    try:
+        return _tma_override_cache[raw_override]
+    except KeyError:
+        result = _tma_available_for_override((raw_override or "").strip().lower())
+        _tma_override_cache[raw_override] = result
+        return result
+
+
+def _ceil_div(a: int, b: int) -> int:
+    return (a + b - 1) // b
 
 
 def validate_node_transfer_shape(M: int, N: int, world_size: int, local_world_size: int) -> None:
@@ -125,6 +139,7 @@ class TleReduceScatter2DContext:
     world_mesh: tle.device_mesh = dataclasses.field(init=False)
     _finalized: bool = dataclasses.field(init=False, default=False)
     _scatter_parity: int = dataclasses.field(init=False, default=0)
+    _launch_cache: dict = dataclasses.field(init=False, default_factory=dict, repr=False)
 
     def __post_init__(self):
         if self.world_size < 2:
@@ -219,6 +234,7 @@ def _scatter_kernel(
     UNMASKED: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    VECTORIZE_INPUT: tl.constexpr = False,
 ):
     """Scatter ready shards to local GPUs."""
 
@@ -262,6 +278,11 @@ def _scatter_kernel(
                 input_row = target_rank * M_per_rank + tile_m * BLOCK_M
                 input_col = tile_n * BLOCK_N
                 input_ptrs = (input_ptr + (input_row + row_offs[:, None]) * N + input_col + col_offs[None, :])
+                if VECTORIZE_INPUT:
+                    input_ptrs = tl.max_contiguous(
+                        tl.multiple_of(input_ptrs, [1, 16]),
+                        [1, BLOCK_N],
+                    )
                 if UNMASKED:
                     values = tl.load(input_ptrs, cache_modifier=".cg")
                 else:
@@ -586,6 +607,8 @@ def _ring_reduce_lds_kernel(
     WORLD_SIZE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    UNMASKED: tl.constexpr = False,
+    VECTORIZE: tl.constexpr = False,
 ):
     """Sum shard contributions with regular global loads/stores (no TMA)."""
 
@@ -602,17 +625,218 @@ def _ring_reduce_lds_kernel(
         tile_n = tile_id % num_tiles_n
         row = tile_m * BLOCK_M
         col = tile_n * BLOCK_N
-        mask = (row + row_offs[:, None] < M_per_rank) & (col + col_offs[None, :] < N)
 
-        accum = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        for i in range(WORLD_SIZE):
-            source_rank = (LOCAL_RANK + i + 1) % WORLD_SIZE
-            src_ptrs = (local_scatter_ptr + (row + source_rank * M_per_rank + row_offs[:, None]) * N + col +
-                        col_offs[None, :])
-            accum += tl.load(src_ptrs, mask=mask, other=0.0, cache_modifier=".cg").to(tl.float32)
+        if UNMASKED:
+            accum = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            for i in range(WORLD_SIZE):
+                source_rank = (LOCAL_RANK + i + 1) % WORLD_SIZE
+                src_ptrs = (local_scatter_ptr + (row + source_rank * M_per_rank + row_offs[:, None]) * N + col +
+                            col_offs[None, :])
+                if VECTORIZE:
+                    src_ptrs = tl.max_contiguous(
+                        tl.multiple_of(src_ptrs, [1, 16]),
+                        [1, BLOCK_N],
+                    )
+                accum += tl.load(src_ptrs, cache_modifier=".cg").to(tl.float32)
 
-        out_ptrs = output_ptr + (row + row_offs[:, None]) * N + col + col_offs[None, :]
-        tl.store(out_ptrs, accum.to(output_ptr.dtype.element_ty), mask=mask)
+            out_ptrs = output_ptr + (row + row_offs[:, None]) * N + col + col_offs[None, :]
+            if VECTORIZE:
+                out_ptrs = tl.max_contiguous(
+                    tl.multiple_of(out_ptrs, [1, 16]),
+                    [1, BLOCK_N],
+                )
+            tl.store(out_ptrs, accum.to(output_ptr.dtype.element_ty))
+        else:
+            mask = (row + row_offs[:, None] < M_per_rank) & (col + col_offs[None, :] < N)
+            accum = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            for i in range(WORLD_SIZE):
+                source_rank = (LOCAL_RANK + i + 1) % WORLD_SIZE
+                src_ptrs = (local_scatter_ptr + (row + source_rank * M_per_rank + row_offs[:, None]) * N + col +
+                            col_offs[None, :])
+                accum += tl.load(src_ptrs, mask=mask, other=0.0, cache_modifier=".cg").to(tl.float32)
+
+            out_ptrs = output_ptr + (row + row_offs[:, None]) * N + col + col_offs[None, :]
+            tl.store(out_ptrs, accum.to(output_ptr.dtype.element_ty), mask=mask)
+
+
+def _grid3(grid):
+    grid = tuple(grid)
+    return (grid[0], grid[1] if len(grid) > 1 else 1, grid[2] if len(grid) > 2 else 1)
+
+
+def _make_cached_runner(compiled, grid):
+    """Return a low-overhead launcher for a compiled kernel.
+
+    The PPU Triton launcher supports calling its C launch entry directly once
+    the grid and scratch requirements are known.  This avoids rebuilding
+    Python metadata on every launch while falling back to the generic
+    ``CompiledKernel`` runner when hooks are active, scratch buffers are
+    required, or another backend is in use.
+    """
+    grid3 = _grid3(grid)
+    launcher = getattr(compiled, "_run", None)
+    fast_ok = (launcher is not None and hasattr(launcher, "launch")
+               and hasattr(launcher, "launch_cooperative_grid") and hasattr(launcher, "launch_pdl")
+               and hasattr(launcher, "_check_cooperative_capacity") and hasattr(compiled, "packed_metadata")
+               and getattr(launcher, "global_scratch_size", 0) == 0
+               and getattr(launcher, "profile_scratch_size", 0) == 0)
+    if not fast_ok:
+        return compiled[grid3]
+    launch = launcher.launch
+    function = compiled.function
+    metadata = compiled.packed_metadata
+    gx, gy, gz = grid3
+    if launcher.launch_cooperative_grid:
+        launcher._check_cooperative_capacity(gx, gy, gz, function)
+    coop = int(launcher.launch_cooperative_grid)
+    pdl = int(launcher.launch_pdl)
+    fallback = compiled[grid3]
+
+    def runner(*args):
+        if _launch_hooks_active():
+            return fallback(*args)
+        active = triton.runtime.driver.active
+        stream = active.get_current_stream(active.get_current_device())
+        launch(gx, gy, gz, stream, function, coop, pdl, None, None, metadata, None, None, None, *args)
+
+    # Expose the fixed launch metadata so callers can cache a fully bound
+    # launch plan without re-entering the generic runner wrapper.
+    runner._raw_launch = (launch, function, metadata, gx, gy, gz, coop, pdl)
+    return runner
+
+
+def _launch_hooks_active() -> bool:
+    enter_hook = knobs.runtime.launch_enter_hook
+    exit_hook = knobs.runtime.launch_exit_hook
+    return bool(getattr(enter_hook, "calls", None) or getattr(exit_hook, "calls", None))
+
+
+def _launch_barrier(ctx: TleReduceScatter2DContext, kernel, mesh):
+    cache = ctx._launch_cache
+    key = ("barrier", id(kernel), id(mesh))
+    runner = cache.get(key)
+    if runner is not None:
+        runner(ctx.dist_ctx, mesh)
+        return
+    compiled = kernel[(1, )](dist_ctx=ctx.dist_ctx, mesh=mesh)
+    cache[key] = _make_cached_runner(compiled, (1, ))
+
+
+def _launch_scatter(
+    ctx: TleReduceScatter2DContext,
+    grid,
+    input_ptr,
+    local_scatter_ptr,
+    ready_ptr,
+    M_per_rank,
+    N,
+    scatter_slot_offset,
+    local_rank,
+    world_size,
+    scatter_node_slice_offset,
+    wait_for_ready,
+    vectorize_remote,
+    vectorize_input,
+    unmasked,
+    BLOCK_M,
+    BLOCK_N,
+    scatter_num_warps,
+):
+    cache = ctx._launch_cache
+    grid = tuple(grid)
+    input_aligned = input_ptr.data_ptr() % 16 == 0
+    local_aligned = local_scatter_ptr.data_ptr() % 16 == 0
+    ready_aligned = ready_ptr.data_ptr() % 16 == 0
+    key = ("scatter", input_ptr.dtype, local_scatter_ptr.dtype, ready_ptr.dtype, input_aligned, local_aligned,
+           ready_aligned, grid[0], M_per_rank, N, scatter_slot_offset, local_rank, world_size,
+           scatter_node_slice_offset, wait_for_ready, vectorize_remote, vectorize_input, unmasked, BLOCK_M, BLOCK_N,
+           scatter_num_warps)
+    runner = cache.get(key)
+    if runner is not None:
+        runner(input_ptr, local_scatter_ptr, ctx.dist_ctx, ready_ptr, M_per_rank, N, scatter_slot_offset, local_rank,
+               world_size, scatter_node_slice_offset, wait_for_ready, vectorize_remote, unmasked, BLOCK_M, BLOCK_N,
+               vectorize_input)
+        return
+    compiled = _scatter_kernel[grid](
+        input_ptr,
+        local_scatter_ptr,
+        ready_ptr=ready_ptr,
+        M_per_rank=M_per_rank,
+        N=N,
+        scatter_slot_offset=scatter_slot_offset,
+        dist_ctx=ctx.dist_ctx,
+        LOCAL_RANK=local_rank,
+        WORLD_SIZE=world_size,
+        SCATTER_NODE_SLICE_OFFSET_ELEMS=scatter_node_slice_offset,
+        WAIT_FOR_READY=wait_for_ready,
+        VECTORIZE_REMOTE=vectorize_remote,
+        VECTORIZE_INPUT=vectorize_input,
+        UNMASKED=unmasked,
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        num_warps=scatter_num_warps,
+    )
+    cache[key] = _make_cached_runner(compiled, grid)
+
+
+def _launch_ring_reduce(
+    kernel,
+    grid,
+    scatter_ptr,
+    output_ptr,
+    M_per_rank,
+    N,
+    *,
+    local_rank,
+    world_size,
+    BLOCK_M,
+    BLOCK_N,
+    num_warps,
+    cache=None,
+):
+    """Launch the reduction kernel with the LDS fast-path settings when available."""
+    if kernel is _ring_reduce_lds_kernel:
+        grid = tuple(grid)
+        vector_elems = max(1, 16 // scatter_ptr.element_size())
+        vectorize = (N % vector_elems == 0 and BLOCK_N % vector_elems == 0
+                     and scatter_ptr.data_ptr() % 16 == 0 and output_ptr.data_ptr() % 16 == 0)
+        unmasked = (M_per_rank % BLOCK_M == 0 and N % BLOCK_N == 0)
+        scatter_aligned = scatter_ptr.data_ptr() % 16 == 0
+        output_aligned = output_ptr.data_ptr() % 16 == 0
+        key = ("reduce", grid[0], M_per_rank, N, local_rank, world_size, scatter_ptr.dtype, output_ptr.dtype,
+               scatter_aligned, output_aligned, BLOCK_M, BLOCK_N, num_warps, unmasked, vectorize)
+        runner = cache.get(key) if cache is not None else None
+        if runner is not None:
+            runner(scatter_ptr, output_ptr, M_per_rank, N, local_rank, world_size, BLOCK_M, BLOCK_N, unmasked,
+                   vectorize)
+            return
+        compiled = kernel[grid](
+            scatter_ptr,
+            output_ptr,
+            M_per_rank,
+            N,
+            LOCAL_RANK=local_rank,
+            WORLD_SIZE=world_size,
+            BLOCK_M=BLOCK_M,
+            BLOCK_N=BLOCK_N,
+            UNMASKED=unmasked,
+            VECTORIZE=vectorize,
+            num_warps=num_warps,
+        )
+        if cache is not None:
+            cache[key] = _make_cached_runner(compiled, grid)
+        return
+    kernel[grid](
+        scatter_ptr,
+        output_ptr,
+        M_per_rank,
+        N,
+        LOCAL_RANK=local_rank,
+        WORLD_SIZE=world_size,
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        num_warps=num_warps,
+    )
 
 
 def create_tle_reduce_scatter_2d_ctx(max_M: int, N: int, rank: int, world_size: int, local_world_size: int,
@@ -708,18 +932,15 @@ def reduce_scatter_for_each_node(input_tensor: torch.Tensor, stream: torch.cuda.
         vectorize_remote = False
     unmasked_tiles = (M_per_rank % BLOCK_M == 0 and N % BLOCK_N == 0)
 
-    def scatter_grid(META):
-        tiles_per_peer = triton.cdiv(M_per_rank, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"])
-        # Interleaved targets need at least one CTA per local rank.
-        return (max(local_world_size, min(ctx.num_scatter_sms, tiles_per_peer * local_world_size)), )
+    tiles_per_peer = _ceil_div(M_per_rank, BLOCK_M) * _ceil_div(N, BLOCK_N)
+    # Interleaved targets need at least one CTA per local rank.
+    scatter_grid = (max(local_world_size, min(ctx.num_scatter_sms, tiles_per_peer * local_world_size)), )
 
     def reduce_launch_config(num_sms: int):
-        if num_sms == -1:
-            return (lambda META: (triton.cdiv(M_per_rank, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]), )
-                    ), BLOCK_N, reduce_num_warps
-        return (lambda META:
-                (min(triton.cdiv(M_per_rank, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]), num_sms), )
-                ), BLOCK_N, reduce_num_warps
+        tiles = _ceil_div(M_per_rank, 256) * _ceil_div(N, BLOCK_N)
+        if num_sms != -1:
+            tiles = min(tiles, num_sms)
+        return (tiles, ), BLOCK_N, reduce_num_warps
 
     reduce_kernel = _ring_reduce_tma_kernel if tma_available() else _ring_reduce_lds_kernel
 
@@ -751,28 +972,32 @@ def reduce_scatter_for_each_node(input_tensor: torch.Tensor, stream: torch.cuda.
 
             # Select the destination node within the registered window; offsets are in elements.
             scatter_node_slice_offset_elems = cur_node_id * M_per_node * N
+            vectorize_input = (N % vector_elems == 0 and BLOCK_N % vector_elems == 0
+                               and input_intra_node.data_ptr() % 16 == 0)
 
-            _scatter_kernel[scatter_grid](
+            _launch_scatter(
+                ctx,
+                scatter_grid,
                 input_intra_node,
                 scatter_for_node,
-                ready_ptr=ready_for_node,
-                M_per_rank=M_per_rank,
-                N=N,
-                scatter_slot_offset=(ctx._scatter_parity * ctx.max_M * ctx.N if single_node else 0),
-                dist_ctx=ctx.dist_ctx,
-                LOCAL_RANK=local_rank,
-                WORLD_SIZE=local_world_size,
-                SCATTER_NODE_SLICE_OFFSET_ELEMS=scatter_node_slice_offset_elems,
-                WAIT_FOR_READY=ready_flags is not None,
-                VECTORIZE_REMOTE=vectorize_remote,
-                UNMASKED=unmasked_tiles,
-                BLOCK_M=BLOCK_M,
-                BLOCK_N=BLOCK_N,
-                num_warps=scatter_num_warps,
+                ready_for_node,
+                M_per_rank,
+                N,
+                (ctx._scatter_parity * ctx.max_M * ctx.N if single_node else 0),
+                local_rank,
+                local_world_size,
+                scatter_node_slice_offset_elems,
+                ready_flags is not None,
+                vectorize_remote,
+                vectorize_input,
+                unmasked_tiles,
+                BLOCK_M,
+                BLOCK_N,
+                scatter_num_warps,
             )
 
             # Complete local scatter writes before reduction.
-            _device_barrier_kernel[(1, )](dist_ctx=ctx.dist_ctx, mesh=ctx.device_mesh)
+            _launch_barrier(ctx, _device_barrier_kernel, ctx.device_mesh)
 
             # Use the full reduction grid for the final destination node.
             node_reduce_sms = (-1 if n == nnodes - 1 else num_reduction_sms)
@@ -782,30 +1007,36 @@ def reduce_scatter_for_each_node(input_tensor: torch.Tensor, stream: torch.cuda.
             if single_node:
                 # One node needs no concurrent node-level work; keep scatter
                 # and reduction ordered on the same stream.
-                reduce_kernel[reduce_grid](
+                _launch_ring_reduce(
+                    reduce_kernel,
+                    reduce_grid,
                     scatter_for_node,
                     rs_per_node_output,
                     M_per_rank,
                     N,
-                    LOCAL_RANK=local_rank,
-                    WORLD_SIZE=local_world_size,
+                    local_rank=local_rank,
+                    world_size=local_world_size,
                     BLOCK_M=256,
                     BLOCK_N=reduce_block_n,
                     num_warps=reduce_warps,
+                    cache=ctx._launch_cache,
                 )
             else:
                 reduction_stream.wait_stream(stream)
                 with torch.cuda.stream(reduction_stream):
-                    reduce_kernel[reduce_grid](
+                    _launch_ring_reduce(
+                        reduce_kernel,
+                        reduce_grid,
                         scatter_for_node,
                         rs_per_node_output,
                         M_per_rank,
                         N,
-                        LOCAL_RANK=local_rank,
-                        WORLD_SIZE=local_world_size,
+                        local_rank=local_rank,
+                        world_size=local_world_size,
                         BLOCK_M=256,
                         BLOCK_N=reduce_block_n,
                         num_warps=reduce_warps,
+                        cache=ctx._launch_cache,
                     )
                     if n == nnodes - 1:
                         p2p_buf[node_id * M_per_rank:(node_id + 1) * M_per_rank].copy_(rs_per_node_output)
@@ -837,7 +1068,8 @@ def reduce_scatter_for_each_node(input_tensor: torch.Tensor, stream: torch.cuda.
 
 
 def _reduce_scatter_single_node(input_tensor: torch.Tensor, ctx: TleReduceScatter2DContext, output: torch.Tensor,
-                                ready_flags: Optional[torch.Tensor], config: dict) -> torch.Tensor:
+                                ready_flags: Optional[torch.Tensor], config: dict,
+                                use_tma: Optional[bool] = None) -> torch.Tensor:
     """Fast single-node path: scatter, barrier and local reduction."""
 
     M, N = input_tensor.shape
@@ -851,44 +1083,52 @@ def _reduce_scatter_single_node(input_tensor: torch.Tensor, ctx: TleReduceScatte
     scatter_buf = ctx.scatter_view(M, N)
     vector_elems = max(1, 16 // input_tensor.element_size())
     vectorize_remote = (N % vector_elems == 0 and BLOCK_N % vector_elems == 0 and scatter_buf.data_ptr() % 16 == 0)
+    vectorize_input = (N % vector_elems == 0 and BLOCK_N % vector_elems == 0 and input_tensor.data_ptr() % 16 == 0)
     unmasked_tiles = M_per_rank % BLOCK_M == 0 and N % BLOCK_N == 0
-    tiles_per_peer = triton.cdiv(M_per_rank, BLOCK_M) * triton.cdiv(N, BLOCK_N)
+    tiles_per_peer = _ceil_div(M_per_rank, BLOCK_M) * _ceil_div(N, BLOCK_N)
     scatter_grid = (max(world_size, min(ctx.num_scatter_sms, tiles_per_peer * world_size)), )
     ready_for_node = ready_flags if ready_flags is not None else input_tensor
 
-    _scatter_kernel[scatter_grid](
+    _launch_scatter(
+        ctx,
+        scatter_grid,
         input_tensor,
         scatter_buf,
-        ready_ptr=ready_for_node,
-        M_per_rank=M_per_rank,
-        N=N,
-        scatter_slot_offset=ctx._scatter_parity * ctx.max_M * ctx.N,
-        dist_ctx=ctx.dist_ctx,
-        LOCAL_RANK=local_rank,
-        WORLD_SIZE=world_size,
-        SCATTER_NODE_SLICE_OFFSET_ELEMS=0,
-        WAIT_FOR_READY=ready_flags is not None,
-        VECTORIZE_REMOTE=vectorize_remote,
-        UNMASKED=unmasked_tiles,
-        BLOCK_M=BLOCK_M,
-        BLOCK_N=BLOCK_N,
-        num_warps=scatter_num_warps,
+        ready_for_node,
+        M_per_rank,
+        N,
+        ctx._scatter_parity * ctx.max_M * ctx.N,
+        local_rank,
+        world_size,
+        0,
+        ready_flags is not None,
+        vectorize_remote,
+        vectorize_input,
+        unmasked_tiles,
+        BLOCK_M,
+        BLOCK_N,
+        scatter_num_warps,
     )
 
-    _device_barrier_kernel[(1, )](dist_ctx=ctx.dist_ctx, mesh=ctx.device_mesh)
+    _launch_barrier(ctx, _device_barrier_kernel, ctx.device_mesh)
 
-    reduce_kernel = _ring_reduce_tma_kernel if tma_available() else _ring_reduce_lds_kernel
-    reduce_grid = (triton.cdiv(M_per_rank, 256) * triton.cdiv(N, BLOCK_N), )
-    reduce_kernel[reduce_grid](
+    if use_tma is None:
+        use_tma = tma_available()
+    reduce_kernel = _ring_reduce_tma_kernel if use_tma else _ring_reduce_lds_kernel
+    reduce_grid = (_ceil_div(M_per_rank, 256) * _ceil_div(N, BLOCK_N), )
+    _launch_ring_reduce(
+        reduce_kernel,
+        reduce_grid,
         scatter_buf,
         output,
         M_per_rank,
         N,
-        LOCAL_RANK=local_rank,
-        WORLD_SIZE=world_size,
+        local_rank=local_rank,
+        world_size=world_size,
         BLOCK_M=256,
         BLOCK_N=BLOCK_N,
         num_warps=reduce_num_warps,
+        cache=ctx._launch_cache,
     )
     return output
 
@@ -909,24 +1149,27 @@ def reduce_scatter_multi_node(input_tensor: torch.Tensor, stream: torch.cuda.Str
                                             output_override=output)
     rs_result_per_node = reduce_scatter_for_each_node(input_tensor, stream, ctx, ready_flags, config=config)
 
-    final_grid = lambda META: (triton.cdiv(M_per_rank, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]), )
+    final_grid = (_ceil_div(M_per_rank, config["BLOCK_M"]) * _ceil_div(N, config["BLOCK_N"]), )
     reduce_kernel = _ring_reduce_tma_kernel if tma_available() else _ring_reduce_lds_kernel
 
     # With one node, the final reduction copies the local result.
     with torch.cuda.stream(stream):
         if ctx.nnodes > 1:
             # Local reduction/P2P precede this barrier; one CTA owns index 0.
-            _world_barrier_kernel[(1, )](dist_ctx=ctx.dist_ctx, mesh=ctx.world_mesh)
-        reduce_kernel[final_grid](
+            _launch_barrier(ctx, _world_barrier_kernel, ctx.world_mesh)
+        _launch_ring_reduce(
+            reduce_kernel,
+            final_grid,
             rs_result_per_node,
             output,
             M_per_rank,
             N,
-            LOCAL_RANK=ctx.node_id,
-            WORLD_SIZE=ctx.nnodes,
+            local_rank=ctx.node_id,
+            world_size=ctx.nnodes,
             BLOCK_M=config["BLOCK_M"],
             BLOCK_N=config["BLOCK_N"],
             num_warps=config["final_num_warps"],
+            cache=ctx._launch_cache,
         )
     return output
 
@@ -946,7 +1189,8 @@ def reduce_scatter_2d_op(input_tensor: torch.Tensor, ctx: TleReduceScatter2DCont
     if M > ctx.max_M:
         raise ValueError("M exceeds reduce-scatter context capacity")
     M_per_rank = M // ctx.world_size
-    if tma_available() and M_per_rank < 256:
+    use_tma = tma_available()
+    if use_tma and M_per_rank < 256:
         raise ValueError("M_per_rank must be >= 256 for the TMA reduce kernel")
     if M_per_rank < config["BLOCK_M"]:
         raise ValueError(f"M_per_rank ({M_per_rank}) must be >= BLOCK_M ({config['BLOCK_M']})")
@@ -959,16 +1203,13 @@ def reduce_scatter_2d_op(input_tensor: torch.Tensor, ctx: TleReduceScatter2DCont
     if ready_flags is not None and ready_flags.numel() != ctx.world_size:
         raise ValueError("ready_flags must contain one entry per target rank")
 
-    if tma_available():
+    if use_tma:
         _set_tma_allocator()
     reduction_stream = ctx.reduction_stream
-    scatter_stream = torch.cuda.current_stream()
-    if scatter_stream is reduction_stream:
-        raise ValueError("scatter_stream and reduction_stream must be distinct")
 
     single_node = ctx.nnodes == 1
     if single_node:
-        output = _reduce_scatter_single_node(input_tensor, ctx, output, ready_flags, config)
+        output = _reduce_scatter_single_node(input_tensor, ctx, output, ready_flags, config, use_tma=use_tma)
         # Double-buffered single-node scatter slots make the per-call start
         # barrier unnecessary: the post-scatter barrier already orders each
         # slot's reuse after every rank's previous reduction.
@@ -977,7 +1218,10 @@ def reduce_scatter_2d_op(input_tensor: torch.Tensor, ctx: TleReduceScatter2DCont
             ctx.reset_barriers()
         return output
 
-    _device_barrier_kernel[(1, )](dist_ctx=ctx.dist_ctx, mesh=ctx.device_mesh)
+    scatter_stream = torch.cuda.current_stream()
+    if scatter_stream is reduction_stream:
+        raise ValueError("scatter_stream and reduction_stream must be distinct")
+    _launch_barrier(ctx, _device_barrier_kernel, ctx.device_mesh)
 
     output = reduce_scatter_multi_node(input_tensor, scatter_stream, ctx, output, ready_flags, config=config)
 
@@ -1154,10 +1398,10 @@ def main():
             return
 
         sms_reference_config = valid_configs[0]
-        max_scatter_ctas = (triton.cdiv(M_per_rank, sms_reference_config["BLOCK_M"]) *
-                            triton.cdiv(N, sms_reference_config["BLOCK_N"]))
+        max_scatter_ctas = (_ceil_div(M_per_rank, sms_reference_config["BLOCK_M"]) *
+                            _ceil_div(N, sms_reference_config["BLOCK_N"]))
         # Local reduction uses BLOCK_M=256.
-        max_reduction_ctas = (triton.cdiv(M_per_rank, 256) * triton.cdiv(N, sms_reference_config["BLOCK_N"]))
+        max_reduction_ctas = (_ceil_div(M_per_rank, 256) * _ceil_div(N, sms_reference_config["BLOCK_N"]))
         shape_sms_candidates = [
             pair for pair in sms_candidates if pair[0] <= max_scatter_ctas and pair[1] <= max_reduction_ctas
         ]
