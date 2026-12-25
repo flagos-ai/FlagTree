@@ -142,6 +142,7 @@ class TleGemmReduceScatterContext:
     # context; cache them to keep the per-call host path short.
     gemm_kind: str = dataclasses.field(init=False)
     _fused_launch_cache: dict = dataclasses.field(init=False, default_factory=dict, repr=False)
+    _fused_op_cache: dict = dataclasses.field(init=False, default_factory=dict, repr=False)
 
     def __post_init__(self):
         if self.rs_stream is self.rs_ctx.reduction_stream:
@@ -784,6 +785,41 @@ def _gemm_rs_fused_single_node(input_tensor: torch.Tensor, weight: torch.Tensor,
     else:
         launch_fused(input_tensor, weight)
 
+    # Cache a bound end-to-end single-node plan (fused GEMM, barrier,
+    # reduction) so repeated calls only evaluate the dispatch key.
+    full_key = (M, N, K, parity, cfg.block_m, cfg.block_n, cfg.block_k, cfg.group_m, cfg.epilogue_subtile,
+                cfg.num_warps, cfg.num_stages, input_tensor.dtype, weight.dtype, input_aligned, weight_aligned,
+                rs_config["BLOCK_N"], rs_config["reduce_num_warps"], ctx.output_dtype, original_M_per_rank)
+    if full_key not in ctx._fused_op_cache:
+        reduce_block_n_full = rs_config["BLOCK_N"]
+        reduce_num_warps_full = rs_config["reduce_num_warps"]
+        output_dtype = ctx.output_dtype
+        rs_ctx = ctx.rs_ctx
+
+        def run_full_plan(inp, wt, _launch_fused=launch_fused):
+            _launch_fused(inp, wt)
+            out = torch.empty((M_per_rank, N), dtype=output_dtype, device="cuda")
+            _rs._launch_barrier(rs_ctx, _rs._device_barrier_kernel, rs_ctx.device_mesh)
+            reduce_grid_full = (_ceil_div(M_per_rank, 256) * _ceil_div(N, reduce_block_n_full), )
+            _rs._launch_ring_reduce(
+                _rs._ring_reduce_lds_kernel,
+                reduce_grid_full,
+                scatter_buf,
+                out,
+                M_per_rank,
+                N,
+                local_rank=rs_ctx.rank,
+                world_size=world_size,
+                BLOCK_M=256,
+                BLOCK_N=reduce_block_n_full,
+                num_warps=reduce_num_warps_full,
+                cache=cache,
+            )
+            rs_ctx._scatter_parity ^= 1
+            return out[:original_M_per_rank]
+
+        ctx._fused_op_cache[full_key] = run_full_plan
+
     output = torch.empty((M_per_rank, N), dtype=ctx.output_dtype, device="cuda")
     _rs._launch_barrier(ctx.rs_ctx, _rs._device_barrier_kernel, ctx.rs_ctx.device_mesh)
     reduce_block_n = rs_config["BLOCK_N"]
@@ -815,10 +851,26 @@ def gemm_rs_multi_node_persistent_op(input_tensor: torch.Tensor, weight: torch.T
 
     world_size = ctx.rs_ctx.world_size
     local_world_size = ctx.rs_ctx.local_world_size
-    original_M = input_tensor.shape[0]
+    cfg = ctx.gemm_config
+    original_M, original_K = input_tensor.shape
+    N = weight.shape[0]
     original_M_per_rank = original_M // world_size
+    if (ctx.rs_ctx.nnodes == 1 and ctx.gemm_kind == "aiu" and original_M % world_size == 0
+            and original_M_per_rank % cfg.block_m == 0 and N == ctx.rs_ctx.N
+            and weight.shape[1] == original_K and original_M <= ctx.rs_ctx.max_M
+            and N % cfg.block_n == 0):
+        parity = ctx.rs_ctx._scatter_parity
+        input_aligned = input_tensor.data_ptr() % 16 == 0
+        weight_aligned = weight.data_ptr() % 16 == 0
+        full_key = (original_M, N, original_K, parity, cfg.block_m, cfg.block_n, cfg.block_k, cfg.group_m,
+                    cfg.epilogue_subtile, cfg.num_warps, cfg.num_stages, input_tensor.dtype, weight.dtype,
+                    input_aligned, weight_aligned, rs_config["BLOCK_N"], rs_config["reduce_num_warps"],
+                    ctx.output_dtype, original_M_per_rank)
+        plan = ctx._fused_op_cache.get(full_key)
+        if plan is not None:
+            return plan(input_tensor, weight)
 
-    input_tensor = _pad_to_block_m(input_tensor, world_size, ctx.gemm_config.block_m)
+    input_tensor = _pad_to_block_m(input_tensor, world_size, cfg.block_m)
 
     M, K = input_tensor.shape
     N = weight.shape[0]
@@ -827,7 +879,6 @@ def gemm_rs_multi_node_persistent_op(input_tensor: torch.Tensor, weight: torch.T
     if M > ctx.rs_ctx.max_M:
         raise ValueError("padded M exceeds context capacity")
 
-    cfg = ctx.gemm_config
     if (ctx.rs_ctx.nnodes == 1 and ctx.gemm_kind == "aiu" and M % world_size == 0
             and (M // world_size) % cfg.block_m == 0 and N % cfg.block_n == 0):
         return _gemm_rs_fused_single_node(input_tensor, weight, ctx, rs_config, original_M_per_rank)

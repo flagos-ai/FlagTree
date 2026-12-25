@@ -140,6 +140,7 @@ class TleReduceScatter2DContext:
     _finalized: bool = dataclasses.field(init=False, default=False)
     _scatter_parity: int = dataclasses.field(init=False, default=0)
     _launch_cache: dict = dataclasses.field(init=False, default_factory=dict, repr=False)
+    _single_node_launch_cache: dict = dataclasses.field(init=False, default_factory=dict, repr=False)
 
     def __post_init__(self):
         if self.world_size < 2:
@@ -711,15 +712,22 @@ def _launch_hooks_active() -> bool:
     return bool(getattr(enter_hook, "calls", None) or getattr(exit_hook, "calls", None))
 
 
+def _raw_launch_kernel(raw, stream, *args):
+    launch, function, metadata, gx, gy, gz, coop, pdl = raw
+    launch(gx, gy, gz, stream, function, coop, pdl, None, None, metadata, None, None, None, *args)
+
+
 def _launch_barrier(ctx: TleReduceScatter2DContext, kernel, mesh):
     cache = ctx._launch_cache
     key = ("barrier", id(kernel), id(mesh))
     runner = cache.get(key)
     if runner is not None:
         runner(ctx.dist_ctx, mesh)
-        return
+        return runner
     compiled = kernel[(1, )](dist_ctx=ctx.dist_ctx, mesh=mesh)
-    cache[key] = _make_cached_runner(compiled, (1, ))
+    runner = _make_cached_runner(compiled, (1, ))
+    cache[key] = runner
+    return runner
 
 
 def _launch_scatter(
@@ -756,7 +764,7 @@ def _launch_scatter(
         runner(input_ptr, local_scatter_ptr, ctx.dist_ctx, ready_ptr, M_per_rank, N, scatter_slot_offset, local_rank,
                world_size, scatter_node_slice_offset, wait_for_ready, vectorize_remote, unmasked, BLOCK_M, BLOCK_N,
                vectorize_input)
-        return
+        return runner
     compiled = _scatter_kernel[grid](
         input_ptr,
         local_scatter_ptr,
@@ -776,7 +784,9 @@ def _launch_scatter(
         BLOCK_N=BLOCK_N,
         num_warps=scatter_num_warps,
     )
-    cache[key] = _make_cached_runner(compiled, grid)
+    runner = _make_cached_runner(compiled, grid)
+    cache[key] = runner
+    return runner
 
 
 def _launch_ring_reduce(
@@ -809,7 +819,7 @@ def _launch_ring_reduce(
         if runner is not None:
             runner(scatter_ptr, output_ptr, M_per_rank, N, local_rank, world_size, BLOCK_M, BLOCK_N, unmasked,
                    vectorize)
-            return
+            return runner
         compiled = kernel[grid](
             scatter_ptr,
             output_ptr,
@@ -823,9 +833,10 @@ def _launch_ring_reduce(
             VECTORIZE=vectorize,
             num_warps=num_warps,
         )
+        runner = _make_cached_runner(compiled, grid)
         if cache is not None:
-            cache[key] = _make_cached_runner(compiled, grid)
-        return
+            cache[key] = runner
+        return runner
     kernel[grid](
         scatter_ptr,
         output_ptr,
@@ -837,6 +848,7 @@ def _launch_ring_reduce(
         BLOCK_N=BLOCK_N,
         num_warps=num_warps,
     )
+    return None
 
 
 def create_tle_reduce_scatter_2d_ctx(max_M: int, N: int, rank: int, world_size: int, local_world_size: int,
@@ -1080,16 +1092,34 @@ def _reduce_scatter_single_node(input_tensor: torch.Tensor, ctx: TleReduceScatte
     BLOCK_N = config["BLOCK_N"]
     scatter_num_warps = config["scatter_num_warps"]
     reduce_num_warps = config["reduce_num_warps"]
+    if use_tma is None:
+        use_tma = tma_available()
+    parity = ctx._scatter_parity
+    ready_for_node = ready_flags if ready_flags is not None else input_tensor
+    input_aligned = input_tensor.data_ptr() % 16 == 0
+    output_aligned = output.data_ptr() % 16 == 0
+    ready_aligned = ready_for_node.data_ptr() % 16 == 0
+    # Cache the fully bound scatter/barrier/reduce launches per shape, config
+    # and buffer parity so repeated host calls avoid rebuilding launch state.
+    plan_key = (M, N, parity, ctx.num_scatter_sms, BLOCK_M, BLOCK_N, scatter_num_warps, reduce_num_warps, use_tma,
+                input_tensor.dtype, output.dtype, ready_for_node.dtype, input_aligned, output_aligned, ready_aligned,
+                ready_flags is not None)
+    plan = ctx._single_node_launch_cache.get(plan_key)
+    if plan is not None:
+        plan(input_tensor, output, ready_for_node)
+        return output
+
     scatter_buf = ctx.scatter_view(M, N)
+    scatter_aligned = scatter_buf.data_ptr() % 16 == 0
     vector_elems = max(1, 16 // input_tensor.element_size())
-    vectorize_remote = (N % vector_elems == 0 and BLOCK_N % vector_elems == 0 and scatter_buf.data_ptr() % 16 == 0)
-    vectorize_input = (N % vector_elems == 0 and BLOCK_N % vector_elems == 0 and input_tensor.data_ptr() % 16 == 0)
+    vectorize_remote = (N % vector_elems == 0 and BLOCK_N % vector_elems == 0 and scatter_aligned)
+    vectorize_input = (N % vector_elems == 0 and BLOCK_N % vector_elems == 0 and input_aligned)
     unmasked_tiles = M_per_rank % BLOCK_M == 0 and N % BLOCK_N == 0
     tiles_per_peer = _ceil_div(M_per_rank, BLOCK_M) * _ceil_div(N, BLOCK_N)
     scatter_grid = (max(world_size, min(ctx.num_scatter_sms, tiles_per_peer * world_size)), )
-    ready_for_node = ready_flags if ready_flags is not None else input_tensor
-
-    _launch_scatter(
+    scatter_slot_offset = parity * ctx.max_M * ctx.N
+    wait_for_ready = ready_flags is not None
+    runner_sc = _launch_scatter(
         ctx,
         scatter_grid,
         input_tensor,
@@ -1097,11 +1127,11 @@ def _reduce_scatter_single_node(input_tensor: torch.Tensor, ctx: TleReduceScatte
         ready_for_node,
         M_per_rank,
         N,
-        ctx._scatter_parity * ctx.max_M * ctx.N,
+        scatter_slot_offset,
         local_rank,
         world_size,
         0,
-        ready_flags is not None,
+        wait_for_ready,
         vectorize_remote,
         vectorize_input,
         unmasked_tiles,
@@ -1109,14 +1139,10 @@ def _reduce_scatter_single_node(input_tensor: torch.Tensor, ctx: TleReduceScatte
         BLOCK_N,
         scatter_num_warps,
     )
-
-    _launch_barrier(ctx, _device_barrier_kernel, ctx.device_mesh)
-
-    if use_tma is None:
-        use_tma = tma_available()
+    runner_bar = _launch_barrier(ctx, _device_barrier_kernel, ctx.device_mesh)
     reduce_kernel = _ring_reduce_tma_kernel if use_tma else _ring_reduce_lds_kernel
     reduce_grid = (_ceil_div(M_per_rank, 256) * _ceil_div(N, BLOCK_N), )
-    _launch_ring_reduce(
+    runner_red = _launch_ring_reduce(
         reduce_kernel,
         reduce_grid,
         scatter_buf,
@@ -1130,6 +1156,46 @@ def _reduce_scatter_single_node(input_tensor: torch.Tensor, ctx: TleReduceScatte
         num_warps=reduce_num_warps,
         cache=ctx._launch_cache,
     )
+    if runner_sc is not None and runner_bar is not None and runner_red is not None:
+        raw_sc = getattr(runner_sc, "_raw_launch", None)
+        raw_bar = getattr(runner_bar, "_raw_launch", None)
+        raw_red = getattr(runner_red, "_raw_launch", None)
+        reduce_elems = max(1, 16 // scatter_buf.element_size())
+        reduce_unmasked = M_per_rank % 256 == 0 and N % BLOCK_N == 0
+        reduce_vectorize = (N % reduce_elems == 0 and BLOCK_N % reduce_elems == 0 and scatter_aligned
+                            and output_aligned)
+        dist_ctx = ctx.dist_ctx
+        mesh = ctx.device_mesh
+
+        def launch_plan(
+            inp,
+            out,
+            ready_ptr,
+            _raw_sc=raw_sc,
+            _raw_bar=raw_bar,
+            _raw_red=raw_red,
+            _runner_sc=runner_sc,
+            _runner_bar=runner_bar,
+            _runner_red=runner_red,
+        ):
+            if (_raw_sc is not None and _raw_bar is not None and _raw_red is not None and not _launch_hooks_active()):
+                active = triton.runtime.driver.active
+                stream = active.get_current_stream(active.get_current_device())
+                _raw_launch_kernel(_raw_sc, stream, inp, scatter_buf, dist_ctx, ready_ptr, M_per_rank, N,
+                                   scatter_slot_offset, local_rank, world_size, 0, wait_for_ready, vectorize_remote,
+                                   unmasked_tiles, BLOCK_M, BLOCK_N, vectorize_input)
+                _raw_launch_kernel(_raw_bar, stream, dist_ctx, mesh)
+                _raw_launch_kernel(_raw_red, stream, scatter_buf, out, M_per_rank, N, local_rank, world_size, 256,
+                                   BLOCK_N, reduce_unmasked, reduce_vectorize)
+            else:
+                _runner_sc(inp, scatter_buf, dist_ctx, ready_ptr, M_per_rank, N, scatter_slot_offset, local_rank,
+                           world_size, 0, wait_for_ready, vectorize_remote, unmasked_tiles, BLOCK_M, BLOCK_N,
+                           vectorize_input)
+                _runner_bar(dist_ctx, mesh)
+                _runner_red(scatter_buf, out, M_per_rank, N, local_rank, world_size, 256, BLOCK_N, reduce_unmasked,
+                            reduce_vectorize)
+
+        ctx._single_node_launch_cache[plan_key] = launch_plan
     return output
 
 
@@ -1198,14 +1264,13 @@ def reduce_scatter_2d_op(input_tensor: torch.Tensor, ctx: TleReduceScatter2DCont
         raise ValueError(f"N ({N}) must be >= BLOCK_N ({config['BLOCK_N']})")
     if output is None:
         output = torch.empty((M_per_rank, N), dtype=input_tensor.dtype, device=input_tensor.device)
-    if tuple(output.shape) != (M_per_rank, N):
+    if output.shape != (M_per_rank, N):
         raise ValueError("output has an invalid reduce-scatter shape")
     if ready_flags is not None and ready_flags.numel() != ctx.world_size:
         raise ValueError("ready_flags must contain one entry per target rank")
 
     if use_tma:
         _set_tma_allocator()
-    reduction_stream = ctx.reduction_stream
 
     single_node = ctx.nnodes == 1
     if single_node:
@@ -1218,6 +1283,7 @@ def reduce_scatter_2d_op(input_tensor: torch.Tensor, ctx: TleReduceScatter2DCont
             ctx.reset_barriers()
         return output
 
+    reduction_stream = ctx.reduction_stream
     scatter_stream = torch.cuda.current_stream()
     if scatter_stream is reduction_stream:
         raise ValueError("scatter_stream and reduction_stream must be distinct")
