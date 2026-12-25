@@ -19,6 +19,7 @@
 # THE SOFTWARE.
 
 import os
+import sys
 from typing import Callable, Dict
 
 
@@ -75,6 +76,24 @@ class _LazyBackendStrategyRegister:
 backend_strategy_registry = _LazyBackendStrategyRegister()
 
 
+def get_flagos_device_module():
+    """Return the device module after an Ascend Torch-FL build claims PrivateUse1."""
+    torch = sys.modules.get("torch")
+    torch_fl = sys.modules.get("torch_fl")
+    if torch is None or torch_fl is None:
+        return None
+    device_module = getattr(torch, "flagos", None)
+    if device_module is None or device_module is not getattr(torch_fl, "flagos", None):
+        return None
+    get_backend_name = getattr(torch._C, "_get_privateuse1_backend_name", None)
+    build_accelerator = getattr(torch_fl, "_build_accelerator", None)
+    if get_backend_name is None or get_backend_name() != "flagos":
+        return None
+    if build_accelerator is None or build_accelerator() != "ascend":
+        return None
+    return device_module
+
+
 @backend_strategy_registry.register("mindspore", "version_hash")
 def version_hash():
     import mindspore
@@ -93,6 +112,7 @@ def get_mindspore_cxx_abi():
     return 0
 
 
+@backend_strategy_registry.register("flagos", "cxx_abi")
 @backend_strategy_registry.register("torch_npu", "cxx_abi")
 def get_torch_cxx_abi():
     import torch
@@ -119,6 +139,7 @@ def type_convert():
     return MINDSPORE_TO_NUMPY_DTYPE
 
 
+@backend_strategy_registry.register("flagos", "type_convert")
 @backend_strategy_registry.register("torch_npu", "type_convert")
 def type_convert():
     import torch
@@ -173,6 +194,7 @@ def get_tensor_params_shape(*args):
     return tensor_params_shape
 
 
+@backend_strategy_registry.register("flagos", "get_tensor_params_shape")
 @backend_strategy_registry.register("torch_npu", "get_tensor_params_shape")
 def get_tensor_params_shape(*args):
     import torch
@@ -325,6 +347,7 @@ def pre_launch(first_call):
         return '''device_context->device_res_manager_->BindDeviceToCurrentThread(false);'''
 
 
+@backend_strategy_registry.register("flagos", "pre_launch")
 @backend_strategy_registry.register("torch_npu", "pre_launch")
 def pre_launch(first_call):
     return ""
@@ -339,3 +362,102 @@ def async_launch(func):
 def async_launch(func):
     return f'''at_npu::native::OpCommand cmd;
     cmd.Name(name.c_str()).SetCustomHandler({func}).Run();'''
+
+
+def _flagos_device():
+    device_module = get_flagos_device_module()
+    if device_module is None:
+        raise RuntimeError("The flagos Ascend policy requires a registered Ascend Torch-FL device")
+    return device_module
+
+
+@backend_strategy_registry.register("flagos", "version_hash")
+def get_flagos_version_hash():
+    from importlib.metadata import PackageNotFoundError, version
+
+    import torch
+
+    try:
+        torch_fl_version = version("torch-fl")
+    except PackageNotFoundError:
+        torch_fl_version = "unknown"
+    return [torch.version.git_version, "flagos", torch_fl_version]
+
+
+@backend_strategy_registry.register("flagos", "get_device_interface")
+def get_flagos_device_interface():
+    return _flagos_device()
+
+
+@backend_strategy_registry.register("flagos", "get_empty_tensor")
+def get_flagos_empty_tensor(size):
+    import torch
+
+    return torch.empty(size, dtype=torch.int32, device="flagos")
+
+
+@backend_strategy_registry.register("flagos", "get_cc_cmd")
+def get_flagos_cc_cmd(build_pch):
+    import torch
+
+    torch_path = os.path.dirname(os.path.realpath(torch.__file__))
+    flags = [
+        f"-I{os.path.join(torch_path, 'include')}",
+        f"-I{os.path.join(torch_path, 'include', 'torch', 'csrc', 'api', 'include')}",
+        f"-D_GLIBCXX_USE_CXX11_ABI={get_torch_cxx_abi()}",
+    ]
+    if not build_pch:
+        lib_dir = os.path.join(torch_path, "lib")
+        flags.extend([f"-L{lib_dir}", f"-Wl,-rpath,{lib_dir}", "-ltorch_cpu", "-lc10"])
+    return flags
+
+
+@backend_strategy_registry.register("flagos", "get_current_device")
+def get_flagos_current_device():
+    return _flagos_device().current_device()
+
+
+@backend_strategy_registry.register("flagos", "set_current_device")
+def set_flagos_current_device(device_id):
+    return _flagos_device().set_device(device_id)
+
+
+@backend_strategy_registry.register("flagos", "get_current_stream")
+def get_flagos_current_stream(device):
+    from torch_fl.flagos._streams import get_raw_stream
+
+    return get_raw_stream(device)
+
+
+@backend_strategy_registry.register("flagos", "header_file")
+def get_flagos_header_file(enable_taskqueue):
+    return "#include <ATen/ATen.h>"
+
+
+def _flagos_allocate(size, tensor, pointer):
+    # The tensor stays in the enclosing launch scope through stream synchronization.
+    return f"""
+    at::Tensor {tensor};
+    try {{
+      {tensor} = at::empty({size}, at::TensorOptions().device(at::kPrivateUse1).dtype(at::kByte));
+    }} catch (const c10::Error& error) {{
+      PyErr_SetString(PyExc_RuntimeError, error.what());
+      return;
+    }}
+    {pointer} = {tensor}.data_ptr();
+    """
+
+
+@backend_strategy_registry.register("flagos", "allocate_memory")
+def allocate_flagos_workspace(size, stream):
+    return _flagos_allocate(size, "workspace_tensor", "workspace_addr_ptr")
+
+
+@backend_strategy_registry.register("flagos", "allocate_sync_block_lock")
+def allocate_flagos_sync_lock(size, stream):
+    return _flagos_allocate(size, "sync_block_lock_tensor", "syncBlockLock_ptr")
+
+
+@backend_strategy_registry.register("flagos", "async_launch")
+def launch_flagos_async(func):
+    raise RuntimeError("TRITON_ENABLE_TASKQUEUE requires torch_npu or MindSpore on Ascend")
