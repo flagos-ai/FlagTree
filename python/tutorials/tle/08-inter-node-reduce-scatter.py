@@ -680,10 +680,9 @@ def _make_cached_runner(compiled, grid):
     """
     grid3 = _grid3(grid)
     launcher = getattr(compiled, "_run", None)
-    fast_ok = (launcher is not None and hasattr(launcher, "launch")
-               and hasattr(launcher, "launch_cooperative_grid") and hasattr(launcher, "launch_pdl")
-               and hasattr(launcher, "_check_cooperative_capacity") and hasattr(compiled, "packed_metadata")
-               and getattr(launcher, "global_scratch_size", 0) == 0
+    fast_ok = (launcher is not None and hasattr(launcher, "launch") and hasattr(launcher, "launch_cooperative_grid")
+               and hasattr(launcher, "launch_pdl") and hasattr(launcher, "_check_cooperative_capacity")
+               and hasattr(compiled, "packed_metadata") and getattr(launcher, "global_scratch_size", 0) == 0
                and getattr(launcher, "profile_scratch_size", 0) == 0)
     if not fast_ok:
         return compiled[grid3]
@@ -812,8 +811,8 @@ def _launch_ring_reduce(
     if kernel is _ring_reduce_lds_kernel:
         grid = tuple(grid)
         vector_elems = max(1, 16 // scatter_ptr.element_size())
-        vectorize = (N % vector_elems == 0 and BLOCK_N % vector_elems == 0
-                     and scatter_ptr.data_ptr() % 16 == 0 and output_ptr.data_ptr() % 16 == 0)
+        vectorize = (N % vector_elems == 0 and BLOCK_N % vector_elems == 0 and scatter_ptr.data_ptr() % 16 == 0
+                     and output_ptr.data_ptr() % 16 == 0)
         unmasked = (M_per_rank % BLOCK_M == 0 and N % BLOCK_N == 0)
         scatter_aligned = scatter_ptr.data_ptr() % 16 == 0
         output_aligned = output_ptr.data_ptr() % 16 == 0
@@ -1113,10 +1112,11 @@ def _reduce_scatter_single_node(input_tensor: torch.Tensor, ctx: TleReduceScatte
     if plan is not None:
         plan(input_tensor, output, ready_for_node)
         # Remember the exact call signature for the cheap identity fast path.
-        ctx._single_node_repeat_cache[parity] = (
-            input_tensor, output, ready_flags, config_values, use_tma, ctx.num_scatter_sms, input_tensor.shape,
-            output.shape, input_tensor.dtype, output.dtype, ready_for_node.dtype, input_tensor.data_ptr(),
-            output.data_ptr(), ready_for_node.data_ptr(), plan)
+        ctx._single_node_repeat_cache[parity] = (input_tensor, output, ready_flags, config_values, use_tma,
+                                                 ctx.num_scatter_sms, input_tensor.shape, output.shape,
+                                                 input_tensor.dtype, output.dtype, ready_for_node.dtype,
+                                                 input_tensor.data_ptr(), output.data_ptr(), ready_for_node.data_ptr(),
+                                                 plan)
         return output
 
     scatter_buf = ctx.scatter_view(M, N)
@@ -1206,10 +1206,11 @@ def _reduce_scatter_single_node(input_tensor: torch.Tensor, ctx: TleReduceScatte
                             reduce_vectorize)
 
         ctx._single_node_launch_cache[plan_key] = launch_plan
-        ctx._single_node_repeat_cache[parity] = (
-            input_tensor, output, ready_flags, config_values, use_tma, ctx.num_scatter_sms, input_tensor.shape,
-            output.shape, input_tensor.dtype, output.dtype, ready_for_node.dtype, input_tensor.data_ptr(),
-            output.data_ptr(), ready_for_node.data_ptr(), launch_plan)
+        ctx._single_node_repeat_cache[parity] = (input_tensor, output, ready_flags, config_values, use_tma,
+                                                 ctx.num_scatter_sms, input_tensor.shape, output.shape,
+                                                 input_tensor.dtype, output.dtype, ready_for_node.dtype,
+                                                 input_tensor.data_ptr(), output.data_ptr(), ready_for_node.data_ptr(),
+                                                 launch_plan)
     return output
 
 
@@ -1273,10 +1274,10 @@ def reduce_scatter_2d_op(input_tensor: torch.Tensor, ctx: TleReduceScatter2DCont
                     and input_tensor.data_ptr() == repeat_in_ptr and output.data_ptr() == repeat_out_ptr
                     and input_tensor.shape == repeat_in_shape and output.shape == repeat_out_shape
                     and input_tensor.dtype == repeat_in_dtype and output.dtype == repeat_out_dtype
-                    and (ready_flags is None or (ready_flags.data_ptr() == repeat_ready_ptr
-                                                 and ready_flags.dtype == repeat_ready_dtype
-                                                 and ready_flags.numel() == ctx.world_size))
-                    and ctx.num_scatter_sms == repeat_sms and tma_available() == repeat_tma
+                    and (ready_flags is None or
+                         (ready_flags.data_ptr() == repeat_ready_ptr and ready_flags.dtype == repeat_ready_dtype
+                          and ready_flags.numel() == ctx.world_size)) and ctx.num_scatter_sms == repeat_sms
+                    and tma_available() == repeat_tma
                     and (config["BLOCK_M"], config["BLOCK_N"], config["scatter_num_warps"],
                          config["reduce_num_warps"]) == repeat_config):
                 ready_for_node = ready_flags if ready_flags is not None else input_tensor

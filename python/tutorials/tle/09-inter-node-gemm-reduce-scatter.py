@@ -738,9 +738,9 @@ def _gemm_rs_fused_single_node(input_tensor: torch.Tensor, weight: torch.Tensor,
                            and scatter_buf.data_ptr() % 16 == 0)
         scatter_aligned = scatter_buf.data_ptr() % 16 == 0
         grid = (_ceil_div(M, cfg.block_m) * _ceil_div(N, cfg.block_n), )
-        key = ("fused_gemm", grid[0], M, N, K, scatter_offset, ctx.rs_ctx.rank, ctx.rs_ctx.local_world_size,
-               world_size, cfg.block_m, cfg.block_n, cfg.block_k, cfg.group_m, cfg.epilogue_subtile, vectorize_store,
-               input_aligned, weight_aligned, scatter_aligned, cfg.num_warps, cfg.num_stages)
+        key = ("fused_gemm", grid[0], M, N, K, scatter_offset, ctx.rs_ctx.rank, ctx.rs_ctx.local_world_size, world_size,
+               cfg.block_m, cfg.block_n, cfg.block_k, cfg.group_m, cfg.epilogue_subtile, vectorize_store, input_aligned,
+               weight_aligned, scatter_aligned, cfg.num_warps, cfg.num_stages)
         runner = cache.get(key)
         if runner is None:
             compiled = _kernel_gemm_rs_producer_aiu_fused[grid](
@@ -823,12 +823,11 @@ def _gemm_rs_fused_single_node(input_tensor: torch.Tensor, weight: torch.Tensor,
             return out[:original_M_per_rank]
 
         ctx._fused_op_cache[full_key] = run_full_plan
-        ctx._fused_repeat_cache[parity] = (
-            input_tensor, weight, (cfg.block_m, cfg.block_n, cfg.block_k, cfg.group_m, cfg.epilogue_subtile,
-                                   cfg.num_warps, cfg.num_stages),
-            (rs_config["BLOCK_N"], rs_config["reduce_num_warps"]), ctx.output_dtype, input_tensor.shape,
-            weight.shape, input_tensor.dtype, weight.dtype, input_tensor.data_ptr(), weight.data_ptr(),
-            run_full_plan)
+        ctx._fused_repeat_cache[parity] = (input_tensor, weight, (cfg.block_m, cfg.block_n, cfg.block_k, cfg.group_m,
+                                                                  cfg.epilogue_subtile, cfg.num_warps, cfg.num_stages),
+                                           (rs_config["BLOCK_N"], rs_config["reduce_num_warps"]), ctx.output_dtype,
+                                           input_tensor.shape, weight.shape, input_tensor.dtype, weight.dtype,
+                                           input_tensor.data_ptr(), weight.data_ptr(), run_full_plan)
 
     output = torch.empty((M_per_rank, N), dtype=ctx.output_dtype, device="cuda")
     _rs._launch_barrier(ctx.rs_ctx, _rs._device_barrier_kernel, ctx.rs_ctx.device_mesh)
@@ -863,15 +862,13 @@ def gemm_rs_multi_node_persistent_op(input_tensor: torch.Tensor, weight: torch.T
     if ctx.rs_ctx.nnodes == 1 and ctx.gemm_kind == "aiu":
         repeat = ctx._fused_repeat_cache.get(ctx.rs_ctx._scatter_parity)
         if repeat is not None:
-            (repeat_input, repeat_weight, repeat_cfg, repeat_rs, repeat_out_dtype, repeat_in_shape,
-             repeat_weight_shape, repeat_in_dtype, repeat_weight_dtype, repeat_in_ptr, repeat_weight_ptr,
-             repeat_plan) = repeat
+            (repeat_input, repeat_weight, repeat_cfg, repeat_rs, repeat_out_dtype, repeat_in_shape, repeat_weight_shape,
+             repeat_in_dtype, repeat_weight_dtype, repeat_in_ptr, repeat_weight_ptr, repeat_plan) = repeat
             cfg = ctx.gemm_config
-            if (input_tensor is repeat_input and weight is repeat_weight
-                    and input_tensor.shape == repeat_in_shape and weight.shape == repeat_weight_shape
-                    and input_tensor.dtype == repeat_in_dtype and weight.dtype == repeat_weight_dtype
-                    and input_tensor.data_ptr() == repeat_in_ptr and weight.data_ptr() == repeat_weight_ptr
-                    and ctx.output_dtype == repeat_out_dtype
+            if (input_tensor is repeat_input and weight is repeat_weight and input_tensor.shape == repeat_in_shape
+                    and weight.shape == repeat_weight_shape and input_tensor.dtype == repeat_in_dtype
+                    and weight.dtype == repeat_weight_dtype and input_tensor.data_ptr() == repeat_in_ptr
+                    and weight.data_ptr() == repeat_weight_ptr and ctx.output_dtype == repeat_out_dtype
                     and (cfg.block_m, cfg.block_n, cfg.block_k, cfg.group_m, cfg.epilogue_subtile, cfg.num_warps,
                          cfg.num_stages) == repeat_cfg
                     and (rs_config["BLOCK_N"], rs_config["reduce_num_warps"]) == repeat_rs):
@@ -884,9 +881,8 @@ def gemm_rs_multi_node_persistent_op(input_tensor: torch.Tensor, weight: torch.T
     N = weight.shape[0]
     original_M_per_rank = original_M // world_size
     if (ctx.rs_ctx.nnodes == 1 and ctx.gemm_kind == "aiu" and original_M % world_size == 0
-            and original_M_per_rank % cfg.block_m == 0 and N == ctx.rs_ctx.N
-            and weight.shape[1] == original_K and original_M <= ctx.rs_ctx.max_M
-            and N % cfg.block_n == 0):
+            and original_M_per_rank % cfg.block_m == 0 and N == ctx.rs_ctx.N and weight.shape[1] == original_K
+            and original_M <= ctx.rs_ctx.max_M and N % cfg.block_n == 0):
         parity = ctx.rs_ctx._scatter_parity
         input_aligned = input_tensor.data_ptr() % 16 == 0
         weight_aligned = weight.data_ptr() % 16 == 0
