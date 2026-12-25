@@ -84,7 +84,7 @@ custom op 入口，与旧写法 `tle.dsa.ascend.raw("<op_name>", ...)` 生成的
 | 算子 | Core / Pipe | 功能 | `out=` 含义 | C++ 实现 |
 | --- | --- | --- | --- | --- |
 | `duplicate_bitwise_mask` | VECTOR / V | 将一个变量或立即数复制多次并填充到向量中 | 需要填充数据的向量，对应 Ascend C `const LocalTensor<T>& dst` | `mem_ops/ duplicate.cpp` |
-| `gather_gm_to_l1` | CUBE / MTE2 | 按索引将 GM 连续张量中的 half/bf16 数据行收集到 L1/CBUF，并完成 ND2NZ 搬运 | L1/CBUF half/bf16 目标张量，对应 C++ `dst` | `mem_ops/gather_gm_to_l1.cpp` |
+| `gather_gm_to_l1` | CUBE / MTE2 | 按索引将 GM 连续张量中的 half/bf16 数据行收集到 L1/CBUF，并完成 ND2NZ 搬运 | 逻辑二维 half/bf16 张量，编译后写入 L1/CBUF | `mem_ops/gather_gm_to_l1.cpp` |
 | `gather_gm_to_ub` | VECTOR / MTE2 | 按索引将 GM 连续张量中的 half/bf16 数据行收集到 UB | UB half/bf16 目标张量，对应 C++ `dst` | `mem_ops/gather_gm_to_ub.cpp` |
 | `gather_mask_builtin_pattern` | VECTOR / V | 以内置固定模式对应的二进制对应的二进制为 gather mask, 从源操作数中选取元素写入目的操作数中 | 目的操作数，`out[0]` 对应 Ascend C `const LocalTensor<T>& dst`, `out[1]` 对应 Ascend C `uint64_t& rsvdCnt` | `mem_ops/gather_mask.cpp` |
 | `gather_mask_custom_pattern` | VECTOR / V | 以用户自定义输入的 Tensor 数值对应的二进制为 gather mask, 从源操作数中选取元素写入目的操作数中 | 目的操作数，`out[0]`对应 Ascend C `const LocalTensor<T>& dst`, `out[1]`对应 Ascend C `uint64_t& rsvdCnt` | `mem_ops/gather_mask.cpp` |
@@ -137,13 +137,13 @@ tile_k = tle_raw.call(
 - `src_index`：GM 二维 int32 索引张量（形状 `(N, 1)`、stride `(1, 1)`），输出第 i 行的数据取自源张量第 `index[i]` 行（0-based 行号）；索引起始偏移通过 block ptr 的 `offsets` 表达；
 - `tile_size`：本次收集的行数；
 - `D`：每行元素数；
-- `out`：四维 L1/CBUF half/bf16 输出。
+- `out`：形状为 `(tile_size, D)` 的二维 half/bf16 张量，与 `src` 类型相同；编译器将其映射到四维 L1/CBUF 缓冲区。
 
 相邻索引（`index[i + 1] == index[i] + 1`）会合并为一次两行搬运。
 
-> **注意**：调用本算子的 kernel 必须传编译选项 `enable_legacy_insert_load_store_for_mix_cv=True`（kernel launch kwarg，后端转发为 bishengir-compile 的 `--enable-legacy-insert-load-store-for-mix-cv`，把 `InsertLoadStoreForMixCV` 整个 pass 回退到重构前的老版本）。CANN 9.1/9.2 重构了 `InsertLoadStoreForMixCV`，重构版把 PIPE_MTE2 custom op 的 out 规划到 GM workspace，并且 custom op 写入的 L1 buffer 不会被标记为 tightly-coupled；c310 上会报 `memref.alloc: read before first write`。回退到老版本 pass 即可绕开。
+> **注意**：c220 上调用本算子的 kernel 必须传编译选项 `enable_legacy_insert_load_store_for_mix_cv=True`（kernel launch kwarg，后端转发为 bishengir-compile 的 `--enable-legacy-insert-load-store-for-mix-cv`，把 `InsertLoadStoreForMixCV` 整个 pass 回退到重构前的老版本）。CANN 9.1/9.2 重构了 `InsertLoadStoreForMixCV`，重构版把 PIPE_MTE2 custom op 的 out 规划到 GM workspace，回退到老版本 pass 即可绕开。
 >
-> c310（950）目前**不支持**把 custom op 写入的 L1 tile 直接交给 `tl.dot`：BishengIR 只为 `hivm.copy` 的目的 buffer 打 tightly-coupled 标记，custom op 写入的 L1 buffer 在 AIC/AIV 拆分后无法配对（重构版报 `read before first write`，legacy 版则让 dot 读到未初始化的 L1，结果为 NaN）。`test_custom_ops.py` 因此在 c310 跳过本算子的 dot 用例，行 gather 的正确性由 `gather_gm_to_ub` 覆盖；c220 仍完整测试本算子。上游修复标记逻辑后可恢复。
+> c310（950）使用默认 MixCV 流程，需要包含 [AscendNPU-IR #5770](https://gitcode.com/Ascend/AscendNPU-IR/pull/5770) 的编译器。输出需在同一基本块内仅用于单个 `tl.dot` 的转置右操作数（`tl.trans(tile_k)`）；`tile_size` 和 `D` 为 16 的静态整数倍，且不需要补齐。索引必须落在源张量范围内。
 
 完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_gather_gm_to_l1`）。
 
@@ -162,7 +162,7 @@ tile_v = tle_raw.call(
 
 参数含义与 `gather_gm_to_l1` 相同，区别是结果写入二维 UB half/bf16 张量。输出第一维 stride 不得小于 `D`。
 
-> **注意**：与 `gather_gm_to_l1` 相同，调用本算子的 kernel 必须传 `enable_legacy_insert_load_store_for_mix_cv=True`（PIPE_MTE2 + `__ubuf__` ABI，原因同上）。
+> **注意**：调用本算子的 kernel 必须传 `enable_legacy_insert_load_store_for_mix_cv=True`（PIPE_MTE2 + `__ubuf__` ABI，原因同上）。本算子支持 c220 和 c310。
 
 完整示例见 `python/tutorials/tle/custom/test_custom_ops.py`（`test_gather_gm_to_ub`）。
 
@@ -433,13 +433,23 @@ c310 / Ascend950 是 reg-based 架构，旧的 mem-based intrinsic（`vector_dup
 实现，参考 `${ASCEND_HOME_PATH}/asc`（或 asc-devkit）中的
 `impl/basic_api/dav_3510/`。
 
-当前已适配：`mem_ops/duplicate.cpp`。其余算子逐步适配；在全部完成前可用
+c310 使用注意：
 
-```bash
-CUSTOM_OPS_ARCH_FAMILY=c310 ALLOW_PARTIAL=1 ./build_custom_ops.sh
-```
+- sort / gather-mask / pair-reduce / duplicate 用
+  `extra_buffers = [(tl.float16, 0)]` 作为 dummy 临时 buffer。它只为 custom op
+  增加一个独立的 `tmps` 操作数；size 0 与 1 在下游都会被规划到独立的 UB 偏移，
+  out 与输入的内存布局不变。实测（CANN 9.2.1 / 950DT）0 和 1 的正确性、UB 布局
+  完全一致，因此统一使用 0。
+- custom op 的输入直接用 `tl.load`（或 block ptr）传入，输出来自
+  `tl.full`/`tl.zeros`。不要用 `tle.dsa.alloc` + `tle.dsa.copy` +
+  `tle.dsa.to_tensor` 把同一个 buffer 既当 DMA 目标又当 custom op 的输入/输出：
+  旧版 `TritonToLinalg` 的 UseAnalysis 会把该 buffer 克隆成 MetaUse，导致 DMA
+  与 custom op 读写不同副本。该 pass 在新版上游 triton-ascend 中已移除，但这种
+  写法仍应避免；直接用 `tl.load` 更简单、也更稳定。
+- c310 上 `duplicate_bitwise_mask` 的调用需要在 custom op 之前加
+  `tl.debug_barrier()`，确保 mask / scalar / out 的 UB 写入完成；否则首次或
+  部分调用会偶发丢失 duplicate 的写入。
 
-构建已适配算子的子集（脚本会列出被跳过的算子）。
 
 
 ## compare_scalar
