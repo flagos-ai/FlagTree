@@ -1,5 +1,6 @@
 TLE_SUPPORTED_PRIMITIVES = [
     ## TLE-Lite
+    "range",
     "load",
     "extract_tile",
     "insert_tile",
@@ -24,6 +25,7 @@ TLE_SUPPORTED_PRIMITIVES = [
     "signal_wait",
 
     ## TLE-Struct GPU
+    "gpu.buffered_tensor.slot",
     "gpu.buffered_tensor.subslice",
     "gpu.alloc",
     "gpu.copy",
