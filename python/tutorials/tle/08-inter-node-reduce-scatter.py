@@ -141,6 +141,7 @@ class TleReduceScatter2DContext:
     _scatter_parity: int = dataclasses.field(init=False, default=0)
     _launch_cache: dict = dataclasses.field(init=False, default_factory=dict, repr=False)
     _single_node_launch_cache: dict = dataclasses.field(init=False, default_factory=dict, repr=False)
+    _single_node_repeat_cache: dict = dataclasses.field(init=False, default_factory=dict, repr=False)
 
     def __post_init__(self):
         if self.world_size < 2:
@@ -175,6 +176,9 @@ class TleReduceScatter2DContext:
             return
         torch.cuda.synchronize()
         tle.cleanup_communicator()
+        self._single_node_repeat_cache.clear()
+        self._single_node_launch_cache.clear()
+        self._launch_cache.clear()
         self._finalized = True
 
     @property
@@ -1104,9 +1108,15 @@ def _reduce_scatter_single_node(input_tensor: torch.Tensor, ctx: TleReduceScatte
     plan_key = (M, N, parity, ctx.num_scatter_sms, BLOCK_M, BLOCK_N, scatter_num_warps, reduce_num_warps, use_tma,
                 input_tensor.dtype, output.dtype, ready_for_node.dtype, input_aligned, output_aligned, ready_aligned,
                 ready_flags is not None)
+    config_values = (BLOCK_M, BLOCK_N, scatter_num_warps, reduce_num_warps)
     plan = ctx._single_node_launch_cache.get(plan_key)
     if plan is not None:
         plan(input_tensor, output, ready_for_node)
+        # Remember the exact call signature for the cheap identity fast path.
+        ctx._single_node_repeat_cache[parity] = (
+            input_tensor, output, ready_flags, config_values, use_tma, ctx.num_scatter_sms, input_tensor.shape,
+            output.shape, input_tensor.dtype, output.dtype, ready_for_node.dtype, input_tensor.data_ptr(),
+            output.data_ptr(), ready_for_node.data_ptr(), plan)
         return output
 
     scatter_buf = ctx.scatter_view(M, N)
@@ -1196,6 +1206,10 @@ def _reduce_scatter_single_node(input_tensor: torch.Tensor, ctx: TleReduceScatte
                             reduce_vectorize)
 
         ctx._single_node_launch_cache[plan_key] = launch_plan
+        ctx._single_node_repeat_cache[parity] = (
+            input_tensor, output, ready_flags, config_values, use_tma, ctx.num_scatter_sms, input_tensor.shape,
+            output.shape, input_tensor.dtype, output.dtype, ready_for_node.dtype, input_tensor.data_ptr(),
+            output.data_ptr(), ready_for_node.data_ptr(), launch_plan)
     return output
 
 
@@ -1247,6 +1261,30 @@ def reduce_scatter_2d_op(input_tensor: torch.Tensor, ctx: TleReduceScatter2DCont
 
     if config is None:
         config = KERNEL_CONFIGS[0]
+
+    # Fast path for repeated calls with identical tensors, config and buffers.
+    if output is not None and ctx.nnodes == 1:
+        repeat = ctx._single_node_repeat_cache.get(ctx._scatter_parity)
+        if repeat is not None:
+            (repeat_input, repeat_output, repeat_ready, repeat_config, repeat_tma, repeat_sms, repeat_in_shape,
+             repeat_out_shape, repeat_in_dtype, repeat_out_dtype, repeat_ready_dtype, repeat_in_ptr, repeat_out_ptr,
+             repeat_ready_ptr, repeat_plan) = repeat
+            if (input_tensor is repeat_input and output is repeat_output and ready_flags is repeat_ready
+                    and input_tensor.data_ptr() == repeat_in_ptr and output.data_ptr() == repeat_out_ptr
+                    and input_tensor.shape == repeat_in_shape and output.shape == repeat_out_shape
+                    and input_tensor.dtype == repeat_in_dtype and output.dtype == repeat_out_dtype
+                    and (ready_flags is None or (ready_flags.data_ptr() == repeat_ready_ptr
+                                                 and ready_flags.dtype == repeat_ready_dtype
+                                                 and ready_flags.numel() == ctx.world_size))
+                    and ctx.num_scatter_sms == repeat_sms and tma_available() == repeat_tma
+                    and (config["BLOCK_M"], config["BLOCK_N"], config["scatter_num_warps"],
+                         config["reduce_num_warps"]) == repeat_config):
+                ready_for_node = ready_flags if ready_flags is not None else input_tensor
+                repeat_plan(input_tensor, output, ready_for_node)
+                ctx._scatter_parity ^= 1
+                if ready_flags is not None:
+                    ctx.reset_barriers()
+                return output
 
     M, N = input_tensor.shape
     validate_node_transfer_shape(M, N, ctx.world_size, ctx.local_world_size)

@@ -143,6 +143,7 @@ class TleGemmReduceScatterContext:
     gemm_kind: str = dataclasses.field(init=False)
     _fused_launch_cache: dict = dataclasses.field(init=False, default_factory=dict, repr=False)
     _fused_op_cache: dict = dataclasses.field(init=False, default_factory=dict, repr=False)
+    _fused_repeat_cache: dict = dataclasses.field(init=False, default_factory=dict, repr=False)
 
     def __post_init__(self):
         if self.rs_stream is self.rs_ctx.reduction_stream:
@@ -150,6 +151,9 @@ class TleGemmReduceScatterContext:
         self.gemm_kind = gemm_kernel_kind()
 
     def finalize(self):
+        self._fused_repeat_cache.clear()
+        self._fused_op_cache.clear()
+        self._fused_launch_cache.clear()
         self.rs_ctx.finalize()
 
     def get_gemm_out_buf(self, input_tensor: torch.Tensor) -> torch.Tensor:
@@ -630,13 +634,13 @@ def _kernel_gemm_rs_producer_aiu_fused(
         if VECTORIZE_STORE:
             c_ptrs0 = tl.max_contiguous(tl.multiple_of(c_ptrs0, [1, 16]), [1, BLOCK_N // 2])
             c_ptrs1 = tl.max_contiguous(tl.multiple_of(c_ptrs1, [1, 16]), [1, BLOCK_N // 2])
-        tl.store(c_ptrs0, c0, cache_modifier=".cg")
-        tl.store(c_ptrs1, c1, cache_modifier=".cg")
+        tl.store(c_ptrs0, c0, cache_modifier=".cs")
+        tl.store(c_ptrs1, c1, cache_modifier=".cs")
     else:
         c_ptrs = dst_base + offs_m[:, None] * N + offs_n[None, :]
         if VECTORIZE_STORE:
             c_ptrs = tl.max_contiguous(tl.multiple_of(c_ptrs, [1, 16]), [1, BLOCK_N])
-        tl.store(c_ptrs, accumulator.to(scatter_ptr.dtype.element_ty), cache_modifier=".cg")
+        tl.store(c_ptrs, accumulator.to(scatter_ptr.dtype.element_ty), cache_modifier=".cs")
 
 
 def gemm_rs_producer_persistent(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, barrier: torch.Tensor,
@@ -819,6 +823,12 @@ def _gemm_rs_fused_single_node(input_tensor: torch.Tensor, weight: torch.Tensor,
             return out[:original_M_per_rank]
 
         ctx._fused_op_cache[full_key] = run_full_plan
+        ctx._fused_repeat_cache[parity] = (
+            input_tensor, weight, (cfg.block_m, cfg.block_n, cfg.block_k, cfg.group_m, cfg.epilogue_subtile,
+                                   cfg.num_warps, cfg.num_stages),
+            (rs_config["BLOCK_N"], rs_config["reduce_num_warps"]), ctx.output_dtype, input_tensor.shape,
+            weight.shape, input_tensor.dtype, weight.dtype, input_tensor.data_ptr(), weight.data_ptr(),
+            run_full_plan)
 
     output = torch.empty((M_per_rank, N), dtype=ctx.output_dtype, device="cuda")
     _rs._launch_barrier(ctx.rs_ctx, _rs._device_barrier_kernel, ctx.rs_ctx.device_mesh)
@@ -848,6 +858,24 @@ def gemm_rs_multi_node_persistent_op(input_tensor: torch.Tensor, weight: torch.T
 
     if rs_config is None:
         rs_config = RS_KERNEL_CONFIGS[0]
+
+    # Fast path for repeated calls with identical tensors, config and buffers.
+    if ctx.rs_ctx.nnodes == 1 and ctx.gemm_kind == "aiu":
+        repeat = ctx._fused_repeat_cache.get(ctx.rs_ctx._scatter_parity)
+        if repeat is not None:
+            (repeat_input, repeat_weight, repeat_cfg, repeat_rs, repeat_out_dtype, repeat_in_shape,
+             repeat_weight_shape, repeat_in_dtype, repeat_weight_dtype, repeat_in_ptr, repeat_weight_ptr,
+             repeat_plan) = repeat
+            cfg = ctx.gemm_config
+            if (input_tensor is repeat_input and weight is repeat_weight
+                    and input_tensor.shape == repeat_in_shape and weight.shape == repeat_weight_shape
+                    and input_tensor.dtype == repeat_in_dtype and weight.dtype == repeat_weight_dtype
+                    and input_tensor.data_ptr() == repeat_in_ptr and weight.data_ptr() == repeat_weight_ptr
+                    and ctx.output_dtype == repeat_out_dtype
+                    and (cfg.block_m, cfg.block_n, cfg.block_k, cfg.group_m, cfg.epilogue_subtile, cfg.num_warps,
+                         cfg.num_stages) == repeat_cfg
+                    and (rs_config["BLOCK_N"], rs_config["reduce_num_warps"]) == repeat_rs):
+                return repeat_plan(input_tensor, weight)
 
     world_size = ctx.rs_ctx.world_size
     local_world_size = ctx.rs_ctx.local_world_size
