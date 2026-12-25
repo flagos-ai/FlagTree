@@ -470,7 +470,7 @@ class runtime_knobs(base_knobs):
 class language_knobs(base_knobs):
     fp32_default: env_opt_str = env_opt_str("TRITON_F32_DEFAULT")
     default_fp_fusion: env_bool = env_bool("TRITON_DEFAULT_FP_FUSION", True)
-    reorder_loop_loads: env_bool = env_bool("FLAGTREE_REORDER_LOOP_LOADS", True)
+    reorder_loop_loads: env_bool = env_bool("FLAGTREE_REORDER_LOOP_LOADS", True)  # flagtree reorder loop loads
 
 
 class nvidia_knobs(base_knobs):

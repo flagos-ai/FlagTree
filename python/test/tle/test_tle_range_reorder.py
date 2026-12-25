@@ -4,15 +4,16 @@ import pytest
 import triton
 import triton.experimental.tle.language as tle
 import triton.language as tl
-import triton.language.extra.cann.extension as al
 from triton import knobs
 from triton._C.libtriton import ir, tle as tle_ir
 from triton._C.libtriton import get_cache_invalidating_env_vars
-from triton._C.libtriton.ascend import ir as ascend_ir
 from triton.compiler.code_generator import ast_to_ttir
 from triton.compiler.compiler import ASTSource
 from triton.runtime import driver
 from triton.runtime.jit import create_function_from_signature
+
+al = pytest.importorskip("triton.language.extra.cann.extension")
+ascend_ir = pytest.importorskip("triton._C.libtriton.ascend.ir")
 
 pytestmark = pytest.mark.skip_if_tle_unsupported("range")
 

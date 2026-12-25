@@ -14,6 +14,7 @@ set(CMAKE_INCLUDE_CURRENT_DIR ON)
 
 # FLAGTREE Options
 set(FLAGTREE_BACKEND "$ENV{FLAGTREE_BACKEND}")
+set(FLAGTREE_REORDER_LOOP_LOADS_ENABLED OFF)
 if(FLAGTREE_BACKEND)
     add_definitions(-DFLAGTREE_BACKEND=\"${FLAGTREE_BACKEND}\")
 endif()
@@ -44,6 +45,7 @@ elseif(FLAGTREE_BACKEND STREQUAL "ascend")
   add_definitions(-D__TLE_STRUCT__)
   # TLE DSA/CommonIR support is Ascend-only; C++ code uses this macro as a guard.
   add_definitions(-D__TLE_DSA__)
+  set(FLAGTREE_REORDER_LOOP_LOADS_ENABLED ON)
   set(CMAKE_C_COMPILER clang)
   set(CMAKE_CXX_COMPILER clang++)
   set(FLIR_BUILD_INCUBATED ON CACHE BOOL "Build FLIR incubated passes" FORCE)
@@ -70,8 +72,10 @@ endif()
 if(FLAGTREE_TLE)
   add_definitions(-D__TLE__)
   list(APPEND LLVM_TABLEGEN_FLAGS -D__TLE__)
+endif()
+
+if(FLAGTREE_REORDER_LOOP_LOADS_ENABLED)
   add_definitions(-D__FLAGTREE_REORDER_LOOP_LOADS__)
-  set(FLAGTREE_REORDER_LOOP_LOADS_ENABLED ON)
 endif()
 
 # FLAGTREE SPEC LIB GET FUNC

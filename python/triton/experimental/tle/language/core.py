@@ -17,7 +17,9 @@ class range(tl.range):
         integer ``k >= 1`` keeps them at most ``k`` iterations ahead of the
         compute that consumes them. The hint only takes effect together with
         ``loop_unroll_factor``. Values that are not a bool or an integer
-        greater than or equal to ``1`` raise ``ValueError``.
+        greater than or equal to ``1`` raise ``ValueError``. Only Python's
+        built-in ``bool`` and ``int`` types are accepted; NumPy scalar types
+        such as ``numpy.bool_`` and ``numpy.int32`` are not accepted.
         The hint instructs FlagTree's ``reorder-loop-loads`` step in the
         ``LoopUnroll`` pass to issue loads from later unrolled iterations ahead
         of the compute of earlier iterations, so that more loads are in flight.
