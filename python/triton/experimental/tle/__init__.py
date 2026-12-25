@@ -58,8 +58,6 @@ def _callable_primitive_name(primitive: Callable[..., Any]) -> str:
         root = vars(pipe_module) if pipe_module is not None else {}
 
     owners = [("", root), ("", backends.IMPL), ("raw.", vars(language.raw))]
-    if f"gpu.{attr}" in TLE_PRIMITIVES:
-        owners.append(("gpu.", vars(globals().get("gpu", language.gpu))))
     dsa = vars(language).get("dsa")
     if dsa is not None:
         ascend = dsa.ascend

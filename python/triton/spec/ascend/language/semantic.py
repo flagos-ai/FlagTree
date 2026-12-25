@@ -2683,6 +2683,81 @@ class TritonSemantic(Generic[TensorTy]):
                 scaled = self.tensor(branch.get_result(0), partial.type)
             return self.where(self.or_(nan_l, nan_r), self.to_tensor(float("nan")), scaled)
 
+        def prepare_scale_planes(scale, is_rhs):
+            if scale is None or scale.type.shape[-1] == 1:
+                return scale, None, None, False
+            orig_dtype = scale.dtype
+            scale_shape = list(scale.type.shape)
+            unsigned = (orig_dtype == tl.uint8) if orig_dtype.is_int() else None
+            # Keep widened int16 scales as int16 (cast directly to int32 in
+            # scale_parts) and keep RHS slices in [B?, 1, R] layout to avoid
+            # redundant trunci/extui/transpose UB scratch buffers inside scf.for.
+            if orig_dtype.is_floating():
+                work = self.cast(scale, tl.float32) if orig_dtype != tl.float32 else scale
+            else:
+                work = self.cast(scale, tl.int16)
+            if len(scale_shape) == 2:
+                r_dim, g_dim = scale_shape
+                planes = self.reshape(work, [g_dim, 1], False) if r_dim == 1 else self.permute(work, (1, 0))
+                slice_shape = [1, r_dim] if is_rhs else [r_dim, 1]
+                return planes, slice_shape, unsigned, is_rhs
+            b_dim, r_dim, g_dim = scale_shape
+            planes = (self.reshape(work, [g_dim, 1, 1], False) if
+                      (b_dim == 1 and r_dim == 1) else self.permute(work, (2, 0, 1)))
+            slice_shape = [b_dim, 1, r_dim] if is_rhs else [b_dim, r_dim, 1]
+            return planes, slice_shape, unsigned, is_rhs
+
+        def slice_scale(plan, g_idx, ratio):
+            planes, slice_shape, unsigned, pre_transposed = plan
+            if slice_shape is None:
+                return planes, unsigned, pre_transposed
+            if isinstance(g_idx, int):
+                g_s = g_idx // ratio
+            else:
+                g_s = g_idx if ratio == 1 else self.builder.create_sdiv(g_idx, self.builder.get_int32(ratio))
+            col = section(planes, 0, g_s, 1)
+            if list(col.type.shape) != slice_shape:
+                col = self.reshape(col, slice_shape, False)
+            return col, unsigned, pre_transposed
+
+        def accumulate_groups(groups, out_shape, step_fn):
+            if interpreter:
+                result = None
+                for group in range(groups):
+                    part = step_fn(group)
+                    result = part if result is None else self.add(result, part, False)
+                return result
+            builder = self.builder
+            acc_ty = tl.block_type(tl.float32, out_shape)
+            init = self.full(out_shape, 0., tl.float32)
+            loop = builder.create_for_op(builder.get_int32(0), builder.get_int32(groups), builder.get_int32(1),
+                                         [init.handle])
+            body = loop.get_body(0)
+            with tl._insertion_guard(builder):
+                builder.set_insertion_point_to_start(body)
+                part = step_fn(loop.get_induction_var())
+                cur = self.tensor(body.arg(1), acc_ty)
+                builder.create_yield_op([self.add(cur, part, False).handle])
+            return self.tensor(loop.get_result(0), acc_ty)
+
+        def prepare_fp8_operand_planes(a_tensor, b_tensor, groups):
+            lhs_fp8 = a_tensor.dtype if a_tensor.dtype.is_fp8() else None
+            rhs_fp8 = b_tensor.dtype if b_tensor.dtype.is_fp8() else None
+            a_src = self.bitcast(a_tensor, tl.uint8) if lhs_fp8 is not None else a_tensor
+            b_src = self.bitcast(b_tensor, tl.uint8) if rhs_fp8 is not None else b_tensor
+            rank = len(a_tensor.type.shape)
+            m_dim, n_dim = a_tensor.type.shape[-2], b_tensor.type.shape[-1]
+            if rank == 2:
+                a_planes = self.permute(self.reshape(a_src, [m_dim, groups, width], False), (1, 0, 2))
+                b_planes = self.reshape(b_src, [groups, width, n_dim], False)
+                a_slice_shape, b_slice_shape = [m_dim, width], [width, n_dim]
+            else:
+                bs = a_tensor.type.shape[0]
+                a_planes = self.permute(self.reshape(a_src, [bs, m_dim, groups, width], False), (2, 0, 1, 3))
+                b_planes = self.permute(self.reshape(b_src, [bs, groups, width, n_dim], False), (1, 0, 2, 3))
+                a_slice_shape, b_slice_shape = [bs, m_dim, width], [bs, width, n_dim]
+            return a_planes, b_planes, a_slice_shape, b_slice_shape, lhs_fp8, rhs_fp8
+
         def warn_scaled(fallback_msg):
             resolve_dot_scaled = self.builder.codegen_fns.get("resolve_dot_scaled")
             if resolve_dot_scaled is not None and lhs_format is not None and rhs_format is not None:
@@ -2817,7 +2892,6 @@ class TritonSemantic(Generic[TensorTy]):
             groups = k // width
             rank = len(lhs.type.shape)
             out_shape = lhs.type.shape[:-1] + [n]
-            acc_ty = tl.block_type(tl.float32, out_shape)
             batch_lanes = max(m * k, k * n, groups * m * n)
             batched = (rank == 2 and groups > 1 and batch_lanes <= 8192 and (lhs_scale is None or left_width == width)
                        and (rhs_scale is None or right_width == width))
@@ -2838,23 +2912,14 @@ class TritonSemantic(Generic[TensorTy]):
                     part = self.reshape(section(partials, 0, group, 1), [m, n], False)
                     result = part if result is None else self.add(result, part, False)
             else:
-                # Slice compact 1-byte uint8 planes before decoding to FP16.
-                # Use runtime scf.for on NPU to avoid Python-unroll UB overflow.
-                lhs_fp8 = lhs.dtype if lhs.dtype.is_fp8() else None
-                rhs_fp8 = rhs.dtype if rhs.dtype.is_fp8() else None
-                a_src = self.bitcast(lhs, tl.uint8) if lhs_fp8 is not None else lhs
-                b_src = self.bitcast(rhs, tl.uint8) if rhs_fp8 is not None else rhs
-                if rank == 2:
-                    a_planes = self.permute(self.reshape(a_src, [m, groups, width], False), (1, 0, 2))
-                    b_planes = self.reshape(b_src, [groups, width, n], False)
-                    a_slice_shape, b_slice_shape = [m, width], [width, n]
-                else:
-                    bs = lhs.type.shape[0]
-                    a_planes = self.permute(self.reshape(a_src, [bs, m, groups, width], False), (2, 0, 1, 3))
-                    b_planes = self.permute(self.reshape(b_src, [bs, groups, width, n], False), (1, 0, 2, 3))
-                    a_slice_shape, b_slice_shape = [bs, m, width], [bs, width, n]
+                # Slice compact 1-byte uint8 planes before decoding to FP16 and
+                # arrange scales on axis 0 so dynamic slices stay 32B-aligned in scf.for.
+                a_planes, b_planes, a_slice_shape, b_slice_shape, lhs_fp8, rhs_fp8 = prepare_fp8_operand_planes(
+                    lhs, rhs, groups)
                 left_ratio = left_width // width
                 right_ratio = right_width // width
+                sa_plan = prepare_scale_planes(lhs_scale, False)
+                sb_plan = prepare_scale_planes(rhs_scale, True)
 
                 def fp8_group_step(g_idx):
                     a_g = self.reshape(section(a_planes, 0, g_idx, 1), a_slice_shape, False)
@@ -2864,41 +2929,12 @@ class TritonSemantic(Generic[TensorTy]):
                     if rhs_fp8 is not None:
                         b_g = self.cast(self.bitcast(b_g, rhs_fp8), tl.float16)
                     partial = self.dot(a_g, b_g, None, "ieee", None, tl.float32)
-                    if lhs_scale is None or lhs_scale.type.shape[-1] == 1:
-                        s = lhs_scale
-                    elif isinstance(g_idx, int):
-                        s = section(lhs_scale, -1, g_idx // left_ratio, 1)
-                    else:
-                        g_s = g_idx if left_ratio == 1 else self.builder.create_sdiv(
-                            g_idx, self.builder.get_int32(left_ratio))
-                        s = section(lhs_scale, -1, g_s, 1)
-                    if rhs_scale is None or rhs_scale.type.shape[-1] == 1:
-                        t = rhs_scale
-                    elif isinstance(g_idx, int):
-                        t = section(rhs_scale, -1, g_idx // right_ratio, 1)
-                    else:
-                        g_t = g_idx if right_ratio == 1 else self.builder.create_sdiv(
-                            g_idx, self.builder.get_int32(right_ratio))
-                        t = section(rhs_scale, -1, g_t, 1)
-                    return apply_scales(partial, s, t, False)
+                    s, s_unsigned, _ = slice_scale(sa_plan, g_idx, left_ratio)
+                    t, t_unsigned, t_pre_transposed = slice_scale(sb_plan, g_idx, right_ratio)
+                    return apply_scales(partial, s, t, False, s_unsigned=s_unsigned, t_unsigned=t_unsigned,
+                                        t_pre_transposed=t_pre_transposed)
 
-                if interpreter:
-                    result = None
-                    for group in range(groups):
-                        part = fp8_group_step(group)
-                        result = part if result is None else self.add(result, part, False)
-                else:
-                    builder = self.builder
-                    init = self.full(out_shape, 0., tl.float32)
-                    loop = builder.create_for_op(builder.get_int32(0), builder.get_int32(groups), builder.get_int32(1),
-                                                 [init.handle])
-                    body = loop.get_body(0)
-                    with tl._insertion_guard(builder):
-                        builder.set_insertion_point_to_start(body)
-                        part = fp8_group_step(loop.get_induction_var())
-                        cur = self.tensor(body.arg(1), acc_ty)
-                        builder.create_yield_op([self.add(cur, part, False).handle])
-                    result = self.tensor(loop.get_result(0), acc_ty)
+                result = accumulate_groups(groups, out_shape, fp8_group_step)
             return finalize_scaled_output(result)
 
         def parts(x):
@@ -2979,7 +3015,6 @@ class TritonSemantic(Generic[TensorTy]):
 
         if has_fp4:
             out_shape = fp4_out_shape
-            acc_ty = tl.block_type(tl.float32, out_shape)
 
             has_raw_bf16 = lhs_format == "bf16" or rhs_format == "bf16"
             compute_ty = tl.bfloat16 if has_raw_bf16 else tl.float16
@@ -3075,44 +3110,6 @@ class TritonSemantic(Generic[TensorTy]):
                 nb = b_src.type.shape[-1]
                 b_planes = self.reshape(b_src, [groups, k_step_b, nb], False) if rank == 2 else None
                 b_slice_shape = [k_step_b, nb]
-
-                def prepare_scale_planes(scale, is_rhs):
-                    if scale is None or scale.type.shape[-1] == 1:
-                        return scale, None, None, False
-                    orig_dtype = scale.dtype
-                    scale_shape = list(scale.type.shape)
-                    unsigned = (orig_dtype == tl.uint8) if orig_dtype.is_int() else None
-                    # Keep widened int16 scales as int16 (cast directly to int32 in
-                    # scale_parts) and keep RHS slices in [B?, 1, R] layout to avoid
-                    # redundant trunci/extui/transpose UB scratch buffers inside scf.for.
-                    if orig_dtype.is_floating():
-                        work = self.cast(scale, tl.float32) if orig_dtype != tl.float32 else scale
-                    else:
-                        work = self.cast(scale, tl.int16)
-                    if len(scale_shape) == 2:
-                        r_dim, g_dim = scale_shape
-                        planes = self.reshape(work, [g_dim, 1], False) if r_dim == 1 else self.permute(work, (1, 0))
-                        slice_shape = [1, r_dim] if is_rhs else [r_dim, 1]
-                        return planes, slice_shape, unsigned, is_rhs
-                    b_dim, r_dim, g_dim = scale_shape
-                    planes = (self.reshape(work, [g_dim, 1, 1], False) if
-                              (b_dim == 1 and r_dim == 1) else self.permute(work, (2, 0, 1)))
-                    slice_shape = [b_dim, 1, r_dim] if is_rhs else [b_dim, r_dim, 1]
-                    return planes, slice_shape, unsigned, is_rhs
-
-                def slice_scale(plan, g_idx, ratio):
-                    planes, slice_shape, unsigned, pre_transposed = plan
-                    if slice_shape is None:
-                        return planes, unsigned, pre_transposed
-                    if isinstance(g_idx, int):
-                        g_s = g_idx // ratio
-                    else:
-                        g_s = g_idx if ratio == 1 else self.builder.create_sdiv(g_idx, self.builder.get_int32(ratio))
-                    col = section(planes, 0, g_s, 1)
-                    if list(col.type.shape) != slice_shape:
-                        col = self.reshape(col, slice_shape, False)
-                    return col, unsigned, pre_transposed
-
                 sa_plan = prepare_scale_planes(lhs_scale, False)
                 sb_plan = prepare_scale_planes(rhs_scale, True)
 
@@ -3142,26 +3139,10 @@ class TritonSemantic(Generic[TensorTy]):
                     return fp4_group_dot(a_dec, b_dec, s, t, s_unsigned=s_unsigned, t_unsigned=t_unsigned,
                                          t_pre_transposed=t_pre_transposed)
 
-                if interpreter:
-                    result = None
-                    for group in range(groups):
-                        part = fp4_group_step(group)
-                        result = part if result is None else self.add(result, part, False)
-                else:
-                    builder = self.builder
-                    init = self.full(out_shape, 0., tl.float32)
-                    loop = builder.create_for_op(builder.get_int32(0), builder.get_int32(groups), builder.get_int32(1),
-                                                 [init.handle])
-                    body = loop.get_body(0)
-                    with tl._insertion_guard(builder):
-                        builder.set_insertion_point_to_start(body)
-                        part = fp4_group_step(loop.get_induction_var())
-                        cur = self.tensor(body.arg(1), acc_ty)
-                        builder.create_yield_op([self.add(cur, part, False).handle])
-                    result = self.tensor(loop.get_result(0), acc_ty)
+                result = accumulate_groups(groups, out_shape, fp4_group_step)
             return result if acc is None else self.add(acc, result, False)
 
-        def partial_dot(a, b, s, t, batched):
+        def partial_dot(a, b, s, t, batched, s_unsigned=None, t_unsigned=None, t_pre_transposed=False):
             x, a_shift, a_unsafe = prepare_operand(a, -1, batched)
             y, b_shift, b_unsafe = prepare_operand(b, -2, batched)
             partial = self.dot(x, y, None, "ieee", None, tl.float32 if has_fp8 else out_dtype)
@@ -3171,7 +3152,8 @@ class TritonSemantic(Generic[TensorTy]):
                 right_bad = reduce_fp32(self.cast(b_unsafe, tl.float32), None, self.builder.create_maxnumf)
                 need_wide = self.or_(self.not_equal(left_bad, 0.), self.not_equal(right_bad, 0.))
                 wide = (a, b, need_wide)
-            return apply_scales(partial, s, t, batched, shift=self.add(a_shift, b_shift, False), wide=wide)
+            return apply_scales(partial, s, t, batched, s_unsigned=s_unsigned, t_unsigned=t_unsigned,
+                                t_pre_transposed=t_pre_transposed, shift=self.add(a_shift, b_shift, False), wide=wide)
 
         result = None
         m, n = lhs.type.shape[-2], rhs.type.shape[-1]
@@ -3194,55 +3176,30 @@ class TritonSemantic(Generic[TensorTy]):
             for group in range(groups):
                 part = self.reshape(section(partials, 0, group, 1), [m, n], False)
                 result = part if result is None else self.add(result, part, False)
-        elif has_fp8 and groups > 1 and not interpreter:
+        elif has_fp8 and groups > 1:
             # Mixed FP8 x BF16 multi-group loop: slice compact 1-byte FP8 before
-            # decoding to BF16 inside runtime scf.for to stay within UB budget.
-            rank = len(lhs.type.shape)
+            # decoding to BF16 and keep scale planes on axis 0 for scf.for.
             out_shape = lhs.type.shape[:-1] + [n]
-            acc_ty = tl.block_type(tl.float32, out_shape)
-            lhs_fp8 = lhs.dtype if lhs.dtype.is_fp8() else None
-            rhs_fp8 = rhs.dtype if rhs.dtype.is_fp8() else None
-            a_src = self.bitcast(lhs, tl.uint8) if lhs_fp8 is not None else lhs
-            b_src = self.bitcast(rhs, tl.uint8) if rhs_fp8 is not None else rhs
-            if rank == 2:
-                a_planes = self.permute(self.reshape(a_src, [m, groups, width], False), (1, 0, 2))
-                b_planes = self.reshape(b_src, [groups, width, n], False)
-                a_slice_shape, b_slice_shape = [m, width], [width, n]
-            else:
-                bs = lhs.type.shape[0]
-                a_planes = self.permute(self.reshape(a_src, [bs, m, groups, width], False), (2, 0, 1, 3))
-                b_planes = self.permute(self.reshape(b_src, [bs, groups, width, n], False), (1, 0, 2, 3))
-                a_slice_shape, b_slice_shape = [bs, m, width], [bs, width, n]
+            a_planes, b_planes, a_slice_shape, b_slice_shape, lhs_fp8, rhs_fp8 = prepare_fp8_operand_planes(
+                lhs, rhs, groups)
             left_ratio = left_width // width
             right_ratio = right_width // width
-            builder = self.builder
-            init = self.full(out_shape, 0., tl.float32)
-            loop = builder.create_for_op(builder.get_int32(0), builder.get_int32(groups), builder.get_int32(1),
-                                         [init.handle])
-            body = loop.get_body(0)
-            with tl._insertion_guard(builder):
-                builder.set_insertion_point_to_start(body)
-                g_idx = loop.get_induction_var()
+            sa_plan = prepare_scale_planes(lhs_scale, False)
+            sb_plan = prepare_scale_planes(rhs_scale, True)
+
+            def fp8_bf16_group_step(g_idx):
                 a_g = self.reshape(section(a_planes, 0, g_idx, 1), a_slice_shape, False)
                 b_g = self.reshape(section(b_planes, 0, g_idx, 1), b_slice_shape, False)
                 if lhs_fp8 is not None:
                     a_g = self.cast(self.bitcast(a_g, lhs_fp8), tl.bfloat16)
                 if rhs_fp8 is not None:
                     b_g = self.cast(self.bitcast(b_g, rhs_fp8), tl.bfloat16)
-                if lhs_scale is None or lhs_scale.type.shape[-1] == 1:
-                    s = lhs_scale
-                else:
-                    g_s = g_idx if left_ratio == 1 else builder.create_sdiv(g_idx, builder.get_int32(left_ratio))
-                    s = section(lhs_scale, -1, g_s, 1)
-                if rhs_scale is None or rhs_scale.type.shape[-1] == 1:
-                    t = rhs_scale
-                else:
-                    g_t = g_idx if right_ratio == 1 else builder.create_sdiv(g_idx, builder.get_int32(right_ratio))
-                    t = section(rhs_scale, -1, g_t, 1)
-                part = partial_dot(a_g, b_g, s, t, False)
-                cur = self.tensor(body.arg(1), acc_ty)
-                builder.create_yield_op([self.add(cur, part, False).handle])
-            result = self.tensor(loop.get_result(0), acc_ty)
+                s, s_unsigned, _ = slice_scale(sa_plan, g_idx, left_ratio)
+                t, t_unsigned, t_pre_transposed = slice_scale(sb_plan, g_idx, right_ratio)
+                return partial_dot(a_g, b_g, s, t, False, s_unsigned=s_unsigned, t_unsigned=t_unsigned,
+                                   t_pre_transposed=t_pre_transposed)
+
+            result = accumulate_groups(groups, out_shape, fp8_bf16_group_step)
         else:
             for start in range(0, k, width):
                 s = None if lhs_scale is None else section(lhs_scale, -1, start // left_width, 1)

@@ -1968,7 +1968,10 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
         floating-point values. This parameter is only used when self is a
         floating-point tensor and dtype is a floating-point type with a
         smaller bitwidth. Supported values are :code:`"rtne"` (round to
-        nearest, ties to even) and :code:`"rtz"` (round towards zero).
+        nearest, ties to even) and :code:`"rtz"` (round towards zero). On
+        Ascend 910B/910C, :code:`fp32 -> fp16` with :code:`"rtz"` matches
+        hardware :code:`vcast<trunc>` semantics: magnitudes :code:`>= 65536`
+        overflow to signed infinity rather than saturating to :code:`+-65504`.
     :type fp_downcast_rounding: str, optional
     :param bitcast: If true, the tensor is bitcasted to the given
         :code:`dtype`, instead of being numerically casted.
@@ -1976,15 +1979,17 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
     :param overflow_mode: For integer-to-integer conversions, `"saturate"` clips to the
         destination range before conversion. The default and `"trunc"` keep the low
         bits when narrowing. Conversion to bool tests for a nonzero value.
-        For FP16, BF16 or FP32 to INT8, saturation rounds toward zero, clips to
+        For FP16, BF16, or FP32 to INT8, saturation rounds toward zero, clips to
         [-128, 127], and maps NaN to zero. Truncation keeps the low byte of the integer part
-        for finite values and returns zero for nonfinite values. Other floating-to-integer destinations
-        except bool reject explicit saturation. Ascend 910B also supports direct
-        signed INT8 conversions with FP64 and the five FP8 formats. Converting
-        INT8 to FP8 rounds to nearest, ties to even (E4M3B15 clips to 1.75).
-        FP8/FP64 to INT8 truncates finite values toward zero. The default keeps
-        the low byte and maps nonfinite values to zero; saturation clips to
-        [-128, 127], maps infinities to the limits, and maps NaN to zero.
+        for finite values and returns zero for nonfinite values. On Ascend 910B/910C (and the
+        interpreter), the five FP8 formats also convert directly with all integer types:
+        integer to FP8 rounds to nearest, ties to even (E4M3B15 clips to 1.75), while FP8 to
+        any non-bool integer type truncates finite values toward zero, keeps the low bits and
+        maps nonfinite values to zero by default, and with `"saturate"` clips to the
+        destination integer range, maps infinities to the limits, and maps NaN to zero.
+        Ascend 910B/910C also supports direct signed INT8 conversions with FP64 with the same
+        default truncation and `"saturate"` semantics. Other non-bool floating-to-integer
+        conversions reject explicit saturation.
     """
     input = _semantic.to_tensor(input)
     dtype = _unwrap_if_constexpr(dtype)

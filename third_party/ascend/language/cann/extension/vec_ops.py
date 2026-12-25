@@ -10,8 +10,7 @@ from triton.language import semantic, core, standard
 from triton.language.core import (_unwrap_if_constexpr, _tensor_member_fn, _unwrap_iterable, builtin, constexpr, dtype,
                                   tensor, check_bit_width, _unwrap_if_constexpr, range)
 
-from triton.backends.ascend.utils import is_ascend_910b_arch
-from . import is_compile_on_910_95
+from triton.backends.ascend.utils import is_ascend_910b_arch, is_ascend_950_arch
 from .aux_ops import compile_hint_impl
 
 from typing import Optional, Tuple, List, overload
@@ -366,8 +365,8 @@ def sort(ptr, dim=-1, descending=False, _semantic=None):
 
 def _use_910_95_hw_saturate(_semantic) -> bool:
     from triton.runtime.interpreter import InterpreterBuilder
-    return (is_compile_on_910_95 and not isinstance(_semantic.builder, InterpreterBuilder)
-            and not is_ascend_910b_arch(_semantic.builder.options.arch))
+    return (is_ascend_950_arch(_semantic.builder.options.arch)
+            and not isinstance(_semantic.builder, InterpreterBuilder))
 
 
 def ascend_cast_impl(input: tensor, dst_ty: dtype, _semantic=None, fp_downcast_rounding: Optional[str] = None,
@@ -399,10 +398,6 @@ def ascend_cast_impl(input: tensor, dst_ty: dtype, _semantic=None, fp_downcast_r
     else:
         if fp_downcast_rounding is not None:
             raise ValueError("fp_downcast_rounding should be set only for truncating fp conversions. "
-                             "Source scalar type is " + str(src_sca_ty) + " and destination type is " + str(dst_sca_ty))
-    if is_ascend_910b_arch(_semantic.builder.options.arch):
-        if (src_sca_ty.is_fp8() or dst_sca_ty.is_fp8()) or (src_sca_ty.is_fp64() or dst_sca_ty.is_fp64()):
-            raise ValueError("[fp8, fp64] is unsupported on Ascend for now."
                              "Source scalar type is " + str(src_sca_ty) + " and destination type is " + str(dst_sca_ty))
     if (src_sca_ty.is_fp8e4b15() or dst_sca_ty.is_fp8e4b15()):
         assert _semantic.builder.codegen_fns.get(

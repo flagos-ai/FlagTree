@@ -468,6 +468,8 @@ def _ref_f32_to_fp16_rtz_bits(x: float) -> int:
 def test_fp32_downcast_rtz_exact_bits(dst_torch, scalar, use_extension):
     _require_910b("910B/910C fp32 -> fp16/bf16 RTZ lowering")
     snan = struct.unpack("<f", struct.pack("<I", 0x7F800001))[0]
+    f32_max = struct.unpack("<f", struct.pack("<I", 0x7F7FFFFF))[0]
+    bf16_rtne_ovf = struct.unpack("<f", struct.pack("<I", 0x7F7F8000))[0]
     vals = [
         0.0,
         -0.0,
@@ -493,6 +495,10 @@ def test_fp32_downcast_rtz_exact_bits(dst_torch, scalar, use_extension):
         -65535.99609375,
         70000.0,
         -70000.0,
+        bf16_rtne_ovf,
+        -bf16_rtne_ovf,
+        f32_max,
+        -f32_max,
         float("inf"),
         float("-inf"),
         float("nan"),

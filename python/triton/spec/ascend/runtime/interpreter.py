@@ -523,26 +523,6 @@ class InterpreterBuilder:
     def get_fp64(self, value):
         return TensorHandle(np.array([value], dtype=np.float64), tl.float64)
 
-    def get_fp8e4nv(self, value):
-        code = _encode_fp64_to_float(np.array([value], dtype=np.float64), tl.float8e4nv, _ir.ROUNDING_MODE.RTNE)
-        return TensorHandle(code, tl.float8e4nv)
-
-    def get_fp8e5(self, value):
-        code = _encode_fp64_to_float(np.array([value], dtype=np.float64), tl.float8e5, _ir.ROUNDING_MODE.RTNE)
-        return TensorHandle(code, tl.float8e5)
-
-    def get_fp8e4b8(self, value):
-        code = _encode_fp64_to_float(np.array([value], dtype=np.float64), tl.float8e4b8, _ir.ROUNDING_MODE.RTNE)
-        return TensorHandle(code, tl.float8e4b8)
-
-    def get_fp8e5b16(self, value):
-        code = _encode_fp64_to_float(np.array([value], dtype=np.float64), tl.float8e5b16, _ir.ROUNDING_MODE.RTNE)
-        return TensorHandle(code, tl.float8e5b16)
-
-    def get_fp8e4b15(self, value):
-        code = _encode_fp64_to_float(np.array([value], dtype=np.float64), tl.float8e4b15, _ir.ROUNDING_MODE.RTNE)
-        return TensorHandle(code, tl.float8e4b15)
-
     def get_null_value(self, type):
         return TensorHandle(np.array([0], dtype=_get_np_dtype(type)), type)
 

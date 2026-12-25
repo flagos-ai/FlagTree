@@ -11,7 +11,7 @@ import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
-from triton.backends.ascend.compiler import AscendBackend, NPUOptions
+from triton.backends.ascend.compiler import AscendBackend
 from triton.backends.ascend.utils import is_ascend_910b_arch
 from triton.backends.compiler import DotSupport, GPUTarget
 
@@ -677,7 +677,7 @@ def test_fp8_abs_and_neg(fmt):
     assert out_neg.cpu().tolist() == expected_neg
 
 
-@pytest.mark.parametrize("op_kind", ["add", "mul", "lt", "exp", "ceil", "sort"])
+@pytest.mark.parametrize("op_kind", ["add", "mul", "lt", "exp", "ceil", "fma", "sort"])
 def test_fp8_unsupported_ops_clean_errors(op_kind):
     _require_910b()
 
@@ -695,6 +695,8 @@ def test_fp8_unsupported_ops_clean_errors(op_kind):
             r = tl.exp(x)
         elif OP == "ceil":
             r = tl.ceil(x)
+        elif OP == "fma":
+            r = tl.fma(x, x, x)
         else:
             r = al.sort(x)
         tl.store(y_ptr + i, r)
@@ -924,11 +926,62 @@ def test_mxfp8_dot_scaled_multigroup_ub_guardrail(k, as_typed_fp8):
     sa = torch.randint(125, 130, (m, scale_k), dtype=torch.int32, generator=rng).to(torch.uint8)
     sb = torch.randint(125, 130, (n, scale_k), dtype=torch.int32, generator=rng).to(torch.uint8)
     out = torch.empty((m, n), dtype=torch.float32, device="npu")
-    _mxfp8_dot_scaled[(1, )](a_arg, b_arg, sa.npu(), sb.npu(), out, out, m, n, k, "e4m3", "e5m2", True, True, False,
-                             True, None, scale_k, tl.float32)
+    compiled = _mxfp8_dot_scaled[(1, )](a_arg, b_arg, sa.npu(), sb.npu(), out, out, m, n, k, "e4m3", "e5m2", True, True,
+                                        False, True, None, scale_k, tl.float32)
+    assert "scf.for" in compiled.asm["ttir"]
     ref = (a_ref * _scale_factors_f64(sa, True).repeat_interleave(32, dim=1)) @ (
         b_ref * _scale_factors_f64(sb, True).T.repeat_interleave(32, dim=0))
     torch.testing.assert_close(out.cpu(), ref.float(), atol=1e-1, rtol=2e-2)
+
+
+@pytest.mark.parametrize("lhs_fmt,rhs_fmt", [("e4m3", "bf16"), ("bf16", "e5m2")])
+@pytest.mark.parametrize("as_typed_fp8", [False, True])
+def test_mxfp8_dot_scaled_bf16_scf_for(lhs_fmt, rhs_fmt, as_typed_fp8):
+    """Exercise the mixed FP8 x BF16 multi-group scf.for path on 64x64x128."""
+    _require_910b()
+    rng = torch.Generator().manual_seed(915)
+    m, n, k = 64, 64, 128
+    scale_k = k // 32
+    a_arg, a_ref = _make_scaled_operand((m, k), lhs_fmt, as_typed_fp8, rng)
+    b_arg, b_ref = _make_scaled_operand((k, n), rhs_fmt, as_typed_fp8, rng)
+    sa = torch.randint(125, 130, (m, scale_k), dtype=torch.int32, generator=rng).to(torch.uint8)
+    sb = torch.randint(125, 130, (n, scale_k), dtype=torch.int32, generator=rng).to(torch.uint8)
+    out = torch.empty((m, n), dtype=torch.float32, device="npu")
+    compiled = _mxfp8_dot_scaled[(1, )](a_arg, b_arg, sa.npu(), sb.npu(), out, out, m, n, k, lhs_fmt, rhs_fmt, True,
+                                        True, False, True, None, scale_k, tl.float32)
+    assert "scf.for" in compiled.asm["ttir"]
+    ref = (a_ref * _scale_factors_f64(sa, True).repeat_interleave(32, dim=1)) @ (
+        b_ref * _scale_factors_f64(sb, True).T.repeat_interleave(32, dim=0))
+    torch.testing.assert_close(out.cpu(), ref.float(), atol=1e-1, rtol=2e-2)
+
+
+@pytest.mark.parametrize("lhs_fmt,rhs_fmt", [("e4m3", "e5m2"), ("e4m3", "bf16")])
+@pytest.mark.parametrize("scale_mode", ["int8", "fp16", "bf16", "fp32"])
+def test_mxfp8_dot_scaled_scf_for_non_uint8_scales(lhs_fmt, rhs_fmt, scale_mode):
+    """Verify non-32B-aligned scale slices in both FP8 scf.for paths across all non-uint8 scale dtypes."""
+    _require_910b()
+    rng = torch.Generator().manual_seed(918)
+    m, n, k = 64, 64, 128
+    scale_k = k // 32
+    a_arg, a_ref = _make_scaled_operand((m, k), lhs_fmt, True, rng)
+    b_arg, b_ref = _make_scaled_operand((k, n), rhs_fmt, True, rng)
+    fast_math = scale_mode != "int8"
+    if scale_mode == "int8":
+        sa = torch.randint(-2, 3, (m, scale_k), dtype=torch.int32, generator=rng).to(torch.int8)
+        sb = torch.randint(-2, 3, (n, scale_k), dtype=torch.int32, generator=rng).to(torch.int8)
+        # Ensure non-fast-math NaN sentinel (-1) is exercised on a distinct row/group.
+        sa[5, 2] = -1
+    else:
+        dt = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[scale_mode]
+        sa = (torch.randint(1, 5, (m, scale_k), generator=rng).float() * 0.25).to(dt)
+        sb = (torch.randint(1, 5, (n, scale_k), generator=rng).float() * 0.5).to(dt)
+    out = torch.empty((m, n), dtype=torch.float32, device="npu")
+    compiled = _mxfp8_dot_scaled[(1, )](a_arg, b_arg, sa.npu(), sb.npu(), out, out, m, n, k, lhs_fmt, rhs_fmt, True,
+                                        True, False, fast_math, 32, scale_k, tl.float32)
+    assert "scf.for" in compiled.asm["ttir"]
+    ref = (a_ref * _scale_factors_f64(sa, fast_math).repeat_interleave(32, dim=1)) @ (
+        b_ref * _scale_factors_f64(sb, fast_math).T.repeat_interleave(32, dim=0))
+    torch.testing.assert_close(out.cpu(), ref.float(), atol=1e-1, rtol=2e-2, equal_nan=True)
 
 
 def test_mxfp8_dot_scaled_out_fp16_and_3d():
@@ -1058,6 +1111,22 @@ def test_interpreter_rejects_fp8_arithmetic(op):
         else:
             ops = {"add": semantic.add, "sub": semantic.sub, "mul": semantic.mul}
             ops[op](x, x, sanitize_overflow=False)
+
+
+@pytest.mark.parametrize("op", ["exp", "floor", "ceil", "fma"])
+def test_interpreter_rejects_fp8_math(op):
+    from triton.language import math as tl_math
+    from triton.language.semantic import TritonSemantic
+    from triton.runtime.interpreter import InterpreterBuilder, TensorHandle
+
+    semantic = TritonSemantic(InterpreterBuilder())
+    x = tl.tensor(TensorHandle(np.array([0x38], dtype=np.uint8), tl.float8e4nv), tl.float8e4nv)
+    with pytest.raises(ValueError, match=f"FP8 math\\.{op}"):
+        if op == "fma":
+            tl_math.fma(x, x, x, _semantic=semantic)
+        else:
+            ops = {"exp": tl_math.exp, "floor": tl_math.floor, "ceil": tl_math.ceil}
+            ops[op](x, _semantic=semantic)
 
 
 @pytest.mark.parametrize("fmt", FP8_FORMATS, ids=str)

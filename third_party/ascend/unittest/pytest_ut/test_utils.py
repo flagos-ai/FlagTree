@@ -5,7 +5,6 @@ from unittest.mock import patch, mock_open
 import unittest
 import pytest
 from triton.backends.ascend.utils import (
-    get_cann_version,
     get_cann_version_file_hash,
     get_machine_arch,
     is_ascend_910b_arch,
@@ -51,11 +50,22 @@ def test_get_cann_version_file_hash_file_not_find_case():
             get_cann_version_file_hash()
 
 
-def test_get_cann_version_reads_version_or_empty():
-    with patch("builtins.open", mock_open(read_data="version=9.2.1\ninnerversion=v100\n")):
-        assert get_cann_version() == "9.2.1"
-    with patch("builtins.open", side_effect=FileNotFoundError):
-        assert get_cann_version() == ""
+@pytest.mark.parametrize("arch,expected", [
+    ("Ascend910B4", False),
+    ("Ascend910_9391", False),
+    ("Ascend310B4", False),
+    ("Ascend910_9579", True),
+    ("Ascend950PR_9579", True),
+])
+def test_vec_ops_hw_saturate_uses_target_arch(arch, expected):
+    from types import SimpleNamespace
+    from triton.language.extra.cann.extension import vec_ops
+    from triton.runtime.interpreter import InterpreterBuilder
+
+    sem = SimpleNamespace(builder=SimpleNamespace(options=SimpleNamespace(arch=arch)))
+    assert vec_ops._use_910_95_hw_saturate(sem) is expected
+    interp_sem = SimpleNamespace(builder=InterpreterBuilder())
+    assert vec_ops._use_910_95_hw_saturate(interp_sem) is False
 
 
 def test_is_ascend_910b_arch_covers_910b_and_910c():
