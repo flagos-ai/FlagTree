@@ -179,4 +179,5 @@ jobs:
           python3 -m pytest test_device_print.py
           python3 -m pytest test_device_print_comprehensive.py
           python3 -m pytest test_device_print_script.py
+          python3 -m pytest test_compiler_callback_metadata.py
           popd
