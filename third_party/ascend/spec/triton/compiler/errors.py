@@ -28,7 +28,6 @@
 import ast
 from typing import Optional
 from ..errors import TritonError
-from ..runtime.errors import BackendCompilerError
 
 
 class CompilationError(TritonError):
@@ -79,7 +78,7 @@ class UnsupportedLanguageConstruct(CompilationError):
     pass
 
 
-class MLIRCompilationError(BackendCompilerError):
+class MLIRCompilationError(TritonError):
     """Failure in an Ascend IR or binary compilation stage."""
 
     def __init__(self, stage_name: Optional[str], message: Optional[str] = None):

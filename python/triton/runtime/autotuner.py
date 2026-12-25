@@ -152,7 +152,7 @@ class Autotuner(KernelInterface):
         return self._do_bench
 
     def _bench(self, *args, config, **meta):
-        from ..compiler.errors import CompileTimeAssertionFailure
+        from ..compiler import errors as compiler_errors
 
         verbose = knobs.autotuning.print
         if verbose:
@@ -203,11 +203,14 @@ class Autotuner(KernelInterface):
 
             self.post_hook(full_nargs, exception=None)
 
+        config_errors = (OutOfResources, compiler_errors.CompileTimeAssertionFailure, PTXASError, BackendCompilerError)
+        # Only the Ascend specialization defines MLIRCompilationError.
+        if hasattr(compiler_errors, "MLIRCompilationError"):
+            config_errors += (compiler_errors.MLIRCompilationError, )
+
         try:
             rett = self.do_bench(kernel_call, quantiles=(0.5, 0.2, 0.8))
-        # except (OutOfResources, CompileTimeAssertionFailure, PTXASError) as e:
-        # flagtree tileir: prune backend compiler failures during autotuning.
-        except (OutOfResources, CompileTimeAssertionFailure, PTXASError, BackendCompilerError) as e:
+        except config_errors as e:
             if verbose:
                 print(f"Autotuning failed with {e}")
             rett = [float("inf"), float("inf"), float("inf")]
