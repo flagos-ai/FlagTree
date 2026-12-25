@@ -626,10 +626,13 @@ struct TritonExpandDimsPattern
       auto targetType =
           cast<RankedTensorType>(getTypeConverter()->convertType(op.getType()));
       targetType = targetType.cloneWithEncoding(explicitEncoding);
-      auto sourceType =
-          argType.cloneWithEncoding(triton::gpu::SliceEncodingAttr::get(
-              getContext(), op.getAxis(),
-              cast<DistributedEncodingTrait>(targetType.getEncoding())));
+      auto distributedEncoding = dyn_cast_or_null<DistributedEncodingTrait>(
+          targetType.getEncoding());
+      if (!distributedEncoding)
+        return failure();
+      auto sourceType = argType.cloneWithEncoding(
+          triton::gpu::SliceEncodingAttr::get(getContext(), op.getAxis(),
+                                              distributedEncoding));
       Value source = adaptor.getSrc();
       if (argType != sourceType)
         source =

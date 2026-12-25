@@ -3,6 +3,9 @@
 
 // The cuda:90 tests in third_party/tle/test/GPU/ use 32-lane warps.
 // Exercise the HCU conversion pass with wave64 encodings on both targets.
+// These RUN lines mirror test_tle_set_layout_isolation_mlir in
+// third_party/hcu/python/test/unit/tle/test_tle_set_layout.py, which is the
+// entry HCU CI executes; keep the two in sync when changing the target.
 
 #layout_a = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
 #layout_b = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>

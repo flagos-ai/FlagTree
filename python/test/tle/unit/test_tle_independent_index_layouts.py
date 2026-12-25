@@ -9,6 +9,10 @@ import triton.experimental.tle.language as tle
 import triton._C.libtriton as libtriton
 
 
+def _warp_size():
+    return triton.runtime.driver.active.get_current_target().warp_size
+
+
 def _index_layouts(warp_size):
     return (
         tle.gpu.BlockEncoding([1], [warp_size], [8], [0]),
@@ -73,7 +77,7 @@ def _independent_layout_roots_with_shared_scalar_source(output, LAYOUT_A: tl.con
 def test_shared_indices_accept_independent_explicit_layouts():
     output_a = torch.empty((128, ), device="cuda", dtype=torch.int32)
     output_b = torch.empty_like(output_a)
-    warp_size = triton.runtime.driver.active.get_current_target().warp_size
+    warp_size = _warp_size()
     layout_a, layout_b = _index_layouts(warp_size)
     _independent_index_layout_roots[(1, )](output_a, output_b, layout_a, layout_b, num_warps=8)
     expected = torch.arange(128, device="cuda", dtype=torch.int32)
@@ -86,7 +90,7 @@ def test_shared_indices_accept_independent_explicit_layouts():
 def test_layout_domains_do_not_join_through_cse_constants():
     output_a = torch.full((64, ), -1, device="cuda", dtype=torch.int32)
     output_b = torch.full_like(output_a, -1)
-    warp_size = triton.runtime.driver.active.get_current_target().warp_size
+    warp_size = _warp_size()
     layout_a, layout_b = _matrix_layouts(warp_size)
     _independent_layout_roots_with_cse_constants[(1, )](output_a, output_b, layout_a, layout_b, num_warps=8)
     expected = torch.arange(32, 64, device="cuda", dtype=torch.int32)
@@ -98,7 +102,7 @@ def test_layout_domains_do_not_join_through_cse_constants():
 @pytest.mark.skip_if_tle_unsupported("gpu.set_layout")
 def test_layout_domains_do_not_join_through_cse_scalar_splats():
     output = torch.full((64, ), -1, device="cuda", dtype=torch.int32)
-    warp_size = triton.runtime.driver.active.get_current_target().warp_size
+    warp_size = _warp_size()
     layout_a, layout_b = _matrix_layouts(warp_size)
     _independent_layout_roots_with_shared_scalar_source[(1, )](output, layout_a, layout_b, num_warps=8)
     torch.testing.assert_close(output, torch.arange(64, device="cuda", dtype=torch.int32))
@@ -120,7 +124,7 @@ def _computed_index_expand_domains(output, shift, LAYOUT: tl.constexpr):
 @pytest.mark.skip_if_tle_unsupported("gpu.set_layout")
 def test_computed_indices_expand_into_independent_slice_axes():
     output = torch.empty((4, 4), device="cuda", dtype=torch.int32)
-    warp_size = triton.runtime.driver.active.get_current_target().warp_size
+    warp_size = _warp_size()
     layout = tle.gpu.BlockEncoding([1, 1], [4, warp_size // 4], [1, 4], [1, 0])
     _computed_index_expand_domains[(1, )](output, 3, layout, num_warps=4)
     index = torch.arange(4, device="cuda", dtype=torch.int32) + 3
@@ -141,7 +145,7 @@ def _shared_memory_indices(input, output, count: tl.constexpr, LAYOUT_A: tl.cons
 def test_memory_accesses_keep_independent_layouts_with_shared_indices():
     input = torch.arange(113, device="cuda", dtype=torch.int32)
     output = torch.full((128, ), -1, device="cuda", dtype=torch.int32)
-    warp_size = triton.runtime.driver.active.get_current_target().warp_size
+    warp_size = _warp_size()
     layout_a, layout_b = _index_layouts(warp_size)
     _shared_memory_indices[(1, )](input, output, input.numel(), layout_a, layout_b, num_warps=8)
     torch.testing.assert_close(output[:113], input + 1, rtol=0, atol=0)

@@ -50,6 +50,8 @@ def test_tle_set_layout_isolation_mlir(arch):
     triton_opt = get_cmake_dir() / "third_party/hcu/bin/triton-opt"
     test = Path(__file__).resolve().parents[4] / "test/Conversion/tle_set_layout_isolation.mlir"
     filecheck = Path(triton.__file__).parent / "FileCheck"
+    if not triton_opt.is_file():
+        pytest.fail(f"Missing triton-opt at {triton_opt}")
     if not filecheck.is_file():
         pytest.fail(f"Missing bundled FileCheck at {filecheck}")
     output = subprocess.check_output([

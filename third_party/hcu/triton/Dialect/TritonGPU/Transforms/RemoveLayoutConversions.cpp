@@ -230,6 +230,8 @@ void LayoutRematerialization::cleanup() {
 #ifdef __TLE__
 static Attribute getPinnedTleLayout(Value value) {
   // A load can be pinned by the access even without a result attribute.
+  // Unlike the CUDA pipeline there is no inferred-layout fallback to guard
+  // against, so every explicit memory encoding pins the load.
   if (auto load = value.getDefiningOp<LoadOp>())
     if (Attribute encoding = getTleExplicitMemoryEncoding(load))
       return encoding;

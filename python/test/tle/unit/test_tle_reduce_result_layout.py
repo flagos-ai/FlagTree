@@ -9,6 +9,10 @@ import triton.experimental.tle.language as tle
 import triton.language as tl
 
 
+def _warp_size():
+    return triton.runtime.driver.active.get_current_target().warp_size
+
+
 def _matrix_layout(warp_size):
     return tle.gpu.BlockEncoding([1, 1], [4, warp_size // 4], [1, 4], [1, 0])
 
@@ -34,7 +38,7 @@ def _reduce_to_matrix(source, output, CHUNKS: tl.constexpr, MATRIX: tl.constexpr
 def test_tensor_reduction_to_explicit_matrix_layout(chunks, dtype):
     values = torch.arange(16 * 128 * chunks, dtype=dtype, device="cuda").reshape(16, -1)
     output = torch.empty((4, 4), dtype=dtype, device="cuda")
-    warp_size = triton.runtime.driver.active.get_current_target().warp_size
+    warp_size = _warp_size()
     matrix = _matrix_layout(warp_size)
     for _ in range(2):
         _reduce_to_matrix[(1, )](values, output, chunks, matrix, num_warps=4)
@@ -59,7 +63,7 @@ def _shared_mask(output, row_output, limit, MATRIX: tl.constexpr):
 def test_shared_predicate_expands_in_two_layout_domains(limit):
     pair = torch.empty((4, 4), dtype=torch.bool, device="cuda")
     rows = torch.empty((4, 1), dtype=torch.bool, device="cuda")
-    warp_size = triton.runtime.driver.active.get_current_target().warp_size
+    warp_size = _warp_size()
     _shared_mask[(1, )](pair, rows, limit, _matrix_layout(warp_size), num_warps=4)
     active = torch.arange(4, device="cuda") < limit
     torch.testing.assert_close(pair, active[:, None] & active[None, :])
@@ -77,7 +81,7 @@ def _expand_other_axis(output, ROW: tl.constexpr, MATRIX: tl.constexpr):
 @pytest.mark.skip_if_tle_unsupported("gpu.set_layout")
 def test_expand_explicit_source_along_another_axis():
     output = torch.empty((1, 4), dtype=torch.int32, device="cuda")
-    warp_size = triton.runtime.driver.active.get_current_target().warp_size
+    warp_size = _warp_size()
     matrix = _matrix_layout(warp_size)
     row = tle.gpu.SlicedEncoding(1, matrix)
     _expand_other_axis[(1, )](output, row, matrix, num_warps=4)
