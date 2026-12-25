@@ -66,7 +66,7 @@ submodule_registrar = SubmoduleRegistrar(submodules=(
     {
         "name":
         "flir", "url":
-        "https://github.com/flagos-ai/flir.git", "commit_id":
+        "https://github.com/modao1234/flir.git", "commit_id":
         "e64025a314eb1ef5549f1de21190d15e972cb504" if flagtree_configs.flagtree_backend ==
         "evas" else "2d9f4d7ce402ea152d853274435a8b531ece179e"
     },
