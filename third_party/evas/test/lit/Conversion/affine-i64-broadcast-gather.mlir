@@ -90,3 +90,57 @@ module {
     tt.return
   }
 }
+
+// -----
+
+// Multiple gathers and a scatter sharing the exact same affine i64 offset and
+// shared extsi i64 offset must deduplicate dead-offset cleanup without double
+// free.
+// CHECK-LABEL: func.func @shared_affine_and_extsi_offsets
+// CHECK-NOT: tensor<64xi64>
+// CHECK-COUNT-2: memref.reinterpret_cast %arg{{[01]}} to offset: [%{{.*}}], sizes: [1], strides: [1]
+// CHECK: memref.reinterpret_cast %arg2 to offset: [%{{.*}}], sizes: [64], strides: [1]
+// CHECK: "kernel.ev_scatter"({{.*}}) {{.*}} : (tensor<64xi32>, tensor<64xf32>, tensor<64xf32>, tensor<64xui8>, tensor<64xi32>, tensor<1028xui8>) -> tensor<64xf32>
+module {
+  tt.func public @shared_affine_and_extsi_offsets(
+      %a_ptr: !tt.ptr<f32>, %b_ptr: !tt.ptr<f32>, %out_ptr: !tt.ptr<f32>,
+      %c_ptr: !tt.ptr<f32>, %d_ptr: !tt.ptr<f32>,
+      %n_elements: i32, %n_cols: i32) {
+    %c64 = arith.constant 64 : i64
+    %pid = tt.get_program_id x : i32
+    %pid64 = arith.extsi %pid : i32 to i64
+    %base = arith.muli %pid64, %c64 : i64
+    %range = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+    %range64 = arith.extsi %range : tensor<64xi32> to tensor<64xi64>
+    %base_t = tt.splat %base : i64 -> tensor<64xi64>
+    %offsets = arith.addi %base_t, %range64 : tensor<64xi64>
+    %n64 = arith.extsi %n_elements : i32 to i64
+    %n_t = tt.splat %n64 : i64 -> tensor<64xi64>
+    %mask = arith.cmpi slt, %offsets, %n_t : tensor<64xi64>
+    %d64 = arith.extsi %n_cols : i32 to i64
+    %d_t = tt.splat %d64 : i64 -> tensor<64xi64>
+    %row = arith.divsi %offsets, %d_t : tensor<64xi64>
+    %col = arith.remsi %offsets, %d_t : tensor<64xi64>
+    // Two gathers + one scatter share the exact same affine `%row` offset.
+    %a_base = tt.splat %a_ptr : !tt.ptr<f32> -> tensor<64x!tt.ptr<f32>>
+    %a_ptrs = tt.addptr %a_base, %row : tensor<64x!tt.ptr<f32>>, tensor<64xi64>
+    %a = tt.load %a_ptrs, %mask : tensor<64x!tt.ptr<f32>>
+    %b_base = tt.splat %b_ptr : !tt.ptr<f32> -> tensor<64x!tt.ptr<f32>>
+    %b_ptrs = tt.addptr %b_base, %row : tensor<64x!tt.ptr<f32>>, tensor<64xi64>
+    %b = tt.load %b_ptrs, %mask : tensor<64x!tt.ptr<f32>>
+    // Two gathers share the exact same extsi `%col` offset.
+    %c_base = tt.splat %c_ptr : !tt.ptr<f32> -> tensor<64x!tt.ptr<f32>>
+    %c_ptrs = tt.addptr %c_base, %col : tensor<64x!tt.ptr<f32>>, tensor<64xi64>
+    %c = tt.load %c_ptrs, %mask : tensor<64x!tt.ptr<f32>>
+    %d_base = tt.splat %d_ptr : !tt.ptr<f32> -> tensor<64x!tt.ptr<f32>>
+    %d_ptrs = tt.addptr %d_base, %col : tensor<64x!tt.ptr<f32>>, tensor<64xi64>
+    %d = tt.load %d_ptrs, %mask : tensor<64x!tt.ptr<f32>>
+    %sum0 = arith.addf %a, %b : tensor<64xf32>
+    %sum1 = arith.addf %c, %d : tensor<64xf32>
+    %res = arith.mulf %sum0, %sum1 : tensor<64xf32>
+    %out_base = tt.splat %out_ptr : !tt.ptr<f32> -> tensor<64x!tt.ptr<f32>>
+    %out_ptrs = tt.addptr %out_base, %row : tensor<64x!tt.ptr<f32>>, tensor<64xi64>
+    tt.store %out_ptrs, %res, %mask : tensor<64x!tt.ptr<f32>>
+    tt.return
+  }
+}
