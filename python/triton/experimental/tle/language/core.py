@@ -1,43 +1,101 @@
 # flagtree tle
+import builtins
+
 import triton.language.core as tl
 
 
 class range(tl.range):
-    """TLE extension of :func:`triton.language.range` for Ascend loops.
+    """FlagTree/TLE extension of :func:`triton.language.range`.
+
+    Behaves exactly like ``tl.range`` but adds the ``reorder`` and
+    ``loop_vectorize_factor`` hints, TLE-specific extensions that are
+    intentionally kept out of the upstream Triton primitive.
+
+    :param reorder: Controls whether loads from later unrolled iterations are
+        issued ahead of earlier compute. ``False`` disables the hint. ``True``
+        issues the loads of every unrolled iteration as early as possible. An
+        integer ``k >= 1`` keeps them at most ``k`` iterations ahead of the
+        compute that consumes them. The hint only takes effect together with
+        ``loop_unroll_factor``. Values that are not a bool or an integer
+        greater than or equal to ``1`` raise ``ValueError``. Only Python's
+        built-in ``bool`` and ``int`` types are accepted; NumPy scalar types
+        such as ``numpy.bool_`` and ``numpy.int32`` are not accepted.
+        The hint instructs FlagTree's ``reorder-loop-loads`` step in the
+        ``LoopUnroll`` pass to issue loads from later unrolled iterations ahead
+        of the compute of earlier iterations, so that more loads are in flight.
+        For an unroll factor ``U > 1``, ``reorder=True`` requests the full
+        prefetch distance and is equivalent to ``k = U - 1``, clamped to the
+        actual number of unrolled iterations. Smaller integer values bound the
+        number of prefetched values that remain live and therefore reduce
+        register pressure.
+
+        When ``reorder`` is a ``tl.constexpr`` argument, ``True`` and ``1`` are
+        compiled separately although ``True == 1`` in Python: Triton's launch
+        key keeps a bool apart from an int.
+
+        The hint asserts that the loads of one unrolled iteration do not alias
+        the stores of another one. Loads that follow a write of their own
+        iteration, volatile loads, and loads that depend on a side effect are
+        never moved, and no load is moved across an atomic or another op with
+        unknown side effects. A barrier orders the loads and stores of its own
+        iteration only: a load after it stays after it, while the loads of later
+        iterations may still be issued ahead of it. On Ascend, both
+        ``tl.debug_barrier`` and ``al.debug_barrier`` provide this ordering.
+
+        The optimization requires a FlagTree build with
+        ``__FLAGTREE_REORDER_LOOP_LOADS__`` enabled.
+        ``FLAGTREE_REORDER_LOOP_LOADS=0``
+        (``knobs.language.reorder_loop_loads``) drops the hint at run time.
+    :type reorder: bool or int
 
     :param loop_vectorize_factor: Number of independent iterations to vectorize
         together. Must be a compile-time integer and a positive power of two.
-        Defaults to ``None``, which disables loop vectorization.
+        Defaults to ``None``, which disables loop vectorization. A value of
+        ``1`` is also accepted but disables vectorization.
 
-    Choose the factor so that the vectorized tile footprint
-    (``loop_vectorize_factor * tile size per iteration``, measured in bytes),
-    together with other live buffers, fits in the Ascend Unified Buffer (UB).
-    The vectorization pass does not account for UB capacity; the user must
-    choose a suitable factor. A large factor can cause compilation to fail
-    with a UB overflow even when the scalar kernel compiles successfully.
+        Choose the factor so that the vectorized tile footprint
+        (``loop_vectorize_factor * tile size per iteration``, measured in
+        bytes), together with other live buffers, fits in the Ascend Unified
+        Buffer (UB). The vectorization pass does not account for UB capacity;
+        the user must choose a suitable factor. A large factor can cause
+        compilation to fail with a UB overflow even when the scalar kernel
+        compiles successfully.
 
-    When vectorization is enabled, cross-iteration memory dependencies are not
-    allowed, including dependencies through aliased pointers. The compiler does
-    not check this requirement, and violating it can silently produce incorrect
-    results. For example, a recurrence such as
-    ``tl.store(Y + i + 1, tl.load(Y + i) + 1.0)`` must not be vectorized.
+        When vectorization is enabled, cross-iteration memory dependencies are
+        not allowed, including dependencies through aliased pointers. The
+        compiler does not check this requirement, and violating it can silently
+        produce incorrect results. For example, a recurrence such as
+        ``tl.store(Y + i + 1, tl.load(Y + i) + 1.0)`` must not be vectorized.
 
-    Supported loop-carried values are limited to overwrite assignments whose
-    previous value is not read (``value = expression``) and integer or
-    floating-point ``+`` accumulation (``total += expression``).
-    Intermediate accumulator values cannot otherwise be used inside the loop.
-    Other loop-carried forms fall back to the original loop with a diagnostic message on stderr.
+        Supported loop-carried values are limited to overwrite assignments whose
+        previous value is not read (``value = expression``) and integer or
+        floating-point ``+`` accumulation (``total += expression``).
+        Intermediate accumulator values cannot otherwise be used inside the
+        loop. Other loop-carried forms fall back to the original loop with a
+        diagnostic message on stderr.
 
-    Floating-point accumulation is reassociated, so rounding and results can
-    differ from the scalar loop. Use ``loop_vectorize_factor=None`` when the
-    original sequential floating-point evaluation order is required.
+        Floating-point accumulation is reassociated, so rounding and results
+        can differ from the scalar loop. Use ``loop_vectorize_factor=None``
+        when the original sequential floating-point evaluation order is
+        required.
+
+        When vectorization produces a vector loop and a scalar tail, both
+        inherit ``loop_unroll_factor`` and ``reorder``. With
+        ``loop_unroll_factor=k`` and ``reorder=True``, load reordering in the
+        vector loop covers ``k`` vector groups, corresponding to
+        ``k * loop_vectorize_factor`` original iterations. In the scalar tail,
+        ``k`` still counts original iterations.
     """
 
     def __init__(self, arg1, arg2=None, step=None, num_stages=None, loop_unroll_factor=None,
                  disallow_acc_multi_buffer=False, flatten=False, warp_specialize=False, disable_licm=False,
-                 loop_vectorize_factor=None):
+                 loop_vectorize_factor=None, reorder=False):
         super().__init__(arg1, arg2, step, num_stages, loop_unroll_factor, disallow_acc_multi_buffer, flatten,
                          warp_specialize, disable_licm)
+        reorder = tl._unwrap_if_constexpr(reorder)
+        if not (isinstance(reorder, builtins.bool) or (isinstance(reorder, builtins.int) and reorder >= 1)):
+            raise ValueError(f"tle.range: reorder must be a bool or an int >= 1, got {reorder!r}")
+        self.reorder = reorder
         self.loop_vectorize_factor = loop_vectorize_factor
 
 
