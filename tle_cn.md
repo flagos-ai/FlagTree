@@ -127,16 +127,12 @@ python test/CommonIR/native_matmul_gpu.py
 | TLE / 前端形式 | CommonIR 形式 | 原生 TTGIR 结果 |
 | --- | --- | --- |
 | `tle.gpu.alloc`（SMEM，无 alias） | `tile.alloc` / `!tile.buf<..., #shared>` | `ttg.local_alloc` / `!ttg.memdesc` |
-| 沐曦启用 MCTLE 时的 `tle.gpu.alloc(alias=buf, alias_offset_bytes=n)` | `!tile.buf` 与 `!ttg.memdesc` 之间的临时双向桥接 | `mctle.memdesc_alias` |
 | `tle.gpu.copy`（整个 buffer 的指针拷贝） | `tile.copy` | 同步或异步 TTGIR 拷贝操作 |
 | `buf.load()` | `tile.to_tensor` | `ttg.local_load` |
 | `buf.store(value)` | `tile.store_tensor` | `ttg.local_store` |
 | buffered-tensor 的 slot / view | `tile.subview` | memdesc subview |
 | 本地 buffer 上的 `tle.gpu.local_ptr` | 临时的 `!tile.buf` 到 `!ttg.memdesc` 桥接 | 已有 TLE local-pointer 操作 |
 | `tle.gpu.wgmma` 的共享内存操作数，包括转置 | buffer-to-memdesc 桥接 | 已有 descriptor view 和 WGMMA Lowering |
-
-沐曦启用 MCTLE 时，alias 复用源视图的共享内存。静态字节偏移从源视图的起点计算，
-必须是结果元素字节数的整数倍。结果视图的整个字节范围都必须落在源视图内。
 
 `buf` 是 `tle.gpu.buffered_tensor`，其 `load()` / `store(value)` 方法在原生与 CommonIR
 构建中使用相同写法。原生构建通过 `tle.gpu.local_ptr` 和 `tl.load` / `tl.store` 实现；
@@ -150,7 +146,7 @@ GM 到 shared 的 TMA 拷贝还会保留用户提供的完成屏障和预期字�
 
 CommonIR 构建目前会对下列形式给出明确的前端错误，而不是静默绕过 CommonIR：
 
-- 缺少 memdesc 到 buffer 桥接的后端上带 alias 的 `tle.gpu.alloc` buffer；
+- 带 alias 的 `tle.gpu.alloc` buffer；
 - 带 mask 的 `tle.gpu.copy`，或在 GM 到 shared 的 TMA 拷贝之外使用完成屏障；
 - CUDA SM90 及以上线程块集群以外的远端缓冲区 `tle.gpu.local_ptr`；
 - 普通指针拷贝携带 offsets（应改为对指针操作数本身添加偏移）。

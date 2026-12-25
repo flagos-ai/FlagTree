@@ -134,17 +134,12 @@ Supported GPU buffer forms are:
 | TLE/frontend form | CommonIR form | Native TTGIR result |
 | --- | --- | --- |
 | `tle.gpu.alloc` (SMEM, no alias) | `tile.alloc` / `!tile.buf<..., #shared>` | `ttg.local_alloc` / `!ttg.memdesc` |
-| `tle.gpu.alloc(alias=buf, alias_offset_bytes=n)` on MetaX with MCTLE | temporary buffer-to-memdesc and memdesc-to-buffer bridges | `mctle.memdesc_alias` |
 | `tle.gpu.copy` (full-buffer pointer copy) | `tile.copy` | synchronous or asynchronous TTGIR copy operations |
 | `buf.load()` | `tile.to_tensor` | `ttg.local_load` |
 | `buf.store(value)` | `tile.store_tensor` | `ttg.local_store` |
 | buffered-tensor slot/view | `tile.subview` | memdesc subview |
 | `tle.gpu.local_ptr` on a local buffer | temporary `!tile.buf` to `!ttg.memdesc` bridge | existing TLE local-pointer operations |
 | `tle.gpu.wgmma` shared operands, including transpose | buffer-to-memdesc bridge | existing descriptor views and WGMMA lowering |
-
-On MetaX with MCTLE, an alias reuses the shared allocation. The static byte
-offset is relative to the start of the source view and must be a multiple of
-the result element size. The full result must fit within the source view.
 
 `buf` is a `tle.gpu.buffered_tensor`. Its `load()` / `store(value)` methods use
 the same spelling in native and CommonIR builds. Native builds lower them through
@@ -160,7 +155,7 @@ barrier and its expected byte count; barrier validation follows the native path.
 The CommonIR build currently rejects the following forms with an explicit
 frontend diagnostic instead of silently bypassing CommonIR:
 
-- aliased `tle.gpu.alloc` buffers on backends without a memdesc-to-buffer bridge;
+- aliased `tle.gpu.alloc` buffers;
 - `tle.gpu.copy` with a mask, or a completion barrier outside global-to-shared TMA copy;
 - remote-buffer `tle.gpu.local_ptr` outside CUDA SM90+ thread block clusters;
 - normal pointer copies with offsets (offset the pointer operands instead).
