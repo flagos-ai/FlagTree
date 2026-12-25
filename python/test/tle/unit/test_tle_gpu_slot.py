@@ -83,3 +83,51 @@ def test_buffered_tensor_slot_after_jit_argument_roundtrip(stages):
     _slot_jit_argument_kernel[(1, )](out, BLOCK=block, STAGES=stages, num_warps=4)
     expected = torch.arange(stages * block, device="cuda", dtype=torch.int32) + 7
     torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+@triton.jit
+def _slot_jit_return_helper(buffer, stage):
+    return buffer.slot(stage)
+
+
+@triton.jit
+def _slot_jit_return_kernel(out_ptr, BLOCK: tl.constexpr, STAGES: tl.constexpr, RESHAPE: tl.constexpr):
+    # Write through the original allocation, then read through the returned view.
+    if RESHAPE:
+        offsets = tl.arange(0, STAGES * BLOCK)
+        flat = tle.gpu.alloc([STAGES * BLOCK], dtype=tl.int32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+        tl.store(tle.gpu.local_ptr(flat, (offsets, )), offsets + 7)
+        buffer = flat.reshape([STAGES, BLOCK])
+    else:
+        rows = tl.arange(0, STAGES)[:, None]
+        cols = tl.arange(0, BLOCK)[None, :]
+        buffer = tle.gpu.alloc([STAGES, BLOCK], dtype=tl.int32, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+        tl.store(tle.gpu.local_ptr(buffer), rows * BLOCK + cols + 7)
+    tl.debug_barrier()
+
+    stage = tl.program_id(0)
+    slot = _slot_jit_return_helper(buffer, stage)
+    idx = tl.arange(0, BLOCK)
+    tl.store(out_ptr + stage * BLOCK + idx, tl.load(tle.gpu.local_ptr(slot, (idx, ))))
+
+
+@pytest.mark.skip_if_tle_unsupported("gpu.alloc", "gpu.buffered_tensor.slot", "gpu.local_ptr")
+@pytest.mark.parametrize("stages, reshape", [
+    (1, False),
+    (2, False),
+    pytest.param(2, True, id="reshaped", marks=pytest.mark.skip_if_tle_unsupported("gpu.buffered_tensor.reshape")),
+])
+def test_buffered_tensor_slot_jit_return_roundtrip(stages, reshape):
+    block = 64
+    out = torch.empty((stages * block, ), device="cuda", dtype=torch.int32)
+    compiled = _slot_jit_return_kernel.warmup(out, block, stages, reshape, grid=(stages, ), num_warps=4)
+    ttgir = compiled.asm["ttgir"]
+    assert ttgir.count("ttg.local_alloc") == 1
+    assert "ttg.memdesc_index" in ttgir
+    assert not any("tt.bitcast" in line and "!ttg.memdesc" in line for line in ttgir.splitlines())
+    if reshape:
+        assert "ttg.memdesc_reshape" in ttgir
+
+    _slot_jit_return_kernel[(stages, )](out, block, stages, reshape, num_warps=4)
+    expected = torch.arange(stages * block, device="cuda", dtype=torch.int32) + 7
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)

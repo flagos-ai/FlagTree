@@ -20,6 +20,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Support/MathExtras.h"
 #include <algorithm>
 #include <limits>
 
@@ -83,6 +84,74 @@ getSubviewMemDescType(tile::SubViewOp op, ttg::MemDescType sourceType) {
 }
 
 static FailureOr<ttg::MemDescType>
+getReshapeMemDescType(tile::ReshapeOp op, ttg::MemDescType sourceType) {
+  auto result = cast<tile::BufType>(op.getResult().getType());
+  if (result.getMemorySpace() != tile::MemorySpace::Shared ||
+      !isa<ttg::SharedEncodingTrait>(sourceType.getEncoding())) {
+    op.emitError("GPU tile.reshape requires a shared-memory buffer");
+    return failure();
+  }
+  auto shape = sourceType.getShape();
+  if (sourceType.getAllocShape().take_back(shape.size()) != shape) {
+    op.emitError("GPU tile.reshape does not support reshaping a subslice");
+    return failure();
+  }
+  // LinearLayout::reshapeOuts requires power-of-two dimensions and computes
+  // their product in int32_t. A memdesc can have a non-power-of-two stage
+  // count.
+  auto canReshape = [](ArrayRef<int64_t> dims) {
+    int64_t count = 1;
+    for (int64_t dim : dims) {
+      if (dim <= 0 || !llvm::isPowerOf2_64(dim) ||
+          count > std::numeric_limits<int32_t>::max() / dim)
+        return false;
+      count *= dim;
+    }
+    return !dims.empty();
+  };
+  if (!canReshape(shape) || !canReshape(result.getShape())) {
+    op.emitError("GPU tile.reshape requires power-of-two dimensions and a "
+                 "32-bit element count");
+    return failure();
+  }
+
+  ttg::MemDescType inferred;
+  if (failed(ttg::MemDescReshapeOp::inferReturnTypes(
+          op.getContext(), op.getLoc(), sourceType, result.getShape(),
+          inferred)))
+    return failure();
+  if (Attribute layout = op->getAttr("tle.gpu_layout")) {
+    if (!isa<ttg::SharedEncodingTrait>(layout)) {
+      op.emitError("GPU tile.reshape requires a shared-memory layout");
+      return failure();
+    }
+    if (layout != inferred.getEncoding()) {
+      op.emitError("tile.reshape layout does not match the inferred "
+                   "shared-memory layout");
+      return failure();
+    }
+  }
+  return inferred;
+}
+
+// [CommonIR] The TritonGPU dialect exposes a warp_specialize op's explicit
+// captures directly on the op in most backends (upstream/metax/enflame/hcu),
+// but on the nested partitions op in others (mthreads). Pick whichever
+// accessor compiles so this generic pass stays backend-agnostic.
+namespace {
+template <typename Op>
+auto getWarpSpecializeExplicitCaptures(Op op, int)
+    -> decltype(op.getExplicitCaptures()) {
+  return op.getExplicitCaptures();
+}
+template <typename Op>
+auto getWarpSpecializeExplicitCaptures(Op op, long)
+    -> decltype(op.getPartitionOp().getExplicitCaptures()) {
+  return op.getPartitionOp().getExplicitCaptures();
+}
+} // namespace
+
+static FailureOr<ttg::MemDescType>
 inferCallOperandMemDescType(Value operand,
                             const llvm::DenseMap<Value, Value> &mapped) {
   if (auto it = mapped.find(operand); it != mapped.end())
@@ -90,7 +159,21 @@ inferCallOperandMemDescType(Value operand,
   if (auto type = dyn_cast<ttg::MemDescType>(operand.getType()))
     return type;
 
-  // Calls can pass a view before the pass has lowered tile.subview.
+  // Calls can pass views or partition arguments before the pre-order walk.
+  if (auto arg = dyn_cast<BlockArgument>(operand)) {
+    auto *parent = arg.getOwner()->getParentOp();
+    if (isa<ttg::WarpSpecializePartitionsOp>(parent)) {
+      auto warp = cast<ttg::WarpSpecializeOp>(parent->getParentOp());
+      auto captures = getWarpSpecializeExplicitCaptures(warp, 0);
+      return inferCallOperandMemDescType(captures[arg.getArgNumber()], mapped);
+    }
+  }
+  if (auto reshape = operand.getDefiningOp<tile::ReshapeOp>()) {
+    auto sourceType = inferCallOperandMemDescType(reshape.getSource(), mapped);
+    if (failed(sourceType) || !*sourceType)
+      return sourceType;
+    return getReshapeMemDescType(reshape, *sourceType);
+  }
   auto subview = operand.getDefiningOp<tile::SubViewOp>();
   if (!subview)
     return ttg::MemDescType{};
@@ -180,23 +263,6 @@ static LogicalResult convertFunctionArguments(
   }
   return success();
 }
-
-// [CommonIR] The TritonGPU dialect exposes a warp_specialize op's explicit
-// captures directly on the op in most backends (upstream/metax/enflame/hcu),
-// but on the nested partitions op in others (mthreads). Pick whichever
-// accessor compiles so this generic pass stays backend-agnostic.
-namespace {
-template <typename Op>
-auto getWarpSpecializeExplicitCaptures(Op op, int)
-    -> decltype(op.getExplicitCaptures()) {
-  return op.getExplicitCaptures();
-}
-template <typename Op>
-auto getWarpSpecializeExplicitCaptures(Op op, long)
-    -> decltype(op.getPartitionOp().getExplicitCaptures()) {
-  return op.getPartitionOp().getExplicitCaptures();
-}
-} // namespace
 
 static WalkResult convertWarpSpecializeCaptures(
     ttg::WarpSpecializeOp op, llvm::DenseMap<Value, Value> &mapped,
@@ -367,8 +433,9 @@ static void
 rewriteConvertedOperands(ModuleOp module,
                          const llvm::DenseMap<Value, Value> &mapped) {
   module.walk([&](Operation *op) {
-    if (isa<tile::AllocOp, tile::SubViewOp, tile::CopyOp, tile::ToTensorOp,
-            tile::StoreTensorOp, UnrealizedConversionCastOp>(op))
+    if (isa<tile::AllocOp, tile::SubViewOp, tile::ReshapeOp, tile::CopyOp,
+            tile::ToTensorOp, tile::StoreTensorOp, UnrealizedConversionCastOp>(
+            op))
       return;
     for (OpOperand &operand : op->getOpOperands()) {
       auto it = mapped.find(operand.get());
@@ -469,6 +536,20 @@ static LogicalResult convertBufferViewsAndRegions(
         if (auto warp = dyn_cast<ttg::WarpSpecializeOp>(operation))
           return convertWarpSpecializeCaptures(
               warp, mapped, convertedValueTypes, temporaryCasts);
+        if (auto reshape = dyn_cast<tile::ReshapeOp>(operation)) {
+          auto source = lookupBuffer(reshape, reshape.getSource(), mapped);
+          if (failed(source))
+            return WalkResult::interrupt();
+          auto type = getReshapeMemDescType(
+              reshape, cast<ttg::MemDescType>((*source).getType()));
+          if (failed(type))
+            return WalkResult::interrupt();
+          OpBuilder builder(reshape);
+          mapped[reshape.getResult()] = builder.create<ttg::MemDescReshapeOp>(
+              reshape.getLoc(), *type, *source);
+          eraseOps.push_back(reshape);
+          return WalkResult::advance();
+        }
         auto op = dyn_cast<tile::SubViewOp>(operation);
         if (!op)
           return WalkResult::advance();
@@ -773,6 +854,10 @@ static Value getSharedAllocation(Value value) {
       value = index.getSrc();
     else if (auto slice = value.getDefiningOp<ttg::MemDescSubsliceOp>())
       value = slice.getSrc();
+    else if (auto reshape = value.getDefiningOp<ttg::MemDescReshapeOp>())
+      value = reshape.getSrc();
+    else if (auto trans = value.getDefiningOp<ttg::MemDescTransOp>())
+      value = trans.getSrc();
     else
       return {};
   }

@@ -646,9 +646,8 @@ def _make_shared_linear_slot_layout(src_layout: _shared_linear_layout, slot_shap
     return shared_linear_layout(slot_bases or [[0] * len(slot_shape)], alignment=alignment)
 
 
-def _layout_from_reshaped_memdesc(handle, shape, element_ty, builder) -> shared_layout:
+def _shared_layout_from_inferred_dict(inferred, shape, element_ty) -> shared_layout:
     """Mirror the encoding already inferred by MemDescReshapeOp."""
-    inferred = builder.get_tle_shared_layout_from_memdesc(handle)
     kind = inferred["kind"]
     if kind == "shared_linear":
         return _shared_linear_layout(
@@ -848,8 +847,19 @@ class buffered_tensor(tl.base_value):
             raise ValueError(f"buffered_tensor.reshape dimensions must be positive, got {shape}")
         if math.prod(shape) != math.prod(self.shape):
             raise ValueError(f"buffered_tensor.reshape total elements mismatch: {self.shape} -> {shape}")
-        handle = _semantic.builder.create_memdesc_reshape(self.handle, shape)
-        reshaped_layout = _layout_from_reshaped_memdesc(handle, shape, self.dtype, _semantic.builder)
+        from . import semantic as tle_semantic
+        builder = _semantic.builder
+        use_tile_reshape = (tle_semantic.COMMON_IR_ENABLED and hasattr(builder, "create_tile_reshape")
+                            and hasattr(builder, "infer_tle_shared_layout_for_reshape"))
+        if use_tile_reshape:
+            # Infer the layout from the descriptor type without emitting a storage view.
+            inferred = builder.infer_tle_shared_layout_for_reshape(self.type.to_memdesc_ir(builder), shape)
+            reshaped_layout = _shared_layout_from_inferred_dict(inferred, shape, self.dtype)
+            handle = builder.create_tile_reshape(self.handle, shape, reshaped_layout.to_ir(builder))
+        else:
+            handle = builder.create_memdesc_reshape(self.handle, shape)
+            inferred = builder.get_tle_shared_layout_from_memdesc(handle)
+            reshaped_layout = _shared_layout_from_inferred_dict(inferred, shape, self.dtype)
         alloc_shape = self.type.alloc_shape
         prefix_len = len(alloc_shape) - len(self.shape)
         reshaped_alloc_shape = alloc_shape[:prefix_len] + shape

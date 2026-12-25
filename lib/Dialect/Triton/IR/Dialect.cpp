@@ -84,6 +84,21 @@ void TritonInlinerInterface::handleTerminator(Operation *op,
 }
 
 #ifdef __TLE__
+// Match TT_Type in TritonTypes.td and the encoding trait on tt.bitcast.
+static bool canCarryInlinedHints(Type type) {
+  // SameOperandsAndResultEncoding excludes pointers to tensors.
+  if (triton::isTensorPointerType(type))
+    return false;
+  if (auto tensor = dyn_cast<RankedTensorType>(type))
+    type = tensor.getElementType();
+  return isa<triton::PointerType, Float8E4M3FNType, Float8E4M3FNUZType,
+             Float8E5M2Type, Float8E5M2FNUZType, Float16Type, BFloat16Type,
+             Float32Type, Float64Type>(type) ||
+         type.isSignlessInteger(1) || type.isSignlessInteger(4) ||
+         type.isSignlessInteger(8) || type.isSignlessInteger(16) ||
+         type.isSignlessInteger(32) || type.isSignlessInteger(64);
+}
+
 Value TritonInlinerInterface::handleArgument(
     OpBuilder &builder, Operation *call, Operation *callable, Value argument,
     DictionaryAttr argumentAttrs) const {
@@ -91,7 +106,7 @@ Value TritonInlinerInterface::handleArgument(
   for (StringRef name : {"tt.divisibility", "tt.contiguity", "tt.constancy"})
     if (Attribute hint = argumentAttrs.get(name))
       hints.emplace_back(builder.getStringAttr(name), hint);
-  if (hints.empty())
+  if (hints.empty() || !canCarryInlinedHints(argument.getType()))
     return argument;
   // Promises apply to this call's value, not every use of the caller operand.
   auto hinted = triton::BitcastOp::create(builder, call->getLoc(),

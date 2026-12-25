@@ -14,6 +14,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Support/MathExtras.h"
 #include <limits>
 
 namespace mlir::triton {
@@ -70,6 +71,57 @@ getSubviewMemDescType(tile::SubViewOp op, ttg::MemDescType sourceType) {
 }
 
 static FailureOr<ttg::MemDescType>
+getReshapeMemDescType(tile::ReshapeOp op, ttg::MemDescType sourceType) {
+  auto result = cast<tile::BufType>(op.getResult().getType());
+  if (result.getMemorySpace() != tile::MemorySpace::Shared ||
+      !isa<ttg::SharedEncodingTrait>(sourceType.getEncoding())) {
+    op.emitError("GPU tile.reshape requires a shared-memory buffer");
+    return failure();
+  }
+  auto shape = sourceType.getShape();
+  if (sourceType.getAllocShape().take_back(shape.size()) != shape) {
+    op.emitError("GPU tile.reshape does not support reshaping a subslice");
+    return failure();
+  }
+  // LinearLayout::reshapeOuts requires power-of-two dimensions and computes
+  // their product in int32_t. A memdesc can have a non-power-of-two stage
+  // count.
+  auto canReshape = [](ArrayRef<int64_t> dims) {
+    int64_t count = 1;
+    for (int64_t dim : dims) {
+      if (dim <= 0 || !llvm::isPowerOf2_64(dim) ||
+          count > std::numeric_limits<int32_t>::max() / dim)
+        return false;
+      count *= dim;
+    }
+    return !dims.empty();
+  };
+  if (!canReshape(shape) || !canReshape(result.getShape())) {
+    op.emitError("GPU tile.reshape requires power-of-two dimensions and a "
+                 "32-bit element count");
+    return failure();
+  }
+
+  ttg::MemDescType inferred;
+  if (failed(ttg::MemDescReshapeOp::inferReturnTypes(
+          op.getContext(), op.getLoc(), sourceType, result.getShape(),
+          inferred)))
+    return failure();
+  if (Attribute layout = op->getAttr("tle.gpu_layout")) {
+    if (!isa<ttg::SharedEncodingTrait>(layout)) {
+      op.emitError("GPU tile.reshape requires a shared-memory layout");
+      return failure();
+    }
+    if (layout != inferred.getEncoding()) {
+      op.emitError("tile.reshape layout does not match the inferred "
+                   "shared-memory layout");
+      return failure();
+    }
+  }
+  return inferred;
+}
+
+static FailureOr<ttg::MemDescType>
 inferCallOperandMemDescType(Value operand,
                             const llvm::DenseMap<Value, Value> &mapped) {
   if (auto it = mapped.find(operand); it != mapped.end())
@@ -77,7 +129,21 @@ inferCallOperandMemDescType(Value operand,
   if (auto type = dyn_cast<ttg::MemDescType>(operand.getType()))
     return type;
 
-  // Calls can pass a view before the pass has lowered tile.subview.
+  // Calls can pass views or partition arguments before the pre-order walk.
+  if (auto arg = dyn_cast<BlockArgument>(operand)) {
+    auto *parent = arg.getOwner()->getParentOp();
+    if (isa<ttg::WarpSpecializePartitionsOp>(parent)) {
+      auto warp = cast<ttg::WarpSpecializeOp>(parent->getParentOp());
+      auto captures = warp.getExplicitCaptures();
+      return inferCallOperandMemDescType(captures[arg.getArgNumber()], mapped);
+    }
+  }
+  if (auto reshape = operand.getDefiningOp<tile::ReshapeOp>()) {
+    auto sourceType = inferCallOperandMemDescType(reshape.getSource(), mapped);
+    if (failed(sourceType) || !*sourceType)
+      return sourceType;
+    return getReshapeMemDescType(reshape, *sourceType);
+  }
   auto subview = operand.getDefiningOp<tile::SubViewOp>();
   if (!subview)
     return ttg::MemDescType{};
@@ -168,37 +234,30 @@ static LogicalResult convertFunctionArguments(
   return success();
 }
 
-static LogicalResult convertWarpSpecializeCaptures(
-    ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
+static WalkResult convertWarpSpecializeCaptures(
+    ttg::WarpSpecializeOp op, llvm::DenseMap<Value, Value> &mapped,
     llvm::DenseMap<Value, Type> &convertedArgumentTypes,
     SmallVectorImpl<UnrealizedConversionCastOp> &argumentCasts) {
-  bool failedConversion = false;
-  module.walk([&](ttg::WarpSpecializeOp op) {
-    if (failedConversion)
-      return;
-    auto captures = op.getExplicitCaptures();
-    for (Region *region : op.getPartitionRegions()) {
-      for (auto [index, capture] : llvm::enumerate(captures)) {
-        BlockArgument argument = region->getArgument(index);
-        if (!isa<tile::BufType>(argument.getType()))
-          continue;
-        auto converted = lookupBuffer(op, capture, mapped);
-        if (failed(converted)) {
-          failedConversion = true;
-          return;
-        }
-        OpBuilder builder(op.getContext());
-        builder.setInsertionPointToStart(&region->front());
-        auto cast = builder.create<UnrealizedConversionCastOp>(
-            argument.getLoc(), TypeRange{(*converted).getType()},
-            ValueRange{argument});
-        mapped[argument] = cast.getResult(0);
-        convertedArgumentTypes[argument] = (*converted).getType();
-        argumentCasts.push_back(cast);
-      }
+  auto captures = op.getExplicitCaptures();
+  for (Region *region : op.getPartitionRegions()) {
+    for (auto [index, capture] : llvm::enumerate(captures)) {
+      BlockArgument argument = region->getArgument(index);
+      if (!isa<tile::BufType>(argument.getType()))
+        continue;
+      auto converted = lookupBuffer(op, capture, mapped);
+      if (failed(converted))
+        return WalkResult::interrupt();
+      OpBuilder builder(op.getContext());
+      builder.setInsertionPointToStart(&region->front());
+      Type type = (*converted).getType();
+      auto cast = builder.create<UnrealizedConversionCastOp>(
+          argument.getLoc(), TypeRange{type}, ValueRange{argument});
+      mapped[argument] = cast.getResult(0);
+      convertedArgumentTypes[argument] = type;
+      argumentCasts.push_back(cast);
     }
-  });
-  return failure(failedConversion);
+  }
+  return WalkResult::advance();
 }
 
 static bool isPointerLike(Type type) {
@@ -322,8 +381,9 @@ static void
 rewriteConvertedOperands(ModuleOp module,
                          const llvm::DenseMap<Value, Value> &mapped) {
   module.walk([&](Operation *op) {
-    if (isa<tile::AllocOp, tile::SubViewOp, tile::CopyOp, tile::ToTensorOp,
-            tile::StoreTensorOp, UnrealizedConversionCastOp>(op))
+    if (isa<tile::AllocOp, tile::SubViewOp, tile::ReshapeOp, tile::CopyOp,
+            tile::ToTensorOp, tile::StoreTensorOp, UnrealizedConversionCastOp>(
+            op))
       return;
     for (OpOperand &operand : op->getOpOperands()) {
       auto it = mapped.find(operand.get());
@@ -380,10 +440,33 @@ static void finalizeConvertedArguments(
   }
 }
 
-static LogicalResult convertSubviews(ModuleOp module,
-                                     llvm::DenseMap<Value, Value> &mapped,
-                                     SmallVectorImpl<Operation *> &eraseOps) {
-  WalkResult result = module.walk([&](tile::SubViewOp op) {
+static LogicalResult convertBufferViewsAndRegions(
+    ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
+    llvm::DenseMap<Value, Type> &convertedArgumentTypes,
+    SmallVectorImpl<UnrealizedConversionCastOp> &argumentCasts,
+    SmallVectorImpl<Operation *> &eraseOps) {
+  // Map outer views before warp captures and views of the partition arguments.
+  auto convert = [&](Operation *operation) {
+    if (auto warp = dyn_cast<ttg::WarpSpecializeOp>(operation))
+      return convertWarpSpecializeCaptures(warp, mapped, convertedArgumentTypes,
+                                           argumentCasts);
+    if (auto reshape = dyn_cast<tile::ReshapeOp>(operation)) {
+      auto source = lookupBuffer(reshape, reshape.getSource(), mapped);
+      if (failed(source))
+        return WalkResult::interrupt();
+      auto type = getReshapeMemDescType(
+          reshape, cast<ttg::MemDescType>((*source).getType()));
+      if (failed(type))
+        return WalkResult::interrupt();
+      OpBuilder builder(reshape);
+      mapped[reshape.getResult()] = builder.create<ttg::MemDescReshapeOp>(
+          reshape.getLoc(), *type, *source);
+      eraseOps.push_back(reshape);
+      return WalkResult::advance();
+    }
+    auto op = dyn_cast<tile::SubViewOp>(operation);
+    if (!op)
+      return WalkResult::advance();
     auto source = lookupBuffer(op, op.getSource(), mapped);
     if (failed(source))
       return WalkResult::interrupt();
@@ -466,8 +549,8 @@ static LogicalResult convertSubviews(ModuleOp module,
     mapped[op.getResult()] = converted;
     eraseOps.push_back(op);
     return WalkResult::advance();
-  });
-  return failure(result.wasInterrupted());
+  };
+  return failure(module.walk<WalkOrder::PreOrder>(convert).wasInterrupted());
 }
 
 static LogicalResult
@@ -629,6 +712,10 @@ static Value getSharedAllocation(Value value) {
       value = index.getSrc();
     else if (auto slice = value.getDefiningOp<ttg::MemDescSubsliceOp>())
       value = slice.getSrc();
+    else if (auto reshape = value.getDefiningOp<ttg::MemDescReshapeOp>())
+      value = reshape.getSrc();
+    else if (auto trans = value.getDefiningOp<ttg::MemDescTransOp>())
+      value = trans.getSrc();
     else
       return {};
   }
@@ -696,11 +783,10 @@ public:
 
     if (failed(convertAllocations(module, mapped, eraseOps)) ||
         failed(recordNativeBufferBridges(module, mapped, eraseOps)) ||
-        failed(convertWarpSpecializeCaptures(
-            module, mapped, convertedArgumentTypes, argumentCasts)) ||
         failed(convertFunctionArguments(module, mapped, convertedArgumentTypes,
                                         argumentCasts)) ||
-        failed(convertSubviews(module, mapped, eraseOps)) ||
+        failed(convertBufferViewsAndRegions(
+            module, mapped, convertedArgumentTypes, argumentCasts, eraseOps)) ||
         failed(convertBufferBridges(module, mapped, argumentCasts, eraseOps)) ||
         failed(convertTileUsers(module, mapped, eraseOps, enableAsyncCopy,
                                 copies))) {

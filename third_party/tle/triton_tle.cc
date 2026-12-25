@@ -63,6 +63,7 @@
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/SourceMgr.h"
@@ -152,6 +153,53 @@ static Value resolveWarpSpecializeCapture(Value value) {
     value = capture;
   }
   return value;
+}
+
+// LinearLayout::reshapeOuts uses power-of-two dimensions and an i32 product.
+static bool isLinearReshapeShape(ArrayRef<int64_t> shape) {
+  int64_t count = 1;
+  for (int64_t dim : shape) {
+    if (dim <= 0 || !llvm::isPowerOf2_64(dim) || count > INT32_MAX / dim)
+      return false;
+    count *= dim;
+  }
+  return !shape.empty();
+}
+
+static py::dict encodeSharedLayoutToDict(Attribute encoding) {
+  py::dict result;
+  if (auto nvmma = dyn_cast<ttg::NVMMASharedEncodingAttr>(encoding)) {
+    auto ctaLayout = nvmma.getCTALayout();
+    auto ctasPerCGA = ctaLayout.getCTAsPerCGA();
+    auto ctaSplitNum = ctaLayout.getCTASplitNum();
+    auto ctaOrder = ctaLayout.getCTAOrder();
+    result["kind"] = "nv_mma";
+    result["transposed"] = nvmma.getTransposed();
+    result["fp4_padded"] = nvmma.getFp4Padded();
+    result["swizzled"] = nvmma.getSwizzlingByteWidth() != 0;
+    result["ctas_per_cga"] =
+        std::vector<unsigned>(ctasPerCGA.begin(), ctasPerCGA.end());
+    result["cta_split_num"] =
+        std::vector<unsigned>(ctaSplitNum.begin(), ctaSplitNum.end());
+    result["cta_order"] =
+        std::vector<unsigned>(ctaOrder.begin(), ctaOrder.end());
+    return result;
+  }
+
+  if (auto sharedLinear = dyn_cast<ttg::SharedLinearEncodingAttr>(encoding)) {
+    const auto &layout = sharedLinear.getLinearLayout();
+    auto context = encoding.getContext();
+    auto kOffset = StringAttr::get(context, "offset");
+    auto kBlock = StringAttr::get(context, "block");
+    result["kind"] = "shared_linear";
+    result["offset_bases"] = layout.getBases().lookup(kOffset);
+    result["block_bases"] = layout.getBases().lookup(kBlock);
+    result["alignment"] = sharedLinear.getAlignment();
+    result["rank"] = layout.getNumOutDims();
+    return result;
+  }
+
+  throw py::value_error("unsupported inferred shared-memory reshape encoding");
 }
 
 void init_triton_tle_ir(py::module &&m) {
@@ -639,6 +687,24 @@ void init_triton_tle_ir(py::module &&m) {
              op->setAttr("tle.gpu_layout", targetLayout);
              return op.getResult();
            })
+      .def(
+          "create_tile_reshape",
+          [](TritonOpBuilder &self, Value source,
+             const std::vector<int64_t> &shape,
+             Attribute targetLayout) -> Value {
+            auto srcBuf = dyn_cast<tile::BufType>(source.getType());
+            if (!srcBuf)
+              throw py::value_error("tile.reshape requires a tile buffer");
+            auto resTy = tile::BufType::get(srcBuf.getContext(), shape,
+                                            srcBuf.getElementType(),
+                                            srcBuf.getMemorySpace());
+            auto op = self.create<tile::ReshapeOp>(resTy, source);
+            if (targetLayout)
+              op->setAttr("tle.gpu_layout", targetLayout);
+            return op.getResult();
+          },
+          py::arg("source"), py::arg("shape"),
+          py::arg("target_layout") = Attribute())
       .def("create_tile_storage_view",
            [](TritonOpBuilder &self, Type resultTy, Value src) -> Value {
              return self.create<tile::ToTensorOp>(resultTy, src).getResult();
@@ -698,50 +764,36 @@ void init_triton_tle_ir(py::module &&m) {
               std::vector<int64_t> &shape) -> Value {
              return self.create<ttg::MemDescReshapeOp>(src, shape);
            })
+      .def("get_tle_shared_layout_from_memdesc",
+           [](TritonOpBuilder &self, Value memdesc) -> py::dict {
+             auto type = dyn_cast<ttg::MemDescType>(memdesc.getType());
+             if (!type || !type.getEncoding())
+               throw py::value_error(
+                   "expected a memdesc with a shared-memory encoding");
+
+             return encodeSharedLayoutToDict(type.getEncoding());
+           })
       .def(
-          "get_tle_shared_layout_from_memdesc",
-          [](TritonOpBuilder &self, Value memdesc) -> py::dict {
-            auto type = dyn_cast<ttg::MemDescType>(memdesc.getType());
-            if (!type || !type.getEncoding())
+          "infer_tle_shared_layout_for_reshape",
+          [](TritonOpBuilder &, Type srcType,
+             const std::vector<int64_t> &shape) -> py::dict {
+            auto src = dyn_cast<ttg::MemDescType>(srcType);
+            if (!src ||
+                !isa_and_nonnull<ttg::SharedEncodingTrait>(src.getEncoding()))
               throw py::value_error(
-                  "expected a memdesc with a shared-memory encoding");
-
-            py::dict result;
-            Attribute encoding = type.getEncoding();
-            if (auto nvmma = dyn_cast<ttg::NVMMASharedEncodingAttr>(encoding)) {
-              auto ctaLayout = nvmma.getCTALayout();
-              auto ctasPerCGA = ctaLayout.getCTAsPerCGA();
-              auto ctaSplitNum = ctaLayout.getCTASplitNum();
-              auto ctaOrder = ctaLayout.getCTAOrder();
-              result["kind"] = "nv_mma";
-              result["transposed"] = nvmma.getTransposed();
-              result["fp4_padded"] = nvmma.getFp4Padded();
-              result["swizzled"] = nvmma.getSwizzlingByteWidth() != 0;
-              result["ctas_per_cga"] =
-                  std::vector<unsigned>(ctasPerCGA.begin(), ctasPerCGA.end());
-              result["cta_split_num"] =
-                  std::vector<unsigned>(ctaSplitNum.begin(), ctaSplitNum.end());
-              result["cta_order"] =
-                  std::vector<unsigned>(ctaOrder.begin(), ctaOrder.end());
-              return result;
-            }
-
-            if (auto sharedLinear =
-                    dyn_cast<ttg::SharedLinearEncodingAttr>(encoding)) {
-              const auto &layout = sharedLinear.getLinearLayout();
-              auto context = encoding.getContext();
-              auto kOffset = StringAttr::get(context, "offset");
-              auto kBlock = StringAttr::get(context, "block");
-              result["kind"] = "shared_linear";
-              result["offset_bases"] = layout.getBases().lookup(kOffset);
-              result["block_bases"] = layout.getBases().lookup(kBlock);
-              result["alignment"] = sharedLinear.getAlignment();
-              result["rank"] = layout.getNumOutDims();
-              return result;
-            }
-
-            throw py::value_error(
-                "unsupported inferred shared-memory reshape encoding");
+                  "expected a memdesc type with a shared-memory encoding");
+            auto srcShape = src.getShape();
+            if (src.getAllocShape().take_back(srcShape.size()) != srcShape)
+              throw py::value_error("NYI: memdesc_reshape of memdesc_subslice");
+            if (!isLinearReshapeShape(srcShape) || !isLinearReshapeShape(shape))
+              throw py::value_error("GPU tile.reshape requires power-of-two "
+                                    "dimensions and a 32-bit element count");
+            ttg::MemDescType dst;
+            if (failed(ttg::MemDescReshapeOp::inferReturnTypes(
+                    src.getContext(), std::nullopt, src, shape, dst)))
+              throw py::value_error(
+                  "failed to infer reshaped shared-memory layout");
+            return encodeSharedLayoutToDict(dst.getEncoding());
           })
       .def("create_barrier_alloc",
            [](TritonOpBuilder &self, Type resultType, int32_t numBarriers,
