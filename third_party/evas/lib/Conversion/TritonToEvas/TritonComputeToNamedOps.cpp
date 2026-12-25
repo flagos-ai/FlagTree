@@ -42,6 +42,7 @@
 #include "triton-shared/Dialect/TritonTilingExt/IR/TritonTilingExtDialect.h"
 #include "triton-shared/Utils/Utils.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Support/MathExtras.h"
 #include <optional>
 
@@ -1576,14 +1577,23 @@ static Value extractScalarI64FromSplat(OpBuilder &builder, Location loc,
 }
 
 static void eraseDeadOffsetOps(ArrayRef<Operation *> candidates) {
-  SmallVector<Operation *> worklist(candidates.begin(), candidates.end());
+  SmallVector<Operation *> worklist;
+  llvm::SmallPtrSet<Operation *, 32> queued;
+  llvm::SmallPtrSet<Operation *, 32> erased;
+  for (Operation *op : candidates) {
+    if (op && queued.insert(op).second)
+      worklist.push_back(op);
+  }
   while (!worklist.empty()) {
     Operation *op = worklist.pop_back_val();
-    if (!op || !op->use_empty() || !isMemoryEffectFree(op))
+    queued.erase(op);
+    if (erased.contains(op) || !op->use_empty() || !isMemoryEffectFree(op))
       continue;
     for (Value operand : op->getOperands())
-      if (Operation *def = operand.getDefiningOp())
+      if (Operation *def = operand.getDefiningOp();
+          def && !erased.contains(def) && queued.insert(def).second)
         worklist.push_back(def);
+    erased.insert(op);
     op->erase();
   }
 }
