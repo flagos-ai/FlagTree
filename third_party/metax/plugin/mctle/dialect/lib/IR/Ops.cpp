@@ -282,7 +282,8 @@ LogicalResult InsertTileOp::verify() {
   return success();
 }
 
-// Bound aliases by the current view, even when its backing allocation is larger.
+// Bound aliases by the current view, even when its backing allocation is
+// larger.
 static std::optional<int64_t> getViewBytes(gpu::MemDescType type) {
   int64_t bits = type.getElementTypeBitWidth();
   if (bits <= 0 || bits % 8)
@@ -304,7 +305,8 @@ LogicalResult MemDescAliasOp::verify() {
       !isa<gpu::SharedMemorySpaceAttr>(src.getMemorySpace()))
     return emitOpError("expects shared memory descriptors");
   if (dst.getMutableMemory() && !src.getMutableMemory())
-    return emitOpError("cannot create a mutable alias from an immutable source");
+    return emitOpError(
+        "cannot create a mutable alias from an immutable source");
 
   int64_t offset = getOffsetBytesAttr().getInt();
   if (offset < 0 || offset > std::numeric_limits<int32_t>::max())

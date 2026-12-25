@@ -1,5 +1,5 @@
 #ifdef __MCTLE__
-#include "mctle/dialect/include/IR/Dialect.h"
+#include "mctle/dialect/include/Conversion/TleToLLVM/MemDescAliasOpToLLVM.h"
 #endif
 #include "mlir/Support/LLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
@@ -562,36 +562,23 @@ struct MemDescSubsliceOpConversion
   }
 };
 
-template <typename Op>
-struct MemDescReinterpretOpConversion : public ConvertOpToLLVMPattern<Op> {
-  using ConvertOpToLLVMPattern<Op>::ConvertOpToLLVMPattern;
+struct MemDescReinterpretOpConversion
+    : public ConvertOpToLLVMPattern<MemDescReinterpretOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
-  LogicalResult
-  matchAndRewrite(Op op, typename Op::Adaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
+  LogicalResult matchAndRewrite(MemDescReinterpretOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &b) const override {
     Location loc = op.getLoc();
     MemDescType srcTy = op.getSrc().getType();
     MemDescType dstTy = op.getType();
-    auto *converter = this->getTypeConverter();
-    Type srcElemTy = converter->convertType(srcTy.getElementType());
-    Type dstElemTy = converter->convertType(dstTy.getElementType());
+    Type srcElemTy = getTypeConverter()->convertType(srcTy.getElementType());
+    Type dstElemTy = getTypeConverter()->convertType(dstTy.getElementType());
 
-    auto smemObj = getSharedMemoryObjectFromStruct(loc, adaptor.getSrc(),
-                                                   srcElemTy, rewriter);
-    Value newBase = smemObj.getShmemAffineBase(loc, rewriter, srcTy);
-#ifdef __MCTLE__
-    if constexpr (std::is_same_v<Op, mctle::MemDescAliasOp>) {
-      // Apply the byte offset after resolving any source subslice offsets.
-      if (int64_t offset = op.getOffsetBytesAttr().getInt()) {
-        TritonLLVMOpBuilder b(loc, rewriter);
-        newBase = b.gep(newBase.getType(), i8_ty, newBase, b.i32_val(offset));
-      }
-    }
-#endif
-    SharedMemoryObject newObj(newBase, dstElemTy, dstTy.getRank(), loc,
-                              rewriter);
-    rewriter.replaceOp(op,
-                       getStructFromSharedMemoryObject(loc, newObj, rewriter));
+    auto smemObj =
+        getSharedMemoryObjectFromStruct(loc, adaptor.getSrc(), srcElemTy, b);
+    Value newBase = smemObj.getShmemAffineBase(loc, b, srcTy);
+    SharedMemoryObject newObj(newBase, dstElemTy, dstTy.getRank(), loc, b);
+    b.replaceOp(op, getStructFromSharedMemoryObject(loc, newObj, b));
     return success();
   }
 };
@@ -616,10 +603,8 @@ void mlir::triton::populateViewOpToLLVMPatterns(
   patterns.add<BroadcastOpConversion>(typeConverter, benefit);
   patterns.add<MemDescSubsliceOpConversion, MemDescIndexOpConversion>(
       typeConverter, benefit);
-  patterns.add<MemDescReinterpretOpConversion<MemDescReinterpretOp>>(
-      typeConverter, benefit);
+  patterns.add<MemDescReinterpretOpConversion>(typeConverter, benefit);
 #ifdef __MCTLE__
-  patterns.add<MemDescReinterpretOpConversion<mctle::MemDescAliasOp>>(
-      typeConverter, benefit);
+  patterns.add<mctle::MemDescAliasOpConversion>(typeConverter, benefit);
 #endif
 }
