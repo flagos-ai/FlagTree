@@ -1,9 +1,10 @@
 // RUN: triton-opt %s --commonir-to-hivm | FileCheck %s
 
 // CHECK-LABEL: func.func @test_fold_ub_copy_to_materialize
+// CHECK: %[[SV:.*]] = memref.subview
 // CHECK-NOT: bufferization.to_buffer
 // CHECK-NOT: hivm.hir.copy
-// CHECK: bufferization.materialize_in_destination %arg0 in restrict writable %[[SV:.*]] : (tensor<16x64xf16>, memref<16x64xf16, strided<[64, 1], offset: ?>, #hivm.address_space<ub>>)
+// CHECK: bufferization.materialize_in_destination %arg0 in restrict writable %[[SV]] : (tensor<16x64xf16>, memref<16x64xf16, strided<[64, 1], offset: ?>, #hivm.address_space<ub>>)
 func.func @test_fold_ub_copy_to_materialize(
     %t: tensor<16x64xf16>, %off: index) {
   %buf = memref.alloc() : memref<64x64xf16, #hivm.address_space<ub>>
@@ -17,12 +18,13 @@ func.func @test_fold_ub_copy_to_materialize(
 }
 
 // CHECK-LABEL: func.func @test_no_fold_cc_copy
+// CHECK: %[[CC_DST:.*]] = memref.alloc() : memref<16x64xf16, #hivm.address_space<cc>>
 // CHECK-NOT: bufferization.materialize_in_destination
 // CHECK: %[[CC_SRC:.*]] = bufferization.to_buffer %arg0 : tensor<16x64xf16> to memref<16x64xf16>
-// CHECK-NEXT: hivm.hir.copy ins(%[[CC_SRC]] : memref<16x64xf16>) outs(%arg1 : memref<16x64xf16, #hivm.address_space<cc>>)
+// CHECK-NEXT: hivm.hir.copy ins(%[[CC_SRC]] : memref<16x64xf16>) outs(%[[CC_DST]] : memref<16x64xf16, #hivm.address_space<cc>>)
 // CHECK-NOT: bufferization.materialize_in_destination
-func.func @test_no_fold_cc_copy(
-    %t: tensor<16x64xf16>, %dst: memref<16x64xf16, #hivm.address_space<cc>>) {
+func.func @test_no_fold_cc_copy(%t: tensor<16x64xf16>) {
+  %dst = memref.alloc() : memref<16x64xf16, #hivm.address_space<cc>>
   %m = bufferization.to_buffer %t : tensor<16x64xf16> to memref<16x64xf16>
   hivm.hir.copy ins(%m : memref<16x64xf16>)
                 outs(%dst : memref<16x64xf16, #hivm.address_space<cc>>)
@@ -30,12 +32,13 @@ func.func @test_no_fold_cc_copy(
 }
 
 // CHECK-LABEL: func.func @test_no_fold_cbuf_copy
+// CHECK: %[[CBUF_DST:.*]] = memref.alloc() : memref<16x64xf16, #hivm.address_space<cbuf>>
 // CHECK-NOT: bufferization.materialize_in_destination
 // CHECK: %[[CBUF_SRC:.*]] = bufferization.to_buffer %arg0 : tensor<16x64xf16> to memref<16x64xf16>
-// CHECK-NEXT: hivm.hir.copy ins(%[[CBUF_SRC]] : memref<16x64xf16>) outs(%arg1 : memref<16x64xf16, #hivm.address_space<cbuf>>)
+// CHECK-NEXT: hivm.hir.copy ins(%[[CBUF_SRC]] : memref<16x64xf16>) outs(%[[CBUF_DST]] : memref<16x64xf16, #hivm.address_space<cbuf>>)
 // CHECK-NOT: bufferization.materialize_in_destination
-func.func @test_no_fold_cbuf_copy(
-    %t: tensor<16x64xf16>, %dst: memref<16x64xf16, #hivm.address_space<cbuf>>) {
+func.func @test_no_fold_cbuf_copy(%t: tensor<16x64xf16>) {
+  %dst = memref.alloc() : memref<16x64xf16, #hivm.address_space<cbuf>>
   %m = bufferization.to_buffer %t : tensor<16x64xf16> to memref<16x64xf16>
   hivm.hir.copy ins(%m : memref<16x64xf16>)
                 outs(%dst : memref<16x64xf16, #hivm.address_space<cbuf>>)
@@ -309,6 +312,20 @@ func.func @test_keep_copy_metadata(%t: tensor<16x64xf16>) {
   return
 }
 
+// Negative: 3-operand hivm.hir.copy with padding metadata must not fold.
+// CHECK-LABEL: func.func @test_no_fold_3op_copy_pad
+// CHECK-NOT: bufferization.materialize_in_destination
+// CHECK: %[[BUF:.*]] = bufferization.to_buffer
+// CHECK: hivm.hir.copy ins(%[[BUF]] : memref<16x64xf16>) outs(%{{.*}} : memref<16x64xf16, #hivm.address_space<ub>>) pad_mode = <PadValue> pad_value = %arg1 : f16
+func.func @test_no_fold_3op_copy_pad(%t: tensor<16x64xf16>, %pad: f16) {
+  %dst = memref.alloc() : memref<16x64xf16, #hivm.address_space<ub>>
+  %buf = bufferization.to_buffer %t : tensor<16x64xf16> to memref<16x64xf16>
+  hivm.hir.copy ins(%buf : memref<16x64xf16>)
+                outs(%dst : memref<16x64xf16, #hivm.address_space<ub>>)
+                pad_mode = <PadValue> pad_value = %pad : f16
+  return
+}
+
 // CHECK-LABEL: func.func @test_no_fold_overlapping_views
 // CHECK: arith.addf
 // CHECK-NOT: hivm.hir.vadd
@@ -329,6 +346,7 @@ func.func @test_no_fold_overlapping_views(%x: tensor<128xf32>) {
 
 // CHECK-LABEL: func.func @test_no_fuse_outer_stride_or_maximum
 // CHECK: arith.addf
+// CHECK-NOT: hivm.hir.vadd
 // CHECK: arith.maximumf
 // CHECK-NOT: hivm.hir.vmax
 func.func @test_no_fuse_outer_stride_or_maximum(%x: tensor<16x64xf32>, %y: tensor<16x64xf32>) {
@@ -343,4 +361,312 @@ func.func @test_no_fuse_outer_stride_or_maximum(%x: tensor<16x64xf32>, %y: tenso
   bufferization.materialize_in_destination %max in restrict writable %out
       : (tensor<16x64xf32>, memref<16x64xf32, #hivm.address_space<ub>>) -> ()
   return
+}
+
+// Positive: post-write memref copy strictly after the write in the same loop
+// block with no intervening tensor ops is safe to fold and fuse.
+// CHECK-LABEL: func.func @test_fold_and_fuse_with_post_write_read
+// CHECK: scf.for
+// CHECK:   %[[INIT:.*]] = bufferization.to_tensor %[[DST:.*]] restrict writable
+// CHECK:   %[[ADD:.*]] = hivm.hir.vadd ins({{.*}}) outs(%[[INIT]] : tensor<16x64xf16>)
+// CHECK:   bufferization.materialize_in_destination %[[ADD]] in writable %[[DST]]
+// CHECK:   hivm.hir.copy ins(%[[DST]] : memref<16x64xf16, #hivm.address_space<ub>>) outs(%arg3 : memref<16x64xf16, #hivm.address_space<ub>>)
+func.func @test_fold_and_fuse_with_post_write_read(
+    %n: index, %x: tensor<16x64xf16>, %y: tensor<16x64xf16>,
+    %out: memref<16x64xf16, #hivm.address_space<ub>>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %dst = memref.alloc() : memref<16x64xf16, #hivm.address_space<ub>>
+  scf.for %iv = %c0 to %n step %c1 {
+    %sum = arith.addf %x, %y : tensor<16x64xf16>
+    %buf = bufferization.to_buffer %sum : tensor<16x64xf16> to memref<16x64xf16>
+    hivm.hir.copy ins(%buf : memref<16x64xf16>)
+                  outs(%dst : memref<16x64xf16, #hivm.address_space<ub>>)
+    hivm.hir.copy ins(%dst : memref<16x64xf16, #hivm.address_space<ub>>)
+                  outs(%out : memref<16x64xf16, #hivm.address_space<ub>>)
+  }
+  return
+}
+
+// Negative WAR: reading %dst via hivm.hir.copy before overwriting it in a loop
+// must not fold to materialize_in_destination restrict.
+// CHECK-LABEL: func.func @test_no_fold_loop_war_copy
+// CHECK-NOT: bufferization.materialize_in_destination
+// CHECK: scf.for
+// CHECK:   arith.addf
+// CHECK:   scf.if
+// CHECK:     hivm.hir.copy ins(%{{.*}} : memref<16x64xf16, #hivm.address_space<ub>>) outs(%arg4
+// CHECK:   bufferization.to_buffer
+// CHECK:   hivm.hir.copy ins(%{{.*}} : memref<16x64xf16>) outs(%{{.*}} : memref<16x64xf16, #hivm.address_space<ub>>)
+// CHECK-NOT: hivm.hir.vadd
+func.func @test_no_fold_loop_war_copy(
+    %n: index, %not_first: i1, %x: tensor<16x64xf16>, %y: tensor<16x64xf16>,
+    %out: memref<16x64xf16, #hivm.address_space<ub>>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %dst = memref.alloc() : memref<16x64xf16, #hivm.address_space<ub>>
+  scf.for %iv = %c0 to %n step %c1 {
+    %sum = arith.addf %x, %y : tensor<16x64xf16>
+    scf.if %not_first {
+      hivm.hir.copy ins(%dst : memref<16x64xf16, #hivm.address_space<ub>>)
+                    outs(%out : memref<16x64xf16, #hivm.address_space<ub>>)
+    }
+    %buf = bufferization.to_buffer %sum : tensor<16x64xf16> to memref<16x64xf16>
+    hivm.hir.copy ins(%buf : memref<16x64xf16>)
+                  outs(%dst : memref<16x64xf16, #hivm.address_space<ub>>)
+  }
+  return
+}
+
+// Negative WAR: memref.load reading %dst before overwriting it in a loop must
+// not fold to materialize_in_destination restrict.
+// CHECK-LABEL: func.func @test_no_fold_loop_war_load
+// CHECK-NOT: bufferization.materialize_in_destination
+// CHECK: scf.for
+// CHECK:   memref.load
+// CHECK:   bufferization.to_buffer
+// CHECK:   hivm.hir.copy
+func.func @test_no_fold_loop_war_load(
+    %n: index, %x: tensor<16x64xf16>, %y: tensor<16x64xf16>,
+    %scalar_out: memref<1xf16, #hivm.address_space<ub>>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %dst = memref.alloc() : memref<16x64xf16, #hivm.address_space<ub>>
+  scf.for %iv = %c0 to %n step %c1 {
+    %old = memref.load %dst[%c0, %c0] : memref<16x64xf16, #hivm.address_space<ub>>
+    memref.store %old, %scalar_out[%c0] : memref<1xf16, #hivm.address_space<ub>>
+    %sum = arith.addf %x, %y : tensor<16x64xf16>
+    %buf = bufferization.to_buffer %sum : tensor<16x64xf16> to memref<16x64xf16>
+    hivm.hir.copy ins(%buf : memref<16x64xf16>)
+                  outs(%dst : memref<16x64xf16, #hivm.address_space<ub>>)
+  }
+  return
+}
+
+// Negative WAR: scf.if branch reading %dst via memref copy before computing
+// arith.addf must not fuse or hoist bufferization.to_tensor restrict.
+// CHECK-LABEL: func.func @test_no_fuse_if_branch_memref_read
+// CHECK-NOT: bufferization.to_tensor
+// CHECK: scf.if
+// CHECK:   hivm.hir.copy ins(%{{.*}} : memref<16x64xf16, #hivm.address_space<ub>>) outs(%arg3
+// CHECK:   arith.addf
+// CHECK-NOT: hivm.hir.vadd
+// CHECK: } else {
+// CHECK:   arith.mulf
+// CHECK-NOT: hivm.hir.vmul
+// CHECK: }
+// CHECK: bufferization.materialize_in_destination %{{.*}} in restrict writable
+func.func @test_no_fuse_if_branch_memref_read(
+    %cond: i1, %x: tensor<16x64xf16>, %y: tensor<16x64xf16>,
+    %out: memref<16x64xf16, #hivm.address_space<ub>>) {
+  %dst = memref.alloc() : memref<16x64xf16, #hivm.address_space<ub>>
+  %v = scf.if %cond -> (tensor<16x64xf16>) {
+    hivm.hir.copy ins(%dst : memref<16x64xf16, #hivm.address_space<ub>>)
+                  outs(%out : memref<16x64xf16, #hivm.address_space<ub>>)
+    %add = arith.addf %x, %y : tensor<16x64xf16>
+    scf.yield %add : tensor<16x64xf16>
+  } else {
+    %mul = arith.mulf %x, %y : tensor<16x64xf16>
+    scf.yield %mul : tensor<16x64xf16>
+  }
+  bufferization.materialize_in_destination %v in restrict writable %dst
+      : (tensor<16x64xf16>, memref<16x64xf16, #hivm.address_space<ub>>) -> ()
+  return
+}
+
+// Negative: intervening tensor op between copyOp and a post-write memref read
+// blocks folding so bufferization cannot reuse %dst in-place before the read.
+// CHECK-LABEL: func.func @test_no_fold_intervening_tensor_before_read
+// CHECK: %[[BUF:.*]] = bufferization.to_buffer
+// CHECK-NOT: bufferization.materialize_in_destination
+// CHECK: hivm.hir.copy ins(%[[BUF]]
+// CHECK: arith.addf
+// CHECK: hivm.hir.copy ins(%{{.*}} : memref<16x64xf16, #hivm.address_space<ub>>) outs(%arg2
+func.func @test_no_fold_intervening_tensor_before_read(
+    %x: tensor<16x64xf16>, %y: tensor<16x64xf16>,
+    %out: memref<16x64xf16, #hivm.address_space<ub>>,
+    %gm: memref<16x64xf16, #hivm.address_space<gm>>) {
+  %dst = memref.alloc() : memref<16x64xf16, #hivm.address_space<ub>>
+  %t0 = arith.mulf %x, %y : tensor<16x64xf16>
+  %buf = bufferization.to_buffer %t0 : tensor<16x64xf16> to memref<16x64xf16>
+  hivm.hir.copy ins(%buf : memref<16x64xf16>)
+                outs(%dst : memref<16x64xf16, #hivm.address_space<ub>>)
+  %t1 = arith.addf %x, %y : tensor<16x64xf16>
+  hivm.hir.copy ins(%dst : memref<16x64xf16, #hivm.address_space<ub>>)
+                outs(%out : memref<16x64xf16, #hivm.address_space<ub>>)
+  bufferization.materialize_in_destination %t1 in restrict writable %gm
+      : (tensor<16x64xf16>, memref<16x64xf16, #hivm.address_space<gm>>) -> ()
+  return
+}
+
+// Negative: non-none fastmath flags block elementwise fusion.
+// CHECK-LABEL: func.func @test_no_fuse_fastmath
+// CHECK-NOT: bufferization.to_tensor
+// CHECK: arith.addf %arg0, %arg1 fastmath<fast>
+// CHECK-NOT: hivm.hir.vadd
+// CHECK: bufferization.materialize_in_destination
+func.func @test_no_fuse_fastmath(%x: tensor<16x64xf32>, %y: tensor<16x64xf32>) {
+  %dst = memref.alloc() : memref<16x64xf32, #hivm.address_space<ub>>
+  %sum = arith.addf %x, %y fastmath<fast> : tensor<16x64xf32>
+  bufferization.materialize_in_destination %sum in restrict writable %dst
+      : (tensor<16x64xf32>, memref<16x64xf32, #hivm.address_space<ub>>) -> ()
+  return
+}
+
+// Negative: intervening memory side effect between producer and materialize
+// blocks elementwise fusion.
+// CHECK-LABEL: func.func @test_no_fuse_intervening_side_effect
+// CHECK-NOT: bufferization.to_tensor
+// CHECK: arith.addf
+// CHECK: memref.store
+// CHECK-NOT: hivm.hir.vadd
+// CHECK: bufferization.materialize_in_destination
+func.func @test_no_fuse_intervening_side_effect(
+    %x: tensor<16x64xf32>, %y: tensor<16x64xf32>,
+    %flag: memref<1xf32, #hivm.address_space<ub>>, %v: f32) {
+  %c0 = arith.constant 0 : index
+  %dst = memref.alloc() : memref<16x64xf32, #hivm.address_space<ub>>
+  %sum = arith.addf %x, %y : tensor<16x64xf32>
+  memref.store %v, %flag[%c0] : memref<1xf32, #hivm.address_space<ub>>
+  bufferization.materialize_in_destination %sum in restrict writable %dst
+      : (tensor<16x64xf32>, memref<16x64xf32, #hivm.address_space<ub>>) -> ()
+  return
+}
+
+// Negative: non-32-byte-aligned UB subview offsets (static or dynamic) must not
+// fold or fuse into in-place UB vector ops.
+// CHECK-LABEL: func.func @test_no_fold_unaligned_ub_subview
+// CHECK-NOT: bufferization.materialize_in_destination
+// CHECK: bufferization.to_buffer
+// CHECK: hivm.hir.copy
+// CHECK: bufferization.to_buffer
+// CHECK: hivm.hir.copy
+func.func @test_no_fold_unaligned_ub_subview(
+    %t1: tensor<64xf16>, %t2: tensor<16x4xf16>, %off: index) {
+  %b1 = memref.alloc() : memref<128xf16, #hivm.address_space<ub>>
+  %sv1 = memref.subview %b1[1] [64] [1]
+      : memref<128xf16, #hivm.address_space<ub>>
+        to memref<64xf16, strided<[1], offset: 1>, #hivm.address_space<ub>>
+  %m1 = bufferization.to_buffer %t1 : tensor<64xf16> to memref<64xf16>
+  hivm.hir.copy ins(%m1 : memref<64xf16>)
+                outs(%sv1 : memref<64xf16, strided<[1], offset: 1>, #hivm.address_space<ub>>)
+
+  %b2 = memref.alloc() : memref<64x4xf16, #hivm.address_space<ub>>
+  %sv2 = memref.subview %b2[%off, 0] [16, 4] [1, 1]
+      : memref<64x4xf16, #hivm.address_space<ub>>
+        to memref<16x4xf16, strided<[4, 1], offset: ?>, #hivm.address_space<ub>>
+  %m2 = bufferization.to_buffer %t2 : tensor<16x4xf16> to memref<16x4xf16>
+  hivm.hir.copy ins(%m2 : memref<16x4xf16>)
+                outs(%sv2 : memref<16x4xf16, strided<[4, 1], offset: ?>, #hivm.address_space<ub>>)
+  return
+}
+
+// Negative WAR: reading %dst after an enclosing scf.for loop (outside the
+// writer's block) blocks folding so conditional/loop writes cannot clobber %dst.
+// CHECK-LABEL: func.func @test_no_fold_post_loop_read
+// CHECK-NOT: bufferization.materialize_in_destination
+// CHECK: scf.for
+// CHECK:   bufferization.to_buffer
+// CHECK:   hivm.hir.copy
+// CHECK: }
+// CHECK: hivm.hir.copy ins(%{{.*}} : memref<16x64xf16, #hivm.address_space<ub>>) outs(%arg4
+func.func @test_no_fold_post_loop_read(
+    %n: index, %cond: i1, %x: tensor<16x64xf16>, %y: tensor<16x64xf16>,
+    %out: memref<16x64xf16, #hivm.address_space<ub>>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %dst = memref.alloc() : memref<16x64xf16, #hivm.address_space<ub>>
+  scf.for %iv = %c0 to %n step %c1 {
+    %sum = arith.addf %x, %y : tensor<16x64xf16>
+    scf.if %cond {
+      %buf = bufferization.to_buffer %sum : tensor<16x64xf16> to memref<16x64xf16>
+      hivm.hir.copy ins(%buf : memref<16x64xf16>)
+                    outs(%dst : memref<16x64xf16, #hivm.address_space<ub>>)
+    }
+  }
+  hivm.hir.copy ins(%dst : memref<16x64xf16, #hivm.address_space<ub>>)
+                outs(%out : memref<16x64xf16, #hivm.address_space<ub>>)
+  return
+}
+
+// Negative: cap fill duplication when a constant fill feeds more than 8 scf.if
+// branch blocks.
+// CHECK-LABEL: func.func @test_no_sink_too_many_clones
+// CHECK: %[[E:.*]] = tensor.empty() : tensor<16x256xbf16>
+// CHECK: %[[F:.*]] = linalg.fill ins({{.*}}) outs(%[[E]] : tensor<16x256xbf16>)
+// CHECK: scf.if %arg0 {
+// CHECK-NOT: linalg.fill
+// CHECK:   bufferization.materialize_in_destination %[[F]]
+func.func @test_no_sink_too_many_clones(
+    %c0: i1, %c1: i1, %c2: i1, %c3: i1, %c4: i1,
+    %out: memref<16x256xbf16, #hivm.address_space<gm>>) {
+  %cst = arith.constant 0.0 : bf16
+  %e = tensor.empty() : tensor<16x256xbf16>
+  %f = linalg.fill ins(%cst : bf16) outs(%e : tensor<16x256xbf16>) -> tensor<16x256xbf16>
+  scf.if %c0 {
+    bufferization.materialize_in_destination %f in restrict writable %out
+        : (tensor<16x256xbf16>, memref<16x256xbf16, #hivm.address_space<gm>>) -> ()
+  } else {
+    bufferization.materialize_in_destination %f in restrict writable %out
+        : (tensor<16x256xbf16>, memref<16x256xbf16, #hivm.address_space<gm>>) -> ()
+  }
+  scf.if %c1 {
+    bufferization.materialize_in_destination %f in restrict writable %out
+        : (tensor<16x256xbf16>, memref<16x256xbf16, #hivm.address_space<gm>>) -> ()
+  } else {
+    bufferization.materialize_in_destination %f in restrict writable %out
+        : (tensor<16x256xbf16>, memref<16x256xbf16, #hivm.address_space<gm>>) -> ()
+  }
+  scf.if %c2 {
+    bufferization.materialize_in_destination %f in restrict writable %out
+        : (tensor<16x256xbf16>, memref<16x256xbf16, #hivm.address_space<gm>>) -> ()
+  } else {
+    bufferization.materialize_in_destination %f in restrict writable %out
+        : (tensor<16x256xbf16>, memref<16x256xbf16, #hivm.address_space<gm>>) -> ()
+  }
+  scf.if %c3 {
+    bufferization.materialize_in_destination %f in restrict writable %out
+        : (tensor<16x256xbf16>, memref<16x256xbf16, #hivm.address_space<gm>>) -> ()
+  } else {
+    bufferization.materialize_in_destination %f in restrict writable %out
+        : (tensor<16x256xbf16>, memref<16x256xbf16, #hivm.address_space<gm>>) -> ()
+  }
+  scf.if %c4 {
+    bufferization.materialize_in_destination %f in restrict writable %out
+        : (tensor<16x256xbf16>, memref<16x256xbf16, #hivm.address_space<gm>>) -> ()
+  }
+  return
+}
+
+// Negative: UB optimization patterns skip tt.func during the first
+// CommonIRToHIVM pass (before TritonToLinalg lowers kernels to func.func).
+// CHECK-LABEL: tt.func @test_skip_tt_func_first_pass
+// CHECK: %[[FILL:.*]] = linalg.fill
+// CHECK: scf.if %arg0 {
+// CHECK-NOT: linalg.fill
+// CHECK:   bufferization.materialize_in_destination %[[FILL]]
+// CHECK: }
+// CHECK: arith.addf
+// CHECK-NOT: hivm.hir.vadd
+// CHECK: bufferization.to_buffer
+// CHECK: hivm.hir.copy
+tt.func @test_skip_tt_func_first_pass(
+    %c0: i1, %x: tensor<16x64xf16>, %y: tensor<16x64xf16>,
+    %gm: memref<16x256xbf16, #hivm.address_space<gm>>) {
+  %cst = arith.constant 0.0 : bf16
+  %e = tensor.empty() : tensor<16x256xbf16>
+  %f = linalg.fill ins(%cst : bf16) outs(%e : tensor<16x256xbf16>) -> tensor<16x256xbf16>
+  scf.if %c0 {
+    bufferization.materialize_in_destination %f in restrict writable %gm
+        : (tensor<16x256xbf16>, memref<16x256xbf16, #hivm.address_space<gm>>) -> ()
+  }
+  %dst0 = memref.alloc() : memref<16x64xf16, #hivm.address_space<ub>>
+  %sum = arith.addf %x, %y : tensor<16x64xf16>
+  bufferization.materialize_in_destination %sum in restrict writable %dst0
+      : (tensor<16x64xf16>, memref<16x64xf16, #hivm.address_space<ub>>) -> ()
+  %dst1 = memref.alloc() : memref<16x64xf16, #hivm.address_space<ub>>
+  %buf = bufferization.to_buffer %x : tensor<16x64xf16> to memref<16x64xf16>
+  hivm.hir.copy ins(%buf : memref<16x64xf16>)
+                outs(%dst1 : memref<16x64xf16, #hivm.address_space<ub>>)
+  tt.return
 }

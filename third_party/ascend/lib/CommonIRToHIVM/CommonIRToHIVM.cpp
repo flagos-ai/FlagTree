@@ -1451,7 +1451,17 @@ mlir::triton::createCommonIRTvPtrLegalizePass() {
 namespace {
 namespace ub_opt {
 
-static Value getToBufferSourceTensor(Operation *op) {
+constexpr size_t kMaxSunkFillClones = 8;
+
+/// CommonIRToHIVM runs twice in the Ascend pipeline: first on tt.func before
+/// TritonToLinalg, and again on func.func after TritonToLinalg. Skip the first
+/// tt.func pass so these UB bufferization and fill rewrites only run on lowered
+/// func.func IR.
+bool isPostLinalgFuncOp(Operation *op) {
+  return op->getParentOfType<func::FuncOp>() != nullptr;
+}
+
+Value getToBufferSourceTensor(Operation *op) {
   if (!op)
     return Value();
 #ifndef __LLVM_MAJOR_VERSION_22_COMPATIBLE__
@@ -1464,12 +1474,77 @@ static Value getToBufferSourceTensor(Operation *op) {
   return Value();
 }
 
-/// Only a private allocation and its single subview chain prove that no
-/// tensor, sibling view or loop-carried alias can observe an early write.
-/// Reject unfamiliar users instead of scanning for direct to_tensor reads.
-static bool hasExclusiveUBTarget(Value dst, Operation *writer) {
+/// Return true if \p view's offset relative to its source memref is provably
+/// 32-byte (256-bit) aligned in UB, matching Ascend vector ALU alignment rules.
+bool is32ByteAlignedSubView(memref::SubViewOp view, int64_t elemBits) {
+  constexpr int64_t kAlignBits = 32 * 8;
+  auto srcTy = dyn_cast<MemRefType>(view.getSource().getType());
+  if (!srcTy)
+    return false;
+  SmallVector<int64_t> srcStrides;
+  int64_t srcOffset = 0;
+  if (failed(srcTy.getStridesAndOffset(srcStrides, srcOffset)))
+    return false;
+  SmallVector<OpFoldResult> mixedOffsets = view.getMixedOffsets();
+  if (mixedOffsets.size() != srcStrides.size())
+    return false;
+
+  int64_t staticOffsetMod = 0;
+  for (auto [ofr, stride] : llvm::zip(mixedOffsets, srcStrides)) {
+    if (ShapedType::isDynamic(stride) || stride < 0)
+      return false;
+    int64_t strideBitsMod =
+        ((stride % kAlignBits) * (elemBits % kAlignBits)) % kAlignBits;
+    if (auto attr = dyn_cast<Attribute>(ofr)) {
+      int64_t c = cast<IntegerAttr>(attr).getInt();
+      if (c < 0)
+        return false;
+      int64_t contrib = ((c % kAlignBits) * strideBitsMod) % kAlignBits;
+      staticOffsetMod = (staticOffsetMod + contrib) % kAlignBits;
+    } else if (strideBitsMod != 0) {
+      return false;
+    }
+  }
+  return staticOffsetMod == 0;
+}
+
+/// Return true if \p user only reads \p target as a memref and does not write
+/// to or alias \p target through any other operand.
+bool isReadOnlyUBUser(Operation *user, Value target) {
+  if (auto load = dyn_cast<memref::LoadOp>(user))
+    return load.getMemRef() == target;
+  if (auto copy = dyn_cast<memref::CopyOp>(user))
+    return copy.getSource() == target && copy.getTarget() != target;
+  if (auto copy = dyn_cast<hivm::CopyOp>(user))
+    return copy.getSrc() == target &&
+           llvm::count(user->getOperands(), target) == 1;
+  return false;
+}
+
+bool containsTensorValue(Operation *op) {
+  auto isTensor = [](Type t) { return isa<TensorType>(t); };
+  bool found = false;
+  op->walk([&](Operation *nested) {
+    if (llvm::any_of(nested->getOperandTypes(), isTensor) ||
+        llvm::any_of(nested->getResultTypes(), isTensor)) {
+      found = true;
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  return found;
+}
+
+/// Verify that \p dst is a contiguous, 32-byte-aligned private UB allocation
+/// (or single subview chain) whose only data-reading memref users strictly
+/// follow \p writer in \p writer's block. Rejecting all other users (including
+/// to_tensor, sibling views, escaping uses, and reads before or outside
+/// writer's block) prevents WAR hazards and aliasing violations.
+bool hasExclusiveUBTarget(Value dst, Operation *writer,
+                          SmallVectorImpl<Operation *> *readAnchors = nullptr) {
   auto ty = dyn_cast<MemRefType>(dst.getType());
-  if (!ty || !ty.hasStaticShape() || ty.getRank() == 0)
+  if (!ty || !ty.hasStaticShape() || ty.getRank() == 0 ||
+      !ty.getElementType().isIntOrFloat())
     return false;
   auto space = dyn_cast_or_null<hivm::AddressSpaceAttr>(ty.getMemorySpace());
   if (!space || space.getAddressSpace() != hivm::AddressSpace::UB)
@@ -1483,26 +1558,38 @@ static bool hasExclusiveUBTarget(Value dst, Operation *writer) {
         llvm::MulOverflow(expected, ty.getDimSize(i), expected))
       return false;
   }
-
-  while (true) {
-    for (Operation *user : dst.getUsers()) {
-      if (user == writer ||
-          isa<memref::LoadOp, memref::DimOp, memref::DeallocOp>(user))
-        continue;
-      if (auto copy = dyn_cast<memref::CopyOp>(user))
-        if (copy.getSource() == dst && copy.getTarget() != dst)
-          continue;
-      if (auto copy = dyn_cast<hivm::CopyOp>(user))
-        if (copy.getSrc() == dst && copy.getDst() != dst)
-          continue;
+  int64_t elemBits = ty.getElementTypeBitWidth();
+  if (!ShapedType::isDynamic(offset)) {
+    constexpr int64_t kAlignBits = 32 * 8;
+    if (offset < 0 ||
+        ((offset % kAlignBits) * (elemBits % kAlignBits)) % kAlignBits != 0)
       return false;
+  }
+
+  Block *writerBlock = writer->getBlock();
+  Operation *curWriter = writer;
+  Value cur = dst;
+  while (true) {
+    for (Operation *user : cur.getUsers()) {
+      if (user == curWriter || isa<memref::DimOp, memref::DeallocOp>(user))
+        continue;
+      if (!isReadOnlyUBUser(user, cur))
+        return false;
+      Operation *anchor = writerBlock->findAncestorOpInBlock(*user);
+      if (!anchor || !writer->isBeforeInBlock(anchor))
+        return false;
+      if (readAnchors)
+        readAnchors->push_back(anchor);
     }
-    auto view = dst.getDefiningOp<memref::SubViewOp>();
+    auto view = cur.getDefiningOp<memref::SubViewOp>();
     if (!view)
-      return dst.getDefiningOp<memref::AllocOp>() ||
-             dst.getDefiningOp<memref::AllocaOp>();
-    writer = view;
-    dst = view.getSource();
+      return cur.getDefiningOp<memref::AllocOp>() ||
+             cur.getDefiningOp<memref::AllocaOp>();
+    if (ShapedType::isDynamic(offset) &&
+        !is32ByteAlignedSubView(view, elemBits))
+      return false;
+    curWriter = view;
+    cur = view.getSource();
   }
 }
 
@@ -1511,7 +1598,7 @@ struct FoldUBCopyToMaterializePattern : public OpRewritePattern<hivm::CopyOp> {
 
   LogicalResult matchAndRewrite(hivm::CopyOp copyOp,
                                 PatternRewriter &rewriter) const override {
-    if (!copyOp->getParentOfType<func::FuncOp>() || copyOp->getNumResults() ||
+    if (!isPostLinalgFuncOp(copyOp) || copyOp->getNumResults() ||
         copyOp->getNumOperands() != 2)
       return failure();
     // Padding, reassociation and pipeline metadata cannot be discarded.
@@ -1526,12 +1613,36 @@ struct FoldUBCopyToMaterializePattern : public OpRewritePattern<hivm::CopyOp> {
       return failure();
     Value dst = copyOp.getDst();
     auto srcTy = dyn_cast<RankedTensorType>(src.getType());
-    if (!srcTy || srcTy.getEncoding() || !hasExclusiveUBTarget(dst, copyOp))
+    SmallVector<Operation *> readAnchors;
+    if (!srcTy || srcTy.getEncoding() ||
+        !hasExclusiveUBTarget(dst, copyOp, &readAnchors))
       return failure();
     auto dstTy = cast<MemRefType>(dst.getType());
     if (srcTy.getShape() != dstTy.getShape() ||
         srcTy.getElementType() != dstTy.getElementType())
       return failure();
+
+    if (!readAnchors.empty()) {
+      // When post-write memref readers exist, require src to be a single-use
+      // tensor produced in the same block (no loop-carried or outer-block
+      // aliases) and disallow tensor ops between copyOp and the last read so
+      // bufferization cannot reuse dst in-place before memref readers run.
+      Operation *srcDef = src.getDefiningOp();
+      if (!src.hasOneUse() || !srcDef ||
+          srcDef->getBlock() != copyOp->getBlock())
+        return failure();
+      Operation *lastReadAnchor = readAnchors.front();
+      for (Operation *anchor : llvm::drop_begin(readAnchors))
+        if (lastReadAnchor->isBeforeInBlock(anchor))
+          lastReadAnchor = anchor;
+      for (Operation *cur = copyOp->getNextNode(); cur;
+           cur = cur->getNextNode()) {
+        if (containsTensorValue(cur))
+          return failure();
+        if (cur == lastReadAnchor)
+          break;
+      }
+    }
 
     rewriter.create<bufferization::MaterializeInDestinationOp>(
         copyOp.getLoc(), Type{}, src, dst, /*restrict=*/true,
@@ -1542,7 +1653,7 @@ struct FoldUBCopyToMaterializePattern : public OpRewritePattern<hivm::CopyOp> {
   }
 };
 
-static bool canFuseElementwise(Value value, Operation *consumer) {
+bool canFuseElementwise(Value value, Operation *consumer) {
   Operation *op = value.getDefiningOp();
   // Keep divisions, NaN-sensitive min/max and integer arithmetic in arith.
   if (!value.hasOneUse() ||
@@ -1566,17 +1677,17 @@ static bool canFuseElementwise(Value value, Operation *consumer) {
   return true;
 }
 
-/// Sink large constant `linalg.fill` ops hoisted into an outer block into the
-/// cold `scf.if` branch blocks where they are actually used. Without this,
-/// constant fills for empty-sequence or tail-masking branches remain live
-/// across hot loops and permanently pin large UB regions, inducing false
-/// MTE3->MTE2 buffer aliasing stalls during memory planning.
+/// Sink large constant `linalg.fill` ops from an enclosing block into the
+/// `scf.if` branch blocks in the same region that consume them (never crossing
+/// loop boundaries). Keeping these fills local to the branches that need them
+/// shortens their live range and avoids pinning large UB buffers across sibling
+/// control flow.
 struct SinkColdConstantFillPattern : public OpRewritePattern<linalg::FillOp> {
   using OpRewritePattern<linalg::FillOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(linalg::FillOp fillOp,
                                 PatternRewriter &rewriter) const override {
-    if (!fillOp->getParentOfType<func::FuncOp>())
+    if (!isPostLinalgFuncOp(fillOp))
       return failure();
     if (fillOp.getNumResults() != 1 || fillOp->use_empty())
       return failure();
@@ -1591,9 +1702,15 @@ struct SinkColdConstantFillPattern : public OpRewritePattern<linalg::FillOp> {
     if (!resTy || !resTy.hasStaticShape() || resTy.getEncoding() ||
         !resTy.getElementType().isIntOrFloat())
       return failure();
-    int64_t byteSize = resTy.getNumElements() *
-                       std::max<int64_t>(1, resTy.getElementTypeBitWidth() / 8);
-    if (byteSize < 1024)
+    int64_t elemBytes = static_cast<int64_t>(
+        llvm::divideCeil(resTy.getElementTypeBitWidth(), 8u));
+    int64_t numElems = 1;
+    for (int64_t dim : resTy.getShape()) {
+      if (dim == 0 || llvm::MulOverflow(numElems, dim, numElems))
+        return failure();
+    }
+    int64_t byteSize = 0;
+    if (llvm::MulOverflow(numElems, elemBytes, byteSize) || byteSize < 1024)
       return failure();
 
     Region *fillRegion = fillOp->getParentRegion();
@@ -1616,13 +1733,13 @@ struct SinkColdConstantFillPattern : public OpRewritePattern<linalg::FillOp> {
       }
       if (!cur || !targetBranchBlock)
         return failure();
-      if (!blockToUses.count(targetBranchBlock))
+      if (!blockToUses.count(targetBranchBlock)) {
+        if (uniqueBlocks.size() >= kMaxSunkFillClones)
+          return failure();
         uniqueBlocks.push_back(targetBranchBlock);
+      }
       blockToUses[targetBranchBlock].push_back(&use);
     }
-
-    if (uniqueBlocks.empty())
-      return failure();
 
     for (Block *branchBlock : uniqueBlocks) {
       rewriter.setInsertionPointToStart(branchBlock);
@@ -1652,8 +1769,8 @@ struct FuseElementwiseIntoMaterializePattern
 
   LogicalResult matchAndRewrite(bufferization::MaterializeInDestinationOp matOp,
                                 PatternRewriter &rewriter) const override {
-    if (!matOp->getParentOfType<func::FuncOp>() || matOp->getNumResults() ||
-        !matOp.getRestrict())
+    if (!isPostLinalgFuncOp(matOp) || matOp->getNumResults() ||
+        !matOp.getRestrict() || !matOp.getWritable())
       return failure();
     Value dst = matOp.getDest(), src = matOp.getSource();
     auto ty = dyn_cast<RankedTensorType>(src.getType());
@@ -1665,8 +1782,7 @@ struct FuseElementwiseIntoMaterializePattern
         !hasExclusiveUBTarget(dst, matOp))
       return failure();
     auto dstTy = cast<MemRefType>(dst.getType());
-    if (ty.getShape() != dstTy.getShape() ||
-        ty.getElementType() != dstTy.getElementType())
+    if (ty.getShape() != dstTy.getShape())
       return failure();
     Operation *dstDef = dst.getDefiningOp();
     if (dstDef->getBlock() == producer->getBlock() &&
@@ -1675,8 +1791,6 @@ struct FuseElementwiseIntoMaterializePattern
 
     SmallVector<Operation *, 2> candidates;
     if (auto ifOp = dyn_cast<scf::IfOp>(producer)) {
-      if (ifOp.getElseRegion().empty())
-        return failure();
       for (Operation *cur = producer->getNextNode(); cur != matOp;
            cur = cur->getNextNode())
         if (!isMemoryEffectFree(cur))
