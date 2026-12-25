@@ -35,8 +35,18 @@ def runtime_helpers(monkeypatch):
     return utils, testing
 
 
-def test_flagos_benchmark_uses_device_events_without_mspti(runtime_helpers, monkeypatch):
+@pytest.fixture
+def flagos_testing(runtime_helpers, monkeypatch):
     _, testing = runtime_helpers
+    device = SimpleNamespace()
+    torch = SimpleNamespace(_C=SimpleNamespace(_get_privateuse1_backend_name=lambda: "flagos"), flagos=device)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "torch_fl", SimpleNamespace(flagos=device, _build_accelerator=lambda: "ascend"))
+    return testing, device
+
+
+def test_flagos_benchmark_uses_device_events_without_mspti(flagos_testing):
+    testing, device = flagos_testing
     calls = []
 
     class Event:
@@ -53,19 +63,38 @@ def test_flagos_benchmark_uses_device_events_without_mspti(runtime_helpers, monk
         def elapsed_time(self, end):
             return 2.5
 
-    device = SimpleNamespace(Event=Event)
-    torch = SimpleNamespace(_C=SimpleNamespace(_get_privateuse1_backend_name=lambda: "flagos"),
-                            get_device_module=lambda name: device)
-    monkeypatch.setitem(sys.modules, "torch", torch)
+    device.Event = Event
     assert testing.do_bench_npu(lambda: calls.append("kernel"), warmup=1, active=2) == 2.5
     assert calls == ["kernel", "record", "kernel", "record", "record", "kernel", "record", "wait"]
     with pytest.raises(RuntimeError, match="require CANN profiling"):
         testing.do_bench_npu(lambda: None, keep_res=True)
 
 
+@pytest.mark.parametrize("monitor", ["missing", "failed", "available"])
+def test_flagos_autotune_preserves_kernel_filter(flagos_testing, monkeypatch, monitor):
+    testing, _ = flagos_testing
+    monkeypatch.setenv("TRITON_BENCH_METHOD", "npu")
+    funcs = [lambda: pytest.fail("Event timing cannot isolate a kernel")]
+
+    def bench(*args):
+        assert args[-1] == "target"
+        if monitor == "failed":
+            raise RuntimeError("MSPTI unavailable")
+        return 1.25
+
+    if monitor != "missing":
+        monkeypatch.setattr(testing, "KernelMonitor", object())
+        monkeypatch.setattr(testing, "do_bench_npu_mspti", bench)
+    if monitor == "available":
+        assert testing.do_bench_npu(funcs, target_kernel_name="target") == 1.25
+    else:
+        with pytest.raises(RuntimeError, match="require CANN profiling"):
+            testing.do_bench_npu(funcs, target_kernel_name="target")
+
+
 def test_explicit_flagos_requires_registered_device(runtime_helpers, monkeypatch):
     utils, _ = runtime_helpers
     monkeypatch.setenv("TRITON_BACKEND", "flagos")
     monkeypatch.delitem(sys.modules, "torch", raising=False)
-    with pytest.raises(RuntimeError, match="register torch.flagos"):
+    with pytest.raises(RuntimeError, match="Ascend Torch-FL"):
         utils.get_flagos_device_interface()

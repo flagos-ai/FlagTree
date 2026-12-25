@@ -397,7 +397,8 @@ def do_bench_npu(
     :type prof_dir: str, optional
     :param keep_res: Whether to keep the raw profiler result files (e.g., CSVs) after parsing. Defaults to False. If True, forces fallback to torch_npu.profiler.
     :type keep_res: bool, optional
-    :param target_kernel_name: Specific NPU kernel name to filter and benchmark. If None, benchmarks the entire function. If specified, returns the execution time of only that kernel. Defaults to None. Only used when falling back to torch_npu.profiler.
+    :param target_kernel_name: Specific NPU kernel to benchmark. If None, benchmarks the entire function.
+        FlagOS requires a profiler for kernel filtering because device events time the whole function.
     :type target_kernel_name: str, optional
     """
     import math
@@ -426,7 +427,7 @@ def do_bench_npu(
         except Exception:
             pass
     if need_fallback and device is not None:
-        if prof_dir is not None or keep_res or (target_kernel_name is not None and not use_autotune):
+        if prof_dir is not None or keep_res or target_kernel_name is not None:
             raise RuntimeError("FlagOS trace export and kernel filtering require CANN profiling")
         return _bench_flagos_events(device, funcs, warmup, active, clear_l2_cache)
     if need_fallback:
