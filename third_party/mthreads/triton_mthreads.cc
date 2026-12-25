@@ -545,23 +545,13 @@ bool moduleUsesMulhiHelper(const llvm::Module &module) {
   return false;
 }
 
-// llc tracks TCE commit groups per basic block (starting at 0 in every block):
-// a commit adds one group up to kMaxCommitGroups (llc rejects a fifth commit
-// while four remain unwaited: "Max commit group size is 3! Here found 4
-// groups."), tce.wait.group(N) requires more than N committed groups and leaves
-// N behind, and a commit must close at least one live TCE instruction.
-// sqmma.wait() drains the hardware SQMMA queue and clears uncommitted TCE
-// instructions, but does not pop llc's commit-group queue.
-//
-// wgmma_wait(N) only promises that at most N groups remain in flight, so:
-// - Dead explicit issues (one mma or a chain read only within itself) and empty
-//   commits are removed before llc can drop the mmas and reject an empty
-//   commit.
-// - When a fifth live commit would exceed llc's limit, the previous unwaited
-//   commit is erased so the two issues share one group; any subsequent nonzero
-//   wait must then drain fully rather than leave the coalesced issue in flight.
-// - Waits that cannot be expressed as a legal, sound tce.wait.group(N) fall
-//   back to the parameterless sqmma.wait().
+// llc tracks TCE commit groups per basic block (reset to 0 at block entry):
+// each commit requires a live TCE instruction and at most kMaxCommitGroups (4)
+// unwaited commits may coexist; wait.group(N) requires > N unwaited commits.
+// sqmma.wait() drains hardware execution and clears uncommitted TCE ops, but
+// does not pop llc's commit queue.  Remove dead issues/empty commits, coalesce
+// excess commits into the latest unwaited slot, and fall back to sqmma.wait()
+// whenever wait.group(N) would be rejected or leave a coalesced issue running.
 bool relaxTceWaitGroups(llvm::Module &module) {
   constexpr llvm::StringLiteral kCommit = "llvm.musa.tce.commit.group";
   constexpr llvm::StringLiteral kWait = "llvm.musa.tce.wait.group";
@@ -580,17 +570,10 @@ bool relaxTceWaitGroups(llvm::Module &module) {
     if (fn.isDeclaration())
       continue;
     for (llvm::BasicBlock &block : fn) {
-      // Matrix instructions of the issue the next commit closes.
       llvm::SmallVector<llvm::CallBase *, 4> issue;
-      // Commits currently unwaited in llc's per-block dependency graph
-      // (size <= kMaxCommitGroups).  sqmma.wait() drains hardware execution
-      // without popping this queue.
       llvm::SmallVector<llvm::CallBase *, 4> llcCommits;
       llvm::SmallVector<llvm::Instruction *, 8> erase;
-      // Number of distinct groups still in flight since the last full drain.
       unsigned outstanding = 0;
-      // True when excess commits were coalesced into the latest group, so a
-      // nonzero wait.group(N) could leave an older coalesced issue in flight.
       bool coalesced = false;
       for (llvm::Instruction &inst : block) {
         auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
@@ -599,18 +582,15 @@ bool relaxTceWaitGroups(llvm::Module &module) {
           continue;
         llvm::StringRef name = callee->getName();
         if (name == kSqmmaWait) {
-          // A full drain completes uncommitted mmas (such as tl.dot) so they
-          // cannot keep a later dead explicit issue alive, and resets the
-          // hardware in-flight count without popping llcCommits.
+          // Drains prior uncommitted mmas (e.g. tl.dot) without popping
+          // llcCommits.
           issue.clear();
           outstanding = 0;
           coalesced = false;
           continue;
         }
         if (name == kCommit) {
-          // A wide K issue is a chain of matrix instructions, so a link read
-          // only by the next link does not keep the issue alive: the chain is
-          // dead unless something outside it reads one of its results.
+          // Wide-K issues form a chain of mmas; dead unless read outside issue.
           bool dead = issue.empty() || llvm::all_of(issue, [&](auto *mma) {
                         return llvm::all_of(mma->users(), [&](auto *user) {
                           return llvm::is_contained(issue, user);
@@ -618,11 +598,9 @@ bool relaxTceWaitGroups(llvm::Module &module) {
                       });
           if (dead) {
             erase.push_back(call);
-            // Users come before their operands, so the chain unlinks itself.
+            // Reverse order unlinks chained mmas before erasing operands.
             erase.append(issue.rbegin(), issue.rend());
           } else if (llcCommits.size() == kMaxCommitGroups) {
-            // Merge into the latest unwaited commit slot so llc never sees
-            // more than kMaxCommitGroups groups in flight in one basic block.
             erase.push_back(llcCommits.back());
             llcCommits.back() = call;
             if (outstanding > 0)
@@ -637,7 +615,6 @@ bool relaxTceWaitGroups(llvm::Module &module) {
           continue;
         }
         if (name == kWait) {
-          // A group count llc cannot read is treated like one it rejects.
           auto *pendings =
               llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
           issue.clear();
@@ -659,8 +636,6 @@ bool relaxTceWaitGroups(llvm::Module &module) {
             sqmmaWaitFn = llvm::Function::Create(
                 type, llvm::GlobalValue::ExternalLinkage, kSqmmaWait, module);
           }
-          // The wait takes a group count and sqmma.wait does not, so the call
-          // is replaced rather than retargeted.
           llvm::CallInst::Create(sqmmaWaitFn, {}, "", call->getIterator())
               ->setDebugLoc(call->getDebugLoc());
           erase.push_back(call);

@@ -1566,7 +1566,6 @@ def _tle_sqmma_dot_then_dead_explicit_kernel(xa_ptr, ya_ptr, d_out, out, block_k
 
 @pytest.mark.parametrize("block_k", [64, 128])
 def test_mthreads_tle_sqmma_dead_explicit_issue_after_dot(block_k):
-    """A preceding tl.dot (and its sqmma.wait) must not keep a dead explicit commit alive."""
     compiled = compile_musa(
         _tle_sqmma_dot_then_dead_explicit_kernel,
         {"xa_ptr": "*fp16", "ya_ptr": "*fp16", "d_out": "*fp32", "out": "*fp32", "block_k": "constexpr"},
@@ -1610,7 +1609,6 @@ def _tle_sqmma_many_independent_issues_kernel(a_desc, b_desc, out, num_issues: t
 
 @pytest.mark.parametrize("num_issues", [4, 5, 8])
 def test_mthreads_tle_sqmma_coalesces_beyond_four_in_flight_groups(num_issues):
-    """More than 4 in-flight explicit issues coalesce commits so llc stays within its 4-group limit."""
     compiled = compile_musa(
         _tle_sqmma_many_independent_issues_kernel,
         {
@@ -1645,7 +1643,6 @@ def _tle_sqmma_coalesced_nonzero_wait_kernel(out):
 
 
 def test_mthreads_tle_sqmma_falls_back_for_nonzero_wait_after_coalescing():
-    """After coalescing issues 4 and 5 into group 4, a nonzero wait must drain instead of keeping wait(1)."""
     compiled = compile_musa(_tle_sqmma_coalesced_nonzero_wait_kernel, {"out": "*fp32"})
     llir = compiled.asm["llir"]
     assert compiled.asm["mubin"]
@@ -1689,7 +1686,6 @@ def _tle_sqmma_sliding_window_kernel(a_desc, b_desc, out, k_tiles: tl.constexpr,
 
 @pytest.mark.parametrize("pendings", [3, 4])
 def test_mthreads_tle_sqmma_sliding_window_pendings_limit(pendings):
-    """Sliding windows keep wait.group(3) at pendings=3 and fall back cleanly at pendings=4."""
     k_tiles = 6
     compiled = compile_musa(
         _tle_sqmma_sliding_window_kernel,
@@ -1730,7 +1726,6 @@ def _tle_sqmma_repeated_fallback_wait_kernel(out):
 
 
 def test_mthreads_tle_sqmma_repeated_fallback_waits_stay_within_commit_limit():
-    """sqmma.wait() does not pop llc's commit queue, so 5 repeated fallback waits must still stay <= 4 commits."""
     compiled = compile_musa(_tle_sqmma_repeated_fallback_wait_kernel, {"out": "*fp32"})
     llir = compiled.asm["llir"]
     assert compiled.asm["mubin"]
@@ -1803,7 +1798,7 @@ def test_mthreads_tle_sqmma_pending_groups_runtime_precision():
     torch.testing.assert_close(out.cpu(), expected, atol=1e-1, rtol=5e-2)
     # Every K tile has its own slot here, so only the generated sequence can
     # show that a wait is missing.  Slot reuse is covered by the promote
-    # mainloop test above.
+    # mainloop test below.
     calls = _tce_calls(kernel.asm["llir"])
     assert calls.count("commit.group()") == k_tiles
     assert calls.count("wait.group(i32 1)") == k_tiles - 1
