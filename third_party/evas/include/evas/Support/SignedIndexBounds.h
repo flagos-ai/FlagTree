@@ -240,6 +240,15 @@ class SignedIndexBounds {
       auto source = get(op->getOperand(0), depth + 1);
       return checked(source.lo, source.hi, type);
     }
+    if (isa<arith::TruncIOp>(op)) {
+      auto srcInt = dyn_cast<IntegerType>(element(op->getOperand(0).getType()));
+      auto dstInt = dyn_cast<IntegerType>(element(type));
+      if (!srcInt || !dstInt || !srcInt.isSignless() || !dstInt.isSignless() ||
+          srcInt.getWidth() > 64 || dstInt.getWidth() >= 64)
+        return full;
+      auto source = get(op->getOperand(0), depth + 1);
+      return checked(source.lo, source.hi, type);
+    }
     if (isa<arith::ExtUIOp, arith::IndexCastUIOp>(op)) {
       auto integer =
           dyn_cast<IntegerType>(element(op->getOperand(0).getType()));
@@ -266,6 +275,64 @@ class SignedIndexBounds {
     auto b = get(op->getOperand(1), depth + 1);
     if (isa<arith::AddIOp>(op))
       return checked(__int128(a.lo) + b.lo, __int128(a.hi) + b.hi, type);
+    auto stripSplatLike = [](Value v) {
+      while (Operation *def = v.getDefiningOp()) {
+        if (isa<triton::SplatOp, triton::BroadcastOp, triton::ExpandDimsOp,
+                triton::ReshapeOp, triton::TransOp>(def)) {
+          v = def->getOperand(0);
+          continue;
+        }
+        break;
+      }
+      return v;
+    };
+    auto matchBoundedAbsI32Divisor = [&](Value den, Value &matchedD64,
+                                         int64_t &dLo, int64_t &dHi) -> bool {
+      constexpr int64_t kMaxAbsI32 = int64_t(1) << 31;
+      Value base = stripSplatLike(den);
+      if (auto c = constant(base)) {
+        uint64_t u = static_cast<uint32_t>(*c);
+        if (u >= 1 && u <= static_cast<uint64_t>(kMaxAbsI32)) {
+          matchedD64 = Value();
+          dLo = static_cast<int64_t>(u);
+          dHi = static_cast<int64_t>(u);
+          return true;
+        }
+        return false;
+      }
+      auto trunc = base.getDefiningOp<arith::TruncIOp>();
+      if (!trunc || !trunc.getIn().getType().isSignlessInteger(64))
+        return false;
+      Value d64 = trunc.getIn();
+      auto db = get(d64, depth + 1);
+      if (db.lo >= 1 && db.hi <= kMaxAbsI32) {
+        matchedD64 = d64;
+        dLo = db.lo;
+        dHi = db.hi;
+        return true;
+      }
+      // Match |s| = select(s < 0, 0 - s, s) where s fits signed i32
+      // (the comparison may have been narrowed from extsi(s32) < 0 to s32 < 0).
+      // Because division by zero is UB, any valid divisor has 1 <= |s| <= 2^31.
+      if (auto sel = d64.getDefiningOp<arith::SelectOp>()) {
+        auto cmp = sel.getCondition().getDefiningOp<arith::CmpIOp>();
+        auto neg = sel.getTrueValue().getDefiningOp<arith::SubIOp>();
+        Value src = sel.getFalseValue();
+        Value narrowSrc;
+        if (auto ext = src.getDefiningOp<arith::ExtSIOp>())
+          narrowSrc = ext.getIn();
+        if (cmp && neg && cmp.getPredicate() == arith::CmpIPredicate::slt &&
+            (cmp.getLhs() == src || (narrowSrc && cmp.getLhs() == narrowSrc)) &&
+            constant(cmp.getRhs()) == 0 && constant(neg.getLhs()) == 0 &&
+            neg.getRhs() == src && get(src, depth + 1).fitsI32()) {
+          matchedD64 = d64;
+          dLo = 1;
+          dHi = kMaxAbsI32;
+          return true;
+        }
+      }
+      return false;
+    };
     if (isa<arith::SubIOp>(op)) {
       // Pointer legalization expands x % d to x - (x / d) * d so FLIR
       // cannot drop wrapping at tile boundaries. Preserve the remainder's
@@ -292,8 +359,94 @@ class SignedIndexBounds {
                                     __int128(*divisor) - 1);
           return checked(a.lo >= 0 ? 0 : -limit, a.hi <= 0 ? 0 : limit, type);
         }
+        // Preserve unsigned remainder bounds for sum - divui(sum, d) * d when
+        // 1 <= d <= 2^31: the exact remainder lies in [0, min(INT32_MAX, d-1)].
+        auto uQuotient = product.getLhs().getDefiningOp<arith::DivUIOp>();
+        Value uScale = product.getRhs();
+        if (!uQuotient) {
+          uQuotient = product.getRhs().getDefiningOp<arith::DivUIOp>();
+          uScale = product.getLhs();
+        }
+        Value matchedD64;
+        int64_t dLo = 0, dHi = 0;
+        if (integer && integer.isSignless() && integer.getWidth() == 32 &&
+            uQuotient && uQuotient.getLhs() == op->getOperand(0) &&
+            uQuotient.getRhs() == uScale &&
+            matchBoundedAbsI32Divisor(uScale, matchedD64, dLo, dHi)) {
+          return checked(0, std::min<int64_t>(INT32_MAX, dHi - 1), type);
+        }
       }
       return checked(__int128(a.lo) - b.hi, __int128(a.hi) - b.lo, type);
+    }
+    if (isa<arith::DivUIOp>(op)) {
+      auto integer = dyn_cast<IntegerType>(element(type));
+      if (!integer || !integer.isSignless() || integer.getWidth() > 32)
+        return full;
+      if (a.lo >= 0 && b.lo > 0)
+        return checked(a.lo / b.hi, a.hi / b.lo, type);
+      Value matchedD64;
+      int64_t dLo = 0, dHi = 0;
+      if (integer.getWidth() == 32 &&
+          matchBoundedAbsI32Divisor(op->getOperand(1), matchedD64, dLo, dHi)) {
+        auto tighten = [&](int64_t maxLane) -> SignedBounds {
+          int64_t hi = maxLane;
+          if (dLo >= 2)
+            hi = maxLane == 0 ? 0 : (maxLane - 1) / dLo + 1;
+          return checked(0, hi, type);
+        };
+        if (a.lo >= 0 && a.hi <= INT32_MAX)
+          return tighten(a.hi);
+        // Match remainder-shifted affine quotient:
+        //   divui(splat(trunci(base - (base / d) * d)) + lane,
+        //   splat(trunci(d)))
+        // Since 0 <= r0 < d <= 2^31 and 0 <= lane <= H <= INT32_MAX,
+        // r0 + lane < 2^32 (exact in u32) and floor((r0 + lane) / d) <= H.
+        if (auto sum = op->getOperand(0).getDefiningOp<arith::AddIOp>()) {
+          for (unsigned side = 0; side < 2; ++side) {
+            Value rSide = stripSplatLike(sum->getOperand(side));
+            Value laneSide = sum->getOperand(1 - side);
+            auto laneBounds = get(laneSide, depth + 1);
+            if (laneBounds.lo < 0 || laneBounds.hi > INT32_MAX)
+              continue;
+            auto rTrunc = rSide.getDefiningOp<arith::TruncIOp>();
+            if (!rTrunc || !rTrunc.getIn().getType().isSignlessInteger(64))
+              continue;
+            auto rSub = rTrunc.getIn().getDefiningOp<arith::SubIOp>();
+            if (!rSub)
+              continue;
+            auto rMul = rSub.getRhs().getDefiningOp<arith::MulIOp>();
+            if (!rMul)
+              continue;
+            auto rDiv = rMul.getLhs().getDefiningOp<arith::DivSIOp>();
+            Value rScale = rMul.getRhs();
+            if (!rDiv) {
+              rDiv = rMul.getRhs().getDefiningOp<arith::DivSIOp>();
+              rScale = rMul.getLhs();
+            }
+            if (!rDiv || rDiv.getLhs() != rSub.getLhs() ||
+                rDiv.getRhs() != rScale)
+              continue;
+            if (matchedD64 ? (rScale != matchedD64) : (constant(rScale) != dLo))
+              continue;
+            if (get(rSub.getLhs(), depth + 1).lo >= 0)
+              return tighten(laneBounds.hi);
+          }
+        }
+      }
+      return full;
+    }
+    if (isa<arith::RemUIOp>(op)) {
+      auto integer = dyn_cast<IntegerType>(element(type));
+      if (!integer || !integer.isSignless() || integer.getWidth() > 32)
+        return full;
+      Value matchedD64;
+      int64_t dLo = 0, dHi = 0;
+      if (integer.getWidth() == 32 &&
+          matchBoundedAbsI32Divisor(op->getOperand(1), matchedD64, dLo, dHi))
+        return checked(0, std::min<int64_t>(INT32_MAX, dHi - 1), type);
+      if (b.lo > 0)
+        return checked(0, b.hi - 1, type);
+      return full;
     }
     if (isa<arith::MulIOp>(op)) {
       __int128 products[] = {__int128(a.lo) * b.lo, __int128(a.lo) * b.hi,

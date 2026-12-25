@@ -35,14 +35,16 @@ namespace {
 Value createPlaceholder1DSourceTensor(ConversionPatternRewriter &rewriter,
                                       Location loc, Value basePtr,
                                       int64_t numElements, Type elemType,
-                                      bool writable) {
-  Value zeroIndex =
-      rewriter.create<arith::ConstantOp>(loc, rewriter.getIndexAttr(0));
+                                      bool writable,
+                                      Value baseOffset = Value()) {
+  if (!baseOffset)
+    baseOffset =
+        rewriter.create<arith::ConstantOp>(loc, rewriter.getIndexAttr(0));
   auto memrefType = MemRefType::get(
       {numElements}, elemType,
       StridedLayoutAttr::get(rewriter.getContext(), ShapedType::kDynamic, {1}));
   auto reinterpretOp = rewriter.create<memref::ReinterpretCastOp>(
-      loc, memrefType, basePtr, getAsOpFoldResult(zeroIndex),
+      loc, memrefType, basePtr, getAsOpFoldResult(baseOffset),
       ArrayRef<OpFoldResult>{rewriter.getIndexAttr(numElements)},
       ArrayRef<OpFoldResult>{rewriter.getIndexAttr(1)});
   auto tensorType = RankedTensorType::get({numElements}, elemType);
@@ -50,6 +52,52 @@ Value createPlaceholder1DSourceTensor(ConversionPatternRewriter &rewriter,
       .create<bufferization::ToTensorOp>(loc, tensorType, reinterpretOp,
                                          /*restrict=*/true, writable)
       .getResult();
+}
+
+struct PeeledPointerBase {
+  Value memrefPtr;
+  Value baseOffset;
+};
+
+// Peel scalar tt.addptr chains emitted by affine gather/scatter splitting into
+// a base unranked memref and a 64-bit index offset for memref.reinterpret_cast.
+PeeledPointerBase peelScalarAddPtrBase(ConversionPatternRewriter &rewriter,
+                                       Location loc, Value origPtr,
+                                       Value convertedPtr, Type elemType) {
+  Value cur = origPtr;
+  SmallVector<Value> offsets;
+  while (auto addptr = cur.getDefiningOp<triton::AddPtrOp>()) {
+    if (isa<ShapedType>(addptr.getType()))
+      break;
+    offsets.push_back(addptr.getOffset());
+    cur = addptr.getPtr();
+  }
+  if (offsets.empty())
+    return {convertedPtr, Value()};
+
+  Value rootMemref = rewriter
+                         .create<UnrealizedConversionCastOp>(
+                             loc, UnrankedMemRefType::get(elemType, 0), cur)
+                         .getResult(0);
+  Value totalOffset;
+  for (Value off : llvm::reverse(offsets)) {
+    Value idx;
+    if (off.getType().isIndex()) {
+      idx = off;
+    } else if (off.getType().isInteger(1)) {
+      Value neg = rewriter.create<arith::ConstantIndexOp>(loc, -1);
+      Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+      idx = rewriter.create<arith::SelectOp>(loc, off, neg, zero);
+    } else {
+      idx = rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(),
+                                                off);
+    }
+    totalOffset =
+        totalOffset
+            ? rewriter.create<arith::AddIOp>(loc, totalOffset, idx).getResult()
+            : idx;
+  }
+  return {rootMemref, totalOffset};
 }
 
 bool allStaticOffsetsZero(tts::MakeGatherScatterTensorPtrOp op) {
@@ -496,10 +544,12 @@ struct TensorGatherToKernelConverter
 
     // 1. memref<*xT> -> memref<1xT> -> tensor<1xT>
     auto elemType = getElementTypeOrSelf(result.getType());
+    auto peeled = peelScalarAddPtrBase(rewriter, loc, op.getPtr(),
+                                       adaptor.getPtr(), elemType);
     Value input =
-        createPlaceholder1DSourceTensor(rewriter, loc, adaptor.getPtr(),
+        createPlaceholder1DSourceTensor(rewriter, loc, peeled.memrefPtr,
                                         /*numElements=*/1, elemType,
-                                        /*writable=*/false);
+                                        /*writable=*/false, peeled.baseOffset);
 
     // 2. Reshape offset to 1D as required by EvoFC.
     offset = flattenTensor(rewriter, loc, offset);
@@ -613,9 +663,11 @@ struct TensorScatterToKernelConverter
 
     // 1. memref<*xT> -> memref<NxT> -> tensor<NxT>
     auto elemType = getElementTypeOrSelf(value.getType());
+    auto peeled = peelScalarAddPtrBase(rewriter, loc, op.getPtr(),
+                                       adaptor.getPtr(), elemType);
     Value input = createPlaceholder1DSourceTensor(
-        rewriter, loc, adaptor.getPtr(), valueType.getNumElements(), elemType,
-        /*writable=*/true);
+        rewriter, loc, peeled.memrefPtr, valueType.getNumElements(), elemType,
+        /*writable=*/true, peeled.baseOffset);
 
     // 2. Reshape offset/value to 1D as required by EvoFC.
     offset = flattenTensor(rewriter, loc, offset);
@@ -832,8 +884,27 @@ public:
         .add<TensorGatherToKernelConverter, TensorPointerLoadToKernelConverter>(
             typeConverter, patterns.getContext(), &maskCache);
 
-    if (failed(applyPartialConversion(moduleOp, target, std::move(patterns))))
+    if (failed(applyPartialConversion(moduleOp, target, std::move(patterns)))) {
       signalPassFailure();
+      return;
+    }
+
+    // Remove scalar tt.addptr chains peeled into memref.reinterpret_cast
+    // offsets (and any dead conversion casts) before TritonPtrToMemref.
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      SmallVector<Operation *> dead;
+      moduleOp.walk([&](Operation *op) {
+        if (isa<triton::AddPtrOp, UnrealizedConversionCastOp>(op) &&
+            op->use_empty())
+          dead.push_back(op);
+      });
+      for (Operation *op : dead) {
+        op->erase();
+        changed = true;
+      }
+    }
   }
 };
 static PassRegistration<LowerUnstructuredMemoryPass> registration;
