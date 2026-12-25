@@ -1413,6 +1413,9 @@ class MUSABackend(BaseBackend):
 
         # Optimize with FlagCX definitions available for inlining.
         MUSABackend._optimize_llir_module(llvm_mod, metadata, capability)
+        # Explicit SQMMA emits TCE commit/wait groups. Their final shape is
+        # only known here, after the optimizer has settled the basic blocks.
+        mthreads.relax_tce_wait_groups(llvm_mod)
         metadata["readonly_register_fence_count"] = (mthreads.lower_dead_tied_register_fences(llvm_mod)
                                                      if options.lower_dead_tied_register_fences else 0)
         if options.canonicalize_lane_shuffles:

@@ -16,6 +16,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/IRBuilder.h"
@@ -401,13 +402,20 @@ unsigned lowerMp31Fp32Adds(llvm::Module &module) {
       for (auto &inst : bb) {
         if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
           auto *callee = call->getCalledFunction();
-          if (callee && callee->getName().starts_with("llvm.musa.sqmma.")) {
+          if (callee) {
             auto name = callee->getName();
-            if (name == "llvm.musa.sqmma.wait")
+            if (name == "llvm.musa.sqmma.wait") {
               pending = false;
-            else if (name.ends_with(".mma"))
+            } else if (name == "llvm.musa.tce.wait.group") {
+              auto *pendings =
+                  llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+              if (pendings && pendings->isZero())
+                pending = false;
+            } else if (name.starts_with("llvm.musa.sqmma.") &&
+                       name.ends_with(".mma")) {
               pending = name.starts_with("llvm.musa.sqmma.e4m3.") ||
                         name.starts_with("llvm.musa.sqmma.e5m2.");
+            }
           }
         }
         auto *add = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
@@ -535,6 +543,141 @@ bool moduleUsesMulhiHelper(const llvm::Module &module) {
     }
   }
   return false;
+}
+
+// llc tracks TCE commit groups per basic block (starting at 0 in every block):
+// a commit adds one group up to kMaxCommitGroups (llc rejects a fifth commit
+// while four remain unwaited: "Max commit group size is 3! Here found 4
+// groups."), tce.wait.group(N) requires more than N committed groups and leaves
+// N behind, and a commit must close at least one live TCE instruction.
+// sqmma.wait() drains the hardware SQMMA queue and clears uncommitted TCE
+// instructions, but does not pop llc's commit-group queue.
+//
+// wgmma_wait(N) only promises that at most N groups remain in flight, so:
+// - Dead explicit issues (one mma or a chain read only within itself) and empty
+//   commits are removed before llc can drop the mmas and reject an empty
+//   commit.
+// - When a fifth live commit would exceed llc's limit, the previous unwaited
+//   commit is erased so the two issues share one group; any subsequent nonzero
+//   wait must then drain fully rather than leave the coalesced issue in flight.
+// - Waits that cannot be expressed as a legal, sound tce.wait.group(N) fall
+//   back to the parameterless sqmma.wait().
+bool relaxTceWaitGroups(llvm::Module &module) {
+  constexpr llvm::StringLiteral kCommit = "llvm.musa.tce.commit.group";
+  constexpr llvm::StringLiteral kWait = "llvm.musa.tce.wait.group";
+  constexpr llvm::StringLiteral kSqmmaPrefix = "llvm.musa.sqmma.";
+  constexpr llvm::StringLiteral kSqmmaWait = "llvm.musa.sqmma.wait";
+  constexpr unsigned kMaxCommitGroups = 4;
+
+  llvm::Function *commitFn = module.getFunction(kCommit);
+  llvm::Function *waitFn = module.getFunction(kWait);
+  if (!commitFn && !waitFn)
+    return false;
+
+  llvm::Function *sqmmaWaitFn = module.getFunction(kSqmmaWait);
+  bool changed = false;
+  for (llvm::Function &fn : module) {
+    if (fn.isDeclaration())
+      continue;
+    for (llvm::BasicBlock &block : fn) {
+      // Matrix instructions of the issue the next commit closes.
+      llvm::SmallVector<llvm::CallBase *, 4> issue;
+      // Commits currently unwaited in llc's per-block dependency graph
+      // (size <= kMaxCommitGroups).  sqmma.wait() drains hardware execution
+      // without popping this queue.
+      llvm::SmallVector<llvm::CallBase *, 4> llcCommits;
+      llvm::SmallVector<llvm::Instruction *, 8> erase;
+      // Number of distinct groups still in flight since the last full drain.
+      unsigned outstanding = 0;
+      // True when excess commits were coalesced into the latest group, so a
+      // nonzero wait.group(N) could leave an older coalesced issue in flight.
+      bool coalesced = false;
+      for (llvm::Instruction &inst : block) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        llvm::Function *callee = call ? call->getCalledFunction() : nullptr;
+        if (!callee)
+          continue;
+        llvm::StringRef name = callee->getName();
+        if (name == kSqmmaWait) {
+          // A full drain completes uncommitted mmas (such as tl.dot) so they
+          // cannot keep a later dead explicit issue alive, and resets the
+          // hardware in-flight count without popping llcCommits.
+          issue.clear();
+          outstanding = 0;
+          coalesced = false;
+          continue;
+        }
+        if (name == kCommit) {
+          // A wide K issue is a chain of matrix instructions, so a link read
+          // only by the next link does not keep the issue alive: the chain is
+          // dead unless something outside it reads one of its results.
+          bool dead = issue.empty() || llvm::all_of(issue, [&](auto *mma) {
+                        return llvm::all_of(mma->users(), [&](auto *user) {
+                          return llvm::is_contained(issue, user);
+                        });
+                      });
+          if (dead) {
+            erase.push_back(call);
+            // Users come before their operands, so the chain unlinks itself.
+            erase.append(issue.rbegin(), issue.rend());
+          } else if (llcCommits.size() == kMaxCommitGroups) {
+            // Merge into the latest unwaited commit slot so llc never sees
+            // more than kMaxCommitGroups groups in flight in one basic block.
+            erase.push_back(llcCommits.back());
+            llcCommits.back() = call;
+            if (outstanding > 0)
+              coalesced = true;
+            else
+              outstanding = 1;
+          } else {
+            llcCommits.push_back(call);
+            ++outstanding;
+          }
+          issue.clear();
+          continue;
+        }
+        if (name == kWait) {
+          // A group count llc cannot read is treated like one it rejects.
+          auto *pendings =
+              llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+          issue.clear();
+          if (pendings && outstanding > pendings->getZExtValue() &&
+              (!coalesced || pendings->isZero())) {
+            unsigned keep = static_cast<unsigned>(pendings->getZExtValue());
+            if (keep == 0) {
+              llcCommits.clear();
+              coalesced = false;
+            } else {
+              llcCommits.erase(llcCommits.begin(), llcCommits.end() - keep);
+            }
+            outstanding = keep;
+            continue;
+          }
+          if (!sqmmaWaitFn) {
+            auto *type = llvm::FunctionType::get(
+                llvm::Type::getVoidTy(module.getContext()), false);
+            sqmmaWaitFn = llvm::Function::Create(
+                type, llvm::GlobalValue::ExternalLinkage, kSqmmaWait, module);
+          }
+          // The wait takes a group count and sqmma.wait does not, so the call
+          // is replaced rather than retargeted.
+          llvm::CallInst::Create(sqmmaWaitFn, {}, "", call->getIterator())
+              ->setDebugLoc(call->getDebugLoc());
+          erase.push_back(call);
+          outstanding = 0;
+          coalesced = false;
+          changed = true;
+          continue;
+        }
+        if (name.starts_with(kSqmmaPrefix) && name.ends_with(".mma"))
+          issue.push_back(call);
+      }
+      for (llvm::Instruction *inst : erase)
+        inst->eraseFromParent();
+      changed |= !erase.empty();
+    }
+  }
+  return changed;
 }
 
 constexpr llvm::StringLiteral kTMETailDivisibilityAttr =
@@ -795,4 +938,6 @@ void init_triton_mthreads(py::module &&m) {
   m.def("lower_mp31_fp32_adds", &lowerMp31Fp32Adds);
   m.def("module_uses_mulhi_helper",
         [](llvm::Module &module) { return moduleUsesMulhiHelper(module); });
+  m.def("relax_tce_wait_groups",
+        [](llvm::Module &module) { return relaxTceWaitGroups(module); });
 }
