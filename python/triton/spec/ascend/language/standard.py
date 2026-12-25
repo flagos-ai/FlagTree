@@ -189,13 +189,16 @@ def max(input, axis=None, return_indices=False, return_indices_tie_break_left=Tr
         if core.constexpr(input.dtype.primitive_bitwidth) < core.constexpr(32):
             if core.constexpr(input.dtype.is_floating()):
                 input = input.to(core.float32)
+            elif core.constexpr(input.dtype == core.uint16):
+                # BiShengIR lacks uint16 maxui reductions; bias into signed int16
+                # to preserve unsigned ordering without widening UB footprint.
+                bias = core.cast(-32768, core.int16)
+                biased = input.to(core.int16, bitcast=True) ^ bias
+                reduced = core.reduce(biased, axis, _elementwise_max, keep_dims=keep_dims)
+                return (reduced ^ bias).to(core.uint16, bitcast=True)
             else:
+                # Keep narrow integers in their original width to reduce UB pressure.
                 assert input.dtype.is_int(), "Expecting input to be integer type"
-                # FIXME: Skip int8/int16 -> int32 promotion on Ascend.
-                # Converting small integer types (e.g., int8) to int32 consumes excessive UB (Unified Buffer) memory,
-                # which can lead to "UB overflow" errors during kernel execution.
-                # Therefore, we keep the original narrow integer type and rely on backend support.
-                pass  # Do not promote to int32
         if not propagate_nan:
             return core.reduce(input, axis, _elementwise_max, keep_dims=keep_dims)
         else:
@@ -255,13 +258,16 @@ def min(input, axis=None, return_indices=False, return_indices_tie_break_left=Tr
         if core.constexpr(input.dtype.primitive_bitwidth) < 32:
             if core.constexpr(input.dtype.is_floating()):
                 input = input.to(core.float32)
+            elif core.constexpr(input.dtype == core.uint16):
+                # BiShengIR lacks uint16 minui reductions; bias into signed int16
+                # to preserve unsigned ordering without widening UB footprint.
+                bias = core.cast(-32768, core.int16)
+                biased = input.to(core.int16, bitcast=True) ^ bias
+                reduced = core.reduce(biased, axis, _elementwise_min, keep_dims=keep_dims)
+                return (reduced ^ bias).to(core.uint16, bitcast=True)
             else:
+                # Keep narrow integers in their original width to reduce UB pressure.
                 assert input.dtype.is_int(), "Expecting input to be integer type"
-                # FIXME: Skip int8/int16 -> int32 promotion on Ascend.
-                # Converting small integer types (e.g., int8) to int32 consumes excessive UB (Unified Buffer) memory,
-                # which can lead to "UB overflow" errors during kernel execution.
-                # Therefore, we keep the original narrow integer type and rely on backend support.
-                pass  # Do not promote to int32
         return core.reduce(input, axis, _elementwise_min, keep_dims=keep_dims)
 
 
@@ -300,20 +306,12 @@ def _pick_sum_dtype(in_dtype, dtype):
 @jit
 @core._add_reduction_docstr("sum", dtype_arg="dtype")
 def sum(input, axis=None, keep_dims=False, dtype: core.constexpr = None):
-    # Pick a default dtype for the reduction if one was not specified.
-    out_dtype: core.constexpr = _pick_sum_dtype(input.dtype, dtype)
-
-    # Triton Ascend keeps the native width for integer reductions instead of
-    # promoting to 32 bits the way the community implementation does. i1 is the
-    # one width that cannot carry a sum: `a + b` on i1 is a 1-bit add, which is
-    # a logical or, so any non-zero number of set lanes saturates to 1 instead
-    # of being counted. Promote it so reducing a mask yields the count. int32
-    # rather than the community's uint32 keeps unsigned types out of the
-    # backend.
-    out_dtype = core.int32 if input.dtype.is_int1() else None
-
-    if out_dtype is not None:
-        input = input.to(out_dtype)
+    # Ascend keeps the input width by default to limit UB use. An i1
+    # reduction must count set lanes, so its default accumulator is int32.
+    if dtype is not None:
+        input = input.to(dtype)
+    elif input.dtype.is_int1():
+        input = input.to(core.int32)
     return core.reduce(input, axis, _sum_combine, keep_dims=keep_dims)
 
 

@@ -65,7 +65,8 @@ def device_runtime(monkeypatch):
                             _check_cxx11_abi=None, convert_sigtype_to_int=None,
                             _is_auto_map_parallel_blocks_enabled=None, get_ascend_arch_from_env=lambda: None,
                             is_ffts_supported=None, force_disable_ffts=None, get_backend_func=get_backend_func,
-                            get_backend_policy=None, is_taskqueue_enabled=None)
+                            get_backend_policy=None, is_taskqueue_enabled=None, is_ascend_910b_arch=None,
+                            is_ascend_950_arch=None)
     monkeypatch.setitem(sys.modules, "triton.backends.ascend.utils", utils)
     driver = load_module(monkeypatch, "_ascend_metadata_driver", BACKEND / "driver.py")
     runtime = object.__new__(driver.NPUUtils)
@@ -126,6 +127,7 @@ def test_runtime_parameters_follow_the_current_device(device_runtime, monkeypatc
     dtypes = ("float32", "float64", "float16", "bfloat16", "int32", "int64", "int16", "int8", "uint8", "bool",
               "complex32", "complex64", "complex128")
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(dtype=str, **{dtype: dtype for dtype in dtypes}))
+    load_module(monkeypatch, "triton.backends.ascend.backend_register", BACKEND / "backend_register.py")
     params = load_module(monkeypatch, "_ascend_metadata_runtime", BACKEND / "runtime/utils.py")
     assert (params.device, params.num_cube_core, params.num_vector_core, params.ub_size_in_kbytes) == (0, 12, 24, 192)
     native.current = 1

@@ -30,6 +30,62 @@ TLE_PRIMITIVES = frozenset({
     "dsa.extract_element",
     "dsa.subview",
     "dsa.workspace",
+
+    # Tensor views
+    "make_partition_view",
+    "make_strided_view",
+    "make_gather_scatter_view",
+    "tile_load",
+    "tile_store",
+
+    # CommonIR
+    "dsa.tile_alloc",
+    "dsa.tile_copy",
+    "dsa.tile_subview",
+    "dsa.tile_to_tensor",
+    "dsa.tile_set_flag",
+    "dsa.tile_wait_flag",
+    "dsa.tile_pipe_barrier",
+    "dsa.tile_gm_offset",
+    "dsa.tile_cube_launch",
+    "dsa.tile_cube_wait",
+
+    # Raw
+    "raw.call",
+
+    # Ascend DSA
+    "dsa.ascend.sub_vec_id",
+    "dsa.ascend.sub_vec_num",
+    "dsa.ascend.sync_block_set",
+    "dsa.ascend.sync_block_wait",
+    "dsa.ascend.sync_block_all",
+    "dsa.ascend.compile_hint",
+    "dsa.ascend.raw",
+    "dsa.ascend.rint",
+    "dsa.ascend.multibuffer",
+    "dsa.ascend.pipe_scheduler",
+    "dsa.ascend.run_pipe",
+
+    # Distributed
+    "init_communicator",
+    "create_dist_tensor",
+    "cleanup_communicator",
+    "MeshConfig",
+    "device_mesh",
+    "remote",
+    "shard_id",
+    "distributed_barrier",
+    "signal",
+    "signal_wait",
+    "n_pes",
+    "get_local_rank",
+    "get_global_rank",
+    "shmem_fence",
+    "dsa.ascend.swizzle2d_Nz",
+    "dsa.ascend.gemm_swizzle2d_Nz",
+    "dsa.ascend.consume_token",
+    "dsa.ascend.shmem_put_nbi",
+    "dsa.ascend.shmem_get_nbi",
 })
 
 __all__ = ["TLE_PRIMITIVES"]

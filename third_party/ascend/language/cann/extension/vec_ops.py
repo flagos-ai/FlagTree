@@ -10,6 +10,7 @@ from triton.language import semantic, core, standard
 from triton.language.core import (_unwrap_if_constexpr, _tensor_member_fn, _unwrap_iterable, builtin, constexpr, dtype,
                                   tensor, check_bit_width, _unwrap_if_constexpr, range)
 
+from triton.backends.ascend.utils import is_ascend_910b_arch
 from . import is_compile_on_910_95
 from .aux_ops import compile_hint_impl
 
@@ -296,14 +297,15 @@ def sort(ptr, dim=-1, descending=False, _semantic=None):
     """
 
     def sort_impl(ptr: tensor, dim: int, descending, builder: ir.builder):
-        allowed_types = {
-            tl.int8, tl.int16, tl.bfloat16, tl.float16, tl.float32, tl.int32, tl.int64, tl.float8e4nv, tl.float8e5
-        }
+        on_910b = is_ascend_910b_arch(builder.options.arch)
+        allowed_types = {tl.int8, tl.int16, tl.bfloat16, tl.float16, tl.float32, tl.int32, tl.int64}
+        if not on_910b:
+            allowed_types.update({tl.float8e4nv, tl.float8e5})
         base_ty = ptr.type.scalar if hasattr(ptr.type, "scalar") else ptr.type
         if base_ty not in allowed_types:
-            raise TypeError(
-                f"ascend.sort only supports int8, int16, bfloat16, float16, float32, int32, int64, float8e4nv, float8e5"
-                f"but got {ptr.type}")
+            supported_str = ("int8, int16, bfloat16, float16, float32, int32, int64" if on_910b else
+                             "int8, int16, bfloat16, float16, float32, int32, int64, float8e4nv, float8e5")
+            raise TypeError(f"ascend.sort only supports {supported_str}, but got {ptr.type}")
 
         shape = getattr(ptr, "shape", None)
         if shape is None or shape == ():
@@ -362,6 +364,12 @@ def sort(ptr, dim=-1, descending=False, _semantic=None):
     return ret
 
 
+def _use_910_95_hw_saturate(_semantic) -> bool:
+    from triton.runtime.interpreter import InterpreterBuilder
+    return (is_compile_on_910_95 and not isinstance(_semantic.builder, InterpreterBuilder)
+            and not is_ascend_910b_arch(_semantic.builder.options.arch))
+
+
 def ascend_cast_impl(input: tensor, dst_ty: dtype, _semantic=None, fp_downcast_rounding: Optional[str] = None,
                      overflow_mode: Optional[str] = None) -> tensor:
     src_ty = input.type
@@ -381,6 +389,7 @@ def ascend_cast_impl(input: tensor, dst_ty: dtype, _semantic=None, fp_downcast_r
 
     # For fp downcasting default rounding mode should be RTNE, for all other conversions it should
     # not be set
+    fp_downcast_rounding_str = fp_downcast_rounding
     fp_downcast_rounding = _semantic._str_to_rounding_mode(fp_downcast_rounding)
     use_custom_rounding = False
     if dst_sca_ty.is_floating() and src_sca_ty.is_floating(
@@ -391,7 +400,7 @@ def ascend_cast_impl(input: tensor, dst_ty: dtype, _semantic=None, fp_downcast_r
         if fp_downcast_rounding is not None:
             raise ValueError("fp_downcast_rounding should be set only for truncating fp conversions. "
                              "Source scalar type is " + str(src_sca_ty) + " and destination type is " + str(dst_sca_ty))
-    if not is_compile_on_910_95:
+    if is_ascend_910b_arch(_semantic.builder.options.arch):
         if (src_sca_ty.is_fp8() or dst_sca_ty.is_fp8()) or (src_sca_ty.is_fp64() or dst_sca_ty.is_fp64()):
             raise ValueError("[fp8, fp64] is unsupported on Ascend for now."
                              "Source scalar type is " + str(src_sca_ty) + " and destination type is " + str(dst_sca_ty))
@@ -412,7 +421,8 @@ def ascend_cast_impl(input: tensor, dst_ty: dtype, _semantic=None, fp_downcast_r
     # bf16 <=> (not fp32)
     if (src_sca_ty.is_fp16() and not dst_sca_ty.is_fp32()) or \
        (src_sca_ty.is_bf16() and not dst_sca_ty.is_fp32()):
-        return ascend_cast_impl(ascend_cast_impl(input, tl.float32, _semantic), dst_sca_ty, _semantic)
+        return ascend_cast_impl(ascend_cast_impl(input, tl.float32, _semantic), dst_sca_ty, _semantic,
+                                fp_downcast_rounding_str, overflow_mode)
 
     # Standard floating types' casting: truncation
     #   fp64 => fp32, fp16, bf16
@@ -434,27 +444,18 @@ def ascend_cast_impl(input: tensor, dst_ty: dtype, _semantic=None, fp_downcast_r
         return tensor(_semantic.builder.create_fp_ext(input.handle, dst_ty.to_ir(_semantic.builder)), dst_ty)
 
     # Casting between integer types
-    if src_sca_ty.is_int() and dst_sca_ty.is_int() and \
-       (src_sca_ty.int_bitwidth != dst_sca_ty.int_bitwidth or src_sca_ty.int_signedness != dst_sca_ty.int_signedness):
-        sign_extend = src_sca_ty.is_int_signed() and not src_sca_ty.is_bool()
-        if dst_sca_ty.is_bool():
-            ty = input.dtype.to_ir(_semantic.builder)
-            _0 = tensor(_semantic.builder.get_null_value(ty), input.dtype)
-            return _semantic.not_equal(input, _0)
-        elif overflow_mode == "saturate" and \
-             (src_sca_ty.is_int_unsigned() or dst_sca_ty.is_int_unsigned()) and \
-             src_sca_ty.int_bitwidth >= dst_sca_ty.int_bitwidth:
-            if is_compile_on_910_95:
-                result = tensor(
-                    _semantic.builder.create_int_cast(input.handle, dst_ty.to_ir(_semantic.builder), sign_extend),
-                    dst_ty)
-                compile_hint_impl(result, "saturate_src_unsigned", src_sca_ty.is_int_unsigned(), _semantic.builder)
-                compile_hint_impl(result, "saturate_dst_unsigned", dst_sca_ty.is_int_unsigned(), _semantic.builder)
-                return result
-            else:
-                return ascend_cast_impl(ascend_cast_impl(input, tl.float32, _semantic), dst_sca_ty, _semantic)
-        return tensor(_semantic.builder.create_int_cast(input.handle, dst_ty.to_ir(_semantic.builder), sign_extend),
-                      dst_ty)
+    if src_sca_ty.is_int() and dst_sca_ty.is_int():
+        if (_use_910_95_hw_saturate(_semantic) and overflow_mode == "saturate" and not dst_sca_ty.is_bool()
+                and (src_sca_ty.is_int_unsigned() or dst_sca_ty.is_int_unsigned())
+                and src_sca_ty.int_bitwidth >= dst_sca_ty.int_bitwidth):
+            result = tensor(
+                _semantic.builder.create_int_cast(input.handle, dst_ty.to_ir(_semantic.builder),
+                                                  src_sca_ty.is_int_signed()), dst_ty)
+            compile_hint_impl(result, "saturate_src_unsigned", src_sca_ty.is_int_unsigned(), _semantic.builder)
+            compile_hint_impl(result, "saturate_dst_unsigned", dst_sca_ty.is_int_unsigned(), _semantic.builder)
+            compile_hint_impl(result, "overflow_mode", constexpr("saturate"), _semantic.builder)
+            return result
+        return _semantic.cast(input, dst_ty, overflow_mode=overflow_mode)
 
     # Casting standard floating types to integer types
     if src_sca_ty.is_standard_floating() and dst_sca_ty.is_int():
@@ -524,13 +525,15 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
         bitcast = bitcast.value
     if bitcast:
         return _semantic.bitcast(input, dtype)
+    overflow_mode = _unwrap_if_constexpr(overflow_mode)
+    if not _use_910_95_hw_saturate(_semantic):
+        return core.cast(input, dtype, fp_downcast_rounding, overflow_mode=overflow_mode, _semantic=_semantic)
     ret = ascend_cast_impl(input, dtype, _semantic, fp_downcast_rounding, overflow_mode)
     if overflow_mode is not None:
         if overflow_mode in overflow_modes:
-            from triton.runtime.interpreter import InterpreterBuilder
-            if isinstance(_semantic.builder, InterpreterBuilder):
-                overflow_mode = constexpr(overflow_mode)
-            compile_hint_impl(ret, "overflow_mode", overflow_mode, _semantic.builder)
+            if input.dtype.is_int() and ret.dtype.is_int():
+                return ret
+            compile_hint_impl(ret, "overflow_mode", constexpr(overflow_mode), _semantic.builder)
         else:
             raise ValueError(f"Unknown overflow_mode:{overflow_mode} is found.")
     return ret

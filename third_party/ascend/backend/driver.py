@@ -38,7 +38,8 @@ from triton.backends.compiler import GPUTarget
 from triton.backends.ascend.utils import (_precompile_npu_hash, _precompile_npu_ext, _build_npu_ext, _check_cxx11_abi,
                                           convert_sigtype_to_int, _is_auto_map_parallel_blocks_enabled,
                                           get_ascend_arch_from_env, is_ffts_supported, force_disable_ffts,
-                                          get_backend_func, get_backend_policy, is_taskqueue_enabled)
+                                          get_backend_func, get_backend_policy, is_taskqueue_enabled,
+                                          is_ascend_910b_arch, is_ascend_950_arch)
 
 
 class NPUUtils(object):
@@ -158,7 +159,19 @@ class NPULauncher(object):
         self.compile_only = os.getenv("TRITON_COMPILE_ONLY", 'false').lower() in ('true', '1')
         self.enable_msprof_register_tensor = os.getenv("TRITON_REGISTER_TENSOR_MSPROF",
                                                        'false').lower() in ('true', '1')
-        debug_mode = metadata.debug
+        self.metadata = metadata  # FlagPrism
+        self.mix_mode = metadata.mix_mode
+        self.shared = metadata.shared
+        if self.compile_only:
+            return
+        # CompiledKernel constructs the launcher before registering the binary.
+        from triton.runtime import driver
+        compiled = metadata.arch or metadata.target.arch
+        physical = driver.active.utils.get_arch()
+        if compiled and physical and compiled != physical and (
+                is_ascend_950_arch(compiled) != is_ascend_950_arch(physical)
+                or is_ascend_910b_arch(compiled) != is_ascend_910b_arch(physical)):
+            raise RuntimeError(f"Cannot launch a kernel compiled for {compiled} on {physical}")
         header_src = generate_npu_header_src()
         constants = src.constants if hasattr(src, "constants") else dict()
         cst_key = lambda i: src.fn.arg_names.index(i) if isinstance(i, str) else i
@@ -166,11 +179,6 @@ class NPULauncher(object):
         signature = {cst_key(key): value for key, value in src.signature.items()}
         wrapper_src = make_launcher(constants, signature, metadata)
         so_launcher_path = make_npu_launcher_stub(header_src, wrapper_src, metadata.debug)
-        self.metadata = metadata  # FlagPrism
-        # setup for remote run
-        # TODO: use a var to pack all vars required to run on a remote machine
-        self.mix_mode = metadata.mix_mode
-        self.shared = metadata.shared
         # initialize launcher
         import importlib.util
         spec = importlib.util.spec_from_file_location("__triton_launcher", so_launcher_path)
@@ -394,7 +402,7 @@ def extract_device_print_code_from_cann():
 
         # remove [aicore] functions
         aicore_positions = []
-        for m in re.finditer('\[aicore\]', code):
+        for m in re.finditer(r'\[aicore\]', code):
             aicore_positions.append(m.start())
 
         def find_aicore_function_span(src, pos):
@@ -621,7 +629,11 @@ def make_launcher(constants, signature, metadata):
     grid_info = {'X': 'i32', 'Y': 'i32', 'Z': 'i32'}
     # TODO: automatically check if gather load ops are used.
 
-    arch = get_ascend_arch_from_env()
+    try:
+        arch = metadata.arch
+    except AttributeError:
+        arch = None
+    arch = arch or get_ascend_arch_from_env()
     target_support_ffts = is_ffts_supported(arch) and (not force_disable_ffts())
     enable_device_print = os.getenv("TRITON_DEVICE_PRINT", 'false').lower() in ('true', '1')
     enable_taskqueue = is_taskqueue_enabled()
@@ -809,7 +821,7 @@ extern "C" {
       int dataTypes[MSPROF_GE_TENSOR_DATA_NUM];
       if (tensorShapes.size() > 0) {{
         {LINE_CHANGE_CHAR.join(
-          f'dataTypes[{i}] = {convert_sigtype_to_int(ty[1:])};'
+          f'dataTypes[{i}] = {convert_sigtype_to_int(ty[1:], arch)};'
           for i, ty in signature.items()
           if ty.startswith("*") and i < 5
         )}
@@ -843,6 +855,14 @@ extern "C" {
     }}
 """
 
+    def check_status(operation):
+        if enable_taskqueue:
+            return 'if (ret != RT_ERROR_NONE) return ret;'
+        return f'''if (ret != RT_ERROR_NONE) {{
+      PyErr_SetString(PyExc_RuntimeError, ("{operation} failed with status " + std::to_string(ret)).c_str());
+      return;
+    }}'''
+
     cpp_kernel_launch = f"""
     ret = rtKernelLaunch(func, blockNum, static_cast<void*>(&args), sizeof(args), NULL, stream);
 """
@@ -855,6 +875,13 @@ extern "C" {
     cfgInfo.localMemorySize = {metadata.shared_mem_dynamic_size};
     ret = rtKernelLaunchWithFlagV2(func, blockNum, &argsInfo, NULL, stream, 0, &cfgInfo);
 """
+
+    cpp_finish_launch = "return ret;"
+    if not enable_taskqueue:
+        launch_api = "rtKernelLaunchWithFlagV2" if compile_on_910_95 and enable_simt else "rtKernelLaunch"
+        cpp_finish_launch = f"""{check_status(launch_api)}
+    ret = rtStreamSynchronize(stream);
+    {check_status("rtStreamSynchronize")}"""
 
     precompile_headers = f"""
 #include "precompiled.h"
@@ -905,10 +932,9 @@ static void _launch(const char* kernelName, const void* func, rtStream_t stream,
     uint32_t mixBlockNumRation = {mix_block_dim_ratio};
     uint32_t nodeBasicBlockDim = (mixBlockNumRation << 16) + blockNum;
 
-    {'cce::internal::DebugTunnelData *DTData = cce::internal::DebugTunnel::Open(blockNum);' if enable_device_print else ''}
     rtError_t ret = RT_ERROR_NONE;
     {'void *ffts_addr = NULL; uint32_t ffts_len; ret = rtGetC2cCtrlAddr((uint64_t*)&ffts_addr, &ffts_len);' if target_support_ffts else ''}
-    {'if (ret != RT_ERROR_NONE) return ret;' if (target_support_ffts and enable_taskqueue) else 'if (ret != RT_ERROR_NONE) return;' if (target_support_ffts and (not enable_taskqueue)) else ''}
+    {check_status("rtGetC2cCtrlAddr") if target_support_ffts else ''}
     // stub argument for workspace
     void *syncBlockLock_ptr = NULL;
     uint16_t ModuleId = 0;
@@ -924,11 +950,9 @@ static void _launch(const char* kernelName, const void* func, rtStream_t stream,
         reinterpret_cast<void *>(lockInitData.data()), syncBlockLockSize,
         RT_MEMCPY_HOST_TO_DEVICE
     );
-    if (ret != RT_ERROR_NONE) {{
-      return {'ret' if enable_taskqueue else ''};
-    }}
+    {check_status("rtMemcpy")}
     ''' if lock_num > 0 else ''}
-    {'if (ret != RT_ERROR_NONE) return ret;' if (workspace_size > 0 and enable_taskqueue) else 'if (ret != RT_ERROR_NONE) return;' if (workspace_size > 0 and not enable_taskqueue) else ''}
+    {'cce::internal::DebugTunnelData *DTData = cce::internal::DebugTunnel::Open(blockNum);' if enable_device_print else ''}
     struct __attribute__((packed)) {{
       {'void* ffts_addr __attribute__((aligned(8)));' if target_support_ffts else ''}
       {'void* syncBlockLock __attribute__((aligned(8)));' if not metadata.force_simt_only else ''}
@@ -954,7 +978,7 @@ static void _launch(const char* kernelName, const void* func, rtStream_t stream,
     {'void *&stream_ref = const_cast<void*&>(stream);' if enable_device_print else ''}
     {'cce::internal::DebugTunnel::Close(DTData, stream_ref);' if enable_device_print else ''}
     {cpp_msprof_call_after_launch}
-    {'return ret;' if enable_taskqueue else 'ret = rtStreamSynchronize(stream);'}
+    {cpp_finish_launch}
    }};
    {f'''{get_backend_func("async_launch", "launch_call") if enable_taskqueue else ''}'''}
   return;

@@ -27,6 +27,7 @@ features are isolated here and can be extended independently.
 Author: Triton-Ascend Contributors
 """
 
+import sys
 import warnings
 import contextlib
 import numpy as np
@@ -46,8 +47,7 @@ class AscendReduceOps(ReduceOps):
             return self.min_max(input_param[0], val_reduce_op=np.min, idx_reduce_op=np.argmin)
         elif self.combine_fn == tl.standard._argmax_combine_tie_break_left:
             return self.min_max(input_param[0], val_reduce_op=np.max, idx_reduce_op=np.argmax)
-        # Ta has modified the implemention of tl.max
-        elif self.combine_fn == tl.standard._elementwise_max_default:
+        elif self.combine_fn == tl.standard._elementwise_max:
             return self.min_max(input_param[0], val_reduce_op=np.nanmax, idx_reduce_op=None)
         elif self.combine_fn == tl.standard._elementwise_max_propagate_nan:
             return self.min_max(input_param[0], val_reduce_op=np.max, idx_reduce_op=None)
@@ -158,6 +158,12 @@ class AscendInterpreterBuilder(InterpreterBuilder):
         # Import _patch_builtin from parent module
         from .interpreter import _patch_builtin
         self._patch_lang_ascend(fn)
+
+        # TLE re-exports Ascend builtins in a nested namespace. A kernel can
+        # import just tle, so this namespace is absent from its globals.
+        tle = sys.modules.get("triton.experimental.tle")
+        if tle is not None:
+            _patch_builtin(tle.dsa.ascend, self)
 
         # Patch all modules in fn's globals that might be extension modules
         for name, value in list(fn.__globals__.items()):

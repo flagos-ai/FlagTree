@@ -11,13 +11,27 @@ import triton.language as tl
 @pytest.mark.parametrize("option", [None, False, True])
 @pytest.mark.parametrize("pipeline", ["a2_a3", "910_95", "simt"])
 def test_auto_blockify_compile_option(monkeypatch, env, option, pipeline):
-    """Inspect the real command builders without invoking BiSheng or an NPU."""
-    compiler = pytest.importorskip("triton.backends.ascend.compiler")
     if env is None:
         monkeypatch.delenv("TRITON_ALL_BLOCKS_PARALLEL", raising=False)
     else:
         monkeypatch.setenv("TRITON_ALL_BLOCKS_PARALLEL", env)
-    options = compiler.NPUOptions(enable_auto_blockify=option, force_simt_only=pipeline == "simt")
+    command = _compile_command(monkeypatch, pipeline, enable_auto_blockify=option)
+    expected = option if option is not None else env in ("1", "true", "TRUE")
+    assert command.count("--enable-auto-blockify-loop") == int(expected)
+
+
+@pytest.mark.parametrize("arch", ["Ascend910B4", "Ascend910_9391"])
+@pytest.mark.parametrize("disabled", [False, True])
+def test_ffts_compile_option(monkeypatch, arch, disabled):
+    monkeypatch.setenv("TRITON_DISABLE_FFTS", str(int(disabled)))
+    command = _compile_command(monkeypatch, "a2_a3", arch=arch)
+    assert command.count("--disable-ffts") == int(disabled)
+
+
+def _compile_command(monkeypatch, pipeline, **kwargs):
+    """Inspect the real command builders without invoking BiSheng or an NPU."""
+    compiler = pytest.importorskip("triton.backends.ascend.compiler")
+    options = compiler.NPUOptions(force_simt_only=pipeline == "simt", **kwargs)
     metadata = asdict(options)
     metadata.update(target=SimpleNamespace(arch="Ascend910B3"), bitcodes=[])
     monkeypatch.setattr(compiler, "_parse_linalg_metadata", lambda mod, meta: (mod, meta))
@@ -42,9 +56,8 @@ def test_auto_blockify_compile_option(monkeypatch, env, option, pipeline):
         "simt": compiler.ttir_to_npubin,
     }
     assert builders[pipeline]("module {}", metadata, options) == b"binary"
-    expected = option if option is not None else env in ("1", "true", "TRUE")
     assert len(commands) == 1
-    assert commands[0].count("--enable-auto-blockify-loop") == int(expected)
+    return commands[0]
 
 
 @pytest.mark.parametrize("env", [None, "0", "1"])

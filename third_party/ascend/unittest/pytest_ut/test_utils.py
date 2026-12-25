@@ -5,8 +5,11 @@ from unittest.mock import patch, mock_open
 import unittest
 import pytest
 from triton.backends.ascend.utils import (
+    get_cann_version,
     get_cann_version_file_hash,
     get_machine_arch,
+    is_ascend_910b_arch,
+    is_ffts_supported,
 )
 
 
@@ -46,3 +49,112 @@ def test_get_cann_version_file_hash_file_not_find_case():
         mock_open_file.side_effect = FileNotFoundError
         with pytest.raises(FileNotFoundError):
             get_cann_version_file_hash()
+
+
+def test_get_cann_version_reads_version_or_empty():
+    with patch("builtins.open", mock_open(read_data="version=9.2.1\ninnerversion=v100\n")):
+        assert get_cann_version() == "9.2.1"
+    with patch("builtins.open", side_effect=FileNotFoundError):
+        assert get_cann_version() == ""
+
+
+def test_is_ascend_910b_arch_covers_910b_and_910c():
+    assert is_ascend_910b_arch("Ascend910B4") is True
+    assert is_ascend_910b_arch("Ascend910_9391") is True
+    assert is_ascend_910b_arch("Ascend910_9382") is True
+    assert is_ascend_910b_arch("Ascend910_9589") is False
+    assert is_ascend_910b_arch("Ascend310B4") is False
+    assert is_ascend_910b_arch("") is False
+    assert is_ascend_910b_arch(None) is False
+
+
+@pytest.mark.parametrize("host_950", [False, True])
+@pytest.mark.parametrize("arch,target_950", [("Ascend910B4", False), ("Ascend910_9391", False),
+                                             ("Ascend910_9579", True), ("Ascend950PR_9579", True)])
+def test_explicit_compile_target(monkeypatch, arch, target_950, host_950):
+    from triton.backends.ascend import compiler, utils
+
+    monkeypatch.setattr(compiler, "is_compile_on_910_95", host_950)
+    monkeypatch.setattr(utils, "is_compile_on_910_95", host_950)
+    options = compiler.NPUOptions(arch=arch)
+    assert options.compile_on_910_95 == target_950
+    assert options.num_stages == (1 if target_950 else 2)
+    assert options.multibuffer != target_950
+    assert is_ffts_supported(arch) != target_950
+    override = compiler.NPUOptions(arch=arch, num_stages=4, multibuffer=target_950)
+    assert override.num_stages == 4 and override.multibuffer == target_950
+
+
+def test_options_hash_effective_flags(monkeypatch):
+    from triton.backends.ascend import compiler
+
+    monkeypatch.setattr(compiler, "get_cann_version_file_hash", lambda: "test")
+    monkeypatch.delenv("TRITON_ALL_BLOCKS_PARALLEL", raising=False)
+    monkeypatch.delenv("TRITON_ENABLE_SANITIZER", raising=False)
+    options = compiler.NPUOptions(arch="Ascend910B4")
+    explicit = compiler.NPUOptions(arch=options.arch, enable_auto_blockify=False)
+    base, fixed = options.hash(), explicit.hash()
+    monkeypatch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "1")
+    parallel = options.hash()
+    assert parallel != base and explicit.hash() == fixed
+    monkeypatch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "TRUE")
+    assert options.hash() == parallel
+    monkeypatch.setenv("TRITON_ENABLE_SANITIZER", "true")
+    assert options.hash() != parallel
+
+
+@pytest.mark.parametrize("flag", ["TRITON_DISABLE_FFTS", "TRITON_ALL_BLOCKS_PARALLEL", "TRITON_ENABLE_SANITIZER"])
+def test_effective_compile_flag_cache_keys(monkeypatch, flag):
+    from triton.backends.ascend import compiler
+    from triton.runtime.jit import compute_cache_key
+
+    monkeypatch.setattr(compiler, "get_cann_version_file_hash", lambda: "test")
+    options = compiler.NPUOptions(arch="Ascend910B4")
+    cache = {}
+    monkeypatch.delenv(flag, raising=False)
+    base, jit_base = options.hash(), compute_cache_key(cache, [], {})
+    monkeypatch.setenv(flag, "1")
+    changed, jit_changed = options.hash(), compute_cache_key(cache, [], {})
+    assert changed != base and jit_changed != jit_base
+    monkeypatch.setenv(flag, "TRUE")
+    assert options.hash() == changed and compute_cache_key(cache, [], {}) == jit_changed
+    monkeypatch.delenv(flag)
+    assert options.hash() == base and compute_cache_key(cache, [], {}) == jit_base
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_jit_auto_blockify_override(monkeypatch, override):
+    from triton.runtime.jit import compute_cache_key
+
+    cache = {}
+    options = {"enable_auto_blockify": override}
+    monkeypatch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "0")
+    key = compute_cache_key(cache, [], options)
+    monkeypatch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "1")
+    assert compute_cache_key(cache, [], options) == key
+
+
+@pytest.mark.parametrize("changed",
+                         ["core", "math", "semantic", "standard", "libdevice", "mem_ops", "vec_ops", "core.py"])
+def test_ascend_backend_frontend_hash(changed, tmp_path, monkeypatch):
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.backends.ascend.compiler import AscendBackend
+    from triton.language import core, math, semantic, standard
+    from triton.language.extra.cann import libdevice
+    from triton.language.extra.cann.extension import mem_ops, vec_ops
+
+    monkeypatch.setattr(triton, "__file__", str(tmp_path / "__init__.py"))
+    tle = tmp_path / "experimental/tle/language/dsa/ascend"
+    tle.mkdir(parents=True)
+    sources = [tle / "core.py"]
+    for module in (core, math, semantic, standard, libdevice, mem_ops, vec_ops):
+        path = tmp_path / module.__name__.split(".")[-1]
+        sources.append(path)
+        monkeypatch.setattr(module, "__file__", str(path))
+    for path in sources:
+        path.write_text("original")
+    target = GPUTarget("npu", "Ascend910B4", 32)
+    original = AscendBackend(target).hash()
+    next(path for path in sources if path.name == changed).write_text("modified")
+    assert AscendBackend(target).hash() != original

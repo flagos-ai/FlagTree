@@ -36,6 +36,10 @@ from typing import Any, Dict, Optional, Tuple, Union
 from flagtree import _flagprism  # FlagPrism
 from triton._C.libtriton import ir, passes, ascend
 from triton.backends.ascend.utils import (
+    get_ascend_arch_from_env,
+    is_ascend_910b_arch,
+    is_ascend_950_arch,
+    is_ffts_supported,
     _check_bishengir_api_change,
     _check_bishengir_able_save_ir,
     _check_bishengir_is_regbased,
@@ -58,10 +62,14 @@ from triton.backends.ascend.utils import (
     force_disable_ffts,
     triton_enable_libdevice_simt,
     get_cann_version_file_hash,
+    get_compile_flags_key,
+    get_file_hash256,
 )
 from triton.backends.ascend.driver import (NPUUtils)
 from triton.backends.compiler import (
     BaseBackend,
+    DotCap,
+    DotSupport,
     GPUTarget,
 )
 from triton.runtime import driver
@@ -80,6 +88,131 @@ def min_dot_size(target: GPUTarget):
     return lambda lhsType, rhsType: (1, 1, 1)
 
 
+_ASCEND_910B_FP8_DTYPES = ("fp8e4nv", "fp8e5", "fp8e4b8", "fp8e5b16", "fp8e4b15")
+_ASCEND_950_FP8_DTYPES = ("fp8e5", "fp8e4nv")
+_ASCEND_910B_DEPRECATED_FP8_DOT_DTYPES = ("fp8e4b8", "fp8e5b16", "fp8e4b15")
+_ASCEND_BASE_MOVEMENT_DTYPES = ("int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "fp16",
+                                "bf16", "fp32", "fp64")
+_ASCEND_INT_DTYPES = ("int1", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64")
+_ASCEND_910B_SCALED_FORMATS = ("bf16", "fp16", "e4m3", "e5m2", "e2m1")
+_ASCEND_950_SCALED_FORMATS = ("bf16", "fp16", "e4m3", "e5m2", "e2m1")
+
+
+def _make_resolve_dot(arch: str):
+    on_910b = is_ascend_910b_arch(arch)
+    on_950 = is_ascend_950_arch(arch)
+    target_name = arch or "Ascend"
+
+    def resolve_dot(a_dtype, b_dtype, acc_dtype, M, N, K):
+        if a_dtype == b_dtype == "int8" and acc_dtype == "int32":
+            if not (on_910b or on_950):
+                return DotCap(DotSupport.UNSUPPORTED, diag=f"tl.dot: INT8 is not supported on {target_name}")
+            if any(dim is not None and dim <= 0 for dim in (M, N, K)):
+                return DotCap(DotSupport.UNSUPPORTED, diag=f"tl.dot: INT8 requires positive M, N, K, got {(M, N, K)}")
+            return DotCap(DotSupport.NATIVE)
+        if a_dtype in _ASCEND_INT_DTYPES or b_dtype in _ASCEND_INT_DTYPES:
+            return DotCap(
+                DotSupport.UNSUPPORTED,
+                diag=f"tl.dot: {a_dtype} x {b_dtype} -> {acc_dtype} is not supported on {target_name}; "
+                "integer dot requires signed int8 x int8 -> int32",
+            )
+        if a_dtype in _ASCEND_910B_FP8_DTYPES and b_dtype in _ASCEND_910B_FP8_DTYPES:
+            native = on_950 and a_dtype in _ASCEND_950_FP8_DTYPES and b_dtype in _ASCEND_950_FP8_DTYPES
+            if not (on_910b or native):
+                return DotCap(
+                    DotSupport.UNSUPPORTED,
+                    diag=f"tl.dot: {a_dtype} x {b_dtype} is not supported on {target_name}",
+                )
+            if acc_dtype not in ("fp32", "fp16"):
+                return DotCap(
+                    DotSupport.UNSUPPORTED,
+                    diag=f"tl.dot: FP8 out_dtype={acc_dtype} is unsupported on {target_name}; "
+                    "use out_dtype=float32 or float16",
+                )
+            if native:
+                return DotCap(DotSupport.NATIVE)
+            return DotCap(
+                DotSupport.NON_NATIVE,
+                diag=f"tl.dot: {a_dtype} x {b_dtype} on {target_name} uses software decode to float16 (native=false)",
+            )
+        if a_dtype == b_dtype and a_dtype in ("fp16", "bf16", "fp32"):
+            return DotCap(DotSupport.NATIVE)
+        if a_dtype == "fp64" and b_dtype == "fp64":
+            if on_950:
+                return DotCap(DotSupport.NATIVE)
+            return DotCap(
+                DotSupport.UNSUPPORTED,
+                diag=f"tl.dot: {a_dtype} x {b_dtype} is not supported on {target_name}; "
+                "floating-point dot supports fp16, bf16, and fp32",
+            )
+        return DotCap(
+            DotSupport.UNSUPPORTED,
+            diag=f"tl.dot: {a_dtype} x {b_dtype} is not supported on {target_name}",
+        )
+
+    return resolve_dot
+
+
+def _make_resolve_dot_scaled(arch: str):
+    on_910b = is_ascend_910b_arch(arch)
+    on_950 = is_ascend_950_arch(arch)
+    target_name = arch or "Ascend"
+
+    def resolve_dot_scaled(lhs_format, rhs_format):
+        if "int32" in (lhs_format, rhs_format):
+            return DotCap(
+                DotSupport.UNSUPPORTED,
+                diag='dot_scaled does not support "int32" operands; INT32 is for accumulation/output only',
+            )
+        if "int4" in (lhs_format, rhs_format):
+            return DotCap(
+                DotSupport.UNSUPPORTED,
+                diag='dot_scaled does not support "int4" operands directly; unpack packed INT4 weights to signed int8 '
+                '(or fp16/bf16 for W4A16) and use tl.dot / tl.dot_scaled(..., "int8", ...)',
+            )
+        if not on_910b:
+            # Only the two FP8 formats can share uint8 storage and the
+            # same physical K when the operand formats differ.
+            if on_950 and ((lhs_format == rhs_format and lhs_format in _ASCEND_950_SCALED_FORMATS)
+                           or {lhs_format, rhs_format} == {"e4m3", "e5m2"}):
+                return DotCap(DotSupport.NATIVE)
+            return DotCap(
+                DotSupport.UNSUPPORTED,
+                diag=f"tl.dot_scaled: {lhs_format} x {rhs_format} is not supported on {target_name}",
+            )
+        if lhs_format == "int8" and rhs_format == "int8":
+            return DotCap(
+                DotSupport.NON_NATIVE,
+                diag=f"tl.dot_scaled: int8 x int8 on {target_name} uses grouped integer dot with FP32 scaling "
+                "(native=false)",
+            )
+        if lhs_format in _ASCEND_910B_SCALED_FORMATS and rhs_format in _ASCEND_910B_SCALED_FORMATS:
+            if "e2m1" in (lhs_format, rhs_format):
+                return DotCap(
+                    DotSupport.NON_NATIVE,
+                    diag=f"tl.dot_scaled: {lhs_format} x {rhs_format} on {target_name} uses software E2M1 decode + "
+                    "grouped Cube dot (native=false)",
+                )
+            if "e4m3" in (lhs_format, rhs_format) or "e5m2" in (lhs_format, rhs_format):
+                return DotCap(
+                    DotSupport.NON_NATIVE,
+                    diag=f"tl.dot_scaled: {lhs_format} x {rhs_format} on {target_name} uses software FP8 decode + "
+                    "grouped Cube dot (native=false)",
+                )
+            if lhs_format == rhs_format:
+                return DotCap(
+                    DotSupport.NON_NATIVE,
+                    diag=f"tl.dot_scaled: {lhs_format} x {rhs_format} on {target_name} uses software-decomposed scaling "
+                    "(native=false)",
+                )
+        return DotCap(
+            DotSupport.UNSUPPORTED,
+            diag=f"tl.dot_scaled: {lhs_format} x {rhs_format} is not supported on {target_name}",
+        )
+
+    return resolve_dot_scaled
+
+
 def make_ttir(mod, metadata, opt):
     if "hash" not in metadata:
         metadata["hash"] = hashlib.sha256(f"{mod}-{metadata}".encode()).hexdigest()
@@ -87,6 +220,8 @@ def make_ttir(mod, metadata, opt):
     pm = ir.pass_manager(mod.context)
     pm.enable_debug()
     passes.common.add_inliner(pm)
+    if is_ascend_910b_arch(opt.arch):
+        ascend.passes.ttir.add_legalize_cast_storage(pm)
     passes.ttir.add_combine(pm)
     passes.common.add_canonicalizer(pm)
     passes.ttir.add_reorder_broadcast(pm)
@@ -127,7 +262,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=False):
         enable_mask_fallback_conversion = metadata["enable_mask_fallback_conversion"]
         optimize_dynamic_offset = metadata["optimize_dynamic_offset"]
         auto_blockify_size = metadata["auto_blockify_size"]
-        if not _is_auto_map_parallel_blocks_enabled():
+        if not _is_auto_map_parallel_blocks_enabled(opt.enable_auto_blockify):
             auto_blockify_size = 1
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
@@ -168,6 +303,9 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=False):
         passes.common.add_canonicalizer(pm)
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
+
+        if is_ascend_910b_arch(opt.arch):
+            ascend.passes.ttir.add_legalize_strided_dot_stores(pm)
 
         if metadata["enable_dynamic_cv_pipeline"]:
             ascend.passes.ttir.add_dynamic_cv_pipeline(pm, compile_on_910_95)
@@ -391,7 +529,7 @@ def _parse_ttir_metadata(ttir: str, metadata: dict):
 
 
 def get_common_bishengir_compile_options(metadata):
-    bishengir_target = metadata['target'].arch
+    bishengir_target = metadata.get("arch") or metadata["target"].arch
     bishengir_target_opt = f"--target={bishengir_target}"
     return [bishengir_target_opt]
 
@@ -454,7 +592,7 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             f"--enable-auto-bind-sub-block={get_auto_bind_sub_block_option(metadata)}",
         ]
 
-        if force_disable_ffts():
+        if not is_ffts_supported(opt.arch) or force_disable_ffts():
             _compile_option_list += ["--disable-ffts"]
         if _is_ascend_sanitizer_enabled():
             _compile_option_list += ["--enable-sanitizer=true"]
@@ -682,9 +820,13 @@ def linalg_to_bin_enable_npu_compile_A2_A3(linalg: str, metadata, opt):
             bishengir_hivm_opt = "--enable-hivm-compile=true"
         bin_path = os.path.join(tmpdir, bin_file_with_ext)
         callback_path = os.path.join(tmpdir, "libkernel.so")
+        target_arch = opt.arch or NPUUtils().get_arch()
         _compile_option_list = [
-            f"--target={NPUUtils().get_arch()}",
+            f"--target={target_arch}",
         ]
+        # Match the FFTS argument layout generated by make_launcher.
+        if not is_ffts_supported(target_arch) or force_disable_ffts():
+            _compile_option_list.append("--disable-ffts")
 
         multibuffer = metadata.get("multibuffer")
         num_stages = metadata.get("num_stages")
@@ -896,7 +1038,7 @@ class NPUOptions:
     cluster_dims: tuple = (1, 1, 1)
     num_warps: int = 32
     num_ctas: int = 1
-    num_stages: int = 1 if is_compile_on_910_95 else 2
+    num_stages: Optional[int] = None
     warp_size: int = 32
     num_buffers_warp_spec: int = 0
     num_consumer_groups: int = 0
@@ -906,7 +1048,7 @@ class NPUOptions:
     auto_blockify_size: int = 1
     # Explicit True/False overrides TRITON_ALL_BLOCKS_PARALLEL; None inherits it.
     enable_auto_blockify: bool = None
-    compile_on_910_95: bool = is_compile_on_910_95
+    compile_on_910_95: bool = False
     optimize_dynamic_offset: bool = False
     enable_mask_fallback_conversion: bool = False
     enable_warp_specialization: bool = False
@@ -921,10 +1063,14 @@ class NPUOptions:
     # result may differ from the original summation order by 1~2 ulp. Enable
     # only when such rounding-order changes are acceptable. Off by default.
     enable_reduce_sum_strength: bool = False
-    allow_fp8e4nv: bool = False
     auto_tile_and_bind_subblock: bool = True
-    supported_fp8_dtypes: Tuple[str] = ("fp8e5", "fp8e4b15", "fp8e4nv", "fp8e4b8", "fp8e5b16")
-    deprecated_fp8_dtypes: Tuple[str] = ()
+    supported_fp8_dtypes: Optional[Tuple[str, ...]] = None
+    supported_fp8_storage_dtypes: Optional[Tuple[str, ...]] = None
+    supported_fp8_cast_dtypes: Optional[Tuple[str, ...]] = None
+    custom_cast_fp8_dtypes: Optional[Tuple[str, ...]] = None
+    deprecated_fp8_dot_operand_dtypes: Optional[Tuple[str, ...]] = None
+    descriptor_dtypes: Optional[Tuple[str, ...]] = None
+    async_copy_dtypes: Optional[Tuple[str, ...]] = None
     vf_merge_level: int = 1
     default_dot_input_precision: str = "ieee"
     allowed_dot_input_precisions: Tuple[str] = ("ieee", "hf32")
@@ -932,7 +1078,7 @@ class NPUOptions:
     extern_libs: dict = None
     bisheng_options: str = "-cce-link-aicore-ll-module " + get_libdevice()
 
-    multibuffer: bool = not is_compile_on_910_95
+    multibuffer: Optional[bool] = None
     enable_ubuf_saving: bool = None
     enable_preload: bool = None
     enable_auto_bind_sub_block: bool = None
@@ -996,6 +1142,35 @@ class NPUOptions:
     disable_fma: bool = False
 
     def __post_init__(self):
+        if not self.arch:
+            object.__setattr__(self, "arch", get_ascend_arch_from_env())
+        on_910b = is_ascend_910b_arch(self.arch)
+        on_950 = is_ascend_950_arch(self.arch) if self.arch else is_compile_on_910_95
+        object.__setattr__(self, "compile_on_910_95", on_950)
+        if self.num_stages is None:
+            object.__setattr__(self, "num_stages", 1 if on_950 else 2)
+        if self.multibuffer is None:
+            object.__setattr__(self, "multibuffer", not on_950)
+        default_fp8 = _ASCEND_910B_FP8_DTYPES if on_910b else (_ASCEND_950_FP8_DTYPES if on_950 else ())
+        if self.supported_fp8_dtypes is None:
+            object.__setattr__(self, "supported_fp8_dtypes", default_fp8)
+        if self.supported_fp8_storage_dtypes is None:
+            object.__setattr__(self, "supported_fp8_storage_dtypes", self.supported_fp8_dtypes)
+        if self.supported_fp8_cast_dtypes is None:
+            object.__setattr__(self, "supported_fp8_cast_dtypes", self.supported_fp8_dtypes)
+        if self.custom_cast_fp8_dtypes is None:
+            object.__setattr__(self, "custom_cast_fp8_dtypes", _ASCEND_910B_FP8_DTYPES if on_910b else ())
+        if self.deprecated_fp8_dot_operand_dtypes is None:
+            object.__setattr__(
+                self,
+                "deprecated_fp8_dot_operand_dtypes",
+                _ASCEND_910B_DEPRECATED_FP8_DOT_DTYPES if on_910b else (),
+            )
+        if self.descriptor_dtypes is None:
+            object.__setattr__(self, "descriptor_dtypes",
+                               _ASCEND_BASE_MOVEMENT_DTYPES + self.supported_fp8_storage_dtypes)
+        if self.async_copy_dtypes is None:
+            object.__setattr__(self, "async_copy_dtypes", ())
         # Parse compile_mode and set related fields
         if self.compile_mode == "simd":
             object.__setattr__(self, "parallel_mode", "simd")
@@ -1014,7 +1189,7 @@ class NPUOptions:
 
     def hash(self):
         key = "_".join([f"{name}-{val}" for name, val in self.__dict__.items()])
-        key = "_".join([key, get_cann_version_file_hash()])
+        key += f"_{get_cann_version_file_hash()}{get_compile_flags_key(self.enable_auto_blockify)}"
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
@@ -1086,7 +1261,7 @@ class AscendBackend(BaseBackend):
         # TODO: get available targets when building options?
         if self.target.backend == "npu":
             args = {k: opts[k] for k in NPUOptions.__dataclass_fields__.keys() if k in opts}
-            args.setdefault("arch", self.target.arch)
+            args["arch"] = args.get("arch") or self.target.arch
             options = NPUOptions(**args)
         else:
             raise NotImplementedError(f"Backend '{self.target.backend}' is not supported. "
@@ -1113,12 +1288,23 @@ class AscendBackend(BaseBackend):
             "tensor_kinds": metadata.tensor_kinds,
         }
 
+    def resolve_dot(self, a_dtype, b_dtype, acc_dtype, M, N, K):
+        return _make_resolve_dot(self.target.arch)(a_dtype, b_dtype, acc_dtype, M, N, K)
+
+    def resolve_dot_scaled(self, lhs_format, rhs_format):
+        return _make_resolve_dot_scaled(self.target.arch)(lhs_format, rhs_format)
+
     def get_codegen_implementation(self, options):
         # Note: a dict of functions is required to generate vendor-specific code piecies
         #       e.g. convert custom types like fp8e4b15
         from triton.backends.ascend import _apply_ascend_patch
         _apply_ascend_patch()
-        codegen_fns = {"min_dot_size": min_dot_size(self.target)}
+        arch = options.arch or self.target.arch
+        codegen_fns = {
+            "min_dot_size": min_dot_size(self.target),
+            "resolve_dot": _make_resolve_dot(arch),
+            "resolve_dot_scaled": _make_resolve_dot_scaled(arch),
+        }
         return codegen_fns
 
     def load_dialects(self, ctx):
@@ -1144,9 +1330,19 @@ class AscendBackend(BaseBackend):
 
     @functools.lru_cache()
     def hash(self):
-        # TODO fetch compiler version
-        version_key = self.target
-        return str(version_key)
+        # The common key scans triton/language. Also hash the active Ascend
+        # overlay and the TLE frontend's core.py.
+        import triton
+        from triton.language import core, math, semantic, standard
+        from triton.language.extra.cann import libdevice
+        from triton.language.extra.cann.extension import mem_ops, vec_ops
+        files = [module.__file__ for module in (core, math, semantic, standard, libdevice, mem_ops, vec_ops)]
+        tle = Path(triton.__file__).parent / "experimental/tle/language/dsa/ascend"
+        for name in ("core.py", ):
+            path = tle / name
+            if path.is_file():
+                files.append(str(path))
+        return "-".join((str(self.target), *(get_file_hash256(path) for path in files)))
 
     def get_module_map(self) -> Dict[str, ModuleType]:
         return {}

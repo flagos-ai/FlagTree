@@ -15,7 +15,57 @@ from triton.language.core import (
 from typing import Optional, Tuple, List, overload, Union
 from triton._C.libtriton import ir
 
-from ._utils import _convert_elem_to_ir_value
+from triton.backends.ascend.utils import is_ascend_910b_arch
+from ._utils import _assert_int_like_tuple, _convert_elem_to_ir_value
+
+
+def _is_910b_byte_indexed(semantic, elem_ty) -> bool:
+    if elem_ty == tl.int8:
+        return True
+    if elem_ty.is_fp8():
+        from triton.runtime.interpreter import InterpreterBuilder
+        return (is_ascend_910b_arch(semantic.builder.options.arch) or isinstance(semantic.builder, InterpreterBuilder))
+    return False
+
+
+def _byte_indexed_ptrs(semantic, ptr, index, bound, dim, strides, start, end, shape, *, index_put=False):
+    # On 910B the SIMT indexed-memory calls have no lowering for signed bytes
+    # or software-storage FP8. Form the same tile with masked Triton memory
+    # operations. Indices are relative to start for gather/scatter, but
+    # absolute for index_put.
+    from triton.runtime.interpreter import InterpreterBuilder
+    if not is_ascend_910b_arch(semantic.builder.options.arch) and not isinstance(semantic.builder, InterpreterBuilder):
+        raise ValueError("Byte indexed memory operations require Ascend 910B")
+    if not isinstance(bound, int) or bound < 0:
+        raise ValueError("index_boundary must be a non-negative compile-time integer")
+    rank = len(shape)
+    for name, values in (("strides", strides), ("start_offset", start), ("end_offset", end)):
+        _assert_int_like_tuple(name, values)
+        if len(values) != rank:
+            raise ValueError(f"{name} must have {rank} entries, got {len(values)}")
+
+    def wide(x):
+        return semantic.cast(semantic.to_tensor(x), tl.int64)
+
+    def axis_shape(axis):
+        dims = [1] * rank
+        dims[axis] = shape[axis]
+        return dims
+
+    if index_put:
+        index = semantic.reshape(index, axis_shape(dim), False)
+    index = wide(index)
+    valid = semantic.and_(semantic.greater_equal(index, 0), semantic.less_than(index, bound))
+    offset = 0
+    for axis, extent in enumerate(shape):
+        lane = semantic.reshape(semantic.arange(0, extent), axis_shape(axis), False)
+        origin = wide(start[axis])
+        coord = semantic.add(origin, lane, False)
+        valid = semantic.and_(valid, semantic.less_than(coord, wide(end[axis])))
+        if axis == dim:
+            coord = index if index_put else semantic.add(origin, index, False)
+        offset = semantic.add(offset, semantic.mul(coord, wide(strides[axis]), False), False)
+    return semantic.add(ptr, offset, False), valid
 
 
 @_tensor_member_fn
@@ -50,7 +100,8 @@ def index_put(ptr: tensor, index: tensor, value: tensor, dim: int, index_boundar
     Constraints
     ***********
     - `ptr` and `value` must have the same rank.
-    - `ptr.dtype` only supports `float16`, `bfloat16`, `float32` currently.
+    - `ptr.dtype` supports `float16`, `bfloat16`, `float32`, and signed `int8` on 910B.
+    - On 910B, INT8 uses masked memory operations. Negative and out-of-range indices are masked.
     - `index` must be an integer tensor. If `index.rank` != 1, it will be reshaped to 1D.
     - `index.numel` must equal `value.shape[dim]`.
     - `value` support 2~5D tensors.
@@ -96,8 +147,8 @@ def index_put(ptr: tensor, index: tensor, value: tensor, dim: int, index_boundar
     def index_put_impl(ptr: tl.tensor, index: tl.tensor, value: tl.tensor, dim: int, index_boundary: int,
                        end_offset: Tuple, start_offset: Tuple, dst_stride: Tuple, _builder: ir.builder):
         assert index.dtype.is_int(), "index must be an integer tensor"
-        if not ptr.dtype.element_ty.is_floating():
-            raise ValueError(f"Expected dtype fp16/fp32/bf16, but got {ptr.dtype.element_ty}")
+        if not ptr.dtype.element_ty.is_floating() and ptr.dtype.element_ty != tl.int8:
+            raise ValueError(f"Expected dtype fp16/fp32/bf16 or 910B int8, but got {ptr.dtype.element_ty}")
         if not isinstance(dim, int):
             raise ValueError("dim must be of type tl.constexpr")
 
@@ -108,20 +159,27 @@ def index_put(ptr: tensor, index: tensor, value: tensor, dim: int, index_boundar
         if dim < 0 or dim >= v_rank - 1:
             raise ValueError(f"dim must satisfy 0<=dim<value.rank-1 ({v_rank-1}), got dim={dim}")
 
-        if idx_rank != 1:
-            # flatten index to 1D, shape (index.numel,)
-            flat_numel = index.numel
-            index = _semantic.reshape(index, (flat_numel, ), True)
-            idx_rank = 1
-
-        if value.shape[dim] != index.shape[0]:
+        if value.shape[dim] != index.numel:
             raise ValueError(f"index.numel must equal value.shape[dim], "
                              f"but got index.numel={index.numel.value}, value.shape[dim]={value.shape[dim].value}")
 
+        elem_ty = ptr.dtype.element_ty
+        if _is_910b_byte_indexed(_semantic, elem_ty):
+            if value.dtype != elem_ty:
+                if elem_ty == tl.int8:
+                    raise TypeError(f"INT8 index_put requires INT8 values, got {value.dtype}")
+                raise TypeError(f"FP8 index_put requires {elem_ty} values, got {value.dtype}")
+            dst, mask = _byte_indexed_ptrs(_semantic, ptr, index, index_boundary, dim, dst_stride, start_offset,
+                                           end_offset, value.type.shape, index_put=True)
+            return _semantic.store(dst, value, mask, (), "", "")
+
+        if idx_rank != 1:
+            index = _semantic.reshape(index, [index.numel.value], False)
+
         require_i64 = index.dtype.is_int64()
-        end_offset = [_convert_elem_to_ir_value(_builder, elem, require_i64) for elem in end_offset]
-        start_offset = [_convert_elem_to_ir_value(_builder, elem, require_i64) for elem in start_offset]
-        dst_stride = [_convert_elem_to_ir_value(_builder, elem, require_i64) for elem in dst_stride]
+        end_offset = [_convert_elem_to_ir_value(_builder, elem, require_i64, _semantic) for elem in end_offset]
+        start_offset = [_convert_elem_to_ir_value(_builder, elem, require_i64, _semantic) for elem in start_offset]
+        dst_stride = [_convert_elem_to_ir_value(_builder, elem, require_i64, _semantic) for elem in dst_stride]
 
         if len(end_offset) != v_rank or len(start_offset) != v_rank or len(dst_stride) != v_rank:
             raise ValueError(f"len(end_offset)==len(start_offset)==len(dst_stride)==value.rank required, "
@@ -175,7 +233,8 @@ def gather_out_to_ub(src: tensor, index: tensor, index_boundary: int, dim: int, 
     Constraints
     ***********
     - `src` and `index` must have the same rank.
-    - `src.dtype` only supports `float16`, `bfloat16`, `float32` currently.
+    - `src.dtype` supports `float16`, `bfloat16`, `float32`, and signed `int8` on 910B.
+    - On 910B, INT8 uses masked memory operations. Negative and out-of-range indices are masked.
     - `index` must be an integer tensor, with rank between 1 and 5.
     - `dim` must be valid (0 <= dim < rank(index)).
     - `other` must be a scalar value.
@@ -227,8 +286,8 @@ def gather_out_to_ub(src: tensor, index: tensor, index_boundary: int, dim: int, 
                               end_offset: Tuple, start_offset: Tuple, other: Optional[numbers.Number] = None,
                               _builder: ir.builder = None):
         assert index.dtype.is_int(), "index must be an integer tensor"
-        if not src.dtype.element_ty.is_floating():
-            raise ValueError(f"Expected dtype fp16/fp32/bf16, but got {src.dtype.element_ty}")
+        if not src.dtype.element_ty.is_floating() and src.dtype.element_ty != tl.int8:
+            raise ValueError(f"Expected dtype fp16/fp32/bf16 or 910B int8, but got {src.dtype.element_ty}")
 
         if not isinstance(index_boundary, int):
             raise ValueError("index_boundary must be of type tl.constexpr")
@@ -241,14 +300,25 @@ def gather_out_to_ub(src: tensor, index: tensor, index_boundary: int, dim: int, 
         if dim < 0 or dim >= idx_rank:
             raise ValueError(f"dim must satisfy 0<=dim<index.rank ({idx_rank}), got dim={dim}")
 
+        elem_ty = src.dtype.element_ty
+        if _is_910b_byte_indexed(_semantic, elem_ty):
+            source, mask = _byte_indexed_ptrs(_semantic, src, index, index_boundary, dim, src_stride, start_offset,
+                                              end_offset, index.type.shape)
+            other = _unwrap_if_constexpr(other)
+            default_fill = 0.0 if elem_ty.is_fp8() else 0
+            fill = _semantic.memory_value_to_tensor(default_fill if other is None else other, src)
+            if fill.type.is_block():
+                raise ValueError(f"{elem_ty} gather_out_to_ub requires a scalar other")
+            return _semantic.load(source, mask, fill, (), "", "", "", False, True)
+
         if other is not None:
             other = _semantic.cast(other, src.dtype.element_ty)
 
         # src stride need to be i64
-        src_stride = [_convert_elem_to_ir_value(_builder, elem, True) for elem in src_stride]
+        src_stride = [_convert_elem_to_ir_value(_builder, elem, True, _semantic) for elem in src_stride]
         # end offset and start offset need to be i32
-        end_offset = [_convert_elem_to_ir_value(_builder, elem, False) for elem in end_offset]
-        start_offset = [_convert_elem_to_ir_value(_builder, elem, False) for elem in start_offset]
+        end_offset = [_convert_elem_to_ir_value(_builder, elem, False, _semantic) for elem in end_offset]
+        start_offset = [_convert_elem_to_ir_value(_builder, elem, False, _semantic) for elem in start_offset]
 
         if len(src_stride) != idx_rank or len(end_offset) != idx_rank or len(start_offset) != idx_rank:
             raise ValueError(f"len(src_stride)==len(end_offset)==len(start_offset)==index.rank required, "
@@ -301,7 +371,8 @@ def scatter_ub_to_out(ptr: tensor, value: tensor, index: tensor, index_boundary:
     Constraints
     ***********
     - `ptr`, `index` and `value` must have the same rank.
-    - `ptr.dtype` only supports `float16`, `bfloat16`, `float32` currently.
+    - `ptr.dtype` supports `float16`, `bfloat16`, `float32`, and signed `int8` on 910B.
+    - On 910B, INT8 uses masked memory operations. Negative and out-of-range indices are masked.
     - `index` must be an integer tensor, with rank between 1 and 5.
     - `dim` must be valid (0 <= dim < rank(index)).
     - For every dimension `i` not equal to `dim`, `index.size[i]` <= `ptr.size[i]`.
@@ -349,8 +420,8 @@ def scatter_ub_to_out(ptr: tensor, value: tensor, index: tensor, index_boundary:
     def scatter_ub_to_out_impl(ptr: tl.tensor, value: tl.tensor, index: tl.tensor, index_boundary: int, dim: int,
                                dst_stride: tuple, end_offset: tuple, start_offset: tuple, _builder=None):
         assert index.dtype.is_int(), "index must be an integer tensor"
-        if not ptr.dtype.element_ty.is_floating():
-            raise ValueError(f"Expected dtype fp16/fp32/bf16, but got {ptr.dtype.element_ty}")
+        if not ptr.dtype.element_ty.is_floating() and ptr.dtype.element_ty != tl.int8:
+            raise ValueError(f"Expected dtype fp16/fp32/bf16 or 910B int8, but got {ptr.dtype.element_ty}")
 
         if not isinstance(index_boundary, int):
             raise ValueError("index_boundary must be of type tl.constexpr")
@@ -363,11 +434,21 @@ def scatter_ub_to_out(ptr: tensor, value: tensor, index: tensor, index_boundary:
         if dim < 0 or dim >= idx_rank:
             raise ValueError(f"dim must satisfy 0<=dim<index.rank (index.rank={idx_rank}), got dim={dim}")
 
+        elem_ty = ptr.dtype.element_ty
+        if _is_910b_byte_indexed(_semantic, elem_ty):
+            if value.dtype != elem_ty or value.type.shape != index.type.shape:
+                raise ValueError(
+                    f"{elem_ty} scatter_ub_to_out expects {elem_ty} values of shape {index.type.shape}, got {value.type}"
+                )
+            dst, mask = _byte_indexed_ptrs(_semantic, ptr, index, index_boundary, dim, dst_stride, start_offset,
+                                           end_offset, index.type.shape)
+            return _semantic.store(dst, value, mask, (), "", "")
+
         # dst stride are always i64
-        dst_stride = [_convert_elem_to_ir_value(_builder, elem, True) for elem in dst_stride]
+        dst_stride = [_convert_elem_to_ir_value(_builder, elem, True, _semantic) for elem in dst_stride]
         # end offset and start offset need to be i32
-        end_offset = [_convert_elem_to_ir_value(_builder, elem, False) for elem in end_offset]
-        start_offset = [_convert_elem_to_ir_value(_builder, elem, False) for elem in start_offset]
+        end_offset = [_convert_elem_to_ir_value(_builder, elem, False, _semantic) for elem in end_offset]
+        start_offset = [_convert_elem_to_ir_value(_builder, elem, False, _semantic) for elem in start_offset]
 
         if len(dst_stride) != idx_rank or len(end_offset) != idx_rank or len(start_offset) != idx_rank:
             raise ValueError(f"len(dst_stride)==len(end_offset)==len(start_offset)==index.rank required, "

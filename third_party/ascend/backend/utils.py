@@ -517,12 +517,20 @@ def _build_npu_ext(obj_name: str, header_path, src_path, *, kernel_launcher="tor
             raise RuntimeError(f"Failed to compile {src_path}, error: {result.stderr},cmd={cc_cmd}")
 
 
+def is_ascend_910b_arch(arch: Optional[str]) -> bool:
+    return bool(arch and (arch.startswith("Ascend910B") or arch.startswith("Ascend910_93")))
+
+
+def is_ascend_950_arch(arch: Optional[str]) -> bool:
+    return bool(arch and arch.startswith(("Ascend910_95", "Ascend950")))
+
+
 def _get_kernel_target(metadata: dict):
     if "target" not in metadata:
         raise Exception("No target provided!")
     sub_target = metadata["target"].arch
     assert isinstance(sub_target, str)
-    if sub_target.startswith("Ascend910B"):
+    if is_ascend_910b_arch(sub_target):
         mix_mode = metadata["mix_mode"]
         if mix_mode.lower().strip("_").startswith("aiv"):
             return "ascend_910b_vec", "c220-vec", "aiv"
@@ -540,12 +548,14 @@ def _check_cxx11_abi():
     return get_backend_func("cxx_abi")
 
 
-def convert_sigtype_to_int(sigty: str):
+def convert_sigtype_to_int(sigty: str, arch: Optional[str] = None):
+    # GE has no profiler dtype for these software FP8 formats on 910B.
+    if is_ascend_910b_arch(arch) and sigty in ("fp8e4b8", "fp8e5b16", "fp8e4b15"):
+        sigty = "u8"
     MAP_SIGTYPE_TO_INT = {
         # Boolean
         "i1": 12,  # BOOL
         # Integer types
-        "i4": 29,  # INT4
         "i8": 2,  # INT8
         "i16": 6,  # INT16
         "i32": 3,  # INT32
@@ -629,28 +639,20 @@ def get_ascend_arch_from_env():
     return arch
 
 
-def is_ffts_supported(arch: str):
-    '''
-    Cases:
-    - empty str: User does not specify arch, thus it runs on 910B/910D both of which support ffts. Return True.
-    - Ascend310B4: 310B4 does not support ffts. Return False.
-    - Ascend910_95*: 910_95 does not support ffts. Return False.
-    - Other arch: 910B/910D supports ffts. Return True.
-    '''
-    if is_compile_on_910_95:
-        return False
-    if arch in ["Ascend910A", "Ascend310B4"]:
-        return False
-    return True
+def is_ffts_supported(arch: Optional[str] = None) -> bool:
+    if not arch:
+        return not is_compile_on_910_95
+    return not is_ascend_950_arch(arch) and arch not in ("Ascend910A", "Ascend310B4")
 
 
 def force_disable_ffts():
-    '''
-    '''
-    if is_compile_on_910_95:
-        return True
-    disable_ffts = os.getenv("TRITON_DISABLE_FFTS", "false").lower() in ("true", "1")
-    return disable_ffts
+    return os.getenv("TRITON_DISABLE_FFTS", "false").lower() in ("true", "1")
+
+
+def get_compile_flags_key(enable_auto_blockify: Optional[bool]) -> str:
+    # The in-memory JIT lookup and the on-disk binary cache must agree.
+    parallel = _is_auto_map_parallel_blocks_enabled(enable_auto_blockify)
+    return f"_parallel-{parallel}_sanitizer-{_is_ascend_sanitizer_enabled()}_disable_ffts-{force_disable_ffts()}"
 
 
 def triton_support_ffts():
@@ -663,13 +665,28 @@ def triton_enable_libdevice_simt():
     return enable_libdevice_simt
 
 
-def get_cann_version_file_hash():
+def _get_cann_version_file():
     ascend_path = _get_ascend_path()
     arch = get_machine_arch()
     cann_version_file_path = os.path.join(ascend_path, arch + "-linux", "ascend_toolkit_install.info")
     if not os.path.exists(cann_version_file_path):
         cann_version_file_path = os.path.join(ascend_path, arch + "-linux", "ascend_all_cann_install.info")
-    return get_file_hash256(cann_version_file_path)
+    return cann_version_file_path
+
+
+def get_cann_version_file_hash():
+    return get_file_hash256(_get_cann_version_file())
+
+
+def get_cann_version():
+    try:
+        with open(_get_cann_version_file(), encoding="utf-8") as info:
+            for line in info:
+                if line.startswith("version="):
+                    return line.partition("=")[2].strip()
+    except OSError:
+        return ""
+    return ""
 
 
 def get_file_hash256(file_path):

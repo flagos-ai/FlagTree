@@ -1,5 +1,6 @@
 add_triton_library(CommonIRToHIVM
   CommonIRToHIVM.cpp
+  LegalizeStridedDotStores.cpp
   ReduceSumStrengthPass.cpp
   TensorViewAccessAnalysis.cpp
   TensorViewStrategy.cpp
@@ -12,12 +13,16 @@ add_triton_library(CommonIRToHIVM
   CommonIRIR
   TensorViewIR
   BiShengIRHIVMDialect
+  BiShengIRScopeDialect
+  MLIRAffineUtils
+  MLIRAnalysis
   MLIRIR
   MLIRPass
   MLIRTransforms
   MLIRSupport
   TritonIR
   MLIRMemRefDialect
+  MLIRFuncDialect
   MLIRTensorDialect
   MLIRBufferizationDialect
   MLIRLinalgDialect

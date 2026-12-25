@@ -483,7 +483,7 @@ class CompiledKernel:
 
     def _init_handles(self):
         if self.module is not None:
-            return
+            return self._run
 
         def raise_(err):
             # clone the exception object so that the one saved in the closure
@@ -495,9 +495,14 @@ class CompiledKernel:
             self._run = functools.partial(_raise_error, cloned_err)
             raise err
 
+        launcher = driver.active.launcher_cls(self.src, self.metadata)
+        try:
+            compile_only = launcher.compile_only
+        except AttributeError:
+            compile_only = False
+        if compile_only:
+            return launcher
         device = driver.active.get_current_device()
-        # create launcher
-        self._run = driver.active.launcher_cls(self.src, self.metadata)
         # not enough shared memory to run the kernel
         max_shared = max_shared_mem(device)
         if self.metadata.shared > max_shared:
@@ -515,13 +520,16 @@ class CompiledKernel:
         warp_size = driver.active.get_current_target().warp_size
         if self.metadata.num_warps * warp_size > self.n_max_threads:
             raise_(OutOfResources(self.metadata.num_warps * warp_size, self.n_max_threads, "threads"))
+        # A failed binary registration must not leave a callable launcher cached.
+        self._run = launcher
         if knobs.runtime.kernel_load_end_hook is not None:
             knobs.runtime.kernel_load_end_hook(self.module, self.function, self.name, self.metadata_group, self.hash)
+        return launcher
 
     @property
     def run(self):
         if self._run is None:
-            self._init_handles()
+            return self._init_handles()
         return self._run
 
     def launch_metadata(self, grid, stream, *args):

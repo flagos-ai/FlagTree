@@ -53,6 +53,15 @@ def CommonIRToHIVM : Pass<"commonir-to-hivm", "mlir::ModuleOp"> {
   ];
 }
 
+def LegalizeStridedDotStores : Pass<"ascend-legalize-strided-dot-stores", "mlir::ModuleOp"> {
+  let summary = "Preserve destination strides for 910B INT8 matrix products";
+  let constructor = "triton::createLegalizeStridedDotStoresPass()";
+  let dependentDialects = ["mlir::affine::AffineDialect", "mlir::arith::ArithDialect",
+                           "mlir::memref::MemRefDialect", "mlir::scf::SCFDialect",
+                           "mlir::scope::ScopeDialect", "mlir::hivm::HIVMDialect",
+                           "mlir::tensor::TensorDialect"];
+}
+
 def ReduceSumStrength : Pass<"reduce-sum-strength", "mlir::ModuleOp"> {
   let summary = "Reduce sum strength for profitable tl.sum-style add reductions";
   let description = [{

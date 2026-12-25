@@ -1,15 +1,15 @@
 from __future__ import annotations  # remove after python 3.11
+import math
 import warnings
 
 from typing import List, Optional, Sequence, Tuple, TypeVar, Generic, Type
 import numbers
 
+from triton.backends.ascend.utils import is_ascend_910b_arch, is_ascend_950_arch
 from triton.runtime import driver
 
 from .._C.libtriton import ir
 from . import core as tl
-
-from . import is_compile_on_910_95
 
 T = TypeVar('T')
 TensorTy = TypeVar('TensorTy')
@@ -32,6 +32,14 @@ class TritonSemantic(Generic[TensorTy]):
 
     def __init__(self, builder):
         self.builder = builder
+
+    def _reject_fp8_compute_910b(self, scalar_ty: tl.dtype, op_name: str) -> None:
+        if scalar_ty.is_ptr() or not scalar_ty.is_fp8():
+            return
+        from triton.runtime.interpreter import InterpreterBuilder
+        if is_ascend_910b_arch(self.builder.options.arch) or isinstance(self.builder, InterpreterBuilder):
+            raise ValueError(f"FP8 elementwise {op_name} is not supported on Ascend 910B/910C or the interpreter; "
+                             "cast to float16/bfloat16/float32 first")
 
 # ===----------------------------------------------------------------------===##
 # Programming Model
@@ -241,11 +249,11 @@ class TritonSemantic(Generic[TensorTy]):
             other_handle = other.handle
             if other.dtype.is_int_unsigned() and other.dtype.int_bitwidth < 64:
                 # addptr treats offset as signed. Zero-extend unsigned offsets to ensure they're positive
-                i64_ty = other.type.with_element_ty(tl.int64).to_ir(self.builder)
-                other_handle = self.builder.create_int_cast(other.handle, i64_ty, False)
+                other_handle = self.cast(other, tl.int64).handle
             return self.tensor(self.builder.create_addptr(input.handle, other_handle), input.type)
         # float + float
         elif input_scalar_ty.is_floating():
+            self._reject_fp8_compute_910b(input_scalar_ty, "add")
             return self.tensor(self.builder.create_fadd(input.handle, other.handle), input.type)
         # int + int
         elif input_scalar_ty.is_int():
@@ -260,9 +268,12 @@ class TritonSemantic(Generic[TensorTy]):
         scalar_ty = input.type.scalar
         # ptr - offset
         if scalar_ty.is_ptr():
+            if other.dtype.is_int_unsigned():
+                other = self.cast(other, tl.int64)
             return self.add(input, self.minus(other), sanitize_overflow=False)
         # float - float
         if scalar_ty.is_floating():
+            self._reject_fp8_compute_910b(scalar_ty, "sub")
             return self.tensor(self.builder.create_fsub(input.handle, other.handle), input.type)
         # int - int
         elif scalar_ty.is_int():
@@ -277,6 +288,7 @@ class TritonSemantic(Generic[TensorTy]):
         scalar_ty = input.type.scalar
         # float * float
         if scalar_ty.is_floating():
+            self._reject_fp8_compute_910b(scalar_ty, "mul")
             return self.tensor(self.builder.create_fmul(input.handle, other.handle), input.type)
         # int * int
         elif scalar_ty.is_int():
@@ -308,6 +320,7 @@ class TritonSemantic(Generic[TensorTy]):
         # unreachable
         else:
             raise TypeError(f"unexpected type {input_scalar_ty}")
+        self._reject_fp8_compute_910b(input.type.scalar, "truediv")
         return self.tensor(self.builder.create_fdiv(input.handle, other.handle), input.type)
 
     def floordiv(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number) -> TensorTy:
@@ -330,6 +343,7 @@ class TritonSemantic(Generic[TensorTy]):
         if not input_scalar_ty.is_floating() or not other_scalar_ty.is_floating():
             raise TypeError("both operands of fdiv must have floating scalar type")
         input, other = self.binary_op_type_checking_impl(input, other, False, False, False, True)
+        self._reject_fp8_compute_910b(input.type.scalar, "fdiv")
         ret = self.builder.create_fdiv(input.handle, other.handle)
         return self.tensor(ret, input.type)
 
@@ -339,6 +353,7 @@ class TritonSemantic(Generic[TensorTy]):
         other_scalar_ty = other.type.scalar
         # float % float
         if scalar_ty.is_floating():
+            self._reject_fp8_compute_910b(scalar_ty, "mod")
             # input - input.div(other, rounding_mode="floor") * other
             return self.tensor(self.builder.create_frem(input.handle, other.handle), input.type)
         # % int
@@ -364,6 +379,7 @@ class TritonSemantic(Generic[TensorTy]):
         x, y = self.binary_op_type_checking_impl(x, y)
         dtype = x.dtype
         if dtype.is_floating():
+            self._reject_fp8_compute_910b(dtype, "minimum")
             if propagate_nan == tl.PropagateNan.ALL:
                 return self.tensor(self.builder.create_minimumf(x.handle, y.handle), x.type)
             elif propagate_nan == tl.PropagateNan.NONE:
@@ -381,6 +397,7 @@ class TritonSemantic(Generic[TensorTy]):
         x, y = self.binary_op_type_checking_impl(x, y)
         dtype = x.dtype
         if dtype.is_floating():
+            self._reject_fp8_compute_910b(dtype, "maximum")
             if propagate_nan == tl.PropagateNan.ALL:
                 return self.tensor(self.builder.create_maximumf(x.handle, y.handle), x.type)
             elif propagate_nan == tl.PropagateNan.NONE:
@@ -401,6 +418,7 @@ class TritonSemantic(Generic[TensorTy]):
 
         dtype = x.dtype
         if dtype.is_floating():
+            self._reject_fp8_compute_910b(dtype, "clamp")
             return self.tensor(self.builder.create_clampf(x.handle, min.handle, max.handle, propagate_nan), x.type)
         else:
             raise TypeError(f"Unexpected dtype {dtype}. Only floating point clamp is supported")
@@ -518,6 +536,16 @@ class TritonSemantic(Generic[TensorTy]):
                 raise TypeError("unexpected type bool")
         if input_sca_ty.is_ptr():
             raise ValueError("wrong type argument to unary minus (" + input_sca_ty.__repr__() + ")")
+        if input_sca_ty.is_fp8():
+            from triton.runtime.interpreter import InterpreterBuilder
+            if is_ascend_910b_arch(self.builder.options.arch) or isinstance(self.builder, InterpreterBuilder):
+                bits = self.bitcast(input, tl.uint8)
+                neg_bits = self.xor_(bits, 0x80)
+                if input_sca_ty.is_fp8e4b8() or input_sca_ty.is_fp8e5b16():
+                    # In FNUZ formats, 0x00 (+0.0) and 0x80 (NaN) have no negated encoding.
+                    keep = self.equal(self.and_(bits, 0x7F), 0)
+                    neg_bits = self.where(keep, bits, neg_bits)
+                return self.bitcast(neg_bits, input_sca_ty)
         _0 = self.tensor(self.builder.get_null_value(input_sca_ty.to_ir(self.builder)), input_sca_ty)
         return self.sub(_0, input, True)
 
@@ -545,6 +573,7 @@ class TritonSemantic(Generic[TensorTy]):
         scalar_ty = input.type.scalar
         # float > float
         if scalar_ty.is_floating():
+            self._reject_fp8_compute_910b(scalar_ty, "comparison")
             return self.tensor(self.builder.create_fcmpOGT(input.handle, other.handle), self._bool_like(input))
         # > int
         elif scalar_ty.is_int():
@@ -559,6 +588,7 @@ class TritonSemantic(Generic[TensorTy]):
         scalar_ty = input.type.scalar
         # float >= float
         if scalar_ty.is_floating():
+            self._reject_fp8_compute_910b(scalar_ty, "comparison")
             return self.tensor(self.builder.create_fcmpOGE(input.handle, other.handle), self._bool_like(input))
         # >= int
         elif scalar_ty.is_int():
@@ -573,6 +603,7 @@ class TritonSemantic(Generic[TensorTy]):
         scalar_ty = input.type.scalar
         # float < float
         if scalar_ty.is_floating():
+            self._reject_fp8_compute_910b(scalar_ty, "comparison")
             return self.tensor(self.builder.create_fcmpOLT(input.handle, other.handle), self._bool_like(input))
         # < int
         elif scalar_ty.is_int():
@@ -585,8 +616,9 @@ class TritonSemantic(Generic[TensorTy]):
     def less_equal(self, input: TensorTy, other: TensorTy) -> TensorTy:
         input, other = self.binary_op_type_checking_impl(input, other)
         scalar_ty = input.type.scalar
-        # float < float
+        # float <= float
         if scalar_ty.is_floating():
+            self._reject_fp8_compute_910b(scalar_ty, "comparison")
             return self.tensor(self.builder.create_fcmpOLE(input.handle, other.handle), self._bool_like(input))
         # < int
         elif scalar_ty.is_int():
@@ -601,6 +633,7 @@ class TritonSemantic(Generic[TensorTy]):
         scalar_ty = input.type.scalar
         # float == float
         if scalar_ty.is_floating():
+            self._reject_fp8_compute_910b(scalar_ty, "comparison")
             return self.tensor(self.builder.create_fcmpOEQ(input.handle, other.handle), self._bool_like(input))
         # == int
         elif scalar_ty.is_int():
@@ -610,8 +643,9 @@ class TritonSemantic(Generic[TensorTy]):
     def not_equal(self, input: TensorTy, other: TensorTy) -> TensorTy:
         input, other = self.binary_op_type_checking_impl(input, other)
         scalar_ty = input.type.scalar
-        # float == float
+        # float != float
         if scalar_ty.is_floating():
+            self._reject_fp8_compute_910b(scalar_ty, "comparison")
             return self.tensor(self.builder.create_fcmpUNE(input.handle, other.handle), self._bool_like(input))
         # == int
         elif scalar_ty.is_int():
@@ -647,6 +681,9 @@ class TritonSemantic(Generic[TensorTy]):
         # scalar
         if dtype is None:
             raise ValueError("dtype must be specified when value is not a tensor")
+        if self._software_storage_type(dtype) == tl.uint8:
+            code = self._encode_fp8_scalar_bits(value, dtype)
+            return self.bitcast(self.scalar_constant(code, tl.uint8), dtype)
         if value == 0:
             value = self.builder.get_null_value(dtype.to_ir(self.builder))
         else:
@@ -847,6 +884,463 @@ class TritonSemantic(Generic[TensorTy]):
                              "data-type of size " + str(dst_bits))
         return self.tensor(self.builder.create_bitcast(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
 
+    def _int8_to_fp8(self, x: TensorTy, dst: tl.dtype) -> TensorTy:
+        # All nonzero INT8 inputs are normal in these formats. FP16 represents
+        # them exactly; round its significand once, ties to even, then rebias.
+        bits = self.cast(self.bitcast(self.cast(x, tl.float16), tl.int16), tl.int32)
+        magnitude = self.and_(bits, 0x7fff)
+        shift = 10 - dst.fp_mantissa_width
+        retained = self.lshr(magnitude, shift)
+        bias = self.add((1 << (shift - 1)) - 1, self.and_(retained, 1), False)
+        code = self.lshr(self.add(magnitude, bias, False), shift)
+        code = self.add(code, (dst.exponent_bias - 15) << dst.fp_mantissa_width, False)
+        if dst.is_fp8e4b15():
+            # B15 uses 0x7e for the largest finite magnitude (1.75).
+            code = self.minimum(code, 0x7e, tl.PropagateNan.NONE)
+        sign = self.and_(self.lshr(bits, 8), 0x80)
+        code = self.where(self.equal(magnitude, 0), 0, self.or_(sign, code))
+        return self.bitcast(self.cast(code, tl.uint8), dst)
+
+    def _fp8_to_int8(self, x: TensorTy, saturate: bool) -> TensorTy:
+        fmt = x.dtype
+        bits = self.cast(self.bitcast(x, tl.uint8), tl.int32)
+        magnitude = self.and_(bits, 127)
+        # Re-bias the normal significand into FP16 bits. Values below one
+        # truncate to zero, including subnormals that FP16 cannot represent.
+        half_bits = self.add(self.shl(magnitude, 10 - fmt.fp_mantissa_width), (15 - fmt.exponent_bias) << 10, False)
+        if fmt.exponent_bias > 15:
+            half_bits = self.maximum(half_bits, 0, tl.PropagateNan.NONE)
+        if fmt.is_fp8e4nv():
+            half_bits = self.where(self.equal(magnitude, 127), 0, half_bits)
+        elif fmt.is_fp8e5() and not saturate:
+            half_bits = self.where(self.greater_equal(magnitude, 124), 0, half_bits)
+        half_bits = self.or_(half_bits, self.shl(self.and_(bits, 128), 8))
+        half = self.bitcast(self.cast(half_bits, tl.uint16), tl.float16)
+        return self.cast(half, tl.int8, overflow_mode="saturate" if saturate else None)
+
+    def _int8_to_fp64(self, x: TensorTy) -> TensorTy:
+        from triton.runtime.interpreter import InterpreterBuilder
+
+        # For INT8 all significant bits of the exact FP64 result fit in its
+        # high word. The low word is zero.
+        bits = self.bitcast(self.cast(x, tl.float32), tl.uint32)
+        magnitude = self.and_(bits, 0x7fffffff)
+        high = self.add(self.lshr(magnitude, 3), (1023 - 127) << 20, False)
+        high = self.where(self.equal(magnitude, 0), 0, self.or_(high, self.and_(bits, 0x80000000)))
+        # Emit extui directly so PackExactHighWord matches the vector shift;
+        # the left shift by 32 discards the upper bits on scalar fallback too.
+        u64_ty = high.type.with_element_ty(tl.uint64) if high.type.is_block() else tl.uint64
+        wide_high = self.tensor(self.builder.create_int_cast(high.handle, u64_ty.to_ir(self.builder), False), u64_ty)
+        bits = self.shl(wide_high, 32)
+        if x.type.is_block() and not isinstance(self.builder, InterpreterBuilder):
+            # This high word has at least 13 trailing zeros. The vector pass can
+            # pack it through FP32 exactly; scalarized code keeps its integer shift.
+            bits.handle.set_attr("ascend.exact_fp32_high_word", self.builder.get_unit_attr())
+        return self.bitcast(bits, tl.float64)
+
+    def _fp64_to_int8(self, x: TensorTy, saturate: bool) -> TensorTy:
+        bits = self.bitcast(x, tl.uint64)
+        # 910B scalarizes 64-bit shifts. Extract the upper word as two exact
+        # 16-bit fields using vector AND, S64 -> FP32 and power-of-two scaling.
+        if x.type.is_block():
+            upper = self.bitcast(self.and_(bits, 0xffff000000000000), tl.int64)
+            middle = self.bitcast(self.and_(bits, 0x0000ffff00000000), tl.int64)
+            hi = self.cast(self.mul(self.cast(upper, tl.float32), 2.**-32, False), tl.int32)
+            mid = self.cast(self.mul(self.cast(middle, tl.float32), 2.**-32, False), tl.int32)
+            high = self.or_(hi, mid)
+        else:
+            high = self.cast(self.lshr(bits, 32), tl.int32)
+        low = self.cast(bits, tl.uint32)
+        negative = self.less_than(high, 0)
+        fraction = self.and_(high, 0xfffff)
+        exponent = self.sub(self.and_(self.lshr(high, 20), 0x7ff), 1023, False)
+        window = self.or_(fraction, 1 << 20)
+        origin = 20
+        if not saturate:
+            # Only the eight bits immediately above the binary point contribute
+            # to a wrapping result. Pick a significand window with eight bits
+            # of overlap. Every window is at most 24 bits and exact in FP32.
+            low_high16 = self.and_(self.ashr(self.bitcast(low, tl.int32), 16), 0xffff)
+            middle = self.or_(self.shl(self.and_(window, 255), 16), low_high16)
+            bottom = self.cast(self.and_(low, 0xffffff), tl.int32)
+            use_high = self.less_equal(exponent, 20)
+            use_middle = self.less_equal(exponent, 36)
+            window = self.where(use_high, window, self.where(use_middle, middle, bottom))
+            origin = self.where(use_high, 20, self.where(use_middle, 36, 52))
+        bounded_exp = self.minimum(self.maximum(exponent, 0, tl.PropagateNan.NONE), 7 if saturate else 59,
+                                   tl.PropagateNan.NONE)
+        scale_exp = self.add(self.sub(bounded_exp, origin, False), 127, False)
+        scale = self.bitcast(self.shl(scale_exp, 23), tl.float32)
+        integer = self.cast(self.mul(self.cast(window, tl.float32), scale, False), tl.int32)
+        signed = self.where(negative, self.minus(integer), integer)
+        if saturate:
+            signed = self.where(self.greater_equal(exponent, 7), self.where(negative, -128, 127), signed)
+            nan = self.and_(self.equal(exponent, 1024), self.not_equal(self.or_(fraction, low), 0))
+            signed = self.where(nan, 0, signed)
+        else:
+            signed = self.where(self.greater_equal(exponent, 60), 0, signed)
+        return self.cast(self.where(self.less_than(exponent, 0), 0, signed), tl.int8)
+
+    def _int32_to_bf16(self, x: TensorTy) -> TensorTy:
+        # Above 2**24, converting to FP32 can round a neighbor onto a BF16
+        # midpoint. All such midpoints are multiples of 256. Map each open
+        # interval between multiples of 256 to its exactly representable
+        # center, preserving the side of every tie, also for negative x.
+        exact_limit = 1 << 24
+        large = self.or_(self.less_than(x, -exact_limit), self.greater_than(x, exact_limit))
+        lower = self.and_(x, -256)
+        adjust = self.and_(large, self.not_equal(x, lower))
+        exact = self.where(adjust, self.or_(lower, 128), x)
+        bits = self.bitcast(self.cast(exact, tl.float32), tl.int32)
+        # All results are finite. Bias the discarded 16 bits for ties-to-even.
+        odd = self.and_(self.lshr(bits, 16), 1)
+        biased = self.add(bits, self.add(0x7fff, odd, False), False)
+        return self.bitcast(self.cast(self.lshr(biased, 16), tl.uint16), tl.bfloat16)
+
+    def _uint32_to_fp32(self, x: TensorTy) -> TensorTy:
+        # Split into two exact 16-bit signed halves; their FP32 sum performs one
+        # exact IEEE-754 RTNE rounding without hardware uitofp.
+        i32 = self.bitcast(x, tl.int32)
+        hi = self.and_(self.lshr(i32, 16), 0xffff)
+        lo = self.and_(i32, 0xffff)
+        return self.add(self.mul(self.cast(hi, tl.float32), 65536.0, False), self.cast(lo, tl.float32), False)
+
+    def _uint32_to_bf16(self, x: TensorTy) -> TensorTy:
+        # Above 2**24, every BF16 midpoint is a multiple of 65536 (hence 512),
+        # and every multiple of 256 up to 2**32 - 256 is exact in FP32.
+        i32 = self.bitcast(x, tl.int32)
+        large = self.not_equal(self.and_(i32, -0x01000000), 0)
+        lower = self.and_(i32, -512)
+        adjust = self.and_(large, self.not_equal(i32, lower))
+        exact = self.bitcast(self.where(adjust, self.or_(lower, 256), i32), tl.uint32)
+        bits = self.bitcast(self._uint32_to_fp32(exact), tl.int32)
+        odd = self.and_(self.lshr(bits, 16), 1)
+        biased = self.add(bits, self.add(0x7fff, odd, False), False)
+        return self.bitcast(self.cast(self.lshr(biased, 16), tl.uint16), tl.bfloat16)
+
+    def _uint64_to_fp32(self, x: TensorTy) -> TensorTy:
+        # Zero 64-bit shifts, zero i64 add/sub, and zero i64 vector compares
+        # (910B/910C AIV lacks 64-bit vadd/vcmp; sitofp(k, f32) preserves sign
+        # and zero-ness for all i64).
+        s = self.bitcast(x, tl.int64)
+        zero_f32 = self.scalar_constant(0.0, tl.float32)
+        low_res = self.cast(s, tl.float32)
+        is_neg = self.less_than(low_res, zero_f32)
+        r_hi = self.and_(s, self.scalar_constant(0x7fffff0000000000, tl.int64))
+        base_f32 = self.add(self.cast(r_hi, tl.float32), self.scalar_constant(2.**63, tl.float32), False)
+        bit39 = self.not_equal(self.cast(self.and_(s, self.scalar_constant(1 << 39, tl.int64)), tl.float32), zero_f32)
+        low39 = self.not_equal(self.cast(self.and_(s, self.scalar_constant((1 << 39) - 1, tl.int64)), tl.float32),
+                               zero_f32)
+        odd = self.not_equal(self.cast(self.and_(r_hi, self.scalar_constant(1 << 40, tl.int64)), tl.float32), zero_f32)
+        round_up = self.and_(bit39, self.or_(low39, odd))
+        high_res = self.where(round_up, self.add(base_f32, self.scalar_constant(2.**40, tl.float32), False), base_f32)
+        return self.where(is_neg, high_res, low_res)
+
+    def _uint64_to_bf16(self, x: TensorTy) -> TensorTy:
+        # Cascade three sticky-bit bands so every value is exact in FP32 before
+        # single-rounding RTNE to BF16, with zero 64-bit shifts or i64 compares.
+        s = self.bitcast(x, tl.int64)
+        zero_f32 = self.scalar_constant(0.0, tl.float32)
+        for thresh, low_bits in ((24, 16), (39, 31), (54, 46)):
+            hi = self.not_equal(self.cast(self.and_(s, self.scalar_constant(-(1 << thresh), tl.int64)), tl.float32),
+                                zero_f32)
+            lo = self.not_equal(
+                self.cast(self.and_(s, self.scalar_constant((1 << low_bits) - 1, tl.int64)), tl.float32), zero_f32)
+            adjusted = self.or_(self.and_(s, self.scalar_constant(-(1 << low_bits), tl.int64)),
+                                self.scalar_constant(1 << (low_bits - 1), tl.int64))
+            s = self.where(self.and_(hi, lo), adjusted, s)
+        bits = self.bitcast(self._uint64_to_fp32(self.bitcast(s, tl.uint64)), tl.int32)
+        odd = self.and_(self.lshr(bits, 16), 1)
+        biased = self.add(bits, self.add(0x7fff, odd, False), False)
+        return self.bitcast(self.cast(self.lshr(biased, 16), tl.uint16), tl.bfloat16)
+
+    def _fp32_to_uint_910b(self, x: TensorTy, dst_sca_ty: tl.dtype) -> TensorTy:
+        if dst_sca_ty == tl.uint16:
+            return self.cast(self.cast(x, tl.int32), tl.uint16)
+        if dst_sca_ty == tl.uint64 and not x.type.is_block():
+            # Scalar fptosi f32 -> i64 saturates at INT32_MAX on 910B PIPE_S.
+            # Split into two exact < 2**32 unsigned halves via scalar f32 -> u32.
+            hi = self._fp32_to_uint_910b(self.mul(x, self.scalar_constant(2.**-32, tl.float32), False), tl.uint32)
+            hi_f32 = self.mul(self._uint32_to_fp32(hi), self.scalar_constant(2.**32, tl.float32), False)
+            lo = self._fp32_to_uint_910b(self.sub(x, hi_f32, False), tl.uint32)
+            return self.or_(self.shl(self.cast(hi, tl.uint64), self.scalar_constant(32, tl.uint64)),
+                            self.cast(lo, tl.uint64))
+        signed_ty = tl.int32 if dst_sca_ty == tl.uint32 else tl.int64
+        half_range = self.scalar_constant(2.**(signed_ty.int_bitwidth - 1), tl.float32)
+        high = self.greater_equal(x, half_range)
+        adjusted = self.where(high, self.sub(x, half_range, False), x)
+        signed = self.cast(adjusted, signed_ty)
+        bias = self.scalar_constant(signed_ty.get_int_min_value(), signed_ty)
+        result = self.where(high, self.xor_(signed, bias), signed)
+        return self.bitcast(result, dst_sca_ty)
+
+    def _saturate_to_byte_910b(self, x: TensorTy, dst: tl.dtype) -> TensorTy:
+        # BiSheng lowers saturating F16/F32 -> S8 to vector conversions. F32
+        # represents every INT8 exactly, including both saturation boundaries.
+        if x.dtype == tl.uint64:
+            signed = self.cast(self.bitcast(x, tl.int64), tl.float32)
+            x = self.where(self.less_than(signed, 0.), self.to_tensor(127.), signed)
+        if x.dtype in (tl.int32, tl.int64, tl.bfloat16):
+            x = self.cast(x, tl.float32)
+        elif x.dtype in (tl.int8, tl.int16):
+            x = self.cast(x, tl.float16)
+        ty = x.type.with_element_ty(dst)
+        convert = self.builder.create_fp_to_si if dst.is_int_signed() else self.builder.create_fp_to_ui
+        handle = convert(x.handle, ty.to_ir(self.builder))
+        # Keep this SSA value distinct from an ordinary cast through CSE.
+        handle.set_attr("ascend.saturate", self.builder.get_unit_attr())
+        self.builder.create_annotation_mark(handle, "overflow_mode", self.builder.get_string_attr("saturate"))
+        return self.tensor(handle, ty)
+
+    def _fp8_to_fp32_bits(self, x: TensorTy) -> TensorTy:
+        # Constant-shift vectorized FP8 -> FP32 bit synthesis for all 5 formats.
+        # Subnormals are synthesized via normal-only FP32 subtraction to avoid
+        # variable shifts (which scalarize on 910B/910C).
+        fmt = x.dtype
+        u = self.cast(self.bitcast(x, tl.uint8), tl.int32)
+        sign = self.shl(self.and_(u, 0x80), 24)
+        mag = self.and_(u, 0x7F)
+        if fmt.is_fp8e4b15():
+            mag = self.minimum(mag, 0x7E, tl.PropagateNan.NONE)
+        m_bits = fmt.fp_mantissa_width
+        bias = fmt.exponent_bias
+        shift = 23 - m_bits
+        min_norm = 1 << m_bits
+        base_bits = (128 - bias) << 23
+        mag_shifted = self.shl(mag, shift)
+        norm_bits = self.add(mag_shifted, (127 - bias) << 23, False)
+        base_f32 = self.bitcast(self.scalar_constant(base_bits, tl.int32), tl.float32)
+        sub_f32 = self.sub(self.bitcast(self.or_(mag_shifted, base_bits), tl.float32), base_f32, False)
+        sub_bits = self.bitcast(sub_f32, tl.int32)
+        res = self.or_(sign, self.where(self.less_than(mag, min_norm), sub_bits, norm_bits))
+        if fmt.is_fp8e4nv():
+            res = self.where(self.equal(mag, 0x7F), self.or_(sign, 0x7FC00000), res)
+        elif fmt.is_fp8e5():
+            res = self.where(
+                self.equal(mag, 0x7C),
+                self.or_(sign, 0x7F800000),
+                self.where(self.greater_than(mag, 0x7C), self.or_(sign, 0x7FC00000), res),
+            )
+        elif fmt.is_fp8e4b8() or fmt.is_fp8e5b16():
+            res = self.where(self.equal(u, 0x80), 0x7FC00000, res)
+        return res
+
+    def _fp8_to_fp32(self, x: TensorTy) -> TensorTy:
+        return self.bitcast(self._fp8_to_fp32_bits(x), tl.float32)
+
+    def _fp8_to_bf16(self, x: TensorTy) -> TensorTy:
+        # Every value across all 5 FP8 formats has 16 trailing zero bits in FP32.
+        bits = self._fp8_to_fp32_bits(x)
+        return self.bitcast(self.cast(self.lshr(bits, 16), tl.uint16), tl.bfloat16)
+
+    def _fp8_to_fp16(self, x: TensorTy) -> TensorTy:
+        # Fast 16-bit vector paths for OCP FP8 formats (2x AIV lane throughput).
+        # Avoid i16 cmpi (which scalarizes on 910B/910C) using branchless ashr
+        # masks and exact FP16 comparisons on 0..127.
+        if x.dtype.is_fp8e5():
+            u16 = self.cast(self.bitcast(x, tl.uint8), tl.int16)
+            res = self.shl(u16, 8)
+            mag = self.and_(u16, 0x7F)
+            nan_mask = self.ashr(self.sub(0x7C, mag, False), 15)
+            res = self.or_(res, self.and_(nan_mask, 0x0200))
+            return self.bitcast(res, tl.float16)
+        if x.dtype.is_fp8e4nv():
+            u16 = self.cast(self.bitcast(x, tl.uint8), tl.int16)
+            sign = self.shl(self.and_(u16, 0x80), 8)
+            mag = self.and_(u16, 0x7F)
+            mag_sh = self.shl(mag, 7)
+            norm = self.add(mag_sh, 8 << 10, False)
+            base_f16 = self.bitcast(self.scalar_constant(0x2400, tl.int16), tl.float16)
+            sub = self.bitcast(
+                self.sub(self.bitcast(self.or_(mag_sh, 0x2400), tl.float16), base_f16, False),
+                tl.int16,
+            )
+            mag_f16 = self.cast(mag, tl.float16)
+            res = self.or_(sign, self.where(self.less_than(mag_f16, 8.0), sub, norm))
+            res = self.where(self.equal(mag_f16, 127.0), self.or_(sign, 0x7E00), res)
+            return self.bitcast(res, tl.float16)
+        # 910B/910C FP16 preserves all subnormals down to 2^-24 with zero DAZ.
+        return self.cast(self._fp8_to_fp32(x), tl.float16)
+
+    def _fp8_to_fp64(self, x: TensorTy) -> TensorTy:
+        from triton.runtime.interpreter import InterpreterBuilder
+
+        bits = self._fp8_to_fp32_bits(x)
+        sign = self.and_(bits, -0x80000000)
+        mag = self.and_(bits, 0x7FFFFFFF)
+        high = self.add(self.lshr(mag, 3), (1023 - 127) << 20, False)
+        high = self.where(self.equal(mag, 0), 0, high)
+        high = self.where(self.equal(mag, 0x7F800000), 0x7FF00000, high)
+        high = self.where(self.greater_than(mag, 0x7F800000), 0x7FF80000, high)
+        high = self.or_(high, sign)
+        high_u64_ty = high.type.with_element_ty(tl.uint64)
+        high_u64 = self.tensor(
+            self.builder.create_int_cast(high.handle, high_u64_ty.to_ir(self.builder), False),
+            high_u64_ty,
+        )
+        bits64 = self.shl(high_u64, 32)
+        if x.type.is_block() and not isinstance(self.builder, InterpreterBuilder):
+            # Every FP8 -> FP64 high word has >= 17 trailing zeros and packs
+            # bit-exact through PackExactHighWord (including -0.0, +-Inf, +-qNaN).
+            bits64.handle.set_attr("ascend.exact_fp32_high_word", self.builder.get_unit_attr())
+        return self.bitcast(bits64, tl.float64)
+
+    def _fp64_to_fp32_rto(self, x: TensorTy) -> TensorTy:
+        # Round-to-odd narrowing from FP64 to FP32 without 64-bit vector shifts.
+        # Folding discarded low bits into the FP32 LSB eliminates double rounding
+        # for subsequent FP32 -> FP8 or E2M1 RTNE and RTZ conversions.
+        bits = self.bitcast(x, tl.uint64)
+        if x.type.is_block():
+            upper = self.bitcast(self.and_(bits, 0xFFFF000000000000), tl.int64)
+            middle = self.bitcast(self.and_(bits, 0x0000FFFF00000000), tl.int64)
+            hi = self.cast(self.mul(self.cast(upper, tl.float32), 2.**-32, False), tl.int32)
+            mid = self.cast(self.mul(self.cast(middle, tl.float32), 2.**-32, False), tl.int32)
+            high = self.or_(hi, mid)
+        else:
+            high = self.cast(self.lshr(bits, 32), tl.int32)
+        low = self.cast(bits, tl.int32)
+        sign = self.and_(high, -0x80000000)
+        exp64 = self.and_(self.lshr(high, 20), 0x7FF)
+        frac_hi = self.and_(high, 0xFFFFF)
+        exp32 = self.sub(exp64, 896, False)
+        low_hi3 = self.and_(self.lshr(low, 29), 7)
+        sticky = self.where(self.not_equal(self.and_(low, 0x1FFFFFFF), 0), 1, 0)
+        m32 = self.or_(self.or_(self.shl(frac_hi, 3), low_hi3), sticky)
+        norm = self.or_(self.shl(exp32, 23), m32)
+        is_zero = self.and_(self.equal(self.and_(high, 0x7FFFFFFF), 0), self.equal(low, 0))
+        under = self.where(is_zero, 0, 27 << 23)
+        res = self.where(self.less_equal(exp32, 0), under, norm)
+        res = self.where(self.greater_equal(exp32, 255), 0x7F000000, res)
+        is_nan = self.and_(self.equal(exp64, 0x7FF), self.not_equal(self.or_(frac_hi, low), 0))
+        is_inf = self.and_(self.equal(exp64, 0x7FF), self.equal(self.or_(frac_hi, low), 0))
+        res = self.where(is_inf, 0x7F800000, res)
+        res = self.where(is_nan, 0x7FC00000, res)
+        return self.bitcast(self.or_(sign, res), tl.float32)
+
+    def _fp32_to_fp8(self, x: TensorTy, dst: tl.dtype, rounding, sign8: Optional[TensorTy] = None) -> TensorTy:
+        # Constant-shift satfinite FP32 -> FP8 encoder (RTNE and RTZ) for all 5
+        # FP8 formats. Uses magic-exponent addition (RTNE) and scaled int32 cast
+        # (RTZ) for subnormals so zero variable shifts are emitted.
+        b = self.bitcast(x, tl.int32)
+        if sign8 is None:
+            sign8 = self.and_(self.lshr(b, 24), 0x80)
+        ab = self.and_(b, 0x7FFFFFFF)
+        m_bits = dst.fp_mantissa_width
+        bias = dst.exponent_bias
+        s = 23 - m_bits
+        max_code, max_mag_bits = {
+            tl.float8e4nv: (0x7E, 0x43E00000),
+            tl.float8e5: (0x7B, 0x47600000),
+            tl.float8e4b8: (0x7F, 0x43700000),
+            tl.float8e5b16: (0x7F, 0x47600000),
+            tl.float8e4b15: (0x7E, 0x3FE00000),
+        }[dst]
+        min_norm_bits = (128 - bias) << 23
+        clamped = self.minimum(ab, max_mag_bits, tl.PropagateNan.NONE)
+        if rounding == ir.ROUNDING_MODE.RTZ:
+            norm_code = self.sub(self.lshr(clamped, s), (127 - bias) << m_bits, False)
+        else:
+            round_bias = self.add((1 << (s - 1)) - 1, self.and_(self.lshr(clamped, s), 1), False)
+            norm_code = self.sub(self.lshr(self.add(clamped, round_bias, False), s), (127 - bias) << m_bits, False)
+        is_sub = self.less_than(ab, min_norm_bits)
+        sub_in = self.bitcast(self.where(is_sub, ab, 0), tl.float32)
+        if rounding == ir.ROUNDING_MODE.RTZ:
+            sub_code = self.cast(self.mul(sub_in, float(2.0**(bias + m_bits - 1)), False), tl.int32)
+        else:
+            magic_bits = (151 - bias - m_bits) << 23
+            magic_f32 = self.bitcast(self.scalar_constant(magic_bits, tl.int32), tl.float32)
+            sub_code = self.sub(self.bitcast(self.add(sub_in, magic_f32, False), tl.int32), magic_bits, False)
+        code = self.where(is_sub, sub_code, norm_code)
+        code = self.where(self.greater_equal(ab, max_mag_bits), max_code, code)
+        out = self.or_(sign8, self.and_(code, 0x7F))
+        is_nan = self.greater_than(ab, 0x7F800000)
+        if dst.is_fp8e4nv():
+            out = self.where(is_nan, self.or_(sign8, 0x7F), out)
+        elif dst.is_fp8e5():
+            out = self.where(is_nan, self.or_(sign8, 0x7E), out)
+        elif dst.is_fp8e4b8() or dst.is_fp8e5b16():
+            out = self.where(self.equal(self.and_(code, 0x7F), 0), 0, out)
+            out = self.where(is_nan, 0x80, out)
+        else:
+            out = self.where(is_nan, 0x7E, out)
+        return self.bitcast(self.cast(out, tl.uint8), dst)
+
+    def _int_to_fp8(self, x: TensorTy, dst: tl.dtype) -> TensorTy:
+        # Avoid uint16 -> int32 extui and uint16/32/64 -> float BiShengIR bugs.
+        src = x.dtype
+        if src.is_bool():
+            one_code = self._encode_fp8_scalar_bits(1.0, dst)
+            return self.bitcast(
+                self.where(x, self.scalar_constant(one_code, tl.uint8), self.scalar_constant(0, tl.uint8)),
+                dst,
+            )
+        if src == tl.uint8:
+            f32 = self.cast(self.cast(x, tl.int32), tl.float32)
+        elif src == tl.uint16:
+            wide = self.and_(self.cast(self.bitcast(x, tl.int16), tl.int32), 0xFFFF)
+            f32 = self.cast(wide, tl.float32)
+        elif src == tl.uint32:
+            signed = self.bitcast(x, tl.int32)
+            clamped = self.where(self.or_(self.less_than(signed, 0), self.greater_equal(signed, 65536)), 65536, signed)
+            f32 = self.cast(clamped, tl.float32)
+        elif src == tl.uint64:
+            # Avoid 64-bit integer vector compares (which scalarize on 910B/910C).
+            # sitofp(i64 -> f32) is exact for all |x| <= 2^24 (>> max FP8 57344)
+            # and negative iff x >= 2^63.
+            signed_f32 = self.cast(self.bitcast(x, tl.int64), tl.float32)
+            f32 = self.where(self.less_than(signed_f32, 0.0), 65536.0, signed_f32)
+        elif src == tl.int64:
+            f32 = self.cast(x, tl.float32)
+        elif src == tl.int32:
+            clamped = self.minimum(self.maximum(x, -65536, tl.PropagateNan.NONE), 65536, tl.PropagateNan.NONE)
+            f32 = self.cast(clamped, tl.float32)
+        else:
+            f32 = self.cast(x, tl.float32)
+        return self._fp32_to_fp8(f32, dst, ir.ROUNDING_MODE.RTNE)
+
+    def _fp8_to_int(self, x: TensorTy, dst: tl.dtype, saturate: bool) -> TensorTy:
+        # Route through signed int32 to avoid BiShengIR float -> uint16/32/64 gaps.
+        if dst.is_bool():
+            bits = self.bitcast(x, tl.uint8)
+            if x.dtype.is_fp8e4b8() or x.dtype.is_fp8e5b16():
+                return self.not_equal(bits, 0)
+            return self.not_equal(self.and_(bits, 0x7F), 0)
+        f32 = self._fp8_to_fp32(x)
+        f32_bits = self.bitcast(f32, tl.int32)
+        ab = self.and_(f32_bits, 0x7FFFFFFF)
+        safe_f32 = self.where(self.less_than(ab, 0x7F800000), f32, 0.0)
+        i32 = self.cast(safe_f32, tl.int32)
+
+        def i32_to_dst(val):
+            if dst == tl.int32:
+                return val
+            if dst == tl.uint32:
+                return self.bitcast(val, tl.uint32)
+            dst_ty = val.type.with_element_ty(dst)
+            return self.tensor(self.builder.create_int_cast(val.handle, dst_ty.to_ir(self.builder), True), dst_ty)
+
+        if not saturate:
+            return i32_to_dst(i32)
+        has_inf = x.dtype.is_fp8e5()
+        if dst in (tl.uint8, tl.int16, tl.uint16):
+            lo, hi = dst.get_int_min_value(), dst.get_int_max_value()
+            clamped = self.minimum(self.maximum(i32, lo, tl.PropagateNan.NONE), hi, tl.PropagateNan.NONE)
+            if has_inf:
+                is_pos_inf = self.equal(f32_bits, 0x7F800000)
+                is_neg_inf = self.equal(f32_bits, -0x00800000)
+                clamped = self.where(is_pos_inf, hi, self.where(is_neg_inf, lo, clamped))
+            return i32_to_dst(clamped)
+        if dst.is_int_unsigned():
+            i32 = self.maximum(i32, 0, tl.PropagateNan.NONE)
+        out = i32_to_dst(i32)
+        if not has_inf:
+            return out
+        is_pos_inf = self.equal(f32_bits, 0x7F800000)
+        is_neg_inf = self.equal(f32_bits, -0x00800000)
+        lo = self.scalar_constant(dst.get_int_min_value(), dst)
+        hi = self.scalar_constant(dst.get_int_max_value(), dst)
+        return self.where(is_pos_inf, hi, self.where(is_neg_inf, lo, out))
+
     def cast(self, input: TensorTy, dst_ty: tl.dtype, fp_downcast_rounding: Optional[str] = None,
              overflow_mode: Optional[str] = None) -> TensorTy:
         src_ty = input.type
@@ -871,7 +1365,93 @@ class TritonSemantic(Generic[TensorTy]):
                                  "Source scalar type is " + str(src_sca_ty) + " and destination type is " +
                                  str(dst_sca_ty))
 
-        if (src_sca_ty.is_fp8e4b15() or dst_sca_ty.is_fp8e4b15()):
+        # Pointer names can contain "fp8". Resolve pointers before numeric casts.
+        if src_sca_ty.is_ptr() and dst_sca_ty.is_int():
+            bitwidth = dst_sca_ty.int_bitwidth
+            if bitwidth == 64:
+                return self.tensor(self.builder.create_ptr_to_int(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
+            if bitwidth == 1:
+                return self.not_equal(self.cast(input, tl.int64), self.tensor(self.builder.get_int64(0), tl.int64))
+
+        if src_sca_ty.is_int() and dst_sca_ty.is_ptr():
+            if src_sca_ty.primitive_bitwidth < 64:
+                input = self.cast(input, tl.int64)
+            return self.tensor(self.builder.create_int_to_ptr(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
+
+        if src_sca_ty.is_ptr() and dst_sca_ty.is_ptr():
+            return self.tensor(self.builder.create_bitcast(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
+
+        if src_sca_ty.is_ptr() or dst_sca_ty.is_ptr():
+            raise TypeError(f"cannot cast {src_ty} to {dst_ty}")
+
+        if src_sca_ty == tl.int32 and dst_sca_ty == tl.bfloat16:
+            from triton.runtime.interpreter import InterpreterBuilder
+            if is_ascend_910b_arch(self.builder.options.arch) or isinstance(self.builder, InterpreterBuilder):
+                return self._int32_to_bf16(input)
+
+        if src_sca_ty == tl.uint32 and dst_sca_ty == tl.bfloat16:
+            from triton.runtime.interpreter import InterpreterBuilder
+            if is_ascend_910b_arch(self.builder.options.arch) or isinstance(self.builder, InterpreterBuilder):
+                return self._uint32_to_bf16(input)
+
+        if src_sca_ty == tl.uint64 and dst_sca_ty == tl.bfloat16:
+            from triton.runtime.interpreter import InterpreterBuilder
+            if is_ascend_910b_arch(self.builder.options.arch) or isinstance(self.builder, InterpreterBuilder):
+                return self._uint64_to_bf16(input)
+
+        int8_on_910b = tl.int8 in (src_sca_ty, dst_sca_ty) and is_ascend_910b_arch(self.builder.options.arch)
+        if tl.int8 in (src_sca_ty, dst_sca_ty):
+            other = dst_sca_ty if src_sca_ty.is_int8() else src_sca_ty
+            storage_ty = self._software_storage_type(other)
+            if storage_ty == tl.uint8:
+                if src_sca_ty.is_int8():
+                    return self._int8_to_fp8(input, dst_sca_ty)
+                return self._fp8_to_int8(input, overflow_mode == "saturate")
+            if storage_ty == tl.uint64:
+                if src_sca_ty.is_int8():
+                    return self._int8_to_fp64(input)
+                return self._fp64_to_int8(input, overflow_mode == "saturate")
+
+        from triton.runtime.interpreter import InterpreterBuilder
+        is_interp = isinstance(self.builder, InterpreterBuilder)
+        if (src_sca_ty.is_fp8() or dst_sca_ty.is_fp8()) and (is_ascend_910b_arch(self.builder.options.arch) or
+                                                             (is_interp and
+                                                              (src_sca_ty.is_int() or dst_sca_ty.is_int()))):
+            if src_sca_ty.is_fp8() and dst_sca_ty.is_fp8():
+                return self._fp32_to_fp8(self._fp8_to_fp32(input), dst_sca_ty, ir.ROUNDING_MODE.RTNE)
+            if src_sca_ty.is_fp8() and dst_sca_ty.is_floating():
+                if dst_sca_ty.is_fp32():
+                    return self._fp8_to_fp32(input)
+                if dst_sca_ty.is_bf16():
+                    return self._fp8_to_bf16(input)
+                if dst_sca_ty.is_fp16():
+                    return self._fp8_to_fp16(input)
+                if dst_sca_ty.is_fp64():
+                    return self._fp8_to_fp64(input)
+            if src_sca_ty.is_floating() and dst_sca_ty.is_fp8():
+                sign8 = None
+                if src_sca_ty.is_fp64():
+                    f32 = self._fp64_to_fp32_rto(input)
+                elif src_sca_ty.is_fp32():
+                    f32 = input
+                else:
+                    # 910B/910C hardware vcast f16/bf16 -> f32 canonicalizes
+                    # -NaN to +qNaN; extract the source sign bit first.
+                    raw16 = self.cast(self.bitcast(input, tl.int16), tl.int32)
+                    sign8 = self.and_(self.lshr(raw16, 8), 0x80)
+                    f32 = self.cast(input, tl.float32)
+                return self._fp32_to_fp8(f32, dst_sca_ty, fp_downcast_rounding, sign8=sign8)
+            if src_sca_ty.is_int() and dst_sca_ty.is_fp8():
+                return self._int_to_fp8(input, dst_sca_ty)
+            if src_sca_ty.is_fp8() and dst_sca_ty.is_int():
+                return self._fp8_to_int(input, dst_sca_ty, overflow_mode == "saturate")
+
+        if (overflow_mode == "saturate" and src_sca_ty.is_floating() and dst_sca_ty.is_int()
+                and not dst_sca_ty.is_bool()
+                and not (dst_sca_ty.is_int8() and src_sca_ty in (tl.float16, tl.bfloat16, tl.float32))):
+            raise ValueError(f"Saturating {src_sca_ty} to {dst_sca_ty} is unsupported")
+
+        if (src_sca_ty.is_fp8e4b15() or dst_sca_ty.is_fp8e4b15()) and not is_interp:
             assert self.builder.codegen_fns.get(
                 "convert_custom_types") is not None, "target doesn't provide conversion for this type."
             return self.builder.codegen_fns["convert_custom_types"](input, dst_ty, fp_downcast_rounding, _semantic=self)
@@ -882,6 +1462,23 @@ class TritonSemantic(Generic[TensorTy]):
            use_custom_rounding:
             return self.tensor(
                 self.builder.create_fp_to_fp(input.handle, dst_ty.to_ir(self.builder), fp_downcast_rounding), dst_ty)
+
+        if dst_sca_ty.is_int8():
+            if overflow_mode == "saturate":
+                if int8_on_910b and src_ty.is_block() and src_sca_ty in (tl.int16, tl.int32, tl.int64, tl.uint64,
+                                                                         tl.float16, tl.bfloat16, tl.float32):
+                    return self._saturate_to_byte_910b(input, dst_sca_ty)
+                if src_sca_ty in (tl.float16, tl.bfloat16, tl.float32):
+                    fp32_val = self.cast(input, tl.float32)
+                    fp32_val = self.where(self.equal(fp32_val, fp32_val), fp32_val, 0.)
+                    fp32_val = self.clamp(fp32_val, self.to_tensor(-128.), self.to_tensor(127.), tl.PropagateNan.NONE)
+                    return self.cast(self.cast(fp32_val, tl.int32), dst_sca_ty)
+            elif src_sca_ty in (tl.float16, tl.bfloat16, tl.float32):
+                fp32_val = self.cast(input, tl.float32)
+                # At and beyond 2**31 each finite FP32 value has a zero low byte.
+                magnitude = self.and_(self.bitcast(fp32_val, tl.int32), 0x7fffffff)
+                safe = self.where(self.less_than(magnitude, 0x4f000000), fp32_val, 0.)
+                return self.cast(self.cast(safe, tl.int32), dst_sca_ty)
 
         # bf16 <=> (not fp32)
         if (src_sca_ty.is_fp16() and not dst_sca_ty.is_fp32()) or \
@@ -915,13 +1512,51 @@ class TritonSemantic(Generic[TensorTy]):
                 ty = input.dtype.to_ir(self.builder)
                 _0 = self.tensor(self.builder.get_null_value(ty), input.dtype)
                 return self.not_equal(input, _0)
-            elif overflow_mode == "saturate" and \
-                (src_sca_ty.is_int_unsigned() or dst_sca_ty.is_int_unsigned()) and \
-                src_sca_ty.int_bitwidth >= dst_sca_ty.int_bitwidth:
-                return self.cast(self.cast(input, tl.float32), dst_sca_ty)
-            else:
-                return self.tensor(self.builder.create_int_cast(input.handle, dst_ty.to_ir(self.builder), sign_extend),
+            if overflow_mode == "saturate":
+                lo, hi = dst_sca_ty.get_int_min_value(), dst_sca_ty.get_int_max_value()
+                if int8_on_910b and src_ty.is_block() and src_sca_ty.is_int8() and dst_sca_ty.is_uint8():
+                    return self._saturate_to_byte_910b(input, dst_sca_ty)
+                if src_sca_ty.is_int8() and dst_sca_ty.is_int_unsigned():
+                    # Perform the max in I16; a byte max is legalized through floating-point arithmetic on 910B.
+                    wide = self.cast(input, tl.int16)
+                    clipped = self.maximum(wide, self.scalar_constant(0, tl.int16), tl.PropagateNan.NONE)
+                    return self.cast(clipped, dst_sca_ty)
+                if src_sca_ty in (tl.uint16, tl.uint32, tl.uint64) and src_sca_ty.get_int_max_value() > hi:
+                    # Bias the unsigned order into signed lanes for the hardware signed minimum.
+                    signed_ty = tl.get_int_dtype(src_sca_ty.int_bitwidth, signed=True)
+                    bias = signed_ty.get_int_min_value()
+                    signed = self.bitcast(input, signed_ty)
+                    biased = self.xor_(signed, self.scalar_constant(bias, signed_ty))
+                    bounded = self.minimum(biased, self.scalar_constant(hi + bias, signed_ty), tl.PropagateNan.NONE)
+                    same_width = src_sca_ty.int_bitwidth == dst_sca_ty.int_bitwidth
+                    bounded = self.xor_(bounded, self.scalar_constant(bias, signed_ty)) if same_width else bounded
+                    return self.cast(bounded, dst_sca_ty)
+                if src_sca_ty.get_int_min_value() < lo:
+                    input = self.maximum(input, self.scalar_constant(lo, src_sca_ty), tl.PropagateNan.NONE)
+                if src_sca_ty.get_int_max_value() > hi:
+                    input = self.minimum(input, self.scalar_constant(hi, src_sca_ty), tl.PropagateNan.NONE)
+            if (is_ascend_910b_arch(self.builder.options.arch) and not sign_extend
+                    and src_sca_ty in (tl.uint16, tl.uint32) and dst_sca_ty.int_bitwidth > src_sca_ty.int_bitwidth):
+                # BiShengIR on 910B/910C lowers arith.extui for u16/u32 widening
+                # as sign-extension. Sign-extend explicitly and mask off upper bits.
+                if src_sca_ty == tl.uint32:
+                    signed = self.bitcast(input, tl.int32)
+                    wide64 = self.tensor(self.builder.create_int_cast(signed.handle, dst_ty.to_ir(self.builder), True),
+                                         dst_ty)
+                    return self.and_(wide64, self.scalar_constant(0xffffffff, dst_sca_ty))
+                i32_ty = src_ty.with_element_ty(tl.int32) if src_ty.is_block() else tl.int32
+                signed = self.bitcast(input, tl.int16)
+                wide32 = self.tensor(self.builder.create_int_cast(signed.handle, i32_ty.to_ir(self.builder), True),
+                                     i32_ty)
+                zext32 = self.and_(wide32, self.scalar_constant(0xffff, tl.int32))
+                if dst_sca_ty == tl.int32:
+                    return zext32
+                if dst_sca_ty == tl.uint32:
+                    return self.bitcast(zext32, tl.uint32)
+                return self.tensor(self.builder.create_int_cast(zext32.handle, dst_ty.to_ir(self.builder), True),
                                    dst_ty)
+            return self.tensor(self.builder.create_int_cast(input.handle, dst_ty.to_ir(self.builder), sign_extend),
+                               dst_ty)
 
         # Casting standard floating types to integer types
         if src_sca_ty.is_standard_floating() and dst_sca_ty.is_int():
@@ -929,33 +1564,32 @@ class TritonSemantic(Generic[TensorTy]):
                 ty = input.dtype.to_ir(self.builder)
                 _0 = self.tensor(self.builder.get_null_value(ty), input.dtype)
                 return self.not_equal(input, _0)
-            elif dst_sca_ty.is_int_signed():
+            if (is_ascend_910b_arch(self.builder.options.arch) and src_sca_ty == tl.float32
+                    and dst_sca_ty in (tl.uint16, tl.uint32, tl.uint64)):
+                return self._fp32_to_uint_910b(input, dst_sca_ty)
+            if dst_sca_ty.is_int_signed():
                 return self.tensor(self.builder.create_fp_to_si(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
             else:
                 return self.tensor(self.builder.create_fp_to_ui(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
 
         # Casting integer types to standard floating types
         if src_sca_ty.is_int() and dst_sca_ty.is_standard_floating():
+            # Keep scalar uitofp to FP32 in TTIR. TritonToHFusion lowers it on 910B/910C.
+            if (is_ascend_910b_arch(self.builder.options.arch) and dst_sca_ty in (tl.float16, tl.bfloat16, tl.float32)
+                    and (src_ty.is_block() or dst_sca_ty != tl.float32)):
+                if src_sca_ty == tl.uint16:
+                    f32 = self.cast(self.cast(input, tl.int32), tl.float32)
+                    return f32 if dst_sca_ty == tl.float32 else self.cast(f32, dst_sca_ty)
+                if src_sca_ty == tl.uint32:
+                    f32 = self._uint32_to_fp32(input)
+                    return f32 if dst_sca_ty == tl.float32 else self.cast(f32, dst_sca_ty)
+                if src_sca_ty == tl.uint64:
+                    f32 = self._uint64_to_fp32(input)
+                    return f32 if dst_sca_ty == tl.float32 else self.cast(f32, dst_sca_ty)
             if src_sca_ty.is_bool() or not src_sca_ty.is_int_signed():
                 return self.tensor(self.builder.create_ui_to_fp(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
             else:
                 return self.tensor(self.builder.create_si_to_fp(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
-
-        # Casting pointer types to integer types
-        if src_sca_ty.is_ptr() and dst_sca_ty.is_int():
-            bitwidth = dst_sca_ty.int_bitwidth
-            if bitwidth == 64:
-                return self.tensor(self.builder.create_ptr_to_int(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
-            if bitwidth == 1:
-                return self.not_equal(self.cast(input, tl.int64), self.tensor(self.builder.get_int64(0), tl.int64))
-
-        # Casting integer types to pointer types
-        if src_sca_ty.is_int() and dst_sca_ty.is_ptr():
-            return self.tensor(self.builder.create_int_to_ptr(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
-
-        # Casting pointer types to pointer types
-        if src_sca_ty.is_ptr() and dst_sca_ty.is_ptr():
-            return self.tensor(self.builder.create_bitcast(input.handle, dst_ty.to_ir(self.builder)), dst_ty)
 
         assert False, f'cannot cast {input} to {dst_ty}'
 
@@ -1053,6 +1687,54 @@ class TritonSemantic(Generic[TensorTy]):
             return sorted(boundary_check)
         return ()
 
+    def _software_storage_type(self, dtype: tl.dtype) -> Optional[tl.dtype]:
+        from triton.runtime.interpreter import InterpreterBuilder
+
+        if (dtype.is_fp8() or dtype.is_fp64()) and (is_ascend_910b_arch(self.builder.options.arch)
+                                                    or isinstance(self.builder, InterpreterBuilder)):
+            return tl.uint8 if dtype.is_fp8() else tl.uint64
+        return None
+
+    def _encode_fp8_scalar_bits(self, value, elem: tl.dtype) -> int:
+        unsigned_zero = elem.is_fp8e4b8() or elem.is_fp8e5b16()
+        if value == 0:
+            sign = int(not unsigned_zero and math.copysign(1., value) < 0)
+            return sign << 7
+        if isinstance(value, float) and math.isnan(value):
+            if elem.is_fp8e4b15():
+                raise ValueError("fp8e4b15 has no NaN encoding")
+            return 0x80 if unsigned_zero else (0x7e if elem.is_fp8e5() else 0x7f)
+        # 2**16 overflows every supported FP8 format, including at ties-to-even.
+        magnitude = min(abs(value), 2**16)
+        width = elem.fp_mantissa_width
+        exponent = max(math.frexp(magnitude)[1] - 1, 1 - elem.exponent_bias)
+        code = ((exponent + elem.exponent_bias - 1) << width) + round(math.ldexp(magnitude, width - exponent))
+        if elem.is_fp8e4b15():
+            code = min(code, 0x7e)
+        elif unsigned_zero and code > 127:
+            code = 0x80
+        else:
+            code = min(code, 0x7c if elem.is_fp8e5() else 0x7f)
+        if value < 0 and (code or not unsigned_zero):
+            code |= 0x80
+        return code
+
+    def memory_value_to_tensor(self, value: TensorTy | tl.constexpr | int | float, ptr: TensorTy) -> TensorTy:
+        value = tl._unwrap_if_constexpr(value)
+        if not isinstance(value, (int, float)) or not ptr.dtype.is_ptr():
+            return self.to_tensor(value)
+        elem = ptr.dtype.element_ty.scalar
+        storage = self._software_storage_type(elem)
+        if storage is None:
+            return self.to_tensor(value)
+        if elem.is_fp64():
+            if value == 0:
+                sign = int(math.copysign(1., value) < 0)
+                return self.bitcast(self.scalar_constant(sign << 63, storage), elem)
+            return self.scalar_constant(float(value), elem)
+        code = self._encode_fp8_scalar_bits(value, elem)
+        return self.bitcast(self.scalar_constant(code, storage), elem)
+
     def _load_block_pointer(self, ptr, mask, other, boundary_check, padding, cache, eviction, is_volatile):
         # Load by a block pointer: `pointer_type<block_type<>>`
         # Block pointer can not have `mask` and `other` arguments
@@ -1061,8 +1743,11 @@ class TritonSemantic(Generic[TensorTy]):
 
         elt_ty = ptr.type.element_ty.element_ty
         assert elt_ty != tl.int1, "`tl.int1` should be rewritten in `tl.make_block_ptr`"
-        if elt_ty.is_int() and padding == ir.PADDING_OPTION.PAD_NAN:
-            raise ValueError("Padding option `nan` is not supported for integer block pointers")
+        if padding == ir.PADDING_OPTION.PAD_NAN:
+            if elt_ty.is_int():
+                raise ValueError("Padding option `nan` is not supported for integer block pointers")
+            if elt_ty.is_fp8e4b15():
+                raise ValueError("fp8e4b15 has no NaN encoding for block-pointer padding")
 
         # `dst_ty` is de-referenced type of the pointer type
         dst_ty = ptr.type.element_ty
@@ -1096,7 +1781,7 @@ class TritonSemantic(Generic[TensorTy]):
             elt_ty = ptr.type.scalar.element_ty
             # Use 0.0 for floating point types, 0 for integer types
             default_value = 0.0 if elt_ty.is_floating() else 0
-            other = self.to_tensor(default_value)
+            other = self.memory_value_to_tensor(default_value, ptr)
         # For a pointer of scalar, check the type of `mask` and `other`
         if not ptr.type.is_block():
             if mask and mask.type.is_block():
@@ -1382,7 +2067,7 @@ class TritonSemantic(Generic[TensorTy]):
         sem = self._str_to_sem(sem)
         scope = self._str_to_scope(scope)
         element_ty = ptr.type.scalar.element_ty
-        if not is_compile_on_910_95:
+        if not is_ascend_950_arch(self.builder.options.arch):
             supported_types = [tl.int8, tl.uint8, tl.int16, tl.int32, tl.int64, tl.float16, tl.bfloat16, tl.float32]
             if element_ty not in supported_types:
                 raise ValueError(f"atomic_cas does not support {str(element_ty)}. "
@@ -1515,42 +2200,24 @@ class TritonSemantic(Generic[TensorTy]):
     def dot(self, lhs: TensorTy, rhs: TensorTy, acc: TensorTy, input_precision: Optional[str],
             max_num_imprecise_acc: int, out_dtype: tl.dtype) -> TensorTy:
         assert lhs.type.is_block() and rhs.type.is_block()
+        on_910b = is_ascend_910b_arch(self.builder.options.arch)
+        arch = self.builder.options.arch or "Ascend"
 
         if lhs.dtype.is_fp8() and rhs.dtype.is_fp8():
             # All combinations of supported fp8 x fp8 are permitted
             pass
+        elif lhs.dtype.is_int() or rhs.dtype.is_int():
+            if lhs.dtype != tl.int8 or rhs.dtype != tl.int8:
+                raise ValueError(f"tl.dot: {lhs.dtype} x {rhs.dtype} is not supported on {arch}; "
+                                 "integer dot requires signed int8 x int8 -> int32")
         else:
-            assert lhs.dtype in (tl.int1, tl.int8, tl.uint8, tl.float16, tl.bfloat16, tl.float32,
-                                 tl.float64), f"Unsupported lhs dtype {lhs.dtype}"
-            assert rhs.dtype in (tl.int1, tl.int8, tl.uint8, tl.float16, tl.bfloat16, tl.float32,
-                                 tl.float64), f"Unsupported rhs dtype {rhs.dtype}"
+            assert lhs.dtype in (tl.float16, tl.bfloat16, tl.float32, tl.float64), f"Unsupported lhs dtype {lhs.dtype}"
+            assert rhs.dtype in (tl.float16, tl.bfloat16, tl.float32, tl.float64), f"Unsupported rhs dtype {rhs.dtype}"
             assert lhs.dtype == rhs.dtype, f"Both operands must be same dtype. Got {lhs.dtype} and {rhs.dtype}"
-
-        if lhs.dtype.is_fp8e4b15() or rhs.dtype.is_fp8e4b15():
-            if "fp8e4b15" in self.builder.options.deprecated_fp8_dot_operand_dtypes:
-                warnings.warn(
-                    "the use of fp8e4b15 is deprecated on Hopper and later architectures and can cause significant slow down. It will be removed in a future triton release"
-                )
-            # We upcast because there's no fp8e4b15 type in MLIR
-            lhs = self.cast(lhs, tl.float16)
-            rhs = self.cast(rhs, tl.float16)
-
-        uses_fp8e4b8 = lhs.dtype.is_fp8e4b8() or rhs.dtype.is_fp8e4b8()
-        uses_fp8e5b16 = lhs.dtype.is_fp8e5b16() or rhs.dtype.is_fp8e5b16()
-        if uses_fp8e4b8 or uses_fp8e5b16:
-            type_name = "fp8e4b8" if uses_fp8e4b8 else "fp8e5b16"
-            if type_name in self.builder.options.deprecated_fp8_dot_operand_dtypes:
-                arch = self.builder.options.arch
-                warnings.warn(
-                    f"{type_name} is AMD gfx942 specific and not supported on {arch} so it's upcasted to fp16 and can cause significant slow down. "
-                    f"Please use OCP fp8 variants on {arch} for performance")
-                lhs = self.cast(lhs, tl.float16)
-                rhs = self.cast(rhs, tl.float16)
-
-        if input_precision is None:
-            input_precision = self.builder.options.default_dot_input_precision
-
-        input_precision = self._str_to_dot_input_precision(input_precision)
+            if lhs.dtype.is_fp64() and is_ascend_910b_arch(self.builder.options.arch):
+                arch = self.builder.options.arch or "Ascend"
+                raise ValueError(f"tl.dot: {lhs.dtype} x {rhs.dtype} is not supported on {arch}; "
+                                 "floating-point dot supports fp16, bf16, and fp32")
 
         lhs_rank = len(lhs.shape)
         rhs_rank = len(rhs.shape)
@@ -1563,6 +2230,66 @@ class TritonSemantic(Generic[TensorTy]):
         assert lhs.shape[-2].value >= min_dot_size[0] and lhs.shape[-1].value >= min_dot_size[2] \
             and rhs.shape[-1].value >= min_dot_size[1], \
                 f"Input shapes should have M >= {min_dot_size[0]}, N >= {min_dot_size[1]} and K >= {min_dot_size[2]}"
+
+        M = lhs.type.shape[-2]
+        N = rhs.type.shape[-1]
+        K = lhs.type.shape[-1]  # noqa: F841
+
+        # Query backend capability contract before any FP8 -> FP16 upcast so
+        # non-native FP8 lowering emits a single accurate diagnostic/warning.
+        resolve_dot = self.builder.codegen_fns.get("resolve_dot")
+        if resolve_dot is not None:
+            acc_dtype_name = "int32" if lhs.dtype.is_int() else out_dtype.name
+            dot_cap = resolve_dot(lhs.dtype.name, rhs.dtype.name, acc_dtype_name, M, N, K)
+            if not dot_cap.supported:
+                raise ValueError(dot_cap.diag or f"tl.dot: {lhs.dtype} x {rhs.dtype} is not supported on {arch}")
+            if not dot_cap.native:
+                warnings.warn(
+                    dot_cap.diag
+                    or f"tl.dot: {lhs.dtype} x {rhs.dtype} on {arch} uses non-native lowering (native=false)",
+                    UserWarning,
+                )
+        elif on_910b and lhs.dtype.is_fp8() and rhs.dtype.is_fp8():
+            if out_dtype not in (tl.float32, tl.float16):
+                raise ValueError(f"tl.dot: FP8 out_dtype={out_dtype} is unsupported on {arch}; "
+                                 "use out_dtype=float32 or float16")
+            warnings.warn(
+                f"tl.dot: {lhs.dtype} x {rhs.dtype} on {arch} uses software decode to float16 (native=false)",
+                UserWarning,
+            )
+
+        if lhs.dtype.is_fp8e4b15() or rhs.dtype.is_fp8e4b15():
+            if not on_910b and "fp8e4b15" in self.builder.options.deprecated_fp8_dot_operand_dtypes:
+                warnings.warn(
+                    "the use of fp8e4b15 is deprecated on Hopper and later architectures and can cause significant slow down. It will be removed in a future triton release"
+                )
+            # We upcast because there's no fp8e4b15 type in MLIR
+            lhs = self.cast(lhs, tl.float16)
+            rhs = self.cast(rhs, tl.float16)
+
+        uses_fp8e4b8 = lhs.dtype.is_fp8e4b8() or rhs.dtype.is_fp8e4b8()
+        uses_fp8e5b16 = lhs.dtype.is_fp8e5b16() or rhs.dtype.is_fp8e5b16()
+        if uses_fp8e4b8 or uses_fp8e5b16:
+            type_name = "fp8e4b8" if uses_fp8e4b8 else "fp8e5b16"
+            if not on_910b and type_name in self.builder.options.deprecated_fp8_dot_operand_dtypes:
+                warnings.warn(
+                    f"{type_name} is AMD gfx942 specific and not supported on {arch} so it's upcasted to fp16 and can cause significant slow down. "
+                    f"Please use OCP fp8 variants on {arch} for performance")
+                lhs = self.cast(lhs, tl.float16)
+                rhs = self.cast(rhs, tl.float16)
+
+        if on_910b and lhs.dtype.is_fp8() and rhs.dtype.is_fp8():
+            if out_dtype not in (tl.float32, tl.float16):
+                raise ValueError(f"tl.dot: FP8 out_dtype={out_dtype} is unsupported on {arch}; "
+                                 "use out_dtype=float32 or float16")
+            lhs = self.cast(lhs, tl.float16)
+            rhs = self.cast(rhs, tl.float16)
+
+        if input_precision is None:
+            input_precision = self.builder.options.default_dot_input_precision
+
+        input_precision = self._str_to_dot_input_precision(input_precision)
+
         if lhs.type.scalar.is_int():
             assert lhs.type.scalar == tl.int8, "only int8 supported!"
             _0 = self.builder.get_int32(0)
@@ -1571,6 +2298,9 @@ class TritonSemantic(Generic[TensorTy]):
             raise ValueError(
                 "out_dtype=bfloat16 is unsupported. Please use out_dtype=float32/float16 and cast with `.to(tl.bfloat16)`"
             )
+        elif out_dtype not in (tl.float16, tl.float32) and not (lhs.type.scalar.is_fp64() and out_dtype.is_fp64()):
+            raise ValueError(f"tl.dot: out_dtype={out_dtype} is unsupported for {lhs.type.scalar} inputs; "
+                             "supported out_dtype values are float32 and float16")
         elif lhs.type.scalar.is_fp32() or lhs.type.scalar.is_bf16():
             _0 = self.builder.get_fp32(0)
             ret_scalar_ty = tl.float32
@@ -1581,16 +2311,17 @@ class TritonSemantic(Generic[TensorTy]):
             _0 = self.builder.get_fp16(0) if out_dtype.is_fp16() else self.builder.get_fp32(0)
             ret_scalar_ty = out_dtype
 
-        M = lhs.type.shape[-2]
-        N = rhs.type.shape[-1]
-        K = lhs.type.shape[-1]  # noqa: F841
         B = lhs.type.shape[0] if lhs_rank == 3 else None
         ret_ty = tl.block_type(ret_scalar_ty, [B, M, N] if B else [M, N])
         if acc is None:
             acc_handle = self.builder.create_splat(ret_ty.to_ir(self.builder), _0)
         else:
+            acc = self.to_tensor(acc)
+            if not acc.type.is_block() or acc.type.shape != ret_ty.shape:
+                raise ValueError(f"expected accumulator shape {ret_ty.shape}, got {acc.shape}")
+            if acc.type.element_ty != ret_scalar_ty:
+                raise ValueError(f"expected accumulator dtype {ret_scalar_ty}, got {acc.type.element_ty}")
             acc_handle = acc.handle
-            assert acc.type.shape == ret_ty.shape and acc.type.element_ty == out_dtype
 
         if (input_precision == getattr(ir.INPUT_PRECISION, "HF32")):
             if (not lhs.dtype.is_fp32() or not rhs.dtype.is_fp32() or not ret_scalar_ty.is_fp32()):
@@ -1609,6 +2340,189 @@ class TritonSemantic(Generic[TensorTy]):
             raise ValueError(f"Invalid float format: {float_format}.")
         return ty_enum
 
+    def _decode_e2m1_nibbles(self, nib: TensorTy, dst_dtype: tl.dtype) -> TensorTy:
+        # Branchless, zero-mul, zero-cmpi bit synthesis in signed int16 (avoids
+        # BiShengIR i16 cmpi scalarization; exact for all 16 codes incl. -0.0).
+        # FP32 decodes via FP16 -> FP32 to halve intermediate UB.
+        target_16 = tl.bfloat16 if dst_dtype == tl.bfloat16 else tl.float16
+        half_bits = 0x3F00 if target_16 == tl.bfloat16 else 0x3800
+        mag_shift = 6 if target_16 == tl.bfloat16 else 9
+
+        mag = self.and_(nib, 7)
+        sign = self.shl(self.and_(nib, 8), 12)
+        sub_or_zero = self.and_(self.sub(0, mag, False), half_bits)
+        normal = self.add(self.shl(mag, mag_shift), half_bits, False)
+        is_small = self.ashr(self.sub(mag, 2, False), 15)
+        is_norm = self.ashr(self.sub(1, mag, False), 15)
+        val_bits = self.or_(self.and_(sub_or_zero, is_small), self.and_(normal, is_norm))
+        bits = self.or_(sign, val_bits)
+        val16 = self.bitcast(bits, target_16)
+        return self.cast(val16, tl.float32) if dst_dtype == tl.float32 else val16
+
+    def _decode_e2m1(self, packed: TensorTy, dst_dtype: tl.dtype, axis: int) -> TensorTy:
+        # Widen uint8 -> int16 first: zero-extends into [0, 255], avoids uint8
+        # non-last-axis transpose UB overflow, and is +7.5% faster on 910B/910C.
+        wide = self.cast(packed, tl.int16)
+        lo = self.and_(wide, 15)
+        hi = self.lshr(wide, 4)
+
+        shape = list(packed.type.shape)
+        rank = len(shape)
+        axis = axis % rank
+        out_shape = list(shape)
+        out_shape[axis] *= 2
+        if axis == rank - 1:
+            nib = self.reshape(self.join(lo, hi), out_shape, False)
+        else:
+            # Insert the nibble dimension in place. Transposing a 3D tile
+            # twice for join can exhaust UB on BiShengIR 1.2.
+            outer, inner = math.prod(shape[:axis + 1]), math.prod(shape[axis + 1:])
+            pair_shape = [outer, 2, inner]
+            lo = self.broadcast_impl_shape(self.reshape(lo, [outer, 1, inner], False), pair_shape)
+            hi = self.broadcast_impl_shape(self.reshape(hi, [outer, 1, inner], False), pair_shape)
+            sel = self.reshape(self.equal(self.arange(0, 2), 0), [1, 2, 1], False)
+            nib = self.reshape(self.where(self.broadcast_impl_shape(sel, pair_shape), lo, hi), out_shape, False)
+
+        return self._decode_e2m1_nibbles(nib, dst_dtype)
+
+    def _encode_e2m1(self, src: TensorTy, axis: int, rounding: str) -> TensorTy:
+        if src.dtype == tl.float16:
+            int_ty, sign_shift = tl.int16, 15
+            abs_mask, qtr, half, three_qtr, one, six, step_shift, half_step_m1 = (0x7FFF, 0x3400, 0x3800, 0x3A00,
+                                                                                  0x3C00, 0x4600, 9, 0x00FF)
+        elif src.dtype == tl.bfloat16:
+            int_ty, sign_shift = tl.int16, 15
+            abs_mask, qtr, half, three_qtr, one, six, step_shift, half_step_m1 = (0x7FFF, 0x3E80, 0x3F00, 0x3F40,
+                                                                                  0x3F80, 0x40C0, 6, 0x001F)
+        else:
+            int_ty, sign_shift = tl.int32, 31
+            abs_mask, qtr, half, three_qtr, one, six, step_shift, half_step_m1 = (0x7FFFFFFF, 0x3E800000, 0x3F000000,
+                                                                                  0x3F400000, 0x3F800000, 0x40C00000,
+                                                                                  22, 0x001FFFFF)
+
+        def const(val):
+            return self.scalar_constant(val, int_ty)
+
+        bits = self.bitcast(src, int_ty)
+        abs_bits = self.and_(bits, const(abs_mask))
+        # Clamping >= six maps >6.0, +-Inf, and all NaN bit patterns to code 7 (6.0).
+        # Because 0 <= clamped, thresholds <= six < 2^(W-2), signed differences
+        # never overflow and shift sign masks replace all i16 cmpi ops cleanly.
+        # Use (ashr(diff, sign_shift) & 1) rather than lshr on negative signless
+        # integers, which BiShengIR lowers as a signed arithmetic shift (-1).
+        clamped = self.minimum(abs_bits, const(six), tl.PropagateNan.NONE)
+        u = self.maximum(self.sub(clamped, const(one), False), const(0), tl.PropagateNan.NONE)
+        if rounding == "rtne":
+            retained = self.ashr(u, const(step_shift))
+            rbias = self.add(const(half_step_m1), self.and_(retained, const(1)), False)
+            norm_code = self.add(self.ashr(self.add(u, rbias, False), const(step_shift)), const(2), False)
+            gt_qtr = self.and_(self.ashr(self.sub(const(qtr), clamped, False), const(sign_shift)), const(1))
+            ge_three_qtr = self.and_(self.ashr(self.sub(const(three_qtr - 1), clamped, False), const(sign_shift)),
+                                     const(1))
+            small_code = self.add(gt_qtr, ge_three_qtr, False)
+        else:
+            norm_code = self.add(self.ashr(u, const(step_shift)), const(2), False)
+            small_code = self.and_(self.ashr(self.sub(const(half - 1), clamped, False), const(sign_shift)), const(1))
+        is_small = self.ashr(self.sub(clamped, const(one), False), const(sign_shift))
+        is_norm = self.ashr(self.sub(const(one - 1), clamped, False), const(sign_shift))
+        mag_code = self.or_(self.and_(small_code, is_small), self.and_(norm_code, is_norm))
+        sign_bit = self.and_(self.ashr(bits, const(sign_shift)), const(8))
+        # BiShengIR 1.2 miscompiles i8 deinterleave after masked loads.
+        codes = self.or_(mag_code, sign_bit)
+
+        shape = list(src.type.shape)
+        rank = len(shape)
+        axis = axis % rank
+        paired_shape = shape[:axis] + [shape[axis] // 2, 2] + shape[axis + 1:]
+        paired = self.reshape(codes, paired_shape, False)
+        if axis != rank - 1:
+            order = tuple(d for d in range(rank + 1) if d != axis + 1) + (axis + 1, )
+            paired = self.permute(paired, order)
+        low, high = self.split(paired)
+        packed_int = self.or_(low, self.shl(high, const(4)))
+        return self.cast(packed_int, tl.uint8)
+
+    def fp_to_fp4(self, src: TensorTy, axis: int, rounding: Optional[str]) -> TensorTy:
+        if not isinstance(src, tl.tensor) or not src.type.is_block():
+            raise ValueError("fp_to_fp4 requires a block tensor")
+        if src.dtype not in (tl.float16, tl.bfloat16, tl.float32, tl.float64):
+            raise ValueError(f"fp_to_fp4 requires float16, bfloat16, float32, or float64 input, got {src.dtype}")
+        shape = list(src.type.shape)
+        rank = len(shape)
+        if isinstance(axis, bool) or not isinstance(axis, int) or not (-rank <= axis < rank):
+            raise ValueError(f"fp_to_fp4 axis {axis} must be in [-{rank}, {rank})")
+        axis %= rank
+        if shape[axis] % 2 != 0:
+            raise ValueError(f"fp_to_fp4 packing dimension must be even, got {shape[axis]}")
+        rounding = "rtne" if rounding is None else rounding
+        if rounding not in ("rtne", "rtz"):
+            raise ValueError(f"fp_to_fp4 rounding must be 'rtne' or 'rtz', got {rounding!r}")
+        arch = self.builder.options.arch or "Ascend"
+        warnings.warn(f"tl.fp_to_fp4 on {arch} uses software E2M1 encoding (native=false)", UserWarning)
+        if src.dtype == tl.float64:
+            src = self._fp64_to_fp32_rto(src)
+        return self._encode_e2m1(src, axis, rounding)
+
+    def fp4_to_fp_scaled(self, src: TensorTy, scale: Optional[TensorTy], elem_type: tl.dtype, axis: int) -> TensorTy:
+        if not isinstance(src, tl.tensor) or not src.type.is_block():
+            raise ValueError("fp4_to_fp_scaled requires a block tensor")
+        if src.dtype != tl.uint8:
+            raise ValueError(f"fp4_to_fp_scaled requires uint8 packed input, got {src.dtype}")
+        if elem_type not in (tl.float16, tl.bfloat16, tl.float32):
+            raise ValueError(f"fp4_to_fp_scaled elem_type must be float16, bfloat16, or float32, got {elem_type}")
+        shape = list(src.type.shape)
+        rank = len(shape)
+        if isinstance(axis, bool) or not isinstance(axis, int) or not (-rank <= axis < rank):
+            raise ValueError(f"fp4_to_fp_scaled axis {axis} must be in [-{rank}, {rank})")
+        axis %= rank
+        if scale is None:
+            arch = self.builder.options.arch or "Ascend"
+            warnings.warn(f"tl.fp4_to_fp_scaled on {arch} uses software E2M1 decoding (native=false)", UserWarning)
+            return self._decode_e2m1(src, elem_type, axis)
+        if not isinstance(scale, tl.tensor) or not scale.type.is_block():
+            raise ValueError("fp4_to_fp_scaled scale must be a block tensor or None")
+        if scale.dtype != tl.uint8:
+            raise ValueError(f"fp4_to_fp_scaled scale must be uint8 (E8M0), got {scale.dtype}")
+        scale_shape = list(scale.type.shape)
+        if len(scale_shape) != rank:
+            raise ValueError(f"fp4_to_fp_scaled scale rank {len(scale_shape)} must match src rank {rank}")
+        for dim in range(rank):
+            if dim != axis and scale_shape[dim] != shape[dim]:
+                raise ValueError(f"fp4_to_fp_scaled scale.shape[{dim}] must match src.shape[{dim}] ({shape[dim]}), "
+                                 f"got {scale_shape[dim]}")
+        if scale_shape[axis] == shape[axis]:
+            repeat = 2
+        elif scale_shape[axis] * 16 == shape[axis]:
+            repeat = 32
+        else:
+            raise ValueError(f"fp4_to_fp_scaled scale.shape[{axis}] must be {shape[axis]} (per pair) or "
+                             f"{shape[axis] // 16} (per 32 values), got {scale_shape[axis]}")
+        arch = self.builder.options.arch or "Ascend"
+        warnings.warn(f"tl.fp4_to_fp_scaled on {arch} uses software E2M1 decoding (native=false)", UserWarning)
+
+        val_f32 = self._decode_e2m1(src, tl.float32, axis)
+        out_shape = list(val_f32.type.shape)
+        group_shape = scale_shape[:axis] + [scale_shape[axis], 1] + scale_shape[axis + 1:]
+        expanded_shape = scale_shape[:axis] + [scale_shape[axis], repeat] + scale_shape[axis + 1:]
+        scale_16 = self.cast(scale, tl.int16)
+        scale_16 = self.reshape(scale_16, group_shape, False)
+        scale_16 = self.broadcast_impl_shape(scale_16, expanded_shape)
+        scale_16 = self.reshape(scale_16, out_shape, False)
+        codes = self.cast(scale_16, tl.int32)
+
+        def c32(val):
+            return self.scalar_constant(val, tl.int32)
+
+        is_zero = self.equal(codes, c32(0))
+        is_nan = self.equal(codes, c32(255))
+        # Factor code 0 (2^-127) into two normal FP32 powers (0.5 * 2^-126) so
+        # no subnormal multiplier input can be flushed to zero on AIV.
+        scale_hi = self.bitcast(self.shl(self.maximum(codes, c32(1), tl.PropagateNan.NONE), c32(23)), tl.float32)
+        scale_lo = self.where(is_zero, self.scalar_constant(0.5, tl.float32), self.scalar_constant(1.0, tl.float32))
+        scaled = self.mul(self.mul(val_f32, scale_lo, False), scale_hi, False)
+        scaled = self.where(is_nan, self.scalar_constant(float("nan"), tl.float32), scaled)
+        return scaled if elem_type == tl.float32 else self.cast(scaled, elem_type)
+
     def _bitcast_to_fp_type(self, val: TensorTy, float_format: str):
         """
         If float_format is subbyte, make sure it's packed as uint8 and return it.
@@ -1617,96 +2531,901 @@ class TritonSemantic(Generic[TensorTy]):
         triton_ty = {"e5m2": tl.float8e5, "e4m3": tl.float8e4nv, "bf16": tl.bfloat16, "fp16":
                      tl.float16}.get(float_format)
         if triton_ty is None:
-            assert float_format == "e2m1", f"Internal Error: Unexpected float format: {float_format}"
-            assert val.dtype == tl.uint8, f"e2m1 format must be packed as uint8. Got {val.dtype}"
+            if float_format != "e2m1":
+                raise ValueError(f"Internal Error: Unexpected float format: {float_format}")
+            if val.dtype != tl.uint8:
+                raise ValueError(f"e2m1 format must be packed as uint8 dtype. Got {val.dtype}")
             return val
         if val.dtype == triton_ty:
             return val
-        else:
-            unsigned_ty = {"e5m2": tl.uint8, "e4m3": tl.uint8, "bf16": tl.uint16, "fp16": tl.uint16}[float_format]
-            assert val.dtype == unsigned_ty, f"Unexpected dtype for {float_format}. Got {val.dtype}"
-            return self.bitcast(val, triton_ty)
+        unsigned_ty = {"e5m2": tl.uint8, "e4m3": tl.uint8, "bf16": tl.uint16, "fp16": tl.uint16}[float_format]
+        if val.dtype != unsigned_ty:
+            raise ValueError(f"Unexpected dtype for {float_format}. Got {val.dtype}")
+        return self.bitcast(val, triton_ty)
 
-    def dot_scaled(self, lhs: TensorTy, lhs_scale: TensorTy, lhs_format: str, rhs: TensorTy,
+    def _scaled_dot_910b(self, lhs: TensorTy, lhs_scale: Optional[TensorTy], rhs: TensorTy,
+                         rhs_scale: Optional[TensorTy], acc: Optional[TensorTy], fast_math: bool, out_dtype: tl.dtype,
+                         group_size: Optional[int], lhs_format: Optional[str] = None, rhs_format: Optional[str] = None,
+                         lhs_k_pack: bool = True, rhs_k_pack: bool = True) -> TensorTy:
+        from triton.runtime.interpreter import InterpreterBuilder
+
+        interpreter = isinstance(self.builder, InterpreterBuilder)
+        lhs_is_fp4 = lhs_format == "e2m1"
+        rhs_is_fp4 = rhs_format == "e2m1"
+        has_fp4 = lhs_is_fp4 or rhs_is_fp4
+        m = lhs.type.shape[-2] * (2 if lhs_is_fp4 and not lhs_k_pack else 1)
+        k = lhs.type.shape[-1] * (2 if lhs_is_fp4 and lhs_k_pack else 1)
+        n = rhs.type.shape[-1] * (2 if rhs_is_fp4 and not rhs_k_pack else 1)
+
+        def group_width(value, scale, rows):
+            if scale is None:
+                return group_size or k
+            shape = scale.type.shape if scale.type.is_block() else []
+            allow_broadcast = value.dtype.is_int8() or has_fp4
+            if (len(shape) != len(value.type.shape) or shape[:-2] != value.type.shape[:-2]
+                    or not (shape[-2] == rows or (allow_broadcast and shape[-2] == 1)) or k % shape[-1]):
+                raise ValueError(f"Invalid dot_scaled scale shape {shape} for operand {value.type.shape}")
+            width = k // shape[-1]
+            if group_size is not None and width != group_size:
+                raise ValueError(
+                    f"dot_scaled group_size={group_size} requires {k // group_size} scales along K, got {shape[-1]}")
+            if group_size is None and scale.dtype == tl.uint8 and width != 32:
+                raise ValueError("E8M0 dot_scaled requires one scale per 32 K elements")
+            return width
+
+        left_width = group_width(lhs, lhs_scale, m)
+        right_width = group_width(rhs, rhs_scale, n)
+        width = min(left_width, right_width)
+        if max(left_width, right_width) % width:
+            raise ValueError("dot_scaled scale group widths must divide one another")
+        if ((lhs_is_fp4 and lhs_k_pack) or (rhs_is_fp4 and rhs_k_pack)) and width % 2 != 0:
+            raise ValueError(f"K-packed e2m1 dot_scaled requires even scale group width, got {width}")
+
+        def section(x, axis, start, size):
+            shape = list(x.type.shape)
+            if shape[axis] == size:
+                return x
+            offsets = [0] * len(shape)
+            offsets[axis], shape[axis] = start, size
+            offsets = [self.builder.get_int32(i) if isinstance(i, int) else i for i in offsets]
+            handle = self.builder.create_extract_slice(x.handle, offsets, shape, [1] * len(shape))
+            return self.tensor(handle, tl.block_type(x.dtype, shape))
+
+        def scale_parts(column, is_rhs, batched, unsigned=None, pre_transposed=False):
+            if column is None:
+                return None, self.to_tensor(0), self.to_tensor(False)
+            floating = column.dtype.is_floating()
+            value = self.cast(column, tl.float32 if floating else tl.int32)
+            rank = len(value.type.shape)
+            if (batched or is_rhs) and not pre_transposed:
+                value = self.permute(value, (*range(rank - 2), rank - 1, rank - 2))
+            if batched:
+                value = self.expand_dims(value, 1 if is_rhs else 2)
+            if not floating:
+                if unsigned is None:
+                    unsigned = column.dtype == tl.uint8
+                if unsigned:
+                    return None, self.sub(value, 127, False), self.equal(value, 255)
+                return None, value, self.to_tensor(False) if fast_math else self.equal(value, -1)
+
+            # Normalize subnormals from their integer fraction times 2**-149.
+            # This avoids both variable shifts and flushing subnormal inputs.
+            bits = self.bitcast(value, tl.int32)
+            mag = self.and_(bits, 0x7fffffff)
+            sub = self.less_than(mag, 0x00800000)
+            norm = self.where(sub, self.bitcast(self.cast(mag, tl.float32), tl.int32), mag)
+            exponent = self.sub(self.lshr(norm, 23), self.where(sub, 127 + 149, 127), False)
+            fraction = self.or_(self.and_(bits, -0x80000000), self.and_(norm, 0x007fffff))
+            significand = self.or_(fraction, 0x3f800000)
+            special = self.or_(self.equal(mag, 0), self.greater_equal(mag, 0x7f800000))
+            significand = self.bitcast(self.where(special, bits, significand), tl.float32)
+            return significand, self.where(special, 0, exponent), self.to_tensor(False)
+
+        def clamp_exp(x, low, high):
+            return self.minimum(self.maximum(x, low, tl.PropagateNan.NONE), high, tl.PropagateNan.NONE)
+
+        def power_of_two(exponent):
+            return self.bitcast(self.shl(self.add(exponent, 127, False), 23), tl.float32)
+
+        def scale_result(value, exponent):
+            # Apply the residual first and the largest allowed factor last.
+            # All factors are normal; a subnormal output is rounded only once.
+            last = clamp_exp(exponent, -126, 127)
+            rest = self.sub(exponent, last, False)
+            middle = clamp_exp(rest, -126, 127)
+            first = self.sub(rest, middle, False)
+            value = self.mul(value, power_of_two(first), False)
+            value = self.mul(value, power_of_two(middle), False)
+            return self.mul(value, power_of_two(last), False)
+
+        def scaled_product(partial, exponent, lhs_m, rhs_m):
+            scaled = partial
+            if lhs_m is not None:
+                scaled = self.mul(scaled, lhs_m, False)
+            if rhs_m is not None:
+                scaled = self.mul(scaled, rhs_m, False)
+            if lhs.dtype.is_int8() and lhs_m is not None and rhs_m is not None:
+                # For normal products, rounding the significands first is
+                # bit-exact to (sa * sb) * partial. Keep powers of two separate
+                # so neither candidate overflows before the selection.
+                combined = self.mul(lhs_m, rhs_m, False)
+                direct = self.mul(combined, partial, False)
+                field = self.and_(self.lshr(self.bitcast(direct, tl.int32), 23), 255)
+                safe = self.and_(self.greater_equal(exponent, -110), self.less_equal(exponent, 110))
+                safe = self.and_(safe, self.less_than(self.add(field, exponent, False), 255))
+                scaled = self.where(safe, direct, scaled)
+            return scale_result(scaled, clamp_exp(exponent, -278, 278))
+
+        def apply_scales(partial, s, t, batched, s_unsigned=None, t_unsigned=None, t_pre_transposed=False, shift=None,
+                         wide=None):
+            if s is None and t is None and shift is None:
+                return partial
+            lhs_m, lhs_e, nan_l = scale_parts(s, False, batched, s_unsigned)
+            rhs_m, rhs_e, nan_r = scale_parts(t, True, batched, t_unsigned, t_pre_transposed)
+            # Combine exponents before scaling, including any BF16 operand
+            # rebalancing. Neither a scale product nor a partial can overflow first.
+            scale = self.add(lhs_e, rhs_e, False)
+            exponent = scale if shift is None else self.add(scale, shift, False)
+            scaled = scaled_product(partial, exponent, lhs_m, rhs_m)
+            if wide is not None and interpreter:
+                a, b, need_wide = wide
+                if need_wide.handle:
+                    scaled = wide_rows(a, b, scale, lhs_m, rhs_m, partial.type)
+            elif wide is not None:
+                a, b, need_wide = wide
+                branch = self.builder.create_if_op([partial.type.to_ir(self.builder)], need_wide.handle, True)
+                with tl._insertion_guard(self.builder):
+                    self.builder.set_insertion_point_to_end(branch.get_then_block())
+                    result = wide_dot(a, b, scale, lhs_m, rhs_m, partial.type)
+                    self.builder.create_yield_op([result.handle])
+                    self.builder.set_insertion_point_to_end(branch.get_else_block())
+                    self.builder.create_yield_op([scaled.handle])
+                scaled = self.tensor(branch.get_result(0), partial.type)
+            return self.where(self.or_(nan_l, nan_r), self.to_tensor(float("nan")), scaled)
+
+        def warn_scaled(fallback_msg):
+            resolve_dot_scaled = self.builder.codegen_fns.get("resolve_dot_scaled")
+            if resolve_dot_scaled is not None and lhs_format is not None and rhs_format is not None:
+                cap = resolve_dot_scaled(lhs_format, rhs_format)
+                if not cap.supported:
+                    raise ValueError(cap.diag or f"tl.dot_scaled: {lhs_format} x {rhs_format} is not supported")
+                if not cap.native:
+                    warnings.warn(cap.diag or fallback_msg, UserWarning)
+            else:
+                warnings.warn(fallback_msg, UserWarning)
+
+        def reduce_fp32(lanes, axis, op):
+            if interpreter:
+                from triton.runtime.interpreter import ReduceOps
+                from .standard import _elementwise_max, _elementwise_min
+                combine_fn = _elementwise_max if op == self.builder.create_maxnumf else _elementwise_min
+                return ReduceOps(axis, combine_fn, False).apply(lanes)
+
+            def combine(reduction):
+                with tl._insertion_guard(self.builder):
+                    ty = tl.float32.to_ir(self.builder)
+                    block = self.builder.create_block_with_parent(reduction.get_region(0), [ty, ty])
+                    self.builder.create_reduce_ret(op(block.arg(0), block.arg(1)))
+
+            bound, = self.reduction([lanes], axis, combine)
+            return bound
+
+        def extreme(lanes, axis, op):
+            bound = reduce_fp32(lanes, axis, op)
+            return self.expand_dims(self.sub(self.cast(bound, tl.int32), 127, False), axis)
+
+        def prepare_operand(value, axis, batched):
+            if value.dtype.is_fp16():
+                # The 910B FP16 dot can misread a K slice in a multi-group tile.
+                if width < k and not batched and not interpreter:
+                    value = self.cast(value, tl.float32)
+                return value, self.to_tensor(0), None
+            dtype = value.dtype
+            value = self.cast(value, tl.float32)
+            # Rebalance each group before the Cube dot. A group too wide to keep
+            # its smallest products normal uses the extended-exponent reduction.
+            bits = self.and_(self.bitcast(value, tl.int32), 0x7fffffff)
+            # The Vector core can reduce FP32 bounds directly. All 256
+            # exponent codes are exact in FP32, including subnormal/NaN codes.
+            fields = self.cast(self.lshr(bits, 23), tl.float32)
+            axis %= len(value.type.shape)
+
+            peak = extreme(fields, axis, self.builder.create_maxnumf)
+            floor = extreme(self.where(self.equal(bits, 0), 255., fields), axis, self.builder.create_minnumf)
+            shift = self.sub(peak, clamp_exp(peak, -48, 48), False)
+            # Biased exponent zero includes BF16 subnormals down to 2**-133.
+            floor = self.where(self.equal(floor, -127), -133, floor)
+            # With 7 fraction bits per operand, two exponents >= -54
+            # keep even the least product bit (2**-122) normal in FP32.
+            unsafe = self.less_than(self.sub(floor, shift, False), -54)
+            normalized = self.mul(value, power_of_two(self.sub(0, shift, False)), False)
+            return self.cast(normalized, dtype), shift, unsafe
+
+        arch = self.builder.options.arch or "Ascend"
+        if lhs.dtype.is_int8():
+            warn_scaled(
+                f"tl.dot_scaled: int8 x int8 on {arch} uses grouped integer dot with FP32 scaling (native=false)")
+
+            shape = lhs.type.shape[:-1] + [rhs.type.shape[-1]]
+            result_ty = tl.block_type(tl.float32, shape)
+            if acc is not None:
+                acc_ty = acc.type if isinstance(acc, tl.tensor) else type(acc)
+                if acc_ty != result_ty:
+                    raise ValueError(f"expected accumulator type {result_ty}, got {acc_ty}")
+            result = acc if acc is not None else self.full(shape, 0., tl.float32)
+            groups, m, n = k // width, lhs.type.shape[-2], rhs.type.shape[-1]
+            if groups > 1:
+                # A column slice of row-major LHS is strided. Materialize
+                # group-major planes so each Cube dot reads the intended group.
+                lhs = self.permute(self.reshape(lhs, [m, groups, width], False), (1, 0, 2))
+                rhs = self.reshape(rhs, [groups, width, n], False)
+            for start in range(0, k, width):
+                a, b = lhs, rhs
+                if groups > 1:
+                    a = self.reshape(section(lhs, 0, start // width, 1), [m, width], False)
+                    b = self.reshape(section(rhs, 0, start // width, 1), [width, n], False)
+                partial = self.cast(self.dot(a, b, None, None, None, tl.int32), tl.float32)
+                s = None if lhs_scale is None else section(lhs_scale, -1, start // left_width, 1)
+                t = None if rhs_scale is None else section(rhs_scale, -1, start // right_width, 1)
+                scaled = apply_scales(partial, s, t, False)
+                result = self.add(result, scaled, False)
+            return result
+
+        has_fp8 = (not has_fp4) and (lhs.dtype.is_fp8() or rhs.dtype.is_fp8())
+        if has_fp4:
+            if out_dtype != tl.float32:
+                raise ValueError(f"dot_scaled: e2m1 out_dtype={out_dtype} is unsupported on {arch}; "
+                                 "use out_dtype=float32")
+            fp4_out_shape = lhs.type.shape[:-2] + [m, n]
+            if acc is not None:
+                if not isinstance(acc, tl.tensor) or not acc.type.is_block() or acc.type.shape != fp4_out_shape:
+                    shape = acc.shape if isinstance(acc, tl.tensor) else type(acc)
+                    raise ValueError(f"expected accumulator shape {fp4_out_shape}, got {shape}")
+                if acc.type.element_ty != tl.float32:
+                    raise ValueError(f"expected accumulator dtype {tl.float32}, got {acc.type.element_ty}")
+            warn_scaled(f"tl.dot_scaled: {lhs_format} x {rhs_format} on {arch} uses "
+                        "software E2M1 decode + grouped Cube dot (native=false)")
+        elif has_fp8:
+            if out_dtype not in (tl.float32, tl.float16):
+                raise ValueError(f"dot_scaled: FP8 out_dtype={out_dtype} is unsupported on {arch}; "
+                                 "use out_dtype=float32 or float16")
+            warn_scaled(f"tl.dot_scaled: {lhs_format or lhs.dtype} x {rhs_format or rhs.dtype} on {arch} uses "
+                        "software FP8 decode + grouped Cube dot (native=false)")
+        else:
+            warn_scaled(
+                f"tl.dot_scaled: {lhs.dtype} x {rhs.dtype} on {arch} uses software-decomposed scaling (native=false)")
+
+        def finalize_scaled_output(result):
+            if out_dtype == tl.float16:
+                if acc is not None:
+                    expected_ty = result.type.with_element_ty(tl.float16)
+                    if acc.type != expected_ty:
+                        raise ValueError(f"expected accumulator type {expected_ty}, got {acc.type}")
+                    result = self.add(self.cast(acc, tl.float32), result, False)
+                return self.cast(result, tl.float16)
+            if acc is None:
+                return result
+            if acc.type != result.type:
+                raise ValueError(f"expected accumulator type {result.type}, got {acc.type}")
+            return self.add(acc, result, False)
+
+        # FP8-fast path: when neither operand is bf16, all FP8 x FP8 and FP8 x FP16
+        # products stay well within FP32 normal range and 910B/910C FP16 Cube has
+        # zero DAZ, so we skip BF16 exponent rebalancing and wide_dot completely.
+        if has_fp8 and not (lhs.dtype.is_bf16() or rhs.dtype.is_bf16()):
+            m, n = lhs.type.shape[-2], rhs.type.shape[-1]
+            groups = k // width
+            rank = len(lhs.type.shape)
+            out_shape = lhs.type.shape[:-1] + [n]
+            acc_ty = tl.block_type(tl.float32, out_shape)
+            batch_lanes = max(m * k, k * n, groups * m * n)
+            batched = (rank == 2 and groups > 1 and batch_lanes <= 8192 and (lhs_scale is None or left_width == width)
+                       and (rhs_scale is None or right_width == width))
+            if groups == 1:
+                a = self.cast(lhs, tl.float16) if lhs.dtype.is_fp8() else lhs
+                b = self.cast(rhs, tl.float16) if rhs.dtype.is_fp8() else rhs
+                partial = self.dot(a, b, None, "ieee", None, tl.float32)
+                result = apply_scales(partial, lhs_scale, rhs_scale, False)
+            elif batched:
+                a_raw = self.permute(self.reshape(lhs, [m, groups, width], False), (1, 0, 2))
+                b_raw = self.reshape(rhs, [groups, width, n], False)
+                a = self.cast(a_raw, tl.float16) if a_raw.dtype.is_fp8() else a_raw
+                b = self.cast(b_raw, tl.float16) if b_raw.dtype.is_fp8() else b_raw
+                partials = self.dot(a, b, None, "ieee", None, tl.float32)
+                partials = apply_scales(partials, lhs_scale, rhs_scale, True)
+                result = None
+                for group in range(groups):
+                    part = self.reshape(section(partials, 0, group, 1), [m, n], False)
+                    result = part if result is None else self.add(result, part, False)
+            else:
+                # Slice compact 1-byte uint8 planes before decoding to FP16.
+                # Use runtime scf.for on NPU to avoid Python-unroll UB overflow.
+                lhs_fp8 = lhs.dtype if lhs.dtype.is_fp8() else None
+                rhs_fp8 = rhs.dtype if rhs.dtype.is_fp8() else None
+                a_src = self.bitcast(lhs, tl.uint8) if lhs_fp8 is not None else lhs
+                b_src = self.bitcast(rhs, tl.uint8) if rhs_fp8 is not None else rhs
+                if rank == 2:
+                    a_planes = self.permute(self.reshape(a_src, [m, groups, width], False), (1, 0, 2))
+                    b_planes = self.reshape(b_src, [groups, width, n], False)
+                    a_slice_shape, b_slice_shape = [m, width], [width, n]
+                else:
+                    bs = lhs.type.shape[0]
+                    a_planes = self.permute(self.reshape(a_src, [bs, m, groups, width], False), (2, 0, 1, 3))
+                    b_planes = self.permute(self.reshape(b_src, [bs, groups, width, n], False), (1, 0, 2, 3))
+                    a_slice_shape, b_slice_shape = [bs, m, width], [bs, width, n]
+                left_ratio = left_width // width
+                right_ratio = right_width // width
+
+                def fp8_group_step(g_idx):
+                    a_g = self.reshape(section(a_planes, 0, g_idx, 1), a_slice_shape, False)
+                    b_g = self.reshape(section(b_planes, 0, g_idx, 1), b_slice_shape, False)
+                    if lhs_fp8 is not None:
+                        a_g = self.cast(self.bitcast(a_g, lhs_fp8), tl.float16)
+                    if rhs_fp8 is not None:
+                        b_g = self.cast(self.bitcast(b_g, rhs_fp8), tl.float16)
+                    partial = self.dot(a_g, b_g, None, "ieee", None, tl.float32)
+                    if lhs_scale is None or lhs_scale.type.shape[-1] == 1:
+                        s = lhs_scale
+                    elif isinstance(g_idx, int):
+                        s = section(lhs_scale, -1, g_idx // left_ratio, 1)
+                    else:
+                        g_s = g_idx if left_ratio == 1 else self.builder.create_sdiv(
+                            g_idx, self.builder.get_int32(left_ratio))
+                        s = section(lhs_scale, -1, g_s, 1)
+                    if rhs_scale is None or rhs_scale.type.shape[-1] == 1:
+                        t = rhs_scale
+                    elif isinstance(g_idx, int):
+                        t = section(rhs_scale, -1, g_idx // right_ratio, 1)
+                    else:
+                        g_t = g_idx if right_ratio == 1 else self.builder.create_sdiv(
+                            g_idx, self.builder.get_int32(right_ratio))
+                        t = section(rhs_scale, -1, g_t, 1)
+                    return apply_scales(partial, s, t, False)
+
+                if interpreter:
+                    result = None
+                    for group in range(groups):
+                        part = fp8_group_step(group)
+                        result = part if result is None else self.add(result, part, False)
+                else:
+                    builder = self.builder
+                    init = self.full(out_shape, 0., tl.float32)
+                    loop = builder.create_for_op(builder.get_int32(0), builder.get_int32(groups), builder.get_int32(1),
+                                                 [init.handle])
+                    body = loop.get_body(0)
+                    with tl._insertion_guard(builder):
+                        builder.set_insertion_point_to_start(body)
+                        part = fp8_group_step(loop.get_induction_var())
+                        cur = self.tensor(body.arg(1), acc_ty)
+                        builder.create_yield_op([self.add(cur, part, False).handle])
+                    result = self.tensor(loop.get_result(0), acc_ty)
+            return finalize_scaled_output(result)
+
+        def parts(x):
+            # BF16 mantissas and their products are exactly representable in FP32.
+            raw = self.and_(self.cast(self.bitcast(x, tl.int16), tl.int32), 0xFFFF)
+            field = self.and_(self.lshr(raw, 7), 255)
+            fraction = self.cast(self.and_(raw, 127), tl.float32)
+            subnormal = self.equal(field, 0)
+            significand = self.add(self.mul(fraction, 2.**-7, False), self.where(subnormal, 0., 1.), False)
+            significand = self.where(self.greater_equal(raw, 0x8000), self.minus(significand), significand)
+            significand = self.where(self.equal(field, 255), self.cast(x, tl.float32), significand)
+            exponent = self.sub(self.maximum(field, 1, tl.PropagateNan.NONE), 127, False)
+            return significand, exponent
+
+        def wide_rows(a, b, scale, scale_l, scale_r, result_ty):
+            # A single row/column shift cannot protect both ends of this group.
+            # Accumulate BF16 products with a separate binary exponent per
+            # output; apply the combined scale before converting back to FP32.
+            builder = self.builder
+            zero = self.full(result_ty.shape, 0., tl.float32)
+            exp0 = self.full(result_ty.shape, 0, tl.int32)
+
+            def accumulate(index, total, exp):
+                lhs_m, lhs_e = parts(section(a, -1, index, 1))
+                rhs_m, rhs_e = parts(section(b, -2, index, 1))
+                term = self.mul(lhs_m, rhs_m, False)
+                term_e = self.add(lhs_e, rhs_e, False)
+                common = self.maximum(exp, term_e, tl.PropagateNan.NONE)
+                common = self.where(self.equal(term, 0.), exp, common)
+                common = self.where(self.equal(total, 0.), term_e, common)
+                total = self.add(scale_result(total, clamp_exp(self.sub(exp, common, False), -278, 278)),
+                                 scale_result(term, clamp_exp(self.sub(term_e, common, False), -278, 278)), False)
+                return total, common
+
+            if interpreter:
+                total, exp = zero, exp0
+                for index in range(width):
+                    total, exp = accumulate(index, total, exp)
+            else:
+                loop = builder.create_for_op(builder.get_int32(0), builder.get_int32(width), builder.get_int32(1),
+                                             [zero.handle, exp0.handle])
+                body = loop.get_body(0)
+                with tl._insertion_guard(builder):
+                    builder.set_insertion_point_to_start(body)
+                    total, exp = accumulate(loop.get_induction_var(), self.tensor(body.arg(1), result_ty),
+                                            self.tensor(body.arg(2), exp0.type))
+                    builder.create_yield_op([total.handle, exp.handle])
+                total = self.tensor(loop.get_result(0), result_ty)
+                exp = self.tensor(loop.get_result(1), exp0.type)
+            return scaled_product(total, self.add(exp, scale, False), scale_l, scale_r)
+
+        def wide_dot(a, b, scale, lhs_m, rhs_m, result_ty):
+            # Stream rows through the Vector core: the per-product mantissas,
+            # exponents and running sums must fit in UB even for batched tiles.
+            builder = self.builder
+            tile_shape = list(result_ty.shape)
+            rows = tile_shape[-2]
+            tile_shape[-2] = 1
+            row_ty = tl.block_type(tl.float32, tile_shape)
+            init = self.full(result_ty.shape, 0., tl.float32)
+            loop = builder.create_for_op(builder.get_int32(0), builder.get_int32(rows), builder.get_int32(1),
+                                         [init.handle])
+            body = loop.get_body(0)
+            with tl._insertion_guard(builder):
+                builder.set_insertion_point_to_start(body)
+                row = loop.get_induction_var()
+                offset = [builder.get_int32(0)] * len(tile_shape)
+                offset[-2] = row
+                factor = scale
+                if scale.type.is_block() and scale.type.shape[-2] != 1:
+                    factor = section(scale, -2, row, 1)
+                row_m = section(lhs_m, -2, row, 1) if lhs_m is not None else None
+                values = wide_rows(section(a, -2, row, 1), b, factor, row_m, rhs_m, row_ty)
+                updated = builder.create_insert_slice(body.arg(1), values.handle, offset, tile_shape,
+                                                      [1] * len(tile_shape))
+                builder.create_yield_op([updated])
+            return self.tensor(loop.get_result(0), result_ty)
+
+        if has_fp4:
+            out_shape = fp4_out_shape
+            acc_ty = tl.block_type(tl.float32, out_shape)
+
+            has_raw_bf16 = lhs_format == "bf16" or rhs_format == "bf16"
+            compute_ty = tl.bfloat16 if has_raw_bf16 else tl.float16
+            # Restrict the K-split dot(lo, lo) + dot(hi, hi) path to 2D tiles:
+            # 3D batched K=16 tl.dot miscompiles on 910B, while 3D tiles stay
+            # small enough to decode directly to K=32 without UB overflow.
+            both_k_packed_fp4 = (len(lhs.type.shape) == 2 and lhs_is_fp4 and lhs_k_pack and rhs_is_fp4 and rhs_k_pack)
+
+            def decode_fp4_operand(val, fmt, is_lhs, k_pack, dst_ty):
+                if fmt == "e2m1":
+                    pack_axis = (-1 if k_pack else -2) if is_lhs else (-2 if k_pack else -1)
+                    return self._decode_e2m1(val, dst_ty, pack_axis)
+                if fmt in ("e4m3", "e5m2"):
+                    fp8_ty = tl.float8e4nv if fmt == "e4m3" else tl.float8e5
+                    if val.dtype == tl.uint8:
+                        val = self.bitcast(val, fp8_ty)
+                    return self.cast(val, dst_ty)
+                return self.cast(val, dst_ty) if val.dtype != dst_ty else val
+
+            def fp4_k_packed_dot(a_pack, b_pack, s, t, dst_ty, s_unsigned=None, t_unsigned=None,
+                                 t_pre_transposed=False):
+                # Matmul is invariant to K-permutation: summing the even-nibble
+                # and odd-nibble Cube dots avoids hivm.hir.vinterleave's 36 KiB
+                # temp buffer per operand and its sub-block binding mismatch.
+                a_wide = self.cast(a_pack, tl.int16)
+                b_wide = self.cast(b_pack, tl.int16)
+                a_lo = self._decode_e2m1_nibbles(self.and_(a_wide, 15), dst_ty)
+                b_lo = self._decode_e2m1_nibbles(self.and_(b_wide, 15), dst_ty)
+                partial = self.dot(a_lo, b_lo, None, "ieee", None, tl.float32)
+                a_hi = self._decode_e2m1_nibbles(self.lshr(a_wide, 4), dst_ty)
+                b_hi = self._decode_e2m1_nibbles(self.lshr(b_wide, 4), dst_ty)
+                partial = self.dot(a_hi, b_hi, partial, "ieee", None, tl.float32)
+                return partial if (s is None and t is None) else apply_scales(
+                    partial, s, t, False, s_unsigned=s_unsigned, t_unsigned=t_unsigned,
+                    t_pre_transposed=t_pre_transposed)
+
+            if lhs_scale is None and rhs_scale is None and group_size is None:
+                if both_k_packed_fp4:
+                    partial = fp4_k_packed_dot(lhs, rhs, None, None, compute_ty)
+                else:
+                    a_dec = decode_fp4_operand(lhs, lhs_format, True, lhs_k_pack, compute_ty)
+                    b_dec = decode_fp4_operand(rhs, rhs_format, False, rhs_k_pack, compute_ty)
+                    partial = self.dot(a_dec, b_dec, None, "ieee", None, tl.float32)
+                return partial if acc is None else self.add(acc, partial, False)
+
+            groups = k // width
+
+            def fp4_group_dot(a_tile, b_tile, s, t, s_unsigned=None, t_unsigned=None, t_pre_transposed=False):
+                if not has_raw_bf16:
+                    partial = self.dot(a_tile, b_tile, None, "ieee", None, tl.float32)
+                    return apply_scales(partial, s, t, False, s_unsigned=s_unsigned, t_unsigned=t_unsigned,
+                                        t_pre_transposed=t_pre_transposed)
+                # Only the raw BF16 operand can have extreme exponents requiring
+                # rebalancing; decoded E2M1 is bounded in [-6, 6].
+                if lhs_format == "bf16":
+                    x, a_shift, only_unsafe = prepare_operand(a_tile, -1, False)
+                    y, b_shift = b_tile, self.to_tensor(0)
+                else:
+                    x, a_shift = a_tile, self.to_tensor(0)
+                    y, b_shift, only_unsafe = prepare_operand(b_tile, -2, False)
+                partial = self.dot(x, y, None, "ieee", None, tl.float32)
+                bad = reduce_fp32(self.cast(only_unsafe, tl.float32), None, self.builder.create_maxnumf)
+                return apply_scales(partial, s, t, False, s_unsigned, t_unsigned, t_pre_transposed,
+                                    shift=self.add(a_shift, b_shift,
+                                                   False), wide=(a_tile, b_tile, self.not_equal(bad, 0.)))
+
+            if groups == 1:
+                if both_k_packed_fp4:
+                    result = fp4_k_packed_dot(lhs, rhs, lhs_scale, rhs_scale, compute_ty)
+                else:
+                    a_dec = decode_fp4_operand(lhs, lhs_format, True, lhs_k_pack, compute_ty)
+                    b_dec = decode_fp4_operand(rhs, rhs_format, False, rhs_k_pack, compute_ty)
+                    result = fp4_group_dot(a_dec, b_dec, lhs_scale, rhs_scale)
+            else:
+                # Keep the 910B strided-K-slice fp16 -> fp32 guard ONLY when an
+                # operand is raw sliced FP16 (width < K); freshly decoded E2M1/FP8
+                # tiles are contiguous in UB and run directly in FP16 Cube MMA.
+                has_raw_fp16 = lhs_format == "fp16" or rhs_format == "fp16"
+                group_ty = tl.float32 if (has_raw_fp16 and not interpreter) else compute_ty
+                a_src = self.bitcast(lhs, tl.uint8) if lhs_format in ("e4m3", "e5m2") else lhs
+                b_src = self.bitcast(rhs, tl.uint8) if rhs_format in ("e4m3", "e5m2") else rhs
+                k_step_a = width // 2 if (lhs_is_fp4 and lhs_k_pack) else width
+                k_step_b = width // 2 if (rhs_is_fp4 and rhs_k_pack) else width
+                left_ratio = left_width // width
+                right_ratio = right_width // width
+
+                # Arrange scales (and zero-cost 2D RHS) into group-major axis-0
+                # planes before scf.for so dynamic scale slices are contiguous on
+                # axis 0 (BiShengIR miscompiles dynamic non-32B-aligned inner-dim
+                # scale slices inside scf.for), while slicing LHS directly to avoid
+                # an 80 KiB i8 transpose scratch buffer on 64x64x128/256 tiles.
+                rank = len(a_src.type.shape)
+                nb = b_src.type.shape[-1]
+                b_planes = self.reshape(b_src, [groups, k_step_b, nb], False) if rank == 2 else None
+                b_slice_shape = [k_step_b, nb]
+
+                def prepare_scale_planes(scale, is_rhs):
+                    if scale is None or scale.type.shape[-1] == 1:
+                        return scale, None, None, False
+                    orig_dtype = scale.dtype
+                    scale_shape = list(scale.type.shape)
+                    unsigned = (orig_dtype == tl.uint8) if orig_dtype.is_int() else None
+                    # Keep widened int16 scales as int16 (cast directly to int32 in
+                    # scale_parts) and keep RHS slices in [B?, 1, R] layout to avoid
+                    # redundant trunci/extui/transpose UB scratch buffers inside scf.for.
+                    if orig_dtype.is_floating():
+                        work = self.cast(scale, tl.float32) if orig_dtype != tl.float32 else scale
+                    else:
+                        work = self.cast(scale, tl.int16)
+                    if len(scale_shape) == 2:
+                        r_dim, g_dim = scale_shape
+                        planes = self.reshape(work, [g_dim, 1], False) if r_dim == 1 else self.permute(work, (1, 0))
+                        slice_shape = [1, r_dim] if is_rhs else [r_dim, 1]
+                        return planes, slice_shape, unsigned, is_rhs
+                    b_dim, r_dim, g_dim = scale_shape
+                    planes = (self.reshape(work, [g_dim, 1, 1], False) if
+                              (b_dim == 1 and r_dim == 1) else self.permute(work, (2, 0, 1)))
+                    slice_shape = [b_dim, 1, r_dim] if is_rhs else [b_dim, r_dim, 1]
+                    return planes, slice_shape, unsigned, is_rhs
+
+                def slice_scale(plan, g_idx, ratio):
+                    planes, slice_shape, unsigned, pre_transposed = plan
+                    if slice_shape is None:
+                        return planes, unsigned, pre_transposed
+                    if isinstance(g_idx, int):
+                        g_s = g_idx // ratio
+                    else:
+                        g_s = g_idx if ratio == 1 else self.builder.create_sdiv(g_idx, self.builder.get_int32(ratio))
+                    col = section(planes, 0, g_s, 1)
+                    if list(col.type.shape) != slice_shape:
+                        col = self.reshape(col, slice_shape, False)
+                    return col, unsigned, pre_transposed
+
+                sa_plan = prepare_scale_planes(lhs_scale, False)
+                sb_plan = prepare_scale_planes(rhs_scale, True)
+
+                def fp4_group_step(g_idx):
+                    if isinstance(g_idx, int):
+                        off_a = g_idx * k_step_a
+                    else:
+                        off_a = g_idx if k_step_a == 1 else self.builder.create_mul(g_idx,
+                                                                                    self.builder.get_int32(k_step_a))
+                    a_slice = section(a_src, -1, off_a, k_step_a)
+                    if b_planes is not None:
+                        b_slice = self.reshape(section(b_planes, 0, g_idx, 1), b_slice_shape, False)
+                    else:
+                        if isinstance(g_idx, int):
+                            off_b = g_idx * k_step_b
+                        else:
+                            off_b = g_idx if k_step_b == 1 else self.builder.create_mul(
+                                g_idx, self.builder.get_int32(k_step_b))
+                        b_slice = section(b_src, -2, off_b, k_step_b)
+                    s, s_unsigned, _ = slice_scale(sa_plan, g_idx, left_ratio)
+                    t, t_unsigned, t_pre_transposed = slice_scale(sb_plan, g_idx, right_ratio)
+                    if both_k_packed_fp4:
+                        return fp4_k_packed_dot(a_slice, b_slice, s, t, group_ty, s_unsigned=s_unsigned,
+                                                t_unsigned=t_unsigned, t_pre_transposed=t_pre_transposed)
+                    a_dec = decode_fp4_operand(a_slice, lhs_format, True, lhs_k_pack, group_ty)
+                    b_dec = decode_fp4_operand(b_slice, rhs_format, False, rhs_k_pack, group_ty)
+                    return fp4_group_dot(a_dec, b_dec, s, t, s_unsigned=s_unsigned, t_unsigned=t_unsigned,
+                                         t_pre_transposed=t_pre_transposed)
+
+                if interpreter:
+                    result = None
+                    for group in range(groups):
+                        part = fp4_group_step(group)
+                        result = part if result is None else self.add(result, part, False)
+                else:
+                    builder = self.builder
+                    init = self.full(out_shape, 0., tl.float32)
+                    loop = builder.create_for_op(builder.get_int32(0), builder.get_int32(groups), builder.get_int32(1),
+                                                 [init.handle])
+                    body = loop.get_body(0)
+                    with tl._insertion_guard(builder):
+                        builder.set_insertion_point_to_start(body)
+                        part = fp4_group_step(loop.get_induction_var())
+                        cur = self.tensor(body.arg(1), acc_ty)
+                        builder.create_yield_op([self.add(cur, part, False).handle])
+                    result = self.tensor(loop.get_result(0), acc_ty)
+            return result if acc is None else self.add(acc, result, False)
+
+        def partial_dot(a, b, s, t, batched):
+            x, a_shift, a_unsafe = prepare_operand(a, -1, batched)
+            y, b_shift, b_unsafe = prepare_operand(b, -2, batched)
+            partial = self.dot(x, y, None, "ieee", None, tl.float32 if has_fp8 else out_dtype)
+            wide = None
+            if a_unsafe is not None:
+                left_bad = reduce_fp32(self.cast(a_unsafe, tl.float32), None, self.builder.create_maxnumf)
+                right_bad = reduce_fp32(self.cast(b_unsafe, tl.float32), None, self.builder.create_maxnumf)
+                need_wide = self.or_(self.not_equal(left_bad, 0.), self.not_equal(right_bad, 0.))
+                wide = (a, b, need_wide)
+            return apply_scales(partial, s, t, batched, shift=self.add(a_shift, b_shift, False), wide=wide)
+
+        result = None
+        m, n = lhs.type.shape[-2], rhs.type.shape[-1]
+        groups = k // width
+        # Materializing the group dimension requires space for all partial
+        # results. Limit batching to tested 32 KiB FP32 tiles on 910B.
+        batch_lanes = max(m * k, k * n, groups * m * n)
+        batched = (len(lhs.type.shape) == 2 and width == 32 and groups > 1 and batch_lanes <= 8192
+                   and (lhs_scale is None or left_width == width) and (rhs_scale is None or right_width == width))
+        if batched:
+            # [G, M, 32] x [G, 32, N] produces one FP32 tile per K group.
+            a = self.permute(self.reshape(lhs, [m, groups, width], False), (1, 0, 2))
+            b = self.reshape(rhs, [groups, width, n], False)
+            if a.dtype.is_fp8():
+                a = self.cast(a, tl.bfloat16)
+            if b.dtype.is_fp8():
+                b = self.cast(b, tl.bfloat16)
+            partials = partial_dot(a, b, lhs_scale, rhs_scale, True)
+            # Preserve the ascending-K order, including cancellation between groups.
+            for group in range(groups):
+                part = self.reshape(section(partials, 0, group, 1), [m, n], False)
+                result = part if result is None else self.add(result, part, False)
+        elif has_fp8 and groups > 1 and not interpreter:
+            # Mixed FP8 x BF16 multi-group loop: slice compact 1-byte FP8 before
+            # decoding to BF16 inside runtime scf.for to stay within UB budget.
+            rank = len(lhs.type.shape)
+            out_shape = lhs.type.shape[:-1] + [n]
+            acc_ty = tl.block_type(tl.float32, out_shape)
+            lhs_fp8 = lhs.dtype if lhs.dtype.is_fp8() else None
+            rhs_fp8 = rhs.dtype if rhs.dtype.is_fp8() else None
+            a_src = self.bitcast(lhs, tl.uint8) if lhs_fp8 is not None else lhs
+            b_src = self.bitcast(rhs, tl.uint8) if rhs_fp8 is not None else rhs
+            if rank == 2:
+                a_planes = self.permute(self.reshape(a_src, [m, groups, width], False), (1, 0, 2))
+                b_planes = self.reshape(b_src, [groups, width, n], False)
+                a_slice_shape, b_slice_shape = [m, width], [width, n]
+            else:
+                bs = lhs.type.shape[0]
+                a_planes = self.permute(self.reshape(a_src, [bs, m, groups, width], False), (2, 0, 1, 3))
+                b_planes = self.permute(self.reshape(b_src, [bs, groups, width, n], False), (1, 0, 2, 3))
+                a_slice_shape, b_slice_shape = [bs, m, width], [bs, width, n]
+            left_ratio = left_width // width
+            right_ratio = right_width // width
+            builder = self.builder
+            init = self.full(out_shape, 0., tl.float32)
+            loop = builder.create_for_op(builder.get_int32(0), builder.get_int32(groups), builder.get_int32(1),
+                                         [init.handle])
+            body = loop.get_body(0)
+            with tl._insertion_guard(builder):
+                builder.set_insertion_point_to_start(body)
+                g_idx = loop.get_induction_var()
+                a_g = self.reshape(section(a_planes, 0, g_idx, 1), a_slice_shape, False)
+                b_g = self.reshape(section(b_planes, 0, g_idx, 1), b_slice_shape, False)
+                if lhs_fp8 is not None:
+                    a_g = self.cast(self.bitcast(a_g, lhs_fp8), tl.bfloat16)
+                if rhs_fp8 is not None:
+                    b_g = self.cast(self.bitcast(b_g, rhs_fp8), tl.bfloat16)
+                if lhs_scale is None or lhs_scale.type.shape[-1] == 1:
+                    s = lhs_scale
+                else:
+                    g_s = g_idx if left_ratio == 1 else builder.create_sdiv(g_idx, builder.get_int32(left_ratio))
+                    s = section(lhs_scale, -1, g_s, 1)
+                if rhs_scale is None or rhs_scale.type.shape[-1] == 1:
+                    t = rhs_scale
+                else:
+                    g_t = g_idx if right_ratio == 1 else builder.create_sdiv(g_idx, builder.get_int32(right_ratio))
+                    t = section(rhs_scale, -1, g_t, 1)
+                part = partial_dot(a_g, b_g, s, t, False)
+                cur = self.tensor(body.arg(1), acc_ty)
+                builder.create_yield_op([self.add(cur, part, False).handle])
+            result = self.tensor(loop.get_result(0), acc_ty)
+        else:
+            for start in range(0, k, width):
+                s = None if lhs_scale is None else section(lhs_scale, -1, start // left_width, 1)
+                t = None if rhs_scale is None else section(rhs_scale, -1, start // right_width, 1)
+                a_slice = section(lhs, -1, start, width)
+                b_slice = section(rhs, -2, start, width)
+                if a_slice.dtype.is_fp8():
+                    a_slice = self.cast(a_slice, tl.bfloat16)
+                if b_slice.dtype.is_fp8():
+                    b_slice = self.cast(b_slice, tl.bfloat16)
+                part = partial_dot(a_slice, b_slice, s, t, False)
+                result = part if result is None else self.add(result, part, False)
+
+        if has_fp8:
+            return finalize_scaled_output(result)
+        if acc is None:
+            return result
+        if acc.type != result.type:
+            raise ValueError(f"expected accumulator type {result.type}, got {acc.type}")
+        return self.add(acc, result, False)
+
+    def dot_scaled(self, lhs: TensorTy, lhs_scale: Optional[TensorTy], lhs_format: str, rhs: TensorTy,
                    rhs_scale: Optional[TensorTy], rhs_format: str, acc: TensorTy | None, fast_math: bool,
-                   lhs_k_pack: bool, rhs_k_pack: bool, out_dtype: tl.dtype) -> TensorTy:
+                   lhs_k_pack: bool, rhs_k_pack: bool, out_dtype: tl.dtype,
+                   group_size: Optional[int] = None) -> TensorTy:
         assert lhs.type.is_block() and rhs.type.is_block()
-        if is_compile_on_910_95:
+        on_910b = is_ascend_910b_arch(self.builder.options.arch)
+        lhs_format, rhs_format = tl._unwrap_if_constexpr(lhs_format), tl._unwrap_if_constexpr(rhs_format)
+        lhs_k_pack, rhs_k_pack = tl._unwrap_if_constexpr(lhs_k_pack), tl._unwrap_if_constexpr(rhs_k_pack)
+        if not isinstance(lhs_k_pack, bool) or not isinstance(rhs_k_pack, bool):
+            raise ValueError("lhs_k_pack and rhs_k_pack must be boolean values")
+        if "int32" in (lhs_format, rhs_format):
+            raise ValueError('dot_scaled does not support "int32" operands; INT32 is for accumulation/output only')
+        if "int4" in (lhs_format, rhs_format):
+            raise ValueError(
+                'dot_scaled does not support "int4" operands directly; unpack packed INT4 weights to signed int8 '
+                '(or fp16/bf16 for W4A16) and use tl.dot / tl.dot_scaled(..., "int8", ...)')
+        int8_format = "int8" in (lhs_format, rhs_format)
+        fp8_format = lhs_format in ("e4m3", "e5m2") or rhs_format in ("e4m3", "e5m2")
+        fp4_format = "e2m1" in (lhs_format, rhs_format)
+        from triton.runtime.interpreter import InterpreterBuilder
+        interpreter = isinstance(self.builder, InterpreterBuilder)
+        logical_k_lhs = lhs.type.shape[-1] * (2 if lhs_format == "e2m1" and lhs_k_pack else 1)
+        if group_size is not None:
+            if not (on_910b or (interpreter and (int8_format or fp8_format or fp4_format))):
+                raise ValueError("explicit dot_scaled group_size requires Ascend 910B")
+            if type(group_size) is not int or group_size <= 0 or logical_k_lhs % group_size:
+                raise ValueError(f"group_size must be a positive compile-time divisor of K={logical_k_lhs}")
+        if int8_format or (on_910b and not fp4_format and not fp8_format and tl.int8 in (lhs.dtype, rhs.dtype)):
+            if not (on_910b or interpreter):
+                raise ValueError("W8A8 dot_scaled requires Ascend 910B")
+            if (lhs_format, rhs_format) != ("int8", "int8") or (lhs.dtype, rhs.dtype) != (tl.int8, tl.int8):
+                raise ValueError('W8A8 dot_scaled requires signed INT8 operands and format "int8" on both sides')
+            if not lhs_k_pack or not rhs_k_pack:
+                raise ValueError("W8A8 dot_scaled requires unpacked signed bytes with the default K layout")
+            lshape, rshape = lhs.type.shape, rhs.type.shape
+            if len(lshape) != 2 or len(rshape) != 2:
+                raise ValueError("910B W8A8 dot_scaled requires 2D tiles; select batch or head with program_id")
+            if lshape[-1] != rshape[-2]:
+                raise ValueError(f"incompatible W8A8 dot_scaled operand shapes {lshape} and {rshape}")
+
+            def w8a8_scale(scale):
+                scale = tl._unwrap_if_constexpr(scale)
+                if scale is None:
+                    return None
+                if not isinstance(scale, tl.tensor) or scale.dtype not in (tl.int8, tl.uint8, tl.float16, tl.bfloat16,
+                                                                           tl.float32):
+                    raise ValueError("W8A8 scales must be FP16, BF16, FP32, int8 or uint8 tensors")
+                if not scale.type.is_block():
+                    width = group_size or (32 if scale.dtype == tl.uint8 else lshape[-1])
+                    if lshape[-1] % width:
+                        raise ValueError("E8M0 dot_scaled requires one scale per 32 K elements")
+                    return self.splat(scale, [1, lshape[-1] // width])
+                if len(scale.type.shape) == 1:
+                    return self.expand_dims(scale, 0)
+                return scale
+
+            lhs_scale_val = w8a8_scale(lhs_scale)
+            rhs_scale_val = w8a8_scale(rhs_scale)
+            if out_dtype == tl.int32:
+                if lhs_scale_val is not None or rhs_scale_val is not None:
+                    raise ValueError("INT32 output requires both integer scales to be None")
+                if group_size is not None and group_size != lshape[-1]:
+                    raise ValueError("INT32 output in dot_scaled does not support multi-group scaling")
+                return self.dot(lhs, rhs, acc, None, None, tl.int32)
+            return self._scaled_dot_910b(lhs, lhs_scale_val, rhs, rhs_scale_val, acc, fast_math, out_dtype, group_size,
+                                         lhs_format="int8", rhs_format="int8")
+
+        use_910b_scaled = on_910b or interpreter
+        if not use_910b_scaled:
+            resolve = self.builder.codegen_fns.get("resolve_dot_scaled")
+            if resolve is not None:
+                cap = resolve(lhs_format, rhs_format)
+                if not cap.supported:
+                    raise ValueError(cap.diag)
+            if not is_ascend_950_arch(self.builder.options.arch):
+                raise ValueError(f"tl.dot_scaled is unsupported on {self.builder.options.arch or 'this target'}")
             assert lhs.dtype in [tl.float16, tl.bfloat16, tl.uint8, tl.float8e5,
                                  tl.float8e4nv], "lhs matrix dtype must be in [bf16, fp16, uint8, e5m2, e4m3]"
             assert rhs.dtype in [tl.float16, tl.bfloat16, tl.uint8, tl.float8e5,
                                  tl.float8e4nv], "rhs matrix dtype must be in [bf16, fp16, uint8, e5m2, e4m3]"
+            assert lhs.dtype == rhs.dtype, "lhs rhs matrix must get same dtype"
         else:
-            assert lhs.dtype == tl.bfloat16 or lhs.dtype == tl.float16, "lhs matrix dtype must be bf16 or fp16"
-            assert rhs.dtype == tl.bfloat16 or lhs.dtype == tl.float16, "rhs matrix dtype must be bf16 or fp16"
-        assert lhs.dtype == rhs.dtype, "lhs rhs matrix must get same dtype"
-        #TODO: validate types.
+            allowed_910b_dtypes = (tl.float16, tl.bfloat16, tl.uint8, tl.uint16, tl.float8e5, tl.float8e4nv)
+            if lhs.dtype not in allowed_910b_dtypes:
+                raise ValueError(f"Unsupported lhs matrix dtype {lhs.dtype} for dot_scaled")
+            if rhs.dtype not in allowed_910b_dtypes:
+                raise ValueError(f"Unsupported rhs matrix dtype {rhs.dtype} for dot_scaled")
+            if not (fp8_format or fp4_format) and lhs.dtype != rhs.dtype:
+                raise ValueError(f"lhs and rhs matrix must have same dtype, got {lhs.dtype} and {rhs.dtype}")
         lhs_rank = len(lhs.shape)
         rhs_rank = len(rhs.shape)
-        assert lhs_rank == rhs_rank == 2 or lhs_rank == rhs_rank == 3, f"Both inputs must be either 2D or 3D; (lhs: {lhs.shape} vs rhs: {rhs.shape})"
-        lhs_format: str = lhs_format.value
-        rhs_format: str = rhs_format.value
+        if not (lhs_rank == rhs_rank == 2 or lhs_rank == rhs_rank == 3):
+            raise ValueError(f"Both inputs must be either 2D or 3D; (lhs: {lhs.shape} vs rhs: {rhs.shape})")
+        if lhs_rank == 3 and lhs.type.shape[0] != rhs.type.shape[0]:
+            raise ValueError(f"Batch dimensions must match for 3D dot_scaled; (lhs: {lhs.shape} vs rhs: {rhs.shape})")
         lhs_format_enum = self._str_to_fp_type(lhs_format)
         rhs_format_enum = self._str_to_fp_type(rhs_format)
-        if is_compile_on_910_95:
-            allowed_formats = {"bf16", "fp16", "e4m3", "e5m2", "e2m1"}
-        else:
-            allowed_formats = {"bf16", "fp16"}  # unsupported fp8/4 dtype: "e2m1", "e4m3", "e5m2"
-        assert lhs_format in allowed_formats, f"NYI: lhs_format {lhs_format}"
-        assert rhs_format in allowed_formats, f"NYI: rhs_format {rhs_format}"
-        rhs_scale_is_none = rhs_scale is None or (isinstance(rhs_scale, tl.constexpr) and rhs_scale.value is None)
-        lhs_scale_is_none = lhs_scale is None or (isinstance(lhs_scale, tl.constexpr) and lhs_scale.value is None)
-        assert isinstance(lhs_scale, tl.tensor) and (lhs_scale.dtype == tl.int8 or lhs_scale.dtype
-                                                     == tl.uint8), "lhs_scale must be int8 or uint8 tensor"
-        if not rhs_scale_is_none:
-            assert isinstance(rhs_scale, tl.tensor) and (rhs_scale.dtype == tl.int8 or rhs_scale.dtype
-                                                         == tl.uint8), "rhs_scale must be int8 or uint8 tensor"
+        allowed_formats = {"bf16", "fp16", "e4m3", "e5m2", "e2m1"}
+        if lhs_format not in allowed_formats:
+            raise ValueError(f"Unsupported lhs_format: {lhs_format}")
+        if rhs_format not in allowed_formats:
+            raise ValueError(f"Unsupported rhs_format: {rhs_format}")
+        lhs_scale = tl._unwrap_if_constexpr(lhs_scale)
+        rhs_scale = tl._unwrap_if_constexpr(rhs_scale)
+        allowed_scale_dtypes = ((tl.int8, tl.uint8, tl.float16, tl.bfloat16, tl.float32) if
+                                (use_910b_scaled and (fp8_format or fp4_format)) else (tl.int8, tl.uint8))
+        if lhs_scale is not None or not use_910b_scaled:
+            if not isinstance(lhs_scale, tl.tensor) or lhs_scale.dtype not in allowed_scale_dtypes:
+                raise ValueError(f"Invalid lhs_scale dtype; must be a tensor of one of {allowed_scale_dtypes}")
+        if rhs_scale is not None:
+            if not isinstance(rhs_scale, tl.tensor) or rhs_scale.dtype not in allowed_scale_dtypes:
+                raise ValueError(f"Invalid rhs_scale dtype; must be a tensor of one of {allowed_scale_dtypes}")
         lhs = self._bitcast_to_fp_type(lhs, lhs_format)
         rhs = self._bitcast_to_fp_type(rhs, rhs_format)
-        assert lhs_k_pack or lhs_format == "e2m1", "only mxfp4 inputs can be packed along a dimension different than K"
-        assert rhs_k_pack or rhs_format == "e2m1", "only mxfp4 inputs can be packed along a dimension different than K"
+        if not lhs_k_pack and lhs_format != "e2m1":
+            raise ValueError("only mxfp4 inputs can be packed along a dimension different than K")
+        if not rhs_k_pack and rhs_format != "e2m1":
+            raise ValueError("only mxfp4 inputs can be packed along a dimension different than K")
 
-        lhs_k_pack_v = lhs_k_pack.value if isinstance(lhs_k_pack, tl.constexpr) else lhs_k_pack
-        rhs_k_pack_v = rhs_k_pack.value if isinstance(rhs_k_pack, tl.constexpr) else rhs_k_pack
+        if not use_910b_scaled:
+            dims = (0, 2, 1) if lhs_rank == 3 else (1, 0)
+            if not lhs_k_pack:
+                lhs = self.reshape(self.permute(lhs, dims), lhs.type.shape, True)
+            if not rhs_k_pack:
+                rhs = self.reshape(self.permute(rhs, dims), rhs.type.shape, True)
 
-        if lhs_k_pack_v is False:
-            dims = (1, 0)
-            tmp_lhs = self.permute(lhs, dims)
-            lhs = self.reshape(tmp_lhs, (lhs.shape[0], lhs.shape[1]), True)
-
-        if rhs_k_pack_v is False:
-            dims = (1, 0)
-            tmp_rhs = self.permute(rhs, dims)
-            rhs = self.reshape(tmp_rhs, (rhs.shape[0], rhs.shape[1]), True)
-
-        assert lhs.type.shape[-1] == rhs.type.shape[-2], (
-            f"lhs last dimension (columns) {lhs.shape[-1]} "
-            f"must equal rhs penultimate dimension (rows) {rhs.shape[-2]}")
-
-        assert lhs_k_pack or lhs_format == "e2m1", "only mxfp4 inputs can be packed along a dimension different than K"
-        assert rhs_k_pack or rhs_format == "e2m1", "only mxfp4 inputs can be packed along a dimension different than K"
         M, K_LHS = lhs.type.shape[-2:]
         K_RHS, N = rhs.type.shape[-2:]
         PACKED_A = 2 if lhs_format == "e2m1" else 1
         PACKED_B = 2 if rhs_format == "e2m1" else 1
         PACKED_A_DIM = PACKED_A * K_LHS if lhs_k_pack else K_LHS
         PACKED_B_DIM = PACKED_B * K_RHS if rhs_k_pack else K_RHS
-        assert PACKED_B_DIM == PACKED_A_DIM, f"Reduction dimension should pack the same number of elements; (lhs: {lhs.shape} vs rhs: {rhs.shape})"
+        if not fp4_format:
+            if lhs.type.shape[-1] != rhs.type.shape[-2]:
+                raise ValueError(f"lhs last dimension (columns) {lhs.shape[-1]} "
+                                 f"must equal rhs penultimate dimension (rows) {rhs.shape[-2]}")
+        elif PACKED_B_DIM != PACKED_A_DIM:
+            raise ValueError(
+                f"Reduction dimension should pack the same number of elements: logical K_lhs={PACKED_A_DIM} "
+                f"(lhs: {lhs.shape}, format={lhs_format}, k_pack={lhs_k_pack}) vs "
+                f"logical K_rhs={PACKED_B_DIM} (rhs: {rhs.shape}, format={rhs_format}, k_pack={rhs_k_pack})")
         #assert K * PACKED_B >= 64, f"scaled_dot NYI for K < 64. Got {K=}"
         B = lhs.type.shape[0] if lhs_rank == 3 else None
         if not lhs_k_pack:
             M = M * PACKED_A
         if not rhs_k_pack:
             N = N * PACKED_B
+        if use_910b_scaled:
+            if not fp8_format and not fp4_format and lhs_scale is None and rhs_scale is None and group_size is None:
+                return self.dot(lhs, rhs, acc, None, None, out_dtype)
+            return self._scaled_dot_910b(lhs, lhs_scale, rhs, rhs_scale, acc, fast_math, out_dtype, group_size,
+                                         lhs_format=lhs_format, rhs_format=rhs_format, lhs_k_pack=lhs_k_pack,
+                                         rhs_k_pack=rhs_k_pack)
         ret_ty = tl.block_type(out_dtype, [B, M, N] if B else [M, N])
-        _0 = self.builder.get_fp32(0)
         if acc is None:
-            acc_handle = self.builder.create_splat(ret_ty.to_ir(self.builder), _0)
+            zero = self.builder.get_fp16(0) if out_dtype == tl.float16 else self.builder.get_fp32(0)
+            acc_handle = self.builder.create_splat(ret_ty.to_ir(self.builder), zero)
         else:
             acc_handle = acc.handle
             assert acc.type.shape == ret_ty.shape and acc.type.element_ty == out_dtype
-        rhs_scale_handle = None if rhs_scale_is_none else rhs_scale.handle
-        lhs_scale_handle = None if lhs_scale_is_none else lhs_scale.handle
+        rhs_scale_handle = None if rhs_scale is None else rhs_scale.handle
+        lhs_scale_handle = None if lhs_scale is None else lhs_scale.handle
         return self.tensor(
             self.builder.create_dot_scaled(lhs.handle, lhs_scale_handle, lhs_format_enum, rhs.handle, rhs_scale_handle,
                                            rhs_format_enum, fast_math, lhs_k_pack, rhs_k_pack, acc_handle), ret_ty)
@@ -1917,8 +3636,7 @@ class TritonSemantic(Generic[TensorTy]):
             assert elem.numel.value == 1, "Expected a scalar in shape/strides/offsets"
             assert elem.dtype.is_int(), "Expected an integer scalar type in shape/strides/offsets"
             if elem.dtype != tl.int64 and require_i64:
-                return self.builder.create_int_cast(elem.handle, self.builder.get_int64_ty(),
-                                                    elem.dtype.is_int_signed())
+                return self.cast(elem, tl.int64).handle
             elif elem.dtype == tl.int64 and not require_i64:
                 assert False, "Block pointers only support 32 bit `offsets/block_shape`, " \
                     "add a `.to(tl.int32)` or use regular indexing for 64 bit support"
@@ -1987,9 +3705,16 @@ class TritonSemantic(Generic[TensorTy]):
         assert isinstance(base.dtype, tl.pointer_type)
         elem_size = base.dtype.element_ty.primitive_bitwidth // 8
         contig_dim_size = tl._unwrap_if_constexpr(block_shape[-1])
-        if contig_dim_size * elem_size < 16:
+        # 910B lowers INT8, UINT8, and FP8 descriptors to strided memory operations.
+        # An eight-column tile is valid even though it holds only eight bytes.
+        min_bytes = 16
+        if base.dtype.element_ty in (tl.int8, tl.uint8) or base.dtype.element_ty.is_fp8():
+            from triton.runtime.interpreter import InterpreterBuilder
+            if is_ascend_910b_arch(self.builder.options.arch) or isinstance(self.builder, InterpreterBuilder):
+                min_bytes = 8
+        if contig_dim_size * elem_size < min_bytes:
             raise ValueError(
-                f"Descriptor block shape must have at least 16 bytes in the last dimension, but got {contig_dim_size} * {elem_size} = {contig_dim_size * elem_size} bytes"
+                f"Descriptor block shape must have at least {min_bytes} bytes in the last dimension, but got {contig_dim_size} * {elem_size} = {contig_dim_size * elem_size} bytes"
             )
 
         last_stride = tl._unwrap_if_constexpr(strides[-1])
@@ -2011,6 +3736,8 @@ class TritonSemantic(Generic[TensorTy]):
 
         if base.type.element_ty.is_int() and padding == ir.PADDING_OPTION.PAD_NAN:
             raise ValueError("Padding option `nan` is not supported for integer blocks")
+        if base.type.element_ty.is_fp8e4b15() and padding == ir.PADDING_OPTION.PAD_NAN:
+            raise ValueError("fp8e4b15 has no NaN encoding for tensor-descriptor padding")
 
         handle = self.builder.create_make_tensor_descriptor(base_handle, [s.handle for s in shape],
                                                             [s.handle for s in strides], block_shape, is_signed_int,

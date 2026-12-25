@@ -33,7 +33,6 @@ except ImportError:
 
 triton_compiler = importlib.import_module("triton.compiler", package=__package__)
 
-_TLE_LANGUAGE_PREFIX = "triton.experimental.tle.language."
 _TLE_PRIMITIVE_PREFIXES = (
     "triton.experimental.tle.",
     "tle.",
@@ -46,39 +45,39 @@ class TLEUnsupportedPrimitiveError(RuntimeError):
 
 
 def _callable_primitive_name(primitive: Callable[..., Any]) -> str:
-    if primitive is scope:
-        return "scope"
-
-    module = getattr(primitive, "__module__", "")
-    qualname = getattr(primitive, "__qualname__", "")
-    if module.startswith(_TLE_LANGUAGE_PREFIX):
-        if module.endswith(".dsa.ascend.pipe"):
-            name = primitive_name(f"{module}.{qualname}")
-            if name in TLE_PRIMITIVES:
-                return name
-        module_parts = set(module[len(_TLE_LANGUAGE_PREFIX):].split("."))
-        candidates = {name for name in TLE_PRIMITIVES if name == qualname or name.endswith(f".{qualname}")}
-        scoped = {name for name in candidates if "." in name and name.split(".", 1)[0] in module_parts}
-        if len(scoped) == 1:
-            return scoped.pop()
-        if qualname in candidates:
-            return qualname
-        raise ValueError(f"{primitive!r} is not listed in TLE_PRIMITIVES")
-
-    name = getattr(primitive, "__name__", "")
-    if name not in TLE_PRIMITIVES:
-        raise ValueError(f"{primitive!r} is not listed in TLE_PRIMITIVES")
-
-    import triton.language as tl
-
-    language_extensions = getattr(tl, "ext", None)
     try:
-        extension = getattr(language_extensions, name) if language_extensions is not None else None
-    except (AttributeError, RuntimeError):
-        extension = None
-    if extension is primitive:
-        return name
-    raise ValueError(f"{primitive!r} is not a registered backend language extension")
+        attr = primitive.__name__
+    except AttributeError as error:
+        raise ValueError(f"{primitive!r} is not listed in TLE_PRIMITIVES") from error
+
+    # Inspect only published names. An unrelated callable named "pipe" must
+    # not trigger the lazy import of the Ascend backend.
+    root = vars(language) if attr in ("load", "range") else globals()
+    if attr == "pipe" and "pipe" not in root:
+        pipe_module = vars(language).get("pipe")
+        root = vars(pipe_module) if pipe_module is not None else {}
+
+    owners = [("", root), ("", backends.IMPL), ("raw.", vars(language.raw))]
+    if f"gpu.{attr}" in TLE_PRIMITIVES:
+        owners.append(("gpu.", vars(globals().get("gpu", language.gpu))))
+    dsa = vars(language).get("dsa")
+    if dsa is not None:
+        ascend = dsa.ascend
+        if primitive is ascend.raw:
+            attr = "raw"  # TLE exports CANN's custom as dsa.ascend.raw.
+        owners.extend((
+            ("dsa.", vars(dsa)),
+            ("dsa.ascend.", vars(ascend)),
+            ("pipe.", vars(ascend.pipe_value)),
+            ("pipe.reader.", vars(ascend.pipe_reader)),
+            ("pipe.writer.", vars(ascend.pipe_writer)),
+        ))
+
+    for prefix, owner in owners:
+        name = prefix + attr
+        if name in TLE_PRIMITIVES and owner.get(attr) is primitive:
+            return name
+    raise ValueError(f"{primitive!r} is not listed in TLE_PRIMITIVES")
 
 
 def primitive_name(primitive: str | Callable[..., Any]) -> str:
