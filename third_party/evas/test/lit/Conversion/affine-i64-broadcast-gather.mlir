@@ -1,0 +1,92 @@
+// Copyright 2025-     FlagOS Contributors
+// SPDX-License-Identifier: MIT
+// RUN: triton-opt --triton-to-evas -split-input-file %s | FileCheck %s
+
+// Full pipeline lowering of the FlagGems mul_broadcast_2d_kernel reproducer
+// (issue #2108): eliminates all tensor<256xi64> arithmetic and linalg.generic
+// comparisons while preserving 64-bit base pointer offsets via reinterpret_cast.
+// CHECK-LABEL: func.func @broadcast_2d_issue_2108
+// CHECK-NOT: tensor<256xi64>
+// CHECK-NOT: tensor<1xi64>
+// CHECK-NOT: linalg.generic
+// CHECK: "kernel.less"({{.*}})
+// CHECK: -> tensor<256xi8>
+// CHECK: arith.divsi {{.*}} : i64
+// CHECK: "kernel.truncdiv"({{.*}})
+// CHECK: (tensor<256xui32>, tensor<256xui32>, tensor<256xui32>) -> tensor<256xui32>
+// CHECK: memref.reinterpret_cast %arg0 to offset: [%{{.*}}], sizes: [1], strides: [1]
+// CHECK: kernel.take ins({{.*}}, %{{.*}}, %{{.*}} : tensor<1xf32>, tensor<256xi32>, tensor<256xi32>)
+// CHECK: memref.reinterpret_cast %arg1 to offset: [0], sizes: [1], strides: [1]
+// CHECK: kernel.take ins({{.*}}, %{{.*}}, %{{.*}} : tensor<1xf32>, tensor<256xi32>, tensor<256xi32>)
+// CHECK: bufferization.materialize_in_destination
+module {
+  tt.func public @broadcast_2d_issue_2108(
+      %a_ptr: !tt.ptr<f32>, %b_ptr: !tt.ptr<f32>, %out_ptr: !tt.ptr<f32>,
+      %n_elements: i32, %n_cols: i32) {
+    %c256 = arith.constant 256 : i64
+    %pid = tt.get_program_id x : i32
+    %pid64 = arith.extsi %pid : i32 to i64
+    %base = arith.muli %pid64, %c256 : i64
+    %range = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32>
+    %range64 = arith.extsi %range : tensor<256xi32> to tensor<256xi64>
+    %base_t = tt.splat %base : i64 -> tensor<256xi64>
+    %offsets = arith.addi %base_t, %range64 : tensor<256xi64>
+    %n64 = arith.extsi %n_elements : i32 to i64
+    %n_t = tt.splat %n64 : i64 -> tensor<256xi64>
+    %mask = arith.cmpi slt, %offsets, %n_t : tensor<256xi64>
+    %d64 = arith.extsi %n_cols : i32 to i64
+    %d_t = tt.splat %d64 : i64 -> tensor<256xi64>
+    %row = arith.divsi %offsets, %d_t : tensor<256xi64>
+    %prod = arith.muli %row, %d_t : tensor<256xi64>
+    %col = arith.subi %offsets, %prod : tensor<256xi64>
+    %a_base = tt.splat %a_ptr : !tt.ptr<f32> -> tensor<256x!tt.ptr<f32>>
+    %a_ptrs = tt.addptr %a_base, %row : tensor<256x!tt.ptr<f32>>, tensor<256xi64>
+    %a = tt.load %a_ptrs, %mask : tensor<256x!tt.ptr<f32>>
+    %b_base = tt.splat %b_ptr : !tt.ptr<f32> -> tensor<256x!tt.ptr<f32>>
+    %b_ptrs = tt.addptr %b_base, %col : tensor<256x!tt.ptr<f32>>, tensor<256xi64>
+    %b = tt.load %b_ptrs, %mask : tensor<256x!tt.ptr<f32>>
+    %out_base = tt.splat %out_ptr : !tt.ptr<f32> -> tensor<256x!tt.ptr<f32>>
+    %out_off = arith.addi %prod, %col : tensor<256xi64>
+    %out_ptrs = tt.addptr %out_base, %out_off : tensor<256x!tt.ptr<f32>>, tensor<256xi64>
+    %res = arith.mulf %a, %b : tensor<256xf32>
+    tt.store %out_ptrs, %res, %mask : tensor<256x!tt.ptr<f32>>
+    tt.return
+  }
+}
+
+// -----
+
+// Strided scatter with an affine i64 row index hoists the 64-bit base offset
+// into memref.reinterpret_cast and keeps kernel.ev_scatter indices in i32.
+// CHECK-LABEL: func.func @affine_strided_scatter
+// CHECK-NOT: tensor<64xi64>
+// CHECK: memref.reinterpret_cast %arg1 to offset: [%{{.*}}], sizes: [64], strides: [1]
+// CHECK: "kernel.ev_scatter"({{.*}}) {{.*}} : (tensor<64xi32>, tensor<64xf32>, tensor<64xf32>, tensor<64xui8>, tensor<64xi32>, tensor<1028xui8>) -> tensor<64xf32>
+module {
+  tt.func public @affine_strided_scatter(
+      %in_ptr: !tt.ptr<f32>, %out_ptr: !tt.ptr<f32>, %n_elements: i32, %n_cols: i32) {
+    %c64 = arith.constant 64 : i64
+    %stride = arith.constant dense<32> : tensor<64xi64>
+    %pid = tt.get_program_id x : i32
+    %pid64 = arith.extsi %pid : i32 to i64
+    %base = arith.muli %pid64, %c64 : i64
+    %range = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+    %range64 = arith.extsi %range : tensor<64xi32> to tensor<64xi64>
+    %base_t = tt.splat %base : i64 -> tensor<64xi64>
+    %offsets = arith.addi %base_t, %range64 : tensor<64xi64>
+    %n64 = arith.extsi %n_elements : i32 to i64
+    %n_t = tt.splat %n64 : i64 -> tensor<64xi64>
+    %mask = arith.cmpi slt, %offsets, %n_t : tensor<64xi64>
+    %d64 = arith.extsi %n_cols : i32 to i64
+    %d_t = tt.splat %d64 : i64 -> tensor<64xi64>
+    %row = arith.divsi %offsets, %d_t : tensor<64xi64>
+    %out_off = arith.muli %row, %stride : tensor<64xi64>
+    %in_base = tt.splat %in_ptr : !tt.ptr<f32> -> tensor<64x!tt.ptr<f32>>
+    %in_ptrs = tt.addptr %in_base, %offsets : tensor<64x!tt.ptr<f32>>, tensor<64xi64>
+    %vals = tt.load %in_ptrs, %mask : tensor<64x!tt.ptr<f32>>
+    %out_base = tt.splat %out_ptr : !tt.ptr<f32> -> tensor<64x!tt.ptr<f32>>
+    %out_ptrs = tt.addptr %out_base, %out_off : tensor<64x!tt.ptr<f32>>, tensor<64xi64>
+    tt.store %out_ptrs, %vals, %mask : tensor<64x!tt.ptr<f32>>
+    tt.return
+  }
+}

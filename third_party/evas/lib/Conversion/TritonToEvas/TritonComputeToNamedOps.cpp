@@ -1524,6 +1524,166 @@ void populateTritonComputeToNamedOpsPatterns(RewritePatternSet &patterns) {
           patterns.getContext(), PatternBenefit(3));
 }
 
+// Split affine signed i64 gather/scatter offsets (`splat(base_i64) +
+// extsi(delta_i32)` or `extsi(delta_i32)`) before compute lowering converts
+// tensor arithmetic to Linalg/Kernel ops. Moving `base_i64` onto the scalar
+// pointer via `tt.addptr` preserves exact 64-bit base addressing while keeping
+// the per-lane index tensor in non-negative i32 for TE gather/scatter.
+static Value extractScalarI64FromSplat(OpBuilder &builder, Location loc,
+                                       Value value) {
+  auto tensor = dyn_cast<RankedTensorType>(value.getType());
+  if (!tensor || !tensor.hasStaticShape() ||
+      !tensor.getElementType().isSignlessInteger(64))
+    return {};
+  Attribute attr;
+  if (matchPattern(value, m_Constant(&attr))) {
+    if (auto dense = dyn_cast<DenseIntElementsAttr>(attr);
+        dense && dense.isSplat())
+      return arith::ConstantOp::create(
+          builder, loc,
+          builder.getI64IntegerAttr(
+              dense.getSplatValue<APInt>().getSExtValue()));
+  }
+  Value cur = value;
+  bool fromExtSI = false;
+  while (Operation *def = cur.getDefiningOp()) {
+    if (isa<triton::BroadcastOp, triton::ExpandDimsOp, triton::ReshapeOp,
+            triton::TransOp>(def)) {
+      cur = def->getOperand(0);
+      continue;
+    }
+    if (auto splat = dyn_cast<triton::SplatOp>(def)) {
+      Value src = splat.getSrc();
+      if (fromExtSI && src.getType().isSignlessInteger(32))
+        return arith::ExtSIOp::create(builder, loc, builder.getI64Type(), src);
+      if (!fromExtSI && src.getType().isSignlessInteger(64))
+        return src;
+      return {};
+    }
+    if (!fromExtSI) {
+      if (auto ext = dyn_cast<arith::ExtSIOp>(def)) {
+        auto srcTy = dyn_cast<RankedTensorType>(ext.getIn().getType());
+        if (srcTy && srcTy.getElementType().isSignlessInteger(32)) {
+          fromExtSI = true;
+          cur = ext.getIn();
+          continue;
+        }
+      }
+    }
+    break;
+  }
+  return {};
+}
+
+static void eraseDeadOffsetOps(ArrayRef<Operation *> candidates) {
+  SmallVector<Operation *> worklist(candidates.begin(), candidates.end());
+  while (!worklist.empty()) {
+    Operation *op = worklist.pop_back_val();
+    if (!op || !op->use_empty() || !isMemoryEffectFree(op))
+      continue;
+    for (Value operand : op->getOperands())
+      if (Operation *def = operand.getDefiningOp())
+        worklist.push_back(def);
+    op->erase();
+  }
+}
+
+static void splitAffineGatherScatterOffsets(ModuleOp moduleOp) {
+  SmallVector<Operation *> memoryOps;
+  moduleOp.walk([&](Operation *op) {
+    if (isa<tts::GatherOp, tts::ScatterOp>(op))
+      memoryOps.push_back(op);
+  });
+
+  SmallVector<Operation *> deadCandidates;
+  auto matchExtSI32 = [](Value v) -> Value {
+    auto ext = v.getDefiningOp<arith::ExtSIOp>();
+    if (!ext)
+      return {};
+    auto srcTy = dyn_cast<RankedTensorType>(ext.getIn().getType());
+    if (!srcTy || !srcTy.hasStaticShape() ||
+        !srcTy.getElementType().isSignlessInteger(32))
+      return {};
+    return ext.getIn();
+  };
+
+  for (Operation *op : memoryOps) {
+    Value ptr, offset;
+    OpOperand *ptrOperand = nullptr;
+    OpOperand *offsetOperand = nullptr;
+    if (auto gather = dyn_cast<tts::GatherOp>(op)) {
+      ptr = gather.getPtr();
+      offset = gather.getOffset();
+      ptrOperand = &gather.getPtrMutable();
+      offsetOperand = &gather.getOffsetMutable();
+    } else if (auto scatter = dyn_cast<tts::ScatterOp>(op)) {
+      ptr = scatter.getPtr();
+      offset = scatter.getOffset();
+      ptrOperand = &scatter.getPtrMutable();
+      offsetOperand = &scatter.getOffsetMutable();
+    } else {
+      continue;
+    }
+
+    auto offsetTy = dyn_cast<RankedTensorType>(offset.getType());
+    if (!offsetTy || !offsetTy.hasStaticShape() ||
+        !offsetTy.getElementType().isSignlessInteger(64))
+      continue;
+
+    // Direct signed i32 -> i64 extension: keep i32 indices without widening.
+    if (Value lane = matchExtSI32(offset)) {
+      if (Operation *def = offset.getDefiningOp())
+        deadCandidates.push_back(def);
+      offsetOperand->assign(lane);
+      continue;
+    }
+
+    // Affine splat(base_i64) + extsi(delta_i32): hoist scalar base_i64 to
+    // tt.addptr when delta_i32 is non-negative (or can be shifted non-negative
+    // within signed i32), matching TE gather/scatter's unsigned byte offsets.
+    auto add = offset.getDefiningOp<arith::AddIOp>();
+    if (!add)
+      continue;
+    OpBuilder builder(op);
+    Location loc = op->getLoc();
+    for (unsigned side = 0; side < 2; ++side) {
+      Value baseOp = add->getOperand(side);
+      Value laneOp = add->getOperand(1 - side);
+      Value delta = matchExtSI32(laneOp);
+      if (!delta)
+        continue;
+      detail::SignedIndexBounds proof(op);
+      auto deltaBounds = proof.get(delta);
+      bool needsShift = deltaBounds.lo < 0;
+      if (needsShift && (deltaBounds.lo <= INT32_MIN ||
+                         __int128(deltaBounds.hi) - deltaBounds.lo > INT32_MAX))
+        continue;
+      Value baseScalar = extractScalarI64FromSplat(builder, loc, baseOp);
+      if (!baseScalar)
+        continue;
+      if (needsShift) {
+        Value shift64 = arith::ConstantOp::create(
+            builder, loc, builder.getI64IntegerAttr(deltaBounds.lo));
+        baseScalar = arith::AddIOp::create(builder, loc, baseScalar, shift64);
+        auto deltaTy = cast<RankedTensorType>(delta.getType());
+        Value shift32T = arith::ConstantOp::create(
+            builder, loc, deltaTy,
+            DenseElementsAttr::get(deltaTy,
+                                   builder.getI32IntegerAttr(
+                                       static_cast<int32_t>(deltaBounds.lo))));
+        delta = arith::SubIOp::create(builder, loc, delta, shift32T);
+      }
+      Value shiftedPtr = triton::AddPtrOp::create(builder, loc, ptr.getType(),
+                                                  ptr, baseScalar);
+      deadCandidates.push_back(add);
+      ptrOperand->assign(shiftedPtr);
+      offsetOperand->assign(delta);
+      break;
+    }
+  }
+  eraseDeadOffsetOps(deadCandidates);
+}
+
 class TritonComputeToNamedOpsPass
     : public PassWrapper<TritonComputeToNamedOpsPass, OperationPass<ModuleOp>> {
 public:
@@ -1555,6 +1715,8 @@ public:
       signalPassFailure();
       return;
     }
+
+    splitAffineGatherScatterOffsets(moduleOp);
 
     // Keep cmp+select intact: FLIR's min/max peephole handles only a subset
     // of predicates and changes NaN/tie semantics. Our predicate-aware
