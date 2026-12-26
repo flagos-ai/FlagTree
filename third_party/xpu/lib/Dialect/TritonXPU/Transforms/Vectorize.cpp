@@ -2441,6 +2441,13 @@ struct TritonXPUVectorizePass
         unordered = false;
         return;
       }
+      // A lane mask can select BF16 loads before a reduction whose
+      // result goes straight to GM, without any BF16 LM store.
+      if (isa<arith::SelectOp, triton::xpu::VSelectOp>(op)) {
+        DenseSet<Operation *> visited;
+        if (tleDependsOnLaneIndex(op->getOperand(0), visited))
+          unordered = false;
+      }
       if (!op->hasAttr("xpu.lm_bf16"))
         return;
       ++bf16Ops;
@@ -2847,6 +2854,9 @@ struct TritonXPUVectorizePass
     // unconditionally. The encoded producer is what the chain actually is, so
     // that is the type the decision has to see.
     mod.walk([&](triton::StoreOp storeOp) {
+      // A packed store has no per-lane predicate.
+      if (storeOp.getMask())
+        return;
       if (!storeOp.getPtr().getDefiningOp<triton::xpu::TLELocalPtrOp>())
         return;
       Value encoded = storeOp.getValue();

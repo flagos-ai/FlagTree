@@ -947,8 +947,21 @@ struct TritonXPUTLECoreTilingPass
       // the previously-unencoded store becomes an identity #cluster -> #cluster
       // convert (folded by later canonicalization), and the encoded store value
       // lets vectorizeTLE start its chain from a ClusterLayout root.
-      for (triton::StoreOp st : stores)
+      for (triton::StoreOp st : stores) {
         setEnc(st.getValue());
+        // The predicate may also have users outside this LM tile.
+        if (isSmem || !st.getMask())
+          continue;
+        auto ty = dyn_cast<RankedTensorType>(st.getMask().getType());
+        if (!ty || ty.getEncoding() == layout)
+          continue;
+        OpBuilder builder(st);
+        auto dst =
+            RankedTensorType::get(ty.getShape(), ty.getElementType(), layout);
+        auto pred = builder.create<triton::xpu::ConvertLayoutOp>(
+            st.getLoc(), dst, st.getMask());
+        st.getMaskMutable().assign(pred.getResult());
+      }
     });
   }
 
