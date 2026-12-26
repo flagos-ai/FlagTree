@@ -16,6 +16,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/IRBuilder.h"
@@ -401,13 +402,20 @@ unsigned lowerMp31Fp32Adds(llvm::Module &module) {
       for (auto &inst : bb) {
         if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
           auto *callee = call->getCalledFunction();
-          if (callee && callee->getName().starts_with("llvm.musa.sqmma.")) {
+          if (callee) {
             auto name = callee->getName();
-            if (name == "llvm.musa.sqmma.wait")
+            if (name == "llvm.musa.sqmma.wait") {
               pending = false;
-            else if (name.ends_with(".mma"))
+            } else if (name == "llvm.musa.tce.wait.group") {
+              auto *pendings =
+                  llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+              if (pendings && pendings->isZero())
+                pending = false;
+            } else if (name.starts_with("llvm.musa.sqmma.") &&
+                       name.ends_with(".mma")) {
               pending = name.starts_with("llvm.musa.sqmma.e4m3.") ||
                         name.starts_with("llvm.musa.sqmma.e5m2.");
+            }
           }
         }
         auto *add = llvm::dyn_cast<llvm::BinaryOperator>(&inst);
@@ -535,6 +543,116 @@ bool moduleUsesMulhiHelper(const llvm::Module &module) {
     }
   }
   return false;
+}
+
+// llc tracks TCE commit groups per basic block (reset to 0 at block entry):
+// each commit requires a live TCE instruction and at most kMaxCommitGroups (4)
+// unwaited commits may coexist; wait.group(N) requires > N unwaited commits.
+// sqmma.wait() drains hardware execution and clears uncommitted TCE ops, but
+// does not pop llc's commit queue.  Remove dead issues/empty commits, coalesce
+// excess commits into the latest unwaited slot, and fall back to sqmma.wait()
+// whenever wait.group(N) would be rejected or leave a coalesced issue running.
+bool relaxTceWaitGroups(llvm::Module &module) {
+  constexpr llvm::StringLiteral kCommit = "llvm.musa.tce.commit.group";
+  constexpr llvm::StringLiteral kWait = "llvm.musa.tce.wait.group";
+  constexpr llvm::StringLiteral kSqmmaPrefix = "llvm.musa.sqmma.";
+  constexpr llvm::StringLiteral kSqmmaWait = "llvm.musa.sqmma.wait";
+  constexpr unsigned kMaxCommitGroups = 4;
+
+  llvm::Function *commitFn = module.getFunction(kCommit);
+  llvm::Function *waitFn = module.getFunction(kWait);
+  if (!commitFn && !waitFn)
+    return false;
+
+  llvm::Function *sqmmaWaitFn = module.getFunction(kSqmmaWait);
+  bool changed = false;
+  for (llvm::Function &fn : module) {
+    if (fn.isDeclaration())
+      continue;
+    for (llvm::BasicBlock &block : fn) {
+      llvm::SmallVector<llvm::CallBase *, 4> issue;
+      llvm::SmallVector<llvm::CallBase *, 4> llcCommits;
+      llvm::SmallVector<llvm::Instruction *, 8> erase;
+      unsigned outstanding = 0;
+      bool coalesced = false;
+      for (llvm::Instruction &inst : block) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        llvm::Function *callee = call ? call->getCalledFunction() : nullptr;
+        if (!callee)
+          continue;
+        llvm::StringRef name = callee->getName();
+        if (name == kSqmmaWait) {
+          // Drains prior uncommitted mmas (e.g. tl.dot) without popping
+          // llcCommits.
+          issue.clear();
+          outstanding = 0;
+          coalesced = false;
+          continue;
+        }
+        if (name == kCommit) {
+          // Wide-K issues form a chain of mmas; dead unless read outside issue.
+          bool dead = issue.empty() || llvm::all_of(issue, [&](auto *mma) {
+                        return llvm::all_of(mma->users(), [&](auto *user) {
+                          return llvm::is_contained(issue, user);
+                        });
+                      });
+          if (dead) {
+            erase.push_back(call);
+            // Reverse order unlinks chained mmas before erasing operands.
+            erase.append(issue.rbegin(), issue.rend());
+          } else if (llcCommits.size() == kMaxCommitGroups) {
+            erase.push_back(llcCommits.back());
+            llcCommits.back() = call;
+            if (outstanding > 0)
+              coalesced = true;
+            else
+              outstanding = 1;
+          } else {
+            llcCommits.push_back(call);
+            ++outstanding;
+          }
+          issue.clear();
+          continue;
+        }
+        if (name == kWait) {
+          auto *pendings =
+              llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
+          issue.clear();
+          if (pendings && outstanding > pendings->getZExtValue() &&
+              (!coalesced || pendings->isZero())) {
+            unsigned keep = static_cast<unsigned>(pendings->getZExtValue());
+            if (keep == 0) {
+              llcCommits.clear();
+              coalesced = false;
+            } else {
+              llcCommits.erase(llcCommits.begin(), llcCommits.end() - keep);
+            }
+            outstanding = keep;
+            continue;
+          }
+          if (!sqmmaWaitFn) {
+            auto *type = llvm::FunctionType::get(
+                llvm::Type::getVoidTy(module.getContext()), false);
+            sqmmaWaitFn = llvm::Function::Create(
+                type, llvm::GlobalValue::ExternalLinkage, kSqmmaWait, module);
+          }
+          llvm::CallInst::Create(sqmmaWaitFn, {}, "", call->getIterator())
+              ->setDebugLoc(call->getDebugLoc());
+          erase.push_back(call);
+          outstanding = 0;
+          coalesced = false;
+          changed = true;
+          continue;
+        }
+        if (name.starts_with(kSqmmaPrefix) && name.ends_with(".mma"))
+          issue.push_back(call);
+      }
+      for (llvm::Instruction *inst : erase)
+        inst->eraseFromParent();
+      changed |= !erase.empty();
+    }
+  }
+  return changed;
 }
 
 constexpr llvm::StringLiteral kTMETailDivisibilityAttr =
@@ -795,4 +913,6 @@ void init_triton_mthreads(py::module &&m) {
   m.def("lower_mp31_fp32_adds", &lowerMp31Fp32Adds);
   m.def("module_uses_mulhi_helper",
         [](llvm::Module &module) { return moduleUsesMulhiHelper(module); });
+  m.def("relax_tce_wait_groups",
+        [](llvm::Module &module) { return relaxTceWaitGroups(module); });
 }
