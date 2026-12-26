@@ -22,165 +22,131 @@
  */
 
 #include "tle/utils/include/Protocol.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "tle/dialect/include/IR/Dialect.h"
-#include "llvm/Support/raw_ostream.h"
-#include <exception>
-
-#define COND_CHECK(cond)                                                       \
-  if (!(cond)) {                                                               \
-    return {};                                                                 \
-  }
+#include "llvm/ADT/STLExtras.h"
 
 namespace mlir::triton::tle::protocol {
-
-/* --------------- Definitions --------------- */
-
-/* --------------- ProtocolImpl --------------- */
-
-template <typename T> struct GenericProtocolImpl {
-  static SmallVector<Value> apply(TritonOpBuilder &builder, TypeRange &tgts,
-                                  TypedValue<T> src);
-};
-
-/* --------------- Implementatoins --------------- */
-
-/* --------------- Protocol --------------- */
-
 namespace signature {
 
-SmallVector<Value> RankedTensorPattern::apply(TritonOpBuilder &builder,
-                                              TypeRange &tgts,
-                                              TypedValue<E> src) {
-  const size_t rank = src.getType().getRank();
-  SmallVector<Value> rets;
-  Type tgt = tgts[0];
-  COND_CHECK(isa<LLVM::LLVMPointerType>(tgt));
-  LLVM::LLVMPointerType ty = cast<LLVM::LLVMPointerType>(tgt);
-  rets.push_back(builder.create<ExtractAllocatedPtrOp>(ty, src));
-  tgt = tgts[1];
-  ty = cast<LLVM::LLVMPointerType>(tgt);
-  rets.push_back(builder.create<ExtractAlignedPtrOp>(ty, src));
-  tgt = tgts[2];
-  COND_CHECK(tgt.isInteger(64));
-  rets.push_back(builder.create<ExtractOffsetOp>(src));
-  for (size_t i = 3; i < 3 + 2 * rank; ++i) {
-    tgt = tgts[i];
-    COND_CHECK(tgt.isInteger(64));
-  }
-  ExtractSizesOp sizesOp = builder.create<ExtractSizesOp>(rank, src);
-  ExtractStridesOp stridesOp = builder.create<ExtractStridesOp>(rank, src);
-  for (const auto &result :
-       llvm::concat<OpResult>(sizesOp.getResults(), stridesOp.getResults())) {
-    rets.push_back(result);
-  }
-  tgts = tgts.drop_front(3 + 2 * rank);
-  return rets;
+// Both tensors and memory descriptors use the same flattened buffer layout.
+static Protocol::Result expandBuffer(TritonOpBuilder &builder, TypeRange &tgts,
+                                     Value src, size_t rank) {
+  const size_t count = 3 + 2 * rank;
+  if (tgts.size() < count)
+    return failure();
+
+  auto allocated = dyn_cast<LLVM::LLVMPointerType>(tgts[0]);
+  auto aligned = dyn_cast<LLVM::LLVMPointerType>(tgts[1]);
+  if (!allocated || !aligned)
+    return failure();
+  for (size_t i = 2; i < count; ++i)
+    if (!tgts[i].isInteger(64))
+      return failure();
+
+  SmallVector<Value> fields;
+  fields.push_back(builder.create<ExtractAllocatedPtrOp>(allocated, src));
+  fields.push_back(builder.create<ExtractAlignedPtrOp>(aligned, src));
+  fields.push_back(builder.create<ExtractOffsetOp>(src));
+  auto sizes = builder.create<ExtractSizesOp>(rank, src);
+  auto strides = builder.create<ExtractStridesOp>(rank, src);
+  llvm::append_range(fields, sizes.getResults());
+  llvm::append_range(fields, strides.getResults());
+  tgts = tgts.drop_front(count);
+  return fields;
 }
 
-SmallVector<Value> MemDescPattern::apply(TritonOpBuilder &builder,
-                                         TypeRange &tgts, TypedValue<E> src) {
-  const size_t rank = src.getType().getShape().size();
-  SmallVector<Value> rets;
-  Type tgt = tgts[0];
-  LLVM::LLVMPointerType ty = cast<LLVM::LLVMPointerType>(tgt);
-  rets.push_back(builder.create<ExtractAllocatedPtrOp>(ty, src));
-  tgt = tgts[1];
-  ty = cast<LLVM::LLVMPointerType>(tgt);
-  rets.push_back(builder.create<ExtractAlignedPtrOp>(ty, src));
-  tgt = tgts[2];
-  COND_CHECK(tgt.isInteger(64));
-  rets.push_back(builder.create<ExtractOffsetOp>(src));
-  for (size_t i = 3; i < 3 + 2 * rank; ++i) {
-    tgt = tgts[i];
-    COND_CHECK(tgt.isInteger(64));
-  }
-  ExtractSizesOp sizesOp = builder.create<ExtractSizesOp>(rank, src);
-  ExtractStridesOp stridesOp = builder.create<ExtractStridesOp>(rank, src);
-  for (const auto &result :
-       llvm::concat<OpResult>(sizesOp.getResults(), stridesOp.getResults())) {
-    rets.push_back(result);
-  }
-  tgts = tgts.drop_front(3 + 2 * rank);
-  return rets;
+Protocol::Result RankedTensor::apply(TritonOpBuilder &builder, TypeRange &tgts,
+                                     TypedValue<Source> src) {
+  return expandBuffer(builder, tgts, src, src.getType().getRank());
 }
 
-SmallVector<Value> PointerPattern::apply(TritonOpBuilder &builder,
-                                         TypeRange &tgts, TypedValue<E> src) {
-  Type tgt = tgts.front();
-  LLVM::LLVMPointerType llvmPtrTy = cast<LLVM::LLVMPointerType>(tgt);
+Protocol::Result MemDesc::apply(TritonOpBuilder &builder, TypeRange &tgts,
+                                TypedValue<Source> src) {
+  return expandBuffer(builder, tgts, src, src.getType().getShape().size());
+}
+
+Protocol::Result Pointer::apply(TritonOpBuilder &builder, TypeRange &tgts,
+                                TypedValue<Source> src) {
+  if (tgts.empty())
+    return failure();
+  auto ptr = dyn_cast<LLVM::LLVMPointerType>(tgts.front());
+  if (!ptr)
+    return failure();
   tgts = tgts.drop_front();
-  return {builder.create<tle::ExtractPtrOp>(llvmPtrTy, src)};
+  return SmallVector<Value>{builder.create<ExtractPtrOp>(ptr, src)};
 }
 
 } // namespace signature
 
-namespace ret {
-
-SmallVector<Value> LLVMStructurePattern::apply(TritonOpBuilder &builder,
-                                               TypeRange &tgts,
-                                               TypedValue<E> src) {
-  COND_CHECK(!tgts.empty());
-  mlir::Type tgt;
-  size_t rank;
-  if (auto tensorTy = dyn_cast<RankedTensorType>(tgts.front())) {
-    tgt = tensorTy;
-    rank = tensorTy.getRank();
-  } else if (auto memdescTy = dyn_cast<ttg::MemDescType>(tgts.front())) {
-    tgt = memdescTy;
-    rank = memdescTy.getShape().size();
-  } else {
-    llvm_unreachable("Unsupported LLVM return type");
+static LogicalResult
+collectStructFields(LLVM::LLVMStructType type,
+                    SmallVectorImpl<int64_t> &curPath,
+                    SmallVectorImpl<Type> &fields,
+                    SmallVectorImpl<SmallVector<int64_t>> &paths) {
+  if (type.isOpaque())
+    return failure();
+  for (auto [index, field] : llvm::enumerate(type.getBody())) {
+    curPath.push_back(index);
+    if (auto nested = dyn_cast<LLVM::LLVMStructType>(field)) {
+      if (failed(collectStructFields(nested, curPath, fields, paths)))
+        return failure();
+    } else {
+      fields.push_back(field);
+      paths.emplace_back(curPath.begin(), curPath.end());
+    }
+    curPath.pop_back();
   }
-  COND_CHECK(tgt);
-  LLVM::LLVMStructType structTy = src.getType();
-  ArrayRef<Type> types = structTy.getBody();
-  const size_t size = types.size();
-  COND_CHECK(size == 5 &&
-             llvm::all_of(types.take_front(2),
-                          [](const Type &ty) -> bool {
-                            return isa<LLVM::LLVMPointerType>(ty);
-                          }) &&
-             types[2].isInteger(64) &&
-             llvm::all_of(types.take_back(2), [rank](const Type &ty) -> bool {
-               LLVM::LLVMArrayType arrayTy = dyn_cast<LLVM::LLVMArrayType>(ty);
-               return arrayTy && arrayTy.getElementType().isInteger(64) &&
-                      arrayTy.getNumElements() == rank;
-             }));
-  tgts = tgts.drop_front();
-  return {builder.create<tle::PackOp>(tgt, src)};
+  return success();
 }
 
-} // namespace ret
+Protocol::Result ret::LLVMStructure::apply(TritonOpBuilder &builder,
+                                           TypeRange &tgts,
+                                           TypedValue<Source> src) {
+  if (tgts.empty())
+    return failure();
 
-SmallVector<Value> IntegerPattern::apply(TritonOpBuilder &builder,
-                                         TypeRange &tgts, TypedValue<E> src) {
-  return GenericProtocolImpl<E>::apply(builder, tgts, src);
-}
-
-SmallVector<Value> FloatPattern::apply(TritonOpBuilder &builder,
-                                       TypeRange &tgts, TypedValue<E> src) {
-  return GenericProtocolImpl<E>::apply(builder, tgts, src);
-}
-
-/* --------------- ProtocolPattern --------------- */
-
-SmallVector<Value> ProtocolPatternT<>::apply(TritonOpBuilder &builder,
-                                             TypeRange &tgts, Value src) {
-  return {};
-}
-
-/* --------------- ProtocolImpl --------------- */
-
-template <typename T>
-SmallVector<Value> GenericProtocolImpl<T>::apply(TritonOpBuilder &builder,
-                                                 TypeRange &tgts,
-                                                 TypedValue<T> src) {
   Type tgt = tgts.front();
-  COND_CHECK(tgt == src.getType());
+  size_t rank;
+  if (auto tensor = dyn_cast<RankedTensorType>(tgt))
+    rank = tensor.getRank();
+  else if (auto memdesc = dyn_cast<ttg::MemDescType>(tgt))
+    rank = memdesc.getShape().size();
+  else
+    return failure();
+
+  SmallVector<Type, 5> fields;
+  SmallVector<SmallVector<int64_t>, 5> paths;
+  SmallVector<int64_t> path;
+  if (failed(collectStructFields(src.getType(), path, fields, paths)))
+    return failure();
+
+  if (fields.size() != 5 || !isa<LLVM::LLVMPointerType>(fields[0]) ||
+      !isa<LLVM::LLVMPointerType>(fields[1]) || !fields[2].isInteger(64))
+    return failure();
+  for (Type field : ArrayRef<Type>(fields).take_back(2)) {
+    auto array = dyn_cast<LLVM::LLVMArrayType>(field);
+    if (!array || !array.getElementType().isInteger(64) ||
+        array.getNumElements() != rank)
+      return failure();
+  }
+
+  Value descriptor = src;
+  if (src.getType().getBody() != ArrayRef<Type>(fields)) {
+    auto flatType = LLVM::LLVMStructType::getLiteral(src.getContext(), fields);
+    descriptor = builder.create<LLVM::PoisonOp>(flatType);
+    int64_t index = 0;
+    for (const auto &indices : paths) {
+      Value field = builder.create<LLVM::ExtractValueOp>(src, indices);
+      descriptor = builder.create<LLVM::InsertValueOp>(
+          flatType, descriptor, field, ArrayRef<int64_t>{index++});
+    }
+  }
+
   tgts = tgts.drop_front();
-  return {src};
+  return SmallVector<Value>{builder.create<PackOp>(tgt, descriptor)};
 }
 
 } // namespace mlir::triton::tle::protocol
