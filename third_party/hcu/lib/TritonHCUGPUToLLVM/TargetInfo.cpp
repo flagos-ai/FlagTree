@@ -66,7 +66,7 @@ llvm::AMDGPU::IsaVersion TargetInfo::getIsaVersion() const {
 }
 
 llvm::AMDGPU::GPUKind TargetInfo::getGPUKind() const {
-  return llvm::AMDGPU::parseArchAMDGCN(arch);
+  return llvm::AMDGPU::parseArchAMDGCN(StringRef(arch).split(':').first);
 }
 
 int TargetInfo::getWarpSize() const {
@@ -85,15 +85,7 @@ int TargetInfo::getWarpSize() const {
 }
 
 int TargetInfo::getSharedMemorySize() const {
-  // Should return the maximum capacity in kbyte
-  switch (getISAFamily()) {
-  case ISAFamily::GFX1250:
-    return 320 * 1024;
-  case ISAFamily::CDNA4:
-    return 160 * 1024;
-  default:
-    return 64 * 1024;
-  }
+  return HCU::getSharedMemorySize(arch);
 }
 
 bool TargetInfo::supportMaximumMinimum() const {

@@ -32,7 +32,6 @@ add_triton_library(TritonHCUGPUToLLVM
     BuiltinFuncToLLVM.cpp
     Utility.cpp
     TargetInfo.cpp
-    TargetUtils.cpp
     OptimizeLDSUsage.cpp
     OptimizeLDSUtility.cpp
     SPMDOpToLLVM.cpp
@@ -58,6 +57,7 @@ add_triton_library(TritonHCUGPUToLLVM
     LINK_LIBS PUBLIC
     TritonGPUToLLVM
     TritonHCUGPUIR
+    TritonHCUTargetUtils
     ${_TLE_LIBS}
     LLVMCore
     LLVMPasses

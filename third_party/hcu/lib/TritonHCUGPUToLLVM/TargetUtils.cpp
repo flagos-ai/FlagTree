@@ -4,8 +4,15 @@
 
 namespace mlir::triton::HCU {
 
+namespace {
+llvm::StringRef stripTargetFeatures(llvm::StringRef arch) {
+  return arch.split(':').first;
+}
+} // namespace
+
 ISAFamily deduceISAFamily(llvm::StringRef arch) {
-  llvm::AMDGPU::GPUKind kind = llvm::AMDGPU::parseArchAMDGCN(arch);
+  llvm::AMDGPU::GPUKind kind =
+      llvm::AMDGPU::parseArchAMDGCN(stripTargetFeatures(arch));
 
   // See https://llvm.org/docs/HCUGPUUsage.html#processors for how to categorize
   // the following target gfx architectures.
@@ -105,7 +112,8 @@ HCUISAFeature deduceHCUISAFeature(llvm::StringRef arch) {
   static const llvm::DenseMap<llvm::AMDGPU::GPUKind, HCUISAFeature>
       hcuIsaFeatures = {
           {llvm::AMDGPU::GK_GFX928, HCUISAFeature::NONE},
-          {llvm::AMDGPU::GK_GFX936, HCUISAFeature::MMAC_FP64},
+          {llvm::AMDGPU::GK_GFX936,
+           HCUISAFeature::MMAC_FP64 | HCUISAFeature::DS_READ_M32X32_B8},
           {llvm::AMDGPU::GK_GFX938, commonFeatures1},
           {llvm::AMDGPU::GK_GFX92A,
            commonFeatures1 | HCUISAFeature::MMAC_FP6FP4},
@@ -114,7 +122,8 @@ HCUISAFeature deduceHCUISAFeature(llvm::StringRef arch) {
                                         HCUISAFeature::MMAC_SCALE},
       };
 
-  llvm::AMDGPU::GPUKind kind = llvm::AMDGPU::parseArchAMDGCN(arch);
+  llvm::AMDGPU::GPUKind kind =
+      llvm::AMDGPU::parseArchAMDGCN(stripTargetFeatures(arch));
   auto it = hcuIsaFeatures.find(kind);
   if (it == hcuIsaFeatures.end())
     return HCUISAFeature::NONE;
@@ -125,6 +134,26 @@ bool supportsHCUISAFeature(llvm::StringRef arch, HCUISAFeature feature) {
   HCUISAFeature hcuIsaFeatures = deduceHCUISAFeature(arch);
   uint64_t featureBits = static_cast<uint64_t>(feature);
   return (uint64_t(hcuIsaFeatures) & featureBits) == featureBits;
+}
+
+bool supportsHcuMatrixTransLoadB8(llvm::StringRef arch) {
+  return supportsHCUISAFeature(arch, HCUISAFeature::DS_READ_M32X32_B8);
+}
+
+bool supportsPackedB8LocalStore(llvm::StringRef arch) {
+  return llvm::AMDGPU::parseArchAMDGCN(stripTargetFeatures(arch)) ==
+         llvm::AMDGPU::GK_GFX936;
+}
+
+int getSharedMemorySize(llvm::StringRef arch) {
+  switch (deduceISAFamily(arch)) {
+  case ISAFamily::GFX1250:
+    return 320 * 1024;
+  case ISAFamily::CDNA4:
+    return 160 * 1024;
+  default:
+    return 64 * 1024;
+  }
 }
 
 } // namespace mlir::triton::HCU
