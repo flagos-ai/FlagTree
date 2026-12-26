@@ -326,6 +326,53 @@ macro(flagtree_configure_core_source)
         endif()
       endforeach()
     endif()
+    if(FLAGTREE_BACKEND STREQUAL "enflame")
+      # The enflame wheel ships only the enflame backend, so the nvidia and amd
+      # trees are left out of the build at configure time (USE_NVIDIA/USE_AMD=OFF
+      # in .pipeline/build.sh) rather than trimmed out of the wheel afterwards.
+      # Core and the enflame libraries still use a few pieces of them:
+      #   core     - TritonInstrumentToLLVM includes NVGPU headers and links
+      #              NVGPUIR; TritonGPUTransforms includes NVWS headers and
+      #              links NVWSIR and NVWSTransforms;
+      #   gluon    - python/src/gluon_ir.cc includes the amd TritonAMDGPU
+      #              dialect header and builds its ops, and the dialect ops in
+      #              lib/Dialect/TritonAMDGPU/IR call getRegFromCoordinates,
+      #              which lib/Dialect/TritonAMDGPU/Utility defines.  The two
+      #              resolve through the single triton module, so both go in;
+      #   enflame  - the triton_gcu libraries link TritonNVIDIAGPUToLLVM.
+      # Add exactly those, so that the plugin, the amd lowering and transform
+      # libraries, the tests and the nvidia TLE raw dialect are not compiled.
+      # The core bin/ tools are skipped in this configuration as well, see
+      # flagtree_configure_tools_and_tests.
+      # When a tree is still part of TRITON_CODEGEN_BACKENDS it is added whole
+      # by the caller and must not be added twice.
+      if(NOT "nvidia" IN_LIST TRITON_CODEGEN_BACKENDS)
+        include_directories(${PROJECT_SOURCE_DIR}/third_party/nvidia/include)
+        include_directories(${PROJECT_BINARY_DIR}/third_party/nvidia/include)
+        add_subdirectory(third_party/nvidia/include)
+        add_subdirectory(third_party/nvidia/lib/Dialect/NVGPU/IR)
+        add_subdirectory(third_party/nvidia/lib/Dialect/NVWS/IR)
+        add_subdirectory(third_party/nvidia/lib/Dialect/NVWS/Transforms)
+        add_subdirectory(third_party/nvidia/lib/TritonNVIDIAGPUToLLVM)
+      endif()
+      if(NOT "amd" IN_LIST TRITON_CODEGEN_BACKENDS)
+        include_directories(${PROJECT_SOURCE_DIR}/third_party/amd/include)
+        include_directories(${PROJECT_BINARY_DIR}/third_party/amd/include)
+        add_subdirectory(third_party/amd/include)
+        add_subdirectory(third_party/amd/lib/Dialect/TritonAMDGPU)
+      endif()
+      foreach(_flagtree_enflame_core_target IN ITEMS
+          TritonGPUTransforms TritonInstrumentToLLVM)
+        if(TARGET ${_flagtree_enflame_core_target})
+          add_dependencies(${_flagtree_enflame_core_target}
+            NVGPUTableGen
+            NVGPUAttrDefsIncGen
+            NVWSTableGen
+            NVWSAttrDefsIncGen
+            NVWSTransformsIncGen)
+        endif()
+      endforeach()
+    endif()
   elseif(FLAGTREE_BACKEND STREQUAL "iluvatar")
     set(TRITON_CORE_SOURCE_DIR
       ${CMAKE_CURRENT_SOURCE_DIR}/third_party/iluvatar)
@@ -663,7 +710,24 @@ endmacro()
 
 
 macro(flagtree_configure_tools_and_tests)
-  if(NOT FLAGTREE_BACKEND OR
+  # When the enflame wheel ships only the enflame backend, the nvidia and amd
+  # trees are left out of the build at configure time (USE_NVIDIA/USE_AMD=OFF in
+  # .pipeline/build.sh), so the core bin/ tools cannot link:
+  # bin/RegisterTritonDialects.h registers the nvidia and amd dialects and
+  # passes unconditionally.  The tools and the lit tests are neither installed
+  # nor shipped - the backend carries its own triton-gcu300-opt and
+  # triton-gcu400-opt (third_party/enflame) - so skip them, as iluvatar does when
+  # FLAGTREE_ILUVATAR_BUILD_BIN is off.  A build that brings the vendor trees
+  # back in (USE_NVIDIA=ON, USE_AMD=ON) still gets them.
+  if(FLAGTREE_BACKEND STREQUAL "enflame"
+     AND NOT "nvidia" IN_LIST TRITON_CODEGEN_BACKENDS
+     AND NOT "amd" IN_LIST TRITON_CODEGEN_BACKENDS)
+    # Attach the TLE generated headers to the targets that were configured
+    # after flagtree_configure_tle_plugin() ran - in particular `triton`.
+    if(FLAGTREE_TLE)
+      flagtree_add_tle_generated_header_dependencies()
+    endif()
+  elseif(NOT FLAGTREE_BACKEND OR
      FLAGTREE_BACKEND MATCHES
        "^(aipu|tsingmicro|enflame|rpu|thrive|metax|sunrise|tileir|ppu)$")
     add_subdirectory(bin)
@@ -825,6 +889,13 @@ macro(flagtree_added_python_src)
       ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/Utility.cpp)
     add_dependencies(triton TritonAMDGPUTableGen TritonAMDGPUAttrDefsIncGen)
     target_link_libraries(triton PRIVATE TritonAMDGPUIR TritonAMDUtils)
+  endif()
+
+  if(FLAGTREE_BACKEND STREQUAL "enflame" AND TARGET TritonAMDGPUTableGen)
+    # python/src/gluon_ir.cc includes the amd TritonAMDGPU dialect header and
+    # builds its ops.  The amd tree is not built otherwise for this backend, so
+    # the generated dialect headers need an explicit dependency.
+    add_dependencies(triton TritonAMDGPUTableGen TritonAMDGPUAttrDefsIncGen)
   endif()
 endmacro()
 

@@ -320,13 +320,6 @@ LogicalResult WarpGroupDotOp::verify() {
   return success();
 }
 
-// -- InitBarrierOp --
-LogicalResult InitBarrierOp::verify() {
-  if (getCount() < 1)
-    return emitOpError("count must be greater than or equal to 1");
-  return success();
-}
-
 LogicalResult
 triton::gcu::MaskedLoadOp::canonicalize(MaskedLoadOp op,
                                         PatternRewriter &rewriter) {

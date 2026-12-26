@@ -2220,16 +2220,53 @@ public:
         srcTensorTy, axis, scanInOutDims, scanAxis, vectorLength);
     bool wantsResultAlloca = op->hasAttr(kTleResultInAlloca);
     Value exclusiveOut;
-    if (wantsResultAlloca && masterThreadPath)
-      op->emitRemark() << "tle_use_alloca ignored: the cumulative result is "
-                          "produced by a shared-memory broadcast";
-    if (wantsResultAlloca && !masterThreadPath) {
-      auto allocaOp = rewriter.create<memref::AllocaOp>(loc, exclusiveMemRefTy);
-      allocaOp.setAlignment(oaccSizeInBytes);
-      exclusiveOut = allocaOp.getResult();
-    } else {
-      exclusiveOut = syncAllocOp(rewriter, loc, exclusiveLastUser, userAnalysis,
-                                 replaced2Origin, exclusiveMemRefTy);
+
+    // Direct store: when the exclusive result's only consumer is a store into
+    // an smem tile, the scan can produce its per-thread output through that
+    // tile's per-warp view, and the store has nothing left to copy. Only the
+    // single-warp path writes per-thread results; the master-thread path
+    // broadcasts a staging tile and keeps its own destination.
+    // getDirectStoreTarget additionally requires the store to follow the scan
+    // in the same block with no side effect in between: the scan writes the
+    // tile where it is lowered, so a reader in between would observe the tile
+    // earlier than before.
+    triton::gpu::LocalStoreOp directStore;
+    if (!masterThreadPath) {
+      // Bound the alignment requirement by what the scan can actually emit: a
+      // short run is scanned and stored in one vector of at most
+      // `totalNumElems` lanes, not a whole OACC line.
+      unsigned storeVecLen = static_cast<unsigned>(std::min<int64_t>(
+          vectorLength, triton::gcu::getTotalElemsPerThread(srcTensorTy)));
+      if (auto store = getDirectStoreTarget(op, /*resultIdx=*/0, storeVecLen)) {
+        Value mappedDst = rewriter.getRemappedValue(store->getDst());
+        if (mappedDst) {
+          Value tile = stripUnrealizedConversionCastOp(mappedDst);
+          Value view = isa<MemRefType>(tile.getType())
+                           ? triton::gcu::getSharedTileWarpView(
+                                 rewriter, exclusiveTensorTy, tile)
+                           : Value();
+          if (view && view.getType() == exclusiveMemRefTy) {
+            exclusiveOut = view;
+            directStore = *store;
+          }
+        }
+      }
+    }
+
+    if (!exclusiveOut) {
+      if (wantsResultAlloca && masterThreadPath)
+        op->emitRemark() << "tle_use_alloca ignored: the cumulative result is "
+                            "produced by a shared-memory broadcast";
+      if (wantsResultAlloca && !masterThreadPath) {
+        auto allocaOp =
+            rewriter.create<memref::AllocaOp>(loc, exclusiveMemRefTy);
+        allocaOp.setAlignment(oaccSizeInBytes);
+        exclusiveOut = allocaOp.getResult();
+      } else {
+        exclusiveOut =
+            syncAllocOp(rewriter, loc, exclusiveLastUser, userAnalysis,
+                        replaced2Origin, exclusiveMemRefTy);
+      }
     }
     Value totalScalar;
 
@@ -2285,6 +2322,11 @@ public:
                                      totalNumElems, reverse, elemTy,
                                      /*hoistLoads=*/true);
     }
+
+    // The scan wrote the whole result into the tile, so the store that used to
+    // publish it would copy a tile onto itself.
+    if (directStore)
+      rewriter.eraseOp(directStore);
 
     // Build final outputs
     SmallVector<Value, 2> finalOutputs;

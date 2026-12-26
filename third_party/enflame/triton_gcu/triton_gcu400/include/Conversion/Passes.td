@@ -41,6 +41,35 @@ def ConvertTritonToGCUPass: Pass<"convert-triton-to-gcu", "gpu::GPUModuleOp"> {
 }
 
 //===----------------------------------------------------------------------===//
+// Plan hardware MLI scheduler / L0.5 slot usage
+//===----------------------------------------------------------------------===//
+def AnnotateGCUMatmulSchedPass: Pass<"annotate-gcu-matmul-sched", "gpu::GPUModuleOp"> {
+  let summary = "Attach the hardware MLI scheduler / L0.5 slot plan to "
+                "shared-fast_pipeline GEMMs.";
+  let description = [{
+    Runs after convert-triton-to-gcu, while scf.for is still present.
+
+    For every warp-specialized kernel that uses a shared (workgroup)
+    fast_pipeline and contains one schedulable OACC matmul (fp16->fp32,
+    128x128 tile, no bias, row-major rhs), derives:
+      * the L0.5 slot pair for every execution (from the enclosing loop IVs),
+      * the MLI footprint-order batch ordinal (t * numWarps + subThreadId),
+    stores them as operands on gcu.matmul, and emits gcu.l0p5_inv before each
+    matmul plus gcu.l0p5_clear / gcu.enable_hw_sched after the pipeline init
+    and gcu.reset_hw_sched before every return.
+
+    The later -convert-gpu-to-gcu lowers these ops to the GCU builtins.
+  }];
+  let dependentDialects = [
+    "::mlir::gcu::GCUDialect",
+    "::mlir::arith::ArithDialect",
+    "::mlir::scf::SCFDialect",
+    "::mlir::gpu::GPUDialect",
+    "::mlir::func::FuncDialect",
+  ];
+}
+
+//===----------------------------------------------------------------------===//
 // TrtionFunsion
 //===----------------------------------------------------------------------===//
 def GCUTritonFusionPass: Pass<"gcu-triton-fusion", "gpu::GPUModuleOp"> {
@@ -52,6 +81,56 @@ def GCUTritonFusionPass: Pass<"gcu-triton-fusion", "gpu::GPUModuleOp"> {
      Option<"arch", "arch", "std::string",
            /*default=*/"\"gcu400\"",
            "Architecture that these operations will run on">
+  ];
+}
+
+//===----------------------------------------------------------------------===//
+// GCUNormalizeLocalStore
+//===----------------------------------------------------------------------===//
+def GCUNormalizeLocalStorePass:
+    Pass<"gcu-normalize-local-store", "gpu::GPUModuleOp"> {
+  let summary = "Prepare the L1 local stores of a TLE kernel for a copy-free "
+                "lowering.";
+  let description = [{
+    Background: a TLE kernel publishes a computed block into an L1 smem tile
+    with `tl.store(tle.gpu.local_ptr(tile, offs), value)`, which reaches the
+    backend as a `ttg.local_store`. The generic lowering stages `value` in a
+    private buffer and copies it into the tile (with a barrier). When `value`
+    has no other consumer and the tile can be addressed with per-warp views, the
+    producer can write the tile directly instead, removing the buffer, the copy
+    and the barrier.
+
+    The conversion makes that decision (it needs the converted destination), but
+    only when the producer is lowered at the store's program point. This pass
+    normalizes the IR for it:
+
+     * single-result producer with no side effect between it and its store: the
+       producer is moved down to the store;
+     * multi-result producer (a scan also yields its carry): the pure
+       `memdesc_index` / `memdesc_reinterpret` chain that builds the store's
+       destination is hoisted above it, all-or-nothing;
+     * destination view already above the producer (including in an enclosing
+       block): left alone;
+     * producer outside the store's block while the store runs inside a loop
+       (a lane-index seed hoisted out of the row loop by LICM): the value is
+       pure and this store is its only consumer, so it is sunk into the store's
+       block. It then has the shape of the first case, and the tile is written
+       per iteration instead of being staged once and copied every iteration.
+
+    Not normalized, so the conversion stages the result: a side-effecting op
+    between producer and store, a store in another block whose value has another
+    consumer or is not pure, a view chain whose operands are defined below the
+    producer, or a result that cannot be written through per-warp views (dynamic
+    slot, unwarpable layout, i1).
+
+    No marker attribute is added: the `ttg.local_store` already names the
+    destination and stays in the IR as the fallback, and the conversion
+    re-derives it from the store.
+  }];
+  let dependentDialects = [
+    "mlir::triton::TritonDialect",
+    "mlir::triton::gpu::TritonGPUDialect",
+    "mlir::triton::gcu::TritonGCUDialect",
   ];
 }
 
@@ -84,6 +163,19 @@ def TritonGCURemoveLayoutConversionsPass : Pass<"triton-gcu-remove-layout-conver
     This pass removes superfluous layout conversions by delegating to
     the upstream TritonGPU RemoveLayoutConversions pass. Placing this
     here puts it at the same level as other GCU layout optimization passes.
+  }];
+}
+
+//===----------------------------------------------------------------------===//
+// TritonGCURemoveLayoutConversions38
+//===----------------------------------------------------------------------===//
+def TritonGCURemoveLayoutConversions38Pass : Pass<"triton-gcu-remove-layout-conversions-38", "mlir::ModuleOp"> {
+  let summary = "remove superfluous layout conversions (GCU, Triton 3.8 implementation)";
+  let description = [{
+    Triton 3.8's in-place rewrite of remove-layout-conversions with the GCU
+    customizations: the blocked-encoding frequency tie-break, GCU op anchors,
+    and the 3.6 backward-slice semantics that keep the 3.8 pipeline consistent
+    with the 3.6 GCU build.
   }];
 }
 
@@ -253,7 +345,7 @@ def TleLowerPipeToGcuws
 //===----------------------------------------------------------------------===//
 def TritonGCUInsertProducerFencesPass
     : Pass<"triton-gcu-insert-producer-fences", "gpu::GPUModuleOp"> {
-  let summary = "Insert memory fences before producer commits for non-DTE transport.";
+  let summary = "Fence non-DTE producer commits; mark cluster DTE producers.";
   let description = [{
     For TLE warp-specialized kernels using local store (non-DTE) transport,
     an explicit local memory fence is needed before producer_commit to ensure
@@ -263,6 +355,17 @@ def TritonGCUInsertProducerFencesPass
     Currently this pass inserts fences unconditionally for TLE WS producers.
     A more principled approach would inspect the actual transport type
     (DTE vs local store) determined by LocalMemOptimize.
+
+    DTE producers (copy_global_to_local / gather_global_to_local) of a shared
+    (cluster-scoped) fast pipeline notify that pipeline via hardware, so no
+    fence is emitted for them, and such a DTE copy carries the pipe it feeds as
+    an optional `pipeline` operand. The lowering resolves the per-rank pipes
+    from the producer_commit if/else chain and gives each pipeline stage its own
+    DTE, so no explicit completion wait is needed for a cluster-scoped pipe.
+
+    A local (single-CTA) pipe is advanced by producer_commit itself only, so its
+    DTE copy keeps the classic transport (the copy is waited on explicitly) and
+    the commit still gets an mfence when a non-DTE store feeds it.
   }];
   let options = [];
   let dependentDialects = ["mlir::triton::gcuws::GCUWSDialect",
@@ -359,7 +462,7 @@ def GCUConvertTritonToTritonGPUPass
   let options = [
     Option<"numWarps", "num-warps", "unsigned", /*default=*/"4",
            "Number of warps">,
-    Option<"threadsPerWarp", "threads-per-warp", "unsigned", /*default=*/"32",
+    Option<"threadsPerWarp", "threads-per-warp", "unsigned", /*default=*/"1",
            "Number of threads per warp">,
     Option<"numCTAs", "num-ctas", "unsigned", /*default=*/"1",
            "Number of CTAs in a CGA">,

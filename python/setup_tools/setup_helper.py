@@ -954,12 +954,19 @@ flagcx_backend = flagtree_backend or "nvidia"
 if flagcx_backend == "xpu":
     download_flagtree_third_party("flagcx", condition=True, hook="handle_flagcx", required=True)
 elif flagcx_backend in FLAGCX_SUPPORT_BACKENDS:
+    # Enflame stages the same payload as nvidia (wrapper + headers +
+    # libflagcx.so + libflagcx_device.bc) from the installed flagcx wheel, or
+    # from a local FlagCX checkout while the upstream git source is not wired
+    # yet; it never fetches the submodule, and its hook has to run in release
+    # builds too. Every other backend only builds FlagCX in the tle-dist
+    # development mode, so a release build uses the installed wheel instead of
+    # fetching the source.
     is_enflame_flagcx = flagcx_backend == "enflame"
     fetch_flagcx_source = not flagcx_wheel
-    # Enflame also runs its registrar to stage prebuilt wheels in dev mode.
+    run_flagcx_hook = is_enflame_flagcx or (DIST_DEV_MODE and fetch_flagcx_source)
     download_flagtree_third_party(
         "flagcx",
-        condition=DIST_DEV_MODE and (fetch_flagcx_source or is_enflame_flagcx),
+        condition=run_flagcx_hook,
         hook="handle_flagcx",
         required=fetch_flagcx_source,
         download=fetch_flagcx_source,

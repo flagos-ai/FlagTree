@@ -62,9 +62,17 @@ namespace {
 //
 // group_kind variants from Python frontend:
 //   - (none) / "cluster" : cluster barrier  → gcu.cluster_barrier
-//                          (inter-CTA sync via __syncthreads)
-//   - "submesh"          : submesh barrier  → TODO: implement later
-//   - "grid"             : grid barrier     → not supported on GCU
+//                          (inter-CTA sync via __syncthreads; at the default
+//                          cluster dims (1, 1, 1) this covers a single CTA)
+//   - "grid"             : grid barrier     → gcu.grid_barrier
+//                          (cooperative launch, synchronizes the whole grid)
+//   - "submesh"          : submesh barrier  → TODO: not implemented yet,
+//                          falls through to the cluster barrier below
+//   - "grid_axis"        : per-axis-group barrier → TODO: not implemented,
+//                          falls through to the cluster barrier below, which
+//                          does NOT synchronize the group (a no-op at the
+//                          default cluster dims); see
+//                          test_tle_grid_axis_groups.py
 // ===----------------------------------------------------------------------===
 struct TleDistributedBarrierOpLowering : SharedGenericConversionPattern {
   TleDistributedBarrierOpLowering(
@@ -106,16 +114,26 @@ struct TleDistributedBarrierOpLowering : SharedGenericConversionPattern {
 
     if (kind == "submesh") {
       // TODO(xingxing.li): implement submesh barrier (leader CTA SMEM atomic
-      // barrier) For now, fall through to cluster barrier as a conservative
-      // over-synchronization.
-      LLVM_DEBUG(llvm::dbgs() << "[TleOpToGCU] submesh barrier not yet "
-                                 "implemented, falling back to cluster "
-                                 "barrier\n");
+      // barrier). For now, fall through to the cluster barrier below; note
+      // that at the default cluster dims (1, 1, 1) this is a no-op rather
+      // than a conservative over-synchronization.
+      llvm::report_fatal_error("submesh not support now !");
+    }
+    if (kind == "grid_axis") {
+      // TODO(xingxing.li): implement submesh barrier (leader CTA SMEM atomic
+      // barrier). For now, fall through to the cluster barrier below; note
+      // that at the default cluster dims (1, 1, 1) this is a no-op rather
+      // than a conservative over-synchronization.
+      llvm::report_fatal_error("grid_axis not support now !");
     }
 
     // Cluster barrier: synchronize all CTAs in the cluster.
     // gcu.cluster_barrier → tops_syncthreads → __syncthreads()
     // (On GCU, __syncthreads synchronizes threads = CTAs within a cluster)
+    // NOTE: this is also the fall-through path for "grid_axis" (and any
+    // unknown kind). At the default cluster dims (1, 1, 1) it synchronizes
+    // a single CTA, so it does NOT provide the per-group synchronization
+    // those kinds require.
     rewriter.create<gcu::ClusterBarrierOp>(loc);
 
     leaveTritionOp(rewriter, op);
@@ -167,11 +185,16 @@ struct RemoteMemDescOpLowering
 };
 
 // ===----------------------------------------------------------------------===
-// tle.dsl_region (deferred TLE raw) → plain llvm.call.
+// tle.dsl_region (deferred raw TLE) -> a plain llvm.call.
+//
+// The deferred body is only a stub (`tle.yield %arg[idx]`), i.e. every result
+// is an alias of one of the operands. The shell is therefore dropped entirely:
+// the call is emitted in place and the results are replaced by the operands.
+// Keeping the shell would force TleDSLRegionInline to split the surrounding
+// block later on, which produces multi-block scf regions and fails to verify
+// (e.g. "'scf.for' op expects region #0 to have 0 or 1 blocks").
 //
 // Non-deferred (already materialized) regions are not supported on GCU.
-// The deferred builder leaves the region empty, so there is no need to
-// inspect the region body before replacing the op.
 // ===----------------------------------------------------------------------===
 #ifdef ENABLE_TLE
 struct TleDSLRegionOpLowering
@@ -191,13 +214,24 @@ struct TleDSLRegionOpLowering
       return op.emitError(
           "deferred tle.dsl_region is missing tle_raw.extern_func_name");
 
+    Region &region = op.getBody();
+    if (!region.hasOneBlock())
+      return op.emitError(
+          "deferred tle.dsl_region must have exactly one block");
+    Block &body = region.front();
+    if (body.empty())
+      return op.emitError("deferred tle.dsl_region has an empty body");
+    for (Operation &innerOp : body)
+      if (isa<LLVM::CallOp>(innerOp))
+        return op.emitError("deferred tle.dsl_region is already materialized");
+
     auto loc = op.getLoc();
     SmallVector<Value> newOperands;
     ValueRange convertedInputs = adaptor.getInputs();
     newOperands.reserve(op.getNumOperands());
     auto llvmPtrTy =
-        LLVM::LLVMPointerType::get(rewriter.getContext(), /*addressSpace=*/1);
-    for (Value operand : convertedInputs) {
+        LLVM::LLVMPointerType::get(rewriter.getContext(), /*addressSpace=*/0);
+    for (auto [idx, operand] : llvm::enumerate(convertedInputs)) {
       if (isa<gcu::PtrType>(operand.getType())) {
         Value asInt = rewriter.create<gcu::PtrToIntOp>(loc, operand);
         newOperands.push_back(
@@ -211,10 +245,49 @@ struct TleDSLRegionOpLowering
         Value asInt = rewriter.create<gcu::PtrToIntOp>(loc, gcuPtr);
         newOperands.push_back(
             rewriter.create<LLVM::IntToPtrOp>(loc, llvmPtrTy, asInt));
+      } else if (isa<VectorType, RankedTensorType>(operand.getType())) {
+        // A vector operand has no pointer behind it, so it cannot be described
+        // to the entry: passing it through would hand the callee a value whose
+        // parameter the entry does not declare.
+        return op.emitError()
+               << "tle.dsl_region operand #" << idx << " lowered to "
+               << operand.getType()
+               << "; a raw entry takes a pointer (optionally followed by its "
+                  "rank dims and strides) or a scalar";
       } else {
         newOperands.push_back(operand);
       }
     }
+
+    auto outputIndicesAttr =
+        op->getAttrOfType<DenseI32ArrayAttr>("output_operand_indices");
+    if (!outputIndicesAttr)
+      return op.emitError(
+          "tle.dsl_region requires an output_operand_indices attribute");
+    ArrayRef<int32_t> outputIndices = outputIndicesAttr.asArrayRef();
+    if (op->getResultTypes().size() != outputIndices.size())
+      return op.emitError("tle.dsl_region output_operand_indices size (")
+             << outputIndices.size() << ") does not match result count ("
+             << op->getResultTypes().size() << ")";
+    for (int32_t idx : outputIndices)
+      if (idx < 0 || static_cast<size_t>(idx) >= newOperands.size())
+        return op.emitError("tle.dsl_region output_operand_indices contains "
+                            "out-of-range index ")
+               << idx;
+
+    // The shell is dropped below, so the stub body must be exactly
+    // `tle.yield %arg[idx]...`; anything else would be silently lost.
+    auto yieldOp = dyn_cast<triton::tle::YieldOp>(body.getTerminator());
+    if (!yieldOp)
+      return op.emitError("deferred tle.dsl_region must end with tle.yield");
+    if (yieldOp.getNumOperands() != outputIndices.size())
+      return op.emitError("deferred tle.dsl_region yields ")
+             << yieldOp.getNumOperands() << " values but declares "
+             << outputIndices.size() << " results";
+    for (auto [i, idx] : llvm::enumerate(outputIndices))
+      if (yieldOp.getOperand(i) != body.getArgument(idx))
+        return op.emitError("deferred tle.dsl_region result #")
+               << i << " must alias operand " << idx;
 
     // Signature of the extern "C" device function: memref operands are passed
     // as a raw pointer followed by rank dims and rank strides, e.g.
@@ -285,9 +358,9 @@ struct TleDSLRegionOpLowering
     callOp.setAlwaysInline(true);
     leaveTritionOp(rewriter, op.getOperation());
 
-    // Results alias the corresponding input memory objects. Reuse
-    // converted inputs so users retain their !gcu.ptr / memref types.
-    auto outputIndices = op.getOutputOperandIndices();
+    // The stub body yields the aliased operands, so the results are just the
+    // operands themselves. Reuse the pre-LLVM (converted) values so users keep
+    // their !gcu.ptr / memref types.
     SmallVector<Value> replacements;
     replacements.reserve(outputIndices.size());
     for (int32_t idx : outputIndices)

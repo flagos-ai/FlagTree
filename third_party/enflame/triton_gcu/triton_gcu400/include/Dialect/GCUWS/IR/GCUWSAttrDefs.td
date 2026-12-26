@@ -29,6 +29,34 @@ class GCUWS_Attr<string name, list<Trait> traits = [],
 def GCUWS_TypeArray : ArrayOfAttr<GCUWS_Dialect, "TypeArray", "type_array", "Type"> {}
 def GCUWS_IntArray : ArrayOfAttr<GCUWS_Dialect, "IntArray", "int_array", "int"> {}
 
+//===----------------------------------------------------------------------===//
+// GCUWS address space attribute.
+//===----------------------------------------------------------------------===//
+class GCUWS_I32Enum<string name, string description, list<I32EnumAttrCase> cases>
+    : I32EnumAttr<name, description, cases> {
+  let genSpecializedAttr = 0;
+  let cppNamespace = "::mlir::triton::gcuws";
+}
+class GCUWS_I32EnumAttr<string mnemonic, GCUWS_I32Enum enumInfo> :
+    EnumAttr<GCUWS_Dialect, enumInfo, mnemonic> {
+  let assemblyFormat = "`<` $value `>`";
+}
+def GCUWS_AddressSpaceGlobal : I32EnumAttrCase<"Global", 1, "global">;
+def GCUWS_AddressSpaceWorkgroup : I32EnumAttrCase<"Workgroup", 2, "workgroup">;
+def GCUWS_AddressSpacePrivate : I32EnumAttrCase<"Private", 3, "private">;
+def GCUWS_AddressSpaceLocal : I32EnumAttrCase<"Local", 4, "local">;
+def GCUWS_AddressSpaceEnum : GCUWS_I32Enum<
+  "AddressSpace", "GCUWS address space", [
+    GCUWS_AddressSpaceGlobal,
+    GCUWS_AddressSpaceWorkgroup,
+    GCUWS_AddressSpacePrivate,
+    GCUWS_AddressSpaceLocal
+  ]>;
+
+def GCUWS_AddressSpaceAttr :
+  GCUWS_I32EnumAttr<"address_space", GCUWS_AddressSpaceEnum> {
+}
+
 /*
 // Type for synchronization tokens.
 def GCUWS_TokenLoadTypeAttr : I32EnumAttr<

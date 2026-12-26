@@ -1,16 +1,13 @@
 # flagtree tle
 """
 TLE Distributed (M3) Integration Tests
-
 These tests validate:
 - `tle.distributed_barrier` can be used in JIT kernels.
 - `tle.remote` can annotate shared-memory buffered tensors and participate in load/store.
 - `tle.remote` can build cluster-cooperative GEMM-style data reuse patterns.
-
 Current lowering targets NVIDIA Hopper cluster instructions, so tests run only
 on CUDA devices with compute capability >= 9.0.
 """
-
 import pytest
 import re
 import torch
@@ -22,7 +19,12 @@ import triton.experimental.tle.language as tle
 BLOCK_CLUSTER_MESH = tle.device_mesh({"block_cluster": [("cluster_x", 2)]})
 BLOCK_CLUSTER_MESH_6 = tle.device_mesh({"block_cluster": [("cluster_x", 6)]})
 BLOCK_CLUSTER_MESH_3X2 = tle.device_mesh({"block_cluster": [("cluster_x", 2), ("cluster_y", 3)]})
+BLOCK_CLUSTER_MESH_2X2 = tle.device_mesh({"block_cluster": [("cluster_x", 2), ("cluster_y", 2)]})
 BLOCK_GRID_MESH_6 = tle.device_mesh({"block": [("block_x", 6)]})
+BLOCK_CLUSTER_SUBMESH_ROW0 = BLOCK_CLUSTER_MESH_2X2[0, :]
+BLOCK_CLUSTER_SUBMESH_ROW1 = BLOCK_CLUSTER_MESH_2X2[1, :]
+BLOCK_CLUSTER_SUBMESH_COL0 = BLOCK_CLUSTER_MESH_2X2[:, 0]
+BLOCK_CLUSTER_SUBMESH_COL1 = BLOCK_CLUSTER_MESH_2X2[:, 1]
 
 
 def _require_hopper_cuda():
@@ -47,12 +49,10 @@ def _remote_roundtrip_kernel(x_ptr, out_ptr, numel, BLOCK: tl.constexpr):
     offs = tl.arange(0, BLOCK)
     mask = offs < numel
     vals = tl.load(x_ptr + offs, mask=mask, other=0.0)
-
     smem = tle.gpu.alloc([BLOCK], dtype=tl.float32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     remote_smem = tle.remote(smem, 0)
     local_ptr = tle.gpu.local_ptr(remote_smem, (tl.arange(0, BLOCK), ))
     tl.store(local_ptr, vals, mask=mask)
-
     out_vals = tl.load(local_ptr, mask=mask, other=0.0)
     tl.store(out_ptr + offs, out_vals, mask=mask)
 
@@ -79,15 +79,12 @@ def _remote_mixed_local_remote_same_buffer_kernel(out_ptr, shard_id_ptr, mesh: t
     pid = tl.program_id(0)
     vals = tl.cast(offs + pid * BLOCK, tl.float32)
     rank = tle.shard_id(mesh, "cluster_x")
-
     smem = tle.gpu.alloc([BLOCK], dtype=tl.float32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     shard_id = tl.load(shard_id_ptr + pid)
     remote_smem = tle.remote(smem, shard_id, scope=mesh)
-
     local_ptr = tle.gpu.local_ptr(smem, (offs, ))
     tl.store(local_ptr, vals)
     tle.distributed_barrier(mesh)
-
     if rank == 0:
         mixed = tl.load(local_ptr)
     else:
@@ -108,20 +105,17 @@ def _remote_peer_smem_2d_kernel(
     rows = tl.broadcast_to(tl.arange(0, BLOCK_M)[:, None], (BLOCK_M, BLOCK_K))
     cols = tl.broadcast_to(tl.arange(0, BLOCK_K)[None, :], (BLOCK_M, BLOCK_K))
     vals = tl.cast(rows * BLOCK_K + cols + pid * BLOCK_M * BLOCK_K, tl.float32)
-
     smem = tle.gpu.alloc([BLOCK_M, BLOCK_K], dtype=tl.float32, layout=None, scope=tle.gpu.smem,
                          nv_mma_shared_layout=False)
     local_ptr = tle.gpu.local_ptr(smem, (rows, cols))
     tl.store(local_ptr, vals)
     tle.distributed_barrier(mesh)
-
     shard_id = tl.load(shard_id_ptr + pid)
     remote_buffer = tle.remote(smem, shard_id, scope=mesh)
     remote_ptr = tle.gpu.local_ptr(remote_buffer, (rows, cols))
     peer_vals = tl.load(remote_ptr)
     # Ensure peer CTA finishes remote reads before either side reuses smem.
     tle.distributed_barrier(mesh)
-
     out_ptrs = out_ptr + pid * BLOCK_M * BLOCK_K + rows * BLOCK_K + cols
     tl.store(out_ptrs, peer_vals)
 
@@ -131,12 +125,10 @@ def _remote_const_shard_load_kernel(out_ptr, mesh: tl.constexpr, BLOCK: tl.const
     offs = tl.arange(0, BLOCK)
     pid = tl.program_id(0)
     vals = tl.cast(offs + pid * BLOCK, tl.float16)
-
     smem = tle.gpu.alloc([BLOCK], dtype=tl.float16, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     local_ptr = tle.gpu.local_ptr(smem, (offs, ))
     tl.store(local_ptr, vals)
     tle.distributed_barrier(mesh)
-
     # Compile-time shard id path should lower to remote cluster load.
     remote_buffer = tle.remote(smem, 0, scope=mesh)
     remote_ptr = tle.gpu.local_ptr(remote_buffer, (offs, ))
@@ -155,18 +147,15 @@ def _remote_const_shard_vectorized_load_kernel(
     rows = tl.broadcast_to(tl.arange(0, BLOCK_M)[:, None], (BLOCK_M, BLOCK_K))
     cols = tl.broadcast_to(tl.arange(0, BLOCK_K)[None, :], (BLOCK_M, BLOCK_K))
     vals = tl.cast(rows * BLOCK_K + cols + pid * BLOCK_M * BLOCK_K, tl.float16)
-
     smem = tle.gpu.alloc([BLOCK_M, BLOCK_K], dtype=tl.float16, layout=None, scope=tle.gpu.smem,
                          nv_mma_shared_layout=False)
     local_ptr = tle.gpu.local_ptr(smem, (rows, cols))
     tl.store(local_ptr, vals)
     tle.distributed_barrier(mesh)
-
     remote_buffer = tle.remote(smem, 0, scope=mesh)
     remote_ptr = tle.gpu.local_ptr(remote_buffer, (rows, cols))
     peer_vals = tl.load(remote_ptr)
     tle.distributed_barrier(mesh)
-
     out_ptrs = out_ptr + pid * BLOCK_M * BLOCK_K + rows * BLOCK_K + cols
     tl.store(out_ptrs, peer_vals)
 
@@ -208,18 +197,15 @@ def _remote_buffer_const_shard_vectorized_load_kernel(
     rows = tl.broadcast_to(tl.arange(0, BLOCK_M)[:, None], (BLOCK_M, BLOCK_K))
     cols = tl.broadcast_to(tl.arange(0, BLOCK_K)[None, :], (BLOCK_M, BLOCK_K))
     vals = tl.cast(rows * BLOCK_K + cols + pid * BLOCK_M * BLOCK_K, tl.float16)
-
     smem = tle.gpu.alloc([BLOCK_M, BLOCK_K], dtype=tl.float16, layout=None, scope=tle.gpu.smem,
                          nv_mma_shared_layout=False)
     local_ptr = tle.gpu.local_ptr(smem, (rows, cols))
     tl.store(local_ptr, vals)
     tle.distributed_barrier(mesh)
-
     remote_buffer = tle.remote(smem, 0, scope=mesh)
     remote_ptr = tle.gpu.local_ptr(remote_buffer, (rows, cols))
     peer_vals = tl.load(remote_ptr)
     tle.distributed_barrier(mesh)
-
     out_ptrs = out_ptr + pid * BLOCK_M * BLOCK_K + rows * BLOCK_K + cols
     tl.store(out_ptrs, peer_vals)
 
@@ -237,18 +223,15 @@ def _remote_buffer_const_shard_vectorized_load_rank3_kernel(
     cols = tl.broadcast_to(tl.arange(0, BLOCK_K)[None, :], (BLOCK_M, BLOCK_K))
     vals = tl.cast(rows * BLOCK_K + cols + pid * BLOCK_M * BLOCK_K, tl.float16)
     slots = tl.zeros((BLOCK_M, BLOCK_K), dtype=tl.int32) + SLOT
-
     smem = tle.gpu.alloc([2, BLOCK_M, BLOCK_K], dtype=tl.float16, layout=None, scope=tle.gpu.smem,
                          nv_mma_shared_layout=False)
     local_ptr = tle.gpu.local_ptr(smem, (slots, rows, cols))
     tl.store(local_ptr, vals)
     tle.distributed_barrier(mesh)
-
     remote_buffer = tle.remote(smem, 0, scope=mesh)
     remote_ptr = tle.gpu.local_ptr(remote_buffer, (slots, rows, cols))
     peer_vals = tl.load(remote_ptr)
     tle.distributed_barrier(mesh)
-
     out_ptrs = out_ptr + pid * BLOCK_M * BLOCK_K + rows * BLOCK_K + cols
     tl.store(out_ptrs, peer_vals)
 
@@ -268,16 +251,13 @@ def _remote_rank0_dsmem_atomic_add_kernel(out_ptr, mesh: tl.constexpr):
     idx = tl.arange(0, 1)
     smem = tle.gpu.alloc([1], dtype=tl.int32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     counter_ptr = tle.gpu.local_ptr(smem, (idx, ))
-
     if rank == 0:
         tl.store(counter_ptr, 0)
     tle.distributed_barrier(mesh)
-
     remote_rank0 = tle.remote(smem, 0, scope=mesh)
     remote_ptr = tle.gpu.local_ptr(remote_rank0, (idx, ))
     tl.atomic_add(remote_ptr, 1, sem="relaxed", scope="cta")
     tle.distributed_barrier(mesh)
-
     if rank == 0:
         counter = tl.load(counter_ptr)
         tl.store(out_ptr + idx, counter)
@@ -288,16 +268,13 @@ def _remote_rank0_dsmem_scalar_ptr_atomic_add_kernel(out_ptr, mesh: tl.constexpr
     rank = tle.shard_id(mesh, "cluster_x")
     smem = tle.gpu.alloc([1], dtype=tl.int32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     local_scalar_ptr = tle.gpu.local_ptr(smem, (0, ))
-
     if rank == 0:
         tl.store(local_scalar_ptr, 0)
     tle.distributed_barrier(mesh)
-
     remote_rank0 = tle.remote(smem, 0, scope=mesh)
     remote_scalar_ptr = tle.gpu.local_ptr(remote_rank0, (0, ))
     tl.atomic_add(remote_scalar_ptr, 1, sem="relaxed", scope="cta")
     tle.distributed_barrier(mesh)
-
     if rank == 0:
         counter = tl.load(local_scalar_ptr)
         tl.store(out_ptr, counter)
@@ -308,28 +285,22 @@ def _remote_rank0_dsmem_buffer_vs_ptr_remote_atomic_add_kernel(out_ptr, mesh: tl
     rank = tle.shard_id(mesh, "cluster_x")
     zeros = tl.zeros((BLOCK, ), dtype=tl.int32)
     ones = tl.full((BLOCK, ), 1, tl.int32)
-
     smem = tle.gpu.alloc([2], dtype=tl.int32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     local_counter0_ptr = tle.gpu.local_ptr(smem, (0, ))
     local_counter1_ptr = tle.gpu.local_ptr(smem, (1, ))
-
     if rank == 0:
         tl.store(local_counter0_ptr, 0)
         tl.store(local_counter1_ptr, 0)
     tle.distributed_barrier(mesh)
-
     # Buffer-level remote + local_ptr path.
     remote_rank0_buffer = tle.remote(smem, 0, scope=mesh)
     remote_counter0_ptrs = tle.gpu.local_ptr(remote_rank0_buffer, (zeros, ))
-
     # Pointer-level remote path with derived addptr tensor pointer.
     remote_counter1_scalar_ptr = tle.remote(local_counter1_ptr, 0, scope=mesh)
     remote_counter1_ptrs = remote_counter1_scalar_ptr + zeros
-
     tl.atomic_add(remote_counter0_ptrs, ones, sem="relaxed", scope="cta")
     tl.atomic_add(remote_counter1_ptrs, ones, sem="relaxed", scope="cta")
     tle.distributed_barrier(mesh)
-
     if rank == 0:
         counter0 = tl.load(local_counter0_ptr)
         counter1 = tl.load(local_counter1_ptr)
@@ -341,19 +312,16 @@ def _remote_rank0_dsmem_buffer_vs_ptr_remote_atomic_add_kernel(out_ptr, mesh: tl
 def _remote_scan_shared_scratch_kernel(out_ptr, mesh: tl.constexpr, BLOCK: tl.constexpr):
     rank = tle.shard_id(mesh, "cluster_x")
     offs = tl.arange(0, BLOCK)
-
     smem = tle.gpu.alloc([BLOCK], dtype=tl.int32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     local_ptr = tle.gpu.local_ptr(smem, (offs, ))
     if rank == 0:
         tl.store(local_ptr, offs)
     tle.distributed_barrier(mesh)
-
     if rank == 0:
         vals = tl.load(local_ptr)
         prefix = tl.cumsum(vals, axis=0)
         tl.store(local_ptr, prefix)
     tle.distributed_barrier(mesh)
-
     remote_rank0 = tle.remote(smem, 0, scope=mesh)
     remote_ptr = tle.gpu.local_ptr(remote_rank0, (offs, ))
     remote_vals = tl.load(remote_ptr)
@@ -365,10 +333,8 @@ def _distributed_barrier_multiblock_counter_kernel(counter_ptr, out_ptr, mesh: t
     pid = tl.program_id(0)
     cluster_id = pid // 2
     counter_lane_ptr = counter_ptr + cluster_id
-
     tl.atomic_add(counter_lane_ptr, 1)
     tle.distributed_barrier(mesh)
-
     seen = tl.load(counter_lane_ptr)
     tl.store(out_ptr + pid, seen)
 
@@ -392,7 +358,6 @@ def _submesh_row_group_barrier_kernel(
     row1_mesh: tl.constexpr,
 ):
     pid = tl.program_id(0)
-
     if pid < 2:
         tl.atomic_add(counter_row0_ptr, 1)
         tle.distributed_barrier(row0_mesh)
@@ -400,7 +365,6 @@ def _submesh_row_group_barrier_kernel(
         tl.store(out_row0_ptr + pid, seen_row0)
     else:
         tl.store(out_row0_ptr + pid, -1)
-
     if pid >= 2:
         tl.atomic_add(counter_row1_ptr, 3)
         tle.distributed_barrier(row1_mesh)
@@ -421,7 +385,6 @@ def _submesh_col_group_barrier_kernel(
 ):
     pid = tl.program_id(0)
     is_col0 = (pid & 1) == 0
-
     if is_col0:
         tl.atomic_add(counter_col0_ptr, 1)
         tle.distributed_barrier(col0_mesh)
@@ -429,7 +392,6 @@ def _submesh_col_group_barrier_kernel(
         tl.store(out_col0_ptr + pid, seen_col0)
     else:
         tl.store(out_col0_ptr + pid, -1)
-
     if not is_col0:
         tl.atomic_add(counter_col1_ptr, 5)
         tle.distributed_barrier(col1_mesh)
@@ -474,15 +436,12 @@ def _remote_cluster_gemm_kernel(
     b_col = cluster_rank * BN + offs_n
     remote_shard_id = tl.load(shard_id_ptr + pid)
     a_buf_remote = tle.remote(a_buf, remote_shard_id, scope=mesh)
-
     for k0 in range(0, K, BK):
         if cluster_rank == 0:
             a_tile_gptr = a_ptr + offs_m[:, None] * stride_am + (k0 + offs_k)[None, :] * stride_ak
             a_tile = tl.load(a_tile_gptr)
             tl.store(a_local_ptr, a_tile)
-
         tle.distributed_barrier(mesh)
-
         if cluster_rank == 0:
             for kk in range(0, BK):
                 a_col_idx = offs_m * BK + kk
@@ -497,9 +456,7 @@ def _remote_cluster_gemm_kernel(
                 a_vals = tl.cast(tl.load(a_col_ptr), tl.float32)
                 b_vals = tl.cast(tl.load(b_ptr + (k0 + kk) * stride_bk + b_col * stride_bn), tl.float32)
                 acc += tl.expand_dims(a_vals, 1) * tl.expand_dims(b_vals, 0)
-
         tle.distributed_barrier(mesh)
-
     c_col = cluster_rank * BN + offs_n
     c_cluster_base = c_ptr + cluster_id * stride_cc
     c_ptrs = c_cluster_base + offs_m[:, None] * stride_cm + c_col[None, :] * stride_cn
@@ -544,7 +501,6 @@ def _remote_dot_dotk32_kernel(
     pid_m = cluster_id // num_pid_n_group
     pid_ng = cluster_id % num_pid_n_group
     pid_n = pid_ng * CLUSTER_SIZE + cluster_rank
-
     offs_m = pid_m * BM + tl.arange(0, BM)
     offs_n = pid_n * BN + tl.arange(0, BN)
     offs_k = tl.arange(0, BK)
@@ -553,7 +509,6 @@ def _remote_dot_dotk32_kernel(
     a_rows = tl.broadcast_to(tl.arange(0, BM)[:, None], (BM, DOT_K))
     a_buf = tle.gpu.alloc([A_SLOTS, BM, BK], dtype=tl.float16, layout=None, scope=tle.gpu.smem,
                           nv_mma_shared_layout=False)
-
     acc = tl.zeros((BM, BN), dtype=tl.float32)
     shard_id = tl.load(shard_id_ptr + pid)
     a_buf_remote = tle.remote(a_buf, shard_id, scope=mesh)
@@ -566,9 +521,7 @@ def _remote_dot_dotk32_kernel(
             a_tile = tl.load(a_ptrs)
             a_local_ptr_tile = tle.gpu.local_ptr(a_buf, (slot_full, a_rows_full, a_cols_full))
             tl.store(a_local_ptr_tile, a_tile)
-
         tle.distributed_barrier(mesh)
-
         for ks in range(0, BK, DOT_K):
             k_local = ks + tl.arange(0, DOT_K)
             a_cols = tl.broadcast_to(k_local[None, :], (BM, DOT_K))
@@ -579,13 +532,10 @@ def _remote_dot_dotk32_kernel(
             else:
                 a_ptr_remote = tle.gpu.local_ptr(a_buf_remote, (slot_dot, a_rows, a_cols))
                 a = tl.load(a_ptr_remote)
-
             b_ptrs = b_ptr + (k0 + k_local)[:, None] * stride_bk + offs_n[None, :] * stride_bn
             b = tl.load(b_ptrs)
             acc = tl.dot(a, b, acc)
-
         tle.distributed_barrier(mesh)
-
     c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
     tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty))
 
@@ -622,7 +572,6 @@ def _remote_dot_masked_kernel(
     pid_m = cluster_id // num_pid_n_group
     pid_ng = cluster_id % num_pid_n_group
     pid_n = pid_ng * CLUSTER_SIZE + cluster_rank
-
     offs_m = pid_m * BM + tl.arange(0, BM)
     offs_n = pid_n * BN + tl.arange(0, BN)
     offs_k = tl.arange(0, BK)
@@ -630,8 +579,7 @@ def _remote_dot_masked_kernel(
     a_cols_full = tl.broadcast_to(tl.arange(0, BK)[None, :], (BM, BK))
     a_rows = tl.broadcast_to(tl.arange(0, BM)[:, None], (BM, DOT_K))
     a_buf = tle.gpu.alloc([A_SLOTS, BM, BK], dtype=tl.float16, layout=None, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False, sharding=tle.sharding(mesh))
-
+                          nv_mma_shared_layout=False)
     acc = tl.zeros((BM, BN), dtype=tl.float32)
     shard_id = tl.load(shard_id_ptr + pid)
     a_buf_remote = tle.remote(a_buf, shard_id, scope=mesh)
@@ -651,9 +599,7 @@ def _remote_dot_masked_kernel(
                 tl.store(a_local_ptr_tile, a_tile, mask=a_mask_tile)
             else:
                 tl.store(a_local_ptr_tile, a_tile)
-
         tle.distributed_barrier(mesh)
-
         for ks in range(0, BK, DOT_K):
             k_local = ks + tl.arange(0, DOT_K)
             a_cols = tl.broadcast_to(k_local[None, :], (BM, DOT_K))
@@ -678,9 +624,7 @@ def _remote_dot_masked_kernel(
                 b_ptrs = b_ptr + (k0 + k_local)[:, None] * stride_bk + offs_n[None, :] * stride_bn
                 b = tl.load(b_ptrs)
             acc = tl.dot(a, b, acc)
-
         tle.distributed_barrier(mesh)
-
     c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
     if USE_MASK:
         c_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
@@ -720,7 +664,6 @@ def _remote_dot_prefetch_kernel(
     pid_m = cluster_id // num_pid_n_group
     pid_ng = cluster_id % num_pid_n_group
     pid_n = pid_ng * CLUSTER_SIZE + cluster_rank
-
     offs_m = pid_m * BM + tl.arange(0, BM)
     offs_n = pid_n * BN + tl.arange(0, BN)
     offs_k = tl.arange(0, BK)
@@ -728,12 +671,10 @@ def _remote_dot_prefetch_kernel(
     a_cols_full = tl.broadcast_to(tl.arange(0, BK)[None, :], (BM, BK))
     a_rows = tl.broadcast_to(tl.arange(0, BM)[:, None], (BM, DOT_K))
     a_buf = tle.gpu.alloc([A_SLOTS, BM, BK], dtype=tl.float16, layout=None, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False, sharding=tle.sharding(mesh))
-
+                          nv_mma_shared_layout=False)
     acc = tl.zeros((BM, BN), dtype=tl.float32)
     shard_id = tl.load(shard_id_ptr + pid)
     a_buf_remote = tle.remote(a_buf, shard_id, scope=mesh)
-
     slot0 = 0
     slot0_full = tl.zeros((BM, BK), dtype=tl.int32) + slot0
     if cluster_rank == 0:
@@ -742,7 +683,6 @@ def _remote_dot_prefetch_kernel(
         a_local_ptr_tile = tle.gpu.local_ptr(a_buf, (slot0_full, a_rows_full, a_cols_full))
         tl.store(a_local_ptr_tile, a_tile)
     tle.distributed_barrier(mesh)
-
     for k0 in range(0, K, BK):
         iter_idx = k0 // BK
         slot = iter_idx % A_SLOTS
@@ -755,11 +695,9 @@ def _remote_dot_prefetch_kernel(
             b_ptrs = b_ptr + (k0 + k_local)[:, None] * stride_bk + offs_n[None, :] * stride_bn
             b = tl.load(b_ptrs)
             acc = tl.dot(a, b, acc)
-
         # Prevent same-slot overwrite/read race when A_SLOTS == 1.
         if A_SLOTS == 1:
             tle.distributed_barrier(mesh)
-
         next_k0 = k0 + BK
         has_next = next_k0 < K
         next_slot = (iter_idx + 1) % A_SLOTS
@@ -769,9 +707,7 @@ def _remote_dot_prefetch_kernel(
             a_tile = tl.load(a_ptrs)
             a_local_ptr_tile = tle.gpu.local_ptr(a_buf, (next_slot_full, a_rows_full, a_cols_full))
             tl.store(a_local_ptr_tile, a_tile)
-
         tle.distributed_barrier(mesh)
-
     c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
     tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty))
 
@@ -803,29 +739,23 @@ def _remote_dot_gcu_share_dsm_kernel_prefetch(
     rank_x = tl.program_id(0) % CLUSTER_N  # hw-x, N-axis
     rank_y = tl.program_id(1) % CLUSTER_M  # hw-y, M-axis
     hw_linear = rank_x + rank_y * CLUSTER_N
-
     offs_m = tl.program_id(1) * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_n = tl.program_id(0) * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     offs_k = tl.arange(0, BLOCK_SIZE_K)
-
     a_rows_full = tl.broadcast_to(tl.arange(0, BLOCK_SIZE_M)[:, None], (BLOCK_SIZE_M, BLOCK_SIZE_K))
     a_cols_full = tl.broadcast_to(tl.arange(0, BLOCK_SIZE_K)[None, :], (BLOCK_SIZE_M, BLOCK_SIZE_K))
     b_rows_full = tl.broadcast_to(tl.arange(0, BLOCK_SIZE_K)[:, None], (BLOCK_SIZE_K, BLOCK_SIZE_N))
     b_cols_full = tl.broadcast_to(tl.arange(0, BLOCK_SIZE_N)[None, :], (BLOCK_SIZE_K, BLOCK_SIZE_N))
-
     a_buf = tle.gpu.alloc([A_SLOTS, BLOCK_SIZE_M, BLOCK_SIZE_K], dtype=tl.float16, layout=None, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False, sharding=tle.sharding(mesh, split=("cluster_y", )))
+                          nv_mma_shared_layout=False)
     b_buf = tle.gpu.alloc([B_SLOTS, BLOCK_SIZE_K, BLOCK_SIZE_N], dtype=tl.float16, layout=None, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False, sharding=tle.sharding(mesh, split=("cluster_x", )))
-
+                          nv_mma_shared_layout=False)
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-
     # --- Prefetch slot 0 before the loop ---
     slot0 = 0
     slot0_a = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_K), dtype=tl.int32) + slot0
     slot0_b = tl.zeros((BLOCK_SIZE_K, BLOCK_SIZE_N), dtype=tl.int32) + slot0
     k0_init = 0
-
     if hw_linear < CLUSTER_M:
         a_row = hw_linear
         a_load_offs_m = (tl.program_id(1) - rank_y + a_row) * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
@@ -835,7 +765,6 @@ def _remote_dot_gcu_share_dsm_kernel_prefetch(
         a_target = tle.remote(a_buf, hw_linear, scope=mesh)
         a_store_ptrs = tle.gpu.local_ptr(a_target, (slot0_a, a_rows_full, a_cols_full))
         tl.store(a_store_ptrs, a_tile, mask=a_mask)
-
     if hw_linear >= CLUSTER_M and hw_linear < CLUSTER_M + CLUSTER_N:
         b_col = hw_linear - CLUSTER_M
         b_load_offs_n = (tl.program_id(0) - rank_x + b_col) * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
@@ -845,9 +774,7 @@ def _remote_dot_gcu_share_dsm_kernel_prefetch(
         b_target = tle.remote(b_buf, b_col, scope=mesh)
         b_store_ptrs = tle.gpu.local_ptr(b_target, (slot0_b, b_rows_full, b_cols_full))
         tl.store(b_store_ptrs, b_tile, mask=b_mask)
-
     tle.distributed_barrier(mesh)
-
     # --- Main k-loop with prefetching ---
     for k0 in range(0, K, BLOCK_SIZE_K):
         iter_idx = k0 // BLOCK_SIZE_K
@@ -859,7 +786,6 @@ def _remote_dot_gcu_share_dsm_kernel_prefetch(
         next_slot = (iter_idx + 1) % A_SLOTS
         next_slot_a = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_K), dtype=tl.int32) + next_slot
         next_slot_b = tl.zeros((BLOCK_SIZE_K, BLOCK_SIZE_N), dtype=tl.int32) + next_slot
-
         if has_next and hw_linear < CLUSTER_M:
             a_row = hw_linear
             a_load_offs_m = (tl.program_id(1) - rank_y + a_row) * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
@@ -869,7 +795,6 @@ def _remote_dot_gcu_share_dsm_kernel_prefetch(
             a_target = tle.remote(a_buf, hw_linear, scope=mesh)
             a_store_ptrs = tle.gpu.local_ptr(a_target, (next_slot_a, a_rows_full, a_cols_full))
             tl.store(a_store_ptrs, a_tile, mask=a_mask)
-
         if has_next and hw_linear >= CLUSTER_M and hw_linear < CLUSTER_M + CLUSTER_N:
             b_col = hw_linear - CLUSTER_M
             b_load_offs_n = (tl.program_id(0) - rank_x + b_col) * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
@@ -887,10 +812,8 @@ def _remote_dot_gcu_share_dsm_kernel_prefetch(
         a = tl.load(a_read_ptrs)
         b = tl.load(b_read_ptrs)
         acc = tl.dot(a, b, acc)
-
         # Prefetch next iteration's tile
         tle.distributed_barrier(mesh)
-
     c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
     c_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
     tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=c_mask)
@@ -923,32 +846,26 @@ def _remote_dot_gcu_share_dsm_kernel(
     rank_x = tl.program_id(0) % CLUSTER_N  # hw-x, N-axis, range [0, CLUSTER_N)
     rank_y = tl.program_id(1) % CLUSTER_M  # hw-y, M-axis, range [0, CLUSTER_M)
     hw_linear = rank_x + rank_y * CLUSTER_N  # hw col-major linear CTA ID
-
     offs_m = tl.program_id(1) * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_n = tl.program_id(0) * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-
     a_rows = tl.broadcast_to(tl.arange(0, BLOCK_SIZE_M)[:, None], (BLOCK_SIZE_M, BLOCK_SIZE_K))
     a_cols = tl.broadcast_to(tl.arange(0, BLOCK_SIZE_K)[None, :], (BLOCK_SIZE_M, BLOCK_SIZE_K))
     b_rows = tl.broadcast_to(tl.arange(0, BLOCK_SIZE_K)[:, None], (BLOCK_SIZE_K, BLOCK_SIZE_N))
     b_cols = tl.broadcast_to(tl.arange(0, BLOCK_SIZE_N)[None, :], (BLOCK_SIZE_K, BLOCK_SIZE_N))
-
     a_buf = tle.gpu.alloc([BLOCK_SIZE_M, BLOCK_SIZE_K], dtype=tl.float16, layout=None, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False, sharding=tle.sharding(mesh, split=("cluster_y", )))
+                          nv_mma_shared_layout=False)
     b_buf = tle.gpu.alloc([BLOCK_SIZE_K, BLOCK_SIZE_N], dtype=tl.float16, layout=None, scope=tle.gpu.smem,
-                          nv_mma_shared_layout=False, sharding=tle.sharding(mesh, split=("cluster_x", )))
-
+                          nv_mma_shared_layout=False)
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-
     for k0 in range(0, K, BLOCK_SIZE_K):
         offs_k = tl.arange(0, BLOCK_SIZE_K)
-
         # Load distribution by hw_linear (CLUSTER_N * CLUSTER_M CTAs):
         #   hw_linear < CLUSTER_M  → load A row[hw_linear]
         #   CLUSTER_M <= hw_linear < CLUSTER_M + CLUSTER_N → load B col[hw_linear - CLUSTER_M]
         #   otherwise → idle
         #
-        # A slot = hw_linear / CLUSTER_N (hw-y coordinate, sharding split cluster_y)
-        # B slot = hw_linear % CLUSTER_N (hw-x coordinate, sharding split cluster_x)
+        # A slot = hw_linear / CLUSTER_N (hw-y coordinate)
+        # B slot = hw_linear % CLUSTER_N (hw-x coordinate)
         if hw_linear < CLUSTER_M:
             # Load A row[a_row]. Build global M offset for the target row.
             a_row = hw_linear  # target hw-y = a_row
@@ -960,7 +877,6 @@ def _remote_dot_gcu_share_dsm_kernel(
             a_target = tle.remote(a_buf, hw_linear, scope=mesh)
             a_store_ptrs = tle.gpu.local_ptr(a_target, (a_rows, a_cols))
             tl.store(a_store_ptrs, a_tile, mask=a_mask)
-
         if hw_linear >= CLUSTER_M and hw_linear < CLUSTER_M + CLUSTER_N:
             # Load B col[b_col]. Build global N offset for the target col.
             b_col = hw_linear - CLUSTER_M  # target hw-x = b_col
@@ -988,9 +904,9 @@ def _remote_dot_gcu_share_dsm_kernel(
     c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
     c_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
     tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=c_mask)
+
+
     # tl.device_print("after store ank_y", rank_y)
-
-
 class TestTLEDistributed:
 
     def test_distributed_barrier_copy(self):
@@ -998,7 +914,6 @@ class TestTLEDistributed:
         numel = block
         x = torch.randn(numel, device="cuda", dtype=torch.float32)
         out = torch.empty_like(x)
-
         _distributed_barrier_copy_kernel[(1, )](x, out, numel, BLOCK=block)
         torch.testing.assert_close(out, x, atol=1e-6, rtol=1e-6)
 
@@ -1007,7 +922,6 @@ class TestTLEDistributed:
         numel = block
         x = torch.randn(numel, device="cuda", dtype=torch.float32)
         out = torch.empty_like(x)
-
         _remote_roundtrip_kernel[(1, )](x, out, numel, BLOCK=block)
         torch.testing.assert_close(out, x, atol=1e-6, rtol=1e-6)
 
@@ -1018,7 +932,6 @@ class TestTLEDistributed:
         num_programs = grid * cluster_size
         out = torch.empty((num_programs * block, ), device="cuda", dtype=torch.float32)
         shard_id = torch.tensor([1, 0, 1, 0], device="cuda", dtype=torch.int32)
-
         compiled = _remote_peer_smem_kernel.warmup(
             out,
             shard_id_ptr=shard_id,
@@ -1031,7 +944,6 @@ class TestTLEDistributed:
         assert compiled.metadata.cluster_dims == (2, 1, 1)
         assert "tle.remote_pointers" in compiled.asm["ttgir"]
         assert "\"ttg.num-ctas\" = 1" in compiled.asm["gcuir"]
-
         _remote_peer_smem_kernel[(grid, )](out, shard_id_ptr=shard_id, mesh=BLOCK_CLUSTER_MESH, BLOCK=block, num_ctas=1,
                                            num_warps=1)
         expected_chunks = []
@@ -1049,7 +961,6 @@ class TestTLEDistributed:
         num_programs = grid * cluster_size
         out = torch.empty((num_programs * block, ), device="cuda", dtype=torch.float32)
         shard_id = torch.tensor([1, 0, 1, 0], device="cuda", dtype=torch.int32)
-
         compiled = _remote_mixed_local_remote_same_buffer_kernel.warmup(
             out,
             shard_id_ptr=shard_id,
@@ -1063,11 +974,9 @@ class TestTLEDistributed:
         ttgir = compiled.asm["ttgir"]
         assert "\"tle.local_pointers\"" in ttgir
         assert "\"tle.remote_pointers\"" in ttgir
-
         _remote_mixed_local_remote_same_buffer_kernel[(grid, )](out, shard_id_ptr=shard_id, mesh=BLOCK_CLUSTER_MESH,
                                                                 BLOCK=block, num_ctas=1, num_warps=4)
         torch.cuda.synchronize()
-
         expected_chunks = []
         for pid in range(num_programs):
             if pid % cluster_size == 0:
@@ -1086,10 +995,8 @@ class TestTLEDistributed:
         cluster_size = 2
         num_programs = grid * cluster_size
         tile_elems = block_m * block_k
-
         out = torch.empty((num_programs * tile_elems, ), device="cuda", dtype=torch.float32)
         shard_id = torch.tensor([1, 0], device="cuda", dtype=torch.int32)
-
         compiled = _remote_peer_smem_2d_kernel.warmup(
             out,
             shard_id_ptr=shard_id,
@@ -1102,7 +1009,6 @@ class TestTLEDistributed:
         )
         assert compiled.metadata.cluster_dims == (2, 1, 1)
         assert "tle.remote_pointers" in compiled.asm["ttgir"]
-
         _remote_peer_smem_2d_kernel[(grid, )](
             out,
             shard_id_ptr=shard_id,
@@ -1113,7 +1019,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         torch.cuda.synchronize()
-
         expected_chunks = []
         for pid in range(num_programs):
             peer_pid = pid ^ 1
@@ -1128,7 +1033,6 @@ class TestTLEDistributed:
         cluster_size = 2
         num_programs = grid * cluster_size
         out = torch.empty((num_programs * block, ), device="cuda", dtype=torch.float16)
-
         compiled = _remote_const_shard_load_kernel.warmup(
             out,
             mesh=BLOCK_CLUSTER_MESH,
@@ -1141,7 +1045,6 @@ class TestTLEDistributed:
         ttgir = compiled.asm["ttgir"]
         assert "\"tle.remote_pointers\"" in ttgir
         # assert "%c0_i32" in ttgir
-
         _remote_const_shard_load_kernel[(grid, )](
             out,
             mesh=BLOCK_CLUSTER_MESH,
@@ -1150,7 +1053,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         torch.cuda.synchronize()
-
         expected_chunks = []
         for pid in range(num_programs):
             peer_pid = (pid // cluster_size) * cluster_size
@@ -1162,7 +1064,6 @@ class TestTLEDistributed:
     def test_remote_const_shard_load_high_block_encoding_no_regression(self):
         block = 256
         out = torch.empty((2 * block, ), device="cuda", dtype=torch.float16)
-
         compiled = _remote_const_shard_load_kernel.warmup(
             out,
             mesh=BLOCK_CLUSTER_MESH,
@@ -1172,12 +1073,10 @@ class TestTLEDistributed:
             num_warps=4,
         )
         ttgir = compiled.asm["ttgir"]
-
         # local/remote pointer tensors should appear in the IR.
         assert re.search(r"tensor<256x!tt\.ptr<f16,\s*3>>", ttgir) is not None
         assert re.search(
-            r"\"tle\.remote_pointers\"\(%[^,]+,\s*%[^)]+\)\s*"
-            r"<\{[^}]*space\s*=\s*\"cluster\"[^}]*\}>\s*:\s*"
+            r"\"tle\.remote_pointers\"\(%[^,]+,\s*%[^)]+\)\s*(?:<\{[^}]*\}>\s*)?:\s*"
             r"\(tensor<256x!tt\.ptr<f16,\s*3>>,\s*i32\)\s*->\s*"
             r"tensor<256x!tt\.ptr<f16,\s*7>>",
             ttgir,
@@ -1191,7 +1090,6 @@ class TestTLEDistributed:
         num_programs = grid * cluster_size
         tile_elems = block_m * block_k
         out = torch.empty((num_programs * tile_elems, ), device="cuda", dtype=torch.float16)
-
         compiled = _remote_const_shard_vectorized_load_kernel.warmup(
             out,
             mesh=BLOCK_CLUSTER_MESH,
@@ -1202,7 +1100,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         assert compiled.metadata.cluster_dims == (2, 1, 1)
-
         _remote_const_shard_vectorized_load_kernel[(grid, )](
             out,
             mesh=BLOCK_CLUSTER_MESH,
@@ -1212,7 +1109,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         torch.cuda.synchronize()
-
         expected_chunk = torch.arange(0, tile_elems, device="cuda", dtype=torch.float16)
         expected = torch.cat([expected_chunk, expected_chunk], dim=0)
         torch.testing.assert_close(out, expected, atol=0.0, rtol=0.0)
@@ -1222,7 +1118,6 @@ class TestTLEDistributed:
         grid = 1
         cluster_size = 2
         out = torch.empty((grid * cluster_size * block, ), device="cuda", dtype=torch.float16)
-
         compiled = _remote_pointer_input_allowed_kernel.warmup(
             out,
             mesh=BLOCK_CLUSTER_MESH,
@@ -1233,7 +1128,6 @@ class TestTLEDistributed:
         )
         ttgir = compiled.asm["ttgir"]
         assert "\"tle.remote_pointers\"" in ttgir
-
         _remote_pointer_input_allowed_kernel[(grid, )](
             out,
             mesh=BLOCK_CLUSTER_MESH,
@@ -1242,7 +1136,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         torch.cuda.synchronize()
-
         expected_chunk = torch.arange(0, block, device="cuda", dtype=torch.float16)
         expected = torch.cat([expected_chunk, expected_chunk], dim=0)
         torch.testing.assert_close(out, expected, atol=0.0, rtol=0.0)
@@ -1251,7 +1144,6 @@ class TestTLEDistributed:
         grid = 1
         cluster_size = 2
         out = torch.empty((grid * cluster_size, ), device="cuda", dtype=torch.float16)
-
         compiled = _remote_pointer_scalar_input_allowed_kernel.warmup(
             out,
             mesh=BLOCK_CLUSTER_MESH,
@@ -1261,7 +1153,6 @@ class TestTLEDistributed:
         )
         ttgir = compiled.asm["ttgir"]
         assert "\"tle.remote_pointers\"" in ttgir
-
         _remote_pointer_scalar_input_allowed_kernel[(grid, )](
             out,
             mesh=BLOCK_CLUSTER_MESH,
@@ -1269,7 +1160,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         torch.cuda.synchronize()
-
         expected = torch.zeros_like(out)
         torch.testing.assert_close(out, expected, atol=0.0, rtol=0.0)
 
@@ -1281,7 +1171,6 @@ class TestTLEDistributed:
         num_programs = grid * cluster_size
         tile_elems = block_m * block_k
         out = torch.empty((num_programs * tile_elems, ), device="cuda", dtype=torch.float16)
-
         compiled = _remote_buffer_const_shard_vectorized_load_kernel.warmup(
             out,
             mesh=BLOCK_CLUSTER_MESH,
@@ -1294,7 +1183,6 @@ class TestTLEDistributed:
         assert compiled.metadata.cluster_dims == (2, 1, 1)
         ttgir = compiled.asm["ttgir"]
         assert "\"tle.remote_pointers\"" in ttgir
-
         _remote_buffer_const_shard_vectorized_load_kernel[(grid, )](
             out,
             mesh=BLOCK_CLUSTER_MESH,
@@ -1304,7 +1192,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         torch.cuda.synchronize()
-
         expected_chunk = torch.arange(0, tile_elems, device="cuda", dtype=torch.float16)
         expected = torch.cat([expected_chunk, expected_chunk], dim=0)
         torch.testing.assert_close(out, expected, atol=0.0, rtol=0.0)
@@ -1317,7 +1204,6 @@ class TestTLEDistributed:
         num_programs = grid * cluster_size
         tile_elems = block_m * block_k
         out = torch.empty((num_programs * tile_elems, ), device="cuda", dtype=torch.float16)
-
         compiled = _remote_buffer_const_shard_vectorized_load_rank3_kernel.warmup(
             out,
             mesh=BLOCK_CLUSTER_MESH,
@@ -1331,7 +1217,6 @@ class TestTLEDistributed:
         assert compiled.metadata.cluster_dims == (2, 1, 1)
         ttgir = compiled.asm["ttgir"]
         assert "\"tle.remote_pointers\"" in ttgir
-
         _remote_buffer_const_shard_vectorized_load_rank3_kernel[(grid, )](
             out,
             mesh=BLOCK_CLUSTER_MESH,
@@ -1342,16 +1227,15 @@ class TestTLEDistributed:
             num_warps=4,
         )
         torch.cuda.synchronize()
-
         expected_chunk = torch.arange(0, tile_elems, device="cuda", dtype=torch.float16)
         expected = torch.cat([expected_chunk, expected_chunk], dim=0)
         torch.testing.assert_close(out, expected, atol=0.0, rtol=0.0)
 
+    @pytest.mark.parametrize("submesh", [BLOCK_CLUSTER_SUBMESH_ROW0, BLOCK_CLUSTER_SUBMESH_COL0])
     @pytest.mark.skip(reason="GCU does not support 2D cluster (cluster_x and cluster_y both > 1)")
-    def test_distributed_barrier_submesh_lowering(self):
+    def test_distributed_barrier_submesh_lowering(self, submesh):
         block = 32
         out = torch.empty((4 * block, ), device="cuda", dtype=torch.int32)
-
         compiled = _submesh_barrier_lowering_kernel.warmup(
             out,
             mesh=submesh,
@@ -1361,7 +1245,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         assert compiled.metadata.cluster_dims == (2, 2, 1)
-
         _submesh_barrier_lowering_kernel[(1, )](out, mesh=submesh, BLOCK=block, num_ctas=1, num_warps=4)
         torch.cuda.synchronize()
 
@@ -1429,7 +1312,6 @@ class TestTLEDistributed:
         block = num_warps * 32
         expected = 6 * block
         out = torch.empty((2, ), device="cuda", dtype=torch.int32)
-
         compiled = _remote_rank0_dsmem_buffer_vs_ptr_remote_atomic_add_kernel.warmup(
             out,
             mesh=BLOCK_CLUSTER_MESH_6,
@@ -1439,7 +1321,6 @@ class TestTLEDistributed:
             num_warps=num_warps,
         )
         assert compiled.metadata.cluster_dims == (6, 1, 1)
-
         for _ in range(128):
             _remote_rank0_dsmem_buffer_vs_ptr_remote_atomic_add_kernel[(1, )](
                 out,
@@ -1470,10 +1351,8 @@ class TestTLEDistributed:
         grid = 2
         cluster_size = 2
         num_programs = grid * cluster_size
-
         counter = torch.zeros((grid, ), device="cuda", dtype=torch.int32)
         out = torch.empty((num_programs, ), device="cuda", dtype=torch.int32)
-
         compiled = _distributed_barrier_multiblock_counter_kernel.warmup(
             counter,
             out,
@@ -1483,7 +1362,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         assert compiled.metadata.cluster_dims == (2, 1, 1)
-
         _distributed_barrier_multiblock_counter_kernel[(grid, )](
             counter,
             out,
@@ -1492,7 +1370,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         torch.cuda.synchronize()
-
         expected_counter = torch.full_like(counter, cluster_size)
         expected_out = torch.full_like(out, cluster_size)
         torch.testing.assert_close(counter, expected_counter, atol=0, rtol=0)
@@ -1502,7 +1379,6 @@ class TestTLEDistributed:
         grid = 6
         counter = torch.zeros((1, ), device="cuda", dtype=torch.int32)
         out = torch.empty((grid, ), device="cuda", dtype=torch.int32)
-
         compiled = _distributed_barrier_grid_counter_kernel.warmup(
             counter,
             out,
@@ -1514,7 +1390,6 @@ class TestTLEDistributed:
         assert compiled.metadata.cluster_dims == (1, 1, 1)
         assert compiled.metadata.launch_cooperative_grid is True
         assert 'group_kind = "grid"' in compiled.asm["ttgir"]
-
         _distributed_barrier_grid_counter_kernel[(grid, )](
             counter,
             out,
@@ -1523,7 +1398,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         torch.cuda.synchronize()
-
         expected = torch.full_like(out, grid)
         torch.testing.assert_close(counter, torch.tensor([grid], device="cuda", dtype=torch.int32), atol=0, rtol=0)
         torch.testing.assert_close(out, expected, atol=0, rtol=0)
@@ -1535,7 +1409,6 @@ class TestTLEDistributed:
         mesh = tle.device_mesh({"block": [("block_x", grid)]})
         counter = torch.zeros((1, ), device="cuda", dtype=torch.int32)
         out = torch.empty((grid, ), device="cuda", dtype=torch.int32)
-
         compiled = _distributed_barrier_grid_counter_kernel.warmup(
             counter,
             out,
@@ -1547,7 +1420,6 @@ class TestTLEDistributed:
         assert compiled.metadata.cluster_dims == (1, 1, 1)
         assert compiled.metadata.launch_cooperative_grid is True
         assert 'group_kind = "grid"' in compiled.asm["ttgir"]
-
         for _ in range(256):
             counter.zero_()
             _distributed_barrier_grid_counter_kernel[(grid, )](
@@ -1566,7 +1438,6 @@ class TestTLEDistributed:
         mesh = tle.device_mesh({"block": [("block_x", grid)]})
         counter = torch.zeros((1, ), device="cuda", dtype=torch.int32)
         out = torch.empty((grid, ), device="cuda", dtype=torch.int32)
-
         from triton._internal_testing import default_alloc_fn
 
         def dirty_alloc(size: int, align: int, stream):
@@ -1605,7 +1476,6 @@ class TestTLEDistributed:
         counter_row1 = torch.zeros((1, ), device="cuda", dtype=torch.int32)
         out_row0 = torch.empty((4, ), device="cuda", dtype=torch.int32)
         out_row1 = torch.empty((4, ), device="cuda", dtype=torch.int32)
-
         compiled = _submesh_row_group_barrier_kernel.warmup(
             counter_row0,
             counter_row1,
@@ -1618,7 +1488,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         assert compiled.metadata.cluster_dims == (2, 2, 1)
-
         _submesh_row_group_barrier_kernel[(grid, )](
             counter_row0,
             counter_row1,
@@ -1630,7 +1499,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         torch.cuda.synchronize()
-
         row0_count = int(counter_row0.cpu().item())
         row1_count = int(counter_row1.cpu().item())
         assert row0_count > 0
@@ -1647,7 +1515,6 @@ class TestTLEDistributed:
         counter_col1 = torch.zeros((1, ), device="cuda", dtype=torch.int32)
         out_col0 = torch.empty((4, ), device="cuda", dtype=torch.int32)
         out_col1 = torch.empty((4, ), device="cuda", dtype=torch.int32)
-
         compiled = _submesh_col_group_barrier_kernel.warmup(
             counter_col0,
             counter_col1,
@@ -1660,7 +1527,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         assert compiled.metadata.cluster_dims == (2, 2, 1)
-
         _submesh_col_group_barrier_kernel[(grid, )](
             counter_col0,
             counter_col1,
@@ -1672,7 +1538,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         torch.cuda.synchronize()
-
         col0_count = int(counter_col0.cpu().item())
         col1_count = int(counter_col1.cpu().item())
         assert col0_count > 0
@@ -1695,7 +1560,6 @@ class TestTLEDistributed:
         b = torch.randn((k, n), device="cuda", dtype=torch.float16)
         c = torch.zeros((clusters, m, n), device="cuda", dtype=torch.float32)
         shard_id = torch.zeros((clusters * cluster_size, ), device="cuda", dtype=torch.int32)
-
         compiled = _remote_cluster_gemm_kernel.warmup(
             a,
             b,
@@ -1721,7 +1585,6 @@ class TestTLEDistributed:
         assert compiled.metadata.cluster_dims == (2, 1, 1)
         assert "\"ttg.num-ctas\" = 1" in compiled.asm["gcuir"]
         assert "tle.remote_pointers" in compiled.asm["ttgir"]
-
         _remote_cluster_gemm_kernel[(clusters, )](
             a,
             b,
@@ -1744,7 +1607,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         torch.cuda.synchronize()
-
         expected = torch.matmul(a.float(), b.float())
         torch.testing.assert_close(c[0], expected, atol=1e-2, rtol=1e-2)
         torch.testing.assert_close(c[1], expected, atol=1e-2, rtol=1e-2)
@@ -1754,7 +1616,6 @@ class TestTLEDistributed:
         cluster_size = 2
         num_programs = grid * cluster_size
         out = torch.empty((num_programs, ), device="cuda", dtype=torch.int32)
-
         compiled = _shard_id_axis_kernel.warmup(
             out,
             mesh=BLOCK_CLUSTER_MESH,
@@ -1763,7 +1624,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         assert compiled.metadata.cluster_dims == (2, 1, 1)
-
         _shard_id_axis_kernel[(grid, )](
             out,
             mesh=BLOCK_CLUSTER_MESH,
@@ -1771,7 +1631,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         torch.cuda.synchronize()
-
         expected = torch.tensor([(i % cluster_size) for i in range(num_programs)], device="cuda", dtype=torch.int32)
         torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
@@ -1797,7 +1656,6 @@ class TestTLEDistributed:
         grid = (triton.cdiv(m, bm) * num_pid_n_group, )
         assert bk % dot_k == 0
         num_programs = grid[0] * cluster_size
-
         a = torch.randn((m, k), device="cuda", dtype=torch.float16)
         b = torch.randn((k, n), device="cuda", dtype=torch.float16)
         c = torch.empty((m, n), device="cuda", dtype=torch.float16)
@@ -1805,7 +1663,6 @@ class TestTLEDistributed:
         shard_id[0::2] = 1
         shard_id[1::2] = 0
         assert shard_id.numel() == num_programs
-
         compiled = _remote_dot_dotk32_kernel.warmup(
             a,
             b,
@@ -1834,7 +1691,6 @@ class TestTLEDistributed:
         )
         assert compiled.metadata.cluster_dims == (2, 1, 1)
         assert "\"ttg.num-ctas\" = 1" in compiled.asm["gcuir"]
-
         _remote_dot_dotk32_kernel[grid](
             a,
             b,
@@ -1861,7 +1717,6 @@ class TestTLEDistributed:
             num_stages=num_stages,
         )
         torch.cuda.synchronize()
-
         ref = torch.matmul(a, b)
         torch.testing.assert_close(c, ref, atol=1e-1, rtol=1e-1)
 
@@ -1878,14 +1733,12 @@ class TestTLEDistributed:
         num_pid_n_group = triton.cdiv(num_pid_n, cluster_size)
         grid = (triton.cdiv(m, bm) * num_pid_n_group, )
         num_programs = grid[0] * cluster_size
-
         a = torch.randn((m, k), device="cuda", dtype=torch.float16)
         b = torch.randn((k, n), device="cuda", dtype=torch.float16)
         c = torch.empty((m, n), device="cuda", dtype=torch.float16)
         shard_id = torch.empty((num_programs, ), device="cuda", dtype=torch.int32)
         shard_id[0::2] = 1
         shard_id[1::2] = 0
-
         compiled = _remote_dot_dotk32_kernel.warmup(
             a,
             b,
@@ -1933,14 +1786,12 @@ class TestTLEDistributed:
         num_pid_n_group = triton.cdiv(num_pid_n, cluster_size)
         grid = (triton.cdiv(m, bm) * num_pid_n_group, )
         num_programs = grid[0] * cluster_size
-
         a = torch.randn((m, k), device="cuda", dtype=torch.float16)
         b = torch.randn((k, n), device="cuda", dtype=torch.float16)
         c = torch.empty((m, n), device="cuda", dtype=torch.float16)
         shard_id = torch.empty((num_programs, ), device="cuda", dtype=torch.int32)
         shard_id[0::2] = 1
         shard_id[1::2] = 0
-
         compiled = _remote_dot_dotk32_kernel.warmup(
             a,
             b,
@@ -1968,7 +1819,6 @@ class TestTLEDistributed:
             num_stages=2,
         )
         # GCU: no PTX available, skip ptx-level checks
-
     @pytest.mark.parametrize("num_stages", [2, 3])
     def test_remote_dot_prefetch_bk64_single_slot_correctness(self, num_stages):
         bm = 256
@@ -1984,12 +1834,10 @@ class TestTLEDistributed:
         num_pid_n_group = triton.cdiv(num_pid_n, cluster_size)
         grid = (triton.cdiv(m, bm) * num_pid_n_group, )
         num_programs = grid[0] * cluster_size
-
         a = torch.randn((m, k), device="cuda", dtype=torch.float16)
         b = torch.randn((k, n), device="cuda", dtype=torch.float16)
         c = torch.empty((m, n), device="cuda", dtype=torch.float16)
         shard_id = torch.zeros((num_programs, ), device="cuda", dtype=torch.int32)
-
         compiled = _remote_dot_prefetch_kernel.warmup(
             a,
             b,
@@ -2018,7 +1866,6 @@ class TestTLEDistributed:
         )
         assert compiled.metadata.cluster_dims == (6, 1, 1)
         assert "\"ttg.num-ctas\" = 1" in compiled.asm["gcuir"]
-
         _remote_dot_prefetch_kernel[grid](
             a,
             b,
@@ -2045,7 +1892,6 @@ class TestTLEDistributed:
             num_stages=num_stages,
         )
         torch.cuda.synchronize()
-
         ref = torch.matmul(a, b)
         torch.testing.assert_close(c, ref, atol=1e-1, rtol=1e-1)
 
@@ -2064,12 +1910,10 @@ class TestTLEDistributed:
         dot_k = 32
         cluster_size = 2
         assert bk % dot_k == 0
-
         num_pid_n = triton.cdiv(n, bn)
         num_pid_n_group = triton.cdiv(num_pid_n, cluster_size)
         grid = (triton.cdiv(m, bm) * num_pid_n_group, )
         num_programs = grid[0] * cluster_size
-
         a = torch.randn((m, k), device="cuda", dtype=torch.float16)
         b = torch.randn((k, n), device="cuda", dtype=torch.float16)
         c = torch.empty((m, n), device="cuda", dtype=torch.float16)
@@ -2077,7 +1921,6 @@ class TestTLEDistributed:
         shard_id[0::2] = 1
         shard_id[1::2] = 0
         use_mask = True
-
         compiled = _remote_dot_masked_kernel.warmup(
             a,
             b,
@@ -2107,7 +1950,6 @@ class TestTLEDistributed:
         )
         assert compiled.metadata.cluster_dims == (2, 1, 1)
         assert "\"ttg.num-ctas\" = 1" in compiled.asm["gcuir"]
-
         _remote_dot_masked_kernel[grid](
             a,
             b,
@@ -2135,7 +1977,6 @@ class TestTLEDistributed:
             num_stages=num_stages,
         )
         torch.cuda.synchronize()
-
         ref = torch.matmul(a, b)
         torch.testing.assert_close(c, ref, atol=1e-1, rtol=1e-1)
 
@@ -2150,7 +1991,6 @@ class TestTLEDistributed:
         m = bm * cluster_m  # 192
         n = bn * cluster_n  # 128
         k = 256
-
         num_pid_m = triton.cdiv(m, bm)
         num_pid_n = triton.cdiv(n, bn)
         num_cluster_m = triton.cdiv(num_pid_m, cluster_m)
@@ -2161,11 +2001,9 @@ class TestTLEDistributed:
             num_cluster_n,
             num_cluster_m,
         )
-
         a = torch.randn((m, k), device="cuda", dtype=torch.float16)
         b = torch.randn((k, n), device="cuda", dtype=torch.float16)
         c = torch.empty((m, n), device="cuda", dtype=torch.float16)
-
         compiled = _remote_dot_gcu_share_dsm_kernel.warmup(
             a,
             b,
@@ -2193,7 +2031,6 @@ class TestTLEDistributed:
         torch.cuda.synchronize()
         print("num_cluster_m2", num_cluster_m)
         print("num_cluster_n2", num_cluster_n)
-
         _remote_dot_gcu_share_dsm_kernel[grid](
             a,
             b,
@@ -2217,7 +2054,6 @@ class TestTLEDistributed:
             num_warps=4,
         )
         torch.cuda.synchronize()
-
         ref = torch.matmul(a, b)
         torch.testing.assert_close(c, ref, atol=1e-1, rtol=1e-1)
 
@@ -2242,11 +2078,9 @@ class TestTLEDistributed:
             num_cluster_n,
             num_cluster_m,
         )
-
         a = torch.randn((m, k), device="cuda", dtype=torch.float16)
         b = torch.randn((k, n), device="cuda", dtype=torch.float16)
         c = torch.empty((m, n), device="cuda", dtype=torch.float16)
-
         compiled = _remote_dot_gcu_share_dsm_kernel.warmup(
             a,
             b,
@@ -2274,7 +2108,6 @@ class TestTLEDistributed:
         torch.cuda.synchronize()
         print("num_cluster_m2", num_cluster_m)
         print("num_cluster_n2", num_cluster_n)
-
         _remote_dot_gcu_share_dsm_kernel[grid](
             a,
             b,
@@ -2298,7 +2131,6 @@ class TestTLEDistributed:
             num_warps=1,
         )
         torch.cuda.synchronize()
-
         ref = torch.matmul(a, b)
         torch.testing.assert_close(c, ref, atol=1e-1, rtol=1e-1)
 
@@ -2315,7 +2147,6 @@ class TestTLEDistributed:
         k = 8192
         a_slots = 2
         b_slots = 2
-
         num_pid_m = triton.cdiv(m, bm)
         num_pid_n = triton.cdiv(n, bn)
         num_cluster_m = triton.cdiv(num_pid_m, cluster_m)
@@ -2324,11 +2155,9 @@ class TestTLEDistributed:
             num_cluster_n,
             num_cluster_m,
         )
-
         a = torch.randn((m, k), device="cuda", dtype=torch.float16)
         b = torch.randn((k, n), device="cuda", dtype=torch.float16)
         c = torch.empty((m, n), device="cuda", dtype=torch.float16)
-
         compiled = _remote_dot_gcu_share_dsm_kernel_prefetch.warmup(
             a,
             b,
@@ -2356,7 +2185,6 @@ class TestTLEDistributed:
         )
         assert compiled.metadata.cluster_dims == (2, 3, 1)
         torch.cuda.synchronize()
-
         _remote_dot_gcu_share_dsm_kernel_prefetch[grid](
             a,
             b,
@@ -2382,6 +2210,5 @@ class TestTLEDistributed:
             num_warps=4,
         )
         torch.cuda.synchronize()
-
         ref = torch.matmul(a, b)
         torch.testing.assert_close(c, ref, atol=1e-1, rtol=1e-1)

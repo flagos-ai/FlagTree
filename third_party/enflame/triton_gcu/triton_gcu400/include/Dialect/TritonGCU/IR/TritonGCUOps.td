@@ -169,7 +169,7 @@ def ElementwiseFusionRegionOp : TTGCU_Op<"elementwise_fusion_region", [
   let description = [{
   }];
   let arguments = (ins Variadic<AnyTypeOf<[TT_Tensor, AnyInteger, Index, AnyFloat, TT_Ptr]>>:$operands);
-  let results = (outs Variadic<TT_Tensor>);
+  let results = (outs Variadic<AnyTypeOf<[TT_Tensor, AnyInteger, AnyFloat]>>);
   let regions = (region SizedRegion<1>:$region);
 }
 
@@ -250,6 +250,11 @@ def TritonGCU_CopyGlobalToLocalOp : TTGCU_Op<"copy_global_to_local", [MemoryEffe
     and does not return a sync token.
 
     `offset_` and `offsets_are_dst` follow the same convention as `triton_gcu.load`.
+
+    If there is a pipeline parameter, this operation will notify the pipeline
+    by itself once it is completed. The `stage` operand is the pipeline stage
+    (ring slot) this copy fills; it selects which DTE tag slot the completion
+    notification is sent to.
   }];
   let arguments = (ins TTGCU_PtrType:$ptr,
                        Variadic<Index>:$shape,
@@ -257,15 +262,41 @@ def TritonGCU_CopyGlobalToLocalOp : TTGCU_Op<"copy_global_to_local", [MemoryEffe
                        Variadic<Index>:$offsets,
                        TTG_MemDescType:$dstMem,
                        Optional<AnyType>:$default_value,
+                       Optional<AnyType>:$pipeline,
+                       Optional<Index>:$stage,
                        DefaultValuedAttr<DenseI32ArrayAttr, "::llvm::ArrayRef<int32_t>{}">:$order_hint,
                        DefaultValuedAttr<DenseI32ArrayAttr, "::llvm::ArrayRef<int32_t>{}">:$broadcast_dims,
                        UnitAttr:$offsets_are_dst);
   let results = (outs);
   let assemblyFormat = [{$ptr `,` `shape_` `[` $shape `]` `,`
                       `stride_` `[` $strides `]` `,` `offset_` `[` $offsets `]` `,`$dstMem
-                      (`,` $default_value^)? `,` `[` $order_hint `]`
+                      (`,` $default_value^)?
+                      `,` `[` $order_hint `]`
+                      (`,` `pipeline_` `=` $pipeline^ `:` type($pipeline)
+                        (`,` `stage_` `=` $stage^ `:` type($stage))?)?
                       attr-dict `:` type($ptr)`,`type($dstMem)
                       (`,` type($default_value)^)?}];
+  let builders = [
+    // Legacy signatures without the optional `pipeline` / `stage` operands
+    // (both order_hint spellings the call sites use): the pipe is attached
+    // later, by TritonGCUInsertProducerFences, once it is known.
+    OpBuilder<(ins "::mlir::Value":$ptr, "::mlir::ValueRange":$shape,
+                   "::mlir::ValueRange":$strides, "::mlir::ValueRange":$offsets,
+                   "::mlir::Value":$dstMem, "::mlir::Value":$defaultValue,
+                   "::llvm::ArrayRef<int32_t>":$orderHint), [{
+      build($_builder, $_state, ptr, shape, strides, offsets, dstMem,
+            /*default_value=*/defaultValue, /*pipeline=*/::mlir::Value(),
+            /*stage=*/::mlir::Value(), orderHint);
+    }]>,
+    OpBuilder<(ins "::mlir::Value":$ptr, "::mlir::ValueRange":$shape,
+                   "::mlir::ValueRange":$strides, "::mlir::ValueRange":$offsets,
+                   "::mlir::Value":$dstMem, "::mlir::Value":$defaultValue,
+                   "::mlir::DenseI32ArrayAttr":$orderHint), [{
+      build($_builder, $_state, ptr, shape, strides, offsets, dstMem,
+            /*default_value=*/defaultValue, /*pipeline=*/::mlir::Value(),
+            /*stage=*/::mlir::Value(), orderHint);
+    }]>
+  ];
 }
 
 // gather-global-to-share: scatter-gather load from global ptr tensor into shared memory
@@ -551,40 +582,6 @@ def TTGCU_WarpGroupDotOp : TTGCU_Op<"warp_group_dot", [
 
   let hasVerifier = 1;
 }
-
-//
-// Barrier Op
-//
-def TTGCU_InitBarrierOp : TTGCU_Op<"init_barrier"> {
-  let summary = "Initialize a barrier.";
-  let description = [{
-      Initializes a barrier.
-      `count` is the number of arrives expected by the barrier.
-  }];
-  let arguments = (ins I32Attr:$count);
-  let results = (outs TTGCU_BarrierType:$barrier);
-  let assemblyFormat = "`(` `)` attr-dict `:` type($barrier)";
-  let hasVerifier = 1;
-}
-
-def TTGCU_WaitBarrierOp : TTGCU_Op<"wait_barrier"> {
-  let summary = "Wait a barrier";
-  let description = [{
-    Blocks the program progress until the barrier completes its current phase.
-  }];
-  let arguments = (ins TTGCU_BarrierType:$barrier);
-  let assemblyFormat = "$barrier attr-dict `:` type($barrier)";
-}
-
-def TTGCU_ArriveBarrierOp : TTGCU_Op<"arrive_barrier"> {
-  let summary = "Arrive a barrier";
-  let description = [{
-    Perform the "arrive" operation on a barrier.
-  }];
-  let arguments = (ins TTGCU_BarrierType:$barrier);
-  let assemblyFormat = "$barrier attr-dict `:` type($barrier)";
-}
-
 
 //
 // Digit histogram with a fused elementwise input region

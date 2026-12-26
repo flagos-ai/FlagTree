@@ -81,15 +81,23 @@ public:
       return;
     }
 
-    // FIXME: skip warpspec if there is else block. Need to improve
-    // CodePartitioning to correctly handle channels in else block.
-    bool hasElse = false;
-    funcOp->walk([&](mlir::scf::IfOp ifOp) {
-      if (ifOp.elseBlock()) {
-        hasElse = !ifOp.elseBlock()->getOperations().empty();
-      }
+    // An else block is only a problem when it carries a region op that could
+    // own an async channel. WSBuffer moves the else region into the rewritten
+    // if and asserts that no scf.for/scf.if inside it encloses a channel, so a
+    // bare terminator -- what Triton emits when an `if` merely forwards a
+    // loop-carried value -- is supported. Reject only if the else block holds
+    // a for/if, which is exactly the set WSBuffer would need to partition.
+    WalkResult elseWalk = funcOp->walk([&](mlir::scf::IfOp ifOp) -> WalkResult {
+      Block *elseBlock = ifOp.elseBlock();
+      if (!elseBlock)
+        return WalkResult::advance();
+      return elseBlock->walk([](Operation *op) -> WalkResult {
+        return isa<mlir::scf::ForOp, mlir::scf::IfOp>(op)
+                   ? WalkResult::interrupt()
+                   : WalkResult::advance();
+      });
     });
-    if (hasElse) {
+    if (elseWalk.wasInterrupted()) {
       llvm::dbgs() << "WarpSpec currently does not support else block.\n";
       return;
     }

@@ -71,7 +71,7 @@
 #ifdef ENABLE_TRITON_DISTRIBUTED
 #include "TritonDistributed/Dialect/SIMT/IR/Dialect.h"
 #endif
-#include "FusionOpUtils.h"
+#include "TritonFusionUtils.h"
 #include "Utility.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -251,6 +251,71 @@ struct TTSCFForOpLowering : SharedConversionPattern<scf::ForOp> {
       pTagPool.releaseMap(op.getOperation());
     }
     auto loc = op.getLoc();
+
+    auto remapFn = [&](Value value) {
+      return rewriter.getRemappedValue(value);
+    };
+    SmallVector<Value> initArgs(adaptor.getInitArgs().begin(),
+                                adaptor.getInitArgs().end());
+    llvm::DenseSet<Value> allocaInputs;
+    op.getRegion().walk([&](Operation *bodyOp) {
+      for (Value operand : bodyOp->getOperands()) {
+        if (!isa<TensorType>(operand.getType()))
+          continue;
+        if (!op.isDefinedOutsideOfLoop(operand))
+          continue;
+        Value remappedValue = remapFn(operand);
+        if (!remappedValue)
+          continue;
+        auto allocaInput =
+            triton::gcu::getAllocaInputValue(remappedValue, remapFn);
+        if (!allocaInput)
+          continue;
+        allocaInputs.insert(allocaInput);
+      }
+    });
+    for (Value &initArg : initArgs) {
+      if (!isa<MemRefType>(initArg.getType()))
+        continue;
+      auto allocaInput = triton::gcu::getAllocaInputValue(initArg, remapFn);
+      if (!allocaInput)
+        continue;
+      if (!allocaInputs.insert(allocaInput).second) {
+        auto memrefType = cast<MemRefType>(initArg.getType());
+        auto allocaBuffer = rewriter.create<memref::AllocaOp>(loc, memrefType);
+        allocaBuffer.setAlignment(kOaccSizeInBytes);
+        auto elemType = memrefType.getElementType();
+        int64_t numElems = memrefType.getNumElements();
+        auto preferredVectorLength =
+            triton::gcu::inferPreferredVectorLength(allocaInput);
+        auto vectorLength =
+            preferredVectorLength
+                ? *preferredVectorLength
+                : kOaccSizeInBytes / triton::gcu::getBpe(elemType);
+        auto vectorType =
+            VectorType::get(ArrayRef<int64_t>{vectorLength}, elemType);
+        SmallVector<int64_t> shuffleMask(vectorLength);
+        std::iota(shuffleMask.begin(), shuffleMask.end(), 0);
+        auto loadBuffer = rewriter.create<memref::ReinterpretCastOp>(
+            loc, MemRefType::get(ArrayRef<int64_t>{numElems}, elemType),
+            initArg, 0, ArrayRef<int64_t>{numElems}, ArrayRef<int64_t>{1});
+        auto storeBuffer = rewriter.create<memref::ReinterpretCastOp>(
+            loc, MemRefType::get(ArrayRef<int64_t>{numElems}, elemType),
+            allocaBuffer, 0, ArrayRef<int64_t>{numElems}, ArrayRef<int64_t>{1});
+        for (int64_t offset = 0; offset < numElems; offset += vectorLength) {
+          auto offsetIndex =
+              rewriter.create<arith::ConstantIndexOp>(loc, offset);
+          auto loadedVector = rewriter.create<vector::LoadOp>(
+              loc, vectorType, loadBuffer, ValueRange{offsetIndex});
+          auto shuffledVector = rewriter.create<vector::ShuffleOp>(
+              loc, loadedVector, loadedVector, shuffleMask);
+          rewriter.create<vector::StoreOp>(loc, shuffledVector, storeBuffer,
+                                           ValueRange{offsetIndex});
+        }
+        initArg = allocaBuffer.getResult();
+      }
+    }
+
     // Remap proper input types.
     TypeConverter::SignatureConversion signatureConversion(
         op.getBody()->getNumArguments());
@@ -266,9 +331,9 @@ struct TTSCFForOpLowering : SharedConversionPattern<scf::ForOp> {
       resultTypes.push_back(getTypeConverter()->convertType(type));
     }
 
-    auto forOp = rewriter.create<scf::ForOp>(
-        loc, adaptor.getLowerBound(), adaptor.getUpperBound(),
-        adaptor.getStep(), adaptor.getInitArgs());
+    auto forOp = rewriter.create<scf::ForOp>(loc, adaptor.getLowerBound(),
+                                             adaptor.getUpperBound(),
+                                             adaptor.getStep(), initArgs);
     forOp.getRegion().getBlocks().clear();
 
     rewriter.inlineRegionBefore(op.getRegion(), forOp.getRegion(),
@@ -1980,11 +2045,11 @@ struct GCULoadOpLowering : SharedConversionPattern<triton::gcu::LoadOp> {
                 loc, shapeCheck,
                 [&](OpBuilder builder, Location loc) {
                   Value load_size = zero;
-                  load_size =
-                      ConfigGcuLoad(builder, loc, output, loadOp, resultType,
-                                    adaptor.getPtr(), adaptor.getStrides(),
-                                    adaptor.getShape(), defaultValue, tag,
-                                    IsShareOutput, adaptor.getOffsets());
+                  load_size = ConfigGcuLoad(
+                      builder, loc, output, loadOp, resultType,
+                      adaptor.getPtr(), adaptor.getStrides(),
+                      adaptor.getShape(), defaultValue, tag, IsShareOutput,
+                      adaptor.getOffsets(), &pTagPool);
                   builder.create<scf::YieldOp>(loc, ValueRange{load_size});
                 },
                 [&](OpBuilder &builder, Location loc) {
@@ -3476,31 +3541,6 @@ struct TTGConvertLayoutOpLowering
     : SharedConversionPattern<triton::gpu::ConvertLayoutOp> {
   using SharedConversionPattern::SharedConversionPattern;
 
-  Value loadFromSharedMemForDotOperand(OpBuilder builder, Type type,
-                                       Value sharedBuffer) const {
-    auto loc = sharedBuffer.getLoc();
-    auto srcType = dyn_cast<MemRefType>(sharedBuffer.getType());
-    auto numElems = triton::gcu::getElemsPerThread(type);
-    auto warpIds = getWarpIds(builder, loc, type);
-    unsigned rank = srcType.getRank();
-
-    SmallVector<OpFoldResult> offsets, sizes, strides;
-    for (unsigned i = 0; i < rank; ++i) {
-      Value offset = builder.create<arith::MulIOp>(
-          loc, builder.create<arith::ConstantIndexOp>(loc, numElems[i]),
-          warpIds[i]);
-      offsets.push_back(offset);
-      sizes.push_back(builder.getIndexAttr(numElems[i]));
-      strides.push_back(builder.getIndexAttr(1));
-    }
-
-    auto resultType = getMemRefTypeFromSharedMem(cast<RankedTensorType>(type),
-                                                 srcType.getElementType());
-    auto subview = builder.create<memref::SubViewOp>(
-        loc, resultType, sharedBuffer, offsets, sizes, strides);
-    return subview.getResult();
-  }
-
   LogicalResult
   matchAndRewrite(triton::gpu::ConvertLayoutOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
@@ -3529,45 +3569,16 @@ struct TTGConvertLayoutOpLowering
 
     if (srcNumElems == dstNumElems &&
         op.getSrc().getType().getShape() == op.getType().getShape()) {
-      if (isa<triton::gpu::SliceEncodingAttr>(srcLayout) &&
-          isa<triton::gpu::SliceEncodingAttr>(dstLayout)) {
-        if (cast<triton::gpu::SliceEncodingAttr>(srcLayout).getDim() ==
-                cast<triton::gpu::SliceEncodingAttr>(dstLayout).getDim() &&
-            triton::gcu::getWarpsPerCTA(srcLayout) ==
-                triton::gcu::getWarpsPerCTA(dstLayout)) {
-          rewriter.replaceOp(op, adaptor.getSrc());
-          return success();
-        }
-      } else if (isa<triton::gpu::SharedEncodingTrait>(srcLayout) &&
-                 (isa<triton::gpu::SliceEncodingAttr>(dstLayout) ||
-                  isa<triton::gpu::BlockedEncodingAttr>(dstLayout) ||
-                  isa<triton::gpu::DotOperandEncodingAttr>(dstLayout))) {
-        auto srcMemRef = dyn_cast<MemRefType>(adaptor.getSrc().getType());
-        auto noMemSpaceType =
-            MemRefType::get(srcMemRef.getShape(), srcMemRef.getElementType(),
-                            srcMemRef.getLayout());
-        auto castOp = rewriter.create<memref::MemorySpaceCastOp>(
-            op.getLoc(), noMemSpaceType, adaptor.getSrc());
-        rewriter.replaceOp(op, castOp.getResult());
-        return success();
-      } else if (isa<triton::gpu::SliceEncodingAttr>(srcLayout) &&
-                 isa<triton::gpu::BlockedEncodingAttr>(dstLayout)) {
-        if (triton::gcu::getWarpsPerCTA(srcLayout) ==
-            triton::gcu::getWarpsPerCTA(dstLayout)) {
-          rewriter.replaceOp(op, adaptor.getSrc());
-          return success();
-        }
-      } else if (isa<triton::gpu::BlockedEncodingAttr>(srcLayout) &&
-                 isa<triton::gpu::SliceEncodingAttr>(dstLayout)) {
-        if (triton::gcu::getWarpsPerCTA(srcLayout) ==
-            triton::gcu::getWarpsPerCTA(dstLayout)) {
-          rewriter.replaceOp(op, adaptor.getSrc());
-          return success();
-        }
-      } else {
+      if (triton::gcu::getWarpsPerCTA(srcLayout) ==
+          triton::gcu::getWarpsPerCTA(dstLayout)) {
         rewriter.replaceOp(op, adaptor.getSrc());
         return success();
       }
+    }
+    if (isa<triton::gpu::SharedEncodingTrait>(srcLayout)) {
+      op.dump();
+      llvm::report_fatal_error(
+          "SharedEncodingTrait should not appear with tensor type!!!");
     }
 
     triton::gcu::TagInfo tag;
@@ -3579,81 +3590,86 @@ struct TTGConvertLayoutOpLowering
     if (tag.isAsync()) {
       pTagPool.setMap(firstUser.first, tag);
     }
-    // share to Distributed
+    // #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 1],
+    // warpsPerCTA = [4, 1], order = [1, 0]}>
+    //  #blocked1 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [1],
+    //  warpsPerCTA = [4], order = [0]}> %33 = ttg.convert_layout %32 :
+    //  tensor<2048xf32, #ttg.slice<{dim = 0, parent = #blocked}>> ->
+    //  tensor<2048xf32, #blocked1> dst warp layout drives which free-view / DTE
+    //  path applies below.
+    auto dstWarpsPerCTA = triton::gcu::getWarpsPerCTA(dstLayout);
+    bool onlyHighestDimSplit = isOnlyHighestDimSplit(dstWarpsPerCTA);
+    // (D1) An undistributed src (whatever its layout kind) is one contiguous
+    // alias of the tensor: if dst also splits only on the highest dim, view
+    // the src directly (no shared).
     Value output;
-    if (isa<triton::gpu::SharedEncodingTrait>(srcLayout) &&
-        isa<triton::gpu::BlockedEncodingAttr>(dstLayout)) {
-      // copy to local
-      output = loadFromSharedMem(rewriter, tag, op.getResult().getType(),
-                                 adaptor.getSrc(), false, lastUser, firstUser,
-                                 userAnalysis, replaced2Origin);
-    } else if (isa<triton::gpu::BlockedEncodingAttr>(srcLayout) &&
-               isa<triton::gpu::DotOperandEncodingAttr>(dstLayout)) {
-      // Distributed to dot operand via shared memory
-      auto sharedSrc = storeToSharedMem(
-          rewriter, tag, dyn_cast<TensorType>(op.getSrc().getType()),
-          adaptor.getSrc(), false, lastUser, userAnalysis, replaced2Origin);
-      output = loadFromSharedMemForDotOperand(
-          rewriter, op.getResult().getType(), sharedSrc);
-    } else if (isa<triton::gpu::SharedEncodingTrait>(srcLayout) &&
-               isa<triton::gpu::DotOperandEncodingAttr>(dstLayout)) {
-      // Distributed to dot operand
-      // to dot a or b
-      output = loadFromSharedMemForDotOperand(
-          rewriter, op.getResult().getType(), adaptor.getSrc());
+    if (isUndistributed(srcTy) && onlyHighestDimSplit) {
+      output = createPerWarpView(rewriter, op.getLoc(), adaptor.getSrc(),
+                                 op.getResult().getType());
+      leaveTritionOp(rewriter, op.getOperation());
+      rewriter.replaceOp(op, output);
+      return success();
+    }
+    // move source to shared memory
+    // Maybe async dte, so shared buffer lives until the lastUser
+    Value sharedSrc;
+    // Workaround for an LLVM bug: Sip-storing 8xii per warp and then loading
+    // 32xi1 misbehaves, so that shape -- one element per thread covering
+    // falls back to the DTE path instead.
+    unsigned dstNumWarps = 1;
+    for (unsigned w : dstWarpsPerCTA)
+      dstNumWarps *= w;
+    bool isShareVector = dstNumWarps == 1 && dstNumElems.size() == 1 &&
+                         triton::gcu::getBpe(srcTy.getElementType()) == 1;
+    auto tempShareLastUser = lastUser;
+    const bool isDotOperand =
+        isa<triton::gpu::DotOperandEncodingAttr>(dstLayout);
+    if (!onlyHighestDimSplit && !isDotOperand) {
+      tempShareLastUser.first = op.getOperation();
+    }
+    if (bestUseSipLoadStore(srcTy) && !isShareVector) {
+      // Small per-thread footprint: store via the Sip vector engine.
+      sharedSrc = storeToSharedMemVector(rewriter, adaptor.getSrc(), srcTy,
+                                         tempShareLastUser, userAnalysis,
+                                         replaced2Origin);
     } else {
-      // For small tensors, stage the layout conversion through a
-      // shared buffer using per-run vector load/store instead of the DMA (dte)
-      // engine, whose fixed per-transfer overhead dominates tiny copies.
-      // Arbitrary rank: the last dim is the vector width, leading dims are
-      // moved per-point (strided when the warp split is not only on dim 0). The
-      // last-dim run must be at least kMinVectorBytes, otherwise fall back to
-      // DMA.
-      constexpr static unsigned kMinVectorBytes = kOaccSizeInBytes / 4;
-      constexpr static unsigned kVectorLdStLimit = 4 * 1024;
+      sharedSrc =
+          storeToSharedMem(rewriter, tag, srcTy, adaptor.getSrc(), false,
+                           tempShareLastUser, userAnalysis, replaced2Origin);
+    }
 
-      auto srcTy = dyn_cast<RankedTensorType>(op.getSrc().getType());
-      auto dstTy = dyn_cast<RankedTensorType>(op.getType());
-      auto lastDimBytes = [](RankedTensorType t) {
-        auto numElems = triton::gcu::getElemsPerThread(t);
-        return numElems[t.getRank() - 1] *
-               triton::gcu::getBpe(t.getElementType());
-      };
-      bool useVectorLayoutCopy =
-          srcTy && dstTy && srcTy.getRank() >= 1 &&
-          srcTy.getRank() == dstTy.getRank() &&
-          srcTy.getNumElements() == dstTy.getNumElements() &&
-          srcTy.getNumElements() *
-                  triton::gcu::getBpe(srcTy.getElementType()) <=
-              kVectorLdStLimit &&
-          lastDimBytes(srcTy) >= kMinVectorBytes &&
-          lastDimBytes(dstTy) >= kMinVectorBytes &&
-          !isa<triton::gpu::SharedEncodingTrait>(srcTy.getEncoding()) &&
-          !isa<triton::gpu::SharedEncodingTrait>(dstTy.getEncoding()) &&
-          !isa<triton::gpu::DotOperandEncodingAttr>(srcTy.getEncoding()) &&
-          !isa<triton::gpu::DotOperandEncodingAttr>(dstTy.getEncoding());
-      if (useVectorLayoutCopy) {
-        // Each warp writes its private chunk into shared.
-        auto sharedBuffer =
-            storeToSharedMemVector(rewriter, adaptor.getSrc(), srcTy, lastUser,
-                                   userAnalysis, replaced2Origin);
-        // Each warp reads its private chunk from shared.
-        auto dstResTy =
-            dyn_cast<MemRefType>(getTypeConverter()->convertType(dstTy));
-        output =
-            loadFromSharedMemVector(rewriter, sharedBuffer, dstTy, dstResTy,
-                                    lastUser, userAnalysis, replaced2Origin);
-      } else {
-        // move source to shared memory
-        // Maybe async dte, so shared buffer lives until the lastUser
-        auto sharedSrc = storeToSharedMem(
-            rewriter, tag, dyn_cast<TensorType>(op.getSrc().getType()),
-            adaptor.getSrc(), false, lastUser, userAnalysis, replaced2Origin);
-        // copy back outputs
-        output = loadFromSharedMem(rewriter, tag, op.getResult().getType(),
-                                   sharedSrc, false, lastUser, firstUser,
-                                   userAnalysis, replaced2Origin);
-      }
+    if (isa<triton::gpu::DotOperandEncodingAttr>(dstLayout)) {
+      // Distributed to dot operand via shared memory
+      auto output = loadFromSharedMemForDotOperand(
+          rewriter, op.getResult().getType(), sharedSrc);
+      leaveTritionOp(rewriter, op.getOperation());
+      rewriter.replaceOp(op, output);
+      return success();
+    }
+    // dst no split is same as onlyHighestDimSplit
+    if (onlyHighestDimSplit) {
+      // dst splits warps only along the highest dim: each warp's tile is a
+      // contiguous region of the shared buffer, so expose it as a per-warp
+      // view instead of a DTE round-trip.
+      output = createPerWarpView(rewriter, op.getLoc(), sharedSrc,
+                                 op.getResult().getType());
+      leaveTritionOp(rewriter, op.getOperation());
+      rewriter.replaceOp(op, output);
+      return success();
+    }
+    auto dstTensorTy = cast<RankedTensorType>(op.getResult().getType());
+    if (bestUseSipLoadStore(dstTensorTy)) {
+      // Small per-thread footprint: vector-load from shared via the Sip
+      // engine (the helper allocates the private dst buffer itself).
+      auto dstResTy = cast<MemRefType>(
+          getTypeConverter()->convertType(op.getResult().getType()));
+      output =
+          loadFromSharedMemVector(rewriter, sharedSrc, dstTensorTy, dstResTy,
+                                  lastUser, userAnalysis, replaced2Origin);
+    } else {
+      output = loadFromSharedMem(rewriter, tag, op.getResult().getType(),
+                                 sharedSrc, false, lastUser, firstUser,
+                                 userAnalysis, replaced2Origin);
     }
     leaveTritionOp(rewriter, op.getOperation());
     rewriter.replaceOp(op, output);
@@ -3683,7 +3699,8 @@ struct GCUMatmulLowering : SharedConversionPattern<triton::gcu::MatmulOp> {
                               replaced2Origin, resultMemRefType);
     if (op.getType().getRank() == 2) {
       rewriter.create<gcu::MatMulOp>(loc, output, adaptor.getA(),
-                                     adaptor.getB(), Value(), Value());
+                                     adaptor.getB(), Value(), Value(), Value(),
+                                     Value(), Value());
     }
     leaveTritionOp(rewriter, op.getOperation());
     rewriter.replaceOp(op, output);
@@ -3766,6 +3783,27 @@ static Value createOaccAlloca(OpBuilder &rewriter, memref::AllocOp allocOp,
   return createOaccAllocaFromType(rewriter, allocOp.getLoc(),
                                   cast<MemRefType>(allocOp.getType()),
                                   allocaReuseGroupMap, reuseGroup);
+}
+
+static std::optional<int64_t> getConstantInt(Value v) {
+  if (auto cst = v.getDefiningOp<arith::ConstantOp>())
+    if (auto attr = dyn_cast<IntegerAttr>(cst.getValue()))
+      return attr.getInt();
+  return std::nullopt;
+}
+
+// Emit `if (lb >= ub) { zero fill buffer }` before `forOp`.
+static void emitZeroTripFill(ConversionPatternRewriter &rewriter, Location loc,
+                             Value lb, Value ub, scf::ForOp forOp, Value buffer,
+                             bool useTarStore) {
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPoint(forOp);
+  Value zeroTrip =
+      rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, lb, ub);
+  rewriter.create<scf::IfOp>(loc, zeroTrip, [&](OpBuilder &b, Location ifLoc) {
+    emitZeroFill(b, ifLoc, buffer, useTarStore);
+    b.create<scf::YieldOp>(ifLoc);
+  });
 }
 
 struct TTDotOpLowering : SharedConversionPattern<triton::DotOp> {
@@ -3917,6 +3955,7 @@ struct TTDotOpLowering : SharedConversionPattern<triton::DotOp> {
       auto forOp = cast<scf::ForOp>(blockArg.getOwner()->getParentOp());
       Value iv = forOp.getInductionVar();
       Value lb = forOp.getLowerBound();
+      Value ub = forOp.getUpperBound();
       useBiasVal =
           rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, iv, lb);
 
@@ -3928,8 +3967,25 @@ struct TTDotOpLowering : SharedConversionPattern<triton::DotOp> {
       auto forOpOrig = cast<scf::ForOp>(replaced2Origin[forOp.getOperation()]);
       Value initArgOrig = forOpOrig.getInitArgs()[iterArgIdx];
       bool initArgHasOneUse = initArgOrig.hasOneUse();
+
+      // If the accumulator buffer can be reused, use oacc to cache and compute
+      auto accReuseAttr = dyn_cast<StringAttr>(op->getAttr(kAccReuseCandidate));
+      assert(accReuseAttr && "acc_reuse_candidate attr is not a StringAttr");
+      bool isOaccReuse = accReuseAttr.getValue() == kAccReuseOacc;
+      bool accInitIsZero = accLoadVal == kAccLoadNone;
+
+      // Dynamic or zero bounds may skip the loop body; a static positive trip
+      // count keeps the existing optimization untouched.
+      bool mayBeZeroTrip = true;
+      if (auto lbCst = getConstantInt(lb))
+        if (auto ubCst = getConstantInt(ub))
+          if (auto stepCst = getConstantInt(forOp.getStep()))
+            if (*stepCst > 0 && *lbCst < *ubCst)
+              mayBeZeroTrip = false;
+
+      bool zeroFillRemoved = false;
       if (initArgHasOneUse)
-        removeRedundantZeroFill(rewriter, allocOp);
+        zeroFillRemoved = removeRedundantZeroFill(rewriter, allocOp);
 
       // If the init arg is from a matrix load, set useBiasVal to true
       bool initFromMatrixLoad =
@@ -3939,10 +3995,7 @@ struct TTDotOpLowering : SharedConversionPattern<triton::DotOp> {
         useBiasVal =
             rewriter.create<arith::ConstantOp>(loc, rewriter.getBoolAttr(true));
 
-      // If the accumulator buffer can be reused, use oacc to cache and compute
-      auto accReuseAttr = dyn_cast<StringAttr>(op->getAttr(kAccReuseCandidate));
-      assert(accReuseAttr && "acc_reuse_candidate attr is not a StringAttr");
-      if (accReuseAttr.getValue() == kAccReuseOacc) {
+      if (isOaccReuse) {
         // Load from local to oacc
         if (accLoadVal == kAccLoadLocal || accLoadVal == kAccLoadConstant) {
           auto initArgType = cast<MemRefType>(initArg.getType());
@@ -3959,7 +4012,10 @@ struct TTDotOpLowering : SharedConversionPattern<triton::DotOp> {
         } else if (allocOp) {
           Value oaccAlloca = createOaccAlloca(rewriter, allocOp,
                                               allocaReuseGroupMap, reuseGroup);
-          if (initArgHasOneUse) {
+          // The zero-fill loop may be shared with other buffers, in which case
+          // it is kept alive and still references allocOp; leave the buffer in
+          // place and only point the loop-carried accumulator at the OACC.
+          if (initArgHasOneUse && zeroFillRemoved) {
             for (auto *user :
                  llvm::make_early_inc_range(allocOp.getResult().getUsers())) {
               if (isa<memref::DeallocOp>(user))
@@ -3968,6 +4024,11 @@ struct TTDotOpLowering : SharedConversionPattern<triton::DotOp> {
             rewriter.replaceOp(allocOp, oaccAlloca);
           } else {
             forOp.getInitArgsMutable()[iterArgIdx].set(oaccAlloca);
+          }
+          if (mayBeZeroTrip && accInitIsZero) {
+            // Zero the OACC when the loop is skipped.
+            emitZeroTripFill(rewriter, loc, lb, ub, forOp, oaccAlloca,
+                             /*useTarStore=*/false);
           }
         }
 
@@ -3979,6 +4040,12 @@ struct TTDotOpLowering : SharedConversionPattern<triton::DotOp> {
           configOaccStoreToLocal(forResult, /*publishLoopResult=*/true,
                                  forOpOrig->getResult(iterArgIdx));
         }
+      } else if (mayBeZeroTrip && zeroFillRemoved &&
+                 isSplatZeroConstant(initArgOrig)) {
+        // Local reuse has no OACC alloca to vector-store; clear the local
+        // accumulator with tar_store ops when the loop is skipped.
+        emitZeroTripFill(rewriter, loc, lb, ub, forOp, initArg,
+                         /*useTarStore=*/true);
       }
       LLVM_DEBUG(llvm::dbgs() << "TTDotOpLowering: reusing accumulator buffer "
                                  "for in-place matmul\n");
@@ -3989,8 +4056,9 @@ struct TTDotOpLowering : SharedConversionPattern<triton::DotOp> {
 
       Value accOrig = op.getC();
       bool accHasOneUse = accOrig.hasOneUse();
+      bool zeroFillRemoved = false;
       if (allocOp && accHasOneUse)
-        removeRedundantZeroFill(rewriter, allocOp);
+        zeroFillRemoved = removeRedundantZeroFill(rewriter, allocOp);
 
       // Load from local to oacc
       if (accLoadVal == kAccLoadLocal || accLoadVal == kAccLoadConstant) {
@@ -4003,7 +4071,7 @@ struct TTDotOpLowering : SharedConversionPattern<triton::DotOp> {
         assert(allocOp && "allocOp is null for kAccLoadGlobal path");
         output = createOaccAlloca(rewriter, allocOp, allocaReuseGroupMap,
                                   reuseGroup);
-        if (accHasOneUse) {
+        if (accHasOneUse && zeroFillRemoved) {
           for (auto *user :
                llvm::make_early_inc_range(allocOp.getResult().getUsers())) {
             if (isa<memref::DeallocOp>(user))
@@ -4020,7 +4088,7 @@ struct TTDotOpLowering : SharedConversionPattern<triton::DotOp> {
       } else if (allocOp) {
         output = createOaccAllocaFromType(rewriter, loc, resultMemRefType,
                                           allocaReuseGroupMap, reuseGroup);
-        if (accHasOneUse) {
+        if (accHasOneUse && zeroFillRemoved) {
           for (auto *user :
                llvm::make_early_inc_range(allocOp.getResult().getUsers())) {
             if (isa<memref::DeallocOp>(user))
@@ -4051,8 +4119,9 @@ struct TTDotOpLowering : SharedConversionPattern<triton::DotOp> {
       auto lhsVal = stripUnrealizedConversionCastOp(adaptor.getA());
       auto rhsVal = stripUnrealizedConversionCastOp(adaptor.getB());
       auto biasVal = biasOverride ? biasOverride : adaptor.getC();
-      auto matmulOp = rewriter.create<gcu::MatMulOp>(
-          loc, output, lhsVal, rhsVal, biasVal, useBiasVal);
+      auto matmulOp =
+          rewriter.create<gcu::MatMulOp>(loc, output, lhsVal, rhsVal, biasVal,
+                                         useBiasVal, Value(), Value(), Value());
       if (op->getAttr("inputPrecision") && aElemTy.isF32() && bElemTy.isF32())
         matmulOp->setAttr("inputPrecision", op->getAttr("inputPrecision"));
       if (op->getAttr(kAccReuseCandidate))
@@ -4144,7 +4213,8 @@ struct TTDotOpLowering : SharedConversionPattern<triton::DotOp> {
                                           biasMemRefType, m[0]);
             }
             matmulOp = builder.create<gcu::MatMulOp>(
-                loc, newOut, newLhs, newRhs, newBias, useBiasVal);
+                loc, newOut, newLhs, newRhs, newBias, useBiasVal, Value(),
+                Value(), Value());
             if (op->getAttr("inputPrecision") && aElemTy.isF32() &&
                 bElemTy.isF32())
               matmulOp->setAttr("inputPrecision",
@@ -4942,42 +5012,6 @@ struct TTAtomicCASOpLowering : SharedConversionPattern<triton::AtomicCASOp> {
   }
 };
 
-struct TTInitBarrierOpLowering
-    : public SharedConversionPattern<triton::gcu::InitBarrierOp> {
-  using SharedConversionPattern::SharedConversionPattern;
-
-  LogicalResult
-  matchAndRewrite(triton::gcu::InitBarrierOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    enterTritionOp(rewriter, op.getOperation());
-    if (pTagPool.isExistInMap(op.getOperation())) {
-      pTagPool.releaseMap(op.getOperation());
-    }
-    // rewriter.setInsertionPoint(op.getOperation());
-    auto loc = op.getLoc();
-    auto barrierType =
-        getTypeConverter()->convertType(op.getBarrier().getType());
-    auto newOp = rewriter.create<gcu::AllocBarrierOp>(loc, barrierType);
-    auto barrier = newOp.getResult();
-
-    auto masterWarpId = getMasterThreadId(op.getOperation());
-    auto threadId = rewriter.create<gpu::ThreadIdOp>(loc, gpu::Dimension::x);
-    auto isMasterThread = rewriter.create<arith::CmpIOp>(
-        loc, arith::CmpIPredicate::eq, threadId,
-        rewriter.create<arith::ConstantIndexOp>(loc, masterWarpId));
-    Value count = rewriter.create<arith::ConstantIntOp>(loc, op.getCount(), 32);
-    rewriter.create<scf::IfOp>(
-        loc, isMasterThread, [&](OpBuilder &builder, Location loc) {
-          builder.create<gcu::InitBarrierOp>(loc, barrier, count);
-          builder.create<scf::YieldOp>(loc);
-        });
-    rewriter.create<gpu::BarrierOp>(loc);
-    leaveTritionOp(rewriter, op);
-    rewriter.replaceOp(op, newOp);
-    return success();
-  }
-};
-
 struct TTInitPipelineOpLowering
     : public SharedConversionPattern<triton::gcuws::InitPipelineOp> {
   using SharedConversionPattern::SharedConversionPattern;
@@ -4990,24 +5024,65 @@ struct TTInitPipelineOpLowering
       pTagPool.releaseMap(op.getOperation());
     }
     auto loc = op.getLoc();
+    auto gcuwsPipeAS = op.getPipeline().getType().getAddressSpace().getValue();
+
     auto pipelineType =
         getTypeConverter()->convertType(op.getPipeline().getType());
     auto newOp = rewriter.create<gcu::AllocPipelineOp>(loc, pipelineType);
     auto pipeline = newOp.getResult();
 
-    auto masterWarpId = getMasterThreadId(op.getOperation());
-    auto threadId = rewriter.create<gpu::ThreadIdOp>(loc, gpu::Dimension::x);
-    auto isMasterThread = rewriter.create<arith::CmpIOp>(
-        loc, arith::CmpIPredicate::eq, threadId,
-        rewriter.create<arith::ConstantIndexOp>(loc, masterWarpId));
-    rewriter.create<scf::IfOp>(
-        loc, isMasterThread, [&](OpBuilder &builder, Location loc) {
-          builder.create<gcu::InitPipelineOp>(loc, pipeline);
-          builder.create<scf::YieldOp>(loc);
-        });
-    rewriter.create<gpu::BarrierOp>(loc);
-    leaveTritionOp(rewriter, op);
-    rewriter.replaceOp(op, newOp);
+    if (gcuwsPipeAS == triton::gcuws::AddressSpace::Local) {
+      auto masterWarpId = getMasterThreadId(op.getOperation());
+      auto threadId = rewriter.create<gpu::ThreadIdOp>(loc, gpu::Dimension::x);
+      auto isMasterThread = rewriter.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::eq, threadId,
+          rewriter.create<arith::ConstantIndexOp>(loc, masterWarpId));
+      rewriter.create<scf::IfOp>(
+          loc, isMasterThread, [&](OpBuilder &builder, Location loc) {
+            builder.create<gcu::InitPipelineOp>(loc, pipeline);
+            builder.create<scf::YieldOp>(loc);
+          });
+      mlir::Operation *nextOp = op.getOperation()->getNextNode();
+      if (!llvm::isa_and_nonnull<triton::gcuws::InitPipelineOp>(nextOp)) {
+        rewriter.create<gpu::BarrierOp>(loc);
+      }
+      leaveTritionOp(rewriter, op);
+      rewriter.replaceOp(op, newOp);
+    } else if (gcuwsPipeAS == triton::gcuws::AddressSpace::Workgroup) {
+      auto ctaIdX = rewriter.create<gcu::CTAIdOp>(
+          loc, rewriter.getIndexType(), rewriter.getI32IntegerAttr(0));
+      auto ctaIdY = rewriter.create<gcu::CTAIdOp>(
+          loc, rewriter.getIndexType(), rewriter.getI32IntegerAttr(1));
+      auto zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+      auto isZeroPosX = rewriter.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::eq, ctaIdX, zero);
+      auto isZeroPosY = rewriter.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::eq, ctaIdY, zero);
+
+      auto masterWarpId = getMasterThreadId(op.getOperation());
+      auto threadId = rewriter.create<gpu::ThreadIdOp>(loc, gpu::Dimension::x);
+      auto isMasterThread = rewriter.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::eq, threadId,
+          rewriter.create<arith::ConstantIndexOp>(loc, masterWarpId));
+
+      auto isInitThread =
+          rewriter.create<arith::AndIOp>(loc, isZeroPosX, isZeroPosY);
+      isInitThread =
+          rewriter.create<arith::AndIOp>(loc, isInitThread, isMasterThread);
+
+      rewriter.create<scf::IfOp>(
+          loc, isInitThread, [&](OpBuilder &builder, Location loc) {
+            builder.create<gcu::InitPipelineOp>(loc, pipeline);
+            builder.create<scf::YieldOp>(loc);
+          });
+
+      mlir::Operation *nextOp = op.getOperation()->getNextNode();
+      if (!llvm::isa_and_nonnull<triton::gcuws::InitPipelineOp>(nextOp)) {
+        rewriter.create<gcu::ClusterBarrierOp>(loc);
+      }
+      leaveTritionOp(rewriter, op);
+      rewriter.replaceOp(op, newOp);
+    }
     return success();
   }
 };
@@ -5034,6 +5109,23 @@ struct TTBarrierPipelineOpLowering : public SharedConversionPattern<SrcOp> {
   }
 };
 
+// TLE warp_specialize with an empty default region (only a bare
+// ttg.warp_yield) marks in-place warp reuse: all worker partitions run on the
+// enclosing kernel's own warps, in declaration order from warp 0, instead of
+// allocating extra worker warps.
+static bool isInPlaceWarpReuseOp(triton::gpu::WarpSpecializeOp op) {
+  if (!op->hasAttr("tle.warp_specialize"))
+    return false;
+  Region &defaultRegion = op.getDefaultRegion();
+  if (!defaultRegion.hasOneBlock())
+    return false;
+  Block &block = defaultRegion.front();
+  if (block.empty() || &block.front() != block.getTerminator())
+    return false;
+  auto yield = dyn_cast<triton::gpu::WarpYieldOp>(block.getTerminator());
+  return yield && yield->getNumOperands() == 0 && yield->getNumResults() == 0;
+}
+
 struct TTGWarpSpecializeOpLowering
     : public SharedConversionPattern<triton::gpu::WarpSpecializeOp> {
   using SharedConversionPattern::SharedConversionPattern;
@@ -5049,34 +5141,56 @@ struct TTGWarpSpecializeOpLowering
     for (auto t : op.getResultTypes())
       resultTypes.push_back(getTypeConverter()->convertType(t));
 
-    const int32_t defaultNumWarps = op->hasAttr("tle.warp_specialize")
-                                        ? triton::gpu::lookupNumWarps(op)
-                                        : 1;
-
+    const bool inPlaceReuse = isInPlaceWarpReuseOp(op);
+    int32_t defaultNumWarps = 1;
     int32_t defaultStartId = 0;
-    // TLE WS: compute (dot/consumer) partitions must occupy lower warp_ids
-    // (starting from 0), DTE (load/producer) partitions get higher warp_ids.
-    // By convention, DTE partitions use 1 warp, compute partitions use >1.
-    // AllocateWarpGroups sets partitionStartId accordingly:
-    // - Compute-default (defaultNumWarps >= totalPartitionWarps):
-    //   partitions (DTE) start at defaultNumWarps, default (compute) at 0.
-    // - DTE-default (defaultNumWarps < totalPartitionWarps):
-    //   partitions (compute) start at 0, default (DTE) after all partitions.
-    // Here we derive defaultStartId from the partitionStartId set by
-    // AllocateWarpGroups.
-    if (std::optional<ArrayRef<int32_t>> startIds = op.getWarpGroupStartIds()) {
-      if (op->hasAttr("tle.warp_specialize")) {
-        int32_t partitionStartId = startIds->front();
-        if (partitionStartId == 0) {
-          // Partitions (compute) are at warp 0; default (DTE) placed after.
-          defaultStartId = partitionStartId + op.getTotalPartitionWarps();
-        }
-        // else: default (compute) is at warp 0; partitions (DTE) start at
-        // defaultNumWarps. defaultStartId remains 0.
+    if (inPlaceReuse) {
+      const int32_t numWarps = triton::gpu::lookupNumWarps(op);
+      const int32_t totalPartitionWarps = op.getTotalPartitionWarps();
+      if (totalPartitionWarps < numWarps) {
+        // Partitions use the low warps; the remaining high warps execute the
+        // empty default region (no work) and fall through.
+        defaultStartId = totalPartitionWarps;
+        defaultNumWarps = numWarps - totalPartitionWarps;
       } else {
-        ArrayRef<int32_t> pnw = op.getPartitionNumWarps();
-        for (unsigned i = 0; i < startIds->size(); ++i)
-          defaultStartId = std::max(defaultStartId, (*startIds)[i] + pnw[i]);
+        // All kernel warps belong to partitions. GCU's WarpSpecializeOp /
+        // WarpSpecializeToSCF require a positive default range, so place a
+        // dead one-warp range after the partitions (never matched by a real
+        // sub-thread; it lowers to a dead scf.if).
+        defaultStartId = totalPartitionWarps;
+        defaultNumWarps = 1;
+      }
+    } else {
+      defaultNumWarps = op->hasAttr("tle.warp_specialize")
+                            ? triton::gpu::lookupNumWarps(op)
+                            : 1;
+      if (std::optional<ArrayRef<int32_t>> startIds =
+              op.getWarpGroupStartIds()) {
+        // TLE WS: compute (dot/consumer) partitions must occupy lower warp_ids
+        // (starting from 0), DTE (load/producer) partitions get higher
+        // warp_ids. By convention, DTE partitions use 1 warp, compute
+        // partitions use >1. AllocateWarpGroups sets partitionStartId
+        // accordingly:
+        // - Compute-default (defaultNumWarps >= totalPartitionWarps):
+        //   partitions (DTE) start at defaultNumWarps, default (compute) at 0.
+        // - DTE-default (defaultNumWarps < totalPartitionWarps):
+        //   partitions (compute) start at 0, default (DTE) after all
+        //   partitions.
+        // Here we derive defaultStartId from the partitionStartId set by
+        // AllocateWarpGroups.
+        if (op->hasAttr("tle.warp_specialize")) {
+          int32_t partitionStartId = startIds->front();
+          if (partitionStartId == 0) {
+            // Partitions (compute) are at warp 0; default (DTE) placed after.
+            defaultStartId = partitionStartId + op.getTotalPartitionWarps();
+          }
+          // else: default (compute) is at warp 0; partitions (DTE) start at
+          // defaultNumWarps. defaultStartId remains 0.
+        } else {
+          ArrayRef<int32_t> pnw = op.getPartitionNumWarps();
+          for (unsigned i = 0; i < startIds->size(); ++i)
+            defaultStartId = std::max(defaultStartId, (*startIds)[i] + pnw[i]);
+        }
       }
     }
 #if TRITON_VERSION >= 37
@@ -5328,22 +5442,37 @@ void ConvertTritonToGCUPass::runOnOperation() {
   });
   assert(entryFunc && "entry function not found");
 
-  // Scan triton IR for triton_gcu.remote_memdesc to detect cross-CTA sharing.
-  // (tle.remote_pointers has already been lowered to remote_memdesc by
-  // TleToTritonGCUPass which runs before this pass.)
   bool hasCrossCTAShare = false;
-  moduleOp.walk([&](triton::gcu::RemoteMemDescOp) {
-    hasCrossCTAShare = true;
-    return WalkResult::interrupt();
+  moduleOp.walk([&](Operation *op) {
+    if (isa<triton::gcu::RemoteMemDescOp>(op)) {
+      hasCrossCTAShare = true;
+      return WalkResult::interrupt();
+    }
+    auto share = op->getAttrOfType<BoolAttr>("ttg.local_alloc.mesh_share");
+    if (share && share.getValue()) {
+      hasCrossCTAShare = true;
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
   });
 
   // Private tag pool
   int numWarps = triton::gcu::getTotalNumWarps(moduleOp);
   bool useAsyncSharedTag = false;
-  // `single_kernel_slot` opts the kernel into the full tag pool up front; the
-  // walk below can still set this, but never needs to clear it.
   bool useAllTags = single_kernel_slot;
+  // Total shared-tag slots the pipelined DTE copies will reserve (one per stage
+  // each); the fixed-size pool must be sized to hold them all. Replicas of one
+  // logical copy share a run via their unique id, so count each id once.
   moduleOp.walk([&](triton::gcu::CopyGlobalToLocalOp copyOp) {
+    if (Value pipe = copyOp.getPipeline()) {
+      if (cast<triton::gcuws::PipelineType>(pipe.getType())
+              .getAddressSpace()
+              .getValue() == triton::gcuws::AddressSpace::Workgroup) {
+        useAsyncSharedTag = true;
+        useAllTags = true;
+        return WalkResult::interrupt();
+      }
+    }
     auto asyncAttr =
         llvm::cast_if_present<BoolAttr>(copyOp->getAttr(kLoadAsync));
     if (asyncAttr && asyncAttr.getValue()) {
@@ -5461,17 +5590,24 @@ void ConvertTritonToGCUPass::runOnOperation() {
   converter.addConversion([&](triton::gpu::AsyncTokenType tokenType) {
     return IntegerType::get(tokenType.getContext(), 32);
   });
-  converter.addConversion([&](triton::gcu::BarrierType barrierType) {
-    return gcu::BarrierType::get(
-        barrierType.getContext(),
-        gcu::AddressSpaceAttr::get(ctx, gcu::AddressSpace::Workgroup));
-  });
   converter.addConversion([&](triton::gcuws::PipelineType pipelineType) {
+    auto gcuwsPipeAS = pipelineType.getAddressSpace().getValue();
+    gcu::AddressSpace space;
+    switch (gcuwsPipeAS) {
+    case triton::gcuws::AddressSpace::Workgroup:
+      space = gcu::AddressSpace::Workgroup;
+      break;
+    case triton::gcuws::AddressSpace::Local:
+      space = gcu::AddressSpace::Local;
+      break;
+    default:
+      space = gcu::AddressSpace::Local;
+      break;
+    }
     return gcu::PipelineType::get(
         pipelineType.getContext(), pipelineType.getStageCount(),
         pipelineType.getProducerCount(), pipelineType.getConsumerCount(),
-        gcu::AddressSpaceAttr::get(ctx, gcu::AddressSpace::Workgroup),
-        pipelineType.getInnerBarrier());
+        gcu::AddressSpaceAttr::get(ctx, space), pipelineType.getInnerBarrier());
   });
   ConversionTarget target(getContext());
 
@@ -5500,6 +5636,8 @@ void ConvertTritonToGCUPass::runOnOperation() {
 #endif
   mlir::triton::populateTleOpToGCUPatterns(
       converter, patterns, target, userAnalysis, replaced2Origin, pTagPool);
+  mlir::triton::populateTLEFlagCxDistributeOpToGCUPatterns(
+      converter, patterns, target, userAnalysis, replaced2Origin, pTagPool);
 
   patterns.add<
       TTFuncOpLowering, TTReturnOpLowering, TTCallOpLowering,
@@ -5522,11 +5660,7 @@ void ConvertTritonToGCUPass::runOnOperation() {
       TTJoinOpLowering, GCUMatmulLowering, TTUnsplatOpLowering,
       TTGAssertOpLowering, TTTransOpLowering, TTGConvertLayoutOpLowering,
       GCULoadOpLowering, TTAtomicRMWOpLowering, TTAtomicCASOpLowering,
-      TTInitBarrierOpLowering, TTInitPipelineOpLowering,
-      TTBarrierPipelineOpLowering<triton::gcu::WaitBarrierOp,
-                                  gcu::WaitBarrierOp>,
-      TTBarrierPipelineOpLowering<triton::gcu::ArriveBarrierOp,
-                                  gcu::ArriveBarrierOp>,
+      TTInitPipelineOpLowering,
       TTBarrierPipelineOpLowering<triton::gcuws::DestroyPipelineOp,
                                   gcu::DeallocPipelineOp>,
       TTBarrierPipelineOpLowering<triton::gcuws::ProducerAcquireOp,
@@ -5575,16 +5709,12 @@ void ConvertTritonToGCUPass::runOnOperation() {
       mlir::triton::gcu::LoadOp, mlir::triton::gcu::StoreOp,
       mlir::triton::gcu::HistogramOp, mlir::triton::gcu::CopyGlobalToLocalOp,
       mlir::triton::gcu::GatherGlobalToLocalOp,
-      mlir::triton::gcu::InitBarrierOp, mlir::triton::gcu::WaitBarrierOp,
-      mlir::triton::gcu::ArriveBarrierOp, mlir::triton::gcu::SliceFromLocalOp,
+      mlir::triton::gcu::SliceFromLocalOp,
       mlir::triton::gcu::DesliceToLocalOp>();
-  target.addDynamicallyLegalOp(OperationName("tle.extract_tile", &getContext()),
-                               [](Operation *) { return false; });
-  target.addDynamicallyLegalOp(OperationName("tle.insert_tile", &getContext()),
-                               [](Operation *) { return false; });
-  target.addDynamicallyLegalOp(
-      OperationName("tle.exclusive_cumsum", &getContext()),
-      [](Operation *) { return false; });
+  target.addIllegalOp(OperationName("tle.extract_tile", &getContext()));
+  target.addIllegalOp(OperationName("tle.insert_tile", &getContext()));
+  target.addIllegalOp(OperationName("tle.exclusive_cumsum", &getContext()));
+  target.addIllegalOp(OperationName("tle.memdesc_alias", &getContext()));
   target.addDynamicallyLegalDialect<arith::ArithDialect, math::MathDialect,
                                     scf::SCFDialect, tensor::TensorDialect>(
       [](Operation *op) {

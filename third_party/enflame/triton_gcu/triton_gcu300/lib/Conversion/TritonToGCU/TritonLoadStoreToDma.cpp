@@ -30,10 +30,11 @@
 #include "Dialect/TritonGCU/IR/TritonGCUTypes.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/MemRef/IR/MemRef.h"
-// todo_AT gpu moduleop
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Support/LogicalResult.h"
@@ -68,8 +69,472 @@ struct ConvertTritonLoadStoreToDmaPass
 
   void getDependentDialects(DialectRegistry &registry) const override {
     registry
-        .insert<arith::ArithDialect, memref::MemRefDialect,
+        .insert<arith::ArithDialect, memref::MemRefDialect, scf::SCFDialect,
                 triton::TritonDialect, mlir::triton::gcu::TritonGCUDialect>();
+  }
+};
+
+// Contiguous row-gather → DTE fold
+struct ContiguousRowGather {
+  struct Match {
+    triton::AddPtrOp gatherPtr;
+    triton::StoreOp store;
+    triton::LoadOp gatherLoad, rowLoad;
+    Value srcPtr, dstBase, idxPtr, idxRowBase, dstRowBase, cols, bound;
+    IntegerAttr srcStride, dstStride;
+    int64_t nRows = 0, width = 0;
+  };
+
+  static FailureOr<Match> match(triton::AddPtrOp gatherPtr);
+  static void rewrite(Match &m, PatternRewriter &rewriter);
+
+private:
+  struct TilePtr {
+    Value base;
+    Value rowTerm;
+    IntegerAttr stride;
+    Value cols;
+    int64_t nRows = 0, width = 0;
+  };
+
+  static FailureOr<Value> matchRowOff(Value v, int64_t n);
+  static FailureOr<std::pair<IntegerAttr, Value>> matchStrideMul(Value offset);
+  static FailureOr<TilePtr> matchTilePtr(Value ptr, int64_t expectRows = -1,
+                                         int64_t expectWidth = -1);
+  static FailureOr<Value> matchPrefixBound(Value mask, int64_t nRows);
+  static FailureOr<Value> matchRowBase(Value rowTerm, int64_t nRows);
+  static FailureOr<std::pair<Value, Value>> matchIdxPtr(triton::LoadOp rowLoad,
+                                                        int64_t nRows);
+  static triton::LoadOp uniqueLoad(Value ptr);
+  static triton::StoreOp uniqueStoreOf(triton::LoadOp load);
+  static FailureOr<Value> mergeBounds(ArrayRef<FailureOr<Value>> bounds);
+
+  static Value buildRowPtr(OpBuilder &b, Location loc, RankedTensorType ty,
+                           Value base, Value cols);
+  static void eraseDeadChain(PatternRewriter &rewriter, Value v);
+  static void eraseOpAndDeadOperands(PatternRewriter &rewriter, Operation *op);
+  static void emitRow(OpBuilder &ob, Location loc, Match &m, Value absIdx,
+                      Value absDst, Value cols, RankedTensorType rowPtrTy,
+                      RankedTensorType dstRowPtrTy, Value srcStride,
+                      Value dstStride);
+};
+
+FailureOr<Value> ContiguousRowGather::matchRowOff(Value v, int64_t n) {
+  auto isRange = [&](Value x) {
+    Value r = gcu::getMakeRangeOrNull(x);
+    if (!r)
+      return false;
+    auto mr = r.getDefiningOp<triton::MakeRangeOp>();
+    return mr && mr.getStartAttr().getInt() == 0 &&
+           static_cast<int64_t>(mr.getEndAttr().getInt()) == n;
+  };
+  v = gcu::stripLayoutCasts(v);
+  if (isRange(v))
+    return Value{};
+  auto add = v.getDefiningOp<arith::AddIOp>();
+  if (!add)
+    return failure();
+  Value a = gcu::stripLayoutCasts(add.getLhs()),
+        b = gcu::stripLayoutCasts(add.getRhs());
+  Value side = isRange(a) ? b : (isRange(b) ? a : Value{});
+  auto splat =
+      side ? gcu::stripLayoutCasts(side).getDefiningOp<triton::SplatOp>()
+           : nullptr;
+  if (!splat || isa<RankedTensorType>(splat.getSrc().getType()))
+    return failure();
+  return splat.getSrc();
+}
+
+FailureOr<std::pair<IntegerAttr, Value>>
+ContiguousRowGather::matchStrideMul(Value offset) {
+  auto mul = offset.getDefiningOp<arith::MulIOp>();
+  if (!mul)
+    return failure();
+  IntegerAttr stride = gcu::getConstInt(mul.getLhs());
+  Value row = mul.getRhs();
+  if (!stride) {
+    stride = gcu::getConstInt(mul.getRhs());
+    row = mul.getLhs();
+  }
+  if (!stride)
+    return failure();
+  return std::pair<IntegerAttr, Value>{stride, gcu::stripLayoutCasts(row)};
+}
+
+// match base[rows, None] * stride + cols[None, :] kernel pattern
+FailureOr<ContiguousRowGather::TilePtr>
+ContiguousRowGather::matchTilePtr(Value ptr, int64_t expectRows,
+                                  int64_t expectWidth) {
+  auto outer = ptr.getDefiningOp<triton::AddPtrOp>();
+  Value cols = outer ? gcu::getMakeRangeOrNull(outer.getOffset()) : Value{};
+  auto outTy = outer ? dyn_cast<RankedTensorType>(outer.getType()) : nullptr;
+  if (!outer || !cols || !outTy || outTy.getRank() != 2 ||
+      outTy.getShape()[0] < 1 || outTy.getShape()[1] < 1)
+    return failure();
+  int64_t nRows = outTy.getShape()[0], width = outTy.getShape()[1];
+  if ((expectRows >= 0 && nRows != expectRows) ||
+      (expectWidth >= 0 && width != expectWidth))
+    return failure();
+
+  Value inner = outer.getPtr();
+  if (auto b = inner.getDefiningOp<triton::BroadcastOp>()) {
+    auto baseTy = dyn_cast<RankedTensorType>(b.getSrc().getType());
+    if (!baseTy || baseTy.getRank() != 2 || baseTy.getShape()[1] != 1 ||
+        baseTy.getShape()[0] != nRows)
+      return failure();
+    inner = b.getSrc();
+  } else if (nRows == 1) {
+    auto s = inner.getDefiningOp<triton::SplatOp>();
+    if (!s || !isa<triton::PointerType>(s.getSrc().getType()))
+      return failure();
+    inner = s.getSrc();
+  } else {
+    return failure();
+  }
+
+  if (nRows == 1 && isa<triton::PointerType>(inner.getType()) &&
+      !inner.getDefiningOp<triton::AddPtrOp>()) {
+    auto stride =
+        IntegerAttr::get(IntegerType::get(ptr.getContext(), 32), /*value=*/1);
+    return TilePtr{inner, /*rowTerm=*/Value{}, stride, cols, nRows, width};
+  }
+
+  auto baseAdd = inner.getDefiningOp<triton::AddPtrOp>();
+  if (!baseAdd)
+    return failure();
+  Value base = gcu::getScalarPtr(baseAdd.getPtr());
+  auto scaled = matchStrideMul(baseAdd.getOffset());
+  if (!isa<triton::PointerType>(base.getType()) || failed(scaled))
+    return failure();
+  return TilePtr{base, scaled->second, scaled->first, cols, nRows, width};
+}
+
+FailureOr<Value> ContiguousRowGather::matchPrefixBound(Value mask,
+                                                       int64_t nRows) {
+  if (!mask)
+    return Value();
+  Value m = gcu::peelThroughSplat(mask);
+  if (auto ia = gcu::getConstInt(m))
+    return ia.getInt() ? Value() : FailureOr<Value>(failure());
+  auto cmp = m.getDefiningOp<arith::CmpIOp>();
+  if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt)
+    return failure();
+  if (!isa<RankedTensorType>(cmp.getResult().getType())) {
+    if (nRows != 1)
+      return failure();
+    return cmp.getRhs();
+  }
+  if (failed(matchRowOff(gcu::stripLayoutCasts(cmp.getLhs()), nRows)))
+    return failure();
+  auto splat =
+      gcu::stripLayoutCasts(cmp.getRhs()).getDefiningOp<triton::SplatOp>();
+  if (!splat || isa<RankedTensorType>(splat.getSrc().getType()))
+    return failure();
+  return splat.getSrc();
+}
+
+FailureOr<Value> ContiguousRowGather::matchRowBase(Value rowTerm,
+                                                   int64_t nRows) {
+  if (!rowTerm) {
+    if (nRows == 1)
+      return Value();
+    return failure();
+  }
+  auto ty = dyn_cast<RankedTensorType>(rowTerm.getType());
+  if (!ty || ty.getRank() != 1 || ty.getShape()[0] != nRows)
+    return failure();
+  return matchRowOff(rowTerm, nRows);
+}
+
+FailureOr<std::pair<Value, Value>>
+ContiguousRowGather::matchIdxPtr(triton::LoadOp rowLoad, int64_t nRows) {
+  Value ptrTensor = rowLoad.getPtr();
+  Value idxPtr = gcu::getScalarPtr(ptrTensor);
+  Value idxOff;
+  if (auto ap = ptrTensor.getDefiningOp<triton::AddPtrOp>()) {
+    if (!isa<triton::PointerType>(idxPtr.getType()))
+      idxPtr = gcu::getScalarPtr(ap.getPtr());
+    idxOff = ap.getOffset();
+  }
+  if (!isa<triton::PointerType>(idxPtr.getType()))
+    return failure();
+  if (!idxOff)
+    return std::pair<Value, Value>{idxPtr, Value{}};
+  auto base = matchRowOff(idxOff, nRows);
+  if (failed(base))
+    return failure();
+  return std::pair<Value, Value>{idxPtr, *base};
+}
+
+triton::LoadOp ContiguousRowGather::uniqueLoad(Value ptr) {
+  triton::LoadOp found;
+  auto take = [&](Operation *u) {
+    auto load = dyn_cast<triton::LoadOp>(u);
+    if (!load)
+      return true;
+    if (found)
+      return false;
+    found = load;
+    return true;
+  };
+  for (Operation *u : ptr.getUsers()) {
+    if (auto cvt = dyn_cast<triton::gpu::ConvertLayoutOp>(u)) {
+      for (Operation *u2 : cvt.getResult().getUsers())
+        if (!take(u2))
+          return {};
+    } else if (!take(u)) {
+      return {};
+    }
+  }
+  return found;
+}
+
+triton::StoreOp ContiguousRowGather::uniqueStoreOf(triton::LoadOp load) {
+  if (!load->hasOneUse())
+    return {};
+  Operation *u = *load->user_begin();
+  Value stored = load.getResult();
+  if (auto cvt = dyn_cast<triton::gpu::ConvertLayoutOp>(u)) {
+    if (!cvt->hasOneUse())
+      return {};
+    stored = cvt.getResult();
+    u = *cvt->user_begin();
+  }
+  auto store = dyn_cast<triton::StoreOp>(u);
+  if (!store || store.getValue() != stored)
+    return {};
+  return store;
+}
+
+FailureOr<Value>
+ContiguousRowGather::mergeBounds(ArrayRef<FailureOr<Value>> bounds) {
+  Value merged;
+  for (const FailureOr<Value> &bound : bounds) {
+    if (failed(bound))
+      return failure();
+    Value cur = *bound;
+    if (!cur)
+      continue;
+    if (!merged)
+      merged = cur;
+    else if (merged != cur)
+      return failure();
+  }
+  return merged;
+}
+
+void ContiguousRowGather::eraseDeadChain(PatternRewriter &rewriter, Value v) {
+  Operation *op = v.getDefiningOp();
+  if (!op || !op->use_empty())
+    return;
+  SmallVector<Value> operands(op->getOperands());
+  rewriter.eraseOp(op);
+  for (Value o : operands)
+    eraseDeadChain(rewriter, o);
+}
+
+void ContiguousRowGather::eraseOpAndDeadOperands(PatternRewriter &rewriter,
+                                                 Operation *op) {
+  SmallVector<Value> operands(op->getOperands());
+  rewriter.eraseOp(op);
+  for (Value o : operands)
+    eraseDeadChain(rewriter, o);
+}
+
+Value ContiguousRowGather::buildRowPtr(OpBuilder &b, Location loc,
+                                       RankedTensorType ty, Value base,
+                                       Value cols) {
+  return b.create<triton::AddPtrOp>(
+      loc, ty, b.create<triton::SplatOp>(loc, ty, base), cols);
+}
+
+FailureOr<ContiguousRowGather::Match>
+ContiguousRowGather::match(triton::AddPtrOp gatherPtr) {
+  auto g = matchTilePtr(gatherPtr.getResult());
+  if (failed(g) || !g->rowTerm)
+    return failure();
+  auto rowLoad = g->rowTerm.getDefiningOp<triton::LoadOp>();
+  auto rowTy = dyn_cast<RankedTensorType>(g->rowTerm.getType());
+  if (!rowLoad || triton_gcu::compat::hasBlockPointerBounds(rowLoad) ||
+      !rowTy || rowTy.getRank() != 1 || rowTy.getShape()[0] != g->nRows)
+    return failure();
+
+  auto gatherLoad = uniqueLoad(gatherPtr.getResult());
+  if (!gatherLoad || triton_gcu::compat::hasBlockPointerBounds(gatherLoad))
+    return failure();
+  auto store = uniqueStoreOf(gatherLoad);
+  if (!store || triton_gcu::compat::hasBlockPointerBounds(store))
+    return failure();
+
+  // Skipping a masked row must leave dst unchanged, that requires a store mask
+  if ((rowLoad.getMask() || gatherLoad.getMask()) && !store.getMask())
+    return failure();
+
+  auto d = matchTilePtr(store.getPtr(), g->nRows, g->width);
+  if (failed(d))
+    return failure();
+  auto dstRow = matchRowBase(d->rowTerm, g->nRows);
+  auto idx = matchIdxPtr(rowLoad, g->nRows);
+  if (failed(dstRow) || failed(idx))
+    return failure();
+
+  auto bound = mergeBounds({matchPrefixBound(rowLoad.getMask(), g->nRows),
+                            matchPrefixBound(gatherLoad.getMask(), g->nRows),
+                            matchPrefixBound(store.getMask(), g->nRows)});
+  if (failed(bound))
+    return failure();
+
+  // narrow rows stay on gather_load, DTE setup dominates below this size.
+  int64_t rowBytes =
+      g->width *
+      cast<RankedTensorType>(gatherLoad.getType()).getElementTypeBitWidth() / 8;
+  if (rowBytes < 128)
+    return failure();
+
+  Match m;
+  m.gatherPtr = gatherPtr;
+  m.store = store;
+  m.gatherLoad = gatherLoad;
+  m.rowLoad = rowLoad;
+  m.srcPtr = g->base;
+  m.dstBase = d->base;
+  m.idxPtr = idx->first;
+  m.idxRowBase = idx->second;
+  m.dstRowBase = *dstRow;
+  m.cols = d->cols;
+  m.bound = *bound;
+  m.srcStride = g->stride;
+  m.dstStride = d->stride;
+  m.nRows = g->nRows;
+  m.width = g->width;
+  return m;
+}
+
+void ContiguousRowGather::emitRow(OpBuilder &ob, Location loc, Match &m,
+                                  Value absIdx, Value absDst, Value cols,
+                                  RankedTensorType rowPtrTy,
+                                  RankedTensorType dstRowPtrTy, Value srcStride,
+                                  Value dstStride) {
+  auto srcTy = cast<triton::PointerType>(m.srcPtr.getType());
+  auto dstTy = cast<triton::PointerType>(m.dstBase.getType());
+  Value row =
+      ob.create<triton::LoadOp>(loc,
+                                ob.create<triton::AddPtrOp>(
+                                    loc, m.idxPtr.getType(), m.idxPtr, absIdx),
+                                m.rowLoad.getCache(), m.rowLoad.getEvict(),
+                                m.rowLoad.getIsVolatile())
+          .getResult();
+  Value srcBase = ob.create<triton::AddPtrOp>(
+      loc, srcTy, m.srcPtr, ob.create<arith::MulIOp>(loc, row, srcStride));
+  Value data = ob.create<triton::LoadOp>(
+      loc, buildRowPtr(ob, loc, rowPtrTy, srcBase, cols), Value{}, Value{},
+      m.gatherLoad.getCache(), m.gatherLoad.getEvict(),
+      m.gatherLoad.getIsVolatile());
+  Value dstRow = ob.create<triton::AddPtrOp>(
+      loc, dstTy, m.dstBase, ob.create<arith::MulIOp>(loc, absDst, dstStride));
+  ob.create<triton::StoreOp>(
+      loc, buildRowPtr(ob, loc, dstRowPtrTy, dstRow, cols), data, Value{},
+      m.store.getCache(), m.store.getEvict());
+}
+
+void ContiguousRowGather::rewrite(Match &m, PatternRewriter &rewriter) {
+  Location loc = m.store.getLoc();
+  auto srcTy = cast<triton::PointerType>(m.srcPtr.getType());
+  auto dstTy = cast<triton::PointerType>(m.dstBase.getType());
+
+  Attribute enc1d;
+  if (auto ty = dyn_cast<RankedTensorType>(m.gatherLoad.getType()))
+    if (auto enc = dyn_cast_or_null<triton::gpu::DistributedEncodingTrait>(
+            ty.getEncoding()))
+      enc1d =
+          triton::gpu::SliceEncodingAttr::get(rewriter.getContext(), 0, enc);
+  auto mk1d = [&](Type elem) {
+    return enc1d ? RankedTensorType::get({m.width}, elem, enc1d)
+                 : RankedTensorType::get({m.width}, elem);
+  };
+  auto rowPtrTy = mk1d(srcTy), dstRowPtrTy = mk1d(dstTy);
+  Value cols = m.cols;
+  auto colsTy = mk1d(cast<RankedTensorType>(cols.getType()).getElementType());
+  if (cols.getType() != colsTy)
+    cols = rewriter.create<triton::MakeRangeOp>(loc, colsTy, 0,
+                                                static_cast<int32_t>(m.width));
+
+  Value srcStride = rewriter.create<arith::ConstantOp>(loc, m.srcStride);
+  Value dstStride = rewriter.create<arith::ConstantOp>(loc, m.dstStride);
+  Type idxTy = cast<triton::PointerType>(m.idxPtr.getType()).getPointeeType();
+  auto castTo = [&](Value v) -> Value {
+    return !v || v.getType() == idxTy
+               ? v
+               : rewriter.create<arith::IndexCastOp>(loc, idxTy, v);
+  };
+  Value idxBase = castTo(m.idxRowBase);
+  Value dstOff = castTo(m.dstRowBase);
+  Value bound = castTo(m.bound);
+
+  auto emitGuarded = [&](OpBuilder &b, Location loc, Value absIdx,
+                         Value absDst) {
+    auto doEmit = [&](OpBuilder &ob, Location loc) {
+      emitRow(ob, loc, m, absIdx, absDst, cols, rowPtrTy, dstRowPtrTy,
+              srcStride, dstStride);
+    };
+    if (!bound) {
+      doEmit(b, loc);
+      return;
+    }
+    b.create<scf::IfOp>(
+        loc,
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, absDst, bound),
+        [&](OpBuilder &ob, Location loc) {
+          doEmit(ob, loc);
+          ob.create<scf::YieldOp>(loc);
+        });
+  };
+
+  auto addBase = [&](OpBuilder &b, Location loc, Value base, Value i) -> Value {
+    return base ? Value(b.create<arith::AddIOp>(loc, base, i)) : i;
+  };
+
+  if (m.nRows == 1) {
+    Value zero =
+        rewriter.create<arith::ConstantOp>(loc, rewriter.getZeroAttr(idxTy));
+    emitGuarded(rewriter, loc, idxBase ? idxBase : zero,
+                dstOff ? dstOff : zero);
+  } else {
+    rewriter.create<scf::ForOp>(
+        loc, rewriter.create<arith::ConstantIndexOp>(loc, 0),
+        rewriter.create<arith::ConstantIndexOp>(loc, m.nRows),
+        rewriter.create<arith::ConstantIndexOp>(loc, 1), ValueRange{},
+        [&](OpBuilder &b, Location loc, Value iv, ValueRange) {
+          Value i = b.create<arith::IndexCastOp>(loc, idxTy, iv);
+          emitGuarded(b, loc, addBase(b, loc, idxBase, i),
+                      addBase(b, loc, dstOff, i));
+          b.create<scf::YieldOp>(loc);
+        });
+  }
+
+  rewriter.eraseOp(m.store);
+  for (Operation *u : llvm::make_early_inc_range(m.gatherLoad->getUsers()))
+    if (u->use_empty())
+      rewriter.eraseOp(u);
+  rewriter.eraseOp(m.gatherLoad);
+  for (Operation *u :
+       llvm::make_early_inc_range(m.gatherPtr.getResult().getUsers()))
+    if (u->use_empty())
+      rewriter.eraseOp(u);
+  eraseOpAndDeadOperands(rewriter, m.gatherPtr);
+  if (m.rowLoad->use_empty())
+    eraseOpAndDeadOperands(rewriter, m.rowLoad);
+}
+
+struct FoldContiguousRowToDma : public OpRewritePattern<triton::AddPtrOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(triton::AddPtrOp op,
+                                PatternRewriter &rewriter) const override {
+    auto m = ContiguousRowGather::match(op);
+    if (failed(m))
+      return failure();
+    ContiguousRowGather::rewrite(*m, rewriter);
+    return success();
   }
 };
 
@@ -826,6 +1291,13 @@ void ConvertTritonLoadStoreToDmaPass::runOnOperation() {
 
   auto *ctx = &getContext();
   auto op = getOperation();
+
+  RewritePatternSet foldPatterns(ctx);
+  foldPatterns.add<FoldContiguousRowToDma>(ctx);
+  if (applyPatternsGreedily(op, std::move(foldPatterns)).failed()) {
+    signalPassFailure();
+    return;
+  }
 
   // 1. collect load/store ops
   auto moduleOp = op->getParentOfType<ModuleOp>();

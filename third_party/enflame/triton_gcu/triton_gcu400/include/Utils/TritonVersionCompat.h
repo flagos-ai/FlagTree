@@ -18,6 +18,7 @@
 #define KURAMA_TRITON_VERSION_COMPAT_H
 
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/Support/ErrorHandling.h"
 #include <utility>
@@ -137,6 +138,29 @@ inline mlir::OperandRange getPartitionsExplicitCaptures(
   return partOp.getExplicitCaptures();
 #else
   return partOp.getParentOp().getExplicitCaptures();
+#endif
+}
+
+// Wrapper for the block-pointer-only boundaryCheck / padding guards on
+// triton::LoadOp / StoreOp. Triton 3.8 removed both from tt.load / tt.store:
+// boundaryCheck is always empty and padding is lowered to mask / other by the
+// frontend, which the caller handles via its own mask analysis. Returning false
+// on 3.8 keeps the DTE row-gather rewrite enabled instead of skipping it.
+inline bool hasBlockPointerBounds(mlir::triton::LoadOp op) {
+#if TRITON_VERSION < 38
+  return !op.getBoundaryCheck().empty() || op.getPaddingAttr();
+#else
+  (void)op;
+  return false;
+#endif
+}
+
+inline bool hasBlockPointerBounds(mlir::triton::StoreOp op) {
+#if TRITON_VERSION < 38
+  return !op.getBoundaryCheck().empty();
+#else
+  (void)op;
+  return false;
 #endif
 }
 

@@ -530,11 +530,6 @@ public:
     MLIRContext *context = &getContext();
     mlir::gpu::GPUModuleOp m = getOperation();
 
-    m.walk([&](DotOp) {
-      m->setAttr(kGcuSinkImplicitDef, UnitAttr::get(context));
-      return WalkResult::interrupt();
-    });
-
     mlir::RewritePatternSet patterns(context);
     patterns.add<BlockedToMMA>(context);
     if (applyPatternsGreedily(m, std::move(patterns)).failed()) {

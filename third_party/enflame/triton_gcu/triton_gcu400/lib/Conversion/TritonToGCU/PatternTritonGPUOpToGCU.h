@@ -95,6 +95,12 @@ void populateTleOpToGCUPatterns(
     std::map<Operation *, Operation *> &replaced2Origin,
     triton::gcu::DTETagPool &pTagPool);
 
+void populateTLEFlagCxDistributeOpToGCUPatterns(
+    const TypeConverter &converter, RewritePatternSet &patterns,
+    ConversionTarget &target, gcu::FirstLastUserAnalysis &userAnalysis,
+    std::map<Operation *, Operation *> &replaced2Origin,
+    triton::gcu::DTETagPool &pTagPool);
+
 } // namespace triton
 } // namespace mlir
 
