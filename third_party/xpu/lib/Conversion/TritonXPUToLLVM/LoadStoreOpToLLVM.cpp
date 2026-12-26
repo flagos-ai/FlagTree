@@ -931,10 +931,8 @@ struct LoadStoreConversionBase {
                        : mul(sdiv(sub(bankOffset, rowOffset), rowLen), rowLen);
     Value realTailLen =
         sub(rowLen, sub(bankOffset, add(blockOffset, rowOffset)));
-    Value realTailBytes = mul(realTailLen, elemBytes);
-    Value rowBytes = mul(rowLen, elemBytes);
     Value rowHeadLen = sub(rowLen, realTailLen);
-    Value rowHeadBytes = sub(rowBytes, realTailBytes);
+    Value rowHeadBytes = mul(rowHeadLen, elemBytes);
     Value realRemainLen = sub(sub(bufLen, realTailLen), i32_val(1));
     Value rowNum = sdiv(realRemainLen, rowLen);
 
@@ -950,7 +948,7 @@ struct LoadStoreConversionBase {
     // 1.  GM2LM Tail Data
     rewriter.setInsertionPointToEnd(oldBlock);
     Value tailLen = realTailLen;
-    if (llLen) {
+    if (llLen && memCpyType != MemCpyType::LM2GM) {
       auto llLens = unpackLLElements(loc, llLen, rewriter);
       if (llLens[0].getType().isInteger(64)) {
         tailLen = smin(realTailLen, trunc(i32_ty, llLens[0]));
@@ -958,9 +956,39 @@ struct LoadStoreConversionBase {
         tailLen = smin(realTailLen, llLens[0]);
       }
     }
-    Value tailBytes = mul(tailLen, elemBytes);
-    createMemOp(rewriter, ctx, loc, bankPtr, lmPtr, offsetBytes, tailBytes,
-                memCpyType);
+    // A padded LM->GM tile can end before any of its row segments.
+    // Bound each segment separately and branch around an empty descriptor.
+    // Leave the other DMA paths and their block terminators unchanged.
+    Value valid;
+    if (llLen && memCpyType == MemCpyType::LM2GM) {
+      valid = unpackLLElements(loc, llLen, rewriter).front();
+      if (valid.getType().isInteger(64)) {
+        valid = smin(smax(valid, i64_val(0)), sext(i64_ty, bufLen));
+        valid = trunc(i32_ty, valid);
+      } else {
+        valid = smin(smax(valid, i32_val(0)), bufLen);
+      }
+    }
+    auto emitSegment = [&](Value gm, Value lm, Value start, Value count) {
+      if (valid) {
+        Block *entry = rewriter.getInsertionBlock();
+        Value remaining = sub(valid, start);
+        Block *copy = rewriter.createBlock(newBlock);
+        Block *next = rewriter.createBlock(newBlock);
+        rewriter.setInsertionPointToEnd(entry);
+        rewriter.create<LLVM::CondBrOp>(loc, icmp_sgt(remaining, i32_val(0)),
+                                        copy, next);
+        rewriter.setInsertionPointToEnd(copy);
+        Value bytes = mul(smin(count, remaining), elemBytes);
+        createMemOp(rewriter, ctx, loc, gm, lm, offsetBytes, bytes, memCpyType);
+        rewriter.create<LLVM::BrOp>(loc, next);
+        rewriter.setInsertionPointToEnd(next);
+      } else {
+        createMemOp(rewriter, ctx, loc, gm, lm, offsetBytes,
+                    mul(count, elemBytes), memCpyType);
+      }
+    };
+    emitSegment(bankPtr, lmPtr, i32_val(0), valid ? realTailLen : tailLen);
 
     Value _init = i32_val(0);
     Value _step = i32_val(1);
@@ -983,7 +1011,7 @@ struct LoadStoreConversionBase {
         rowStride == 0 ? zeroPtr : inttoptr(ptr_ty(ctx, 1), startPtrInt);
     startPtr = gep(ptr_ty(ctx, 1), i8_ty, startPtr, i32_val(0));
     Value startCond;
-    if (llLen) {
+    if (llLen && memCpyType != MemCpyType::LM2GM) {
       auto llLens = unpackLLElements(loc, llLen, rewriter);
       if (llLens[0].getType().isInteger(64)) {
         startCond =
@@ -993,15 +1021,11 @@ struct LoadStoreConversionBase {
       }
     }
     startPtr = startCond ? select(startCond, zeroPtr, startPtr) : startPtr;
-    Value actualRowBytes = rowBytes;
-    if (startCond && memCpyType == MemCpyType::LM2GM)
-      actualRowBytes = select(startCond, i32_val(0), rowBytes);
     Value dstOffset = add(realTailLen, skipRowLen);
     Value dstOffsetBytes = mul(dstOffset, elemBytes);
     Value dstStartPtr = gep(ptr_ty(ctx, 0), i8_ty, lmPtr,
                             dstOffsetBytes); // convert ptr first, then move
-    createMemOp(rewriter, ctx, loc, startPtr, dstStartPtr, offsetBytes,
-                actualRowBytes, memCpyType);
+    emitSegment(startPtr, dstStartPtr, dstOffset, rowLen);
     rewriter.create<LLVM::BrOp>(loc, ValueRange{}, stepBB); // Jump to stepBB
 
     rewriter.setInsertionPointToEnd(stepBB);
@@ -1015,15 +1039,13 @@ struct LoadStoreConversionBase {
       Value skipStride = mul(add(rowNum, i32_val(1)), strideLen);
       Value skipStrideBytes = mul(skipStride, elemBytes);
       Value skipRowLen = mul(rowNum, rowLen);
-      Value remainBytes =
-          mul(sub(bufLen, add(realTailLen, skipRowLen)), elemBytes);
       Value startPtrInt =
           add(bankPtrInt, zext(i64_ty, sub(skipStrideBytes, rowHeadBytes)));
       Value startPtr =
           rowStride == 0 ? zeroPtr : inttoptr(ptr_ty(ctx, 1), startPtrInt);
       startPtr = gep(ptr_ty(ctx, 1), i8_ty, startPtr, i32_val(0));
       Value startCond;
-      if (llLen) {
+      if (llLen && memCpyType != MemCpyType::LM2GM) {
         auto llLens = unpackLLElements(loc, llLen, rewriter);
         if (llLens[0].getType().isInteger(64)) {
           startCond =
@@ -1033,15 +1055,11 @@ struct LoadStoreConversionBase {
         }
       }
       startPtr = startCond ? select(startCond, zeroPtr, startPtr) : startPtr;
-      Value actualRemainBytes = remainBytes;
-      if (startCond && memCpyType == MemCpyType::LM2GM)
-        actualRemainBytes = select(startCond, i32_val(0), remainBytes);
       Value dstOffset = add(realTailLen, skipRowLen);
       Value dstOffsetBytes = mul(dstOffset, elemBytes);
       Value dstStartPtr = gep(ptr_ty(ctx, 0), i8_ty, lmPtr,
                               dstOffsetBytes); // convert ptr first, then move
-      createMemOp(rewriter, ctx, loc, startPtr, dstStartPtr, offsetBytes,
-                  actualRemainBytes, memCpyType);
+      emitSegment(startPtr, dstStartPtr, dstOffset, sub(bufLen, dstOffset));
     }
   }
 
