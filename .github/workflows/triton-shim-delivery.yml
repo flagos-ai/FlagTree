@@ -1,0 +1,144 @@
+# Copyright 2025-     FlagOS Contributors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+# Publish the metadata-only `triton` shim that lets an installed FlagTree
+# satisfy torch's and vLLM's `Requires-Dist: triton==x.y.z`.
+#
+# One shim serves every backend and every FlagTree release of a Triton version,
+# so this runs once per Triton version -- not once per delivery. The backend
+# deliveries only check that the shim is on the index before uploading a
+# `flagtree` that pins it, so run this **before** the first backend delivery of
+# a new Triton version.
+#
+# The wheel's content depends only on the inputs below (not on the checkout), so
+# it can be dispatched from any branch; `main` is the usual choice. Nothing is
+# tagged: a shim belongs to no commit.
+
+name: CD-Triton-Shim
+
+on:
+  workflow_dispatch:
+    inputs:
+      SHIM_NAME:
+        description: 'Distribution name to stand in for'
+        required: true
+        default: 'triton'
+      PUBLIC_VERSION:
+        description: 'Triton version torch pins, e.g. 3.6.0 (must match it exactly, patch included)'
+        required: true
+        default: '3.6.0'
+      LOCAL_LABEL:
+        description: 'PEP 440 local label; bump to flagtree1 to republish changed metadata (also update SHIM_LOCAL_LABEL)'
+        required: true
+        default: 'flagtree'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.SHIM_NAME }}-${{ inputs.PUBLIC_VERSION }}
+  cancel-in-progress: false
+
+jobs:
+  delivery:
+    runs-on: nvidia3.6-cd
+    if: ${{ github.repository == 'FlagTree/flagtree' || github.repository == 'flagos-ai/flagtree' }}
+    steps:
+      - name: Setup environment
+        shell: bash
+        run: |
+          source ~/env.sh
+          env | grep -E '^(http_proxy|https_proxy|all_proxy|no_proxy)=' >> $GITHUB_ENV || true
+
+      - name: Smart Checkout
+        uses: flagos-ai/FlagTree/.github/actions/smart-checkout@main
+        with:
+          checkout_version: 'v6'
+
+      - name: Build shim wheel
+        shell: bash
+        run: |
+          set -x
+          SHIM_NAME="${{ inputs.SHIM_NAME }}"
+          SHIM_VERSION="${{ inputs.PUBLIC_VERSION }}+${{ inputs.LOCAL_LABEL }}"
+          # Every backend's `flagtree` pins this string exactly, so a version
+          # PEP 440 would normalise differently (3.6 vs 3.6.0, upper case, an
+          # underscore) would be published under one name and pinned under
+          # another. shim_wheel.py rejects it; fail here with the same check so
+          # the reason is obvious before anything is built.
+          python3 python/setup_tools/version.py --validate-shim-version "${SHIM_VERSION}"
+          # Built into ~/dist-flagtree, next to the upload script the backend
+          # deliveries use, so the upload below runs exactly as theirs does.
+          python3 python/setup_tools/shim_wheel.py -d ~/dist-flagtree \
+            --name "${SHIM_NAME}" --version "${SHIM_VERSION}"
+          echo "SHIM_NAME=$SHIM_NAME" >> $GITHUB_ENV
+          echo "SHIM_VERSION=$SHIM_VERSION" >> $GITHUB_ENV
+
+      - name: Upload shim whl
+        shell: bash
+        run: |
+          set -x
+          RES="--index-url=https://resource.flagos.net/repository/flagos-pypi-hosted/simple"
+          pushd ~/dist-flagtree
+          shopt -s nullglob
+          SHIMS=(*-"${SHIM_VERSION}"-py3-none-any.whl)
+          if [ ${#SHIMS[@]} -ne 1 ]; then
+            echo "❌ expected one ${SHIM_VERSION} shim wheel, got: ${SHIMS[*]:-none}"
+            exit 1
+          fi
+          SHIM_WHL="${SHIMS[0]}"
+          twine check "${SHIM_WHL}"
+
+          # A published shim is the steady state, not an error: re-running this
+          # workflow must be a no-op. Compare the metadata, so a shim built by
+          # an older shim_wheel.py is reported instead of silently kept.
+          PROBE_DIR=$(mktemp -d)
+          if (unset https_proxy http_proxy all_proxy; python3 -m pip download --no-deps \
+              "${SHIM_NAME}===${SHIM_VERSION}" -d "${PROBE_DIR}" $RES >/dev/null 2>&1); then
+            PUBLISHED=("${PROBE_DIR}"/*.whl)
+            if diff <(python3 "${GITHUB_WORKSPACE}"/python/setup_tools/shim_wheel.py \
+                        --print-metadata "${PUBLISHED[0]}") \
+                    <(python3 "${GITHUB_WORKSPACE}"/python/setup_tools/shim_wheel.py \
+                        --print-metadata "${SHIM_WHL}"); then
+              echo "⚠️ ${SHIM_WHL} is already published and identical, nothing to do"
+            else
+              echo "❌ ${SHIM_WHL} is already published with different metadata."
+              echo "   An index does not accept the same file twice: rerun with a bumped"
+              echo "   LOCAL_LABEL (flagtree1) and update SHIM_LOCAL_LABEL in version.py."
+              exit 1
+            fi
+          else
+            echo "Upload ${SHIM_WHL}"
+            bash upload_flagtree_whl.sh "${SHIM_WHL}"
+            VERIFY_DIR=$(mktemp -d)
+            if (unset https_proxy http_proxy all_proxy; python3 -m pip download --no-deps \
+                "${SHIM_NAME}===${SHIM_VERSION}" -d "${VERIFY_DIR}" $RES >/dev/null 2>&1); then
+              LOCAL_SHA256=$(sha256sum "${SHIM_WHL}" | cut -d' ' -f1)
+              REMOTE_SHA256=$(sha256sum "${VERIFY_DIR}/${SHIM_WHL}" | cut -d' ' -f1)
+              if [ "${LOCAL_SHA256}" != "${REMOTE_SHA256}" ]; then
+                echo "❌ Published wheel differs from the local wheel."
+                exit 1
+              fi
+              echo "✅ Verified ${SHIM_NAME}===${SHIM_VERSION} on the index"
+            else
+              echo "❌ Upload returned success, but the shim is not on the index."
+              exit 1
+            fi
+            rm -rf "${VERIFY_DIR}"
+          fi
+          rm -rf "${PROBE_DIR}"
+          popd
