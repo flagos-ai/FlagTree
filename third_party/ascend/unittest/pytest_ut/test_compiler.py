@@ -10,6 +10,8 @@ import triton
 import triton.backends.ascend.compiler as compiler
 from triton.backends.ascend import utils
 from triton.backends.compiler import GPUTarget
+from triton.compiler.errors import MLIRCompilationError
+from triton.runtime.autotuner import Autotuner, Config
 
 pytestmark = pytest.mark.backend("native")
 
@@ -280,3 +282,21 @@ def test_unknown_options_remain_available_for_jit_validation(backend):
 
     assert raw == {"unknown_compile_option": True}
     assert "unknown_compile_option" not in options.__dict__
+
+
+def test_autotune_skips_mlir_compilation_error():
+
+    def run(BLOCK, **kwargs):
+        if BLOCK == 256:
+            raise MLIRCompilationError("ConvertLinalgIRToBinary", "cc overflow")
+        return BLOCK
+
+    def bench(fn, quantiles):
+        fn()
+        return [1.0] * len(quantiles)
+
+    configs = [Config({"BLOCK": size}) for size in (256, 128)]
+    kernel = MagicMock(fn=run, run=run)
+    tuner = Autotuner(kernel, arg_names=[], configs=configs, key=[], reset_to_zero=None, restore_value=None,
+                      do_bench=bench)
+    assert tuner.run() == 128
