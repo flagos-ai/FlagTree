@@ -7,6 +7,7 @@ add_triton_library(TritonXPUTransforms
   DtypeConvert.cpp
   InsertDeviceInit.cpp
   Legalize.cpp
+  KL3Storage.cpp
   TLEDtypeConvert.cpp
   TLELegalize.cpp
   TLECoreTiling.cpp

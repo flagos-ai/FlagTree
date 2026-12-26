@@ -608,11 +608,8 @@ def make_launcher(signature, metadata):
             rank = _tensordesc_rank(ty)
             expanded_signature[exp_idx] = ty  # base pointer (void*)
             exp_idx += 1
-            # Only SDNN keeps the tensor_descriptor_base_type handle group (no
-            # TensorDescType conversion in TritonSDNNToLLVM); the cluster path converts
-            # TensorDescType to a single ptr<1>, collapsing the handle group into the
-            # base pointer above -- unconditional expansion doubled the arg count (T-1).
-            if is_sdnn:
+            # The pointer rewrite and SDNN both keep the descriptor fields.
+            if is_sdnn or getattr(metadata, "expanded_descriptors", False):
                 for _ in range(2 * rank):
                     expanded_signature[exp_idx] = "i64"  # handle shape, then strides
                     exp_idx += 1
@@ -709,6 +706,32 @@ def make_launcher(signature, metadata):
                 hex_lines.append(hex_string)
         return ",\n    ".join(hex_lines)
 
+    # Expose the existing typed _launch to a bound dense launcher. Only
+    # integer scalars and live tensor addresses have a fixed packet ABI.
+    packet_code, packet_export = "", ""
+    word_types = {"i1": "b", "i32": "i", "i64": "l"}
+    if (xpu_arch == 3 and 1 <= len(signature) <= 23
+            and all(ty.startswith("*") or ty in word_types for ty in signature.values())):
+        types = "".join("p" if ty.startswith("*") else word_types[ty] for ty in signature.values())
+        args = ", ".join(f"(void *)(uintptr_t)v[{i}], sizes[{i}]" if ty.startswith("*") else f"({ty_to_cpp(ty)})v[{i}]"
+                         for i, ty in signature.items())
+        packet_code = f"""
+struct DenseLaunchABI {{
+  const char *types;
+  void (*issue)(const int *, uintptr_t, uintptr_t, const int64_t *, const int64_t *);
+}};
+static void issue_dense(const int *g, uintptr_t stream, uintptr_t fn, const int64_t *v, const int64_t *sizes) {{
+  _launch(g[0], g[1], g[2], g[3], g[4], g[5], (XPUStream)stream, (XPUFunc)fn, {args});
+}}
+static DenseLaunchABI dense_abi = {{"{types}", issue_dense}};
+"""
+        packet_export = """
+  PyObject *capsule = PyCapsule_New(&dense_abi, "triton.xpu.dense_launch.v1", NULL);
+  if (!capsule || PyModule_AddObject(m, "_dense_launch_abi", capsule) < 0) {
+    Py_XDECREF(capsule); Py_DECREF(m); return NULL;
+  }
+"""
+
     # generate glue code
     src = f"""
 #include <xpu/runtime.h>
@@ -800,6 +823,34 @@ static inline DevicePtrInfo getPointer(PyObject *obj, int idx) {{
   // than leaving the field indeterminate for them.
   ptr_info.numel = 0;
   ptr_info.valid = true;
+  // A bound descriptor already knows its dense element count. Keep the
+  // complete launch ABI while avoiding two Python tensor calls per pointer.
+  if ({int(xpu_arch == 3 and not is_sdnn)} && PyTuple_CheckExact(obj)) {{
+    PyObject *address, *count;
+    if (!PyArg_UnpackTuple(obj, "XPU pointer and numel", 2, 2, &address, &count)) {{
+      ptr_info.valid = false;
+      return ptr_info;
+    }}
+    if (!PyLong_CheckExact(address) || !PyLong_CheckExact(count)) {{
+      PyErr_SetString(PyExc_TypeError, "XPU pointer and numel must be integers");
+      ptr_info.valid = false;
+      return ptr_info;
+    }}
+    ptr_info.dev_ptr = (void *)(uintptr_t)PyLong_AsUnsignedLongLong(address);
+    if (PyErr_Occurred()) {{
+      ptr_info.valid = false;
+      return ptr_info;
+    }}
+    ptr_info.numel = PyLong_AsLongLong(count);
+    if (PyErr_Occurred()) {{
+      ptr_info.valid = false;
+    }} else if (ptr_info.numel < 0 || (!ptr_info.dev_ptr && ptr_info.numel != 0) ||
+               xpu{xpu_arch}PointerCheck(ptr_info.dev_ptr) == kINVALID) {{
+      PyErr_Format(PyExc_ValueError, "Invalid XPU pointer or element count at argument %d", idx);
+      ptr_info.valid = false;
+    }}
+    return ptr_info;
+  }}
   if (PyLong_Check(obj)) {{
     ptr_info.dev_ptr = PyLong_AsVoidPtr(obj);
     return ptr_info;
@@ -848,6 +899,7 @@ static inline DevicePtrInfo getPointer(PyObject *obj, int idx) {{
   return ptr_info;
 }}
 
+{packet_code}
 static PyObject* launch(PyObject* self, PyObject* args) {{
   int gridX, gridY, gridZ;
   uint64_t _stream;
@@ -921,6 +973,7 @@ PyMODINIT_FUNC PyInit___triton_launcher_xpu(void) {{
   if(m == NULL) {{
     return NULL;
   }}
+  {packet_export}
   PyModule_AddFunctions(m, ModuleMethods);
   return m;
 }}
@@ -973,6 +1026,7 @@ def _print_triton_launcher_info(fn_name, signature, constants, args):
 class XPULauncher(object):
 
     def __init__(self, src, metadata):
+        self.supports_sized_pointers = metadata.xpu_arch == 3 and not metadata.is_sdnn
         self._fn_name = _get_launcher_fn_name(src)
         self._signature = dict(src.signature) if hasattr(src, 'signature') else {}
         self._constants = dict(src.constants) if hasattr(src, 'constants') else {}
@@ -981,11 +1035,8 @@ class XPULauncher(object):
         arg_types = tuple(self._signature.values())
         self._runtime_arg_paths = find_paths_if(arg_types, lambda _, ty: ty != "constexpr")
         signature = {i: get_iterable_path(arg_types, path) for i, path in enumerate(self._runtime_arg_paths)}
-        # Must match make_launcher's descriptor expansion (T-1): the cluster (non-SDNN)
-        # path converts TensorDescType to a single ptr<1>, so only rank .shape (i32) +
-        # rank .strides (i64) follow the base pointer -- the old unconditional SDNN-style
-        # expansion doubled the args and zeroed the trailing grid params.
         self._is_sdnn = bool(getattr(metadata, "is_sdnn", False))
+        self._expanded_descriptors = self._is_sdnn or getattr(metadata, "expanded_descriptors", False)
         self._implicit_dist = bool(getattr(metadata, "flagcx_implicit_args", False))
         src = make_launcher(signature, metadata)
         mod = compile_module_from_src(src, "__triton_launcher_xpu", metadata.xpu_arch)
@@ -996,6 +1047,27 @@ class XPULauncher(object):
         self._can_launch_flat = (not self._implicit_dist
                                  and self._runtime_arg_paths == [(i, ) for i in range(self._num_operands)]
                                  and not any(ty.startswith("tensordesc") for ty in signature.values()))
+
+        # Only ordinary named operands have a one-to-one launch ABI. Select
+        # their live values by name, preserving order and dropping constexprs.
+        from operator import itemgetter
+        self._bound_operands = None
+        if (not getattr(self, "_implicit_dist", False) and all(
+                isinstance(k, str) and isinstance(t, str) and not t.startswith(("tensordesc", "*tensordesc"))
+                for k, t in self._signature.items())):
+            names = tuple(k for k, t in self._signature.items() if t != "constexpr")
+            if len(names) > 1:
+                self._bound_operands = itemgetter(*names)
+            elif names:
+                self._bound_operands = lambda values: (values[names[0]], )
+            else:
+                self._bound_operands = lambda values: ()
+
+    def launch_bound(self, x, y, z, stream, function, metadata, values):
+        select = self._bound_operands
+        if select is None or _PRINT_TRITON_FUNC:
+            return self(x, y, z, stream, function, metadata, None, None, None, *values.values())
+        return self.launch(x, y, z, stream, function, metadata, None, None, None, *select(values))
 
     def __call__(self, *args):
         if _PRINT_TRITON_FUNC:
@@ -1022,10 +1094,7 @@ class XPULauncher(object):
             arg = kernel_args[path[0]] if len(path) == 1 else get_iterable_path(kernel_args, path)
             if TensorDescriptor is not None and isinstance(arg, TensorDescriptor):
                 expanded.append(arg.base)  # tensor with data_ptr/numel
-                # Must match make_launcher's expansion: only SDNN adds the handle group
-                # (i64 shape/strides + padding flag); on the cluster path it is already
-                # folded into the base pointer.
-                if self._is_sdnn:
+                if self._expanded_descriptors:
                     expanded.extend(arg.shape)  # handle shape, i64
                     expanded.extend(arg.strides)  # handle strides, i64
                     expanded.append(arg.padding == "nan")
