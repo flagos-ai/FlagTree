@@ -64,14 +64,20 @@ runs:
             exit 1
         fi
 
-        # 1. Attempt to gracefully uninstall via pip
-        python3 -m pip uninstall -y flagtree --break-system-packages || true
+        # 1. Attempt to gracefully uninstall via pip. A release install of FlagTree
+        #    also brings a metadata-only `triton` shim; an upstream `triton` owns
+        #    the same files. Remove both so the next build starts clean.
+        python3 -m pip uninstall -y flagtree triton --break-system-packages || true
 
         # 2. Remove temporary directories left by interrupted pip processes
         rm -rf "$SITE_PACKAGES"/~* || true
 
-        # 3. Force remove any remaining metadata and code directories
+        # 3. Force remove any remaining metadata and code directories. The dash in
+        #    the dist-info patterns keeps siblings such as triton_kernels-*.dist-info.
+        rm -rf "$SITE_PACKAGES"/triton-*.dist-info || true
+        rm -rf "$SITE_PACKAGES"/flagtree-*.dist-info || true
         rm -rf "$SITE_PACKAGES"/flagtree*dist-info || true
         rm -rf "$SITE_PACKAGES"/triton || true
+        rm -rf "$SITE_PACKAGES"/flagtree || true
 
         echo "Environment cleanup completed."

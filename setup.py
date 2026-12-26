@@ -858,7 +858,6 @@ class plugin_bdist_wheel(bdist_wheel):
 class plugin_develop(develop):
 
     def run(self):
-        helper.uninstall_triton()  # flagtree
         add_links(external_only=False)
         helper.write_flagtree_backend_file()  # flagtree
         super().run()
@@ -882,7 +881,6 @@ class plugin_egg_info(egg_info):
 class plugin_install(install):
 
     def run(self):
-        helper.uninstall_triton()  # flagtree
         add_links(external_only=True)
         super().run()
 
@@ -952,7 +950,9 @@ PYTHON_CLASSIFIERS = [
 CLASSIFIERS = BASE_CLASSIFIERS + PYTHON_CLASSIFIERS
 
 setup(
-    name=os.environ.get("FLAGTREE_WHEEL_NAME", "flagtree"),
+    # flagtree: name and version come from python/setup_tools/version.py, which
+    # CI queries too, so the two can never disagree.
+    name=helper.get_wheel_name(),
     version=helper.get_flagtree_version(get_git_commit_hash),
     author="FlagOS",
     author_email="contact@flagos.io",
@@ -964,6 +964,10 @@ setup(
     long_description_content_type="text/markdown",
     install_requires=[
         "importlib-metadata; python_version < '3.10'",
+        # flagtree: release builds pin the metadata-only `triton` shim, so pip
+        # replaces an upstream Triton before writing our files and torch/vLLM's
+        # `triton==x.y.z` is satisfied. See python/setup_tools/shim_wheel.py.
+        *helper.get_shim_requirements(),
     ],
     packages=list(get_packages()),
     package_dir=dict(get_package_dirs()),
