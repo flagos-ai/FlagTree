@@ -284,6 +284,10 @@ convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
     auto alloc = builder.create<ttg::LocalAllocOp>(op.getLoc(), *memDescType);
     if (auto alignment = op->getAttrOfType<IntegerAttr>("alignment"))
       alloc.setAlignmentAttr(alignment);
+    for (StringRef name : {"tle.logical_alloc_shape",
+                           "tle.logical_non_power_axis", "tle.storage_plan"})
+      if (auto attr = op->getAttr(name))
+        alloc->setAttr(name, attr);
     mapped[op.getResult()] = alloc;
     eraseOps.push_back(op);
     return WalkResult::advance();

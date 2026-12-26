@@ -840,16 +840,47 @@ def alloc(
             layout_alignment = 1024 if isinstance(layout, tle.nv_mma_shared_layout) else 16
             alignment_attr = _semantic.builder.get_int32_attr(max(alignment_bytes, layout_alignment))
 
+        def initialize_stages(buffer):
+            initializer_shape = list(init_value.type.shape)
+            broadcast = initializer_shape == storage_shape[1:]
+            per_stage = (len(initializer_shape) == 3 and initializer_shape[1:] == storage_shape[1:]
+                         and initializer_shape[0] >= unwrapped_shape[0])
+            if init_value.dtype != dtype or not (broadcast or per_stage):
+                raise ValueError("init_value must match the dtype and padded matrix shape, "
+                                 "with an optional leading dimension containing at least shape[0] stages")
+            for stage in builtins.range(unwrapped_shape[0]):
+                value = init_value
+                if per_stage:
+                    stage_shape = [1, *storage_shape[1:]]
+                    handle = _semantic.builder.create_extract_tile(value.handle,
+                                                                   _semantic.to_tensor(stage).handle, stage_shape)
+                    value = tl.tensor(handle, tl.block_type(dtype, stage_shape))
+                    value = _semantic.reshape(value, storage_shape[1:], False)
+                slot = buffer.slot(stage, _semantic=_semantic)
+                if tle_semantic.COMMON_IR_ENABLED:
+                    tle_semantic.store_tensor(value, slot, _semantic)
+                else:
+                    _semantic.builder.create_local_store(slot.handle, value.handle)
+
         if tle_semantic.COMMON_IR_ENABLED and alias is None:
+            # Logical local stores must target a single stage, even for an
+            # initializer whose leading extent exactly matches the capacity.
+            if logical_candidate and init_value is not None and not isinstance(init_value, tl.tensor):
+                raise ValueError("init_value must be a register tensor")
+            staged_init = logical_candidate and len(storage_shape) == 3 and init_value is not None
             buffer = tle_semantic.alloc(
-                unwrapped_shape,
+                storage_shape,
                 dtype,
                 storage,
                 layout,
                 layout_handle,
-                init_value,
+                None if staged_init else init_value,
                 _semantic,
             )
+            if logical_candidate:
+                _semantic.builder.mark_logical_alloc_candidate(buffer.handle, unwrapped_shape, logical_non_power_axis)
+                if staged_init:
+                    initialize_stages(buffer)
             if alignment_attr is not None:
                 buffer.handle.set_attr("alignment", alignment_attr)
             if metax_auto_shared_layout:
@@ -881,26 +912,9 @@ def alloc(
                     mutable_ty = _semantic.builder.get_memdesc_type(storage_shape, elem_type, layout_handle, "smem")
                     tensor_handle = _semantic.builder.create_local_alloc(mutable_ty, init_value.handle)
                 else:
-                    initializer_shape = list(init_value.type.shape)
-                    broadcast = initializer_shape == storage_shape[1:]
-                    per_stage = (len(initializer_shape) == 3 and initializer_shape[1:] == storage_shape[1:]
-                                 and initializer_shape[0] >= unwrapped_shape[0])
-                    if init_value.dtype != dtype or not (broadcast or per_stage):
-                        raise ValueError("init_value must match the dtype and padded matrix shape, "
-                                         "with an optional leading dimension containing at least shape[0] stages")
                     tensor_handle = _semantic.builder.create_local_alloc(storage_shape, elem_type, layout_handle)
                     buffer = tle.buffered_tensor(tensor_handle, dtype, storage_shape, storage, layout, _semantic)
-                    for stage in builtins.range(unwrapped_shape[0]):
-                        value = init_value
-                        if per_stage:
-                            stage_shape = [1, *storage_shape[1:]]
-                            handle = _semantic.builder.create_extract_tile(value.handle,
-                                                                           _semantic.to_tensor(stage).handle,
-                                                                           stage_shape)
-                            value = tl.tensor(handle, tl.block_type(dtype, stage_shape))
-                            value = _semantic.reshape(value, storage_shape[1:], False)
-                        slot = buffer.slot(stage, _semantic=_semantic)
-                        _semantic.builder.create_local_store(slot.handle, value.handle)
+                    initialize_stages(buffer)
             if alignment_attr is not None:
                 tensor_handle.set_attr("alignment", alignment_attr)
             if mthreads_auto_sqmma_shared_layout and alias is None:
@@ -1614,6 +1628,23 @@ def copy(
     if not isinstance(is_async, builtins.bool):
         raise ValueError(f"copy is_async must be a compile-time bool, got {type(is_async).__name__}")
 
+    def static_copy_shape(dims, op):
+        dims = tuple(tl._unwrap_if_constexpr(dim) for dim in dims)
+        if any(isinstance(dim, builtins.bool) or not isinstance(dim, builtins.int) or dim <= 0 for dim in dims):
+            raise ValueError(f"{op} shape must contain only positive static integers")
+        return dims
+
+    def descriptor_offsets(offsets, descriptor):
+        offsets = tl._unwrap_if_constexpr(offsets)
+        if offsets is None:
+            raise ValueError("TMA copy requires offsets")
+        if isinstance(offsets, (str, bytes)) or not hasattr(offsets, "__iter__"):
+            raise ValueError(f"Offsets must be tuple or list, but got {type(offsets)}")
+        offsets = tuple(offsets)
+        if len(offsets) != len(descriptor.shape):
+            raise ValueError("Offsets and descriptor shape must have the same rank")
+        return offsets
+
     def normcopy(
         src: tl.tensor,
         dst: tle.buffered_tensor,
@@ -1694,6 +1725,8 @@ def copy(
                         # domain after inlining and plans the actual storage tiles.
                         _semantic.builder.mark_logical_pointer_copy(
                             local_ptrs.handle, [int(tl._unwrap_if_constexpr(dim)) for dim in shape])
+                        if tle_semantic.COMMON_IR_ENABLED:
+                            local_ptrs.handle.set_attr("tle.require_logical_stage", _semantic.builder.get_unit_attr())
             else:
                 local_ptrs = local_ptr(src, _make_full_indices(src, _semantic), _semantic=_semantic)
                 load = tl.load(local_ptrs, _semantic=_semantic)
@@ -1734,20 +1767,7 @@ def copy(
                 "One operand must be tl.tensor_descriptor (global memory) and the other must be tle.buffered_tensor (local memory)"
             )
 
-        if not isinstance(shape, (tuple, list)):
-            # Try to handle Triton tuple-like objects
-            if hasattr(shape, '__iter__'):
-                shape = tuple(shape)
-            else:
-                raise ValueError(f"Shape parameter must be tuple or list, but got {type(shape)}")
-
-        if not isinstance(offsets, (tuple, list)):
-            # Try to handle Triton tuple-like objects
-            if hasattr(offsets, '__iter__'):
-                offsets = tuple(offsets)
-            else:
-                raise ValueError(f"Shape parameter must be tuple or list, but got {type(shape)}")
-
+        offsets = descriptor_offsets(offsets, desc)
         barrier_slot = None
         expect_bytes = -1
         if barrier is not None:
@@ -1768,13 +1788,12 @@ def copy(
                                  "declare the full logical block in the descriptor")
             _semantic.builder.mark_logical_tensor_descriptor(desc.handle, shape)
             copy_shape_args = (shape, )
-        assert len(offsets) == len(desc.shape), "Offsets and shape must have the same length"
         offsets = _semantic._convert_to_ir_values(offsets, require_i64=False)
         copy_policy_args = ({} if not eviction_policy else
                             {"eviction_policy": _semantic._str_to_eviction_policy(eviction_policy)})
         _semantic.builder.create_tma_copy(
             src.handle,
-            dst.handle,
+            tle_semantic.get_memdesc(dst, _semantic) if logical_desc else dst.handle,
             offsets,
             None if barrier_slot is None else barrier_slot.handle,
             expect_bytes,
@@ -1848,9 +1867,7 @@ def copy(
             async_shape = tuple(async_shape.values)
         if not isinstance(async_shape, (tuple, list)):
             raise ValueError("copy(is_async=True) shape must be a tuple/list of positive static integers")
-        async_shape = tuple(tl._unwrap_if_constexpr(dim) for dim in async_shape)
-        if any(isinstance(dim, builtins.bool) or not isinstance(dim, builtins.int) or dim <= 0 for dim in async_shape):
-            raise ValueError("copy(is_async=True) shape must contain only positive static integers")
+        async_shape = static_copy_shape(async_shape, "copy(is_async=True)")
         src_shape = tuple(src.type.shape)
         dst_shape = tuple(int(tl._unwrap_if_constexpr(dim)) for dim in dst.type.shape)
         if async_shape != src_shape or async_shape != dst_shape:
@@ -1903,6 +1920,8 @@ def copy(
             raise ValueError("GPU CommonIR copy does not yet support masks")
         descriptor = src if isinstance(
             src, tl.tensor_descriptor) else (dst if isinstance(dst, tl.tensor_descriptor) else None)
+        if isinstance(descriptor, tle._logical_tensor_descriptor):
+            return tmacopy(src, dst, direction, shape, offsets, barrier, _semantic)
         barrier_slot = None
         if barrier is not None:
             if descriptor is None or direction != CopyDirection.GM_TO_LOCAL:
@@ -1915,21 +1934,23 @@ def copy(
                 buffer = dst if src is descriptor else src
                 offsets = mthreads_copy.validate_descriptor_copy(descriptor, buffer, shape, offsets)
         if descriptor is not None:
-            if offsets is None:
-                raise ValueError("TMA copy requires offsets")
-            if not isinstance(offsets, (tuple, list)):
-                if hasattr(offsets, '__iter__'):
-                    offsets = tuple(offsets)
-                else:
-                    raise ValueError(f"Offsets must be tuple or list, but got {type(offsets)}")
-            if len(offsets) != len(descriptor.shape):
-                raise ValueError("Offsets and descriptor shape must have the same rank")
+            offsets = descriptor_offsets(offsets, descriptor)
         else:
             if eviction_policy:
                 raise ValueError("GPU CommonIR copy does not support eviction policies")
             if tl._unwrap_if_constexpr(offsets) is not None:
                 raise ValueError(
                     "GPU CommonIR normal copy does not support offsets; offset the global pointers instead")
+            if (backend == "cuda" and direction == CopyDirection.GM_TO_LOCAL and not is_async
+                    and hasattr(_semantic.builder, "mark_logical_pointer_copy")):
+                requested = static_copy_shape(shape, "copy")
+                if requested != tuple(dst.type.shape):
+                    # Reuse the load/local_pointers/store pattern expected by
+                    # logical planning. It checks the root after inlining.
+                    tle_semantic.validate_common_ir_pointer_copy(src, dst, requested, allow_logical=True)
+                    if mask is not None and _semantic.to_tensor(mask).dtype != tl.int1:
+                        raise ValueError("copy mask must have boolean elements")
+                    return normcopy(src, dst, requested, direction, mask, other, _semantic)
         return tle_semantic.copy(
             src,
             dst,

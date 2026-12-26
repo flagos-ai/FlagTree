@@ -102,3 +102,21 @@ def test_logical_alloc_initializer(stages, per_stage):
     _logical_initialized_gemm_kernel[(1, )](c, stages, per_stage, num_warps=4)
     expected = 256 * (stages if per_stage else 2)
     torch.testing.assert_close(c, torch.full_like(c, expected), atol=0, rtol=0)
+
+
+@triton.jit
+def _logical_tma_offsets_kernel(src, OFFSETS: tl.constexpr):
+    desc = tl.make_tensor_descriptor(src, [80, 256], [256, 1], [80, 256])
+    buf = tle.gpu.alloc([80, 256], tl.float16)
+    tle.gpu.copy(desc, buf, [80, 256], offsets=OFFSETS)
+
+
+@pytest.mark.skip_if_tle_unsupported("gpu.alloc", "gpu.copy")
+@pytest.mark.parametrize("offsets, message", [
+    (None, "TMA copy requires offsets"),
+    (0, "Offsets must be tuple or list"),
+    ((0, ), "Offsets and descriptor shape must have the same rank"),
+])
+def test_logical_tma_rejects_invalid_offsets(offsets, message):
+    with pytest.raises(triton.CompilationError, match=message):
+        _logical_tma_offsets_kernel.warmup(torch.float16, offsets, grid=(1, ))

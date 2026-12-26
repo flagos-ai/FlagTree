@@ -34,6 +34,7 @@ constexpr llvm::StringLiteral kLogicalAllocShape("tle.logical_alloc_shape");
 constexpr llvm::StringLiteral
     kLogicalNonPowerAxis("tle.logical_non_power_axis");
 constexpr llvm::StringLiteral kStoragePlan("tle.storage_plan");
+constexpr llvm::StringLiteral kRequireLogicalStage("tle.require_logical_stage");
 constexpr llvm::StringLiteral
     kLogicalDescriptorShape("tle.logical_descriptor_shape");
 
@@ -2401,6 +2402,11 @@ static LogicalResult planOperation(LogicalDomainContext &context,
         "logical tensor descriptors currently require a TLE "
         "global-to-SMEM copy into a logical stage");
   }
+  if (auto pointers = dyn_cast<LocalPointersOp>(op);
+      pointers && pointers->hasAttr(kRequireLogicalStage) &&
+      !context.lookupMemDesc(pointers.getSrc()))
+    return pointers.emitOpError(
+        "partial CommonIR pointer copy requires a logical stage");
   if (!context.hasRestrictedOperand(op))
     return success();
 
@@ -2652,6 +2658,7 @@ FailureOr<LogicalDomainPlan> analyzeLogicalDomains(ModuleOp module) {
   plan.module = module;
   SmallVector<ttg::LocalAllocOp> candidates;
   SmallVector<triton::MakeTensorDescOp> descriptors;
+  bool requiresLogicalStage = false;
   module.walk([&](Operation *op) {
     if (auto alloc = dyn_cast<ttg::LocalAllocOp>(op)) {
       if (alloc->hasAttr(kStoragePlan) || alloc->hasAttr(kLogicalAllocShape))
@@ -2659,9 +2666,11 @@ FailureOr<LogicalDomainPlan> analyzeLogicalDomains(ModuleOp module) {
     } else if (auto desc = dyn_cast<triton::MakeTensorDescOp>(op)) {
       if (desc->hasAttr(kLogicalDescriptorShape))
         descriptors.push_back(desc);
+    } else if (isa<LocalPointersOp>(op) && op->hasAttr(kRequireLogicalStage)) {
+      requiresLogicalStage = true;
     }
   });
-  if (candidates.empty()) {
+  if (candidates.empty() && !requiresLogicalStage) {
     if (!descriptors.empty()) {
       descriptors.front().emitOpError(
           "logical descriptor has no planned TLE TMA consumer");
