@@ -24,6 +24,10 @@ namespace ttg = mlir::triton::gpu;
 //===----------------------------------------------------------------------===//
 
 using mlir::triton::HCU::AttrBypassLDS;
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+using mlir::triton::HCU::AttrPipelinedLoadDist;
+using mlir::triton::HCU::AttrScheduledLoads;
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 
 namespace mlir {
 struct StreamCopyChainOps {
@@ -133,6 +137,35 @@ ttg::AMDMfmaEncodingAttr getDotEncoding(Value inputValue, unsigned *opIdx,
 // to support AMDMfmaEncodingAttr.
 // TODO(max): figure out how to refactor to use upstream
 //
+static bool feedsNonDotLoadInLoop(Value rootVal, Block *loopBlock) {
+  if (!loopBlock)
+    return false;
+  SmallVector<Value> worklist{rootVal};
+  DenseSet<Value> visited;
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    if (!visited.insert(v).second)
+      continue;
+    for (Operation *user : v.getUsers()) {
+      if (isa<tt::DotOpInterface>(user))
+        continue;
+      if (isa<tt::LoadOp, tt::MatrixLoadOp, tt::DescriptorLoadOp,
+              tt::DescriptorGatherOp>(user)) {
+        if (loopBlock->findAncestorOpInBlock(*user))
+          return true;
+        continue;
+      }
+      if (user->hasTrait<OpTrait::IsTerminator>())
+        continue;
+      if (loopBlock->findAncestorOpInBlock(*user)) {
+        for (Value res : user->getResults())
+          worklist.push_back(res);
+      }
+    }
+  }
+  return false;
+}
+
 // If all the transitive uses of the given value have are used by a convert to
 // the same dot operand encoding, return true and get the shared encoding that
 // needs to be used to be compatible with users' layouts.
@@ -141,6 +174,10 @@ std::optional<ttg::SharedEncodingTrait> getSharedEncIfAllUsersAreDotEnc(
     const tt::HCU::TargetInfo &targetInfo, bool useAsyncCopy) {
   assert(loadOp);
   Value loadedValue = loadOp->getResult(0);
+  // Reject LDS staging if loadedValue transitively feeds another in-loop load,
+  // otherwise lowering can pull local_load ahead of local_store.
+  if (feedsNonDotLoadInLoop(loadedValue, loadOp->getBlock()))
+    return std::nullopt;
   llvm::SmallVector<ttg::SharedEncodingTrait> sharedEncs;
   for (Operation *user : loadedValue.getUsers()) {
     LDBG(" getSharedEncIfAllUsersAreDotEnc current user: " << *user);
@@ -223,6 +260,10 @@ std::optional<ttg::SharedEncodingTrait> getSharedEncIfAllUsersAreDotEnc(
           sharedEncs.push_back(tempAttr);
         }
       }
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+      if (!tempAttr)
+        return std::nullopt;
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
     }
   }
 
@@ -363,10 +404,11 @@ getFP4OperandConversions(scf::ForOp forOp, const LoadToInfoMap &loads) {
 
 // Convert load ops into shared memory allocation loads and apply
 // multi-buffering based on the required number of buffers.
-LoadToStreamOpMap
-createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
-                const int &numBuffers, bool useAsyncCopy,
-                tt::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+LoadToStreamOpMap createStreamOps(const LoadToInfoMap &loadToInfo,
+                                  scf::ForOp &forOp, const int &numBuffers,
+                                  bool useAsyncCopy,
+                                  tt::ModuleAxisInfoAnalysis &axisInfoAnalysis,
+                                  tt::CoarseSchedule &schedule) {
   // Keep the native direct-to-LDS path when async copy is requested.
   auto operandCvts = useAsyncCopy
                          ? llvm::MapVector<Operation *, ttg::ConvertLayoutOp>{}
@@ -422,6 +464,7 @@ createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
       auto local =
           ttg::LocalLoadOp::create(builder, cvt.getLoc(), cvt.getType(), view);
       cvt.replaceAllUsesWith(local.getResult());
+      schedule.erase(cvt);
       cvt.erase();
       loadToStreamOp[l] = StreamCopyChainOps{loadOp, view, store, local};
       continue;
@@ -437,6 +480,11 @@ createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
     assert(alloc && "Failed to create alloc for the async load.");
     auto arch = getHCUArch(loadOp->getParentOfType<ModuleOp>());
     triton::HCU::TargetInfo targetInfo(arch ? arch->str() : "");
+
+    for (Operation *user : loadOp->getUsers())
+      if (auto local = dyn_cast<ttg::LocalAllocOp>(user);
+          local && local.getType().getEncoding() == info.sharedEncoding)
+        schedule.erase(local);
 
     // Replace the old load with multi-buffered loads
     if (useAsyncCopy &&
@@ -454,6 +502,19 @@ createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
   return loadToStreamOp;
 }
 
+static void eraseReplacedLoads(const LoadToStreamOpMap &loadToStreamOps,
+                               tt::CoarseSchedule &schedule) {
+  // FP4 decoding still consumes the original load before the shared store.
+  for (auto &[l, streamOps] : loadToStreamOps) {
+    if (auto *sOps = std::get_if<StreamCopyChainOps>(&streamOps);
+        sOps && sOps->loadOp == l)
+      continue;
+    assert(l->use_empty() && "replaced load still has live uses");
+    schedule.erase(l);
+    l->erase();
+  }
+}
+
 static void dumpSchedule(tt::CoarseSchedule &schedule, llvm::StringRef msg) {
   LLVM_DEBUG({
     llvm::dbgs() << "\n";
@@ -464,28 +525,20 @@ static void dumpSchedule(tt::CoarseSchedule &schedule, llvm::StringRef msg) {
 
 namespace SingleDotSchedule {
 using namespace mlir::SingleDotSchedule;
-using ClusterMap = DenseMap<tt::CoarseSchedule::ClusterHash, int>;
+using ClusterMap = DenseMap<Operation *, int>;
 
 ClusterMap createClusterMap(tt::CoarseSchedule &schedule) {
-  DenseMap<tt::CoarseSchedule::ClusterHash, int> clusterMap;
-  for (auto &[op, stageAndCluster] : schedule.opToStageAndCluster) {
-    auto [stage, cluster] = stageAndCluster;
-    tt::CoarseSchedule::ClusterHash clusterHash =
-        tt::CoarseSchedule::hashCluster(cluster);
-    clusterMap[clusterHash] = *cluster;
-  }
-
+  ClusterMap clusterMap;
+  for (auto &[op, stageAndCluster] : schedule.opToStageAndCluster)
+    clusterMap[op] = *stageAndCluster.second;
   return clusterMap;
 }
 
 // Remap global and compute clusters to the right place
-void remapClusters(tt::CoarseSchedule &schedule, ClusterMap clusterMap,
+void remapClusters(tt::CoarseSchedule &schedule, const ClusterMap &clusterMap,
                    Clusters &clusters) {
   for (auto &[op, stageAndCluster] : schedule.opToStageAndCluster) {
-    auto [stage, cluster] = stageAndCluster;
-    tt::CoarseSchedule::ClusterHash clusterHash =
-        tt::CoarseSchedule::hashCluster(stageAndCluster.second);
-    int oldClusterId = clusterMap[clusterHash];
+    int oldClusterId = clusterMap.lookup(op);
     if (oldClusterId == 0) {
       stageAndCluster.second = clusters[SCHED_GLOBAL_LOAD];
     } else {
@@ -513,7 +566,8 @@ LogicalResult initSchedule(int maxDist, Stages &stages, int numStages,
   stages[SCHED_ASYNC_WAIT] = stages[SCHED_LOCAL_LOAD];
 
   bool pairedGlobalLoadLocalStore = stages[SCHED_LOCAL_STORE] == 0;
-  stages[SCHED_LOCAL_STORE] += maxDist;
+  stages[SCHED_LOCAL_STORE] +=
+      maxDist * computeLoadStageStep(numStages, maxDist);
   if (waitAtTail) {
     stages[SCHED_ASYNC_WAIT] = std::max(0, stages[SCHED_LOCAL_LOAD] - 1);
   }
@@ -687,10 +741,11 @@ void updateSchedule(scf::ForOp &forOp, const LoadToInfoMap &loadToInfo,
     return;
 
   // Convert the loads into shared memory allocations and loads from them.
-  auto loadToStreamOps = createStreamOps(loadToInfo, forOp, numBuffers,
-                                         useAsyncCopy, axisInfoAnalysis);
+  auto loadToStreamOps = createStreamOps(
+      loadToInfo, forOp, numBuffers, useAsyncCopy, axisInfoAnalysis, schedule);
 
   scheduleStreamOps(loadToStreamOps, schedule, stages, clusters);
+  eraseReplacedLoads(loadToStreamOps, schedule);
   dumpSchedule(schedule, "Coarse schedule stream ops:");
 
   scheduleDependencies(forOp, schedule);
@@ -799,14 +854,10 @@ void updateSchedule(scf::ForOp &forOp, const LoadToInfoMap &loadToInfo,
   // Convert the loads into shared memory allocations and loads from them.
   // TODO support different numBuffers
   int numBuffers = useAsyncCopy ? 2 : 1;
-  auto loadToStreamOps = createStreamOps(loadToInfo, forOp, numBuffers,
-                                         useAsyncCopy, axisInfoAnalysis);
+  auto loadToStreamOps = createStreamOps(
+      loadToInfo, forOp, numBuffers, useAsyncCopy, axisInfoAnalysis, schedule);
   scheduleStreamOps(loadToStreamOps, schedule, clusters);
-
-  for (auto [l, _] : loadToInfo) {
-    schedule.erase(l);
-    l->erase();
-  }
+  eraseReplacedLoads(loadToStreamOps, schedule);
 
   scheduleDependencies(forOp, schedule);
   dumpSchedule(schedule, "Coarse schedule with dependencies:");
@@ -836,15 +887,11 @@ void lowerLoop(scf::ForOp forOp,
   // pingpong, which is the only use case of this scheduling variant.
   bool waitAtTail = usePingpong && (numStages == 3) && useAsyncCopy;
 
-  llvm::MapVector<Operation *, std::pair<int, Operation *>> loadOpToIndLevel =
-      getIndirectLevel(axisInfoAnalysis, forOp, numStages);
-
   auto arch = getHCUArch(forOp->getParentOfType<ModuleOp>());
   triton::HCU::TargetInfo targetInfo(arch ? arch->str() : "");
 
   LoadToInfoMap loadToInfo;
-  for (const auto &[load, info] : loadOpToIndLevel) {
-    auto [distance, use] = info;
+  auto populateLoadInfo = [&](Operation *load, int distance, Operation *use) {
     if (load->hasAttrOfType<BoolAttr>(AttrBypassLDS)) {
       load->removeAttr(AttrBypassLDS);
       loadToInfo[load] = {nullptr, distance, use};
@@ -865,7 +912,32 @@ void lowerLoop(scf::ForOp forOp,
       loadToInfo[load] = {sharedEncoding, distance, use};
       LDBG("Populate loadInfo with shared encoding: " << sharedEncoding);
     }
+  };
+
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+  if (forOp->hasAttr(AttrScheduledLoads)) {
+    forOp->removeAttr(AttrScheduledLoads);
+    // Reconstruct scheduled loads from immediate body ops tagged by
+    // ScheduleLoops.
+    for (Operation &op : forOp.getBody()->without_terminator()) {
+      auto distAttr = op.getAttrOfType<IntegerAttr>(AttrPipelinedLoadDist);
+      if (!distAttr)
+        continue;
+      op.removeAttr(AttrPipelinedLoadDist);
+      populateLoadInfo(&op, distAttr.getInt(), /*use=*/nullptr);
+    }
+  } else {
+    llvm::MapVector<Operation *, std::pair<int, Operation *>> loadOpToIndLevel =
+        getIndirectLevel(axisInfoAnalysis, forOp, numStages);
+    for (const auto &[load, info] : loadOpToIndLevel)
+      populateLoadInfo(load, info.first, info.second);
   }
+#else  // __FLAGTREE_PIPELINE_ENHANCE__
+  llvm::MapVector<Operation *, std::pair<int, Operation *>> loadOpToIndLevel =
+      getIndirectLevel(axisInfoAnalysis, forOp, numStages);
+  for (const auto &[load, info] : loadOpToIndLevel)
+    populateLoadInfo(load, info.first, info.second);
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 
   if (succeeded(mlir::ChainedDotSchedule::checkPreconditions(forOp, numStages,
                                                              loadToInfo))) {

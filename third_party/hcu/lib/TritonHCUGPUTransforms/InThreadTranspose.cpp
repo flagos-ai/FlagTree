@@ -154,6 +154,7 @@ struct GlobalToSharedMemoryOpChain {
   SetVector<tt::LoadOp> globalLoads;
   // list of localAllocOp and localStoreOp operations
   SetVector<Operation *> localAllocStores;
+  SetVector<ttg::LocalLoadOp> localLoads;
   // list of MemDescIndexOp, control flow results and block operands
   SmallVector<Value> sharedMemVals;
 };
@@ -162,92 +163,39 @@ FailureOr<SmallVector<Value>>
 traverseCFForValueDefs(Value val, SetVector<Value> &visitedVals);
 
 FailureOr<SmallVector<Value>>
-traverseForOpForDefs(scf::ForOp forOp, int argIdx,
+traverseIncomingDefs(ValueRange first, ValueRange second, unsigned argIdx,
                      SetVector<Value> &visitedVals) {
-  int iterArgIdx = argIdx - 1; // Skip induction variable
-  if (iterArgIdx >= 0) {
-    Value yieldVal = forOp.getBody()->getTerminator()->getOperand(iterArgIdx);
-    // look inside of a loop
-    auto inLoop = traverseCFForValueDefs(yieldVal, visitedVals);
-    // look outside of a loop
-    int forOpArgIdx = iterArgIdx + forOp.getNumControlOperands();
-    auto outLoop =
-        traverseCFForValueDefs(forOp.getOperand(forOpArgIdx), visitedVals);
-    if (failed(inLoop) || failed(outLoop))
-      return failure();
-
-    SmallVector<Value> foundDefs = inLoop.value();
-    foundDefs.append(outLoop.value());
-    return foundDefs;
-  } else {
-    // Induction variable
-    auto search = traverseCFForValueDefs(forOp.getOperand(0), visitedVals);
-    if (failed(search))
-      return failure();
-    return search.value();
-  }
-}
-
-FailureOr<SmallVector<Value>>
-traverseIfOpForDefs(scf::IfOp ifOp, int argIdx, SetVector<Value> &visitedVals) {
-  auto thenYield = ifOp.thenYield();
-  auto elseYield = ifOp.elseYield();
-
-  SmallVector<Value> foundDefs;
-  // Track all possible yielded values from then/else blocks
-  if (thenYield) {
-    auto ops =
-        traverseCFForValueDefs(thenYield->getOperand(argIdx), visitedVals);
-    if (failed(ops))
-      return failure();
-    foundDefs.append(ops.value());
-  }
-  if (elseYield) {
-    auto ops =
-        traverseCFForValueDefs(elseYield->getOperand(argIdx), visitedVals);
-    if (failed(ops))
-      return failure();
-    foundDefs.append(ops.value());
-  }
-  return foundDefs;
-}
-
-FailureOr<SmallVector<Value>>
-traverseWhileOpForDefs(scf::WhileOp whileOp, int argIdx,
-                       SetVector<Value> &visitedVals) {
-  auto terminator = whileOp.getYieldOp();
-  auto bodySearch =
-      traverseCFForValueDefs(terminator->getOperand(argIdx), visitedVals);
-  if (failed(bodySearch))
+  if (argIdx >= first.size() || argIdx >= second.size())
     return failure();
-  SmallVector<Value> foundDefs = bodySearch.value();
-  auto initSearch =
-      traverseCFForValueDefs(whileOp.getInits()[argIdx], visitedVals);
-  if (failed(initSearch))
+  auto defs = traverseCFForValueDefs(first[argIdx], visitedVals);
+  auto other = traverseCFForValueDefs(second[argIdx], visitedVals);
+  if (failed(defs) || failed(other))
     return failure();
-  foundDefs.append(initSearch.value());
-  return foundDefs;
+  defs->append(*other);
+  return defs;
 }
 
 FailureOr<SmallVector<Value>>
-traverseRegionBranchOpForDefs(RegionBranchOpInterface regionBranch, int argIdx,
-                              SetVector<Value> &visitedVals) {
-  // Deal with the case that convert_layout intakes from scf.if, etc.
-  llvm::SmallVector<scf::YieldOp> yieldOps;
-  regionBranch->walk([&](scf::YieldOp op) {
-    if (op->getParentOp() == regionBranch) {
-      yieldOps.push_back(op);
-    }
-  });
-
-  SmallVector<Value> foundDefs;
-  for (auto yieldOp : yieldOps) {
-    auto ops = traverseCFForValueDefs(yieldOp->getOperand(argIdx), visitedVals);
-    if (failed(ops))
+traverseRegionBranchOpForDefs(RegionBranchOpInterface regionBranch,
+                              unsigned argIdx, SetVector<Value> &visitedVals) {
+  if (auto ifOp = dyn_cast<scf::IfOp>(regionBranch.getOperation())) {
+    auto thenYield = ifOp.thenYield();
+    auto elseYield = ifOp.elseYield();
+    if (!thenYield || !elseYield)
       return failure();
-    foundDefs.append(ops.value());
+    return traverseIncomingDefs(thenYield->getOperands(),
+                                elseYield->getOperands(), argIdx, visitedVals);
   }
-  return foundDefs;
+  if (auto forOp = dyn_cast<scf::ForOp>(regionBranch.getOperation()))
+    return traverseIncomingDefs(forOp.getBody()->getTerminator()->getOperands(),
+                                forOp.getInitArgs(), argIdx, visitedVals);
+  if (auto whileOp = dyn_cast<scf::WhileOp>(regionBranch.getOperation())) {
+    auto args = whileOp.getConditionOp().getArgs();
+    if (argIdx >= args.size())
+      return failure();
+    return traverseCFForValueDefs(args[argIdx], visitedVals);
+  }
+  return failure();
 }
 
 /// For a given value, traverse the control flow graph yield structure to find
@@ -300,13 +248,21 @@ traverseCFForValueDefs(Value val, SetVector<Value> &visitedVals) {
   }
 
   // Traverse outside CFG operations
-  int argIdx = blockArg.getArgNumber();
-  if (auto forOp = dyn_cast<scf::ForOp>(parentOp))
-    return attachValue(traverseForOpForDefs(forOp, argIdx, visitedVals));
-  if (auto ifOp = dyn_cast<scf::IfOp>(parentOp))
-    return attachValue(traverseIfOpForDefs(ifOp, argIdx, visitedVals));
-  if (auto whileOp = dyn_cast<scf::WhileOp>(parentOp))
-    return attachValue(traverseWhileOpForDefs(whileOp, argIdx, visitedVals));
+  unsigned argIdx = blockArg.getArgNumber();
+  if (auto forOp = dyn_cast<scf::ForOp>(parentOp)) {
+    if (argIdx < forOp.getNumInductionVars())
+      return attachValue(
+          traverseCFForValueDefs(forOp.getLowerBound(), visitedVals));
+    argIdx -= forOp.getNumInductionVars();
+  }
+  if (auto whileOp = dyn_cast<scf::WhileOp>(parentOp);
+      whileOp && blockArg.getParentRegion() == &whileOp.getBefore())
+    return attachValue(traverseIncomingDefs(whileOp.getYieldOp()->getOperands(),
+                                            whileOp.getInits(), argIdx,
+                                            visitedVals));
+  if (auto branch = dyn_cast<RegionBranchOpInterface>(parentOp))
+    return attachValue(
+        traverseRegionBranchOpForDefs(branch, argIdx, visitedVals));
 
   LDBG("    can not traverse def-use chains, unsupported control flow "
        "operation");
@@ -383,15 +339,17 @@ traverseCFForValueUses(Value val, SetVector<Value> &visitedVals) {
       LDBG("      for op body num operands: "
            << forOp.getBody()->getNumArguments());
       assert(use.getOperandNumber() >= forOp.getNumControlOperands());
-      int blockArgIdx = use.getOperandNumber() - forOp.getNumControlOperands() +
-                        forOp.getNumInductionVars();
-      auto blockArg = forOp.getBody()->getArgument(blockArgIdx);
-      auto cfSearch = traverseCFForValueUses(blockArg, visitedVals);
-      if (failed(cfSearch))
-        return failure();
-      result.ops.append(cfSearch.value().ops);
-      result.transitiveCF.push_back(blockArg);
-      result.transitiveCF.append(cfSearch.value().transitiveCF);
+      unsigned iterIdx = use.getOperandNumber() - forOp.getNumControlOperands();
+      Value blockArg = forOp.getRegionIterArg(iterIdx);
+      Value forResult = forOp.getResult(iterIdx);
+      for (Value next : {blockArg, forResult}) {
+        auto cfSearch = traverseCFForValueUses(next, visitedVals);
+        if (failed(cfSearch))
+          return failure();
+        result.ops.append(cfSearch->ops);
+        result.transitiveCF.push_back(next);
+        result.transitiveCF.append(cfSearch->transitiveCF);
+      }
       continue;
     }
     if (auto whileOp = dyn_cast<scf::WhileOp>(user)) {
@@ -444,25 +402,24 @@ traverseCFForValueUses(Value val, SetVector<Value> &visitedVals) {
   return result;
 }
 
-/// Look for defining operation, hopping over control flow.
-///
-/// Gather all operations of type T within one def-use hop from val,
-/// control flow constructions are not considered as an operations.
-/// \returns true on success, false if analysis failed
-template <typename Op>
-FailureOr<SmallVector<Op>> findAllDefiningOps(Value val) {
+/// Find defining tt.load ops across CF; fail if any non-CF leaf is not tt.load.
+FailureOr<SmallVector<tt::LoadOp>> findAllStrictDefiningLoads(Value val) {
   SetVector<Value> visitedVals;
   auto candidates = traverseCFForValueDefs(val, visitedVals);
   if (failed(candidates))
     return failure();
-  SmallVector<Op> result;
+  SmallVector<tt::LoadOp> result;
   for (auto candidateValue : candidates.value()) {
-    auto op = candidateValue.getDefiningOp();
-    if (!op)
+    if (isa<BlockArgument>(candidateValue) ||
+        candidateValue.getDefiningOp<RegionBranchOpInterface>())
       continue;
-    if (auto typedOp = dyn_cast<Op>(op))
-      result.push_back(typedOp);
+    auto loadOp = candidateValue.getDefiningOp<tt::LoadOp>();
+    if (!loadOp)
+      return failure();
+    result.push_back(loadOp);
   }
+  if (result.empty())
+    return failure();
   return result;
 }
 
@@ -511,7 +468,10 @@ findReachableSMemOps(ttg::LocalLoadOp root) {
       } else if (isa<ttg::MemDescIndexOp>(candidate)) {
         smemOutput = candidate->getResult(0);
         smemOperand = candidate->getOperand(0);
-      } else if (isa<ttg::LocalLoadOp, ttg::LocalDeallocOp>(candidate)) {
+      } else if (auto localLoad = dyn_cast<ttg::LocalLoadOp>(candidate)) {
+        foundNetwork.localLoads.insert(localLoad);
+        smemOperand = candidate->getOperand(0);
+      } else if (isa<ttg::LocalDeallocOp>(candidate)) {
         smemOperand = candidate->getOperand(0);
       } else if (isa<ttg::AsyncCopyGlobalToLocalOp,
                      tt::hcugpu::BufferLoadToLocalOp>(candidate)) {
@@ -519,29 +479,28 @@ findReachableSMemOps(ttg::LocalLoadOp root) {
         LDBG(" skip because of direct-to-lds load");
         return failure();
       } else {
-        // this operation is not part of shared memory def-use network,
-        // algorithm should not reach this point
-        LDBG("  catched operation unrelated to shared memory" << *candidate);
-        // this is critical error, assert in debug mode.
-        assert(false && "  catched operation unrelated to shared memory");
+        LDBG(" skip because of unsupported shared memory op: " << *candidate);
         return failure();
       }
 
-      // Look backward
-      if (smemOperand) {
-        auto backwardSearch =
-            traverseCFForValueDefs(smemOperand, visitedValsBackward);
+      auto collectBackwardDefs = [&](Value val) -> LogicalResult {
+        auto backwardSearch = traverseCFForValueDefs(val, visitedValsBackward);
         if (failed(backwardSearch))
           return failure();
         for (auto def : backwardSearch.value()) {
           foundNetwork.sharedMemVals.push_back(def);
           if (Operation *op = def.getDefiningOp()) {
-            // additional check, to ignore control flow operations
             if (isa<ttg::MemDescIndexOp, ttg::LocalAllocOp>(op))
               nextTraversalStep.push_back(op);
+            else if (!isa<RegionBranchOpInterface>(op))
+              return failure();
           }
         }
-      }
+        return success();
+      };
+
+      if (smemOperand && failed(collectBackwardDefs(smemOperand)))
+        return failure();
 
       // Look forward
       if (smemOutput) {
@@ -550,6 +509,9 @@ findReachableSMemOps(ttg::LocalLoadOp root) {
         if (failed(forwardSearch))
           return failure();
         foundNetwork.sharedMemVals.append(forwardSearch.value().transitiveCF);
+        for (Value cfVal : forwardSearch.value().transitiveCF)
+          if (failed(collectBackwardDefs(cfVal)))
+            return failure();
         nextTraversalStep.append(forwardSearch.value().ops);
       }
     }
@@ -570,6 +532,129 @@ unsigned getMaxSizePerThread(RankedTensorType type, int dimIdx) {
   return std::max(1, maxSize);
 }
 
+unsigned estimateTensorVGPRs(Type type) {
+  auto tensorTy = dyn_cast<RankedTensorType>(type);
+  if (!tensorTy)
+    return 0;
+  unsigned elems = ttg::getTotalElemsPerThread(tensorTy);
+  unsigned bitWidth = tensorTy.getElementType().getIntOrFloatBitWidth();
+  return (elems * bitWidth + 31) / 32;
+}
+
+bool exceedsGfx936DotRegBudget(const GlobalToSharedMemoryOpChain &pattern,
+                               ttg::LocalLoadOp root) {
+  auto mod = root->getParentOfType<ModuleOp>();
+  auto arch = mod ? getHCUArch(mod) : std::nullopt;
+  if (!arch || arch->split(':').first != "gfx936")
+    return false;
+
+  // gfx936 has a unified 256-VGPR file and skips 4-cluster dot slicing;
+  // skip transpose when the consuming dot already exceeds 192 VGPRs/thread.
+  constexpr unsigned kMaxDotVGPRsForITT = 192;
+  auto exceeds = [&](Operation *dotOp) {
+    unsigned dotVGPRs = 0;
+    if (auto dot = dyn_cast<tt::DotOp>(dotOp)) {
+      dotVGPRs = estimateTensorVGPRs(dot.getType()) +
+                 estimateTensorVGPRs(dot.getA().getType()) +
+                 estimateTensorVGPRs(dot.getB().getType());
+    } else if (auto scaled = dyn_cast<tt::DotScaledOp>(dotOp)) {
+      dotVGPRs = estimateTensorVGPRs(scaled.getType()) +
+                 estimateTensorVGPRs(scaled.getA().getType()) +
+                 estimateTensorVGPRs(scaled.getB().getType());
+    } else {
+      return false;
+    }
+    return dotVGPRs > kMaxDotVGPRsForITT;
+  };
+  SmallVector<Value> worklist;
+  DenseSet<Value> visited;
+  auto enqueue = [&](Value v) {
+    if (v && visited.insert(v).second)
+      worklist.push_back(v);
+  };
+  for (auto load : pattern.localLoads)
+    enqueue(load.getResult());
+
+  while (!worklist.empty()) {
+    Value cur = worklist.pop_back_val();
+    for (OpOperand &use : cur.getUses()) {
+      Operation *user = use.getOwner();
+      if (exceeds(user))
+        return true;
+      if (auto yield = dyn_cast<scf::YieldOp>(user)) {
+        unsigned idx = use.getOperandNumber();
+        Operation *parent = yield->getParentOp();
+        if (auto ifOp = dyn_cast<scf::IfOp>(parent)) {
+          if (idx < ifOp.getNumResults())
+            enqueue(ifOp.getResult(idx));
+        } else if (auto forOp = dyn_cast<scf::ForOp>(parent)) {
+          if (idx < forOp.getRegionIterArgs().size())
+            enqueue(forOp.getRegionIterArg(idx));
+          if (idx < forOp.getNumResults())
+            enqueue(forOp.getResult(idx));
+        } else if (auto whileOp = dyn_cast<scf::WhileOp>(parent)) {
+          if (idx < whileOp.getBeforeArguments().size())
+            enqueue(whileOp.getBeforeArguments()[idx]);
+        }
+        continue;
+      }
+      if (auto cond = dyn_cast<scf::ConditionOp>(user)) {
+        unsigned idx = use.getOperandNumber();
+        if (idx > 0) {
+          if (auto whileOp = dyn_cast<scf::WhileOp>(cond->getParentOp())) {
+            unsigned argIdx = idx - 1;
+            if (argIdx < whileOp.getAfterArguments().size())
+              enqueue(whileOp.getAfterArguments()[argIdx]);
+            if (argIdx < whileOp.getNumResults())
+              enqueue(whileOp.getResult(argIdx));
+          }
+        }
+        continue;
+      }
+      if (auto forOp = dyn_cast<scf::ForOp>(user)) {
+        unsigned numControl = forOp.getNumControlOperands();
+        if (use.getOperandNumber() >= numControl) {
+          unsigned idx = use.getOperandNumber() - numControl;
+          if (idx < forOp.getRegionIterArgs().size())
+            enqueue(forOp.getRegionIterArg(idx));
+          auto getConstAPInt = [](Value v) -> std::optional<APInt> {
+            if (auto cst = v.getDefiningOp<arith::ConstantOp>())
+              if (auto intAttr = dyn_cast<IntegerAttr>(cst.getValue()))
+                return intAttr.getValue();
+            return std::nullopt;
+          };
+          auto lb = getConstAPInt(forOp.getLowerBound());
+          auto ub = getConstAPInt(forOp.getUpperBound());
+          auto step = getConstAPInt(forOp.getStep());
+          bool guaranteedNonEmpty = false;
+          if (lb && ub && step) {
+            if (forOp.getUnsignedCmp()) {
+              guaranteedNonEmpty = !step->isZero() && lb->ult(*ub);
+            } else {
+              guaranteedNonEmpty =
+                  (step->isStrictlyPositive() && lb->slt(*ub)) ||
+                  (step->isNegative() && lb->sgt(*ub));
+            }
+          }
+          if (!guaranteedNonEmpty && idx < forOp.getNumResults())
+            enqueue(forOp.getResult(idx));
+        }
+        continue;
+      }
+      if (auto whileOp = dyn_cast<scf::WhileOp>(user)) {
+        unsigned idx = use.getOperandNumber();
+        if (idx < whileOp.getBeforeArguments().size())
+          enqueue(whileOp.getBeforeArguments()[idx]);
+        continue;
+      }
+      if (user->getNumRegions() == 0 && user->getNumResults() == 1 &&
+          isMemoryEffectFree(user))
+        enqueue(user->getResult(0));
+    }
+  }
+  return false;
+}
+
 // Looking for def-use network of following kind:
 // ttg.local_alloc ---x
 //                    |
@@ -584,6 +669,8 @@ unsigned getMaxSizePerThread(RankedTensorType type, int dimIdx) {
 llvm::FailureOr<GlobalToSharedMemoryOpChain>
 matchInThreadTransposePattern(ttg::LocalLoadOp lLoad) {
   auto opTensorTy = cast<RankedTensorType>(lLoad.getType());
+  if (opTensorTy.getRank() != 2)
+    return failure();
   auto opEnc = opTensorTy.getEncoding();
   auto opDotOpEnc = dyn_cast<ttg::DotOperandEncodingAttr>(opEnc);
   if (!opDotOpEnc)
@@ -611,6 +698,34 @@ matchInThreadTransposePattern(ttg::LocalLoadOp lLoad) {
     return failure();
   }
 
+  // Require every local_load sharing this LDS allocation to want the same
+  // K-contiguous dot operand order and rotating shared layout.
+  Attribute expectedSharedEnc = createNewSharedEncoding(opTensorTy);
+  for (auto otherLoad : pattern.localLoads) {
+    auto otherTy = dyn_cast<RankedTensorType>(otherLoad.getType());
+    if (!otherTy || otherTy.getRank() != 2)
+      return failure();
+    auto otherDotEnc =
+        dyn_cast<ttg::DotOperandEncodingAttr>(otherTy.getEncoding());
+    if (!otherDotEnc ||
+        !isa<ttg::AMDMfmaEncodingAttr, ttg::AMDWmmaEncodingAttr>(
+            otherDotEnc.getParent())) {
+      LDBG("Shared buffer has non-dot-operand local_load consumer");
+      return failure();
+    }
+    int otherKDim = otherDotEnc.getOpIdx() == 0 ? 1 : 0;
+    if (otherKDim != kDimNum ||
+        createNewSharedEncoding(otherTy) != expectedSharedEnc) {
+      LDBG("Shared buffer has incompatible dot operand consumers");
+      return failure();
+    }
+  }
+
+  if (exceedsGfx936DotRegBudget(pattern, lLoad)) {
+    LDBG("Skip in-thread transpose: consuming dot exceeds gfx936 VGPR budget");
+    return failure();
+  }
+
   for (auto localMemStore : pattern.localAllocStores) {
     LDBG("processing local mem store operation: " << *localMemStore);
     // check if it is a local alloc with no predecessor
@@ -626,7 +741,7 @@ matchInThreadTransposePattern(ttg::LocalLoadOp lLoad) {
     if (order[0] == kDimNum) {
       return failure();
     }
-    auto globalLoadSearch = findAllDefiningOps<tt::LoadOp>(loadCandidate);
+    auto globalLoadSearch = findAllStrictDefiningLoads(loadCandidate);
     if (failed(globalLoadSearch)) {
       LDBG("Failed to traverse path to global loads");
       return failure();
@@ -659,12 +774,15 @@ matchInThreadTransposePattern(ttg::LocalLoadOp lLoad) {
   if (expectedLoadType.getRank() != 2)
     return failure();
 
+  // Only sub-32-bit dtypes benefit, and the transposed per-thread K tile
+  // must reach 32 bits to avoid degrading into ds_write_b16.
+  const unsigned elemBitwidth =
+      expectedLoadType.getElementType().getIntOrFloatBitWidth();
+  const unsigned minTransposedStoreBits = 32;
   auto kDimMaxSizePerThread = getMaxSizePerThread(expectedLoadType, kDimNum);
-  // kDimRepeats == 0 means loadType has unexpected layout
-  // kDimRepeats == 1 means there are no room in k dimension in layout to
-  // transpose in registers
-  if (kDimMaxSizePerThread < 2) {
-    LDBG("Can not extend load layout");
+  if (elemBitwidth > 16 || kDimMaxSizePerThread < 2 ||
+      kDimMaxSizePerThread * elemBitwidth < minTransposedStoreBits) {
+    LDBG("Skip in-thread transpose: insufficient sub-dword store width");
     return failure();
   }
 

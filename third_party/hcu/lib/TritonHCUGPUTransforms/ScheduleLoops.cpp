@@ -81,6 +81,10 @@ namespace tt = mlir::triton;
 namespace ttg = mlir::triton::gpu;
 
 using mlir::triton::HCU::AttrBypassLDS;
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+using mlir::triton::HCU::AttrPipelinedLoadDist;
+using mlir::triton::HCU::AttrScheduledLoads;
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 
 namespace mlir {
 
@@ -188,6 +192,18 @@ mlir::ChainedDotSchedule::checkPreconditions(scf::ForOp forOp, int numStages,
     return failure();
   }
 
+  // Avoid reordering or hoisting volatile loads across chained dot stages.
+  auto hasVolatile = forOp.getBody()->walk([](Operation *op) {
+    if (auto load = dyn_cast<tt::LoadOp>(op); load && load.getIsVolatile())
+      return WalkResult::interrupt();
+    if (auto load = dyn_cast<tt::MatrixLoadOp>(op);
+        load && load.getIsVolatile())
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  if (hasVolatile.wasInterrupted())
+    return failure();
+
   return success();
 }
 
@@ -233,7 +249,7 @@ static bool isCoalesced(RankedTensorType loadType,
   const unsigned targetContigPerWarp =
       targetLLAttr.getContigPerWarp()[contigDim];
   const unsigned originalContigPerWarp =
-      targetLLAttr.getContigPerWarp()[contigDim];
+      ttg::toLinearEncoding(loadType).getContigPerWarp()[contigDim];
   auto targetLL = targetLLAttr.toLinearLayout(shape);
 
   // 1) Require that the linear layout provides at least as much per-thread and
@@ -374,8 +390,8 @@ LogicalResult scheduleLoads(const LoadToInfoMap &loadToInfo, int maxDist,
   // with a non-one step in case the number of stages given by the user is
   // large.
   assert(numStages >= 2 && "requires num_stages=2 at least");
-  unsigned stagesBetweenLoads = llvm::divideCeil(numStages - 2, maxDist + 1);
-  LDBG("stagesBetweenLoads = " << stagesBetweenLoads);
+  int step = computeLoadStageStep(numStages, maxDist);
+  LDBG("stagesBetweenLoads = " << step);
 
   // Put the root uses of the loads in the last stage.
   for (auto &[loadOp, info] : loadToInfo) {
@@ -386,8 +402,8 @@ LogicalResult scheduleLoads(const LoadToInfoMap &loadToInfo, int maxDist,
 
   // Assign stages to the loads.
   for (auto [loadOp, info] : loadToInfo) {
-    int stage = (maxDist - info.distToUse) * stagesBetweenLoads;
-    schedule.insert(loadOp, stages[stage], clusters[SCHED_GLOBAL_LOAD]);
+    int stage = (maxDist - info.distToUse) * step;
+    schedule.insert(loadOp, stage, clusters[SCHED_GLOBAL_LOAD]);
   }
 
   return success();
@@ -397,7 +413,9 @@ void initSymbolicSchedule(int maxDist, Stages &stages, int numStages,
                           Clusters &clusters, tt::CoarseSchedule &schedule) {
   int lastStage = numStages - 1;
   stages[SCHED_GLOBAL_LOAD] = 0;
+#ifndef __FLAGTREE_PIPELINE_ENHANCE__
   stages[SCHED_LOCAL_STORE] = maxDist;
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   stages[SCHED_LOCAL_LOAD] = lastStage;
   stages[SCHED_COMPUTE] = lastStage;
   stages[SCHED_ASYNC_WAIT] = stages[SCHED_LOCAL_LOAD];
@@ -582,12 +600,35 @@ buildSchedule(scf::ForOp &forOp, int numStages, const LoadToInfoMap &loadToInfo,
 }
 } // namespace ChainedDotSchedule
 
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+void pipelineLoop(scf::ForOp forOp, int numStages, bool prefetchIndexLoads) {
+#else  // __FLAGTREE_PIPELINE_ENHANCE__
 void pipelineLoop(scf::ForOp forOp, int numStages) {
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
+  // streamPredication cannot predicate tt.matrix_load.
+  auto hasMatrixLoad = forOp.getBody()->walk(
+      [](tt::MatrixLoadOp) { return WalkResult::interrupt(); });
+  if (hasMatrixLoad.wasInterrupted())
+    return;
+
   triton::HCU::ModuleAxisInfoAnalysis axisInfoAnalysis(
       forOp->getParentOfType<ModuleOp>());
 
   llvm::MapVector<Operation *, std::pair<int, Operation *>> loadOpToIndLevel =
       getIndirectLevel(axisInfoAnalysis, forOp, numStages);
+
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+  if (!prefetchIndexLoads) {
+    // Keep indirect index loads synchronous so data loads keep full stage
+    // depth.
+    llvm::MapVector<Operation *, std::pair<int, Operation *>> directLoads;
+    for (const auto &[load, info] : loadOpToIndLevel) {
+      if (info.first == 0)
+        directLoads.insert({load, info});
+    }
+    loadOpToIndLevel = std::move(directLoads);
+  }
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 
   LLVM_DEBUG({
     LDBG("Found " << loadOpToIndLevel.size() << " loads to pipeline:");
@@ -629,6 +670,16 @@ void pipelineLoop(scf::ForOp forOp, int numStages) {
     return;
   }
 
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+  // Tag scheduled loads so LowerLoops stays consistent with ScheduleLoops.
+  Builder b(forOp.getContext());
+  for (const auto &[load, info] : loadToInfo) {
+    if (schedule.count(load) > 0)
+      load->setAttr(AttrPipelinedLoadDist, b.getI32IntegerAttr(info.distToUse));
+  }
+  forOp->setAttr(AttrScheduledLoads, b.getUnitAttr());
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
+
   schedule.serialize(forOp);
 }
 } // namespace
@@ -652,7 +703,11 @@ struct ScheduleLoops : impl::TritonHCUGPUScheduleLoopsBase<ScheduleLoops> {
         continue;
       }
       int numStagesThis = tt::getNumStagesOrDefault(forOp, numStages);
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+      pipelineLoop(forOp, numStagesThis, prefetchIndexLoads);
+#else  // __FLAGTREE_PIPELINE_ENHANCE__
       pipelineLoop(forOp, numStagesThis);
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
     }
   }
 };

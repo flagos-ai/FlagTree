@@ -1,3 +1,10 @@
+set(TritonHCUGPUTransformsPipelineEnhanceSources)
+if(FLAGTREE_PIPELINE_ENHANCE)
+  list(APPEND TritonHCUGPUTransformsPipelineEnhanceSources
+    MergeDuplicateLoads.cpp
+  )
+endif()
+
 add_triton_library(TritonHCUGPUTransforms
   # AccelerateHCUMatmul.cpp
   BlockPingpong.cpp
@@ -11,6 +18,7 @@ add_triton_library(TritonHCUGPUTransforms
   Pipeline.cpp
   ScheduleLoops.cpp
   LowerLoops.cpp
+  ${TritonHCUGPUTransformsPipelineEnhanceSources}
   # MfmaGroup.cpp
   WmmaGroup.cpp
   InThreadTranspose.cpp

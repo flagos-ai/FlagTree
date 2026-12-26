@@ -651,6 +651,8 @@ class hcu_knobs(base_knobs):
 
     use_async_copy: env_bool = env_bool("TRITON_HIP_USE_ASYNC_COPY")
     scalarize_packed_fops: env_bool = env_bool("AMDGCN_SCALARIZE_PACKED_FOPS")
+    # flagtree pipeline enhance: gates pipeline_index_prefetch=False and pipeline_merge_loads.
+    pipeline_enhance: env_bool = env_bool("FLAGTREE_PIPELINE_ENHANCE", True)  # flagtree pipeline enhance
 
 
 # flagtree metax

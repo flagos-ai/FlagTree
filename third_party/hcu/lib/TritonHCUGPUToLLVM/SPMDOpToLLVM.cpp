@@ -39,7 +39,15 @@ struct CondBarrierOpConversion
         rewriter.splitBlock(currentBlock, rewriter.getInsertionPoint());
     Block *trueBlock = rewriter.createBlock(afterCondBarBlock);
     rewriter.setInsertionPointToEnd(currentBlock);
-    LLVM::CondBrOp::create(rewriter, loc, adaptor.getPred(), trueBlock,
+    // Make the predicate wave-uniform via readfirstlane so LLVM emits a scalar
+    // branch around s_barrier instead of divergent s_and_saveexec_b64 (which
+    // can elide s_cbranch_execz and execute s_barrier even when EXEC == 0).
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    Value predI32 = b.zext(i32_ty, adaptor.getPred());
+    Value uniformPredI32 =
+        ROCDL::ReadfirstlaneOp::create(rewriter, loc, i32_ty, predI32);
+    Value uniformPred = b.icmp_ne(uniformPredI32, b.i32_val(0));
+    LLVM::CondBrOp::create(rewriter, loc, uniformPred, trueBlock,
                            afterCondBarBlock);
 
     // conditional barrier
