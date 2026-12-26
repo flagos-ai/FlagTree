@@ -1,3 +1,6 @@
+#ifdef __MCTLE__
+#include "mctle/dialect/include/Conversion/TleToLLVM/MemDescAliasOpToLLVM.h"
+#endif
 #include "mlir/Support/LLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
@@ -601,4 +604,7 @@ void mlir::triton::populateViewOpToLLVMPatterns(
   patterns.add<MemDescSubsliceOpConversion, MemDescIndexOpConversion>(
       typeConverter, benefit);
   patterns.add<MemDescReinterpretOpConversion>(typeConverter, benefit);
+#ifdef __MCTLE__
+  patterns.add<mctle::MemDescAliasOpConversion>(typeConverter, benefit);
+#endif
 }

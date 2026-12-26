@@ -1894,16 +1894,20 @@ PLUGIN_EXPORT void init_triton_ir(py::module &&m) {
       .def("create_gather",
            [](TritonOpBuilder &self, Value src, Value indices, int axis)
                -> Value { return self.create<GatherOp>(src, indices, axis); })
-      .def("get_memdesc_type",
-           [](TritonOpBuilder &self, const std::vector<int64_t> &shape,
-              Type elementType, Attribute encoding, const std::string &storage,
-              const std::vector<int64_t> &allocShape) -> Type {
-             if (storage != "smem")
-               throw py::value_error("MetaX TLE buffers require shared memory");
-             auto space = ttg::SharedMemorySpaceAttr::get(self.getContext());
-             return ttg::MemDescType::get(shape, elementType, encoding, space,
-                                          /*mutableMemory=*/true, allocShape);
-           })
+      .def(
+          "get_memdesc_type",
+          [](TritonOpBuilder &self, const std::vector<int64_t> &shape,
+             Type elementType, Attribute encoding, const std::string &storage,
+             const std::optional<std::vector<int64_t>> &allocShape) -> Type {
+            if (storage != "smem")
+              throw py::value_error("MetaX TLE buffers require shared memory");
+            auto space = ttg::SharedMemorySpaceAttr::get(self.getContext());
+            return ttg::MemDescType::get(shape, elementType, encoding, space,
+                                         /*mutableMemory=*/true,
+                                         allocShape ? *allocShape : shape);
+          },
+          py::arg("shape"), py::arg("element_type"), py::arg("encoding"),
+          py::arg("storage"), py::arg("alloc_shape") = py::none())
       .def("create_memdesc_index",
            [](TritonOpBuilder &self, Type resultType, Value source,
               Value index) -> Value {
