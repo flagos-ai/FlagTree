@@ -587,6 +587,144 @@ struct FixupIfOp : public OpRewritePattern<scf::IfOp> {
   }
 };
 
+/// Propagate singleton tensor<1xT> promotion across scf.while loop-carried
+/// arguments, conditions, and results (mirroring FixupForOp and FixupIfOp).
+struct FixupWhileOp : public OpRewritePattern<scf::WhileOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(scf::WhileOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getBefore().getBlocks().size() != 1 ||
+        op.getAfter().getBlocks().size() != 1)
+      return failure();
+    Block *beforeBlock = op.getBeforeBody();
+    Block *afterBlock = op.getAfterBody();
+    if (!beforeBlock->mightHaveTerminator() ||
+        !afterBlock->mightHaveTerminator())
+      return failure();
+    auto condOp = dyn_cast<scf::ConditionOp>(beforeBlock->getTerminator());
+    auto yieldOp = dyn_cast<scf::YieldOp>(afterBlock->getTerminator());
+    if (!condOp || !yieldOp)
+      return failure();
+    if (op.getInits().size() != beforeBlock->getNumArguments() ||
+        yieldOp.getNumOperands() != beforeBlock->getNumArguments() ||
+        condOp.getArgs().size() != afterBlock->getNumArguments() ||
+        op.getNumResults() != afterBlock->getNumArguments())
+      return failure();
+
+    auto isSingletonTensor = [](Type type) -> RankedTensorType {
+      auto tensor = dyn_cast<RankedTensorType>(type);
+      if (tensor && tensor.getRank() == 1 && tensor.getDimSize(0) == 1)
+        return tensor;
+      return {};
+    };
+
+    SmallVector<Value> newInits = llvm::to_vector(op.getInits());
+    SmallVector<Type> newBeforeTypes(beforeBlock->getArgumentTypes());
+    SmallVector<Value> newYields = llvm::to_vector(yieldOp.getOperands());
+    bool changed = false;
+
+    for (unsigned i = 0; i < newBeforeTypes.size(); ++i) {
+      RankedTensorType promotedType = isSingletonTensor(newYields[i].getType());
+      if (!promotedType)
+        promotedType = isSingletonTensor(newInits[i].getType());
+      if (!promotedType)
+        continue;
+      auto matchesPromoted = [&](Type t) {
+        return t == promotedType || t == promotedType.getElementType();
+      };
+      if (!matchesPromoted(newBeforeTypes[i]) ||
+          !matchesPromoted(newInits[i].getType()) ||
+          !matchesPromoted(newYields[i].getType()))
+        continue;
+      if (newBeforeTypes[i] == promotedType &&
+          newInits[i].getType() == promotedType &&
+          newYields[i].getType() == promotedType)
+        continue;
+      newBeforeTypes[i] = promotedType;
+      changed = true;
+    }
+
+    SmallVector<Type> newResultTypes(op.getResultTypes());
+    SmallVector<bool> promotedResult(op.getNumResults(), false);
+    for (unsigned j = 0; j < condOp.getArgs().size(); ++j) {
+      Value condArg = condOp.getArgs()[j];
+      Type effectiveType = condArg.getType();
+      if (auto blockArg = dyn_cast<BlockArgument>(condArg);
+          blockArg && blockArg.getOwner() == beforeBlock)
+        effectiveType = newBeforeTypes[blockArg.getArgNumber()];
+      RankedTensorType promotedType = isSingletonTensor(effectiveType);
+      if (!promotedType)
+        continue;
+      if (newResultTypes[j] == promotedType &&
+          afterBlock->getArgument(j).getType() == promotedType)
+        continue;
+      if (newResultTypes[j] != promotedType.getElementType() &&
+          newResultTypes[j] != promotedType)
+        continue;
+      newResultTypes[j] = promotedType;
+      promotedResult[j] = true;
+      changed = true;
+    }
+
+    if (!changed)
+      return failure();
+
+    Location loc = op.getLoc();
+    rewriter.setInsertionPoint(op);
+    for (unsigned i = 0; i < newBeforeTypes.size(); ++i) {
+      if (newInits[i].getType() != newBeforeTypes[i])
+        newInits[i] = rewriter.create<mlir::triton::SplatOp>(
+            loc, newBeforeTypes[i], newInits[i]);
+    }
+    rewriter.setInsertionPoint(yieldOp);
+    for (unsigned i = 0; i < newBeforeTypes.size(); ++i) {
+      if (newYields[i].getType() != newBeforeTypes[i])
+        newYields[i] = rewriter.create<mlir::triton::SplatOp>(
+            loc, newBeforeTypes[i], newYields[i]);
+    }
+    rewriter.modifyOpInPlace(yieldOp, [&] {
+      for (unsigned i = 0; i < newYields.size(); ++i)
+        yieldOp->setOperand(i, newYields[i]);
+    });
+
+    rewriter.setInsertionPoint(op);
+    auto newOp = scf::WhileOp::create(rewriter, loc, newResultTypes, newInits);
+
+    SmallVector<Location> beforeLocs(newBeforeTypes.size(), loc);
+    Block *newBefore = rewriter.createBlock(&newOp.getBefore(), {},
+                                            newBeforeTypes, beforeLocs);
+    newBefore->getOperations().splice(newBefore->end(),
+                                      beforeBlock->getOperations());
+    for (auto [oldArg, newArg] :
+         llvm::zip(beforeBlock->getArguments(), newBefore->getArguments()))
+      oldArg.replaceAllUsesWith(newArg);
+
+    SmallVector<Location> afterLocs(newResultTypes.size(), loc);
+    Block *newAfter =
+        rewriter.createBlock(&newOp.getAfter(), {}, newResultTypes, afterLocs);
+    newAfter->getOperations().splice(newAfter->end(),
+                                     afterBlock->getOperations());
+    for (auto [oldArg, newArg] :
+         llvm::zip(afterBlock->getArguments(), newAfter->getArguments()))
+      oldArg.replaceAllUsesWith(newArg);
+
+    rewriter.setInsertionPointAfter(newOp);
+    SmallVector<Value> replacements;
+    replacements.reserve(op.getNumResults());
+    for (auto [original, value] :
+         llvm::zip(op.getResults(), newOp.getResults())) {
+      Value replacement = value;
+      if (promotedResult[original.getResultNumber()] &&
+          requiresScalar(original))
+        replacement = extractScalarZero(value, loc, rewriter);
+      replacements.push_back(replacement);
+    }
+    rewriter.replaceOp(op, replacements);
+    return success();
+  }
+};
+
 //===----------------------------------------------------------------------===//
 // Pattern 7 — Expand scalar tt.addptr → T
 //===----------------------------------------------------------------------===//
@@ -719,8 +857,8 @@ struct LegalizeTritonOpsPass
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
     patterns.add<ExpandReduce, ExpandAddPtr, EliminateExtract, ExpandSplat,
-                 FixupForOp, FixupIfOp, LiftElementwiseOp, LiftSelect,
-                 LiftAddPtr, LiftLoad, LiftStore, LiftBitcast,
+                 FixupForOp, FixupIfOp, FixupWhileOp, LiftElementwiseOp,
+                 LiftSelect, LiftAddPtr, LiftLoad, LiftStore, LiftBitcast,
                  ExpandPointerRemainder<arith::RemSIOp, arith::DivSIOp>,
                  ExpandPointerRemainder<arith::RemUIOp, arith::DivUIOp>>(
         &getContext());
