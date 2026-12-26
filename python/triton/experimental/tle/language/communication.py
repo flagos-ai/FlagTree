@@ -331,6 +331,7 @@ def create_dist_tensor(buf_tensor):
     buf_ptr = buf_tensor.data_ptr()
     buf_size = buf_tensor.numel() * buf_tensor.element_size()
 
+    win = None
     if not _is_xpu:
         backend = _runtime if _runtime is not None else backend_adapter
         win_flags = getattr(backend, "window_registration_flags", FLAGCX_WIN_COLL_SYMMETRIC)
