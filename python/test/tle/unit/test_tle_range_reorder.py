@@ -1,4 +1,6 @@
 """tle.range(..., reorder=...) frontend: argument checking and the tt.reorder hint."""
+import hashlib
+
 import pytest
 import torch
 import triton
@@ -6,13 +8,14 @@ import triton.experimental.tle.language as tle_lang
 import triton.language as tl
 from triton import knobs
 from triton._C.libtriton import ir
+from triton._flagtree_backend import FLAGTREE_BACKEND
 from triton.backends import backends
 from triton.backends.compiler import GPUTarget
 from triton.compiler.compiler import ASTSource, make_backend
 from triton.runtime.jit import create_function_from_signature
 
 _TARGETS = [
-    target for target in (GPUTarget("cuda", 90, 32), GPUTarget("hip", "gfx1100", 32)) if any(
+    target for target in (GPUTarget("cuda", 90, 32), GPUTarget("hip", "gfx1100", 32), GPUTarget("musa", 31, 32)) if any(
         backend.compiler.supports_target(target) for backend in backends.values())
 ]
 
@@ -137,6 +140,8 @@ def _binary_schedule(reorder):
 @pytest.mark.skip_if_tle_unsupported("range")
 @pytest.mark.parametrize("order", [(True, 1), (1, True)])
 def test_true_and_one_are_compiled_separately(order):
+    if FLAGTREE_BACKEND in ("hcu", "ppu"):
+        pytest.skip("requires a PTX target")
     if not knobs.language.reorder_loop_loads:
         pytest.skip("FLAGTREE_REORDER_LOOP_LOADS=0 drops the hint")
     # A list, not a dict: True and 1 are the same dict key.
@@ -147,3 +152,72 @@ def test_true_and_one_are_compiled_separately(order):
         # True issues all four loads first, k = 1 interleaves one iteration ahead.
         expected = "LLLLSSSS" if value is True else "LLSLSLSS"
         assert schedule.startswith(expected), (order, schedules)
+
+
+def _compile_musa_reorder(reorder):
+    x = torch.arange(16, dtype=torch.int32, device="musa")
+    y = torch.empty_like(x)
+    kernel = _copy_loop_binary[(1, )](x, y, REORDER=reorder)
+    torch.musa.synchronize()
+    assert torch.equal(y, x)
+    return kernel
+
+
+@pytest.mark.skipif(not any(target.backend == "musa" for target in _TARGETS), reason="requires a MUSA target")
+@pytest.mark.skipif(not hasattr(torch, "musa") or not torch.musa.is_available(), reason="requires a MUSA device")
+def test_true_and_one_compile_separately_on_musa():
+    kernels = [_compile_musa_reorder(value) for value in (True, 1)]
+    hashes = [hashlib.sha256(kernel.asm["llir"].encode()).hexdigest() for kernel in kernels]
+    assert hashes[0] != hashes[1]
+    assert all("tt.reorder" not in kernel.asm["ttgir"] for kernel in kernels)
+
+
+def _compile_hcu_reorder(reorder):
+    x = torch.arange(16, dtype=torch.int32, device="cuda")
+    y = torch.empty_like(x)
+    kernel = _copy_loop_binary[(1, )](x, y, REORDER=reorder)
+    torch.cuda.synchronize()
+    assert torch.equal(y, x)
+    return kernel
+
+
+@pytest.mark.skipif(FLAGTREE_BACKEND != "hcu", reason="requires an HCU build")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an HCU device")
+@pytest.mark.skipif(not hasattr(ir.builder, "ensure_ttg_layout_attrs"), reason="requires __TLE__ build")
+@pytest.mark.skip_if_tle_unsupported("range")
+def test_true_and_one_compile_separately_on_hcu():
+    if not knobs.language.reorder_loop_loads:
+        pytest.skip("FLAGTREE_REORDER_LOOP_LOADS=0 drops the hint")
+    kernels = [_compile_hcu_reorder(value) for value in (True, 1)]
+    hashes = [hashlib.sha256(kernel.asm["llir"].encode()).hexdigest() for kernel in kernels]
+    assert hashes[0] != hashes[1]
+    assert all("tt.reorder" not in kernel.asm["ttgir"] for kernel in kernels)
+
+
+def _compile_ppu_reorder(reorder):
+    x = torch.arange(16, dtype=torch.int32, device="cuda")
+    y = torch.empty_like(x)
+    kernel = _copy_loop_binary[(1, )](x, y, REORDER=reorder)
+    torch.cuda.synchronize()
+    assert torch.equal(y, x)
+    return kernel
+
+
+@pytest.mark.skipif(FLAGTREE_BACKEND != "ppu", reason="requires a PPU build")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a PPU device")
+@pytest.mark.skipif(not hasattr(ir.builder, "ensure_ttg_layout_attrs"), reason="requires __TLE__ build")
+@pytest.mark.skip_if_tle_unsupported("range")
+def test_true_and_one_compile_separately_on_ppu():
+    if not knobs.language.reorder_loop_loads:
+        pytest.skip("FLAGTREE_REORDER_LOOP_LOADS=0 drops the hint")
+    kernels = [_compile_ppu_reorder(value) for value in (True, 1)]
+    hashes = [hashlib.sha256(kernel.asm["llir"].encode()).hexdigest() for kernel in kernels]
+    assert hashes[0] != hashes[1]
+    assert all("tt.reorder" not in kernel.asm["ttgir"] for kernel in kernels)
+    schedules = [
+        "".join("L" if "tt.load" in line else "S"
+                for line in kernel.asm["ttir"].splitlines()
+                if "tt.load" in line or "tt.store" in line)
+        for kernel in kernels
+    ]
+    assert schedules == ["LLLLSSSS", "LLSLSLSS"]
