@@ -175,3 +175,34 @@ module attributes {"ttg.num-warps" = 4 : i32} {
 // CHECK:           %[[VAL_2:.*]] = arith.cmpi sgt, %[[VAL_1]], %[[VAL_0]] : tensor<128xi32>
 // CHECK:           tt.return %[[VAL_2]] : tensor<128xi1>
 // CHECK:         }
+
+// -----
+
+// The loop trip count estimate must use the smallest lower bound and the largest
+// upper bound. Taking the largest lower bound as well (2147483584 here) made this
+// loop look as if it ran once, so the loop-carried ring index kept its initial range and the
+// compare that wraps it was folded to true (a pipelined loop then indexed
+// beyond its buffers).
+module attributes {"ttg.num-warps" = 4 : i32} {
+  tt.func @dontfoldringindex(%x: i32, %ub: i32) -> i32 {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %c64 = arith.constant 64 : i32
+    %q = arith.divsi %x, %c64 : i32
+    %lb = arith.muli %q, %c64 : i32
+    %res = scf.for %iv = %lb to %ub step %c64 iter_args(%idx = %c0) -> (i32) : i32 {
+      %next = arith.addi %idx, %c1 : i32
+      %inrange = arith.cmpi slt, %next, %c2 : i32
+      %wrapped = arith.select %inrange, %next, %c0 : i32
+      scf.yield %wrapped : i32
+    }
+    tt.return %res : i32
+  }
+}
+
+// CHECK-LABEL:   tt.func @dontfoldringindex
+// CHECK:           scf.for
+// CHECK:             arith.cmpi slt
+// CHECK-NEXT:        arith.select
+// CHECK:           tt.return
