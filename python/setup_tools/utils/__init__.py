@@ -55,7 +55,7 @@ class SubmoduleRegistrar:
 
 _flagcx_backend = flagtree_configs.flagtree_backend or "nvidia"
 _flagcx_commit = ("a53e18eaf22446216e1b3528526a9fce6f853a8a"
-                  if _flagcx_backend == "mthreads" else "36bf2c56a1de599d4fd09ad134f0593babd0ae16")
+                  if _flagcx_backend in ("mthreads", "metax") else "36bf2c56a1de599d4fd09ad134f0593babd0ae16")
 
 global submodule_registrar
 submodule_registrar = SubmoduleRegistrar(submodules=(

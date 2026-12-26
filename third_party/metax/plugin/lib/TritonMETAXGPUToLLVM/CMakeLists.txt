@@ -26,3 +26,7 @@ add_triton_library(TritonMETAXGPUToLLVM
     LINK_LIBS PUBLIC
     TritonGPUToLLVM
 )
+
+if(FLAGCX_ENABLED AND TARGET FlagCxToLLVM)
+  target_link_libraries(TritonMETAXGPUToLLVM PRIVATE FlagCxToLLVM)
+endif()
