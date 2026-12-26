@@ -12,8 +12,10 @@
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/SharedMemoryAlignment.h"
 #include "triton/Tools/GenericSwizzling.h"
 #include "triton/Tools/LayoutUtils.h"
+#include "llvm/Support/MathExtras.h"
 #ifdef __TLE__
 #include "tle/dialect/include/IR/Dialect.h"
 #endif
@@ -39,11 +41,49 @@ struct AllocateSharedMemoryNv
 
   void runOnOperation() override {
     ModuleOp mod = getOperation();
+    constexpr size_t symbolAlignment =
+        mlir::triton::gpu::kNvidiaSharedMemorySymbolAlignment;
+    size_t alignment = symbolAlignment;
+    auto result = mod.walk([&](mlir::triton::gpu::LocalAllocOp alloc) {
+      auto attr = alloc->getAttrOfType<IntegerAttr>("alignment");
+      if (!attr)
+        return WalkResult::advance();
+      int64_t bytes = attr.getInt();
+      if (bytes <= 0 || !llvm::isPowerOf2_64(bytes)) {
+        alloc.emitOpError("alignment must be a positive power of two");
+        return WalkResult::interrupt();
+      }
+      alignment = std::max(alignment, static_cast<size_t>(bytes));
+      return WalkResult::advance();
+    });
+    if (result.wasInterrupted())
+      return signalPassFailure();
+
+    // Call frame placement must account for the callee's alignment too.
+    Builder builder(mod.getContext());
+    if (alignment > symbolAlignment)
+      mod->setAttr(mlir::triton::gpu::kSharedMemoryAlignmentAttr,
+                   builder.getI32IntegerAttr(alignment));
+    else
+      mod->removeAttr(mlir::triton::gpu::kSharedMemoryAlignmentAttr);
+
     mlir::triton::NVIDIA::TargetInfo targetInfo(computeCapability, ptxVersion);
     ModuleAllocation allocation(
         mod, mlir::triton::nvidia_gpu::getNvidiaAllocationAnalysisScratchSizeFn(
                  targetInfo));
     mlir::triton::gpu::attachAllocationSizeAndOffsetAttr(mod, allocation);
+
+    // The CUDA dynamic shared-memory symbol can begin after reserved storage.
+    // Leave room to align its address before applying the allocator's offsets.
+    if (alignment == symbolAlignment)
+      return;
+    size_t paddedSize =
+        allocation.getSharedMemorySize() + (alignment - symbolAlignment);
+    if (paddedSize > std::numeric_limits<int32_t>::max()) {
+      mod.emitError("aligned shared memory allocation exceeds the size limit");
+      return signalPassFailure();
+    }
+    mod->setAttr("ttg.shared", builder.getI32IntegerAttr(paddedSize));
   }
 };
 } // namespace
