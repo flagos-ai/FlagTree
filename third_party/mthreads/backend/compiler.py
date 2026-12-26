@@ -8,7 +8,6 @@ except ImportError:
     tle = None
     COMMON_IR_ENABLED = False
 from triton import knobs
-from triton.runtime._distributed import DistributedRtContext
 from triton.runtime.errors import OutOfResources, PTXASError
 
 from dataclasses import dataclass
@@ -1250,10 +1249,6 @@ class MUSABackend(BaseBackend):
         tle_mod = getattr(mthreads, "tle", None)
         if tle_mod is not None and hasattr(tle_mod, "passes"):
             tle_mod.passes.add_fuse_remote_transfers(pm)
-            # flagtree tle distributed: after fuse, prepend lite device_comm/mem
-            # params while remote transfer bindings still use pre-shift arg indices.
-            if (DistributedRtContext().is_lite_mode and hasattr(tle_mod.passes, "add_params_for_distribution")):
-                tle_mod.passes.add_params_for_distribution(pm)
 
         passes.ttir.add_convert_to_ttgpuir(pm, f"musa:{arch}", opt.num_warps, opt.warp_size, opt.num_ctas)
         passes.ttgpuir.add_coalesce(pm)
@@ -1321,6 +1316,10 @@ class MUSABackend(BaseBackend):
         passes.common.add_canonicalizer(pm)
         if capability == 31:
             mthreads.passes.ttgpuir.add_mark_inplace_loads(pm, opt.inplace_alias_pairs)
+        # Keep original argument ordinals through fusion and MP31 alias analysis.
+        # The pass only prepends handles actually used by this kernel.
+        if tle_mod is not None and hasattr(tle_mod, "passes"):
+            tle_mod.passes.add_params_for_distribution(pm)
         if hasattr(mthreads.passes.ttgpuir, "add_tle_lower_barrier_allocations"):
             mthreads.passes.ttgpuir.add_tle_lower_barrier_allocations(pm)
         if hasattr(mthreads.passes.ttgpuir, "add_tle_lower_tme_transactions"):
@@ -1334,6 +1333,8 @@ class MUSABackend(BaseBackend):
             mthreads.passes.ttgpuir.add_tle_finalize_explicit_layouts(pm)
         pm.run(mod, "make_ttgir")
         metadata["uses_sqmma"] = _module_uses_sqmma(mod)
+        handles = mod.get_operation().get_str_attr("musa.flagcx_handles")
+        metadata["flagcx_handles"] = [int(h) for h in handles.split(",")] if handles else []
         metadata["tle_remote_buffer_bindings"] = mod.get_operation().get_str_attr("tle.remote_buffer_bindings") or ""
         # launch_cooperative_grid may be toggled during frontend mesh/barrier
         # lowering; refresh metadata like nvidia so the launcher sees False on

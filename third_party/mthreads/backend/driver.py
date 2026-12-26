@@ -11,7 +11,6 @@ from triton.backends.mthreads._musa_arch import musa_capability_from_arch, musa_
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import DriverBase
 from triton.runtime import _allocation
-from triton.runtime._distributed import DistributedRtContext
 from triton.runtime.build import compile_module_from_src
 
 dirname = os.path.dirname(os.path.realpath(__file__))
@@ -827,19 +826,16 @@ class MusaLauncher(object):
         self.metadata = metadata
         self._debug_enabled = bool(getattr(metadata, "debug_launch_hidden_arg", False))
 
-        # flagtree tle distributed: match nvidia/iluvatar/enflame lite injection.
-        # add_params_for_distribution prepends two i64 params; jit.run supplies
-        # [ctx.comm_ptr, ctx.mem_ptr] (create_dist_tensor swap => mem, then comm).
-        # user_arg_count is recorded above, before this prepend, so debugger
-        # slices stay on the bound user args.
-        if DistributedRtContext().is_lite_mode:
+        # Use the cached kernel ABI even if buffers were registered since compilation.
+        count = len(getattr(metadata, "flagcx_handles", ()))
+        if count:
             ordered_types = [signature[key] for key in sorted(signature.keys())]
-            signature = {i: ty for i, ty in enumerate(["*i64", "*i64"] + ordered_types)}
+            signature = {i: ty for i, ty in enumerate(["*i64"] * count + ordered_types)}
 
             def _shift_key(key):
                 if isinstance(key, tuple) and key:
-                    return (key[0] + 2, ) + key[1:]
-                return key + 2
+                    return (key[0] + count, ) + key[1:]
+                return key + count
 
             constants = {_shift_key(k): v for k, v in constants.items()}
             if ids["ids_of_const_exprs"]:
