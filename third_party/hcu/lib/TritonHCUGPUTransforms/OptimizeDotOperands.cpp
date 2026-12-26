@@ -1,3 +1,4 @@
+#include "GemmOperandAnalysis.h"
 #include "TritonHCUGPUToLLVM/TargetUtils.h"
 #include "TritonHCUGPUTransforms/Passes.h"
 #include "mlir/IR/TypeUtilities.h"
@@ -192,6 +193,122 @@ public:
 private:
   tt::ModuleAxisInfoAnalysis &axisInfo;
 };
+// Restrict the proof to a bound on a literal range. A PID, dynamic
+// bound or loop-carried offset may describe the last, partial tile.
+static bool allLanesActive(Value pred, unsigned depth = 0) {
+  if (!pred || depth > 8)
+    return false;
+  if (auto a = pred.getDefiningOp<arith::AndIOp>())
+    return allLanesActive(a.getLhs(), depth + 1) &&
+           allLanesActive(a.getRhs(), depth + 1);
+  if (auto b = pred.getDefiningOp<tt::BroadcastOp>())
+    return allLanesActive(b.getSrc(), depth + 1);
+  if (auto e = pred.getDefiningOp<tt::ExpandDimsOp>())
+    return allLanesActive(e.getSrc(), depth + 1);
+  if (auto c = pred.getDefiningOp<ttg::ConvertLayoutOp>())
+    return allLanesActive(c.getSrc(), depth + 1);
+  auto cmp = pred.getDefiningOp<arith::CmpIOp>();
+  if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt)
+    return false;
+  Value lhs = cmp.getLhs();
+  while (true) {
+    if (auto expand = lhs.getDefiningOp<tt::ExpandDimsOp>())
+      lhs = expand.getSrc();
+    else if (auto broadcast = lhs.getDefiningOp<tt::BroadcastOp>())
+      lhs = broadcast.getSrc();
+    else if (auto convert = lhs.getDefiningOp<ttg::ConvertLayoutOp>())
+      lhs = convert.getSrc();
+    else
+      break;
+  }
+  auto range = lhs.getDefiningOp<tt::MakeRangeOp>();
+  auto bound = cmp.getRhs().getDefiningOp<arith::ConstantOp>();
+  if (!range || !bound || range.getEnd() > INT32_MAX)
+    return false;
+  auto dense = dyn_cast<DenseIntElementsAttr>(bound.getValue());
+  return dense && dense.isSplat() &&
+         dense.getSplatValue<APInt>().getSExtValue() >= int64_t(range.getEnd());
+}
+
+// Plan on the actual consumer grid, never on the number of producer waves.
+// A split-K/batched contraction has additional dimensions and falls through.
+static void planFP8(ModuleOp m, bool rewrite, bool dump) {
+  using namespace gemm_plan;
+  triton::HCU::ModuleAxisInfoAnalysis axis(m);
+  SmallVector<OperandPlan, 4> selected;
+  m.walk([&](tt::DotOp dot) {
+    auto out = dyn_cast<RankedTensorType>(dot.getResult().getType());
+    if (!out || out.getRank() != 2 || !out.getElementType().isF32())
+      return;
+    auto mma = dyn_cast_or_null<ttg::AMDMfmaEncodingAttr>(out.getEncoding());
+    if (!mma || !mma.isHCUMmac() || ttg::getNumCTAs(mma) != 1 ||
+        mma.getInstrShape().size() != 3 || mma.getInstrShape()[0] != 16 ||
+        mma.getInstrShape()[1] != 16 || mma.getInstrShape()[2] != 32)
+      return;
+    auto w = mma.getWarpsPerCTA();
+    if (w.size() != 2 || w[0] * w[1] < 2 || out.getDimSize(0) % (16 * w[0]) ||
+        out.getDimSize(1) % (16 * w[1]))
+      return;
+    for (unsigned side = 0; side < 2; ++side) {
+      auto ty = dyn_cast<RankedTensorType>(dot->getOperand(side).getType());
+      if (!ty || ty.getRank() != 2 ||
+          !isa<Float8E4M3FNType>(ty.getElementType()))
+        return;
+      auto enc =
+          dyn_cast_or_null<ttg::DotOperandEncodingAttr>(ty.getEncoding());
+      if (!enc || enc.getParent() != mma || enc.getOpIdx() != side)
+        return;
+    }
+    auto a = analyzeOperand(dot.getA(), 0, w[1], axis);
+    auto b = analyzeOperand(dot.getB(), 1, w[0], axis);
+    int64_t acc = out.getNumElements() / (64 * w[0] * w[1]);
+    int64_t bytes = a.ldsBytes + b.ldsBytes;
+    // A shared operand can be consumed one K fragment at a time.
+    // Report the full footprint too. Only prune on the live lower bound.
+    auto live = [](const OperandPlan &p) {
+      return p.path == TransferPath::Shared
+                 ? std::min<int64_t>(p.fragmentVGPR, 4)
+                 : p.fragmentVGPR;
+    };
+    int64_t pressure = acc + live(a) + live(b);
+    bool feasible = pressure < 256 && bytes <= 65536;
+    if (dump) {
+      Object o;
+      o["grid"] = Array{w[0], w[1]};
+      o["A"] = describePlan(a);
+      o["B"] = describePlan(b);
+      o["C"] = describe(ttg::toLinearLayout(out));
+      o["acc_vgpr"] = acc;
+      o["vgpr_estimate"] = pressure;
+      o["full_fragment_vgpr"] = acc + a.fragmentVGPR + b.fragmentVGPR;
+      o["lds_payload_per_slot"] = bytes;
+      o["feasible"] = feasible;
+      llvm::errs() << "HCU_GEMM_PLAN " << llvm::json::Value(std::move(o))
+                   << "\n";
+    }
+    if (!rewrite || !feasible)
+      return;
+    for (auto *p : {&a, &b})
+      if (p->path == TransferPath::Private)
+        selected.push_back(std::move(*p));
+  });
+  for (auto &p : selected) {
+    auto ld = p.load;
+    auto linear = ttg::LinearEncodingAttr::get(m.getContext(), *p.loadLayout);
+    auto type = cast<RankedTensorType>(ld.getType()).cloneWithEncoding(linear);
+    auto ptr =
+        cast<RankedTensorType>(ld.getPtr().getType()).cloneWithEncoding(linear);
+    OpBuilder builder(ld);
+    auto addr =
+        ttg::ConvertLayoutOp::create(builder, ld.getLoc(), ptr, ld.getPtr());
+    auto newLoad =
+        tt::LoadOp::create(builder, ld.getLoc(), type,
+                           ValueRange{addr.getResult()}, ld->getAttrs());
+    newLoad->setAttr("hcug.private_at_use", builder.getUnitAttr());
+    p.conversion->setOperand(0, newLoad.getResult());
+    ld.erase();
+  }
+}
 } // namespace
 
 #define GEN_PASS_DEF_TRITONHCUGPUOPTIMIZEDOTOPERANDS
@@ -222,7 +339,24 @@ public:
     }
     ttg::ConvertLayoutOp::getCanonicalizationPatterns(patterns, context);
     if (failed(applyPatternsGreedily(m, std::move(patterns))))
-      signalPassFailure();
+      return signalPassFailure();
+    bool direct = bool(m->removeAttr("hcug.fp8_direct"));
+    if (archGenerationName == "gfx938" &&
+        (direct || m->hasAttr("hcug.fp8_affine")))
+      m.walk([](tt::LoadOp load) {
+        auto result = dyn_cast<RankedTensorType>(load.getType());
+        if (result && result.getRank() == 2 &&
+            isa<Float8E4M3FNType>(result.getElementType()) &&
+            allLanesActive(load.getMask())) {
+          load.getOtherMutable().clear();
+          load.getMaskMutable().clear();
+        }
+      });
+    m->removeAttr("hcug.fp8_warps_m");
+    const char *env = std::getenv("HCU_DUMP_GEMM_PLAN");
+    bool dump = env && StringRef(env) == "1";
+    if (archGenerationName == "gfx938" && (direct || dump))
+      planFP8(m, direct, dump);
   }
 };
 

@@ -2,10 +2,14 @@
 #include "TritonHCUGPUTransforms/Passes.h"
 #include "hcu/lib/TritonHCUGPUToLLVM/Utility.h"
 #include "hcu/lib/TritonHCUGPUTransforms/Utility.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Tools/GenericSwizzling.h"
+#include <cstdlib>
 #include <limits>
 
 // This pass computes, for each AsyncWait, the number of outstanding async
@@ -304,6 +308,171 @@ void updateWaitCount(WaitType waitOp,
   }
 }
 
+// Prove offset(row,k) = uniform + row_term(row) + k. The hardware
+// permutation must stay within a single row of the blocked encoding.
+static bool hasLinearRow(hcugpu::BufferLoadToLocalOp copy, bool extended) {
+  auto ty = cast<RankedTensorType>(copy.getOffsets().getType());
+  auto blocked = dyn_cast<ttg::BlockedEncodingAttr>(ty.getEncoding());
+  auto shared = dyn_cast<ttg::SwizzledSharedEncodingAttr>(
+      copy.getDest().getType().getEncoding());
+  if (!blocked || !shared || ty.getRank() != 2 || copy.getMask() ||
+      !ty.getElementType().isInteger(32) ||
+      (shared.getVec() != 16 && (!extended || shared.getVec() != 8)) ||
+      blocked.getOrder() != shared.getOrder())
+    return false;
+  unsigned k = blocked.getOrder()[0];
+  int64_t width = ty.getDimSize(k);
+  if (width != 128 && (!extended || (width != 64 && width != 256)))
+    return false;
+  unsigned vec = copy.getContiguity();
+  if (vec != 16 && (!extended || (vec != 4 && vec != 8)))
+    return false;
+  // One full K row per lane group. XOR only permutes vector
+  // fragments within that group, so the source row base is invariant.
+  unsigned lanes = width / vec;
+  if (vec > shared.getVec() ||
+      // A subgroup XOR (e.g. 16 of 32 lane positions) also stays
+      // within a row. Both the row and phase counts are powers of two.
+      shared.getMaxPhase() > width / shared.getVec() ||
+      shared.getPerPhase() != (width == 64 ? 2u : 1u) ||
+      blocked.getSizePerThread()[k] != vec ||
+      blocked.getSizePerThread()[1 - k] != 1 ||
+      blocked.getThreadsPerWarp()[k] != lanes ||
+      blocked.getThreadsPerWarp()[1 - k] != 64 / lanes ||
+      blocked.getWarpsPerCTA()[k] != 1 ||
+      ty.getDimSize(1 - k) % ((64 / lanes) * blocked.getWarpsPerCTA()[1 - k]))
+    return false;
+  auto sum = copy.getOffsets().getDefiningOp<arith::AddIOp>();
+  if (!sum)
+    return false;
+  // Strip CTA and K-step offsets. Either operand may be a uniform
+  // splat after canonicalization, including nested sums on the B side.
+  auto inner = sum;
+  while (inner) {
+    if (inner.getLhs().getDefiningOp<tt::SplatOp>())
+      inner = inner.getRhs().getDefiningOp<arith::AddIOp>();
+    else if (inner.getRhs().getDefiningOp<tt::SplatOp>())
+      inner = inner.getLhs().getDefiningOp<arith::AddIOp>();
+    else
+      break;
+  }
+  if (!inner)
+    return false;
+  auto row = inner.getLhs().getDefiningOp<tt::BroadcastOp>();
+  auto col = inner.getRhs().getDefiningOp<tt::BroadcastOp>();
+  if (row && col && col.getSrc().getType().getDimSize(k) == 1)
+    std::swap(row, col);
+  if (!row || !col || row.getSrc().getType().getDimSize(k) != 1)
+    return false;
+  auto expand = col.getSrc().getDefiningOp<tt::ExpandDimsOp>();
+  return expand && expand.getAxis() == 1 - k &&
+         col.getSrc().getType().getDimSize(k) == width &&
+         expand.getSrc().getDefiningOp<tt::MakeRangeOp>();
+}
+
+// Fold only the two independent FP8 staging rings of a uniform GEMM.
+// Keep the existing wait for RAW and release the slot after both reads.
+static void trySingleSlot(scf::ForOp loop, bool automatic) {
+  if (!isa<tt::FuncOp>(loop->getParentOp()))
+    return;
+  SmallVector<hcugpu::BufferLoadToLocalOp> copies;
+  SmallVector<ttg::LocalLoadOp> reads;
+  hcugpu::AsyncWaitOp wait;
+  tt::DotOp dot;
+  for (Operation &op : loop.getBody()->without_terminator()) {
+    if (auto w = dyn_cast<hcugpu::AsyncWaitOp>(op)) {
+      if (wait || w.getNumInst() != 0)
+        return;
+      wait = w;
+    } else if (auto c = dyn_cast<hcugpu::BufferLoadToLocalOp>(op))
+      copies.push_back(c);
+    else if (auto r = dyn_cast<ttg::LocalLoadOp>(op))
+      reads.push_back(r);
+    else if (auto d = dyn_cast<tt::DotOp>(op)) {
+      if (dot)
+        return;
+      dot = d;
+    } else if (!isa<ttg::AsyncCommitGroupOp>(op) && !isPure(&op))
+      return;
+  }
+  if (!wait || !dot || reads.size() != 2 || copies.size() != 2)
+    return;
+  SmallVector<ttg::LocalAllocOp> allocs;
+  SmallVector<ttg::MemDescIndexOp> views;
+  int64_t bytes = 0;
+  for (auto [copy, read] : llvm::zip(copies, reads)) {
+    if (!wait->isBeforeInBlock(copy) || !copy->isBeforeInBlock(dot) ||
+        read->getNumOperands() != 2 ||
+        read->getOperand(1) != wait->getResult(0) || !read->hasOneUse() ||
+        *read->getUsers().begin() != dot.getOperation() || copy.getMask() ||
+        copy.getContiguity() != 16)
+      return;
+    auto arg = dyn_cast<BlockArgument>(read->getOperand(0));
+    if (!arg || arg.getOwner() != loop.getBody() || !arg.hasOneUse() ||
+        arg.getArgNumber() == 0)
+      return;
+    unsigned i = arg.getArgNumber() - 1;
+    auto view = copy.getDest().getDefiningOp<ttg::MemDescIndexOp>();
+    auto init = loop.getInitArgs()[i].getDefiningOp<ttg::MemDescIndexOp>();
+    if (!view || !init || view.getSrc() != init.getSrc() ||
+        loop.getBody()->getTerminator()->getOperand(i) != copy.getDest() ||
+        !loop.getResult(i).hasOneUse() ||
+        !isa<ttg::LocalLoadOp>(*loop.getResult(i).getUsers().begin()))
+      return;
+    auto alloc = view.getSrc().getDefiningOp<ttg::LocalAllocOp>();
+    if (!alloc || llvm::is_contained(allocs, alloc) || alloc->getNumOperands())
+      return;
+    for (auto *user : view.getSrc().getUsers())
+      if (user != view && user != init && !isa<ttg::LocalDeallocOp>(user))
+        return;
+    if (!copy.getDest().hasNUses(2) || !init->getResult(0).hasNUses(2))
+      return;
+    for (auto *user : init->getUsers())
+      if (user != loop) {
+        auto first = dyn_cast<hcugpu::BufferLoadToLocalOp>(user);
+        if (!first || first.getMask() || first.getContiguity() != 16 ||
+            first->getBlock() != loop->getBlock() ||
+            !first->isBeforeInBlock(loop))
+          return;
+      }
+    auto ty = cast<ttg::MemDescType>(view.getSrc().getType());
+    auto shape = ty.getShape();
+    if (shape.size() != 3 || shape[0] != 2 || shape != ty.getAllocShape() ||
+        !isa<Float8E4M3FNType>(ty.getElementType()) ||
+        !isa<ttg::SwizzledSharedEncodingAttr>(ty.getEncoding()))
+      return;
+    bytes += shape[1] * shape[2];
+    allocs.push_back(alloc);
+    views.append({view, init});
+  }
+  if (bytes > 32768 || (automatic && bytes <= 16384))
+    return;
+  for (auto view : views)
+    for (Operation *op : view->getUsers())
+      if (auto copy = dyn_cast<hcugpu::BufferLoadToLocalOp>(op))
+        if (hasLinearRow(copy, false))
+          copy->setAttr("hcug.linear_row", UnitAttr::get(loop.getContext()));
+  for (auto alloc : allocs) {
+    Value buffer = alloc->getResult(0);
+    auto ty = cast<ttg::MemDescType>(buffer.getType());
+    SmallVector<int64_t> shape(ty.getShape());
+    shape[0] = 1;
+    buffer.setType(ttg::MemDescType::get(shape, ty.getElementType(),
+                                         ty.getEncoding(), ty.getMemorySpace(),
+                                         ty.getMutableMemory()));
+    OpBuilder b(alloc);
+    auto zero = arith::ConstantIntOp::create(b, alloc.getLoc(), 0, 32);
+    for (auto v : views)
+      if (v.getSrc() == buffer)
+        v->setOperand(1, zero);
+  }
+  reads[0]->moveAfter(wait);
+  reads[1]->moveAfter(reads[0]);
+  OpBuilder b(loop.getContext());
+  b.setInsertionPointAfter(reads[1]);
+  gpu::BarrierOp::create(b, loop.getLoc());
+}
+
 } // anonymous namespace
 
 struct TritonHCUGPUUpdateAsyncWaitCountPass
@@ -378,6 +547,43 @@ struct TritonHCUGPUUpdateAsyncWaitCountPass
     for (auto waitOp : waitOps) {
       IRRewriter builder(waitOp->getContext());
       updateWaitCount(waitOp, countAsyncLoadInstructions, builder);
+    }
+    // Model the actual allocated layout after scheduling. This estimates
+    // conflicts for ordinary vector reads only, not matrix instructions.
+    const char *dump = std::getenv("HCU_DUMP_GEMM_PLAN");
+    if (archGenerationName == "gfx938" && dump && StringRef(dump) == "1")
+      m.walk([&](ttg::LocalLoadOp read) {
+        auto src = read.getSrc().getType();
+        auto dst = read.getType();
+        auto enc =
+            dyn_cast_or_null<ttg::DotOperandEncodingAttr>(dst.getEncoding());
+        auto sw = dyn_cast_or_null<ttg::SwizzledSharedEncodingAttr>(
+            src.getEncoding());
+        if (!enc || !sw || dst.getRank() != 2 || src.getRank() != 2 ||
+            ttg::getNumCTAs(sw) != 1 ||
+            !isa<Float8E4M3FNType>(dst.getElementType()))
+          return;
+        auto reg = ttg::toLinearLayout(dst);
+        auto shared = ttg::toLinearLayout(src);
+        int cost = ttg::bankConflictsMemDesc(reg, shared, 8);
+        llvm::errs() << "HCU_GEMM_LDS operand=" << enc.getOpIdx()
+                     << " vector_bank_conflicts=" << cost << " encoding=" << sw
+                     << "\n";
+      });
+    // Address formation is independent of slot count and scheduling.
+    if (archGenerationName == "gfx938" && m->removeAttr("hcug.fp8_affine"))
+      m.walk([&](hcugpu::BufferLoadToLocalOp copy) {
+        if (copy.getOther() ||
+            !isa<Float8E4M3FNType>(copy.getDest().getType().getElementType()))
+          return;
+        if (hasLinearRow(copy, true))
+          copy->setAttr("hcug.linear_row", UnitAttr::get(m.getContext()));
+      });
+    if (auto mode = m->getAttrOfType<IntegerAttr>("hcug.gemm_slots")) {
+      m->removeAttr("hcug.gemm_slots");
+      if (archGenerationName == "gfx938")
+        m.walk(
+            [&](scf::ForOp loop) { trySingleSlot(loop, mode.getInt() == 2); });
     }
   }
 };

@@ -22,12 +22,15 @@
  */
 
 #include "TritonHCUGPUTransforms/Passes.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#include <algorithm>
 
 namespace mlir {
 
@@ -109,6 +112,106 @@ usePermlaneSwapToOptimizeStore(PatternRewriter &rewriter, Value ptr, Value val,
 // elementWiseOp(val) : xmma
 // tt.store(ptr, val, mask, ...) : xmma
 //
+// Keep the output in its owning wave. In an interleaved 16x16 MMAC a lane
+// owns four adjacent columns. Move column bit 2 into the register dimension
+// for 8 BF16 per store, then place the column lane bits first for coalescing.
+static Attribute getWaveStoreLayout(RankedTensorType ty) {
+  using namespace triton::gpu;
+  auto mma = dyn_cast_or_null<AMDMfmaEncodingAttr>(ty.getEncoding());
+  if (!mma || ty.getRank() != 2 || !ty.getElementType().isBF16() ||
+      mma.getVersion() != 3 || mma.getIsTransposed() ||
+      mma.getMmacLayout() != MmacLayout::INTERLEAVE ||
+      mma.getInstrShape()[0] != 16 || mma.getInstrShape()[1] != 16 ||
+      mma.getWarpsPerCTA().back() != 1 || ty.getDimSize(1) < 32)
+    return {};
+
+  auto ll = mma.toLinearLayout(ty.getShape());
+  auto bases = ll.getBases();
+  auto &reg = bases[StringAttr::get(ty.getContext(), "register")];
+  auto &lane = bases[StringAttr::get(ty.getContext(), "lane")];
+  if (lane.size() != 6 || reg.size() < 3 || reg.size() > 7 || reg[0][1] != 1 ||
+      reg[1][1] != 2 || reg[2][1] != 16 || lane[4][1] != 4 || lane[5][1] != 8)
+    return {};
+  std::swap(reg[2], lane[4]);
+  std::rotate(lane.begin(), lane.begin() + 4, lane.end());
+  return LinearEncodingAttr::get(
+      ty.getContext(),
+      triton::LinearLayout(std::move(bases),
+                           llvm::to_vector(ll.getOutDimNames())));
+}
+
+struct WaveFP8Store : OpRewritePattern<triton::StoreOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(triton::StoreOp store,
+                                PatternRewriter &rewriter) const override {
+    namespace ttg = triton::gpu;
+    auto cvt = store.getValue().getDefiningOp<ttg::ConvertLayoutOp>();
+    if (store.getMask() || !cvt || !cvt->hasOneUse() ||
+        !isa<ttg::BlockedEncodingAttr>(cvt.getType().getEncoding()))
+      return failure();
+    auto ty = cvt.getSrc().getType();
+    auto layout = getWaveStoreLayout(ty);
+    auto trunc = cvt.getSrc().getDefiningOp<arith::TruncFOp>();
+    if (!layout || !trunc)
+      return failure();
+    auto product = trunc.getIn().getDefiningOp<arith::MulFOp>();
+    if (!product)
+      return failure();
+    auto loop = product.getLhs().getDefiningOp<scf::ForOp>();
+    auto scales = product.getRhs().getDefiningOp<arith::MulFOp>();
+    if (!loop || loop.getNumResults() != 1 || !scales)
+      return failure();
+    auto dot = loop.getBody()
+                   ->getTerminator()
+                   ->getOperand(0)
+                   .getDefiningOp<triton::DotOp>();
+    if (!dot || !isa<Float8E4M3FNType>(getElementTypeOrSelf(dot.getA())) ||
+        !isa<Float8E4M3FNType>(getElementTypeOrSelf(dot.getB())))
+      return failure();
+    auto bc = scales.getRhs().getDefiningOp<triton::BroadcastOp>();
+    auto expand = bc ? bc.getSrc().getDefiningOp<triton::ExpandDimsOp>()
+                     : triton::ExpandDimsOp();
+    if (!expand || expand.getAxis() != 0)
+      return failure();
+    auto scaleCvt = expand.getSrc().getDefiningOp<ttg::ConvertLayoutOp>();
+    if (!scaleCvt || !scaleCvt->hasOneUse())
+      return failure();
+    auto load = scaleCvt.getSrc().getDefiningOp<triton::LoadOp>();
+    auto slice = dyn_cast_or_null<ttg::SliceEncodingAttr>(
+        scaleCvt.getType().getEncoding());
+    if (!load || !load->hasOneUse() || load.getMask() || load.getOther() ||
+        load.getIsVolatile() || !slice ||
+        slice.getParent() != ty.getEncoding() ||
+        !scaleCvt.getType().getElementType().isF32() ||
+        !isa<RankedTensorType>(load.getPtr().getType()))
+      return failure();
+
+    // Retarget the single-use channel scale at its original program point.
+    // Subsequent layout propagation rematerializes the index arithmetic.
+    auto changeLayout = [&](Value v, Attribute enc) -> Value {
+      auto newTy = cast<RankedTensorType>(v.getType()).cloneWithEncoding(enc);
+      return ttg::ConvertLayoutOp::create(rewriter, v.getLoc(), newTy, v);
+    };
+    rewriter.setInsertionPoint(load);
+    auto ptr = changeLayout(load.getPtr(), slice);
+    auto direct =
+        triton::LoadOp::create(rewriter, load.getLoc(), scaleCvt.getType(),
+                               ValueRange{ptr}, load->getAttrs());
+    rewriter.replaceOp(scaleCvt, direct.getResult());
+    rewriter.eraseOp(load);
+
+    rewriter.setInsertionPoint(store);
+    auto dst = changeLayout(store.getPtr(), layout);
+    auto val = changeLayout(cvt.getSrc(), layout);
+    rewriter.modifyOpInPlace(store, [&] {
+      store.getPtrMutable().assign(dst);
+      store.getValueMutable().assign(val);
+    });
+    return success();
+  }
+};
+
 // Store with xmma layout directly
 //
 // xmma layout is either MFMA or WMMA
@@ -210,7 +313,10 @@ public:
 
     mlir::RewritePatternSet patterns(context);
 
-    patterns.add<BypassEpilogueSMEM>(context);
+    if (m->removeAttr("hcug.fp8_warp_epilogue"))
+      patterns.add<WaveFP8Store>(context);
+    else
+      patterns.add<BypassEpilogueSMEM>(context);
 
     if (applyPatternsGreedily(m, std::move(patterns)).failed()) {
       signalPassFailure();

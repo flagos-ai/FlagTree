@@ -62,26 +62,11 @@ Value BufferEmitter::createResourceDescriptor(Value basePtr,
   }
 
   Value stride = b.int_val(16, 0);
-  if (llvm::is_contained({ISAFamily::CDNA3, ISAFamily::CDNA4},
-                         targetInfo.getISAFamily())) {
-#if 0
-    // Turn off cache-swizzling for the time being while we are figuring out
-    // how to safely use it.
-    if (blockStride) {
-      Value enableSwizzle = b.int_val(16, 16384);
-      Value mask14b = b.int_val(16, 16383);
-      // Cache swizzle supports only upto 8k stride. Also simply swizzling the
-      // largest available stride (8k) doesn't help those unsupported large
-      // stride. Especially better to avoid using the stride which is 2^N when
-      // N>13, e.g. by add padding to the buffer.
-      Value stride16b =
-          LLVM::TruncOp::create(rewriter, loc, i16_ty, blockStride);
-      Value strideSat = LLVM::AndOp::create(rewriter, loc, stride16b, mask14b);
-      // stride[13:0] = swizzling stride
-      // stride[14] = swizzle enabling bit
-      stride = LLVM::OrOp::create(rewriter, loc, enableSwizzle, strideSat);
-    }
-#endif
+  // gfx938 raw loads keep their byte offset (offen). Bit 14 of the
+  // descriptor stride enables cache swizzling, not LDS address permutation.
+  if (blockStride && targetInfo.getArch() == "gfx938") {
+    auto bytes = LLVM::TruncOp::create(rewriter, loc, i16_ty, blockStride);
+    stride = b.or_(bytes, b.int_val(16, 1 << 14));
   }
 
   Value flagsConst = b.int_val(32, flags);
