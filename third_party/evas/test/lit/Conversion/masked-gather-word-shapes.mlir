@@ -54,12 +54,16 @@ module {
 
 // -----
 
-// A reshape cannot justify truncating unknown i64 offsets.
+// A reshape cannot justify truncating unknown i64 offsets; only the SDK
+// boundary bridges kernel.where through i8/i32 while gather indices stay i64.
 // CHECK-LABEL: @genuine_wide_rows
 // CHECK: %[[FLAT:.*]] = tensor.collapse_shape {{.*}} : tensor<2x8xi64> into tensor<16xi64>
 // CHECK: kernel.take ins(%[[FLAT]],
-// CHECK: "kernel.where"({{.*}}%[[FLAT]],
-// CHECK: -> tensor<16xi64>
+// CHECK: %[[W_IN:.*]] = builtin.unrealized_conversion_cast %[[FLAT]] : tensor<16xi64> to tensor<16xi32>
+// CHECK: %[[W_OUT:.*]] = "kernel.where"({{.*}}%[[W_IN]],
+// CHECK: -> tensor<16xi32>
+// CHECK: %[[SAFE:.*]] = builtin.unrealized_conversion_cast %[[W_OUT]] : tensor<16xi32> to tensor<16xi64>
+// CHECK: kernel.take ins({{.*}}, %[[SAFE]], {{.*}} : tensor<1xf32>, tensor<16xi64>, tensor<16xi64>)
 module {
   tt.func public @genuine_wide_rows(%base: !tt.ptr<f32>, %indices: tensor<2x8xi64>, %mask: tensor<2x8xi1>) -> tensor<2x8xf32> {
     %ptrs = tt.splat %base : !tt.ptr<f32> -> tensor<2x8x!tt.ptr<f32>>
@@ -72,12 +76,16 @@ module {
 
 // -----
 
-// Zero extension of the full u32 domain does not embed signed i32 values.
+// Zero extension of the full u32 domain does not embed signed i32 values;
+// gather indices remain i64 and kernel.where is bridged at the SDK boundary.
 // CHECK-LABEL: @unsigned_word_rows
 // CHECK: %[[FLAT:.*]] = tensor.collapse_shape {{.*}} : tensor<2x8xi64> into tensor<16xi64>
 // CHECK: kernel.take ins(%[[FLAT]],
-// CHECK: "kernel.where"({{.*}}%[[FLAT]],
-// CHECK: -> tensor<16xi64>
+// CHECK: %[[W_IN:.*]] = builtin.unrealized_conversion_cast %[[FLAT]] : tensor<16xi64> to tensor<16xi32>
+// CHECK: %[[W_OUT:.*]] = "kernel.where"({{.*}}%[[W_IN]],
+// CHECK: -> tensor<16xi32>
+// CHECK: %[[SAFE:.*]] = builtin.unrealized_conversion_cast %[[W_OUT]] : tensor<16xi32> to tensor<16xi64>
+// CHECK: kernel.take ins({{.*}}, %[[SAFE]], {{.*}} : tensor<1xf32>, tensor<16xi64>, tensor<16xi64>)
 module {
   tt.func public @unsigned_word_rows(%base: !tt.ptr<f32>, %indices: tensor<2x8xi32>, %mask: tensor<2x8xi1>) -> tensor<2x8xf32> {
     %wide = arith.extui %indices : tensor<2x8xi32> to tensor<2x8xi64>
