@@ -503,6 +503,17 @@ def _prune_stale_sdnn_objects(dst_root, package_root):
                     os.remove(dst_file)
 
 
+def _copy_sdnn_file(src, dst):
+    """Do not hide a new object behind an archive timestamp older than libtriton."""
+    if os.path.isfile(dst) and Path(src).read_bytes() == Path(dst).read_bytes():
+        return dst
+    # Keep unchanged objects untouched and make a changed object visible to Ninja.
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(dst)) as folder:
+        staged = shutil.copy(src, folder)
+        os.replace(staged, dst)
+    return dst
+
+
 def install_sdnn_objects(cached_path, flagtree_dir):
     """Copy prebuilt SDNN objects from cache to third_party/xpu/."""
     dst_root = os.path.join(flagtree_dir, "third_party", "xpu")
@@ -512,9 +523,9 @@ def install_sdnn_objects(cached_path, flagtree_dir):
         src = os.path.join(str(cached_path), item)
         dst = os.path.join(dst_root, item)
         if os.path.isdir(src):
-            shutil.copytree(src, dst, dirs_exist_ok=True)
+            shutil.copytree(src, dst, dirs_exist_ok=True, copy_function=_copy_sdnn_file)
         else:
-            shutil.copy(src, dst)
+            _copy_sdnn_file(src, dst)
     _prune_stale_sdnn_objects(dst_root, cached_path)
 
     # The prebuilt tarball lays libTritonXPUAnalysisSDNN.a under lib/Analysis/SDNN,
@@ -529,7 +540,7 @@ def install_sdnn_objects(cached_path, flagtree_dir):
     if sdnn_src is not None:
         sdnn_dst_dir = os.path.join(dst_root, "lib", "Analysis", "NewAnalysis", "SDNN")
         os.makedirs(sdnn_dst_dir, exist_ok=True)
-        shutil.copy(sdnn_src, os.path.join(sdnn_dst_dir, sdnn_lib_name))
+        _copy_sdnn_file(sdnn_src, os.path.join(sdnn_dst_dir, sdnn_lib_name))
     else:
         print(f"[XPU] warning: {sdnn_lib_name} not found under {dst_root}")
 
