@@ -136,53 +136,29 @@ struct XPUReduceOpConversion
                  .getIntOrFloatBitWidth();
     });
 
-    // Assign base index to each operand in their order in indices
-    std::map<unsigned, Value> indexToBase;
-    indexToBase[indices[0]] =
+    // LLVM allocates an i1 slot as a byte. Keep the running offset,
+    // alignment and GEP in bytes even when successive reductions have
+    // different element types (e.g. any, max and sum in masked softmax).
+    Value base =
         LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op.getOperation());
-    // add prev reduceOp used sm bytes offset
-    indexToBase[indices[0]] =
-        gep(ptr_ty(rewriter.getContext(), 2), getElementType(op, indices[0]),
-            indexToBase[indices[0]], i32_val(prevSMOffset));
-
-    offsets.push_back(
-        (getElementType(op, indices[0]).getIntOrFloatBitWidth() * elems) / 8);
-    for (unsigned i = 1; i < (op.getNumOperands() - 1); ++i) { // skip loopIndex
-      indexToBase[indices[i]] = gep(
-          ptr_ty(rewriter.getContext(), 2), getElementType(op, indices[i - 1]),
-          indexToBase[indices[i - 1]], i32_val(elems));
-      offsets.push_back(
-          (getElementType(op, indices[i - 1]).getIntOrFloatBitWidth() * elems) /
-          8);
-    }
-
-    // smemBases[k] is the base pointer for the k-th operand
-    SmallVector<Value> smemBases(op.getNumOperands() - 1);     // skip loopIndex
-    for (unsigned i = 0; i < (op.getNumOperands() - 1); ++i) { // skip loopIndex
-      smemBases[i] = indexToBase[i];
-    }
-
-    // loopResCacheSmemBases[k] is the base pointer for the k-th operand which
-    // is the prev loop reduce result
-    SmallVector<Value> loopResCacheSmemBases(op.getNumOperands() -
-                                             1); // skip loopIndex
-    std::map<unsigned, Value> indexToBaseForLoopCache;
-    indexToBaseForLoopCache[indices[0]] = gep(
-        ptr_ty(rewriter.getContext(), 2), getElementType(op, indices.back()),
-        smemBases.back(), i32_val(elems));
-    offsets.push_back(
-        (getElementType(op, indices[0]).getIntOrFloatBitWidth() * 1) / 8);
-    for (unsigned i = 1; i < (op.getNumOperands() - 1); ++i) { // skip loopIndex
-      indexToBaseForLoopCache[indices[i]] = gep(
-          ptr_ty(rewriter.getContext(), 2), getElementType(op, indices[i - 1]),
-          indexToBaseForLoopCache[indices[i - 1]], i32_val(1));
-      offsets.push_back(
-          (getElementType(op, indices[0]).getIntOrFloatBitWidth() * 1) / 8);
-    }
-
-    for (unsigned i = 0; i < (op.getNumOperands() - 1); ++i) { // skip loopIndex
-      loopResCacheSmemBases[i] = indexToBaseForLoopCache[i];
-    }
+    int64_t cursor = prevSMOffset;
+    auto reserve = [&](unsigned i, unsigned count) {
+      unsigned bits = getElementType(op, i).getIntOrFloatBitWidth();
+      int64_t bytes = (bits + 7) / 8;
+      int64_t aligned = (cursor + bytes - 1) / bytes * bytes;
+      Value ptr =
+          gep(ptr_ty(rewriter.getContext(), 2), i8_ty, base, i32_val(aligned));
+      offsets.push_back(aligned - cursor + bytes * count);
+      cursor = aligned + bytes * count;
+      return ptr;
+    };
+    SmallVector<Value> smemBases(indices.size());
+    SmallVector<Value> loopResCacheSmemBases(indices.size());
+    for (unsigned i : indices)
+      smemBases[i] = reserve(i, elems);
+    if (isNeedLoopCacheResult(op))
+      for (unsigned i : indices)
+        loopResCacheSmemBases[i] = reserve(i, 1);
 
     helper.setSMOffsets(helper.getReduceId(), offsets);
     return {smemBases, loopResCacheSmemBases};
