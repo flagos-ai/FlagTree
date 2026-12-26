@@ -1,4 +1,5 @@
 #include "triton/Analysis/NewAnalysis/Utility.h"
+#include "triton/Analysis/ReductionScratch.h"
 #include "llvm/Support/raw_ostream.h"
 
 namespace mlir {
@@ -30,10 +31,7 @@ unsigned ReduceOpHelper::getIntraGroupSizeWithUniqueData() {
 }
 
 SmallVector<unsigned> ReduceOpHelper::getXPUScratchConfig() {
-  SmallVector<unsigned> smemShape;
-  smemShape = convertType<unsigned>(getSrcShape());
-  smemShape[axis] = 64;
-  return smemShape;
+  return triton::xpu::getReductionScratchShape(xpu_op);
 }
 
 unsigned ReduceOpHelper::getXPUScratchSizeInBytes() {
