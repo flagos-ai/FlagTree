@@ -178,7 +178,7 @@ def test_names_gate_every_emitted_name_resolves():
     _require_tables()
     bad = {}
     for path, text in _modules():
-        found = it.unresolved_names(T19, text, GATE_NAMES.__contains__)
+        found = it.unresolved_names(T19, text, GATE_NAMES)
         if found:
             bad[str(path)] = found
     assert not bad, ("modules name private intrinsics the LLVM 19 table cannot resolve:\n  " +
@@ -198,7 +198,7 @@ def test_mangling_gate_bare_overloaded_names_are_registered():
     _require_tables()
     bad = {}
     for path, text in _modules():
-        found = it.bare_overloaded_names(T19, text, GATE_NAMES.__contains__)
+        found = it.bare_overloaded_names(T19, text, GATE_NAMES)
         if found:
             bad[str(path)] = found
     assert not bad, ("bare names of overloaded intrinsics (spell the canonical suffix, or "
@@ -334,8 +334,8 @@ def test_tables_gate_are_shipped():
     assert not missing, (f"the wheel is missing {missing} under {it.SHIPPED_DIR}; a leg that "
                          f"asserts its own table needs both of them shipped")
     counts = {"l19": len(T19.names), "l22": len(T22.names)}
-    assert counts == {"l19": 16240, "l22":
-                      17455}, (f"the pair the build decodes is 16,240 / 17,455 names (same counts as "
+    assert counts == {"l19": 16225, "l22":
+                      17455}, (f"the pair the build decodes is 16,225 / 17,455 names (same counts as "
                                f"provenance gate); this wheel has {counts}")
     assert T19.source_sha256 != T22.source_sha256, (
         f"both tables cite one source ({T19.source}): one of them was written "
@@ -350,13 +350,16 @@ def test_provenance_gate_shipped_tables():
     which invalidates every other gate silently.
     """
     _require_tables()
-    assert len(T19.names) == 16240, f"l19 name count {len(T19.names)} != 16240"
+    assert len(T19.names) == 16225, f"l19 name count {len(T19.names)} != 16225"
     assert len(T22.names) == 17455, f"l22 name count {len(T22.names)} != 17455"
-    assert len(T19.family("llvm.xcn.")) == 875
+    assert len(T19.family("llvm.xcn.")) == 859
     assert len(T19.family("llvm.xpu.")) == 1428
     assert len(T22.family("llvm.xcn.")) == 403
     assert len(T22.family("llvm.xpu.")) == 1418
-    assert T19.source_sha256 and T22.source_sha256, "no source provenance"
+    assert T19.source_sha256 == "272111f1f3ae68fccf112caa5340d8ff5dd0fa6a114c39a047d7786baf701136", (
+        f"unexpected l19 source provenance: {T19.source_sha256}")
+    assert T22.source_sha256 == "eafe283bdac7c4430093841cc7500a55b2742c07d1cf6a4642880988225badb2", (
+        f"unexpected l22 source provenance: {T22.source_sha256}")
     assert _LLVM19_PKG in T19.source and _LLVM22_PKG in T22.source, (
         f"tables cite unexpected sources: {T19.source} / {T22.source}")
 
@@ -709,8 +712,8 @@ def test_fault_gate_unknown_name_is_red():
     _require_tables()
     text = ('declare i32 @llvm.xcn.not_a_real_intrinsic(i32)\n'
             'define void @k() {\n  ret void\n}\n')
-    assert it.unresolved_names(T19, text, GATE_NAMES.__contains__) == ["llvm.xcn.not_a_real_intrinsic"
-                                                                       ], "an unknown name slipped through names gate"
+    assert it.unresolved_names(T19, text, GATE_NAMES) == ["llvm.xcn.not_a_real_intrinsic"
+                                                          ], "an unknown name slipped through names gate"
     # and the shipped guard -- the thing that runs on the compile path --
     # raises on the same text
     from triton.backends import llvm19_toolchain
@@ -721,8 +724,8 @@ def test_fault_gate_unknown_name_is_red():
 def test_fault_gate_free_form_suffix_is_red():
     _require_tables()
     text = 'declare i32 @llvm.xcn.ballot.bogus(i1)\n'
-    assert it.unresolved_names(T19, text, GATE_NAMES.__contains__) == ["llvm.xcn.ballot.bogus"
-                                                                       ], "a free-form suffix passed the name check"
+    assert it.unresolved_names(T19, text,
+                               GATE_NAMES) == ["llvm.xcn.ballot.bogus"], "a free-form suffix passed the name check"
 
 
 def test_fault_gate_missing_convergent_is_red():
@@ -760,6 +763,6 @@ def test_fault_gate_injection_negative_controls():
     """The gates must not fire on the canonical spelling (no false red)."""
     _require_tables()
     text = _module_with_barrier()
-    assert it.unresolved_names(T19, text, GATE_NAMES.__contains__) == []
-    assert it.bare_overloaded_names(T19, text, GATE_NAMES.__contains__) == []
+    assert it.unresolved_names(T19, text, GATE_NAMES) == []
+    assert it.bare_overloaded_names(T19, text, GATE_NAMES) == []
     assert it.convergent_call_violations(T19, text) == []

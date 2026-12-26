@@ -271,6 +271,16 @@ public:
 
     // Search definedOp of childOp
     if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
+      // NOTE: a yield operand may forward a value produced by an earlier
+      // sibling region op (coalesce's fold_key chains one scf.if into the
+      // next). Yield is on the stop list, so only the last if joins the tree
+      // and its clone references the unmapped chain -- the "cannot narrow
+      // hoisted operand" diagnostic on coalesce S>=2 names `scf.if inside
+      // scf.if` for this reason. Recursing through yield operands moves the
+      // failure to the gm2lm alias verifier instead: region bodies that hold
+      // loads cannot be tiled yet (no insertIndex wiring inside cloned
+      // regions, no alias-buffer stop list in setRegionTypes). Revisit both
+      // together when region-body tiling lands.
       // Then
       auto &ifThenBlock = ifOp.getThenRegion().front();
       for (auto &inBlockOp : ifThenBlock) {
@@ -2124,6 +2134,190 @@ public:
   // }
   // }
 
+  // Repair a single op inside a just-tiled scf.while body whose operands still
+  // carry the pre-tile (full) width. Mirrors the per-op fixups createLoopBody
+  // applies to freshly cloned ops, but in place:
+  //   - tt.addptr whose ptr tensor is wider than its (already narrowed) offset:
+  //     rebuild the ptr as a splat of element 0 at the offset width, the same
+  //     idiom as the AddPtrOp case in createLoopBody.
+  //   - any other op: a hoisted splat-constant operand wider than the op's
+  //     (already narrowed) tensor result is sliced to slice 0 with
+  //     extract_slice, which is exact for a splat.
+  void narrowTiledBodyOperands(MLIRContext *context, OpBuilder &builder,
+                               Location &loc, Operation *op, int64_t iterNum) {
+    OpBuilder::InsertionGuard guard(builder);
+    // A discrete gather tiled into the while gets its result narrowed, but its
+    // LM scratch buffer (an alloca shared with the full-width copy) stays full
+    // width -- the gm2lm/load lowering then packs the buffer's slot count, not
+    // the tiled result's, and ConvertTritonXPUToLLVM aborts with "size mismatch
+    // when packing elements for LLVM struct". The scratch is written and read
+    // back inside one iteration, so a private tiled-width alloca hoisted out of
+    // the tile loop is correct; the shared full-width alloca is left for the
+    // full-width copy.
+    if (auto gm2lmOp = dyn_cast<triton::xpu::GM2LMOp>(op)) {
+      Value buf = gm2lmOp.getBufPtr();
+      auto bufTy = dyn_cast<RankedTensorType>(buf.getType());
+      auto resTy = dyn_cast<RankedTensorType>(gm2lmOp.getResult().getType());
+      if (bufTy && resTy &&
+          bufTy.getShape().back() != resTy.getShape().back()) {
+        if (auto allocaOp = buf.getDefiningOp<triton::xpu::AllocaOp>()) {
+          Operation *p = op->getParentOp();
+          while (p && !isa<scf::ForOp>(p))
+            p = p->getParentOp();
+          builder.setInsertionPoint(p ? p : allocaOp.getOperation());
+          int64_t newSize = allocaOp.getSize() * resTy.getShape().back() /
+                            bufTy.getShape().back();
+          auto newAlloca =
+              cast<triton::xpu::AllocaOp>(builder.clone(*allocaOp));
+          newAlloca.getResult().setType(resTy);
+          newAlloca.setSize(newSize);
+          for (unsigned i = 0; i < op->getNumOperands(); ++i)
+            if (op->getOperand(i) == buf)
+              op->setOperand(i, newAlloca.getResult());
+        }
+      }
+      // fall through: the gather's `other` constant still needs slicing
+    }
+    if (auto addPtrOp = dyn_cast<triton::AddPtrOp>(op)) {
+      auto ptr = addPtrOp.getPtr();
+      auto offset = addPtrOp.getOffset();
+      if (mlir::dyn_cast<mlir::BlockArgument>(ptr))
+        return;
+      auto ptrTensorTy = dyn_cast<RankedTensorType>(ptr.getType());
+      auto offsetTensorTy = dyn_cast<RankedTensorType>(offset.getType());
+      if (ptrTensorTy && offsetTensorTy &&
+          ptrTensorTy.getShape() != offsetTensorTy.getShape()) {
+        builder.setInsertionPoint(op);
+        auto extractOp = builder.create<triton::xpu::ExtractOp>(
+            loc, getElementTypeOrSelf(ptr), builder.getI32IntegerAttr(0), ptr);
+        auto splatTy = RankedTensorType::get(offsetTensorTy.getShape(),
+                                             getElementTypeOrSelf(ptr),
+                                             offsetTensorTy.getEncoding());
+        auto splatOp = builder.create<triton::SplatOp>(loc, splatTy, extractOp);
+        addPtrOp.setOperand(0, splatOp);
+      }
+      return;
+    }
+    RankedTensorType resTy;
+    for (auto r : op->getResults()) {
+      if (auto t = dyn_cast<RankedTensorType>(r.getType())) {
+        resTy = t;
+        break;
+      }
+    }
+    if (!resTy)
+      return;
+    for (unsigned i = 0; i < op->getNumOperands(); ++i) {
+      auto opndTy = dyn_cast<RankedTensorType>(op->getOperand(i).getType());
+      if (!opndTy || opndTy.getShape().back() == resTy.getShape().back())
+        continue;
+      if (!isSliceInvariant(op->getOperand(i)))
+        continue;
+      builder.setInsertionPoint(op);
+      auto ex = getExtractedOperand(context, builder, loc, op, i, iterNum);
+      op->setOperand(i, ex->getResult(0));
+    }
+  }
+
+  // Tile a cloned scf.while whose operand/result signature setTensorType
+  // already narrowed, but whose region block-argument types and body ops
+  // builder.clone copied verbatim at full width. Align before/after block args
+  // with the while's operands/results, narrow each body op's result, then
+  // repair operands that still carry the pre-tile width.
+  void tileWhileOp(MLIRContext *context, OpBuilder &builder, Location &loc,
+                   scf::WhileOp whileOp, int64_t iterNum, bool isOuter) {
+    auto alignArgs = [&](Block *blk, TypeRange tys) {
+      for (unsigned i = 0; i < blk->getNumArguments() && i < tys.size(); ++i)
+        if (blk->getArgument(i).getType() != tys[i])
+          blk->getArgument(i).setType(tys[i]);
+    };
+    alignArgs(whileOp.getBeforeBody(), whileOp->getOperandTypes());
+    alignArgs(whileOp.getAfterBody(), whileOp->getResultTypes());
+    auto processBlk = [&](Block *blk) {
+      for (auto &bop : blk->getOperations()) {
+        setTensorType(context, &bop, iterNum, isOuter);
+        narrowTiledBodyOperands(context, builder, loc, &bop, iterNum);
+      }
+    };
+    processBlk(whileOp.getBeforeBody());
+    processBlk(whileOp.getAfterBody());
+  }
+
+  // Rebuild a tiled (width = ceil(full, iterNum)) copy of an outer per-lane
+  // value `v` that a tiled op consumes but that was left at full width because
+  // its producer chain lives in another tile tree (shared offs/mask across two
+  // stores). extract_slice is slice-0 only, so a genuinely per-lane value has
+  // to be recomputed: the make_range leaf is rebuilt with the loop index, every
+  // elementwise producer above it is cloned onto the tiled operands. Pointer
+  // tensors and block args stay full width; scalars pass through.
+  Value materializeTiledValue(MLIRContext *context, OpBuilder &builder,
+                              Location &loc, Value v, Value idxVar,
+                              int64_t iterNum,
+                              llvm::DenseMap<Value, Value> &cache) {
+    auto tTy = dyn_cast<RankedTensorType>(v.getType());
+    if (!tTy || isa<triton::PointerType>(tTy.getElementType()))
+      return v;
+    int64_t tiledLast = ceil<int64_t>(tTy.getShape().back(), iterNum);
+    if (tTy.getShape().back() == tiledLast)
+      return v; // already tiled
+    if (auto it = cache.find(v); it != cache.end())
+      return it->second;
+    Operation *defOp = v.getDefiningOp();
+    if (!defOp)
+      return v; // block arg: cannot recompute, leave for later repair
+    IRMapping m;
+    for (Value opnd : defOp->getOperands())
+      m.map(opnd, materializeTiledValue(context, builder, loc, opnd, idxVar,
+                                        iterNum, cache));
+    Operation *nw = builder.clone(*defOp, m);
+    setTensorType(context, nw, iterNum, /*isOuter=*/false);
+    if (isa<triton::xpu::MakeRangeOp, triton::MakeRangeOp>(nw))
+      insertIndex(nw, idxVar);
+    unsigned resIdx = cast<OpResult>(v).getResultNumber();
+    Value tiled = nw->getResult(resIdx);
+    cache[v] = tiled;
+    return tiled;
+  }
+
+  // After a tiled op is cloned, any tensor operand still at full width that is
+  // not a splat constant (handled elsewhere) is an outer per-lane value shared
+  // with another tree; rebuild it tiled.
+  void fixOuterPerLaneOperands(MLIRContext *context, OpBuilder &builder,
+                               Location &loc, Operation *op, Value idxVar,
+                               int64_t iterNum,
+                               llvm::DenseMap<Value, Value> &cache) {
+    // Only pure arith elementwise ops (subi/addi/cmpi/select/andi...) require
+    // all operands at one width -- loads/stores/gm2lm/make_range instead slice
+    // a full-width operand by their own $loopIndex, so they must be left alone.
+    Dialect *d = op->getDialect();
+    if (!d || d->getNamespace() != "arith" || isa<arith::ConstantOp>(op))
+      return;
+    RankedTensorType resTy;
+    for (auto r : op->getResults())
+      if (auto t = dyn_cast<RankedTensorType>(r.getType())) {
+        resTy = t;
+        break;
+      }
+    if (!resTy)
+      return;
+    int64_t want = resTy.getShape().back();
+    OpBuilder::InsertionGuard guard(builder);
+    for (unsigned i = 0; i < op->getNumOperands(); ++i) {
+      auto opndTy = dyn_cast<RankedTensorType>(op->getOperand(i).getType());
+      if (!opndTy || isa<triton::PointerType>(opndTy.getElementType()))
+        continue;
+      if (opndTy.getShape().back() == want)
+        continue;
+      if (isSliceInvariant(op->getOperand(i)))
+        continue; // splat const: narrowTiledBodyOperands / extract_slice path
+      builder.setInsertionPoint(op);
+      Value tiled = materializeTiledValue(
+          context, builder, loc, op->getOperand(i), idxVar, iterNum, cache);
+      if (tiled != op->getOperand(i))
+        op->setOperand(i, tiled);
+    }
+  }
+
   // Determine whether the operand has been hoisted
   bool isOperandOperationInSameForBlock(mlir::Operation *op,
                                         unsigned operandIndex) {
@@ -2470,6 +2664,9 @@ public:
                       int64_t iterNum, SetVector<Operation *> &unrollOpTree,
                       SetVector<Operation *> &outerChain,
                       arith::IndexCastOp &idxVar, IRMapping &mapping) {
+    // Per-tree cache of outer per-lane values rebuilt at tile width, so a
+    // shared offs/mask is recomputed once per loop, not per consuming op.
+    llvm::DenseMap<Value, Value> outerTileCache;
     for (auto op : unrollOpTree) {
       // A vector<->scalar boundary buffer must not be cloned into the tile
       // loop. An alloca inside a loop body is never promoted, so every
@@ -2621,7 +2818,26 @@ public:
             setIterArgTypes(forOp);
             setRegionTypes(context, builder, loc, *forOp.getBody(),
                            forOp.getOperation(), iterNum, isOuter);
+          })
+          .Case<scf::WhileOp>([&](auto whileOp) {
+            // builder.clone narrowed the while op signature (operands/results)
+            // via setTensorType above, but left the before/after region block
+            // args and body ops at full width -- a cmpi/addptr there then mixes
+            // the tiled invariant (e.g. splat(G)) with a stale full-width
+            // loop-carried value. Re-tile the regions in place.
+            tileWhileOp(context, builder, loc, whileOp, iterNum, isOuter);
           });
+      // Repair operands pointing at an outer per-lane tensor still at full
+      // width (offs/mask shared with another tile tree): rebuild it tiled,
+      // indexed by the loop var. Skips pointer buffers and splat constants.
+      // Gated on the *original* op's dialect (still valid; the XPUPrintOp case
+      // above erases its newOp) -- only arith elementwise ops can hit the
+      // all-operands-one-width verifier, and they are never that erased case.
+      Dialect *od = op->getDialect();
+      if (!isOuter && od && od->getNamespace() == "arith" &&
+          !isa<arith::ConstantOp>(op))
+        fixOuterPerLaneOperands(context, builder, loc, newOp, idxVar, iterNum,
+                                outerTileCache);
     }
 
     // Not in unrollOpTree, so nothing reconciles it: a cross-boundary operand
@@ -3092,6 +3308,24 @@ public:
     // `tle_vstore` is all that was missing -- `storedValueOf` answers for both
     // ops, `createLoopBody` already slices the TLE ops through `$loopIndex`,
     // and `tleSlotIndex` addresses whatever slice the trip count implies.
+    //
+    // Whether every op inside this if's regions is write-free (no stores,
+    // LM-to-GM copies, TLE writes, atomics or prints), so cloning the if per
+    // store tree cannot duplicate a visible side effect. Reads (load, GM2LM,
+    // mfence) may run once per tree; that is redundant work, not wrong work.
+    auto hasOnlyReadEffects = [](mlir::scf::IfOp ifOp) {
+      bool readOnly = true;
+      ifOp->walk([&](Operation *inner) {
+        if (isa<triton::xpu::StoreOp, triton::xpu::LM2GMOp,
+                triton::xpu::LM2GMMaskOp, triton::xpu::TLEVStoreOp,
+                triton::xpu::TLECopyLocalToGlobalOp,
+                triton::xpu::TLECopyGlobalToLocalOp, triton::xpu::XPUPrintOp,
+                triton::AtomicRMWOp, triton::AtomicCASOp>(inner))
+          readOnly = false;
+      });
+      return readOnly;
+    };
+
     m.walk([&](Operation *op) {
       Value stored = storedValueOf(op);
       if (!stored)
@@ -3105,11 +3339,30 @@ public:
       if (canTile(op, valType, numCol, numUnroll)) {
         getDAG(op, visitedOps, unrollOpTrees, excludeChainOps);
       }
-      for (auto visitedOp : visitedOps) {
-        if (isa<arith::ConstantOp>(visitedOp)) {
-          visitedOps.remove(visitedOp);
-        }
-      }
+      // Constants, loads and effect-free ifs are safe to clone per store tree,
+      // so every tree may re-include them. Without this, one tree's visit
+      // excludes the next: FlagGems' coalesce shares the idx load and the
+      // fold_key scf.if chain between the key_out store tree and the atomic
+      // tree, the atomic tree's clones then kept the original full-width value
+      // (IRMapping falls back to the unmapped value), and setHoistedOperand
+      // rejected it as a non-splat hoisted operand.
+      //
+      // An scf.if is only re-included when its regions are read-only: an if
+      // whose branches store must not run twice, but one that only reads LM
+      // (fold_key's load-and-fold chain) is safe to clone per tree. A plain
+      // isMemoryEffectFree would reject the very ifs we need -- their loads
+      // carry a read effect.
+      //
+      // Collect-then-remove: mutating a SetVector while iterating it
+      // invalidates the iterator.
+      SmallVector<Operation *> reusableOps;
+      for (auto visitedOp : visitedOps)
+        if (isa<arith::ConstantOp, triton::xpu::LoadOp>(visitedOp) ||
+            (isa<mlir::scf::IfOp>(visitedOp) &&
+             hasOnlyReadEffects(cast<mlir::scf::IfOp>(visitedOp))))
+          reusableOps.push_back(visitedOp);
+      for (auto *visitedOp : reusableOps)
+        visitedOps.remove(visitedOp);
     });
     if (unrollOpTrees.size() == 0)
       return;
@@ -3256,6 +3509,19 @@ public:
               SetVector<Operation *> visitedOps;
               for (auto &inForBlockOp : forBlock) {
                 if (auto ifOp = dyn_cast<scf::IfOp>(inForBlockOp)) {
+                  // Welford: the for body's carried value comes from an outer
+                  // select after the if, not straight from the if results --
+                  // fall through to the for-body-yield path (dominance-correct;
+                  // createLoadStore off the then-yield would plant the iter-arg
+                  // load inside the then-region and fail to dominate).
+                  auto forYieldTerm =
+                      cast<scf::YieldOp>(forBlock.getTerminator());
+                  bool ifDrivesYield =
+                      llvm::any_of(forYieldTerm.getOperands(), [&](Value v) {
+                        return v.getDefiningOp() == ifOp.getOperation();
+                      });
+                  if (!ifDrivesYield)
+                    continue;
                   SmallVector<Operation *> storeOps;
                   auto &ifBlock = ifOp.getThenRegion().front();
                   auto yieldOp = cast<scf::YieldOp>(ifBlock.getTerminator());
@@ -3481,6 +3747,14 @@ public:
           for (auto [i, resTy] : llvm::enumerate(op.getResultTypes())) {
             auto inlineTensorTy =
                 RankedTensorType::get(shape, resTy, tensorTy.getEncoding());
+            // No arith.constant special case here. A constant that reaches this
+            // point is a scalar whose value attribute is a Float/IntegerAttr,
+            // i.e. not a DenseElementsAttr, so re-typing the value is not
+            // expressible; a shaped splat would need `resTy` as the new
+            // tensor's element type, which is a nested tensor for tensor
+            // results and is rejected by DenseElementsAttr::get for vector
+            // ones. Constants are hoisted out of the combine region before this
+            // pass runs.
             op.getResult(i).setType(inlineTensorTy);
           }
         }

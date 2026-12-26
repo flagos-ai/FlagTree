@@ -1,11 +1,33 @@
+// A runtime-only XRE can use the historical headers staged in the wheel.
+#if defined(TRITON_XRE_API2) && __has_include(<xpu/runtime_legacy.h>)
+#include <xpu/runtime_legacy.h>
+#else
 #include <xpu/runtime.h>
+#endif
+#include "xre_launch_error.h"
 #define PY_SSIZE_T_CLEAN // control type size
 #include <Python.h>
+
+// The exported attribute query is independent of which headers are present.
+#ifdef TRITON_XRE_ATTR_V1
+extern "C" int xpuDeviceGetAttributeV1(uint64_t *, XPUDeviceAttr, int);
+#else
+extern "C" int xpu_device_get_attr(uint64_t *, XPUDeviceAttr, int);
+#endif
+
+static inline int triton_xpu_device_get_attr(uint64_t *value,
+                                             XPUDeviceAttr attr, int device) {
+#ifdef TRITON_XRE_ATTR_V1
+  return xpuDeviceGetAttributeV1(value, attr, device);
+#else
+  return xpu_device_get_attr(value, attr, device);
+#endif
+}
 
 static inline void xpuAssert(int code, const char *file, int line,
                              const char *call) {
   if (code != XPU_SUCCESS) {
-    const char *err_msg = xpu_strerror(code);
+    const char *err_msg = triton_xpu_legacy_strerror(code);
     char buf[1024] = {0};
     sprintf(buf, "%s:%d: %s -> %s(err_code: %d)", file, line, call, err_msg,
             code);
@@ -160,7 +182,8 @@ static PyObject *getDeviceProperties(PyObject *self, PyObject *args) {
 
   int multiprocessor_count = 0;
   uint64_t num_cluster = 0;
-  XPU_CHECK(xpu_device_get_attr(&num_cluster, XPUATTR_NUM_CLUSTER, device_id));
+  XPU_CHECK(
+      triton_xpu_device_get_attr(&num_cluster, XPUATTR_NUM_CLUSTER, device_id));
   multiprocessor_count = num_cluster;
 
   // Device model query via the XPU runtime API. Numeric values avoid a
@@ -168,7 +191,7 @@ static PyObject *getDeviceProperties(PyObject *self, PyObject *args) {
   // headers.
   uint64_t model = 300;
   int device_model_int = -1;
-  XPU_CHECK(xpu_device_get_attr((uint64_t *)&model, XPUATTR_MODEL, device_id));
+  XPU_CHECK(triton_xpu_device_get_attr(&model, XPUATTR_MODEL, device_id));
 
   assert(model <= 799 && "model version must be less than KL5_END");
   assert(model >= 300 && "model version must be more than KL3_BEGIN");

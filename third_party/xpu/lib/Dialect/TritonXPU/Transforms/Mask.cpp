@@ -6,6 +6,10 @@
 #include "triton/Dialect/TritonXPU/IR/Dialect.h"
 #include "triton/Dialect/TritonXPU/Transforms/Passes.h"
 
+#include "mlir/Transforms/RegionUtils.h"
+#include "triton/Analysis/NewAnalysis/Utility.h"
+#include "llvm/ADT/TypeSwitch.h"
+
 #include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/IR/IRMapping.h"
 
@@ -133,6 +137,80 @@ static bool isRankOrLayoutOnly(Operation *op) {
              triton::xpu::BroadcastOp, triton::xpu::ConvertLayoutOp>(op);
 }
 
+// Peel the rank/layout wrappers that only duplicate a value along a new
+// dimension (`expand_dims`, `broadcast`, `convert_layout`, `splat`).
+static Value peelRankOrLayout(Value v) {
+  while (Operation *def = v.getDefiningOp()) {
+    if (!isRankOrLayoutOnly(def) || def->getNumOperands() != 1)
+      break;
+    v = def->getOperand(0);
+  }
+  return v;
+}
+
+// Whether a conjunct is constant along the innermost dimension -- the one the
+// DMA length folds. A scalar, a splat, or a tensor whose last dimension is 1
+// decides whole rows, so applying it by zeroing those rows' length is exact.
+static bool isInnerDimUniform(Value v) {
+  Value peeled = peelRankOrLayout(v);
+  auto tensorTy = dyn_cast<RankedTensorType>(peeled.getType());
+  if (!tensorTy)
+    return true;
+  ArrayRef<int64_t> shape = tensorTy.getShape();
+  return shape.empty() || shape.back() == 1;
+}
+
+// Classify every conjunct of `mask`. The conjunct `folded` (possibly behind a
+// rank/layout wrapper) becomes the DMA length. Every other conjunct must be
+// uniform along the innermost dimension so it can be applied by zeroing the
+// length of the rows it rejects; a conjunct that varies along that dimension
+// cannot be represented by a length, and the fold is refused.
+static bool collectFoldPlan(Value mask, Operation *folded,
+                            llvm::SmallVectorImpl<Value> &rowConds) {
+  if (mask == folded->getResult(0))
+    return true;
+  Operation *def = mask.getDefiningOp();
+  if (!def)
+    return false; // Block argument: no defining op to classify.
+  if (auto andIOp = dyn_cast<mlir::arith::AndIOp>(def))
+    return collectFoldPlan(andIOp.getLhs(), folded, rowConds) &&
+           collectFoldPlan(andIOp.getRhs(), folded, rowConds);
+  if (peelRankOrLayout(mask) == folded->getResult(0))
+    return true;
+  if (!isInnerDimUniform(mask))
+    return false;
+  rowConds.push_back(mask);
+  return true;
+}
+
+// Folding a conjunction down to ONE conjunct's suffix length silently drops
+// every other conjunct from the DMA: the lowering then issues a block DMA that
+// covers the lanes those conjuncts were meant to mask off, overwriting the
+// `other` prefill with -- possibly out-of-range -- GM data. The value-level
+// `select` rebuilt from the full conjunction runs only *after* that read, so a
+// NaN in the out-of-range bytes still reaches a downstream reduce (weight 0
+// does not help: 0 * NaN = NaN).
+//
+// Seen on a BatchNorm split-reduction stage-1, whose mask is
+//     r0_mask & (r0_2 + x1*rows < ks0) & xmask
+// Only the affine `r0_mask` was folded, so the `< ks0` guard -- the one that
+// keeps the last split inside the buffer -- never reached gm2lm.
+//
+// Keeping the raw predicate for every conjunction (the first fix) is exact but
+// expensive: the per-element `predMask` path in LoadStoreOpToLLVM keeps the
+// whole tile live, and a wide tile then blows the 8000 B local-memory budget
+// (test_layernorm.py at TRITONXPU_BUFFER_SIZE=2048). Row predicates do not
+// need that: they are constant along the innermost dimension, so zeroing the
+// length of the rows they reject keeps the block DMA and is exact.
+//
+// Returns false when some conjunct varies along the innermost dimension and is
+// not the folded one; `rowConds` then collects the row predicates to apply.
+bool andFoldKeepsEveryConjunct(Value mask, arith::CmpIOp folded,
+                               llvm::SmallVectorImpl<Value> &rowConds) {
+  rowConds.clear();
+  return collectFoldPlan(mask, folded.getOperation(), rowConds);
+}
+
 // Memoised so a subexpression shared by several paths is walked once; without
 // it the recursion is exponential in the depth of the common subexpression.
 static bool isProvenNonAffineImpl(Value v, llvm::DenseMap<Value, bool> &memo) {
@@ -186,6 +264,77 @@ static bool constantIntSplat(Value v, int64_t &out) {
       out = intAttr.getInt();
       return true;
     }
+  }
+  return false;
+}
+
+// Prove (arange + constant) < bound for every physical lane. A padded
+// tile or a later iteration can reach beyond the logical end of the range.
+static bool coversWholeRange(Value pred) {
+  auto cmp = pred.getDefiningOp<arith::CmpIOp>();
+  if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt)
+    return false;
+  Value lhs = cmp.getLhs();
+  auto ty = dyn_cast<RankedTensorType>(lhs.getType());
+  int64_t bound, offset = 0;
+  if (!ty || ty.getRank() != 1 || !ty.getElementType().isInteger(32) ||
+      !constantIntSplat(cmp.getRhs(), bound))
+    return false;
+  if (auto add = lhs.getDefiningOp<arith::AddIOp>()) {
+    if (!constantIntSplat(add.getRhs(), offset))
+      return false;
+    lhs = add.getLhs();
+  }
+  auto range = lhs.getDefiningOp<triton::xpu::MakeRangeOp>();
+  int64_t loop;
+  if (!range || range.getUnrollIndex() ||
+      (range.getLoopIndex() &&
+       (!constantIntSplat(range.getLoopIndex(), loop) || loop != 0)))
+    return false;
+  auto layout = dyn_cast_or_null<ClusterLayoutAttr>(ty.getEncoding());
+  if (!layout || layout.getGroupsPerCluster().size() != 1 ||
+      layout.getCoresPerGroup().size() != 1 ||
+      layout.getGroupsPerCluster().front() != 1)
+    return false;
+  int64_t cores = layout.getCoresPerGroup().front();
+  if (range.getLoopIndex()) {
+    auto mod = range->getParentOfType<ModuleOp>();
+    auto warps = mod->getAttrOfType<IntegerAttr>(gpu::AttrNumWarpsName);
+    auto threads = gpu::TritonGPUDialect::getThreadsPerWarp(mod);
+    if (!warps || cores != warps.getInt() * threads)
+      return false;
+  }
+  int64_t start = range.getStartAttr().getInt();
+  int64_t end = range.getEndAttr().getInt();
+  int64_t lanes = cores * layout.getTotalElemsPerThread(ty.getShape(), ty);
+  return end > start && lanes == ty.getDimSize(0) && lanes == end - start &&
+         lanes <= INT32_MAX && start + offset >= INT32_MIN &&
+         end + offset <= bound;
+}
+
+// A uniform guard on a full, contiguous tile needs one guarded block DMA,
+// not one branch and DMA per lane. A zero length skips the transfer and
+// leaves the `other` prefill intact. Keep the original mask on the load.
+static bool foldUniformBlockRead(triton::xpu::GM2LMOp dma) {
+  auto both = dma.getLen().getDefiningOp<arith::AndIOp>();
+  auto state = static_cast<OffsetState>(dma.getOffsetState());
+  if (!both || state != OffsetState::Continuous || dma.getFixedStride() != 1 ||
+      dma.getTensorColSize() != -1)
+    return false;
+  for (unsigned i : {0u, 1u}) {
+    auto guard = both->getOperand(i).getDefiningOp<triton::SplatOp>();
+    if (!guard || !coversWholeRange(both->getOperand(1 - i)))
+      continue;
+    OpBuilder b(dma);
+    Location loc = dma.getLoc();
+    auto ty = cast<RankedTensorType>(guard.getType());
+    auto lenTy = ty.clone(b.getI32Type());
+    Value full = b.create<arith::ConstantIntOp>(loc, ty.getDimSize(0), 32);
+    Value zero = b.create<arith::ConstantIntOp>(loc, 0, 32);
+    Value len = b.create<arith::SelectOp>(loc, guard.getSrc(), full, zero);
+    Value lengths = b.create<triton::SplatOp>(loc, lenTy, len);
+    dma.getLenMutable().assign(lengths);
+    return true;
   }
   return false;
 }
@@ -279,33 +428,17 @@ bool lengthFoldIsSound(arith::CmpIOp cmpiOp) {
   return coreAlignedPeriodKeepsFoldSound(cmpiOp);
 }
 
-// The tailing `scf.if` skips the whole tile when lane 0 sits outside the mask.
-// That is only *wrong* when the masked-off lanes still carry a value that has
-// to reach the global memory: with an explicit `other` fill the load defines
-// one, and a tailing store that is not predicated itself then has to write it
-// (a fused constant_pad otherwise keeps its uninitialised LM). Without `other`
-// the masked-off lanes hold nothing, and skipping the tile is the historical
-// -- and load bearing -- behaviour: it is what keeps an out-of-range wave from
-// running the rest of the body, e.g. `mask = pid < bs` on a per-core tile,
-// where the tail is `tl.store(out + pid, v)` with no mask of its own. Dropping
-// the guard there makes every wave past `bs` execute that store and write out
-// of bounds.
-bool tailIfIsSafe(Operation *cmpiOp, Operation *terminator) {
-  for (Operation *cur = cmpiOp->getNextNode(); cur && cur != terminator;
-       cur = cur->getNextNode()) {
-    if (auto lm2gm = dyn_cast<triton::xpu::LM2GMOp>(cur)) {
-      if (!lm2gm.getLen())
-        return false;
-    } else if (auto sm2gm = dyn_cast<triton::xpu::SM2GMOp>(cur)) {
-      if (!sm2gm.getLen())
-        return false;
-    } else if (auto storeOp = dyn_cast<triton::xpu::StoreOp>(cur)) {
-      if (!storeOp.getMask())
-        return false;
-    }
-  }
-  return true;
+} // namespace
+
+bool maskBecomesSuffixLength(Value mask) {
+  auto cmpi = mask.getDefiningOp<arith::CmpIOp>();
+  return cmpi &&
+         (cmpi.getPredicate() == arith::CmpIPredicate::slt ||
+          cmpi.getPredicate() == arith::CmpIPredicate::ult) &&
+         lengthFoldIsSound(cmpi);
 }
+
+namespace {
 
 // Whether every core owns at least one lane of the tile the predicate masks.
 // The lowering hands core `c` the contiguous run starting at
@@ -340,37 +473,157 @@ bool tileCoversEveryCore(arith::CmpIOp cmpiOp) {
   return true;
 }
 
-// Every unpredicated store that dropping the guard would expose must address
-// global memory per lane (a tile of pointers, `tl.store(out + offs, v)`): then
-// the extra waves write exactly the lanes they own, which is what carries the
-// `other` fill of the masked-off lanes to global memory.
-//
-// A store behind a scalar pointer is different: `tl.store(out, reduced)` (the
-// argmax/argmin pattern) addresses the same location from every core, so the
-// guard is the only thing that keeps the waves holding no lane from clobbering
-// it -- and the loads feeding those waves would be issued from lane-0 addresses
-// of a tile they do not take part in, reading out of bounds. Keep the guard.
-bool tailWritesTileLanes(Operation *cmpiOp, Operation *terminator) {
+enum class TailWrite { Predicated, Unpredicated };
+
+TailWrite classifyTailWrite(Operation *op, Value &ptr) {
+  auto bySlot = [&](Value pred, Value p) {
+    if (pred)
+      return TailWrite::Predicated;
+    ptr = p;
+    return TailWrite::Unpredicated;
+  };
+  return llvm::TypeSwitch<Operation *, TailWrite>(op)
+      .Case<triton::xpu::LM2GMOp, triton::xpu::SM2GMOp>(
+          [&](auto dmaOp) { return bySlot(dmaOp.getLen(), dmaOp.getPtr()); })
+      .Case<triton::xpu::StoreOp, triton::AtomicRMWOp>([&](auto guarded) {
+        return bySlot(guarded.getMask(), guarded.getPtr());
+      })
+      .Case<triton::AtomicCASOp>([&](triton::AtomicCASOp atomicCAS) {
+        ptr = atomicCAS.getPtr();
+        return TailWrite::Unpredicated;
+      })
+      .Case<triton::xpu::TLENormCopyLocalToGlobalOp>(
+          [&](triton::xpu::TLENormCopyLocalToGlobalOp tleCopy) {
+            ptr = tleCopy.getDstPtrs();
+            return TailWrite::Unpredicated;
+          })
+      .Case<triton::xpu::TLECopyLocalToGlobalOp, triton::xpu::LM2GMMaskOp,
+            triton::xpu::SM2GMMaskOp>(
+          [](auto) { return TailWrite::Unpredicated; })
+      .Default([&](Operation *unknown) {
+        if (isa<triton::xpu::XPUPrintOp, triton::AssertOp>(unknown) ||
+            !hasEffect<MemoryEffects::Write>(unknown))
+          return TailWrite::Predicated;
+        return TailWrite::Unpredicated;
+      });
+}
+
+bool everyTailWriteSatisfies(Operation *cmpiOp, Operation *terminator,
+                             llvm::function_ref<bool(Operation *, Value)> fn) {
   for (Operation *cur = cmpiOp->getNextNode(); cur && cur != terminator;
        cur = cur->getNextNode()) {
-    Value ptr;
-    if (auto lm2gm = dyn_cast<triton::xpu::LM2GMOp>(cur)) {
-      if (lm2gm.getLen())
-        continue;
-      ptr = lm2gm.getPtr();
-    } else if (auto sm2gm = dyn_cast<triton::xpu::SM2GMOp>(cur)) {
-      if (sm2gm.getLen())
-        continue;
-      ptr = sm2gm.getPtr();
-    } else if (auto storeOp = dyn_cast<triton::xpu::StoreOp>(cur)) {
-      if (storeOp.getMask())
-        continue;
-      ptr = storeOp.getPtr();
-    } else {
-      continue;
-    }
-    if (!isa<RankedTensorType>(ptr.getType()))
+    auto result = cur->walk([&](Operation *nested) {
+      Value ptr;
+      if (classifyTailWrite(nested, ptr) == TailWrite::Unpredicated &&
+          !fn(nested, ptr))
+        return WalkResult::interrupt();
+      return WalkResult::advance();
+    });
+    if (result.wasInterrupted())
       return false;
+  }
+  return true;
+}
+
+// A guard may skip the tile only when all tail writes, including those in
+// nested regions, have their own predicate.
+bool tailIfIsSafe(Operation *cmpiOp, Operation *terminator) {
+  return everyTailWriteSatisfies(cmpiOp, terminator,
+                                 [](Operation *, Value) { return false; });
+}
+
+bool offsetProvenUniform(Value offset, llvm::DenseMap<Value, bool> &memo) {
+  if (!offset)
+    return false;
+  if (!isa<RankedTensorType>(offset.getType()))
+    return true;
+  auto inserted = memo.try_emplace(offset, false);
+  if (!inserted.second)
+    return inserted.first->second;
+  Operation *def = offset.getDefiningOp();
+  if (!def)
+    return false;
+  bool uniform = isa<triton::SplatOp>(def);
+  if (auto constant = dyn_cast<arith::ConstantOp>(def)) {
+    auto dense = dyn_cast<DenseElementsAttr>(constant.getValue());
+    uniform = dense && dense.isSplat();
+  } else if (isa<triton::BroadcastOp, triton::xpu::BroadcastOp>(def)) {
+    uniform = offsetProvenUniform(def->getOperand(0), memo);
+  } else if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(def)) {
+    uniform = llvm::all_of(def->getOperands(), [&](Value operand) {
+      return offsetProvenUniform(operand, memo);
+    });
+  }
+  return memo[offset] = uniform;
+}
+
+// Extra waves must never overwrite a single shared destination, e.g. the
+// scalar result of an index reduction. Check every offset in the chain.
+bool ptrProvenSameAddress(Value ptr) {
+  llvm::DenseMap<Value, bool> memo;
+  while (isa<RankedTensorType>(ptr.getType())) {
+    if (ptr.getDefiningOp<triton::SplatOp>())
+      return true;
+    auto add = ptr.getDefiningOp<triton::AddPtrOp>();
+    if (!add || !offsetProvenUniform(add.getOffset(), memo))
+      return false;
+    ptr = add.getPtr();
+  }
+  return true;
+}
+
+bool tailWritesTileLanes(Operation *cmpiOp, Operation *terminator) {
+  return everyTailWriteSatisfies(
+      cmpiOp, terminator, [&](Operation *, Value ptr) {
+        if (!ptr || !isa<RankedTensorType>(ptr.getType()))
+          return false;
+        return !ptrProvenSameAddress(ptr);
+      });
+}
+
+bool tailIsSafeUnguarded(Operation *cmpiOp, Operation *terminator,
+                         bool hasOtherFill) {
+  return tailIfIsSafe(cmpiOp, terminator) ||
+         (hasOtherFill && tailWritesTileLanes(cmpiOp, terminator) &&
+          tileCoversEveryCore(cast<arith::CmpIOp>(cmpiOp)));
+}
+
+bool tailIfIsBuildable(Operation *terminator) {
+  if (isa<triton::ReturnOp>(terminator))
+    return true;
+  auto yieldOp = dyn_cast<scf::YieldOp>(terminator);
+  if (!yieldOp)
+    return false;
+  if (yieldOp.getResults().empty() || isa<scf::ForOp>(yieldOp->getParentOp()))
+    return true;
+  if (auto parentIfOp = dyn_cast<scf::IfOp>(yieldOp->getParentOp()))
+    return yieldOp->getParentRegion() == &parentIfOp.getThenRegion() &&
+           parentIfOp.elseBlock();
+  if (auto parentWhileOp = dyn_cast<scf::WhileOp>(yieldOp->getParentOp()))
+    return yieldOp->getParentRegion() == &parentWhileOp.getAfter();
+  return false;
+}
+
+bool collectWhileYieldSlice(scf::YieldOp yieldOp,
+                            const llvm::SetVector<Operation *> &wrapped,
+                            llvm::SetVector<Operation *> &hoisted) {
+  llvm::SmallVector<Value> worklist(yieldOp.getResults().begin(),
+                                    yieldOp.getResults().end());
+  while (!worklist.empty()) {
+    Value value = worklist.pop_back_val();
+    Operation *defOp = value.getDefiningOp();
+    if (!defOp || !wrapped.contains(defOp))
+      continue;
+    if (!hoisted.insert(defOp))
+      continue;
+    if (!isMemoryEffectFree(defOp))
+      return false;
+    worklist.append(defOp->operand_begin(), defOp->operand_end());
+    if (defOp->getNumRegions() > 0) {
+      llvm::SetVector<Value> captured;
+      getUsedValuesDefinedAbove(defOp->getRegions(), captured);
+      worklist.append(captured.begin(), captured.end());
+    }
   }
   return true;
 }
@@ -388,6 +641,71 @@ bool maskUsersDefineOtherFill(const llvm::SetVector<Operation *> &users) {
     }
   }
   return false;
+}
+using MaskUsers = llvm::DenseMap<Operation *, llvm::SetVector<Operation *>>;
+
+// Continuous copies clamp the byte count, and a variable-stride gather
+// guards each lane. A scalar or row copy may still read its first element
+// when the entire neighbor prefix is empty, so retain its own guard.
+static bool canSkipEmptyRead(triton::xpu::GM2LMOp read) {
+  if (read.getTensorColSize() != -1)
+    return false;
+  auto state = static_cast<OffsetState>(read.getOffsetState());
+  return state == OffsetState::Continuous ||
+         (state == OffsetState::Unknown && read.getFixedStride() == INT32_MIN);
+}
+
+// Require direct rank-one reads with an explicit fill. When a prefix is
+// empty its DMA length is clamped to zero and the fill supplies every lane.
+static bool hasOnlyFilledReads(arith::CmpIOp cmp, const MaskUsers &users) {
+  auto type = dyn_cast<RankedTensorType>(cmp.getLhs().getType());
+  if (!type || type.getRank() != 1 || !type.getElementType().isInteger(32))
+    return false;
+  auto it = users.find(cmp);
+  if (it == users.end())
+    return false;
+  return llvm::all_of(it->second, [&](Operation *user) {
+    auto read = dyn_cast<triton::xpu::GM2LMOp>(user);
+    return read && read.getLen() == cmp.getResult() && read.getOther() &&
+           canSkipEmptyRead(read);
+  });
+}
+
+static bool isCurrentLaneMask(arith::CmpIOp base, arith::CmpIOp next,
+                              const MaskUsers &users) {
+  if (!base || base->getBlock() != next->getBlock() ||
+      !base->isBeforeInBlock(next))
+    return false;
+  if (base.getPredicate() != next.getPredicate() ||
+      base.getRhs() != next.getRhs())
+    return false;
+  return hasOnlyFilledReads(base, users);
+}
+
+static Value getCurrentLaneIndex(arith::CmpIOp cmp) {
+  auto add = cmp.getLhs().getDefiningOp<arith::AddIOp>();
+  int64_t offset;
+  if (!add || !constantIntSplat(add.getRhs(), offset) || offset != 1)
+    return {};
+  return add.getLhs();
+}
+
+// A second guard for i+1 drops the last valid i from the reduction.
+// Keep the two lengths independent and let the earlier mask guard the tile.
+//   before: if (i < n) { if (i+1 < n) { reduce(a[i]); read(a[i+1]); } }
+//   after:  if (i < n) { reduce(a[i]); read(a[i+1], len=n-i-1); }
+static bool canShareCurrentLaneGuard(arith::CmpIOp cmp,
+                                     const MaskUsers &users) {
+  if (cmp.getPredicate() != arith::CmpIPredicate::slt ||
+      !hasOnlyFilledReads(cmp, users))
+    return false;
+  Value index = getCurrentLaneIndex(cmp);
+  if (!index || !tailIfIsSafe(cmp, cmp->getBlock()->getTerminator()))
+    return false;
+  return llvm::any_of(index.getUsers(), [&](Operation *user) {
+    auto base = dyn_cast<arith::CmpIOp>(user);
+    return isCurrentLaneMask(base, cmp, users) && base.getLhs() == index;
+  });
 }
 } // namespace
 
@@ -439,12 +757,19 @@ public:
   // Block Access Optimization Degradation
   // If the loadOp/storeOp .len() is not computed by subIOp, the block
   // read/write optimizations cannot be applied.
+  static bool isBlockAccessLen(Value len) {
+    if (len.getDefiningOp<mlir::arith::SubIOp>())
+      return true;
+    if (auto selectOp = len.getDefiningOp<mlir::arith::SelectOp>())
+      return isBlockAccessLen(selectOp.getTrueValue());
+    return false;
+  }
+
   void blockAccessOptDeGrad(mlir::ModuleOp m) {
     m.walk([&](triton::xpu::GM2LMOp gm2lmOp) {
       auto len = gm2lmOp.getLen();
       if (len) {
-        auto subIOp = len.getDefiningOp<mlir::arith::SubIOp>();
-        if (!subIOp) {
+        if (!isBlockAccessLen(len) && !foldUniformBlockRead(gm2lmOp)) {
           OpBuilder builder(gm2lmOp);
           auto loc = gm2lmOp->getLoc();
           gm2lmOp->setAttr("offsetState",
@@ -457,8 +782,7 @@ public:
     m.walk([&](triton::xpu::LM2GMOp lm2gmOp) {
       auto len = lm2gmOp.getLen();
       if (len) {
-        auto subIOp = len.getDefiningOp<mlir::arith::SubIOp>();
-        if (!subIOp) {
+        if (!isBlockAccessLen(len)) {
           OpBuilder builder(lm2gmOp);
           auto loc = lm2gmOp->getLoc();
           lm2gmOp->setAttr("offsetState",
@@ -471,8 +795,7 @@ public:
     m.walk([&](triton::xpu::SM2GMOp sm2gmOp) {
       auto len = sm2gmOp.getLen();
       if (len) {
-        auto subIOp = len.getDefiningOp<mlir::arith::SubIOp>();
-        if (!subIOp) {
+        if (!isBlockAccessLen(len)) {
           OpBuilder builder(sm2gmOp);
           auto loc = sm2gmOp->getLoc();
           sm2gmOp->setAttr("offsetState",
@@ -485,8 +808,7 @@ public:
     m.walk([&](triton::xpu::GM2LMMaskOp gm2lmOp) {
       auto len = gm2lmOp.getLen();
       if (len) {
-        auto subIOp = len.getDefiningOp<mlir::arith::SubIOp>();
-        if (!subIOp) {
+        if (!isBlockAccessLen(len)) {
           OpBuilder builder(gm2lmOp);
           auto loc = gm2lmOp->getLoc();
           gm2lmOp->setAttr("offsetState",
@@ -499,8 +821,7 @@ public:
     m.walk([&](triton::xpu::LM2GMMaskOp lm2gmOp) {
       auto len = lm2gmOp.getLen();
       if (len) {
-        auto subIOp = len.getDefiningOp<mlir::arith::SubIOp>();
-        if (!subIOp) {
+        if (!isBlockAccessLen(len)) {
           OpBuilder builder(lm2gmOp);
           auto loc = lm2gmOp->getLoc();
           lm2gmOp->setAttr("offsetState",
@@ -513,8 +834,7 @@ public:
     m.walk([&](triton::xpu::SM2GMMaskOp sm2gmOp) {
       auto len = sm2gmOp.getLen();
       if (len) {
-        auto subIOp = len.getDefiningOp<mlir::arith::SubIOp>();
-        if (!subIOp) {
+        if (!isBlockAccessLen(len)) {
           OpBuilder builder(sm2gmOp);
           auto loc = sm2gmOp->getLoc();
           sm2gmOp->setAttr("offsetState",
@@ -906,7 +1226,7 @@ public:
     });
 
     // Step 1. Replace CmiOp with SubOp(replace mask with len)
-    llvm::DenseMap<Operation *, llvm::SetVector<Operation *>> maskUsersMap;
+    MaskUsers maskUsersMap;
     llvm::SetVector<Operation *> cmpiOps;
 
     m.walk([&](mlir::arith::CmpIOp cmpiOp) {
@@ -939,7 +1259,17 @@ public:
             }
           }
           if (mask) {
-            if (mask == cmpiOp.getResult()) {
+            // A raw predicate is the only exact representation for a
+            // per-element store mask.  LM2GM/SM2GM lowering consumes a
+            // suffix-length operand as one prefix length for the whole
+            // per-core tile; converting a column predicate such as
+            // `offs_d < padded_d` to `padded_d - offs_d` therefore changes
+            // the store's lane mapping even when the predicate is true for
+            // every launched lane.  Keep store masks in the i1 path, which
+            // guards each destination lane in LoadStoreOpToLLVM.cpp.
+            bool isRawStore =
+                isa<triton::xpu::LM2GMOp, triton::xpu::SM2GMOp>(user);
+            if (mask == cmpiOp.getResult() && !isRawStore) {
               if (lengthFoldIsSound(cmpiOp)) {
                 cmpiOps.insert(cmpiOp);
                 maskUsers.insert(user);
@@ -950,7 +1280,10 @@ public:
               if (isFindUserOp(cmpiOp, andIOp.getLhs().getDefiningOp())) {
                 if (auto cmpiOpDef =
                         findDefOpBwd<triton::ExpandDimsOp>(andIOp.getLhs())) {
-                  if (lengthFoldIsSound(cmpiOp)) {
+                  llvm::SmallVector<Value, 2> rowCondsScratch;
+                  if (!isRawStore && lengthFoldIsSound(cmpiOp) &&
+                      andFoldKeepsEveryConjunct(mask, cmpiOp,
+                                                rowCondsScratch)) {
                     cmpiOps.insert(cmpiOp);
                     auto expandDimOp = cast<triton::ExpandDimsOp>(cmpiOpDef);
                     //  expand axis = 0 means inner dim
@@ -963,7 +1296,10 @@ public:
                                       andIOp.getRhs().getDefiningOp())) {
                 if (auto cmpiOpDef =
                         findDefOpBwd<triton::ExpandDimsOp>(andIOp.getRhs())) {
-                  if (lengthFoldIsSound(cmpiOp)) {
+                  llvm::SmallVector<Value, 2> rowCondsScratch;
+                  if (!isRawStore && lengthFoldIsSound(cmpiOp) &&
+                      andFoldKeepsEveryConjunct(mask, cmpiOp,
+                                                rowCondsScratch)) {
                     cmpiOps.insert(cmpiOp);
                     auto expandDimOp = cast<triton::ExpandDimsOp>(cmpiOpDef);
                     //  expand axis = 0 means inner dim
@@ -981,6 +1317,13 @@ public:
         }
       }
     });
+
+    // Decide before Step 2 replaces the original predicates with lengths.
+    // Keep both entries in maskUsersMap so both reads get their own length.
+    if (!this->isUseMaskZero)
+      cmpiOps.remove_if([&](Operation *op) {
+        return canShareCurrentLaneGuard(cast<arith::CmpIOp>(op), maskUsersMap);
+      });
 
     // Step 2 Replace the mask of LoadOp/StoreOp
     for (const auto &pair : maskUsersMap) {
@@ -1021,50 +1364,69 @@ public:
       }
 
       for (auto user : users) {
+        // Re-derive this access's row conjuncts. The mask operand still holds
+        // the i1 predicate here; it is rewritten below.
+        Value userMask =
+            llvm::TypeSwitch<Operation *, Value>(user)
+                .Case<XPU_MEMORY_OP>([](auto op) { return op.getLen(); })
+                .Case<XPU_MEMORY_MASK_OP>([](auto op) { return op.getMask(); })
+                .Default(Value());
+        llvm::SmallVector<Value, 2> rowConds;
+        if (!userMask || !andFoldKeepsEveryConjunct(
+                             userMask, cast<arith::CmpIOp>(op), rowConds)) {
+          // A conjunct this plan cannot express: keep the per-lane predicate
+          // for this access instead of folding unsoundly.
+          continue;
+        }
+
+        // Zero the length of every row a row predicate rejects. The folded
+        // length is constant along the innermost dimension, so the row
+        // predicate has to be a tensor of the same shape to select on it.
+        // Build it right before the access: the predicate is defined after the
+        // folded cmpi, in the tail Step 3 clones into its guard, so a select
+        // placed before the cmpi would be left holding an erased value.
+        //
+        // A store's lm2gm has to stay the immediate successor of the
+        // `triton_xpu.store` that fills its LM buffer -- TritonXPUAlloca
+        // asserts exactly that -- so the select goes before that store
+        // instead of between the two.
+        Value len = elemLenOp.getResult();
+        bool lengthIsSelectable = true;
+        Operation *anchor = user;
+        if (isa<triton::xpu::LM2GMOp, triton::xpu::LM2GMMaskOp>(user)) {
+          Operation *prev = user->getPrevNode();
+          if (prev && isa<triton::xpu::StoreOp>(prev))
+            anchor = prev;
+        }
+        OpBuilder userBuilder(anchor);
+        for (Value cond : rowConds) {
+          auto condTy = dyn_cast<RankedTensorType>(cond.getType());
+          auto lenTy = dyn_cast<RankedTensorType>(len.getType());
+          if (!condTy || !lenTy || condTy.getShape() != lenTy.getShape() ||
+              condTy.getEncoding() != lenTy.getEncoding()) {
+            lengthIsSelectable = false;
+            break;
+          }
+          Value zero = userBuilder.create<arith::ConstantOp>(
+              loc, len.getType(), userBuilder.getZeroAttr(len.getType()));
+          len = userBuilder.create<arith::SelectOp>(loc, cond, len, zero);
+        }
+        if (!lengthIsSelectable)
+          continue;
+
         if (this->isUseMaskZero) {
-          if (auto gm2lmOp = dyn_cast<triton::xpu::GM2LMMaskOp>(user)) {
-            auto operandSegmentSizesAttr =
-                gm2lmOp->getAttrOfType<DenseI32ArrayAttr>(
-                    "operandSegmentSizes");
-            SmallVector<int32_t, 4> operandSegmentSizes(
-                operandSegmentSizesAttr.asArrayRef());
-            ++operandSegmentSizes[3]; // 0: ptr, 1: mask, 2: other, 3: len, 4:
-                                      // bufPtr
-            gm2lmOp->setAttr("operandSegmentSizes",
-                             builder.getDenseI32ArrayAttr(operandSegmentSizes));
-            int numOperand = gm2lmOp->getNumOperands();
-            gm2lmOp->insertOperands(gm2lmOp->getNumOperands(), {elemLenOp});
-          } else if (auto lm2gmOp = dyn_cast<triton::xpu::LM2GMMaskOp>(user)) {
-            auto operandSegmentSizesAttr =
-                lm2gmOp->getAttrOfType<DenseI32ArrayAttr>(
-                    "operandSegmentSizes");
-            SmallVector<int, 5> operandSegmentSizes(
-                operandSegmentSizesAttr.asArrayRef());
-            ++operandSegmentSizes[3]; // 0: ptr, 1: value, 2: mask, 3: len, 4:
-                                      // bufPtr
-            lm2gmOp->setAttr("operandSegmentSizes",
-                             builder.getDenseI32ArrayAttr(operandSegmentSizes));
-            lm2gmOp->insertOperands(lm2gmOp->getNumOperands(), {elemLenOp});
-          } else if (auto sm2gmOp = dyn_cast<triton::xpu::SM2GMMaskOp>(user)) {
-            auto operandSegmentSizesAttr =
-                sm2gmOp->getAttrOfType<DenseI32ArrayAttr>(
-                    "operandSegmentSizes");
-            SmallVector<int, 5> operandSegmentSizes(
-                operandSegmentSizesAttr.asArrayRef());
-            ++operandSegmentSizes[3]; // 0: ptr, 1: value, 2: mask, 3: len, 4:
-                                      // bufPtr
-            sm2gmOp->setAttr("operandSegmentSizes",
-                             builder.getDenseI32ArrayAttr(operandSegmentSizes));
-            sm2gmOp->insertOperands(lm2gmOp->getNumOperands(), {elemLenOp});
-          }
-        } else {
-          if (auto loadOp = dyn_cast<triton::xpu::GM2LMOp>(user)) {
-            loadOp.setOperand(1, elemLenOp.getResult());
-          } else if (auto storeOp = dyn_cast<triton::xpu::LM2GMOp>(user)) {
-            storeOp.setOperand(2, elemLenOp.getResult());
-          } else if (auto storeOp = dyn_cast<triton::xpu::SM2GMOp>(user)) {
-            storeOp.setOperand(1, elemLenOp.getResult());
-          }
+          // The optional buffer follows len. Use the generated range so
+          // insertion and replacement both maintain operand segment sizes.
+          llvm::TypeSwitch<Operation *>(user)
+              .Case<triton::xpu::GM2LMMaskOp, triton::xpu::LM2GMMaskOp,
+                    triton::xpu::SM2GMMaskOp>(
+                  [&](auto dma) { dma.getLenMutable().assign(len); });
+        } else if (auto loadOp = dyn_cast<triton::xpu::GM2LMOp>(user)) {
+          loadOp.setOperand(1, len);
+        } else if (auto storeOp = dyn_cast<triton::xpu::LM2GMOp>(user)) {
+          storeOp.setOperand(2, len);
+        } else if (auto storeOp = dyn_cast<triton::xpu::SM2GMOp>(user)) {
+          storeOp.setOperand(1, len);
         }
       }
     }
@@ -1092,14 +1454,40 @@ public:
         llvm::SetVector<Operation *> opsToMoveAndErase;
         // Get the ops that from current to the end of the block
         mlir::Operation *terminator = block->getTerminator();
+        if (!tailIfIsBuildable(terminator)) {
+          if (tailIsSafeUnguarded(op, terminator, sortedHasOtherFill[i]))
+            continue;
+          op->emitError(
+              "cannot build a tail guard under this terminator, and the tail "
+              "is not safe to run unguarded: it contains a store without its "
+              "own mask or length");
+          signalPassFailure();
+          return;
+        }
         auto it = op->getIterator();
         ++it;
-        for (; &*it != terminator; ++it) {
+        for (; &*it != terminator; ++it)
           opsToMoveAndErase.insert(&*it);
-        }
+        bool wrapTerminator = false;
+        llvm::SetVector<Operation *> opsToHoist;
         if (auto yieldOp = dyn_cast<scf::YieldOp>(terminator)) {
-          if (yieldOp.getResults().size() > 0) {
-            opsToMoveAndErase.insert(terminator);
+          if (!yieldOp.getResults().empty()) {
+            if (isa<scf::WhileOp>(yieldOp->getParentOp())) {
+              if (!collectWhileYieldSlice(yieldOp, opsToMoveAndErase,
+                                          opsToHoist)) {
+                if (tailIsSafeUnguarded(op, terminator, sortedHasOtherFill[i]))
+                  continue;
+                yieldOp.emitError(
+                    "the scf.while after-region yield reads a guarded value, "
+                    "and the tail is not safe to run unguarded");
+                signalPassFailure();
+                return;
+              }
+              opsToMoveAndErase.set_subtract(opsToHoist);
+            } else {
+              wrapTerminator = true;
+              opsToMoveAndErase.insert(terminator);
+            }
           }
         }
         auto sortedOpsToMoveAndErase = sortOpTreeBwd(opsToMoveAndErase);
@@ -1131,24 +1519,24 @@ public:
             cond = builder.create<triton::xpu::ExtractOp>(
                 loc, builder.getI1Type(), builder.getI32IntegerAttr(0),
                 cmpiOp.getResult());
-          if (auto yieldOp = dyn_cast<scf::YieldOp>(terminator)) {
-            if (yieldOp.getResults().size() > 0) {
-              newIfOp = builder.create<mlir::scf::IfOp>(
-                  loc, yieldOp.getResults().getType(), cond,
-                  /*withElseRegion=*/true);
-              builder.setInsertionPointToStart(newIfOp.thenBlock());
-            } else {
-              newIfOp =
-                  builder.create<mlir::scf::IfOp>(loc, cond,
-                                                  /*withElseRegion=*/false);
-              builder.setInsertionPointToStart(newIfOp.thenBlock());
-            }
-          } else if (auto funcRetureOp =
-                         dyn_cast<triton::ReturnOp>(terminator)) {
+          if (wrapTerminator) {
+            auto yieldOp = cast<scf::YieldOp>(terminator);
+            newIfOp = builder.create<mlir::scf::IfOp>(
+                loc, yieldOp.getResults().getType(), cond,
+                /*withElseRegion=*/true);
+          } else {
             newIfOp = builder.create<mlir::scf::IfOp>(loc, cond,
                                                       /*withElseRegion=*/false);
-            builder.setInsertionPointToStart(newIfOp.thenBlock());
           }
+          llvm::SmallVector<Operation *> opsToHoistInOrder;
+          for (Operation *cur = op->getNextNode(); cur && cur != newIfOp;
+               cur = cur->getNextNode()) {
+            if (opsToHoist.contains(cur))
+              opsToHoistInOrder.push_back(cur);
+          }
+          for (Operation *hoistedOp : opsToHoistInOrder)
+            hoistedOp->moveBefore(newIfOp);
+          builder.setInsertionPointToStart(newIfOp.thenBlock());
         } else {
           llvm_unreachable("cmpiOp only is mlir::arith::CmpIOp");
         }
@@ -1174,33 +1562,21 @@ public:
           }
         }
 
-        if (auto yieldOp = dyn_cast<scf::YieldOp>(terminator)) {
-          if (yieldOp.getResults().size() > 0) {
-            builder.setInsertionPointToStart(newIfOp.elseBlock());
-            auto block = yieldOp->getBlock();
-            auto *region = block->getParent();
-            auto *parentOp = region->getParentOp();
-            if (auto parentForOp = dyn_cast<scf::ForOp>(parentOp)) {
-              // Create YiledOp For newIfOp
-              if (parentForOp.getRegionIterArgs().size() > 0) {
-                builder.create<mlir::scf::YieldOp>(
-                    loc, parentForOp.getRegionIterArgs());
-              }
-              // Create YiledOp For YieldOp's ParentOp
-              builder.setInsertionPointToEnd(parentForOp.getBody());
-              auto ifResults = newIfOp.getResults();
-              builder.create<mlir::scf::YieldOp>(loc, ifResults);
-            } else if (auto parentIfOp = dyn_cast<scf::IfOp>(parentOp)) {
-              // Create YiledOp For newIfOp
-              auto elseYieldOp = parentIfOp.elseYield();
-              auto elseResults = elseYieldOp.getResults();
-              builder.create<mlir::scf::YieldOp>(loc, elseResults);
-              // Create YiledOp For YieldOp's ParentOp
-              builder.setInsertionPointToEnd(parentIfOp.getBody());
-              builder.create<mlir::scf::YieldOp>(loc, newIfOp.getResults());
-            } else {
-              llvm_unreachable("Unknown Mask YiledOp Pattern");
-            }
+        if (wrapTerminator) {
+          auto yieldOp = cast<scf::YieldOp>(terminator);
+          builder.setInsertionPointToStart(newIfOp.elseBlock());
+          auto *parentOp = yieldOp->getParentOp();
+          if (auto parentForOp = dyn_cast<scf::ForOp>(parentOp)) {
+            if (!parentForOp.getRegionIterArgs().empty())
+              builder.create<mlir::scf::YieldOp>(
+                  loc, parentForOp.getRegionIterArgs());
+            builder.setInsertionPointToEnd(parentForOp.getBody());
+            builder.create<mlir::scf::YieldOp>(loc, newIfOp.getResults());
+          } else if (auto parentIfOp = dyn_cast<scf::IfOp>(parentOp)) {
+            auto elseYieldOp = parentIfOp.elseYield();
+            builder.create<mlir::scf::YieldOp>(loc, elseYieldOp.getResults());
+            builder.setInsertionPointToEnd(parentIfOp.getBody());
+            builder.create<mlir::scf::YieldOp>(loc, newIfOp.getResults());
           }
         }
 

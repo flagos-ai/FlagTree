@@ -16,6 +16,14 @@ message(STATUS "[XPU] TRITON_XPU_CONCEAL_IR: target-scoped concealment")
 set(XPU_OPTIONAL_OBJECTS "" CACHE STRING
     "List of .o file names that are optional and don't need to be in CMakeLists.txt")
 
+# A locally built package can be validated without replacing an installed one.
+set(XPU_SDNN_PACKAGE_DIR "" CACHE PATH "Unpacked XPU SDNN package root")
+if(XPU_SDNN_PACKAGE_DIR)
+  get_filename_component(XPU_SDNN_ROOT "${XPU_SDNN_PACKAGE_DIR}" REALPATH)
+else()
+  set(XPU_SDNN_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+
 function(xpu_check_object_file_list target_dir object_files skip_check)
   # Skip check if PARTIAL_OBJECTS_INTENDED is set
   if(skip_check)
@@ -25,6 +33,9 @@ function(xpu_check_object_file_list target_dir object_files skip_check)
   # Collect all .o files passed to add_xpu_sdnn_object (listed in CMakeLists.txt)
   set(listed_files "")
   foreach(obj_file ${object_files})
+    if(NOT EXISTS "${obj_file}")
+      message(FATAL_ERROR "Required XPU object missing: ${obj_file}")
+    endif()
     get_filename_component(abs_path "${obj_file}" REALPATH)
     list(APPEND listed_files "${abs_path}")
   endforeach()
@@ -73,7 +84,14 @@ function(add_xpu_sdnn_object name)
   set_property(GLOBAL APPEND PROPERTY TRITON_LIBS ${name})
   cmake_parse_arguments(ARG "PARTIAL_OBJECTS_INTENDED" "" "DEPENDS;LINK_LIBS" ${ARGN})
   add_library(${name} OBJECT IMPORTED GLOBAL)
-  message(STATUS "DEBUG add_xpu_sdnn_object ARG_UNPARSED_ARGUMENTS [${ARG_UNPARSED_ARGUMENTS}]")
+  if(XPU_SDNN_PACKAGE_DIR)
+    set(package_objects "")
+    foreach(obj IN LISTS ARG_UNPARSED_ARGUMENTS)
+      file(RELATIVE_PATH rel "${CMAKE_CURRENT_FUNCTION_LIST_DIR}" "${obj}")
+      list(APPEND package_objects "${XPU_SDNN_ROOT}/${rel}")
+    endforeach()
+    set(ARG_UNPARSED_ARGUMENTS "${package_objects}")
+  endif()
 
   # Validate object files - check if all .o files in directory are included
   if(ARG_UNPARSED_ARGUMENTS)
@@ -160,7 +178,7 @@ add_subdirectory(lib)
 # ==================== FLAGTREE XPU SYNC MARK ====================
 add_library(TritonShareForXPU STATIC IMPORTED GLOBAL)
 set_target_properties(TritonShareForXPU PROPERTIES
-    IMPORTED_LOCATION ${CMAKE_CURRENT_SOURCE_DIR}/libTritonSharedForXPU.a
+    IMPORTED_LOCATION "${XPU_SDNN_ROOT}/libTritonSharedForXPU.a"
 )
 target_link_libraries(TritonShareForXPU INTERFACE
     MLIRSCFTransforms
@@ -201,9 +219,7 @@ if(TRITON_BUILD_PYTHON_MODULE)
     if(TRITON_XPU_CONCEAL_IR)
       target_compile_definitions(TritonXPU PRIVATE TRITON_CONCEAL_IR=1)
     endif()
-    # Both objects are staged into this directory, so both must be listed in the
-    # same call: xpu_check_object_file_list() globs the directory and would
-    # report the other one as missing.
+    # The validator checks the entire directory, so register all three together.
     add_xpu_sdnn_object(TritonXPUSDNN
       ${CMAKE_CURRENT_SOURCE_DIR}/triton_xpu_sdnn.cc.o
       ${CMAKE_CURRENT_SOURCE_DIR}/gluon_ir_sdnn.cc.o

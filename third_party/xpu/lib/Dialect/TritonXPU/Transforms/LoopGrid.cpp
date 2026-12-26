@@ -76,9 +76,21 @@ struct TritonXPULoopGrid
       auto gridXY = b.create<arith::MulIOp>(loc, gridX, gridY);
       auto gridXYZ = b.create<arith::MulIOp>(loc, gridXY, gridZ);
       auto numProgramsPerCluster = ceilDiv(b, loc, gridXYZ, numCluster);
-      auto lower = b.create<arith::IndexCastOp>(loc, idxTy, idxCluster);
-      auto upper = b.create<arith::IndexCastOp>(loc, idxTy, gridXYZ);
-      auto step = b.create<arith::IndexCastOp>(loc, idxTy, numCluster);
+      Value lower = b.create<arith::IndexCastOp>(loc, idxTy, idxCluster);
+      Value upper = b.create<arith::IndexCastOp>(loc, idxTy, gridXYZ);
+      Value step = b.create<arith::IndexCastOp>(loc, idxTy, numCluster);
+      // Simulated updates to a shared extremum must see the previous store.
+      // Give cluster zero all program ids and the others an empty range.
+      //   before: scf.for %pid = %cluster to %grid step %clusters
+      //   after:  scf.for %pid = 0 to select(%cluster == 0, %grid, 0) step 1
+      if (func->removeAttr("triton_xpu.serial_grid")) {
+        lower = b.create<arith::ConstantIndexOp>(loc, 0);
+        auto zero = b.create<arith::ConstantIntOp>(loc, 0, 32);
+        auto first = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                             idxCluster, zero);
+        upper = b.create<arith::SelectOp>(loc, first, upper, lower);
+        step = b.create<arith::ConstantIndexOp>(loc, 1);
+      }
       auto loopGrid = b.create<scf::ForOp>(loc, lower, upper, step);
 
       // Determine which top-level ops must stay OUTSIDE the grid-stride loop.

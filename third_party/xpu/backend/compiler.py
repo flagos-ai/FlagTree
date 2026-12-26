@@ -187,6 +187,7 @@ class XPUOptions:
     # 1.72). Set TRITONXPU_PER_OP_DECISION=0 to fall back to the closure walk.
     per_op_decision: bool = bool(int(os.environ.get("TRITONXPU_PER_OP_DECISION", 1)))
     is_use_mask_zero: bool = int(os.environ.get("TRITONXPU_IS_USE_MASK_ZERO", 0))
+    assert_barrier: bool = bool(int(os.environ.get("TRITONXPU_ASSERT_BARRIER", 0)))
     extern_libs: dict = None
     is_sdnn: bool = False
     backend_name: str = "xpu"
@@ -495,7 +496,6 @@ class XPUBackend(BaseBackend):
             # Kept immediately before Bufferize, as it was on the 3.6 line.
             xpu.passes.ttsdnnir.add_tritonsdnn_dsa_copy_pass(pm)
             xpu.passes.ttsdnnir.add_tritonsdnn_bufferize_pass(pm, opt.arch)
-            xpu.passes.ttsdnnir.add_tritonsdnn_mx_scale_layout_pass(pm)
             xpu.passes.ttsdnnir.add_tritonsdnn_fuse_relu_activation_pass(pm, opt.arch)
             if opt.exp_range != ":0":
                 res = parse_floating_range_string(opt.exp_range)
@@ -583,8 +583,13 @@ class XPUBackend(BaseBackend):
             if not metadata["isCloseClusterLoopGrid"]:
                 xpu.passes.ttxpuir.add_tritonxpu_cf_to_scf_pass(pm)
                 xpu.passes.ttxpuir.add_tritonxpu_loop_grid_pass(pm)
-                if int(os.environ.get("TRITONXPU_LOOP_INVARIANT_STAGING", 0)):
-                    xpu.passes.ttxpuir.add_tritonxpu_loop_invariant_staging_pass(pm)
+                _en_div_stage = bool(int(os.environ.get("TRITONXPU_LOOP_INVARIANT_STAGING", 0)))
+                _en_smallc_licm = bool(int(os.environ.get("TRITONXPU_SMALLC_LICM", 0)))
+                if _en_div_stage or _en_smallc_licm:
+                    xpu.passes.ttxpuir.add_tritonxpu_loop_invariant_staging_pass(
+                        pm, _en_div_stage, _en_smallc_licm, int(os.environ.get("TRITONXPU_SMALLC_LICM_LM_BUDGET",
+                                                                               7200)),
+                        bool(int(os.environ.get("TRITONXPU_SMALLC_LICM_FORCE_SM", 0))))
             passes.common.add_cse(pm)
             passes.common.add_licm(pm)
             passes.common.add_symbol_dce(pm)
@@ -735,7 +740,8 @@ class XPUBackend(BaseBackend):
         else:
             xpu.passes.ttxpuir.add_allocate_xpu_shared_memory(pm)
             xpu.passes.ttxpuir.add_convert_tritonxpu_to_llvm_pass(pm, opt.arch, XPUBackend.buffer_len,
-                                                                  metadata["is_use_mask_zero"])
+                                                                  metadata["is_use_mask_zero"],
+                                                                  metadata["assert_barrier"])
         passes.common.add_canonicalizer(pm)
         passes.common.add_cse(pm)
 
@@ -951,6 +957,9 @@ class XPUBackend(BaseBackend):
         # and the LLVM 19 bin dir the tools come from.
         tool_dir = XPUBackend.path_to_xpu_compile_tool(self.target)
         flags = " ".join(_LLC_EXTRA) + " " + llvm19_toolchain.codegen_key("xpu")
+        if int(os.environ.get("TRITONXPU_SMALLC_LICM", 0)):
+            flags += (" smallclicm=1" + ":budget=" + os.environ.get("TRITONXPU_SMALLC_LICM_LM_BUDGET", "7200") +
+                      ":fsm=" + os.environ.get("TRITONXPU_SMALLC_LICM_FORCE_SM", "0"))
         return f"{_xtdk_lld_version(tool_dir)}-{self.target}-{flags}"
 
     @staticmethod

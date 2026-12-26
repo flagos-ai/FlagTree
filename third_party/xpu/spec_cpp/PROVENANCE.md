@@ -17,7 +17,27 @@
 - 迁移目标同步源：`triton_3.6` @ `d3c64dd65e401239608164d6be4d893b261b4869`
 - 生成时间：2026-07-10；2026-07-24 对 PR 当前 base 重新同步
 
-### 本轮（freeze `031faee1`）新增/重对齐的副本
+### 本轮（freeze `2456a4fc`）XPU3 增量
+
+- 同步源为 `triton_3.6` 的 `cb3c38dc..2456a4fc150baaa3d25c6855816d31245f7bbf23`，
+  接收基线为 `19c3e5ba5d7106a00908ce338f5cca2b5c3c949d` 加上一轮 XPU3 增量。
+- `lib/Conversion/TritonGPUToLLVM/AssertOpToLLVM.cpp` 在上一轮副本上保留断言检查和失败路径，
+  由 XPU 专用 `AssertOpToLLVM.h` 接收 pass 的屏障选项，不改变公共 `TargetInfoBase` 的 ABI。
+  `TRITONXPU_ASSERT_BARRIER=1` 可恢复张量断言的同步屏障。
+
+### freeze `cb3c38dc` XPU3 增量
+
+- FlagTree 基线：`19c3e5ba5d7106a00908ce338f5cca2b5c3c949d`。
+- 同步源：`triton_3.6` @ `cb3c38dcefd78a3f6f87bf7507d761677dbe8d94`（上一 freeze `031faee1`）。
+- `include/triton/Tools/Sys/GetEnv.hpp`：将 `TRITONXPU_TLE_PIPELINE_INPLACE`
+  和 `TRITONXPU_TLE_PIPELINE_OUT` 纳入编译缓存键，防止切换流水线缓冲复用策略后误用旧内核。
+- `lib/Analysis/Allocation.cpp` 基于上述 FlagTree 基线，保留通用分配器和默认大小计算。
+  仅对带 `loopIndex` 的 XPU reduce 和 scan，将临时空间的活跃区间扩展到覆盖循环索引，
+  避免同一循环内的多个操作覆盖彼此的跨迭代状态。空间大小由 XPU 后端的
+  `AllocateXPUSharedMemory.cpp` 计算。该历史差异在比对 `softmax` 的设备代码时发现，
+  与 `TritonXPUOps.td` 中 `vextf` 和 `extract_slice` 的 `Pure` 标记一同补齐。
+
+### freeze `031faee1` 新增/重对齐的副本
 
 - 派生自 FlagTree `main` 提交：`1c34edb4669d12a51ed383cd2292dd6a85f75565`
 - 迁移目标同步源：`triton_3.6` @ `031faee1e240f7c32f87fb8c14cf838829e77c1a`（上一 freeze `cb2b194d`）

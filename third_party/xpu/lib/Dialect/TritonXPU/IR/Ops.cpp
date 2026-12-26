@@ -69,6 +69,49 @@ LogicalResult InterleaveOp::verify() {
   return success();
 }
 
+//-- GM2LMOp / GM2LMMaskOp --
+// The LLVM lowering treats `bufPtr` as the result: it unpacks the bufPtr
+// struct, walks it with getTotalElemsPerThread(ptrTy) as the trip count, and
+// repacks it into the struct type derived from the result type
+// (LoadStoreOpToLLVM.cpp: `Value resultStruct = llLMPtr;` then
+// `packLLElements(..., llvmResultStructTy)`). That gives two separate
+// constraints:
+//   * result and bufPtr must hold exactly the same number of elements per
+//     core -- packLLElements report_fatal_error's on an arity mismatch;
+//   * ptr must not hold *more* than bufPtr, or the copy walk indexes past the
+//     end of the unpacked bufPtr vector. A deliberately oversized buffer is
+//     fine and does occur (see tritonxpu-offset-analysis-chained-gm2lm.mlir).
+//
+// The per-core count is checked rather than the encoding itself: arity is what
+// the lowering consumes, and two layouts that spell the same arity differently
+// are harmless here.
+static LogicalResult verifyGM2LMBufPtrArity(Operation *op, Value ptr,
+                                            Value bufPtr, Value result) {
+  if (!bufPtr)
+    return success();
+  unsigned bufElems = getTotalElemsPerThread(bufPtr.getType());
+  unsigned resElems = getTotalElemsPerThread(result.getType());
+  if (bufElems != resElems)
+    return op->emitOpError()
+           << "bufPtr holds " << bufElems
+           << " element(s) per core but the result type declares " << resElems
+           << "; the result aliases bufPtr, so the two must agree";
+  unsigned ptrElems = getTotalElemsPerThread(ptr.getType());
+  if (ptrElems > bufElems)
+    return op->emitOpError()
+           << "copies " << ptrElems
+           << " element(s) per core into a bufPtr that holds " << bufElems;
+  return success();
+}
+
+LogicalResult GM2LMOp::verify() {
+  return verifyGM2LMBufPtrArity(*this, getPtr(), getBufPtr(), getResult());
+}
+
+LogicalResult GM2LMMaskOp::verify() {
+  return verifyGM2LMBufPtrArity(*this, getPtr(), getBufPtr(), getResult());
+}
+
 //-- ReduceOp --
 static LogicalResult
 inferReduceReturnShape(const RankedTensorType &argTy, const Type &retEltTy,

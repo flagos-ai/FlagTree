@@ -4,6 +4,8 @@ import math
 import statistics
 import hashlib
 import shutil
+import subprocess
+import sysconfig
 import tempfile
 import functools
 from typing import List
@@ -39,27 +41,132 @@ except Exception:
 dirname = os.path.dirname(os.path.realpath(__file__))
 
 
-@functools.lru_cache(maxsize=None)
-def get_xpu_library_dirs(arch: int = -1):
-    # Runs before the compile stage pins the arch: xpu4+ never takes this target,
-    # so keep the xpu3 headers/libs here and re-check at compile time.
-    if arch == -1:
-        include_dir = [os.path.join(dirname, "xpu3", "include")]
-        libdevice_dir = os.path.join(dirname, "xpu3", "lib")
-        library_dir = os.path.join(dirname, "xpu3", "so")
-        libraries = ["xpurt"]
-        return include_dir, [libdevice_dir, library_dir], libraries
+def _file_identity(path):
+    st = path.stat()
+    return (str(path.resolve()), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
-    include_dir = [os.path.join(dirname, f"xpu{arch}", "include")]
-    libdevice_dir = os.path.join(dirname, f"xpu{arch}", "lib")
-    library_dir = os.path.join(dirname, f"xpu{arch}", "so")
-    launch_lib = "liblaunch.a" if os.path.exists(os.path.join(libdevice_dir, "liblaunch.a")) else "launch"
-    if os.path.exists(os.path.join(library_dir, "libLaunch_shared.a")) or os.path.exists(
-            os.path.join(library_dir, "liblaunch_shared.so")):
-        libraries = [launch_lib, "xpurt", "launch_shared"]
-    else:
-        libraries = [launch_lib, "xpurt"]
-    return include_dir, [libdevice_dir, library_dir], libraries
+
+@functools.lru_cache(maxsize=16)
+def _xre_symbols(identity, archive=False):
+    # Inspect the selected file without dlopen'ing a second runtime into torch.
+    # Cache by file identity, not just the (possibly retargeted) unversioned name.
+    args = ["-u"] if archive else ["-D", "-g", "--defined-only"]
+    try:
+        output = subprocess.check_output(["nm", *args, identity[0]], text=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(f"Cannot inspect XRE launch ABI with nm: {identity[0]}") from exc
+    return frozenset(line.split()[-1].split("@@")[0] for line in output.splitlines() if line.strip())
+
+
+def _get_xre_abi_flags(symbols):
+    # libxpurt.so can be either the historical .2 or the redesigned .3.
+    # Prefer the old ABI when both complete sets of entry points are present.
+    legacy = {
+        "xpu_launch_config", "xpu_launch_argument_set", "xpu_launch_async", "xpu_malloc", "xpu_free", "xpu_memcpy",
+        "xpu_device_get_attr"
+    }
+    api2 = {"xpuLaunchConfig", "xpuLaunchArgumentSet", "xpuLaunchAsync", "xpuMalloc", "xpuFree", "xpuMemcpy"}
+    if legacy.issubset(symbols):
+        return []
+    if not api2.issubset(symbols):
+        return None
+    flags = ["-DTRITON_XRE_API2"]
+    if "xpuDeviceGetAttributeV1" in symbols:
+        flags.append("-DTRITON_XRE_ATTR_V1")
+    elif "xpu_device_get_attr" not in symbols:
+        return None
+    if "xpuGetErrorString" in symbols:
+        flags.append("-DTRITON_XRE_GET_ERROR_STRING")
+    return flags
+
+
+def _external_xre(root):
+    # Import lazily: the default wheel layout needs no discovery. Only use
+    # the public path helpers available in the released abi3 module.
+    from triton.backends.xre_utils import get_xre_include_dirs, get_xre_lib_dirs
+
+    root = str(Path(root).expanduser().resolve())
+    dirs = get_xre_lib_dirs(root)
+    # The build helper passes versioned filenames to ld with -l:<filename>.
+    for lib, filename in (("xpurt", "libxpurt.so"), ("xpu_rt", "libxpu_rt.so"), ("libxpurt.so.2", "libxpurt.so.2"),
+                          ("libxpurt.so.3", "libxpurt.so.3")):
+        for directory in dirs:
+            path = Path(directory) / filename
+            if not path.is_file():
+                continue
+            flags = _get_xre_abi_flags(_xre_symbols(_file_identity(path)))
+            if flags is None:
+                continue
+            # With libraries only, both ABIs can use the wheel's XPU3
+            # attribute definitions. Never mix a partial SDK into that tree.
+            header = "xpu/runtime_legacy.h" if "-DTRITON_XRE_API2" in flags else "xpu/runtime.h"
+            includes = []
+            for d in get_xre_include_dirs(root):
+                runtime_header = Path(d) / header
+                if runtime_header.is_file() and (Path(d) / "xpu/defs.h").is_file():
+                    contents = runtime_header.read_bytes()
+                    if b"XPUATTR_MODEL" in contents and b"XPUATTR_NUM_CLUSTER" in contents:
+                        includes.append(d)
+            return includes, [directory] + [d for d in dirs if d != directory], lib, flags
+    raise RuntimeError(f"TRITON_XRE_PATH={root} has no compatible libxpurt.so or libxpu_rt.so "
+                       "in so/, lib/ or lib64/. Unset it to use the bundled XRE.")
+
+
+def _xpu_build_inputs(arch):
+    # XPUUtils (arch == -1) and the launcher must select the same runtime.
+    base = Path(dirname) / f"xpu{3 if arch == -1 else arch}"
+    libdir, sodir = base / "lib", base / "so"
+    includes, dirs, runtime, flags = [], [], "xpurt", []
+    override = os.environ.get("TRITON_XRE_PATH")
+    if override and arch in (-1, 3):
+        includes, dirs, runtime, flags = _external_xre(override)
+    includes = list(dict.fromkeys([*includes, str(base / "include"), dirname]))
+    api2 = "-DTRITON_XRE_API2" in flags
+    # Keep the static archive local. The packaged shared launcher has a
+    # DT_NEEDED on libxpurt.so.2 and must not pull that runtime into API2.
+    library_dirs = [str(libdir), *dirs]
+    if not api2:
+        library_dirs.append(str(sodir))
+    libraries = [runtime]
+    if arch != -1:
+        archive = libdir / "liblaunch.a"
+        if api2 and (not archive.is_file() or any("try_launch_table" in s
+                                                  for s in _xre_symbols(_file_identity(archive), archive=True))):
+            raise RuntimeError(f"XRE API2 requires a standalone {archive} built without USE_XHPC")
+        libraries.insert(0, "liblaunch.a" if archive.is_file() else "launch")
+        if not api2 and ((sodir / "libLaunch_shared.a").exists() or (sodir / "liblaunch_shared.so").exists()):
+            libraries.append("launch_shared")
+    return includes, list(dict.fromkeys(library_dirs)), libraries, flags
+
+
+def get_xpu_library_dirs(arch: int = -1):
+    return _xpu_build_inputs(arch)[:3]
+
+
+def _xpu_jit_key(src, arch, includes, dirs, libraries, flags):
+    # RUNPATH, selected ABI and Python ABI all affect the cached extension.
+    inputs = (dirname, arch, sysconfig.get_config_var("SOABI"), sysconfig.get_path("include"), includes, dirs,
+              libraries, flags)
+    key = hashlib.sha256(repr(inputs).encode())
+    key.update(src.encode("utf-8"))
+    headers = ("xpu/runtime.h", "xpu/runtime_legacy.h", "xpu/defs.h", "xpu/version.h", "xpu/runtime_types.h",
+               "xpu/runtime_integration.h", "xpu_runtime_api.h")
+    files = [Path(d) / header for d in includes for header in headers]
+    files.extend(sorted(Path(dirname).glob("xre_launch*.h")))
+    for lib in libraries:
+        filename = lib if lib.startswith("lib") else f"lib{lib}.so"
+        for directory in dirs:
+            path = Path(directory) / filename
+            if path.is_file():
+                files.append(path)
+                break
+    for path in files:
+        if path.is_file():
+            # Never read the multi-GB shared launcher into memory.
+            key.update(repr(_file_identity(path)).encode())
+            if path.suffix in (".h", ".a"):
+                key.update(hashlib.sha256(path.read_bytes()).digest())
+    return key.hexdigest()
 
 
 def get_xpu_spec(xpu_arch, is_sdnn=False):
@@ -83,17 +190,12 @@ def compile_module_from_src(src, name, arch: int = -1):
     # Ensure a GLIBCXX_3.4.30-capable libstdc++ is loaded before the launcher .so
     # is dlopened, so no manual LD_LIBRARY_PATH/LD_PRELOAD is needed at runtime.
     _preload_libstdcxx()
-    # Fold the backend install dir into the cache key. The launcher .so bakes
-    # this dir into its RUNPATH (see _xpu_runtime_rpath_flags), so a cached
-    # launcher built under a different install path would point at a stale/
-    # missing liblaunch_shared.so. Keying on `dirname` invalidates such caches
-    # automatically when the package is moved or reinstalled elsewhere.
-    key = hashlib.sha256((src + dirname).encode("utf-8")).hexdigest()
+    include_dir, library_dirs, libraries, abi_flags = _xpu_build_inputs(arch)
+    key = _xpu_jit_key(src, arch, include_dir, library_dirs, libraries, abi_flags)
     cache = get_cache_manager(key)
     cache_path = cache.get_file(f"{name}.so")
 
     if cache_path is None:
-        include_dir, library_dirs, libraries = get_xpu_library_dirs(arch)
         _build_debug = os.environ.get("TRITON_XPU_BUILD_DEBUG", "0") not in ("", "0", "false", "False")
         if _build_debug:
             _dump_build_inputs(name, arch, include_dir, library_dirs, libraries)
@@ -101,9 +203,6 @@ def compile_module_from_src(src, name, arch: int = -1):
             src_path = os.path.join(tmpdir, "main.c")
             with open(src_path, "w") as f:
                 f.write(src)
-            # Always dump launcher source for post-mortem inspection (mirror Triton 3.0 behavior).
-            with open("/tmp/triton36_launcher_main.c", "w") as _dumpf:
-                _dumpf.write(src)
             if _build_debug:
                 # Preserve source for post-mortem inspection.
                 import shutil as _sh
@@ -119,7 +218,7 @@ def compile_module_from_src(src, name, arch: int = -1):
                     os.environ["CC"] = _gxx
                 try:
                     so = _build(name, src_path, tmpdir, library_dirs, include_dir, libraries,
-                                _xpu_runtime_rpath_flags(library_dirs))
+                                _xpu_runtime_rpath_flags(library_dirs) + abi_flags)
                 finally:
                     if _saved_cc is None:
                         os.environ.pop("CC", None)
@@ -566,6 +665,28 @@ def ty_to_cpp(ty):
     }[ty]
 
 
+_LAUNCHER_XRE_PREAMBLE = r"""
+#ifdef TRITON_XRE_API2
+#include <xpu/defs.h>
+#include "xre_launch_compat_v2.h"
+#ifdef TRITON_XRE_GET_ERROR_STRING
+extern "C" const char *xpuGetErrorString(int error);
+#endif
+#else
+#include "xre_launch_compat_v1.h"
+#endif
+#include "xre_launch_error.h"
+
+static inline const char *triton_xpu_strerror(int code) {
+#ifdef TRITON_XRE_GET_ERROR_STRING
+  if (const char *msg = xpuGetErrorString(code))
+    return msg;
+#endif
+  return triton_xpu_legacy_strerror(code);
+}
+"""
+
+
 def make_launcher(signature, metadata):
     xpu_arch = metadata.xpu_arch
     is_sdnn = metadata.is_sdnn
@@ -711,7 +832,7 @@ def make_launcher(signature, metadata):
 
     # generate glue code
     src = f"""
-#include <xpu/runtime.h>
+{_LAUNCHER_XRE_PREAMBLE}
 #include <stdbool.h>
 #include <Python.h>
 #include <dlfcn.h>
@@ -723,7 +844,7 @@ static inline void xpuAssert(int code, const char *file, int line,
 {{
    if (code != XPU_SUCCESS)
    {{
-      const char* err_msg = xpu_strerror(code);
+      const char* err_msg = triton_xpu_strerror(code);
       char buf[1024] = {{0}};
       sprintf(buf, "%s:%d: %s -> %s(err_code: %d)",
               file, line, call, err_msg, code);
