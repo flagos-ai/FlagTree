@@ -4,6 +4,7 @@ from triton._C.libtriton import ir, passes, xpu, llvm
 from triton.runtime.cache import get_cache_manager
 import subprocess
 import tempfile
+import threading
 import re
 import warnings
 import logging
@@ -15,6 +16,29 @@ import functools
 from typing import Tuple, Optional
 import hashlib
 from pathlib import Path
+
+# The prebuilt SDNN conversion uses process-wide offsets for L1D, L1W and
+# unified SRAM. PassManager.run releases the GIL. Keep one allocator lifetime
+# inside the lock, leaving the cluster path and LLVM code generation parallel.
+_sdnn_conversion_lock = threading.Lock()
+
+
+def _reset_sdnn_lock():
+    global _sdnn_conversion_lock
+    _sdnn_conversion_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_sdnn_lock)
+
+
+def _run_llvm_conversion(pm, mod, is_sdnn):
+    if is_sdnn:
+        with _sdnn_conversion_lock:
+            pm.run(mod, 'make_llir')
+    else:
+        pm.run(mod, 'make_llir')
+
 
 # The desensitized LLVM 19 package ships no `opt`; the read-in step is
 # `opt`-only, so disable it when the staged toolchain lacks it.  An explicit
@@ -749,7 +773,7 @@ class XPUBackend(BaseBackend):
 
         xpu.passes.llvmxpuir.insert_mfence_check(pm)
 
-        pm.run(mod, 'make_llir')
+        _run_llvm_conversion(pm, mod, metadata["is_sdnn"])
 
         # LLVM-IR (MLIR) -> LLVM-IR (LLVM)
         llvm.init_targets()
