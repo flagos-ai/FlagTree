@@ -382,6 +382,22 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
       otherElems = unpackLLElements(loc, llOther, rewriter);
     }
 
+    // A thread can own non-adjacent columns (e.g. r and r + 64). Mask
+    // alignment alone does not guarantee they select the same value. We
+    // replicate the result after predication, so check the actual registers.
+    if (llMask && constRepeatPerThread > 1) {
+      const unsigned groupSize = vec * constRepeatPerThread;
+      for (unsigned i = 1; i < numElems; ++i) {
+        const unsigned first = i - i % groupSize;
+        if (maskElems[i] != maskElems[first] ||
+            (llOther && otherElems[i] != otherElems[first])) {
+          vec = 1;
+          constRepeatPerThread = 1;
+          break;
+        }
+      }
+    }
+
     auto freeVarMasks = getFreeVariableMasks(ptr.getType());
     uint32_t regMask = freeVarMasks[str_attr("reg")];
 
