@@ -130,6 +130,68 @@ TritonGPUConversionTarget::TritonGPUConversionTarget(
 #ifdef __TLE__
   // flagtree tle raw
   addIllegalOp<triton::tle::SetLayoutOp>();
+  // Encoded types alone do not make an access legal. Its selected layout
+  // must agree with the entire pointer, mask, and data tuple.
+  addDynamicallyLegalOp<triton::LoadOp, triton::StoreOp>([&](Operation *op) {
+    if (!isDynamicallyLegal(op, typeConverter))
+      return false;
+    if (Attribute encoding = getTleExplicitMemoryEncoding(op))
+      for (Type type :
+           llvm::concat<Type>(op->getOperandTypes(), op->getResultTypes()))
+        if (auto tensor = dyn_cast<RankedTensorType>(type))
+          if (tensor.getEncoding() != encoding)
+            return false;
+    return true;
+  });
+  // An explicit consumer layout can pre-encode a transpose result during
+  // propagation. Encoded types alone do not make this view operation legal:
+  // its result must still be inferred from the source and permutation.
+  addDynamicallyLegalOp<triton::TransOp>([](triton::TransOp op) {
+    Attribute sourceEncoding = op.getSrc().getType().getEncoding();
+    Attribute resultEncoding = op.getType().getEncoding();
+    return sourceEncoding && resultEncoding &&
+           inferDstEncoding(op, sourceEncoding) == resultEncoding;
+  });
+  // A hinted reshape also has an intrinsic view layout. In particular,
+  // removing size-one dimensions need not preserve a SliceEncodingAttr.
+  addDynamicallyLegalOp<triton::ReshapeOp>([&](triton::ReshapeOp op) {
+    if (!isDynamicallyLegal(op, typeConverter))
+      return false;
+    if (op.getAllowReorder() || !getTleExplicitValueEncoding(op.getResult()))
+      return true;
+    return inferDstEncoding(op, op.getSrc().getType().getEncoding()) ==
+           op.getType().getEncoding();
+  });
+  // A shared computed index may require different slices at different uses.
+  // Keep mismatched views illegal so conversion materializes each edge.
+  addDynamicallyLegalOp<triton::ExpandDimsOp>([&](triton::ExpandDimsOp op) {
+    if (!isDynamicallyLegal(op, typeConverter))
+      return false;
+    auto source = dyn_cast_or_null<triton::gpu::SliceEncodingAttr>(
+        op.getSrc().getType().getEncoding());
+    return source && source.getDim() == op.getAxis() &&
+           source.getParent() == op.getType().getEncoding();
+  });
+  addDynamicallyLegalOp<triton::ReduceOp>([&](triton::ReduceOp op) {
+    if (!isDynamicallyLegal(op, typeConverter))
+      return false;
+    for (auto [operand, result] :
+         llvm::zip(op.getOperands(), op.getResults())) {
+      auto resultType = dyn_cast<RankedTensorType>(result.getType());
+      if (!resultType)
+        continue;
+      auto sourceType = cast<RankedTensorType>(operand.getType());
+      auto source = dyn_cast_or_null<triton::gpu::DistributedEncodingTrait>(
+          sourceType.getEncoding());
+      if (!source)
+        return false;
+      auto expected = triton::gpu::SliceEncodingAttr::get(op.getContext(),
+                                                          op.getAxis(), source);
+      if (resultType.getEncoding() != expected)
+        return false;
+    }
+    return true;
+  });
   addDynamicallyLegalDialect<triton::tle::TleDialect>([&](Operation *op) {
     bool hasLegalRegions = true;
     for (auto &region : op->getRegions()) {
@@ -142,6 +204,21 @@ TritonGPUConversionTarget::TritonGPUConversionTarget(
 
 bool TritonGPUConversionTarget::isDynamicallyLegal(
     Operation *op, const TypeConverter &typeConverter) {
+#ifdef __TLE__
+  // Propagation may encode independent SSA producers differently. An
+  // elementwise operation still requires a common operand/result encoding,
+  // even when the type converter considers every individual type legal.
+  if (op->hasTrait<OpTrait::Elementwise>()) {
+    Attribute encoding;
+    for (Type type :
+         llvm::concat<Type>(op->getOperandTypes(), op->getResultTypes()))
+      if (auto tensor = dyn_cast<RankedTensorType>(type)) {
+        if (encoding && tensor.getEncoding() != encoding)
+          return false;
+        encoding = tensor.getEncoding();
+      }
+  }
+#endif
   bool hasLegalRegions = true;
   for (auto &region : op->getRegions()) {
     hasLegalRegions = hasLegalRegions && typeConverter.isLegal(&region);

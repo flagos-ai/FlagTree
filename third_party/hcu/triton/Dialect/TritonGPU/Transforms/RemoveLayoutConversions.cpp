@@ -227,11 +227,27 @@ void LayoutRematerialization::cleanup() {
     op->erase();
 }
 
+#ifdef __TLE__
+static Attribute getPinnedTleLayout(Value value) {
+  // A load can be pinned by the access even without a result attribute.
+  // Unlike the CUDA pipeline there is no inferred-layout fallback to guard
+  // against, so every explicit memory encoding pins the load.
+  if (auto load = value.getDefiningOp<LoadOp>())
+    if (Attribute encoding = getTleExplicitMemoryEncoding(load))
+      return encoding;
+  return getTleExplicitValueEncoding(value);
+}
+
+static bool hasPinnedTleResultEncoding(Operation *op) {
+  return llvm::any_of(op->getResults(), getPinnedTleLayout);
+}
+#endif
+
 // Return true if the op is an op with a layout we don't want to change. We will
 // propagate the layout starting from anchor ops.
 bool isLayoutAnchor(Operation *op) {
 #ifdef __TLE__
-  if (isTleExplicitConvertLayoutOp(op))
+  if (hasPinnedTleResultEncoding(op))
     return true;
 #endif
   if (isa<DescriptorOpInterface>(op))
@@ -280,11 +296,8 @@ void LayoutPropagation::initAnchorLayout() {
     if (isLayoutAnchor(op)) {
       for (auto result : op->getResults()) {
 #ifdef __TLE__
-        bool hard = isTleExplicitConvertLayoutOp(op);
-        Attribute explicitEncoding =
-            hard ? getTleExplicitResultEncoding(op, result.getResultNumber())
-                 : nullptr;
-        addAnchor(result, explicitEncoding, hard);
+        Attribute explicitEncoding = getPinnedTleLayout(result);
+        addAnchor(result, explicitEncoding, bool(explicitEncoding));
 #else
         addAnchor(result);
 #endif
@@ -341,6 +354,16 @@ SmallVector<Value> LayoutPropagation::propagateToUsers(Value value,
     }
     if (auto yieldOp = dyn_cast<scf::YieldOp>(user)) {
       auto parent = yieldOp->getParentOp();
+#ifdef __TLE__
+      // A while yield feeds the before arguments, whose signature is
+      // independent of the condition-forwarded values that define the while
+      // results.
+      if (auto whileOp = dyn_cast<scf::WhileOp>(parent)) {
+        setEncoding({whileOp.getBeforeArguments()[use.getOperandNumber()]},
+                    info, changed, user);
+        continue;
+      }
+#endif // __TLE__
       SmallVector<Value> valuesToPropagate;
       if (isa<scf::ForOp, scf::IfOp, scf::WhileOp>(parent))
         valuesToPropagate.push_back(parent->getResult(use.getOperandNumber()));
@@ -416,6 +439,17 @@ void LayoutPropagation::resolveConflicts() {
   for (auto &it : layouts) {
     Operation *op = it.first.getDefiningOp();
     LayoutInfo &info = it.second;
+#ifdef __TLE__
+    // A directly requested layout is stronger than layouts propagated from
+    // other values, including another explicit layout across a conversion.
+    if (Attribute explicitEncoding = getPinnedTleLayout(it.first)) {
+      info.encodings.clear();
+      info.encodings.insert(explicitEncoding);
+      info.hardEncodings.clear();
+      info.hardEncodings.insert(explicitEncoding);
+      continue;
+    }
+#endif
     if (info.encodings.size() <= 1)
       continue;
     // Hacky resolve, prefer block encoding.
@@ -839,6 +873,10 @@ Operation *LayoutPropagation::rewriteOp(Operation *op) {
 }
 
 bool canBeRemat(Operation *op) {
+#ifdef __TLE__
+  if (hasPinnedTleResultEncoding(op))
+    return false;
+#endif
   if (isa<LoadOp, StoreOp>(op))
     return !isExpensiveLoadOrStore(op);
   if (isa<AtomicRMWOp, AtomicCASOp, DotOp>(op))
@@ -1192,6 +1230,10 @@ static int64_t getByteCount(Value result, int64_t minElementCount = 0,
 
 void LayoutRematerialization::backwardRematerialization(
     ConvertLayoutOp convertOp) {
+#ifdef __TLE__
+  if (isTleExplicitConvertLayoutOp(convertOp))
+    return;
+#endif
   // DotOperand is hoisted by hoistDotOperand
   RankedTensorType targetType = convertOp.getType();
   if (isa<DotOperandEncodingAttr>(targetType.getEncoding()))
@@ -1361,6 +1403,10 @@ void LayoutRematerialization::hoistConvertDotOperand() {
 
 void LayoutRematerialization::hoistConvertDotOperand(
     ConvertLayoutOp convertOp) {
+#ifdef __TLE__
+  if (isTleExplicitConvertLayoutOp(convertOp))
+    return;
+#endif
   auto targetType = convertOp.getType();
   // The pass is targeted to MMA dot operands
 
@@ -1409,6 +1455,10 @@ void LayoutRematerialization::hoistConvertDotOperand(
   // We hoist over any operation that can be done without data movement between
   // threads We do views and elementwise pure ops for now
   auto noDataMovement = [](Operation *op) {
+#ifdef __TLE__
+    if (hasPinnedTleResultEncoding(op))
+      return false;
+#endif
     return (op->hasTrait<OpTrait::Elementwise>() && isMemoryEffectFree(op)) ||
            isa<BroadcastOp, Fp4ToFpOp, ConvertLayoutOp, UpcastFpOpInterface>(
                op) ||
@@ -1479,6 +1529,10 @@ void LayoutRematerialization::hoistConvertDotOperand(
 // of the convert.
 void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
     ConvertLayoutOp convertOp) {
+#ifdef __TLE__
+  if (isTleExplicitConvertLayoutOp(convertOp))
+    return;
+#endif
   // DotOperand is hoisted by hoistDotOperand
   RankedTensorType targetType = convertOp.getType();
   if (isa<DotOperandEncodingAttr>(targetType.getEncoding()))
@@ -1577,6 +1631,10 @@ void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
 
 void LayoutRematerialization::hoistConvertIntoConditionals(
     ConvertLayoutOp convertOp) {
+#ifdef __TLE__
+  if (isTleExplicitConvertLayoutOp(convertOp))
+    return;
+#endif
   // Take the backward slice of tensor dependencies rooted at the conversion,
   // stopping at conditionals. This subslice is used to initialize the analysis.
   SetVector<Value> slice;
