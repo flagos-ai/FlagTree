@@ -132,10 +132,18 @@ i32，这个变换对负数和 INT32_MIN/MAX 也保持精确，避开 SDK 对 i6
 * 常量非负步长乘法、仿射求和、``trunci`` 及 ``tts.gather``/``tts.scatter``
   保持该仿射结构，并在进入计算转换前将 64 位标量基址偏移提升至
   ``tt.addptr``（最终降为 ``memref.reinterpret_cast`` 的 64 位偏移），使
-  TE gather/scatter 的向量索引保持非负 i32 且无残留 i64 张量算子。
+  TE gather/scatter 的向量索引保持非负 i32 且无残留 i64 张量算子；对运行时
+  步长的线性仿射偏移（如 ``row * a_s0 + col * a_s1``），在标量侧检查全部
+  运行时步长非负后同样提升 64 位基址 ``base_row * s0``，既避免超过
+  ``2^31`` 时的 32 位截断溢出，又不在负步长时引入负偏移。
 
 实际任意 i64 输入、unsigned 扩展、非 splat 张量除数、潜在溢出的未知基址
-及超出 i32 范围的除数不使用这些规则。
+及超出 i32 范围的除数不使用这些规则。当剩余的宽位宽张量进入
+``kernel.where``（如带 mask 的宽 ``i64`` 偏移 gather 或 ``tl.where``）时，
+``PrepareSDKInput`` 在 SDK 边界以 ``unrealized_conversion_cast`` 将 64 位
+整数 ``kernel.where`` 桥接至 ``i8``/``i32``（并对 ``f64`` 等其它宽负载补齐
+``i1``→``i8`` 条件桥接），避免 SDK ``ev-rewrite-data-type`` 改写外层类型
+和块参数却跳过 ``kernel.*`` region 内部 ``arith.select`` 导致的校验错误。
 
 索引选择、比较及 min/max 也保留相同的 signed-word 证明。范围推导仅使用
 整数类型、常量、``make_range``、程序 ID、循环边界及支配使用点的分支条件；

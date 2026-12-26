@@ -61,6 +61,111 @@ void preserveBooleanOp(ModuleOp module, IRRewriter &rewriter) {
   }
 }
 
+// Match the SDK's i64->i32 and i1->i8 tensor type conversions on kernel.where.
+// The SDK's ev-rewrite-data-type rewrites kernel.where's outer tensor types
+// and block arguments from i1/i64 to i8/i32, but only visits scalar ops inside
+// linalg.* regions—leaving arith.select/linalg.yield inside kernel.where with
+// mismatched types. Bridging 64-bit integer kernel.where at the SDK boundary
+// through i8/i32 (and widening i1 conditions on other wide payloads such as
+// f64) lets ev-rewrite-data-type leave the op untouched and cancel the bridge
+// casts against adjacent converted ops.
+void preserveWideWhere(ModuleOp module, IRRewriter &rewriter) {
+  SmallVector<kernel::WhereOp> operations;
+  module.walk([&](kernel::WhereOp op) {
+    if (op->getNumResults() != 1)
+      return;
+    auto type = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+    if (!type || !type.hasStaticShape())
+      return;
+    Type elem = type.getElementType();
+    if (!elem.isIntOrFloat() || elem.getIntOrFloatBitWidth() <= 32)
+      return;
+    if (auto integer = dyn_cast<IntegerType>(elem);
+        integer && integer.getWidth() == 64) {
+      operations.push_back(op);
+      return;
+    }
+    auto linalgOp = cast<linalg::LinalgOp>(op.getOperation());
+    Value cond = linalgOp.getDpsInputOperands()[0]->get();
+    if (auto condTensor = dyn_cast<RankedTensorType>(cond.getType());
+        condTensor && condTensor.getElementType().isInteger(1))
+      operations.push_back(op);
+  });
+  for (auto op : operations) {
+    rewriter.setInsertionPoint(op);
+    Location loc = op.getLoc();
+    auto type = cast<RankedTensorType>(op->getResult(0).getType());
+    auto intElem = dyn_cast<IntegerType>(type.getElementType());
+    bool narrowI64 = intElem && intElem.getWidth() == 64;
+    RankedTensorType targetType =
+        narrowI64 ? type.clone(rewriter.getI32Type()) : type;
+    auto linalgOp = cast<linalg::LinalgOp>(op.getOperation());
+    SmallVector<Value> inputs;
+    inputs.reserve(3);
+    for (auto [idx, operand] :
+         llvm::enumerate(linalgOp.getDpsInputOperands())) {
+      Value value = operand->get();
+      if (idx == 0) {
+        if (auto condTensor = dyn_cast<RankedTensorType>(value.getType())) {
+          if (auto elem = dyn_cast<IntegerType>(condTensor.getElementType())) {
+            if (elem.getWidth() == 1)
+              value = UnrealizedConversionCastOp::create(
+                          rewriter, loc, condTensor.clone(rewriter.getI8Type()),
+                          value)
+                          ->getResult(0);
+            else if (elem.getWidth() == 64)
+              value = UnrealizedConversionCastOp::create(
+                          rewriter, loc,
+                          condTensor.clone(rewriter.getI32Type()), value)
+                          ->getResult(0);
+          }
+        } else if (value.getType().isInteger(1)) {
+          value = arith::ExtUIOp::create(rewriter, loc, rewriter.getI8Type(),
+                                         value);
+        }
+      } else if (narrowI64) {
+        if (auto inputTensor = dyn_cast<RankedTensorType>(value.getType())) {
+          if (auto elem = dyn_cast<IntegerType>(inputTensor.getElementType());
+              elem && elem.getWidth() == 64) {
+            value = UnrealizedConversionCastOp::create(
+                        rewriter, loc, inputTensor.clone(rewriter.getI32Type()),
+                        value)
+                        ->getResult(0);
+          }
+        } else if (auto elem = dyn_cast<IntegerType>(value.getType());
+                   elem && elem.getWidth() == 64) {
+          if (!elem.isSignless())
+            value = UnrealizedConversionCastOp::create(
+                        rewriter, loc, rewriter.getI64Type(), value)
+                        ->getResult(0);
+          value = arith::TruncIOp::create(rewriter, loc, rewriter.getI32Type(),
+                                          value);
+        }
+      }
+      inputs.push_back(value);
+    }
+    Value oldInit = linalgOp.getDpsInits()[0];
+    Value init = narrowI64 ? Value(bufferization::AllocTensorOp::create(
+                                 rewriter, loc, targetType, ValueRange{}))
+                           : oldInit;
+    Value result = kernel::WhereOp::create(rewriter, loc, TypeRange{targetType},
+                                           inputs, ValueRange{init})
+                       ->getResult(0);
+    if (narrowI64)
+      result = UnrealizedConversionCastOp::create(rewriter, loc, type, result)
+                   ->getResult(0);
+    rewriter.replaceOp(op, result);
+    if (narrowI64) {
+      if (Operation *initDef = oldInit.getDefiningOp();
+          initDef && initDef->use_empty()) {
+        auto alloc = dyn_cast<bufferization::AllocTensorOp>(initDef);
+        if (isa<tensor::EmptyOp>(initDef) || (alloc && !alloc.getCopy()))
+          rewriter.eraseOp(initDef);
+      }
+    }
+  }
+}
+
 // The EVAS SDK drops the stride of rank-one dynamic DMA descriptors. A
 // [length, 1] view keeps that stride as the DMA row pitch, without changing
 // addresses, the active length, or the allocation containing the data.
@@ -416,6 +521,7 @@ struct PrepareSDKInputPass : impl::PrepareSDKInputBase<PrepareSDKInputPass> {
     preserveBooleanOp<kernel::BitwiseXorOp>(getOperation(), rewriter);
     preserveBooleanOp<kernel::LogicalOrOp>(getOperation(), rewriter);
     preserveBooleanOp<kernel::WhereOp>(getOperation(), rewriter);
+    preserveWideWhere(getOperation(), rewriter);
     materializeBranchResults(getOperation(), rewriter);
     if (failed(preserveRowPitches(getOperation(), rewriter)))
       return signalPassFailure();

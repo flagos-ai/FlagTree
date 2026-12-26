@@ -180,3 +180,81 @@ module {
     return %ri, %rt0, %rf, %rt1 : i32, tensor<4xf32>, f32, tensor<2x4xi32>
   }
 }
+
+// -----
+
+// 64-bit integer kernel.where ops are bridged through i8/i32 at the SDK
+// boundary so ev-rewrite-data-type never leaves a mismatched arith.select
+// inside the kernel.where region.
+// CHECK-LABEL: func.func @select_i64_bridge
+// CHECK: %[[COND:.*]] = builtin.unrealized_conversion_cast %arg0 : tensor<4xi1> to tensor<4xi8>
+// CHECK: %[[YES:.*]] = builtin.unrealized_conversion_cast %arg1 : tensor<4xi64> to tensor<4xi32>
+// CHECK: %[[NO:.*]] = builtin.unrealized_conversion_cast %arg2 : tensor<4xi64> to tensor<4xi32>
+// CHECK: %[[W:.*]] = "kernel.where"(%[[COND]], %[[YES]], %[[NO]],
+// CHECK: ^bb0({{.*}}: i8, {{.*}}: i32, {{.*}}: i32, {{.*}}: i32):
+// CHECK: arith.cmpi ne,
+// CHECK-NOT: arith.select
+// CHECK: linalg.yield {{.*}} : i32
+// CHECK: -> tensor<4xi32>
+// CHECK: %[[OUT:.*]] = builtin.unrealized_conversion_cast %[[W]] : tensor<4xi32> to tensor<4xi64>
+// CHECK: return %[[OUT]] : tensor<4xi64>
+module {
+  func.func @select_i64_bridge(%mask: tensor<4xi1>, %yes: tensor<4xi64>, %no: tensor<4xi64>) -> tensor<4xi64> {
+    %init = bufferization.alloc_tensor() : tensor<4xi64>
+    %r = "kernel.where"(%mask, %yes, %no, %init) <{operandSegmentSizes = array<i32: 3, 1>}> ({
+    ^bb0(%m: i1, %a: i64, %b: i64, %out: i64):
+      %v = arith.select %m, %a, %b : i64
+      linalg.yield %v : i64
+    }) : (tensor<4xi1>, tensor<4xi64>, tensor<4xi64>, tensor<4xi64>) -> tensor<4xi64>
+    return %r : tensor<4xi64>
+  }
+}
+
+// -----
+
+// 64-bit integer kernel.where with an i8 condition (from tl.where on i64) is
+// also bridged through i32 so ev-rewrite-data-type leaves its region valid.
+// CHECK-LABEL: func.func @select_i64_i8_cond_bridge
+// CHECK: %[[YES:.*]] = builtin.unrealized_conversion_cast %arg1 : tensor<4xi64> to tensor<4xi32>
+// CHECK: %[[NO:.*]] = builtin.unrealized_conversion_cast %arg2 : tensor<4xi64> to tensor<4xi32>
+// CHECK: %[[W:.*]] = "kernel.where"(%arg0, %[[YES]], %[[NO]],
+// CHECK-NOT: arith.select
+// CHECK: -> tensor<4xi32>
+// CHECK: %[[OUT:.*]] = builtin.unrealized_conversion_cast %[[W]] : tensor<4xi32> to tensor<4xi64>
+// CHECK: return %[[OUT]] : tensor<4xi64>
+module {
+  func.func @select_i64_i8_cond_bridge(%mask: tensor<4xi8>, %yes: tensor<4xi64>, %no: tensor<4xi64>) -> tensor<4xi64> {
+    %init = bufferization.alloc_tensor() : tensor<4xi64>
+    %r = "kernel.where"(%mask, %yes, %no, %init) <{operandSegmentSizes = array<i32: 3, 1>}> ({
+    ^bb0(%m: i8, %a: i64, %b: i64, %out: i64):
+      %c0 = arith.constant 0 : i8
+      %b0 = arith.cmpi ne, %m, %c0 : i8
+      %v = arith.select %b0, %a, %b : i64
+      linalg.yield %v : i64
+    }) : (tensor<4xi8>, tensor<4xi64>, tensor<4xi64>, tensor<4xi64>) -> tensor<4xi64>
+    return %r : tensor<4xi64>
+  }
+}
+
+// -----
+
+// Wide float kernel.where with an i1 condition widens the condition to i8 so
+// ev-rewrite-data-type does not mismatch arith.select's condition type.
+// CHECK-LABEL: func.func @select_f64_i1_cond
+// CHECK: %[[COND:.*]] = builtin.unrealized_conversion_cast %arg0 : tensor<4xi1> to tensor<4xi8>
+// CHECK: "kernel.where"(%[[COND]], %arg1, %arg2,
+// CHECK: ^bb0({{.*}}: i8, {{.*}}: f64, {{.*}}: f64, {{.*}}: f64):
+// CHECK: %[[B:.*]] = arith.cmpi ne,
+// CHECK: arith.select %[[B]], {{.*}} : f64
+// CHECK: -> tensor<4xf64>
+module {
+  func.func @select_f64_i1_cond(%mask: tensor<4xi1>, %yes: tensor<4xf64>, %no: tensor<4xf64>) -> tensor<4xf64> {
+    %init = bufferization.alloc_tensor() : tensor<4xf64>
+    %r = "kernel.where"(%mask, %yes, %no, %init) <{operandSegmentSizes = array<i32: 3, 1>}> ({
+    ^bb0(%m: i1, %a: f64, %b: f64, %out: f64):
+      %v = arith.select %m, %a, %b : f64
+      linalg.yield %v : f64
+    }) : (tensor<4xi1>, tensor<4xf64>, tensor<4xf64>, tensor<4xf64>) -> tensor<4xf64>
+    return %r : tensor<4xf64>
+  }
+}
