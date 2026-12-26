@@ -2,6 +2,7 @@
 #include "mlir/Target/LLVMIR/LLVMTranslationInterface.h"
 #include "mlir/Target/LLVMIR/ModuleTranslation.h"
 #include "triton/Tools/LLVMWarningFilter.h"
+#include "triton/Tools/LLVMFunctionTypes.h"
 #include "triton/Tools/Sys/GetEnv.hpp"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/MIRParser/MIRParser.h"
@@ -436,6 +437,7 @@ std::string translateLLVMIRToASM(llvm::Module &module,
 using ret = py::return_value_policy;
 
 void init_triton_llvm(py::module &&m) {
+  m.def("get_defined_function_types", &mlir::triton::tools::getDefinedFunctionTypes);
 
   py::class_<llvm::LLVMContext>(m, "context", py::module_local())
       .def(py::init<>());

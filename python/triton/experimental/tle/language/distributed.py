@@ -94,7 +94,7 @@ def _parse_src_arg(builder, src, index=0):
             # the lite-injected leading i64 args instead. Other backends still bake.
             from triton._flagtree_backend import FLAGTREE_BACKEND
             if FLAGTREE_BACKEND in ("mthreads", "musa", "mtgpu"):
-                if DistributedRtContext().is_lite_mode:
+                if builder.options.flagcx_lite:
                     return None
                 raise TypeError("On MUSA/mthreads, pass DistributedRtContext as "
                                 "tl.constexpr device_dptr only with FLAGTREE_LITE_DIST=1 "
@@ -1337,6 +1337,9 @@ def _handle_explicit_space_barrier(mesh: device_mesh | None, space: str | attr.F
     space = _normalize_barrier_space(space)
     if space is None:
         return False
+    barrier_kind = _parse_barrier_enum_arg(barrier_kind)
+    if space != "device" and barrier_kind in ("arrive", "wait"):
+        raise ValueError("FlagCX arrive and wait require an intra-node team. Use sync for inter and world.")
     _validate_barrier_space_mesh(mesh, space, device_dptr=device_dptr)
     context_id = tl._unwrap_if_constexpr(context_id)
     if not isinstance(context_id, int):
@@ -1355,12 +1358,6 @@ def _handle_explicit_space_barrier(mesh: device_mesh | None, space: str | attr.F
         group_kind = str(group_kind).lower()
 
     order = _require_memory_order(order)
-
-    barrier_kind = tl._unwrap_if_constexpr(barrier_kind)
-    if isinstance(barrier_kind, BarrierKind):
-        barrier_kind = barrier_kind.value
-    else:
-        barrier_kind = str(barrier_kind).lower()
 
     memory_scope = tl._unwrap_if_constexpr(memory_scope)
     if isinstance(memory_scope, attr.SyncScope):
@@ -1452,13 +1449,14 @@ def distributed_barrier(mesh: device_mesh | None = None, device_dptr=None,
 
     For an explicit-space FlagCX barrier, ``space`` accepts any alias in
     ``_SPACE_TO_TEAM_KIND`` (``intra``/``intra_node``/``device``,
-    ``inter``/``inter_node``/``node``, ``world``) or an
+    ``inter``/``inter_node``, ``world``) or an
     ``attr.FlagCXTeamKind``, and is canonicalized to
     ``device``/``inter``/``world``. ``group_kind`` accepts
     ``thread``/``warp``/``block`` or an ``attr.FlagCXCoopKind``.
     ``memory_scope`` accepts ``system``/``device``/``block``/``thread`` or a
     ``MemoryScope`` value and controls the FlagCX memory scope. It is used only
     for explicit-space barriers.
+    Only intra-node teams support ``arrive`` and ``wait``. Use ``sync`` for inter and world.
     ``index`` selects the barrier channel and ``context_id`` selects the
     pre-created FlagCX device context.
     Both values must agree across all participants in the barrier.
@@ -1614,7 +1612,9 @@ def _create_remote_pointers_tensor(
     if not isinstance(space, str):
         space = tl._unwrap_if_constexpr(space)
     if space == "device":
-        dtype = dtype
+        dtype = tl._unwrap_if_constexpr(dtype)
+        if not isinstance(dtype, tl.dtype) or dtype.primitive_bitwidth < 8 or dtype.primitive_bitwidth % 8:
+            raise TypeError("device remote pointers require a byte-addressable scalar dtype")
     else:
         dtype = tensor.dtype.element_ty if dtype is None else dtype
 
@@ -1634,10 +1634,12 @@ def _create_remote_pointers_tensor(
     if space == "device":
         if offset is None:
             raise ValueError("device space remote pointers require an offset")
+        if isinstance(offset, int) and not 0 <= offset <= min(2**63 - 1, (2**64 - 1) // dtype.itemsize):
+            raise ValueError("device remote pointer offset is outside the FlagCX byte range")
         offset_tensor = offset if isinstance(offset, tl.tensor) else _semantic.to_tensor(offset)
         if not offset_tensor.dtype.is_int():
             raise TypeError(f"offset must be an integer scalar, got {offset_tensor.dtype}")
-        # flagcxGetIntraPointerC accepts a single int64_t offset, so only
+        # flagcxGetIntraPointerWithAccessC takes a single byte offset, so only
         # scalar offsets (shape == ()) are allowed. Non-scalar tensor offsets
         # are rejected here before reaching the C++ builder.
         if offset_tensor.shape != ():
@@ -1881,7 +1883,10 @@ def remote(
 
     Use pointer arithmetic for offsets in copy mode. For direct device
     pointer access, `offset` is the required remote-memory element offset and
-    may be a Python `int` or scalar integer `tl.tensor`.
+    must be a nonnegative Python `int` or scalar integer `tl.tensor`.
+    Direct access infers read/write permissions from pointer uses. The base
+    lookup can return null. Keep all active lanes inside the registered view,
+    including any offsets added after the lookup.
     The default space is cluster for GPU shared memory and device for
     Ascend SHMEM.
     """

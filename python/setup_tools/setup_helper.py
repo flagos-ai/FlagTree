@@ -943,15 +943,21 @@ if flagtree_backend == "ascend":
    refer to https://github.com/flagos-ai/FlagCX
 '''
 
-relocate_flagcx = get_hook_instance("relocate_flagcx")
-if relocate_flagcx:
-    relocate_flagcx()
-
 register_backend_cache()
 
 flagcx_wheel = PathFinder.find_spec("flagcx", sys.path)
 flagcx_backend = flagtree_backend or "nvidia"
-if flagcx_backend == "xpu":
+flagcx_source = os.environ.get("FLAGCX_SRC_DIR")
+if (flagcx_source and flagcx_backend in FLAGCX_SUPPORT_BACKENDS and enable_flagtree_third_party("flagcx")
+        and (flagcx_backend != "enflame" or (DIST_DEV_MODE and not flagcx_wheel))):
+    source = Path(flagcx_source).expanduser().resolve()
+    if not (source / "bindings/ir/public_symbols.txt").is_file():
+        raise FileNotFoundError(f"Invalid FLAGCX_SRC_DIR: {source}")
+    flagcx = utils.flagtree_submodules["flagcx"]
+    flagcx.dst_path = str(source)
+    flagcx.commit_id = None
+    download_flagtree_third_party("flagcx", condition=True, hook="handle_flagcx", download=False)
+elif flagcx_backend == "xpu":
     download_flagtree_third_party("flagcx", condition=True, hook="handle_flagcx", required=True)
 elif flagcx_backend in FLAGCX_SUPPORT_BACKENDS:
     is_enflame_flagcx = flagcx_backend == "enflame"

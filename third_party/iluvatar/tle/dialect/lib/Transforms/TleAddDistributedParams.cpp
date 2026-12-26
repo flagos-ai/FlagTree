@@ -21,8 +21,8 @@ void addDistributedParams(MLIRContext *ctx, mlir::triton::FuncOp func) {
   auto oldType = func.getFunctionType();
 
   SmallVector<Type> inputTypes;
-  inputTypes.push_back(i64Ty); // device_comm_ptr
   inputTypes.push_back(i64Ty); // device_mem_ptr
+  inputTypes.push_back(i64Ty); // device_comm_ptr
   llvm::append_range(inputTypes, oldType.getInputs());
 
   func.setFunctionType(
@@ -38,8 +38,8 @@ void addDistributedParams(MLIRContext *ctx, mlir::triton::FuncOp func) {
   };
 
   SmallVector<Attribute> argAttrs;
-  argAttrs.push_back(makeNameAttr("device_comm_ptr"));
   argAttrs.push_back(makeNameAttr("device_mem_ptr"));
+  argAttrs.push_back(makeNameAttr("device_comm_ptr"));
 
   if (auto oldAttrs = func.getArgAttrsAttr())
     llvm::append_range(argAttrs, oldAttrs);

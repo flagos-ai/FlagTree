@@ -14,10 +14,7 @@ fi
 #export FLAGCX_SOCKET_IFNAME=eth0
 export FLAGCX_IB_HCA=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_6,mlx5_7,mlx5_8,mlx5_9
 export FLAGCX_USE_HETERO_COMM=1
-# Optional: set FLAGCX_PATH to a FlagCX build/install prefix before running.
-if [ -n "${FLAGCX_PATH:-}" ]; then
-    export LD_LIBRARY_PATH="${FLAGCX_PATH}/lib:${LD_LIBRARY_PATH:-}"
-fi
+source "$(dirname "${BASH_SOURCE[0]}")/flagcx_d2d_env.sh"
 export FLAGCX_MEM_ENABLE=1
 export FLAGCX_VMM_ENABLE="${FLAGCX_VMM_ENABLE:-0}"
 # MUSA ASYMMETRIC/IPC windows need P2P; other backends keep historical default.

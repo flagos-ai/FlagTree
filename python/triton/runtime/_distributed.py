@@ -40,6 +40,11 @@ class DistributedRtContext:
     def registered_buffer(self):
         return getattr(self, "_registered_buffer", None)
 
+    def device_handles(self):
+        """Registration order used by TLE, independent of the legacy packed ABI."""
+        # create_dist_tensor historically passes (DevMem, DevComm) positionally.
+        return self._comm_ptr, self._mem_ptr
+
     def get_packed_data(self):
         return int(self._mem_ptr), int(self._comm_ptr)
 
@@ -58,17 +63,21 @@ class DistributedRtContext:
 
     @property
     def is_lite_mode(self) -> bool:
+        return self.lite_enabled()
+
+    @classmethod
+    def lite_enabled(cls) -> bool:
+        if cls._init_count != 1:
+            return False
         import os
-        user_action = os.getenv("FLAGTREE_LITE_DIST", "").strip().upper() in {
+        return os.getenv("FLAGTREE_LITE_DIST", "").strip().upper() in {
             "1",
             "ON",
             "TRUE",
         }
-        inner_action = self._init_count == 1
-        return inner_action and user_action
 
     def __getitem__(self, index=0):
-        return list(self._get_needed_params().values())[index]
+        return self.device_handles()[index]
 
     def add_args_to_jitfunction(self, **kwargs):
         params = kwargs['params']  # list
@@ -131,6 +140,28 @@ def _parse_remote_buffer_bindings(encoded_bindings):
 
 def _collect_distributed_contexts(values):
     return tuple({id(value): value for value in values if isinstance(value, DistributedRtContext)}.values())
+
+
+def lite_cache_key(key, enabled=None):
+    # The effective mode depends on the number of contexts as well as the
+    # environment. Lite kernels take two extra arguments even for the same IR.
+    if enabled is None:
+        enabled = DistributedRtContext.lite_enabled()
+    return key + "-flagtree-lite-v2" if enabled else key
+
+
+def lite_launch_args(values, constants=()):
+    """Resolve the two leading arguments for an already compiled Lite kernel."""
+    contexts = _collect_distributed_contexts(values) or _collect_distributed_contexts(constants)
+    if not contexts:
+        # The pass also adds two unused arguments to ordinary kernels.
+        return (None, None)
+    if len(contexts) != 1:
+        raise ValueError("lite mode requires a single FlagCX context")
+    handles = contexts[0].device_handles()
+    if not all(handles):
+        raise ValueError("lite mode requires registered FlagCX memory and communicator handles")
+    return handles
 
 
 def _collect_runtime_items(bound_args, specialization):

@@ -182,21 +182,42 @@ static Value castOffsetToI64(OpBuilder &builder, Location loc, Value value) {
   if (intTy.getWidth() < 64)
     return builder.create<arith::ExtSIOp>(loc, i64Ty, value);
   if (intTy.getWidth() > 64)
-    return builder.create<arith::TruncIOp>(loc, i64Ty, value);
+    return {};
   return value;
 }
 
 static Value materializeOffset(OpBuilder &builder, Location loc,
                                ArrayRef<Value> terms) {
-  Value result = builder.create<arith::ConstantIntOp>(loc, 0, 64);
-
+  Value result;
+  Value overflow;
   for (Value term : terms) {
     Value termI64 = castOffsetToI64(builder, loc, term);
     if (!termI64)
       return {};
-    result = builder.create<arith::AddIOp>(loc, result, termI64);
+    if (!result) {
+      result = termI64;
+      continue;
+    }
+    // The sum overflows iff the operands have the same sign and the
+    // result has the opposite sign. Retain failures across all terms.
+    Value sum = builder.createOrFold<arith::AddIOp>(loc, result, termI64);
+    Value changed = builder.createOrFold<arith::AndIOp>(
+        loc, builder.createOrFold<arith::XOrIOp>(loc, result, sum),
+        builder.createOrFold<arith::XOrIOp>(loc, termI64, sum));
+    overflow = overflow ? builder.createOrFold<arith::OrIOp>(loc, overflow, changed)
+                        : changed;
+    result = sum;
   }
-  return result;
+  if (!result)
+    return builder.create<arith::ConstantIntOp>(loc, 0, 64);
+  if (!overflow)
+    return result;
+  Value zero = builder.create<arith::ConstantIntOp>(loc, 0, 64);
+  Value invalid = builder.createOrFold<arith::CmpIOp>(
+      loc, arith::CmpIPredicate::slt, overflow, zero);
+  // A negative offset is always rejected by the transfer guard.
+  Value bad = builder.create<arith::ConstantIntOp>(loc, -1, 64);
+  return builder.createOrFold<arith::SelectOp>(loc, invalid, bad, result);
 }
 
 struct PrefixMaskInfo {
@@ -306,7 +327,8 @@ static Value materializeDynamicPrefixLength(OpBuilder &builder, Location loc,
   builder.create<tt::AssertOp>(
       loc, withinExtent,
       builder.getStringAttr("valid_n must not exceed tl.arange extent"));
-  return limitI64;
+  Value zero = builder.create<arith::ConstantIntOp>(loc, 0, 64);
+  return builder.create<arith::SelectOp>(loc, withinExtent, limitI64, zero);
 }
 
 static std::optional<std::string>

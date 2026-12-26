@@ -5,11 +5,12 @@ from triton import knobs
 from triton.runtime.errors import PTXASError
 from triton.runtime._distributed import DistributedRtContext
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import functools
 from typing import Any, Dict, Tuple, Optional
 from types import ModuleType
 import hashlib
+from triton.experimental._flagcx_config import file_hash
 import os
 import re
 import tempfile
@@ -130,12 +131,6 @@ def min_dot_size(target: GPUTarget):
     return check_dot_compatibility
 
 
-@functools.lru_cache(None)
-def file_hash(path):
-    with open(path, "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()
-
-
 def sm_arch_from_capability(capability: int):
     if capability == 71:
         return "ivcore11"
@@ -172,6 +167,7 @@ class CorexOptions:
     max_num_imprecise_acc_default: bool = None
     extern_libs: dict = None
     debug: bool = False
+    flagcx_lite: bool = field(default_factory=DistributedRtContext.lite_enabled)
     backend_name: str = 'corex'
     sanitize_overflow: bool = True
     arch: str = None
@@ -358,7 +354,8 @@ class CorexBackend(BaseBackend):
         dump_enabled = pm.enable_debug()
         emuTF32 = (capability // 10 >= 8)
         # flagtree tle distributed
-        if has_tle_pass("add_params_for_distribution") and DistributedRtContext().is_lite_mode:
+        metadata["flagcx_implicit_args"] = has_tle_pass("add_params_for_distribution") and opt.flagcx_lite
+        if metadata["flagcx_implicit_args"]:
             tle.passes.add_params_for_distribution(pm)
         passes.ttir.add_convert_to_ttgpuir(pm, f"cuda:{capability}", opt.num_warps, opt.warp_size, opt.num_ctas)
         # flagtree tle raw
@@ -580,6 +577,11 @@ class CorexBackend(BaseBackend):
             iluvatar.set_nvvm_reflect_ftz(llvm_mod)
 
         if options.extern_libs and iluvatar.has_extern_deps(llvm_mod):
+            flagcx = dict(options.extern_libs).get("libflagcx")
+            if flagcx and any(fn.is_declaration() and fn.name.startswith("flagcx") for fn in llvm_mod.get_functions()):
+                from triton.experimental._flagcx_config import validate_link
+                from .distributed import flagcx_rt_conf
+                validate_link("iluvatar", flagcx_rt_conf, flagcx, llvm)
             paths = [path for (name, path) in options.extern_libs]
             llvm.link_extern_libs(llvm_mod, paths)
 

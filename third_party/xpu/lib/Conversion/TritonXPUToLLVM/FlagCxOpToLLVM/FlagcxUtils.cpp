@@ -1,6 +1,7 @@
 #include "triton/Conversion/TritonXPUToLLVM/FlagCxOpToLLVM/FlagcxUtils.h"
 
 #include "mlir/IR/BuiltinOps.h"
+#include "tle/dialect/include/Tools/FlagcxMemoryOrder.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/Twine.h"
 
@@ -16,7 +17,6 @@ const llvm::StringMap<StringRef> runtimeNames = {
     {"init", "flagcxDevInit"},
     {"getLocalPe", "flagcxDevCommGetIntraRank"},
     {"getNumPes", "flagcxDevCommGetIntraSize"},
-    {"getIntraPointer", "flagcxGetIntraPointerWithAccessC"},
     {"barrier.arrive", "flagcxIntraBarrierArriveS"},
     {"barrier.wait", "flagcxIntraBarrierWaitS"},
     {"barrier.sync", "flagcxIntraBarrierSyncS"},
@@ -88,18 +88,6 @@ FailureOr<LLVM::CallOp> getNumPesFuncCall(Operation *op,
 }
 
 FailureOr<LLVM::CallOp>
-getIntraPointerFuncCall(Operation *op, ConversionPatternRewriter &rewriter,
-                        Value memory, Value byteOffset, Value peer) {
-  // flagcxDevPeerAccessWriteOnly in the FlagCX device IR ABI.
-  Value writeOnly = getI32Constant(op, rewriter, 1);
-  return createFlagcxDeviceCall(
-      op, rewriter, runtimeNames.lookup("getIntraPointer"),
-      getFlagcxGlobalPtrType(rewriter.getContext()),
-      {rewriter.getI64Type(), rewriter.getI32Type(), rewriter.getI32Type()},
-      memory, {byteOffset, peer, writeOnly});
-}
-
-FailureOr<LLVM::CallOp>
 getIntraBarrierFuncCall(Operation *op, ConversionPatternRewriter &rewriter,
                         Value comm, int32_t coopKind, int32_t barrierIndex,
                         int32_t order, StringRef barrierKind) {
@@ -114,7 +102,7 @@ getIntraBarrierFuncCall(Operation *op, ConversionPatternRewriter &rewriter,
   Value index = getI32Constant(op, rewriter, barrierIndex);
   Value multimem = rewriter.create<LLVM::ConstantOp>(
       op->getLoc(), i1, rewriter.getIntegerAttr(i1, 0));
-  Value memoryOrder = getI32Constant(op, rewriter, order);
+  Value memoryOrder = getI32Constant(op, rewriter, toFlagcxMemoryOrder(order));
   return createFlagcxDeviceCall(
       op, rewriter, symbol, LLVM::LLVMVoidType::get(rewriter.getContext()),
       {i32, i32, i1, i32}, comm, {coop, index, multimem, memoryOrder});
@@ -159,7 +147,7 @@ getDevNetWaitFuncCallByKind(Operation *op, ConversionPatternRewriter &rewriter,
   Value bits = getI32Constant(op, rewriter, 64);
   Value context = getI32Constant(op, rewriter, contextId);
   Value coop = getI32Constant(op, rewriter, coopKind);
-  Value memoryOrder = getI32Constant(op, rewriter, order);
+  Value memoryOrder = getI32Constant(op, rewriter, toFlagcxMemoryOrder(order));
   if (waitKind == "shadow")
     return createFlagcxDeviceCall(op, rewriter, symbol, voidTy,
                                   {i32, i32, i32, i32, i32}, comm,

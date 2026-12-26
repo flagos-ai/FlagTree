@@ -46,7 +46,7 @@ def main():
 
     with torch.get_device_module(DEVICE).use_mem_pool(mem_pool):
         # torch.arange may return only 512-byte aligned memory, but FlagCX
-        # symmetric window / flagcxGetIntraPointerC requires 4KB page aligned
+        # symmetric window / flagcxGetIntraPointerWithAccessC requires 4KB page aligned
         # buffers. Clone to force reallocation with proper alignment.
         buf_tensor = (torch.arange(N, dtype=torch.float32, device=DEVICE) + rank * 1000).clone()
 

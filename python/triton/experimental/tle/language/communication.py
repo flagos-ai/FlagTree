@@ -373,10 +373,6 @@ def create_dist_tensor(buf_tensor):
     dist.barrier()
 
     from triton.runtime import DistributedRtContext
-    # Construct as (mem, comm). DistributedRtContext parameter names are
-    # (_comm_ptr, _mem_ptr), so the values land swapped: .comm_ptr is mem and
-    # .mem_ptr is comm. Lite launch therefore injects [comm_ptr, mem_ptr] ==
-    # [mem, comm]; bake paths that index the context see the same order.
-    # Callers pass this whole context as device_dptr under FLAGTREE_LITE_DIST.
+    # TLE uses registration order, exposed by DistributedRtContext.device_handles().
     ctx = DistributedRtContext(dev_mem_dptr.value, dev_comm_dptr.value)
     return ctx

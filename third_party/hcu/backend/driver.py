@@ -856,6 +856,10 @@ class HIPLauncher(object):
         self.user_arg_count = len(signature)
         if getattr(metadata, "debug_launch_hidden_arg", False):
             signature[len(signature)] = "*i8"
+        self._lite_constants = None
+        if getattr(metadata, "flagcx_implicit_args", False):
+            self._lite_constants = tuple(constants.values())
+            signature = dict(enumerate(("*i64", "*i64", *signature.values())))
         tensordesc_meta = getattr(metadata, "tensordesc_meta", None)
         self.global_scratch_size = getattr(metadata, "global_scratch_size", 0)
         self.global_scratch_align = getattr(metadata, "global_scratch_align", 1)
@@ -868,6 +872,10 @@ class HIPLauncher(object):
         self.profile_scratch_align = metadata.profile_scratch_align
 
     def __call__(self, gridX, gridY, gridZ, stream, function, *args):
+        if self._lite_constants is not None:
+            from triton.runtime._distributed import lite_launch_args
+            handles = lite_launch_args(args[4:], self._lite_constants)
+            args = (*args[:4], *handles, *args[4:])
 
         def allocate_scratch(size, align, allocator):
             if size > 0:

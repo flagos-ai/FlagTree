@@ -9,6 +9,7 @@ import functools
 import sysconfig
 
 from triton import __version__, knobs
+from ._distributed import lite_cache_key
 
 
 class CacheManager(ABC):
@@ -336,4 +337,4 @@ def triton_key():
 
 def get_cache_key(src, backend, backend_options, env_vars):
     key = f"{triton_key()}-{src.hash()}-{backend.hash()}-{backend_options.hash()}-{str(sorted(env_vars.items()))}"
-    return key
+    return lite_cache_key(key, getattr(backend_options, "flagcx_lite", None))

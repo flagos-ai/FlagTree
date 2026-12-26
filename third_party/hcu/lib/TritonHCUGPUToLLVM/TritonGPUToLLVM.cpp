@@ -35,6 +35,7 @@
 #endif
 #include "tle/dialect/include/Conversion/TleToLLVM/PackOpToLLVM.h"
 #include "tle/dialect/include/IR/Dialect.h"
+#include "tle/dialect/include/Tools/FlagcxPointerAccess.h"
 #include "tle/dialect/include/Transforms/PatternTleToLLVM.h"
 #endif
 #include "third_party/hcu/include/Analysis/AxisInfoExt.h"
@@ -172,6 +173,11 @@ struct ConvertTritonHCUGPUToLLVM
         op.emitError("cluster remote pointers are not supported on HCU");
         return WalkResult::interrupt();
       }
+#ifdef FLAGCX_ENABLED
+      if (op.getSpace() == "device" && !op.isTransferMarker())
+        return WalkResult(triton::flagcx::preparePointer<
+            void, triton::gpu::AsyncCopyGlobalToLocalOp>(op));
+#endif
       return WalkResult::advance();
     });
     if (supported.wasInterrupted())

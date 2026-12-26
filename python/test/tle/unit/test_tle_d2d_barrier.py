@@ -1,3 +1,5 @@
+import os
+
 import triton.experimental.tle.language as tle
 import pytest
 import torch
@@ -43,7 +45,11 @@ def _ir_verify(output, device_dptr, grid):
     assert "remote_pointer" in compiled.asm["ttgir"]
     llir = compiled.asm.get("ptx", compiled.asm["llir"])
     assert "flagcxDevBarrierSync" in llir
-    assert "flagcxGetIntraPointerC" in llir
+    assert "flagcxGetIntraPointerWithAccessC" in llir
+    if os.getenv("FLAGTREE_BACKEND") == "hcu":
+        # Check the caller as well as the definitions in the device library.
+        for name in ("flagcxDevBarrierSync", "flagcxDevCommGetIntraRank", "flagcxGetIntraPointerWithAccessC"):
+            assert f"@{name}(ptr addrspace(" not in compiled.asm["llir"]
     if DEVICE in ("musa", "mtgpu"):
         # MUSA may always-inline FlagCX helpers, so GetIntraRank may only survive
         # as folded arithmetic; accept either the call or barrier inline body.

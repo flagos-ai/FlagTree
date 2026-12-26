@@ -1,3 +1,4 @@
+#include "tle/dialect/include/Tools/FlagcxRange.h"
 #include "triton/Dialect/TritonXPU/IR/Dialect.h"
 #include "llvm/ADT/STLExtras.h"
 
@@ -371,9 +372,8 @@ LogicalResult SignalWaitOp::verify() {
   if (getContextIdAttr().getInt() < 0)
     return emitOpError("contextId must be non-negative");
   auto order = getOrderAttr().getInt();
-  if (order < 0 || order > 3)
-    return emitOpError(
-        "order must be relaxed (0), acquire (1), release (2), or acq_rel (3)");
+  if (order != 0 && order != 1)
+    return emitOpError("signal wait order must be relaxed (0) or acquire (1)");
   return success();
 }
 
@@ -389,7 +389,8 @@ LogicalResult RemotePointerOp::verify() {
       getElementBytesAttr().getInt() != bitWidth / 8)
     return emitOpError(
         "elementBytes must match the byte-addressable result pointee");
-  return success();
+  return flagcx::verifyElementRange(*this, getOffset(), "offset", bitWidth / 8,
+                                    /*signedOffset=*/true);
 }
 
 } // namespace xpu

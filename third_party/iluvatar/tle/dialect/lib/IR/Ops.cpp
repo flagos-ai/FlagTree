@@ -1,5 +1,6 @@
 #ifdef __ILUVATAR_TLE__
 
+#include "tle/dialect/include/Tools/FlagcxRange.h"
 #include "IR/Dialect.h"
 #include "IR/VerfiyUtils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -571,8 +572,8 @@ LogicalResult RemotePointersOp::verify() {
     }
     if (!offsetTy.isSignlessInteger(64))
       return emitOpError() << "expects offset to be i64";
+    return flagcx::verifyPointer(*this, getOffset());
   }
-
   return success();
 }
 

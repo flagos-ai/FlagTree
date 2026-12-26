@@ -28,6 +28,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "tle/dialect/include/Tools/FlagcxMemoryOrder.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -63,11 +64,10 @@ static inline LLVM::LLVMFuncOp createFuncInstance(const char *funcName,
   return func;
 }
 
-// Triton tracks FlagCX buffers as global AS1. CUDA FlagCX bitcode matches AS1
-// directly; MUSA bitcode (mcc) exposes a generic/i8* (AS0) C ABI, so MUSA casts
-// AS1→AS0 at the call boundary only.
+// CUDA, HCU and MUSA expose generic pointers at the FlagCX C boundary.
+// Convert the Triton global pointer only when calling into the bitcode.
 constexpr unsigned kTritonFlagcxPtrAddrSpace = 1;
-#ifdef TRITON_MTHREADS_BACKEND
+#if defined(TRITON_MTHREADS_BACKEND) || defined(__NVIDIA__) || defined(__HCU__)
 constexpr unsigned kFlagcxAbiPtrAddrSpace = 0;
 #else
 constexpr unsigned kFlagcxAbiPtrAddrSpace = 1;
@@ -163,7 +163,8 @@ LLVM::CallOp getUnifiedBarrierFuncCall(
       rewriter.create<LLVM::ConstantOp>(loc, i32Ty, barrierIndex);
   auto contextIdVal = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, contextId);
   auto coopKindVal = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, coopKind);
-  auto orderVal = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, order);
+  auto orderVal =
+      rewriter.create<LLVM::ConstantOp>(loc, i32Ty, toFlagcxMemoryOrder(order));
   auto scopeVal = rewriter.create<LLVM::ConstantOp>(loc, i32Ty, scope);
   return rewriter.create<LLVM::CallOp>(
       loc, func,
@@ -260,7 +261,7 @@ LLVM::CallOp getDevNetWaitFuncCallByKind(
   auto contextIdValue = rewriter.create<LLVM::ConstantOp>(
       loc, I32Ty, rewriter.getI32IntegerAttr(static_cast<int32_t>(contextId)));
   auto orderValue = rewriter.create<LLVM::ConstantOp>(
-      loc, I32Ty, rewriter.getI32IntegerAttr(static_cast<int32_t>(order)));
+      loc, I32Ty, toFlagcxMemoryOrder(static_cast<int32_t>(order)));
 
   LLVM::ConstantOp bits;
   LLVM::LLVMFuncOp func;

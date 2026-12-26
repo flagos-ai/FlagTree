@@ -23,7 +23,7 @@ from triton.backends.enflame.backend import GCUBackend, _version_key, _triton_ve
 from triton.backends.enflame import toolkit
 from triton.backends.enflame.toolkit import resolve_gcu500_tool, PY_TOOLS_PATH, get_tops_home
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import functools
 from typing import Any, Tuple
 import hashlib
@@ -271,7 +271,8 @@ def make_ttir(mod, metadata, options):
     # every kernel, following the nvidia/iluvatar route. The GCU launcher
     # (GcuLauncher) adds the matching "*i64" slots; jit.run supplies the two
     # values in front of the bound arguments.
-    if _distributed_lite_mode():
+    metadata["flagcx_implicit_args"] = options.flagcx_lite
+    if metadata["flagcx_implicit_args"]:
         add_params = getattr(getattr(tle, "passes", None), "add_params_for_distribution", None)
         if add_params is None:
             raise RuntimeError("TLE distributed parameters require add_params_for_distribution "
@@ -696,6 +697,7 @@ class GCUOptions:
     num_ctas: int = 1
     num_stages: int = 3
     vector_length: int = 512
+    flagcx_lite: bool = field(default_factory=_distributed_lite_mode)
     debug: bool = False
     cluster_dims: tuple = (1, 1, 1)
     allow_fp8e4nv: bool = False

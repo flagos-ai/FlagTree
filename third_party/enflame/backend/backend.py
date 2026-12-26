@@ -209,19 +209,6 @@ def collect_ptr_int_args(ttir_text):
     return roots
 
 
-def _distributed_lite_mode():
-    """True when the TLE distributed parameters must be injected.
-
-    Mirrors the nvidia/iluvatar gate: the compiler pass prepends two i64
-    parameters to every kernel and the launcher exposes the matching slots.
-    """
-    try:
-        from triton.runtime._distributed import DistributedRtContext
-        return DistributedRtContext().is_lite_mode
-    except Exception:
-        return False
-
-
 def ty_to_cpp(ty):
     if ty[0] == '*':
         return "void*"
@@ -752,12 +739,9 @@ class GcuLauncher(object):
             ptr_int_args = set(metadata.get('ptr_int_args', ()))
         else:
             ptr_int_args = set(getattr(metadata, 'ptr_int_args', ()))
-        # flagtree tle distributed: nvidia/iluvatar-compatible injection. The
-        # compiler pass prepends two i64 parameters to the kernel, so the
-        # launcher needs the two matching "*i64" slots. jit.run passes
-        # [ctx.comm_ptr, ctx.mem_ptr] for them, which are None in the usual
-        # case; "*" arguments accept None as nullptr, exactly like nvidia.
-        if _distributed_lite_mode():
+        self._lite_constants = None
+        if getattr(metadata, "flagcx_implicit_args", False):
+            self._lite_constants = tuple(constants.values())
             signature = {i: ty for i, ty in enumerate(["*i64", "*i64"] + list(signature.values()))}
 
             # Constant keys are indices or index paths (tuples) into the kernel
@@ -784,6 +768,10 @@ class GcuLauncher(object):
             raise OutOfResources(grid_1, 255, "grid.y")
         if grid_2 > 255:
             raise OutOfResources(grid_2, 255, "grid.z")
+        if self._lite_constants is not None:
+            from triton.runtime._distributed import lite_launch_args
+            handles = lite_launch_args(args[9:], self._lite_constants)
+            args = (*args[:9], *handles, *args[9:])
         self.launch(*args, **kwargs)
 
 

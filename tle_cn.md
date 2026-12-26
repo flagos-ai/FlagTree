@@ -370,7 +370,7 @@ def distributed_barrier(
     space=None,                   # 可选 FlagCX 通信组；None 表示 mesh/本地 barrier 路径；
                                   # "device" | "inter" | "world"（别名见下文）
     group_kind="block",           # 可选，仅跨设备/跨节点通信组路径生效；"thread" | "warp" | "block"
-    barrier_kind="sync",          # 可选，仅跨设备/跨节点通信组路径生效；"arrive" | "wait" | "sync"
+    barrier_kind="sync",          # 可选，仅节点内通信组支持 "arrive" 和 "wait"
     order="acqrel",               # 可选，仅跨设备/跨节点通信组路径生效；
                                   # "relaxed" | "acquire" | "release" | "acqrel"
     index=0,                      # 可选，仅跨设备/跨节点通信组路径生效；非负 barrier 通道编号
@@ -412,13 +412,15 @@ tle.distributed_barrier(row_mesh, device_dptr=device_dptr, space = "device")
 
 由于 `row_mesh` 是由 cluster mesh 切出的子 mesh，该调用会命中 submesh 分派规则，生成 cluster sub-mesh barrier。`device_dptr` 虽可传入，但不会被这条 barrier 路径使用；即使额外传入 `space=...`，该调用也不会变成 FlagCX 通信组 barrier。
 
-跨设备/跨节点通信组路径（由 FlagCX 实现）的参数含义如下：
+FlagCX 通信组路径使用 `Weak=0`、`Relaxed=1` 的 Device IR ABI v2。Unified 拆分式 Barrier 需要七参数的 `flagcxDevBarrierArrive` 和 `flagcxDevBarrierWait`。请配套使用同一版本的 Host 库和设备 Bitcode。未安装 FlagCX wheel 时，可设置 `DIST_DEV=1` 并将 `FLAGCX_SRC_DIR` 指向兼容的源码目录。默认源码版本记录在 `cmake/flagcx-hash.txt`。
+
+以下参数控制通信组的参与范围和同步行为。
 
 - `mesh`：必填，用于校验所选通信组的拓扑。`"device"` 通信组要求 launch mesh 有 `device` 轴；`"inter"` 和 `"world"` 通信组要求有 `node` 轴。
 - `device_dptr`：`tle.create_dist_tensor(...)` 返回的分布式运行时上下文。
 - `space`：选择参与者；`"device"`/`"intra"`/`"intra_node"` 表示节点内通信组，`"inter"`/`"inter_node"` 表示跨节点通信组，`"world"` 表示 world 通信组。
 - `group_kind`：集合式调用的执行粒度，可为 `"thread"`、`"warp"` 或 `"block"`（默认）。
-- `barrier_kind`：可为 `"arrive"`、`"wait"` 或 `"sync"`（默认）。`"arrive"` 只报告已到达，不等待；`"wait"` 等待匹配的到达；`"sync"` 同时完成到达和等待。
+- 所有 FlagCX 通信组都支持默认的 `barrier_kind="sync"`。仅节点内通信组支持拆分调用 `"arrive"` 和 `"wait"`。跨节点和全局通信组请使用 `"sync"`。
 - `order`：控制 barrier 前后访存的内存序，仅跨设备/跨节点通信组路径生效。各可选值的含义如下：
 
   - `"relaxed"`：只执行 barrier 操作，不额外提供 barrier 前后访存的 acquire/release 排序约束。
@@ -512,6 +514,17 @@ device 路径默认通过 FlagCX 注册窗口（对称内存）直接访问同�
 
 默认的直接指针访问支持 tiled / 多维 `tl.load` 和 `tl.store`。`offset` 固定偏移基准，之后的指针运算按普通全局指针处理。
 
+TLE 根据直接指针的用途推导访问权限。NVIDIA、MUSA 和 Iluvatar 上，仅读取时请求只读权限，仅写入时请求只写权限，混合使用时保留读写权限。原子操作仍需后端支持。XPU C2C 指针仅支持写入和判空。编译器会拒绝读取、原子操作以及无法证明属于只写的用途。
+
+`offset` 是非负元素偏移。编译器会检查换算后的字节偏移能否表示。对端缺少映射或动态偏移无效时，返回的基址可能为空。映射可选时，可以先用 `tl.cast(ptr, tl.uint64) != 0` 判空。有效通道通过空基址读写时会触发设备端断言。调用方需要保证后续指针运算和向量中所有有效通道的访问均位于对端注册视图内。
+
+在支持直接读取的后端上，可以用以下方式读取对端的一个标量。
+
+```python
+src = tle.remote(ctx, shard_id=peer, space="device", dtype=tl.float32, offset=0)
+tl.store(out_ptr, tl.load(src))
+```
+
 示例（把本地输入分片 scatter 到节点内对端 GPU）：
 
 ```python
@@ -525,6 +538,8 @@ tl.store(scatter_ptrs, values, mask=scatter_row_mask & col_mask)
 ```
 
 在 NVIDIA 后端，设置 `FLAGCX_LOAD=ON` 或显式传入 `mode="copy"`，可将 `space="device"` 上配对的 `tl.load` / `tl.store` 编译为节点内 FlagCX put/get。`shard_id` 使用节点内 rank，元素偏移加在返回的指针上。拷贝遵循下文 node 路径的连续区间和 load/store 配对约束。
+
+在两张支持 P2P 的 NVIDIA GPU 上，运行 `bash python/test/tle/unit/test_tle_remote_transfer.sh` 验证直接读写与融合拷贝。加上 `--benchmark` 可对比 8 KiB 写入耗时。跨节点测试需要支持信号的 FlagCX 网络后端。使用 `torchrun` 在两个节点上各启动一个进程，执行 `python/test/tle/unit/test_tle_remote_transfer.py --world`，验证 WORLD Put、信号通知和接收端确认。
 
 两条 device 路径都将整数 `shard_id` 解释为节点内 rank，将元组解释为 `scope` 中的坐标。例如，在主机端创建 `scope = tle.device_mesh({"device": 4})[2:4]` 后，`shard_id=(0,)` 对应节点内 rank 2，`shard_id=0` 仍对应节点内 rank 0。
 

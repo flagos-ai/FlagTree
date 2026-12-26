@@ -21,9 +21,8 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include "tle/dialect/include/Conversion/TleToLLVM/FlagcxPointerToLLVM.h"
 #include "tle/dialect/include/Conversion/TleToLLVM/LocalPointersOpToLLVM.h"
-
-#include <optional>
 
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -60,24 +59,6 @@ using namespace mlir;
 namespace ttg = mlir::triton::gpu;
 using namespace mlir::triton;
 
-// Extract pointee type from tle.remote_pointers result type.
-static Type getRemotePointeeType(Type resultTy) {
-  if (auto tensorTy = dyn_cast<RankedTensorType>(resultTy))
-    resultTy = tensorTy.getElementType();
-  if (auto ptrTy = dyn_cast<triton::PointerType>(resultTy))
-    return ptrTy.getPointeeType();
-  return Type();
-}
-
-// Return bit width for scalar int/float types, or std::nullopt otherwise.
-static std::optional<int> getScalarBitWidth(Type ty) {
-  if (auto intTy = dyn_cast<IntegerType>(ty))
-    return intTy.getWidth();
-  if (auto floatTy = dyn_cast<FloatType>(ty))
-    return floatTy.getWidth();
-  return std::nullopt;
-}
-
 // Map a shared-memory pointer (addrspace=3) to a cluster-shared pointer
 // (addrspace=7).
 Value mapSharedToClusterPointer(ConversionPatternRewriter &rewriter,
@@ -104,28 +85,6 @@ Value mapSharedToClusterPointer(ConversionPatternRewriter &rewriter,
       LLVM::LLVMPointerType::get(rewriter.getContext(), clusterSharedAddrSpace);
   return NVVM::MapaOp::create(rewriter, loc, clusterPtrTy, ptr, ctaId);
 #endif
-}
-
-// Declare the external flagcxGetIntraPointerC function in the LLVM IR module.
-static LLVM::LLVMFuncOp getOrInsertGetPeerPointer(ModuleOp module,
-                                                  MLIRContext *ctx) {
-
-  const char *funcName = "flagcxGetIntraPointerC";
-  if (auto func = module.lookupSymbol<LLVM::LLVMFuncOp>(funcName))
-    return func;
-  auto i32Ty = IntegerType::get(ctx, 32);
-  auto i64Ty = IntegerType::get(ctx, 64);
-  auto PtrTy = LLVM::LLVMPointerType::get(ctx);
-
-  auto funcType =
-      LLVM::LLVMFunctionType::get(PtrTy, {PtrTy, i64Ty, i32Ty}, false);
-
-  OpBuilder builder(module.getBodyRegion());
-  auto func =
-      builder.create<LLVM::LLVMFuncOp>(module.getLoc(), funcName, funcType);
-
-  func.setLinkage(LLVM::Linkage::External);
-  return func;
 }
 
 struct LocalPointersOpConversion
@@ -419,85 +378,12 @@ LogicalResult lowerClusterSpace(Location loc, ValueRange srcElems,
   return success();
 }
 
-LogicalResult lowerDeviceSpace(Location loc, Value mem_ptr,
-                               ValueRange shardElems, Value offsetVal,
-                               int elemBytes,
-                               ConversionPatternRewriter &rewriter,
-                               SmallVectorImpl<Value> &resultPtrs) {
-  ModuleOp module =
-      rewriter.getInsertionPoint()->getParentOp()->getParentOfType<ModuleOp>();
-
-  if (!module) {
-    return rewriter.notifyMatchFailure(loc, "expected module context");
-  }
-  auto func = getOrInsertGetPeerPointer(module, rewriter.getContext());
-
-  Value memPtr = mem_ptr;
-  Value peer = shardElems[0];
-
-  auto i64Ty = rewriter.getI64Type();
-
-  Value offsetI64;
-  if (offsetVal && offsetVal.getType() != i64Ty) {
-    auto offsetIntTy = dyn_cast<IntegerType>(offsetVal.getType());
-    if (!offsetIntTy)
-      return failure();
-    if (offsetIntTy.getWidth() < 64)
-      offsetI64 = rewriter.create<arith::ExtSIOp>(loc, i64Ty, offsetVal);
-    else
-      offsetI64 = rewriter.create<arith::TruncIOp>(loc, i64Ty, offsetVal);
-  } else if (offsetVal) {
-    offsetI64 = offsetVal;
-  } else {
-    return failure();
-  }
-
-  Value byteOffset = offsetI64;
-  if (elemBytes != 1) {
-    Value elemBytesVal =
-        rewriter.create<arith::ConstantIntOp>(loc, elemBytes, 64);
-    byteOffset = rewriter.create<arith::MulIOp>(loc, offsetI64, elemBytesVal);
-  }
-
-  auto intTy = dyn_cast<IntegerType>(memPtr.getType());
-  if (!intTy || intTy.getWidth() != 64)
-    return failure();
-
-  auto ctx = rewriter.getContext();
-  auto genericPtrTy = LLVM::LLVMPointerType::get(ctx);
-  Value comm_dev_ptr =
-      rewriter.create<LLVM::IntToPtrOp>(loc, genericPtrTy, memPtr);
-
-  auto getPeerPtrCall = rewriter.create<LLVM::CallOp>(
-      loc, TypeRange{func.getFunctionType().getReturnType()},
-      FlatSymbolRefAttr::get(func), ValueRange{comm_dev_ptr, byteOffset, peer});
-
-  // FlagCX returns a generic AS0 pointer. MUSA (and CUDA) Triton loads need
-  // global AS1; without the cast, mtgpu kernel loads of UVA/IPC addresses
-  // illegally fault even though host memcpy of the same VA succeeds.
-  constexpr unsigned kGlobalAddrSpace = 1;
-  auto globalPtrTy = LLVM::LLVMPointerType::get(ctx, kGlobalAddrSpace);
-  Value peerPtr = LLVM::AddrSpaceCastOp::create(rewriter, loc, globalPtrTy,
-                                                getPeerPtrCall.getResult());
-  resultPtrs.push_back(peerPtr);
-
-  return success();
-}
-
 Value getDistDevicePtr(tle::RemotePointersOp op, SmallVector<Value> &srcElems) {
   if (!srcElems.empty())
-    return srcElems[0];
+    return srcElems.front();
+  // Lite mode injects the registered memory first and communicator second.
   auto func = op->getParentOfType<LLVM::LLVMFuncOp>();
-  // Lite launch order is [ctx.comm_ptr, ctx.mem_ptr]. create_dist_tensor
-  // constructs DistributedRtContext(mem, comm), which fills those fields as
-  // (_comm_ptr=mem, _mem_ptr=comm), so arg0 is mem and arg1 is comm.
-  // Remote needs mem (arg0 on MUSA). GetDeviceId/barrier still take arg1
-  // (comm).
-#ifdef TRITON_MTHREADS_BACKEND
-  return func.getArgument(0);
-#else
-  return func.getArgument(1);
-#endif
+  return func && func.getNumArguments() >= 2 ? func.getArgument(0) : Value();
 }
 
 struct RemotePointersOpConversion
@@ -554,21 +440,11 @@ struct RemotePointersOpConversion
         return rewriter.notifyMatchFailure(op, "cluster lowering failed");
       }
     } else if (space == "device") {
-      int elemBytes = 1;
-      if (offsetVal) {
-        Type resultPointeeTy = getRemotePointeeType(resultType);
-        if (!resultPointeeTy)
-          return reportFailure("result must be tt.ptr or tensor<tt.ptr>");
-        auto elemBits = getScalarBitWidth(resultPointeeTy);
-        if (!elemBits.has_value())
-          return reportFailure(
-              "result pointee type must be scalar int or float");
-        elemBytes = elemBits.value() / 8;
-      }
-      if (failed(lowerDeviceSpace(loc, mem, shardElems, offsetVal, elemBytes,
-                                  rewriter, mappedPtrs))) {
-        return rewriter.notifyMatchFailure(op, "device lowering failed");
-      }
+      auto ptr = flagcx::lowerPointer(op, mem, offsetVal, shardElems.front(),
+                                      /*abiSpace=*/0, rewriter);
+      if (failed(ptr))
+        return failure();
+      mappedPtrs.push_back(*ptr);
     } else {
       return reportFailure("unsupported remote space: " + space.str());
     }

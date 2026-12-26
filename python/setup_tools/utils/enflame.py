@@ -264,15 +264,7 @@ def finalize_build_tree(build_lib):
 
 
 class EnflameFlagCXRegistrar(FlagCXRegistrar):
-    """Stage the FlagCX artifacts into the flagtree wheel.
-
-    Mirrors ``FlagCXRegistrar`` on nvidia: the python wrapper, the headers, the
-    host library (``libflagcx.so``) and the device bitcode
-    (``libflagcx_device.bc``) all ship inside the triton wheel, so an installed
-    wheel is self-contained. Like nvidia, when no flagcx wheel is installed the
-    artifacts are built from a FlagCX checkout (reusing ``build/lib`` or the
-    ``~/.flagtree/flagcx`` cache before invoking make).
-    """
+    """Stage prebuilt wheel files or build the matching ECCL host and device pair."""
 
     include_dst_rel = Path("triton") / "experimental" / "tle" / "language" / "include"
     wrapper_dsts_rel = (
@@ -345,43 +337,25 @@ class EnflameFlagCXRegistrar(FlagCXRegistrar):
         printinfo(f"FlagCX: {what} copied from {src} to {dst}")
 
     def get_compile_cmds(self):
-        """NV-compatible build commands, run with cwd=flagcx_src_dir.
-
-        The base registrar reuses ~/.flagtree/flagcx and <src>/build/lib before
-        invoking these. device_bitcode also builds the host library (it depends
-        on `all` with COMPILE_KERNEL=1), so it runs first; the shared-lib entry
-        then finds build/lib/libflagcx.so already built.
-        """
-        nproc = str(os.cpu_count())
+        # The top-level target builds libflagcx.so with COMPILE_KERNEL=1 too.
         arch = os.environ.get("FLAGCX_BITCODE_ARCH", "gcu400")
-        return {
-            self.bitcode_name: ["make", "-j", nproc, "USE_ENFLAME=1", f"DEVICE_BITCODE_ARCH={arch}", "device_bitcode"],
-            self.shared_lib_name: ["make", "-j", nproc, "USE_ENFLAME=1"],
-        }
-
-    def _prepare_source_tree(self):
-        """Point the base compile/cache logic at the FlagCX source tree.
-
-        The tree is the submodule the build downloaded into the nvidia path
-        (third_party/tle/third_party/flagcx), or FLAGCX_SRC_DIR when the caller
-        provides a checkout. The cache -> build/lib -> make flow then runs on
-        it exactly as it does on nvidia.
-        """
-        for root in self._source_roots():
-            if (root / "Makefile").is_file() and (root / "bindings" / "ir" / "enflame").is_dir():
-                self.flagcx_src_dir = str(root)
-                self.src_lib_dir = root / "build" / "lib"
-                # _set_path cached these from the (possibly absent) submodule
-                # path; refresh them so the cache/build/lib short-circuits see
-                # this tree.
-                for lib_name in (self.bitcode_name, self.shared_lib_name):
-                    setattr(self, f"{lib_name.split('.')[0]}_src_path", self.src_lib_dir / lib_name)
-                return True
-        return False
+        return [[
+            "make", "-j", os.getenv("MAX_JOBS") or str(os.cpu_count() or 1), "USE_ENFLAME=1",
+            "DEVICE_API_BACKEND=ccl", f"DEVICE_BITCODE_ARCH={arch}", "device_bitcode"
+        ]]
 
     def run(self):
-        # Same payload as the nvidia registrar, so the triton wheel is
-        # self-contained; the python wrapper is what the TLE runtime imports.
+        if self._get_flagcx_wheel_path() is None:
+            for root in self._source_roots():
+                if (root / "Makefile").is_file() and (root / "bindings/ir/enflame").is_dir():
+                    self.flagcx_src_dir = str(root)
+                    if os.getenv("FLAGCX_SRC_DIR"):
+                        self.flagcx_revision = None
+                    self._build_from_source()
+                    return
+            printinfo("Enflame FlagCX: no wheel or source tree found, skipping build")
+            return
+
         wrapper_src = self._get_wrapper_src()
         for dst_rel in self.wrapper_dsts_rel:
             self._copy_file(wrapper_src, dst_rel, "flagcx_wrapper.py")
@@ -395,32 +369,8 @@ class EnflameFlagCXRegistrar(FlagCXRegistrar):
                 shutil.rmtree(include_dst)
             shutil.copytree(include_src, include_dst)
             printinfo(f"FlagCX headers copied from {include_src} to {include_dst}")
-
-        if self._get_flagcx_wheel_path() is not None:
-            # Default flow: the installed flagcx wheel already carries the
-            # prebuilt host library and device bitcode.
-            self._copy_file(self._get_shared_lib_src(), self.shared_lib_dst_rel / self.shared_lib_name,
-                            self.shared_lib_name)
-            self._copy_file(self._get_bitcode_src(), self.bitcode_dst_rel / self.bitcode_name, self.bitcode_name)
-            return
-
-        # NV-compatible flow: no wheel, so build from the downloaded FlagCX
-        # source tree (or FLAGCX_SRC_DIR) with the same cache -> build/lib ->
-        # make flow, then stage python/triton/_C/libflagcx.so and
-        # backend/lib/*.bc.
-        if not self._prepare_source_tree():
-            printinfo("Enflame FlagCX: no flagcx wheel and no FlagCX source tree "
-                      "(set FLAGCX_SRC_DIR or let the build download the flagcx "
-                      "submodule); the runtime falls back to FLAGCX_* or the "
-                      "flagcx wheel.")
-            return
-        # The base registrar copies into the runtime paths without creating
-        # them; python/triton/_C exists already, backend/enflame/lib does not.
-        for lib_name in (self.bitcode_name, self.shared_lib_name):
-            runtime_path = self._get_runtime_path(lib_name)
-            if runtime_path is not None:
-                runtime_path.parent.mkdir(parents=True, exist_ok=True)
-        self._compile_and_cache()
+        self._copy_file(self._get_shared_lib_src(), self.shared_lib_dst_rel / self.shared_lib_name, self.shared_lib_name)
+        self._copy_file(self._get_bitcode_src(), self.bitcode_dst_rel / self.bitcode_name, self.bitcode_name)
 
 
 def handle_flagcx(*args, **kwargs):

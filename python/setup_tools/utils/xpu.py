@@ -58,26 +58,12 @@ _PKG_METADATA_FILES = frozenset({"LICENSE", "PROVENANCE", "PROVENANCE.json"})
 # The XPU overlay ships its own `triton.experimental.tle`; see
 # _merge_xpu_packages for why the main-tree one is not merged in.
 TLE_PACKAGE = "triton.experimental.tle"
-_FLAGCX_REPOSITORY = "https://github.com/flagos-ai/FlagCX.git"
-_FLAGCX_REVISION = "368590e0fd017fb0b499fe61c6471ed0317dd43b"
-_FLAGCX_RELATIVE_PATH = os.path.join("xpu", "tle", "third_party", f"flagcx-{_FLAGCX_REVISION[:12]}")
 _FLAGCX_PACKAGE_LIBS = ("lib/libflagcx.so", "lib/libflagcx_device.bc")
 _flagcx_build_skipped = False
 
 
 def flagcx_enabled():
     return not _flagcx_build_skipped and os.environ.get("USE_FLAGCX", "ON").strip().upper() in ("ON", "1", "TRUE")
-
-
-def relocate_flagcx(*args, **kwargs):
-    from python.setup_tools.utils import flagtree_submodules
-    from python.setup_tools.utils.tools import flagtree_configs
-
-    flagcx = flagtree_submodules.get("flagcx")
-    if flagcx is not None:
-        flagcx.dst_path = os.path.join(flagtree_configs.flagtree_submodule_dir, _FLAGCX_RELATIVE_PATH)
-        flagcx.url = _FLAGCX_REPOSITORY
-        flagcx.commit_id = _FLAGCX_REVISION
 
 
 def _has_xpu_sdk(path):
@@ -133,7 +119,6 @@ class XPUFlagCXRegistrar(FlagCXRegistrar):
         return env
 
     def _set_path(self, external):
-        relocate_flagcx()
         super()._set_path(external)
         self.cache_dir = Path(external["cache"].dir_path).expanduser().resolve()
         self.cache_lib_dir = self.cache_dir / "xpu" / "lib"
@@ -178,7 +163,9 @@ class XPUFlagCXRegistrar(FlagCXRegistrar):
                                        env=self._build_env(sdk_path, ccl_path)).stdout
         if not re.search(r"\bversion 19(?:\.|\b)", clang_version):
             raise RuntimeError(f"XPU FlagCX device IR requires XTDK LLVM 19 clang: {clang_path}")
-        build_args = [f"BUILDDIR={build_dir}", f"DEVICE_HOME={sdk_path}", f"CCL_HOME={ccl_path}"]
+        build_args = [
+            "DEVICE_API_BACKEND=shmem", f"BUILDDIR={build_dir}", f"DEVICE_HOME={sdk_path}", f"CCL_HOME={ccl_path}"
+        ]
         xtdk_home = llvm_bin.parent
         device_cmd = [
             "make", "-C",
@@ -187,17 +174,18 @@ class XPUFlagCXRegistrar(FlagCXRegistrar):
         ]
         sdk_rpath = f"LINKER_FLAGS=-Wl,-rpath,{sdk_path / 'so'}"
         host_cmd = [
-            "make", "USE_KUNLUNXIN=1", "USE_SHMEM=1", "COMPILE_KERNEL=0", f"XTDK_HOME={xtdk_home}", sdk_rpath,
+            "make", "USE_KUNLUNXIN=1", "COMPILE_KERNEL=0", f"XTDK_HOME={xtdk_home}", sdk_rpath,
             *build_args, "-j",
             os.environ.get("MAX_JOBS") or str(os.cpu_count() or 1)
         ]
         return {self.bitcode_name: device_cmd, self.shared_lib_name: host_cmd}
 
     def _compile_and_cache(self):
-        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.flagcx_src_dir, text=True).strip()
-        if revision != _FLAGCX_REVISION:
-            raise RuntimeError(f"XPU FlagCX checkout {self.flagcx_src_dir} is at {revision}. "
-                               f"Expected {_FLAGCX_REVISION} from {_FLAGCX_REPOSITORY}.")
+        if self.flagcx_revision:
+            revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.flagcx_src_dir, text=True).strip()
+            if revision != self.flagcx_revision:
+                raise RuntimeError(f"XPU FlagCX checkout {self.flagcx_src_dir} is at {revision}. "
+                                   f"Expected {self.flagcx_revision}.")
         sdk_path, ccl_path = _resolve_flagcx_toolchain(self.cache_dir)
         env = self._build_env(sdk_path, ccl_path)
         with tempfile.TemporaryDirectory(prefix="flagcx-", dir=self.cache_lib_dir) as directory:
@@ -223,10 +211,8 @@ class XPUFlagCXRegistrar(FlagCXRegistrar):
         self._compile_and_cache()
 
     def _get_required_src_files_paths(self):
-        return {
-            "wrapper": Path(self.flagcx_src_dir) / "src" / "flagcx" / "api.py",
-            "include": Path(self.flagcx_src_dir) / "flagcx" / "include",
-        }
+        source = Path(self.flagcx_src_dir)
+        return self._source_paths(source / "src/flagcx/api.py", source / "flagcx/include")
 
     def _get_required_dst_files_paths(self):
         root = Path(self.flagtree_dir)

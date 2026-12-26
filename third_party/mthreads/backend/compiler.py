@@ -11,7 +11,7 @@ from triton import knobs
 from triton.runtime._distributed import DistributedRtContext
 from triton.runtime.errors import OutOfResources, PTXASError
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import ast
 import functools
@@ -898,6 +898,7 @@ class MUSAOptions:
     enable_llvm_compat: bool = True
     extern_libs: Optional[tuple] = None
     debug: bool = False
+    flagcx_lite: bool = field(default_factory=DistributedRtContext.lite_enabled)
     backend_name: str = "musa"
     supports_noinline: bool = True
     arch: Optional[str] = None
@@ -1250,9 +1251,10 @@ class MUSABackend(BaseBackend):
         tle_mod = getattr(mthreads, "tle", None)
         if tle_mod is not None and hasattr(tle_mod, "passes"):
             tle_mod.passes.add_fuse_remote_transfers(pm)
-            # flagtree tle distributed: after fuse, prepend lite device_comm/mem
-            # params while remote transfer bindings still use pre-shift arg indices.
-            if (DistributedRtContext().is_lite_mode and hasattr(tle_mod.passes, "add_params_for_distribution")):
+            # Fuse first so buffer bindings use the original user argument indices.
+            metadata["flagcx_implicit_args"] = opt.flagcx_lite and hasattr(
+                tle_mod.passes, "add_params_for_distribution")
+            if metadata["flagcx_implicit_args"]:
                 tle_mod.passes.add_params_for_distribution(pm)
 
         passes.ttir.add_convert_to_ttgpuir(pm, f"musa:{arch}", opt.num_warps, opt.warp_size, opt.num_ctas)
