@@ -5,9 +5,11 @@ import torch
 import triton
 import triton.language as tl
 import triton.experimental.tle.language as tle
+from triton._C import libtriton
+from triton._C.libtriton import ir
 from triton.compiler.errors import CompilationError
 
-from test_tle_utils import compile_musa, compile_to_ttir, require_mthreads_libtriton
+from test_tle_utils import compile_musa, compile_to_ttir, mthreads_backend, require_mthreads_libtriton
 
 require_mthreads_libtriton()
 
@@ -1177,3 +1179,180 @@ def test_local_ptr_ph1_layout_runtime(cols, write):
         _local_ptr_ph1_layout_kernel[(1, )](x, out, cols, write, num_warps=8)
         torch.musa.synchronize()
         torch.testing.assert_close(out.cpu(), expected, atol=0, rtol=0)
+
+
+def _aligned_ptr_attrs(signature, alignment=16):
+    return {(index, ): [["tt.divisibility", alignment]]
+            for index, ty in enumerate(signature.values())
+            if isinstance(ty, str) and ty.startswith("*")}
+
+
+@triton.jit
+def _local_ptr_masked_copy_other_kernel(
+    x_ptr,
+    out_ptr,
+    valid_rows,
+    dyn_other,
+    ROWS: tl.constexpr,
+    COLS: tl.constexpr,
+    MODE: tl.constexpr = "const",
+    OTHER: tl.constexpr = 0.0,
+    DTYPE: tl.constexpr = tl.float32,
+):
+    smem = tle.gpu.alloc((ROWS, COLS), dtype=DTYPE, nv_mma_shared_layout=False)
+    rows = tl.arange(0, ROWS)[:, None]
+    cols = tl.arange(0, COLS)[None, :]
+    offsets = rows * COLS + cols
+    if MODE == "neg_zero_bits":
+        fill = tl.full((), 0x80000000, tl.uint32).to(tl.float32, bitcast=True).to(DTYPE)
+    elif MODE == "dyn_scalar":
+        fill = dyn_other
+    elif MODE == "dyn_tensor":
+        fill = -(rows * COLS + cols + 1).to(DTYPE)
+    else:
+        fill = OTHER
+    loaded = tl.load(x_ptr + offsets, mask=rows < valid_rows, other=fill)
+    tl.store(tle.gpu.local_ptr(smem), loaded)
+    vals = tl.load(tle.gpu.local_ptr(smem))
+    tl.store(out_ptr + offsets, vals)
+
+
+@pytest.mark.parametrize(
+    ("ptr_sig", "tl_dtype", "cols", "mode", "other", "expect_async"),
+    [
+        ("*fp32", tl.float32, 32, "const", 0.0, True),
+        ("*fp32", tl.float32, 32, "const", -9.0, False),
+        ("*fp32", tl.float32, 32, "const", float("-inf"), False),
+        ("*fp32", tl.float32, 32, "neg_zero_bits", 0.0, False),
+        ("*fp32", tl.float32, 32, "dyn_scalar", 0.0, False),
+        ("*fp32", tl.float32, 32, "dyn_tensor", 0.0, False),
+        ("*fp16", tl.float16, 64, "const", 0.0, True),
+        ("*fp16", tl.float16, 64, "const", float("-inf"), False),
+        ("*bf16", tl.bfloat16, 64, "const", 0.0, True),
+        ("*bf16", tl.bfloat16, 64, "const", float("-inf"), False),
+        ("*i32", tl.int32, 32, "const", 0, True),
+        ("*i32", tl.int32, 32, "const", -7, False),
+    ],
+)
+def test_tle_local_ptr_masked_nonzero_other_skips_async_copy(ptr_sig, tl_dtype, cols, mode, other, expect_async):
+    scalar_sig = "i32" if ptr_sig == "*i32" else "fp32"
+    sig = {
+        "x_ptr": ptr_sig,
+        "out_ptr": ptr_sig,
+        "valid_rows": "i32",
+        "dyn_other": scalar_sig,
+        "ROWS": "constexpr",
+        "COLS": "constexpr",
+        "MODE": "constexpr",
+        "OTHER": "constexpr",
+        "DTYPE": "constexpr",
+    }
+    compiled = compile_musa(
+        _local_ptr_masked_copy_other_kernel,
+        signature=sig,
+        constexprs={"ROWS": 16, "COLS": cols, "MODE": mode, "OTHER": other, "DTYPE": tl_dtype},
+        attrs=_aligned_ptr_attrs(sig),
+    )
+    ttgir = compiled.asm["ttgir"]
+    assert ("ttg.async_copy_global_to_local" in ttgir) is expect_async, ttgir
+    if not expect_async:
+        assert "ttg.local_store" in ttgir, ttgir
+
+
+@pytest.mark.parametrize(
+    ("other_const", "expect_async"),
+    [
+        ("0.000000e+00", True),
+        ("-0.000000e+00", False),
+        ("-9.000000e+00", False),
+    ],
+)
+def test_tle_commonir_copy_local_store_masked_other_pass(tmp_path, other_const, expect_async):
+    _, backend = mthreads_backend()
+    context = ir.context()
+    ir.load_dialects(context)
+    backend.load_dialects(context)
+    fixture = tmp_path / "commonir_copy_masked_other.ttgir"
+    fixture.write_text(
+        f"""
+#blocked = #ttg.blocked<{{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}}>
+#shared = #ttg.swizzled_shared<{{vec = 2, perPhase = 1, maxPhase = 1, order = [0]}}>
+#smem = #ttg.shared_memory
+module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "musa:31", "ttg.threads-per-warp" = 32 : i32}} {{
+  tt.func @commonir_copy_masked_other(%base: !tt.ptr<f32> {{tt.divisibility = 16 : i32}}, %limit: i32) {{
+    %smem = ttg.local_alloc : () -> !ttg.memdesc<64xf32, #shared, #smem, mutable>
+    %offs = tt.make_range {{end = 64 : i32, start = 0 : i32}} : tensor<64xi32, #blocked>
+    %base_vec = tt.splat %base : !tt.ptr<f32> -> tensor<64x!tt.ptr<f32>, #blocked>
+    %ptrs = tt.addptr %base_vec, %offs : tensor<64x!tt.ptr<f32>, #blocked>, tensor<64xi32, #blocked>
+    %c8 = arith.constant 8 : i32
+    %aligned = arith.muli %limit, %c8 : i32
+    %lim_vec = tt.splat %aligned : i32 -> tensor<64xi32, #blocked>
+    %mask = arith.cmpi slt, %offs, %lim_vec : tensor<64xi32, #blocked>
+    %other = arith.constant dense<{other_const}> : tensor<64xf32, #blocked>
+    %val = tt.load %ptrs, %mask, %other : tensor<64x!tt.ptr<f32>, #blocked>
+    ttg.local_store %val, %smem {{musa_tle.commonir_copy}} : tensor<64xf32, #blocked> -> !ttg.memdesc<64xf32, #shared, #smem, mutable>
+    tt.return
+  }}
+}}
+""",
+        encoding="utf-8",
+    )
+    module = ir.parse_mlir_module(str(fixture), context)
+    pm = ir.pass_manager(context)
+    libtriton.mthreads.passes.ttgpuir.add_tle_optimize_local_pointer_async_stores(pm)
+    pm.run(module, "test_commonir_copy_masked_other")
+    rewritten = module.str_nodebug()
+    assert "musa_tle.commonir_copy" not in rewritten, rewritten
+    assert ("ttg.async_copy_global_to_local" in rewritten) is expect_async, rewritten
+    assert ("ttg.local_store" in rewritten) is (not expect_async), rewritten
+
+
+@pytest.mark.skipif(not torch.musa.is_available(), reason="MUSA device required")
+@pytest.mark.parametrize(
+    ("torch_dtype", "tl_dtype", "cols", "mode", "other"),
+    [
+        (torch.float32, tl.float32, 32, "const", 0.0),
+        (torch.float32, tl.float32, 32, "const", -9.0),
+        (torch.float32, tl.float32, 32, "const", float("-inf")),
+        (torch.float32, tl.float32, 32, "neg_zero_bits", -0.0),
+        (torch.float32, tl.float32, 32, "dyn_scalar", -0.0),
+        (torch.float32, tl.float32, 32, "dyn_tensor", 0.0),
+        (torch.float16, tl.float16, 64, "const", 0.0),
+        (torch.float16, tl.float16, 64, "const", float("-inf")),
+        (torch.bfloat16, tl.bfloat16, 64, "const", 0.0),
+        (torch.bfloat16, tl.bfloat16, 64, "const", float("-inf")),
+        (torch.int32, tl.int32, 32, "const", 0),
+        (torch.int32, tl.int32, 32, "const", -12345),
+    ],
+)
+@pytest.mark.parametrize("valid_rows", [0, 11, 16])
+def test_tle_local_ptr_masked_other_runtime(torch_dtype, tl_dtype, cols, mode, other, valid_rows):
+    rows = 16
+    raw = torch.arange(rows * cols, dtype=torch.float32 if torch_dtype.is_floating_point else torch.int64)
+    x_cpu = ((raw % 97) - 41).to(torch_dtype).reshape(rows, cols)
+    # Tight backing allocation so masked-off rows address past the allocated buffer.
+    x = torch.ones(
+        (1, ), dtype=torch_dtype, device="musa") if valid_rows == 0 else x_cpu[:valid_rows].contiguous().to("musa")
+    out = torch.zeros((rows, cols), dtype=torch_dtype, device="musa")
+    dyn_arg = int(other) if torch_dtype == torch.int32 else float(other)
+
+    _local_ptr_masked_copy_other_kernel[(1, )](
+        x,
+        out,
+        valid_rows,
+        dyn_arg,
+        ROWS=rows,
+        COLS=cols,
+        MODE=mode,
+        OTHER=0.0 if mode != "const" else other,
+        DTYPE=tl_dtype,
+    )
+    torch.musa.synchronize()
+
+    expected = x_cpu.clone()
+    if mode == "dyn_tensor":
+        fill_cpu = -(torch.arange(rows * cols, dtype=torch.float32).reshape(rows, cols) + 1.0).to(torch_dtype)
+        expected[valid_rows:] = fill_cpu[valid_rows:]
+    else:
+        expected[valid_rows:] = torch.tensor(other, dtype=torch_dtype)
+    assert torch.equal(out.cpu().contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))

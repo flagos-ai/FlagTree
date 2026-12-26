@@ -238,9 +238,28 @@ getAsyncCopyContiguity(tt::LoadOp load,
   return std::max(1u, contiguity);
 }
 
+static bool isBitwiseZeroConst(Value v) {
+  auto constantOp = v.getDefiningOp<arith::ConstantOp>();
+  if (!constantOp)
+    return false;
+  if (auto denseAttr = dyn_cast<DenseFPElementsAttr>(constantOp.getValueAttr()))
+    return denseAttr.isSplat() &&
+           denseAttr.getSplatValue<APFloat>().bitcastToAPInt().isZero();
+  if (auto denseAttr =
+          dyn_cast<DenseIntElementsAttr>(constantOp.getValueAttr()))
+    return denseAttr.isSplat() && denseAttr.getSplatValue<APInt>().isZero();
+  return false;
+}
+
 static bool
 canUseAsyncCopyForStore(tt::LoadOp load, Value dst,
                         tt::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+  // memcpy.g2s zero-fills masked lanes with all-zero bits (+0.0 / 0). Unlike
+  // the async-load frontend, this rewrite has no register select to restore a
+  // signed-zero or nonzero fill value.
+  if (load.getMask() && load.getOther() && !isBitwiseZeroConst(load.getOther()))
+    return false;
+
   if (!tt::canBeConvertedToAsyncLoad(load, axisInfoAnalysis))
     return false;
 
