@@ -1614,6 +1614,9 @@ __device__ float16 xpu_expf(float16 v) {
 __device__ inline float fma(float x, float y, float z) { return x * y + z; }
 
 __device__ inline float erf(float x) {
+  if (x == 0.0f)
+    return x;
+
   float a1 = 0.254829592;
   float a2 = -0.284496736;
   float a3 = 1.421413741;
@@ -1627,7 +1630,8 @@ __device__ inline float erf(float x) {
   }
   x = fabs(x);
 
-  float t = 1.0 / (1.0 + p * x);
+  // Keep the polynomial's reciprocal in FP32, as in the SIMD implementation.
+  float t = 1.0f / (1.0f + p * x);
   float y = (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t;
   float result = 1 - (y * exp(-x * x));
   return sign * result;
