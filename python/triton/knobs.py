@@ -655,6 +655,11 @@ class hcu_knobs(base_knobs):
 
 # flagtree metax
 class metax_knobs(base_knobs):
+    # flagtree pipeline enhance: the TTGIR load-pipeline options of
+    # MACABackend._add_assign_latencies. 0 keeps the upstream index-prefetch
+    # rule and skips the load merge; it does not select the pipeline
+    # (pipeline="flagtree" does), so the register prefetch stays.
+    pipeline_enhance: env_bool = env_bool("FLAGTREE_PIPELINE_ENHANCE", True)  # flagtree pipeline enhance
     maca_path = env_str("MACA_PATH", "/opt/maca/").get()
     use_maca: bool = maca_path is not None and os.path.exists(maca_path)
     # compiler related path
