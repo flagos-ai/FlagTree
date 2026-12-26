@@ -980,6 +980,193 @@ void populateCFPatterns(TritonXPUTypeConverter &typeConverter,
 }
 //
 
+// Match base + (origin + arange(R)[:,None])*C + arange(C)[None,:].
+static Value stripBroadcast(Value v) {
+  if (auto b = v.getDefiningOp<triton::BroadcastOp>())
+    return b.getSrc();
+  return v;
+}
+
+static bool isAxisRange(Value v, unsigned axis, int64_t extent) {
+  auto expand = stripBroadcast(v).getDefiningOp<triton::ExpandDimsOp>();
+  if (!expand || expand.getAxis() != 1 - axis)
+    return false;
+  auto range = expand.getSrc().getDefiningOp<triton::MakeRangeOp>();
+  return range && range.getStart() == 0 && range.getEnd() == extent;
+}
+
+static bool isIntegerConstant(Value v, int64_t expected) {
+  auto constant = v.getDefiningOp<arith::ConstantOp>();
+  if (!constant)
+    return false;
+  if (auto i = dyn_cast<IntegerAttr>(constant.getValue()))
+    return i.getInt() == expected;
+  if (auto dense = dyn_cast<DenseIntElementsAttr>(constant.getValue()))
+    return dense.isSplat() &&
+           dense.getSplatValue<APInt>().getSExtValue() == expected;
+  return false;
+}
+
+// Match base + ((tileOrigin + row) * columns) + column before layout encoding.
+static bool getDenseTile(Value ptr, ArrayRef<int64_t> shape, Value &base,
+                         Value &origin) {
+  auto col = ptr.getDefiningOp<triton::AddPtrOp>();
+  if (!col || !isAxisRange(col.getOffset(), 1, shape[1]))
+    return false;
+  auto row = stripBroadcast(col.getPtr()).getDefiningOp<triton::AddPtrOp>();
+  if (!row)
+    return false;
+  auto splat = row.getPtr().getDefiningOp<triton::SplatOp>();
+  auto stride = row.getOffset().getDefiningOp<arith::MulIOp>();
+  if (!splat || !stride)
+    return false;
+  Value offset;
+  if (isIntegerConstant(stride.getRhs(), shape[1]))
+    offset = stride.getLhs();
+  else if (isIntegerConstant(stride.getLhs(), shape[1]))
+    offset = stride.getRhs();
+  else
+    return false;
+  auto sum = offset.getDefiningOp<arith::AddIOp>();
+  if (!sum)
+    return false;
+  Value offsetSplat;
+  if (isAxisRange(sum.getRhs(), 0, shape[0]))
+    offsetSplat = sum.getLhs();
+  else if (isAxisRange(sum.getLhs(), 0, shape[0]))
+    offsetSplat = sum.getRhs();
+  else
+    return false;
+  auto ss = offsetSplat.getDefiningOp<triton::SplatOp>();
+  if (!ss)
+    return false;
+  auto mul = ss.getSrc().getDefiningOp<arith::MulIOp>();
+  if (!mul || !mul.getType().isInteger(32) ||
+      !(isIntegerConstant(mul.getLhs(), shape[0]) ||
+        isIntegerConstant(mul.getRhs(), shape[0])))
+    return false;
+  // A power-of-two aligned tile cannot straddle the signed i32 wrap point.
+  // Rebase with the original i32 multiply before the pointer addition.
+  if (!llvm::isPowerOf2_64(shape[0]) || !llvm::isPowerOf2_64(shape[1]) ||
+      shape[0] > (int64_t(1) << 31) / shape[1])
+    return false;
+  base = splat.getSrc();
+  origin = ss.getSrc();
+  return true;
+}
+
+// Stage proven dense GM tiles through a BF16 LM descriptor copy before TLE
+// chooses the register dtype and layout. Other memory operations keep their
+// original pointer, mask and cache behavior.
+static void stageTleBf16GlobalAccesses(ModuleOp mod) {
+  SmallVector<Operation *> accesses;
+  mod.walk([&](Operation *op) {
+    if (isa<triton::LoadOp, triton::StoreOp>(op))
+      accesses.push_back(op);
+  });
+  for (Operation *op : accesses) {
+    auto load = dyn_cast<triton::LoadOp>(op);
+    auto store = dyn_cast<triton::StoreOp>(op);
+    Value ptr = load ? load.getPtr() : store.getPtr();
+    auto tensor = dyn_cast<RankedTensorType>(ptr.getType());
+    if (!tensor || tensor.getRank() != 2 ||
+        (load && (load.getMask() || load.getIsVolatile())) ||
+        (store && store.getMask()))
+      continue;
+    auto pointer = dyn_cast<triton::PointerType>(tensor.getElementType());
+    if (!pointer || pointer.getAddressSpace() != 1 ||
+        !pointer.getPointeeType().isBF16() ||
+        (load ? load.getCache() : store.getCache()) !=
+            triton::CacheModifier::NONE ||
+        (load ? load.getEvict() : store.getEvict()) !=
+            triton::EvictionPolicy::NORMAL)
+      continue;
+
+    Value base, origin;
+    if (!getDenseTile(ptr, tensor.getShape(), base, origin))
+      continue;
+    auto func = op->getParentOfType<triton::FuncOp>();
+    // The descriptor ABI requires 16-byte alignment for the GM base and
+    // each outer stride. Rebase only a suitably aligned kernel argument.
+    auto arg = dyn_cast<BlockArgument>(base);
+    if (!arg || arg.getOwner() != &func.getBody().front() ||
+        tensor.getDimSize(1) % 8 != 0)
+      continue;
+    auto alignment = func.getArgAttrOfType<IntegerAttr>(arg.getArgNumber(),
+                                                        "tt.divisibility");
+    if (!alignment || alignment.getInt() < 16 || alignment.getInt() % 16 != 0)
+      continue;
+    triton::gpu::MemDescType memTy;
+    func.walk([&](triton::gpu::LocalAllocOp alloc) {
+      auto ty = alloc.getType();
+      if (ty.getShape() != tensor.getShape() || !ty.getElementType().isBF16() ||
+          !ty.getMutableMemory() ||
+          !isa<triton::gpu::SharedMemorySpaceAttr>(ty.getMemorySpace()))
+        return;
+      // The legacy cluster-shared representation carries the scope on its
+      // allocation instead of its type. The new scratch must be private LM.
+      auto scope = alloc->getAttrOfType<StringAttr>("xpu.mem_scope");
+      if (scope && scope.getValue() == "smem")
+        return;
+      // The generated local indices describe an unswizzled row-major tile.
+      auto layout =
+          dyn_cast<triton::gpu::SwizzledSharedEncodingAttr>(ty.getEncoding());
+      if (layout && layout.getVec() == 1 && layout.getPerPhase() == 1 &&
+          layout.getMaxPhase() == 1 &&
+          layout.getOrder() == ArrayRef<unsigned>({1, 0}))
+        memTy = ty;
+    });
+    if (!memTy)
+      continue;
+    OpBuilder b(op);
+    Location loc = op->getLoc();
+    auto shape = tensor.getShape();
+    Value r = b.create<arith::ConstantIntOp>(loc, shape[0], 32);
+    Value c = b.create<arith::ConstantIntOp>(loc, shape[1], 32);
+    Value zero = b.create<arith::ConstantIntOp>(loc, 0, 32);
+    Value off = b.create<arith::MulIOp>(loc, origin, c);
+    Value gm = b.create<triton::AddPtrOp>(loc, base.getType(), base, off);
+    SmallVector<Value> sizes{r, c};
+    SmallVector<Value> strides{
+        b.create<arith::ConstantIntOp>(loc, shape[1], 64),
+        b.create<arith::ConstantIntOp>(loc, 1, 64)};
+    SmallVector<int32_t> block{static_cast<int32_t>(shape[0]),
+                               static_cast<int32_t>(shape[1])};
+    Value desc = b.create<triton::MakeTensorDescOp>(
+        loc, gm, sizes, strides, block, false, triton::PaddingOption::PAD_ZERO);
+    SmallVector<Value> zeros{zero, zero};
+    auto buffer = b.create<triton::gpu::LocalAllocOp>(loc, memTy);
+    auto elem = b.getI32Type();
+    SmallVector<Value> indices;
+    for (unsigned d = 0; d < 2; ++d) {
+      auto rangeTy = RankedTensorType::get({shape[d]}, elem);
+      Value range = b.create<triton::MakeRangeOp>(loc, rangeTy, 0, shape[d]);
+      SmallVector<int64_t> expandedShape(2, 1);
+      expandedShape[d] = shape[d];
+      auto expandTy = RankedTensorType::get(expandedShape, elem);
+      Value expand =
+          b.create<triton::ExpandDimsOp>(loc, expandTy, range, 1 - d);
+      Value index = b.create<triton::BroadcastOp>(
+          loc, RankedTensorType::get(shape, elem), expand);
+      indices.push_back(index);
+    }
+    auto ptrTy = RankedTensorType::get(
+        shape, triton::PointerType::get(pointer.getPointeeType(), 0));
+    Value local = b.create<triton::xpu::TLELocalPtrOp>(loc, ptrTy, buffer,
+                                                       indices, Value());
+    if (load) {
+      b.create<triton::xpu::TLECopyGlobalToLocalOp>(loc, desc, zeros, buffer,
+                                                    strides, sizes, true);
+      load.getPtrMutable().assign(local);
+    } else {
+      store.getPtrMutable().assign(local);
+      b.setInsertionPointAfter(store);
+      b.create<triton::xpu::TLECopyLocalToGlobalOp>(loc, desc, zeros, buffer,
+                                                    strides, sizes, true);
+    }
+  }
+}
+
 class ConvertTritonToTritonXPU
     : public ConvertTritonToTritonXPUBase<ConvertTritonToTritonXPU> {
 public:
@@ -998,6 +1185,8 @@ public:
     ModuleOp mod = getOperation();
     // type converter. the reason that we cant use TT2TTGPass directly
     bool tle = this->isTLE;
+    if (tle && xpu_arch.getValue() == 3)
+      stageTleBf16GlobalAccesses(mod);
     TritonXPUTypeConverter typeConverter(context, buffer_size, core_num, tle);
     TritonXPUConversionTarget target(*context, typeConverter, tle);
     // rewrite patterns
