@@ -42,6 +42,11 @@ class OpBuilder;
 /// shared memory they may not require a barrier in between them.
 using MembarFilterFn = std::function<bool(Operation *, Operation *)>;
 
+/// Returns true if `value` denotes a shared-memory descriptor or a
+/// shared-memory Triton pointer (scalar, tensor pointer, or tensor of pointers
+/// in address space 3).
+bool isSharedMemoryValue(Value value);
+
 struct BlockInfo {
   using IntervalMapT = std::map<Interval<size_t>, std::set<Operation *>>;
 
