@@ -5,13 +5,28 @@
 #include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "mlir/Support/LLVM.h"
 #include "triton/Analysis/AxisInfo.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipelineExpander.h"
 #include "llvm/ADT/ArrayRef.h"
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+#include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/StringRef.h"
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 #include <list>
 #include <vector>
 
 namespace mlir {
 namespace triton {
+
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+// Temporary attributes stamped by loop lowering on ring-buffer MemDescIndexOps
+// recording the number of extra slots beyond the load's stage distance.
+// Consumed by copy hoisting and stripped before the pipeline pass finishes.
+inline constexpr llvm::StringLiteral kFlagTreeRingInsertAttr =
+    "ttg.flagtree_ring_insert";
+inline constexpr llvm::StringLiteral kFlagTreeRingExtractAttr =
+    "ttg.flagtree_ring_extract";
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 
 namespace gpu {
 
@@ -24,6 +39,20 @@ llvm::MapVector<Operation *, std::pair<int, Operation *>>
 loadOpsToIndirectionLevel(scf::ForOp forOp, bool pipelineWithoutDot,
                           triton::ModuleAxisInfoAnalysis &axisInfoAnalysis,
                           int numStages, bool filterSmall = true);
+
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+/// Merge layout-duplicate tt.load ops inside a single loop body. Callers supply
+/// predicates for whether a load is pipelined, whether a load must be skipped
+/// (e.g. dot-operand staging), an optional attribute to ignore when matching,
+/// and a callback invoked before erasing the merged duplicates.
+bool mergeDuplicateLoadsInLoop(
+    scf::ForOp forOp, bool mergeAny,
+    llvm::function_ref<bool(triton::LoadOp)> isPipelined,
+    llvm::function_ref<bool(triton::LoadOp)> shouldSkip,
+    llvm::function_ref<void(triton::LoadOp, llvm::ArrayRef<triton::LoadOp>)>
+        onMerge,
+    llvm::StringRef ignoredAttr = "");
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 
 }; // namespace gpu
 

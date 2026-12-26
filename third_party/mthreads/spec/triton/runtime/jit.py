@@ -774,6 +774,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
                 options = {**options, "inplace_alias_pairs": inplace_alias_pairs}
                 kwargs = {**kwargs, "inplace_alias_pairs": inplace_alias_pairs}
 
+        backend.set_env_option_defaults(options)
         key = compute_cache_key(kernel_key_cache, specialization, options)
         kernel = kernel_cache.get(key, None)
 

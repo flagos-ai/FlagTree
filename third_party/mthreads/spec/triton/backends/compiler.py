@@ -90,6 +90,13 @@ class BaseBackend(metaclass=ABCMeta):
         """
         raise NotImplementedError
 
+    def set_env_option_defaults(self, options: dict) -> None:
+        """
+        Populate `options` with environment-derived defaults before computing
+        the in-memory JIT cache key.
+        """
+        pass
+
     @abstractmethod
     def add_stages(self, stages: dict, options: object) -> None:
         """

@@ -675,8 +675,26 @@ void init_triton_musa_passes_ttgpuir(py::module m) {
                                          int32_t capability) {
     pm.addPass(mlir::triton::createAllocateMUSASharedMemoryPass(capability));
   });
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+  m.def(
+      "add_pipeline",
+      [](mlir::PassManager &pm, int numStages, bool dumpIntermediateSteps,
+         bool prefetchIndexLoads, const std::string &mergeDuplicateLoads,
+         bool hoistCopy, bool wgmmaCarry, bool pipelineEnhance) {
+        pm.addPass(mlir::createTritonMUSAGPUPipeline(
+            {numStages, dumpIntermediateSteps, prefetchIndexLoads,
+             mergeDuplicateLoads, hoistCopy, wgmmaCarry, pipelineEnhance}));
+      },
+      py::arg("pm"), py::arg("num_stages"),
+      py::arg("dump_intermediate_steps") = false,
+      py::arg("prefetch_index_loads") = true,
+      py::arg("merge_duplicate_loads") = std::string("off"),
+      py::arg("hoist_copy") = false, py::arg("wgmma_carry") = true,
+      py::arg("pipeline_enhance") = false);
+#else
   ADD_PASS_OPTION_WRAPPER_2("add_pipeline", mlir::createTritonMUSAGPUPipeline,
                             int, bool);
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   ADD_PASS_WRAPPER_0("add_accelerate_matmul",
                      mlir::createTritonMUSAGPUAccelerateMatmul);
   ADD_PASS_WRAPPER_0(

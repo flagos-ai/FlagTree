@@ -77,6 +77,15 @@ public:
                       DenseMap<Operation *, int> &opLatency)
       : forOp(forOp), numStages(numStages), opLatency(opLatency) {};
 
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+  AssignLoadLatencies(scf::ForOp forOp, int numStages,
+                      DenseMap<Operation *, int> &opLatency,
+                      bool prefetchIndexLoads)
+      : AssignLoadLatencies(forOp, numStages, opLatency) {
+    this->prefetchIndexLoads = prefetchIndexLoads;
+  }
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
+
   void run() {
     bool pipelineWithoutDot = forOp->hasAttr(mlir::triton::kNumStagesAttrName);
     ModuleOp moduleOp = forOp->getParentOfType<ModuleOp>();
@@ -92,6 +101,17 @@ public:
     int maxIndirectionLevel = 0;
     for (auto &[loadOp, info] : loadOpToIndLevel)
       maxIndirectionLevel = std::max(maxIndirectionLevel, info.first);
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+    if (!prefetchIndexLoads && maxIndirectionLevel > 0) {
+      // Index loads (level >= 1) stay synchronous so data loads receive the
+      // full numStages - 1 prefetch depth.
+      for (auto &[loadOp, info] : loadOpToIndLevel) {
+        if (info.first == 0)
+          opLatency[loadOp] = numStages - 1;
+      }
+      return;
+    }
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
     unsigned loadLatency = (numStages - 1) / (maxIndirectionLevel + 1);
 
     for (auto [loadOp, dist] : loadOpToIndLevel) {
@@ -103,6 +123,9 @@ private:
   scf::ForOp forOp;
   int numStages;
   DenseMap<Operation *, int> &opLatency;
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+  bool prefetchIndexLoads = true;
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 
 public:
   static bool canHaveSharedEncoding(tt::LoadOp op) {
@@ -264,7 +287,12 @@ private:
 // requested number of stages assign the latencies in a way that cover all the
 // stages with the sum of latencies in the chain from the first load to the
 // final dot op.
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+void assignLatencies(ModuleOp moduleOp, int defaultNumStages,
+                     bool prefetchIndexLoads = true) {
+#else
 void assignLatencies(ModuleOp moduleOp, int defaultNumStages) {
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   SmallVector<scf::ForOp> loops;
   moduleOp->walk([&](scf::ForOp forOp) {
     // Bail out for loops with num_stage <= 1.
@@ -282,7 +310,11 @@ void assignLatencies(ModuleOp moduleOp, int defaultNumStages) {
       continue;
     }
     int numStages = getNumStagesOrDefault(forOp, defaultNumStages);
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+    AssignLoadLatencies(forOp, numStages, opLatency, prefetchIndexLoads).run();
+#else
     AssignLoadLatencies(forOp, numStages, opLatency).run();
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
     AssignMMALatencies(forOp, opLatency).run();
   }
   serializeLatencies(moduleOp, opLatency);
@@ -389,7 +421,13 @@ struct AssignLatencies
     : public impl::TritonGPUAssignLatenciesBase<AssignLatencies> {
   using TritonGPUAssignLatenciesBase::TritonGPUAssignLatenciesBase;
 
-  void runOnOperation() override { assignLatencies(getOperation(), numStages); }
+  void runOnOperation() override {
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+    assignLatencies(getOperation(), numStages, prefetchIndexLoads);
+#else
+    assignLatencies(getOperation(), numStages);
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
+  }
 };
 
 } // namespace mlir::triton::gpu

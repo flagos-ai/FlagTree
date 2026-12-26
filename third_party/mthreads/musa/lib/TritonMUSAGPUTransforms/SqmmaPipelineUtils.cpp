@@ -9,6 +9,11 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "triton/Dialect/TritonGPU/Transforms/Schedule.h"
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
@@ -440,8 +445,399 @@ collectPipelineSqmmaDots(scf::ForOp loop) {
   return dots;
 }
 
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+struct SmemRef {
+  Value root;
+  Value index;
+  bool unknown = true;
+  int ringInsertSlack = -1;
+  int ringExtractSlack = -1;
+};
+
+SmemRef getSmemRef(Value v) {
+  SmemRef ref;
+  bool indexed = false;
+  while (Operation *def = v.getDefiningOp()) {
+    if (auto index = dyn_cast<ttg::MemDescIndexOp>(def)) {
+      if (indexed)
+        return ref;
+      indexed = true;
+      ref.index = index.getIndex();
+      if (auto attr =
+              index->getAttrOfType<IntegerAttr>(tt::kFlagTreeRingInsertAttr))
+        ref.ringInsertSlack = attr.getInt();
+      if (auto attr =
+              index->getAttrOfType<IntegerAttr>(tt::kFlagTreeRingExtractAttr))
+        ref.ringExtractSlack = attr.getInt();
+      v = index.getSrc();
+      continue;
+    }
+    if (def->hasTrait<OpTrait::MemDescViewTrait>() ||
+        isa<ttg::ConvertLayoutOp>(def)) {
+      v = def->getOperand(0);
+      continue;
+    }
+    if (isa<ttg::LocalAllocOp>(def)) {
+      ref.root = v;
+      ref.unknown = false;
+    }
+    return ref;
+  }
+  return ref;
+}
+
+SmallVector<SmemRef, 2> getSqmmaDotReads(triton::musa::SquadDotOp dot) {
+  SmallVector<SmemRef, 2> reads;
+  for (Value operand : {dot.getA(), dot.getB()}) {
+    if (isa<ttg::MemDescType>(operand.getType())) {
+      reads.push_back(getSmemRef(operand));
+    } else {
+      Value v = operand;
+      while (auto cvt = v.getDefiningOp<ttg::ConvertLayoutOp>())
+        v = cvt.getSrc();
+      if (auto load = v.getDefiningOp<ttg::LocalLoadOp>())
+        reads.push_back(getSmemRef(load.getSrc()));
+    }
+  }
+  return reads;
+}
+
+bool mayAliasSameIteration(const SmemRef &dst, const SmemRef &read) {
+  if (dst.unknown || read.unknown)
+    return true;
+  if (dst.root != read.root)
+    return false;
+  if (dst.index && read.index) {
+    if (dst.index == read.index)
+      return true;
+    // With at least one extra ring slot beyond the stage distance, the slot
+    // written in an iteration is disjoint from the slot read in that iteration.
+    if (dst.ringInsertSlack >= 1 && read.ringExtractSlack >= 1)
+      return false;
+    auto lhs = dst.index.getDefiningOp<arith::ConstantIntOp>();
+    auto rhs = read.index.getDefiningOp<arith::ConstantIntOp>();
+    if (lhs && rhs)
+      return lhs.value() == rhs.value();
+  }
+  return true;
+}
+
+bool aliasesAny(const SmemRef &ref, ArrayRef<SmemRef> others) {
+  return llvm::any_of(others, [&](const SmemRef &other) {
+    return mayAliasSameIteration(ref, other);
+  });
+}
+
+Value getCopyDestination(Operation *op) {
+  if (auto copy = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(op))
+    return copy.getResult();
+  if (auto copy = dyn_cast<triton::musa::AsyncTMECopyGlobalToLocalOp>(op))
+    return copy.getResult();
+  return Value();
+}
+
+bool isHoistBarrierOp(Operation *op) {
+  if (op->getNumRegions() != 0)
+    return true;
+  return isa<triton::musa::SquadDotOp, triton::musa::SquadDotWaitOp,
+             triton::musa::WmmaDotOp, triton::musa::WaitBarrierOp,
+             triton::musa::InitArrivalOp, triton::musa::TMEStoreCommitOp,
+             triton::musa::TMEStoreReadWaitOp,
+             triton::musa::AsyncTMECopyLocalToGlobalOp, ttg::AsyncWaitOp,
+             ttg::BarrierOp, ttg::LocalStoreOp, ttg::LocalAllocOp,
+             ttg::LocalDeallocOp>(op);
+}
+
+#ifdef __TLE__
+bool loopHasExplicitOrStaticWsSqmma(scf::ForOp loop) {
+  for (Operation *parent = loop; parent; parent = parent->getParentOp()) {
+    if (parent->hasAttr(triton::musa_tle::kMUSATLEStaticWarpSpecializeAttr))
+      return true;
+  }
+  for (Operation &op : loop.getBody()->without_terminator()) {
+    if (op.hasAttr(triton::musa_tle::kMUSATLEExplicitSqmmaAttr))
+      return true;
+  }
+  return false;
+}
+#endif // __TLE__
+
+void pipelineSqmmaImpl(ModuleOp moduleOp, unsigned numStages,
+                       bool allowSqmmaCarry, bool *carryApplied) {
+  if (carryApplied)
+    *carryApplied = false;
+  SmallVector<scf::ForOp> loops;
+  moduleOp.walk([&](scf::ForOp forOp) { loops.push_back(forOp); });
+
+  for (scf::ForOp loop : loops) {
+#ifdef __TLE__
+    if (tt::getNumStagesOrDefault(loop, numStages) <= 1)
+      continue;
+#else
+    if (tt::getNumStagesOrDefault(loop, numStages) < 1)
+      continue;
+#endif // __TLE__
+
+    SmallVector<triton::musa::SquadDotOp> sqmmaDots =
+        collectPipelineSqmmaDots(loop);
+#ifdef __TLE__
+    llvm::erase_if(sqmmaDots, [](triton::musa::SquadDotOp dot) {
+      return dot->hasAttr(triton::musa_tle::kMUSATLEExplicitSqmmaAttr);
+    });
+#endif // __TLE__
+    if (sqmmaDots.empty())
+      continue;
+
+    ProperlyAsyncDots properlyAsyncDots;
+    for (triton::musa::SquadDotOp sqmma : sqmmaDots) {
+      sqmma->setAttr("isAsync", BoolAttr::get(moduleOp.getContext(), true));
+      if (allowSqmmaCarry) {
+        if (auto iterArgIdx = dotCanBeProperlyAsync(sqmma, loop)) {
+          properlyAsyncDots[sqmma] = *iterArgIdx;
+          continue;
+        }
+      }
+
+      auto wait = getOrCreateWaitAfter(sqmma);
+      (void)threadValuesThroughWait(wait, {sqmma.getResult()}, loop);
+    }
+
+    if (!properlyAsyncDots.empty() && carryApplied)
+      *carryApplied = true;
+    insertAsyncSqmmaWaitsInLoop(loop, properlyAsyncDots);
+    insertFinalWaitAfterLoop(loop, properlyAsyncDots);
+  }
+}
+
+void hoistAsyncCopiesBeforeSqmmaWaitInLoop(scf::ForOp loop) {
+#ifdef __TLE__
+  if (loopHasExplicitOrStaticWsSqmma(loop))
+    return;
+#endif // __TLE__
+  Block *body = loop.getBody();
+  if (body->getOps<triton::musa::SquadDotOp>().empty())
+    return;
+
+  // Determine whether any SquadDotOp stays in flight across the back-edge.
+  SmallVector<triton::musa::SquadDotOp, 4> inFlight;
+  for (Operation &op : body->without_terminator()) {
+    if (auto dot = dyn_cast<triton::musa::SquadDotOp>(op))
+      inFlight.push_back(dot);
+    else if (isa<triton::musa::SquadDotWaitOp>(op))
+      inFlight.clear();
+  }
+  bool carriesDots = !inFlight.empty();
+
+  SmallVector<triton::musa::SquadDotWaitOp, 4> waits;
+  for (auto wait : body->getOps<triton::musa::SquadDotWaitOp>())
+    waits.push_back(wait);
+
+  for (triton::musa::SquadDotWaitOp wait : waits) {
+    inFlight.clear();
+    bool unknownInFlight = carriesDots;
+    for (Operation &op : *body) {
+      if (&op == wait.getOperation())
+        break;
+      if (auto dot = dyn_cast<triton::musa::SquadDotOp>(op)) {
+        inFlight.push_back(dot);
+      } else if (isa<triton::musa::SquadDotWaitOp>(op)) {
+        inFlight.clear();
+        unknownInFlight = false;
+      }
+    }
+
+    SmallVector<SmemRef, 4> inFlightReads;
+    for (triton::musa::SquadDotOp dot : inFlight)
+      llvm::append_range(inFlightReads, getSqmmaDotReads(dot));
+
+    llvm::SmallDenseSet<Operation *, 32> movedSet;
+    SmallVector<Operation *, 32> moved;
+    SmallVector<SmemRef, 4> movedCopyDsts;
+    SmallVector<SmemRef, 4> stayedCopyDsts;
+    SmallVector<SmemRef, 4> stayedSmemReads;
+
+    auto operandsReadyWith = [&](Operation *op,
+                                 const llvm::SmallDenseSet<Operation *, 32> &ready) {
+      for (Value operand : op->getOperands()) {
+        Operation *def = operand.getDefiningOp();
+        if (!def)
+          continue;
+        Operation *inBody = body->findAncestorOpInBlock(*def);
+        if (!inBody)
+          continue;
+        if (inBody == wait.getOperation())
+          return false;
+        if (inBody->isBeforeInBlock(wait))
+          continue;
+        if (!ready.count(inBody))
+          return false;
+      }
+      return true;
+    };
+
+    for (Operation *op = wait->getNextNode();
+         op && !op->hasTrait<OpTrait::IsTerminator>(); op = op->getNextNode()) {
+      if (isHoistBarrierOp(op))
+        break;
+
+      // MUSA TME transaction groups (barrier_add_trans -> async_tme_copy* ->
+      // arrive_barrier_noret) must be hoisted atomically or left intact.
+      if (auto addTrans = dyn_cast<triton::musa::BarrierAddTransOp>(op)) {
+        Value barId = addTrans.getBarId();
+        llvm::SmallDenseSet<Operation *, 32> trialReady = movedSet;
+        SmallVector<Operation *, 16> trialOps;
+        SmallVector<SmemRef, 4> trialCopyDsts;
+        SmallVector<SmemRef, 4> trialLocalMovedDsts = movedCopyDsts;
+        SmallVector<SmemRef, 4> trialStayedReads = stayedSmemReads;
+        SmallVector<SmemRef, 4> trialStayedDsts = stayedCopyDsts;
+        Operation *groupEnd = nullptr;
+        bool groupValid = !unknownInFlight && operandsReadyWith(addTrans, trialReady);
+        if (groupValid) {
+          trialOps.push_back(addTrans);
+          trialReady.insert(addTrans);
+        }
+        for (Operation *cur = addTrans->getNextNode();
+             cur && !cur->hasTrait<OpTrait::IsTerminator>();
+             cur = cur->getNextNode()) {
+          if (isHoistBarrierOp(cur)) {
+            groupValid = false;
+            break;
+          }
+          if (auto arrive = dyn_cast<triton::musa::ArriveBarrierNoRetOp>(cur)) {
+            if (arrive.getBarId() != barId) {
+              groupValid = false;
+              break;
+            }
+            groupEnd = cur;
+            if (groupValid && operandsReadyWith(arrive, trialReady)) {
+              trialOps.push_back(arrive);
+              trialReady.insert(arrive);
+            } else {
+              groupValid = false;
+            }
+            break;
+          }
+          if (auto tmeCopy =
+                  dyn_cast<triton::musa::AsyncTMECopyGlobalToLocalOp>(cur)) {
+            SmemRef ref = getSmemRef(tmeCopy.getResult());
+            trialCopyDsts.push_back(ref);
+            if (groupValid && tmeCopy.getBarId() == barId &&
+                operandsReadyWith(tmeCopy, trialReady) &&
+                !aliasesAny(ref, inFlightReads) &&
+                !aliasesAny(ref, trialStayedReads) &&
+                !aliasesAny(ref, trialStayedDsts)) {
+              trialOps.push_back(tmeCopy);
+              trialReady.insert(tmeCopy);
+              trialLocalMovedDsts.push_back(ref);
+            } else {
+              groupValid = false;
+            }
+          } else if (auto localLoad = dyn_cast<ttg::LocalLoadOp>(cur)) {
+            SmemRef ref = getSmemRef(localLoad.getSrc());
+            if (groupValid && operandsReadyWith(localLoad, trialReady) &&
+                !aliasesAny(ref, trialStayedDsts) &&
+                !aliasesAny(ref, trialLocalMovedDsts)) {
+              trialOps.push_back(localLoad);
+              trialReady.insert(localLoad);
+            } else {
+              trialStayedReads.push_back(ref);
+            }
+          } else if (isMemoryEffectFree(cur)) {
+            if (groupValid && operandsReadyWith(cur, trialReady)) {
+              trialOps.push_back(cur);
+              trialReady.insert(cur);
+            }
+          } else if (auto loadOp = dyn_cast<tt::LoadOp>(cur)) {
+            if (groupValid && !loadOp.getIsVolatile() &&
+                operandsReadyWith(loadOp, trialReady)) {
+              trialOps.push_back(loadOp);
+              trialReady.insert(loadOp);
+            }
+          } else {
+            groupValid = false;
+            break;
+          }
+        }
+        if (groupValid && groupEnd && !trialCopyDsts.empty()) {
+          for (Operation *mOp : trialOps) {
+            moved.push_back(mOp);
+            movedSet.insert(mOp);
+          }
+          llvm::append_range(movedCopyDsts, trialCopyDsts);
+          stayedSmemReads = std::move(trialStayedReads);
+          op = groupEnd;
+          continue;
+        }
+        llvm::append_range(stayedCopyDsts, trialCopyDsts);
+        break;
+      }
+
+      if (isa<triton::musa::AsyncTMECopyGlobalToLocalOp,
+              triton::musa::ArriveBarrierNoRetOp>(op))
+        break;
+
+      bool movable = false;
+      if (auto copy = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(op)) {
+        SmemRef ref = getSmemRef(copy.getResult());
+        movable = !unknownInFlight && operandsReadyWith(op, movedSet) &&
+                  !aliasesAny(ref, inFlightReads) &&
+                  !aliasesAny(ref, stayedSmemReads) &&
+                  !aliasesAny(ref, stayedCopyDsts);
+        if (movable)
+          movedCopyDsts.push_back(ref);
+        else
+          stayedCopyDsts.push_back(ref);
+      } else if (auto load = dyn_cast<ttg::LocalLoadOp>(op)) {
+        SmemRef ref = getSmemRef(load.getSrc());
+        movable = operandsReadyWith(op, movedSet) &&
+                  !aliasesAny(ref, stayedCopyDsts) &&
+                  !aliasesAny(ref, movedCopyDsts);
+        if (!movable)
+          stayedSmemReads.push_back(ref);
+      } else if (auto loadOp = dyn_cast<tt::LoadOp>(op)) {
+        movable = !loadOp.getIsVolatile() && operandsReadyWith(op, movedSet);
+      } else if (isMemoryEffectFree(op) || isa<ttg::AsyncCommitGroupOp>(op)) {
+        movable = operandsReadyWith(op, movedSet);
+      } else {
+        break;
+      }
+
+      if (movable) {
+        moved.push_back(op);
+        movedSet.insert(op);
+      }
+    }
+
+    if (llvm::none_of(moved, [](Operation *op) {
+          return getCopyDestination(op) != nullptr;
+        }))
+      continue;
+    for (Operation *op : moved)
+      op->moveBefore(wait);
+  }
+}
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
+
 } // namespace
 
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+void pipelineSqmma(ModuleOp moduleOp, unsigned numStages, bool allowSqmmaCarry,
+                   bool *carryApplied) {
+  pipelineSqmmaImpl(moduleOp, numStages, allowSqmmaCarry, carryApplied);
+}
+
+void pipelineSqmma(ModuleOp moduleOp, unsigned numStages) {
+  pipelineSqmmaImpl(moduleOp, numStages, /*allowSqmmaCarry=*/true,
+                    /*carryApplied=*/nullptr);
+}
+
+void hoistAsyncCopiesBeforeSqmmaWait(ModuleOp moduleOp) {
+  SmallVector<scf::ForOp> loops;
+  moduleOp.walk([&](scf::ForOp forOp) { loops.push_back(forOp); });
+  for (scf::ForOp loop : loops)
+    hoistAsyncCopiesBeforeSqmmaWaitInLoop(loop);
+}
+#else
 void pipelineSqmma(ModuleOp moduleOp, unsigned numStages) {
 #ifdef __TLE__
   SmallVector<scf::ForOp> loops;
@@ -504,5 +900,6 @@ void pipelineSqmma(ModuleOp moduleOp, unsigned numStages) {
   }
 #endif // __TLE__
 }
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 
 } // namespace mlir::triton::musa::pipeline

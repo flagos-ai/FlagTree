@@ -903,8 +903,23 @@ class MUSAOptions:
     arch: Optional[str] = None
     instrumentation_mode: str = ""
     inplace_alias_pairs: str = ""
+    # flagtree pipeline enhance: per-kernel switches of the MUSA pipelining
+    # fixes (all gated at runtime by FLAGTREE_PIPELINE_ENHANCE).
+    pipeline_hoist_copy: bool = True
+    pipeline_index_prefetch: bool = True
+    pipeline_merge_loads: str = "all"
+    pipeline_wgmma_carry: bool = True
 
     def __post_init__(self):
+        if type(self.pipeline_hoist_copy) is not bool:
+            raise ValueError(f"pipeline_hoist_copy must be a bool, got {self.pipeline_hoist_copy!r}")
+        if type(self.pipeline_index_prefetch) is not bool:
+            raise ValueError(f"pipeline_index_prefetch must be a bool, got {self.pipeline_index_prefetch!r}")
+        if type(self.pipeline_wgmma_carry) is not bool:
+            raise ValueError(f"pipeline_wgmma_carry must be a bool, got {self.pipeline_wgmma_carry!r}")
+        if self.pipeline_merge_loads not in ("off", "all", "any"):
+            raise ValueError("pipeline_merge_loads must be 'off', 'all' or 'any', "
+                             f"got {self.pipeline_merge_loads!r}")
         default_libdir = Path(__file__).parent / "lib"
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
         if not extern_libs.get("libdevice", None):
@@ -930,6 +945,7 @@ class MUSAOptions:
         hash_dict["lld_tool_signature"] = _tool_version_signature(lld_path)
         hash_dict["llc_asm_tool_signature"] = _tool_version_signature(llc_asm_path or "")
         hash_dict["musa_k128_sqmma_opt_in_live"] = os.getenv("TRITON_MUSA_ENABLE_K128_SQMMA", "") == "1"
+        hash_dict["musa_pipeline_enhance_live"] = bool(knobs.musa.pipeline_enhance)
         if hash_dict["extern_libs"]:
             if extern_libs_hash is not None:
                 hash_dict["extern_libs"] = extern_libs_hash(hash_dict["extern_libs"])
@@ -1060,6 +1076,20 @@ class MUSABackend(BaseBackend):
         self.binary_ext = "mubin"
         self._device_descriptor_use_cache = {}
 
+    def set_env_option_defaults(self, options: dict) -> None:
+        enabled = bool(knobs.musa.pipeline_enhance)
+        options["pipeline_enhance"] = enabled
+        if not enabled:
+            options["pipeline_hoist_copy"] = False
+            options["pipeline_index_prefetch"] = True
+            options["pipeline_merge_loads"] = "off"
+            options["pipeline_wgmma_carry"] = True
+        else:
+            options.setdefault("pipeline_hoist_copy", True)
+            options.setdefault("pipeline_index_prefetch", True)
+            options.setdefault("pipeline_merge_loads", "all")
+            options.setdefault("pipeline_wgmma_carry", True)
+
     def parse_options(self, opts) -> Any:
         opts = dict(opts)
         if "k128_sqmma_opt_in" in opts:
@@ -1099,11 +1129,17 @@ class MUSABackend(BaseBackend):
             raise ValueError("fp8_downcast_burst4 currently requires MP31")
         if type(opts.get("lower_dead_tied_register_fences", False)) is not bool:
             raise ValueError("lower_dead_tied_register_fences must be a bool")
-        for name in ("mp31_vector_arithmetic", "canonicalize_lane_shuffles"):
-            if type(opts.get(name, False)) is not bool:
+        for name in ("mp31_vector_arithmetic", "canonicalize_lane_shuffles", "pipeline_hoist_copy",
+                     "pipeline_index_prefetch", "pipeline_wgmma_carry"):
+            if name in opts and opts[name] is not None and type(opts[name]) is not bool:
                 raise ValueError(f"{name} must be a bool")
+        for name in ("mp31_vector_arithmetic", "canonicalize_lane_shuffles"):
             if opts.get(name) and capability != 31:
                 raise ValueError(f"{name} requires MP31")
+        if "pipeline_merge_loads" in opts and opts["pipeline_merge_loads"] is not None:
+            if opts["pipeline_merge_loads"] not in ("off", "all", "any"):
+                raise ValueError("pipeline_merge_loads must be 'off', 'all' or 'any', "
+                                 f"got {opts['pipeline_merge_loads']!r}")
         # The bundled MTGPU llc currently only provides processors through
         # mp_32. Reject future numeric capabilities here rather than letting
         # instruction selection terminate the compiler process.
@@ -1230,6 +1266,33 @@ class MUSABackend(BaseBackend):
         return mod
 
     @staticmethod
+    def _add_assign_latencies(pm, opt):
+        """Run assign_latencies and optional duplicate-load merging."""
+        if knobs.musa.pipeline_enhance and hasattr(passes.ttgpuir, "add_merge_duplicate_loads"):
+            passes.ttgpuir.add_assign_latencies(pm, opt.num_stages, opt.pipeline_index_prefetch)
+            if opt.pipeline_merge_loads != "off":
+                passes.ttgpuir.add_merge_duplicate_loads(pm, opt.pipeline_merge_loads)
+        else:
+            passes.ttgpuir.add_assign_latencies(pm, opt.num_stages)
+
+    @staticmethod
+    def _add_pipeline(pm, opt, dump_enabled):
+        """Run MUSA loop lowering, expansion, SQMMA scheduling, and copy hoisting."""
+        if knobs.musa.pipeline_enhance and hasattr(passes.ttgpuir, "add_merge_duplicate_loads"):
+            mthreads.passes.ttgpuir.add_pipeline(
+                pm,
+                opt.num_stages,
+                dump_enabled,
+                opt.pipeline_index_prefetch,
+                opt.pipeline_merge_loads,
+                opt.pipeline_hoist_copy,
+                opt.pipeline_wgmma_carry,
+                True,
+            )
+        else:
+            mthreads.passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled)
+
+    @staticmethod
     def make_ttgir(mod, metadata, opt, arch, capability):
         if opt.maxnreg is not None:
             mod.set_attr("ttg.maxnreg", ir.builder(mod.context).get_int32_attr(opt.maxnreg))
@@ -1292,9 +1355,9 @@ class MUSABackend(BaseBackend):
             passes.common.add_canonicalizer(pm)
             mthreads.passes.ttgpuir.add_optimize_accumulator_init(pm)
             passes.ttgpuir.add_combine_tensor_select_and_if(pm)
-            passes.ttgpuir.add_assign_latencies(pm, opt.num_stages)
+            MUSABackend._add_assign_latencies(pm, opt)
             passes.ttgpuir.add_schedule_loops(pm)
-            mthreads.passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled)
+            MUSABackend._add_pipeline(pm, opt, dump_enabled)
         else:
             passes.ttgpuir.add_fuse_nested_loops(pm)
             passes.common.add_canonicalizer(pm)
@@ -1333,6 +1396,9 @@ class MUSABackend(BaseBackend):
         if hasattr(mthreads.passes.ttgpuir, "add_tle_finalize_explicit_layouts"):
             mthreads.passes.ttgpuir.add_tle_finalize_explicit_layouts(pm)
         pm.run(mod, "make_ttgir")
+        metadata["pipeline_wgmma_carry_applied"] = bool(
+            mod.get_operation().get_bool_attr("flagtree.pipeline_wgmma_carry")
+        )
         metadata["uses_sqmma"] = _module_uses_sqmma(mod)
         metadata["tle_remote_buffer_bindings"] = mod.get_operation().get_str_attr("tle.remote_buffer_bindings") or ""
         # launch_cooperative_grid may be toggled during frontend mesh/barrier

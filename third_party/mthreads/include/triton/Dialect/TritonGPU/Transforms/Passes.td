@@ -36,9 +36,30 @@ def TritonGPUAssignLatencies : Pass<"tritongpu-assign-latencies", "mlir::ModuleO
 
   let options = [
     Option<"numStages", "num-stages", "int32_t", /*default*/"3",
-           "number of pipeline stages">
+           "number of pipeline stages">,
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+    Option<"prefetchIndexLoads", "prefetch-index-loads", "bool", /*default*/"true",
+           "prefetch indirect index loads together with the data loads">
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
   ];
 }
+
+#ifdef __FLAGTREE_PIPELINE_ENHANCE__
+def TritonGPUMergeDuplicateLoads : Pass<"tritongpu-merge-duplicate-loads", "mlir::ModuleOp"> {
+  let summary = "merge duplicate loads that differ only in layout before pipelining";
+
+  let description = [{
+    RemoveLayoutConversions re-materializes cheap loads in every layout they are
+    used with; this pass merges the copies back into one load plus layout
+    conversions after latencies are assigned.
+  }];
+
+  let options = [
+    Option<"mode", "mode", "std::string", /*default*/"\"all\"",
+           "which groups to merge: \"all\" (every copy pipelined) or \"any\" (at least one pipelined)">
+  ];
+}
+#endif // __FLAGTREE_PIPELINE_ENHANCE__
 
 def TritonGPUScheduleLoops : Pass<"tritongpu-schedule-loops", "mlir::ModuleOp"> {
   let summary = "software pipeline loop scheduling";

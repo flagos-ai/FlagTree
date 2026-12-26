@@ -676,6 +676,11 @@ class musa_knobs(base_knobs):
     enable_llc_opt: env_bool = env_bool("TRITON_MUSA_ENABLE_LLC_OPT")
     enable_fp8_burst2: env_bool = env_bool("TRITON_MUSA_ENABLE_FP8_BURST2")
     enable_llvm_compat: env_bool = env_bool("TRITON_MUSA_ENABLE_LLVM_COMPAT", True)
+    # flagtree pipeline enhance: toggles the MUSA TTGIR pipelining fixes
+    # (index-prefetch control, duplicate-load merging, SQMMA copy hoisting,
+    # and SQMMA carry control). Setting 0 restores the upstream MUSA TTGIR
+    # pipelining whatever a kernel passes.
+    pipeline_enhance: env_bool = env_bool("FLAGTREE_PIPELINE_ENHANCE", True)  # flagtree pipeline enhance
     dump_llir: env_bool = env_bool("TRITON_MUSA_DUMP_LLIR")
     dump_muasm: env_bool = env_bool("TRITON_MUSA_DUMP_MUASM")
     dump_toolchain_log: env_bool = env_bool("TRITON_MUSA_DUMP_TOOLCHAIN_LOG")
