@@ -2703,6 +2703,15 @@ struct XPUGM2LMOpConversion
     // A per-element predicate is incompatible with every block DMA below.
     if (predMask)
       offsetState = OffsetState::Unknown;
+    // With an unknown row pitch, a logical boundary need not be a
+    // multiple of rowLen in GM. Rounding a padded row start down (e.g.
+    // 256 to 235 for 47 columns) reads the wrong row. Keep the original
+    // addresses for packets that can straddle such a boundary.
+    if (offsetState == OffsetState::LocallyContinuous &&
+        op.getRowStride() == -1 && op.getRowLen() % numElems != 0) {
+      offsetState = OffsetState::Unknown;
+      fixedStride = INT32_MIN;
+    }
     if (offsetState == OffsetState::Unknown) {
       /*  Small Col Size Opt Mask(14 < 16)
 
@@ -2715,30 +2724,49 @@ struct XPUGM2LMOpConversion
               T T T T T T T F
       */
       SmallVector<bool> maskLists;
-      if (predMask) {
-        // Per-element masked load. Each lane gets its own DMA whose address is
-        // clamped to llGMPtrs[0] for masked-off lanes and whose length stays
-        // the full element size: a zero-length descriptor is only safe when
-        // the DMA engine ignores its address field (dma_excp_mask=1), which
-        // not all runtime stacks guarantee. The clamped full-length copy may
-        // overwrite a masked-off lane's LM slot with GM[0] data; consumers
-        // that need the `other` prefill must re-apply the mask downstream.
-        readBytes = elemBytes;
-        for (size_t i = 0; i < llGMPtrs.size(); ++i) {
-          Value laneMask = i < llMasks.size() ? llMasks[i] : llMasks[0];
-          Value base = select(laneMask, llGMPtrs[i], llGMPtrs[0]);
-          Value dstPtr = bitcast(llLMPtrs[i], ptr_ty(ctx, 0));
-          Value srcPtr = bitcast(base, ptr_ty(ctx, 1));
-          createGM2LMOp(rewriter, ctx, loc, srcPtr, dstPtr, offsetBytes,
-                        readBytes);
+      // Replacing a masked address with lane zero still overwrites the
+      // prefilled LM slot. Guard the transfer itself using the original
+      // predicate, even if this core owns just one element.
+      // A column suffix (or predicate) can be shared by several rows.
+      // Reuse it only when both layouts cover the entire last dimension
+      // on this core. A divisor of the pointer count alone proves nothing.
+      auto expandColumns = [&](SmallVectorImpl<Value> &values) {
+        if (values.size() == 1 || values.size() == llGMPtrs.size())
+          return true;
+        auto address = dyn_cast<RankedTensorType>(ptrTy);
+        auto control = dyn_cast<RankedTensorType>(op.getLen().getType());
+        if (!address || !control || !address.hasStaticShape() ||
+            !control.hasStaticShape() || address.getRank() != 2 ||
+            control.getRank() != 2 || control.getDimSize(0) != 1 ||
+            address.getDimSize(1) != control.getDimSize(1) || values.empty() ||
+            values.size() != size_t(control.getDimSize(1)))
+          return false;
+        for (auto ty : {address, control}) {
+          auto layout = dyn_cast_or_null<triton::xpu::ClusterLayoutAttr>(
+              ty.getEncoding());
+          if (!layout || layout.getSizePerCore().back() != values.size() ||
+              layout.getCoresPerGroup().back() != 1 ||
+              layout.getGroupsPerCluster().back() != 1)
+            return false;
         }
-        if (!async)
-          createMfenceLMOp(rewriter, loc);
-        resultStruct = packLLElements(loc, typeConverter, llLMPtrs, rewriter,
-                                      llvmResultStructTy);
-        rewriter.replaceOp(op, {resultStruct});
-        return success();
-      }
+        size_t cols = values.size();
+        if (llGMPtrs.size() % cols || llLMPtrs.size() < llGMPtrs.size())
+          return false;
+        // A block transfer would consume only the first row's suffix.
+        fixedStride = INT32_MIN;
+        values.reserve(llGMPtrs.size());
+        for (size_t i = cols; i < llGMPtrs.size(); ++i)
+          values.push_back(values[i % cols]);
+        return true;
+      };
+      if (predMask && !expandColumns(llMasks))
+        return rewriter.notifyMatchFailure(
+            op, "DMA predicate/pointer arity mismatch");
+      if (mask && !expandColumns(llLens))
+        return rewriter.notifyMatchFailure(op,
+                                           "DMA length/pointer arity mismatch");
+      if (predMask)
+        fixedStride = INT32_MIN;
       if (coreDealMultiRows) {
         auto shape = cast<RankedTensorType>(ptrTy).getShape();
         auto tensorRowSize =
@@ -2772,33 +2800,26 @@ struct XPUGM2LMOpConversion
         offsetBytes = add(offsetBytes, i32_val(byteOffset));
       } else {
         // Unknown
-        readBytes = elemBytes;
         for (size_t i = 0; i < llGMPtrs.size(); ++i) {
-          //  Protect Ptr Boundary Condition
-          Value base;
-          if (coreDealMultiRows) {
-            base = mask ? select(int_val(1, maskLists[i]), llGMPtrs[i],
-                                 llGMPtrs[0])
-                        : llGMPtrs[i];
-          } else {
-            if (mask) { // Has Mask
-              if (llLens[0].getType().isInteger(32)) {
-                base = select(icmp_slt(i32_val(i), llLens[0]), llGMPtrs[i],
-                              llGMPtrs[0]);
-              } else if (llLens[0].getType().isInteger(64)) {
-                base = select(icmp_slt(i64_val(i), llLens[0]), llGMPtrs[i],
-                              llGMPtrs[0]);
-              } else {
-                llvm_unreachable("Unsupported Mask Int Type");
-              }
-            } else {
-              base = llGMPtrs[i];
-            }
+          Value active;
+          if (predMask) {
+            active = llMasks[llMasks.size() == 1 ? 0 : i];
+          } else if (mask) {
+            // A scalar counts remaining elements from the packet head.
+            // Tensor suffixes already subtract each lane's logical index.
+            if (llLens.size() == 1)
+              active = icmp_slt(int_val(lenElemBit, i), llLens.front());
+            else
+              active = icmp_sgt(llLens[i], int_val(lenElemBit, 0));
+            if (coreDealMultiRows && i < maskLists.size() && !maskLists[i])
+              continue;
           }
           Value dstPtr = bitcast(llLMPtrs[i], ptr_ty(ctx, 0));
-          Value srcPtr = bitcast(base, ptr_ty(ctx, 1));
-          createGuardedGM2LMOp(rewriter, ctx, loc, srcPtr, dstPtr, offsetBytes,
-                               readBytes);
+          Value srcPtr = bitcast(llGMPtrs[i], ptr_ty(ctx, 1));
+          emitGuardedDma(rewriter, loc, active, [&] {
+            createGM2LMOp(rewriter, ctx, loc, srcPtr, dstPtr, offsetBytes,
+                          elemBytes);
+          });
         }
         // Fence once after issuing all per-element DMAs. A per-iteration fence
         // would serialize every element's DMA; a single trailing fence still
