@@ -16,6 +16,7 @@ import triton
 import inspect
 import triton.language as tl
 import triton.experimental.tle.language as tle
+from triton.experimental.tle.language.gpu import semantic as tle_semantic
 #import triton.experimental.tle.mega as tlem
 from triton._filecheck import run_parser
 from triton.backends.compiler import GPUTarget
@@ -887,7 +888,8 @@ class TestCachePolicyFrontend:
 @builtin
 def _legacy_tma_shape_copy(desc, buffer, _semantic=None):
     zero = _semantic.to_tensor(0).handle
-    _semantic.builder.create_tma_copy(desc.handle, buffer.handle, [zero, zero], None, -1, [16, 16])
+    memdesc = tle_semantic.get_memdesc(buffer, _semantic)
+    _semantic.builder.create_tma_copy(desc.handle, memdesc, [zero, zero], None, -1, [16, 16])
 
 
 @triton.jit
