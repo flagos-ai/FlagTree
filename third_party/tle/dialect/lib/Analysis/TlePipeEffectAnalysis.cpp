@@ -113,6 +113,9 @@ Value stripConvertLayouts(Value value) {
 }
 
 std::optional<LocalStoreTarget> getLocalStoreTarget(Operation *op) {
+  if (auto extractStore = dyn_cast<ExtractTileStoreOp>(op))
+    return LocalStoreTarget{extractStore.getDst(),
+                            extractStore.getSrc().getType()};
   if (auto localStore = dyn_cast<ttg::LocalStoreOp>(op))
     return LocalStoreTarget{localStore.getDst(), localStore.getSrc().getType()};
 
@@ -198,7 +201,7 @@ bool canInterleaveBeforePipeMetadataOp(Operation *op) {
       return true;
     return isNonSharedPointer(store.getPtr());
   }
-  if (isa<ttg::LocalStoreOp>(op))
+  if (isa<ttg::LocalStoreOp, ExtractTileStoreOp>(op))
     return true;
   return false;
 }
