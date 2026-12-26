@@ -5220,7 +5220,6 @@ struct XPUTLELocalPtrOpConversion
     // cannot stand in for -- it arrives through $loopIndex.
     (void)indices;
     (void)rank;
-    auto basePtrTy = LLVM::LLVMPointerType::get(ctx, 0);
     // One pointer per VECTOR slot once tritonxpu-vectorize retyped this op (see
     // makeVectorTLELocalPtr): a slot is W buffer elements wide, which is not
     // the register width when the registers are f32 over a bf16 buffer.
@@ -5237,7 +5236,7 @@ struct XPUTLELocalPtrOpConversion
     for (unsigned i = 0; i < numElems; ++i) {
       // `slotTy` fixes the width of one step, `tleSlotIndex` which step this
       // core and tile iteration takes; both are in slot units.
-      Value ptr = gep(basePtrTy, slotTy, lmBase,
+      Value ptr = gep(lmPtrTy, slotTy, lmBase,
                       tleSlotIndex(loc, op, adaptor.getLoopIndex(), numElems, i,
                                    rewriter, ptrBcastCols));
       resultPtrs.push_back(ptr);
