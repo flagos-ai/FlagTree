@@ -1,4 +1,4 @@
-from triton.backends.compiler import BaseBackend, DotCap, DotSupport, GPUTarget, Language
+from triton.backends.compiler import BaseBackend, DotCap, DotSupport, GPUTarget, Language, ReplaceLowering  # flagtree pipeline enhance
 from triton.backends.mthreads._musa_arch import musa_capability_from_arch, normalize_musa_arch
 from triton._C.libtriton import ir, passes, mthreads
 try:
@@ -11,7 +11,7 @@ from triton import knobs
 from triton.runtime._distributed import DistributedRtContext
 from triton.runtime.errors import OutOfResources, PTXASError
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from pathlib import Path
 import ast
 import functools
@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import shlex
+import struct
 import subprocess
 import tempfile
 
@@ -839,6 +840,126 @@ def _llc_extra_options(metadata: Dict[str, object], options: "MUSAOptions", capa
     return opts
 
 
+def _decode_msgpack_value(buf: bytes, pos: int) -> Tuple[Any, int]:
+    """Minimal dependency-free MsgPack decoder for MTGPU ELF `.note` metadata."""
+    b = buf[pos]
+    pos += 1
+    if b <= 0x7F:
+        return b, pos
+    if b >= 0xE0:
+        return b - 256, pos
+    if 0x80 <= b <= 0x8F:
+        n = b & 0x0F
+        d = {}
+        for _ in range(n):
+            k, pos = _decode_msgpack_value(buf, pos)
+            v, pos = _decode_msgpack_value(buf, pos)
+            d[k] = v
+        return d, pos
+    if 0x90 <= b <= 0x9F:
+        n = b & 0x0F
+        arr = []
+        for _ in range(n):
+            v, pos = _decode_msgpack_value(buf, pos)
+            arr.append(v)
+        return arr, pos
+    if 0xA0 <= b <= 0xBF:
+        n = b & 0x1F
+        return buf[pos:pos + n].decode("utf-8", "replace"), pos + n
+    if b == 0xC0:
+        return None, pos
+    if b == 0xC2:
+        return False, pos
+    if b == 0xC3:
+        return True, pos
+    if b in (0xC4, 0xC5, 0xC6):
+        fmt = {0xC4: ">B", 0xC5: ">H", 0xC6: ">I"}[b]
+        sz = struct.calcsize(fmt)
+        n = struct.unpack_from(fmt, buf, pos)[0]
+        pos += sz
+        return buf[pos:pos + n], pos + n
+    if b == 0xCA:
+        return struct.unpack_from(">f", buf, pos)[0], pos + 4
+    if b == 0xCB:
+        return struct.unpack_from(">d", buf, pos)[0], pos + 8
+    if b in (0xCC, 0xCD, 0xCE, 0xCF, 0xD0, 0xD1, 0xD2, 0xD3):
+        fmt = {
+            0xCC: ">B",
+            0xCD: ">H",
+            0xCE: ">I",
+            0xCF: ">Q",
+            0xD0: ">b",
+            0xD1: ">h",
+            0xD2: ">i",
+            0xD3: ">q",
+        }[b]
+        return struct.unpack_from(fmt, buf, pos)[0], pos + struct.calcsize(fmt)
+    if b in (0xD9, 0xDA, 0xDB):
+        fmt = {0xD9: ">B", 0xDA: ">H", 0xDB: ">I"}[b]
+        sz = struct.calcsize(fmt)
+        n = struct.unpack_from(fmt, buf, pos)[0]
+        pos += sz
+        return buf[pos:pos + n].decode("utf-8", "replace"), pos + n
+    if b in (0xDC, 0xDD):
+        fmt = ">H" if b == 0xDC else ">I"
+        n = struct.unpack_from(fmt, buf, pos)[0]
+        pos += struct.calcsize(fmt)
+        arr = []
+        for _ in range(n):
+            v, pos = _decode_msgpack_value(buf, pos)
+            arr.append(v)
+        return arr, pos
+    if b in (0xDE, 0xDF):
+        fmt = ">H" if b == 0xDE else ">I"
+        n = struct.unpack_from(fmt, buf, pos)[0]
+        pos += struct.calcsize(fmt)
+        d = {}
+        for _ in range(n):
+            k, pos = _decode_msgpack_value(buf, pos)
+            v, pos = _decode_msgpack_value(buf, pos)
+            d[k] = v
+        return d, pos
+    raise ValueError(f"Unsupported MsgPack marker: 0x{b:02x}")
+
+
+def _mubin_private_memory_bytes(mubin_bytes: bytes) -> int:
+    """Return total per-thread `.private_memory_size` bytes from an ELF64 MTGPU `.note`."""
+    try:
+        if len(mubin_bytes) < 64 or mubin_bytes[:4] != b"\x7fELF":
+            return 0
+        if mubin_bytes[4] != 2 or mubin_bytes[5] != 1:  # ELF64 little-endian
+            return 0
+        e_shoff = struct.unpack_from("<Q", mubin_bytes, 40)[0]
+        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", mubin_bytes, 58)
+        if e_shoff == 0 or e_shnum == 0 or e_shstrndx >= e_shnum:
+            return 0
+        shstr_off = struct.unpack_from("<Q", mubin_bytes, e_shoff + e_shstrndx * e_shentsize + 24)[0]
+        for i in range(e_shnum):
+            off = e_shoff + i * e_shentsize
+            sh_name, _, _, _, sh_offset, sh_size = struct.unpack_from("<IIQQQQ", mubin_bytes, off)
+            end = mubin_bytes.index(b"\x00", shstr_off + sh_name)
+            if mubin_bytes[shstr_off + sh_name:end] != b".note":
+                continue
+            note = mubin_bytes[sh_offset:sh_offset + sh_size]
+            cursor = 0
+            while cursor + 12 <= len(note):
+                namesz, descsz, _ = struct.unpack_from("<III", note, cursor)
+                name_start = cursor + 12
+                name_bytes = note[name_start:name_start + namesz].rstrip(b"\x00")
+                desc_start = name_start + ((namesz + 3) & ~3)
+                desc_end = desc_start + descsz
+                cursor = desc_start + ((descsz + 3) & ~3)
+                if name_bytes != b"MTGPU" or desc_end > len(note):
+                    continue
+                obj, _ = _decode_msgpack_value(note[desc_start:desc_end], 0)
+                if isinstance(obj, dict):
+                    kernels = obj.get("mtgpu.kernels") or []
+                    return sum(int(k.get(".private_memory_size", 0) or 0) for k in kernels if isinstance(k, dict))
+    except Exception:
+        return 0
+    return 0
+
+
 def _llc_opt_level(options: "MUSAOptions") -> str:
     """Return the effective llc pass-manager optimization level."""
     level = "-O2"
@@ -1635,11 +1756,105 @@ class MUSABackend(BaseBackend):
 
             metadata["name"] = kernel_name
             result = mubin_file.read_bytes()
+            metadata["mubin_private_memory_bytes"] = _mubin_private_memory_bytes(result)
             keep_artifacts = False
             return result
         finally:
             if not keep_artifacts:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # begin flagtree pipeline enhance
+    def _make_mubin_with_carry_guard(self, src, metadata, options, arch, capability, source_ir):
+        """Assemble, and revert SQMMA carry when it causes MTGPU RA failure or extra spills.
+
+        Keeping the SQMMA accumulator in flight across loop iterations can raise
+        register pressure on large tiles, either triggering a recoverable MTGPU
+        RA failure (`PTXASError`) or spilling per-thread registers to local stack
+        (`.private_memory_size` in the MTGPU ELF `.note`). When carry was
+        applied (`pipeline_wgmma_carry_applied`), retry lowering once with
+        `pipeline_wgmma_carry=False` and replace the lowering via
+        `ReplaceLowering` if the retry recovers from RA failure or spills less.
+        """
+        can_retry = (
+            bool(knobs.musa.pipeline_enhance)
+            and bool(metadata.get("pipeline_wgmma_carry_applied"))
+            and "ttir" in source_ir
+            and not metadata.get("ir_override")
+            and not knobs.compilation.override
+            and not knobs.compilation.use_ir_loc
+            and not knobs.musa.replace_llir
+            and not knobs.musa.replace_mubin
+        )
+
+        def _probe_without_carry():
+            probe_options = dataclass_replace(options, pipeline_wgmma_carry=False)
+            probe_metadata = dict(metadata)
+            context = ir.context()
+            ir.load_dialects(context)
+            self.load_dialects(context)
+
+            def parse_module(text, suffix):
+                with tempfile.NamedTemporaryFile(mode="w", suffix=suffix, delete=False) as f:
+                    f.write(text)
+                    path = f.name
+                try:
+                    mod = ir.parse_mlir_module(path, context)
+                    mod.context = context
+                    return mod
+                finally:
+                    os.remove(path)
+
+            mod = self.make_ttgir(
+                parse_module(source_ir["ttir"], ".ttir"),
+                probe_metadata,
+                probe_options,
+                arch,
+                capability,
+            )
+            ttgir = str(mod)
+            llir = self.make_llir(mod, probe_metadata, probe_options, arch)
+            probe_mubin = self.make_mubin(llir, probe_metadata, probe_options, arch)
+            probe_metadata.update(probe_options.__dict__)
+            products = {
+                "ttgir": parse_module(ttgir, ".ttgir"),
+                "llir": llir,
+                "mubin": probe_mubin,
+            }
+            return products, probe_metadata
+
+        try:
+            mubin = self.make_mubin(src, metadata, options, arch)
+        except PTXASError as orig_err:
+            if not can_retry:
+                raise
+            try:
+                products, probe_metadata = _probe_without_carry()
+            except Exception:
+                raise orig_err
+            raise ReplaceLowering(
+                products,
+                probe_metadata,
+                "wgmma carry failed MTGPU register allocation; recovered without carry",
+            )
+
+        spills = int(metadata.get("mubin_private_memory_bytes", 0) or 0)
+        if not can_retry or spills == 0:
+            return mubin
+
+        try:
+            products, probe_metadata = _probe_without_carry()
+        except PTXASError:
+            return mubin
+        probe_spills = int(probe_metadata.get("mubin_private_memory_bytes", 0) or 0)
+        if probe_spills < spills:
+            raise ReplaceLowering(
+                products,
+                probe_metadata,
+                f"wgmma carry spills {spills} private bytes, {probe_spills} without it",
+            )
+        return mubin
+
+    # end flagtree pipeline enhance
 
     def add_stages(self, stages, options, language):
         arch = options.arch
@@ -1651,6 +1866,23 @@ class MUSABackend(BaseBackend):
             raise RuntimeError("MUSA backend does not support GLUON yet")
         stages["llir"] = lambda src, metadata: self.make_llir(src, metadata, options, arch)
         stages["mubin"] = lambda src, metadata: self.make_mubin(src, metadata, options, arch)
+        # begin flagtree pipeline enhance: retain TTIR so the carry guard can
+        # lower the kernel once more with pipeline_wgmma_carry=False on spill
+        # or recoverable MTGPU register-allocation failure.
+        source_ir = {}
+        if language == Language.TRITON:
+            make_ttgir = stages["ttgir"]
+
+            def make_ttgir_keeping_ttir(src, metadata):
+                if knobs.musa.pipeline_enhance and options.pipeline_wgmma_carry:
+                    source_ir["ttir"] = str(src)
+                return make_ttgir(src, metadata)
+
+            stages["ttgir"] = make_ttgir_keeping_ttir
+        stages["mubin"] = lambda src, metadata: self._make_mubin_with_carry_guard(
+            src, metadata, options, arch, capability, source_ir
+        )
+        # end flagtree pipeline enhance
         if knobs.runtime.add_stages_inspection_hook is not None:
             knobs.runtime.add_stages_inspection_hook(self, stages, options, language, arch)
 

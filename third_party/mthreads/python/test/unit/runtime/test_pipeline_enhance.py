@@ -571,3 +571,140 @@ def test_pipeline_enhance_rollback_and_live_scope_invalidation(device):
     )
     assert comp_on.asm["ttgir"] != comp_off.asm["ttgir"]
     assert comp_off.asm["ttgir"] == comp_off_override.asm["ttgir"]
+
+
+def test_mubin_private_memory_bytes_parser():
+    """Pure-Python MTGPU ELF64 `.note` MsgPack parser extracts `.private_memory_size`."""
+    import struct
+    from triton.backends.mthreads.compiler import _mubin_private_memory_bytes
+
+    # Non-ELF / truncated bytes gracefully return 0.
+    assert _mubin_private_memory_bytes(b"") == 0
+    assert _mubin_private_memory_bytes(b"not-an-elf") == 0
+
+    # Construct a minimal ELF64 little-endian image with `.shstrtab` and `.note`
+    # containing an MTGPU MsgPack payload: {"mtgpu.kernels": [{".private_memory_size": 384}]}.
+    def _mp_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return bytes([0xA0 | len(b)]) + b
+
+    payload = (
+        bytes([0x81])  # fixmap(1)
+        + _mp_str("mtgpu.kernels")
+        + bytes([0x91])  # fixarray(1)
+        + bytes([0x81])  # fixmap(1)
+        + _mp_str(".private_memory_size")
+        + bytes([0xCD]) + struct.pack(">H", 384)
+    )
+    name = b"MTGPU\x00"
+    note_bytes = (
+        struct.pack("<III", len(name), len(payload), 0x40)
+        + name
+        + b"\x00" * ((4 - len(name) % 4) % 4)
+        + payload
+        + b"\x00" * ((4 - len(payload) % 4) % 4)
+    )
+    shstrtab = b"\x00.shstrtab\x00.note\x00"
+    ehdr_size = 64
+    shstr_off = ehdr_size
+    note_off = shstr_off + len(shstrtab)
+    shoff = (note_off + len(note_bytes) + 7) & ~7
+    pad = b"\x00" * (shoff - (note_off + len(note_bytes)))
+
+    ehdr = bytearray(64)
+    ehdr[0:4] = b"\x7fELF"
+    ehdr[4] = 2  # ELFCLASS64
+    ehdr[5] = 1  # ELFDATA2LSB
+    struct.pack_into("<Q", ehdr, 40, shoff)
+    struct.pack_into("<HHH", ehdr, 58, 64, 3, 1)  # shentsize=64, shnum=3, shstrndx=1
+
+    sh_null = b"\x00" * 64
+    sh_str = struct.pack("<IIQQQQIIQQ", 1, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0)
+    sh_note = struct.pack("<IIQQQQIIQQ", 11, 7, 0, 0, note_off, len(note_bytes), 0, 0, 4, 0)
+    elf = bytes(ehdr) + shstrtab + note_bytes + pad + sh_null + sh_str + sh_note
+    assert _mubin_private_memory_bytes(elf) == 384
+
+
+def test_carry_guard_reverts_on_spills_and_ra_failure(device, monkeypatch):
+    """Carry guard retries once with pipeline_wgmma_carry=False on spills or PTXASError."""
+    _require_musa(device)
+    from triton.backends.mthreads.compiler import MUSABackend
+    from triton.runtime.errors import PTXASError
+
+    torch.manual_seed(0)
+    M, N, K = 256, 256, 512
+    a = torch.randn((M, K), device="musa", dtype=torch.bfloat16) * 0.2
+    b = torch.randn((K, N), device="musa", dtype=torch.bfloat16) * 0.2
+    ref = (a.cpu().double() @ b.cpu().double()).float()
+
+    real_make_mubin = MUSABackend.make_mubin
+
+    # Case 1: Simulated extra spills with carry=True -> guard replaces with carry=False.
+    calls = []
+
+    def _spilling_make_mubin(src, metadata, opt, arch):
+        calls.append(opt.pipeline_wgmma_carry)
+        res = real_make_mubin(src, metadata, opt, arch)
+        metadata["mubin_private_memory_bytes"] = 256 if opt.pipeline_wgmma_carry else 0
+        return res
+
+    def _clear_jit_cache():
+        for attr in ("device_caches", "cache"):
+            obj = getattr(_plain_sqmma_gemm, attr, None)
+            if isinstance(obj, dict):
+                obj.clear()
+
+    monkeypatch.setattr(MUSABackend, "make_mubin", staticmethod(_spilling_make_mubin))
+    _clear_jit_cache()
+    with triton.knobs.musa.scope(), triton.knobs.cache.scope():
+        import tempfile
+        with tempfile.TemporaryDirectory() as cdir:
+            triton.knobs.cache.dir = cdir
+            triton.knobs.musa.pipeline_enhance = True
+            c = torch.empty((M, N), device="musa", dtype=torch.bfloat16)
+            comp = _plain_sqmma_gemm[(4,)](
+                a, b, c, M, N, K,
+                a.stride(0), a.stride(1), b.stride(0), b.stride(1),
+                c.stride(0), c.stride(1),
+                BM=128, BN=128, BK=32, num_warps=4, num_stages=3,
+                pipeline_wgmma_carry=True,
+            )
+            torch.musa.synchronize()
+    assert calls == [True, False]
+    assert comp.metadata.pipeline_wgmma_carry is False
+    assert comp.metadata.pipeline_wgmma_carry_applied is False
+    assert comp.metadata.mubin_private_memory_bytes == 0
+    assert "sqmma_wait" in _extract_for_body(comp.asm["ttgir"])
+    assert torch.allclose(c.cpu().float(), ref, atol=5e-2, rtol=2e-2)
+
+    # Case 2: Simulated MTGPU RA failure (PTXASError) with carry=True -> recovers with carry=False.
+    ra_calls = []
+
+    def _ra_fail_make_mubin(src, metadata, opt, arch):
+        ra_calls.append(opt.pipeline_wgmma_carry)
+        if opt.pipeline_wgmma_carry:
+            raise PTXASError("simulated MTGPU RA failure with carry")
+        return real_make_mubin(src, metadata, opt, arch)
+
+    monkeypatch.setattr(MUSABackend, "make_mubin", staticmethod(_ra_fail_make_mubin))
+    _clear_jit_cache()
+    with triton.knobs.musa.scope(), triton.knobs.cache.scope():
+        import tempfile
+        with tempfile.TemporaryDirectory() as cdir:
+            triton.knobs.cache.dir = cdir
+            triton.knobs.musa.pipeline_enhance = True
+            c2 = torch.empty((M, N), device="musa", dtype=torch.bfloat16)
+            comp2 = _plain_sqmma_gemm[(4,)](
+                a, b, c2, M, N, K,
+                a.stride(0), a.stride(1), b.stride(0), b.stride(1),
+                c2.stride(0), c2.stride(1),
+                BM=128, BN=128, BK=32, num_warps=4, num_stages=3,
+                pipeline_wgmma_carry=True,
+            )
+            torch.musa.synchronize()
+    assert ra_calls == [True, False]
+    assert comp2.metadata.pipeline_wgmma_carry is False
+    assert comp2.metadata.pipeline_wgmma_carry_applied is False
+    assert isinstance(comp2.metadata.mubin_private_memory_bytes, int)
+    assert torch.allclose(c2.cpu().float(), ref, atol=5e-2, rtol=2e-2)
+    _clear_jit_cache()
