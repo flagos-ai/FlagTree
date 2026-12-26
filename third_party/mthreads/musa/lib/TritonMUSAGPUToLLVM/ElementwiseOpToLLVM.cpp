@@ -8,6 +8,9 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 #include <algorithm>
+#ifdef __FLAGTREE_RLC_ENHANCE__
+#include <optional>
+#endif // __FLAGTREE_RLC_ENHANCE__
 #include <type_traits>
 
 using namespace mlir;
@@ -563,6 +566,38 @@ struct FDivOpConversion
   }
 };
 
+#ifdef __FLAGTREE_RLC_ENHANCE__
+// Emit one vector cast for a per-thread i32 -> f32 group. MUSA lowering
+// supports 2- and 4-wide casts; grouping keeps the whole per-thread slice in a
+// single vector instruction instead of scalarizing it.
+template <typename CastOp, typename SourceOp>
+static std::optional<SmallVector<Value>>
+lowerIntToFpVector(SourceOp op, const LLVMTypeConverter *typeConverter,
+                   ConversionPatternRewriter &rewriter, Type elemTy,
+                   MultipleOperandsRange operands, Location loc) {
+  Type inElemTy = getElementType(op.getIn());
+  Type outElemTy = getElementType(op.getOut());
+  int64_t width = operands.size();
+  if (!inElemTy.isInteger(32) || !outElemTy.isF32() ||
+      (width != 2 && width != 4))
+    return std::nullopt;
+
+  TritonLLVMOpBuilder b(loc, rewriter);
+  Type inputVectorType = vec_ty(typeConverter->convertType(inElemTy), width);
+  Type outputVectorType = vec_ty(elemTy, width);
+  Value inputVector = b.undef(inputVectorType);
+  for (int64_t i = 0; i < width; ++i)
+    inputVector = b.insert_element(inputVectorType, inputVector, operands[i][0],
+                                   b.i32_val(i));
+  Value outputVector =
+      CastOp::create(rewriter, loc, outputVectorType, inputVector);
+  SmallVector<Value> outputs;
+  for (int64_t i = 0; i < width; ++i)
+    outputs.push_back(b.extract_element(elemTy, outputVector, b.i32_val(i)));
+  return outputs;
+}
+#endif // __FLAGTREE_RLC_ENHANCE__
+
 struct SIToFPOpConversion
     : ElementwiseOpConversionBase<arith::SIToFPOp, SIToFPOpConversion> {
   using Base = ElementwiseOpConversionBase<arith::SIToFPOp, SIToFPOpConversion>;
@@ -583,6 +618,11 @@ struct SIToFPOpConversion
                                    ConversionPatternRewriter &rewriter,
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
+#ifdef __FLAGTREE_RLC_ENHANCE__
+    if (auto vector = lowerIntToFpVector<LLVM::SIToFPOp>(
+            op, this->getTypeConverter(), rewriter, elemTy, operands, loc))
+      return *vector;
+#endif // __FLAGTREE_RLC_ENHANCE__
     // Pre-PH1 cannot select a bare bf16 cvt; detour through f32 explicitly.
     Type outElemTy = getElementType(op.getOut());
     if (enableVectorArithmetic && operands.size() >= 4 && outElemTy.isF32() &&
@@ -607,6 +647,25 @@ struct SIToFPOpConversion
     return {LLVM::SIToFPOp::create(rewriter, loc, elemTy, operands[0][0])};
   }
 };
+
+#ifdef __FLAGTREE_RLC_ENHANCE__
+struct UIToFPOpConversion
+    : ElementwiseOpConversionBase<arith::UIToFPOp, UIToFPOpConversion> {
+  using Base = ElementwiseOpConversionBase<arith::UIToFPOp, UIToFPOpConversion>;
+  using Base::Base;
+  using Adaptor = typename Base::OpAdaptor;
+
+  SmallVector<Value> createDestOps(arith::UIToFPOp op, OpAdaptor adaptor,
+                                   ConversionPatternRewriter &rewriter,
+                                   Type elemTy, MultipleOperandsRange operands,
+                                   Location loc) const {
+    if (auto vector = lowerIntToFpVector<LLVM::UIToFPOp>(
+            op, this->getTypeConverter(), rewriter, elemTy, operands, loc))
+      return *vector;
+    return {};
+  }
+};
+#endif // __FLAGTREE_RLC_ENHANCE__
 
 struct FPToSIOpConversion
     : ElementwiseOpConversionBase<arith::FPToSIOp, FPToSIOpConversion> {
@@ -883,6 +942,10 @@ void mlir::triton::MUSA::populateElementwiseOpToLLVMPatterns(
                                    enableVectorArithmetic ? priorityBenefit
                                                           : benefit,
                                    nativeBf16Cvt, enableVectorArithmetic);
+#ifdef __FLAGTREE_RLC_ENHANCE__
+  patterns.add<UIToFPOpConversion>(typeConverter, axisInfoAnalysis,
+                                   priorityBenefit);
+#endif // __FLAGTREE_RLC_ENHANCE__
   patterns.add<FpToFpOpConversion>(typeConverter, axisInfoAnalysis,
                                    enableFp8Burst2, enableVectorArithmetic,
                                    benefit, nativeBf16Cvt);
