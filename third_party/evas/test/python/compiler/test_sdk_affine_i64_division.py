@@ -193,3 +193,132 @@ def test_strided_scatter_and_trunc_i64_compile_to_sdk_elf(tmp_path):
         elf = compiler._compile_cpp_to_elf(cpp, metadata)
         assert elf[:6] == b'\x7fELF\x02\x01'
         assert struct.unpack_from('<H', elf, 18)[0] == 243
+
+
+@triton.jit(do_not_specialize=['n', 's'])
+def i64_bitwise_shift_kernel(x_ptr, y_ptr, out_ptr, n, s, BLOCK: tl.constexpr):
+    off = tl.arange(0, BLOCK)
+    m = off < n
+    a = tl.load(x_ptr + off, mask=m, other=0).to(tl.int64) * s
+    b = tl.load(y_ptr + off, mask=m, other=0).to(tl.int64) * s
+    r = ((a & b) | (a ^ b)) << 2
+    r = r >> 1
+    tl.store(out_ptr + off, r.to(tl.int32), mask=m)
+
+
+@triton.jit(do_not_specialize=['n', 's', 'd'])
+def i64_non_affine_div_mod_kernel(x_ptr, out_ptr, n, s, d, BLOCK: tl.constexpr):
+    off = tl.arange(0, BLOCK)
+    m = off < n
+    a = tl.load(x_ptr + off, mask=m, other=0).to(tl.int64) * s
+    q = a // d
+    r = a % d
+    tl.store(out_ptr + off, (q + r).to(tl.int32), mask=m)
+
+
+@triton.jit(do_not_specialize=['M'])
+def tiled_2d_affine_linear_kernel(a_ptr, out_ptr, M, N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):
+    rm = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM)[:, None]
+    rn = tl.program_id(1).to(tl.int64) * BN + tl.arange(0, BN)[None, :]
+    lin = rm * N + rn
+    mask = lin < M.to(tl.int64) * N
+    val = tl.load(a_ptr + lin, mask=mask, other=0.0)
+    tl.store(out_ptr + lin, val * 2.0, mask=mask)
+
+
+@triton.jit(do_not_specialize=['n_elements', 'n_cols', 's0', 's1'])
+def runtime_stride_subi_kernel(a_ptr, out_ptr, n_elements, n_cols, s0, s1, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n_elements
+    row = offsets // n_cols
+    lane = tl.arange(0, BLOCK).to(tl.int64)
+    a = tl.load(a_ptr + row * s0 - lane * s1, mask=mask, other=0.0)
+    tl.store(out_ptr + offsets, a, mask=mask)
+
+
+@triton.jit(do_not_specialize=['n_elements', 'reduction_elements'])
+def while_reduce_accumulator_kernel(a_ptr, b_ptr, out_ptr, n_elements, reduction_elements, BLOCK: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    if pid < n_elements:
+        total = 0.0
+        start = 0
+        while start < reduction_elements:
+            idx = start + tl.arange(0, BLOCK)
+            mask = idx < reduction_elements
+            off = pid * reduction_elements + idx
+            a = tl.load(a_ptr + off, mask=mask, other=0.0)
+            b = tl.load(b_ptr + off, mask=mask, other=0.0)
+            total += tl.sum(a * b, axis=0)
+            start += BLOCK
+        tl.store(out_ptr + pid, total)
+
+
+def test_2d_affine_linear_and_subi_frontend(tmp_path):
+    _, lowered_2d, _ = compile_frontend(
+        tiled_2d_affine_linear_kernel,
+        {'a_ptr': '*fp32', 'out_ptr': '*fp32', 'M': 'i32'},
+        {'N': 64, 'BM': 8, 'BN': 8},
+        tmp_path,
+        attrs={(i, ): [['tt.divisibility', 16]]
+               for i in range(2)},
+    )
+    assert not re.search(r'tensor<[^>]*xi64>', lowered_2d), lowered_2d
+    assert 'linalg.generic' not in lowered_2d, lowered_2d
+
+    _, lowered_subi, _ = compile_frontend(
+        runtime_stride_subi_kernel,
+        {'a_ptr': '*fp32', 'out_ptr': '*fp32', 'n_elements': 'i32', 'n_cols': 'i32', 's0': 'i32', 's1': 'i32'},
+        {'BLOCK': 64},
+        tmp_path,
+        attrs={(i, ): [['tt.divisibility', 16]]
+               for i in range(2)},
+    )
+    assert re.search(r'memref\.reinterpret_cast %arg0 to offset: \[%', lowered_subi), lowered_subi
+
+
+@pytest.mark.skipif(not os.environ.get('EVAS_SDK_ROOT'), reason='requires an explicitly configured EVAS SDK')
+def test_wide_kernel_ops_2d_affine_and_while_reduce_compile_to_sdk_elf(tmp_path):
+    for kernel, sig, constexprs, n_ptrs in (
+        (
+            i64_bitwise_shift_kernel,
+            {'x_ptr': '*i32', 'y_ptr': '*i32', 'out_ptr': '*i32', 'n': 'i32', 's': 'i32'},
+            {'BLOCK': 64},
+            3,
+        ),
+        (
+            i64_non_affine_div_mod_kernel,
+            {'x_ptr': '*i32', 'out_ptr': '*i32', 'n': 'i32', 's': 'i32', 'd': 'i32'},
+            {'BLOCK': 64},
+            2,
+        ),
+        (
+            tiled_2d_affine_linear_kernel,
+            {'a_ptr': '*fp32', 'out_ptr': '*fp32', 'M': 'i32'},
+            {'N': 64, 'BM': 8, 'BN': 8},
+            2,
+        ),
+        (
+            runtime_stride_subi_kernel,
+            {'a_ptr': '*fp32', 'out_ptr': '*fp32', 'n_elements': 'i32', 'n_cols': 'i32', 's0': 'i32', 's1': 'i32'},
+            {'BLOCK': 64},
+            2,
+        ),
+        (
+            while_reduce_accumulator_kernel,
+            {'a_ptr': '*fp32', 'b_ptr': '*fp32', 'out_ptr': '*fp32', 'n_elements': 'i32', 'reduction_elements': 'i32'},
+            {'BLOCK': 64},
+            3,
+        ),
+    ):
+        _, lowered, metadata = compile_frontend(
+            kernel,
+            sig,
+            constexprs,
+            tmp_path,
+            attrs={(i, ): [['tt.divisibility', 16]]
+                   for i in range(n_ptrs)},
+        )
+        cpp = compiler._compile_linalg_to_cpp(lowered, metadata)
+        elf = compiler._compile_cpp_to_elf(cpp, metadata)
+        assert elf[:6] == b'\x7fELF\x02\x01'
+        assert struct.unpack_from('<H', elf, 18)[0] == 243
