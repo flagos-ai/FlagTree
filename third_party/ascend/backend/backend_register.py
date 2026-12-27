@@ -247,6 +247,7 @@ def get_cc_cmd(build_pch):
         cc_cmd += [
             f"-L{os.path.join(torch_npu_path, 'lib')}",
             f"-ltorch_npu",
+            "-ldl",
         ]
     return cc_cmd
 
@@ -290,9 +291,10 @@ def get_current_stream(device):
 def get_current_stream(device):
     import torch
     import torch_npu
+    from triton.backends.ascend.utils import is_taskqueue_enabled
     if device is None:
         device = torch.npu.current_device()
-    if hasattr(torch_npu._C, "_npu_getCurrentRawStreamNoWait"):
+    if is_taskqueue_enabled() and hasattr(torch_npu._C, "_npu_getCurrentRawStreamNoWait"):
         from torch_npu._C import _npu_getCurrentRawStreamNoWait
         return _npu_getCurrentRawStreamNoWait(device)
     else:
@@ -311,9 +313,143 @@ def header_file(enable_taskqueue):
 
 @backend_strategy_registry.register("torch_npu", "header_file")
 def header_file(enable_taskqueue):
-    return f'''#include <ATen/ATen.h>
+    op_command_include = '#include <torch_npu/csrc/framework/OpCommand.h>\n' if enable_taskqueue else ''
+    return f'''#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <exception>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <utility>
+#include <ATen/ATen.h>
+#include <torch_npu/csrc/core/npu/NPUCachingAllocator.h>
 #include <torch_npu/csrc/core/npu/NPUWorkspaceAllocator.h>
-{'#include <torch_npu/csrc/framework/OpCommand.h>' if {enable_taskqueue} else ''}'''
+{op_command_include}namespace triton_npu_detail {{
+
+static inline bool is_uncached_memory_mode() {{
+  const char *env_val = std::getenv("PYTORCH_NO_NPU_MEMORY_CACHING");
+  return env_val != nullptr && std::strcmp(env_val, "1") == 0;
+}}
+
+static inline bool is_stream_capturing(rtStream_t stream) noexcept {{
+  if (stream == nullptr) {{
+    return false;
+  }}
+  using CaptureInfoFn = aclError (*)(aclrtStream, int *, void **);
+  static CaptureInfoFn capture_info_fn =
+      reinterpret_cast<CaptureInfoFn>(dlsym(RTLD_DEFAULT, "aclmdlRICaptureGetInfo"));
+  if (capture_info_fn == nullptr) {{
+    return false;
+  }}
+  int status = 0;
+  void *model_ri = nullptr;
+  aclError err = capture_info_fn(static_cast<aclrtStream>(stream), &status, &model_ri);
+  return err == ACL_SUCCESS && status != 0;
+}}
+
+struct WorkspaceAllocation {{
+  void *ptr = nullptr;
+  rtStream_t stream = nullptr;
+  bool from_caching_allocator = false;
+  bool capturing = false;
+  bool needs_stream_sync = false;
+
+  WorkspaceAllocation() = default;
+  WorkspaceAllocation(const WorkspaceAllocation &) = delete;
+  WorkspaceAllocation &operator=(const WorkspaceAllocation &) = delete;
+
+  WorkspaceAllocation(WorkspaceAllocation &&other) noexcept
+      : ptr(std::exchange(other.ptr, nullptr)),
+        stream(std::exchange(other.stream, nullptr)),
+        from_caching_allocator(std::exchange(other.from_caching_allocator, false)),
+        capturing(std::exchange(other.capturing, false)),
+        needs_stream_sync(std::exchange(other.needs_stream_sync, false)) {{}}
+
+  WorkspaceAllocation &operator=(WorkspaceAllocation &&other) noexcept {{
+    if (this != &other) {{
+      reset();
+      ptr = std::exchange(other.ptr, nullptr);
+      stream = std::exchange(other.stream, nullptr);
+      from_caching_allocator = std::exchange(other.from_caching_allocator, false);
+      capturing = std::exchange(other.capturing, false);
+      needs_stream_sync = std::exchange(other.needs_stream_sync, false);
+    }}
+    return *this;
+  }}
+
+  ~WorkspaceAllocation() {{ reset(); }}
+
+  void reset() noexcept {{
+    void *p = std::exchange(ptr, nullptr);
+    rtStream_t s = std::exchange(stream, nullptr);
+    bool cached = std::exchange(from_caching_allocator, false);
+    bool sync_before_free = std::exchange(needs_stream_sync, false);
+    capturing = false;
+    if (p == nullptr) {{
+      return;
+    }}
+    if (cached) {{
+      c10_npu::NPUCachingAllocator::raw_delete(p);
+    }} else {{
+      // Uncached / fallback ACL allocation: wait only for the launch stream
+      // via pure CANN runtime (never call npuSynchronizeDevice / MakeSureQueueEmpty,
+      // which would self-deadlock when invoked from the TaskQueue consumer thread).
+      if (sync_before_free) {{
+        (void)rtStreamSynchronize(s);
+      }}
+      (void)aclrtFree(p);
+    }}
+  }}
+
+  static WorkspaceAllocation allocate_raw_acl(uint64_t size, rtStream_t stream) {{
+    WorkspaceAllocation alloc;
+    if (size == 0) {{
+      return alloc;
+    }}
+    // Match NPUCachingAllocator's 32-byte tail padding for 910B/910C MTE safety.
+    constexpr uint64_t kTailPadBytes = 32;
+    if (size > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) - kTailPadBytes) {{
+      throw std::overflow_error("workspace size overflows size_t");
+    }}
+    void *p = nullptr;
+    aclError err = aclrtMalloc(&p, static_cast<size_t>(size + kTailPadBytes), ACL_MEM_MALLOC_HUGE_FIRST);
+    if (err != ACL_SUCCESS || p == nullptr) {{
+      throw std::runtime_error("aclrtMalloc failed for workspace allocation");
+    }}
+    alloc.ptr = p;
+    alloc.stream = stream;
+    alloc.from_caching_allocator = false;
+    alloc.capturing = false;
+    alloc.needs_stream_sync = false;
+    return alloc;
+  }}
+
+  static WorkspaceAllocation allocate(uint64_t size, rtStream_t stream) {{
+    WorkspaceAllocation alloc;
+    if (size == 0) {{
+      return alloc;
+    }}
+    if (size > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {{
+      throw std::overflow_error("workspace size overflows size_t");
+    }}
+    const bool stream_capturing = is_stream_capturing(stream);
+    auto *allocator = c10_npu::NPUCachingAllocator::get();
+    if ((!is_uncached_memory_mode() || stream_capturing) && stream != nullptr && allocator != nullptr &&
+        allocator->initialized()) {{
+      alloc.ptr = c10_npu::NPUCachingAllocator::raw_alloc_with_stream(
+          static_cast<size_t>(size), static_cast<aclrtStream>(stream));
+      alloc.stream = stream;
+      alloc.from_caching_allocator = (alloc.ptr != nullptr);
+      alloc.capturing = stream_capturing;
+      alloc.needs_stream_sync = false;
+      return alloc;
+    }}
+    return allocate_raw_acl(size, stream);
+  }}
+}};
+
+}}  // namespace triton_npu_detail'''
 
 
 @backend_strategy_registry.register("mindspore", "allocate_memory")
@@ -324,18 +460,145 @@ def allocate_memory(size, stream):
 
 @backend_strategy_registry.register("torch_npu", "allocate_memory")
 def allocate_memory(size, stream):
-    return f"workspace_addr_ptr = const_cast<void *>(at::empty({size}, at::TensorOptions().device(at::kPrivateUse1).dtype(at::kByte)).storage().data());"
+    return f'''std::shared_ptr<triton_npu_detail::WorkspaceAllocation> workspace_owner;
+  try {{
+    workspace_owner = std::make_shared<triton_npu_detail::WorkspaceAllocation>(
+        triton_npu_detail::WorkspaceAllocation::allocate({size}, {stream}));
+  }} catch (const std::exception &error) {{
+    PyErr_SetString(PyExc_RuntimeError, error.what());
+    return;
+  }}
+  workspace_addr_ptr = workspace_owner->ptr;
+  if ({size} > 0 && workspace_addr_ptr == nullptr) {{
+    PyErr_SetString(PyExc_RuntimeError, "workspace allocation failed");
+    return;
+  }}'''
+
+
+@backend_strategy_registry.register("torch_npu", "enter_launch_workspace")
+def enter_launch_workspace(size, stream):
+    return f'''triton_npu_detail::WorkspaceAllocation workspace_exec;
+    if (workspace_owner && !workspace_owner->capturing) {{
+      workspace_exec = std::move(*workspace_owner);
+      if ({size} > 0 && workspace_exec.ptr == nullptr) {{
+        // Consumer-thread retry fallback: use raw ACL directly so we never
+        // re-enter NPUCachingAllocator GC/OOM -> MakeSureQueueEmpty deadlock.
+        try {{
+          workspace_exec = triton_npu_detail::WorkspaceAllocation::allocate_raw_acl({size}, {stream});
+        }} catch (const std::exception &) {{
+          return 1;
+        }}
+      }}
+      if ({size} > 0 && workspace_exec.ptr == nullptr) {{
+        return 1;
+      }}
+      workspace_exec_addr_ptr = workspace_exec.ptr;
+    }} else if (workspace_owner) {{
+      workspace_exec_addr_ptr = workspace_owner->ptr;
+    }}'''
+
+
+@backend_strategy_registry.register("flagos", "enter_launch_workspace")
+@backend_strategy_registry.register("mindspore", "enter_launch_workspace")
+def enter_launch_workspace(size, stream):
+    return ""
+
+
+@backend_strategy_registry.register("torch_npu", "mark_workspace_launched")
+def mark_workspace_launched(enable_taskqueue, has_workspace=True, has_sync_lock=False):
+    stmts = []
+    if has_workspace:
+        if enable_taskqueue:
+            stmts.append(
+                "if (ret == RT_ERROR_NONE && workspace_exec.ptr != nullptr) { workspace_exec.needs_stream_sync = true; }"
+            )
+        else:
+            stmts.append(
+                "if (ret == RT_ERROR_NONE && workspace_owner && workspace_owner->ptr != nullptr) { workspace_owner->needs_stream_sync = true; }"
+            )
+    if has_sync_lock:
+        if enable_taskqueue:
+            stmts.append(
+                "if (ret == RT_ERROR_NONE && sync_lock_exec.ptr != nullptr) { sync_lock_exec.needs_stream_sync = true; }"
+            )
+        else:
+            stmts.append(
+                "if (ret == RT_ERROR_NONE && sync_lock_owner && sync_lock_owner->ptr != nullptr) { sync_lock_owner->needs_stream_sync = true; }"
+            )
+    return "\n    ".join(stmts)
+
+
+@backend_strategy_registry.register("flagos", "mark_workspace_launched")
+@backend_strategy_registry.register("mindspore", "mark_workspace_launched")
+def mark_workspace_launched(enable_taskqueue, has_workspace=True, has_sync_lock=False):
+    return ""
+
+
+@backend_strategy_registry.register("torch_npu", "sync_stream_after_launch")
+def sync_stream_after_launch(stream, has_workspace=False, has_sync_lock=False):
+    clears = []
+    if has_workspace:
+        clears.append("\n      if (workspace_owner) { workspace_owner->needs_stream_sync = false; }")
+    if has_sync_lock:
+        clears.append("\n      if (sync_lock_owner) { sync_lock_owner->needs_stream_sync = false; }")
+    clear_sync = "".join(clears)
+    return f'''if (!triton_npu_detail::is_stream_capturing({stream})) {{
+      ret = rtStreamSynchronize({stream});{clear_sync}
+    }}'''
+
+
+@backend_strategy_registry.register("flagos", "sync_stream_after_launch")
+@backend_strategy_registry.register("mindspore", "sync_stream_after_launch")
+def sync_stream_after_launch(stream, has_workspace=False, has_sync_lock=False):
+    return f"ret = rtStreamSynchronize({stream});"
+
+
+@backend_strategy_registry.register("torch_npu", "allocate_sync_block_lock_host")
+def allocate_sync_block_lock_host(size, stream):
+    return f'''std::shared_ptr<triton_npu_detail::WorkspaceAllocation> sync_lock_owner;
+  try {{
+    sync_lock_owner = std::make_shared<triton_npu_detail::WorkspaceAllocation>(
+        triton_npu_detail::WorkspaceAllocation::allocate({size}, {stream}));
+  }} catch (const std::exception &error) {{
+    PyErr_SetString(PyExc_RuntimeError, error.what());
+    return;
+  }}
+  if ({size} > 0 && sync_lock_owner->ptr == nullptr) {{
+    PyErr_SetString(PyExc_RuntimeError, "syncBlockLock allocation failed");
+    return;
+  }}'''
+
+
+@backend_strategy_registry.register("flagos", "allocate_sync_block_lock_host")
+@backend_strategy_registry.register("mindspore", "allocate_sync_block_lock_host")
+def allocate_sync_block_lock_host(size, stream):
+    return ""
 
 
 @backend_strategy_registry.register("mindspore", "allocate_sync_block_lock")
-def allocate_sync_block_lock(size, stream):
+def allocate_sync_block_lock(size, stream, enable_taskqueue=False):
     return f'''auto sync_ptr = std::make_shared<mindspore::kernel::pyboost::MemBlock>(device_context, {size}, reinterpret_cast<uint64_t>({stream}));
     syncBlockLock_ptr = work_ptr->ptr_;'''
 
 
 @backend_strategy_registry.register("torch_npu", "allocate_sync_block_lock")
-def allocate_sync_block_lock(size, stream):
-    return f"syncBlockLock_ptr = const_cast<void *>(at_npu::native::allocate_workspace({size}, {stream}).storage().data());"
+def allocate_sync_block_lock(size, stream, enable_taskqueue=False):
+    if not enable_taskqueue:
+        return "syncBlockLock_ptr = sync_lock_owner ? sync_lock_owner->ptr : nullptr;"
+    return f'''triton_npu_detail::WorkspaceAllocation sync_lock_exec;
+    if (sync_lock_owner && !sync_lock_owner->capturing) {{
+      sync_lock_exec = std::move(*sync_lock_owner);
+      if ({size} > 0 && sync_lock_exec.ptr == nullptr) {{
+        try {{
+          sync_lock_exec = triton_npu_detail::WorkspaceAllocation::allocate_raw_acl({size}, {stream});
+        }} catch (const std::exception &) {{
+          return 1;
+        }}
+      }}
+      syncBlockLock_ptr = sync_lock_exec.ptr;
+    }} else if (sync_lock_owner) {{
+      syncBlockLock_ptr = sync_lock_owner->ptr;
+    }}'''
 
 
 @backend_strategy_registry.register("mindspore", "pre_launch")
@@ -454,7 +717,7 @@ def allocate_flagos_workspace(size, stream):
 
 
 @backend_strategy_registry.register("flagos", "allocate_sync_block_lock")
-def allocate_flagos_sync_lock(size, stream):
+def allocate_flagos_sync_lock(size, stream, enable_taskqueue=False):
     return _flagos_allocate(size, "sync_block_lock_tensor", "syncBlockLock_ptr")
 
 

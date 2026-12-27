@@ -470,6 +470,7 @@ def generate_npu_header_src():
 #define TRITON_NPU_HEADERS
 
 #include <assert.h>
+#include <limits>
 #include <stdbool.h>
 #include <string>
 #include <sys/syscall.h>
@@ -881,17 +882,45 @@ static void _launch(const char* kernelName, const void* func, rtStream_t stream,
   // base_ptr offset shape and stride are not used, arbitrarily set for now
   std::string name = "";
   name.append(kernelName);
+  if (gridX < 0 || gridY < 0 || gridZ < 0) {{
+    PyErr_SetString(PyExc_ValueError, "launch grid dimensions must be non-negative");
+    return;
+  }}
+  if (gridX == 0 || gridY == 0 || gridZ == 0) {{
+    return;
+  }}
+  uint64_t totalBlocks = static_cast<uint64_t>(gridX) * static_cast<uint64_t>(gridY);
+  if (totalBlocks > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(gridZ)) {{
+    PyErr_SetString(PyExc_OverflowError, "launch grid size overflows uint64_t");
+    return;
+  }}
+  totalBlocks *= static_cast<uint64_t>(gridZ);
+  if (totalBlocks > std::numeric_limits<uint32_t>::max()) {{
+    PyErr_SetString(PyExc_OverflowError, "launch grid size overflows uint32_t");
+    return;
+  }}
   void *workspace_addr_ptr = NULL;
-  uint32_t blockNum4Workspace = gridX * gridY * gridZ;
   {get_backend_func("pre_launch", True)}
   {f'''
-  // Widen before multiplication to avoid wrapping workspace sizes at 4 GiB.
-  uint64_t totalWorkSpaceSize = static_cast<uint64_t>({workspace_size}) * blockNum4Workspace;
+  // Widen before multiplication and guard against overflow when computing workspace size.
+  if (totalBlocks > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>({workspace_size})) {{
+    PyErr_SetString(PyExc_OverflowError, "workspace size overflows uint64_t");
+    return;
+  }}
+  uint64_t totalWorkSpaceSize = static_cast<uint64_t>({workspace_size}) * totalBlocks;
   {get_backend_func("allocate_memory", "totalWorkSpaceSize", "stream")}
   ''' if workspace_size > 0 else ''}
+  {f'''
+  uint64_t syncBlockLockSize = static_cast<uint64_t>({lock_num}) * sizeof(int64_t);
+  {get_backend_func("allocate_sync_block_lock_host", "syncBlockLockSize", "stream")}
+  ''' if lock_num > 0 else ''}
   {'auto launch_call = [=]() -> rtError_t' if enable_taskqueue else ''} {{
     {get_backend_func("pre_launch", False)}
-    uint32_t blockNum = gridX * gridY * gridZ;
+    {f'''
+    [[maybe_unused]] void *workspace_exec_addr_ptr = workspace_addr_ptr;
+    {get_backend_func("enter_launch_workspace", "totalWorkSpaceSize", "stream") if enable_taskqueue else ""}
+    ''' if workspace_size > 0 else ''}
+    uint32_t blockNum = static_cast<uint32_t>(totalBlocks);
 
     #ifdef ENABLE_GRID_WARN_PRINT
       static bool warned = false;
@@ -913,8 +942,7 @@ static void _launch(const char* kernelName, const void* func, rtStream_t stream,
     void *syncBlockLock_ptr = NULL;
     uint16_t ModuleId = 0;
     {f'''
-    uint64_t syncBlockLockSize = {lock_num} * sizeof(int64_t);
-    {get_backend_func("allocate_sync_block_lock", "syncBlockLockSize", "stream")}
+    {get_backend_func("allocate_sync_block_lock", "syncBlockLockSize", "stream", enable_taskqueue)}
     if (!syncBlockLock_ptr) {{
       {alloc_success_code if enable_taskqueue else sync_lock_fail_code}
     }}
@@ -941,7 +969,7 @@ static void _launch(const char* kernelName, const void* func, rtStream_t stream,
     }} args = {{
       {'static_cast<void*>(ffts_addr),' if target_support_ffts else ''}
       {('static_cast<void*>(syncBlockLock_ptr),' if lock_num > 0 else 'nullptr,') if not metadata.force_simt_only else ''}
-      {('static_cast<void*>(workspace_addr_ptr),' if workspace_size > 0 else 'nullptr,') if not metadata.force_simt_only else ''}
+      {('static_cast<void*>(workspace_exec_addr_ptr),' if workspace_size > 0 else 'nullptr,') if not metadata.force_simt_only else ''}
       {(lambda _rt: (', '.join(_rt) + ',') if _rt else '')(
         [f'static_cast<{ty_to_cpp(ty)}>(arg{i})' for i, ty in signature.items() if i not in constants and ty != "constexpr"]
       )}
@@ -951,10 +979,11 @@ static void _launch(const char* kernelName, const void* func, rtStream_t stream,
     }};
     {cpp_msprof_call_before_launch}
     {cpp_kernel_launch}
+    {get_backend_func("mark_workspace_launched", enable_taskqueue, workspace_size > 0, lock_num > 0) if (workspace_size > 0 or lock_num > 0) else ''}
     {'void *&stream_ref = const_cast<void*&>(stream);' if enable_device_print else ''}
     {'cce::internal::DebugTunnel::Close(DTData, stream_ref);' if enable_device_print else ''}
     {cpp_msprof_call_after_launch}
-    {'return ret;' if enable_taskqueue else 'ret = rtStreamSynchronize(stream);'}
+    {'return ret;' if enable_taskqueue else get_backend_func("sync_stream_after_launch", "stream", workspace_size > 0, lock_num > 0)}
    }};
    {f'''{get_backend_func("async_launch", "launch_call") if enable_taskqueue else ''}'''}
   return;
