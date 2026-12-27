@@ -298,6 +298,40 @@ struct MoveIndexExtensionAfterShape : public OpRewritePattern<Op> {
   }
 };
 
+// Shape/layout-only ops commute with adding a scalar splat base to a
+// sign-extended lane tensor:
+//   shape(splat(base_i64) + extsi(lane_i32))
+//     -> splat(base_i64) + extsi(shape(lane_i32))
+// Keeping 2D/ND tiled affine indices (e.g. rm[:, None] * N + rn[None, :]) in
+// canonical affine form enables downstream mul/add/cmp/div/gather patterns.
+template <typename Op>
+struct DistributeShapeOverAffineAdd : public OpRewritePattern<Op> {
+  using OpRewritePattern<Op>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(Op op,
+                                PatternRewriter &rewriter) const override {
+    auto result = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+    if (!result || !result.hasStaticShape() ||
+        !result.getElementType().isSignlessInteger(64))
+      return failure();
+    auto affine = decomposeAffineSignedI64(op->getOperand(0));
+    if (!affine || !affine.hasExplicitBase)
+      return failure();
+
+    Location loc = op.getLoc();
+    IRMapping mapping;
+    mapping.map(op->getOperand(0), affine.laneI32);
+    Operation *narrow = rewriter.clone(*op, mapping);
+    narrow->getResult(0).setType(result.clone(rewriter.getI32Type()));
+    Value lane64 =
+        arith::ExtSIOp::create(rewriter, loc, result, narrow->getResult(0));
+    Value baseScalar = affine.base.materializeI64(rewriter, loc);
+    Value baseT = triton::SplatOp::create(rewriter, loc, result, baseScalar);
+    rewriter.replaceOpWithNewOp<arith::AddIOp>(op, baseT, lane64);
+    return success();
+  }
+};
+
 struct SelectSignedIndices : public OpRewritePattern<arith::SelectOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -1117,7 +1151,13 @@ struct NormalizeTritonPatternsPass
     patterns.add<ExpandedAffineRemainder, FoldDivMulPlusRem,
                  MoveIndexExtensionAfterShape<triton::SplatOp>,
                  MoveIndexExtensionAfterShape<triton::BroadcastOp>,
-                 MoveIndexExtensionAfterShape<triton::ExpandDimsOp>>(
+                 MoveIndexExtensionAfterShape<triton::ExpandDimsOp>,
+                 MoveIndexExtensionAfterShape<triton::ReshapeOp>,
+                 MoveIndexExtensionAfterShape<triton::TransOp>,
+                 DistributeShapeOverAffineAdd<triton::BroadcastOp>,
+                 DistributeShapeOverAffineAdd<triton::ExpandDimsOp>,
+                 DistributeShapeOverAffineAdd<triton::ReshapeOp>,
+                 DistributeShapeOverAffineAdd<triton::TransOp>>(
         &getContext(), PatternBenefit(3));
     patterns.add<CompareSignedIndices, BoundedIndexArithmetic<arith::AddIOp>,
                  BoundedIndexArithmetic<arith::SubIOp>,
