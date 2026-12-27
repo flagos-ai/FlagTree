@@ -254,6 +254,23 @@ static LogicalResult checkTensorType(Operation *op, Type type,
   return success();
 }
 
+static FailureOr<EvictionPolicy> parseEvictionPolicy(Operation *op) {
+  Attribute attr = op->getAttr("tle.eviction_policy");
+  if (!attr)
+    return EvictionPolicy::NORMAL;
+  auto policy = dyn_cast<StringAttr>(attr);
+  if (!policy) {
+    op->emitError("expected tle.eviction_policy to be a string");
+    return failure();
+  }
+  if (policy.getValue().empty())
+    return EvictionPolicy::NORMAL;
+  if (auto value = symbolizeEvictionPolicy(policy.getValue()))
+    return *value;
+  op->emitError("invalid tle.eviction_policy: ") << policy;
+  return failure();
+}
+
 static LogicalResult checkCopy(tile::CopyOp op, Value pointers,
                                ttg::MemDescType bufferType) {
   // The frozen CommonIR interface carries more copy modes than this backend
@@ -531,6 +548,12 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
     }
 
     if (auto op = dyn_cast<tile::CopyOp>(operation)) {
+      auto evictionPolicy = parseEvictionPolicy(op);
+      if (failed(evictionPolicy)) {
+        failedConversion = true;
+        return;
+      }
+      bool isExplicitAsync = op->hasAttr("tle.async");
       Value src = op.getSrc();
       Value dst = op.getDst();
       if (isa<tile::BufType>(src.getType())) {
@@ -556,11 +579,17 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
           failedConversion = true;
           return;
         }
+        if (isExplicitAsync && !enableAsyncCopy) {
+          op.emitError(
+              "explicit async tile.copy requires SM80+ (enable-async-copy)");
+          failedConversion = true;
+          return;
+        }
         Value mask = op.getMask();
         Value other = op.getOther();
-        // cp.async can only fill masked lanes with zero bits. Leave explicit
-        // fill values to the predicated load (including negative zero).
-        bool useAsync = enableAsyncCopy && !other;
+        // Required copies legalize the layout and predicate nonzero fills
+        // downstream. Synchronous copies with a fill still use a load.
+        bool useAsync = isExplicitAsync || (enableAsyncCopy && !other);
         if (mask && !other) {
           auto valueType = getPointeeValueType(src.getType());
           other = builder.create<arith::ConstantOp>(
@@ -570,21 +599,31 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
         if (useAsync) {
           auto copy = builder.create<ttg::AsyncCopyGlobalToLocalOp>(
               op.getLoc(), src, dst, mask, other, triton::CacheModifier::NONE,
-              triton::EvictionPolicy::NORMAL, false);
-          auto commit = builder.create<ttg::AsyncCommitGroupOp>(
-              op.getLoc(), ValueRange{copy.getToken()});
-          copies.push_back(copy);
-          // tile.copy is synchronous to its users. Keep the completion token
-          // explicit so later GPU passes can reason about shared-memory reads.
-          builder.create<ttg::AsyncWaitOp>(op.getLoc(), commit.getResult(), 0);
+              *evictionPolicy, false);
+          if (isExplicitAsync) {
+            // The caller owns the commit and wait boundaries.
+            copy->setAttr("tle.required_async_copy", builder.getUnitAttr());
+          } else {
+            auto commit = builder.create<ttg::AsyncCommitGroupOp>(
+                op.getLoc(), ValueRange{copy.getToken()});
+            copies.push_back(copy);
+            builder.create<ttg::AsyncWaitOp>(op.getLoc(), commit.getResult(),
+                                             0);
+          }
         } else {
           Value value = builder.create<triton::LoadOp>(
               op.getLoc(), src, mask, other, triton::CacheModifier::NONE,
-              triton::EvictionPolicy::NORMAL, false);
+              *evictionPolicy, false);
           builder.create<ttg::LocalStoreOp>(op.getLoc(), value, dst);
         }
       } else if (isa<ttg::MemDescType>(src.getType()) &&
                  isPointerLike(dst.getType())) {
+        if (isExplicitAsync) {
+          op.emitError(
+              "explicit async tile.copy requires global-to-shared copy");
+          failedConversion = true;
+          return;
+        }
         if (failed(checkCopy(op, dst, cast<ttg::MemDescType>(src.getType())))) {
           failedConversion = true;
           return;
@@ -599,7 +638,7 @@ convertTileUsers(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
             builder.create<ttg::LocalLoadOp>(op.getLoc(), valueType, src);
         builder.create<triton::StoreOp>(op.getLoc(), dst, value, op.getMask(),
                                         triton::CacheModifier::NONE,
-                                        triton::EvictionPolicy::NORMAL);
+                                        *evictionPolicy);
       } else {
         op.emitError("unsupported operands for GPU tile.copy conversion");
         failedConversion = true;

@@ -1,3 +1,5 @@
+import re
+
 import pytest
 import torch
 import triton
@@ -59,8 +61,10 @@ def test_async_staging_preserves_fill_bits(fill_id, dtype, explicit):
     expected[:valid] = source[:valid].view(bit_dtype)
     compiled = _stage_fill[(1, )](source, output, valid, fill_id, explicit, num_warps=4)
     torch.testing.assert_close(output.view(bit_dtype), expected, rtol=0, atol=0)
-    if dtype == torch.float32 and (fill_bits == 0 or explicit):
-        assert "cp.async" in compiled.asm["ptx"]
+    if explicit:
+        assert compiled.asm["ttgir"].count("tle.required_async_copy") == 1
+    if explicit or (dtype == torch.float32 and fill_bits == 0):
+        assert re.search(r"\bcp\.async\.(ca|cg)\.", compiled.asm["ptx"])
     if explicit and fill_bits == 0:
         assert "st.shared" not in compiled.asm["ptx"]
 
@@ -93,7 +97,9 @@ def test_async_staging_preserves_runtime_integer_fill(dtype, mask_case):
     expected[:valid] = 7
     compiled = _stage_runtime_fill[(1, )](source, output, valid, mask_case == "full_after_lowering", num_warps=4)
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
-    if mask_case == "mixed":
-        assert "cp.async" in compiled.asm["ptx"]
+    # An empty mask can eliminate the copy. Any surviving copy must stay asynchronous.
+    if mask_case != "empty" or "ttg.async_copy_global_to_local" in compiled.asm["ttgir"]:
+        assert compiled.asm["ttgir"].count("tle.required_async_copy") == 1
+        assert re.search(r"\bcp\.async\.(ca|cg)\.", compiled.asm["ptx"])
     if mask_case in ("full", "full_after_lowering"):
         assert "st.shared" not in compiled.asm["ptx"]

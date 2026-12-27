@@ -99,13 +99,69 @@ def test_two_group_async_copy_preserves_explicit_waits_and_executes():
     wait_counts = re.findall(r"ttg\.async_wait[^\n]*num = (\d+)", ttgir)
     assert wait_counts == ["1", "0"]
     assert ttgir.count("tle.explicit_async_wait_group") == 2
-    assert re.search(r"cp\.async\.wait_group\s+1", ptx)
-    assert re.search(r"cp\.async\.wait_group\s+0", ptx)
-    assert "cp.async" in ptx
+    assert re.findall(r"cp\.async\.wait_group\s+(\d+)", ptx) == ["1", "0"]
+    assert len(re.findall(r"\bcp\.async\.(ca|cg)\.", ptx)) == 2
 
     _two_group_async_copy_kernel[(1, )](inp, out, BLOCK=block, num_warps=4)
     expected = torch.cat((inp[:block] + 1.0, inp[block:] + 2.0))
     torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+@triton.jit
+def _grouped_copy_loop(source, result, tiles, INTERLEAVE: tl.constexpr, BLOCK: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    ring = tle.gpu.alloc([2, BLOCK], tl.float32, nv_mma_shared_layout=False)
+    bias = tle.gpu.alloc([BLOCK], tl.float32, nv_mma_shared_layout=False)
+    # The first partial wait must make both the initial tile and the masked bias visible.
+    tle.gpu.copy(source + offsets, ring.slot(0), [BLOCK], is_async=True)
+    tle.gpu.copy(source + tiles * BLOCK + offsets, bias, [BLOCK], mask=offsets < BLOCK // 2, other=-1.0,
+                 eviction_policy="evict_first", is_async=True)
+    tle.gpu.async_commit_group()
+    if INTERLEAVE:
+        extra = tle.gpu.alloc([BLOCK], tl.float32, nv_mma_shared_layout=False)
+        tle.gpu.copy(source + (tiles + 1) * BLOCK + offsets, extra, [BLOCK])
+        tl.debug_barrier()
+        tl.store(result + tiles * BLOCK + offsets, tl.load(tle.gpu.local_ptr(extra, (offsets, ))))
+
+    for i in range(1, tiles):
+        tle.gpu.copy(source + i * BLOCK + offsets, ring.slot(i % 2), [BLOCK], is_async=True)
+        tle.gpu.async_commit_group()
+        tle.gpu.async_wait_group(1)
+        tl.debug_barrier()
+        prev = tl.load(tle.gpu.local_ptr(ring.slot((i - 1) % 2), (offsets, )))
+        tl.store(result + (i - 1) * BLOCK + offsets, prev + tl.load(tle.gpu.local_ptr(bias, (offsets, ))))
+        tl.debug_barrier()
+    tle.gpu.async_wait_group(0)
+    tl.debug_barrier()
+    last = tl.load(tle.gpu.local_ptr(ring.slot((tiles - 1) % 2), (offsets, )))
+    tl.store(result + (tiles - 1) * BLOCK + offsets, last + tl.load(tle.gpu.local_ptr(bias, (offsets, ))))
+
+
+@pytest.mark.parametrize("interleave", [False, True])
+def test_grouped_copy_across_loop_iterations(interleave):
+    tiles, block = 5, 128
+    source = torch.arange((tiles + 2) * block, dtype=torch.float32, device="cuda").reshape(-1, block)
+    result = torch.empty_like(source[:tiles + int(interleave)])
+    kernel = _grouped_copy_loop[(1, )](source, result, tiles, interleave, block, num_warps=4, num_stages=1)
+    bias = source[tiles].clone()
+    bias[block // 2:] = -1.0
+    torch.testing.assert_close(result[:tiles], source[:tiles] + bias, atol=0, rtol=0)
+    if interleave:
+        torch.testing.assert_close(result[tiles], source[tiles + 1], atol=0, rtol=0)
+
+    ttgir, ptx = kernel.asm["ttgir"], kernel.asm["ptx"]
+    assert ttgir.count("tle.required_async_copy") == 3
+    assert ttgir.partition("ttg.async_commit_group")[0].count("tle.required_async_copy") == 2
+    assert "evictionPolicy = evict_first" in ttgir
+    assert ttgir.count("tle.explicit_async_wait_group") == 2
+    # Only the optional synchronous copy before the loop may introduce an automatic group.
+    automatic = ttgir.count("ttg.async_copy_global_to_local") - 3
+    assert 0 <= automatic <= int(interleave)
+    assert ttgir.count("ttg.async_commit_group") == 2 + automatic
+    waits = ["0"] * automatic + ["1", "0"]
+    assert re.findall(r"ttg\.async_wait[^\n]*num = (\d+)", ttgir) == waits
+    assert re.findall(r"cp\.async\.wait_group\s+(\d+)", ptx) == waits
+    assert len(re.findall(r"\bcp\.async\.(ca|cg)\.", ptx)) >= 3
 
 
 def test_qkv_bf16_1x256_copy_legalizes_and_executes():
@@ -115,8 +171,10 @@ def test_qkv_bf16_1x256_copy_legalizes_and_executes():
     ttgir = compiled.asm["ttgir"]
     ptx = compiled.asm["ptx"]
     assert "ttg.async_copy_global_to_local" in ttgir
-    assert "tle.required_async_copy" in ttgir
+    assert ttgir.count("tle.required_async_copy") == 1
+    assert "evictionPolicy = evict_last" in ttgir
     assert "contiguity = 2 : i32" in ttgir
+    assert re.search(r"\bcp\.async\.(ca|cg)\.", ptx)
     assert re.search(r"cp\.async\.wait_group\s+0", ptx)
 
     _qkv_lhs_shape_async_copy_kernel[(1, )](inp, out, num_warps=8)
@@ -160,7 +218,8 @@ def test_masked_async_copy_zero_fills_invalid_rows_and_columns(rows, columns):
     torch.testing.assert_close(output, expected, atol=0, rtol=0)
     if rows:
         assert "ttg.async_copy_global_to_local" in kernel.asm["ttgir"]
-        assert "cp.async" in kernel.asm["ptx"]
+        assert kernel.asm["ttgir"].count("tle.required_async_copy") == 1
+        assert re.search(r"\bcp\.async\.(ca|cg)\.", kernel.asm["ptx"])
 
 
 @pytest.mark.parametrize("max_pending", [-1, 8])
@@ -208,8 +267,13 @@ def test_copy_mask_rejects_invalid_contract(mode, match):
 def test_copy_mask_broadcasts_boolean_scalar_and_row(mode):
     source = torch.arange(128, dtype=torch.float32, device="cuda").reshape(4, 32)
     output = torch.full_like(source, float("nan"))
-    _copy_mask_contract_kernel[(1, )](source, output, mode, num_warps=4)
+    kernel = _copy_mask_contract_kernel[(1, )](source, output, mode, num_warps=4)
     expected = torch.zeros_like(source)
     if mode in ("row", "sync"):
         expected[:2] = source[:2]
     torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    if mode == "row":
+        assert kernel.asm["ttgir"].count("tle.required_async_copy") == 1
+        assert re.search(r"\bcp\.async\.(ca|cg)\.", kernel.asm["ptx"])
+    elif mode == "sync":
+        assert "tle.required_async_copy" not in kernel.asm["ttgir"]
