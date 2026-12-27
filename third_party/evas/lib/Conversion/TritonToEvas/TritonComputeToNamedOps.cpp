@@ -1632,6 +1632,9 @@ struct ScaledAffineTerm {
   Value laneExtI64;
   MatchedScalarSplatI64 scale;
   Value scaleTensor;
+  bool negated = false;
+  bool flipBoundedLane = false;
+  int64_t laneHi = 0;
 };
 
 static bool matchScaledAffineTerm(Value term, detail::SignedIndexBounds &proof,
@@ -1643,10 +1646,12 @@ static bool matchScaledAffineTerm(Value term, detail::SignedIndexBounds &proof,
     return true;
   }
   if (Value lane = matchExtSI32Tensor(term)) {
-    if (proof.get(lane).lo < 0)
+    auto bounds = proof.get(lane);
+    if (bounds.lo < 0)
       return false;
     out.laneI32 = lane;
     out.laneExtI64 = term;
+    out.laneHi = bounds.hi;
     return true;
   }
   auto mul = term.getDefiningOp<arith::MulIOp>();
@@ -1659,12 +1664,14 @@ static bool matchScaledAffineTerm(Value term, detail::SignedIndexBounds &proof,
     if (!scale)
       continue;
     if (Value lane = matchExtSI32Tensor(factorVal)) {
-      if (proof.get(lane).lo < 0)
+      auto bounds = proof.get(lane);
+      if (bounds.lo < 0)
         continue;
       out.laneI32 = lane;
       out.laneExtI64 = factorVal;
       out.scale = scale;
       out.scaleTensor = scaleVal;
+      out.laneHi = bounds.hi;
       return true;
     }
     if (auto add = factorVal.getDefiningOp<arith::AddIOp>()) {
@@ -1672,7 +1679,10 @@ static bool matchScaledAffineTerm(Value term, detail::SignedIndexBounds &proof,
         Value baseVal = add->getOperand(addSide);
         Value laneVal = add->getOperand(1 - addSide);
         Value lane = matchExtSI32Tensor(laneVal);
-        if (!lane || proof.get(lane).lo < 0)
+        if (!lane)
+          continue;
+        auto bounds = proof.get(lane);
+        if (bounds.lo < 0)
           continue;
         auto base = matchScalarSplatI64(baseVal);
         if (!base)
@@ -1682,6 +1692,7 @@ static bool matchScaledAffineTerm(Value term, detail::SignedIndexBounds &proof,
         out.laneExtI64 = laneVal;
         out.scale = scale;
         out.scaleTensor = scaleVal;
+        out.laneHi = bounds.hi;
         return true;
       }
     }
@@ -1689,27 +1700,32 @@ static bool matchScaledAffineTerm(Value term, detail::SignedIndexBounds &proof,
   return false;
 }
 
-static void collectAddTerms(Value value, SmallVectorImpl<Value> &terms) {
+static void collectLinearTerms(Value value, bool negated,
+                               SmallVectorImpl<std::pair<Value, bool>> &terms) {
   if (auto add = value.getDefiningOp<arith::AddIOp>()) {
-    collectAddTerms(add.getLhs(), terms);
-    collectAddTerms(add.getRhs(), terms);
+    collectLinearTerms(add.getLhs(), negated, terms);
+    collectLinearTerms(add.getRhs(), negated, terms);
     return;
   }
-  terms.push_back(value);
+  if (auto sub = value.getDefiningOp<arith::SubIOp>()) {
+    collectLinearTerms(sub.getLhs(), negated, terms);
+    collectLinearTerms(sub.getRhs(), !negated, terms);
+    return;
+  }
+  terms.push_back({value, negated});
 }
 
 // Hoist scalar 64-bit base terms from linear combinations of runtime-strided
-// affine offsets (e.g., `row * a_s0 + col * a_s1` where `row = base_row +
-// delta_row`). Guard hoisting on all runtime strides being non-negative so
-// negative strides never introduce negative TE offsets, while non-negative
-// strides preserve exact 64-bit base addressing past 2^31 elements.
+// affine offsets (e.g., `row * a_s0 + col * a_s1` or `row * s0 - arange * s1`).
+// Guard hoisting so every residual lane term stays non-negative for TE
+// gather/scatter, while preserving exact 64-bit base addressing past 2^31.
 static bool tryHoistScaledAffineOffset(Operation *op, Value ptr, Value offset,
                                        OpOperand *ptrOperand,
                                        OpOperand *offsetOperand,
                                        SmallVectorImpl<Operation *> &dead) {
   auto offsetTy = cast<RankedTensorType>(offset.getType());
-  SmallVector<Value> rawTerms;
-  collectAddTerms(offset, rawTerms);
+  SmallVector<std::pair<Value, bool>> rawTerms;
+  collectLinearTerms(offset, /*negated=*/false, rawTerms);
   if (rawTerms.empty())
     return false;
 
@@ -1718,10 +1734,24 @@ static bool tryHoistScaledAffineOffset(Operation *op, Value ptr, Value offset,
   terms.reserve(rawTerms.size());
   bool hasNonZeroBase = false;
   bool hasLane = false;
-  for (Value raw : rawTerms) {
+  constexpr int64_t kMaxBoundedNegLane = 1 << 20;
+  for (auto [raw, negated] : rawTerms) {
     ScaledAffineTerm parsed;
     if (!matchScaledAffineTerm(raw, proof, parsed))
       return false;
+    parsed.negated = negated;
+    if (parsed.negated && parsed.laneI32) {
+      bool scaleCouldBePositive =
+          !parsed.scale || parsed.scale.bounds(proof).hi > 0;
+      if (parsed.laneHi >= 0 && parsed.laneHi <= kMaxBoundedNegLane &&
+          scaleCouldBePositive) {
+        parsed.flipBoundedLane = true;
+      } else if (!parsed.scale || parsed.scale.bounds(proof).lo > 0) {
+        // Subtracting an unbounded non-negative lane with positive scale can
+        // make the residual offset negative after hoisting.
+        return false;
+      }
+    }
     if (parsed.base && !parsed.base.isZero())
       hasNonZeroBase = true;
     if (parsed.laneI32)
@@ -1749,43 +1779,70 @@ static bool tryHoistScaledAffineOffset(Operation *op, Value ptr, Value offset,
   };
 
   Value canHoist;
-  llvm::SmallPtrSet<Value, 8> checkedScales;
+  llvm::SmallPtrSet<Value, 8> checkedGe0;
+  llvm::SmallPtrSet<Value, 8> checkedLe0;
   for (const ScaledAffineTerm &term : terms) {
     if (!term.scale)
       continue;
-    if (term.scale.bounds(proof).lo >= 0)
+    bool requireLe0 = term.negated && !term.flipBoundedLane;
+    auto scaleBounds = term.scale.bounds(proof);
+    if (requireLe0 ? (scaleBounds.hi <= 0) : (scaleBounds.lo >= 0))
       continue;
     Value checkKey =
         term.scale.scalarI32 ? term.scale.scalarI32 : term.scale.scalarI64;
-    if (checkKey && !checkedScales.insert(checkKey).second)
+    auto &seen = requireLe0 ? checkedLe0 : checkedGe0;
+    if (checkKey && !seen.insert(checkKey).second)
       continue;
-    Value nonNeg;
+    auto pred =
+        requireLe0 ? arith::CmpIPredicate::sle : arith::CmpIPredicate::sge;
+    Value cond;
     if (term.scale.scalarI32)
-      nonNeg = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::sge,
-                                     term.scale.scalarI32, getZeroI32());
+      cond = arith::CmpIOp::create(builder, loc, pred, term.scale.scalarI32,
+                                   getZeroI32());
     else
-      nonNeg = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::sge,
-                                     term.scale.materialize(builder, loc),
-                                     getZeroI64());
+      cond = arith::CmpIOp::create(builder, loc, pred,
+                                   term.scale.materialize(builder, loc),
+                                   getZeroI64());
     canHoist =
         canHoist
-            ? arith::AndIOp::create(builder, loc, canHoist, nonNeg).getResult()
-            : nonNeg;
+            ? arith::AndIOp::create(builder, loc, canHoist, cond).getResult()
+            : cond;
   }
 
   Value hoistBase;
   for (const ScaledAffineTerm &term : terms) {
-    if (!term.base || term.base.isZero())
+    bool contributesBase = (term.base && !term.base.isZero()) ||
+                           (term.flipBoundedLane && term.laneHi > 0);
+    if (!contributesBase)
       continue;
-    Value termBase = term.base.materialize(builder, loc);
+    Value termBase;
+    if (term.base && !term.base.isZero())
+      termBase = term.base.materialize(builder, loc);
+    if (term.flipBoundedLane && term.laneHi > 0) {
+      Value hi64 = arith::ConstantOp::create(
+          builder, loc, builder.getI64IntegerAttr(term.laneHi));
+      termBase =
+          termBase
+              ? arith::AddIOp::create(builder, loc, termBase, hi64).getResult()
+              : hi64;
+    }
     if (term.scale) {
       Value scale64 = term.scale.materialize(builder, loc);
       termBase = arith::MulIOp::create(builder, loc, termBase, scale64);
     }
-    hoistBase = hoistBase
-                    ? arith::AddIOp::create(builder, loc, hoistBase, termBase)
-                          .getResult()
-                    : termBase;
+    if (term.negated) {
+      hoistBase =
+          hoistBase
+              ? arith::SubIOp::create(builder, loc, hoistBase, termBase)
+                    .getResult()
+              : arith::SubIOp::create(builder, loc, getZeroI64(), termBase)
+                    .getResult();
+    } else {
+      hoistBase = hoistBase
+                      ? arith::AddIOp::create(builder, loc, hoistBase, termBase)
+                            .getResult()
+                      : termBase;
+    }
   }
   if (!hoistBase)
     return false;
@@ -1794,36 +1851,77 @@ static bool tryHoistScaledAffineOffset(Operation *op, Value ptr, Value offset,
                                         getZeroI64());
 
   Value residual;
+  auto appendResidual = [&](Value piece, bool subtract) {
+    if (!subtract) {
+      residual =
+          residual
+              ? arith::AddIOp::create(builder, loc, residual, piece).getResult()
+              : piece;
+      return;
+    }
+    if (residual) {
+      residual = arith::SubIOp::create(builder, loc, residual, piece);
+      return;
+    }
+    Value zeroT = arith::ConstantOp::create(builder, loc, offsetTy,
+                                            builder.getZeroAttr(offsetTy));
+    residual = arith::SubIOp::create(builder, loc, zeroT, piece);
+  };
+
   for (const ScaledAffineTerm &term : terms) {
-    Value piece;
+    if (term.flipBoundedLane) {
+      // Under canHoist: +(laneHi - lane) * scale >= 0.
+      // When !canHoist: +(-base - lane) * scale = -(base + lane) * scale.
+      Value hi64 = arith::ConstantOp::create(
+          builder, loc, builder.getI64IntegerAttr(term.laneHi));
+      Value biasScalar = hi64;
+      if (canHoist) {
+        Value negBase =
+            (term.base && !term.base.isZero())
+                ? arith::SubIOp::create(builder, loc, getZeroI64(),
+                                        term.base.materialize(builder, loc))
+                      .getResult()
+                : getZeroI64();
+        biasScalar =
+            arith::SelectOp::create(builder, loc, canHoist, hi64, negBase);
+      }
+      Value biasT = triton::SplatOp::create(builder, loc, offsetTy, biasScalar);
+      Value factor =
+          arith::SubIOp::create(builder, loc, biasT, term.laneExtI64);
+      Value piece = term.scale ? arith::MulIOp::create(builder, loc, factor,
+                                                       term.scaleTensor)
+                                     .getResult()
+                               : factor;
+      appendResidual(piece, /*subtract=*/false);
+      continue;
+    }
     if (!term.base || term.base.isZero()) {
-      piece = term.origValue;
-    } else if (!term.laneI32) {
+      appendResidual(term.origValue, term.negated);
+      continue;
+    }
+    if (!term.laneI32) {
       if (!canHoist)
         continue;
       Value remBase =
           arith::SelectOp::create(builder, loc, canHoist, getZeroI64(),
                                   term.base.materialize(builder, loc));
-      piece = triton::SplatOp::create(builder, loc, offsetTy, remBase);
-    } else {
-      Value factor = term.laneExtI64;
-      if (canHoist) {
-        Value remBase =
-            arith::SelectOp::create(builder, loc, canHoist, getZeroI64(),
-                                    term.base.materialize(builder, loc));
-        Value remBaseT =
-            triton::SplatOp::create(builder, loc, offsetTy, remBase);
-        factor = arith::AddIOp::create(builder, loc, remBaseT, factor);
-      }
-      piece = term.scale ? arith::MulIOp::create(builder, loc, factor,
-                                                 term.scaleTensor)
-                               .getResult()
-                         : factor;
+      Value piece = triton::SplatOp::create(builder, loc, offsetTy, remBase);
+      appendResidual(piece, term.negated);
+      continue;
     }
-    residual =
-        residual
-            ? arith::AddIOp::create(builder, loc, residual, piece).getResult()
-            : piece;
+    Value factor = term.laneExtI64;
+    if (canHoist) {
+      Value remBase =
+          arith::SelectOp::create(builder, loc, canHoist, getZeroI64(),
+                                  term.base.materialize(builder, loc));
+      Value remBaseT = triton::SplatOp::create(builder, loc, offsetTy, remBase);
+      factor = arith::AddIOp::create(builder, loc, remBaseT, factor);
+    }
+    Value piece = term.scale ? arith::MulIOp::create(builder, loc, factor,
+                                                     term.scaleTensor)
+                                   .getResult()
+                             : factor;
+    appendResidual(piece, term.negated);
   }
   if (!residual)
     return false;

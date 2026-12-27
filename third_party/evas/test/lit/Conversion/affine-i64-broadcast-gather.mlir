@@ -219,3 +219,97 @@ module {
     tt.return
   }
 }
+
+// -----
+
+// 2D tiled linearized affine i64 index (`rm[:, None] * N + rn[None, :] < M * N`):
+// distributing expand_dims/broadcast over affine add eliminates all i64 tensors
+// and linalg.generic comparisons while hoisting the 64-bit base pointer.
+// CHECK-LABEL: func.func @tiled_2d_affine_linear_cmp_and_gather
+// CHECK-NOT: tensor<{{[^>]*}}xi64>
+// CHECK-NOT: linalg.generic
+// CHECK: memref.reinterpret_cast %arg0 to offset: [%{{.*}}], sizes: [1], strides: [1]
+// CHECK: memref.reinterpret_cast %arg1 to offset: [%{{.*}}], sizes: [64], strides: [1]
+module {
+  tt.func public @tiled_2d_affine_linear_cmp_and_gather(
+      %a_ptr: !tt.ptr<f32>, %out_ptr: !tt.ptr<f32>, %m: i32) {
+    %c8 = arith.constant 8 : i64
+    %c64 = arith.constant 64 : i64
+    %c64_t = arith.constant dense<64> : tensor<8x8xi64>
+    %pid0 = tt.get_program_id x : i32
+    %pid1 = tt.get_program_id y : i32
+    %pid0_64 = arith.extsi %pid0 : i32 to i64
+    %pid1_64 = arith.extsi %pid1 : i32 to i64
+    %bm = arith.muli %pid0_64, %c8 : i64
+    %bn = arith.muli %pid1_64, %c8 : i64
+    %r = tt.make_range {end = 8 : i32, start = 0 : i32} : tensor<8xi32>
+    %r64 = arith.extsi %r : tensor<8xi32> to tensor<8xi64>
+    %bm_t = tt.splat %bm : i64 -> tensor<8xi64>
+    %bn_t = tt.splat %bn : i64 -> tensor<8xi64>
+    %rm = arith.addi %bm_t, %r64 : tensor<8xi64>
+    %rn = arith.addi %bn_t, %r64 : tensor<8xi64>
+    %rm_e = tt.expand_dims %rm {axis = 1 : i32} : tensor<8xi64> -> tensor<8x1xi64>
+    %rm_b = tt.broadcast %rm_e : tensor<8x1xi64> -> tensor<8x8xi64>
+    %rn_e = tt.expand_dims %rn {axis = 0 : i32} : tensor<8xi64> -> tensor<1x8xi64>
+    %rn_b = tt.broadcast %rn_e : tensor<1x8xi64> -> tensor<8x8xi64>
+    %rm_scaled = arith.muli %rm_b, %c64_t : tensor<8x8xi64>
+    %lin = arith.addi %rm_scaled, %rn_b : tensor<8x8xi64>
+    %m64 = arith.extsi %m : i32 to i64
+    %limit = arith.muli %m64, %c64 : i64
+    %limit_t = tt.splat %limit : i64 -> tensor<8x8xi64>
+    %mask = arith.cmpi slt, %lin, %limit_t : tensor<8x8xi64>
+    %a_base = tt.splat %a_ptr : !tt.ptr<f32> -> tensor<8x8x!tt.ptr<f32>>
+    %a_ptrs = tt.addptr %a_base, %lin : tensor<8x8x!tt.ptr<f32>>, tensor<8x8xi64>
+    %vals = tt.load %a_ptrs, %mask : tensor<8x8x!tt.ptr<f32>>
+    %o_base = tt.splat %out_ptr : !tt.ptr<f32> -> tensor<8x8x!tt.ptr<f32>>
+    %o_ptrs = tt.addptr %o_base, %lin : tensor<8x8x!tt.ptr<f32>>, tensor<8x8xi64>
+    tt.store %o_ptrs, %vals, %mask : tensor<8x8x!tt.ptr<f32>>
+    tt.return
+  }
+}
+
+// -----
+
+// Subtracted bounded lane term (`row * s0 - arange * s1`) hoists the 64-bit
+// scalar base `base_row * s0 - 63 * s1` onto memref.reinterpret_cast so the
+// residual offset stays non-negative for TE gather.
+// CHECK-LABEL: func.func @runtime_stride_subi_hoist
+// CHECK-NOT: linalg.generic
+// CHECK: memref.reinterpret_cast %arg0 to offset: [%{{.*}}], sizes: [1], strides: [1]
+// CHECK: "kernel.where"({{.*}}) <{operandSegmentSizes = array<i32: 3, 1>}> ({
+// CHECK-NOT: arith.select {{.*}} : i64
+// CHECK: }) : (tensor<64xi8>, tensor<64xi32>, tensor<64xi32>, tensor<64xi32>) -> tensor<64xi32>
+module {
+  tt.func public @runtime_stride_subi_hoist(
+      %a_ptr: !tt.ptr<f32>, %out_ptr: !tt.ptr<f32>,
+      %n_elements: i32, %n_cols: i32, %s0: i32, %s1: i32) {
+    %c64 = arith.constant 64 : i64
+    %pid = tt.get_program_id x : i32
+    %pid64 = arith.extsi %pid : i32 to i64
+    %base = arith.muli %pid64, %c64 : i64
+    %range = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+    %range64 = arith.extsi %range : tensor<64xi32> to tensor<64xi64>
+    %base_t = tt.splat %base : i64 -> tensor<64xi64>
+    %offsets = arith.addi %base_t, %range64 : tensor<64xi64>
+    %n64 = arith.extsi %n_elements : i32 to i64
+    %n_t = tt.splat %n64 : i64 -> tensor<64xi64>
+    %mask = arith.cmpi slt, %offsets, %n_t : tensor<64xi64>
+    %d64 = arith.extsi %n_cols : i32 to i64
+    %d_t = tt.splat %d64 : i64 -> tensor<64xi64>
+    %row = arith.divsi %offsets, %d_t : tensor<64xi64>
+    %s0_64 = arith.extsi %s0 : i32 to i64
+    %s0_t = tt.splat %s0_64 : i64 -> tensor<64xi64>
+    %s1_64 = arith.extsi %s1 : i32 to i64
+    %s1_t = tt.splat %s1_64 : i64 -> tensor<64xi64>
+    %t0 = arith.muli %row, %s0_t : tensor<64xi64>
+    %t1 = arith.muli %range64, %s1_t : tensor<64xi64>
+    %a_off = arith.subi %t0, %t1 : tensor<64xi64>
+    %a_base = tt.splat %a_ptr : !tt.ptr<f32> -> tensor<64x!tt.ptr<f32>>
+    %a_ptrs = tt.addptr %a_base, %a_off : tensor<64x!tt.ptr<f32>>, tensor<64xi64>
+    %vals = tt.load %a_ptrs, %mask : tensor<64x!tt.ptr<f32>>
+    %out_base = tt.splat %out_ptr : !tt.ptr<f32> -> tensor<64x!tt.ptr<f32>>
+    %out_ptrs = tt.addptr %out_base, %offsets : tensor<64x!tt.ptr<f32>>, tensor<64xi64>
+    tt.store %out_ptrs, %vals, %mask : tensor<64x!tt.ptr<f32>>
+    tt.return
+  }
+}
